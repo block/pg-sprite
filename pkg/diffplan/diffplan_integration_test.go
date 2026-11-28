@@ -527,8 +527,12 @@ func TestPlanMissingTableRefusesCreateShapes(t *testing.T) {
 // the default replica identity PostgreSQL would reject every UPDATE and
 // DELETE on it once it exists. A primary key, an unlogged table, or a
 // publication that publishes only inserts plans the create as usual.
+//
+// Each test here creates its publications in its own database, which drops
+// them with it: a publication FOR ALL TABLES on the shared database would
+// publish every other test's tables.
 func TestPlanMissingTableRefusesAPublishedTableWithoutAPrimaryKey(t *testing.T) {
-	url := testutil.StartPostgres(t)
+	url := testutil.NewDatabase(t, testutil.StartPostgres(t))
 	pool, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: url})
 	require.NoError(t, err)
 	defer pool.Close()
@@ -551,12 +555,10 @@ func TestPlanMissingTableRefusesAPublishedTableWithoutAPrimaryKey(t *testing.T) 
 
 	_, err = pool.Exec(t.Context(), "CREATE PUBLICATION inserts_only FOR ALL TABLES WITH (publish = 'insert')")
 	require.NoError(t, err)
-	t.Cleanup(func() { _, _ = pool.Exec(t.Context(), "DROP PUBLICATION IF EXISTS inserts_only") })
 	requireCreated(t, planOf(t, keyless))
 
 	_, err = pool.Exec(t.Context(), "CREATE PUBLICATION cdc FOR ALL TABLES")
 	require.NoError(t, err)
-	t.Cleanup(func() { _, _ = pool.Exec(t.Context(), "DROP PUBLICATION IF EXISTS cdc") })
 
 	report := planOf(t, keyless+";\nCREATE INDEX events_note_idx ON events (note);")
 	assert.Equal(t, router.DispositionRefuse, report.Disposition)
@@ -577,7 +579,7 @@ func TestPlanMissingTableRefusesAPublishedTableWithoutAPrimaryKey(t *testing.T) 
 // FOR TABLES IN SCHEMA lists its schema, and planned while the publication
 // lists only another schema.
 func TestPlanMissingTableRefusesATableWithoutAPrimaryKeyInAPublishedSchema(t *testing.T) {
-	url := testutil.StartPostgres(t)
+	url := testutil.NewDatabase(t, testutil.StartPostgres(t))
 	pool, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: url})
 	require.NoError(t, err)
 	defer pool.Close()
@@ -590,7 +592,6 @@ func TestPlanMissingTableRefusesATableWithoutAPrimaryKeyInAPublishedSchema(t *te
 	other := testutil.NewSchema(t, pool)
 	_, err = pool.Exec(t.Context(), fmt.Sprintf("CREATE PUBLICATION schema_cdc FOR TABLES IN SCHEMA %s", other))
 	require.NoError(t, err)
-	t.Cleanup(func() { _, _ = pool.Exec(t.Context(), "DROP PUBLICATION IF EXISTS schema_cdc") })
 
 	ds := parseDesired(t, "CREATE TABLE events (id bigint, note text)")
 	report, err := diffplan.Plan(t.Context(), pool, diffplan.Request{Schema: schema, Desired: ds})
