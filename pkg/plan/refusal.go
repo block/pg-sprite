@@ -29,7 +29,8 @@ func CreateShapeRefusal(cause executor.CreateShapeCause) (verdict.Refusal, bool)
 		return verdict.CapabilityBoundary(verdict.ReasonUnsupportedStatement), true
 	case executor.CreateShapeIfNotExists,
 		executor.CreateShapeDuplicateName,
-		executor.CreateShapeConcurrently:
+		executor.CreateShapeConcurrently,
+		executor.CreateShapePublishedWithoutKey:
 		// Permanent decisions with a deliberate path the detail names.
 		return verdict.ByDesign(verdict.ReasonUnsupportedStatement), true
 	case executor.CreateShapeMultipleOperations:
