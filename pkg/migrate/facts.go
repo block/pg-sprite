@@ -51,12 +51,15 @@ type Facts struct {
 
 // LiveFacts introspects the statement's target table for classifier facts.
 // For an ALTER TABLE that retypes or drops a column it reads which views
-// and policies depend on each column (preflight.ReadColumnDependents), and
+// and policies depend on each column (preflight.ReadColumnDependents), the
+// session time zone (preflight.SessionTimeZone), and which columns an
+// index or a foreign key reads (preflight.KeyedColumns), and
 // for one that adds columns, has the server prove whether each one
 // rewrites the table (preflight.AddColumnRewrites), and for each of those
 // with no DEFAULT of its own whether it is NOT NULL, as spelled or through
 // its domain or an inline PRIMARY KEY, and the table holds a row it would
-// be NULL in (preflight.NullFilledColumns). For one that adds an unnamed CHECK or
+// be NULL in (preflight.NullFilledColumns), and which columns it adds once
+// the table has no column number left (preflight.ReadColumnNumbers). For one that adds an unnamed CHECK or
 // FOREIGN KEY it also reads the constraint names the schema already uses,
 // so the safer sequence names the constraint as the server would.
 func LiveFacts(ctx context.Context, pool *pgxpool.Pool,
@@ -101,11 +104,20 @@ func LiveFacts(ctx context.Context, pool *pgxpool.Pool,
 			return Facts{}, err
 		}
 		classifier.DependentViews, classifier.DropDependentViews, classifier.OwnDependentViews = deps.Views.Tree, deps.Views.Drop, deps.Views.Own
+		classifier.MaterializedViews = deps.MaterializedViews
+		classifier.ViewReaders = deps.ViewReaders
 		classifier.DependentPolicies, classifier.DropDependentPolicies, classifier.OwnDependentPolicies = deps.Policies.Tree, deps.Policies.Drop, deps.Policies.Own
 		classifier.DependentTriggers = planner.ColumnDependents(deps.Triggers)
+		classifier.DependentPublications = planner.ColumnDependents(deps.Publications)
 		classifier.DependentGeneratedColumns = planner.ColumnDependents(deps.GeneratedColumns)
 		classifier.GeneratedColumnCopies = planner.ColumnDependents(deps.GeneratedColumnCopies)
 		classifier.PartitionKeys = planner.ColumnDependents(deps.PartitionKeys)
+		if classifier.SessionTimeZone, err = preflight.SessionTimeZone(ctx, pool); err != nil {
+			return Facts{}, err
+		}
+		if classifier.KeyedColumns, err = preflight.KeyedColumns(ctx, pool, schema, st.Table()); err != nil {
+			return Facts{}, err
+		}
 	}
 	if adds {
 		if classifier.AddColumnProofs, err = preflight.AddColumnRewrites(ctx, pool, schema, st.Table(), st.SQL()); err != nil {
@@ -118,6 +130,18 @@ func LiveFacts(ctx context.Context, pool *pgxpool.Pool,
 	}
 	if classifier.NullFilledColumns, err = preflight.NullFilledColumns(ctx, pool, schema, st.Table(), st.SQL(), candidates); err != nil {
 		return Facts{}, err
+	}
+	if adds {
+		numbers, err := preflight.ReadColumnNumbers(ctx, pool, schema, st.Table())
+		if err != nil {
+			return Facts{}, err
+		}
+		classifier.ColumnNumbers = numbers
+		ops, err := statement.ParseOps(st.SQL())
+		if err != nil {
+			return Facts{}, fmt.Errorf("read the operations of %q: %w", st.SQL(), err)
+		}
+		classifier.ColumnLimitReached, _ = planner.ColumnsPastLimit(ops, classifier.ColumnTypes, numbers.Left)
 	}
 	names, err := addsUnnamedValidatableConstraint(st)
 	if err != nil {

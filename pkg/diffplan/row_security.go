@@ -8,6 +8,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/block/pg-sprite/pkg/dbconn"
+	"github.com/block/pg-sprite/pkg/executor"
 	"github.com/block/pg-sprite/pkg/plan"
 	"github.com/block/pg-sprite/pkg/router"
 	"github.com/block/pg-sprite/pkg/schemadiff"
@@ -74,7 +75,9 @@ func planWithRowSecurity(ctx context.Context, pool *pgxpool.Pool, schema string,
 // security, against one read of the live table. It returns nil when both
 // match, an error wrapping schemadiff.ErrOnlyTableDiffers when only the
 // table definition differs, and RowSecurityReviewRequired when the row
-// security differs.
+// security differs. A policy whose text the file keeps matches even when
+// the file retypes a column it reads and PostgreSQL would print it with a
+// new cast (see schemadiff.DiffWithRowSecurityOnDesired).
 func compareWithRowSecurity(ctx context.Context, pool *pgxpool.Pool, schema string, desired statement.DesiredWithRowSecurity) error {
 	live, err := schemadiff.Introspect(ctx, pool, schema, desired.Table())
 	if err != nil {
@@ -84,7 +87,7 @@ func compareWithRowSecurity(ctx context.Context, pool *pgxpool.Pool, schema stri
 	if err != nil {
 		return err
 	}
-	_, err = schemadiff.DiffWithRowSecurity(schema, live, model)
+	_, err = schemadiff.DiffWithRowSecurityOnDesired(ctx, pool, schema, live, model, desired)
 	if err == nil || errors.Is(err, schemadiff.ErrOnlyTableDiffers) {
 		return err
 	}
@@ -92,7 +95,13 @@ func compareWithRowSecurity(ctx context.Context, pool *pgxpool.Pool, schema stri
 	if reviewErr != nil {
 		return reviewErr
 	}
-	return &RowSecurityReviewRequired{Schema: schema, Table: desired.Table(), Review: review, cause: err}
+	return &RowSecurityReviewRequired{
+		Schema:       schema,
+		Table:        desired.Table(),
+		Review:       review,
+		ShapeRefusal: executor.RowSecurityTableShapeRefusal(live),
+		cause:        err,
+	}
 }
 
 // unchangedReport is the report for an existing table that matches the
@@ -140,7 +149,10 @@ type RowSecurityReviewRequired struct {
 	Schema string
 	Table  string
 	Review schemadiff.RowSecurityReview
-	cause  error
+	// ShapeRefusal is why migrate --desired refuses to change the row
+	// security of the live table's shape, or nil when it can.
+	ShapeRefusal error
+	cause        error
 }
 
 // Error explains why the comparison cannot produce an executable plan.

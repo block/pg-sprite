@@ -29,7 +29,8 @@ func CreateShapeRefusal(cause executor.CreateShapeCause) (verdict.Refusal, bool)
 		return verdict.CapabilityBoundary(verdict.ReasonUnsupportedStatement), true
 	case executor.CreateShapeIfNotExists,
 		executor.CreateShapeDuplicateName,
-		executor.CreateShapeConcurrently:
+		executor.CreateShapeConcurrently,
+		executor.CreateShapePublishedWithoutKey:
 		// Permanent decisions with a deliberate path the detail names.
 		return verdict.ByDesign(verdict.ReasonUnsupportedStatement), true
 	case executor.CreateShapeMultipleOperations:
@@ -84,12 +85,30 @@ func RouteRefusal() verdict.Refusal {
 	return verdict.CapabilityBoundary(verdict.ReasonUnsupportedStatement)
 }
 
-// ForeignKeyChangeRefusal classifies the desired-state drop of a foreign key
-// changed under the same name where the add cannot share its statement, or
-// of one a desired file cannot declare. The plan keeps
-// the statement, so the diff stays visible while execution refuses it.
-func ForeignKeyChangeRefusal() verdict.Refusal {
-	return verdict.CapabilityBoundary(verdict.ReasonDeclarativeForeignKey)
+// ChangedForeignKeyRefusal classifies the desired-state drop of a foreign key
+// changed under the same name where the add cannot share its statement. The
+// plan keeps the statement, so the diff stays visible while execution
+// refuses it.
+func ChangedForeignKeyRefusal() verdict.Refusal {
+	return verdict.CapabilityBoundary(verdict.ReasonDeclarativeForeignKey).
+		WithCause(verdict.CauseChangedForeignKey)
+}
+
+// ColumnFirstForeignKeyRefusal classifies the desired-state drop of a
+// foreign key that a plan changing its columns first runs ahead of the key it
+// adds or validates. The plan keeps the statement, so the diff stays visible
+// while execution refuses it.
+func ColumnFirstForeignKeyRefusal() verdict.Refusal {
+	return verdict.CapabilityBoundary(verdict.ReasonDeclarativeForeignKey).
+		WithCause(verdict.CauseColumnFirstForeignKey)
+}
+
+// UndeclarableForeignKeyRefusal classifies the desired-state drop of a
+// foreign key a desired file cannot declare. The plan keeps the statement,
+// so the diff stays visible while execution refuses it.
+func UndeclarableForeignKeyRefusal() verdict.Refusal {
+	return verdict.CapabilityBoundary(verdict.ReasonDeclarativeForeignKey).
+		WithCause(verdict.CauseUndeclarableForeignKey)
 }
 
 // DestructiveChangeRefusal classifies a change that would discard live data

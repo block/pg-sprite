@@ -12,6 +12,15 @@ import (
 	"github.com/block/pg-sprite/pkg/refusal"
 )
 
+// A verdict with no statement prints no statement line. One with a
+// statement names it.
+func TestStringPrintsAStatementLineOnlyForAStatement(t *testing.T) {
+	v := Verdict{Outcome: OutcomeExecuted, Table: "public.documents"}
+	assert.Equal(t, "executed natively\n  table:     public.documents", v.String())
+	v.Statement = "ALTER TABLE documents ENABLE ROW LEVEL SECURITY"
+	assert.Equal(t, "executed natively\n  table:     public.documents\n  statement: ALTER TABLE documents ENABLE ROW LEVEL SECURITY", v.String())
+}
+
 func TestNewRefusalEnforcesRF7(t *testing.T) {
 	r, err := NewRefusal(ClassNoOnlineSafetyProblem, ReasonUnsupportedStatement, OwnerDataChangeRunner)
 	require.NoError(t, err)
@@ -369,6 +378,10 @@ func TestReasonAndCauseTokensAreFlat(t *testing.T) {
 		string(CauseParentIndexAdoption), string(CauseParentNotValidForeignKey),
 		string(CauseParentConcurrentIndexDrop),
 		string(CauseCopyAndSwapNotEnabled), string(CauseCopyAndSwapRunStopped),
+		string(CauseSlotLagStreamBehind), string(CauseSlotLagWALRetained),
+		string(CauseSlotLagWALRetainedHardLimit),
+		string(CauseChangedForeignKey), string(CauseColumnFirstForeignKey), string(CauseUndeclarableForeignKey),
+		string(CausePinnedRefusedPreview),
 	}
 	for _, r := range Reasons() {
 		toks = append(toks, string(r))
@@ -454,6 +467,20 @@ func TestStringFailedIncludesCodeStepAndCommittedPrefix(t *testing.T) {
 	assert.Contains(t, s, "failed at: step 2: ALTER TABLE t VALIDATE CONSTRAINT c")
 	assert.Contains(t, s, "committed before the failure")
 	assert.NotContains(t, s, "executed as:", "a committed prefix is not a completed substitution")
+}
+
+// A failed verdict's cause tells apart stops that share one code, so the
+// one-line form prints it; a verdict without a cause prints no cause line.
+func TestStringIncludesTheCauseWhenSet(t *testing.T) {
+	failed := Verdict{
+		Outcome:   OutcomeFailed,
+		Code:      "slot-lag-exceeded",
+		Cause:     CauseSlotLagStreamBehind,
+		Statement: "ALTER TABLE t ALTER COLUMN v TYPE bigint",
+	}
+	assert.Contains(t, failed.String(), "\n  cause:     stream-behind\n")
+	failed.Cause = CauseNone
+	assert.NotContains(t, failed.String(), "cause:")
 }
 
 func TestStringIncludesAttemptsWhenSet(t *testing.T) {
