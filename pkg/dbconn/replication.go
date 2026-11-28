@@ -56,7 +56,8 @@ func WithServerSideCancel(grace time.Duration) ReplicationOption {
 // The connection is a bare pgconn, not a pgx.Conn: a walsender accepts only
 // the simple query protocol, so the session preparation a pooled connection
 // receives (the lock_timeout and statement_timeout SET statements and the
-// search_path repair) is not run on it. Neither matters here: a replication
+// search_path repair) is not run on it; only its output format is pinned,
+// as simple-protocol statements. Neither matters here: a replication
 // connection issues replication commands, which PostgreSQL does not bound by
 // statement_timeout at all, and every read pg-sprite itself runs on it
 // spells its names through pg_catalog (CO-9). A statement a caller of its
@@ -94,6 +95,16 @@ func ConnectReplication(ctx context.Context, cfg Config, opts ...ReplicationOpti
 		return nil, errors.Join(
 			fmt.Errorf("ask the replication session for warnings: %w", err),
 			conn.Close(ctx))
+	}
+	// The stream carries values as text printed under this session's
+	// settings, and the pool writes them back under its pinned ones, so
+	// this session pins the same output format.
+	for _, statement := range outputFormatStatements() {
+		if _, err := conn.Exec(ctx, statement).ReadAll(); err != nil {
+			return nil, errors.Join(
+				fmt.Errorf("pin replication session output format with %q: %w", statement, err),
+				conn.Close(ctx))
+		}
 	}
 	return conn, nil
 }

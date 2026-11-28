@@ -283,6 +283,7 @@ func buildPoolConfig(cfg Config) (*pgxpool.Config, error) {
 	rp["lock_timeout"] = strconv.FormatInt(lockTimeout.Milliseconds(), 10)
 	rp["statement_timeout"] = strconv.FormatInt(stmtTimeout.Milliseconds(), 10)
 	rp["application_name"] = "pg-sprite"
+	requestOutputFormat(rp)
 	// The same two bounds are also applied as statements on every new
 	// connection. A startup parameter is the earliest a bound can take
 	// effect, but it is the pooler's to forward: PgBouncer drops any
