@@ -401,6 +401,22 @@ func isPartition(create *pganalyze.CreateStmt) bool {
 	return create.GetPartbound() != nil
 }
 
+// declaresPrimaryKey reports whether the CREATE TABLE declares a primary
+// key, as a table constraint or on a column.
+func declaresPrimaryKey(create *pganalyze.CreateStmt) bool {
+	for _, elt := range create.GetTableElts() {
+		if elt.GetConstraint().GetContype() == pganalyze.ConstrType_CONSTR_PRIMARY {
+			return true
+		}
+		for _, c := range elt.GetColumnDef().GetConstraints() {
+			if c.GetConstraint().GetContype() == pganalyze.ConstrType_CONSTR_PRIMARY {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // Qualify returns sql with its target relation qualified by schema; an
 // empty schema strips an existing qualification instead. It supports exactly
 // one CREATE TABLE, CREATE INDEX, or ALTER TABLE statement. A CREATE TABLE's

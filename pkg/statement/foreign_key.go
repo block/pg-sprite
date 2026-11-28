@@ -27,22 +27,6 @@ func foreignKeyConstraints(create *pganalyze.CreateStmt) []*pganalyze.Constraint
 	return fks
 }
 
-// declaresPrimaryKey reports whether the CREATE TABLE declares a primary
-// key, as a table constraint or on a column.
-func declaresPrimaryKey(create *pganalyze.CreateStmt) bool {
-	for _, elt := range create.GetTableElts() {
-		if elt.GetConstraint().GetContype() == pganalyze.ConstrType_CONSTR_PRIMARY {
-			return true
-		}
-		for _, c := range elt.GetColumnDef().GetConstraints() {
-			if c.GetConstraint().GetContype() == pganalyze.ConstrType_CONSTR_PRIMARY {
-				return true
-			}
-		}
-	}
-	return false
-}
-
 // referencedTables returns the distinct tables the CREATE TABLE's foreign
 // keys reference, sorted, without the table itself: a self-reference binds
 // to the table the desired file creates. A schema-qualified reference is
