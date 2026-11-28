@@ -35,7 +35,9 @@ type RunOptions struct {
 	Copier copier.Options
 	// Checksum bounds the verification pass.
 	Checksum checksum.Options
-	// Cutover bounds the swap and its ACCESS EXCLUSIVE acquisition.
+	// Cutover bounds the swap and its ACCESS EXCLUSIVE acquisition, and,
+	// in a live run, the wait outside the lock queue before the capture
+	// ends, which lasts at most as long as its attempts and backoffs.
 	Cutover CutoverOptions
 	// Applier bounds each flush of captured changes into the shadow, and
 	// the drain the swap runs under its lock.
@@ -573,7 +575,7 @@ func (r *Runner) swapQuiesced(ctx context.Context, pool *pgxpool.Pool, lock *dbc
 			return report, err
 		}
 	}
-	swapped, err := Cutover(ctx, pool, lock, ready, nil, r.opts.Cutover.withWriteFence())
+	swapped, err := Cutover(ctx, pool, lock, ready, nil, r.cutoverOptions().withWriteFence())
 	if err != nil {
 		return report, err
 	}
