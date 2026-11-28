@@ -1223,7 +1223,16 @@ and never waited for, so no run starts on the table between the read and the cha
 refusal the apply gives. The row security executors read no row themselves: a host reaches them
 through the migrate doors. `ALTER TYPE ... ADD VALUE` is exempt: it locks no table and changes
 nothing in a table's model; so is a reviewed plan's blocking drop of a partitioned table's
-index, since no copy-and-swap run can stop on a partitioned table. `pkg/schemachange` applies the
+index, since no copy-and-swap run can stop on a partitioned table; and so is a desired plan that
+creates its table, which runs only once the executing session finds the table absent.
+`TestEveryDoorChecksForAStoppedRunBeforeItExecutes` walks the package's source from every exported
+function and fails on a path to an executor call, a copy-and-swap `Runner`, or a desired plan
+reported converged that passes none of these checks and is not one of these exemptions. The walk
+proves a check is reached, not that its answer is obeyed: a door that reads the row and ignores a
+held table is caught only by that door's integration test, and an executor function passed as a
+value rather than called is not followed. It covers `pkg/migrate`'s doors alone; a host that calls
+`pkg/executor` itself owns the check, as [schemabot-integration.md](schemabot-integration.md)
+says. `pkg/schemachange` applies the
 same guard on the resume path: `InspectResume` and `Reconciler.Reconcile` read the row through
 `checkResumeRow` — the row must name this table and the derived slot (`resume-row-mismatch`),
 be non-terminal (`resume-row-terminal`), and not be a row whose cutover already began
@@ -1595,6 +1604,9 @@ table in a partition or inheritance tree through `preflight.CheckCopySwapPartiti
 `migrate.AdmitCopySwapPartitioning` and `migrate.AdmitPlanCopySwapPartitioning` call: the
 same catalog facts and the same `CheckCopySwapShape` decision, minting no proof, so it too is a
 read-only surface rather than a second enforcement.
+The partitioned foreign key build's catalog refusals are read before the first write through
+`executor.AdmitPartitionedForeignKey` (for a desired plan, `migrate.AdmitPlanPartitionedForeignKeys`);
+the build repeats them under its lock, and that reading decides.
 Both front doors run the copy-and-swap checks through `schemachange.CheckCopySwap`, which runs
 `preflight.CheckCopySwap`'s checks with the resume measure, before the route writes anything.
 *Planned enforcement:* all other execution paths in preflight. *Source:*
@@ -1666,9 +1678,12 @@ referenced table by OID; it refuses a referenced table that is a partition of th
 (`TestAddPartitionedForeignKeyRefusals/a_referenced_table_that_is_a_partition_of_the_target`);
 under the tree's lock, before the parent's statement, it proves the parent's
 and the referenced table's names still resolve to the tables it resolved and that every leaf has
-exactly one foreign key of the requested definition, validated and attached to nothing, which is
-the one its leaf step recorded, refusing a leaf changed since its leaf step as
-`partitioned-foreign-key-leaf-changed`, which a rerun gets past
+exactly one foreign key the parent's statement could adopt — validated, attached to nothing, and
+of the requested definition apart from any `ON DELETE` column list, the rule PostgreSQL 14 to 17
+adopt by — which is the one its leaf step recorded, refusing a leaf changed since its leaf step as
+`partitioned-foreign-key-leaf-changed`, which a rerun gets past; when the change is a foreign key the
+parent could adopt whose `ON DELETE` column list is not the requested one, the rerun refuses it as
+`partitioned-foreign-key-conflict` before any leaf step
 (`TestAddPartitionedForeignKeyParentStepFailsClosed`); a rerun reports the parent's foreign key
 done only when every partition carries one it adopted
 (`TestRequireAdoptedFKEverywhereRefusesAPartitionTheParentsDidNotAdopt`).
@@ -1864,8 +1879,10 @@ Each refusal is a preflight **error with a stated reason** — never a warning, 
   `ADD FOREIGN KEY` on a partitioned parent through `migrate --alter` is not refused either: it runs as the partitioned foreign key
   build (each partition's foreign key added `NOT VALID` and validated, then the parent's
   `ADD CONSTRAINT` adopts them); a foreign key a desired file adds runs as the same build when
-  the build admits its shape (`plan.RouteDesiredPartitionedForeignKeyBuilds`), and one it does
-  not keeps the `NOT VALID` plan and is refused. `migrate --alter` reads the kind of the index a single-index `DROP INDEX` names and
+  the build admits its shape (`plan.RouteDesiredPartitionedForeignKeyBuilds`) and is refused whole
+  at desired-state admission when the build's catalog checks refuse it
+  (`migrate.AdmitPlanPartitionedForeignKeys`, see [ST-6](#st-6--preflight-before-the-first-write)), and one whose shape it does
+  not admit keeps the `NOT VALID` plan and is refused. `migrate --alter` reads the kind of the index a single-index `DROP INDEX` names and
   refuses a partitioned index's drop, plain or concurrent, with the same cause, never naming the
   concurrent idiom PostgreSQL rejects for it. The plan keeps a desired-state drop of a
   partitioned index refused; a desired-state run lifts only that refusal, running the plain

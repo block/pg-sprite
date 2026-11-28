@@ -12,6 +12,7 @@ import (
 	"github.com/block/pg-sprite/pkg/plan"
 	"github.com/block/pg-sprite/pkg/schemadiff"
 	"github.com/block/pg-sprite/pkg/statement"
+	"github.com/block/pg-sprite/pkg/verdict"
 )
 
 func (c *MigrateCmd) runDesiredRowSecurity(ctx context.Context, out io.Writer, desired statement.DesiredWithRowSecurity) error {
@@ -77,7 +78,18 @@ func (c *MigrateCmd) runDesiredRowSecurity(ctx context.Context, out io.Writer, d
 		// The run stopped before it reached the table, with no verdict.
 		return runErr
 	}
-	return errors.Join(c.emit(out, v), runErr)
+	return errors.Join(c.emit(out, explainRowSecurityShape(v, runErr)), runErr)
+}
+
+// explainRowSecurityShape replaces a refused verdict's detail, when the
+// table's shape is what the row security path does not support, with the
+// plain text diff prints: what the table is and what to do instead, without
+// the executor's error chain.
+func explainRowSecurityShape(v verdict.Verdict, err error) verdict.Verdict {
+	if v.Outcome == verdict.OutcomeRefused && errors.Is(err, executor.ErrRowSecurityTableShape) {
+		v.Detail = rowSecurityShapeNextStep(err)
+	}
+	return v
 }
 
 // rejectPinOnAtomicRowSecurity refuses a pin or a destructive

@@ -63,7 +63,10 @@ var (
 // Like the rest of desired-state execution it takes no acknowledgement:
 // Options carrying one is rejected as [RunDesired] rejects it, and so are
 // RowSecurityRequest.ExpectedFingerprint and AllowDestructive, which bind a
-// table definition's plan. Options.Progress is not reported to.
+// table definition's plan. Of the rest of Options the change reads only
+// Connection, CreateOwner, and Budget.Brief; Options must still pass the
+// validation [Run] applies, so start from [DefaultOptions]. Progress,
+// Logger, Audit, Retry, and the other budgets are not used.
 //
 // The verdict says what happened, as the CLI prints it. A refusal over a
 // stopped run returns no error. Otherwise the executor's error, refused or
@@ -79,7 +82,7 @@ func RunRowSecurity(ctx context.Context, pool *pgxpool.Pool, req RowSecurityRequ
 // RunReviewedRowSecurity is [RunRowSecurity] bound to reviewed SQL, as
 // executor.ExecuteReviewedRowSecurity binds it: the change to the existing
 // table's row security is derived again under the table's own lock and
-// refused with executor.ErrRowSecurityPlanChanged unless it is exactly
+// fails with executor.ErrRowSecurityPlanChanged unless it is exactly
 // reviewed, in order and with duplicates; an empty reviewed authorizes only
 // a no-op. The reviewed sequence is executor.PreviewRowSecurity's. The
 // table's advisory lock, the stopped-run check under it, the wiring, and
@@ -175,7 +178,7 @@ func tableLockHeldVerdict(table string, err error) verdict.Verdict {
 		Table:   table,
 		Outcome: verdict.OutcomeFailed,
 		Code:    string(executor.OutcomeCode(err)),
-		Detail: err.Error() + ": a copy-and-swap run, a discard, or another row security change is at work on the table; " +
+		Detail: err.Error() + ": a copy-and-swap run, a discard, a partitioned index, key, or foreign key build, or another row security change is at work on the table; " +
 			"nothing was executed; run the change again once it has ended",
 	}
 }

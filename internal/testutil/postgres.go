@@ -99,9 +99,12 @@ var schemaSeq atomic.Int64
 
 // NewDatabase creates a unique throwaway database on the server at serverURL,
 // sets it up for cleanup, and returns a URL that connects to it. Throwaway
-// schemas do not isolate pg_stat_activity, so a test that must observe an
-// exact session set (e.g. none) on a shared server gets a database of its
-// own. serverURL must be in URL form (postgres://...), which StartPostgres
+// schemas do not isolate pg_stat_activity or the system catalogs, so a
+// test on a shared server gets a database of its own when it must observe
+// an exact session set (e.g. none), or when it plans a change whose
+// preflight probe creates a temporary table under a lock_timeout too short
+// to wait out another package's catalog churn, such as an ADD COLUMN.
+// serverURL must be in URL form (postgres://...), which StartPostgres
 // always returns.
 func NewDatabase(t *testing.T, serverURL string) string {
 	t.Helper()
@@ -182,7 +185,10 @@ func NewCatalogShadowingPool(t *testing.T, serverURL, schema string) *pgxpool.Po
 
 // NewSchema creates a unique throwaway schema on pool, sets it up for
 // cleanup, and returns its name. Tests qualify their objects with it so
-// parallel tests on one container never collide.
+// parallel tests on one container never collide. A schema isolates objects,
+// not sessions: pg_stat_activity spans the server, so a test that waits on
+// another session's lock wait names the session holding the lock
+// (BlockedBy) rather than matching statement text.
 func NewSchema(t *testing.T, pool *pgxpool.Pool) string {
 	t.Helper()
 	name := fmt.Sprintf("t_%d_%d", os.Getpid(), schemaSeq.Add(1))

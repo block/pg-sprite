@@ -3,6 +3,7 @@ package migrate
 import (
 	"context"
 	"errors"
+	"slices"
 	"testing"
 	"time"
 
@@ -154,6 +155,63 @@ func TestRunRowSecurityStopsAtOnceWhileTheTableLockIsHeld(t *testing.T) {
 	enabled, policies := f.ordersRowSecurity(t, f.pool)
 	assert.False(t, enabled, "nothing was executed")
 	assert.Empty(t, policies, "nothing was executed")
+}
+
+// Over the retype of qty stopped in verifying, with another session holding
+// orders' table lock, the held lock is what the change reports: it takes
+// the lock before it reads the checkpoint row, so no run can start and stop
+// between that read and the change's commit.
+func TestRunRowSecurityTakesTheTableLockBeforeItReadsTheCheckpointRow(t *testing.T) {
+	f := newCopySwapFixture(t)
+	f.createOrders(t)
+	f.stopRetypeAtVerifying(t)
+	holder, err := dbconn.AcquireTableLock(t.Context(), f.cfg, f.schema, "orders")
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, holder.Release(context.WithoutCancel(t.Context()))) })
+
+	v, err := RunRowSecurity(t.Context(), f.pool, f.ordersReadersRequest(t), f.rowSecurityOptions())
+
+	held, ok := errors.AsType[*dbconn.TableLockHeldError](err)
+	require.True(t, ok, "the held lock is reported before the row is read, got %v", err)
+	assert.Equal(t, holder.BackendPID(), held.Holder.PID)
+	assert.Equal(t, verdict.OutcomeFailed, v.Outcome, v.Detail)
+}
+
+// A reviewed run binds the change to the reviewed statements, compared under
+// the table's lock: a review that leaves out the policy fails as
+// row-security-plan-changed with nothing executed, and the review of every statement the change runs
+// executes it.
+func TestRunReviewedRowSecurityRunsOnlyTheReviewedChange(t *testing.T) {
+	f := newCopySwapFixture(t)
+	f.createOrders(t)
+	target := pgx.Identifier{f.schema, "orders"}.Sanitize()
+	enable := []string{
+		"ALTER TABLE " + target + " ENABLE ROW LEVEL SECURITY",
+		"ALTER TABLE " + target + " NO FORCE ROW LEVEL SECURITY",
+	}
+	policy := `CREATE POLICY "readers" ON ` + target + `
+    AS PERMISSIVE FOR SELECT TO PUBLIC
+    USING (true)`
+
+	v, err := RunReviewedRowSecurity(t.Context(), f.pool, f.ordersReadersRequest(t), enable, f.rowSecurityOptions())
+	require.ErrorIs(t, err, executor.ErrRowSecurityPlanChanged)
+	assert.Equal(t, verdict.OutcomeFailed, v.Outcome, v.Detail)
+	assert.Equal(t, string(executor.CodeRowSecurityPlanChanged), v.Code)
+	assert.Empty(t, v.ExecutedSQL)
+	enabled, policies := f.ordersRowSecurity(t, f.pool)
+	assert.False(t, enabled, "nothing was executed")
+	assert.Empty(t, policies, "nothing was executed")
+	f.requireTableLockFree(t)
+
+	reviewed := append(slices.Clone(enable), policy)
+	v, err = RunReviewedRowSecurity(t.Context(), f.pool, f.ordersReadersRequest(t), reviewed, f.rowSecurityOptions())
+	require.NoError(t, err)
+	assert.Equal(t, verdict.OutcomeExecuted, v.Outcome, "%s: %s", v.Reason, v.Detail)
+	assert.Equal(t, reviewed, v.ExecutedSQL)
+	enabled, policies = f.ordersRowSecurity(t, f.pool)
+	assert.True(t, enabled)
+	assert.Equal(t, []string{"readers"}, policies)
+	f.requireTableLockFree(t)
 }
 
 // With no run on orders, the change enables row security and adds the
