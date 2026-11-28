@@ -68,6 +68,21 @@ func TestPreviewRowsAreTheCopySwapRows(t *testing.T) {
 	}, preview, "the preview set changed: taking copy-and-swap out of preview also changes validateMaturity's copy-and-swap rule, its TestValidateRules case, this list, and the copy_and_swap sentence in docs/capabilities-contract.md")
 }
 
+// A preview row tells the reader which flag opens it; a ga row, and a
+// planned copy-and-swap row that does not run at all, name none.
+func TestOptInFlag(t *testing.T) {
+	rows, err := Rows()
+	require.NoError(t, err)
+	byID := map[string]Row{}
+	for _, r := range rows {
+		byID[r.ID] = r
+	}
+	assert.Equal(t, "--copy-and-swap", byID["alter-column-type-general-or-with-using"].OptInFlag())
+	assert.Equal(t, "--copy-and-swap", byID["column-transform-expressions-during-a-copy-and-swap-rewrite"].OptInFlag())
+	assert.Empty(t, byID["alter-column-type-binary-coercible-proven-against-live-column-facts"].OptInFlag(), "a ga native row needs no opt-in")
+	assert.Empty(t, byID["add-column-with-volatile-default-now-gen-random-uuid"].OptInFlag(), "a planned copy-and-swap row does not run, so no flag opens it")
+}
+
 func TestLoadRejectsInvalidYAML(t *testing.T) {
 	_, err := Load([]byte("rows: ["))
 	assert.ErrorContains(t, err, "parse capabilities YAML")

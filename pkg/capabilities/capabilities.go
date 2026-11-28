@@ -193,6 +193,21 @@ func validateMaturity(row Row) error {
 	return nil
 }
 
+// copyAndSwapOptInFlag is the migrate flag that opens the copy-and-swap
+// route for one run.
+const copyAndSwapOptInFlag = "--copy-and-swap"
+
+// OptInFlag names the migrate flag a run must pass before the row's
+// operation runs, or "" when the row needs none. A preview row runs only
+// when the run opens its route; the copy-and-swap route is the opt-in one,
+// and validateMaturity keeps every row on it preview while it stays opt-in.
+func (r Row) OptInFlag() string {
+	if r.Maturity == MaturityPreview && r.EnginePath == PathCopyAndSwap {
+		return copyAndSwapOptInFlag
+	}
+	return ""
+}
+
 // oldestSupportedServerMajor is the oldest PostgreSQL major pg-sprite
 // supports; a row that runs on every supported major omits min_server_major.
 const oldestSupportedServerMajor = 14

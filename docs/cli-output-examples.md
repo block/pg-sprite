@@ -1103,7 +1103,8 @@ that generates [capabilities.md](capabilities.md), stamped with the same
 release version `pg-sprite --version` reports, so a consumer can pin a
 build and query the matrix with `jq` (recipes in
 [capabilities-contract.md](capabilities-contract.md#cli-json-and-query-recipes)).
-The text form is a display-only table; the JSON is the contract. The
+The text form is a display-only listing, one block per operation with its
+full name; the JSON is the contract. The
 output is long, so this example shows its opening lines:
 
 ### Embedded support matrix with the binary version — exit 0
