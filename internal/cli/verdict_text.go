@@ -37,7 +37,7 @@ func writeVerdictText(out io.Writer, pal palette, v verdict.Verdict) error {
 		fmt.Fprintf(&b, "\n  %s  %d", pal.bold("attempts:"), v.Attempts)
 	}
 	if v.Detail != "" {
-		fmt.Fprintf(&b, "\n  %s    %s", pal.bold("detail:"), v.Detail)
+		fmt.Fprintf(&b, "\n  %s    %s", pal.bold("detail:"), verdict.IndentDetail(v.Detail))
 	}
 	for i, refused := range v.RefusedStatements {
 		label := pal.bold("refused:")

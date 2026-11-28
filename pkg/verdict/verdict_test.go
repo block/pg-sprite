@@ -473,6 +473,18 @@ func TestStringIncludesTheCauseWhenSet(t *testing.T) {
 	assert.NotContains(t, failed.String(), "cause:")
 }
 
+// A detail of several lines keeps its later lines under its first, so the
+// lines read as one field of the verdict.
+func TestStringIndentsADetailOfSeveralLines(t *testing.T) {
+	s := Verdict{
+		Outcome:   OutcomeFailed,
+		Code:      "slot-lag-exceeded",
+		Statement: "ALTER TABLE t ALTER COLUMN v TYPE bigint",
+		Detail:    "stopped: the lead\nthe remedy",
+	}.String()
+	assert.Contains(t, s, "\n  detail:    stopped: the lead\n             the remedy")
+}
+
 func TestStringIncludesAttemptsWhenSet(t *testing.T) {
 	v := Verdict{
 		Outcome:   OutcomeRefused,

@@ -193,8 +193,11 @@ seconds and a catch-up cycle of the cluster's WAL, with margin, or it stops `wal
 while pg-sprite keeps up (see below); a ceiling well below the default stops a busy run sooner,
 not more safely.
 
-The run stops with a failed verdict (exit 1) whose detail says which of three causes ended it;
-with `--json` the verdict's `code` is `slot-lag-exceeded` and its `cause` is that cause's token,
+The run stops with a failed verdict (exit 1) whose detail says which of three causes ended it
+and spells a ceiling to rerun with: twice the WAL the slot retained, never below twice the
+ceiling, rounded up to a power of two;
+with `--json` the verdict's `code` is `slot-lag-exceeded`, its `cause` is that cause's token,
+and its `slot_lag` object carries the slot's figures and that suggested ceiling,
 and the library's `decode.SlotLagExceededError` carries the same as its `Cause`. The
 slot and the saved progress stay for the next run to resume from, though a resume under the
 same ceiling can stop again, depending on the cause:

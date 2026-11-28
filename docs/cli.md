@@ -664,6 +664,24 @@ it verifies and swaps. A slot with `active` false belongs to a stopped run: it
 keeps WAL on the server until you resume the run or start it over, as
 [copy-and-swap.md](copy-and-swap.md#stop-resume-and-start-over) describes.
 
+When the slot holds more WAL than `--slot-lag-ceiling`, the run stops (exit 1,
+`failed (slot-lag-exceeded)`) and keeps the slot and its progress. The detail's
+first line names the slot, the WAL it holds, and the ceiling; the next gives the
+command that resumes it, with a suggested ceiling:
+
+```console
+  detail:    stopped: slot pgsprite_9f3b2c71 holds 238.7 MiB of WAL, over the 64 MiB slot-lag ceiling; the checkpoint row and the slot stay.
+             Rerun the same statement with --slot-lag-ceiling 512MiB to resume, or run pg-sprite discard public.c200 to drop the run and free the WAL.
+```
+
+The suggestion is twice the WAL the slot retained, never below twice the
+ceiling, rounded up to a power of two. With `--json` the verdict's `slot_lag`
+object carries `slot`, `retained_bytes`, `unconfirmed_bytes`, `ceiling_bytes`,
+`suggested_ceiling_bytes`, and `resumable`, so a script resumes without reading
+the detail. stderr gets one line pointing at the verdict. The full example is
+in [cli-output-examples.md](cli-output-examples.md), and what each cause means
+is in [replication-slots.md](replication-slots.md#the-slot-lag-ceiling).
+
 ### Drop orphan slots
 
 A slot no checkpoint row in a non-terminal phase names is an orphan: a run

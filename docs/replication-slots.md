@@ -160,6 +160,19 @@ the cause as `cause`, so a wrapper routes on those fields rather than on the det
 | `wal-retained` | Retained WAL | Over the ceiling for longer than the server's release interval plus a cycle | pg-sprite keeps up, but an open transaction pins the WAL, or the cluster writes more than the ceiling holds in 15–30 seconds. |
 | `wal-retained-hard-limit` | Retained WAL | One reading over three times the ceiling, before that grace has passed | The same as `wal-retained`, too far over to wait. |
 
+The verdict's detail leads with one line naming the slot, the WAL it holds, and the ceiling,
+then gives the rerun that resumes the run, with a suggested ceiling spelled as the flag takes
+it, and what the cause means. With `--json` the same figures are in a `slot_lag` object:
+`slot`, `retained_bytes`, `unconfirmed_bytes`, `ceiling_bytes`, `suggested_ceiling_bytes`, and
+`resumable`. The suggested ceiling is twice the WAL the slot retained, never below twice the
+ceiling that stopped the run, rounded up to a power of two. A resume is refused while the slot
+holds more unconfirmed WAL than its ceiling (`resume-slot-backlog`), and the retained WAL is at
+least the unconfirmed WAL, so the suggestion clears that check with as much again to spare for
+what the source writes while the run is stopped and while the resumed stream reads through the
+backlog. It is a starting point, not a guarantee: a source that keeps writing faster than the
+stream reads can stop the resume again, and an open transaction holding the WAL holds it under
+any ceiling until it ends.
+
 The ceiling does three other things:
 
 - **It paces the copy.** A live run holds its copy back while unconfirmed WAL is over a quarter
@@ -270,14 +283,18 @@ holding WAL while you decide.
      under the ceiling can still stop `stream-behind` once the cluster's writes add to it.
      Once the write rate drops, resume with a higher ceiling, with margin above the
      slot's `unconfirmed` as [Check the slot](#check-the-slot) reads it at the resume, not the
-     figure in the detail: the stopped slot keeps adding the cluster's writes to it. Do this only
+     figure in the detail: the stopped slot keeps adding the cluster's writes to it. The
+     ceiling the detail spells is twice the WAL the slot retained, which covers that growth
+     until the cluster has written as much again. Do this only
      if the volume has room. Otherwise drop the slot by hand, which keeps the shadow and the saved
      progress and gives the next run a fresh slot with nothing unconfirmed, or start over with
      `--restart`, which drops the slot and the WAL it holds and is checked against `--free-disk`
      as a fresh run (see [Free the WAL](#free-the-wal-resume-drop-the-slot-or-start-over)).
    - `wal-retained` or `wal-retained-hard-limit` with the transaction ended: resume as is.
    - Either one with no transaction to blame: the cluster writes more than the ceiling holds.
-     Resume with a higher ceiling, above the retained WAL the detail reports:
+     Resume with a higher ceiling, above the retained WAL the detail reports; the ceiling the
+     detail spells (`slot_lag.suggested_ceiling_bytes` with `--json`) is twice it, rounded up
+     to a power of two:
 
    ```sh
    pg-sprite migrate --copy-and-swap --free-disk 50GiB --slot-lag-ceiling 4GiB \
@@ -422,7 +439,9 @@ decisions as this page, from typed errors rather than the CLI's prose:
   and `Cause.RetainsWAL()` is true for the two where a transaction or the write rate pins the
   WAL, the ones whose remedy is to look for the transaction, then raise the ceiling. The
   `pkg/migrate` verdict for the stop is `failed` with code `executor.CodeSlotLagExceeded`
-  (`slot-lag-exceeded`) and the same cause token in `Verdict.Cause`.
+  (`slot-lag-exceeded`) and the same cause token in `Verdict.Cause`; `Verdict.SlotLag` carries
+  the error's figures and the suggested ceiling (`SuggestedCeilingBytes`), for a host that offers
+  its own users the resume.
 - A lost slot is a `*decode.SlotLostError`, matched with `errors.Is(err, decode.ErrSlotLost)`;
   the next run reconciles.
 - A resume refused because the old stream still holds the slot carries the refusal cause

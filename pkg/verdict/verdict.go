@@ -639,6 +639,13 @@ type Verdict struct {
 	// committed makes no pass, and an empty table has nothing to compare —
 	// and for every other verdict.
 	Verification *Verification `json:"verification,omitempty"`
+	// SlotLag is set on a failed verdict coded slot-lag-exceeded that
+	// carries the slot's reading at the stop: the slot, its measures, the
+	// ceiling it crossed, and the ceiling a resume is suggested to run
+	// under, so a caller acts on the stop without parsing Detail. Nil for
+	// every other verdict, and for a slot-lag-exceeded verdict whose error
+	// carried no reading.
+	SlotLag *SlotLag `json:"slot_lag,omitempty"`
 	// RefusedStatements is set on a refused verdict for a desired file that
 	// refused more than one of its statements: every one, in file order,
 	// each with where it starts, so the file's author fixes them in one
@@ -812,6 +819,31 @@ type Verification struct {
 	Carried int `json:"carried"`
 }
 
+// SlotLag is the reading of a live copy-and-swap run's replication slot
+// when the slot lag ceiling stopped the run, all sizes in bytes of WAL.
+// Every field is present, zero included.
+type SlotLag struct {
+	// Slot is the replication slot the stopped run keeps.
+	Slot string `json:"slot"`
+	// RetainedBytes is the WAL the slot kept on the volume.
+	RetainedBytes int64 `json:"retained_bytes"`
+	// UnconfirmedBytes is the share of RetainedBytes the run's stream had
+	// yet to confirm.
+	UnconfirmedBytes int64 `json:"unconfirmed_bytes"`
+	// CeilingBytes is the ceiling the run ran under.
+	CeilingBytes int64 `json:"ceiling_bytes"`
+	// SuggestedCeilingBytes is the ceiling to resume under: twice the
+	// retained WAL, never below twice CeilingBytes, rounded up to a power
+	// of two. A resume is refused while the slot holds more unconfirmed WAL
+	// than its ceiling, and this one leaves the resumed stream room to read
+	// through what the slot holds.
+	SuggestedCeilingBytes int64 `json:"suggested_ceiling_bytes"`
+	// Resumable is true when the checkpoint row and the slot stay, so
+	// running the same statement again resumes the run rather than
+	// starting it over.
+	Resumable bool `json:"resumable"`
+}
+
 // IndexUsage is how the server pg-sprite is connected to has seen an index
 // used, read when a DROP INDEX is refused for want of the destructive
 // acknowledgement. It describes that one server only: every replica keeps
@@ -889,6 +921,16 @@ func (v Verdict) JSON() (string, error) {
 	return string(b), nil
 }
 
+// detailIndent lines a detail's later lines up under its first, after the
+// "  detail:    " label.
+const detailIndent = "\n             "
+
+// IndentDetail is a verdict's Detail as the text renderings print it: a
+// detail of several lines keeps its later lines under its first.
+func IndentDetail(detail string) string {
+	return strings.ReplaceAll(detail, "\n", detailIndent)
+}
+
 // String renders the verdict for humans.
 func (v Verdict) String() string {
 	var b strings.Builder
@@ -926,7 +968,7 @@ func (v Verdict) String() string {
 		fmt.Fprintf(&b, "\n  attempts:  %d", v.Attempts)
 	}
 	if v.Detail != "" {
-		fmt.Fprintf(&b, "\n  detail:    %s", v.Detail)
+		fmt.Fprintf(&b, "\n  detail:    %s", IndentDetail(v.Detail))
 	}
 	for i, refused := range v.RefusedStatements {
 		label := "refused:"

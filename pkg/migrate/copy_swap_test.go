@@ -258,55 +258,91 @@ func TestCopySwapRunVerdict(t *testing.T) {
 		assert.NotContains(t, v.Detail, "resumes from the row")
 	})
 
-	// A slot that retained more WAL than the ceiling with no transaction
-	// holding it back stops a resume under the same ceiling again, so the
-	// remedy names the setting to raise on both front doors. A stream that
-	// fell behind leaves its slot holding more unconfirmed WAL than the
-	// ceiling, which refuses a resume under the same ceiling before it
-	// starts, so its remedy names the ceiling, the hand drop of
-	// the slot, and the restart.
-	t.Run("a slot over the ceiling on retained WAL names the ceiling to raise", func(t *testing.T) {
+	// A slot lag stop's detail is built from the slot's figures: a lead
+	// line with the measure that crossed and what stayed, the rerun under
+	// the suggested ceiling or the discard, what the cause means, and the
+	// disk check a raised ceiling meets. It names the CLI's flags and none
+	// of the library's options, and the same figures ride on SlotLag. The
+	// figures are those of a 3M-row table stopped under a 64 MiB ceiling:
+	// 238.7 MiB retained suggests 512 MiB, twice it rounded up to a power
+	// of two.
+	t.Run("a slot over the ceiling on retained WAL suggests a ceiling and names the transaction to look for", func(t *testing.T) {
 		lag := &decode.SlotLagExceededError{Slot: "pgsprite_x", Cause: decode.SlotLagWALRetained,
-			Retained: 2 << 30, Unconfirmed: 1 << 20, Ceiling: 1 << 30}
-		v, err := copySwapRunVerdict(st, holdSlot, fmt.Errorf("catch up: %w", lag))
+			Retained: 250_295_091, Unconfirmed: 1 << 20, Ceiling: 64 << 20}
+		v, err := copySwapRunVerdict(st, holdSlot, fmt.Errorf("run billing.orders: catch-up on billing.orders: %w", lag))
 		assert.ErrorIs(t, err, decode.ErrSlotLagCeiling)
 		assert.Equal(t, verdict.OutcomeFailed, v.Outcome)
 		assert.Equal(t, string(executor.CodeSlotLagExceeded), v.Code)
 		assert.Equal(t, verdict.CauseSlotLagWALRetained, v.Cause)
-		assert.Contains(t, v.Detail, "resumes from the row")
-		assert.Contains(t, v.Detail, "above the WAL the slot retained (--slot-lag-ceiling SIZE)")
+		assert.Equal(t, "stopped: slot pgsprite_x holds 238.7 MiB of WAL, over the 64 MiB slot-lag ceiling; the checkpoint row and the slot stay.\n"+
+			"Rerun the same statement with --slot-lag-ceiling 512MiB to resume, or run pg-sprite discard billing.orders to drop the run and free the WAL.\n"+
+			"The stream kept up (1 MiB behind); the server held the WAL back: "+
+			"an open or prepared write transaction on the source (see pg_stat_activity, pg_prepared_xacts), "+
+			"or more writes per release interval than the ceiling holds. "+
+			"Ending such a transaction also lets the run resume under the same ceiling.\n"+
+			"The resume checks the new ceiling against --free-disk, less the WAL the slot holds; pass the space free now.",
+			v.Detail)
+		assert.Equal(t, &verdict.SlotLag{Slot: "pgsprite_x", RetainedBytes: 250_295_091, UnconfirmedBytes: 1 << 20,
+			CeilingBytes: 64 << 20, SuggestedCeilingBytes: 512 << 20, Resumable: true}, v.SlotLag)
 	})
 
-	// A slot past the hard limit is the same family: a resume under the
-	// same ceiling stops there again, so the remedy names the setting too.
-	t.Run("a slot past the hard limit names the ceiling to raise", func(t *testing.T) {
+	t.Run("a slot past the hard limit names the limit and the transaction to look for", func(t *testing.T) {
 		lag := &decode.SlotLagExceededError{Slot: "pgsprite_x", Cause: decode.SlotLagWALRetainedHardLimit,
 			Retained: 4 << 30, Unconfirmed: 1 << 20, Ceiling: 1 << 30}
 		v, err := copySwapRunVerdict(st, holdSlot, fmt.Errorf("catch up: %w", lag))
 		assert.ErrorIs(t, err, decode.ErrSlotLagCeiling)
 		assert.Equal(t, string(executor.CodeSlotLagExceeded), v.Code)
 		assert.Equal(t, verdict.CauseSlotLagWALRetainedHardLimit, v.Cause)
-		assert.Contains(t, v.Detail, "resumes from the row")
-		assert.Contains(t, v.Detail, "above the WAL the slot retained (--slot-lag-ceiling SIZE)")
+		assert.Equal(t, "stopped: slot pgsprite_x holds 4 GiB of WAL, past 3 times the 1 GiB slot-lag ceiling; the checkpoint row and the slot stay.\n"+
+			"Rerun the same statement with --slot-lag-ceiling 8GiB to resume, or run pg-sprite discard billing.orders to drop the run and free the WAL.\n"+
+			"The stream kept up (1 MiB behind); the slot passed the hard limit before the server released WAL: "+
+			"an open or prepared write transaction on the source (see pg_stat_activity, pg_prepared_xacts), "+
+			"or writes faster than the server releases WAL. "+
+			"Ending such a transaction also lets the run resume under the same ceiling.\n"+
+			"The resume checks the new ceiling against --free-disk, less the WAL the slot holds; pass the space free now.",
+			v.Detail)
+		assert.Equal(t, int64(8<<30), v.SlotLag.SuggestedCeilingBytes)
 	})
 
-	t.Run("a stream behind the ceiling names the ceiling to raise and the restart", func(t *testing.T) {
+	// A stream that fell behind leaves its slot holding more unconfirmed
+	// WAL than the ceiling, which refuses a resume under the same ceiling
+	// before it starts, so the suggestion is one that resume admits, and the
+	// cause line names the refusal, the hand drop of the slot, and a run of
+	// deadlocked flushes in progress at the stop.
+	t.Run("a stream behind the ceiling suggests a ceiling a resume admits and names the hand drop", func(t *testing.T) {
 		lag := &decode.SlotLagExceededError{Slot: "pgsprite_x", Cause: decode.SlotLagStreamBehind,
-			Retained: 2 << 30, Unconfirmed: 2 << 30, Ceiling: 1 << 30}
+			Retained: 300 << 20, Unconfirmed: 290 << 20, Ceiling: 64 << 20,
+			Deadlocks: decode.CatchupDeadlocks{Consecutive: 2}}
 		v, err := copySwapRunVerdict(st, holdSlot, fmt.Errorf("catch up: %w", lag))
 		assert.ErrorIs(t, err, decode.ErrSlotLagCeiling)
 		assert.Equal(t, string(executor.CodeSlotLagExceeded), v.Code)
 		assert.Equal(t, verdict.CauseSlotLagStreamBehind, v.Cause)
+		assert.Equal(t, "stopped: slot pgsprite_x has 290 MiB of WAL its stream has not confirmed, over the 64 MiB slot-lag ceiling; the checkpoint row and the slot stay.\n"+
+			"Rerun the same statement with --slot-lag-ceiling 1GiB to resume, or run pg-sprite discard billing.orders to drop the run and free the WAL.\n"+
+			"The source's writes outran the stream; the slot keeps that WAL and grows while the run is stopped, "+
+			"and a resume is refused while the slot holds more unconfirmed WAL than its ceiling, so resume soon. "+
+			"Dropping the slot by hand (pg_drop_replication_slot('pgsprite_x')) keeps the copy for a fresh slot. "+
+			"The catch-up's flushes into the shadow were also deadlocking with the copy (2 in a row); that must ease too.\n"+
+			"The resume checks the new ceiling against --free-disk, less the WAL the slot holds; pass the space free now.",
+			v.Detail)
+		assert.Greater(t, v.SlotLag.SuggestedCeilingBytes, lag.Unconfirmed, "the suggested ceiling admits the resume")
 		js, err := v.JSON()
 		require.NoError(t, err)
 		assert.Contains(t, js, `"code": "slot-lag-exceeded"`)
 		assert.Contains(t, js, `"cause": "stream-behind"`)
-		assert.Contains(t, v.Detail, "resumes from the row")
-		assert.Contains(t, v.Detail, "raise the slot-lag ceiling (--slot-lag-ceiling SIZE) with margin above the slot's unconfirmed WAL as pg_replication_slots reads it then")
-		assert.Contains(t, v.Detail, "the resume counts that ceiling against --free-disk beside the shadow")
-		assert.Contains(t, v.Detail, "drop the slot by hand (pg_drop_replication_slot), which keeps the shadow and the checkpoint row")
-		assert.Contains(t, v.Detail, "(--restart SCHEMA.TABLE), which drops the shadow, drops the replication slot")
-		assert.Contains(t, v.Detail, "checked against --free-disk as a fresh run")
+		assert.Contains(t, js, `"suggested_ceiling_bytes": 1073741824`)
+	})
+
+	// A slot lag stop carried beside a code that outranks it keeps that
+	// code's detail and carries no slot figures: the figures describe a
+	// resume the outranking stop does not offer.
+	t.Run("a slot lag stop beside a cancellation carries no slot figures", func(t *testing.T) {
+		lag := &decode.SlotLagExceededError{Slot: "pgsprite_x", Cause: decode.SlotLagWALRetained,
+			Retained: 2 << 30, Unconfirmed: 1 << 20, Ceiling: 1 << 30}
+		v, _ := copySwapRunVerdict(st, holdSlot, errors.Join(lag, context.Canceled))
+		assert.Equal(t, string(executor.CodeCancelledByCaller), v.Code)
+		assert.Nil(t, v.SlotLag)
+		assert.Contains(t, v.Detail, "the copy-and-swap run stopped: ")
 	})
 
 	// A resume refused for the slot's backlog is a refused verdict, not a
