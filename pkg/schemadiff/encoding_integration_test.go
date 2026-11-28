@@ -42,11 +42,12 @@ func TestRenderRoundTripsNonASCIITextInALatin1Database(t *testing.T) {
 	assert.Contains(t, rendered, "'Zürich'")
 }
 
-// A SQL_ASCII database stores bytes without declaring their encoding, so a
-// default holding a byte that is not valid UTF-8 has no UTF-8 form, and the
-// server refuses to send it to the UTF-8 session. Introspection names that
-// cause with the render verdict, so a caller that skips the table says why.
-func TestIntrospectNamesTextThatIsNotValidUTF8InASQLASCIIDatabase(t *testing.T) {
+// A SQL_ASCII database stores bytes without declaring their encoding, and
+// pg-sprite's sessions take them as stored, so a default holding a byte that
+// is not valid UTF-8 introspects as those bytes. It has no UTF-8 form, so
+// Render refuses the table with the encoding verdict, and a caller that
+// skips the table says why.
+func TestRenderNamesTextThatIsNotValidUTF8InASQLASCIIDatabase(t *testing.T) {
 	url := testutil.NewDatabaseWithEncoding(t, testutil.StartPostgres(t), "SQL_ASCII")
 	pool, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: url})
 	require.NoError(t, err)
@@ -58,7 +59,9 @@ func TestIntrospectNamesTextThatIsNotValidUTF8InASQLASCIIDatabase(t *testing.T) 
 	END $$`, schema))
 	require.NoError(t, err)
 
-	_, err = schemadiff.Introspect(t.Context(), pool, schema, "cafes")
+	live, err := schemadiff.Introspect(t.Context(), pool, schema, "cafes")
+	require.NoError(t, err)
+	_, err = schemadiff.Render(live)
 	require.ErrorIs(t, err, schemadiff.ErrUnrenderableEncoding)
 	verdict, ok := schemadiff.RenderRefusal(err)
 	require.True(t, ok, "a caller that names render refusals names this one")

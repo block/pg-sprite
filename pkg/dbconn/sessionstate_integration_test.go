@@ -78,6 +78,41 @@ func TestPoolPinsTheOutputFormatOverTheDatabaseSettings(t *testing.T) {
 	assert.Equal(t, "on", show("standard_conforming_strings"))
 	assert.Equal(t, "UTF8", show("client_encoding"))
 	assert.Equal(t, "Asia/Tokyo", show("TimeZone"))
+
+	session, err := dbconn.ConnectSession(t.Context(), dbconn.Config{URL: dbURL})
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, session.Close(context.WithoutCancel(t.Context()))) })
+	var dateStyle, encoding string
+	require.NoError(t, session.QueryRow(t.Context(), "SELECT pg_catalog.current_setting('DateStyle'), pg_catalog.current_setting('client_encoding')").Scan(&dateStyle, &encoding))
+	assert.Equal(t, "ISO, MDY", dateStyle, "a dedicated session prints values the way the pool does")
+	assert.Equal(t, "UTF8", encoding)
+}
+
+// A SQL_ASCII database stores bytes without declaring their encoding, and
+// its server converts nothing, so a UTF-8 session would only refuse the
+// rows whose bytes are not valid UTF-8. The pool and the replication session
+// pin SQL_ASCII there instead, and carry such a row's bytes as stored, the
+// way the stream must print it and the catch-up must write it back.
+func TestSessionsOnASQLASCIIDatabaseTakeItsBytesAsStored(t *testing.T) {
+	dbURL := testutil.NewDatabaseWithEncoding(t, testutil.StartPostgres(t), "SQL_ASCII")
+	pool, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: dbURL})
+	require.NoError(t, err)
+	t.Cleanup(pool.Close)
+
+	assert.Equal(t, "SQL_ASCII", sessionSetting(t, pool, "client_encoding"))
+	assert.Equal(t, "ISO, MDY", sessionSetting(t, pool, "DateStyle"), "the rest of the output format is pinned as on any database")
+	var stored string
+	require.NoError(t, pool.QueryRow(t.Context(), `SELECT pg_catalog.convert_from('\x636166e9'::bytea, 'SQL_ASCII')`).Scan(&stored))
+	assert.Equal(t, "caf\xe9", stored, "a byte that is not valid UTF-8 arrives as stored")
+
+	replication, err := dbconn.ConnectReplication(t.Context(), dbconn.Config{URL: dbURL})
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, replication.Close(context.WithoutCancel(t.Context()))) })
+	results, err := replication.Exec(t.Context(), "SHOW client_encoding").ReadAll()
+	require.NoError(t, err)
+	require.Len(t, results, 1)
+	require.Len(t, results[0].Rows, 1)
+	assert.Equal(t, "SQL_ASCII", string(results[0].Rows[0][0]), "the stream prints such a row as stored")
 }
 
 // A transaction-mode pooler gives a client no stable server session, so a

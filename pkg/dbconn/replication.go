@@ -99,7 +99,7 @@ func ConnectReplication(ctx context.Context, cfg Config, opts ...ReplicationOpti
 	// The stream carries values as text printed under this session's
 	// settings, and the pool writes them back under its pinned ones, so
 	// this session pins the same output format.
-	for _, statement := range outputFormatStatements() {
+	for _, statement := range outputFormatStatements(conn.ParameterStatus("server_encoding")) {
 		if _, err := conn.Exec(ctx, statement).ReadAll(); err != nil {
 			return nil, errors.Join(
 				fmt.Errorf("pin replication session output format with %q: %w", statement, err),

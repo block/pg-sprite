@@ -80,13 +80,13 @@ var ErrUnrenderableSequenceOptions = errors.New("sequence options cannot be rend
 var ErrUnrenderableMergedConstraints = errors.New("constraints that repeat each other on the same columns cannot be rendered as a desired schema")
 
 // ErrUnrenderableEncoding is returned for a table whose definition holds
-// text that cannot be written as UTF-8, which a desired file is. Every
-// connection asks the server for UTF-8, and the server converts text from
-// the database's encoding, so such text comes from a SQL_ASCII database,
-// which stores bytes without declaring their encoding, or from a byte the
-// database's encoding has no UTF-8 character for. The server refuses to
-// send it, and Introspect returns this verdict with the server's error;
-// Render checks its own output as well.
+// text that cannot be written as UTF-8, which a desired file is. Sessions
+// ask the server for UTF-8 and it converts text from the database's
+// encoding; when the encoding has no UTF-8 character for a byte, the server
+// refuses to send it, and Introspect returns this verdict with the server's
+// error. A SQL_ASCII database stores bytes without declaring their
+// encoding, and its sessions take them as stored, so Render checks its own
+// output and returns this verdict for text that is not valid UTF-8.
 var ErrUnrenderableEncoding = errors.New("definition holds text that cannot be written as UTF-8, such as bytes a SQL_ASCII database stores without converting them")
 
 // renderRefusals returns every verdict the renderer refuses a table with.

@@ -38,7 +38,8 @@ type sessionSetting struct {
 //     hold. pgx sends no client encoding of its own, so a session would
 //     otherwise take the database's: on a LATIN1 database a value pg-sprite
 //     reads back arrives as Latin-1 bytes, and one it writes is read as
-//     Latin-1.
+//     Latin-1. A SQL_ASCII database is the exception, and its sessions pin
+//     client_encoding SQL_ASCII (see clientEncoding).
 //
 // The replication session is pinned the same way, because the stream it
 // decodes carries values printed as text under its own settings, and the
@@ -48,31 +49,57 @@ type sessionSetting struct {
 // not needed to read text back the same way. It also decides what a change
 // between timestamp and timestamptz does to the stored values, and that
 // must follow the target's own zone.
-func sessionOutputFormat() []sessionSetting {
+func sessionOutputFormat(serverEncoding string) []sessionSetting {
 	return []sessionSetting{
 		{name: "DateStyle", value: "ISO, MDY"},
 		{name: "IntervalStyle", value: "postgres"},
 		{name: "extra_float_digits", value: "3"},
 		{name: "standard_conforming_strings", value: "on"},
-		{name: "client_encoding", value: "UTF8"},
+		{name: "client_encoding", value: clientEncoding(serverEncoding)},
 	}
+}
+
+// sqlASCII is the server_encoding of a database that stores text as bytes
+// without declaring an encoding.
+const sqlASCII = "SQL_ASCII"
+
+// clientEncoding is the client_encoding a session pins on a database whose
+// server_encoding the server reported as serverEncoding. It is UTF8, except
+// on a SQL_ASCII database, which pins SQL_ASCII. That server converts
+// nothing: asking it for UTF-8 only has it check each value it sends or
+// reads, and refuse one whose bytes are not valid UTF-8 (22021). Such bytes
+// are legal in a SQL_ASCII row, so a UTF-8 session would end a replication
+// stream at the first row that holds them, and fail the write that copies
+// that row back. Under SQL_ASCII both pass through as stored, and the
+// renderer still refuses a definition whose text is not valid UTF-8
+// (schemadiff.ErrUnrenderableEncoding) before it reaches a desired file. An
+// encoding the session cannot read, such as a pooler that reports none,
+// takes UTF8, which refuses rather than passes text it cannot vouch for.
+func clientEncoding(serverEncoding string) string {
+	if serverEncoding == sqlASCII {
+		return sqlASCII
+	}
+	return "UTF8"
 }
 
 // requestOutputFormat asks for sessionOutputFormat as startup parameters,
 // the earliest the settings can take effect, so even the statements that
-// pin them run under them.
+// pin them run under them. The database's encoding is not known before the
+// session opens, so the request asks for UTF8, and the statements that run
+// once the server has reported its encoding pin SQL_ASCII on a SQL_ASCII
+// database.
 func requestOutputFormat(params map[string]string) {
-	for _, setting := range sessionOutputFormat() {
+	for _, setting := range sessionOutputFormat("") {
 		params[setting.name] = setting.value
 	}
 }
 
 // outputFormatStatements returns the SET statements that apply
-// sessionOutputFormat. SET takes no placeholder, so each value is
-// interpolated; it is one of this package's own constants, never
-// caller-supplied text.
-func outputFormatStatements() []string {
-	settings := sessionOutputFormat()
+// sessionOutputFormat for a database whose server_encoding is
+// serverEncoding. SET takes no placeholder, so each value is interpolated;
+// it is one of this package's own constants, never caller-supplied text.
+func outputFormatStatements(serverEncoding string) []string {
+	settings := sessionOutputFormat(serverEncoding)
 	statements := make([]string, 0, len(settings))
 	for _, setting := range settings {
 		statements = append(statements, fmt.Sprintf("SET %s = '%s'", setting.name, setting.value))
@@ -84,7 +111,7 @@ func outputFormatStatements() []string {
 // as statements on every new connection, so a pooler that drops startup
 // parameters cannot leave a connection on the database's own settings.
 func pinOutputFormat(ctx context.Context, conn *pgx.Conn) error {
-	for _, statement := range outputFormatStatements() {
+	for _, statement := range outputFormatStatements(conn.PgConn().ParameterStatus("server_encoding")) {
 		if _, err := conn.Exec(ctx, statement); err != nil {
 			return fmt.Errorf("pin session output format with %q: %w", statement, err)
 		}
