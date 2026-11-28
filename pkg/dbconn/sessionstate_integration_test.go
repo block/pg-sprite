@@ -2,6 +2,7 @@ package dbconn_test
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
@@ -31,6 +32,32 @@ func TestPoolCarriesItsSessionTimeouts(t *testing.T) {
 
 	assert.Equal(t, "1500ms", sessionSetting(t, pool, "lock_timeout"))
 	assert.Equal(t, "7s", sessionSetting(t, pool, "statement_timeout"))
+}
+
+// A database's own settings for how values print and read back stay out of
+// pg-sprite's sessions: the pool pins them on every connection, so the text
+// it reads from the catalog is the same on every database.
+func TestPoolPinsTheOutputFormatOverTheDatabaseSettings(t *testing.T) {
+	dbURL := testutil.NewDatabase(t, testutil.StartPostgres(t))
+	setup, err := pgxpool.New(t.Context(), dbURL)
+	require.NoError(t, err)
+	defer setup.Close()
+	var database string
+	require.NoError(t, setup.QueryRow(t.Context(), "SELECT current_database()").Scan(&database))
+	for _, setting := range []string{"datestyle = 'SQL, DMY'", "intervalstyle = 'sql_standard'", "extra_float_digits = 0", "standard_conforming_strings = off", "timezone = 'Asia/Tokyo'"} {
+		_, err = setup.Exec(t.Context(), fmt.Sprintf("ALTER DATABASE %s SET %s", pgx.Identifier{database}.Sanitize(), setting))
+		require.NoError(t, err)
+	}
+
+	pool, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: dbURL})
+	require.NoError(t, err)
+	t.Cleanup(pool.Close)
+
+	assert.Equal(t, "ISO, MDY", sessionSetting(t, pool, "DateStyle"))
+	assert.Equal(t, "postgres", sessionSetting(t, pool, "IntervalStyle"))
+	assert.Equal(t, "3", sessionSetting(t, pool, "extra_float_digits"))
+	assert.Equal(t, "on", sessionSetting(t, pool, "standard_conforming_strings"))
+	assert.Equal(t, "Asia/Tokyo", sessionSetting(t, pool, "TimeZone"), "the zone stays the database's own")
 }
 
 // A transaction-mode pooler gives a client no stable server session, so a

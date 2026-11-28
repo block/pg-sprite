@@ -293,9 +293,11 @@ func buildPoolConfig(cfg Config) (*pgxpool.Config, error) {
 	// it persists for the connection's life.
 	//
 	// The bounds are applied before the search_path repair so that the
-	// repair's own statements run under them too.
+	// repair's own statements run under them too. The output format is
+	// pinned the same way, by statement, for the same reason.
 	pc.AfterConnect = chainAfterConnect(
 		applySessionBounds(lockTimeout, stmtTimeout),
+		pinOutputFormat,
 		unshadowCatalog,
 	)
 
