@@ -276,7 +276,20 @@ the rows, chunks, and settled chunks too; `unsettled` and `carried` are only in 
 On this outcome a non-zero `unsettled` or `carried` is a record, not a warning: the swap compared those keys under its lock and would have refused had any differed.
 
 The old table is dropped once the swap commits. Add `--keep-old` to keep it under its `_old`
-name for a rollback window; you drop it yourself when the window ends.
+name for a rollback window; you drop it yourself when the window ends. The verdict names it:
+`detail` gives the name and the statement that drops it, and the JSON verdict carries the same
+name as `retained_table`, schema-qualified and quoted, for example
+`"public"."_pgsprite_c74da4a21f58f903_old"` for `public.orders`:
+
+```text
+detail:    verified 5000 rows in 3 chunks; the retained source is kept as "public"."_pgsprite_c74da4a21f58f903_old"; DROP TABLE "public"."_pgsprite_c74da4a21f58f903_old" removes it with its indexes once it is no longer needed, and a later copy-and-swap of this table is refused until then
+```
+
+`DROP TABLE` on that name is all the window needs to end: the retained table's renamed indexes,
+extended statistics, and identity sequences go with it, an offline run's write fence was
+already taken off it, and the sequences behind `serial` columns now belong to the live table, so
+they stay. Until it is dropped, another copy-and-swap of the same table is refused; once it
+is, the next one runs.
 
 ## Stop, resume, and start over
 

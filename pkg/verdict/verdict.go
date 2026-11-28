@@ -639,6 +639,14 @@ type Verdict struct {
 	// committed makes no pass, and an empty table has nothing to compare —
 	// and for every other verdict.
 	Verification *Verification `json:"verification,omitempty"`
+	// RetainedTable is set on an executed-via-copy-and-swap verdict whose
+	// run kept the retained source (--keep-old, CopySwapOptions.KeepOld):
+	// the name the source table bears after the swap, schema-qualified with
+	// every identifier quoted, as DROP TABLE takes it (for example
+	// "public"."_pgsprite_c74da4a21f58f903_old"). Dropping it ends the
+	// rollback window. Empty for every other verdict, including a run that
+	// dropped the retained source.
+	RetainedTable string `json:"retained_table,omitempty"`
 	// RefusedStatements is set on a refused verdict for a desired file that
 	// refused more than one of its statements: every one, in file order,
 	// each with where it starts, so the file's author fixes them in one

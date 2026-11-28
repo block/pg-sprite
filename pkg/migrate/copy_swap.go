@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/block/pg-sprite/pkg/applier"
@@ -335,7 +336,20 @@ func copySwapOutcome(st statement.Statement, hold sourceHold, result schemachang
 		WritesBlocked: hold == holdFence,
 		SwapLSN:       swapLSN(result),
 		Verification:  copySwapVerification(result.Verification),
+		RetainedTable: retainedTable(result),
 	}, nil
+}
+
+// retainedTable renders the name the retained source bears after the swap,
+// schema-qualified and quoted as DROP TABLE takes it, or empty when the run
+// dropped it. A run that keeps the retained source always holds the swap's
+// proof (Result.Swapped is zero only once the retained source is gone),
+// and the proof's OldTable is the derived name schemachange.OldName gives.
+func retainedTable(result schemachange.Result) string {
+	if result.OldTableDropped {
+		return ""
+	}
+	return pgx.Identifier{result.Swapped.Schema, result.Swapped.OldTable}.Sanitize()
 }
 
 // copySwapVerification renders the run's verification pass for the
@@ -664,7 +678,8 @@ func refusedVerdict(st statement.Statement, r verdict.Refusal, detail string) ve
 
 // copySwapDetail renders what the run proved, for the human reading the
 // verdict: how much the verification pass covered, whether the retained
-// source is gone, whether the run had to reconcile a lost slot first, and
+// source is gone or, when kept, the name it bears and the statement that
+// drops it, whether the run had to reconcile a lost slot first, and
 // — since the outcome's exit code stands for online-safe execution — that
 // a quiesced run fenced the source's writes for its length.
 func copySwapDetail(result schemachange.Result, quiesced bool) string {
@@ -681,7 +696,10 @@ func copySwapDetail(result schemachange.Result, quiesced bool) string {
 	if result.OldTableDropped {
 		s += "; the retained source is dropped"
 	} else {
-		s += "; the retained source is kept under its _old name"
+		old := retainedTable(result)
+		s += fmt.Sprintf("; the retained source is kept as %s; "+
+			"DROP TABLE %s removes it with its indexes once it is no longer needed, "+
+			"and a later copy-and-swap of this table is refused until then", old, old)
 	}
 	if result.Reconciled {
 		s += "; the run reconciled a lost replication slot before catching up"

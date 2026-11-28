@@ -335,6 +335,18 @@ without running the change. Choosing between live and
 offline, what a run needs, and how to stop one are in
 [copy-and-swap.md](copy-and-swap.md).
 
+`--keep-old` keeps the old table for a rollback window instead of dropping it. The
+detail then names it and the statement that drops it once you no longer need it
+(`--json` also carries the name as `retained_table`):
+
+```console
+$ pg-sprite migrate --copy-and-swap --free-disk 10GiB --keep-old --alter "ALTER TABLE orders ALTER COLUMN user_id TYPE bigint"
+executed via copy-and-swap
+  table:     public.orders
+  statement: ALTER TABLE public.orders ALTER COLUMN user_id TYPE bigint
+  detail:    verified 5000 rows in 3 chunks; the retained source is kept as "public"."_pgsprite_c74da4a21f58f903_old"; DROP TABLE "public"."_pgsprite_c74da4a21f58f903_old" removes it with its indexes once it is no longer needed, and a later copy-and-swap of this table is refused until then
+```
+
 ## Manage tables from schema files
 
 Instead of writing `ALTER TABLE`, keep one `CREATE TABLE` file per table and

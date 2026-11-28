@@ -548,12 +548,18 @@ func TestCopySwapDetail(t *testing.T) {
 	}, false)
 	assert.Equal(t, "verified 2500 rows in 3 chunks; the retained source is dropped", dropped)
 
+	// A kept retained source is named as the swap's proof names it, quoted
+	// and schema-qualified, beside the statement that ends the rollback
+	// window, so the operator need not search the catalog for it.
 	kept := copySwapDetail(schemachange.Result{
 		Verification: checksum.Report{Rows: 10, Chunks: 1, Settled: 1},
+		Swapped:      schemachange.SwapProof{Schema: "public", Table: "orders", OldTable: schemachange.OldName("public", "orders")},
 		Reconciled:   true,
 	}, false)
 	assert.Equal(t, "verified 10 rows in 1 chunks (1 settled against the stream); "+
-		"the retained source is kept under its _old name; "+
+		`the retained source is kept as "public"."_pgsprite_c74da4a21f58f903_old"; `+
+		`DROP TABLE "public"."_pgsprite_c74da4a21f58f903_old" removes it with its indexes once it is no longer needed, `+
+		"and a later copy-and-swap of this table is refused until then; "+
 		"the run reconciled a lost replication slot before catching up", kept)
 
 	// A swap that compared the keys its live pass left names how many and
@@ -609,4 +615,27 @@ func TestCopySwapVerdictCarriesTheVerificationFigures(t *testing.T) {
 		string(decoded.Verification))
 	assert.Equal(t, "verified 52693 rows in 26 chunks (1 settled against the stream); "+
 		"the retained source is dropped", v.Detail)
+	assert.NotContains(t, js, "retained_table", "a dropped retained source leaves no name to report")
+}
+
+// A run that kept the retained source hands its name to automation as the
+// verdict's retained_table, quoted and schema-qualified as DROP TABLE takes
+// it, so an orchestrator can end the rollback window without parsing detail.
+func TestCopySwapVerdictNamesTheKeptRetainedTable(t *testing.T) {
+	st := parseCopySwapStatement(t)
+	kept := schemachange.Result{
+		Checkpoint:   checkpoint.Checkpoint{Phase: checkpoint.PhaseDone},
+		Verification: checksum.Report{Rows: 4, Chunks: 1},
+		Swapped:      schemachange.SwapProof{Schema: "public", Table: "orders", OldTable: schemachange.OldName("public", "orders")},
+	}
+	v, err := copySwapOutcome(st, holdSlot, kept, nil)
+	require.NoError(t, err)
+
+	js, err := v.JSON()
+	require.NoError(t, err)
+	var decoded struct {
+		RetainedTable string `json:"retained_table"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(js), &decoded))
+	assert.Equal(t, `"public"."_pgsprite_c74da4a21f58f903_old"`, decoded.RetainedTable)
 }
