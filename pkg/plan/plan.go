@@ -89,7 +89,8 @@ import (
 // Version 36 added the statement-level refusal_cause field, the narrower
 // cause of a refusal whose reason spans more than one meaning, such as which
 // kind of foreign-key drop a declarative-foreign-key refusal is.
-const FormatVersion = 36
+// Version 37 added the published-without-key create-shape cause.
+const FormatVersion = 37
 
 // Source identifies which front door derived the plan.
 type Source string
