@@ -797,9 +797,11 @@ It is refused, with exit 2 and nothing dropped, when:
 With no checkpoint row, `discard` still drops a shadow table, a write fence,
 and a slot and publication under the table's derived names, the slot only as
 `reap` would drop it: a slot another table's run owns (`resume-slot-foreign`)
-and a slot a process holds (`slot-active`) are left. The shadow and the fence
-go first, so when either was dropped the outcome is `stopped` with that cause
-and exit 1; otherwise it is `refused` with exit 2.
+and a slot a process holds (`slot-active`) are left. Both are judged before
+anything is dropped, so such a discard is `refused` with exit 2 and the
+shadow and the fence still stand. A run's row or holder that appears between
+that check and the slot's drop is caught at the drop, after the shadow and
+the fence are gone: the outcome is then `stopped` with that cause and exit 1.
 
 A table with no stopped run and nothing under its run's names reports
 `nothing to discard` and exits 0. `discard` creates the checkpoint table if

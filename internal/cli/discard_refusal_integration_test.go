@@ -94,7 +94,6 @@ func TestDiscardOfAHeldUnrecordedSlotIsRefusedBeforeTheShadow(t *testing.T) {
 	report, err := runDiscard(t, f.url, f.table())
 	require.Error(t, err)
 	assert.ErrorIs(t, err, verdict.ErrRefused, "a discard that dropped nothing exits 2")
-	assert.ErrorIs(t, err, decode.ErrSlotActive)
 	assert.Equal(t, discardOutcomeRefused, report.Outcome)
 	assert.Equal(t, discardCauseSlotActive, report.Cause)
 	assert.Empty(t, report.Shadow)
