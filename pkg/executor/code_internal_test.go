@@ -2,9 +2,15 @@ package executor
 
 import (
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // The online attach's steps stop on sentinels of their own, unexported, so
@@ -23,6 +29,7 @@ func TestOutcomeCodeMapsTheOnlineAttachSteps(t *testing.T) {
 		{name: "not-null NOT VALID", err: fmt.Errorf("make column \"c\" of app.t_2027 NOT NULL: %w", errAttachNotNullNotValid), want: CodeAttachPartitionNotNullNotValid},
 		{name: "composite column", err: fmt.Errorf("make column \"c\" of app.t_2027 NOT NULL: %w", errAttachColumnRowType), want: CodeAttachPartitionColumnRowType},
 		{name: "index unsupported", err: fmt.Errorf("give app.t_2027 the index of t_excl: %w", errAttachIndexUnsupported), want: CodeAttachPartitionIndexUnsupported},
+		{name: "proof on a table that is not plain", err: fmt.Errorf("prove app.t_2027: %w", errAttachProofNotPlainTable), want: CodeAttachPartitionIndexUnsupported},
 		{name: "foreign key unsupported", err: fmt.Errorf("give app.t_2027 the foreign key t_fk: %w", errAttachForeignKeyUnsupported), want: CodeAttachPartitionForeignKeyUnsupported},
 		{name: "attached under another bound", err: fmt.Errorf("attach app.t_2027: %w", errAttachedUnderAnotherBound), want: CodeAttachPartitionUnderAnotherBound},
 		{name: "parent changed", err: fmt.Errorf("%w: rerun", errAttachParentChanged), want: CodeAttachPartitionParentChanged},
@@ -42,5 +49,64 @@ func TestOutcomeCodeMapsTheOnlineAttachSteps(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			assert.Equal(t, tt.want, OutcomeCode(tt.err))
 		})
+	}
+}
+
+// Every sentinel an attach step declares has a code: sentinelCode or
+// attachNotReady names it. A sentinel added to a step without one would
+// reach the host as execution-failed, which says to investigate rather than
+// what to do.
+func TestEveryAttachSentinelHasACode(t *testing.T) {
+	fset := token.NewFileSet()
+	mapped := map[string]bool{}
+	for _, src := range []struct{ file, fn string }{
+		{"code.go", "sentinelCode"},
+		{"attach_partition.go", "attachNotReady"},
+	} {
+		file, err := parser.ParseFile(fset, src.file, nil, parser.SkipObjectResolution)
+		require.NoError(t, err)
+		found := false
+		for _, decl := range file.Decls {
+			fn, ok := decl.(*ast.FuncDecl)
+			if !ok || fn.Name.Name != src.fn {
+				continue
+			}
+			found = true
+			ast.Inspect(fn.Body, func(n ast.Node) bool {
+				if id, ok := n.(*ast.Ident); ok {
+					mapped[id.Name] = true
+				}
+				return true
+			})
+		}
+		require.True(t, found, "%s no longer declares %s; update this test", src.file, src.fn)
+	}
+
+	files, err := filepath.Glob("attach*.go")
+	require.NoError(t, err)
+	var sentinels []string
+	for _, name := range files {
+		if strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		file, err := parser.ParseFile(fset, name, nil, parser.SkipObjectResolution)
+		require.NoError(t, err)
+		for _, decl := range file.Decls {
+			gen, ok := decl.(*ast.GenDecl)
+			if !ok || gen.Tok != token.VAR {
+				continue
+			}
+			for _, spec := range gen.Specs {
+				for _, id := range spec.(*ast.ValueSpec).Names {
+					if strings.HasPrefix(id.Name, "errAttach") {
+						sentinels = append(sentinels, id.Name)
+					}
+				}
+			}
+		}
+	}
+	require.NotEmpty(t, sentinels, "the attach steps declare their sentinels in attach*.go")
+	for _, name := range sentinels {
+		assert.True(t, mapped[name], "%s has no outcome code: map it in sentinelCode or list it in attachNotReady", name)
 	}
 }

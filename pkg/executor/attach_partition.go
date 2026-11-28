@@ -77,6 +77,11 @@ func attachNotReady(err error) bool {
 		errAttachProofsNotOfTheBound,
 		errAttachIndexNotReady,
 		errAttachForeignKeyNotReady,
+		// Of its three checks, a parent whose indexes changed during the
+		// step clears on a rerun. The other two compare the step's work with
+		// a second read through the same pairing, so only a concurrent change
+		// makes them differ; one that differs without it is a pairing bug a
+		// rerun repeats, not something an operator can fix.
 		errAttachIndexIncomplete,
 	} {
 		if errors.Is(err, notReady) {
