@@ -56,7 +56,8 @@ var (
 // DisallowedStatementError is [ErrDisallowedStatement] for one statement of
 // a desired file. It carries the statement's SQL and the kind [ParseOne]
 // gives the statement's source text, so a caller can classify the refusal
-// the way the imperative front door classifies the same statement.
+// the way the imperative front door classifies the same statement, and the
+// object the statement declares, so it can say where the statement belongs.
 type DisallowedStatementError struct {
 	// SQL is the refused statement in the deparser's canonical form, or its
 	// source text when the canonical form would classify as a different
@@ -65,6 +66,10 @@ type DisallowedStatementError struct {
 	SQL string
 	// Kind is the kind [ParseOne] gives the statement's source text.
 	Kind Kind
+	// Object is the kind of object the statement declares, changes, or
+	// annotates, finer than Kind, so a caller can tell the file's author
+	// where the statement belongs instead.
+	Object DeclaredObject
 }
 
 func (e *DisallowedStatementError) Error() string {
@@ -107,7 +112,7 @@ func disallowedStatement(source *desiredSource, raw *pganalyze.RawStmt) error {
 	if err != nil {
 		return fmt.Errorf("%w: %w", ErrDisallowedStatement, err)
 	}
-	return &DisallowedStatementError{SQL: sql, Kind: kind}
+	return &DisallowedStatementError{SQL: sql, Kind: kind, Object: declaredObject(raw.GetStmt())}
 }
 
 // refusedStatement returns the text a refusal names for raw, a statement of
@@ -219,7 +224,9 @@ func (ds DesiredSchema) WithExtensionSchemas(schemas ...string) (DesiredSchema, 
 // it. Foreign keys are admitted for planning when the table they reference
 // is unqualified, or is the table itself; desired-state execution adds,
 // drops, and changes them (see docs/limitations.md). Anything else is
-// refused with a typed error.
+// refused with a typed error. A file that refuses statements and declares
+// no table beside statements that need one returns an error matching both
+// RefusedStatementsError and ErrNoCreateTable.
 func ParseDesired(sql string) (DesiredSchema, error) {
 	tree, err := pgquery.Parse(sql)
 	if err != nil {
@@ -286,7 +293,16 @@ func parseDesiredTree(source *desiredSource, stmts []fileStatement) (DesiredSche
 			}
 		}
 	}
+	// A file with no CREATE TABLE beside statements that need one, such as
+	// an index, also reports its refused statements, so its author fixes
+	// both in one edit. A file whose every statement is refused is not
+	// missing a table: removing those statements is its remedy. A refused
+	// CREATE TABLE still names the file's table, so this reports only a
+	// file that declares none.
 	if err := refused.err(); err != nil {
+		if ds.table == "" && len(ds.statements) > 0 {
+			return DesiredSchema{}, errors.Join(err, ErrNoCreateTable)
+		}
 		return DesiredSchema{}, err
 	}
 	if ds.table == "" {
