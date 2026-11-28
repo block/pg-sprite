@@ -17,7 +17,7 @@ import (
 	"github.com/block/pg-sprite/pkg/verdict"
 )
 
-// A host pool whose sessions log in as the superuser and switch to an
+// A host pool whose sessions log in as the admin and switch to an
 // ordinary role (the role connection parameter here, a login hook's
 // SET ROLE on a host) cannot read when its own sessions started:
 // pg_stat_activity shows a session's start only to a role with the
@@ -41,6 +41,15 @@ func TestCopyAndSwapRefusesAPoolThatCannotReadItsOwnStart(t *testing.T) {
 			"DROP OWNED BY "+pgx.Identifier{role}.Sanitize())
 		assert.NoError(t, err)
 	})
+	// The admin connection is not a superuser on every fixture (Supabase's
+	// postgres role is not), so it takes membership in the role to switch
+	// to it and to drop what the role owns. The role is still no member of
+	// the admin, so a session switched to it cannot read its own start.
+	// The grantee is spelled by name: the Supabase image crashes on
+	// GRANT ... TO CURRENT_USER.
+	var adminRole string
+	require.NoError(t, f.pool.QueryRow(t.Context(), "SELECT current_user").Scan(&adminRole))
+	f.exec(t, `GRANT `+pgx.Identifier{role}.Sanitize()+` TO `+pgx.Identifier{adminRole}.Sanitize())
 	// The role reads the table's catalog facts as the statement is routed,
 	// ahead of the route's own checks.
 	f.exec(t, `GRANT USAGE ON SCHEMA {schema} TO `+pgx.Identifier{role}.Sanitize())
