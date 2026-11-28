@@ -98,7 +98,15 @@ $ pg-sprite migrate --copy-and-swap --free-disk 1GiB --json \
   "cause": "copy-and-swap-pk-unsupported",
   "statement": "ALTER TABLE public.events ALTER COLUMN amount TYPE bigint",
   "table": "public.events",
-  "detail": "copy-and-swap refuses the table shape (copy-and-swap-pk-unsupported): the primary key has 0 columns; exactly one is required; to run it through copy-and-swap, add a single-column integer primary key online — over a column that already identifies each row, or over a new bigint column filled from a sequence — then run the change again, which checks the table's other shape facts, such as its replica identity and foreign keys, against copy-and-swap; the steps are at https://github.com/block/pg-sprite/blob/main/docs/primary-keys.md#add-a-primary-key-online (guidance add-integer-primary-key)",
+  "detail": "copy-and-swap refuses the table shape (copy-and-swap-pk-unsupported): the table has no primary key; exactly one smallint, integer, or bigint key column is required; add a single-column integer primary key online, then run the change again; to run it through copy-and-swap, add a single-column integer primary key online — over a column that already identifies each row, or over a new bigint column filled from a sequence — then run the change again, which checks the table's other shape facts, such as its replica identity and foreign keys, against copy-and-swap; the steps are at https://github.com/block/pg-sprite/blob/main/docs/primary-keys.md#add-a-primary-key-online (guidance add-integer-primary-key)",
+  "causes": [
+    {
+      "cause": "copy-and-swap-pk-unsupported",
+      "class": "capability-boundary",
+      "detail": "the table has no primary key; exactly one smallint, integer, or bigint key column is required",
+      "next_step": "add a single-column integer primary key online, then run the change again"
+    }
+  ],
   "guidance": "add-integer-primary-key"
 }
 ```
@@ -278,9 +286,9 @@ These tables run native changes as normal. Copy-and-swap refuses them with the s
 and the detail says what about the key it cannot use:
 
 ```text
-copy-and-swap refuses the table shape (copy-and-swap-pk-unsupported): primary-key column id has type uuid; smallint, integer, or bigint is required
-copy-and-swap refuses the table shape (copy-and-swap-pk-unsupported): the primary key has 2 columns; exactly one is required
-copy-and-swap refuses the table shape (copy-and-swap-pk-unsupported): the primary key is DEFERRABLE; a non-deferrable key is required
+copy-and-swap refuses the table shape (copy-and-swap-pk-unsupported): primary-key column id has type uuid; smallint, integer, or bigint is required; copy-and-swap doesn't key on a uuid primary key yet; make this change another way
+copy-and-swap refuses the table shape (copy-and-swap-pk-unsupported): the primary key has 2 columns; exactly one is required; copy-and-swap doesn't key on a composite primary key yet; make this change another way
+copy-and-swap refuses the table shape (copy-and-swap-pk-unsupported): the primary key is DEFERRABLE; a non-deferrable key is required; copy-and-swap doesn't key on a DEFERRABLE primary key yet; make this change another way
 ```
 
 The add-a-key recipes above do not apply: a table has only one primary key. pg-sprite has no

@@ -82,6 +82,49 @@ func TestCopySwapPreflightVerdict(t *testing.T) {
 		assert.Contains(t, v.Detail, "UNLOGGED")
 	})
 
+	t.Run("a refused shape lists every cause under its own class", func(t *testing.T) {
+		// The verdict's cause and class stay the first cause's; the list
+		// carries each cause's own class, so an environmental cause behind
+		// a capability boundary is not hidden.
+		shapeErr := &preflight.UnsupportedCopySwapShapeError{
+			Cause:  preflight.CopySwapCauseForceRLS,
+			Detail: "the table has FORCE ROW LEVEL SECURITY",
+			Causes: []preflight.CopySwapShapeCause{
+				{Cause: preflight.CopySwapCauseForceRLS, Detail: "the table has FORCE ROW LEVEL SECURITY", NextStep: "make this change another way"},
+				{Cause: preflight.CopySwapCauseReplicaIdentity, Detail: "replica identity is NOTHING", NextStep: "set REPLICA IDENTITY DEFAULT"},
+			},
+		}
+		v, err := copySwapPreflightVerdict(st, shapeErr)
+		require.NoError(t, err)
+		assert.Equal(t, verdict.ClassCapabilityBoundary, v.Class)
+		assert.Equal(t, verdict.Cause(preflight.CopySwapCauseForceRLS), v.Cause)
+		assert.Equal(t, []verdict.RefusalCause{
+			{Cause: verdict.Cause(preflight.CopySwapCauseForceRLS), Class: verdict.ClassCapabilityBoundary,
+				Detail: "the table has FORCE ROW LEVEL SECURITY", NextStep: "make this change another way"},
+			{Cause: verdict.Cause(preflight.CopySwapCauseReplicaIdentity), Class: verdict.ClassEnvironmental,
+				Detail: "replica identity is NOTHING", NextStep: "set REPLICA IDENTITY DEFAULT"},
+		}, v.Causes)
+	})
+
+	t.Run("a shape cause outside the closed set fails closed", func(t *testing.T) {
+		shapeErr := &preflight.UnsupportedCopySwapShapeError{
+			Cause:  preflight.CopySwapCauseUnlogged,
+			Detail: "the table is UNLOGGED",
+			Causes: []preflight.CopySwapShapeCause{
+				{Cause: preflight.CopySwapCauseUnlogged},
+				{Cause: "not-a-cause"},
+			},
+		}
+		_, err := copySwapPreflightVerdict(st, shapeErr)
+		require.ErrorIs(t, err, executor.ErrInvariantViolation)
+	})
+
+	t.Run("a refused environment lists no shape causes", func(t *testing.T) {
+		v, err := copySwapPreflightVerdict(st, &preflight.CopySwapEnvironmentError{Cause: preflight.CopySwapCauseDiskHeadroom})
+		require.NoError(t, err)
+		assert.Empty(t, v.Causes)
+	})
+
 	t.Run("a keyless table carries the guidance to add an integer key", func(t *testing.T) {
 		shapeErr := &preflight.UnsupportedCopySwapShapeError{
 			Cause:        preflight.CopySwapCausePKUnsupported,
