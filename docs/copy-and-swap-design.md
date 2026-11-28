@@ -254,7 +254,12 @@ shadow's name, so cutover restores them: every index, extended-statistics object
 sequence on the old table is renamed to `_pgsprite_<hash>_old_<16-hex-hash-of-dependent-name>`, and the shadow's
 corresponding dependent is then renamed to the name the source dependent held
 (`ALTER INDEX … RENAME` renames a constraint together with its index; `CHECK` constraints keep
-their names under `LIKE` and need no rename). `LIKE` keeps none of the source's index,
+their names under `LIKE` and need no rename). An extended-statistics object may live in another
+schema than its table, and `LIKE` creates every copy in the shadow's schema, so each rename
+happens in the schema the source's object lives in: the source's object takes its `_old` name
+there, and the shadow's copy is moved there with `ALTER STATISTICS … SET SCHEMA` before it takes
+the source's name; identity and owned sequences cannot leave their table's schema and need no
+such move. `LIKE` keeps none of the source's index,
 unique-constraint, or statistics names, so "corresponding" is established by **definition**, not
 by name: indexed columns or expressions, access method, operator classes, uniqueness, and
 predicate for an index; the column set and kinds for a statistics object. One difference is set
@@ -862,7 +867,8 @@ imports `pkg/schemachange`.
 3. Rename the source's indexes, extended-statistics objects, and identity sequence to their
    deterministic `_old` names, the source to `_old`, and the shadow to the source name; then
    rename the shadow's indexes and statistics objects — paired with the source's by definition —
-   to the names the source's held, restoring the constraint names with them (D8).
+   to the names the source's held, restoring the constraint names with them; a statistics object
+   keeps its own schema on both tables, the shadow's copy moved into it first (D8).
 4. Complete the D5 sequence handoff: re-own a shared `serial`/`nextval` sequence to the live
    table; for identity, drop the shadow's `nextval` default, add identity with the source
    sequence's options, rename the new sequence to the name the source's identity sequence held,

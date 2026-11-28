@@ -26,6 +26,12 @@ const (
 type DependentPair struct {
 	// Kind is the dependent's kind.
 	Kind DependentKind `json:"kind"`
+	// Schema is the schema an extended-statistics object lives in: the
+	// source's object keeps it, and the swap moves the shadow's copy into it
+	// before giving the copy SourceName, so the object stays where its
+	// definer put it even when that is not the table's schema. It is empty
+	// for an index, which always lives in its table's schema.
+	Schema string `json:"schema"`
 	// SourceName is the name the source dependent holds, which the shadow
 	// dependent takes after the swap.
 	SourceName string `json:"source_name"`
@@ -54,7 +60,10 @@ type DependentPairing struct {
 // dependent is one catalog dependent: its name and the definition it is
 // paired on.
 type dependent struct {
-	name string
+	// schema is an extended-statistics object's own schema, which need not
+	// be its table's; it is empty for an index.
+	schema string
+	name   string
 	// key is the definition rendered name-free, so two dependents with the
 	// same key would be indistinguishable once renamed.
 	key string
@@ -80,7 +89,7 @@ func pairByDefinition(kind DependentKind, source, shadow []dependent) DependentP
 			pairing.UnpairedSource = append(pairing.UnpairedSource, d.name)
 			continue
 		}
-		pairing.Pairs = append(pairing.Pairs, DependentPair{Kind: kind, SourceName: d.name, ShadowName: candidates[0]})
+		pairing.Pairs = append(pairing.Pairs, DependentPair{Kind: kind, Schema: d.schema, SourceName: d.name, ShadowName: candidates[0]})
 		free[d.key] = candidates[1:]
 	}
 	for _, d := range shadow {
@@ -231,13 +240,14 @@ func indexNames(indexes []indexEntry) []string {
 	return names
 }
 
-// dependentNames lists the dependents' names in the order read.
-func dependentNames(dependents []dependent) []string {
-	names := make([]string, 0, len(dependents))
-	for _, d := range dependents {
-		names = append(names, d.name)
+// indexesByName lists the indexes as dependents that carry only their
+// names, in the order read, for a pairing by name.
+func indexesByName(indexes []indexEntry) []dependent {
+	out := make([]dependent, 0, len(indexes))
+	for _, e := range indexes {
+		out = append(out, dependent{name: e.name})
 	}
-	return names
+	return out
 }
 
 // invalidIndexes names the indexes whose pg_index.indisvalid is false.
@@ -253,24 +263,27 @@ func invalidIndexes(indexes []indexEntry) []string {
 
 // readStatistics lists the table's extended-statistics objects as pairing
 // inputs: the sorted statistics kinds and the server's name-free column
-// list decide the definition.
+// list decide the definition. Each object carries its own schema, which
+// CREATE STATISTICS lets differ from the table's.
 func readStatistics(ctx context.Context, tx pgx.Tx, oid uint32) ([]dependent, error) {
 	// INV: CO-9 — pg_catalog-qualified like every dependent read.
 	rows, err := tx.Query(ctx, `
-		SELECT s.stxname,
+		SELECT n.nspname,
+		       s.stxname,
 		       pg_catalog.array_to_string(
 		           ARRAY(SELECT k FROM pg_catalog.unnest(s.stxkind) k ORDER BY k), ','),
 		       pg_catalog.pg_get_statisticsobjdef_columns(s.oid)
 		FROM pg_catalog.pg_statistic_ext s
+		JOIN pg_catalog.pg_namespace n ON n.oid OPERATOR(pg_catalog.=) s.stxnamespace
 		WHERE s.stxrelid OPERATOR(pg_catalog.=) $1
-		ORDER BY s.stxname`, oid)
+		ORDER BY s.stxname, n.nspname`, oid)
 	if err != nil {
 		return nil, fmt.Errorf("read extended statistics: %w", err)
 	}
 	stats, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (dependent, error) {
 		var d dependent
 		var kinds, columns string
-		if err := row.Scan(&d.name, &kinds, &columns); err != nil {
+		if err := row.Scan(&d.schema, &d.name, &kinds, &columns); err != nil {
 			return dependent{}, err
 		}
 		d.key = kinds + " ON " + columns

@@ -278,6 +278,12 @@ On this outcome a non-zero `unsettled` or `carried` is a record, not a warning: 
 The old table is dropped once the swap commits. Add `--keep-old` to keep it under its `_old`
 name for a rollback window; you drop it yourself when the window ends.
 
+The new table keeps the names the old one's indexes, constraints, and extended-statistics
+objects had, and each statistics object stays in its own schema, which can differ from the
+table's: `CREATE STATISTICS` without a schema puts the object in the first schema on the
+`search_path`. A kept old table's indexes and statistics objects carry derived
+`_pgsprite_…_old_…` names, each statistics object in the schema it was in.
+
 ## Stop, resume, and start over
 
 | You want to | Do this |
