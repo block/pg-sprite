@@ -10,6 +10,7 @@ import (
 
 	"github.com/block/pg-sprite/pkg/plan"
 	"github.com/block/pg-sprite/pkg/planner"
+	"github.com/block/pg-sprite/pkg/preflight"
 	"github.com/block/pg-sprite/pkg/router"
 	"github.com/block/pg-sprite/pkg/schemadiff"
 	"github.com/block/pg-sprite/pkg/statement"
@@ -747,6 +748,65 @@ func TestDryRunTextNotNullWithoutDefaultRefusalGivesTheManualPath(t *testing.T) 
 	assert.NotContains(t, text, "knows no safe path")
 }
 
+// A NOT NULL column that takes its NOT NULL from its domain gets help that
+// names the domain and says to use its base type, since neither manual
+// path of a spelled NOT NULL exists for it; a spelled NOT NULL beside it
+// still gets the shared help.
+func TestDryRunTextNotNullFromItsDomainNamesTheDomain(t *testing.T) {
+	report := plan.NewReport(plan.SourceAlter)
+	report.Schema, report.Table, report.ServerVersion = "app", "customers", "16.10"
+	report.Disposition = router.DispositionRefuse
+	report.Statements = append(report.Statements, plan.Statement{
+		SQL:         "ALTER TABLE app.customers ADD COLUMN qty app.positive_qty, ADD COLUMN plan text NOT NULL",
+		Route:       planner.RouteRefuse,
+		Disposition: router.DispositionRefuse,
+		Reason:      verdict.ReasonUnsupportedStatement,
+		Class:       verdict.ClassCapabilityBoundary,
+		Decisions: []planner.Decision{{
+			Operation:       "ADD COLUMN qty",
+			Route:           planner.RouteRefuse,
+			Reason:          planner.ReasonNotNullWithoutDefault,
+			NotNullFromType: "app.positive_qty",
+		}, {
+			Operation: "ADD COLUMN plan",
+			Route:     planner.RouteRefuse,
+			Reason:    planner.ReasonNotNullWithoutDefault,
+		}},
+	})
+
+	var out strings.Builder
+	require.NoError(t, writeDryRunText(&out, palette{}, report))
+	text := strings.Join(strings.Fields(out.String()), " ")
+	assert.Equal(t, 1, strings.Count(text, "help: "+planner.NotNullFromTypeHelp("app.positive_qty")))
+	assert.Equal(t, 1, strings.Count(text, "help: "+planner.NotNullWithoutDefaultHelp))
+}
+
+// An added column of a domain with constraints needs a backend this build
+// does not carry; the dry run says which domain forces the rewrite and the
+// base-type path that avoids it.
+func TestDryRunTextConstrainedDomainNamesTheBaseTypePath(t *testing.T) {
+	report := plan.NewReport(plan.SourceAlter)
+	report.Schema, report.Table, report.ServerVersion = "app", "customers", "16.10"
+	report.Disposition = router.DispositionUnavailable
+	report.Statements = append(report.Statements, plan.Statement{
+		SQL:         "ALTER TABLE app.customers ADD COLUMN qty app.positive_qty DEFAULT 1",
+		Route:       planner.RouteCopyAndSwap,
+		Disposition: router.DispositionUnavailable,
+		Backend:     router.BackendCopyAndSwap,
+		Decisions: []planner.Decision{{
+			Operation:       "ADD COLUMN qty",
+			Route:           planner.RouteCopyAndSwap,
+			Reason:          planner.ReasonTypeRewrite,
+			ConstrainedType: "app.positive_qty",
+		}},
+	})
+
+	var out strings.Builder
+	require.NoError(t, writeDryRunText(&out, palette{}, report))
+	text := strings.Join(strings.Fields(out.String()), " ")
+	assert.Equal(t, 1, strings.Count(text, "help: "+planner.ConstrainedTypeHelp("app.positive_qty")))
+}
+
 // The refusal sentence explains the first refused operation, the same one
 // the run's verdict explains, even when a later operation is refused
 // because views read its column; that operation's views still appear in
@@ -919,10 +979,11 @@ func TestDryRunTextTrimsServerVersionBanner(t *testing.T) {
 // A refused foreign-key drop says in words why it is not applied
 // declaratively and names the one remedy its cause calls for, so the reader
 // of the diff knows what to change. A report with no cause, such as one
-// decoded from JSON, names both.
+// decoded from JSON, names every remedy.
 func TestDryRunTextDeclarativeForeignKeyRefusalDisclosesUnsupported(t *testing.T) {
 	const (
-		changed      = "desired-state apply does not drop this foreign key: the file changes it under the same name on a partitioned table or in a plan that also retypes a column or drops one beside an added column that may rewrite the table, which would leave writes checked against no key until the new one is added, so declare the changed key under a new name"
+		changed      = "desired-state apply does not drop this foreign key: the file changes it under the same name on a partitioned table, which would leave writes checked against no key until the new one is added, so declare the changed key under a new name"
+		columnFirst  = "desired-state apply does not drop this foreign key: the plan changes a column too, so it would drop this key before adding the new one, and writes in between would be checked against no key. Apply the column change on its own first, then the foreign key change"
 		undeclarable = "desired-state apply does not drop this foreign key: a desired file cannot declare it, since it references another schema or its own table through a standalone unique index, so to remove it, run the statement with pg-sprite migrate --alter"
 	)
 	for _, tt := range []struct {
@@ -931,9 +992,12 @@ func TestDryRunTextDeclarativeForeignKeyRefusalDisclosesUnsupported(t *testing.T
 		want  string
 	}{
 		{"a key changed under the same name", verdict.CauseChangedForeignKey, changed},
+		{"a key a column change drops first", verdict.CauseColumnFirstForeignKey, columnFirst},
 		{"a key a desired file cannot declare", verdict.CauseUndeclarableForeignKey, undeclarable},
-		{"a refusal with no cause", "", "desired-state apply does not drop this foreign key: either the file changes it under the same name on a partitioned table or in a plan that also retypes a column or drops one beside an added column that may rewrite the table, which would leave writes checked against no key until the new one is added, so declare the changed key under a new name; " +
-			"or a desired file cannot declare it, since it references another schema or its own table through a standalone unique index, so to remove it, run the statement with pg-sprite migrate --alter"},
+		{"a refusal with no cause", "", "desired-state apply does not drop this foreign key. " +
+			"If the file changes it under the same name on a partitioned table, the drop would leave writes checked against no key until the new one is added, so declare the changed key under a new name; " +
+			"if the plan also retypes a column, or drops one beside an added column that may rewrite the table, it would drop this key before adding the new one, so apply the column change on its own first, then the foreign key change; " +
+			"if a desired file cannot declare it, since it references another schema or its own table through a standalone unique index, run the statement with pg-sprite migrate --alter to remove it"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			report := plan.NewReport(plan.SourceDiff)
@@ -959,4 +1023,36 @@ func TestDryRunTextDeclarativeForeignKeyRefusalDisclosesUnsupported(t *testing.T
 			}
 		})
 	}
+}
+
+// A column add refused at the column limit says why in the refusal
+// sentence and in each add's own line, naming the partition that has used
+// every number, and every such add of a statement shares one help line with
+// that partition's rebuild.
+func TestDryRunTextColumnLimitRefusal(t *testing.T) {
+	numbers := &preflight.ColumnNumbers{Fullest: []preflight.FullTable{{Name: `"app"."events_1"`, Partition: true}}}
+	report := plan.NewReport(plan.SourceAlter)
+	report.Schema, report.Table, report.ServerVersion = "app", "events", "16.10"
+	report.Disposition = router.DispositionRefuse
+	report.Statements = append(report.Statements, plan.Statement{
+		SQL:         "ALTER TABLE app.events ADD COLUMN kind text, ADD COLUMN note text",
+		Route:       planner.RouteRefuse,
+		Disposition: router.DispositionRefuse,
+		Reason:      verdict.ReasonUnsupportedStatement,
+		Class:       verdict.ClassCapabilityBoundary,
+		Decisions: []planner.Decision{
+			{Operation: "ADD COLUMN kind", Route: planner.RouteRefuse, Reason: planner.ReasonColumnLimit, ColumnLimit: numbers},
+			{Operation: "ADD COLUMN note", Route: planner.RouteRefuse, Reason: planner.ReasonColumnLimit, ColumnLimit: numbers},
+		},
+	})
+
+	var out strings.Builder
+	require.NoError(t, writeDryRunText(&out, palette{}, report))
+	text := strings.Join(strings.Fields(out.String()), " ")
+	assert.Contains(t, text, `error[unsupported-statement]: refused — ADD COLUMN kind adds a column to a table whose partition "app"."events_1" has used all 1600 of PostgreSQL's column numbers, and a dropped column keeps its number until the table is rebuilt`)
+	assert.Contains(t, text, `note[column-limit]: ADD COLUMN note — adds a column to a table whose partition "app"."events_1" has used all 1600 of PostgreSQL's column numbers; a dropped column keeps its number until the table is rebuilt`)
+	assert.Equal(t, 1, strings.Count(text, "help: "+planner.ColumnLimitHelp(numbers)))
+	assert.Contains(t, text, `help: copy partition "app"."events_1" into a new table`)
+	assert.Contains(t, text, onlineDDLReferenceURL+"#column-limit")
+	assert.NotContains(t, text, "knows no safe path")
 }

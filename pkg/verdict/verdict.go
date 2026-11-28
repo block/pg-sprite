@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/block/pg-sprite/pkg/preflight"
 	"github.com/block/pg-sprite/pkg/refusal"
 	"github.com/block/pg-sprite/pkg/suggest"
 )
@@ -529,18 +530,31 @@ const (
 	// decode.SlotLagWALRetainedHardLimit's.
 	CauseSlotLagWALRetainedHardLimit Cause = "wal-retained-hard-limit"
 	// CauseChangedForeignKey: under ReasonDeclarativeForeignKey, the plan
-	// drops a foreign key it changes under the same name before the new key
-	// is added, because the two cannot share one statement: the table is
-	// partitioned, or the plan also retypes a column or drops one beside an
-	// added column that may rewrite the table. Declaring the
-	// changed key under a new name adds it before the old one is dropped.
+	// drops a foreign key it changes under the same name on a partitioned
+	// table before the new key is added, because the server refuses a
+	// NOT VALID foreign key there and the two cannot share one statement.
+	// Declaring the changed key under a new name adds it before the old one
+	// is dropped.
 	CauseChangedForeignKey Cause = "changed-foreign-key"
+	// CauseColumnFirstForeignKey: under ReasonDeclarativeForeignKey, the plan
+	// drops a foreign key ahead of the key it adds or validates because it
+	// also retypes a column, or drops one beside an added column that may
+	// rewrite the table, and such a plan runs its drops first. A new name for
+	// the key does not help; applying the column change on its own first,
+	// and the foreign key change after it, does.
+	CauseColumnFirstForeignKey Cause = "column-first-foreign-key"
 	// CauseUndeclarableForeignKey: under ReasonDeclarativeForeignKey, the
 	// plan drops a live foreign key a desired file cannot declare, one into
 	// another schema or one from a table to itself through a standalone
 	// unique index, so the diff plans its drop whatever the file says. The
 	// imperative front door removes it.
 	CauseUndeclarableForeignKey Cause = "undeclarable-foreign-key"
+	// CausePinnedRefusedPreview: under ReasonPlanFingerprintMismatch, the
+	// pinned fingerprint is the one a desired-state dry run gives its refused
+	// preview of a destructive plan, which no run executes. Nothing changed
+	// since the review; the operator pinned the wrong value, and the detail
+	// names the plan's own fingerprint to pin instead.
+	CausePinnedRefusedPreview Cause = "pinned-refused-preview"
 )
 
 // Verdict is the structured outcome of one migrate invocation.
@@ -741,6 +755,24 @@ type Verdict struct {
 	// the plan report's partition-key decision carries. Empty for every
 	// other verdict.
 	PartitionKeyTables []string `json:"partition_key_tables,omitempty"`
+	// NotNullFromType is the added column's type, as the statement spells
+	// it with every identifier quoted, when a not-null-without-default
+	// refusal's column is NOT NULL only because that type, a domain, makes
+	// it so. The same value the plan report's refused decision carries.
+	// Empty for every other verdict.
+	NotNullFromType string `json:"not_null_from_type,omitempty"`
+	// ConstrainedType is the added column's type, as the statement spells
+	// it with every identifier quoted, when a backend-unavailable refusal
+	// is forced by adding a column of a domain with constraints, which
+	// PostgreSQL checks against every row by rewriting the table. The same
+	// value the plan report's type-rewrite decision carries. Empty for
+	// every other verdict.
+	ConstrainedType string `json:"constrained_type,omitempty"`
+	// ColumnLimit is how many column numbers the table had free before a
+	// column-limit refusal's change, and the tables that have used the
+	// most numbers: the ones to rebuild. The same value the plan report's
+	// column-limit decision carries. Nil for every other verdict.
+	ColumnLimit *preflight.ColumnNumbers `json:"column_limit,omitempty"`
 	// ExecutedSQL is the ordered SQL the engine actually ran and committed.
 	// On an executed verdict it is the substituted safer native sequence
 	// (empty when the submitted form ran as-is — a non-empty value is what
@@ -942,7 +974,9 @@ func (v Verdict) String() string {
 	if v.Cause != CauseNone {
 		fmt.Fprintf(&b, "\n  cause:     %s", v.Cause)
 	}
-	fmt.Fprintf(&b, "\n  statement: %s", v.Statement)
+	if v.Statement != "" {
+		fmt.Fprintf(&b, "\n  statement: %s", v.Statement)
+	}
 	if v.Attempts > 0 {
 		fmt.Fprintf(&b, "\n  attempts:  %d", v.Attempts)
 	}
