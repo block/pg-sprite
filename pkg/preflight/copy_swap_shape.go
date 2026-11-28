@@ -378,9 +378,10 @@ func RecheckCopySwapShape(ctx context.Context, tx pgx.Tx, target CopySwapTarget)
 // dependents of the table's OID or its row type, less the objects that are
 // the table's own (an auto or internal edge back to it: indexes,
 // constraints, owned sequences, triggers, policies, defaults) and less the
-// foreign keys referencing the table and the dependent views' rules, which
-// their own causes name, so a refusal that reports every cause names each
-// object once. Each is described the way pg_describe_object renders it. Every
+// foreign keys referencing the table, the dependent views' rules, and the
+// table's inheritance children, which their own causes name, so a refusal
+// that reports every cause names each object once. A foreign key from the
+// table to itself is named once, as one that leaves it. Each is described the way pg_describe_object renders it. Every
 // catalog name is pg_catalog-qualified so the facts resolve to the real
 // catalog whatever search_path the session carries.
 func gatherCopySwapShapeFacts(ctx context.Context, db rowQuerier, schema, table string) (copySwapShapeFacts, error) {
@@ -415,7 +416,8 @@ func gatherCopySwapShapeFacts(ctx context.Context, db rowQuerier, schema, table 
 		                  FROM pg_catalog.pg_constraint k
 		                  JOIN pg_catalog.pg_class r ON r.oid OPERATOR(pg_catalog.=) k.conrelid
 		                  JOIN pg_catalog.pg_namespace rn ON rn.oid OPERATOR(pg_catalog.=) r.relnamespace
-		                 WHERE k.confrelid OPERATOR(pg_catalog.=) c.oid AND k.contype OPERATOR(pg_catalog.=) 'f') fk),
+		                 WHERE k.confrelid OPERATOR(pg_catalog.=) c.oid AND k.contype OPERATOR(pg_catalog.=) 'f'
+		                   AND k.conrelid OPERATOR(pg_catalog.<>) c.oid) fk),
 		       (SELECT COALESCE(pg_catalog.array_agg(t.tgname::pg_catalog.text ORDER BY t.tgname), '{}')
 		          FROM pg_catalog.pg_trigger t
 		         WHERE t.tgrelid OPERATOR(pg_catalog.=) c.oid
@@ -459,6 +461,11 @@ func gatherCopySwapShapeFacts(ctx context.Context, db rowQuerier, schema, table 
 		                                      AND fk.oid OPERATOR(pg_catalog.=) d.objid
 		                                      AND fk.contype OPERATOR(pg_catalog.=) 'f'
 		                                      AND fk.confrelid OPERATOR(pg_catalog.=) c.oid)
+		                   AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_inherits ih
+		                                    WHERE d.classid OPERATOR(pg_catalog.=) 'pg_catalog.pg_class'::pg_catalog.regclass
+		                                      AND d.refclassid OPERATOR(pg_catalog.=) 'pg_catalog.pg_class'::pg_catalog.regclass
+		                                      AND ih.inhrelid OPERATOR(pg_catalog.=) d.objid
+		                                      AND ih.inhparent OPERATOR(pg_catalog.=) c.oid)
 		                   AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_rewrite vr
 		                                     JOIN pg_catalog.pg_class v ON v.oid OPERATOR(pg_catalog.=) vr.ev_class
 		                                    WHERE d.classid OPERATOR(pg_catalog.=) 'pg_catalog.pg_rewrite'::pg_catalog.regclass

@@ -387,8 +387,10 @@ func copySwapPreflightVerdict(st statement.Statement, err error) (verdict.Verdic
 		return verdict.Verdict{}, err
 	}
 	if shape.NoPrimaryKey {
+		// The first cause's next step already says to add the key, so the
+		// detail only links the steps rather than saying it again.
 		v.Guidance = suggest.GuidanceAddIntegerPrimaryKey
-		v.Detail += "; to run it through copy-and-swap, " + manualPath(v.Guidance)
+		v.Detail += "; the steps to add one online are at " + suggest.PrimaryKeysGuideURL + " (guidance " + string(v.Guidance) + ")"
 	}
 	return v, nil
 }

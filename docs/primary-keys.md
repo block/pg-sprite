@@ -98,13 +98,13 @@ $ pg-sprite migrate --copy-and-swap --free-disk 1GiB --json \
   "cause": "copy-and-swap-pk-unsupported",
   "statement": "ALTER TABLE public.events ALTER COLUMN amount TYPE bigint",
   "table": "public.events",
-  "detail": "copy-and-swap refuses the table shape (copy-and-swap-pk-unsupported): the table has no primary key; exactly one smallint, integer, or bigint key column is required; add a single-column integer primary key online, then run the change again; to run it through copy-and-swap, add a single-column integer primary key online — over a column that already identifies each row, or over a new bigint column filled from a sequence — then run the change again, which checks the table's other shape facts, such as its replica identity and foreign keys, against copy-and-swap; the steps are at https://github.com/block/pg-sprite/blob/main/docs/primary-keys.md#add-a-primary-key-online (guidance add-integer-primary-key)",
+  "detail": "copy-and-swap refuses the table shape (copy-and-swap-pk-unsupported): the table has no primary key; exactly one smallint, integer, or bigint key column is required; add a single-column integer primary key online; the steps to add one online are at https://github.com/block/pg-sprite/blob/main/docs/primary-keys.md#add-a-primary-key-online (guidance add-integer-primary-key)",
   "causes": [
     {
       "cause": "copy-and-swap-pk-unsupported",
       "class": "capability-boundary",
       "detail": "the table has no primary key; exactly one smallint, integer, or bigint key column is required",
-      "next_step": "add a single-column integer primary key online, then run the change again"
+      "next_step": "add a single-column integer primary key online"
     }
   ],
   "guidance": "add-integer-primary-key"

@@ -27,7 +27,9 @@ const anotherWay = "make this change another way"
 // scope, at most one per cause, or none when the shape is supported.
 // Whole-table facts are decided before key and dependent facts, so the
 // first cause, the one a single-cause consumer reads, is the one that needs
-// the largest change.
+// the largest change. The replica identity is decided last: a NOTHING
+// identity is the one environmental cause, so it leads, and sets the
+// verdict's class, only when no capability boundary refuses the table too.
 func refuseCopySwapShape(f copySwapShapeFacts) []CopySwapShapeCause {
 	// INV: RF-1, RF-2 — every decider runs, and any cause refuses the
 	// table; reporting them all changes what is said, not what is admitted.
@@ -37,13 +39,13 @@ func refuseCopySwapShape(f copySwapShapeFacts) []CopySwapShapeCause {
 		refuseForceRLS,
 		refusePartitioned,
 		refusePrimaryKey,
-		refuseReplicaIdentity,
 		refuseForeignKeys,
 		refuseTriggers,
 		refuseDependentViews,
 		refusePublications,
 		refuseSubscriptions,
 		refuseDependents,
+		refuseReplicaIdentity,
 	} {
 		if cause, refused := decide(f); refused {
 			causes = append(causes, cause)
@@ -101,7 +103,7 @@ func refusePrimaryKey(f copySwapShapeFacts) (CopySwapShapeCause, bool) {
 	switch {
 	case f.pkColumns == 0:
 		return refuse("the table has no primary key; exactly one smallint, integer, or bigint key column is required",
-			"add a single-column integer primary key online, then run the change again")
+			"add a single-column integer primary key online")
 	case f.pkColumns != 1:
 		return refuse(fmt.Sprintf("the primary key has %d columns; exactly one is required", f.pkColumns),
 			"copy-and-swap doesn't key on a composite primary key yet; "+anotherWay)
@@ -132,7 +134,7 @@ func refuseReplicaIdentity(f copySwapShapeFacts) (CopySwapShapeCause, bool) {
 		return CopySwapShapeCause{
 			Cause:  CopySwapCauseReplicaIdentity,
 			Detail: "replica identity is NOTHING; DEFAULT or FULL is required",
-			NextStep: "run ALTER TABLE ... REPLICA IDENTITY DEFAULT with a short lock_timeout, then run the change again: " +
+			NextStep: "run ALTER TABLE ... REPLICA IDENTITY DEFAULT with a short lock_timeout: " +
 				"it changes only the catalog, under a brief ACCESS EXCLUSIVE lock",
 		}, true
 	default:

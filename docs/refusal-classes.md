@@ -195,7 +195,10 @@ column reads the same token off the verdict, and its `class` is the class fixed 
 completeness test). A shape refusal's verdict also carries `causes`: every shape cause, the
 verdict's own `cause` first, each with its `cause`, `class`, `detail`, and `next_step`, so a
 table with several shapes outside the route has all of them reported by one run. `class` and `cause` stay
-the first cause's, so a consumer that reads only those is unchanged.
+the first cause's, so a consumer that reads only those is unchanged, and they stay the verdict's
+routing authority; `causes` is for showing each cause. The shape check decides the replica identity
+last, so the verdict's class is `environmental` only when a `NOTHING` replica identity is the table's
+one cause, never while a capability boundary is listed beside it.
 
 | `CopySwapRefusalCause` | What the refusal says | `class` | Why |
 | --- | --- | --- | --- |

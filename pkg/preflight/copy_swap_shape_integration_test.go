@@ -374,6 +374,47 @@ func TestCheckCopySwapShapeRefusesPartitioningAndInheritance(t *testing.T) {
 	requireCopySwapCause(t, err, preflight.CopySwapCausePartitioned)
 }
 
+// An inheritance parent is refused for its tree alone: its child, which
+// the catalog records as a dependent of the parent, is not named a second
+// time as a generic dependent.
+func TestCheckCopySwapShapeNamesAnInheritanceChildOnce(t *testing.T) {
+	f := newCopySwapShapeFixture(t)
+	f.exec(t, `
+		CREATE TABLE %s.base (
+			id bigint PRIMARY KEY
+		)`)
+	f.exec(t, `
+		CREATE TABLE %s.derived (
+			extra text
+		) INHERITS (%[1]s.base)`)
+
+	_, err := f.check(t, "base")
+	var shapeErr *preflight.UnsupportedCopySwapShapeError
+	require.ErrorAs(t, err, &shapeErr)
+	require.Len(t, shapeErr.Causes, 1, "the child is named by the tree cause only: %v", shapeErr.Causes)
+	assert.Equal(t, preflight.CopySwapCausePartitioned, shapeErr.Causes[0].Cause)
+}
+
+// A foreign key from a table to itself is one foreign key: it is named once,
+// as one that leaves the table, and counted in the singular.
+func TestCheckCopySwapShapeNamesASelfReferencingForeignKeyOnce(t *testing.T) {
+	f := newCopySwapShapeFixture(t)
+	f.exec(t, `
+		CREATE TABLE %s.tree (
+			id bigint PRIMARY KEY,
+			parent_id bigint,
+			CONSTRAINT tree_parent_fk FOREIGN KEY (parent_id) REFERENCES %[1]s.tree (id)
+		)`)
+
+	_, err := f.check(t, "tree")
+	var shapeErr *preflight.UnsupportedCopySwapShapeError
+	require.ErrorAs(t, err, &shapeErr)
+	require.Len(t, shapeErr.Causes, 1)
+	assert.Equal(t, preflight.CopySwapCauseForeignKeys, shapeErr.Causes[0].Cause)
+	assert.Equal(t, "1 foreign key leaves it: tree_parent_fk to "+f.schema+".tree", shapeErr.Causes[0].Detail)
+	assert.Contains(t, shapeErr.Causes[0].NextStep, "rather than drop it for the run")
+}
+
 // The proof-free partition check a dry run calls returns the shape check's
 // own refusal for every member of a partition or inheritance tree, and
 // nothing for a table outside one: a keyless table, which the shape check

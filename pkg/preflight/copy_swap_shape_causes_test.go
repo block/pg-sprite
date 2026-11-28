@@ -111,8 +111,11 @@ func TestReplicaIdentityNextStepsNameTheSafeChange(t *testing.T) {
 	f.replicaIdentity = "n"
 	c := onlyCause(t, f)
 	assert.Equal(t, CopySwapCauseReplicaIdentity, c.Cause)
-	assert.Equal(t, "run ALTER TABLE ... REPLICA IDENTITY DEFAULT with a short lock_timeout, then run the change again: "+
+	assert.Equal(t, "run ALTER TABLE ... REPLICA IDENTITY DEFAULT with a short lock_timeout: "+
 		"it changes only the catalog, under a brief ACCESS EXCLUSIVE lock", c.NextStep)
+
+	f.replicaIdentity = "f"
+	assert.Empty(t, refuseCopySwapShape(f), "a FULL identity logs the whole old row, which the decoder keys on")
 
 	f.replicaIdentity = "i"
 	f.replicaIdentityIndex = "orders_code_idx"
@@ -130,7 +133,7 @@ func TestPrimaryKeyNextSteps(t *testing.T) {
 	f.pkColumns = 0
 	c := onlyCause(t, f)
 	assert.Equal(t, "the table has no primary key; exactly one smallint, integer, or bigint key column is required", c.Detail)
-	assert.Equal(t, "add a single-column integer primary key online, then run the change again", c.NextStep)
+	assert.Equal(t, "add a single-column integer primary key online", c.NextStep)
 
 	f = supportedCopySwapShape()
 	f.pkType = "uuid"

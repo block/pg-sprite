@@ -140,6 +140,57 @@ func TestPublicationsOtherThanEngineKeepsEveryNameButTheExactOne(t *testing.T) {
 	assert.Empty(t, publicationsOtherThanEngine(nil, engine))
 }
 
+// Every cause a table can have is reported in the one decision order. The
+// order fixes the primary cause, and with it the verdict's class, the
+// NoPrimaryKey mark, and the guidance: whole-table facts first, then the
+// key, then the dependents, and the replica identity last, so its
+// environmental class leads only when nothing else refuses the table.
+func TestRefuseCopySwapShapeReportsEveryCauseInDecisionOrder(t *testing.T) {
+	f := supportedCopySwapShape()
+	f.relpersistence = "u"
+	f.forceRLS = true
+	f.relkind = "p"
+	f.pkType = "uuid"
+	f.replicaIdentity = "n"
+	f.foreignKeysIn = []string{"lines_order_fk on public.lines"}
+	f.triggers = []string{"touch_row"}
+	f.dependentViews = []string{"view public.totals"}
+	f.publications = []string{"analytics"}
+	f.subscriptions = []string{"sub_orders"}
+	f.dependents = []string{"function public.count_rows()"}
+	assert.Equal(t, []CopySwapRefusalCause{
+		CopySwapCauseUnlogged,
+		CopySwapCauseForceRLS,
+		CopySwapCausePartitioned,
+		CopySwapCausePKUnsupported,
+		CopySwapCauseForeignKeys,
+		CopySwapCauseTriggers,
+		CopySwapCauseDependentViews,
+		CopySwapCausePublicationMember,
+		CopySwapCauseSubscriptionTarget,
+		CopySwapCauseDependents,
+		CopySwapCauseReplicaIdentity,
+	}, causesOf(f))
+
+	keyless := supportedCopySwapShape()
+	keyless.pkColumns = 0
+	keyless.replicaIdentity = "n"
+	var shapeErr *UnsupportedCopySwapShapeError
+	require.ErrorAs(t, copySwapShapeError(keyless), &shapeErr)
+	assert.Equal(t, CopySwapCausePKUnsupported, shapeErr.Cause, "the key leads a keyless table whose identity is also NOTHING")
+	assert.True(t, shapeErr.NoPrimaryKey)
+}
+
+// A plain table that has inheritance children, though it inherits from
+// nothing, is part of an inheritance tree.
+func TestRefusePartitionedRefusesAnInheritanceParent(t *testing.T) {
+	f := supportedCopySwapShape()
+	f.hasSubclass = true
+	c := onlyCause(t, f)
+	assert.Equal(t, CopySwapCausePartitioned, c.Cause)
+	assert.Equal(t, "the table is part of an inheritance tree", c.Detail)
+}
+
 // Whole-table facts decide before key and dependent facts: a table that is
 // both UNLOGGED and keyless reports the durability cause first, and a
 // forced-RLS table with a foreign key reports the security cause first.
