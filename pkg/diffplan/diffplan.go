@@ -216,7 +216,7 @@ func refusePublishedWithoutKey(ctx context.Context, pool *pgxpool.Pool, schema s
 		return fmt.Errorf("check whether a publication publishes new table %s.%s: %w", schema, ds.Table(), err)
 	}
 	if len(publications) > 0 {
-		refused[0] = &executor.CreateShapeError{Cause: executor.CreateShapePublishedWithoutKey}
+		refused[0] = &executor.CreateShapeError{Cause: executor.CreateShapePublishedWithoutKey, Publications: publications}
 	}
 	return nil
 }

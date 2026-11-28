@@ -8,6 +8,7 @@ package plan
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"hash"
 
@@ -247,6 +248,12 @@ type Statement struct {
 	// report can name the remedy too. Explanatory, so it is not part of the
 	// fingerprint.
 	RefusalCause verdict.Cause `json:"refusal_cause,omitempty"`
+	// Publications names, sorted, the publications that would publish a new
+	// table's updates or deletes, on a CREATE TABLE refused with the
+	// published-without-key cause, so the operator learns which publication
+	// the target has that another database may not. Empty otherwise.
+	// Explanatory, so it is not part of the fingerprint.
+	Publications []string `json:"publications,omitempty"`
 	// Decisions are the planner's per-operation classifications.
 	Decisions []planner.Decision `json:"decisions"`
 	// ExecSQL is the ordered SQL the native backend would run — the safer
@@ -576,9 +583,13 @@ func RefuseUnsupportedCreateShape(report *Report, refused []error) error {
 	}
 	causes := make([]executor.CreateShapeCause, len(refused))
 	refusals := make([]verdict.Refusal, len(refused))
+	publications := make([][]string, len(refused))
 	for i, err := range refused {
 		if err == nil {
 			continue
+		}
+		if shapeErr, ok := errors.AsType[*executor.CreateShapeError](err); ok {
+			publications[i] = shapeErr.Publications
 		}
 		causes[i] = executor.CreateShapeCauseOf(err)
 		if causes[i] == "" {
@@ -593,6 +604,14 @@ func RefuseUnsupportedCreateShape(report *Report, refused []error) error {
 	refuseStatements(report, func(i int) (verdict.Refusal, executor.CreateShapeCause) {
 		return refusals[i], causes[i]
 	})
+	for i := range report.Statements {
+		// Only the refusal that set the statement's cause names its
+		// publications; an earlier refusal keeps the statement as it was.
+		st := &report.Statements[i]
+		if st.Cause == executor.CreateShapePublishedWithoutKey && causes[i] == st.Cause {
+			st.Publications = publications[i]
+		}
+	}
 	return nil
 }
 

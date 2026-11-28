@@ -10,6 +10,8 @@ package executor
 import (
 	"errors"
 	"fmt"
+	"strconv"
+	"strings"
 
 	"github.com/block/pg-sprite/pkg/refusal"
 )
@@ -136,16 +138,26 @@ func (c CreateShapeCause) Description() string {
 }
 
 // CreateShapeError identifies a create-shape refusal. Name is populated only
-// when Cause is CreateShapeDuplicateName.
+// when Cause is CreateShapeDuplicateName, and Publications only when Cause is
+// CreateShapePublishedWithoutKey, where it names the publications, sorted,
+// that would publish the new table's updates or deletes.
 type CreateShapeError struct {
-	Cause CreateShapeCause
-	Name  string
+	Cause        CreateShapeCause
+	Name         string
+	Publications []string
 }
 
 // Error renders the create-shape refusal for a human reader.
 func (e *CreateShapeError) Error() string {
-	if e.Cause == CreateShapeDuplicateName && e.Name != "" {
+	switch {
+	case e.Cause == CreateShapeDuplicateName && e.Name != "":
 		return fmt.Sprintf("%s: %q", e.Cause.Description(), e.Name)
+	case e.Cause == CreateShapePublishedWithoutKey && len(e.Publications) > 0:
+		quoted := make([]string, len(e.Publications))
+		for i, name := range e.Publications {
+			quoted[i] = strconv.Quote(name)
+		}
+		return fmt.Sprintf("%s: publishing it: %s", e.Cause.Description(), strings.Join(quoted, ", "))
 	}
 	return e.Cause.Description()
 }

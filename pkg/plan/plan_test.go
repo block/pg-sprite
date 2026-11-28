@@ -1129,8 +1129,9 @@ func TestFingerprintCoversExecutionNotExplanation(t *testing.T) {
 	explained.Cause = executor.CreateShapePartitionOf
 	explained.ReplacedBy = "t_c_idx_new"
 	explained.UniquenessKeptBy = "t_c_key"
+	explained.Publications = []string{"cdc"}
 	assert.Equal(t, base, plan.Fingerprint([]plan.Statement{explained, b}),
-		"decisions, kind, destructive, guidance, reason, cause, replaced_by, and uniqueness_kept_by are explanatory: identity unchanged")
+		"decisions, kind, destructive, guidance, reason, cause, replaced_by, uniqueness_kept_by, and publications are explanatory: identity unchanged")
 
 	assert.NotEqual(t, base, plan.Fingerprint([]plan.Statement{b, a}),
 		"statement order is part of identity")

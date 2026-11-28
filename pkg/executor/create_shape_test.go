@@ -163,3 +163,12 @@ func TestEveryCreateShapeCauseNamesItsClass(t *testing.T) {
 	}
 	assert.Empty(t, executor.CreateShapeCause("not-a-cause").Class())
 }
+
+// A published-without-key refusal names the publications that would publish
+// the table, since they are what one database has and another may not.
+func TestCreateShapeErrorNamesThePublications(t *testing.T) {
+	err := &executor.CreateShapeError{Cause: executor.CreateShapePublishedWithoutKey, Publications: []string{"audit", "cdc"}}
+	assert.Equal(t, executor.CreateShapePublishedWithoutKey.Description()+`: publishing it: "audit", "cdc"`, err.Error())
+	assert.Equal(t, executor.CreateShapePublishedWithoutKey.Description(),
+		(&executor.CreateShapeError{Cause: executor.CreateShapePublishedWithoutKey}).Error())
+}

@@ -564,6 +564,7 @@ func TestPlanMissingTableRefusesAPublishedTableWithoutAPrimaryKey(t *testing.T) 
 	require.Len(t, report.Statements, 2)
 	assert.Equal(t, router.DispositionRefuse, report.Statements[0].Disposition)
 	assert.Equal(t, executor.CreateShapePublishedWithoutKey, report.Statements[0].Cause)
+	assert.Equal(t, []string{"cdc"}, report.Statements[0].Publications, "the insert-only publication is not named")
 	assert.Equal(t, verdict.ClassByDesign, report.Statements[0].Class)
 	assert.Equal(t, router.DispositionExecute, report.Statements[1].Disposition, "only the CREATE TABLE is refused")
 
@@ -603,6 +604,7 @@ func TestPlanMissingTableRefusesATableWithoutAPrimaryKeyInAPublishedSchema(t *te
 	assert.Equal(t, router.DispositionRefuse, report.Disposition)
 	require.NotEmpty(t, report.Statements)
 	assert.Equal(t, executor.CreateShapePublishedWithoutKey, report.Statements[0].Cause)
+	assert.Equal(t, []string{"schema_cdc"}, report.Statements[0].Publications)
 }
 
 // A greenfield plan must state execution order even when the desired file
