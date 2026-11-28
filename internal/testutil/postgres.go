@@ -99,9 +99,12 @@ var schemaSeq atomic.Int64
 
 // NewDatabase creates a unique throwaway database on the server at serverURL,
 // sets it up for cleanup, and returns a URL that connects to it. Throwaway
-// schemas do not isolate pg_stat_activity, so a test that must observe an
-// exact session set (e.g. none) on a shared server gets a database of its
-// own. serverURL must be in URL form (postgres://...), which StartPostgres
+// schemas do not isolate pg_stat_activity or the system catalogs, so a
+// test on a shared server gets a database of its own when it must observe
+// an exact session set (e.g. none), or when it plans a change whose
+// preflight probe creates a temporary table under a lock_timeout too short
+// to wait out another package's catalog churn, such as an ADD COLUMN.
+// serverURL must be in URL form (postgres://...), which StartPostgres
 // always returns.
 func NewDatabase(t *testing.T, serverURL string) string {
 	t.Helper()
