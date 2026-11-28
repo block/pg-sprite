@@ -132,8 +132,11 @@ func probeFillsNull(ctx context.Context, tx pgx.Tx, probeTable, probe string) (b
 	if _, err := tx.Exec(ctx, "SAVEPOINT pgsprite_probe"); err != nil {
 		return false, fmt.Errorf("open the probe savepoint: %w", err)
 	}
-	if _, err := tx.Exec(ctx, "CREATE TEMPORARY TABLE "+pgx.Identifier{probeTable}.Sanitize()+" ()"); err != nil {
-		return false, probeTableError(err)
+	if err := createProbeTable(ctx, tx, probeTable); err != nil {
+		// A lock the creation could not take is the same answer as one
+		// the probe's ALTER could not take: a NULL fill has no safe
+		// default, so the plan fails with it.
+		return false, err
 	}
 	if _, err := tx.Exec(ctx, "INSERT INTO "+pgx.Identifier{"pg_temp", probeTable}.Sanitize()+" DEFAULT VALUES"); err != nil {
 		return false, fmt.Errorf("insert the probe row: %w", err)

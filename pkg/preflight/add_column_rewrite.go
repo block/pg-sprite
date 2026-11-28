@@ -254,8 +254,8 @@ func probeRewrite(ctx context.Context, tx pgx.Tx, probeTable, column string, alt
 	if _, err := tx.Exec(ctx, "SAVEPOINT pgsprite_probe"); err != nil {
 		return probeOutcome{}, fmt.Errorf("open the probe savepoint: %w", err)
 	}
-	if _, err := tx.Exec(ctx, "CREATE TEMPORARY TABLE "+pgx.Identifier{probeTable}.Sanitize()+" ()"); err != nil {
-		return probeOutcome{}, probeTableError(err)
+	if err := createProbeTable(ctx, tx, probeTable); err != nil {
+		return probeOutcome{}, err
 	}
 	// INV: CO-9 — every function, operator, relation, and type in the
 	// probe's reads is pg_catalog-qualified: the probe runs on the
@@ -294,6 +294,27 @@ func probeRewrite(ctx context.Context, tx pgx.Tx, probeTable, column string, alt
 		return probeOutcome{}, fmt.Errorf("roll back the probe savepoint: %w", rollbackErr)
 	}
 	return outcome, err
+}
+
+// createProbeTable creates the empty probe table inside the savepoint the
+// caller opened. Creating it writes to the system catalogs, so a session
+// that holds a lock on one of them, autovacuum truncating it among them,
+// makes the creation's one-millisecond lock_timeout expire. That proves
+// nothing about the column, so the savepoint is rolled back, which keeps
+// the transaction usable for the next probe, and the error wraps
+// errProbeLockNotAvailable. Any other failure is probeTableError's.
+func createProbeTable(ctx context.Context, tx pgx.Tx, probeTable string) error {
+	_, err := tx.Exec(ctx, "CREATE TEMPORARY TABLE "+pgx.Identifier{probeTable}.Sanitize()+" ()")
+	if err == nil {
+		return nil
+	}
+	if pgErr, ok := errors.AsType[*pgconn.PgError](err); !ok || pgErr.Code != sqlstateLockNotAvailable {
+		return probeTableError(err)
+	}
+	if _, rollbackErr := tx.Exec(ctx, "ROLLBACK TO SAVEPOINT pgsprite_probe"); rollbackErr != nil {
+		return fmt.Errorf("roll back the probe savepoint: %w", rollbackErr)
+	}
+	return fmt.Errorf("create the probe table: %w: %w", errProbeLockNotAvailable, err)
 }
 
 // probeTableError separates the server refusing the probe table, which
