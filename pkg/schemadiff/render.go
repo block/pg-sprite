@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
 
@@ -78,6 +79,16 @@ var ErrUnrenderableSequenceOptions = errors.New("sequence options cannot be rend
 // no other way to declare the second (see ErrDesiredConstraintMerged).
 var ErrUnrenderableMergedConstraints = errors.New("constraints that repeat each other on the same columns cannot be rendered as a desired schema")
 
+// ErrUnrenderableEncoding is returned for a table whose definition holds
+// text that cannot be written as UTF-8, which a desired file is. Every
+// connection asks the server for UTF-8, and the server converts text from
+// the database's encoding, so such text comes from a SQL_ASCII database,
+// which stores bytes without declaring their encoding, or from a byte the
+// database's encoding has no UTF-8 character for. The server refuses to
+// send it, and Introspect returns this verdict with the server's error;
+// Render checks its own output as well.
+var ErrUnrenderableEncoding = errors.New("definition holds text that cannot be written as UTF-8, such as bytes a SQL_ASCII database stores without converting them")
+
 // renderRefusals returns every verdict the renderer refuses a table with.
 func renderRefusals() []error {
 	return []error{
@@ -91,6 +102,7 @@ func renderRefusals() []error {
 		ErrMultipleOwnedSequences,
 		ErrUnrenderableSequenceOptions,
 		ErrUnrenderableMergedConstraints,
+		ErrUnrenderableEncoding,
 		ErrUnrenderableUnattachedIndex,
 		ErrUnrenderablePartitionedRowSecurity,
 		ErrUnrenderableRowSecurity,
@@ -248,6 +260,9 @@ func renderTable(m Model, opts RenderOptions) (string, error) {
 	}
 
 	out := b.String()
+	if !utf8.ValidString(out) {
+		return "", fmt.Errorf("render table %q: %w", m.Table, ErrUnrenderableEncoding)
+	}
 	if _, err := statement.ParseDesired(out); err != nil {
 		return "", fmt.Errorf("render table %q: output not admissible as a desired schema: %w", m.Table, err)
 	}

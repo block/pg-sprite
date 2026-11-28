@@ -41,3 +41,27 @@ func TestRenderRoundTripsNonASCIITextInALatin1Database(t *testing.T) {
 	assert.Contains(t, rendered, "'café'")
 	assert.Contains(t, rendered, "'Zürich'")
 }
+
+// A SQL_ASCII database stores bytes without declaring their encoding, so a
+// default holding a byte that is not valid UTF-8 has no UTF-8 form, and the
+// server refuses to send it to the UTF-8 session. Introspection names that
+// cause with the render verdict, so a caller that skips the table says why.
+func TestIntrospectNamesTextThatIsNotValidUTF8InASQLASCIIDatabase(t *testing.T) {
+	url := testutil.NewDatabaseWithEncoding(t, testutil.StartPostgres(t), "SQL_ASCII")
+	pool, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: url})
+	require.NoError(t, err)
+	t.Cleanup(pool.Close)
+	schema := testutil.NewSchema(t, pool)
+	_, err = pool.Exec(t.Context(), fmt.Sprintf(`DO $$ BEGIN
+		EXECUTE pg_catalog.format('CREATE TABLE %%I.cafes (id bigint PRIMARY KEY, name text NOT NULL DEFAULT %%L)',
+			'%s', pg_catalog.convert_from('\x636166e9'::bytea, 'SQL_ASCII'));
+	END $$`, schema))
+	require.NoError(t, err)
+
+	_, err = schemadiff.Introspect(t.Context(), pool, schema, "cafes")
+	require.ErrorIs(t, err, schemadiff.ErrUnrenderableEncoding)
+	verdict, ok := schemadiff.RenderRefusal(err)
+	require.True(t, ok, "a caller that names render refusals names this one")
+	assert.Equal(t, schemadiff.ErrUnrenderableEncoding, verdict)
+	assert.Contains(t, err.Error(), "cannot be written as UTF-8")
+}
