@@ -157,6 +157,8 @@ func refusedStatement(source *desiredSource, raw *pganalyze.RawStmt) (string, Ki
 type DesiredSchema struct {
 	table            string
 	foreignKeys      bool
+	primaryKey       bool
+	permanent        bool
 	referenced       []string
 	statements       []Statement
 	extensionSchemas []string
@@ -168,6 +170,12 @@ func (ds DesiredSchema) Table() string { return ds.table }
 // HasForeignKeys reports whether the CREATE TABLE declares a foreign key,
 // a self-reference included.
 func (ds DesiredSchema) HasForeignKeys() bool { return ds.foreignKeys }
+
+// PermanentWithoutPrimaryKey reports whether the CREATE TABLE creates a
+// permanent table, neither UNLOGGED nor TEMPORARY, that declares no primary
+// key. A publication can publish such a table, and under the default replica
+// identity it then has no key to decode an UPDATE or DELETE by.
+func (ds DesiredSchema) PermanentWithoutPrimaryKey() bool { return ds.permanent && !ds.primaryKey }
 
 // ReferencedTables returns the unqualified names of the other tables the
 // CREATE TABLE's foreign keys reference, sorted and distinct; a
@@ -265,6 +273,8 @@ func parseDesiredTree(source *desiredSource, stmts []fileStatement) (DesiredSche
 			ds.table = st.table
 			partition = isPartition(raw.GetStmt().GetCreateStmt())
 			ds.foreignKeys = len(foreignKeyConstraints(raw.GetStmt().GetCreateStmt())) > 0
+			ds.primaryKey = declaresPrimaryKey(raw.GetStmt().GetCreateStmt())
+			ds.permanent = raw.GetStmt().GetCreateStmt().GetRelation().GetRelpersistence() == "p"
 			if ds.referenced, err = referencedTables(raw.GetStmt().GetCreateStmt()); err != nil {
 				if err := refused.refuse(i, raw, err); err != nil {
 					return DesiredSchema{}, err

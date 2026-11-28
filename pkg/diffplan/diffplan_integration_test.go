@@ -522,6 +522,89 @@ func TestPlanMissingTableRefusesCreateShapes(t *testing.T) {
 	}
 }
 
+// A new table that declares no primary key is refused while a publication
+// publishes the updates or deletes of every new table in its schema: under
+// the default replica identity PostgreSQL would reject every UPDATE and
+// DELETE on it once it exists. A primary key, an unlogged table, or a
+// publication that publishes only inserts plans the create as usual.
+func TestPlanMissingTableRefusesAPublishedTableWithoutAPrimaryKey(t *testing.T) {
+	url := testutil.StartPostgres(t)
+	pool, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: url})
+	require.NoError(t, err)
+	defer pool.Close()
+	schema := testutil.NewSchema(t, pool)
+	planOf := func(t *testing.T, sql string) plan.Report {
+		t.Helper()
+		report, err := diffplan.Plan(t.Context(), pool, diffplan.Request{Schema: schema, Desired: parseDesired(t, sql)})
+		require.NoError(t, err)
+		return report
+	}
+	requireCreated := func(t *testing.T, report plan.Report) {
+		t.Helper()
+		assert.Equal(t, router.DispositionExecute, report.Disposition)
+		require.NotEmpty(t, report.Statements)
+		assert.Empty(t, report.Statements[0].Cause)
+	}
+	const keyless = "CREATE TABLE events (id bigint, note text)"
+
+	requireCreated(t, planOf(t, keyless))
+
+	_, err = pool.Exec(t.Context(), "CREATE PUBLICATION inserts_only FOR ALL TABLES WITH (publish = 'insert')")
+	require.NoError(t, err)
+	t.Cleanup(func() { _, _ = pool.Exec(t.Context(), "DROP PUBLICATION IF EXISTS inserts_only") })
+	requireCreated(t, planOf(t, keyless))
+
+	_, err = pool.Exec(t.Context(), "CREATE PUBLICATION cdc FOR ALL TABLES")
+	require.NoError(t, err)
+	t.Cleanup(func() { _, _ = pool.Exec(t.Context(), "DROP PUBLICATION IF EXISTS cdc") })
+
+	report := planOf(t, keyless+";\nCREATE INDEX events_note_idx ON events (note);")
+	assert.Equal(t, router.DispositionRefuse, report.Disposition)
+	assert.Equal(t, verdict.ReasonUnsupportedStatement, report.Reason)
+	require.Len(t, report.Statements, 2)
+	assert.Equal(t, router.DispositionRefuse, report.Statements[0].Disposition)
+	assert.Equal(t, executor.CreateShapePublishedWithoutKey, report.Statements[0].Cause)
+	assert.Equal(t, verdict.ClassByDesign, report.Statements[0].Class)
+	assert.Equal(t, router.DispositionExecute, report.Statements[1].Disposition, "only the CREATE TABLE is refused")
+
+	requireCreated(t, planOf(t, "CREATE TABLE events (id bigint PRIMARY KEY, note text)"))
+	requireCreated(t, planOf(t, "CREATE TABLE events (id bigint, note text, PRIMARY KEY (id))"))
+	requireCreated(t, planOf(t, "CREATE UNLOGGED TABLE events (id bigint, note text)"))
+}
+
+// A new table that declares no primary key is refused while a publication
+// FOR TABLES IN SCHEMA lists its schema, and planned while the publication
+// lists only another schema.
+func TestPlanMissingTableRefusesATableWithoutAPrimaryKeyInAPublishedSchema(t *testing.T) {
+	url := testutil.StartPostgres(t)
+	pool, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: url})
+	require.NoError(t, err)
+	defer pool.Close()
+	var version int
+	require.NoError(t, pool.QueryRow(t.Context(), "SELECT current_setting('server_version_num')::int").Scan(&version))
+	if version < 150000 {
+		t.Skipf("FOR TABLES IN SCHEMA needs PostgreSQL 15; the server is %d", version)
+	}
+	schema := testutil.NewSchema(t, pool)
+	other := testutil.NewSchema(t, pool)
+	_, err = pool.Exec(t.Context(), fmt.Sprintf("CREATE PUBLICATION schema_cdc FOR TABLES IN SCHEMA %s", other))
+	require.NoError(t, err)
+	t.Cleanup(func() { _, _ = pool.Exec(t.Context(), "DROP PUBLICATION IF EXISTS schema_cdc") })
+
+	ds := parseDesired(t, "CREATE TABLE events (id bigint, note text)")
+	report, err := diffplan.Plan(t.Context(), pool, diffplan.Request{Schema: schema, Desired: ds})
+	require.NoError(t, err)
+	assert.Equal(t, router.DispositionExecute, report.Disposition, "the publication lists another schema")
+
+	_, err = pool.Exec(t.Context(), fmt.Sprintf("ALTER PUBLICATION schema_cdc ADD TABLES IN SCHEMA %s", schema))
+	require.NoError(t, err)
+	report, err = diffplan.Plan(t.Context(), pool, diffplan.Request{Schema: schema, Desired: ds})
+	require.NoError(t, err)
+	assert.Equal(t, router.DispositionRefuse, report.Disposition)
+	require.NotEmpty(t, report.Statements)
+	assert.Equal(t, executor.CreateShapePublishedWithoutKey, report.Statements[0].Cause)
+}
+
 // A greenfield plan must state execution order even when the desired file
 // lists an index before its table: the CREATE TABLE is planned first, so a
 // plan statement's verdict is the verdict of the create-path step at the

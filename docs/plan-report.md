@@ -263,6 +263,7 @@ detail and the text diff both read this field.
 | `duplicate-name` | The desired set claims the same relation name twice. |
 | `multiple-operations` | The statement and operation parse boundaries disagree about the operation count. |
 | `unsupported-kind` | The statement is not a create kind the create path can run. |
+| `published-without-key` | The table declares no primary key while a publication publishes the updates or deletes of every new table in its schema, so every `UPDATE` and `DELETE` on it would fail. |
 
 `concurrently`, `multiple-operations`, and `unsupported-kind` re-verify preconditions
 `statement.ParseDesired` enforces before a report exists — a desired file that passed

@@ -68,15 +68,16 @@ func TestCreateShapeErrorMappings(t *testing.T) {
 		code     executor.Code
 		keyword  string
 	}{
-		executor.CreateShapePartitionOf:        {executor.ErrPartitionOfUnsupported, executor.CodePartitionOfUnsupported, "PARTITION OF"},
-		executor.CreateShapeInherits:           {executor.ErrUnsupportedCreateStep, executor.CodeUnsupportedCreateStep, "INHERITS"},
-		executor.CreateShapeLike:               {executor.ErrUnsupportedCreateStep, executor.CodeUnsupportedCreateStep, "LIKE"},
-		executor.CreateShapeOfType:             {executor.ErrUnsupportedCreateStep, executor.CodeUnsupportedCreateStep, "OF binds"},
-		executor.CreateShapeIfNotExists:        {executor.ErrIfNotExistsUnsupported, executor.CodeIfNotExistsUnsupported, "IF NOT EXISTS"},
-		executor.CreateShapeConcurrently:       {executor.ErrUnsupportedCreateStep, executor.CodeUnsupportedCreateStep, "concurrent build"},
-		executor.CreateShapeDuplicateName:      {executor.ErrDuplicateCreateName, executor.CodeDuplicateCreateName, "same relation name twice"},
-		executor.CreateShapeMultipleOperations: {executor.ErrUnsupportedCreateStep, executor.CodeUnsupportedCreateStep, "multiple operations"},
-		executor.CreateShapeUnsupportedKind:    {executor.ErrUnsupportedCreateStep, executor.CodeUnsupportedCreateStep, "statement kind"},
+		executor.CreateShapePartitionOf:         {executor.ErrPartitionOfUnsupported, executor.CodePartitionOfUnsupported, "PARTITION OF"},
+		executor.CreateShapeInherits:            {executor.ErrUnsupportedCreateStep, executor.CodeUnsupportedCreateStep, "INHERITS"},
+		executor.CreateShapeLike:                {executor.ErrUnsupportedCreateStep, executor.CodeUnsupportedCreateStep, "LIKE"},
+		executor.CreateShapeOfType:              {executor.ErrUnsupportedCreateStep, executor.CodeUnsupportedCreateStep, "OF binds"},
+		executor.CreateShapeIfNotExists:         {executor.ErrIfNotExistsUnsupported, executor.CodeIfNotExistsUnsupported, "IF NOT EXISTS"},
+		executor.CreateShapeConcurrently:        {executor.ErrUnsupportedCreateStep, executor.CodeUnsupportedCreateStep, "concurrent build"},
+		executor.CreateShapeDuplicateName:       {executor.ErrDuplicateCreateName, executor.CodeDuplicateCreateName, "same relation name twice"},
+		executor.CreateShapeMultipleOperations:  {executor.ErrUnsupportedCreateStep, executor.CodeUnsupportedCreateStep, "multiple operations"},
+		executor.CreateShapeUnsupportedKind:     {executor.ErrUnsupportedCreateStep, executor.CodeUnsupportedCreateStep, "statement kind"},
+		executor.CreateShapePublishedWithoutKey: {executor.ErrUnsupportedCreateStep, executor.CodeUnsupportedCreateStep, "no primary key"},
 	}
 	causes := executor.CreateShapeCauses()
 	require.Len(t, tests, len(causes), "every cause in CreateShapeCauses() needs a mapping row")
@@ -144,15 +145,16 @@ func TestCreateShapeCauseDescriptionsAreDistinct(t *testing.T) {
 // a member of refusal.Classes(), and an unknown cause has no class.
 func TestEveryCreateShapeCauseNamesItsClass(t *testing.T) {
 	want := map[executor.CreateShapeCause]refusal.Class{
-		executor.CreateShapePartitionOf:        refusal.ClassCapabilityBoundary,
-		executor.CreateShapeInherits:           refusal.ClassCapabilityBoundary,
-		executor.CreateShapeLike:               refusal.ClassCapabilityBoundary,
-		executor.CreateShapeOfType:             refusal.ClassCapabilityBoundary,
-		executor.CreateShapeUnsupportedKind:    refusal.ClassCapabilityBoundary,
-		executor.CreateShapeIfNotExists:        refusal.ClassByDesign,
-		executor.CreateShapeConcurrently:       refusal.ClassByDesign,
-		executor.CreateShapeDuplicateName:      refusal.ClassByDesign,
-		executor.CreateShapeMultipleOperations: refusal.ClassInvariantViolation,
+		executor.CreateShapePartitionOf:         refusal.ClassCapabilityBoundary,
+		executor.CreateShapeInherits:            refusal.ClassCapabilityBoundary,
+		executor.CreateShapeLike:                refusal.ClassCapabilityBoundary,
+		executor.CreateShapeOfType:              refusal.ClassCapabilityBoundary,
+		executor.CreateShapeUnsupportedKind:     refusal.ClassCapabilityBoundary,
+		executor.CreateShapeIfNotExists:         refusal.ClassByDesign,
+		executor.CreateShapeConcurrently:        refusal.ClassByDesign,
+		executor.CreateShapeDuplicateName:       refusal.ClassByDesign,
+		executor.CreateShapePublishedWithoutKey: refusal.ClassByDesign,
+		executor.CreateShapeMultipleOperations:  refusal.ClassInvariantViolation,
 	}
 	assert.Len(t, executor.CreateShapeCauses(), len(want), "every registered cause has an expected class")
 	for _, cause := range executor.CreateShapeCauses() {
