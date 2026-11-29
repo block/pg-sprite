@@ -133,6 +133,16 @@ func TestDiscardFailureSortsOutcomes(t *testing.T) {
 
 	outcome, _ = discardFailure(fmt.Errorf("discard unrecorded slot pgsprite_a725d037: %w", decode.ErrSlotDroppedPublicationLeft), none)
 	assert.Equal(t, discardOutcomeStopped, outcome, "the slot is gone though the call names nothing it dropped")
+
+	// A discard that completed before its table lock's release failed is
+	// sorted by what it dropped, as it would be with no error.
+	releaseFailed := fmt.Errorf("discard public.orders: %w: %w", schemachange.ErrLockReleaseFailed, reset)
+	outcome, cause = discardFailure(releaseFailed, shadowGone)
+	assert.Equal(t, discardOutcomeDiscarded, outcome)
+	assert.Empty(t, cause)
+	outcome, cause = discardFailure(releaseFailed, none)
+	assert.Equal(t, discardOutcomeNothing, outcome)
+	assert.Empty(t, cause)
 }
 
 // The discard report's cause row names each cause the command itself

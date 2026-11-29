@@ -24,11 +24,17 @@ import (
 // before a refusal or a failure.
 
 // holdSlot opens a stream on the fixture's slot and waits until its
-// walsender holds the slot; the caller closes the stream.
+// walsender holds the slot. The caller closes the stream when the test
+// needs the holder gone; a cleanup closes it again, which is a no-op
+// after the first close, so a failed assertion before that point does
+// not leave the walsender attached.
 func holdSlot(t *testing.T, f reconcileFixture) *decode.Stream {
 	t.Helper()
 	stream, err := decode.OpenStream(t.Context(), f.cfg, f.pool, f.target, f.currentWALLSN(t))
 	require.NoError(t, err)
+	t.Cleanup(func() {
+		assert.NoError(t, stream.Close(context.WithoutCancel(t.Context())))
+	})
 	const activeDeadline = 10 * time.Second
 	const activePoll = 20 * time.Millisecond
 	require.Eventually(t, func() bool {
@@ -154,6 +160,47 @@ func collidingTables(db, schema string) (string, string) {
 		}
 		seen[slot] = name
 	}
+}
+
+// The step that drops an unrecorded slot checks again, under the slot's
+// lock, that no live row of any table names it: a row another table's run
+// saves after Discard's first reading makes the slot that run's. The
+// up-front refusal answers first when the row already stands, so the test
+// calls the step itself. Table b's run, stopped in its copy, owns the slot
+// that table a's derived name shares; the step refuses it as
+// resume-slot-foreign and drops neither the slot nor the publication.
+func TestDiscardOrphanSlotStepRefusesASlotAnotherTablesRowNames(t *testing.T) {
+	f := newDecodingFixture(t, 10)
+	schema := f.table.Schema
+	var db string
+	require.NoError(t, f.pool.QueryRow(t.Context(), `SELECT current_database()`).Scan(&db))
+	nameA, nameB := collidingTables(db, schema)
+	for _, name := range []string{nameA, nameB} {
+		_, err := f.pool.Exec(t.Context(), `CREATE TABLE `+pgx.Identifier{schema, name}.Sanitize()+` (
+			id bigint PRIMARY KEY,
+			label text
+		)`)
+		require.NoError(t, err)
+	}
+	targetB, err := preflight.CheckCopySwap(t.Context(), f.pool, schema, nameB,
+		preflight.CopySwapEnvironment{LogicalDecoding: true, FreeDiskBytes: testutil.UnlimitedDisk})
+	require.NoError(t, err)
+	st, err := statement.ParseOne(fmt.Sprintf(`ALTER TABLE %s DROP COLUMN label`, pgx.Identifier{schema, nameB}.Sanitize()))
+	require.NoError(t, err)
+	r, err := schemachange.NewRunner(f.cfg, f.store, liveRunOptions(schemachange.RunOptions{
+		AfterCheckpoint: (&stopAfter{phase: checkpoint.PhaseCopying}).hook,
+	}))
+	require.NoError(t, err)
+	_, err = r.Run(t.Context(), f.pool, targetB, st)
+	require.ErrorIs(t, err, errStopHere)
+
+	shapeA := proveShape(t, f.pool, schema, nameA, true)
+	err = schemachange.DiscardOrphanSlot(t.Context(), r, f.pool, shapeA)
+	require.Error(t, err)
+	assert.Equal(t, schemachange.CauseResumeSlotForeign, schemachange.RefusalCauseOf(err))
+	assert.ErrorIs(t, err, decode.ErrForeignDecodingState)
+	assert.Equal(t, leftoverState{Slot: true, Publication: true}, readLeftovers(t, f.pool, shapeA),
+		"table b's slot and publication stand")
 }
 
 // A slot of the table's derived name that is physical is not the engine's:

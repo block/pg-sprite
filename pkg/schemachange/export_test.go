@@ -1,11 +1,15 @@
 package schemachange
 
 import (
+	"context"
 	"sync/atomic"
+
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/block/pg-sprite/pkg/applier"
 	"github.com/block/pg-sprite/pkg/checksum"
 	"github.com/block/pg-sprite/pkg/decode"
+	"github.com/block/pg-sprite/pkg/preflight"
 )
 
 // This file exposes test-only hooks to the package's external tests; it
@@ -63,4 +67,11 @@ func WrapLiveConfirmed(r *Runner, wrap func(*applier.Catchup) checksum.Confirmed
 // failure that a live lock session cannot be made to produce on demand.
 func JoinDiscardRelease(discardErr error, schema, table string, releaseErr error) error {
 	return joinDiscardRelease(discardErr, schema, table, releaseErr)
+}
+
+// DiscardOrphanSlot runs the step of Runner.Discard that drops a slot no
+// row records, so a test reaches the checks it makes under the slot's
+// lock, which the up-front refusal otherwise answers first.
+func DiscardOrphanSlot(ctx context.Context, r *Runner, pool *pgxpool.Pool, shape preflight.CopySwapShape) error {
+	return r.discardOrphanSlot(ctx, pool, shape)
 }

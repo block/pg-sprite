@@ -153,18 +153,28 @@ func (r *Runner) Discard(ctx context.Context, pool *pgxpool.Pool, shape prefligh
 // error. A discard that itself failed returns its own error joined with
 // the release's, without this sentinel, so errors.Is(err,
 // ErrLockReleaseFailed) never makes a partial discard read as complete.
+// Nor does a release that found the lock no longer held: the exclusion
+// the drops relied on had lapsed, so that release is reported as the
+// dbconn.ErrInvariantViolation it is, without this sentinel.
 var ErrLockReleaseFailed = errors.New("discard completed; releasing the table lock failed")
 
 // joinDiscardRelease folds the table lock's release error into the
 // discard's outcome: a release failure after a discard that completed is
-// ErrLockReleaseFailed, and one after a discard that failed is joined
-// with the discard's error as it stands.
+// ErrLockReleaseFailed, unless the release found the lock not held, and
+// one after a discard that failed is joined with the discard's error as
+// it stands.
 func joinDiscardRelease(discardErr error, schema, table string, releaseErr error) error {
 	if releaseErr == nil {
 		return discardErr
 	}
+	released := fmt.Errorf("release table lock for %s.%s: %w", schema, table, releaseErr)
 	if discardErr != nil {
-		return errors.Join(discardErr, fmt.Errorf("release table lock for %s.%s: %w", schema, table, releaseErr))
+		return errors.Join(discardErr, released)
+	}
+	// INV: LK-1 — a lock not held at the release means the discard's drops
+	// may have run without the exclusion, which is not a completed discard.
+	if errors.Is(releaseErr, dbconn.ErrInvariantViolation) {
+		return fmt.Errorf("discard %s.%s: %w", schema, table, released)
 	}
 	return fmt.Errorf("discard %s.%s: %w: %w", schema, table, ErrLockReleaseFailed, releaseErr)
 }

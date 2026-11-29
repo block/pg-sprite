@@ -2,12 +2,14 @@ package schemachange_test
 
 import (
 	"errors"
+	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/block/pg-sprite/pkg/checkpoint"
+	"github.com/block/pg-sprite/pkg/dbconn"
 	"github.com/block/pg-sprite/pkg/schemachange"
 )
 
@@ -50,6 +52,15 @@ func TestDiscardLockReleaseFailureIsTypedOnlyAfterACompleteDiscard(t *testing.T)
 	assert.NotErrorIs(t, failed, schemachange.ErrLockReleaseFailed, "a partial discard never reads as complete")
 	assert.ErrorIs(t, failed, partial)
 	assert.ErrorIs(t, failed, release)
+
+	// A release that found the lock not held is an LK-1 violation: the
+	// discard's drops may have run without the exclusion, so it does not
+	// read as a completed discard either.
+	unheld := fmt.Errorf("%w: LK-1: advisory lock was not held during release", dbconn.ErrInvariantViolation)
+	lapsed := schemachange.JoinDiscardRelease(nil, "app", "orders", unheld)
+	require.Error(t, lapsed)
+	assert.ErrorIs(t, lapsed, dbconn.ErrInvariantViolation)
+	assert.NotErrorIs(t, lapsed, schemachange.ErrLockReleaseFailed)
 
 	assert.NoError(t, schemachange.JoinDiscardRelease(nil, "app", "orders", nil))
 	assert.Same(t, partial, schemachange.JoinDiscardRelease(partial, "app", "orders", nil))
