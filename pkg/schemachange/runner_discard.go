@@ -94,6 +94,12 @@ func (d Discarded) Nothing() bool {
 //     zero Discarded with Schema and Table set, whose Nothing is true,
 //     and no error.
 //
+// The shadow drop and the write fence removal each take ACCESS EXCLUSIVE
+// on their relation under RunOptions.Shadow's lock timeout, so a reader or
+// writer holding the table past it stops the discard with the server's
+// lock_timeout error (SQLSTATE 55P03) wrapped in the returned error,
+// beside what was dropped before it; a second Discard finishes the job.
+//
 // A slot is dropped over a replication connection, so a discard that
 // finds one refuses a shape whose privilege proof did not verify
 // replication access, before dropping anything, with an error wrapping

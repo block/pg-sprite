@@ -196,7 +196,7 @@ func (f discardFixture) assertSourceUntouched(t *testing.T, rows int) {
 // and error.
 func runDiscard(t *testing.T, url, table string) (discardReport, error) {
 	t.Helper()
-	cmd := &DiscardCmd{
+	return runDiscardCmd(t, &DiscardCmd{
 		DBFlags: DBFlags{
 			URL:              url,
 			LockTimeout:      3 * time.Second,
@@ -204,7 +204,13 @@ func runDiscard(t *testing.T, url, table string) (discardReport, error) {
 		},
 		Table: table,
 		JSON:  true,
-	}
+	})
+}
+
+// runDiscardCmd runs cmd, which must ask for --json, and returns its report
+// and error.
+func runDiscardCmd(t *testing.T, cmd *DiscardCmd) (discardReport, error) {
+	t.Helper()
 	var out strings.Builder
 	err := cmd.run(t.Context(), &out)
 	var report discardReport

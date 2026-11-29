@@ -51,7 +51,7 @@ func New(version string) *CLI {
 type DBFlags struct {
 	URL              string        `help:"PostgreSQL connection URL or key=value DSN." env:"PGSPRITE_URL" required:""`
 	CACert           string        `help:"CA bundle path for verify-full TLS. Overrides the URL's sslmode: every network host is verified against the bundle, with no plaintext or unverified fallback; refused with sslmode=disable. RDS/Aurora endpoints verify with the embedded bundle automatically, every host of a multi-host URL included." env:"PGSPRITE_CA_CERT" type:"existingfile"`
-	LockTimeout      time.Duration `help:"Session lock_timeout applied to every statement. At least 1ms; 0 uses the default. Under migrate --copy-and-swap it is also the lock_timeout of every step that locks the table, its shadow, or the old table — the shadow build, the write fence, each copy, verification, and flush transaction, each cutover attempt (see --cutover-attempts), and the drop of the old table — and must then be shorter than those steps' 30s statement timeout." default:"3s"`
+	LockTimeout      time.Duration `help:"Session lock_timeout applied to every statement. At least 1ms; 0 uses the default. Under migrate --copy-and-swap it is also the lock_timeout of every step that locks the table, its shadow, or the old table — the shadow build, the write fence, each copy, verification, and flush transaction, each cutover attempt (see --cutover-attempts), and the drop of the old table — and must then be shorter than those steps' 30s statement timeout. Under discard it is the lock_timeout of the shadow drop and the write fence removal, and must be shorter than their 30s statement timeout." default:"3s"`
 	StatementTimeout time.Duration `help:"Session statement_timeout applied to every statement. At least 1ms; 0 uses the default." default:"30s"`
 	Debug            bool          `help:"Log statement-level tracing and lifecycle diagnostics to stderr."`
 
@@ -378,6 +378,18 @@ type DiscardCmd struct {
 
 	Table string `arg:"" name:"table" placeholder:"SCHEMA.TABLE" help:"The table whose stopped run to discard, named exactly as --restart names it: the schema-qualified name, an unquoted name in lower case."`
 	JSON  bool   `help:"Emit the report as JSON."`
+}
+
+// Validate refuses a lock budget the discard could not honour, naming the
+// flag. --lock-timeout is the lock_timeout of every drop that locks the
+// table or its shadow, and those drops run under a 30s statement timeout,
+// so a lock timeout no shorter than it would end a lock wait as a
+// statement timeout instead.
+func (c *DiscardCmd) Validate() error {
+	if c.LockTimeout >= dbconn.DefaultStatementTimeout {
+		return fmt.Errorf("--lock-timeout %s bounds every lock wait of the discard and must be shorter than its steps' %s statement timeout", c.LockTimeout, dbconn.DefaultStatementTimeout)
+	}
+	return nil
 }
 
 // Run implements the discard subcommand.

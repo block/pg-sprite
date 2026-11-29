@@ -29,7 +29,8 @@ const defaultCheckpointInterval = 10 * time.Second
 // only a run that decodes WAL has, and are not read by a quiesced run.
 type RunOptions struct {
 	// Shadow bounds the shadow build, inspection, cutover gate, swapped
-	// table inspection, and old table drop.
+	// table inspection, and old table drop, and Discard's shadow drop and
+	// write fence removal.
 	Shadow Options
 	// Copier bounds the copy.
 	Copier copier.Options

@@ -1454,8 +1454,13 @@ removed this way: read the catalog first, since a swap that committed is finishe
 the statement again.
 
 A live row's slot is dropped with `decode.DropSlot`, which waits for a walsender holding it,
-bounded only by the context `Discard` is given, so a host's `Cancel` passes a deadline. Every
-error comes back beside a `Discarded` that names what the call dropped before it.
+bounded only by the context `Discard` is given, so a host's `Cancel` passes a deadline. The
+shadow drop and the write fence removal each take `ACCESS EXCLUSIVE` under the `Runner`'s
+`RunOptions.Shadow.LockTimeout` (3s when zero); a host passes the same lock budget it gives
+a run (`CopySwapOptions.LockTimeout`), as `pg-sprite discard --lock-timeout` does. A drop
+that waits it out returns the server's lock-timeout error (SQLSTATE `55P03`), and a second
+`Discard` finishes the job. Every error comes back beside a `Discarded` that names what the
+call dropped before it.
 
 | Outcome | What it means | What the adapter does |
 | --- | --- | --- |

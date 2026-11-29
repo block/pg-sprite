@@ -36,7 +36,8 @@ for ordinary statements, a `statement_timeout` (30s); `--lock-timeout` and
 of every copy-and-swap step that locks the table, its shadow, or the old table
 (the shadow build, the write fence, the copy, the verification, the cutover
 attempts, the drop of the old table), and with `--copy-and-swap` must be
-shorter than those steps' own 30s `statement_timeout`. The two long steps have budgets of their
+shorter than those steps' own 30s `statement_timeout`; the same holds for
+`discard`'s shadow drop and fence removal. The two long steps have budgets of their
 own, which `--statement-timeout` does not extend: a concurrent index build
 (`--index-build-timeout`, 30m) and a `VALIDATE CONSTRAINT`
 (`--validate-timeout`, 30m). For TLS, pass a CA bundle with `--ca-cert` (or
@@ -783,6 +784,16 @@ that is not of the engine's shape (it publishes other tables, say), which
 run's slot waits for a server process still holding it, such as the stream
 of a run whose host died, which the server ends after `wal_sender_timeout`;
 the whole discard gives up after five minutes.
+
+Dropping the shadow and taking the fence off each take an `ACCESS EXCLUSIVE`
+lock, which waits behind any reader or writer of that table, and the
+application's queries queue behind the wait. `--lock-timeout` (3s) bounds each
+such wait as it bounds a copy-and-swap run's
+([lock budget](copy-and-swap.md#lock-budget)), and must be shorter than the
+drops' 30s `statement_timeout`. A drop that waits it out stops the discard
+with the server's lock-timeout error (SQLSTATE `55P03`) in `detail`: `stopped`
+with exit 1 when something was already dropped, a plain error with no report
+when nothing was. Run `discard` again once the long reader has finished.
 
 It is refused, with exit 2 and nothing dropped, when:
 
