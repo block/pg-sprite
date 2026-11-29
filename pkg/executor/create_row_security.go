@@ -314,6 +314,9 @@ func executeCreateWithRowSecurity(ctx context.Context, pool *pgxpool.Pool, at pr
 		}
 		report.Statements = append(report.Statements, step.statement.SQL())
 	}
+	if err := schemadiff.ConfirmExtensionMembers(ctx, tx, schema, table, desired.ExtensionSchemas()); err != nil {
+		return RowSecurityReport{}, fmt.Errorf("create %s: %w", target, err)
+	}
 	if err := verifyUncommittedNames(ctx, tx, at, ownedClaims); err != nil {
 		return RowSecurityReport{}, err
 	}
