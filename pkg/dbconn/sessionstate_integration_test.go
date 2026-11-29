@@ -150,6 +150,13 @@ func TestNewPoolNamesTheStartupParametersASessionPoolerRefuses(t *testing.T) {
 	// PgBouncer names the first parameter it does not track, in its own order.
 	assert.Regexp(t, `it refused (lock_timeout|statement_timeout);`, err.Error())
 	assert.Contains(t, err.Error(), "lock_timeout, statement_timeout and extra_float_digits in its ignore_startup_parameters")
+
+	// A dedicated session sends the same startup parameters, so it reports
+	// the same typed refusal.
+	conn, err := dbconn.ConnectSession(t.Context(), dbconn.Config{URL: pooledURL})
+	require.Nil(t, conn)
+	require.ErrorIs(t, err, dbconn.ErrStartupParameterRefused)
+	assert.Regexp(t, `it refused (lock_timeout|statement_timeout);`, err.Error())
 }
 
 // A transaction-mode pooler gives a client no stable server session, so a

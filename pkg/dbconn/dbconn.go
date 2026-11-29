@@ -132,8 +132,8 @@ func NewPool(ctx context.Context, cfg Config) (*pgxpool.Pool, error) {
 	}
 	if err := pool.Ping(ctx); err != nil {
 		pool.Close()
-		if name, ok := refusedStartupParameter(err, pc.ConnConfig.RuntimeParams); ok {
-			return nil, fmt.Errorf("%w: it refused %s; %s: %w", ErrStartupParameterRefused, name, sessionEndpointRemedy, err)
+		if refusal := startupParameterRefusal(err, pc.ConnConfig.RuntimeParams); refusal != nil {
+			return nil, refusal
 		}
 		return nil, fmt.Errorf("ping after connect: %w", err)
 	}

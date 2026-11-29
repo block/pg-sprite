@@ -43,7 +43,8 @@ var ErrStartupParameterRefused = errors.New("the endpoint refused a startup para
 // ignoring them loses nothing.
 const sessionEndpointRemedy = "connect directly or through a session-mode endpoint " +
 	"(on hosted PostgreSQL this is usually the same host on a different port), or run the pooler in session pool mode " +
-	"(a PgBouncer also needs lock_timeout, statement_timeout and extra_float_digits in its ignore_startup_parameters); " +
+	"(a PgBouncer also needs lock_timeout, statement_timeout and extra_float_digits in its ignore_startup_parameters, " +
+	"and IntervalStyle too before PgBouncer 1.20); " +
 	"transaction and statement pooling are not supported"
 
 // sqlstateProtocolViolation is protocol_violation. PgBouncer reports most of
@@ -60,6 +61,12 @@ const pgBouncerUnsupportedParameter = "unsupported startup parameter: "
 // endpoint refused, when err is that refusal of one the pool sent. A refusal
 // of a parameter the pool did not send is not one an operator fixes by
 // listing it.
+//
+// This reads PgBouncer's message text after the SQLSTATE check, which is a
+// deliberate exception to matching on SQLSTATE alone: protocol_violation
+// covers many refusals, and the message is the only place PgBouncer names the
+// parameter. If PgBouncer changes the wording, the refusal only loses its
+// type: the caller still fails with PgBouncer's own error.
 func refusedStartupParameter(err error, sent map[string]string) (string, bool) {
 	var pgErr *pgconn.PgError
 	if !errors.As(err, &pgErr) || pgErr.Code != sqlstateProtocolViolation {
@@ -74,6 +81,19 @@ func refusedStartupParameter(err error, sent map[string]string) (string, bool) {
 		return "", false
 	}
 	return name, true
+}
+
+// startupParameterRefusal returns err typed as ErrStartupParameterRefused,
+// naming the parameter and the remedy, when it is the endpoint's refusal of a
+// startup parameter the pool sent; otherwise it returns nil. Every way the
+// package opens a connection sends the same startup parameters, so every one
+// of them reports the refusal the same way.
+func startupParameterRefusal(err error, sent map[string]string) error {
+	name, ok := refusedStartupParameter(err, sent)
+	if !ok {
+		return nil
+	}
+	return fmt.Errorf("%w: it refused %s; %s: %w", ErrStartupParameterRefused, name, sessionEndpointRemedy, err)
 }
 
 // sessionBound is one execution bound the pool asks a server session to
