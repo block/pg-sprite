@@ -215,6 +215,9 @@ func introspectDesiredTransaction(ctx context.Context, tx pgx.Tx, table string, 
 	if err := confirmForeignKeysBindScratch(ctx, tx, append([]string{scratch}, standIns.schemas()...), table); err != nil {
 		return Model{}, err
 	}
+	if err := ConfirmExtensionMembers(ctx, tx, scratch, table, extensions); err != nil {
+		return Model{}, err
+	}
 	m, err := introspectOnPath(ctx, tx, scratch, table, path, true)
 	if err != nil {
 		return Model{}, fmt.Errorf("introspect desired state: %w", err)
