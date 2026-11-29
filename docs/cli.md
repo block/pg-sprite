@@ -514,6 +514,23 @@ executed natively
 executed-natively: converged: all 2 planned statements committed and a fresh plan is empty
 ```
 
+When another index or key keeps what a dropped index gave the table, the plan
+names it under the destructive warning. Here the file replaces the index on
+`orders(user_id)` with one on `(user_id, created_at)`, which pg-sprite builds
+first:
+
+```console
+statement 2:
+  DROP INDEX public.orders_user_id_idx;
+
+warning[destructive]:
+  this change discards live data or structure
+
+note:
+  orders_user_id_created_at_idx answers the same lookups, and is in place
+  before this drop runs
+```
+
 A dry run checks the pin the same way, so a stale pin is caught before the
 run. Here the `note` column was dropped and added back as `varchar(40)` after
 the review. The name is the same, the definition is not, so the plan is a

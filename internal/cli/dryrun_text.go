@@ -134,6 +134,9 @@ func writeStatementDiagnostics(w *stickyWriter, n int, ps plan.Statement, runner
 	if ps.Destructive {
 		w.diag("warning", "destructive", "this change discards live data or structure")
 		codes = appendCode(codes, "destructive")
+		for _, note := range keeperNotes(ps) {
+			w.diag("note", "", note)
+		}
 	}
 	if unverifiedDecision(ps) {
 		w.diag("note", "", "the table was not introspected, so this is the conservative classification; with live facts the same change may classify as cheaper")
@@ -158,6 +161,29 @@ func writeStatementDiagnostics(w *stickyWriter, n int, ps plan.Statement, runner
 		}
 	}
 	return steps, refused
+}
+
+// keeperNotes names the index or key that keeps what a dropped index or
+// unique constraint gave the table: the uniqueness it enforced, the lookups
+// it answered, or both. That object is in place before the drop runs,
+// either live already or built earlier in the plan.
+func keeperNotes(ps plan.Statement) []string {
+	const inPlace = ", and is in place before this drop runs"
+	unique, lookups := ps.UniquenessKeptBy, ps.LookupsKeptBy
+	switch {
+	case unique != "" && unique == lookups:
+		return []string{unique + " keeps the same uniqueness and answers the same lookups" + inPlace}
+	case unique != "" && lookups != "":
+		return []string{
+			unique + " keeps the same uniqueness" + inPlace,
+			lookups + " answers the same lookups" + inPlace,
+		}
+	case unique != "":
+		return []string{unique + " keeps the same uniqueness" + inPlace}
+	case lookups != "":
+		return []string{lookups + " answers the same lookups" + inPlace}
+	}
+	return nil
 }
 
 // tableMissing reports whether the plan's target table was introspected
