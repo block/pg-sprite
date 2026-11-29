@@ -107,21 +107,31 @@ type CutoverOptions struct {
 	// LockAttempts is how many times the swap tries to take ACCESS
 	// EXCLUSIVE before giving up (LK-2), at most MaxLockAttempts. Zero
 	// means the default, five. Options.LockTimeout bounds each attempt's
-	// wait outside the lock queue and its wait in it, and must be shorter
-	// than Options.StatementTimeout.
+	// wait outside the lock queue and each lock wait in it, and must be
+	// shorter than half of Options.StatementTimeout, since the swap waits
+	// for the source's lock and the shadow's in one statement. Cutover and
+	// the Runner refuse other options with ErrInvalidOptions before any
+	// attempt, so a statement timeout at or under twice the lock timeout
+	// (six seconds with the default three-second lock timeout) is refused.
 	LockAttempts int
 	// LockBackoff is the wait after the first failed attempt; each later
 	// wait is one step longer. Zero means the default.
 	LockBackoff time.Duration
-	// Sleep waits between attempts, and between polls of the catalog while
-	// a lost attempt's backend is followed to its exit; nil waits on the
-	// wall clock. Tests inject one to drive the retry loop without real
-	// time passing.
+	// Sleep waits between attempts, between polls of the catalog while a
+	// lost attempt's backend is followed to its exit, and between reads of
+	// pg_locks while the wait outside the lock queue watches a reader or
+	// writer of either table; nil waits on the wall clock. Tests inject one
+	// to drive the retry loop without real time passing. A Sleep that
+	// returns at once makes that wait read pg_locks back to back until
+	// Clock passes its limit, so an injected Sleep needs a Clock that
+	// advances with it.
 	Sleep func(ctx context.Context, d time.Duration) error
-	// Clock times the compare of the keys a live pass left for the swap,
-	// which SwappedTable.CarriedCompare reports; nil reads the wall clock.
-	// Now is called inside the swap's ACCESS EXCLUSIVE lock, so it must
-	// return at once: every moment it takes is a moment the table is held.
+	// Clock times the wait outside the lock queue against its limit, and
+	// the compare of the keys a live pass left for the swap, which
+	// SwappedTable.CarriedCompare reports; nil reads the wall clock. Now is
+	// also called inside the swap's ACCESS EXCLUSIVE lock, so it must
+	// return at once: every moment it takes there is a moment the table is
+	// held.
 	Clock progress.Clock
 
 	// requireWriteFence makes the swap of a quiesced proof refuse unless the
@@ -156,11 +166,15 @@ func (o CutoverOptions) validate() error {
 	if o.LockBackoff < 0 {
 		return fmt.Errorf("%w: lock backoff %s is negative; use zero for the default", ErrInvalidOptions, o.LockBackoff)
 	}
-	// A lock wait as long as the statement timeout is cut short by the
-	// statement timeout, which the retry loop does not retry, so the run
-	// would stop on its first queued attempt with the rest never tried.
-	if o.lockTimeout() >= o.statementTimeout() {
-		return fmt.Errorf("%w: lock timeout %s must be shorter than the swap's statement timeout %s", ErrInvalidOptions, o.lockTimeout(), o.statementTimeout())
+	// The swap locks the source and the shadow in one statement, and
+	// lock_timeout bounds each of the two lock waits while
+	// statement_timeout bounds the statement. Two waits that do not fit
+	// inside it end on the statement timeout, which the retry loop does
+	// not retry, so the run would stop with the rest of its attempts never
+	// tried.
+	if 2*o.lockTimeout() >= o.statementTimeout() {
+		return fmt.Errorf("%w: lock timeout %s must be shorter than half the swap's statement timeout %s, since the swap waits for two locks in one statement",
+			ErrInvalidOptions, o.lockTimeout(), o.statementTimeout())
 	}
 	return nil
 }

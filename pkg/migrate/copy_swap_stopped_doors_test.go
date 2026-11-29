@@ -20,6 +20,7 @@ var stoppedRunChecks = []string{
 	"findStoppedRun",
 	"refuseOverStoppedRun",
 	"refuseEmptyPlanOverStoppedRun",
+	"refuseCreateOverStoppedRun",
 	"AdmitStoppedRun",
 	"AdmitPlanStoppedRun",
 	"AdmitRowSecurityStoppedRun",
@@ -69,9 +70,6 @@ var stoppedRunExempt = map[string]string{
 		"converged, and its statements are ADD VALUE, which addEnumValue runs",
 	"dropPlannedPartitionedIndex": "it drops an index of a partitioned table, and copy-and-swap refuses a partitioned " +
 		"table before it builds anything, so no run can be stopped on it",
-	"runCreate": "it runs only when the plan finds the table missing and preflight.CheckTableAbsent proves it absent " +
-		"in the executing session, and a copy-and-swap run holds an existing table; AdmitPlanStoppedRun admits a " +
-		"creating plan the same way",
 }
 
 // Every way an exported front door of this package can reach a call that

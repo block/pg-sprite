@@ -65,7 +65,7 @@ requires no additional grant in any tier. Naming the holder of a contended lock 
 | 0 | Connect and resolve the target | `LOGIN`; `CONNECT` on the database; `USAGE` on the target schema (directly or via membership) | `has_database_privilege`, `has_schema_privilege(..., 'USAGE')` |
 | 1 | In-place `ALTER TABLE` (the instant and fast native paths), `ALTER INDEX ... RENAME TO`, `ALTER TYPE ... ADD VALUE`, and a reviewed `DROP TABLE` | Inheritable **membership in the owning role** — the table's, or for `ADD VALUE` the enum type's; an `ADD COLUMN` also needs `TEMPORARY` on the database, which PostgreSQL grants to `PUBLIC` by default | `pg_has_role(current_user, <owner>, 'USAGE')` |
 | 2 | Index builds: `CREATE INDEX [CONCURRENTLY]`, and the `ALTER TABLE` shapes that build one — `ADD CONSTRAINT UNIQUE` / `PRIMARY KEY` / `EXCLUDE` without `USING INDEX`, or `ADD COLUMN` with an inline `UNIQUE` / `PRIMARY KEY` | Tier 1 + **`CREATE` on the target schema** — table ownership alone is refused with `permission denied for schema` | `has_schema_privilege(..., 'CREATE')` |
-| 3 | Copy-and-swap | Tier 2 + membership usable with `SET ROLE` (for owner-correct shadow objects); for logical-decoding CDC: `rds_replication` membership (Aurora/RDS) or the `REPLICATION` attribute (self-managed) | `pg_has_role(..., 'SET')` (16+; on 14–15 the Tier 1 `USAGE` check already proves `SET ROLE` access — membership options arrive in 16); `pg_has_role(current_user, 'rds_replication', 'MEMBER')` |
+| 3 | Copy-and-swap | Tier 2 + membership usable with `SET ROLE` (for owner-correct shadow objects); for logical-decoding CDC: `rds_replication` membership (Aurora/RDS) or the `REPLICATION` attribute (self-managed); for the swap's statistics renames, the owning role owns every extended-statistics object on the table, and holds `USAGE` and `CREATE` on the schema of each one outside the table's schema | `pg_has_role(..., 'SET')` (16+; on 14–15 the Tier 1 `USAGE` check already proves `SET ROLE` access — membership options arrive in 16); `pg_has_role(current_user, 'rds_replication', 'MEMBER')`; `pg_has_role(<owner>, <statistics owner>, 'USAGE')` and `has_schema_privilege(<owner>, <statistics schema>, 'USAGE' / 'CREATE')` (`preflight.CheckCopySwapStatisticsAccess`) |
 
 Copy-and-swap uses the empty shadow plus the transaction-scoped `pkg/schemadiff` scratch schema
 for execute-and-introspect; it does not add a higher privilege tier or require `CREATEDB`. See
@@ -93,15 +93,38 @@ reading or writing its row at that moment waits or times out, and a timed-out `E
 committed nothing and is safe to run again. The window is the first start after an upgrade,
 not every start.
 
+### Extended statistics at the swap
+
+The swap runs as the table's owner (the engine's `SET ROLE`) and renames every extended-statistics
+object on the table. `CREATE STATISTICS` without a schema puts the object in the first schema on the
+`search_path`, which need not be the table's; the swap then also moves the new table's copy, which
+`LIKE ... INCLUDING ALL` creates in the table's schema, into that schema with `ALTER STATISTICS ...
+SET SCHEMA` before renaming it. PostgreSQL lets only the object's owner rename or move it, needs
+`CREATE` on the schema the object ends up in for both, and `USAGE` there to name it, unless the role
+is a superuser. And the role that runs `CREATE STATISTICS` owns the object, so one created by a
+member of the owning role is not the owner's. `preflight.CheckCopySwapStatisticsAccess`, part of the
+copy-and-swap preflight, checks each object before anything is written and refuses
+`insufficient-privileges` naming the object, its schema, and the statement to run: `GRANT USAGE` or
+`GRANT CREATE ON SCHEMA <schema> TO <owner>` for an object's schema, and
+`ALTER STATISTICS <schema>.<name> OWNER TO <owner>` for an object the owner does not own. Without
+the check the swap would roll back after the whole copy. The schema grants are checked for the
+owner on every object's schema, the table's own included, since a Tier 2 grant made to the engine
+role directly does not reach the owner the swap runs as. The check reports one object at a time,
+in name order, so a table with several objects to fix takes one run per grant. A run that only
+finishes a swap that already committed renames nothing and is not checked.
+
 ### The write fence
 
 A copy-and-swap run that blocks writes (`--block-writes`; a quiesced target to
 `pkg/schemachange.Runner`) does not take the caller's word that nothing writes the table: it
 installs a statement-level `BEFORE INSERT OR UPDATE OR DELETE OR TRUNCATE` trigger,
 `pgsprite_write_fence`, on the source before its first checkpoint save, and
-every write the trigger sees is refused with SQLSTATE `55006` (`object_in_use`) and a message
-naming the table. The trigger is enabled `ALWAYS`, so it fires for a session running under
-`session_replication_role = replica` as well. The writers that run in that role are the apply
+every write the trigger sees is refused with SQLSTATE `55006` (`object_in_use`), a message
+naming the table, and a hint naming the two ways to lift the fence of a run that has stopped:
+the same `pg-sprite migrate` again with `--block-writes SCHEMA.TABLE`, or
+`pg-sprite discard SCHEMA.TABLE`. Every fenced run replaces the function, so the hint a database
+shows follows the engine version of its latest fenced run. The trigger is enabled `ALWAYS`, so
+it fires for a session running under `session_replication_role = replica` as well. The writers that run in that role are the apply
 worker of a logical-replication subscription that writes into the source, and a bulk restore
 run with triggers disabled; a fence enabled for origin sessions only would let their writes
 through to be lost with the old table at the swap. For a subscription apply worker the
@@ -186,6 +209,13 @@ GRANT USAGE, CREATE ON SCHEMA app TO app_owner;  -- if the owner lacks it
 -- which fails this tier; the 16+ spelling of the default is
 --   GRANT app_owner TO pgsprite_engine WITH SET TRUE;
 -- and is a syntax error on 14 and 15.
+
+-- Tier 3, only for a table with an extended-statistics object outside its
+-- schema, here stats.orders_stats on app.orders: the swap renames it, and
+-- moves the new table's copy into stats, as the owner
+GRANT USAGE, CREATE ON SCHEMA stats TO app_owner;
+-- and for any statistics object on the table another role owns
+ALTER STATISTICS stats.orders_stats OWNER TO app_owner;
 
 -- Tier 3, only when copy-and-swap decodes WAL: one of
 GRANT rds_replication TO pgsprite_engine;          -- Aurora/RDS

@@ -11,6 +11,7 @@ import (
 	"unicode"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -25,14 +26,75 @@ var ErrSessionSettingsDiscarded = errors.New("the connection does not keep pg-sp
 // relied on to still be there for the next statement.
 var ErrNoSessionAffinity = errors.New("the connection does not keep one PostgreSQL session")
 
+// ErrStartupParameterRefused reports an endpoint that refused to open a
+// session because of a startup parameter the pool sends. The pool sends its
+// session bounds and its output format that way, and PgBouncer refuses any
+// startup parameter it does not track unless its ignore_startup_parameters
+// lists it, in every pool mode.
+var ErrStartupParameterRefused = errors.New("the endpoint refused a startup parameter pg-sprite sends")
+
 // sessionEndpointRemedy names what an operator does about a connection that
 // cannot hold session state. Transaction pooling is the cause in practice,
 // statement pooling the stricter variant, and every hosted platform that
 // defaults to either also offers a session-mode endpoint — usually the same
-// host on a different port.
+// host on a different port. A session-mode PgBouncer still refuses the
+// startup parameters it does not track unless it is told to ignore them, so
+// the remedy names them too; the pool sets each again on connect, so
+// ignoring them loses nothing.
 const sessionEndpointRemedy = "connect directly or through a session-mode endpoint " +
-	"(on hosted PostgreSQL this is usually the same host on a different port), or run the pooler in session pool mode; " +
+	"(on hosted PostgreSQL this is usually the same host on a different port), or run the pooler in session pool mode " +
+	"(a PgBouncer also needs lock_timeout, statement_timeout and extra_float_digits in its ignore_startup_parameters, " +
+	"and IntervalStyle too before PgBouncer 1.20); " +
 	"transaction and statement pooling are not supported"
+
+// sqlstateProtocolViolation is protocol_violation. PgBouncer reports most of
+// its own refusals with it, including a startup parameter it does not track
+// and, from a statement-mode pooler, a BEGIN that left the backend inside a
+// transaction.
+const sqlstateProtocolViolation = "08P01"
+
+// pgBouncerUnsupportedParameter is the start of PgBouncer's message for a
+// startup parameter it does not track; the parameter's name follows it.
+const pgBouncerUnsupportedParameter = "unsupported startup parameter: "
+
+// refusedStartupParameter reports the name of the startup parameter the
+// endpoint refused, when err is that refusal of one the pool sent. A refusal
+// of a parameter the pool did not send is not one an operator fixes by
+// listing it.
+//
+// This reads PgBouncer's message text after the SQLSTATE check, which is a
+// deliberate exception to matching on SQLSTATE alone: protocol_violation
+// covers many refusals, and the message is the only place PgBouncer names the
+// parameter. If PgBouncer changes the wording, the refusal only loses its
+// type: the caller still fails with PgBouncer's own error.
+func refusedStartupParameter(err error, sent map[string]string) (string, bool) {
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) || pgErr.Code != sqlstateProtocolViolation {
+		return "", false
+	}
+	name, ok := strings.CutPrefix(pgErr.Message, pgBouncerUnsupportedParameter)
+	if !ok {
+		return "", false
+	}
+	name = strings.TrimSpace(name)
+	if _, ok := sent[name]; !ok {
+		return "", false
+	}
+	return name, true
+}
+
+// startupParameterRefusal returns err typed as ErrStartupParameterRefused,
+// naming the parameter and the remedy, when it is the endpoint's refusal of a
+// startup parameter the pool sent; otherwise it returns nil. Every way the
+// package opens a connection sends the same startup parameters, so every one
+// of them reports the refusal the same way.
+func startupParameterRefusal(err error, sent map[string]string) error {
+	name, ok := refusedStartupParameter(err, sent)
+	if !ok {
+		return nil
+	}
+	return fmt.Errorf("%w: it refused %s; %s: %w", ErrStartupParameterRefused, name, sessionEndpointRemedy, err)
+}
 
 // sessionBound is one execution bound the pool asks a server session to
 // hold, in the milliseconds PostgreSQL reads a bare integer as.

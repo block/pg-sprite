@@ -2,11 +2,13 @@ package preflight_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/url"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -35,7 +37,10 @@ type rewriteFixture struct {
 
 func newRewriteFixture(t *testing.T) rewriteFixture {
 	t.Helper()
-	dsn := testutil.StartPostgres(t)
+	// A database of its own: the probe gives up on any catalog lock it
+	// cannot take at once, and other packages' tests churn the catalogs
+	// of the shared one.
+	dsn := testutil.NewDatabase(t, testutil.StartPostgres(t))
 	pool, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: dsn})
 	require.NoError(t, err)
 	t.Cleanup(pool.Close)
@@ -258,17 +263,23 @@ func TestAddColumnRewritesAsTheServerDecides(t *testing.T) {
 	}
 }
 
-// A default that counts the target table's rows is evaluated once, so the
+// A default that reads the target table's rows is evaluated once, so the
 // probe sees no rewrite, but that one evaluation reads the whole table
 // under the statement's ACCESS EXCLUSIVE lock. The proof marks it as
-// running user code, so the column is never taken as catalog-only.
+// running user code, so the column is never taken as catalog-only, whether
+// a user's function reads the table or a built-in such as table_to_xml,
+// which is STABLE and so stored rather than computed per row.
 func TestAddColumnRewritesMarksADefaultThatReadsTheTable(t *testing.T) {
 	f := newRewriteFixture(t)
 
-	proofs := f.prove(t, `ALTER TABLE %[1]s.t ADD COLUMN counted bigint DEFAULT %[1]s.row_count()`)
-	assert.Equal(t, map[string]statement.AddColumnProof{
-		"counted": statement.AddColumnInPlaceRunsUserCode,
-	}, proofs)
+	for column, alter := range map[string]string{
+		"counted":  `ALTER TABLE %[1]s.t ADD COLUMN counted bigint DEFAULT %[1]s.row_count()`,
+		"snapshot": `ALTER TABLE %[1]s.t ADD COLUMN snapshot xml DEFAULT table_to_xml('%[1]s.t'::regclass, true, false, '')`,
+	} {
+		assert.Equal(t, map[string]statement.AddColumnProof{
+			column: statement.AddColumnInPlaceRunsUserCode,
+		}, f.prove(t, alter))
+	}
 }
 
 // A statement adding several columns is proved one column at a time, and
@@ -363,6 +374,70 @@ func TestAddColumnRewritesNeverWaitsOnALock(t *testing.T) {
 		proofs := f.prove(t, `ALTER TABLE %[1]s.t ADD COLUMN capped %[1]s.bounded DEFAULT 5`)
 		assert.Equal(t, map[string]statement.AddColumnProof{"capped": statement.AddColumnUnproven}, proofs)
 	})
+}
+
+// catalogLockedFixture is a database of the test's own holding schema.t
+// (id bigint, with one row), while another session holds SHARE on
+// pg_catalog.pg_depend, which creating any table writes to and no catalog
+// read waits on. The database is the test's own because a catalog lock on
+// a shared server would stall every other test on it. release ends the
+// holding session.
+func catalogLockedFixture(t *testing.T) (pool *pgxpool.Pool, schema string, release func()) {
+	t.Helper()
+	pool, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: testutil.NewDatabase(t, testutil.StartPostgres(t))})
+	require.NoError(t, err)
+	t.Cleanup(pool.Close)
+	schema = testutil.NewSchema(t, pool)
+	_, err = pool.Exec(t.Context(), fmt.Sprintf(`
+		CREATE TABLE %[1]s.t (
+			id bigint PRIMARY KEY
+		);
+		INSERT INTO %[1]s.t VALUES (1)`, schema))
+	require.NoError(t, err)
+	holder, err := pool.Begin(t.Context())
+	require.NoError(t, err)
+	release = func() {
+		if err := holder.Rollback(context.WithoutCancel(t.Context())); err != nil && !errors.Is(err, pgx.ErrTxClosed) {
+			t.Logf("release the catalog lock: %v", err)
+		}
+	}
+	t.Cleanup(release)
+	_, err = holder.Exec(t.Context(), "LOCK TABLE pg_catalog.pg_depend IN SHARE MODE")
+	require.NoError(t, err)
+	return pool, schema, release
+}
+
+// Creating the probe table writes to the system catalogs, so a session
+// holding a lock on one of them, as autovacuum does while it truncates a
+// catalog, would make the probe wait. The probe never waits for it: each
+// column is unproven, which the planner keeps off the native path, and the
+// second column's probe still runs in the same transaction. Once the lock
+// is gone the same statement is proved.
+func TestAddColumnRewritesLeavesAColumnUnprovenWhileACatalogIsLocked(t *testing.T) {
+	pool, schema, release := catalogLockedFixture(t)
+	alter := fmt.Sprintf(`
+		ALTER TABLE %[1]s.t
+			ADD COLUMN note text DEFAULT 'x',
+			ADD COLUMN seen bigint DEFAULT 0`, schema)
+	_, err := statement.ParseOne(alter)
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithTimeout(t.Context(), probeDeadline)
+	defer cancel()
+	proofs, err := preflight.AddColumnRewrites(ctx, pool, schema, "t", alter)
+	require.NoError(t, err)
+	assert.Equal(t, map[string]statement.AddColumnProof{
+		"note": statement.AddColumnUnproven,
+		"seen": statement.AddColumnUnproven,
+	}, proofs)
+
+	release()
+	proofs, err = preflight.AddColumnRewrites(ctx, pool, schema, "t", alter)
+	require.NoError(t, err)
+	assert.Equal(t, map[string]statement.AddColumnProof{
+		"note": statement.AddColumnInPlace,
+		"seen": statement.AddColumnInPlace,
+	}, proofs)
 }
 
 // An identity's SEQUENCE NAME in a permanent schema is left out of the

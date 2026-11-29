@@ -36,7 +36,8 @@ for ordinary statements, a `statement_timeout` (30s); `--lock-timeout` and
 of every copy-and-swap step that locks the table, its shadow, or the old table
 (the shadow build, the write fence, the copy, the verification, the cutover
 attempts, the drop of the old table), and with `--copy-and-swap` must be
-shorter than those steps' own 30s `statement_timeout`. The two long steps have budgets of their
+shorter than 15s, half those steps' own 30s `statement_timeout`, since the swap
+waits for two locks in one statement. The two long steps have budgets of their
 own, which `--statement-timeout` does not extend: a concurrent index build
 (`--index-build-timeout`, 30m) and a `VALIDATE CONSTRAINT`
 (`--validate-timeout`, 30m). For TLS, pass a CA bundle with `--ca-cert` (or
@@ -145,23 +146,41 @@ are explained in the [suggest report contract](suggest-report.md#caveats-caveats
 
 ### Read the support matrix
 
-Excerpt, the first rows:
+Excerpt, the first area's opening row and its two column-retype rows:
 
 ```console
 $ pg-sprite capabilities
-AREA          OPERATION                     TIER MATURITY BACKEND        FRONT DOORS    OWNER     STATUS
-column_chang… `ADD COLUMN` (no default, a … t1   ga       native_as_is   m:yes d:yes    —         ✅
-column_chang… `ADD COLUMN` with volatile d… t2   —        copy_and_swap  m:ref d:ref    —         🟡
-column_chang… `DROP COLUMN`                 t1   ga       native_as_is   m:yes d:yes    —         ✅
-column_chang… `ALTER COLUMN TYPE`, general… t1   preview  copy_and_swap  m:yes d:yes    —         ✅
-column_chang… `RENAME COLUMN` / `RENAME TA… t3   —        none           m:ref d:n/a    —         ❌
+column_changes:
+  `ADD COLUMN` (no default, a constant default, or a non-volatile default
+  such as `now()`)
+    ✅ t1 · ga · native_as_is · migrate: yes · diff: yes
+
+  `ALTER COLUMN TYPE`, binary-coercible (proven against live column facts)
+    ✅ t1 · ga · native_as_is · migrate: yes · diff: yes
+
+  `ALTER COLUMN TYPE`, general (or with `USING`)
+    ✅ t1 · preview · copy_and_swap · migrate: yes · diff: yes
+    preview: runs only with migrate --copy-and-swap
 ```
 
-`m:` is `migrate` and `d:` is the declarative `diff`; `yes` runs, `ref` is
-refused today. `MATURITY` is set on supported rows only: `ga` is generally
-available, and `preview` runs only when the run opts in, such as
-`--copy-and-swap`. The full matrix, with the reason for every row, is
-[capabilities.md](capabilities.md); `--json` prints it for automation.
+Each operation is one block under its area: the full name, wrapped, then
+its status mark and tier, its maturity (supported rows only), its backend,
+and whether `migrate` and the declarative `diff` admit it (`yes` runs,
+`ref` is refused today, `n/a` does not apply). `ga` is generally available;
+a `preview` row also names the `migrate` flag a run passes to opt in
+(`diff` plans the route without opening it). A row that runs only from a
+later PostgreSQL major names it on a `needs PostgreSQL` line, as the
+`constraints` area's partitioned `NOT VALID` foreign key does:
+
+```text
+  `ADD FOREIGN KEY ... NOT VALID` on a **partitioned parent**
+    ✅ t1 · ga · native_safer_sequence · migrate: yes · diff: yes
+    needs PostgreSQL 18 or later
+```
+
+A row that another tool owns names it on an `owner:` line. The full matrix,
+with the reason for every row, is [capabilities.md](capabilities.md);
+`--json` prints it for automation.
 
 ## Run a schema change
 
@@ -300,7 +319,7 @@ to copy-and-swap: it copies the rows into a shadow table while streaming live
 writes, verifies the copy, and swaps the tables under a brief lock.
 
 ```console
-$ pg-sprite migrate --dry-run --alter "ALTER TABLE orders ALTER COLUMN user_id TYPE bigint"
+$ pg-sprite migrate --dry-run --copy-and-swap --alter "ALTER TABLE orders ALTER COLUMN user_id TYPE bigint"
 statement 1:
   ALTER TABLE orders ALTER COLUMN user_id TYPE bigint;
 
@@ -316,10 +335,23 @@ note:
   open the preview route, --free-disk, and logical decoding on the server;
   --block-writes instead blocks the table's writes until the swap (offline
   mode))
+…
+apply:
+  re-run without --dry-run, adding --free-disk SIZE, the free space on the
+  table's volume; the server needs logical decoding, or add --block-writes
+  public.orders to block the table's writes instead
 ```
 
 The route is in preview, so the run must open it with `--copy-and-swap`, and
-must say how much disk is free so the preflight can check the shadow fits:
+must say how much disk is free so the preflight can check the shadow fits.
+The dry run takes `--copy-and-swap` as the run does: without it, the dry run
+ends in the run's own `copy-and-swap-refused` verdict, cause
+`copy-and-swap-not-enabled`, and exits 2, so a pipeline that gates on the dry
+run does not pass a change the run refuses. The route's other flags
+(`--free-disk`, `--slot-lag-ceiling`, `--keep-old`, `--block-writes`) are for
+the run only: the dry run executes nothing and checks no free space, so it
+rejects them, and a wrapper that shares one flag list between the two drops
+them from the dry run.
 
 ```console
 $ pg-sprite migrate --copy-and-swap --free-disk 10GiB --alter "ALTER TABLE orders ALTER COLUMN user_id TYPE bigint"
@@ -333,21 +365,59 @@ Without `--copy-and-swap` the same command is refused with
 `copy-and-swap-refused` and nothing runs. A table shape copy-and-swap does not
 carry is refused the same way, with every shape the table has listed in one
 refusal (`causes` in `--json`), each with the objects behind it and what to do
-next. A live run needs `wal_level=logical`;
+next; `migrate --desired --json` carries the same `causes` on a plan it refuses
+whole for the table's shape. A live run refused for its shape also lists the
+server settings it would be refused for once the shape passes, such as
+`wal_level`, marked `"advisory": true`
+([copy-and-swap.md](copy-and-swap.md#what-each-run-needs)).
+A live run needs `wal_level=logical`;
 `--block-writes SCHEMA.TABLE` runs without it by blocking the table's writes
-until the swap. A stopped run resumes when you run the same command again,
+until the swap, and, if the run stops or is killed first, until it is finished
+or discarded. A stopped run resumes when you run the same command again, in the
+same mode: a run of the other mode, such as the stopped statement run without
+`--block-writes` after a run that had it, is refused with cause
+`resume-mode-mismatch` and told which flag to add or drop.
 `--restart SCHEMA.TABLE` starts it over, and
 [`discard SCHEMA.TABLE`](#abandon-a-stopped-copy-and-swap-run) abandons it
-without running the change. The swap never queues its lock behind a reader
-or writer: a transaction that holds the table through the cutover stops the
-run (`code: budget-lock-exceeded`), with nothing swapped, after about
+without running the change. A run whose table you changed by hand since it
+started — a column or an index added, say — cannot resume: its cutover stops
+with `cutover-schema-drift`, or running the same command again is refused with
+`resume-source-changed` (exit 2), and the detail names the shadow, the slot or
+fence, and the checkpoint row the run leaves, and both ways past them:
+
+```console
+$ pg-sprite migrate --copy-and-swap --free-disk 10GiB --alter "ALTER TABLE orders ALTER COLUMN user_id TYPE bigint"
+refused (copy-and-swap-refused)
+  table:     public.orders
+  class:     environmental
+  statement: ALTER TABLE public.orders ALTER COLUMN user_id TYPE bigint
+  detail:    public.orders changed since this run built its shadow (for example a column or index added by hand); the stopped run cannot resume, and it leaves shadow table public._pgsprite_c74da4a21f58f903_new, replication slot pgsprite_a725d037, which retains WAL on the server until it is dropped, publication pgsprite_a725d037, and the checkpoint row in phase verifying; start over by running the same pg-sprite migrate command with --restart public.orders, or abandon the run without running the change with pg-sprite discard public.orders
+```
+
+The swap never queues its lock behind a reader or writer: a transaction that
+holds the table through the cutover stops the run
+(`code: budget-lock-exceeded`), with nothing swapped, after about
 `--cutover-attempts` (5) times `--lock-timeout` (3s) plus a backoff between
 attempts, 20s by default; `--cutover-attempts 2 --lock-timeout 1s` gives way
-after 2.5s ([cutover](copy-and-swap.md#cutover)). Every other step of the
+after 2.5s, and the largest budget allowed, 10 attempts with `--lock-timeout`
+just under 15s, waits about 172s, with a `--block-writes` run's writes blocked
+throughout ([cutover](copy-and-swap.md#cutover)). Every other step of the
 run that locks the table, the drop of the old table included, gives way after
 `--lock-timeout` too ([lock budget](copy-and-swap.md#lock-budget)).
 Choosing between live and offline, what a run needs, and how to stop one are
 in [copy-and-swap.md](copy-and-swap.md).
+
+`--keep-old` keeps the old table for a rollback window instead of dropping it. The
+detail then names it and the statement that drops it once you no longer need it
+(`--json` also carries the name as `retained_table`):
+
+```console
+$ pg-sprite migrate --copy-and-swap --free-disk 10GiB --keep-old --alter "ALTER TABLE orders ALTER COLUMN user_id TYPE bigint"
+executed via copy-and-swap
+  table:     public.orders
+  statement: ALTER TABLE public.orders ALTER COLUMN user_id TYPE bigint
+  detail:    verified 5000 rows in 3 chunks; the retained source is kept as "public"."_pgsprite_c74da4a21f58f903_old"; DROP TABLE "public"."_pgsprite_c74da4a21f58f903_old" removes it with its indexes once it is no longer needed, and a later copy-and-swap of this table is refused until then; the new table was analyzed before the swap, so the planner has its statistics
+```
 
 ## Manage tables from schema files
 
@@ -378,7 +448,9 @@ CREATE INDEX orders_total_idx ON orders USING btree (total);
 
 `pull` never overwrites a file, and refuses a table it cannot render
 faithfully. A `diff` against a freshly pulled file reports no changes, which
-proves the baseline. [pull.md](pull.md) covers the refused shapes.
+proves the baseline. [pull.md](pull.md) covers the refused shapes. `pull`
+writes no file for a copy-and-swap run's own tables, such as the
+`_pgsprite_<hash>_old` table `--keep-old` retains.
 `pg-sprite fmt schema/orders.sql` prints a hand-edited file in canonical form,
 without a database. `pg-sprite lint --desired schema/orders.sql` runs, also
 without a database, the file admission `diff` and `migrate --desired` share: a
@@ -465,6 +537,9 @@ run ends by planning again to confirm nothing is left.
   remove or move one.
 - Extension types named without a schema, such as `citext` installed in
   `extensions`, need `--extension-schema extensions`.
+- A foreign key into a table in another schema, such as `auth.users`, needs
+  `--foreign-key-schema auth`. Without it the file is refused before
+  anything is planned.
 
 ### Apply a reviewed drop
 
@@ -519,6 +594,23 @@ executed natively
   detail:    committed within budgets (lock 3s, statement 30s): the change was effectively instant
   allowed:   the statement's data loss was acknowledged (allow-destructive)
 executed-natively: converged: all 2 planned statements committed and a fresh plan is empty
+```
+
+When another index or key keeps what a dropped index gave the table, the plan
+names it under the destructive warning. Here the file replaces the index on
+`orders(user_id)` with one on `(user_id, created_at)`, which pg-sprite builds
+first:
+
+```console
+statement 2:
+  DROP INDEX public.orders_user_id_idx;
+
+warning[destructive]:
+  this change discards live data or structure
+
+note:
+  orders_user_id_created_at_idx answers the same lookups, and is in place
+  before this drop runs
 ```
 
 A dry run checks the pin the same way, so a stale pin is caught before the
@@ -622,11 +714,79 @@ active pg-sprite sessions:
 ```
 
 `status` lists every pg-sprite session on the connected database, from
-`pg_stat_activity`, with what each is running and waiting on; `--json` prints
-the same list. Here one session streams the table's writes from its
-replication slot while the copy workers insert into the shadow table. A
-session on a `Lock` wait event is waiting for another transaction, for at
-most its lock budget (`--lock-timeout`) before that attempt gives up.
+`pg_stat_activity`, with what each is running and waiting on. Here one session
+streams the table's writes from its replication slot while the copy workers
+insert into the shadow table. A session on a `Lock` wait event is waiting for
+another transaction, for at most its lock budget (`--lock-timeout`) before that
+attempt gives up. `status` changes nothing in the database.
+
+### Find stopped copy-and-swap runs
+
+A copy-and-swap run that stops before it finishes, whether killed, cut off,
+or refused at its cutover, has no session left, but it still holds its shadow
+table, its checkpoint row, and either a replication slot (a live run) or a
+write fence (a `--block-writes` run). The slot keeps WAL on the server until
+someone acts, and the fence refuses every write to the table. `status` lists
+every run with a checkpoint row in a non-terminal phase after the sessions:
+
+```console
+$ pg-sprite status
+no active pg-sprite sessions
+copy-and-swap runs with a checkpoint row: 1
+  public.orders: stopped in phase copying, last saved 2026-11-28T10:15:02Z
+    statement: ALTER TABLE public.orders ALTER COLUMN qty TYPE bigint
+    replication slot pgsprite_b32f988b: inactive, wal_status reserved, retaining 523.0 MiB of WAL
+    next: re-run the same pg-sprite migrate --copy-and-swap command to resume, or abandon the change with: pg-sprite discard public.orders
+```
+
+Each run shows its phase, when it last saved its row, the statement, and what
+it holds: the slot with its `wal_status` and the WAL it retains
+(`pg_current_wal_lsn()` minus its `restart_lsn`), and the write fence when one
+is installed, in which case the resume line adds `--block-writes`. A run a
+session holds the table's lock for is shown as `running (pid N)` with no next
+step. A stopped run ends with its two ways out: run the same statement again,
+which [resumes](copy-and-swap.md#stop-resume-and-start-over) it, or
+[`discard`](#abandon-a-stopped-copy-and-swap-run) it. With nothing to show,
+`status` prints `no pg-sprite sessions or stopped runs`, and points at
+[`reap --dry-run`](#drop-orphan-slots) for a `pgsprite_` slot no checkpoint row
+names, which is not a run but still keeps WAL.
+
+Run `status` against the primary. A run's table lock and its replication slot
+live only there, so on a standby every run would look stopped with its slot
+gone; `status` on a server in recovery reports the runs as unknown instead.
+
+A database where no copy-and-swap run ever ran has no checkpoint table, and
+`status` reports no runs. A role that may not read
+`pgsprite.pgsprite_checkpoint`, or a table an older pg-sprite created that no
+run of this version has upgraded, makes the runs unknown: `status` says so in
+place of the list, never that there are none.
+
+`--json` prints the [status report](#status-report).
+
+#### Status report
+
+`status --json` prints one object, `format_version` 1. A consumer must reject a
+version it does not know; the version is bumped whenever a field is added,
+removed, or changes meaning. Releases before the report was versioned printed
+the session list as a bare top-level array; that list is now the `sessions`
+field, so a consumer that decoded the array decodes this object instead.
+
+| Field | Meaning |
+|---|---|
+| `format_version` | The report's shape, 1 |
+| `sessions` | The live pg-sprite sessions on the connected database: `pid`, `state`, `wait_event`, `running_for`, and the first 80 characters of `query` |
+| `checkpoint_table` | `present` when the runs were read; `absent` when the database has no checkpoint table, so no run ever saved one; `permission-denied`, `older-engine`, or `standby` (the server is in recovery, so whether a run is going is known only on the primary) when the runs could not be read, and `stopped_runs` is empty without meaning there are none |
+| `stopped_runs` | Every copy-and-swap run with a checkpoint row in a non-terminal phase, in table order, with the fields below; a run in progress is included with `running` true |
+| `stopped_runs[].table` | The table, as `SCHEMA.TABLE` in the spelling `discard` and `--restart` take |
+| `stopped_runs[].statement` | The statement the run carries out, `""` in a row an older pg-sprite wrote |
+| `stopped_runs[].phase` | The row's phase: `copying`, `catching_up`, `reconciling`, `verifying`, `cutover`, or a phase a newer pg-sprite wrote |
+| `stopped_runs[].updated_at` | When the run last saved its row, RFC 3339 |
+| `stopped_runs[].running` | True while a session holds the table's lock, as a run in progress or a discard does |
+| `stopped_runs[].running_pid` | That session's backend pid, `0` when `running` is false |
+| `stopped_runs[].slot` | The replication slot the row names, `null` for a run that decodes no WAL: `name`; `exists`, false when no logical slot of the name is in this database, so a resume makes a new one and reconciles; `active`; `wal_status`; `retained_bytes`, the WAL it keeps, `null` when it does not exist or has no restart position, as a slot with `wal_status` `lost` does |
+| `stopped_runs[].write_fence` | True when the table carries the write fence, which refuses every write to it |
+
+Both lists are always arrays, never `null`.
 
 ### Watch a concurrent index build
 
@@ -682,6 +842,24 @@ it verifies and swaps. A slot with `active` false belongs to a stopped run: it
 keeps WAL on the server until you resume the run or start it over, as
 [copy-and-swap.md](copy-and-swap.md#stop-resume-and-start-over) describes.
 
+When the slot holds more WAL than `--slot-lag-ceiling`, the run stops (exit 1,
+`failed (slot-lag-exceeded)`) and keeps the slot and its progress. The detail's
+first line names the slot, the WAL it holds, and the ceiling; the next gives the
+command that resumes it, with a suggested ceiling:
+
+```console
+  detail:    stopped: slot pgsprite_9f3b2c71 holds 238.7 MiB of WAL, over the 64 MiB slot-lag ceiling; the checkpoint row and the slot stay.
+             Rerun the same statement with --slot-lag-ceiling 512MiB to resume, or run pg-sprite discard public.c200 to drop the run and free the WAL.
+```
+
+The suggestion is twice the WAL the slot retained, never below twice the
+ceiling, rounded up to a power of two. With `--json` the verdict's `slot_lag`
+object carries `slot`, `retained_bytes`, `unconfirmed_bytes`, `ceiling_bytes`,
+`suggested_ceiling_bytes`, and `resumable`, so a script resumes without reading
+the detail. stderr gets one line pointing at the verdict. The full example is
+in [cli-output-examples.md](cli-output-examples.md), and what each cause means
+is in [replication-slots.md](replication-slots.md#the-slot-lag-ceiling).
+
 ### Drop orphan slots
 
 A slot no checkpoint row in a non-terminal phase names is an orphan: a run
@@ -694,12 +872,23 @@ $ pg-sprite reap --dry-run
 would drop (orphans, with any publication of the engine's shape): 1
   pgsprite_deadbeef
 live (kept: a checkpoint row in a non-terminal phase names it): 1
-  pgsprite_cafebabe
+  pgsprite_cafebabe  run on public.orders; pg-sprite status shows whether it is running, and a stopped run resumes with the same migrate command or lets the slot go with: pg-sprite discard public.orders
 active (kept: a process holds it): 0
 foreign (kept: wears the pgsprite_ prefix without the engine's name shape or output plugin): 1
   pgsprite_backup
 dry run: nothing was dropped
 ```
+
+A live slot belongs to a stopped or running copy-and-swap run, which `reap`
+names beside it. [`status`](#find-stopped-copy-and-swap-runs) shows whether
+that run is running, how much WAL the slot retains, and, for a run past its
+swap, that only the same statement finishes it. A stopped run is resumed by
+running the same statement again, or its slot is let go with the
+[`discard`](#abandon-a-stopped-copy-and-swap-run) `reap` prints, which drops
+the run's shadow and checkpoint row with it; a discard of a running run is
+refused on the table's lock. If `reap` cannot read which runs own the live
+slots, it lists them without their tables, says so on stderr, and exits as the
+pass did.
 
 A slot a live row names, a slot a process holds, and a `pgsprite_` slot the
 engine did not make (another name shape, or an output plugin other than
@@ -716,7 +905,11 @@ publication pg-sprite makes, such as a `FOR ALL TABLES` one) is gone: the
 pass stops there, lists it last under `dropped`, as `failed`, and under
 `publication left` (`publication_left` in JSON), exits 1, and the error
 says why the publication of that name was left in place for you to look
-at.
+at. That includes a publication of pg-sprite's settings that publishes no
+table: `DROP TABLE` leaves a run's publication so, but so does emptying it
+by hand, and `reap` cannot tell the two apart. When the table was dropped,
+[`pg-sprite discard SCHEMA.TABLE`](#abandon-a-stopped-copy-and-swap-run)
+of that table drops the publication.
 
 A database without the checkpoint table has no row that can show a slot is
 an orphan, so `reap` examines no slot there, drops nothing, and exits 0. A
@@ -727,13 +920,13 @@ an orphan, so `reap` examines no slot there, drops nothing, and exits 0. A
 
 #### Reap report
 
-`reap --json` prints one object, `format_version` 2. A consumer must reject a
+`reap --json` prints one object, `format_version` 3. A consumer must reject a
 version it does not know; the version is bumped whenever a field is added,
 removed, or changes meaning.
 
 | Field | Meaning |
 |---|---|
-| `format_version` | The report's shape, 2 |
+| `format_version` | The report's shape, 3 |
 | `dry_run` | True for `--dry-run` |
 | `checkpoint_table_exists` | False when the database has no checkpoint table: no slot was examined and every list is empty |
 | `stopped` | True when the pass failed at a slot; the lists hold what was sorted before it, and the command exits 1 |
@@ -742,6 +935,7 @@ removed, or changes meaning.
 | `publication_left` | The slot of `dropped` whose same-named publication the drop refused or failed to drop, left in place; at most the `failed` slot, empty in a dry run |
 | `would_drop` | Orphans a real run would drop now; empty in a real run |
 | `live` | Kept: a checkpoint row in a non-terminal phase names each |
+| `live_runs` | For each slot of `live`, `slot` and the `table` whose run owns it, as `discard` takes it; read after the pass, so a slot whose row finished in between is left out |
 | `active` | Kept: a process holds each |
 | `foreign` | Kept: wears the `pgsprite_` prefix without the engine's name shape or output plugin |
 
@@ -825,6 +1019,53 @@ shadow and the fence still stand. A run's row or holder that appears between
 that check and the slot's drop is caught at the drop, after the shadow and
 the fence are gone: the outcome is then `stopped` with that cause and exit 1.
 
+A table dropped after its run stopped (`DROP TABLE ... CASCADE` takes an
+offline run's write fence with it, but leaves the shadow, a live run's slot
+and publication, and the checkpoint row) is discarded the same way, found by
+its name: the shadow's name, the slot's name, and the row all derive from
+the schema and table names. With the table gone there is no shape to prove:
+
+- **Grants.** The role needs replication access when the run holds a slot,
+  membership in the role the checkpoint row records as the shadow's owner
+  (the shadow is dropped as that role), and ownership of the run's
+  publication, which it has when it ran the change. A role that is not a
+  member fails before anything is dropped, with exit 1 and no report; a
+  publication it may not drop is the `publication_left` stop above.
+- **The shadow may be the last copy.** For a row from `copying` to
+  `verifying`, the shadow holds the rows the run copied, and with the table
+  gone it may be the only copy left. `discard` cannot tell a table dropped
+  on purpose from one dropped by mistake. If the drop was a mistake, rename
+  the shadow to a name pg-sprite does not own before you run `discard`;
+  the discard then finds no shadow to drop.
+- **What is dropped.** The shadow, when it is the table the run built as the
+  checkpoint row records it; then the slot and the publication, which
+  `DROP TABLE` leaves publishing no table. This discard is the only drop
+  that takes such a publication as pg-sprite's, since only it has proven
+  the table gone, so it also clears one `reap` left. The report never names
+  a write fence.
+- **Refused, with exit 2 and nothing dropped:**
+  - a relation of another kind under the table's name, such as a view, or a
+    table made under it after `discard` read the name (`relation-exists`):
+    a table that exists is discarded under its shape proof, so run
+    `discard` again; anything else under the name is yours to rename or
+    drop first;
+  - the run's table renamed or moved to another schema rather than dropped
+    (`resume-source-changed`): the table, and an offline run's write fence
+    on it, still exist, so rename it back and run `discard` again;
+  - a relation under the shadow's name that is not the table the run built
+    (`shadow-foreign-relation`), or one with no checkpoint row at all
+    (`shadow-unrecorded`): drop it by hand once you know it is not wanted;
+  - a row in `cutover` (`cutover-outcome-ambiguous`): whether its swap
+    committed is read from the table under the source's name, and there is
+    none, so neither the shadow, a retained `_old` table, nor the row can be
+    proven the run's to drop. An `_old` table next to a `cutover` row is the
+    table as it was before the change, and when the swap committed it is
+    the only copy of the rows left: keep it. Read the catalog to decide
+    what to keep before removing anything by hand.
+- **No report, exit 1.** A name no table bears and no run left anything
+  under fails as no table, so a mistyped name is not reported as nothing to
+  discard.
+
 A discard that dropped everything it found and then failed to release the
 table's lock reports its outcome as usual, with the release's error in
 `detail`, and exits 0: nothing is left to discard, and the server frees the
@@ -848,7 +1089,7 @@ removed, or changes meaning.
 | `format_version` | The report's shape, 1 |
 | `table` | The table as given |
 | `outcome` | `discarded`, `nothing-to-discard`, `refused` (exit 2, nothing dropped), or `stopped` (exit 1, the fields below name what was dropped before the failure) |
-| `cause` | The refusal cause of a `refused` or `stopped` discard; `""` otherwise, and for a stop that was not a refusal. It is one of the causes the command names, `table-lock-held`, `table-lock-unconfirmed`, `slot-active`, and `insufficient-privileges`; a copy-and-swap shape cause from the preflight ([`CopySwapRefusalCause`](refusal-classes.md#copy-and-swap-refused-keyed-on-copyswaprefusalcause)); or a shadow operation cause from the engine ([`RefusalCause`](refusal-classes.md#shadow-operation-refusals-keyed-on-refusalcause)), of which a discard meets `restart-swap-committed`, `resume-row-terminal`, `resume-row-mismatch`, and `resume-slot-foreign` as above; `shadow-foreign-relation` and `shadow-owner-mismatch` when a relation under the shadow's name, or the table itself, is not the one the engine's run made or proved; and `shadow-lock-lost`, `shadow-lock-held-elsewhere`, and `shadow-lock-unconfirmed` when the table's lock is lost or cannot be confirmed mid-discard. A script that meets a cause it does not know treats it as a refusal to read by hand |
+| `cause` | The refusal cause of a `refused` or `stopped` discard; `""` otherwise, and for a stop that was not a refusal. It is one of the causes the command names, `table-lock-held`, `table-lock-unconfirmed`, `slot-active`, `relation-exists`, and `insufficient-privileges`; a copy-and-swap shape cause from the preflight ([`CopySwapRefusalCause`](refusal-classes.md#copy-and-swap-refused-keyed-on-copyswaprefusalcause)); or a shadow operation cause from the engine ([`RefusalCause`](refusal-classes.md#shadow-operation-refusals-keyed-on-refusalcause)), of which a discard meets `restart-swap-committed`, `resume-row-terminal`, `resume-row-mismatch`, and `resume-slot-foreign` as above, and, for a table dropped after its run stopped, `cutover-outcome-ambiguous`, `resume-source-changed`, and `shadow-unrecorded`; `shadow-foreign-relation` and `shadow-owner-mismatch` when a relation under the shadow's name, or the table itself, is not the one the engine's run made or proved; and `shadow-lock-lost`, `shadow-lock-held-elsewhere`, and `shadow-lock-unconfirmed` when the table's lock is lost or cannot be confirmed mid-discard. A script that meets a cause it does not know treats it as a refusal to read by hand |
 | `detail` | The error behind a `refused` or `stopped` discard, or the table lock's release error after a discard that completed; `""` otherwise |
 | `row_phase` | The phase of the checkpoint row deleted, `""` when none was |
 | `shadow` | The shadow table dropped, in the table's schema, `""` when none was |
@@ -858,8 +1099,14 @@ removed, or changes meaning.
 | `publication_left` | On a `stopped` discard, the publication left in place after no replication slot of its name remained (the slot is gone, whether this discard dropped it or it was gone already); `""` otherwise |
 
 stdout is empty, with exit 1, when the command failed before it dropped
-anything and was not refused, such as a connection failure or a table name
-no table bears.
+anything and was not refused:
+
+- the connection or a catalog read failed;
+- the name is not schema-qualified, or names a table at more than one of
+  its dots;
+- no table bears the name and no stopped run left anything under it;
+- for a table dropped after its run stopped, the role is not a member of
+  the role the checkpoint row records as the shadow's owner.
 
 A program that embeds pg-sprite as a Go library can poll a run's phase, step,
 and row, checksum, and catch-up counters directly; that snapshot is the
@@ -875,7 +1122,7 @@ and row, checksum, and catch-up counters directly; that snapshot is the
 $ pg-sprite migrate --dry-run --json --alter "ALTER TABLE orders ADD COLUMN ref text UNIQUE" > plan.json; echo $?
 2
 $ jq -c '{format_version, table, disposition}' plan.json
-{"format_version": 37,"table":"orders","disposition":"rewrite-required"}
+{"format_version": 42,"table":"orders","disposition":"rewrite-required"}
 ```
 
 The exit code answers the question a pipeline asks first, without parsing
@@ -896,8 +1143,18 @@ Each JSON shape is versioned:
 - [plan-report.md](plan-report.md) for `migrate --dry-run` and `diff`
 - [lint-report.md](lint-report.md) and [suggest-report.md](suggest-report.md)
 - [capabilities-contract.md](capabilities-contract.md) for `capabilities`
+- [Status report](#status-report) above for `status`
 - [Reap report](#reap-report) above for `reap`
 - [Discard report](#discard-report) above for `discard`
+
+stderr is for the operator, not the script. A refusal prints its verdict and
+no error line. A failure prints its verdict, or a stopped `discard` its report,
+and one error line. When the printed detail already holds the error, that line
+names the table and the outcome and points at stdout, such as
+`pg-sprite: error: the schema change on public.orders failed (data-fault); the verdict on stdout says what happened and what to do next`;
+when the detail leaves the error out, the line carries the full error. An
+error before any verdict, such as a bad flag or an unreachable database,
+prints only its full error line.
 
 [cli-output-examples.md](cli-output-examples.md) has one captured example of
 every output, and an orchestrator that embeds the engine as a Go library should

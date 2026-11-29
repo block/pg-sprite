@@ -64,6 +64,10 @@ const (
 	// never taken. It is the token migrate's verdict carries for the same
 	// refusal.
 	discardCauseTableLockUnconfirmed = string(executor.CodeTableLockUnconfirmed)
+	// discardCauseRelationExists: the name the discard took for a table
+	// since dropped is borne by a relation, one that is not a table or a
+	// table made after the name was read.
+	discardCauseRelationExists = "relation-exists"
 )
 
 // errDiscardTableAmbiguous reports a SCHEMA.TABLE name that names a table
@@ -118,13 +122,28 @@ func newDiscardReport(table string, outcome discardOutcome, discarded schemachan
 	return report
 }
 
+// discardProof is the proof one discard runs under, with the call that
+// discards under it: schemachange.Runner.Discard under the shape of a
+// table that stands, or schemachange.Runner.DiscardGone under the
+// preflight.GoneTable of one since dropped.
+type discardProof struct {
+	// decodingName is the slot and publication name the table derives.
+	decodingName string
+	// replicationErr is the access check's refusal of the role's
+	// replication access, nil when the proof covers it.
+	replicationErr error
+	discard        func(context.Context, *schemachange.Runner, *pgxpool.Pool) (schemachange.Discarded, error)
+}
+
 // run discards the stopped copy-and-swap run on the named table through
-// schemachange.Runner.Discard, under the shape proof the discard takes. A
-// refusal before anything was dropped prints a refused report and returns
-// verdict.ErrRefused; a discard that fails after dropping part of what the
-// run left prints a stopped report and returns the error. A failure before
-// any drop that is not a refusal, such as a connection failure, prints
-// nothing.
+// schemachange.Runner.Discard, under the shape proof the discard takes, or,
+// when no table bears the name but a stopped run left something under it,
+// through schemachange.Runner.DiscardGone. A refusal before anything was
+// dropped prints a refused report and returns verdict.ErrRefused; a
+// discard that fails after dropping part of what the run left prints a
+// stopped report, whose detail is the error, and returns the error behind
+// a line that points at the report. A failure before any drop that is not
+// a refusal, such as a connection failure, prints nothing.
 func (c *DiscardCmd) run(ctx context.Context, out io.Writer) error {
 	if !strings.Contains(c.Table, ".") {
 		return fmt.Errorf("discard needs the table as SCHEMA.TABLE, as --restart names it; got %q", c.Table)
@@ -135,12 +154,16 @@ func (c *DiscardCmd) run(ctx context.Context, out io.Writer) error {
 		return err
 	}
 	defer pool.Close()
-	schema, table, err := resolveDiscardTable(ctx, pool, c.Table)
+	store, err := checkpoint.NewStore(pool, checkpoint.Options{})
+	if err != nil {
+		return err
+	}
+	schema, table, exists, err := resolveDiscardTarget(ctx, pool, store, c.Table)
 	if err != nil {
 		return err
 	}
 
-	shape, replicationErr, err := proveDiscardShape(ctx, pool, schema, table)
+	proof, err := proveDiscard(ctx, pool, schema, table, exists)
 	if err != nil {
 		cause, ok := discardPreflightRefusal(err)
 		if !ok {
@@ -150,19 +173,16 @@ func (c *DiscardCmd) run(ctx context.Context, out io.Writer) error {
 		report.Cause, report.Detail = cause, err.Error()
 		return c.finish(out, report, verdict.ErrRefused)
 	}
-	store, err := checkpoint.NewStore(pool, checkpoint.Options{})
-	if err != nil {
-		return err
-	}
 	runner, err := schemachange.NewRunner(cfg, store, schemachange.RunOptions{})
 	if err != nil {
 		return err
 	}
 	c.audit().Warn("discard requested; whatever a stopped copy-and-swap run on the table left will be dropped and its change not run",
-		"schema", schema, "table", table)
+		"schema", schema, "table", table, "table_exists", exists)
 	discardCtx, cancel := context.WithTimeout(ctx, discardTimeout)
 	defer cancel()
-	discarded, err := runner.Discard(discardCtx, pool, shape)
+	discarded, err := proof.discard(discardCtx, runner, pool)
+	replicationErr := proof.replicationErr
 	if err == nil {
 		return c.finish(out, newDiscardReport(c.Table, completedOutcome(discarded), discarded), nil)
 	}
@@ -188,9 +208,20 @@ func (c *DiscardCmd) run(ctx context.Context, out io.Writer) error {
 		report := newDiscardReport(c.Table, outcome, discarded)
 		report.Cause, report.Detail = cause, err.Error()
 		if errors.Is(err, decode.ErrSlotDroppedPublicationLeft) {
-			report.PublicationLeft = shape.DecodingName()
+			report.PublicationLeft = proof.decodingName
 		}
-		return c.finish(out, report, fmt.Errorf("discard %s: %w", c.Table, err))
+		stopped := fmt.Errorf("discard %s: %w", c.Table, err)
+		if writeErr := c.write(out, report); writeErr != nil {
+			return errors.Join(stopped, writeErr)
+		}
+		// The report's detail is the error, so the error line points at
+		// the report instead of printing it again.
+		return &printedFailureError{
+			subject: "the discard of " + c.Table,
+			outcome: withCode(string(outcome), cause),
+			printed: "report",
+			err:     stopped,
+		}
 	default:
 		return fmt.Errorf("discard %s: %w", c.Table, err)
 	}
@@ -285,6 +316,25 @@ func resolveDiscardTable(ctx context.Context, pool *pgxpool.Pool, flat string) (
 	}
 }
 
+// proveDiscard proves the table for the discard: its shape when it
+// exists, its absence when it is gone.
+func proveDiscard(ctx context.Context, pool *pgxpool.Pool, schema, table string, exists bool) (discardProof, error) {
+	if !exists {
+		return proveGoneTable(ctx, pool, schema, table)
+	}
+	shape, replicationErr, err := proveDiscardShape(ctx, pool, schema, table)
+	if err != nil {
+		return discardProof{}, err
+	}
+	return discardProof{
+		decodingName:   shape.DecodingName(),
+		replicationErr: replicationErr,
+		discard: func(ctx context.Context, runner *schemachange.Runner, pool *pgxpool.Pool) (schemachange.Discarded, error) {
+			return runner.Discard(ctx, pool, shape)
+		},
+	}, nil
+}
+
 // proveDiscardShape proves the table for the discard: the copy-and-swap
 // privileges and shape, with no environment check, since a discard grows
 // nothing. Replication access is proven when the role has it, since
@@ -312,10 +362,14 @@ func proveDiscardShape(ctx context.Context, pool *pgxpool.Pool, schema, table st
 
 // discardPreflightRefusal sorts an error from proving the table into the
 // refusal cause it stands for: a missing privilege, or a table shape the
-// copy-and-swap route does not take. Anything else is not a refusal.
+// copy-and-swap route does not take, or a relation that is not a table
+// under the name of one since dropped. Anything else is not a refusal.
 func discardPreflightRefusal(err error) (string, bool) {
 	if _, ok := errors.AsType[*preflight.PrivilegeError](err); ok {
 		return string(verdict.ReasonInsufficientPrivileges), true
+	}
+	if errors.Is(err, preflight.ErrRelationExists) {
+		return discardCauseRelationExists, true
 	}
 	if cause := preflight.CopySwapRefusalCauseOf(err); cause != "" {
 		return string(cause), true
@@ -326,8 +380,9 @@ func discardPreflightRefusal(err error) (string, bool) {
 // discardRefusal sorts an error from the discard into the refusal cause it
 // stands for. A shadow refusal carries its own cause; a lock another
 // session holds, a lock session that cannot read its own start, a held
-// unrecorded slot, and a slot the role may not drop are refusals of their
-// own. Anything else is not a refusal.
+// unrecorded slot, a slot the role may not drop, and a relation made under
+// the name of a table since dropped are refusals of their own. Anything
+// else is not a refusal.
 func discardRefusal(err error) (string, bool) {
 	if cause := schemachange.RefusalCauseOf(err); cause != "" {
 		return string(cause), true
@@ -343,6 +398,9 @@ func discardRefusal(err error) (string, bool) {
 	}
 	if errors.Is(err, preflight.ErrCopySwapProofMismatch) {
 		return string(verdict.ReasonInsufficientPrivileges), true
+	}
+	if errors.Is(err, preflight.ErrRelationExists) {
+		return discardCauseRelationExists, true
 	}
 	return "", false
 }

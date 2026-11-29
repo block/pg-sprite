@@ -381,6 +381,10 @@ func executeNative(ctx context.Context, pool *pgxpool.Pool, pt preflight.Preflig
 	if err != nil {
 		return err
 	}
+	tables, err = withDroppedForeignKeyTables(ctx, pool, st, pt.Schema(), pt.Table(), tables)
+	if err != nil {
+		return err
+	}
 	// INV: LK-2 — the step requests its lock once no long-lived reader or
 	// writer holds one on a table it locks, so it never sits at the head of
 	// the lock queue behind one, and ends without requesting it when one is

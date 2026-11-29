@@ -179,11 +179,6 @@ func probeAcrossPinnedBackend(ctx context.Context, conn AdvisoryLockHolder, pinn
 	return reentered, stillHeld, nil
 }
 
-// sqlstateProtocolViolation is protocol_violation. A statement-mode pooler
-// reports with it, as a FATAL that closes the client connection, a BEGIN that
-// left the backend inside a transaction.
-const sqlstateProtocolViolation = "08P01"
-
 // isTransactionBlockRefusal reports whether err, returned by BEGIN on an
 // already-established connection that has just run a statement, is the
 // endpoint refusing a transaction block.

@@ -118,13 +118,20 @@ func (f shadowFixture) waitForCommitToFinish(t *testing.T) {
 // committing counts the backends running a COMMIT while they hold a lock on
 // a relation in the fixture's schema. COMMIT's text names no table, so the
 // locks it still holds are what tie it to this test: another test's COMMIT
-// on a shared server holds none here.
+// on a shared server holds none here. Only this database's backends are
+// matched on their text, and the CTE is materialized so that filter runs
+// first: pg_stat_activity shows each backend's text in its own database's
+// encoding, and ILIKE fails on a LATIN1 database's non-ASCII bytes.
 func (f shadowFixture) committing(t *testing.T) int {
 	t.Helper()
 	var running int
 	require.NoError(t, f.pool.QueryRow(t.Context(), `
-		SELECT count(*) FROM pg_catalog.pg_stat_activity a
-		WHERE a.state = 'active' AND a.query ILIKE 'commit%'
+		WITH here AS MATERIALIZED (
+			SELECT pid, query FROM pg_catalog.pg_stat_activity
+			WHERE datname OPERATOR(pg_catalog.=) pg_catalog.current_database() AND state = 'active'
+		)
+		SELECT count(*) FROM here a
+		WHERE a.query ILIKE 'commit%'
 		  AND a.pid OPERATOR(pg_catalog.<>) pg_catalog.pg_backend_pid()
 		  AND EXISTS (
 			SELECT 1 FROM pg_catalog.pg_locks l
