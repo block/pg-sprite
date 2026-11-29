@@ -1050,8 +1050,9 @@ cannot route.
 |---|---|---|---|
 | refused — never executed | — | — | 2 |
 
-The live table has a foreign key into another schema. A desired file names
-tables unqualified, so it cannot declare that key, and `diff` plans its drop
+The live table has a foreign key into another schema that the plan's
+`ForeignKeySchemas` does not list. A desired file can qualify a reference only
+with a listed schema, so it cannot declare that key, and `diff` plans its drop
 whatever the file says. The drop is shown for review and refused, so a
 desired-state run never removes a key the file had no way to keep. To remove
 it, run the statement with

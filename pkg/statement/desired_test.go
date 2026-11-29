@@ -79,7 +79,8 @@ func TestParseDesiredRefusals(t *testing.T) {
 		{"qualified index", "CREATE TABLE t (id int); CREATE INDEX i ON prod.t (id)", ErrQualifiedName},
 		{"concurrent index", "CREATE TABLE t (id int); CREATE INDEX CONCURRENTLY i ON t (id)", ErrConcurrentIndex},
 		{"index on another table", "CREATE TABLE t (id int); CREATE INDEX i ON other (id)", ErrWrongIndexTarget},
-		{"qualified foreign-key reference", "CREATE TABLE child (id int PRIMARY KEY, pid int REFERENCES prod.parent(id))", ErrQualifiedName},
+		{"foreign key into pg_catalog", "CREATE TABLE child (id int PRIMARY KEY, c oid REFERENCES pg_catalog.pg_class(oid))", ErrForeignKeyIntoSystemSchema},
+		{"foreign key into a temporary schema", "CREATE TABLE child (id int PRIMARY KEY, pid int REFERENCES pg_temp_3.parent(id))", ErrForeignKeyIntoSystemSchema},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -145,8 +146,34 @@ func TestQualifyStripsReferencesInTheTargetsOwnSchema(t *testing.T) {
 	got, err = Qualify("CREATE TABLE s1.orders (user_id int REFERENCES s2.users (id))", "")
 	require.NoError(t, err)
 	assert.Equal(t, "CREATE TABLE orders (user_id int REFERENCES s2.users (id))", got)
-	_, err = ParseDesired(got)
-	require.ErrorIs(t, err, ErrQualifiedName)
+	ds, err := ParseDesired(got)
+	require.NoError(t, err)
+	assert.Empty(t, ds.ReferencedTables())
+	assert.Equal(t, []TableName{{Schema: "s2", Name: "users"}}, ds.ForeignReferencedTables())
+}
+
+// A foreign key into another schema is admitted by the parse and listed
+// apart from the target schema's own references; whether a plan may reach
+// that schema is the caller's decision, made when the scratch build runs.
+func TestParseDesiredListsForeignReferencesApart(t *testing.T) {
+	ds, err := ParseDesired(`CREATE TABLE profiles (
+		id uuid PRIMARY KEY REFERENCES auth.users (id) ON DELETE CASCADE,
+		team_id int REFERENCES teams (id),
+		owner uuid REFERENCES auth.users (id),
+		bucket text REFERENCES storage.buckets (id)
+	)`)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"teams"}, ds.ReferencedTables())
+	assert.Equal(t, []TableName{{Schema: "auth", Name: "users"}, {Schema: "storage", Name: "buckets"}}, ds.ForeignReferencedTables())
+}
+
+func TestSystemSchema(t *testing.T) {
+	for _, schema := range []string{"pg_catalog", "information_schema", "pg_toast", "pg_temp", "pg_temp_12", "pg_toast_temp_12"} {
+		assert.True(t, SystemSchema(schema), schema)
+	}
+	for _, schema := range []string{"public", "auth", "storage", "pg_temporary", "pgtemp_1"} {
+		assert.False(t, SystemSchema(schema), schema)
+	}
 }
 
 func TestQualifyEmptySchemaStripsQualification(t *testing.T) {

@@ -157,6 +157,46 @@ func TestWaitOutsideLockQueueWaitsOnlyOnReadsAndWrites(t *testing.T) {
 	assert.Equal(t, qualifiedName(f.schema, "users"), outcome.holder.table)
 }
 
+// Dropping a foreign key takes ACCESS EXCLUSIVE on the table it references,
+// which the statement does not name. The step reads that table from the
+// catalog, even in another schema, and waits there for a reader as well as a
+// writer, so it never queues behind one on a table it only reaches through
+// the key. The catalog read is made on a session whose search_path plants
+// decoy operators ahead of pg_catalog.
+func TestWaitOutsideLockQueueWaitsOnTheTableADroppedForeignKeyReferences(t *testing.T) {
+	f := newHolderWaitFixture(t)
+	other := testutil.NewSchema(t, f.admin)
+	f.exec(t, `
+		CREATE TABLE `+other+`.users (id int PRIMARY KEY);
+		CREATE TABLE %[1]s.orders (id int PRIMARY KEY, user_id int
+			CONSTRAINT orders_user_fk REFERENCES `+other+`.users (id))`)
+	for _, typ := range []string{"text", "name", "oid", "char"} {
+		f.exec(t, `
+			CREATE FUNCTION %[1]s.never(`+typ+`, `+typ+`) RETURNS boolean
+				LANGUAGE sql IMMUTABLE AS 'SELECT false';
+			CREATE OPERATOR %[1]s.= (LEFTARG = `+typ+`, RIGHTARG = `+typ+`, FUNCTION = %[1]s.never)`)
+	}
+	shadowed := testutil.NewCatalogShadowingPool(t, f.url, f.schema)
+	drop := parseStatement(t, fmt.Sprintf("ALTER TABLE %s.orders DROP CONSTRAINT orders_user_fk", f.schema))
+	tables, err := nativeLockedTables(drop, f.schema, "orders")
+	require.NoError(t, err)
+	tables, err = withDroppedForeignKeyTables(t.Context(), shadowed, drop, f.schema, "orders", tables)
+	require.NoError(t, err)
+	require.Len(t, tables, 2)
+	assert.Equal(t, lockedTable{schema: other, table: "users", descendants: true, modes: readAndWriteLockModes()}, tables[1])
+
+	readerPID := holdLock(t, f.admin, fmt.Sprintf("SELECT count(*) FROM %s.users", other))
+	outcome, err := waitOutsideLockQueue(t.Context(), f.admin, tables, time.Second, systemHolderWaitClock(), func(*progress.LockHolderWait) {})
+	require.NoError(t, err)
+	requireOutlasted(t, outcome, readerPID)
+	assert.Equal(t, qualifiedName(other, "users"), outcome.holder.table)
+
+	unrelated := parseStatement(t, fmt.Sprintf("ALTER TABLE %s.orders DROP CONSTRAINT orders_pkey", f.schema))
+	kept, err := withDroppedForeignKeyTables(t.Context(), f.admin, unrelated, f.schema, "orders", nil)
+	require.NoError(t, err)
+	assert.Empty(t, kept, "dropping a key that is not a foreign key reaches no other table")
+}
+
 // fakeHolderWaitClock advances only when the wait sleeps, and records each
 // sleep.
 type fakeHolderWaitClock struct {
@@ -315,13 +355,20 @@ func TestNativeLockedTables(t *testing.T) {
 	}
 }
 
-// A lingering holder is named with what the role could see of it: its state
-// and transaction age when pg_stat_activity shows the session, and only its
-// backend when it does not.
+// A lingering holder is named with what the role could see of it: its state,
+// transaction age, application name, and query age when pg_stat_activity
+// shows the session, and only its backend when it does not.
 func TestLingeringHolderErrorNamesWhatTheRoleCouldSee(t *testing.T) {
 	seen := &LingeringHolderError{PID: 4242, Table: "billing.invoices", Watched: 30 * time.Second, State: "active", TransactionAge: 2*time.Hour + 400*time.Millisecond}
 	assert.Equal(t, "backend 4242 (active, transaction open for 2h0m0s) held a lock on billing.invoices for the whole 30s the step waited, "+
 		"so the step did not request its lock and no reader or writer queued behind it", seen.Error())
+
+	client := &LingeringHolderError{PID: 4242, Table: "billing.invoices", Watched: 30 * time.Second, State: "idle in transaction",
+		TransactionAge: 2 * time.Hour, ApplicationName: "nightly-report", QueryAge: 90 * time.Minute}
+	assert.Equal(t, `backend 4242 (idle in transaction, transaction open for 2h0m0s, application "nightly-report", query started 1h30m0s ago) `+
+		"held a lock on billing.invoices for the whole 30s the step waited, "+
+		"so the step did not request its lock and no reader or writer queued behind it", client.Error(),
+		"the client and its last query's start are named, never the query text")
 
 	hidden := &LingeringHolderError{PID: 4242, Table: "billing.invoices", Watched: 30 * time.Second}
 	assert.Equal(t, "backend 4242 held a lock on billing.invoices for the whole 30s the step waited, "+

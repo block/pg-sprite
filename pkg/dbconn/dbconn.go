@@ -132,6 +132,9 @@ func NewPool(ctx context.Context, cfg Config) (*pgxpool.Pool, error) {
 	}
 	if err := pool.Ping(ctx); err != nil {
 		pool.Close()
+		if refusal := startupParameterRefusal(err, pc.ConnConfig.RuntimeParams); refusal != nil {
+			return nil, refusal
+		}
 		return nil, fmt.Errorf("ping after connect: %w", err)
 	}
 	if err := verifySessionSettings(ctx, pool, sessionBounds(resolveTimeouts(cfg))); err != nil {

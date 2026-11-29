@@ -83,6 +83,21 @@ type Column struct {
 	// silently change sort order and index semantics. A collation delta is
 	// refused: it cannot be converged without a table rewrite.
 	Collation string
+	// Compression is the column's declared compression method, "pglz" or
+	// "lz4", empty when the column takes default_toast_compression.
+	// Rendering writes it as the column's COMPRESSION clause. A difference
+	// between live and desired is refused: the diff does not converge it.
+	// Omitted from JSON when empty, so a model without declared methods
+	// digests the same as it did before the field existed.
+	Compression string `json:",omitempty"`
+	// Storage is the column's storage mode, PLAIN, EXTERNAL, MAIN, or
+	// EXTENDED, when it differs from its type's default; empty when it does
+	// not. Introspection reads it only from PostgreSQL 16, where a column
+	// definition can declare it; on an older server no desired file can
+	// state one, so it stays empty there. Rendering writes it as the
+	// column's STORAGE clause, and a difference between live and desired is
+	// refused. Omitted from JSON when empty, as Compression is.
+	Storage string `json:",omitempty"`
 	// Identity is the identity kind, IdentityNone for plain columns.
 	Identity Identity
 	// Generated reports GENERATED ALWAYS AS (...) STORED.
@@ -113,6 +128,11 @@ type Column struct {
 	// refuses it (ErrMultipleOwnedSequences) rather than export one of
 	// them. Not part of the table's shape, so it never reaches a digest.
 	MultipleOwnedSequences bool `json:"-"`
+	// SequenceName is the schema-qualified, quoted name of the sequence the
+	// column owns, empty when it owns none: what a refusal names for the
+	// owner to alter, runnable on any search_path. Not part of the table's
+	// shape, so it never reaches a digest.
+	SequenceName string `json:"-"`
 }
 
 // SequenceOptions are the declared parameters of a column-owned sequence
@@ -171,6 +191,9 @@ func (c Column) IsGenerated() bool {
 // ForeignKeyReference is the table a foreign key references, by name in the
 // key's own schema, and the referenced columns in key order.
 type ForeignKeyReference struct {
+	// Schema is the referenced table's schema when it is another schema
+	// than the referencing table's own, and empty when the two share one.
+	Schema  string
 	Table   string
 	Columns []string
 }

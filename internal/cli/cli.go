@@ -32,7 +32,7 @@ type CLI struct {
 	Lint         LintCmd         `cmd:"" help:"Lint DDL for unsafe patterns."`
 	Suggest      SuggestCmd      `cmd:"" help:"Recommend safer native forms for risky DDL."`
 	Capabilities CapabilitiesCmd `cmd:"" help:"Print the embedded support matrix."`
-	Status       StatusCmd       `cmd:"" help:"Report the status of a running schema change."`
+	Status       StatusCmd       `cmd:"" help:"Report pg-sprite's live sessions and every copy-and-swap run with a checkpoint row, running or stopped, with its replication slot and write fence."`
 	Reap         ReapCmd         `cmd:"" help:"Drop the orphan replication slots and publications that stopped copy-and-swap runs left in the connected database."`
 	Discard      DiscardCmd      `cmd:"" help:"Abandon a stopped copy-and-swap run on one table without running its change: drop its shadow table, its write fence or replication slot and publication, and its checkpoint row."`
 }
@@ -101,16 +101,19 @@ func (f DBFlags) diagWriter() io.Writer {
 	return os.Stderr
 }
 
-// audit returns the operator audit logger: warn-level text on stderr (or the
-// test override), always on — an audit record of a deliberate safety
-// override must not depend on --debug. The machine-readable counterpart is
-// the verdict itself.
+// audit returns the operator audit logger: info-level text on stderr (or
+// the test override), always on — an audit record of a deliberate safety
+// override (warn) or of a resumed copy-and-swap run (info) must not depend
+// on --debug. Only operator records belong here: whatever is printed at
+// info or above reaches every user, so diagnostics go to the --debug
+// logger instead. The machine-readable counterpart of an override is the
+// verdict itself.
 func (f DBFlags) audit() *slog.Logger {
 	out := f.diagOut
 	if out == nil {
 		out = os.Stderr
 	}
-	return slog.New(slog.NewTextHandler(out, &slog.HandlerOptions{Level: slog.LevelWarn}))
+	return slog.New(slog.NewTextHandler(out, &slog.HandlerOptions{Level: slog.LevelInfo}))
 }
 
 // MigrateCmd runs a schema change (imperative front-end): classify the
@@ -126,6 +129,7 @@ type MigrateCmd struct {
 	Desired           string        `help:"Converge one table from a desired SQL file; mutually exclusive with --alter." type:"existingfile"`
 	Schema            string        `help:"Target schema for --desired." default:"public"`
 	ExtensionSchema   []string      `help:"Schema whose extension types, functions, and operators the desired file names unqualified, such as extensions for a column typed citext; repeat or comma-separate for several, searched in order after --schema and public. Plans still print each such name qualified. Not supported for a file that declares row security. Requires --desired." name:"extension-schema" placeholder:"SCHEMA"`
+	ForeignKeySchema  []string      `help:"Schema other than --schema whose tables the desired file's foreign keys may reference, such as auth for a key into auth.users; repeat or comma-separate for several. Without it the plan refuses every reference into another schema. Not supported for a file that declares row security or an enum type. Requires --desired." name:"foreign-key-schema" placeholder:"SCHEMA"`
 	MaxTableSize      byteSize      `help:"Size threshold above which the optimistic attempt is skipped, measured as the table's full on-disk footprint: heap, indexes, and TOAST, all partitions (binary units: B, KiB, MiB, GiB, TiB). Planner-proven online steps (concurrent index builds, constraint validation) are not size-guarded." default:"1GiB"`
 	IndexBuildTimeout time.Duration `help:"Overall bound (statement_timeout) for one concurrent index build step; expect large tables to need a generous value." default:"30m"`
 	ValidateTimeout   time.Duration `help:"Overall bound (statement_timeout) for one VALIDATE CONSTRAINT step; expect large tables to need a generous value." default:"30m"`
@@ -136,11 +140,11 @@ type MigrateCmd struct {
 	LockAttempts      int           `help:"Maximum bounded attempts when native DDL exceeds lock_timeout; 1 disables retry." default:"3"`
 	LockBackoff       time.Duration `help:"Initial exponential backoff between lock-timeout attempts." default:"100ms"`
 	LockBackoffMax    time.Duration `help:"Maximum exponential backoff between lock-timeout attempts." default:"1s"`
-	CopyAndSwap       bool          `help:"Preview: open the copy-and-swap route for this run. A statement the planner routes to copy-and-swap (a column retype and the other changes PostgreSQL can only apply by rewriting the table) is otherwise refused before anything runs (exit 2, reason copy-and-swap-refused, cause copy-and-swap-not-enabled); every native route is unaffected. The route is still preflighted, size-guarded, and governed by --free-disk, --slot-lag-ceiling, --keep-old, --block-writes, and --restart. Cannot be combined with --dry-run." name:"copy-and-swap"`
+	CopyAndSwap       bool          `help:"Preview: open the copy-and-swap route for this run. A statement the planner routes to copy-and-swap (a column retype and the other changes PostgreSQL can only apply by rewriting the table) is otherwise refused before anything runs (exit 2, reason copy-and-swap-refused, cause copy-and-swap-not-enabled); every native route is unaffected. The route is still preflighted, size-guarded, and governed by --free-disk, --slot-lag-ceiling, --keep-old, --block-writes, and --restart. A --dry-run without it reports the same refusal the run gives; with it, the plan the opened route runs." name:"copy-and-swap"`
 	FreeDisk          byteSize      `help:"Free space on the volume the table lives on, for a statement the planner routes to copy-and-swap; the preflight refuses the run when the shadow table and its indexes would not fit, and a live run also when they and the --slot-lag-ceiling (1GiB unless set) would not fit together; a resumed run is asked only for what is left to grow, less the shadow and slot WAL the stopped run already holds (binary units: B, KiB, MiB, GiB, TiB). Unset means no space and refuses." name:"free-disk" placeholder:"SIZE"`
 	SlotLagCeiling    byteSize      `help:"WAL a live copy-and-swap's replication slot may hold before the run stops: a stop threshold checked each catch-up cycle, not a limit the server enforces. A resume checks it once more before it starts, against the WAL the slot already holds unconfirmed, and is refused (resume-slot-backlog) over it. The slot and the saved progress stay for the next run to resume from, and the stopped slot keeps retaining WAL while the source takes writes, so resume promptly or drop it deliberately. A positive whole number of bytes, optionally with a binary unit (B, KiB, MiB, GiB, TiB; KB, MB, GB, TB are binary too). Unset is 1GiB. A live run needs more than about 15 seconds and a catch-up cycle of the cluster's WAL (the copy's own writes included), with margin, or it stops with cause wal-retained even while it keeps up. Raise it when a run stopped with cause wal-retained or wal-retained-hard-limit and no open or prepared write transaction holds the WAL back, or with cause stream-behind, whose slot keeps more unconfirmed WAL than the ceiling after the stop (raise it with margin above what the slot holds unconfirmed at the resume), with free space on the volume for the WAL the slot may hold: the preflight counts the ceiling once against --free-disk beside the shadow table, while the slot may reach about three times it, plus a catch-up cycle of the cluster's WAL, before the run stops. Cannot be combined with --dry-run, or with --block-writes, whose run holds no slot." name:"slot-lag-ceiling" placeholder:"SIZE"`
 	KeepOld           bool          `help:"After a copy-and-swap, keep the retained source table under its _old name for a rollback window you end by hand, instead of dropping it before the run reports done." name:"keep-old"`
-	BlockWrites       string        `help:"Offline mode: block the table's writes for the length of a copy-and-swap: the run fences writes instead of streaming them through a replication slot, and needs no logical decoding from the server, but every write that reaches the fence fails with SQLSTATE 55006 until the swap. The value is the typed acknowledgement: it must name the resolved schema-qualified target table exactly. Cannot be combined with --desired." name:"block-writes" placeholder:"SCHEMA.TABLE"`
+	BlockWrites       string        `help:"Offline mode: block the table's writes for the length of a copy-and-swap: the run fences writes instead of streaming them through a replication slot, and needs no logical decoding from the server, but every write that reaches the fence fails with SQLSTATE 55006 until the swap; if the run stops or is killed first, writes keep failing until it is finished (the same command again, --block-writes included) or abandoned (pg-sprite discard SCHEMA.TABLE). The value is the typed acknowledgement: it must name the resolved schema-qualified target table exactly. Cannot be combined with --desired." name:"block-writes" placeholder:"SCHEMA.TABLE"`
 	Restart           string        `help:"Start a copy-and-swap over instead of resuming the leftover of an earlier run: the leftover shadow table, checkpoint row, and write fence or replication slot are discarded under the run's lock, then the statement runs from the beginning. The value is the typed acknowledgement: it must name the resolved schema-qualified target table exactly. A leftover whose swap already committed is not discarded; run the statement without this flag to finish it. Cannot be combined with --force, --accept-blocking, --dry-run, or --desired." placeholder:"SCHEMA.TABLE"`
 	DryRun            bool          `help:"Classify and route the statement, print the plan, and execute nothing."`
 	JSON              bool          `help:"Emit the verdict (or dry-run plan) as JSON."`
@@ -183,6 +187,9 @@ func (c *MigrateCmd) Validate(kctx *kong.Context) error {
 	if c.Desired == "" && len(c.ExtensionSchema) > 0 {
 		return errors.New("--extension-schema requires --desired; qualify extension names in --alter instead")
 	}
+	if c.Desired == "" && len(c.ForeignKeySchema) > 0 {
+		return errors.New("--foreign-key-schema requires --desired; --alter runs a qualified reference as written")
+	}
 	if c.DryRun && c.Force != "" {
 		return errors.New("--force cannot be combined with --dry-run: the dry run reports the unforced plan")
 	}
@@ -211,7 +218,10 @@ func (c *MigrateCmd) Validate(kctx *kong.Context) error {
 		return errors.New("--accept-blocking requires --statement-timeout on the same command line: it is the outage bound you accept after the lock is granted, and the default is not an acknowledgement")
 	}
 	if c.DryRun {
-		for _, name := range []string{"copy-and-swap", "free-disk", "slot-lag-ceiling", "keep-old", "block-writes"} {
+		// --copy-and-swap is not among them: it decides whether the run
+		// refuses a statement the planner routes to copy-and-swap, so a dry
+		// run takes it to report the plan the run would take.
+		for _, name := range []string{"free-disk", "slot-lag-ceiling", "keep-old", "block-writes"} {
 			if flagSupplied(kctx, name) {
 				return fmt.Errorf("--%s cannot be combined with --dry-run: the dry run executes nothing, so a copy-and-swap policy has nothing to govern", name)
 			}
@@ -256,11 +266,12 @@ type DiffCmd struct {
 	DBFlags     `embed:""`
 	OutputFlags `embed:""`
 
-	Desired         string   `help:"Path to the desired-state CREATE TABLE .sql file." name:"desired" type:"existingfile" required:""`
-	Schema          string   `help:"Schema containing the live table." default:"public"`
-	ExtensionSchema []string `help:"Schema whose extension types, functions, and operators the desired file names unqualified, such as extensions for a column typed citext; repeat or comma-separate for several, searched in order after --schema and public. Plans still print each such name qualified. Not supported for a file that declares row security." name:"extension-schema" placeholder:"SCHEMA"`
-	JSON            bool     `help:"Emit the plan as JSON."`
-	SQL             bool     `help:"Print the plan as an executable SQL script instead of the diagnostic report."`
+	Desired          string   `help:"Path to the desired-state CREATE TABLE .sql file." name:"desired" type:"existingfile" required:""`
+	Schema           string   `help:"Schema containing the live table." default:"public"`
+	ExtensionSchema  []string `help:"Schema whose extension types, functions, and operators the desired file names unqualified, such as extensions for a column typed citext; repeat or comma-separate for several, searched in order after --schema and public. Plans still print each such name qualified. Not supported for a file that declares row security." name:"extension-schema" placeholder:"SCHEMA"`
+	ForeignKeySchema []string `help:"Schema other than --schema whose tables the desired file's foreign keys may reference, such as auth for a key into auth.users; repeat or comma-separate for several. Without it the plan refuses every reference into another schema. Not supported for a file that declares row security or an enum type." name:"foreign-key-schema" placeholder:"SCHEMA"`
+	JSON             bool     `help:"Emit the plan as JSON."`
+	SQL              bool     `help:"Print the plan as an executable SQL script instead of the diagnostic report."`
 }
 
 // Validate rejects flag combinations with no coherent meaning: --json and
@@ -324,11 +335,12 @@ func (c *CapabilitiesCmd) Run() error { return c.run(os.Stdout) }
 
 func (c *CapabilitiesCmd) binaryVersion() string { return c.version }
 
-// StatusCmd reports schema-change progress.
+// StatusCmd reports the engine's live sessions and the copy-and-swap runs
+// whose checkpoint rows are still in flight.
 type StatusCmd struct {
 	DBFlags `embed:""`
 
-	JSON bool `help:"Emit the session listing as JSON."`
+	JSON bool `help:"Emit the status report as JSON."`
 }
 
 // Run implements the status subcommand.

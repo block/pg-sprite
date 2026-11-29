@@ -169,10 +169,18 @@ func manualPath(g suggest.Guidance) string {
 }
 
 // backendUnavailableVerdict is the refusal for a change whose backend has no
-// carrying path for it in this build.
+// carrying path for it in this build. A column add the planner could not
+// prove in place is routed there only because its probe met a lock another
+// session held, so its detail says that and that planning again once the
+// lock is released may prove it, rather than that the table is rewritten.
 func backendUnavailableVerdict(st statement.Statement, rs router.Statement) verdict.Verdict {
 	detail := fmt.Sprintf("the change requires the %s strategy, which does not carry this operation yet: "+
 		"PostgreSQL would rewrite the table under ACCESS EXCLUSIVE for the whole operation", rs.Backend)
+	if d, ok := firstUnprovenAddColumn(rs.Decisions); ok {
+		detail = fmt.Sprintf("the planner could not prove that %s runs in place: its probe needed a lock another session held, "+
+			"and it does not wait for one, so the change would need the %s strategy, which does not carry this operation yet; "+
+			"plan the change again once the lock is released", d.Operation, rs.Backend)
+	}
 	constrained := firstConstrainedType(rs.Decisions)
 	if constrained != "" {
 		detail = detail + "; " + planner.ConstrainedTypeHelp(constrained)
@@ -195,6 +203,35 @@ func firstConstrainedType(decisions []planner.Decision) string {
 		}
 	}
 	return ""
+}
+
+// firstUnprovenAddColumn returns the first column add the planner routed
+// to copy-and-swap without a proof, when nothing else in the statement is
+// routed there: with live facts, an unproven add is a probe that met a
+// lock it would not wait for, so planning again can route the statement
+// natively. A statement with another copy-and-swap operation stays
+// refused whatever the probe proves, so it gets the usual detail.
+func firstUnprovenAddColumn(decisions []planner.Decision) (planner.Decision, bool) {
+	var unproven planner.Decision
+	found := false
+	for _, d := range decisions {
+		if d.Route != planner.RouteCopyAndSwap {
+			continue
+		}
+		if !isUnprovenAddColumn(d) {
+			return planner.Decision{}, false
+		}
+		if !found {
+			unproven, found = d, true
+		}
+	}
+	return unproven, found
+}
+
+// isUnprovenAddColumn reports whether d adds a column the planner could
+// not prove is added in place.
+func isUnprovenAddColumn(d planner.Decision) bool {
+	return d.Kind == statement.OpAddColumn && d.Unverified
 }
 
 // routeRefusalVerdict is the refusal for a statement the planner refused:
@@ -449,6 +486,11 @@ func failureVerdict(st statement.Statement, err error,
 	if published != nil {
 		v.Detail += "; " + published.Reason()
 	}
+	if holderErr, ok := errors.AsType[*executor.LingeringHolderError](err); ok {
+		// The step never requested its lock; the detail names the session
+		// in the way, as the refusal of a step run as written does.
+		v.Detail += "; " + holderErr.Error()
+	}
 	if errors.Is(err, executor.ErrDetachInterrupted) {
 		// The step's own first transaction committed, which the generic
 		// wording above denies; the error names the partition and the
@@ -516,14 +558,18 @@ const unprovenInvalidIndexLeftover = "an invalid index remains under that name w
 // WithServerError records on a failed verdict the server error that
 // failed it: the SQLSTATE and primary message of the first
 // *pgconn.PgError in err's chain, the same text the returned error
-// prints. A verdict that did not fail, or a failure that was not a
-// server error, is returned unchanged. Run and RunDesired apply it to
-// their own verdicts; a caller that builds a failed verdict itself, such
-// as the CLI's row-security path, applies it after classifying refusals.
+// prints. It also records the session that held the table when err
+// carries a wait outside the lock queue that ran out with a holder still
+// there (lock_holder). A verdict that did not fail is returned unchanged,
+// and a failure that was not a server error gets no SQLSTATE. Run and
+// RunDesired apply it to their own verdicts; a caller that builds a failed
+// verdict itself, such as the CLI's row-security path, applies it after
+// classifying refusals.
 func WithServerError(v verdict.Verdict, err error) verdict.Verdict {
 	if v.Outcome != verdict.OutcomeFailed {
 		return v
 	}
+	v.LockHolder = lockHolder(err)
 	var pgErr *pgconn.PgError
 	if !errors.As(err, &pgErr) {
 		return v
@@ -562,10 +608,11 @@ func execRefusal(st statement.Statement, err error,
 		// the lock it never requested is what the lock budget bounds: the
 		// refusal is the lock budget's, naming the transaction in the way.
 		return verdict.Verdict{
-			Statement: st.SQL(),
-			Table:     qualified(st),
-			Forced:    forced,
-			Detail:    holderErr.Error() + "; nothing was executed, and the statement runs unchanged once that transaction ends",
+			Statement:  st.SQL(),
+			Table:      qualified(st),
+			Forced:     forced,
+			Detail:     holderErr.Error() + "; nothing was executed, and the statement runs unchanged once that transaction ends",
+			LockHolder: lockHolder(err),
 		}.WithRefusal(budgetExceededRefusal().WithCause(verdict.CauseLockBudget)), true
 	}
 	var budgetErr *executor.BudgetError

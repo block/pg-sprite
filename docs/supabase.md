@@ -299,9 +299,11 @@ outcome; they do not assume every unsuccessful change rolls back completely.
   external types and functions even in `public` or `extensions`, such as
   `public.doc_status` or `extensions.citext`; the policy workspace searches
   neither
-- Desired schema files plan foreign keys but do not apply them, and refuse
-  a reference to another schema such as `auth.users`. Use the supported
-  statement workflow where available; see [capabilities.md](capabilities.md)
+- A desired schema file may declare a foreign key into `auth.users` when
+  `diff` and `migrate --desired` get `--foreign-key-schema auth` (Go:
+  `ForeignKeySchemas`). Without it the file is refused. Planning reads
+  `auth.users` through an empty copy, so it takes only `ACCESS SHARE` on the
+  live table; see [capabilities.md](capabilities.md)
 - PostgreSQL refuses to retype or drop a column an RLS policy reads, even a
   `varchar` widening it would otherwise run in place. pg-sprite refuses the change
   at plan time with `dependent-policy`, names the policies, and gives the manual

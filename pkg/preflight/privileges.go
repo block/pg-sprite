@@ -106,7 +106,7 @@ type PrivilegeError struct {
 
 // Error implements the error interface.
 func (e *PrivilegeError) Error() string {
-	msg := fmt.Sprintf("engine role lacks access for %s: %s is false; provision with: %s",
+	msg := fmt.Sprintf("missing access for %s: %s is false; provision with: %s",
 		e.Tier, e.Check, e.Grant)
 	if e.Hint != "" {
 		msg += " — " + e.Hint

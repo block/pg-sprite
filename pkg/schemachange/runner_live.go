@@ -20,7 +20,8 @@ import (
 // stream on it is opened at the row's position and applied to the shadow
 // by a capture that runs beside the fill — the copy, when the row is
 // still in it, then catching up to a marker past every change committed
-// so far, then the live verification pass — and the cutover gate. The
+// so far, then the live verification pass — the cutover gate, and the
+// wait for no reader or writer to hold the table (awaitCutoverLocks). The
 // capture is ended before the swap, so the swap's drain is the only
 // stream on the slot, and the row records the position the capture
 // confirmed through, which is where the drain reopens the stream under
@@ -73,7 +74,7 @@ func (r *Runner) swapLive(ctx context.Context, pool *pgxpool.Pool, lock *dbconn.
 		return report, err
 	}
 	drain := r.drain(target, state.built, flusher, state.cp.Watermark, state.cp.LastAppliedLSN)
-	swapped, err := Cutover(ctx, pool, lock, ready, drain, r.opts.Cutover)
+	swapped, err := Cutover(ctx, pool, lock, ready, drain, r.cutoverOptions())
 	if err != nil {
 		return report, err
 	}
@@ -127,7 +128,8 @@ func (p landedPosition) Position() copier.Position {
 
 // fillLive carries the row from its phase to the cutover gate under the
 // running capture: the copy, catching up to a marker, the live
-// verification pass, the gate. Every row before the gate catches up
+// verification pass, the gate, and the wait outside the lock queue while a
+// reader or writer holds the table. Every row before the gate catches up
 // before the pass, whichever phase it resumed in. ctx is the capture's context, so a
 // capture that fails ends the step in progress.
 func (r *Runner) fillLive(ctx context.Context, pool *pgxpool.Pool, lock *dbconn.TableLockSession, target preflight.CopySwapTarget, state *runState, fill liveFill, cap *capture) (CutoverReady, checksum.Report, error) {
@@ -165,6 +167,17 @@ func (r *Runner) fillLive(ctx context.Context, pool *pgxpool.Pool, lock *dbconn.
 	}
 	ready, err := GateCutover(ctx, pool, lock, state.built, verified, r.opts.Shadow)
 	if err != nil {
+		return CutoverReady{}, report, err
+	}
+	// The ANALYZE runs while the capture still applies the stream, so the
+	// changes that arrive meanwhile stay off the drain the swap runs under
+	// its lock.
+	if err := r.analyzeShadowStatistics(ctx, pool, lock, state); err != nil {
+		return CutoverReady{}, report, err
+	}
+	// INV: LK-2 — the swap is started only once no reader or writer holds
+	// the table, and the wait for one runs here, under the capture.
+	if err := r.awaitCutoverLocks(ctx, pool, state.built); err != nil {
 		return CutoverReady{}, report, err
 	}
 	return ready, report, nil

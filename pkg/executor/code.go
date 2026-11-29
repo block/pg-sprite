@@ -109,8 +109,8 @@ const (
 	// which cannot carry an index; nothing was created.
 	CodeForeignTablePartition Code = "foreign-table-partition"
 	// CodeUniqueIndexPartitionKey: a unique index does not contain the
-	// partition key of every partitioned table in the tree; nothing was
-	// created.
+	// partition key of every partitioned table in the tree, under each key's
+	// collation and equality operator; nothing was created.
 	CodeUniqueIndexPartitionKey Code = "unique-index-partition-key"
 	// CodeTableLockUnconfirmed: a role cannot see when the session holding
 	// the table lock started, so the lock cannot be confirmed as that

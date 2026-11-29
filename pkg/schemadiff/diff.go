@@ -193,6 +193,15 @@ type Change struct {
 	// values the dropped object kept unique. Explanatory: the fingerprint
 	// covers the statements that build the object it names.
 	UniquenessKeptBy string `json:"-"`
+	// LookupsKeptBy is set on the drop of an index, unique or not, or of a
+	// unique constraint, when another index or key of the desired table
+	// answers every lookup the dropped one's index answers, and is in place before the drop runs: kept
+	// from the live table, or built earlier in the plan by a statement the
+	// drop waits for. It names that object, so a query planned on the
+	// dropped index has one to use. The drop still removes the dropped
+	// index, so it stays destructive. Explanatory: the fingerprint covers
+	// the statements that build the object it names.
+	LookupsKeptBy string `json:"-"`
 	// Renames is set on a ChangeRenameIndex: the live index the rename
 	// gives the desired name and the definition the plan matched it by.
 	// The rename runs only while the index still has that definition.
@@ -235,7 +244,9 @@ type DroppedObject struct {
 	// Definition is what the object was when the diff read it.
 	Definition string `json:"definition"`
 	// Dependents, for a column, are the objects that go with it when it is
-	// dropped, rendered by [Dependent.String] in a stable order. Execution
+	// dropped, rendered by [Dependent.String] in a stable order. An index or
+	// constraint an earlier change of the plan drops or replaces is left out
+	// (see pruneSettledDependents). Execution
 	// refuses a drop that would take along anything the plan did not list;
 	// an entry the table has lost since is no reason to refuse.
 	Dependents []string `json:"dependents,omitempty"`
@@ -516,6 +527,9 @@ func Diff(schema string, live, desired Model) ([]Change, error) {
 		foreignKeys:  installsForeignKey(desired, liveCons, desiredCons),
 		checks:       addsCheck(desired, liveCons),
 		retyped:      retypedColumns(live, desired.Columns),
+		partitioned:  partitioned,
+		desired:      desired,
+		lookups:      make(map[lookupQuery]lookupAnswer),
 	}
 	// A held foreign key waits for the foreign keys the plan adds or
 	// validates, which come last; every other held drop goes before them, so a foreign key
@@ -523,9 +537,11 @@ func Diff(schema string, live, desired Model) ([]Change, error) {
 	var heldChanges, heldForeignKeys []Change
 	waits := func(ch Change) bool { return !columnsFirst && held.holds(ch) }
 	appendDrop := func(ch Change) {
-		ch.UniquenessKeptBy = held.uniquenessKeeper(ch, waits(ch), partitioned, desired)
+		wait := waits(ch)
+		ch.UniquenessKeptBy = held.uniquenessKeeper(ch, wait, partitioned, desired)
+		ch.LookupsKeptBy, _ = held.lookupKeeper(ch, wait)
 		switch {
-		case !waits(ch):
+		case !wait:
 			changes = append(changes, ch)
 		case held.dropsForeignKey(ch):
 			heldForeignKeys = append(heldForeignKeys, ch)
@@ -654,6 +670,7 @@ func Diff(schema string, live, desired Model) ([]Change, error) {
 	notNullDrops := dropNotNullChanges(table, live, desiredCols)
 	notNullAfterKeySwap := replacesPrimaryKey(replaced)
 	if columnsFirst {
+		pruneSettledDependents(changes, columnDrops)
 		changes = append(changes, columnDrops...)
 		columnDrops = nil
 	}
@@ -683,6 +700,10 @@ func Diff(schema string, live, desired Model) ([]Change, error) {
 				Kind: ChangeAddColumn,
 			})
 		}
+	}
+
+	if differences := columnStorageDifferences(pgx.Identifier{schema, desired.Table}.Sanitize(), liveCols, desired.Columns); len(differences) > 0 {
+		return nil, unsupported(CauseColumnStorage, "%w: %s", ErrUnsupportedChange, strings.Join(differences, "; "))
 	}
 
 	// Columns present on both sides: type, default, and nullability deltas.
@@ -810,6 +831,7 @@ func Diff(schema string, live, desired Model) ([]Change, error) {
 	// Deferred column drops close the plan. Nothing before them can rewrite
 	// the table (changesColumnsFirst), so each still has the attribute
 	// number it was reviewed by.
+	pruneSettledDependents(changes, columnDrops)
 	changes = append(changes, columnDrops...)
 
 	return changes, nil
@@ -835,9 +857,9 @@ func alterColumnChanges(table string, live, desired Column) ([]Change, error) {
 	}
 	// An identity's sequence declaration is part of what the file states,
 	// and the diff does not converge it, so a difference fails closed. A
-	// serial's is not compared: the serial shorthand cannot state one, so
-	// the desired side always carries the defaults and export refuses a
-	// live serial declared otherwise.
+	// serial's options are not compared, since the serial shorthand cannot
+	// state them, but its sequence's type is (checkSerialSequenceType): the
+	// shorthand states that through the serial it names.
 	// A type change on the column retypes its identity sequence too, so
 	// live is compared as the type change would leave it.
 	if desired.Identity != IdentityNone {
@@ -845,6 +867,9 @@ func alterColumnChanges(table string, live, desired Column) ([]Change, error) {
 			return nil, unsupported(CauseIdentitySequence, "%w: column %q identity sequence differs between live (%s) and desired (%s)",
 				ErrUnsupportedChange, live.Name, formatSequence(after), formatSequence(desired.Sequence))
 		}
+	}
+	if err := checkSerialSequenceType(live, desired); err != nil {
+		return nil, err
 	}
 	// A collation change rewrites the column and rebuilds its indexes —
 	// the engine does not derive it, so a delta fails closed instead of
@@ -936,8 +961,91 @@ func collatedType(c Column) string {
 	return c.Type + " COLLATE " + c.Collation
 }
 
+// columnStorageDifferences describes every compression and storage
+// difference between a desired column and the live column it keeps, in
+// column order. Both are catalog settings the diff does not converge, so a
+// difference fails closed instead of diffing to silence, as a table's
+// storage parameters do; listing them all lets the operator fix the file in
+// one pass.
+//
+// A column the file retypes is judged by what ALTER COLUMN TYPE leaves
+// behind. It sets the column's storage mode and compression method back to
+// the new type's defaults, so a live setting the file drops converges on its
+// own, and a setting the file declares would not hold.
+func columnStorageDifferences(table string, liveCols map[string]Column, desired []Column) []string {
+	var differences []string
+	for _, want := range desired {
+		have, ok := liveCols[want.Name]
+		if !ok {
+			continue
+		}
+		column := pgx.Identifier{have.Name}.Sanitize()
+		retyped := have.Type != want.Type
+		switch {
+		case retyped && want.Compression != "":
+			differences = append(differences, fmt.Sprintf("column %q changes type, which sets its compression back to the default, so the desired COMPRESSION %s would not hold; run ALTER TABLE %s ALTER COLUMN %s TYPE %s, ALTER COLUMN %s SET COMPRESSION %s on the target first",
+				have.Name, want.Compression, table, column, collatedType(want), column, want.Compression))
+		case retyped, have.Compression == want.Compression:
+		default:
+			differences = append(differences, fmt.Sprintf("column %q compression differs between live (%s) and desired (%s); %s",
+				have.Name, describeSetting(have.Compression), describeSetting(want.Compression), keepClause("COMPRESSION", have.Compression)))
+		}
+		switch {
+		case retyped && want.Storage != "":
+			differences = append(differences, fmt.Sprintf("column %q changes type, which sets its storage back to the new type's default, so the desired STORAGE %s would not hold; run ALTER TABLE %s ALTER COLUMN %s TYPE %s, ALTER COLUMN %s SET STORAGE %s on the target first",
+				have.Name, want.Storage, table, column, collatedType(want), column, want.Storage))
+		case retyped, have.Storage == want.Storage:
+		default:
+			differences = append(differences, fmt.Sprintf("column %q storage differs between live (%s) and desired (%s); %s",
+				have.Name, describeSetting(have.Storage), describeSetting(want.Storage), keepClause("STORAGE", have.Storage)))
+		}
+	}
+	return differences
+}
+
+// describeSetting names a column's compression method or storage mode in a
+// refusal, "default" when the column declares none.
+func describeSetting(value string) string {
+	if value == "" {
+		return "default"
+	}
+	return value
+}
+
+// keepClause tells the operator how to make the desired file state the live
+// column's setting: the clause to declare, or no clause when live is at the
+// default.
+func keepClause(clause, live string) string {
+	if live == "" {
+		return "remove the " + clause + " clause from the column in the desired file"
+	}
+	return "declare " + clause + " " + live + " on the column in the desired file"
+}
+
+// columnDef renders one column definition without its COLLATE clause.
+// STORAGE and COMPRESSION follow the type, in the order PostgreSQL's
+// grammar takes them.
 func columnDef(c Column) string {
+	return renderColumn(c, false)
+}
+
+// collatedColumnDef is columnDef with the column's COLLATE clause, which
+// PostgreSQL takes after STORAGE and COMPRESSION.
+func collatedColumnDef(c Column) string {
+	return renderColumn(c, true)
+}
+
+func renderColumn(c Column, collate bool) string {
 	def := pgx.Identifier{c.Name}.Sanitize() + " " + c.Type
+	if c.Storage != "" {
+		def += " STORAGE " + c.Storage
+	}
+	if c.Compression != "" {
+		def += " COMPRESSION " + c.Compression
+	}
+	if collate && c.Collation != "" {
+		def += " COLLATE " + c.Collation
+	}
 	switch {
 	case c.Generated:
 		def += " GENERATED ALWAYS AS (" + c.Default + ") STORED"
@@ -1006,6 +1114,96 @@ func identitySequenceAfterRetype(live Column, to string) *SequenceOptions {
 		opts.Max = toMax
 	}
 	return declaredSequence(to, opts)
+}
+
+// checkSerialSequenceType refuses a serial column whose owned sequence
+// would keep a different type than the desired serial's. PostgreSQL never
+// retypes a serial's sequence: ALTER COLUMN ... TYPE leaves it as it was, and
+// so does the copy-and-swap cutover, which only re-owns it. A serial widened
+// to bigint would then stop issuing values at the integer limit while the
+// file says bigserial, so the difference fails closed with the statement
+// that converges it. The sequence's type is its declared one, or the
+// column's when the sequence is at its column type's defaults.
+//
+// A column whose default calls more than one sequence it owns carries none
+// of them in the model, so its sequence type cannot be read and the check
+// fails closed rather than compare the column's own type.
+func checkSerialSequenceType(live, desired Column) error {
+	if !live.SequenceOwned || !desired.SequenceOwned || desired.Identity != IdentityNone {
+		return nil
+	}
+	if live.MultipleOwnedSequences {
+		return unsupported(CauseSerialSequenceType,
+			"%w: column %q has a default that calls more than one sequence the column owns, so the type of its serial's sequence cannot be compared; leave the column one owned sequence with owner tooling, then plan again",
+			ErrUnsupportedChange, live.Name)
+	}
+	have, want := sequenceType(live), sequenceType(desired)
+	if have == want {
+		return nil
+	}
+	if narrows(have, want) {
+		// Narrowing the sequence fails once it has issued a value past the
+		// narrower type's maximum, so the file is what changes. When only
+		// the sequence was widened, ahead of widening the column, narrowing
+		// it back is the other way out.
+		if live.Type == desired.Type {
+			return unsupported(CauseSerialSequenceType,
+				"%w: column %q owns a sequence of type %s, but the desired column's sequence is %s; declare the column %s in the file to widen the column to match, or, if the sequence has issued no value past the %s maximum, run ALTER SEQUENCE %s AS %s on the target",
+				ErrUnsupportedChange, live.Name, have, want, serialOf(have), want, live.SequenceName, want)
+		}
+		return unsupported(CauseSerialSequenceType,
+			"%w: column %q owns a sequence of type %s, but the desired column's sequence is %s; declare the column %s in the file to keep the live sequence",
+			ErrUnsupportedChange, live.Name, have, want, serialOf(have))
+	}
+	next := ""
+	if live.Type != desired.Type {
+		next = ", and the next plan retypes the column"
+	}
+	return unsupported(CauseSerialSequenceType,
+		"%w: column %q owns a sequence of type %s, but the desired column's sequence is %s, and changing the column's type never retypes its sequence; run ALTER SEQUENCE %s AS %s on the target first%s",
+		ErrUnsupportedChange, live.Name, have, want, live.SequenceName, want, next)
+}
+
+// sequenceWidth ranks the types a sequence can have by their range, zero
+// for a type a sequence cannot have.
+func sequenceWidth(typ string) int {
+	switch typ {
+	case "smallint":
+		return 2
+	case "integer":
+		return 4
+	case "bigint":
+		return 8
+	}
+	return 0
+}
+
+// narrows reports whether a sequence of type want has a smaller range than
+// one of type have.
+func narrows(have, want string) bool {
+	h, w := sequenceWidth(have), sequenceWidth(want)
+	return h > 0 && w > 0 && w < h
+}
+
+// serialOf names the serial type whose sequence has the given type.
+func serialOf(sequenceType string) string {
+	switch sequenceType {
+	case "smallint":
+		return "smallserial"
+	case "integer":
+		return "serial"
+	default:
+		return "bigserial"
+	}
+}
+
+// sequenceType is the type of the sequence a column owns: the declared
+// one, or the column's own when the declaration is at its defaults.
+func sequenceType(c Column) string {
+	if c.Sequence != nil {
+		return c.Sequence.Type
+	}
+	return c.Type
 }
 
 // integerTypeRange returns the smallest and largest value of an integer
