@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-	"strings"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -15,10 +14,12 @@ import (
 )
 
 // ErrReferencedTableNotFound is returned when a desired file's foreign key
-// references a table that does not exist in the target schema. The scratch
-// build binds each foreign key to an empty copy of the live referenced
-// table, so the referenced table must already exist.
-var ErrReferencedTableNotFound = errors.New("foreign key references a table that does not exist in the target schema")
+// references a table that does not exist: an unqualified reference names a
+// table in the target schema, and a qualified one a table in the schema it
+// names, which the error spells out. The scratch build binds each foreign
+// key to an empty copy of the live referenced table, so the referenced table
+// must already exist.
+var ErrReferencedTableNotFound = errors.New("foreign key references a table that does not exist")
 
 // ErrReferencedTableNotReadable is returned when the planning role lacks
 // SELECT on a table a desired file's foreign key references. The scratch
@@ -256,12 +257,11 @@ func (s foreignStandIns) retarget(st statement.Statement) (string, error) {
 // restoreReferences rewrites each foreign key of m that references a
 // stand-in to reference the schema the stand-in copied from, as the live
 // table's definition prints it. The server prints a reference to a schema
-// off the search_path qualified, so the definition names the stand-in
-// exactly once, as REFERENCES <stand-in>.<table>(; the stand-in's name is
-// random, plain, and unknown to the file, so it cannot appear anywhere else
-// in the text. The referenced schema's name is spelled as the server quotes
-// it. A definition that does not name its stand-in exactly once is an
-// invariant violation.
+// off the search_path qualified, and the stand-in's name is plain, so the
+// parser finds the reference as <stand-in>.<table>, and only that schema is
+// rewritten, spelled as the server quotes it. A definition whose reference
+// the parser does not find qualified by its stand-in is an invariant
+// violation.
 func (s foreignStandIns) restoreReferences(ctx context.Context, q Querier, m *Model) error {
 	if len(s.bySchema) == 0 {
 		return nil
@@ -284,12 +284,12 @@ func (s foreignStandIns) restoreReferences(ctx context.Context, q Querier, m *Mo
 		if err := q.QueryRow(ctx, "SELECT pg_catalog.quote_ident($1)", schema).Scan(&quoted); err != nil {
 			return fmt.Errorf("quote referenced schema %s: %w", schema, err)
 		}
-		from := "REFERENCES " + con.References.Schema + "."
-		if n := strings.Count(con.Def, from); n != 1 {
-			return fmt.Errorf("%w: foreign key %q prints its stand-in schema %d times: %s",
-				dbconn.ErrInvariantViolation, con.Name, n, con.Def)
+		def, err := statement.RetargetForeignKeyDefinition(con.Def, con.References.Schema, quoted)
+		if err != nil {
+			return fmt.Errorf("%w: foreign key %q does not reference its stand-in where the parser expects: %w",
+				dbconn.ErrInvariantViolation, con.Name, err)
 		}
-		con.Def = strings.Replace(con.Def, from, "REFERENCES "+quoted+".", 1)
+		con.Def = def
 		con.References.Schema = schema
 	}
 	return nil

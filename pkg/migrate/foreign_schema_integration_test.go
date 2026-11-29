@@ -125,7 +125,7 @@ func TestRunDesiredRefusesAForeignKeyIntoASchemaTheRequestDoesNotList(t *testing
 	assert.Equal(t, verdict.OutcomeRefused, res.Outcome)
 	assert.Equal(t, verdict.ReasonUnsupportedStatement, res.Reason)
 	assert.Equal(t, verdict.ClassByDesign, res.Class)
-	assert.Contains(t, res.Detail, fmt.Sprintf("schema %q is not one this plan may reach; nothing was planned or executed", auth))
+	assert.Contains(t, res.Detail, fmt.Sprintf("schema %q is not one this plan may reach (list it in ForeignKeySchemas, or pass --foreign-key-schema); nothing was planned or executed", auth))
 	assert.Empty(t, res.Verdicts)
 	assert.False(t, ordersKeyExists(t, pool, schema), "nothing was added")
 }
@@ -236,4 +236,37 @@ func TestRunDesiredDropOfAForeignKeyIntoAnotherSchemaIsBoundedByAWriterOnTheRefe
 	require.NoError(t, err)
 	assert.Equal(t, verdict.OutcomeExecuted, res.Outcome)
 	assert.Empty(t, res.Plan.Statements, "the converged table plans no statements")
+}
+
+// Dropping the key takes ACCESS EXCLUSIVE on the users table in the other
+// schema, though the statement names only orders. With a wait outside the
+// lock queue, the step reads that table from the catalog and waits for a
+// reader there before requesting any lock, so the reader's table is never
+// held behind a queued request; a reader that outlasts the wait refuses the
+// step unattempted, naming that table, and the key stays.
+func TestRunDesiredDropOfAForeignKeyIntoAnotherSchemaWaitsOutsideTheQueueForAReader(t *testing.T) {
+	pool, schema, auth := foreignSchemaFixture(t)
+	_, err := pool.Exec(t.Context(), fmt.Sprintf(
+		"ALTER TABLE %s.orders ADD CONSTRAINT orders_user_id_fkey FOREIGN KEY (user_id) REFERENCES %s.users (id)", schema, auth))
+	require.NoError(t, err)
+	req := reviewedForeignSchemaDrop(t, pool, schema, auth)
+	reader, err := pool.Begin(t.Context())
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = reader.Rollback(context.WithoutCancel(t.Context())) })
+	_, err = reader.Exec(t.Context(), fmt.Sprintf("SELECT count(*) FROM %s.users", auth))
+	require.NoError(t, err)
+	opts := runOptions()
+	opts.Retry.HolderWait = time.Second
+
+	res, err := migrate.RunDesired(t.Context(), pool, req, opts)
+	require.NoError(t, err)
+	assert.Equal(t, verdict.OutcomeRefused, res.Outcome, res.Detail)
+	assert.Equal(t, verdict.ReasonBudgetExceeded, res.Reason)
+	assert.Equal(t, verdict.CauseLockBudget, res.Cause)
+	require.Len(t, res.Verdicts, 1)
+	v := res.Verdicts[0]
+	require.NotNil(t, v.LockHolder)
+	assert.Equal(t, auth+".users", v.LockHolder.Table)
+	assert.Contains(t, v.Detail, "so the step did not request its lock and no reader or writer queued behind it")
+	assert.True(t, ordersKeyExists(t, pool, schema), "the key stays")
 }

@@ -1,6 +1,7 @@
 package statement
 
 import (
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -236,4 +237,38 @@ func ForeignKeyReferencedTables(sql string) ([]TableName, error) {
 		}
 	}
 	return tables, nil
+}
+
+// ErrForeignKeyReferenceNotFound is returned when a foreign-key definition
+// does not reference a table qualified by the schema it is asked to
+// retarget from.
+var ErrForeignKeyReferenceNotFound = errors.New("foreign-key definition does not reference a table in the expected schema")
+
+// RetargetForeignKeyDefinition returns def, one foreign-key constraint
+// definition as pg_get_constraintdef prints it, with the schema qualifying
+// its referenced table changed from from to to. to is spliced in as given,
+// so the caller spells it as the server would print it. The parser locates
+// the reference; every other byte of def is kept as printed, so the result
+// still compares equal to the server's own print of the same key. def must
+// reference a table qualified by from, printed unquoted. Like Qualify, this
+// touches qualification only.
+func RetargetForeignKeyDefinition(def, from, to string) (string, error) {
+	const prefix = "ALTER TABLE t ADD "
+	node, err := parseSingle(prefix + def)
+	if err != nil {
+		return "", fmt.Errorf("parse foreign-key definition to retarget its reference: %w", err)
+	}
+	cmds := node.GetAlterTableStmt().GetCmds()
+	if len(cmds) != 1 {
+		return "", fmt.Errorf("%w: %s", ErrForeignKeyReferenceNotFound, def)
+	}
+	con := cmds[0].GetAlterTableCmd().GetDef().GetConstraint()
+	if con.GetContype() != pganalyze.ConstrType_CONSTR_FOREIGN || con.GetPktable().GetSchemaname() != from {
+		return "", fmt.Errorf("%w: %s", ErrForeignKeyReferenceNotFound, def)
+	}
+	at := int(con.GetPktable().GetLocation()) - len(prefix)
+	if at < 0 || !strings.HasPrefix(def[at:], from+".") {
+		return "", fmt.Errorf("%w: %s", ErrForeignKeyReferenceNotFound, def)
+	}
+	return def[:at] + to + def[at+len(from):], nil
 }

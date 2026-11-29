@@ -255,11 +255,19 @@ func undeclarableForeignKeys(live schemadiff.Model, foreign []string) map[string
 		if !con.ForeignKey {
 			continue
 		}
-		if con.SelfReferencesStandaloneIndex || (con.ReferencesOtherSchema && !schemadiff.ForeignReferenceDeclarable(con, foreign)) {
+		if con.SelfReferencesStandaloneIndex || referencesUnreachableSchema(con, foreign) {
 			keys[con.Name] = true
 		}
 	}
 	return keys
+}
+
+// referencesUnreachableSchema reports whether con references a table in
+// another schema that the desired file may not name: one the request does not
+// list in ForeignKeySchemas, or one on the read path. A key into the target
+// schema is always declarable.
+func referencesUnreachableSchema(con schemadiff.Constraint, foreign []string) bool {
+	return con.ReferencesOtherSchema && !schemadiff.ForeignReferenceDeclarable(con, foreign)
 }
 
 // routePartitionedTarget applies the partitioned-parent routing to a plan

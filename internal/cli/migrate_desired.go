@@ -164,7 +164,7 @@ func (c *MigrateCmd) writeDesiredPreview(out io.Writer, report plan.Report) erro
 		}
 	}
 	preview, pinnable := c.previewDesiredPlan(report)
-	diff := DiffCmd{DBFlags: c.DBFlags, OutputFlags: c.OutputFlags, Schema: c.Schema, ExtensionSchema: c.ExtensionSchema, JSON: c.JSON}
+	diff := DiffCmd{DBFlags: c.DBFlags, OutputFlags: c.OutputFlags, Schema: c.Schema, ExtensionSchema: c.ExtensionSchema, ForeignKeySchema: c.ForeignKeySchema, JSON: c.JSON}
 	reportErr := diff.writeDiffReport(out, preview)
 	if pinnable == "" || c.JSON {
 		return reportErr
@@ -246,9 +246,15 @@ func (c *MigrateCmd) runDesired(ctx context.Context, out io.Writer) error {
 		return desiredFileRefusal(out, c.palette(out), c.JSON, false, err, "")
 	}
 	if enumType, ok := file.EnumType(); ok {
+		if err := refuseForeignKeySchemas(c.ForeignKeySchema, "an enum type file, which declares no foreign key"); err != nil {
+			return err
+		}
 		return c.runDesiredEnumType(ctx, out, enumType)
 	}
 	if rowSecurity, ok := file.RowSecurity(); ok {
+		if err := refuseForeignKeySchemas(c.ForeignKeySchema, "a file that declares row security, which may not declare a foreign key"); err != nil {
+			return err
+		}
 		if rowSecurity, err = rowSecurity.WithExtensionSchemas(c.ExtensionSchema...); err != nil {
 			return fmt.Errorf("--extension-schema: %w", err)
 		}
@@ -267,7 +273,7 @@ func (c *MigrateCmd) runDesired(ctx context.Context, out io.Writer) error {
 	}
 	defer pool.Close()
 	if c.DryRun {
-		report, err := diffplan.Plan(ctx, pool, diffplan.Request{Schema: c.Schema, Desired: desired})
+		report, err := diffplan.Plan(ctx, pool, diffplan.Request{Schema: c.Schema, Desired: desired, ForeignKeySchemas: c.ForeignKeySchema})
 		if err != nil {
 			return desiredFileRefusal(out, c.palette(out), c.JSON, false, err, desired.Statements()[0].SQL())
 		}
@@ -283,6 +289,7 @@ func (c *MigrateCmd) runDesired(ctx context.Context, out io.Writer) error {
 	result, runErr := migrate.RunDesired(ctx, pool, migrate.DesiredRequest{
 		Schema:              c.Schema,
 		Desired:             desired,
+		ForeignKeySchemas:   c.ForeignKeySchema,
 		ExpectedFingerprint: c.ExpectFingerprint,
 		AllowDestructive:    c.AllowDestructive,
 		AcceptBlocking:      c.AcceptBlocking,
@@ -398,4 +405,14 @@ func writeDesiredSummary(out io.Writer, pal palette, result migrate.DesiredResul
 // carries: the run was refused before any statement was planned or run.
 func isWholeRunRefusal(result migrate.DesiredResult) bool {
 	return result.Outcome == verdict.OutcomeRefused && result.Reason != "" && len(result.Verdicts) == 0
+}
+
+// refuseForeignKeySchemas refuses --foreign-key-schema for a desired file
+// that cannot declare a foreign key, described by file, rather than ignore
+// the flag.
+func refuseForeignKeySchemas(schemas []string, file string) error {
+	if len(schemas) == 0 {
+		return nil
+	}
+	return fmt.Errorf("--foreign-key-schema does not apply to %s", file)
 }

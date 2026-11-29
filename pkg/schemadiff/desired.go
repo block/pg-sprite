@@ -111,7 +111,7 @@ func refuseUnreachableForeignSchemas(table, target string, foreign []statement.T
 			return fmt.Errorf("%w: foreign key on %q references %s.%s, and schema %q is on the path the table is read under",
 				ErrForeignKeySchemaNotAllowed, table, ref.Schema, ref.Name, ref.Schema)
 		case !slices.Contains(allowed, ref.Schema):
-			return fmt.Errorf("%w: foreign key on %q references %s.%s, and schema %q is not one this plan may reach",
+			return fmt.Errorf("%w: foreign key on %q references %s.%s, and schema %q is not one this plan may reach (list it in ForeignKeySchemas, or pass --foreign-key-schema)",
 				ErrForeignKeySchemaNotAllowed, table, ref.Schema, ref.Name, ref.Schema)
 		}
 	}

@@ -16,6 +16,7 @@ import (
 	"github.com/block/pg-sprite/pkg/plan"
 	"github.com/block/pg-sprite/pkg/router"
 	"github.com/block/pg-sprite/pkg/schemadiff"
+	"github.com/block/pg-sprite/pkg/verdict"
 )
 
 // foreignSchemaPool returns a pool, a fresh target schema, and a second
@@ -70,7 +71,7 @@ func TestPlanNewTableWithForeignKeyIntoAnotherSchema(t *testing.T) {
 
 	_, err = planProfiles(t, t.Context(), pool, schema, profilesFile(auth), nil)
 	require.ErrorIs(t, err, schemadiff.ErrForeignKeySchemaNotAllowed)
-	assert.ErrorContains(t, err, fmt.Sprintf("schema %q is not one this plan may reach", auth))
+	assert.ErrorContains(t, err, fmt.Sprintf("schema %q is not one this plan may reach (list it in ForeignKeySchemas, or pass --foreign-key-schema)", auth))
 
 	_, err = planProfiles(t, t.Context(), pool, schema, fmt.Sprintf(`
 CREATE TABLE profiles (
@@ -239,6 +240,110 @@ func TestRenderForeignKeyIntoAnotherSchemaRoundTrips(t *testing.T) {
 	assert.Contains(t, file, fmt.Sprintf("REFERENCES %s.users(id) ON DELETE CASCADE", auth))
 
 	report, err := planProfiles(t, t.Context(), pool, schema, file, []string{auth})
+	require.NoError(t, err)
+	assert.Empty(t, report.Statements)
+}
+
+// requireUndeclarableDrop asserts the report's only statement is the drop of
+// a live foreign key the file cannot declare, shown for review and refused.
+func requireUndeclarableDrop(t *testing.T, report plan.Report, schema, constraint string) {
+	t.Helper()
+	require.Len(t, report.Statements, 1)
+	st := report.Statements[0]
+	assert.Equal(t, schemadiff.ChangeDropForeignKey, st.Kind)
+	assert.Equal(t, fmt.Sprintf("ALTER TABLE %s.profiles DROP CONSTRAINT %s", schema, constraint), st.SQL)
+	assert.Equal(t, router.DispositionRefuse, st.Disposition)
+	assert.Equal(t, verdict.ReasonDeclarativeForeignKey, st.Reason)
+	assert.Equal(t, verdict.CauseUndeclarableForeignKey, st.RefusalCause)
+	assert.Empty(t, st.ExecSQL)
+	assert.Equal(t, router.DispositionRefuse, report.Disposition)
+}
+
+// A live key into public, which the target is read with on its path, cannot
+// be declared even when the request lists public, since the file may not
+// reference a schema on the read path. A file that leaves the key out plans
+// its drop, and the drop is refused rather than run, so listing public never
+// turns a key its author had no way to keep into a destructive drop.
+func TestPlanDropOfALiveForeignKeyIntoTheReadPathIsRefusedWhenListed(t *testing.T) {
+	pool, schema, _ := foreignSchemaPool(t)
+	users := "users_" + schema
+	_, err := pool.Exec(t.Context(), fmt.Sprintf(`
+		CREATE TABLE public.%[2]s (id uuid PRIMARY KEY);
+		CREATE TABLE %[1]s.profiles (
+			id uuid PRIMARY KEY CONSTRAINT profiles_id_fkey REFERENCES public.%[2]s (id),
+			username text
+		)`, schema, users))
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_, _ = pool.Exec(context.WithoutCancel(t.Context()), fmt.Sprintf("DROP TABLE IF EXISTS %s.profiles, public.%s", schema, users))
+	})
+
+	report, err := planProfiles(t, t.Context(), pool, schema, `
+CREATE TABLE profiles (
+    id uuid PRIMARY KEY,
+    username text
+);`, []string{"public"})
+	require.NoError(t, err)
+	requireUndeclarableDrop(t, report, schema, "profiles_id_fkey")
+}
+
+// A live key into the auth schema cannot be declared when the request lists
+// only another schema, so a file that leaves it out plans its drop and the
+// drop is refused.
+func TestPlanDropOfALiveForeignKeyIntoAnUnlistedSchemaIsRefused(t *testing.T) {
+	pool, schema, auth := foreignSchemaPool(t)
+	other := testutil.NewSchema(t, pool)
+	_, err := pool.Exec(t.Context(), fmt.Sprintf(`
+		CREATE TABLE %s.profiles (
+			id uuid PRIMARY KEY CONSTRAINT profiles_id_fkey REFERENCES %s.users (id),
+			username text
+		)`, schema, auth))
+	require.NoError(t, err)
+
+	report, err := planProfiles(t, t.Context(), pool, schema, `
+CREATE TABLE profiles (
+    id uuid PRIMARY KEY,
+    username text
+);`, []string{other})
+	require.NoError(t, err)
+	requireUndeclarableDrop(t, report, schema, "profiles_id_fkey")
+}
+
+// A table can reference a users table in its own schema and the users table
+// in the auth schema at once. The two references bind to separate copies, so
+// a file that declares both against a live table that has both plans
+// nothing, and adding the auth key beside a live key into the target's own
+// users table adds only that key, naming the auth schema.
+func TestPlanForeignKeysIntoTheTargetAndAnotherSchemaAtOnce(t *testing.T) {
+	pool, schema, auth := foreignSchemaPool(t)
+	_, err := pool.Exec(t.Context(), fmt.Sprintf(`
+		CREATE TABLE %[1]s.users (id uuid PRIMARY KEY);
+		CREATE TABLE %[1]s.profiles (
+			id uuid PRIMARY KEY CONSTRAINT profiles_id_fkey REFERENCES %[1]s.users (id),
+			account uuid
+		)`, schema))
+	require.NoError(t, err)
+	both := fmt.Sprintf(`
+CREATE TABLE profiles (
+    id uuid PRIMARY KEY CONSTRAINT profiles_id_fkey REFERENCES users (id),
+    account uuid CONSTRAINT profiles_account_fkey REFERENCES %s.users (id)
+);`, auth)
+
+	report, err := planProfiles(t, t.Context(), pool, schema, both, []string{auth})
+	require.NoError(t, err)
+	require.Len(t, report.Statements, 1)
+	add := fmt.Sprintf("ALTER TABLE %s.profiles ADD CONSTRAINT profiles_account_fkey FOREIGN KEY (account) REFERENCES %s.users (id)", schema, auth)
+	assert.Equal(t, add, report.Statements[0].SQL)
+	assert.Equal(t, []string{
+		add + " NOT VALID",
+		fmt.Sprintf(`ALTER TABLE "%s"."profiles" VALIDATE CONSTRAINT "profiles_account_fkey"`, schema),
+	}, report.Statements[0].ExecSQL)
+	assert.Equal(t, router.DispositionExecute, report.Disposition)
+
+	_, err = pool.Exec(t.Context(), fmt.Sprintf(
+		"ALTER TABLE %s.profiles ADD CONSTRAINT profiles_account_fkey FOREIGN KEY (account) REFERENCES %s.users (id)", schema, auth))
+	require.NoError(t, err)
+	report, err = planProfiles(t, t.Context(), pool, schema, both, []string{auth})
 	require.NoError(t, err)
 	assert.Empty(t, report.Statements)
 }
