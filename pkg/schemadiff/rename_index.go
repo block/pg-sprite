@@ -134,13 +134,19 @@ type heldDrops struct {
 	desiredCons map[string]Constraint
 	// retyped names the columns the plan changes the type of.
 	retyped map[string]bool
+	// partitioned says the table is a partitioned parent.
+	partitioned bool
+	// desired is the desired table, whose indexes and keys may serve the
+	// lookups of an index the plan drops.
+	desired Model
 }
 
 // holds reports whether ch is a drop that waits: a unique index or unique
-// constraint when the plan adds uniqueness, a foreign key when the plan adds
-// one, a CHECK when the plan adds or changes one, or a constraint the
-// desired table adds again under another name. A drop whose name the
-// desired table reuses never waits, since it clears that name.
+// constraint when the plan adds uniqueness, an index whose lookups an index
+// or key the plan builds serves, a foreign key when the plan adds one, a
+// CHECK when the plan adds or changes one, or a constraint the desired table
+// adds again under another name. A drop whose name the desired table reuses
+// never waits, since it clears that name.
 func (h heldDrops) holds(ch Change) bool {
 	if ch.Drops == nil || namedByDesired(ch.Drops.Name, h.desiredIdx, h.desiredCons) {
 		return false
@@ -148,7 +154,14 @@ func (h heldDrops) holds(ch Change) bool {
 	switch ch.Drops.Kind {
 	case DroppedIndex:
 		ix, ok := h.liveIdx[ch.Drops.Name]
-		return ok && h.uniqueness && isUniqueIndex(ix)
+		if !ok {
+			return false
+		}
+		if isUniqueIndex(ix) {
+			return h.uniqueness
+		}
+		keeper, built := h.lookupKeeper(ch, true)
+		return keeper != "" && built
 	case DroppedConstraint:
 		con, ok := h.liveCons[ch.Drops.Name]
 		if !ok || con.Primary {

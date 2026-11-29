@@ -91,7 +91,8 @@ import (
 // cause of a refusal whose reason spans more than one meaning, such as which
 // kind of foreign-key drop a declarative-foreign-key refusal is.
 // Version 37 added the published-without-key create-shape cause.
-const FormatVersion = 37
+// Version 38 added the statement-level lookups_kept_by field.
+const FormatVersion = 38
 
 // Source identifies which front door derived the plan.
 type Source string
@@ -186,6 +187,15 @@ type Statement struct {
 	// Explanatory: the fingerprint covers the statements that build the
 	// object it names, not this field.
 	UniquenessKeptBy string `json:"uniqueness_kept_by,omitempty"`
+	// LookupsKeptBy is set on a diff-derived DROP INDEX of an index that is
+	// not unique when another index or key of the desired table answers
+	// every lookup the dropped one answers and is in place before the drop
+	// runs (see schemadiff.Change.LookupsKeptBy). It names that index or
+	// constraint, so a reviewer reads that queries keep an index to use.
+	// The drop still removes an object, so it stays destructive.
+	// Explanatory: the fingerprint covers the statements that build the
+	// object it names, not this field.
+	LookupsKeptBy string `json:"lookups_kept_by,omitempty"`
 	// Renames is the index a diff-derived ALTER INDEX ... RENAME TO
 	// renames and the definition it must still have when the rename runs
 	// (see schemadiff.Change.Renames). Out of the JSON report for the same

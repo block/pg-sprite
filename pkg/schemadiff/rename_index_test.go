@@ -56,9 +56,11 @@ func TestDiffRenamesAnIndexWhoseNameAloneChanges(t *testing.T) {
 		changes, err := Diff("public", live, desired)
 		require.NoError(t, err)
 		assert.Equal(t, []string{
-			`DROP INDEX "public"."events_b_idx"`,
 			`ALTER INDEX "public"."events_a_idx" RENAME TO "events_by_name"`,
+			`DROP INDEX "public"."events_b_idx"`,
 		}, sqls(changes))
+		assert.Equal(t, "events_by_name", changes[1].LookupsKeptBy,
+			"the other copy is dropped once the renamed one answers its lookups")
 	})
 }
 
