@@ -66,6 +66,31 @@ var (
 	errAttachedUnderAnotherBound = errors.New("the table is a partition of the parent under another bound")
 )
 
+// attachNotReady reports whether err says the attach found the table or the
+// DEFAULT partition short of what the earlier steps give them, so that the
+// ATTACH would scan or build. A rerun of those steps gives them what is
+// missing.
+func attachNotReady(err error) bool {
+	for _, notReady := range []error{
+		errAttachProofNotReady,
+		errAttachDefaultPartitionChanged,
+		errAttachProofsNotOfTheBound,
+		errAttachIndexNotReady,
+		errAttachForeignKeyNotReady,
+		// Of its three checks, a parent whose indexes changed during the
+		// step clears on a rerun. The other two compare the step's work with
+		// a second read through the same pairing, so only a concurrent change
+		// makes them differ; one that differs without it is a pairing bug a
+		// rerun repeats, not something an operator can fix.
+		errAttachIndexIncomplete,
+	} {
+		if errors.Is(err, notReady) {
+			return true
+		}
+	}
+	return false
+}
+
 // attachPartitionAction says what the step did.
 type attachPartitionAction string
 
