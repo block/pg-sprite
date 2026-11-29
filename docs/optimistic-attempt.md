@@ -325,14 +325,16 @@ qualify only on what the server proves against the live table, for each plan:
 | `ADD CONSTRAINT ... CHECK ... NOT VALID` | Its probe proved the expression refers to nothing a user defined. |
 | `ADD CONSTRAINT ... FOREIGN KEY ... NOT VALID` | Always: it checks no row and runs no user code. |
 | `ALTER COLUMN ... TYPE` | The change is binary coercible, such as widening a `varchar` or raising a `numeric` precision at the same scale. No index, key, `CHECK`, or stored generated column reads the column, and it is not between `timestamp` and `timestamptz`. |
-| `ALTER COLUMN ... SET NOT NULL` | A validated `CHECK (column IS NOT NULL)` covers the table and every partition. |
+| `ALTER COLUMN ... SET NOT NULL` | It is the statement's only operation, and a validated `CHECK (column IS NOT NULL)` covers the table and every partition. The proof is read before the statement runs, and another operation in the same statement could drop that check. |
 
 "Nothing a user defined" means no domain, and no function, cast, or operator
 outside the built-in catalog. An enum type counts as built in. A built-in that
 reads a whole table, `table_to_xml`, `schema_to_xml`, `database_to_xml`, and
-their `xmlschema` forms, counts as user code. Each proof runs on a scratch copy
-of the table inside a transaction that is rolled back, and never waits for a
-lock. A proof that errors, times out, or is refused proves nothing, and the
+their `xmlschema` forms, counts as user code. The `ADD COLUMN`, `SET DEFAULT` and
+`CHECK` proofs are probes: each runs on a scratch copy of the table inside a
+transaction that is rolled back, and never waits for a lock. The type change and
+`SET NOT NULL` proofs are catalog reads of the indexes, keys and checks on the
+column. A proof that errors, times out, or is refused proves nothing, and the
 operation stays guarded.
 
 A safer sequence is not catalog-only as a whole, since its `VALIDATE` reads every
@@ -340,8 +342,10 @@ row, so it carries `catalog_only_steps`: the steps around the validation that ar
 A consumer that limits table size can let those steps through. The
 [plan report](plan-report.md) shows both marks per decision.
 
-Catalog-only still takes `ACCESS EXCLUSIVE`. The attempt's lock timeout and retry
-bound the wait for the lock as for every other statement.
+A catalog-only change still takes a strong lock: `ACCESS EXCLUSIVE` on the table,
+except a `NOT VALID` foreign key, which takes `SHARE ROW EXCLUSIVE` on both tables.
+The attempt's lock timeout and retry bound the wait for the lock as for every other
+statement.
 
 Event triggers are outside the proof. An enabled event trigger that fires on
 `ALTER TABLE` runs its own code under the statement's lock, on a table of any size,

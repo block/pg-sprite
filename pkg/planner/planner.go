@@ -1854,12 +1854,15 @@ func classifyOp(op statement.Op, st statement.Statement, facts Facts, sql string
 		// Native pattern: prove the invariant with a NOT VALID CHECK plus
 		// an online VALIDATE, then SET NOT NULL is a catalog flip (PG 12+).
 		// A validated CHECK (column IS NOT NULL) already on every table of
-		// the tree makes the flip catalog-only on its own.
+		// the tree makes the flip catalog-only on its own, but only when
+		// SET NOT NULL is the statement's one operation. The facts were read
+		// before the statement runs, and another operation in it can drop
+		// that check: PostgreSQL runs a DROP CONSTRAINT before SET NOT NULL,
+		// which then scans every row.
 		d.Route, d.Reason = RouteNative, ReasonSaferIdiom
-		d.ProvenCatalogOnly = facts.ValidatedNotNull[op.Column]
+		d.ProvenCatalogOnly = single && facts.ValidatedNotNull[op.Column]
 		if single {
-			d.SaferSQL = setNotNullSequence(st, op.Column, facts.NotNullHelpers[op.Column])
-			d.CatalogOnlySteps = setNotNullCatalogSteps(d.SaferSQL)
+			d.SaferSQL, d.CatalogOnlySteps = setNotNullSequence(st, op.Column, facts.NotNullHelpers[op.Column])
 		}
 
 	case statement.OpSetTablespace:
@@ -1981,23 +1984,6 @@ func addsNotValidOnCatalogAlone(op statement.Op, facts Facts) bool {
 	default:
 		return false
 	}
-}
-
-// setNotNullCatalogSteps lists the steps of a SET NOT NULL sequence that
-// change only the catalog: adding the helper CHECK (column IS NOT NULL) NOT
-// VALID, whose expression calls nothing whatever the column's type; SET NOT
-// NULL, which runs only after the VALIDATE before it proved no row holds
-// NULL; and dropping the helper. The VALIDATE reads the table and is left
-// out.
-func setNotNullCatalogSteps(steps []string) []string {
-	var catalog []string
-	for _, step := range steps {
-		if strings.Contains(step, " VALIDATE CONSTRAINT ") {
-			continue
-		}
-		catalog = append(catalog, step)
-	}
-	return catalog
 }
 
 // relabelsOnCatalogAlone reports whether a type change the planner
@@ -2430,20 +2416,24 @@ func tableIdent(st statement.Statement) string {
 // starts at step 2: validating a scaffold that a run already validated
 // checks no rows, and the scaffold checks new writes until step 4 drops it,
 // as it did while that run was in progress.
-func setNotNullSequence(st statement.Statement, column string, helperLive bool) []string {
+//
+// It also returns the steps that change only the catalog: adding the helper
+// CHECK (column IS NOT NULL) NOT VALID, whose expression calls nothing
+// whatever the column's type; SET NOT NULL, which runs only after the
+// VALIDATE before it proved no row holds NULL; and dropping the helper. The
+// VALIDATE reads the table, so it is left out.
+func setNotNullSequence(st statement.Statement, column string, helperLive bool) (steps, catalogOnly []string) {
 	table := tableIdent(st)
 	con := pgx.Identifier{NotNullHelperName(st.Table(), column)}.Sanitize()
 	col := pgx.Identifier{column}.Sanitize()
-	steps := []string{
-		fmt.Sprintf("ALTER TABLE %s ADD CONSTRAINT %s CHECK (%s IS NOT NULL) NOT VALID", table, con, col),
-		fmt.Sprintf("ALTER TABLE %s VALIDATE CONSTRAINT %s", table, con),
-		fmt.Sprintf("ALTER TABLE %s ALTER COLUMN %s SET NOT NULL", table, col),
-		fmt.Sprintf("ALTER TABLE %s DROP CONSTRAINT %s", table, con),
-	}
+	addHelper := fmt.Sprintf("ALTER TABLE %s ADD CONSTRAINT %s CHECK (%s IS NOT NULL) NOT VALID", table, con, col)
+	validate := fmt.Sprintf("ALTER TABLE %s VALIDATE CONSTRAINT %s", table, con)
+	setNotNull := fmt.Sprintf("ALTER TABLE %s ALTER COLUMN %s SET NOT NULL", table, col)
+	dropHelper := fmt.Sprintf("ALTER TABLE %s DROP CONSTRAINT %s", table, con)
 	if helperLive {
-		return steps[1:]
+		return []string{validate, setNotNull, dropHelper}, []string{setNotNull, dropHelper}
 	}
-	return steps
+	return []string{addHelper, validate, setNotNull, dropHelper}, []string{addHelper, setNotNull, dropHelper}
 }
 
 // NotNullHelperName is the name of the helper CHECK the online SET NOT NULL

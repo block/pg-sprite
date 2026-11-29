@@ -192,6 +192,21 @@ func TestClassifyProvesCatalogOnlyByTheServersFacts(t *testing.T) {
 	}
 }
 
+// A forced statement can drop the validated check that would prove its SET
+// NOT NULL. PostgreSQL runs the DROP CONSTRAINT first and then scans every
+// row for the SET NOT NULL, so that operation is not catalog-only, and the
+// statement stays under the size ceiling.
+func TestClassifyDoesNotProveASetNotNullThatSharesAStatement(t *testing.T) {
+	f := catalogFacts()
+	f.ValidatedNotNull = map[string]bool{"age": true}
+	plan, err := planner.Classify("ALTER TABLE t DROP CONSTRAINT t_age_nn, ALTER COLUMN age SET NOT NULL", f)
+	require.NoError(t, err)
+	require.Len(t, plan.Decisions, 2)
+	setNotNull := plan.Decisions[1]
+	assert.Equal(t, statement.OpSetNotNull, setNotNull.Kind)
+	assert.False(t, setNotNull.ProvenCatalogOnly, "the facts were read before the statement drops the check")
+}
+
 // A statement the planner runs as a safer sequence is not catalog-only as a
 // whole, since one step validates against every row, but the steps around
 // that validation are, and the decision lists them so a size ceiling can
@@ -203,6 +218,15 @@ func TestClassifyListsTheCatalogOnlyStepsOfASequence(t *testing.T) {
 		require.Len(t, d.SaferSQL, 4)
 		assert.Equal(t, []string{d.SaferSQL[0], d.SaferSQL[2], d.SaferSQL[3]}, d.CatalogOnlySteps,
 			"every step but the VALIDATE")
+	})
+
+	t.Run("SET NOT NULL with its helper already in place", func(t *testing.T) {
+		f := catalogFacts()
+		f.NotNullHelpers = map[string]bool{"age": true}
+		d := classifyCatalog(t, "ALTER TABLE s.t ALTER COLUMN age SET NOT NULL", f)
+		require.Len(t, d.SaferSQL, 3)
+		assert.Contains(t, d.SaferSQL[0], "VALIDATE CONSTRAINT")
+		assert.Equal(t, d.SaferSQL[1:], d.CatalogOnlySteps, "every step but the VALIDATE")
 	})
 
 	t.Run("CHECK the server proved", func(t *testing.T) {
