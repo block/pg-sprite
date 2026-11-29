@@ -99,9 +99,12 @@ A copy-and-swap run that blocks writes (`--block-writes`; a quiesced target to
 `pkg/schemachange.Runner`) does not take the caller's word that nothing writes the table: it
 installs a statement-level `BEFORE INSERT OR UPDATE OR DELETE OR TRUNCATE` trigger,
 `pgsprite_write_fence`, on the source before its first checkpoint save, and
-every write the trigger sees is refused with SQLSTATE `55006` (`object_in_use`) and a message
-naming the table. The trigger is enabled `ALWAYS`, so it fires for a session running under
-`session_replication_role = replica` as well. The writers that run in that role are the apply
+every write the trigger sees is refused with SQLSTATE `55006` (`object_in_use`), a message
+naming the table, and a hint naming the two ways to lift the fence of a run that has stopped:
+the same `pg-sprite migrate` again with `--block-writes SCHEMA.TABLE`, or
+`pg-sprite discard SCHEMA.TABLE`. Every fenced run replaces the function, so the hint a database
+shows follows the engine version of its latest fenced run. The trigger is enabled `ALWAYS`, so
+it fires for a session running under `session_replication_role = replica` as well. The writers that run in that role are the apply
 worker of a logical-replication subscription that writes into the source, and a bulk restore
 run with triggers disabled; a fence enabled for origin sessions only would let their writes
 through to be lost with the old table at the swap. For a subscription apply worker the
@@ -238,6 +241,17 @@ its tables, and flagging it would send every such operator to transfer every tab
 engine role must not hold the database owner's rights, transfer the tables to a role that
 does not own the database before granting membership.
 
+Log in as the engine role itself. A connection that logs in as one role and switches to
+the engine role (the `role` connection parameter, or `SET ROLE` in a login hook) cannot
+read its own session's start time from `pg_stat_activity`, which PostgreSQL shows only to
+a role with the privileges of the login role or of `pg_read_all_stats`. The table lock a
+copy-and-swap run, `discard`, and a partitioned build take identifies its session by that
+start time, and a copy-and-swap swap identifies its own session on the pool the same way,
+so such a connection, or a pool whose sessions switch role, is refused
+(`table-lock-unconfirmed`) before the lock is taken. Connect as the engine role directly.
+Only where the switch cannot be avoided, `GRANT pg_read_all_stats TO <engine role>`, which
+also lets the role read every session's query text and statistics across the cluster.
+
 ## What the engine role must not have
 
 The contract is as much about what is absent:
@@ -250,6 +264,10 @@ The contract is as much about what is absent:
   and after every schema change; the engine borrows owner rights through membership and
   `SET ROLE`, both revocable with one statement.
 - **No `GRANT OPTION` / no `CREATEROLE`.** The engine never grants anything to anyone.
+- **No `pg_read_all_stats`.** A connection that logs in as the engine role reads its own
+  session's start without it; the grant would let the role read every session's query
+  text and statistics across the cluster, so keep it for a connection that cannot avoid
+  switching role (above).
 
 ## How the engine enforces this
 

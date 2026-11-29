@@ -30,7 +30,8 @@ type DependentPair struct {
 	// source's object keeps it, and the swap moves the shadow's copy into it
 	// before giving the copy SourceName, so the object stays where its
 	// definer put it even when that is not the table's schema. It is empty
-	// for an index, which always lives in its table's schema.
+	// for an index, which always lives in its table's schema, and encoded
+	// either way, so every stored or emitted pair has the key.
 	Schema string `json:"schema"`
 	// SourceName is the name the source dependent holds, which the shadow
 	// dependent takes after the swap.
@@ -51,9 +52,12 @@ type DependentPair struct {
 type DependentPairing struct {
 	// Pairs are the dependents cutover renames, in source-name order.
 	Pairs []DependentPair `json:"pairs"`
-	// UnpairedSource are the source dependents no shadow dependent matches.
+	// UnpairedSource are the source dependents no shadow dependent matches,
+	// by unqualified name: an unpaired statistics object's schema is not
+	// recorded, since nothing renames it into another.
 	UnpairedSource []string `json:"unpaired_source"`
-	// UnpairedShadow are the shadow dependents no source dependent matches.
+	// UnpairedShadow are the shadow dependents no source dependent matches,
+	// by unqualified name.
 	UnpairedShadow []string `json:"unpaired_shadow"`
 }
 

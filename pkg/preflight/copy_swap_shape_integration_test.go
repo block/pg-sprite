@@ -1,15 +1,11 @@
 package preflight_test
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"strconv"
-	"strings"
 	"testing"
-	"time"
 
-	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -217,7 +213,9 @@ func TestCheckCopySwapShapeRefusesDeferrablePrimaryKey(t *testing.T) {
 }
 
 // REPLICA IDENTITY NOTHING strips the key from decoded UPDATE and DELETE
-// events; a named index is outside v1 even when it is the key's own index.
+// events; a named index is outside v1 even when it is the key's own index,
+// and is a cause of its own, naming the index, since other decoders of the
+// table may rely on it.
 func TestCheckCopySwapShapeRefusesNothingAndIndexReplicaIdentity(t *testing.T) {
 	f := newCopySwapShapeFixture(t)
 	f.exec(t, `
@@ -236,11 +234,27 @@ func TestCheckCopySwapShapeRefusesNothingAndIndexReplicaIdentity(t *testing.T) {
 	_, err := f.check(t, "audit")
 	requireCopySwapCause(t, err, preflight.CopySwapCauseReplicaIdentity)
 	_, err = f.check(t, "keyed")
-	requireCopySwapCause(t, err, preflight.CopySwapCauseReplicaIdentity)
+	requireCopySwapCause(t, err, preflight.CopySwapCauseReplicaIdentityIndex)
+	var shapeErr *preflight.UnsupportedCopySwapShapeError
+	require.ErrorAs(t, err, &shapeErr)
+	assert.Equal(t, "replica identity is index keyed_code_idx; DEFAULT or FULL is required", shapeErr.Detail)
+}
+
+// requireOnlyCopySwapCause requires a shape refusal with exactly one cause,
+// want, whose detail is the given one.
+func requireOnlyCopySwapCause(t *testing.T, err error, want preflight.CopySwapRefusalCause, detail string) {
+	t.Helper()
+	var shapeErr *preflight.UnsupportedCopySwapShapeError
+	require.ErrorAs(t, err, &shapeErr)
+	require.Len(t, shapeErr.Causes, 1, "causes: %+v", shapeErr.Causes)
+	assert.Equal(t, want, shapeErr.Causes[0].Cause)
+	assert.Equal(t, detail, shapeErr.Causes[0].Detail)
 }
 
 // A foreign key in either direction is bound to the table's OID and would
-// follow the retained old table through the rename swap.
+// follow the retained old table through the rename swap. The refusal names
+// the key and the table at its other end, and the referencing key is not
+// reported again as a generic dependent of the referenced table.
 func TestCheckCopySwapShapeRefusesForeignKeysInEitherDirection(t *testing.T) {
 	f := newCopySwapShapeFixture(t)
 	f.exec(t, `
@@ -254,9 +268,11 @@ func TestCheckCopySwapShapeRefusesForeignKeysInEitherDirection(t *testing.T) {
 		)`)
 
 	_, err := f.check(t, "parents")
-	requireCopySwapCause(t, err, preflight.CopySwapCauseForeignKeys)
+	requireOnlyCopySwapCause(t, err, preflight.CopySwapCauseForeignKeys,
+		"1 foreign key references the table: children_parent_id_fkey on "+f.schema+".children")
 	_, err = f.check(t, "children")
-	requireCopySwapCause(t, err, preflight.CopySwapCauseForeignKeys)
+	requireOnlyCopySwapCause(t, err, preflight.CopySwapCauseForeignKeys,
+		"1 foreign key leaves it: children_parent_id_fkey to "+f.schema+".parents")
 }
 
 // A user trigger and a rewrite rule are OID-bound dependents; the
@@ -283,9 +299,9 @@ func TestCheckCopySwapShapeRefusesTriggersAndRules(t *testing.T) {
 	f.exec(t, `CREATE RULE no_delete AS ON DELETE TO %s.ruled DO INSTEAD NOTHING`)
 
 	_, err := f.check(t, "triggered")
-	requireCopySwapCause(t, err, preflight.CopySwapCauseTriggers)
+	requireOnlyCopySwapCause(t, err, preflight.CopySwapCauseTriggers, "the table has 1 user trigger (touch_row)")
 	_, err = f.check(t, "ruled")
-	requireCopySwapCause(t, err, preflight.CopySwapCauseTriggers)
+	requireOnlyCopySwapCause(t, err, preflight.CopySwapCauseTriggers, "the table has 1 rule (no_delete)")
 }
 
 // A trigger whose function lives in the engine's schema is the engine's
@@ -352,6 +368,47 @@ func TestCheckCopySwapShapeRefusesPartitioningAndInheritance(t *testing.T) {
 	// membership is decided first so the refusal names the real cause.
 	_, err := f.check(t, "derived")
 	requireCopySwapCause(t, err, preflight.CopySwapCausePartitioned)
+}
+
+// An inheritance parent is refused for its tree alone: its child, which
+// the catalog records as a dependent of the parent, is not named a second
+// time as a generic dependent.
+func TestCheckCopySwapShapeNamesAnInheritanceChildOnce(t *testing.T) {
+	f := newCopySwapShapeFixture(t)
+	f.exec(t, `
+		CREATE TABLE %s.base (
+			id bigint PRIMARY KEY
+		)`)
+	f.exec(t, `
+		CREATE TABLE %s.derived (
+			extra text
+		) INHERITS (%[1]s.base)`)
+
+	_, err := f.check(t, "base")
+	var shapeErr *preflight.UnsupportedCopySwapShapeError
+	require.ErrorAs(t, err, &shapeErr)
+	require.Len(t, shapeErr.Causes, 1, "the child is named by the tree cause only: %v", shapeErr.Causes)
+	assert.Equal(t, preflight.CopySwapCausePartitioned, shapeErr.Causes[0].Cause)
+}
+
+// A foreign key from a table to itself is one foreign key: it is named once,
+// as one that leaves the table, and counted in the singular.
+func TestCheckCopySwapShapeNamesASelfReferencingForeignKeyOnce(t *testing.T) {
+	f := newCopySwapShapeFixture(t)
+	f.exec(t, `
+		CREATE TABLE %s.tree (
+			id bigint PRIMARY KEY,
+			parent_id bigint,
+			CONSTRAINT tree_parent_fk FOREIGN KEY (parent_id) REFERENCES %[1]s.tree (id)
+		)`)
+
+	_, err := f.check(t, "tree")
+	var shapeErr *preflight.UnsupportedCopySwapShapeError
+	require.ErrorAs(t, err, &shapeErr)
+	require.Len(t, shapeErr.Causes, 1)
+	assert.Equal(t, preflight.CopySwapCauseForeignKeys, shapeErr.Causes[0].Cause)
+	assert.Equal(t, "1 foreign key leaves it: tree_parent_fk to "+f.schema+".tree", shapeErr.Causes[0].Detail)
+	assert.Contains(t, shapeErr.Causes[0].NextStep, "rather than drop it for the run")
 }
 
 // The proof-free partition check a dry run calls returns the shape check's
@@ -465,9 +522,11 @@ func TestCheckCopySwapShapeRefusesDependentViews(t *testing.T) {
 		)`)
 
 	_, err := f.check(t, "viewed")
-	requireCopySwapCause(t, err, preflight.CopySwapCauseDependentViews)
+	requireOnlyCopySwapCause(t, err, preflight.CopySwapCauseDependentViews,
+		"view "+f.schema+".viewed_totals selects from the table")
 	_, err = f.check(t, "materialized")
-	requireCopySwapCause(t, err, preflight.CopySwapCauseDependentViews)
+	requireOnlyCopySwapCause(t, err, preflight.CopySwapCauseDependentViews,
+		"materialized view "+f.schema+".materialized_totals selects from the table")
 	_, err = f.check(t, "unviewed")
 	require.NoError(t, err, "a view over another table is not this table's dependent")
 }
@@ -564,8 +623,6 @@ func TestCheckCopySwapShapeRefusesSubscriptionTarget(t *testing.T) {
 	require.NoError(t, err)
 	_, err = publisher.Exec(t.Context(), `CREATE PUBLICATION pub_applied FOR TABLE public.applied`)
 	require.NoError(t, err)
-	_, err = publisher.Exec(t.Context(), `SELECT pg_create_logical_replication_slot('sub_applied', 'pgoutput')`)
-	require.NoError(t, err)
 
 	subscriberURL := testutil.NewDatabase(t, serverURL)
 	subscriber, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: subscriberURL})
@@ -581,57 +638,14 @@ func TestCheckCopySwapShapeRefusesSubscriptionTarget(t *testing.T) {
 			id bigint PRIMARY KEY
 		)`)
 	require.NoError(t, err)
-	_, err = subscriber.Exec(t.Context(), `
-		CREATE SUBSCRIPTION sub_applied
-			CONNECTION '`+sameClusterConnInfo(t, publisherURL)+`'
-			PUBLICATION pub_applied
-			WITH (create_slot = false, slot_name = 'sub_applied', copy_data = false)`)
-	require.NoError(t, err)
-	t.Cleanup(func() {
-		// The subscription is detached from its slot before it is dropped so
-		// the drop needs no publisher connection. Disabling only signals the
-		// apply worker to exit, and the publisher's walsender keeps the slot
-		// active until that worker's connection closes, so the slot is
-		// dropped once it is released rather than racing the worker.
-		ctx := context.WithoutCancel(t.Context())
-		for _, sql := range []string{
-			`ALTER SUBSCRIPTION sub_applied DISABLE`,
-			`ALTER SUBSCRIPTION sub_applied SET (slot_name = NONE)`,
-			`DROP SUBSCRIPTION sub_applied`,
-		} {
-			_, err := subscriber.Exec(ctx, sql)
-			assert.NoError(t, err, sql)
-		}
-		const slotReleaseDeadline = 10 * time.Second
-		assert.EventuallyWithT(t, func(collect *assert.CollectT) {
-			var active bool
-			err := publisher.QueryRow(ctx,
-				`SELECT active FROM pg_replication_slots WHERE slot_name = 'sub_applied'`).Scan(&active)
-			if !assert.NoError(collect, err, "read the slot") {
-				return
-			}
-			assert.False(collect, active, "the apply worker's walsender still holds the slot")
-		}, slotReleaseDeadline, 50*time.Millisecond)
-		_, err := publisher.Exec(ctx, `SELECT pg_drop_replication_slot('sub_applied')`)
-		assert.NoError(t, err)
-	})
+	testutil.Subscribe(t, publisher, subscriber, publisherURL, "sub_applied", "pub_applied")
 	f := copySwapShapeFixture{serverURL: subscriberURL, pool: subscriber, schema: "public"}
 
 	_, err = f.check(t, "applied")
-	requireCopySwapCause(t, err, preflight.CopySwapCauseSubscriptionTarget)
+	requireOnlyCopySwapCause(t, err, preflight.CopySwapCauseSubscriptionTarget,
+		"1 subscription applies changes into the table: sub_applied")
 	_, err = f.check(t, "sibling")
 	require.NoError(t, err, "a table the subscription does not apply into is not its target")
-}
-
-// sameClusterConnInfo is the keyword/value connection string a subscription
-// on this cluster uses to reach databaseURL from the server's own side.
-func sameClusterConnInfo(t *testing.T, databaseURL string) string {
-	t.Helper()
-	cfg, err := pgx.ParseConfig(databaseURL)
-	require.NoError(t, err)
-	quote := func(v string) string { return strings.ReplaceAll(v, "'", "''") }
-	return fmt.Sprintf("host=localhost port=5432 dbname=%s user=%s password=%s",
-		quote(cfg.Database), quote(cfg.User), quote(cfg.Password))
 }
 
 // Objects the named causes do not cover can still depend on the table's OID
