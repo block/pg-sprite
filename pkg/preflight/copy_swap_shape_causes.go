@@ -1,0 +1,283 @@
+package preflight
+
+import (
+	"fmt"
+	"strings"
+)
+
+// CopySwapShapeCause is one shape fact that puts a table outside the
+// copy-and-swap route's v1 scope: the cause, the catalog fact behind it
+// with the objects it names, and the one next step for the operator. A next
+// step never asks the operator to drop or disable a trigger, foreign key,
+// publication, policy, or view for the run, since the application would
+// lose what it does while the copy runs.
+type CopySwapShapeCause struct {
+	// Cause is the shape cause.
+	Cause CopySwapRefusalCause
+	// Detail is the catalog fact behind the cause.
+	Detail string
+	// NextStep is what the operator does about it.
+	NextStep string
+}
+
+// anotherWay ends the next step of a cause this release does not carry.
+const anotherWay = "make this change another way"
+
+// refuseCopySwapShape decides every cause that puts the facts outside v1
+// scope, at most one per cause, or none when the shape is supported.
+// Whole-table facts are decided before key and dependent facts, so the
+// first cause, the one a single-cause consumer reads, is the one that needs
+// the largest change. The replica identity is decided last: a NOTHING
+// identity is the one environmental cause, so it leads, and sets the
+// verdict's class, only when no capability boundary refuses the table too.
+func refuseCopySwapShape(f copySwapShapeFacts) []CopySwapShapeCause {
+	// INV: RF-1, RF-2 — every decider runs, and any cause refuses the
+	// table; reporting them all changes what is said, not what is admitted.
+	var causes []CopySwapShapeCause
+	for _, decide := range []func(copySwapShapeFacts) (CopySwapShapeCause, bool){
+		refuseUnlogged,
+		refuseForceRLS,
+		refusePartitioned,
+		refusePrimaryKey,
+		refuseForeignKeys,
+		refuseTriggers,
+		refuseDependentViews,
+		refusePublications,
+		refuseSubscriptions,
+		refuseDependents,
+		refuseReplicaIdentity,
+	} {
+		if cause, refused := decide(f); refused {
+			causes = append(causes, cause)
+		}
+	}
+	return causes
+}
+
+func refuseUnlogged(f copySwapShapeFacts) (CopySwapShapeCause, bool) {
+	if f.relpersistence != "u" {
+		return CopySwapShapeCause{}, false
+	}
+	return CopySwapShapeCause{
+		Cause:    CopySwapCauseUnlogged,
+		Detail:   "the table is UNLOGGED; the copy-and-swap shadow must be permanent",
+		NextStep: "copy-and-swap doesn't carry an UNLOGGED table yet; " + anotherWay,
+	}, true
+}
+
+func refuseForceRLS(f copySwapShapeFacts) (CopySwapShapeCause, bool) {
+	if !f.forceRLS {
+		return CopySwapShapeCause{}, false
+	}
+	return CopySwapShapeCause{
+		Cause:  CopySwapCauseForceRLS,
+		Detail: "the table has FORCE ROW LEVEL SECURITY; the owner-run copier would be subject to its policies",
+		NextStep: "copy-and-swap doesn't copy a table with FORCE ROW LEVEL SECURITY yet; " + anotherWay +
+			", and keep FORCE ROW LEVEL SECURITY on, since without it the table's owner bypasses its policies",
+	}, true
+}
+
+func refusePartitioned(f copySwapShapeFacts) (CopySwapShapeCause, bool) {
+	var shape string
+	switch {
+	case f.relkind == "p":
+		shape = "a partitioned parent"
+	case f.isPartition:
+		shape = "a partition"
+	case f.inheritsParents > 0 || f.hasSubclass:
+		shape = "part of an inheritance tree"
+	default:
+		return CopySwapShapeCause{}, false
+	}
+	return CopySwapShapeCause{
+		Cause:    CopySwapCausePartitioned,
+		Detail:   "the table is " + shape,
+		NextStep: "copy-and-swap doesn't carry a table that is " + shape + " yet; " + anotherWay,
+	}, true
+}
+
+func refusePrimaryKey(f copySwapShapeFacts) (CopySwapShapeCause, bool) {
+	refuse := func(detail, nextStep string) (CopySwapShapeCause, bool) {
+		return CopySwapShapeCause{Cause: CopySwapCausePKUnsupported, Detail: detail, NextStep: nextStep}, true
+	}
+	switch {
+	case f.pkColumns == 0:
+		return refuse("the table has no primary key; exactly one smallint, integer, or bigint key column is required",
+			"add a single-column integer primary key online")
+	case f.pkColumns != 1:
+		return refuse(fmt.Sprintf("the primary key has %d columns; exactly one is required", f.pkColumns),
+			"copy-and-swap doesn't key on a composite primary key yet; "+anotherWay)
+	}
+	switch PKType(f.pkType) {
+	case PKSmallint, PKInteger, PKBigint:
+	default:
+		return refuse(fmt.Sprintf("primary-key column %s has type %s; smallint, integer, or bigint is required", f.pkColumn, f.pkType),
+			fmt.Sprintf("copy-and-swap doesn't key on a %s primary key yet; %s", f.pkType, anotherWay))
+	}
+	if f.pkDeferrable {
+		return refuse("the primary key is DEFERRABLE; a non-deferrable key is required",
+			"copy-and-swap doesn't key on a DEFERRABLE primary key yet; "+anotherWay)
+	}
+	return CopySwapShapeCause{}, false
+}
+
+// refuseReplicaIdentity reads pg_class.relreplident: d = DEFAULT (the
+// primary key), f = FULL, n = NOTHING, i = a named index. NOTHING logs no
+// old key at all, so DEFAULT only adds the key to what UPDATE and DELETE
+// write; an index identity is what other decoders of the table receive as
+// the old row's key, so changing it is safe only when none relies on it.
+func refuseReplicaIdentity(f copySwapShapeFacts) (CopySwapShapeCause, bool) {
+	switch f.replicaIdentity {
+	case "d", "f":
+		return CopySwapShapeCause{}, false
+	case "n":
+		return CopySwapShapeCause{
+			Cause:  CopySwapCauseReplicaIdentity,
+			Detail: "replica identity is NOTHING; DEFAULT or FULL is required",
+			NextStep: "run ALTER TABLE ... REPLICA IDENTITY DEFAULT with a short lock_timeout: " +
+				"it changes only the catalog, under a brief ACCESS EXCLUSIVE lock",
+		}, true
+	default:
+		return CopySwapShapeCause{
+			Cause:  CopySwapCauseReplicaIdentityIndex,
+			Detail: fmt.Sprintf("replica identity is index %s; DEFAULT or FULL is required", f.replicaIdentityIndex),
+			NextStep: fmt.Sprintf("copy-and-swap doesn't decode a table whose replica identity is an index yet, and index %s is this table's; "+
+				"switch it to REPLICA IDENTITY DEFAULT only if no logical replication consumer of the table relies on the keys that index gives its changes, "+
+				"otherwise %s", f.replicaIdentityIndex, anotherWay),
+		}, true
+	}
+}
+
+func refuseForeignKeys(f copySwapShapeFacts) (CopySwapShapeCause, bool) {
+	total := len(f.foreignKeysIn) + len(f.foreignKeysOut)
+	if total == 0 {
+		return CopySwapShapeCause{}, false
+	}
+	var parts []string
+	if n := len(f.foreignKeysIn); n > 0 {
+		parts = append(parts, fmt.Sprintf("%s the table: %s",
+			counted(n, "foreign key references", "foreign keys reference"), strings.Join(f.foreignKeysIn, ", ")))
+	}
+	if n := len(f.foreignKeysOut); n > 0 {
+		parts = append(parts, fmt.Sprintf("%s it: %s",
+			counted(n, "foreign key leaves", "foreign keys leave"), strings.Join(f.foreignKeysOut, ", ")))
+	}
+	return CopySwapShapeCause{
+		Cause:  CopySwapCauseForeignKeys,
+		Detail: strings.Join(parts, "; "),
+		NextStep: fmt.Sprintf("copy-and-swap doesn't re-point foreign keys yet; %s rather than drop %s for the run, which would leave the rows unchecked while the copy runs",
+			anotherWay, pick(total, "it", "them")),
+	}, true
+}
+
+func refuseTriggers(f copySwapShapeFacts) (CopySwapShapeCause, bool) {
+	total := len(f.triggers) + len(f.rules)
+	if total == 0 {
+		return CopySwapShapeCause{}, false
+	}
+	var counts, names []string
+	if len(f.triggers) > 0 {
+		counts = append(counts, fmt.Sprintf("%s (%s)", counted(len(f.triggers), "user trigger", "user triggers"), strings.Join(f.triggers, ", ")))
+		names = append(names, pick(len(f.triggers), "trigger ", "triggers ")+nameList(f.triggers))
+	}
+	if len(f.rules) > 0 {
+		counts = append(counts, fmt.Sprintf("%s (%s)", counted(len(f.rules), "rule", "rules"), strings.Join(f.rules, ", ")))
+		names = append(names, pick(len(f.rules), "rule ", "rules ")+nameList(f.rules))
+	}
+	kinds := "triggers or rules"
+	switch {
+	case len(f.rules) == 0:
+		kinds = "triggers"
+	case len(f.triggers) == 0:
+		kinds = "rules"
+	}
+	return CopySwapShapeCause{
+		Cause:  CopySwapCauseTriggers,
+		Detail: "the table has " + strings.Join(counts, " and "),
+		NextStep: fmt.Sprintf("copy-and-swap doesn't carry %s yet, and %s %s on this table; %s rather than drop %s for the run, which would stop what %s while the copy runs",
+			kinds, strings.Join(names, " and "), pick(total, "is", "are"), anotherWay, pick(total, "it", "them"), pick(total, "it does", "they do")),
+	}, true
+}
+
+func refuseDependentViews(f copySwapShapeFacts) (CopySwapShapeCause, bool) {
+	n := len(f.dependentViews)
+	if n == 0 {
+		return CopySwapShapeCause{}, false
+	}
+	return CopySwapShapeCause{
+		Cause:  CopySwapCauseDependentViews,
+		Detail: fmt.Sprintf("%s %s from the table", nameList(f.dependentViews), pick(n, "selects", "select")),
+		NextStep: fmt.Sprintf("copy-and-swap doesn't re-point views yet; %s rather than drop %s for the run, which would break the queries that read %s while the copy runs",
+			anotherWay, pick(n, "it", "them"), pick(n, "it", "them")),
+	}, true
+}
+
+func refusePublications(f copySwapShapeFacts) (CopySwapShapeCause, bool) {
+	n := len(f.publications)
+	if n == 0 {
+		return CopySwapShapeCause{}, false
+	}
+	return CopySwapShapeCause{
+		Cause: CopySwapCausePublicationMember,
+		Detail: fmt.Sprintf("%s the table: %s",
+			counted(n, "publication other than the engine's own publishes", "publications other than the engine's own publish"), strings.Join(f.publications, ", ")),
+		NextStep: fmt.Sprintf("copy-and-swap doesn't re-point publications yet, and %s%s %s this table; %s rather than take the table out of %s, which would stop %s subscribers receiving its changes",
+			pick(n, "publication ", "publications "), nameList(f.publications), pick(n, "publishes", "publish"), anotherWay, pick(n, "it", "them"), pick(n, "its", "their")),
+	}, true
+}
+
+func refuseSubscriptions(f copySwapShapeFacts) (CopySwapShapeCause, bool) {
+	n := len(f.subscriptions)
+	if n == 0 {
+		return CopySwapShapeCause{}, false
+	}
+	return CopySwapShapeCause{
+		Cause: CopySwapCauseSubscriptionTarget,
+		Detail: fmt.Sprintf("%s changes into the table: %s",
+			counted(n, "subscription applies", "subscriptions apply"), strings.Join(f.subscriptions, ", ")),
+		NextStep: fmt.Sprintf("copy-and-swap doesn't re-point subscriptions yet, and %s%s %s into this table; %s and leave %s in place, since without %s the table stops receiving the publisher's changes",
+			pick(n, "subscription ", "subscriptions "), nameList(f.subscriptions), pick(n, "applies", "apply"), anotherWay, pick(n, "it", "them"), pick(n, "it", "them")),
+	}, true
+}
+
+func refuseDependents(f copySwapShapeFacts) (CopySwapShapeCause, bool) {
+	n := len(f.dependents)
+	if n == 0 {
+		return CopySwapShapeCause{}, false
+	}
+	return CopySwapShapeCause{
+		Cause: CopySwapCauseDependents,
+		Detail: fmt.Sprintf("%s on the table or its row type and would follow the retained old table: %s",
+			counted(n, "object depends", "objects depend"), strings.Join(f.dependents, "; ")),
+		NextStep: fmt.Sprintf("copy-and-swap doesn't carry %s yet; %s rather than drop %s for the run",
+			pick(n, "this dependent", "these dependents"), anotherWay, pick(n, "it", "them")),
+	}, true
+}
+
+// counted renders n with the singular or plural phrase that follows it:
+// "1 rule", "2 rules".
+func counted(n int, singular, plural string) string {
+	return fmt.Sprintf("%d %s", n, pick(n, singular, plural))
+}
+
+// pick returns singular for exactly one and plural otherwise.
+func pick(n int, singular, plural string) string {
+	if n == 1 {
+		return singular
+	}
+	return plural
+}
+
+// nameList joins names as prose: "a", "a and b", "a, b, and c".
+func nameList(names []string) string {
+	switch len(names) {
+	case 0:
+		return ""
+	case 1:
+		return names[0]
+	case 2:
+		return names[0] + " and " + names[1]
+	default:
+		return strings.Join(names[:len(names)-1], ", ") + ", and " + names[len(names)-1]
+	}
+}

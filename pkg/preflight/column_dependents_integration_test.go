@@ -380,6 +380,12 @@ func TestReadColumnDependentsTriggersAndGeneratedColumns(t *testing.T) {
 	}
 	assert.Equal(t, tree, orders.Triggers.Tree)
 	assert.Equal(t, tree, orders.Triggers.Drop, "the child inherits status without declaring it")
+	reads := map[string][]string{
+		"note": {on(`"body_reads_note"`, "orders") + fmt.Sprintf(` (function "%s"."reads_note"() line 2)`, schema)},
+	}
+	assert.Equal(t, reads, orders.TriggerReads.Own, "a trigger whose function reads the column is named apart")
+	assert.Equal(t, reads, orders.TriggerReads.Tree)
+	assert.Empty(t, orders.UncheckedTriggers.Tree)
 	assert.Empty(t, orders.GeneratedColumns.Tree)
 	assert.Empty(t, orders.PartitionKeys.Tree)
 
@@ -703,4 +709,48 @@ func refusesRetype(t *testing.T, pool *pgxpool.Pool, sql string) {
 	require.ErrorAs(t, err, &pgErr, "the server refuses to retype a column a publication names")
 	assert.Equal(t, "0A000", pgErr.Code)
 	assert.Equal(t, "cannot alter type of a column used by a publication WHERE clause", pgErr.Message)
+}
+
+// A trigger whose function reads a column records no dependency on it, so
+// PostgreSQL lets the column be dropped and the trigger then fails every
+// row it fires on. ReadColumnDependents names such a trigger with the
+// function and the line that reads the column, once for a partitioned
+// table rather than once per partition, and names a trigger whose
+// function it cannot read against every column of the table.
+func TestReadColumnDependentsTriggerFunctionReads(t *testing.T) {
+	url := testutil.StartPostgres(t)
+	pool, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: url})
+	require.NoError(t, err)
+	defer pool.Close()
+
+	schema := testutil.NewSchema(t, pool)
+	_, err = pool.Exec(t.Context(), fmt.Sprintf(`
+		CREATE FUNCTION %[1]s.stamp_blob() RETURNS trigger LANGUAGE plpgsql AS $$
+			BEGIN NEW.blob := coalesce(NEW.blob, 'none'); RETURN NEW; END $$;
+		CREATE TABLE %[1]s.events (id bigint NOT NULL, kind text NOT NULL, blob text) PARTITION BY LIST (kind);
+		CREATE TABLE %[1]s.events_a PARTITION OF %[1]s.events FOR VALUES IN ('a');
+		CREATE TRIGGER stamp BEFORE INSERT ON %[1]s.events
+			FOR EACH ROW EXECUTE FUNCTION %[1]s.stamp_blob();
+		CREATE TRIGGER dedupe BEFORE UPDATE ON %[1]s.events
+			FOR EACH ROW EXECUTE FUNCTION pg_catalog.suppress_redundant_updates_trigger()`, schema))
+	require.NoError(t, err)
+
+	deps, err := preflight.ReadColumnDependents(t.Context(), pool, schema, "events")
+	require.NoError(t, err)
+	stamp := fmt.Sprintf(`"stamp" ON "%[1]s"."events" (function "%[1]s"."stamp_blob"() line 2)`, schema)
+	assert.Equal(t, map[string][]string{"blob": {stamp}}, deps.TriggerReads.Tree, "the partition's clone of the trigger is not named again")
+	assert.Equal(t, map[string][]string{"blob": {stamp}}, deps.TriggerReads.Drop)
+	dedupe := fmt.Sprintf(`"dedupe" ON "%s"."events" (function "pg_catalog"."suppress_redundant_updates_trigger"() is written in internal)`, schema)
+	assert.Equal(t, map[string][]string{"id": {dedupe}, "kind": {dedupe}, "blob": {dedupe}}, deps.UncheckedTriggers.Tree)
+	assert.Empty(t, deps.Triggers.Tree, "neither trigger records a dependency on a column")
+
+	tx, err := pool.Begin(t.Context())
+	require.NoError(t, err)
+	defer func() { _ = tx.Rollback(context.WithoutCancel(t.Context())) }()
+	_, err = tx.Exec(t.Context(), fmt.Sprintf("ALTER TABLE %s.events DROP COLUMN blob", schema))
+	require.NoError(t, err, "PostgreSQL drops a column a trigger function reads")
+	_, err = tx.Exec(t.Context(), fmt.Sprintf("INSERT INTO %s.events (id, kind) VALUES (1, 'a')", schema))
+	var pgErr *pgconn.PgError
+	require.ErrorAs(t, err, &pgErr, "the trigger then fails the insert")
+	assert.Equal(t, "42703", pgErr.Code)
 }

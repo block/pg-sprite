@@ -89,6 +89,11 @@ func Plan(ctx context.Context, pool *pgxpool.Pool, req Request) (plan.Report, er
 		if changes, err = qualifiedDesired(ds, req.Schema); err != nil {
 			return plan.Report{}, err
 		}
+		if ds.Permanent() {
+			if facts.Publishing, err = preflight.ReadNewTablePublishing(ctx, pool, req.Schema); err != nil {
+				return plan.Report{}, err
+			}
+		}
 		// A new table's foreign keys reference tables that must already
 		// exist in the target schema. Building the desired table in the
 		// scratch schema checks each one, so planning refuses a missing or
@@ -114,6 +119,9 @@ func Plan(ctx context.Context, pool *pgxpool.Pool, req Request) (plan.Report, er
 		if changes, err = schemadiff.Diff(req.Schema, live, desired); err != nil {
 			return plan.Report{}, err
 		}
+		if facts.Subscriptions, err = preflight.ReadSubscriptions(ctx, pool, req.Schema, ds.Table()); err != nil {
+			return plan.Report{}, err
+		}
 		changedForeignKeys = schemadiff.ForeignKeysDroppedBeforeTheirReplacement(live, desired)
 		columnFirstForeignKeys = schemadiff.ForeignKeysDroppedForColumnChange(live, desired)
 		if changes, facts.NotNullHelpers, err = resumeNotNullHelpers(ctx, pool, ds.Table(), changes); err != nil {
@@ -128,6 +136,11 @@ func Plan(ctx context.Context, pool *pgxpool.Pool, req Request) (plan.Report, er
 		report.Advisories = schemadiff.Advisories(live, desired)
 		if facts.AddColumnProofs, err = addColumnProofs(ctx, pool, req.Schema, ds.Table(), changes); err != nil {
 			return plan.Report{}, err
+		}
+		if addsAColumn(changes) {
+			if facts.Publishing, err = preflight.ReadTablePublishing(ctx, pool, req.Schema, ds.Table()); err != nil {
+				return plan.Report{}, err
+			}
 		}
 		if facts.NullFilledColumns, err = nullFilledColumns(ctx, pool, req.Schema, ds.Table(), changes, facts.ColumnTypes); err != nil {
 			return plan.Report{}, err
@@ -145,6 +158,8 @@ func Plan(ctx context.Context, pool *pgxpool.Pool, req Request) (plan.Report, er
 			facts.ViewReaders = deps.ViewReaders
 			facts.DependentPolicies, facts.DropDependentPolicies, facts.OwnDependentPolicies = deps.Policies.Tree, deps.Policies.Drop, deps.Policies.Own
 			facts.DependentTriggers = planner.ColumnDependents(deps.Triggers)
+			facts.TriggerReads = planner.ColumnDependents(deps.TriggerReads)
+			facts.UncheckedTriggers = planner.ColumnDependents(deps.UncheckedTriggers)
 			facts.DependentPublications = planner.ColumnDependents(deps.Publications)
 			facts.DependentGeneratedColumns = planner.ColumnDependents(deps.GeneratedColumns)
 			facts.GeneratedColumnCopies = planner.ColumnDependents(deps.GeneratedColumnCopies)
@@ -174,6 +189,9 @@ func Plan(ctx context.Context, pool *pgxpool.Pool, req Request) (plan.Report, er
 		if refusalErr != nil {
 			return plan.Report{}, refusalErr
 		}
+		if err := refusePublishedWithoutKey(ctx, pool, req.Schema, ds, refused); err != nil {
+			return plan.Report{}, err
+		}
 		if err := plan.RefuseUnsupportedCreateShape(&report, refused); err != nil {
 			return plan.Report{}, err
 		}
@@ -195,6 +213,27 @@ func Plan(ctx context.Context, pool *pgxpool.Pool, req Request) (plan.Report, er
 	report.ExtensionSchemas = ds.ExtensionSchemas()
 	report.Fingerprint = report.ComputeFingerprint()
 	return report, nil
+}
+
+// refusePublishedWithoutKey refuses the CREATE TABLE of a new permanent
+// table that declares no primary key while a publication publishes the
+// updates or deletes of every new table in its schema. The table would be
+// published under the default replica identity with no key to decode an
+// UPDATE or DELETE by, so PostgreSQL would reject every one of them once it
+// exists. The CREATE TABLE is the plan's first statement; a shape refusal
+// already stamped on it stands.
+func refusePublishedWithoutKey(ctx context.Context, pool *pgxpool.Pool, schema string, ds statement.DesiredSchema, refused []error) error {
+	if !ds.PermanentWithoutPrimaryKey() || len(refused) == 0 || refused[0] != nil {
+		return nil
+	}
+	publications, err := preflight.PublicationsPublishingNewTableChanges(ctx, pool, schema)
+	if err != nil {
+		return fmt.Errorf("check whether a publication publishes new table %s.%s: %w", schema, ds.Table(), err)
+	}
+	if len(publications) > 0 {
+		refused[0] = &executor.CreateShapeError{Cause: executor.CreateShapePublishedWithoutKey, Publications: publications}
+	}
+	return nil
 }
 
 // undeclarableForeignKeys names the live table's foreign keys a desired file
@@ -310,6 +349,12 @@ func refuseDesiredPartitionedIndexTablespace(ds statement.DesiredSchema, report 
 		}
 	}
 	return nil
+}
+
+// addsAColumn reports whether one of changes adds a column, the only change
+// whose decision reads the publications that send the table.
+func addsAColumn(changes []schemadiff.Change) bool {
+	return slices.ContainsFunc(changes, func(ch schemadiff.Change) bool { return ch.Kind == schemadiff.ChangeAddColumn })
 }
 
 // addColumnProofs has the server prove, for every column the changes add
@@ -490,6 +535,7 @@ func classifyChanges(changes []schemadiff.Change, facts planner.Facts) ([]plan.S
 		ps.ReplacedBy = ch.ReplacedBy
 		ps.Replacement = ch.Replacement
 		ps.UniquenessKeptBy = ch.UniquenessKeptBy
+		ps.LookupsKeptBy = ch.LookupsKeptBy
 		ps.Renames = ch.Renames
 		planned = append(planned, ps)
 	}

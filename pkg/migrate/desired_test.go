@@ -11,6 +11,7 @@ import (
 
 	"github.com/block/pg-sprite/pkg/executor"
 	"github.com/block/pg-sprite/pkg/plan"
+	"github.com/block/pg-sprite/pkg/preflight"
 	"github.com/block/pg-sprite/pkg/router"
 	"github.com/block/pg-sprite/pkg/schemadiff"
 	"github.com/block/pg-sprite/pkg/verdict"
@@ -377,4 +378,32 @@ func TestCheckPlanPinNamesThePlanWhenTheRefusedPreviewIsPinned(t *testing.T) {
 
 	_, ok = CheckPlanPin(report.Fingerprint, report)
 	assert.True(t, ok)
+}
+
+// A statement refused for the table's shape at its own preflight, after
+// admission passed, is folded into the desired result with every shape
+// cause, the same list its own verdict carries, so a host reads causes
+// from the result wherever the refusal surfaced. The detail says which
+// statement was refused and what committed before it.
+func TestRefusedAtExecutionCarriesTheStatementsShapeCauses(t *testing.T) {
+	st := parseCopySwapStatement(t)
+	shapeErr := &preflight.UnsupportedCopySwapShapeError{
+		Cause:  preflight.CopySwapCauseTriggers,
+		Detail: "the table has 1 user trigger (orders_audit)",
+		Causes: []preflight.CopySwapShapeCause{
+			{Cause: preflight.CopySwapCauseTriggers, Detail: "the table has 1 user trigger (orders_audit)", NextStep: "make this change another way"},
+			{Cause: preflight.CopySwapCausePublicationMember, Detail: "1 publication other than the engine's own publishes the table: app_pub", NextStep: "make this change another way"},
+		},
+	}
+	v, err := copySwapPreflightVerdict(st, shapeErr)
+	require.NoError(t, err)
+	require.Len(t, v.Causes, 2)
+
+	got, err := DesiredResult{}.refusedAtExecution(v, 1, 2)
+
+	require.NoError(t, err)
+	assert.Equal(t, verdict.OutcomeRefused, got.Outcome)
+	assert.Equal(t, verdict.Cause(preflight.CopySwapCauseTriggers), got.Cause)
+	assert.Equal(t, v.Causes, got.Causes)
+	assert.Equal(t, "planned statement 2 of 2 was refused at execution time; the 1 preceding statements committed and remain in effect", got.Detail)
 }

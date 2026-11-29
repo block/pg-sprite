@@ -1,8 +1,11 @@
 package schemadiff
 
 import (
+	"errors"
+	"fmt"
 	"testing"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -34,6 +37,37 @@ func TestRenderGolden(t *testing.T) {
 
 CREATE INDEX events_name_idx ON events USING btree (name);
 `, out)
+}
+
+// A desired file is UTF-8, so a definition whose text is not valid UTF-8,
+// which a SQL_ASCII database can store, is refused with the encoding
+// verdict instead of written as bytes no other database reads back the
+// same.
+func TestRenderRefusesTextThatIsNotValidUTF8(t *testing.T) {
+	m := base()
+	m.Columns = append(m.Columns, Column{Name: "note", Type: "text", Default: "'caf\xe9'::text"})
+
+	_, err := Render(m)
+	require.ErrorIs(t, err, ErrUnrenderableEncoding)
+	assert.Contains(t, err.Error(), `render table "events"`)
+}
+
+// A read the server refused because the table's text has no UTF-8 form, in
+// either SQLSTATE the server raises for it, carries the encoding verdict
+// beside the server's error; any other failure is returned as it came.
+func TestEncodingVerdict(t *testing.T) {
+	for _, code := range []string{"22021", "22P05"} {
+		serverErr := &pgconn.PgError{Code: code, Message: "character has no equivalent in UTF8"}
+		err := encodingVerdict(fmt.Errorf("read columns: %w", serverErr))
+		assert.ErrorIs(t, err, ErrUnrenderableEncoding, code)
+		var pgErr *pgconn.PgError
+		require.ErrorAs(t, err, &pgErr, code)
+		assert.Equal(t, code, pgErr.Code)
+	}
+	other := fmt.Errorf("read columns: %w", &pgconn.PgError{Code: "42P01"})
+	assert.Equal(t, other, encodingVerdict(other))
+	plain := errors.New("connection reset")
+	assert.Equal(t, plain, encodingVerdict(plain))
 }
 
 // A serial column renders back to its pseudo-type so the desired file

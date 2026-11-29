@@ -21,7 +21,7 @@ func validRow() Row {
 func TestEmbeddedCapabilitiesValidate(t *testing.T) {
 	rows, err := Rows()
 	require.NoError(t, err)
-	assert.Len(t, rows, 70)
+	assert.Len(t, rows, 71)
 }
 
 // The engine refuses a partitioned parent with its own target-fact reason
@@ -110,6 +110,10 @@ func TestValidateRules(t *testing.T) {
 			r.RefusalReason = verdict.ReasonBackendUnavailable
 		},
 		"min server major later than the oldest supported": func(r *Row) { r.MinServerMajor = 14 },
+		"detail names the min server major": func(r *Row) {
+			r.MinServerMajor = 18
+			r.OnlineSafetyDetail = "server version 17 or later"
+		},
 		"none only on T3":            func(r *Row) { r.EnginePath = PathNone },
 		"No names owner":             func(r *Row) { r.OnlineSafetyProblem = false },
 		"Yes omits owner":            func(r *Row) { r.OwningToolClass = "owner" },

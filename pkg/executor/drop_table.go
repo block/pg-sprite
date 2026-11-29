@@ -10,6 +10,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/block/pg-sprite/pkg/progress"
 	"github.com/block/pg-sprite/pkg/schemadiff"
 )
 
@@ -64,6 +65,29 @@ const sqlstateWrongObjectType = "42809"
 // A COMMIT that does not return success reports *CommitOutcomeUnknownError:
 // the table may be gone, so the caller inspects the catalog before retrying.
 func ExecuteDropTable(ctx context.Context, pool *pgxpool.Pool, schema, table, definition string, b Budget, retry RetryPolicy) error {
+	return executeDropTable(ctx, pool, schema, table, definition, b, retry, nil)
+}
+
+// ExecuteDropTableWithProgress runs ExecuteDropTable, with the same checks
+// and the same refusals, while updating tracker as one optimistic step.
+// While a reader or writer holds the table, progress names the holder the
+// drop waits for outside the lock queue, and each bounded attempt is
+// counted. The caller may poll tracker concurrently with this blocking
+// call. Cancelling ctx during the wait ends the step before it requests
+// the table's lock, so nothing is dropped.
+func ExecuteDropTableWithProgress(ctx context.Context, pool *pgxpool.Pool, schema, table, definition string, b Budget, retry RetryPolicy, tracker *progress.Tracker) (err error) {
+	if tracker == nil {
+		return fmt.Errorf("%w: progress tracker is required", ErrInvariantViolation)
+	}
+	tracker.Start(1, progress.OperationOptimistic)
+	tracker.StartStep(1, progress.OperationOptimistic, "DROP TABLE "+pgx.Identifier{schema, table}.Sanitize())
+	defer func() { tracker.Finish(err) }()
+	return executeDropTable(ctx, pool, schema, table, definition, b, retry, tracker)
+}
+
+// executeDropTable is ExecuteDropTable, reporting the wait outside the lock
+// queue and each bounded attempt to tracker when one is set.
+func executeDropTable(ctx context.Context, pool *pgxpool.Pool, schema, table, definition string, b Budget, retry RetryPolicy, tracker *progress.Tracker) error {
 	if err := b.validate(); err != nil {
 		return fmt.Errorf("drop table: %w", err)
 	}
@@ -81,12 +105,16 @@ func ExecuteDropTable(ctx context.Context, pool *pgxpool.Pool, schema, table, de
 	// writer holds one there, and ends without requesting it when one is
 	// still there after HolderWait.
 	held := []lockedTable{{schema: schema, table: table, descendants: true, modes: readAndWriteLockModes()}}
-	if err := awaitLockQueue(ctx, pool, held, retry.HolderWait, systemHolderWaitClock(), trackerHolderWaitReport(nil)); err != nil {
+	if err := awaitLockQueue(ctx, pool, held, retry.HolderWait, systemHolderWaitClock(), trackerHolderWaitReport(tracker)); err != nil {
 		return fmt.Errorf("drop table: %w", err)
 	}
-	return executeWithLockRetry(ctx, retry, func(ctx context.Context) error {
+	return executeWithLockRetryObserved(ctx, retry, func(ctx context.Context) error {
 		return dropTableAttempt(ctx, pool, schema, table, definition, b)
-	}, sleepContext)
+	}, sleepContext, func(attempt int) {
+		if tracker != nil {
+			tracker.SetAttempt(attempt)
+		}
+	})
 }
 
 // dropTableAttempt is one bounded attempt of ExecuteDropTable.

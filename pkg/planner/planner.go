@@ -398,11 +398,44 @@ type Decision struct {
 	// "schema"."table" with every identifier quoted, present whenever one
 	// blocks the change, whatever the decision's reason.
 	DependentTriggers []string `json:"dependent_triggers,omitempty"`
+	// TriggerReads names the triggers whose PL/pgSQL function reads the
+	// column as NEW.column or OLD.column, each rendered "trigger" ON
+	// "schema"."table" (function "schema"."function"() line N), present
+	// whenever one does. PostgreSQL records no dependency for such a read,
+	// so it lets the change run, and the trigger then fails on every row
+	// it fires on. It does not change the route: a consumer that runs the
+	// change decides whether to require the trigger be changed first.
+	TriggerReads []string `json:"trigger_reads,omitempty"`
+	// UncheckedTriggers names the triggers on the table whose function may
+	// read the column without the read being visible to the planner: a
+	// function in a language other than PL/pgSQL, or a PL/pgSQL body that
+	// runs dynamic SQL or passes the whole row to an expression. Each is
+	// rendered "trigger" ON "schema"."table" (function
+	// "schema"."function"() <why>), present whenever one exists. It does
+	// not change the route.
+	UncheckedTriggers []string `json:"unchecked_triggers,omitempty"`
 	// DependentPublications names the publications whose column list or
 	// row filter for the table names the column, each rendered
 	// "publication" with its identifier quoted, present whenever one
 	// blocks the change, whatever the decision's reason.
 	DependentPublications []string `json:"dependent_publications,omitempty"`
+	// StopsSubscriptions names the logical replication subscriptions that
+	// write the table, each rendered "subscription" with its identifier
+	// quoted, when the operation leaves the table unable to take a change
+	// the publisher still sends: it drops a column or changes its type, or
+	// makes a column NOT NULL that the publisher may send NULL or not send
+	// at all. The subscription's apply worker then fails on the first such
+	// change and retries it in a loop, and the publisher's slot keeps WAL
+	// until the subscriber catches up. The field is advisory and leaves the
+	// route unchanged: the subscriber cannot see whether the publisher has
+	// already made the change, which is what makes it safe.
+	StopsSubscriptions []string `json:"stops_subscriptions,omitempty"`
+	// MayStallSubscriptions names the logical replication subscriptions
+	// that write the table when the operation adds a uniqueness or CHECK
+	// rule that a row the publisher sends later can break, which stops
+	// the subscription's replication at that row. Advisory, like
+	// StopsSubscriptions.
+	MayStallSubscriptions []string `json:"may_stall_subscriptions,omitempty"`
 	// DependentGeneratedColumns names the generated columns whose
 	// expression reads the column, each rendered "schema"."table"."column"
 	// with every identifier quoted, present whenever one blocks the change,
@@ -432,6 +465,21 @@ type Decision struct {
 	// path is the domain's base type with its constraints on the column
 	// instead (see ConstrainedTypeHelp).
 	ConstrainedType string `json:"constrained_type,omitempty"`
+	// ReplicatingPublications names the publications that send the change
+	// on to logical replication, each rendered "publication" with its
+	// identifier quoted, when the operation adds a column they send or
+	// creates a table they publish and a pgoutput slot may be reading them
+	// (ReplicationSlots). A native subscriber stops at the first change
+	// that carries a column, or names a table, it does not have, and that
+	// halts every table in its subscription. The field is advisory and
+	// leaves the route unchanged: the publisher cannot see whether each
+	// subscriber is ready, and a change-data-capture consumer reading the
+	// same plugin may take the change as it comes.
+	ReplicatingPublications []string `json:"replicating_publications,omitempty"`
+	// ReplicationSlots names the pgoutput slots in the database, each
+	// rendered "slot" with its identifier quoted, that may be reading
+	// ReplicatingPublications; present exactly when they are.
+	ReplicationSlots []string `json:"replication_slots,omitempty"`
 	// DependentFix is the manual path for the views, policies, and
 	// triggers that block the change, which depends on what the change
 	// would do with those dependents out of the way. Like Kind, it is not part
@@ -488,10 +536,74 @@ func PublicationHelp(kind statement.OpKind) string {
 		"until it is back, subscribers do not receive the column, or receive rows the row filter would have held back"
 }
 
+// SubscriptionHelp is the operator-facing manual path for an operation of
+// kind that stops the replication of the subscriptions writing the table
+// (Decision.StopsSubscriptions), phrased to follow a sentence that names
+// them. The publisher has to stop sending what the table would refuse
+// before the table refuses it, except for an added column, which the
+// publisher cannot send until the subscriber has it.
+func SubscriptionHelp(kind statement.OpKind) string {
+	switch kind {
+	case statement.OpDropColumn:
+		return "drop the column on the publisher first, or take it out of the publication, then run the change here"
+	case statement.OpAlterColumnType:
+		return "run the change here first only if the new type accepts every value the publisher sends, as a wider type does; otherwise change the type on the publisher first, so it sends only values the new type accepts"
+	case statement.OpDropConstraint, statement.OpDropIndex:
+		return "point REPLICA IDENTITY at another unique index first, unless the publisher sends whole rows (REPLICA IDENTITY FULL), then run the change here"
+	case statement.OpRenameColumn, statement.OpRenameTable, statement.OpSetSchema:
+		return "pause writes to the table on the publisher until the subscription has caught up, then make the same change on both sides before writes resume"
+	case statement.OpAddColumn:
+		return "give the column a DEFAULT, or add it without NOT NULL and set NOT NULL once the publisher sends it"
+	}
+	return "make the column NOT NULL on the publisher first, so it never sends NULL in it, then run the change here"
+}
+
+// MayStallSubscriptionHelp is the operator-facing check for an operation
+// that adds a rule a row the publisher sends later can break
+// (Decision.MayStallSubscriptions), phrased to follow a sentence that names
+// the subscriptions.
+const MayStallSubscriptionHelp = "add the same rule on the publisher first, so it never sends a row that breaks it"
+
 // PartitionKeyHelp is the operator-facing manual path for a partition-key
 // decision, phrased to follow a sentence that names the partitioned
 // tables.
 const PartitionKeyHelp = "create a new partitioned table with the new column definition and move the rows into it"
+
+// PublishingHelp is the operator-facing order of work for a change that
+// sends subscribers a column or a table they do not have yet, for the
+// operation's kind.
+func PublishingHelp(kind statement.OpKind) string {
+	if kind == statement.OpCreateTable {
+		// A refresh registers only the tables the publisher already
+		// has, so it comes after the change, not before.
+		return "create the table on each subscriber first, run the change here, then run ALTER SUBSCRIPTION ... REFRESH PUBLICATION on each subscriber"
+	}
+	return "add the column on each subscriber first, then run the change here"
+}
+
+// publishingReached returns the publications and slots a change sends a
+// new column or a new table to: an added column, by every publication
+// that publishes the table or, for a stored generated column, by those
+// that send generated columns, or a created table. The facts already hold
+// only what reaches the table.
+func publishingReached(op statement.Op, publishing preflight.Publishing) (publications, slots []string) {
+	switch {
+	case len(publishing.Publications) == 0:
+		return nil, nil
+	case op.Kind == statement.OpAddColumn && op.GeneratedStored:
+		if len(publishing.GeneratedPublications) == 0 {
+			return nil, nil
+		}
+		return publishing.GeneratedPublications, publishing.Slots
+	case op.Kind == statement.OpAddColumn:
+		// Every change to a row then carries the column.
+		return publishing.Publications, publishing.Slots
+	case op.Kind == statement.OpCreateTable:
+		// Every change to the table then names it.
+		return publishing.Publications, publishing.Slots
+	}
+	return nil, nil
+}
 
 // DependentsPhrase names dependents after "read by": the singular noun
 // before one name and the plural before several, joined with commas.
@@ -580,11 +692,78 @@ func (d Decision) ViewsHelp() string {
 	if swap := d.viewSwap(); swap != "" {
 		help += "; " + swap
 	}
-	help += "; a dropped view loses its grants, comment, owner, options such as security_barrier, rules, INSTEAD OF triggers and column defaults"
+	losses := viewLossPhrases(ViewLosses())
+	help += "; a dropped view loses its " + strings.Join(losses[:len(losses)-1], ", ") + " and " + losses[len(losses)-1]
 	if len(d.DependentMaterializedViews) > 0 {
-		help += ", and a materialized view its indexes too"
+		help += ", and a materialized view its " + strings.Join(viewLossPhrases(MaterializedViewLosses()), " and ") + " too"
 	}
 	return help + ", so recreate those with each view"
+}
+
+// ViewLoss names something PostgreSQL discards with a dropped view and
+// does not bring back with CREATE VIEW. A path that drops and recreates a
+// view restores every one of them: a view recreated without its options
+// can stop applying row security to its callers, and an updatable view
+// without its INSTEAD OF triggers refuses writes. A consumer that names
+// the path in its own words maps each token; Phrase is how pg-sprite's
+// own text names it.
+type ViewLoss string
+
+const (
+	// ViewLossGrants is the privileges granted on the view.
+	ViewLossGrants ViewLoss = "grants"
+	// ViewLossComment is the COMMENT ON the view.
+	ViewLossComment ViewLoss = "comment"
+	// ViewLossOwner is the view's owner, which a recreated view takes from
+	// the role that creates it.
+	ViewLossOwner ViewLoss = "owner"
+	// ViewLossOptions is the view's reloptions, such as security_barrier
+	// and security_invoker.
+	ViewLossOptions ViewLoss = "options"
+	// ViewLossRules is the rules defined on the view.
+	ViewLossRules ViewLoss = "rules"
+	// ViewLossInsteadOfTriggers is the INSTEAD OF triggers that make the
+	// view writable.
+	ViewLossInsteadOfTriggers ViewLoss = "instead-of-triggers"
+	// ViewLossColumnDefaults is the defaults set on the view's columns.
+	ViewLossColumnDefaults ViewLoss = "column-defaults"
+	// ViewLossIndexes is a materialized view's indexes.
+	ViewLossIndexes ViewLoss = "indexes"
+)
+
+// Phrase is how pg-sprite's own text names the loss.
+func (l ViewLoss) Phrase() string {
+	switch l {
+	case ViewLossOptions:
+		return "options such as security_barrier"
+	case ViewLossInsteadOfTriggers:
+		return "INSTEAD OF triggers"
+	case ViewLossColumnDefaults:
+		return "column defaults"
+	}
+	return string(l)
+}
+
+// ViewLosses lists what a dropped view loses, in the order pg-sprite's
+// text names them. Each call returns a fresh slice.
+func ViewLosses() []ViewLoss {
+	return []ViewLoss{ViewLossGrants, ViewLossComment, ViewLossOwner, ViewLossOptions, ViewLossRules, ViewLossInsteadOfTriggers, ViewLossColumnDefaults}
+}
+
+// MaterializedViewLosses lists what a dropped materialized view loses
+// beyond what ViewLosses lists for a view. Each call returns a fresh
+// slice.
+func MaterializedViewLosses() []ViewLoss {
+	return []ViewLoss{ViewLossIndexes}
+}
+
+// viewLossPhrases renders each loss as its phrase.
+func viewLossPhrases(losses []ViewLoss) []string {
+	phrases := make([]string, len(losses))
+	for i, loss := range losses {
+		phrases[i] = loss.Phrase()
+	}
+	return phrases
 }
 
 // viewSwap says how the views change: by dropping and recreating them, in
@@ -768,10 +947,20 @@ type Facts struct {
 	// reads the column is not one: the server records no dependency for
 	// it and lets the change run.
 	DependentTriggers ColumnDependents
+	// TriggerReads maps a column to the triggers whose PL/pgSQL function
+	// reads it as NEW.column or OLD.column (preflight.ColumnDependents).
+	TriggerReads ColumnDependents
+	// UncheckedTriggers maps a column to the triggers whose function the
+	// planner cannot check for reads of it (preflight.ColumnDependents).
+	UncheckedTriggers ColumnDependents
 	// DependentPublications maps a column to the publications whose column
 	// list or row filter for the table names it
 	// (preflight.ReadColumnDependents), each rendered "publication".
 	DependentPublications ColumnDependents
+	// Subscriptions names the logical replication subscriptions that write
+	// the table or a table below it (preflight.ReadSubscriptions). The zero
+	// value names none, as when the fact was not read in an offline lint.
+	Subscriptions preflight.Subscriptions
 	// GeneratedColumnCopies maps each generated column to its own copies,
 	// named as DependentGeneratedColumns names them, so a statement that
 	// drops a generated column stops it blocking a change to the columns
@@ -834,6 +1023,12 @@ type Facts struct {
 	// the fact was not read, as in an offline lint; a column absent from a
 	// non-nil map has no index and no foreign key.
 	KeyedColumns map[string]bool
+	// Publishing names the publications that send the table's changes,
+	// or a new table's, and the pgoutput slots that may read them
+	// (preflight.ReadTablePublishing, preflight.ReadNewTablePublishing).
+	// The zero value names none, as when the fact was not read in an
+	// offline lint.
+	Publishing preflight.Publishing
 }
 
 // TableStorage is what a live read says about a table's own storage.
@@ -1245,6 +1440,7 @@ func Classify(sql string, facts Facts) (Plan, error) {
 			opFacts = withoutDroppedGeneratedColumns(ops[:i], facts)
 		}
 		d := classifyOp(op, st, opFacts, sql, single)
+		d.StopsSubscriptions, d.MayStallSubscriptions = subscriptionsReached(op, d.Reason, facts.Subscriptions)
 		if op.Kind == statement.OpValidateConstraint && !allTakeShareUpdateExclusiveOnly(ops) {
 			// One ALTER TABLE holds the strongest lock any of its
 			// operations needs for the whole statement, so the
@@ -1258,10 +1454,97 @@ func Classify(sql string, facts Facts) (Plan, error) {
 			// its execution contract.
 			d.SaferSQLExecution = ExecutionAutocommit
 		}
+		d.ReplicatingPublications, d.ReplicationSlots = publishingReached(op, facts.Publishing)
 		plan.Route = worse(plan.Route, d.Route)
 		plan.Decisions = append(plan.Decisions, d)
 	}
 	return plan, nil
+}
+
+// subscriptionsReached returns the subscriptions whose replication op
+// stops, or else those whose replication a later row can stall, among the
+// subscriptions that write a table op reaches: the table alone under
+// ONLY, the table and every table below it otherwise. reason is how the
+// planner routed op, which proves a binary-coercible retype a relabel the
+// subscriber's column takes every value it took before.
+func subscriptionsReached(op statement.Op, reason Reason, subs preflight.Subscriptions) (stops, mayStall []string) {
+	reached := subs.Tree
+	if op.Only {
+		reached = subs.Own
+	}
+	switch {
+	case len(reached) == 0:
+		return nil, nil
+	case op.Kind == statement.OpAlterColumnType && reason == ReasonBinaryCoercible:
+		// The new type accepts every value of the old one, which already
+		// accepts everything the publisher sends.
+		return nil, nil
+	case stopsReplication(op), subs.DropsIdentity(op.Kind, op.Name, op.Indexes):
+		return reached, nil
+	case mayStallReplication(op):
+		return nil, reached
+	}
+	return nil, nil
+}
+
+// stopsReplication reports whether op leaves a subscriber's table unable
+// to take a change its publisher sends as it sends it now. The apply
+// worker finds the table by the publisher's schema and table name, and
+// each column by the publisher's column name, so a rename or a move of
+// either stops it. So does a column the publisher sends being dropped or
+// retyped, or a column becoming NOT NULL that the publisher may send NULL
+// in, or does not send at all because it does not have it. An added NOT
+// NULL column with no DEFAULT is the last case; a NOT NULL that only the
+// column's domain spells is not seen.
+func stopsReplication(op statement.Op) bool {
+	switch op.Kind {
+	case statement.OpDropColumn, statement.OpAlterColumnType, statement.OpSetNotNull,
+		statement.OpRenameColumn, statement.OpRenameTable, statement.OpSetSchema:
+		return true
+	case statement.OpAddConstraint:
+		return op.Constraint == statement.ConstraintNotNull
+	case statement.OpAddColumn:
+		return addsNotNullColumnWithoutDefault(op)
+	}
+	return false
+}
+
+// addsNotNullColumnWithoutDefault reports whether the add-column op adds
+// a column that is NOT NULL, declared or as part of a primary key, with no
+// DEFAULT and no stored generation to fill it: a row the publisher sends
+// without the column then fails it.
+func addsNotNullColumnWithoutDefault(op statement.Op) bool {
+	if op.Default != statement.DefaultNone || op.GeneratedStored {
+		return false
+	}
+	return op.DeclaresNotNull || slices.Contains(op.InlineConstraints, statement.ConstraintPrimaryKey)
+}
+
+// mayStallReplication reports whether op adds a rule a row the publisher
+// sends later can break: a primary key, unique, CHECK or exclusion
+// constraint built with the statement, or a unique index. A subscriber's apply worker runs as a
+// replica, so it fires no foreign key's triggers, and a foreign key does
+// not count.
+func mayStallReplication(op statement.Op) bool {
+	switch op.Kind {
+	case statement.OpAddConstraint:
+		// USING INDEX promotes a unique index the table already has, whose
+		// rule already holds.
+		return !op.UsingIndex && constraintRuleRowsCanBreak(op.Constraint)
+	case statement.OpCreateIndex:
+		return op.Unique
+	case statement.OpAddColumn:
+		return slices.ContainsFunc(op.InlineConstraints, constraintRuleRowsCanBreak)
+	}
+	return false
+}
+
+// constraintRuleRowsCanBreak reports whether a constraint of kind adds a
+// rule a row the subscriber's apply worker writes can break. A foreign key
+// does not, since the worker fires no foreign key's triggers, and a NOT
+// NULL stops replication outright instead (see stopsReplication).
+func constraintRuleRowsCanBreak(kind statement.ConstraintKind) bool {
+	return kind != statement.ConstraintForeignKey && kind != statement.ConstraintNotNull
 }
 
 // FactsAfter returns facts as they stand once sql has run: the generated
@@ -1402,6 +1685,8 @@ func classifyOp(op statement.Op, st statement.Statement, facts Facts, sql string
 	}
 	d.DependentPolicies = policiesReadingColumn(op, facts)
 	d.DependentTriggers = facts.DependentTriggers.reached(op)
+	d.TriggerReads = facts.TriggerReads.reached(op)
+	d.UncheckedTriggers = facts.UncheckedTriggers.reached(op)
 	d.DependentPublications = facts.DependentPublications.reached(op)
 	d.DependentGeneratedColumns = withoutInheritedCopies(facts.DependentGeneratedColumns.reached(op), facts.GeneratedColumnCopies)
 	if len(d.DependentViews) > 0 || len(d.DependentPolicies) > 0 || len(d.DependentTriggers) > 0 {

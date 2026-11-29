@@ -78,15 +78,21 @@ type CutoverOptions struct {
 	// LockBackoff is the wait after the first failed attempt; each later
 	// wait is one step longer. Zero means the default.
 	LockBackoff time.Duration
-	// Sleep waits between attempts, and between polls of the catalog while
-	// a lost attempt's backend is followed to its exit; nil waits on the
-	// wall clock. Tests inject one to drive the retry loop without real
-	// time passing.
+	// Sleep waits between attempts, between polls of the catalog while a
+	// lost attempt's backend is followed to its exit, and between reads of
+	// pg_locks while the wait outside the lock queue watches a reader or
+	// writer of either table; nil waits on the wall clock. Tests inject one
+	// to drive the retry loop without real time passing. A Sleep that
+	// returns at once makes that wait read pg_locks back to back until
+	// Clock passes its limit, so an injected Sleep needs a Clock that
+	// advances with it.
 	Sleep func(ctx context.Context, d time.Duration) error
-	// Clock times the compare of the keys a live pass left for the swap,
-	// which SwappedTable.CarriedCompare reports; nil reads the wall clock.
-	// Now is called inside the swap's ACCESS EXCLUSIVE lock, so it must
-	// return at once: every moment it takes is a moment the table is held.
+	// Clock times the wait outside the lock queue against its limit, and
+	// the compare of the keys a live pass left for the swap, which
+	// SwappedTable.CarriedCompare reports; nil reads the wall clock. Now is
+	// also called inside the swap's ACCESS EXCLUSIVE lock, so it must
+	// return at once: every moment it takes there is a moment the table is
+	// held.
 	Clock progress.Clock
 
 	// requireWriteFence makes the swap of a quiesced proof refuse unless the

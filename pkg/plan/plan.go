@@ -8,6 +8,7 @@ package plan
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"hash"
 
@@ -89,7 +90,14 @@ import (
 // Version 36 added the statement-level refusal_cause field, the narrower
 // cause of a refusal whose reason spans more than one meaning, such as which
 // kind of foreign-key drop a declarative-foreign-key refusal is.
-const FormatVersion = 36
+// Version 37 added the published-without-key create-shape cause.
+// Version 38 added the statement-level lookups_kept_by field.
+// Version 39 added the stops_subscriptions and may_stall_subscriptions
+// decision fields.
+// Version 40 added the replicating_publications and replication_slots
+// decision fields.
+// Version 41 added the trigger_reads and unchecked_triggers decision fields.
+const FormatVersion = 41
 
 // Source identifies which front door derived the plan.
 type Source string
@@ -184,6 +192,15 @@ type Statement struct {
 	// Explanatory: the fingerprint covers the statements that build the
 	// object it names, not this field.
 	UniquenessKeptBy string `json:"uniqueness_kept_by,omitempty"`
+	// LookupsKeptBy is set on a diff-derived drop of an index, unique or
+	// not, or of a unique constraint, when another index or key of the
+	// desired table answers every lookup the dropped one's index answers and is in place before the drop
+	// runs (see schemadiff.Change.LookupsKeptBy). It names that index or
+	// constraint, so a reviewer reads that queries keep an index to use.
+	// The drop still removes an object, so it stays destructive.
+	// Explanatory: the fingerprint covers the statements that build the
+	// object it names, not this field.
+	LookupsKeptBy string `json:"lookups_kept_by,omitempty"`
 	// Renames is the index a diff-derived ALTER INDEX ... RENAME TO
 	// renames and the definition it must still have when the rename runs
 	// (see schemadiff.Change.Renames). Out of the JSON report for the same
@@ -246,6 +263,12 @@ type Statement struct {
 	// report can name the remedy too. Explanatory, so it is not part of the
 	// fingerprint.
 	RefusalCause verdict.Cause `json:"refusal_cause,omitempty"`
+	// Publications names, sorted, the publications that would publish a new
+	// table's updates or deletes, on a CREATE TABLE refused with the
+	// published-without-key cause, so the operator learns which publication
+	// the target has that another database may not. Empty otherwise.
+	// Explanatory, so it is not part of the fingerprint.
+	Publications []string `json:"publications,omitempty"`
 	// Decisions are the planner's per-operation classifications.
 	Decisions []planner.Decision `json:"decisions"`
 	// ExecSQL is the ordered SQL the native backend would run — the safer
@@ -575,9 +598,13 @@ func RefuseUnsupportedCreateShape(report *Report, refused []error) error {
 	}
 	causes := make([]executor.CreateShapeCause, len(refused))
 	refusals := make([]verdict.Refusal, len(refused))
+	publications := make([][]string, len(refused))
 	for i, err := range refused {
 		if err == nil {
 			continue
+		}
+		if shapeErr, ok := errors.AsType[*executor.CreateShapeError](err); ok {
+			publications[i] = shapeErr.Publications
 		}
 		causes[i] = executor.CreateShapeCauseOf(err)
 		if causes[i] == "" {
@@ -592,6 +619,14 @@ func RefuseUnsupportedCreateShape(report *Report, refused []error) error {
 	refuseStatements(report, func(i int) (verdict.Refusal, executor.CreateShapeCause) {
 		return refusals[i], causes[i]
 	})
+	for i := range report.Statements {
+		// Only the refusal that set the statement's cause names its
+		// publications; an earlier refusal keeps the statement as it was.
+		st := &report.Statements[i]
+		if st.Cause == executor.CreateShapePublishedWithoutKey && causes[i] == st.Cause {
+			st.Publications = publications[i]
+		}
+	}
 	return nil
 }
 
