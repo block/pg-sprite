@@ -580,11 +580,28 @@ func (d Decision) ViewsHelp() string {
 	if swap := d.viewSwap(); swap != "" {
 		help += "; " + swap
 	}
-	help += "; a dropped view loses its grants, comment, owner, options such as security_barrier, rules, INSTEAD OF triggers and column defaults"
+	losses := ViewLosses()
+	help += "; a dropped view loses its " + strings.Join(losses[:len(losses)-1], ", ") + " and " + losses[len(losses)-1]
 	if len(d.DependentMaterializedViews) > 0 {
-		help += ", and a materialized view its indexes too"
+		help += ", and a materialized view its " + strings.Join(MaterializedViewLosses(), " and ") + " too"
 	}
 	return help + ", so recreate those with each view"
+}
+
+// ViewLosses lists what PostgreSQL discards with a dropped view and does
+// not bring back with CREATE VIEW. A path that drops and recreates a view
+// restores every one of them: a view recreated without its options can stop
+// applying row security to its callers, and an updatable view without its
+// INSTEAD OF triggers refuses writes. A consumer that names the path in its
+// own words reads the list here rather than keeping a copy.
+func ViewLosses() []string {
+	return []string{"grants", "comment", "owner", "options such as security_barrier", "rules", "INSTEAD OF triggers", "column defaults"}
+}
+
+// MaterializedViewLosses lists what a dropped materialized view loses
+// beyond what ViewLosses lists for a view.
+func MaterializedViewLosses() []string {
+	return []string{"indexes"}
 }
 
 // viewSwap says how the views change: by dropping and recreating them, in

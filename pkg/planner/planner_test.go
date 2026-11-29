@@ -1823,3 +1823,20 @@ func TestReasonsVocabularyPinned(t *testing.T) {
 		planner.ReasonUnsupportedOperation,
 	}, planner.Reasons())
 }
+
+// The manual path for a blocking view names everything a dropped view
+// loses, so a consumer that reads the lists to word the path in its own
+// language gives the same complete list.
+func TestViewsHelpNamesEveryViewLoss(t *testing.T) {
+	d := planner.Decision{
+		DependentViews:             []string{`"app"."v"`, `"app"."mv"`},
+		DependentMaterializedViews: []string{`"app"."mv"`},
+		DependentFix:               planner.DependentFixRecreateAroundChange,
+	}
+	help := d.ViewsHelp()
+	for _, loss := range append(planner.ViewLosses(), planner.MaterializedViewLosses()...) {
+		assert.Contains(t, help, loss)
+	}
+	assert.Contains(t, planner.ViewLosses(), "INSTEAD OF triggers")
+	assert.Contains(t, planner.ViewLosses(), "options such as security_barrier")
+}
