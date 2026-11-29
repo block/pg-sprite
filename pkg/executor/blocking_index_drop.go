@@ -53,11 +53,30 @@ type BlockingIndexDrop struct {
 // *BlockingExecutionError, both rolled back, and a commit the client cannot
 // confirm a *BlockingOutcomeUnknownError.
 func ExecuteBlockingPartitionedIndexDrop(ctx context.Context, pool *pgxpool.Pool, schema, table, index, definition string, b BlockingBudget) (BlockingIndexDrop, error) {
-	return executeBlockingPartitionedIndexDrop(ctx, pool, schema, table, index, definition, b, progress.WallClock{})
+	return executeBlockingPartitionedIndexDrop(ctx, pool, schema, table, index, definition, nil, b, progress.WallClock{})
 }
 
+// ExecuteReplacedBlockingPartitionedIndexDrop is
+// ExecuteBlockingPartitionedIndexDrop for the old index of a changed index
+// the plan replaces (schemadiff.Change.Replacement). Under the table's
+// ACCESS EXCLUSIVE lock, before the drop, it also refuses, dropping nothing,
+// unless the replacement is still a valid index of schema.table with the
+// definition the plan built it with (ErrReplacementIndexDrift). A
+// partitioned index is valid only once every partition has its index
+// attached, so the table enforces the new definition on every partition
+// before the old index goes, and the lock holds that true until the commit.
+func ExecuteReplacedBlockingPartitionedIndexDrop(ctx context.Context, pool *pgxpool.Pool, schema, table, index, definition string, replacement schemadiff.IndexReplacement, b BlockingBudget) (BlockingIndexDrop, error) {
+	if replacement.Index == "" || replacement.Def == "" {
+		return BlockingIndexDrop{}, fmt.Errorf("%w: dropping index %s.%s for its replacement needs the replacement's name and definition, got %q, %q",
+			ErrInvariantViolation, schema, index, replacement.Index, replacement.Def)
+	}
+	return executeBlockingPartitionedIndexDrop(ctx, pool, schema, table, index, definition, &replacement, b, progress.WallClock{})
+}
+
+// executeBlockingPartitionedIndexDrop is ExecuteBlockingPartitionedIndexDrop
+// with the replacement to check, nil for an index the plan removes.
 func executeBlockingPartitionedIndexDrop(ctx context.Context, pool *pgxpool.Pool, schema, table, index, definition string,
-	b BlockingBudget, clock progress.Clock) (BlockingIndexDrop, error) {
+	replacement *schemadiff.IndexReplacement, b BlockingBudget, clock progress.Clock) (BlockingIndexDrop, error) {
 	if err := b.Validate(); err != nil {
 		return BlockingIndexDrop{}, err
 	}
@@ -105,6 +124,11 @@ func executeBlockingPartitionedIndexDrop(ctx context.Context, pool *pgxpool.Pool
 	}
 	if err := refuseReplicaIdentityDrop(ctx, tx, statement.IndexRelation{Schema: schema, Name: index, Kind: statement.IndexRelationIndex}); err != nil {
 		return BlockingIndexDrop{}, err
+	}
+	if replacement != nil {
+		if err := refuseReplacementIndexDrift(ctx, tx, schema, table, *replacement); err != nil {
+			return BlockingIndexDrop{}, err
+		}
 	}
 	partitionOIDs, partitionNames, err := attachedPartitionIndexes(ctx, tx, oid)
 	if err != nil {
