@@ -351,7 +351,8 @@ Without `--copy-and-swap` the same command is refused with
 `copy-and-swap-refused` and nothing runs. A table shape copy-and-swap does not
 carry is refused the same way, with every shape the table has listed in one
 refusal (`causes` in `--json`), each with the objects behind it and what to do
-next. A live run needs `wal_level=logical`;
+next; `migrate --desired --json` carries the same `causes` on a plan it refuses
+whole for the table's shape. A live run needs `wal_level=logical`;
 `--block-writes SCHEMA.TABLE` runs without it by blocking the table's writes
 until the swap, and, if the run stops or is killed first, until it is finished
 or discarded. A stopped run resumes when you run the same command again, in the

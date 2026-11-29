@@ -198,7 +198,11 @@ table with several shapes outside the route has all of them reported by one run.
 the first cause's, so a consumer that reads only those is unchanged, and they stay the verdict's
 routing authority; `causes` is for showing each cause. The shape check decides the replica identity
 last, so the verdict's class is `environmental` only when a `NOTHING` replica identity is the table's
-one cause, never while a capability boundary is listed beside it.
+one cause, never while a capability boundary is listed beside it. A desired-state plan the
+preflight refuses whole at admission for its table's shape (`migrate --desired`, its
+`--dry-run` for a table in a partition or inheritance tree, and `migrate.RunDesired`) carries
+the same `causes` on its result, in the same shape, and so does a desired result whose
+statement the preflight refused for its shape during execution.
 
 | `CopySwapRefusalCause` | What the refusal says | `class` | Why |
 | --- | --- | --- | --- |
