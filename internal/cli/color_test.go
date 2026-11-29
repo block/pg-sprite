@@ -208,6 +208,9 @@ func fullVerdict(t *testing.T) verdict.Verdict {
 			{Statement: 2, Line: 6, Column: 1, Detail: "statement kind not allowed in a desired schema: COMMENT ON TABLE t IS 'x'"},
 			{Statement: 3, Line: 8, Column: 3, Detail: "statement kind not allowed in a desired schema: CREATE FUNCTION f() ..."},
 		},
+		Causes: []verdict.RefusalCause{
+			{Cause: "copy-and-swap-triggers", Class: verdict.ClassCapabilityBoundary, Detail: "the table has 1 user trigger (tr)", NextStep: "make this change another way"},
+		},
 	}
 	rv := reflect.ValueOf(v)
 	for i := range rv.NumField() {
