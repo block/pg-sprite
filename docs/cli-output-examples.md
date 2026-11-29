@@ -424,11 +424,57 @@ pg-sprite: error: run public.orders: copy-and-swap run on public.orders abandone
 ```
 
 A live copy-and-swap run that its replication slot's lag ceiling stopped fails
-the same way, with `"code": "slot-lag-exceeded"` and a `cause` naming the
-measure that crossed the ceiling: `stream-behind`, `wal-retained`, or
-`wal-retained-hard-limit`. The checkpoint row and the slot stay; the detail
-says how to resume, and a consumer branches on `code` and `cause`, not on the
-detail's wording ([replication slots](replication-slots.md#the-slot-lag-ceiling)).
+with `"code": "slot-lag-exceeded"` and a `cause` naming the measure that
+crossed the ceiling: `stream-behind`, `wal-retained`, or
+`wal-retained-hard-limit`. The checkpoint row and the slot stay. The detail
+leads with one line naming the slot, the WAL it holds, and the ceiling, then
+gives the rerun that resumes the run under a suggested ceiling, what the cause
+means, and how the resume checks the new ceiling against `--free-disk`. The
+`slot_lag` object carries the same figures, so a consumer branches on `code`,
+`cause`, and `slot_lag`, not on the detail's wording
+([replication slots](replication-slots.md#the-slot-lag-ceiling)). The stderr
+line points at the verdict instead of repeating it:
+
+```console
+$ pg-sprite migrate --alter 'ALTER TABLE c200 ALTER COLUMN v TYPE bigint' --copy-and-swap --free-disk 20GiB --slot-lag-ceiling 64MiB
+failed (slot-lag-exceeded)
+  table:     public.c200
+  cause:     wal-retained
+  statement: ALTER TABLE public.c200 ALTER COLUMN v TYPE bigint
+  detail:    stopped: slot pgsprite_9f3b2c71 holds 238.7 MiB of WAL, over the 64 MiB slot-lag ceiling; the checkpoint row and the slot stay.
+             Rerun the same statement with --slot-lag-ceiling 512MiB to resume, or run pg-sprite discard public.c200 to drop the run and free the WAL.
+             The stream kept up (3.1 MiB behind); the server held the WAL back: an open or prepared write transaction on the source (see pg_stat_activity, pg_prepared_xacts), or more writes per release interval than the ceiling holds. Ending such a transaction also lets the run resume under the same ceiling.
+             The resume checks the new ceiling against --free-disk, less the WAL the slot holds; pass the space free now, and leave room for about 3 times the new ceiling, which the slot can reach before the run stops.
+```
+
+```text
+pg-sprite: error: the copy-and-swap run on public.c200 stopped at its slot-lag ceiling (slot-lag-exceeded); the verdict on stdout says how to resume
+```
+
+With `--json` the same stop prints:
+
+```json
+{
+  "outcome": "failed",
+  "cause": "wal-retained",
+  "code": "slot-lag-exceeded",
+  "statement": "ALTER TABLE public.c200 ALTER COLUMN v TYPE bigint",
+  "table": "public.c200",
+  "detail": "stopped: slot pgsprite_9f3b2c71 holds 238.7 MiB of WAL, over the 64 MiB slot-lag ceiling; the checkpoint row and the slot stay.\nRerun the same statement with --slot-lag-ceiling 512MiB to resume, or run pg-sprite discard public.c200 to drop the run and free the WAL.\nThe stream kept up (3.1 MiB behind); the server held the WAL back: an open or prepared write transaction on the source (see pg_stat_activity, pg_prepared_xacts), or more writes per release interval than the ceiling holds. Ending such a transaction also lets the run resume under the same ceiling.\nThe resume checks the new ceiling against --free-disk, less the WAL the slot holds; pass the space free now, and leave room for about 3 times the new ceiling, which the slot can reach before the run stops.",
+  "slot_lag": {
+    "slot": "pgsprite_9f3b2c71",
+    "retained_bytes": 250295091,
+    "unconfirmed_bytes": 3250585,
+    "ceiling_bytes": 67108864,
+    "suggested_ceiling_bytes": 536870912,
+    "resumable": true
+  }
+}
+```
+
+`suggested_ceiling_bytes` is twice `retained_bytes`, never below twice
+`ceiling_bytes`, rounded up to a power of two; `resumable` says the checkpoint
+row and the slot stay, so running the same statement again resumes the run.
 
 ### Refused: the table changed under a stopped copy-and-swap run (`resume-source-changed`) — exit 2
 
@@ -597,7 +643,16 @@ text verdict does not print it either. A non-zero `unsettled` or `carried`
 is a record, not a warning: the swap compared those keys under its lock and
 would have refused had any differed. A pg-sprite build older than the
 object never writes it, so a program that must tell "no pass" from "not
-reported" records the binary's version beside the verdict:
+reported" records the binary's version beside the verdict. `statistics_refresh`
+reports the `ANALYZE` the run made of the new table before the swap, in the
+shape a native type change reports its refresh: `columns` the statement
+retyped (an empty list when it retyped none), `refreshed`, and, when the
+`ANALYZE` could not run within its budgets, `pending`, the `ANALYZE` still to
+run as the table's owner; the swap goes ahead either way. A run that only
+finished an earlier run's swap reports `pending` when the table has never
+been analyzed and leaves it out otherwise, so an absent field says nothing
+about the table's statistics
+([copy-and-swap.md](copy-and-swap.md#run-it)):
 
 ```console
 $ pg-sprite migrate --alter 'ALTER TABLE users ALTER COLUMN id TYPE text' --copy-and-swap --free-disk 20GiB --json
@@ -605,7 +660,7 @@ $ pg-sprite migrate --alter 'ALTER TABLE users ALTER COLUMN id TYPE text' --copy
   "outcome": "executed-via-copy-and-swap",
   "statement": "ALTER TABLE users ALTER COLUMN id TYPE text",
   "table": "public.users",
-  "detail": "verified 1000 rows in 2 chunks; the retained source is dropped",
+  "detail": "verified 1000 rows in 2 chunks; the retained source is dropped; the new table was analyzed before the swap, so the planner has its statistics",
   "swap_lsn": "0/1A2B3C8",
   "verification": {
     "rows": 1000,
@@ -613,6 +668,12 @@ $ pg-sprite migrate --alter 'ALTER TABLE users ALTER COLUMN id TYPE text' --copy
     "settled": 0,
     "unsettled": 0,
     "carried": 0
+  },
+  "statistics_refresh": {
+    "columns": [
+      "id"
+    ],
+    "refreshed": true
   }
 }
 ```
@@ -628,7 +689,7 @@ $ pg-sprite migrate --alter 'ALTER TABLE orders ALTER COLUMN qty TYPE bigint' --
   "outcome": "executed-via-copy-and-swap",
   "statement": "ALTER TABLE orders ALTER COLUMN qty TYPE bigint",
   "table": "public.orders",
-  "detail": "verified 1000 rows in 2 chunks; the retained source is kept as \"public\".\"_pgsprite_c74da4a21f58f903_old\"; DROP TABLE \"public\".\"_pgsprite_c74da4a21f58f903_old\" removes it with its indexes once it is no longer needed, and a later copy-and-swap of this table is refused until then",
+  "detail": "verified 1000 rows in 2 chunks; the retained source is kept as \"public\".\"_pgsprite_c74da4a21f58f903_old\"; DROP TABLE \"public\".\"_pgsprite_c74da4a21f58f903_old\" removes it with its indexes once it is no longer needed, and a later copy-and-swap of this table is refused until then; the new table was analyzed before the swap, so the planner has its statistics",
   "swap_lsn": "0/1A2B3C8",
   "verification": {
     "rows": 1000,
@@ -637,7 +698,13 @@ $ pg-sprite migrate --alter 'ALTER TABLE orders ALTER COLUMN qty TYPE bigint' --
     "unsettled": 0,
     "carried": 0
   },
-  "retained_table": "\"public\".\"_pgsprite_c74da4a21f58f903_old\""
+  "retained_table": "\"public\".\"_pgsprite_c74da4a21f58f903_old\"",
+  "statistics_refresh": {
+    "columns": [
+      "qty"
+    ],
+    "refreshed": true
+  }
 }
 ```
 
