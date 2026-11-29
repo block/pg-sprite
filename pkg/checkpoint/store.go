@@ -22,11 +22,12 @@ const (
 	// something else, and is incompatible whatever its fingerprints say.
 	// In this format a run that has built its shadow carries the shadow's
 	// proof in the row, and the model fingerprints digest the table's
-	// storage parameters and its columns' sequence declarations. What the fingerprints digest is part of the
-	// format: a row whose fingerprints were computed another way would
+	// storage parameters and its columns' sequence declarations, compression
+	// methods, and storage modes. What the fingerprints digest is part of
+	// the format: a row whose fingerprints were computed another way would
 	// otherwise surface as a fingerprint mismatch, blaming the run, rather
 	// than as a row an older engine wrote.
-	FormatVersion int32 = 3
+	FormatVersion int32 = 4
 	// SchemaName is the engine-owned schema the checkpoint table lives in.
 	// It is the engine's, not the target's, so one table holds every
 	// target's row (D3) and no target schema is written to. It is the same
