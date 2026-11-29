@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"testing"
 	"time"
 
@@ -366,7 +367,7 @@ func TestCopySwapRunVerdict(t *testing.T) {
 			"an open or prepared write transaction on the source (see pg_stat_activity, pg_prepared_xacts), "+
 			"or more writes per release interval than the ceiling holds. "+
 			"Ending such a transaction also lets the run resume under the same ceiling.\n"+
-			"The resume checks the new ceiling against --free-disk, less the WAL the slot holds; pass the space free now.",
+			"The resume checks the new ceiling against --free-disk, less the WAL the slot holds; pass the space free now, and leave room for about 3 times the new ceiling, which the slot can reach before the run stops.",
 			v.Detail)
 		assert.Equal(t, &verdict.SlotLag{Slot: "pgsprite_x", RetainedBytes: 250_295_091, UnconfirmedBytes: 1 << 20,
 			CeilingBytes: 64 << 20, SuggestedCeilingBytes: 512 << 20, Resumable: true}, v.SlotLag)
@@ -385,7 +386,7 @@ func TestCopySwapRunVerdict(t *testing.T) {
 			"an open or prepared write transaction on the source (see pg_stat_activity, pg_prepared_xacts), "+
 			"or writes faster than the server releases WAL. "+
 			"Ending such a transaction also lets the run resume under the same ceiling.\n"+
-			"The resume checks the new ceiling against --free-disk, less the WAL the slot holds; pass the space free now.",
+			"The resume checks the new ceiling against --free-disk, less the WAL the slot holds; pass the space free now, and leave room for about 3 times the new ceiling, which the slot can reach before the run stops.",
 			v.Detail)
 		assert.Equal(t, int64(8<<30), v.SlotLag.SuggestedCeilingBytes)
 	})
@@ -409,7 +410,7 @@ func TestCopySwapRunVerdict(t *testing.T) {
 			"and a resume is refused while the slot holds more unconfirmed WAL than its ceiling, so resume soon. "+
 			"Dropping the slot by hand (pg_drop_replication_slot('pgsprite_x')) keeps the copy for a fresh slot. "+
 			"The catch-up's flushes into the shadow were also deadlocking with the copy (2 in a row); that must ease too.\n"+
-			"The resume checks the new ceiling against --free-disk, less the WAL the slot holds; pass the space free now.",
+			"The resume checks the new ceiling against --free-disk, less the WAL the slot holds; pass the space free now, and leave room for about 3 times the new ceiling, which the slot can reach before the run stops.",
 			v.Detail)
 		assert.Greater(t, v.SlotLag.SuggestedCeilingBytes, lag.Unconfirmed, "the suggested ceiling admits the resume")
 		js, err := v.JSON()
@@ -417,6 +418,27 @@ func TestCopySwapRunVerdict(t *testing.T) {
 		assert.Contains(t, js, `"code": "slot-lag-exceeded"`)
 		assert.Contains(t, js, `"cause": "stream-behind"`)
 		assert.Contains(t, js, `"suggested_ceiling_bytes": 1073741824`)
+	})
+
+	// The Runner joins a failure to release the table lock with the error
+	// that stopped the run. The detail built from the slot's figures still
+	// names that failure on a line of its own, and says nothing more for a
+	// clean stop.
+	t.Run("a slot lag stop joined with a lock release failure names the failure", func(t *testing.T) {
+		lag := &decode.SlotLagExceededError{Slot: "pgsprite_x", Cause: decode.SlotLagWALRetained,
+			Retained: 2 << 30, Unconfirmed: 1 << 20, Ceiling: 1 << 30}
+		runErr := errors.Join(
+			fmt.Errorf("run billing.orders: catch-up: %w", lag),
+			errors.New("release table lock: connection closed"))
+		v, err := copySwapRunVerdict(st, holdSlot, runErr)
+		assert.ErrorIs(t, err, decode.ErrSlotLagCeiling)
+		assert.Equal(t, string(executor.CodeSlotLagExceeded), v.Code)
+		require.NotNil(t, v.SlotLag)
+		lines := strings.Split(v.Detail, "\n")
+		assert.Equal(t, "The run also failed: release table lock: connection closed.", lines[len(lines)-1])
+
+		clean, _ := copySwapRunVerdict(st, holdSlot, fmt.Errorf("run billing.orders: catch-up: %w", lag))
+		assert.NotContains(t, clean.Detail, "also failed")
 	})
 
 	// A slot lag stop carried beside a code that outranks it keeps that

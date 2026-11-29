@@ -498,7 +498,7 @@ func copySwapRunVerdict(st statement.Statement, hold sourceHold, err error) (ver
 		// The CLI operator acts on the flags and a caller on the figures,
 		// so both are built from the slot's reading rather than the
 		// library's text.
-		v.Detail = slotLagStopDetail(lag, qualified(st))
+		v.Detail = slotLagStopDetail(lag, qualified(st), err)
 		v.SlotLag = slotLagFields(lag)
 	}
 	return v, err

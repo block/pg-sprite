@@ -443,7 +443,7 @@ failed (slot-lag-exceeded)
   detail:    stopped: slot pgsprite_9f3b2c71 holds 238.7 MiB of WAL, over the 64 MiB slot-lag ceiling; the checkpoint row and the slot stay.
              Rerun the same statement with --slot-lag-ceiling 512MiB to resume, or run pg-sprite discard public.c200 to drop the run and free the WAL.
              The stream kept up (3.1 MiB behind); the server held the WAL back: an open or prepared write transaction on the source (see pg_stat_activity, pg_prepared_xacts), or more writes per release interval than the ceiling holds. Ending such a transaction also lets the run resume under the same ceiling.
-             The resume checks the new ceiling against --free-disk, less the WAL the slot holds; pass the space free now.
+             The resume checks the new ceiling against --free-disk, less the WAL the slot holds; pass the space free now, and leave room for about 3 times the new ceiling, which the slot can reach before the run stops.
 ```
 
 ```text
@@ -459,7 +459,7 @@ With `--json` the same stop prints:
   "code": "slot-lag-exceeded",
   "statement": "ALTER TABLE public.c200 ALTER COLUMN v TYPE bigint",
   "table": "public.c200",
-  "detail": "stopped: slot pgsprite_9f3b2c71 holds 238.7 MiB of WAL, over the 64 MiB slot-lag ceiling; the checkpoint row and the slot stay.\nRerun the same statement with --slot-lag-ceiling 512MiB to resume, or run pg-sprite discard public.c200 to drop the run and free the WAL.\nThe stream kept up (3.1 MiB behind); the server held the WAL back: an open or prepared write transaction on the source (see pg_stat_activity, pg_prepared_xacts), or more writes per release interval than the ceiling holds. Ending such a transaction also lets the run resume under the same ceiling.\nThe resume checks the new ceiling against --free-disk, less the WAL the slot holds; pass the space free now.",
+  "detail": "stopped: slot pgsprite_9f3b2c71 holds 238.7 MiB of WAL, over the 64 MiB slot-lag ceiling; the checkpoint row and the slot stay.\nRerun the same statement with --slot-lag-ceiling 512MiB to resume, or run pg-sprite discard public.c200 to drop the run and free the WAL.\nThe stream kept up (3.1 MiB behind); the server held the WAL back: an open or prepared write transaction on the source (see pg_stat_activity, pg_prepared_xacts), or more writes per release interval than the ceiling holds. Ending such a transaction also lets the run resume under the same ceiling.\nThe resume checks the new ceiling against --free-disk, less the WAL the slot holds; pass the space free now, and leave room for about 3 times the new ceiling, which the slot can reach before the run stops.",
   "slot_lag": {
     "slot": "pgsprite_9f3b2c71",
     "retained_bytes": 250295091,

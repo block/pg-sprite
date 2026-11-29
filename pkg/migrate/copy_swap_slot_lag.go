@@ -76,15 +76,50 @@ func powerOfTwoAtLeast(n int64) int64 {
 // what stopped the run and what it kept, the rerun that resumes it or the
 // discard that frees the WAL, what the cause means, and how the resume
 // checks the raised ceiling against the volume.
-func slotLagStopDetail(lag *decode.SlotLagExceededError, table string) string {
+//
+// A failure the run's error carries beside the stop, such as a table lock
+// whose release failed, gets a last line of its own, so the operator sees
+// every failure the run returned.
+func slotLagStopDetail(lag *decode.SlotLagExceededError, table string, err error) string {
 	suggested := suggestedSlotLagCeiling(lag.Retained, lag.Ceiling)
-	return strings.Join([]string{
+	lines := []string{
 		slotLagLead(lag),
 		fmt.Sprintf("Rerun the same statement with --slot-lag-ceiling %s to resume, or run pg-sprite discard %s to drop the run and free the WAL.",
 			flagSize(suggested), table),
 		slotLagCauseLine(lag),
-		"The resume checks the new ceiling against --free-disk, less the WAL the slot holds; pass the space free now.",
-	}, "\n")
+		fmt.Sprintf("The resume checks the new ceiling against --free-disk, less the WAL the slot holds; pass the space free now, "+
+			"and leave room for about %d times the new ceiling, which the slot can reach before the run stops.", decode.RetainedWALHardMultiple),
+	}
+	if beside := besideSlotLagStop(err); len(beside) > 0 {
+		lines = append(lines, "The run also failed: "+strings.Join(beside, "; ")+".")
+	}
+	return strings.Join(lines, "\n")
+}
+
+// joinedError is an error that carries several errors, as errors.Join
+// and a fmt.Errorf with more than one %w make.
+type joinedError interface {
+	error
+	Unwrap() []error
+}
+
+// besideSlotLagStop is the text of every failure err carries beside its
+// slot lag stop: the branches of a joined error that do not lead to the
+// stop. A wrapping that leads to the stop adds nothing, since the stop's
+// own lines already say what it carries.
+func besideSlotLagStop(err error) []string {
+	if joined, ok := errors.AsType[joinedError](err); ok {
+		var beside []string
+		for _, branch := range joined.Unwrap() {
+			if slotLagStop(branch) != nil {
+				beside = append(beside, besideSlotLagStop(branch)...)
+				continue
+			}
+			beside = append(beside, branch.Error())
+		}
+		return beside
+	}
+	return nil
 }
 
 // slotLagLead is the detail's first line: the measure that crossed the
