@@ -163,10 +163,19 @@ its status mark and tier, its maturity (supported rows only), its backend,
 and whether `migrate` and the declarative `diff` admit it (`yes` runs,
 `ref` is refused today, `n/a` does not apply). `ga` is generally available;
 a `preview` row also names the `migrate` flag a run passes to opt in
-(`diff` plans the route without opening it). A row that
-another tool owns names it on an `owner:` line. The full matrix, with the
-reason for every row, is [capabilities.md](capabilities.md); `--json`
-prints it for automation.
+(`diff` plans the route without opening it). A row that runs only from a
+later PostgreSQL major names it on a `needs PostgreSQL` line, as the
+`constraints` area's partitioned `NOT VALID` foreign key does:
+
+```text
+  `ADD FOREIGN KEY ... NOT VALID` on a **partitioned parent**
+    ✅ t1 · ga · native_safer_sequence · migrate: yes · diff: yes
+    needs PostgreSQL 18 or later
+```
+
+A row that another tool owns names it on an `owner:` line. The full matrix,
+with the reason for every row, is [capabilities.md](capabilities.md);
+`--json` prints it for automation.
 
 ## Run a schema change
 
