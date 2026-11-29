@@ -29,6 +29,7 @@ var swapProofKeyPaths = []string{
 	"indexes",
 	"indexes.pairs",
 	"indexes.pairs[].kind",
+	"indexes.pairs[].schema",
 	"indexes.pairs[].source_name",
 	"indexes.pairs[].shadow_name",
 	"indexes.unpaired_source",
@@ -36,6 +37,7 @@ var swapProofKeyPaths = []string{
 	"statistics",
 	"statistics.pairs",
 	"statistics.pairs[].kind",
+	"statistics.pairs[].schema",
 	"statistics.pairs[].source_name",
 	"statistics.pairs[].shadow_name",
 	"statistics.unpaired_source",
@@ -69,7 +71,7 @@ func afterTheFact(proof schemachange.SwapProof) schemachange.SwapProof {
 	rederived := func(p schemachange.DependentPairing) schemachange.DependentPairing {
 		pairs := make([]schemachange.DependentPair, 0, len(p.Pairs))
 		for _, pair := range p.Pairs {
-			pairs = append(pairs, schemachange.DependentPair{Kind: pair.Kind, SourceName: pair.SourceName})
+			pairs = append(pairs, schemachange.DependentPair{Kind: pair.Kind, Schema: pair.Schema, SourceName: pair.SourceName})
 		}
 		unpaired := make([]string, 0, len(p.UnpairedSource))
 		for _, name := range p.UnpairedSource {

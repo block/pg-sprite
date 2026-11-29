@@ -294,6 +294,38 @@ func TestCopySwapRunVerdict(t *testing.T) {
 		assert.Contains(t, v.Detail, "resumes from the row")
 	})
 
+	t.Run("a quiesced stop whose fence no longer stands says the table takes writes until it resumes", func(t *testing.T) {
+		v, _ := copySwapRunVerdict(st, holdRowOnly, fmt.Errorf("copy: %w", context.Canceled))
+		assert.False(t, v.WritesBlocked, "the catalog shows no fence on the table")
+		assert.Contains(t, v.Detail, "no write fence stands on it")
+		assert.Contains(t, v.Detail, "resumes from the row")
+		assert.NotContains(t, v.Detail, "fenced against writes")
+	})
+
+	// A run refused at the table lock another session holds never reached
+	// the table, so it claims neither that session's fence nor its row,
+	// whatever hold it was handed.
+	t.Run("a run refused at a held lock claims no fence and no row", func(t *testing.T) {
+		held := fmt.Errorf("migrate: %w", &dbconn.TableLockHeldError{Schema: "billing", Table: "orders"})
+		for _, hold := range []sourceHold{holdFence, holdRowOnly, holdNone} {
+			v, _ := copySwapRunVerdict(st, hold, held)
+			assert.False(t, v.WritesBlocked, "hold %d: this run placed no fence", hold)
+			assert.Contains(t, v.Detail, "another session holds the table's lock", "hold %d", hold)
+			assert.NotContains(t, v.Detail, "resumes from the row", "hold %d: this run saved no row", hold)
+		}
+	})
+
+	// A refusal over a row whose fence the catalog no longer shows says the
+	// table takes writes, and does not call it fenced.
+	t.Run("a refusal over a row with no fence says the table takes writes", func(t *testing.T) {
+		refused := &schemachange.RefusalError{Cause: schemachange.CauseResumeRowMismatch, Detail: "the row does not describe the table"}
+		v, err := copySwapRunVerdict(st, holdRowOnly, refused)
+		require.NoError(t, err)
+		assert.False(t, v.WritesBlocked)
+		assert.Contains(t, v.Detail, "no write fence stands on the source, so the table takes writes")
+		assert.NotContains(t, v.Detail, "stays fenced")
+	})
+
 	t.Run("a blocked-writes run stopped before its fence names no hold and resumes nothing", func(t *testing.T) {
 		v, _ := copySwapRunVerdict(st, holdNone, fmt.Errorf("acquire table lock: %w", context.Canceled))
 		assert.False(t, v.WritesBlocked, "the table kept taking writes")
@@ -345,55 +377,112 @@ func TestCopySwapRunVerdict(t *testing.T) {
 		assert.NotContains(t, v.Detail, "table lock was never taken")
 	})
 
-	// A slot that retained more WAL than the ceiling with no transaction
-	// holding it back stops a resume under the same ceiling again, so the
-	// remedy names the setting to raise on both front doors. A stream that
-	// fell behind leaves its slot holding more unconfirmed WAL than the
-	// ceiling, which refuses a resume under the same ceiling before it
-	// starts, so its remedy names the ceiling, the hand drop of
-	// the slot, and the restart.
-	t.Run("a slot over the ceiling on retained WAL names the ceiling to raise", func(t *testing.T) {
+	// A slot lag stop's detail is built from the slot's figures: a lead
+	// line with the measure that crossed and what stayed, the rerun under
+	// the suggested ceiling or the discard, what the cause means, and the
+	// disk check a raised ceiling meets. It names the CLI's flags and none
+	// of the library's options, and the same figures ride on SlotLag. The
+	// figures are those of a 3M-row table stopped under a 64 MiB ceiling:
+	// 238.7 MiB retained suggests 512 MiB, twice it rounded up to a power
+	// of two.
+	t.Run("a slot over the ceiling on retained WAL suggests a ceiling and names the transaction to look for", func(t *testing.T) {
 		lag := &decode.SlotLagExceededError{Slot: "pgsprite_x", Cause: decode.SlotLagWALRetained,
-			Retained: 2 << 30, Unconfirmed: 1 << 20, Ceiling: 1 << 30}
-		v, err := copySwapRunVerdict(st, holdSlot, fmt.Errorf("catch up: %w", lag))
+			Retained: 250_295_091, Unconfirmed: 1 << 20, Ceiling: 64 << 20}
+		v, err := copySwapRunVerdict(st, holdSlot, fmt.Errorf("run billing.orders: catch-up on billing.orders: %w", lag))
 		assert.ErrorIs(t, err, decode.ErrSlotLagCeiling)
 		assert.Equal(t, verdict.OutcomeFailed, v.Outcome)
 		assert.Equal(t, string(executor.CodeSlotLagExceeded), v.Code)
 		assert.Equal(t, verdict.CauseSlotLagWALRetained, v.Cause)
-		assert.Contains(t, v.Detail, "resumes from the row")
-		assert.Contains(t, v.Detail, "above the WAL the slot retained (--slot-lag-ceiling SIZE)")
+		assert.Equal(t, "stopped: slot pgsprite_x holds 238.7 MiB of WAL, over the 64 MiB slot-lag ceiling; the checkpoint row and the slot stay.\n"+
+			"Rerun the same statement with --slot-lag-ceiling 512MiB to resume, or run pg-sprite discard billing.orders to drop the run and free the WAL.\n"+
+			"The stream kept up (1 MiB behind); the server held the WAL back: "+
+			"an open or prepared write transaction on the source (see pg_stat_activity, pg_prepared_xacts), "+
+			"or more writes per release interval than the ceiling holds. "+
+			"Ending such a transaction also lets the run resume under the same ceiling.\n"+
+			"The resume checks the new ceiling against --free-disk, less the WAL the slot holds; pass the space free now, and leave room for about 3 times the new ceiling, which the slot can reach before the run stops.",
+			v.Detail)
+		assert.Equal(t, &verdict.SlotLag{Slot: "pgsprite_x", RetainedBytes: 250_295_091, UnconfirmedBytes: 1 << 20,
+			CeilingBytes: 64 << 20, SuggestedCeilingBytes: 512 << 20, Resumable: true}, v.SlotLag)
 	})
 
-	// A slot past the hard limit is the same family: a resume under the
-	// same ceiling stops there again, so the remedy names the setting too.
-	t.Run("a slot past the hard limit names the ceiling to raise", func(t *testing.T) {
+	t.Run("a slot past the hard limit names the limit and the transaction to look for", func(t *testing.T) {
 		lag := &decode.SlotLagExceededError{Slot: "pgsprite_x", Cause: decode.SlotLagWALRetainedHardLimit,
 			Retained: 4 << 30, Unconfirmed: 1 << 20, Ceiling: 1 << 30}
 		v, err := copySwapRunVerdict(st, holdSlot, fmt.Errorf("catch up: %w", lag))
 		assert.ErrorIs(t, err, decode.ErrSlotLagCeiling)
 		assert.Equal(t, string(executor.CodeSlotLagExceeded), v.Code)
 		assert.Equal(t, verdict.CauseSlotLagWALRetainedHardLimit, v.Cause)
-		assert.Contains(t, v.Detail, "resumes from the row")
-		assert.Contains(t, v.Detail, "above the WAL the slot retained (--slot-lag-ceiling SIZE)")
+		assert.Equal(t, "stopped: slot pgsprite_x holds 4 GiB of WAL, past 3 times the 1 GiB slot-lag ceiling; the checkpoint row and the slot stay.\n"+
+			"Rerun the same statement with --slot-lag-ceiling 8GiB to resume, or run pg-sprite discard billing.orders to drop the run and free the WAL.\n"+
+			"The stream kept up (1 MiB behind); the slot passed the hard limit before the server released WAL: "+
+			"an open or prepared write transaction on the source (see pg_stat_activity, pg_prepared_xacts), "+
+			"or writes faster than the server releases WAL. "+
+			"Ending such a transaction also lets the run resume under the same ceiling.\n"+
+			"The resume checks the new ceiling against --free-disk, less the WAL the slot holds; pass the space free now, and leave room for about 3 times the new ceiling, which the slot can reach before the run stops.",
+			v.Detail)
+		assert.Equal(t, int64(8<<30), v.SlotLag.SuggestedCeilingBytes)
 	})
 
-	t.Run("a stream behind the ceiling names the ceiling to raise and the restart", func(t *testing.T) {
+	// A stream that fell behind leaves its slot holding more unconfirmed
+	// WAL than the ceiling, which refuses a resume under the same ceiling
+	// before it starts, so the suggestion is one that resume admits, and the
+	// cause line names the refusal, the hand drop of the slot, and a run of
+	// deadlocked flushes in progress at the stop.
+	t.Run("a stream behind the ceiling suggests a ceiling a resume admits and names the hand drop", func(t *testing.T) {
 		lag := &decode.SlotLagExceededError{Slot: "pgsprite_x", Cause: decode.SlotLagStreamBehind,
-			Retained: 2 << 30, Unconfirmed: 2 << 30, Ceiling: 1 << 30}
+			Retained: 300 << 20, Unconfirmed: 290 << 20, Ceiling: 64 << 20,
+			Deadlocks: decode.CatchupDeadlocks{Consecutive: 2}}
 		v, err := copySwapRunVerdict(st, holdSlot, fmt.Errorf("catch up: %w", lag))
 		assert.ErrorIs(t, err, decode.ErrSlotLagCeiling)
 		assert.Equal(t, string(executor.CodeSlotLagExceeded), v.Code)
 		assert.Equal(t, verdict.CauseSlotLagStreamBehind, v.Cause)
+		assert.Equal(t, "stopped: slot pgsprite_x has 290 MiB of WAL its stream has not confirmed, over the 64 MiB slot-lag ceiling; the checkpoint row and the slot stay.\n"+
+			"Rerun the same statement with --slot-lag-ceiling 1GiB to resume, or run pg-sprite discard billing.orders to drop the run and free the WAL.\n"+
+			"The source's writes outran the stream; the slot keeps that WAL and grows while the run is stopped, "+
+			"and a resume is refused while the slot holds more unconfirmed WAL than its ceiling, so resume soon. "+
+			"Dropping the slot by hand (pg_drop_replication_slot('pgsprite_x')) keeps the copy for a fresh slot. "+
+			"The catch-up's flushes into the shadow were also deadlocking with the copy (2 in a row); that must ease too.\n"+
+			"The resume checks the new ceiling against --free-disk, less the WAL the slot holds; pass the space free now, and leave room for about 3 times the new ceiling, which the slot can reach before the run stops.",
+			v.Detail)
+		assert.Greater(t, v.SlotLag.SuggestedCeilingBytes, lag.Unconfirmed, "the suggested ceiling admits the resume")
 		js, err := v.JSON()
 		require.NoError(t, err)
 		assert.Contains(t, js, `"code": "slot-lag-exceeded"`)
 		assert.Contains(t, js, `"cause": "stream-behind"`)
-		assert.Contains(t, v.Detail, "resumes from the row")
-		assert.Contains(t, v.Detail, "raise the slot-lag ceiling (--slot-lag-ceiling SIZE) with margin above the slot's unconfirmed WAL as pg_replication_slots reads it then")
-		assert.Contains(t, v.Detail, "the resume counts that ceiling against --free-disk beside the shadow")
-		assert.Contains(t, v.Detail, "drop the slot by hand (pg_drop_replication_slot), which keeps the shadow and the checkpoint row")
-		assert.Contains(t, v.Detail, "(--restart SCHEMA.TABLE), which drops the shadow, drops the replication slot")
-		assert.Contains(t, v.Detail, "checked against --free-disk as a fresh run")
+		assert.Contains(t, js, `"suggested_ceiling_bytes": 1073741824`)
+	})
+
+	// The Runner joins a failure to release the table lock with the error
+	// that stopped the run. The detail built from the slot's figures still
+	// names that failure on a line of its own, and says nothing more for a
+	// clean stop.
+	t.Run("a slot lag stop joined with a lock release failure names the failure", func(t *testing.T) {
+		lag := &decode.SlotLagExceededError{Slot: "pgsprite_x", Cause: decode.SlotLagWALRetained,
+			Retained: 2 << 30, Unconfirmed: 1 << 20, Ceiling: 1 << 30}
+		runErr := errors.Join(
+			fmt.Errorf("run billing.orders: catch-up: %w", lag),
+			errors.New("release table lock: connection closed"))
+		v, err := copySwapRunVerdict(st, holdSlot, runErr)
+		assert.ErrorIs(t, err, decode.ErrSlotLagCeiling)
+		assert.Equal(t, string(executor.CodeSlotLagExceeded), v.Code)
+		require.NotNil(t, v.SlotLag)
+		lines := strings.Split(v.Detail, "\n")
+		assert.Equal(t, "The run also failed: release table lock: connection closed.", lines[len(lines)-1])
+
+		clean, _ := copySwapRunVerdict(st, holdSlot, fmt.Errorf("run billing.orders: catch-up: %w", lag))
+		assert.NotContains(t, clean.Detail, "also failed")
+	})
+
+	// A slot lag stop carried beside a code that outranks it keeps that
+	// code's detail and carries no slot figures: the figures describe a
+	// resume the outranking stop does not offer.
+	t.Run("a slot lag stop beside a cancellation carries no slot figures", func(t *testing.T) {
+		lag := &decode.SlotLagExceededError{Slot: "pgsprite_x", Cause: decode.SlotLagWALRetained,
+			Retained: 2 << 30, Unconfirmed: 1 << 20, Ceiling: 1 << 30}
+		v, _ := copySwapRunVerdict(st, holdSlot, errors.Join(lag, context.Canceled))
+		assert.Equal(t, string(executor.CodeCancelledByCaller), v.Code)
+		assert.Nil(t, v.SlotLag)
+		assert.Contains(t, v.Detail, "the copy-and-swap run stopped: ")
 	})
 
 	// A resume refused for the slot's backlog is a refused verdict, not a
@@ -411,6 +500,21 @@ func TestCopySwapRunVerdict(t *testing.T) {
 		assert.Equal(t, "slot pgsprite_x holds 209715200 bytes of WAL its stream has not confirmed, over the 134217728-byte slot-lag ceiling, "+
 			"so the resume was refused before its stream opened: no shadow row was cleared or copied and the slot confirmed nothing; "+
 			"the checkpoint row remains and its replication slot stays and pins WAL on the server: "+slotBacklogRemedy, v.Detail)
+	})
+
+	// A later run refused while an earlier run's retained source stands
+	// is told the same DROP TABLE the earlier run's verdict gave, not the
+	// library's DropOldTable, which a CLI operator cannot call.
+	t.Run("a run refused for a standing retained source names its DROP TABLE", func(t *testing.T) {
+		refused := &schemachange.RefusalError{Cause: schemachange.CauseResumeTerminal, Detail: "the library's account, with a DropOldTable remedy"}
+		retained := &schemachange.RetainedSourceError{Schema: "public", Table: schemachange.OldName("public", "orders")}
+		v, err := copySwapRunVerdict(st, holdSlot, fmt.Errorf("run: %w: %w", refused, retained))
+		require.NoError(t, err)
+		assert.Equal(t, verdict.OutcomeRefused, v.Outcome)
+		assert.Equal(t, verdict.Cause(schemachange.CauseResumeTerminal), v.Cause)
+		assert.Equal(t, `an earlier copy-and-swap run of this table kept its retained source as "public"."_pgsprite_c74da4a21f58f903_old" `+
+			`and its rollback window is still open; DROP TABLE "public"."_pgsprite_c74da4a21f58f903_old" removes it with its indexes `+
+			`once it is no longer needed, and a later copy-and-swap of this table is refused until then; nothing was executed`, v.Detail)
 	})
 
 	// The CLI's account of a backlog refusal needs the slot's figures, so
@@ -691,12 +795,18 @@ func TestCopySwapDetail(t *testing.T) {
 	}, false)
 	assert.Equal(t, "verified 2500 rows in 3 chunks; the retained source is dropped", dropped)
 
+	// A kept retained source is named as the swap's proof names it, quoted
+	// and schema-qualified, beside the statement that ends the rollback
+	// window, so the operator need not search the catalog for it.
 	kept := copySwapDetail(schemachange.Result{
 		Verification: checksum.Report{Rows: 10, Chunks: 1, Settled: 1},
+		Swapped:      schemachange.SwapProof{Schema: "public", Table: "orders", OldTable: schemachange.OldName("public", "orders")},
 		Reconciled:   true,
 	}, false)
 	assert.Equal(t, "verified 10 rows in 1 chunks (1 settled against the stream); "+
-		"the retained source is kept under its _old name; "+
+		`the retained source is kept as "public"."_pgsprite_c74da4a21f58f903_old"; `+
+		`DROP TABLE "public"."_pgsprite_c74da4a21f58f903_old" removes it with its indexes once it is no longer needed, `+
+		"and a later copy-and-swap of this table is refused until then; "+
 		"the run reconciled a lost replication slot before catching up", kept)
 
 	// A swap that compared the keys its live pass left names how many and
@@ -752,4 +862,81 @@ func TestCopySwapVerdictCarriesTheVerificationFigures(t *testing.T) {
 		string(decoded.Verification))
 	assert.Equal(t, "verified 52693 rows in 26 chunks (1 settled against the stream); "+
 		"the retained source is dropped", v.Detail)
+	assert.NotContains(t, js, "retained_table", "a dropped retained source leaves no name to report")
+}
+
+// A run that kept the retained source hands its name to automation as the
+// verdict's retained_table, quoted and schema-qualified as DROP TABLE takes
+// it, so an orchestrator can end the rollback window without parsing detail.
+func TestCopySwapVerdictNamesTheKeptRetainedTable(t *testing.T) {
+	st := parseCopySwapStatement(t)
+	kept := schemachange.Result{
+		Checkpoint:   checkpoint.Checkpoint{Phase: checkpoint.PhaseDone},
+		Verification: checksum.Report{Rows: 4, Chunks: 1},
+		Swapped:      schemachange.SwapProof{Schema: "public", Table: "orders", OldTable: schemachange.OldName("public", "orders")},
+	}
+	v, err := copySwapOutcome(st, holdSlot, kept, nil)
+	require.NoError(t, err)
+
+	js, err := v.JSON()
+	require.NoError(t, err)
+	var decoded struct {
+		RetainedTable string `json:"retained_table"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(js), &decoded))
+	assert.Equal(t, `"public"."_pgsprite_c74da4a21f58f903_old"`, decoded.RetainedTable)
+}
+
+// A Result that keeps the retained source but carries no swap proof has no
+// name to report, so the verdict names nothing rather than a DROP TABLE of
+// two empty identifiers that cannot run.
+func TestRetainedTableIsEmptyWhenTheResultCarriesNoSwapProof(t *testing.T) {
+	st := parseCopySwapStatement(t)
+	done := schemachange.Result{Checkpoint: checkpoint.Checkpoint{Phase: checkpoint.PhaseDone}}
+	v, err := copySwapOutcome(st, holdSlot, done, nil)
+	require.NoError(t, err)
+	assert.Empty(t, v.RetainedTable)
+	assert.Equal(t, "verified 0 rows in 0 chunks; the retained source is kept under its _old name", v.Detail)
+}
+
+// The ANALYZE a run made of its shadow rides the verdict as the same
+// statistics_refresh object the native retype path reports. A statement
+// that retyped no column still had its new table analyzed, and its JSON
+// names an empty list of columns rather than null; a refresh that did not
+// run names the ANALYZE of the table under the source's name, to be run as
+// its owner; and a run that only finished an earlier run's swap, whose
+// table has been analyzed, reports none.
+func TestCopySwapVerdictCarriesTheShadowStatistics(t *testing.T) {
+	done := checkpoint.Checkpoint{Phase: checkpoint.PhaseDone}
+	shadow := schemachange.Proof{Schema: "billing", SourceTable: "Order Lines"}
+	dropColumn, err := statement.ParseOne(`ALTER TABLE billing."Order Lines" DROP COLUMN note`)
+	require.NoError(t, err)
+
+	v, err := copySwapOutcome(dropColumn, holdSlot, schemachange.Result{
+		Checkpoint: done, Shadow: shadow, Statistics: &schemachange.ShadowStatistics{Analyzed: true},
+	}, nil)
+	require.NoError(t, err)
+	js, err := v.JSON()
+	require.NoError(t, err)
+	var decoded struct {
+		StatisticsRefresh json.RawMessage `json:"statistics_refresh"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(js), &decoded))
+	assert.JSONEq(t, `{"columns": [], "refreshed": true}`, string(decoded.StatisticsRefresh))
+	assert.Contains(t, v.Detail, "; the new table was analyzed before the swap")
+
+	v, err = copySwapOutcome(parseCopySwapStatement(t), holdSlot, schemachange.Result{
+		Checkpoint: done, Shadow: shadow,
+		Statistics: &schemachange.ShadowStatistics{Err: errors.New("canceling statement due to lock timeout")},
+	}, nil)
+	require.NoError(t, err)
+	assert.Equal(t, &verdict.StatisticsRefresh{Columns: []string{"id"}, Pending: `ANALYZE "billing"."Order Lines"`},
+		v.StatisticsRefresh)
+	assert.Contains(t, v.Detail, `; the new table was not analyzed before the swap and has no planner statistics: run ANALYZE "billing"."Order Lines" as the table's owner`)
+
+	v, err = copySwapOutcome(parseCopySwapStatement(t), holdSlot, schemachange.Result{
+		Checkpoint: done, Shadow: shadow, FinishedEarlierSwap: true,
+	}, nil)
+	require.NoError(t, err)
+	assert.Nil(t, v.StatisticsRefresh)
 }

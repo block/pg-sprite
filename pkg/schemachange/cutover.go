@@ -78,15 +78,21 @@ type CutoverOptions struct {
 	// LockBackoff is the wait after the first failed attempt; each later
 	// wait is one step longer. Zero means the default.
 	LockBackoff time.Duration
-	// Sleep waits between attempts, and between polls of the catalog while
-	// a lost attempt's backend is followed to its exit; nil waits on the
-	// wall clock. Tests inject one to drive the retry loop without real
-	// time passing.
+	// Sleep waits between attempts, between polls of the catalog while a
+	// lost attempt's backend is followed to its exit, and between reads of
+	// pg_locks while the wait outside the lock queue watches a reader or
+	// writer of either table; nil waits on the wall clock. Tests inject one
+	// to drive the retry loop without real time passing. A Sleep that
+	// returns at once makes that wait read pg_locks back to back until
+	// Clock passes its limit, so an injected Sleep needs a Clock that
+	// advances with it.
 	Sleep func(ctx context.Context, d time.Duration) error
-	// Clock times the compare of the keys a live pass left for the swap,
-	// which SwappedTable.CarriedCompare reports; nil reads the wall clock.
-	// Now is called inside the swap's ACCESS EXCLUSIVE lock, so it must
-	// return at once: every moment it takes is a moment the table is held.
+	// Clock times the wait outside the lock queue against its limit, and
+	// the compare of the keys a live pass left for the swap, which
+	// SwappedTable.CarriedCompare reports; nil reads the wall clock. Now is
+	// also called inside the swap's ACCESS EXCLUSIVE lock, so it must
+	// return at once: every moment it takes there is a moment the table is
+	// held.
 	Clock progress.Clock
 
 	// requireWriteFence makes the swap of a quiesced proof refuse unless the
@@ -94,6 +100,10 @@ type CutoverOptions struct {
 	// installs the fence, sets it; a caller of Cutover that quiesces the
 	// table by its own means has no fence to find.
 	requireWriteFence bool
+	// holderReport receives the holder a wait outside the lock queue is
+	// waiting on, and nil when the wait ends; nil reports nothing. Only the
+	// Runner, which has a tracker to report to, sets it.
+	holderReport func(*progress.LockHolderWait)
 }
 
 // withWriteFence is the options with the swap held to the write fence.
@@ -159,10 +169,14 @@ func sleepContext(ctx context.Context, d time.Duration) error {
 
 // Cutover swaps the verified shadow in for the source, in one transaction
 // under ACCESS EXCLUSIVE on both tables, and returns the SwappedTable proof
-// of what the live catalog now holds. The transaction takes the lock under
-// lock_timeout and, when the wait times out or the server breaks a
-// deadlock, rolls back and tries again after a bounded backoff — the
-// engine never queues behind readers (LK-2). Under the lock it runs the
+// of what the live catalog now holds. Each attempt first waits outside the
+// lock queue, for at most the lock timeout, while a reader or writer holds
+// either table, and requests no lock while one does; once none is seen,
+// the transaction takes the lock under lock_timeout. An attempt whose
+// holder outlasted the wait, whose lock wait timed out, or whose deadlock
+// the server broke, rolls back and tries again after a bounded backoff —
+// the engine never queues behind readers (LK-2), and the error after the
+// last attempt names the holder that outlasted it. Under the lock it runs the
 // caller's drain, re-runs the ST-5 checklist so the pairing it renames by
 // is as fresh as the lock, compares on both sides every key a live
 // verification pass left for the swap and refuses the swap if any differs
@@ -221,9 +235,11 @@ func checkDrain(verified checksum.VerifiedShadow, drain DrainFunc) error {
 	return nil
 }
 
-// cutoverWithRetry is the LK-2 loop around one swap attempt. A lock
-// timeout or a deadlock is the server telling this side it rolled back,
-// so the loop waits out the backoff and tries again. A lost connection or
+// cutoverWithRetry is the LK-2 loop around one swap attempt. A holder that
+// outlasted the attempt's wait outside the lock queue means no lock was
+// requested and nothing ran, and a lock timeout or a deadlock is the server
+// telling this side it rolled back, so on each the loop waits out the
+// backoff and tries again. A lost connection or
 // an ended context is the failure that says nothing about the outcome, so
 // the attempt is followed to its end and the catalog asked (LK-4) before
 // anything is returned. Every other failure is a refusal or a statement
@@ -233,7 +249,7 @@ func cutoverWithRetry(ctx context.Context, pool *pgxpool.Pool, lock *dbconn.Tabl
 	attempts := opts.lockAttempts()
 	var last error
 	for attempt := 1; attempt <= attempts; attempt++ {
-		swapped, backend, err := swapOnce(ctx, pool, lock, ready, drain, opts)
+		swapped, backend, err := awaitAndSwap(ctx, pool, lock, ready, drain, opts)
 		if err == nil {
 			swapped.attempts = attempt
 			return swapped, nil
@@ -256,11 +272,28 @@ func cutoverWithRetry(ctx context.Context, pool *pgxpool.Pool, lock *dbconn.Tabl
 	return SwappedTable{}, rolledBack(fmt.Errorf("%w after %d attempts on %s.%s: %w", ErrLockRetriesExhausted, attempts, ready.built.Schema(), ready.built.SourceTable(), last))
 }
 
+// awaitAndSwap is one attempt: the wait outside the lock queue, bounded by
+// the lock timeout the attempt would otherwise spend in the queue, then,
+// when no reader or writer was left holding either table, the swap
+// transaction. A holder that outlasts the wait ends the attempt with no
+// transaction begun.
+func awaitAndSwap(ctx context.Context, pool *pgxpool.Pool, lock *dbconn.TableLockSession, ready CutoverReady, drain DrainFunc, opts CutoverOptions) (SwappedTable, swapBackend, error) {
+	if err := awaitSwapLocks(ctx, pool, ready.built, opts.lockTimeout(), opts); err != nil {
+		return SwappedTable{}, swapBackend{}, err
+	}
+	return swapOnce(ctx, pool, lock, ready, drain, opts)
+}
+
 // lockRetryable reports whether a failed attempt ended the way a bounded
-// lock acquisition is designed to end: the lock wait timed out, or the
-// server broke a deadlock by cancelling this side. Both are answers from
-// the server, so the transaction is known to have rolled back.
+// lock acquisition is designed to end: a reader or writer outlasted the
+// wait outside the lock queue, so no lock was requested; the lock wait
+// timed out; or the server broke a deadlock by cancelling this side. The
+// last two are answers from the server, so the transaction is known to
+// have rolled back; the first began none.
 func lockRetryable(err error) bool {
+	if lingeringHolder(err) {
+		return true
+	}
 	var pgErr *pgconn.PgError
 	if !errors.As(err, &pgErr) {
 		return false
