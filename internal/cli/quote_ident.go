@@ -3,6 +3,7 @@ package cli
 import (
 	"github.com/jackc/pgx/v5"
 	pganalyze "github.com/pganalyze/pg_query_go/v6"
+	pgquery "github.com/wasilibs/go-pgquery"
 )
 
 // quoteIdent renders name the way PostgreSQL's quote_ident does, so a name
@@ -37,7 +38,7 @@ func plainIdent(name string) bool {
 // any keyword but an unreserved one. A name that does not scan as a single
 // token counts as restricted, so the caller quotes it.
 func restrictedKeyword(name string) bool {
-	scanned, err := pganalyze.Scan(name)
+	scanned, err := pgquery.Scan(name)
 	if err != nil || len(scanned.GetTokens()) != 1 {
 		return true
 	}
