@@ -422,6 +422,11 @@ func runStatement(ctx context.Context, pool *pgxpool.Pool, st statement.Statemen
 	if resumes && !opts.CopySwap.Enabled {
 		return copySwapNotEnabledVerdict(st), nil
 	}
+	if resumes {
+		if v, refused, err := refuseOtherModeRun(st, stopped, opts); refused || err != nil {
+			return v, err
+		}
+	}
 	if opts.CopySwap.Restart != "" {
 		auditRestart(opts.audit(), st)
 	}

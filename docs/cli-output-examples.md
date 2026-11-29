@@ -174,7 +174,7 @@ in `detail`. The set is closed and pinned by test (`verdict.Reasons()`).
 | `destructive-change` | The change discards live data or structure — a dropped column, constraint, index, or `NOT NULL`. `migrate --alter` runs it only when `--allow-destructive` names the table, and a refused statement that drops a column and adds it back carries the `alter-column-type-in-place` guidance; a desired-state plan that drops anything is refused whole until the run pins the reviewed plan with `--expect-fingerprint` and names its table with `--allow-destructive` ([Apply a reviewed drop](cli.md#apply-a-reviewed-drop), [execution model](execution-model.md)). |
 | `plan-fingerprint-mismatch` | The plan recomputed at execution time does not carry the pinned fingerprint: the plan a reviewer approved is not the plan that would execute, so nothing runs ([execution model](execution-model.md)). Cause `pinned-refused-preview`: the pin is a dry run's refused preview of the plan, which no run executes; pin the plan's own fingerprint, which the detail names. |
 | `declarative-foreign-key` | The desired-state plan drops a foreign key it does not run. Cause `changed-foreign-key`: the file changes the key under the same name on a partitioned table, where the new key cannot be added in the same statement; declare it under a new name. Cause `column-first-foreign-key`: the plan also retypes a column, or drops one beside an added column that may rewrite the table, so it drops the key before the new one is added; apply the column change on its own first, then the foreign key change. Cause `undeclarable-foreign-key`: a desired file cannot declare the key (one into another schema, or onto its own table through a standalone unique index); the plan still shows the statement, and `migrate --alter` runs it. |
-| `copy-and-swap-refused` | The change routes to copy-and-swap and the route's own gates declined it: the run did not open the route (the route is in preview; cause `copy-and-swap-not-enabled`, class `capability-boundary`, raised before the route's preflight runs or anything is written — pass `--copy-and-swap`), a copy-and-swap run stopped on the table keeps any other statement from running (cause `copy-and-swap-run-stopped`, class `environmental` — run the stopped statement again to finish it), the preflight found a table shape or an environment it cannot run against, or a shadow operation refused mid-run to keep an invariant. The verdict's `cause` carries the route's own refusal token (`copy-and-swap-…` from the gate and the preflight, `shadow-…` from the shadow operations) and `class` its routing class; [refusal-classes.md](refusal-classes.md#copy-and-swap-refused-keyed-on-copyswaprefusalcause) lists every cause. A table refused for its shape also carries `causes`: every shape cause it has, the verdict's `cause` first, each an object with `cause`, `class`, `detail` (naming the triggers, foreign keys, views, publications, or other objects behind it), and `next_step`, so one run reports them all ([example](copy-and-swap.md#what-each-run-needs)). A table refused with `copy-and-swap-pk-unsupported` because it has no primary key also carries `"guidance": "add-integer-primary-key"`, and its `detail` links the [steps to add one online](primary-keys.md#add-a-primary-key-online). |
+| `copy-and-swap-refused` | The change routes to copy-and-swap and the route's own gates declined it: the run did not open the route (the route is in preview; cause `copy-and-swap-not-enabled`, class `capability-boundary`, raised before the route's preflight runs or anything is written — pass `--copy-and-swap`), a copy-and-swap run stopped on the table keeps any other statement from running (cause `copy-and-swap-run-stopped`, class `environmental` — run the stopped statement again to finish it, with `--block-writes` when it blocked writes, whose verdict then carries `writes_blocked: true`, or abandon it with `pg-sprite discard`), the preflight found a table shape or an environment it cannot run against, or a shadow operation refused mid-run to keep an invariant. The verdict's `cause` carries the route's own refusal token (`copy-and-swap-…` from the gate and the preflight, `shadow-…` from the shadow operations) and `class` its routing class; [refusal-classes.md](refusal-classes.md#copy-and-swap-refused-keyed-on-copyswaprefusalcause) lists every cause. A table refused for its shape also carries `causes`: every shape cause it has, the verdict's `cause` first, each an object with `cause`, `class`, `detail` (naming the triggers, foreign keys, views, publications, or other objects behind it), and `next_step`, so one run reports them all ([example](copy-and-swap.md#what-each-run-needs)). A table refused with `copy-and-swap-pk-unsupported` because it has no primary key also carries `"guidance": "add-integer-primary-key"`, and its `detail` links the [steps to add one online](primary-keys.md#add-a-primary-key-online). |
 | `create-collision` | The greenfield create plan's table name or a claimed index, constraint-index, or sequence name is occupied. Nothing runs; re-derive the plan against the live catalog to see what holds the name, then drop or rename the occupant, name a constraint's index explicitly, or for a sequence use an explicitly named sequence or a non-serial column — re-planning alone reproduces the refusal. Catalog absence checks handle existing occupants. Duplicate-name SQLSTATEs backstop races for explicit names; for server-chosen names, the probe narrows the race to the time-of-check window, and after the `CREATE TABLE` commits the executor reads the constraint-index and sequence names the table actually owns and compares them against the claimed first-choice names — a name taken inside the window makes the server pick a suffixed replacement, which surfaces as a typed `create-name-mismatch` failure at step 1 with the born table left in place for an operator to rename the relation or drop, then re-diff. |
 
 Two codes that look like refusals are not: `create-name-mismatch` and
@@ -429,6 +429,33 @@ measure that crossed the ceiling: `stream-behind`, `wal-retained`, or
 says how to resume, and a consumer branches on `code` and `cause`, not on the
 detail's wording ([replication slots](replication-slots.md#the-slot-lag-ceiling)).
 
+### Refused: a stopped run of the other mode (`copy-and-swap-refused`) — exit 2
+
+A run resumes only in the mode it started in. Here a `--block-writes` run of
+the retype was killed mid-copy, and the same statement is run again without
+`--block-writes`. A live run cannot continue it, because the fenced run captured
+no writes for a stream to replay, so it is refused with cause
+`resume-mode-mismatch`, class `environmental`, before anything changes. The
+stopped run's fence still stands, so `writes_blocked` is `true`, and the detail
+names the flag to add and the command that abandons the run instead. The
+reverse, a stopped live run met by a `--block-writes` run, is refused the same
+way, with the detail telling you to run without `--block-writes` and no
+`writes_blocked`:
+
+```console
+$ pg-sprite migrate --alter 'ALTER TABLE public.orders ALTER COLUMN qty TYPE bigint' --copy-and-swap --free-disk 2GiB --json
+{
+  "outcome": "refused",
+  "reason": "copy-and-swap-refused",
+  "class": "environmental",
+  "cause": "resume-mode-mismatch",
+  "statement": "ALTER TABLE public.orders ALTER COLUMN qty TYPE bigint",
+  "table": "public.orders",
+  "detail": "a copy-and-swap run of this statement on public.orders stopped with the table's writes blocked, and this run would stream writes through a replication slot instead, so it cannot continue that run; finish the stopped run by running this statement with migrate --alter, --copy-and-swap, and --block-writes public.orders (migrate.Run with CopySwapOptions.BlockWrites; desired-state execution takes no block-writes acknowledgement), or abandon it with pg-sprite discard public.orders (schemachange.Runner.Discard); until then the source stays fenced and every write to it fails with SQLSTATE 55006; nothing was executed",
+  "writes_blocked": true
+}
+```
+
 ### Refused: no online rewrite exists (`rewrite-required`) — exit 2
 
 The column and its constraint arrive in one statement, so no online
@@ -520,7 +547,8 @@ cause `copy-and-swap-disk-headroom` when the shadow and its indexes would not
 fit the declared space, or, for a live run, would not fit beside the slot lag
 ceiling), and either logical decoding on the server or
 `--block-writes SCHEMA.TABLE`, which names the table whose writes it blocks
-until the swap. The verdict's outcome is distinct
+until the swap (and, if the run stops or is killed first, until it is finished
+or discarded). The verdict's outcome is distinct
 from `executed-natively`, `detail` says what the verification pass
 covered and what became of the retained source, and `swap_lsn` is the
 server's WAL position read inside the swap transaction, under its lock,
