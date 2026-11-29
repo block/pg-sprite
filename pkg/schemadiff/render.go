@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 	"unicode/utf8"
 
@@ -148,8 +149,8 @@ type RenderOptions struct {
 	// ForeignKeys writes the table's own foreign keys, each as its
 	// constraint in the CREATE TABLE, and renders a table other tables
 	// reference instead of refusing it. Still refused: a foreign key whose
-	// referenced table is in another schema, because a desired file names
-	// tables only in its own schema (statement.ErrQualifiedName); one from
+	// referenced table is in another schema that ForeignKeySchemas does not
+	// name (statement.ErrQualifiedName); one from
 	// the table to itself whose referenced columns are unique only through
 	// a standalone index, which the CREATE TABLE would declare before the
 	// index exists (ErrUnrenderableForeignKey); and one on a table rendered
@@ -160,6 +161,16 @@ type RenderOptions struct {
 	// written in the file of the table that holds it. A baseline that
 	// leaves a referencing table out drops that table's foreign key.
 	ForeignKeys bool
+	// ForeignKeySchemas names the schemas, other than the table's own, a
+	// rendered foreign key may reference a table in; such a key is written
+	// with its reference schema-qualified, as a desired file declares it.
+	// It is the list a plan of the rendered file is given (see
+	// DesiredOptions), so a file rendered with it plans. A key into a
+	// schema the live definition prints unqualified, because the table is
+	// read with that schema on its path, is refused all the same: the
+	// rendered file would name the table as if it were in the table's own
+	// schema.
+	ForeignKeySchemas []string
 	// RowSecurity writes the table's row security settings and policies
 	// after it, as RenderWithRowSecurity does.
 	RowSecurity bool
@@ -202,7 +213,7 @@ func renderTable(m Model, opts RenderOptions) (string, error) {
 	if len(m.ReferencedBy) != 0 && !opts.ForeignKeys {
 		return "", fmt.Errorf("render table %q: referenced by foreign keys (%s): %w", m.Table, strings.Join(m.ReferencedBy, ", "), ErrUnrenderableForeignKey)
 	}
-	if err := unrenderableForeignKey(m); err != nil {
+	if err := unrenderableForeignKey(m, opts.ForeignKeySchemas); err != nil {
 		return "", fmt.Errorf("render table %q: %w", m.Table, err)
 	}
 	if m.Unlogged {
@@ -409,21 +420,39 @@ func serialDefault(sequence string) string {
 }
 
 // unrenderableForeignKey refuses a foreign key of the table that a desired
-// file cannot declare faithfully: one into another schema, which a file
-// cannot name, and one from the table to itself whose referenced columns are
-// unique only through a standalone index, which the file's CREATE TABLE
-// would declare before the index exists.
-func unrenderableForeignKey(m Model) error {
+// file cannot declare faithfully: one into another schema that foreign does
+// not name, or whose definition does not name that schema, and one from the
+// table to itself whose referenced columns are unique only through a
+// standalone index, which the file's CREATE TABLE would declare before the
+// index exists.
+func unrenderableForeignKey(m Model, foreign []string) error {
 	for _, con := range m.Constraints {
 		switch {
 		case !con.ForeignKey:
-		case con.ReferencesOtherSchema:
+		case con.ReferencesOtherSchema && !ForeignReferenceDeclarable(con, foreign):
 			return fmt.Errorf("foreign key %q references a table in another schema: %w", con.Name, statement.ErrQualifiedName)
 		case con.SelfReferencesStandaloneIndex:
 			return fmt.Errorf("foreign key %q references the table's own columns through a standalone unique index; declare the index as an immediate UNIQUE constraint first: %w", con.Name, ErrUnrenderableForeignKey)
 		}
 	}
 	return nil
+}
+
+// ForeignReferenceDeclarable reports whether con, a foreign key into another
+// schema, is one a desired file declares when its plan may reach the
+// schemas foreign names: its referenced schema is listed, and its
+// definition, read by the parser, names that schema rather than leaving the
+// table unqualified. Such a key renders with its reference qualified, and a
+// file that leaves it out plans its drop like any other key's.
+func ForeignReferenceDeclarable(con Constraint, foreign []string) bool {
+	if con.References == nil || con.References.Schema == "" || !slices.Contains(foreign, con.References.Schema) {
+		return false
+	}
+	refs, err := statement.ForeignKeyReferencedTables("ALTER TABLE t ADD CONSTRAINT c " + con.Def)
+	if err != nil || len(refs) != 1 {
+		return false
+	}
+	return refs[0] == statement.TableName{Schema: con.References.Schema, Name: con.References.Table}
 }
 
 // ownForeignKeys returns the names of the foreign keys the table itself

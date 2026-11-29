@@ -3,6 +3,7 @@ package statement
 import (
 	"fmt"
 	"slices"
+	"strings"
 
 	pganalyze "github.com/pganalyze/pg_query_go/v6"
 	pgquery "github.com/wasilibs/go-pgquery"
@@ -28,19 +29,30 @@ func foreignKeyConstraints(create *pganalyze.CreateStmt) []*pganalyze.Constraint
 }
 
 // referencedTables returns the distinct tables the CREATE TABLE's foreign
-// keys reference, sorted, without the table itself: a self-reference binds
-// to the table the desired file creates. A schema-qualified reference is
-// refused with ErrQualifiedName for the same reason a qualified target is —
-// desired files are schema-relative, and the scratch schema builds a
-// referenced table under the target schema's name only.
-func referencedTables(create *pganalyze.CreateStmt) ([]string, error) {
+// keys reference, each list sorted: the unqualified ones, which live in the
+// target schema, without the table itself, since a self-reference binds to
+// the table the desired file creates; and the schema-qualified ones, which
+// name a table in another schema. Admitting a qualified reference here does
+// not admit it into a plan: the scratch build refuses one unless the caller
+// names its schema as one a foreign key may reach (see
+// schemadiff.DesiredOptions). A reference into a system schema is refused
+// here with ErrForeignKeyIntoSystemSchema, whatever the caller allows.
+func referencedTables(create *pganalyze.CreateStmt) ([]string, []TableName, error) {
 	table := create.GetRelation().GetRelname()
 	var names []string
+	var foreign []TableName
 	for _, con := range foreignKeyConstraints(create) {
 		ref := con.GetPktable()
-		if ref.GetSchemaname() != "" {
-			return nil, fmt.Errorf("%w: foreign key on %q references %s.%s",
-				ErrQualifiedName, table, ref.GetSchemaname(), ref.GetRelname())
+		if schema := ref.GetSchemaname(); schema != "" {
+			if SystemSchema(schema) {
+				return nil, nil, fmt.Errorf("%w: foreign key on %q references %s.%s",
+					ErrForeignKeyIntoSystemSchema, table, schema, ref.GetRelname())
+			}
+			name := TableName{Schema: schema, Name: ref.GetRelname()}
+			if !slices.Contains(foreign, name) {
+				foreign = append(foreign, name)
+			}
+			continue
 		}
 		if ref.GetRelname() == table || slices.Contains(names, ref.GetRelname()) {
 			continue
@@ -48,7 +60,27 @@ func referencedTables(create *pganalyze.CreateStmt) ([]string, error) {
 		names = append(names, ref.GetRelname())
 	}
 	slices.Sort(names)
-	return names, nil
+	slices.SortFunc(foreign, compareTableNames)
+	return names, foreign, nil
+}
+
+func compareTableNames(a, b TableName) int {
+	if c := strings.Compare(a.Schema, b.Schema); c != 0 {
+		return c
+	}
+	return strings.Compare(a.Name, b.Name)
+}
+
+// SystemSchema reports whether schema is one the server keeps for itself:
+// pg_catalog, information_schema, pg_toast, or a session's temporary schema
+// (pg_temp_N) or its TOAST schema (pg_toast_temp_N). No foreign key in a
+// desired file may reference a table in one.
+func SystemSchema(schema string) bool {
+	switch schema {
+	case "pg_catalog", "information_schema", "pg_toast", "pg_temp":
+		return true
+	}
+	return strings.HasPrefix(schema, "pg_temp_") || strings.HasPrefix(schema, "pg_toast_temp_")
 }
 
 // ForeignKeyClause is what an ADD CONSTRAINT ... FOREIGN KEY declares, as
@@ -135,6 +167,31 @@ func QualifyForeignKeyReferences(sql, schema string) (string, error) {
 		}
 		if con.GetPktable().GetSchemaname() == "" {
 			con.GetPktable().Schemaname = schema
+		}
+	}
+	return deparseOne(node)
+}
+
+// RetargetForeignKeyReferences returns the CREATE TABLE statement sql with
+// each foreign key that references a table in one of the schemas keyed in
+// schemas pointed at the same table name in the schema it maps to; every
+// other reference is left as written. The scratch build uses it to bind a
+// desired file's reference into another schema to the stand-in it creates
+// for that schema's table, so the build never locks the live table. Like
+// Qualify, this touches qualification only.
+func RetargetForeignKeyReferences(sql string, schemas map[string]string) (string, error) {
+	node, err := parseSingle(sql)
+	if err != nil {
+		return "", fmt.Errorf("parse statement to retarget foreign-key references: %w", err)
+	}
+	create := node.GetCreateStmt()
+	if create == nil {
+		return "", ErrDisallowedStatement
+	}
+	for _, con := range foreignKeyConstraints(create) {
+		ref := con.GetPktable()
+		if to, ok := schemas[ref.GetSchemaname()]; ok && ref.GetSchemaname() != "" {
+			ref.Schemaname = to
 		}
 	}
 	return deparseOne(node)
