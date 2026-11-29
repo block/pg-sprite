@@ -805,12 +805,14 @@ lock itself before it reads the row or drops anything, and a held lock refuses i
 `TableLockHeldError`, touching nothing, so a discard cannot overlap a run on the table
 (`TestRunnerDiscardRefusesWhileARunHoldsTheTableLock`), and `Runner.DiscardGone`, the discard
 of a table dropped after its run stopped, takes the same lock by the table's names through the
-same `underDiscardLock`; `pkg/migrate` `RunRowSecurity` and
-`RunReviewedRowSecurity` take the table's lock the same way, from `Options.Connection` proven to
-reach the pool's database, before they read the checkpoint row, and run the row security
-change under the session's `Bind` context, so a run in progress stops the change at once with
-`TableLockHeldError`, nothing executed
-(`TestRunRowSecurityStopsAtOnceWhileTheTableLockIsHeld`); a lock session that cannot read its
+same `underDiscardLock`; `pkg/migrate` `RunRowSecurity`,
+`RunReviewedRowSecurity`, and `RunReviewedCreateWithRowSecurity` take the table's lock the same
+way, from `Options.Connection` proven to reach the pool's database, before they read the
+checkpoint row, and run the row security change under the session's `Bind` context, so a run in
+progress stops the change at once with `TableLockHeldError`, nothing executed; the lock is keyed
+on the name, so a create takes it before its table exists
+(`TestRunRowSecurityStopsAtOnceWhileTheTableLockIsHeld`,
+`TestRunReviewedCreateWithRowSecurityStopsAtOnceWhileTheTableLockIsHeld`); a lock session that cannot read its
 own start (`dbconn.ErrSessionStartHidden`) is refused before the lock is taken at every door,
 each in a failed `table-lock-unconfirmed` verdict that says nothing was created
 (`TestCopyAndSwapRefusesALockSessionThatCannotReadItsOwnStart`,
@@ -1239,10 +1241,13 @@ table while the catalog shows the run's shadow or retained source. Every other d
 on the table reads the row the same way before it does: `refuseOverStoppedRun` for an index
 rename, the accepted blocking passthrough, and a reviewed plan's index drop;
 `refuseEmptyPlanOverStoppedRun` for an empty plan in `RunDesired` and
-`RunDesiredWithRowSecurity`; `RunRowSecurity` and `RunReviewedRowSecurity` before a row
-security file's atomic change, which read the row under the table's lock (LK-1), taken first
-and never waited for, so no run starts on the table between the read and the change's commit
-(`TestRunRowSecurityStopsAtOnceWhileTheTableLockIsHeld`); and `AdmitStoppedRun`,
+`RunDesiredWithRowSecurity`; `RunRowSecurity`, `RunReviewedRowSecurity`, and
+`RunReviewedCreateWithRowSecurity` before a row security file's atomic change, which read the
+row under the table's lock (LK-1), taken first and never waited for, so no run starts on the
+table between the read and the change's commit
+(`TestRunRowSecurityStopsAtOnceWhileTheTableLockIsHeld`), and a row a stopped run left for a
+table since dropped refuses a create at the name
+(`TestRunReviewedCreateWithRowSecurityRefusesOverAStoppedRunOnADroppedTable`); and `AdmitStoppedRun`,
 `AdmitPlanStoppedRun`, and `AdmitRowSecurityStoppedRun` in the dry runs, which end in the
 refusal the apply gives. The row security executors read no row themselves: a host reaches them
 through the migrate doors. `ALTER TYPE ... ADD VALUE` is exempt: it locks no table and changes
