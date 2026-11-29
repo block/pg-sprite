@@ -11,6 +11,7 @@ import (
 	"github.com/block/pg-sprite/pkg/planner"
 	"github.com/block/pg-sprite/pkg/router"
 	"github.com/block/pg-sprite/pkg/schemadiff"
+	"github.com/block/pg-sprite/pkg/statement"
 	"github.com/block/pg-sprite/pkg/suggest"
 	"github.com/block/pg-sprite/pkg/verdict"
 )
@@ -172,10 +173,10 @@ func keeperNotes(ps plan.Statement) []string {
 	const inPlace = ", and is in place before this drop runs"
 	unique, lookups := ps.UniquenessKeptBy, ps.LookupsKeptBy
 	if unique != "" {
-		unique = quoteIdent(unique)
+		unique = statement.QuoteIdent(unique)
 	}
 	if lookups != "" {
-		lookups = quoteIdent(lookups)
+		lookups = statement.QuoteIdent(lookups)
 	}
 	switch {
 	case unique != "" && unique == lookups:

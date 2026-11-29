@@ -1,28 +1,31 @@
-package cli
+package statement
 
 import (
-	"github.com/jackc/pgx/v5"
+	"strings"
+
 	pganalyze "github.com/pganalyze/pg_query_go/v6"
 	pgquery "github.com/wasilibs/go-pgquery"
 )
 
-// quoteIdent renders name the way PostgreSQL's quote_ident does, so a name
+// QuoteIdent renders name the way PostgreSQL's quote_ident does, so a name
 // a message prints can be copied into SQL and still name the same object.
-// It is bare when it is lowercase ASCII letters, digits, and underscores,
-// starting with a letter or underscore, and is not a keyword PostgreSQL
-// reserves in any position; otherwise it is double-quoted. A name the
-// scanner cannot read is quoted, which still names the object.
-func quoteIdent(name string) string {
-	if plainIdent(name) && !restrictedKeyword(name) {
+// It is bare when PlainIdent holds and it is not a keyword PostgreSQL
+// reserves in any position; otherwise it is double-quoted, with embedded
+// double quotes doubled. A name the scanner cannot read is quoted, which
+// still names the object.
+func QuoteIdent(name string) string {
+	if PlainIdent(name) && !restrictedKeyword(name) {
 		return name
 	}
-	return pgx.Identifier{name}.Sanitize()
+	return `"` + strings.ReplaceAll(name, `"`, `""`) + `"`
 }
 
-// plainIdent reports whether name has only the characters quote_ident
-// leaves bare: a lowercase ASCII letter or underscore, then lowercase ASCII
-// letters, digits, or underscores.
-func plainIdent(name string) bool {
+// PlainIdent reports whether name has only the characters quote_ident
+// leaves bare, keywords aside: a lowercase ASCII letter or underscore, then
+// lowercase ASCII letters, digits, or underscores. A context that reads a
+// name without the grammar's keywords, such as a regclass literal, needs
+// only this.
+func PlainIdent(name string) bool {
 	for i, r := range name {
 		switch {
 		case r >= 'a' && r <= 'z', r == '_':

@@ -1,9 +1,11 @@
-package cli
+package statement_test
 
 import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+
+	"github.com/block/pg-sprite/pkg/statement"
 )
 
 // A name prints bare exactly when PostgreSQL's quote_ident leaves it bare,
@@ -23,6 +25,6 @@ func TestQuoteIdent(t *testing.T) {
 		"":                   `""`,
 	}
 	for name, want := range cases {
-		assert.Equal(t, want, quoteIdent(name), "name %q", name)
+		assert.Equal(t, want, statement.QuoteIdent(name), "name %q", name)
 	}
 }
