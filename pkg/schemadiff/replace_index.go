@@ -48,19 +48,21 @@ type indexReplacement struct {
 // replacedIndexes names the standalone indexes of a table diff that are
 // replaced rather than dropped and rebuilt, keyed by index name: a changed
 // index, or a unique constraint the desired table declares as an index of
-// its name. A
-// partitioned parent keeps the drop and rebuild, since its index is built
-// partition by partition and never concurrently. So does a table whose diff
-// changes its columns first (see changesColumnsFirst). A diff that only
-// drops columns replaces like any other: the column drops run after the
-// replacements.
+// its name. A partitioned parent's index is replaced the same way: the
+// new definition runs as the partitioned index build under the temporary
+// name, each partition's index built concurrently and attached, while the
+// old index keeps enforcing; the old index's drop is the one blocking step,
+// catalog-only, and runs only once the build is valid. A table whose diff
+// changes its columns first (see changesColumnsFirst) keeps the drop and
+// rebuild. A diff that only drops columns replaces like any other: the
+// column drops run after the replacements.
 //
 // A replacement an earlier run left part-way is picked up where it stopped:
 // a valid temp index with the desired definition is not built again, and
 // when the old index is already gone, only the rename is left.
 func replacedIndexes(partitioned, columnsFirst bool, schema string, liveCons map[string]Constraint, liveIdx map[string]Index, desired Model, desiredIdx map[string]Index, adopted map[string]struct{}) (map[string]indexReplacement, error) {
 	replaced := make(map[string]indexReplacement)
-	if partitioned || columnsFirst {
+	if columnsFirst {
 		return replaced, nil
 	}
 	desiredCons := constraintsByName(desired.Constraints)
@@ -78,7 +80,7 @@ func replacedIndexes(partitioned, columnsFirst bool, schema string, liveCons map
 		case !ok && isConstraint && isUniqueConstraint(con):
 			r.constraint = con
 		case ok && had.Invalid:
-			if err := refuseInterruptedReplacementDrop(schema, liveIdx, desiredIdx, adopted, had, want, temp); err != nil {
+			if err := refuseInterruptedReplacementDrop(partitioned, schema, liveIdx, desiredIdx, adopted, had, want, temp); err != nil {
 				return nil, err
 			}
 			continue
@@ -106,7 +108,7 @@ func replacedIndexes(partitioned, columnsFirst bool, schema string, liveCons map
 			}
 			switch {
 			case !same:
-				return nil, replacementIndexHeld(schema, want.Name, built)
+				return nil, replacementIndexHeld(partitioned, schema, want.Name, built)
 			case !built.Invalid:
 				r.build = false
 			}
@@ -153,14 +155,16 @@ func isReplacementBuild(liveIdx, desiredIdx map[string]Index, adopted map[string
 // under temp is then the only index enforcing the rule, and a plan that
 // treated it as an undeclared index would drop it. The plan cannot tell the
 // invalid index from a build still running, so the refusal names the
-// statement that finishes the drop; the next plan is the rename alone.
-func refuseInterruptedReplacementDrop(schema string, liveIdx, desiredIdx map[string]Index, adopted map[string]struct{}, had, want Index, temp string) error {
+// statement that finishes the drop; the next plan is the rename alone. On a
+// partitioned parent, whose index has no concurrent drop, that statement is
+// the plain DROP INDEX.
+func refuseInterruptedReplacementDrop(partitioned bool, schema string, liveIdx, desiredIdx map[string]Index, adopted map[string]struct{}, had, want Index, temp string) error {
 	built, err := isReplacementBuild(liveIdx, desiredIdx, adopted, want, temp)
 	if err != nil || !built {
 		return err
 	}
-	return unsupported(CauseReplacementIndexName, "%w: index %q is invalid, and its replacement %q is valid with the desired definition, so an earlier replacement's drop of %q likely stopped part-way; once pg_stat_progress_create_index shows no backend building %q, run DROP INDEX CONCURRENTLY %s and plan again, and the plan renames %q",
-		ErrUnsupportedChange, had.Name, temp, had.Name, had.Name, pgx.Identifier{schema, had.Name}.Sanitize(), temp)
+	return unsupported(CauseReplacementIndexName, "%w: index %q is invalid, and its replacement %q is valid with the desired definition, so an earlier replacement's drop of %q likely stopped part-way; once pg_stat_progress_create_index shows no backend building %q, run %s and plan again, and the plan renames %q",
+		ErrUnsupportedChange, had.Name, temp, had.Name, had.Name, leftoverIndexDrop(partitioned, schema, had.Name), temp)
 }
 
 // refuseTakenReplacementName refuses a replacement whose temporary name the
@@ -191,13 +195,26 @@ func refuseTakenReplacementName(index, temp string, desiredIdx map[string]Index,
 // declare is most likely an earlier attempt's build for a definition the file
 // no longer asks for; the refusal names the same statement, since the
 // replacement must not drop an index it did not build and reuse its name.
-func replacementIndexHeld(schema, index string, ix Index) error {
+// On a partitioned parent the statement is the plain DROP INDEX.
+func replacementIndexHeld(partitioned bool, schema, index string, ix Index) error {
 	if ix.Invalid {
-		return unsupported(CauseReplacementIndexName, "%w: index %q is replaced by building its new definition as %q, and an unfinished build of another definition is on the table under that name, likely left by an earlier attempt; once pg_stat_progress_create_index shows no backend building it, run DROP INDEX CONCURRENTLY %s and plan again",
-			ErrUnsupportedChange, index, ix.Name, pgx.Identifier{schema, ix.Name}.Sanitize())
+		return unsupported(CauseReplacementIndexName, "%w: index %q is replaced by building its new definition as %q, and an unfinished build of another definition is on the table under that name, likely left by an earlier attempt; once pg_stat_progress_create_index shows no backend building it, run %s and plan again",
+			ErrUnsupportedChange, index, ix.Name, leftoverIndexDrop(partitioned, schema, ix.Name))
 	}
-	return unsupported(CauseReplacementIndexName, "%w: index %q is replaced by building its new definition as %q, and a valid index the desired table does not declare already holds that name, likely an earlier attempt's build for another definition; run DROP INDEX CONCURRENTLY %s and plan again",
-		ErrUnsupportedChange, index, ix.Name, pgx.Identifier{schema, ix.Name}.Sanitize())
+	return unsupported(CauseReplacementIndexName, "%w: index %q is replaced by building its new definition as %q, and a valid index the desired table does not declare already holds that name, likely an earlier attempt's build for another definition; run %s and plan again",
+		ErrUnsupportedChange, index, ix.Name, leftoverIndexDrop(partitioned, schema, ix.Name))
+}
+
+// leftoverIndexDrop is the statement a refusal names to clear an index an
+// earlier replacement left on the table: DROP INDEX CONCURRENTLY, or on a
+// partitioned parent, which has no concurrent drop for its index, the plain
+// DROP INDEX, which locks the table and every partition while it runs.
+func leftoverIndexDrop(partitioned bool, schema, index string) string {
+	ref := pgx.Identifier{schema, index}.Sanitize()
+	if partitioned {
+		return "DROP INDEX " + ref + " when a lock on the table and every partition is acceptable"
+	}
+	return "DROP INDEX CONCURRENTLY " + ref
 }
 
 // sameIndexUnderName reports whether built, read under its own name, has
