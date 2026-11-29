@@ -1835,10 +1835,36 @@ func TestViewsHelpNamesEveryViewLoss(t *testing.T) {
 	}
 	help := d.ViewsHelp()
 	for _, loss := range append(planner.ViewLosses(), planner.MaterializedViewLosses()...) {
-		assert.Contains(t, help, loss)
+		assert.Contains(t, help, loss.Phrase(), loss)
 	}
-	assert.Contains(t, planner.ViewLosses(), "INSTEAD OF triggers")
-	assert.Contains(t, planner.ViewLosses(), "options such as security_barrier")
+}
+
+// What a dropped view loses is a contract a consumer maps by token, so
+// adding, removing, or renaming one is a visible change here, and so is
+// rewording the phrase a token renders as.
+func TestViewLossesVocabularyPinned(t *testing.T) {
+	assert.Equal(t, []planner.ViewLoss{
+		planner.ViewLossGrants,
+		planner.ViewLossComment,
+		planner.ViewLossOwner,
+		planner.ViewLossOptions,
+		planner.ViewLossRules,
+		planner.ViewLossInsteadOfTriggers,
+		planner.ViewLossColumnDefaults,
+	}, planner.ViewLosses())
+	assert.Equal(t, []planner.ViewLoss{planner.ViewLossIndexes}, planner.MaterializedViewLosses())
+	for loss, phrase := range map[planner.ViewLoss]string{
+		planner.ViewLossGrants:            "grants",
+		planner.ViewLossComment:           "comment",
+		planner.ViewLossOwner:             "owner",
+		planner.ViewLossOptions:           "options such as security_barrier",
+		planner.ViewLossRules:             "rules",
+		planner.ViewLossInsteadOfTriggers: "INSTEAD OF triggers",
+		planner.ViewLossColumnDefaults:    "column defaults",
+		planner.ViewLossIndexes:           "indexes",
+	} {
+		assert.Equal(t, phrase, loss.Phrase(), loss)
+	}
 }
 
 // On a table a logical replication subscription writes, a change that
