@@ -681,6 +681,36 @@ $ pg-sprite migrate --alter 'ALTER TABLE users ALTER COLUMN id TYPE text' --copy
 }
 ```
 
+With `--keep-old` the retained source stays for a rollback window, and the verdict names
+it: `detail` gives its schema-qualified, quoted name and the `DROP TABLE` that ends the
+window, and `retained_table` carries the same name for a program. The field is absent when
+the run dropped the retained source. On `public.orders`:
+
+```console
+$ pg-sprite migrate --alter 'ALTER TABLE orders ALTER COLUMN qty TYPE bigint' --copy-and-swap --free-disk 20GiB --keep-old --json
+{
+  "outcome": "executed-via-copy-and-swap",
+  "statement": "ALTER TABLE orders ALTER COLUMN qty TYPE bigint",
+  "table": "public.orders",
+  "detail": "verified 1000 rows in 2 chunks; the retained source is kept as \"public\".\"_pgsprite_c74da4a21f58f903_old\"; DROP TABLE \"public\".\"_pgsprite_c74da4a21f58f903_old\" removes it with its indexes once it is no longer needed, and a later copy-and-swap of this table is refused until then; the new table was analyzed before the swap, so the planner has its statistics",
+  "swap_lsn": "0/1A2B3C8",
+  "verification": {
+    "rows": 1000,
+    "chunks": 2,
+    "settled": 0,
+    "unsettled": 0,
+    "carried": 0
+  },
+  "retained_table": "\"public\".\"_pgsprite_c74da4a21f58f903_old\"",
+  "statistics_refresh": {
+    "columns": [
+      "qty"
+    ],
+    "refreshed": true
+  }
+}
+```
+
 With `--block-writes SCHEMA.TABLE`, the run fences writes to the table instead of streaming
 them through a replication slot, needs no logical decoding, and `detail` says writes to the
 table were blocked. When to choose it, and an example of its output, are in

@@ -345,7 +345,40 @@ func copySwapOutcome(st statement.Statement, hold sourceHold, result schemachang
 		SwapLSN:           swapLSN(result),
 		Verification:      copySwapVerification(result.Verification),
 		StatisticsRefresh: refresh,
+		RetainedTable:     retainedTable(result),
 	}, nil
+}
+
+// retainedTable renders the name the retained source bears after the swap,
+// schema-qualified and quoted as DROP TABLE takes it, or empty when the run
+// dropped it. The name is the swap proof's OldTable, the derived name
+// schemachange.OldName gives. A Result that carries no swap proof names
+// nothing, so the verdict never hands out a DROP TABLE of an empty name.
+func retainedTable(result schemachange.Result) string {
+	if result.OldTableDropped {
+		return ""
+	}
+	if result.Swapped.OldTable == "" {
+		return ""
+	}
+	return pgx.Identifier{result.Swapped.Schema, result.Swapped.OldTable}.Sanitize()
+}
+
+// retainedTableRemedy is the sentence that tells the operator how to end a
+// KeepOld rollback window: the DROP TABLE of old, the quoted retained
+// source, and that a later copy-and-swap of the table is refused until then.
+func retainedTableRemedy(old string) string {
+	return fmt.Sprintf("DROP TABLE %s removes it with its indexes once it is no longer needed, "+
+		"and a later copy-and-swap of this table is refused until then", old)
+}
+
+// retainedSourceRefusalDetail is the detail of the refusal a later run
+// meets while an earlier run's retained source stands: the same remedy the
+// earlier run's verdict gave, so the two agree when that verdict is gone.
+func retainedSourceRefusalDetail(retained *schemachange.RetainedSourceError) string {
+	old := pgx.Identifier{retained.Schema, retained.Table}.Sanitize()
+	return fmt.Sprintf("an earlier copy-and-swap run of this table kept its retained source as %s and its rollback window is still open; %s; nothing was executed",
+		old, retainedTableRemedy(old))
 }
 
 // copySwapStatistics renders the ANALYZE the run made of its shadow before
@@ -565,6 +598,13 @@ func copySwapRunVerdict(st statement.Statement, hold sourceHold, err error) (ver
 			v.Detail = sourceChangedDetail(standing)
 		case schemachange.CauseSchemaDrift, schemachange.CauseFidelityDrift:
 			v.Detail = cutoverDriftDetail(err)
+		case schemachange.CauseResumeTerminal:
+			// The CLI operator ends the rollback window with SQL, not the
+			// library's DropOldTable, so a refusal that names the retained
+			// source is told the DROP TABLE the earlier run's verdict gave.
+			if retained, ok := errors.AsType[*schemachange.RetainedSourceError](err); ok {
+				v.Detail = retainedSourceRefusalDetail(retained)
+			}
 		}
 		if hold == holdFence {
 			// A refusal raised after the row was saved leaves the run's
@@ -842,7 +882,8 @@ func refusedVerdict(st statement.Statement, r verdict.Refusal, detail string) ve
 
 // copySwapDetail renders what the run proved, for the human reading the
 // verdict: how much the verification pass covered, whether the retained
-// source is gone, whether the run had to reconcile a lost slot first, and
+// source is gone or, when kept, the name it bears and the statement that
+// drops it, whether the run had to reconcile a lost slot first, and
 // — since the outcome's exit code stands for online-safe execution — that
 // a quiesced run fenced the source's writes for its length.
 func copySwapDetail(result schemachange.Result, quiesced bool) string {
@@ -858,6 +899,8 @@ func copySwapDetail(result schemachange.Result, quiesced bool) string {
 	}
 	if result.OldTableDropped {
 		s += "; the retained source is dropped"
+	} else if old := retainedTable(result); old != "" {
+		s += fmt.Sprintf("; the retained source is kept as %s; %s", old, retainedTableRemedy(old))
 	} else {
 		s += "; the retained source is kept under its _old name"
 	}

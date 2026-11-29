@@ -130,7 +130,8 @@ func (r *Runner) replaceDoneRow(ctx context.Context, pool *pgxpool.Pool, lock *d
 	}
 	if held {
 		// INV: ST-4
-		return refuse(CauseResumeTerminal, nil, "checkpoint row for %s.%s is in phase %s and the retained source still stands as %s.%s; end the rollback window — drop the old table with DropOldTable under the table's lock — before running the table again", schema, table, cp.Phase, schema, old)
+		return refuse(CauseResumeTerminal, []error{&RetainedSourceError{Schema: schema, Table: old}},
+			"checkpoint row for %s.%s is in phase %s and the retained source still stands; end the rollback window — drop the old table with DropOldTable under the table's lock — before running the table again", schema, table, cp.Phase)
 	}
 	if err := r.store.Delete(ctx, lock, schema, table, cp.Identity()); err != nil {
 		return fmt.Errorf("replace done row for %s.%s: %w", schema, table, err)

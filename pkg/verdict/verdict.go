@@ -660,6 +660,14 @@ type Verdict struct {
 	// committed makes no pass, and an empty table has nothing to compare —
 	// and for every other verdict.
 	Verification *Verification `json:"verification,omitempty"`
+	// RetainedTable is set on an executed-via-copy-and-swap verdict whose
+	// run kept the retained source (--keep-old, CopySwapOptions.KeepOld):
+	// the name the source table bears after the swap, schema-qualified with
+	// every identifier quoted, as DROP TABLE takes it (for example
+	// "public"."_pgsprite_c74da4a21f58f903_old"). Dropping it ends the
+	// rollback window. Empty for every other verdict, including a run that
+	// dropped the retained source.
+	RetainedTable string `json:"retained_table,omitempty"`
 	// SlotLag is set on a failed verdict coded slot-lag-exceeded that
 	// carries the slot's reading at the stop: the slot, its measures, the
 	// ceiling it crossed, and the ceiling a resume is suggested to run

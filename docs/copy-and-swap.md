@@ -363,7 +363,23 @@ An absent `statistics_refresh` means the run says nothing about the table's stat
 that the table has them; read the field, not the end of `detail`, which is prose.
 
 The old table is dropped once the swap commits. Add `--keep-old` to keep it under its `_old`
-name for a rollback window; you drop it yourself when the window ends.
+name for a rollback window; you drop it yourself when the window ends. The verdict names it:
+`detail` gives the name and the statement that drops it, and the JSON verdict carries the same
+name as `retained_table`, schema-qualified and quoted, for example
+`"public"."_pgsprite_c74da4a21f58f903_old"` for `public.orders`:
+
+```text
+detail:    verified 5000 rows in 3 chunks; the retained source is kept as "public"."_pgsprite_c74da4a21f58f903_old"; DROP TABLE "public"."_pgsprite_c74da4a21f58f903_old" removes it with its indexes once it is no longer needed, and a later copy-and-swap of this table is refused until then; the new table was analyzed before the swap, so the planner has its statistics
+```
+
+`DROP TABLE` on that name is all the window needs to end: the retained table's renamed indexes,
+extended statistics, and identity sequences go with it, an offline run's write fence was
+already taken off it, and the sequences behind `serial` columns now belong to the live table, so
+they stay. Run it as the table's owner or a role that inherits it, as pg-sprite's own drop
+does, and with a `lock_timeout` set if sessions might still hold the retained table, since the
+drop waits for `ACCESS EXCLUSIVE`. Until it is dropped, another copy-and-swap of the same table
+is refused `copy-and-swap-refused` with cause `resume-row-terminal`, whose `detail` names the
+same `DROP TABLE`; once it is, the next one runs.
 
 Every table the route makes or keeps is named from a hash of the source's schema-qualified
 name, sixteen lowercase hex digits: the shadow is `_pgsprite_<hash>_new` while a run is

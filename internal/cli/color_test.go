@@ -197,6 +197,7 @@ func fullVerdict(t *testing.T) verdict.Verdict {
 		WritesBlocked:             true,
 		SwapLSN:                   "0/1A2B3C8",
 		Verification:              &verdict.Verification{Rows: 1000, Chunks: 2, Settled: 1, Unsettled: 1, Carried: 1},
+		RetainedTable:             `"public"."_pgsprite_0000000000000000_old"`,
 		SlotLag:                   &verdict.SlotLag{Slot: "pgsprite_x", RetainedBytes: 3 << 20, UnconfirmedBytes: 1 << 20, CeilingBytes: 1 << 20, SuggestedCeilingBytes: 8 << 20, Resumable: true},
 		TableCreated:              true,
 		ExtensionSchemas:          []string{"extensions"},
