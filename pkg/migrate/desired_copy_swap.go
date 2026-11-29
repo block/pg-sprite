@@ -106,7 +106,11 @@ func admitCopySwap(ctx context.Context, pool *pgxpool.Pool, report plan.Report, 
 // cause copy-and-swap-not-enabled, naming the first routed statement,
 // before anything is read or runs. [RunDesired] asks it before the route's
 // preflight; a desired-state dry run asks it with the options the run would
-// take, so its preview cannot report as executable a plan the run refuses.
+// take, so its preview cannot report as executable a plan that routes a
+// statement to copy-and-swap and that the run refuses for it. It keys on
+// the routing alone and reads no stopped run. Of opts it reads only
+// CopySwap.Enabled, so a host that decides the route at plan time may pass
+// Options{CopySwap: CopySwapOptions{Enabled: enabled}} and nothing else.
 // A plan with no copy-and-swap statement is admitted. The boolean is false
 // when it refuses, as for [AdmitPlan].
 func AdmitPlanCopySwapRoute(report plan.Report, opts Options) (DesiredResult, bool) {

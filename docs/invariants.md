@@ -1611,7 +1611,10 @@ Ahead of that, they read whether the run's options open the copy-and-swap route 
 `migrate.AdmitCopySwapRoute` and `migrate.AdmitPlanCopySwapRoute`, built from the same flags the
 run's options are: the first asks the gate `Run` asks (`refusesClosedCopySwap`), and the second is
 the gate `RunDesired`'s admission asks, so a dry run without `--copy-and-swap` ends in the run's
-`copy-and-swap-not-enabled` refusal rather than an executable plan.
+`copy-and-swap-not-enabled` refusal rather than an executable plan. The gate is not a
+preflight check (it refuses before the route's preflight runs); *Enforced:* `pkg/migrate`
+`refusesClosedCopySwap`, which `Run` asks, and `admitCopySwap`, which `RunDesired` asks through
+`AdmitPlanCopySwapRoute` (tests `TestRefusesClosedCopySwapTruthTable`, `TestAdmitCopySwap`).
 The partitioned foreign key build's catalog refusals are read before the first write through
 `executor.AdmitPartitionedForeignKey` (for a desired plan, `migrate.AdmitPlanPartitionedForeignKeys`);
 the build repeats them under its lock, and that reading decides.

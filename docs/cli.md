@@ -324,7 +324,11 @@ must say how much disk is free so the preflight can check the shadow fits.
 The dry run takes `--copy-and-swap` as the run does: without it, the dry run
 ends in the run's own `copy-and-swap-refused` verdict, cause
 `copy-and-swap-not-enabled`, and exits 2, so a pipeline that gates on the dry
-run does not pass a change the run refuses.
+run does not pass a change the run refuses. The route's other flags
+(`--free-disk`, `--slot-lag-ceiling`, `--keep-old`, `--block-writes`) are for
+the run only: the dry run executes nothing and checks no free space, so it
+rejects them, and a wrapper that shares one flag list between the two drops
+them from the dry run.
 
 ```console
 $ pg-sprite migrate --copy-and-swap --free-disk 10GiB --alter "ALTER TABLE orders ALTER COLUMN user_id TYPE bigint"
