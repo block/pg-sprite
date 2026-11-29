@@ -170,6 +170,23 @@ implementation time):
   exclusions are explained under
   [Deliberately operator-owned](capabilities.md#deliberately-operator-owned).
 
+  The objects no desired file can declare are listed by
+  `schemadiff.ListUnmodeledObjects`: sequences no serial or identity column carries,
+  views, materialized views, foreign tables, domains, standalone composite, range, and
+  base types, collations, functions, operators, operator classes and families, text
+  search configurations, dictionaries, parsers, and templates, conversions, triggers,
+  rules, and extended statistics, each by kind and name, sorted the same on every
+  server. Extension members come with their extension and are not listed, and neither
+  are objects outside any schema, such as event triggers and publications. A type in
+  the schema is named unqualified inside a function's or operator's name, whatever the
+  session's `search_path`. A database built from the pulled files lacks every
+  one of them, so an initial pull reports them for the owner to create outside the
+  desired files rather than leaving them out without a word. A sequence an application
+  calls with `nextval` itself is the common case: the files build the tables, and the
+  first insert fails because the sequence does not exist. A trigger is another: the
+  files build the table without it, so whatever the trigger maintained stops being
+  maintained.
+
   For each undeclared table the adapter synthesizes an `engine.TableChange` that drops it:
   `IsUnsafe`, with a data-loss `UnsafeReason`, behind the same unsafe acknowledgment as
   SchemaBot's MySQL path. It records the table's definition at plan time with
