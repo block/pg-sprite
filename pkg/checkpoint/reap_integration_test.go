@@ -301,6 +301,47 @@ func TestReapOrphanSlotsReportsASlotDroppedBeforeItsPublicationWasRefused(t *tes
 	assert.Equal(t, 1, publications, "the FOR ALL TABLES publication is left")
 }
 
+// An orphan whose same-named publication has the route's settings but
+// publishes no table is treated the same way: DROP TABLE leaves the
+// route's publication so, but so does an operator emptying it by hand,
+// and the reaper has no proof the table is gone to tell the two apart. It
+// drops the slot and refuses the publication, which `pg-sprite discard`
+// of the dropped table clears (ST-3).
+func TestReapOrphanSlotsRefusesAPublicationThatPublishesNoTable(t *testing.T) {
+	d := newReapDatabase(t, newReapServer(t))
+	require.NoError(t, d.store.Ensure(t.Context()))
+	const name = "pgsprite_ffff0000"
+	// Every operation and no table: the route's settings, emptied.
+	_, err := d.pool.Exec(t.Context(), `CREATE PUBLICATION pgsprite_ffff0000`)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_, err := d.pool.Exec(context.WithoutCancel(t.Context()), `DROP PUBLICATION IF EXISTS pgsprite_ffff0000`)
+		assert.NoError(t, err)
+	})
+	_, err = d.pool.Exec(t.Context(), `SELECT pg_create_logical_replication_slot($1, 'pgoutput')`, name)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_, err := d.pool.Exec(context.WithoutCancel(t.Context()), `
+			SELECT pg_drop_replication_slot(slot_name)
+			FROM pg_catalog.pg_replication_slots
+			WHERE slot_name = $1`, name)
+		assert.NoError(t, err)
+	})
+
+	reaped, err := d.store.ReapOrphanSlots(t.Context(), d.cfg)
+
+	require.ErrorIs(t, err, decode.ErrSlotDroppedPublicationLeft)
+	var foreign *decode.ForeignStateError
+	require.ErrorAs(t, err, &foreign, "the publication's refusal is in the chain")
+	assert.Equal(t, decode.ForeignObjectPublication, foreign.Object)
+	assert.Equal(t, checkpoint.Reaped{Dropped: []string{name}, Failed: name}, reaped)
+	assert.False(t, slotExists(t, d.pool, name), "the slot was dropped")
+	var publications int
+	require.NoError(t, d.pool.QueryRow(t.Context(),
+		`SELECT count(*) FROM pg_catalog.pg_publication WHERE pubname = $1`, name).Scan(&publications))
+	assert.Equal(t, 1, publications, "the publication that publishes no table is left")
+}
+
 // A drop that fails before the slot is gone is the mirror case: the slot is
 // still on the server and keeps WAL, so the pass stops at it without
 // listing it as dropped. The drop's replication connection is refused here

@@ -365,7 +365,9 @@ finishes it ([Abandon a stopped copy-and-swap run](cli.md#abandon-a-stopped-copy
 It works after the table itself was dropped too: the slot's name derives from the
 database, schema, and table names, so `pg-sprite discard public.orders` still finds and drops
 the slot, its publication (which `DROP TABLE` leaves publishing nothing), the shadow, and the
-row. A library caller discards with `Runner.Discard`, which the command calls, or with
+row. Only this discard drops a pg-sprite publication that publishes no table, since only it has
+proven the table gone; `reap`, `--restart`, and a discard of a table that stands refuse one, as
+an operator emptying it by hand leaves it the same way. A library caller discards with `Runner.Discard`, which the command calls, or with
 `Runner.DiscardGone` for a table that no longer exists.
 
 ### The volume is already full
@@ -421,7 +423,9 @@ pg-sprite reap             # drop the orphans and their publications
 
 `reap` keeps a slot an in-flight row names, a slot a process holds, and any `pgsprite_` slot the
 engine did not create, so it never frees a stopped run's slot. It drops slots and publications
-only: shadow tables, checkpoint rows, and table data are never touched. Free a stopped run's slot by resuming,
+only: shadow tables, checkpoint rows, and table data are never touched. An orphan whose
+publication publishes no table, as `DROP TABLE` leaves it, loses its slot and keeps the
+publication; `pg-sprite discard SCHEMA.TABLE` of the dropped table drops it. Free a stopped run's slot by resuming,
 dropping it by hand, or `--restart`, as above. The full report is in
 [cli.md](cli.md#drop-orphan-slots).
 

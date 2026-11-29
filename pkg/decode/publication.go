@@ -91,13 +91,17 @@ func verifyPublication(ctx context.Context, pool *pgxpool.Pool, name string, tar
 	return nil
 }
 
-// dropOwnPublication drops the publication of the derived name when it is
-// one this package created, and refuses with a ForeignStateError when it is
-// not. The one fact the drop cannot check without the target is which table
-// the publication publishes; a publication of the route's flags that
-// publishes no table, as DROP TABLE leaves the route's, is dropped too
-// (notTheRoutesToDrop). A publication already absent is success.
-func dropOwnPublication(ctx context.Context, pool *pgxpool.Pool, name string) error {
+// publicationJudge says, in words, why a publication is not one the drop
+// may take as the route's, and is empty when it is: notTheRoutes for every
+// drop, notTheRoutesOfGoneTable only for the drop of a table proven gone.
+type publicationJudge func(publicationShape) string
+
+// dropOwnPublication drops the publication of the derived name when judge
+// takes it as one this package created, and refuses with a
+// ForeignStateError when it does not. The one fact the drop cannot check
+// without the target is which table the publication publishes. A
+// publication already absent is success.
+func dropOwnPublication(ctx context.Context, pool *pgxpool.Pool, name string, judge publicationJudge) error {
 	shape, found, err := readPublicationShape(ctx, pool, name)
 	if err != nil {
 		return fmt.Errorf("drop publication %s: %w", name, err)
@@ -106,7 +110,7 @@ func dropOwnPublication(ctx context.Context, pool *pgxpool.Pool, name string) er
 		return nil
 	}
 	// INV: ST-3 — only a publication of the route's shape is dropped.
-	if detail := shape.notTheRoutesToDrop(); detail != "" {
+	if detail := judge(shape); detail != "" {
 		return foreignPublication(name, detail)
 	}
 	if _, err := pool.Exec(ctx, `DROP PUBLICATION IF EXISTS `+pgx.Identifier{name}.Sanitize()); err != nil {
@@ -281,14 +285,16 @@ func (s publicationShape) notTheRoutesFlags() string {
 	}
 }
 
-// notTheRoutesToDrop is notTheRoutes for the drop, which also takes a
-// publication of the route's flags that publishes no table: DROP TABLE
-// takes the table out of every publication, so the route's publication of
-// a table since dropped publishes nothing, and dropping a publication that
-// publishes nothing keeps no table's changes from anyone. The create path
-// never takes such a publication, since a slot decoding through it would
-// see none of the target's changes.
-func (s publicationShape) notTheRoutesToDrop() string {
+// notTheRoutesOfGoneTable is notTheRoutes for the drop of a slot whose
+// table is proven gone (DropSlotOfGoneTable, DropIdleSlotOfGoneTable),
+// which also takes a publication of the route's flags that publishes no
+// table: DROP TABLE takes the table out of every publication, so the
+// route's publication of a table since dropped publishes nothing. Every
+// other drop, and the create path, refuses such a publication through
+// notTheRoutes: without the proof that the table is gone, a publication
+// emptied by DROP TABLE cannot be told from one emptied by hand, which is
+// surfaced as foreign rather than cleaned up.
+func (s publicationShape) notTheRoutesOfGoneTable() string {
 	if len(s.tables) == 0 {
 		return s.notTheRoutesFlags()
 	}

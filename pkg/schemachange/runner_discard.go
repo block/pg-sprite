@@ -270,7 +270,10 @@ func (r *Runner) discardLeftovers(ctx context.Context, pool *pgxpool.Pool, lock 
 		discarded.WriteFence = true
 	}
 	if found.slot || found.publication {
-		if err := r.discardOrphanSlot(ctx, pool, shape); err != nil {
+		dropIdle := func(ctx context.Context) error {
+			return decode.DropIdleSlot(ctx, r.cfg, pool, shape.DecodingName())
+		}
+		if err := r.discardOrphanSlot(ctx, shape, dropIdle); err != nil {
 			return discarded, err
 		}
 		discarded.Slot, discarded.Publication = found.names(shape)
@@ -282,7 +285,10 @@ func (r *Runner) discardLeftovers(ctx context.Context, pool *pgxpool.Pool, lock 
 // name that no checkpoint row records, the way the reaper drops an orphan:
 // under the engine's lock on the slot's name, after reading every table's
 // rows again for one that names it, and without waiting for a holder.
-func (r *Runner) discardOrphanSlot(ctx context.Context, pool *pgxpool.Pool, shape discardTable) error {
+// dropIdle is the drop itself, run under the slot's lock: decode.DropIdleSlot
+// for a table that stands, decode.DropIdleSlotOfGoneTable for one proven
+// gone, the only drop that takes the publication DROP TABLE emptied.
+func (r *Runner) discardOrphanSlot(ctx context.Context, shape discardTable, dropIdle func(context.Context) error) error {
 	name := shape.DecodingName()
 	return r.store.WithSlotLock(ctx, r.cfg, name, func(ctx context.Context) error {
 		cp, err := r.store.Inspect(ctx, shape.Schema(), shape.Table())
@@ -308,7 +314,7 @@ func (r *Runner) discardOrphanSlot(ctx context.Context, pool *pgxpool.Pool, shap
 		}
 		// INV: ST-3 — an unrecorded slot is dropped only while no process
 		// holds it; a held slot is its holder's and is left as found.
-		if err := decode.DropIdleSlot(ctx, r.cfg, pool, name); err != nil {
+		if err := dropIdle(ctx); err != nil {
 			return fmt.Errorf("discard unrecorded slot %s: %w", name, err)
 		}
 		return nil

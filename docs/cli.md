@@ -790,7 +790,11 @@ publication pg-sprite makes, such as a `FOR ALL TABLES` one) is gone: the
 pass stops there, lists it last under `dropped`, as `failed`, and under
 `publication left` (`publication_left` in JSON), exits 1, and the error
 says why the publication of that name was left in place for you to look
-at.
+at. That includes a publication of pg-sprite's settings that publishes no
+table: `DROP TABLE` leaves a run's publication so, but so does emptying it
+by hand, and `reap` cannot tell the two apart. When the table was dropped,
+[`pg-sprite discard SCHEMA.TABLE`](#abandon-a-stopped-copy-and-swap-run)
+of that table drops the publication.
 
 A database without the checkpoint table has no row that can show a slot is
 an orphan, so `reap` examines no slot there, drops nothing, and exits 0. A
@@ -906,7 +910,10 @@ and publication, and the checkpoint row) is discarded the same way, found by
 its name: the shadow's name, the slot's name, and the row all derive from
 the schema and table names. With the table gone there is no shape to prove,
 so the role needs only replication access when the run holds a slot, and the
-report never names a write fence. A relation under the shadow's name is
+report never names a write fence. The run's publication, which `DROP TABLE`
+leaves publishing no table, is dropped with the slot; this discard is the
+only drop that takes such a publication as pg-sprite's, since only it has
+proven the table gone, so it also clears one `reap` left. A relation under the shadow's name is
 dropped only when it is the table the run built, as the checkpoint row
 records it; any other relation there is refused as
 `shadow-foreign-relation`, and with no checkpoint row at all as

@@ -50,6 +50,13 @@ import (
 //     owner or OID says it is the run's shadow. Nothing found is the zero
 //     Discarded with Schema and Table set, whose Nothing is true.
 //
+// DROP TABLE leaves the run's publication publishing no table. The slot
+// and publication are dropped through decode.DropSlotOfGoneTable (a row's)
+// and decode.DropIdleSlotOfGoneTable (no row's), the only drops that take
+// such a publication as the route's, on gone's proof that the table is
+// gone; every other drop, the reaper's and the restart's included, refuses
+// it.
+//
 // A discard that would drop a slot refuses a proof that did not verify
 // replication access, before dropping anything, with an error wrapping
 // preflight.ErrCopySwapProofMismatch.
@@ -116,7 +123,10 @@ func (r *Runner) discardGoneRun(ctx context.Context, pool *pgxpool.Pool, lock *d
 		discarded.Shadow = proof.ShadowTable
 	}
 	if cp.SlotName != "" {
-		if err := decode.DropSlot(ctx, r.cfg, pool, cp.SlotName); err != nil {
+		// INV: ST-3 — the publication DROP TABLE emptied is taken as the
+		// route's only because gone proves the table is gone, and
+		// goneRowProof has held the row's slot name to gone's derived one.
+		if err := decode.DropSlotOfGoneTable(ctx, r.cfg, pool, gone); err != nil {
 			return discarded, err
 		}
 		discarded.Slot, discarded.Publication = found.names(gone)
@@ -181,7 +191,10 @@ func (r *Runner) discardGoneLeftovers(ctx context.Context, pool *pgxpool.Pool, l
 		return discarded, err
 	}
 	if found.slot || found.publication {
-		if err := r.discardOrphanSlot(ctx, pool, gone); err != nil {
+		dropGone := func(ctx context.Context) error {
+			return decode.DropIdleSlotOfGoneTable(ctx, r.cfg, pool, gone)
+		}
+		if err := r.discardOrphanSlot(ctx, gone, dropGone); err != nil {
 			return discarded, err
 		}
 		discarded.Slot, discarded.Publication = found.names(gone)

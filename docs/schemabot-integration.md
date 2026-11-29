@@ -1475,7 +1475,11 @@ takes a blocked-writes run's fence with the table and leaves the shadow, a live 
 publication, and the row; everything is found by the table's names, which the lock, the
 shadow's name, the slot's name, and the row are keyed on. The call drops the shadow only when
 it is the relation, by OID and owner, the row's proof records; then the slot the row names;
-then the row. `WriteFence` is always false. The outcomes are `Discard`'s, plus the refusals
+then the row. The slot and its publication, which `DROP TABLE` leaves publishing no table, go
+through `decode.DropSlotOfGoneTable` (or `decode.DropIdleSlotOfGoneTable` for a slot no row
+names), the only drops that take such a publication as the engine's; `decode.DropSlot`,
+`decode.DropIdleSlot`, and `Store.ReapOrphanSlots` refuse it, so a host removing such a run by
+hand calls `DiscardGone` rather than `DropSlot`. `WriteFence` is always false. The outcomes are `Discard`'s, plus the refusals
 the table's absence brings, in the table below; a host's `Cancel` that finds the table gone
 (`preflight.ErrTableNotFound` from `CheckPrivileges`) calls it instead of removing the run by
 hand, and `pg-sprite discard SCHEMA.TABLE` does the same.

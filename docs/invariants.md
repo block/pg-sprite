@@ -1381,7 +1381,10 @@ dropped, and again at the slot for a row or holder that arrived in between
 as `resume-row-mismatch` before discarding anything (refuses-a-row-naming-another-engine-slot
 test), and `Runner.DiscardGone`, for a table dropped after its run stopped, drops the slot a
 row names under the same rule (`goneRowProof`), drops a slot no row names as the reaper does,
-and drops the shadow only when it is the relation the row's proof records by OID and owner
+both through `decode.DropSlotOfGoneTable` or `decode.DropIdleSlotOfGoneTable`, the only drops
+that take the publication `DROP TABLE` left publishing no table as the engine's (every other
+drop refuses it as foreign: reaps-refuse-a-publication-that-publishes-no-table and
+drops-the-emptied-publication-the-reaper-refuses tests), and drops the shadow only when it is the relation the row's proof records by OID and owner
 (`dropRecordedShadow`, ST-5), refusing a `cutover` row (LK-4) and a shadow no row records
 (drops-a-live-run's-shadow-slot-and-row, refuses-a-relation-that-is-not-the-run's-shadow,
 refuses-a-cutover-row tests); the slot

@@ -13,38 +13,45 @@ func routesFlags() publicationShape {
 }
 
 // DROP TABLE takes the table out of the route's publication, which then
-// publishes nothing. The drop takes that publication as the route's; the
-// create path never does, since a slot decoding through it would see
-// none of the target's changes.
-func TestPublicationOfADroppedTableIsTheRoutesToDropOnly(t *testing.T) {
+// publishes nothing; so does an operator emptying it by hand. Every drop
+// and the create path refuse it, since none can tell the two apart; only
+// the drop of a table proven gone takes it as the route's.
+func TestPublicationThatPublishesNoTableIsTheRoutesOnlyForAGoneTable(t *testing.T) {
 	emptied := routesFlags()
-	assert.Empty(t, emptied.notTheRoutesToDrop(), "the drop takes it")
-	assert.NotEmpty(t, emptied.notTheRoutes(), "the create path refuses it")
+	assert.NotEmpty(t, emptied.notTheRoutes(), "every drop and the create path refuse it")
+	assert.Empty(t, emptied.notTheRoutesOfGoneTable(), "the drop of a table proven gone takes it")
 }
 
 // A publication that publishes no table but does not carry the route's
-// flags is still not the route's, so the drop leaves it.
-func TestPublicationWithNoTableAndOtherFlagsIsNotTheRoutesToDrop(t *testing.T) {
+// settings is not the route's, so even the drop of a gone table leaves
+// it.
+func TestPublicationWithNoTableAndOtherSettingsIsNotTheRoutesForAGoneTable(t *testing.T) {
 	allTables := routesFlags()
 	allTables.allTables = true
-	assert.NotEmpty(t, allTables.notTheRoutesToDrop(), "FOR ALL TABLES")
+	assert.NotEmpty(t, allTables.notTheRoutesOfGoneTable())
 
 	wholeSchema := routesFlags()
 	wholeSchema.schemas = 1
-	assert.NotEmpty(t, wholeSchema.notTheRoutesToDrop(), "FOR TABLES IN SCHEMA")
+	assert.NotEmpty(t, wholeSchema.notTheRoutesOfGoneTable())
 
 	insertsOnly := publicationShape{insert: true}
-	assert.NotEmpty(t, insertsOnly.notTheRoutesToDrop(), "inserts only")
+	assert.NotEmpty(t, insertsOnly.notTheRoutesOfGoneTable())
+
+	viaRoot := routesFlags()
+	viaRoot.viaRoot = true
+	assert.NotEmpty(t, viaRoot.notTheRoutesOfGoneTable())
 }
 
-// With a table membership the drop judges the publication as the create
-// path does: one plain table is the route's, two are not.
-func TestPublicationWithTablesIsJudgedAsTheCreatePathJudgesIt(t *testing.T) {
+// With a table membership the drop of a gone table judges the publication
+// as every other drop does: one plain table is the route's, two are not.
+func TestPublicationWithTablesIsJudgedTheSameForAGoneTable(t *testing.T) {
 	one := routesFlags()
 	one.tables = []publishedTable{{schema: "public", table: "orders"}}
-	assert.Empty(t, one.notTheRoutesToDrop())
+	assert.Empty(t, one.notTheRoutes())
+	assert.Empty(t, one.notTheRoutesOfGoneTable())
 
 	two := routesFlags()
 	two.tables = []publishedTable{{schema: "public", table: "a"}, {schema: "public", table: "b"}}
-	assert.NotEmpty(t, two.notTheRoutesToDrop())
+	assert.NotEmpty(t, two.notTheRoutes())
+	assert.NotEmpty(t, two.notTheRoutesOfGoneTable())
 }

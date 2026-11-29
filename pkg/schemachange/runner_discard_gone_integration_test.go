@@ -3,12 +3,14 @@ package schemachange_test
 import (
 	"testing"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/block/pg-sprite/pkg/checkpoint"
 	"github.com/block/pg-sprite/pkg/dbconn"
+	"github.com/block/pg-sprite/pkg/decode"
 	"github.com/block/pg-sprite/pkg/preflight"
 	"github.com/block/pg-sprite/pkg/schemachange"
 )
@@ -93,6 +95,40 @@ func TestRunnerDiscardGoneDropsALiveRunsShadowSlotAndRow(t *testing.T) {
 		Shadow:      stopped.ShadowTable,
 		Slot:        stopped.SlotName,
 		Publication: stopped.PublicationName,
+	}, discarded)
+	assert.Equal(t, leftoverState{}, readLeftovers(t, f.pool, gone), "nothing of the run remains")
+}
+
+// An orphan slot, one no checkpoint row names, whose table was then
+// dropped leaves a publication of the engine's settings that publishes no
+// table. The reaper cannot tell that publication from one an operator
+// emptied by hand, so it drops the slot and refuses the publication as
+// foreign. The discard of the gone table can tell, on its proof that the
+// table is gone, and drops the publication the reaper left.
+func TestRunnerDiscardGoneDropsTheEmptiedPublicationTheReaperRefuses(t *testing.T) {
+	f := newDecodingFixture(t, 0)
+	name := f.target.DecodingName()
+	// The publication and slot CreateSlot makes, with no row naming them.
+	f.exec(t, `CREATE PUBLICATION `+pgx.Identifier{name}.Sanitize()+` FOR TABLE %s`)
+	_, err := f.pool.Exec(t.Context(), `SELECT pg_create_logical_replication_slot($1, 'pgoutput')`, name)
+	require.NoError(t, err)
+	f.exec(t, `DROP TABLE %s CASCADE`)
+
+	reaped, err := f.store.ReapOrphanSlots(t.Context(), f.cfg)
+	require.ErrorIs(t, err, decode.ErrSlotDroppedPublicationLeft)
+	var foreign *decode.ForeignStateError
+	require.ErrorAs(t, err, &foreign)
+	assert.Equal(t, decode.ForeignObjectPublication, foreign.Object, "the reaper refuses the publication that publishes no table")
+	assert.Equal(t, checkpoint.Reaped{Dropped: []string{name}, Failed: name}, reaped)
+	gone := proveGone(t, f.pool, f.table.Schema, f.table.Table, true)
+	require.Equal(t, leftoverState{Publication: true}, readLeftovers(t, f.pool, gone), "the reaper left the publication")
+
+	discarded, err := discardGoneWith(t, f.cfg, f.store, f.pool, gone)
+	require.NoError(t, err)
+	assert.Equal(t, schemachange.Discarded{
+		Schema:      f.table.Schema,
+		Table:       f.table.Table,
+		Publication: name,
 	}, discarded)
 	assert.Equal(t, leftoverState{}, readLeftovers(t, f.pool, gone), "nothing of the run remains")
 }
