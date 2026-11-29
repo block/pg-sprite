@@ -239,9 +239,9 @@ func TestPlanUndeclaredLiveForeignKeyIsDropped(t *testing.T) {
 	assert.Equal(t, router.DispositionExecute, report.Disposition)
 }
 
-// A live foreign key into another schema cannot be declared, since a desired
-// file names tables unqualified, so the diff plans its drop whatever the file
-// says. The drop is shown for review and refused, so planning an unrelated
+// A live foreign key into a schema the request does not list in
+// ForeignKeySchemas cannot be declared, since the file may not reference that
+// schema, so the diff plans its drop whatever the file says. The drop is shown for review and refused, so planning an unrelated
 // change to the table never removes a key its author had no way to keep.
 func TestPlanDropOfAForeignKeyIntoAnotherSchemaIsRefused(t *testing.T) {
 	pool, schema := foreignKeyPool(t)

@@ -40,6 +40,10 @@ var (
 	// target. Desired files are schema-relative; the live schema comes from
 	// the caller, and qualification could escape the scratch schema.
 	ErrQualifiedName = errors.New("desired schema statements must use unqualified names")
+	// ErrForeignKeyIntoSystemSchema is returned when a foreign key
+	// references a table in a schema the server keeps for itself, such as
+	// pg_catalog or a session's temporary schema (see SystemSchema).
+	ErrForeignKeyIntoSystemSchema = errors.New("a foreign key cannot reference a table in a system schema")
 	// ErrConcurrentIndex is returned for CREATE INDEX CONCURRENTLY, which
 	// cannot run inside the scratch transaction.
 	ErrConcurrentIndex = errors.New("CONCURRENTLY cannot be used in a desired schema")
@@ -161,6 +165,7 @@ type DesiredSchema struct {
 	permanent        bool
 	partition        bool
 	referenced       []string
+	foreign          []TableName
 	statements       []Statement
 	extensionSchemas []string
 }
@@ -190,6 +195,11 @@ func (ds DesiredSchema) PartitionOf() bool { return ds.partition }
 // CREATE TABLE's foreign keys reference, sorted and distinct; a
 // self-reference is not listed. The slice is a copy.
 func (ds DesiredSchema) ReferencedTables() []string { return slices.Clone(ds.referenced) }
+
+// ForeignReferencedTables returns the tables in other schemas the CREATE
+// TABLE's foreign keys reference by a schema-qualified name, sorted and
+// distinct. The slice is a copy.
+func (ds DesiredSchema) ForeignReferencedTables() []TableName { return slices.Clone(ds.foreign) }
 
 // Statements returns the admitted statements in execution order: the
 // CREATE TABLE first, the indexes in input order after it — an index
@@ -239,7 +249,9 @@ func (ds DesiredSchema) WithExtensionSchemas(schemas ...string) (DesiredSchema, 
 // declarative front door can execute on a scratch schema: one unqualified
 // CREATE TABLE and unqualified, non-concurrent CREATE INDEX statements on
 // it. Foreign keys are admitted for planning when the table they reference
-// is unqualified, or is the table itself; desired-state execution adds,
+// is unqualified, or is the table itself, or is named in another schema that
+// is not a system schema; a plan reaches another schema only when its caller
+// allows it (see ForeignReferencedTables). Desired-state execution adds,
 // drops, and changes them (see docs/limitations.md). Anything else is
 // refused with a typed error. A file that refuses statements and declares
 // no table beside statements that need one returns an error matching both
@@ -287,7 +299,7 @@ func parseDesiredTree(source *desiredSource, stmts []fileStatement) (DesiredSche
 			ds.foreignKeys = len(foreignKeyConstraints(raw.GetStmt().GetCreateStmt())) > 0
 			ds.primaryKey = declaresPrimaryKey(raw.GetStmt().GetCreateStmt())
 			ds.permanent = raw.GetStmt().GetCreateStmt().GetRelation().GetRelpersistence() == "p"
-			if ds.referenced, err = referencedTables(raw.GetStmt().GetCreateStmt()); err != nil {
+			if ds.referenced, ds.foreign, err = referencedTables(raw.GetStmt().GetCreateStmt()); err != nil {
 				if err := refused.refuse(i, raw, err); err != nil {
 					return DesiredSchema{}, err
 				}

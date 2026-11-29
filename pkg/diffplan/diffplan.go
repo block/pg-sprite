@@ -42,6 +42,11 @@ type Request struct {
 	Schema string
 	// Desired is the parsed desired-state schema for the table.
 	Desired statement.DesiredSchema
+	// ForeignKeySchemas names the schemas, other than Schema, that a
+	// desired foreign key may reference a table in (see
+	// schemadiff.DesiredOptions). Empty refuses every such reference with
+	// schemadiff.ErrForeignKeySchemaNotAllowed.
+	ForeignKeySchemas []string
 }
 
 // Plan derives the ordered, classified, and routed convergence plan for the
@@ -66,6 +71,7 @@ func Plan(ctx context.Context, pool *pgxpool.Pool, req Request) (plan.Report, er
 	if ds.Table() == "" {
 		return plan.Report{}, errors.New("plan desired schema: desired state names no table")
 	}
+	desiredOpts := schemadiff.DesiredOptions{ForeignKeySchemas: req.ForeignKeySchemas}
 
 	report := plan.NewReport(plan.SourceDiff)
 	report.Schema = req.Schema
@@ -95,12 +101,13 @@ func Plan(ctx context.Context, pool *pgxpool.Pool, req Request) (plan.Report, er
 			}
 		}
 		// A new table's foreign keys reference tables that must already
-		// exist in the target schema. Building the desired table in the
+		// exist, in the target schema or in another schema the request
+		// lets the plan reach. Building the desired table in the
 		// scratch schema checks each one, so planning refuses a missing or
 		// unreadable table, and one whose referenced columns the role cannot
 		// reference, instead of leaving the create to fail.
-		if len(ds.ReferencedTables()) > 0 {
-			desired, err := schemadiff.IntrospectDesired(ctx, pool, req.Schema, ds)
+		if len(ds.ReferencedTables()) > 0 || len(ds.ForeignReferencedTables()) > 0 {
+			desired, err := schemadiff.IntrospectDesiredWith(ctx, pool, req.Schema, ds, desiredOpts)
 			if err != nil {
 				return plan.Report{}, err
 			}
@@ -112,7 +119,7 @@ func Plan(ctx context.Context, pool *pgxpool.Pool, req Request) (plan.Report, er
 		return plan.Report{}, err
 	default:
 		facts = planner.FactsFrom(live)
-		desired, err := schemadiff.IntrospectDesired(ctx, pool, req.Schema, ds)
+		desired, err := schemadiff.IntrospectDesiredWith(ctx, pool, req.Schema, ds, desiredOpts)
 		if err != nil {
 			return plan.Report{}, err
 		}
@@ -179,7 +186,7 @@ func Plan(ctx context.Context, pool *pgxpool.Pool, req Request) (plan.Report, er
 	if err := recordNotNullScaffolds(ctx, pool, report.Statements); err != nil {
 		return plan.Report{}, err
 	}
-	plan.RefuseUndeclarableForeignKeyDrops(&report, undeclarableForeignKeys(live))
+	plan.RefuseUndeclarableForeignKeyDrops(&report, undeclarableForeignKeys(live, req.ForeignKeySchemas))
 	plan.RefuseColumnFirstForeignKeyDrops(&report, columnFirstForeignKeys)
 	plan.RefuseChangedForeignKeyDrops(&report, changedForeignKeys)
 	if !tableExists {
@@ -238,18 +245,29 @@ func refusePublishedWithoutKey(ctx context.Context, pool *pgxpool.Pool, schema s
 
 // undeclarableForeignKeys names the live table's foreign keys a desired file
 // cannot declare, so the diff always plans their drop: a key into another
-// schema, since a file names tables unqualified, and a key from the table to
+// schema the plan may not reach (foreign), and a key from the table to
 // itself whose referenced columns are unique only through a standalone
 // unique index, since the file's CREATE TABLE declares the key before the
 // CREATE INDEX after it runs. Export refuses the same two shapes.
-func undeclarableForeignKeys(live schemadiff.Model) map[string]bool {
+func undeclarableForeignKeys(live schemadiff.Model, foreign []string) map[string]bool {
 	keys := map[string]bool{}
 	for _, con := range live.Constraints {
-		if con.ForeignKey && (con.ReferencesOtherSchema || con.SelfReferencesStandaloneIndex) {
+		if !con.ForeignKey {
+			continue
+		}
+		if con.SelfReferencesStandaloneIndex || referencesUnreachableSchema(con, foreign) {
 			keys[con.Name] = true
 		}
 	}
 	return keys
+}
+
+// referencesUnreachableSchema reports whether con references a table in
+// another schema that the desired file may not name: one the request does not
+// list in ForeignKeySchemas, or one on the read path. A key into the target
+// schema is always declarable.
+func referencesUnreachableSchema(con schemadiff.Constraint, foreign []string) bool {
+	return con.ReferencesOtherSchema && !schemadiff.ForeignReferenceDeclarable(con, foreign)
 }
 
 // routePartitionedTarget applies the partitioned-parent routing to a plan
@@ -289,7 +307,7 @@ func requireReferencesForAddedKeys(ctx context.Context, pool *pgxpool.Pool, sche
 // itself needs none, since the role creating the table owns it.
 func requireReferencesForCreatedKeys(ctx context.Context, pool *pgxpool.Pool, schema string, desired schemadiff.Model) error {
 	for _, con := range desired.Constraints {
-		if con.References == nil || con.References.Table == desired.Table {
+		if con.References == nil || (con.References.Schema == "" && con.References.Table == desired.Table) {
 			continue
 		}
 		if err := schemadiff.RequireReferencesPrivilege(ctx, pool, schema, *con.References); err != nil {

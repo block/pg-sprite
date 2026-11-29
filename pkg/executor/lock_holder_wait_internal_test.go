@@ -157,6 +157,46 @@ func TestWaitOutsideLockQueueWaitsOnlyOnReadsAndWrites(t *testing.T) {
 	assert.Equal(t, qualifiedName(f.schema, "users"), outcome.holder.table)
 }
 
+// Dropping a foreign key takes ACCESS EXCLUSIVE on the table it references,
+// which the statement does not name. The step reads that table from the
+// catalog, even in another schema, and waits there for a reader as well as a
+// writer, so it never queues behind one on a table it only reaches through
+// the key. The catalog read is made on a session whose search_path plants
+// decoy operators ahead of pg_catalog.
+func TestWaitOutsideLockQueueWaitsOnTheTableADroppedForeignKeyReferences(t *testing.T) {
+	f := newHolderWaitFixture(t)
+	other := testutil.NewSchema(t, f.admin)
+	f.exec(t, `
+		CREATE TABLE `+other+`.users (id int PRIMARY KEY);
+		CREATE TABLE %[1]s.orders (id int PRIMARY KEY, user_id int
+			CONSTRAINT orders_user_fk REFERENCES `+other+`.users (id))`)
+	for _, typ := range []string{"text", "name", "oid", "char"} {
+		f.exec(t, `
+			CREATE FUNCTION %[1]s.never(`+typ+`, `+typ+`) RETURNS boolean
+				LANGUAGE sql IMMUTABLE AS 'SELECT false';
+			CREATE OPERATOR %[1]s.= (LEFTARG = `+typ+`, RIGHTARG = `+typ+`, FUNCTION = %[1]s.never)`)
+	}
+	shadowed := testutil.NewCatalogShadowingPool(t, f.url, f.schema)
+	drop := parseStatement(t, fmt.Sprintf("ALTER TABLE %s.orders DROP CONSTRAINT orders_user_fk", f.schema))
+	tables, err := nativeLockedTables(drop, f.schema, "orders")
+	require.NoError(t, err)
+	tables, err = withDroppedForeignKeyTables(t.Context(), shadowed, drop, f.schema, "orders", tables)
+	require.NoError(t, err)
+	require.Len(t, tables, 2)
+	assert.Equal(t, lockedTable{schema: other, table: "users", descendants: true, modes: readAndWriteLockModes()}, tables[1])
+
+	readerPID := holdLock(t, f.admin, fmt.Sprintf("SELECT count(*) FROM %s.users", other))
+	outcome, err := waitOutsideLockQueue(t.Context(), f.admin, tables, time.Second, systemHolderWaitClock(), func(*progress.LockHolderWait) {})
+	require.NoError(t, err)
+	requireOutlasted(t, outcome, readerPID)
+	assert.Equal(t, qualifiedName(other, "users"), outcome.holder.table)
+
+	unrelated := parseStatement(t, fmt.Sprintf("ALTER TABLE %s.orders DROP CONSTRAINT orders_pkey", f.schema))
+	kept, err := withDroppedForeignKeyTables(t.Context(), f.admin, unrelated, f.schema, "orders", nil)
+	require.NoError(t, err)
+	assert.Empty(t, kept, "dropping a key that is not a foreign key reaches no other table")
+}
+
 // fakeHolderWaitClock advances only when the wait sleeps, and records each
 // sleep.
 type fakeHolderWaitClock struct {

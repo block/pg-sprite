@@ -153,3 +153,32 @@ func TestForeignKeyReferencedTables(t *testing.T) {
 	require.NoError(t, err)
 	assert.Empty(t, tables)
 }
+
+// A foreign-key definition read back from the server names the stand-in its
+// scratch build referenced. Retargeting it changes only that schema, where
+// the parser places the reference, and leaves every other byte as printed,
+// including a column that happens to share the stand-in's name.
+func TestRetargetForeignKeyDefinition(t *testing.T) {
+	got, err := RetargetForeignKeyDefinition(
+		"FOREIGN KEY (standin, user_id) REFERENCES standin.users(standin, id) ON DELETE CASCADE NOT VALID",
+		"standin", `"Auth"`)
+	require.NoError(t, err)
+	assert.Equal(t,
+		`FOREIGN KEY (standin, user_id) REFERENCES "Auth".users(standin, id) ON DELETE CASCADE NOT VALID`, got)
+}
+
+// A definition whose reference is not qualified by the expected schema, or
+// that is not a foreign key at all, is refused rather than left unchanged.
+func TestRetargetForeignKeyDefinitionRefusesOtherReferences(t *testing.T) {
+	for name, def := range map[string]string{
+		"unqualified":  "FOREIGN KEY (user_id) REFERENCES users(id)",
+		"other schema": "FOREIGN KEY (user_id) REFERENCES auth.users(id)",
+		"quoted":       `FOREIGN KEY (user_id) REFERENCES "standin".users(id)`,
+		"not a key":    "CHECK (user_id > 0)",
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := RetargetForeignKeyDefinition(def, "standin", "auth")
+			require.ErrorIs(t, err, ErrForeignKeyReferenceNotFound)
+		})
+	}
+}

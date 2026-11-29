@@ -522,6 +522,9 @@ run ends by planning again to confirm nothing is left.
   remove or move one.
 - Extension types named without a schema, such as `citext` installed in
   `extensions`, need `--extension-schema extensions`.
+- A foreign key into a table in another schema, such as `auth.users`, needs
+  `--foreign-key-schema auth`. Without it the file is refused before
+  anything is planned.
 
 ### Apply a reviewed drop
 
