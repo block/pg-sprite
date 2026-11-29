@@ -1333,6 +1333,7 @@ attempt to reuse — and drops a slot the server created but did not describe us
 sessions of one database on one cluster, by `IDENTIFY_SYSTEM` against `pg_control_system()`,
 before any slot command or `START_REPLICATION`; `DropSlot` waits for a holder under the
 caller's context alone, reports a cut-off wait as an error and never as a drop, reports a drop only once the catalog no longer shows the slot,
+reading the catalog on the pool once more when that read fails and judging a drop the server ran whose replication connection then fails to close by the same read, so a slot the catalog no longer shows has its publication dropped as after a clean drop and the close's error returned as `ErrSlotDroppedConnectionNotClosed` (`TestDropSlotWhoseConnectionFailsToCloseDropsThePublicationToo`, `TestDropSlotConfirmsOnAFreshReadWhenTheFirstConfirmingReadFails`), while a refused drop never carries it (`TestDropIdleSlotOfAHeldSlotWhoseConnectionFailsToCloseLeavesBoth`),
 drops only a slot `InspectSlot` reads as `Own` (the one ownership rule the drop and resume share; any read error refuses the drop, so the drop needs every function the inspection runs — `TestDropSlotRefusedWhenTheOwnershipReadFails`),
 drops only a publication of the shape `CreateSlot` makes, reports a publication it refuses or
 fails to drop once the slot is gone as `ErrSlotDroppedPublicationLeft` joined with the
@@ -1374,7 +1375,12 @@ the first failure and names the slot in `Failed`, a slot the drop took before it
 was refused listed in `Dropped` too
 (`TestReapOrphanSlotsReportsASlotDroppedBeforeItsPublicationWasRefused`) and a slot whose drop
 failed before it was gone never listed there
-(`TestReapOrphanSlotsWhoseDropFailsBeforeTheSlotIsGoneListsNothingDropped`); a database whose checkpoint table does not
+(`TestReapOrphanSlotsWhoseDropFailsBeforeTheSlotIsGoneListsNothingDropped`); a drop whose
+replication connection fails to close is listed in `Dropped`, publication dropped, with the
+close's error on `Unclosed`, and the pass goes on
+(`TestReapOrphanSlotsCarriesADropWhoseConnectionFailsToCloseOnToThePublication`), unless the
+catalog still shows a slot of the name, which stops the pass at it in `Failed` alone
+(`TestReapOrphanSlotsStopsAtASlotTheCatalogStillShowsAfterAFailedClose`); a database whose checkpoint table does not
 exist is refused with `ErrTableMissing` rather than read as all orphans; two reapers over one
 database take turns at each slot, the one that waited finding the slot gone;
 `Store.PreviewOrphanSlots` sorts the same reads by the same rule under no lock and drops

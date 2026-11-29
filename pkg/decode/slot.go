@@ -198,8 +198,12 @@ func ReplaceSlot(ctx context.Context, cfg dbconn.Config, pool *pgxpool.Pool, tar
 	if err != nil {
 		return nil, err
 	}
-	if err := dropSlot(ctx, cfg, pool, name, true); err != nil {
+	closeErr, err := dropSlot(ctx, cfg, pool, name, true)
+	if err != nil {
 		return nil, err
+	}
+	if closeErr != nil {
+		return nil, closeErr
 	}
 	return CreateSlot(ctx, cfg, pool, target)
 }
