@@ -142,8 +142,32 @@ No next step asks you to drop a trigger, foreign key, publication, policy, or vi
 run: the application would lose what it does while the copy runs. The shapes you can change
 safely are a missing primary key, which you add online as [primary-keys.md](primary-keys.md)
 shows, and a replica identity of `NOTHING`, which `ALTER TABLE ... REPLICA IDENTITY DEFAULT`
-fixes. The environment checks below run only once the table's shape passes, so a
-table refused for its shape can still be refused for its environment on the next run.
+fixes.
+
+The environment checks below run only once the table's shape passes, because they take the
+shape's proof as input. So that a table refused for its shape does not learn on the next run
+that the server needs a restart, a live run refused for its shape also previews the
+environment checks that need no proof: logical decoding (`wal_level`), a replication slot
+another database or a physical slot holds under the name the run would use, and free
+replication slots and WAL senders. Each problem the preview finds is listed after the
+shape causes, under its usual environment cause, with `"advisory": true`:
+
+```json
+    {
+      "cause": "copy-and-swap-logical-decoding-unavailable",
+      "class": "environmental",
+      "detail": "wal_level is replica; set wal_level = logical (a restart-only setting)",
+      "next_step": "set wal_level = logical, which takes effect only after a server restart, or run the change with the table's writes blocked, which decodes no WAL; this is a preview: the full environment check runs once the table's shape passes",
+      "advisory": true
+    }
+```
+
+The preview reads server settings and the replication views only, so it takes no lock on the
+table. It leaves out the disk check, which reads the table's size (a read that locks the
+table) and what a stopped run already holds (a read that locks the shadow). An offline run
+(`--block-writes`) needs none of the previewed facts, so it gets no preview. The preview
+decides nothing: once the shape passes, the full environment check runs as below and may
+still refuse, for disk headroom or a setting that changed in between.
 
 Live runs also need logical decoding. Without it, a live run is refused before anything is built:
 

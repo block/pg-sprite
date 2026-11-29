@@ -104,7 +104,7 @@ func (f *partitionedKeyFlow) resolveTarget(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		if err := readUncoveredPartitionKeys(ctx, q, target.schema, f.req.spec.name, f.req.spec.columns, keyedTables(target, tree)); err != nil {
+		if err := readUncoveredPartitionKeys(ctx, q, target.schema, f.req.spec.name, plainKeyElements(f.req.spec.columns), keyedTables(target, tree)); err != nil {
 			return err
 		}
 		f.target = target

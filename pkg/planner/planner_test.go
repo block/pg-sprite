@@ -1592,10 +1592,11 @@ func TestClassifyAddColumnByTheProvenRewrite(t *testing.T) {
 			reason: planner.ReasonVolatileDefault,
 		},
 		{
-			name:   "stable default stored in the catalog",
-			sql:    "ALTER TABLE t ADD COLUMN created timestamptz NOT NULL DEFAULT now()",
-			route:  planner.RouteNative,
-			reason: planner.ReasonFastDefault,
+			name:    "stable default stored in the catalog",
+			sql:     "ALTER TABLE t ADD COLUMN created timestamptz NOT NULL DEFAULT now()",
+			route:   planner.RouteNative,
+			reason:  planner.ReasonFastDefault,
+			catalog: true,
 		},
 		{
 			name:    "constant default stored in the catalog",
@@ -1690,7 +1691,7 @@ func TestClassifyAddColumnByTheProvenRewrite(t *testing.T) {
 			assert.Equal(t, tc.reason, plan.Decisions[0].Reason)
 			assert.Equal(t, tc.unverified, plan.Decisions[0].Unverified)
 			assert.Equal(t, tc.catalog, plan.Decisions[0].ProvenCatalogOnly,
-				"only a column with no default or a literal one, that the server proved neither rewrites, scans the table, nor runs user code, is catalog-only")
+				"only a column the server proved neither rewrites, scans the table, nor runs user code for is catalog-only")
 		})
 	}
 }
@@ -1698,8 +1699,9 @@ func TestClassifyAddColumnByTheProvenRewrite(t *testing.T) {
 // Dropping a column, a default, a NOT NULL, or a constraint, and renaming an
 // index, change only the catalog: PostgreSQL never rewrites or reads the
 // table and runs no user code for them, so each is marked catalog-only. Setting a default is not
-// marked, since coercing it to a user-defined column type runs that type's
-// input function under the lock. Changing a column's storage options or a
+// marked without the server's proof (Facts.DefaultsRunNoUserCode), since
+// coercing it to a user-defined column type runs that type's input function
+// under the lock. Changing a column's storage options or a
 // table's options is metadata-only too but is not marked, and a cascading
 // drop is refused before any mark.
 func TestClassifyMarksCatalogOnlyKinds(t *testing.T) {

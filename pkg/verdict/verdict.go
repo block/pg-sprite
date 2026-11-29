@@ -626,8 +626,10 @@ type Verdict struct {
 	// preflight refused for the table's shape: every shape cause the table
 	// has, in the order the preflight decides them, so the first is Cause
 	// and carries Class. One run reports them all, each with the objects
-	// behind it and one next step. Empty for every other verdict, an
-	// environment refusal of the same route included.
+	// behind it and one next step. On a live migrate.Run (one that decodes
+	// WAL) the shape causes are followed by the environment causes a
+	// read-only preview finds, each marked Advisory. Empty for every other verdict,
+	// an environment refusal of the same route included.
 	Causes []RefusalCause `json:"causes,omitempty"`
 	// WritesBlocked is true on an executed, failed, or refused copy-and-swap
 	// verdict whose run blocked the table's writes (offline mode,
@@ -830,6 +832,11 @@ type Verdict struct {
 	// refusal of an accepted DROP INDEX would have dropped; nil for every
 	// other verdict.
 	IndexUsage *IndexUsage `json:"index_usage,omitempty"`
+	// LockHolder is the session that held the table through a step's or a
+	// copy-and-swap cutover's whole wait outside the lock queue, so the
+	// lock was never requested; nil for every verdict that did not end on
+	// such a holder.
+	LockHolder *LockHolder `json:"lock_holder,omitempty"`
 }
 
 // RefusalCause is one of several causes behind a refusal: its typed cause,
@@ -844,6 +851,12 @@ type RefusalCause struct {
 	Detail string `json:"detail"`
 	// NextStep is the one thing the operator does about the cause.
 	NextStep string `json:"next_step"`
+	// Advisory marks a cause found by a preview rather than decided by the
+	// check that refused: an environment cause listed beside a
+	// copy-and-swap shape refusal, read without the proof the environment
+	// check takes. The environment check itself runs, and may refuse
+	// again, once the shape passes. False for every cause that refused.
+	Advisory bool `json:"advisory,omitempty"`
 }
 
 // RefusedStatement is one statement a desired file refused and where it

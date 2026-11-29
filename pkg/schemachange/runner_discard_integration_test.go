@@ -52,9 +52,18 @@ type leftoverState struct {
 	Shadow, Slot, Publication, Fence, Row bool
 }
 
+// derivedNames is what readLeftovers needs of a discard's proof: the
+// table's names and the slot name they derive, which the shape of a table
+// that stands and the proof of a table since dropped both answer.
+type derivedNames interface {
+	Schema() string
+	Table() string
+	DecodingName() string
+}
+
 // readLeftovers reads leftoverState for shape's table straight from the
 // catalog and the checkpoint table.
-func readLeftovers(t *testing.T, pool *pgxpool.Pool, shape preflight.CopySwapShape) leftoverState {
+func readLeftovers(t *testing.T, pool *pgxpool.Pool, shape derivedNames) leftoverState {
 	t.Helper()
 	var s leftoverState
 	require.NoError(t, pool.QueryRow(t.Context(), `

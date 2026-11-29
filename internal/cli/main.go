@@ -61,22 +61,31 @@ func Main(args []string, version string, stdout, stderr io.Writer) (code int) {
 	}
 
 	err = runInterruptible(kctx)
-	// A refusal verdict was already printed; its exit code is distinct from
-	// operational errors so automation can branch on the difference.
-	//
-	// The exit mapping is closed and public: 0 success, 1 failed, 2 refused,
-	// 3 accepted-blocking. A new code is added as a pkg/verdict sentinel with
-	// its own case here, not through an ExitCode() method on an error.
+	code, report := exitStatus(err)
+	if report {
+		parser.Errorf("%s", err)
+	}
+	return code
+}
+
+// exitStatus maps a command's error to the process exit code and reports
+// whether the entry point prints the error on stderr. A refusal verdict
+// was already printed; its exit code is distinct from operational errors
+// so automation can branch on the difference, and it prints no error line.
+//
+// The exit mapping is closed and public: 0 success, 1 failed, 2 refused,
+// 3 accepted-blocking. A new code is added as a pkg/verdict sentinel with
+// its own case here, not through an ExitCode() method on an error.
+func exitStatus(err error) (code int, report bool) {
 	switch {
 	case errors.Is(err, verdict.ErrRefused):
-		return verdict.ExitCodeRefused
+		return verdict.ExitCodeRefused, false
 	case errors.Is(err, verdict.ErrAcceptedBlocking):
-		return verdict.ExitCodeAcceptedBlocking
+		return verdict.ExitCodeAcceptedBlocking, false
 	case err != nil:
-		parser.Errorf("%s", err)
-		return exitFailed
+		return exitFailed, true
 	}
-	return 0
+	return 0, false
 }
 
 // runInterruptible runs the parsed command under a context the operator's

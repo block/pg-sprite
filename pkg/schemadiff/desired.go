@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -53,8 +54,68 @@ var ErrDesiredConstraintMerged = errors.New("a desired constraint repeats anothe
 //
 // The file's unqualified names also resolve against the desired schema's
 // extension schemas, which the model still prints qualified.
+//
+// A foreign key into another schema is refused with
+// ErrForeignKeySchemaNotAllowed; IntrospectDesiredWith admits one into a
+// schema the caller names.
 func IntrospectDesired(ctx context.Context, db *pgxpool.Pool, schema string, desired statement.DesiredSchema) (Model, error) {
-	return introspectDesiredStatements(ctx, db, desired.Table(), desired.Statements(), referencedFrom{schema: schema, tables: desired.ReferencedTables()}, desired.ExtensionSchemas())
+	return IntrospectDesiredWith(ctx, db, schema, desired, DesiredOptions{})
+}
+
+// DesiredOptions widens what IntrospectDesiredWith admits beyond
+// IntrospectDesired's default.
+type DesiredOptions struct {
+	// ForeignKeySchemas names the schemas, other than the target, that a
+	// desired foreign key may reference a table in. A caller lists the
+	// schemas no one manages declaratively, such as one an extension or a
+	// hosting platform owns, and leaves out every schema it manages: a
+	// foreign key into a managed schema would tie this table's plan to a
+	// table another plan may change. Empty admits none.
+	ForeignKeySchemas []string
+}
+
+// ErrForeignKeySchemaNotAllowed is returned when a desired foreign key
+// references a table in another schema than the target that the caller did
+// not name in DesiredOptions.ForeignKeySchemas, or names the target schema
+// itself, which a desired file leaves unqualified.
+var ErrForeignKeySchemaNotAllowed = errors.New("a foreign key references a table in a schema this plan may not reach")
+
+// IntrospectDesiredWith is IntrospectDesired with the options opts. A table
+// a foreign key references in another schema is copied into a stand-in
+// schema of its own, so the key binds that copy and never the live table,
+// and the model prints the reference under the referenced schema's name, as
+// the live table's definition does.
+func IntrospectDesiredWith(ctx context.Context, db *pgxpool.Pool, schema string, desired statement.DesiredSchema, opts DesiredOptions) (Model, error) {
+	foreign := desired.ForeignReferencedTables()
+	if err := refuseUnreachableForeignSchemas(desired.Table(), schema, foreign, opts.ForeignKeySchemas); err != nil {
+		return Model{}, err
+	}
+	refs := referencedFrom{schema: schema, tables: desired.ReferencedTables(), foreign: foreign}
+	return introspectDesiredStatements(ctx, db, desired.Table(), desired.Statements(), refs, desired.ExtensionSchemas())
+}
+
+// refuseUnreachableForeignSchemas fails with ErrForeignKeySchemaNotAllowed
+// unless every table in foreign is in a schema allowed lists. The target
+// schema is refused even when listed: a desired file names its own schema's
+// tables unqualified. So is a schema on the search_path the target is
+// introspected under, such as public behind another target: the live
+// definition prints a reference there unqualified, as if it were in the
+// target, so the two sides could not be told apart.
+func refuseUnreachableForeignSchemas(table, target string, foreign []statement.TableName, allowed []string) error {
+	for _, ref := range foreign {
+		switch {
+		case ref.Schema == target:
+			return fmt.Errorf("%w: foreign key on %q qualifies %s.%s with the table's own schema; leave it unqualified",
+				ErrForeignKeySchemaNotAllowed, table, ref.Schema, ref.Name)
+		case slices.Contains(searchPathFor(target), ref.Schema):
+			return fmt.Errorf("%w: foreign key on %q references %s.%s, and schema %q is on the path the table is read under",
+				ErrForeignKeySchemaNotAllowed, table, ref.Schema, ref.Name, ref.Schema)
+		case !slices.Contains(allowed, ref.Schema):
+			return fmt.Errorf("%w: foreign key on %q references %s.%s, and schema %q is not one this plan may reach (list it in ForeignKeySchemas, or pass --foreign-key-schema)",
+				ErrForeignKeySchemaNotAllowed, table, ref.Schema, ref.Name, ref.Schema)
+		}
+	}
+	return nil
 }
 
 // referencedFrom names the live tables the scratch schema copies before the
@@ -63,6 +124,9 @@ func IntrospectDesired(ctx context.Context, db *pgxpool.Pool, schema string, des
 type referencedFrom struct {
 	schema string
 	tables []string
+	// foreign are the tables in other schemas, each copied into a stand-in
+	// schema created for its schema.
+	foreign []statement.TableName
 }
 
 func introspectDesiredStatements(ctx context.Context, db *pgxpool.Pool, table string, statements []statement.Statement, refs referencedFrom, extensions []string) (Model, error) {
@@ -120,6 +184,10 @@ func introspectDesiredTransaction(ctx context.Context, tx pgx.Tx, table string, 
 	if err := createReferencedStandIns(ctx, tx, scratch, refs.schema, refs.tables); err != nil {
 		return Model{}, err
 	}
+	standIns, err := createForeignStandIns(ctx, tx, refs.foreign)
+	if err != nil {
+		return Model{}, err
+	}
 	// Statements arrive in execution order — the CREATE TABLE first — so
 	// an index never replays before the table it targets exists.
 	policyPath := false
@@ -133,14 +201,21 @@ func introspectDesiredTransaction(ctx context.Context, tx pgx.Tx, table string, 
 			}
 			policyPath = true
 		}
-		if _, err := tx.Exec(ctx, st.SQL()); err != nil {
+		sql, err := standIns.retarget(st)
+		if err != nil {
+			return Model{}, err
+		}
+		if _, err := tx.Exec(ctx, sql); err != nil {
 			if rejected := desiredStatementRejection(st.SQL(), err); rejected != nil {
 				return Model{}, rejected
 			}
 			return Model{}, fmt.Errorf("execute desired statement on scratch schema: %w", err)
 		}
 	}
-	if err := confirmForeignKeysBindScratch(ctx, tx, scratch, table); err != nil {
+	if err := confirmForeignKeysBindScratch(ctx, tx, append([]string{scratch}, standIns.schemas()...), table); err != nil {
+		return Model{}, err
+	}
+	if err := ConfirmExtensionMembers(ctx, tx, scratch, table, extensions); err != nil {
 		return Model{}, err
 	}
 	m, err := introspectOnPath(ctx, tx, scratch, table, path, true)
@@ -154,6 +229,9 @@ func introspectDesiredTransaction(ctx context.Context, tx pgx.Tx, table string, 
 		return Model{}, err
 	}
 	if m, err = settleDesired(ctx, tx, scratch, refs.schema, table, path, m); err != nil {
+		return Model{}, err
+	}
+	if err := standIns.restoreReferences(ctx, tx, &m); err != nil {
 		return Model{}, err
 	}
 	if err := tx.Rollback(ctx); err != nil {

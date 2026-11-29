@@ -4,18 +4,22 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/block/pg-sprite/pkg/dbconn"
+	"github.com/block/pg-sprite/pkg/statement"
 )
 
 // ErrReferencedTableNotFound is returned when a desired file's foreign key
-// references a table that does not exist in the target schema. The scratch
-// build binds each foreign key to an empty copy of the live referenced
-// table, so the referenced table must already exist.
-var ErrReferencedTableNotFound = errors.New("foreign key references a table that does not exist in the target schema")
+// references a table that does not exist: an unqualified reference names a
+// table in the target schema, and a qualified one a table in the schema it
+// names, which the error spells out. The scratch build binds each foreign
+// key to an empty copy of the live referenced table, so the referenced table
+// must already exist.
+var ErrReferencedTableNotFound = errors.New("foreign key references a table that does not exist")
 
 // ErrReferencedTableNotReadable is returned when the planning role lacks
 // SELECT on a table a desired file's foreign key references. The scratch
@@ -84,10 +88,14 @@ func createReferencedStandIns(ctx context.Context, tx pgx.Tx, scratch, schema st
 }
 
 // RequireReferencesPrivilege fails with ErrReferencedTableNotReferenceable
-// unless the current role may create a foreign key to ref in schema: it holds
+// unless the current role may create a foreign key to ref: it holds
 // REFERENCES on the table or on every referenced column, the rule PostgreSQL
-// applies when the key is added.
+// applies when the key is added. The table is read from ref.Schema when the
+// reference names another schema, and from schema otherwise.
 func RequireReferencesPrivilege(ctx context.Context, q Querier, schema string, ref ForeignKeyReference) error {
+	if ref.Schema != "" {
+		schema = ref.Schema
+	}
 	table := pgx.Identifier{schema, ref.Table}.Sanitize()
 	for _, column := range ref.Columns {
 		var granted bool
@@ -137,11 +145,14 @@ func renameStandInIndexes(ctx context.Context, tx pgx.Tx, scratch, table string,
 }
 
 // confirmForeignKeysBindScratch fails closed unless every foreign key the
-// desired table carries references a relation in the scratch schema. The
-// stand-ins make that true by construction; this proves it, so a reference
-// the parse boundary failed to list surfaces as an invariant violation
-// rather than as a comparison against a live table's binding.
-func confirmForeignKeysBindScratch(ctx context.Context, tx pgx.Tx, scratch, table string) error {
+// desired table carries references a relation in one of the scratch build's
+// own schemas: the scratch schema, which holds the table, and the stand-in
+// schemas of foreign references. The stand-ins make that true by
+// construction; this proves it, so a reference the parse boundary failed to
+// list surfaces as an invariant violation rather than as a comparison
+// against a live table's binding.
+func confirmForeignKeysBindScratch(ctx context.Context, tx pgx.Tx, schemas []string, table string) error {
+	scratch := schemas[0]
 	var escaped []string
 	// INV: CO-9 — the read runs under the scratch build's path, which lists
 	// the target schema, so every relation and operator is qualified.
@@ -154,8 +165,8 @@ func confirmForeignKeysBindScratch(ctx context.Context, tx pgx.Tx, scratch, tabl
 		JOIN pg_catalog.pg_namespace refn ON refn.oid OPERATOR(pg_catalog.=) ref.relnamespace
 		WHERE con.contype OPERATOR(pg_catalog.=) 'f'
 		      AND reln.nspname OPERATOR(pg_catalog.=) $1 AND rel.relname OPERATOR(pg_catalog.=) $2
-		      AND refn.nspname OPERATOR(pg_catalog.<>) $1
-		ORDER BY con.conname`, scratch, table)
+		      AND refn.nspname OPERATOR(pg_catalog.<>) ALL ($3::pg_catalog.text[])
+		ORDER BY con.conname`, scratch, table, schemas)
 	if err != nil {
 		return fmt.Errorf("read scratch foreign keys of %s: %w", table, err)
 	}
@@ -173,6 +184,113 @@ func confirmForeignKeysBindScratch(ctx context.Context, tx pgx.Tx, scratch, tabl
 	if len(escaped) > 0 {
 		return fmt.Errorf("%w: foreign keys %q on desired table %q reference a relation outside the scratch schema",
 			dbconn.ErrInvariantViolation, escaped, table)
+	}
+	return nil
+}
+
+// foreignStandIns maps each schema a desired foreign key reaches into to the
+// stand-in schema the scratch build created for it. The zero value maps
+// nothing, so a build with no foreign references runs its statements as
+// written.
+type foreignStandIns struct {
+	// bySchema maps a referenced schema to its stand-in.
+	bySchema map[string]string
+}
+
+// createForeignStandIns creates, for each schema the tables in foreign are
+// in, a stand-in schema with a scratch name, and in it an empty copy of each
+// of those tables, as createReferencedStandIns does for the target schema's
+// own. The copy carries the live table's columns and its primary key and
+// unique constraints, so a key the desired file references that the live
+// table lacks, or holds without a unique constraint, fails the scratch
+// build with the server's own error, at plan time.
+func createForeignStandIns(ctx context.Context, tx pgx.Tx, foreign []statement.TableName) (foreignStandIns, error) {
+	s := foreignStandIns{bySchema: map[string]string{}}
+	tables := map[string][]string{}
+	var order []string
+	for _, ref := range foreign {
+		if _, ok := tables[ref.Schema]; !ok {
+			order = append(order, ref.Schema)
+		}
+		tables[ref.Schema] = append(tables[ref.Schema], ref.Name)
+	}
+	for _, schema := range order {
+		standIn, err := scratchSchemaName()
+		if err != nil {
+			return foreignStandIns{}, err
+		}
+		if _, err := tx.Exec(ctx, "CREATE SCHEMA "+pgx.Identifier{standIn}.Sanitize()); err != nil {
+			return foreignStandIns{}, fmt.Errorf("create stand-in schema for referenced schema %s: %w", schema, err)
+		}
+		if err := createReferencedStandIns(ctx, tx, standIn, schema, tables[schema]); err != nil {
+			return foreignStandIns{}, err
+		}
+		s.bySchema[schema] = standIn
+	}
+	return s, nil
+}
+
+// schemas returns the stand-in schemas, sorted.
+func (s foreignStandIns) schemas() []string {
+	out := make([]string, 0, len(s.bySchema))
+	for _, standIn := range s.bySchema {
+		out = append(out, standIn)
+	}
+	slices.Sort(out)
+	return out
+}
+
+// retarget returns the SQL the scratch build runs for st: a CREATE TABLE
+// with each foreign reference pointed at its stand-in, and any other
+// statement as written.
+func (s foreignStandIns) retarget(st statement.Statement) (string, error) {
+	if len(s.bySchema) == 0 || st.Kind() != statement.KindCreateTable {
+		return st.SQL(), nil
+	}
+	sql, err := statement.RetargetForeignKeyReferences(st.SQL(), s.bySchema)
+	if err != nil {
+		return "", fmt.Errorf("point foreign references of %s at their stand-ins: %w", st.Table(), err)
+	}
+	return sql, nil
+}
+
+// restoreReferences rewrites each foreign key of m that references a
+// stand-in to reference the schema the stand-in copied from, as the live
+// table's definition prints it. The server prints a reference to a schema
+// off the search_path qualified, and the stand-in's name is plain, so the
+// parser finds the reference as <stand-in>.<table>, and only that schema is
+// rewritten, spelled as the server quotes it. A definition whose reference
+// the parser does not find qualified by its stand-in is an invariant
+// violation.
+func (s foreignStandIns) restoreReferences(ctx context.Context, q Querier, m *Model) error {
+	if len(s.bySchema) == 0 {
+		return nil
+	}
+	schemaOf := map[string]string{}
+	for schema, standIn := range s.bySchema {
+		schemaOf[standIn] = schema
+	}
+	for i := range m.Constraints {
+		con := &m.Constraints[i]
+		if con.References == nil {
+			continue
+		}
+		schema, ok := schemaOf[con.References.Schema]
+		if !ok {
+			continue
+		}
+		var quoted string
+		// INV: CO-9 — the function is pg_catalog-qualified.
+		if err := q.QueryRow(ctx, "SELECT pg_catalog.quote_ident($1)", schema).Scan(&quoted); err != nil {
+			return fmt.Errorf("quote referenced schema %s: %w", schema, err)
+		}
+		def, err := statement.RetargetForeignKeyDefinition(con.Def, con.References.Schema, quoted)
+		if err != nil {
+			return fmt.Errorf("%w: foreign key %q does not reference its stand-in where the parser expects: %w",
+				dbconn.ErrInvariantViolation, con.Name, err)
+		}
+		con.Def = def
+		con.References.Schema = schema
 	}
 	return nil
 }

@@ -105,6 +105,10 @@ func TestDiscardRefusalSortsCauses(t *testing.T) {
 	require.True(t, ok)
 	assert.Equal(t, string(verdict.ReasonInsufficientPrivileges), cause)
 
+	cause, ok = discardRefusal(fmt.Errorf("discard public.orders: %w: public.orders is relation 16384 again", preflight.ErrRelationExists))
+	require.True(t, ok, "a table made under the name after the proof is refused, not a failure with no report")
+	assert.Equal(t, discardCauseRelationExists, cause)
+
 	_, ok = discardRefusal(errors.New("connection reset by peer"))
 	assert.False(t, ok, "an operational failure is not a refusal")
 }
@@ -159,7 +163,7 @@ func TestDocListsTheCausesDiscardNames(t *testing.T) {
 	_, row, found := strings.Cut(section, "\n| `cause` | ")
 	require.True(t, found, "the discard report has a cause row")
 	row, _, _ = strings.Cut(row, "\n")
-	for _, cause := range []string{discardCauseTableLockHeld, discardCauseTableLockUnconfirmed, discardCauseSlotActive, string(verdict.ReasonInsufficientPrivileges)} {
+	for _, cause := range []string{discardCauseTableLockHeld, discardCauseTableLockUnconfirmed, discardCauseSlotActive, discardCauseRelationExists, string(verdict.ReasonInsufficientPrivileges)} {
 		assert.Contains(t, row, "`"+cause+"`")
 	}
 }
