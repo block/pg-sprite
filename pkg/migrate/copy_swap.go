@@ -477,7 +477,8 @@ func copySwapRunVerdict(st statement.Statement, hold sourceHold, err error) (ver
 			return modeMismatchVerdict(st, r, hold, true, 0), nil
 		}
 		v := refusedVerdict(st, r, err.Error())
-		if cause == schemachange.CauseResumeSlotBacklog {
+		switch cause {
+		case schemachange.CauseResumeSlotBacklog:
 			// The CLI operator acts on the flags, so the detail is built
 			// from the slot's figures rather than the library's text.
 			backlog, ok := errors.AsType[*schemachange.SlotBacklogError](err)
@@ -485,6 +486,17 @@ func copySwapRunVerdict(st statement.Statement, hold sourceHold, err error) (ver
 				return verdict.Verdict{}, fmt.Errorf("%w: %s refusal carries no slot reading", executor.ErrInvariantViolation, cause)
 			}
 			v.Detail = slotBacklogRefusalDetail(backlog)
+		case schemachange.CauseResumeSourceChanged:
+			// The CLI operator acts on the commands, so the detail is
+			// built from what the run leaves rather than the library's
+			// text, which names the library's options.
+			standing, ok := errors.AsType[*schemachange.StandingRunError](err)
+			if !ok {
+				return verdict.Verdict{}, fmt.Errorf("%w: %s refusal names nothing the run leaves", executor.ErrInvariantViolation, cause)
+			}
+			v.Detail = sourceChangedDetail(standing)
+		case schemachange.CauseSchemaDrift, schemachange.CauseFidelityDrift:
+			v.Detail = cutoverDriftDetail(err)
 		}
 		switch hold {
 		case holdFence:
@@ -492,12 +504,12 @@ func copySwapRunVerdict(st statement.Statement, hold sourceHold, err error) (ver
 			// fence standing (fenceAfterStop read it in the catalog), so
 			// the table still refuses writes until the cause is acted on.
 			v.WritesBlocked = true
-			v.Detail += "; the checkpoint row remains and the source stays fenced against writes until the run is resumed or started over, as the cause says"
+			v.Detail += holdNote(cause, true)
 		case holdRowOnly:
 			// The row remains, but the catalog shows no fence on the
 			// table: it was dropped and created again, or the fence was
 			// dropped or disabled by hand.
-			v.Detail += "; the checkpoint row remains, but no write fence stands on the source, so the table takes writes until the run is resumed or started over, as the cause says"
+			v.Detail += holdNote(cause, false)
 		}
 		return v, nil
 	}

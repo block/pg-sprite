@@ -196,13 +196,16 @@ func copySwapRunStoppedVerdict(st statement.Statement, table string, s stoppedRu
 	return v
 }
 
-// stoppedRunDetail names the stopped run on table and the way past it,
-// offering the restart only when restartable. A run that blocked the
-// table's writes is finished only by a run that blocks them too, so its
-// statement is named with the acknowledgement, and the detail says
-// whether its fence stands. A row before its cutover can also be abandoned with
-// discard; one in cutover may record a swap that committed, which neither
-// a discard nor a restart undoes.
+// stoppedRunDetail names the stopped run on table and the ways past it,
+// offering the restart only when restartable, and the restart and the
+// discard only before the run's cutover, whose swap may have committed and
+// which neither undoes. A run that blocked the table's writes is finished
+// only by a run that blocks them too, so its statement is named with the
+// acknowledgement, and the detail says whether its fence stands. The detail is
+// written for the CLI operator and names CLI flags and commands, as
+// copySwapStoppedRemedy's does; a library host routes on the verdict's
+// cause, and its restart acknowledgement is CopySwapOptions.Restart with
+// CopySwapOptions.Enabled, its discard schemachange.Runner.Discard.
 func stoppedRunDetail(table string, s stoppedRun, restartable bool) string {
 	if s.unjudged != "" {
 		return fmt.Sprintf("a copy-and-swap run on %s left %s standing, and this pg-sprite cannot judge it: %s; "+
@@ -217,13 +220,12 @@ func stoppedRunDetail(table string, s stoppedRun, restartable bool) string {
 		"%s to finish it, then run this one",
 		s.cp.Statement, table, s.cp.Phase, finish)
 	pastSwap := s.cp.Phase == checkpoint.PhaseCutover
-	if !pastSwap {
-		detail += fmt.Sprintf(", or abandon it with pg-sprite discard %s (schemachange.Runner.Discard) and then run this one", table)
-	}
 	if restartable && !pastSwap {
-		detail += ", or, when this statement routes to copy-and-swap, start it over with the restart acknowledgement " +
-			"and the route opened (--restart SCHEMA.TABLE with --copy-and-swap; CopySwapOptions.Restart with Enabled), " +
-			"which discards the stopped run first"
+		detail += fmt.Sprintf(", or, when this statement routes to copy-and-swap, run it with --copy-and-swap --restart %s, "+
+			"which discards the stopped run first", table)
+	}
+	if !pastSwap {
+		detail += fmt.Sprintf(", or abandon the stopped run without running its change with pg-sprite discard %s, then run this one", table)
 	}
 	if s.stoppedBlockingWrites() {
 		detail += "; " + stoppedFenceClause(s.fenced, pastSwap)
