@@ -20,15 +20,30 @@ import (
 type Publishing struct {
 	Publications []string
 	Slots        []string
+	// GeneratedPublications names those of Publications that also send a
+	// stored generated column (publish_generated_columns = stored, from
+	// PostgreSQL 18), rendered and sorted the same way. No publication
+	// sends a virtual generated column.
+	GeneratedPublications []string
 }
 
+// generatedColumnPublicationsSince is the first server version whose
+// publications can send stored generated columns (pg_publication.pubgencols).
+const generatedColumnPublicationsSince = 180000
+
+// publishesAnyChange matches a publication that publishes at least one kind
+// of change. Every change pgoutput sends, a delete or a truncate included,
+// is preceded by the table's description with every published column, and
+// a subscriber whose table lacks one of them stops at it.
+const publishesAnyChange = `(p.pubinsert OR p.pubupdate OR p.pubdelete OR p.pubtruncate)`
+
 // ReadTablePublishing reads the publications that send a column the table
-// gains: every publication that publishes the inserts or updates of
-// schema.table, or of a table above or below it in a partition or
-// inheritance tree, without a column list. A column list names the columns
-// a publication sends, so a column added later is not among them; a delete
-// sends only the replica identity, which a new column is not part of. A
-// table that does not exist has none.
+// gains: every publication that publishes any change of schema.table, or
+// of a permanent table above or below it in a partition or inheritance
+// tree, without a column list. A column list names the columns a
+// publication sends, so a column added later is not among them. PostgreSQL
+// publishes only permanent tables, so a table that is unlogged or
+// temporary, or does not exist, has none.
 func ReadTablePublishing(ctx context.Context, db rowQuerier, schema, table string) (Publishing, error) {
 	version, err := serverVersionNum(ctx, db)
 	if err != nil {
@@ -38,13 +53,17 @@ func ReadTablePublishing(ctx context.Context, db rowQuerier, schema, table strin
 	// schema membership, and the catalogs that record them do not exist.
 	listed := `true`
 	inSchema := `false`
+	generated := `false`
+	if version >= generatedColumnPublicationsSince {
+		generated = `p.pubgencols OPERATOR(pg_catalog.=) 's'`
+	}
 	if version >= schemaPublicationsSince {
 		listed = `r.prattrs IS NULL`
 		inSchema = `EXISTS (SELECT 1 FROM pg_catalog.pg_publication_namespace pn
 		                    JOIN tree ON pn.pnnspid OPERATOR(pg_catalog.=) tree.nsp
 		                    WHERE pn.pnpubid OPERATOR(pg_catalog.=) p.oid)`
 	}
-	var publications []string
+	var publications, generatedPublications []string
 	// INV: CO-9 — every relation, function, and operator is
 	// pg_catalog-qualified.
 	err = db.QueryRow(ctx, `WITH RECURSIVE root(oid) AS (
@@ -66,62 +85,41 @@ func ReadTablePublishing(ctx context.Context, db rowQuerier, schema, table strin
 		tree(oid, nsp) AS (
 			SELECT c.oid, c.relnamespace FROM pg_catalog.pg_class c
 			WHERE c.oid OPERATOR(pg_catalog.=) ANY (SELECT oid FROM below UNION SELECT oid FROM above)
+			  AND c.relpersistence OPERATOR(pg_catalog.=) 'p'
 		)
-		SELECT COALESCE(pg_catalog.array_agg(p.pubname::pg_catalog.text ORDER BY p.pubname), '{}')
+		SELECT COALESCE(pg_catalog.array_agg(p.pubname::pg_catalog.text ORDER BY p.pubname), '{}'),
+			COALESCE(pg_catalog.array_agg(p.pubname::pg_catalog.text ORDER BY p.pubname) FILTER (WHERE `+generated+`), '{}')
 		FROM pg_catalog.pg_publication p
-		WHERE (p.pubinsert OR p.pubupdate)
-		  AND EXISTS (SELECT 1 FROM tree)
+		WHERE `+publishesAnyChange+`
+		  AND EXISTS (SELECT 1 FROM tree JOIN root ON tree.oid OPERATOR(pg_catalog.=) root.oid)
 		  AND (p.puballtables
 		       OR EXISTS (SELECT 1 FROM pg_catalog.pg_publication_rel r
 		                  JOIN tree ON r.prrelid OPERATOR(pg_catalog.=) tree.oid
 		                  WHERE r.prpubid OPERATOR(pg_catalog.=) p.oid AND `+listed+`)
-		       OR `+inSchema+`)`, schema, table).Scan(&publications)
+		       OR `+inSchema+`)`, schema, table).Scan(&publications, &generatedPublications)
 	if err != nil {
 		return Publishing{}, fmt.Errorf("read the publications of %s: %w", qualifiedName(schema, table), err)
 	}
-	return withReadingSlots(ctx, db, publications, qualifiedName(schema, table))
+	return withReadingSlots(ctx, db, publications, generatedPublications, qualifiedName(schema, table))
 }
 
 // ReadNewTablePublishing reads the publications that send the changes of a
-// permanent table created in schema: those FOR ALL TABLES and, on a server
-// that has them, those FOR TABLES IN SCHEMA that list schema, publishing
-// any of inserts, updates, or deletes. A publication that lists its tables
-// one by one does not publish a table that does not exist yet. A partition
-// is published as itself unless the publication publishes partitions
-// through their root, which an existing table carries, so for a partition
-// those publications are left out. The publications a partition gains
-// from a parent listed by name are not read.
-func ReadNewTablePublishing(ctx context.Context, db rowQuerier, schema string, partition bool) (Publishing, error) {
-	version, err := serverVersionNum(ctx, db)
+// permanent table created in schema: those newTablePublications names that
+// publish any change. A desired file cannot declare a partition, so the
+// table is never one.
+func ReadNewTablePublishing(ctx context.Context, db rowQuerier, schema string) (Publishing, error) {
+	publications, err := newTablePublications(ctx, db, schema, publishesAnyChange)
 	if err != nil {
-		return Publishing{}, fmt.Errorf("read the server version to find the publications of new tables in %s: %w", schema, err)
+		return Publishing{}, err
 	}
-	inSchema := `false`
-	args := []any{partition}
-	if version >= schemaPublicationsSince {
-		inSchema = `EXISTS (SELECT 1 FROM pg_catalog.pg_publication_namespace pn
-		                    JOIN pg_catalog.pg_namespace n ON n.oid OPERATOR(pg_catalog.=) pn.pnnspid
-		                    WHERE pn.pnpubid OPERATOR(pg_catalog.=) p.oid AND n.nspname OPERATOR(pg_catalog.=) $2)`
-		args = append(args, schema)
-	}
-	var publications []string
-	// INV: CO-9 — every catalog name in this query is pg_catalog-qualified.
-	err = db.QueryRow(ctx, `
-		SELECT COALESCE(pg_catalog.array_agg(p.pubname::pg_catalog.text ORDER BY p.pubname), '{}')
-		FROM pg_catalog.pg_publication p
-		WHERE (p.pubinsert OR p.pubupdate OR p.pubdelete)
-		  AND NOT ($1 AND p.pubviaroot)
-		  AND (p.puballtables OR `+inSchema+`)`, args...).Scan(&publications)
-	if err != nil {
-		return Publishing{}, fmt.Errorf("read the publications of new tables in %s: %w", schema, err)
-	}
-	return withReadingSlots(ctx, db, publications, "new tables in "+schema)
+	return withReadingSlots(ctx, db, publications, nil, "new tables in "+schema)
 }
 
 // withReadingSlots completes publications, read for subject, with the
 // pgoutput slots that may be reading them, dropping the engine's own names
-// from both and returning the zero value unless both remain.
-func withReadingSlots(ctx context.Context, db rowQuerier, publications []string, subject string) (Publishing, error) {
+// from both and returning the zero value unless both remain. generated is
+// the subset of publications that send stored generated columns.
+func withReadingSlots(ctx context.Context, db rowQuerier, publications, generated []string, subject string) (Publishing, error) {
 	publications = withoutEngineDecodingNames(publications)
 	if len(publications) == 0 {
 		return Publishing{}, nil
@@ -141,7 +139,11 @@ func withReadingSlots(ctx context.Context, db rowQuerier, publications []string,
 	if len(slots) == 0 {
 		return Publishing{}, nil
 	}
-	return Publishing{Publications: quotedNames(publications), Slots: quotedNames(slots)}, nil
+	publishing := Publishing{Publications: quotedNames(publications), Slots: quotedNames(slots)}
+	if generated = withoutEngineDecodingNames(generated); len(generated) > 0 {
+		publishing.GeneratedPublications = quotedNames(generated)
+	}
+	return publishing, nil
 }
 
 func serverVersionNum(ctx context.Context, db rowQuerier) (int, error) {

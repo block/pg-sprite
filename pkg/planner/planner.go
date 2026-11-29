@@ -521,14 +521,20 @@ func PublishingHelp(kind statement.OpKind) string {
 }
 
 // publishingReached returns the publications and slots a change sends a
-// new column or a new table to: an added column that is not generated,
-// since no publication sends a generated column by default, or a created
-// table. The facts already hold only what reaches the table.
+// new column or a new table to: an added column, by every publication
+// that publishes the table or, for a stored generated column, by those
+// that send generated columns, or a created table. The facts already hold
+// only what reaches the table.
 func publishingReached(op statement.Op, publishing preflight.Publishing) (publications, slots []string) {
 	switch {
 	case len(publishing.Publications) == 0:
 		return nil, nil
-	case op.Kind == statement.OpAddColumn && !op.GeneratedStored:
+	case op.Kind == statement.OpAddColumn && op.GeneratedStored:
+		if len(publishing.GeneratedPublications) == 0 {
+			return nil, nil
+		}
+		return publishing.GeneratedPublications, publishing.Slots
+	case op.Kind == statement.OpAddColumn:
 		// Every change to a row then carries the column.
 		return publishing.Publications, publishing.Slots
 	case op.Kind == statement.OpCreateTable:

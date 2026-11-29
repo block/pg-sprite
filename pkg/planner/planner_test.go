@@ -1853,4 +1853,12 @@ func TestClassifyNamesThePublicationsANewColumnReaches(t *testing.T) {
 		}
 		assert.Equal(t, classifyWithFacts(t, sql, planner.Facts{ColumnTypes: facts.ColumnTypes}).Route, d.Route, sql)
 	}
+
+	// A publication that sends stored generated columns sends an added
+	// one, and only those publications are named for it.
+	facts.Publishing.Publications = []string{`"pub_all"`, `"pub_generated"`}
+	facts.Publishing.GeneratedPublications = []string{`"pub_generated"`}
+	d := classifyWithFacts(t, "ALTER TABLE orders ADD COLUMN total numeric GENERATED ALWAYS AS (id * 2) STORED", facts)
+	assert.Equal(t, []string{`"pub_generated"`}, d.ReplicatingPublications)
+	assert.Equal(t, publishing.Slots, d.ReplicationSlots)
 }
