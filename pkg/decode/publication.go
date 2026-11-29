@@ -94,7 +94,9 @@ func verifyPublication(ctx context.Context, pool *pgxpool.Pool, name string, tar
 // dropOwnPublication drops the publication of the derived name when it is
 // one this package created, and refuses with a ForeignStateError when it is
 // not. The one fact the drop cannot check without the target is which table
-// the publication publishes. A publication already absent is success.
+// the publication publishes; a publication of the route's flags that
+// publishes no table, as DROP TABLE leaves the route's, is dropped too
+// (notTheRoutesToDrop). A publication already absent is success.
 func dropOwnPublication(ctx context.Context, pool *pgxpool.Pool, name string) error {
 	shape, found, err := readPublicationShape(ctx, pool, name)
 	if err != nil {
@@ -103,7 +105,8 @@ func dropOwnPublication(ctx context.Context, pool *pgxpool.Pool, name string) er
 	if !found {
 		return nil
 	}
-	if detail := shape.notTheRoutes(); detail != "" {
+	// INV: ST-3 — only a publication of the route's shape is dropped.
+	if detail := shape.notTheRoutesToDrop(); detail != "" {
 		return foreignPublication(name, detail)
 	}
 	if _, err := pool.Exec(ctx, `DROP PUBLICATION IF EXISTS `+pgx.Identifier{name}.Sanitize()); err != nil {
@@ -245,15 +248,10 @@ func (s publicationShape) publishesEveryOperation() bool {
 // is the route's: one plain table membership, every operation, nothing
 // else.
 func (s publicationShape) notTheRoutes() string {
+	if detail := s.notTheRoutesFlags(); detail != "" {
+		return detail
+	}
 	switch {
-	case s.allTables:
-		return "it is FOR ALL TABLES"
-	case s.schemas != 0:
-		return "it publishes whole schemas"
-	case !s.publishesEveryOperation():
-		return "it does not publish every operation (insert, update, delete, truncate)"
-	case s.viaRoot:
-		return "it publishes through the partition root"
 	case len(s.tables) != 1:
 		return fmt.Sprintf("it publishes %d tables", len(s.tables))
 	case s.tables[0].rowFilter:
@@ -263,4 +261,36 @@ func (s publicationShape) notTheRoutes() string {
 	default:
 		return ""
 	}
+}
+
+// notTheRoutesFlags is the part of notTheRoutes that does not look at the
+// table memberships: every operation, and nothing published beyond
+// explicit tables.
+func (s publicationShape) notTheRoutesFlags() string {
+	switch {
+	case s.allTables:
+		return "it is FOR ALL TABLES"
+	case s.schemas != 0:
+		return "it publishes whole schemas"
+	case !s.publishesEveryOperation():
+		return "it does not publish every operation (insert, update, delete, truncate)"
+	case s.viaRoot:
+		return "it publishes through the partition root"
+	default:
+		return ""
+	}
+}
+
+// notTheRoutesToDrop is notTheRoutes for the drop, which also takes a
+// publication of the route's flags that publishes no table: DROP TABLE
+// takes the table out of every publication, so the route's publication of
+// a table since dropped publishes nothing, and dropping a publication that
+// publishes nothing keeps no table's changes from anyone. The create path
+// never takes such a publication, since a slot decoding through it would
+// see none of the target's changes.
+func (s publicationShape) notTheRoutesToDrop() string {
+	if len(s.tables) == 0 {
+		return s.notTheRoutesFlags()
+	}
+	return s.notTheRoutes()
 }

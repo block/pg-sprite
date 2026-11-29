@@ -900,6 +900,25 @@ shadow and the fence still stand. A run's row or holder that appears between
 that check and the slot's drop is caught at the drop, after the shadow and
 the fence are gone: the outcome is then `stopped` with that cause and exit 1.
 
+A table dropped after its run stopped (`DROP TABLE ... CASCADE` takes an
+offline run's write fence with it, but leaves the shadow, a live run's slot
+and publication, and the checkpoint row) is discarded the same way, found by
+its name: the shadow's name, the slot's name, and the row all derive from
+the schema and table names. With the table gone there is no shape to prove,
+so the role needs only replication access when the run holds a slot, and the
+report never names a write fence. A relation under the shadow's name is
+dropped only when it is the table the run built, as the checkpoint row
+records it; any other relation there is refused as
+`shadow-foreign-relation`, and with no checkpoint row at all as
+`shadow-unrecorded`, both with nothing dropped: drop it by hand once you
+know it is not wanted. A row in `cutover` is refused as
+`cutover-outcome-ambiguous`: whether its swap committed is read from the
+table under the source's name, and there is none, so nothing (the shadow, a
+retained `_old` table, the row) can be proven the run's to drop. Read the
+catalog and remove them by hand. A name no table bears and no run left
+anything under still fails as no table, so a mistyped name is not reported
+as nothing to discard.
+
 A discard that dropped everything it found and then failed to release the
 table's lock reports its outcome as usual, with the release's error in
 `detail`, and exits 0: nothing is left to discard, and the server frees the
@@ -923,7 +942,7 @@ removed, or changes meaning.
 | `format_version` | The report's shape, 1 |
 | `table` | The table as given |
 | `outcome` | `discarded`, `nothing-to-discard`, `refused` (exit 2, nothing dropped), or `stopped` (exit 1, the fields below name what was dropped before the failure) |
-| `cause` | The refusal cause of a `refused` or `stopped` discard; `""` otherwise, and for a stop that was not a refusal. It is one of the causes the command names, `table-lock-held`, `table-lock-unconfirmed`, `slot-active`, and `insufficient-privileges`; a copy-and-swap shape cause from the preflight ([`CopySwapRefusalCause`](refusal-classes.md#copy-and-swap-refused-keyed-on-copyswaprefusalcause)); or a shadow operation cause from the engine ([`RefusalCause`](refusal-classes.md#shadow-operation-refusals-keyed-on-refusalcause)), of which a discard meets `restart-swap-committed`, `resume-row-terminal`, `resume-row-mismatch`, and `resume-slot-foreign` as above; `shadow-foreign-relation` and `shadow-owner-mismatch` when a relation under the shadow's name, or the table itself, is not the one the engine's run made or proved; and `shadow-lock-lost`, `shadow-lock-held-elsewhere`, and `shadow-lock-unconfirmed` when the table's lock is lost or cannot be confirmed mid-discard. A script that meets a cause it does not know treats it as a refusal to read by hand |
+| `cause` | The refusal cause of a `refused` or `stopped` discard; `""` otherwise, and for a stop that was not a refusal. It is one of the causes the command names, `table-lock-held`, `table-lock-unconfirmed`, `slot-active`, and `insufficient-privileges`; a copy-and-swap shape cause from the preflight ([`CopySwapRefusalCause`](refusal-classes.md#copy-and-swap-refused-keyed-on-copyswaprefusalcause)); or a shadow operation cause from the engine ([`RefusalCause`](refusal-classes.md#shadow-operation-refusals-keyed-on-refusalcause)), of which a discard meets `restart-swap-committed`, `resume-row-terminal`, `resume-row-mismatch`, and `resume-slot-foreign` as above, and, for a table dropped after its run stopped, `cutover-outcome-ambiguous` and `shadow-unrecorded`; `shadow-foreign-relation` and `shadow-owner-mismatch` when a relation under the shadow's name, or the table itself, is not the one the engine's run made or proved; and `shadow-lock-lost`, `shadow-lock-held-elsewhere`, and `shadow-lock-unconfirmed` when the table's lock is lost or cannot be confirmed mid-discard. A script that meets a cause it does not know treats it as a refusal to read by hand |
 | `detail` | The error behind a `refused` or `stopped` discard, or the table lock's release error after a discard that completed; `""` otherwise |
 | `row_phase` | The phase of the checkpoint row deleted, `""` when none was |
 | `shadow` | The shadow table dropped, in the table's schema, `""` when none was |
@@ -934,7 +953,7 @@ removed, or changes meaning.
 
 stdout is empty, with exit 1, when the command failed before it dropped
 anything and was not refused, such as a connection failure or a table name
-no table bears.
+no table bears and no stopped run left anything under.
 
 A program that embeds pg-sprite as a Go library can poll a run's phase, step,
 and row, checksum, and catch-up counters directly; that snapshot is the
