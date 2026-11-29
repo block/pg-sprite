@@ -131,6 +131,13 @@ type DesiredResult struct {
 	// statement verdict that stopped execution. Empty when
 	// the reason has none or Outcome is not refused.
 	Cause verdict.Cause `json:"cause,omitempty"`
+	// Causes is set on a whole-plan copy-and-swap-refused result whose
+	// preflight refused the table's shape at admission: every shape cause
+	// the table has, in the order the preflight decides them, so the first
+	// is Cause and carries Class, as on the imperative verdict. A statement
+	// refused for its shape at execution time carries them on its own
+	// verdict in Verdicts. Empty for every other result.
+	Causes []verdict.RefusalCause `json:"causes,omitempty"`
 	// Detail is the human explanation: why refused, what committed, or
 	// that there was nothing to do.
 	Detail string `json:"detail,omitempty"`

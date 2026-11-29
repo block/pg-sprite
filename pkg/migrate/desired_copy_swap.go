@@ -82,12 +82,12 @@ func admitCopySwap(ctx context.Context, pool *pgxpool.Pool, report plan.Report, 
 	if err != nil {
 		return stopped("the route's checkpoint store could not be opened", err)
 	}
-	_, err = checkCopySwap(ctx, pool, store, report.Schema, report.Table, opts.CopySwap)
-	if err == nil {
+	_, preflightErr := checkCopySwap(ctx, pool, store, report.Schema, report.Table, opts.CopySwap)
+	if preflightErr == nil {
 		return DesiredResult{}, true, nil
 	}
-	noLogicalDecoding := preflight.CopySwapRefusalCauseOf(err) == preflight.CopySwapCauseLogicalDecodingUnavailable
-	r, detail, err := classifyCopySwapPreflight(err)
+	noLogicalDecoding := preflight.CopySwapRefusalCauseOf(preflightErr) == preflight.CopySwapCauseLogicalDecodingUnavailable
+	r, detail, err := classifyCopySwapPreflight(preflightErr)
 	if err != nil {
 		return stopped("the route's preflight could not finish", err)
 	}
@@ -98,7 +98,11 @@ func admitCopySwap(ctx context.Context, pool *pgxpool.Pool, report plan.Report, 
 		detail += fmt.Sprintf("; to run offline instead, blocking the table's writes until each swap, run each planned statement with migrate --alter --block-writes %s.%s",
 			report.Schema, report.Table)
 	}
-	return refuseCopySwapPlan(report, first, r, detail), false, nil
+	refusal, err := refuseCopySwapPlan(report, first, preflightErr, r, detail)
+	if err != nil {
+		return stopped("the route's preflight refused the table with a cause outside the closed set", err)
+	}
+	return refusal, false, nil
 }
 
 // AdmitPlanCopySwapPartitioning is [AdmitCopySwapPartitioning] for a
@@ -121,23 +125,40 @@ func AdmitPlanCopySwapPartitioning(ctx context.Context, pool *pgxpool.Pool, repo
 	if !routed {
 		return DesiredResult{}, true, nil
 	}
-	err := preflight.CheckCopySwapPartitioning(ctx, pool, report.Schema, report.Table)
-	if err == nil {
+	preflightErr := preflight.CheckCopySwapPartitioning(ctx, pool, report.Schema, report.Table)
+	if preflightErr == nil {
 		return DesiredResult{}, true, nil
 	}
-	r, detail, err := classifyCopySwapPreflight(err)
+	r, detail, err := classifyCopySwapPreflight(preflightErr)
 	if err != nil {
 		return DesiredResult{}, false, fmt.Errorf("planned statement %d routes to copy-and-swap: %w", first+1, err)
 	}
-	return refuseCopySwapPlan(report, first, r, detail), false, nil
+	refusal, err := refuseCopySwapPlan(report, first, preflightErr, r, detail)
+	if err != nil {
+		return DesiredResult{}, false, fmt.Errorf("planned statement %d routes to copy-and-swap: %w", first+1, err)
+	}
+	return refusal, false, nil
 }
 
 // refuseCopySwapPlan is the whole-plan refusal for a table the route's
 // preflight refused, naming the first planned statement that routes to it.
-func refuseCopySwapPlan(report plan.Report, first int, r verdict.Refusal, detail string) DesiredResult {
-	return DesiredResult{Plan: report}.refused(r, fmt.Sprintf(
+// A refusal for the table's shape lists every shape cause, as the
+// imperative verdict does; a cause outside the closed set is an invariant
+// violation, and nothing is refused.
+func refuseCopySwapPlan(report plan.Report, first int, preflightErr error, r verdict.Refusal, detail string) (DesiredResult, error) {
+	result := DesiredResult{Plan: report}.refused(r, fmt.Sprintf(
 		"planned statement %d (%s) routes to copy-and-swap, whose preflight refused the table: %s; nothing was executed",
 		first+1, report.Statements[first].SQL, detail))
+	shape, ok := errors.AsType[*preflight.UnsupportedCopySwapShapeError](preflightErr)
+	if !ok {
+		return result, nil
+	}
+	causes, err := copySwapShapeCauses(shape.Causes)
+	if err != nil {
+		return DesiredResult{}, err
+	}
+	result.Causes = causes
+	return result, nil
 }
 
 // firstCopySwapStatement returns the position of the first planned
