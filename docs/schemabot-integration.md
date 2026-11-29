@@ -1082,6 +1082,12 @@ and PostgreSQL `lock_timeout`). Contract points for the PostgreSQL adapter:
   `diff --json` does not read the route's preflight and prints the report with the
   statement's `execute` disposition; an orchestrator that plans through `diff --json` meets
   the refusal when it applies the plan.
+- **A host that runs the CLI reads stdout, not stderr.** Branch on the exit code and the
+  verdict or report on stdout (`outcome`, `code`, `cause`, `abandoned`); stderr is for the
+  operator, and its wording is not a contract. A failure whose printed detail already holds
+  the error prints a stderr line that only names the table and the outcome and points at
+  stdout ([cli.md](cli.md#use-the-cli-from-scripts-and-agents)), so a host that shows the operator only
+  stderr shows no cause: show the verdict's `detail` instead.
 - **A rename refusal is an operator decision, not a retry.** `RENAME COLUMN` and `RENAME TO`
   refuse as `not-native-safe-rewrite-required` with class `by-design` and `guidance`
   `expand-contract-column` (a column) or `coordinated-table-rename` (a table). Retrying, or
