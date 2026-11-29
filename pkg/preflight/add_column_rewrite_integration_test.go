@@ -37,7 +37,10 @@ type rewriteFixture struct {
 
 func newRewriteFixture(t *testing.T) rewriteFixture {
 	t.Helper()
-	dsn := testutil.StartPostgres(t)
+	// A database of its own: the probe gives up on any catalog lock it
+	// cannot take at once, and other packages' tests churn the catalogs
+	// of the shared one.
+	dsn := testutil.NewDatabase(t, testutil.StartPostgres(t))
 	pool, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: dsn})
 	require.NoError(t, err)
 	t.Cleanup(pool.Close)
