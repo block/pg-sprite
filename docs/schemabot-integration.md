@@ -1093,14 +1093,25 @@ and PostgreSQL `lock_timeout`). Contract points for the PostgreSQL adapter:
   queue for a reader or writer that never let go ends without requesting its lock, with the
   lock budget's outcome: a refusal (`not-native-safe-budget-exceeded`, `cause:
   lock-budget`) for a statement run as written, or `code: budget-lock-exceeded` for a safer
-  sequence's step or a copy-and-swap cutover. Every such verdict carries `lock_holder`:
+  sequence's step, a desired-state create whose foreign key waited on the table it
+  references (`lock_holder.table` is then the referenced table, not the verdict's `table`),
+  or a copy-and-swap cutover. Every such verdict carries `lock_holder`:
   the holder's `pid`, the `table` it held, `held_ns` (how long the wait saw it holding,
   at most the wait), and, when the connected role can see that session in
   `pg_stat_activity`, its `state`, `application_name`, `transaction_age_ns`, and
-  `query_age_ns`; those four are absent otherwise. The query text is never carried. Show
+  `query_age_ns`; those four are absent otherwise. The query text is never carried, but
+  `application_name` is whatever the client set, so escape it like other user text before
+  rendering it into markdown or a table cell. Show
   the operator who holds the table from these fields rather than from `detail`, and retry
   the statement once that session's transaction ends (a copy-and-swap run resumes from its
-  checkpoint row). Every other verdict omits `lock_holder`.
+  checkpoint row). Every other verdict omits `lock_holder`. A Go adapter can read the same
+  session from the returned `*executor.LingeringHolderError` with `errors.As`; a wrapper of
+  `--json`, which has no error to match, reads `lock_holder`. `budget-lock-exceeded` is also
+  the code when the server's `lock_timeout` cancelled the lock request, and then no session
+  was seen and `lock_holder` is absent, so check for it before reading it. A table lock held
+  by another pg-sprite session (another run, a discard, a partitioned build, or a row
+  security change) is a different holder: it is carried by the returned
+  `*dbconn.TableLockHeldError` (`Holder`) and in `detail`, not by `lock_holder`.
 - **Data loss needs the operator's acknowledgement, passed through.** `migrate.Run` refuses a
   statement that drops a column, a constraint, or a `NOT NULL` with
   `destructive-change`, class `by-design`, unless `Options.AllowDestructive` names the

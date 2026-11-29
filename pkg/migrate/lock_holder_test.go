@@ -71,9 +71,39 @@ func TestVerdictNamesTheLingeringHolder(t *testing.T) {
 		assert.Equal(t, wantLockHolder, v.LockHolder)
 	})
 
+	t.Run("a create step whose foreign key waited names the holder in its detail too", func(t *testing.T) {
+		err := fmt.Errorf("planned statement 1: %w", &executor.SequenceStepError{
+			Step: 1, Total: 1, Kind: executor.StepBrief,
+			SQL: "CREATE TABLE billing.notes (id int PRIMARY KEY, invoice_id int REFERENCES billing.invoices)",
+			Err: lingeringReader(),
+		})
+		failed := verdict.Verdict{
+			Outcome: verdict.OutcomeFailed,
+			Code:    string(executor.OutcomeCode(err)),
+			Detail:  createFailureDetail(err),
+		}
+		v := WithServerError(failed, err)
+		assert.Equal(t, string(executor.CodeBudgetLockExceeded), v.Code)
+		assert.Equal(t, wantLockHolder, v.LockHolder)
+		assert.Equal(t, "the step was not attempted: "+lingeringReader().Error()+
+			"; it runs unchanged once that transaction ends; Code names the outcome", v.Detail,
+			"the text verdict names the session lock_holder names")
+	})
+
 	t.Run("a failure without a holder names none", func(t *testing.T) {
 		err := &executor.BudgetError{Cause: executor.CauseLock, Budget: time.Second}
 		v := WithServerError(verdict.Verdict{Outcome: verdict.OutcomeFailed}, err)
 		assert.Nil(t, v.LockHolder)
 	})
+}
+
+// lock_holder is set on a failed verdict only: a refused or executed
+// verdict handed an error whose chain still holds a holder names none, so
+// no verdict reads as if a session caused an outcome it did not.
+func TestWithServerErrorNamesNoHolderOnAVerdictThatDidNotFail(t *testing.T) {
+	err := fmt.Errorf("cutover: %w", lingeringReader())
+	for _, outcome := range []verdict.Outcome{verdict.OutcomeRefused, verdict.OutcomeExecuted} {
+		v := WithServerError(verdict.Verdict{Outcome: outcome, Code: string(executor.CodeBudgetLockExceeded)}, err)
+		assert.Nil(t, v.LockHolder, "a %s verdict carries no lock_holder", outcome)
+	}
 }

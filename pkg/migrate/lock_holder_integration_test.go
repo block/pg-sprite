@@ -36,6 +36,33 @@ type heldReader struct {
 // holding ACCESS SHARE until released.
 func (f copySwapFixture) holdReader(t *testing.T, table string) heldReader {
 	t.Helper()
+	return f.holdTransaction(t, `
+		SELECT pg_backend_pid()
+		FROM `+pgx.Identifier{f.schema, table}.Sanitize()+`
+		LIMIT 1`)
+}
+
+// holdWriter is holdReader for a transaction that has updated a row of
+// table, so it holds ROW EXCLUSIVE, which a foreign key to the table waits
+// on and a read does not.
+func (f copySwapFixture) holdWriter(t *testing.T, table string) heldReader {
+	t.Helper()
+	return f.holdTransaction(t, `
+		WITH touched AS (
+			UPDATE `+pgx.Identifier{f.schema, table}.Sanitize()+`
+			SET note = note
+			WHERE id = 1
+			RETURNING id
+		)
+		SELECT pg_backend_pid()
+		FROM touched`)
+}
+
+// holdTransaction opens a transaction on a connection of its own under
+// lockHolderApplication, runs pidQuery, which returns the backend's PID,
+// and leaves the transaction open, idle, until released.
+func (f copySwapFixture) holdTransaction(t *testing.T, pidQuery string) heldReader {
+	t.Helper()
 	conn, err := pgx.Connect(t.Context(), f.cfg.URL)
 	require.NoError(t, err)
 	tx, err := conn.Begin(t.Context())
@@ -43,8 +70,7 @@ func (f copySwapFixture) holdReader(t *testing.T, table string) heldReader {
 	_, err = tx.Exec(t.Context(), `SET LOCAL application_name = '`+lockHolderApplication+`'`)
 	require.NoError(t, err)
 	var pid uint32
-	require.NoError(t, tx.QueryRow(t.Context(),
-		`SELECT pg_backend_pid() FROM `+pgx.Identifier{f.schema, table}.Sanitize()+` LIMIT 1`).Scan(&pid))
+	require.NoError(t, tx.QueryRow(t.Context(), pidQuery).Scan(&pid))
 	released := false
 	release := func() {
 		if released {
@@ -145,6 +171,46 @@ func TestRunNamesTheReaderThatOutlastedASaferSequenceStepsWait(t *testing.T) {
 	assert.Equal(t, 1, v.FailedStep)
 	assert.Empty(t, v.ExecutedSQL, "nothing committed")
 	f.assertLockHolder(t, v, reader, "orders")
+}
+
+// A desired-state create of
+//
+//	CREATE TABLE order_notes (
+//		id       bigint PRIMARY KEY,
+//		order_id bigint REFERENCES orders (id)
+//	)
+//
+// takes SHARE ROW EXCLUSIVE on orders for its foreign key, so it waits
+// outside the lock queue for a transaction that has written to orders. A
+// writer that outlasts the wait fails the create before it requests the
+// lock: the failed verdict's lock_holder names the writer, its detail
+// says the step was not attempted, and order_notes was not created.
+func TestRunDesiredNamesTheWriterThatOutlastedACreatesForeignKeyWait(t *testing.T) {
+	f := newCopySwapFixture(t)
+	f.createOrders(t)
+	opts := DefaultOptions()
+	opts.Retry.HolderWait = shortHolderWait
+	writer := f.holdWriter(t, "orders")
+	desired, err := statement.ParseDesired(`
+		CREATE TABLE order_notes (
+			id       bigint PRIMARY KEY,
+			order_id bigint REFERENCES orders (id)
+		);`)
+	require.NoError(t, err)
+
+	res, err := RunDesired(t.Context(), f.pool, DesiredRequest{Schema: f.schema, Desired: desired}, opts)
+	var holderErr *executor.LingeringHolderError
+	require.ErrorAs(t, err, &holderErr)
+	assert.Equal(t, verdict.OutcomeFailed, res.Outcome)
+	require.Len(t, res.Verdicts, 1)
+	v := res.Verdicts[0]
+	assert.Equal(t, string(executor.CodeBudgetLockExceeded), v.Code)
+	f.assertLockHolder(t, v, writer, "orders")
+	assert.Contains(t, v.Detail, "the step was not attempted")
+	var created bool
+	require.NoError(t, f.pool.QueryRow(t.Context(),
+		`SELECT to_regclass($1) IS NOT NULL`, f.schema+".order_notes").Scan(&created))
+	assert.False(t, created, "nothing was created")
 }
 
 // A reader that holds the source when a copy-and-swap run that blocked

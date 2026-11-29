@@ -22,7 +22,9 @@ type LockHolder struct {
 	// it was described, or the read that describes it failed.
 	State string `json:"state,omitempty"`
 	// ApplicationName is the session's application_name; also absent when
-	// the client set none.
+	// the client set none. Any client chooses its own, up to the server's
+	// name length, so a host escapes it like other user text before it
+	// renders it into markdown, a table cell, or a comment.
 	ApplicationName string `json:"application_name,omitempty"`
 	// TransactionAge is how long the session's transaction had been open.
 	TransactionAge time.Duration `json:"transaction_age_ns,omitempty"`

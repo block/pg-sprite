@@ -82,8 +82,10 @@ autocommit-each-step has two shapes in the executor:
   queues behind it. The verdict names the same session for a machine in
   `lock_holder` (`pid`, `table`, `held_ns`, and `state`,
   `application_name`, `transaction_age_ns`, `query_age_ns` when the role can
-  see it), on a step run as written, a safer sequence's step, and a
-  copy-and-swap cutover alike; no other verdict carries it. The step
+  see it), on a step run as written, a safer sequence's step, a
+  desired-state create whose foreign key waited on the table it references
+  (there `lock_holder.table` is the referenced table), and a copy-and-swap
+  cutover alike; no other verdict carries it. The step
   runs again unchanged once that transaction ends. It never ends another
   session. A step that
   takes only `SHARE UPDATE EXCLUSIVE` conflicts with no reader or writer,
