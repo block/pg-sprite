@@ -212,6 +212,22 @@ func TestCopySwapRunVerdict(t *testing.T) {
 		assert.False(t, v.Abandoned, "a divergence leaves the run standing for --restart")
 	})
 
+	// The divergence's two ways out name the resolved table, the value
+	// --restart and discard each take. Both are offered for a row in any
+	// phase: a divergence stops the run before its swap, and the restart
+	// and the discard each accept a cutover row whose swap did not commit.
+	t.Run("a divergence names the restart and the discard of its table", func(t *testing.T) {
+		orders, err := statement.ParseOne("ALTER TABLE public.orders ALTER COLUMN id TYPE bigint")
+		require.NoError(t, err)
+		divergence := &checksum.DivergenceError{Report: checksum.Report{Chunks: 3, Mismatches: []checksum.Mismatch{{}}}}
+		v, _ := copySwapRunVerdict(orders, holdSlot, fmt.Errorf("run public.orders: %w", divergence))
+		assert.Equal(t, "the copy-and-swap run stopped: run public.orders: "+divergence.Error()+"; "+
+			"the shadow did not match the source, so running the same statement again would verify the same copy and stop here again; "+
+			"correct the data or the statement, then start the run over with the restart acknowledgement (--restart public.orders), "+
+			"which drops the shadow, drops the replication slot, deletes the checkpoint row, and runs the change from the start, "+
+			"or abandon the run without running the change with pg-sprite discard public.orders", v.Detail)
+	})
+
 	t.Run("a quiesced divergence names the fence as the hold to release", func(t *testing.T) {
 		divergence := &checksum.DivergenceError{Report: checksum.Report{Chunks: 1, Mismatches: []checksum.Mismatch{{}}}}
 		v, _ := copySwapRunVerdict(st, holdFence, divergence)
@@ -488,18 +504,29 @@ func TestCopySwapRunVerdict(t *testing.T) {
 	// A resume refused for the slot's backlog is a refused verdict, not a
 	// stop. Its detail is built from the slot's figures the refusal
 	// carries and names the flags the CLI operator acts on, each remedy
-	// once, without the library's own remedy text.
-	t.Run("a resume refused for its slot's backlog names the ceiling to raise and the restart", func(t *testing.T) {
+	// once, without the library's own remedy text. The restart and the
+	// discard name the resolved table, the value each command takes; the
+	// refusal never leaves a cutover row, so the discard is always offered.
+	t.Run("a resume refused for its slot's backlog names the ceiling to raise, the restart, and the discard of its table", func(t *testing.T) {
+		orders, err := statement.ParseOne("ALTER TABLE public.orders ALTER COLUMN id TYPE bigint")
+		require.NoError(t, err)
 		refused := &schemachange.RefusalError{Cause: schemachange.CauseResumeSlotBacklog, Detail: "the library's account, with a SlotLagCeiling remedy"}
 		backlog := &schemachange.SlotBacklogError{Slot: "pgsprite_x", Unconfirmed: 200 << 20, Ceiling: 128 << 20}
-		v, err := copySwapRunVerdict(st, holdSlot, fmt.Errorf("run: %w: %w", refused, backlog))
+		v, err := copySwapRunVerdict(orders, holdSlot, fmt.Errorf("run: %w: %w", refused, backlog))
 		require.NoError(t, err)
 		assert.Equal(t, verdict.OutcomeRefused, v.Outcome)
 		assert.Equal(t, verdict.ClassEnvironmental, v.Class)
 		assert.Equal(t, verdict.Cause(schemachange.CauseResumeSlotBacklog), v.Cause)
 		assert.Equal(t, "slot pgsprite_x holds 209715200 bytes of WAL its stream has not confirmed, over the 134217728-byte slot-lag ceiling, "+
 			"so the resume was refused before its stream opened: no shadow row was cleared or copied and the slot confirmed nothing; "+
-			"the checkpoint row remains and its replication slot stays and pins WAL on the server: "+slotBacklogRemedy, v.Detail)
+			"the checkpoint row remains and its replication slot stays and pins WAL on the server: "+
+			"to resume, raise the slot-lag ceiling (--slot-lag-ceiling SIZE) with margin above the slot's unconfirmed WAL as pg_replication_slots reads it then, "+
+			"since the stopped slot keeps adding to it; "+
+			"the resume counts that ceiling against --free-disk beside the shadow, less the shadow already built and the WAL the slot already retains, so pass the free space the volume has now; "+
+			"or drop the slot by hand (pg_drop_replication_slot), which keeps the shadow and the checkpoint row, so the next run reconciles with a fresh slot instead of copying everything again; "+
+			"or start the run over with the restart acknowledgement (--restart public.orders), which drops the shadow, drops the replication slot, "+
+			"deletes the checkpoint row, and runs the change from the start, checked against --free-disk as a fresh run; "+
+			"or abandon the run without running the change with pg-sprite discard public.orders, which drops the shadow, the replication slot, and the checkpoint row", v.Detail)
 	})
 
 	// A later run refused while an earlier run's retained source stands
