@@ -43,7 +43,7 @@ func TestDryRunTextSaferIdiomSubstitution(t *testing.T) {
 	})
 
 	var out strings.Builder
-	require.NoError(t, writeDryRunText(&out, palette{}, report))
+	require.NoError(t, writeDryRunText(&out, palette{}, report, copySwapRunFlags{}))
 	assert.Equal(t, `statement 1:
   ALTER TABLE "users" ADD CONSTRAINT "u" UNIQUE ("email");
 
@@ -97,7 +97,7 @@ func TestDryRunTextRunAsWritten(t *testing.T) {
 	})
 
 	var out strings.Builder
-	require.NoError(t, writeDryRunText(&out, palette{}, report))
+	require.NoError(t, writeDryRunText(&out, palette{}, report, copySwapRunFlags{}))
 	text := out.String()
 	assert.Contains(t, text, "note[metadata-only]:\n  add column — a brief catalog-only change")
 	assert.Contains(t, text, "note:\n  runs as written\n")
@@ -125,7 +125,7 @@ func TestDryRunTextPartitionedIndexBuild(t *testing.T) {
 	})
 
 	var out strings.Builder
-	require.NoError(t, writeDryRunText(&out, palette{}, report))
+	require.NoError(t, writeDryRunText(&out, palette{}, report, copySwapRunFlags{}))
 	text := out.String()
 	flat := strings.Join(strings.Fields(text), " ")
 	assert.Contains(t, flat, "will build the index partition by partition instead of running the statement")
@@ -152,7 +152,7 @@ func TestDryRunTextPartitionedKeyBuild(t *testing.T) {
 	})
 
 	var out strings.Builder
-	require.NoError(t, writeDryRunText(&out, palette{}, report))
+	require.NoError(t, writeDryRunText(&out, palette{}, report, copySwapRunFlags{}))
 	text := out.String()
 	flat := strings.Join(strings.Fields(text), " ")
 	assert.Contains(t, flat, "will add the constraint partition by partition instead of running the statement")
@@ -180,7 +180,7 @@ func TestDryRunTextPartitionedForeignKeyBuild(t *testing.T) {
 	})
 
 	var out strings.Builder
-	require.NoError(t, writeDryRunText(&out, palette{}, report))
+	require.NoError(t, writeDryRunText(&out, palette{}, report, copySwapRunFlags{}))
 	text := out.String()
 	flat := strings.Join(strings.Fields(text), " ")
 	assert.Contains(t, flat, "will add the foreign key partition by partition instead of running the statement")
@@ -190,11 +190,9 @@ func TestDryRunTextPartitionedForeignKeyBuild(t *testing.T) {
 	assert.NotContains(t, text, "runs as written")
 }
 
-// A copy-and-swap route the engine carries renders as one step: no literal
-// SQL is listed, the note says what the run does, and the apply footer
-// invites the real run with what the route's preflight needs on top of
-// the --copy-and-swap a dry run reaches this plan with.
-func TestDryRunTextCopyAndSwapExecutes(t *testing.T) {
+// copySwapRetypeReport is an executable plan that runs one column retype on
+// public.users through copy-and-swap.
+func copySwapRetypeReport() plan.Report {
 	report := plan.NewReport(plan.SourceAlter)
 	report.Schema, report.Table, report.ServerVersion = "public", "users", "16.10"
 	report.Disposition = router.DispositionExecute
@@ -209,23 +207,62 @@ func TestDryRunTextCopyAndSwapExecutes(t *testing.T) {
 			Reason:    planner.ReasonTypeRewrite,
 		}},
 	})
+	return report
+}
 
+// A copy-and-swap route the engine carries renders as one step: no literal
+// SQL is listed, the notes say what the run does and that this dry run ran
+// the route's preflight under its flags, the copy-and-swap entry names how
+// the run with those flags runs it — offline under --block-writes, with the
+// free disk the preflight checked, the old table kept under --keep-old, and
+// a leftover discarded under --restart — and the apply footer is the
+// command line without --dry-run, since the dry run took every flag the run
+// needs.
+func TestDryRunTextCopyAndSwapExecutes(t *testing.T) {
 	var out strings.Builder
-	require.NoError(t, writeDryRunText(&out, palette{}, report))
+	require.NoError(t, writeDryRunText(&out, palette{}, copySwapRetypeReport(), copySwapRunFlags{
+		blockWrites: "public.users",
+		freeDisk:    1 << 30,
+		keepOld:     true,
+		restart:     "public.users",
+	}))
 	text := out.String()
+	flat := strings.Join(strings.Fields(text), " ")
 	assert.Contains(t, text, "note[type-rewrite]:\n  alter column type — converting or checking every row for the column's\n  type forces a full")
 	assert.Contains(t, text, "note:\n  pg-sprite will run it as a copy-and-swap: build a shadow table")
-	assert.Contains(t, text, "(needs --copy-and-swap to\n  open the preview route, --free-disk, and logical decoding on the server;", "the note names every flag the real run needs, the preview gate first")
-	assert.Contains(t, text, "is not part of this dry run", "the note says the route's preflight is read at the run, not here")
+	assert.Contains(t, flat, "this dry run ran the route's preflight under this command's flags", "the note says the route's preflight ran here")
+	assert.NotContains(t, flat, "is not part of this dry run")
 	assert.Contains(t, text, "  "+onlineDDLReferenceURL+"#type-rewrite\n")
+	assert.Contains(t, flat, "copy-and-swap: - offline (--block-writes): every write to public.users fails with SQLSTATE 55006")
+	assert.Contains(t, flat, "- free disk (--free-disk): 1.0 GiB, which the preflight found the shadow table and its indexes fit")
+	assert.Contains(t, flat, "- the old table is kept under its _old name after the swap, for you to drop (--keep-old)")
+	assert.Contains(t, flat, "- an earlier run's leftover on public.users, if one stands, is discarded before the run starts over (--restart)")
+	assert.NotContains(t, flat, "replication slot", "an offline run holds no slot")
 	assert.Contains(t, text, "plan:\n  public.users (PostgreSQL 16.10) — 1 statement, 1 step to run, 0 refused\n")
-	assert.Contains(t, text, "apply:\n"+
-		"  re-run without --dry-run, adding --free-disk SIZE, the free space on the\n"+
-		"  table's volume; the server needs logical decoding, or add --block-writes\n"+
-		"  public.users to block the table's writes instead\n",
-		"the apply footer names what the route's preflight asks of the run beyond --copy-and-swap, which the re-run keeps")
+	assert.Contains(t, text, "apply:\n  re-run without --dry-run\n",
+		"the dry run took the run's flags, so the run is this command line without --dry-run")
 	assert.NotContains(t, text, "error[")
 	assert.NotContains(t, text, "runs as written")
+}
+
+// A live copy-and-swap names the replication slot and the WAL the run lets
+// it hold before it stops — the --slot-lag-ceiling default when unset —
+// counts that ceiling in the free disk the preflight checked, and drops the
+// old table without --keep-old.
+func TestDryRunTextCopyAndSwapLive(t *testing.T) {
+	var out strings.Builder
+	require.NoError(t, writeDryRunText(&out, palette{}, copySwapRetypeReport(), copySwapRunFlags{freeDisk: 50 << 30}))
+	flat := strings.Join(strings.Fields(out.String()), " ")
+	assert.Contains(t, flat, "copy-and-swap: - live: writes to public.users keep flowing and stream through a replication slot, "+
+		"and the run stops once the slot holds more than 1.0 GiB of WAL (the --slot-lag-ceiling default)")
+	assert.Contains(t, flat, "- free disk (--free-disk): 50.0 GiB, which the preflight found the shadow table, its indexes, and that ceiling fit")
+	assert.Contains(t, flat, "- the old table is dropped before the run reports done")
+	assert.NotContains(t, flat, "--restart")
+
+	out.Reset()
+	require.NoError(t, writeDryRunText(&out, palette{}, copySwapRetypeReport(), copySwapRunFlags{freeDisk: 50 << 30, slotLagCeiling: 4 << 30}))
+	flat = strings.Join(strings.Fields(out.String()), " ")
+	assert.Contains(t, flat, "more than 4.0 GiB of WAL (--slot-lag-ceiling)")
 }
 
 // A copy-and-swap route for an operation the engine does not carry yet is
@@ -248,7 +285,7 @@ func TestDryRunTextBackendUnavailable(t *testing.T) {
 	})
 
 	var out strings.Builder
-	require.NoError(t, writeDryRunText(&out, palette{}, report))
+	require.NoError(t, writeDryRunText(&out, palette{}, report, copySwapRunFlags{}))
 	text := out.String()
 	assert.Contains(t, text, "error[backend-unavailable]:\n  refused — needs the copy-and-swap backend")
 	assert.Contains(t, text, "note[volatile-default]:\n  add column joined — a default computed for every row forces a full table")
@@ -278,7 +315,7 @@ func TestDryRunTextRewriteRequired(t *testing.T) {
 	})
 
 	var out strings.Builder
-	require.NoError(t, writeDryRunText(&out, palette{}, report))
+	require.NoError(t, writeDryRunText(&out, palette{}, report, copySwapRunFlags{}))
 	text := out.String()
 	assert.Contains(t, text, "error[rewrite-required]:\n  refused — blocks as written and no online")
 	assert.Contains(t, text, "rewrite the change as separate")
@@ -317,7 +354,7 @@ func TestDryRunTextAppBreakingRenameRefused(t *testing.T) {
 	})
 
 	var out strings.Builder
-	require.NoError(t, writeDryRunText(&out, palette{}, report))
+	require.NoError(t, writeDryRunText(&out, palette{}, report, copySwapRunFlags{}))
 	text := out.String()
 	assert.Contains(t, text, "error[rewrite-required]:\n  refused — breaks every running application instance")
 	assert.Contains(t, text, "run it as written with --force",
@@ -356,7 +393,7 @@ func TestDryRunTextRefusalAndDestructive(t *testing.T) {
 	})
 
 	var out strings.Builder
-	require.NoError(t, writeDryRunText(&out, palette{}, report))
+	require.NoError(t, writeDryRunText(&out, palette{}, report, copySwapRunFlags{}))
 	text := out.String()
 	assert.Contains(t, text, "error[unsupported-partitioned-parent]:\n  refused — the target is a partitioned table")
 	assert.Contains(t, text, "note:\n  refusal class: capability-boundary\n",
@@ -406,7 +443,7 @@ func TestDryRunTextNamesWhatKeepsADroppedIndex(t *testing.T) {
 			})
 
 			var out strings.Builder
-			require.NoError(t, writeDryRunText(&out, palette{}, report))
+			require.NoError(t, writeDryRunText(&out, palette{}, report, copySwapRunFlags{}))
 			text := out.String()
 			assert.Contains(t, text, "warning[destructive]:\n  this change discards live data or structure\n")
 			for _, want := range tc.want {
@@ -434,7 +471,7 @@ func TestDryRunTextPartitionedIndexDropNamesThePlainDrop(t *testing.T) {
 	})
 
 	var out strings.Builder
-	require.NoError(t, writeDryRunText(&out, palette{}, report))
+	require.NoError(t, writeDryRunText(&out, palette{}, report, copySwapRunFlags{}))
 	text := strings.Join(strings.Fields(out.String()), " ")
 	assert.Contains(t, text, "PostgreSQL has no concurrent drop for an index of a partitioned table; "+
 		"the drop is this plain DROP INDEX, which takes ACCESS EXCLUSIVE on the parent, every partition, "+
@@ -446,7 +483,7 @@ func TestDryRunTextPartitionedIndexDropNamesThePlainDrop(t *testing.T) {
 	// pinned desired-state run takes it with.
 	report.Statements[0].Execution = planner.ExecutionBlockingIndexDrop
 	out.Reset()
-	require.NoError(t, writeDryRunText(&out, palette{}, report))
+	require.NoError(t, writeDryRunText(&out, palette{}, report, copySwapRunFlags{}))
 	text = strings.Join(strings.Fields(out.String()), " ")
 	assert.Contains(t, text, "every partition's index — a run takes it only with --expect-fingerprint, "+
 		"--allow-destructive and --accept-blocking naming the table, and an explicit --statement-timeout longer than --lock-timeout")
@@ -472,7 +509,7 @@ func TestDryRunTextUnverifiedNote(t *testing.T) {
 	})
 
 	var out strings.Builder
-	require.NoError(t, writeDryRunText(&out, palette{}, report))
+	require.NoError(t, writeDryRunText(&out, palette{}, report, copySwapRunFlags{}))
 	assert.Contains(t, out.String(), "note:\n  the table was not introspected")
 }
 
@@ -532,7 +569,7 @@ func TestDryRunTextPlannerRefusalNamesOperation(t *testing.T) {
 	})
 
 	var out strings.Builder
-	require.NoError(t, writeDryRunText(&out, palette{}, report))
+	require.NoError(t, writeDryRunText(&out, palette{}, report, copySwapRunFlags{}))
 	text := out.String()
 	assert.Contains(t, text, "error[unsupported-statement]:\n  refused — the planner knows no safe path for unrecognized operation")
 	assert.Contains(t, text, "note:\n  refusal class: capability-boundary\n")
@@ -563,7 +600,7 @@ func TestDryRunTextDependentViewRefusalNamesTheViews(t *testing.T) {
 	})
 
 	var out strings.Builder
-	require.NoError(t, writeDryRunText(&out, palette{}, report))
+	require.NoError(t, writeDryRunText(&out, palette{}, report, copySwapRunFlags{}))
 	text := strings.Join(strings.Fields(out.String()), " ")
 	assert.Contains(t, text, `error[unsupported-statement]: refused — DROP COLUMN email changes a column read by views "app"."active_users", "reports"."mail", and PostgreSQL refuses to retype or drop a column while a view reads it`)
 	assert.Contains(t, text, "help: drop or redefine those views first, then re-plan")
@@ -625,7 +662,7 @@ func TestDryRunTextDependentViewRefusalNamesMaterializedViews(t *testing.T) {
 			})
 
 			var out strings.Builder
-			require.NoError(t, writeDryRunText(&out, palette{}, report))
+			require.NoError(t, writeDryRunText(&out, palette{}, report, copySwapRunFlags{}))
 			text := strings.Join(strings.Fields(out.String()), " ")
 			assert.Contains(t, text, "error[unsupported-statement]: refused — "+tc.refusal)
 			assert.Contains(t, text, tc.help)
@@ -661,7 +698,7 @@ func TestDryRunTextDependentPolicyRefusalNamesThePolicies(t *testing.T) {
 	})
 
 	var out strings.Builder
-	require.NoError(t, writeDryRunText(&out, palette{}, report))
+	require.NoError(t, writeDryRunText(&out, palette{}, report, copySwapRunFlags{}))
 	text := strings.Join(strings.Fields(out.String()), " ")
 	assert.Contains(t, text, `error[unsupported-statement]: refused — ALTER COLUMN owner_id TYPE text changes a column read by policy "own_rows" ON "app"."documents", and PostgreSQL refuses to retype or drop a column while a policy reads it`)
 	assert.Contains(t, text, "help: this type change runs in place, without rewriting the table, so in one transaction drop those policies, run the change, and recreate them")
@@ -758,7 +795,7 @@ func TestDryRunTextHiddenDependentRefusalsNameTheObjects(t *testing.T) {
 			})
 
 			var out strings.Builder
-			require.NoError(t, writeDryRunText(&out, palette{}, report))
+			require.NoError(t, writeDryRunText(&out, palette{}, report, copySwapRunFlags{}))
 			text := strings.Join(strings.Fields(out.String()), " ")
 			assert.Contains(t, text, "error[unsupported-statement]: refused — "+tc.refusal)
 			assert.Contains(t, text, tc.help)
@@ -793,7 +830,7 @@ func TestDryRunTextNotNullWithoutDefaultRefusalGivesTheManualPath(t *testing.T) 
 	})
 
 	var out strings.Builder
-	require.NoError(t, writeDryRunText(&out, palette{}, report))
+	require.NoError(t, writeDryRunText(&out, palette{}, report, copySwapRunFlags{}))
 	text := strings.Join(strings.Fields(out.String()), " ")
 	assert.Contains(t, text, "error[unsupported-statement]: refused — ADD COLUMN tier adds a NOT NULL column with no default to a table that holds rows, and PostgreSQL refuses it because every existing row would hold NULL")
 	assert.Contains(t, text, "note[not-null-without-default]: ADD COLUMN plan — adds a NOT NULL column with no default")
@@ -829,7 +866,7 @@ func TestDryRunTextNotNullFromItsDomainNamesTheDomain(t *testing.T) {
 	})
 
 	var out strings.Builder
-	require.NoError(t, writeDryRunText(&out, palette{}, report))
+	require.NoError(t, writeDryRunText(&out, palette{}, report, copySwapRunFlags{}))
 	text := strings.Join(strings.Fields(out.String()), " ")
 	assert.Equal(t, 1, strings.Count(text, "help: "+planner.NotNullFromTypeHelp("app.positive_qty")))
 	assert.Equal(t, 1, strings.Count(text, "help: "+planner.NotNullWithoutDefaultHelp))
@@ -856,7 +893,7 @@ func TestDryRunTextConstrainedDomainNamesTheBaseTypePath(t *testing.T) {
 	})
 
 	var out strings.Builder
-	require.NoError(t, writeDryRunText(&out, palette{}, report))
+	require.NoError(t, writeDryRunText(&out, palette{}, report, copySwapRunFlags{}))
 	text := strings.Join(strings.Fields(out.String()), " ")
 	assert.Equal(t, 1, strings.Count(text, "help: "+planner.ConstrainedTypeHelp("app.positive_qty")))
 }
@@ -888,7 +925,7 @@ func TestDryRunTextRefusalLeadsWithTheFirstRefusedOperation(t *testing.T) {
 	})
 
 	var out strings.Builder
-	require.NoError(t, writeDryRunText(&out, palette{}, report))
+	require.NoError(t, writeDryRunText(&out, palette{}, report, copySwapRunFlags{}))
 	text := strings.Join(strings.Fields(out.String()), " ")
 	assert.Contains(t, text, "error[unsupported-statement]: refused — the planner knows no safe path for DROP COLUMN ref")
 	assert.NotContains(t, text, "refused — DROP COLUMN email changes a column read by")
@@ -918,7 +955,7 @@ func TestDryRunTextGeneratedExpressionRefusal(t *testing.T) {
 	})
 
 	var out strings.Builder
-	require.NoError(t, writeDryRunText(&out, palette{}, report))
+	require.NoError(t, writeDryRunText(&out, palette{}, report, copySwapRunFlags{}))
 	text := out.String()
 	assert.Contains(t, text, "error[unsupported-statement]:\n  refused — changing a stored generated column's expression recomputes\n  every row under an exclusive lock")
 	assert.Contains(t, text, "no online path for it, so this change is shown for review only. SET\n  EXPRESSION needs PostgreSQL 17 or later; before that, the only path is\n  to drop and re-add the column, which also drops its indexes\n")
@@ -946,11 +983,11 @@ func TestDryRunTextRefusalClassAndOwner(t *testing.T) {
 	}
 
 	var out strings.Builder
-	require.NoError(t, writeDryRunText(&out, palette{}, statement(verdict.ClassNoOnlineSafetyProblem, verdict.OwnerProvisioning)))
+	require.NoError(t, writeDryRunText(&out, palette{}, statement(verdict.ClassNoOnlineSafetyProblem, verdict.OwnerProvisioning), copySwapRunFlags{}))
 	assert.Contains(t, out.String(), "note:\n  refusal class: no-online-safety-problem; owner: provisioning\n")
 
 	out.Reset()
-	require.NoError(t, writeDryRunText(&out, palette{}, statement("", "")))
+	require.NoError(t, writeDryRunText(&out, palette{}, statement("", ""), copySwapRunFlags{}))
 	assert.NotContains(t, out.String(), "refusal class")
 }
 
@@ -979,7 +1016,7 @@ func TestDryRunTextMissingTable(t *testing.T) {
 	})
 
 	var out strings.Builder
-	require.NoError(t, writeDryRunText(&out, palette{}, report))
+	require.NoError(t, writeDryRunText(&out, palette{}, report, copySwapRunFlags{}))
 	text := out.String()
 	assert.Contains(t, text, "error[table-not-found]:\n  the target table public.nosuchtable does not exist")
 	assert.Contains(t, text, "  "+onlineDDLReferenceURL+"#table-not-found\n")
@@ -1009,7 +1046,7 @@ func TestDryRunTextSingleStepSubstitutionNote(t *testing.T) {
 	})
 
 	var out strings.Builder
-	require.NoError(t, writeDryRunText(&out, palette{}, report))
+	require.NoError(t, writeDryRunText(&out, palette{}, report, copySwapRunFlags{}))
 	text := out.String()
 	assert.Contains(t, text, "note:\n  the substituted statement commits on its own and must not run inside a\n  transaction block\n")
 	assert.NotContains(t, text, "each step commits on its own")
@@ -1025,7 +1062,7 @@ func TestDryRunTextTrimsServerVersionBanner(t *testing.T) {
 	report.Disposition = router.DispositionExecute
 
 	var out strings.Builder
-	require.NoError(t, writeDryRunText(&out, palette{}, report))
+	require.NoError(t, writeDryRunText(&out, palette{}, report, copySwapRunFlags{}))
 	assert.Contains(t, out.String(), "public.users (PostgreSQL 16.14) —")
 	assert.NotContains(t, out.String(), "Debian")
 }
@@ -1068,7 +1105,7 @@ func TestDryRunTextDeclarativeForeignKeyRefusalDisclosesUnsupported(t *testing.T
 			})
 
 			var out strings.Builder
-			require.NoError(t, writeDryRunText(&out, palette{}, report))
+			require.NoError(t, writeDryRunText(&out, palette{}, report, copySwapRunFlags{}))
 			// The renderer wraps prose; compare with whitespace collapsed.
 			flat := strings.Join(strings.Fields(out.String()), " ")
 			assert.Contains(t, flat, "error[declarative-foreign-key]: refused — "+tt.want)
@@ -1101,7 +1138,7 @@ func TestDryRunTextColumnLimitRefusal(t *testing.T) {
 	})
 
 	var out strings.Builder
-	require.NoError(t, writeDryRunText(&out, palette{}, report))
+	require.NoError(t, writeDryRunText(&out, palette{}, report, copySwapRunFlags{}))
 	text := strings.Join(strings.Fields(out.String()), " ")
 	assert.Contains(t, text, `error[unsupported-statement]: refused — ADD COLUMN kind adds a column to a table whose partition "app"."events_1" has used all 1600 of PostgreSQL's column numbers, and a dropped column keeps its number until the table is rebuilt`)
 	assert.Contains(t, text, `note[column-limit]: ADD COLUMN note — adds a column to a table whose partition "app"."events_1" has used all 1600 of PostgreSQL's column numbers; a dropped column keeps its number until the table is rebuilt`)

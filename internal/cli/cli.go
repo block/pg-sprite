@@ -139,13 +139,13 @@ type MigrateCmd struct {
 	LockAttempts      int           `help:"Maximum bounded attempts when native DDL exceeds lock_timeout; 1 disables retry." default:"3"`
 	LockBackoff       time.Duration `help:"Initial exponential backoff between lock-timeout attempts." default:"100ms"`
 	LockBackoffMax    time.Duration `help:"Maximum exponential backoff between lock-timeout attempts." default:"1s"`
-	CopyAndSwap       bool          `help:"Preview: open the copy-and-swap route for this run. A statement the planner routes to copy-and-swap (a column retype and the other changes PostgreSQL can only apply by rewriting the table) is otherwise refused before anything runs (exit 2, reason copy-and-swap-refused, cause copy-and-swap-not-enabled); every native route is unaffected. The route is still preflighted, size-guarded, and governed by --free-disk, --slot-lag-ceiling, --keep-old, --block-writes, and --restart. A --dry-run without it reports the same refusal the run gives; with it, the plan the opened route runs." name:"copy-and-swap"`
-	FreeDisk          byteSize      `help:"Free space on the volume the table lives on, for a statement the planner routes to copy-and-swap; the preflight refuses the run when the shadow table and its indexes would not fit, and a live run also when they and the --slot-lag-ceiling (1GiB unless set) would not fit together; a resumed run is asked only for what is left to grow, less the shadow and slot WAL the stopped run already holds (binary units: B, KiB, MiB, GiB, TiB). Unset means no space and refuses." name:"free-disk" placeholder:"SIZE"`
-	SlotLagCeiling    byteSize      `help:"WAL a live copy-and-swap's replication slot may hold before the run stops: a stop threshold checked each catch-up cycle, not a limit the server enforces. A resume checks it once more before it starts, against the WAL the slot already holds unconfirmed, and is refused (resume-slot-backlog) over it. The slot and the saved progress stay for the next run to resume from, and the stopped slot keeps retaining WAL while the source takes writes, so resume promptly or drop it deliberately. A positive whole number of bytes, optionally with a binary unit (B, KiB, MiB, GiB, TiB; KB, MB, GB, TB are binary too). Unset is 1GiB. A live run needs more than about 15 seconds and a catch-up cycle of the cluster's WAL (the copy's own writes included), with margin, or it stops with cause wal-retained even while it keeps up. Raise it when a run stopped with cause wal-retained or wal-retained-hard-limit and no open or prepared write transaction holds the WAL back, or with cause stream-behind, whose slot keeps more unconfirmed WAL than the ceiling after the stop (raise it with margin above what the slot holds unconfirmed at the resume), with free space on the volume for the WAL the slot may hold: the preflight counts the ceiling once against --free-disk beside the shadow table, while the slot may reach about three times it, plus a catch-up cycle of the cluster's WAL, before the run stops. Cannot be combined with --dry-run, or with --block-writes, whose run holds no slot." name:"slot-lag-ceiling" placeholder:"SIZE"`
-	KeepOld           bool          `help:"After a copy-and-swap, keep the retained source table under its _old name for a rollback window you end by hand, instead of dropping it before the run reports done." name:"keep-old"`
+	CopyAndSwap       bool          `help:"Preview: open the copy-and-swap route for this run. A statement the planner routes to copy-and-swap (a column retype and the other changes PostgreSQL can only apply by rewriting the table) is otherwise refused before anything runs (exit 2, reason copy-and-swap-refused, cause copy-and-swap-not-enabled); every native route is unaffected. The route is still preflighted, size-guarded, and governed by --free-disk, --slot-lag-ceiling, --keep-old, --block-writes, and --restart. A --dry-run without it reports the same refusal the run gives; with it, the dry run also runs the route's preflight under those flags, writing nothing, and reports the refusal or the plan the run with the same flags gives." name:"copy-and-swap"`
+	FreeDisk          byteSize      `help:"Free space on the volume the table lives on, for a statement the planner routes to copy-and-swap; the preflight refuses the run when the shadow table and its indexes would not fit, and a live run also when they and the --slot-lag-ceiling (1GiB unless set) would not fit together; a resumed run is asked only for what is left to grow, less the shadow and slot WAL the stopped run already holds (binary units: B, KiB, MiB, GiB, TiB). Unset means no space and refuses. A --dry-run checks it the same way. Cannot be combined with --desired --dry-run." name:"free-disk" placeholder:"SIZE"`
+	SlotLagCeiling    byteSize      `help:"WAL a live copy-and-swap's replication slot may hold before the run stops: a stop threshold checked each catch-up cycle, not a limit the server enforces. A resume checks it once more before it starts, against the WAL the slot already holds unconfirmed, and is refused (resume-slot-backlog) over it. The slot and the saved progress stay for the next run to resume from, and the stopped slot keeps retaining WAL while the source takes writes, so resume promptly or drop it deliberately. A positive whole number of bytes, optionally with a binary unit (B, KiB, MiB, GiB, TiB; KB, MB, GB, TB are binary too). Unset is 1GiB. A live run needs more than about 15 seconds and a catch-up cycle of the cluster's WAL (the copy's own writes included), with margin, or it stops with cause wal-retained even while it keeps up. Raise it when a run stopped with cause wal-retained or wal-retained-hard-limit and no open or prepared write transaction holds the WAL back, or with cause stream-behind, whose slot keeps more unconfirmed WAL than the ceiling after the stop (raise it with margin above what the slot holds unconfirmed at the resume), with free space on the volume for the WAL the slot may hold: the preflight counts the ceiling once against --free-disk beside the shadow table, while the slot may reach about three times it, plus a catch-up cycle of the cluster's WAL, before the run stops. A --dry-run counts it against --free-disk the same way. Cannot be combined with --block-writes, whose run holds no slot, or with --desired --dry-run." name:"slot-lag-ceiling" placeholder:"SIZE"`
+	KeepOld           bool          `help:"After a copy-and-swap, keep the retained source table under its _old name for a rollback window you end by hand, instead of dropping it before the run reports done. A --dry-run names the choice in its plan. Cannot be combined with --desired --dry-run." name:"keep-old"`
 	BlockWrites       string        `help:"Offline mode: block the table's writes for the length of a copy-and-swap: the run fences writes instead of streaming them through a replication slot, and needs no logical decoding from the server, but every write that reaches the fence fails with SQLSTATE 55006 until the swap; if the run stops or is killed first, writes keep failing until it is finished (the same command again, --block-writes included) or abandoned (pg-sprite discard SCHEMA.TABLE). The value is the typed acknowledgement: it must name the resolved schema-qualified target table exactly. Cannot be combined with --desired." name:"block-writes" placeholder:"SCHEMA.TABLE"`
-	Restart           string        `help:"Start a copy-and-swap over instead of resuming the leftover of an earlier run: the leftover shadow table, checkpoint row, and write fence or replication slot are discarded under the run's lock, then the statement runs from the beginning. The value is the typed acknowledgement: it must name the resolved schema-qualified target table exactly. A leftover whose swap already committed is not discarded; run the statement without this flag to finish it. Cannot be combined with --force, --accept-blocking, --dry-run, or --desired." placeholder:"SCHEMA.TABLE"`
-	DryRun            bool          `help:"Classify and route the statement, print the plan, and execute nothing."`
+	Restart           string        `help:"Start a copy-and-swap over instead of resuming the leftover of an earlier run: the leftover shadow table, checkpoint row, and write fence or replication slot are discarded under the run's lock, then the statement runs from the beginning. The value is the typed acknowledgement: it must name the resolved schema-qualified target table exactly. A leftover whose swap already committed is not discarded; run the statement without this flag to finish it. A --dry-run discards nothing: it checks the route as the run that starts over would. Cannot be combined with --force, --accept-blocking, or --desired." placeholder:"SCHEMA.TABLE"`
+	DryRun            bool          `help:"Classify and route the statement, print the plan, and execute nothing. Add it to a run's command line to preview that run: with --alter it takes the run's copy-and-swap flags and runs the route's preflight under them."`
 	JSON              bool          `help:"Emit the verdict (or dry-run plan) as JSON."`
 	Progress          string        `help:"Show the running change's progress on stderr: the step, operation, percent, and ETA. auto shows it only when stderr is a terminal (TERM=dumb disables it), redrawn in place; always shows it on any stderr, as a plain line per change of step, operation, or ten-percent mark when stderr is not a terminal; never hides it. stdout carries only the verdict either way. Cannot be always with --json or --dry-run." enum:"auto,always,never" default:"auto"`
 
@@ -166,10 +166,13 @@ type MigrateCmd struct {
 // outage bound, so the operator has to state it. Kong records which flags
 // the command line actually carried, which is the only place "explicitly
 // supplied" is observable — the value alone cannot tell a typed default
-// from an inherited one. The copy-and-swap policy flags govern a run, so
-// they have no meaning on a dry run either. --restart acknowledges
-// discarding a copy-and-swap leftover, so it has no meaning on a dry run
-// or alongside the acknowledgements that steer a statement away from
+// from an inherited one. The copy-and-swap flags combine with an --alter
+// dry run, which runs the route's preflight under them and writes nothing,
+// so the run's command line with --dry-run added previews that run; a
+// desired-state dry run runs no such preflight, so it refuses the ones
+// --desired does not already refuse. --restart acknowledges discarding a
+// copy-and-swap leftover, so it has no meaning alongside the
+// acknowledgements that steer a statement away from
 // copy-and-swap. --allow-destructive acknowledges data loss, a different
 // risk from the one --force accepts, so the two combine; a dry run with it
 // reports the plan the acknowledged run would take, and a restart re-runs
@@ -195,9 +198,6 @@ func (c *MigrateCmd) Validate(kctx *kong.Context) error {
 	if c.Force != "" && c.AcceptBlocking != "" {
 		return errors.New("--accept-blocking cannot be combined with --force: each acknowledges a different decision, and a statement reaches one")
 	}
-	if c.DryRun && c.Restart != "" {
-		return errors.New("--restart cannot be combined with --dry-run: the dry run executes nothing, so there is no leftover to discard")
-	}
 	if c.Restart != "" && c.Force != "" {
 		return errors.New("--restart cannot be combined with --force: a forced run bypasses copy-and-swap, so there is no leftover to discard")
 	}
@@ -213,13 +213,15 @@ func (c *MigrateCmd) Validate(kctx *kong.Context) error {
 	if c.AcceptBlocking != "" && !flagSupplied(kctx, "statement-timeout") {
 		return errors.New("--accept-blocking requires --statement-timeout on the same command line: it is the outage bound you accept after the lock is granted, and the default is not an acknowledgement")
 	}
-	if c.DryRun {
-		// --copy-and-swap is not among them: it decides whether the run
-		// refuses a statement the planner routes to copy-and-swap, so a dry
-		// run takes it to report the plan the run would take.
-		for _, name := range []string{"free-disk", "slot-lag-ceiling", "keep-old", "block-writes"} {
+	if c.DryRun && c.Desired != "" {
+		// --block-writes and --restart are refused with --desired
+		// whatever the mode.
+		for _, name := range []string{"free-disk", "slot-lag-ceiling", "keep-old"} {
 			if flagSupplied(kctx, name) {
-				return fmt.Errorf("--%s cannot be combined with --dry-run: the dry run executes nothing, so a copy-and-swap policy has nothing to govern", name)
+				return fmt.Errorf("--%s cannot be combined with --desired --dry-run: a desired-state dry run previews the plan without the copy-and-swap route's preflight, "+
+					"which the run makes for each copy-and-swap statement when it reaches it, against the table the statements before it leave, "+
+					"so the preview could not report what the run would do with this flag; drop it from the preview, "+
+					"or preview each statement with migrate --alter --dry-run and the run's flags", name)
 			}
 		}
 	}

@@ -118,8 +118,8 @@ func TestDryRunTextColorWrapsLabelsOnly(t *testing.T) {
 	report := saferIdiomReport(plan.SourceAlter)
 
 	var plain, colored strings.Builder
-	require.NoError(t, writeDryRunText(&plain, palette{}, report))
-	require.NoError(t, writeDryRunText(&colored, palette{enabled: true}, report))
+	require.NoError(t, writeDryRunText(&plain, palette{}, report, copySwapRunFlags{}))
+	require.NoError(t, writeDryRunText(&colored, palette{enabled: true}, report, copySwapRunFlags{}))
 
 	assert.Contains(t, colored.String(), ansiWarning)
 	assert.Contains(t, colored.String(), ansiBold)
