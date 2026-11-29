@@ -470,6 +470,11 @@ Three related jobs stay with humans on purpose:
   The prefix names the scratch build's objects but does not authenticate them: any role that
   can create a schema can pick such a name. Scope the exemption to the role pg-sprite
   connects as, for example by checking `session_user`.
+  The copy-and-swap route's own tables do live in the owner's schema — a stopped run's
+  `_pgsprite_<hash>_new` shadow and a `--keep-old` source retained as
+  `_pgsprite_<hash>_old` — so `ListManagedTables` leaves out of its result every row whose
+  name `schemadiff.IsEngineRelationName` matches; an owner running the query by hand
+  applies the same check, or it is asked to declare or drop a rollback copy.
 
   Once a reviewer has accepted a drop, the owner runs it with `executor.ExecuteDropTable`.
   At plan time, record the table's definition with `schemadiff.DroppedTableDefinition` on
