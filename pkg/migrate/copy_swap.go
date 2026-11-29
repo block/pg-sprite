@@ -430,7 +430,11 @@ func copySwapRunVerdict(st statement.Statement, hold sourceHold, err error) (ver
 				executor.ErrInvariantViolation, cause)
 		}
 		if cause == schemachange.CauseResumeModeMismatch {
-			return modeMismatchVerdict(st, r, hold), nil
+			// Run forecasts this refusal from the row before the route's
+			// preflight; the Runner meets it here only when the row
+			// changed between that reading and its own, so its phase is
+			// not known.
+			return modeMismatchVerdict(st, r, hold, 0), nil
 		}
 		v := refusedVerdict(st, r, err.Error())
 		if cause == schemachange.CauseResumeSlotBacklog {

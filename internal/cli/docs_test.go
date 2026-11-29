@@ -153,7 +153,8 @@ func TestCLIOutputExamplesMatchPipelineOutput(t *testing.T) {
 		Table:     "public.orders",
 		Detail: "a copy-and-swap run of this statement on public.orders stopped with the table's writes blocked, " +
 			"and this run would stream writes through a replication slot instead, so it cannot continue that run; " +
-			"finish the stopped run by running the same command again with --block-writes public.orders added (CopySwapOptions.BlockWrites), " +
+			"finish the stopped run by running this statement with migrate --alter, --copy-and-swap, and --block-writes public.orders " +
+			"(migrate.Run with CopySwapOptions.BlockWrites; desired-state execution takes no block-writes acknowledgement), " +
 			"or abandon it with pg-sprite discard public.orders (schemachange.Runner.Discard); " +
 			"until then the source stays fenced and every write to it fails with SQLSTATE 55006; nothing was executed",
 		WritesBlocked: true,

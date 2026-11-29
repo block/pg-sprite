@@ -17,6 +17,7 @@ import (
 	"github.com/block/pg-sprite/pkg/dbconn"
 	"github.com/block/pg-sprite/pkg/decode"
 	"github.com/block/pg-sprite/pkg/schemachange"
+	"github.com/block/pg-sprite/pkg/statement"
 	"github.com/block/pg-sprite/pkg/verdict"
 )
 
@@ -25,7 +26,14 @@ import (
 // replication slot, or with its writes blocked.
 func newDecodingCopySwapFixture(t *testing.T) copySwapFixture {
 	t.Helper()
-	url := testutil.NewDatabase(t, testutil.StartPostgresWithSettings(t, "wal_level=logical", "wal_sender_timeout=2s"))
+	return newCopySwapFixtureOn(t, testutil.StartPostgresWithSettings(t, "wal_level=logical", "wal_sender_timeout=2s"))
+}
+
+// newCopySwapFixtureOn is newCopySwapFixture on a database of its own on
+// the server at serverURL.
+func newCopySwapFixtureOn(t *testing.T, serverURL string) copySwapFixture {
+	t.Helper()
+	url := testutil.NewDatabase(t, serverURL)
 	cfg := dbconn.Config{URL: url, MaxConnsFloor: CopySwapMinConns(copier.Options{})}
 	pool, err := dbconn.NewPool(t.Context(), cfg)
 	require.NoError(t, err)
@@ -101,7 +109,8 @@ func TestBlockWritesRunStoppedMidCopyNamesTheWayOut(t *testing.T) {
 	assert.True(t, v.WritesBlocked, "the stopped run's fence still refuses every write")
 	assert.Equal(t, fmt.Sprintf("a copy-and-swap run of this statement on %[1]s stopped with the table's writes blocked, "+
 		"and this run would stream writes through a replication slot instead, so it cannot continue that run; "+
-		"finish the stopped run by running the same command again with --block-writes %[1]s added (CopySwapOptions.BlockWrites), "+
+		"finish the stopped run by running this statement with migrate --alter, --copy-and-swap, and --block-writes %[1]s "+
+		"(migrate.Run with CopySwapOptions.BlockWrites; desired-state execution takes no block-writes acknowledgement), "+
 		"or abandon it with pg-sprite discard %[1]s (schemachange.Runner.Discard); "+
 		"until then the source stays fenced and every write to it fails with SQLSTATE 55006; nothing was executed", table),
 		v.Detail, "the detail names the flag to add and the command that abandons the run")
@@ -155,4 +164,77 @@ func TestLiveRunStoppedMidCopyIsNotContinuedByABlockWritesRun(t *testing.T) {
 	_, found, err := decode.InspectSlot(t.Context(), f.pool, row.SlotName)
 	require.NoError(t, err)
 	assert.True(t, found, "the live run's slot is left for the live run to resume")
+}
+
+// runFront runs alter through the imperative front door, Run, with every
+// {schema} substituted.
+func (f copySwapFixture) runFront(t *testing.T, alter string, opts Options) (verdict.Verdict, error) {
+	t.Helper()
+	st, err := statement.ParseOne(f.inSchema(alter))
+	require.NoError(t, err)
+	return Run(t.Context(), f.pool, st, opts)
+}
+
+// A --block-writes run is the one that works on a server without logical
+// decoding, so that is where one is most often stopped. Running
+//
+//	ALTER TABLE orders ALTER COLUMN qty TYPE bigint
+//
+// again there without --block-writes is answered with the stopped run's
+// way out — resume-mode-mismatch, naming the flag and pg-sprite discard —
+// not with the wal_level the live route's preflight would ask for, which
+// would point away from the way out while the fence stands.
+func TestBlockWritesRunStoppedWithoutLogicalDecodingNamesTheWayOutFirst(t *testing.T) {
+	f := newCopySwapFixtureOn(t, testutil.StartPostgresWithSettings(t, "wal_level=replica"))
+	f.createOrders(t)
+	const alter = `
+		ALTER TABLE {schema}.orders
+			ALTER COLUMN qty TYPE bigint`
+	f.stopMidCopy(t, alter, f.options())
+
+	live := f.options()
+	live.CopySwap.BlockWrites = ""
+	v, err := f.runFront(t, alter, live)
+	require.NoError(t, err, "a refusal is a verdict, not an error")
+	assert.Equal(t, verdict.OutcomeRefused, v.Outcome, "%s: %s", v.Reason, v.Detail)
+	assert.Equal(t, verdict.Cause(schemachange.CauseResumeModeMismatch), v.Cause,
+		"the stopped run's way out answers before the live route's wal_level check")
+	assert.True(t, v.WritesBlocked, "the stopped run's fence still refuses every write")
+	assert.Contains(t, v.Detail, "--block-writes "+f.schema+".orders")
+	assert.Contains(t, v.Detail, "pg-sprite discard "+f.schema+".orders")
+	assert.Equal(t, checkpoint.PhaseCopying, f.inspectRow(t).Phase, "the refused run leaves the row as it found it")
+
+	v, err = f.runFront(t, alter, f.options())
+	require.NoError(t, err)
+	assert.Equal(t, verdict.OutcomeExecutedViaCopyAndSwap, v.Outcome, "%s: %s", v.Reason, v.Detail)
+	assert.Equal(t, "bigint", f.columnType(t, "orders", "qty"))
+}
+
+// A statement other than the stopped one never reaches the stopped run:
+// with a --block-writes run of the retype stopped mid-copy,
+//
+//	ALTER TABLE orders ADD COLUMN extra integer
+//
+// is refused copy-and-swap-run-stopped. The refusal says the table is
+// still fenced, and names the stopped statement's flag and the discard
+// command, so following it does not land on a second refusal for the
+// missing --block-writes.
+func TestOtherStatementOverAStoppedBlockWritesRunNamesTheFlagAndTheFence(t *testing.T) {
+	f := newDecodingCopySwapFixture(t)
+	f.createOrders(t)
+	f.stopMidCopy(t, `
+		ALTER TABLE {schema}.orders
+			ALTER COLUMN qty TYPE bigint`, f.options())
+
+	v, err := f.runFront(t, `
+		ALTER TABLE {schema}.orders
+			ADD COLUMN extra integer`, f.options())
+	require.NoError(t, err, "a refusal is a verdict, not an error")
+	assert.Equal(t, verdict.OutcomeRefused, v.Outcome, "%s: %s", v.Reason, v.Detail)
+	assert.Equal(t, verdict.CauseCopyAndSwapRunStopped, v.Cause)
+	assert.True(t, v.WritesBlocked, "the stopped run's fence still refuses every write")
+	assert.Contains(t, v.Detail, "run the stopped statement again with migrate --alter, --copy-and-swap, and --block-writes "+f.schema+".orders")
+	assert.Contains(t, v.Detail, "pg-sprite discard "+f.schema+".orders")
+	assert.Contains(t, v.Detail, "until then the source stays fenced")
+	assert.False(t, f.hasColumn(t, "orders", "extra"), "nothing was executed")
 }
