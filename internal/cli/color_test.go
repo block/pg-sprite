@@ -13,6 +13,7 @@ import (
 	"github.com/block/pg-sprite/pkg/lint"
 	"github.com/block/pg-sprite/pkg/plan"
 	"github.com/block/pg-sprite/pkg/planner"
+	"github.com/block/pg-sprite/pkg/preflight"
 	"github.com/block/pg-sprite/pkg/router"
 	"github.com/block/pg-sprite/pkg/suggest"
 	"github.com/block/pg-sprite/pkg/verdict"
@@ -184,6 +185,9 @@ func fullVerdict(t *testing.T) verdict.Verdict {
 		DependentPublications:     []string{`"pub"`},
 		DependentGeneratedColumns: []string{`"public"."t"."g"`},
 		PartitionKeyTables:        []string{`"public"."t"`},
+		NotNullFromType:           `"public"."positive_qty"`,
+		ConstrainedType:           `"public"."positive_qty"`,
+		ColumnLimit:               &preflight.ColumnNumbers{Fullest: []preflight.FullTable{{Name: `"public"."t"`, Root: true}}},
 		ExecutedSQL:               []string{`ALTER TABLE "t" ADD CONSTRAINT "c" CHECK (x > 0) NOT VALID`},
 		SQLState:                  "23514",
 		ServerError:               `check constraint "c" of relation "t" is violated by some row`,
@@ -204,6 +208,9 @@ func fullVerdict(t *testing.T) verdict.Verdict {
 		RefusedStatements: []verdict.RefusedStatement{
 			{Statement: 2, Line: 6, Column: 1, Detail: "statement kind not allowed in a desired schema: COMMENT ON TABLE t IS 'x'"},
 			{Statement: 3, Line: 8, Column: 3, Detail: "statement kind not allowed in a desired schema: CREATE FUNCTION f() ..."},
+		},
+		Causes: []verdict.RefusalCause{
+			{Cause: "copy-and-swap-triggers", Class: verdict.ClassCapabilityBoundary, Detail: "the table has 1 user trigger (tr)", NextStep: "make this change another way"},
 		},
 	}
 	rv := reflect.ValueOf(v)

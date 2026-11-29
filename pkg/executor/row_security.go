@@ -82,8 +82,9 @@ func PreviewRowSecurity(ctx context.Context, pool *pgxpool.Pool, schema string, 
 // authorizes only a no-op. The supplied SQL is compared, never executed directly.
 // This binds execution to SQL, not to a snapshot of the earlier live definition.
 // Budgets, admission, verification and atomicity match ExecuteRowSecurity.
-// It reads no copy-and-swap checkpoint row: a caller first refuses a run
-// stopped on the table with migrate.AdmitRowSecurityStoppedRun.
+// It reads no copy-and-swap checkpoint row: a host goes through
+// migrate.RunReviewedRowSecurity, which checks for a stopped copy-and-swap
+// run under the table's lock.
 func ExecuteReviewedRowSecurity(ctx context.Context, pool *pgxpool.Pool, schema string, desired statement.DesiredWithRowSecurity, reviewed []string, b Budget) (RowSecurityReport, error) {
 	return runRowSecurity(ctx, pool, schema, desired, b, rowSecurityReviewed, slices.Clone(reviewed))
 }
@@ -105,8 +106,9 @@ func (e *RowSecurityOutcomeUnknownError) Unwrap() error { return e.Err }
 // deltas. Budget.StatementTimeout also bounds the entire attempt, including
 // connection acquisition, scratch inspection, and lock waits. No retries occur.
 // The caller must have table-owner and scratch-schema creation privileges.
-// It reads no copy-and-swap checkpoint row: a caller first refuses a run
-// stopped on the table with migrate.AdmitRowSecurityStoppedRun.
+// It reads no copy-and-swap checkpoint row: a host goes through
+// migrate.RunRowSecurity, which checks for a stopped copy-and-swap run under
+// the table's lock.
 func ExecuteRowSecurity(ctx context.Context, pool *pgxpool.Pool, schema string, desired statement.DesiredWithRowSecurity, b Budget) (RowSecurityReport, error) {
 	return runRowSecurity(ctx, pool, schema, desired, b, rowSecurityExecute, nil)
 }
@@ -273,18 +275,27 @@ func admitRowSecurityTable(schema string, live, wanted schemadiff.Model) error {
 	return fmt.Errorf("mixed table and row security changes: %w", schemadiff.ErrUnsupportedChange)
 }
 
+// RowSecurityTableShapeRefusal returns the error ExecuteDesiredRowSecurity
+// refuses live with because of the table's shape, such as a partitioned
+// parent or an unlogged table, or nil when the executor can change the row
+// security of a table shaped like live.
+func RowSecurityTableShapeRefusal(live schemadiff.Model) error {
+	_, err := rowSecurityTableShape(live)
+	return err
+}
+
 // rowSecurityTableShape returns m without its row security or the facts
 // only an export refuses, and refuses a table shape the row security path
 // does not support. Render refuses unsupported shapes even when two models
 // happen to match.
 func rowSecurityTableShape(m schemadiff.Model) (schemadiff.Model, error) {
 	if m.PartitionKey != "" {
-		return schemadiff.Model{}, fmt.Errorf("row security target: partitioned parent (PARTITION BY %s): %w", m.PartitionKey, schemadiff.ErrUnrenderablePartitionedRowSecurity)
+		return schemadiff.Model{}, fmt.Errorf("%w: partitioned parent (PARTITION BY %s): %w", ErrRowSecurityTableShape, m.PartitionKey, schemadiff.ErrUnrenderablePartitionedRowSecurity)
 	}
 	table := withoutExportOnlyRefusals(m)
 	table.RowSecurity = schemadiff.RowSecurity{}
 	if _, err := schemadiff.Render(table); err != nil {
-		return schemadiff.Model{}, fmt.Errorf("row security target: %w", err)
+		return schemadiff.Model{}, fmt.Errorf("%w: %w", ErrRowSecurityTableShape, err)
 	}
 	return table, nil
 }

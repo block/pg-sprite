@@ -100,11 +100,13 @@ func writeStatementDiagnostics(w *stickyWriter, n int, ps plan.Statement, runner
 	codes := writeRefusal(w, ps)
 	refused = len(codes) // at most one refusal code per statement
 	// Every not-null-without-default column of a statement shares one
-	// manual path, printed once after the first of them.
+	// manual path, printed once after the first of them, except a column
+	// whose type makes it NOT NULL, whose path names that type.
 	notNullHelped := false
+	columnLimitHelped := false
 	for _, d := range ps.Decisions {
 		w.diag(decisionSeverity(ps, d), string(d.Reason),
-			fmt.Sprintf("%s — %s", d.Operation, impactText(d.Reason)))
+			fmt.Sprintf("%s — %s", d.Operation, decisionImpactText(d)))
 		codes = appendCode(codes, string(d.Reason))
 		if d.ReadsInTimeZone != "" {
 			w.diag("note", "", fmt.Sprintf("%s converts each stored value in the session time zone %s", d.Operation, d.ReadsInTimeZone))
@@ -113,9 +115,20 @@ func writeStatementDiagnostics(w *stickyWriter, n int, ps plan.Statement, runner
 		if len(d.PartitionKeyTables) > 0 {
 			w.diag("help", "", planner.PartitionKeyHelp)
 		}
-		if d.Reason == planner.ReasonNotNullWithoutDefault && !notNullHelped {
+		if d.ConstrainedType != "" {
+			w.diag("help", "", planner.ConstrainedTypeHelp(d.ConstrainedType))
+		}
+		switch {
+		case d.Reason != planner.ReasonNotNullWithoutDefault:
+		case d.NotNullFromType != "":
+			w.diag("help", "", planner.NotNullFromTypeHelp(d.NotNullFromType))
+		case !notNullHelped:
 			notNullHelped = true
 			w.diag("help", "", planner.NotNullWithoutDefaultHelp)
+		}
+		if d.Reason == planner.ReasonColumnLimit && !columnLimitHelped {
+			columnLimitHelped = true
+			w.diag("help", "", planner.ColumnLimitHelp(d.ColumnLimit))
 		}
 	}
 	if ps.Destructive {
@@ -360,6 +373,17 @@ func substituted(ps plan.Statement) bool {
 	return len(ps.ExecSQL) > 0 && (len(ps.ExecSQL) != 1 || ps.ExecSQL[0] != ps.SQL)
 }
 
+// decisionImpactText is impactText for one decision, naming what the
+// decision's own facts let it name: a column-limit decision names the table
+// at the limit and how many numbers are left.
+func decisionImpactText(d planner.Decision) string {
+	if d.Reason == planner.ReasonColumnLimit && d.ColumnLimit != nil {
+		return "adds a column to " + planner.ColumnLimitSubject(d.ColumnLimit) +
+			"; a dropped column keeps its number until the table is rebuilt"
+	}
+	return impactText(d.Reason)
+}
+
 // impactText renders what running an operation's submitted form does to
 // the table, keyed by the planner's typed reason. An unknown reason renders
 // as itself: the typed value is the contract, the prose is display only.
@@ -405,6 +429,8 @@ func impactText(r planner.Reason) string {
 		return "changes a partition key column; PostgreSQL never retypes or drops one"
 	case planner.ReasonNotNullWithoutDefault:
 		return "adds a NOT NULL column with no default to a table that holds rows; PostgreSQL refuses this because every existing row would hold NULL"
+	case planner.ReasonColumnLimit:
+		return "adds a column to a table that has used all of PostgreSQL's column numbers; a dropped column keeps its number until the table is rebuilt"
 	case planner.ReasonCascadingDrop:
 		return "CASCADE also drops the views, row-level security policies, and other tables' foreign keys that depend on it; drop those explicitly and resubmit without CASCADE"
 	case planner.ReasonUnsupportedOperation:
@@ -421,21 +447,26 @@ func verdictText(r verdict.Reason) string {
 	case verdict.ReasonUnsupportedPartitionedParent:
 		return "the target is a partitioned table and this operation is not supported on partitioned parents"
 	case verdict.ReasonDeclarativeForeignKey:
-		return "desired-state apply does not drop this foreign key: either the file changes it under the same name on a partitioned table or in a plan that also retypes a column or drops one beside an added column that may rewrite the table, which would leave writes checked against no key until the new one is added, so declare the changed key under a new name; " +
-			"or a desired file cannot declare it, since it references another schema or its own table through a standalone unique index, so to remove it, run the statement with pg-sprite migrate --alter"
+		return "desired-state apply does not drop this foreign key. " +
+			"If the file changes it under the same name on a partitioned table, the drop would leave writes checked against no key until the new one is added, so declare the changed key under a new name; " +
+			"if the plan also retypes a column, or drops one beside an added column that may rewrite the table, it would drop this key before adding the new one, so apply the column change on its own first, then the foreign key change; " +
+			"if a desired file cannot declare it, since it references another schema or its own table through a standalone unique index, run the statement with pg-sprite migrate --alter to remove it"
 	default:
 		return string(r)
 	}
 }
 
 // foreignKeyRefusalText names the one remedy for a refused foreign-key drop
-// when the refusal's cause says which kind of drop it is, and both when it
-// does not, as for a report decoded from JSON, which carries no cause.
+// when the refusal's cause says which kind of drop it is, and every remedy when
+// it does not, as for a report from an older version that carries no cause.
 func foreignKeyRefusalText(cause verdict.Cause) string {
 	switch cause {
 	case verdict.CauseChangedForeignKey:
-		return "desired-state apply does not drop this foreign key: the file changes it under the same name on a partitioned table or in a plan that also retypes a column or drops one beside an added column that may rewrite the table, " +
+		return "desired-state apply does not drop this foreign key: the file changes it under the same name on a partitioned table, " +
 			"which would leave writes checked against no key until the new one is added, so declare the changed key under a new name"
+	case verdict.CauseColumnFirstForeignKey:
+		return "desired-state apply does not drop this foreign key: the plan changes a column too, so it would drop this key before adding the new one, " +
+			"and writes in between would be checked against no key. Apply the column change on its own first, then the foreign key change"
 	case verdict.CauseUndeclarableForeignKey:
 		return "desired-state apply does not drop this foreign key: a desired file cannot declare it, since it references another schema or its own table through a standalone unique index, " +
 			"so to remove it, run the statement with pg-sprite migrate --alter"
@@ -505,6 +536,10 @@ func refuseText(ps plan.Statement, r verdict.Reason) string {
 	if d.Reason == planner.ReasonNotNullWithoutDefault {
 		return d.Operation + " adds a NOT NULL column with no default to a table that holds rows, " +
 			"and PostgreSQL refuses it because every existing row would hold NULL"
+	}
+	if d.Reason == planner.ReasonColumnLimit {
+		return d.Operation + " adds a column to " + planner.ColumnLimitSubject(d.ColumnLimit) +
+			", and a dropped column keeps its number until the table is rebuilt"
 	}
 	return "the planner knows no safe path for " + d.Operation
 }
