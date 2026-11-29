@@ -10,6 +10,8 @@ package executor
 import (
 	"errors"
 	"fmt"
+	"strconv"
+	"strings"
 
 	"github.com/block/pg-sprite/pkg/refusal"
 )
@@ -49,6 +51,12 @@ const (
 	// CreateShapeUnsupportedKind refuses a statement kind outside the plain
 	// CREATE TABLE and CREATE INDEX shapes the create path can run.
 	CreateShapeUnsupportedKind CreateShapeCause = "unsupported-kind"
+	// CreateShapePublishedWithoutKey refuses a permanent table that declares
+	// no primary key while a publication publishes the updates or deletes of
+	// every new table in its schema. Under the default replica identity the
+	// table has no key to decode them by, so PostgreSQL rejects every UPDATE
+	// and DELETE on it once it exists.
+	CreateShapePublishedWithoutKey CreateShapeCause = "published-without-key"
 )
 
 // CreateShapeCauses returns the closed set of create-shape refusal causes.
@@ -63,6 +71,7 @@ func CreateShapeCauses() []CreateShapeCause {
 		CreateShapeDuplicateName,
 		CreateShapeMultipleOperations,
 		CreateShapeUnsupportedKind,
+		CreateShapePublishedWithoutKey,
 	}
 }
 
@@ -89,7 +98,8 @@ func (c CreateShapeCause) Class() refusal.Class {
 		return refusal.ClassCapabilityBoundary
 	case CreateShapeIfNotExists,
 		CreateShapeConcurrently,
-		CreateShapeDuplicateName:
+		CreateShapeDuplicateName,
+		CreateShapePublishedWithoutKey:
 		return refusal.ClassByDesign
 	case CreateShapeMultipleOperations:
 		return refusal.ClassInvariantViolation
@@ -119,22 +129,35 @@ func (c CreateShapeCause) Description() string {
 		return "statement carries multiple operations"
 	case CreateShapeUnsupportedKind:
 		return "statement kind is not supported by the create path"
+	case CreateShapePublishedWithoutKey:
+		return "the table declares no primary key while a publication publishes updates or deletes for every new table in its schema, " +
+			"so every UPDATE and DELETE on it would fail; add a primary key to its CREATE TABLE"
 	default:
 		return "unknown create-shape refusal"
 	}
 }
 
 // CreateShapeError identifies a create-shape refusal. Name is populated only
-// when Cause is CreateShapeDuplicateName.
+// when Cause is CreateShapeDuplicateName, and Publications only when Cause is
+// CreateShapePublishedWithoutKey, where it names the publications, sorted,
+// that would publish the new table's updates or deletes.
 type CreateShapeError struct {
-	Cause CreateShapeCause
-	Name  string
+	Cause        CreateShapeCause
+	Name         string
+	Publications []string
 }
 
 // Error renders the create-shape refusal for a human reader.
 func (e *CreateShapeError) Error() string {
-	if e.Cause == CreateShapeDuplicateName && e.Name != "" {
+	switch {
+	case e.Cause == CreateShapeDuplicateName && e.Name != "":
 		return fmt.Sprintf("%s: %q", e.Cause.Description(), e.Name)
+	case e.Cause == CreateShapePublishedWithoutKey && len(e.Publications) > 0:
+		quoted := make([]string, len(e.Publications))
+		for i, name := range e.Publications {
+			quoted[i] = strconv.Quote(name)
+		}
+		return fmt.Sprintf("%s: publishing it: %s", e.Cause.Description(), strings.Join(quoted, ", "))
 	}
 	return e.Cause.Description()
 }
@@ -149,7 +172,7 @@ func (e *CreateShapeError) Unwrap() error {
 	case CreateShapeDuplicateName:
 		return ErrDuplicateCreateName
 	case CreateShapeInherits, CreateShapeLike, CreateShapeOfType, CreateShapeConcurrently,
-		CreateShapeMultipleOperations, CreateShapeUnsupportedKind:
+		CreateShapeMultipleOperations, CreateShapeUnsupportedKind, CreateShapePublishedWithoutKey:
 		return ErrUnsupportedCreateStep
 	default:
 		return nil

@@ -326,7 +326,10 @@ executed via copy-and-swap
 ```
 
 Without `--copy-and-swap` the same command is refused with
-`copy-and-swap-refused` and nothing runs. A live run needs `wal_level=logical`;
+`copy-and-swap-refused` and nothing runs. A table shape copy-and-swap does not
+carry is refused the same way, with every shape the table has listed in one
+refusal (`causes` in `--json`), each with the objects behind it and what to do
+next. A live run needs `wal_level=logical`;
 `--block-writes SCHEMA.TABLE` runs without it by blocking the table's writes
 until the swap, and, if the run stops or is killed first, until it is finished
 or discarded. A stopped run resumes when you run the same command again, in the
@@ -564,7 +567,11 @@ refused (plan-fingerprint-mismatch)
   for and a dry run cannot carry. For those, the dry run prints the refusal
   the pinned run gives instead of the flags. In `--json` output on a
   destructive plan, `fingerprint` covers the refused plan and cannot be
-  pinned: pin `pinnable_fingerprint`, the same value the text output prints.
+  pinned: pin `pinnable_fingerprint`, the same value the text output prints
+  under `fingerprint:`. A run pinned to the refused plan's fingerprint refuses
+  with `plan-fingerprint-mismatch` and cause `pinned-refused-preview`, and its
+  detail names the fingerprint to pin instead of saying the table or the file
+  changed.
   A dry run compares `--expect-fingerprint` as the run does and refuses with
   `plan-fingerprint-mismatch` on a difference, for a table, a row security
   file, an enum type file, and a non-destructive plan alike.
@@ -774,6 +781,14 @@ It is refused, with exit 2 and nothing dropped, when:
 
 - a run on the table is in progress (`table-lock-held`): stop it with Ctrl-C
   or `SIGTERM` first;
+- the connection logs in as one role and runs as another (the `role`
+  connection parameter, or `SET ROLE`) that cannot read when its own session
+  started, so the table lock cannot identify its session
+  (`table-lock-unconfirmed`: the refusal's cause here, and the code on the
+  failed verdict `migrate` reports for the same stop): connect as that role
+  directly, or grant it `pg_read_all_stats`, which also lets it read every
+  session's query text and statistics across the cluster, and run `discard`
+  again;
 - the run's swap already committed (`restart-swap-committed`): the change is
   live, so run the same `migrate` command again to finish it;
 - the change completed (`resume-row-terminal`);
@@ -819,7 +834,7 @@ removed, or changes meaning.
 | `format_version` | The report's shape, 1 |
 | `table` | The table as given |
 | `outcome` | `discarded`, `nothing-to-discard`, `refused` (exit 2, nothing dropped), or `stopped` (exit 1, the fields below name what was dropped before the failure) |
-| `cause` | The refusal cause of a `refused` or `stopped` discard; `""` otherwise, and for a stop that was not a refusal. It is one of the causes the command names, `table-lock-held`, `slot-active`, and `insufficient-privileges`; a copy-and-swap shape cause from the preflight ([`CopySwapRefusalCause`](refusal-classes.md#copy-and-swap-refused-keyed-on-copyswaprefusalcause)); or a shadow operation cause from the engine ([`RefusalCause`](refusal-classes.md#shadow-operation-refusals-keyed-on-refusalcause)), of which a discard meets `restart-swap-committed`, `resume-row-terminal`, `resume-row-mismatch`, and `resume-slot-foreign` as above; `shadow-foreign-relation` and `shadow-owner-mismatch` when a relation under the shadow's name, or the table itself, is not the one the engine's run made or proved; and `shadow-lock-lost`, `shadow-lock-held-elsewhere`, and `shadow-lock-unconfirmed` when the table's lock is lost or cannot be confirmed mid-discard. A script that meets a cause it does not know treats it as a refusal to read by hand |
+| `cause` | The refusal cause of a `refused` or `stopped` discard; `""` otherwise, and for a stop that was not a refusal. It is one of the causes the command names, `table-lock-held`, `table-lock-unconfirmed`, `slot-active`, and `insufficient-privileges`; a copy-and-swap shape cause from the preflight ([`CopySwapRefusalCause`](refusal-classes.md#copy-and-swap-refused-keyed-on-copyswaprefusalcause)); or a shadow operation cause from the engine ([`RefusalCause`](refusal-classes.md#shadow-operation-refusals-keyed-on-refusalcause)), of which a discard meets `restart-swap-committed`, `resume-row-terminal`, `resume-row-mismatch`, and `resume-slot-foreign` as above; `shadow-foreign-relation` and `shadow-owner-mismatch` when a relation under the shadow's name, or the table itself, is not the one the engine's run made or proved; and `shadow-lock-lost`, `shadow-lock-held-elsewhere`, and `shadow-lock-unconfirmed` when the table's lock is lost or cannot be confirmed mid-discard. A script that meets a cause it does not know treats it as a refusal to read by hand |
 | `detail` | The error behind a `refused` or `stopped` discard, `""` otherwise |
 | `row_phase` | The phase of the checkpoint row deleted, `""` when none was |
 | `shadow` | The shadow table dropped, in the table's schema, `""` when none was |
@@ -846,7 +861,7 @@ and row, checksum, and catch-up counters directly; that snapshot is the
 $ pg-sprite migrate --dry-run --json --alter "ALTER TABLE orders ADD COLUMN ref text UNIQUE" > plan.json; echo $?
 2
 $ jq -c '{format_version, table, disposition}' plan.json
-{"format_version": 32,"table":"orders","disposition":"rewrite-required"}
+{"format_version": 37,"table":"orders","disposition":"rewrite-required"}
 ```
 
 The exit code answers the question a pipeline asks first, without parsing

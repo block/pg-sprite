@@ -53,6 +53,7 @@ func TestRenderRefusalsCoverEveryUnrenderableVerdict(t *testing.T) {
 		"ErrUnrenderableToastOptions":           ErrUnrenderableToastOptions,
 		"ErrUnrenderableSequenceOptions":        ErrUnrenderableSequenceOptions,
 		"ErrUnrenderableMergedConstraints":      ErrUnrenderableMergedConstraints,
+		"ErrUnrenderableEncoding":               ErrUnrenderableEncoding,
 		"ErrUnrenderableUnattachedIndex":        ErrUnrenderableUnattachedIndex,
 		"ErrUnrenderablePartitionedRowSecurity": ErrUnrenderablePartitionedRowSecurity,
 		"ErrUnrenderableRowSecurity":            ErrUnrenderableRowSecurity,

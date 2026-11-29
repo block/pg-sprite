@@ -12,6 +12,15 @@ import (
 	"github.com/block/pg-sprite/pkg/refusal"
 )
 
+// A verdict with no statement prints no statement line. One with a
+// statement names it.
+func TestStringPrintsAStatementLineOnlyForAStatement(t *testing.T) {
+	v := Verdict{Outcome: OutcomeExecuted, Table: "public.documents"}
+	assert.Equal(t, "executed natively\n  table:     public.documents", v.String())
+	v.Statement = "ALTER TABLE documents ENABLE ROW LEVEL SECURITY"
+	assert.Equal(t, "executed natively\n  table:     public.documents\n  statement: ALTER TABLE documents ENABLE ROW LEVEL SECURITY", v.String())
+}
+
 func TestNewRefusalEnforcesRF7(t *testing.T) {
 	r, err := NewRefusal(ClassNoOnlineSafetyProblem, ReasonUnsupportedStatement, OwnerDataChangeRunner)
 	require.NoError(t, err)
@@ -371,7 +380,8 @@ func TestReasonAndCauseTokensAreFlat(t *testing.T) {
 		string(CauseCopyAndSwapNotEnabled), string(CauseCopyAndSwapRunStopped),
 		string(CauseSlotLagStreamBehind), string(CauseSlotLagWALRetained),
 		string(CauseSlotLagWALRetainedHardLimit),
-		string(CauseChangedForeignKey), string(CauseUndeclarableForeignKey),
+		string(CauseChangedForeignKey), string(CauseColumnFirstForeignKey), string(CauseUndeclarableForeignKey),
+		string(CausePinnedRefusedPreview),
 	}
 	for _, r := range Reasons() {
 		toks = append(toks, string(r))

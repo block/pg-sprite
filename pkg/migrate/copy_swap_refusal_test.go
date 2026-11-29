@@ -21,6 +21,7 @@ func TestCopySwapPreflightRefusalCarriesCauseAndClass(t *testing.T) {
 	}{
 		{preflight.CopySwapCauseDiskHeadroom, verdict.ClassEnvironmental},
 		{preflight.CopySwapCauseReplicaIdentity, verdict.ClassEnvironmental},
+		{preflight.CopySwapCauseReplicaIdentityIndex, verdict.ClassCapabilityBoundary},
 		{preflight.CopySwapCauseLogicalDecodingUnavailable, verdict.ClassEnvironmental},
 		{preflight.CopySwapCauseUnlogged, verdict.ClassCapabilityBoundary},
 		{preflight.CopySwapCauseForeignKeys, verdict.ClassCapabilityBoundary},

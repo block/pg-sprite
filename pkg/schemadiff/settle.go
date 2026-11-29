@@ -87,26 +87,28 @@ func settleDesired(ctx context.Context, tx pgx.Tx, scratch, target, table string
 	return r.recordLivePrecursors(ctx, target, settled)
 }
 
-// unsettledError names a definition whose text changed in the last replay.
+// unsettledError names a definition whose text changed in the last replay
+// and shows the text before and after it, so the reader sees what the
+// server rewrote rather than a guess at why.
 func unsettledError(before, after Model) error {
-	name, text := "an expression", ""
+	name, from, to := "an expression", "", ""
 	for i := range after.Columns {
 		if i < len(before.Columns) && after.Columns[i].Default != before.Columns[i].Default {
-			name, text = fmt.Sprintf("the default of column %q", after.Columns[i].Name), after.Columns[i].Default
+			name, from, to = fmt.Sprintf("the default of column %q", after.Columns[i].Name), before.Columns[i].Default, after.Columns[i].Default
 		}
 	}
 	for i := range after.Constraints {
 		if i < len(before.Constraints) && after.Constraints[i].Def != before.Constraints[i].Def {
-			name, text = fmt.Sprintf("constraint %q", after.Constraints[i].Name), after.Constraints[i].Def
+			name, from, to = fmt.Sprintf("constraint %q", after.Constraints[i].Name), before.Constraints[i].Def, after.Constraints[i].Def
 		}
 	}
 	for i := range after.Indexes {
 		if i < len(before.Indexes) && after.Indexes[i].Def != before.Indexes[i].Def {
-			name, text = fmt.Sprintf("index %q", after.Indexes[i].Name), after.Indexes[i].Def
+			name, from, to = fmt.Sprintf("index %q", after.Indexes[i].Name), before.Indexes[i].Def, after.Indexes[i].Def
 		}
 	}
-	return fmt.Errorf("%w: %s of table %s still changed after %d replays, to %s; write it without nested row comparisons",
-		ErrExpressionUnsettled, name, after.Table, maxSettleRounds, text)
+	return fmt.Errorf("%w: %s of table %s still changed after %d replays, from %s to %s; write it in a form the server prints back unchanged, such as without nested row comparisons",
+		ErrExpressionUnsettled, name, after.Table, maxSettleRounds, from, to)
 }
 
 // cloneReplayed copies the slices settleDesired records replays into, so
