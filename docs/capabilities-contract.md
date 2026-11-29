@@ -189,7 +189,7 @@ and selecting rows by tier, by maturity, by engine path, by a front door's dispo
 and by owning tool class. That section is the one copy of the recipes; this contract
 only fixes the field names they select on.
 
-Human output may render a compact table, but JSON field names and enum values are the
+Human output is a display-only listing, but JSON field names and enum values are the
 automation contract. Stable JSON means deterministic content and closed vocabulary;
 it does not mean preserving insignificant whitespace.
 
