@@ -166,10 +166,17 @@ func writeStatementDiagnostics(w *stickyWriter, n int, ps plan.Statement, runner
 // keeperNotes names the index or key that keeps what a dropped index or
 // unique constraint gave the table: the uniqueness it enforced, the lookups
 // it answered, or both. That object is in place before the drop runs,
-// either live already or built earlier in the plan.
+// either live already or built earlier in the plan. Each name is quoted the
+// way PostgreSQL quotes it, so it can be copied into SQL.
 func keeperNotes(ps plan.Statement) []string {
 	const inPlace = ", and is in place before this drop runs"
 	unique, lookups := ps.UniquenessKeptBy, ps.LookupsKeptBy
+	if unique != "" {
+		unique = quoteIdent(unique)
+	}
+	if lookups != "" {
+		lookups = quoteIdent(lookups)
+	}
 	switch {
 	case unique != "" && unique == lookups:
 		return []string{unique + " keeps the same uniqueness and answers the same lookups" + inPlace}

@@ -378,6 +378,8 @@ func TestDryRunTextNamesWhatKeepsADroppedIndex(t *testing.T) {
 			want: []string{"note:\n  posts_tenant_slug_key keeps the same uniqueness, and is in place before\n  this drop runs\n"}},
 		{name: "one object keeps both", unique: "posts_slug_key", lookups: "posts_slug_key",
 			want: []string{"note:\n  posts_slug_key keeps the same uniqueness and answers the same lookups,\n  and is in place before this drop runs\n"}},
+		{name: "mixed-case name prints quoted", lookups: "Posts_Slug_Idx",
+			want: []string{"note:\n  \"Posts_Slug_Idx\" answers the same lookups, and is in place before this\n  drop runs\n"}},
 		{name: "two objects", unique: "posts_slug_key", lookups: "posts_slug_idx",
 			want: []string{
 				"note:\n  posts_slug_key keeps the same uniqueness, and is in place before this\n  drop runs\n",
