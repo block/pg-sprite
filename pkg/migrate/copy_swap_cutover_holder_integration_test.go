@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -16,6 +17,8 @@ import (
 	"github.com/block/pg-sprite/pkg/decode"
 	"github.com/block/pg-sprite/pkg/executor"
 	"github.com/block/pg-sprite/pkg/migrate"
+	"github.com/block/pg-sprite/pkg/schemachange"
+	"github.com/block/pg-sprite/pkg/statement"
 	"github.com/block/pg-sprite/pkg/verdict"
 )
 
@@ -79,19 +82,37 @@ func (r *cutoverReader) openAtVerifying(t *testing.T, f liveFixture) func(contex
 	}
 }
 
+// runBounded runs st under a deadline of its own, so a cutover wait that
+// never ends fails here, naming the run, rather than at the package's
+// deadline. The cutover's default budget stops the run in about twenty
+// seconds.
+func runBounded(t *testing.T, f liveFixture, st statement.Statement, opts migrate.Options) (verdict.Verdict, error) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+	defer cancel()
+	v, err := migrate.Run(ctx, f.pool, st, opts)
+	require.NoError(t, ctx.Err(), "the cutover's lock budget ends the run, not the test's deadline")
+	return v, err
+}
+
 // assertStoppedOnTheReader holds a stopped run's verdict and error to the
-// lock budget's contract: a failure carrying budget-lock-exceeded, and the
-// typed holder that names the reader's backend and the table it held.
+// lock budget's contract: a failure carrying budget-lock-exceeded and no
+// cause, since a failed verdict carries a cause only for slot lag, and the
+// typed holder that names the reader's backend and the table it held, idle
+// in its transaction, seen holding for more than a second of the wait.
 func assertStoppedOnTheReader(t *testing.T, f liveFixture, reader *cutoverReader, v verdict.Verdict, err error) {
 	t.Helper()
 	require.Error(t, err)
 	require.NotNil(t, reader.release, "the run reached its verifying save and the reader opened")
 	assert.Equal(t, verdict.OutcomeFailed, v.Outcome, "%s: %s", v.Reason, v.Detail)
 	assert.Equal(t, string(executor.CodeBudgetLockExceeded), v.Code, "%s", v.Detail)
+	assert.Equal(t, verdict.CauseNone, v.Cause, "a host branches on the code of a failed verdict")
 	var holder *executor.LingeringHolderError
 	require.ErrorAs(t, err, &holder, "the stop names the transaction that held the table")
 	assert.Equal(t, reader.pid, holder.PID)
 	assert.Equal(t, f.table.Schema+"."+f.table.Table, holder.Table)
+	assert.Equal(t, "idle in transaction", holder.State)
+	assert.Greater(t, holder.Watched, time.Second, "the wait ran while the reader held the table")
 }
 
 // A blocked-writes run of
@@ -117,9 +138,11 @@ func TestRunCopySwapBlockWritesCutoverOutlastedByAReaderStopsOnTheLockBudget(t *
 	var reader cutoverReader
 	first := quiesced
 	first.CopySwap.OnCheckpoint = reader.openAtVerifying(t, f)
-	v, err := migrate.Run(t.Context(), f.pool, st, first)
+	v, err := runBounded(t, f, st, first)
 
 	assertStoppedOnTheReader(t, f, &reader, v, err)
+	assert.ErrorIs(t, err, schemachange.ErrLockRetriesExhausted, "every attempt ended on the reader")
+	assert.ErrorIs(t, err, schemachange.ErrCutoverRolledBack, "the source stayed live")
 	assert.True(t, v.WritesBlocked, "the fence stays on the source while the run is stopped")
 	assert.Equal(t, checkpoint.PhaseCutover, f.inspectRow(t).Phase, "the row stays where the run stopped, for the resume")
 	assert.Equal(t, "numeric(12,2)", f.amountType(t), "no swap committed")
@@ -128,7 +151,7 @@ func TestRunCopySwapBlockWritesCutoverOutlastedByAReaderStopsOnTheLockBudget(t *
 		VALUES (-1, 1, 'while stopped')`)
 	var pgErr *pgconn.PgError
 	require.ErrorAs(t, err, &pgErr, "the fence refuses the write")
-	assert.Equal(t, "55006", pgErr.Code)
+	assert.Equal(t, schemachange.WriteFenceSQLState, pgErr.Code)
 
 	reader.release()
 	v, err = migrate.Run(t.Context(), f.pool, st, quiesced)
@@ -160,9 +183,10 @@ func TestRunCopySwapLiveCutoverOutlastedByAReaderStopsOnTheLockBudget(t *testing
 	var reader cutoverReader
 	first := f.options()
 	first.CopySwap.OnCheckpoint = reader.openAtVerifying(t, f)
-	v, err := migrate.Run(t.Context(), f.pool, st, first)
+	v, err := runBounded(t, f, st, first)
 
 	assertStoppedOnTheReader(t, f, &reader, v, err)
+	assert.NotErrorIs(t, err, schemachange.ErrCutoverRolledBack, "the run stopped before any swap attempt")
 	assert.False(t, v.WritesBlocked, "a live run holds no fence")
 	row := f.inspectRow(t)
 	assert.Equal(t, checkpoint.PhaseVerifying, row.Phase, "the run stopped before its row said cutover")
