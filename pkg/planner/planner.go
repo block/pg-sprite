@@ -692,11 +692,78 @@ func (d Decision) ViewsHelp() string {
 	if swap := d.viewSwap(); swap != "" {
 		help += "; " + swap
 	}
-	help += "; a dropped view loses its grants, comment, owner, options such as security_barrier, rules, INSTEAD OF triggers and column defaults"
+	losses := viewLossPhrases(ViewLosses())
+	help += "; a dropped view loses its " + strings.Join(losses[:len(losses)-1], ", ") + " and " + losses[len(losses)-1]
 	if len(d.DependentMaterializedViews) > 0 {
-		help += ", and a materialized view its indexes too"
+		help += ", and a materialized view its " + strings.Join(viewLossPhrases(MaterializedViewLosses()), " and ") + " too"
 	}
 	return help + ", so recreate those with each view"
+}
+
+// ViewLoss names something PostgreSQL discards with a dropped view and
+// does not bring back with CREATE VIEW. A path that drops and recreates a
+// view restores every one of them: a view recreated without its options
+// can stop applying row security to its callers, and an updatable view
+// without its INSTEAD OF triggers refuses writes. A consumer that names
+// the path in its own words maps each token; Phrase is how pg-sprite's
+// own text names it.
+type ViewLoss string
+
+const (
+	// ViewLossGrants is the privileges granted on the view.
+	ViewLossGrants ViewLoss = "grants"
+	// ViewLossComment is the COMMENT ON the view.
+	ViewLossComment ViewLoss = "comment"
+	// ViewLossOwner is the view's owner, which a recreated view takes from
+	// the role that creates it.
+	ViewLossOwner ViewLoss = "owner"
+	// ViewLossOptions is the view's reloptions, such as security_barrier
+	// and security_invoker.
+	ViewLossOptions ViewLoss = "options"
+	// ViewLossRules is the rules defined on the view.
+	ViewLossRules ViewLoss = "rules"
+	// ViewLossInsteadOfTriggers is the INSTEAD OF triggers that make the
+	// view writable.
+	ViewLossInsteadOfTriggers ViewLoss = "instead-of-triggers"
+	// ViewLossColumnDefaults is the defaults set on the view's columns.
+	ViewLossColumnDefaults ViewLoss = "column-defaults"
+	// ViewLossIndexes is a materialized view's indexes.
+	ViewLossIndexes ViewLoss = "indexes"
+)
+
+// Phrase is how pg-sprite's own text names the loss.
+func (l ViewLoss) Phrase() string {
+	switch l {
+	case ViewLossOptions:
+		return "options such as security_barrier"
+	case ViewLossInsteadOfTriggers:
+		return "INSTEAD OF triggers"
+	case ViewLossColumnDefaults:
+		return "column defaults"
+	}
+	return string(l)
+}
+
+// ViewLosses lists what a dropped view loses, in the order pg-sprite's
+// text names them. Each call returns a fresh slice.
+func ViewLosses() []ViewLoss {
+	return []ViewLoss{ViewLossGrants, ViewLossComment, ViewLossOwner, ViewLossOptions, ViewLossRules, ViewLossInsteadOfTriggers, ViewLossColumnDefaults}
+}
+
+// MaterializedViewLosses lists what a dropped materialized view loses
+// beyond what ViewLosses lists for a view. Each call returns a fresh
+// slice.
+func MaterializedViewLosses() []ViewLoss {
+	return []ViewLoss{ViewLossIndexes}
+}
+
+// viewLossPhrases renders each loss as its phrase.
+func viewLossPhrases(losses []ViewLoss) []string {
+	phrases := make([]string, len(losses))
+	for i, loss := range losses {
+		phrases[i] = loss.Phrase()
+	}
+	return phrases
 }
 
 // viewSwap says how the views change: by dropping and recreating them, in

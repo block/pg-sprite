@@ -1855,6 +1855,49 @@ func TestReasonsVocabularyPinned(t *testing.T) {
 	}, planner.Reasons())
 }
 
+// The manual path for a blocking view names everything a dropped view
+// loses, so a consumer that reads the lists to word the path in its own
+// language gives the same complete list.
+func TestViewsHelpNamesEveryViewLoss(t *testing.T) {
+	d := planner.Decision{
+		DependentViews:             []string{`"app"."v"`, `"app"."mv"`},
+		DependentMaterializedViews: []string{`"app"."mv"`},
+		DependentFix:               planner.DependentFixRecreateAroundChange,
+	}
+	help := d.ViewsHelp()
+	for _, loss := range append(planner.ViewLosses(), planner.MaterializedViewLosses()...) {
+		assert.Contains(t, help, loss.Phrase(), loss)
+	}
+}
+
+// What a dropped view loses is a contract a consumer maps by token, so
+// adding, removing, or renaming one is a visible change here, and so is
+// rewording the phrase a token renders as.
+func TestViewLossesVocabularyPinned(t *testing.T) {
+	assert.Equal(t, []planner.ViewLoss{
+		planner.ViewLossGrants,
+		planner.ViewLossComment,
+		planner.ViewLossOwner,
+		planner.ViewLossOptions,
+		planner.ViewLossRules,
+		planner.ViewLossInsteadOfTriggers,
+		planner.ViewLossColumnDefaults,
+	}, planner.ViewLosses())
+	assert.Equal(t, []planner.ViewLoss{planner.ViewLossIndexes}, planner.MaterializedViewLosses())
+	for loss, phrase := range map[planner.ViewLoss]string{
+		planner.ViewLossGrants:            "grants",
+		planner.ViewLossComment:           "comment",
+		planner.ViewLossOwner:             "owner",
+		planner.ViewLossOptions:           "options such as security_barrier",
+		planner.ViewLossRules:             "rules",
+		planner.ViewLossInsteadOfTriggers: "INSTEAD OF triggers",
+		planner.ViewLossColumnDefaults:    "column defaults",
+		planner.ViewLossIndexes:           "indexes",
+	} {
+		assert.Equal(t, phrase, loss.Phrase(), loss)
+	}
+}
+
 // An added column that is not generated, and a new table, name the
 // publications that send them and the slots that may read them; no other
 // operation does, and none changes the route.
