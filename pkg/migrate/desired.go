@@ -669,6 +669,11 @@ func createFailureDetail(err error) string {
 	if errors.Is(err, executor.ErrCreateNamesUnverified) {
 		return fmt.Sprintf("the step's CREATE TABLE committed and was not rolled back, and whether the table owns every claimed name is unproven: %v; Code names the outcome", err)
 	}
+	if holderErr, ok := errors.AsType[*executor.LingeringHolderError](err); ok {
+		// The step never requested its lock; the detail names the session
+		// in the way, as lock_holder does.
+		return "the step was not attempted: " + holderErr.Error() + "; it runs unchanged once that transaction ends; Code names the outcome"
+	}
 	return "the step's bounded attempt failed and rolled back; Code names the outcome"
 }
 

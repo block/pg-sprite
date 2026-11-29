@@ -63,6 +63,7 @@ and applies to `insufficient-privileges`, both exit 2. The JSON report schema is
   - [Failed mid-sequence (`execution-failed`) — exit 1](#failed-mid-sequence-execution-failed--exit-1)
   - [Data fault in a copy-and-swap run (`data-fault`) — exit 1](#data-fault-in-a-copy-and-swap-run-data-fault--exit-1)
   - [Refused: the table changed under a stopped copy-and-swap run (`resume-source-changed`) — exit 2](#refused-the-table-changed-under-a-stopped-copy-and-swap-run-resume-source-changed--exit-2)
+  - [A reader held the table through the cutover (`budget-lock-exceeded`) — exit 1](#a-reader-held-the-table-through-the-cutover-budget-lock-exceeded--exit-1)
   - [Refused: no online rewrite exists (`rewrite-required`) — exit 2](#refused-no-online-rewrite-exists-rewrite-required--exit-2)
   - [Routed to copy-and-swap (`type-rewrite`) — exit 0](#routed-to-copy-and-swap-type-rewrite--exit-0)
   - [Refused: the engine does not carry the operation yet (`backend-unavailable`) — exit 2](#refused-the-engine-does-not-carry-the-operation-yet-backend-unavailable--exit-2)
@@ -528,6 +529,47 @@ $ pg-sprite migrate --alter 'ALTER TABLE public.orders ALTER COLUMN qty TYPE big
   "detail": "a copy-and-swap run of this statement on public.orders stopped with the table's writes blocked, and this run would stream writes through a replication slot instead, so it cannot continue that run; finish the stopped run by running this statement with migrate --alter, --copy-and-swap, and --block-writes public.orders (migrate.Run with CopySwapOptions.BlockWrites; desired-state execution takes no block-writes acknowledgement), or abandon it with pg-sprite discard public.orders (schemachange.Runner.Discard); until then the source stays fenced and every application write to it fails with SQLSTATE 55006; nothing was executed",
   "writes_blocked": true
 }
+```
+
+### A reader held the table through the cutover (`budget-lock-exceeded`) — exit 1
+
+Before its swap requests `ACCESS EXCLUSIVE`, a copy-and-swap run waits outside
+the lock queue while a reader or writer holds the table, so the application's
+queries never queue behind the request. Here a report left its transaction
+open on `orders` through every cutover attempt, so the run stopped without
+requesting the lock and nothing was swapped. The verdict's `lock_holder` names
+that session for a machine: `pid` is its backend, `held_ns` how long the wait
+saw it holding, and `state`, `application_name`, `transaction_age_ns`, and
+`query_age_ns` come from `pg_stat_activity` (absent when the connected role
+cannot see the session; the query text is never carried). End or wait out
+that transaction, then run the same statement again; it resumes from the
+checkpoint row. A step that is not a copy-and-swap names its holder the same
+way, on its `budget-lock-exceeded` failure or its `not-native-safe-budget-exceeded`
+refusal:
+
+```console
+$ pg-sprite migrate --alter 'ALTER TABLE orders ALTER COLUMN qty TYPE bigint' --copy-and-swap --block-writes public.orders --free-disk 2GiB --json
+{
+  "outcome": "failed",
+  "code": "budget-lock-exceeded",
+  "statement": "ALTER TABLE public.orders ALTER COLUMN qty TYPE bigint",
+  "table": "public.orders",
+  "detail": "the copy-and-swap run stopped: run public.orders: cutover rolled back: cutover lock retries exhausted after 5 attempts on public.orders: backend 4123 (idle in transaction, transaction open for 1m2s, application \"reporting\", query started 1m1s ago) held a lock on public.orders for the whole 3s the step waited, so the step did not request its lock and no reader or writer queued behind it; any checkpoint row it saved remains and the source stays fenced against writes until the same statement is run again, which resumes from the row",
+  "writes_blocked": true,
+  "lock_holder": {
+    "pid": 4123,
+    "table": "public.orders",
+    "held_ns": 2951036417,
+    "state": "idle in transaction",
+    "application_name": "reporting",
+    "transaction_age_ns": 62000000000,
+    "query_age_ns": 61000000000
+  }
+}
+```
+
+```text
+pg-sprite: error: run public.orders: cutover rolled back: cutover lock retries exhausted after 5 attempts on public.orders: backend 4123 (idle in transaction, transaction open for 1m2s, application "reporting", query started 1m1s ago) held a lock on public.orders for the whole 3s the step waited, so the step did not request its lock and no reader or writer queued behind it
 ```
 
 ### Refused: no online rewrite exists (`rewrite-required`) — exit 2
