@@ -132,6 +132,51 @@ func TestAttachPartitionOnlineRefusesATableWithoutTheParentsForeignKey(t *testin
 	})
 }
 
+// From PostgreSQL 18 the parent's foreign key can be NOT ENFORCED. The
+// ATTACH clones such a key onto the table without a scan, so readiness
+// leaves it out, as the foreign key step does, and the step attaches a
+// table that has no foreign key of its own. The table's row references an
+// account that does not exist, which only a key that is not enforced
+// accepts.
+func TestAttachPartitionOnlineLeavesANotEnforcedParentForeignKeyToTheAttach(t *testing.T) {
+	withAttachProofServer(t, func(t *testing.T, newFixture func(t *testing.T) attachProofFixture) {
+		f := newFixture(t)
+		if major := f.serverMajor(t); major < 18 {
+			t.Skipf("PostgreSQL %d has no NOT ENFORCED foreign key", major)
+		}
+		f.exec(t, `
+			CREATE TABLE %[1]s.accounts (
+				id bigint PRIMARY KEY
+			);
+			CREATE TABLE %[1]s.events (
+				id bigint NOT NULL,
+				day date NOT NULL,
+				account_id bigint
+			) PARTITION BY RANGE (day);
+			ALTER TABLE %[1]s.events
+				ADD CONSTRAINT events_account_fk FOREIGN KEY (account_id)
+				REFERENCES %[1]s.accounts (id) NOT ENFORCED;
+			CREATE TABLE %[1]s.events_default PARTITION OF %[1]s.events DEFAULT;
+			CREATE TABLE %[1]s.events_2027 (
+				id bigint NOT NULL,
+				day date NOT NULL,
+				account_id bigint
+			);
+			INSERT INTO %[1]s.events_2027 VALUES (1, '2027-03-01', 99)`)
+		target := f.attachTarget(t)
+
+		res, err := attachPartitionOnline(t.Context(), f.pool, target, attachPartitionBudget, 0, nil, nil)
+		require.NoError(t, err)
+		assert.Equal(t, attachPartitionAttached, res.action)
+		assert.Equal(t, events2027Bound, f.partitionBound(t, "events_2027"))
+		fks := f.tableFKs(t, "events_2027")
+		require.Len(t, fks, 1, "the attach clones the parent's NOT ENFORCED foreign key")
+		for _, fk := range fks {
+			assert.True(t, fk.adopted, "the table's foreign key is attached to the parent's")
+		}
+	})
+}
+
 // With the parent's foreign key validated on the table, under its own column
 // numbering, the ATTACH adopts it: the table keeps the same constraint, now
 // attached to the parent's, and nothing is created in its place.

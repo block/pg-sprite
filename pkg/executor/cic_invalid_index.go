@@ -28,6 +28,14 @@ type InvalidIndexError struct {
 	// this exact index (pg_stat_progress_create_index), when the entry is
 	// in flight; zero otherwise.
 	BuilderPID uint32
+	// Ready is pg_index.indisready for the entry, as the statement that
+	// found it read it. The server maintains a ready index on every write,
+	// so a ready unique index rejects writes that duplicate its key even
+	// while it is invalid. A concurrent build that failed before its entry
+	// became ready leaves an index no write touches. ReadinessUnknown when
+	// no statement read the entry: the drop or its proof failed before the
+	// catalog was read, or the state could not be inspected.
+	Ready IndexReadiness
 	// Build is the build failure that left the index invalid; nil when
 	// there is no build failure to carry.
 	Build error
@@ -46,10 +54,14 @@ type InvalidIndexError struct {
 // state are not this actor's to recover. A build that failed on a data
 // fault is not recoverable either, whatever it left: the rebuild would
 // meet the same rows and fail the same way, so the rows are corrected
-// first and the leftover removed as the error says.
+// first and the leftover removed as the error says. Nor is a build that
+// failed because the server ran out of a resource: the rebuild meets the
+// same limit until an operator frees the resource or raises the limit.
 func (e *InvalidIndexError) Recoverable() bool {
 	switch {
 	case e.buildDataFault():
+		return false
+	case isResourceExhausted(e.Build):
 		return false
 	case errors.Is(e.Cleanup, ErrBuildLeftInvalidIndex):
 		return true
@@ -76,27 +88,29 @@ func (e *InvalidIndexError) Error() string {
 	switch {
 	case e.buildDataFault():
 		return e.dataFaultError(name)
+	case isResourceExhausted(e.Build):
+		return e.resourceExhaustedError(name)
 	case errors.Is(e.Cleanup, ErrBuildLeftInvalidIndex):
-		return fmt.Sprintf("index %s is this build's own invalid leftover; recover with RebuildAbandonedIndex or DROP INDEX CONCURRENTLY %s, see docs/invalid-index-recovery.md: %v",
-			name, pgx.Identifier{e.Schema, e.Index}.Sanitize(), e.Cleanup)
+		return fmt.Sprintf("index %s is this build's own invalid leftover%s; recover with RebuildAbandonedIndex or DROP INDEX CONCURRENTLY %s, see docs/invalid-index-recovery.md: %v",
+			name, e.buildClause(), pgx.Identifier{e.Schema, e.Index}.Sanitize(), e.Cleanup)
 	case errors.Is(e.Cleanup, ErrInvalidIndexBuildInFlight):
-		return fmt.Sprintf("index %s is invalid because backend %d is still building it; wait for that build to finish or fail, see docs/invalid-index-recovery.md: %v",
-			name, e.BuilderPID, e.Cleanup)
+		return fmt.Sprintf("index %s is invalid because backend %d is still building it%s; wait for that build to finish or fail, see docs/invalid-index-recovery.md: %v",
+			name, e.BuilderPID, e.buildClause(), e.Cleanup)
 	case errors.Is(e.Cleanup, ErrAbandonedInvalidIndex):
-		return fmt.Sprintf("index %s is abandoned invalid debris on table %s with no backend building it; recover with RebuildAbandonedIndex, see docs/invalid-index-recovery.md: %v",
-			name, e.Table, e.Cleanup)
+		return fmt.Sprintf("index %s is abandoned invalid debris on table %s with no backend building it%s; recover with RebuildAbandonedIndex, see docs/invalid-index-recovery.md: %v",
+			name, e.Table, e.buildClause(), e.Cleanup)
 	case errors.Is(e.Cleanup, ErrInvalidIndexOnOtherTable):
-		return fmt.Sprintf("index %s is invalid debris on a different table (%s), which this change will not remove; recover it from that table's own change or inspect it yourself, see docs/invalid-index-recovery.md: %v",
-			name, e.Table, e.Cleanup)
+		return fmt.Sprintf("index %s is invalid debris on a different table (%s)%s, which this change will not remove; recover it from that table's own change or inspect it yourself, see docs/invalid-index-recovery.md: %v",
+			name, e.Table, e.buildClause(), e.Cleanup)
 	case errors.Is(e.Cleanup, ErrInvalidIndexNotDroppable):
-		return fmt.Sprintf("index %s is invalid on table %s but is not debris the server will remove concurrently (a partitioned table's index, an index partition, or a constraint's index); this change leaves it in place — inspect pg_class.relkind, pg_class.relispartition, and pg_constraint.conindid yourself, see docs/invalid-index-recovery.md: %v",
-			name, e.Table, e.Cleanup)
+		return fmt.Sprintf("index %s is invalid on table %s but is not debris the server will remove concurrently (a partitioned table's index, an index partition, or a constraint's index)%s; this change leaves it in place — inspect pg_class.relkind, pg_class.relispartition, and pg_constraint.conindid yourself, see docs/invalid-index-recovery.md: %v",
+			name, e.Table, e.buildClause(), e.Cleanup)
 	case errors.Is(e.Cleanup, ErrInvalidIndexBuilderUnobservable):
-		return fmt.Sprintf("index %s is invalid on table %s and this role cannot see whether another backend is still building it; recover with RebuildAbandonedIndex, which proves the state under the table lock, or inspect pg_stat_progress_create_index as a role with pg_read_all_stats, see docs/invalid-index-recovery.md: %v",
-			name, e.Table, e.Cleanup)
+		return fmt.Sprintf("index %s is invalid on table %s and this role cannot see whether another backend is still building it%s; recover with RebuildAbandonedIndex, which proves the state under the table lock, or inspect pg_stat_progress_create_index as a role with pg_read_all_stats, see docs/invalid-index-recovery.md: %v",
+			name, e.Table, e.buildClause(), e.Cleanup)
 	default:
-		return fmt.Sprintf("index %s may be invalid but the catalog state could not be proven; inspect pg_index.indisvalid and pg_stat_progress_create_index yourself before any recovery, see docs/invalid-index-recovery.md: %v",
-			name, e.Cleanup)
+		return fmt.Sprintf("index %s may be invalid but the catalog state could not be proven%s; inspect pg_index.indisvalid and pg_stat_progress_create_index yourself before any recovery, see docs/invalid-index-recovery.md: %v",
+			name, e.buildClause(), e.Cleanup)
 	}
 }
 
@@ -135,6 +149,32 @@ func (e *InvalidIndexError) dataFaultError(name string) string {
 		fault, e.Cleanup)
 }
 
+// resourceExhaustedError renders a build that failed because the server ran
+// out of a resource or hit a configured limit. The server error rides in the
+// message, since it names the resource. The leftover is reported as in
+// dataFaultError: its proven removal is named once the resource is freed, and
+// an entry this run could not prove its own gets investigation steps.
+func (e *InvalidIndexError) resourceExhaustedError(name string) string {
+	fault := fmt.Sprintf("index %s was not built because the server ran out of a resource or hit a configured limit (%v); every rerun fails the same way until the resource is freed or the limit raised",
+		name, e.Build)
+	if errors.Is(e.Cleanup, ErrBuildLeftInvalidIndex) {
+		return fmt.Sprintf("%s; the failed build left its own invalid index on table %s.%s, which blocks a rerun under the same name: free the resource or raise the limit, then DROP INDEX CONCURRENTLY %s and run the change again, see docs/invalid-index-recovery.md: %v",
+			fault, e.Schema, e.Table, pgx.Identifier{e.Schema, e.Index}.Sanitize(), e.Cleanup)
+	}
+	return fmt.Sprintf("%s; an invalid index remains under the name that this run could not prove its own; free the resource or raise the limit, and inspect pg_index.indisvalid and pg_stat_progress_create_index before any removal, see docs/invalid-index-recovery.md: %v",
+		fault, e.Cleanup)
+}
+
+// buildClause names the build failure that left the index invalid, so the
+// server's error reaches whoever reads the message; empty when no build
+// failure is carried.
+func (e *InvalidIndexError) buildClause() string {
+	if e.Build == nil {
+		return ""
+	}
+	return fmt.Sprintf(" (the build failed: %v)", e.Build)
+}
+
 // Unwrap exposes the underlying failures to errors.Is/As.
 func (e *InvalidIndexError) Unwrap() []error {
 	errs := make([]error, 0, 2)
@@ -159,7 +199,48 @@ type invalidIndex struct {
 	// entry (droppableColumn). An entry it cannot remove is not the debris
 	// of a failed concurrent build, whatever its validity flag says.
 	droppable bool
-	builder   builderFacts
+	// ready is pg_index.indisready: whether the server maintains the entry
+	// on every write.
+	ready   IndexReadiness
+	builder builderFacts
+}
+
+// IndexReadiness is pg_index.indisready for an invalid index, as a
+// statement read it, or ReadinessUnknown when none did. A caller that words
+// a leftover by whether writes still maintain it checks for
+// ReadinessUnknown first and words that case without a claim either way.
+type IndexReadiness int
+
+const (
+	// ReadinessUnknown is the zero value: no statement read indisready
+	// for the entry.
+	ReadinessUnknown IndexReadiness = iota
+	// ReadinessNotReady is indisready false: no write maintains the
+	// entry, so it enforces nothing.
+	ReadinessNotReady
+	// ReadinessReady is indisready true: every write maintains the entry,
+	// so a unique one rejects writes that duplicate its key.
+	ReadinessReady
+)
+
+// String names the readiness for logs and messages.
+func (r IndexReadiness) String() string {
+	switch r {
+	case ReadinessNotReady:
+		return "not ready"
+	case ReadinessReady:
+		return "ready"
+	default:
+		return "unknown"
+	}
+}
+
+// readinessOf turns indisready as a statement read it into its readiness.
+func readinessOf(indisready bool) IndexReadiness {
+	if indisready {
+		return ReadinessReady
+	}
+	return ReadinessNotReady
 }
 
 // droppableColumn is the boolean that says whether DROP INDEX CONCURRENTLY
@@ -250,24 +331,25 @@ func newBuilderFacts(pid *int32, hiddenRows int64, tracking bool) builderFacts {
 // schema-wide rather than pinned to one table: debris carries the
 // requested name in the table's schema whatever table it ended up on, and
 // an invalid index under this name on any table makes a later failure
-// verdict undecidable. The identity, table, and builder facts come from
-// one statement, so they describe the same entry.
+// verdict undecidable. The identity, table, readiness, and builder facts
+// come from one statement, so they describe the same entry.
 func inspectInvalidIndex(ctx context.Context, q querier, schema, index string) (invalidIndex, bool, error) {
 	var (
 		found      invalidIndex
 		valid      bool
+		indisready bool
 		builderPID *int32
 		hiddenRows int64
 		tracking   bool
 	)
 	err := q.QueryRow(ctx,
-		`SELECT c.oid, i.indisvalid, i.indrelid, t.relname, `+droppableColumn+`, `+builderPIDSubquery+`, `+builderVisibilityColumns+`
+		`SELECT c.oid, i.indisvalid, i.indisready, i.indrelid, t.relname, `+droppableColumn+`, `+builderPIDSubquery+`, `+builderVisibilityColumns+`
 		   FROM pg_catalog.pg_index i
 		   JOIN pg_catalog.pg_class c ON c.oid OPERATOR(pg_catalog.=) i.indexrelid
 		   JOIN pg_catalog.pg_class t ON t.oid OPERATOR(pg_catalog.=) i.indrelid
 		   JOIN pg_catalog.pg_namespace n ON n.oid OPERATOR(pg_catalog.=) c.relnamespace
 		  WHERE n.nspname OPERATOR(pg_catalog.=) $1 AND c.relname OPERATOR(pg_catalog.=) $2`,
-		schema, index).Scan(&found.oid, &valid, &found.tableOID, &found.table, &found.droppable, &builderPID, &hiddenRows, &tracking)
+		schema, index).Scan(&found.oid, &valid, &indisready, &found.tableOID, &found.table, &found.droppable, &builderPID, &hiddenRows, &tracking)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return invalidIndex{}, false, nil
 	}
@@ -277,6 +359,7 @@ func inspectInvalidIndex(ctx context.Context, q querier, schema, index string) (
 	if valid {
 		return invalidIndex{}, false, nil
 	}
+	found.ready = readinessOf(indisready)
 	found.builder = newBuilderFacts(builderPID, hiddenRows, tracking)
 	return found, true, nil
 }
@@ -304,7 +387,7 @@ func pidValue(pid *int32) uint32 {
 // abandoned debris (ErrAbandonedInvalidIndex); after this build's own
 // failure it is this build's leftover (ErrBuildLeftInvalidIndex).
 func classifyInvalidIndex(existing invalidIndex, target indexTarget, index string, silence error) *InvalidIndexError {
-	e := &InvalidIndexError{Schema: target.schema, Index: index, Table: existing.table, BuilderPID: existing.builder.pid}
+	e := &InvalidIndexError{Schema: target.schema, Index: index, Table: existing.table, BuilderPID: existing.builder.pid, Ready: existing.ready}
 	switch {
 	case existing.builder.pid != 0:
 		e.Cleanup = ErrInvalidIndexBuildInFlight

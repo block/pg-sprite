@@ -97,6 +97,51 @@ Both:
 - the privileges in [engine-role.md](engine-role.md) for tier 3;
 - `--free-disk`, described next.
 
+A table with several shapes copy-and-swap doesn't carry is refused once, with all of them.
+`cause` and `class` are the first, and `causes` lists every one with the objects behind it
+and what to do next:
+
+```console
+$ pg-sprite migrate --copy-and-swap --block-writes public.rls188 --free-disk 1GiB --json \
+    --alter 'ALTER TABLE public.rls188 ALTER COLUMN amount TYPE bigint'
+{
+  "outcome": "refused",
+  "reason": "copy-and-swap-refused",
+  "class": "capability-boundary",
+  "cause": "copy-and-swap-force-rls",
+  "statement": "ALTER TABLE public.rls188 ALTER COLUMN amount TYPE bigint",
+  "table": "public.rls188",
+  "detail": "copy-and-swap refuses the table shape for 3 reasons: (1) copy-and-swap-force-rls: … (2) copy-and-swap-triggers: … (3) copy-and-swap-publication-member: …",
+  "causes": [
+    {
+      "cause": "copy-and-swap-force-rls",
+      "class": "capability-boundary",
+      "detail": "the table has FORCE ROW LEVEL SECURITY; the owner-run copier would be subject to its policies",
+      "next_step": "copy-and-swap doesn't copy a table with FORCE ROW LEVEL SECURITY yet; make this change another way, and keep FORCE ROW LEVEL SECURITY on, since without it the table's owner bypasses its policies"
+    },
+    {
+      "cause": "copy-and-swap-triggers",
+      "class": "capability-boundary",
+      "detail": "the table has 1 user trigger (rls188_set_updated_at)",
+      "next_step": "copy-and-swap doesn't carry triggers yet, and trigger rls188_set_updated_at is on this table; make this change another way rather than drop it for the run, which would stop what it does while the copy runs"
+    },
+    {
+      "cause": "copy-and-swap-publication-member",
+      "class": "capability-boundary",
+      "detail": "1 publication other than the engine's own publishes the table: pub188",
+      "next_step": "copy-and-swap doesn't re-point publications yet, and publication pub188 publishes this table; make this change another way rather than take the table out of it, which would stop its subscribers receiving its changes"
+    }
+  ]
+}
+```
+
+No next step asks you to drop a trigger, foreign key, publication, policy, or view for the
+run: the application would lose what it does while the copy runs. The shapes you can change
+safely are a missing primary key, which you add online as [primary-keys.md](primary-keys.md)
+shows, and a replica identity of `NOTHING`, which `ALTER TABLE ... REPLICA IDENTITY DEFAULT`
+fixes. The environment checks below run only once the table's shape passes, so a
+table refused for its shape can still be refused for its environment on the next run.
+
 Live runs also need logical decoding. Without it, a live run is refused before anything is built:
 
 ```console

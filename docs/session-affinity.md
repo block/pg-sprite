@@ -72,9 +72,10 @@ connection's next statement lands on a different backend, the state is not there
 | `lock_timeout` and `statement_timeout`, sent as startup parameters, set again with `SET` on every new connection, and read back by `NewPool` | Bound every lock wait and every statement, so a queued `ALTER` can never sit at the head of the lock queue and block every reader and writer of the table | [LK-2](invariants.md#lk-2--exactly-one-access-exclusive-window-and-every-strong-lock-is-bounded) |
 | A session-level advisory lock on a dedicated connection (`pg_try_advisory_lock(0x70677370, hashtext(…))`) | Make sure at most one pg-sprite run works on a table at a time | [LK-1](invariants.md#lk-1--at-most-one-schema-change-runs-per-table) |
 | A catalog-first `search_path`, set once per physical connection | Stop a user schema from shadowing `pg_class`, `hashtext` and other catalog names in the engine's unqualified reads | [CO-9](invariants.md#co-9--decision-reads-resolve-to-the-real-catalog) |
+| The output format (`DateStyle`, `IntervalStyle`, `extra_float_digits`, `standard_conforming_strings`, `client_encoding`), sent as startup parameters and set again with `SET` on every new connection and on the replication session | Print every value the same way on every database and read it back as the same value, so a catalog expression replays the same and the catch-up writes back what the stream printed. `client_encoding` is `UTF8`, or `SQL_ASCII` on a `SQL_ASCII` database | — |
 
 `SET LOCAL` work inside a transaction (the role switch and guards in a chunk copy, for
-example) needs only the transaction, not the session. The three rows above are why the
+example) needs only the transaction, not the session. The rows above are why the
 session itself has to be stable.
 
 ## What breaks without it

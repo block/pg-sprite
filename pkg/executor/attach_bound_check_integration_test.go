@@ -529,6 +529,44 @@ func TestAttachBoundCheckLetsAttachSkipItsScans(t *testing.T) {
 	})
 }
 
+// A bound value the key's type rejects can never attach, so it is refused
+// as unprovable when the bound is resolved, for a list bound as for a range
+// bound, before any proof is added.
+func TestAttachBoundCheckRefusesAValueTheKeyTypeRejects(t *testing.T) {
+	withAttachProofServer(t, func(t *testing.T, newFixture func(t *testing.T) attachProofFixture) {
+		t.Run("an impossible date in a list bound", func(t *testing.T) {
+			f := newFixture(t)
+			f.exec(t, `
+				CREATE TABLE %[1]s.holidays (
+					day date NOT NULL
+				) PARTITION BY LIST (day);
+				CREATE TABLE %[1]s.holidays_new_year (
+					day date NOT NULL
+				)`)
+			_, _, err := f.derive(t, `ALTER TABLE %[1]s.holidays
+				ATTACH PARTITION %[1]s.holidays_new_year
+				FOR VALUES IN ('2027-01-01', '2027-02-30')`)
+			require.ErrorIs(t, err, errAttachBoundUnprovable)
+			assert.Equal(t, CodeAttachPartitionBoundUnprovable, OutcomeCode(err))
+		})
+		t.Run("text in a range bound on an integer key", func(t *testing.T) {
+			f := newFixture(t)
+			f.exec(t, `
+				CREATE TABLE %[1]s.readings (
+					sensor integer NOT NULL
+				) PARTITION BY RANGE (sensor);
+				CREATE TABLE %[1]s.readings_low (
+					sensor integer NOT NULL
+				)`)
+			_, _, err := f.derive(t, `ALTER TABLE %[1]s.readings
+				ATTACH PARTITION %[1]s.readings_low
+				FOR VALUES FROM (0) TO ('one hundred')`)
+			require.ErrorIs(t, err, errAttachBoundUnprovable)
+			assert.Equal(t, CodeAttachPartitionBoundUnprovable, OutcomeCode(err))
+		})
+	})
+}
+
 // Keys the server's proof cannot match are refused from the catalog,
 // before anything is added: a hash key of a collatable type, whose
 // partition constraint carries no input collation, and a key with an
