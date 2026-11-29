@@ -1,10 +1,12 @@
 package schemadiff_test
 
 import (
+	"errors"
 	"fmt"
 	"testing"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -16,13 +18,12 @@ import (
 
 // Every enum type of a schema is listed with its labels in sort order, a
 // label added BEFORE another in its place, and a type with no labels with
-// none. An enum an extension owns is not listed, and neither is an enum in
-// another schema or a type of another kind.
+// none. An enum in another schema is not listed, and neither is a type of
+// another kind.
 func TestListEnumTypes(t *testing.T) {
-	// An extension is database-wide, so this test has a database of its own.
-	pool, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: testutil.NewDatabase(t, testutil.StartPostgres(t))})
+	pool, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: testutil.StartPostgres(t)})
 	require.NoError(t, err)
-	defer pool.Close()
+	t.Cleanup(pool.Close)
 	schema := testutil.NewSchema(t, pool)
 	other := testutil.NewSchema(t, pool)
 	qualified := pgx.Identifier{schema}.Sanitize()
@@ -32,9 +33,6 @@ func TestListEnumTypes(t *testing.T) {
 		ALTER TYPE %[1]s.status ADD VALUE 'paid' BEFORE 'done';
 		CREATE TYPE %[1]s."Order Kind" AS ENUM ('it''s', 'gift');
 		CREATE TYPE %[1]s.empty AS ENUM ();
-		CREATE TYPE %[1]s.owned AS ENUM ('a');
-		CREATE EXTENSION citext WITH SCHEMA %[1]s;
-		ALTER EXTENSION citext ADD TYPE %[1]s.owned;
 		CREATE DOMAIN %[1]s.email AS text;
 		CREATE TYPE %[2]s.elsewhere AS ENUM ('x');`, qualified, pgx.Identifier{other}.Sanitize()))
 	require.NoError(t, err)
@@ -50,6 +48,34 @@ func TestListEnumTypes(t *testing.T) {
 	none, err := schemadiff.ListEnumTypes(t.Context(), pool, "no_such_schema")
 	require.NoError(t, err)
 	assert.Empty(t, none)
+}
+
+// An enum type an extension owns comes with its extension, so it is not
+// listed. Only the extension's owner may add a type to it: a server whose
+// admin connection does not own the extensions it creates refuses, and the
+// test is skipped there.
+func TestListEnumTypesLeavesOutExtensionMembers(t *testing.T) {
+	// An extension is database-wide, so this test has a database of its own.
+	pool, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: testutil.NewDatabase(t, testutil.StartPostgres(t))})
+	require.NoError(t, err)
+	t.Cleanup(pool.Close)
+	schema := testutil.NewSchema(t, pool)
+	qualified := pgx.Identifier{schema}.Sanitize()
+
+	_, err = pool.Exec(t.Context(), fmt.Sprintf(`
+		CREATE TYPE %[1]s.status AS ENUM ('new');
+		CREATE TYPE %[1]s.owned AS ENUM ('a');
+		CREATE EXTENSION citext WITH SCHEMA %[1]s;`, qualified))
+	require.NoError(t, err)
+	_, err = pool.Exec(t.Context(), fmt.Sprintf(`ALTER EXTENSION citext ADD TYPE %s.owned`, qualified))
+	if pgErr, ok := errors.AsType[*pgconn.PgError](err); ok && pgErr.Code == "42501" {
+		t.Skip("adding a type to an extension needs the extension's owner; the server refused")
+	}
+	require.NoError(t, err)
+
+	types, err := schemadiff.ListEnumTypes(t.Context(), pool, schema)
+	require.NoError(t, err)
+	assert.Equal(t, []schemadiff.EnumType{{Schema: schema, Name: "status", Labels: []string{"new"}}}, types)
 }
 
 // A rendered enum type is a desired file the parser admits as that type,
