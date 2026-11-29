@@ -41,6 +41,16 @@ func TestRunProvesCatalogOnlyAgainstTheLiveTable(t *testing.T) {
 			setup: `ALTER TABLE %[1]s.t ADD CONSTRAINT v_set CHECK (v <> '')`,
 			sql:   `ALTER TABLE %[1]s.t ALTER COLUMN v TYPE varchar(100)`,
 		},
+		{
+			name:  "widening a varchar an expression index reads",
+			setup: `CREATE INDEX t_v_lower ON %[1]s.t (lower(v))`,
+			sql:   `ALTER TABLE %[1]s.t ALTER COLUMN v TYPE varchar(100)`,
+		},
+		{
+			name:  "widening a varchar a partial index's predicate reads",
+			setup: `CREATE INDEX t_id_v_set ON %[1]s.t (id) WHERE v <> ''`,
+			sql:   `ALTER TABLE %[1]s.t ALTER COLUMN v TYPE varchar(100)`,
+		},
 		{name: "a stored default calling a user function", sql: `ALTER TABLE %[1]s.t ADD COLUMN once int DEFAULT %[1]s.one()`},
 		{name: "a SET DEFAULT calling a user function", sql: `ALTER TABLE %[1]s.t ALTER COLUMN age SET DEFAULT %[1]s.one()`},
 		{name: "a SET DEFAULT on a domain column", sql: `ALTER TABLE %[1]s.t ALTER COLUMN label SET DEFAULT 'x'`},
