@@ -171,13 +171,16 @@ implementation time):
   [Deliberately operator-owned](capabilities.md#deliberately-operator-owned).
 
   The objects no desired file can declare are listed by
-  `schemadiff.ListUnmodeledObjects`: sequences no column owns, views, materialized
-  views, foreign tables, domains, standalone composite and range types, collations, and
-  functions, each by kind and name. A database built from the pulled files lacks every
+  `schemadiff.ListUnmodeledObjects`: sequences no serial or identity column carries,
+  views, materialized views, foreign tables, domains, standalone composite and range
+  types, collations, functions, triggers, rules, and extended statistics, each by kind
+  and name. A database built from the pulled files lacks every
   one of them, so an initial pull reports them for the owner to create outside the
   desired files rather than leaving them out without a word. A sequence an application
   calls with `nextval` itself is the common case: the files build the tables, and the
-  first insert fails because the sequence does not exist.
+  first insert fails because the sequence does not exist. A trigger is another: the
+  files build the table without it, so whatever the trigger maintained stops being
+  maintained.
 
   For each undeclared table the adapter synthesizes an `engine.TableChange` that drops it:
   `IsUnsafe`, with a data-loss `UnsafeReason`, behind the same unsafe acknowledgment as

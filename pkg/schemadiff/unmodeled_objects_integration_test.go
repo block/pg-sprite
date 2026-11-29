@@ -14,11 +14,13 @@ import (
 )
 
 // Every object a desired file cannot declare is listed by kind and name: a
-// standalone sequence an application calls itself, a view, a domain, a
-// function, and the rest. What the model carries is not: tables, the
+// standalone sequence an application calls itself, a sequence OWNED BY a
+// column whose default does not call it, a view, a domain, a function, a
+// trigger, and the rest. What the model carries is not: tables, the
 // sequences their serial and identity columns own, enum types, and the
 // pieces PostgreSQL creates inside another object, such as a range type's
-// multirange and constructors. Extension members belong to their extension
+// multirange and constructors, a view's defining rule, and a foreign key's
+// triggers. Extension members belong to their extension
 // and are not listed either.
 func TestListUnmodeledObjects(t *testing.T) {
 	// An extension is database-wide, so this test has a database of its own.
@@ -41,7 +43,12 @@ func TestListUnmodeledObjects(t *testing.T) {
 		CREATE TYPE %[1]s.floatrange AS RANGE (subtype = float8);
 		CREATE COLLATION %[1]s.ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false);
 		CREATE FUNCTION %[1]s.touch(a integer, b text) RETURNS integer LANGUAGE sql AS 'SELECT a';
-		CREATE EXTENSION citext WITH SCHEMA %[1]s;`, qualified))
+		CREATE EXTENSION citext WITH SCHEMA %[1]s;
+		CREATE TABLE %[1]s.orders (id bigint PRIMARY KEY, customer_id bigint REFERENCES %[1]s.customer (id), updated_at timestamptz);
+		CREATE FUNCTION %[1]s.stamp() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN NEW.updated_at := now(); RETURN NEW; END';
+		CREATE TRIGGER orders_stamp BEFORE UPDATE ON %[1]s.orders FOR EACH ROW EXECUTE FUNCTION %[1]s.stamp();
+		CREATE RULE orders_no_delete AS ON DELETE TO %[1]s.orders DO INSTEAD NOTHING;
+		CREATE STATISTICS %[1]s.customer_ref_n (dependencies) ON ref, n FROM %[1]s.customer;`, qualified))
 	require.NoError(t, err)
 
 	objects, err := schemadiff.ListUnmodeledObjects(t.Context(), pool, schema)
@@ -50,10 +57,15 @@ func TestListUnmodeledObjects(t *testing.T) {
 		{Kind: schemadiff.UnmodeledCollation, Name: "ci"},
 		{Kind: schemadiff.UnmodeledCompositeType, Name: "pair"},
 		{Kind: schemadiff.UnmodeledDomain, Name: "email"},
+		{Kind: schemadiff.UnmodeledFunction, Name: "stamp()"},
 		{Kind: schemadiff.UnmodeledFunction, Name: "touch(a integer, b text)"},
 		{Kind: schemadiff.UnmodeledMaterializedView, Name: "customer_counts"},
 		{Kind: schemadiff.UnmodeledRangeType, Name: "floatrange"},
+		{Kind: schemadiff.UnmodeledRule, Name: "orders_no_delete on orders"},
+		{Kind: schemadiff.UnmodeledSequence, Name: "claimed_seq"},
 		{Kind: schemadiff.UnmodeledSequence, Name: "customer_seq"},
+		{Kind: schemadiff.UnmodeledStatistics, Name: "customer_ref_n"},
+		{Kind: schemadiff.UnmodeledTrigger, Name: "orders_stamp on orders"},
 		{Kind: schemadiff.UnmodeledView, Name: "customer_view"},
 	}, objects)
 }

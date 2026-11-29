@@ -13,9 +13,10 @@ type UnmodeledKind string
 
 // The kinds of object ListUnmodeledObjects reports.
 const (
-	// UnmodeledSequence is a sequence no table column owns, such as one an
-	// application calls with nextval itself. A column-owned sequence is
-	// modeled with its column (serial or identity).
+	// UnmodeledSequence is a sequence no column carries, such as one an
+	// application calls with nextval itself, or one OWNED BY a column whose
+	// default does not call it. A serial's or identity column's sequence is
+	// modeled with its column.
 	UnmodeledSequence UnmodeledKind = "sequence"
 	// UnmodeledView is a view.
 	UnmodeledView UnmodeledKind = "view"
@@ -35,6 +36,16 @@ const (
 	UnmodeledCollation UnmodeledKind = "collation"
 	// UnmodeledFunction is a function, procedure, or aggregate.
 	UnmodeledFunction UnmodeledKind = "function"
+	// UnmodeledTrigger is a trigger on a table, named with its table, since
+	// trigger names are unique only per table. Triggers PostgreSQL creates
+	// to enforce a foreign key are not reported.
+	UnmodeledTrigger UnmodeledKind = "trigger"
+	// UnmodeledRule is a rewrite rule on a table, named with its table. The
+	// rule that defines a view is part of the view.
+	UnmodeledRule UnmodeledKind = "rule"
+	// UnmodeledStatistics is an extended statistics object (CREATE
+	// STATISTICS).
+	UnmodeledStatistics UnmodeledKind = "statistics"
 )
 
 // UnmodeledObject is one schema object outside the declarative model.
@@ -50,9 +61,13 @@ type UnmodeledObject struct {
 // model does not carry, except extension members, which belong to their
 // extension, and objects internal to another (a range type's multirange
 // and constructor functions, an identity sequence, a composite type's
-// relation, which the type itself stands for). Each arm excludes what the model already carries: an enum is
-// modeled, a column-owned sequence travels with its column, and the row type
-// of a table, view, or sequence is part of that relation.
+// relation, which the type itself stands for, a view's defining rule, a
+// foreign key's triggers). Each arm excludes what the model already
+// carries: an enum is modeled, a serial's or identity column's sequence
+// travels with its column, and the row type of a table, view, or sequence
+// is part of that relation. A sequence counts as a serial's under the rule
+// the column introspection uses: OWNED BY the column, whose default calls
+// it.
 const listUnmodeledObjectsSQL = `
 	WITH ns AS (
 	    SELECT n.oid FROM pg_catalog.pg_namespace n WHERE n.nspname OPERATOR(pg_catalog.=) $1
@@ -76,7 +91,17 @@ const listUnmodeledObjectsSQL = `
 	            AND own.objid OPERATOR(pg_catalog.=) c.oid
 	            AND own.refclassid OPERATOR(pg_catalog.=) 'pg_catalog.pg_class'::pg_catalog.regclass
 	            AND own.refobjsubid OPERATOR(pg_catalog.>) 0
-	            AND own.deptype OPERATOR(pg_catalog.=) ANY (ARRAY['a', 'i']::pg_catalog."char"[])))
+	            AND (own.deptype OPERATOR(pg_catalog.=) 'i'
+	                 OR (own.deptype OPERATOR(pg_catalog.=) 'a' AND EXISTS (
+	                     SELECT 1
+	                     FROM pg_catalog.pg_attrdef ad
+	                     JOIN pg_catalog.pg_depend dep
+	                       ON dep.classid OPERATOR(pg_catalog.=) 'pg_catalog.pg_attrdef'::pg_catalog.regclass
+	                      AND dep.objid OPERATOR(pg_catalog.=) ad.oid
+	                     WHERE ad.adrelid OPERATOR(pg_catalog.=) own.refobjid
+	                       AND ad.adnum OPERATOR(pg_catalog.=) own.refobjsubid
+	                       AND dep.refclassid OPERATOR(pg_catalog.=) 'pg_catalog.pg_class'::pg_catalog.regclass
+	                       AND dep.refobjid OPERATOR(pg_catalog.=) c.oid)))))
 	    UNION ALL
 	    SELECT 'pg_catalog.pg_type'::pg_catalog.regclass, t.oid,
 	           CASE t.typtype WHEN 'd' THEN 'domain' WHEN 'r' THEN 'range type' WHEN 'c' THEN 'composite type' END,
@@ -99,6 +124,24 @@ const listUnmodeledObjectsSQL = `
 	               pg_catalog.pg_get_function_identity_arguments(p.oid) OPERATOR(pg_catalog.||) ')'
 	    FROM pg_catalog.pg_proc p
 	    WHERE p.pronamespace OPERATOR(pg_catalog.=) (SELECT oid FROM ns)
+	    UNION ALL
+	    SELECT 'pg_catalog.pg_trigger'::pg_catalog.regclass, tg.oid, 'trigger',
+	           tg.tgname::pg_catalog.text OPERATOR(pg_catalog.||) ' on ' OPERATOR(pg_catalog.||) r.relname::pg_catalog.text
+	    FROM pg_catalog.pg_trigger tg
+	    JOIN pg_catalog.pg_class r ON r.oid OPERATOR(pg_catalog.=) tg.tgrelid
+	    WHERE r.relnamespace OPERATOR(pg_catalog.=) (SELECT oid FROM ns)
+	      AND NOT tg.tgisinternal
+	    UNION ALL
+	    SELECT 'pg_catalog.pg_rewrite'::pg_catalog.regclass, rw.oid, 'rule',
+	           rw.rulename::pg_catalog.text OPERATOR(pg_catalog.||) ' on ' OPERATOR(pg_catalog.||) r.relname::pg_catalog.text
+	    FROM pg_catalog.pg_rewrite rw
+	    JOIN pg_catalog.pg_class r ON r.oid OPERATOR(pg_catalog.=) rw.ev_class
+	    WHERE r.relnamespace OPERATOR(pg_catalog.=) (SELECT oid FROM ns)
+	      AND rw.rulename OPERATOR(pg_catalog.<>) '_RETURN'
+	    UNION ALL
+	    SELECT 'pg_catalog.pg_statistic_ext'::pg_catalog.regclass, st.oid, 'statistics', st.stxname::pg_catalog.text
+	    FROM pg_catalog.pg_statistic_ext st
+	    WHERE st.stxnamespace OPERATOR(pg_catalog.=) (SELECT oid FROM ns)
 	)
 	SELECT o.kind, o.name
 	FROM objects o
@@ -113,8 +156,9 @@ const listUnmodeledObjectsSQL = `
 
 // ListUnmodeledObjects returns the objects of a live PostgreSQL schema that
 // no desired file can declare, sorted by kind and then name: sequences no
-// column owns, views, materialized views, foreign tables, domains,
-// standalone composite and range types, collations, and functions. A
+// column carries, views, materialized views, foreign tables, domains,
+// standalone composite and range types, collations, functions, triggers,
+// rules, and extended statistics. A
 // database built from the schema's desired files lacks every one of them,
 // so a caller that turns a live schema into files (an initial pull) reports
 // them for the owner to create some other way, instead of leaving them out
