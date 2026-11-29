@@ -240,9 +240,10 @@ func (o RunOptions) livePoll() time.Duration {
 //     renamed shadow holds every row the source held at the swap (CO-1,
 //     ST-4). No fence is installed.
 //
-// The two runs never resume each other's rows: a row that names a slot is
-// a live run's, one that names none a quiesced run's, and a Runner that
-// finds the other kind refuses it as resume-row-decoding (ST-3).
+// The two runs never resume each other's rows: a row that names a slot and
+// publication is a live run's, one that names neither a quiesced run's, and
+// a Runner that finds the other kind refuses it as resume-mode-mismatch
+// (ST-3). A row neither kind writes is refused as resume-row-decoding.
 type Runner struct {
 	cfg   dbconn.Config
 	store *checkpoint.Store
@@ -362,8 +363,10 @@ func NewRunner(cfg dbconn.Config, store *checkpoint.Store, opts RunOptions) (*Ru
 //     records, never the one the caller changed its mind to.
 //   - A row before its cutover: the shadow under the row's name is
 //     inspected and its proof must equal the one the row carries, or the
-//     row is refused as resume-row-mismatch; the run continues from the
-//     row's phase and watermark. A row whose shadow no relation bears is
+//     row is refused as resume-row-mismatch — or as resume-source-changed
+//     when the shadow is the row's and the source alone changed since the
+//     build, which wraps a *StandingRunError naming what the run leaves;
+//     the run continues from the row's phase and watermark. A row whose shadow no relation bears is
 //     refused as resume-shadow-gone, the counterpart of shadow-unrecorded,
 //     and the row — with the slot a live row names — is left for the
 //     operator to drop and delete. A live run reads its slot too
@@ -381,9 +384,11 @@ func NewRunner(cfg dbconn.Config, store *checkpoint.Store, opts RunOptions) (*Ru
 //     sets RunOptions.ReplaceDone, under which a done row whose retained
 //     source is gone is deleted here, inside this run's lock session, and
 //     the run starts fresh; a failed row is refused either way.
-//   - A row of the other kind of run — one naming a slot, or in a phase
-//     only a live run enters, met by a quiesced Runner; one naming none,
-//     met by a live Runner — is refused as resume-row-decoding.
+//   - A row of the other kind of run — one naming a slot and publication,
+//     met by a quiesced Runner; one naming neither, met by a live Runner —
+//     is refused as resume-mode-mismatch, and a row neither kind writes —
+//     one naming a slot or a publication alone, or naming neither in a
+//     phase only a live run enters — as resume-row-decoding.
 //
 // A quiesced run's phases then run in order — the write fence on the
 // source, installed over the one a stopped run left; copy, saving the
@@ -417,7 +422,11 @@ func NewRunner(cfg dbconn.Config, store *checkpoint.Store, opts RunOptions) (*Ru
 // with DropWriteFence or drops the slot with decode.DropSlot, and deletes
 // the row, or runs the statement again with RunOptions.Restart, which
 // does those steps under the run's own lock; no Run without the restart
-// goes back to the copy. A run that stopped on a data fault (IsDataFault)
+// goes back to the copy. A run the cutover gate stops because the source
+// or the shadow changed under it (cutover-schema-drift,
+// cutover-fidelity-drift) cannot go on either, and returns the refusal
+// with a *StandingRunError beside it naming the shadow, the fence or the
+// slot, and the row it leaves for a restart or Runner.Discard. A run that stopped on a data fault (IsDataFault)
 // — the server rejecting the rows as the statement would shape them, in
 // the copy, the stream's apply, or the swap's drain — is the one stop the Runner does not leave to resume,
 // since every resume would meet the same rows: it is discarded whole
@@ -482,6 +491,7 @@ func (r *Runner) run(ctx context.Context, pool *pgxpool.Pool, lock *dbconn.Table
 		result.Verification = report
 		if err != nil {
 			err = driftRefusal(err, state.cp.Schema, state.cp.Table)
+			err = withStandingRun(err, state.cp)
 			return Result{}, r.abandonOnDataFault(ctx, pool, lock, target, &state, err)
 		}
 	}

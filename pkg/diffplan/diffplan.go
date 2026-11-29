@@ -514,6 +514,7 @@ func classifyChanges(changes []schemadiff.Change, facts planner.Facts) ([]plan.S
 		ps.ReplacedBy = ch.ReplacedBy
 		ps.Replacement = ch.Replacement
 		ps.UniquenessKeptBy = ch.UniquenessKeptBy
+		ps.LookupsKeptBy = ch.LookupsKeptBy
 		ps.Renames = ch.Renames
 		planned = append(planned, ps)
 	}

@@ -93,7 +93,8 @@ type CopySwapOptions struct {
 	// run lasts. The run then takes the write fence instead of a
 	// replication slot and needs no logical decoding from the server; every
 	// write that reaches the fence fails, so the table is offline for
-	// writes until the swap. It must name the resolved target table as
+	// writes until the swap, and stays offline after a stop or a crash
+	// until the run is finished or discarded. It must name the resolved target table as
 	// SCHEMA.TABLE, the same way Restart does, so the declaration cannot be
 	// left on a script and fence another table by accident; a value naming
 	// any other table returns [ErrBlockWritesMismatch], an [AcknowledgementMismatchError]. Empty runs the
@@ -347,14 +348,34 @@ func copySwapOutcome(st statement.Statement, hold sourceHold, result schemachang
 
 // retainedTable renders the name the retained source bears after the swap,
 // schema-qualified and quoted as DROP TABLE takes it, or empty when the run
-// dropped it. A run that keeps the retained source always holds the swap's
-// proof (Result.Swapped is zero only once the retained source is gone),
-// and the proof's OldTable is the derived name schemachange.OldName gives.
+// dropped it. The name is the swap proof's OldTable, the derived name
+// schemachange.OldName gives. A Result that carries no swap proof names
+// nothing, so the verdict never hands out a DROP TABLE of an empty name.
 func retainedTable(result schemachange.Result) string {
 	if result.OldTableDropped {
 		return ""
 	}
+	if result.Swapped.OldTable == "" {
+		return ""
+	}
 	return pgx.Identifier{result.Swapped.Schema, result.Swapped.OldTable}.Sanitize()
+}
+
+// retainedTableRemedy is the sentence that tells the operator how to end a
+// KeepOld rollback window: the DROP TABLE of old, the quoted retained
+// source, and that a later copy-and-swap of the table is refused until then.
+func retainedTableRemedy(old string) string {
+	return fmt.Sprintf("DROP TABLE %s removes it with its indexes once it is no longer needed, "+
+		"and a later copy-and-swap of this table is refused until then", old)
+}
+
+// retainedSourceRefusalDetail is the detail of the refusal a later run
+// meets while an earlier run's retained source stands: the same remedy the
+// earlier run's verdict gave, so the two agree when that verdict is gone.
+func retainedSourceRefusalDetail(retained *schemachange.RetainedSourceError) string {
+	old := pgx.Identifier{retained.Schema, retained.Table}.Sanitize()
+	return fmt.Sprintf("an earlier copy-and-swap run of this table kept its retained source as %s and its rollback window is still open; %s; nothing was executed",
+		old, retainedTableRemedy(old))
 }
 
 // copySwapVerification renders the run's verification pass for the
@@ -478,8 +499,16 @@ func copySwapRunVerdict(st statement.Statement, hold sourceHold, err error) (ver
 			return verdict.Verdict{}, fmt.Errorf("%w: shadow refusal carries unclassified cause %q",
 				executor.ErrInvariantViolation, cause)
 		}
+		if cause == schemachange.CauseResumeModeMismatch {
+			// Run forecasts this refusal from the row before the route's
+			// preflight; the Runner meets it here only when the row
+			// changed between that reading and its own, so its phase is
+			// not known.
+			return modeMismatchVerdict(st, r, hold, 0), nil
+		}
 		v := refusedVerdict(st, r, err.Error())
-		if cause == schemachange.CauseResumeSlotBacklog {
+		switch cause {
+		case schemachange.CauseResumeSlotBacklog:
 			// The CLI operator acts on the flags, so the detail is built
 			// from the slot's figures rather than the library's text.
 			backlog, ok := errors.AsType[*schemachange.SlotBacklogError](err)
@@ -487,13 +516,31 @@ func copySwapRunVerdict(st statement.Statement, hold sourceHold, err error) (ver
 				return verdict.Verdict{}, fmt.Errorf("%w: %s refusal carries no slot reading", executor.ErrInvariantViolation, cause)
 			}
 			v.Detail = slotBacklogRefusalDetail(backlog)
+		case schemachange.CauseResumeSourceChanged:
+			// The CLI operator acts on the commands, so the detail is
+			// built from what the run leaves rather than the library's
+			// text, which names the library's options.
+			standing, ok := errors.AsType[*schemachange.StandingRunError](err)
+			if !ok {
+				return verdict.Verdict{}, fmt.Errorf("%w: %s refusal names nothing the run leaves", executor.ErrInvariantViolation, cause)
+			}
+			v.Detail = sourceChangedDetail(standing)
+		case schemachange.CauseSchemaDrift, schemachange.CauseFidelityDrift:
+			v.Detail = cutoverDriftDetail(err)
+		case schemachange.CauseResumeTerminal:
+			// The CLI operator ends the rollback window with SQL, not the
+			// library's DropOldTable, so a refusal that names the retained
+			// source is told the DROP TABLE the earlier run's verdict gave.
+			if retained, ok := errors.AsType[*schemachange.RetainedSourceError](err); ok {
+				v.Detail = retainedSourceRefusalDetail(retained)
+			}
 		}
 		if hold == holdFence {
 			// A refusal raised after the row was saved leaves the run's
 			// fence standing (fenceAfterStop read the row), so the table
 			// still refuses writes until the cause is acted on.
 			v.WritesBlocked = true
-			v.Detail += "; the checkpoint row remains and the source stays fenced against writes until the run is resumed or started over, as the cause says"
+			v.Detail += fenceStandsNote(cause)
 		}
 		return v, nil
 	}
@@ -753,11 +800,10 @@ func copySwapDetail(result schemachange.Result, quiesced bool) string {
 	}
 	if result.OldTableDropped {
 		s += "; the retained source is dropped"
+	} else if old := retainedTable(result); old != "" {
+		s += fmt.Sprintf("; the retained source is kept as %s; %s", old, retainedTableRemedy(old))
 	} else {
-		old := retainedTable(result)
-		s += fmt.Sprintf("; the retained source is kept as %s; "+
-			"DROP TABLE %s removes it with its indexes once it is no longer needed, "+
-			"and a later copy-and-swap of this table is refused until then", old, old)
+		s += "; the retained source is kept under its _old name"
 	}
 	if result.Reconciled {
 		s += "; the run reconciled a lost replication slot before catching up"

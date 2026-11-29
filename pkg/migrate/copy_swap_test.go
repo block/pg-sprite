@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"testing"
 	"time"
 
@@ -412,6 +413,21 @@ func TestCopySwapRunVerdict(t *testing.T) {
 			"the checkpoint row remains and its replication slot stays and pins WAL on the server: "+slotBacklogRemedy, v.Detail)
 	})
 
+	// A later run refused while an earlier run's retained source stands
+	// is told the same DROP TABLE the earlier run's verdict gave, not the
+	// library's DropOldTable, which a CLI operator cannot call.
+	t.Run("a run refused for a standing retained source names its DROP TABLE", func(t *testing.T) {
+		refused := &schemachange.RefusalError{Cause: schemachange.CauseResumeTerminal, Detail: "the library's account, with a DropOldTable remedy"}
+		retained := &schemachange.RetainedSourceError{Schema: "public", Table: schemachange.OldName("public", "orders")}
+		v, err := copySwapRunVerdict(st, holdSlot, fmt.Errorf("run: %w: %w", refused, retained))
+		require.NoError(t, err)
+		assert.Equal(t, verdict.OutcomeRefused, v.Outcome)
+		assert.Equal(t, verdict.Cause(schemachange.CauseResumeTerminal), v.Cause)
+		assert.Equal(t, `an earlier copy-and-swap run of this table kept its retained source as "public"."_pgsprite_c74da4a21f58f903_old" `+
+			`and its rollback window is still open; DROP TABLE "public"."_pgsprite_c74da4a21f58f903_old" removes it with its indexes `+
+			`once it is no longer needed, and a later copy-and-swap of this table is refused until then; nothing was executed`, v.Detail)
+	})
+
 	// The CLI's account of a backlog refusal needs the slot's figures, so
 	// a refusal of that cause that carries none is a broken contract with
 	// the library, not a verdict.
@@ -419,6 +435,62 @@ func TestCopySwapRunVerdict(t *testing.T) {
 		refused := &schemachange.RefusalError{Cause: schemachange.CauseResumeSlotBacklog, Detail: "no figures"}
 		_, err := copySwapRunVerdict(st, holdSlot, fmt.Errorf("run: %w", refused))
 		assert.ErrorIs(t, err, executor.ErrInvariantViolation)
+	})
+
+	// A resume refused because the table changed under the stopped run is
+	// an environmental refusal whose detail names what the run leaves and
+	// the two commands past it, and none of the library's option names.
+	liveStanding := &schemachange.StandingRunError{Schema: "public", Table: "c200", Shadow: "_pgsprite_c200_new", Hold: schemachange.HoldReplicationSlot,
+		Slot: "pgsprite_c200", Publication: "pgsprite_c200", Phase: checkpoint.PhaseVerifying}
+	t.Run("a resume refused for a changed source names the leftovers and the restart and discard commands", func(t *testing.T) {
+		refused := &schemachange.RefusalError{Cause: schemachange.CauseResumeSourceChanged, Detail: "the library's account, with a RunOptions.Restart remedy"}
+		v, err := copySwapRunVerdict(st, holdSlot, fmt.Errorf("run: %w: %w", refused, liveStanding))
+		require.NoError(t, err)
+		assert.Equal(t, verdict.OutcomeRefused, v.Outcome)
+		assert.Equal(t, verdict.ClassEnvironmental, v.Class)
+		assert.Equal(t, verdict.Cause(schemachange.CauseResumeSourceChanged), v.Cause)
+		assert.Equal(t, "public.c200 changed since this run built its shadow (for example a column or index added by hand); "+
+			"the stopped run cannot resume, and it leaves shadow table public._pgsprite_c200_new, "+
+			"replication slot pgsprite_c200, which retains WAL on the server until it is dropped, publication pgsprite_c200, "+
+			"and the checkpoint row in phase verifying; "+
+			"start over by running the same pg-sprite migrate command with --restart public.c200, "+
+			"or abandon the run without running the change with pg-sprite discard public.c200", v.Detail)
+	})
+
+	t.Run("a changed-source refusal without what the run leaves is an invariant violation", func(t *testing.T) {
+		refused := &schemachange.RefusalError{Cause: schemachange.CauseResumeSourceChanged, Detail: "nothing named"}
+		_, err := copySwapRunVerdict(st, holdSlot, fmt.Errorf("run: %w", refused))
+		assert.ErrorIs(t, err, executor.ErrInvariantViolation)
+	})
+
+	// A run the cutover gate stopped on drift keeps the gate's account
+	// and adds what the run leaves and the two commands past it.
+	t.Run("a cutover stopped on schema drift names the leftovers and the restart and discard commands", func(t *testing.T) {
+		refused := &schemachange.RefusalError{Cause: schemachange.CauseSchemaDrift, Detail: "source public.c200 changed shape since the shadow was built"}
+		v, err := copySwapRunVerdict(st, holdSlot, fmt.Errorf("run: %w; %w", refused, liveStanding))
+		require.NoError(t, err)
+		assert.Equal(t, verdict.ClassEnvironmental, v.Class)
+		assert.Equal(t, verdict.Cause(schemachange.CauseSchemaDrift), v.Cause)
+		assert.Equal(t, refused.Error()+"; the run stopped and leaves shadow table public._pgsprite_c200_new, "+
+			"replication slot pgsprite_c200, which retains WAL on the server until it is dropped, publication pgsprite_c200, "+
+			"and the checkpoint row in phase verifying; "+
+			"start over by running the same pg-sprite migrate command with --restart public.c200, "+
+			"or abandon the run without running the change with pg-sprite discard public.c200", v.Detail)
+	})
+
+	t.Run("a cutover stopped on drift by a run that blocked writes names the fence it leaves", func(t *testing.T) {
+		refused := &schemachange.RefusalError{Cause: schemachange.CauseFidelityDrift, Detail: "source public.c200 metadata changed since the shadow was built: grants"}
+		fenced := &schemachange.StandingRunError{Schema: "public", Table: "c200", Shadow: "_pgsprite_c200_new", Hold: schemachange.HoldWriteFence, Phase: checkpoint.PhaseVerifying}
+		v, err := copySwapRunVerdict(st, holdFence, fmt.Errorf("run: %w; %w", refused, fenced))
+		require.NoError(t, err)
+		assert.True(t, v.WritesBlocked)
+		assert.Contains(t, v.Detail, "leaves shadow table public._pgsprite_c200_new, the write fence on public.c200, and the checkpoint row in phase verifying")
+		assert.Contains(t, v.Detail, "--restart public.c200")
+		assert.Contains(t, v.Detail, "pg-sprite discard public.c200")
+		assert.NotContains(t, v.Detail, "RunOptions")
+		// The run cannot resume, so the fence's closing note names only the
+		// two ways past it.
+		assert.True(t, strings.HasSuffix(v.Detail, "; the checkpoint row remains and the source stays fenced against writes until the run is started over or discarded"), v.Detail)
 	})
 
 	t.Run("a cancelled run is coded as cancelled by the caller", func(t *testing.T) {
@@ -724,4 +796,16 @@ func TestCopySwapVerdictNamesTheKeptRetainedTable(t *testing.T) {
 	}
 	require.NoError(t, json.Unmarshal([]byte(js), &decoded))
 	assert.Equal(t, `"public"."_pgsprite_c74da4a21f58f903_old"`, decoded.RetainedTable)
+}
+
+// A Result that keeps the retained source but carries no swap proof has no
+// name to report, so the verdict names nothing rather than a DROP TABLE of
+// two empty identifiers that cannot run.
+func TestRetainedTableIsEmptyWhenTheResultCarriesNoSwapProof(t *testing.T) {
+	st := parseCopySwapStatement(t)
+	done := schemachange.Result{Checkpoint: checkpoint.Checkpoint{Phase: checkpoint.PhaseDone}}
+	v, err := copySwapOutcome(st, holdSlot, done, nil)
+	require.NoError(t, err)
+	assert.Empty(t, v.RetainedTable)
+	assert.Equal(t, "verified 0 rows in 0 chunks; the retained source is kept under its _old name", v.Detail)
 }
