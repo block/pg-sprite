@@ -58,12 +58,6 @@ type Column struct {
 	// is not PostgreSQL's own and keeps its drops first. False when unread,
 	// which is the cautious answer. It never reaches a digest.
 	BuiltInType bool `json:"-"`
-	// Compressible reports that introspection read the column's type as one
-	// whose values PostgreSQL can compress (a storage other than PLAIN).
-	// Changing a column to a type that cannot keeps no compression method;
-	// changing it to one that can keeps the method it had. False when
-	// unread. It never reaches a digest.
-	Compressible bool `json:"-"`
 	// NotNull reports the NOT NULL attribute.
 	NotNull bool
 	// Default is the canonical default expression (pg_get_expr), empty when

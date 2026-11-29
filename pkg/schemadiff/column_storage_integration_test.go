@@ -177,34 +177,46 @@ func requireColumnStorageRefusal(t *testing.T, err error, detail string) {
 	assert.Contains(t, err.Error(), detail)
 }
 
-// Changing a column's type keeps its compression method when the new type
-// can use one, so a file that leaves the method out is refused with the
-// statement that clears it; a new type that cannot keep one converges the
-// column, so that retype plans.
+// Changing a column's type sets its compression method back to the
+// default, whatever the new type, so a file that declares a method on a
+// retyped column is refused with the one statement that changes both, and a
+// file that declares none plans the retype and converges.
 func TestDiffRetypesAColumnAgainstItsCompression(t *testing.T) {
 	pool, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: testutil.StartPostgres(t)})
 	require.NoError(t, err)
 	defer pool.Close()
 	schema := testutil.NewSchema(t, pool)
 
-	_, err = pool.Exec(t.Context(), fmt.Sprintf(`CREATE TABLE %[1]s.doc (id bigint PRIMARY KEY, body text COMPRESSION pglz);
+	_, err = pool.Exec(t.Context(), fmt.Sprintf(`CREATE TABLE %[1]s.code (id bigint PRIMARY KEY, code varchar(40) COMPRESSION pglz);
+ CREATE TABLE %[1]s.doc (id bigint PRIMARY KEY, body text COMPRESSION pglz);
  CREATE TABLE %[1]s.counter (id bigint PRIMARY KEY, hits numeric COMPRESSION pglz)`, schema))
 	require.NoError(t, err)
 
-	_, err = diffAgainstFile(t, pool, schema, "doc", "CREATE TABLE doc (id bigint PRIMARY KEY, body varchar(200))")
-	requireColumnStorageRefusal(t, err, fmt.Sprintf(`column "body" compression differs between live (pglz) and desired (default), and changing its type keeps the method where the new type can use it; run ALTER TABLE "%s"."doc" ALTER COLUMN "body" SET COMPRESSION DEFAULT on the target first`, schema))
+	kept := "CREATE TABLE code (id bigint PRIMARY KEY, code varchar(80) COMPRESSION pglz)"
+	_, err = diffAgainstFile(t, pool, schema, "code", kept)
+	requireColumnStorageRefusal(t, err, fmt.Sprintf(`column "code" changes type, which sets its compression back to the default, so the desired COMPRESSION pglz would not hold; run ALTER TABLE "%[1]s"."code" ALTER COLUMN "code" TYPE character varying(80), ALTER COLUMN "code" SET COMPRESSION pglz on the target first`, schema))
 
-	file := "CREATE TABLE counter (id bigint PRIMARY KEY, hits integer)"
-	changes, err := diffAgainstFile(t, pool, schema, "counter", file)
+	_, err = pool.Exec(t.Context(), fmt.Sprintf(`ALTER TABLE %s.code ALTER COLUMN code TYPE character varying(80), ALTER COLUMN code SET COMPRESSION pglz`, schema))
+	require.NoError(t, err, "the advised statement runs")
+	changes, err := diffAgainstFile(t, pool, schema, "code", kept)
 	require.NoError(t, err)
-	require.NotEmpty(t, changes)
-	for _, change := range changes {
-		_, err = pool.Exec(t.Context(), change.SQL)
-		require.NoError(t, err, change.SQL)
+	assert.Empty(t, changes, "the advised statement makes the column match the file")
+
+	for table, file := range map[string]string{
+		"doc":     "CREATE TABLE doc (id bigint PRIMARY KEY, body varchar(200))",
+		"counter": "CREATE TABLE counter (id bigint PRIMARY KEY, hits integer)",
+	} {
+		changes, err := diffAgainstFile(t, pool, schema, table, file)
+		require.NoError(t, err, table)
+		require.NotEmpty(t, changes, table)
+		for _, change := range changes {
+			_, err = pool.Exec(t.Context(), change.SQL)
+			require.NoError(t, err, change.SQL)
+		}
+		changes, err = diffAgainstFile(t, pool, schema, table, file)
+		require.NoError(t, err, table)
+		assert.Empty(t, changes, "%s: a retype with no declared method converges the compression to the default", table)
 	}
-	changes, err = diffAgainstFile(t, pool, schema, "counter", file)
-	require.NoError(t, err)
-	assert.Empty(t, changes, "a type that cannot keep a compression method converges to the file")
 }
 
 // Changing a column's type sets its storage mode back to the new type's

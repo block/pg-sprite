@@ -948,12 +948,9 @@ func collatedType(c Column) string {
 // one pass.
 //
 // A column the file retypes is judged by what ALTER COLUMN TYPE leaves
-// behind. It sets the column's storage back to the new type's default, so a
-// live storage mode the file drops converges on its own, and a mode the
-// file declares would not hold. It keeps a compression method the new type
-// can use, so a live method the file drops has to be reset on the target
-// first; declaring it in the file is not a fix, since a type that cannot be
-// compressed takes no method.
+// behind. It sets the column's storage mode and compression method back to
+// the new type's defaults, so a live setting the file drops converges on its
+// own, and a setting the file declares would not hold.
 func columnStorageDifferences(table string, liveCols map[string]Column, desired []Column) []string {
 	var differences []string
 	for _, want := range desired {
@@ -964,13 +961,10 @@ func columnStorageDifferences(table string, liveCols map[string]Column, desired 
 		column := pgx.Identifier{have.Name}.Sanitize()
 		retyped := have.Type != want.Type
 		switch {
-		case have.Compression == want.Compression:
-		case retyped && want.Compression == "" && !want.Compressible:
-			// The new type cannot keep a compression method, so
-			// changing the type converges the column to the file.
-		case retyped && want.Compression == "" && want.Compressible:
-			differences = append(differences, fmt.Sprintf("column %q compression differs between live (%s) and desired (default), and changing its type keeps the method where the new type can use it; run ALTER TABLE %s ALTER COLUMN %s SET COMPRESSION DEFAULT on the target first",
-				have.Name, have.Compression, table, column))
+		case retyped && want.Compression != "":
+			differences = append(differences, fmt.Sprintf("column %q changes type, which sets its compression back to the default, so the desired COMPRESSION %s would not hold; run ALTER TABLE %s ALTER COLUMN %s TYPE %s, ALTER COLUMN %s SET COMPRESSION %s on the target first",
+				have.Name, want.Compression, table, column, collatedType(want), column, want.Compression))
+		case retyped, have.Compression == want.Compression:
 		default:
 			differences = append(differences, fmt.Sprintf("column %q compression differs between live (%s) and desired (%s); %s",
 				have.Name, describeSetting(have.Compression), describeSetting(want.Compression), keepClause("COMPRESSION", have.Compression)))
