@@ -99,6 +99,20 @@ func (s stoppedRun) standing() bool {
 	return s.found || s.unjudged != ""
 }
 
+// stoppedBlockingWrites reports whether the stopped run blocked the
+// table's writes: its row names neither a slot nor a publication, as a
+// quiesced run's never does, so its write fence stands.
+func (s stoppedRun) stoppedBlockingWrites() bool {
+	return s.found && s.cp.SlotName == "" && s.cp.PublicationName == ""
+}
+
+// stoppedLive reports whether the stopped run streamed the table's writes
+// through a replication slot: its row names both the slot and the
+// publication, as a live run's always does.
+func (s stoppedRun) stoppedLive() bool {
+	return s.found && s.cp.SlotName != "" && s.cp.PublicationName != ""
+}
+
 // isPermissionDenied reports whether err is the server refusing the read
 // for want of a privilege.
 func isPermissionDenied(err error) bool {
@@ -155,24 +169,47 @@ func refuseOverStoppedRun(ctx context.Context, pool *pgxpool.Pool, st statement.
 func copySwapRunStoppedVerdict(st statement.Statement, table string, s stoppedRun, restartable bool) verdict.Verdict {
 	v := refusedVerdict(st, copySwapRunStoppedRefusal(), stoppedRunDetail(table, s, restartable)+"; nothing was executed")
 	v.Table = table
+	v.WritesBlocked = s.stoppedBlockingWrites()
 	return v
 }
 
-// stoppedRunDetail names the stopped run on table and the way past it,
-// offering the restart only when restartable.
+// stoppedRunDetail names the stopped run on table and the ways past it,
+// offering the restart only when restartable, and the restart and the
+// discard only before the run's cutover, whose swap may have committed and
+// which neither undoes. A run that blocked the table's writes is finished
+// only by a run that blocks them too, so its statement is named with the
+// acknowledgement, and the detail says its fence stands. The detail is
+// written for the CLI operator and names CLI flags and commands, as
+// copySwapStoppedRemedy's does; a library host routes on the verdict's
+// cause, and its restart acknowledgement is CopySwapOptions.Restart with
+// CopySwapOptions.Enabled, its discard schemachange.Runner.Discard.
 func stoppedRunDetail(table string, s stoppedRun, restartable bool) string {
 	if s.unjudged != "" {
 		return fmt.Sprintf("a copy-and-swap run on %s left %s standing, and this pg-sprite cannot judge it: %s; "+
 			"finish or discard that run with a pg-sprite and a role that can read its checkpoint row, then run this statement",
 			table, s.leftover, s.unjudged)
 	}
+	finish := "run the stopped statement again"
+	if s.stoppedBlockingWrites() {
+		finish = fmt.Sprintf("run the stopped statement again with migrate --alter, --copy-and-swap, and --block-writes %s", table)
+	}
 	detail := fmt.Sprintf("a copy-and-swap run of %q on %s stopped in phase %s, and this statement is not the one it records; "+
-		"run the stopped statement again to finish it, then run this one",
-		s.cp.Statement, table, s.cp.Phase)
-	if restartable && s.cp.Phase != checkpoint.PhaseCutover {
-		detail += ", or, when this statement routes to copy-and-swap, start it over with the restart acknowledgement " +
-			"and the route opened (--restart SCHEMA.TABLE with --copy-and-swap; CopySwapOptions.Restart with Enabled), " +
-			"which discards the stopped run first"
+		"%s to finish it, then run this one",
+		s.cp.Statement, table, s.cp.Phase, finish)
+	pastSwap := s.cp.Phase == checkpoint.PhaseCutover
+	if restartable && !pastSwap {
+		detail += fmt.Sprintf(", or, when this statement routes to copy-and-swap, run it with --copy-and-swap --restart %s, "+
+			"which discards the stopped run first", table)
+	}
+	if !pastSwap {
+		detail += fmt.Sprintf(", or abandon the stopped run without running its change with pg-sprite discard %s, then run this one", table)
+	}
+	if s.stoppedBlockingWrites() {
+		fenced := "the source stays fenced"
+		if pastSwap {
+			fenced = "the source, or after a committed swap its retained copy, stays fenced"
+		}
+		detail += fmt.Sprintf("; until then %s and every write to it fails with SQLSTATE %s", fenced, schemachange.WriteFenceSQLState)
 	}
 	return detail
 }
@@ -289,7 +326,11 @@ func desiredRunStoppedDetail(lead, schema, table string, s stoppedRun) string {
 	if s.unjudged != "" {
 		return lead + ", but " + stoppedRunDetail(schema+"."+table, s, false) + "; nothing was executed"
 	}
+	flags := "migrate --alter and --copy-and-swap"
+	if s.stoppedBlockingWrites() {
+		flags = fmt.Sprintf("migrate --alter, --copy-and-swap, and --block-writes %s.%s", schema, table)
+	}
 	return fmt.Sprintf("%s, but a copy-and-swap run of %q on %s.%s stopped in phase %s; "+
-		"run that statement again with migrate --alter and --copy-and-swap to finish it; nothing was executed",
-		lead, s.cp.Statement, schema, table, s.cp.Phase)
+		"run that statement again with %s to finish it; nothing was executed",
+		lead, s.cp.Statement, schema, table, s.cp.Phase, flags)
 }

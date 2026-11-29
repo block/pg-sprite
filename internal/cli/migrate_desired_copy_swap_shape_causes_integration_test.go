@@ -134,8 +134,9 @@ func TestMigrateDesiredCopySwapShapeRefusalListsEveryCause(t *testing.T) {
 // A desired-state dry run reads a partitioned table's copy-and-swap
 // refusal at admission, as the run does, and its JSON result carries the
 // same causes: here FORCE ROW LEVEL SECURITY first, then the partitioned
-// parent, the trigger, and the publication. The dry run and the run report
-// the same result, causes included.
+// parent, the trigger, and the publication. The dry run opens the route with
+// --copy-and-swap as the run does, so the two report the same result,
+// causes included.
 func TestMigrateDesiredDryRunListsEveryCopySwapShapeCauseLikeTheRun(t *testing.T) {
 	url := testutil.StartPostgres(t)
 	pool, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: url})
@@ -160,7 +161,7 @@ func TestMigrateDesiredDryRunListsEveryCopySwapShapeCauseLikeTheRun(t *testing.T
  updated_at timestamptz
  ) PARTITION BY RANGE (id);`
 
-	dryWire, dryRun := runDesiredRefused(t, desiredCommand(t, url, schema, desired, "--dry-run"))
+	dryWire, dryRun := runDesiredRefused(t, desiredCommand(t, url, schema, desired, "--dry-run", "--copy-and-swap"))
 	_, applied := runDesiredRefused(t, desiredCommand(t, url, schema, desired, "--copy-and-swap", "--free-disk", "1TiB"))
 
 	assert.Equal(t, verdict.Cause(preflight.CopySwapCauseForceRLS), dryRun.Cause, "the primary cause is unchanged")

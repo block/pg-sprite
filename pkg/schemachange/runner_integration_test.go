@@ -2,6 +2,7 @@ package schemachange_test
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/jackc/pgx/v5"
@@ -238,6 +239,9 @@ func TestRunnerReplacesADoneRowWhenAsked(t *testing.T) {
 		_, err = f.run(t, "orders", `ALTER TABLE %s.orders DROP COLUMN sku`, schemachange.RunOptions{ReplaceDone: true})
 		require.Error(t, err)
 		assert.Equal(t, schemachange.CauseResumeTerminal, schemachange.RefusalCauseOf(err))
+		retained, ok := errors.AsType[*schemachange.RetainedSourceError](err)
+		require.True(t, ok, "the refusal names the retained source for a host to act on")
+		assert.Equal(t, schemachange.RetainedSourceError{Schema: f.schema, Table: old}, *retained)
 		assert.Equal(t, before, f.inspectRow(t, "orders"), "the refused run leaves the done row in place")
 		assert.True(t, f.relationExists(t, old), "the retained source still stands")
 		assert.True(t, f.hasColumn(t, "orders", "sku"), "nothing was built for the second statement")
