@@ -3,7 +3,6 @@ package cli
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -129,7 +128,7 @@ func TestDiffSQLForAMissingTableResolvesExtensionSchemas(t *testing.T) {
 // fingerprint alone and creates nothing. A schema that would bind citext to
 // an application's own domain instead of the extension's type is refused
 // before that, by the rule that an extension schema lends only an
-// extension's objects.
+// extension's objects, as a typed refusal that names the domain.
 func TestPinnedPlanRefusesOtherExtensionSchemas(t *testing.T) {
 	_, pool := extensionSchemaDatabase(t)
 	schema := testutil.NewSchema(t, pool)
@@ -163,10 +162,12 @@ func TestPinnedPlanRefusesOtherExtensionSchemas(t *testing.T) {
 
 	_, err = pool.Exec(t.Context(), fmt.Sprintf("CREATE DOMAIN %s.citext AS text", other))
 	require.NoError(t, err)
-	_, err = run(other)
-	refusal, ok := errors.AsType[*schemadiff.NonExtensionObjectError](err)
-	require.True(t, ok, "want a refusal, got %v", err)
-	assert.Equal(t, other, refusal.Schema)
+	res, err = run(other)
+	require.NoError(t, err)
+	assert.Equal(t, verdict.OutcomeRefused, res.Outcome)
+	assert.Equal(t, verdict.ReasonUnsupportedStatement, res.Reason)
+	assert.Equal(t, verdict.ClassByDesign, res.Class)
+	assert.Contains(t, res.Detail, fmt.Sprintf("%v: type citext in schema %s", schemadiff.ErrNonExtensionObject, other))
 	_, err = schemadiff.Introspect(t.Context(), pool, schema, "accounts")
 	require.ErrorIs(t, err, schemadiff.ErrTableNotFound, "a refused plan creates nothing")
 }
