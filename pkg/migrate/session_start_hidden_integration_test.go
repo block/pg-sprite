@@ -2,9 +2,11 @@ package migrate
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -51,6 +53,19 @@ func (f copySwapFixture) newSwitchableRole(t *testing.T, options string) string 
 	require.NoError(t, f.pool.QueryRow(t.Context(), "SELECT current_user").Scan(&adminRole))
 	f.exec(t, `GRANT `+pgx.Identifier{role}.Sanitize()+` TO `+pgx.Identifier{adminRole}.Sanitize())
 	return role
+}
+
+// grantReadAllStatsOrSkip grants role pg_read_all_stats, which only a
+// superuser or a role holding it with ADMIN OPTION may do. Containers and
+// the compose database connect as superuser; a fixture whose admin is not
+// one, such as Supabase's postgres role, is refused and skips the test.
+func grantReadAllStatsOrSkip(t *testing.T, pool *pgxpool.Pool, role string) {
+	t.Helper()
+	_, err := pool.Exec(t.Context(), "GRANT pg_read_all_stats TO "+pgx.Identifier{role}.Sanitize())
+	if pgErr, ok := errors.AsType[*pgconn.PgError](err); ok && pgErr.Code == sqlstateInsufficientPrivilege {
+		t.Skip("granting pg_read_all_stats needs a superuser or its admin option; the server refused")
+	}
+	require.NoError(t, err)
 }
 
 // giveOrdersTo makes role able to run the copy-and-swap of orders on its
@@ -157,7 +172,8 @@ func TestCopyAndSwapRefusesALockSessionThatCannotReadItsOwnStart(t *testing.T) {
 func TestCopyAndSwapRunsOverALockSessionSwitchedToARoleWithReadAllStats(t *testing.T) {
 	f := newCopySwapFixtureOwnStore(t)
 	f.createOrders(t)
-	role := f.newSwitchableRole(t, "IN ROLE pg_read_all_stats")
+	role := f.newSwitchableRole(t, "")
+	grantReadAllStatsOrSkip(t, f.pool, role)
 	f.giveOrdersTo(t, role)
 	st, err := statement.ParseOne(f.inSchema(`
 		ALTER TABLE {schema}.orders

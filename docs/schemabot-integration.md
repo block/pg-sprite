@@ -1356,7 +1356,11 @@ lock is taken on a session opened from `Options.Connection`, wired as for a part
 build ([above](#wiring-the-build-through-migraterun-and-migraterundesired)); the session is
 outside the pool, so a pool of one connection is enough, and it reads its own start from
 `pg_stat_activity`, so a connection that sets a role other than its login role needs that role
-to hold `pg_read_all_stats`, as a copy-and-swap run does. A host finishes the
+to hold `pg_read_all_stats`, as a copy-and-swap run does. Without it the door ends in a failed
+verdict coded `table-lock-unconfirmed`, with an error matching `dbconn.ErrSessionStartHidden`,
+nothing locked or executed. Its `detail` relays the error, which names the login role, the role
+it runs as and the backend PID, so a host that posts to a shared surface routes on `code` and
+shows its own line rather than relaying `detail`. A host finishes the
 stopped run by running its statement again, then runs the new one. Before the swap, a new
 statement that itself routes to copy-and-swap can start over instead under `--restart
 SCHEMA.TABLE`, which discards the stopped run; a statement that routes anywhere else cannot
