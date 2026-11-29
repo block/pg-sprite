@@ -637,6 +637,23 @@ func TestCopySwapRunVerdict(t *testing.T) {
 		v, _ := copySwapRunVerdict(st, holdSlot, schemachange.ErrCutoverRolledBack)
 		assert.Equal(t, string(executor.CodeExecutionFailed), v.Code)
 	})
+
+	t.Run("a cutover that spent its lock attempts on a reader records how many it made", func(t *testing.T) {
+		holder := &executor.LingeringHolderError{PID: 4123, Table: "billing.orders", Watched: time.Second}
+		exhausted := &schemachange.LockRetriesExhaustedError{Schema: "billing", Table: "orders", Attempts: 2, Last: holder}
+		v, err := copySwapRunVerdict(st, holdFence, fmt.Errorf("run billing.orders: %w: %w", schemachange.ErrCutoverRolledBack, exhausted))
+		require.Error(t, err)
+		assert.Equal(t, string(executor.CodeBudgetLockExceeded), v.Code)
+		assert.Equal(t, 2, v.Attempts, "the two attempts the run's budget allowed, not the default five")
+	})
+
+	t.Run("a live run a reader outlasted before its cutover made no attempt", func(t *testing.T) {
+		holder := &executor.LingeringHolderError{PID: 4123, Table: "billing.orders", Watched: 20 * time.Second}
+		v, err := copySwapRunVerdict(st, holdSlot, fmt.Errorf("run billing.orders: cutover of billing.orders: %w", holder))
+		require.Error(t, err)
+		assert.Equal(t, string(executor.CodeBudgetLockExceeded), v.Code)
+		assert.Zero(t, v.Attempts, "the wait ended the run before any swap attempt requested the lock")
+	})
 }
 
 // The Runner returns its Result together with an error in exactly one

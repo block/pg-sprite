@@ -612,8 +612,11 @@ type Verdict struct {
 	// be assumed to resume here until the catalog is inspected.
 	FailedStepSQL string `json:"failed_step_sql,omitempty"`
 	// Attempts is how many bounded attempts ran before a lock-budget
-	// refusal, so automation can tell an exhausted bounded retry from a
-	// single cancelled attempt; zero for every other verdict.
+	// refusal, or before a copy-and-swap run stopped because its cutover
+	// spent every lock attempt, so automation can tell an exhausted bounded
+	// retry from a single cancelled attempt; zero for every other verdict,
+	// including a live copy-and-swap run that a reader or writer outlasted
+	// before it made any cutover attempt.
 	Attempts int `json:"attempts,omitempty"`
 	// Statement is the submitted SQL.
 	Statement string `json:"statement"`

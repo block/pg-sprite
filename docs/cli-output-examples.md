@@ -541,7 +541,10 @@ requesting the lock and nothing was swapped. The verdict's `lock_holder` names
 that session for a machine: `pid` is its backend, `held_ns` how long the wait
 saw it holding, and `state`, `application_name`, `transaction_age_ns`, and
 `query_age_ns` come from `pg_stat_activity` (absent when the connected role
-cannot see the session; the query text is never carried). End or wait out
+cannot see the session; the query text is never carried), and `attempts` is
+how many cutover attempts ran, `--cutover-attempts` (five by default). A live
+run that the transaction outlasts in its wait before the cutover makes no
+attempt, so its verdict carries no `attempts`. End or wait out
 that transaction, then run the same statement again; it resumes from the
 checkpoint row. A step that is not a copy-and-swap names its holder the same
 way, on its `budget-lock-exceeded` failure or its `not-native-safe-budget-exceeded`
@@ -552,6 +555,7 @@ $ pg-sprite migrate --alter 'ALTER TABLE orders ALTER COLUMN qty TYPE bigint' --
 {
   "outcome": "failed",
   "code": "budget-lock-exceeded",
+  "attempts": 5,
   "statement": "ALTER TABLE public.orders ALTER COLUMN qty TYPE bigint",
   "table": "public.orders",
   "detail": "the copy-and-swap run stopped: run public.orders: cutover rolled back: cutover lock retries exhausted after 5 attempts on public.orders: backend 4123 (idle in transaction, transaction open for 1m2s, application \"reporting\", query started 1m1s ago) held a lock on public.orders for the whole 3s the step waited, so the step did not request its lock and no reader or writer queued behind it; any checkpoint row it saved remains and the source stays fenced against writes until the same statement is run again, which resumes from the row",
