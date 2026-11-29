@@ -806,6 +806,11 @@ type Verdict struct {
 	// refusal of an accepted DROP INDEX would have dropped; nil for every
 	// other verdict.
 	IndexUsage *IndexUsage `json:"index_usage,omitempty"`
+	// LockHolder is the session that held the table through a step's or a
+	// copy-and-swap cutover's whole wait outside the lock queue, so the
+	// lock was never requested; nil for every verdict that did not end on
+	// such a holder.
+	LockHolder *LockHolder `json:"lock_holder,omitempty"`
 }
 
 // RefusalCause is one of several causes behind a refusal: its typed cause,

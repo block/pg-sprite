@@ -79,7 +79,11 @@ autocommit-each-step has two shapes in the executor:
   its lock, with an `executor.LingeringHolderError` naming the holder's
   backend and table, plus its state (such as `idle in transaction`) and
   transaction age when the role can see that session. No reader or writer
-  queues behind it. The step
+  queues behind it. The verdict names the same session for a machine in
+  `lock_holder` (`pid`, `table`, `held_ns`, and `state`,
+  `application_name`, `transaction_age_ns`, `query_age_ns` when the role can
+  see it), on a step run as written, a safer sequence's step, and a
+  copy-and-swap cutover alike; no other verdict carries it. The step
   runs again unchanged once that transaction ends. It never ends another
   session. A step that
   takes only `SHARE UPDATE EXCLUSIVE` conflicts with no reader or writer,
@@ -377,7 +381,7 @@ concurrently is.
 
 | Code | Permanent | Meaning |
 | --- | --- | --- |
-| `budget-lock-exceeded` | no | The lock was not granted within `lock_timeout`, or a transaction held the table for the whole wait outside the lock queue, so the lock was never requested; nothing executed. A copy-and-swap run whose cutover a reader or writer outlasted stops with it too, its checkpoint row and slot or fence kept for a resume |
+| `budget-lock-exceeded` | no | The lock was not granted within `lock_timeout`, or a transaction held the table for the whole wait outside the lock queue, so the lock was never requested; nothing executed. A copy-and-swap run whose cutover a reader or writer outlasted stops with it too, its checkpoint row and slot or fence kept for a resume. When a transaction held the table, the verdict's `lock_holder` names it |
 | `budget-statement-exceeded` | no | The statement ran past `statement_timeout` and was cancelled |
 | `slot-lag-exceeded` | no | A live copy-and-swap run stopped because its replication slot crossed the slot lag ceiling; the checkpoint row and the slot stay. The failed verdict's `cause` names the measure that crossed: `stream-behind`, `wal-retained`, or `wal-retained-hard-limit` ([replication-slots.md](replication-slots.md#the-slot-lag-ceiling)). Not permanent, but the retry depends on the cause; see below the table |
 | `row-security-plan-changed` | yes | Preview again and review the new ordered SQL before retrying; no target RLS statements ran |
