@@ -313,8 +313,13 @@ func copyAndSwap(ctx context.Context, pool *pgxpool.Pool, st statement.Statement
 	}
 	result, err := runner.Run(ctx, pool, target, st)
 	logShadowStatistics(logger, st, result)
-	if hold == holdFence && err != nil && result.Checkpoint.Phase != checkpoint.PhaseDone {
-		hold, err = fenceAfterStop(ctx, store, st, err)
+	switch {
+	case hold == holdFence && refusedAtHeldLock(err):
+		// The run stopped at the table lock, before it touched the table:
+		// any row or fence there belongs to the session holding the lock.
+		hold = holdNone
+	case hold == holdFence && err != nil && result.Checkpoint.Phase != checkpoint.PhaseDone:
+		hold, err = fenceAfterStop(ctx, pool, store, st, err)
 	}
 	return copySwapOutcome(st, hold, result, err)
 }
@@ -555,7 +560,9 @@ func classifyCopySwapPreflight(err error) (verdict.Refusal, string, error) {
 // A shadow refusal is a refused verdict carrying the shadow's own cause: the
 // run never started, or stopped at a fact about the table or its catalog
 // that the cause names and a plain retry does not change; when a
-// blocked-writes run's fence still stands, the verdict says so. Every other
+// blocked-writes run's fence still stands, the verdict says so, and when
+// its row remains with no fence on the table, it says the table takes
+// writes. Every other
 // error is a failure with the error alongside,
 // and the detail says what a rerun does: for a run the Runner abandoned on
 // a data fault, nothing remains and the rerun starts from the beginning,
@@ -574,8 +581,10 @@ func copySwapRunVerdict(st statement.Statement, hold sourceHold, err error) (ver
 			// Run forecasts this refusal from the row before the route's
 			// preflight; the Runner meets it here only when the row
 			// changed between that reading and its own, so its phase is
-			// not known.
-			return modeMismatchVerdict(st, r, hold, 0), nil
+			// not known, and a live run reads no fence after it stops,
+			// so a stopped blocked-writes run's fence is claimed, the
+			// claim that sends the operator to look.
+			return modeMismatchVerdict(st, r, hold, true, 0), nil
 		}
 		v := refusedVerdict(st, r, err.Error())
 		switch cause {
@@ -606,12 +615,18 @@ func copySwapRunVerdict(st statement.Statement, hold sourceHold, err error) (ver
 				v.Detail = retainedSourceRefusalDetail(retained)
 			}
 		}
-		if hold == holdFence {
+		switch hold {
+		case holdFence:
 			// A refusal raised after the row was saved leaves the run's
-			// fence standing (fenceAfterStop read the row), so the table
-			// still refuses writes until the cause is acted on.
+			// fence standing (fenceAfterStop read it in the catalog), so
+			// the table still refuses writes until the cause is acted on.
 			v.WritesBlocked = true
-			v.Detail += fenceStandsNote(cause)
+			v.Detail += holdNote(cause, true)
+		case holdRowOnly:
+			// The row remains, but the catalog shows no fence on the
+			// table: it was dropped and created again, or the fence was
+			// dropped or disabled by hand.
+			v.Detail += holdNote(cause, false)
 		}
 		return v, nil
 	}
@@ -623,7 +638,7 @@ func copySwapRunVerdict(st statement.Statement, hold sourceHold, err error) (ver
 		Statement:     st.SQL(),
 		Table:         qualified(st),
 		Detail:        "the copy-and-swap run stopped: " + err.Error() + "; " + copySwapStoppedRemedy(hold, err),
-		WritesBlocked: hold == holdFence,
+		WritesBlocked: hold == holdFence && !refusedAtHeldLock(err),
 		Abandoned:     runAbandoned(err),
 	}
 	if lag := slotLagStop(err); code == executor.CodeSlotLagExceeded && lag != nil {
@@ -644,6 +659,14 @@ func copySwapRunVerdict(st statement.Statement, hold sourceHold, err error) (ver
 func runAbandoned(err error) bool {
 	var abandoned *schemachange.AbandonedError
 	return errors.As(err, &abandoned)
+}
+
+// refusedAtHeldLock reports whether the run stopped at the table lock
+// another session holds (*dbconn.TableLockHeldError), before it built,
+// fenced, or saved anything.
+func refusedAtHeldLock(err error) bool {
+	_, held := errors.AsType[*dbconn.TableLockHeldError](err)
+	return held
 }
 
 // isDivergence reports whether the run stopped because the shadow did not
@@ -700,10 +723,16 @@ func stoppedBeforeTableLock(err error) bool {
 // blocked writes, or the replication slot of a live run, which pins WAL on
 // the server until it is dropped. A blocked-writes run that stopped before
 // its fence went on left neither, and saved no row to resume from, so the
-// detail says the table kept taking writes. The detail is written for the
+// detail says the table kept taking writes; one whose row remains but
+// whose fence the catalog does not show on the source says the table
+// takes writes until the run is resumed. The detail is written for the
 // CLI operator and names CLI flags; a host routes on the returned error
 // instead.
 func copySwapStoppedRemedy(hold sourceHold, err error) string {
+	if refusedAtHeldLock(err) {
+		return "another session holds the table's lock, so this run created nothing, placed no write fence, and saved no checkpoint row; " +
+			"whatever stands on the table is that session's, and running the same statement again once it has ended starts from the beginning"
+	}
 	if stoppedBeforeTableLock(err) {
 		return "the table lock was never taken, so nothing was created or changed; running the same statement again stops here again " +
 			"until the connection logs in as the role it runs as, or that role is granted pg_read_all_stats, " +
@@ -715,10 +744,15 @@ func copySwapStoppedRemedy(hold sourceHold, err error) string {
 	kept := "its replication slot stays and pins WAL on the server"
 	release := "drops the replication slot"
 	released := "its replication slot is dropped"
-	if hold == holdFence {
+	switch hold {
+	case holdFence:
 		kept = "the source stays fenced against writes"
 		release = "takes the write fence off the source"
 		released = "the write fence is off the source"
+	case holdRowOnly:
+		kept = "the source takes writes, since no write fence stands on it,"
+		release = "takes off any write fence the source carries"
+		released = "no write fence stands on the source"
 	}
 	if runAbandoned(err) {
 		return "the server rejected the rows as the statement would shape them, so the run was abandoned: the shadow is dropped, " + released + ", and the checkpoint row is deleted; correct the data or the statement, then run it again, which starts from the beginning"

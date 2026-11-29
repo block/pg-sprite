@@ -506,7 +506,9 @@ the retype was killed mid-copy, and the same statement is run again without
 `--block-writes`. A live run cannot continue it, because the fenced run captured
 no writes for a stream to replay, so it is refused with cause
 `resume-mode-mismatch`, class `environmental`, before anything changes. The
-stopped run's fence still stands, so `writes_blocked` is `true`, and the detail
+stopped run's fence still stands, so `writes_blocked` is `true` (it is read from
+the catalog: a fence dropped or disabled by hand reports `false`, and the detail
+then says the table takes writes), and the detail
 names the flag to add and the command that abandons the run instead. The
 reverse, a stopped live run met by a `--block-writes` run, is refused the same
 way, with the detail telling you to run without `--block-writes` and no
@@ -521,7 +523,7 @@ $ pg-sprite migrate --alter 'ALTER TABLE public.orders ALTER COLUMN qty TYPE big
   "cause": "resume-mode-mismatch",
   "statement": "ALTER TABLE public.orders ALTER COLUMN qty TYPE bigint",
   "table": "public.orders",
-  "detail": "a copy-and-swap run of this statement on public.orders stopped with the table's writes blocked, and this run would stream writes through a replication slot instead, so it cannot continue that run; finish the stopped run by running this statement with migrate --alter, --copy-and-swap, and --block-writes public.orders (migrate.Run with CopySwapOptions.BlockWrites; desired-state execution takes no block-writes acknowledgement), or abandon it with pg-sprite discard public.orders (schemachange.Runner.Discard); until then the source stays fenced and every write to it fails with SQLSTATE 55006; nothing was executed",
+  "detail": "a copy-and-swap run of this statement on public.orders stopped with the table's writes blocked, and this run would stream writes through a replication slot instead, so it cannot continue that run; finish the stopped run by running this statement with migrate --alter, --copy-and-swap, and --block-writes public.orders (migrate.Run with CopySwapOptions.BlockWrites; desired-state execution takes no block-writes acknowledgement), or abandon it with pg-sprite discard public.orders (schemachange.Runner.Discard); until then the source stays fenced and every application write to it fails with SQLSTATE 55006; nothing was executed",
   "writes_blocked": true
 }
 ```

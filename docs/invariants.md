@@ -568,7 +568,10 @@ operator, the `pg_total_relation_size(oid)` call included — a planted
 `<schema>, pg_catalog` path do not change the size it reads,
 `TestMeasureResumeHeldReadsTheRealShadowSizeUnderAPlantedSizeFunction` and
 `TestMeasureResumeHeldSizesTheShadowAloneUnderALookalikeNameEquals`, and every name in the
-query is checked qualified by `TestShadowBytesSQLQualifiesEveryName`), `pkg/migrate`
+query is checked qualified by `TestShadowBytesSQLQualifiesEveryName`; `WriteFenceStands`,
+which a stopped run's verdict and a status reader call on the caller's pool, reads the fence by
+name through `pg_catalog.to_regclass` and qualifies every name, as does the swap's by-OID read
+of the same trigger, both checked by `TestWriteFenceStateReadsQualifyEveryName`), `pkg/migrate`
 (`resolveTarget`, the unqualified-target resolve, and `lockedTable`, the accept-blocking
 acknowledgement's locked-table lookup, qualify every function, relation, type, and operator;
 `to_regclass` still resolves the bare name on the session's path, which is the caller's intent;
