@@ -24,13 +24,11 @@ type CopySwapEnvironmentAdvisory struct {
 	// Detail is the measurement behind the cause, worded as the
 	// environment refusal words it.
 	Detail string
-	// NextStep is what the operator does about it, ending with the note
-	// that this is a preview.
+	// NextStep is what the operator does about it. It does not say why
+	// the full environment check has not run; the caller that knows the
+	// shape was refused adds that.
 	NextStep string
 }
-
-// copySwapPreviewNote ends every advisory's next step.
-const copySwapPreviewNote = "this is a preview: the full environment check runs once the table's shape passes"
 
 // PreviewCopySwapEnvironment reads, without the shape proof, the cluster
 // facts a copy-and-swap run of schema.table needs when it decodes WAL, and
@@ -98,7 +96,7 @@ func previewCopySwapDecoding(f copySwapDecodingFacts) ([]CopySwapEnvironmentAdvi
 			Cause:    refusal.Cause,
 			Setting:  refusal.Setting,
 			Detail:   refusal.Detail,
-			NextStep: step + ", or run the change with the table's writes blocked, which decodes no WAL; " + copySwapPreviewNote,
+			NextStep: step + ", or run the change with the table's writes blocked, which decodes no WAL",
 		})
 	}
 	return advisories, nil
