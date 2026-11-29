@@ -1177,6 +1177,48 @@ func TestClassifySetNotNullSequenceResumesAtALiveHelper(t *testing.T) {
 	assert.Len(t, other.Decisions[0].SaferSQL, 4, "another column's helper is added as usual")
 }
 
+// A column already NOT NULL on every table of the tree leaves SET NOT NULL
+// nothing to prove: PostgreSQL treats the statement as a no-op on the
+// catalog, so the decision builds no sequence whose VALIDATE would read
+// every row for nothing.
+func TestClassifySetNotNullOnAColumnAlreadyNotNullBuildsNoSequence(t *testing.T) {
+	held := facts
+	held.NotNullColumns = map[string]bool{"age": true}
+	plan, err := planner.Classify("ALTER TABLE s.t ALTER COLUMN age SET NOT NULL", held)
+	require.NoError(t, err)
+	require.Len(t, plan.Decisions, 1)
+	d := plan.Decisions[0]
+	assert.Equal(t, planner.RouteNative, d.Route)
+	assert.Equal(t, planner.ReasonMetadataOnly, d.Reason)
+	assert.True(t, d.ProvenCatalogOnly)
+	assert.Empty(t, d.SaferSQL)
+	assert.Empty(t, d.CatalogOnlySteps)
+
+	other, err := planner.Classify("ALTER TABLE s.t ALTER COLUMN name SET NOT NULL", held)
+	require.NoError(t, err)
+	assert.Len(t, other.Decisions[0].SaferSQL, 4, "a column that allows NULL still takes the sequence")
+}
+
+// A run that stopped after its SET NOT NULL and before dropping its helper
+// leaves the column NOT NULL and the helper on the table, rejecting writes.
+// The column is not done until the helper is gone, so the sequence resumes
+// at the helper and its last step drops it.
+func TestClassifySetNotNullOnAColumnAlreadyNotNullStillDropsALiveHelper(t *testing.T) {
+	stopped := facts
+	stopped.NotNullColumns = map[string]bool{"age": true}
+	stopped.NotNullHelpers = map[string]bool{"age": true}
+	plan, err := planner.Classify("ALTER TABLE s.t ALTER COLUMN age SET NOT NULL", stopped)
+	require.NoError(t, err)
+	require.Len(t, plan.Decisions, 1)
+	d := plan.Decisions[0]
+	assert.Equal(t, planner.ReasonSaferIdiom, d.Reason)
+	assert.Equal(t, []string{
+		`ALTER TABLE "s"."t" VALIDATE CONSTRAINT "t_age_not_null_check"`,
+		`ALTER TABLE "s"."t" ALTER COLUMN "age" SET NOT NULL`,
+		`ALTER TABLE "s"."t" DROP CONSTRAINT "t_age_not_null_check"`,
+	}, d.SaferSQL)
+}
+
 func TestClassifyAddPrimaryKeySequence(t *testing.T) {
 	d := classifyOne(t, "ALTER TABLE s.t ADD CONSTRAINT t_pkey PRIMARY KEY (id)")
 	assert.Equal(t, []string{

@@ -353,7 +353,8 @@ type Decision struct {
 	//     expression the server proved refers to nothing a user defined
 	//     (Facts.DefaultsRunNoUserCode, Facts.ChecksRunNoUserCode);
 	//   - a SET NOT NULL a validated CHECK (column IS NOT NULL) already
-	//     proves (Facts.ValidatedNotNull);
+	//     proves (Facts.ValidatedNotNull), or on a column already NOT NULL
+	//     (NotNullAlreadyHeld);
 	//   - a binary-coercible type change on a column no index, foreign key,
 	//     CHECK, or generated column reads, all of which PostgreSQL would
 	//     rebuild or check again.
@@ -1060,6 +1061,12 @@ type Facts struct {
 	// (preflight.ValidatedNotNullColumns), so SET NOT NULL reads no row.
 	// A column absent from the map is unproven.
 	ValidatedNotNull map[string]bool
+	// NotNullColumns names the columns already NOT NULL, by a valid NOT
+	// NULL, on the table and every table below it
+	// (preflight.NotNullColumns), so SET NOT NULL changes nothing. A
+	// column absent from the map allows NULL somewhere in the tree, or the
+	// fact was not read, as in an offline lint.
+	NotNullColumns map[string]bool
 	// Publishing names the publications that send the table's changes,
 	// or a new table's, and the pgoutput slots that may read them
 	// (preflight.ReadTablePublishing, preflight.ReadNewTablePublishing).
@@ -1859,9 +1866,17 @@ func classifyOp(op statement.Op, st statement.Statement, facts Facts, sql string
 		// before the statement runs, and another operation in it can drop
 		// that check: PostgreSQL runs a DROP CONSTRAINT before SET NOT NULL,
 		// which then scans every row.
+		//
+		// A column already NOT NULL on every table of the tree makes the
+		// statement a no-op PostgreSQL runs on the catalog alone, so there
+		// is nothing for the sequence to prove (NotNullAlreadyHeld).
 		d.Route, d.Reason = RouteNative, ReasonSaferIdiom
 		d.ProvenCatalogOnly = single && facts.ValidatedNotNull[op.Column]
-		if single {
+		switch {
+		case single && NotNullAlreadyHeld(op.Column, facts):
+			d.Reason = ReasonMetadataOnly
+			d.ProvenCatalogOnly = true
+		case single:
 			d.SaferSQL, d.CatalogOnlySteps = setNotNullSequence(st, op.Column, facts.NotNullHelpers[op.Column])
 		}
 
@@ -2434,6 +2449,20 @@ func setNotNullSequence(st statement.Statement, column string, helperLive bool) 
 		return []string{validate, setNotNull, dropHelper}, []string{setNotNull, dropHelper}
 	}
 	return []string{addHelper, validate, setNotNull, dropHelper}, []string{addHelper, setNotNull, dropHelper}
+}
+
+// NotNullAlreadyHeld reports whether a SET NOT NULL on column, as its
+// statement's only operation, has nothing left to do: the column is already
+// NOT NULL on the table and every table below it (Facts.NotNullColumns), and
+// no helper of an earlier run is on the table (Facts.NotNullHelpers). A run
+// that stopped after its SET NOT NULL and before dropping its helper leaves
+// the column NOT NULL and the helper rejecting writes, so that column still
+// takes the sequence, which drops the helper.
+func NotNullAlreadyHeld(column string, facts Facts) bool {
+	if facts.NotNullHelpers[column] {
+		return false
+	}
+	return facts.NotNullColumns[column]
 }
 
 // NotNullHelperName is the name of the helper CHECK the online SET NOT NULL

@@ -9,6 +9,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/block/pg-sprite/pkg/diffplan"
 	"github.com/block/pg-sprite/pkg/planner"
 	"github.com/block/pg-sprite/pkg/preflight"
 	"github.com/block/pg-sprite/pkg/schemadiff"
@@ -70,7 +71,9 @@ type Facts struct {
 // it has the server prove whether each default it sets and each CHECK it
 // adds refers to anything a user defined (preflight.ProveExpressions), and
 // for one that sets NOT NULL it reads which columns a validated CHECK
-// (column IS NOT NULL) already covers (preflight.ValidatedNotNullColumns).
+// (column IS NOT NULL) already covers (preflight.ValidatedNotNullColumns),
+// which are already NOT NULL (preflight.NotNullColumns), and which carry the
+// helper CHECK an earlier run of the online sequence left (notNullHelpers).
 func LiveFacts(ctx context.Context, pool *pgxpool.Pool,
 	st statement.Statement) (Facts, error) {
 	if st.Kind() == statement.KindRenameIndex {
@@ -149,6 +152,12 @@ func LiveFacts(ctx context.Context, pool *pgxpool.Pool,
 	}
 	if setsNotNull {
 		if classifier.ValidatedNotNull, err = preflight.ValidatedNotNullColumns(ctx, pool, schema, st.Table()); err != nil {
+			return Facts{}, err
+		}
+		if classifier.NotNullColumns, err = preflight.NotNullColumns(ctx, pool, schema, st.Table()); err != nil {
+			return Facts{}, err
+		}
+		if classifier.NotNullHelpers, err = notNullHelpers(ctx, pool, schema, st); err != nil {
 			return Facts{}, err
 		}
 	}
@@ -263,6 +272,35 @@ func hasOp(st statement.Statement, kind statement.OpKind) (bool, error) {
 		return false, fmt.Errorf("read the operations of %q: %w", st.SQL(), err)
 	}
 	return slices.ContainsFunc(ops, func(op statement.Op) bool { return op.Kind == kind }), nil
+}
+
+// notNullHelpers names the columns st sets NOT NULL whose helper CHECK an
+// earlier run of the online sequence left on schema.st's table
+// (diffplan.LeftoverNotNullHelpers), so the planner resumes that sequence at
+// the helper instead of adding it again or calling the column done.
+func notNullHelpers(ctx context.Context, pool *pgxpool.Pool, schema string, st statement.Statement) (map[string]bool, error) {
+	left, err := diffplan.LeftoverNotNullHelpers(ctx, pool, schema, st.Table())
+	if err != nil {
+		return nil, err
+	}
+	if len(left) == 0 {
+		return nil, nil
+	}
+	ops, err := statement.ParseOps(st.SQL())
+	if err != nil {
+		return nil, fmt.Errorf("read the operations of %q: %w", st.SQL(), err)
+	}
+	helpers := make(map[string]bool)
+	for _, op := range ops {
+		if op.Kind != statement.OpSetNotNull {
+			continue
+		}
+		name := planner.NotNullHelperName(st.Table(), op.Column)
+		if slices.ContainsFunc(left, func(h schemadiff.DroppedObject) bool { return h.Name == name }) {
+			helpers[op.Column] = true
+		}
+	}
+	return helpers, nil
 }
 
 // nullFillCandidates names the columns an ALTER TABLE st adds with no

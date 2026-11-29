@@ -798,7 +798,8 @@ type Verdict struct {
 	ColumnLimit *preflight.ColumnNumbers `json:"column_limit,omitempty"`
 	// ExecutedSQL is the ordered SQL the engine actually ran and committed.
 	// On an executed verdict it is the substituted safer native sequence
-	// (empty when the submitted form ran as-is — a non-empty value is what
+	// (empty when the submitted form ran as-is, or when the live table
+	// already held the change and nothing ran — a non-empty value is what
 	// tells automation a substitution happened). On a failed verdict it is
 	// the committed prefix that remains: empty means nothing is known to
 	// have committed — and nothing at all did, unless Code is an

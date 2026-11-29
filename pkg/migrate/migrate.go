@@ -432,8 +432,17 @@ func runStatement(ctx context.Context, pool *pgxpool.Pool, st statement.Statemen
 		auditRestart(opts.audit(), st)
 	}
 
+	// A lone SET NOT NULL on a column the live table already holds NOT NULL
+	// has nothing to run: the safer sequence would only scan the table to
+	// prove what the catalog already says.
+	heldColumn, held, err := notNullAlreadyHeld(st, facts.Classifier)
+	if err != nil {
+		return verdict.Verdict{}, err
+	}
+
 	var v verdict.Verdict
-	if resumes {
+	switch {
+	case resumes:
 		// The stopped run's statement goes back to the route that started
 		// it, Options.Force included: the override chooses a native attempt
 		// over a shadow table, and this change already has one. The resume
@@ -446,7 +455,9 @@ func runStatement(ctx context.Context, pool *pgxpool.Pool, st statement.Statemen
 			"schema", st.Schema(), "table", st.Table(), "phase", stopped.cp.Phase.String(),
 			"last_saved", stopped.cp.UpdatedAt, "route", string(classified.Route))
 		v, err = copyAndSwap(ctx, pool, st, opts, step, logger)
-	} else {
+	case held:
+		v = notNullAlreadyHeldVerdict(st, heldColumn)
+	default:
 		v, err = dispatch(ctx, pool, st, canonical, rs, opts, step, adopts, validates, dropped, logger)
 	}
 	if allowedDestructive && v.Outcome != "" {
