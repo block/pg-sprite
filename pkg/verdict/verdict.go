@@ -632,11 +632,17 @@ type Verdict struct {
 	// WritesBlocked is true on an executed, failed, or refused copy-and-swap
 	// verdict whose run blocked the table's writes (offline mode,
 	// --block-writes): the write fence went on, and every write that reached
-	// it was refused with SQLSTATE 55006. On a failed verdict it is set only
-	// when the fence went on, and Detail says whether it still stands; on a
-	// refused verdict it is set only when the stopped run's fence still
-	// stands. A blocked-writes run that stopped before its fence went on
-	// reports false, since the table kept taking writes. False for every
+	// it was refused with SQLSTATE 55006. On a failed verdict it is set when
+	// the stopped run's fence still stands, read from the catalog after the
+	// stop, or when the run was abandoned after its fence went on, which
+	// Detail says took it off again; on a refused verdict it is set only
+	// when the catalog shows the stopped run's fence still standing. A
+	// blocked-writes run that stopped before its fence went on reports
+	// false, since the table kept taking writes, and so does one whose
+	// checkpoint row remains with no fence standing — the table dropped and
+	// created again, or the fence dropped or disabled by hand — since the
+	// table takes writes. A catalog read that fails after the stop reports
+	// the fence, and its error rides with the verdict. False for every
 	// other verdict, including a live run's.
 	WritesBlocked bool `json:"writes_blocked,omitempty"`
 	// SwapLSN is set on an executed-via-copy-and-swap verdict whose run

@@ -28,6 +28,11 @@ import (
 type stoppedRun struct {
 	cp    checkpoint.Checkpoint
 	found bool
+	// fenced, for a run that blocked writes, says that the catalog shows
+	// its write fence standing (stoppedFenceStands); a row whose table was
+	// dropped and created again, or whose fence was dropped or disabled by
+	// hand, has none, and the table takes writes.
+	fenced bool
 	// unjudged, when set, says why the table has a run this engine cannot
 	// judge: its row cannot be read or is not one this engine understands,
 	// and the run's shadow or retained source stands in the catalog. Such
@@ -42,7 +47,9 @@ type stoppedRun struct {
 // hold the table's lock, it is a forecast, which a Runner judges again
 // under the lock; [RunRowSecurity] reads it while it holds the lock. No
 // table (a statement that names none), no row, no
-// checkpoint store, and a terminal row are no stopped run. A row the read
+// checkpoint store, and a terminal row are no stopped run. For a run that
+// blocked writes it reads, from the catalog, whether its fence stands. A
+// row the read
 // cannot judge — the store refuses this role (42501), the store was shaped
 // by an older engine, or the row is in another format or a phase this
 // engine does not know — is a stopped run exactly when the catalog, which
@@ -61,7 +68,7 @@ func findStoppedRun(ctx context.Context, pool *pgxpool.Pool, schema, table strin
 	cp, err := store.Inspect(ctx, schema, table)
 	switch {
 	case err == nil:
-		return stoppedRun{cp: cp, found: !cp.Phase.Terminal()}, nil
+		return judgedRun(ctx, pool, schema, table, cp)
 	case errors.Is(err, checkpoint.ErrNotFound), errors.Is(err, checkpoint.ErrTableMissing):
 		return stoppedRun{}, nil
 	case errors.Is(err, checkpoint.ErrTableBehind):
@@ -73,6 +80,21 @@ func findStoppedRun(ctx context.Context, pool *pgxpool.Pool, schema, table strin
 		return unjudgedRun(ctx, pool, schema, table, "its checkpoint row is in a format or phase this pg-sprite does not know")
 	}
 	return stoppedRun{}, fmt.Errorf("look for a stopped copy-and-swap run on %s.%s: %w", schema, table, err)
+}
+
+// judgedRun is the stopped run a readable row cp of schema.table records,
+// with whether the fence of a run that blocked writes stands.
+func judgedRun(ctx context.Context, pool *pgxpool.Pool, schema, table string, cp checkpoint.Checkpoint) (stoppedRun, error) {
+	s := stoppedRun{cp: cp, found: !cp.Phase.Terminal()}
+	if !s.stoppedBlockingWrites() {
+		return s, nil
+	}
+	fenced, err := stoppedFenceStands(ctx, pool, schema, table, cp.Phase)
+	if err != nil {
+		return stoppedRun{}, err
+	}
+	s.fenced = fenced
+	return s, nil
 }
 
 // unjudgedRun looks in the catalog for the relations a copy-and-swap run
@@ -101,7 +123,8 @@ func (s stoppedRun) standing() bool {
 
 // stoppedBlockingWrites reports whether the stopped run blocked the
 // table's writes: its row names neither a slot nor a publication, as a
-// quiesced run's never does, so its write fence stands.
+// quiesced run's never does. Whether its write fence still stands is
+// fenced.
 func (s stoppedRun) stoppedBlockingWrites() bool {
 	return s.found && s.cp.SlotName == "" && s.cp.PublicationName == ""
 }
@@ -169,15 +192,15 @@ func refuseOverStoppedRun(ctx context.Context, pool *pgxpool.Pool, st statement.
 func copySwapRunStoppedVerdict(st statement.Statement, table string, s stoppedRun, restartable bool) verdict.Verdict {
 	v := refusedVerdict(st, copySwapRunStoppedRefusal(), stoppedRunDetail(table, s, restartable)+"; nothing was executed")
 	v.Table = table
-	v.WritesBlocked = s.stoppedBlockingWrites()
+	v.WritesBlocked = s.fenced
 	return v
 }
 
 // stoppedRunDetail names the stopped run on table and the way past it,
 // offering the restart only when restartable. A run that blocked the
 // table's writes is finished only by a run that blocks them too, so its
-// statement is named with the acknowledgement, and the detail says its
-// fence stands. A row before its cutover can also be abandoned with
+// statement is named with the acknowledgement, and the detail says
+// whether its fence stands. A row before its cutover can also be abandoned with
 // discard; one in cutover may record a swap that committed, which neither
 // a discard nor a restart undoes.
 func stoppedRunDetail(table string, s stoppedRun, restartable bool) string {
@@ -203,11 +226,7 @@ func stoppedRunDetail(table string, s stoppedRun, restartable bool) string {
 			"which discards the stopped run first"
 	}
 	if s.stoppedBlockingWrites() {
-		fenced := "the source stays fenced"
-		if pastSwap {
-			fenced = "the source, or after a committed swap its retained copy, stays fenced"
-		}
-		detail += fmt.Sprintf("; until then %s and every write to it fails with SQLSTATE %s", fenced, schemachange.WriteFenceSQLState)
+		detail += "; " + stoppedFenceClause(s.fenced, pastSwap)
 	}
 	return detail
 }

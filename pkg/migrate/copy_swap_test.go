@@ -293,6 +293,14 @@ func TestCopySwapRunVerdict(t *testing.T) {
 		assert.Contains(t, v.Detail, "resumes from the row")
 	})
 
+	t.Run("a quiesced stop whose fence no longer stands says the table takes writes until it resumes", func(t *testing.T) {
+		v, _ := copySwapRunVerdict(st, holdRowOnly, fmt.Errorf("copy: %w", context.Canceled))
+		assert.False(t, v.WritesBlocked, "the catalog shows no fence on the table")
+		assert.Contains(t, v.Detail, "no write fence stands on it")
+		assert.Contains(t, v.Detail, "resumes from the row")
+		assert.NotContains(t, v.Detail, "fenced against writes")
+	})
+
 	t.Run("a blocked-writes run stopped before its fence names no hold and resumes nothing", func(t *testing.T) {
 		v, _ := copySwapRunVerdict(st, holdNone, fmt.Errorf("acquire table lock: %w", context.Canceled))
 		assert.False(t, v.WritesBlocked, "the table kept taking writes")

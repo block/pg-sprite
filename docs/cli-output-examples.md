@@ -436,7 +436,9 @@ the retype was killed mid-copy, and the same statement is run again without
 `--block-writes`. A live run cannot continue it, because the fenced run captured
 no writes for a stream to replay, so it is refused with cause
 `resume-mode-mismatch`, class `environmental`, before anything changes. The
-stopped run's fence still stands, so `writes_blocked` is `true`, and the detail
+stopped run's fence still stands, so `writes_blocked` is `true` (it is read from
+the catalog: a fence dropped or disabled by hand reports `false`, and the detail
+then says the table takes writes), and the detail
 names the flag to add and the command that abandons the run instead. The
 reverse, a stopped live run met by a `--block-writes` run, is refused the same
 way, with the detail telling you to run without `--block-writes` and no
