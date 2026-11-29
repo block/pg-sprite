@@ -40,7 +40,7 @@ func writeDryRunText(out io.Writer, pal palette, report plan.Report, flags copyS
 	w := &stickyWriter{out: out, pal: pal}
 	steps, refused := 0, 0
 	for i, ps := range report.Statements {
-		s, r := writeStatementDiagnostics(w, i+1, ps, "pg-sprite", "")
+		s, r := writeStatementDiagnostics(w, i+1, ps, "pg-sprite", "", copySwapPreflightRan)
 		steps += s
 		refused += r
 	}
@@ -116,6 +116,25 @@ func writeSubscriptions(w *stickyWriter, d planner.Decision) {
 	}
 }
 
+// copySwapPreflightRead is what a report's reader knows of the
+// copy-and-swap route's preflight for one statement the route runs.
+type copySwapPreflightRead int
+
+const (
+	// copySwapPreflightNotRun: the report ran no preflight, as diff runs
+	// none.
+	copySwapPreflightNotRun copySwapPreflightRead = iota
+	// copySwapPreflightRan: the dry run ran it under the command's flags
+	// against the table as the statement finds it.
+	copySwapPreflightRan
+	// copySwapPreflightAtRunTime: the dry run ran it under the command's
+	// flags against the live table, as the run's admission does, but
+	// statements planned before this one change the table first, so the
+	// run's reading when it reaches this statement is one only the run can
+	// make.
+	copySwapPreflightAtRunTime
+)
+
 // writeStatementDiagnostics renders one plan statement's labeled entries —
 // the statement itself, its refusal, its classifications, guidance, the
 // substitution notes, and the docs anchors — and returns the execution
@@ -123,9 +142,9 @@ func writeSubscriptions(w *stickyWriter, d planner.Decision) {
 // runner names what executes the plan in the substitution note: the dry-run
 // report speaks as the invocation itself ("pg-sprite" — re-run without
 // --dry-run), while the diff report never executes and routes execution
-// through the migrate front door ("pg-sprite migrate"). desiredTable is as
-// writeExecutionNotes takes it.
-func writeStatementDiagnostics(w *stickyWriter, n int, ps plan.Statement, runner, desiredTable string) (steps, refused int) {
+// through the migrate front door ("pg-sprite migrate"). desiredTable and
+// preflight are as writeExecutionNotes takes them.
+func writeStatementDiagnostics(w *stickyWriter, n int, ps plan.Statement, runner, desiredTable string, preflight copySwapPreflightRead) (steps, refused int) {
 	w.entry(fmt.Sprintf("statement %d:", n))
 	w.printf("  %s;\n", ps.SQL)
 	codes := writeRefusal(w, ps)
@@ -181,7 +200,7 @@ func writeStatementDiagnostics(w *stickyWriter, n int, ps plan.Statement, runner
 		w.diag("help", string(ps.Guidance), suggest.ManualPath(ps.Guidance))
 	}
 	if ps.Disposition == router.DispositionExecute {
-		steps = writeExecutionNotes(w, ps, runner, desiredTable)
+		steps = writeExecutionNotes(w, ps, runner, desiredTable, preflight)
 	}
 	if len(codes) > 0 {
 		w.entry("docs:")
@@ -293,11 +312,15 @@ func rewriteRequiredRefusalText(ps plan.Statement) string {
 //
 // desiredTable is the table a desired-state plan converges, or "" for an
 // imperative statement. An imperative dry run takes the run's copy-and-swap
-// flags and runs the route's preflight under them, so its note says so; a
-// desired-state preview runs none, so its note names what the run needs.
+// flags and runs the route's preflight under them, so its note says so. For
+// a desired-state plan, preflight says what the report knows of the
+// preflight: diff runs none, so its note names what the run needs; a
+// desired-state dry run runs it once against the live table, as the run's
+// admission does, so its note says so, and for a statement the plan changes
+// the table before, that the run checks it again at execution time.
 // Desired-state execution rejects --block-writes, so a desired plan's note
 // points offline mode at migrate --alter instead.
-func writeExecutionNotes(w *stickyWriter, ps plan.Statement, runner, desiredTable string) int {
+func writeExecutionNotes(w *stickyWriter, ps plan.Statement, runner, desiredTable string, preflight copySwapPreflightRead) int {
 	if ps.Backend == router.BackendCopyAndSwap {
 		if desiredTable == "" {
 			// The imperative dry run ran the route's preflight under the
@@ -307,6 +330,16 @@ func writeExecutionNotes(w *stickyWriter, ps plan.Statement, runner, desiredTabl
 			return 1
 		}
 		offline := "offline mode, which blocks the table's writes until the swap, runs one statement at a time with pg-sprite migrate --alter --block-writes " + desiredTable
+		if preflight != copySwapPreflightNotRun {
+			w.diag("note", "", runner+" will run it as a copy-and-swap: build a shadow table with the change applied, copy the rows into it while streaming live writes, verify, then swap the two under a brief lock ("+offline+")")
+			ran := "this dry run ran the route's preflight under this command's flags against the live table — privileges, the table's shape, logical decoding, free disk — as the run does before any planned statement executes, and wrote nothing"
+			if preflight == copySwapPreflightAtRunTime {
+				w.diag("note", "", ran+"; the statements planned before this one change the table first, so the run checks this statement's preflight again at execution time, against the table they leave, which this dry run cannot read, and refuses it there with those statements already committed when it fails")
+				return 1
+			}
+			w.diag("note", "", ran+"; the run reads it again before this statement executes")
+			return 1
+		}
 		w.diag("note", "", runner+" will run it as a copy-and-swap: build a shadow table with the change applied, copy the rows into it while streaming live writes, verify, then swap the two under a brief lock (needs --copy-and-swap to open the preview route, --free-disk, and logical decoding on the server; "+offline+")")
 		w.diag("note", "", "the route's preflight — free disk, logical decoding, triggers, dependent views, publication membership — is not part of this dry run; the run reads it before anything executes and refuses with nothing run when it fails")
 		return 1

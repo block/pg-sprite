@@ -364,10 +364,15 @@ privileges of the role the dry run connects as, so preview as the role that
 runs the change. The dry run does not dial the route's lock session or check
 the pool's size; the run does both before its preflight. `--force` and
 `--accept-blocking` stay refused with `--dry-run`, which reports the plan
-without the override. `migrate --desired --dry-run` refuses `--free-disk`,
-`--slot-lag-ceiling`, and `--keep-old`: it previews the plan without the
-route's preflight, which the run makes for each copy-and-swap statement when
-it reaches it.
+without the override. `migrate --desired --dry-run` takes `--copy-and-swap`,
+`--free-disk`, `--slot-lag-ceiling`, and `--keep-old` too, and makes the
+check the run makes before any planned statement runs: the route's preflight,
+once, against the live table, writing nothing. A refusal there ends the dry
+run in the run's own whole-plan refusal, exit 2, with every shape cause listed.
+The run reads the preflight again when it reaches each copy-and-swap
+statement, against the table the statements planned before it leave; the dry
+run cannot read that table, so the plan's note on such a statement says the
+preflight is checked again at execution time.
 
 ```console
 $ pg-sprite migrate --copy-and-swap --free-disk 10GiB --alter "ALTER TABLE orders ALTER COLUMN user_id TYPE bigint"

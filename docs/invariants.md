@@ -1636,14 +1636,12 @@ runs the same check so a resume of such a shadow stops before the copy
 target before the first step runs. `migrate --dry-run` reports the same shape refusals through
 `migrate.AdmitRoutedSteps`, a read-only surface of that admission rather than a second
 enforcement; the size guard and privilege preflight need live facts and stay the apply's.
-`migrate --desired --dry-run` reads the copy-and-swap shape refusal of a
-table in a partition or inheritance tree through `preflight.CheckCopySwapPartitioning`, which
-`migrate.AdmitPlanCopySwapPartitioning` calls: the
-same catalog facts and the same `CheckCopySwapShape` decision, minting no proof, so it too is a
-read-only surface rather than a second enforcement. `migrate --alter --dry-run` runs the route's
+`migrate --alter --dry-run` runs the route's
 whole preflight, `schemachange.CheckCopySwap`, under the run's copy-and-swap options through
-`migrate.AdmitCopySwapPreflight`; that preflight writes nothing (ST-6), and the proof it mints
-is discarded, so the run mints its own.
+`migrate.AdmitCopySwapPreflight`, and `migrate --desired --dry-run` runs it once against the
+live table, as `RunDesired`'s admission does, through `migrate.AdmitPlanCopySwapPreflight`;
+that preflight writes nothing (ST-6), and the proof it mints is discarded, so the run mints its
+own.
 Ahead of that, they read whether the run's options open the copy-and-swap route at all through
 `migrate.AdmitCopySwapRoute` and `migrate.AdmitPlanCopySwapRoute`, built from the same flags the
 run's options are: the first asks the gate `Run` asks (`refusesClosedCopySwap`), and the second is
