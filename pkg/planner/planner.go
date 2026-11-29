@@ -398,6 +398,22 @@ type Decision struct {
 	// "schema"."table" with every identifier quoted, present whenever one
 	// blocks the change, whatever the decision's reason.
 	DependentTriggers []string `json:"dependent_triggers,omitempty"`
+	// TriggerReads names the triggers whose PL/pgSQL function reads the
+	// column as NEW.column or OLD.column, each rendered "trigger" ON
+	// "schema"."table" (function "schema"."function"() line N), present
+	// whenever one does. PostgreSQL records no dependency for such a read,
+	// so it lets the change run, and the trigger then fails on every row
+	// it fires on. It does not change the route: a consumer that runs the
+	// change decides whether to require the trigger be changed first.
+	TriggerReads []string `json:"trigger_reads,omitempty"`
+	// UncheckedTriggers names the triggers on the table whose function may
+	// read the column without the read being visible to the planner: a
+	// function in a language other than PL/pgSQL, or a PL/pgSQL body that
+	// runs dynamic SQL or passes the whole row to an expression. Each is
+	// rendered "trigger" ON "schema"."table" (function
+	// "schema"."function"() <why>), present whenever one exists. It does
+	// not change the route.
+	UncheckedTriggers []string `json:"unchecked_triggers,omitempty"`
 	// DependentPublications names the publications whose column list or
 	// row filter for the table names the column, each rendered
 	// "publication" with its identifier quoted, present whenever one
@@ -864,6 +880,12 @@ type Facts struct {
 	// reads the column is not one: the server records no dependency for
 	// it and lets the change run.
 	DependentTriggers ColumnDependents
+	// TriggerReads maps a column to the triggers whose PL/pgSQL function
+	// reads it as NEW.column or OLD.column (preflight.ColumnDependents).
+	TriggerReads ColumnDependents
+	// UncheckedTriggers maps a column to the triggers whose function the
+	// planner cannot check for reads of it (preflight.ColumnDependents).
+	UncheckedTriggers ColumnDependents
 	// DependentPublications maps a column to the publications whose column
 	// list or row filter for the table names it
 	// (preflight.ReadColumnDependents), each rendered "publication".
@@ -1596,6 +1618,8 @@ func classifyOp(op statement.Op, st statement.Statement, facts Facts, sql string
 	}
 	d.DependentPolicies = policiesReadingColumn(op, facts)
 	d.DependentTriggers = facts.DependentTriggers.reached(op)
+	d.TriggerReads = facts.TriggerReads.reached(op)
+	d.UncheckedTriggers = facts.UncheckedTriggers.reached(op)
 	d.DependentPublications = facts.DependentPublications.reached(op)
 	d.DependentGeneratedColumns = withoutInheritedCopies(facts.DependentGeneratedColumns.reached(op), facts.GeneratedColumnCopies)
 	if len(d.DependentViews) > 0 || len(d.DependentPolicies) > 0 || len(d.DependentTriggers) > 0 {

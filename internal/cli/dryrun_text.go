@@ -107,6 +107,18 @@ func writeDependentHelp(w *stickyWriter, d planner.Decision) {
 	help(planner.ReasonDependentGeneratedColumn, "generated column", "generated columns", d.DependentGeneratedColumns, planner.GeneratedColumnHelp)
 }
 
+// writeTriggerReads warns of each trigger whose function reads the column
+// d changes, which PostgreSQL lets the change break, and notes each whose
+// function cannot be checked.
+func writeTriggerReads(w *stickyWriter, d planner.Decision) {
+	for _, trigger := range d.TriggerReads {
+		w.diag("warning", "", fmt.Sprintf("%s — trigger %s reads the column, and PostgreSQL does not stop the change; change the trigger function first, or the trigger fails on every row it fires on", d.Operation, trigger))
+	}
+	for _, trigger := range d.UncheckedTriggers {
+		w.diag("note", "", fmt.Sprintf("trigger %s may read the column; check its function before the change", trigger))
+	}
+}
+
 // writeSubscriptions warns of the logical replication subscriptions whose
 // replication into the table d stops, and notes those whose replication a
 // row the publisher sends later can stall. PostgreSQL lets both changes
@@ -149,6 +161,7 @@ func writeStatementDiagnostics(w *stickyWriter, n int, ps plan.Statement, runner
 			w.diag("note", "", fmt.Sprintf("%s converts each stored value in the session time zone %s", d.Operation, d.ReadsInTimeZone))
 		}
 		writeDependentHelp(w, d)
+		writeTriggerReads(w, d)
 		writeSubscriptions(w, d)
 		if len(d.PartitionKeyTables) > 0 {
 			w.diag("help", "", planner.PartitionKeyHelp)

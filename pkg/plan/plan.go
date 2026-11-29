@@ -96,7 +96,8 @@ import (
 // decision fields.
 // Version 40 added the replicating_publications and replication_slots
 // decision fields.
-const FormatVersion = 40
+// Version 41 added the trigger_reads and unchecked_triggers decision fields.
+const FormatVersion = 41
 
 // Source identifies which front door derived the plan.
 type Source string
