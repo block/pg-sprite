@@ -328,22 +328,24 @@ func desiredShapeSentinels() []error {
 		schemadiff.ErrExpressionUnsettled,
 		schemadiff.ErrDesiredStatementRejected,
 		schemadiff.ErrForeignKeySchemaNotAllowed,
+		schemadiff.ErrNonExtensionObject,
 		executor.ErrPartitionedIndexTablespace,
 	}
 }
 
 // desiredShapeRefusal classifies a desired-file shape refusal. A constraint
 // declared twice and a statement the server rejects are mistakes in the
-// file, and a foreign key into a schema the request does not allow is the
-// caller's decision, so they are by design; a live parent is a capability
-// boundary. ok
-// is false for an error outside desiredShapeSentinels().
+// file, a foreign key into a schema the request does not allow is the
+// caller's decision, and an application's own object in a schema the request
+// lists as an extension schema is fixed by moving the object or by not
+// listing the schema, so they are by design; a live parent is a capability
+// boundary. ok is false for an error outside desiredShapeSentinels().
 func desiredShapeRefusal(err error) (verdict.Refusal, bool) {
 	if !isInSentinelSet(err, desiredShapeSentinels()) {
 		return verdict.Refusal{}, false
 	}
 	if errors.Is(err, schemadiff.ErrDesiredConstraintMerged) || errors.Is(err, schemadiff.ErrDesiredStatementRejected) ||
-		errors.Is(err, schemadiff.ErrForeignKeySchemaNotAllowed) {
+		errors.Is(err, schemadiff.ErrForeignKeySchemaNotAllowed) || errors.Is(err, schemadiff.ErrNonExtensionObject) {
 		return verdict.ByDesign(verdict.ReasonUnsupportedStatement), true
 	}
 	return verdict.CapabilityBoundary(verdict.ReasonUnsupportedStatement), true

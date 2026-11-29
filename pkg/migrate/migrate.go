@@ -219,6 +219,9 @@ func (o Options) validate() error {
 	if o.CopySwap.SlotLagCeilingBytes < 0 {
 		return fmt.Errorf("migrate: Options.CopySwap.SlotLagCeilingBytes must not be negative, got %d; zero takes the one GiB default", o.CopySwap.SlotLagCeilingBytes)
 	}
+	if err := o.CopySwap.validateCutover(); err != nil {
+		return err
+	}
 	if o.Progress != nil && o.CopySwap.Copier.Tracker != nil {
 		return errors.New("migrate: Options.Progress reports the copy along with every other step; leave Options.CopySwap.Copier.Tracker nil")
 	}

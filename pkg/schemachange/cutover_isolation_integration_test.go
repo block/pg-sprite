@@ -68,9 +68,11 @@ func TestCutoverUnderAStricterDefaultIsolationRefusesAnIndexCreatedWhileItWaited
 			swapDone := make(chan error, 1)
 			go func() {
 				// One attempt with a lock wait long enough to outlast the
-				// index commit, so no retry opens a second transaction after it.
+				// index commit, so no retry opens a second transaction after
+				// it, and short enough that the swap's two lock waits fit
+				// inside its default 30s statement timeout.
 				_, err := schemachange.Cutover(t.Context(), stricter, s.lock, ready, nil, schemachange.CutoverOptions{
-					Options:      schemachange.Options{LockTimeout: 20 * time.Second},
+					Options:      schemachange.Options{LockTimeout: 14 * time.Second},
 					LockAttempts: 1,
 				})
 				swapDone <- err
