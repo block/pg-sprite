@@ -32,9 +32,12 @@ func TestReadTablePublishing(t *testing.T) {
 		CREATE TABLE public.events_a PARTITION OF public.events FOR VALUES IN ('a');
 		CREATE TABLE public.quiet (id bigint PRIMARY KEY);
 		CREATE PUBLICATION pub_orders FOR TABLE public.orders, public.events;
-		CREATE PUBLICATION pub_listed FOR TABLE public.listed (id);
 		CREATE PUBLICATION pub_deletes FOR TABLE public.deletes WITH (publish = 'delete')`)
 	require.NoError(t, err)
+	if serverVersionNum(t, pool) >= 150000 {
+		_, err = pool.Exec(t.Context(), `CREATE PUBLICATION pub_listed FOR TABLE public.listed (id)`)
+		require.NoError(t, err)
+	}
 
 	read := func(table string) preflight.Publishing {
 		t.Helper()
@@ -48,8 +51,8 @@ func TestReadTablePublishing(t *testing.T) {
 	createSlot(t, pool, "pgsprite_0123abcd")
 	assert.Equal(t, preflight.Publishing{}, read("orders"), "no slot but the engine's")
 
-	createSlot(t, pool, "sub_orders")
-	slot := []string{`"sub_orders"`}
+	createSlot(t, pool, "sub_read_table")
+	slot := []string{`"sub_read_table"`}
 	for table, want := range map[string]preflight.Publishing{
 		"orders":   {Publications: []string{`"pub_orders"`}, Slots: slot},
 		"events":   {Publications: []string{`"pub_orders"`}, Slots: slot},
@@ -74,19 +77,29 @@ func TestReadNewTablePublishing(t *testing.T) {
 	t.Cleanup(pool.Close)
 	_, err = pool.Exec(t.Context(), `
 		CREATE SCHEMA other;
-		CREATE PUBLICATION pub_all FOR ALL TABLES WITH (publish_via_partition_root = true);
-		CREATE PUBLICATION pub_public FOR TABLES IN SCHEMA public`)
+		CREATE PUBLICATION pub_all FOR ALL TABLES WITH (publish_via_partition_root = true)`)
 	require.NoError(t, err)
-	createSlot(t, pool, "sub_all")
+	inSchema := serverVersionNum(t, pool) >= 150000
+	if inSchema {
+		_, err = pool.Exec(t.Context(), `CREATE PUBLICATION pub_public FOR TABLES IN SCHEMA public`)
+		require.NoError(t, err)
+	}
+	createSlot(t, pool, "sub_read_new_table")
 
-	slot := []string{`"sub_all"`}
+	slot := []string{`"sub_read_new_table"`}
+	publicTable := preflight.Publishing{Publications: []string{`"pub_all"`}, Slots: slot}
+	publicPartition := preflight.Publishing{}
+	if inSchema {
+		publicTable.Publications = append(publicTable.Publications, `"pub_public"`)
+		publicPartition = preflight.Publishing{Publications: []string{`"pub_public"`}, Slots: slot}
+	}
 	for _, tc := range []struct {
 		schema    string
 		partition bool
 		want      preflight.Publishing
 	}{
-		{"public", false, preflight.Publishing{Publications: []string{`"pub_all"`, `"pub_public"`}, Slots: slot}},
-		{"public", true, preflight.Publishing{Publications: []string{`"pub_public"`}, Slots: slot}},
+		{"public", false, publicTable},
+		{"public", true, publicPartition},
 		{"other", false, preflight.Publishing{Publications: []string{`"pub_all"`}, Slots: slot}},
 		{"other", true, preflight.Publishing{}},
 	} {
@@ -97,7 +110,8 @@ func TestReadNewTablePublishing(t *testing.T) {
 }
 
 // createSlot creates a pgoutput logical replication slot that nothing
-// reads, and drops it when the test ends.
+// reads, and drops it when the test ends. Slot names are server-wide, and
+// packages can share one server, so each test names its own.
 func createSlot(t *testing.T, pool *pgxpool.Pool, name string) {
 	t.Helper()
 	_, err := pool.Exec(t.Context(), `SELECT pg_create_logical_replication_slot($1, 'pgoutput')`, name)
