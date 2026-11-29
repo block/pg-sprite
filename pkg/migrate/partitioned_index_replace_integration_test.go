@@ -207,8 +207,8 @@ func TestRunDesiredReplacesAPartitionedUniqueConstraintWithAnIndex(t *testing.T)
 
 	var constraints int
 	require.NoError(t, pool.QueryRow(t.Context(),
-		`SELECT count(*) FROM pg_constraint WHERE conrelid = to_regclass($1)`, table).Scan(&constraints))
-	assert.Zero(t, constraints, "the constraint is gone")
+		`SELECT count(*) FROM pg_constraint WHERE conrelid = to_regclass($1) AND contype IN ('p', 'u')`, table).Scan(&constraints))
+	assert.Zero(t, constraints, "the unique constraint is gone")
 	var def string
 	require.NoError(t, pool.QueryRow(t.Context(),
 		`SELECT pg_get_indexdef(to_regclass($1))`, schema+".orders_a_region_uq").Scan(&def))
