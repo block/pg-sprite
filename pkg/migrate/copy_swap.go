@@ -165,6 +165,36 @@ type CopySwapOptions struct {
 	// stream keeps up. The CLI sets it from --slot-lag-ceiling.
 	SlotLagCeilingBytes int64
 
+	// CutoverLockAttempts is how many times the swap tries to take ACCESS
+	// EXCLUSIVE on the source and the shadow before the run stops with
+	// code budget-lock-exceeded, leaving the shadow and the checkpoint row
+	// for the next run to resume from; the error then carries a
+	// *schemachange.LockRetriesExhaustedError that names the attempts.
+	// Zero takes the default, five. On an opened route a value above
+	// schemachange.MaxLockAttempts, or negative, is refused before
+	// anything is read. The CLI sets it from --cutover-attempts.
+	CutoverLockAttempts int
+
+	// CutoverLockTimeout bounds each cutover attempt: how long it waits,
+	// outside the lock queue, for a reader or writer of the table to
+	// finish, and then how long its lock request may wait in the queue.
+	// Zero takes the default, three seconds. On an opened route a nonzero
+	// value below one millisecond, or not shorter than the swap's
+	// thirty-second statement timeout, is refused before anything is read.
+	//
+	// The two set the window a reader-blocked cutover stops in. A live
+	// run first waits outside the lock queue, with its stream still
+	// applied, for as long as all its attempts and the backoffs between
+	// them would take: CutoverLockAttempts times CutoverLockTimeout, plus
+	// half a second after the first attempt, one second after the second,
+	// and so on — twenty seconds with the defaults. A reader that holds
+	// the table past that window stops the run, with code
+	// budget-lock-exceeded and an *executor.LingeringHolderError naming the
+	// reader, before its row says cutover and before any lock is
+	// requested. The CLI sets it from --lock-timeout, the same lock budget
+	// every native step runs under.
+	CutoverLockTimeout time.Duration
+
 	// OnCheckpoint, when set, is the run's progress signal: it is called
 	// after every successful save of the checkpoint row with the row as
 	// saved — the phase it entered, the watermark the copy has landed, the
@@ -195,12 +225,42 @@ type CopySwapOptions struct {
 	OnCheckpoint func(ctx context.Context, cp checkpoint.Checkpoint) error
 }
 
+// validateCutover refuses cutover budgets the swap could not honour, naming
+// the field, before any database work: an attempt count outside one to
+// schemachange.MaxLockAttempts, and a lock timeout below PostgreSQL's
+// one-millisecond resolution or not shorter than the swap's statement
+// timeout, which would cut the first queued attempt short with no retry.
+// Zero takes each default. A closed route reads neither, so neither is
+// checked: a host that shares one lock timeout between its native budget
+// and the cutover is not refused a native statement over it.
+func (o CopySwapOptions) validateCutover() error {
+	if !o.Enabled {
+		return nil
+	}
+	if o.CutoverLockAttempts < 0 || o.CutoverLockAttempts > schemachange.MaxLockAttempts {
+		return fmt.Errorf("migrate: Options.CopySwap.CutoverLockAttempts must be between 1 and %d, got %d; zero takes the default of five",
+			schemachange.MaxLockAttempts, o.CutoverLockAttempts)
+	}
+	if o.CutoverLockTimeout == 0 {
+		return nil
+	}
+	if o.CutoverLockTimeout < time.Millisecond {
+		return fmt.Errorf("migrate: Options.CopySwap.CutoverLockTimeout must be at least 1ms, got %s; zero takes the default of %s",
+			o.CutoverLockTimeout, dbconn.DefaultLockTimeout)
+	}
+	if o.CutoverLockTimeout >= dbconn.DefaultStatementTimeout {
+		return fmt.Errorf("migrate: Options.CopySwap.CutoverLockTimeout must be shorter than the swap's %s statement timeout, got %s",
+			dbconn.DefaultStatementTimeout, o.CutoverLockTimeout)
+	}
+	return nil
+}
+
 // runOptions is the Runner's policy for the route: the operator's two
-// choices, the host's sizing, slot-lag ceiling, and progress hook, and the
-// one setting the route fixes — a done row from an earlier run is
-// replaced, since a second change on the table is the next statement, not
-// a rollback window. The catch-up's requeue warnings go to the call's
-// diagnostics logger.
+// choices, the host's sizing, slot-lag ceiling, cutover budgets, and
+// progress hook, and the one setting the route fixes — a done row from an
+// earlier run is replaced, since a second change on the table is the next
+// statement, not a rollback window. The catch-up's requeue warnings go to
+// the call's diagnostics logger.
 func (o CopySwapOptions) runOptions(logger *slog.Logger) schemachange.RunOptions {
 	return schemachange.RunOptions{
 		Copier:             o.Copier,
@@ -209,6 +269,10 @@ func (o CopySwapOptions) runOptions(logger *slog.Logger) schemachange.RunOptions
 		Restart:            o.Restart != "",
 		CheckpointInterval: o.CheckpointInterval,
 		Catchup:            applier.CatchupOptions{Logger: logger, SlotLagCeiling: o.SlotLagCeilingBytes},
+		Cutover: schemachange.CutoverOptions{
+			Options:      schemachange.Options{LockTimeout: o.CutoverLockTimeout},
+			LockAttempts: o.CutoverLockAttempts,
+		},
 		AfterCheckpoint: func(ctx context.Context, cp checkpoint.Checkpoint) error {
 			logger.Debug("copy-and-swap checkpoint saved",
 				"schema", cp.Schema, "table", cp.Table, "phase", cp.Phase.String())

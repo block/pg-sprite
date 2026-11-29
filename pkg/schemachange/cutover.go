@@ -21,6 +21,31 @@ import (
 // refusal, so errors.As against *pgconn.PgError still reaches it.
 var ErrLockRetriesExhausted = errors.New("cutover lock retries exhausted")
 
+// LockRetriesExhaustedError is the error the swap returns, wrapped as
+// ErrCutoverRolledBack, once every bounded attempt has ended without the
+// lock. It matches ErrLockRetriesExhausted with errors.Is and unwraps to
+// the last attempt's failure: the holder that outlasted the wait outside
+// the lock queue, or the server's lock_timeout or deadlock refusal.
+type LockRetriesExhaustedError struct {
+	// Schema and Table name the source the swap could not lock.
+	Schema, Table string
+	// Attempts is how many attempts ran, every one of which ended
+	// without the lock: the run's lock attempts.
+	Attempts int
+	// Last is the failure that ended the last attempt.
+	Last error
+}
+
+// Error implements the error interface.
+func (e *LockRetriesExhaustedError) Error() string {
+	return fmt.Sprintf("%s after %d attempts on %s.%s: %v", ErrLockRetriesExhausted, e.Attempts, e.Schema, e.Table, e.Last)
+}
+
+// Unwrap exposes the sentinel and the last attempt's failure.
+func (e *LockRetriesExhaustedError) Unwrap() []error {
+	return []error{ErrLockRetriesExhausted, e.Last}
+}
+
 // ErrCutoverRolledBack reports a failed swap whose source is known to be
 // live: every attempt rolled back, so the shadow is still in place and the
 // caller may retry Cutover. It wraps the failure itself — a lock exhaustion,
@@ -48,6 +73,13 @@ const (
 	defaultLockBackoff  = 500 * time.Millisecond
 )
 
+// MaxLockAttempts is the most attempts CutoverOptions.LockAttempts may
+// ask for. Each attempt may wait its lock timeout outside the lock queue
+// and its lock timeout again in it, and a live run waits outside the
+// queue for all of them before its swap, so the cap keeps a reader-blocked
+// cutover's stop within minutes at the longest lock timeout allowed.
+const MaxLockAttempts = 10
+
 // DrainFunc flushes every captured change through the final WAL position
 // into the shadow, inside the swap transaction and after ACCESS EXCLUSIVE
 // on the source has excluded every writer, so no row can change after the
@@ -73,7 +105,10 @@ type DrainFunc func(ctx context.Context, tx pgx.Tx) error
 type CutoverOptions struct {
 	Options
 	// LockAttempts is how many times the swap tries to take ACCESS
-	// EXCLUSIVE before giving up (LK-2). Zero means the default.
+	// EXCLUSIVE before giving up (LK-2), at most MaxLockAttempts. Zero
+	// means the default, five. Options.LockTimeout bounds each attempt's
+	// wait outside the lock queue and its wait in it, and must be shorter
+	// than Options.StatementTimeout.
 	LockAttempts int
 	// LockBackoff is the wait after the first failed attempt; each later
 	// wait is one step longer. Zero means the default.
@@ -115,8 +150,17 @@ func (o CutoverOptions) validate() error {
 	if o.LockAttempts < 0 {
 		return fmt.Errorf("%w: lock attempts %d is negative; use zero for the default", ErrInvalidOptions, o.LockAttempts)
 	}
+	if o.LockAttempts > MaxLockAttempts {
+		return fmt.Errorf("%w: lock attempts %d is above the most allowed, %d", ErrInvalidOptions, o.LockAttempts, MaxLockAttempts)
+	}
 	if o.LockBackoff < 0 {
 		return fmt.Errorf("%w: lock backoff %s is negative; use zero for the default", ErrInvalidOptions, o.LockBackoff)
+	}
+	// A lock wait as long as the statement timeout is cut short by the
+	// statement timeout, which the retry loop does not retry, so the run
+	// would stop on its first queued attempt with the rest never tried.
+	if o.lockTimeout() >= o.statementTimeout() {
+		return fmt.Errorf("%w: lock timeout %s must be shorter than the swap's statement timeout %s", ErrInvalidOptions, o.lockTimeout(), o.statementTimeout())
 	}
 	return nil
 }
@@ -263,7 +307,9 @@ func cutoverWithRetry(ctx context.Context, pool *pgxpool.Pool, lock *dbconn.Tabl
 		}
 	}
 	// INV: LK-2
-	return SwappedTable{}, rolledBack(fmt.Errorf("%w after %d attempts on %s.%s: %w", ErrLockRetriesExhausted, attempts, ready.built.Schema(), ready.built.SourceTable(), last))
+	return SwappedTable{}, rolledBack(&LockRetriesExhaustedError{
+		Schema: ready.built.Schema(), Table: ready.built.SourceTable(), Attempts: attempts, Last: last,
+	})
 }
 
 // awaitAndSwap is one attempt: the wait outside the lock queue, bounded by

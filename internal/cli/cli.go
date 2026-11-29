@@ -19,6 +19,7 @@ import (
 	"github.com/block/pg-sprite/pkg/copier"
 	"github.com/block/pg-sprite/pkg/dbconn"
 	"github.com/block/pg-sprite/pkg/migrate"
+	"github.com/block/pg-sprite/pkg/schemachange"
 )
 
 // CLI is the root command tree.
@@ -50,7 +51,7 @@ func New(version string) *CLI {
 type DBFlags struct {
 	URL              string        `help:"PostgreSQL connection URL or key=value DSN." env:"PGSPRITE_URL" required:""`
 	CACert           string        `help:"CA bundle path for verify-full TLS. Overrides the URL's sslmode: every network host is verified against the bundle, with no plaintext or unverified fallback; refused with sslmode=disable. RDS/Aurora endpoints verify with the embedded bundle automatically, every host of a multi-host URL included." env:"PGSPRITE_CA_CERT" type:"existingfile"`
-	LockTimeout      time.Duration `help:"Session lock_timeout applied to every statement. At least 1ms; 0 uses the default." default:"3s"`
+	LockTimeout      time.Duration `help:"Session lock_timeout applied to every statement. At least 1ms; 0 uses the default. Under migrate --copy-and-swap it also bounds each cutover attempt (see --cutover-attempts), and must then be shorter than the swap's 30s statement timeout." default:"3s"`
 	StatementTimeout time.Duration `help:"Session statement_timeout applied to every statement. At least 1ms; 0 uses the default." default:"30s"`
 	Debug            bool          `help:"Log statement-level tracing and lifecycle diagnostics to stderr."`
 
@@ -136,9 +137,10 @@ type MigrateCmd struct {
 	LockAttempts      int           `help:"Maximum bounded attempts when native DDL exceeds lock_timeout; 1 disables retry." default:"3"`
 	LockBackoff       time.Duration `help:"Initial exponential backoff between lock-timeout attempts." default:"100ms"`
 	LockBackoffMax    time.Duration `help:"Maximum exponential backoff between lock-timeout attempts." default:"1s"`
-	CopyAndSwap       bool          `help:"Preview: open the copy-and-swap route for this run. A statement the planner routes to copy-and-swap (a column retype and the other changes PostgreSQL can only apply by rewriting the table) is otherwise refused before anything runs (exit 2, reason copy-and-swap-refused, cause copy-and-swap-not-enabled); every native route is unaffected. The route is still preflighted, size-guarded, and governed by --free-disk, --slot-lag-ceiling, --keep-old, --block-writes, and --restart. Cannot be combined with --dry-run." name:"copy-and-swap"`
+	CopyAndSwap       bool          `help:"Preview: open the copy-and-swap route for this run. A statement the planner routes to copy-and-swap (a column retype and the other changes PostgreSQL can only apply by rewriting the table) is otherwise refused before anything runs (exit 2, reason copy-and-swap-refused, cause copy-and-swap-not-enabled); every native route is unaffected. The route is still preflighted, size-guarded, and governed by --free-disk, --slot-lag-ceiling, --cutover-attempts, --lock-timeout, --keep-old, --block-writes, and --restart. Cannot be combined with --dry-run." name:"copy-and-swap"`
 	FreeDisk          byteSize      `help:"Free space on the volume the table lives on, for a statement the planner routes to copy-and-swap; the preflight refuses the run when the shadow table and its indexes would not fit, and a live run also when they and the --slot-lag-ceiling (1GiB unless set) would not fit together; a resumed run is asked only for what is left to grow, less the shadow and slot WAL the stopped run already holds (binary units: B, KiB, MiB, GiB, TiB). Unset means no space and refuses." name:"free-disk" placeholder:"SIZE"`
 	SlotLagCeiling    byteSize      `help:"WAL a live copy-and-swap's replication slot may hold before the run stops: a stop threshold checked each catch-up cycle, not a limit the server enforces. A resume checks it once more before it starts, against the WAL the slot already holds unconfirmed, and is refused (resume-slot-backlog) over it. The slot and the saved progress stay for the next run to resume from, and the stopped slot keeps retaining WAL while the source takes writes, so resume promptly or drop it deliberately. A positive whole number of bytes, optionally with a binary unit (B, KiB, MiB, GiB, TiB; KB, MB, GB, TB are binary too). Unset is 1GiB. A live run needs more than about 15 seconds and a catch-up cycle of the cluster's WAL (the copy's own writes included), with margin, or it stops with cause wal-retained even while it keeps up. Raise it when a run stopped with cause wal-retained or wal-retained-hard-limit and no open or prepared write transaction holds the WAL back, or with cause stream-behind, whose slot keeps more unconfirmed WAL than the ceiling after the stop (raise it with margin above what the slot holds unconfirmed at the resume), with free space on the volume for the WAL the slot may hold: the preflight counts the ceiling once against --free-disk beside the shadow table, while the slot may reach about three times it, plus a catch-up cycle of the cluster's WAL, before the run stops. Cannot be combined with --dry-run, or with --block-writes, whose run holds no slot." name:"slot-lag-ceiling" placeholder:"SIZE"`
+	CutoverAttempts   int           `help:"Attempts a copy-and-swap's cutover makes to take its brief ACCESS EXCLUSIVE lock before the run stops (exit 1, code budget-lock-exceeded), with the shadow table and saved progress kept for the next run to resume from. Each attempt waits up to --lock-timeout, outside the lock queue, for a reader or writer of the table to finish, then requests the lock for at most --lock-timeout; a live run first waits outside the queue for the whole budget, still streaming, before its swap. A reader that holds the table through the cutover stops the run after about the attempts times --lock-timeout, plus a backoff of 0.5s, 1s, and so on between attempts: 20s with the defaults. Lower it, or --lock-timeout, to give way sooner on a hot table; raise it to wait longer on a busy one. Between 1 and 10; unset is 5. Cannot be combined with --dry-run." name:"cutover-attempts" placeholder:"N"`
 	KeepOld           bool          `help:"After a copy-and-swap, keep the retained source table under its _old name for a rollback window you end by hand, instead of dropping it before the run reports done." name:"keep-old"`
 	BlockWrites       string        `help:"Offline mode: block the table's writes for the length of a copy-and-swap: the run fences writes instead of streaming them through a replication slot, and needs no logical decoding from the server, but every write that reaches the fence fails with SQLSTATE 55006 until the swap. The value is the typed acknowledgement: it must name the resolved schema-qualified target table exactly. Cannot be combined with --desired." name:"block-writes" placeholder:"SCHEMA.TABLE"`
 	Restart           string        `help:"Start a copy-and-swap over instead of resuming the leftover of an earlier run: the leftover shadow table, checkpoint row, and write fence or replication slot are discarded under the run's lock, then the statement runs from the beginning. The value is the typed acknowledgement: it must name the resolved schema-qualified target table exactly. A leftover whose swap already committed is not discarded; run the statement without this flag to finish it. Cannot be combined with --force, --accept-blocking, --dry-run, or --desired." placeholder:"SCHEMA.TABLE"`
@@ -211,7 +213,7 @@ func (c *MigrateCmd) Validate(kctx *kong.Context) error {
 		return errors.New("--accept-blocking requires --statement-timeout on the same command line: it is the outage bound you accept after the lock is granted, and the default is not an acknowledgement")
 	}
 	if c.DryRun {
-		for _, name := range []string{"copy-and-swap", "free-disk", "slot-lag-ceiling", "keep-old", "block-writes"} {
+		for _, name := range []string{"copy-and-swap", "free-disk", "slot-lag-ceiling", "cutover-attempts", "keep-old", "block-writes"} {
 			if flagSupplied(kctx, name) {
 				return fmt.Errorf("--%s cannot be combined with --dry-run: the dry run executes nothing, so a copy-and-swap policy has nothing to govern", name)
 			}
@@ -219,6 +221,23 @@ func (c *MigrateCmd) Validate(kctx *kong.Context) error {
 	}
 	if c.BlockWrites != "" && flagSupplied(kctx, "slot-lag-ceiling") {
 		return errors.New("--slot-lag-ceiling cannot be combined with --block-writes: a run that blocks writes holds no replication slot, so there is no slot lag to bound")
+	}
+	return c.validateCutoverBudget(kctx)
+}
+
+// validateCutoverBudget refuses a copy-and-swap cutover budget the swap
+// could not honour, naming the flag. An explicit --cutover-attempts must
+// be between one and schemachange.MaxLockAttempts: zero is the library's
+// "unset", so typed on the command line it would silently mean five. With
+// the route open, --lock-timeout bounds each cutover attempt and must be
+// shorter than the swap's statement timeout, or the first queued attempt
+// would end on the statement timeout with no retry.
+func (c *MigrateCmd) validateCutoverBudget(kctx *kong.Context) error {
+	if flagSupplied(kctx, "cutover-attempts") && (c.CutoverAttempts < 1 || c.CutoverAttempts > schemachange.MaxLockAttempts) {
+		return fmt.Errorf("--cutover-attempts must be between 1 and %d, got %d", schemachange.MaxLockAttempts, c.CutoverAttempts)
+	}
+	if c.CopyAndSwap && c.LockTimeout >= dbconn.DefaultStatementTimeout {
+		return fmt.Errorf("--lock-timeout %s bounds each copy-and-swap cutover attempt and must be shorter than the swap's %s statement timeout", c.LockTimeout, dbconn.DefaultStatementTimeout)
 	}
 	return nil
 }

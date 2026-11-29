@@ -30,6 +30,40 @@ func TestCutoverOptionsValidateRefusesNegativeBounds(t *testing.T) {
 		"the embedded transaction bounds are validated too")
 }
 
+// The attempts are capped, so no caller can turn the bounded retry into a
+// wait of hours, and the lock timeout must be shorter than the swap's
+// statement timeout, or the first queued attempt would end on the
+// statement timeout, which is not retried. The defaults pass both checks.
+func TestCutoverOptionsValidateRefusesUnboundedBudgets(t *testing.T) {
+	require.NoError(t, CutoverOptions{LockAttempts: MaxLockAttempts}.validate())
+	require.ErrorIs(t, CutoverOptions{LockAttempts: MaxLockAttempts + 1}.validate(), ErrInvalidOptions)
+
+	require.NoError(t, CutoverOptions{Options: Options{LockTimeout: 29 * time.Second}}.validate(),
+		"just under the default 30s statement timeout")
+	require.ErrorIs(t, CutoverOptions{Options: Options{LockTimeout: 30 * time.Second}}.validate(), ErrInvalidOptions,
+		"equal to the default statement timeout")
+	require.ErrorIs(t, CutoverOptions{Options: Options{LockTimeout: 2 * time.Second, StatementTimeout: time.Second}}.validate(), ErrInvalidOptions,
+		"longer than a caller's own statement timeout")
+	require.ErrorIs(t, CutoverOptions{Options: Options{StatementTimeout: 2 * time.Second}}.validate(), ErrInvalidOptions,
+		"the default 3s lock timeout is longer than a 2s statement timeout")
+}
+
+// The exhausted retry names its attempts in a typed field and still
+// matches the sentinel and reaches the last attempt's failure.
+func TestLockRetriesExhaustedErrorUnwrapsToTheSentinelAndTheLastFailure(t *testing.T) {
+	last := &pgconn.PgError{Code: codeLockNotAvailable}
+	err := rolledBack(&LockRetriesExhaustedError{Schema: "app", Table: "orders", Attempts: 2, Last: last})
+
+	exhausted, ok := errors.AsType[*LockRetriesExhaustedError](err)
+	require.True(t, ok)
+	assert.Equal(t, 2, exhausted.Attempts)
+	require.ErrorIs(t, err, ErrLockRetriesExhausted)
+	require.ErrorIs(t, err, ErrCutoverRolledBack)
+	pgErr, ok := errors.AsType[*pgconn.PgError](err)
+	require.True(t, ok)
+	assert.Equal(t, codeLockNotAvailable, pgErr.Code)
+}
+
 // Only the two SQLSTATEs a bounded lock acquisition is designed to end in
 // are retried: lock_timeout expiry and a deadlock the server broke. A
 // statement timeout, a refusal, or a plain error ends the loop, because

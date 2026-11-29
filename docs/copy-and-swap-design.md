@@ -650,10 +650,22 @@ reads of `pg_locks` 200 ms apart, and a transaction seen holding `ACCESS SHARE`,
 - **Every swap attempt.** Each attempt waits for at most its own `lock_timeout`, the time it would
   otherwise spend in the queue. An attempt whose holder outlasts that begins no transaction and
   counts as a failed attempt, so the attempts and backoffs bound the cutover as before, and
-  `ErrLockRetriesExhausted` wraps the last holder's error. This covers a quiesced run, a caller
+  `ErrLockRetriesExhausted` (through `*LockRetriesExhaustedError`) wraps the last holder's error. This covers a quiesced run, a caller
   of `Cutover`, and a holder that arrives after a live run's capture ended.
 
 While a run waits, its tracker carries `detail.lock_holder_wait` naming the holder's backend.
+
+**The budget is the operator's.** `LockAttempts` (1 to `schemachange.MaxLockAttempts`, 10;
+default 5) and the cutover's `lock_timeout` (default 3 s, shorter than the swap's
+`statement_timeout`, which a lock wait would otherwise hit first and end the attempts unretried)
+reach the swap from `migrate.CopySwapOptions.CutoverLockAttempts` and `CutoverLockTimeout`, and on
+the CLI from `--cutover-attempts` and the shared `--lock-timeout`, the same lock budget every
+native step runs under. They set both the live run's window and each attempt's wait, so one pair
+of numbers says how long a reader-blocked cutover lasts: 2 × 1 s plus a 0.5 s backoff stops one in
+2.5 s. The backoff stays the engine's: it only spaces the attempts, and the attempts and the lock
+timeout already set the window. An exhausted swap returns `*LockRetriesExhaustedError`, which
+names its attempts and matches `ErrLockRetriesExhausted`. The budget is not checkpointed: it is a
+property of each run, and a resume may pass another.
 
 **Why.** A `LOCK TABLE` behind a reader waits at the head of the lock queue, and every reader and
 writer arriving after it waits behind the request, so each attempt stalled the application for
@@ -673,8 +685,8 @@ the stream would go unconfirmed for the whole wait and every change of it would 
 drain under `ACCESS EXCLUSIVE`. Restarting the capture between attempts would keep it running but
 reopens the stream per attempt for no gain over waiting before the capture ends.
 
-**Where enforced.** `pkg/schemachange` (`awaitSwapLocks`, `Runner.awaitCutoverLocks`) over
-`pkg/executor` (`AwaitAccessExclusive`); LK-2.
+**Where enforced.** `pkg/schemachange` (`awaitSwapLocks`, `Runner.awaitCutoverLocks`, and the
+budget's bounds in `CutoverOptions.validate`) over `pkg/executor` (`AwaitAccessExclusive`); LK-2.
 
 ## Live verification
 
