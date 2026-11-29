@@ -817,9 +817,11 @@ the parent's foreign key, which adopts them, in one brief transaction. `migrate 
 (`migrate.Run`) routes a lone named `ADD FOREIGN KEY` on a partitioned table to it before
 PostgreSQL 18, and `migrate.RunDesired` runs a foreign key a desired file adds as it when the
 build admits its shape ([design](partitioned-foreign-key-design.md#routing-from-a-desired-file)); a library caller may call it directly,
-`AdmitPartitionedForeignKeyShape` checks a statement's shape without a connection, and
-`AdmitPartitionedForeignKey` runs the build's checks of the referenced table and the partition
-tree in one bounded catalog read, without the table lock. The design is in
+`NeedsPartitionedForeignKeyBuild` reads, without the table lock, whether the server needs the
+build at all (false from PostgreSQL 18, where the ordinary `NOT VALID` then `VALIDATE` steps
+add the foreign key), `AdmitPartitionedForeignKeyShape` checks a statement's shape without a
+connection, and `AdmitPartitionedForeignKey` runs the build's checks of the referenced table
+and the partition tree in one bounded catalog read, without the table lock. The design is in
 [partitioned-foreign-key-design](partitioned-foreign-key-design.md).
 
 It stops at the first error and keeps every partition's foreign key, and **running the same
