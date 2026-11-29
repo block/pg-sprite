@@ -1,12 +1,10 @@
 package schemadiff_test
 
 import (
-	"errors"
 	"fmt"
 	"testing"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -51,9 +49,9 @@ func TestListEnumTypes(t *testing.T) {
 }
 
 // An enum type an extension owns comes with its extension, so it is not
-// listed. Only the extension's owner may add a type to it: a server whose
-// admin connection does not own the extensions it creates refuses, and the
-// test is skipped there.
+// listed. Only the extension's owner may add a type to it, so the test uses
+// lo, a trusted extension the creating role owns. Supabase installs citext
+// as its own superuser instead, which the test role cannot act as.
 func TestListEnumTypesLeavesOutExtensionMembers(t *testing.T) {
 	// An extension is database-wide, so this test has a database of its own.
 	pool, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: testutil.NewDatabase(t, testutil.StartPostgres(t))})
@@ -65,12 +63,8 @@ func TestListEnumTypesLeavesOutExtensionMembers(t *testing.T) {
 	_, err = pool.Exec(t.Context(), fmt.Sprintf(`
 		CREATE TYPE %[1]s.status AS ENUM ('new');
 		CREATE TYPE %[1]s.owned AS ENUM ('a');
-		CREATE EXTENSION citext WITH SCHEMA %[1]s;`, qualified))
-	require.NoError(t, err)
-	_, err = pool.Exec(t.Context(), fmt.Sprintf(`ALTER EXTENSION citext ADD TYPE %s.owned`, qualified))
-	if pgErr, ok := errors.AsType[*pgconn.PgError](err); ok && pgErr.Code == "42501" {
-		t.Skip("adding a type to an extension needs the extension's owner; the server refused")
-	}
+		CREATE EXTENSION lo WITH SCHEMA %[1]s;
+		ALTER EXTENSION lo ADD TYPE %[1]s.owned;`, qualified))
 	require.NoError(t, err)
 
 	types, err := schemadiff.ListEnumTypes(t.Context(), pool, schema)
