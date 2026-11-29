@@ -88,19 +88,9 @@ func ParseUniqueIndex(def string) (UniqueKey, error) {
 // primary key from its definition as pg_get_constraintdef prints it, such
 // as "UNIQUE (sku)" or "PRIMARY KEY (id)".
 func ParseUniqueConstraint(def string) (UniqueKey, error) {
-	node, err := parseSingle("ALTER TABLE t ADD " + def)
+	con, err := parseKeyConstraint(def)
 	if err != nil {
-		return UniqueKey{}, fmt.Errorf("parse constraint %q: %w", def, err)
-	}
-	cmds := node.GetAlterTableStmt().GetCmds()
-	if len(cmds) != 1 {
-		return UniqueKey{}, fmt.Errorf("%w: %q", ErrNotUniqueKey, def)
-	}
-	con := cmds[0].GetAlterTableCmd().GetDef().GetConstraint()
-	switch con.GetContype() {
-	case pganalyze.ConstrType_CONSTR_UNIQUE, pganalyze.ConstrType_CONSTR_PRIMARY:
-	default:
-		return UniqueKey{}, fmt.Errorf("%w: %q", ErrNotUniqueKey, def)
+		return UniqueKey{}, err
 	}
 	key := UniqueKey{
 		Method:            "btree",
@@ -113,6 +103,26 @@ func ParseUniqueConstraint(def string) (UniqueKey, error) {
 		key.Columns = append(key.Columns, UniqueKeyColumn{Column: k.GetString_().GetSval()})
 	}
 	return key, nil
+}
+
+// parseKeyConstraint parses a unique constraint or primary key definition
+// as pg_get_constraintdef prints it, and refuses any other constraint.
+func parseKeyConstraint(def string) (*pganalyze.Constraint, error) {
+	node, err := parseSingle("ALTER TABLE t ADD " + def)
+	if err != nil {
+		return nil, fmt.Errorf("parse constraint %q: %w", def, err)
+	}
+	cmds := node.GetAlterTableStmt().GetCmds()
+	if len(cmds) != 1 {
+		return nil, fmt.Errorf("%w: %q", ErrNotUniqueKey, def)
+	}
+	con := cmds[0].GetAlterTableCmd().GetDef().GetConstraint()
+	switch con.GetContype() {
+	case pganalyze.ConstrType_CONSTR_UNIQUE, pganalyze.ConstrType_CONSTR_PRIMARY:
+		return con, nil
+	default:
+		return nil, fmt.Errorf("%w: %q", ErrNotUniqueKey, def)
+	}
 }
 
 // Enforces reports whether k rejects every pair of rows that dropped

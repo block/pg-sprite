@@ -72,7 +72,7 @@ func (c *MigrateCmd) run(ctx context.Context, out io.Writer) error {
 				return emitErr
 			}
 		}
-		return runErr
+		return printedRunError(v, runErr)
 	}
 	return c.emit(out, v)
 }

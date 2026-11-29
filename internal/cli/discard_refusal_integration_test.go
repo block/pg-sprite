@@ -80,12 +80,12 @@ func (f discardFixture) deleteRows(t *testing.T) {
 	require.NoError(t, err)
 }
 
-// With no checkpoint row, the discard drops the shadow first and then
-// meets the slot a walsender holds, which it drops only as the reaper
-// would, so it leaves it. The shadow is gone, so the report is stopped,
-// not refused: exit 1 with cause slot-active, naming the shadow. The slot
-// and its publication stand.
-func TestDiscardOfAHeldUnrecordedSlotStopsAfterTheShadow(t *testing.T) {
+// With no checkpoint row, the discard finds the run's slot held by a
+// walsender before it drops anything. The slot is its holder's, so the
+// discard is refused, exit 2 with cause slot-active, and the shadow, the
+// slot, and its publication all stand for a discard once the holder lets
+// go.
+func TestDiscardOfAHeldUnrecordedSlotIsRefusedBeforeTheShadow(t *testing.T) {
 	f := newDiscardFixture(t, testutil.StartPostgresWithSettings(t, "wal_level=logical", "wal_sender_timeout=2s"))
 	stopped := f.stopRetypeAt(t, checkpoint.PhaseCatchingUp, false)
 	f.deleteRows(t)
@@ -93,14 +93,13 @@ func TestDiscardOfAHeldUnrecordedSlotStopsAfterTheShadow(t *testing.T) {
 
 	report, err := runDiscard(t, f.url, f.table())
 	require.Error(t, err)
-	assert.NotErrorIs(t, err, verdict.ErrRefused, "a discard that dropped something exits 1, not 2")
-	assert.ErrorIs(t, err, decode.ErrSlotActive)
-	assert.Equal(t, discardOutcomeStopped, report.Outcome)
+	assert.ErrorIs(t, err, verdict.ErrRefused, "a discard that dropped nothing exits 2")
+	assert.Equal(t, discardOutcomeRefused, report.Outcome)
 	assert.Equal(t, discardCauseSlotActive, report.Cause)
-	assert.Equal(t, stopped.ShadowTable, report.Shadow)
+	assert.Empty(t, report.Shadow)
 	assert.Empty(t, report.Slot)
 	assert.Empty(t, report.Publication)
-	assert.False(t, f.relationPresent(t, stopped.ShadowTable))
+	assert.True(t, f.relationPresent(t, stopped.ShadowTable), "the shadow stands: nothing was dropped")
 	assert.True(t, slotPresent(t, f.pool, stopped.SlotName), "a held slot is its holder's")
 	assert.True(t, publicationPresent(t, f.pool, stopped.PublicationName))
 }

@@ -129,6 +129,45 @@ func TestExecuteBlockingPartitionedIndexDropRefusesDrift(t *testing.T) {
 	}
 }
 
+// The old index of a replaced partitioned index is dropped only while its
+// replacement is a valid index of the table with the definition the plan
+// built: read under the table's lock, a replacement that is gone, invalid
+// because a partition lacks its index, or built with another definition
+// refuses the drop, and the old index and its partition indexes stay.
+func TestExecuteReplacedBlockingPartitionedIndexDropChecksTheReplacement(t *testing.T) {
+	const built = "CREATE INDEX events_kind_idx_new ON ONLY events USING btree (kind, id)"
+	for _, tc := range []struct {
+		name, replacement string
+		drift             bool
+	}{
+		{name: "a replacement that is gone", drift: true},
+		{name: "an invalid replacement", replacement: "CREATE INDEX events_kind_idx_new ON ONLY %s.events (kind, id)", drift: true},
+		{name: "a replacement with another definition", replacement: "CREATE INDEX events_kind_idx_new ON %s.events (id)", drift: true},
+		{name: "the replacement the plan built", replacement: "CREATE INDEX events_kind_idx_new ON %s.events (kind, id)"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pool, schema := newPool(t)
+			definition := seedPartitionedKindIndex(t, pool, schema)
+			if tc.replacement != "" {
+				_, err := pool.Exec(t.Context(), fmt.Sprintf(tc.replacement, schema))
+				require.NoError(t, err)
+			}
+			before := schemaIndexes(t, pool, schema)
+
+			_, err := executor.ExecuteReplacedBlockingPartitionedIndexDrop(t.Context(), pool, schema, "events", "events_kind_idx", definition,
+				schemadiff.IndexReplacement{Index: "events_kind_idx_new", Def: built}, blockingDropBudget)
+			if tc.drift {
+				require.ErrorIs(t, err, executor.ErrReplacementIndexDrift)
+				assert.Equal(t, before, schemaIndexes(t, pool, schema), "nothing was dropped")
+				return
+			}
+			require.NoError(t, err)
+			assert.NotContains(t, schemaIndexes(t, pool, schema), "events_kind_idx")
+			assert.Contains(t, schemaIndexes(t, pool, schema), "events_kind_idx_new")
+		})
+	}
+}
+
 // A session holding ACCESS SHARE on one partition keeps the parent's lock
 // from being granted: the request ends at the lock budget, as a lock
 // budget error, and nothing is dropped.

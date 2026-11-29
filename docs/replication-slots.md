@@ -160,6 +160,19 @@ the cause as `cause`, so a wrapper routes on those fields rather than on the det
 | `wal-retained` | Retained WAL | Over the ceiling for longer than the server's release interval plus a cycle | pg-sprite keeps up, but an open transaction pins the WAL, or the cluster writes more than the ceiling holds in 15–30 seconds. |
 | `wal-retained-hard-limit` | Retained WAL | One reading over three times the ceiling, before that grace has passed | The same as `wal-retained`, too far over to wait. |
 
+The verdict's detail leads with one line naming the slot, the WAL it holds, and the ceiling,
+then gives the rerun that resumes the run, with a suggested ceiling spelled as the flag takes
+it, and what the cause means. With `--json` the same figures are in a `slot_lag` object:
+`slot`, `retained_bytes`, `unconfirmed_bytes`, `ceiling_bytes`, `suggested_ceiling_bytes`, and
+`resumable`. The suggested ceiling is twice the WAL the slot retained, never below twice the
+ceiling that stopped the run, rounded up to a power of two. A resume is refused while the slot
+holds more unconfirmed WAL than its ceiling (`resume-slot-backlog`), and the retained WAL is at
+least the unconfirmed WAL, so the suggestion clears that check with as much again to spare for
+what the source writes while the run is stopped and while the resumed stream reads through the
+backlog. It is a starting point, not a guarantee: a source that keeps writing faster than the
+stream reads can stop the resume again, and an open transaction holding the WAL holds it under
+any ceiling until it ends.
+
 The ceiling does three other things:
 
 - **It paces the copy.** A live run holds its copy back while unconfirmed WAL is over a quarter
@@ -196,7 +209,7 @@ Before you start:
 | Ctrl-C or `SIGTERM`, once | Stops the run cleanly: saves the copy's progress and exits. The slot stays. | Pausing a run. Resume soon. |
 | Run the same command again | Resumes from the saved progress and drains the slot; a slot already holding more unconfirmed WAL than the ceiling is refused first (`resume-slot-backlog`). | After a stop whose detail says the same statement resumes. A divergence stop, or a data fault the run could not abandon, stops again on a rerun; its detail says to use `--restart`. After a `stream-behind` stop, raise `--slot-lag-ceiling` too. |
 | `--restart SCHEMA.TABLE` | Discards the shadow, the slot, and the saved progress, then runs from the beginning in the same command, with a new copy and a new slot. | Starting over. On a volume that is nearly full, drop the slot by hand or discard the run instead: `--restart` starts filling it again at once. |
-| `pg-sprite discard SCHEMA.TABLE` | Drops the stopped run's shadow, slot and publication, and saved progress, and does not run the change. Refused while a run holds the table and once the swap has committed. | Abandoning the change, or freeing the WAL and the shadow's disk when you will not run it soon. |
+| `pg-sprite discard SCHEMA.TABLE` | Drops the stopped run's shadow, slot and publication, and saved progress, and does not run the change, also after the table was dropped. Refused while a run holds the table and once the swap has committed. | Abandoning the change, or freeing the WAL and the shadow's disk when you will not run it soon. |
 | `pg-sprite reap` | Drops `pgsprite_` slots no in-flight run owns. Never touches a slot a run's row names. | Cleaning up after a run that ended before its row was written, or whose cleanup did not finish. |
 | `pg_drop_replication_slot('<name>')` | Drops a stopped run's slot by hand. The server frees the WAL at its next checkpoint; the shadow and saved progress stay. | Disk is running out and you cannot resume now. |
 | `max_slot_wal_keep_size` (server) | PostgreSQL's own hard limit for every slot on the server. | A backstop above the run's own hard limit: more than three times the ceiling plus a catch-up cycle of the cluster's WAL (`decode.RetainedHardLimit` gives the first figure). Set lower, it invalidates healthy runs, which then reconcile and compare every chunk. It invalidates any slot past it, not only pg-sprite's. |
@@ -232,8 +245,12 @@ FROM pgsprite.pgsprite_checkpoint
 ORDER BY updated_at DESC;
 ```
 
-`pg-sprite status` lists the pg-sprite sessions running now; a live run's stream shows as a
-`START_REPLICATION SLOT pgsprite_…` query.
+`pg-sprite status` lists the pg-sprite sessions running now, where a live run's stream shows as a
+`START_REPLICATION SLOT pgsprite_…` query, and then every run with a checkpoint row that has not
+finished: its table, phase, slot, `wal_status`, and retained WAL, whether a session is running it,
+and, for a stopped run, the resume and `pg-sprite discard` commands
+([Find stopped copy-and-swap runs](cli.md#find-stopped-copy-and-swap-runs)).
+`pg-sprite reap --dry-run` names the table whose run owns each slot it keeps.
 
 ### The run stopped at the ceiling
 
@@ -270,14 +287,18 @@ holding WAL while you decide.
      under the ceiling can still stop `stream-behind` once the cluster's writes add to it.
      Once the write rate drops, resume with a higher ceiling, with margin above the
      slot's `unconfirmed` as [Check the slot](#check-the-slot) reads it at the resume, not the
-     figure in the detail: the stopped slot keeps adding the cluster's writes to it. Do this only
+     figure in the detail: the stopped slot keeps adding the cluster's writes to it. The
+     ceiling the detail spells is twice the WAL the slot retained, which covers that growth
+     until the cluster has written as much again. Do this only
      if the volume has room. Otherwise drop the slot by hand, which keeps the shadow and the saved
      progress and gives the next run a fresh slot with nothing unconfirmed, or start over with
      `--restart`, which drops the slot and the WAL it holds and is checked against `--free-disk`
      as a fresh run (see [Free the WAL](#free-the-wal-resume-drop-the-slot-or-start-over)).
    - `wal-retained` or `wal-retained-hard-limit` with the transaction ended: resume as is.
    - Either one with no transaction to blame: the cluster writes more than the ceiling holds.
-     Resume with a higher ceiling, above the retained WAL the detail reports:
+     Resume with a higher ceiling, above the retained WAL the detail reports; the ceiling the
+     detail spells (`slot_lag.suggested_ceiling_bytes` with `--json`) is twice it, rounded up
+     to a power of two:
 
    ```sh
    pg-sprite migrate --copy-and-swap --free-disk 50GiB --slot-lag-ceiling 4GiB \
@@ -309,8 +330,10 @@ starts a new copy and a new slot in the same command.
 
 To drop a stopped run's slot by hand, first confirm no run is going:
 
-- `pg-sprite status` shows no `START_REPLICATION SLOT` query for the slot, and the checkpoint
-  row's `updated_at` (the query in [Check the slot](#check-the-slot)) has stopped advancing.
+- `pg-sprite status`, run against the primary (on a standby it reports the runs as unknown),
+  shows no `START_REPLICATION SLOT` query for the slot and lists the run as
+  `stopped`, not `running`, and the checkpoint row's `updated_at` (its `last saved` time, or the
+  query in [Check the slot](#check-the-slot)) has stopped advancing.
 - The slot reads `active = false`:
 
   ```sql
@@ -356,7 +379,13 @@ pg-sprite discard public.orders
 It is refused while a run holds the table, so stop a run that is still going first, and once
 the swap has committed, when the change is already live and the same `migrate` command
 finishes it ([Abandon a stopped copy-and-swap run](cli.md#abandon-a-stopped-copy-and-swap-run)).
-A library caller discards with `Runner.Discard`, which the command calls.
+It works after the table itself was dropped too: the slot's name derives from the
+database, schema, and table names, so `pg-sprite discard public.orders` still finds and drops
+the slot, its publication (which `DROP TABLE` leaves publishing nothing), the shadow, and the
+row. Only this discard drops a pg-sprite publication that publishes no table, since only it has
+proven the table gone; `reap`, `--restart`, and a discard of a table that stands refuse one, as
+an operator emptying it by hand leaves it the same way. A library caller discards with `Runner.Discard`, which the command calls, or with
+`Runner.DiscardGone` for a table that no longer exists.
 
 ### The volume is already full
 
@@ -411,7 +440,9 @@ pg-sprite reap             # drop the orphans and their publications
 
 `reap` keeps a slot an in-flight row names, a slot a process holds, and any `pgsprite_` slot the
 engine did not create, so it never frees a stopped run's slot. It drops slots and publications
-only: shadow tables, checkpoint rows, and table data are never touched. Free a stopped run's slot by resuming,
+only: shadow tables, checkpoint rows, and table data are never touched. An orphan whose
+publication publishes no table, as `DROP TABLE` leaves it, loses its slot and keeps the
+publication; `pg-sprite discard SCHEMA.TABLE` of the dropped table drops it. Free a stopped run's slot by resuming,
 dropping it by hand, or `--restart`, as above. The full report is in
 [cli.md](cli.md#drop-orphan-slots).
 
@@ -424,7 +455,9 @@ decisions as this page, from typed errors rather than the CLI's prose:
   and `Cause.RetainsWAL()` is true for the two where a transaction or the write rate pins the
   WAL, the ones whose remedy is to look for the transaction, then raise the ceiling. The
   `pkg/migrate` verdict for the stop is `failed` with code `executor.CodeSlotLagExceeded`
-  (`slot-lag-exceeded`) and the same cause token in `Verdict.Cause`.
+  (`slot-lag-exceeded`) and the same cause token in `Verdict.Cause`; `Verdict.SlotLag` carries
+  the error's figures and the suggested ceiling (`SuggestedCeilingBytes`), for a host that offers
+  its own users the resume.
 - A lost slot is a `*decode.SlotLostError`, matched with `errors.Is(err, decode.ErrSlotLost)`;
   the next run reconciles.
 - A resume refused because the old stream still holds the slot carries the refusal cause

@@ -9,6 +9,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/block/pg-sprite/pkg/dbconn"
 	"github.com/block/pg-sprite/pkg/executor"
 	"github.com/block/pg-sprite/pkg/preflight"
 	"github.com/block/pg-sprite/pkg/statement"
@@ -104,6 +105,8 @@ func partitionedKeyDetail(rep executor.PartitionedKeyReport) string {
 // that nothing changed nor what remains; it says earlier steps may have
 // committed and how to find out, and that running the same statement again
 // resumes from whatever the build had finished.
+// A lock session that cannot read when it started stops the build before
+// its lock is taken, so that detail says the build created nothing.
 func partitionedKeyFailureVerdict(st statement.Statement, err error) verdict.Verdict {
 	v := verdict.Verdict{
 		Outcome:   verdict.OutcomeFailed,
@@ -114,6 +117,10 @@ func partitionedKeyFailureVerdict(st statement.Statement, err error) verdict.Ver
 	if _, commitUnknown := errors.AsType[*executor.CommitOutcomeUnknownError](err); commitUnknown {
 		v.Detail = fmt.Sprintf("outcome unknown: a COMMIT did not return success, so whether the last step of the partitioned key build committed "+
 			"cannot be established from the client; inspect the constraints and indexes of %s and its partitions, then run the same statement again to resume", v.Table)
+		return v
+	}
+	if errors.Is(err, dbconn.ErrSessionStartHidden) {
+		v.Detail = sessionStartHiddenDetail("partitioned key build")
 		return v
 	}
 	v.Detail = fmt.Sprintf("the partitioned key build stopped before it finished; steps before the stop may have committed, "+

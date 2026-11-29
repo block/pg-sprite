@@ -130,8 +130,9 @@ type Options struct {
 	// ADD PRIMARY KEY, or ADD UNIQUE on a partitioned table, or an ADD
 	// FOREIGN KEY on one before PostgreSQL 18, takes the parent's table lock
 	// on a session of its own, and so does a row security change through
-	// [RunRowSecurity] or [RunReviewedRowSecurity]. It must reach the database the pool was
-	// dialed with, which the run proves before it opens anything; a run that
+	// [RunRowSecurity], [RunReviewedRowSecurity], or
+	// [RunReviewedCreateWithRowSecurity]. It must reach the database the
+	// pool was dialed with, which the run proves before it opens anything; a run that
 	// needs it and finds it unset
 	// returns [ErrConnectionRequired]. The CLI always sets it. A statement
 	// that needs no dedicated session never reads it.
@@ -143,11 +144,14 @@ type Options struct {
 	// (applier.CatchupOptions.Logger lists them).
 	Logger *slog.Logger
 
-	// Audit receives the force-override audit record; nil discards it.
-	// The verdict's Forced field is the machine-readable record and is
-	// always set, so the run's outcome never depends on this logger; the
-	// CLI wires an always-on stderr handler here so an operator's
-	// deliberate safety override is visible even without diagnostics.
+	// Audit receives the operator records; nil discards them. A deliberate
+	// safety override (the force, destructive, blocking, block-writes, and
+	// restart acknowledgements) is recorded at Warn, and a resumed
+	// copy-and-swap run at Info. The verdict's Forced field is the
+	// machine-readable record of an override and is always set, so the
+	// run's outcome never depends on this logger; the CLI wires an
+	// always-on stderr handler here so these records are visible even
+	// without diagnostics.
 	Audit *slog.Logger
 
 	// Progress, when set, is the tracker the whole call reports to, for the
@@ -416,11 +420,13 @@ func runStatement(ctx context.Context, pool *pgxpool.Pool, st statement.Statemen
 	// audit line: an acknowledgement is audited only by a run that acts on
 	// it, and the closed route acts on nothing. copyAndSwap keeps its own
 	// gate for callers that reach it directly.
-	if routesToClosedCopySwap(rs, opts) {
+	if refusesClosedCopySwap(rs, resumes, opts) {
 		return copySwapNotEnabledVerdict(st), nil
 	}
-	if resumes && !opts.CopySwap.Enabled {
-		return copySwapNotEnabledVerdict(st), nil
+	if resumes {
+		if v, refused, err := refuseOtherModeRun(st, stopped, opts); refused || err != nil {
+			return v, err
+		}
 	}
 	if opts.CopySwap.Restart != "" {
 		auditRestart(opts.audit(), st)
@@ -430,9 +436,15 @@ func runStatement(ctx context.Context, pool *pgxpool.Pool, st statement.Statemen
 	if resumes {
 		// The stopped run's statement goes back to the route that started
 		// it, Options.Force included: the override chooses a native attempt
-		// over a shadow table, and this change already has one.
-		logger.Debug("stopped copy-and-swap run found; resuming it",
-			"phase", string(stopped.cp.Phase), "route", string(classified.Route))
+		// over a shadow table, and this change already has one. The resume
+		// is an operator record, not a diagnostic: a run that picks up
+		// another run's shadow and slot says so without --debug. The row
+		// was read without the table lock, so the record names the attempt:
+		// the lock and the preflight that follow decide whether it goes
+		// ahead, and a refusal reports its own verdict.
+		opts.audit().Info("attempting to resume a stopped copy-and-swap run",
+			"schema", st.Schema(), "table", st.Table(), "phase", stopped.cp.Phase.String(),
+			"last_saved", stopped.cp.UpdatedAt, "route", string(classified.Route))
 		v, err = copyAndSwap(ctx, pool, st, opts, step, logger)
 	} else {
 		v, err = dispatch(ctx, pool, st, canonical, rs, opts, step, adopts, validates, dropped, logger)

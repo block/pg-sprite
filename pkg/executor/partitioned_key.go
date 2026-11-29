@@ -117,7 +117,8 @@ const maxPartitionedKeyPasses = 5
 // dedicated session dials, the same Config the pool was made from. Under the
 // lock it:
 //
-//  1. refuses a key that lacks a partition key column
+//  1. refuses a key that lacks a partition key column or meets one under
+//     another collation or equality operator than the partition key's
 //     (*UniqueIndexPartitionKeyError), a parent that already has a different
 //     constraint under the name, an index under it, or, for a primary key,
 //     another primary key (ErrPartitionedKeyParentConflict), and a primary

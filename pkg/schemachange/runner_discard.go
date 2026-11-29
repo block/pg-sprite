@@ -83,8 +83,16 @@ func (d Discarded) Nothing() bool {
 //     as resume-slot-foreign and left. A held slot is refused with an
 //     error wrapping decode.ErrSlotActive and left; a slot of the name
 //     that is not this database's logical slot is not the engine's and is
-//     left. Nothing found is the zero Discarded with Schema and Table set,
-//     whose Nothing is true, and no error.
+//     left. Both refusals are first judged before anything is dropped,
+//     from the catalog reading that found the leftovers and a read of
+//     every table's rows, so a slot another table's row names or a
+//     process holds when the discard starts is refused with the shadow
+//     and the fence still standing. Those readings are not under the
+//     slot's lock, so both are judged again at the slot: a row saved or a
+//     holder attached in between is refused there, after the shadow and
+//     the fence are gone, and reported beside them. Nothing found is the
+//     zero Discarded with Schema and Table set, whose Nothing is true,
+//     and no error.
 //
 // A slot is dropped over a replication connection, so a discard that
 // finds one refuses a shape whose privilege proof did not verify
@@ -97,6 +105,18 @@ func (d Discarded) Nothing() bool {
 // before its publication). RowPhase is set only once the row is deleted.
 // A lost table lock is reported as shadow-lock-lost, and a nil pool as
 // ErrInvariantViolation before the lock is taken.
+//
+// The table lock is released before Discard returns. A release that fails
+// after a discard that completed is returned as ErrLockReleaseFailed
+// wrapping the release's error, beside a Discarded that names everything
+// dropped: the discard is done and only the release failed. A release
+// that fails after a discard that itself failed is joined with that
+// error without the sentinel. The lock is a session-level advisory lock:
+// the release closes the lock's session whether or not its unlock
+// succeeded, and PostgreSQL lets go of a session's advisory locks when
+// the session ends, so the lock is free once the server sees the session
+// gone; until then another Discard or Run of the table is refused with
+// the *dbconn.TableLockHeldError, never left waiting.
 func (r *Runner) Discard(ctx context.Context, pool *pgxpool.Pool, shape preflight.CopySwapShape) (discarded Discarded, err error) {
 	if err := checkProof(shape); err != nil {
 		return Discarded{}, err
@@ -104,7 +124,15 @@ func (r *Runner) Discard(ctx context.Context, pool *pgxpool.Pool, shape prefligh
 	if pool == nil {
 		return Discarded{}, fmt.Errorf("%w: a discard requires a pool", ErrInvariantViolation)
 	}
-	schema, table := shape.Schema(), shape.Table()
+	return r.underDiscardLock(ctx, shape.Schema(), shape.Table(), func(lock *dbconn.TableLockSession) (Discarded, error) {
+		return r.discard(ctx, pool, lock, shape)
+	})
+}
+
+// underDiscardLock runs discard under the table's lock, taken by the
+// table's names and released before it returns, as Discard documents for
+// both kinds of discard.
+func (r *Runner) underDiscardLock(ctx context.Context, schema, table string, discard func(*dbconn.TableLockSession) (Discarded, error)) (discarded Discarded, err error) {
 	// INV: LK-1 — the discard holds the run's lock, so it cannot overlap a
 	// run on the table; a held lock is refused at once, never waited for.
 	lock, err := dbconn.AcquireTableLock(ctx, r.cfg, schema, table)
@@ -117,14 +145,46 @@ func (r *Runner) Discard(ctx context.Context, pool *pgxpool.Pool, shape prefligh
 		if lock.Err() == nil {
 			releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), dbconn.DefaultConnectTimeout)
 			defer cancel()
-			err = errors.Join(err, lock.Release(releaseCtx))
+			err = joinDiscardRelease(err, schema, table, lock.Release(releaseCtx))
 		}
 	}()
-	discarded, err = r.discard(ctx, pool, lock, shape)
+	discarded, err = discard(lock)
 	if err != nil {
 		return discarded, lockLossCause(lock, fmt.Errorf("discard %s.%s: %w", schema, table, err))
 	}
 	return discarded, nil
+}
+
+// ErrLockReleaseFailed reports a Runner.Discard that completed — everything
+// its Discarded names is dropped, and nothing it found is left — whose
+// release of the table lock afterwards failed. It wraps the release's own
+// error. A discard that itself failed returns its own error joined with
+// the release's, without this sentinel, so errors.Is(err,
+// ErrLockReleaseFailed) never makes a partial discard read as complete.
+// Nor does a release that found the lock no longer held: the exclusion
+// the drops relied on had lapsed, so that release is reported as the
+// dbconn.ErrInvariantViolation it is, without this sentinel.
+var ErrLockReleaseFailed = errors.New("discard completed; releasing the table lock failed")
+
+// joinDiscardRelease folds the table lock's release error into the
+// discard's outcome: a release failure after a discard that completed is
+// ErrLockReleaseFailed, unless the release found the lock not held, and
+// one after a discard that failed is joined with the discard's error as
+// it stands.
+func joinDiscardRelease(discardErr error, schema, table string, releaseErr error) error {
+	if releaseErr == nil {
+		return discardErr
+	}
+	released := fmt.Errorf("release table lock for %s.%s: %w", schema, table, releaseErr)
+	if discardErr != nil {
+		return errors.Join(discardErr, released)
+	}
+	// INV: LK-1 — a lock not held at the release means the discard's drops
+	// may have run without the exclusion, which is not a completed discard.
+	if errors.Is(releaseErr, dbconn.ErrInvariantViolation) {
+		return fmt.Errorf("discard %s.%s: %w", schema, table, released)
+	}
+	return fmt.Errorf("discard %s.%s: %w: %w", schema, table, ErrLockReleaseFailed, releaseErr)
 }
 
 // discard reads the table's row under the lock and discards what it
@@ -194,6 +254,9 @@ func (r *Runner) discardLeftovers(ctx context.Context, pool *pgxpool.Pool, lock 
 	if err := requireReplication(shape, found); err != nil {
 		return discarded, err
 	}
+	if err := r.refuseUndroppableOrphan(ctx, shape, found); err != nil {
+		return discarded, err
+	}
 	if found.shadow {
 		if err := r.discardShadow(ctx, pool, lock, shape); err != nil {
 			return discarded, err
@@ -207,7 +270,10 @@ func (r *Runner) discardLeftovers(ctx context.Context, pool *pgxpool.Pool, lock 
 		discarded.WriteFence = true
 	}
 	if found.slot || found.publication {
-		if err := r.discardOrphanSlot(ctx, pool, shape); err != nil {
+		dropIdle := func(ctx context.Context) error {
+			return decode.DropIdleSlot(ctx, r.cfg, pool, shape.DecodingName())
+		}
+		if err := r.discardOrphanSlot(ctx, shape, dropIdle); err != nil {
 			return discarded, err
 		}
 		discarded.Slot, discarded.Publication = found.names(shape)
@@ -219,7 +285,10 @@ func (r *Runner) discardLeftovers(ctx context.Context, pool *pgxpool.Pool, lock 
 // name that no checkpoint row records, the way the reaper drops an orphan:
 // under the engine's lock on the slot's name, after reading every table's
 // rows again for one that names it, and without waiting for a holder.
-func (r *Runner) discardOrphanSlot(ctx context.Context, pool *pgxpool.Pool, shape preflight.CopySwapShape) error {
+// dropIdle is the drop itself, run under the slot's lock: decode.DropIdleSlot
+// for a table that stands, decode.DropIdleSlotOfGoneTable for one proven
+// gone, the only drop that takes the publication DROP TABLE emptied.
+func (r *Runner) discardOrphanSlot(ctx context.Context, shape discardTable, dropIdle func(context.Context) error) error {
 	name := shape.DecodingName()
 	return r.store.WithSlotLock(ctx, r.cfg, name, func(ctx context.Context) error {
 		cp, err := r.store.Inspect(ctx, shape.Schema(), shape.Table())
@@ -241,40 +310,94 @@ func (r *Runner) discardOrphanSlot(ctx context.Context, pool *pgxpool.Pool, shap
 			// INV: ST-3 — the slot's name is a hash, so another table's
 			// run can own the same name; a slot a live row of any table
 			// names is that run's and is left, as the reaper leaves it.
-			foreign := &decode.ForeignStateError{Object: decode.ForeignObjectSlot, Name: name,
-				Detail: "a checkpoint row of another table names it"}
-			return refuse(CauseResumeSlotForeign, []error{foreign}, "slot %s of %s.%s's derived name is another table's run's", name, shape.Schema(), shape.Table())
+			return foreignOrphanSlot(shape)
 		}
 		// INV: ST-3 — an unrecorded slot is dropped only while no process
 		// holds it; a held slot is its holder's and is left as found.
-		if err := decode.DropIdleSlot(ctx, r.cfg, pool, name); err != nil {
+		if err := dropIdle(ctx); err != nil {
 			return fmt.Errorf("discard unrecorded slot %s: %w", name, err)
 		}
 		return nil
 	})
 }
 
+// refuseUndroppableOrphan refuses, before anything is dropped, a slot or
+// publication of the table's derived name that discardOrphanSlot would
+// refuse: one another table's live row names, or a slot a process holds.
+// Both readings are taken without the slot's lock, so they only keep a
+// refusal the catalog already shows from arriving after the shadow and
+// the fence are gone; discardOrphanSlot still judges both again, the row
+// under the slot's lock and the holder at the drop itself, so a row saved
+// or a holder attached after this check is refused there.
+func (r *Runner) refuseUndroppableOrphan(ctx context.Context, shape discardTable, found leftovers) error {
+	if !found.slot && !found.publication {
+		return nil
+	}
+	name := shape.DecodingName()
+	owned, err := r.store.LiveRowNamesSlot(ctx, name)
+	if err != nil {
+		return err
+	}
+	if owned {
+		// INV: ST-3 — another table's live row names the slot: it is that
+		// run's, and the discard drops nothing of this table's either.
+		return foreignOrphanSlot(shape)
+	}
+	if found.held {
+		// INV: ST-3 — a held slot is its holder's; the discard refuses it
+		// and drops nothing, rather than drop the shadow and stop at it.
+		return fmt.Errorf("discard unrecorded slot %s: %w: held by backend %d", name, decode.ErrSlotActive, found.holder)
+	}
+	return nil
+}
+
+// foreignOrphanSlot is the resume-slot-foreign refusal of a slot of the
+// table's derived name that another table's live row names.
+func foreignOrphanSlot(shape discardTable) error {
+	name := shape.DecodingName()
+	foreign := &decode.ForeignStateError{Object: decode.ForeignObjectSlot, Name: name,
+		Detail: "a checkpoint row of another table names it"}
+	return refuse(CauseResumeSlotForeign, []error{foreign}, "slot %s of %s.%s's derived name is another table's run's", name, shape.Schema(), shape.Table())
+}
+
 // requireReplication refuses a discard that would drop a slot under a
-// shape whose privilege proof did not verify replication access: the drop
-// runs on a replication connection, and refusing first keeps a discard
-// from dropping the shadow and then stopping at the slot.
-func requireReplication(shape preflight.CopySwapShape, found leftovers) error {
+// proof that did not verify replication access: the drop runs on a
+// replication connection, and refusing first keeps a discard from
+// dropping the shadow and then stopping at the slot.
+func requireReplication(shape discardTable, found leftovers) error {
 	if !found.slot || shape.LogicalDecoding() {
 		return nil
 	}
-	return fmt.Errorf("%w: discarding %s.%s drops replication slot %s, but the shape's privilege proof did not verify replication access", preflight.ErrCopySwapProofMismatch, shape.Schema(), shape.Table(), shape.DecodingName())
+	return fmt.Errorf("%w: discarding %s.%s drops replication slot %s, but the proof the discard was handed did not verify replication access", preflight.ErrCopySwapProofMismatch, shape.Schema(), shape.Table(), shape.DecodingName())
+}
+
+// discardTable is what a discard reads from either proof it takes: the
+// preflight.CopySwapShape of a table that stands, or the
+// preflight.GoneTable of one since dropped. Both derive the slot and
+// publication name from the table's names alone.
+type discardTable interface {
+	Schema() string
+	Table() string
+	DecodingName() string
+	LogicalDecoding() bool
 }
 
 // leftovers is what the catalog shows under the names a run on the table
 // makes: the shadow, the write fence on the source, and the slot and
-// publication of the table's derived decoding name.
+// publication of the table's derived decoding name. held reports that a
+// process held the slot when it was read, and holder names that process.
 type leftovers struct {
 	shadow, fence, slot, publication bool
+	held                             bool
+	holder                           int32
+	// source is, for a discard of a table no name binds, the qualified
+	// name the run's recorded source now bears, empty when it was dropped.
+	source string
 }
 
 // names returns the slot and publication names found, empty for each the
 // catalog does not show.
-func (l leftovers) names(shape preflight.CopySwapShape) (slot, publication string) {
+func (l leftovers) names(shape discardTable) (slot, publication string) {
 	if l.slot {
 		slot = shape.DecodingName()
 	}
@@ -299,6 +422,22 @@ SELECT EXISTS (
 	  AND NOT tg.tgisinternal
 )`
 
+// WriteFencePresent reports whether schema.table carries a trigger under
+// the write fence's name, of whatever shape: what a discard takes off the
+// table, and what a status reader shows as the fence a stopped run left.
+// A trigger of that name that is disabled, or enabled for origin sessions
+// only, is present; [WriteFenceStands] is the read that answers whether
+// the fence refuses application writes. It is a read and nothing more: it
+// takes no lock, so it decides nothing a write may rest on, and its
+// qualified catalog reads do not depend on db's search_path (CO-9).
+func WriteFencePresent(ctx context.Context, db dbconn.RowQuerier, schema, table string) (bool, error) {
+	var present bool
+	if err := db.QueryRow(ctx, writeFencePresentSQL, schema, table, WriteFenceTrigger).Scan(&present); err != nil {
+		return false, fmt.Errorf("read write fence on %s.%s: %w", schema, table, err)
+	}
+	return present, nil
+}
+
 // publicationPresentSQL reports whether a publication bears the name.
 // Every catalog name is qualified (CO-9).
 const publicationPresentSQL = `
@@ -319,11 +458,19 @@ func (r *Runner) findLeftovers(ctx context.Context, pool *pgxpool.Pool, lock *db
 	if err != nil {
 		return leftovers{}, err
 	}
-	status, slotFound, err := decode.InspectSlot(ctx, pool, shape.DecodingName())
+	return readLeftoverSlot(ctx, pool, shape.DecodingName(), found)
+}
+
+// readLeftoverSlot adds to found the slot of the derived name, which only
+// a slot of the engine's in this database counts as.
+func readLeftoverSlot(ctx context.Context, pool *pgxpool.Pool, name string, found leftovers) (leftovers, error) {
+	status, slotFound, err := decode.InspectSlot(ctx, pool, name)
 	if err != nil {
-		return leftovers{}, fmt.Errorf("inspect slot %s: %w", shape.DecodingName(), err)
+		return leftovers{}, fmt.Errorf("inspect slot %s: %w", name, err)
 	}
 	found.slot = slotFound && status.Own
+	found.held = found.slot && status.Active
+	found.holder = status.ActivePID
 	return found, nil
 }
 
@@ -355,8 +502,8 @@ func (r *Runner) findRelationLeftovers(ctx context.Context, pool *pgxpool.Pool, 
 	if _, found.shadow, err = lookupRelation(ctx, tx, schema, ShadowName(schema, table)); err != nil {
 		return leftovers{}, err
 	}
-	if err := tx.QueryRow(ctx, writeFencePresentSQL, schema, table, WriteFenceTrigger).Scan(&found.fence); err != nil {
-		return leftovers{}, fmt.Errorf("read write fence on %s.%s: %w", schema, table, err)
+	if found.fence, err = WriteFencePresent(ctx, tx, schema, table); err != nil {
+		return leftovers{}, err
 	}
 	if err := tx.QueryRow(ctx, publicationPresentSQL, shape.DecodingName()).Scan(&found.publication); err != nil {
 		return leftovers{}, fmt.Errorf("read publication %s: %w", shape.DecodingName(), err)

@@ -62,6 +62,7 @@ and applies to `insufficient-privileges`, both exit 2. The JSON report schema is
   - [Accepted blocking refusal (`index-statement`) — exit 3](#accepted-blocking-refusal-index-statement--exit-3)
   - [Failed mid-sequence (`execution-failed`) — exit 1](#failed-mid-sequence-execution-failed--exit-1)
   - [Data fault in a copy-and-swap run (`data-fault`) — exit 1](#data-fault-in-a-copy-and-swap-run-data-fault--exit-1)
+  - [Refused: the table changed under a stopped copy-and-swap run (`resume-source-changed`) — exit 2](#refused-the-table-changed-under-a-stopped-copy-and-swap-run-resume-source-changed--exit-2)
   - [Refused: no online rewrite exists (`rewrite-required`) — exit 2](#refused-no-online-rewrite-exists-rewrite-required--exit-2)
   - [Routed to copy-and-swap (`type-rewrite`) — exit 0](#routed-to-copy-and-swap-type-rewrite--exit-0)
   - [Refused: the engine does not carry the operation yet (`backend-unavailable`) — exit 2](#refused-the-engine-does-not-carry-the-operation-yet-backend-unavailable--exit-2)
@@ -174,7 +175,7 @@ in `detail`. The set is closed and pinned by test (`verdict.Reasons()`).
 | `destructive-change` | The change discards live data or structure — a dropped column, constraint, index, or `NOT NULL`. `migrate --alter` runs it only when `--allow-destructive` names the table, and a refused statement that drops a column and adds it back carries the `alter-column-type-in-place` guidance; a desired-state plan that drops anything is refused whole until the run pins the reviewed plan with `--expect-fingerprint` and names its table with `--allow-destructive` ([Apply a reviewed drop](cli.md#apply-a-reviewed-drop), [execution model](execution-model.md)). |
 | `plan-fingerprint-mismatch` | The plan recomputed at execution time does not carry the pinned fingerprint: the plan a reviewer approved is not the plan that would execute, so nothing runs ([execution model](execution-model.md)). Cause `pinned-refused-preview`: the pin is a dry run's refused preview of the plan, which no run executes; pin the plan's own fingerprint, which the detail names. |
 | `declarative-foreign-key` | The desired-state plan drops a foreign key it does not run. Cause `changed-foreign-key`: the file changes the key under the same name on a partitioned table, where the new key cannot be added in the same statement; declare it under a new name. Cause `column-first-foreign-key`: the plan also retypes a column, or drops one beside an added column that may rewrite the table, so it drops the key before the new one is added; apply the column change on its own first, then the foreign key change. Cause `undeclarable-foreign-key`: a desired file cannot declare the key (one into another schema, or onto its own table through a standalone unique index); the plan still shows the statement, and `migrate --alter` runs it. |
-| `copy-and-swap-refused` | The change routes to copy-and-swap and the route's own gates declined it: the run did not open the route (the route is in preview; cause `copy-and-swap-not-enabled`, class `capability-boundary`, raised before the route's preflight runs or anything is written — pass `--copy-and-swap`), a copy-and-swap run stopped on the table keeps any other statement from running (cause `copy-and-swap-run-stopped`, class `environmental` — run the stopped statement again to finish it), the preflight found a table shape or an environment it cannot run against, or a shadow operation refused mid-run to keep an invariant. The verdict's `cause` carries the route's own refusal token (`copy-and-swap-…` from the gate and the preflight, `shadow-…` from the shadow operations) and `class` its routing class; [refusal-classes.md](refusal-classes.md#copy-and-swap-refused-keyed-on-copyswaprefusalcause) lists every cause. A table refused for its shape also carries `causes`: every shape cause it has, the verdict's `cause` first, each an object with `cause`, `class`, `detail` (naming the triggers, foreign keys, views, publications, or other objects behind it), and `next_step`, so one run reports them all ([example](copy-and-swap.md#what-each-run-needs)). A table refused with `copy-and-swap-pk-unsupported` because it has no primary key also carries `"guidance": "add-integer-primary-key"`, and its `detail` links the [steps to add one online](primary-keys.md#add-a-primary-key-online). |
+| `copy-and-swap-refused` | The change routes to copy-and-swap and the route's own gates declined it: the run did not open the route (the route is in preview; cause `copy-and-swap-not-enabled`, class `capability-boundary`, raised before the route's preflight runs or anything is written — pass `--copy-and-swap`), a copy-and-swap run stopped on the table keeps any other statement from running (cause `copy-and-swap-run-stopped`, class `environmental` — run the stopped statement again to finish it, with `--block-writes` when it blocked writes, whose verdict then carries `writes_blocked: true`, or, before its cutover, start it over with `--restart SCHEMA.TABLE` or abandon it with `pg-sprite discard SCHEMA.TABLE`), the preflight found a table shape or an environment it cannot run against, or a shadow operation refused mid-run to keep an invariant. A run whose table was changed by hand while it ran or stood stopped cannot go on: its cutover is refused with `cutover-schema-drift` or `cutover-fidelity-drift`, its resume with `resume-source-changed` (class `environmental`), and the `detail` names the shadow, the fence or the replication slot and publication, and the checkpoint row the run leaves, and the `--restart` and `discard` commands past them. The verdict's `cause` carries the route's own refusal token (`copy-and-swap-…` from the gate and the preflight, `shadow-…` from the shadow operations) and `class` its routing class; [refusal-classes.md](refusal-classes.md#copy-and-swap-refused-keyed-on-copyswaprefusalcause) lists every cause. A table refused for its shape also carries `causes`: every shape cause it has, the verdict's `cause` first, each an object with `cause`, `class`, `detail` (naming the triggers, foreign keys, views, publications, or other objects behind it), and `next_step`, so one run reports them all ([example](copy-and-swap.md#what-each-run-needs)); a `migrate --desired` result refused whole for the table's shape carries the same `causes`, and so does its `--dry-run` for a table in a partition or inheritance tree, the one shape the dry run reads. A table refused with `copy-and-swap-pk-unsupported` because it has no primary key also carries `"guidance": "add-integer-primary-key"`, and its `detail` links the [steps to add one online](primary-keys.md#add-a-primary-key-online). |
 | `create-collision` | The greenfield create plan's table name or a claimed index, constraint-index, or sequence name is occupied. Nothing runs; re-derive the plan against the live catalog to see what holds the name, then drop or rename the occupant, name a constraint's index explicitly, or for a sequence use an explicitly named sequence or a non-serial column — re-planning alone reproduces the refusal. Catalog absence checks handle existing occupants. Duplicate-name SQLSTATEs backstop races for explicit names; for server-chosen names, the probe narrows the race to the time-of-check window, and after the `CREATE TABLE` commits the executor reads the constraint-index and sequence names the table actually owns and compares them against the claimed first-choice names — a name taken inside the window makes the server pick a suffixed replacement, which surfaces as a typed `create-name-mismatch` failure at step 1 with the born table left in place for an operator to rename the relation or drop, then re-diff. |
 
 Two codes that look like refusals are not: `create-name-mismatch` and
@@ -200,7 +201,7 @@ itself.
 ```console
 $ pg-sprite migrate --alter 'ALTER TABLE users ADD COLUMN note text' --dry-run --json
 {
-  "format_version": 37,
+  "format_version": 41,
   "source": "alter",
   "schema": "public",
   "table": "users",
@@ -242,7 +243,7 @@ plans the safer online sequence instead: the decision carries it in
 ```console
 $ pg-sprite migrate --alter 'ALTER TABLE users ADD CONSTRAINT users_email_key UNIQUE (email)' --dry-run --json
 {
-  "format_version": 37,
+  "format_version": 41,
   "source": "alter",
   "schema": "public",
   "table": "users",
@@ -423,11 +424,109 @@ pg-sprite: error: run public.orders: copy-and-swap run on public.orders abandone
 ```
 
 A live copy-and-swap run that its replication slot's lag ceiling stopped fails
-the same way, with `"code": "slot-lag-exceeded"` and a `cause` naming the
-measure that crossed the ceiling: `stream-behind`, `wal-retained`, or
-`wal-retained-hard-limit`. The checkpoint row and the slot stay; the detail
-says how to resume, and a consumer branches on `code` and `cause`, not on the
-detail's wording ([replication slots](replication-slots.md#the-slot-lag-ceiling)).
+with `"code": "slot-lag-exceeded"` and a `cause` naming the measure that
+crossed the ceiling: `stream-behind`, `wal-retained`, or
+`wal-retained-hard-limit`. The checkpoint row and the slot stay. The detail
+leads with one line naming the slot, the WAL it holds, and the ceiling, then
+gives the rerun that resumes the run under a suggested ceiling, what the cause
+means, and how the resume checks the new ceiling against `--free-disk`. The
+`slot_lag` object carries the same figures, so a consumer branches on `code`,
+`cause`, and `slot_lag`, not on the detail's wording
+([replication slots](replication-slots.md#the-slot-lag-ceiling)). The stderr
+line points at the verdict instead of repeating it:
+
+```console
+$ pg-sprite migrate --alter 'ALTER TABLE c200 ALTER COLUMN v TYPE bigint' --copy-and-swap --free-disk 20GiB --slot-lag-ceiling 64MiB
+failed (slot-lag-exceeded)
+  table:     public.c200
+  cause:     wal-retained
+  statement: ALTER TABLE public.c200 ALTER COLUMN v TYPE bigint
+  detail:    stopped: slot pgsprite_9f3b2c71 holds 238.7 MiB of WAL, over the 64 MiB slot-lag ceiling; the checkpoint row and the slot stay.
+             Rerun the same statement with --slot-lag-ceiling 512MiB to resume, or run pg-sprite discard public.c200 to drop the run and free the WAL.
+             The stream kept up (3.1 MiB behind); the server held the WAL back: an open or prepared write transaction on the source (see pg_stat_activity, pg_prepared_xacts), or more writes per release interval than the ceiling holds. Ending such a transaction also lets the run resume under the same ceiling.
+             The resume checks the new ceiling against --free-disk, less the WAL the slot holds; pass the space free now, and leave room for about 3 times the new ceiling, which the slot can reach before the run stops.
+```
+
+```text
+pg-sprite: error: the copy-and-swap run on public.c200 stopped at its slot-lag ceiling (slot-lag-exceeded); the verdict on stdout says how to resume
+```
+
+With `--json` the same stop prints:
+
+```json
+{
+  "outcome": "failed",
+  "cause": "wal-retained",
+  "code": "slot-lag-exceeded",
+  "statement": "ALTER TABLE public.c200 ALTER COLUMN v TYPE bigint",
+  "table": "public.c200",
+  "detail": "stopped: slot pgsprite_9f3b2c71 holds 238.7 MiB of WAL, over the 64 MiB slot-lag ceiling; the checkpoint row and the slot stay.\nRerun the same statement with --slot-lag-ceiling 512MiB to resume, or run pg-sprite discard public.c200 to drop the run and free the WAL.\nThe stream kept up (3.1 MiB behind); the server held the WAL back: an open or prepared write transaction on the source (see pg_stat_activity, pg_prepared_xacts), or more writes per release interval than the ceiling holds. Ending such a transaction also lets the run resume under the same ceiling.\nThe resume checks the new ceiling against --free-disk, less the WAL the slot holds; pass the space free now, and leave room for about 3 times the new ceiling, which the slot can reach before the run stops.",
+  "slot_lag": {
+    "slot": "pgsprite_9f3b2c71",
+    "retained_bytes": 250295091,
+    "unconfirmed_bytes": 3250585,
+    "ceiling_bytes": 67108864,
+    "suggested_ceiling_bytes": 536870912,
+    "resumable": true
+  }
+}
+```
+
+`suggested_ceiling_bytes` is twice `retained_bytes`, never below twice
+`ceiling_bytes`, rounded up to a power of two; `resumable` says the checkpoint
+row and the slot stay, so running the same statement again resumes the run.
+
+### Refused: the table changed under a stopped copy-and-swap run (`resume-source-changed`) — exit 2
+
+A live copy-and-swap run of a retype on `orders` was stopped in `verifying`, and
+then someone added a column to `orders` by hand. The shadow was built before
+that column existed, so running the same command again cannot resume the run.
+It is refused with `copy-and-swap-refused`, cause `resume-source-changed`,
+class `environmental`, and nothing is written. The detail names what the
+stopped run leaves and the two commands past it: `--restart` builds a fresh
+shadow from the table as it is now, keeping the column added by hand, and
+`discard` drops what the run left without running the change. A run that was
+still in progress when the table changed stops at its cutover instead, with
+cause `cutover-schema-drift`, and its detail adds the same account. A consumer
+branches on the `cause` field, not on the detail's wording:
+
+```console
+$ pg-sprite migrate --alter 'ALTER TABLE orders ALTER COLUMN user_id TYPE bigint' --copy-and-swap --free-disk 10GiB
+refused (copy-and-swap-refused)
+  table:     public.orders
+  class:     environmental
+  statement: ALTER TABLE public.orders ALTER COLUMN user_id TYPE bigint
+  detail:    public.orders changed since this run built its shadow (for example a column or index added by hand); the stopped run cannot resume, and it leaves shadow table public._pgsprite_c74da4a21f58f903_new, replication slot pgsprite_a725d037, which retains WAL on the server until it is dropped, publication pgsprite_a725d037, and the checkpoint row in phase verifying; start over by running the same pg-sprite migrate command with --restart public.orders, or abandon the run without running the change with pg-sprite discard public.orders
+```
+
+### Refused: a stopped run of the other mode (`copy-and-swap-refused`) — exit 2
+
+A run resumes only in the mode it started in. Here a `--block-writes` run of
+the retype was killed mid-copy, and the same statement is run again without
+`--block-writes`. A live run cannot continue it, because the fenced run captured
+no writes for a stream to replay, so it is refused with cause
+`resume-mode-mismatch`, class `environmental`, before anything changes. The
+stopped run's fence still stands, so `writes_blocked` is `true` (it is read from
+the catalog: a fence dropped or disabled by hand reports `false`, and the detail
+then says the table takes writes), and the detail
+names the flag to add and the command that abandons the run instead. The
+reverse, a stopped live run met by a `--block-writes` run, is refused the same
+way, with the detail telling you to run without `--block-writes` and no
+`writes_blocked`:
+
+```console
+$ pg-sprite migrate --alter 'ALTER TABLE public.orders ALTER COLUMN qty TYPE bigint' --copy-and-swap --free-disk 2GiB --json
+{
+  "outcome": "refused",
+  "reason": "copy-and-swap-refused",
+  "class": "environmental",
+  "cause": "resume-mode-mismatch",
+  "statement": "ALTER TABLE public.orders ALTER COLUMN qty TYPE bigint",
+  "table": "public.orders",
+  "detail": "a copy-and-swap run of this statement on public.orders stopped with the table's writes blocked, and this run would stream writes through a replication slot instead, so it cannot continue that run; finish the stopped run by running this statement with migrate --alter, --copy-and-swap, and --block-writes public.orders (migrate.Run with CopySwapOptions.BlockWrites; desired-state execution takes no block-writes acknowledgement), or abandon it with pg-sprite discard public.orders (schemachange.Runner.Discard); until then the source stays fenced and every application write to it fails with SQLSTATE 55006; nothing was executed",
+  "writes_blocked": true
+}
+```
 
 ### Refused: no online rewrite exists (`rewrite-required`) — exit 2
 
@@ -442,7 +541,7 @@ column first, then build the constraint as a separate, named
 ```console
 $ pg-sprite migrate --alter 'ALTER TABLE users ADD COLUMN nickname text UNIQUE' --dry-run --json
 {
-  "format_version": 37,
+  "format_version": 41,
   "source": "alter",
   "schema": "public",
   "table": "users",
@@ -479,12 +578,15 @@ plan's disposition is `execute`, the statement's `route` and `backend` are
 `copy-and-swap`, and the decision's `reason` says why the native path was
 not taken. No `exec_sql` is offered — the backend derives the shadow
 table's shape by running the statement against an empty copy, so there is
-no native SQL to show.
+no native SQL to show. The route is in preview, so the dry run takes
+`--copy-and-swap` as the run does; without it, the dry run prints the run's
+own refusal verdict instead of this report — `copy-and-swap-refused`, cause
+`copy-and-swap-not-enabled` — and exits 2.
 
 ```console
-$ pg-sprite migrate --alter 'ALTER TABLE users ALTER COLUMN id TYPE text' --dry-run --json
+$ pg-sprite migrate --alter 'ALTER TABLE users ALTER COLUMN id TYPE text' --dry-run --copy-and-swap --json
 {
-  "format_version": 37,
+  "format_version": 41,
   "source": "alter",
   "schema": "public",
   "table": "users",
@@ -520,7 +622,8 @@ cause `copy-and-swap-disk-headroom` when the shadow and its indexes would not
 fit the declared space, or, for a live run, would not fit beside the slot lag
 ceiling), and either logical decoding on the server or
 `--block-writes SCHEMA.TABLE`, which names the table whose writes it blocks
-until the swap. The verdict's outcome is distinct
+until the swap (and, if the run stops or is killed first, until it is finished
+or discarded). The verdict's outcome is distinct
 from `executed-natively`, `detail` says what the verification pass
 covered and what became of the retained source, and `swap_lsn` is the
 server's WAL position read inside the swap transaction, under its lock,
@@ -545,7 +648,16 @@ text verdict does not print it either. A non-zero `unsettled` or `carried`
 is a record, not a warning: the swap compared those keys under its lock and
 would have refused had any differed. A pg-sprite build older than the
 object never writes it, so a program that must tell "no pass" from "not
-reported" records the binary's version beside the verdict:
+reported" records the binary's version beside the verdict. `statistics_refresh`
+reports the `ANALYZE` the run made of the new table before the swap, in the
+shape a native type change reports its refresh: `columns` the statement
+retyped (an empty list when it retyped none), `refreshed`, and, when the
+`ANALYZE` could not run within its budgets, `pending`, the `ANALYZE` still to
+run as the table's owner; the swap goes ahead either way. A run that only
+finished an earlier run's swap reports `pending` when the table has never
+been analyzed and leaves it out otherwise, so an absent field says nothing
+about the table's statistics
+([copy-and-swap.md](copy-and-swap.md#run-it)):
 
 ```console
 $ pg-sprite migrate --alter 'ALTER TABLE users ALTER COLUMN id TYPE text' --copy-and-swap --free-disk 20GiB --json
@@ -553,7 +665,7 @@ $ pg-sprite migrate --alter 'ALTER TABLE users ALTER COLUMN id TYPE text' --copy
   "outcome": "executed-via-copy-and-swap",
   "statement": "ALTER TABLE users ALTER COLUMN id TYPE text",
   "table": "public.users",
-  "detail": "verified 1000 rows in 2 chunks; the retained source is dropped",
+  "detail": "verified 1000 rows in 2 chunks; the retained source is dropped; the new table was analyzed before the swap, so the planner has its statistics",
   "swap_lsn": "0/1A2B3C8",
   "verification": {
     "rows": 1000,
@@ -561,6 +673,42 @@ $ pg-sprite migrate --alter 'ALTER TABLE users ALTER COLUMN id TYPE text' --copy
     "settled": 0,
     "unsettled": 0,
     "carried": 0
+  },
+  "statistics_refresh": {
+    "columns": [
+      "id"
+    ],
+    "refreshed": true
+  }
+}
+```
+
+With `--keep-old` the retained source stays for a rollback window, and the verdict names
+it: `detail` gives its schema-qualified, quoted name and the `DROP TABLE` that ends the
+window, and `retained_table` carries the same name for a program. The field is absent when
+the run dropped the retained source. On `public.orders`:
+
+```console
+$ pg-sprite migrate --alter 'ALTER TABLE orders ALTER COLUMN qty TYPE bigint' --copy-and-swap --free-disk 20GiB --keep-old --json
+{
+  "outcome": "executed-via-copy-and-swap",
+  "statement": "ALTER TABLE orders ALTER COLUMN qty TYPE bigint",
+  "table": "public.orders",
+  "detail": "verified 1000 rows in 2 chunks; the retained source is kept as \"public\".\"_pgsprite_c74da4a21f58f903_old\"; DROP TABLE \"public\".\"_pgsprite_c74da4a21f58f903_old\" removes it with its indexes once it is no longer needed, and a later copy-and-swap of this table is refused until then; the new table was analyzed before the swap, so the planner has its statistics",
+  "swap_lsn": "0/1A2B3C8",
+  "verification": {
+    "rows": 1000,
+    "chunks": 2,
+    "settled": 0,
+    "unsettled": 0,
+    "carried": 0
+  },
+  "retained_table": "\"public\".\"_pgsprite_c74da4a21f58f903_old\"",
+  "statistics_refresh": {
+    "columns": [
+      "qty"
+    ],
+    "refreshed": true
   }
 }
 ```
@@ -579,7 +727,7 @@ column, a relocation — so the plan is `unavailable` and nothing executes.
 ```console
 $ pg-sprite migrate --alter 'ALTER TABLE users ADD COLUMN joined timestamptz DEFAULT clock_timestamp()' --dry-run --json
 {
-  "format_version": 37,
+  "format_version": 41,
   "source": "alter",
   "schema": "public",
   "table": "users",
@@ -618,7 +766,7 @@ when it starts.
 ```console
 $ pg-sprite migrate --alter 'CREATE INDEX events_created_idx ON events (created)' --dry-run --json
 {
-  "format_version": 37,
+  "format_version": 41,
   "source": "alter",
   "schema": "public",
   "table": "events",
@@ -714,7 +862,7 @@ cause is the report-level `reason`.
 ```console
 $ pg-sprite migrate --alter 'ALTER TABLE events ADD CONSTRAINT events_pkey PRIMARY KEY USING INDEX events_id_idx' --dry-run --json
 {
-  "format_version": 37,
+  "format_version": 41,
   "source": "alter",
   "schema": "public",
   "table": "events",
@@ -780,7 +928,7 @@ table. A mismatched acknowledgement executes nothing and exits 1.
 ```console
 $ pg-sprite migrate --alter 'ALTER TABLE users DROP COLUMN email' --dry-run --allow-destructive public.users --json
 {
-  "format_version": 37,
+  "format_version": 41,
   "source": "alter",
   "schema": "public",
   "table": "users",
@@ -825,7 +973,7 @@ object it removes, and the fingerprint covers it.
 ```console
 $ pg-sprite migrate --desired orders.sql --dry-run --json
 {
-  "format_version": 37,
+  "format_version": 41,
   "source": "diff",
   "schema": "public",
   "table": "orders",
@@ -1003,7 +1151,7 @@ CREATE TABLE users (
 ```console
 $ pg-sprite diff --desired /tmp/users.sql --json
 {
-  "format_version": 37,
+  "format_version": 41,
   "source": "diff",
   "schema": "public",
   "table": "users",
@@ -1103,7 +1251,8 @@ that generates [capabilities.md](capabilities.md), stamped with the same
 release version `pg-sprite --version` reports, so a consumer can pin a
 build and query the matrix with `jq` (recipes in
 [capabilities-contract.md](capabilities-contract.md#cli-json-and-query-recipes)).
-The text form is a display-only table; the JSON is the contract. The
+The text form is a display-only listing, one block per operation with its
+full name; the JSON is the contract. The
 output is long, so this example shows its opening lines:
 
 ### Embedded support matrix with the binary version — exit 0
