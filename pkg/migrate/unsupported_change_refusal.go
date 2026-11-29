@@ -57,7 +57,7 @@ func unsupportedChangeRefusal(err error) (verdict.Refusal, bool) {
 // planner does not construct.
 func unsupportedCauseRefusal(cause schemadiff.UnsupportedCause) (verdict.Refusal, bool) {
 	switch cause {
-	case schemadiff.CauseStorageParameters, schemadiff.CauseIdentitySequence,
+	case schemadiff.CauseStorageParameters, schemadiff.CauseColumnStorage, schemadiff.CauseIdentitySequence,
 		schemadiff.CauseEnumTypeMissing, schemadiff.CauseEnumValueRemoved:
 		return verdict.NoOnlineSafetyProblem(verdict.ReasonUnsupportedStatement, verdict.OwnerDirectOperator), true
 	case schemadiff.CauseEnumValueReordered, schemadiff.CauseReplacementIndexName, schemadiff.CauseReferencedIndex,

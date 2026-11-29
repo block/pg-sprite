@@ -514,6 +514,10 @@ storage parameters and its columns' sequence declarations. A copy-and-swap run i
 `MismatchFormat` with `Stored.FormatVersion == 2`: finish it with the release that started
 it, or, once no run is in flight, `Store.Delete(Stored)` and start over.
 
+Releases through v0.5.7 write format 3, whose model fingerprints leave out the columns'
+compression methods and storage modes. A copy-and-swap run in flight across the upgrade to
+format 4 surfaces as `MismatchFormat` with `Stored.FormatVersion == 3`, and is handled the same way.
+
 The release that adds the shadow proof's `conversion_fingerprint` keeps the row format, but a
 copy-and-swap run whose statement retypes a column with `USING` and that is in flight across
 the upgrade cannot resume on the new engine: the row's proof carries no fingerprint, the

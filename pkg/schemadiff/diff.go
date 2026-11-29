@@ -853,6 +853,17 @@ func alterColumnChanges(table string, live, desired Column) ([]Change, error) {
 		return nil, unsupported(CauseCollationChange, "%w: column %q collation changes from %s to %s, which rewrites the column and rebuilds its indexes; keep %s in the file",
 			ErrUnsupportedChange, live.Name, describeCollation(live.Collation), describeCollation(desired.Collation), keepCollation(live.Collation))
 	}
+	// Compression and storage are catalog settings the diff does not
+	// converge, so a difference fails closed instead of diffing to silence,
+	// as a table's storage parameters do.
+	if live.Compression != desired.Compression {
+		return nil, unsupported(CauseColumnStorage, "%w: column %q compression differs between live (%s) and desired (%s); %s",
+			ErrUnsupportedChange, live.Name, describeSetting(live.Compression), describeSetting(desired.Compression), keepClause("COMPRESSION", live.Compression))
+	}
+	if live.Storage != desired.Storage {
+		return nil, unsupported(CauseColumnStorage, "%w: column %q storage differs between live (%s) and desired (%s); %s",
+			ErrUnsupportedChange, live.Name, describeSetting(live.Storage), describeSetting(desired.Storage), keepClause("STORAGE", live.Storage))
+	}
 	if desired.IsGenerated() && live.Type != desired.Type {
 		return nil, unsupported(CauseGenerated, "%w: column %q generated column type change", ErrUnsupportedChange, live.Name)
 	}
@@ -936,8 +947,49 @@ func collatedType(c Column) string {
 	return c.Type + " COLLATE " + c.Collation
 }
 
+// describeSetting names a column's compression method or storage mode in a
+// refusal, "default" when the column declares none.
+func describeSetting(value string) string {
+	if value == "" {
+		return "default"
+	}
+	return value
+}
+
+// keepClause tells the operator how to make the desired file state the live
+// column's setting: the clause to declare, or no clause when live is at the
+// default.
+func keepClause(clause, live string) string {
+	if live == "" {
+		return "remove the " + clause + " clause from the column in the desired file"
+	}
+	return "declare " + clause + " " + live + " on the column in the desired file"
+}
+
+// columnDef renders one column definition without its COLLATE clause.
+// STORAGE and COMPRESSION follow the type, in the order PostgreSQL's
+// grammar takes them.
 func columnDef(c Column) string {
+	return renderColumn(c, false)
+}
+
+// collatedColumnDef is columnDef with the column's COLLATE clause, which
+// PostgreSQL takes after STORAGE and COMPRESSION.
+func collatedColumnDef(c Column) string {
+	return renderColumn(c, true)
+}
+
+func renderColumn(c Column, collate bool) string {
 	def := pgx.Identifier{c.Name}.Sanitize() + " " + c.Type
+	if c.Storage != "" {
+		def += " STORAGE " + c.Storage
+	}
+	if c.Compression != "" {
+		def += " COMPRESSION " + c.Compression
+	}
+	if collate && c.Collation != "" {
+		def += " COLLATE " + c.Collation
+	}
 	switch {
 	case c.Generated:
 		def += " GENERATED ALWAYS AS (" + c.Default + ") STORED"

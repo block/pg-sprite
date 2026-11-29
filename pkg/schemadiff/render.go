@@ -309,7 +309,8 @@ func renderOptions(opts []string) (string, error) {
 // refused because the sequence it references cannot exist there. An
 // explicit column collation is written after the type, schema-qualified as
 // the catalog names it, so the file materializes to the same collation and
-// a later plan compares it. A virtual generated column is refused because
+// a later plan compares it; a declared storage mode and compression method
+// are written the same way. A virtual generated column is refused because
 // no desired file can declare one, and so is a sequence declaration the
 // column's definition cannot state.
 func renderColumnDef(table string, c Column) (string, error) {
@@ -336,14 +337,6 @@ func renderColumnDef(table string, c Column) (string, error) {
 		return collatedColumnDef(c), nil
 	}
 	return columnDef(c), nil
-}
-
-// collatedColumnDef is columnDef with the column's COLLATE clause, which
-// PostgreSQL takes directly after the type.
-func collatedColumnDef(c Column) string {
-	collated := c
-	collated.Type = collatedType(c)
-	return columnDef(collated)
 }
 
 // identityExpressible refuses an identity column whose sequence a column
