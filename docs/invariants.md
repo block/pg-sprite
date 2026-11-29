@@ -1661,7 +1661,12 @@ enforcement; the size guard and privilege preflight need live facts and stay the
 table in a partition or inheritance tree through `preflight.CheckCopySwapPartitioning`, which
 `migrate.AdmitCopySwapPartitioning` and `migrate.AdmitPlanCopySwapPartitioning` call: the
 same catalog facts and the same `CheckCopySwapShape` decision, minting no proof, so it too is a
-read-only surface rather than a second enforcement.
+read-only surface rather than a second enforcement. Beside a copy-and-swap shape refusal of a
+live run, `migrate.Run` and the imperative dry run (`migrate.PreviewCopySwapEnvironment`)
+list the logical-decoding facts `preflight.PreviewCopySwapEnvironment` reads from settings and
+the replication views, without the shape proof and without a lock on any relation, each marked
+`advisory`: it mints nothing and decides nothing, and `CheckCopySwapEnvironment` still decides
+the environment once the shape passes.
 Ahead of that, they read whether the run's options open the copy-and-swap route at all through
 `migrate.AdmitCopySwapRoute` and `migrate.AdmitPlanCopySwapRoute`, built from the same flags the
 run's options are: the first asks the gate `Run` asks (`refusesClosedCopySwap`), and the second is

@@ -202,7 +202,16 @@ one cause, never while a capability boundary is listed beside it. A desired-stat
 preflight refuses whole at admission for its table's shape (`migrate --desired`, its
 `--dry-run` for a table in a partition or inheritance tree, and `migrate.RunDesired`) carries
 the same `causes` on its result, in the same shape, and so does a desired result whose
-statement the preflight refused for its shape during execution.
+statement the preflight refused for its shape during execution. On a live run (one that
+decodes WAL), the imperative front door follows the shape causes with the environment causes
+`preflight.PreviewCopySwapEnvironment` finds, each marked `"advisory": true`: the
+`copy-and-swap-logical-decoding-unavailable`, `copy-and-swap-slot-collision`, and
+`copy-and-swap-slot-headroom` facts, read from settings and the replication views without
+the shape proof and without a lock on the table. `copy-and-swap-slot-headroom` can appear
+twice, once for `max_replication_slots` and once for `max_wal_senders`. Disk headroom is not
+previewed: its reads lock the table and a stopped run's shadow. An advisory cause decided
+nothing; `CheckCopySwapEnvironment` decides the environment once the shape passes. A
+consumer that acts on causes skips the advisory ones or shows them as a heads-up.
 
 | `CopySwapRefusalCause` | What the refusal says | `class` | Why |
 | --- | --- | --- | --- |
