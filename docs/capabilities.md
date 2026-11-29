@@ -30,11 +30,11 @@ refused form would take, what an operator who accepts a maintenance window can d
 - [Deliberately operator-owned](#deliberately-operator-owned)
 
 A ✅ marks an implemented capability; the tables below do not show which front door
-admits it — `pg-sprite capabilities` does (the `migrate:` and `diff:` entries on each
-operation's attribute line, or `front_doors` in `--json`). Every ✅ row also has a
-maturity: generally available (`ga`), or `preview`, which runs only when the run opts in.
-Today the preview rows are the ones on the copy-and-swap path; the same attribute line of
-`pg-sprite capabilities`, or `maturity` in `--json`, names each row's.
+admits it — `pg-sprite capabilities` does (its `FRONT DOORS` column, or `front_doors` in
+`--json`). Every ✅ row also has a maturity: generally available (`ga`), or `preview`,
+which runs only when the run opts in. Today the preview rows are the ones on the
+copy-and-swap path; the `MATURITY` column of `pg-sprite capabilities`, or `maturity` in
+`--json`, names each row's.
 The atomic RLS executor is available through `migrate --desired` and the Go API.
 For an existing table, `diff` shows RLS changes for review without emitting
 executable SQL; for a missing table, it previews the create with its RLS.
@@ -43,7 +43,7 @@ executable SQL; for a missing table, it previews the create with its RLS.
 
 The marker-delimited regions of this page are generated from
 `pkg/capabilities/capabilities.yaml`; the surrounding guidance is hand-written. Run
-`pg-sprite capabilities` for a readable listing, or use `pg-sprite capabilities --json` for
+`pg-sprite capabilities` for a compact table, or use `pg-sprite capabilities --json` for
 automation. Both forms read the embedded YAML data only and do not connect to PostgreSQL.
 The [machine-readable capabilities contract](capabilities-contract.md) defines the JSON
 schema and versioning rules. Array order is source order and stable for display, but select
@@ -215,7 +215,7 @@ are the canonical example.
 > `make gen-capabilities`; do not edit the generated regions below by hand.
 
 <!-- capabilities:begin summary -->
-**71 operations: 33 supported today (2 of them in preview), 16 planned behind a typed refusal,
+**71 operations: 34 supported today (2 of them in preview), 15 planned behind a typed refusal,
 17 out of scope by design, and 5 with no online mechanism for pg-sprite to build on.**
 <!-- capabilities:end summary -->
 
@@ -281,7 +281,7 @@ or the only online form is a direct statement the operator runs).
 | Operation | Status | Engine path | Online-safety problem? | Behavior and why |
 | --- | --- | --- | --- | --- |
 | `CREATE TABLE ... PARTITION OF` | 🟡 | native, planned flow | Yes | Typed refusal at both doors: the imperative door does not take `CREATE TABLE`, and the declarative create path refuses the form at plan time and re-checks it at apply — attaching a partition takes a brief `ACCESS EXCLUSIVE` on the **parent**, which the greenfield absence proof does not cover. A desired file for a partition that already exists is refused before planning builds anything, since the scratch build would attach to the live parent, and a desired file that declares several partitions, or a parent with its partitions, is refused at parse as a `capability-boundary`. The partition-aware flow is planned |
-| `ATTACH PARTITION` | 🟡 | native, planned flow | Yes | Without `--force`, a typed refusal with nothing executed: the attach scans the partition to validate its bound unless a validated `CHECK` already proves it, and the engine does not yet construct that proof. The safer idiom is surfaced as guidance: pre-prove the bound with a validated `CHECK` on the new table, exclude it with a validated `CHECK` on the parent's `DEFAULT` partition if it has one, build the parent's indexes on the new table first, a unique one backing its constraint through `USING INDEX`, and give it each of the parent's foreign keys, validated (`ADD ... NOT VALID`, then `VALIDATE`), so the attach neither scans nor builds. The new table must also carry the parent's `CHECK` constraints, under the same names and validated, and `NOT NULL` wherever the parent declares it, or the attach refuses it. `--force SCHEMA.TABLE` runs the blocking `ATTACH PARTITION` as submitted under bounded budgets, taking the blocking lock, and records the override. The classify-first flow that constructs the proof itself is planned. A desired schema cannot express an attach, so `diff` never produces one |
+| `ATTACH PARTITION` | ✅ | native, planned flow | Yes | Run as written, the attach scans the new table under `ACCESS EXCLUSIVE` to validate its bound and builds the parent's indexes on it, so `migrate --alter` runs a lone `ATTACH PARTITION ... FOR VALUES` as the online attach instead: while writes continue, the table is given a validated `CHECK` proving the bound, the parent's `CHECK` constraints and `NOT NULL`s, the parent's indexes built concurrently (a unique one backing its constraint through `USING INDEX`), and each of the parent's foreign keys, validated; then the `ATTACH` runs in one brief transaction that scans and builds nothing, and the proof `CHECK` is dropped. Each step commits on its own, and running the same statement again resumes, or finds the table attached and changes nothing. A row outside the bound fails the run with nothing attached. A parent with a `DEFAULT` partition is refused (`unsupported-statement`, `capability-boundary`) before anything runs, since excluding the bound from it refuses writes inside the bound until the attach; an `ATTACH PARTITION ... DEFAULT` stays rewrite-required. `--force SCHEMA.TABLE` runs the blocking `ATTACH PARTITION` as submitted under bounded budgets and records the override. A desired schema cannot express an attach, so `diff` never produces one |
 | `DETACH PARTITION [CONCURRENTLY]` | ✅ | native, safer sequence | Yes | The plain form is rewritten to `DETACH PARTITION ... CONCURRENTLY`, which takes `SHARE UPDATE EXCLUSIVE` on the table, so reads and writes of the other partitions keep running. It runs outside a transaction block under the brief budgets: `--lock-timeout` bounds each lock wait, the wait for transactions that still read the partition through the table included, and `--statement-timeout` the whole statement. Flagged **destructive**, since the partition's rows leave the table: `migrate` refuses it with `destructive-change` unless `--allow-destructive` names the table. A detach that stops after its first transaction committed fails with `partition-detach-interrupted` and leaves the partition detach-pending; running the same statement again finishes it with `DETACH PARTITION ... FINALIZE`. PostgreSQL detaches one partition of a table at a time, so while another partition is detach-pending the detach fails with `partition-detach-pending` before anything runs, naming that partition and its `FINALIZE`. PostgreSQL refuses a concurrent detach from a table with a `DEFAULT` partition, so both forms are refused there (`unsupported-statement`, `by-design`, in `--dry-run` too) before anything runs; `--force SCHEMA.TABLE` runs the plain `DETACH PARTITION` as submitted under bounded budgets, taking `ACCESS EXCLUSIVE` on the table and the partition. `DETACH PARTITION ... FINALIZE` itself is refused with `unsupported-statement`: rerun the statement that started the detach. A desired schema cannot express a detach, so `diff` never produces one |
 | `SET TABLESPACE` on a **partitioned parent** | ✅ | native, as-is | Yes | Metadata-only: a partitioned parent has no storage, so PostgreSQL records the tablespace as the default for partitions created later, under a brief `ACCESS EXCLUSIVE` on the parent alone, and moves no existing partition or index. Runs as written under bounded locks. Moving an existing partition is a `SET TABLESPACE` on that partition, a rewrite refused as in the `SET TABLESPACE` row. `ALTER INDEX ... SET TABLESPACE` is not taken by the imperative front door. A desired file does not express a table's tablespace, so `diff` never produces one |
 | Partitioned parents in the **declarative model** | ✅ | native, as-is | Yes | The model carries the parent's partition key. `pull` exports a parent as `CREATE TABLE ... PARTITION BY` with its indexes as plain `CREATE INDEX` statements on the parent (no `ON ONLY`), and `diff` of that file against the same parent plans no changes; `migrate --desired` runs a parent's in-place changes and creates a missing `PARTITION BY` parent. A different partition key is a typed refusal, and a new index on an existing parent runs as the partitioned index build, under the restrictions of the index-build row. Partitions, their bounds, and the partition topology are not modeled and stay owned outside the desired file: `pull` skips partitions and a desired file for one is refused. Export refuses a parent whose index is not attached on every partition, and a parent with row security |
@@ -470,11 +470,6 @@ Three related jobs stay with humans on purpose:
   The prefix names the scratch build's objects but does not authenticate them: any role that
   can create a schema can pick such a name. Scope the exemption to the role pg-sprite
   connects as, for example by checking `session_user`.
-  The copy-and-swap route's own tables do live in the owner's schema — a stopped run's
-  `_pgsprite_<hash>_new` shadow and a `--keep-old` source retained as
-  `_pgsprite_<hash>_old` — so `ListManagedTables` leaves out of its result every row whose
-  name `schemadiff.IsEngineRelationName` matches; an owner running the query by hand
-  applies the same check, or it is asked to declare or drop a rollback copy.
 
   Once a reviewer has accepted a drop, the owner runs it with `executor.ExecuteDropTable`.
   At plan time, record the table's definition with `schemadiff.DroppedTableDefinition` on

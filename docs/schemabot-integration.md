@@ -854,8 +854,13 @@ the new table that implies the bound, the parent's `CHECK`s and `NOT NULL`s, its
 concurrently, its foreign keys added `NOT VALID` and validated, and last a validated `CHECK` on
 the `DEFAULT` partition that excludes the bound. The `ATTACH` then changes only the catalog and
 drops both proof `CHECK`s in its own transaction; an `ATTACH` that would still scan or build is
-refused rather than run. It is a library entry only: `migrate` does not route an
-`ATTACH PARTITION` to it, and still refuses one without `--force` (`not-native-safe-rewrite-required`).
+refused rather than run. `migrate.Run` routes a lone `ATTACH PARTITION ... FOR VALUES` to it
+without `--force`, under `Budget.Brief` for the `ATTACH`, `Budget.Validate` for the proofs,
+and `Budget.Concurrent` for the index builds, and its dry run plans the statement with the
+`online-attach` execution. It does not set `AcceptDefaultWriteWindow`, so a parent with a
+`DEFAULT` partition is refused there (`unsupported-statement`, `capability-boundary`), and a
+`DEFAULT` bound stays `not-native-safe-rewrite-required`. `--force` runs the blocking
+`ATTACH PARTITION` as written.
 
 The `DEFAULT` partition's proof refuses the writes the parent routes there inside the new bound
 from when it is added until the attach commits, so the flow refuses a parent with a `DEFAULT`
@@ -900,7 +905,9 @@ A `CREATE INDEX` on a partitioned table that reaches `migrate.Run` or `migrate.R
 as this build; the plan statement carries `execution: partitioned-index-build`. The same wiring
 serves the key build, which both route a lone `ADD PRIMARY KEY` or `ADD UNIQUE` on a
 partitioned table to (`partitioned-key-build`), and the foreign key build, which both route
-a foreign key on a partitioned table to before PostgreSQL 18 (`partitioned-foreign-key-build`).
+a foreign key on a partitioned table to before PostgreSQL 18 (`partitioned-foreign-key-build`),
+and the online attach, which `migrate.Run` routes a lone `ATTACH PARTITION ... FOR VALUES` to
+(`online-attach`).
 Each build takes
 the parent's table lock on a dedicated session, which the pool cannot supply, so the adapter
 sets `migrate.Options.Connection` to the `dbconn.Config` the pool was dialed with. It must

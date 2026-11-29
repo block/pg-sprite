@@ -483,6 +483,16 @@ func dispatch(ctx context.Context, pool *pgxpool.Pool, st statement.Statement, c
 		return execute(ctx, pool, st, execSQL, rs.Plan, substituted, forced, opts, step, adopts, validates, dropped, logger)
 	case router.DispositionRewriteRequired:
 		if opts.Force == "" {
+			// An ATTACH PARTITION ... FOR VALUES runs as the online
+			// attach, which builds from the catalog the proofs the planner
+			// cannot construct from the statement.
+			attaches, err := preflight.RoutesToOnlineAttach(st.SQL())
+			if err != nil {
+				return verdict.Verdict{}, err
+			}
+			if attaches {
+				return onlineAttach(ctx, pool, st, opts, step, logger)
+			}
 			return rewriteRequiredVerdict(st, rs)
 		}
 		auditForce(opts.audit(), st, rs)
