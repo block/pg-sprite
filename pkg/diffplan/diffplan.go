@@ -89,6 +89,11 @@ func Plan(ctx context.Context, pool *pgxpool.Pool, req Request) (plan.Report, er
 		if changes, err = qualifiedDesired(ds, req.Schema); err != nil {
 			return plan.Report{}, err
 		}
+		if ds.Permanent() {
+			if facts.Publishing, err = preflight.ReadNewTablePublishing(ctx, pool, req.Schema, ds.PartitionOf()); err != nil {
+				return plan.Report{}, err
+			}
+		}
 		// A new table's foreign keys reference tables that must already
 		// exist in the target schema. Building the desired table in the
 		// scratch schema checks each one, so planning refuses a missing or
@@ -127,6 +132,9 @@ func Plan(ctx context.Context, pool *pgxpool.Pool, req Request) (plan.Report, er
 		// not read as a clean table.
 		report.Advisories = schemadiff.Advisories(live, desired)
 		if facts.AddColumnProofs, err = addColumnProofs(ctx, pool, req.Schema, ds.Table(), changes); err != nil {
+			return plan.Report{}, err
+		}
+		if facts.Publishing, err = preflight.ReadTablePublishing(ctx, pool, req.Schema, ds.Table()); err != nil {
 			return plan.Report{}, err
 		}
 		if facts.NullFilledColumns, err = nullFilledColumns(ctx, pool, req.Schema, ds.Table(), changes, facts.ColumnTypes); err != nil {

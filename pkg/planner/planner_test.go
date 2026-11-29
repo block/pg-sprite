@@ -1823,3 +1823,34 @@ func TestReasonsVocabularyPinned(t *testing.T) {
 		planner.ReasonUnsupportedOperation,
 	}, planner.Reasons())
 }
+
+// An added column that is not generated, and a new table, name the
+// publications that send them and the slots that may read them; no other
+// operation does, and none changes the route.
+func TestClassifyNamesThePublicationsANewColumnReaches(t *testing.T) {
+	publishing := preflight.Publishing{Publications: []string{`"pub_all"`}, Slots: []string{`"sub_orders"`}}
+	facts := planner.Facts{
+		ColumnTypes: map[string]string{"id": "bigint", "status": "text"},
+		Publishing:  publishing,
+	}
+	for sql, reached := range map[string]bool{
+		"ALTER TABLE orders ADD COLUMN placed date":                                            true,
+		"ALTER TABLE orders ADD COLUMN placed date NOT NULL DEFAULT '2026-01-01'":              true,
+		"ALTER TABLE orders ADD COLUMN total numeric GENERATED ALWAYS AS (id * 2) STORED":      false,
+		"CREATE TABLE refunds (id bigint PRIMARY KEY)":                                         true,
+		"ALTER TABLE orders DROP COLUMN status":                                                false,
+		"ALTER TABLE orders ALTER COLUMN status TYPE varchar(16)":                              false,
+		"CREATE INDEX CONCURRENTLY orders_status_idx ON orders (status)":                       false,
+		"ALTER TABLE orders ADD CONSTRAINT orders_status_check CHECK (status <> '') NOT VALID": false,
+	} {
+		d := classifyWithFacts(t, sql, facts)
+		if reached {
+			assert.Equal(t, publishing.Publications, d.ReplicatingPublications, sql)
+			assert.Equal(t, publishing.Slots, d.ReplicationSlots, sql)
+		} else {
+			assert.Empty(t, d.ReplicatingPublications, sql)
+			assert.Empty(t, d.ReplicationSlots, sql)
+		}
+		assert.Equal(t, classifyWithFacts(t, sql, planner.Facts{ColumnTypes: facts.ColumnTypes}).Route, d.Route, sql)
+	}
+}
