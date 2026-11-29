@@ -333,8 +333,11 @@ detail:    verified 5000 rows in 3 chunks; the retained source is kept as "publi
 `DROP TABLE` on that name is all the window needs to end: the retained table's renamed indexes,
 extended statistics, and identity sequences go with it, an offline run's write fence was
 already taken off it, and the sequences behind `serial` columns now belong to the live table, so
-they stay. Until it is dropped, another copy-and-swap of the same table is refused; once it
-is, the next one runs.
+they stay. Run it as the table's owner or a role that inherits it, as pg-sprite's own drop
+does, and with a `lock_timeout` set if sessions might still hold the retained table, since the
+drop waits for `ACCESS EXCLUSIVE`. Until it is dropped, another copy-and-swap of the same table
+is refused `copy-and-swap-refused` with cause `resume-row-terminal`, whose `detail` names the
+same `DROP TABLE`; once it is, the next one runs.
 
 Every table the route makes or keeps is named from a hash of the source's schema-qualified
 name, sixteen lowercase hex digits: the shadow is `_pgsprite_<hash>_new` while a run is

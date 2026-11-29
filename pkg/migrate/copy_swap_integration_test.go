@@ -206,6 +206,16 @@ func TestCopyAndSwapKeepsTheOldTableWhenAsked(t *testing.T) {
 	assert.True(t, f.relationExists(t, old), "the retained source is kept")
 	assert.True(t, f.hasColumn(t, old, "note"), "the retained source has the source's shape")
 
+	// While the rollback window is open, the next copy-and-swap of the
+	// table is refused before anything is built, and its detail names the
+	// same DROP TABLE the first verdict gave.
+	refused, err := f.run(t, `ALTER TABLE {schema}.orders ALTER COLUMN qty TYPE bigint`, f.options())
+	require.NoError(t, err)
+	assert.Equal(t, verdict.OutcomeRefused, refused.Outcome)
+	assert.Equal(t, verdict.Cause(schemachange.CauseResumeTerminal), refused.Cause)
+	assert.Contains(t, refused.Detail, "DROP TABLE "+retained+" removes it")
+	assert.Equal(t, "integer", f.columnType(t, "orders", "qty"), "nothing ran for the refused statement")
+
 	f.exec(t, "DROP TABLE "+v.RetainedTable)
 	assert.False(t, f.relationExists(t, old), "the named statement drops the retained source")
 	var leftover int
@@ -216,6 +226,13 @@ func TestCopyAndSwapKeepsTheOldTableWhenAsked(t *testing.T) {
 		WHERE n.nspname = $1
 		  AND c.relname LIKE '\_pgsprite\_%'`, f.schema).Scan(&leftover))
 	assert.Zero(t, leftover, "the retained source's renamed indexes went with it")
+	// The bigserial's sequence was handed to the live table at the swap,
+	// so dropping the retained source leaves it in place: a new row still
+	// gets the next id after the 2500 the fixture inserted.
+	var id int64
+	require.NoError(t, f.pool.QueryRow(t.Context(), f.inSchema(`
+		INSERT INTO {schema}.orders (qty) VALUES (1) RETURNING id`)).Scan(&id))
+	assert.EqualValues(t, 2501, id, "the live table's sequence survives the drop")
 
 	again, err := f.run(t, `ALTER TABLE {schema}.orders ALTER COLUMN qty TYPE bigint`, f.options())
 	require.NoError(t, err)
