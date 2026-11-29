@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -124,14 +125,15 @@ func TestDiffSQLForAMissingTableResolvesExtensionSchemas(t *testing.T) {
 
 // A plan reviewed with one set of extension schemas does not pass the
 // fingerprint check when it is applied with another. The SQL for a table
-// that does not exist yet is the same either way, but the other schema's
-// citext is a different type, so the run refuses and creates nothing.
+// that does not exist yet is the same either way, so the run refuses on the
+// fingerprint alone and creates nothing. A schema that would bind citext to
+// an application's own domain instead of the extension's type is refused
+// before that, by the rule that an extension schema lends only an
+// extension's objects.
 func TestPinnedPlanRefusesOtherExtensionSchemas(t *testing.T) {
 	_, pool := extensionSchemaDatabase(t)
 	schema := testutil.NewSchema(t, pool)
 	other := testutil.NewSchema(t, pool)
-	_, err := pool.Exec(t.Context(), fmt.Sprintf("CREATE DOMAIN %s.citext AS text", other))
-	require.NoError(t, err)
 	ds, err := statement.ParseDesired("CREATE TABLE accounts (id int PRIMARY KEY, email citext NOT NULL)")
 	require.NoError(t, err)
 
@@ -141,17 +143,30 @@ func TestPinnedPlanRefusesOtherExtensionSchemas(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, []string{"extensions"}, reviewed.ExtensionSchemas)
 
-	appliedWith, err := ds.WithExtensionSchemas(other)
-	require.NoError(t, err)
-	res, err := migrate.RunDesired(t.Context(), pool, migrate.DesiredRequest{
-		Schema:              schema,
-		Desired:             appliedWith,
-		ExpectedFingerprint: reviewed.Fingerprint,
-	}, migrate.DefaultOptions())
+	run := func(extensionSchemas ...string) (migrate.DesiredResult, error) {
+		appliedWith, err := ds.WithExtensionSchemas(extensionSchemas...)
+		require.NoError(t, err)
+		return migrate.RunDesired(t.Context(), pool, migrate.DesiredRequest{
+			Schema:              schema,
+			Desired:             appliedWith,
+			ExpectedFingerprint: reviewed.Fingerprint,
+		}, migrate.DefaultOptions())
+	}
+
+	res, err := run(other, "extensions")
 	require.NoError(t, err)
 	assert.Equal(t, verdict.OutcomeRefused, res.Outcome)
 	assert.Equal(t, verdict.ReasonPlanFingerprintMismatch, res.Reason)
 	assert.Equal(t, reviewed.Statements, res.Plan.Statements, "the SQL alone cannot tell the two plans apart")
+	_, err = schemadiff.Introspect(t.Context(), pool, schema, "accounts")
+	require.ErrorIs(t, err, schemadiff.ErrTableNotFound, "a refused plan creates nothing")
+
+	_, err = pool.Exec(t.Context(), fmt.Sprintf("CREATE DOMAIN %s.citext AS text", other))
+	require.NoError(t, err)
+	_, err = run(other)
+	refusal, ok := errors.AsType[*schemadiff.NonExtensionObjectError](err)
+	require.True(t, ok, "want a refusal, got %v", err)
+	assert.Equal(t, other, refusal.Schema)
 	_, err = schemadiff.Introspect(t.Context(), pool, schema, "accounts")
 	require.ErrorIs(t, err, schemadiff.ErrTableNotFound, "a refused plan creates nothing")
 }
