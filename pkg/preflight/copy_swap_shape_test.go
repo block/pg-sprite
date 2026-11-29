@@ -35,13 +35,17 @@ func TestRefuseCopySwapShapeRaisesEveryEnumeratedCause(t *testing.T) {
 		CopySwapCausePartitioned:        func(f *copySwapShapeFacts) { f.relkind = "p" },
 		CopySwapCausePKUnsupported:      func(f *copySwapShapeFacts) { f.pkType = "uuid" },
 		CopySwapCauseReplicaIdentity:    func(f *copySwapShapeFacts) { f.replicaIdentity = "n" },
-		CopySwapCauseForeignKeys:        func(f *copySwapShapeFacts) { f.foreignKeysIn = 1 },
-		CopySwapCauseTriggers:           func(f *copySwapShapeFacts) { f.rules = 1 },
-		CopySwapCauseDependentViews:     func(f *copySwapShapeFacts) { f.dependentViews = 1 },
+		CopySwapCauseForeignKeys:        func(f *copySwapShapeFacts) { f.foreignKeysIn = []string{"lines_order_fk on public.lines"} },
+		CopySwapCauseTriggers:           func(f *copySwapShapeFacts) { f.rules = []string{"no_delete"} },
+		CopySwapCauseDependentViews:     func(f *copySwapShapeFacts) { f.dependentViews = []string{"view public.totals"} },
 		CopySwapCausePublicationMember:  func(f *copySwapShapeFacts) { f.publications = []string{"analytics"} },
-		CopySwapCauseSubscriptionTarget: func(f *copySwapShapeFacts) { f.subscriptions = 1 },
+		CopySwapCauseSubscriptionTarget: func(f *copySwapShapeFacts) { f.subscriptions = []string{"sub_orders"} },
 		CopySwapCauseDependents: func(f *copySwapShapeFacts) {
 			f.dependents = []string{"rule audit_rows on table audit"}
+		},
+		CopySwapCauseReplicaIdentityIndex: func(f *copySwapShapeFacts) {
+			f.replicaIdentity = "i"
+			f.replicaIdentityIndex = "orders_code_idx"
 		},
 	}
 	for _, cause := range CopySwapRefusalCauses() {
@@ -52,63 +56,74 @@ func TestRefuseCopySwapShapeRaisesEveryEnumeratedCause(t *testing.T) {
 		require.True(t, ok, "cause %s has no fact that raises it", cause)
 		facts := supportedCopySwapShape()
 		flip(&facts)
-		got, detail := refuseCopySwapShape(facts)
-		assert.Equal(t, cause, got)
-		assert.NotEmpty(t, detail)
+		got := refuseCopySwapShape(facts)
+		require.Len(t, got, 1, "cause %s", cause)
+		assert.Equal(t, cause, got[0].Cause)
+		assert.NotEmpty(t, got[0].Detail)
+		assert.NotEmpty(t, got[0].NextStep)
 	}
 	assert.Len(t, raisedBy, len(CopySwapRefusalCauses())-len(environmentCauseRaisedBy),
 		"every case here must be an enumerated cause that is not an environment cause")
 
-	cause, detail := refuseCopySwapShape(supportedCopySwapShape())
-	assert.Empty(t, cause)
-	assert.Empty(t, detail)
+	assert.Empty(t, refuseCopySwapShape(supportedCopySwapShape()))
+}
+
+// causesOf lists the causes the shape check decides for the facts, in
+// order.
+func causesOf(f copySwapShapeFacts) []CopySwapRefusalCause {
+	var causes []CopySwapRefusalCause
+	for _, c := range refuseCopySwapShape(f) {
+		causes = append(causes, c.Cause)
+	}
+	return causes
 }
 
 // A DEFERRABLE key is refused under the key cause even when its arity and
 // type are supported, and the arity and type decide before deferrability,
-// since each of those needs a larger change to the table.
+// since each of those needs a larger change to the table; the key is one
+// cause however many of its facts are wrong.
 func TestRefuseCopySwapShapeRefusesDeferrableKey(t *testing.T) {
 	facts := supportedCopySwapShape()
 	facts.pkDeferrable = true
-	cause, detail := refuseCopySwapShape(facts)
-	assert.Equal(t, CopySwapCausePKUnsupported, cause)
-	assert.Contains(t, detail, "DEFERRABLE")
+	causes := refuseCopySwapShape(facts)
+	require.Len(t, causes, 1)
+	assert.Equal(t, CopySwapCausePKUnsupported, causes[0].Cause)
+	assert.Contains(t, causes[0].Detail, "DEFERRABLE")
 
 	facts.pkType = "uuid"
-	_, detail = refuseCopySwapShape(facts)
-	assert.Contains(t, detail, "uuid")
+	causes = refuseCopySwapShape(facts)
+	require.Len(t, causes, 1)
+	assert.Contains(t, causes[0].Detail, "uuid")
 }
 
-// Dependents are decided after the table's own facts, and the named
-// dependent kinds before the generic one: a table with a trigger and a
-// dependent view reports the trigger; one that is both viewed and
-// published reports the view; one that is published and subscribed
-// reports the publication; and one that is subscribed and has a rule on
-// another table writing into it reports the subscription.
+// Every cause the table has is reported, dependents after the table's own
+// facts and the named dependent kinds before the generic one, so the
+// primary cause a single-cause consumer reads is unchanged: a table with a
+// trigger and a dependent view reports the trigger first; one that is both
+// viewed and published reports the view first; one that is published and
+// subscribed reports the publication first; and one that is subscribed and
+// has a rule on another table writing into it reports the subscription
+// first.
 func TestRefuseCopySwapShapeDecidesDependentsLast(t *testing.T) {
 	facts := supportedCopySwapShape()
-	facts.triggers = 1
-	facts.dependentViews = 1
-	cause, _ := refuseCopySwapShape(facts)
-	assert.Equal(t, CopySwapCauseTriggers, cause)
+	facts.triggers = []string{"touch_row"}
+	facts.dependentViews = []string{"view public.totals"}
+	assert.Equal(t, []CopySwapRefusalCause{CopySwapCauseTriggers, CopySwapCauseDependentViews}, causesOf(facts))
 
 	facts = supportedCopySwapShape()
-	facts.dependentViews = 1
+	facts.dependentViews = []string{"view public.totals"}
 	facts.publications = []string{"analytics"}
-	cause, _ = refuseCopySwapShape(facts)
-	assert.Equal(t, CopySwapCauseDependentViews, cause)
+	assert.Equal(t, []CopySwapRefusalCause{CopySwapCauseDependentViews, CopySwapCausePublicationMember}, causesOf(facts))
 
 	facts = supportedCopySwapShape()
 	facts.publications = []string{"analytics"}
-	facts.subscriptions = 1
-	cause, _ = refuseCopySwapShape(facts)
-	assert.Equal(t, CopySwapCausePublicationMember, cause)
+	facts.subscriptions = []string{"sub_orders"}
+	assert.Equal(t, []CopySwapRefusalCause{CopySwapCausePublicationMember, CopySwapCauseSubscriptionTarget}, causesOf(facts))
 
 	facts = supportedCopySwapShape()
-	facts.subscriptions = 1
+	facts.subscriptions = []string{"sub_orders"}
 	facts.dependents = []string{"rule audit_rows on table audit"}
-	cause, _ = refuseCopySwapShape(facts)
-	assert.Equal(t, CopySwapCauseSubscriptionTarget, cause)
+	assert.Equal(t, []CopySwapRefusalCause{CopySwapCauseSubscriptionTarget, CopySwapCauseDependents}, causesOf(facts))
 }
 
 // The engine's own publication for the table is set aside by its exact
@@ -125,21 +140,70 @@ func TestPublicationsOtherThanEngineKeepsEveryNameButTheExactOne(t *testing.T) {
 	assert.Empty(t, publicationsOtherThanEngine(nil, engine))
 }
 
+// Every cause a table can have is reported in the one decision order. The
+// order fixes the primary cause, and with it the verdict's class, the
+// NoPrimaryKey mark, and the guidance: whole-table facts first, then the
+// key, then the dependents, and the replica identity last, so its
+// environmental class leads only when nothing else refuses the table.
+func TestRefuseCopySwapShapeReportsEveryCauseInDecisionOrder(t *testing.T) {
+	f := supportedCopySwapShape()
+	f.relpersistence = "u"
+	f.forceRLS = true
+	f.relkind = "p"
+	f.pkType = "uuid"
+	f.replicaIdentity = "n"
+	f.foreignKeysIn = []string{"lines_order_fk on public.lines"}
+	f.triggers = []string{"touch_row"}
+	f.dependentViews = []string{"view public.totals"}
+	f.publications = []string{"analytics"}
+	f.subscriptions = []string{"sub_orders"}
+	f.dependents = []string{"function public.count_rows()"}
+	assert.Equal(t, []CopySwapRefusalCause{
+		CopySwapCauseUnlogged,
+		CopySwapCauseForceRLS,
+		CopySwapCausePartitioned,
+		CopySwapCausePKUnsupported,
+		CopySwapCauseForeignKeys,
+		CopySwapCauseTriggers,
+		CopySwapCauseDependentViews,
+		CopySwapCausePublicationMember,
+		CopySwapCauseSubscriptionTarget,
+		CopySwapCauseDependents,
+		CopySwapCauseReplicaIdentity,
+	}, causesOf(f))
+
+	keyless := supportedCopySwapShape()
+	keyless.pkColumns = 0
+	keyless.replicaIdentity = "n"
+	var shapeErr *UnsupportedCopySwapShapeError
+	require.ErrorAs(t, copySwapShapeError(keyless), &shapeErr)
+	assert.Equal(t, CopySwapCausePKUnsupported, shapeErr.Cause, "the key leads a keyless table whose identity is also NOTHING")
+	assert.True(t, shapeErr.NoPrimaryKey)
+}
+
+// A plain table that has inheritance children, though it inherits from
+// nothing, is part of an inheritance tree.
+func TestRefusePartitionedRefusesAnInheritanceParent(t *testing.T) {
+	f := supportedCopySwapShape()
+	f.hasSubclass = true
+	c := onlyCause(t, f)
+	assert.Equal(t, CopySwapCausePartitioned, c.Cause)
+	assert.Equal(t, "the table is part of an inheritance tree", c.Detail)
+}
+
 // Whole-table facts decide before key and dependent facts: a table that is
-// both UNLOGGED and keyless reports the durability cause, and a forced-RLS
-// table with a foreign key reports the security cause.
+// both UNLOGGED and keyless reports the durability cause first, and a
+// forced-RLS table with a foreign key reports the security cause first.
 func TestRefuseCopySwapShapeDecidesWholeTableFactsFirst(t *testing.T) {
 	facts := supportedCopySwapShape()
 	facts.relpersistence = "u"
 	facts.pkColumns = 0
-	cause, _ := refuseCopySwapShape(facts)
-	assert.Equal(t, CopySwapCauseUnlogged, cause)
+	assert.Equal(t, []CopySwapRefusalCause{CopySwapCauseUnlogged, CopySwapCausePKUnsupported}, causesOf(facts))
 
 	facts = supportedCopySwapShape()
 	facts.forceRLS = true
-	facts.foreignKeysOut = 1
-	cause, _ = refuseCopySwapShape(facts)
-	assert.Equal(t, CopySwapCauseForceRLS, cause)
+	facts.foreignKeysOut = []string{"orders_customer_fk to public.customers"}
+	assert.Equal(t, []CopySwapRefusalCause{CopySwapCauseForceRLS, CopySwapCauseForeignKeys}, causesOf(facts))
 }
 
 // Only a table with no primary key at all is marked NoPrimaryKey: adding a
@@ -177,9 +241,10 @@ func TestCopySwapShapeErrorMarksOnlyAKeylessTable(t *testing.T) {
 }
 
 // Every copy-and-swap cause routes to the class docs/refusal-classes.md
-// decides for it: a replica identity the operator can set and every cluster
-// and volume cause are environmental, since the same table is admitted once
-// state outside the engine changes; every other shape cause is a capability
+// decides for it: a replica identity of NOTHING, which the operator can set
+// to DEFAULT, and every cluster and volume cause are environmental, since the
+// same table is admitted once state outside the engine changes; every other
+// shape cause, an index replica identity included, is a capability
 // boundary, since admitting it takes an engine capability; every answer is a
 // member of refusal.Classes(), and the zero cause — the shape is supported —
 // has no class.
@@ -187,6 +252,7 @@ func TestEveryCopySwapRefusalCauseNamesItsClass(t *testing.T) {
 	want := map[CopySwapRefusalCause]refusal.Class{
 		CopySwapCausePKUnsupported:              refusal.ClassCapabilityBoundary,
 		CopySwapCauseReplicaIdentity:            refusal.ClassEnvironmental,
+		CopySwapCauseReplicaIdentityIndex:       refusal.ClassCapabilityBoundary,
 		CopySwapCauseForeignKeys:                refusal.ClassCapabilityBoundary,
 		CopySwapCauseTriggers:                   refusal.ClassCapabilityBoundary,
 		CopySwapCausePartitioned:                refusal.ClassCapabilityBoundary,

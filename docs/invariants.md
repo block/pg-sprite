@@ -799,7 +799,12 @@ and rival-backend tests), so a run whose lock went to another engine cannot stam
 checkpoint over the newer engine's row; `pkg/schemachange` `Runner.Discard` takes the table's
 lock itself before it reads the row or drops anything, and a held lock refuses it at once with
 `TableLockHeldError`, touching nothing, so a discard cannot overlap a run on the table
-(`TestRunnerDiscardRefusesWhileARunHoldsTheTableLock`); `pkg/migrate` `Run` and `RunDesired` prove, before the
+(`TestRunnerDiscardRefusesWhileARunHoldsTheTableLock`); `pkg/migrate` `RunRowSecurity` and
+`RunReviewedRowSecurity` take the table's lock the same way, from `Options.Connection` proven to
+reach the pool's database, before they read the checkpoint row, and run the row security
+change under the session's `Bind` context, so a run in progress stops the change at once with
+`TableLockHeldError`, nothing executed
+(`TestRunRowSecurityStopsAtOnceWhileTheTableLockIsHeld`); `pkg/migrate` `Run` and `RunDesired` prove, before the
 preflight and before the lock session opens, that `CopySwapOptions.Connection` reaches the
 pool's database (the cluster's system identifier and `current_database()` on both sides), and
 stop with `CopySwapConnectionMismatchError` otherwise, since an advisory lock taken in another
@@ -1210,11 +1215,24 @@ table while the catalog shows the run's shadow or retained source. Every other d
 on the table reads the row the same way before it does: `refuseOverStoppedRun` for an index
 rename, the accepted blocking passthrough, and a reviewed plan's index drop;
 `refuseEmptyPlanOverStoppedRun` for an empty plan in `RunDesired` and
-`RunDesiredWithRowSecurity`; `AdmitRowSecurityStoppedRun` before a row security file's atomic
-change; and `AdmitStoppedRun` and `AdmitPlanStoppedRun` in the dry runs, which end in the
-refusal the apply gives. `ALTER TYPE ... ADD VALUE` is exempt: it locks no table and changes
+`RunDesiredWithRowSecurity`; `RunRowSecurity` and `RunReviewedRowSecurity` before a row
+security file's atomic change, which read the row under the table's lock (LK-1), taken first
+and never waited for, so no run starts on the table between the read and the change's commit
+(`TestRunRowSecurityStopsAtOnceWhileTheTableLockIsHeld`); and `AdmitStoppedRun`,
+`AdmitPlanStoppedRun`, and `AdmitRowSecurityStoppedRun` in the dry runs, which end in the
+refusal the apply gives. The row security executors read no row themselves: a host reaches them
+through the migrate doors. `ALTER TYPE ... ADD VALUE` is exempt: it locks no table and changes
 nothing in a table's model; so is a reviewed plan's blocking drop of a partitioned table's
-index, since no copy-and-swap run can stop on a partitioned table. `pkg/schemachange` applies the
+index, since no copy-and-swap run can stop on a partitioned table; and so is a desired plan that
+creates its table, which runs only once the executing session finds the table absent.
+`TestEveryDoorChecksForAStoppedRunBeforeItExecutes` walks the package's source from every exported
+function and fails on a path to an executor call, a copy-and-swap `Runner`, or a desired plan
+reported converged that passes none of these checks and is not one of these exemptions. The walk
+proves a check is reached, not that its answer is obeyed: a door that reads the row and ignores a
+held table is caught only by that door's integration test, and an executor function passed as a
+value rather than called is not followed. It covers `pkg/migrate`'s doors alone; a host that calls
+`pkg/executor` itself owns the check, as [schemabot-integration.md](schemabot-integration.md)
+says. `pkg/schemachange` applies the
 same guard on the resume path: `InspectResume` and `Reconciler.Reconcile` read the row through
 `checkResumeRow` — the row must name this table and the derived slot (`resume-row-mismatch`),
 be non-terminal (`resume-row-terminal`), and not be a row whose cutover already began
@@ -1352,7 +1370,10 @@ orphan, under `Store.WithSlotLock`, every table's rows read again by slot name t
 `Store.LiveRowNamesSlot`, through `DropIdleSlot` (discard-drops-an-unrecorded-shadow-and-slot
 test), and refuses as `resume-slot-foreign` a slot another table's live row names, since the
 derived name is a hash two tables can share
-(`TestRunnerDiscardKeepsTheSlotAnotherTablesRowNames`) — where
+(`TestRunnerDiscardKeepsTheSlotAnotherTablesRowNames`), and a slot a process holds with
+`decode.ErrSlotActive`; both refusals are judged first, before the shadow or the fence is
+dropped, and again at the slot for a row or holder that arrived in between
+(`TestRunnerDiscardRefusesAHeldUnrecordedSlotBeforeDroppingAnything`) — where
 `Runner.checkDiscardable` drops a slot only when it is the target's derived name and refuses any other
 as `resume-row-mismatch` before discarding anything (refuses-a-row-naming-another-engine-slot
 test); the slot
@@ -1660,9 +1681,12 @@ referenced table by OID; it refuses a referenced table that is a partition of th
 (`TestAddPartitionedForeignKeyRefusals/a_referenced_table_that_is_a_partition_of_the_target`);
 under the tree's lock, before the parent's statement, it proves the parent's
 and the referenced table's names still resolve to the tables it resolved and that every leaf has
-exactly one foreign key of the requested definition, validated and attached to nothing, which is
-the one its leaf step recorded, refusing a leaf changed since its leaf step as
-`partitioned-foreign-key-leaf-changed`, which a rerun gets past
+exactly one foreign key the parent's statement could adopt — validated, attached to nothing, and
+of the requested definition apart from any `ON DELETE` column list, the rule PostgreSQL 14 to 17
+adopt by — which is the one its leaf step recorded, refusing a leaf changed since its leaf step as
+`partitioned-foreign-key-leaf-changed`, which a rerun gets past; when the change is a foreign key the
+parent could adopt whose `ON DELETE` column list is not the requested one, the rerun refuses it as
+`partitioned-foreign-key-conflict` before any leaf step
 (`TestAddPartitionedForeignKeyParentStepFailsClosed`); a rerun reports the parent's foreign key
 done only when every partition carries one it adopted
 (`TestRequireAdoptedFKEverywhereRefusesAPartitionTheParentsDidNotAdopt`).

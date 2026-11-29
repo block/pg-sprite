@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/block/pg-sprite/pkg/dbconn"
@@ -40,7 +41,7 @@ func Introspect(ctx context.Context, db *pgxpool.Pool, schema, table string) (Mo
 	}()
 	m, err := introspectInTx(ctx, tx, schema, table)
 	if err != nil {
-		return Model{}, err
+		return Model{}, encodingVerdict(err)
 	}
 	if err := tx.Rollback(ctx); err != nil {
 		return Model{}, fmt.Errorf("end introspection: %w", err)
@@ -56,7 +57,35 @@ func Introspect(ctx context.Context, db *pgxpool.Pool, schema, table string) (Mo
 // transaction on a pg_catalog-only search_path, which the row-security read
 // sets last; a caller that needs another path afterwards sets it again.
 func IntrospectTx(ctx context.Context, tx pgx.Tx, schema, table string) (Model, error) {
-	return introspectInTx(ctx, tx, schema, table)
+	m, err := introspectInTx(ctx, tx, schema, table)
+	if err != nil {
+		return Model{}, encodingVerdict(err)
+	}
+	return m, nil
+}
+
+// SQLSTATEs the server reports for text it cannot send in the client's
+// encoding: bytes invalid in the database's encoding, and a character the
+// client's encoding has no equivalent for.
+const (
+	sqlstateCharacterNotInRepertoire = "22021"
+	sqlstateUntranslatableCharacter  = "22P05"
+)
+
+// encodingVerdict adds ErrUnrenderableEncoding to a read the server refused
+// because the table's definition holds text it cannot send as UTF-8, so a
+// caller names the cause instead of showing the server's error alone.
+func encodingVerdict(err error) error {
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) {
+		return err
+	}
+	switch pgErr.Code {
+	case sqlstateCharacterNotInRepertoire, sqlstateUntranslatableCharacter:
+		return fmt.Errorf("%w: %w", ErrUnrenderableEncoding, err)
+	default:
+		return err
+	}
 }
 
 // introspectInTx introspects schema.table inside an open transaction. It
