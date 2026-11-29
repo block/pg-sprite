@@ -808,7 +808,14 @@ lock itself before it reads the row or drops anything, and a held lock refuses i
 reach the pool's database, before they read the checkpoint row, and run the row security
 change under the session's `Bind` context, so a run in progress stops the change at once with
 `TableLockHeldError`, nothing executed
-(`TestRunRowSecurityStopsAtOnceWhileTheTableLockIsHeld`); `pkg/migrate` `Run` and `RunDesired` prove, before the
+(`TestRunRowSecurityStopsAtOnceWhileTheTableLockIsHeld`); a lock session that cannot read its
+own start (`dbconn.ErrSessionStartHidden`) is refused before the lock is taken at every door,
+each in a failed `table-lock-unconfirmed` verdict that says nothing was created
+(`TestCopyAndSwapRefusesALockSessionThatCannotReadItsOwnStart`,
+`TestDiscardRefusesALockSessionThatCannotReadItsOwnStart`,
+`TestRunRowSecurityRefusesALockSessionThatCannotReadItsOwnStart`, and
+`TestPartitionedFailureVerdictsNameAHiddenLockSession` for the partitioned builds' verdicts);
+`pkg/migrate` `Run` and `RunDesired` prove, before the
 preflight and before the lock session opens, that `CopySwapOptions.Connection` reaches the
 pool's database (the cluster's system identifier and `current_database()` on both sides), and
 stop with `CopySwapConnectionMismatchError` otherwise, since an advisory lock taken in another
