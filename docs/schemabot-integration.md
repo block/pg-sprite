@@ -118,7 +118,11 @@ implementation time):
   whose grants stop at Tier 1 can still run in-place changes while copy-and-swap refuses
   with the exact missing `GRANT`. `schemachange.CheckCopySwap` is the one call the adapter
   makes for the copy-and-swap route, as `pkg/migrate` does: it folds the privilege, shape,
-  and environment checks and returns the `CopySwapTarget` every writing step requires. For a
+  statistics access, and environment checks and returns the `CopySwapTarget` every writing
+  step requires. An adapter that composes the checks itself calls
+  `preflight.CheckCopySwapStatisticsAccess` after `CheckCopySwapShape` and before
+  `CheckCopySwapEnvironment`; the fold skips it for a run that only finishes a committed swap,
+  which renames no statistics object. For a
   live run, pass in `CopySwapEnvironment.SlotLagCeilingBytes` the ceiling the catch-up will
   enforce: the disk check counts it beside the shadow, zero counts
   `preflight.DefaultSlotLagCeiling` (the catch-up's default), and a negative value is
@@ -140,7 +144,7 @@ implementation time):
   so at plan time, on a table with a stopped row, it describes that row's run: a different
   statement is refused by the run as `resume-row-mismatch`, and its own copy was not
   measured.
-  `preflight.CheckCopySwap` runs the same three checks without that measure, so it asks a
+  `preflight.CheckCopySwap` runs the same four checks without that measure, so it asks a
   resume for the whole requirement again. Pass `schemachange.CopySwapRestart` for a run
   with `RunOptions.Restart` set and `schemachange.CopySwapResume` for every other run; the
   zero value is refused. A restart is checked as a fresh run with `Held` zero, because its

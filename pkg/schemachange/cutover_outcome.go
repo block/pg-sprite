@@ -121,7 +121,8 @@ func (s SwappedTable) CarriedCompare() CarriedCompare { return s.carried }
 // renames and handoffs, and refuses to commit unless it shows exactly what
 // the swap set out to produce: the shadow's OID under the source name, the
 // source's OID under the _old name, every paired shadow dependent under its
-// source partner's name, every owned sequence on the live table, and every
+// source partner's name — a statistics object in its partner's schema too —
+// every owned sequence on the live table, and every
 // identity column recreated under the source sequence's name with the
 // options the handoff set out to declare — computed from the source's and
 // the live column's type before the handoff ran, so this read checks the
@@ -155,7 +156,7 @@ func confirmSwap(ctx context.Context, tx pgx.Tx, ready CutoverReady, identities 
 	if err != nil {
 		return fmt.Errorf("live %s.%s: %w", schema, live, err)
 	}
-	if missing := missingNames(ready.statistics.Pairs, dependentNames(statistics)); len(missing) > 0 {
+	if missing := missingStatistics(ready.statistics.Pairs, statistics); len(missing) > 0 {
 		return refuse(CauseSwapMismatch, nil, "after the swap live %s.%s lacks statistics it was to take over: %s", schema, live, joinNames(missing))
 	}
 	sequences, err := readOwnedSequences(ctx, tx, liveOID)
@@ -182,6 +183,22 @@ func missingNames(pairs []DependentPair, live []string) []string {
 	for _, pair := range pairs {
 		if !slices.Contains(live, pair.SourceName) {
 			missing = append(missing, pair.SourceName)
+		}
+	}
+	return missing
+}
+
+// missingStatistics lists, schema-qualified, each pair's source
+// extended-statistics object that the live table does not carry under the
+// same name in the same schema.
+func missingStatistics(pairs []DependentPair, live []dependent) []string {
+	var missing []string
+	for _, pair := range pairs {
+		carried := slices.ContainsFunc(live, func(d dependent) bool {
+			return d.schema == pair.Schema && d.name == pair.SourceName
+		})
+		if !carried {
+			missing = append(missing, pair.Schema+"."+pair.SourceName)
 		}
 	}
 	return missing
