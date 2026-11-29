@@ -49,6 +49,15 @@ type Request struct {
 	ForeignKeySchemas []string
 }
 
+// newTableNeedsScratchBuild reports whether planning a table the target
+// lacks must build the desired table in a scratch schema: to check the tables
+// its foreign keys reference, or to prove that what it uses in an extension
+// schema belongs to an extension.
+func newTableNeedsScratchBuild(ds statement.DesiredSchema) bool {
+	references := len(ds.ReferencedTables()) > 0 || len(ds.ForeignReferencedTables()) > 0
+	return references || len(ds.ExtensionSchemas()) > 0
+}
+
 // Plan derives the ordered, classified, and routed convergence plan for the
 // desired schema against the live database: introspect the live table,
 // derive the changes (the full qualified desired schema when the table does
@@ -105,8 +114,10 @@ func Plan(ctx context.Context, pool *pgxpool.Pool, req Request) (plan.Report, er
 		// lets the plan reach. Building the desired table in the
 		// scratch schema checks each one, so planning refuses a missing or
 		// unreadable table, and one whose referenced columns the role cannot
-		// reference, instead of leaving the create to fail.
-		if len(ds.ReferencedTables()) > 0 || len(ds.ForeignReferencedTables()) > 0 {
+		// reference, instead of leaving the create to fail. The same build
+		// proves that whatever the table uses in an extension schema is an
+		// extension's own object, so a plan refuses what the create would.
+		if newTableNeedsScratchBuild(ds) {
 			desired, err := schemadiff.IntrospectDesiredWith(ctx, pool, req.Schema, ds, desiredOpts)
 			if err != nil {
 				return plan.Report{}, err
