@@ -234,6 +234,30 @@ func TestCapabilitiesTextNamesTheOldestServerMajor(t *testing.T) {
 		"\n")
 }
 
+// A row's extra lines print in a fixed order under its attribute line:
+// the preview flag, the oldest server major, then the owner. No registry
+// row carries all three, so a row built here pins the order.
+func TestCapabilityBlockOrdersItsExtraLines(t *testing.T) {
+	row := capabilities.Row{
+		Operation:       "an operation",
+		Tier:            capabilities.TierOne,
+		StatusMark:      capabilities.StatusSupported,
+		Maturity:        capabilities.MaturityPreview,
+		EnginePath:      capabilities.PathCopyAndSwap,
+		MinServerMajor:  18,
+		OwningToolClass: "another tool",
+		FrontDoors:      capabilities.FrontDoors{Migrate: capabilities.DoorSupported, Diff: capabilities.DoorSupported},
+	}
+	var b strings.Builder
+	writeCapabilityBlock(&b, row)
+
+	assert.Equal(t, "  an operation\n"+
+		"    ✅ t1 · preview · copy_and_swap · migrate: yes · diff: yes\n"+
+		"    preview: runs only with --copy-and-swap\n"+
+		"    needs PostgreSQL 18 or later\n"+
+		"    owner: another tool\n", b.String())
+}
+
 // Color styles only the area labels, so the listing reads the same with
 // NO_COLOR or when piped.
 func TestCapabilitiesTextColorsOnlyAreaLabels(t *testing.T) {

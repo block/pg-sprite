@@ -125,6 +125,10 @@ func TestValidateRules(t *testing.T) {
 			r.RefusalReason = verdict.ReasonBackendUnavailable
 		},
 		"min server major later than the oldest supported": func(r *Row) { r.MinServerMajor = 14 },
+		"detail names the min server major": func(r *Row) {
+			r.MinServerMajor = 18
+			r.OnlineSafetyDetail = "server version 17 or later"
+		},
 		"none only on T3":            func(r *Row) { r.EnginePath = PathNone },
 		"No names owner":             func(r *Row) { r.OnlineSafetyProblem = false },
 		"Yes omits owner":            func(r *Row) { r.OwningToolClass = "owner" },

@@ -214,7 +214,9 @@ const oldestSupportedServerMajor = 14
 
 // validateMinServerMajor checks that min_server_major appears only on a T1
 // row, where maturity alone would otherwise claim every supported major, and
-// only when it names a major later than the oldest supported one.
+// only when it names a major later than the oldest supported one. The
+// generated table takes the row's version from online_safety_detail and the
+// CLI from min_server_major, so the detail must name the same major.
 func validateMinServerMajor(row Row) error {
 	if row.MinServerMajor == 0 {
 		return nil
@@ -224,6 +226,9 @@ func validateMinServerMajor(row Row) error {
 	}
 	if row.MinServerMajor <= oldestSupportedServerMajor {
 		return fmt.Errorf("min_server_major %d must be later than %d; omit it when every supported major runs the row", row.MinServerMajor, oldestSupportedServerMajor)
+	}
+	if want := fmt.Sprintf("%d or later", row.MinServerMajor); !strings.Contains(row.OnlineSafetyDetail, want) {
+		return fmt.Errorf("min_server_major %d needs online_safety_detail to say %q, so the table and the CLI name the same major", row.MinServerMajor, want)
 	}
 	return nil
 }
