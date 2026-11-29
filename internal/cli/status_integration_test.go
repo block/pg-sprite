@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	neturl "net/url"
 	"os"
 	"strings"
@@ -16,6 +17,9 @@ import (
 	"github.com/block/pg-sprite/pkg/checkpoint"
 	"github.com/block/pg-sprite/pkg/dbconn"
 	"github.com/block/pg-sprite/pkg/decode"
+	"github.com/block/pg-sprite/pkg/migrate"
+	"github.com/block/pg-sprite/pkg/schemachange"
+	"github.com/block/pg-sprite/pkg/statement"
 )
 
 // The tests here stop a copy-and-swap run of
@@ -67,6 +71,7 @@ func TestStatusListsAStoppedLiveRunWithItsSlotAndTheDiscard(t *testing.T) {
 	assert.False(t, run.Running)
 	assert.Zero(t, run.RunningPID)
 	assert.False(t, run.WriteFence, "a live run fences nothing")
+	assert.False(t, run.WriteFenceStanding, "a live run fences nothing")
 	require.NotNil(t, run.Slot)
 	assert.Equal(t, stopped.SlotName, run.Slot.Name)
 	assert.True(t, run.Slot.Exists)
@@ -143,12 +148,107 @@ func TestStatusShowsTheWriteFenceOfAStoppedOfflineRun(t *testing.T) {
 	assert.Equal(t, "verifying", run.Phase)
 	assert.Nil(t, run.Slot, "an offline run decodes no WAL")
 	assert.True(t, run.WriteFence)
+	assert.True(t, run.WriteFenceStanding, "the fence is enabled as the run installed it, so it refuses writes")
 
 	cmd := &StatusCmd{DBFlags: DBFlags{URL: f.url}}
 	var text strings.Builder
 	require.NoError(t, cmd.run(t.Context(), &text))
 	assert.Contains(t, text.String(), "write fence: installed")
 	assert.Contains(t, text.String(), "--block-writes "+f.table()+" to resume, or abandon the change with: pg-sprite discard "+f.table()+"\n")
+}
+
+// A stopped offline run whose fence was disabled by hand still has the
+// trigger on the table, which a discard takes off, so write_fence stays
+// true; but the trigger no longer fires, so the table takes writes and
+// write_fence_standing is false, as the migrate verdict's writes_blocked
+// says for the same table. Its resume still carries --block-writes: the
+// stopped run blocked writes, whatever has since been done to its fence.
+func TestStatusShowsAWriteFenceDisabledByHandAsNotStanding(t *testing.T) {
+	f := newDiscardFixture(t, testutil.NewDatabase(t, testutil.StartPostgres(t)))
+	f.stopRetypeAt(t, checkpoint.PhaseVerifying, true)
+	f.exec(t, `ALTER TABLE %s.orders DISABLE TRIGGER pgsprite_write_fence`)
+	f.exec(t, `INSERT INTO %s.orders (id, qty) VALUES (5001, 1)`)
+
+	report := runStatusJSON(t, f.url)
+
+	require.Len(t, report.StoppedRuns, 1)
+	run := report.StoppedRuns[0]
+	assert.Equal(t, "verifying", run.Phase)
+	assert.True(t, run.WriteFence, "the disabled trigger is still on the table")
+	assert.False(t, run.WriteFenceStanding, "a disabled fence refuses no write")
+
+	cmd := &StatusCmd{DBFlags: DBFlags{URL: f.url}}
+	var text strings.Builder
+	require.NoError(t, cmd.run(t.Context(), &text))
+	assert.Contains(t, text.String(), "--block-writes "+f.table()+" to resume")
+}
+
+// An offline run's swap renames the fenced source to its _old name, so the
+// fence rides along to the retained copy, and the run then drops that copy
+// or, under --keep-old, takes the fence off it. A run killed between the
+// swap and that step leaves a cutover row and a retained source that still
+// carries its fence. The test reaches that state by stopping a --keep-old
+// run after its swap, whose done save times out on the row a second
+// session holds locked, and putting the fence the settle took off back on
+// the retained copy as the install shapes it. The table under the source's
+// name, the new one, carries no fence trigger, so write_fence is false;
+// the cutover row's fence is read on the retained copy too, as migrate
+// reads it, so write_fence_standing is true and the resume carries
+// --block-writes.
+func TestStatusFollowsTheRetainedSourceForACutoverRowsWriteFence(t *testing.T) {
+	f := newDiscardFixture(t, testutil.NewDatabase(t, testutil.StartPostgres(t)))
+	cmd := f.migrateCmd(true)
+	cmd.KeepOld = true
+	opts := cmd.options(slog.New(slog.DiscardHandler))
+	var holder pgx.Tx
+	opts.CopySwap.OnCheckpoint = func(ctx context.Context, cp checkpoint.Checkpoint) error {
+		if cp.Phase != checkpoint.PhaseCutover {
+			return nil
+		}
+		tx, err := f.pool.Begin(context.WithoutCancel(ctx))
+		if err != nil {
+			return err
+		}
+		holder = tx
+		// Only this run's row: the checkpoint table is shared with every
+		// other test on the server, whose saves would time out on it too.
+		_, err = tx.Exec(ctx, `
+			SELECT 1
+			FROM pgsprite.pgsprite_checkpoint
+			WHERE schema_name = $1
+				AND table_name = 'orders'
+			FOR UPDATE`, f.schema)
+		return err
+	}
+	st, err := statement.ParseOne(cmd.Alter)
+	require.NoError(t, err)
+	_, err = migrate.Run(t.Context(), f.pool, st, opts)
+	require.Error(t, err, "the done save timed out on the locked row")
+	require.NotNil(t, holder)
+	require.NoError(t, holder.Rollback(t.Context()))
+	require.Equal(t, "bigint", f.qtyType(t), "the swap committed: the table under the source's name has the new type")
+	old := pgx.Identifier{f.schema, schemachange.OldName(f.schema, "orders")}.Sanitize()
+	_, err = f.pool.Exec(t.Context(), `
+		CREATE TRIGGER pgsprite_write_fence
+			BEFORE INSERT OR UPDATE OR DELETE OR TRUNCATE ON `+old+`
+			FOR EACH STATEMENT
+			EXECUTE FUNCTION pgsprite.pgsprite_write_fence()`)
+	require.NoError(t, err)
+	_, err = f.pool.Exec(t.Context(), `ALTER TABLE `+old+` ENABLE ALWAYS TRIGGER pgsprite_write_fence`)
+	require.NoError(t, err)
+
+	report := runStatusJSON(t, f.url)
+
+	require.Len(t, report.StoppedRuns, 1)
+	run := report.StoppedRuns[0]
+	assert.Equal(t, "cutover", run.Phase)
+	assert.False(t, run.WriteFence, "the swapped-in table carries no fence")
+	assert.True(t, run.WriteFenceStanding, "the retained source carries the fence, enabled")
+
+	status := &StatusCmd{DBFlags: DBFlags{URL: f.url}}
+	var text strings.Builder
+	require.NoError(t, status.run(t.Context(), &text))
+	assert.Contains(t, text.String(), "--block-writes "+f.table()+" to resume")
 }
 
 // A role that may not read the checkpoint table cannot know whether a run

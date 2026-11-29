@@ -67,14 +67,28 @@ type statusRun struct {
 	Slot *statusSlot `json:"slot"`
 	// WriteFence is true when the table carries a trigger of the write
 	// fence's name (schemachange.WriteFencePresent), whatever its
-	// enablement; a migrate verdict's writes_blocked instead says whether
-	// that fence refuses application writes (schemachange.WriteFenceStands).
+	// enablement: what a discard takes off the table.
 	WriteFence bool `json:"write_fence"`
+	// WriteFenceStanding is true when the run's write fence refuses
+	// application writes (schemachange.WriteFenceStands), read as a
+	// migrate verdict's writes_blocked reads it: on the table, or, for a
+	// row in phase cutover, whose swap may have committed and carried the
+	// fence to the retained copy, on that copy.
+	WriteFenceStanding bool `json:"write_fence_standing"`
 }
 
 // stopped reports whether no session is running the run: its leftovers
 // stand until someone resumes or discards it.
 func (r statusRun) stopped() bool { return !r.Running }
+
+// fenced reports whether the run left a write fence, standing or not, so
+// it is a run that blocked writes and resumes with --block-writes.
+func (r statusRun) fenced() bool {
+	if r.WriteFence {
+		return true
+	}
+	return r.WriteFenceStanding
+}
 
 // statusSlot is the replication slot a run's row names, as
 // pg_replication_slots reports it.
@@ -163,6 +177,9 @@ func readStatusRun(ctx context.Context, pool *pgxpool.Pool, row checkpoint.Unfin
 	if run.WriteFence, err = schemachange.WriteFencePresent(ctx, pool, row.Schema, row.Table); err != nil {
 		return statusRun{}, err
 	}
+	if run.WriteFenceStanding, err = writeFenceStanding(ctx, pool, row); err != nil {
+		return statusRun{}, err
+	}
 	if row.SlotName == "" {
 		return run, nil
 	}
@@ -182,4 +199,20 @@ func readStatusRun(ctx context.Context, pool *pgxpool.Pool, row checkpoint.Unfin
 		run.Slot.RetainedBytes = &retained
 	}
 	return run, nil
+}
+
+// writeFenceStanding reports whether the write fence of the run on row's
+// table refuses application writes, as migrate reads it for a stopped
+// run's writes_blocked. Before its swap the fence stands on the source; a
+// swap commits in phase cutover and carries the fence to the retained
+// copy, so for a cutover row the retained copy's fence counts too.
+func writeFenceStanding(ctx context.Context, pool *pgxpool.Pool, row checkpoint.Unfinished) (bool, error) {
+	standing, err := schemachange.WriteFenceStands(ctx, pool, row.Schema, row.Table)
+	if err != nil {
+		return false, err
+	}
+	if standing || row.Phase != checkpoint.PhaseCutover.String() {
+		return standing, nil
+	}
+	return schemachange.WriteFenceStands(ctx, pool, row.Schema, schemachange.OldName(row.Schema, row.Table))
 }

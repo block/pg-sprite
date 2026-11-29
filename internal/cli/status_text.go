@@ -85,19 +85,36 @@ func writeStatusRun(b *strings.Builder, run statusRun) {
 	if run.Slot != nil {
 		fmt.Fprintf(b, "    replication slot %s: %s\n", run.Slot.Name, slotSummary(*run.Slot))
 	}
-	if run.WriteFence {
-		fmt.Fprintf(b, "    write fence: installed; every write to %s is refused until the run finishes or is discarded\n", run.Table)
-	}
+	writeFenceLine(b, run)
 	if !run.stopped() {
 		return
 	}
 	resume := "re-run the same pg-sprite migrate --copy-and-swap command"
-	if run.WriteFence {
+	if run.fenced() {
 		resume += " with --block-writes " + run.Table
 	}
 	fmt.Fprintf(b, "    next: %s to resume, or abandon the change with: pg-sprite discard %s\n", resume, run.Table)
 	if run.Phase == checkpoint.PhaseCutover.String() {
 		b.WriteString("    (discard is refused once the swap has committed; the same migrate command then finishes the change)\n")
+	}
+}
+
+// writeFenceLine writes what the run's write fence does to the table's
+// writes: refuses them while it stands, or lets them through when the
+// trigger is on the table but disabled, enabled for replica sessions
+// only, or not of the fence's shape. A fence that stands with no fence
+// trigger on the table stands on the retained source a cutover row's
+// committed swap carried it to. A run with no fence writes nothing.
+func writeFenceLine(b *strings.Builder, run statusRun) {
+	switch {
+	case run.WriteFenceStanding && !run.WriteFence:
+		b.WriteString("    write fence: installed on the retained source the swap left, and refusing writes to it until the run finishes\n")
+	case run.WriteFenceStanding:
+		fmt.Fprintf(b, "    write fence: installed and refusing writes; every write to %s is refused until the run finishes or is discarded\n", run.Table)
+	case run.WriteFence:
+		fmt.Fprintf(b, "    write fence: installed but not refusing writes (disabled, enabled for replica sessions only, or not of the fence's shape); %s takes writes meanwhile\n", run.Table)
+	default:
+		// No fence on the table: a live run, or a fence already gone.
 	}
 }
 

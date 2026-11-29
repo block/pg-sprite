@@ -727,7 +727,13 @@ copy-and-swap runs with a checkpoint row: 1
 Each run shows its phase, when it last saved its row, the statement, and what
 it holds: the slot with its `wal_status` and the WAL it retains
 (`pg_current_wal_lsn()` minus its `restart_lsn`), and the write fence when one
-is installed, in which case the resume line adds `--block-writes`. A run a
+is installed, in which case the resume line adds `--block-writes`. The fence
+line says whether the fence refuses the table's writes: a fence trigger
+disabled by hand, or enabled for replica sessions only, is still installed (a
+discard takes it off) but lets writes through, as the `writes_blocked` of a
+`migrate` verdict on the same table reports. For a run stopped in phase
+`cutover`, whose swap may have committed and carried the fence to the retained
+source, the fence on that copy counts too. A run a
 session holds the table's lock for is shown as `running (pid N)` with no next
 step. A stopped run ends with its two ways out: run the same statement again,
 which [resumes](copy-and-swap.md#stop-resume-and-start-over) it, or
@@ -769,7 +775,8 @@ field, so a consumer that decoded the array decodes this object instead.
 | `stopped_runs[].running` | True while a session holds the table's lock, as a run in progress or a discard does |
 | `stopped_runs[].running_pid` | That session's backend pid, `0` when `running` is false |
 | `stopped_runs[].slot` | The replication slot the row names, `null` for a run that decodes no WAL: `name`; `exists`, false when no logical slot of the name is in this database, so a resume makes a new one and reconciles; `active`; `wal_status`; `retained_bytes`, the WAL it keeps, `null` when it does not exist or has no restart position, as a slot with `wal_status` `lost` does |
-| `stopped_runs[].write_fence` | True when the table carries the write fence, which refuses every write to it |
+| `stopped_runs[].write_fence` | True when the table carries a trigger of the write fence's name, whatever its enablement: what `discard` takes off. It does not say the fence refuses writes; `write_fence_standing` does |
+| `stopped_runs[].write_fence_standing` | True when the run's write fence refuses application writes: the fence is on the table, enabled `ALWAYS` as the run installed it or for origin sessions, and of the fence's shape. For a row in phase `cutover` the fence on the retained source counts too, so this can be true while `write_fence` is false. The same reading as a `migrate` verdict's `writes_blocked` (`schemachange.WriteFenceStands`) |
 
 Both lists are always arrays, never `null`.
 

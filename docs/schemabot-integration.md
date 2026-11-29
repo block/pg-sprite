@@ -1417,8 +1417,10 @@ dropped and created again, or whose fence was dropped or disabled by hand, repor
 the `detail` says the checkpoint row remains but the table takes writes. A host's own status
 reader picks between the two exported reads by the question it asks:
 `schemachange.WriteFencePresent` says a trigger of the fence's name is on the table, which is
-what `pg-sprite status` shows and a discard takes off, and `schemachange.WriteFenceStands` says
-that trigger refuses application writes, which is what `writes_blocked` reports. The desired-state
+what a discard takes off and `pg-sprite status` reports as `write_fence`, and
+`schemachange.WriteFenceStands` says that trigger refuses application writes, which is what
+`writes_blocked` reports and `pg-sprite status` reports as `write_fence_standing`, read on the
+retained source too for a `cutover` row as `writes_blocked` reads it. The desired-state
 changes that run outside `Run` are refused the same way before they touch the table: a
 reviewed plan's `DROP INDEX CONCURRENTLY`, and a row security file's change, which runs in one
 transaction through `migrate.RunRowSecurity` (`migrate.RunReviewedRowSecurity` for a reviewed
