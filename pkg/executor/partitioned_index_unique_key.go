@@ -3,7 +3,6 @@ package executor
 import (
 	"context"
 	"fmt"
-	"slices"
 	"strings"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -13,18 +12,23 @@ import (
 
 // A unique index on a partitioned table can only enforce uniqueness inside
 // each partition, so PostgreSQL requires its plain key columns to contain the
-// partition key of every partitioned table it is created on, and refuses a
-// partition key that is an expression outright. It checks one partitioned
-// table at a time, as each gets its index, so the build checks the parent and
-// every sub-partitioned partition first and refuses with nothing created.
+// partition key of every partitioned table it is created on, each under the
+// key's collation and with the equality operator of the key's operator class,
+// and refuses a partition key that is an expression outright. It checks one
+// partitioned table at a time, as each gets its index: on the parent a
+// mismatch is refused at the ON ONLY step, which creates nothing, but on a
+// sub-partitioned partition only at that partition's step, after the parent's
+// invalid index exists, and a rerun resumes into that index and fails at the
+// same step. So the build checks the parent and every sub-partitioned
+// partition first and refuses with nothing created.
 //
 // The check matches columns by name, as the partitions of a tree name their
-// columns alike. The server also requires each matched column to share the
-// partition key's collation and equality operator; on the parent it refuses a
-// mismatch at the ON ONLY step, which creates nothing, but on a
-// sub-partitioned partition it refuses only at that partition's step, after
-// the parent's invalid index exists, and a rerun resumes into that index and
-// fails at the same step.
+// columns alike. An element's collation is the one it names, else its
+// column's; its equality operator is that of the operator class it names,
+// else of its column type's default btree class. A name or default the check
+// cannot resolve as the server does is not judged, which leaves that element
+// to the server's own check, as an element of a type the server serves
+// through a polymorphic or binary-coercible default class is.
 
 // UniqueIndexPartitionKeyError reports a unique index whose plain key columns
 // do not contain the partition key of every partitioned table in the tree. It
@@ -47,9 +51,37 @@ type MissingPartitionKey struct {
 	// Columns are its partition key columns the index's key lacks, in key
 	// order.
 	Columns []string
+	// Mismatched are its partition key columns the index's key names only
+	// under another collation or equality operator than the key's, in key
+	// order.
+	Mismatched []MismatchedPartitionKeyColumn
 	// Expression is true when its partition key includes an expression,
 	// which no unique index can contain.
 	Expression bool
+}
+
+// PartitionKeyMismatch is why the index's elements for a partition key column
+// do not match it.
+type PartitionKeyMismatch string
+
+const (
+	// PartitionKeyMismatchCollation is when no element for the column uses
+	// the partition key's collation.
+	PartitionKeyMismatchCollation PartitionKeyMismatch = "collation"
+	// PartitionKeyMismatchEquality is when the elements for the column that
+	// use the partition key's collation compare with another equality
+	// operator than the key's operator class.
+	PartitionKeyMismatchEquality PartitionKeyMismatch = "equality-operator"
+)
+
+// MismatchedPartitionKeyColumn is one partition key column a unique index
+// names only under another collation or equality operator than the key's.
+type MismatchedPartitionKeyColumn struct {
+	Column   string
+	Mismatch PartitionKeyMismatch
+	// Want names, schema-qualified, the partition key's collation for a
+	// collation mismatch, or its operator class for an equality mismatch.
+	Want string
 }
 
 // Error implements the error interface.
@@ -59,6 +91,16 @@ func (e *UniqueIndexPartitionKeyError) Error() string {
 		table := qualifiedName(m.Schema, m.Table)
 		if len(m.Columns) > 0 {
 			parts = append(parts, fmt.Sprintf("it lacks partition key column(s) %s of %s", strings.Join(m.Columns, ", "), table))
+		}
+		for _, c := range m.Mismatched {
+			switch c.Mismatch {
+			case PartitionKeyMismatchCollation:
+				parts = append(parts, fmt.Sprintf("it names partition key column %s of %s only under another collation than the key's %s", c.Column, table, c.Want))
+			case PartitionKeyMismatchEquality:
+				parts = append(parts, fmt.Sprintf("it names partition key column %s of %s only with another equality operator than the key's operator class %s", c.Column, table, c.Want))
+			default:
+				parts = append(parts, fmt.Sprintf("it names partition key column %s of %s only in a form that does not match the key (%s)", c.Column, table, c.Mismatch))
+			}
 		}
 		if m.Expression {
 			parts = append(parts, fmt.Sprintf("%s is partitioned by an expression, which no unique index can contain", table))
@@ -91,37 +133,89 @@ func keyedTables(target indexTarget, tree []partitionNode) []keyedTable {
 	return tables
 }
 
+// keyElement is one plain column of a unique index's key with the collation
+// and operator class it names, resolved.
+type keyElement struct {
+	column string
+	// namesCollation is whether the element names a collation; collation
+	// is the one it resolves to, zero when it resolves to none.
+	namesCollation bool
+	collation      uint32
+	// namesOpclass is whether the element names an operator class;
+	// equality is that class's equality operator, zero when the name
+	// resolves to none.
+	namesOpclass bool
+	equality     uint32
+}
+
+// plainKeyElements is the key of a constraint over columns, which names no
+// collation and no operator class.
+func plainKeyElements(columns []string) []statement.IndexKeyElement {
+	elems := make([]statement.IndexKeyElement, 0, len(columns))
+	for _, c := range columns {
+		elems = append(elems, statement.IndexKeyElement{Column: c})
+	}
+	return elems
+}
+
 // readUncoveredPartitionKeys reads the partition keys of tables and returns
-// the *UniqueIndexPartitionKeyError for the index whose plain key columns are
-// keyColumns, or nil when it contains every one.
-func readUncoveredPartitionKeys(ctx context.Context, q querier, schema, index string, keyColumns []string, tables []keyedTable) error {
+// the *UniqueIndexPartitionKeyError for the index whose plain key elements
+// are elems, or nil when it contains every one. schema is the index's and
+// its table's, the first schema of the search_path the build creates the
+// parent's index under, which an unqualified name an element spells resolves
+// in after the catalog.
+func readUncoveredPartitionKeys(ctx context.Context, q querier, schema, index string, elems []statement.IndexKeyElement, tables []keyedTable) error {
 	oids := make([]uint32, 0, len(tables))
 	for _, t := range tables {
 		oids = append(oids, t.oid)
 	}
-	keys, err := partitionKeyColumns(ctx, q, oids)
+	keys, err := partitionKeys(ctx, q, oids)
 	if err != nil {
 		return err
 	}
-	return checkUniquePartitionKeys(schema, index, keyColumns, tables, keys)
+	resolved := make([]keyElement, 0, len(elems))
+	for _, e := range elems {
+		r := keyElement{column: e.Column, namesCollation: len(e.Collation) > 0, namesOpclass: len(e.Opclass) > 0}
+		if r.namesCollation {
+			if r.collation, err = resolveElementName(ctx, q, elementCollationSQL, schema, e.Collation); err != nil {
+				return fmt.Errorf("read the collation of key column %s of index %s: %w", e.Column, qualifiedName(schema, index), err)
+			}
+		}
+		if r.namesOpclass {
+			if r.equality, err = resolveElementName(ctx, q, elementOpclassEqualitySQL, schema, e.Opclass); err != nil {
+				return fmt.Errorf("read the operator class of key column %s of index %s: %w", e.Column, qualifiedName(schema, index), err)
+			}
+		}
+		resolved = append(resolved, r)
+	}
+	return checkUniquePartitionKeys(schema, index, resolved, tables, keys)
 }
 
-// checkUniquePartitionKeys compares the index's plain key columns with each
-// table's partition key, keyed by table OID, in which an expression is the
-// empty string. Columns match by exact name.
-func checkUniquePartitionKeys(schema, index string, keyColumns []string, tables []keyedTable, keys map[uint32][]string) error {
+// checkUniquePartitionKeys compares the index's plain key elements with each
+// table's partition key, keyed by table OID. Columns match by exact name; a
+// matched column must also match the key's collation and equality operator
+// in at least one of the elements that name it.
+func checkUniquePartitionKeys(schema, index string, elems []keyElement, tables []keyedTable, keys map[uint32][]partitionKeyColumn) error {
 	var missing []MissingPartitionKey
 	for _, t := range tables {
 		m := MissingPartitionKey{Schema: t.schema, Table: t.name}
-		for _, column := range keys[t.oid] {
-			switch {
-			case column == "":
+		for _, k := range keys[t.oid] {
+			if k.name == "" {
 				m.Expression = true
-			case !slices.Contains(keyColumns, column):
-				m.Columns = append(m.Columns, column)
+				continue
+			}
+			named, collationMatched, matched := matchKeyColumn(k, elems)
+			switch {
+			case matched:
+			case !named:
+				m.Columns = append(m.Columns, k.name)
+			case !collationMatched:
+				m.Mismatched = append(m.Mismatched, MismatchedPartitionKeyColumn{Column: k.name, Mismatch: PartitionKeyMismatchCollation, Want: k.collationName})
+			default:
+				m.Mismatched = append(m.Mismatched, MismatchedPartitionKeyColumn{Column: k.name, Mismatch: PartitionKeyMismatchEquality, Want: k.opclassName})
 			}
 		}
-		if len(m.Columns) > 0 || m.Expression {
+		if len(m.Columns) > 0 || len(m.Mismatched) > 0 || m.Expression {
 			missing = append(missing, m)
 		}
 	}
@@ -131,13 +225,65 @@ func checkUniquePartitionKeys(schema, index string, keyColumns []string, tables 
 	return &UniqueIndexPartitionKeyError{Schema: schema, Index: index, Missing: missing}
 }
 
+// matchKeyColumn reports whether any element names the partition key column
+// k, whether any of those uses its collation, and whether any of those also
+// compares with its equality operator, the match the server requires.
+func matchKeyColumn(k partitionKeyColumn, elems []keyElement) (named, collationMatched, matched bool) {
+	for _, e := range elems {
+		if e.column != k.name {
+			continue
+		}
+		named = true
+		if !collationMatches(k, e) {
+			continue
+		}
+		collationMatched = true
+		if equalityMatches(k, e) {
+			matched = true
+		}
+	}
+	return named, collationMatched, matched
+}
+
+// collationMatches is whether element e uses partition key column k's
+// collation. A key without a collation is not judged: an element that names
+// one for such a column is refused by the server at the parent's own step,
+// and so is a collation name that resolves to none.
+func collationMatches(k partitionKeyColumn, e keyElement) bool {
+	if k.collation == 0 {
+		return true
+	}
+	if !e.namesCollation {
+		return k.columnCollation == k.collation
+	}
+	if e.collation == 0 {
+		return true
+	}
+	return e.collation == k.collation
+}
+
+// equalityMatches is whether element e compares with partition key column
+// k's equality operator. An operator the check could not resolve, on either
+// side, is not judged.
+func equalityMatches(k partitionKeyColumn, e keyElement) bool {
+	equality := k.defaultEquality
+	if e.namesOpclass {
+		equality = e.equality
+	}
+	if equality == 0 || k.equality == 0 {
+		return true
+	}
+	return equality == k.equality
+}
+
 // AdmitPartitionedUniqueIndex is the catalog half of the partitioned index
 // build's admission, for a statement AdmitPartitionedIndexShape admitted: a
 // unique index whose plain key columns do not contain the partition key of
-// the target and of every sub-partitioned partition is refused with the
-// build's own *UniqueIndexPartitionKeyError, which the build returns under
-// its table lock before it creates anything. A dry run calls it to learn that
-// refusal without running the build. It only reads the catalog, in bounded
+// the target and of every sub-partitioned partition, each under the key's
+// collation and equality operator, is refused with the build's own
+// *UniqueIndexPartitionKeyError, which the build returns under its table lock
+// before it creates anything. A dry run calls it to learn that refusal
+// without running the build. It only reads the catalog, in bounded
 // transactions on the pool that always roll back; the pool must come from
 // pkg/dbconn. A non-unique index is admitted without a read.
 func AdmitPartitionedUniqueIndex(ctx context.Context, pool *pgxpool.Pool, sql string) error {
@@ -148,7 +294,7 @@ func AdmitPartitionedUniqueIndex(ctx context.Context, pool *pgxpool.Pool, sql st
 	if !op.Unique {
 		return nil
 	}
-	keyColumns, err := statement.IndexKeyColumns(sql)
+	keyElements, err := statement.IndexKeyElements(sql)
 	if err != nil {
 		return fmt.Errorf("read the key columns of index %s: %w", qualifiedName(st.Schema(), op.Name), err)
 	}
@@ -161,6 +307,6 @@ func AdmitPartitionedUniqueIndex(ctx context.Context, pool *pgxpool.Pool, sql st
 		if err != nil {
 			return err
 		}
-		return readUncoveredPartitionKeys(ctx, q, target.schema, op.Name, keyColumns, keyedTables(target, tree))
+		return readUncoveredPartitionKeys(ctx, q, target.schema, op.Name, keyElements, keyedTables(target, tree))
 	})
 }
