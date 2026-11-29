@@ -1,6 +1,8 @@
 package diffplan_test
 
 import (
+	"context"
+
 	"encoding/json"
 	"testing"
 
@@ -35,7 +37,7 @@ func TestPlanNamesThePublicationsANewColumnReaches(t *testing.T) {
 	_, err = pool.Exec(t.Context(), `SELECT pg_create_logical_replication_slot('sub_plan_publishing', 'pgoutput')`)
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		_, err := pool.Exec(t.Context(), `SELECT pg_drop_replication_slot('sub_plan_publishing')`)
+		_, err := pool.Exec(context.WithoutCancel(t.Context()), `SELECT pg_drop_replication_slot('sub_plan_publishing')`)
 		assert.NoError(t, err)
 	})
 

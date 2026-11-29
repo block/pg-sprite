@@ -1,6 +1,8 @@
 package preflight_test
 
 import (
+	"context"
+
 	"testing"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -117,7 +119,7 @@ func createSlot(t *testing.T, pool *pgxpool.Pool, name string) {
 	_, err := pool.Exec(t.Context(), `SELECT pg_create_logical_replication_slot($1, 'pgoutput')`, name)
 	require.NoError(t, err, "create slot %s", name)
 	t.Cleanup(func() {
-		_, err := pool.Exec(t.Context(), `SELECT pg_drop_replication_slot($1)`, name)
+		_, err := pool.Exec(context.WithoutCancel(t.Context()), `SELECT pg_drop_replication_slot($1)`, name)
 		assert.NoError(t, err, "drop slot %s", name)
 	})
 }
