@@ -328,6 +328,11 @@ func (c *MigrateCmd) finishDesired(out io.Writer, result migrate.DesiredResult, 
 		return err
 	}
 	if runErr != nil {
+		// A run stops at its failed statement, so the failure's verdict,
+		// already printed, is the last.
+		if n := len(result.Verdicts); n > 0 {
+			return printedRunError(result.Verdicts[n-1], runErr)
+		}
 		return runErr
 	}
 	switch result.Outcome {

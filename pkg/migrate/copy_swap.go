@@ -576,7 +576,7 @@ func copySwapRunVerdict(st statement.Statement, hold sourceHold, err error) (ver
 		return v, nil
 	}
 	code := copySwapFailureCode(err)
-	return verdict.Verdict{
+	v := verdict.Verdict{
 		Outcome:       verdict.OutcomeFailed,
 		Code:          string(code),
 		Cause:         copySwapFailureCause(code, err),
@@ -585,7 +585,15 @@ func copySwapRunVerdict(st statement.Statement, hold sourceHold, err error) (ver
 		Detail:        "the copy-and-swap run stopped: " + err.Error() + "; " + copySwapStoppedRemedy(hold, err),
 		WritesBlocked: hold == holdFence,
 		Abandoned:     runAbandoned(err),
-	}, err
+	}
+	if lag := slotLagStop(err); code == executor.CodeSlotLagExceeded && lag != nil {
+		// The CLI operator acts on the flags and a caller on the figures,
+		// so both are built from the slot's reading rather than the
+		// library's text.
+		v.Detail = slotLagStopDetail(lag, qualified(st), err)
+		v.SlotLag = slotLagFields(lag)
+	}
+	return v, err
 }
 
 // runAbandoned reports whether the Runner discarded the stopped run — the
@@ -644,7 +652,9 @@ func stoppedBeforeTableLock(err error) bool {
 // the slot keeps the unconfirmed WAL over the ceiling and a resume under
 // the same ceiling is refused before it starts; the error
 // text already gives that account, so this detail carries only the flags
-// and the slot to drop. In each case the detail
+// and the slot to drop. A verdict coded slot-lag-exceeded replaces this
+// detail with slotLagStopDetail, so those two accounts serve a slot lag
+// stop carried beside a code that outranks it. In each case the detail
 // names the hold the run keeps or kept on the source, since that is what
 // the operator is paying for in the meantime: the write fence of a run that
 // blocked writes, or the replication slot of a live run, which pins WAL on

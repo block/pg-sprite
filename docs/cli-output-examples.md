@@ -424,11 +424,57 @@ pg-sprite: error: run public.orders: copy-and-swap run on public.orders abandone
 ```
 
 A live copy-and-swap run that its replication slot's lag ceiling stopped fails
-the same way, with `"code": "slot-lag-exceeded"` and a `cause` naming the
-measure that crossed the ceiling: `stream-behind`, `wal-retained`, or
-`wal-retained-hard-limit`. The checkpoint row and the slot stay; the detail
-says how to resume, and a consumer branches on `code` and `cause`, not on the
-detail's wording ([replication slots](replication-slots.md#the-slot-lag-ceiling)).
+with `"code": "slot-lag-exceeded"` and a `cause` naming the measure that
+crossed the ceiling: `stream-behind`, `wal-retained`, or
+`wal-retained-hard-limit`. The checkpoint row and the slot stay. The detail
+leads with one line naming the slot, the WAL it holds, and the ceiling, then
+gives the rerun that resumes the run under a suggested ceiling, what the cause
+means, and how the resume checks the new ceiling against `--free-disk`. The
+`slot_lag` object carries the same figures, so a consumer branches on `code`,
+`cause`, and `slot_lag`, not on the detail's wording
+([replication slots](replication-slots.md#the-slot-lag-ceiling)). The stderr
+line points at the verdict instead of repeating it:
+
+```console
+$ pg-sprite migrate --alter 'ALTER TABLE c200 ALTER COLUMN v TYPE bigint' --copy-and-swap --free-disk 20GiB --slot-lag-ceiling 64MiB
+failed (slot-lag-exceeded)
+  table:     public.c200
+  cause:     wal-retained
+  statement: ALTER TABLE public.c200 ALTER COLUMN v TYPE bigint
+  detail:    stopped: slot pgsprite_9f3b2c71 holds 238.7 MiB of WAL, over the 64 MiB slot-lag ceiling; the checkpoint row and the slot stay.
+             Rerun the same statement with --slot-lag-ceiling 512MiB to resume, or run pg-sprite discard public.c200 to drop the run and free the WAL.
+             The stream kept up (3.1 MiB behind); the server held the WAL back: an open or prepared write transaction on the source (see pg_stat_activity, pg_prepared_xacts), or more writes per release interval than the ceiling holds. Ending such a transaction also lets the run resume under the same ceiling.
+             The resume checks the new ceiling against --free-disk, less the WAL the slot holds; pass the space free now, and leave room for about 3 times the new ceiling, which the slot can reach before the run stops.
+```
+
+```text
+pg-sprite: error: the copy-and-swap run on public.c200 stopped at its slot-lag ceiling (slot-lag-exceeded); the verdict on stdout says how to resume
+```
+
+With `--json` the same stop prints:
+
+```json
+{
+  "outcome": "failed",
+  "cause": "wal-retained",
+  "code": "slot-lag-exceeded",
+  "statement": "ALTER TABLE public.c200 ALTER COLUMN v TYPE bigint",
+  "table": "public.c200",
+  "detail": "stopped: slot pgsprite_9f3b2c71 holds 238.7 MiB of WAL, over the 64 MiB slot-lag ceiling; the checkpoint row and the slot stay.\nRerun the same statement with --slot-lag-ceiling 512MiB to resume, or run pg-sprite discard public.c200 to drop the run and free the WAL.\nThe stream kept up (3.1 MiB behind); the server held the WAL back: an open or prepared write transaction on the source (see pg_stat_activity, pg_prepared_xacts), or more writes per release interval than the ceiling holds. Ending such a transaction also lets the run resume under the same ceiling.\nThe resume checks the new ceiling against --free-disk, less the WAL the slot holds; pass the space free now, and leave room for about 3 times the new ceiling, which the slot can reach before the run stops.",
+  "slot_lag": {
+    "slot": "pgsprite_9f3b2c71",
+    "retained_bytes": 250295091,
+    "unconfirmed_bytes": 3250585,
+    "ceiling_bytes": 67108864,
+    "suggested_ceiling_bytes": 536870912,
+    "resumable": true
+  }
+}
+```
+
+`suggested_ceiling_bytes` is twice `retained_bytes`, never below twice
+`ceiling_bytes`, rounded up to a power of two; `resumable` says the checkpoint
+row and the slot stay, so running the same statement again resumes the run.
 
 ### Refused: the table changed under a stopped copy-and-swap run (`resume-source-changed`) — exit 2
 
