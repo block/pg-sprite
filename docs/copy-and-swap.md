@@ -91,7 +91,8 @@ Both:
   [copy-and-swap row in limitations.md](limitations.md) lists, such as foreign keys,
   triggers, dependent views, or partitioning. The preflight refuses anything else with a
   typed `copy-and-swap-refused` cause before it builds anything;
-- the privileges in [engine-role.md](engine-role.md) for tier 3;
+- the privileges in [engine-role.md](engine-role.md) for tier 3, including those the swap needs
+  on the table's extended-statistics objects;
 - `--free-disk`, described next.
 
 Live runs also need logical decoding. Without it, a live run is refused before anything is built:
@@ -283,6 +284,13 @@ objects had, and each statistics object stays in its own schema, which can diffe
 table's: `CREATE STATISTICS` without a schema puts the object in the first schema on the
 `search_path`. A kept old table's indexes and statistics objects carry derived
 `_pgsprite_…_old_…` names, each statistics object in the schema it was in.
+
+The swap renames and moves those statistics objects as the table's owner, so the owner must own
+each one and hold `USAGE` and `CREATE` on the schema of any that lives outside the table's. The
+preflight checks this before anything is built and refuses `insufficient-privileges` naming the
+object, its schema, and the exact `GRANT` or `ALTER STATISTICS … OWNER TO` to run, rather than
+letting the swap roll back after the whole copy; see
+[engine-role.md](engine-role.md#extended-statistics-at-the-swap).
 
 ## Stop, resume, and start over
 
