@@ -1493,6 +1493,27 @@ drops a live run's slot and publication, which no row names any more. A `cutover
 removed this way: read the catalog first, since a swap that committed is finished by running
 the statement again.
 
+A table dropped after its run stopped has no shape to prove, so it has its own proof and its
+own call: `preflight.CheckTableGone(ctx, pool, schema, table, logicalDecoding)` proves that no
+relation bears the name (and, with `logicalDecoding`, the role's replication access, retried
+without it on a `*preflight.PrivilegeError` as above), and
+`schemachange.Runner.DiscardGone(ctx, pool, gone)` discards under it. `DROP TABLE ... CASCADE`
+takes a blocked-writes run's fence with the table and leaves the shadow, a live run's slot and
+publication, and the row; everything is found by the table's names, which the lock, the
+shadow's name, the slot's name, and the row are keyed on. The call drops the shadow only when
+it is the relation, by OID and owner, the row's proof records; then the slot the row names;
+then the row. The slot and its publication, which `DROP TABLE` leaves publishing no table, go
+through `decode.DropSlotOfGoneTable` (or `decode.DropIdleSlotOfGoneTable` for a slot no row
+names), the only drops that take such a publication as the engine's; `decode.DropSlot`,
+`decode.DropIdleSlot`, and `Store.ReapOrphanSlots` refuse it, so a host removing such a run by
+hand calls `DiscardGone` rather than `DropSlot`. `WriteFence` is always false: the fence went
+with the table, so there is none to drop, and false does not mean one is left. The shadow is
+dropped as the role the row records as its owner, so the connected role must be a member of
+it, and the publication drop needs its ownership. The outcomes are `Discard`'s, plus the refusals
+the table's absence brings, in the table below; a host's `Cancel` that finds the table gone
+(`preflight.ErrTableNotFound` from `CheckPrivileges`) calls it instead of removing the run by
+hand, and `pg-sprite discard SCHEMA.TABLE` does the same.
+
 A live row's slot is dropped with `decode.DropSlot`, which waits for a walsender holding it,
 bounded only by the context `Discard` is given, so a host's `Cancel` passes a deadline. Every
 error comes back beside a `Discarded` that names what the call dropped before it.
@@ -1509,7 +1530,12 @@ error comes back beside a `Discarded` that names what the call dropped before it
 | `resume-slot-foreign` | No row records the table's run, and a slot of its derived name is named by a live row of another table: two tables can derive the same name, and the slot is that table's run's. When that row already stands, the call refuses before dropping anything and `Discarded` names nothing; only a row saved between that reading and the slot's drop is met after the shadow and fence are gone, and `Discarded` then names them | Leave the slot; it is the other run's. Once that run ends, `Discard` again drops the slot if it is still there |
 | error wrapping `decode.ErrSlotActive` | No row records the table's derived slot and a process holds it, so the discard, which drops such a slot only as the reaper would, left it. When the catalog already shows the slot held, the call refuses before dropping anything and `Discarded` names nothing; only a holder that attaches between that reading and the drop is met after the shadow and fence are gone, and `Discarded` then names them. Match it with `errors.Is(err, decode.ErrSlotActive)`: it carries no refusal cause | Find the holder, end it, and call `Discard` again |
 | error wrapping `schemachange.ErrLockReleaseFailed` | The discard completed: everything `Discarded` names is dropped and nothing it found is left; only the release of the table lock afterwards failed. The server frees the lock when it ends the lock's session. A release that found the lock no longer held is not this error but a `dbconn.ErrInvariantViolation`, since the drops may have run without the lock's exclusion | Treat the discard as done; a `Run` or `Discard` that meets the lock before the server frees it is refused with `*dbconn.TableLockHeldError` and is retried |
-| error wrapping `preflight.ErrCopySwapProofMismatch` | A slot stands to be dropped and the shape was proven without replication access. Nothing was dropped | Prove the shape with `LogicalDecoding` and call again |
+| error wrapping `preflight.ErrCopySwapProofMismatch` | A slot stands to be dropped and the shape, or the `GoneTable`, was proven without replication access. Nothing was dropped | Prove it with replication access and call again |
+| `cutover-outcome-ambiguous` (`DiscardGone`) | The row is in `cutover` and no relation bears the table's name, so the catalog cannot say whether the swap committed. Nothing was dropped | Operator: read the catalog; neither the shadow nor a retained `_old` table can be proven the run's to drop. When the swap committed, the `_old` table is the only copy of the rows left, so keep it |
+| `shadow-foreign-relation` (`DiscardGone`) | A relation under the shadow's name is not the shadow the row's proof records, by OID, kind, or owner. Nothing was dropped | Operator: the relation is not the run's; remove or rename it, then call again |
+| `shadow-unrecorded` (`DiscardGone`) | No row, and a relation bears the shadow's name: with the table gone, nothing says whose it is. Nothing was dropped | Operator: drop it by hand once it is known not to be wanted, then call again for any slot left |
+| `resume-source-changed` (`DiscardGone`) | The row's source, by the OID its proof records, still exists under another name: it was renamed or moved to another schema, not dropped, and a blocked-writes run's fence is still on it. Nothing was dropped | Operator: rename the table back, then discard it with `Discard` under its shape proof |
+| error wrapping `preflight.ErrRelationExists` (`DiscardGone`, or `CheckTableGone` before it) | A relation bears the name: a table made after the proof was minted, by the time the lock was taken, or a relation of another kind, such as a view. Nothing was dropped | Prove the name again once: when `CheckCopySwapShape` proves a table, discard it with `Discard`; anything else under the name is the operator's to rename or drop |
 | any other error | A drop failed partway, or the context's deadline ended the wait for a walsender holding a live row's slot. `Discarded` names each leftover the call dropped before it; a drop the error interrupted is not named, though part of it may be gone (a slot dropped before its publication). The row still records whatever stands | Call `Discard` again, after ending a holder if one kept the slot; each step is idempotent, and its `Discarded` names only what that call dropped |
 
 ## The engine's own tables in a host's table listing

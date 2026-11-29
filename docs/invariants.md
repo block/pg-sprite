@@ -803,7 +803,9 @@ and rival-backend tests), so a run whose lock went to another engine cannot stam
 checkpoint over the newer engine's row; `pkg/schemachange` `Runner.Discard` takes the table's
 lock itself before it reads the row or drops anything, and a held lock refuses it at once with
 `TableLockHeldError`, touching nothing, so a discard cannot overlap a run on the table
-(`TestRunnerDiscardRefusesWhileARunHoldsTheTableLock`); `pkg/migrate` `RunRowSecurity`,
+(`TestRunnerDiscardRefusesWhileARunHoldsTheTableLock`), and `Runner.DiscardGone`, the discard
+of a table dropped after its run stopped, takes the same lock by the table's names through the
+same `underDiscardLock`; `pkg/migrate` `RunRowSecurity`,
 `RunReviewedRowSecurity`, and `RunReviewedCreateWithRowSecurity` take the table's lock the same
 way, from `Options.Connection` proven to reach the pool's database, before they read the
 checkpoint row, and run the row security change under the session's `Bind` context, so a run in
@@ -1284,7 +1286,11 @@ stands; the refusal writes nothing, so a live row's slot stays with it for the o
 row — deleting only the row the run was shown — so a restart that stops partway leaves a row that
 still records what stands, and `Runner.discardUnrecorded` drops a shadow and any fence no row
 records; a done row is never discarded (stops-at-the-fence-leaves-the-row,
-does-not-discard-a-done-row tests).
+does-not-discard-a-done-row tests). `Runner.DiscardGone` keeps the same order for a table no
+name binds, and deletes no row while what it records may stand: a source that the row's proof
+records by OID and that now bears another name was renamed, not dropped, and keeps an offline
+run's fence, so it is refused as `resume-source-changed` before anything is dropped
+(refuses-a-source-renamed-away-with-the-run's-fence test).
 `TestLoadRetriesAcrossATerminatedBackend`,
 `TestLoadReportsAnotherStatementsRowAsIncompatible`,
 `TestLoadReportsAnotherFormatVersionAsIncompatible`,
@@ -1407,7 +1413,11 @@ dropped, and again at the slot for a row or holder that arrived in between
 (`TestRunnerDiscardRefusesAHeldUnrecordedSlotBeforeDroppingAnything`) — where
 `Runner.checkDiscardable` drops a slot only when it is the target's derived name and refuses any other
 as `resume-row-mismatch` before discarding anything (refuses-a-row-naming-another-engine-slot
-test); the slot
+test), and `Runner.DiscardGone`, for a table dropped after its run stopped, holds a row's slot
+to the same rule (`goneRowProof`) and drops it, or one no row names, only through
+`decode.DropSlotOfGoneTable` or `decode.DropIdleSlotOfGoneTable`, the only drops that take the
+publication `DROP TABLE` left publishing no table as the engine's (`TestRunnerDiscardGone*`,
+`TestReapOrphanSlotsRefusesAPublicationThatPublishesNoTable`); the slot
 is dropped once the swap has committed, before the old table is settled, and a run resumed on
 a swapped row drops the slot it left too). Each runner refuses the other kind's row as
 `resume-mode-mismatch`, an `environmental` refusal that writes nothing: a quiesced target's
