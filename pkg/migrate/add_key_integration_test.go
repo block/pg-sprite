@@ -24,7 +24,13 @@ import (
 // and returns its pool and schema.
 func liveEvents(t *testing.T) (*pgxpool.Pool, string) {
 	t.Helper()
-	pool, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: testutil.StartPostgres(t)})
+	return liveEventsAt(t, testutil.StartPostgres(t))
+}
+
+// liveEventsAt is liveEvents on the database at url.
+func liveEventsAt(t *testing.T, url string) (*pgxpool.Pool, string) {
+	t.Helper()
+	pool, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: url})
 	require.NoError(t, err)
 	t.Cleanup(pool.Close)
 	schema := testutil.NewSchema(t, pool)
@@ -141,9 +147,10 @@ CREATE TABLE events (
 // taken over. An adapter that runs the planned steps on its own builds the
 // index, someone replaces it with an index of another definition, and the
 // attach, run with the adoption the plan recorded, refuses with
-// adopted-index-drift and leaves the table without the constraint.
+// adopted-index-drift and leaves the table without the constraint. The test
+// runs the concurrent build itself, so it gets a database of its own.
 func TestPlannedKeyAttachRefusesAnIndexSwappedInAfterTheBuild(t *testing.T) {
-	pool, schema := liveEvents(t)
+	pool, schema := liveEventsAt(t, testutil.NewDatabase(t, testutil.StartPostgres(t)))
 	report, err := diffplan.Plan(t.Context(), pool, diffplan.Request{Schema: schema, Desired: parseDesired(t, `
 CREATE TABLE events (
     id bigint NOT NULL,

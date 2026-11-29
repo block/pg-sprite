@@ -238,8 +238,11 @@ seconds and a catch-up cycle of the cluster's WAL, with margin, or it stops `wal
 while pg-sprite keeps up (see below); a ceiling well below the default stops a busy run sooner,
 not more safely.
 
-The run stops with a failed verdict (exit 1) whose detail says which of three causes ended it;
-with `--json` the verdict's `code` is `slot-lag-exceeded` and its `cause` is that cause's token,
+The run stops with a failed verdict (exit 1) whose detail says which of three causes ended it
+and spells a ceiling to rerun with: twice the WAL the slot retained, never below twice the
+ceiling, rounded up to a power of two;
+with `--json` the verdict's `code` is `slot-lag-exceeded`, its `cause` is that cause's token,
+and its `slot_lag` object carries the slot's figures and that suggested ceiling,
 and the library's `decode.SlotLagExceededError` carries the same as its `Cause`. The
 slot and the saved progress stay for the next run to resume from, though a resume under the
 same ceiling can stop again, depending on the cause:
@@ -297,7 +300,7 @@ run above, with `--json`:
   "outcome": "executed-via-copy-and-swap",
   "statement": "ALTER TABLE public.orders ALTER COLUMN amount TYPE numeric(12,2)",
   "table": "public.orders",
-  "detail": "verified 52693 rows in 26 chunks (1 settled against the stream); the retained source is dropped",
+  "detail": "verified 52693 rows in 26 chunks (1 settled against the stream); the retained source is dropped; the new table was analyzed before the swap, so the planner has its statistics",
   "swap_lsn": "0/3F2A1B8",
   "verification": {
     "rows": 52693,
@@ -305,6 +308,12 @@ run above, with `--json`:
     "settled": 1,
     "unsettled": 2,
     "carried": 3
+  },
+  "statistics_refresh": {
+    "columns": [
+      "amount"
+    ],
+    "refreshed": true
   }
 }
 ```
@@ -319,6 +328,36 @@ settled against the stream, the chunks it could not settle, and how many keys of
 for the swap to compare under its lock (`carried`, a count, never the keys). `detail` states
 the rows, chunks, and settled chunks too; `unsettled` and `carried` are only in the object.
 On this outcome a non-zero `unsettled` or `carried` is a record, not a warning: the swap compared those keys under its lock and would have refused had any differed.
+
+The table the swap moves in is a new relation, and a new relation has no planner statistics:
+no row count and nothing in `pg_stats`. Left that way, the planner estimates every query on
+the table from defaults until autovacuum next analyzes it, which on a busy server can be
+minutes, and on a table with `autovacuum_enabled = false` (a storage parameter the swap keeps)
+is never. So once the verification pass and the cutover gate have passed, pg-sprite runs a
+whole-table `ANALYZE` on the shadow, before the swap. `ANALYZE` only reads a sample of the
+shadow and blocks neither the copy's writes, a live run's catch-up, nor anything on the
+source. In a `--block-writes` run the source's writes are fenced until the swap, so the
+fence lasts as long as the `ANALYZE` too: up to the lock and statement budgets (3 s and
+30 s) longer. The per-column and extended statistics targets the shadow carries over from the
+source are already set, so it samples as the source would be sampled. The statistics belong
+to the shadow's relation, which the swap renames to the source's name, so the planner has the
+row count, per-column statistics, and extended statistics data the moment the swap commits.
+`statistics_refresh` reports it in the same shape the native type change uses
+([binary-coercible-type-changes.md](binary-coercible-type-changes.md)): `columns` lists the
+columns the statement retyped (an empty list for a statement that retyped none; the
+`ANALYZE` covers every column either way) and `refreshed` says the `ANALYZE` committed. An
+`ANALYZE` that cannot run within the run's lock and statement budgets — another `ANALYZE` or
+a `VACUUM` holding the shadow, say — does not stop the run or the swap: the swap goes ahead,
+`refreshed` is `false`, `pending` names the `ANALYZE` to run on the table, and `detail` says
+the new table has no planner statistics. Run it as the table's owner: the server skips a
+table the caller does not own with only a warning, which leaves it without statistics.
+A lost table lock or a shadow replaced under its name stops the run instead, with that cause.
+
+A run that only finished a swap an earlier run committed made no `ANALYZE` of its own. It
+reads the swapped-in table's row count instead, and reports `pending` when the table has
+never been analyzed (or when the read fails); otherwise it reports no `statistics_refresh`.
+An absent `statistics_refresh` means the run says nothing about the table's statistics, not
+that the table has them; read the field, not the end of `detail`, which is prose.
 
 The old table is dropped once the swap commits. Add `--keep-old` to keep it under its `_old`
 name for a rollback window; you drop it yourself when the window ends.

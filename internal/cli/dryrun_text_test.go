@@ -363,6 +363,55 @@ func TestDryRunTextRefusalAndDestructive(t *testing.T) {
 	assert.Contains(t, text, "1 refused\n")
 }
 
+// A dropped index or unique constraint names what keeps its uniqueness and
+// its lookups under the destructive warning, so a reviewer reads that the
+// drop lets no duplicate in and leaves queries an index to use.
+func TestDryRunTextNamesWhatKeepsADroppedIndex(t *testing.T) {
+	cases := []struct {
+		name            string
+		unique, lookups string
+		want            []string
+	}{
+		{name: "lookups only", lookups: "posts_user_id_created_at_idx",
+			want: []string{"note:\n  posts_user_id_created_at_idx answers the same lookups, and is in place\n  before this drop runs\n"}},
+		{name: "uniqueness only", unique: "posts_tenant_slug_key",
+			want: []string{"note:\n  posts_tenant_slug_key keeps the same uniqueness, and is in place before\n  this drop runs\n"}},
+		{name: "one object keeps both", unique: "posts_slug_key", lookups: "posts_slug_key",
+			want: []string{"note:\n  posts_slug_key keeps the same uniqueness and answers the same lookups,\n  and is in place before this drop runs\n"}},
+		{name: "mixed-case name prints quoted", lookups: "Posts_Slug_Idx",
+			want: []string{"note:\n  \"Posts_Slug_Idx\" answers the same lookups, and is in place before this\n  drop runs\n"}},
+		{name: "two objects", unique: "posts_slug_key", lookups: "posts_slug_idx",
+			want: []string{
+				"note:\n  posts_slug_key keeps the same uniqueness, and is in place before this\n  drop runs\n",
+				"note:\n  posts_slug_idx answers the same lookups, and is in place before this\n  drop runs\n",
+			}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			report := plan.NewReport(plan.SourceDiff)
+			report.Schema, report.Table, report.ServerVersion = "public", "posts", "16.10"
+			report.Disposition = router.DispositionExecute
+			report.Statements = append(report.Statements, plan.Statement{
+				SQL:              `DROP INDEX public.posts_slug_uq`,
+				Destructive:      true,
+				Route:            planner.RouteNative,
+				Disposition:      router.DispositionExecute,
+				UniquenessKeptBy: tc.unique,
+				LookupsKeptBy:    tc.lookups,
+			})
+
+			var out strings.Builder
+			require.NoError(t, writeDryRunText(&out, palette{}, report))
+			text := out.String()
+			assert.Contains(t, text, "warning[destructive]:\n  this change discards live data or structure\n")
+			for _, want := range tc.want {
+				assert.Contains(t, text, want)
+			}
+			assert.Equal(t, len(tc.want), strings.Count(text, "is in place"))
+		})
+	}
+}
+
 // A dropped index of a partitioned table has no concurrent form, so the
 // refusal names the plain drop it is and the flags that run it, not the
 // partitioned-table refusal every other statement gets.

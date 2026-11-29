@@ -530,6 +530,23 @@ executed natively
 executed-natively: converged: all 2 planned statements committed and a fresh plan is empty
 ```
 
+When another index or key keeps what a dropped index gave the table, the plan
+names it under the destructive warning. Here the file replaces the index on
+`orders(user_id)` with one on `(user_id, created_at)`, which pg-sprite builds
+first:
+
+```console
+statement 2:
+  DROP INDEX public.orders_user_id_idx;
+
+warning[destructive]:
+  this change discards live data or structure
+
+note:
+  orders_user_id_created_at_idx answers the same lookups, and is in place
+  before this drop runs
+```
+
 A dry run checks the pin the same way, so a stale pin is caught before the
 run. Here the `note` column was dropped and added back as `varchar(40)` after
 the review. The name is the same, the definition is not, so the plan is a
@@ -758,6 +775,24 @@ WHERE slot_name LIKE 'pgsprite_%';
 it verifies and swaps. A slot with `active` false belongs to a stopped run: it
 keeps WAL on the server until you resume the run or start it over, as
 [copy-and-swap.md](copy-and-swap.md#stop-resume-and-start-over) describes.
+
+When the slot holds more WAL than `--slot-lag-ceiling`, the run stops (exit 1,
+`failed (slot-lag-exceeded)`) and keeps the slot and its progress. The detail's
+first line names the slot, the WAL it holds, and the ceiling; the next gives the
+command that resumes it, with a suggested ceiling:
+
+```console
+  detail:    stopped: slot pgsprite_9f3b2c71 holds 238.7 MiB of WAL, over the 64 MiB slot-lag ceiling; the checkpoint row and the slot stay.
+             Rerun the same statement with --slot-lag-ceiling 512MiB to resume, or run pg-sprite discard public.c200 to drop the run and free the WAL.
+```
+
+The suggestion is twice the WAL the slot retained, never below twice the
+ceiling, rounded up to a power of two. With `--json` the verdict's `slot_lag`
+object carries `slot`, `retained_bytes`, `unconfirmed_bytes`, `ceiling_bytes`,
+`suggested_ceiling_bytes`, and `resumable`, so a script resumes without reading
+the detail. stderr gets one line pointing at the verdict. The full example is
+in [cli-output-examples.md](cli-output-examples.md), and what each cause means
+is in [replication-slots.md](replication-slots.md#the-slot-lag-ceiling).
 
 ### Drop orphan slots
 
