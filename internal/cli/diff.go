@@ -104,7 +104,7 @@ func (c *DiffCmd) writeDiffReport(out io.Writer, report plan.Report) error {
 	case c.SQL:
 		err = writePlanText(out, report)
 	default:
-		err = writeDiffText(out, c.palette(out), report)
+		err = writeDiffText(out, c.palette(out), report, diffFraming{desired: c.Desired, foreignKeySchemas: c.ForeignKeySchema, dryRun: c.dryRun})
 	}
 	if err != nil {
 		return err

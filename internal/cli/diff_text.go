@@ -3,6 +3,9 @@ package cli
 import (
 	"fmt"
 	"io"
+	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/block/pg-sprite/pkg/plan"
 	"github.com/block/pg-sprite/pkg/router"
@@ -18,9 +21,11 @@ const invalidIndexRunbookURL = "https://github.com/block/pg-sprite/blob/main/doc
 // compiler-diagnostic grammar as the dry-run report: one labeled entry per
 // finding, the typed reason as the rule code, doc anchors, and a closing
 // plan summary. Display only — the JSON report is the machine contract, and
-// --sql prints the plan as an executable script (writePlanText). The
-// framing differs from the dry-run report where the semantics differ: diff
-// never executes, so execution is routed through the migrate front door,
+// --sql prints the plan as an executable script (writePlanText). The same
+// renderer serves migrate --desired --dry-run, which framing marks, so the
+// closing entry says which command executed nothing. The framing differs
+// from the imperative dry-run report where the semantics differ: execution
+// is routed through migrate --desired with the file framing names,
 // and a missing table is the greenfield case — the plan creates the table
 // from the full desired schema — not an error, unless the create path
 // refuses a statement's shape, in which case the leading note says so
@@ -32,7 +37,7 @@ const invalidIndexRunbookURL = "https://github.com/block/pg-sprite/blob/main/doc
 // indexes the diff observed and declined to drop — render as warnings after
 // the statements, with the typed kind as the rule code, so an empty plan
 // over a table carrying debris never reads as converged.
-func writeDiffText(out io.Writer, pal palette, report plan.Report) error {
+func writeDiffText(out io.Writer, pal palette, report plan.Report, framing diffFraming) error {
 	w := &stickyWriter{out: out, pal: pal}
 	if tableMissing(report) {
 		if report.Disposition == router.DispositionExecute {
@@ -72,24 +77,98 @@ func writeDiffText(out io.Writer, pal palette, report plan.Report) error {
 		w.entry("fingerprint:")
 		w.printf("  %s\n", fingerprint)
 	}
-	w.entry("diff:")
-	w.printf("  nothing was executed\n")
-	w.entry("sql:")
-	w.printf("  re-run with --sql to print the plan as an executable SQL script\n")
-	// No apply pointer for a greenfield plan: migrate changes an existing
-	// table and refuses CREATE TABLE, so pointing the reader at it would
-	// send them in a circle — the leading note and the --sql pointer are
-	// the honest route.
-	if refused == 0 && steps > 0 && !tableMissing(report) {
-		w.entry("apply:")
-		w.printf("  run each statement via pg-sprite migrate --alter '…', which refuses\n")
-		w.printf("  blocking forms and substitutes safer online sequences\n")
-		if routesCopySwap(report) {
-			w.printf("  a copy-and-swap statement also needs --copy-and-swap, which opens\n")
-			w.printf("  the preview route, and --free-disk SIZE\n")
-		}
+	args := framing.desiredArgs(report)
+	if framing.dryRun {
+		w.entry("dry-run:")
+		w.printf("  nothing was executed\n")
+		w.entry("sql:")
+		w.printf("  pg-sprite diff %s --sql\n", args)
+		w.printf("  prints the plan as an executable SQL script\n")
+	} else {
+		w.entry("diff:")
+		w.printf("  nothing was executed\n")
+		w.entry("sql:")
+		w.printf("  re-run with --sql to print the plan as an executable SQL script\n")
+	}
+	if refused == 0 && steps > 0 {
+		writeDesiredApply(w, report, args)
 	}
 	return w.err
+}
+
+// writeDesiredApply points at the command that executes the plan: migrate
+// --desired with the file and the flags the plan was derived under, pinned
+// to the printed fingerprint, which runs the whole plan in order and plans
+// again to confirm convergence — for a missing table too, which it creates.
+// The command line is never wrapped, so it can be copied whole. The flags
+// that acknowledge something — a drop, the preview copy-and-swap route — are
+// named in prose rather than added to the command, so running it never makes
+// that decision for the reader.
+func writeDesiredApply(w *stickyWriter, report plan.Report, args string) {
+	command := "pg-sprite migrate " + args
+	fingerprint := pinFingerprint(report)
+	if fingerprint != "" {
+		command += " --expect-fingerprint " + fingerprint
+	}
+	w.entry("apply:")
+	w.printf("  %s\n", command)
+	text := "runs the plan in order, refusing blocking forms and substituting safer online sequences, then plans again to confirm nothing is left"
+	if fingerprint != "" {
+		text += "; the pin refuses, executing nothing, a plan that changed since this review"
+	}
+	if hasDestructive(report) {
+		text += fmt.Sprintf("; the plan discards live structure, so the run also needs --allow-destructive %s.%s — review the drops above first", report.Schema, report.Table)
+	}
+	if routesCopySwap(report) {
+		text += "; a copy-and-swap statement also needs --copy-and-swap, which opens the preview route, and --free-disk SIZE, the free space on the table's volume"
+	}
+	for _, line := range wrapWords(text, dryRunTextWidth-2) {
+		w.printf("  %s\n", line)
+	}
+}
+
+// diffFraming is what the text report knows of the command that derived
+// it: the desired file as the reader passed it, the foreign key schemas the
+// plan was allowed, and whether the report is a migrate --desired --dry-run
+// preview rather than a diff.
+type diffFraming struct {
+	desired           string
+	foreignKeySchemas []string
+	dryRun            bool
+}
+
+// desiredArgs is the --schema, --desired, and schema-resolution flags that
+// derive the same plan again. The extension schemas come from the report,
+// since its fingerprint covers them.
+func (f diffFraming) desiredArgs(report plan.Report) string {
+	args := []string{"--schema", shellWord(report.Schema), "--desired", shellWord(f.desired)}
+	if len(report.ExtensionSchemas) > 0 {
+		args = append(args, "--extension-schema", shellWord(strings.Join(report.ExtensionSchemas, ",")))
+	}
+	if len(f.foreignKeySchemas) > 0 {
+		args = append(args, "--foreign-key-schema", shellWord(strings.Join(f.foreignKeySchemas, ",")))
+	}
+	return strings.Join(args, " ")
+}
+
+// shellWord returns s as one POSIX shell word: as is when every character
+// is safe unquoted, otherwise single-quoted with each embedded quote
+// closed, escaped, and reopened.
+func shellWord(s string) string {
+	if s != "" && strings.IndexFunc(s, shellUnsafe) == -1 {
+		return s
+	}
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+// shellUnsafe reports whether r needs quoting in a POSIX shell word: every
+// rune but an ASCII letter, a digit, or one of a few punctuation marks the
+// shell gives no meaning.
+func shellUnsafe(r rune) bool {
+	if r < utf8.RuneSelf && (unicode.IsLetter(r) || unicode.IsDigit(r)) {
+		return false
+	}
+	return !strings.ContainsRune("_-./:@%+=,", r)
 }
 
 // writeAdvisoryDiagnostics renders each plan advisory as a warning whose

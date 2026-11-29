@@ -44,7 +44,7 @@ func TestDiffTextSaferIdiomSubstitution(t *testing.T) {
 	})
 
 	var out strings.Builder
-	require.NoError(t, writeDiffText(&out, palette{}, report))
+	require.NoError(t, writeDiffText(&out, palette{}, report, diffFraming{desired: "schema/users.sql"}))
 	assert.Equal(t, `statement 1:
   ALTER TABLE "users" ADD CONSTRAINT "u" UNIQUE ("email");
 
@@ -74,9 +74,97 @@ sql:
   re-run with --sql to print the plan as an executable SQL script
 
 apply:
-  run each statement via pg-sprite migrate --alter '…', which refuses
-  blocking forms and substitutes safer online sequences
+  pg-sprite migrate --schema public --desired schema/users.sql
+  runs the plan in order, refusing blocking forms and substituting safer
+  online sequences, then plans again to confirm nothing is left
 `, out.String())
+}
+
+// The apply pointer pins the fingerprint the report prints, so the run
+// executes the reviewed plan or nothing, and carries the schema-resolution
+// flags the plan was derived under: the fingerprint covers the extension
+// schemas, so a run without them could never match the pin. A path that is
+// not one shell word is quoted.
+func TestDiffTextApplyPinsTheFingerprint(t *testing.T) {
+	report := desiredReport(false)
+	report.Statements[0].ExecSQL = []string{report.Statements[0].SQL}
+	report.Statements[0].Backend = router.BackendNative
+	report.ExtensionSchemas = []string{"extensions"}
+	report.Fingerprint = report.ComputeFingerprint()
+
+	var out strings.Builder
+	require.NoError(t, writeDiffText(&out, palette{}, report,
+		diffFraming{desired: "my schema/orders.sql", foreignKeySchemas: []string{"auth", "billing"}}))
+	assert.True(t, strings.HasSuffix(out.String(), `
+fingerprint:
+  `+report.Fingerprint+`
+
+diff:
+  nothing was executed
+
+sql:
+  re-run with --sql to print the plan as an executable SQL script
+
+apply:
+  pg-sprite migrate --schema app --desired 'my schema/orders.sql' --extension-schema extensions --foreign-key-schema auth,billing --expect-fingerprint `+report.Fingerprint+`
+  runs the plan in order, refusing blocking forms and substituting safer
+  online sequences, then plans again to confirm nothing is left; the pin
+  refuses, executing nothing, a plan that changed since this review
+`), out.String())
+}
+
+// A plan that discards live structure points at the pinned run and names
+// the acknowledgement the run also needs, without adding it to the command:
+// the reader decides on the drop, not the copied line.
+func TestDiffTextApplyNamesTheDestructiveAcknowledgement(t *testing.T) {
+	report := desiredReport(true)
+	for i := range report.Statements {
+		report.Statements[i].ExecSQL = []string{report.Statements[i].SQL}
+		report.Statements[i].Backend = router.BackendNative
+	}
+	report.Fingerprint = report.ComputeFingerprint()
+
+	var out strings.Builder
+	require.NoError(t, writeDiffText(&out, palette{}, report, diffFraming{desired: "schema/orders.sql"}))
+	assert.True(t, strings.HasSuffix(out.String(), `
+apply:
+  pg-sprite migrate --schema app --desired schema/orders.sql --expect-fingerprint `+report.Fingerprint+`
+  runs the plan in order, refusing blocking forms and substituting safer
+  online sequences, then plans again to confirm nothing is left; the pin
+  refuses, executing nothing, a plan that changed since this review; the
+  plan discards live structure, so the run also needs --allow-destructive
+  app.orders — review the drops above first
+`), out.String())
+}
+
+// migrate --desired --dry-run renders its preview through the same report:
+// it closes with dry-run, not diff, and since migrate has no --sql it points
+// at the diff that prints the script, with the same file and flags.
+func TestDiffTextDryRunLabelsTheResult(t *testing.T) {
+	report := desiredReport(false)
+	report.Statements[0].ExecSQL = []string{report.Statements[0].SQL}
+	report.Statements[0].Backend = router.BackendNative
+	report.Fingerprint = report.ComputeFingerprint()
+
+	var out strings.Builder
+	require.NoError(t, writeDiffText(&out, palette{}, report, diffFraming{desired: "schema/orders.sql", dryRun: true}))
+	assert.True(t, strings.HasSuffix(out.String(), `
+fingerprint:
+  `+report.Fingerprint+`
+
+dry-run:
+  nothing was executed
+
+sql:
+  pg-sprite diff --schema app --desired schema/orders.sql --sql
+  prints the plan as an executable SQL script
+
+apply:
+  pg-sprite migrate --schema app --desired schema/orders.sql --expect-fingerprint `+report.Fingerprint+`
+  runs the plan in order, refusing blocking forms and substituting safer
+  online sequences, then plans again to confirm nothing is left; the pin
+  refuses, executing nothing, a plan that changed since this review
+`), out.String())
 }
 
 // A plan that routes a statement to copy-and-swap points at migrate as any
@@ -101,19 +189,25 @@ func TestDiffTextCopyAndSwapApplyNamesTheRouteFlags(t *testing.T) {
 		}},
 	})
 
+	report.Fingerprint = report.ComputeFingerprint()
+
 	var out strings.Builder
-	require.NoError(t, writeDiffText(&out, palette{}, report))
+	require.NoError(t, writeDiffText(&out, palette{}, report, diffFraming{desired: "schema/orders.sql"}))
 	assert.True(t, strings.HasSuffix(out.String(), `
 apply:
-  run each statement via pg-sprite migrate --alter '…', which refuses
-  blocking forms and substitutes safer online sequences
-  a copy-and-swap statement also needs --copy-and-swap, which opens
-  the preview route, and --free-disk SIZE
+  pg-sprite migrate --schema app --desired schema/orders.sql --expect-fingerprint `+report.Fingerprint+`
+  runs the plan in order, refusing blocking forms and substituting safer
+  online sequences, then plans again to confirm nothing is left; the pin
+  refuses, executing nothing, a plan that changed since this review; a
+  copy-and-swap statement also needs --copy-and-swap, which opens the
+  preview route, and --free-disk SIZE, the free space on the table's
+  volume
 `), out.String())
 }
 
 // A missing table is diff's greenfield case, not an error: the report leads
-// with a note that the plan creates the table from the full desired schema.
+// with a note that the plan creates the table from the full desired schema,
+// and points at migrate --desired, whose create path runs that plan.
 func TestDiffTextGreenfieldLeadsWithNote(t *testing.T) {
 	report := plan.NewReport(plan.SourceDiff)
 	report.Schema, report.Table, report.ServerVersion = "public", "widgets", "16.10"
@@ -131,15 +225,14 @@ func TestDiffTextGreenfieldLeadsWithNote(t *testing.T) {
 	})
 
 	var out strings.Builder
-	require.NoError(t, writeDiffText(&out, palette{}, report))
+	require.NoError(t, writeDiffText(&out, palette{}, report, diffFraming{desired: "schema/widgets.sql"}))
 	text := out.String()
 	assert.True(t, strings.HasPrefix(text, "note:\n  the table public.widgets does not exist — the plan creates it from the\n  full desired schema\n"),
 		"the greenfield note must lead the report: %s", text)
 	assert.Contains(t, text, "statement 1:\n  "+sql+";\n")
 	assert.Contains(t, text, "note:\n  runs as written\n")
 	assert.Contains(t, text, "plan:\n  public.widgets (PostgreSQL 16.10) — 1 statement, 1 step to run, 0 refused\n")
-	assert.NotContains(t, text, "apply:",
-		"migrate refuses CREATE TABLE, so a greenfield plan must not point the reader at it")
+	assert.Contains(t, text, "apply:\n  pg-sprite migrate --schema public --desired schema/widgets.sql\n")
 	assert.Contains(t, text, "sql:\n  re-run with --sql")
 	assert.NotContains(t, text, "error[table-not-found]")
 }
@@ -165,7 +258,7 @@ func TestDiffTextGreenfieldRefusedNoteAndCause(t *testing.T) {
 	})
 
 	var out strings.Builder
-	require.NoError(t, writeDiffText(&out, palette{}, report))
+	require.NoError(t, writeDiffText(&out, palette{}, report, diffFraming{}))
 	text := out.String()
 	assert.True(t, strings.HasPrefix(text, "note:\n  the table public.child does not exist — the plan is the full desired\n  schema, and a statement in it is refused, so nothing would be created\n"),
 		"the greenfield note must say the plan is refused: %s", text)
@@ -195,7 +288,7 @@ func TestDiffTextGreenfieldRefusedWithoutCause(t *testing.T) {
 	})
 
 	var out strings.Builder
-	require.NoError(t, writeDiffText(&out, palette{}, report))
+	require.NoError(t, writeDiffText(&out, palette{}, report, diffFraming{}))
 	assert.NotContains(t, out.String(), "the create path refuses this statement")
 	assert.Contains(t, out.String(), "error[unsupported-statement]:\n  refused — ")
 }
@@ -393,7 +486,7 @@ func TestDiffTextGreenfieldIndexRendersMetadataOnly(t *testing.T) {
 	})
 
 	var out strings.Builder
-	require.NoError(t, writeDiffText(&out, palette{}, report))
+	require.NoError(t, writeDiffText(&out, palette{}, report, diffFraming{}))
 	text := out.String()
 	assert.Contains(t, text, "statement 1:\n  "+sql+";\n")
 	assert.Contains(t, text, "note[metadata-only]:\n  create index — a brief catalog-only change")
@@ -414,7 +507,7 @@ func TestDiffTextNoChanges(t *testing.T) {
 	report.TableExists = &exists
 
 	var out strings.Builder
-	require.NoError(t, writeDiffText(&out, palette{}, report))
+	require.NoError(t, writeDiffText(&out, palette{}, report, diffFraming{}))
 	assert.Equal(t, `plan:
   public.users (PostgreSQL 16.10) — no changes; the live table matches the desired schema
 `, out.String())
@@ -435,7 +528,7 @@ func TestDiffTextEmptyPlanWithAdvisoryIsNotConverged(t *testing.T) {
 	}
 
 	var out strings.Builder
-	require.NoError(t, writeDiffText(&out, palette{}, report))
+	require.NoError(t, writeDiffText(&out, palette{}, report, diffFraming{}))
 	text := out.String()
 	assert.True(t, strings.HasPrefix(text, "warning[invalid-index-undeclared]:\n  index \"users_email_idx_ccnew\" is an unfinished concurrent build"),
 		"the advisory leads with its typed kind as the rule code: %s", text)
@@ -475,7 +568,7 @@ func TestDiffTextRebuildAdvisoryFollowsStatements(t *testing.T) {
 	}
 
 	var out strings.Builder
-	require.NoError(t, writeDiffText(&out, palette{}, report))
+	require.NoError(t, writeDiffText(&out, palette{}, report, diffFraming{}))
 	text := out.String()
 	statementAt := strings.Index(text, "statement 1:\n  "+sql+";\n")
 	advisoryAt := strings.Index(text, "warning[invalid-index-rebuild]:\n  index \"users_email_key\" is an unfinished concurrent build")
@@ -557,7 +650,7 @@ func TestDiffTextRefusedStatementDropsApply(t *testing.T) {
 	})
 
 	var out strings.Builder
-	require.NoError(t, writeDiffText(&out, palette{}, report))
+	require.NoError(t, writeDiffText(&out, palette{}, report, diffFraming{}))
 	text := out.String()
 	assert.Contains(t, text, "error[backend-unavailable]:\n  refused — needs the copy-and-swap backend")
 	assert.Contains(t, text, "1 statement, 0 steps to run, 1 refused\n")
@@ -590,7 +683,7 @@ func TestDiffTextCopyAndSwapNotePointsOfflineModeAtAlter(t *testing.T) {
 	desired.TableExists = &exists
 	desired.Statements = append(desired.Statements, statement)
 	var out strings.Builder
-	require.NoError(t, writeDiffText(&out, palette{}, desired))
+	require.NoError(t, writeDiffText(&out, palette{}, desired, diffFraming{}))
 	text := flat(out.String())
 	assert.Contains(t, text, "offline mode, which blocks the table's writes until the swap, runs one statement at a time with pg-sprite migrate --alter --block-writes app.orders")
 	assert.NotContains(t, text, "--block-writes instead")

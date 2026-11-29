@@ -484,6 +484,18 @@ plan:
 
 fingerprint:
   sha256:6f0c1d52e9b3a7a48d1e5c0b92f4a7d3e8c6b1a09d2f7e4c3b5a8d6e1f0c9b2a
+
+diff:
+  nothing was executed
+
+sql:
+  re-run with --sql to print the plan as an executable SQL script
+
+apply:
+  pg-sprite migrate --schema public --desired schema/orders.sql --expect-fingerprint sha256:6f0c1d52e9b3a7a48d1e5c0b92f4a7d3e8c6b1a09d2f7e4c3b5a8d6e1f0c9b2a
+  runs the plan in order, refusing blocking forms and substituting safer
+  online sequences, then plans again to confirm nothing is left; the pin
+  refuses, executing nothing, a plan that changed since this review
 ```
 
 `diff` changes nothing: it builds the file in a scratch schema inside a
@@ -492,10 +504,17 @@ transaction it always rolls back, and compares that with the live table.
 [execute-and-introspect.md](execute-and-introspect.md) explains why it asks
 PostgreSQL rather than parsing the file itself.
 
+`migrate --desired schema/orders.sql --dry-run` prints the same report, closed
+by `dry-run:` instead of `diff:`. The `apply:` line is the command that runs
+the reviewed plan, with the file and schema flags you passed. A plan that
+drops something also needs `--allow-destructive`, and one that routes a
+statement to copy-and-swap also needs `--copy-and-swap` and `--free-disk`;
+the report names those flags rather than adding them to the command.
+
 ### Apply the file
 
 ```console
-$ pg-sprite migrate --desired schema/orders.sql
+$ pg-sprite migrate --schema public --desired schema/orders.sql --expect-fingerprint sha256:6f0c1d52e9b3a7a48d1e5c0b92f4a7d3e8c6b1a09d2f7e4c3b5a8d6e1f0c9b2a
 executed natively
   table:     public.orders
   statement: ALTER TABLE public.orders ADD COLUMN status text DEFAULT ('new'::text) NOT NULL
@@ -503,7 +522,7 @@ executed natively
 executed natively
   table:     public.orders
   statement: CREATE INDEX orders_user_id_idx ON public.orders USING btree (user_id)
-  detail:    the submitted form blocks; pg-sprite ran the safer native sequence instead — all 1 steps committed
+  detail:    the submitted form blocks; pg-sprite ran the safer native sequence instead — its 1 step committed
   executed as:
     1. CREATE INDEX CONCURRENTLY orders_user_id_idx ON public.orders USING btree (user_id)
 executed-natively: converged: all 2 planned statements committed and a fresh plan is empty

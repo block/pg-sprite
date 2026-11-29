@@ -272,6 +272,11 @@ type DiffCmd struct {
 	ForeignKeySchema []string `help:"Schema other than --schema whose tables the desired file's foreign keys may reference, such as auth for a key into auth.users; repeat or comma-separate for several. Without it the plan refuses every reference into another schema. Not supported for a file that declares row security or an enum type." name:"foreign-key-schema" placeholder:"SCHEMA"`
 	JSON             bool     `help:"Emit the plan as JSON."`
 	SQL              bool     `help:"Print the plan as an executable SQL script instead of the diagnostic report."`
+
+	// dryRun is not a flag: migrate --desired --dry-run sets it when it
+	// renders its preview through this command's report writer, so the
+	// report names the command that executed nothing.
+	dryRun bool
 }
 
 // Validate rejects flag combinations with no coherent meaning: --json and

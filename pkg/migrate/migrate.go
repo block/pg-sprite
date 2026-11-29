@@ -752,8 +752,7 @@ func execute(ctx context.Context, pool *pgxpool.Pool, st statement.Statement,
 	}
 	if substituted {
 		v.ExecutedSQL = execSQL
-		v.Detail = fmt.Sprintf("the submitted form blocks; pg-sprite ran the safer native sequence instead — all %d steps committed",
-			len(execSQL))
+		v.Detail = saferSequenceDetail(len(execSQL))
 	}
 	if forced {
 		v.Detail = fmt.Sprintf("forced: the submitted form ran as-is under budgets (lock %s, statement %s), overriding the engine's routing",
@@ -795,6 +794,16 @@ func refreshRetypedStatistics(ctx context.Context, pool *pgxpool.Pool, pt prefli
 	logger.Debug("table statistics refreshed after a type change",
 		"table", qualified(st), "columns", columns, "analyze", analyze)
 	return &verdict.StatisticsRefresh{Columns: columns, Refreshed: true}
+}
+
+// saferSequenceDetail is the detail of a verdict whose statement ran as the
+// planner's safer native sequence of steps commands, every one committed.
+func saferSequenceDetail(steps int) string {
+	committed := fmt.Sprintf("all %d steps committed", steps)
+	if steps == 1 {
+		committed = "its 1 step committed"
+	}
+	return "the submitted form blocks; pg-sprite ran the safer native sequence instead — " + committed
 }
 
 // statisticsDetail is the sentence a verdict's detail gains from its
