@@ -335,6 +335,38 @@ func TestAddPartitionedKeyRefusals(t *testing.T) {
 			f.requireNothingCreated(t, "events", "events_2026_01", "events_2026_02")
 		})
 
+		// The key's index takes region's own collation, not the "C" the
+		// partition key names, and the server requires the partition key's.
+		// It would refuse only the parent's ADD CONSTRAINT, after every
+		// leaf's key was built; the build and the dry run refuse first.
+		t.Run("a key column under another collation than the partition key's", func(t *testing.T) {
+			f := newFixture(t)
+			f.exec(t, `
+				CREATE TABLE %[1]s.events (
+				    id     bigint NOT NULL,
+				    region text   NOT NULL
+				) PARTITION BY LIST (region COLLATE "C")`)
+			f.exec(t, `
+				CREATE TABLE %[1]s.events_eu PARTITION OF %[1]s.events
+				    FOR VALUES IN ('eu')`)
+			sql := `ALTER TABLE %[1]s.events ADD CONSTRAINT events_id_region_key UNIQUE (id, region)`
+			want := []MissingPartitionKey{{Schema: f.schema, Table: "events", Mismatched: []MismatchedPartitionKeyColumn{
+				{Column: "region", Mismatch: PartitionKeyMismatchCollation, Want: "pg_catalog.C"},
+			}}}
+
+			dryErr := AdmitPartitionedKey(t.Context(), f.pool, fmt.Sprintf(sql, f.schema))
+			var keyErr *UniqueIndexPartitionKeyError
+			require.ErrorAs(t, dryErr, &keyErr)
+			assert.Equal(t, want, keyErr.Missing, "dry run")
+
+			_, err := f.add(t, sql)
+
+			require.ErrorAs(t, err, &keyErr)
+			assert.Equal(t, CodeUniqueIndexPartitionKey, OutcomeCode(err))
+			assert.Equal(t, want, keyErr.Missing, "build")
+			f.requireNothingCreated(t, "events", "events_eu")
+		})
+
 		t.Run("a parent constraint under the name", func(t *testing.T) {
 			f := newFixture(t)
 			f.events(t)

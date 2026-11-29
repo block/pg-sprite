@@ -539,6 +539,7 @@ func TestExecuteReviewedCreateWithRowSecurityRefusesATableThatNowExists(t *testi
 
 	_, err = executor.ExecuteReviewedCreateWithRowSecurity(t.Context(), f.pool, f.schema, "", d, preview.Statements, createWithRowSecurityBudget)
 	require.ErrorIs(t, err, executor.ErrRowSecurityPlanChanged)
+	require.ErrorIs(t, err, preflight.ErrRelationExists, "a host tells a taken name from a stale review by this")
 	live, err := schemadiff.Introspect(t.Context(), f.pool, f.schema, "notes")
 	require.NoError(t, err)
 	assert.False(t, live.RowSecurity.Enabled, "the table that took the name is left as it was")
