@@ -685,7 +685,7 @@ func Diff(schema string, live, desired Model) ([]Change, error) {
 		}
 	}
 
-	if differences := columnStorageDifferences(liveCols, desired.Columns); len(differences) > 0 {
+	if differences := columnStorageDifferences(pgx.Identifier{schema, desired.Table}.Sanitize(), liveCols, desired.Columns); len(differences) > 0 {
 		return nil, unsupported(CauseColumnStorage, "%w: %s", ErrUnsupportedChange, strings.Join(differences, "; "))
 	}
 
@@ -940,26 +940,47 @@ func collatedType(c Column) string {
 	return c.Type + " COLLATE " + c.Collation
 }
 
-// describeSetting names a column's compression method or storage mode in a
-// refusal, "default" when the column declares none.
 // columnStorageDifferences describes every compression and storage
 // difference between a desired column and the live column it keeps, in
 // column order. Both are catalog settings the diff does not converge, so a
 // difference fails closed instead of diffing to silence, as a table's
 // storage parameters do; listing them all lets the operator fix the file in
 // one pass.
-func columnStorageDifferences(liveCols map[string]Column, desired []Column) []string {
+//
+// A column the file retypes is judged by what ALTER COLUMN TYPE leaves
+// behind. It sets the column's storage back to the new type's default, so a
+// live storage mode the file drops converges on its own, and a mode the
+// file declares would not hold. It keeps a compression method the new type
+// can use, so a live method the file drops has to be reset on the target
+// first; declaring it in the file is not a fix, since a type that cannot be
+// compressed takes no method.
+func columnStorageDifferences(table string, liveCols map[string]Column, desired []Column) []string {
 	var differences []string
 	for _, want := range desired {
 		have, ok := liveCols[want.Name]
 		if !ok {
 			continue
 		}
-		if have.Compression != want.Compression {
+		column := pgx.Identifier{have.Name}.Sanitize()
+		retyped := have.Type != want.Type
+		switch {
+		case have.Compression == want.Compression:
+		case retyped && want.Compression == "" && !want.Compressible:
+			// The new type cannot keep a compression method, so
+			// changing the type converges the column to the file.
+		case retyped && want.Compression == "" && want.Compressible:
+			differences = append(differences, fmt.Sprintf("column %q compression differs between live (%s) and desired (default), and changing its type keeps the method where the new type can use it; run ALTER TABLE %s ALTER COLUMN %s SET COMPRESSION DEFAULT on the target first",
+				have.Name, have.Compression, table, column))
+		default:
 			differences = append(differences, fmt.Sprintf("column %q compression differs between live (%s) and desired (%s); %s",
 				have.Name, describeSetting(have.Compression), describeSetting(want.Compression), keepClause("COMPRESSION", have.Compression)))
 		}
-		if have.Storage != want.Storage {
+		switch {
+		case retyped && want.Storage != "":
+			differences = append(differences, fmt.Sprintf("column %q changes type, which sets its storage back to the new type's default, so the desired STORAGE %s would not hold; run ALTER TABLE %s ALTER COLUMN %s TYPE %s, ALTER COLUMN %s SET STORAGE %s on the target first",
+				have.Name, want.Storage, table, column, collatedType(want), column, want.Storage))
+		case retyped, have.Storage == want.Storage:
+		default:
 			differences = append(differences, fmt.Sprintf("column %q storage differs between live (%s) and desired (%s); %s",
 				have.Name, describeSetting(have.Storage), describeSetting(want.Storage), keepClause("STORAGE", have.Storage)))
 		}
@@ -967,6 +988,8 @@ func columnStorageDifferences(liveCols map[string]Column, desired []Column) []st
 	return differences
 }
 
+// describeSetting names a column's compression method or storage mode in a
+// refusal, "default" when the column declares none.
 func describeSetting(value string) string {
 	if value == "" {
 		return "default"

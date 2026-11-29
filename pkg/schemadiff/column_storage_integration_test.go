@@ -176,3 +176,72 @@ func requireColumnStorageRefusal(t *testing.T, err error, detail string) {
 	assert.Equal(t, schemadiff.CauseColumnStorage, refusal.Cause)
 	assert.Contains(t, err.Error(), detail)
 }
+
+// Changing a column's type keeps its compression method when the new type
+// can use one, so a file that leaves the method out is refused with the
+// statement that clears it; a new type that cannot keep one converges the
+// column, so that retype plans.
+func TestDiffRetypesAColumnAgainstItsCompression(t *testing.T) {
+	pool, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: testutil.StartPostgres(t)})
+	require.NoError(t, err)
+	defer pool.Close()
+	schema := testutil.NewSchema(t, pool)
+
+	_, err = pool.Exec(t.Context(), fmt.Sprintf(`CREATE TABLE %[1]s.doc (id bigint PRIMARY KEY, body text COMPRESSION pglz);
+ CREATE TABLE %[1]s.counter (id bigint PRIMARY KEY, hits numeric COMPRESSION pglz)`, schema))
+	require.NoError(t, err)
+
+	_, err = diffAgainstFile(t, pool, schema, "doc", "CREATE TABLE doc (id bigint PRIMARY KEY, body varchar(200))")
+	requireColumnStorageRefusal(t, err, fmt.Sprintf(`column "body" compression differs between live (pglz) and desired (default), and changing its type keeps the method where the new type can use it; run ALTER TABLE "%s"."doc" ALTER COLUMN "body" SET COMPRESSION DEFAULT on the target first`, schema))
+
+	file := "CREATE TABLE counter (id bigint PRIMARY KEY, hits integer)"
+	changes, err := diffAgainstFile(t, pool, schema, "counter", file)
+	require.NoError(t, err)
+	require.NotEmpty(t, changes)
+	for _, change := range changes {
+		_, err = pool.Exec(t.Context(), change.SQL)
+		require.NoError(t, err, change.SQL)
+	}
+	changes, err = diffAgainstFile(t, pool, schema, "counter", file)
+	require.NoError(t, err)
+	assert.Empty(t, changes, "a type that cannot keep a compression method converges to the file")
+}
+
+// Changing a column's type sets its storage mode back to the new type's
+// default, so a file that declares a mode on a retyped column is refused
+// with the one statement that changes both, and a file that declares none
+// plans the retype.
+func TestDiffRetypesAColumnAgainstItsStorage(t *testing.T) {
+	pool, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: testutil.StartPostgres(t)})
+	require.NoError(t, err)
+	defer pool.Close()
+	if version := serverVersionNum(t, pool); version < columnStorageSince {
+		t.Skipf("a column definition declares STORAGE from PostgreSQL 16; server reports %d", version)
+	}
+	schema := testutil.NewSchema(t, pool)
+
+	_, err = pool.Exec(t.Context(), fmt.Sprintf(`CREATE TABLE %[1]s.doc (id bigint PRIMARY KEY, body varchar(100));
+ ALTER TABLE %[1]s.doc ALTER COLUMN body SET STORAGE MAIN`, schema))
+	require.NoError(t, err)
+
+	_, err = diffAgainstFile(t, pool, schema, "doc", "CREATE TABLE doc (id bigint PRIMARY KEY, body text STORAGE MAIN)")
+	requireColumnStorageRefusal(t, err, fmt.Sprintf(`column "body" changes type, which sets its storage back to the new type's default, so the desired STORAGE MAIN would not hold; run ALTER TABLE "%[1]s"."doc" ALTER COLUMN "body" TYPE text, ALTER COLUMN "body" SET STORAGE MAIN on the target first`, schema))
+
+	_, err = pool.Exec(t.Context(), fmt.Sprintf(`ALTER TABLE %s.doc ALTER COLUMN body TYPE text, ALTER COLUMN body SET STORAGE MAIN`, schema))
+	require.NoError(t, err, "the advised statement runs")
+	changes, err := diffAgainstFile(t, pool, schema, "doc", "CREATE TABLE doc (id bigint PRIMARY KEY, body text STORAGE MAIN)")
+	require.NoError(t, err)
+	assert.Empty(t, changes, "the advised statement makes the column match the file")
+
+	file := "CREATE TABLE doc (id bigint PRIMARY KEY, body varchar(300))"
+	changes, err = diffAgainstFile(t, pool, schema, "doc", file)
+	require.NoError(t, err)
+	require.NotEmpty(t, changes)
+	for _, change := range changes {
+		_, err = pool.Exec(t.Context(), change.SQL)
+		require.NoError(t, err, change.SQL)
+	}
+	changes, err = diffAgainstFile(t, pool, schema, "doc", file)
+	require.NoError(t, err)
+	assert.Empty(t, changes, "a retype with no declared mode converges the storage to the new type's default")
+}
