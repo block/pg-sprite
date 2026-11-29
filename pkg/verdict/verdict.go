@@ -697,6 +697,13 @@ type Verdict struct {
 	// already existed. Detail says the same for a reader. False for every
 	// other verdict.
 	TableCreated bool `json:"table_created,omitempty"`
+	// AlreadyDetached is true on an executed verdict for a DETACH PARTITION
+	// whose partition was already a table of its own with the table's
+	// columns when the run read the catalog, so nothing ran: an earlier run
+	// detached it, or the server finished a concurrent detach after its
+	// client went away. ExecutedSQL is empty, and Detail says the same for a
+	// reader. False for every other verdict.
+	AlreadyDetached bool `json:"already_detached,omitempty"`
 	// ExtensionSchemas is set on a verdict whose run created the table
 	// from a desired file that named extension schemas: the schemas the
 	// create's unqualified names also resolved against, in search order

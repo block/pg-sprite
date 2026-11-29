@@ -129,7 +129,20 @@ autocommit-each-step has two shapes in the executor:
   step's report sets `finished_pending_detach` (`StepReport.FinishedPendingDetach`)
   when a `FINALIZE` ended the detach, whether an earlier run or an earlier
   attempt of the same step left the partition pending; it is informational,
-  and the verdict does not carry it.
+  and the verdict does not carry it. A rerun that finds the partition
+  already a table of its own — an earlier run detached it, or the server
+  finished a concurrent detach after its client went away — runs nothing:
+  the step's report sets `already_detached` (`StepReport.AlreadyDetached`),
+  and the verdict is `executed-natively` with `already_detached: true` and
+  no `executed_sql`. PostgreSQL keeps no record of a finished detach, so the
+  proof is the shape every partition keeps: the name resolves to a table,
+  not a partition of any table and not the table itself, with exactly the
+  table's columns by name, type, and collation. A table of that name and
+  those columns that never was a partition passes the same check, and the
+  run leaves it as it found it, not a partition of the table. Any other
+  name runs the statement, and PostgreSQL's `42P01` (the code it gives
+  both a name that resolves to nothing and a table that is not a
+  partition) fails the run as `execution-failed`.
 
 Each step's class is the `kind` field of its step report in the JSON
 verdict — the field retry logic branches on. A failed `brief` step means
