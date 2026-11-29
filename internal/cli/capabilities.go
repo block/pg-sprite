@@ -73,8 +73,9 @@ func optIn(row capabilities.Row) string {
 
 // writeCapabilityBlock writes one operation: its name, a line of the
 // row's mark, tier, maturity (supported rows only), backend, and front-door
-// admission, then the command and flag a preview row needs and the owning
-// tool class, each only when the row carries one.
+// admission, then the command and flag a preview row needs, the oldest
+// server major a row runs on when that is later than the oldest supported
+// one, and the owning tool class, each only when the row carries one.
 func writeCapabilityBlock(b *strings.Builder, row capabilities.Row) {
 	for _, line := range wrapWords(row.Operation, dryRunTextWidth-2) {
 		b.WriteString("  " + line + "\n")
@@ -89,6 +90,9 @@ func writeCapabilityBlock(b *strings.Builder, row capabilities.Row) {
 	b.WriteString("    " + strings.Join(attrs, " · ") + "\n")
 	if opt := optIn(row); opt != "" {
 		b.WriteString("    preview: runs only with " + opt + "\n")
+	}
+	if row.MinServerMajor != 0 {
+		fmt.Fprintf(b, "    needs PostgreSQL %d or later\n", row.MinServerMajor)
 	}
 	if row.OwningToolClass != "" {
 		const label = "owner: "

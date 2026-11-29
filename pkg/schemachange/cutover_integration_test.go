@@ -217,15 +217,17 @@ func TestCutoverHandsOffIdentityColumnsWithoutAGap(t *testing.T) {
 }
 
 // The ACCESS EXCLUSIVE acquisition is bounded and retried, never queued
-// (LK-2): a reader holding ACCESS SHARE makes the first attempt time out
-// under lock_timeout; the swap backs off through the injected sleep, and
-// the attempt after the reader lets go succeeds. The reader is released
-// from inside the sleep, so the retry provably ran after the backoff.
-func TestCutoverRetriesTheLockBehindAReaderAndSucceedsOnceItReleases(t *testing.T) {
+// (LK-2): a maintenance command holding SHARE UPDATE EXCLUSIVE, which the
+// wait outside the lock queue leaves to the lock budget, makes the first
+// attempt time out under lock_timeout; the swap backs off through the
+// injected sleep, and the attempt after the holder lets go succeeds. The
+// holder is released from inside the sleep, so the retry provably ran
+// after the backoff.
+func TestCutoverRetriesTheLockBehindAMaintenanceLockAndSucceedsOnceItReleases(t *testing.T) {
 	f := newShadowFixture(t)
 	f.createOrders(t)
 	s := f.stage(t, "orders", `ALTER TABLE %s.orders DROP COLUMN note`)
-	release := f.holdAccessShare(t, "orders")
+	release := f.holdShareUpdateExclusive(t, "orders")
 
 	var slept []time.Duration
 	opts := schemachange.CutoverOptions{
@@ -246,16 +248,16 @@ func TestCutoverRetriesTheLockBehindAReaderAndSucceedsOnceItReleases(t *testing.
 	assert.Equal(t, s.built.ShadowOID(), f.relationOID(t, "orders"))
 }
 
-// A reader that never lets go exhausts the bounded attempts: the swap
-// returns ErrLockRetriesExhausted wrapping the server's lock_timeout answer
-// after exactly the configured attempts, each later backoff one step
-// longer, and nothing is swapped — the source is still live and the shadow
-// still in place for a later retry (LK-2).
+// A maintenance lock that never lets go exhausts the bounded attempts: the
+// swap returns ErrLockRetriesExhausted wrapping the server's lock_timeout
+// answer after exactly the configured attempts, each later backoff one
+// step longer, and nothing is swapped — the source is still live and the
+// shadow still in place for a later retry (LK-2).
 func TestCutoverStopsAfterTheBoundedLockAttempts(t *testing.T) {
 	f := newShadowFixture(t)
 	f.createOrders(t)
 	s := f.stage(t, "orders", `ALTER TABLE %s.orders DROP COLUMN note`)
-	f.holdAccessShare(t, "orders")
+	f.holdShareUpdateExclusive(t, "orders")
 
 	var slept []time.Duration
 	opts := schemachange.CutoverOptions{
