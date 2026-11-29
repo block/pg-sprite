@@ -19,9 +19,9 @@ import (
 // trigger, and the rest. What the model carries is not: tables, the
 // sequences their serial and identity columns own, enum types, and the
 // pieces PostgreSQL creates inside another object, such as a range type's
-// multirange and constructors, a view's defining rule, and a foreign key's
-// triggers. Extension members belong to their extension
-// and are not listed either.
+// multirange and constructors, a view's defining rule, a foreign key's
+// triggers, and a partitioned table's trigger cloned onto its partitions.
+// Extension members belong to their extension and are not listed either.
 func TestListUnmodeledObjects(t *testing.T) {
 	// An extension is database-wide, so this test has a database of its own.
 	pool, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: testutil.NewDatabase(t, testutil.StartPostgres(t))})
@@ -48,6 +48,9 @@ func TestListUnmodeledObjects(t *testing.T) {
 		CREATE FUNCTION %[1]s.stamp() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN NEW.updated_at := now(); RETURN NEW; END';
 		CREATE TRIGGER orders_stamp BEFORE UPDATE ON %[1]s.orders FOR EACH ROW EXECUTE FUNCTION %[1]s.stamp();
 		CREATE RULE orders_no_delete AS ON DELETE TO %[1]s.orders DO INSTEAD NOTHING;
+		CREATE TABLE %[1]s.ev (at date NOT NULL, updated_at timestamptz) PARTITION BY RANGE (at);
+		CREATE TABLE %[1]s.ev_2026 PARTITION OF %[1]s.ev FOR VALUES FROM ('2026-01-01') TO ('2027-01-01');
+		CREATE TRIGGER ev_stamp BEFORE UPDATE ON %[1]s.ev FOR EACH ROW EXECUTE FUNCTION %[1]s.stamp();
 		CREATE STATISTICS %[1]s.customer_ref_n (dependencies) ON ref, n FROM %[1]s.customer;`, qualified))
 	require.NoError(t, err)
 
@@ -65,6 +68,7 @@ func TestListUnmodeledObjects(t *testing.T) {
 		{Kind: schemadiff.UnmodeledSequence, Name: "claimed_seq"},
 		{Kind: schemadiff.UnmodeledSequence, Name: "customer_seq"},
 		{Kind: schemadiff.UnmodeledStatistics, Name: "customer_ref_n"},
+		{Kind: schemadiff.UnmodeledTrigger, Name: "ev_stamp on ev"},
 		{Kind: schemadiff.UnmodeledTrigger, Name: "orders_stamp on orders"},
 		{Kind: schemadiff.UnmodeledView, Name: "customer_view"},
 	}, objects)

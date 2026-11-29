@@ -38,7 +38,9 @@ const (
 	UnmodeledFunction UnmodeledKind = "function"
 	// UnmodeledTrigger is a trigger on a table, named with its table, since
 	// trigger names are unique only per table. Triggers PostgreSQL creates
-	// to enforce a foreign key are not reported.
+	// to enforce a foreign key are not reported, and neither are the clones
+	// of a partitioned table's trigger on its partitions, which come with
+	// the parent's.
 	UnmodeledTrigger UnmodeledKind = "trigger"
 	// UnmodeledRule is a rewrite rule on a table, named with its table. The
 	// rule that defines a view is part of the view.
@@ -131,6 +133,7 @@ const listUnmodeledObjectsSQL = `
 	    JOIN pg_catalog.pg_class r ON r.oid OPERATOR(pg_catalog.=) tg.tgrelid
 	    WHERE r.relnamespace OPERATOR(pg_catalog.=) (SELECT oid FROM ns)
 	      AND NOT tg.tgisinternal
+	      AND tg.tgparentid OPERATOR(pg_catalog.=) 0
 	    UNION ALL
 	    SELECT 'pg_catalog.pg_rewrite'::pg_catalog.regclass, rw.oid, 'rule',
 	           rw.rulename::pg_catalog.text OPERATOR(pg_catalog.||) ' on ' OPERATOR(pg_catalog.||) r.relname::pg_catalog.text
