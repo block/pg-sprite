@@ -179,7 +179,7 @@ implementation time):
 
   The objects no desired file can declare are listed by
   `schemadiff.ListUnmodeledObjects`: sequences no serial or identity column carries,
-  views, materialized views, foreign tables, domains, standalone composite, range, and
+  views, materialized views, foreign tables, partitions, domains, standalone composite, range, and
   base types, collations, functions, operators, operator classes and families, text
   search configurations, dictionaries, parsers, and templates, conversions, triggers,
   rules, and extended statistics, each by kind and name, sorted the same on every
@@ -193,6 +193,13 @@ implementation time):
   first insert fails because the sequence does not exist. A trigger is another: the
   files build the table without it, so whatever the trigger maintained stops being
   maintained.
+
+  Enum types are modeled, so an initial pull writes each one as a desired file of its
+  own: `schemadiff.ListEnumTypes` lists a schema's enum types with their labels in sort
+  order, leaving out extension members, and `schemadiff.RenderEnumType` writes one as
+  the `CREATE TYPE ... AS ENUM` file that `statement.ParseDesiredFile` admits. Without
+  it, a database built from the table files fails on the first column whose type is
+  the enum.
 
   For each undeclared table the adapter synthesizes an `engine.TableChange` that drops it:
   `IsUnsafe`, with a data-loss `UnsafeReason`, behind the same unsafe acknowledgment as

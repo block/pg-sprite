@@ -15,8 +15,8 @@ import (
 
 // Every object a desired file cannot declare is listed by kind and name: a
 // standalone sequence an application calls itself, a sequence OWNED BY a
-// column whose default does not call it, a view, a domain, a function, a
-// trigger, and the rest. What the model carries is not: tables, the
+// column whose default does not call it, a view, a partition, a domain, a
+// function, a trigger, and the rest. What the model carries is not: tables, the
 // sequences their serial and identity columns own, enum types, and the
 // pieces PostgreSQL creates inside another object, such as a range type's
 // multirange and constructors, a view's defining rule, a foreign key's
@@ -76,6 +76,7 @@ func TestListUnmodeledObjects(t *testing.T) {
 		{Kind: schemadiff.UnmodeledFunction, Name: "valid(e email)"},
 		{Kind: schemadiff.UnmodeledMaterializedView, Name: "customer_counts"},
 		{Kind: schemadiff.UnmodeledOperator, Name: "===(email, email)"},
+		{Kind: schemadiff.UnmodeledPartition, Name: "ev_2026"},
 		{Kind: schemadiff.UnmodeledRangeType, Name: "floatrange"},
 		{Kind: schemadiff.UnmodeledRule, Name: "orders_no_delete on orders"},
 		{Kind: schemadiff.UnmodeledSequence, Name: "claimed_seq"},

@@ -27,6 +27,11 @@ const (
 	UnmodeledMaterializedView UnmodeledKind = "materialized view"
 	// UnmodeledForeignTable is a foreign table.
 	UnmodeledForeignTable UnmodeledKind = "foreign table"
+	// UnmodeledPartition is a partition of a partitioned table, including
+	// one that is itself partitioned. A desired file declares the
+	// partitioned table alone. A foreign table attached as a partition is
+	// listed as a foreign table.
+	UnmodeledPartition UnmodeledKind = "partition"
 	// UnmodeledDomain is a domain type.
 	UnmodeledDomain UnmodeledKind = "domain"
 	// UnmodeledCompositeType is a standalone composite type (CREATE TYPE ...
@@ -133,6 +138,12 @@ const listUnmodeledObjectsSQL = `
 	                       AND dep.refclassid OPERATOR(pg_catalog.=) 'pg_catalog.pg_class'::pg_catalog.regclass
 	                       AND dep.refobjid OPERATOR(pg_catalog.=) c.oid)))))
 	    UNION ALL
+	    SELECT 'pg_catalog.pg_class'::pg_catalog.regclass, c.oid, 'partition', c.relname::pg_catalog.text
+	    FROM pg_catalog.pg_class c
+	    WHERE c.relnamespace OPERATOR(pg_catalog.=) (SELECT oid FROM ns)
+	      AND c.relispartition
+	      AND c.relkind OPERATOR(pg_catalog.=) ANY (ARRAY['r', 'p']::pg_catalog."char"[])
+	    UNION ALL
 	    SELECT 'pg_catalog.pg_type'::pg_catalog.regclass, t.oid,
 	           CASE t.typtype WHEN 'd' THEN 'domain' WHEN 'r' THEN 'range type' WHEN 'c' THEN 'composite type' WHEN 'b' THEN 'base type' END,
 	           t.typname::pg_catalog.text
@@ -238,7 +249,7 @@ const listUnmodeledObjectsSQL = `
 // ListUnmodeledObjects returns the objects of a live PostgreSQL schema that
 // no desired file can declare, sorted by kind and then name, byte for byte
 // on every server: sequences no column carries, views, materialized views,
-// foreign tables, domains, standalone composite, range, and base types,
+// foreign tables, partitions, domains, standalone composite, range, and base types,
 // collations, functions, operators, operator classes and families, text
 // search configurations, dictionaries, parsers, and templates, conversions,
 // triggers, rules, and extended statistics. A database built from the
