@@ -244,7 +244,9 @@ type DroppedObject struct {
 	// Definition is what the object was when the diff read it.
 	Definition string `json:"definition"`
 	// Dependents, for a column, are the objects that go with it when it is
-	// dropped, rendered by [Dependent.String] in a stable order. Execution
+	// dropped, rendered by [Dependent.String] in a stable order. An index or
+	// constraint an earlier change of the plan drops or replaces is left out
+	// (see pruneSettledDependents). Execution
 	// refuses a drop that would take along anything the plan did not list;
 	// an entry the table has lost since is no reason to refuse.
 	Dependents []string `json:"dependents,omitempty"`
@@ -668,6 +670,7 @@ func Diff(schema string, live, desired Model) ([]Change, error) {
 	notNullDrops := dropNotNullChanges(table, live, desiredCols)
 	notNullAfterKeySwap := replacesPrimaryKey(replaced)
 	if columnsFirst {
+		pruneSettledDependents(changes, columnDrops)
 		changes = append(changes, columnDrops...)
 		columnDrops = nil
 	}
@@ -828,6 +831,7 @@ func Diff(schema string, live, desired Model) ([]Change, error) {
 	// Deferred column drops close the plan. Nothing before them can rewrite
 	// the table (changesColumnsFirst), so each still has the attribute
 	// number it was reviewed by.
+	pruneSettledDependents(changes, columnDrops)
 	changes = append(changes, columnDrops...)
 
 	return changes, nil

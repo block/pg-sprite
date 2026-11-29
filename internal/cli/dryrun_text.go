@@ -55,9 +55,30 @@ func writeDryRunText(out io.Writer, pal palette, report plan.Report) error {
 	w.printf("  nothing was executed\n")
 	if refused == 0 && steps > 0 && !tableMissing(report) {
 		w.entry("apply:")
-		w.printf("  re-run without --dry-run\n")
+		if routesCopySwap(report) {
+			// The dry run reached this plan with --copy-and-swap, which
+			// the re-run keeps. The route's preflight also reads the free
+			// space a dry run cannot take and, for a live run, logical
+			// decoding on the server.
+			text := fmt.Sprintf("re-run without --dry-run, adding --free-disk SIZE, the free space on the table's volume; "+
+				"the server needs logical decoding, or add --block-writes %s.%s to block the table's writes instead",
+				report.Schema, report.Table)
+			for _, line := range wrapWords(text, dryRunTextWidth-2) {
+				w.printf("  %s\n", line)
+			}
+		} else {
+			w.printf("  re-run without --dry-run\n")
+		}
 	}
 	return w.err
+}
+
+// routesCopySwap reports whether the plan runs a statement through the
+// copy-and-swap backend.
+func routesCopySwap(report plan.Report) bool {
+	return slices.ContainsFunc(report.Statements, func(ps plan.Statement) bool {
+		return ps.Disposition == router.DispositionExecute && ps.Backend == router.BackendCopyAndSwap
+	})
 }
 
 // writeDependentHelp writes the manual path for each kind of dependent
@@ -136,6 +157,9 @@ func writeStatementDiagnostics(w *stickyWriter, n int, ps plan.Statement, runner
 	if ps.Destructive {
 		w.diag("warning", "destructive", "this change discards live data or structure")
 		codes = appendCode(codes, "destructive")
+		for _, note := range keeperNotes(ps) {
+			w.diag("note", "", note)
+		}
 	}
 	if unverifiedDecision(ps) {
 		w.diag("note", "", "the table was not introspected, so this is the conservative classification; with live facts the same change may classify as cheaper")
@@ -160,6 +184,36 @@ func writeStatementDiagnostics(w *stickyWriter, n int, ps plan.Statement, runner
 		}
 	}
 	return steps, refused
+}
+
+// keeperNotes names the index or key that keeps what a dropped index or
+// unique constraint gave the table: the uniqueness it enforced, the lookups
+// it answered, or both. That object is in place before the drop runs,
+// either live already or built earlier in the plan. Each name is quoted the
+// way PostgreSQL quotes it, so it can be copied into SQL.
+func keeperNotes(ps plan.Statement) []string {
+	const inPlace = ", and is in place before this drop runs"
+	unique, lookups := ps.UniquenessKeptBy, ps.LookupsKeptBy
+	if unique != "" {
+		unique = statement.QuoteIdent(unique)
+	}
+	if lookups != "" {
+		lookups = statement.QuoteIdent(lookups)
+	}
+	switch {
+	case unique != "" && unique == lookups:
+		return []string{unique + " keeps the same uniqueness and answers the same lookups" + inPlace}
+	case unique != "" && lookups != "":
+		return []string{
+			unique + " keeps the same uniqueness" + inPlace,
+			lookups + " answers the same lookups" + inPlace,
+		}
+	case unique != "":
+		return []string{unique + " keeps the same uniqueness" + inPlace}
+	case lookups != "":
+		return []string{lookups + " answers the same lookups" + inPlace}
+	}
+	return nil
 }
 
 // tableMissing reports whether the plan's target table was introspected
