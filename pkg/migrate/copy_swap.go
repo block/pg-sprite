@@ -92,7 +92,8 @@ type CopySwapOptions struct {
 	// run lasts. The run then takes the write fence instead of a
 	// replication slot and needs no logical decoding from the server; every
 	// write that reaches the fence fails, so the table is offline for
-	// writes until the swap. It must name the resolved target table as
+	// writes until the swap, and stays offline after a stop or a crash
+	// until the run is finished or discarded. It must name the resolved target table as
 	// SCHEMA.TABLE, the same way Restart does, so the declaration cannot be
 	// left on a script and fence another table by accident; a value naming
 	// any other table returns [ErrBlockWritesMismatch], an [AcknowledgementMismatchError]. Empty runs the
@@ -146,8 +147,10 @@ type CopySwapOptions struct {
 	// CheckpointInterval is how often a copy in progress saves its landed
 	// watermark to the checkpoint row, which is how far a run that stops
 	// mid-copy resumes from, and how often OnCheckpoint hears from the
-	// copy. Zero means the Runner's default; a negative value is refused
-	// before anything is read.
+	// copy. The copy also saves once as soon as it first lands past the
+	// watermark the run began from, so a copy shorter than the interval
+	// still leaves a save to resume from. Zero means the Runner's default;
+	// a negative value is refused before anything is read.
 	CheckpointInterval time.Duration
 
 	// SlotLagCeilingBytes is the WAL, in bytes, a live run's replication
@@ -181,8 +184,9 @@ type CopySwapOptions struct {
 	// it runs: the phase saves call it on the goroutine that called Run,
 	// with the table's lock session held and, for a quiesced run, the
 	// source fenced against writes; the periodic watermark saves call it
-	// on the copy's saving goroutine, every CheckpointInterval rather than
-	// as the copy lands rows, and a slow call there delays the next save.
+	// on the copy's saving goroutine, once the copy first lands past where
+	// the run began and then every CheckpointInterval, rather than as the
+	// copy lands rows, and a slow call there delays the next save.
 	// It must be safe to call from either goroutine and should return
 	// promptly. An error it returns stops the run there, as a failed
 	// verdict with the row as that save left it, and the next run resumes
@@ -262,7 +266,9 @@ func checkCopySwap(ctx context.Context, pool *pgxpool.Pool, store *checkpoint.St
 // a plain error, no verdict, before the preflight reads anything. A pool
 // smaller than CopySwapMinConns is a failed verdict with the pool-too-small
 // code and an error wrapping executor.ErrPoolTooSmall, also before the
-// preflight, so nothing is created.
+// preflight, so nothing is created. A pool whose sessions cannot read when
+// they started is a failed verdict with the table-lock-unconfirmed code and
+// an error wrapping dbconn.ErrSessionStartHidden, before the preflight too.
 func copyAndSwap(ctx context.Context, pool *pgxpool.Pool, st statement.Statement,
 	opts Options, step int, logger *slog.Logger) (verdict.Verdict, error) {
 	if !opts.CopySwap.Enabled {
@@ -284,6 +290,9 @@ func copyAndSwap(ctx context.Context, pool *pgxpool.Pool, st statement.Statement
 		return verdict.Verdict{}, fmt.Errorf("migrate: copy-and-swap options: %w", err)
 	}
 	if err := checkCopySwapConnection(ctx, pool, opts.CopySwap.Connection); err != nil {
+		if errors.Is(err, dbconn.ErrSessionStartHidden) {
+			return copySwapRunVerdict(st, holdNone, fmt.Errorf("migrate: %w", err))
+		}
 		return verdict.Verdict{}, fmt.Errorf("migrate: %w", err)
 	}
 	if err := schemachange.CheckPool(pool, opts.CopySwap.Copier); err != nil {
@@ -366,20 +375,51 @@ func swapLSN(result schemachange.Result) string {
 // copySwapPreflightVerdict folds a copy-and-swap preflight error into Run's
 // contract: a missing privilege and a refused shape or environment are
 // refused verdicts; anything else stopped the pipeline before a verdict. A
-// table refused for having no primary key carries the guidance to add one,
-// and its detail states the steps and where the guide is; every other key
-// shape has no online route and carries none.
+// refused shape lists every shape cause the table has, each under the class
+// it declares. A table refused for having no primary key carries the
+// guidance to add one, and its detail states the steps and where the guide
+// is; every other key shape has no online route and carries none.
 func copySwapPreflightVerdict(st statement.Statement, err error) (verdict.Verdict, error) {
 	r, detail, classifyErr := classifyCopySwapPreflight(err)
 	if classifyErr != nil {
 		return verdict.Verdict{}, classifyErr
 	}
 	v := refusedVerdict(st, r, detail)
-	if shape, ok := errors.AsType[*preflight.UnsupportedCopySwapShapeError](err); ok && shape.NoPrimaryKey {
+	shape, ok := errors.AsType[*preflight.UnsupportedCopySwapShapeError](err)
+	if !ok {
+		return v, nil
+	}
+	if v.Causes, err = copySwapShapeCauses(shape.Causes); err != nil {
+		return verdict.Verdict{}, err
+	}
+	if shape.NoPrimaryKey {
+		// The first cause's next step already says to add the key, so the
+		// detail only links the steps rather than saying it again.
 		v.Guidance = suggest.GuidanceAddIntegerPrimaryKey
-		v.Detail += "; to run it through copy-and-swap, " + manualPath(v.Guidance)
+		v.Detail += "; the steps to add one online are at " + suggest.PrimaryKeysGuideURL + " (guidance " + string(v.Guidance) + ")"
 	}
 	return v, nil
+}
+
+// copySwapShapeCauses renders a shape refusal's causes for the verdict,
+// each under the class its cause declares, and fails closed on a cause
+// outside the closed set, as the verdict's own cause does.
+func copySwapShapeCauses(causes []preflight.CopySwapShapeCause) ([]verdict.RefusalCause, error) {
+	var rendered []verdict.RefusalCause
+	for _, c := range causes {
+		r, ok := copySwapPreflightRefusal(c.Cause)
+		if !ok {
+			return nil, fmt.Errorf("%w: copy-and-swap shape refusal lists unclassified cause %q",
+				executor.ErrInvariantViolation, c.Cause)
+		}
+		rendered = append(rendered, verdict.RefusalCause{
+			Cause:    r.Cause(),
+			Class:    r.Class(),
+			Detail:   c.Detail,
+			NextStep: c.NextStep,
+		})
+	}
+	return rendered, nil
 }
 
 // classifyCopySwapPreflight sorts an error out of preflight.CheckCopySwap
@@ -425,6 +465,13 @@ func copySwapRunVerdict(st statement.Statement, hold sourceHold, err error) (ver
 			return verdict.Verdict{}, fmt.Errorf("%w: shadow refusal carries unclassified cause %q",
 				executor.ErrInvariantViolation, cause)
 		}
+		if cause == schemachange.CauseResumeModeMismatch {
+			// Run forecasts this refusal from the row before the route's
+			// preflight; the Runner meets it here only when the row
+			// changed between that reading and its own, so its phase is
+			// not known.
+			return modeMismatchVerdict(st, r, hold, 0), nil
+		}
 		v := refusedVerdict(st, r, err.Error())
 		if cause == schemachange.CauseResumeSlotBacklog {
 			// The CLI operator acts on the flags, so the detail is built
@@ -444,9 +491,11 @@ func copySwapRunVerdict(st statement.Statement, hold sourceHold, err error) (ver
 		}
 		return v, nil
 	}
+	code := copySwapFailureCode(err)
 	return verdict.Verdict{
 		Outcome:       verdict.OutcomeFailed,
-		Code:          string(copySwapFailureCode(err)),
+		Code:          string(code),
+		Cause:         copySwapFailureCause(code, err),
 		Statement:     st.SQL(),
 		Table:         qualified(st),
 		Detail:        "the copy-and-swap run stopped: " + err.Error() + "; " + copySwapStoppedRemedy(hold, err),
@@ -465,7 +514,31 @@ func runAbandoned(err error) bool {
 	return errors.As(err, &abandoned)
 }
 
+// isDivergence reports whether the run stopped because the shadow did not
+// match the source (*checksum.DivergenceError).
+func isDivergence(err error) bool {
+	_, ok := errors.AsType[*checksum.DivergenceError](err)
+	return ok
+}
+
+// stoppedBeforeTableLock reports whether the run stopped on a session that
+// cannot read when it started (dbconn.ErrSessionStartHidden) before its
+// table lock was taken: the lock session's own refusal, or the route's
+// check of the pool. The same error from the swap's backend read comes
+// after the copy, and the rolled-back cutover that carries it leaves the
+// row and the hold the run made.
+func stoppedBeforeTableLock(err error) bool {
+	if !errors.Is(err, dbconn.ErrSessionStartHidden) {
+		return false
+	}
+	return !errors.Is(err, schemachange.ErrCutoverRolledBack)
+}
+
 // copySwapStoppedRemedy says what the operator does with a stopped run.
+// A session that cannot read when it started stops the run before its
+// table lock is taken (stoppedBeforeTableLock), so nothing was created,
+// saved, or held, and a rerun stops at the same place until the role is
+// fixed; the detail says so whatever hold the run would have taken.
 // A data fault from the server — a value the new type will not hold, a
 // constraint the rows break — is one the Runner has already acted on: the
 // next run would meet the same rows, so the Runner abandoned this one
@@ -497,6 +570,11 @@ func runAbandoned(err error) bool {
 // CLI operator and names CLI flags; a host routes on the returned error
 // instead.
 func copySwapStoppedRemedy(hold sourceHold, err error) string {
+	if stoppedBeforeTableLock(err) {
+		return "the table lock was never taken, so nothing was created or changed; running the same statement again stops here again " +
+			"until the connection logs in as the role it runs as, or that role is granted pg_read_all_stats, " +
+			"which also lets it read every session's query text and statistics across the cluster"
+	}
 	if hold == holdNone {
 		return "the run stopped before it fenced the source, so the table kept taking writes and no checkpoint row was saved; running the same statement again starts from the beginning"
 	}
@@ -512,7 +590,7 @@ func copySwapStoppedRemedy(hold sourceHold, err error) string {
 		return "the server rejected the rows as the statement would shape them, so the run was abandoned: the shadow is dropped, " + released + ", and the checkpoint row is deleted; correct the data or the statement, then run it again, which starts from the beginning"
 	}
 	startOver := "correct the data or the statement, then start the run over with the restart acknowledgement (--restart SCHEMA.TABLE), which drops the shadow, " + release + ", deletes the checkpoint row, and runs the change from the start"
-	if _, ok := errors.AsType[*checksum.DivergenceError](err); ok {
+	if isDivergence(err) {
 		return "the shadow did not match the source, so running the same statement again would verify the same copy and stop here again; " + startOver
 	}
 	if schemachange.IsDataFault(err) {
@@ -559,8 +637,14 @@ func slotBacklogRefusalDetail(backlog *schemachange.SlotBacklogError) string {
 // the Runner. The Runner's errors are not the executor's, so the
 // conditions the codes already name are matched on their own sentinels and
 // predicates — a data fault whether or not its abandon finished, since the
-// code names what the operator corrects, not what was left behind; the
-// rest is an execution failure.
+// code names what the operator corrects, not what was left behind, and a
+// slot over its lag ceiling; the rest is an execution failure. The order
+// is the precedence when the Runner joins a capture's stop with the fill's
+// (a slot lag stop beside a data fault or a breach in the copy) or the
+// catch-up carries one beside the caller's cancellation: the cancellation,
+// the breach, the fault, and a divergence each outrank the slot lag stop. A
+// divergence is an execution failure whose remedy is a restart, so a slot
+// lag code beside it would invite a resume that verifies the same copy.
 func copySwapFailureCode(err error) executor.Code {
 	switch {
 	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
@@ -569,8 +653,40 @@ func copySwapFailureCode(err error) executor.Code {
 		return executor.CodeInvariantViolation
 	case schemachange.IsDataFault(err):
 		return executor.CodeDataFault
+	case isDivergence(err):
+		return executor.CodeExecutionFailed
+	case errors.Is(err, decode.ErrSlotLagCeiling):
+		return executor.CodeSlotLagExceeded
 	default:
 		return executor.OutcomeCode(err)
+	}
+}
+
+// copySwapFailureCause is the typed cause that narrows a failed verdict's
+// code: under slot-lag-exceeded, the measure that crossed the ceiling, read
+// off the *decode.SlotLagExceededError; empty for every other code.
+func copySwapFailureCause(code executor.Code, err error) verdict.Cause {
+	if code != executor.CodeSlotLagExceeded {
+		return verdict.CauseNone
+	}
+	lag, ok := errors.AsType[*decode.SlotLagExceededError](err)
+	if !ok {
+		// The ceiling's sentinel without the typed error carries no
+		// measure; the code still names the stop.
+		return verdict.CauseNone
+	}
+	switch lag.Cause {
+	case decode.SlotLagStreamBehind:
+		return verdict.CauseSlotLagStreamBehind
+	case decode.SlotLagWALRetained:
+		return verdict.CauseSlotLagWALRetained
+	case decode.SlotLagWALRetainedHardLimit:
+		return verdict.CauseSlotLagWALRetainedHardLimit
+	default:
+		// A measure this build does not name carries the code alone, as
+		// decode asks of a caller that switches on the cause; Detail still
+		// names the measure.
+		return verdict.CauseNone
 	}
 }
 

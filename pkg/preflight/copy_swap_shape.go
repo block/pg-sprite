@@ -35,9 +35,16 @@ const (
 	// so every UPDATE on a published table would fail.
 	CopySwapCausePKUnsupported CopySwapRefusalCause = "copy-and-swap-pk-unsupported"
 	// CopySwapCauseReplicaIdentity means the table's replica identity is
-	// neither DEFAULT nor FULL, so decoded UPDATE and DELETE events would
-	// not carry the key the applier needs.
+	// NOTHING, so decoded UPDATE and DELETE events would not carry the key
+	// the applier needs.
 	CopySwapCauseReplicaIdentity CopySwapRefusalCause = "copy-and-swap-replica-identity"
+	// CopySwapCauseReplicaIdentityIndex means the table's replica identity
+	// is a named index, so decoded UPDATE and DELETE events carry that
+	// index's columns rather than the primary key the applier keys on.
+	// Other logical decoding consumers of the table may rely on those
+	// columns, so switching the identity is not a step the refusal can
+	// take for granted.
+	CopySwapCauseReplicaIdentityIndex CopySwapRefusalCause = "copy-and-swap-replica-identity-index"
 	// CopySwapCauseForeignKeys means a foreign key references the table or
 	// leaves it; either is bound to the table's OID and would follow the
 	// retained old table through a rename swap.
@@ -89,6 +96,7 @@ func CopySwapRefusalCauses() []CopySwapRefusalCause {
 	return []CopySwapRefusalCause{
 		CopySwapCausePKUnsupported,
 		CopySwapCauseReplicaIdentity,
+		CopySwapCauseReplicaIdentityIndex,
 		CopySwapCauseForeignKeys,
 		CopySwapCauseTriggers,
 		CopySwapCausePartitioned,
@@ -106,14 +114,15 @@ func CopySwapRefusalCauses() []CopySwapRefusalCause {
 }
 
 // Class is the routing class of the cause, from docs/refusal-classes.md:
-// what kind of boundary the consumer is looking at. A replica identity the
-// operator can set, and every cluster and volume cause — a server setting,
-// a foreign slot, exhausted slot or sender headroom, a short or unmeasured
-// volume — are environmental: the same table is admitted once state outside
-// the engine changes, and no engine release is waited on. Every other shape
-// cause is a capability boundary: a wider key family, an OID-bound dependent
-// re-pointed at cutover, a persistence or row-security path the engine has
-// not built. The class is a triage decision; the cause's row in the document
+// what kind of boundary the consumer is looking at. A replica identity of
+// NOTHING, which the operator can set to DEFAULT, and every cluster and
+// volume cause — a server setting, a foreign slot, exhausted slot or sender
+// headroom, a short or unmeasured volume — are environmental: the same table
+// is admitted once state outside the engine changes, and no engine release
+// is waited on. Every other shape cause is a capability boundary: a wider key
+// family, an index replica identity other decoders may rely on, an OID-bound
+// dependent re-pointed at cutover, a persistence or row-security path the
+// engine has not built. The class is a triage decision; the cause's row in the document
 // decides what the consumer does next. The zero cause, and an unknown one,
 // have no class.
 func (c CopySwapRefusalCause) Class() refusal.Class {
@@ -125,6 +134,7 @@ func (c CopySwapRefusalCause) Class() refusal.Class {
 		CopySwapCauseDiskHeadroom:
 		return refusal.ClassEnvironmental
 	case CopySwapCausePKUnsupported,
+		CopySwapCauseReplicaIdentityIndex,
 		CopySwapCauseForeignKeys,
 		CopySwapCauseTriggers,
 		CopySwapCausePartitioned,
@@ -154,38 +164,58 @@ func CopySwapRefusalCauseOf(err error) CopySwapRefusalCause {
 }
 
 // UnsupportedCopySwapShapeError reports that the target table's shape is
-// outside the copy-and-swap route's v1 scope. Detail names the catalog fact
-// that decided it; identifiers in it appear unquoted, so a renderer
-// embedding it in structured output owns escaping it.
+// outside the copy-and-swap route's v1 scope. Cause and Detail are the
+// primary cause, the first the shape check decides; Causes lists every
+// cause the table has, the primary first, so one refusal names all of
+// them. Identifiers in the details appear unquoted, so a renderer
+// embedding them in structured output owns escaping them.
 type UnsupportedCopySwapShapeError struct {
-	// Cause is the shape that triggered the refusal.
+	// Cause is the primary shape that triggered the refusal.
 	Cause CopySwapRefusalCause
-	// Detail is the catalog fact behind the cause.
+	// Detail is the catalog fact behind the primary cause.
 	Detail string
+	// Causes is every shape cause the table has, in the order the shape
+	// check decides them, so Causes[0] is Cause.
+	Causes []CopySwapShapeCause
 	// NoPrimaryKey reports that the table was refused with
-	// CopySwapCausePKUnsupported because it has no primary key at all, the
-	// one key shape the operator can fix online by adding a key. False for
-	// a uuid, text, composite, or DEFERRABLE key, and for every other cause.
+	// CopySwapCausePKUnsupported as its primary cause because it has no
+	// primary key at all, the one key shape the operator can fix online by
+	// adding a key. False for a uuid, text, composite, or DEFERRABLE key,
+	// and for every other primary cause.
 	NoPrimaryKey bool
 }
 
 // copySwapShapeError returns the refusal for facts outside v1 scope, or nil
 // when the shape is supported.
 func copySwapShapeError(f copySwapShapeFacts) error {
-	cause, detail := refuseCopySwapShape(f)
-	if cause == "" {
+	causes := refuseCopySwapShape(f)
+	if len(causes) == 0 {
 		return nil
 	}
+	primary := causes[0]
 	return &UnsupportedCopySwapShapeError{
-		Cause:        cause,
-		Detail:       detail,
-		NoPrimaryKey: cause == CopySwapCausePKUnsupported && f.pkColumns == 0,
+		Cause:        primary.Cause,
+		Detail:       primary.Detail,
+		Causes:       causes,
+		NoPrimaryKey: primary.Cause == CopySwapCausePKUnsupported && f.pkColumns == 0,
 	}
 }
 
-// Error implements the error interface.
+// Error implements the error interface: the one cause with its next step,
+// or every cause numbered in decision order.
 func (e *UnsupportedCopySwapShapeError) Error() string {
-	return fmt.Sprintf("copy-and-swap refuses the table shape (%s): %s", e.Cause, e.Detail)
+	if len(e.Causes) <= 1 {
+		msg := fmt.Sprintf("copy-and-swap refuses the table shape (%s): %s", e.Cause, e.Detail)
+		if len(e.Causes) == 1 && e.Causes[0].NextStep != "" {
+			msg += "; " + e.Causes[0].NextStep
+		}
+		return msg
+	}
+	parts := make([]string, len(e.Causes))
+	for i, c := range e.Causes {
+		parts[i] = fmt.Sprintf("(%d) %s: %s; %s", i+1, c.Cause, c.Detail, c.NextStep)
+	}
+	return fmt.Sprintf("copy-and-swap refuses the table shape for %d reasons: %s", len(e.Causes), strings.Join(parts, ". "))
 }
 
 // ErrCopySwapProofMismatch is returned when the privilege proof handed to the
@@ -206,19 +236,30 @@ type copySwapShapeFacts struct {
 	hasSubclass     bool
 	inheritsParents int64
 	replicaIdentity string
-	pkColumns       int64
-	pkColumn        string
-	pkType          string
-	pkDeferrable    bool
-	foreignKeysOut  int64
-	foreignKeysIn   int64
-	triggers        int64
-	rules           int64
-	dependentViews  int64
+	// replicaIdentityIndex names the index a replica identity of USING
+	// INDEX selects, and is empty for every other identity.
+	replicaIdentityIndex string
+	pkColumns            int64
+	pkColumn             string
+	pkType               string
+	pkDeferrable         bool
+	// foreignKeysOut describes each foreign key on the table as "name to
+	// schema.table", and foreignKeysIn each foreign key referencing it as
+	// "name on schema.table".
+	foreignKeysOut []string
+	foreignKeysIn  []string
+	// triggers and rules name the table's user triggers and rewrite rules.
+	triggers []string
+	rules    []string
+	// dependentViews describes each view or materialized view selecting
+	// from the table as "view schema.name" or "materialized view
+	// schema.name".
+	dependentViews []string
 	// publications names every publication that publishes the table, in
 	// any form, other than the engine's own for this table.
-	publications  []string
-	subscriptions int64
+	publications []string
+	// subscriptions names every subscription applying into the table.
+	subscriptions []string
 	// dependents describes every object that depends on the table's OID or
 	// row type without being the table's own.
 	dependents []string
@@ -273,7 +314,8 @@ func CheckCopySwapShape(ctx context.Context, pool *pgxpool.Pool, schema, table s
 // of an inheritance tree: an *UnsupportedCopySwapShapeError carrying
 // CopySwapCausePartitioned, or CopySwapCauseUnlogged or
 // CopySwapCauseForceRLS when the table is also UNLOGGED or forces row
-// security, which the shape check decides first. It returns nil for a table
+// security, which the shape check decides first, with every other shape
+// cause the table has listed after it. It returns nil for a table
 // outside such a tree, supported or not, and mints no proof. It is for a
 // caller that previews the route without running it — a dry run, which
 // proves no privilege and reads no environment — so the preview gives every
@@ -312,76 +354,19 @@ func RecheckCopySwapShape(ctx context.Context, tx pgx.Tx, target CopySwapTarget)
 	return copySwapShapeError(facts)
 }
 
-// refuseCopySwapShape decides the first cause that puts the facts outside
-// v1 scope, or the zero cause when the shape is supported. Whole-table
-// facts are decided before key and dependent facts, so a table with several
-// disqualifying shapes reports the one that needs the largest change.
-func refuseCopySwapShape(f copySwapShapeFacts) (CopySwapRefusalCause, string) {
-	if f.relpersistence == "u" {
-		return CopySwapCauseUnlogged, "the table is UNLOGGED; the copy-and-swap shadow must be permanent"
-	}
-	if f.forceRLS {
-		return CopySwapCauseForceRLS, "the table has FORCE ROW LEVEL SECURITY; the owner-run copier would be subject to its policies"
-	}
-	switch {
-	case f.relkind == "p":
-		return CopySwapCausePartitioned, "the table is a partitioned parent"
-	case f.isPartition:
-		return CopySwapCausePartitioned, "the table is a partition"
-	case f.inheritsParents > 0 || f.hasSubclass:
-		return CopySwapCausePartitioned, "the table is part of an inheritance tree"
-	}
-	if f.pkColumns != 1 {
-		return CopySwapCausePKUnsupported, fmt.Sprintf("the primary key has %d columns; exactly one is required", f.pkColumns)
-	}
-	switch PKType(f.pkType) {
-	case PKSmallint, PKInteger, PKBigint:
-	default:
-		return CopySwapCausePKUnsupported, fmt.Sprintf("primary-key column %s has type %s; smallint, integer, or bigint is required", f.pkColumn, f.pkType)
-	}
-	if f.pkDeferrable {
-		return CopySwapCausePKUnsupported, "the primary key is DEFERRABLE; a non-deferrable key is required"
-	}
-	// pg_class.relreplident: d = DEFAULT (the primary key), f = FULL,
-	// n = NOTHING, i = a named index.
-	switch f.replicaIdentity {
-	case "d", "f":
-	case "n":
-		return CopySwapCauseReplicaIdentity, "replica identity is NOTHING; DEFAULT or FULL is required"
-	default:
-		return CopySwapCauseReplicaIdentity, "replica identity is a named index; DEFAULT or FULL is required"
-	}
-	if f.foreignKeysIn > 0 || f.foreignKeysOut > 0 {
-		return CopySwapCauseForeignKeys, fmt.Sprintf("%d foreign keys reference the table and %d leave it", f.foreignKeysIn, f.foreignKeysOut)
-	}
-	if f.triggers > 0 || f.rules > 0 {
-		return CopySwapCauseTriggers, fmt.Sprintf("the table has %d user triggers and %d rules", f.triggers, f.rules)
-	}
-	if f.dependentViews > 0 {
-		return CopySwapCauseDependentViews, fmt.Sprintf("%d views or materialized views select from the table", f.dependentViews)
-	}
-	if len(f.publications) > 0 {
-		return CopySwapCausePublicationMember, fmt.Sprintf("%d publications other than the engine's own publish the table: %s", len(f.publications), strings.Join(f.publications, ", "))
-	}
-	if f.subscriptions > 0 {
-		return CopySwapCauseSubscriptionTarget, fmt.Sprintf("%d subscriptions apply changes into the table", f.subscriptions)
-	}
-	if len(f.dependents) > 0 {
-		return CopySwapCauseDependents, fmt.Sprintf("%d objects depend on the table or its row type and would follow the retained old table: %s", len(f.dependents), strings.Join(f.dependents, "; "))
-	}
-	return "", ""
-}
-
 // gatherCopySwapShapeFacts snapshots the shape facts in one query. The
 // primary-key facts come from the table's PRIMARY KEY constraint; a table
-// without one reports zero key columns. Internal triggers (the ones a
-// foreign key installs) are excluded from the trigger count because the
+// without one reports zero key columns. Objects the refusal names are read
+// by name: the replica identity index, each foreign key with the table at
+// its other end, each trigger and rule, each dependent view, and each
+// subscription. Internal triggers (the ones a
+// foreign key installs) are excluded from the trigger names because the
 // foreign-key cause already accounts for them, and so is a trigger whose
 // function lives in EngineSchema: that is the engine's own, installed for a
 // run and removed with the retained old table, and a run that re-proves its
 // table while it is in place must not refuse the table on it. Dependent views are the
 // distinct views and materialized views whose rewrite rules pg_depend
-// records against the table; the table's own rules are counted as rules.
+// records against the table; the table's own rules are named as rules.
 // Publications are read in a second statement straight from the catalog —
 // FOR ALL TABLES publications, FOR TABLE memberships, and FOR TABLES IN
 // SCHEMA memberships of the table's schema — rather than through
@@ -392,9 +377,11 @@ func refuseCopySwapShape(f copySwapShapeFacts) (CopySwapRefusalCause, string) {
 // set aside by its exact derived name. Dependents are the distinct pg_depend normal
 // dependents of the table's OID or its row type, less the objects that are
 // the table's own (an auto or internal edge back to it: indexes,
-// constraints, owned sequences, triggers, policies, defaults); foreign
-// keys and dependent views are among them, and their own causes decide
-// first. Each is described the way pg_describe_object renders it. Every
+// constraints, owned sequences, triggers, policies, defaults) and less the
+// foreign keys referencing the table, the dependent views' rules, and the
+// table's inheritance children, which their own causes name, so a refusal
+// that reports every cause names each object once. A foreign key from the
+// table to itself is named once, as one that leaves it. Each is described the way pg_describe_object renders it. Every
 // catalog name is pg_catalog-qualified so the facts resolve to the real
 // catalog whatever search_path the session carries.
 func gatherCopySwapShapeFacts(ctx context.Context, db rowQuerier, schema, table string) (copySwapShapeFacts, error) {
@@ -410,33 +397,54 @@ func gatherCopySwapShapeFacts(ctx context.Context, db rowQuerier, schema, table 
 		       c.relhassubclass,
 		       (SELECT pg_catalog.count(*) FROM pg_catalog.pg_inherits i WHERE i.inhrelid OPERATOR(pg_catalog.=) c.oid),
 		       c.relreplident::pg_catalog.text,
+		       COALESCE((SELECT ic.relname::pg_catalog.text FROM pg_catalog.pg_index ix JOIN pg_catalog.pg_class ic ON ic.oid OPERATOR(pg_catalog.=) ix.indexrelid
+		                 WHERE ix.indrelid OPERATOR(pg_catalog.=) c.oid AND ix.indisreplident), ''),
 		       COALESCE((SELECT pg_catalog.cardinality(k.conkey) FROM pg_catalog.pg_constraint k WHERE k.conrelid OPERATOR(pg_catalog.=) c.oid AND k.contype OPERATOR(pg_catalog.=) 'p'), 0),
 		       COALESCE((SELECT a.attname::pg_catalog.text FROM pg_catalog.pg_constraint k JOIN pg_catalog.pg_attribute a ON a.attrelid OPERATOR(pg_catalog.=) c.oid AND a.attnum OPERATOR(pg_catalog.=) k.conkey[1]
 		                 WHERE k.conrelid OPERATOR(pg_catalog.=) c.oid AND k.contype OPERATOR(pg_catalog.=) 'p' AND pg_catalog.cardinality(k.conkey) OPERATOR(pg_catalog.=) 1), ''),
 		       COALESCE((SELECT pg_catalog.format_type(a.atttypid, a.atttypmod) FROM pg_catalog.pg_constraint k JOIN pg_catalog.pg_attribute a ON a.attrelid OPERATOR(pg_catalog.=) c.oid AND a.attnum OPERATOR(pg_catalog.=) k.conkey[1]
 		                 WHERE k.conrelid OPERATOR(pg_catalog.=) c.oid AND k.contype OPERATOR(pg_catalog.=) 'p' AND pg_catalog.cardinality(k.conkey) OPERATOR(pg_catalog.=) 1), ''),
 		       COALESCE((SELECT k.condeferrable FROM pg_catalog.pg_constraint k WHERE k.conrelid OPERATOR(pg_catalog.=) c.oid AND k.contype OPERATOR(pg_catalog.=) 'p'), false),
-		       (SELECT pg_catalog.count(*) FROM pg_catalog.pg_constraint k WHERE k.conrelid OPERATOR(pg_catalog.=) c.oid AND k.contype OPERATOR(pg_catalog.=) 'f'),
-		       (SELECT pg_catalog.count(*) FROM pg_catalog.pg_constraint k WHERE k.confrelid OPERATOR(pg_catalog.=) c.oid AND k.contype OPERATOR(pg_catalog.=) 'f'),
-		       (SELECT pg_catalog.count(*) FROM pg_catalog.pg_trigger t
+		       (SELECT COALESCE(pg_catalog.array_agg(fk.description ORDER BY fk.description), '{}')
+		          FROM (SELECT pg_catalog.concat(k.conname, ' to ', rn.nspname, '.', r.relname) AS description
+		                  FROM pg_catalog.pg_constraint k
+		                  JOIN pg_catalog.pg_class r ON r.oid OPERATOR(pg_catalog.=) k.confrelid
+		                  JOIN pg_catalog.pg_namespace rn ON rn.oid OPERATOR(pg_catalog.=) r.relnamespace
+		                 WHERE k.conrelid OPERATOR(pg_catalog.=) c.oid AND k.contype OPERATOR(pg_catalog.=) 'f') fk),
+		       (SELECT COALESCE(pg_catalog.array_agg(fk.description ORDER BY fk.description), '{}')
+		          FROM (SELECT pg_catalog.concat(k.conname, ' on ', rn.nspname, '.', r.relname) AS description
+		                  FROM pg_catalog.pg_constraint k
+		                  JOIN pg_catalog.pg_class r ON r.oid OPERATOR(pg_catalog.=) k.conrelid
+		                  JOIN pg_catalog.pg_namespace rn ON rn.oid OPERATOR(pg_catalog.=) r.relnamespace
+		                 WHERE k.confrelid OPERATOR(pg_catalog.=) c.oid AND k.contype OPERATOR(pg_catalog.=) 'f'
+		                   AND k.conrelid OPERATOR(pg_catalog.<>) c.oid) fk),
+		       (SELECT COALESCE(pg_catalog.array_agg(t.tgname::pg_catalog.text ORDER BY t.tgname), '{}')
+		          FROM pg_catalog.pg_trigger t
 		         WHERE t.tgrelid OPERATOR(pg_catalog.=) c.oid
 		           AND NOT t.tgisinternal
 		           AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_proc p
 		                             JOIN pg_catalog.pg_namespace pn ON pn.oid OPERATOR(pg_catalog.=) p.pronamespace
 		                            WHERE p.oid OPERATOR(pg_catalog.=) t.tgfoid AND pn.nspname OPERATOR(pg_catalog.=) $3)),
-		       (SELECT pg_catalog.count(*) FROM pg_catalog.pg_rewrite r WHERE r.ev_class OPERATOR(pg_catalog.=) c.oid),
-		       (SELECT pg_catalog.count(DISTINCT v.oid)
-		          FROM pg_catalog.pg_depend d
-		          JOIN pg_catalog.pg_rewrite r ON r.oid OPERATOR(pg_catalog.=) d.objid
-		          JOIN pg_catalog.pg_class v ON v.oid OPERATOR(pg_catalog.=) r.ev_class
-		         WHERE d.classid OPERATOR(pg_catalog.=) 'pg_catalog.pg_rewrite'::pg_catalog.regclass
-		           AND d.refclassid OPERATOR(pg_catalog.=) 'pg_catalog.pg_class'::pg_catalog.regclass
-		           AND d.refobjid OPERATOR(pg_catalog.=) c.oid
-		           AND v.oid OPERATOR(pg_catalog.<>) c.oid
-		           AND (v.relkind OPERATOR(pg_catalog.=) 'v' OR v.relkind OPERATOR(pg_catalog.=) 'm')),
+		       (SELECT COALESCE(pg_catalog.array_agg(r.rulename::pg_catalog.text ORDER BY r.rulename), '{}')
+		          FROM pg_catalog.pg_rewrite r WHERE r.ev_class OPERATOR(pg_catalog.=) c.oid),
+		       (SELECT COALESCE(pg_catalog.array_agg(dv.description ORDER BY dv.description), '{}')
+		          FROM (SELECT DISTINCT pg_catalog.concat(CASE WHEN v.relkind OPERATOR(pg_catalog.=) 'm' THEN 'materialized view ' ELSE 'view ' END,
+		                                                  vn.nspname, '.', v.relname) AS description
+		                  FROM pg_catalog.pg_depend d
+		                  JOIN pg_catalog.pg_rewrite r ON r.oid OPERATOR(pg_catalog.=) d.objid
+		                  JOIN pg_catalog.pg_class v ON v.oid OPERATOR(pg_catalog.=) r.ev_class
+		                  JOIN pg_catalog.pg_namespace vn ON vn.oid OPERATOR(pg_catalog.=) v.relnamespace
+		                 WHERE d.classid OPERATOR(pg_catalog.=) 'pg_catalog.pg_rewrite'::pg_catalog.regclass
+		                   AND d.refclassid OPERATOR(pg_catalog.=) 'pg_catalog.pg_class'::pg_catalog.regclass
+		                   AND d.refobjid OPERATOR(pg_catalog.=) c.oid
+		                   AND v.oid OPERATOR(pg_catalog.<>) c.oid
+		                   AND (v.relkind OPERATOR(pg_catalog.=) 'v' OR v.relkind OPERATOR(pg_catalog.=) 'm')) dv),
 		       c.relnamespace,
 		       pg_catalog.current_setting('server_version_num')::int,
-		       (SELECT pg_catalog.count(*) FROM pg_catalog.pg_subscription_rel sr WHERE sr.srrelid OPERATOR(pg_catalog.=) c.oid),
+		       (SELECT COALESCE(pg_catalog.array_agg(s.subname::pg_catalog.text ORDER BY s.subname), '{}')
+		          FROM pg_catalog.pg_subscription_rel sr
+		          JOIN pg_catalog.pg_subscription s ON s.oid OPERATOR(pg_catalog.=) sr.srsubid
+		         WHERE sr.srrelid OPERATOR(pg_catalog.=) c.oid),
 		       (SELECT COALESCE(pg_catalog.array_agg(dep.description ORDER BY dep.description), '{}')
 		          FROM (SELECT DISTINCT pg_catalog.pg_describe_object(d.classid, d.objid, d.objsubid) AS description
 		                  FROM pg_catalog.pg_depend d
@@ -446,7 +454,25 @@ func gatherCopySwapShapeFacts(ctx context.Context, db rowQuerier, schema, table 
 		                   AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_depend own
 		                                    WHERE own.classid OPERATOR(pg_catalog.=) d.classid AND own.objid OPERATOR(pg_catalog.=) d.objid
 		                                      AND own.refclassid OPERATOR(pg_catalog.=) 'pg_catalog.pg_class'::pg_catalog.regclass AND own.refobjid OPERATOR(pg_catalog.=) c.oid
-		                                      AND (own.deptype OPERATOR(pg_catalog.=) 'a' OR own.deptype OPERATOR(pg_catalog.=) 'i'))) dep)
+		                                      AND (own.deptype OPERATOR(pg_catalog.=) 'a' OR own.deptype OPERATOR(pg_catalog.=) 'i'))
+		                   AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_constraint fk
+		                                    WHERE d.classid OPERATOR(pg_catalog.=) 'pg_catalog.pg_constraint'::pg_catalog.regclass
+		                                      AND d.refclassid OPERATOR(pg_catalog.=) 'pg_catalog.pg_class'::pg_catalog.regclass
+		                                      AND fk.oid OPERATOR(pg_catalog.=) d.objid
+		                                      AND fk.contype OPERATOR(pg_catalog.=) 'f'
+		                                      AND fk.confrelid OPERATOR(pg_catalog.=) c.oid)
+		                   AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_inherits ih
+		                                    WHERE d.classid OPERATOR(pg_catalog.=) 'pg_catalog.pg_class'::pg_catalog.regclass
+		                                      AND d.refclassid OPERATOR(pg_catalog.=) 'pg_catalog.pg_class'::pg_catalog.regclass
+		                                      AND ih.inhrelid OPERATOR(pg_catalog.=) d.objid
+		                                      AND ih.inhparent OPERATOR(pg_catalog.=) c.oid)
+		                   AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_rewrite vr
+		                                     JOIN pg_catalog.pg_class v ON v.oid OPERATOR(pg_catalog.=) vr.ev_class
+		                                    WHERE d.classid OPERATOR(pg_catalog.=) 'pg_catalog.pg_rewrite'::pg_catalog.regclass
+		                                      AND d.refclassid OPERATOR(pg_catalog.=) 'pg_catalog.pg_class'::pg_catalog.regclass
+		                                      AND vr.oid OPERATOR(pg_catalog.=) d.objid
+		                                      AND v.oid OPERATOR(pg_catalog.<>) c.oid
+		                                      AND (v.relkind OPERATOR(pg_catalog.=) 'v' OR v.relkind OPERATOR(pg_catalog.=) 'm'))) dep)
 		FROM pg_catalog.pg_class c
 		JOIN pg_catalog.pg_namespace n ON n.oid OPERATOR(pg_catalog.=) c.relnamespace
 		WHERE c.oid OPERATOR(pg_catalog.=) pg_catalog.to_regclass(
@@ -456,7 +482,7 @@ func gatherCopySwapShapeFacts(ctx context.Context, db rowQuerier, schema, table 
 	var namespaceOID uint32
 	var version int
 	err := db.QueryRow(ctx, q, schema, table, EngineSchema).Scan(
-		&f.database, &f.schema, &f.oid, &f.relkind, &f.relpersistence, &f.forceRLS, &f.isPartition, &f.hasSubclass, &f.inheritsParents, &f.replicaIdentity,
+		&f.database, &f.schema, &f.oid, &f.relkind, &f.relpersistence, &f.forceRLS, &f.isPartition, &f.hasSubclass, &f.inheritsParents, &f.replicaIdentity, &f.replicaIdentityIndex,
 		&f.pkColumns, &f.pkColumn, &f.pkType, &f.pkDeferrable, &f.foreignKeysOut, &f.foreignKeysIn, &f.triggers, &f.rules, &f.dependentViews,
 		&namespaceOID, &version, &f.subscriptions, &f.dependents)
 	if errors.Is(err, pgx.ErrNoRows) {

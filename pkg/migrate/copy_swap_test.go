@@ -16,6 +16,7 @@ import (
 	"github.com/block/pg-sprite/pkg/checkpoint"
 	"github.com/block/pg-sprite/pkg/checksum"
 	"github.com/block/pg-sprite/pkg/copier"
+	"github.com/block/pg-sprite/pkg/dbconn"
 	"github.com/block/pg-sprite/pkg/decode"
 	"github.com/block/pg-sprite/pkg/executor"
 	"github.com/block/pg-sprite/pkg/preflight"
@@ -80,6 +81,49 @@ func TestCopySwapPreflightVerdict(t *testing.T) {
 		assert.Equal(t, verdict.Cause(preflight.CopySwapCauseUnlogged), v.Cause)
 		assert.Equal(t, "billing.orders", v.Table)
 		assert.Contains(t, v.Detail, "UNLOGGED")
+	})
+
+	t.Run("a refused shape lists every cause under its own class", func(t *testing.T) {
+		// The verdict's cause and class stay the first cause's; the list
+		// carries each cause's own class, so an environmental cause behind
+		// a capability boundary is not hidden.
+		shapeErr := &preflight.UnsupportedCopySwapShapeError{
+			Cause:  preflight.CopySwapCauseForceRLS,
+			Detail: "the table has FORCE ROW LEVEL SECURITY",
+			Causes: []preflight.CopySwapShapeCause{
+				{Cause: preflight.CopySwapCauseForceRLS, Detail: "the table has FORCE ROW LEVEL SECURITY", NextStep: "make this change another way"},
+				{Cause: preflight.CopySwapCauseReplicaIdentity, Detail: "replica identity is NOTHING", NextStep: "set REPLICA IDENTITY DEFAULT"},
+			},
+		}
+		v, err := copySwapPreflightVerdict(st, shapeErr)
+		require.NoError(t, err)
+		assert.Equal(t, verdict.ClassCapabilityBoundary, v.Class)
+		assert.Equal(t, verdict.Cause(preflight.CopySwapCauseForceRLS), v.Cause)
+		assert.Equal(t, []verdict.RefusalCause{
+			{Cause: verdict.Cause(preflight.CopySwapCauseForceRLS), Class: verdict.ClassCapabilityBoundary,
+				Detail: "the table has FORCE ROW LEVEL SECURITY", NextStep: "make this change another way"},
+			{Cause: verdict.Cause(preflight.CopySwapCauseReplicaIdentity), Class: verdict.ClassEnvironmental,
+				Detail: "replica identity is NOTHING", NextStep: "set REPLICA IDENTITY DEFAULT"},
+		}, v.Causes)
+	})
+
+	t.Run("a shape cause outside the closed set fails closed", func(t *testing.T) {
+		shapeErr := &preflight.UnsupportedCopySwapShapeError{
+			Cause:  preflight.CopySwapCauseUnlogged,
+			Detail: "the table is UNLOGGED",
+			Causes: []preflight.CopySwapShapeCause{
+				{Cause: preflight.CopySwapCauseUnlogged},
+				{Cause: "not-a-cause"},
+			},
+		}
+		_, err := copySwapPreflightVerdict(st, shapeErr)
+		require.ErrorIs(t, err, executor.ErrInvariantViolation)
+	})
+
+	t.Run("a refused environment lists no shape causes", func(t *testing.T) {
+		v, err := copySwapPreflightVerdict(st, &preflight.CopySwapEnvironmentError{Cause: preflight.CopySwapCauseDiskHeadroom})
+		require.NoError(t, err)
+		assert.Empty(t, v.Causes)
 	})
 
 	t.Run("a keyless table carries the guidance to add an integer key", func(t *testing.T) {
@@ -258,6 +302,48 @@ func TestCopySwapRunVerdict(t *testing.T) {
 		assert.NotContains(t, v.Detail, "resumes from the row")
 	})
 
+	// The Runner returns the lock's refusal as it stands: the session runs
+	// as a role without pg_read_all_stats, so the run took no lock and
+	// started nothing, whichever hold a live or a quiesced run would have
+	// taken. The code is the one a partitioned build's unconfirmable lock
+	// carries, since the remedy is the same, and the detail claims no
+	// checkpoint row, slot, or resume.
+	for _, run := range []struct {
+		name string
+		hold sourceHold
+	}{
+		{name: "a live run", hold: holdSlot},
+		{name: "a blocked-writes run", hold: holdNone},
+	} {
+		t.Run(run.name+" whose lock session cannot read its own start is coded table-lock-unconfirmed", func(t *testing.T) {
+			runErr := fmt.Errorf("read the table lock session for billing.orders: %w", dbconn.ErrSessionStartHidden)
+			v, err := copySwapRunVerdict(st, run.hold, runErr)
+			assert.ErrorIs(t, err, dbconn.ErrSessionStartHidden)
+			assert.Equal(t, verdict.OutcomeFailed, v.Outcome)
+			assert.Equal(t, string(executor.CodeTableLockUnconfirmed), v.Code)
+			assert.Equal(t, verdict.CauseNone, v.Cause)
+			assert.False(t, v.WritesBlocked)
+			assert.False(t, v.Abandoned)
+			assert.Contains(t, v.Detail, "table lock was never taken")
+			assert.NotContains(t, v.Detail, "replication slot")
+			assert.NotContains(t, v.Detail, "resumes from the row")
+			assert.NotContains(t, v.Detail, "starts from the beginning")
+		})
+	}
+
+	// The same error from the swap's own backend read comes after the
+	// copy, inside a cutover that rolled back, so the row and the slot the
+	// run made remain and the detail says the rerun resumes from the row.
+	t.Run("a swap backend that cannot read its own start keeps the resume remedy", func(t *testing.T) {
+		runErr := fmt.Errorf("cutover: %w: %w", schemachange.ErrCutoverRolledBack, dbconn.ErrSessionStartHidden)
+		v, err := copySwapRunVerdict(st, holdSlot, runErr)
+		assert.ErrorIs(t, err, dbconn.ErrSessionStartHidden)
+		assert.Equal(t, string(executor.CodeTableLockUnconfirmed), v.Code)
+		assert.Contains(t, v.Detail, "replication slot stays")
+		assert.Contains(t, v.Detail, "resumes from the row")
+		assert.NotContains(t, v.Detail, "table lock was never taken")
+	})
+
 	// A slot that retained more WAL than the ceiling with no transaction
 	// holding it back stops a resume under the same ceiling again, so the
 	// remedy names the setting to raise on both front doors. A stream that
@@ -271,6 +357,8 @@ func TestCopySwapRunVerdict(t *testing.T) {
 		v, err := copySwapRunVerdict(st, holdSlot, fmt.Errorf("catch up: %w", lag))
 		assert.ErrorIs(t, err, decode.ErrSlotLagCeiling)
 		assert.Equal(t, verdict.OutcomeFailed, v.Outcome)
+		assert.Equal(t, string(executor.CodeSlotLagExceeded), v.Code)
+		assert.Equal(t, verdict.CauseSlotLagWALRetained, v.Cause)
 		assert.Contains(t, v.Detail, "resumes from the row")
 		assert.Contains(t, v.Detail, "above the WAL the slot retained (--slot-lag-ceiling SIZE)")
 	})
@@ -282,6 +370,8 @@ func TestCopySwapRunVerdict(t *testing.T) {
 			Retained: 4 << 30, Unconfirmed: 1 << 20, Ceiling: 1 << 30}
 		v, err := copySwapRunVerdict(st, holdSlot, fmt.Errorf("catch up: %w", lag))
 		assert.ErrorIs(t, err, decode.ErrSlotLagCeiling)
+		assert.Equal(t, string(executor.CodeSlotLagExceeded), v.Code)
+		assert.Equal(t, verdict.CauseSlotLagWALRetainedHardLimit, v.Cause)
 		assert.Contains(t, v.Detail, "resumes from the row")
 		assert.Contains(t, v.Detail, "above the WAL the slot retained (--slot-lag-ceiling SIZE)")
 	})
@@ -291,6 +381,12 @@ func TestCopySwapRunVerdict(t *testing.T) {
 			Retained: 2 << 30, Unconfirmed: 2 << 30, Ceiling: 1 << 30}
 		v, err := copySwapRunVerdict(st, holdSlot, fmt.Errorf("catch up: %w", lag))
 		assert.ErrorIs(t, err, decode.ErrSlotLagCeiling)
+		assert.Equal(t, string(executor.CodeSlotLagExceeded), v.Code)
+		assert.Equal(t, verdict.CauseSlotLagStreamBehind, v.Cause)
+		js, err := v.JSON()
+		require.NoError(t, err)
+		assert.Contains(t, js, `"code": "slot-lag-exceeded"`)
+		assert.Contains(t, js, `"cause": "stream-behind"`)
 		assert.Contains(t, v.Detail, "resumes from the row")
 		assert.Contains(t, v.Detail, "raise the slot-lag ceiling (--slot-lag-ceiling SIZE) with margin above the slot's unconfirmed WAL as pg_replication_slots reads it then")
 		assert.Contains(t, v.Detail, "the resume counts that ceiling against --free-disk beside the shadow")
@@ -328,6 +424,47 @@ func TestCopySwapRunVerdict(t *testing.T) {
 	t.Run("a cancelled run is coded as cancelled by the caller", func(t *testing.T) {
 		v, _ := copySwapRunVerdict(st, holdSlot, fmt.Errorf("copy: %w", context.Canceled))
 		assert.Equal(t, string(executor.CodeCancelledByCaller), v.Code)
+	})
+
+	// The verdict's cause is the decode error's token, so the CLI's --json
+	// and a library caller reading the error's Cause route on one string.
+	t.Run("a slot lag verdict's cause is the error's own token", func(t *testing.T) {
+		for _, cause := range []decode.SlotLagCause{
+			decode.SlotLagStreamBehind, decode.SlotLagWALRetained, decode.SlotLagWALRetainedHardLimit,
+		} {
+			t.Run(string(cause), func(t *testing.T) {
+				lag := &decode.SlotLagExceededError{Slot: "pgsprite_x", Cause: cause,
+					Retained: 4 << 30, Unconfirmed: 2 << 30, Ceiling: 1 << 30}
+				v, _ := copySwapRunVerdict(st, holdSlot, fmt.Errorf("catch up: %w", lag))
+				assert.Equal(t, string(cause), string(v.Cause))
+			})
+		}
+	})
+
+	// The Runner joins a capture's stop with the fill's, and the catch-up
+	// carries a cycle's failure beside the caller's cancellation, so a slot
+	// lag stop can travel with an outcome that outranks it; the verdict
+	// then carries that outcome's code and no slot lag cause. A divergence
+	// needs a restart, not the resume a slot lag code invites.
+	t.Run("a cancellation, a breach, a data fault, or a divergence outranks a slot lag stop", func(t *testing.T) {
+		lag := &decode.SlotLagExceededError{Slot: "pgsprite_x", Cause: decode.SlotLagStreamBehind,
+			Retained: 2 << 30, Unconfirmed: 2 << 30, Ceiling: 1 << 30}
+		for _, tc := range []struct {
+			name string
+			with error
+			want executor.Code
+		}{
+			{"cancellation", fmt.Errorf("catch up: %w", context.Canceled), executor.CodeCancelledByCaller},
+			{"breach", fmt.Errorf("gate: %w", schemachange.ErrInvariantViolation), executor.CodeInvariantViolation},
+			{"data fault", fmt.Errorf("copy chunk: %w", &pgconn.PgError{Code: "22001"}), executor.CodeDataFault},
+			{"divergence", &checksum.DivergenceError{Report: checksum.Report{Chunks: 3, Mismatches: []checksum.Mismatch{{}}}}, executor.CodeExecutionFailed},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				v, _ := copySwapRunVerdict(st, holdSlot, errors.Join(lag, tc.with))
+				assert.Equal(t, string(tc.want), v.Code)
+				assert.Equal(t, verdict.CauseNone, v.Cause)
+			})
+		}
 	})
 
 	t.Run("a breach of the shadow's invariants is coded as an invariant violation", func(t *testing.T) {

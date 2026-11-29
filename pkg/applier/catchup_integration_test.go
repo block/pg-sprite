@@ -62,7 +62,22 @@ func newCatchupFixture(t *testing.T, rows int) catchupFixture {
 func newCatchupFixtureWithSettings(t *testing.T, rows int, settings ...string) catchupFixture {
 	t.Helper()
 	serverURL := testutil.StartPostgresWithSettings(t, append([]string{"wal_level=logical", walSenderTimeout}, settings...)...)
-	cfg := dbconn.Config{URL: testutil.NewDatabase(t, serverURL), MaxConns: 16}
+	return newCatchupFixtureOn(t, rows, testutil.NewDatabase(t, serverURL))
+}
+
+// newCatchupFixtureWithEncoding is the fixture on a database created with
+// the given server encoding.
+func newCatchupFixtureWithEncoding(t *testing.T, rows int, encoding string) catchupFixture {
+	t.Helper()
+	serverURL := testutil.StartPostgresWithSettings(t, "wal_level=logical", walSenderTimeout)
+	return newCatchupFixtureOn(t, rows, testutil.NewDatabaseWithEncoding(t, serverURL, encoding))
+}
+
+// newCatchupFixtureOn seeds the fixture's workload table in the database at
+// dbURL and mints its copy-and-swap proof.
+func newCatchupFixtureOn(t *testing.T, rows int, dbURL string) catchupFixture {
+	t.Helper()
+	cfg := dbconn.Config{URL: dbURL, MaxConns: 16}
 	pool, err := dbconn.NewPool(t.Context(), cfg)
 	require.NoError(t, err)
 	t.Cleanup(pool.Close)

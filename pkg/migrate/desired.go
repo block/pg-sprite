@@ -125,8 +125,9 @@ type DesiredResult struct {
 	// Cause narrows the refusal reason to its typed discriminator, the
 	// same token the statement verdict would carry: the copy-and-swap
 	// gate or preflight cause of a whole-plan refusal at admission, the
-	// changed-foreign-key or undeclarable-foreign-key cause of a
-	// declarative-foreign-key refusal at admission, or the cause of the
+	// changed-foreign-key, column-first-foreign-key, or
+	// undeclarable-foreign-key cause of a declarative-foreign-key refusal at
+	// admission, or the cause of the
 	// statement verdict that stopped execution. Empty when
 	// the reason has none or Outcome is not refused.
 	Cause verdict.Cause `json:"cause,omitempty"`
@@ -206,10 +207,13 @@ func (r DesiredResult) refused(ref verdict.Refusal, detail string) DesiredResult
 // Options.Connection is unset or reaches another database than the pool. A
 // plan whose partitioned key build the live catalog already refuses, for a
 // partition key column the key leaves out or a sub-partitioned partition, is
-// refused before anything runs ([AdmitPlanPartitionedKeys]). An empty plan
-// is executed with nothing to run, unless the table has a copy-and-swap run
-// stopped short of done: its shape may match only because that run swapped
-// it in, so it is refused with cause
+// refused before anything runs ([AdmitPlanPartitionedKeys]), and a plan whose
+// partitioned foreign key build would refuse the referenced table or the
+// partition tree is refused or stopped whole by the build's own catalog
+// checks ([AdmitPlanPartitionedForeignKeys]). An empty plan is executed with
+// nothing to run, unless the table has a copy-and-swap run stopped short of
+// done: its shape may match only because that run swapped it in, so it is
+// refused with cause
 // copy-and-swap-run-stopped and the stopped statement is finished through
 // [Run]. Execution-time semantics are committed-prefix: once statements start
 // running, an executed statement stays committed even when a later one
@@ -367,6 +371,13 @@ func runDesired(ctx context.Context, pool *pgxpool.Pool, req DesiredRequest, opt
 		return stopped, nil
 	}
 	stopped, admitted, err = AdmitPlanPartitionedKeys(ctx, pool, report)
+	if err != nil {
+		return stopped, err
+	}
+	if !admitted {
+		return stopped, nil
+	}
+	stopped, admitted, err = AdmitPlanPartitionedForeignKeys(ctx, pool, report)
 	if err != nil {
 		return stopped, err
 	}
@@ -807,10 +818,27 @@ func CheckPlanPin(expected string, report plan.Report) (DesiredResult, bool) {
 	if expected == "" || len(report.Statements) == 0 || expected == report.Fingerprint {
 		return DesiredResult{}, true
 	}
+	if pinsRefusedPreview(expected, report) {
+		return DesiredResult{Plan: report}.refused(pinnedRefusedPreviewRefusal(), fmt.Sprintf(
+			"the pinned fingerprint %s identifies a dry run's refused preview of this plan, which no run executes; "+
+				"pin the plan's own fingerprint, %s",
+			expected, report.Fingerprint)), false
+	}
 	return DesiredResult{Plan: report}.refused(fingerprintMismatchRefusal(), fmt.Sprintf(
 		"the plan derived at execution time (fingerprint %s) is not the pinned plan (fingerprint %s); "+
 			"the live table or the desired schema changed since the plan was reviewed — re-review the new plan",
 		report.Fingerprint, expected)), false
+}
+
+// pinsRefusedPreview reports whether expected is the fingerprint a
+// desired-state dry run gives its refused preview of report. That preview
+// withdraws a plan holding a destructive statement, so its fingerprint
+// identifies a plan no run executes, and a pin of it means the operator
+// copied the wrong value rather than that the table or the file changed.
+func pinsRefusedPreview(expected string, report plan.Report) bool {
+	preview := report
+	plan.RefuseDestructive(&preview)
+	return preview.PinnableFingerprint != "" && expected == preview.Fingerprint
 }
 
 // destructiveAcknowledged reports whether the request names the plan's table
@@ -938,13 +966,17 @@ func statementRefusal(i int, ps plan.Statement) (verdict.Refusal, string) {
 func foreignKeyDropRefusalDetail(cause verdict.Cause) string {
 	switch cause {
 	case verdict.CauseChangedForeignKey:
-		return "drops a foreign key the file changes under the same name where the new key cannot be added in the same statement, " +
+		return "drops a foreign key the file changes under the same name on a partitioned table, where the new key cannot be added in the same statement, " +
 			"which would leave writes checked against no key until the new one is added — declare the changed key under a new name"
+	case verdict.CauseColumnFirstForeignKey:
+		return "drops a foreign key ahead of the key the plan adds or validates, because the plan also changes a column and runs its drops first, " +
+			"which would leave writes checked against no key until the new one is added — apply the column change on its own first, then the foreign key change"
 	case verdict.CauseUndeclarableForeignKey:
 		return "drops a foreign key a desired file cannot declare, one into another schema or one onto its own table through a standalone unique index — " +
 			"to remove it, run the statement through the imperative front door (migrate --alter)"
 	default:
-		return "drops a foreign key: either the file changes it under the same name where the new key cannot be added in the same statement, so declare the changed key under a new name, " +
+		return "drops a foreign key: either the file changes it under the same name on a partitioned table, so declare the changed key under a new name, " +
+			"or the plan also changes a column and runs its drops first, so apply the column change on its own first, " +
 			"or a desired file cannot declare it, so remove it through the imperative front door (migrate --alter)"
 	}
 }

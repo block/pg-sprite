@@ -2,6 +2,7 @@ package dbconn_test
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
@@ -31,6 +32,107 @@ func TestPoolCarriesItsSessionTimeouts(t *testing.T) {
 
 	assert.Equal(t, "1500ms", sessionSetting(t, pool, "lock_timeout"))
 	assert.Equal(t, "7s", sessionSetting(t, pool, "statement_timeout"))
+}
+
+// A database's own settings for how values print and read back stay out of
+// pg-sprite's sessions: the pool pins them on every connection, so the text
+// it reads from the catalog is the same on every database, and the
+// replication session pins the same ones, so the pool reads the stream's
+// values the way the stream printed them.
+func TestPoolPinsTheOutputFormatOverTheDatabaseSettings(t *testing.T) {
+	dbURL := testutil.NewDatabase(t, testutil.StartPostgres(t))
+	setup, err := pgxpool.New(t.Context(), dbURL)
+	require.NoError(t, err)
+	defer setup.Close()
+	var database string
+	require.NoError(t, setup.QueryRow(t.Context(), "SELECT current_database()").Scan(&database))
+	for _, setting := range []string{"datestyle = 'SQL, DMY'", "intervalstyle = 'sql_standard'", "extra_float_digits = 0", "standard_conforming_strings = off", "client_encoding = 'LATIN1'", "timezone = 'Asia/Tokyo'"} {
+		_, err = setup.Exec(t.Context(), fmt.Sprintf("ALTER DATABASE %s SET %s", pgx.Identifier{database}.Sanitize(), setting))
+		require.NoError(t, err)
+	}
+
+	pool, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: dbURL})
+	require.NoError(t, err)
+	t.Cleanup(pool.Close)
+
+	assert.Equal(t, "ISO, MDY", sessionSetting(t, pool, "DateStyle"))
+	assert.Equal(t, "postgres", sessionSetting(t, pool, "IntervalStyle"))
+	assert.Equal(t, "3", sessionSetting(t, pool, "extra_float_digits"))
+	assert.Equal(t, "on", sessionSetting(t, pool, "standard_conforming_strings"))
+	assert.Equal(t, "UTF8", sessionSetting(t, pool, "client_encoding"))
+	assert.Equal(t, "Asia/Tokyo", sessionSetting(t, pool, "TimeZone"), "the zone stays the database's own")
+
+	replication, err := dbconn.ConnectReplication(t.Context(), dbconn.Config{URL: dbURL})
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, replication.Close(context.WithoutCancel(t.Context()))) })
+	show := func(name string) string {
+		results, err := replication.Exec(t.Context(), "SHOW "+name).ReadAll()
+		require.NoError(t, err)
+		require.Len(t, results, 1)
+		require.Len(t, results[0].Rows, 1)
+		return string(results[0].Rows[0][0])
+	}
+	assert.Equal(t, "ISO, MDY", show("DateStyle"), "the stream prints values the way the pool reads them")
+	assert.Equal(t, "postgres", show("IntervalStyle"))
+	assert.Equal(t, "3", show("extra_float_digits"))
+	assert.Equal(t, "on", show("standard_conforming_strings"))
+	assert.Equal(t, "UTF8", show("client_encoding"))
+	assert.Equal(t, "Asia/Tokyo", show("TimeZone"))
+
+	session, err := dbconn.ConnectSession(t.Context(), dbconn.Config{URL: dbURL})
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, session.Close(context.WithoutCancel(t.Context()))) })
+	var dateStyle, encoding string
+	require.NoError(t, session.QueryRow(t.Context(), "SELECT pg_catalog.current_setting('DateStyle'), pg_catalog.current_setting('client_encoding')").Scan(&dateStyle, &encoding))
+	assert.Equal(t, "ISO, MDY", dateStyle, "a dedicated session prints values the way the pool does")
+	assert.Equal(t, "UTF8", encoding)
+}
+
+// A SQL_ASCII database stores bytes without declaring their encoding, and
+// its server converts nothing, so a UTF-8 session would only refuse the
+// rows whose bytes are not valid UTF-8. The pool and the replication session
+// pin SQL_ASCII there instead, and carry such a row's bytes as stored, the
+// way the stream must print it and the catch-up must write it back.
+func TestSessionsOnASQLASCIIDatabaseTakeItsBytesAsStored(t *testing.T) {
+	dbURL := testutil.NewDatabaseWithEncoding(t, testutil.StartPostgres(t), "SQL_ASCII")
+	pool, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: dbURL})
+	require.NoError(t, err)
+	t.Cleanup(pool.Close)
+
+	assert.Equal(t, "SQL_ASCII", sessionSetting(t, pool, "client_encoding"))
+	assert.Equal(t, "ISO, MDY", sessionSetting(t, pool, "DateStyle"), "the rest of the output format is pinned as on any database")
+	var stored string
+	require.NoError(t, pool.QueryRow(t.Context(), `SELECT pg_catalog.convert_from('\x636166e9'::bytea, 'SQL_ASCII')`).Scan(&stored))
+	assert.Equal(t, "caf\xe9", stored, "a byte that is not valid UTF-8 arrives as stored")
+
+	replication, err := dbconn.ConnectReplication(t.Context(), dbconn.Config{URL: dbURL})
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, replication.Close(context.WithoutCancel(t.Context()))) })
+	results, err := replication.Exec(t.Context(), "SHOW client_encoding").ReadAll()
+	require.NoError(t, err)
+	require.Len(t, results, 1)
+	require.Len(t, results[0].Rows, 1)
+	assert.Equal(t, "SQL_ASCII", string(results[0].Rows[0][0]), "the stream prints such a row as stored")
+}
+
+// pgx runs a simple-protocol query that has arguments only with
+// client_encoding UTF8, and a session on a SQL_ASCII database pins
+// SQL_ASCII, so a pool asked for the simple protocol there is refused when
+// it opens, naming the mode to use instead, rather than failing every
+// parameterized statement later. The exec mode opens and runs one.
+func TestNewPoolRefusesTheSimpleProtocolOnASQLASCIIDatabase(t *testing.T) {
+	dbURL := testutil.NewDatabaseWithEncoding(t, testutil.StartPostgres(t), "SQL_ASCII")
+
+	_, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: dbURL, QueryExecMode: pgx.QueryExecModeSimpleProtocol})
+	require.ErrorIs(t, err, dbconn.ErrSimpleProtocolOnSQLASCII)
+	assert.Contains(t, err.Error(), "QueryExecModeExec", "the refusal names the mode to use")
+
+	pool, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: dbURL, QueryExecMode: pgx.QueryExecModeExec})
+	require.NoError(t, err)
+	t.Cleanup(pool.Close)
+	var echoed string
+	require.NoError(t, pool.QueryRow(t.Context(), "SELECT $1::text", "plain").Scan(&echoed))
+	assert.Equal(t, "plain", echoed)
 }
 
 // A transaction-mode pooler gives a client no stable server session, so a

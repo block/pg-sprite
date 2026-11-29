@@ -78,7 +78,7 @@ func Plan(ctx context.Context, pool *pgxpool.Pool, req Request) (plan.Report, er
 	tableExists := true
 	var changes []schemadiff.Change
 	var facts planner.Facts
-	var changedForeignKeys map[string]bool
+	var changedForeignKeys, columnFirstForeignKeys map[string]bool
 	live, err := schemadiff.Introspect(ctx, pool, req.Schema, ds.Table())
 	switch {
 	case errors.Is(err, schemadiff.ErrTableNotFound):
@@ -115,6 +115,7 @@ func Plan(ctx context.Context, pool *pgxpool.Pool, req Request) (plan.Report, er
 			return plan.Report{}, err
 		}
 		changedForeignKeys = schemadiff.ForeignKeysDroppedBeforeTheirReplacement(live, desired)
+		columnFirstForeignKeys = schemadiff.ForeignKeysDroppedForColumnChange(live, desired)
 		if changes, facts.NotNullHelpers, err = resumeNotNullHelpers(ctx, pool, ds.Table(), changes); err != nil {
 			return plan.Report{}, err
 		}
@@ -129,6 +130,9 @@ func Plan(ctx context.Context, pool *pgxpool.Pool, req Request) (plan.Report, er
 			return plan.Report{}, err
 		}
 		if facts.NullFilledColumns, err = nullFilledColumns(ctx, pool, req.Schema, ds.Table(), changes, facts.ColumnTypes); err != nil {
+			return plan.Report{}, err
+		}
+		if facts.ColumnLimitReached, facts.ColumnNumbers, err = columnLimitReached(ctx, pool, req.Schema, ds.Table(), changes, facts.ColumnTypes); err != nil {
 			return plan.Report{}, err
 		}
 		if retypesOrDropsColumn(changes) {
@@ -161,6 +165,7 @@ func Plan(ctx context.Context, pool *pgxpool.Pool, req Request) (plan.Report, er
 		return plan.Report{}, err
 	}
 	plan.RefuseUndeclarableForeignKeyDrops(&report, undeclarableForeignKeys(live))
+	plan.RefuseColumnFirstForeignKeyDrops(&report, columnFirstForeignKeys)
 	plan.RefuseChangedForeignKeyDrops(&report, changedForeignKeys)
 	if !tableExists {
 		// Shape refusals are stamped first so the disclosure below only
@@ -168,6 +173,9 @@ func Plan(ctx context.Context, pool *pgxpool.Pool, req Request) (plan.Report, er
 		refused, refusalErr := executor.CreateShapeRefusals(req.Schema, ds)
 		if refusalErr != nil {
 			return plan.Report{}, refusalErr
+		}
+		if err := refusePublishedWithoutKey(ctx, pool, req.Schema, ds, refused); err != nil {
+			return plan.Report{}, err
 		}
 		if err := plan.RefuseUnsupportedCreateShape(&report, refused); err != nil {
 			return plan.Report{}, err
@@ -190,6 +198,27 @@ func Plan(ctx context.Context, pool *pgxpool.Pool, req Request) (plan.Report, er
 	report.ExtensionSchemas = ds.ExtensionSchemas()
 	report.Fingerprint = report.ComputeFingerprint()
 	return report, nil
+}
+
+// refusePublishedWithoutKey refuses the CREATE TABLE of a new permanent
+// table that declares no primary key while a publication publishes the
+// updates or deletes of every new table in its schema. The table would be
+// published under the default replica identity with no key to decode an
+// UPDATE or DELETE by, so PostgreSQL would reject every one of them once it
+// exists. The CREATE TABLE is the plan's first statement; a shape refusal
+// already stamped on it stands.
+func refusePublishedWithoutKey(ctx context.Context, pool *pgxpool.Pool, schema string, ds statement.DesiredSchema, refused []error) error {
+	if !ds.PermanentWithoutPrimaryKey() || len(refused) == 0 || refused[0] != nil {
+		return nil
+	}
+	publications, err := preflight.PublicationsPublishingNewTableChanges(ctx, pool, schema)
+	if err != nil {
+		return fmt.Errorf("check whether a publication publishes new table %s.%s: %w", schema, ds.Table(), err)
+	}
+	if len(publications) > 0 {
+		refused[0] = &executor.CreateShapeError{Cause: executor.CreateShapePublishedWithoutKey, Publications: publications}
+	}
+	return nil
 }
 
 // undeclarableForeignKeys names the live table's foreign keys a desired file
@@ -369,6 +398,58 @@ func nullFilledColumns(ctx context.Context, pool *pgxpool.Pool, schema, table st
 	return fills, nil
 }
 
+// columnLimitReached reads the columns the changes add once the table, or a
+// table that inherits from it, has no column number left
+// (planner.ColumnsPastLimit over preflight.ReadColumnNumbers), and the read
+// itself, which names the tables at the limit. The desired
+// schema is built from scratch, where no dropped column holds a number, so
+// only the live table can be at the limit. columns are the table's live
+// columns; the catalog is read only when a change adds a column.
+func columnLimitReached(ctx context.Context, pool *pgxpool.Pool, schema, table string, changes []schemadiff.Change, columns map[string]string) (map[string]bool, preflight.ColumnNumbers, error) {
+	opsByChange := make([][]statement.Op, len(changes))
+	adds := false
+	for i, ch := range changes {
+		ops, err := statement.ParseOps(ch.SQL)
+		if err != nil {
+			return nil, preflight.ColumnNumbers{}, fmt.Errorf("read the operations of %q: %w", ch.SQL, err)
+		}
+		opsByChange[i] = ops
+		adds = adds || slices.ContainsFunc(ops, func(op statement.Op) bool { return op.Kind == statement.OpAddColumn })
+	}
+	if !adds {
+		return nil, preflight.ColumnNumbers{}, nil
+	}
+	numbers, err := preflight.ReadColumnNumbers(ctx, pool, schema, table)
+	if err != nil {
+		return nil, preflight.ColumnNumbers{}, err
+	}
+	left := numbers.Left
+	present := maps.Clone(columns)
+	var reached map[string]bool
+	for _, ops := range opsByChange {
+		var past map[string]bool
+		past, left = planner.ColumnsPastLimit(ops, present, left)
+		if len(past) > 0 {
+			if reached == nil {
+				reached = map[string]bool{}
+			}
+			maps.Copy(reached, past)
+		}
+		for _, op := range ops {
+			switch op.Kind {
+			case statement.OpDropColumn:
+				delete(present, op.Column)
+			case statement.OpAddColumn:
+				if present == nil {
+					present = map[string]string{}
+				}
+				present[op.Column] = ""
+			}
+		}
+	}
+	return reached, numbers, nil
+}
+
 // retypesOrDropsColumn reports whether any change retypes or drops a
 // column, the two changes a view or policy reading the column blocks.
 func retypesOrDropsColumn(changes []schemadiff.Change) bool {
@@ -432,6 +513,7 @@ func classifyChanges(changes []schemadiff.Change, facts planner.Facts) ([]plan.S
 		ps.Drops = ch.Drops
 		ps.ReplacedBy = ch.ReplacedBy
 		ps.Replacement = ch.Replacement
+		ps.UniquenessKeptBy = ch.UniquenessKeptBy
 		ps.Renames = ch.Renames
 		planned = append(planned, ps)
 	}

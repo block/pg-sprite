@@ -10,13 +10,17 @@ license you to do — and, just as importantly, what they do not.
 ## What an invalid index is
 
 A `CREATE INDEX CONCURRENTLY` build that fails after registering its catalog entry leaves
-the index in place, marked invalid. An invalid index is pure cost: **every write still
-maintains it, no query ever uses it**. It cannot heal on its own — it stays invalid until
-someone drops it or rebuilds it (`REINDEX INDEX CONCURRENTLY`). The same marking is also,
-transiently, the normal state of a **healthy build still in progress**: an in-flight
-`CREATE INDEX CONCURRENTLY` is invalid until it finishes. That ambiguity is the entire
-reason this page exists — "invalid" alone does not tell you whether the entry is abandoned
-debris or someone's build that is about to succeed.
+the index in place, marked invalid. No query ever uses it. Once the build has marked it
+ready (`pg_index.indisready`), **every write still maintains it**, and a unique one
+rejects writes that duplicate its key. A build that failed before that point leaves an
+entry no write touches. `InvalidIndexError.Ready` says which one you have, or
+`ReadinessUnknown` when the refusal came before any statement read the entry. It cannot
+heal on its own — it stays invalid until someone drops it or rebuilds it (`REINDEX INDEX
+CONCURRENTLY`). The same marking is also, transiently, the normal state of a **healthy
+build still in progress**: an in-flight `CREATE INDEX CONCURRENTLY` is invalid until it
+finishes. That ambiguity is the entire reason this page exists — "invalid" alone does not
+tell you whether the entry is abandoned debris or someone's build that is about to
+succeed.
 
 ## How the executor tells the states apart
 
@@ -75,6 +79,15 @@ same way, leaving a new invalid index behind. The `Cleanup` sentinel still says 
 build left, and the server error stays in the chain (`errors.As` to `*pgconn.PgError`;
 for `23505` its `Detail` names the duplicated key). See
 [a build that failed on its rows](#a-build-that-failed-on-its-rows-data-fault).
+
+A build that failed because the server ran out of a **resource** — a full disk (`53100`),
+out of memory (`53200`), or a configured limit such as `temp_file_limit` (`53400`) —
+outranks the table the same way: it reports `resource-exhausted`, and `Recoverable()` is
+false. A rebuild hits the same limit until an operator frees the resource or raises the
+limit. See [a build that ran out of a resource](#a-build-that-ran-out-of-a-resource-resource-exhausted).
+
+Every invalid-index error carries the build failure that left the entry, when there is
+one, in its message as well as in the chain, so the server's error reaches the log.
 
 ## The automatic recovery: `RebuildAbandonedIndex` and `DropAbandonedIndex`
 
@@ -168,7 +181,11 @@ on a row. The outcome code is `data-fault`, and `Recoverable()` is false: until 
 are corrected, `RebuildAbandonedIndex` — or a drop and a rerun — meets the same rows, fails
 the same way, and leaves a new invalid index behind. The error still reports what the
 failed build left; when that is its own leftover (`ErrBuildLeftInvalidIndex`), it occupies
-the name and a rerun is refused until it is gone:
+the name and a rerun is refused until it is gone. Rows already in the table fail the
+build's first scan, before the entry is ready, so that leftover rejects no writes (`Ready`
+is `ReadinessNotReady`). A duplicate written while the build ran is caught later, after
+the entry is ready, and then the leftover goes on rejecting writes that duplicate its key
+until it is dropped:
 
 1. Find and correct the rows. The verdict's `sqlstate` and `server_error` name the
    violation; a library caller's `*pgconn.PgError` also carries the server's `Detail`,
@@ -195,6 +212,33 @@ abandoned, drops it, builds it again, and resumes from the partitions already do
 Dropping it first with `DROP INDEX CONCURRENTLY` also works. Partitions are built one at a
 time and the build stops at the first fault, so a later partition whose rows also break the
 index stops the rerun the same way.
+
+### A build that ran out of a resource (`resource-exhausted`)
+
+The build's own failure was the server running out of a resource or hitting a configured
+limit (SQLSTATE class `53`): a full disk, no memory left, or a limit such as
+`temp_file_limit`, which a large index build's sort reaches when it spills to temporary
+files. The outcome code is `resource-exhausted`, and `Recoverable()` is false: until the
+resource is freed or the limit raised, `RebuildAbandonedIndex` meets the same limit and
+leaves a new invalid index behind. The error names the server's message, which says which
+resource ran out.
+
+A full disk (`53100`) or out of memory (`53200`) can come from other sessions' load, so it
+may clear without an operator, for example once space frees up. The executor stops rather
+than retry, since each retry can fill the disk again. Check the resource first: free disk
+space (`df`, or the platform's storage metric) and memory against what the build needs. If
+it has recovered, skip to step 2 and the build can succeed; if the build alone exhausts it,
+or the limit is a configured one such as `temp_file_limit`, it fails the same way until you
+act:
+
+1. Free the resource or raise the limit. For `temp_file_limit`, raise it for the role the
+   build runs as, or raise `maintenance_work_mem` so the sort spills less.
+2. Drop the leftover with the statement the error names, or let `RebuildAbandonedIndex`
+   drop it and build in one call.
+3. Run the change again.
+
+An entry the run could not prove its own is reported with the same code; follow its
+state's section below before removing anything.
 
 ### Another backend's build is in flight (`ErrInvalidIndexBuildInFlight`)
 
