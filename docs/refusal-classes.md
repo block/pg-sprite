@@ -385,6 +385,7 @@ cause added in a newer engine than the importer's pinned library.
 | `like` | Reading an existing source table is outside the absence proof | `capability-boundary` | As above. |
 | `of-type` | Binding to an existing composite type is outside the absence proof | `capability-boundary` | As above. |
 | `unsupported-kind` | The statement kind is outside the plain `CREATE TABLE` and `CREATE INDEX` shapes the create path runs | `capability-boundary` | A route that may be modeled later. |
+| `published-without-key` | A permanent table declares no primary key while a publication `FOR ALL TABLES`, or `FOR TABLES IN SCHEMA` its schema, publishes updates or deletes; under the default replica identity PostgreSQL rejects every `UPDATE` and `DELETE` on it once it exists | `by-design` | The statement has to change: the detail names the publications and the fix, a primary key in the `CREATE TABLE`. |
 | `if-not-exists` | A name-only no-op cannot prove the existing relation has the requested shape or is valid | `by-design` | A permanent decision with a deliberate path: declare the shape and let `diff` converge it. |
 | `duplicate-name` | A desired set claims the same relation name twice | `by-design` | A permanent decision about input coherence; the fix is in the desired set. |
 | `concurrently` | A table born this run has no traffic to protect, and a plain build cannot leave an invalid index behind a failure | `by-design` | A permanent, reasoned decision that names the better idiom: the plain build. |
