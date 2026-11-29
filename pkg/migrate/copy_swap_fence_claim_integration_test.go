@@ -115,6 +115,34 @@ func TestBlockWritesResumeRefusedOverARecreatedTableReportsNoFence(t *testing.T)
 	f.exec(t, `INSERT INTO {schema}.orders (qty, note, sku) VALUES (1, 'recreated', 'sku1')`)
 }
 
+// The stopped retype's row deleted by hand,
+//
+//	DELETE FROM pgsprite.pgsprite_checkpoint
+//	WHERE schema_name = '<schema>' AND table_name = 'orders'
+//
+// leaves its shadow and its fence with no row behind them. Running the
+// retype again is refused shadow-unrecorded before it fences anything, and
+// the fence it meets still refuses every application write, so the
+// verdict reports writes_blocked even though no row records the fence.
+func TestBlockWritesRefusalOverAnUnrecordedFenceReportsTheFence(t *testing.T) {
+	f := newCopySwapFixture(t)
+	f.createOrders(t)
+	retype := f.stopRetypeAtVerifying(t)
+	_, err := f.pool.Exec(t.Context(), `
+		DELETE FROM pgsprite.pgsprite_checkpoint
+		WHERE schema_name = $1
+		  AND table_name = 'orders'`, f.schema)
+	require.NoError(t, err)
+
+	v, err := Run(t.Context(), f.pool, retype, f.options())
+
+	require.NoError(t, err, "a refusal is a verdict, not an error")
+	assert.Equal(t, verdict.OutcomeRefused, v.Outcome, "%s: %s", v.Reason, v.Detail)
+	assert.Equal(t, verdict.Cause(schemachange.CauseShadowUnrecorded), v.Cause, v.Detail)
+	assert.True(t, v.WritesBlocked, "the fence the deleted row recorded still stands")
+	f.requireInsertRefusedByFence(t)
+}
+
 // runDropNoteOverStoppedRun runs
 //
 //	ALTER TABLE orders DROP COLUMN note

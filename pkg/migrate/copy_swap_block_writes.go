@@ -48,7 +48,9 @@ const (
 //     abandoned runs behind the fence; the abandon has taken it off again;
 //   - no checkpoint row means the run stopped before its fence went on: a
 //     fresh run fences the source before it writes the row and takes the
-//     fence back off when the row does not land;
+//     fence back off when the row does not land. That take-off can fail,
+//     and a row deleted by hand leaves its fence, so the catalog is read
+//     here too (unrecordedFenceHold);
 //   - a row means the run reached its fence, which stands when the catalog
 //     shows it on the table (stoppedFenceStands), and otherwise the row
 //     remains on a table that takes writes.
@@ -66,7 +68,7 @@ func fenceAfterStop(ctx context.Context, pool *pgxpool.Pool, store *checkpoint.S
 	cp, err := store.Inspect(readCtx, st.Schema(), st.Table())
 	switch {
 	case errors.Is(err, checkpoint.ErrNotFound), errors.Is(err, checkpoint.ErrTableMissing):
-		return holdNone, runErr
+		return unrecordedFenceHold(readCtx, pool, st, runErr)
 	case err != nil:
 		return holdFence, errors.Join(runErr, fmt.Errorf("read whether the stopped run fenced %s: %w", qualified(st), err))
 	}
@@ -78,6 +80,21 @@ func fenceAfterStop(ctx context.Context, pool *pgxpool.Pool, store *checkpoint.S
 		return holdRowOnly, runErr
 	}
 	return holdFence, runErr
+}
+
+// unrecordedFenceHold is the hold of a blocked-writes run that found no
+// checkpoint row after its stop: none, unless the catalog shows a fence
+// standing on the source with no row behind it, which every write to the
+// table meets until a restart takes it off.
+func unrecordedFenceHold(ctx context.Context, pool *pgxpool.Pool, st statement.Statement, runErr error) (sourceHold, error) {
+	fenced, err := stoppedFenceStands(ctx, pool, st.Schema(), st.Table(), checkpoint.PhaseCopying)
+	if err != nil {
+		return holdFence, errors.Join(runErr, err)
+	}
+	if fenced {
+		return holdFence, runErr
+	}
+	return holdNone, runErr
 }
 
 // stoppedFenceStands reports whether the write fence of a run stopped on
@@ -189,7 +206,7 @@ func stoppedFenceClause(fenced, pastSwap bool) string {
 	if pastSwap {
 		where = "the source, or after a committed swap its retained copy, stays fenced"
 	}
-	return fmt.Sprintf("until then %s and every write to it fails with SQLSTATE %s", where, schemachange.WriteFenceSQLState)
+	return fmt.Sprintf("until then %s and every application write to it fails with SQLSTATE %s", where, schemachange.WriteFenceSQLState)
 }
 
 // ErrBlockWritesNotSupported is returned by [RunDesired] when

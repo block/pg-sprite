@@ -96,7 +96,7 @@ func TestStoppedRunVerdictKeysItsWayOutOnTheRowsModeAndPhase(t *testing.T) {
 	assert.True(t, v.WritesBlocked)
 	assert.Contains(t, v.Detail, "run the stopped statement again with migrate --alter, --copy-and-swap, and --block-writes shop.orders to finish it")
 	assert.Contains(t, v.Detail, "or abandon the stopped run without running its change with pg-sprite discard shop.orders")
-	assert.Contains(t, v.Detail, "until then the source stays fenced and every write to it fails with SQLSTATE 55006")
+	assert.Contains(t, v.Detail, "until then the source stays fenced and every application write to it fails with SQLSTATE 55006")
 
 	v = copySwapRunStoppedVerdict(st, "shop.orders", cutover, true)
 	assert.True(t, v.WritesBlocked)

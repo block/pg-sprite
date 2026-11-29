@@ -397,9 +397,11 @@ SELECT EXISTS (
 // WriteFencePresent reports whether schema.table carries a trigger under
 // the write fence's name, of whatever shape: what a discard takes off the
 // table, and what a status reader shows as the fence a stopped run left.
-// It is a read and nothing more: it takes no lock, so it decides nothing a
-// write may rest on, and its qualified catalog reads do not depend on db's
-// search_path (CO-9).
+// A trigger of that name that is disabled, or enabled for origin sessions
+// only, is present; [WriteFenceStands] is the read that answers whether
+// the fence refuses application writes. It is a read and nothing more: it
+// takes no lock, so it decides nothing a write may rest on, and its
+// qualified catalog reads do not depend on db's search_path (CO-9).
 func WriteFencePresent(ctx context.Context, db dbconn.RowQuerier, schema, table string) (bool, error) {
 	var present bool
 	if err := db.QueryRow(ctx, writeFencePresentSQL, schema, table, WriteFenceTrigger).Scan(&present); err != nil {
