@@ -632,11 +632,17 @@ type Verdict struct {
 	// WritesBlocked is true on an executed, failed, or refused copy-and-swap
 	// verdict whose run blocked the table's writes (offline mode,
 	// --block-writes): the write fence went on, and every write that reached
-	// it was refused with SQLSTATE 55006. On a failed verdict it is set only
-	// when the fence went on, and Detail says whether it still stands; on a
-	// refused verdict it is set only when the stopped run's fence still
-	// stands. A blocked-writes run that stopped before its fence went on
-	// reports false, since the table kept taking writes. False for every
+	// it was refused with SQLSTATE 55006. On a failed verdict it is set when
+	// the stopped run's fence still stands, read from the catalog after the
+	// stop, or when the run was abandoned after its fence went on, which
+	// Detail says took it off again; on a refused verdict it is set only
+	// when the catalog shows the stopped run's fence still standing. A
+	// blocked-writes run that stopped before its fence went on reports
+	// false, since the table kept taking writes, and so does one whose
+	// checkpoint row remains with no fence standing — the table dropped and
+	// created again, or the fence dropped or disabled by hand — since the
+	// table takes writes. A catalog read that fails after the stop reports
+	// the fence, and its error rides with the verdict. False for every
 	// other verdict, including a live run's.
 	WritesBlocked bool `json:"writes_blocked,omitempty"`
 	// SwapLSN is set on an executed-via-copy-and-swap verdict whose run
@@ -660,6 +666,21 @@ type Verdict struct {
 	// committed makes no pass, and an empty table has nothing to compare —
 	// and for every other verdict.
 	Verification *Verification `json:"verification,omitempty"`
+	// RetainedTable is set on an executed-via-copy-and-swap verdict whose
+	// run kept the retained source (--keep-old, CopySwapOptions.KeepOld):
+	// the name the source table bears after the swap, schema-qualified with
+	// every identifier quoted, as DROP TABLE takes it (for example
+	// "public"."_pgsprite_c74da4a21f58f903_old"). Dropping it ends the
+	// rollback window. Empty for every other verdict, including a run that
+	// dropped the retained source.
+	RetainedTable string `json:"retained_table,omitempty"`
+	// SlotLag is set on a failed verdict coded slot-lag-exceeded that
+	// carries the slot's reading at the stop: the slot, its measures, the
+	// ceiling it crossed, and the ceiling a resume is suggested to run
+	// under, so a caller acts on the stop without parsing Detail. Nil for
+	// every other verdict, and for a slot-lag-exceeded verdict whose error
+	// carried no reading.
+	SlotLag *SlotLag `json:"slot_lag,omitempty"`
 	// RefusedStatements is set on a refused verdict for a desired file that
 	// refused more than one of its statements: every one, in file order,
 	// each with where it starts, so the file's author fixes them in one
@@ -800,7 +821,10 @@ type Verdict struct {
 	// StatementTimeout is the explicit statement execution budget.
 	StatementTimeout string `json:"statement_timeout,omitempty"`
 	// StatisticsRefresh reports the ANALYZE a committed type change owes
-	// the planner; nil when the statement retyped no column.
+	// the planner, and on a copy-and-swap verdict the ANALYZE of the new
+	// table the run made before its swap; nil when a native statement
+	// retyped no column, and when a copy-and-swap run only finished a swap
+	// an earlier run made.
 	StatisticsRefresh *StatisticsRefresh `json:"statistics_refresh,omitempty"`
 	// IndexUsage is the live usage evidence of the index a destructive-change
 	// refusal of an accepted DROP INDEX would have dropped; nil for every
@@ -870,6 +894,31 @@ type Verification struct {
 	Carried int `json:"carried"`
 }
 
+// SlotLag is the reading of a live copy-and-swap run's replication slot
+// when the slot lag ceiling stopped the run, all sizes in bytes of WAL.
+// Every field is present, zero included.
+type SlotLag struct {
+	// Slot is the replication slot the stopped run keeps.
+	Slot string `json:"slot"`
+	// RetainedBytes is the WAL the slot kept on the volume.
+	RetainedBytes int64 `json:"retained_bytes"`
+	// UnconfirmedBytes is the share of RetainedBytes the run's stream had
+	// yet to confirm.
+	UnconfirmedBytes int64 `json:"unconfirmed_bytes"`
+	// CeilingBytes is the ceiling the run ran under.
+	CeilingBytes int64 `json:"ceiling_bytes"`
+	// SuggestedCeilingBytes is the ceiling to resume under: twice the
+	// retained WAL, never below twice CeilingBytes, rounded up to a power
+	// of two. A resume is refused while the slot holds more unconfirmed WAL
+	// than its ceiling, and this one leaves the resumed stream room to read
+	// through what the slot holds.
+	SuggestedCeilingBytes int64 `json:"suggested_ceiling_bytes"`
+	// Resumable is true when the checkpoint row and the slot stay, so
+	// running the same statement again resumes the run rather than
+	// starting it over.
+	Resumable bool `json:"resumable"`
+}
+
 // IndexUsage is how the server pg-sprite is connected to has seen an index
 // used, read when a DROP INDEX is refused for want of the destructive
 // acknowledgement. It describes that one server only: every replica keeps
@@ -924,13 +973,16 @@ func (u IndexUsage) Summary() string {
 	return s
 }
 
-// StatisticsRefresh is the outcome of re-analyzing a table after a
-// committed type change, which deletes the retyped columns' planner
-// statistics. The change stays committed whether or not the refresh ran,
-// so a refresh still owed leaves the verdict executed and names the
-// ANALYZE to run.
+// StatisticsRefresh is the outcome of analyzing a table a committed change
+// left without planner statistics: a native type change, which deletes the
+// retyped columns' statistics, or a copy-and-swap, whose swapped-in table
+// is a new relation with none of its own. The change stays committed
+// whether or not the refresh ran, so a refresh still owed leaves the
+// verdict executed and names the ANALYZE to run.
 type StatisticsRefresh struct {
 	// Columns are the columns the statement retyped, in statement order.
+	// On a copy-and-swap verdict the ANALYZE covers every column of the
+	// new table, and Columns is empty for a statement that retyped none.
 	Columns []string `json:"columns"`
 	// Refreshed reports that the ANALYZE committed.
 	Refreshed bool `json:"refreshed"`
@@ -945,6 +997,16 @@ func (v Verdict) JSON() (string, error) {
 		return "", fmt.Errorf("encode verdict: %w", err)
 	}
 	return string(b), nil
+}
+
+// detailIndent lines a detail's later lines up under its first, after the
+// "  detail:    " label.
+const detailIndent = "\n             "
+
+// IndentDetail is a verdict's Detail as the text renderings print it: a
+// detail of several lines keeps its later lines under its first.
+func IndentDetail(detail string) string {
+	return strings.ReplaceAll(detail, "\n", detailIndent)
 }
 
 // String renders the verdict for humans.
@@ -986,7 +1048,7 @@ func (v Verdict) String() string {
 		fmt.Fprintf(&b, "\n  attempts:  %d", v.Attempts)
 	}
 	if v.Detail != "" {
-		fmt.Fprintf(&b, "\n  detail:    %s", v.Detail)
+		fmt.Fprintf(&b, "\n  detail:    %s", IndentDetail(v.Detail))
 	}
 	for i, refused := range v.RefusedStatements {
 		label := "refused:"

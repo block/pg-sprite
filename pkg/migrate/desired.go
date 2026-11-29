@@ -131,6 +131,12 @@ type DesiredResult struct {
 	// statement verdict that stopped execution. Empty when
 	// the reason has none or Outcome is not refused.
 	Cause verdict.Cause `json:"cause,omitempty"`
+	// Causes is set on a copy-and-swap-refused result whose preflight
+	// refused the table's shape, at admission or at a statement's own
+	// preflight during execution: every shape cause the table has, in the
+	// order the preflight decides them, so the first is Cause and carries
+	// Class, as on the imperative verdict. Empty for every other result.
+	Causes []verdict.RefusalCause `json:"causes,omitempty"`
 	// Detail is the human explanation: why refused, what committed, or
 	// that there was nothing to do.
 	Detail string `json:"detail,omitempty"`
@@ -478,17 +484,7 @@ func executePlan(ctx context.Context, pool *pgxpool.Pool, report plan.Report, op
 		}
 		result.Verdicts = append(result.Verdicts, v)
 		if v.Outcome == verdict.OutcomeRefused {
-			// INV: RF-7 — the aggregate carries the statement verdict's
-			// classified refusal; a refused verdict Run produced without
-			// a valid class is a breach of the engine's own contract.
-			ref, err := v.Refusal()
-			if err != nil {
-				result.Outcome = verdict.OutcomeFailed
-				result.Detail = committedPrefixDetail(i, len(report.Statements), "was refused at execution time")
-				return result, fmt.Errorf("%w: planned statement %d refused without a classified refusal: %w",
-					executor.ErrInvariantViolation, i+1, err)
-			}
-			return result.refused(ref, committedPrefixDetail(i, len(report.Statements), "was refused at execution time")), nil
+			return result.refusedAtExecution(v, i, len(report.Statements))
 		}
 	}
 	// INV: ST-12 — executed only when a plan derived after the last commit
@@ -672,6 +668,11 @@ func createFailureDetail(err error) string {
 	}
 	if errors.Is(err, executor.ErrCreateNamesUnverified) {
 		return fmt.Sprintf("the step's CREATE TABLE committed and was not rolled back, and whether the table owns every claimed name is unproven: %v; Code names the outcome", err)
+	}
+	if holderErr, ok := errors.AsType[*executor.LingeringHolderError](err); ok {
+		// The step never requested its lock; the detail names the session
+		// in the way, as lock_holder does.
+		return "the step was not attempted: " + holderErr.Error() + "; it runs unchanged once that transaction ends; Code names the outcome"
 	}
 	return "the step's bounded attempt failed and rolled back; Code names the outcome"
 }
@@ -979,6 +980,25 @@ func foreignKeyDropRefusalDetail(cause verdict.Cause) string {
 			"or the plan also changes a column and runs its drops first, so apply the column change on its own first, " +
 			"or a desired file cannot declare it, so remove it through the imperative front door (migrate --alter)"
 	}
+}
+
+// refusedAtExecution folds the refused verdict v of planned statement i of
+// n into the aggregate result: the statement's classified refusal and, for
+// a shape refusal, its list of every shape cause, so a host reads causes
+// from the result wherever the refusal surfaced.
+func (r DesiredResult) refusedAtExecution(v verdict.Verdict, i, n int) (DesiredResult, error) {
+	// INV: RF-7 — the aggregate carries the statement verdict's
+	// classified refusal; a refused verdict Run produced without a valid
+	// class is a breach of the engine's own contract.
+	ref, err := v.Refusal()
+	if err != nil {
+		r.Outcome = verdict.OutcomeFailed
+		r.Detail = committedPrefixDetail(i, n, "was refused at execution time")
+		return r, fmt.Errorf("%w: planned statement %d refused without a classified refusal: %w",
+			executor.ErrInvariantViolation, i+1, err)
+	}
+	r.Causes = v.Causes
+	return r.refused(ref, committedPrefixDetail(i, n, "was refused at execution time")), nil
 }
 
 // committedPrefixDetail states how far convergence got when execution

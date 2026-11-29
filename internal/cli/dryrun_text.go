@@ -11,6 +11,7 @@ import (
 	"github.com/block/pg-sprite/pkg/planner"
 	"github.com/block/pg-sprite/pkg/router"
 	"github.com/block/pg-sprite/pkg/schemadiff"
+	"github.com/block/pg-sprite/pkg/statement"
 	"github.com/block/pg-sprite/pkg/suggest"
 	"github.com/block/pg-sprite/pkg/verdict"
 )
@@ -54,9 +55,30 @@ func writeDryRunText(out io.Writer, pal palette, report plan.Report) error {
 	w.printf("  nothing was executed\n")
 	if refused == 0 && steps > 0 && !tableMissing(report) {
 		w.entry("apply:")
-		w.printf("  re-run without --dry-run\n")
+		if routesCopySwap(report) {
+			// The dry run reached this plan with --copy-and-swap, which
+			// the re-run keeps. The route's preflight also reads the free
+			// space a dry run cannot take and, for a live run, logical
+			// decoding on the server.
+			text := fmt.Sprintf("re-run without --dry-run, adding --free-disk SIZE, the free space on the table's volume; "+
+				"the server needs logical decoding, or add --block-writes %s.%s to block the table's writes instead",
+				report.Schema, report.Table)
+			for _, line := range wrapWords(text, dryRunTextWidth-2) {
+				w.printf("  %s\n", line)
+			}
+		} else {
+			w.printf("  re-run without --dry-run\n")
+		}
 	}
 	return w.err
+}
+
+// routesCopySwap reports whether the plan runs a statement through the
+// copy-and-swap backend.
+func routesCopySwap(report plan.Report) bool {
+	return slices.ContainsFunc(report.Statements, func(ps plan.Statement) bool {
+		return ps.Disposition == router.DispositionExecute && ps.Backend == router.BackendCopyAndSwap
+	})
 }
 
 // writeDependentHelp writes the manual path for each kind of dependent
@@ -83,6 +105,33 @@ func writeDependentHelp(w *stickyWriter, d planner.Decision) {
 	help(planner.ReasonDependentTrigger, "trigger", "triggers", d.DependentTriggers, d.DependentFix.Help("triggers"))
 	help(planner.ReasonDependentPublication, "publication", "publications", d.DependentPublications, planner.PublicationHelp(d.Kind))
 	help(planner.ReasonDependentGeneratedColumn, "generated column", "generated columns", d.DependentGeneratedColumns, planner.GeneratedColumnHelp)
+}
+
+// writeTriggerReads warns of each trigger whose function reads the column
+// d changes, which PostgreSQL lets the change break, and notes each whose
+// function cannot be checked.
+func writeTriggerReads(w *stickyWriter, d planner.Decision) {
+	for _, trigger := range d.TriggerReads {
+		w.diag("warning", "", fmt.Sprintf("%s — trigger %s reads the column, and PostgreSQL does not stop the change; change the trigger function first, or the trigger fails on every row it fires on", d.Operation, trigger))
+	}
+	for _, trigger := range d.UncheckedTriggers {
+		w.diag("note", "", fmt.Sprintf("trigger %s may read the column; check its function before the change", trigger))
+	}
+}
+
+// writeSubscriptions warns of the logical replication subscriptions whose
+// replication into the table d stops, and notes those whose replication a
+// row the publisher sends later can stall. PostgreSQL lets both changes
+// run; the subscriber fails only when the publisher's next change arrives.
+func writeSubscriptions(w *stickyWriter, d planner.Decision) {
+	if len(d.StopsSubscriptions) > 0 {
+		w.diag("warning", "", fmt.Sprintf("%s — replication into this table from %s stops on the first change the publisher sends that the table can no longer take; %s",
+			d.Operation, planner.DependentsPhrase("subscription", "subscriptions", d.StopsSubscriptions), planner.SubscriptionHelp(d.Kind)))
+	}
+	if len(d.MayStallSubscriptions) > 0 {
+		w.diag("note", "", fmt.Sprintf("%s — replication into this table from %s stops at the first row the publisher sends that breaks the new rule; %s",
+			d.Operation, planner.DependentsPhrase("subscription", "subscriptions", d.MayStallSubscriptions), planner.MayStallSubscriptionHelp))
+	}
 }
 
 // writeStatementDiagnostics renders one plan statement's labeled entries —
@@ -112,12 +161,15 @@ func writeStatementDiagnostics(w *stickyWriter, n int, ps plan.Statement, runner
 			w.diag("note", "", fmt.Sprintf("%s converts each stored value in the session time zone %s", d.Operation, d.ReadsInTimeZone))
 		}
 		writeDependentHelp(w, d)
+		writeTriggerReads(w, d)
+		writeSubscriptions(w, d)
 		if len(d.PartitionKeyTables) > 0 {
 			w.diag("help", "", planner.PartitionKeyHelp)
 		}
 		if d.ConstrainedType != "" {
 			w.diag("help", "", planner.ConstrainedTypeHelp(d.ConstrainedType))
 		}
+		writePublishing(w, d)
 		switch {
 		case d.Reason != planner.ReasonNotNullWithoutDefault:
 		case d.NotNullFromType != "":
@@ -134,6 +186,9 @@ func writeStatementDiagnostics(w *stickyWriter, n int, ps plan.Statement, runner
 	if ps.Destructive {
 		w.diag("warning", "destructive", "this change discards live data or structure")
 		codes = appendCode(codes, "destructive")
+		for _, note := range keeperNotes(ps) {
+			w.diag("note", "", note)
+		}
 	}
 	if unverifiedDecision(ps) {
 		w.diag("note", "", "the table was not introspected, so this is the conservative classification; with live facts the same change may classify as cheaper")
@@ -158,6 +213,36 @@ func writeStatementDiagnostics(w *stickyWriter, n int, ps plan.Statement, runner
 		}
 	}
 	return steps, refused
+}
+
+// keeperNotes names the index or key that keeps what a dropped index or
+// unique constraint gave the table: the uniqueness it enforced, the lookups
+// it answered, or both. That object is in place before the drop runs,
+// either live already or built earlier in the plan. Each name is quoted the
+// way PostgreSQL quotes it, so it can be copied into SQL.
+func keeperNotes(ps plan.Statement) []string {
+	const inPlace = ", and is in place before this drop runs"
+	unique, lookups := ps.UniquenessKeptBy, ps.LookupsKeptBy
+	if unique != "" {
+		unique = statement.QuoteIdent(unique)
+	}
+	if lookups != "" {
+		lookups = statement.QuoteIdent(lookups)
+	}
+	switch {
+	case unique != "" && unique == lookups:
+		return []string{unique + " keeps the same uniqueness and answers the same lookups" + inPlace}
+	case unique != "" && lookups != "":
+		return []string{
+			unique + " keeps the same uniqueness" + inPlace,
+			lookups + " answers the same lookups" + inPlace,
+		}
+	case unique != "":
+		return []string{unique + " keeps the same uniqueness" + inPlace}
+	case lookups != "":
+		return []string{lookups + " answers the same lookups" + inPlace}
+	}
+	return nil
 }
 
 // tableMissing reports whether the plan's target table was introspected
@@ -631,4 +716,22 @@ func wrapWords(text string, width int) []string {
 		lines = append(lines, line.String())
 	}
 	return lines
+}
+
+// writePublishing warns when d sends logical replication subscribers a
+// column or a table they may not have yet, naming the publications that
+// send it and the slots that may be reading them.
+func writePublishing(w *stickyWriter, d planner.Decision) {
+	if len(d.ReplicatingPublications) == 0 {
+		return
+	}
+	publications := planner.DependentsPhrase("publication", "publications", d.ReplicatingPublications)
+	slots := planner.DependentsPhrase("pgoutput slot", "pgoutput slots", d.ReplicationSlots)
+	what := fmt.Sprintf("%s sends this column to logical replication, which %s may be reading; a subscriber without the column stops at the first change that carries it",
+		publications, slots)
+	if d.Kind == statement.OpCreateTable {
+		what = fmt.Sprintf("%s publishes every new table in this schema, which %s may be reading; a subscriber without the table stops at the first change to it",
+			publications, slots)
+	}
+	w.diag("warning", "", fmt.Sprintf("%s — %s, halting every table in its subscription; %s", d.Operation, what, planner.PublishingHelp(d.Kind)))
 }

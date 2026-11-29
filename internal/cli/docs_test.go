@@ -18,6 +18,7 @@ import (
 	"github.com/block/pg-sprite/pkg/plan"
 	"github.com/block/pg-sprite/pkg/planner"
 	"github.com/block/pg-sprite/pkg/router"
+	"github.com/block/pg-sprite/pkg/schemachange"
 	"github.com/block/pg-sprite/pkg/schemadiff"
 	"github.com/block/pg-sprite/pkg/statement"
 	"github.com/block/pg-sprite/pkg/verdict"
@@ -76,7 +77,7 @@ func TestCLIOutputExamplesMatchPipelineOutput(t *testing.T) {
 	raw, err := os.ReadFile(cliOutputExamplesDoc)
 	require.NoError(t, err)
 	blocks := regexp.MustCompile("(?s)```console\n\\$ pg-sprite [^\n]*--json\n(.*?)```").FindAllStringSubmatch(string(raw), -1)
-	require.Len(t, blocks, 22, "the doc publishes twenty-two captured --json outputs")
+	require.Len(t, blocks, 24, "the doc publishes twenty-four captured --json outputs")
 
 	// A live plan proves the added column against the server; a nullable
 	// column with no default is added in place, so the plan marks it
@@ -144,6 +145,21 @@ func TestCLIOutputExamplesMatchPipelineOutput(t *testing.T) {
 			"correct the data or the statement, then run it again, which starts from the beginning",
 		Abandoned: true,
 	}
+	// The mode-mismatch verdict is captured from a run: a --block-writes
+	// retype of orders stopped mid-copy, then run again without the flag.
+	// Its detail is the migrate package's rendering of the refusal, which
+	// TestBlockWritesRunStoppedMidCopyNamesTheWayOut pins.
+	modeMismatch := verdict.Verdict{
+		Statement: "ALTER TABLE public.orders ALTER COLUMN qty TYPE bigint",
+		Table:     "public.orders",
+		Detail: "a copy-and-swap run of this statement on public.orders stopped with the table's writes blocked, " +
+			"and this run would stream writes through a replication slot instead, so it cannot continue that run; " +
+			"finish the stopped run by running this statement with migrate --alter, --copy-and-swap, and --block-writes public.orders " +
+			"(migrate.Run with CopySwapOptions.BlockWrites; desired-state execution takes no block-writes acknowledgement), " +
+			"or abandon it with pg-sprite discard public.orders (schemachange.Runner.Discard); " +
+			"until then the source stays fenced and every application write to it fails with SQLSTATE 55006; nothing was executed",
+		WritesBlocked: true,
+	}.WithRefusal(verdict.Environmental(verdict.ReasonCopyAndSwapRefused).WithCause("resume-mode-mismatch"))
 	// The cutover a reader outlasted is captured from a run that blocked
 	// writes; lock_holder is the migrate package's record of the holder the
 	// error carries, and the detail its rendering of the stopped run.
@@ -173,12 +189,34 @@ func TestCLIOutputExamplesMatchPipelineOutput(t *testing.T) {
 		Outcome:   verdict.OutcomeExecutedViaCopyAndSwap,
 		Statement: "ALTER TABLE users ALTER COLUMN id TYPE text",
 		Table:     "public.users",
-		Detail:    "verified 1000 rows in 2 chunks; the retained source is dropped",
-		SwapLSN:   "0/1A2B3C8",
+		Detail: "verified 1000 rows in 2 chunks; the retained source is dropped; " +
+			"the new table was analyzed before the swap, so the planner has its statistics",
+		SwapLSN: "0/1A2B3C8",
 		Verification: &verdict.Verification{
 			Rows:   1000,
 			Chunks: 2,
 		},
+		StatisticsRefresh: &verdict.StatisticsRefresh{Columns: []string{"id"}, Refreshed: true},
+	}
+	// The --keep-old run's verdict names the retained source it kept, in
+	// the detail and as retained_table; the migrate package's tests pin
+	// the detail's wording and the derived name.
+	keptOld := `"public"."` + schemachange.OldName("public", "orders") + `"`
+	executedKeepingOld := verdict.Verdict{
+		Outcome:   verdict.OutcomeExecutedViaCopyAndSwap,
+		Statement: "ALTER TABLE orders ALTER COLUMN qty TYPE bigint",
+		Table:     "public.orders",
+		Detail: "verified 1000 rows in 2 chunks; the retained source is kept as " + keptOld +
+			"; DROP TABLE " + keptOld + " removes it with its indexes once it is no longer needed, " +
+			"and a later copy-and-swap of this table is refused until then; " +
+			"the new table was analyzed before the swap, so the planner has its statistics",
+		SwapLSN: "0/1A2B3C8",
+		Verification: &verdict.Verification{
+			Rows:   1000,
+			Chunks: 2,
+		},
+		RetainedTable:     keptOld,
+		StatisticsRefresh: &verdict.StatisticsRefresh{Columns: []string{"qty"}, Refreshed: true},
 	}
 	// A live plan proves the default against the server; clock_timestamp()
 	// is computed per row, so the probe reports the default rewrites.
@@ -280,8 +318,8 @@ func TestCLIOutputExamplesMatchPipelineOutput(t *testing.T) {
 	tunedRefused, ok := migrate.DesiredFileRefusal(tunedErr, accounts.Statements()[0].SQL())
 	require.True(t, ok, "a storage parameter difference is a desired-file refusal: %v", tunedErr)
 
-	want := []any{metadataOnly, saferIdiom, executed, acceptedBlocking, failedSequence, dataFault, cutoverHolder, rewriteRequired,
-		copyAndSwapRouted, executedViaCopyAndSwap, backendUnavailable, partitionedBuild, partitionedBuilt, partitioned,
+	want := []any{metadataOnly, saferIdiom, executed, acceptedBlocking, failedSequence, dataFault, modeMismatch, cutoverHolder, rewriteRequired,
+		copyAndSwapRouted, executedViaCopyAndSwap, executedKeepingOld, backendUnavailable, partitionedBuild, partitionedBuilt, partitioned,
 		destructiveRefused, destructive, dropNote, lintReport, partitionsRefused, diff, typeFileRefused, tunedRefused}
 	for i, w := range want {
 		marshaled, err := json.Marshal(w)

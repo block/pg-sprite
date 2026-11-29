@@ -169,10 +169,18 @@ func manualPath(g suggest.Guidance) string {
 }
 
 // backendUnavailableVerdict is the refusal for a change whose backend has no
-// carrying path for it in this build.
+// carrying path for it in this build. A column add the planner could not
+// prove in place is routed there only because its probe met a lock another
+// session held, so its detail says that and that planning again once the
+// lock is released may prove it, rather than that the table is rewritten.
 func backendUnavailableVerdict(st statement.Statement, rs router.Statement) verdict.Verdict {
 	detail := fmt.Sprintf("the change requires the %s strategy, which does not carry this operation yet: "+
 		"PostgreSQL would rewrite the table under ACCESS EXCLUSIVE for the whole operation", rs.Backend)
+	if d, ok := firstUnprovenAddColumn(rs.Decisions); ok {
+		detail = fmt.Sprintf("the planner could not prove that %s runs in place: its probe needed a lock another session held, "+
+			"and it does not wait for one, so the change would need the %s strategy, which does not carry this operation yet; "+
+			"plan the change again once the lock is released", d.Operation, rs.Backend)
+	}
 	constrained := firstConstrainedType(rs.Decisions)
 	if constrained != "" {
 		detail = detail + "; " + planner.ConstrainedTypeHelp(constrained)
@@ -195,6 +203,35 @@ func firstConstrainedType(decisions []planner.Decision) string {
 		}
 	}
 	return ""
+}
+
+// firstUnprovenAddColumn returns the first column add the planner routed
+// to copy-and-swap without a proof, when nothing else in the statement is
+// routed there: with live facts, an unproven add is a probe that met a
+// lock it would not wait for, so planning again can route the statement
+// natively. A statement with another copy-and-swap operation stays
+// refused whatever the probe proves, so it gets the usual detail.
+func firstUnprovenAddColumn(decisions []planner.Decision) (planner.Decision, bool) {
+	var unproven planner.Decision
+	found := false
+	for _, d := range decisions {
+		if d.Route != planner.RouteCopyAndSwap {
+			continue
+		}
+		if !isUnprovenAddColumn(d) {
+			return planner.Decision{}, false
+		}
+		if !found {
+			unproven, found = d, true
+		}
+	}
+	return unproven, found
+}
+
+// isUnprovenAddColumn reports whether d adds a column the planner could
+// not prove is added in place.
+func isUnprovenAddColumn(d planner.Decision) bool {
+	return d.Kind == statement.OpAddColumn && d.Unverified
 }
 
 // routeRefusalVerdict is the refusal for a statement the planner refused:
