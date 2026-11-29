@@ -803,12 +803,16 @@ and rival-backend tests), so a run whose lock went to another engine cannot stam
 checkpoint over the newer engine's row; `pkg/schemachange` `Runner.Discard` takes the table's
 lock itself before it reads the row or drops anything, and a held lock refuses it at once with
 `TableLockHeldError`, touching nothing, so a discard cannot overlap a run on the table
-(`TestRunnerDiscardRefusesWhileARunHoldsTheTableLock`); `pkg/migrate` `RunRowSecurity` and
-`RunReviewedRowSecurity` take the table's lock the same way, from `Options.Connection` proven to
-reach the pool's database, before they read the checkpoint row, and run the row security
-change under the session's `Bind` context, so a run in progress stops the change at once with
-`TableLockHeldError`, nothing executed
-(`TestRunRowSecurityStopsAtOnceWhileTheTableLockIsHeld`); a lock session that cannot read its
+(`TestRunnerDiscardRefusesWhileARunHoldsTheTableLock`), and `Runner.DiscardGone`, the discard
+of a table dropped after its run stopped, takes the same lock by the table's names through the
+same `underDiscardLock`; `pkg/migrate` `RunRowSecurity`,
+`RunReviewedRowSecurity`, and `RunReviewedCreateWithRowSecurity` take the table's lock the same
+way, from `Options.Connection` proven to reach the pool's database, before they read the
+checkpoint row, and run the row security change under the session's `Bind` context, so a run in
+progress stops the change at once with `TableLockHeldError`, nothing executed; the lock is keyed
+on the name, so a create takes it before its table exists
+(`TestRunRowSecurityStopsAtOnceWhileTheTableLockIsHeld`,
+`TestRunReviewedCreateWithRowSecurityStopsAtOnceWhileTheTableLockIsHeld`); a lock session that cannot read its
 own start (`dbconn.ErrSessionStartHidden`) is refused before the lock is taken at every door,
 each in a failed `table-lock-unconfirmed` verdict that says nothing was created
 (`TestCopyAndSwapRefusesALockSessionThatCannotReadItsOwnStart`,
@@ -1237,10 +1241,13 @@ table while the catalog shows the run's shadow or retained source. Every other d
 on the table reads the row the same way before it does: `refuseOverStoppedRun` for an index
 rename, the accepted blocking passthrough, and a reviewed plan's index drop;
 `refuseEmptyPlanOverStoppedRun` for an empty plan in `RunDesired` and
-`RunDesiredWithRowSecurity`; `RunRowSecurity` and `RunReviewedRowSecurity` before a row
-security file's atomic change, which read the row under the table's lock (LK-1), taken first
-and never waited for, so no run starts on the table between the read and the change's commit
-(`TestRunRowSecurityStopsAtOnceWhileTheTableLockIsHeld`); and `AdmitStoppedRun`,
+`RunDesiredWithRowSecurity`; `RunRowSecurity`, `RunReviewedRowSecurity`, and
+`RunReviewedCreateWithRowSecurity` before a row security file's atomic change, which read the
+row under the table's lock (LK-1), taken first and never waited for, so no run starts on the
+table between the read and the change's commit
+(`TestRunRowSecurityStopsAtOnceWhileTheTableLockIsHeld`), and a row a stopped run left for a
+table since dropped refuses a create at the name
+(`TestRunReviewedCreateWithRowSecurityRefusesOverAStoppedRunOnADroppedTable`); and `AdmitStoppedRun`,
 `AdmitPlanStoppedRun`, and `AdmitRowSecurityStoppedRun` in the dry runs, which end in the
 refusal the apply gives. The row security executors read no row themselves: a host reaches them
 through the migrate doors. `ALTER TYPE ... ADD VALUE` is exempt: it locks no table and changes
@@ -1279,7 +1286,11 @@ stands; the refusal writes nothing, so a live row's slot stays with it for the o
 row — deleting only the row the run was shown — so a restart that stops partway leaves a row that
 still records what stands, and `Runner.discardUnrecorded` drops a shadow and any fence no row
 records; a done row is never discarded (stops-at-the-fence-leaves-the-row,
-does-not-discard-a-done-row tests).
+does-not-discard-a-done-row tests). `Runner.DiscardGone` keeps the same order for a table no
+name binds, and deletes no row while what it records may stand: a source that the row's proof
+records by OID and that now bears another name was renamed, not dropped, and keeps an offline
+run's fence, so it is refused as `resume-source-changed` before anything is dropped
+(refuses-a-source-renamed-away-with-the-run's-fence test).
 `TestLoadRetriesAcrossATerminatedBackend`,
 `TestLoadReportsAnotherStatementsRowAsIncompatible`,
 `TestLoadReportsAnotherFormatVersionAsIncompatible`,
@@ -1402,7 +1413,11 @@ dropped, and again at the slot for a row or holder that arrived in between
 (`TestRunnerDiscardRefusesAHeldUnrecordedSlotBeforeDroppingAnything`) — where
 `Runner.checkDiscardable` drops a slot only when it is the target's derived name and refuses any other
 as `resume-row-mismatch` before discarding anything (refuses-a-row-naming-another-engine-slot
-test); the slot
+test), and `Runner.DiscardGone`, for a table dropped after its run stopped, holds a row's slot
+to the same rule (`goneRowProof`) and drops it, or one no row names, only through
+`decode.DropSlotOfGoneTable` or `decode.DropIdleSlotOfGoneTable`, the only drops that take the
+publication `DROP TABLE` left publishing no table as the engine's (`TestRunnerDiscardGone*`,
+`TestReapOrphanSlotsRefusesAPublicationThatPublishesNoTable`); the slot
 is dropped once the swap has committed, before the old table is settled, and a run resumed on
 a swapped row drops the slot it left too). Each runner refuses the other kind's row as
 `resume-mode-mismatch`, an `environmental` refusal that writes nothing: a quiesced target's
@@ -1646,7 +1661,12 @@ enforcement; the size guard and privilege preflight need live facts and stay the
 table in a partition or inheritance tree through `preflight.CheckCopySwapPartitioning`, which
 `migrate.AdmitCopySwapPartitioning` and `migrate.AdmitPlanCopySwapPartitioning` call: the
 same catalog facts and the same `CheckCopySwapShape` decision, minting no proof, so it too is a
-read-only surface rather than a second enforcement.
+read-only surface rather than a second enforcement. Beside a copy-and-swap shape refusal of a
+live run, `migrate.Run` and the imperative dry run (`migrate.PreviewCopySwapEnvironment`)
+list the logical-decoding facts `preflight.PreviewCopySwapEnvironment` reads from settings and
+the replication views, without the shape proof and without a lock on any relation, each marked
+`advisory`: it mints nothing and decides nothing, and `CheckCopySwapEnvironment` still decides
+the environment once the shape passes.
 Ahead of that, they read whether the run's options open the copy-and-swap route at all through
 `migrate.AdmitCopySwapRoute` and `migrate.AdmitPlanCopySwapRoute`, built from the same flags the
 run's options are: the first asks the gate `Run` asks (`refusesClosedCopySwap`), and the second is
@@ -1925,7 +1945,8 @@ Each refusal is a preflight **error with a stated reason** — never a warning, 
   them); a key a desired file adds runs as the same build when the build admits its shape
   (`plan.RouteDesiredPartitionedKeyBuilds`, gated by `executor.AdmitPartitionedKeyShape`), one it
   does not keeps the planner's steps and is refused, and a key the build's catalog admission
-  refuses (a partition key column left out, a sub-partitioned partition) refuses the whole
+  refuses (a partition key column left out or named under another collation or equality
+  operator than the key's, a sub-partitioned partition) refuses the whole
   desired plan before its first statement. On PostgreSQL before 18, an unforced lone named
   `ADD FOREIGN KEY` on a partitioned parent through `migrate --alter` is not refused either: it runs as the partitioned foreign key
   build (each partition's foreign key added `NOT VALID` and validated, then the parent's

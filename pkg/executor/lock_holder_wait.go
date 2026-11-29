@@ -282,9 +282,12 @@ func waitOutsideLockQueue(ctx context.Context, pool *pgxpool.Pool, tables []lock
 	return holderWaitOutcome{waited: clock.now().Sub(start)}, nil
 }
 
-// LingeringHolderError reports that a transaction kept a lock that reads or
-// writes take on a table the step locks for the whole of
-// RetryPolicy.HolderWait, so the step ended without requesting its lock: an
+// LingeringHolderError reports that no gap in the locks that reads or
+// writes take on a table the step locks appeared for the whole of
+// RetryPolicy.HolderWait: one transaction kept such a lock, or
+// transactions that each held one overlapped without a break, and PID is
+// the one that had held its lock longest at the end. So the step ended
+// without requesting its lock: an
 // attempt queued behind that transaction would hold every later reader and
 // writer of the table behind itself for its lock budget, and a transaction
 // that outlasts the wait is not one the lock budget is there to absorb. The

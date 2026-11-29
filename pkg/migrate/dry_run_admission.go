@@ -171,8 +171,10 @@ func AdmitCopySwapRoute(ctx context.Context, pool *pgxpool.Pool, st statement.St
 // preflight.CheckCopySwapPartitioning. It claims nothing else the route's
 // preflight decides: the privileges, every other table's shape, and the
 // cluster and volume are read when the route runs, as is whether the run
-// opened the route at all. A host that plans through the library calls it
-// with a pool from pkg/dbconn. schema and the verdict, the boolean, and the
+// opened the route at all; [PreviewCopySwapEnvironment] adds to its refusal
+// the advisory environment causes [Run] lists beside the same refusal. A
+// host that plans through the library calls it with a pool from
+// pkg/dbconn. schema and the verdict, the boolean, and the
 // error mean what they mean for [AdmitRoutedSteps]: the boolean is true
 // when it refuses, the opposite sense of [AdmitPlanCopySwapPartitioning],
 // which follows [AdmitPlan].
