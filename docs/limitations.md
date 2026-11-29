@@ -109,7 +109,11 @@ per-operation status.
   converged: an identity's declared options export and compare, and a
   difference is a typed `diff` refusal; change the declaration with owner
   tooling, then state it in the file. A serial cannot state one, so export
-  refuses a serial whose sequence was declared otherwise.
+  refuses a serial whose sequence was declared otherwise. A serial's
+  sequence type is compared, because changing the column's type never
+  retypes its sequence: `diff` refuses a serial whose sequence would keep
+  another type than the file's (`serial-sequence-type`) and names the
+  `ALTER SEQUENCE ... AS` to run first.
 - **Partitioned tables** support in-place statement changes, and a `CREATE INDEX`
   on a partitioned table runs partition by partition, resuming when the same
   statement is run again; a unique one that lacks a partition key column is

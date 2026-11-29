@@ -505,12 +505,13 @@ func introspectColumns(ctx context.Context, tx Querier, oid uint32) ([]Column, e
 		             AND bt.typnamespace OPERATOR(pg_catalog.=) 'pg_catalog'::pg_catalog.regnamespace
 		             AND bt.typtype OPERATOR(pg_catalog.<>) 'd'
 		       ),
-		       seq.seqtype, seq.seqstart, seq.seqincrement, seq.seqmin, seq.seqmax, seq.seqcache, seq.seqcycle
+		       seq.seqname, seq.seqtype, seq.seqstart, seq.seqincrement, seq.seqmin, seq.seqmax, seq.seqcache, seq.seqcycle
 		FROM pg_catalog.pg_attribute a
 		LEFT JOIN pg_catalog.pg_attrdef d
 		  ON d.adrelid OPERATOR(pg_catalog.=) a.attrelid AND d.adnum OPERATOR(pg_catalog.=) a.attnum
 		LEFT JOIN LATERAL (
-		    SELECT pg_catalog.format_type(q.seqtypid, NULL) AS seqtype,
+		    SELECT s.oid::pg_catalog.regclass::pg_catalog.text AS seqname,
+		           pg_catalog.format_type(q.seqtypid, NULL) AS seqtype,
 		           q.seqstart, q.seqincrement, q.seqmin, q.seqmax, q.seqcache, q.seqcycle
 		    FROM pg_catalog.pg_depend own
 		    JOIN pg_catalog.pg_class s
@@ -540,12 +541,12 @@ func introspectColumns(ctx context.Context, tx Querier, oid uint32) ([]Column, e
 	for rows.Next() {
 		var c Column
 		var identity, generated string
-		var seqType *string
+		var seqName, seqType *string
 		var seq SequenceOptions
 		var seqStart, seqIncrement, seqMin, seqMax, seqCache *int64
 		var seqCycle *bool
 		if err := rows.Scan(&c.Name, &c.AttNum, &c.Type, &c.NotNull, &c.Default, &c.SequenceDefault, &c.SequenceOwned, &c.Collation, &identity, &generated,
-			&c.BuiltInType, &seqType, &seqStart, &seqIncrement, &seqMin, &seqMax, &seqCache, &seqCycle); err != nil {
+			&c.BuiltInType, &seqName, &seqType, &seqStart, &seqIncrement, &seqMin, &seqMax, &seqCache, &seqCycle); err != nil {
 			return nil, fmt.Errorf("scan column: %w", err)
 		}
 		c.Identity = Identity(identity)
@@ -557,6 +558,9 @@ func introspectColumns(ctx context.Context, tx Querier, oid uint32) ([]Column, e
 			}
 			seq = SequenceOptions{Type: *seqType, Start: *seqStart, Increment: *seqIncrement, Min: *seqMin, Max: *seqMax, Cache: *seqCache, Cycle: *seqCycle}
 			c.Sequence = declaredSequence(c.Type, seq)
+		}
+		if seqName != nil {
+			c.SequenceName = *seqName
 		}
 		// Rows arrive in attribute order, so a column the sequence join
 		// matched more than once is the previous row again. The model

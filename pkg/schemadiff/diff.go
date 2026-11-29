@@ -846,6 +846,9 @@ func alterColumnChanges(table string, live, desired Column) ([]Change, error) {
 				ErrUnsupportedChange, live.Name, formatSequence(after), formatSequence(desired.Sequence))
 		}
 	}
+	if err := checkSerialSequenceType(live, desired); err != nil {
+		return nil, err
+	}
 	// A collation change rewrites the column and rebuilds its indexes —
 	// the engine does not derive it, so a delta fails closed instead of
 	// diffing to silence.
@@ -1006,6 +1009,36 @@ func identitySequenceAfterRetype(live Column, to string) *SequenceOptions {
 		opts.Max = toMax
 	}
 	return declaredSequence(to, opts)
+}
+
+// checkSerialSequenceType refuses a serial column whose owned sequence
+// would keep a different type than the desired serial's. PostgreSQL never
+// retypes a serial's sequence: ALTER COLUMN ... TYPE leaves it as it was, and
+// so does the copy-and-swap cutover, which only re-owns it. A serial widened
+// to bigint would then stop issuing values at the integer limit while the
+// file says bigserial, so the difference fails closed with the statement
+// that converges it. The sequence's type is its declared one, or the
+// column's when the sequence is at its column type's defaults.
+func checkSerialSequenceType(live, desired Column) error {
+	if !live.SequenceOwned || !desired.SequenceOwned || desired.Identity != IdentityNone {
+		return nil
+	}
+	have, want := sequenceType(live), sequenceType(desired)
+	if have == want {
+		return nil
+	}
+	return unsupported(CauseSerialSequenceType,
+		"%w: column %q owns a sequence of type %s, but the desired column's sequence is %s, and changing the column's type never retypes its sequence; run ALTER SEQUENCE %s AS %s on the target first",
+		ErrUnsupportedChange, live.Name, have, want, live.SequenceName, want)
+}
+
+// sequenceType is the type of the sequence a column owns: the declared
+// one, or the column's own when the declaration is at its defaults.
+func sequenceType(c Column) string {
+	if c.Sequence != nil {
+		return c.Sequence.Type
+	}
+	return c.Type
 }
 
 // integerTypeRange returns the smallest and largest value of an integer

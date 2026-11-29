@@ -5,6 +5,7 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"math"
 	"os"
 	"slices"
 	"strings"
@@ -109,6 +110,10 @@ func TestDiffRefusalsCarryTheirCause(t *testing.T) {
 		{"collation change", func(*Model) {}, func(m *Model) { m.Columns[1].Collation = `"C"` }, CauseCollationChange},
 		{"identity change", func(*Model) {}, func(m *Model) { m.Columns[0].Identity = IdentityAlways }, CauseIdentity},
 		{"generated change", func(*Model) {}, func(m *Model) { m.Columns[1].Generated = true; m.Columns[1].Default = "'x'::text" }, CauseGenerated},
+		{"serial sequence type", func(m *Model) {
+			m.Columns[0].SequenceOwned, m.Columns[0].SequenceName = true, "events_id_seq"
+			m.Columns[0].Sequence = &SequenceOptions{Type: "integer", Start: 1, Increment: 1, Min: 1, Max: math.MaxInt32, Cache: 1}
+		}, func(m *Model) { m.Columns[0].SequenceOwned = true }, CauseSerialSequenceType},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
