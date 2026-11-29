@@ -1,14 +1,17 @@
 package schemachange_test
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"math"
 	"testing"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/block/pg-sprite/internal/testutil"
 	"github.com/block/pg-sprite/pkg/checkpoint"
 	"github.com/block/pg-sprite/pkg/copier"
 	"github.com/block/pg-sprite/pkg/preflight"
@@ -40,10 +43,86 @@ func TestCheckCopySwapAdmitsFinishingACommittedSwapOnATightVolume(t *testing.T) 
 	f.createOrders(t)
 	const alter = `ALTER TABLE %s.orders DROP COLUMN note`
 	sourceOID := f.relationOID(t, "orders")
+	s := f.commitSwapByHand(t, alter)
 
-	// The run up to and including the swap, by hand, with the row saved
-	// the way the Runner saves it before calling Cutover: a crash right
-	// after the swap's commit leaves exactly this.
+	env := preflight.CopySwapEnvironment{FreeDiskBytes: tightVolume}
+	_, err := preflight.CheckCopySwap(t.Context(), f.pool, f.schema, "orders", env)
+	envErr, ok := errors.AsType[*preflight.CopySwapEnvironmentError](err)
+	require.True(t, ok, "a fresh run on the tight volume is a disk refusal: %v", err)
+	assert.Equal(t, preflight.CopySwapCauseDiskHeadroom, envErr.Cause)
+
+	target, err := schemachange.CheckCopySwap(t.Context(), f.pool, f.store, f.schema, "orders", env, schemachange.CopySwapResume)
+	require.NoError(t, err, "finishing a committed swap is asked for no disk")
+
+	result, err := f.runner(t, schemachange.RunOptions{}).Run(t.Context(), f.pool, target, f.alter(t, alter))
+	require.NoError(t, err)
+	assert.Equal(t, checkpoint.PhaseDone, result.Checkpoint.Phase)
+	assert.Equal(t, checkpoint.PhaseDone, f.inspectRow(t, "orders").Phase)
+	assert.Zero(t, result.Verification, "a resume past the swap copies and verifies nothing")
+	assert.True(t, result.FinishedEarlierSwap, "the run only finished the earlier run's swap")
+	assert.True(t, result.SwapProven, "the swap was re-derived from the catalog")
+	assert.Equal(t, s.built.ShadowOID(), result.Swapped.LiveOID)
+	assert.Equal(t, sourceOID, result.Swapped.OldOID)
+	assert.True(t, result.OldTableDropped)
+	assert.False(t, f.relationExists(t, schemachange.OldName(f.schema, "orders")), "the retained source was dropped, freeing its space")
+	assert.False(t, f.hasColumn(t, "orders", "note"))
+}
+
+// Finishing a committed swap renames no extended-statistics object: it
+// drops the retained source. After the swap of
+//
+//	ALTER TABLE orders DROP COLUMN note
+//
+// committed on a table an ordinary role owns, another role adds a
+// statistics object to the new table,
+//
+//	CREATE STATISTICS orders_extra_stat (dependencies) ON qty, sku FROM orders
+//	ALTER STATISTICS orders_extra_stat OWNER TO <other role>
+//
+// which the table's owner cannot rename, so a fresh run is refused for
+// the statistics renames' grants, while the resume that only finishes the
+// swap is admitted.
+func TestCheckCopySwapDoesNotAskFinishingACommittedSwapForStatisticsAccess(t *testing.T) {
+	sf, role := newShadowFixtureWithRole(t)
+	store, err := checkpoint.NewStore(sf.pool, checkpoint.Options{})
+	require.NoError(t, err)
+	f := runnerFixture{shadowFixture: sf, store: store}
+	f.createOrders(t)
+	owner := pgx.Identifier{role}.Sanitize()
+	f.exec(t, `GRANT USAGE, CREATE ON SCHEMA %s TO `+owner)
+	f.exec(t, `ALTER TABLE %s.orders OWNER TO `+owner)
+	f.exec(t, `ALTER STATISTICS %s.orders_qty_sku_stat OWNER TO `+owner)
+	f.commitSwapByHand(t, `ALTER TABLE %s.orders DROP COLUMN note`)
+
+	other := pgx.Identifier{testutil.NewRole(t, f.pool, "NOLOGIN")}.Sanitize()
+	t.Cleanup(func() {
+		if _, err := f.pool.Exec(context.WithoutCancel(t.Context()), `DROP OWNED BY `+other); err != nil {
+			t.Logf("drop what %s owns: %v", other, err)
+		}
+	})
+	f.exec(t, `
+		CREATE STATISTICS %s.orders_extra_stat (dependencies)
+		ON qty, sku
+		FROM %s.orders`)
+	f.exec(t, `ALTER STATISTICS %s.orders_extra_stat OWNER TO `+other)
+
+	env := preflight.CopySwapEnvironment{FreeDiskBytes: testutil.UnlimitedDisk}
+	_, err = preflight.CheckCopySwap(t.Context(), f.pool, f.schema, "orders", env)
+	var privErr *preflight.PrivilegeError
+	require.ErrorAs(t, err, &privErr, "a fresh run renames orders_extra_stat as the table's owner, which does not own it")
+	assert.Equal(t, preflight.TierCopyAndSwap, privErr.Tier)
+
+	_, err = schemachange.CheckCopySwap(t.Context(), f.pool, f.store, f.schema, "orders", env, schemachange.CopySwapResume)
+	require.NoError(t, err, "finishing the committed swap renames nothing")
+}
+
+// commitSwapByHand runs alter on orders up to and including the swap, by
+// hand, with the row saved the way the Runner saves it before calling
+// Cutover: a crash right after the swap's commit leaves exactly this, a
+// cutover row and the retained source still on the volume. It returns the
+// staged run.
+func (f runnerFixture) commitSwapByHand(t *testing.T, alter string) staged {
+	t.Helper()
 	lock := f.lock(t, "orders")
 	s := f.stageUnder(t, lock, "orders", alter)
 	proof, err := json.Marshal(s.built)
@@ -64,28 +143,7 @@ func TestCheckCopySwapAdmitsFinishingACommittedSwapOnATightVolume(t *testing.T) 
 	require.NoError(t, err)
 	require.NoError(t, lock.Release(t.Context()))
 	require.True(t, f.relationExists(t, schemachange.OldName(f.schema, "orders")), "the retained source is still on the volume")
-
-	env := preflight.CopySwapEnvironment{FreeDiskBytes: tightVolume}
-	_, err = preflight.CheckCopySwap(t.Context(), f.pool, f.schema, "orders", env)
-	envErr, ok := errors.AsType[*preflight.CopySwapEnvironmentError](err)
-	require.True(t, ok, "a fresh run on the tight volume is a disk refusal: %v", err)
-	assert.Equal(t, preflight.CopySwapCauseDiskHeadroom, envErr.Cause)
-
-	target, err := schemachange.CheckCopySwap(t.Context(), f.pool, f.store, f.schema, "orders", env, schemachange.CopySwapResume)
-	require.NoError(t, err, "finishing a committed swap is asked for no disk")
-
-	result, err := f.runner(t, schemachange.RunOptions{}).Run(t.Context(), f.pool, target, f.alter(t, alter))
-	require.NoError(t, err)
-	assert.Equal(t, checkpoint.PhaseDone, result.Checkpoint.Phase)
-	assert.Equal(t, checkpoint.PhaseDone, f.inspectRow(t, "orders").Phase)
-	assert.Zero(t, result.Verification, "a resume past the swap copies and verifies nothing")
-	assert.True(t, result.FinishedEarlierSwap, "the run only finished the earlier run's swap")
-	assert.True(t, result.SwapProven, "the swap was re-derived from the catalog")
-	assert.Equal(t, s.built.ShadowOID(), result.Swapped.LiveOID)
-	assert.Equal(t, sourceOID, result.Swapped.OldOID)
-	assert.True(t, result.OldTableDropped)
-	assert.False(t, f.relationExists(t, schemachange.OldName(f.schema, "orders")), "the retained source was dropped, freeing its space")
-	assert.False(t, f.hasColumn(t, "orders", "note"))
+	return s
 }
 
 // A run stopped right after its cutover save, before the swap ran, also

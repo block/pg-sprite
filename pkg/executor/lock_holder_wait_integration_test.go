@@ -244,3 +244,49 @@ func TestExecuteDropTableWaitsOutsideTheLockQueueWhileAReaderHoldsTheTable(t *te
 	require.NoError(t, awaitRun(t, done))
 	assert.False(t, relationExists(t, pool, schema, "t"))
 }
+
+// A reviewed table drop reports its wait outside the lock queue to progress
+// while a reader holds the table, naming the reader, so an operator can see
+// what the drop waits for and cancel it. Cancelling the drop during that wait
+// ends it before it requests the table's lock: the table is still there after
+// the reader ends, and the step finishes as failed with context.Canceled.
+func TestExecuteDropTableWithProgressCancelledWhileAReaderHoldsTheTableKeepsTheTable(t *testing.T) {
+	pool, schema := newPool(t)
+	createCounterTable(t, pool, schema)
+	definition := plannedTableDefinition(t, pool, schema, "t")
+	reader, readerPID := openReader(t, pool, schema)
+	tracker, err := progress.NewTracker(progress.WallClock{})
+	require.NoError(t, err)
+
+	wide := executor.Budget{LockTimeout: 2 * time.Second, StatementTimeout: 5 * time.Second}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	var workers sync.WaitGroup
+	workers.Go(func() {
+		done <- executor.ExecuteDropTableWithProgress(ctx, pool, schema, "t", definition, wide, executor.DefaultRetryPolicy(), tracker)
+	})
+	t.Cleanup(workers.Wait)
+
+	var wait *progress.LockHolderWait
+	require.Eventually(t, func() bool {
+		snap, err := tracker.Progress(t.Context())
+		if err != nil {
+			return false
+		}
+		wait = snap.Detail.LockHolderWait
+		return wait != nil
+	}, holderWaitDeadline, 50*time.Millisecond, "progress reports the drop's wait for the reader")
+	assert.Equal(t, uint32(readerPID), wait.PID)
+	assert.Equal(t, schema+".t", wait.Table)
+	assert.Equal(t, executor.DefaultHolderWait, wait.Limit)
+
+	cancel()
+	require.ErrorIs(t, awaitRun(t, done), context.Canceled)
+	require.NoError(t, reader.Rollback(t.Context()))
+	assert.True(t, relationExists(t, pool, schema, "t"), "a cancelled drop leaves the table")
+	snap, err := tracker.Progress(t.Context())
+	require.NoError(t, err)
+	assert.Nil(t, snap.Detail.LockHolderWait, "the wait leaves progress once the drop ends")
+	assert.Equal(t, progress.PhaseFailed, snap.Phase)
+}

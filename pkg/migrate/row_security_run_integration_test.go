@@ -12,9 +12,11 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/block/pg-sprite/internal/testutil"
 	"github.com/block/pg-sprite/pkg/checkpoint"
 	"github.com/block/pg-sprite/pkg/dbconn"
 	"github.com/block/pg-sprite/pkg/executor"
+	"github.com/block/pg-sprite/pkg/preflight"
 	"github.com/block/pg-sprite/pkg/schemachange"
 	"github.com/block/pg-sprite/pkg/statement"
 	"github.com/block/pg-sprite/pkg/verdict"
@@ -305,8 +307,9 @@ func TestRunReviewedCreateWithRowSecurityCreatesTheTableWithItsPolicy(t *testing
 // standing. The table is gone, but its checkpoint row still records the
 // stopped run, so the name is not free of the run: the reviewed create,
 // though it matches the preview, is refused with copy-and-swap-run-stopped,
-// read under the table's lock, and nothing is created. The row is left for
-// the operator to finish or discard.
+// read under the table's lock, and nothing is created. The row, the shadow,
+// and the stopped run's hold are left for the operator to clear by hand,
+// since finishing or discarding the run resolves the table first.
 func TestRunReviewedCreateWithRowSecurityRefusesOverAStoppedRunOnADroppedTable(t *testing.T) {
 	f := newCopySwapFixture(t)
 	f.createOrders(t)
@@ -370,5 +373,59 @@ func TestRunReviewedCreateWithRowSecurityRefusesADifferentReview(t *testing.T) {
 	assert.False(t, v.TableCreated)
 	assert.Empty(t, v.ExecutedSQL)
 	assert.False(t, f.relationExists(t, "orders"), "nothing was created")
+	f.requireTableLockFree(t)
+}
+
+// The create was previewed while orders was absent, and then a table took
+// the name. The reviewed create no longer describes the change, so it fails
+// as row-security-plan-changed, as a stale review does, and its error also
+// matches preflight.ErrRelationExists, which is how a host tells the two
+// apart and sends the change to the existing table instead. The table that
+// took the name is left as it was.
+func TestRunReviewedCreateWithRowSecurityRefusesATableThatNowExists(t *testing.T) {
+	f := newCopySwapFixture(t)
+	reviewed := f.previewOrdersCreate(t)
+	f.exec(t, `CREATE TABLE {schema}.orders (
+		id bigint PRIMARY KEY
+	)`)
+
+	v, err := RunReviewedCreateWithRowSecurity(t.Context(), f.pool, f.ordersReadersRequest(t), reviewed, f.rowSecurityOptions())
+	require.ErrorIs(t, err, executor.ErrRowSecurityPlanChanged)
+	require.ErrorIs(t, err, preflight.ErrRelationExists)
+	assert.Equal(t, verdict.OutcomeFailed, v.Outcome, v.Detail)
+	assert.Equal(t, string(executor.CodeRowSecurityPlanChanged), v.Code)
+	assert.False(t, v.TableCreated)
+	assert.Empty(t, v.ExecutedSQL)
+	enabled, policies := f.ordersRowSecurity(t, f.pool)
+	assert.False(t, enabled, "the table that took the name is left as it was")
+	assert.Empty(t, policies)
+	f.requireTableLockFree(t)
+}
+
+// With Options.CreateOwner set, the reviewed create makes the table as that
+// role, the owner the preview was rendered for. The owner is not part of the
+// compared sequence, and it decides who the table's policies exempt, so the
+// door must carry it to the executor rather than create as the session role.
+func TestRunReviewedCreateWithRowSecurityCreatesTheTableAsTheOptionsOwner(t *testing.T) {
+	f := newCopySwapFixture(t)
+	owner := testutil.NewRole(t, f.pool, "NOLOGIN")
+	f.exec(t, `GRANT USAGE, CREATE ON SCHEMA {schema} TO `+pgx.Identifier{owner}.Sanitize())
+	opts := f.rowSecurityOptions()
+	opts.CreateOwner = owner
+	req := f.ordersReadersRequest(t)
+	plan, err := executor.PreviewDesiredCreateWithRowSecurity(t.Context(), f.pool, f.schema, owner, req.Desired, opts.Budget.Brief)
+	require.NoError(t, err)
+
+	v, err := RunReviewedCreateWithRowSecurity(t.Context(), f.pool, req, plan.Statements, opts)
+	require.NoError(t, err)
+	require.Equal(t, verdict.OutcomeExecuted, v.Outcome, "%s: %s", v.Reason, v.Detail)
+
+	var actual string
+	require.NoError(t, f.pool.QueryRow(t.Context(), `
+		SELECT tableowner
+		FROM pg_catalog.pg_tables
+		WHERE schemaname = $1
+		  AND tablename = 'orders'`, f.schema).Scan(&actual))
+	assert.Equal(t, owner, actual)
 	f.requireTableLockFree(t)
 }

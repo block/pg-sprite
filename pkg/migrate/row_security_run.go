@@ -40,7 +40,11 @@ var (
 //     discard, or another row security change at work on the table — ends
 //     the call at once in a failed verdict, with an error matching
 //     *dbconn.TableLockHeldError beside it and nothing executed, as [Run]
-//     reports a copy-and-swap run that finds the lock held.
+//     reports a copy-and-swap run that finds the lock held. A lock session
+//     that cannot read when it started is refused before the lock is
+//     taken, in a failed verdict coded table-lock-unconfirmed with an
+//     error matching dbconn.ErrSessionStartHidden beside it, nothing
+//     locked or executed.
 //   - Holding the lock, it reads the table's checkpoint row as [Run] does,
 //     and a copy-and-swap run stopped on the table refuses the change with
 //     cause copy-and-swap-run-stopped, the verdict
@@ -100,11 +104,15 @@ func RunReviewedRowSecurity(ctx context.Context, pool *pgxpool.Pool, req RowSecu
 // then its row security, must be exactly reviewed, in order and with
 // duplicates, or the call fails with executor.ErrRowSecurityPlanChanged and
 // nothing is created. The reviewed sequence is
-// executor.PreviewDesiredCreateWithRowSecurity's. A table at the name fails
-// the same way and is never converged in its place: send the reviewed change
-// to an existing table through [RunReviewedRowSecurity]. The table is owned
-// by Options.CreateOwner when that is set, which must be the owner the
-// preview used, since the owner is not part of the compared sequence.
+// executor.PreviewDesiredCreateWithRowSecurity's. The sequence always holds
+// the CREATE TABLE, so an empty or nil reviewed is always refused: unlike
+// [RunReviewedRowSecurity], there is no no-op for it to authorize. A table
+// at the name fails the same way and is never converged in its place; the
+// error then also matches preflight.ErrRelationExists, which tells it apart
+// from a stale review: preview and run the change against the existing
+// table through [RunReviewedRowSecurity] instead. The table is owned by
+// Options.CreateOwner when that is set, which must be the owner the preview
+// used, since the owner is not part of the compared sequence.
 //
 // The table's advisory lock, the stopped-run check under it, the wiring, and
 // the result are [RunRowSecurity]'s. The lock is keyed on the table's name,
@@ -114,7 +122,10 @@ func RunReviewedRowSecurity(ctx context.Context, pool *pgxpool.Pool, req RowSecu
 // stopped run, and its shadow or slot may still stand, so it refuses the
 // create with cause copy-and-swap-run-stopped, as it refuses
 // [RunRowSecurity] creating the table and as [AdmitRowSecurityStoppedRun]
-// forecasts; no row creates the table.
+// forecasts; no row creates the table. With the table gone, neither
+// finishing nor discarding that run is open to pg-sprite, since both resolve
+// the table first: the operator drops the run's leftovers by hand, as
+// docs/atomic-row-security.md describes, and the create then runs.
 func RunReviewedCreateWithRowSecurity(ctx context.Context, pool *pgxpool.Pool, req RowSecurityRequest, reviewed []string, opts Options) (verdict.Verdict, error) {
 	return runRowSecurityLocked(ctx, pool, req, rowSecurityReviewedCreate, reviewed, opts)
 }
@@ -161,6 +172,9 @@ func runRowSecurityLocked(ctx context.Context, pool *pgxpool.Pool, req RowSecuri
 	lock, err := dbconn.AcquireTableLock(ctx, opts.Connection, schema, table)
 	if _, held := errors.AsType[*dbconn.TableLockHeldError](err); held {
 		return tableLockHeldVerdict(target, err), fmt.Errorf("migrate: row security on %s: %w", target, err)
+	}
+	if errors.Is(err, dbconn.ErrSessionStartHidden) {
+		return sessionStartHiddenVerdict(target, err), fmt.Errorf("migrate: row security on %s: %w", target, err)
 	}
 	if err != nil {
 		return verdict.Verdict{}, fmt.Errorf("migrate: row security on %s: %w", target, err)
@@ -224,6 +238,28 @@ func tableLockHeldVerdict(table string, err error) verdict.Verdict {
 		Detail: err.Error() + ": a copy-and-swap run, a discard, a partitioned index, key, or foreign key build, or another row security change is at work on the table; " +
 			"nothing was executed; run the change again once it has ended",
 	}
+}
+
+// sessionStartHiddenVerdict is the failed verdict of a change whose lock
+// session cannot read when it started, so the lock it would take could not
+// be confirmed: nothing was locked or executed, and the error names the
+// grant that lets the change run.
+func sessionStartHiddenVerdict(table string, err error) verdict.Verdict {
+	return verdict.Verdict{
+		Table:   table,
+		Outcome: verdict.OutcomeFailed,
+		Code:    string(executor.OutcomeCode(err)),
+		Detail:  err.Error() + "; nothing was locked or executed",
+	}
+}
+
+// sessionStartHiddenDetail is the detail of a partitioned build whose lock
+// session cannot read when it started. The lock is the build's first step,
+// so the build created nothing, and a rerun stops at the same place until
+// the connection or the grant the error names changes.
+func sessionStartHiddenDetail(build string) string {
+	return fmt.Sprintf("the table lock was never taken, so the %s created nothing, and running the same statement again stops here again: %v",
+		build, dbconn.ErrSessionStartHidden)
 }
 
 // releaseRowSecurityLock lets the table's lock go once the change has

@@ -224,6 +224,31 @@ cause `copy-and-swap-run-stopped`; the run's shadow or slot may still stand.
 The table is owned by `Options.CreateOwner`, which must be the owner the
 preview used.
 
+pg-sprite cannot yet finish or discard a stopped run whose table was dropped:
+the run, `pg-sprite discard`, and `Runner.Discard` all resolve the table
+first, and the refusal's advice to run the statement again does not apply.
+Clear the run by hand, with no pg-sprite run on the table in progress:
+
+1. Read the row: `SELECT shadow_table, slot_name, publication_name FROM
+   pgsprite.pgsprite_checkpoint WHERE schema_name = 'public' AND table_name =
+   'orders'`.
+2. Drop the shadow, if it still stands, in the table's schema:
+   `DROP TABLE public.<shadow_table>`.
+3. Delete the row: `DELETE FROM pgsprite.pgsprite_checkpoint WHERE
+   schema_name = 'public' AND table_name = 'orders'`.
+4. For a row that named a slot, run `pg-sprite reap`, which drops the slot
+   and its publication now that no row names them.
+
+The reviewed create then runs.
+
+Two more things a host branches on. A table at the name when the run starts
+refuses with `ErrRowSecurityPlanChanged`, as a stale review does, and the
+error also matches `preflight.ErrRelationExists`; on that one, preview and
+run the change against the existing table through
+`migrate.RunReviewedRowSecurity` instead of previewing the create again. And
+an empty reviewed sequence is never valid here: the create always runs a
+`CREATE TABLE`, so there is no no-op for it to authorize.
+
 The owner is not part of the compared SQL. Pass the same `createOwner` to the
 preview and the run: the table's owner bypasses its policies unless they are
 forced, so a different owner changes who the reviewed policies exempt.

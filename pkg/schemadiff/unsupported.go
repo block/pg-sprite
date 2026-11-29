@@ -29,11 +29,17 @@ const (
 	CauseAddedColumnCollation UnsupportedCause = "added-column-collation"
 	// CauseCollationChange refuses when an existing column's collation differs.
 	CauseCollationChange UnsupportedCause = "collation-change"
+	// CauseColumnStorage refuses when an existing column's compression method
+	// or storage mode differs.
+	CauseColumnStorage UnsupportedCause = "column-storage"
 	// CauseIdentity refuses when an existing column gains or loses identity, or a column
 	// to add declares an identity the plan cannot express.
 	CauseIdentity UnsupportedCause = "identity"
 	// CauseIdentitySequence refuses when an identity's sequence declaration differs.
 	CauseIdentitySequence UnsupportedCause = "identity-sequence"
+	// CauseSerialSequenceType refuses when the sequence a serial column owns
+	// would be of a different type than the desired column's serial creates.
+	CauseSerialSequenceType UnsupportedCause = "serial-sequence-type"
 	// CauseGenerated refuses when an existing column becomes or stops being generated,
 	// changes between stored and virtual, or changes type while generated.
 	CauseGenerated UnsupportedCause = "generated"
@@ -88,8 +94,10 @@ func UnsupportedCauses() []UnsupportedCause {
 		CauseSerialDefault,
 		CauseAddedColumnCollation,
 		CauseCollationChange,
+		CauseColumnStorage,
 		CauseIdentity,
 		CauseIdentitySequence,
+		CauseSerialSequenceType,
 		CauseGenerated,
 		CauseGeneratedCheckName,
 		CauseEnumTypeMissing,

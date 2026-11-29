@@ -6,6 +6,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/block/pg-sprite/pkg/router"
 	"github.com/block/pg-sprite/pkg/statement"
 	"github.com/block/pg-sprite/pkg/verdict"
 )
@@ -78,6 +79,39 @@ func TestAdmitCopySwapPartitioningNeedsTheResolvedSchemaForAnUnqualifiedTarget(t
 	st := parseStatement(t, "ALTER TABLE events ALTER COLUMN note TYPE varchar(10)")
 
 	_, refused, err := AdmitCopySwapPartitioning(t.Context(), nil, st, "")
+
+	require.ErrorIs(t, err, errAdmissionSchemaUnknown)
+	assert.False(t, refused)
+}
+
+// The closed-route gate the dry run and the run share refuses a statement
+// the router sends to copy-and-swap while the route is closed, unless the
+// route is opened or Force sends it native. A statement that resumes a
+// stopped copy-and-swap run goes back to the route however it routes now,
+// so it is refused while the route is closed whatever its routing, and
+// Force does not lift that: the resume returns to its route.
+func TestRefusesClosedCopySwapTruthTable(t *testing.T) {
+	cs := router.Statement{Disposition: router.DispositionExecute, Backend: router.BackendCopyAndSwap}
+	native := router.Statement{Disposition: router.DispositionExecute, Backend: router.BackendNative}
+	open := Options{CopySwap: CopySwapOptions{Enabled: true}}
+
+	assert.True(t, refusesClosedCopySwap(cs, false, Options{}), "routed to the closed route")
+	assert.False(t, refusesClosedCopySwap(cs, false, open), "route opened")
+	assert.False(t, refusesClosedCopySwap(cs, false, Options{Force: "s.t"}), "forced native")
+	assert.False(t, refusesClosedCopySwap(native, false, Options{}), "a native statement is not the route's")
+	assert.True(t, refusesClosedCopySwap(native, true, Options{}), "a resume goes back to the closed route however it routes now")
+	assert.False(t, refusesClosedCopySwap(native, true, open), "a resume under the opened route")
+	assert.True(t, refusesClosedCopySwap(cs, true, Options{Force: "s.t"}), "a resume ignores Force: it returns to its route")
+}
+
+// An unqualified target cannot be read for a stopped run without the
+// schema the plan resolved it to, so the route gate returns an error
+// before it reads anything and decides nothing.
+func TestAdmitCopySwapRouteNeedsTheResolvedSchemaForAnUnqualifiedTarget(t *testing.T) {
+	st := parseStatement(t, "ALTER TABLE orders ALTER COLUMN qty TYPE bigint")
+	rs := router.Statement{Disposition: router.DispositionExecute, Backend: router.BackendCopyAndSwap}
+
+	_, refused, err := AdmitCopySwapRoute(t.Context(), nil, st, "", "orders", rs, Options{})
 
 	require.ErrorIs(t, err, errAdmissionSchemaUnknown)
 	assert.False(t, refused)

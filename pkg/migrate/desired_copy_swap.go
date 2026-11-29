@@ -42,18 +42,18 @@ import (
 // ErrCopySwapConnectionRequired, wired to another database than the pool,
 // which is a CopySwapConnectionMismatchError, a pool whose sessions cannot
 // read when they started, which wraps dbconn.ErrSessionStartHidden, a pool smaller than
-// CopySwapMinConns, which wraps executor.ErrPoolTooSmall, or a preflight
-// that could not finish — is a failed result carrying the plan and no verdict, with
-// its error. Nothing has executed in either case and the detail says so.
+// CopySwapMinConns, which wraps executor.ErrPoolTooSmall, a preflight
+// that could not finish, or a shape refusal that lists a cause outside the
+// closed set, which wraps executor.ErrInvariantViolation — is a failed
+// result carrying the plan and no verdict, with its error. Nothing has
+// executed in either case and the detail says so.
 func admitCopySwap(ctx context.Context, pool *pgxpool.Pool, report plan.Report, opts Options) (DesiredResult, bool, error) {
 	first, routed := firstCopySwapStatement(report)
 	if !routed {
 		return DesiredResult{}, true, nil
 	}
-	if !opts.CopySwap.Enabled {
-		return DesiredResult{Plan: report}.refused(copySwapNotEnabledRefusal(), fmt.Sprintf(
-			"planned statement %d (%s) routes to copy-and-swap, which is not enabled for this run: %s",
-			first+1, report.Statements[first].SQL, copySwapNotEnabledDetail)), false, nil
+	if refusal, admitted := AdmitPlanCopySwapRoute(report, opts); !admitted {
+		return refusal, false, nil
 	}
 	stopped := func(what string, err error) (DesiredResult, bool, error) {
 		return DesiredResult{
@@ -82,12 +82,12 @@ func admitCopySwap(ctx context.Context, pool *pgxpool.Pool, report plan.Report, 
 	if err != nil {
 		return stopped("the route's checkpoint store could not be opened", err)
 	}
-	_, err = checkCopySwap(ctx, pool, store, report.Schema, report.Table, opts.CopySwap)
-	if err == nil {
+	_, preflightErr := checkCopySwap(ctx, pool, store, report.Schema, report.Table, opts.CopySwap)
+	if preflightErr == nil {
 		return DesiredResult{}, true, nil
 	}
-	noLogicalDecoding := preflight.CopySwapRefusalCauseOf(err) == preflight.CopySwapCauseLogicalDecodingUnavailable
-	r, detail, err := classifyCopySwapPreflight(err)
+	noLogicalDecoding := preflight.CopySwapRefusalCauseOf(preflightErr) == preflight.CopySwapCauseLogicalDecodingUnavailable
+	r, detail, err := classifyCopySwapPreflight(preflightErr)
 	if err != nil {
 		return stopped("the route's preflight could not finish", err)
 	}
@@ -98,7 +98,38 @@ func admitCopySwap(ctx context.Context, pool *pgxpool.Pool, report plan.Report, 
 		detail += fmt.Sprintf("; to run offline instead, blocking the table's writes until each swap, run each planned statement with migrate --alter --block-writes %s.%s",
 			report.Schema, report.Table)
 	}
-	return refuseCopySwapPlan(report, first, r, detail), false, nil
+	refusal, err := refuseCopySwapPlan(report, first, preflightErr, r, detail)
+	if err != nil {
+		return stopped("the route's preflight refused the table with a cause outside the closed set", err)
+	}
+	return refusal, false, nil
+}
+
+// AdmitPlanCopySwapRoute is the gate desired-state admission asks first of
+// a plan the router sends in part through copy-and-swap: while opts keep
+// the route closed (CopySwapOptions.Enabled unset), the plan is refused
+// whole, native statements included, with reason copy-and-swap-refused and
+// cause copy-and-swap-not-enabled, naming the first routed statement,
+// before anything is read or runs. [RunDesired] asks it before the route's
+// preflight; a desired-state dry run asks it with the options the run would
+// take, so its preview cannot report as executable a plan that routes a
+// statement to copy-and-swap and that the run refuses for it. It keys on
+// the routing alone and reads no stopped run. Of opts it reads only
+// CopySwap.Enabled, so a host that decides the route at plan time may pass
+// Options{CopySwap: CopySwapOptions{Enabled: enabled}} and nothing else.
+// A plan with no copy-and-swap statement is admitted. The boolean is false
+// when it refuses, as for [AdmitPlan].
+func AdmitPlanCopySwapRoute(report plan.Report, opts Options) (DesiredResult, bool) {
+	first, routed := firstCopySwapStatement(report)
+	if !routed {
+		return DesiredResult{}, true
+	}
+	if opts.CopySwap.Enabled {
+		return DesiredResult{}, true
+	}
+	return DesiredResult{Plan: report}.refused(copySwapNotEnabledRefusal(), fmt.Sprintf(
+		"planned statement %d (%s) routes to copy-and-swap, which is not enabled for this run: %s",
+		first+1, report.Statements[first].SQL, copySwapNotEnabledDetail)), false
 }
 
 // AdmitPlanCopySwapPartitioning is [AdmitCopySwapPartitioning] for a
@@ -108,7 +139,8 @@ func admitCopySwap(ctx context.Context, pool *pgxpool.Pool, report plan.Report, 
 // gives when the route's preflight refuses the table at admission — reason
 // copy-and-swap-refused, cause copy-and-swap-partitioned (or the unlogged or
 // forced row security cause the preflight decides first), the plan
-// carried — read from the live catalog on pool. It is how a desired-state dry run
+// carried, and Causes listing every shape cause the table has — read from
+// the live catalog on pool. It is how a desired-state dry run
 // learns that refusal instead of previewing a plan the run turns down; like
 // [AdmitCopySwapPartitioning] it claims nothing else the run's admission
 // decides. A plan with no copy-and-swap statement, which a plan that
@@ -121,23 +153,40 @@ func AdmitPlanCopySwapPartitioning(ctx context.Context, pool *pgxpool.Pool, repo
 	if !routed {
 		return DesiredResult{}, true, nil
 	}
-	err := preflight.CheckCopySwapPartitioning(ctx, pool, report.Schema, report.Table)
-	if err == nil {
+	preflightErr := preflight.CheckCopySwapPartitioning(ctx, pool, report.Schema, report.Table)
+	if preflightErr == nil {
 		return DesiredResult{}, true, nil
 	}
-	r, detail, err := classifyCopySwapPreflight(err)
+	r, detail, err := classifyCopySwapPreflight(preflightErr)
 	if err != nil {
 		return DesiredResult{}, false, fmt.Errorf("planned statement %d routes to copy-and-swap: %w", first+1, err)
 	}
-	return refuseCopySwapPlan(report, first, r, detail), false, nil
+	refusal, err := refuseCopySwapPlan(report, first, preflightErr, r, detail)
+	if err != nil {
+		return DesiredResult{}, false, fmt.Errorf("planned statement %d routes to copy-and-swap: %w", first+1, err)
+	}
+	return refusal, false, nil
 }
 
 // refuseCopySwapPlan is the whole-plan refusal for a table the route's
 // preflight refused, naming the first planned statement that routes to it.
-func refuseCopySwapPlan(report plan.Report, first int, r verdict.Refusal, detail string) DesiredResult {
-	return DesiredResult{Plan: report}.refused(r, fmt.Sprintf(
+// A refusal for the table's shape lists every shape cause, as the
+// imperative verdict does; a cause outside the closed set is an invariant
+// violation, and nothing is refused.
+func refuseCopySwapPlan(report plan.Report, first int, preflightErr error, r verdict.Refusal, detail string) (DesiredResult, error) {
+	result := DesiredResult{Plan: report}.refused(r, fmt.Sprintf(
 		"planned statement %d (%s) routes to copy-and-swap, whose preflight refused the table: %s; nothing was executed",
 		first+1, report.Statements[first].SQL, detail))
+	shape, ok := errors.AsType[*preflight.UnsupportedCopySwapShapeError](preflightErr)
+	if !ok {
+		return result, nil
+	}
+	causes, err := copySwapShapeCauses(shape.Causes)
+	if err != nil {
+		return DesiredResult{}, err
+	}
+	result.Causes = causes
+	return result, nil
 }
 
 // firstCopySwapStatement returns the position of the first planned

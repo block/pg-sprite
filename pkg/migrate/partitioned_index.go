@@ -178,6 +178,8 @@ func partitionedIndexDetail(rep executor.PartitionedIndexReport) string {
 // detail therefore claims neither that nothing changed nor what remains; it
 // says earlier steps may have committed and how to find out, and that running
 // the same statement again resumes from whatever the build had finished.
+// A lock session that cannot read when it started stops the build before
+// its lock is taken, so that detail says the build created nothing.
 func partitionedIndexFailureVerdict(st statement.Statement, err error) verdict.Verdict {
 	v := verdict.Verdict{
 		Outcome:   verdict.OutcomeFailed,
@@ -188,6 +190,10 @@ func partitionedIndexFailureVerdict(st statement.Statement, err error) verdict.V
 	if _, commitUnknown := errors.AsType[*executor.CommitOutcomeUnknownError](err); commitUnknown {
 		v.Detail = fmt.Sprintf("outcome unknown: a COMMIT did not return success, so whether the last step of the partitioned index build committed "+
 			"cannot be established from the client; inspect the indexes of %s and its partitions, then run the same statement again to resume", v.Table)
+		return v
+	}
+	if errors.Is(err, dbconn.ErrSessionStartHidden) {
+		v.Detail = sessionStartHiddenDetail("partitioned index build")
 		return v
 	}
 	if detail, dataFault := partitionedIndexDataFaultDetail(v.Table, err); dataFault {
