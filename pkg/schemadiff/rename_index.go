@@ -139,11 +139,13 @@ type heldDrops struct {
 	// desired is the desired table, whose indexes and keys may serve the
 	// lookups of an index the plan drops.
 	desired Model
+	// lookups keeps lookupKeeper's answer for each drop it was asked about.
+	lookups map[lookupQuery]lookupAnswer
 }
 
 // holds reports whether ch is a drop that waits: a unique index or unique
-// constraint when the plan adds uniqueness, an index whose lookups an index
-// or key the plan builds serves, a foreign key when the plan adds one, a
+// constraint when the plan adds uniqueness, an index or unique constraint
+// whose lookups an index or key the plan builds serves, a foreign key when the plan adds one, a
 // CHECK when the plan adds or changes one, or a constraint the desired table
 // adds again under another name. A drop whose name the desired table reuses
 // never waits, since it clears that name.
@@ -157,20 +159,27 @@ func (h heldDrops) holds(ch Change) bool {
 		if !ok {
 			return false
 		}
-		if isUniqueIndex(ix) {
-			return h.uniqueness
+		if isUniqueIndex(ix) && h.uniqueness {
+			return true
 		}
-		keeper, built := h.lookupKeeper(ch, true)
-		return keeper != "" && built
+		return h.buildsLookupKeeper(ch)
 	case DroppedConstraint:
 		con, ok := h.liveCons[ch.Drops.Name]
 		if !ok || con.Primary {
 			return false
 		}
 		return (h.uniqueness && isUniqueConstraint(con)) || (h.foreignKeys && con.ForeignKey) ||
-			(h.checks && isCheckConstraint(con)) || h.renamedRules[con.Def]
+			(h.checks && isCheckConstraint(con)) || h.renamedRules[con.Def] ||
+			(isUniqueConstraint(con) && h.buildsLookupKeeper(ch))
 	}
 	return false
+}
+
+// buildsLookupKeeper reports whether the plan builds the index or key that
+// serves the lookups of the index ch drops, so ch waits for that build.
+func (h heldDrops) buildsLookupKeeper(ch Change) bool {
+	keeper, built := h.lookupKeeper(ch, true)
+	return keeper != "" && built
 }
 
 // dropsForeignKey reports whether ch drops a live foreign key.

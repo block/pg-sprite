@@ -187,9 +187,9 @@ type Statement struct {
 	// Explanatory: the fingerprint covers the statements that build the
 	// object it names, not this field.
 	UniquenessKeptBy string `json:"uniqueness_kept_by,omitempty"`
-	// LookupsKeptBy is set on a diff-derived DROP INDEX of an index that is
-	// not unique when another index or key of the desired table answers
-	// every lookup the dropped one answers and is in place before the drop
+	// LookupsKeptBy is set on a diff-derived drop of an index, unique or
+	// not, or of a unique constraint, when another index or key of the
+	// desired table answers every lookup the dropped one's index answers and is in place before the drop
 	// runs (see schemadiff.Change.LookupsKeptBy). It names that index or
 	// constraint, so a reviewer reads that queries keep an index to use.
 	// The drop still removes an object, so it stays destructive.

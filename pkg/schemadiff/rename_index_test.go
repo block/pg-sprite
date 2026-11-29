@@ -146,16 +146,58 @@ func TestDiffDropsAUniquenessOnlyAfterItsReplacement(t *testing.T) {
 			"the old uniqueness waits for the changed constraint: %v", sqls(changes))
 	})
 
-	t.Run("a unique index the file removes outright drops first", func(t *testing.T) {
+	t.Run("a unique index the file relaxes to a plain index waits for its lookups", func(t *testing.T) {
 		live, desired := base(), base()
 		live.Indexes = []Index{{Name: "events_name_uq", Def: "CREATE UNIQUE INDEX events_name_uq ON events USING btree (name)"}}
 		desired.Indexes = []Index{{Name: "events_name_idx", Def: "CREATE INDEX events_name_idx ON events USING btree (name)"}}
 		changes, err := Diff("public", live, desired)
 		require.NoError(t, err)
+		require.Equal(t, []string{
+			`CREATE INDEX events_name_idx ON public.events USING btree (name)`,
+			`DROP INDEX "public"."events_name_uq"`,
+		}, sqls(changes), "the plain index serves the unique index's lookups, so the drop waits for it")
+		assert.Equal(t, "events_name_idx", changes[1].LookupsKeptBy)
+		assert.Empty(t, changes[1].UniquenessKeptBy, "a plain index keeps no rule")
+	})
+
+	t.Run("a unique constraint the file relaxes to a plain index waits for its lookups", func(t *testing.T) {
+		live, desired := base(), base()
+		live.Constraints = append(live.Constraints, Constraint{Name: "events_name_key", Def: "UNIQUE (name)"})
+		live.Indexes = nil
+		desired.Indexes = []Index{{Name: "events_name_idx", Def: "CREATE INDEX events_name_idx ON events USING btree (name)"}}
+		changes, err := Diff("public", live, desired)
+		require.NoError(t, err)
+		require.Equal(t, []string{
+			`CREATE INDEX events_name_idx ON public.events USING btree (name)`,
+			`ALTER TABLE "public"."events" DROP CONSTRAINT "events_name_key"`,
+		}, sqls(changes), "the plain index serves the constraint's lookups, so the drop waits for it")
+		assert.Equal(t, "events_name_idx", changes[1].LookupsKeptBy)
+	})
+
+	t.Run("a unique constraint with INCLUDE columns drops first", func(t *testing.T) {
+		live, desired := base(), base()
+		live.Constraints = append(live.Constraints, Constraint{Name: "events_name_key", Def: "UNIQUE (name) INCLUDE (id)"})
+		live.Indexes = nil
+		desired.Indexes = []Index{{Name: "events_name_idx", Def: "CREATE INDEX events_name_idx ON events USING btree (name)"}}
+		changes, err := Diff("public", live, desired)
+		require.NoError(t, err)
+		require.Equal(t, []string{
+			`ALTER TABLE "public"."events" DROP CONSTRAINT "events_name_key"`,
+			`CREATE INDEX events_name_idx ON public.events USING btree (name)`,
+		}, sqls(changes), "an index without the INCLUDE columns does not offer the same index-only scans")
+		assert.Empty(t, changes[0].LookupsKeptBy)
+	})
+
+	t.Run("a unique index the file removes outright drops first", func(t *testing.T) {
+		live, desired := base(), base()
+		live.Indexes = []Index{{Name: "events_name_uq", Def: "CREATE UNIQUE INDEX events_name_uq ON events USING btree (name)"}}
+		desired.Indexes = []Index{{Name: "events_name_lower", Def: "CREATE INDEX events_name_lower ON events USING btree (lower(name))"}}
+		changes, err := Diff("public", live, desired)
+		require.NoError(t, err)
 		assert.Equal(t, []string{
 			`DROP INDEX "public"."events_name_uq"`,
-			`CREATE INDEX events_name_idx ON public.events USING btree (name)`,
-		}, sqls(changes), "no new uniqueness replaces it, so nothing waits")
+			`CREATE INDEX events_name_lower ON public.events USING btree (lower(name))`,
+		}, sqls(changes), "nothing replaces its rule or serves its lookups, so nothing waits")
 	})
 
 	t.Run("a plan that drops a column drops the index, then the column, after the build", func(t *testing.T) {

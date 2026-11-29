@@ -68,14 +68,20 @@ func ParseIndexLookup(def string) (IndexLookup, error) {
 	return lookup, nil
 }
 
-// LookupOfKey returns what the index of a unique constraint or primary key
-// offers a query: a btree over its plain columns, in key order.
-func LookupOfKey(key UniqueKey) IndexLookup {
-	lookup := IndexLookup{Method: key.Method, Predicate: key.Predicate}
-	for _, col := range key.Columns {
-		lookup.Columns = append(lookup.Columns, IndexLookupColumn{Column: col.Column, Collation: col.Collation, OpClass: col.OpClass})
+// ParseConstraintLookup reads what the index of a unique constraint or
+// primary key offers a query, from its definition as pg_get_constraintdef
+// prints it: a btree over its plain columns, in key order, with the INCLUDE
+// columns it carries.
+func ParseConstraintLookup(def string) (IndexLookup, error) {
+	con, err := parseKeyConstraint(def)
+	if err != nil {
+		return IndexLookup{}, err
 	}
-	return lookup
+	lookup := IndexLookup{Method: "btree", Includes: len(con.GetIncluding()) > 0}
+	for _, k := range con.GetKeys() {
+		lookup.Columns = append(lookup.Columns, IndexLookupColumn{Column: k.GetString_().GetSval()})
+	}
+	return lookup, nil
 }
 
 // Serves reports whether k answers every lookup dropped answers, so a
