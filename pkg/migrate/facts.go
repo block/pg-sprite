@@ -63,7 +63,9 @@ type Facts struct {
 // FOREIGN KEY it also reads the constraint names the schema already uses,
 // so the safer sequence names the constraint as the server would. For
 // every table it reads the logical replication subscriptions that write
-// it (preflight.ReadSubscriptions).
+// it (preflight.ReadSubscriptions). For one that adds columns it also
+// reads the publications that would send them and the replication slots
+// that may read those (preflight.ReadTablePublishing).
 func LiveFacts(ctx context.Context, pool *pgxpool.Pool,
 	st statement.Statement) (Facts, error) {
 	if st.Kind() == statement.KindRenameIndex {
@@ -128,6 +130,9 @@ func LiveFacts(ctx context.Context, pool *pgxpool.Pool,
 	}
 	if adds {
 		if classifier.AddColumnProofs, err = preflight.AddColumnRewrites(ctx, pool, schema, st.Table(), st.SQL()); err != nil {
+			return Facts{}, err
+		}
+		if classifier.Publishing, err = preflight.ReadTablePublishing(ctx, pool, schema, st.Table()); err != nil {
 			return Facts{}, err
 		}
 	}

@@ -94,8 +94,10 @@ import (
 // Version 38 added the statement-level lookups_kept_by field.
 // Version 39 added the stops_subscriptions and may_stall_subscriptions
 // decision fields.
-// Version 40 added the trigger_reads and unchecked_triggers decision fields.
-const FormatVersion = 40
+// Version 40 added the replicating_publications and replication_slots
+// decision fields.
+// Version 41 added the trigger_reads and unchecked_triggers decision fields.
+const FormatVersion = 41
 
 // Source identifies which front door derived the plan.
 type Source string

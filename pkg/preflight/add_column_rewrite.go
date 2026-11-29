@@ -251,17 +251,34 @@ SELECT EXISTS (
 // qualified name against a fresh probe table, inside a savepoint, and
 // reports whether it replaced the table's storage, whether the server
 // must read every row to check the column's NOT NULL, and the type it
-// resolved for column. A lock the probe cannot take at once is
+// resolved for column. A lock the probe cannot take at once, whether the
+// ALTER or one of the catalog reads around it needs it, is
 // ErrAddColumnProbeLocked. The savepoint is rolled back either way,
 // dropping the probe table and releasing its locks.
-func probeRewrite(ctx context.Context, tx pgx.Tx, probeTable, column string, alter func(probeIdent string) string) (outcome probeOutcome, err error) {
-	probeIdent := pgx.Identifier{"pg_temp", probeTable}.Sanitize()
+func probeRewrite(ctx context.Context, tx pgx.Tx, probeTable, column string, alter func(probeIdent string) string) (probeOutcome, error) {
 	if _, err := tx.Exec(ctx, "SAVEPOINT pgsprite_probe"); err != nil {
 		return probeOutcome{}, fmt.Errorf("open the probe savepoint: %w", err)
 	}
 	if err := createProbeTable(ctx, tx, probeTable); err != nil {
 		return probeOutcome{}, err
 	}
+	outcome, err := alterProbeTable(ctx, tx, pgx.Identifier{"pg_temp", probeTable}.Sanitize(), column, alter)
+	if err != nil {
+		if pgErr, ok := errors.AsType[*pgconn.PgError](err); !ok || pgErr.Code != sqlstateLockNotAvailable {
+			return probeOutcome{}, err
+		}
+		outcome, err = probeOutcome{}, fmt.Errorf("%w: %w", ErrAddColumnProbeLocked, err)
+	}
+	if _, rollbackErr := tx.Exec(ctx, "ROLLBACK TO SAVEPOINT pgsprite_probe"); rollbackErr != nil {
+		return probeOutcome{}, fmt.Errorf("roll back the probe savepoint: %w", rollbackErr)
+	}
+	return outcome, err
+}
+
+// alterProbeTable reads the probe table's storage, runs the ALTER, and
+// reads what it changed. Every step can meet a catalog lock another
+// session holds, and probeRewrite decides what that means.
+func alterProbeTable(ctx context.Context, tx pgx.Tx, probeIdent, column string, alter func(probeIdent string) string) (outcome probeOutcome, err error) {
 	// INV: CO-9 — every function, operator, relation, and type in the
 	// probe's reads is pg_catalog-qualified: the probe runs on the
 	// statement's path, and a planted (oid, regclass) = there would
@@ -270,35 +287,26 @@ func probeRewrite(ctx context.Context, tx pgx.Tx, probeTable, column string, alt
 	if err := tx.QueryRow(ctx, "SELECT pg_catalog.pg_relation_filenode($1::pg_catalog.regclass)", probeIdent).Scan(&before); err != nil {
 		return probeOutcome{}, fmt.Errorf("read the probe table's storage before adding column %q: %w", column, err)
 	}
-	_, err = tx.Exec(ctx, alter(probeIdent))
-	var pgErr *pgconn.PgError
-	switch {
-	case errors.As(err, &pgErr) && pgErr.Code == sqlstateLockNotAvailable:
-		err = ErrAddColumnProbeLocked
-	case err != nil:
+	if _, err := tx.Exec(ctx, alter(probeIdent)); err != nil {
 		return probeOutcome{}, err
-	default:
-		// atthasmissing is set when the server stored one value for every
-		// existing row (a fast default). A NOT NULL column without it gets
-		// NULL in those rows, so the server scans the table to prove it
-		// has none; that scan replaces no storage, so the filenode alone
-		// cannot show it.
-		if err := tx.QueryRow(ctx, `SELECT pg_catalog.pg_relation_filenode($1::pg_catalog.regclass),
-			pg_catalog.format_type(atttypid, atttypmod), attnotnull AND NOT atthasmissing
-			FROM pg_catalog.pg_attribute
-			WHERE attrelid OPERATOR(pg_catalog.=) $1::pg_catalog.regclass
-			  AND attname OPERATOR(pg_catalog.=) $2`, probeIdent, column).Scan(&after, &outcome.typeName, &outcome.checksNotNull); err != nil {
-			return probeOutcome{}, fmt.Errorf("read the probe table's storage after adding column %q: %w", column, err)
-		}
-		outcome.rewrites = before != after
-		if err := tx.QueryRow(ctx, runsUserCodeQuery, probeIdent, column).Scan(&outcome.runsUserCode); err != nil {
-			return probeOutcome{}, fmt.Errorf("read what adding column %q to the probe table evaluates: %w", column, err)
-		}
 	}
-	if _, rollbackErr := tx.Exec(ctx, "ROLLBACK TO SAVEPOINT pgsprite_probe"); rollbackErr != nil {
-		return probeOutcome{}, fmt.Errorf("roll back the probe savepoint: %w", rollbackErr)
+	// atthasmissing is set when the server stored one value for every
+	// existing row (a fast default). A NOT NULL column without it gets
+	// NULL in those rows, so the server scans the table to prove it
+	// has none; that scan replaces no storage, so the filenode alone
+	// cannot show it.
+	if err := tx.QueryRow(ctx, `SELECT pg_catalog.pg_relation_filenode($1::pg_catalog.regclass),
+		pg_catalog.format_type(atttypid, atttypmod), attnotnull AND NOT atthasmissing
+		FROM pg_catalog.pg_attribute
+		WHERE attrelid OPERATOR(pg_catalog.=) $1::pg_catalog.regclass
+		  AND attname OPERATOR(pg_catalog.=) $2`, probeIdent, column).Scan(&after, &outcome.typeName, &outcome.checksNotNull); err != nil {
+		return probeOutcome{}, fmt.Errorf("read the probe table's storage after adding column %q: %w", column, err)
 	}
-	return outcome, err
+	outcome.rewrites = before != after
+	if err := tx.QueryRow(ctx, runsUserCodeQuery, probeIdent, column).Scan(&outcome.runsUserCode); err != nil {
+		return probeOutcome{}, fmt.Errorf("read what adding column %q to the probe table evaluates: %w", column, err)
+	}
+	return outcome, nil
 }
 
 // createProbeTable creates the empty probe table inside the savepoint the

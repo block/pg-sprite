@@ -465,6 +465,21 @@ type Decision struct {
 	// path is the domain's base type with its constraints on the column
 	// instead (see ConstrainedTypeHelp).
 	ConstrainedType string `json:"constrained_type,omitempty"`
+	// ReplicatingPublications names the publications that send the change
+	// on to logical replication, each rendered "publication" with its
+	// identifier quoted, when the operation adds a column they send or
+	// creates a table they publish and a pgoutput slot may be reading them
+	// (ReplicationSlots). A native subscriber stops at the first change
+	// that carries a column, or names a table, it does not have, and that
+	// halts every table in its subscription. The field is advisory and
+	// leaves the route unchanged: the publisher cannot see whether each
+	// subscriber is ready, and a change-data-capture consumer reading the
+	// same plugin may take the change as it comes.
+	ReplicatingPublications []string `json:"replicating_publications,omitempty"`
+	// ReplicationSlots names the pgoutput slots in the database, each
+	// rendered "slot" with its identifier quoted, that may be reading
+	// ReplicatingPublications; present exactly when they are.
+	ReplicationSlots []string `json:"replication_slots,omitempty"`
 	// DependentFix is the manual path for the views, policies, and
 	// triggers that block the change, which depends on what the change
 	// would do with those dependents out of the way. Like Kind, it is not part
@@ -553,6 +568,42 @@ const MayStallSubscriptionHelp = "add the same rule on the publisher first, so i
 // decision, phrased to follow a sentence that names the partitioned
 // tables.
 const PartitionKeyHelp = "create a new partitioned table with the new column definition and move the rows into it"
+
+// PublishingHelp is the operator-facing order of work for a change that
+// sends subscribers a column or a table they do not have yet, for the
+// operation's kind.
+func PublishingHelp(kind statement.OpKind) string {
+	if kind == statement.OpCreateTable {
+		// A refresh registers only the tables the publisher already
+		// has, so it comes after the change, not before.
+		return "create the table on each subscriber first, run the change here, then run ALTER SUBSCRIPTION ... REFRESH PUBLICATION on each subscriber"
+	}
+	return "add the column on each subscriber first, then run the change here"
+}
+
+// publishingReached returns the publications and slots a change sends a
+// new column or a new table to: an added column, by every publication
+// that publishes the table or, for a stored generated column, by those
+// that send generated columns, or a created table. The facts already hold
+// only what reaches the table.
+func publishingReached(op statement.Op, publishing preflight.Publishing) (publications, slots []string) {
+	switch {
+	case len(publishing.Publications) == 0:
+		return nil, nil
+	case op.Kind == statement.OpAddColumn && op.GeneratedStored:
+		if len(publishing.GeneratedPublications) == 0 {
+			return nil, nil
+		}
+		return publishing.GeneratedPublications, publishing.Slots
+	case op.Kind == statement.OpAddColumn:
+		// Every change to a row then carries the column.
+		return publishing.Publications, publishing.Slots
+	case op.Kind == statement.OpCreateTable:
+		// Every change to the table then names it.
+		return publishing.Publications, publishing.Slots
+	}
+	return nil, nil
+}
 
 // DependentsPhrase names dependents after "read by": the singular noun
 // before one name and the plural before several, joined with commas.
@@ -905,6 +956,12 @@ type Facts struct {
 	// the fact was not read, as in an offline lint; a column absent from a
 	// non-nil map has no index and no foreign key.
 	KeyedColumns map[string]bool
+	// Publishing names the publications that send the table's changes,
+	// or a new table's, and the pgoutput slots that may read them
+	// (preflight.ReadTablePublishing, preflight.ReadNewTablePublishing).
+	// The zero value names none, as when the fact was not read in an
+	// offline lint.
+	Publishing preflight.Publishing
 }
 
 // TableStorage is what a live read says about a table's own storage.
@@ -1330,6 +1387,7 @@ func Classify(sql string, facts Facts) (Plan, error) {
 			// its execution contract.
 			d.SaferSQLExecution = ExecutionAutocommit
 		}
+		d.ReplicatingPublications, d.ReplicationSlots = publishingReached(op, facts.Publishing)
 		plan.Route = worse(plan.Route, d.Route)
 		plan.Decisions = append(plan.Decisions, d)
 	}

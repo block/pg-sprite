@@ -1141,6 +1141,49 @@ func TestDryRunTextWarnsOfATriggerWhoseFunctionReadsTheColumn(t *testing.T) {
 	assert.Contains(t, text, `note: trigger "audit" ON "app"."orders" (function "app"."audit"() runs dynamic SQL) may read the column; check its function before the change`)
 }
 
+// A plan that adds a column a publication sends, or creates a table one
+// publishes, warns with the publications, the slots that may read them,
+// and the order of work on the subscribers.
+func TestDryRunTextWarnsOfThePublicationsANewColumnReaches(t *testing.T) {
+	publications := []string{`"pub_all"`}
+	slots := []string{`"sub_orders"`, `"sub_audit"`}
+	for _, tc := range []struct {
+		sql  string
+		d    planner.Decision
+		want string
+	}{
+		{
+			sql: "ALTER TABLE app.orders ADD COLUMN note text",
+			d: planner.Decision{
+				Kind: statement.OpAddColumn, Operation: "ADD COLUMN note",
+				Route: planner.RouteNative, Reason: planner.ReasonMetadataOnly,
+				ReplicatingPublications: publications, ReplicationSlots: slots,
+			},
+			want: `warning: ADD COLUMN note — publication "pub_all" sends this column to logical replication, which pgoutput slots "sub_orders", "sub_audit" may be reading; a subscriber without the column stops at the first change that carries it, halting every table in its subscription; add the column on each subscriber first, then run the change here`,
+		},
+		{
+			sql: "CREATE TABLE app.refunds (id bigint PRIMARY KEY)",
+			d: planner.Decision{
+				Kind: statement.OpCreateTable, Operation: "CREATE TABLE",
+				Route: planner.RouteNative, Reason: planner.ReasonMetadataOnly,
+				ReplicatingPublications: publications, ReplicationSlots: slots[:1],
+			},
+			want: `warning: CREATE TABLE — publication "pub_all" publishes every new table in this schema, which pgoutput slot "sub_orders" may be reading; a subscriber without the table stops at the first change to it, halting every table in its subscription; create the table on each subscriber first, run the change here, then run ALTER SUBSCRIPTION ... REFRESH PUBLICATION on each subscriber`,
+		},
+	} {
+		report := plan.NewReport(plan.SourceAlter)
+		report.Schema, report.Table, report.ServerVersion = "app", "orders", "16.10"
+		report.Disposition = router.DispositionExecute
+		report.Statements = append(report.Statements, plan.Statement{
+			SQL: tc.sql, Route: planner.RouteNative, Disposition: router.DispositionExecute,
+			Decisions: []planner.Decision{tc.d},
+		})
+		var out strings.Builder
+		require.NoError(t, writeDryRunText(&out, palette{}, report))
+		assert.Contains(t, strings.Join(strings.Fields(out.String()), " "), tc.want, tc.sql)
+	}
+}
+
 // A change that stops a subscription's replication into the table warns
 // with the publisher-first fix for the change, and one a later row can
 // stall notes the rule to add on the publisher first.

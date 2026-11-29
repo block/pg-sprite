@@ -42,12 +42,25 @@ func TestProbeTableErrorNamesTheFix(t *testing.T) {
 
 // fakeProbeTx answers a probe's statements by their leading keyword: a
 // statement with an entry in fail returns that error, and every statement
-// is recorded in order. Only Exec is implemented; the probes under test
-// call nothing else before the failure they are tested on.
+// is recorded in order. A query whose position among the queries has an
+// entry in failQuery returns that error; any other scans as zero values.
 type fakeProbeTx struct {
 	pgx.Tx
-	fail map[string]error
-	ran  []string
+	fail      map[string]error
+	failQuery map[int]error
+	ran       []string
+	queries   int
+}
+
+// fakeRow scans as zero values, or returns err.
+type fakeRow struct{ err error }
+
+func (r fakeRow) Scan(...any) error { return r.err }
+
+func (f *fakeProbeTx) QueryRow(_ context.Context, sql string, _ ...any) pgx.Row {
+	f.ran = append(f.ran, sql)
+	f.queries++
+	return fakeRow{err: f.failQuery[f.queries-1]}
 }
 
 func (f *fakeProbeTx) Exec(_ context.Context, sql string, _ ...any) (pgconn.CommandTag, error) {
@@ -132,4 +145,57 @@ func TestProbeFillsNullFailsWhenTheProbeTableIsLocked(t *testing.T) {
 
 	require.ErrorIs(t, err, ErrAddColumnProbeLocked)
 	assert.False(t, filled)
+}
+
+// The probe reads the probe table's catalog rows before and after the
+// ALTER, by query position below.
+const (
+	readBefore = iota
+	readAfter
+	readRunsUserCode
+)
+
+// A catalog lock that a read around the probe's ALTER cannot take at once
+// proves nothing about the column either: the savepoint is rolled back so
+// the transaction stays usable, the error is ErrAddColumnProbeLocked
+// keeping the server's error, and the add-column proof reads it as
+// unproven.
+func TestProbeReadOnACatalogLockRollsBackAndIsUnproven(t *testing.T) {
+	for name, read := range map[string]int{
+		"storage before the ALTER": readBefore,
+		"column after the ALTER":   readAfter,
+		"what the column runs":     readRunsUserCode,
+	} {
+		t.Run(name, func(t *testing.T) {
+			server := &pgconn.PgError{Code: sqlstateLockNotAvailable, Message: "canceling statement due to lock timeout"}
+			tx := &fakeProbeTx{failQuery: map[int]error{read: server}}
+
+			_, err := probeRewrite(t.Context(), tx, "probe", "note", func(ident string) string {
+				return "ALTER TABLE " + ident + " ADD COLUMN note text"
+			})
+
+			require.ErrorIs(t, err, ErrAddColumnProbeLocked)
+			assert.ErrorIs(t, err, error(server))
+			assert.Equal(t, rollbackProbe, tx.ran[len(tx.ran)-1])
+
+			tx = &fakeProbeTx{failQuery: map[int]error{read: server}}
+			proof, err := proveAddColumn(t.Context(), tx, "probe", "note", "ALTER TABLE pg_temp.probe ADD COLUMN note text")
+			require.NoError(t, err)
+			assert.Equal(t, statement.AddColumnUnproven, proof)
+		})
+	}
+}
+
+// Any other failure of a read around the ALTER is returned as it is: it
+// is not a lock, and the plan fails on it.
+func TestProbeReadFailureThatIsNotALockFails(t *testing.T) {
+	server := &pgconn.PgError{Code: "53100", Message: "could not extend file"}
+	tx := &fakeProbeTx{failQuery: map[int]error{readAfter: server}}
+
+	_, err := probeRewrite(t.Context(), tx, "probe", "note", func(ident string) string {
+		return "ALTER TABLE " + ident + " ADD COLUMN note text"
+	})
+
+	require.ErrorIs(t, err, error(server))
+	assert.NotErrorIs(t, err, ErrAddColumnProbeLocked)
 }
