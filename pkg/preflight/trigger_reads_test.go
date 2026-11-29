@@ -14,6 +14,15 @@ func TestReadTriggerFunctionNamesAnUncheckedLanguage(t *testing.T) {
 	assert.Equal(t, "is written in plpython3u", reads.Unchecked)
 }
 
+// A PL/pgSQL definition that does not parse is reported unchecked, never
+// clean, and names the parser's error so an operator can see why.
+func TestReadTriggerFunctionNamesTheParseErrorOfAnUnparsedBody(t *testing.T) {
+	definition := "CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW END $$"
+	reads := readTriggerFunction(triggerFunction{language: "plpgsql", definition: &definition})
+	assert.Empty(t, reads.Columns)
+	assert.Equal(t, "could not be parsed (parse the trigger function: syntax error at end of input)", reads.Unchecked)
+}
+
 func TestLinesPhrase(t *testing.T) {
 	assert.Empty(t, linesPhrase(nil))
 	assert.Equal(t, "line 4", linesPhrase([]int{4}))

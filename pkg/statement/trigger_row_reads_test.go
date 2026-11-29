@@ -118,6 +118,102 @@ END;
 			columns:   map[string][]int{"seen": {4}},
 			unchecked: UncheckedDynamicSQL + " and " + UncheckedWholeRow,
 		},
+		{
+			name: "an alias of NEW passed whole and read through",
+			body: `
+DECLARE
+  r ALIAS FOR NEW;
+BEGIN
+  PERFORM pg_notify('c', to_jsonb(r)::text);
+  RETURN r;
+END;
+`,
+			columns:   map[string][]int{},
+			unchecked: UncheckedWholeRow,
+		},
+		{
+			name: "a quoted alias of OLD whose field is read",
+			body: `
+DECLARE
+  "Prev" alias for old;
+BEGIN
+  IF "Prev".status = 'closed' THEN
+    RETURN NULL;
+  END IF;
+  RETURN NEW;
+END;
+`,
+			columns: map[string][]int{"status": {5}},
+		},
+		{
+			name: "a record declared with NEW and read",
+			body: `
+DECLARE
+  _new record := NEW;
+BEGIN
+  IF _new.status = 'x' THEN
+    RETURN NULL;
+  END IF;
+  RETURN NEW;
+END;
+`,
+			columns: map[string][]int{"status": {5}},
+		},
+		{
+			name: "a record declared with DEFAULT OLD and passed whole",
+			body: `
+DECLARE
+  prev record DEFAULT OLD;
+BEGIN
+  PERFORM pg_notify('c', row_to_json(prev)::text);
+  RETURN NEW;
+END;
+`,
+			columns:   map[string][]int{},
+			unchecked: UncheckedWholeRow,
+		},
+		{
+			name: "NEW assigned to a variable that is not a record",
+			body: `
+DECLARE
+  r orders%ROWTYPE;
+BEGIN
+  r := NEW;
+  PERFORM pg_notify('c', r.status);
+  RETURN NEW;
+END;
+`,
+			columns:   map[string][]int{},
+			unchecked: UncheckedWholeRow,
+		},
+		{
+			name: "a variable that is not a record declared with NEW",
+			body: `
+DECLARE
+  r orders%ROWTYPE := NEW;
+BEGIN
+  PERFORM pg_notify('c', r.status);
+  RETURN NEW;
+END;
+`,
+			columns:   map[string][]int{},
+			unchecked: UncheckedWholeRow,
+		},
+		{
+			name: "rows compared into a flag, and OLD assigned to NEW",
+			body: `
+DECLARE
+  same boolean;
+BEGIN
+  same := OLD = NEW;
+  IF same THEN
+    NEW := OLD;
+  END IF;
+  RETURN NEW;
+END;
+`,
+			columns: map[string][]int{},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			reads, err := TriggerRowReads("CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$" + tc.body + "$$")

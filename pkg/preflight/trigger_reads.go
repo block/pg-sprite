@@ -120,7 +120,9 @@ func readTriggerFunctions(ctx context.Context, pool *pgxpool.Pool, oids []uint32
 }
 
 // readTriggerFunction reads what tg's function reads of the row: the
-// columns a PL/pgSQL body reads, or why the body cannot be checked.
+// columns a PL/pgSQL body reads, or why the body cannot be checked. A body
+// that does not parse is unchecked, failing closed, and names the parser's
+// error.
 func readTriggerFunction(tg triggerFunction) statement.RowReads {
 	if tg.language != "plpgsql" {
 		return statement.RowReads{Unchecked: "is written in " + tg.language}
@@ -130,7 +132,9 @@ func readTriggerFunction(tg triggerFunction) statement.RowReads {
 	}
 	reads, err := statement.TriggerRowReads(*tg.definition)
 	if err != nil {
-		return statement.RowReads{Unchecked: uncheckedUnparsed}
+		// The parser's error, on one line, is what an operator needs to
+		// see why the body could not be read.
+		return statement.RowReads{Unchecked: uncheckedUnparsed + " (" + strings.Join(strings.Fields(err.Error()), " ") + ")"}
 	}
 	return reads
 }

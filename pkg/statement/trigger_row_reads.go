@@ -44,7 +44,8 @@ type RowReads struct {
 // that read it, numbered as PostgreSQL numbers them in an error's context.
 //
 // A column counts when the body names it as a field of NEW or OLD, or of a
-// record variable the body assigns NEW or OLD to, such as _new := NEW. The
+// record variable the body assigns NEW or OLD to, such as _new := NEW, or
+// declares with one, as _new record := NEW and r ALIAS FOR NEW do. The
 // PL/pgSQL parser records every such field wherever the body names it, so
 // the column set is complete; the lines come from the statements whose
 // expressions name each one, read with the real SQL parser, so a comment,
@@ -53,7 +54,9 @@ type RowReads struct {
 // A body that runs dynamic SQL, or that passes a whole row to anything but
 // a comparison, an IS NULL test, a RETURN, or such an assignment, may read
 // a column by a name no parser can see, as to_jsonb(NEW) ->> 'column'
-// does, and is reported unchecked.
+// does, and is reported unchecked. So is a body that assigns a whole row to
+// a variable that is not a record, such as one of a %ROWTYPE the parser
+// cannot resolve, since its fields are then invisible.
 func TriggerRowReads(definition string) (RowReads, error) {
 	out, err := pgquery.ParsePlPgSqlToJSON(definition)
 	if err != nil {
@@ -73,7 +76,10 @@ func TriggerRowReads(definition string) (RowReads, error) {
 	if err := json.Unmarshal(fn.Action, &body); err != nil {
 		return RowReads{}, fmt.Errorf("decode the trigger function's body: %w", err)
 	}
-	w := &plpgsqlWalk{fn: fn, aliases: map[int]bool{}, lines: map[string]map[int]bool{}}
+	w := &plpgsqlWalk{fn: fn, aliases: map[int]bool{}, aliasNames: map[string]bool{}, lines: map[string]map[int]bool{}}
+	if err := w.findDeclaredRows(definition); err != nil {
+		return RowReads{}, err
+	}
 	var statements []*plpgsqlStatement
 	collectStatements(body, nil, &statements)
 	slices.SortStableFunc(statements, func(a, b *plpgsqlStatement) int { return a.line - b.line })
@@ -195,11 +201,16 @@ func collectStatements(node any, owner *plpgsqlStatement, into *[]*plpgsqlStatem
 // column of the row and whether the body can be checked.
 type plpgsqlWalk struct {
 	fn plpgsqlFunction
-	// aliases are the record variables the body assigns NEW or OLD to.
-	aliases  map[int]bool
-	lines    map[string]map[int]bool
-	dynamic  bool
-	wholeRow bool
+	// aliases are the record variables the body assigns or declares with
+	// NEW or OLD.
+	aliases map[int]bool
+	// aliasNames are the names an ALIAS FOR NEW or OLD declares, folded as
+	// the SQL parser folds them. An alias adds no variable: a field read
+	// through it is recorded as a field of the row itself.
+	aliasNames map[string]bool
+	lines      map[string]map[int]bool
+	dynamic    bool
+	wholeRow   bool
 }
 
 func (w *plpgsqlWalk) read(column string, line int) {
@@ -221,7 +232,7 @@ func (w *plpgsqlWalk) rowRecord(no int) bool {
 // rowName reports whether name, as the SQL parser folds it, names NEW,
 // OLD, or one of their aliases.
 func (w *plpgsqlWalk) rowName(name string) bool {
-	if name == "new" || name == "old" {
+	if name == "new" || name == "old" || w.aliasNames[name] {
 		return true
 	}
 	for no := range w.aliases {
@@ -285,14 +296,144 @@ func (w *plpgsqlWalk) statement(st *plpgsqlStatement) error {
 		if !ok {
 			continue
 		}
-		// A RETURN of a row, and an assignment of one to a record
-		// variable, pass it on whole without reading a column by name.
-		if w.bareRow(tree) && (st.kind == "PLpgSQL_stmt_return" || st.kind == "PLpgSQL_stmt_assign") {
+		// A RETURN of a row, and an assignment of one to a row record,
+		// pass it on whole without reading a column by name. An
+		// assignment to any other variable falls through and is
+		// unchecked: its fields are invisible.
+		if w.bareRow(tree) && (st.kind == "PLpgSQL_stmt_return" || w.assignsRowRecord(st)) {
 			continue
 		}
 		w.node(tree, st.line, false)
 	}
 	return nil
+}
+
+// assignsRowRecord reports whether st assigns to NEW, OLD, or a record the
+// body assigns or declares with one of them.
+func (w *plpgsqlWalk) assignsRowRecord(st *plpgsqlStatement) bool {
+	return st.kind == "PLpgSQL_stmt_assign" && st.varno != nil && w.rowRecord(*st.varno)
+}
+
+// findDeclaredRows records the two ways a declaration gives a name the
+// whole row that the parsed function does not carry: an ALIAS FOR NEW or
+// OLD, which adds no variable, and a variable whose declaration default is
+// NEW or OLD, since the parsed variable leaves out its default. It reads
+// the body's text with the SQL lexer, statement by statement. A default
+// whose variable is not a record of the body, such as one of a %ROWTYPE the
+// parser cannot resolve, leaves its fields invisible and makes the body
+// unchecked.
+func (w *plpgsqlWalk) findDeclaredRows(definition string) error {
+	body, err := functionBody(definition)
+	if err != nil {
+		return err
+	}
+	scan, err := pgquery.Scan(body)
+	if err != nil {
+		return fmt.Errorf("scan the trigger function's body: %w", err)
+	}
+	var segment []*pganalyze.ScanToken
+	depth := 0
+	for _, tok := range scan.GetTokens() {
+		switch tok.GetToken() {
+		case pganalyze.Token_ASCII_40, pganalyze.Token_ASCII_91:
+			depth++
+		case pganalyze.Token_ASCII_41, pganalyze.Token_ASCII_93:
+			depth--
+		case pganalyze.Token_ASCII_59:
+			if depth == 0 {
+				w.declaredRow(body, segment)
+				segment = segment[:0]
+				continue
+			}
+		}
+		segment = append(segment, tok)
+	}
+	return nil
+}
+
+// declaredRow records what one statement of the body's text, without its
+// semicolon, declares of the row: "name ALIAS FOR NEW", or a declaration or
+// assignment whose first ":=", "=", or "DEFAULT" is followed by NEW or OLD
+// alone, as "_new record := NEW" is. Its variable is the record of the body
+// that an identifier before the operator names; when none does, the
+// variable is not a record and the body is unchecked.
+func (w *plpgsqlWalk) declaredRow(body string, segment []*pganalyze.ScanToken) {
+	n := len(segment)
+	if n < 2 || !isRowToken(segment[n-1].GetToken()) {
+		return
+	}
+	text := func(tok *pganalyze.ScanToken) string { return body[tok.GetStart():tok.GetEnd()] }
+	if n >= 4 && segment[n-2].GetToken() == pganalyze.Token_FOR &&
+		segment[n-3].GetToken() == pganalyze.Token_IDENT && strings.EqualFold(text(segment[n-3]), "alias") &&
+		segment[n-4].GetToken() == pganalyze.Token_IDENT {
+		w.aliasNames[foldIdentifier(text(segment[n-4]))] = true
+		return
+	}
+	op := slices.IndexFunc(segment, func(tok *pganalyze.ScanToken) bool { return isAssignToken(tok.GetToken()) })
+	if op != n-2 || slices.ContainsFunc(segment[:op], func(tok *pganalyze.ScanToken) bool { return isRowToken(tok.GetToken()) }) {
+		// Not a declaration or assignment of the row alone, or one to
+		// NEW or OLD itself, as NEW := OLD is.
+		return
+	}
+	found := false
+	for _, tok := range segment[:op] {
+		if tok.GetToken() != pganalyze.Token_IDENT {
+			continue
+		}
+		name := foldIdentifier(text(tok))
+		for no := range w.fn.Datums {
+			if rec, ok := w.fn.record(no); ok && rec == name && name != "new" && name != "old" {
+				w.aliases[no] = true
+				found = true
+			}
+		}
+	}
+	if !found {
+		w.wholeRow = true
+	}
+}
+
+// isAssignToken reports whether tok gives a variable its value in a
+// declaration or an assignment.
+func isAssignToken(tok pganalyze.Token) bool {
+	return tok == pganalyze.Token_COLON_EQUALS || tok == pganalyze.Token_ASCII_61 || tok == pganalyze.Token_DEFAULT
+}
+
+// isRowToken reports whether tok is the keyword NEW or OLD.
+func isRowToken(tok pganalyze.Token) bool {
+	return tok == pganalyze.Token_NEW || tok == pganalyze.Token_OLD
+}
+
+// foldIdentifier folds an identifier's text as the SQL parser does: a
+// quoted one loses its quotes, an unquoted one is lower-cased.
+func foldIdentifier(text string) string {
+	if len(text) >= 2 && text[0] == '"' && text[len(text)-1] == '"' {
+		return strings.ReplaceAll(text[1:len(text)-1], `""`, `"`)
+	}
+	return strings.ToLower(text)
+}
+
+// functionBody returns the body of the CREATE FUNCTION statement
+// definition, as the SQL parser reads its AS clause.
+func functionBody(definition string) (string, error) {
+	out, err := pgquery.ParseToJSON(definition)
+	if err != nil {
+		return "", fmt.Errorf("parse the trigger function's definition: %w", err)
+	}
+	var tree any
+	if err := json.Unmarshal([]byte(out), &tree); err != nil {
+		return "", fmt.Errorf("decode the trigger function's definition: %w", err)
+	}
+	options, _ := path(tree, "stmts", 0, "stmt", "CreateFunctionStmt", "options").([]any)
+	for _, option := range options {
+		if path(option, "DefElem", "defname") != "as" {
+			continue
+		}
+		if body, ok := path(option, "DefElem", "arg", "List", "items", 0, "String", "sval").(string); ok {
+			return body, nil
+		}
+	}
+	return "", fmt.Errorf("the definition has no function body")
 }
 
 // expressionTree parses expr with the SQL parser, as a statement or, for a
