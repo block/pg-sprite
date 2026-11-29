@@ -200,8 +200,9 @@ func TestStepRowCheckPrimaryKeyListsNullKeys(t *testing.T) {
 }
 
 // A key on a partitioned table covers every partition, so its finder reads
-// the whole table. A unique index built ON ONLY the partitioned table covers
-// no rows until its partitions' indexes attach, so it checks nothing.
+// the whole table. So does a unique index built ON ONLY the partitioned
+// table, since the partitioned build that follows attaches an index on every
+// partition, and those builds are where the rows break it.
 func TestStepRowCheckKeyOnAPartitionedTable(t *testing.T) {
 	orders := RowTable{Schema: "app", Table: "orders", Partitioned: true}
 	check := tableRowCheck(t, orders, `CREATE UNIQUE INDEX orders_ref_key ON app.orders (region, ref)`, "")
@@ -209,9 +210,8 @@ func TestStepRowCheckKeyOnAPartitionedTable(t *testing.T) {
 	check = tableRowCheck(t, orders, `ALTER TABLE app.orders VALIDATE CONSTRAINT orders_user_fkey`, "FOREIGN KEY (user_id) REFERENCES app.users(id) NOT VALID")
 	assert.Equal(t, "SELECT c.user_id FROM app.orders c WHERE c.user_id IS NOT NULL AND NOT EXISTS (SELECT FROM app.users p WHERE p.id = c.user_id) LIMIT 20", check.Finder)
 
-	_, ok, err := StepRowCheck(orders, `CREATE UNIQUE INDEX orders_ref_key ON ONLY app.orders (region, ref)`, "", 20)
-	require.NoError(t, err)
-	assert.False(t, ok)
+	check = tableRowCheck(t, orders, `CREATE UNIQUE INDEX orders_ref_key ON ONLY app.orders (region, ref)`, "")
+	assert.Equal(t, "SELECT region, ref, count(*) FROM app.orders WHERE region IS NOT NULL AND ref IS NOT NULL GROUP BY 1, 2 HAVING count(*) > 1 LIMIT 20", check.Finder)
 }
 
 // A CHECK or NOT NULL reaches the tables that inherit from this one unless

@@ -85,9 +85,7 @@ type RowCheck struct {
 //
 // It reports false for a step that checks no rule it adds or validates: a
 // constraint added NOT VALID, an ADD CONSTRAINT ... USING INDEX, a
-// non-unique index, a unique index built ON ONLY a partitioned table, which
-// covers no rows until its partitions' indexes attach, or any other
-// statement, such as an ALTER COLUMN TYPE that re-checks a CHECK the table
+// non-unique index, or any other statement, such as an ALTER COLUMN TYPE that re-checks a CHECK the table
 // already has. It returns an error for SQL that is not one statement, and
 // for a validated definition the grammar cannot read, such as the NOT NULL
 // constraint PostgreSQL 18 prints for a NOT VALID NOT NULL.
@@ -101,7 +99,11 @@ func StepRowCheck(table RowTable, sql, validatedDef string, limit int) (RowCheck
 	}
 	f := finder{schema: table.Schema, table: qualifiedTable(table.Schema, table.Table), partitioned: table.Partitioned, limit: limit}
 	if idx := node.GetIndexStmt(); idx != nil {
-		if !idx.GetUnique() || (table.Partitioned && !idx.GetRelation().GetInh()) {
+		// A unique index on a partitioned table covers every partition, even
+		// one built ON ONLY the table: the partitioned build that follows it
+		// builds and attaches an index on each partition, and those builds
+		// are where the rows break it.
+		if !idx.GetUnique() {
 			return RowCheck{}, false, nil
 		}
 		return f.uniqueIndex(idx), true, nil
