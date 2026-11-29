@@ -488,7 +488,12 @@ Before each rerun the harness waits, for at most the server's `wal_sender_timeou
 seconds, for the server to let go of the slot the dead binary held, since a rerun that meets
 it held is refused as `resume-slot-held`; it never drops or takes over the slot. It also waits
 for the load to commit a few writes per worker, so the interval in which no binary runs holds
-writes only the kept slot can carry into the new table. A kill in `catching_up` is not made:
+writes only the kept slot can carry into the new table. Only a write at or below the copy's
+saved watermark needs the slot, since the resumed copy starts above it and copies a write
+above it by itself, and the load's random writes may all land above a watermark that stands
+low in the key space. So after the copy kill, once it has read the watermark the row saved,
+the harness itself updates the highest key at or below it and deletes the next one down,
+beside the load's writes. A kill in `catching_up` is not made:
 at a smoke size that phase lasts less than a poll or two, so a kill aimed at it would land
 only some of the time.
 
@@ -506,6 +511,11 @@ A pass proves, beyond what the load proof's oracles prove of the result:
   absent), the rerun copies again from the first key into the same shadow, and the proof
   asserts only what the next bullets do; `resumed_from_save` is then `false` on every run,
   so such a pass is not read as a proof of resuming from a save;
+- the interval after the copy kill held a write only the kept slot can carry: of the
+  harness's writes and the load's writes committed after the kill and before the rerun, at
+  least one is to a key at or below the watermark the killed run saved
+  (`outage_writes_at_or_below_watermark`), and the row oracle below then holds the new table
+  to it. A copy killed before its first save has no watermark, and this is not asserted;
 - the run resumed from the `verifying` row did not copy again: the first row the poll saw
   while it ran stood in `verifying` or a later phase, and no poll saw the row in `copying`
   after it had seen it in `verifying`;
@@ -527,7 +537,9 @@ its exit code, how long the dead binary's backends took to leave (`backends_exit
 the row's phase and watermark after it (`watermark_at_kill`), for the killed copy's rerun
 the first watermark the poll saw it save (`first_saved_watermark`) and whether that was
 held to the killed run's save (`resumed_from_save`), the shadow's OID, the writes the load
-committed before the next run, and, for the last run, the verdict's outcome and code.
+committed before the next run, after the copy kill how many writes in that interval landed
+at or below its save (`outage_writes_at_or_below_watermark`), and, for the last run, the
+verdict's outcome and code.
 The phase list the checkpoint poll records spans all three runs, `phase_sequence` lists the
 phases in the order the poll saw them, and `verdict` is the last run's stdout.
 
