@@ -668,6 +668,15 @@ cannot outlast maintenance, and autovacuum yields only to a lock request, so tho
 the attempt's `lock_timeout` and retries. The live run's own flushes hold both tables briefly; one
 seen in both reads extends the wait by a read, and the flush ends within its own budget.
 
+**What the wait cannot pass.** The wait passes once two reads of `pg_locks`, 200 ms apart, share
+no reader or writer of either table. A table whose transactions overlap without a break, each
+shorter than the window but with the next already open when one ends, never gives two such
+reads, so the run stops with `budget-lock-exceeded` every time, where a queued `LOCK TABLE`
+would have been granted the moment the first of them finished. That stop is the intended trade:
+a run that stops costs the application nothing, and a queued request stalls every session behind
+it. Retrying does not help such a table; quiesce or shorten its transactions first, and then
+resume.
+
 **Alternative considered → rejected.** Waiting only inside `Cutover`, after the capture ends:
 the stream would go unconfirmed for the whole wait and every change of it would be applied by the
 drain under `ACCESS EXCLUSIVE`. Restarting the capture between attempts would keep it running but

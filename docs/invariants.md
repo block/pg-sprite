@@ -880,7 +880,8 @@ held-then-released and never-released tests); a live `Runner` first waits for no
 to hold either table while its capture still applies the stream, for at most the attempts' lock
 timeouts and backoffs together, and stops before its row says `cutover` with
 `executor.LingeringHolderError` when a holder outlasts that
-(`TestRunnerStopsALiveCutoverWithoutQueueingWritesBehindAReader`,
+(`pkg/schemachange/cutover_holder_wait.go`; `TestHolderWaitWindowIsTheCutoversWholeRetryWindow`,
+`TestRunnerStopsALiveCutoverWithoutQueueingWritesBehindAReader`,
 `TestRunnerCutsOverOnceAReaderEndsMidWait`); in `pkg/copier` and `pkg/checksum`, every statement on the caller's
 pool — chunk copy, resume clear, progress measurement, chunk cut, digest, repair — runs inside a
 transaction that sets its own `lock_timeout` and `statement_timeout` before reading, so a pool
