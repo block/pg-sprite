@@ -402,25 +402,10 @@ func serialType(table string, c Column) (string, bool) {
 // search_path lists that schema first, so the text is unqualified.
 func serialDefault(sequence string) string {
 	regclass := sequence
-	if !plainIdentifier(sequence) {
+	if !statement.PlainIdent(sequence) {
 		regclass = `"` + strings.ReplaceAll(sequence, `"`, `""`) + `"`
 	}
 	return "nextval('" + strings.ReplaceAll(regclass, "'", "''") + "'::regclass)"
-}
-
-// plainIdentifier reports whether quote_ident leaves name unquoted, keywords
-// aside: it starts with a lowercase ASCII letter or an underscore, and the
-// rest are lowercase ASCII letters, digits, or underscores.
-func plainIdentifier(name string) bool {
-	for i, r := range name {
-		switch {
-		case r >= 'a' && r <= 'z', r == '_':
-		case r >= '0' && r <= '9' && i > 0:
-		default:
-			return false
-		}
-	}
-	return name != ""
 }
 
 // unrenderableForeignKey refuses a foreign key of the table that a desired
