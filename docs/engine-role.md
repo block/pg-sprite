@@ -216,6 +216,39 @@ actually repairs the option — `GRANT ... WITH INHERIT TRUE` / `WITH SET TRUE` 
 PostgreSQL 16+, `ALTER ROLE ... INHERIT` on 14–15, where inheritance is a role attribute
 that `GRANT` cannot change.
 
+A refusal for a missing membership asks for no more than the run needs. On 16+ it grants
+`WITH INHERIT TRUE, SET FALSE`, since only copy-and-swap runs `SET ROLE`. A run that
+needs copy-and-swap is told `WITH INHERIT TRUE, SET TRUE` instead. So is a role that can
+already `SET ROLE` to the owner: re-granting a membership updates the options it names, and
+`SET FALSE` would take away a `SET` the role already had.
+
+A refusal never advises membership in an owner that holds power beyond its objects, and
+never advises `SET` on one. That covers an owner that is a superuser or has `CREATEROLE`,
+`REPLICATION`, or `BYPASSRLS`. It also covers an owner that is a member, at any depth, of
+a role that has them, of `rds_replication`, or of a predefined `pg_*` role other than
+`pg_database_owner`. Such a grant would hand the engine role that power, so the refusal
+names only the ownership transfer (`ALTER TABLE ... OWNER TO <role>`, to an ordinary role
+the engine is then made a member of). A create owner with that power gets the same answer:
+name an ordinary role as the create owner instead.
+
+The check reads role attributes and memberships only. An owner that also owns the database
+is not flagged, though membership in it carries the database owner's rights, `DROP
+DATABASE` among them. In the common layout the application role owns both the database and
+its tables, and flagging it would send every such operator to transfer every table. If the
+engine role must not hold the database owner's rights, transfer the tables to a role that
+does not own the database before granting membership.
+
+Log in as the engine role itself. A connection that logs in as one role and switches to
+the engine role (the `role` connection parameter, or `SET ROLE` in a login hook) cannot
+read its own session's start time from `pg_stat_activity`, which PostgreSQL shows only to
+a role with the privileges of the login role or of `pg_read_all_stats`. The table lock a
+copy-and-swap run, `discard`, and a partitioned build take identifies its session by that
+start time, and a copy-and-swap swap identifies its own session on the pool the same way,
+so such a connection, or a pool whose sessions switch role, is refused
+(`table-lock-unconfirmed`) before the lock is taken. Connect as the engine role directly.
+Only where the switch cannot be avoided, `GRANT pg_read_all_stats TO <engine role>`, which
+also lets the role read every session's query text and statistics across the cluster.
+
 ## What the engine role must not have
 
 The contract is as much about what is absent:
@@ -228,6 +261,10 @@ The contract is as much about what is absent:
   and after every schema change; the engine borrows owner rights through membership and
   `SET ROLE`, both revocable with one statement.
 - **No `GRANT OPTION` / no `CREATEROLE`.** The engine never grants anything to anyone.
+- **No `pg_read_all_stats`.** A connection that logs in as the engine role reads its own
+  session's start without it; the grant would let the role read every session's query
+  text and statistics across the cluster, so keep it for a connection that cannot avoid
+  switching role (above).
 
 ## How the engine enforces this
 

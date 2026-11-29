@@ -232,7 +232,7 @@ or the only online form is a direct statement the operator runs).
 <!-- capabilities:begin column_changes -->
 | Operation | Status | Engine path | Online-safety problem? | Behavior and why |
 | --- | --- | --- | --- | --- |
-| `ADD COLUMN` (no default, a constant default, or a non-volatile default such as `now()`) | ✅ | native, as-is | Yes | Metadata-only / fast default (PG 11+), proven by adding the column to an empty temporary table first; executes instantly under bounded locks. A `NOT NULL` column with no default, whether `NOT NULL` is spelled or comes from its domain or an inline `PRIMARY KEY`, is refused with `not-null-without-default` when the table holds rows, which PostgreSQL would refuse |
+| `ADD COLUMN` (no default, a constant default, or a non-volatile default such as `now()`) | ✅ | native, as-is | Yes | Metadata-only / fast default (PG 11+), proven by adding the column to an empty temporary table first; executes instantly under bounded locks. A `NOT NULL` column with no default, whether `NOT NULL` is spelled or comes from its domain or an inline `PRIMARY KEY`, is refused with `not-null-without-default` when the table holds rows, which PostgreSQL would refuse. An add to a table that has used all 1,600 column numbers, dropped columns included, is refused with `column-limit` |
 | `ADD COLUMN` with volatile default (`gen_random_uuid()`, `clock_timestamp()`, identity, `serial`, …) | 🟡 | copy-and-swap | Yes | Table rewrite; routes to copy-and-swap, which does not carry a volatile default yet (the shadow fill would have to evaluate the default per row and the stream would have to agree). An identity or `serial` column is further refused at the shadow build itself with `shadow-statement-new-sequence`, as a sequence the swap cannot carry to the live table — the engine's guard for library callers that reach the build without this route check — see [limitations.md](limitations.md) |
 | `ADD COLUMN` of a domain type with a `CHECK` or `NOT NULL`, with or without a default | 🟡 | copy-and-swap | Yes | Table rewrite to check every row against the domain; routes to copy-and-swap, which does not carry an added column yet (the shadow fill and the stream would each fill it from the default). A library caller that reaches the shadow build with a domain that refuses NULL and has no default is refused there with shadow-statement-new-column |
 | `ADD COLUMN ... GENERATED ... STORED` | 🟡 | copy-and-swap | Yes | Table rewrite; routes to copy-and-swap, which does not carry stored generated columns yet — the copy must **recompute, never copy,** them on the shadow table |
@@ -464,6 +464,11 @@ Three related jobs stay with humans on purpose:
   tables, and sequences are outside the model and are not undeclared tables. The planner's scratch
   objects live in a schema of their own (`pgsprite_scratch_<random>`) inside a transaction
   that is always rolled back, so a listing scoped to the owner's schema never sees them.
+  `schemadiff.ScratchSchemaPrefix` exports the name's prefix, so a DDL guard on the target,
+  such as an event trigger, can exempt the scratch build's `CREATE SCHEMA` and the DDL inside it.
+  The prefix names the scratch build's objects but does not authenticate them: any role that
+  can create a schema can pick such a name. Scope the exemption to the role pg-sprite
+  connects as, for example by checking `session_user`.
 
   Once a reviewer has accepted a drop, the owner runs it with `executor.ExecuteDropTable`.
   At plan time, record the table's definition with `schemadiff.DroppedTableDefinition` on

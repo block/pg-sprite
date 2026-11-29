@@ -129,7 +129,9 @@ func attachColumnNames(ctx context.Context, q querier, relOID uint32, relName st
 }
 
 // requireReady refuses a table the ATTACH would give an index or a foreign
-// key under its locks.
+// key under its locks. A NOT ENFORCED foreign key of the parent is left
+// out, as the foreign key step leaves it out: the attach clones it without
+// a scan.
 func (f attachTableFacts) requireReady(table string) error {
 	for i, oid := range pairAttachIndexes(f.indexes) {
 		if oid == 0 {
@@ -138,7 +140,7 @@ func (f attachTableFacts) requireReady(table string) error {
 		}
 	}
 	for i, oid := range pairAttachForeignKeys(f.parentFKs, f.tableKeys, f.tableFKs) {
-		if oid == 0 {
+		if oid == 0 && !f.parentFKs[i].notEnforced {
 			return fmt.Errorf("%w: %s has no validated foreign key the attach adopts for the parent's foreign key %s",
 				errAttachForeignKeyNotReady, table, f.parentFKs[i].name)
 		}
