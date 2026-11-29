@@ -340,19 +340,37 @@ type Decision struct {
 	// column type) the same operation may classify as native.
 	Unverified bool `json:"unverified,omitempty"`
 	// ProvenCatalogOnly marks an operation PostgreSQL runs on the catalog
-	// alone, never rewriting or reading the table's rows, so its cost does
-	// not grow with the table. Unlike Reason metadata-only, which is the
-	// planner's classification, it is set only where that is certain: for
-	// DROP COLUMN, DROP DEFAULT, DROP NOT NULL, and DROP CONSTRAINT, which
-	// PostgreSQL defines that way, and for an ADD COLUMN the server's probe
-	// proved adds in place without a scan. SET DEFAULT is not marked: the
-	// server coerces the new default to the column's type under the lock,
-	// and for a user-defined type that runs the type's input function. Absent means
-	// not established, not that the operation reads rows. An event trigger
-	// is outside the proof: its code runs under the statement's lock
-	// whatever the table's size, bounded by the attempt's budget like any
-	// other statement.
+	// alone, never rewriting or reading the table's rows and running no
+	// code a user defined, so its cost does not grow with the table.
+	// Unlike Reason metadata-only, which is the planner's classification,
+	// it is set only where that is certain:
+	//   - DROP COLUMN, DROP DEFAULT, DROP NOT NULL, DROP CONSTRAINT, and a
+	//     rename of an index, which PostgreSQL defines that way;
+	//   - ADD CONSTRAINT ... FOREIGN KEY ... NOT VALID, which checks no row;
+	//   - an ADD COLUMN the server's probe proved adds in place without a
+	//     scan, evaluating nothing a user defined;
+	//   - a SET DEFAULT, or an ADD CONSTRAINT ... CHECK ... NOT VALID, whose
+	//     expression the server proved refers to nothing a user defined
+	//     (Facts.DefaultsRunNoUserCode, Facts.ChecksRunNoUserCode);
+	//   - a SET NOT NULL a validated CHECK (column IS NOT NULL) already
+	//     proves (Facts.ValidatedNotNull);
+	//   - a binary-coercible type change on a column no index, foreign key,
+	//     CHECK, or generated column reads, all of which PostgreSQL would
+	//     rebuild or check again.
+	// Absent means not established, not that the operation reads rows. An
+	// event trigger is outside the proof: its code runs under the
+	// statement's lock whatever the table's size, bounded by the attempt's
+	// budget like any other statement. The operation still takes its lock,
+	// and runs under the executor's lock_timeout like any other.
 	ProvenCatalogOnly bool `json:"proven_catalog_only,omitempty"`
+	// CatalogOnlySteps lists the steps of SaferSQL that change only the
+	// catalog, by the same rule as ProvenCatalogOnly, for a decision that
+	// is not proven as a whole: the NOT VALID step of an added CHECK or
+	// foreign key, and every step of the SET NOT NULL sequence but its
+	// VALIDATE, since its SET NOT NULL runs once the VALIDATE before it has
+	// proven the column holds no NULL. A step absent from the list is not
+	// proven. Each entry is spelled exactly as it is in SaferSQL.
+	CatalogOnlySteps []string `json:"catalog_only_steps,omitempty"`
 	// SaferSQL is the ordered safer native sequence, present only for
 	// safer-idiom decisions where the planner could construct it. It is a
 	// safer form of the submitted statement, not a semantic equivalent: it
@@ -1023,6 +1041,25 @@ type Facts struct {
 	// the fact was not read, as in an offline lint; a column absent from a
 	// non-nil map has no index and no foreign key.
 	KeyedColumns map[string]bool
+	// CheckedColumns are the columns a CHECK constraint reads, on the table
+	// or on a table below it (preflight.CheckedColumns). Nil when the fact
+	// was not read; a column absent from a non-nil map has no CHECK.
+	CheckedColumns map[string]bool
+	// DefaultsRunNoUserCode names the columns whose SET DEFAULT in the
+	// statement the server proved refers to nothing a user defined
+	// (preflight.ProveExpressions). A column absent from the map is
+	// unproven.
+	DefaultsRunNoUserCode map[string]bool
+	// ChecksRunNoUserCode maps the name of each CHECK the statement adds,
+	// as the statement spells it, to whether the server proved it refers to
+	// nothing a user defined (preflight.ProveExpressions). A name absent
+	// from the map is unproven.
+	ChecksRunNoUserCode map[string]bool
+	// ValidatedNotNull names the columns a validated CHECK (column IS NOT
+	// NULL) covers on the table and every table below it
+	// (preflight.ValidatedNotNullColumns), so SET NOT NULL reads no row.
+	// A column absent from the map is unproven.
+	ValidatedNotNull map[string]bool
 	// Publishing names the publications that send the table's changes,
 	// or a new table's, and the pgoutput slots that may read them
 	// (preflight.ReadTablePublishing, preflight.ReadNewTablePublishing).
@@ -1375,15 +1412,17 @@ func addsInPlace(proof statement.AddColumnProof) bool {
 }
 
 // addsOnCatalogAlone reports whether adding op's column is proven to cost
-// the same on a table of any size. The probe must prove it adds in place,
-// evaluating nothing a user defined (statement.AddColumnInPlace), and the
-// default, if any, must be a literal. A default expression is evaluated
-// once under the table's lock, and its value can depend on the session,
-// such as a setting the probe ran with and the statement does not, so
-// what the probe saw is not proof of what the statement will do.
+// the same on a table of any size: the probe proved it adds in place,
+// evaluating nothing a user defined (statement.AddColumnInPlace). A
+// default the server stores in the catalog, a constant or a non-volatile
+// expression such as now(), is evaluated once under the table's lock, so
+// with only built-in code in it the cost does not grow with the table.
+// Whether the server stores it or rewrites the table depends on the
+// expression's volatility, a property of the functions it resolves to,
+// and the probe resolves them on the path the executor runs the statement
+// under. A volatile default rewrites the table and is never proven.
 func addsOnCatalogAlone(op statement.Op, facts Facts) bool {
-	literalOrNone := op.Default == statement.DefaultNone || op.Default == statement.DefaultConstant
-	return literalOrNone && addColumnProof(op, facts) == statement.AddColumnInPlace
+	return addColumnProof(op, facts) == statement.AddColumnInPlace
 }
 
 // ProvenCatalogOnly reports whether every decision is an operation
@@ -1765,12 +1804,13 @@ func classifyOp(op statement.Op, st statement.Statement, facts Facts, sql string
 
 	case statement.OpSetDefault:
 		// The new default applies to rows written later, so no row is
-		// read. It is still not proven catalog-only: the server coerces
-		// the expression to the column's type under the lock, and for a
-		// user-defined base type that runs the type's input function,
-		// which can read any table. The planner has no fact that rules
-		// that out, so the statement stays size-guarded.
+		// read. The server coerces the expression to the column's type
+		// under the lock, and for a user-defined base type that runs the
+		// type's input function, which can read any table. So it is proven
+		// catalog-only only when the server proved the column's type and
+		// the expression refer to nothing a user defined.
 		d.Route, d.Reason = RouteNative, ReasonMetadataOnly
+		d.ProvenCatalogOnly = facts.DefaultsRunNoUserCode[op.Column]
 
 	case statement.OpSetColumnOptions, statement.OpSetRelOptions,
 		statement.OpSetSchema:
@@ -1808,13 +1848,18 @@ func classifyOp(op statement.Op, st statement.Statement, facts Facts, sql string
 		if swapsTimeZone(op, facts) {
 			d.ReadsInTimeZone = facts.SessionTimeZone
 		}
+		d.ProvenCatalogOnly = relabelsOnCatalogAlone(op, d.Reason, facts)
 
 	case statement.OpSetNotNull:
 		// Native pattern: prove the invariant with a NOT VALID CHECK plus
 		// an online VALIDATE, then SET NOT NULL is a catalog flip (PG 12+).
+		// A validated CHECK (column IS NOT NULL) already on every table of
+		// the tree makes the flip catalog-only on its own.
 		d.Route, d.Reason = RouteNative, ReasonSaferIdiom
+		d.ProvenCatalogOnly = facts.ValidatedNotNull[op.Column]
 		if single {
 			d.SaferSQL = setNotNullSequence(st, op.Column, facts.NotNullHelpers[op.Column])
+			d.CatalogOnlySteps = setNotNullCatalogSteps(d.SaferSQL)
 		}
 
 	case statement.OpSetTablespace:
@@ -1826,6 +1871,11 @@ func classifyOp(op statement.Op, st statement.Statement, facts Facts, sql string
 			// Restated from the live facts, which name an unnamed
 			// constraint as the server would on this table.
 			d.SaferSQL = notValidSequence(st, sql, facts)
+		}
+		notValidCatalogOnly := addsNotValidOnCatalogAlone(op, facts)
+		d.ProvenCatalogOnly = op.NotValid && notValidCatalogOnly
+		if len(d.SaferSQL) > 0 && validatedOnAdd(op) && notValidCatalogOnly {
+			d.CatalogOnlySteps = d.SaferSQL[:1]
 		}
 
 	case statement.OpValidateConstraint:
@@ -1912,6 +1962,64 @@ func classifyAddConstraint(op statement.Op, st statement.Statement, sql string, 
 		d.Route, d.Reason = RouteRefuse, ReasonUnsupportedOperation
 	}
 	return d
+}
+
+// addsNotValidOnCatalogAlone reports whether adding op's CHECK or FOREIGN
+// KEY as NOT VALID is proven to change only the catalog. NOT VALID checks no
+// existing row. A foreign key then only creates its triggers and looks up
+// the referenced key's index, running no code a user defined. A CHECK's
+// expression is parsed under the lock, which runs a user-defined type's
+// input function for any literal of that type, so it is proven only when
+// the server proved it refers to nothing a user defined
+// (Facts.ChecksRunNoUserCode).
+func addsNotValidOnCatalogAlone(op statement.Op, facts Facts) bool {
+	switch op.Constraint {
+	case statement.ConstraintForeignKey:
+		return true
+	case statement.ConstraintCheck:
+		return facts.ChecksRunNoUserCode[op.Name]
+	default:
+		return false
+	}
+}
+
+// setNotNullCatalogSteps lists the steps of a SET NOT NULL sequence that
+// change only the catalog: adding the helper CHECK (column IS NOT NULL) NOT
+// VALID, whose expression calls nothing whatever the column's type; SET NOT
+// NULL, which runs only after the VALIDATE before it proved no row holds
+// NULL; and dropping the helper. The VALIDATE reads the table and is left
+// out.
+func setNotNullCatalogSteps(steps []string) []string {
+	var catalog []string
+	for _, step := range steps {
+		if strings.Contains(step, " VALIDATE CONSTRAINT ") {
+			continue
+		}
+		catalog = append(catalog, step)
+	}
+	return catalog
+}
+
+// relabelsOnCatalogAlone reports whether a type change the planner
+// classified as binary coercible is proven to change only the catalog.
+// PostgreSQL keeps the stored values, but it still checks every CHECK
+// constraint on the column against every row, rebuilds an index on it
+// whose operator class or expression changes, checks again a foreign key
+// it is part of, and recomputes a stored generated column that reads it.
+// So the column must have none of them, by facts that were read: a nil set
+// is unread and proves nothing. A change between timestamp and timestamptz
+// depends on the session's time zone at execution and is never proven.
+func relabelsOnCatalogAlone(op statement.Op, reason Reason, facts Facts) bool {
+	if reason != ReasonBinaryCoercible || swapsTimeZone(op, facts) {
+		return false
+	}
+	if facts.KeyedColumns == nil || facts.CheckedColumns == nil {
+		return false
+	}
+	if facts.KeyedColumns[op.Column] || facts.CheckedColumns[op.Column] {
+		return false
+	}
+	return len(facts.DependentGeneratedColumns.Tree[op.Column]) == 0
 }
 
 // validatedOnAdd reports a CHECK or FOREIGN KEY, the constraints ADD

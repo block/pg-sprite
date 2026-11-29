@@ -1093,14 +1093,15 @@ func TestMigrateSizeGuardSkipsAttempt(t *testing.T) {
 	require.NoError(t, err)
 	defer pool.Close()
 	schema := testutil.NewSchema(t, pool)
-	_, err = pool.Exec(t.Context(), fmt.Sprintf("CREATE TABLE %s.t (id int PRIMARY KEY, v varchar(10))", schema))
+	_, err = pool.Exec(t.Context(), fmt.Sprintf("CREATE TABLE %[1]s.t (id int PRIMARY KEY, v varchar(10)); CREATE INDEX ON %[1]s.t (v)", schema))
 	require.NoError(t, err)
 	_, err = pool.Exec(t.Context(), fmt.Sprintf(
 		"INSERT INTO %s.t SELECT g, 'v' FROM generate_series(1, 1000) g", schema))
 	require.NoError(t, err)
 
-	// Widening a varchar is classified binary-coercible, but no probe
-	// proves it, so it runs as a blind attempt and stays size-guarded.
+	// Widening a varchar is classified binary-coercible, but an index reads
+	// the column, so nothing proves the change catalog-only: it runs as a
+	// blind attempt and stays size-guarded.
 	cmd := newMigrateCmd(url, fmt.Sprintf("ALTER TABLE %s.t ALTER COLUMN v TYPE varchar(20)", schema))
 	cmd.MaxTableSize = 1 // guarantees the guard fires without a big fixture
 	cmd.JSON = true

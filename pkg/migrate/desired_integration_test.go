@@ -735,18 +735,19 @@ CREATE INDEX t_v_idx ON t (v);`
 
 	t.Run("stops at an execution-time refusal", func(t *testing.T) {
 		schema := testutil.NewSchema(t, pool)
-		_, err := pool.Exec(t.Context(), fmt.Sprintf("CREATE TABLE %s.t (id int PRIMARY KEY, v varchar(10))", schema))
+		_, err := pool.Exec(t.Context(), fmt.Sprintf(
+			"CREATE TABLE %[1]s.t (id int PRIMARY KEY, v varchar(10)); CREATE INDEX t_v_old ON %[1]s.t (v)", schema))
 		require.NoError(t, err)
 
 		// The plan admits at plan time (diffplan applies no size guard),
-		// but Run size-guards the blind type change to text, which no
-		// probe proves catalog-only: with the threshold below one heap
-		// page the first statement refuses at execution time and
-		// everything after it is never attempted.
+		// but Run size-guards the type change to text, which an existing
+		// index reads and so is not proven catalog-only: with the
+		// threshold below one heap page the first statement refuses at
+		// execution time and everything after it is never attempted.
 		opts := runOptions()
 		opts.MaxTableSizeBytes = 1
 		res, err := migrate.RunDesired(t.Context(), pool,
-			migrate.DesiredRequest{Schema: schema, Desired: parseDesired(t, desiredSQL)}, opts)
+			migrate.DesiredRequest{Schema: schema, Desired: parseDesired(t, desiredSQL+"\nCREATE INDEX t_v_old ON t (v);")}, opts)
 		require.NoError(t, err, "an execution-time refusal is a result, not an error")
 		assert.Equal(t, verdict.OutcomeRefused, res.Outcome)
 		assert.Equal(t, verdict.ReasonTableTooLarge, res.Reason,
