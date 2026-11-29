@@ -379,7 +379,7 @@ concurrently is.
 | --- | --- | --- |
 | `budget-lock-exceeded` | no | The lock was not granted within `lock_timeout`, or a transaction held the table for the whole wait outside the lock queue, so the lock was never requested; nothing executed |
 | `budget-statement-exceeded` | no | The statement ran past `statement_timeout` and was cancelled |
-| `slot-lag-exceeded` | no | A live copy-and-swap run stopped because its replication slot crossed the slot lag ceiling; the checkpoint row and the slot stay. The failed verdict's `cause` names the measure that crossed: `stream-behind`, `wal-retained`, or `wal-retained-hard-limit` ([replication-slots.md](replication-slots.md#the-slot-lag-ceiling)). Not permanent, but the retry depends on the cause; see below the table |
+| `slot-lag-exceeded` | no | A live copy-and-swap run stopped because its replication slot crossed the slot lag ceiling; the checkpoint row and the slot stay. The failed verdict's `cause` names the measure that crossed: `stream-behind`, `wal-retained`, or `wal-retained-hard-limit` ([replication-slots.md](replication-slots.md#the-slot-lag-ceiling)). Its `slot_lag` object carries `slot`, `retained_bytes`, `unconfirmed_bytes`, `ceiling_bytes`, `suggested_ceiling_bytes`, and `resumable`. Not permanent, but the retry depends on the cause; see below the table |
 | `row-security-plan-changed` | yes | Preview again and review the new ordered SQL before retrying; no target RLS statements ran |
 | `row-security-refused` | yes | Change the declaration, unsupported target shape, or privileges before retrying |
 | `row-security-outcome-unknown` | no | The atomic RLS commit response is uncertain; inspect the catalog before retrying |
@@ -483,7 +483,11 @@ A `wal-retained` or `wal-retained-hard-limit` stop can resume under the same cei
 the transaction holding the WAL ends or the write rate drops. A `stream-behind` stop is
 refused at its resume (`resume-slot-backlog`) until the ceiling is raised above the WAL its
 stream had not confirmed, so an adapter that retries every code `Permanent()` calls
-transient routes this one on `cause` first.
+transient routes this one on `cause` first. Either way, `slot_lag.suggested_ceiling_bytes` is
+the ceiling to resume under: twice the WAL the slot retained, never below twice the ceiling
+that stopped the run, rounded up to a power of two. The retained WAL is at least the
+unconfirmed WAL the resume is checked against, so a resume under the suggestion is admitted
+unless the source writes as much WAL again while the run is stopped.
 
 ### Create-shape causes
 

@@ -26,7 +26,13 @@ INSERT INTO %[1]s.t VALUES (1, 'a@example.com', 'a', 3), (2, 'a@example.com', 'b
 
 func replaceConstraintTable(t *testing.T) (*pgxpool.Pool, string) {
 	t.Helper()
-	pool, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: testutil.StartPostgres(t)})
+	return replaceConstraintTableAt(t, testutil.StartPostgres(t))
+}
+
+// replaceConstraintTableAt is replaceConstraintTable on the database at url.
+func replaceConstraintTableAt(t *testing.T, url string) (*pgxpool.Pool, string) {
+	t.Helper()
+	pool, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: url})
 	require.NoError(t, err)
 	t.Cleanup(pool.Close)
 	schema := testutil.NewSchema(t, pool)
@@ -154,9 +160,10 @@ func TestRunDesiredReplacesACheckWithoutAGap(t *testing.T) {
 // and leaves t_email_key_new beside the old constraint, which still
 // enforces. The re-plan swaps that index in, not building it again and not
 // dropping it as an index the file does not declare. The constraint ends
-// with the new definition, and a re-plan is empty.
+// with the new definition, and a re-plan is empty. The test runs the
+// concurrent build itself, so it gets a database of its own.
 func TestRunDesiredResumesAUniqueConstraintReplacementAfterItsBuild(t *testing.T) {
-	pool, schema := replaceConstraintTable(t)
+	pool, schema := replaceConstraintTableAt(t, testutil.NewDatabase(t, testutil.StartPostgres(t)))
 	desired := replaceDesired("UNIQUE (email, name, qty)", "CHECK (qty > 0)")
 	first := plannedDrop(t, pool, schema, desired)
 	require.NotEmpty(t, first.Statements)
