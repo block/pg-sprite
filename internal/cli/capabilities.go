@@ -56,10 +56,25 @@ func writeCapabilitiesText(out io.Writer, pal palette, rows []capabilities.Row) 
 	return nil
 }
 
+// copyAndSwapOptIn is the command and flag that open the copy-and-swap
+// route for one run; a library caller sets CopySwapOptions.Enabled instead.
+const copyAndSwapOptIn = "migrate --copy-and-swap"
+
+// optIn names the command and flag a run must pass before the row's
+// operation runs, or "" when the row needs none. A preview row runs only
+// when the run opens its route, and the copy-and-swap route is the opt-in
+// one.
+func optIn(row capabilities.Row) string {
+	if row.Maturity == capabilities.MaturityPreview && row.EnginePath == capabilities.PathCopyAndSwap {
+		return copyAndSwapOptIn
+	}
+	return ""
+}
+
 // writeCapabilityBlock writes one operation: its name, a line of the
 // row's mark, tier, maturity (supported rows only), backend, and front-door
-// admission, then the flag a preview row needs and the owning tool class,
-// each only when the row carries one.
+// admission, then the command and flag a preview row needs and the owning
+// tool class, each only when the row carries one.
 func writeCapabilityBlock(b *strings.Builder, row capabilities.Row) {
 	for _, line := range wrapWords(row.Operation, dryRunTextWidth-2) {
 		b.WriteString("  " + line + "\n")
@@ -72,8 +87,8 @@ func writeCapabilityBlock(b *strings.Builder, row capabilities.Row) {
 		"migrate: "+doorLabel(row.FrontDoors.Migrate),
 		"diff: "+doorLabel(row.FrontDoors.Diff))
 	b.WriteString("    " + strings.Join(attrs, " · ") + "\n")
-	if flag := row.OptInFlag(); flag != "" {
-		b.WriteString("    preview: runs only with " + flag + "\n")
+	if opt := optIn(row); opt != "" {
+		b.WriteString("    preview: runs only with " + opt + "\n")
 	}
 	if row.OwningToolClass != "" {
 		const label = "owner: "

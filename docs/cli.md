@@ -155,14 +155,15 @@ column_changes:
 
   `ALTER COLUMN TYPE`, general (or with `USING`)
     ✅ t1 · preview · copy_and_swap · migrate: yes · diff: yes
-    preview: runs only with --copy-and-swap
+    preview: runs only with migrate --copy-and-swap
 ```
 
 Each operation is one block under its area: the full name, wrapped, then
 its status mark and tier, its maturity (supported rows only), its backend,
 and whether `migrate` and the declarative `diff` admit it (`yes` runs,
 `ref` is refused today, `n/a` does not apply). `ga` is generally available;
-a `preview` row also names the flag a run passes to opt in. A row that
+a `preview` row also names the `migrate` flag a run passes to opt in
+(`diff` plans the route without opening it). A row that
 another tool owns names it on an `owner:` line. The full matrix, with the
 reason for every row, is [capabilities.md](capabilities.md); `--json`
 prints it for automation.

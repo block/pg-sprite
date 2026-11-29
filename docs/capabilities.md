@@ -30,11 +30,11 @@ refused form would take, what an operator who accepts a maintenance window can d
 - [Deliberately operator-owned](#deliberately-operator-owned)
 
 A ✅ marks an implemented capability; the tables below do not show which front door
-admits it — `pg-sprite capabilities` does (its `FRONT DOORS` column, or `front_doors` in
-`--json`). Every ✅ row also has a maturity: generally available (`ga`), or `preview`,
-which runs only when the run opts in. Today the preview rows are the ones on the
-copy-and-swap path; the `MATURITY` column of `pg-sprite capabilities`, or `maturity` in
-`--json`, names each row's.
+admits it — `pg-sprite capabilities` does (the `migrate:` and `diff:` entries on each
+operation's attribute line, or `front_doors` in `--json`). Every ✅ row also has a
+maturity: generally available (`ga`), or `preview`, which runs only when the run opts in.
+Today the preview rows are the ones on the copy-and-swap path; the same attribute line of
+`pg-sprite capabilities`, or `maturity` in `--json`, names each row's.
 The atomic RLS executor is available through `migrate --desired` and the Go API.
 For an existing table, `diff` shows RLS changes for review without emitting
 executable SQL; for a missing table, it previews the create with its RLS.

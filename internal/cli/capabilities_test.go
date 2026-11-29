@@ -165,7 +165,7 @@ func TestCapabilitiesTextPrintsEveryRowInFull(t *testing.T) {
 		if row.Maturity == capabilities.MaturityPreview {
 			sawPreview = true
 			require.NotEmpty(t, rest, row.ID)
-			assert.Equal(t, "preview: runs only with --copy-and-swap", rest[0], "preview row %s names its opt-in flag", row.ID)
+			assert.Equal(t, "preview: runs only with migrate --copy-and-swap", rest[0], "preview row %s names its opt-in flag", row.ID)
 			rest = rest[1:]
 		}
 		if row.OwningToolClass != "" {
@@ -180,8 +180,20 @@ func TestCapabilitiesTextPrintsEveryRowInFull(t *testing.T) {
 	assert.True(t, sawPreview, "the registry has preview rows")
 
 	for line := range strings.SplitSeq(out.String(), "\n") {
-		assert.LessOrEqual(t, utf8.RuneCountInString(line), 80, "line fits an 80-column terminal: %q", line)
+		assert.LessOrEqual(t, utf8.RuneCountInString(line), dryRunTextWidth, "line fits the wrap width the dry-run prose uses: %q", line)
 	}
+}
+
+// An owner that wraps continues under the first word after "owner: ",
+// not at the attribute indent.
+func TestCapabilitiesTextAlignsAWrappedOwner(t *testing.T) {
+	rows, err := capabilities.Rows()
+	require.NoError(t, err)
+	var out bytes.Buffer
+	require.NoError(t, writeCapabilitiesText(&out, palette{}, rows))
+
+	assert.Contains(t, out.String(), "    owner: owner tooling (`ALTER TABLE ... SET (...)`, then declare the\n"+
+		"           result in the file)\n")
 }
 
 // The two column-retype rows share a long prefix and differ in how they
@@ -201,7 +213,7 @@ func TestCapabilitiesTextDistinguishesTheColumnRetypeRows(t *testing.T) {
 	assert.Contains(t, out.String(), "\n"+
 		"  `ALTER COLUMN TYPE`, general (or with `USING`)\n"+
 		"    ✅ t1 · preview · copy_and_swap · migrate: yes · diff: yes\n"+
-		"    preview: runs only with --copy-and-swap\n"+
+		"    preview: runs only with migrate --copy-and-swap\n"+
 		"\n")
 }
 
