@@ -165,3 +165,60 @@ func TestRunDesiredReplacesAPartitionedUniqueIndexBeforeDroppingIt(t *testing.T)
 	require.NotNil(t, res.Convergence)
 	assert.Equal(t, migrate.ConvergenceVerified, res.Convergence.Status, "the same index is replaced a second time")
 }
+
+// A unique constraint on a partitioned table that the file declares as a
+// unique index of its name is replaced without ever leaving the key
+// unguarded: the index is built under a temporary name while the constraint
+// keeps rejecting duplicates, the constraint is dropped once the build is
+// valid, and the build takes the constraint's name with its partition
+// indexes.
+func TestRunDesiredReplacesAPartitionedUniqueConstraintWithAnIndex(t *testing.T) {
+	pool, url, schema := seedRegionKeys(t)
+	table := schema + ".orders"
+	_, err := pool.Exec(t.Context(), fmt.Sprintf(`
+		DROP INDEX %[1]s.orders_a_region_uq;
+		ALTER TABLE %[1]s.orders ADD CONSTRAINT orders_a_region_uq UNIQUE (a, region)`, schema))
+	require.NoError(t, err)
+	opts := blockingDropOptions()
+	opts.Connection = dbconn.Config{URL: url}
+	desired := parseDesired(t, regionKeysDesired(" INCLUDE (b)"))
+
+	report, err := diffplan.Plan(t.Context(), pool, diffplan.Request{Schema: schema, Desired: desired})
+	require.NoError(t, err)
+	require.Len(t, report.Statements, 3)
+	build, drop, rename := report.Statements[0], report.Statements[1], report.Statements[2]
+	assert.Equal(t, fmt.Sprintf("CREATE UNIQUE INDEX orders_a_region_uq_new ON ONLY %s.orders USING btree (a, region) INCLUDE (b)", schema), build.SQL)
+	assert.Equal(t, planner.ExecutionPartitionedIndexBuild, build.Execution)
+	assert.Equal(t, fmt.Sprintf("ALTER TABLE %s.orders DROP CONSTRAINT orders_a_region_uq", schema), drop.SQL)
+	require.NotNil(t, drop.Drops)
+	assert.Equal(t, schemadiff.DroppedConstraint, drop.Drops.Kind)
+	assert.Equal(t, fmt.Sprintf("ALTER INDEX %s.orders_a_region_uq_new RENAME TO orders_a_region_uq", schema), rename.SQL)
+
+	res, err := migrate.RunDesired(t.Context(), pool, migrate.DesiredRequest{
+		Schema:              schema,
+		Desired:             desired,
+		ExpectedFingerprint: report.Fingerprint,
+		AllowDestructive:    table,
+		AcceptBlocking:      table,
+	}, opts)
+	require.NoError(t, err, res.Detail)
+	require.NotNil(t, res.Convergence, res.Detail)
+	assert.Equal(t, migrate.ConvergenceVerified, res.Convergence.Status)
+
+	var constraints int
+	require.NoError(t, pool.QueryRow(t.Context(),
+		`SELECT count(*) FROM pg_constraint WHERE conrelid = to_regclass($1)`, table).Scan(&constraints))
+	assert.Zero(t, constraints, "the constraint is gone")
+	var def string
+	require.NoError(t, pool.QueryRow(t.Context(),
+		`SELECT pg_get_indexdef(to_regclass($1))`, schema+".orders_a_region_uq").Scan(&def))
+	assert.Contains(t, def, "UNIQUE INDEX orders_a_region_uq ON ONLY")
+	assert.Contains(t, def, "INCLUDE (b)")
+	names := partitionIndexNames(t, pool, schema)
+	require.Len(t, names, 3, "one index per partition")
+	for _, name := range names {
+		assert.True(t, strings.HasPrefix(name, "orders_a_region_uq_p"), "partition index %s carries the index's own name", name)
+	}
+	_, err = pool.Exec(t.Context(), fmt.Sprintf(`INSERT INTO %s.orders VALUES (1, 'us', 0)`, schema))
+	require.Error(t, err, "the index rejects a duplicate key")
+}

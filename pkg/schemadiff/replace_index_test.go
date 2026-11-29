@@ -5,6 +5,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/block/pg-sprite/pkg/statement"
 )
 
 const (
@@ -306,4 +308,48 @@ func TestDiffPartitionedReplacementNamesThePlainDrop(t *testing.T) {
 	require.ErrorAs(t, err, &u)
 	assert.Equal(t, CauseReplacementIndexName, u.Cause)
 	assert.Contains(t, err.Error(), `run DROP INDEX "public"."events_name_idx_new" when a lock on the table and every partition is acceptable and plan again`)
+}
+
+// A partitioned parent's unique constraint that the file declares as a
+// unique index of its name is replaced build-first like a plain table's:
+// the index is built under the temporary name while the constraint keeps
+// rejecting duplicates, the constraint is dropped only while that build is
+// in place, and the build is renamed to the constraint's name.
+func TestDiffReplacesAPartitionedParentsUniqueConstraintWithAnIndex(t *testing.T) {
+	live, desired := swapConstraintTable(), swapIndexTable(swapIndexDef)
+	live.PartitionKey, desired.PartitionKey = "RANGE (id)", "RANGE (id)"
+	changes, err := Diff("public", live, desired)
+	require.NoError(t, err)
+	temp, err := statement.RenameIndex(swapIndexDef, "events_email_key_new")
+	require.NoError(t, err)
+	create, err := statement.Qualify(temp, "public")
+	require.NoError(t, err)
+	require.Equal(t, []string{
+		create,
+		`ALTER TABLE "public"."events" DROP CONSTRAINT "events_email_key"`,
+		`ALTER INDEX "public"."events_email_key_new" RENAME TO "events_email_key"`,
+	}, sqls(changes))
+	assert.Equal(t, ChangeDropConstraint, changes[1].Kind)
+	assert.Equal(t, &IndexReplacement{Index: "events_email_key_new", Def: temp}, changes[1].Replacement,
+		"the constraint is dropped only while the new index is in place")
+	assert.Equal(t, &IndexRename{Index: "events_email_key_new", Def: temp}, changes[2].Renames)
+}
+
+// On a partitioned parent an invalid old index beside a valid replacement
+// is not an interrupted concurrent drop, since the parent has none: it
+// means a partition has no index attached. The refusal says so and names
+// the plain DROP INDEX, with no build to wait for.
+func TestDiffPartitionedReplacementRefusesAnInvalidOldIndexAsAnUnattachedPartition(t *testing.T) {
+	live, desired := base(), desiredUniqueName()
+	live.PartitionKey, desired.PartitionKey = "RANGE (id)", "RANGE (id)"
+	live.Indexes = []Index{
+		{Name: "events_name_idx", Def: liveNameIndex, Invalid: true},
+		{Name: "events_name_idx_new", Def: builtNameIndex},
+	}
+	_, err := Diff("public", live, desired)
+	require.ErrorIs(t, err, ErrUnsupportedChange)
+	var u *UnsupportedChangeError
+	require.ErrorAs(t, err, &u)
+	assert.Equal(t, CauseReplacementIndexName, u.Cause)
+	assert.Equal(t, `unsupported schema change: index "events_name_idx" is invalid, so a partition has no index attached to it, and its replacement "events_name_idx_new" is valid with the desired definition; run DROP INDEX "public"."events_name_idx" when a lock on the table and every partition is acceptable and plan again, and the plan renames "events_name_idx_new"`, err.Error())
 }

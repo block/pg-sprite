@@ -424,3 +424,63 @@ func waitForRenameLockWait(t *testing.T, pool *pgxpool.Pool, holder pgx.Tx) {
 		return err == nil && waiting
 	}, 30*time.Second, 25*time.Millisecond, "the rename must be waiting on the index's lock")
 }
+
+// A planned rename of a partitioned index renames, in the same transaction,
+// every partition index that carries the name the partitioned index build
+// derives from the old name, so the tree keeps the names a later build
+// under the new name expects. That holds for a declarative rename as much
+// as for a replacement's. A partition index under a name of its own keeps
+// it. When another relation already holds a derived name, the rename fails
+// with the permanent renamed-index-drift code and renames nothing, not even
+// the parent; once that name is freed the rename runs.
+func TestExecutePlannedIndexRenameRenamesThePartitionIndexesWithTheirParent(t *testing.T) {
+	pool, schema := newPool(t)
+	_, err := pool.Exec(t.Context(), fmt.Sprintf(`
+		CREATE TABLE %[1]s.orders (a int NOT NULL, region text NOT NULL) PARTITION BY LIST (region);
+		CREATE TABLE %[1]s.orders_us PARTITION OF %[1]s.orders FOR VALUES IN ('us');
+		CREATE TABLE %[1]s.orders_eu PARTITION OF %[1]s.orders FOR VALUES IN ('eu');
+		CREATE UNIQUE INDEX orders_a_uq ON ONLY %[1]s.orders (a, region);
+		CREATE UNIQUE INDEX orders_eu_own ON %[1]s.orders_eu (a, region);
+		ALTER INDEX %[1]s.orders_a_uq ATTACH PARTITION %[1]s.orders_eu_own`, schema))
+	require.NoError(t, err)
+	var usOID uint32
+	require.NoError(t, pool.QueryRow(t.Context(), `SELECT to_regclass($1)::oid`, schema+".orders_us").Scan(&usOID))
+	derived := func(index string) string { return fmt.Sprintf("%s_p%d", index, usOID) }
+	_, err = pool.Exec(t.Context(), fmt.Sprintf(`
+		CREATE UNIQUE INDEX %[2]s ON %[1]s.orders_us (a, region);
+		ALTER INDEX %[1]s.orders_a_uq ATTACH PARTITION %[1]s.%[2]s`, schema, derived("orders_a_uq")))
+	require.NoError(t, err)
+
+	pt := mustPreflight(t, pool, schema, "orders")
+	planned := schemadiff.IndexRename{Index: "orders_a_uq", Def: "CREATE UNIQUE INDEX orders_a_uq ON ONLY orders USING btree (a, region)"}
+	sql := fmt.Sprintf("ALTER INDEX %s.orders_a_uq RENAME TO orders_a_region_uq", schema)
+	rename := func(t *testing.T) error {
+		t.Helper()
+		tracker, err := progress.NewTracker(progress.WallClock{})
+		require.NoError(t, err)
+		return executor.ExecutePlannedIndexRenameWithProgress(t.Context(), pool, pt, mustParse(t, sql),
+			budget, executor.DefaultRetryPolicy(), planned, tracker)
+	}
+
+	t.Run("another relation holds a derived name", func(t *testing.T) {
+		_, err := pool.Exec(t.Context(), fmt.Sprintf(`
+			CREATE TABLE %[1]s.other (a int);
+			CREATE INDEX %[2]s ON %[1]s.other (a)`, schema, derived("orders_a_region_uq")))
+		require.NoError(t, err)
+		err = rename(t)
+		require.ErrorIs(t, err, executor.ErrRenamedIndexDrift)
+		assert.Equal(t, executor.CodeRenamedIndexDrift, executor.OutcomeCode(err))
+		assert.Contains(t, err.Error(), "another relation already holds that name; nothing was renamed")
+		names := relationNames(t, pool, schema)
+		assert.Contains(t, names, "orders_a_uq", "the parent keeps its name")
+		assert.Contains(t, names, derived("orders_a_uq"), "the partition index keeps its name")
+	})
+
+	t.Run("the derived name is free", func(t *testing.T) {
+		_, err := pool.Exec(t.Context(), fmt.Sprintf(`DROP TABLE %s.other`, schema))
+		require.NoError(t, err)
+		require.NoError(t, rename(t))
+		assert.ElementsMatch(t, []string{"orders", "orders_a_region_uq", "orders_eu", "orders_eu_own", "orders_us", derived("orders_a_region_uq")},
+			relationNames(t, pool, schema))
+	})
+}

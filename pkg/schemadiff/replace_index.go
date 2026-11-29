@@ -155,13 +155,20 @@ func isReplacementBuild(liveIdx, desiredIdx map[string]Index, adopted map[string
 // under temp is then the only index enforcing the rule, and a plan that
 // treated it as an undeclared index would drop it. The plan cannot tell the
 // invalid index from a build still running, so the refusal names the
-// statement that finishes the drop; the next plan is the rename alone. On a
-// partitioned parent, whose index has no concurrent drop, that statement is
-// the plain DROP INDEX.
+// statement that finishes the drop; the next plan is the rename alone.
+//
+// A partitioned parent's index has no concurrent drop, and a plain DROP
+// INDEX never leaves it invalid. There an invalid old index means a
+// partition has no index attached to it, so the refusal says that and names
+// the plain DROP INDEX, with no build to wait for.
 func refuseInterruptedReplacementDrop(partitioned bool, schema string, liveIdx, desiredIdx map[string]Index, adopted map[string]struct{}, had, want Index, temp string) error {
 	built, err := isReplacementBuild(liveIdx, desiredIdx, adopted, want, temp)
 	if err != nil || !built {
 		return err
+	}
+	if partitioned {
+		return unsupported(CauseReplacementIndexName, "%w: index %q is invalid, so a partition has no index attached to it, and its replacement %q is valid with the desired definition; run %s and plan again, and the plan renames %q",
+			ErrUnsupportedChange, had.Name, temp, leftoverIndexDrop(partitioned, schema, had.Name), temp)
 	}
 	return unsupported(CauseReplacementIndexName, "%w: index %q is invalid, and its replacement %q is valid with the desired definition, so an earlier replacement's drop of %q likely stopped part-way; once pg_stat_progress_create_index shows no backend building %q, run %s and plan again, and the plan renames %q",
 		ErrUnsupportedChange, had.Name, temp, had.Name, had.Name, leftoverIndexDrop(partitioned, schema, had.Name), temp)
