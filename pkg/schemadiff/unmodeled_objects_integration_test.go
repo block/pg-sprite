@@ -16,7 +16,8 @@ import (
 // Every object a desired file cannot declare is listed by kind and name: a
 // standalone sequence an application calls itself, a sequence OWNED BY a
 // column whose default does not call it, a view, a partition, a domain, a
-// function, a trigger, and the rest. What the model carries is not: tables, the
+// function, a trigger, and the rest. A partition is listed whether it is a
+// leaf or partitioned in turn, and so is each of its own partitions. What the model carries is not: tables, the
 // sequences their serial and identity columns own, enum types, and the
 // pieces PostgreSQL creates inside another object, such as a range type's
 // multirange and constructors, a view's defining rule, a foreign key's
@@ -53,6 +54,8 @@ func TestListUnmodeledObjects(t *testing.T) {
 		CREATE RULE orders_no_delete AS ON DELETE TO %[1]s.orders DO INSTEAD NOTHING;
 		CREATE TABLE %[1]s.ev (at date NOT NULL, updated_at timestamptz) PARTITION BY RANGE (at);
 		CREATE TABLE %[1]s.ev_2026 PARTITION OF %[1]s.ev FOR VALUES FROM ('2026-01-01') TO ('2027-01-01');
+		CREATE TABLE %[1]s.ev_2027 PARTITION OF %[1]s.ev FOR VALUES FROM ('2027-01-01') TO ('2028-01-01') PARTITION BY RANGE (at);
+		CREATE TABLE %[1]s.ev_2027_h1 PARTITION OF %[1]s.ev_2027 FOR VALUES FROM ('2027-01-01') TO ('2027-07-01');
 		CREATE TRIGGER ev_stamp BEFORE UPDATE ON %[1]s.ev FOR EACH ROW EXECUTE FUNCTION %[1]s.stamp();
 		CREATE STATISTICS %[1]s.customer_ref_n (dependencies) ON ref, n FROM %[1]s.customer;
 		CREATE FUNCTION %[1]s.valid(e %[1]s.email) RETURNS boolean LANGUAGE sql AS 'SELECT true';
@@ -77,6 +80,8 @@ func TestListUnmodeledObjects(t *testing.T) {
 		{Kind: schemadiff.UnmodeledMaterializedView, Name: "customer_counts"},
 		{Kind: schemadiff.UnmodeledOperator, Name: "===(email, email)"},
 		{Kind: schemadiff.UnmodeledPartition, Name: "ev_2026"},
+		{Kind: schemadiff.UnmodeledPartition, Name: "ev_2027"},
+		{Kind: schemadiff.UnmodeledPartition, Name: "ev_2027_h1"},
 		{Kind: schemadiff.UnmodeledRangeType, Name: "floatrange"},
 		{Kind: schemadiff.UnmodeledRule, Name: "orders_no_delete on orders"},
 		{Kind: schemadiff.UnmodeledSequence, Name: "claimed_seq"},
@@ -87,6 +92,34 @@ func TestListUnmodeledObjects(t *testing.T) {
 		{Kind: schemadiff.UnmodeledTrigger, Name: "ev_stamp on ev"},
 		{Kind: schemadiff.UnmodeledTrigger, Name: "orders_stamp on orders"},
 		{Kind: schemadiff.UnmodeledView, Name: "customer_view"},
+	}, objects)
+}
+
+// A foreign table attached as a partition is listed once, as the foreign
+// table it is, not again as a partition. Creating the foreign-data wrapper
+// it needs takes a superuser, which a shared server may not grant.
+func TestListUnmodeledObjectsListsAForeignPartitionOnce(t *testing.T) {
+	testutil.SkipOnSharedServer(t, "creates a foreign-data wrapper, which takes a superuser")
+	// A foreign-data wrapper and its server are database-wide, so this test
+	// has a database of its own.
+	pool, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: testutil.NewDatabase(t, testutil.StartPostgres(t))})
+	require.NoError(t, err)
+	defer pool.Close()
+	schema := testutil.NewSchema(t, pool)
+
+	_, err = pool.Exec(t.Context(), fmt.Sprintf(`
+		CREATE FOREIGN DATA WRAPPER archive_fdw;
+		CREATE SERVER archive FOREIGN DATA WRAPPER archive_fdw;
+		CREATE TABLE %[1]s.ev (at date NOT NULL) PARTITION BY RANGE (at);
+		CREATE FOREIGN TABLE %[1]s.ev_2020 PARTITION OF %[1]s.ev FOR VALUES FROM ('2020-01-01') TO ('2021-01-01') SERVER archive;
+		CREATE TABLE %[1]s.ev_2026 PARTITION OF %[1]s.ev FOR VALUES FROM ('2026-01-01') TO ('2027-01-01');`, pgx.Identifier{schema}.Sanitize()))
+	require.NoError(t, err)
+
+	objects, err := schemadiff.ListUnmodeledObjects(t.Context(), pool, schema)
+	require.NoError(t, err)
+	assert.Equal(t, []schemadiff.UnmodeledObject{
+		{Kind: schemadiff.UnmodeledForeignTable, Name: "ev_2020"},
+		{Kind: schemadiff.UnmodeledPartition, Name: "ev_2026"},
 	}, objects)
 }
 

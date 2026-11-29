@@ -3,6 +3,7 @@ package schemadiff
 import (
 	"context"
 	"fmt"
+	"slices"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
@@ -41,7 +42,10 @@ const listEnumTypesSQL = `
 //
 // A caller that turns a live schema into desired files (an initial pull)
 // writes each one with [RenderEnumType], since a database built from the
-// table files alone lacks the types their columns use.
+// table files alone lacks the types their columns use. The server stores the
+// empty label, which a desired file cannot declare, so a type that has it
+// fails the listing with [statement.ErrEnumLabel] instead of yielding a file
+// the parser refuses.
 func ListEnumTypes(ctx context.Context, db *pgxpool.Pool, schema string) ([]EnumType, error) {
 	rows, err := db.Query(ctx, listEnumTypesSQL, schema)
 	if err != nil {
@@ -54,6 +58,10 @@ func ListEnumTypes(ctx context.Context, db *pgxpool.Pool, schema string) ([]Enum
 		enumType := EnumType{Schema: schema}
 		if err := rows.Scan(&enumType.Name, &enumType.Labels); err != nil {
 			return nil, fmt.Errorf("scan enum type in schema %q: %w", schema, err)
+		}
+		if slices.Contains(enumType.Labels, "") {
+			return nil, fmt.Errorf("%w: enum type %q in schema %q has the empty label, which a desired file cannot declare; rename it with ALTER TYPE ... RENAME VALUE",
+				statement.ErrEnumLabel, enumType.Name, schema)
 		}
 		types = append(types, enumType)
 	}

@@ -72,6 +72,27 @@ func TestListEnumTypesLeavesOutExtensionMembers(t *testing.T) {
 	assert.Equal(t, []schemadiff.EnumType{{Schema: schema, Name: "status", Labels: []string{"new"}}}, types)
 }
 
+// The server stores the empty label, which a desired file cannot declare,
+// so a schema holding a type with it fails the listing with the type named,
+// rather than yielding a file the parser refuses.
+func TestListEnumTypesRefusesTheEmptyLabel(t *testing.T) {
+	pool, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: testutil.StartPostgres(t)})
+	require.NoError(t, err)
+	t.Cleanup(pool.Close)
+	schema := testutil.NewSchema(t, pool)
+	_, err = pool.Exec(t.Context(), fmt.Sprintf(`
+		CREATE TYPE %[1]s.status AS ENUM ('new');
+		ALTER TYPE %[1]s.status ADD VALUE '';`, pgx.Identifier{schema}.Sanitize()))
+	require.NoError(t, err)
+
+	_, err = schemadiff.ListEnumTypes(t.Context(), pool, schema)
+	require.ErrorIs(t, err, statement.ErrEnumLabel)
+	assert.ErrorContains(t, err, fmt.Sprintf(`enum type "status" in schema %q has the empty label`, schema))
+
+	_, parseErr := statement.ParseDesiredFile(schemadiff.RenderEnumType(schemadiff.EnumType{Schema: schema, Name: "status", Labels: []string{"new", ""}}))
+	require.ErrorIs(t, parseErr, statement.ErrEnumLabel, "the file the listing declines to yield is one the parser refuses")
+}
+
 // A rendered enum type is a desired file the parser admits as that type,
 // and planning it against the live type it came from changes nothing.
 func TestRenderEnumTypeRoundTrips(t *testing.T) {

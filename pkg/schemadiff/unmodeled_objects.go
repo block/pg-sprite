@@ -97,7 +97,9 @@ type UnmodeledObject struct {
 // extension, and objects internal to another (a range type's multirange
 // and constructor functions, an identity sequence, a composite type's
 // relation, which the type itself stands for, a view's defining rule, a
-// foreign key's triggers). Each arm excludes what the model already
+// foreign key's triggers). An internal dependency of an object on a part of
+// itself, such as a partitioned table's on its partition key columns, does
+// not make it internal to another. Each arm excludes what the model already
 // carries: an enum is modeled, a serial's or identity column's sequence
 // travels with its column, and the row type of a table, view, or sequence
 // is part of that relation. A sequence counts as a serial's under the rule
@@ -243,6 +245,8 @@ const listUnmodeledObjectsSQL = `
 	    WHERE e.classid OPERATOR(pg_catalog.=) o.classid
 	      AND e.objid OPERATOR(pg_catalog.=) o.objid
 	      AND e.deptype OPERATOR(pg_catalog.=) ANY (ARRAY['e', 'i']::pg_catalog."char"[])
+	      AND NOT (e.refclassid OPERATOR(pg_catalog.=) o.classid
+	               AND e.refobjid OPERATOR(pg_catalog.=) o.objid)
 	)
 	ORDER BY o.kind COLLATE pg_catalog."C", o.name COLLATE pg_catalog."C"`
 
