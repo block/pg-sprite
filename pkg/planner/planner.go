@@ -94,6 +94,8 @@ func Reasons() []Reason {
 		ReasonPartitionKey,
 		ReasonNotNullWithoutDefault,
 		ReasonColumnLimit,
+		ReasonTablespaceNotFound,
+		ReasonTablespaceCreateDenied,
 		ReasonCascadingDrop,
 		ReasonUnsupportedOperation,
 	}
@@ -230,6 +232,17 @@ const (
 	// table is rebuilt, so PostgreSQL refuses the statement (SQLSTATE
 	// 54011) however few live columns the table has; it could only fail.
 	ReasonColumnLimit Reason = "column-limit"
+	// ReasonTablespaceNotFound: SET TABLESPACE on a partitioned parent
+	// names a tablespace the server does not have. PostgreSQL refuses the
+	// statement (SQLSTATE 42704), so it could only fail. Create the
+	// tablespace, or name one that exists, then re-plan.
+	ReasonTablespaceNotFound Reason = "tablespace-not-found"
+	// ReasonTablespaceCreateDenied: SET TABLESPACE on a partitioned parent
+	// names a tablespace, other than the database's default, that the
+	// connected role holds no CREATE privilege on. PostgreSQL refuses the
+	// statement (SQLSTATE 42501), so it could only fail. Grant CREATE on
+	// the tablespace to the role, then re-plan.
+	ReasonTablespaceCreateDenied Reason = "tablespace-create-denied"
 	// ReasonCascadingDrop: a drop with CASCADE, which also drops whatever
 	// depends on what it drops: a view or policy that reads a dropped
 	// column, or another table's foreign key on a dropped key. Those
@@ -586,6 +599,14 @@ const MayStallSubscriptionHelp = "add the same rule on the publisher first, so i
 // decision, phrased to follow a sentence that names the partitioned
 // tables.
 const PartitionKeyHelp = "create a new partitioned table with the new column definition and move the rows into it"
+
+// TablespaceNotFoundHelp is the operator-facing manual path for a
+// tablespace-not-found decision.
+const TablespaceNotFoundHelp = "create the tablespace, or name one that exists, then re-plan"
+
+// TablespaceCreateDeniedHelp is the operator-facing manual path for a
+// tablespace-create-denied decision.
+const TablespaceCreateDeniedHelp = "grant CREATE on the tablespace to the role, or name the database's default tablespace, which needs no grant, then re-plan"
 
 // PublishingHelp is the operator-facing order of work for a change that
 // sends subscribers a column or a table they do not have yet, for the
@@ -1031,6 +1052,13 @@ type Facts struct {
 	// an ordinary table or a partition, none for a partitioned parent.
 	// StorageUnread when the fact was not read, as in an offline lint.
 	Storage TableStorage
+	// Tablespaces maps the tablespace a SET TABLESPACE on a partitioned
+	// parent names to whether the connected role may name it
+	// (preflight.ReadTablespaceUse). A name absent from the map was not
+	// read, as in an offline lint, or for a table with storage, whose move
+	// routes to copy-and-swap; the server's own check at execution remains
+	// the backstop.
+	Tablespaces map[string]preflight.TablespaceUse
 	// SessionTimeZone is the TimeZone setting the engine's sessions run
 	// with (preflight.SessionTimeZone): the zone a change between
 	// timestamp and timestamptz reads every stored value in. Empty when
@@ -1866,7 +1894,7 @@ func classifyOp(op statement.Op, st statement.Statement, facts Facts, sql string
 		}
 
 	case statement.OpSetTablespace:
-		d.Route, d.Reason, d.Unverified = classifySetTablespace(facts.Storage)
+		d.Route, d.Reason, d.Unverified = classifySetTablespace(facts.Storage, facts.Tablespaces[op.Name])
 
 	case statement.OpAddConstraint:
 		d = classifyAddConstraint(op, st, sql, single)
@@ -2047,16 +2075,35 @@ func constraintNaming(facts Facts) statement.ConstraintNaming {
 // the tablespace as the default for partitions created later, under a
 // brief ACCESS EXCLUSIVE on the parent alone, and moves no existing
 // partition or index. Unread storage fails closed to the move, and says so.
-func classifySetTablespace(storage TableStorage) (Route, Reason, bool) {
+// On a partitioned parent the statement could still only fail when it names
+// a tablespace the server does not have or the role may not use, which
+// PostgreSQL checks before it changes anything.
+func classifySetTablespace(storage TableStorage, use preflight.TablespaceUse) (Route, Reason, bool) {
 	switch storage {
 	case StoragePartitionedParent:
-		return RouteNative, ReasonMetadataOnly, false
+		return classifyParentTablespace(use)
 	case StorageHeap:
 		return RouteCopyAndSwap, ReasonRelocation, false
 	case StorageUnread:
 		return RouteCopyAndSwap, ReasonRelocation, true
 	}
 	return RouteCopyAndSwap, ReasonRelocation, true
+}
+
+// classifyParentTablespace routes SET TABLESPACE on a partitioned parent by
+// whether the role may name the tablespace. An unread tablespace keeps the
+// metadata-only route, and the server's own check at execution remains the
+// backstop.
+func classifyParentTablespace(use preflight.TablespaceUse) (Route, Reason, bool) {
+	switch use {
+	case preflight.TablespaceMissing:
+		return RouteRefuse, ReasonTablespaceNotFound, false
+	case preflight.TablespaceCreateDenied:
+		return RouteRefuse, ReasonTablespaceCreateDenied, false
+	case preflight.TablespaceUnread, preflight.TablespaceUsable:
+		return RouteNative, ReasonMetadataOnly, false
+	}
+	return RouteNative, ReasonMetadataOnly, false
 }
 
 // classifyTypeChange routes ALTER COLUMN TYPE: binary-coercible changes are

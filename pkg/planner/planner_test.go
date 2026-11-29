@@ -95,6 +95,46 @@ func TestClassifySetTablespaceOnAPartitionedParentIsMetadataOnly(t *testing.T) {
 	assert.False(t, heap.Decisions[0].Unverified, "a heap read live is a proven move")
 }
 
+// PostgreSQL checks the tablespace a SET TABLESPACE names before it changes
+// anything: a name no tablespace has fails with SQLSTATE 42704, and one the
+// role holds no CREATE on, other than the database's default, with 42501.
+// On a partitioned parent, whose change is otherwise metadata-only, the
+// planner refuses both from the read; a usable or unread tablespace keeps
+// the metadata-only route. A heap's move routes to copy-and-swap whatever
+// the tablespace.
+func TestClassifySetTablespaceOnAPartitionedParentRefusesATablespaceItCannotName(t *testing.T) {
+	const sql = "ALTER TABLE app.events SET TABLESPACE archive"
+	cases := map[preflight.TablespaceUse]struct {
+		route  planner.Route
+		reason planner.Reason
+	}{
+		preflight.TablespaceMissing:      {planner.RouteRefuse, planner.ReasonTablespaceNotFound},
+		preflight.TablespaceCreateDenied: {planner.RouteRefuse, planner.ReasonTablespaceCreateDenied},
+		preflight.TablespaceUsable:       {planner.RouteNative, planner.ReasonMetadataOnly},
+		preflight.TablespaceUnread:       {planner.RouteNative, planner.ReasonMetadataOnly},
+	}
+	for use, want := range cases {
+		parent, err := planner.Classify(sql, planner.Facts{
+			Storage:     planner.StoragePartitionedParent,
+			Tablespaces: map[string]preflight.TablespaceUse{"archive": use},
+		})
+		require.NoError(t, err)
+		require.Len(t, parent.Decisions, 1)
+		assert.Equal(t, want.route, parent.Decisions[0].Route, use)
+		assert.Equal(t, want.reason, parent.Decisions[0].Reason, use)
+		assert.False(t, parent.Decisions[0].Unverified, use)
+	}
+
+	heap, err := planner.Classify(sql, planner.Facts{
+		Storage:     planner.StorageHeap,
+		Tablespaces: map[string]preflight.TablespaceUse{"archive": preflight.TablespaceMissing},
+	})
+	require.NoError(t, err)
+	require.Len(t, heap.Decisions, 1)
+	assert.Equal(t, planner.RouteCopyAndSwap, heap.Decisions[0].Route)
+	assert.Equal(t, planner.ReasonRelocation, heap.Decisions[0].Reason)
+}
+
 // Without the storage fact, as in an offline lint, the planner cannot tell
 // a heap from a partitioned parent: it fails closed to the move and marks
 // the decision unverified, since the same statement may be metadata-only.
@@ -1852,6 +1892,8 @@ func TestReasonsVocabularyPinned(t *testing.T) {
 		planner.ReasonPartitionKey,
 		planner.ReasonNotNullWithoutDefault,
 		planner.ReasonColumnLimit,
+		planner.ReasonTablespaceNotFound,
+		planner.ReasonTablespaceCreateDenied,
 		planner.ReasonCascadingDrop,
 		planner.ReasonUnsupportedOperation,
 	}, planner.Reasons())

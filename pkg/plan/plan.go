@@ -99,7 +99,9 @@ import (
 // Version 41 added the trigger_reads and unchecked_triggers decision fields.
 // Version 42 added the catalog_only_steps decision field and widened
 // proven_catalog_only to every shape the server proves.
-const FormatVersion = 42
+// Version 43 added the tablespace-not-found and tablespace-create-denied
+// planner reasons, and keys a planner refusal's class on its reason.
+const FormatVersion = 43
 
 // Source identifies which front door derived the plan.
 type Source string
@@ -750,7 +752,7 @@ func FromRouted(rs router.Statement) (Statement, error) {
 		// own; stamp the same typed reason the run path's refusal verdict
 		// reports, so a dry-run report and a run receipt for the same
 		// statement match on the typed field alone.
-		r := RouteRefusal()
+		r := RouteRefusal(FirstRefusedReason(rs.Decisions))
 		st.Reason, st.Class, st.Owner = r.Reason(), r.Class(), r.Owner()
 		st.BlockingPassthroughEligible = new(verdict.AcceptedBlockingEligible(r))
 	}

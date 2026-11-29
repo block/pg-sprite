@@ -242,7 +242,7 @@ func routeRefusalVerdict(st statement.Statement, rs router.Statement) verdict.Ve
 		Statement: st.SQL(),
 		Table:     qualified(st),
 		Detail:    "the planner knows no safe path for this statement",
-	}.WithRefusal(plan.RouteRefusal())
+	}.WithRefusal(plan.RouteRefusal(plan.FirstRefusedReason(rs.Decisions)))
 	d, ok := firstRefusedDecision(rs.Decisions)
 	if !ok {
 		return v
@@ -297,6 +297,12 @@ func refusedDecisionDetail(d planner.Decision) (string, bool) {
 	case planner.ReasonColumnLimit:
 		return fmt.Sprintf("%s adds a column to %s, and a dropped column keeps its number until the table is rebuilt; %s",
 			d.Operation, planner.ColumnLimitSubject(d.ColumnLimit), planner.ColumnLimitHelp(d.ColumnLimit)), true
+	case planner.ReasonTablespaceNotFound:
+		return fmt.Sprintf("%s names a tablespace the server does not have, and PostgreSQL refuses it; %s",
+			d.Operation, planner.TablespaceNotFoundHelp), true
+	case planner.ReasonTablespaceCreateDenied:
+		return fmt.Sprintf("%s names a tablespace the connected role holds no CREATE privilege on, and PostgreSQL refuses it; %s",
+			d.Operation, planner.TablespaceCreateDeniedHelp), true
 	case planner.ReasonCascadingDrop:
 		return fmt.Sprintf("%s uses CASCADE, which also drops the objects that depend on it, such as views, row-level security policies, or other tables' foreign keys, "+
 			"outside this statement's table; drop each dependent object explicitly, then resubmit without CASCADE, "+

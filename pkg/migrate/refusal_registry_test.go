@@ -10,6 +10,7 @@ import (
 
 	"github.com/block/pg-sprite/pkg/executor"
 	"github.com/block/pg-sprite/pkg/plan"
+	"github.com/block/pg-sprite/pkg/planner"
 	"github.com/block/pg-sprite/pkg/preflight"
 	"github.com/block/pg-sprite/pkg/schemachange"
 	"github.com/block/pg-sprite/pkg/schemadiff"
@@ -121,7 +122,9 @@ func deriveRefusalKeys() (keys []classifiedKey, admitted []string) {
 	for _, s := range siteRefusals() {
 		keys = append(keys, classifiedKey{"site:" + s.site, s.refusal, true})
 	}
-	keys = append(keys, classifiedKey{"route", plan.RouteRefusal(), true})
+	for _, reason := range planner.Reasons() {
+		keys = append(keys, classifiedKey{"route:" + string(reason), plan.RouteRefusal(reason), true})
+	}
 	keys = append(keys, classifiedKey{"row-security-review", plan.RowSecurityReviewRefusal(), true})
 	return keys, admitted
 }

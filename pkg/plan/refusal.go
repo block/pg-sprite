@@ -2,6 +2,7 @@ package plan
 
 import (
 	"github.com/block/pg-sprite/pkg/executor"
+	"github.com/block/pg-sprite/pkg/planner"
 	"github.com/block/pg-sprite/pkg/preflight"
 	"github.com/block/pg-sprite/pkg/verdict"
 )
@@ -79,10 +80,34 @@ func PartitionRefusal(cause preflight.PartitionRefusalCause) (verdict.Refusal, b
 	}
 }
 
-// RouteRefusal classifies a routed statement the planner has no safe path
-// for: an admitted ALTER TABLE operation with no route. The key is the site.
-func RouteRefusal() verdict.Refusal {
-	return verdict.CapabilityBoundary(verdict.ReasonUnsupportedStatement)
+// RouteRefusal classifies a routed statement the planner refused, keyed on
+// the planner reason of its first refused operation. A tablespace a SET
+// TABLESPACE on a partitioned parent cannot name is environmental: the same
+// statement runs once the tablespace exists, or once the role holds CREATE
+// on it, so the server has to change, not the statement or the engine. Every
+// other reason is an admitted ALTER TABLE operation the planner has no safe
+// path for.
+func RouteRefusal(reason planner.Reason) verdict.Refusal {
+	switch reason {
+	case planner.ReasonTablespaceNotFound:
+		return verdict.Environmental(verdict.ReasonUnsupportedStatement)
+	case planner.ReasonTablespaceCreateDenied:
+		return verdict.Environmental(verdict.ReasonInsufficientPrivileges)
+	default:
+		return verdict.CapabilityBoundary(verdict.ReasonUnsupportedStatement)
+	}
+}
+
+// FirstRefusedReason is the planner reason of the first operation the
+// planner refused, the one a route refusal is keyed on and its detail
+// explains; empty when it refused none.
+func FirstRefusedReason(decisions []planner.Decision) planner.Reason {
+	for _, d := range decisions {
+		if d.Route == planner.RouteRefuse {
+			return d.Reason
+		}
+	}
+	return ""
 }
 
 // ChangedForeignKeyRefusal classifies the desired-state drop of a foreign key
