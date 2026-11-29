@@ -685,6 +685,10 @@ func Diff(schema string, live, desired Model) ([]Change, error) {
 		}
 	}
 
+	if differences := columnStorageDifferences(liveCols, desired.Columns); len(differences) > 0 {
+		return nil, unsupported(CauseColumnStorage, "%w: %s", ErrUnsupportedChange, strings.Join(differences, "; "))
+	}
+
 	// Columns present on both sides: type, default, and nullability deltas.
 	for _, col := range desired.Columns {
 		liveCol, ok := liveCols[col.Name]
@@ -853,17 +857,6 @@ func alterColumnChanges(table string, live, desired Column) ([]Change, error) {
 		return nil, unsupported(CauseCollationChange, "%w: column %q collation changes from %s to %s, which rewrites the column and rebuilds its indexes; keep %s in the file",
 			ErrUnsupportedChange, live.Name, describeCollation(live.Collation), describeCollation(desired.Collation), keepCollation(live.Collation))
 	}
-	// Compression and storage are catalog settings the diff does not
-	// converge, so a difference fails closed instead of diffing to silence,
-	// as a table's storage parameters do.
-	if live.Compression != desired.Compression {
-		return nil, unsupported(CauseColumnStorage, "%w: column %q compression differs between live (%s) and desired (%s); %s",
-			ErrUnsupportedChange, live.Name, describeSetting(live.Compression), describeSetting(desired.Compression), keepClause("COMPRESSION", live.Compression))
-	}
-	if live.Storage != desired.Storage {
-		return nil, unsupported(CauseColumnStorage, "%w: column %q storage differs between live (%s) and desired (%s); %s",
-			ErrUnsupportedChange, live.Name, describeSetting(live.Storage), describeSetting(desired.Storage), keepClause("STORAGE", live.Storage))
-	}
 	if desired.IsGenerated() && live.Type != desired.Type {
 		return nil, unsupported(CauseGenerated, "%w: column %q generated column type change", ErrUnsupportedChange, live.Name)
 	}
@@ -949,6 +942,31 @@ func collatedType(c Column) string {
 
 // describeSetting names a column's compression method or storage mode in a
 // refusal, "default" when the column declares none.
+// columnStorageDifferences describes every compression and storage
+// difference between a desired column and the live column it keeps, in
+// column order. Both are catalog settings the diff does not converge, so a
+// difference fails closed instead of diffing to silence, as a table's
+// storage parameters do; listing them all lets the operator fix the file in
+// one pass.
+func columnStorageDifferences(liveCols map[string]Column, desired []Column) []string {
+	var differences []string
+	for _, want := range desired {
+		have, ok := liveCols[want.Name]
+		if !ok {
+			continue
+		}
+		if have.Compression != want.Compression {
+			differences = append(differences, fmt.Sprintf("column %q compression differs between live (%s) and desired (%s); %s",
+				have.Name, describeSetting(have.Compression), describeSetting(want.Compression), keepClause("COMPRESSION", have.Compression)))
+		}
+		if have.Storage != want.Storage {
+			differences = append(differences, fmt.Sprintf("column %q storage differs between live (%s) and desired (%s); %s",
+				have.Name, describeSetting(have.Storage), describeSetting(want.Storage), keepClause("STORAGE", have.Storage)))
+		}
+	}
+	return differences
+}
+
 func describeSetting(value string) string {
 	if value == "" {
 		return "default"

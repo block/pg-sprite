@@ -68,6 +68,23 @@ func TestDiffRefusesAColumnCompressionDifference(t *testing.T) {
 	assert.Empty(t, changes, "a file that declares the live method plans no change")
 }
 
+// A file that differs from several live columns is refused once, naming
+// every column and the clause each needs, so the file is fixed in one pass.
+func TestDiffRefusesEveryColumnStorageDifferenceAtOnce(t *testing.T) {
+	pool, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: testutil.StartPostgres(t)})
+	require.NoError(t, err)
+	defer pool.Close()
+	schema := testutil.NewSchema(t, pool)
+
+	_, err = pool.Exec(t.Context(), fmt.Sprintf(
+		"CREATE TABLE %s.doc (id bigint PRIMARY KEY, body text COMPRESSION pglz, note text, meta text COMPRESSION pglz)", schema))
+	require.NoError(t, err)
+
+	_, err = diffAgainstFile(t, pool, schema, "doc", "CREATE TABLE doc (id bigint PRIMARY KEY, body text, note text, meta text)")
+	requireColumnStorageRefusal(t, err, `column "body" compression differs between live (pglz) and desired (default); declare COMPRESSION pglz on the column in the desired file; `+
+		`column "meta" compression differs between live (pglz) and desired (default); declare COMPRESSION pglz on the column in the desired file`)
+}
+
 // On a server whose column definition can declare a storage mode, a file
 // whose mode differs from the live column's is refused the same way.
 func TestDiffRefusesAColumnStorageDifference(t *testing.T) {
