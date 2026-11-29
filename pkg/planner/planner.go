@@ -403,6 +403,23 @@ type Decision struct {
 	// "publication" with its identifier quoted, present whenever one
 	// blocks the change, whatever the decision's reason.
 	DependentPublications []string `json:"dependent_publications,omitempty"`
+	// StopsSubscriptions names the logical replication subscriptions that
+	// write the table, each rendered "subscription" with its identifier
+	// quoted, when the operation leaves the table unable to take a change
+	// the publisher still sends: it drops a column or changes its type, or
+	// makes a column NOT NULL that the publisher may send NULL or not send
+	// at all. The subscription's apply worker then fails on the first such
+	// change and retries it in a loop, and the publisher's slot keeps WAL
+	// until the subscriber catches up. The field is advisory and leaves the
+	// route unchanged: the subscriber cannot see whether the publisher has
+	// already made the change, which is what makes it safe.
+	StopsSubscriptions []string `json:"stops_subscriptions,omitempty"`
+	// MayStallSubscriptions names the logical replication subscriptions
+	// that write the table when the operation adds a uniqueness or CHECK
+	// rule that a row the publisher sends later can break, which stops
+	// the subscription's replication at that row. Advisory, like
+	// StopsSubscriptions.
+	MayStallSubscriptions []string `json:"may_stall_subscriptions,omitempty"`
 	// DependentGeneratedColumns names the generated columns whose
 	// expression reads the column, each rendered "schema"."table"."column"
 	// with every identifier quoted, present whenever one blocks the change,
@@ -487,6 +504,34 @@ func PublicationHelp(kind statement.OpKind) string {
 	return "remove the column from those publications' column lists and row filters with ALTER PUBLICATION ... SET TABLE, run the change, then add it back; " +
 		"until it is back, subscribers do not receive the column, or receive rows the row filter would have held back"
 }
+
+// SubscriptionHelp is the operator-facing manual path for an operation of
+// kind that stops the replication of the subscriptions writing the table
+// (Decision.StopsSubscriptions), phrased to follow a sentence that names
+// them. The publisher has to stop sending what the table would refuse
+// before the table refuses it, except for an added column, which the
+// publisher cannot send until the subscriber has it.
+func SubscriptionHelp(kind statement.OpKind) string {
+	switch kind {
+	case statement.OpDropColumn:
+		return "drop the column on the publisher first, or take it out of the publication, then run the change here"
+	case statement.OpAlterColumnType:
+		return "run the change here first only if the new type accepts every value the publisher sends, as a wider type does; otherwise change the type on the publisher first, so it sends only values the new type accepts"
+	case statement.OpDropConstraint, statement.OpDropIndex:
+		return "point REPLICA IDENTITY at another unique index first, unless the publisher sends whole rows (REPLICA IDENTITY FULL), then run the change here"
+	case statement.OpRenameColumn, statement.OpRenameTable, statement.OpSetSchema:
+		return "pause writes to the table on the publisher until the subscription has caught up, then make the same change on both sides before writes resume"
+	case statement.OpAddColumn:
+		return "give the column a DEFAULT, or add it without NOT NULL and set NOT NULL once the publisher sends it"
+	}
+	return "make the column NOT NULL on the publisher first, so it never sends NULL in it, then run the change here"
+}
+
+// MayStallSubscriptionHelp is the operator-facing check for an operation
+// that adds a rule a row the publisher sends later can break
+// (Decision.MayStallSubscriptions), phrased to follow a sentence that names
+// the subscriptions.
+const MayStallSubscriptionHelp = "add the same rule on the publisher first, so it never sends a row that breaks it"
 
 // PartitionKeyHelp is the operator-facing manual path for a partition-key
 // decision, phrased to follow a sentence that names the partitioned
@@ -772,6 +817,10 @@ type Facts struct {
 	// list or row filter for the table names it
 	// (preflight.ReadColumnDependents), each rendered "publication".
 	DependentPublications ColumnDependents
+	// Subscriptions names the logical replication subscriptions that write
+	// the table or a table below it (preflight.ReadSubscriptions). The zero
+	// value names none, as when the fact was not read in an offline lint.
+	Subscriptions preflight.Subscriptions
 	// GeneratedColumnCopies maps each generated column to its own copies,
 	// named as DependentGeneratedColumns names them, so a statement that
 	// drops a generated column stops it blocking a change to the columns
@@ -1245,6 +1294,7 @@ func Classify(sql string, facts Facts) (Plan, error) {
 			opFacts = withoutDroppedGeneratedColumns(ops[:i], facts)
 		}
 		d := classifyOp(op, st, opFacts, sql, single)
+		d.StopsSubscriptions, d.MayStallSubscriptions = subscriptionsReached(op, d.Reason, facts.Subscriptions)
 		if op.Kind == statement.OpValidateConstraint && !allTakeShareUpdateExclusiveOnly(ops) {
 			// One ALTER TABLE holds the strongest lock any of its
 			// operations needs for the whole statement, so the
@@ -1262,6 +1312,92 @@ func Classify(sql string, facts Facts) (Plan, error) {
 		plan.Decisions = append(plan.Decisions, d)
 	}
 	return plan, nil
+}
+
+// subscriptionsReached returns the subscriptions whose replication op
+// stops, or else those whose replication a later row can stall, among the
+// subscriptions that write a table op reaches: the table alone under
+// ONLY, the table and every table below it otherwise. reason is how the
+// planner routed op, which proves a binary-coercible retype a relabel the
+// subscriber's column takes every value it took before.
+func subscriptionsReached(op statement.Op, reason Reason, subs preflight.Subscriptions) (stops, mayStall []string) {
+	reached := subs.Tree
+	if op.Only {
+		reached = subs.Own
+	}
+	switch {
+	case len(reached) == 0:
+		return nil, nil
+	case op.Kind == statement.OpAlterColumnType && reason == ReasonBinaryCoercible:
+		// The new type accepts every value of the old one, which already
+		// accepts everything the publisher sends.
+		return nil, nil
+	case stopsReplication(op), subs.DropsIdentity(op.Kind, op.Name, op.Indexes):
+		return reached, nil
+	case mayStallReplication(op):
+		return nil, reached
+	}
+	return nil, nil
+}
+
+// stopsReplication reports whether op leaves a subscriber's table unable
+// to take a change its publisher sends as it sends it now. The apply
+// worker finds the table by the publisher's schema and table name, and
+// each column by the publisher's column name, so a rename or a move of
+// either stops it. So does a column the publisher sends being dropped or
+// retyped, or a column becoming NOT NULL that the publisher may send NULL
+// in, or does not send at all because it does not have it. An added NOT
+// NULL column with no DEFAULT is the last case; a NOT NULL that only the
+// column's domain spells is not seen.
+func stopsReplication(op statement.Op) bool {
+	switch op.Kind {
+	case statement.OpDropColumn, statement.OpAlterColumnType, statement.OpSetNotNull,
+		statement.OpRenameColumn, statement.OpRenameTable, statement.OpSetSchema:
+		return true
+	case statement.OpAddConstraint:
+		return op.Constraint == statement.ConstraintNotNull
+	case statement.OpAddColumn:
+		return addsNotNullColumnWithoutDefault(op)
+	}
+	return false
+}
+
+// addsNotNullColumnWithoutDefault reports whether the add-column op adds
+// a column that is NOT NULL, declared or as part of a primary key, with no
+// DEFAULT and no stored generation to fill it: a row the publisher sends
+// without the column then fails it.
+func addsNotNullColumnWithoutDefault(op statement.Op) bool {
+	if op.Default != statement.DefaultNone || op.GeneratedStored {
+		return false
+	}
+	return op.DeclaresNotNull || slices.Contains(op.InlineConstraints, statement.ConstraintPrimaryKey)
+}
+
+// mayStallReplication reports whether op adds a rule a row the publisher
+// sends later can break: a primary key, unique, CHECK or exclusion
+// constraint built with the statement, or a unique index. A subscriber's apply worker runs as a
+// replica, so it fires no foreign key's triggers, and a foreign key does
+// not count.
+func mayStallReplication(op statement.Op) bool {
+	switch op.Kind {
+	case statement.OpAddConstraint:
+		// USING INDEX promotes a unique index the table already has, whose
+		// rule already holds.
+		return !op.UsingIndex && constraintRuleRowsCanBreak(op.Constraint)
+	case statement.OpCreateIndex:
+		return op.Unique
+	case statement.OpAddColumn:
+		return slices.ContainsFunc(op.InlineConstraints, constraintRuleRowsCanBreak)
+	}
+	return false
+}
+
+// constraintRuleRowsCanBreak reports whether a constraint of kind adds a
+// rule a row the subscriber's apply worker writes can break. A foreign key
+// does not, since the worker fires no foreign key's triggers, and a NOT
+// NULL stops replication outright instead (see stopsReplication).
+func constraintRuleRowsCanBreak(kind statement.ConstraintKind) bool {
+	return kind != statement.ConstraintForeignKey && kind != statement.ConstraintNotNull
 }
 
 // FactsAfter returns facts as they stand once sql has run: the generated
