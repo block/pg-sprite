@@ -162,10 +162,11 @@ Each operation is one block under its area: the full name, wrapped, then
 its status mark and tier, its maturity (supported rows only), its backend,
 and whether `migrate` and the declarative `diff` admit it (`yes` runs,
 `ref` is refused today, `n/a` does not apply). `ga` is generally available;
-a `preview` row also names the flag a run passes to opt in. A row that
-another tool owns names it on an `owner:` line. The full matrix, with the
-reason for every row, is [capabilities.md](capabilities.md); `--json`
-prints it for automation.
+a `preview` row also names the flag a run passes to opt in, and a row that
+runs only from a later PostgreSQL major names it on a `needs PostgreSQL`
+line. A row that another tool owns names it on an `owner:` line. The full
+matrix, with the reason for every row, is [capabilities.md](capabilities.md);
+`--json` prints it for automation.
 
 ## Run a schema change
 
