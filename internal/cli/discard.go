@@ -54,8 +54,9 @@ const (
 // shadow refusal causes, which it reports as they are.
 const (
 	// discardCauseTableLockHeld: a run in progress, or another discard,
-	// holds the table's lock.
-	discardCauseTableLockHeld = "table-lock-held"
+	// holds the table's lock. It is the token migrate's verdict carries for
+	// the same refusal.
+	discardCauseTableLockHeld = string(executor.CodeTableLockHeld)
 	// discardCauseSlotActive: a process holds the replication slot of the
 	// table's derived name that no checkpoint row records.
 	discardCauseSlotActive = "slot-active"

@@ -478,6 +478,93 @@ func TestCopySwapRunVerdict(t *testing.T) {
 	})
 }
 
+// The Runner returns dbconn's refusal of a table lock another session holds
+// as it stands, before it creates anything: the failed verdict is coded
+// table-lock-held, whichever hold the run would have taken, so a host tells
+// "another run is at work, retry later" from an unexpected failure. The
+// same holder seen from a working transaction after the run took its own
+// lock is a breach, coded invariant-violation, and keeps the resume remedy.
+func TestCopySwapRunVerdictForAHeldTableLock(t *testing.T) {
+	st := parseCopySwapStatement(t)
+	held := &dbconn.TableLockHeldError{
+		Schema: "billing", Table: "orders",
+		Holder: dbconn.TableLockHolder{PID: 4242, ApplicationName: "pg-sprite"},
+	}
+
+	for _, run := range []struct {
+		name string
+		hold sourceHold
+	}{
+		{name: "a live run", hold: holdSlot},
+		{name: "a blocked-writes run", hold: holdNone},
+	} {
+		t.Run(run.name+" refused for a held table lock is coded table-lock-held", func(t *testing.T) {
+			v, err := copySwapRunVerdict(st, run.hold, fmt.Errorf("migrate: %w", held))
+			gotHeld, ok := errors.AsType[*dbconn.TableLockHeldError](err)
+			require.True(t, ok, "the error beside the verdict names the holder")
+			assert.Equal(t, uint32(4242), gotHeld.Holder.PID)
+			assert.Equal(t, verdict.OutcomeFailed, v.Outcome)
+			assert.Equal(t, string(executor.CodeTableLockHeld), v.Code)
+			assert.Equal(t, verdict.CauseNone, v.Cause)
+			assert.False(t, v.Abandoned)
+			refused, ok := refusedForHeldTableLock(err)
+			require.True(t, ok, "the run never took its lock")
+			assert.Same(t, held, refused)
+		})
+	}
+
+	t.Run("a held lock joined with a failed holder lookup is still table-lock-held", func(t *testing.T) {
+		runErr := fmt.Errorf("migrate: %w", errors.Join(
+			&dbconn.TableLockHeldError{Schema: "billing", Table: "orders"},
+			errors.New("look up the table lock holder: connection reset")))
+		v, _ := copySwapRunVerdict(st, holdSlot, runErr)
+		assert.Equal(t, string(executor.CodeTableLockHeld), v.Code)
+	})
+
+	t.Run("a checkpoint save that sees the lock held elsewhere is an invariant violation", func(t *testing.T) {
+		runErr := fmt.Errorf("run billing.orders: save checkpoint: %w", fmt.Errorf("%w (LK-1): %w", checkpoint.ErrInvariantViolation, held))
+		v, _ := copySwapRunVerdict(st, holdSlot, runErr)
+		assert.Equal(t, string(executor.CodeInvariantViolation), v.Code)
+		_, refused := refusedForHeldTableLock(runErr)
+		assert.False(t, refused, "the run took its lock before the save")
+	})
+
+	t.Run("a flush that sees the lock held elsewhere is an invariant violation", func(t *testing.T) {
+		runErr := fmt.Errorf("run billing.orders: catch up: %w", fmt.Errorf("%w (LK-1): %w", dbconn.ErrInvariantViolation, held))
+		v, _ := copySwapRunVerdict(st, holdSlot, runErr)
+		assert.Equal(t, string(executor.CodeInvariantViolation), v.Code)
+		_, refused := refusedForHeldTableLock(runErr)
+		assert.False(t, refused, "the run took its lock before the flush")
+	})
+}
+
+// The remedy for a run refused over a held table lock is its own: the run
+// created nothing, so it names the holder to wait for and no checkpoint
+// row, hold, or resume. A breach that carries the same holder keeps the
+// resume remedy of a run that took its lock.
+func TestCopySwapStoppedRemedyForAHeldTableLock(t *testing.T) {
+	held := &dbconn.TableLockHeldError{
+		Schema: "billing", Table: "orders",
+		Holder: dbconn.TableLockHolder{PID: 4242, ApplicationName: "pg-sprite"},
+	}
+
+	remedy := copySwapStoppedRemedy(holdSlot, fmt.Errorf("migrate: %w", held))
+	assert.Equal(t, heldTableLockRemedy(held.Holder), remedy)
+	assert.Contains(t, remedy, "nothing was created or changed")
+	assert.Contains(t, remedy, "backend 4242")
+	assert.Contains(t, remedy, "pg-sprite status")
+	assert.NotContains(t, remedy, "resumes from the row")
+	assert.NotContains(t, remedy, "replication slot")
+
+	unnamed := copySwapStoppedRemedy(holdNone, &dbconn.TableLockHeldError{Schema: "billing", Table: "orders"})
+	assert.Contains(t, unnamed, "once the holder has ended")
+	assert.NotContains(t, unnamed, "starts from the beginning")
+
+	breach := copySwapStoppedRemedy(holdSlot, fmt.Errorf("%w (LK-1): %w", checkpoint.ErrInvariantViolation, held))
+	assert.Contains(t, breach, "resumes from the row")
+	assert.NotContains(t, breach, "nothing was created or changed")
+}
+
 // The Runner returns its Result together with an error in exactly one
 // case: the change is complete and its done row saved, and what came
 // after failed — the host's hook handed the done row, or the release of

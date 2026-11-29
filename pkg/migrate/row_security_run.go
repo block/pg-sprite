@@ -38,7 +38,8 @@ var (
 //     Options.Connection, the lock a copy-and-swap run holds for its whole
 //     life, and never waits for it. A held lock — a copy-and-swap run, a
 //     discard, or another row security change at work on the table — ends
-//     the call at once in a failed verdict, with an error matching
+//     the call at once in a failed verdict with code table-lock-held
+//     (executor.CodeTableLockHeld), with an error matching
 //     *dbconn.TableLockHeldError beside it and nothing executed, as [Run]
 //     reports a copy-and-swap run that finds the lock held.
 //   - Holding the lock, it reads the table's checkpoint row as [Run] does,

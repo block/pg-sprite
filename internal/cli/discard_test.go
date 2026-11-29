@@ -91,7 +91,7 @@ func TestRenderDiscardNothing(t *testing.T) {
 func TestDiscardRefusalSortsCauses(t *testing.T) {
 	cause, ok := discardRefusal(fmt.Errorf("discard public.orders: %w", &dbconn.TableLockHeldError{Schema: "public", Table: "orders"}))
 	require.True(t, ok)
-	assert.Equal(t, discardCauseTableLockHeld, cause)
+	assert.Equal(t, "table-lock-held", cause, "the token migrate's verdict carries for the same refusal")
 
 	cause, ok = discardRefusal(fmt.Errorf("discard public.orders: %w", dbconn.ErrSessionStartHidden))
 	require.True(t, ok)

@@ -147,7 +147,7 @@ func TestRunRowSecurityStopsAtOnceWhileTheTableLockIsHeld(t *testing.T) {
 		require.True(t, ok, "%s: want the held lock's error, got %v", name, err)
 		assert.Equal(t, holder.BackendPID(), held.Holder.PID, name)
 		assert.Equal(t, verdict.OutcomeFailed, v.Outcome, "%s: %s", name, v.Detail)
-		assert.Equal(t, string(executor.CodeExecutionFailed), v.Code, name)
+		assert.Equal(t, string(executor.CodeTableLockHeld), v.Code, name)
 		assert.Equal(t, f.schema+".orders", v.Table, name)
 		assert.Empty(t, v.ExecutedSQL, name)
 	}
