@@ -54,7 +54,7 @@ func TestCopyAndSwapRefusesAPoolThatCannotReadItsOwnStart(t *testing.T) {
 	// ahead of the route's own checks.
 	f.exec(t, `GRANT USAGE ON SCHEMA {schema} TO `+pgx.Identifier{role}.Sanitize())
 	switched, err := dbconn.NewPool(t.Context(), dbconn.Config{
-		URL:           f.switchedRoleURL(t, role),
+		URL:           testutil.SwitchedRoleURL(t, f.cfg.URL, role),
 		MaxConnsFloor: CopySwapMinConns(copier.Options{}),
 	})
 	require.NoError(t, err)
@@ -76,22 +76,6 @@ func TestCopyAndSwapRefusesAPoolThatCannotReadItsOwnStart(t *testing.T) {
 	assert.Equal(t, []string{"orders", "orders_id_seq", "orders_pkey", "orders_qty_idx"}, f.relations(t),
 		"no shadow table was built")
 	f.assertNoCheckpointRow(t, "orders")
-}
-
-// switchedRoleURL is the fixture's URL with the role connection parameter
-// set, so every session logs in as the URL's user and then runs as role.
-// pgx's own parse confirms the parameter reaches the startup packet.
-func (f copySwapFixture) switchedRoleURL(t *testing.T, role string) string {
-	t.Helper()
-	u, err := url.Parse(f.cfg.URL)
-	require.NoError(t, err)
-	query := u.Query()
-	query.Set("role", role)
-	u.RawQuery = query.Encode()
-	parsed, err := pgx.ParseConfig(u.String())
-	require.NoError(t, err)
-	require.Equal(t, role, parsed.RuntimeParams["role"], "the role parameter rides the startup packet")
-	return u.String()
 }
 
 // loginURL is the fixture's URL logging in as user with password.

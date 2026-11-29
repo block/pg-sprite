@@ -124,6 +124,9 @@ func runRowSecurityLocked(ctx context.Context, pool *pgxpool.Pool, req RowSecuri
 	if _, held := errors.AsType[*dbconn.TableLockHeldError](err); held {
 		return tableLockHeldVerdict(target, err), fmt.Errorf("migrate: row security on %s: %w", target, err)
 	}
+	if errors.Is(err, dbconn.ErrSessionStartHidden) {
+		return sessionStartHiddenVerdict(target, err), fmt.Errorf("migrate: row security on %s: %w", target, err)
+	}
 	if err != nil {
 		return verdict.Verdict{}, fmt.Errorf("migrate: row security on %s: %w", target, err)
 	}
@@ -180,6 +183,19 @@ func tableLockHeldVerdict(table string, err error) verdict.Verdict {
 		Code:    string(executor.OutcomeCode(err)),
 		Detail: err.Error() + ": a copy-and-swap run, a discard, a partitioned index, key, or foreign key build, or another row security change is at work on the table; " +
 			"nothing was executed; run the change again once it has ended",
+	}
+}
+
+// sessionStartHiddenVerdict is the failed verdict of a change whose lock
+// session cannot read when it started, so the lock it would take could not
+// be confirmed: nothing was locked or executed, and the error names the
+// grant that lets the change run.
+func sessionStartHiddenVerdict(table string, err error) verdict.Verdict {
+	return verdict.Verdict{
+		Table:   table,
+		Outcome: verdict.OutcomeFailed,
+		Code:    string(executor.OutcomeCode(err)),
+		Detail:  err.Error() + "; nothing was locked or executed",
 	}
 }
 
