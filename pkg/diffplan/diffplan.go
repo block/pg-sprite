@@ -174,6 +174,9 @@ func Plan(ctx context.Context, pool *pgxpool.Pool, req Request) (plan.Report, er
 		if refusalErr != nil {
 			return plan.Report{}, refusalErr
 		}
+		if err := refusePublishedWithoutKey(ctx, pool, req.Schema, ds, refused); err != nil {
+			return plan.Report{}, err
+		}
 		if err := plan.RefuseUnsupportedCreateShape(&report, refused); err != nil {
 			return plan.Report{}, err
 		}
@@ -195,6 +198,27 @@ func Plan(ctx context.Context, pool *pgxpool.Pool, req Request) (plan.Report, er
 	report.ExtensionSchemas = ds.ExtensionSchemas()
 	report.Fingerprint = report.ComputeFingerprint()
 	return report, nil
+}
+
+// refusePublishedWithoutKey refuses the CREATE TABLE of a new permanent
+// table that declares no primary key while a publication publishes the
+// updates or deletes of every new table in its schema. The table would be
+// published under the default replica identity with no key to decode an
+// UPDATE or DELETE by, so PostgreSQL would reject every one of them once it
+// exists. The CREATE TABLE is the plan's first statement; a shape refusal
+// already stamped on it stands.
+func refusePublishedWithoutKey(ctx context.Context, pool *pgxpool.Pool, schema string, ds statement.DesiredSchema, refused []error) error {
+	if !ds.PermanentWithoutPrimaryKey() || len(refused) == 0 || refused[0] != nil {
+		return nil
+	}
+	publications, err := preflight.PublicationsPublishingNewTableChanges(ctx, pool, schema)
+	if err != nil {
+		return fmt.Errorf("check whether a publication publishes new table %s.%s: %w", schema, ds.Table(), err)
+	}
+	if len(publications) > 0 {
+		refused[0] = &executor.CreateShapeError{Cause: executor.CreateShapePublishedWithoutKey, Publications: publications}
+	}
+	return nil
 }
 
 // undeclarableForeignKeys names the live table's foreign keys a desired file
@@ -490,6 +514,7 @@ func classifyChanges(changes []schemadiff.Change, facts planner.Facts) ([]plan.S
 		ps.ReplacedBy = ch.ReplacedBy
 		ps.Replacement = ch.Replacement
 		ps.UniquenessKeptBy = ch.UniquenessKeptBy
+		ps.LookupsKeptBy = ch.LookupsKeptBy
 		ps.Renames = ch.Renames
 		planned = append(planned, ps)
 	}

@@ -141,3 +141,19 @@ func TestNullFilledColumns(t *testing.T) {
 	assert.NotErrorIs(t, err, preflight.ErrTableRowsLocked, "the probe never reads the live table")
 	assert.Contains(t, err.Error(), "the probe could not take a lock at once")
 }
+
+// The NULL-fill probe creates its one-row table the way the add-column
+// probe does, so a session holding a lock on a catalog that creation
+// writes to stops it at once. A NULL fill has no safe default answer, so
+// the plan fails with the probe's lock answer, the same one a lock its
+// domain's CHECK needed gives, and not as a server that refuses the probe
+// table.
+func TestAddColumnFillsNullFailsAtOnceWhileACatalogIsLocked(t *testing.T) {
+	pool, schema, _ := catalogLockedFixture(t)
+
+	_, err := preflight.AddColumnFillsNull(t.Context(), pool, schema, "t",
+		fmt.Sprintf("ALTER TABLE %s.t ADD COLUMN a text NOT NULL", schema), []string{"a"})
+	require.Error(t, err)
+	assert.NotErrorIs(t, err, preflight.ErrAddColumnProbeUnavailable, "the server accepts the probe table once the lock is gone")
+	assert.Contains(t, err.Error(), "the probe could not take a lock at once")
+}

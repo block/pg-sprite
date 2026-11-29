@@ -1,11 +1,76 @@
 package schemachange
 
 import (
+	"errors"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/block/pg-sprite/pkg/checkpoint"
 )
+
+// resumableShadow is a built shadow of public.c200 with a recorded source
+// comment, the stopped live run's row for it, and that row's proof: what a
+// resume compares the shadow under the derived name against.
+func resumableShadow() (BuiltShadow, checkpoint.Checkpoint, Proof) {
+	built := BuiltShadow{
+		schema: "public", source: "c200", shadow: "_pgsprite_c200_new",
+		sourceOID: 100, shadowOID: 200,
+		sourceFingerprint: "sha256:src", targetFingerprint: "sha256:tgt",
+		fidelity:       FidelitySnapshot{Owner: "app", Comment: "orders"},
+		shadowFidelity: FidelitySnapshot{Owner: "app"},
+		copyColumns:    []string{"id"},
+	}
+	cp := checkpoint.Checkpoint{Schema: "public", Table: "c200", ShadowTable: built.ShadowTable(),
+		SourceFingerprint: built.SourceFingerprint(), TargetFingerprint: built.TargetFingerprint(),
+		SlotName: "pgsprite_c200", PublicationName: "pgsprite_c200", Phase: checkpoint.PhaseVerifying}
+	return built, cp, built.Proof()
+}
+
+// A resume blames the source only when the shadow under the derived name
+// is still the row's: a source altered, re-described, or dropped and
+// created again with the same shape is resume-source-changed and names
+// what the run leaves; a changed shadow, or both fingerprints moved, is
+// the row's mismatch; an unchanged shadow and source resume.
+func TestCheckRowDescribesClassifiesWhoChanged(t *testing.T) {
+	for name, tc := range map[string]struct {
+		change func(*BuiltShadow)
+		want   RefusalCause
+	}{
+		"nothing changed":            {func(*BuiltShadow) {}, ""},
+		"source fingerprint":         {func(b *BuiltShadow) { b.sourceFingerprint = "sha256:altered" }, CauseResumeSourceChanged},
+		"source comment":             {func(b *BuiltShadow) { b.fidelity.Comment = "changed by hand" }, CauseResumeSourceChanged},
+		"source dropped and created": {func(b *BuiltShadow) { b.sourceOID = 999 }, CauseResumeSourceChanged},
+		"source recreated with another comment": {func(b *BuiltShadow) {
+			b.sourceOID, b.fidelity.Comment = 999, "restored"
+		}, CauseResumeSourceChanged},
+		"shadow comment":  {func(b *BuiltShadow) { b.shadowFidelity.Comment = "changed by hand" }, CauseResumeRowMismatch},
+		"shadow replaced": {func(b *BuiltShadow) { b.shadowOID = 777 }, CauseResumeRowMismatch},
+		"source replaced and shadow replaced": {func(b *BuiltShadow) {
+			b.sourceOID, b.shadowOID = 999, 777
+		}, CauseResumeRowMismatch},
+		"both fingerprints": {func(b *BuiltShadow) {
+			b.sourceFingerprint, b.targetFingerprint = "sha256:altered", "sha256:other"
+		}, CauseResumeRowMismatch},
+	} {
+		t.Run(name, func(t *testing.T) {
+			built, cp, row := resumableShadow()
+			tc.change(&built)
+			err := checkRowDescribes(cp, row, built)
+			if tc.want == "" {
+				require.NoError(t, err)
+				return
+			}
+			assert.Equal(t, tc.want, RefusalCauseOf(err))
+			standing, ok := errors.AsType[*StandingRunError](err)
+			assert.Equal(t, tc.want == CauseResumeSourceChanged, ok, "only a changed source names what the run leaves")
+			if ok {
+				assert.Equal(t, HoldReplicationSlot, standing.Hold)
+			}
+		})
+	}
+}
 
 // convertingProof is the proof of a shadow that retypes qty through a USING
 // expression, with the conversion fingerprint the build read.

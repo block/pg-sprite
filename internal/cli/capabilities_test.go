@@ -166,7 +166,7 @@ func TestCapabilitiesTextPrintsEveryRowInFull(t *testing.T) {
 		if row.Maturity == capabilities.MaturityPreview {
 			sawPreview = true
 			require.NotEmpty(t, rest, row.ID)
-			assert.Equal(t, "preview: runs only with --copy-and-swap", rest[0], "preview row %s names its opt-in flag", row.ID)
+			assert.Equal(t, "preview: runs only with migrate --copy-and-swap", rest[0], "preview row %s names its opt-in flag", row.ID)
 			rest = rest[1:]
 		}
 		if row.MinServerMajor != 0 {
@@ -188,8 +188,20 @@ func TestCapabilitiesTextPrintsEveryRowInFull(t *testing.T) {
 	assert.True(t, sawMinServer, "the registry has rows that need a later server major")
 
 	for line := range strings.SplitSeq(out.String(), "\n") {
-		assert.LessOrEqual(t, utf8.RuneCountInString(line), 80, "line fits an 80-column terminal: %q", line)
+		assert.LessOrEqual(t, utf8.RuneCountInString(line), dryRunTextWidth, "line fits the wrap width the dry-run prose uses: %q", line)
 	}
+}
+
+// An owner that wraps continues under the first word after "owner: ",
+// not at the attribute indent.
+func TestCapabilitiesTextAlignsAWrappedOwner(t *testing.T) {
+	rows, err := capabilities.Rows()
+	require.NoError(t, err)
+	var out bytes.Buffer
+	require.NoError(t, writeCapabilitiesText(&out, palette{}, rows))
+
+	assert.Contains(t, out.String(), "    owner: owner tooling (`ALTER TABLE ... SET (...)`, then declare the\n"+
+		"           result in the file)\n")
 }
 
 // The two column-retype rows share a long prefix and differ in how they
@@ -209,7 +221,7 @@ func TestCapabilitiesTextDistinguishesTheColumnRetypeRows(t *testing.T) {
 	assert.Contains(t, out.String(), "\n"+
 		"  `ALTER COLUMN TYPE`, general (or with `USING`)\n"+
 		"    ✅ t1 · preview · copy_and_swap · migrate: yes · diff: yes\n"+
-		"    preview: runs only with --copy-and-swap\n"+
+		"    preview: runs only with migrate --copy-and-swap\n"+
 		"\n")
 }
 
@@ -235,7 +247,7 @@ func TestCapabilitiesTextNamesTheOldestServerMajor(t *testing.T) {
 }
 
 // A row's extra lines print in a fixed order under its attribute line:
-// the preview flag, the oldest server major, then the owner. No registry
+// the preview opt-in, the oldest server major, then the owner. No registry
 // row carries all three, so a row built here pins the order.
 func TestCapabilityBlockOrdersItsExtraLines(t *testing.T) {
 	row := capabilities.Row{
@@ -253,7 +265,7 @@ func TestCapabilityBlockOrdersItsExtraLines(t *testing.T) {
 
 	assert.Equal(t, "  an operation\n"+
 		"    ✅ t1 · preview · copy_and_swap · migrate: yes · diff: yes\n"+
-		"    preview: runs only with --copy-and-swap\n"+
+		"    preview: runs only with migrate --copy-and-swap\n"+
 		"    needs PostgreSQL 18 or later\n"+
 		"    owner: another tool\n", b.String())
 }

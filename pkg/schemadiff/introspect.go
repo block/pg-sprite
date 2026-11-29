@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/block/pg-sprite/pkg/dbconn"
@@ -40,7 +41,7 @@ func Introspect(ctx context.Context, db *pgxpool.Pool, schema, table string) (Mo
 	}()
 	m, err := introspectInTx(ctx, tx, schema, table)
 	if err != nil {
-		return Model{}, err
+		return Model{}, encodingVerdict(err)
 	}
 	if err := tx.Rollback(ctx); err != nil {
 		return Model{}, fmt.Errorf("end introspection: %w", err)
@@ -56,7 +57,35 @@ func Introspect(ctx context.Context, db *pgxpool.Pool, schema, table string) (Mo
 // transaction on a pg_catalog-only search_path, which the row-security read
 // sets last; a caller that needs another path afterwards sets it again.
 func IntrospectTx(ctx context.Context, tx pgx.Tx, schema, table string) (Model, error) {
-	return introspectInTx(ctx, tx, schema, table)
+	m, err := introspectInTx(ctx, tx, schema, table)
+	if err != nil {
+		return Model{}, encodingVerdict(err)
+	}
+	return m, nil
+}
+
+// SQLSTATEs the server reports for text it cannot send in the client's
+// encoding: bytes invalid in the database's encoding, and a character the
+// client's encoding has no equivalent for.
+const (
+	sqlstateCharacterNotInRepertoire = "22021"
+	sqlstateUntranslatableCharacter  = "22P05"
+)
+
+// encodingVerdict adds ErrUnrenderableEncoding to a read the server refused
+// because the table's definition holds text it cannot send as UTF-8, so a
+// caller names the cause instead of showing the server's error alone.
+func encodingVerdict(err error) error {
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) {
+		return err
+	}
+	switch pgErr.Code {
+	case sqlstateCharacterNotInRepertoire, sqlstateUntranslatableCharacter:
+		return fmt.Errorf("%w: %w", ErrUnrenderableEncoding, err)
+	default:
+		return err
+	}
 }
 
 // introspectInTx introspects schema.table inside an open transaction. It
@@ -467,6 +496,12 @@ func introspectColumns(ctx context.Context, tx Querier, oid uint32) ([]Column, e
 		           WHERE col.oid OPERATOR(pg_catalog.=) a.attcollation
 		             AND a.attcollation OPERATOR(pg_catalog.<>) t.typcollation
 		       ), ''),
+		       a.attcompression::pg_catalog.text,
+		       CASE WHEN pg_catalog.current_setting('server_version_num')::pg_catalog.int4 OPERATOR(pg_catalog.>=) 160000
+		                 AND a.attstorage OPERATOR(pg_catalog.<>) (
+		                     SELECT st.typstorage FROM pg_catalog.pg_type st
+		                     WHERE st.oid OPERATOR(pg_catalog.=) a.atttypid)
+		            THEN a.attstorage::pg_catalog.text ELSE '' END,
 		       a.attidentity::pg_catalog.text,
 		       a.attgenerated::pg_catalog.text,
 		       EXISTS (
@@ -510,14 +545,20 @@ func introspectColumns(ctx context.Context, tx Querier, oid uint32) ([]Column, e
 	var cols []Column
 	for rows.Next() {
 		var c Column
-		var identity, generated string
+		var compression, storage, identity, generated string
 		var seqType *string
 		var seq SequenceOptions
 		var seqStart, seqIncrement, seqMin, seqMax, seqCache *int64
 		var seqCycle *bool
-		if err := rows.Scan(&c.Name, &c.AttNum, &c.Type, &c.NotNull, &c.Default, &c.SequenceDefault, &c.SequenceOwned, &c.Collation, &identity, &generated,
+		if err := rows.Scan(&c.Name, &c.AttNum, &c.Type, &c.NotNull, &c.Default, &c.SequenceDefault, &c.SequenceOwned, &c.Collation, &compression, &storage, &identity, &generated,
 			&c.BuiltInType, &seqType, &seqStart, &seqIncrement, &seqMin, &seqMax, &seqCache, &seqCycle); err != nil {
 			return nil, fmt.Errorf("scan column: %w", err)
+		}
+		if c.Compression, err = compressionMethod(compression); err != nil {
+			return nil, fmt.Errorf("column %q: %w", c.Name, err)
+		}
+		if c.Storage, err = storageMode(storage); err != nil {
+			return nil, fmt.Errorf("column %q: %w", c.Name, err)
 		}
 		c.Identity = Identity(identity)
 		c.Generated = generated == "s"
@@ -912,4 +953,40 @@ func introspectIndexReferences(ctx context.Context, tx Querier, oid uint32, idxs
 		return fmt.Errorf("read the foreign keys that reference indexes: %w", err)
 	}
 	return nil
+}
+
+// compressionMethod names a column's pg_attribute.attcompression code, empty
+// for a column that takes default_toast_compression. A code this engine does
+// not know is an error rather than a column read as undeclared.
+func compressionMethod(code string) (string, error) {
+	switch code {
+	case "":
+		return "", nil
+	case "p":
+		return "pglz", nil
+	case "l":
+		return "lz4", nil
+	default:
+		return "", fmt.Errorf("unknown compression method code %q", code)
+	}
+}
+
+// storageMode names a column's pg_attribute.attstorage code, empty when the
+// query read none because the mode is its type's default. A code this engine
+// does not know is an error rather than a column read as undeclared.
+func storageMode(code string) (string, error) {
+	switch code {
+	case "":
+		return "", nil
+	case "p":
+		return "PLAIN", nil
+	case "e":
+		return "EXTERNAL", nil
+	case "m":
+		return "MAIN", nil
+	case "x":
+		return "EXTENDED", nil
+	default:
+		return "", fmt.Errorf("unknown storage mode code %q", code)
+	}
 }

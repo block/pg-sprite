@@ -175,9 +175,9 @@ const (
 	GuidanceAddIntegerPrimaryKey Guidance = "add-integer-primary-key"
 )
 
-// primaryKeysGuideURL is the guide the add-integer-primary-key manual path
+// PrimaryKeysGuideURL is the guide the add-integer-primary-key manual path
 // points at: it walks the online sequence step by step.
-const primaryKeysGuideURL = "https://github.com/block/pg-sprite/blob/main/docs/primary-keys.md#add-a-primary-key-online"
+const PrimaryKeysGuideURL = "https://github.com/block/pg-sprite/blob/main/docs/primary-keys.md#add-a-primary-key-online"
 
 // Guidances returns the closed set of Guidance values. It is part of the
 // suggest-report contract (docs/suggest-report.md): the set changes only
@@ -237,7 +237,7 @@ func ManualPath(g Guidance) string {
 		return "add a single-column integer primary key online — over a column that already identifies each row, " +
 			"or over a new bigint column filled from a sequence — then run the change again, which checks the table's " +
 			"other shape facts, such as its replica identity and foreign keys, against copy-and-swap; the steps are at " +
-			primaryKeysGuideURL
+			PrimaryKeysGuideURL
 	}
 	return string(g)
 }

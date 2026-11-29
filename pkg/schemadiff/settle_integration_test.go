@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -243,6 +244,60 @@ func TestIntrospectDesiredRefusesAnExpressionThatNeverSettles(t *testing.T) {
 	_, err = schemadiff.IntrospectDesired(t.Context(), pool, schema, ds)
 	require.ErrorIs(t, err, schemadiff.ErrExpressionUnsettled)
 	assert.ErrorContains(t, err, `constraint "deep" of table t still changed after 4 replays`)
+}
+
+// A database can set its own DateStyle, IntervalStyle, extra_float_digits,
+// and standard_conforming_strings. Read under them, a timestamptz prints
+// with a zone abbreviation that reads back as another zone, a date prints
+// day-first, and a backslash doubles on every replay, so an expression
+// never settles or settles to a different value. pg-sprite's sessions pin
+// those settings, so the expressions settle and print in the form any
+// database reads back as the same value.
+func TestIntrospectDesiredSettlesUnderADatabasesOwnOutputSettings(t *testing.T) {
+	dbURL := testutil.NewDatabase(t, testutil.StartPostgres(t))
+	setup, err := pgxpool.New(t.Context(), dbURL)
+	require.NoError(t, err)
+	defer setup.Close()
+	var database string
+	require.NoError(t, setup.QueryRow(t.Context(), "SELECT current_database()").Scan(&database))
+	for _, setting := range []string{"timezone = 'Asia/Kolkata'", "datestyle = 'SQL, DMY'", "intervalstyle = 'sql_standard'", "extra_float_digits = 0", "standard_conforming_strings = off"} {
+		_, err = setup.Exec(t.Context(), fmt.Sprintf("ALTER DATABASE %s SET %s", pgx.Identifier{database}.Sanitize(), setting))
+		require.NoError(t, err)
+	}
+
+	pool, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: dbURL})
+	require.NoError(t, err)
+	defer pool.Close()
+	schema := testutil.NewSchema(t, pool)
+	ds, err := statement.ParseDesired(`CREATE TABLE t (
+		opens_at timestamptz,
+		due date DEFAULT '2024-03-05'::date,
+		code text,
+		CONSTRAINT opens CHECK (opens_at >= '2023-01-01 00:00:00+00'::timestamptz)
+	);
+	CREATE INDEX t_code_idx ON t (code) WHERE code !~ '^\d+$';`)
+	require.NoError(t, err)
+
+	m, err := schemadiff.IntrospectDesired(t.Context(), pool, schema, ds)
+	require.NoError(t, err)
+	assert.Contains(t, constraintDef(m, "opens"), "'2023-01-01 05:30:00+05:30'::timestamp with time zone",
+		"ISO output names the offset, which reads back as the same instant anywhere")
+	var due, index string
+	for _, c := range m.Columns {
+		if c.Name == "due" {
+			due = c.Default
+		}
+	}
+	for _, i := range m.Indexes {
+		if i.Name == "t_code_idx" {
+			index = i.Def
+		}
+	}
+	assert.Equal(t, "'2024-03-05'::date", due, "ISO output is year-first, which no date order misreads")
+	// The escape string E'^\\d+$' holds one backslash, the same pattern the
+	// file wrote; a replay that doubled it would print four.
+	assert.Contains(t, index, `E'^\\d+$'::text`, "the pattern keeps its one backslash")
+	assert.NotContains(t, index, `\\\\`, "a replay doubled the backslash")
 }
 
 func constraintDef(m schemadiff.Model, name string) string {

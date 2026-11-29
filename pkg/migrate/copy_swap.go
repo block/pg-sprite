@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/block/pg-sprite/pkg/applier"
@@ -92,7 +93,8 @@ type CopySwapOptions struct {
 	// run lasts. The run then takes the write fence instead of a
 	// replication slot and needs no logical decoding from the server; every
 	// write that reaches the fence fails, so the table is offline for
-	// writes until the swap. It must name the resolved target table as
+	// writes until the swap, and stays offline after a stop or a crash
+	// until the run is finished or discarded. It must name the resolved target table as
 	// SCHEMA.TABLE, the same way Restart does, so the declaration cannot be
 	// left on a script and fence another table by accident; a value naming
 	// any other table returns [ErrBlockWritesMismatch], an [AcknowledgementMismatchError]. Empty runs the
@@ -265,7 +267,9 @@ func checkCopySwap(ctx context.Context, pool *pgxpool.Pool, store *checkpoint.St
 // a plain error, no verdict, before the preflight reads anything. A pool
 // smaller than CopySwapMinConns is a failed verdict with the pool-too-small
 // code and an error wrapping executor.ErrPoolTooSmall, also before the
-// preflight, so nothing is created.
+// preflight, so nothing is created. A pool whose sessions cannot read when
+// they started is a failed verdict with the table-lock-unconfirmed code and
+// an error wrapping dbconn.ErrSessionStartHidden, before the preflight too.
 func copyAndSwap(ctx context.Context, pool *pgxpool.Pool, st statement.Statement,
 	opts Options, step int, logger *slog.Logger) (verdict.Verdict, error) {
 	if !opts.CopySwap.Enabled {
@@ -287,6 +291,9 @@ func copyAndSwap(ctx context.Context, pool *pgxpool.Pool, st statement.Statement
 		return verdict.Verdict{}, fmt.Errorf("migrate: copy-and-swap options: %w", err)
 	}
 	if err := checkCopySwapConnection(ctx, pool, opts.CopySwap.Connection); err != nil {
+		if errors.Is(err, dbconn.ErrSessionStartHidden) {
+			return copySwapRunVerdict(st, holdNone, fmt.Errorf("migrate: %w", err))
+		}
 		return verdict.Verdict{}, fmt.Errorf("migrate: %w", err)
 	}
 	if err := schemachange.CheckPool(pool, opts.CopySwap.Copier); err != nil {
@@ -305,6 +312,7 @@ func copyAndSwap(ctx context.Context, pool *pgxpool.Pool, st statement.Statement
 		auditBlockWrites(opts.audit(), st)
 	}
 	result, err := runner.Run(ctx, pool, target, st)
+	logShadowStatistics(logger, st, result)
 	if hold == holdFence && err != nil && result.Checkpoint.Phase != checkpoint.PhaseDone {
 		hold, err = fenceAfterStop(ctx, store, st, err)
 	}
@@ -323,19 +331,122 @@ func copySwapOutcome(st statement.Statement, hold sourceHold, result schemachang
 	if err != nil && result.Checkpoint.Phase != checkpoint.PhaseDone {
 		return copySwapRunVerdict(st, hold, err)
 	}
-	detail := copySwapDetail(result, hold == holdFence)
+	refresh := copySwapStatistics(st, result)
+	detail := copySwapDetail(result, hold == holdFence) + copySwapStatisticsDetail(refresh)
 	if err != nil {
 		detail += "; the change is complete and its done row saved, but the run then returned: " + err.Error()
 	}
 	return verdict.Verdict{
-		Outcome:       verdict.OutcomeExecutedViaCopyAndSwap,
-		Statement:     st.SQL(),
-		Table:         qualified(st),
-		Detail:        detail,
-		WritesBlocked: hold == holdFence,
-		SwapLSN:       swapLSN(result),
-		Verification:  copySwapVerification(result.Verification),
+		Outcome:           verdict.OutcomeExecutedViaCopyAndSwap,
+		Statement:         st.SQL(),
+		Table:             qualified(st),
+		Detail:            detail,
+		WritesBlocked:     hold == holdFence,
+		SwapLSN:           swapLSN(result),
+		Verification:      copySwapVerification(result.Verification),
+		StatisticsRefresh: refresh,
+		RetainedTable:     retainedTable(result),
 	}, nil
+}
+
+// retainedTable renders the name the retained source bears after the swap,
+// schema-qualified and quoted as DROP TABLE takes it, or empty when the run
+// dropped it. The name is the swap proof's OldTable, the derived name
+// schemachange.OldName gives. A Result that carries no swap proof names
+// nothing, so the verdict never hands out a DROP TABLE of an empty name.
+func retainedTable(result schemachange.Result) string {
+	if result.OldTableDropped {
+		return ""
+	}
+	if result.Swapped.OldTable == "" {
+		return ""
+	}
+	return pgx.Identifier{result.Swapped.Schema, result.Swapped.OldTable}.Sanitize()
+}
+
+// retainedTableRemedy is the sentence that tells the operator how to end a
+// KeepOld rollback window: the DROP TABLE of old, the quoted retained
+// source, and that a later copy-and-swap of the table is refused until then.
+func retainedTableRemedy(old string) string {
+	return fmt.Sprintf("DROP TABLE %s removes it with its indexes once it is no longer needed, "+
+		"and a later copy-and-swap of this table is refused until then", old)
+}
+
+// retainedSourceRefusalDetail is the detail of the refusal a later run
+// meets while an earlier run's retained source stands: the same remedy the
+// earlier run's verdict gave, so the two agree when that verdict is gone.
+func retainedSourceRefusalDetail(retained *schemachange.RetainedSourceError) string {
+	old := pgx.Identifier{retained.Schema, retained.Table}.Sanitize()
+	return fmt.Sprintf("an earlier copy-and-swap run of this table kept its retained source as %s and its rollback window is still open; %s; nothing was executed",
+		old, retainedTableRemedy(old))
+}
+
+// copySwapStatistics renders the ANALYZE the run made of its shadow before
+// the swap as the verdict's statistics refresh, or nil when the run has
+// nothing to say: it only finished an earlier swap whose table has been
+// analyzed since. Columns are the columns the statement retyped, the
+// same as the native path reports, and empty for a statement that retyped
+// none: the swapped-in table is a new relation, so the ANALYZE covers
+// every column whatever the statement changed. Pending is the ANALYZE of
+// the table under the source's name, which is the shadow once the swap has
+// committed.
+func copySwapStatistics(st statement.Statement, result schemachange.Result) *verdict.StatisticsRefresh {
+	if result.Statistics == nil {
+		return nil
+	}
+	columns := copySwapRetypedColumns(st)
+	if result.Statistics.Analyzed {
+		return &verdict.StatisticsRefresh{Columns: columns, Refreshed: true}
+	}
+	return &verdict.StatisticsRefresh{
+		Columns: columns,
+		Pending: "ANALYZE " + pgx.Identifier{result.Shadow.Schema, result.Shadow.SourceTable}.Sanitize(),
+	}
+}
+
+// copySwapRetypedColumns is the statement's retyped columns for a
+// copy-and-swap verdict: never nil, so the JSON field is an empty list for
+// a statement that retyped none. A statement that does not parse back for
+// its type changes names no column: it parsed once already to reach the
+// route, and whether the new table was analyzed does not depend on which
+// columns it retyped.
+func copySwapRetypedColumns(st statement.Statement) []string {
+	columns, err := retypedColumns(st)
+	if err != nil {
+		return []string{}
+	}
+	if columns == nil {
+		return []string{}
+	}
+	return columns
+}
+
+// copySwapStatisticsDetail is the sentence a copy-and-swap verdict's detail
+// gains from its statistics refresh; empty when there was none.
+func copySwapStatisticsDetail(r *verdict.StatisticsRefresh) string {
+	if r == nil {
+		return ""
+	}
+	if r.Refreshed {
+		return "; the new table was analyzed before the swap, so the planner has its statistics"
+	}
+	return "; the new table was not analyzed before the swap and has no planner statistics: run " + r.Pending + " as the table's owner"
+}
+
+// logShadowStatistics records the outcome of the run's ANALYZE of its
+// shadow, or of its read of an earlier swap's table: a failure is a
+// warning with its cause, since the verdict names only the ANALYZE still
+// to run.
+func logShadowStatistics(logger *slog.Logger, st statement.Statement, result schemachange.Result) {
+	switch {
+	case result.Statistics == nil:
+		// The run only finished an earlier swap, whose table has been analyzed.
+	case result.Statistics.Analyzed:
+		logger.Debug("the new table was analyzed before the swap", "table", qualified(st))
+	default:
+		logger.Warn("the new table was not analyzed before the swap and has no planner statistics",
+			"table", qualified(st), "error", result.Statistics.Err)
+	}
 }
 
 // copySwapVerification renders the run's verification pass for the
@@ -369,20 +480,51 @@ func swapLSN(result schemachange.Result) string {
 // copySwapPreflightVerdict folds a copy-and-swap preflight error into Run's
 // contract: a missing privilege and a refused shape or environment are
 // refused verdicts; anything else stopped the pipeline before a verdict. A
-// table refused for having no primary key carries the guidance to add one,
-// and its detail states the steps and where the guide is; every other key
-// shape has no online route and carries none.
+// refused shape lists every shape cause the table has, each under the class
+// it declares. A table refused for having no primary key carries the
+// guidance to add one, and its detail states the steps and where the guide
+// is; every other key shape has no online route and carries none.
 func copySwapPreflightVerdict(st statement.Statement, err error) (verdict.Verdict, error) {
 	r, detail, classifyErr := classifyCopySwapPreflight(err)
 	if classifyErr != nil {
 		return verdict.Verdict{}, classifyErr
 	}
 	v := refusedVerdict(st, r, detail)
-	if shape, ok := errors.AsType[*preflight.UnsupportedCopySwapShapeError](err); ok && shape.NoPrimaryKey {
+	shape, ok := errors.AsType[*preflight.UnsupportedCopySwapShapeError](err)
+	if !ok {
+		return v, nil
+	}
+	if v.Causes, err = copySwapShapeCauses(shape.Causes); err != nil {
+		return verdict.Verdict{}, err
+	}
+	if shape.NoPrimaryKey {
+		// The first cause's next step already says to add the key, so the
+		// detail only links the steps rather than saying it again.
 		v.Guidance = suggest.GuidanceAddIntegerPrimaryKey
-		v.Detail += "; to run it through copy-and-swap, " + manualPath(v.Guidance)
+		v.Detail += "; the steps to add one online are at " + suggest.PrimaryKeysGuideURL + " (guidance " + string(v.Guidance) + ")"
 	}
 	return v, nil
+}
+
+// copySwapShapeCauses renders a shape refusal's causes for the verdict,
+// each under the class its cause declares, and fails closed on a cause
+// outside the closed set, as the verdict's own cause does.
+func copySwapShapeCauses(causes []preflight.CopySwapShapeCause) ([]verdict.RefusalCause, error) {
+	var rendered []verdict.RefusalCause
+	for _, c := range causes {
+		r, ok := copySwapPreflightRefusal(c.Cause)
+		if !ok {
+			return nil, fmt.Errorf("%w: copy-and-swap shape refusal lists unclassified cause %q",
+				executor.ErrInvariantViolation, c.Cause)
+		}
+		rendered = append(rendered, verdict.RefusalCause{
+			Cause:    r.Cause(),
+			Class:    r.Class(),
+			Detail:   c.Detail,
+			NextStep: c.NextStep,
+		})
+	}
+	return rendered, nil
 }
 
 // classifyCopySwapPreflight sorts an error out of preflight.CheckCopySwap
@@ -428,8 +570,16 @@ func copySwapRunVerdict(st statement.Statement, hold sourceHold, err error) (ver
 			return verdict.Verdict{}, fmt.Errorf("%w: shadow refusal carries unclassified cause %q",
 				executor.ErrInvariantViolation, cause)
 		}
+		if cause == schemachange.CauseResumeModeMismatch {
+			// Run forecasts this refusal from the row before the route's
+			// preflight; the Runner meets it here only when the row
+			// changed between that reading and its own, so its phase is
+			// not known.
+			return modeMismatchVerdict(st, r, hold, 0), nil
+		}
 		v := refusedVerdict(st, r, err.Error())
-		if cause == schemachange.CauseResumeSlotBacklog {
+		switch cause {
+		case schemachange.CauseResumeSlotBacklog:
 			// The CLI operator acts on the flags, so the detail is built
 			// from the slot's figures rather than the library's text.
 			backlog, ok := errors.AsType[*schemachange.SlotBacklogError](err)
@@ -437,18 +587,36 @@ func copySwapRunVerdict(st statement.Statement, hold sourceHold, err error) (ver
 				return verdict.Verdict{}, fmt.Errorf("%w: %s refusal carries no slot reading", executor.ErrInvariantViolation, cause)
 			}
 			v.Detail = slotBacklogRefusalDetail(backlog)
+		case schemachange.CauseResumeSourceChanged:
+			// The CLI operator acts on the commands, so the detail is
+			// built from what the run leaves rather than the library's
+			// text, which names the library's options.
+			standing, ok := errors.AsType[*schemachange.StandingRunError](err)
+			if !ok {
+				return verdict.Verdict{}, fmt.Errorf("%w: %s refusal names nothing the run leaves", executor.ErrInvariantViolation, cause)
+			}
+			v.Detail = sourceChangedDetail(standing)
+		case schemachange.CauseSchemaDrift, schemachange.CauseFidelityDrift:
+			v.Detail = cutoverDriftDetail(err)
+		case schemachange.CauseResumeTerminal:
+			// The CLI operator ends the rollback window with SQL, not the
+			// library's DropOldTable, so a refusal that names the retained
+			// source is told the DROP TABLE the earlier run's verdict gave.
+			if retained, ok := errors.AsType[*schemachange.RetainedSourceError](err); ok {
+				v.Detail = retainedSourceRefusalDetail(retained)
+			}
 		}
 		if hold == holdFence {
 			// A refusal raised after the row was saved leaves the run's
 			// fence standing (fenceAfterStop read the row), so the table
 			// still refuses writes until the cause is acted on.
 			v.WritesBlocked = true
-			v.Detail += "; the checkpoint row remains and the source stays fenced against writes until the run is resumed or started over, as the cause says"
+			v.Detail += fenceStandsNote(cause)
 		}
 		return v, nil
 	}
 	code := copySwapFailureCode(err)
-	return verdict.Verdict{
+	v := verdict.Verdict{
 		Outcome:       verdict.OutcomeFailed,
 		Code:          string(code),
 		Cause:         copySwapFailureCause(code, err),
@@ -457,7 +625,15 @@ func copySwapRunVerdict(st statement.Statement, hold sourceHold, err error) (ver
 		Detail:        "the copy-and-swap run stopped: " + err.Error() + "; " + copySwapStoppedRemedy(hold, err),
 		WritesBlocked: hold == holdFence,
 		Abandoned:     runAbandoned(err),
-	}, err
+	}
+	if lag := slotLagStop(err); code == executor.CodeSlotLagExceeded && lag != nil {
+		// The CLI operator acts on the flags and a caller on the figures,
+		// so both are built from the slot's reading rather than the
+		// library's text.
+		v.Detail = slotLagStopDetail(lag, qualified(st), err)
+		v.SlotLag = slotLagFields(lag)
+	}
+	return v, err
 }
 
 // runAbandoned reports whether the Runner discarded the stopped run — the
@@ -477,7 +653,24 @@ func isDivergence(err error) bool {
 	return ok
 }
 
+// stoppedBeforeTableLock reports whether the run stopped on a session that
+// cannot read when it started (dbconn.ErrSessionStartHidden) before its
+// table lock was taken: the lock session's own refusal, or the route's
+// check of the pool. The same error from the swap's backend read comes
+// after the copy, and the rolled-back cutover that carries it leaves the
+// row and the hold the run made.
+func stoppedBeforeTableLock(err error) bool {
+	if !errors.Is(err, dbconn.ErrSessionStartHidden) {
+		return false
+	}
+	return !errors.Is(err, schemachange.ErrCutoverRolledBack)
+}
+
 // copySwapStoppedRemedy says what the operator does with a stopped run.
+// A session that cannot read when it started stops the run before its
+// table lock is taken (stoppedBeforeTableLock), so nothing was created,
+// saved, or held, and a rerun stops at the same place until the role is
+// fixed; the detail says so whatever hold the run would have taken.
 // A data fault from the server — a value the new type will not hold, a
 // constraint the rows break — is one the Runner has already acted on: the
 // next run would meet the same rows, so the Runner abandoned this one
@@ -499,7 +692,9 @@ func isDivergence(err error) bool {
 // the slot keeps the unconfirmed WAL over the ceiling and a resume under
 // the same ceiling is refused before it starts; the error
 // text already gives that account, so this detail carries only the flags
-// and the slot to drop. In each case the detail
+// and the slot to drop. A verdict coded slot-lag-exceeded replaces this
+// detail with slotLagStopDetail, so those two accounts serve a slot lag
+// stop carried beside a code that outranks it. In each case the detail
 // names the hold the run keeps or kept on the source, since that is what
 // the operator is paying for in the meantime: the write fence of a run that
 // blocked writes, or the replication slot of a live run, which pins WAL on
@@ -509,6 +704,11 @@ func isDivergence(err error) bool {
 // CLI operator and names CLI flags; a host routes on the returned error
 // instead.
 func copySwapStoppedRemedy(hold sourceHold, err error) string {
+	if stoppedBeforeTableLock(err) {
+		return "the table lock was never taken, so nothing was created or changed; running the same statement again stops here again " +
+			"until the connection logs in as the role it runs as, or that role is granted pg_read_all_stats, " +
+			"which also lets it read every session's query text and statistics across the cluster"
+	}
 	if hold == holdNone {
 		return "the run stopped before it fenced the source, so the table kept taking writes and no checkpoint row was saved; running the same statement again starts from the beginning"
 	}
@@ -630,7 +830,8 @@ func copySwapFailureCause(code executor.Code, err error) verdict.Cause {
 // CLI.
 const copySwapNotEnabledDetail = "copy-and-swap is in preview and not enabled for this run: " +
 	"the change needs a shadow-table copy and cutover, which runs only when the policy opts in " +
-	"(migrate --copy-and-swap on the CLI, Options.CopySwap.Enabled in the library); nothing was executed"
+	"(migrate --copy-and-swap on the CLI, with --free-disk SIZE naming the free space on the table's volume, which the route's preflight checks; " +
+	"Options.CopySwap.Enabled in the library); nothing was executed"
 
 // routesToClosedCopySwap reports whether a routed statement would run
 // through copy-and-swap under opts while the policy keeps the route closed:
@@ -644,6 +845,23 @@ func routesToClosedCopySwap(rs router.Statement, opts Options) bool {
 		return false
 	}
 	return !opts.CopySwap.Enabled
+}
+
+// refusesClosedCopySwap reports whether [Run] refuses a routed statement
+// because the copy-and-swap route it would take is closed under opts:
+// either the router sends it there (routesToClosedCopySwap), or it
+// resumes a copy-and-swap run stopped on its table, which goes back to the
+// route however it routes now, and the route is not enabled. It is the
+// one gate Run and the dry run's [AdmitCopySwapRoute] both ask, so the two
+// cannot disagree on whether a statement runs.
+func refusesClosedCopySwap(rs router.Statement, resumes bool, opts Options) bool {
+	if routesToClosedCopySwap(rs, opts) {
+		return true
+	}
+	if resumes {
+		return !opts.CopySwap.Enabled
+	}
+	return false
 }
 
 // copySwapNotEnabledVerdict is the refusal for a statement that routes to
@@ -664,7 +882,8 @@ func refusedVerdict(st statement.Statement, r verdict.Refusal, detail string) ve
 
 // copySwapDetail renders what the run proved, for the human reading the
 // verdict: how much the verification pass covered, whether the retained
-// source is gone, whether the run had to reconcile a lost slot first, and
+// source is gone or, when kept, the name it bears and the statement that
+// drops it, whether the run had to reconcile a lost slot first, and
 // — since the outcome's exit code stands for online-safe execution — that
 // a quiesced run fenced the source's writes for its length.
 func copySwapDetail(result schemachange.Result, quiesced bool) string {
@@ -680,6 +899,8 @@ func copySwapDetail(result schemachange.Result, quiesced bool) string {
 	}
 	if result.OldTableDropped {
 		s += "; the retained source is dropped"
+	} else if old := retainedTable(result); old != "" {
+		s += fmt.Sprintf("; the retained source is kept as %s; %s", old, retainedTableRemedy(old))
 	} else {
 		s += "; the retained source is kept under its _old name"
 	}

@@ -116,11 +116,11 @@ func TestSameIndexTarget(t *testing.T) {
 }
 
 // The error for an expression that never settles names the definition and
-// the last text it printed.
+// the last two texts it printed, so the reader sees what changed.
 func TestUnsettledErrorNamesTheDefinition(t *testing.T) {
 	before := Model{Table: "t", Constraints: []Constraint{{Name: "ck", Def: "CHECK (x)"}}}
 	after := Model{Table: "t", Constraints: []Constraint{{Name: "ck", Def: "CHECK (x expanded)"}}}
 	err := unsettledError(before, after)
 	require.ErrorIs(t, err, ErrExpressionUnsettled)
-	assert.EqualError(t, err, `the server prints a desired expression differently each time it parses it: constraint "ck" of table t still changed after 4 replays, to CHECK (x expanded); write it without nested row comparisons`)
+	assert.EqualError(t, err, `the server prints a desired expression differently each time it parses it: constraint "ck" of table t still changed after 4 replays, from CHECK (x) to CHECK (x expanded); write it in a form the server prints back unchanged, such as without nested row comparisons`)
 }
