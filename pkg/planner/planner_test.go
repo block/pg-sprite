@@ -1823,3 +1823,43 @@ func TestReasonsVocabularyPinned(t *testing.T) {
 		planner.ReasonUnsupportedOperation,
 	}, planner.Reasons())
 }
+
+// On a table a logical replication subscription writes, a change that
+// leaves the table unable to take what the publisher sends names the
+// subscription as stopped, and one that adds a rule a later row can break
+// names it as one that row can stall. Neither changes the route. Under
+// ONLY, a subscription that writes only a table below does not count, and
+// a foreign key, which a subscriber's apply worker never checks, names
+// nothing.
+func TestClassifyNamesTheSubscriptionsAChangeStops(t *testing.T) {
+	sub := []string{`"sub_orders"`}
+	facts := planner.Facts{
+		ColumnTypes:   map[string]string{"id": "bigint", "status": "text", "kind": "text"},
+		Subscriptions: preflight.Subscriptions{Tree: sub, Own: sub},
+	}
+	for sql, want := range map[string]struct{ stops, mayStall []string }{
+		"ALTER TABLE orders DROP COLUMN status":                                                     {stops: sub},
+		"ALTER TABLE orders ALTER COLUMN status TYPE varchar(16)":                                   {stops: sub},
+		"ALTER TABLE orders ALTER COLUMN status SET NOT NULL":                                       {stops: sub},
+		"ALTER TABLE orders ADD COLUMN placed date NOT NULL":                                        {stops: sub},
+		"ALTER TABLE orders ADD COLUMN placed date NOT NULL DEFAULT '2026-01-01'":                   {},
+		"ALTER TABLE orders ADD COLUMN placed date":                                                 {},
+		"ALTER TABLE orders ADD COLUMN code text UNIQUE":                                            {mayStall: sub},
+		"ALTER TABLE orders ADD CONSTRAINT orders_kind_key UNIQUE (kind)":                           {mayStall: sub},
+		"ALTER TABLE orders ADD CONSTRAINT orders_kind_check CHECK (kind <> '')":                    {mayStall: sub},
+		"ALTER TABLE orders ADD CONSTRAINT orders_kind_key UNIQUE USING INDEX kix":                  {},
+		"ALTER TABLE orders ADD CONSTRAINT orders_id_fkey FOREIGN KEY (id) REFERENCES parents (id)": {},
+		"CREATE UNIQUE INDEX CONCURRENTLY orders_kind_key ON orders (kind)":                         {mayStall: sub},
+		"CREATE INDEX CONCURRENTLY orders_kind_idx ON orders (kind)":                                {},
+		"ALTER TABLE orders RENAME COLUMN status TO state":                                          {},
+	} {
+		d := classifyWithFacts(t, sql, facts)
+		assert.Equal(t, want.stops, d.StopsSubscriptions, sql)
+		assert.Equal(t, want.mayStall, d.MayStallSubscriptions, sql)
+		assert.Equal(t, classifyWithFacts(t, sql, planner.Facts{ColumnTypes: facts.ColumnTypes}).Route, d.Route, sql)
+	}
+
+	below := planner.Facts{ColumnTypes: facts.ColumnTypes, Subscriptions: preflight.Subscriptions{Tree: sub}}
+	assert.Equal(t, sub, classifyWithFacts(t, "ALTER TABLE orders DROP COLUMN status", below).StopsSubscriptions)
+	assert.Empty(t, classifyWithFacts(t, "ALTER TABLE ONLY orders DROP COLUMN status", below).StopsSubscriptions)
+}
