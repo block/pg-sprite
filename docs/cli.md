@@ -329,7 +329,10 @@ Without `--copy-and-swap` the same command is refused with
 `copy-and-swap-refused` and nothing runs. A table shape copy-and-swap does not
 carry is refused the same way, with every shape the table has listed in one
 refusal (`causes` in `--json`), each with the objects behind it and what to do
-next. A live run needs `wal_level=logical`;
+next. A live run refused for its shape also lists the server settings it would
+be refused for once the shape passes, such as `wal_level`, marked
+`"advisory": true` ([copy-and-swap.md](copy-and-swap.md#what-each-run-needs)).
+A live run needs `wal_level=logical`;
 `--block-writes SCHEMA.TABLE` runs without it by blocking the table's writes
 until the swap. A stopped run resumes when you run the same command again,
 `--restart SCHEMA.TABLE` starts it over, and

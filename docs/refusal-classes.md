@@ -198,7 +198,16 @@ table with several shapes outside the route has all of them reported by one run.
 the first cause's, so a consumer that reads only those is unchanged, and they stay the verdict's
 routing authority; `causes` is for showing each cause. The shape check decides the replica identity
 last, so the verdict's class is `environmental` only when a `NOTHING` replica identity is the table's
-one cause, never while a capability boundary is listed beside it.
+one cause, never while a capability boundary is listed beside it. On a live run (one that
+decodes WAL), the imperative front door follows the shape causes with the environment causes
+`preflight.PreviewCopySwapEnvironment` finds, each marked `"advisory": true`: the
+`copy-and-swap-logical-decoding-unavailable`, `copy-and-swap-slot-collision`, and
+`copy-and-swap-slot-headroom` facts, read from settings and the replication views without
+the shape proof and without a lock on the table. `copy-and-swap-slot-headroom` can appear
+twice, once for `max_replication_slots` and once for `max_wal_senders`. Disk headroom is not
+previewed: its reads lock the table and a stopped run's shadow. An advisory cause decided
+nothing; `CheckCopySwapEnvironment` decides the environment once the shape passes. A
+consumer that acts on causes skips the advisory ones or shows them as a heads-up.
 
 | `CopySwapRefusalCause` | What the refusal says | `class` | Why |
 | --- | --- | --- | --- |

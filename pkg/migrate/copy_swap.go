@@ -299,7 +299,7 @@ func copyAndSwap(ctx context.Context, pool *pgxpool.Pool, st statement.Statement
 	}
 	target, err := checkCopySwap(ctx, pool, store, st.Schema(), st.Table(), opts.CopySwap)
 	if err != nil {
-		return copySwapPreflightVerdict(st, err)
+		return copySwapRunPreflightVerdict(ctx, pool, st, opts.CopySwap, err)
 	}
 	logger.Debug("copy-and-swap preflight passed",
 		"decodes_wal", target.DecodesWAL(), "keep_old", opts.CopySwap.KeepOld)

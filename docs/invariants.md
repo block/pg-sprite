@@ -1603,7 +1603,12 @@ enforcement; the size guard and privilege preflight need live facts and stay the
 table in a partition or inheritance tree through `preflight.CheckCopySwapPartitioning`, which
 `migrate.AdmitCopySwapPartitioning` and `migrate.AdmitPlanCopySwapPartitioning` call: the
 same catalog facts and the same `CheckCopySwapShape` decision, minting no proof, so it too is a
-read-only surface rather than a second enforcement.
+read-only surface rather than a second enforcement. Beside a copy-and-swap shape refusal of a
+live run, `migrate.Run` and the imperative dry run (`migrate.PreviewCopySwapEnvironment`)
+list the logical-decoding facts `preflight.PreviewCopySwapEnvironment` reads from settings and
+the replication views, without the shape proof and without a lock on any relation, each marked
+`advisory`: it mints nothing and decides nothing, and `CheckCopySwapEnvironment` still decides
+the environment once the shape passes.
 The partitioned foreign key build's catalog refusals are read before the first write through
 `executor.AdmitPartitionedForeignKey` (for a desired plan, `migrate.AdmitPlanPartitionedForeignKeys`);
 the build repeats them under its lock, and that reading decides.
