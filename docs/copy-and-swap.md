@@ -55,7 +55,7 @@ Every example on this page that runs a copy-and-swap carries the flag.
 
 | | Live (default) | Offline (`--block-writes SCHEMA.TABLE`) |
 | --- | --- | --- |
-| Application writes during the run | Keep working. pg-sprite reads them from the WAL through a logical replication slot and replays them onto the shadow. | Refused. pg-sprite fences the table with a trigger, and every write fails with SQLSTATE `55006` until the swap commits. |
+| Application writes during the run | Keep working. pg-sprite reads them from the WAL through a logical replication slot and replays them onto the shadow. | Refused. pg-sprite fences the table with a trigger, and every write fails with SQLSTATE `55006` until the swap commits. If the run stops or is killed first, writes keep failing until you finish or discard it ([below](#stop-resume-and-start-over)). |
 | Server requirements | `wal_level = logical`, a free replication slot, and two free WAL senders | None beyond the copy itself |
 | Holds on the server while it runs | A replication slot, which keeps WAL until pg-sprite consumes it | A trigger on the table |
 | Run time | Copy, then catch up with the writes made meanwhile, verify, swap | Copy, verify, swap |
@@ -93,6 +93,51 @@ Both:
   typed `copy-and-swap-refused` cause before it builds anything;
 - the privileges in [engine-role.md](engine-role.md) for tier 3;
 - `--free-disk`, described next.
+
+A table with several shapes copy-and-swap doesn't carry is refused once, with all of them.
+`cause` and `class` are the first, and `causes` lists every one with the objects behind it
+and what to do next:
+
+```console
+$ pg-sprite migrate --copy-and-swap --block-writes public.rls188 --free-disk 1GiB --json \
+    --alter 'ALTER TABLE public.rls188 ALTER COLUMN amount TYPE bigint'
+{
+  "outcome": "refused",
+  "reason": "copy-and-swap-refused",
+  "class": "capability-boundary",
+  "cause": "copy-and-swap-force-rls",
+  "statement": "ALTER TABLE public.rls188 ALTER COLUMN amount TYPE bigint",
+  "table": "public.rls188",
+  "detail": "copy-and-swap refuses the table shape for 3 reasons: (1) copy-and-swap-force-rls: … (2) copy-and-swap-triggers: … (3) copy-and-swap-publication-member: …",
+  "causes": [
+    {
+      "cause": "copy-and-swap-force-rls",
+      "class": "capability-boundary",
+      "detail": "the table has FORCE ROW LEVEL SECURITY; the owner-run copier would be subject to its policies",
+      "next_step": "copy-and-swap doesn't copy a table with FORCE ROW LEVEL SECURITY yet; make this change another way, and keep FORCE ROW LEVEL SECURITY on, since without it the table's owner bypasses its policies"
+    },
+    {
+      "cause": "copy-and-swap-triggers",
+      "class": "capability-boundary",
+      "detail": "the table has 1 user trigger (rls188_set_updated_at)",
+      "next_step": "copy-and-swap doesn't carry triggers yet, and trigger rls188_set_updated_at is on this table; make this change another way rather than drop it for the run, which would stop what it does while the copy runs"
+    },
+    {
+      "cause": "copy-and-swap-publication-member",
+      "class": "capability-boundary",
+      "detail": "1 publication other than the engine's own publishes the table: pub188",
+      "next_step": "copy-and-swap doesn't re-point publications yet, and publication pub188 publishes this table; make this change another way rather than take the table out of it, which would stop its subscribers receiving its changes"
+    }
+  ]
+}
+```
+
+No next step asks you to drop a trigger, foreign key, publication, policy, or view for the
+run: the application would lose what it does while the copy runs. The shapes you can change
+safely are a missing primary key, which you add online as [primary-keys.md](primary-keys.md)
+shows, and a replica identity of `NOTHING`, which `ALTER TABLE ... REPLICA IDENTITY DEFAULT`
+fixes. The environment checks below run only once the table's shape passes, so a
+table refused for its shape can still be refused for its environment on the next run.
 
 Live runs also need logical decoding. Without it, a live run is refused before anything is built:
 
@@ -296,3 +341,19 @@ pg-sprite migrate --copy-and-swap --free-disk 50GiB --block-writes public.order_
 
 A stopped live run keeps its replication slot, and the slot keeps WAL on the server. Resume it,
 start it over, or discard it promptly rather than leaving it.
+
+A stopped offline run keeps its write fence, whether it stopped cleanly or was killed, so the
+table stays offline for writes until you resume or discard it. The fence keeps the shadow a
+true copy of the table; it is not left behind by mistake. The application's writes fail with a
+hint that names the table and both ways out:
+
+```text
+ERROR:  public.orders is quiesced for a copy-and-swap schema change; the write is refused
+HINT:  A pg-sprite copy-and-swap blocks writes to public.orders until the run finishes, and the block stays when the run stops or is killed. If no run is in progress, finish it by running the same pg-sprite migrate again with --block-writes public.orders, or abandon it with pg-sprite discard public.orders.
+```
+
+A run resumes only in the mode it started in. Running the stopped statement again without
+`--block-writes` after an offline run, or with it after a live run, is refused with cause
+`resume-mode-mismatch` (class `environmental`) before anything changes, and the detail names the
+flag to add or drop and `pg-sprite discard SCHEMA.TABLE`. The fence or slot of the stopped run
+stays as it was.

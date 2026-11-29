@@ -799,7 +799,12 @@ and rival-backend tests), so a run whose lock went to another engine cannot stam
 checkpoint over the newer engine's row; `pkg/schemachange` `Runner.Discard` takes the table's
 lock itself before it reads the row or drops anything, and a held lock refuses it at once with
 `TableLockHeldError`, touching nothing, so a discard cannot overlap a run on the table
-(`TestRunnerDiscardRefusesWhileARunHoldsTheTableLock`); `pkg/migrate` `Run` and `RunDesired` prove, before the
+(`TestRunnerDiscardRefusesWhileARunHoldsTheTableLock`); `pkg/migrate` `RunRowSecurity` and
+`RunReviewedRowSecurity` take the table's lock the same way, from `Options.Connection` proven to
+reach the pool's database, before they read the checkpoint row, and run the row security
+change under the session's `Bind` context, so a run in progress stops the change at once with
+`TableLockHeldError`, nothing executed
+(`TestRunRowSecurityStopsAtOnceWhileTheTableLockIsHeld`); `pkg/migrate` `Run` and `RunDesired` prove, before the
 preflight and before the lock session opens, that `CopySwapOptions.Connection` reaches the
 pool's database (the cluster's system identifier and `current_database()` on both sides), and
 stop with `CopySwapConnectionMismatchError` otherwise, since an advisory lock taken in another
@@ -1210,9 +1215,13 @@ table while the catalog shows the run's shadow or retained source. Every other d
 on the table reads the row the same way before it does: `refuseOverStoppedRun` for an index
 rename, the accepted blocking passthrough, and a reviewed plan's index drop;
 `refuseEmptyPlanOverStoppedRun` for an empty plan in `RunDesired` and
-`RunDesiredWithRowSecurity`; `AdmitRowSecurityStoppedRun` before a row security file's atomic
-change; and `AdmitStoppedRun` and `AdmitPlanStoppedRun` in the dry runs, which end in the
-refusal the apply gives. `ALTER TYPE ... ADD VALUE` is exempt: it locks no table and changes
+`RunDesiredWithRowSecurity`; `RunRowSecurity` and `RunReviewedRowSecurity` before a row
+security file's atomic change, which read the row under the table's lock (LK-1), taken first
+and never waited for, so no run starts on the table between the read and the change's commit
+(`TestRunRowSecurityStopsAtOnceWhileTheTableLockIsHeld`); and `AdmitStoppedRun`,
+`AdmitPlanStoppedRun`, and `AdmitRowSecurityStoppedRun` in the dry runs, which end in the
+refusal the apply gives. The row security executors read no row themselves: a host reaches them
+through the migrate doors. `ALTER TYPE ... ADD VALUE` is exempt: it locks no table and changes
 nothing in a table's model; so is a reviewed plan's blocking drop of a partitioned table's
 index, since no copy-and-swap run can stop on a partitioned table; and so is a desired plan that
 creates its table, which runs only once the executing session finds the table absent.
@@ -1365,17 +1374,25 @@ orphan, under `Store.WithSlotLock`, every table's rows read again by slot name t
 `Store.LiveRowNamesSlot`, through `DropIdleSlot` (discard-drops-an-unrecorded-shadow-and-slot
 test), and refuses as `resume-slot-foreign` a slot another table's live row names, since the
 derived name is a hash two tables can share
-(`TestRunnerDiscardKeepsTheSlotAnotherTablesRowNames`) — where
+(`TestRunnerDiscardKeepsTheSlotAnotherTablesRowNames`), and a slot a process holds with
+`decode.ErrSlotActive`; both refusals are judged first, before the shadow or the fence is
+dropped, and again at the slot for a row or holder that arrived in between
+(`TestRunnerDiscardRefusesAHeldUnrecordedSlotBeforeDroppingAnything`) — where
 `Runner.checkDiscardable` drops a slot only when it is the target's derived name and refuses any other
 as `resume-row-mismatch` before discarding anything (refuses-a-row-naming-another-engine-slot
 test); the slot
 is dropped once the swap has committed, before the old table is settled, and a run resumed on
 a swapped row drops the slot it left too). Each runner refuses the other kind's row as
-`resume-row-decoding`: a quiesced target's run never creates a slot and refuses a row naming a
-slot or publication, or standing in `catching_up` or `reconciling`, since a run without the
-slot would leave it behind as nobody's; a decoding target's run refuses a row that names no
-slot, since the source behind it was fenced, not captured, and no stream could replay what it
-missed (refuses-a-row-that-names-a-slot, refuses-the-other-kind-of-runs-row tests).
+`resume-mode-mismatch`, an `environmental` refusal that writes nothing: a quiesced target's
+run never creates a slot and refuses a row naming a slot and publication, since a run without
+the slot would leave it behind as nobody's; a decoding target's run refuses a row that names
+neither, since the source behind it was fenced, not captured, and no stream could replay what
+it missed. A row neither kind writes — a slot or a publication named alone, or neither named in
+`catching_up` or `reconciling` — is refused by both as `resume-row-decoding`
+(refuses-a-row-that-names-a-slot, refuses-a-row-that-names-a-slot-without-a-publication,
+refuses-a-row-in-a-decoding-phase, refuses-the-other-kind-of-runs-row tests, and the front
+door's stopped-mid-copy tests, which hold that a run of the other mode is told the flag and
+`pg-sprite discard` rather than an engine fault).
 *Source:* [low-level-design § Postgres-specific risks](low-level-design.md#postgres-specific-risks-to-design-around).
 
 ### ST-4 — Slot loss is a modeled state transition, not a crash

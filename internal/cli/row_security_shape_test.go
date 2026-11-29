@@ -20,7 +20,8 @@ func TestMigrateRowSecurityShapeRefusalSaysWhatToDo(t *testing.T) {
 
 	// The executor wraps the shape refusal in its admission error.
 	err := fmt.Errorf("admit row security target public.audit_log: %w: %w", executor.ErrRowSecurityRefused, shape)
-	v := rowSecurityVerdict("public.audit_log", executor.RowSecurityReport{}, err)
+	refused := verdict.Verdict{Outcome: verdict.OutcomeRefused, Detail: err.Error()}
+	v := explainRowSecurityShape(refused, err)
 
 	assert.Equal(t, verdict.OutcomeRefused, v.Outcome)
 	assert.Equal(t, "migrate --desired does not change row security on this table because it is unlogged; "+
