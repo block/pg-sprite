@@ -37,6 +37,9 @@ const (
 	CauseIdentity UnsupportedCause = "identity"
 	// CauseIdentitySequence refuses when an identity's sequence declaration differs.
 	CauseIdentitySequence UnsupportedCause = "identity-sequence"
+	// CauseSerialSequenceType refuses when the sequence a serial column owns
+	// would be of a different type than the desired column's serial creates.
+	CauseSerialSequenceType UnsupportedCause = "serial-sequence-type"
 	// CauseGenerated refuses when an existing column becomes or stops being generated,
 	// changes between stored and virtual, or changes type while generated.
 	CauseGenerated UnsupportedCause = "generated"
@@ -94,6 +97,7 @@ func UnsupportedCauses() []UnsupportedCause {
 		CauseColumnStorage,
 		CauseIdentity,
 		CauseIdentitySequence,
+		CauseSerialSequenceType,
 		CauseGenerated,
 		CauseGeneratedCheckName,
 		CauseEnumTypeMissing,
