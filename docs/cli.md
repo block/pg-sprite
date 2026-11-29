@@ -32,7 +32,9 @@ export PGSPRITE_URL='postgres://pgsprite:pgsprite@localhost:5432/pgsprite?sslmod
 
 Every session pg-sprite opens runs under a bounded `lock_timeout` (3s) and,
 for ordinary statements, a `statement_timeout` (30s); `--lock-timeout` and
-`--statement-timeout` change them. The two long steps have budgets of their
+`--statement-timeout` change them. `--lock-timeout` also bounds each attempt
+of a copy-and-swap's cutover lock, and with `--copy-and-swap` must be shorter
+than the swap's own 30s `statement_timeout`. The two long steps have budgets of their
 own, which `--statement-timeout` does not extend: a concurrent index build
 (`--index-build-timeout`, 30m) and a `VALIDATE CONSTRAINT`
 (`--validate-timeout`, 30m). For TLS, pass a CA bundle with `--ca-cert` (or
@@ -390,8 +392,16 @@ refused (copy-and-swap-refused)
   detail:    public.orders changed since this run built its shadow (for example a column or index added by hand); the stopped run cannot resume, and it leaves shadow table public._pgsprite_c74da4a21f58f903_new, replication slot pgsprite_a725d037, which retains WAL on the server until it is dropped, publication pgsprite_a725d037, and the checkpoint row in phase verifying; start over by running the same pg-sprite migrate command with --restart public.orders, or abandon the run without running the change with pg-sprite discard public.orders
 ```
 
-Choosing between live and offline, what a run needs, and how to stop one are in
-[copy-and-swap.md](copy-and-swap.md).
+The swap never queues its lock behind a reader or writer: a transaction that
+holds the table through the cutover stops the run
+(`code: budget-lock-exceeded`), with nothing swapped, after about
+`--cutover-attempts` (5) times `--lock-timeout` (3s) plus a backoff between
+attempts, 20s by default; `--cutover-attempts 2 --lock-timeout 1s` gives way
+after 2.5s, and the largest budget allowed, 10 attempts with `--lock-timeout`
+just under 15s, waits about 172s, with a `--block-writes` run's writes blocked
+throughout ([cutover lock budget](copy-and-swap.md#cutover-lock-budget)).
+Choosing between live and offline, what a run needs, and how to stop one are
+in [copy-and-swap.md](copy-and-swap.md).
 
 `--keep-old` keeps the old table for a rollback window instead of dropping it. The
 detail then names it and the statement that drops it once you no longer need it

@@ -883,7 +883,14 @@ backoff for a bounded number of attempts (`CutoverOptions.LockAttempts`, `LockBa
 returns `ErrLockRetriesExhausted` with the source still live, naming the last holder
 (`TestCutoverWaitsOutsideTheLockQueueUntilAReaderLetsGo`,
 `TestCutoverStopsWithoutRequestingItsLockWhenAReaderOutlastsEveryAttempt`, and the maintenance-lock
-held-then-released and never-released tests); a live `Runner` first waits for no reader or writer
+held-then-released and never-released tests). The bound itself is checked before any attempt:
+`CutoverOptions.validate` refuses more than `MaxLockAttempts` attempts and a `lock_timeout` whose
+two waits, on the source and on the shadow in the one `LOCK TABLE`, would not fit inside the
+swap's `statement_timeout`, which would end the attempts unretried, and
+`migrate.CopySwapOptions.validateCutover` and the CLI's `validateCutoverBudget` refuse the same
+budget before any connection (`TestCutoverOptionsValidateRefusesUnboundedBudgets`,
+`TestCopySwapCutoverBudgetsAreBounded`, `TestCutoverBudgetFlagsRefuseAnUnboundedBudget`). A live
+`Runner` first waits for no reader or writer
 to hold either table while its capture still applies the stream, for at most the attempts' lock
 timeouts and backoffs together, and stops before its row says `cutover` with
 `executor.LingeringHolderError` when a holder outlasts that
