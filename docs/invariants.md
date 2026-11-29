@@ -1543,8 +1543,9 @@ The server is the semantic authority and client-side parsing is advisory. *Enfor
 declarative diff; for the copy-and-swap route, `pkg/preflight` `CheckPrivileges` (tiered
 grants, including the logical-decoding role), `CheckCopySwapStatisticsAccess` (the table
 owner's ownership of each extended-statistics object the swap renames, and `USAGE` and
-`CREATE` on the schema of each one outside the table's, pinned by
+`CREATE` on each one's schema, the table's own included, pinned by
 `TestCheckCopySwapRefusesAStatisticsObjectInASchemaTheOwnerCannotCreateIn`,
+`TestCheckCopySwapRefusesAStatisticsObjectInTheTablesSchemaTheOwnerCannotCreateIn`,
 `TestCheckCopySwapRefusesAStatisticsObjectTheOwnerDoesNotOwn`, and
 `TestCopyAndSwapRefusesAStatisticsObjectInASchemaWithoutCreateAtPreflight`), `CheckCopySwapShape` (PK usability, `REPLICA
 IDENTITY`, and the dependents RF-2 names), and `CheckCopySwapEnvironment`

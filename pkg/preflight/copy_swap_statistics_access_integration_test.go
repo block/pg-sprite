@@ -22,14 +22,15 @@ import (
 // naming the grant that admits the run.
 
 // newStatisticsFixture is the privilege fixture with the engine role
-// holding the whole copy-and-swap tier, and the table orders, owned by
-// the fixture's owner, carrying orders_qty_sku_stat in the table's schema,
-// owned by the owner too. It returns the fixture.
+// holding the whole copy-and-swap tier through its membership in the
+// owner, which holds USAGE and CREATE on the table's schema, and the table
+// orders, owned by the owner, carrying orders_qty_sku_stat in the table's
+// schema, owned by the owner too. It returns the fixture.
 func newStatisticsFixture(t *testing.T) privilegeFixture {
 	t.Helper()
 	f := newPrivilegeFixture(t)
 	f.grant(t, fmt.Sprintf("GRANT USAGE, CREATE ON SCHEMA %s TO %s",
-		f.schema, pgx.Identifier{f.role}.Sanitize()))
+		f.schema, pgx.Identifier{f.owner}.Sanitize()))
 	f.grant(t, fmt.Sprintf("GRANT %s TO %s",
 		pgx.Identifier{f.owner}.Sanitize(), pgx.Identifier{f.role}.Sanitize()))
 	f.grant(t, fmt.Sprintf(`
@@ -123,12 +124,69 @@ func TestCheckCopySwapRefusesAStatisticsObjectTheOwnerDoesNotOwn(t *testing.T) {
 	var privErr *preflight.PrivilegeError
 	require.ErrorAs(t, err, &privErr)
 	assert.Equal(t, preflight.TierCopyAndSwap, privErr.Tier)
-	assert.Equal(t, fmt.Sprintf("pg_has_role(%s, %s, 'USAGE') for statistics object %s.orders_member_stat",
-		f.owner, member, f.schema), privErr.Check)
+	assert.Equal(t, fmt.Sprintf("pg_has_role(%s, %s, 'USAGE')", f.owner, member), privErr.Check)
 	assert.Equal(t, fmt.Sprintf("ALTER STATISTICS %s OWNER TO %s",
 		pgx.Identifier{f.schema, "orders_member_stat"}.Sanitize(), pgx.Identifier{f.owner}.Sanitize()), privErr.Grant)
+	assert.Contains(t, privErr.Error(), f.schema+".orders_member_stat", "the refusal names the object")
 
-	f.grant(t, fmt.Sprintf("GRANT CREATE ON SCHEMA %s TO %s", f.schema, pgx.Identifier{f.owner}.Sanitize()))
 	f.grant(t, privErr.Grant)
 	require.NoError(t, checkStatisticsFixture(t, f))
+}
+
+// The privilege ladder checks CREATE on the table's schema for the engine
+// role, which a grant made to the engine role directly satisfies while the
+// table's owner, the role the swap runs as, holds nothing there. The swap
+// renames orders_qty_sku_stat in the table's schema as the owner, so the
+// preflight asks the owner for USAGE and then CREATE on the table's own
+// schema too, and admits the table once the owner holds both.
+func TestCheckCopySwapRefusesAStatisticsObjectInTheTablesSchemaTheOwnerCannotCreateIn(t *testing.T) {
+	f := newPrivilegeFixture(t)
+	f.grant(t, fmt.Sprintf("GRANT USAGE, CREATE ON SCHEMA %s TO %s",
+		f.schema, pgx.Identifier{f.role}.Sanitize()))
+	f.grant(t, fmt.Sprintf("GRANT %s TO %s",
+		pgx.Identifier{f.owner}.Sanitize(), pgx.Identifier{f.role}.Sanitize()))
+	f.grant(t, fmt.Sprintf(`
+		CREATE TABLE %[1]s.orders (
+		    id  bigint PRIMARY KEY,
+		    qty integer NOT NULL,
+		    sku text NOT NULL
+		);
+		ALTER TABLE %[1]s.orders OWNER TO %[2]s;
+		CREATE STATISTICS %[1]s.orders_qty_sku_stat (ndistinct)
+		ON qty, sku
+		FROM %[1]s.orders;
+		ALTER STATISTICS %[1]s.orders_qty_sku_stat OWNER TO %[2]s`,
+		f.schema, pgx.Identifier{f.owner}.Sanitize()))
+
+	err := checkStatisticsFixture(t, f)
+	var privErr *preflight.PrivilegeError
+	require.ErrorAs(t, err, &privErr)
+	assert.Equal(t, preflight.TierCopyAndSwap, privErr.Tier)
+	assert.Equal(t, fmt.Sprintf("GRANT USAGE ON SCHEMA %s TO %s",
+		pgx.Identifier{f.schema}.Sanitize(), pgx.Identifier{f.owner}.Sanitize()), privErr.Grant)
+	f.grant(t, privErr.Grant)
+
+	err = checkStatisticsFixture(t, f)
+	require.ErrorAs(t, err, &privErr)
+	assert.Equal(t, fmt.Sprintf("GRANT CREATE ON SCHEMA %s TO %s",
+		pgx.Identifier{f.schema}.Sanitize(), pgx.Identifier{f.owner}.Sanitize()), privErr.Grant)
+	f.grant(t, privErr.Grant)
+
+	require.NoError(t, checkStatisticsFixture(t, f))
+}
+
+// A proof below the copy-and-swap tier carries a real owner but does not
+// cover the swap: the check refuses it with an error that is no privilege
+// refusal, before reading any statistics object.
+func TestCheckCopySwapStatisticsAccessRefusesAnAlterInPlaceProofWithAnOwner(t *testing.T) {
+	f := newStatisticsFixture(t)
+	proof, err := preflight.CheckPrivileges(t.Context(), f.engine, f.schema, "orders",
+		preflight.Requirement{Tier: preflight.TierAlterInPlace})
+	require.NoError(t, err)
+	require.Equal(t, f.owner, proof.Owner())
+
+	err = preflight.CheckCopySwapStatisticsAccess(t.Context(), f.engine, f.schema, "orders", proof)
+	require.Error(t, err)
+	var privErr *preflight.PrivilegeError
+	assert.NotErrorAs(t, err, &privErr)
 }

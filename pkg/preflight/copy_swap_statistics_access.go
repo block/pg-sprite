@@ -26,12 +26,6 @@ type statisticsAccess struct {
 	owns bool
 }
 
-// outsideTableSchema reports whether the object lives in another schema
-// than its table, where the table schema's grants do not reach.
-func (s statisticsAccess) outsideTableSchema() bool {
-	return s.schema != s.tableSchema
-}
-
 // CheckCopySwapStatisticsAccess verifies that the swap can carry every
 // extended-statistics object on schema.table (search_path resolution when
 // schema is empty). The swap runs as the table's owner, the role the
@@ -45,13 +39,15 @@ func (s statisticsAccess) outsideTableSchema() bool {
 // access would otherwise surface as a rolled-back swap after the whole
 // copy.
 //
-// An object in the table's schema needs USAGE and CREATE there, which the
-// shadow build already needs, as it creates the shadow in that schema as
-// the owner before any row is copied, so only its ownership is checked
-// here. A missing access is a *PrivilegeError naming the object,
-// its schema, and the statement that would satisfy the check; nothing is
-// written either way. role is the proof CheckPrivileges minted at
-// TierCopyAndSwap, whose owner is the role the swap runs as.
+// The owner's USAGE and CREATE are checked on every object's schema, the
+// table's own included: the privilege ladder checks the table's schema for
+// the engine role, which a direct grant satisfies while the owner holds
+// nothing there. Objects are checked in name order and the first miss is
+// refused, so a table with several objects the owner lacks access to is
+// provisioned one refusal at a time. A missing access is a
+// *PrivilegeError whose Hint names the object; nothing is written either
+// way. role is the proof CheckPrivileges minted at TierCopyAndSwap, whose
+// owner is the role the swap runs as.
 func CheckCopySwapStatisticsAccess(ctx context.Context, pool *pgxpool.Pool, schema, table string, role PrivilegedRole) error {
 	if role.Tier() != TierCopyAndSwap || role.Owner() == "" {
 		return fmt.Errorf("check statistics access for %s: role proof is not a copy-and-swap proof", qualifiedName(schema, table))
@@ -63,10 +59,10 @@ func CheckCopySwapStatisticsAccess(ctx context.Context, pool *pgxpool.Pool, sche
 	// INV: ST-6 — every grant the swap's statistics renames and moves need
 	// is verified against the live catalog before the first write.
 	for _, s := range objects {
-		if s.outsideTableSchema() && !s.schemaUsage {
+		if !s.schemaUsage {
 			return statisticsSchemaRefusal(s, role.Owner(), "USAGE")
 		}
-		if s.outsideTableSchema() && !s.schemaCreate {
+		if !s.schemaCreate {
 			return statisticsSchemaRefusal(s, role.Owner(), "CREATE")
 		}
 		if !s.owns {
@@ -114,29 +110,36 @@ func readStatisticsAccess(ctx context.Context, pool *pgxpool.Pool, schema, table
 	return objects, nil
 }
 
-// statisticsSchemaRefusal is the refusal for an object outside the table's
-// schema on whose schema the swap's role lacks privilege, USAGE or CREATE.
-// The grant targets the owning role, the one the swap runs as, as the
-// index-build rung's grant does.
+// statisticsSchemaRefusal is the refusal for an object on whose schema the
+// swap's role lacks privilege, USAGE or CREATE. The grant targets the
+// owning role, the one the swap runs as, as the index-build rung's grant
+// does.
 func statisticsSchemaRefusal(s statisticsAccess, owner, privilege string) *PrivilegeError {
+	what := fmt.Sprintf("the swap renames statistics object %s.%s in the table's schema as the table's owner %s", s.schema, s.name, owner)
+	if s.schema != s.tableSchema {
+		what = fmt.Sprintf("statistics object %s.%s lives outside the table's schema %s; the swap renames it and moves the new table's copy into %s as the table's owner %s",
+			s.schema, s.name, s.tableSchema, s.schema, owner)
+	}
 	return &PrivilegeError{
 		Tier:  TierCopyAndSwap,
 		Check: fmt.Sprintf("has_schema_privilege(%s, %s, '%s')", owner, s.schema, privilege),
 		Grant: fmt.Sprintf("GRANT %s ON SCHEMA %s TO %s",
 			privilege, pgx.Identifier{s.schema}.Sanitize(), pgx.Identifier{owner}.Sanitize()),
-		Hint: fmt.Sprintf("statistics object %s.%s lives outside the table's schema %s; the swap renames it and moves the new table's copy into %s as the table's owner %s, which needs USAGE and CREATE on %s",
-			s.schema, s.name, s.tableSchema, s.schema, owner, s.schema),
+		Hint: fmt.Sprintf("%s, which needs USAGE and CREATE on %s, held by the owner itself: a grant to the engine role alone does not reach the owner",
+			what, s.schema),
 	}
 }
 
 // statisticsOwnerRefusal is the refusal for an object the swap's role does
-// not own. The remedy hands the object to the table's owner rather than
-// granting the owner membership in the object's owner, which would hand
-// it everything that role holds.
+// not own. It is reached only once the owner holds USAGE and CREATE on the
+// object's schema, which ALTER STATISTICS … OWNER TO needs of the new
+// owner, so its remedy runs as printed. The remedy hands the object to the
+// table's owner rather than granting the owner membership in the object's
+// owner, which would hand it everything that role holds.
 func statisticsOwnerRefusal(s statisticsAccess, owner string) *PrivilegeError {
 	return &PrivilegeError{
 		Tier:  TierCopyAndSwap,
-		Check: fmt.Sprintf("pg_has_role(%s, %s, 'USAGE') for statistics object %s.%s", owner, s.owner, s.schema, s.name),
+		Check: fmt.Sprintf("pg_has_role(%s, %s, 'USAGE')", owner, s.owner),
 		Grant: fmt.Sprintf("ALTER STATISTICS %s OWNER TO %s",
 			pgx.Identifier{s.schema, s.name}.Sanitize(), pgx.Identifier{owner}.Sanitize()),
 		Hint: fmt.Sprintf("statistics object %s.%s is owned by %s, and only its owner can rename it; the swap renames it as the table's owner %s",

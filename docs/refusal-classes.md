@@ -170,13 +170,13 @@ environment refusal also carries the typed `CopySwapSetting` the operator must c
 the prose detail to learn which knob to turn.
 
 An adapter that calls `schemachange.CheckCopySwap` or `preflight.CheckCopySwap`, which both
-fold the privilege, shape, and environment checks into one call, sees refusals from all three
-in that order, and must read each in its own vocabulary — `CopySwapRefusalCauseOf` answers
+fold the privilege, shape, statistics access, and environment checks into one call, sees refusals
+from all four in that order, and must read each in its own vocabulary — `CopySwapRefusalCauseOf` answers
 only for the shape and environment refusals:
 
 | Outcome of `schemachange.CheckCopySwap` or `preflight.CheckCopySwap` | How to read it | What it means |
 | --- | --- | --- |
-| `*PrivilegeError` | `errors.As`; `Grant` is the exact statement to run | The engine role lacks the copy-and-swap tier against this table, or (for a run that decodes WAL) replication access, or the table's owner, which the swap runs as, cannot rename one of the table's extended-statistics objects: it does not own the object, or lacks `USAGE` or `CREATE` on the schema of one outside the table's schema. Raised before any shape or cluster read. |
+| `*PrivilegeError` | `errors.As`; `Grant` is the exact statement to run | The engine role lacks the copy-and-swap tier against this table, or (for a run that decodes WAL) replication access, or the table's owner, which the swap runs as, cannot rename one of the table's extended-statistics objects: it does not own the object, or lacks `USAGE` or `CREATE` on the object's schema. The privilege refusal is raised before any shape read, the statistics one after the shape check and before any cluster read, and not for a run that only finishes a committed swap. |
 | `*UnsupportedCopySwapShapeError` | `CopySwapRefusalCauseOf` → a shape cause from the table below | The table's shape is outside what the route supports. |
 | `*CopySwapEnvironmentError` | `CopySwapRefusalCauseOf` → a cluster or volume cause from the table below, plus `Setting`, and for a measured disk refusal `FreeDiskBytes`, `RequiredShadowBytes` (the space required for the shadow, twice the table), and `SlotLagCeilingBytes` (the effective ceiling for a run that decodes WAL, even when the shadow alone does not fit; zero only for a quiesced run), and for a resumed run `HeldShadowBytes` and `HeldWALBytes` (the shadow already built and the WAL the stopped run's slot already retains, as the server measured them, each capped at the requirement it is taken from and zero for a fresh run; the space refused for is `RequiredShadowBytes − HeldShadowBytes + SlotLagCeilingBytes − HeldWALBytes`) | The cluster or the volume cannot carry the run. |
 | `ErrCopySwapProofMismatch` | `errors.Is` | The proofs handed in do not fit together: a shape minted for another database or dropped relation, or a decoding run on a shape whose privilege proof did not verify replication access. An adapter that calls the fold never produces this. |

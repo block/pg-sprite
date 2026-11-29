@@ -105,10 +105,13 @@ is a superuser. And the role that runs `CREATE STATISTICS` owns the object, so o
 member of the owning role is not the owner's. `preflight.CheckCopySwapStatisticsAccess`, part of the
 copy-and-swap preflight, checks each object before anything is written and refuses
 `insufficient-privileges` naming the object, its schema, and the statement to run: `GRANT USAGE` or
-`GRANT CREATE ON SCHEMA <schema> TO <owner>` for an object outside the table's schema, and
+`GRANT CREATE ON SCHEMA <schema> TO <owner>` for an object's schema, and
 `ALTER STATISTICS <schema>.<name> OWNER TO <owner>` for an object the owner does not own. Without
-the check the swap would roll back after the whole copy. An object in the table's schema needs no
-schema grant beyond the one the shadow build already needs there.
+the check the swap would roll back after the whole copy. The schema grants are checked for the
+owner on every object's schema, the table's own included, since a Tier 2 grant made to the engine
+role directly does not reach the owner the swap runs as. The check reports one object at a time,
+in name order, so a table with several objects to fix takes one run per grant. A run that only
+finishes a swap that already committed renames nothing and is not checked.
 
 ### The write fence
 

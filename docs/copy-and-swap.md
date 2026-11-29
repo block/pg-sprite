@@ -286,7 +286,7 @@ table's: `CREATE STATISTICS` without a schema puts the object in the first schem
 `_pgsprite_…_old_…` names, each statistics object in the schema it was in.
 
 The swap renames and moves those statistics objects as the table's owner, so the owner must own
-each one and hold `USAGE` and `CREATE` on the schema of any that lives outside the table's. The
+each one and hold `USAGE` and `CREATE` on each one's schema, the table's own included. The
 preflight checks this before anything is built and refuses `insufficient-privileges` naming the
 object, its schema, and the exact `GRANT` or `ALTER STATISTICS … OWNER TO` to run, rather than
 letting the swap roll back after the whole copy; see

@@ -26,10 +26,11 @@ const (
 )
 
 // CheckCopySwap is the copy-and-swap route's preflight for a run that may
-// resume a stopped one: the privilege, statistics access, shape, and
+// resume a stopped one: the privilege, shape, statistics access, and
 // environment checks preflight.CheckCopySwap folds, with env.Held filled
-// from the server by MeasureResumeHeld between the shape and the
-// environment check, so a resume is asked only for the disk left to grow.
+// from the server by MeasureResumeHeld after the shape check, so a resume
+// is asked only for the disk left to grow, and a run that only finishes a
+// committed swap is not asked for the statistics renames' grants.
 // Whatever Held the caller set is replaced. preflight.CheckCopySwap
 // discounts nothing, so it asks a resume for the whole requirement again.
 //
@@ -58,9 +59,6 @@ func CheckCopySwap(ctx context.Context, pool *pgxpool.Pool, store *checkpoint.St
 	if err != nil {
 		return preflight.CopySwapTarget{}, err
 	}
-	if err := preflight.CheckCopySwapStatisticsAccess(ctx, pool, schema, table, role); err != nil {
-		return preflight.CopySwapTarget{}, err
-	}
 	shape, err := preflight.CheckCopySwapShape(ctx, pool, schema, table, role)
 	if err != nil {
 		return preflight.CopySwapTarget{}, err
@@ -68,6 +66,14 @@ func CheckCopySwap(ctx context.Context, pool *pgxpool.Pool, store *checkpoint.St
 	env.Held = preflight.CopySwapHeld{}
 	if start == CopySwapResume {
 		if env.Held, err = MeasureResumeHeld(ctx, pool, store, shape, env.LogicalDecoding); err != nil {
+			return preflight.CopySwapTarget{}, err
+		}
+	}
+	// A run that only finishes a committed swap renames no statistics
+	// object: it drops the retained table, so it is not asked for the
+	// renames' grants.
+	if !env.Held.SwapCommitted {
+		if err := preflight.CheckCopySwapStatisticsAccess(ctx, pool, schema, table, role); err != nil {
 			return preflight.CopySwapTarget{}, err
 		}
 	}
