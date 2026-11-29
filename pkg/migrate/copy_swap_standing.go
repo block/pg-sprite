@@ -43,6 +43,19 @@ func cutoverDriftDetail(err error) string {
 	return fmt.Sprintf("%s; the run stopped and leaves %s; %s", refused.Error(), standing.Leftovers(), standingRunRemedy(table))
 }
 
+// fenceStandsNote ends the detail of a refusal that leaves a run's write
+// fence standing. A run stopped on a table changed under it cannot resume,
+// so its fence stands until it is started over or discarded; any other
+// refusal's run can still be resumed once its cause is acted on.
+func fenceStandsNote(cause schemachange.RefusalCause) string {
+	switch cause {
+	case schemachange.CauseResumeSourceChanged, schemachange.CauseSchemaDrift, schemachange.CauseFidelityDrift:
+		return "; the checkpoint row remains and the source stays fenced against writes until the run is started over or discarded"
+	default:
+		return "; the checkpoint row remains and the source stays fenced against writes until the run is resumed or started over, as the cause says"
+	}
+}
+
 // standingRunRemedy names the two ways past a stopped run on table that
 // cannot go on: start it over, or abandon it without running the change.
 func standingRunRemedy(table string) string {

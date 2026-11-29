@@ -22,14 +22,29 @@ type StandingRunError struct {
 	Table  string
 	// Shadow is the shadow table the run built, in Schema.
 	Shadow string
+	// Hold is what keeps the stopped run's place on the source: a live
+	// run's replication slot, or the write fence of a run that blocked
+	// writes.
+	Hold StandingHold
 	// Slot and Publication are a live run's replication slot and
-	// publication. Both are empty for a run that blocked writes, whose
-	// hold is the write fence on the source.
+	// publication, empty when Hold is HoldWriteFence.
 	Slot        string
 	Publication string
 	// Phase is the phase the checkpoint row stands in.
 	Phase checkpoint.Phase
 }
+
+// StandingHold is the kind of hold a stopped run keeps on its source.
+type StandingHold string
+
+const (
+	// HoldReplicationSlot is a live run's replication slot and
+	// publication; the slot retains the server's WAL while it stands.
+	HoldReplicationSlot StandingHold = "replication-slot"
+	// HoldWriteFence is the write fence of a run that blocked writes,
+	// which refuses every write to the source while it stands.
+	HoldWriteFence StandingHold = "write-fence"
+)
 
 // Error implements the error interface.
 func (e *StandingRunError) Error() string {
@@ -39,22 +54,33 @@ func (e *StandingRunError) Error() string {
 // Leftovers lists what the stopped run leaves standing, in the order a
 // discard drops it: the shadow, the hold, the row.
 func (e *StandingRunError) Leftovers() string {
-	hold := fmt.Sprintf("the write fence on %s.%s", e.Schema, e.Table)
-	if e.Slot != "" {
+	var hold string
+	switch e.Hold {
+	case HoldReplicationSlot:
 		hold = fmt.Sprintf("replication slot %s, which retains WAL on the server until it is dropped", e.Slot)
 		if e.Publication != "" {
 			hold += fmt.Sprintf(", publication %s", e.Publication)
 		}
+	case HoldWriteFence:
+		hold = fmt.Sprintf("the write fence on %s.%s", e.Schema, e.Table)
+	default:
+		hold = fmt.Sprintf("a hold of unknown kind %q", e.Hold)
 	}
 	return fmt.Sprintf("shadow table %s.%s, %s, and the checkpoint row in phase %s", e.Schema, e.Shadow, hold, e.Phase)
 }
 
-// standingRun is what the run cp records leaves standing.
+// standingRun is what the run cp records leaves standing. A row that names
+// a slot is a live run's; one that names none is a run that blocked writes.
 func standingRun(cp checkpoint.Checkpoint) *StandingRunError {
+	hold := HoldWriteFence
+	if cp.SlotName != "" {
+		hold = HoldReplicationSlot
+	}
 	return &StandingRunError{
 		Schema:      cp.Schema,
 		Table:       cp.Table,
 		Shadow:      cp.ShadowTable,
+		Hold:        hold,
 		Slot:        cp.SlotName,
 		Publication: cp.PublicationName,
 		Phase:       cp.Phase,

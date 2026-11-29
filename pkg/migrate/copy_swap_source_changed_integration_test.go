@@ -94,6 +94,51 @@ func TestRunRefusesToResumeAStoppedRunWhoseSourceMetadataChangedByHand(t *testin
 	assert.Equal(t, checkpoint.PhaseVerifying, f.inspectRow(t).Phase, "the refusal wrote nothing")
 }
 
+// A run of the same retype over an orders table with no column-owned
+// sequence, so nothing of the shadow depends on the source:
+//
+//	CREATE TABLE orders (id bigint PRIMARY KEY, qty integer NOT NULL)
+//
+// stopped in verifying. Someone then drops the source and creates it again
+// under its name with the same columns, as a restore from a dump or a
+// scripted drop and recreate does:
+//
+//	DROP TABLE orders;
+//	CREATE TABLE orders (id bigint PRIMARY KEY, qty integer NOT NULL);
+//
+// The new table has the old one's shape, so both fingerprints still match,
+// but it is another relation: the shadow was filled from rows that are
+// gone. The rerun is refused as resume-source-changed, naming what the run
+// leaves, rather than as a row that does not describe its own shadow, and
+// nothing is written.
+func TestRunRefusesToResumeAStoppedRunWhoseSourceWasRecreated(t *testing.T) {
+	f := newCopySwapFixture(t)
+	f.exec(t, `
+		CREATE TABLE {schema}.orders (
+			id  bigint PRIMARY KEY,
+			qty integer NOT NULL
+		)`)
+	f.exec(t, `
+		INSERT INTO {schema}.orders (id, qty)
+		SELECT g, g FROM generate_series(1, 500) g`)
+	retype := f.stopRetypeAtVerifying(t)
+	f.exec(t, `DROP TABLE {schema}.orders`)
+	f.exec(t, `
+		CREATE TABLE {schema}.orders (
+			id  bigint PRIMARY KEY,
+			qty integer NOT NULL
+		)`)
+
+	v, err := Run(t.Context(), f.pool, retype, f.options())
+	require.NoError(t, err, "a refusal is a verdict, not an error")
+	assert.Equal(t, verdict.OutcomeRefused, v.Outcome, "%s: %s", v.Reason, v.Detail)
+	assert.Equal(t, verdict.ClassEnvironmental, v.Class)
+	assert.Equal(t, verdict.Cause(schemachange.CauseResumeSourceChanged), v.Cause)
+	assert.Contains(t, v.Detail, "pg-sprite discard "+f.schema+".orders")
+	assert.Equal(t, checkpoint.PhaseVerifying, f.inspectRow(t).Phase, "the refusal wrote nothing")
+	assert.Equal(t, "integer", f.columnType(t, "orders", "qty"), "nothing was executed")
+}
+
 // The same stopped run, but the column is added to its shadow by hand
 // instead:
 //

@@ -1243,7 +1243,7 @@ written (refuses-a-row-of-another-source-shape test). The `Runner` reads the row
 through `Store.Inspect` before it knows the statement, and holds a `copying`, `catching_up`,
 `reconciling`, or `verifying` row against the shadow `InspectShadow` re-derives — shadow name, both fingerprints, and the
 JSON-encoded proof the row carries (`resume-row-mismatch` otherwise, except that a row whose shadow fingerprint matches and
-whose source fingerprint, or source fidelity snapshot alone, differs is `resume-source-changed`: the source was changed under
+whose source fingerprint, or source relation or source fidelity snapshot alone, differs is `resume-source-changed`: the source was changed under
 the stopped run, the environment's doing rather than the row's, and the refusal wraps a `StandingRunError` naming the shadow,
 the fence or slot and publication, and the row the run leaves for a restart or `Runner.Discard`;
 `checkRowDescribes`, refuses-to-resume-a-stopped-run-whose-source-changed-by-hand test) — and refuses a relation
