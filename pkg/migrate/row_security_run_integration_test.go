@@ -409,7 +409,14 @@ func TestRunReviewedCreateWithRowSecurityRefusesATableThatNowExists(t *testing.T
 func TestRunReviewedCreateWithRowSecurityCreatesTheTableAsTheOptionsOwner(t *testing.T) {
 	f := newCopySwapFixture(t)
 	owner := testutil.NewRole(t, f.pool, "NOLOGIN")
+	// The create runs as the owner, so the session takes membership in it.
+	// The connection is not a superuser on every fixture (Supabase's
+	// postgres role is not), and the grantee is spelled by name: the
+	// Supabase image crashes on GRANT ... TO CURRENT_USER.
+	var session string
+	require.NoError(t, f.pool.QueryRow(t.Context(), `SELECT current_user`).Scan(&session))
 	f.exec(t, `GRANT USAGE, CREATE ON SCHEMA {schema} TO `+pgx.Identifier{owner}.Sanitize())
+	f.exec(t, `GRANT `+pgx.Identifier{owner}.Sanitize()+` TO `+pgx.Identifier{session}.Sanitize())
 	opts := f.rowSecurityOptions()
 	opts.CreateOwner = owner
 	req := f.ordersReadersRequest(t)
