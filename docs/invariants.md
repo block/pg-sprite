@@ -590,7 +590,8 @@ and a lookalike `=` cannot hide the row (`TestLoadReadsTheSavedPositionUnderALoo
 `TestRowStatementsQualifyEveryCastAndOperator`) — the table lock confirmation `Save` and
 `Delete` run first is `pkg/dbconn`'s, its comparisons still bare, so on such a pool they refuse
 with LK-1 rather than write; the orphan-slot reaper's slot
-listing and live-row read and the slot lock's database identity read, which run on the same
+listing and live-row read, the unfinished-row read `status` and `reap` list runs from (which
+shares the live-row read's non-terminal phase predicate), and the slot lock's database identity read, which run on the same
 caller's pool, qualify every function, relation, cast, and operator too — `=`, `LIKE` as `~~`,
 `= ANY`, and `NOT IN` as `<> ALL` — and so do the reads `pkg/decode`'s drop decides on: the
 ownership check (`InspectSlot`'s `Own`, the one statement that spells a logical slot of the
@@ -1370,17 +1371,25 @@ orphan, under `Store.WithSlotLock`, every table's rows read again by slot name t
 `Store.LiveRowNamesSlot`, through `DropIdleSlot` (discard-drops-an-unrecorded-shadow-and-slot
 test), and refuses as `resume-slot-foreign` a slot another table's live row names, since the
 derived name is a hash two tables can share
-(`TestRunnerDiscardKeepsTheSlotAnotherTablesRowNames`) — where
+(`TestRunnerDiscardKeepsTheSlotAnotherTablesRowNames`), and a slot a process holds with
+`decode.ErrSlotActive`; both refusals are judged first, before the shadow or the fence is
+dropped, and again at the slot for a row or holder that arrived in between
+(`TestRunnerDiscardRefusesAHeldUnrecordedSlotBeforeDroppingAnything`) — where
 `Runner.checkDiscardable` drops a slot only when it is the target's derived name and refuses any other
 as `resume-row-mismatch` before discarding anything (refuses-a-row-naming-another-engine-slot
 test); the slot
 is dropped once the swap has committed, before the old table is settled, and a run resumed on
 a swapped row drops the slot it left too). Each runner refuses the other kind's row as
-`resume-row-decoding`: a quiesced target's run never creates a slot and refuses a row naming a
-slot or publication, or standing in `catching_up` or `reconciling`, since a run without the
-slot would leave it behind as nobody's; a decoding target's run refuses a row that names no
-slot, since the source behind it was fenced, not captured, and no stream could replay what it
-missed (refuses-a-row-that-names-a-slot, refuses-the-other-kind-of-runs-row tests).
+`resume-mode-mismatch`, an `environmental` refusal that writes nothing: a quiesced target's
+run never creates a slot and refuses a row naming a slot and publication, since a run without
+the slot would leave it behind as nobody's; a decoding target's run refuses a row that names
+neither, since the source behind it was fenced, not captured, and no stream could replay what
+it missed. A row neither kind writes — a slot or a publication named alone, or neither named in
+`catching_up` or `reconciling` — is refused by both as `resume-row-decoding`
+(refuses-a-row-that-names-a-slot, refuses-a-row-that-names-a-slot-without-a-publication,
+refuses-a-row-in-a-decoding-phase, refuses-the-other-kind-of-runs-row tests, and the front
+door's stopped-mid-copy tests, which hold that a run of the other mode is told the flag and
+`pg-sprite discard` rather than an engine fault).
 *Source:* [low-level-design § Postgres-specific risks](low-level-design.md#postgres-specific-risks-to-design-around).
 
 ### ST-4 — Slot loss is a modeled state transition, not a crash

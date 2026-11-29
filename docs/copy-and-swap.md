@@ -55,7 +55,7 @@ Every example on this page that runs a copy-and-swap carries the flag.
 
 | | Live (default) | Offline (`--block-writes SCHEMA.TABLE`) |
 | --- | --- | --- |
-| Application writes during the run | Keep working. pg-sprite reads them from the WAL through a logical replication slot and replays them onto the shadow. | Refused. pg-sprite fences the table with a trigger, and every write fails with SQLSTATE `55006` until the swap commits. |
+| Application writes during the run | Keep working. pg-sprite reads them from the WAL through a logical replication slot and replays them onto the shadow. | Refused. pg-sprite fences the table with a trigger, and every write fails with SQLSTATE `55006` until the swap commits. If the run stops or is killed first, writes keep failing until you finish or discard it ([below](#stop-resume-and-start-over)). |
 | Server requirements | `wal_level = logical`, a free replication slot, and two free WAL senders | None beyond the copy itself |
 | Holds on the server while it runs | A replication slot, which keeps WAL until pg-sprite consumes it | A trigger on the table |
 | Run time | Copy, then catch up with the writes made meanwhile, verify, swap | Copy, verify, swap |
@@ -328,7 +328,8 @@ name for a rollback window; you drop it yourself when the window ends.
 | You want to | Do this |
 | --- | --- |
 | Stop a running change | Press Ctrl-C, or send `SIGTERM`, once. The run saves where its copy reached and exits. The table keeps its fence (offline) or its replication slot (live) until you resume or start over. |
-| Resume it | Run the same command again — `--copy-and-swap` included, since the resume is a copy-and-swap run too — with `--block-writes SCHEMA.TABLE` if the run blocked writes. It continues from where it stopped; unless the slot was lost, nothing is copied twice. If a live run's replication slot is gone or the server reports it lost (after a failover, or when the server drops a slot that retained too much WAL), or a reconcile stopped partway, the resume reconciles first, with no flag needed: it creates a new slot, compares every landed chunk against the source, recopies only those that differ, and then continues. The comparison takes time in proportion to the rows already copied ([ST-4](invariants.md#st-4--slot-loss-is-a-modeled-state-transition-not-a-crash)). |
+| Find a stopped run | Run `pg-sprite status`. It lists every run with a checkpoint row that has not finished: its table, statement, phase, and last save, the WAL its slot retains or the write fence it left, and the resume and discard commands for it. `pg-sprite reap --dry-run` also names the run that owns each slot it keeps. See [Find stopped copy-and-swap runs](cli.md#find-stopped-copy-and-swap-runs). |
+| Resume it | Run the same command again — `--copy-and-swap` included, since the resume is a copy-and-swap run too — with `--block-writes SCHEMA.TABLE` if the run blocked writes. It prints `attempting to resume a stopped copy-and-swap run` on stderr, with the table, the phase it resumes from, and when the stopped run last saved; the table lock and the preflight then decide whether it goes ahead, and a refused resume reports its verdict as usual. A resume that goes ahead continues from where it stopped; unless the slot was lost, nothing is copied twice. If a live run's replication slot is gone or the server reports it lost (after a failover, or when the server drops a slot that retained too much WAL), or a reconcile stopped partway, the resume reconciles first, with no flag needed: it creates a new slot, compares every landed chunk against the source, recopies only those that differ, and then continues. The comparison takes time in proportion to the rows already copied ([ST-4](invariants.md#st-4--slot-loss-is-a-modeled-state-transition-not-a-crash)). |
 | Start over | Run the same command (again with `--copy-and-swap`) plus `--restart SCHEMA.TABLE`, naming the table exactly. pg-sprite discards the shadow, the fence or slot, and the saved progress, then runs from the beginning. `--restart` applies to `migrate --alter` only: `migrate --desired` rejects it, because there the derived plan, not you, decides which run the flag would discard. A stopped `--desired` copy resumes when you run the plan again; to start it over, run the stopped statement with `migrate --alter --copy-and-swap --restart SCHEMA.TABLE` first. The failed run's detail numbers the statement that stopped ("planned statement N of M"), and `pg-sprite diff --desired FILE --sql` prints the plan's statements. |
 | Abandon it | Run `pg-sprite discard SCHEMA.TABLE`, naming the table exactly as `--restart` does. pg-sprite drops the shadow, the fence or slot and publication, and the saved progress, and does not run the change: the table keeps its shape and rows, and takes writes again if the run blocked them. It is refused while a run is in progress and once the run's swap has committed, when the change is already live and the same command finishes it. See [Abandon a stopped copy-and-swap run](cli.md#abandon-a-stopped-copy-and-swap-run). |
 | Recover from bad data | When the server rejects a row under the new type or a constraint, the run reports `code: data-fault` and tries to abandon itself. Follow the verdict's detail: if it says the run was abandoned, nothing is left behind, so fix the data or the statement and run it again. If it says the run could not be abandoned, the shadow and the fence or slot remain, so fix the data or the statement and run it with `--restart SCHEMA.TABLE`. |
@@ -339,4 +340,21 @@ pg-sprite migrate --copy-and-swap --free-disk 50GiB --block-writes public.order_
 ```
 
 A stopped live run keeps its replication slot, and the slot keeps WAL on the server. Resume it,
-start it over, or discard it promptly rather than leaving it.
+start it over, or discard it promptly rather than leaving it; `pg-sprite status` shows how much
+WAL it holds.
+
+A stopped offline run keeps its write fence, whether it stopped cleanly or was killed, so the
+table stays offline for writes until you resume or discard it. The fence keeps the shadow a
+true copy of the table; it is not left behind by mistake. The application's writes fail with a
+hint that names the table and both ways out:
+
+```text
+ERROR:  public.orders is quiesced for a copy-and-swap schema change; the write is refused
+HINT:  A pg-sprite copy-and-swap blocks writes to public.orders until the run finishes, and the block stays when the run stops or is killed. If no run is in progress, finish it by running the same pg-sprite migrate again with --block-writes public.orders, or abandon it with pg-sprite discard public.orders.
+```
+
+A run resumes only in the mode it started in. Running the stopped statement again without
+`--block-writes` after an offline run, or with it after a live run, is refused with cause
+`resume-mode-mismatch` (class `environmental`) before anything changes, and the detail names the
+flag to add or drop and `pg-sprite discard SCHEMA.TABLE`. The fence or slot of the stopped run
+stays as it was.

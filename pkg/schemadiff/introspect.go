@@ -496,6 +496,12 @@ func introspectColumns(ctx context.Context, tx Querier, oid uint32) ([]Column, e
 		           WHERE col.oid OPERATOR(pg_catalog.=) a.attcollation
 		             AND a.attcollation OPERATOR(pg_catalog.<>) t.typcollation
 		       ), ''),
+		       a.attcompression::pg_catalog.text,
+		       CASE WHEN pg_catalog.current_setting('server_version_num')::pg_catalog.int4 OPERATOR(pg_catalog.>=) 160000
+		                 AND a.attstorage OPERATOR(pg_catalog.<>) (
+		                     SELECT st.typstorage FROM pg_catalog.pg_type st
+		                     WHERE st.oid OPERATOR(pg_catalog.=) a.atttypid)
+		            THEN a.attstorage::pg_catalog.text ELSE '' END,
 		       a.attidentity::pg_catalog.text,
 		       a.attgenerated::pg_catalog.text,
 		       EXISTS (
@@ -540,14 +546,20 @@ func introspectColumns(ctx context.Context, tx Querier, oid uint32) ([]Column, e
 	var cols []Column
 	for rows.Next() {
 		var c Column
-		var identity, generated string
+		var compression, storage, identity, generated string
 		var seqName, seqType *string
 		var seq SequenceOptions
 		var seqStart, seqIncrement, seqMin, seqMax, seqCache *int64
 		var seqCycle *bool
-		if err := rows.Scan(&c.Name, &c.AttNum, &c.Type, &c.NotNull, &c.Default, &c.SequenceDefault, &c.SequenceOwned, &c.Collation, &identity, &generated,
+		if err := rows.Scan(&c.Name, &c.AttNum, &c.Type, &c.NotNull, &c.Default, &c.SequenceDefault, &c.SequenceOwned, &c.Collation, &compression, &storage, &identity, &generated,
 			&c.BuiltInType, &seqName, &seqType, &seqStart, &seqIncrement, &seqMin, &seqMax, &seqCache, &seqCycle); err != nil {
 			return nil, fmt.Errorf("scan column: %w", err)
+		}
+		if c.Compression, err = compressionMethod(compression); err != nil {
+			return nil, fmt.Errorf("column %q: %w", c.Name, err)
+		}
+		if c.Storage, err = storageMode(storage); err != nil {
+			return nil, fmt.Errorf("column %q: %w", c.Name, err)
 		}
 		c.Identity = Identity(identity)
 		c.Generated = generated == "s"
@@ -945,4 +957,40 @@ func introspectIndexReferences(ctx context.Context, tx Querier, oid uint32, idxs
 		return fmt.Errorf("read the foreign keys that reference indexes: %w", err)
 	}
 	return nil
+}
+
+// compressionMethod names a column's pg_attribute.attcompression code, empty
+// for a column that takes default_toast_compression. A code this engine does
+// not know is an error rather than a column read as undeclared.
+func compressionMethod(code string) (string, error) {
+	switch code {
+	case "":
+		return "", nil
+	case "p":
+		return "pglz", nil
+	case "l":
+		return "lz4", nil
+	default:
+		return "", fmt.Errorf("unknown compression method code %q", code)
+	}
+}
+
+// storageMode names a column's pg_attribute.attstorage code, empty when the
+// query read none because the mode is its type's default. A code this engine
+// does not know is an error rather than a column read as undeclared.
+func storageMode(code string) (string, error) {
+	switch code {
+	case "":
+		return "", nil
+	case "p":
+		return "PLAIN", nil
+	case "e":
+		return "EXTERNAL", nil
+	case "m":
+		return "MAIN", nil
+	case "x":
+		return "EXTENDED", nil
+	default:
+		return "", fmt.Errorf("unknown storage mode code %q", code)
+	}
 }

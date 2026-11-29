@@ -685,6 +685,10 @@ func Diff(schema string, live, desired Model) ([]Change, error) {
 		}
 	}
 
+	if differences := columnStorageDifferences(pgx.Identifier{schema, desired.Table}.Sanitize(), liveCols, desired.Columns); len(differences) > 0 {
+		return nil, unsupported(CauseColumnStorage, "%w: %s", ErrUnsupportedChange, strings.Join(differences, "; "))
+	}
+
 	// Columns present on both sides: type, default, and nullability deltas.
 	for _, col := range desired.Columns {
 		liveCol, ok := liveCols[col.Name]
@@ -939,8 +943,91 @@ func collatedType(c Column) string {
 	return c.Type + " COLLATE " + c.Collation
 }
 
+// columnStorageDifferences describes every compression and storage
+// difference between a desired column and the live column it keeps, in
+// column order. Both are catalog settings the diff does not converge, so a
+// difference fails closed instead of diffing to silence, as a table's
+// storage parameters do; listing them all lets the operator fix the file in
+// one pass.
+//
+// A column the file retypes is judged by what ALTER COLUMN TYPE leaves
+// behind. It sets the column's storage mode and compression method back to
+// the new type's defaults, so a live setting the file drops converges on its
+// own, and a setting the file declares would not hold.
+func columnStorageDifferences(table string, liveCols map[string]Column, desired []Column) []string {
+	var differences []string
+	for _, want := range desired {
+		have, ok := liveCols[want.Name]
+		if !ok {
+			continue
+		}
+		column := pgx.Identifier{have.Name}.Sanitize()
+		retyped := have.Type != want.Type
+		switch {
+		case retyped && want.Compression != "":
+			differences = append(differences, fmt.Sprintf("column %q changes type, which sets its compression back to the default, so the desired COMPRESSION %s would not hold; run ALTER TABLE %s ALTER COLUMN %s TYPE %s, ALTER COLUMN %s SET COMPRESSION %s on the target first",
+				have.Name, want.Compression, table, column, collatedType(want), column, want.Compression))
+		case retyped, have.Compression == want.Compression:
+		default:
+			differences = append(differences, fmt.Sprintf("column %q compression differs between live (%s) and desired (%s); %s",
+				have.Name, describeSetting(have.Compression), describeSetting(want.Compression), keepClause("COMPRESSION", have.Compression)))
+		}
+		switch {
+		case retyped && want.Storage != "":
+			differences = append(differences, fmt.Sprintf("column %q changes type, which sets its storage back to the new type's default, so the desired STORAGE %s would not hold; run ALTER TABLE %s ALTER COLUMN %s TYPE %s, ALTER COLUMN %s SET STORAGE %s on the target first",
+				have.Name, want.Storage, table, column, collatedType(want), column, want.Storage))
+		case retyped, have.Storage == want.Storage:
+		default:
+			differences = append(differences, fmt.Sprintf("column %q storage differs between live (%s) and desired (%s); %s",
+				have.Name, describeSetting(have.Storage), describeSetting(want.Storage), keepClause("STORAGE", have.Storage)))
+		}
+	}
+	return differences
+}
+
+// describeSetting names a column's compression method or storage mode in a
+// refusal, "default" when the column declares none.
+func describeSetting(value string) string {
+	if value == "" {
+		return "default"
+	}
+	return value
+}
+
+// keepClause tells the operator how to make the desired file state the live
+// column's setting: the clause to declare, or no clause when live is at the
+// default.
+func keepClause(clause, live string) string {
+	if live == "" {
+		return "remove the " + clause + " clause from the column in the desired file"
+	}
+	return "declare " + clause + " " + live + " on the column in the desired file"
+}
+
+// columnDef renders one column definition without its COLLATE clause.
+// STORAGE and COMPRESSION follow the type, in the order PostgreSQL's
+// grammar takes them.
 func columnDef(c Column) string {
+	return renderColumn(c, false)
+}
+
+// collatedColumnDef is columnDef with the column's COLLATE clause, which
+// PostgreSQL takes after STORAGE and COMPRESSION.
+func collatedColumnDef(c Column) string {
+	return renderColumn(c, true)
+}
+
+func renderColumn(c Column, collate bool) string {
 	def := pgx.Identifier{c.Name}.Sanitize() + " " + c.Type
+	if c.Storage != "" {
+		def += " STORAGE " + c.Storage
+	}
+	if c.Compression != "" {
+		def += " COMPRESSION " + c.Compression
+	}
+	if collate && c.Collation != "" {
+		def += " COLLATE " + c.Collation
+	}
 	switch {
 	case c.Generated:
 		def += " GENERATED ALWAYS AS (" + c.Default + ") STORED"

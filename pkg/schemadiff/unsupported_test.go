@@ -108,6 +108,8 @@ func TestDiffRefusalsCarryTheirCause(t *testing.T) {
 				Default: "nextval('events_seq_seq'::regclass)"})
 		}, CauseSerialDefault},
 		{"collation change", func(*Model) {}, func(m *Model) { m.Columns[1].Collation = `"C"` }, CauseCollationChange},
+		{"compression change", func(*Model) {}, func(m *Model) { m.Columns[1].Compression = "pglz" }, CauseColumnStorage},
+		{"storage change", func(m *Model) { m.Columns[1].Storage = "MAIN" }, func(*Model) {}, CauseColumnStorage},
 		{"identity change", func(*Model) {}, func(m *Model) { m.Columns[0].Identity = IdentityAlways }, CauseIdentity},
 		{"generated change", func(*Model) {}, func(m *Model) { m.Columns[1].Generated = true; m.Columns[1].Default = "'x'::text" }, CauseGenerated},
 		{"serial sequence type", func(m *Model) {
