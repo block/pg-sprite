@@ -156,6 +156,7 @@ func writeStatementDiagnostics(w *stickyWriter, n int, ps plan.Statement, runner
 		if d.ConstrainedType != "" {
 			w.diag("help", "", planner.ConstrainedTypeHelp(d.ConstrainedType))
 		}
+		writePublishing(w, d)
 		switch {
 		case d.Reason != planner.ReasonNotNullWithoutDefault:
 		case d.NotNullFromType != "":
@@ -702,4 +703,22 @@ func wrapWords(text string, width int) []string {
 		lines = append(lines, line.String())
 	}
 	return lines
+}
+
+// writePublishing warns when d sends logical replication subscribers a
+// column or a table they may not have yet, naming the publications that
+// send it and the slots that may be reading them.
+func writePublishing(w *stickyWriter, d planner.Decision) {
+	if len(d.ReplicatingPublications) == 0 {
+		return
+	}
+	publications := planner.DependentsPhrase("publication", "publications", d.ReplicatingPublications)
+	slots := planner.DependentsPhrase("pgoutput slot", "pgoutput slots", d.ReplicationSlots)
+	what := fmt.Sprintf("%s sends this column to logical replication, which %s may be reading; a subscriber without the column stops at the first change that carries it",
+		publications, slots)
+	if d.Kind == statement.OpCreateTable {
+		what = fmt.Sprintf("%s publishes every new table in this schema, which %s may be reading; a subscriber without the table stops at the first change to it",
+			publications, slots)
+	}
+	w.diag("warning", "", fmt.Sprintf("%s — %s, halting every table in its subscription; %s", d.Operation, what, planner.PublishingHelp(d.Kind)))
 }
