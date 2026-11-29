@@ -165,3 +165,26 @@ func TestUnsupportedChangeErrorZeroMessage(t *testing.T) {
 	require.ErrorIs(t, err, ErrUnsupportedChange)
 	assert.Equal(t, "unsupported schema change: persistence", err.Error())
 }
+
+// A serial column whose sequence type differs from the file's is refused
+// with the way forward for its direction: widening runs ALTER SEQUENCE
+// first, and says when the column's retype follows; narrowing keeps the
+// live sequence in the file, since ALTER SEQUENCE fails once the sequence
+// has passed the narrower type's maximum.
+func TestDiffSerialSequenceTypeNamesTheWayForward(t *testing.T) {
+	serial := func(typ string) Model {
+		m := base()
+		m.Columns[0].Type, m.Columns[0].SequenceOwned, m.Columns[0].SequenceName = typ, true, "events_id_seq"
+		return m
+	}
+	t.Run("serial becomes bigserial", func(t *testing.T) {
+		_, err := Diff("public", serial("integer"), serial("bigint"))
+		require.ErrorIs(t, err, ErrUnsupportedChange)
+		assert.Equal(t, `unsupported schema change: column "id" owns a sequence of type integer, but the desired column's sequence is bigint, and changing the column's type never retypes its sequence; run ALTER SEQUENCE events_id_seq AS bigint on the target first, and the next plan retypes the column`, err.Error())
+	})
+	t.Run("bigserial becomes serial", func(t *testing.T) {
+		_, err := Diff("public", serial("bigint"), serial("integer"))
+		require.ErrorIs(t, err, ErrUnsupportedChange)
+		assert.Equal(t, `unsupported schema change: column "id" owns a sequence of type bigint, but the desired column's sequence is integer; declare the column bigserial in the file to keep the live sequence`, err.Error())
+	})
+}

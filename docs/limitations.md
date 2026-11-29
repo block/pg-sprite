@@ -112,8 +112,11 @@ per-operation status.
   refuses a serial whose sequence was declared otherwise. A serial's
   sequence type is compared, because changing the column's type never
   retypes its sequence: `diff` refuses a serial whose sequence would keep
-  another type than the file's (`serial-sequence-type`) and names the
-  `ALTER SEQUENCE ... AS` to run first.
+  another type than the file's (`serial-sequence-type`). For a wider type it
+  names the `ALTER SEQUENCE ... AS` to run first, after which the next plan
+  retypes the column; for a narrower one it names the serial type that
+  keeps the live sequence, since narrowing fails once the sequence has
+  passed the narrower maximum.
 - **Partitioned tables** support in-place statement changes, and a `CREATE INDEX`
   on a partitioned table runs partition by partition, resuming when the same
   statement is run again; a unique one that lacks a partition key column is

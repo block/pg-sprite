@@ -1027,9 +1027,53 @@ func checkSerialSequenceType(live, desired Column) error {
 	if have == want {
 		return nil
 	}
+	if narrows(have, want) {
+		// Narrowing the sequence fails once it has issued a value past the
+		// narrower type's maximum, so the file is what changes.
+		return unsupported(CauseSerialSequenceType,
+			"%w: column %q owns a sequence of type %s, but the desired column's sequence is %s; declare the column %s in the file to keep the live sequence",
+			ErrUnsupportedChange, live.Name, have, want, serialOf(have))
+	}
+	next := ""
+	if live.Type != desired.Type {
+		next = ", and the next plan retypes the column"
+	}
 	return unsupported(CauseSerialSequenceType,
-		"%w: column %q owns a sequence of type %s, but the desired column's sequence is %s, and changing the column's type never retypes its sequence; run ALTER SEQUENCE %s AS %s on the target first",
-		ErrUnsupportedChange, live.Name, have, want, live.SequenceName, want)
+		"%w: column %q owns a sequence of type %s, but the desired column's sequence is %s, and changing the column's type never retypes its sequence; run ALTER SEQUENCE %s AS %s on the target first%s",
+		ErrUnsupportedChange, live.Name, have, want, live.SequenceName, want, next)
+}
+
+// sequenceWidth ranks the types a sequence can have by their range, zero
+// for a type a sequence cannot have.
+func sequenceWidth(typ string) int {
+	switch typ {
+	case "smallint":
+		return 2
+	case "integer":
+		return 4
+	case "bigint":
+		return 8
+	}
+	return 0
+}
+
+// narrows reports whether a sequence of type want has a smaller range than
+// one of type have.
+func narrows(have, want string) bool {
+	h, w := sequenceWidth(have), sequenceWidth(want)
+	return h > 0 && w > 0 && w < h
+}
+
+// serialOf names the serial type whose sequence has the given type.
+func serialOf(sequenceType string) string {
+	switch sequenceType {
+	case "smallint":
+		return "smallserial"
+	case "integer":
+		return "serial"
+	default:
+		return "bigserial"
+	}
 }
 
 // sequenceType is the type of the sequence a column owns: the declared
