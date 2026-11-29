@@ -590,7 +590,8 @@ and a lookalike `=` cannot hide the row (`TestLoadReadsTheSavedPositionUnderALoo
 `TestRowStatementsQualifyEveryCastAndOperator`) — the table lock confirmation `Save` and
 `Delete` run first is `pkg/dbconn`'s, its comparisons still bare, so on such a pool they refuse
 with LK-1 rather than write; the orphan-slot reaper's slot
-listing and live-row read and the slot lock's database identity read, which run on the same
+listing and live-row read, the unfinished-row read `status` and `reap` list runs from (which
+shares the live-row read's non-terminal phase predicate), and the slot lock's database identity read, which run on the same
 caller's pool, qualify every function, relation, cast, and operator too — `=`, `LIKE` as `~~`,
 `= ANY`, and `NOT IN` as `<> ALL` — and so do the reads `pkg/decode`'s drop decides on: the
 ownership check (`InspectSlot`'s `Own`, the one statement that spells a logical slot of the
