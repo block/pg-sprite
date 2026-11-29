@@ -7,10 +7,17 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// rowCheck reads the rule a step on app.orders checks, with a limit of 20.
+// rowCheck reads the rule a step on the plain table schema.orders checks,
+// with a limit of 20.
 func rowCheck(t *testing.T, schema, sql, validatedDef string) RowCheck {
 	t.Helper()
-	check, ok, err := StepRowCheck(schema, "orders", sql, validatedDef, 20)
+	return tableRowCheck(t, RowTable{Schema: schema, Table: "orders"}, sql, validatedDef)
+}
+
+// tableRowCheck reads the rule a step on table checks, with a limit of 20.
+func tableRowCheck(t *testing.T, table RowTable, sql, validatedDef string) RowCheck {
+	t.Helper()
+	check, ok, err := StepRowCheck(table, sql, validatedDef, 20)
 	require.NoError(t, err)
 	require.True(t, ok, "step %q checks no rule", sql)
 	return check
@@ -18,13 +25,14 @@ func rowCheck(t *testing.T, schema, sql, validatedDef string) RowCheck {
 
 // A unique index build is refused by two rows with the same key. The finder
 // groups the key, leaving out rows whose key holds a NULL, which duplicate
-// nothing.
+// nothing. An index on a plain table covers its own rows and not those of a
+// table that inherits from it, so the finder reads the table ONLY.
 func TestStepRowCheckUniqueIndex(t *testing.T) {
 	check := rowCheck(t, "app", `CREATE UNIQUE INDEX CONCURRENTLY orders_ref_key ON app.orders (ref)`, "")
 	assert.Equal(t, RowCheck{
 		Rule:       RowRuleUnique,
 		Constraint: "orders_ref_key",
-		Finder:     "SELECT ref, count(*) FROM app.orders WHERE ref IS NOT NULL GROUP BY 1 HAVING count(*) > 1 LIMIT 20",
+		Finder:     "SELECT ref, count(*) FROM ONLY app.orders WHERE ref IS NOT NULL GROUP BY 1 HAVING count(*) > 1 LIMIT 20",
 	}, check)
 }
 
@@ -36,7 +44,7 @@ func TestStepRowCheckUniqueIndexOnAnExpressionAndAConstant(t *testing.T) {
 		CREATE UNIQUE INDEX CONCURRENTLY orders_lower_name_key
 		ON app.orders (lower(name), (2))
 		WHERE deleted_at IS NULL`, "")
-	assert.Equal(t, "SELECT lower(name), 2, count(*) FROM app.orders WHERE lower(name) IS NOT NULL AND 2 IS NOT NULL AND deleted_at IS NULL GROUP BY 1, 2 HAVING count(*) > 1 LIMIT 20", check.Finder)
+	assert.Equal(t, "SELECT lower(name), 2, count(*) FROM ONLY app.orders WHERE lower(name) IS NOT NULL AND 2 IS NOT NULL AND deleted_at IS NULL GROUP BY 1, 2 HAVING count(*) > 1 LIMIT 20", check.Finder)
 }
 
 // An element's explicit collation decides which values are equal, so the
@@ -44,7 +52,7 @@ func TestStepRowCheckUniqueIndexOnAnExpressionAndAConstant(t *testing.T) {
 // "ada" are duplicates.
 func TestStepRowCheckUniqueIndexKeepsAnElementsCollation(t *testing.T) {
 	check := rowCheck(t, "app", `CREATE UNIQUE INDEX CONCURRENTLY orders_name_key ON app.orders (name COLLATE app.case_insensitive)`, "")
-	assert.Equal(t, "SELECT name COLLATE app.case_insensitive, count(*) FROM app.orders WHERE name COLLATE app.case_insensitive IS NOT NULL GROUP BY 1 HAVING count(*) > 1 LIMIT 20", check.Finder)
+	assert.Equal(t, "SELECT name COLLATE app.case_insensitive, count(*) FROM ONLY app.orders WHERE name COLLATE app.case_insensitive IS NOT NULL GROUP BY 1 HAVING count(*) > 1 LIMIT 20", check.Finder)
 }
 
 // An operator class can define its own equality, which a plain GROUP BY does
@@ -60,7 +68,7 @@ func TestStepRowCheckUniqueConstraintWithNullsNotDistinct(t *testing.T) {
 	assert.Equal(t, RowCheck{
 		Rule:       RowRuleUnique,
 		Constraint: "orders_ref_key",
-		Finder:     "SELECT ref, region, count(*) FROM app.orders GROUP BY 1, 2 HAVING count(*) > 1 LIMIT 20",
+		Finder:     "SELECT ref, region, count(*) FROM ONLY app.orders GROUP BY 1, 2 HAVING count(*) > 1 LIMIT 20",
 	}, check)
 }
 
@@ -109,7 +117,7 @@ func TestStepRowCheckValidatingAForeignKey(t *testing.T) {
 		Rule:       RowRuleForeignKey,
 		Constraint: "orders_user_fkey",
 		Parent:     "app.users",
-		Finder:     "SELECT c.user_id FROM app.orders c WHERE c.user_id IS NOT NULL AND NOT EXISTS (SELECT FROM app.users p WHERE p.id = c.user_id) LIMIT 20",
+		Finder:     "SELECT c.user_id FROM ONLY app.orders c WHERE c.user_id IS NOT NULL AND NOT EXISTS (SELECT FROM app.users p WHERE p.id = c.user_id) LIMIT 20",
 	}, check)
 }
 
@@ -133,7 +141,7 @@ func TestStepRowCheckMatchFullForeignKey(t *testing.T) {
 		Constraint: "orders_pair_fkey",
 		Parent:     "public.pairs",
 		MatchFull:  true,
-		Finder:     "SELECT c.a, c.b FROM public.orders c WHERE num_nulls(c.a, c.b) BETWEEN 1 AND 1 OR (c.a IS NOT NULL AND c.b IS NOT NULL AND NOT EXISTS (SELECT FROM public.pairs p WHERE p.x = c.a AND p.y = c.b)) LIMIT 20",
+		Finder:     "SELECT c.a, c.b FROM ONLY public.orders c WHERE num_nulls(c.a, c.b) BETWEEN 1 AND 1 OR (c.a IS NOT NULL AND c.b IS NOT NULL AND NOT EXISTS (SELECT FROM public.pairs p WHERE p.x = c.a AND p.y = c.b)) LIMIT 20",
 	}, check)
 }
 
@@ -149,7 +157,7 @@ func TestStepRowCheckStepsThatCheckNoNewRule(t *testing.T) {
 		`CREATE INDEX CONCURRENTLY orders_ref_idx ON app.orders (ref)`,
 		`ALTER TABLE app.orders VALIDATE CONSTRAINT orders_total_check`,
 	} {
-		_, ok, err := StepRowCheck("app", "orders", sql, "", 20)
+		_, ok, err := StepRowCheck(RowTable{Schema: "app", Table: "orders"}, sql, "", 20)
 		require.NoError(t, err, sql)
 		assert.False(t, ok, sql)
 	}
@@ -157,8 +165,81 @@ func TestStepRowCheckStepsThatCheckNoNewRule(t *testing.T) {
 
 // SQL that is not one statement is an error, not a step that checks nothing.
 func TestStepRowCheckRefusesSQLThatIsNotOneStatement(t *testing.T) {
-	_, _, err := StepRowCheck("app", "orders", "SELECT 1; SELECT 2", "", 20)
+	orders := RowTable{Schema: "app", Table: "orders"}
+	_, _, err := StepRowCheck(orders, "SELECT 1; SELECT 2", "", 20)
 	require.ErrorIs(t, err, ErrNotOneStatement)
-	_, _, err = StepRowCheck("app", "orders", "CREATE UNIQUE INDEX", "", 20)
+	_, _, err = StepRowCheck(orders, "CREATE UNIQUE INDEX", "", 20)
 	require.Error(t, err)
+}
+
+// A limit that lists no rows is an error rather than a finder without one.
+func TestStepRowCheckRefusesALimitThatIsNotPositive(t *testing.T) {
+	for _, limit := range []int{0, -1} {
+		_, _, err := StepRowCheck(RowTable{Schema: "app", Table: "orders"}, `ALTER TABLE app.orders ALTER COLUMN total SET NOT NULL`, "", limit)
+		require.ErrorContains(t, err, "is not positive", limit)
+	}
+}
+
+// A validated definition the grammar cannot read, such as the NOT NULL
+// constraint PostgreSQL 18 prints for a NOT VALID NOT NULL, is an error
+// rather than a step that checks nothing.
+func TestStepRowCheckRefusesAValidatedDefinitionItCannotRead(t *testing.T) {
+	_, _, err := StepRowCheck(RowTable{Schema: "app", Table: "orders"}, `ALTER TABLE app.orders VALIDATE CONSTRAINT orders_total_not_null`, "NOT NULL total NOT VALID", 20)
+	require.Error(t, err)
+}
+
+// A primary key makes its columns NOT NULL as well as unique, so it refuses
+// a row with a NULL in its key beside a duplicated one. The finder lists
+// both, each key once.
+func TestStepRowCheckPrimaryKeyListsNullKeys(t *testing.T) {
+	check := rowCheck(t, "app", `ALTER TABLE app.orders ADD PRIMARY KEY (ref, region)`, "")
+	assert.Equal(t, RowCheck{
+		Rule:   RowRuleUnique,
+		Finder: "SELECT ref, region, count(*) FROM ONLY app.orders GROUP BY 1, 2 HAVING count(*) > 1 OR num_nulls(ref, region) > 0 LIMIT 20",
+	}, check)
+}
+
+// A key on a partitioned table covers every partition, so its finder reads
+// the whole table. A unique index built ON ONLY the partitioned table covers
+// no rows until its partitions' indexes attach, so it checks nothing.
+func TestStepRowCheckKeyOnAPartitionedTable(t *testing.T) {
+	orders := RowTable{Schema: "app", Table: "orders", Partitioned: true}
+	check := tableRowCheck(t, orders, `CREATE UNIQUE INDEX orders_ref_key ON app.orders (region, ref)`, "")
+	assert.Equal(t, "SELECT region, ref, count(*) FROM app.orders WHERE region IS NOT NULL AND ref IS NOT NULL GROUP BY 1, 2 HAVING count(*) > 1 LIMIT 20", check.Finder)
+	check = tableRowCheck(t, orders, `ALTER TABLE app.orders VALIDATE CONSTRAINT orders_user_fkey`, "FOREIGN KEY (user_id) REFERENCES app.users(id) NOT VALID")
+	assert.Equal(t, "SELECT c.user_id FROM app.orders c WHERE c.user_id IS NOT NULL AND NOT EXISTS (SELECT FROM app.users p WHERE p.id = c.user_id) LIMIT 20", check.Finder)
+
+	_, ok, err := StepRowCheck(orders, `CREATE UNIQUE INDEX orders_ref_key ON ONLY app.orders (region, ref)`, "", 20)
+	require.NoError(t, err)
+	assert.False(t, ok)
+}
+
+// A CHECK or NOT NULL reaches the tables that inherit from this one unless
+// the step says ONLY or the CHECK is NO INHERIT; then it covers the table's
+// own rows alone, and so does the finder.
+func TestStepRowCheckRuleOnTheTablesOwnRows(t *testing.T) {
+	check := rowCheck(t, "app", `ALTER TABLE app.orders ADD CONSTRAINT orders_total_check CHECK (total > 0) NO INHERIT`, "")
+	assert.Equal(t, "SELECT * FROM ONLY app.orders WHERE NOT total > 0 LIMIT 20", check.Finder)
+	check = rowCheck(t, "app", `ALTER TABLE ONLY app.orders ALTER COLUMN total SET NOT NULL`, "")
+	assert.Equal(t, "SELECT * FROM ONLY app.orders WHERE total IS NULL LIMIT 20", check.Finder)
+	check = rowCheck(t, "app", `ALTER TABLE app.orders VALIDATE CONSTRAINT orders_total_check`, "CHECK ((total > 0)) NO INHERIT NOT VALID")
+	assert.Equal(t, "SELECT * FROM ONLY app.orders WHERE NOT total > 0 LIMIT 20", check.Finder)
+}
+
+// An exclusion constraint's operators define which rows conflict, which no
+// plain comparison reproduces, so its rule is named without a finder.
+func TestStepRowCheckExclusionConstraintHasNoFinder(t *testing.T) {
+	check := rowCheck(t, "app", `ALTER TABLE app.orders ADD CONSTRAINT orders_no_overlap EXCLUDE USING gist (during WITH &&)`, "")
+	assert.Equal(t, RowCheck{Rule: RowRuleExclusion, Constraint: "orders_no_overlap"}, check)
+}
+
+// Mixed-case and reserved names are quoted in the finder, and a parent the
+// definition qualifies with another schema keeps that schema.
+func TestStepRowCheckQuotesNamesAndKeepsAParentsSchema(t *testing.T) {
+	orders := RowTable{Schema: "Sales", Table: "Orders"}
+	check := tableRowCheck(t, orders, `CREATE UNIQUE INDEX orders_order_key ON "Sales"."Orders" ("order")`, "")
+	assert.Equal(t, `SELECT "order", count(*) FROM ONLY "Sales"."Orders" WHERE "order" IS NOT NULL GROUP BY 1 HAVING count(*) > 1 LIMIT 20`, check.Finder)
+	check = tableRowCheck(t, orders, `ALTER TABLE "Sales"."Orders" VALIDATE CONSTRAINT orders_user_fkey`, `FOREIGN KEY ("User") REFERENCES auth.users(id) NOT VALID`)
+	assert.Equal(t, "auth.users", check.Parent)
+	assert.Equal(t, `SELECT c."User" FROM ONLY "Sales"."Orders" c WHERE c."User" IS NOT NULL AND NOT EXISTS (SELECT FROM auth.users p WHERE p.id = c."User") LIMIT 20`, check.Finder)
 }

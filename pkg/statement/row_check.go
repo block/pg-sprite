@@ -16,7 +16,9 @@ type RowRule int
 // The rules a step can check existing rows against.
 const (
 	// RowRuleUnique is a unique index, unique constraint, or primary key:
-	// no two covered rows hold equal values in its key.
+	// no two covered rows hold equal values in its key. A primary key also
+	// makes its columns NOT NULL, so it refuses a row with a NULL in its key
+	// as well.
 	RowRuleUnique RowRule = iota + 1
 	// RowRuleForeignKey is a foreign key: every row's key matches a row of
 	// the parent table.
@@ -26,7 +28,22 @@ const (
 	// RowRuleNotNull is a column becoming NOT NULL, directly or through the
 	// CHECK (col IS NOT NULL) a plan validates ahead of SET NOT NULL.
 	RowRuleNotNull
+	// RowRuleExclusion is an exclusion constraint: no two covered rows
+	// conflict under its operators. Its operators define the conflict, which
+	// no plain comparison reproduces, so it carries no finder.
+	RowRuleExclusion
 )
+
+// RowTable is the table whose existing rows a step checks.
+type RowTable struct {
+	Schema string
+	Table  string
+	// Partitioned reports a partitioned table. Its rows live in its
+	// partitions, and a key or foreign key added to it covers all of them;
+	// on any other table a key or foreign key covers only the table's own
+	// rows, not those of a table that inherits from it.
+	Partitioned bool
+}
 
 // RowCheck is the rule a step checks a table's existing rows against, read
 // from the step's own SQL, and a query that lists the rows that break it.
@@ -47,27 +64,34 @@ type RowCheck struct {
 	MatchFull bool
 	// Finder is a query that lists at most the requested number of rows
 	// that break the rule, rendered by the PostgreSQL deparser. It selects
-	// exactly the rows the server refuses, so it is left empty whenever the
-	// definition cannot be turned into such a query: a key element with an
-	// operator class, whose equality the query cannot reproduce; a foreign
-	// key that leaves its referenced columns implicit; or a parent whose
-	// schema depends on the search path.
+	// exactly the rows the server refuses, reading only the rows the step
+	// covers (FROM ONLY when the step leaves out the tables that inherit
+	// from this one), so it is left empty whenever the definition cannot be
+	// turned into such a query: a key element with an operator class, whose
+	// equality the query cannot reproduce; an exclusion constraint; a
+	// foreign key that leaves its referenced columns implicit; or a parent
+	// whose schema depends on the search path. A unique key's finder lists
+	// each duplicated key once, and a primary key's also lists a key that
+	// holds a NULL.
 	Finder string
 }
 
-// StepRowCheck reads the rule a plan step checks the existing rows of
-// schema.table against. A VALIDATE CONSTRAINT names only the constraint, so
-// validatedDef supplies the definition it validates, as pg_get_constraintdef
-// prints it; every other step carries its own. Names the step leaves
-// unqualified resolve the way the plan's introspection resolves them: on the
-// table's schema, then public.
+// StepRowCheck reads the rule a plan step checks the existing rows of table
+// against. A VALIDATE CONSTRAINT names only the constraint, so validatedDef
+// supplies the definition it validates, as pg_get_constraintdef prints it;
+// every other step carries its own. Names the step leaves unqualified
+// resolve the way the plan's introspection resolves them: on the table's
+// schema, then public.
 //
 // It reports false for a step that checks no rule it adds or validates: a
 // constraint added NOT VALID, an ADD CONSTRAINT ... USING INDEX, a
-// non-unique index, or any other statement, such as an ALTER COLUMN TYPE
-// that re-checks a CHECK the table already has. It returns an error only for
-// SQL that is not one statement.
-func StepRowCheck(schema, table, sql, validatedDef string, limit int) (RowCheck, bool, error) {
+// non-unique index, a unique index built ON ONLY a partitioned table, which
+// covers no rows until its partitions' indexes attach, or any other
+// statement, such as an ALTER COLUMN TYPE that re-checks a CHECK the table
+// already has. It returns an error for SQL that is not one statement, and
+// for a validated definition the grammar cannot read, such as the NOT NULL
+// constraint PostgreSQL 18 prints for a NOT VALID NOT NULL.
+func StepRowCheck(table RowTable, sql, validatedDef string, limit int) (RowCheck, bool, error) {
 	if limit <= 0 {
 		return RowCheck{}, false, fmt.Errorf("row check limit %d is not positive", limit)
 	}
@@ -75,9 +99,9 @@ func StepRowCheck(schema, table, sql, validatedDef string, limit int) (RowCheck,
 	if err != nil {
 		return RowCheck{}, false, fmt.Errorf("read rows step %q checks: %w", sql, err)
 	}
-	f := finder{schema: schema, table: qualifiedTable(schema, table), limit: limit}
+	f := finder{schema: table.Schema, table: qualifiedTable(table.Schema, table.Table), partitioned: table.Partitioned, limit: limit}
 	if idx := node.GetIndexStmt(); idx != nil {
-		if !idx.GetUnique() {
+		if !idx.GetUnique() || (table.Partitioned && !idx.GetRelation().GetInh()) {
 			return RowCheck{}, false, nil
 		}
 		return f.uniqueIndex(idx), true, nil
@@ -86,16 +110,19 @@ func StepRowCheck(schema, table, sql, validatedDef string, limit int) (RowCheck,
 	if alter == nil || len(alter.GetCmds()) != 1 {
 		return RowCheck{}, false, nil
 	}
+	// ALTER TABLE ONLY leaves out the tables that inherit from this one, so
+	// a rule it adds or validates covers the table's own rows alone.
+	inherited := alter.GetRelation().GetInh()
 	cmd := alter.GetCmds()[0].GetAlterTableCmd()
 	switch cmd.GetSubtype() {
 	case pganalyze.AlterTableType_AT_SetNotNull:
-		return f.notNull("", cmd.GetName()), true, nil
+		return f.notNull("", cmd.GetName(), !inherited), true, nil
 	case pganalyze.AlterTableType_AT_AddConstraint:
 		con := cmd.GetDef().GetConstraint()
 		if con.GetSkipValidation() || con.GetIndexname() != "" {
 			return RowCheck{}, false, nil
 		}
-		return f.constraint(con)
+		return f.constraint(con, inherited)
 	case pganalyze.AlterTableType_AT_ValidateConstraint:
 		if validatedDef == "" {
 			return RowCheck{}, false, nil
@@ -108,7 +135,7 @@ func StepRowCheck(schema, table, sql, validatedDef string, limit int) (RowCheck,
 		if len(cmds) != 1 {
 			return RowCheck{}, false, nil
 		}
-		return f.constraint(cmds[0].GetAlterTableCmd().GetDef().GetConstraint())
+		return f.constraint(cmds[0].GetAlterTableCmd().GetDef().GetConstraint(), inherited)
 	}
 	return RowCheck{}, false, nil
 }
@@ -117,15 +144,35 @@ func StepRowCheck(schema, table, sql, validatedDef string, limit int) (RowCheck,
 type finder struct {
 	schema string
 	// table is the quoted, qualified table the rows live in.
-	table string
-	limit int
+	table       string
+	partitioned bool
+	limit       int
 }
 
-// constraint reads an added or validated constraint's rule.
-func (f finder) constraint(con *pganalyze.Constraint) (RowCheck, bool, error) {
+// rows is the FROM item that reads the rows a rule covers: the table and the
+// tables that inherit from it, or, when the rule covers the table's own rows
+// alone, the table ONLY.
+func (f finder) rows(own bool) string {
+	if own {
+		return "ONLY " + f.table
+	}
+	return f.table
+}
+
+// keyRows reads the rows a key or foreign key covers: every partition of a
+// partitioned table, and otherwise the table's own rows alone, since no
+// index or foreign key reaches a table that inherits from it.
+func (f finder) keyRows() string {
+	return f.rows(!f.partitioned)
+}
+
+// constraint reads an added or validated constraint's rule. inherited
+// reports a step that reaches the tables inheriting from this one, which a
+// CHECK covers too unless it is NO INHERIT.
+func (f finder) constraint(con *pganalyze.Constraint, inherited bool) (RowCheck, bool, error) {
 	switch con.GetContype() {
 	case pganalyze.ConstrType_CONSTR_CHECK:
-		return f.check(con), true, nil
+		return f.check(con, !inherited || con.GetIsNoInherit()), true, nil
 	case pganalyze.ConstrType_CONSTR_FOREIGN:
 		return f.foreignKey(con), true, nil
 	case pganalyze.ConstrType_CONSTR_UNIQUE, pganalyze.ConstrType_CONSTR_PRIMARY:
@@ -137,8 +184,14 @@ func (f finder) constraint(con *pganalyze.Constraint) (RowCheck, bool, error) {
 			elements = append(elements, QuoteIdent(key.GetString_().GetSval()))
 		}
 		check := RowCheck{Rule: RowRuleUnique, Constraint: con.GetConname()}
-		check.Finder = f.duplicates(elements, "", con.GetNullsNotDistinct())
+		if con.GetContype() == pganalyze.ConstrType_CONSTR_PRIMARY {
+			check.Finder = f.primaryKeyBreaks(elements)
+		} else {
+			check.Finder = f.duplicates(elements, "", con.GetNullsNotDistinct())
+		}
 		return check, true, nil
+	case pganalyze.ConstrType_CONSTR_EXCLUSION:
+		return RowCheck{Rule: RowRuleExclusion, Constraint: con.GetConname()}, true, nil
 	}
 	return RowCheck{}, false, nil
 }
@@ -203,33 +256,51 @@ func (f finder) duplicates(elements []string, predicate string, nullsNotDistinct
 		positions[i] = fmt.Sprint(i + 1)
 	}
 	return f.render(fmt.Sprintf("SELECT %s, count(*) FROM %s%s GROUP BY %s HAVING count(*) > 1 LIMIT %d",
-		strings.Join(elements, ", "), f.table, where(filters), strings.Join(positions, ", "), f.limit))
+		strings.Join(elements, ", "), f.keyRows(), where(filters), strings.Join(positions, ", "), f.limit))
+}
+
+// primaryKeyBreaks lists the key values a primary key refuses: one more than
+// one row holds, and one that holds a NULL, since the key makes its columns
+// NOT NULL. Rows with NULL keys group together, so each such key is listed
+// once however many rows hold it.
+func (f finder) primaryKeyBreaks(columns []string) string {
+	if len(columns) == 0 {
+		return ""
+	}
+	positions := make([]string, len(columns))
+	for i := range columns {
+		positions[i] = fmt.Sprint(i + 1)
+	}
+	list := strings.Join(columns, ", ")
+	return f.render(fmt.Sprintf("SELECT %s, count(*) FROM %s GROUP BY %s HAVING count(*) > 1 OR num_nulls(%s) > 0 LIMIT %d",
+		list, f.keyRows(), strings.Join(positions, ", "), list, f.limit))
 }
 
 // check reads a CHECK constraint. One that only tests a column for NULL is
 // the helper a plan validates before SET NOT NULL, so it is that column's
 // NOT NULL rule. A row breaks a CHECK only when the expression is false, not
 // NULL, which NOT (expr) in a WHERE clause selects exactly.
-func (f finder) check(con *pganalyze.Constraint) RowCheck {
+func (f finder) check(con *pganalyze.Constraint, own bool) RowCheck {
 	if column, ok := notNullTestColumn(con.GetRawExpr()); ok {
-		return f.notNull(con.GetConname(), column)
+		return f.notNull(con.GetConname(), column, own)
 	}
 	check := RowCheck{Rule: RowRuleCheck, Constraint: con.GetConname()}
 	expr, err := deparseExpr(con.GetRawExpr())
 	if err != nil {
 		return check
 	}
-	check.Finder = f.render(fmt.Sprintf("SELECT * FROM %s WHERE NOT (%s) LIMIT %d", f.table, expr, f.limit))
+	check.Finder = f.render(fmt.Sprintf("SELECT * FROM %s WHERE NOT (%s) LIMIT %d", f.rows(own), expr, f.limit))
 	return check
 }
 
-// notNull is the rule of a column becoming NOT NULL.
-func (f finder) notNull(constraint, column string) RowCheck {
+// notNull is the rule of a column becoming NOT NULL, on the table's own rows
+// alone when own is set.
+func (f finder) notNull(constraint, column string, own bool) RowCheck {
 	return RowCheck{
 		Rule:       RowRuleNotNull,
 		Constraint: constraint,
 		Column:     column,
-		Finder:     f.render(fmt.Sprintf("SELECT * FROM %s WHERE %s IS NULL LIMIT %d", f.table, QuoteIdent(column), f.limit)),
+		Finder:     f.render(fmt.Sprintf("SELECT * FROM %s WHERE %s IS NULL LIMIT %d", f.rows(own), QuoteIdent(column), f.limit)),
 	}
 }
 
@@ -263,7 +334,7 @@ func (f finder) foreignKey(con *pganalyze.Constraint) RowCheck {
 	if check.MatchFull {
 		missing = fmt.Sprintf("num_nulls(%s) BETWEEN 1 AND %d OR (%s)", strings.Join(columns, ", "), len(columns)-1, missing)
 	}
-	check.Finder = f.render(fmt.Sprintf("SELECT %s FROM %s c WHERE %s LIMIT %d", strings.Join(columns, ", "), f.table, missing, f.limit))
+	check.Finder = f.render(fmt.Sprintf("SELECT %s FROM %s c WHERE %s LIMIT %d", strings.Join(columns, ", "), f.keyRows(), missing, f.limit))
 	return check
 }
 
