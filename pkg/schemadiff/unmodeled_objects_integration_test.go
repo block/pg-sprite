@@ -20,10 +20,9 @@ import (
 // sequences their serial and identity columns own, enum types, and the
 // pieces PostgreSQL creates inside another object, such as a range type's
 // multirange and constructors, a view's defining rule, a foreign key's
-// triggers, a partitioned table's trigger cloned onto its partitions, the
-// array type of every type, and the operator family an operator class
-// makes under its own name. Extension members belong to their extension
-// and are not listed either. A type in the schema is named unqualified
+// triggers, a partitioned table's trigger cloned onto its partitions, and
+// the array type of every type. Extension members belong to their
+// extension and are not listed either. A type in the schema is named unqualified
 // inside a function's or operator's name, whatever the session's
 // search_path.
 func TestListUnmodeledObjects(t *testing.T) {
@@ -59,10 +58,6 @@ func TestListUnmodeledObjects(t *testing.T) {
 		CREATE FUNCTION %[1]s.valid(e %[1]s.email) RETURNS boolean LANGUAGE sql AS 'SELECT true';
 		CREATE FUNCTION %[1]s.email_eq(a %[1]s.email, b %[1]s.email) RETURNS boolean LANGUAGE sql AS 'SELECT a::text = b::text';
 		CREATE OPERATOR %[1]s.=== (LEFTARG = %[1]s.email, RIGHTARG = %[1]s.email, FUNCTION = %[1]s.email_eq);
-		CREATE OPERATOR CLASS %[1]s.int4_plain_ops FOR TYPE integer USING btree AS
-		    OPERATOR 1 pg_catalog.<, OPERATOR 2 pg_catalog.<=, OPERATOR 3 pg_catalog.=, OPERATOR 4 pg_catalog.>=, OPERATOR 5 pg_catalog.>,
-		    FUNCTION 1 pg_catalog.btint4cmp(integer, integer);
-		CREATE OPERATOR FAMILY %[1]s.loose_ops USING hash;
 		CREATE TEXT SEARCH CONFIGURATION %[1]s.english_unaccent (COPY = pg_catalog.english);
 		CREATE TEXT SEARCH DICTIONARY %[1]s.plain_dict (TEMPLATE = pg_catalog.simple);
 		CREATE CONVERSION %[1]s.latin1_to_utf8 FOR 'LATIN1' TO 'UTF8' FROM pg_catalog.iso8859_1_to_utf8;`, qualified))
@@ -81,8 +76,6 @@ func TestListUnmodeledObjects(t *testing.T) {
 		{Kind: schemadiff.UnmodeledFunction, Name: "valid(e email)"},
 		{Kind: schemadiff.UnmodeledMaterializedView, Name: "customer_counts"},
 		{Kind: schemadiff.UnmodeledOperator, Name: "===(email, email)"},
-		{Kind: schemadiff.UnmodeledOperatorClass, Name: "int4_plain_ops using btree"},
-		{Kind: schemadiff.UnmodeledOperatorFamily, Name: "loose_ops using hash"},
 		{Kind: schemadiff.UnmodeledRangeType, Name: "floatrange"},
 		{Kind: schemadiff.UnmodeledRule, Name: "orders_no_delete on orders"},
 		{Kind: schemadiff.UnmodeledSequence, Name: "claimed_seq"},
@@ -93,6 +86,32 @@ func TestListUnmodeledObjects(t *testing.T) {
 		{Kind: schemadiff.UnmodeledTrigger, Name: "ev_stamp on ev"},
 		{Kind: schemadiff.UnmodeledTrigger, Name: "orders_stamp on orders"},
 		{Kind: schemadiff.UnmodeledView, Name: "customer_view"},
+	}, objects)
+}
+
+// An operator class is listed with its access method, and so is an
+// operator family made on its own. The family CREATE OPERATOR CLASS makes
+// under the class's own name comes with the class and is not listed.
+// Creating either takes a superuser, which a shared server may not grant.
+func TestListUnmodeledObjectsNamesOperatorClassesAndFamilies(t *testing.T) {
+	testutil.SkipOnSharedServer(t, "creates an operator class and an operator family, which take a superuser")
+	pool, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: testutil.StartPostgres(t)})
+	require.NoError(t, err)
+	defer pool.Close()
+	schema := testutil.NewSchema(t, pool)
+
+	_, err = pool.Exec(t.Context(), fmt.Sprintf(`
+		CREATE OPERATOR CLASS %[1]s.int4_plain_ops FOR TYPE integer USING btree AS
+		    OPERATOR 1 pg_catalog.<, OPERATOR 2 pg_catalog.<=, OPERATOR 3 pg_catalog.=, OPERATOR 4 pg_catalog.>=, OPERATOR 5 pg_catalog.>,
+		    FUNCTION 1 pg_catalog.btint4cmp(integer, integer);
+		CREATE OPERATOR FAMILY %[1]s.loose_ops USING hash;`, pgx.Identifier{schema}.Sanitize()))
+	require.NoError(t, err)
+
+	objects, err := schemadiff.ListUnmodeledObjects(t.Context(), pool, schema)
+	require.NoError(t, err)
+	assert.Equal(t, []schemadiff.UnmodeledObject{
+		{Kind: schemadiff.UnmodeledOperatorClass, Name: "int4_plain_ops using btree"},
+		{Kind: schemadiff.UnmodeledOperatorFamily, Name: "loose_ops using hash"},
 	}, objects)
 }
 
