@@ -92,10 +92,15 @@ import (
 // kind of foreign-key drop a declarative-foreign-key refusal is.
 // Version 37 added the published-without-key create-shape cause.
 // Version 38 added the statement-level lookups_kept_by field.
-// Version 39 added the online-attach execution contract and its part in the
+// Version 39 added the stops_subscriptions and may_stall_subscriptions
+// decision fields.
+// Version 40 added the replicating_publications and replication_slots
+// decision fields.
+// Version 41 added the trigger_reads and unchecked_triggers decision fields.
+// Version 42 added the online-attach execution contract and its part in the
 // fingerprint, which an ATTACH PARTITION ... FOR VALUES carries instead of
 // rewrite-required.
-const FormatVersion = 39
+const FormatVersion = 42
 
 // Source identifies which front door derived the plan.
 type Source string

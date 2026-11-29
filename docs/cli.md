@@ -163,10 +163,19 @@ its status mark and tier, its maturity (supported rows only), its backend,
 and whether `migrate` and the declarative `diff` admit it (`yes` runs,
 `ref` is refused today, `n/a` does not apply). `ga` is generally available;
 a `preview` row also names the `migrate` flag a run passes to opt in
-(`diff` plans the route without opening it). A row that
-another tool owns names it on an `owner:` line. The full matrix, with the
-reason for every row, is [capabilities.md](capabilities.md); `--json`
-prints it for automation.
+(`diff` plans the route without opening it). A row that runs only from a
+later PostgreSQL major names it on a `needs PostgreSQL` line, as the
+`constraints` area's partitioned `NOT VALID` foreign key does:
+
+```text
+  `ADD FOREIGN KEY ... NOT VALID` on a **partitioned parent**
+    ✅ t1 · ga · native_safer_sequence · migrate: yes · diff: yes
+    needs PostgreSQL 18 or later
+```
+
+A row that another tool owns names it on an `owner:` line. The full matrix,
+with the reason for every row, is [capabilities.md](capabilities.md);
+`--json` prints it for automation.
 
 ## Run a schema change
 
@@ -351,7 +360,8 @@ Without `--copy-and-swap` the same command is refused with
 `copy-and-swap-refused` and nothing runs. A table shape copy-and-swap does not
 carry is refused the same way, with every shape the table has listed in one
 refusal (`causes` in `--json`), each with the objects behind it and what to do
-next. A live run needs `wal_level=logical`;
+next; `migrate --desired --json` carries the same `causes` on a plan it refuses
+whole for the table's shape. A live run needs `wal_level=logical`;
 `--block-writes SCHEMA.TABLE` runs without it by blocking the table's writes
 until the swap, and, if the run stops or is killed first, until it is finished
 or discarded. A stopped run resumes when you run the same command again, in the
@@ -1033,7 +1043,7 @@ and row, checksum, and catch-up counters directly; that snapshot is the
 $ pg-sprite migrate --dry-run --json --alter "ALTER TABLE orders ADD COLUMN ref text UNIQUE" > plan.json; echo $?
 2
 $ jq -c '{format_version, table, disposition}' plan.json
-{"format_version": 39,"table":"orders","disposition":"rewrite-required"}
+{"format_version": 42,"table":"orders","disposition":"rewrite-required"}
 ```
 
 The exit code answers the question a pipeline asks first, without parsing

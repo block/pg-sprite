@@ -3,6 +3,7 @@ package schemachange
 import (
 	"context"
 	"fmt"
+	"maps"
 	"slices"
 
 	"github.com/jackc/pgx/v5"
@@ -24,7 +25,11 @@ type CutoverReady struct {
 	verified   checksum.VerifiedShadow
 	indexes    DependentPairing
 	statistics DependentPairing
-	sequences  []OwnedSequence
+	// sourceStatistics are every extended-statistics object on the source,
+	// each with its own schema: the swap renames each one, paired or not,
+	// to its derived name in that schema.
+	sourceStatistics []dependent
+	sequences        []OwnedSequence
 }
 
 // Built is the shadow proof the gate held against the catalog.
@@ -153,11 +158,11 @@ func gateCutoverTx(ctx context.Context, tx pgx.Tx, built BuiltShadow, verified c
 	if err != nil {
 		return CutoverReady{}, err
 	}
-	statistics, err := pairStatistics(ctx, tx, built)
+	sourceStatistics, statistics, err := pairStatistics(ctx, tx, built)
 	if err != nil {
 		return CutoverReady{}, err
 	}
-	if err := confirmNamesFree(ctx, tx, built, indexes, statistics, shadowIndexes); err != nil {
+	if err := confirmNamesFree(ctx, tx, built, indexes, statistics, sourceStatistics, shadowIndexes); err != nil {
 		return CutoverReady{}, err
 	}
 	sequences, err := readOwnedSequences(ctx, tx, built.SourceOID())
@@ -165,11 +170,12 @@ func gateCutoverTx(ctx context.Context, tx pgx.Tx, built BuiltShadow, verified c
 		return CutoverReady{}, fmt.Errorf("source %s.%s: %w", schema, source, err)
 	}
 	return CutoverReady{
-		built:      built,
-		verified:   verified,
-		indexes:    indexes,
-		statistics: statistics,
-		sequences:  keptSequences(sequences, targetModel),
+		built:            built,
+		verified:         verified,
+		indexes:          indexes,
+		statistics:       statistics,
+		sourceStatistics: sourceStatistics,
+		sequences:        keptSequences(sequences, targetModel),
 	}, nil
 }
 
@@ -314,39 +320,59 @@ func confirmIdentities(ctx context.Context, tx pgx.Tx, built BuiltShadow, target
 }
 
 // pairStatistics pairs the two tables' extended-statistics objects by
-// definition.
-func pairStatistics(ctx context.Context, tx pgx.Tx, built BuiltShadow) (DependentPairing, error) {
+// definition, and returns the source's objects with it. The shadow's copies
+// all live in the table's schema, where LIKE created them, so a source
+// object in another schema pairs on its definition alone and carries its
+// schema in the pair.
+func pairStatistics(ctx context.Context, tx pgx.Tx, built BuiltShadow) ([]dependent, DependentPairing, error) {
 	source, err := readStatistics(ctx, tx, built.SourceOID())
 	if err != nil {
-		return DependentPairing{}, fmt.Errorf("source %s.%s: %w", built.Schema(), built.SourceTable(), err)
+		return nil, DependentPairing{}, fmt.Errorf("source %s.%s: %w", built.Schema(), built.SourceTable(), err)
 	}
 	shadow, err := readStatistics(ctx, tx, built.ShadowOID())
 	if err != nil {
-		return DependentPairing{}, fmt.Errorf("shadow %s.%s: %w", built.Schema(), built.ShadowTable(), err)
+		return nil, DependentPairing{}, fmt.Errorf("shadow %s.%s: %w", built.Schema(), built.ShadowTable(), err)
 	}
-	return pairByDefinition(DependentStatistics, source, shadow), nil
+	return source, pairByDefinition(DependentStatistics, source, shadow), nil
 }
 
 // confirmNamesFree refuses a swap whose renames would collide: a derived
 // _old name for the source, one of its dependents, or one of its identity
-// sequences that some relation or statistics object already wears, or a
-// constraint-backed source index name that another constraint on the
-// shadow already holds.
-func confirmNamesFree(ctx context.Context, tx pgx.Tx, built BuiltShadow, indexes, statistics DependentPairing, shadowIndexes []indexEntry) error {
+// sequences that some relation or statistics object already wears — in
+// the schema the dependent lives in, which for an extended-statistics
+// object may be another than the table's — the shadow name of a statistics
+// copy the swap moves into such a schema, or a constraint-backed source
+// index name that another constraint on the shadow already holds.
+func confirmNamesFree(ctx context.Context, tx pgx.Tx, built BuiltShadow, indexes, statistics DependentPairing, sourceStatistics []dependent, shadowIndexes []indexEntry) error {
 	schema, source := built.Schema(), built.SourceTable()
-	dependents := append(indexes.sourceNames(), statistics.sourceNames()...)
+	dependents := indexes.sourceNames()
 	for _, id := range built.IdentityColumns() {
 		dependents = append(dependents, id.SequenceName)
 	}
-	taken, err := takenNames(ctx, tx, schema, oldNames(schema, source, dependents))
-	if err != nil {
-		return err
+	wanted := map[string][]string{schema: oldNames(schema, source, dependents)}
+	for _, s := range sourceStatistics {
+		wanted[s.schema] = append(wanted[s.schema], OldDependentName(schema, source, s.name))
+	}
+	for _, pair := range statistics.Pairs {
+		if pair.Schema != schema {
+			wanted[pair.Schema] = append(wanted[pair.Schema], pair.ShadowName)
+		}
+	}
+	var taken []string
+	for _, ns := range slices.Sorted(maps.Keys(wanted)) {
+		names, err := takenNames(ctx, tx, ns, wanted[ns])
+		if err != nil {
+			return err
+		}
+		for _, name := range names {
+			taken = append(taken, ns+"."+name)
+		}
 	}
 	// INV: ST-5
 	if len(taken) > 0 {
 		return refuse(CauseNameTaken, nil, "names cutover assigns to the retained %s.%s are already taken: %s", schema, source, joinNames(taken))
 	}
-	taken, err = constraintNamesTaken(ctx, tx, built.ShadowOID(), indexes, shadowIndexes)
+	taken, err := constraintNamesTaken(ctx, tx, built.ShadowOID(), indexes, shadowIndexes)
 	if err != nil {
 		return err
 	}

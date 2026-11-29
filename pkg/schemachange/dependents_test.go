@@ -79,3 +79,58 @@ func TestOldNamesCoverTheTableAndEverySourceDependent(t *testing.T) {
 		OldDependentName("sales", "orders", "orders_note_idx"),
 	}, got)
 }
+
+// A statistics object keeps its schema through pairing: a pair by
+// definition carries the source object's schema, which the swap moves the
+// shadow's copy into.
+func TestPairByDefinitionCarriesTheSourceSchema(t *testing.T) {
+	source := []dependent{{schema: "other", name: "orders_stats", key: "d ON a, b"}}
+	shadow := []dependent{{schema: "app", name: "shadow_stat", key: "d ON a, b"}}
+
+	got := pairByDefinition(DependentStatistics, source, shadow)
+
+	assert.Equal(t, []DependentPair{{Kind: DependentStatistics, Schema: "other", SourceName: "orders_stats", ShadowName: "shadow_stat"}}, got.Pairs)
+}
+
+// After the swap, the retained object is found by its derived _old name in
+// the schema it lives in: an _old object in one schema does not pair with
+// a live object of the same name in another.
+func TestPairByDerivedNameKeepsASchemaSeparate(t *testing.T) {
+	derived := OldDependentName("app", "orders", "orders_stats")
+	old := []dependent{{schema: "other", name: derived}}
+
+	crossed := pairByDerivedName(DependentStatistics, "app", "orders", old, []dependent{{schema: "app", name: "orders_stats"}})
+	assert.Empty(t, crossed.Pairs)
+	assert.Equal(t, []string{"orders_stats"}, crossed.UnpairedShadow)
+	assert.Equal(t, []string{derived}, crossed.UnpairedSource)
+
+	same := pairByDerivedName(DependentStatistics, "app", "orders", old, []dependent{{schema: "other", name: "orders_stats"}})
+	assert.Equal(t, []DependentPair{{Kind: DependentStatistics, Schema: "other", SourceName: "orders_stats"}}, same.Pairs)
+}
+
+// Two objects of one name in two schemas each pair with their own _old
+// object.
+func TestPairByDerivedNameKeepsSameNamedObjectsApart(t *testing.T) {
+	derived := OldDependentName("app", "orders", "s")
+	old := []dependent{{schema: "app", name: derived}, {schema: "other", name: derived}}
+	live := []dependent{{schema: "app", name: "s"}, {schema: "other", name: "s"}}
+
+	got := pairByDerivedName(DependentStatistics, "app", "orders", old, live)
+
+	assert.Equal(t, []DependentPair{
+		{Kind: DependentStatistics, Schema: "app", SourceName: "s"},
+		{Kind: DependentStatistics, Schema: "other", SourceName: "s"},
+	}, got.Pairs)
+	assert.Empty(t, got.UnpairedSource)
+	assert.Empty(t, got.UnpairedShadow)
+}
+
+// The post-rename check finds a pair live only under its name in its own
+// schema: an object of that name in the table's schema does not stand in
+// for one the swap was to put elsewhere.
+func TestMissingStatisticsNamesTheSchema(t *testing.T) {
+	pairs := []DependentPair{{Kind: DependentStatistics, Schema: "other", SourceName: "orders_stats", ShadowName: "shadow_stat"}}
+
+	assert.Equal(t, []string{"other.orders_stats"}, missingStatistics(pairs, []dependent{{schema: "app", name: "orders_stats"}}))
+	assert.Empty(t, missingStatistics(pairs, []dependent{{schema: "other", name: "orders_stats"}}))
+}
