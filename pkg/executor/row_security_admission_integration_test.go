@@ -244,7 +244,7 @@ func TestExecuteRowSecurityRefusesAWidenedSerialWithAnIntegerSequence(t *testing
  ALTER TABLE documents ENABLE ROW LEVEL SECURITY;
  CREATE POLICY readers ON documents FOR SELECT USING (owner_id = 9);`)
 	require.ErrorIs(t, err, schemadiff.ErrUnsupportedChange)
-	assert.ErrorContains(t, err, "run ALTER SEQUENCE documents_id_seq AS bigint on the target first")
+	assert.ErrorContains(t, err, "run ALTER SEQUENCE "+schema+".documents_id_seq AS bigint on the target first")
 	var qual string
 	require.NoError(t, pool.QueryRow(t.Context(),
 		"SELECT pg_get_expr(polqual, polrelid) FROM pg_policy WHERE polrelid = $1::regclass AND polname = 'readers'",

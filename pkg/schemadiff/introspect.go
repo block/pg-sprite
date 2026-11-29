@@ -516,7 +516,9 @@ func introspectColumns(ctx context.Context, tx Querier, oid uint32) ([]Column, e
 		LEFT JOIN pg_catalog.pg_attrdef d
 		  ON d.adrelid OPERATOR(pg_catalog.=) a.attrelid AND d.adnum OPERATOR(pg_catalog.=) a.attnum
 		LEFT JOIN LATERAL (
-		    SELECT s.oid::pg_catalog.regclass::pg_catalog.text AS seqname,
+		    SELECT (SELECT pg_catalog.quote_ident(sn.nspname) FROM pg_catalog.pg_namespace sn
+		                WHERE sn.oid OPERATOR(pg_catalog.=) s.relnamespace)
+		           OPERATOR(pg_catalog.||) '.' OPERATOR(pg_catalog.||) pg_catalog.quote_ident(s.relname) AS seqname,
 		           pg_catalog.format_type(q.seqtypid, NULL) AS seqtype,
 		           q.seqstart, q.seqincrement, q.seqmin, q.seqmax, q.seqcache, q.seqcycle
 		    FROM pg_catalog.pg_depend own
@@ -577,8 +579,8 @@ func introspectColumns(ctx context.Context, tx Querier, oid uint32) ([]Column, e
 		// Rows arrive in attribute order, so a column the sequence join
 		// matched more than once is the previous row again. The model
 		// carries one sequence per column, so such a column keeps none of
-		// them and is marked for the renderer to refuse; nothing else reads
-		// the declaration of a sequence a serial-style default calls.
+		// them and is marked for the renderer and the serial sequence type
+		// check to refuse.
 		if n := len(cols); n > 0 && cols[n-1].Name == c.Name {
 			cols[n-1].Sequence = nil
 			cols[n-1].MultipleOwnedSequences = true

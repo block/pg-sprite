@@ -116,6 +116,9 @@ func TestDiffRefusalsCarryTheirCause(t *testing.T) {
 			m.Columns[0].SequenceOwned, m.Columns[0].SequenceName = true, "events_id_seq"
 			m.Columns[0].Sequence = &SequenceOptions{Type: "integer", Start: 1, Increment: 1, Min: 1, Max: math.MaxInt32, Cache: 1}
 		}, func(m *Model) { m.Columns[0].SequenceOwned = true }, CauseSerialSequenceType},
+		{"serial with more than one owned sequence", func(m *Model) {
+			m.Columns[0].SequenceOwned, m.Columns[0].MultipleOwnedSequences = true, true
+		}, func(m *Model) { m.Columns[0].SequenceOwned = true }, CauseSerialSequenceType},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

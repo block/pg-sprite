@@ -47,9 +47,10 @@ func TestDiffRefusesAWidenedSerialWithAnIntegerSequence(t *testing.T) {
 	refusal, ok := errors.AsType[*schemadiff.UnsupportedChangeError](err)
 	require.True(t, ok, "%v", err)
 	assert.Equal(t, schemadiff.CauseSerialSequenceType, refusal.Cause)
-	assert.Equal(t, `unsupported schema change: column "id" owns a sequence of type integer, but the desired column's sequence is bigint, and changing the column's type never retypes its sequence; run ALTER SEQUENCE t_id_seq AS bigint on the target first`, err.Error())
+	assert.Equal(t, `unsupported schema change: column "id" owns a sequence of type integer, but the desired column's sequence is bigint, and changing the column's type never retypes its sequence; run ALTER SEQUENCE `+schema+`.t_id_seq AS bigint on the target first`, err.Error())
 
-	_, err = pool.Exec(t.Context(), fmt.Sprintf("ALTER SEQUENCE %s.t_id_seq AS bigint", schema))
+	// The statement the refusal names runs as written, on any search_path.
+	_, err = pool.Exec(t.Context(), "ALTER SEQUENCE "+schema+".t_id_seq AS bigint")
 	require.NoError(t, err)
 	changes, err := diffSerialTable(t, pool, schema, file)
 	require.NoError(t, err)
@@ -73,7 +74,7 @@ func TestDiffRefusesWideningASerialWhoseSequenceStaysInteger(t *testing.T) {
 	refusal, ok := errors.AsType[*schemadiff.UnsupportedChangeError](err)
 	require.True(t, ok, "%v", err)
 	assert.Equal(t, schemadiff.CauseSerialSequenceType, refusal.Cause)
-	assert.Contains(t, err.Error(), "run ALTER SEQUENCE t_id_seq AS bigint on the target first")
+	assert.Contains(t, err.Error(), "run ALTER SEQUENCE "+schema+".t_id_seq AS bigint on the target first")
 
 	_, err = pool.Exec(t.Context(), fmt.Sprintf("ALTER SEQUENCE %s.t_id_seq AS bigint", schema))
 	require.NoError(t, err)
@@ -82,4 +83,32 @@ func TestDiffRefusesWideningASerialWhoseSequenceStaysInteger(t *testing.T) {
 	require.Len(t, changes, 1)
 	assert.Equal(t, schemadiff.ChangeAlterType, changes[0].Kind)
 	assert.Equal(t, `ALTER TABLE "`+schema+`"."t" ALTER COLUMN "id" TYPE bigint`, changes[0].SQL)
+}
+
+// A serial whose sequence alone was widened, ahead of widening the column,
+// against a file that still says serial, is refused with both ways out:
+// widen the column in the file, or narrow the sequence back while its values
+// still fit. Narrowing it back converges the same file to an empty plan.
+func TestDiffRefusesASerialWhoseSequenceAloneWasWidened(t *testing.T) {
+	pool, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: testutil.StartPostgres(t)})
+	require.NoError(t, err)
+	defer pool.Close()
+	schema := testutil.NewSchema(t, pool)
+
+	_, err = pool.Exec(t.Context(), fmt.Sprintf(`CREATE TABLE %[1]s.t (id serial PRIMARY KEY, v text);
+ ALTER SEQUENCE %[1]s.t_id_seq AS bigint`, schema))
+	require.NoError(t, err)
+	const file = "CREATE TABLE t (id serial PRIMARY KEY, v text)"
+
+	_, err = diffSerialTable(t, pool, schema, file)
+	refusal, ok := errors.AsType[*schemadiff.UnsupportedChangeError](err)
+	require.True(t, ok, "%v", err)
+	assert.Equal(t, schemadiff.CauseSerialSequenceType, refusal.Cause)
+	assert.Equal(t, `unsupported schema change: column "id" owns a sequence of type bigint, but the desired column's sequence is integer; declare the column bigserial in the file to widen the column to match, or, if the sequence has issued no value past the integer maximum, run ALTER SEQUENCE `+schema+`.t_id_seq AS integer on the target`, err.Error())
+
+	_, err = pool.Exec(t.Context(), "ALTER SEQUENCE "+schema+".t_id_seq AS integer")
+	require.NoError(t, err)
+	changes, err := diffSerialTable(t, pool, schema, file)
+	require.NoError(t, err)
+	assert.Empty(t, changes)
 }
