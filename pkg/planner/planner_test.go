@@ -1851,13 +1851,36 @@ func TestClassifyNamesTheSubscriptionsAChangeStops(t *testing.T) {
 		"ALTER TABLE orders ADD CONSTRAINT orders_id_fkey FOREIGN KEY (id) REFERENCES parents (id)": {},
 		"CREATE UNIQUE INDEX CONCURRENTLY orders_kind_key ON orders (kind)":                         {mayStall: sub},
 		"CREATE INDEX CONCURRENTLY orders_kind_idx ON orders (kind)":                                {},
-		"ALTER TABLE orders RENAME COLUMN status TO state":                                          {},
+		"ALTER TABLE orders RENAME COLUMN status TO state":                                          {stops: sub},
+		"ALTER TABLE orders RENAME TO purchases":                                                    {stops: sub},
+		"ALTER TABLE orders SET SCHEMA archive":                                                     {stops: sub},
+		"ALTER TABLE orders ALTER COLUMN status TYPE varchar(16) USING status::varchar(16)":         {stops: sub},
+		"ALTER TABLE orders ADD COLUMN ref bigint PRIMARY KEY":                                      {stops: sub},
 	} {
 		d := classifyWithFacts(t, sql, facts)
 		assert.Equal(t, want.stops, d.StopsSubscriptions, sql)
 		assert.Equal(t, want.mayStall, d.MayStallSubscriptions, sql)
 		assert.Equal(t, classifyWithFacts(t, sql, planner.Facts{ColumnTypes: facts.ColumnTypes}).Route, d.Route, sql)
 	}
+
+	// A retype the planner proves a relabel to a wider type leaves the
+	// column taking every value it took before.
+	widened := classifyWithFacts(t, "ALTER TABLE orders ALTER COLUMN kind TYPE varchar(32)",
+		planner.Facts{ColumnTypes: map[string]string{"kind": "character varying(16)"}, Subscriptions: facts.Subscriptions})
+	assert.Equal(t, planner.ReasonBinaryCoercible, widened.Reason)
+	assert.Empty(t, widened.StopsSubscriptions)
+	assert.Empty(t, widened.MayStallSubscriptions)
+
+	// Dropping the index the subscriber finds rows by, or the key that
+	// owns it, stops the next UPDATE or DELETE unless the publisher sends
+	// whole rows; any other drop does not.
+	keyed := planner.Facts{ColumnTypes: facts.ColumnTypes, Subscriptions: preflight.Subscriptions{
+		Tree: sub, Own: sub, IdentityIndexes: []string{"orders_pkey"}, IdentityConstraints: []string{"orders_pkey"},
+	}}
+	assert.Equal(t, sub, classifyWithFacts(t, "ALTER TABLE orders DROP CONSTRAINT orders_pkey", keyed).StopsSubscriptions)
+	assert.Equal(t, sub, classifyWithFacts(t, "DROP INDEX CONCURRENTLY orders_pkey", keyed).StopsSubscriptions)
+	assert.Empty(t, classifyWithFacts(t, "ALTER TABLE orders DROP CONSTRAINT orders_kind_key", keyed).StopsSubscriptions)
+	assert.Empty(t, classifyWithFacts(t, "DROP INDEX CONCURRENTLY orders_kind_idx", keyed).StopsSubscriptions)
 
 	below := planner.Facts{ColumnTypes: facts.ColumnTypes, Subscriptions: preflight.Subscriptions{Tree: sub}}
 	assert.Equal(t, sub, classifyWithFacts(t, "ALTER TABLE orders DROP COLUMN status", below).StopsSubscriptions)

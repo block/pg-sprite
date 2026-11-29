@@ -516,7 +516,11 @@ func SubscriptionHelp(kind statement.OpKind) string {
 	case statement.OpDropColumn:
 		return "drop the column on the publisher first, or take it out of the publication, then run the change here"
 	case statement.OpAlterColumnType:
-		return "change the type on the publisher first, so it sends only values the new type accepts, then run the change here"
+		return "run the change here first only if the new type accepts every value the publisher sends, as a wider type does; otherwise change the type on the publisher first, so it sends only values the new type accepts"
+	case statement.OpDropConstraint, statement.OpDropIndex:
+		return "point REPLICA IDENTITY at another unique index first, unless the publisher sends whole rows (REPLICA IDENTITY FULL), then run the change here"
+	case statement.OpRenameColumn, statement.OpRenameTable, statement.OpSetSchema:
+		return "pause writes to the table on the publisher until the subscription has caught up, then make the same change on both sides before writes resume"
 	case statement.OpAddColumn:
 		return "give the column a DEFAULT, or add it without NOT NULL and set NOT NULL once the publisher sends it"
 	}
@@ -1290,7 +1294,7 @@ func Classify(sql string, facts Facts) (Plan, error) {
 			opFacts = withoutDroppedGeneratedColumns(ops[:i], facts)
 		}
 		d := classifyOp(op, st, opFacts, sql, single)
-		d.StopsSubscriptions, d.MayStallSubscriptions = subscriptionsReached(op, facts.Subscriptions)
+		d.StopsSubscriptions, d.MayStallSubscriptions = subscriptionsReached(op, d.Reason, facts.Subscriptions)
 		if op.Kind == statement.OpValidateConstraint && !allTakeShareUpdateExclusiveOnly(ops) {
 			// One ALTER TABLE holds the strongest lock any of its
 			// operations needs for the whole statement, so the
@@ -1313,8 +1317,10 @@ func Classify(sql string, facts Facts) (Plan, error) {
 // subscriptionsReached returns the subscriptions whose replication op
 // stops, or else those whose replication a later row can stall, among the
 // subscriptions that write a table op reaches: the table alone under
-// ONLY, the table and every table below it otherwise.
-func subscriptionsReached(op statement.Op, subs preflight.Subscriptions) (stops, mayStall []string) {
+// ONLY, the table and every table below it otherwise. reason is how the
+// planner routed op, which proves a binary-coercible retype a relabel the
+// subscriber's column takes every value it took before.
+func subscriptionsReached(op statement.Op, reason Reason, subs preflight.Subscriptions) (stops, mayStall []string) {
 	reached := subs.Tree
 	if op.Only {
 		reached = subs.Own
@@ -1322,7 +1328,11 @@ func subscriptionsReached(op statement.Op, subs preflight.Subscriptions) (stops,
 	switch {
 	case len(reached) == 0:
 		return nil, nil
-	case stopsReplication(op):
+	case op.Kind == statement.OpAlterColumnType && reason == ReasonBinaryCoercible:
+		// The new type accepts every value of the old one, which already
+		// accepts everything the publisher sends.
+		return nil, nil
+	case stopsReplication(op), subs.DropsIdentity(op.Kind, op.Name, op.Indexes):
 		return reached, nil
 	case mayStallReplication(op):
 		return nil, reached
@@ -1331,22 +1341,36 @@ func subscriptionsReached(op statement.Op, subs preflight.Subscriptions) (stops,
 }
 
 // stopsReplication reports whether op leaves a subscriber's table unable
-// to take a change its publisher sends as it sends it now: a column the
-// publisher sends is dropped or retyped, or a column becomes NOT NULL that
-// the publisher may send NULL in, or does not send at all because it does
-// not have it. An added NOT NULL column with no DEFAULT is the last case;
-// a NOT NULL that only the column's domain spells is not seen.
+// to take a change its publisher sends as it sends it now. The apply
+// worker finds the table by the publisher's schema and table name, and
+// each column by the publisher's column name, so a rename or a move of
+// either stops it. So does a column the publisher sends being dropped or
+// retyped, or a column becoming NOT NULL that the publisher may send NULL
+// in, or does not send at all because it does not have it. An added NOT
+// NULL column with no DEFAULT is the last case; a NOT NULL that only the
+// column's domain spells is not seen.
 func stopsReplication(op statement.Op) bool {
 	switch op.Kind {
-	case statement.OpDropColumn, statement.OpAlterColumnType, statement.OpSetNotNull:
+	case statement.OpDropColumn, statement.OpAlterColumnType, statement.OpSetNotNull,
+		statement.OpRenameColumn, statement.OpRenameTable, statement.OpSetSchema:
 		return true
 	case statement.OpAddConstraint:
 		return op.Constraint == statement.ConstraintNotNull
 	case statement.OpAddColumn:
-		return op.Default == statement.DefaultNone && !op.GeneratedStored &&
-			(op.DeclaresNotNull || slices.Contains(op.InlineConstraints, statement.ConstraintPrimaryKey))
+		return addsNotNullColumnWithoutDefault(op)
 	}
 	return false
+}
+
+// addsNotNullColumnWithoutDefault reports whether the add-column op adds
+// a column that is NOT NULL, declared or as part of a primary key, with no
+// DEFAULT and no stored generation to fill it: a row the publisher sends
+// without the column then fails it.
+func addsNotNullColumnWithoutDefault(op statement.Op) bool {
+	if op.Default != statement.DefaultNone || op.GeneratedStored {
+		return false
+	}
+	return op.DeclaresNotNull || slices.Contains(op.InlineConstraints, statement.ConstraintPrimaryKey)
 }
 
 // mayStallReplication reports whether op adds a rule a row the publisher
@@ -1359,16 +1383,21 @@ func mayStallReplication(op statement.Op) bool {
 	case statement.OpAddConstraint:
 		// USING INDEX promotes a unique index the table already has, whose
 		// rule already holds.
-		return !op.UsingIndex && op.Constraint != statement.ConstraintForeignKey &&
-			op.Constraint != statement.ConstraintNotNull
+		return !op.UsingIndex && constraintRuleRowsCanBreak(op.Constraint)
 	case statement.OpCreateIndex:
 		return op.Unique
 	case statement.OpAddColumn:
-		return slices.ContainsFunc(op.InlineConstraints, func(c statement.ConstraintKind) bool {
-			return c != statement.ConstraintForeignKey && c != statement.ConstraintNotNull
-		})
+		return slices.ContainsFunc(op.InlineConstraints, constraintRuleRowsCanBreak)
 	}
 	return false
+}
+
+// constraintRuleRowsCanBreak reports whether a constraint of kind adds a
+// rule a row the subscriber's apply worker writes can break. A foreign key
+// does not, since the worker fires no foreign key's triggers, and a NOT
+// NULL stops replication outright instead (see stopsReplication).
+func constraintRuleRowsCanBreak(kind statement.ConstraintKind) bool {
+	return kind != statement.ConstraintForeignKey && kind != statement.ConstraintNotNull
 }
 
 // FactsAfter returns facts as they stand once sql has run: the generated
