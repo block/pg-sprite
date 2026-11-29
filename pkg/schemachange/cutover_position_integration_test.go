@@ -86,7 +86,12 @@ func TestSwapPositionIsReadAfterTheLockIsGranted(t *testing.T) {
 	writer, err := f.pool.Begin(t.Context())
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = writer.Rollback(context.WithoutCancel(t.Context())) })
-	_, err = writer.Exec(t.Context(), `INSERT INTO `+orders+` (qty, sku) VALUES (1, 'first')`)
+	// The writer's transaction first holds the table as maintenance does,
+	// which the swap leaves to its lock budget rather than waiting out, so
+	// the swap queues behind it; the writer's insert then goes ahead of
+	// the queued request, as a transaction already holding a lock the
+	// request waits on does.
+	_, err = writer.Exec(t.Context(), `LOCK TABLE `+orders+` IN SHARE UPDATE EXCLUSIVE MODE`)
 	require.NoError(t, err)
 
 	var wg sync.WaitGroup
