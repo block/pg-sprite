@@ -1465,13 +1465,28 @@ alike (`migrate.AdmitStoppedRun`, `migrate.AdmitPlanStoppedRun`, and
 `migrate.AdmitRowSecurityStoppedRun` are the checks it makes), and ends in the refusal the
 apply would give, at the point the apply gives it; the dry run of the stopped statement itself
 is not refused and shows the route against the table's current shape, while the apply resumes
-it through copy-and-swap. Three paths make no check, deliberately: `ALTER TYPE ... ADD VALUE`
+it through copy-and-swap. Two paths make no check, deliberately: `ALTER TYPE ... ADD VALUE`
 names a type and locks no table, and an enum label is not part of a table's shape, so it
 cannot change what a stopped run holds — the label is added and the stopped run still resumes
-and finishes; a reviewed plan's blocking drop of a partitioned table's index (under
+and finishes; and a reviewed plan's blocking drop of a partitioned table's index (under
 `--accept-blocking`) can never meet a stopped run, since copy-and-swap refuses a partitioned
-table before it builds anything; and a plan that creates its table runs only once the table
-is confirmed absent, so no run can be stopped on it.
+table before it builds anything.
+
+A plan that creates its table checks too. A run's source can be dropped while the run is
+stopped (`DROP TABLE ... CASCADE` takes the table and its write fence, not the shadow), and
+the run's row, its shadow, and any slot then describe a table that no longer exists. A desired
+file that creates a table of that name is refused with the same cause before anything is
+created, dry run and apply alike, as the row security doors refuse their own create. The
+refusal's detail names the way out: `pg-sprite discard SCHEMA.TABLE`
+(`schemachange.Runner.DiscardGone`, [below](#discarding-without-running-the-change)) takes the
+run by the table's name and drops its shadow, its slot and publication, and its row; the
+shadow may be the last copy of the rows the run copied, so rename it first to keep them. The
+file then creates the table. A `cutover` row is the exception: the discard refuses it, since
+no table is left to say whether its swap committed, and when it did the retained source
+(`_pgsprite_…_old`) is the table's rows before the change and the only copy left, so the
+detail says to keep it and to remove the run by hand once the catalog has been read. A host
+that routes this cause by its remedy reads `Plan.TableExists`: `false` is this case, where
+the stopped run cannot be resumed and only the discard clears it.
 
 **What `--restart` excludes.** It is a copy-and-swap acknowledgement, so it is an error —
 before any verdict, with nothing executed or discarded — on a statement the router sends

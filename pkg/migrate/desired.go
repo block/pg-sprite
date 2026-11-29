@@ -198,7 +198,11 @@ func (r DesiredResult) refused(ref verdict.Refusal, detail string) DesiredResult
 // free and the role can create in the schema, then runs the CREATE TABLE
 // and the index builds as brief bounded steps. An occupied name is a typed
 // [verdict.ReasonCreateCollision] refusal — the caller re-derives the plan
-// against the live catalog rather than assuming the occupant's shape.
+// against the live catalog rather than assuming the occupant's shape. A
+// copy-and-swap run stopped on a table of that name, whose source was
+// dropped while its checkpoint row and shadow stayed, refuses the create
+// with cause copy-and-swap-run-stopped before anything runs: the row
+// describes the dropped table, and a table created beside it would meet it.
 //
 // Plan-time admission is all-or-nothing: a plan that contains a
 // destructive statement without the request's destructive acknowledgement,
@@ -548,10 +552,11 @@ func (r DesiredResult) unproven(n int, err error) (DesiredResult, error) {
 // the point of use — and the executor's create path runs the CREATE TABLE
 // first and then the index builds, each as one brief bounded step.
 //
-// The result mirrors the convergence loop's shapes. An occupied target name
-// or a missing creation grant is a whole-plan refusal — nothing has
-// executed. Once steps start committing, semantics are committed-prefix: a
-// created table stays created when a later index build fails, the verdicts
+// The result mirrors the convergence loop's shapes. A copy-and-swap run
+// stopped on the table's name, an occupied target name, or a missing
+// creation grant is a whole-plan refusal — nothing has executed. Once
+// steps start committing, semantics are committed-prefix: a created table
+// stays created when a later index build fails, the verdicts
 // disclose exactly how far the create got, and a rerun re-derives the plan
 // against the live catalog — which now sees the table — and converges the
 // remainder through the alter loop.
@@ -561,6 +566,16 @@ func runCreate(ctx context.Context, pool *pgxpool.Pool, req DesiredRequest, repo
 		result.Outcome = verdict.OutcomeFailed
 		result.Detail = committedPrefixDetail(0, len(report.Statements), stoppedBeforeVerdict)
 		return result, err
+	}
+	// INV: ST-2 — the stopped run's row is read before anything is created,
+	// so the create never builds a table beside a row that describes
+	// another one.
+	refused, held, err := refuseCreateOverStoppedRun(ctx, pool, report)
+	if err != nil {
+		return stopBefore(err)
+	}
+	if held {
+		return refused, nil
 	}
 	at, err := preflight.CheckTableAbsent(ctx, pool, req.Schema, report.Table)
 	if preflight.IsNameOccupied(err) {

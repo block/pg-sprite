@@ -1241,7 +1241,10 @@ table while the catalog shows the run's shadow or retained source. Every other d
 on the table reads the row the same way before it does: `refuseOverStoppedRun` for an index
 rename, the accepted blocking passthrough, and a reviewed plan's index drop;
 `refuseEmptyPlanOverStoppedRun` for an empty plan in `RunDesired` and
-`RunDesiredWithRowSecurity`; `RunRowSecurity`, `RunReviewedRowSecurity`, and
+`RunDesiredWithRowSecurity`; `refuseCreateOverStoppedRun` for a desired plan that creates its
+table, whose name a run stopped on a table since dropped still holds with its row and shadow
+(`TestRunDesiredRefusesToCreateATableOverAStoppedCopySwapRun`);
+`RunRowSecurity`, `RunReviewedRowSecurity`, and
 `RunReviewedCreateWithRowSecurity` before a row security file's atomic change, which read the
 row under the table's lock (LK-1), taken first and never waited for, so no run starts on the
 table between the read and the change's commit
@@ -1251,9 +1254,8 @@ table since dropped refuses a create at the name
 `AdmitPlanStoppedRun`, and `AdmitRowSecurityStoppedRun` in the dry runs, which end in the
 refusal the apply gives. The row security executors read no row themselves: a host reaches them
 through the migrate doors. `ALTER TYPE ... ADD VALUE` is exempt: it locks no table and changes
-nothing in a table's model; so is a reviewed plan's blocking drop of a partitioned table's
-index, since no copy-and-swap run can stop on a partitioned table; and so is a desired plan that
-creates its table, which runs only once the executing session finds the table absent.
+nothing in a table's model; and so is a reviewed plan's blocking drop of a partitioned table's
+index, since no copy-and-swap run can stop on a partitioned table.
 `TestEveryDoorChecksForAStoppedRunBeforeItExecutes` walks the package's source from every exported
 function and fails on a path to an executor call, a copy-and-swap `Runner`, or a desired plan
 reported converged that passes none of these checks and is not one of these exemptions. The walk
