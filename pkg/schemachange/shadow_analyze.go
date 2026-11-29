@@ -2,6 +2,7 @@ package schemachange
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/jackc/pgx/v5"
@@ -25,18 +26,63 @@ type ShadowStatistics struct {
 	Err error
 }
 
-// analyzeShadowStatistics runs analyzeShadow and records its outcome. A
-// failed ANALYZE does not stop the run: the shadow's rows are verified and
-// the swap is as correct without statistics as with them, so the outcome
-// rides on Result for the caller to report. A failure the run cannot go on
-// from — a lost table lock, a cancelled context — stops the next step,
-// which meets the same cause.
-func (r *Runner) analyzeShadowStatistics(ctx context.Context, pool *pgxpool.Pool, lock *dbconn.TableLockSession, state *runState) {
-	if err := analyzeShadow(ctx, pool, lock, state.built, r.opts.Shadow); err != nil {
-		state.statistics = &ShadowStatistics{Err: err}
-		return
+// analyzeShadowStatistics runs analyzeShadow and records its outcome. An
+// ANALYZE that ran out of its budgets or that the server rejected does not
+// stop the run: the shadow's rows are verified and the swap is as correct
+// without statistics as with them, so the outcome rides on Result for the
+// caller to report. A failure the run cannot go on from is returned
+// instead (analyzeStopsRun), so the run stops on the ANALYZE's own cause.
+func (r *Runner) analyzeShadowStatistics(ctx context.Context, pool *pgxpool.Pool, lock *dbconn.TableLockSession, state *runState) error {
+	err := analyzeShadow(ctx, pool, lock, state.built, r.opts.Shadow)
+	if err == nil {
+		state.statistics = &ShadowStatistics{Analyzed: true}
+		return nil
 	}
-	state.statistics = &ShadowStatistics{Analyzed: true}
+	if analyzeStopsRun(ctx, lock.Err(), err) {
+		return err
+	}
+	state.statistics = &ShadowStatistics{Err: err}
+	return nil
+}
+
+// analyzeStopsRun reports whether the ANALYZE failed for a cause the run
+// cannot go on from: a refusal — the table lock unconfirmed or held
+// elsewhere, or the shadow replaced under its name — a lost table lock
+// (lockErr), or the run's context ended. Every one of these would stop the
+// next step too; returning it here keeps the ANALYZE's own diagnosis.
+func analyzeStopsRun(ctx context.Context, lockErr, err error) bool {
+	if _, ok := errors.AsType[*RefusalError](err); ok {
+		return true
+	}
+	if lockErr != nil {
+		return true
+	}
+	return ctx.Err() != nil
+}
+
+// finishedSwapStatistics reports the planner statistics of the table an
+// earlier run swapped in, for a run that only finishes that swap and so
+// made no ANALYZE of its own. The table is the relation proven as the
+// shadow, now under the source's name. A table that has never been
+// analyzed or vacuumed (reltuples -1) is reported as not analyzed, so the
+// caller names the ANALYZE to run; one that has been is nil, since this
+// run cannot say who analyzed it. A read that fails is reported as not
+// analyzed too: telling the operator to run an ANALYZE the table may not
+// need costs a sample, and the reverse leaves it without statistics.
+func finishedSwapStatistics(ctx context.Context, db dbconn.RowQuerier, relation uint32) *ShadowStatistics {
+	var reltuples float64
+	err := db.QueryRow(ctx, `
+		SELECT c.reltuples
+		FROM pg_catalog.pg_class c
+		WHERE c.oid OPERATOR(pg_catalog.=) $1`, relation).Scan(&reltuples)
+	switch {
+	case err != nil:
+		return &ShadowStatistics{Err: fmt.Errorf("read the statistics of relation %d: %w", relation, err)}
+	case reltuples < 0:
+		return &ShadowStatistics{Err: fmt.Errorf("relation %d has never been analyzed", relation)}
+	default:
+		return nil
+	}
 }
 
 // analyzeShadow runs a whole-table ANALYZE of the built shadow, in one

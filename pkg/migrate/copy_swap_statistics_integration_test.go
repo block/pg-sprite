@@ -163,6 +163,30 @@ func TestCopyAndSwapLiveRetypeLeavesTheNewTableAnalyzed(t *testing.T) {
 	assertSwappedTableAnalyzed(t, f)
 }
 
+// The ANALYZE runs on the shadow before the swap, not on the live table
+// after it: when the run saves cutover, just before it swaps, the shadow
+// already carries the row count. An ANALYZE moved after the swap leaves the
+// table with the same statistics in the end, so only this check tells the
+// two placements apart.
+func TestCopyAndSwapAnalyzesTheShadowBeforeTheCutoverSave(t *testing.T) {
+	f := newCopySwapFixture(t)
+	f.createUnvacuumedOrders(t)
+	shadow := schemachange.ShadowName(f.schema, "orders")
+	opts := f.options()
+	atCutover := float64(-2)
+	opts.CopySwap.OnCheckpoint = func(ctx context.Context, cp checkpoint.Checkpoint) error {
+		if cp.Phase == checkpoint.PhaseCutover {
+			atCutover = f.reltuples(t, shadow)
+		}
+		return nil
+	}
+
+	_, err := f.run(t, `ALTER TABLE {schema}.orders ALTER COLUMN amount TYPE bigint`, opts)
+	require.NoError(t, err)
+
+	assert.InDelta(t, 5000, atCutover, 1, "the shadow was analyzed before the run saved cutover")
+}
+
 // An ANALYZE that cannot run does not stop the swap: the shadow's rows are
 // verified either way, and statistics are the planner's, not the data's.
 // Here another session holds SHARE UPDATE EXCLUSIVE on the shadow, as a

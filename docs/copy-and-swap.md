@@ -333,7 +333,9 @@ minutes, and on a table with `autovacuum_enabled = false` (a storage parameter t
 is never. So once the verification pass and the cutover gate have passed, pg-sprite runs a
 whole-table `ANALYZE` on the shadow, before the swap. `ANALYZE` only reads a sample of the
 shadow and blocks neither the copy's writes, a live run's catch-up, nor anything on the
-source, and the per-column and extended statistics targets the shadow carries over from the
+source. In a `--block-writes` run the source's writes are fenced until the swap, so the
+fence lasts as long as the `ANALYZE` too: up to the lock and statement budgets (3 s and
+30 s) longer. The per-column and extended statistics targets the shadow carries over from the
 source are already set, so it samples as the source would be sampled. The statistics belong
 to the shadow's relation, which the swap renames to the source's name, so the planner has the
 row count, per-column statistics, and extended statistics data the moment the swap commits.
@@ -344,8 +346,15 @@ columns the statement retyped (an empty list for a statement that retyped none; 
 `ANALYZE` that cannot run within the run's lock and statement budgets — another `ANALYZE` or
 a `VACUUM` holding the shadow, say — does not stop the run or the swap: the swap goes ahead,
 `refreshed` is `false`, `pending` names the `ANALYZE` to run on the table, and `detail` says
-the new table has no planner statistics. A run that only finished a swap an earlier run
-committed reports no `statistics_refresh`; the run that made the swap made the `ANALYZE`.
+the new table has no planner statistics. Run it as the table's owner: the server skips a
+table the caller does not own with only a warning, which leaves it without statistics.
+A lost table lock or a shadow replaced under its name stops the run instead, with that cause.
+
+A run that only finished a swap an earlier run committed made no `ANALYZE` of its own. It
+reads the swapped-in table's row count instead, and reports `pending` when the table has
+never been analyzed (or when the read fails); otherwise it reports no `statistics_refresh`.
+An absent `statistics_refresh` means the run says nothing about the table's statistics, not
+that the table has them; read the field, not the end of `detail`, which is prose.
 
 The old table is dropped once the swap commits. Add `--keep-old` to keep it under its `_old`
 name for a rollback window; you drop it yourself when the window ends.

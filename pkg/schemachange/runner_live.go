@@ -170,7 +170,9 @@ func (r *Runner) fillLive(ctx context.Context, pool *pgxpool.Pool, lock *dbconn.
 	// The ANALYZE runs while the capture still applies the stream, so the
 	// changes that arrive meanwhile stay off the drain the swap runs under
 	// its lock.
-	r.analyzeShadowStatistics(ctx, pool, lock, state)
+	if err := r.analyzeShadowStatistics(ctx, pool, lock, state); err != nil {
+		return CutoverReady{}, report, err
+	}
 	return ready, report, nil
 }
 

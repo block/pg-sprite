@@ -701,9 +701,9 @@ func TestCopySwapVerdictCarriesTheVerificationFigures(t *testing.T) {
 // statistics_refresh object the native retype path reports. A statement
 // that retyped no column still had its new table analyzed, and its JSON
 // names an empty list of columns rather than null; a refresh that did not
-// run names the ANALYZE of the table under the source's name; and a run
-// that only finished an earlier run's swap made no ANALYZE and reports
-// none.
+// run names the ANALYZE of the table under the source's name, to be run as
+// its owner; and a run that only finished an earlier run's swap, whose
+// table has been analyzed, reports none.
 func TestCopySwapVerdictCarriesTheShadowStatistics(t *testing.T) {
 	done := checkpoint.Checkpoint{Phase: checkpoint.PhaseDone}
 	shadow := schemachange.Proof{Schema: "billing", SourceTable: "Order Lines"}
@@ -730,7 +730,7 @@ func TestCopySwapVerdictCarriesTheShadowStatistics(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, &verdict.StatisticsRefresh{Columns: []string{"id"}, Pending: `ANALYZE "billing"."Order Lines"`},
 		v.StatisticsRefresh)
-	assert.Contains(t, v.Detail, `; the new table was not analyzed before the swap and has no planner statistics: run ANALYZE "billing"."Order Lines"`)
+	assert.Contains(t, v.Detail, `; the new table was not analyzed before the swap and has no planner statistics: run ANALYZE "billing"."Order Lines" as the table's owner`)
 
 	v, err = copySwapOutcome(parseCopySwapStatement(t), holdSlot, schemachange.Result{
 		Checkpoint: done, Shadow: shadow, FinishedEarlierSwap: true,

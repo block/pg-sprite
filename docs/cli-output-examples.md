@@ -578,8 +578,10 @@ reports the `ANALYZE` the run made of the new table before the swap, in the
 shape a native type change reports its refresh: `columns` the statement
 retyped (an empty list when it retyped none), `refreshed`, and, when the
 `ANALYZE` could not run within its budgets, `pending`, the `ANALYZE` still to
-run; the swap goes ahead either way. A run that only finished an earlier run's
-swap leaves it out
+run as the table's owner; the swap goes ahead either way. A run that only
+finished an earlier run's swap reports `pending` when the table has never
+been analyzed and leaves it out otherwise, so an absent field says nothing
+about the table's statistics
 ([copy-and-swap.md](copy-and-swap.md#run-it)):
 
 ```console
