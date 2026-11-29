@@ -873,7 +873,14 @@ to hold either table while its capture still applies the stream, for at most the
 timeouts and backoffs together, and stops before its row says `cutover` with
 `executor.LingeringHolderError` when a holder outlasts that
 (`TestRunnerStopsALiveCutoverWithoutQueueingWritesBehindAReader`,
-`TestRunnerCutsOverOnceAReaderEndsMidWait`); in `pkg/copier` and `pkg/checksum`, every statement on the caller's
+`TestRunnerCutsOverOnceAReaderEndsMidWait`); `pkg/migrate` hands a copy-and-swap run's one
+`CopySwapOptions.LockTimeout` (the CLI's `--lock-timeout`) to every step that locks the source,
+the shadow, or the retained source — the shadow build, the write fence, each copy, verification,
+and flush transaction, the gate, the inspections, each cutover attempt, and the old-table drop —
+and refuses one not shorter than those steps' `statement_timeout` before anything is read, so a
+lowered budget bounds the old-table drop as it bounds the swap
+(`TestCopySwapLockTimeoutReachesEveryStep`,
+`TestCopyAndSwapOldTableDropGivesWayWithinTheRunsLockTimeout`); in `pkg/copier` and `pkg/checksum`, every statement on the caller's
 pool — chunk copy, resume clear, progress measurement, chunk cut, digest, repair — runs inside a
 transaction that sets its own `lock_timeout` and `statement_timeout` before reading, so a pool
 built without `pkg/dbconn`'s session defaults still bounds every lock wait (a cut queued behind

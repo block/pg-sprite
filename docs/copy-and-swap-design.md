@@ -658,7 +658,7 @@ While a run waits, its tracker carries `detail.lock_holder_wait` naming the hold
 **The budget is the operator's.** `LockAttempts` (1 to `schemachange.MaxLockAttempts`, 10;
 default 5) and the cutover's `lock_timeout` (default 3 s, shorter than the swap's
 `statement_timeout`, which a lock wait would otherwise hit first and end the attempts unretried)
-reach the swap from `migrate.CopySwapOptions.CutoverLockAttempts` and `CutoverLockTimeout`, and on
+reach the swap from `migrate.CopySwapOptions.CutoverLockAttempts` and `LockTimeout`, and on
 the CLI from `--cutover-attempts` and the shared `--lock-timeout`, the same lock budget every
 native step runs under. They set both the live run's window and each attempt's wait, so one pair
 of numbers says how long a reader-blocked cutover lasts: 2 × 1 s plus a 0.5 s backoff stops one in
@@ -685,8 +685,21 @@ the stream would go unconfirmed for the whole wait and every change of it would 
 drain under `ACCESS EXCLUSIVE`. Restarting the capture between attempts would keep it running but
 reopens the stream per attempt for no gain over waiting before the capture ends.
 
+**One lock timeout for the whole run.** `LockTimeout` is not the cutover's alone: `pkg/migrate`
+hands the same value to every step of the run that locks the source, the shadow, or the retained
+source — `RunOptions.Shadow` (the shadow build, the write fence's install and removal, the gate,
+the inspections, and the old-table drop), `Copier` (unless the host set the copier's own),
+`Checksum`, `Applier`, and `Cutover` — so a run told to give way after one second does so at the
+old-table drop as at the swap, and each such stop leaves the row for the next run to resume. Zero
+keeps every step's own default. The engine's own objects keep their bounds: the checkpoint table,
+the advisory table lock, and the slot conflict with no application session, and `CREATE
+PUBLICATION … FOR TABLE` takes `SHARE UPDATE EXCLUSIVE`, which no reader or writer conflicts
+with, under the pool's session `lock_timeout`, which the CLI sets from the same flag.
+
 **Where enforced.** `pkg/schemachange` (`awaitSwapLocks`, `Runner.awaitCutoverLocks`, and the
-budget's bounds in `CutoverOptions.validate`) over `pkg/executor` (`AwaitAccessExclusive`); LK-2.
+budget's bounds in `CutoverOptions.validate`) over `pkg/executor` (`AwaitAccessExclusive`); the
+run-wide lock timeout in `pkg/migrate` (`CopySwapOptions.runOptions`, and its bounds in
+`validateLockBudgets`); LK-2.
 
 ## Live verification
 
