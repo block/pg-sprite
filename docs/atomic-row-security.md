@@ -34,9 +34,11 @@ if err != nil {
 
 The executors read no copy-and-swap checkpoint row. A host whose tables a
 copy-and-swap run may also change calls `migrate.RunRowSecurity` instead
-(`migrate.RunReviewedRowSecurity` for a reviewed sequence), as `migrate --desired`
-does: it takes the table's lock that a copy-and-swap run holds, never waiting for
-it, refuses the change over a stopped run, and then runs the same executor
+(`migrate.RunReviewedRowSecurity` for a reviewed sequence, and
+`migrate.RunReviewedCreateWithRowSecurity` for a reviewed create of an absent
+table), as `migrate --desired` does: it takes the table's lock that a
+copy-and-swap run holds, never waiting for it, refuses the change over a
+stopped run, and then runs the same executor
 ([stopped runs](schemabot-integration.md#a-stopped-run-holds-its-table)).
 
 `StatementTimeout` also caps the entire attempt. There is no approval token or
@@ -211,6 +213,16 @@ and the run does not converge that table in its place. The table does not
 exist yet, so the comparison holds no lock on it. A table created at the name
 after the comparison makes the `CREATE TABLE` fail, and the run refuses as a
 `create-collision`, leaving that table untouched.
+
+A host whose tables a copy-and-swap run may also change passes the same
+reviewed sequence to `migrate.RunReviewedCreateWithRowSecurity` instead. It
+takes the advisory table lock a copy-and-swap run holds, keyed on the table's
+name so it is taken before the table exists, never waiting for it, and reads
+the checkpoint row under it. A row that a stopped run left for the name, such
+as one whose table was dropped outside pg-sprite, refuses the create with
+cause `copy-and-swap-run-stopped`; the run's shadow or slot may still stand.
+The table is owned by `Options.CreateOwner`, which must be the owner the
+preview used.
 
 The owner is not part of the compared SQL. Pass the same `createOwner` to the
 preview and the run: the table's owner bypasses its policies unless they are

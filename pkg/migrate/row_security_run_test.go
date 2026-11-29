@@ -73,6 +73,9 @@ func TestRunRowSecurityRejectsWhatItCannotHonourBeforeAnyDatabaseWork(t *testing
 			v, err = RunReviewedRowSecurity(t.Context(), nil, tc.req, nil, tc.opts)
 			require.ErrorIs(t, err, tc.want)
 			assert.Equal(t, verdict.Outcome(""), v.Outcome, "nothing reached the table")
+			v, err = RunReviewedCreateWithRowSecurity(t.Context(), nil, tc.req, nil, tc.opts)
+			require.ErrorIs(t, err, tc.want)
+			assert.Equal(t, verdict.Outcome(""), v.Outcome, "nothing reached the table")
 		})
 	}
 }

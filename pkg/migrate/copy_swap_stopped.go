@@ -239,12 +239,13 @@ func AdmitPlanStoppedRun(ctx context.Context, pool *pgxpool.Pool, report plan.Re
 }
 
 // AdmitRowSecurityStoppedRun is the dry run's forecast of the check
-// [RunRowSecurity] and [RunReviewedRowSecurity] make for a desired file's
-// row security change on schema.table, which runs in one transaction of
-// its own: no statement of a stopped copy-and-swap run is among its
-// changes, so a run stopped on the table refuses it, and nothing runs. The
-// row is read without the table's lock; the run reads it again under the
-// lock.
+// [RunRowSecurity], [RunReviewedRowSecurity], and
+// [RunReviewedCreateWithRowSecurity] make for a desired file's row security
+// change on schema.table, which runs in one transaction of its own, the
+// table's create included: no statement of a stopped copy-and-swap run is
+// among its changes, so a run stopped on the table refuses it, and nothing
+// runs. The row is read without the table's lock; the run reads it again
+// under the lock.
 func AdmitRowSecurityStoppedRun(ctx context.Context, pool *pgxpool.Pool, schema, table string) (verdict.Verdict, bool, error) {
 	stopped, err := findStoppedRun(ctx, pool, schema, table)
 	if err != nil {

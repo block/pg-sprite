@@ -130,8 +130,9 @@ type Options struct {
 	// ADD PRIMARY KEY, or ADD UNIQUE on a partitioned table, or an ADD
 	// FOREIGN KEY on one before PostgreSQL 18, takes the parent's table lock
 	// on a session of its own, and so does a row security change through
-	// [RunRowSecurity] or [RunReviewedRowSecurity]. It must reach the database the pool was
-	// dialed with, which the run proves before it opens anything; a run that
+	// [RunRowSecurity], [RunReviewedRowSecurity], or
+	// [RunReviewedCreateWithRowSecurity]. It must reach the database the
+	// pool was dialed with, which the run proves before it opens anything; a run that
 	// needs it and finds it unset
 	// returns [ErrConnectionRequired]. The CLI always sets it. A statement
 	// that needs no dedicated session never reads it.

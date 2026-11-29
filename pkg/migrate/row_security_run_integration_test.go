@@ -15,6 +15,7 @@ import (
 	"github.com/block/pg-sprite/pkg/checkpoint"
 	"github.com/block/pg-sprite/pkg/dbconn"
 	"github.com/block/pg-sprite/pkg/executor"
+	"github.com/block/pg-sprite/pkg/schemachange"
 	"github.com/block/pg-sprite/pkg/statement"
 	"github.com/block/pg-sprite/pkg/verdict"
 )
@@ -248,5 +249,126 @@ func TestRunRowSecurityAddsThePolicyOnAPoolOfOneConnection(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, verdict.OutcomeExecuted, v.Outcome, "%s: %s", v.Reason, v.Detail)
 	assert.Empty(t, v.ExecutedSQL, "the file already matches")
+	f.requireTableLockFree(t)
+}
+
+// previewOrdersCreate is the reviewed sequence for creating the absent
+// orders table of the desired file above with its row security: the table
+// and index statements and then the row security, as the create would run
+// them.
+func (f copySwapFixture) previewOrdersCreate(t *testing.T) []string {
+	t.Helper()
+	require.False(t, f.relationExists(t, "orders"), "the create is previewed for an absent table")
+	plan, err := executor.PreviewDesiredCreateWithRowSecurity(t.Context(), f.pool, f.schema, "",
+		f.ordersReadersRequest(t).Desired, f.rowSecurityOptions().Budget.Brief)
+	require.NoError(t, err)
+	return plan.Statements
+}
+
+// With no orders table and no run on its name, the reviewed create runs the
+// previewed sequence in one transaction under orders' table lock: the
+// table, its index, and its row security commit together, and the lock is
+// let go once it commits.
+func TestRunReviewedCreateWithRowSecurityCreatesTheTableWithItsPolicy(t *testing.T) {
+	f := newCopySwapFixture(t)
+	reviewed := f.previewOrdersCreate(t)
+	target := pgx.Identifier{f.schema, "orders"}.Sanitize()
+	// The file's table and index statements run first, qualified into the
+	// fixture's schema as the parser deparses them; the row security is
+	// then rendered from the desired catalog, as for an existing table.
+	require.Equal(t, []string{
+		"CREATE TABLE " + f.schema + ".orders (id bigserial PRIMARY KEY, qty int NOT NULL, note text, sku text)",
+		"CREATE INDEX orders_qty_idx ON " + f.schema + ".orders USING btree (qty)",
+		"ALTER TABLE " + target + " ENABLE ROW LEVEL SECURITY",
+		"ALTER TABLE " + target + " NO FORCE ROW LEVEL SECURITY",
+		`CREATE POLICY "readers" ON ` + target + `
+    AS PERMISSIVE FOR SELECT TO PUBLIC
+    USING (true)`,
+	}, reviewed)
+
+	v, err := RunReviewedCreateWithRowSecurity(t.Context(), f.pool, f.ordersReadersRequest(t), reviewed, f.rowSecurityOptions())
+	require.NoError(t, err)
+	assert.Equal(t, verdict.OutcomeExecuted, v.Outcome, "%s: %s", v.Reason, v.Detail)
+	assert.True(t, v.TableCreated)
+	assert.Equal(t, f.schema+".orders", v.Table)
+	assert.Equal(t, reviewed, v.ExecutedSQL)
+	enabled, policies := f.ordersRowSecurity(t, f.pool)
+	assert.True(t, enabled)
+	assert.Equal(t, []string{"readers"}, policies)
+	assert.True(t, f.relationExists(t, "orders_qty_idx"))
+	f.requireTableLockFree(t)
+}
+
+// The retype of qty stopped in verifying, and then orders was dropped
+// outside pg-sprite. The shadow's id default reads orders' owned sequence,
+// so the drop needs CASCADE, which takes that default and leaves the shadow
+// standing. The table is gone, but its checkpoint row still records the
+// stopped run, so the name is not free of the run: the reviewed create,
+// though it matches the preview, is refused with copy-and-swap-run-stopped,
+// read under the table's lock, and nothing is created. The row is left for
+// the operator to finish or discard.
+func TestRunReviewedCreateWithRowSecurityRefusesOverAStoppedRunOnADroppedTable(t *testing.T) {
+	f := newCopySwapFixture(t)
+	f.createOrders(t)
+	f.stopRetypeAtVerifying(t)
+	f.exec(t, `DROP TABLE {schema}.orders CASCADE`)
+	shadow := schemachange.ShadowName(f.schema, "orders")
+	require.True(t, f.relationExists(t, shadow), "the stopped run's shadow outlives the drop")
+	reviewed := f.previewOrdersCreate(t)
+
+	v, err := RunReviewedCreateWithRowSecurity(t.Context(), f.pool, f.ordersReadersRequest(t), reviewed, f.rowSecurityOptions())
+	require.NoError(t, err, "a refusal is a verdict, not an error")
+	f.requireStoppedRunRefusal(t, v)
+	assert.False(t, v.TableCreated)
+	assert.Empty(t, v.ExecutedSQL)
+
+	assert.False(t, f.relationExists(t, "orders"), "nothing was created")
+	assert.True(t, f.relationExists(t, shadow), "the stopped run is left as it was")
+	assert.Equal(t, checkpoint.PhaseVerifying, f.inspectRow(t).Phase, "the stopped run is left as it was")
+	f.requireTableLockFree(t)
+}
+
+// Another session holds the table lock on the name orders, as a
+// copy-and-swap run, a discard, or another row security change does while
+// it works. The lock is keyed on the name, so the reviewed create takes it
+// before the table exists and stops at once, without waiting: a failed
+// verdict, the held lock's error naming the holder, and nothing created.
+func TestRunReviewedCreateWithRowSecurityStopsAtOnceWhileTheTableLockIsHeld(t *testing.T) {
+	f := newCopySwapFixture(t)
+	reviewed := f.previewOrdersCreate(t)
+	holder, err := dbconn.AcquireTableLock(t.Context(), f.cfg, f.schema, "orders")
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, holder.Release(context.WithoutCancel(t.Context()))) })
+
+	ctx, cancel := context.WithTimeout(t.Context(), lockHeldBound)
+	defer cancel()
+	v, err := RunReviewedCreateWithRowSecurity(ctx, f.pool, f.ordersReadersRequest(t), reviewed, f.rowSecurityOptions())
+
+	held, ok := errors.AsType[*dbconn.TableLockHeldError](err)
+	require.True(t, ok, "want the held lock's error, got %v", err)
+	assert.Equal(t, holder.BackendPID(), held.Holder.PID)
+	assert.Equal(t, verdict.OutcomeFailed, v.Outcome, v.Detail)
+	assert.Equal(t, string(executor.CodeExecutionFailed), v.Code)
+	assert.Equal(t, f.schema+".orders", v.Table)
+	assert.Empty(t, v.ExecutedSQL)
+	assert.False(t, f.relationExists(t, "orders"), "nothing was created")
+}
+
+// A review that leaves out the readers policy no longer describes the
+// create: the executor compares the whole sequence under the table's lock
+// before any target DDL and fails as row-security-plan-changed, so neither
+// the table nor its policy is created, and the lock is let go.
+func TestRunReviewedCreateWithRowSecurityRefusesADifferentReview(t *testing.T) {
+	f := newCopySwapFixture(t)
+	previewed := f.previewOrdersCreate(t)
+	withoutPolicy := previewed[:len(previewed)-1]
+
+	v, err := RunReviewedCreateWithRowSecurity(t.Context(), f.pool, f.ordersReadersRequest(t), withoutPolicy, f.rowSecurityOptions())
+	require.ErrorIs(t, err, executor.ErrRowSecurityPlanChanged)
+	assert.Equal(t, verdict.OutcomeFailed, v.Outcome, v.Detail)
+	assert.Equal(t, string(executor.CodeRowSecurityPlanChanged), v.Code)
+	assert.False(t, v.TableCreated)
+	assert.Empty(t, v.ExecutedSQL)
+	assert.False(t, f.relationExists(t, "orders"), "nothing was created")
 	f.requireTableLockFree(t)
 }
