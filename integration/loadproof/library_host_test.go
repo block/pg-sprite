@@ -12,6 +12,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/require"
 
+	"github.com/block/pg-sprite/internal/bytesize"
 	"github.com/block/pg-sprite/pkg/checkpoint"
 	"github.com/block/pg-sprite/pkg/copier"
 	"github.com/block/pg-sprite/pkg/dbconn"
@@ -147,7 +148,9 @@ func newHost(t *testing.T, c config, alter string) host {
 	t.Cleanup(pool.Close)
 	st, err := statement.ParseOne(alter)
 	require.NoError(t, err)
-	free, err := parseFreeDisk(c.FreeDisk)
+	// The binary proof hands LOAD_PROOF_FREE_DISK to --free-disk; reading it
+	// with the flag's own parser gives migrate.Run the same byte count.
+	free, err := bytesize.Parse(c.FreeDisk)
 	require.NoError(t, err, "LOAD_PROOF_FREE_DISK")
 	store, err := checkpoint.NewStore(pool, checkpoint.Options{})
 	require.NoError(t, err)
