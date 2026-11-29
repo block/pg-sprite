@@ -361,9 +361,10 @@ Without `--copy-and-swap` the same command is refused with
 carry is refused the same way, with every shape the table has listed in one
 refusal (`causes` in `--json`), each with the objects behind it and what to do
 next; `migrate --desired --json` carries the same `causes` on a plan it refuses
-whole for the table's shape. A live run refused for its shape also lists the
-server settings it would be refused for once the shape passes, such as
-`wal_level`, marked `"advisory": true`
+whole for the table's shape. A live run refused for its shape, and a
+`migrate --desired` plan refused for it, also list the server settings the run
+would be refused for once the shape passes, such as `wal_level`, marked
+`"advisory": true`
 ([copy-and-swap.md](copy-and-swap.md#what-each-run-needs)).
 A live run needs `wal_level=logical`;
 `--block-writes SCHEMA.TABLE` runs without it by blocking the table's writes

@@ -9,6 +9,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/block/pg-sprite/pkg/executor"
+	"github.com/block/pg-sprite/pkg/plan"
 	"github.com/block/pg-sprite/pkg/preflight"
 	"github.com/block/pg-sprite/pkg/statement"
 	"github.com/block/pg-sprite/pkg/verdict"
@@ -35,6 +36,30 @@ func copySwapRunPreflightVerdict(ctx context.Context, pool *pgxpool.Pool, st sta
 		return v, nil
 	}
 	return previewCopySwapEnvironment(ctx, pool, v, st.Schema(), st.Table(), o.environment().LogicalDecoding)
+}
+
+// refuseCopySwapRunPlan is refuseCopySwapPlan for desired-state admission
+// and its dry run: a plan refused for its table's shape also lists, after
+// the shape causes, the advisory environment causes a live [Run] lists
+// beside the same refusal, and its detail names them the same way.
+// Desired-state execution takes no block-writes acknowledgement, so its
+// run always decodes WAL and is always previewed.
+func refuseCopySwapRunPlan(ctx context.Context, pool *pgxpool.Pool, report plan.Report, first int, preflightErr error, r verdict.Refusal, detail string) (DesiredResult, error) {
+	refusal, err := refuseCopySwapPlan(report, first, preflightErr, r, detail)
+	if err != nil {
+		return DesiredResult{}, err
+	}
+	if len(refusal.Causes) == 0 {
+		return refusal, nil
+	}
+	previewed, err := previewCopySwapEnvironment(ctx, pool,
+		verdict.Verdict{Causes: refusal.Causes, Detail: detail}, report.Schema, report.Table, true)
+	if err != nil {
+		return DesiredResult{}, err
+	}
+	refusal.Causes = previewed.Causes
+	refusal.Detail = copySwapPlanRefusalDetail(report, first, previewed.Detail)
+	return refusal, nil
 }
 
 // PreviewCopySwapEnvironment adds to a refusal [AdmitCopySwapPartitioning]

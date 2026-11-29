@@ -203,7 +203,8 @@ preflight refuses whole at admission for its table's shape (`migrate --desired`,
 `--dry-run` for a table in a partition or inheritance tree, and `migrate.RunDesired`) carries
 the same `causes` on its result, in the same shape, and so does a desired result whose
 statement the preflight refused for its shape during execution. On a live run (one that
-decodes WAL), the imperative front door follows the shape causes with the environment causes
+decodes WAL, which every desired-state run is), both front doors, and their dry runs, follow
+the shape causes with the environment causes
 `preflight.PreviewCopySwapEnvironment` finds, each marked `"advisory": true`: the
 `copy-and-swap-logical-decoding-unavailable`, `copy-and-swap-slot-collision`, and
 `copy-and-swap-slot-headroom` facts, read from settings and the replication views without

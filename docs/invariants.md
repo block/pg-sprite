@@ -1662,7 +1662,8 @@ table in a partition or inheritance tree through `preflight.CheckCopySwapPartiti
 `migrate.AdmitCopySwapPartitioning` and `migrate.AdmitPlanCopySwapPartitioning` call: the
 same catalog facts and the same `CheckCopySwapShape` decision, minting no proof, so it too is a
 read-only surface rather than a second enforcement. Beside a copy-and-swap shape refusal of a
-live run, `migrate.Run` and the imperative dry run (`migrate.PreviewCopySwapEnvironment`)
+live run, `migrate.Run` and the imperative dry run (`migrate.PreviewCopySwapEnvironment`),
+and desired-state admission and its dry run (`migrate.AdmitPlanCopySwapPartitioning`),
 list the logical-decoding facts `preflight.PreviewCopySwapEnvironment` reads from settings and
 the replication views, without the shape proof and without a lock on any relation, each marked
 `advisory`: it mints nothing and decides nothing, and `CheckCopySwapEnvironment` still decides
