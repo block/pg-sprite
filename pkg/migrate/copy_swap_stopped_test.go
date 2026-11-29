@@ -4,12 +4,16 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/block/pg-sprite/pkg/checkpoint"
+	"github.com/block/pg-sprite/pkg/schemachange"
+	"github.com/block/pg-sprite/pkg/statement"
 )
 
-// stoppedRetype is a copy-and-swap run of a retype stopped in verifying,
-// before its swap, where a restart could still discard it.
+// stoppedRetype is a copy-and-swap run of a retype that blocked the
+// table's writes — its row names no slot or publication — stopped in
+// verifying, before its swap, where a restart could still discard it.
 var stoppedRetype = stoppedRun{
 	cp: checkpoint.Checkpoint{
 		Statement: `ALTER TABLE shop.orders ALTER COLUMN qty TYPE bigint`,
@@ -20,10 +24,14 @@ var stoppedRetype = stoppedRun{
 
 // The declarative door's remedy is a command that runs: resuming the
 // stopped statement needs the copy-and-swap route opened, and without
-// --copy-and-swap the resume is refused copy-and-swap-not-enabled.
+// --copy-and-swap the resume is refused copy-and-swap-not-enabled; a run
+// that blocked writes is resumed only with --block-writes too, which the
+// imperative door takes.
 func TestDesiredRunStoppedDetailNamesTheFlagThatOpensTheRoute(t *testing.T) {
-	detail := desiredRunStoppedDetail("the live table matches the desired schema", "shop", "orders", stoppedRetype)
-	assert.Contains(t, detail, "migrate --alter and --copy-and-swap")
+	detail := desiredRunStoppedDetail("the live table matches the desired schema", "shop", "orders", stoppedLiveRetype)
+	assert.Contains(t, detail, "run that statement again with migrate --alter and --copy-and-swap to finish it")
+	detail = desiredRunStoppedDetail("the live table matches the desired schema", "shop", "orders", stoppedRetype)
+	assert.Contains(t, detail, "run that statement again with migrate --alter, --copy-and-swap, and --block-writes shop.orders to finish it")
 }
 
 // The restart is offered only to a statement that can route to
@@ -32,4 +40,76 @@ func TestDesiredRunStoppedDetailNamesTheFlagThatOpensTheRoute(t *testing.T) {
 func TestStoppedRunDetailOffersTheRestartOnlyToARestartableStatement(t *testing.T) {
 	assert.Contains(t, stoppedRunDetail("shop.orders", stoppedRetype, true), "--restart SCHEMA.TABLE")
 	assert.NotContains(t, stoppedRunDetail("shop.orders", stoppedRetype, false), "--restart")
+}
+
+// stoppedLiveRetype is stoppedRetype made by a live run: its row names the
+// slot and publication it streams through.
+var stoppedLiveRetype = stoppedRun{
+	cp: checkpoint.Checkpoint{
+		Statement:       stoppedRetype.cp.Statement,
+		Phase:           checkpoint.PhaseVerifying,
+		SlotName:        "pgsprite_a725d037",
+		PublicationName: "pgsprite_a725d037",
+	},
+	found: true,
+}
+
+// A stopped run in cutover may have committed its swap, which neither a
+// discard nor a restart undoes, so its refusal offers only the finish;
+// before cutover the discard is offered too. A stopped run that blocked
+// writes is finished only with --block-writes, and its fence stands — on
+// the source, or after a committed swap on the retained copy — which the
+// verdict reports; a live run's refusal names neither.
+func TestStoppedRunVerdictKeysItsWayOutOnTheRowsModeAndPhase(t *testing.T) {
+	st, err := statement.ParseOne(`ALTER TABLE shop.orders ADD COLUMN extra integer`)
+	require.NoError(t, err)
+	cutover := stoppedRetype
+	cutover.cp.Phase = checkpoint.PhaseCutover
+
+	v := copySwapRunStoppedVerdict(st, "shop.orders", stoppedRetype, false)
+	assert.True(t, v.WritesBlocked)
+	assert.Contains(t, v.Detail, "run the stopped statement again with migrate --alter, --copy-and-swap, and --block-writes shop.orders to finish it")
+	assert.Contains(t, v.Detail, "or abandon it with pg-sprite discard shop.orders")
+	assert.Contains(t, v.Detail, "until then the source stays fenced and every write to it fails with SQLSTATE 55006")
+
+	v = copySwapRunStoppedVerdict(st, "shop.orders", cutover, true)
+	assert.True(t, v.WritesBlocked)
+	assert.NotContains(t, v.Detail, "pg-sprite discard")
+	assert.NotContains(t, v.Detail, "--restart")
+	assert.Contains(t, v.Detail, "until then the source, or after a committed swap its retained copy, stays fenced")
+
+	v = copySwapRunStoppedVerdict(st, "shop.orders", stoppedLiveRetype, false)
+	assert.False(t, v.WritesBlocked, "a live run fences nothing")
+	assert.Contains(t, v.Detail, "run the stopped statement again to finish it")
+	assert.Contains(t, v.Detail, "or abandon it with pg-sprite discard shop.orders")
+	assert.NotContains(t, v.Detail, "--block-writes")
+}
+
+// The mode mismatch's way out is keyed on the stopped row's phase: before
+// cutover a discard abandons the run, and in cutover the swap may have
+// committed, so only the finish is offered and the fence is placed on the
+// source or its retained copy. Its finish names migrate --alter, which
+// takes the acknowledgement on either door's table.
+func TestModeMismatchVerdictKeysTheDiscardOnThePhase(t *testing.T) {
+	st, err := statement.ParseOne(`ALTER TABLE shop.orders ALTER COLUMN qty TYPE bigint`)
+	require.NoError(t, err)
+	r, ok := shadowRefusal(schemachange.CauseResumeModeMismatch)
+	require.True(t, ok)
+
+	v := modeMismatchVerdict(st, r, holdSlot, checkpoint.PhaseCopying)
+	assert.True(t, v.WritesBlocked)
+	assert.Contains(t, v.Detail, "running this statement with migrate --alter, --copy-and-swap, and --block-writes shop.orders")
+	assert.Contains(t, v.Detail, "or abandon it with pg-sprite discard shop.orders")
+	assert.Contains(t, v.Detail, "until then the source stays fenced")
+
+	v = modeMismatchVerdict(st, r, holdSlot, checkpoint.PhaseCutover)
+	assert.True(t, v.WritesBlocked)
+	assert.NotContains(t, v.Detail, "pg-sprite discard")
+	assert.Contains(t, v.Detail, "its swap may already have committed")
+	assert.Contains(t, v.Detail, "until then the source, or after a committed swap its retained copy, stays fenced")
+
+	v = modeMismatchVerdict(st, r, holdFence, checkpoint.PhaseCutover)
+	assert.False(t, v.WritesBlocked)
+	assert.NotContains(t, v.Detail, "pg-sprite discard")
+	assert.Contains(t, v.Detail, "without --block-writes")
 }

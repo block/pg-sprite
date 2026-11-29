@@ -241,9 +241,10 @@ func (o RunOptions) livePoll() time.Duration {
 //     renamed shadow holds every row the source held at the swap (CO-1,
 //     ST-4). No fence is installed.
 //
-// The two runs never resume each other's rows: a row that names a slot is
-// a live run's, one that names none a quiesced run's, and a Runner that
-// finds the other kind refuses it as resume-row-decoding (ST-3).
+// The two runs never resume each other's rows: a row that names a slot and
+// publication is a live run's, one that names neither a quiesced run's, and
+// a Runner that finds the other kind refuses it as resume-mode-mismatch
+// (ST-3). A row neither kind writes is refused as resume-row-decoding.
 type Runner struct {
 	cfg   dbconn.Config
 	store *checkpoint.Store
@@ -320,10 +321,13 @@ type Result struct {
 	CopyPaced copier.Paced
 	// Statistics is the outcome of the ANALYZE this run made of its shadow
 	// after the cutover gate and before the swap, which the swapped-in
-	// table's planner statistics come from. A failed ANALYZE stops
-	// nothing, so it is reported here rather than returned. It is nil
-	// when this run made no swap of its own (FinishedEarlierSwap): the run
-	// that made the swap made the ANALYZE too.
+	// table's planner statistics come from. An ANALYZE that ran out of its
+	// budgets or that the server rejected stops nothing, so it is reported
+	// here rather than returned; a lost table lock, a refusal, or an ended
+	// context stops the run instead. A run that only finished an earlier
+	// swap (FinishedEarlierSwap) made no ANALYZE: Statistics reports the
+	// swapped-in table as not analyzed when it has never been analyzed or
+	// its statistics could not be read, and is nil otherwise.
 	Statistics *ShadowStatistics
 }
 
@@ -389,9 +393,11 @@ func NewRunner(cfg dbconn.Config, store *checkpoint.Store, opts RunOptions) (*Ru
 //     sets RunOptions.ReplaceDone, under which a done row whose retained
 //     source is gone is deleted here, inside this run's lock session, and
 //     the run starts fresh; a failed row is refused either way.
-//   - A row of the other kind of run — one naming a slot, or in a phase
-//     only a live run enters, met by a quiesced Runner; one naming none,
-//     met by a live Runner — is refused as resume-row-decoding.
+//   - A row of the other kind of run — one naming a slot and publication,
+//     met by a quiesced Runner; one naming neither, met by a live Runner —
+//     is refused as resume-mode-mismatch, and a row neither kind writes —
+//     one naming a slot or a publication alone, or naming neither in a
+//     phase only a live run enters — as resume-row-decoding.
 //
 // A quiesced run's phases then run in order — the write fence on the
 // source, installed over the one a stopped run left; copy, saving the
@@ -399,8 +405,8 @@ func NewRunner(cfg dbconn.Config, store *checkpoint.Store, opts RunOptions) (*Ru
 // CheckpointInterval after, and when the copy ends; one
 // verification pass through the complete watermark under
 // checksum.DivergenceAbort; the cutover gate; an ANALYZE of the shadow,
-// so the table the swap moves in has planner statistics, whose failure is
-// reported on Result.Statistics and stops nothing; the row saved in
+// so the table the swap moves in has planner statistics, whose budget or
+// server failure is reported on Result.Statistics and stops nothing; the row saved in
 // PhaseCutover; the swap; the old table drop, or under KeepOld the fence
 // taken off the old table; the row saved in PhaseDone.
 //
@@ -488,7 +494,9 @@ func (r *Runner) run(ctx context.Context, pool *pgxpool.Pool, lock *dbconn.Table
 		return Result{}, err
 	}
 	result := Result{Shadow: state.proof, FinishedEarlierSwap: state.swapped}
-	if !state.swapped {
+	if state.swapped {
+		state.statistics = finishedSwapStatistics(ctx, pool, state.proof.ShadowOID)
+	} else {
 		report, err := r.swap(ctx, pool, lock, target, &state)
 		result.Verification = report
 		if err != nil {
@@ -579,7 +587,9 @@ func (r *Runner) swapQuiesced(ctx context.Context, pool *pgxpool.Pool, lock *dbc
 	if err != nil {
 		return report, err
 	}
-	r.analyzeShadowStatistics(ctx, pool, lock, state)
+	if err := r.analyzeShadowStatistics(ctx, pool, lock, state); err != nil {
+		return report, err
+	}
 	if state.cp.Phase != checkpoint.PhaseCutover {
 		// INV: LK-4 — the row says cutover before the swap is attempted.
 		if err := r.save(ctx, lock, state, checkpoint.PhaseCutover); err != nil {

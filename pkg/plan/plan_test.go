@@ -892,7 +892,7 @@ func TestDiscloseGreenfieldExecutionRequiresAbsentTable(t *testing.T) {
 }
 
 // The JSON shape is the adapter-facing contract: exact keys, exact
-// omissions. A consumer pins format_version 37 against this test.
+// omissions. A consumer pins format_version 38 against this test.
 func TestReportJSONShape(t *testing.T) {
 	exists := true
 	r := plan.Report{
@@ -921,6 +921,7 @@ func TestReportJSONShape(t *testing.T) {
 				Execution:        planner.ExecutionAutocommit,
 				ReplacedBy:       "t_c_idx1",
 				UniquenessKeptBy: "t_c_key",
+				LookupsKeptBy:    "t_c_d_idx",
 			},
 			{
 				SQL:         "ALTER TABLE t ADD COLUMN nickname text UNIQUE",
@@ -960,7 +961,7 @@ func TestReportJSONShape(t *testing.T) {
 	raw, err := json.Marshal(r)
 	require.NoError(t, err)
 	assert.JSONEq(t, fmt.Sprintf(`{
-		"format_version": 37,
+		"format_version": 38,
 		"source": "diff",
 		"schema": "public",
 		"table": "t",
@@ -982,7 +983,8 @@ func TestReportJSONShape(t *testing.T) {
 				"exec_sql": ["DROP INDEX CONCURRENTLY t_c_idx"],
 				"execution": "autocommit-each-step",
 				"replaced_by": "t_c_idx1",
-				"uniqueness_kept_by": "t_c_key"
+				"uniqueness_kept_by": "t_c_key",
+				"lookups_kept_by": "t_c_d_idx"
 			},
 			{
 				"sql": "ALTER TABLE t ADD COLUMN nickname text UNIQUE",
@@ -1030,7 +1032,7 @@ func TestReportJSONOmitsUnsetOptionalFields(t *testing.T) {
 	raw, err := json.Marshal(r)
 	require.NoError(t, err)
 	assert.JSONEq(t, `{
-		"format_version": 37,
+		"format_version": 38,
 		"source": "alter",
 		"disposition": "execute",
 		"fingerprint": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
@@ -1055,7 +1057,7 @@ func TestReportJSONAdvisoriesShape(t *testing.T) {
 	raw, err := json.Marshal(r)
 	require.NoError(t, err)
 	assert.JSONEq(t, `{
-		"format_version": 37,
+		"format_version": 38,
 		"source": "diff",
 		"schema": "public",
 		"table": "t",
@@ -1129,9 +1131,10 @@ func TestFingerprintCoversExecutionNotExplanation(t *testing.T) {
 	explained.Cause = executor.CreateShapePartitionOf
 	explained.ReplacedBy = "t_c_idx_new"
 	explained.UniquenessKeptBy = "t_c_key"
+	explained.LookupsKeptBy = "t_c_d_idx"
 	explained.Publications = []string{"cdc"}
 	assert.Equal(t, base, plan.Fingerprint([]plan.Statement{explained, b}),
-		"decisions, kind, destructive, guidance, reason, cause, replaced_by, uniqueness_kept_by, and publications are explanatory: identity unchanged")
+		"decisions, kind, destructive, guidance, reason, cause, replaced_by, uniqueness_kept_by, lookups_kept_by, and publications are explanatory: identity unchanged")
 
 	assert.NotEqual(t, base, plan.Fingerprint([]plan.Statement{b, a}),
 		"statement order is part of identity")
@@ -1289,7 +1292,7 @@ func TestFingerprintCoversExtensionSchemas(t *testing.T) {
 }
 
 // Sources is the closed vocabulary a consumer branches on; the set is
-// pinned to format_version 37.
+// pinned to format_version 38.
 func TestSourcesVocabularyPinned(t *testing.T) {
 	assert.Equal(t, []plan.Source{plan.SourceAlter, plan.SourceDiff}, plan.Sources())
 }

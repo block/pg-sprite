@@ -220,6 +220,8 @@ func TestDesiredFileRefusalClassesUnsupportedChanges(t *testing.T) {
 	}{
 		{"storage parameters", model(unchanged), model(func(m *schemadiff.Model) { m.Options = []string{"fillfactor=70"} }),
 			schemadiff.CauseStorageParameters, verdict.ClassNoOnlineSafetyProblem, verdict.ReasonUnsupportedStatement, verdict.OwnerDirectOperator},
+		{"column storage", model(unchanged), model(func(m *schemadiff.Model) { m.Columns[0].Compression = "pglz" }),
+			schemadiff.CauseColumnStorage, verdict.ClassNoOnlineSafetyProblem, verdict.ReasonUnsupportedStatement, verdict.OwnerDirectOperator},
 		{"identity sequence", model(identity(9223372036854775807)), model(identity(5000)),
 			schemadiff.CauseIdentitySequence, verdict.ClassNoOnlineSafetyProblem, verdict.ReasonUnsupportedStatement, verdict.OwnerDirectOperator},
 		{"persistence", model(unchanged), model(func(m *schemadiff.Model) { m.Unlogged = true }),

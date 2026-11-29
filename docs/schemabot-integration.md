@@ -18,6 +18,7 @@ points here.
 - [Invalid-index outcomes of a concurrent index build](#invalid-index-outcomes-of-a-concurrent-index-build)
 - [Execution-mode verdicts and direct execution](#execution-mode-verdicts-and-direct-execution)
 - [Stopping, resuming, and starting over](#stopping-resuming-and-starting-over)
+- [The engine's own tables in a host's table listing](#the-engines-own-tables-in-a-hosts-table-listing)
 - [Design constraints the integration imposes](#design-constraints-the-integration-imposes)
 
 ## Overview
@@ -168,7 +169,26 @@ implementation time):
   plans one, so there is no `verdict.Verdict` to map. The adapter enumerates the namespace's
   live tables itself with `schemadiff.ListManagedTables`, the catalog query `pull` uses. Its
   exclusions are explained under
-  [Deliberately operator-owned](capabilities.md#deliberately-operator-owned).
+  [Deliberately operator-owned](capabilities.md#deliberately-operator-owned); the engine's
+  own copy-and-swap tables are among them
+  ([The engine's own tables in a host's table listing](#the-engines-own-tables-in-a-hosts-table-listing)).
+
+  The objects no desired file can declare are listed by
+  `schemadiff.ListUnmodeledObjects`: sequences no serial or identity column carries,
+  views, materialized views, foreign tables, domains, standalone composite, range, and
+  base types, collations, functions, operators, operator classes and families, text
+  search configurations, dictionaries, parsers, and templates, conversions, triggers,
+  rules, and extended statistics, each by kind and name, sorted the same on every
+  server. Extension members come with their extension and are not listed, and neither
+  are objects outside any schema, such as event triggers and publications. A type in
+  the schema is named unqualified inside a function's or operator's name, whatever the
+  session's `search_path`. A database built from the pulled files lacks every
+  one of them, so an initial pull reports them for the owner to create outside the
+  desired files rather than leaving them out without a word. A sequence an application
+  calls with `nextval` itself is the common case: the files build the tables, and the
+  first insert fails because the sequence does not exist. A trigger is another: the
+  files build the table without it, so whatever the trigger maintained stops being
+  maintained.
 
   For each undeclared table the adapter synthesizes an `engine.TableChange` that drops it:
   `IsUnsafe`, with a data-loss `UnsafeReason`, behind the same unsafe acknowledgment as
@@ -354,7 +374,8 @@ that tests the sentinel first would send an operator-dropped shadow or a held sl
 | `finish-admission-stale` (from `Runner`) | The target was admitted only to finish a committed swap, with no disk space asked, and the row the run found under its lock asks for more: none, a `done` row, a row a restart discards, or a row whose swap has not committed. Nothing is written | Call `CheckCopySwap` again, which measures the row as it is now, and run on the new target |
 | `resume-row-mismatch` | The row is for another table, names another slot, or (in `Reconcile` and `Runner`) carries another statement's shadow name, fingerprints, or shadow proof; from `Runner` also a row whose recorded statement is not the one `Run` was given, compared as parsed, or a row that records no statement | Configuration or operator action: the target and the row disagree; retrying cannot succeed. A caller that means a second, different change on the same table deletes the row (`Store.Delete`) — and drops the shadow and the fence — first |
 | `shadow-statement-target` (from `Runner`, on resume) | The statement `Run` was given names another table than the proven target, caught before the row's statement is compared with it | Configuration: the statement and the target disagree; retrying cannot succeed |
-| `resume-row-decoding` (from `Runner`) | The row was written by the other kind of run: a target proven without logical decoding was handed a row that names a slot or publication, or is in `catching_up` or `reconciling`, and has no slot to continue it with; a target proven for decoding was handed a row that names no slot, whose source was fenced, not captured | Run the row under the kind of `CopySwapTarget` proof that made it; the proof, not the caller, chooses the route |
+| `resume-row-decoding` (from `Runner`) | The row is one neither kind of run writes: it names a slot without a publication or a publication without a slot, or names neither and is in `catching_up` or `reconciling` | Operator action on the row; retrying cannot succeed. A row the other kind of run wrote is `resume-mode-mismatch` |
+| `resume-mode-mismatch` (from `Runner`) | The row was written by the other kind of run: a target proven without logical decoding (`BlockWrites`) was handed a live run's row, which names a slot and publication and has no slot this run could continue it with; a target proven for decoding was handed a row that names neither, a run's that blocked writes, whose source was fenced, not captured. Nothing was written; the stopped run's fence or slot stands. The `pkg/migrate` verdict names the CLI flag to add or drop and `pg-sprite discard`, and reports `writes_blocked` when the stopped run's fence stands | Run the same statement again in the stopped run's mode — `BlockWrites` naming the table for a run that blocked writes, empty for a live run — to finish it, or `Runner.Discard` to abandon it; the row, not the caller, decides the mode a resume takes |
 | `shadow-unrecorded` (from `Runner`) | A relation bears the target's derived shadow name and no row records a run for the target | `DropShadow` the leftover and run again, or run again with `RunOptions.Restart`, which drops it under the run's lock first; a relation the engine did not make is an operator's to rename |
 | `resume-shadow-gone` (from `Runner`) | The row's swap has not committed (any phase from `copying` to a `cutover` whose swap rolled back) and it records a shadow under which no relation stands; `ErrShadowNotFound` is reachable through the refusal, and nothing was written | Run the statement again with a restart (`--restart`, `RunOptions.Restart`), which discards the row, its slot or fence, and starts over; or, to end the change without running it, `pg-sprite discard SCHEMA.TABLE` (`Runner.Discard`, [below](#discarding-without-running-the-change)), which drops the same. By hand, a row of a run that blocked writes: `Store.Delete` the row and run again; the next run builds a fresh shadow, and the source stays fenced until `DropWriteFence` or that run's swap. Live row (it names a slot): `decode.DropSlot` the row's slot, then `Store.Delete` the row, and run again; the slot retains WAL until it is dropped, and a run started while it stands fails creating its own. A live source has no fence |
 | `resume-slot-foreign` | The slot of the derived name is physical or another database's; the engine may neither decode from it nor drop it | Operator action on the slot; retrying cannot succeed while it is there |
@@ -515,6 +536,10 @@ Releases through v0.3.3 write format 2, whose model fingerprints leave out the t
 storage parameters and its columns' sequence declarations. A copy-and-swap run in flight across the upgrade to format 3 surfaces as
 `MismatchFormat` with `Stored.FormatVersion == 2`: finish it with the release that started
 it, or, once no run is in flight, `Store.Delete(Stored)` and start over.
+
+Releases through v0.5.7 write format 3, whose model fingerprints leave out the columns'
+compression methods and storage modes. A copy-and-swap run in flight across the upgrade to
+format 4 surfaces as `MismatchFormat` with `Stored.FormatVersion == 3`, and is handled the same way.
 
 The release that adds the shadow proof's `conversion_fingerprint` keeps the row format, but a
 copy-and-swap run whose statement retypes a column with `USING` and that is in flight across
@@ -1293,7 +1318,7 @@ through `Runner.Discard`, and the Runner performs one more on its own; an orches
 | --- | --- | --- |
 | **Start** a change | `pg-sprite migrate --url … --alter 'ALTER TABLE s.t …'` (with `--copy-and-swap` to open the preview route and `--free-disk`, and `--block-writes SCHEMA.TABLE` to take the table offline for writes instead of streaming them) | Routes the statement; on the copy-and-swap backend it takes the table's lock session, writes the checkpoint row, builds and fills the shadow, verifies, swaps, and prints one verdict |
 | **Stop** a running change | Send `SIGINT` (Ctrl-C) or `SIGTERM` once; a library caller cancels the context it handed `migrate.Run`, best with a cause of its own (`context.WithCancelCause`), which the returned error carries beside `context.Canceled` | The run's context is cancelled and the run unwinds through its own stop path: a copy in flight saves the watermark its committed chunks reached, the table lock session is released, the row stays at its last save with the run's hold on the source — the write fence of a run that blocked writes, or the replication slot of a live run, which retains WAL until the run is finished or discarded — and the verdict is `failed` with `code: cancelled-by-caller` (exit 1). A second `SIGINT`/`SIGTERM` ends the process at once with exit 130, before the stop path completes; the row then records whatever the last save landed, and the lock session is released by the server when its connection drops |
-| **Resume** a stopped change | Run the same statement again — with `--copy-and-swap` (`CopySwap.Enabled`), since the resume is a copy-and-swap run too — and the same `--block-writes SCHEMA.TABLE` if the stopped run blocked writes. A library caller makes the same `migrate.Run` call once the stopped call's slot is let go, since a resume that meets it held is refused as `resume-slot-held`, and after a `stream-behind` stop with a higher `CopySwap.SlotLagCeilingBytes`, since a resume whose slot already holds more unconfirmed WAL than the ceiling is refused as `resume-slot-backlog`; a shorter `CopySwap.CheckpointInterval` puts the copy's last save closer to where it stopped. The [library load proof](testing.md#the-library-load-proof) is a worked example of a host that stops and resumes a live run this way, and the [kill load proof](testing.md#the-kill-load-proof) one of the binary killed with SIGKILL mid-copy and mid-verify and run again | The checkpoint row says where to continue: a stopped copy continues from its watermark, a run past its copy verifies again, a `cutover` row is answered by the catalog (a committed swap finishes from the old-table drop; a rolled-back swap goes back through verify and gate). Unless the slot was lost, a stopped run copies nothing twice, since its copy saves where it landed as it stops. A hard kill (SIGKILL, an out-of-memory kill, a lost node) saves nothing more, so the copy resumes from the last periodic save and up to one `CheckpointInterval` of copying is redone; a kill before the copy's first save, made once its first chunk lands, restarts the copy from the first key over the same shadow. A live run whose slot is gone or the server reports lost, or whose row is still in `reconciling` from a reconcile that stopped partway, is reconciled first, with no flag: a new slot, a comparison of every chunk below the watermark against the source, and a recopy of those that differ ([ST-4](invariants.md#st-4--slot-loss-is-a-modeled-state-transition-not-a-crash)); the run then continues as above, and `Result.Reconciled` reports it ([What `Runner.Run` returns](#what-runnerrun-returns)). The same statement resumes through copy-and-swap whatever it would route to against the table's shape by then — a run stopped after its swap committed has already put the statement's shape live, where a drop of the column it dropped would otherwise run natively and fail — and it still needs `--allow-destructive` if it drops something. A different statement on the same table is refused before it runs, whatever it routes to (`copy-and-swap-refused`, cause `copy-and-swap-run-stopped`; the `Runner` called directly refuses it as `resume-row-mismatch`), unless `--restart` names the table ([below](#a-stopped-run-holds-its-table)). A stopped run that blocked writes resumes only with the acknowledgement, and a stopped live run only without it; a run of the other kind is refused (`resume-row-decoding`) and leaves the stopped run's hold as it is |
+| **Resume** a stopped change | Run the same statement again — with `--copy-and-swap` (`CopySwap.Enabled`), since the resume is a copy-and-swap run too — and the same `--block-writes SCHEMA.TABLE` if the stopped run blocked writes. A library caller makes the same `migrate.Run` call once the stopped call's slot is let go, since a resume that meets it held is refused as `resume-slot-held`, and after a `stream-behind` stop with a higher `CopySwap.SlotLagCeilingBytes`, since a resume whose slot already holds more unconfirmed WAL than the ceiling is refused as `resume-slot-backlog`; a shorter `CopySwap.CheckpointInterval` puts the copy's last save closer to where it stopped. The [library load proof](testing.md#the-library-load-proof) is a worked example of a host that stops and resumes a live run this way, and the [kill load proof](testing.md#the-kill-load-proof) one of the binary killed with SIGKILL mid-copy and mid-verify and run again | The checkpoint row says where to continue: a stopped copy continues from its watermark, a run past its copy verifies again, a `cutover` row is answered by the catalog (a committed swap finishes from the old-table drop; a rolled-back swap goes back through verify and gate). Unless the slot was lost, a stopped run copies nothing twice, since its copy saves where it landed as it stops. A hard kill (SIGKILL, an out-of-memory kill, a lost node) saves nothing more, so the copy resumes from the last periodic save and up to one `CheckpointInterval` of copying is redone; a kill before the copy's first save, made once its first chunk lands, restarts the copy from the first key over the same shadow. A live run whose slot is gone or the server reports lost, or whose row is still in `reconciling` from a reconcile that stopped partway, is reconciled first, with no flag: a new slot, a comparison of every chunk below the watermark against the source, and a recopy of those that differ ([ST-4](invariants.md#st-4--slot-loss-is-a-modeled-state-transition-not-a-crash)); the run then continues as above, and `Result.Reconciled` reports it ([What `Runner.Run` returns](#what-runnerrun-returns)). The same statement resumes through copy-and-swap whatever it would route to against the table's shape by then — a run stopped after its swap committed has already put the statement's shape live, where a drop of the column it dropped would otherwise run natively and fail — and it still needs `--allow-destructive` if it drops something. A different statement on the same table is refused before it runs, whatever it routes to (`copy-and-swap-refused`, cause `copy-and-swap-run-stopped`; the `Runner` called directly refuses it as `resume-row-mismatch`), unless `--restart` names the table ([below](#a-stopped-run-holds-its-table)). A stopped run that blocked writes resumes only with the acknowledgement, and a stopped live run only without it; a run of the other kind is refused (`resume-mode-mismatch`), by `migrate.Run` before the route's preflight, so on a server without logical decoding a stopped blocked-writes run is still answered with its way out, and leaves the stopped run's hold as it is |
 | **Start over** — discard a stopped change and run it from the beginning | Run the same statement, with `--copy-and-swap` (`CopySwap.Enabled`) and `--restart SCHEMA.TABLE`, where the value names the resolved target exactly | Under the run's own table lock session, discards what the stopped run left in the order a later restart could meet idempotently — the shadow, then the hold on the source (`DropWriteFence` for a blocked-writes row, `decode.DropSlot` for a live row), then the checkpoint row — and runs the change fresh. A leftover shadow that no row records is discarded the same way. The decision is written to the audit log before anything is discarded |
 | **Discard** a stopped change without running it | `pg-sprite discard SCHEMA.TABLE`, naming the table as `--restart` does; a library caller calls `schemachange.Runner.Discard` ([below](#discarding-without-running-the-change)) | Under the table's lock, refused at once while a run holds it, drops what the stopped run left in the restart's order — the shadow, the hold on the source, then the checkpoint row — and runs nothing. A run whose swap committed is refused, since the change is live. The decision is written to the audit log before anything is dropped |
 | **Abandon** a change the data refuses | Nothing — the Runner does it | A run whose fill or swap stops on a data fault (a `*pgconn.PgError` in SQLSTATE class `22` or `23`: a value the new type will not hold, a constraint the copied rows break) would stop the same way on every resume, so the Runner discards it the way `--restart` would — shadow, hold on the source, checkpoint row — under the lock session it still holds, and returns `*schemachange.AbandonedError` wrapping the server's error. The verdict is `failed` with `code: data-fault` and `abandoned: true`, and nothing is left on the source. Correct the data or the statement, then run it again; the run starts from the beginning |
@@ -1340,7 +1365,9 @@ change already has a shadow and a native attempt would leave it behind. Any othe
 on the table, an index rename and a blocking index statement under `--accept-blocking`
 included, is refused with
 `copy-and-swap-refused`, class `environmental`, cause `copy-and-swap-run-stopped`, and
-nothing executes; the `detail` names the stopped statement and its phase. The desired-state
+nothing executes; the `detail` names the stopped statement and its phase, the `--block-writes`
+acknowledgement its finish needs when the stopped run blocked writes (whose fence stands, so
+`writes_blocked` is `true`), and, before the swap, `pg-sprite discard`. The desired-state
 changes that run outside `Run` are refused the same way before they touch the table: a
 reviewed plan's `DROP INDEX CONCURRENTLY`, and a row security file's change, which runs in one
 transaction through `migrate.RunRowSecurity` (`migrate.RunReviewedRowSecurity` for a reviewed
@@ -1457,6 +1484,32 @@ error comes back beside a `Discarded` that names what the call dropped before it
 | error wrapping `schemachange.ErrLockReleaseFailed` | The discard completed: everything `Discarded` names is dropped and nothing it found is left; only the release of the table lock afterwards failed. The server frees the lock when it ends the lock's session. A release that found the lock no longer held is not this error but a `dbconn.ErrInvariantViolation`, since the drops may have run without the lock's exclusion | Treat the discard as done; a `Run` or `Discard` that meets the lock before the server frees it is refused with `*dbconn.TableLockHeldError` and is retried |
 | error wrapping `preflight.ErrCopySwapProofMismatch` | A slot stands to be dropped and the shape was proven without replication access. Nothing was dropped | Prove the shape with `LogicalDecoding` and call again |
 | any other error | A drop failed partway, or the context's deadline ended the wait for a walsender holding a live row's slot. `Discarded` names each leftover the call dropped before it; a drop the error interrupted is not named, though part of it may be gone (a slot dropped before its publication). The row still records whatever stands | Call `Discard` again, after ending a holder if one kept the slot; each step is idempotent, and its `Discarded` names only what that call dropped |
+
+## The engine's own tables in a host's table listing
+
+A copy-and-swap run leaves tables of its own in the target's schema: a stopped run's shadow
+(`_pgsprite_<hash>_new`), and, under `KeepOld` (`--keep-old`), the pre-swap table retained
+for a rollback window (`_pgsprite_<hash>_old`), whose indexes, extended statistics, and
+identity sequences are renamed to `_pgsprite_<hash>_old_<hash>`. `<hash>` is sixteen
+lowercase hex digits. None of these is a table a schema file declares, and a host that
+treats a live table with no file as one to drop would otherwise plan `DROP TABLE` of a
+rollback copy or a resumable run's shadow.
+
+`schemadiff.ListManagedTables` leaves them out, so a host that enumerates a schema's
+tables through it — for its undeclared-table check and for the baseline it renders — needs
+no change of its own. A host that lists relations another way applies
+`schemadiff.IsEngineRelationName(name)`: a name-only check, with no database read, true
+exactly for the three derived shapes above and false for a name that merely starts with
+`_pgsprite_` (such as `_pgsprite_orders`). The shadow's own indexes and constraints carry
+names the server chose and do not match; they belong to the shadow table and leave with it.
+The retained table is the operator's to drop when the rollback window ends; the shadow is
+ended by finishing, restarting, or discarding the run (see
+[Stopping, resuming, and starting over](#stopping-resuming-and-starting-over)).
+
+The engine's checkpoint table lives in its own schema, `pgsprite`, and the planner's scratch
+objects in a `pgsprite_scratch_<random>` schema inside a transaction that is always rolled
+back; a listing scoped to the host's own schemas never sees either, so neither needs a filter
+unless a host manages the `pgsprite` schema itself.
 
 ## Design constraints the integration imposes
 

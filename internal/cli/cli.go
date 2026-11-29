@@ -32,7 +32,7 @@ type CLI struct {
 	Lint         LintCmd         `cmd:"" help:"Lint DDL for unsafe patterns."`
 	Suggest      SuggestCmd      `cmd:"" help:"Recommend safer native forms for risky DDL."`
 	Capabilities CapabilitiesCmd `cmd:"" help:"Print the embedded support matrix."`
-	Status       StatusCmd       `cmd:"" help:"Report the status of a running schema change."`
+	Status       StatusCmd       `cmd:"" help:"Report pg-sprite's live sessions and every copy-and-swap run with a checkpoint row, running or stopped, with its replication slot and write fence."`
 	Reap         ReapCmd         `cmd:"" help:"Drop the orphan replication slots and publications that stopped copy-and-swap runs left in the connected database."`
 	Discard      DiscardCmd      `cmd:"" help:"Abandon a stopped copy-and-swap run on one table without running its change: drop its shadow table, its write fence or replication slot and publication, and its checkpoint row."`
 }
@@ -101,16 +101,19 @@ func (f DBFlags) diagWriter() io.Writer {
 	return os.Stderr
 }
 
-// audit returns the operator audit logger: warn-level text on stderr (or the
-// test override), always on — an audit record of a deliberate safety
-// override must not depend on --debug. The machine-readable counterpart is
-// the verdict itself.
+// audit returns the operator audit logger: info-level text on stderr (or
+// the test override), always on — an audit record of a deliberate safety
+// override (warn) or of a resumed copy-and-swap run (info) must not depend
+// on --debug. Only operator records belong here: whatever is printed at
+// info or above reaches every user, so diagnostics go to the --debug
+// logger instead. The machine-readable counterpart of an override is the
+// verdict itself.
 func (f DBFlags) audit() *slog.Logger {
 	out := f.diagOut
 	if out == nil {
 		out = os.Stderr
 	}
-	return slog.New(slog.NewTextHandler(out, &slog.HandlerOptions{Level: slog.LevelWarn}))
+	return slog.New(slog.NewTextHandler(out, &slog.HandlerOptions{Level: slog.LevelInfo}))
 }
 
 // MigrateCmd runs a schema change (imperative front-end): classify the
@@ -140,7 +143,7 @@ type MigrateCmd struct {
 	FreeDisk          byteSize      `help:"Free space on the volume the table lives on, for a statement the planner routes to copy-and-swap; the preflight refuses the run when the shadow table and its indexes would not fit, and a live run also when they and the --slot-lag-ceiling (1GiB unless set) would not fit together; a resumed run is asked only for what is left to grow, less the shadow and slot WAL the stopped run already holds (binary units: B, KiB, MiB, GiB, TiB). Unset means no space and refuses." name:"free-disk" placeholder:"SIZE"`
 	SlotLagCeiling    byteSize      `help:"WAL a live copy-and-swap's replication slot may hold before the run stops: a stop threshold checked each catch-up cycle, not a limit the server enforces. A resume checks it once more before it starts, against the WAL the slot already holds unconfirmed, and is refused (resume-slot-backlog) over it. The slot and the saved progress stay for the next run to resume from, and the stopped slot keeps retaining WAL while the source takes writes, so resume promptly or drop it deliberately. A positive whole number of bytes, optionally with a binary unit (B, KiB, MiB, GiB, TiB; KB, MB, GB, TB are binary too). Unset is 1GiB. A live run needs more than about 15 seconds and a catch-up cycle of the cluster's WAL (the copy's own writes included), with margin, or it stops with cause wal-retained even while it keeps up. Raise it when a run stopped with cause wal-retained or wal-retained-hard-limit and no open or prepared write transaction holds the WAL back, or with cause stream-behind, whose slot keeps more unconfirmed WAL than the ceiling after the stop (raise it with margin above what the slot holds unconfirmed at the resume), with free space on the volume for the WAL the slot may hold: the preflight counts the ceiling once against --free-disk beside the shadow table, while the slot may reach about three times it, plus a catch-up cycle of the cluster's WAL, before the run stops. Cannot be combined with --dry-run, or with --block-writes, whose run holds no slot." name:"slot-lag-ceiling" placeholder:"SIZE"`
 	KeepOld           bool          `help:"After a copy-and-swap, keep the retained source table under its _old name for a rollback window you end by hand, instead of dropping it before the run reports done." name:"keep-old"`
-	BlockWrites       string        `help:"Offline mode: block the table's writes for the length of a copy-and-swap: the run fences writes instead of streaming them through a replication slot, and needs no logical decoding from the server, but every write that reaches the fence fails with SQLSTATE 55006 until the swap. The value is the typed acknowledgement: it must name the resolved schema-qualified target table exactly. Cannot be combined with --desired." name:"block-writes" placeholder:"SCHEMA.TABLE"`
+	BlockWrites       string        `help:"Offline mode: block the table's writes for the length of a copy-and-swap: the run fences writes instead of streaming them through a replication slot, and needs no logical decoding from the server, but every write that reaches the fence fails with SQLSTATE 55006 until the swap; if the run stops or is killed first, writes keep failing until it is finished (the same command again, --block-writes included) or abandoned (pg-sprite discard SCHEMA.TABLE). The value is the typed acknowledgement: it must name the resolved schema-qualified target table exactly. Cannot be combined with --desired." name:"block-writes" placeholder:"SCHEMA.TABLE"`
 	Restart           string        `help:"Start a copy-and-swap over instead of resuming the leftover of an earlier run: the leftover shadow table, checkpoint row, and write fence or replication slot are discarded under the run's lock, then the statement runs from the beginning. The value is the typed acknowledgement: it must name the resolved schema-qualified target table exactly. A leftover whose swap already committed is not discarded; run the statement without this flag to finish it. Cannot be combined with --force, --accept-blocking, --dry-run, or --desired." placeholder:"SCHEMA.TABLE"`
 	DryRun            bool          `help:"Classify and route the statement, print the plan, and execute nothing."`
 	JSON              bool          `help:"Emit the verdict (or dry-run plan) as JSON."`
@@ -324,11 +327,12 @@ func (c *CapabilitiesCmd) Run() error { return c.run(os.Stdout) }
 
 func (c *CapabilitiesCmd) binaryVersion() string { return c.version }
 
-// StatusCmd reports schema-change progress.
+// StatusCmd reports the engine's live sessions and the copy-and-swap runs
+// whose checkpoint rows are still in flight.
 type StatusCmd struct {
 	DBFlags `embed:""`
 
-	JSON bool `help:"Emit the session listing as JSON."`
+	JSON bool `help:"Emit the status report as JSON."`
 }
 
 // Run implements the status subcommand.
