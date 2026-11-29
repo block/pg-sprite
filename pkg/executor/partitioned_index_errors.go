@@ -25,9 +25,11 @@ var (
 	ErrForeignTablePartition = errors.New("the partition tree holds a foreign table, which cannot carry an index")
 	// ErrUniqueIndexPartitionKey is returned for a unique index that does not
 	// contain the partition key of every partitioned table in the tree as
-	// plain key columns. PostgreSQL checks each partitioned table on its
-	// own, so the build refuses the whole tree before it creates anything
-	// rather than fail at the first level that does not match.
+	// plain key columns, each under the key's collation and with the
+	// equality operator of its operator class. PostgreSQL checks each
+	// partitioned table on its own, so the build refuses the whole tree
+	// before it creates anything rather than fail at the first level that
+	// does not match.
 	ErrUniqueIndexPartitionKey = errors.New("a unique index must contain the partition key of every partitioned table in the tree")
 	// ErrTableLockUnconfirmed is returned when the pool's role cannot see
 	// when the session holding the build's table lock started. The build

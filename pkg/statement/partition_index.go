@@ -75,22 +75,47 @@ func PartitionIndex(parentIndexDef, schema, table, name string, form PartitionIn
 	return deparseOne(node)
 }
 
-// IndexKeyColumns returns the key columns of sql, a single named CREATE
-// INDEX, in key order: the columns its key names as plain columns. An
+// IndexKeyElement is one plain column of an index's key with the collation
+// and operator class the element names. Each name is as written: one part
+// when unqualified, two when schema-qualified, empty when the element names
+// none and the server takes the column's own.
+type IndexKeyElement struct {
+	Column    string
+	Collation []string
+	Opclass   []string
+}
+
+// IndexKeyElements returns the key elements of sql, a single named CREATE
+// INDEX, in key order: the elements its key names as plain columns. An
 // expression key and an INCLUDE column are not key columns, so neither is
 // listed.
-func IndexKeyColumns(sql string) ([]string, error) {
+func IndexKeyElements(sql string) ([]IndexKeyElement, error) {
 	idx, _, err := parseCreateIndex(sql)
 	if err != nil {
 		return nil, err
 	}
-	var cols []string
+	var elems []IndexKeyElement
 	for _, p := range idx.GetIndexParams() {
-		if name := p.GetIndexElem().GetName(); name != "" {
-			cols = append(cols, name)
+		e := p.GetIndexElem()
+		if e.GetName() == "" {
+			continue
 		}
+		elems = append(elems, IndexKeyElement{
+			Column:    e.GetName(),
+			Collation: nameParts(e.GetCollation()),
+			Opclass:   nameParts(e.GetOpclass()),
+		})
 	}
-	return cols, nil
+	return elems, nil
+}
+
+// nameParts returns the parts of a possibly qualified name in the parse tree.
+func nameParts(nodes []*pganalyze.Node) []string {
+	var parts []string
+	for _, n := range nodes {
+		parts = append(parts, n.GetString_().GetSval())
+	}
+	return parts
 }
 
 // parseCreateIndex parses sql as one named CREATE INDEX without IF NOT

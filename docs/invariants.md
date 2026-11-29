@@ -1935,7 +1935,8 @@ Each refusal is a preflight **error with a stated reason** — never a warning, 
   them); a key a desired file adds runs as the same build when the build admits its shape
   (`plan.RouteDesiredPartitionedKeyBuilds`, gated by `executor.AdmitPartitionedKeyShape`), one it
   does not keeps the planner's steps and is refused, and a key the build's catalog admission
-  refuses (a partition key column left out, a sub-partitioned partition) refuses the whole
+  refuses (a partition key column left out or named under another collation or equality
+  operator than the key's, a sub-partitioned partition) refuses the whole
   desired plan before its first statement. On PostgreSQL before 18, an unforced lone named
   `ADD FOREIGN KEY` on a partitioned parent through `migrate --alter` is not refused either: it runs as the partitioned foreign key
   build (each partition's foreign key added `NOT VALID` and validated, then the parent's
