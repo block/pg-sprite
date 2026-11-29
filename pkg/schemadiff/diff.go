@@ -193,6 +193,15 @@ type Change struct {
 	// values the dropped object kept unique. Explanatory: the fingerprint
 	// covers the statements that build the object it names.
 	UniquenessKeptBy string `json:"-"`
+	// LookupsKeptBy is set on the drop of an index, unique or not, or of a
+	// unique constraint, when another index or key of the desired table
+	// answers every lookup the dropped one's index answers, and is in place before the drop runs: kept
+	// from the live table, or built earlier in the plan by a statement the
+	// drop waits for. It names that object, so a query planned on the
+	// dropped index has one to use. The drop still removes the dropped
+	// index, so it stays destructive. Explanatory: the fingerprint covers
+	// the statements that build the object it names.
+	LookupsKeptBy string `json:"-"`
 	// Renames is set on a ChangeRenameIndex: the live index the rename
 	// gives the desired name and the definition the plan matched it by.
 	// The rename runs only while the index still has that definition.
@@ -516,6 +525,9 @@ func Diff(schema string, live, desired Model) ([]Change, error) {
 		foreignKeys:  installsForeignKey(desired, liveCons, desiredCons),
 		checks:       addsCheck(desired, liveCons),
 		retyped:      retypedColumns(live, desired.Columns),
+		partitioned:  partitioned,
+		desired:      desired,
+		lookups:      make(map[lookupQuery]lookupAnswer),
 	}
 	// A held foreign key waits for the foreign keys the plan adds or
 	// validates, which come last; every other held drop goes before them, so a foreign key
@@ -523,9 +535,11 @@ func Diff(schema string, live, desired Model) ([]Change, error) {
 	var heldChanges, heldForeignKeys []Change
 	waits := func(ch Change) bool { return !columnsFirst && held.holds(ch) }
 	appendDrop := func(ch Change) {
-		ch.UniquenessKeptBy = held.uniquenessKeeper(ch, waits(ch), partitioned, desired)
+		wait := waits(ch)
+		ch.UniquenessKeptBy = held.uniquenessKeeper(ch, wait, partitioned, desired)
+		ch.LookupsKeptBy, _ = held.lookupKeeper(ch, wait)
 		switch {
-		case !waits(ch):
+		case !wait:
 			changes = append(changes, ch)
 		case held.dropsForeignKey(ch):
 			heldForeignKeys = append(heldForeignKeys, ch)
