@@ -1,15 +1,11 @@
 package preflight_test
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"strconv"
-	"strings"
 	"testing"
-	"time"
 
-	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -627,8 +623,6 @@ func TestCheckCopySwapShapeRefusesSubscriptionTarget(t *testing.T) {
 	require.NoError(t, err)
 	_, err = publisher.Exec(t.Context(), `CREATE PUBLICATION pub_applied FOR TABLE public.applied`)
 	require.NoError(t, err)
-	_, err = publisher.Exec(t.Context(), `SELECT pg_create_logical_replication_slot('sub_applied', 'pgoutput')`)
-	require.NoError(t, err)
 
 	subscriberURL := testutil.NewDatabase(t, serverURL)
 	subscriber, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: subscriberURL})
@@ -644,40 +638,7 @@ func TestCheckCopySwapShapeRefusesSubscriptionTarget(t *testing.T) {
 			id bigint PRIMARY KEY
 		)`)
 	require.NoError(t, err)
-	_, err = subscriber.Exec(t.Context(), `
-		CREATE SUBSCRIPTION sub_applied
-			CONNECTION '`+sameClusterConnInfo(t, publisherURL)+`'
-			PUBLICATION pub_applied
-			WITH (create_slot = false, slot_name = 'sub_applied', copy_data = false)`)
-	require.NoError(t, err)
-	t.Cleanup(func() {
-		// The subscription is detached from its slot before it is dropped so
-		// the drop needs no publisher connection. Disabling only signals the
-		// apply worker to exit, and the publisher's walsender keeps the slot
-		// active until that worker's connection closes, so the slot is
-		// dropped once it is released rather than racing the worker.
-		ctx := context.WithoutCancel(t.Context())
-		for _, sql := range []string{
-			`ALTER SUBSCRIPTION sub_applied DISABLE`,
-			`ALTER SUBSCRIPTION sub_applied SET (slot_name = NONE)`,
-			`DROP SUBSCRIPTION sub_applied`,
-		} {
-			_, err := subscriber.Exec(ctx, sql)
-			assert.NoError(t, err, sql)
-		}
-		const slotReleaseDeadline = 10 * time.Second
-		assert.EventuallyWithT(t, func(collect *assert.CollectT) {
-			var active bool
-			err := publisher.QueryRow(ctx,
-				`SELECT active FROM pg_replication_slots WHERE slot_name = 'sub_applied'`).Scan(&active)
-			if !assert.NoError(collect, err, "read the slot") {
-				return
-			}
-			assert.False(collect, active, "the apply worker's walsender still holds the slot")
-		}, slotReleaseDeadline, 50*time.Millisecond)
-		_, err := publisher.Exec(ctx, `SELECT pg_drop_replication_slot('sub_applied')`)
-		assert.NoError(t, err)
-	})
+	testutil.Subscribe(t, publisher, subscriber, publisherURL, "sub_applied", "pub_applied")
 	f := copySwapShapeFixture{serverURL: subscriberURL, pool: subscriber, schema: "public"}
 
 	_, err = f.check(t, "applied")
@@ -685,17 +646,6 @@ func TestCheckCopySwapShapeRefusesSubscriptionTarget(t *testing.T) {
 		"1 subscription applies changes into the table: sub_applied")
 	_, err = f.check(t, "sibling")
 	require.NoError(t, err, "a table the subscription does not apply into is not its target")
-}
-
-// sameClusterConnInfo is the keyword/value connection string a subscription
-// on this cluster uses to reach databaseURL from the server's own side.
-func sameClusterConnInfo(t *testing.T, databaseURL string) string {
-	t.Helper()
-	cfg, err := pgx.ParseConfig(databaseURL)
-	require.NoError(t, err)
-	quote := func(v string) string { return strings.ReplaceAll(v, "'", "''") }
-	return fmt.Sprintf("host=localhost port=5432 dbname=%s user=%s password=%s",
-		quote(cfg.Database), quote(cfg.User), quote(cfg.Password))
 }
 
 // Objects the named causes do not cover can still depend on the table's OID

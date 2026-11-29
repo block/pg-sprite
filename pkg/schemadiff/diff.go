@@ -857,9 +857,9 @@ func alterColumnChanges(table string, live, desired Column) ([]Change, error) {
 	}
 	// An identity's sequence declaration is part of what the file states,
 	// and the diff does not converge it, so a difference fails closed. A
-	// serial's is not compared: the serial shorthand cannot state one, so
-	// the desired side always carries the defaults and export refuses a
-	// live serial declared otherwise.
+	// serial's options are not compared, since the serial shorthand cannot
+	// state them, but its sequence's type is (checkSerialSequenceType): the
+	// shorthand states that through the serial it names.
 	// A type change on the column retypes its identity sequence too, so
 	// live is compared as the type change would leave it.
 	if desired.Identity != IdentityNone {
@@ -867,6 +867,9 @@ func alterColumnChanges(table string, live, desired Column) ([]Change, error) {
 			return nil, unsupported(CauseIdentitySequence, "%w: column %q identity sequence differs between live (%s) and desired (%s)",
 				ErrUnsupportedChange, live.Name, formatSequence(after), formatSequence(desired.Sequence))
 		}
+	}
+	if err := checkSerialSequenceType(live, desired); err != nil {
+		return nil, err
 	}
 	// A collation change rewrites the column and rebuilds its indexes —
 	// the engine does not derive it, so a delta fails closed instead of
@@ -1111,6 +1114,96 @@ func identitySequenceAfterRetype(live Column, to string) *SequenceOptions {
 		opts.Max = toMax
 	}
 	return declaredSequence(to, opts)
+}
+
+// checkSerialSequenceType refuses a serial column whose owned sequence
+// would keep a different type than the desired serial's. PostgreSQL never
+// retypes a serial's sequence: ALTER COLUMN ... TYPE leaves it as it was, and
+// so does the copy-and-swap cutover, which only re-owns it. A serial widened
+// to bigint would then stop issuing values at the integer limit while the
+// file says bigserial, so the difference fails closed with the statement
+// that converges it. The sequence's type is its declared one, or the
+// column's when the sequence is at its column type's defaults.
+//
+// A column whose default calls more than one sequence it owns carries none
+// of them in the model, so its sequence type cannot be read and the check
+// fails closed rather than compare the column's own type.
+func checkSerialSequenceType(live, desired Column) error {
+	if !live.SequenceOwned || !desired.SequenceOwned || desired.Identity != IdentityNone {
+		return nil
+	}
+	if live.MultipleOwnedSequences {
+		return unsupported(CauseSerialSequenceType,
+			"%w: column %q has a default that calls more than one sequence the column owns, so the type of its serial's sequence cannot be compared; leave the column one owned sequence with owner tooling, then plan again",
+			ErrUnsupportedChange, live.Name)
+	}
+	have, want := sequenceType(live), sequenceType(desired)
+	if have == want {
+		return nil
+	}
+	if narrows(have, want) {
+		// Narrowing the sequence fails once it has issued a value past the
+		// narrower type's maximum, so the file is what changes. When only
+		// the sequence was widened, ahead of widening the column, narrowing
+		// it back is the other way out.
+		if live.Type == desired.Type {
+			return unsupported(CauseSerialSequenceType,
+				"%w: column %q owns a sequence of type %s, but the desired column's sequence is %s; declare the column %s in the file to widen the column to match, or, if the sequence has issued no value past the %s maximum, run ALTER SEQUENCE %s AS %s on the target",
+				ErrUnsupportedChange, live.Name, have, want, serialOf(have), want, live.SequenceName, want)
+		}
+		return unsupported(CauseSerialSequenceType,
+			"%w: column %q owns a sequence of type %s, but the desired column's sequence is %s; declare the column %s in the file to keep the live sequence",
+			ErrUnsupportedChange, live.Name, have, want, serialOf(have))
+	}
+	next := ""
+	if live.Type != desired.Type {
+		next = ", and the next plan retypes the column"
+	}
+	return unsupported(CauseSerialSequenceType,
+		"%w: column %q owns a sequence of type %s, but the desired column's sequence is %s, and changing the column's type never retypes its sequence; run ALTER SEQUENCE %s AS %s on the target first%s",
+		ErrUnsupportedChange, live.Name, have, want, live.SequenceName, want, next)
+}
+
+// sequenceWidth ranks the types a sequence can have by their range, zero
+// for a type a sequence cannot have.
+func sequenceWidth(typ string) int {
+	switch typ {
+	case "smallint":
+		return 2
+	case "integer":
+		return 4
+	case "bigint":
+		return 8
+	}
+	return 0
+}
+
+// narrows reports whether a sequence of type want has a smaller range than
+// one of type have.
+func narrows(have, want string) bool {
+	h, w := sequenceWidth(have), sequenceWidth(want)
+	return h > 0 && w > 0 && w < h
+}
+
+// serialOf names the serial type whose sequence has the given type.
+func serialOf(sequenceType string) string {
+	switch sequenceType {
+	case "smallint":
+		return "smallserial"
+	case "integer":
+		return "serial"
+	default:
+		return "bigserial"
+	}
+}
+
+// sequenceType is the type of the sequence a column owns: the declared
+// one, or the column's own when the declaration is at its defaults.
+func sequenceType(c Column) string {
+	if c.Sequence != nil {
+		return c.Sequence.Type
+	}
+	return c.Type
 }
 
 // integerTypeRange returns the smallest and largest value of an integer

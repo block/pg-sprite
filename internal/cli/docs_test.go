@@ -157,7 +157,7 @@ func TestCLIOutputExamplesMatchPipelineOutput(t *testing.T) {
 			"finish the stopped run by running this statement with migrate --alter, --copy-and-swap, and --block-writes public.orders " +
 			"(migrate.Run with CopySwapOptions.BlockWrites; desired-state execution takes no block-writes acknowledgement), " +
 			"or abandon it with pg-sprite discard public.orders (schemachange.Runner.Discard); " +
-			"until then the source stays fenced and every write to it fails with SQLSTATE 55006; nothing was executed",
+			"until then the source stays fenced and every application write to it fails with SQLSTATE 55006; nothing was executed",
 		WritesBlocked: true,
 	}.WithRefusal(verdict.Environmental(verdict.ReasonCopyAndSwapRefused).WithCause("resume-mode-mismatch"))
 	// The executed verdict is captured from a run; its detail is the

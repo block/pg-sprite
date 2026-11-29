@@ -101,6 +101,21 @@ func writeDependentHelp(w *stickyWriter, d planner.Decision) {
 	help(planner.ReasonDependentGeneratedColumn, "generated column", "generated columns", d.DependentGeneratedColumns, planner.GeneratedColumnHelp)
 }
 
+// writeSubscriptions warns of the logical replication subscriptions whose
+// replication into the table d stops, and notes those whose replication a
+// row the publisher sends later can stall. PostgreSQL lets both changes
+// run; the subscriber fails only when the publisher's next change arrives.
+func writeSubscriptions(w *stickyWriter, d planner.Decision) {
+	if len(d.StopsSubscriptions) > 0 {
+		w.diag("warning", "", fmt.Sprintf("%s — replication into this table from %s stops on the first change the publisher sends that the table can no longer take; %s",
+			d.Operation, planner.DependentsPhrase("subscription", "subscriptions", d.StopsSubscriptions), planner.SubscriptionHelp(d.Kind)))
+	}
+	if len(d.MayStallSubscriptions) > 0 {
+		w.diag("note", "", fmt.Sprintf("%s — replication into this table from %s stops at the first row the publisher sends that breaks the new rule; %s",
+			d.Operation, planner.DependentsPhrase("subscription", "subscriptions", d.MayStallSubscriptions), planner.MayStallSubscriptionHelp))
+	}
+}
+
 // writeStatementDiagnostics renders one plan statement's labeled entries —
 // the statement itself, its refusal, its classifications, guidance, the
 // substitution notes, and the docs anchors — and returns the execution
@@ -128,6 +143,7 @@ func writeStatementDiagnostics(w *stickyWriter, n int, ps plan.Statement, runner
 			w.diag("note", "", fmt.Sprintf("%s converts each stored value in the session time zone %s", d.Operation, d.ReadsInTimeZone))
 		}
 		writeDependentHelp(w, d)
+		writeSubscriptions(w, d)
 		if len(d.PartitionKeyTables) > 0 {
 			w.diag("help", "", planner.PartitionKeyHelp)
 		}

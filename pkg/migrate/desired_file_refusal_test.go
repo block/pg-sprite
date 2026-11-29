@@ -190,8 +190,9 @@ func TestDesiredFileRefusalLeavesInputErrorsAlone(t *testing.T) {
 }
 
 // A change the diff does not derive is refused as a desired-file refusal,
-// classed by the cause the diff names: a storage parameter or identity
-// sequence difference is the owner's to change directly, a persistence
+// classed by the cause the diff names: a storage parameter, identity
+// sequence, or serial sequence type difference is the owner's to change
+// directly, a persistence
 // change needs a rewrite, and a partitioning difference waits on a
 // capability. The detail keeps the diff's message.
 func TestDesiredFileRefusalClassesUnsupportedChanges(t *testing.T) {
@@ -205,6 +206,16 @@ func TestDesiredFileRefusalClassesUnsupportedChanges(t *testing.T) {
 			m.Columns[0].Identity = schemadiff.IdentityAlways
 			m.Columns[0].Sequence = &schemadiff.SequenceOptions{
 				Type: "bigint", Start: 1, Increment: 1, Min: 1, Max: maxValue, Cache: 1,
+			}
+		}
+	}
+	serial := func(sequenceType string) func(*schemadiff.Model) {
+		return func(m *schemadiff.Model) {
+			m.Columns[0].SequenceOwned = true
+			if sequenceType != "" {
+				m.Columns[0].Sequence = &schemadiff.SequenceOptions{
+					Type: sequenceType, Start: 1, Increment: 1, Min: 1, Max: 2147483647, Cache: 1,
+				}
 			}
 		}
 	}
@@ -224,6 +235,8 @@ func TestDesiredFileRefusalClassesUnsupportedChanges(t *testing.T) {
 			schemadiff.CauseColumnStorage, verdict.ClassNoOnlineSafetyProblem, verdict.ReasonUnsupportedStatement, verdict.OwnerDirectOperator},
 		{"identity sequence", model(identity(9223372036854775807)), model(identity(5000)),
 			schemadiff.CauseIdentitySequence, verdict.ClassNoOnlineSafetyProblem, verdict.ReasonUnsupportedStatement, verdict.OwnerDirectOperator},
+		{"serial sequence type", model(serial("integer")), model(serial("")),
+			schemadiff.CauseSerialSequenceType, verdict.ClassNoOnlineSafetyProblem, verdict.ReasonUnsupportedStatement, verdict.OwnerDirectOperator},
 		{"persistence", model(unchanged), model(func(m *schemadiff.Model) { m.Unlogged = true }),
 			schemadiff.CausePersistence, verdict.ClassCapabilityBoundary, verdict.ReasonRewriteRequired, ""},
 		{"partition key", model(unchanged), model(func(m *schemadiff.Model) { m.PartitionKey = "RANGE (id)" }),
