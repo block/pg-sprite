@@ -112,7 +112,8 @@ GRANT SELECT ON events TO reader;
 }
 
 // An enum type file names every statement beside its CREATE TYPE, not only
-// the first.
+// the first: a comment no desired file holds is refused naming its object,
+// and a second type is refused as belonging in a file of its own.
 func TestParseDesiredFileEnumNamesEveryExtraStatement(t *testing.T) {
 	sql := `CREATE TYPE order_status AS ENUM ('placed', 'shipped');
 COMMENT ON TYPE order_status IS 'Where an order is';
@@ -124,9 +125,12 @@ CREATE TYPE order_status_old AS ENUM ('placed');
 	require.True(t, ok, "%v", err)
 	require.Len(t, refused.Refusals, 2)
 	assert.Equal(t, []int{2, 3}, []int{refused.Refusals[0].Line, refused.Refusals[1].Line})
-	for _, refusal := range refused.Refusals {
-		assert.ErrorIs(t, refusal, ErrEnumTypeAlone)
-	}
+	comment, ok := errors.AsType[*DisallowedStatementError](refused.Refusals[0])
+	require.True(t, ok, "%v", refused.Refusals[0])
+	assert.Equal(t, DeclaredComment, comment.Object)
+	second, ok := errors.AsType[*EnumTypeFileError](refused.Refusals[1])
+	require.True(t, ok, "%v", refused.Refusals[1])
+	assert.Equal(t, DeclaredEnumType, second.Object)
 }
 
 // A row-security file's table and indexes are admitted apart from its row
@@ -195,4 +199,32 @@ func TestRefusalCollectorKeepsTheCauseWhenTheSourceCannotBeScanned(t *testing.T)
 	second := collector.refuse(1, nil, ErrMultipleCreateTables)
 	assert.ErrorIs(t, second, ErrMultipleCreateTables)
 	assert.Same(t, scanErr, source.scanErr, "the source is scanned once")
+}
+
+// A file that declares no table and also holds a refused statement reports
+// both, so its author adds the table and fixes the statement in one edit. A
+// file whose CREATE TABLE is itself refused still declares a table, so it
+// reports only the refusal.
+func TestParseDesiredFileReportsAMissingTableBesideItsRefusals(t *testing.T) {
+	t.Run("no table", func(t *testing.T) {
+		_, err := ParseDesiredFile("CREATE INDEX orders_placed_at ON orders (placed_at);\nALTER TABLE orders ADD COLUMN note text;\n")
+		require.ErrorIs(t, err, ErrNoCreateTable)
+		refused, ok := errors.AsType[*RefusedStatementsError](err)
+		require.True(t, ok, "the error lists the refused statements: %v", err)
+		require.Len(t, refused.Refusals, 1)
+		assert.Equal(t, 2, refused.Refusals[0].Line)
+		assert.ErrorIs(t, refused.Refusals[0], ErrDisallowedStatement)
+	})
+	t.Run("only refused statements", func(t *testing.T) {
+		_, err := ParseDesiredFile("CREATE DOMAIN email AS text;\nCREATE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 1';\n")
+		refused, ok := errors.AsType[*RefusedStatementsError](err)
+		require.True(t, ok, "the error lists the refused statements: %v", err)
+		assert.Len(t, refused.Refusals, 2)
+		assert.NotErrorIs(t, err, ErrNoCreateTable, "removing the refused statements is the remedy, not adding a table")
+	})
+	t.Run("a refused table", func(t *testing.T) {
+		_, err := ParseDesiredFile("CREATE TABLE prod.orders (id bigint PRIMARY KEY);\n")
+		require.ErrorIs(t, err, ErrQualifiedName)
+		assert.NotErrorIs(t, err, ErrNoCreateTable)
+	})
 }

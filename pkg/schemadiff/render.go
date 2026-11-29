@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
 
@@ -78,6 +79,16 @@ var ErrUnrenderableSequenceOptions = errors.New("sequence options cannot be rend
 // no other way to declare the second (see ErrDesiredConstraintMerged).
 var ErrUnrenderableMergedConstraints = errors.New("constraints that repeat each other on the same columns cannot be rendered as a desired schema")
 
+// ErrUnrenderableEncoding is returned for a table whose definition holds
+// text that cannot be written as UTF-8, which a desired file is. Sessions
+// ask the server for UTF-8 and it converts text from the database's
+// encoding; when the encoding has no UTF-8 character for a byte, the server
+// refuses to send it, and Introspect returns this verdict with the server's
+// error. A SQL_ASCII database stores bytes without declaring their
+// encoding, and its sessions take them as stored, so Render checks its own
+// output and returns this verdict for text that is not valid UTF-8.
+var ErrUnrenderableEncoding = errors.New("definition holds text that cannot be written as UTF-8, such as bytes a SQL_ASCII database stores without converting them")
+
 // renderRefusals returns every verdict the renderer refuses a table with.
 func renderRefusals() []error {
 	return []error{
@@ -91,6 +102,7 @@ func renderRefusals() []error {
 		ErrMultipleOwnedSequences,
 		ErrUnrenderableSequenceOptions,
 		ErrUnrenderableMergedConstraints,
+		ErrUnrenderableEncoding,
 		ErrUnrenderableUnattachedIndex,
 		ErrUnrenderablePartitionedRowSecurity,
 		ErrUnrenderableRowSecurity,
@@ -248,6 +260,9 @@ func renderTable(m Model, opts RenderOptions) (string, error) {
 	}
 
 	out := b.String()
+	if !utf8.ValidString(out) {
+		return "", fmt.Errorf("render table %q: %w", m.Table, ErrUnrenderableEncoding)
+	}
 	if _, err := statement.ParseDesired(out); err != nil {
 		return "", fmt.Errorf("render table %q: output not admissible as a desired schema: %w", m.Table, err)
 	}
@@ -309,7 +324,8 @@ func renderOptions(opts []string) (string, error) {
 // refused because the sequence it references cannot exist there. An
 // explicit column collation is written after the type, schema-qualified as
 // the catalog names it, so the file materializes to the same collation and
-// a later plan compares it. A virtual generated column is refused because
+// a later plan compares it; a declared storage mode and compression method
+// are written the same way. A virtual generated column is refused because
 // no desired file can declare one, and so is a sequence declaration the
 // column's definition cannot state.
 func renderColumnDef(table string, c Column) (string, error) {
@@ -336,14 +352,6 @@ func renderColumnDef(table string, c Column) (string, error) {
 		return collatedColumnDef(c), nil
 	}
 	return columnDef(c), nil
-}
-
-// collatedColumnDef is columnDef with the column's COLLATE clause, which
-// PostgreSQL takes directly after the type.
-func collatedColumnDef(c Column) string {
-	collated := c
-	collated.Type = collatedType(c)
-	return columnDef(collated)
 }
 
 // identityExpressible refuses an identity column whose sequence a column

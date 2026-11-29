@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/block/pg-sprite/pkg/statement"
 )
@@ -328,15 +329,39 @@ func resolveValues(ctx context.Context, q querier, columns []attachKeyColumn, da
 		}
 	}
 	values := make([]boundValue, len(datums))
+	literals := make([]string, 0, len(texts))
 	next := 0
 	for i, d := range datums {
 		values[i] = boundValue{kind: d.Kind}
 		if d.Kind == statement.BoundValue {
 			values[i].literal = "CAST(" + quoted[next] + " AS " + columns[i].typeSQL + ")"
+			literals = append(literals, values[i].literal)
 			next++
 		}
 	}
+	if err := castBoundValues(ctx, q, literals); err != nil {
+		return nil, err
+	}
 	return values, nil
+}
+
+// castBoundValues has the server cast each of the bound's values to its key
+// column's type, so a value the type rejects, such as an impossible date,
+// is refused here for every strategy rather than later in a proof's
+// ADD CONSTRAINT. The statement carries that value, so no rerun clears it.
+func castBoundValues(ctx context.Context, q querier, literals []string) error {
+	if len(literals) == 0 {
+		return nil
+	}
+	var cast bool
+	err := q.QueryRow(ctx, "SELECT true FROM (SELECT "+strings.Join(literals, ", ")+") AS bound_values").Scan(&cast)
+	if pgErr, ok := errors.AsType[*pgconn.PgError](err); ok && pgErr.Code[:2] == sqlstateClassDataException {
+		return fmt.Errorf("%w: a value of the bound does not fit the key's type: %w", errAttachBoundUnprovable, err)
+	}
+	if err != nil {
+		return fmt.Errorf("cast the bound's values to the key's types: %w", err)
+	}
+	return nil
 }
 
 // equalRangePrefix counts the leading key columns whose lower and upper

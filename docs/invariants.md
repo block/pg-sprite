@@ -590,7 +590,8 @@ and a lookalike `=` cannot hide the row (`TestLoadReadsTheSavedPositionUnderALoo
 `TestRowStatementsQualifyEveryCastAndOperator`) — the table lock confirmation `Save` and
 `Delete` run first is `pkg/dbconn`'s, its comparisons still bare, so on such a pool they refuse
 with LK-1 rather than write; the orphan-slot reaper's slot
-listing and live-row read and the slot lock's database identity read, which run on the same
+listing and live-row read, the unfinished-row read `status` and `reap` list runs from (which
+shares the live-row read's non-terminal phase predicate), and the slot lock's database identity read, which run on the same
 caller's pool, qualify every function, relation, cast, and operator too — `=`, `LIKE` as `~~`,
 `= ANY`, and `NOT IN` as `<> ALL` — and so do the reads `pkg/decode`'s drop decides on: the
 ownership check (`InspectSlot`'s `Own`, the one statement that spells a logical slot of the
@@ -799,7 +800,12 @@ and rival-backend tests), so a run whose lock went to another engine cannot stam
 checkpoint over the newer engine's row; `pkg/schemachange` `Runner.Discard` takes the table's
 lock itself before it reads the row or drops anything, and a held lock refuses it at once with
 `TableLockHeldError`, touching nothing, so a discard cannot overlap a run on the table
-(`TestRunnerDiscardRefusesWhileARunHoldsTheTableLock`); `pkg/migrate` `Run` and `RunDesired` prove, before the
+(`TestRunnerDiscardRefusesWhileARunHoldsTheTableLock`); `pkg/migrate` `RunRowSecurity` and
+`RunReviewedRowSecurity` take the table's lock the same way, from `Options.Connection` proven to
+reach the pool's database, before they read the checkpoint row, and run the row security
+change under the session's `Bind` context, so a run in progress stops the change at once with
+`TableLockHeldError`, nothing executed
+(`TestRunRowSecurityStopsAtOnceWhileTheTableLockIsHeld`); `pkg/migrate` `Run` and `RunDesired` prove, before the
 preflight and before the lock session opens, that `CopySwapOptions.Connection` reaches the
 pool's database (the cluster's system identifier and `current_database()` on both sides), and
 stop with `CopySwapConnectionMismatchError` otherwise, since an advisory lock taken in another
@@ -1210,11 +1216,24 @@ table while the catalog shows the run's shadow or retained source. Every other d
 on the table reads the row the same way before it does: `refuseOverStoppedRun` for an index
 rename, the accepted blocking passthrough, and a reviewed plan's index drop;
 `refuseEmptyPlanOverStoppedRun` for an empty plan in `RunDesired` and
-`RunDesiredWithRowSecurity`; `AdmitRowSecurityStoppedRun` before a row security file's atomic
-change; and `AdmitStoppedRun` and `AdmitPlanStoppedRun` in the dry runs, which end in the
-refusal the apply gives. `ALTER TYPE ... ADD VALUE` is exempt: it locks no table and changes
+`RunDesiredWithRowSecurity`; `RunRowSecurity` and `RunReviewedRowSecurity` before a row
+security file's atomic change, which read the row under the table's lock (LK-1), taken first
+and never waited for, so no run starts on the table between the read and the change's commit
+(`TestRunRowSecurityStopsAtOnceWhileTheTableLockIsHeld`); and `AdmitStoppedRun`,
+`AdmitPlanStoppedRun`, and `AdmitRowSecurityStoppedRun` in the dry runs, which end in the
+refusal the apply gives. The row security executors read no row themselves: a host reaches them
+through the migrate doors. `ALTER TYPE ... ADD VALUE` is exempt: it locks no table and changes
 nothing in a table's model; so is a reviewed plan's blocking drop of a partitioned table's
-index, since no copy-and-swap run can stop on a partitioned table. `pkg/schemachange` applies the
+index, since no copy-and-swap run can stop on a partitioned table; and so is a desired plan that
+creates its table, which runs only once the executing session finds the table absent.
+`TestEveryDoorChecksForAStoppedRunBeforeItExecutes` walks the package's source from every exported
+function and fails on a path to an executor call, a copy-and-swap `Runner`, or a desired plan
+reported converged that passes none of these checks and is not one of these exemptions. The walk
+proves a check is reached, not that its answer is obeyed: a door that reads the row and ignores a
+held table is caught only by that door's integration test, and an executor function passed as a
+value rather than called is not followed. It covers `pkg/migrate`'s doors alone; a host that calls
+`pkg/executor` itself owns the check, as [schemabot-integration.md](schemabot-integration.md)
+says. `pkg/schemachange` applies the
 same guard on the resume path: `InspectResume` and `Reconciler.Reconcile` read the row through
 `checkResumeRow` — the row must name this table and the derived slot (`resume-row-mismatch`),
 be non-terminal (`resume-row-terminal`), and not be a row whose cutover already began
@@ -1224,7 +1243,11 @@ it was handed, so a row of another source shape is `resume-row-mismatch` before 
 written (refuses-a-row-of-another-source-shape test). The `Runner` reads the row
 through `Store.Inspect` before it knows the statement, and holds a `copying`, `catching_up`,
 `reconciling`, or `verifying` row against the shadow `InspectShadow` re-derives — shadow name, both fingerprints, and the
-JSON-encoded proof the row carries (`resume-row-mismatch` otherwise) — and refuses a relation
+JSON-encoded proof the row carries (`resume-row-mismatch` otherwise, except that a row whose shadow fingerprint matches and
+whose source fingerprint, or source relation or source fidelity snapshot alone, differs is `resume-source-changed`: the source was changed under
+the stopped run, the environment's doing rather than the row's, and the refusal wraps a `StandingRunError` naming the shadow,
+the fence or slot and publication, and the row the run leaves for a restart or `Runner.Discard`;
+`checkRowDescribes`, refuses-to-resume-a-stopped-run-whose-source-changed-by-hand test) — and refuses a relation
 under the shadow's name that no row records (`shadow-unrecorded`), since the row is the only
 record of which statement a shadow embodies, and a row whose swap has not committed and whose
 shadow no relation bears (`resume-shadow-gone`, in any phase from `copying` to a `cutover` whose swap
@@ -1352,17 +1375,25 @@ orphan, under `Store.WithSlotLock`, every table's rows read again by slot name t
 `Store.LiveRowNamesSlot`, through `DropIdleSlot` (discard-drops-an-unrecorded-shadow-and-slot
 test), and refuses as `resume-slot-foreign` a slot another table's live row names, since the
 derived name is a hash two tables can share
-(`TestRunnerDiscardKeepsTheSlotAnotherTablesRowNames`) — where
+(`TestRunnerDiscardKeepsTheSlotAnotherTablesRowNames`), and a slot a process holds with
+`decode.ErrSlotActive`; both refusals are judged first, before the shadow or the fence is
+dropped, and again at the slot for a row or holder that arrived in between
+(`TestRunnerDiscardRefusesAHeldUnrecordedSlotBeforeDroppingAnything`) — where
 `Runner.checkDiscardable` drops a slot only when it is the target's derived name and refuses any other
 as `resume-row-mismatch` before discarding anything (refuses-a-row-naming-another-engine-slot
 test); the slot
 is dropped once the swap has committed, before the old table is settled, and a run resumed on
 a swapped row drops the slot it left too). Each runner refuses the other kind's row as
-`resume-row-decoding`: a quiesced target's run never creates a slot and refuses a row naming a
-slot or publication, or standing in `catching_up` or `reconciling`, since a run without the
-slot would leave it behind as nobody's; a decoding target's run refuses a row that names no
-slot, since the source behind it was fenced, not captured, and no stream could replay what it
-missed (refuses-a-row-that-names-a-slot, refuses-the-other-kind-of-runs-row tests).
+`resume-mode-mismatch`, an `environmental` refusal that writes nothing: a quiesced target's
+run never creates a slot and refuses a row naming a slot and publication, since a run without
+the slot would leave it behind as nobody's; a decoding target's run refuses a row that names
+neither, since the source behind it was fenced, not captured, and no stream could replay what
+it missed. A row neither kind writes — a slot or a publication named alone, or neither named in
+`catching_up` or `reconciling` — is refused by both as `resume-row-decoding`
+(refuses-a-row-that-names-a-slot, refuses-a-row-that-names-a-slot-without-a-publication,
+refuses-a-row-in-a-decoding-phase, refuses-the-other-kind-of-runs-row tests, and the front
+door's stopped-mid-copy tests, which hold that a run of the other mode is told the flag and
+`pg-sprite discard` rather than an engine fault).
 *Source:* [low-level-design § Postgres-specific risks](low-level-design.md#postgres-specific-risks-to-design-around).
 
 ### ST-4 — Slot loss is a modeled state transition, not a crash
@@ -1513,7 +1544,10 @@ invalid, or when a name the swap must assign is already taken; it also pairs eve
 index and extended statistics object with its shadow counterpart by catalog definition (setting
 aside only the default operator class and the column's own collation of a key column the
 statement retyped, which the server re-derives for the new type; an operator class or collation
-written in the index still has to agree) and lists the sequences the swap must re-own. Before that,
+written in the index still has to agree) and lists the sequences the swap must re-own. A
+`Runner` the gate stops on `cutover-schema-drift` or `cutover-fidelity-drift` cannot go on, so it returns the refusal with a
+`StandingRunError` beside it (`withStandingRun`) naming the shadow, the fence or slot and publication, and the checkpoint row it
+leaves for a restart or `Runner.Discard` (cutover-drift-names-what-the-live-run-leaves test). Before that,
 `pkg/schemachange` refuses to build a shadow the source's owner does not own, and refuses to inspect or drop anything under the
 shadow's name that is not a plain table the source's owner owns (an inspected shadow must also
 still draw each identity default from the source's sequence). *Source:*
@@ -1663,8 +1697,9 @@ and the referenced table's names still resolve to the tables it resolved and tha
 exactly one foreign key the parent's statement could adopt — validated, attached to nothing, and
 of the requested definition apart from any `ON DELETE` column list, the rule PostgreSQL 14 to 17
 adopt by — which is the one its leaf step recorded, refusing a leaf changed since its leaf step as
-`partitioned-foreign-key-leaf-changed`, which a rerun gets past; when the change is a column-list
-foreign key, the rerun refuses it as `partitioned-foreign-key-conflict` before any leaf step
+`partitioned-foreign-key-leaf-changed`, which a rerun gets past; when the change is a foreign key the
+parent could adopt whose `ON DELETE` column list is not the requested one, the rerun refuses it as
+`partitioned-foreign-key-conflict` before any leaf step
 (`TestAddPartitionedForeignKeyParentStepFailsClosed`); a rerun reports the parent's foreign key
 done only when every partition carries one it adopted
 (`TestRequireAdoptedFKEverywhereRefusesAPartitionTheParentsDidNotAdopt`).

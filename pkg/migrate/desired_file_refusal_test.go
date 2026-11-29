@@ -3,6 +3,7 @@ package migrate
 import (
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/block/pg-sprite/pkg/schemadiff"
@@ -28,10 +29,10 @@ func TestDesiredFileRefusalVerdicts(t *testing.T) {
 	}{
 		{"domain file", "CREATE DOMAIN email AS text",
 			"CREATE DOMAIN email AS text", verdict.ClassNoOnlineSafetyProblem, verdict.OwnerDirectOperator,
-			"a desired file holds one CREATE TABLE, its indexes, and its row security, or one enum type, so this statement is not allowed in it; nothing was planned or executed"},
+			"a desired file holds one CREATE TABLE, its indexes, and its row security, or one enum type, so this domain is not allowed in it; nothing was planned or executed"},
 		{"enum type in a table file", "CREATE TYPE mood AS ENUM ('happy', 'sad'); CREATE TABLE t (id int)",
 			"CREATE TYPE mood AS ENUM ('happy', 'sad')", verdict.ClassNoOnlineSafetyProblem, verdict.OwnerDirectOperator,
-			"a desired file holds one CREATE TABLE, its indexes, and its row security, or one enum type, so this statement is not allowed in it; nothing was planned or executed"},
+			"a desired file holds one CREATE TABLE, its indexes, and its row security, or one enum type, so this enum type belongs in a file of its own; nothing was planned or executed"},
 		{"enum label listed twice", "CREATE TYPE mood AS ENUM ('happy', 'happy')",
 			"unused", verdict.ClassByDesign, "",
 			"statement 1: a desired enum type's labels must be distinct, non-empty, and at most 63 bytes: \"happy\" is listed twice; nothing was planned or executed"},
@@ -48,6 +49,24 @@ func TestDesiredFileRefusalVerdicts(t *testing.T) {
 			"a desired file holds exactly one CREATE TABLE, and the declarative model does not plan partitions; nothing was planned or executed"},
 		{"renaming the empty enum label", "CREATE TABLE t (id int); ALTER TYPE mood RENAME VALUE '' TO 'blue'",
 			"ALTER TYPE mood RENAME VALUE '' TO 'blue'", verdict.ClassCapabilityBoundary, "",
+			"a desired file holds one CREATE TABLE, its indexes, and its row security, or one enum type, so this enum label change is not allowed in it; nothing was planned or executed"},
+		{"second enum type in an enum file", "CREATE TYPE mood AS ENUM ('happy'); CREATE TYPE tone AS ENUM ('calm')",
+			"CREATE TYPE tone AS ENUM ('calm')", verdict.ClassByDesign, "",
+			"a desired enum type file holds exactly one CREATE TYPE ... AS ENUM, so this enum type belongs in a file of its own; nothing was planned or executed"},
+		{"row security in an enum file", "CREATE TYPE mood AS ENUM ('happy'); ALTER TABLE t ENABLE ROW LEVEL SECURITY",
+			"ALTER TABLE t ENABLE ROW LEVEL SECURITY", verdict.ClassByDesign, "",
+			"a desired enum type file holds exactly one CREATE TYPE ... AS ENUM, so this row security change belongs in its table's file; nothing was planned or executed"},
+		{"comment in an enum file", "CREATE TYPE mood AS ENUM ('happy'); COMMENT ON TYPE mood IS 'x'",
+			"COMMENT ON TYPE mood IS 'x'", verdict.ClassNoOnlineSafetyProblem, verdict.OwnerDirectOperator,
+			"a desired file holds one CREATE TABLE, its indexes, and its row security, or one enum type, so this comment is not allowed in it; nothing was planned or executed"},
+		{"view in an enum file", "CREATE TYPE mood AS ENUM ('happy'); CREATE VIEW v AS SELECT 1",
+			"CREATE VIEW v AS SELECT 1", verdict.ClassNoOnlineSafetyProblem, verdict.OwnerDirectOperator,
+			"a desired file holds one CREATE TABLE, its indexes, and its row security, or one enum type, so this view is not allowed in it; nothing was planned or executed"},
+		{"label rename in an enum file", "CREATE TYPE mood AS ENUM ('happy'); ALTER TYPE mood RENAME VALUE 'happy' TO 'glad'",
+			"ALTER TYPE mood RENAME VALUE 'happy' TO 'glad'", verdict.ClassCapabilityBoundary, "",
+			"a desired file holds one CREATE TABLE, its indexes, and its row security, or one enum type, so this enum label change is not allowed in it; nothing was planned or executed"},
+		{"row security under IF EXISTS in an enum file", "CREATE TYPE mood AS ENUM ('happy'); ALTER TABLE IF EXISTS t ENABLE ROW LEVEL SECURITY",
+			"ALTER TABLE IF EXISTS t ENABLE ROW LEVEL SECURITY", verdict.ClassByDesign, "",
 			"a desired file holds one CREATE TABLE, its indexes, and its row security, or one enum type, so this statement is not allowed in it; nothing was planned or executed"},
 		{"two unrelated tables", "CREATE TABLE a (id int); CREATE TABLE b (id int)",
 			"CREATE TABLE b (id int)", verdict.ClassByDesign, "",
@@ -100,6 +119,23 @@ func TestDesiredFileRefusalOfOneStatementListsNone(t *testing.T) {
 	require.True(t, ok, "%v", err)
 	assert.Equal(t, "COMMENT ON TABLE t IS 'x'", v.Statement)
 	assert.Empty(t, v.RefusedStatements)
+}
+
+// A file that refuses a statement and also declares no table for its other
+// statements says both in its verdict, so a CLI user adds the table and fixes
+// the statement in one edit.
+func TestDesiredFileRefusalNamesAMissingTableBesideItsRefusal(t *testing.T) {
+	_, err := statement.ParseDesiredFile("CREATE INDEX orders_placed_at ON orders (placed_at);\nALTER TABLE orders ADD COLUMN note text;\n")
+	v, ok := DesiredFileRefusal(err, "unused")
+	require.True(t, ok, "%v", err)
+	assert.Equal(t, "ALTER TABLE orders ADD COLUMN note text", v.Statement)
+	assert.Contains(t, v.Detail, "the file also declares no CREATE TABLE")
+	assert.True(t, strings.HasSuffix(v.Detail, "; nothing was planned or executed"), v.Detail)
+
+	_, err = statement.ParseDesiredFile("CREATE TABLE t (id int);\nCOMMENT ON TABLE t IS 'x';\n")
+	v, ok = DesiredFileRefusal(err, "unused")
+	require.True(t, ok, "%v", err)
+	assert.NotContains(t, v.Detail, "declares no CREATE TABLE", "a file with its table says nothing about a missing one")
 }
 
 // An input error outranks every refusal beside it: the file takes no verdict,
@@ -184,6 +220,8 @@ func TestDesiredFileRefusalClassesUnsupportedChanges(t *testing.T) {
 	}{
 		{"storage parameters", model(unchanged), model(func(m *schemadiff.Model) { m.Options = []string{"fillfactor=70"} }),
 			schemadiff.CauseStorageParameters, verdict.ClassNoOnlineSafetyProblem, verdict.ReasonUnsupportedStatement, verdict.OwnerDirectOperator},
+		{"column storage", model(unchanged), model(func(m *schemadiff.Model) { m.Columns[0].Compression = "pglz" }),
+			schemadiff.CauseColumnStorage, verdict.ClassNoOnlineSafetyProblem, verdict.ReasonUnsupportedStatement, verdict.OwnerDirectOperator},
 		{"identity sequence", model(identity(9223372036854775807)), model(identity(5000)),
 			schemadiff.CauseIdentitySequence, verdict.ClassNoOnlineSafetyProblem, verdict.ReasonUnsupportedStatement, verdict.OwnerDirectOperator},
 		{"persistence", model(unchanged), model(func(m *schemadiff.Model) { m.Unlogged = true }),

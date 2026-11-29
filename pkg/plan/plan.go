@@ -8,6 +8,7 @@ package plan
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"hash"
 
@@ -81,7 +82,17 @@ import (
 // whose replacement a constraint takes over.
 // Version 32 added the dependent-publication planner reason and the
 // dependent_publications decision field.
-const FormatVersion = 32
+// Version 33 added the not_null_from_type and constrained_type decision
+// fields.
+// Version 34 added the column-limit planner reason and the column_limit
+// decision field.
+// Version 35 added the statement-level uniqueness_kept_by field.
+// Version 36 added the statement-level refusal_cause field, the narrower
+// cause of a refusal whose reason spans more than one meaning, such as which
+// kind of foreign-key drop a declarative-foreign-key refusal is.
+// Version 37 added the published-without-key create-shape cause.
+// Version 38 added the statement-level lookups_kept_by field.
+const FormatVersion = 38
 
 // Source identifies which front door derived the plan.
 type Source string
@@ -166,6 +177,25 @@ type Statement struct {
 	// Adopts, and out of the fingerprint, which covers the statement that
 	// builds the replacement.
 	Replacement *schemadiff.IndexReplacement `json:"-"`
+	// UniquenessKeptBy is set on a diff-derived DROP INDEX of a unique index
+	// or DROP CONSTRAINT of a unique constraint when another unique index or
+	// key of the desired table rejects every duplicate the dropped one
+	// rejects and is in place before the drop runs (see
+	// schemadiff.Change.UniquenessKeptBy). It names that index or
+	// constraint, so a reviewer reads that the drop lets no duplicate in.
+	// The drop still removes an object, so it stays destructive.
+	// Explanatory: the fingerprint covers the statements that build the
+	// object it names, not this field.
+	UniquenessKeptBy string `json:"uniqueness_kept_by,omitempty"`
+	// LookupsKeptBy is set on a diff-derived drop of an index, unique or
+	// not, or of a unique constraint, when another index or key of the
+	// desired table answers every lookup the dropped one's index answers and is in place before the drop
+	// runs (see schemadiff.Change.LookupsKeptBy). It names that index or
+	// constraint, so a reviewer reads that queries keep an index to use.
+	// The drop still removes an object, so it stays destructive.
+	// Explanatory: the fingerprint covers the statements that build the
+	// object it names, not this field.
+	LookupsKeptBy string `json:"lookups_kept_by,omitempty"`
 	// Renames is the index a diff-derived ALTER INDEX ... RENAME TO
 	// renames and the definition it must still have when the rename runs
 	// (see schemadiff.Change.Renames). Out of the JSON report for the same
@@ -224,9 +254,16 @@ type Statement struct {
 	// declarative-foreign-key refusal is, say. A host branches on it to name
 	// the one remedy that applies. Set once, by the refusal that first
 	// refused the statement, and empty for a refusal with no narrower cause.
-	// In-process only, like Adopts: the JSON report carries no field for it,
-	// and it is not part of the fingerprint.
-	RefusalCause verdict.Cause `json:"-"`
+	// The JSON report carries it as refusal_cause, so a consumer of the
+	// report can name the remedy too. Explanatory, so it is not part of the
+	// fingerprint.
+	RefusalCause verdict.Cause `json:"refusal_cause,omitempty"`
+	// Publications names, sorted, the publications that would publish a new
+	// table's updates or deletes, on a CREATE TABLE refused with the
+	// published-without-key cause, so the operator learns which publication
+	// the target has that another database may not. Empty otherwise.
+	// Explanatory, so it is not part of the fingerprint.
+	Publications []string `json:"publications,omitempty"`
 	// Decisions are the planner's per-operation classifications.
 	Decisions []planner.Decision `json:"decisions"`
 	// ExecSQL is the ordered SQL the native backend would run — the safer
@@ -467,7 +504,7 @@ func RoutePartitionedForeignKeyBuilds(report *Report, serverMajor int) error {
 // the build is one the run executes as the build. A foreign key a desired
 // file adds is planned with a qualified referenced table and an explicit
 // referenced column list, which the build needs; one with a clause the build
-// cannot carry, such as an ON DELETE column list, keeps the planner's NOT
+// cannot carry, such as an unnamed foreign key, keeps the planner's NOT
 // VALID then VALIDATE steps and meets RoutePartitionedParent's refusal.
 func RouteDesiredPartitionedForeignKeyBuilds(report *Report, serverMajor int) error {
 	return routePartitionedForeignKeyBuilds(report, serverMajor, true)
@@ -556,9 +593,13 @@ func RefuseUnsupportedCreateShape(report *Report, refused []error) error {
 	}
 	causes := make([]executor.CreateShapeCause, len(refused))
 	refusals := make([]verdict.Refusal, len(refused))
+	publications := make([][]string, len(refused))
 	for i, err := range refused {
 		if err == nil {
 			continue
+		}
+		if shapeErr, ok := errors.AsType[*executor.CreateShapeError](err); ok {
+			publications[i] = shapeErr.Publications
 		}
 		causes[i] = executor.CreateShapeCauseOf(err)
 		if causes[i] == "" {
@@ -573,6 +614,14 @@ func RefuseUnsupportedCreateShape(report *Report, refused []error) error {
 	refuseStatements(report, func(i int) (verdict.Refusal, executor.CreateShapeCause) {
 		return refusals[i], causes[i]
 	})
+	for i := range report.Statements {
+		// Only the refusal that set the statement's cause names its
+		// publications; an earlier refusal keeps the statement as it was.
+		st := &report.Statements[i]
+		if st.Cause == executor.CreateShapePublishedWithoutKey && causes[i] == st.Cause {
+			st.Publications = publications[i]
+		}
+	}
 	return nil
 }
 

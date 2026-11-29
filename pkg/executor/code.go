@@ -7,7 +7,11 @@
 
 package executor
 
-import "errors"
+import (
+	"errors"
+
+	"github.com/block/pg-sprite/pkg/dbconn"
+)
 
 // Code is the stable string identity of one executor outcome; automation
 // branches on it, never on error text. Codes are part of the report
@@ -62,7 +66,8 @@ const (
 	// CodeInvalidIndexOwnLeftover: the failed build's own invalid index
 	// remains and is proven this run's leftover; the recovery runbook
 	// applies. A build that failed on its rows reports CodeDataFault
-	// instead, with the leftover still on its Cleanup.
+	// instead, and one that ran out of a resource CodeResourceExhausted,
+	// with the leftover still on its Cleanup.
 	CodeInvalidIndexOwnLeftover Code = "invalid-index-own-leftover"
 	// CodeInvalidIndexBuildInFlight: the invalid index under the requested
 	// name is another backend's concurrent build still in progress; wait.
@@ -107,9 +112,12 @@ const (
 	// partition key of every partitioned table in the tree; nothing was
 	// created.
 	CodeUniqueIndexPartitionKey Code = "unique-index-partition-key"
-	// CodeTableLockUnconfirmed: the pool's role cannot see when the session
-	// holding the build's table lock started, so the build cannot confirm
-	// the lock is its own; nothing was created.
+	// CodeTableLockUnconfirmed: a role cannot see when the session holding
+	// the table lock started, so the lock cannot be confirmed as that
+	// session's own; nothing was created. It is the pool's role for a
+	// partitioned build (ErrTableLockUnconfirmed), or the role the lock
+	// session itself runs as for any table lock, refused before the lock
+	// is taken (dbconn.ErrSessionStartHidden).
 	CodeTableLockUnconfirmed Code = "table-lock-unconfirmed"
 	// CodePartitionedForeignKeyNameTaken: the name a partitioned table's
 	// foreign key needs on a partition is held by another constraint; the
@@ -118,7 +126,8 @@ const (
 	// CodePartitionedForeignKeyConflict: a partition already has a foreign
 	// key that keeps the parent's from adopting the requested one as the
 	// only one, such as a second one of the requested definition or one the
-	// parent's statement could adopt that has an ON DELETE column list;
+	// parent's statement could adopt whose ON DELETE column list is not the
+	// requested one;
 	// nothing was added to it.
 	CodePartitionedForeignKeyConflict Code = "partitioned-foreign-key-conflict"
 	// CodePartitionedForeignKeyReferencedTable: the foreign key references a
@@ -213,6 +222,46 @@ const (
 	// CodePartitionedKeyUnsettled: partitions kept appearing without the key
 	// constraint until the build ran out of passes; a rerun resumes.
 	CodePartitionedKeyUnsettled Code = "partitioned-key-unsettled"
+	// CodeAttachPartitionBoundUnprovable: the online attach cannot derive a CHECK
+	// the server accepts as proof of the bound, for the parent's partition
+	// key or for the bound's values; nothing was changed.
+	CodeAttachPartitionBoundUnprovable Code = "attach-partition-bound-unprovable"
+	// CodeAttachPartitionProofNameTaken: a name a CHECK of the online attach needs on
+	// the table or the DEFAULT partition is held by another constraint; the
+	// occupant is left for an operator.
+	CodeAttachPartitionProofNameTaken Code = "attach-partition-proof-name-taken"
+	// CodeAttachPartitionColumnMissing: the table lacks a column the parent declares
+	// NOT NULL, which the attach refuses.
+	CodeAttachPartitionColumnMissing Code = "attach-partition-column-missing"
+	// CodeAttachPartitionNotNullNotValid: a column of the table the parent declares
+	// NOT NULL has a NOT VALID not-null constraint (PostgreSQL 18), which
+	// setting it NOT NULL would validate under ACCESS EXCLUSIVE.
+	CodeAttachPartitionNotNullNotValid Code = "attach-partition-not-null-not-valid"
+	// CodeAttachPartitionColumnRowType: a nullable column of a composite type is
+	// declared NOT NULL by the parent, which the online attach cannot set
+	// without a scan.
+	CodeAttachPartitionColumnRowType Code = "attach-partition-column-row-type"
+	// CodeAttachPartitionIndexUnsupported: the parent has an index or key constraint
+	// the online attach cannot give the table, such as an EXCLUDE
+	// constraint's or a DEFERRABLE key's; nothing was built for it.
+	CodeAttachPartitionIndexUnsupported Code = "attach-partition-index-unsupported"
+	// CodeAttachPartitionForeignKeyUnsupported: the parent has a foreign key the
+	// online attach cannot give the table; nothing was added for it.
+	CodeAttachPartitionForeignKeyUnsupported Code = "attach-partition-foreign-key-unsupported"
+	// CodeAttachPartitionUnderAnotherBound: the table is already a partition of the
+	// parent under a bound other than the statement's; it is left as it is.
+	CodeAttachPartitionUnderAnotherBound Code = "attach-partition-under-another-bound"
+	// CodeAttachPartitionParentChanged: the parent's CHECKs or NOT NULL columns
+	// changed while the online attach gave them to the table; what it
+	// finished stays, and a rerun brings the table to the parent as it is.
+	CodeAttachPartitionParentChanged Code = "attach-partition-parent-changed"
+	// CodeAttachPartitionNotReady: the online attach found the table or the DEFAULT
+	// partition short of what its earlier steps give them (a proof missing
+	// or NOT VALID, an index the ATTACH would still build, a foreign key it
+	// would create), or the DEFAULT partition was another table, so the
+	// ATTACH would scan or build; nothing was attached, and a rerun gives
+	// them what is missing.
+	CodeAttachPartitionNotReady Code = "attach-partition-not-ready"
 	// CodeEmptySequence: the sequence had no steps to run.
 	CodeEmptySequence Code = "empty-sequence"
 	// CodeUnsupportedSequenceStep: a step is not a shape the sequence
@@ -384,6 +433,16 @@ const (
 	// so correct the rows, drop the leftover concurrently, and run the
 	// change again.
 	CodeDataFault Code = "data-fault"
+	// CodeResourceExhausted: a concurrent index build failed because the
+	// server ran out of a resource or hit a configured limit (SQLSTATE class
+	// 53: disk full, out of memory, or a limit such as temp_file_limit). Like
+	// CodeDataFault it names the fault, not what was left behind: every rerun
+	// fails the same way until an operator frees the resource or raises the
+	// limit. The build returns an *InvalidIndexError whose Recoverable is
+	// false and whose Cleanup still says what it left, so free the resource
+	// or raise the limit, drop the leftover concurrently, and run the change
+	// again.
+	CodeResourceExhausted Code = "resource-exhausted"
 	// CodeInvariantViolation: a breach of the invariant registry; never a
 	// retry candidate.
 	CodeInvariantViolation Code = "invariant-violation"
@@ -452,6 +511,16 @@ func Codes() []Code {
 		CodePartitionedKeyParentConflict,
 		CodePartitionedKeySubPartitioned,
 		CodePartitionedKeyUnsettled,
+		CodeAttachPartitionBoundUnprovable,
+		CodeAttachPartitionProofNameTaken,
+		CodeAttachPartitionColumnMissing,
+		CodeAttachPartitionNotNullNotValid,
+		CodeAttachPartitionColumnRowType,
+		CodeAttachPartitionIndexUnsupported,
+		CodeAttachPartitionForeignKeyUnsupported,
+		CodeAttachPartitionUnderAnotherBound,
+		CodeAttachPartitionParentChanged,
+		CodeAttachPartitionNotReady,
 		CodeEmptySequence,
 		CodeUnsupportedSequenceStep,
 		CodeUnsupportedPartitionedParent,
@@ -487,6 +556,7 @@ func Codes() []Code {
 		CodeEnumNeighborMissing,
 		CodeTableNotFound,
 		CodeDataFault,
+		CodeResourceExhausted,
 		CodeInvariantViolation,
 		CodeExecutionFailed,
 	}
@@ -537,6 +607,14 @@ func (c Code) Permanent() bool {
 		CodePartitionedKeyUnsupportedShape,
 		CodePartitionedKeyParentConflict,
 		CodePartitionedKeySubPartitioned,
+		CodeAttachPartitionBoundUnprovable,
+		CodeAttachPartitionProofNameTaken,
+		CodeAttachPartitionColumnMissing,
+		CodeAttachPartitionNotNullNotValid,
+		CodeAttachPartitionColumnRowType,
+		CodeAttachPartitionIndexUnsupported,
+		CodeAttachPartitionForeignKeyUnsupported,
+		CodeAttachPartitionUnderAnotherBound,
 		CodeEmptySequence,
 		CodeUnsupportedSequenceStep,
 		CodeUnsupportedPartitionedParent,
@@ -570,6 +648,7 @@ func (c Code) Permanent() bool {
 		CodeEnumNeighborMissing,
 		CodeTableNotFound,
 		CodeDataFault,
+		CodeResourceExhausted,
 		CodeInvariantViolation:
 		return true
 	}
@@ -660,6 +739,11 @@ func sentinelCode(err error) Code {
 		return CodeUniqueIndexPartitionKey
 	case errors.Is(err, ErrTableLockUnconfirmed):
 		return CodeTableLockUnconfirmed
+	case errors.Is(err, dbconn.ErrSessionStartHidden):
+		// The lock session's own role cannot read its start: the same
+		// missing visibility as a pool that cannot read it, refused before
+		// the lock is taken, with the same remedy.
+		return CodeTableLockUnconfirmed
 	case errors.Is(err, ErrPartitionedForeignKeyNameTaken):
 		return CodePartitionedForeignKeyNameTaken
 	case errors.Is(err, ErrPartitionedForeignKeyConflict):
@@ -716,6 +800,34 @@ func sentinelCode(err error) Code {
 		return CodePartitionedKeySubPartitioned
 	case errors.Is(err, ErrPartitionedKeyUnsettled):
 		return CodePartitionedKeyUnsettled
+	case errors.Is(err, errAttachBoundUnprovable):
+		return CodeAttachPartitionBoundUnprovable
+	case errors.Is(err, errAttachProofNameTaken):
+		return CodeAttachPartitionProofNameTaken
+	case errors.Is(err, errAttachProofViolation):
+		// Rows of the table outside the bound, or of the DEFAULT partition
+		// inside it: corrected in the data before a rerun.
+		return CodeDataFault
+	case errors.Is(err, errAttachColumnMissing):
+		return CodeAttachPartitionColumnMissing
+	case errors.Is(err, errAttachNotNullNotValid):
+		return CodeAttachPartitionNotNullNotValid
+	case errors.Is(err, errAttachColumnRowType):
+		return CodeAttachPartitionColumnRowType
+	case errors.Is(err, errAttachIndexUnsupported):
+		return CodeAttachPartitionIndexUnsupported
+	case errors.Is(err, errAttachProofNotPlainTable):
+		// The index step refuses a table that is not plain first, under this
+		// code; the proof step's check is the same refusal reached later.
+		return CodeAttachPartitionIndexUnsupported
+	case errors.Is(err, errAttachForeignKeyUnsupported):
+		return CodeAttachPartitionForeignKeyUnsupported
+	case errors.Is(err, errAttachedUnderAnotherBound):
+		return CodeAttachPartitionUnderAnotherBound
+	case errors.Is(err, errAttachParentChanged):
+		return CodeAttachPartitionParentChanged
+	case attachNotReady(err):
+		return CodeAttachPartitionNotReady
 	case errors.Is(err, ErrEmptySequence):
 		return CodeEmptySequence
 	case errors.Is(err, ErrUnsupportedSequenceStep):
@@ -809,11 +921,12 @@ func (e *BudgetError) Code() Code {
 
 // Code returns the invalid-index outcome's stable code, derived from the
 // same state the error's rendering distinguishes: a build that failed on a
-// data fault, then the cleanup state — proven own leftover, another
+// data fault or on an exhausted resource, then the cleanup state — proven own leftover, another
 // backend's build in flight, abandoned on the target table, on another
-// table, not droppable, builder unobservable, or unproven. The data fault
+// table, not droppable, builder unobservable, or unproven. Either fault
 // outranks the cleanup state because it names what the operator corrects:
-// no handling of the leftover gets a rerun past the same rows. An invariant
+// no handling of the leftover gets a rerun past the same rows or the same
+// limit. An invariant
 // breach in either the build or the cleanup outranks both, as it does in
 // OutcomeCode. The cleanup sentinel stays in the chain for errors.Is.
 func (e *InvalidIndexError) Code() Code {
@@ -822,6 +935,8 @@ func (e *InvalidIndexError) Code() Code {
 		return CodeInvariantViolation
 	case e.buildDataFault():
 		return CodeDataFault
+	case isResourceExhausted(e.Build):
+		return CodeResourceExhausted
 	case errors.Is(e.Cleanup, ErrBuildLeftInvalidIndex):
 		return CodeInvalidIndexOwnLeftover
 	case errors.Is(e.Cleanup, ErrInvalidIndexBuildInFlight):
