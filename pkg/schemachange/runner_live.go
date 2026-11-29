@@ -169,6 +169,12 @@ func (r *Runner) fillLive(ctx context.Context, pool *pgxpool.Pool, lock *dbconn.
 	if err != nil {
 		return CutoverReady{}, report, err
 	}
+	// The ANALYZE runs while the capture still applies the stream, so the
+	// changes that arrive meanwhile stay off the drain the swap runs under
+	// its lock.
+	if err := r.analyzeShadowStatistics(ctx, pool, lock, state); err != nil {
+		return CutoverReady{}, report, err
+	}
 	// INV: LK-2 — the swap is started only once no reader or writer holds
 	// the table, and the wait for one runs here, under the capture.
 	if err := r.awaitCutoverLocks(ctx, pool, state.built); err != nil {

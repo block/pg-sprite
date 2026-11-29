@@ -192,7 +192,8 @@ func TestDryRunTextPartitionedForeignKeyBuild(t *testing.T) {
 
 // A copy-and-swap route the engine carries renders as one step: no literal
 // SQL is listed, the note says what the run does, and the apply footer
-// invites the real run.
+// invites the real run with what the route's preflight needs on top of
+// the --copy-and-swap a dry run reaches this plan with.
 func TestDryRunTextCopyAndSwapExecutes(t *testing.T) {
 	report := plan.NewReport(plan.SourceAlter)
 	report.Schema, report.Table, report.ServerVersion = "public", "users", "16.10"
@@ -218,7 +219,11 @@ func TestDryRunTextCopyAndSwapExecutes(t *testing.T) {
 	assert.Contains(t, text, "is not part of this dry run", "the note says the route's preflight is read at the run, not here")
 	assert.Contains(t, text, "  "+onlineDDLReferenceURL+"#type-rewrite\n")
 	assert.Contains(t, text, "plan:\n  public.users (PostgreSQL 16.10) — 1 statement, 1 step to run, 0 refused\n")
-	assert.Contains(t, text, "apply:\n  re-run without --dry-run\n")
+	assert.Contains(t, text, "apply:\n"+
+		"  re-run without --dry-run, adding --free-disk SIZE, the free space on the\n"+
+		"  table's volume; the server needs logical decoding, or add --block-writes\n"+
+		"  public.users to block the table's writes instead\n",
+		"the apply footer names what the route's preflight asks of the run beyond --copy-and-swap, which the re-run keeps")
 	assert.NotContains(t, text, "error[")
 	assert.NotContains(t, text, "runs as written")
 }
@@ -361,6 +366,55 @@ func TestDryRunTextRefusalAndDestructive(t *testing.T) {
 	assert.Contains(t, text, "  "+onlineDDLReferenceURL+"#unsupported-partitioned-parent\n")
 	assert.Contains(t, text, "  "+onlineDDLReferenceURL+"#destructive\n")
 	assert.Contains(t, text, "1 refused\n")
+}
+
+// A dropped index or unique constraint names what keeps its uniqueness and
+// its lookups under the destructive warning, so a reviewer reads that the
+// drop lets no duplicate in and leaves queries an index to use.
+func TestDryRunTextNamesWhatKeepsADroppedIndex(t *testing.T) {
+	cases := []struct {
+		name            string
+		unique, lookups string
+		want            []string
+	}{
+		{name: "lookups only", lookups: "posts_user_id_created_at_idx",
+			want: []string{"note:\n  posts_user_id_created_at_idx answers the same lookups, and is in place\n  before this drop runs\n"}},
+		{name: "uniqueness only", unique: "posts_tenant_slug_key",
+			want: []string{"note:\n  posts_tenant_slug_key keeps the same uniqueness, and is in place before\n  this drop runs\n"}},
+		{name: "one object keeps both", unique: "posts_slug_key", lookups: "posts_slug_key",
+			want: []string{"note:\n  posts_slug_key keeps the same uniqueness and answers the same lookups,\n  and is in place before this drop runs\n"}},
+		{name: "mixed-case name prints quoted", lookups: "Posts_Slug_Idx",
+			want: []string{"note:\n  \"Posts_Slug_Idx\" answers the same lookups, and is in place before this\n  drop runs\n"}},
+		{name: "two objects", unique: "posts_slug_key", lookups: "posts_slug_idx",
+			want: []string{
+				"note:\n  posts_slug_key keeps the same uniqueness, and is in place before this\n  drop runs\n",
+				"note:\n  posts_slug_idx answers the same lookups, and is in place before this\n  drop runs\n",
+			}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			report := plan.NewReport(plan.SourceDiff)
+			report.Schema, report.Table, report.ServerVersion = "public", "posts", "16.10"
+			report.Disposition = router.DispositionExecute
+			report.Statements = append(report.Statements, plan.Statement{
+				SQL:              `DROP INDEX public.posts_slug_uq`,
+				Destructive:      true,
+				Route:            planner.RouteNative,
+				Disposition:      router.DispositionExecute,
+				UniquenessKeptBy: tc.unique,
+				LookupsKeptBy:    tc.lookups,
+			})
+
+			var out strings.Builder
+			require.NoError(t, writeDryRunText(&out, palette{}, report))
+			text := out.String()
+			assert.Contains(t, text, "warning[destructive]:\n  this change discards live data or structure\n")
+			for _, want := range tc.want {
+				assert.Contains(t, text, want)
+			}
+			assert.Equal(t, len(tc.want), strings.Count(text, "is in place"))
+		})
+	}
 }
 
 // A dropped index of a partitioned table has no concurrent form, so the
@@ -1055,4 +1109,112 @@ func TestDryRunTextColumnLimitRefusal(t *testing.T) {
 	assert.Contains(t, text, `help: copy partition "app"."events_1" into a new table`)
 	assert.Contains(t, text, onlineDDLReferenceURL+"#column-limit")
 	assert.NotContains(t, text, "knows no safe path")
+}
+
+// A change that runs is still warned of when a trigger's function reads
+// the column it drops, since PostgreSQL lets the drop break the trigger,
+// and a trigger whose function cannot be checked is noted.
+func TestDryRunTextWarnsOfATriggerWhoseFunctionReadsTheColumn(t *testing.T) {
+	report := plan.NewReport(plan.SourceAlter)
+	report.Schema, report.Table, report.ServerVersion = "app", "orders", "16.10"
+	report.Disposition = router.DispositionExecute
+	report.Statements = append(report.Statements, plan.Statement{
+		SQL:         "ALTER TABLE app.orders DROP COLUMN updated_at",
+		Route:       planner.RouteNative,
+		Disposition: router.DispositionExecute,
+		Destructive: true,
+		Decisions: []planner.Decision{{
+			Kind:              statement.OpDropColumn,
+			Operation:         "DROP COLUMN updated_at",
+			Route:             planner.RouteNative,
+			Reason:            planner.ReasonMetadataOnly,
+			Destructive:       true,
+			TriggerReads:      []string{`"set_updated_at" ON "app"."orders" (function "app"."set_updated_at"() line 6)`},
+			UncheckedTriggers: []string{`"audit" ON "app"."orders" (function "app"."audit"() runs dynamic SQL)`},
+		}},
+	})
+
+	var out strings.Builder
+	require.NoError(t, writeDryRunText(&out, palette{}, report))
+	text := strings.Join(strings.Fields(out.String()), " ")
+	assert.Contains(t, text, `warning: DROP COLUMN updated_at — trigger "set_updated_at" ON "app"."orders" (function "app"."set_updated_at"() line 6) reads the column, and PostgreSQL does not stop the change; change the trigger function first, or the trigger fails on every row it fires on`)
+	assert.Contains(t, text, `note: trigger "audit" ON "app"."orders" (function "app"."audit"() runs dynamic SQL) may read the column; check its function before the change`)
+}
+
+// A plan that adds a column a publication sends, or creates a table one
+// publishes, warns with the publications, the slots that may read them,
+// and the order of work on the subscribers.
+func TestDryRunTextWarnsOfThePublicationsANewColumnReaches(t *testing.T) {
+	publications := []string{`"pub_all"`}
+	slots := []string{`"sub_orders"`, `"sub_audit"`}
+	for _, tc := range []struct {
+		sql  string
+		d    planner.Decision
+		want string
+	}{
+		{
+			sql: "ALTER TABLE app.orders ADD COLUMN note text",
+			d: planner.Decision{
+				Kind: statement.OpAddColumn, Operation: "ADD COLUMN note",
+				Route: planner.RouteNative, Reason: planner.ReasonMetadataOnly,
+				ReplicatingPublications: publications, ReplicationSlots: slots,
+			},
+			want: `warning: ADD COLUMN note — publication "pub_all" sends this column to logical replication, which pgoutput slots "sub_orders", "sub_audit" may be reading; a subscriber without the column stops at the first change that carries it, halting every table in its subscription; add the column on each subscriber first, then run the change here`,
+		},
+		{
+			sql: "CREATE TABLE app.refunds (id bigint PRIMARY KEY)",
+			d: planner.Decision{
+				Kind: statement.OpCreateTable, Operation: "CREATE TABLE",
+				Route: planner.RouteNative, Reason: planner.ReasonMetadataOnly,
+				ReplicatingPublications: publications, ReplicationSlots: slots[:1],
+			},
+			want: `warning: CREATE TABLE — publication "pub_all" publishes every new table in this schema, which pgoutput slot "sub_orders" may be reading; a subscriber without the table stops at the first change to it, halting every table in its subscription; create the table on each subscriber first, run the change here, then run ALTER SUBSCRIPTION ... REFRESH PUBLICATION on each subscriber`,
+		},
+	} {
+		report := plan.NewReport(plan.SourceAlter)
+		report.Schema, report.Table, report.ServerVersion = "app", "orders", "16.10"
+		report.Disposition = router.DispositionExecute
+		report.Statements = append(report.Statements, plan.Statement{
+			SQL: tc.sql, Route: planner.RouteNative, Disposition: router.DispositionExecute,
+			Decisions: []planner.Decision{tc.d},
+		})
+		var out strings.Builder
+		require.NoError(t, writeDryRunText(&out, palette{}, report))
+		assert.Contains(t, strings.Join(strings.Fields(out.String()), " "), tc.want, tc.sql)
+	}
+}
+
+// A change that stops a subscription's replication into the table warns
+// with the publisher-first fix for the change, and one a later row can
+// stall notes the rule to add on the publisher first.
+func TestDryRunTextWarnsOfTheSubscriptionsAChangeStops(t *testing.T) {
+	report := plan.NewReport(plan.SourceAlter)
+	report.Schema, report.Table, report.ServerVersion = "app", "orders", "16.10"
+	report.Disposition = router.DispositionExecute
+	report.Statements = append(report.Statements, plan.Statement{
+		SQL:         "ALTER TABLE app.orders DROP COLUMN note, ADD CONSTRAINT orders_kind_check CHECK (kind <> '')",
+		Route:       planner.RouteNative,
+		Disposition: router.DispositionExecute,
+		Destructive: true,
+		Decisions: []planner.Decision{{
+			Kind:               statement.OpDropColumn,
+			Operation:          "DROP COLUMN note",
+			Route:              planner.RouteNative,
+			Reason:             planner.ReasonMetadataOnly,
+			Destructive:        true,
+			StopsSubscriptions: []string{`"sub_orders"`},
+		}, {
+			Kind:                  statement.OpAddConstraint,
+			Operation:             "ADD CONSTRAINT orders_kind_check CHECK",
+			Route:                 planner.RouteNative,
+			Reason:                planner.ReasonSaferIdiom,
+			MayStallSubscriptions: []string{`"sub_orders"`, `"sub_audit"`},
+		}},
+	})
+
+	var out strings.Builder
+	require.NoError(t, writeDryRunText(&out, palette{}, report))
+	text := strings.Join(strings.Fields(out.String()), " ")
+	assert.Contains(t, text, `warning: DROP COLUMN note — replication into this table from subscription "sub_orders" stops on the first change the publisher sends that the table can no longer take; drop the column on the publisher first, or take it out of the publication, then run the change here`)
+	assert.Contains(t, text, `note: ADD CONSTRAINT orders_kind_check CHECK — replication into this table from subscriptions "sub_orders", "sub_audit" stops at the first row the publisher sends that breaks the new rule; add the same rule on the publisher first, so it never sends a row that breaks it`)
 }

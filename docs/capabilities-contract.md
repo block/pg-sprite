@@ -98,7 +98,7 @@ spellings.
 | `status_mark` | enum | yes | `✅`, `🟡`, `⚪`, `🔵`, `❌` |
 | `engine_path` | enum | yes | `native_as_is`, `native_safer_sequence`, `native_planned_flow`, `copy_and_swap`, `none` |
 | `maturity` | enum | conditionally | Required on T1 rows, absent otherwise: `ga` (generally available) or `preview` (runs only when the run opts in). A `copy_and_swap` row is `preview` while that route is opt-in. A `ga` row runs on every supported server major unless `min_server_major` names a later one |
-| `min_server_major` | integer | no | T1 rows only: the oldest PostgreSQL major the row runs on, present only when it is later than the oldest supported major; an older server refuses the operation |
+| `min_server_major` | integer | no | T1 rows only: the oldest PostgreSQL major the row runs on, present only when it is later than the oldest supported major; an older server refuses the operation. The row's `online_safety_detail` names the same major ("18 or later"), which the loader checks |
 | `online_safety_problem` | boolean | yes | The matrix's leading Yes/No answer |
 | `online_safety_detail` | string | no | Markdown qualification after Yes/No, without the leading answer |
 | `owning_tool_class` | string | conditionally | Required when `online_safety_problem` is false; absent otherwise; preserves the class named after “No —” |
@@ -189,7 +189,7 @@ and selecting rows by tier, by maturity, by engine path, by a front door's dispo
 and by owning tool class. That section is the one copy of the recipes; this contract
 only fixes the field names they select on.
 
-Human output may render a compact table, but JSON field names and enum values are the
+Human output is a display-only listing, but JSON field names and enum values are the
 automation contract. Stable JSON means deterministic content and closed vocabulary;
 it does not mean preserving insignificant whitespace.
 
