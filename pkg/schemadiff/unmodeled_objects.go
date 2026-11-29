@@ -4,7 +4,10 @@ import (
 	"context"
 	"fmt"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/block/pg-sprite/pkg/dbconn"
 )
 
 // UnmodeledKind names a kind of schema object the declarative model does not
@@ -48,14 +51,39 @@ const (
 	// UnmodeledStatistics is an extended statistics object (CREATE
 	// STATISTICS).
 	UnmodeledStatistics UnmodeledKind = "statistics"
+	// UnmodeledBaseType is a base type (CREATE TYPE with input and output
+	// functions). The array type PostgreSQL creates with every type is not
+	// reported separately.
+	UnmodeledBaseType UnmodeledKind = "base type"
+	// UnmodeledOperator is an operator, named with its operand types, since
+	// an overloaded name is several operators.
+	UnmodeledOperator UnmodeledKind = "operator"
+	// UnmodeledOperatorClass is an operator class, named with its index
+	// access method.
+	UnmodeledOperatorClass UnmodeledKind = "operator class"
+	// UnmodeledOperatorFamily is an operator family, named with its index
+	// access method. The family CREATE OPERATOR CLASS makes under the
+	// class's own name comes with the class and is not reported.
+	UnmodeledOperatorFamily UnmodeledKind = "operator family"
+	// UnmodeledTextSearchConfiguration is a text search configuration.
+	UnmodeledTextSearchConfiguration UnmodeledKind = "text search configuration"
+	// UnmodeledTextSearchDictionary is a text search dictionary.
+	UnmodeledTextSearchDictionary UnmodeledKind = "text search dictionary"
+	// UnmodeledTextSearchParser is a text search parser.
+	UnmodeledTextSearchParser UnmodeledKind = "text search parser"
+	// UnmodeledTextSearchTemplate is a text search template.
+	UnmodeledTextSearchTemplate UnmodeledKind = "text search template"
+	// UnmodeledConversion is an encoding conversion.
+	UnmodeledConversion UnmodeledKind = "conversion"
 )
 
 // UnmodeledObject is one schema object outside the declarative model.
 type UnmodeledObject struct {
 	Kind UnmodeledKind
-	// Name is the object's name within its schema. A function's name is
-	// followed by its argument types, since an overloaded name is several
-	// functions.
+	// Name is the object's name within its schema. A function's or
+	// operator's name is followed by its argument types, since an
+	// overloaded name is several objects; a type in the listed schema is
+	// named unqualified and any other type qualified.
 	Name string
 }
 
@@ -106,11 +134,15 @@ const listUnmodeledObjectsSQL = `
 	                       AND dep.refobjid OPERATOR(pg_catalog.=) c.oid)))))
 	    UNION ALL
 	    SELECT 'pg_catalog.pg_type'::pg_catalog.regclass, t.oid,
-	           CASE t.typtype WHEN 'd' THEN 'domain' WHEN 'r' THEN 'range type' WHEN 'c' THEN 'composite type' END,
+	           CASE t.typtype WHEN 'd' THEN 'domain' WHEN 'r' THEN 'range type' WHEN 'c' THEN 'composite type' WHEN 'b' THEN 'base type' END,
 	           t.typname::pg_catalog.text
 	    FROM pg_catalog.pg_type t
 	    WHERE t.typnamespace OPERATOR(pg_catalog.=) (SELECT oid FROM ns)
 	      AND (t.typtype OPERATOR(pg_catalog.=) ANY (ARRAY['d', 'r']::pg_catalog."char"[])
+	           OR (t.typtype OPERATOR(pg_catalog.=) 'b' AND NOT EXISTS (
+	               SELECT 1
+	               FROM pg_catalog.pg_type e
+	               WHERE e.typarray OPERATOR(pg_catalog.=) t.oid))
 	           OR (t.typtype OPERATOR(pg_catalog.=) 'c' AND EXISTS (
 	               SELECT 1
 	               FROM pg_catalog.pg_class r
@@ -145,6 +177,52 @@ const listUnmodeledObjectsSQL = `
 	    SELECT 'pg_catalog.pg_statistic_ext'::pg_catalog.regclass, st.oid, 'statistics', st.stxname::pg_catalog.text
 	    FROM pg_catalog.pg_statistic_ext st
 	    WHERE st.stxnamespace OPERATOR(pg_catalog.=) (SELECT oid FROM ns)
+	    UNION ALL
+	    SELECT 'pg_catalog.pg_operator'::pg_catalog.regclass, op.oid, 'operator',
+	           op.oprname::pg_catalog.text OPERATOR(pg_catalog.||) '(' OPERATOR(pg_catalog.||)
+	               CASE WHEN op.oprleft OPERATOR(pg_catalog.=) 0 THEN 'NONE' ELSE pg_catalog.format_type(op.oprleft, NULL) END
+	               OPERATOR(pg_catalog.||) ', ' OPERATOR(pg_catalog.||)
+	               pg_catalog.format_type(op.oprright, NULL) OPERATOR(pg_catalog.||) ')'
+	    FROM pg_catalog.pg_operator op
+	    WHERE op.oprnamespace OPERATOR(pg_catalog.=) (SELECT oid FROM ns)
+	    UNION ALL
+	    SELECT 'pg_catalog.pg_opclass'::pg_catalog.regclass, oc.oid, 'operator class',
+	           oc.opcname::pg_catalog.text OPERATOR(pg_catalog.||) ' using ' OPERATOR(pg_catalog.||) am.amname::pg_catalog.text
+	    FROM pg_catalog.pg_opclass oc
+	    JOIN pg_catalog.pg_am am ON am.oid OPERATOR(pg_catalog.=) oc.opcmethod
+	    WHERE oc.opcnamespace OPERATOR(pg_catalog.=) (SELECT oid FROM ns)
+	    UNION ALL
+	    SELECT 'pg_catalog.pg_opfamily'::pg_catalog.regclass, f.oid, 'operator family',
+	           f.opfname::pg_catalog.text OPERATOR(pg_catalog.||) ' using ' OPERATOR(pg_catalog.||) am.amname::pg_catalog.text
+	    FROM pg_catalog.pg_opfamily f
+	    JOIN pg_catalog.pg_am am ON am.oid OPERATOR(pg_catalog.=) f.opfmethod
+	    WHERE f.opfnamespace OPERATOR(pg_catalog.=) (SELECT oid FROM ns)
+	      AND NOT EXISTS (
+	          SELECT 1
+	          FROM pg_catalog.pg_opclass oc
+	          WHERE oc.opcfamily OPERATOR(pg_catalog.=) f.oid
+	            AND oc.opcname OPERATOR(pg_catalog.=) f.opfname
+	            AND oc.opcnamespace OPERATOR(pg_catalog.=) f.opfnamespace)
+	    UNION ALL
+	    SELECT 'pg_catalog.pg_ts_config'::pg_catalog.regclass, cfg.oid, 'text search configuration', cfg.cfgname::pg_catalog.text
+	    FROM pg_catalog.pg_ts_config cfg
+	    WHERE cfg.cfgnamespace OPERATOR(pg_catalog.=) (SELECT oid FROM ns)
+	    UNION ALL
+	    SELECT 'pg_catalog.pg_ts_dict'::pg_catalog.regclass, dict.oid, 'text search dictionary', dict.dictname::pg_catalog.text
+	    FROM pg_catalog.pg_ts_dict dict
+	    WHERE dict.dictnamespace OPERATOR(pg_catalog.=) (SELECT oid FROM ns)
+	    UNION ALL
+	    SELECT 'pg_catalog.pg_ts_parser'::pg_catalog.regclass, prs.oid, 'text search parser', prs.prsname::pg_catalog.text
+	    FROM pg_catalog.pg_ts_parser prs
+	    WHERE prs.prsnamespace OPERATOR(pg_catalog.=) (SELECT oid FROM ns)
+	    UNION ALL
+	    SELECT 'pg_catalog.pg_ts_template'::pg_catalog.regclass, tmpl.oid, 'text search template', tmpl.tmplname::pg_catalog.text
+	    FROM pg_catalog.pg_ts_template tmpl
+	    WHERE tmpl.tmplnamespace OPERATOR(pg_catalog.=) (SELECT oid FROM ns)
+	    UNION ALL
+	    SELECT 'pg_catalog.pg_conversion'::pg_catalog.regclass, cv.oid, 'conversion', cv.conname::pg_catalog.text
+	    FROM pg_catalog.pg_conversion cv
+	    WHERE cv.connamespace OPERATOR(pg_catalog.=) (SELECT oid FROM ns)
 	)
 	SELECT o.kind, o.name
 	FROM objects o
@@ -155,24 +233,37 @@ const listUnmodeledObjectsSQL = `
 	      AND e.objid OPERATOR(pg_catalog.=) o.objid
 	      AND e.deptype OPERATOR(pg_catalog.=) ANY (ARRAY['e', 'i']::pg_catalog."char"[])
 	)
-	ORDER BY o.kind, o.name`
+	ORDER BY o.kind COLLATE pg_catalog."C", o.name COLLATE pg_catalog."C"`
 
 // ListUnmodeledObjects returns the objects of a live PostgreSQL schema that
-// no desired file can declare, sorted by kind and then name: sequences no
-// column carries, views, materialized views, foreign tables, domains,
-// standalone composite and range types, collations, functions, triggers,
-// rules, and extended statistics. A
-// database built from the schema's desired files lacks every one of them,
-// so a caller that turns a live schema into files (an initial pull) reports
-// them for the owner to create some other way, instead of leaving them out
-// in silence. Extension members are not listed; they come with their
-// extension.
+// no desired file can declare, sorted by kind and then name, byte for byte
+// on every server: sequences no column carries, views, materialized views,
+// foreign tables, domains, standalone composite, range, and base types,
+// collations, functions, operators, operator classes and families, text
+// search configurations, dictionaries, parsers, and templates, conversions,
+// triggers, rules, and extended statistics. A database built from the
+// schema's desired files lacks every one of them, so a caller that turns a
+// live schema into files (an initial pull) reports them for the owner to
+// create some other way, instead of leaving them out in silence. Extension
+// members are not listed; they come with their extension. Objects outside
+// any schema, such as an event trigger or a publication, are not listed.
 //
 // Every catalog relation, operator, and type in the query is pg_catalog
 // qualified (CO-9), so a search_path that lists a user schema ahead of
-// pg_catalog cannot change the answer.
+// pg_catalog cannot change which objects it finds. The read runs under a
+// transaction-local search_path of the listed schema alone, so the type
+// names inside a function's or operator's name are the same whatever the
+// caller's session path is.
 func ListUnmodeledObjects(ctx context.Context, pool *pgxpool.Pool, schema string) ([]UnmodeledObject, error) {
-	rows, err := pool.Query(ctx, listUnmodeledObjectsSQL, schema)
+	tx, err := pool.BeginTx(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly})
+	if err != nil {
+		return nil, fmt.Errorf("begin listing unmodeled objects in schema %q: %w", schema, err)
+	}
+	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
+	if _, err := tx.Exec(ctx, dbconn.LocalSearchPath(schema)); err != nil {
+		return nil, fmt.Errorf("set the search_path for listing unmodeled objects in schema %q: %w", schema, err)
+	}
+	rows, err := tx.Query(ctx, listUnmodeledObjectsSQL, schema)
 	if err != nil {
 		return nil, fmt.Errorf("list unmodeled objects in schema %q: %w", schema, err)
 	}

@@ -172,9 +172,14 @@ implementation time):
 
   The objects no desired file can declare are listed by
   `schemadiff.ListUnmodeledObjects`: sequences no serial or identity column carries,
-  views, materialized views, foreign tables, domains, standalone composite and range
-  types, collations, functions, triggers, rules, and extended statistics, each by kind
-  and name. A database built from the pulled files lacks every
+  views, materialized views, foreign tables, domains, standalone composite, range, and
+  base types, collations, functions, operators, operator classes and families, text
+  search configurations, dictionaries, parsers, and templates, conversions, triggers,
+  rules, and extended statistics, each by kind and name, sorted the same on every
+  server. Extension members come with their extension and are not listed, and neither
+  are objects outside any schema, such as event triggers and publications. A type in
+  the schema is named unqualified inside a function's or operator's name, whatever the
+  session's `search_path`. A database built from the pulled files lacks every
   one of them, so an initial pull reports them for the owner to create outside the
   desired files rather than leaving them out without a word. A sequence an application
   calls with `nextval` itself is the common case: the files build the tables, and the

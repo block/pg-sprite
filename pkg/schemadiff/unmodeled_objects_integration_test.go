@@ -20,8 +20,12 @@ import (
 // sequences their serial and identity columns own, enum types, and the
 // pieces PostgreSQL creates inside another object, such as a range type's
 // multirange and constructors, a view's defining rule, a foreign key's
-// triggers, and a partitioned table's trigger cloned onto its partitions.
-// Extension members belong to their extension and are not listed either.
+// triggers, a partitioned table's trigger cloned onto its partitions, the
+// array type of every type, and the operator family an operator class
+// makes under its own name. Extension members belong to their extension
+// and are not listed either. A type in the schema is named unqualified
+// inside a function's or operator's name, whatever the session's
+// search_path.
 func TestListUnmodeledObjects(t *testing.T) {
 	// An extension is database-wide, so this test has a database of its own.
 	pool, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: testutil.NewDatabase(t, testutil.StartPostgres(t))})
@@ -51,7 +55,17 @@ func TestListUnmodeledObjects(t *testing.T) {
 		CREATE TABLE %[1]s.ev (at date NOT NULL, updated_at timestamptz) PARTITION BY RANGE (at);
 		CREATE TABLE %[1]s.ev_2026 PARTITION OF %[1]s.ev FOR VALUES FROM ('2026-01-01') TO ('2027-01-01');
 		CREATE TRIGGER ev_stamp BEFORE UPDATE ON %[1]s.ev FOR EACH ROW EXECUTE FUNCTION %[1]s.stamp();
-		CREATE STATISTICS %[1]s.customer_ref_n (dependencies) ON ref, n FROM %[1]s.customer;`, qualified))
+		CREATE STATISTICS %[1]s.customer_ref_n (dependencies) ON ref, n FROM %[1]s.customer;
+		CREATE FUNCTION %[1]s.valid(e %[1]s.email) RETURNS boolean LANGUAGE sql AS 'SELECT true';
+		CREATE FUNCTION %[1]s.email_eq(a %[1]s.email, b %[1]s.email) RETURNS boolean LANGUAGE sql AS 'SELECT a::text = b::text';
+		CREATE OPERATOR %[1]s.=== (LEFTARG = %[1]s.email, RIGHTARG = %[1]s.email, FUNCTION = %[1]s.email_eq);
+		CREATE OPERATOR CLASS %[1]s.int4_plain_ops FOR TYPE integer USING btree AS
+		    OPERATOR 1 pg_catalog.<, OPERATOR 2 pg_catalog.<=, OPERATOR 3 pg_catalog.=, OPERATOR 4 pg_catalog.>=, OPERATOR 5 pg_catalog.>,
+		    FUNCTION 1 pg_catalog.btint4cmp(integer, integer);
+		CREATE OPERATOR FAMILY %[1]s.loose_ops USING hash;
+		CREATE TEXT SEARCH CONFIGURATION %[1]s.english_unaccent (COPY = pg_catalog.english);
+		CREATE TEXT SEARCH DICTIONARY %[1]s.plain_dict (TEMPLATE = pg_catalog.simple);
+		CREATE CONVERSION %[1]s.latin1_to_utf8 FOR 'LATIN1' TO 'UTF8' FROM pg_catalog.iso8859_1_to_utf8;`, qualified))
 	require.NoError(t, err)
 
 	objects, err := schemadiff.ListUnmodeledObjects(t.Context(), pool, schema)
@@ -59,15 +73,23 @@ func TestListUnmodeledObjects(t *testing.T) {
 	assert.Equal(t, []schemadiff.UnmodeledObject{
 		{Kind: schemadiff.UnmodeledCollation, Name: "ci"},
 		{Kind: schemadiff.UnmodeledCompositeType, Name: "pair"},
+		{Kind: schemadiff.UnmodeledConversion, Name: "latin1_to_utf8"},
 		{Kind: schemadiff.UnmodeledDomain, Name: "email"},
+		{Kind: schemadiff.UnmodeledFunction, Name: "email_eq(a email, b email)"},
 		{Kind: schemadiff.UnmodeledFunction, Name: "stamp()"},
 		{Kind: schemadiff.UnmodeledFunction, Name: "touch(a integer, b text)"},
+		{Kind: schemadiff.UnmodeledFunction, Name: "valid(e email)"},
 		{Kind: schemadiff.UnmodeledMaterializedView, Name: "customer_counts"},
+		{Kind: schemadiff.UnmodeledOperator, Name: "===(email, email)"},
+		{Kind: schemadiff.UnmodeledOperatorClass, Name: "int4_plain_ops using btree"},
+		{Kind: schemadiff.UnmodeledOperatorFamily, Name: "loose_ops using hash"},
 		{Kind: schemadiff.UnmodeledRangeType, Name: "floatrange"},
 		{Kind: schemadiff.UnmodeledRule, Name: "orders_no_delete on orders"},
 		{Kind: schemadiff.UnmodeledSequence, Name: "claimed_seq"},
 		{Kind: schemadiff.UnmodeledSequence, Name: "customer_seq"},
 		{Kind: schemadiff.UnmodeledStatistics, Name: "customer_ref_n"},
+		{Kind: schemadiff.UnmodeledTextSearchConfiguration, Name: "english_unaccent"},
+		{Kind: schemadiff.UnmodeledTextSearchDictionary, Name: "plain_dict"},
 		{Kind: schemadiff.UnmodeledTrigger, Name: "ev_stamp on ev"},
 		{Kind: schemadiff.UnmodeledTrigger, Name: "orders_stamp on orders"},
 		{Kind: schemadiff.UnmodeledView, Name: "customer_view"},
