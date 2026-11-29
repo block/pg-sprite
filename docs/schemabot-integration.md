@@ -762,7 +762,7 @@ so "what persists" below is also what the rerun builds on. Route each outcome by
 | `not-partitioned-table` | nothing | no, permanent | The target is not a partitioned table (it changed since the plan, or it was never one); re-plan so the change routes to the concurrent build instead |
 | `foreign-table-partition` | nothing when the tree is first read; whatever was finished when a later pass finds it | no, permanent | A foreign table in the tree cannot carry an index, so the parent's index could never become valid. The build reads the tree again on every pass, so a foreign table attached mid-run is refused after the parent's index and some partitions' indexes have committed. Surface to an operator to detach or replace that partition, then re-plan |
 | `partitioned-index-tablespace` | nothing | no, permanent | The statement has a `TABLESPACE` clause, which would reach the parent's index and not the partitions' indexes; remove the clause from the desired file (a partition's tablespace is chosen when the partition is created), then re-plan |
-| `unique-index-partition-key` | nothing | no, permanent | The unique index does not contain the partition key of the parent and of every sub-partitioned partition among its plain key columns. `migrate --alter` ends in an `unsupported-statement`, `by-design` refusal; `*executor.UniqueIndexPartitionKeyError` names each table (`Schema`, `Table`) and the columns its key lacks (`Missing`). A host learns the refusal before applying by calling `migrate.AdmitPartitionedUniqueIndex` with a pool from `pkg/dbconn`. A desired-state plan stops earlier, with the server's own error from the scratch build. Add the missing columns to the index, then re-plan |
+| `unique-index-partition-key` | nothing | no, permanent | The unique index does not contain the partition key of the parent and of every sub-partitioned partition among its plain key columns, each under the key's collation and with the equality operator of its operator class. `migrate --alter` ends in an `unsupported-statement`, `by-design` refusal; `*executor.UniqueIndexPartitionKeyError` names each table (`Schema`, `Table`), the columns its key lacks (`Missing`), and the columns it names only under another collation or equality operator (`Mismatched`); an entry can carry `Mismatched` with empty `Columns`, so a host that renders the refusal itself renders both. `Want` names the key's collation or operator class as display text, schema-qualified and unquoted; quote each part before putting it in SQL (`pg_catalog."C"`). A host learns the refusal before applying by calling `migrate.AdmitPartitionedUniqueIndex` with a pool from `pkg/dbconn`. A desired-state plan stops earlier, with the server's own error from the scratch build. Add the missing columns to the index, name each mismatched one under the key's collation and operator class, then re-plan |
 | `partition-detach-pending` | nothing when the tree is first read; whatever was finished when a later pass finds it | no, permanent | A partition's `DETACH PARTITION ... CONCURRENTLY` did not finish, and the server leaves that partition out when it attaches an index or drops a parent's column; a concurrent detach of another partition of the same table is refused too, since a table detaches one partition at a time. Surface to an operator to finish the detach with `ALTER TABLE ... DETACH PARTITION ... FINALIZE`, then rerun |
 | `detach-default-partition` | nothing | no, permanent | The table has a `DEFAULT` partition, so PostgreSQL cannot detach one of its partitions concurrently. `migrate --alter` ends in an `unsupported-statement`, `by-design` refusal, in `--dry-run` too. Surface to an operator, who chooses the blocking plain detach (`--force` with `--allow-destructive`) or detaches the `DEFAULT` partition first |
 | `partition-detach-interrupted` | the partition stays detach-pending: reads through the table already leave it out, and rows in its range are refused | yes | A `DETACH PARTITION ... CONCURRENTLY` committed its first transaction and then ran out of its lock or statement budget, or was cancelled, while it waited for older transactions. Rerun the same statement; the rerun finds the pending detach and finishes it with `DETACH PARTITION ... FINALIZE`. The rerun waits for older transactions under the same lock budget, so while a transaction older than that budget stays open, raise the lock budget for the rerun or tell an operator which session to end. Until then, writes routed to that partition's range fail |
@@ -922,7 +922,7 @@ corrects, so fix the wiring rather than routing either as an outcome:
 
 | Error | How to recognize it | Cause and fix |
 | --- | --- | --- |
-| `migrate.ErrConnectionRequired` | `errors.Is(err, migrate.ErrConnectionRequired)` | `Options.Connection` is unset and the statement runs as one of the builds above, or a row security change goes through `migrate.RunRowSecurity` or `migrate.RunReviewedRowSecurity`, which take the table's lock the same way. Set it to the config the pool was dialed with |
+| `migrate.ErrConnectionRequired` | `errors.Is(err, migrate.ErrConnectionRequired)` | `Options.Connection` is unset and the statement runs as one of the builds above, or a row security change goes through `migrate.RunRowSecurity`, `migrate.RunReviewedRowSecurity`, or `migrate.RunReviewedCreateWithRowSecurity`, which take the table's lock the same way. Set it to the config the pool was dialed with |
 | `*migrate.PartitionedIndexConnectionMismatchError` | `errors.AsType[*migrate.PartitionedIndexConnectionMismatchError](err)` | `Options.Connection` reaches another database than the pool, whether another database of the cluster or one of the same name on another cluster. Point it at the pool's database |
 
 The mismatch error names `Options.Connection` and carries the database name and the cluster's
@@ -974,7 +974,7 @@ refusal row executed nothing and exits 2:
 | Executor code | Verdict | Orchestrator action |
 | --- | --- | --- |
 | `not-add-key-constraint`, `partitioned-key-unsupported-shape` | refused, `unsupported-statement`, `capability-boundary`; the dry run reports it too | The statement is not a lone named key over plain distinct columns (an unnamed constraint, `INCLUDE`, `NULLS NOT DISTINCT`, `DEFERRABLE`, `WITH (...)`, `USING INDEX TABLESPACE`, `NOT VALID`, `ONLY`, or a repeated column); change the statement |
-| `unique-index-missing-partition-key` | refused, `unsupported-statement`, `by-design`; the dry run reports it too | The key lacks a partition key column; PostgreSQL rejects it, so add the columns to the key |
+| `unique-index-missing-partition-key` | refused, `unsupported-statement`, `by-design`; the dry run reports it too | The key lacks a partition key column, or the partition key is under another collation or operator class than the column's own (`Mismatched`); PostgreSQL rejects it. Add the missing columns to the key. A constraint cannot name a collation or an operator class, so for a mismatch build a unique index that names the key's with `CREATE UNIQUE INDEX` instead, or partition by the column's own collation and default class |
 | `partitioned-key-parent-conflict`, `partitioned-key-nullable-column` | refused, `unsupported-statement`, `environmental`, when returned before the build changed anything; otherwise failed with the code. The dry run does not read these: it reports `execute` with `partitioned-key-build`, and the apply refuses | The parent already has a primary key, another object under the name, or a primary key column allows `NULL`; change the table (drop or rename the occupant, `SET NOT NULL` first), then rerun |
 | `partitioned-key-sub-partitioned` | refused, `unsupported-statement`, `capability-boundary`, when returned before the build changed anything; otherwise failed with the code. The dry run reports the refusal too | A partition is itself partitioned, which the build does not take yet |
 | `partitioned-key-name-taken`, `partitioned-key-conflict`, `foreign-table-partition`, `partition-detach-pending` | failed with the code; the dry run does not read these and reports `execute` | Something on a partition stands in the way (an occupant of the derived name, a conflicting or `DEFERRABLE` key, a foreign table, a `DETACH PARTITION ... CONCURRENTLY` left unfinished); an operator removes it or finishes the detach with `FINALIZE`, then the same statement resumes |
@@ -1388,16 +1388,22 @@ that trigger refuses application writes, which is what `writes_blocked` reports.
 changes that run outside `Run` are refused the same way before they touch the table: a
 reviewed plan's `DROP INDEX CONCURRENTLY`, and a row security file's change, which runs in one
 transaction through `migrate.RunRowSecurity` (`migrate.RunReviewedRowSecurity` for a reviewed
-sequence), as `migrate --desired` runs it. Either would change the source under the run: a
+sequence, `migrate.RunReviewedCreateWithRowSecurity` for a reviewed create of an absent table),
+as `migrate --desired` runs it. Either would change the source under the run: a
 dropped index or an added policy makes the source differ from the shape the run recorded, and
 the resume or the cutover gate then refuses it. A library caller sends a row security change
-through one of the two migrate doors rather than the executors (`executor.ExecuteRowSecurity`,
-`executor.ExecuteReviewedRowSecurity`, `executor.ExecuteDesiredRowSecurity`), which read no
+through one of the three migrate doors rather than the executors (`executor.ExecuteRowSecurity`,
+`executor.ExecuteReviewedRowSecurity`, `executor.ExecuteDesiredRowSecurity`,
+`executor.ExecuteReviewedCreateWithRowSecurity`, and `executor.ExecuteCreateWithRowSecurity`,
+which creates from proofs the caller minted), which read no
 checkpoint row: the migrate door takes the table's lock first, the lock a copy-and-swap run
 holds for its whole life, and reads the row under it, so no run can start between the check and
 the change's commit. A held lock is never waited for: the door ends at once in a failed verdict
 (`execution-failed`) with an error matching `*dbconn.TableLockHeldError` naming the holder, as
 `migrate.Run` reports a copy-and-swap run that finds the lock held, and nothing executes. The
+lock is keyed on the table's name, so a create takes it before the table exists, and a
+checkpoint row a stopped run left for the name, its table since dropped outside pg-sprite,
+refuses the create the same way. The
 lock is taken on a session opened from `Options.Connection`, wired as for a partitioned index
 build ([above](#wiring-the-build-through-migraterun-and-migraterundesired)); the session is
 outside the pool, so a pool of one connection is enough, and it reads its own start from
@@ -1487,6 +1493,27 @@ drops a live run's slot and publication, which no row names any more. A `cutover
 removed this way: read the catalog first, since a swap that committed is finished by running
 the statement again.
 
+A table dropped after its run stopped has no shape to prove, so it has its own proof and its
+own call: `preflight.CheckTableGone(ctx, pool, schema, table, logicalDecoding)` proves that no
+relation bears the name (and, with `logicalDecoding`, the role's replication access, retried
+without it on a `*preflight.PrivilegeError` as above), and
+`schemachange.Runner.DiscardGone(ctx, pool, gone)` discards under it. `DROP TABLE ... CASCADE`
+takes a blocked-writes run's fence with the table and leaves the shadow, a live run's slot and
+publication, and the row; everything is found by the table's names, which the lock, the
+shadow's name, the slot's name, and the row are keyed on. The call drops the shadow only when
+it is the relation, by OID and owner, the row's proof records; then the slot the row names;
+then the row. The slot and its publication, which `DROP TABLE` leaves publishing no table, go
+through `decode.DropSlotOfGoneTable` (or `decode.DropIdleSlotOfGoneTable` for a slot no row
+names), the only drops that take such a publication as the engine's; `decode.DropSlot`,
+`decode.DropIdleSlot`, and `Store.ReapOrphanSlots` refuse it, so a host removing such a run by
+hand calls `DiscardGone` rather than `DropSlot`. `WriteFence` is always false: the fence went
+with the table, so there is none to drop, and false does not mean one is left. The shadow is
+dropped as the role the row records as its owner, so the connected role must be a member of
+it, and the publication drop needs its ownership. The outcomes are `Discard`'s, plus the refusals
+the table's absence brings, in the table below; a host's `Cancel` that finds the table gone
+(`preflight.ErrTableNotFound` from `CheckPrivileges`) calls it instead of removing the run by
+hand, and `pg-sprite discard SCHEMA.TABLE` does the same.
+
 A live row's slot is dropped with `decode.DropSlot`, which waits for a walsender holding it,
 bounded only by the context `Discard` is given, so a host's `Cancel` passes a deadline. Every
 error comes back beside a `Discarded` that names what the call dropped before it.
@@ -1503,7 +1530,12 @@ error comes back beside a `Discarded` that names what the call dropped before it
 | `resume-slot-foreign` | No row records the table's run, and a slot of its derived name is named by a live row of another table: two tables can derive the same name, and the slot is that table's run's. When that row already stands, the call refuses before dropping anything and `Discarded` names nothing; only a row saved between that reading and the slot's drop is met after the shadow and fence are gone, and `Discarded` then names them | Leave the slot; it is the other run's. Once that run ends, `Discard` again drops the slot if it is still there |
 | error wrapping `decode.ErrSlotActive` | No row records the table's derived slot and a process holds it, so the discard, which drops such a slot only as the reaper would, left it. When the catalog already shows the slot held, the call refuses before dropping anything and `Discarded` names nothing; only a holder that attaches between that reading and the drop is met after the shadow and fence are gone, and `Discarded` then names them. Match it with `errors.Is(err, decode.ErrSlotActive)`: it carries no refusal cause | Find the holder, end it, and call `Discard` again |
 | error wrapping `schemachange.ErrLockReleaseFailed` | The discard completed: everything `Discarded` names is dropped and nothing it found is left; only the release of the table lock afterwards failed. The server frees the lock when it ends the lock's session. A release that found the lock no longer held is not this error but a `dbconn.ErrInvariantViolation`, since the drops may have run without the lock's exclusion | Treat the discard as done; a `Run` or `Discard` that meets the lock before the server frees it is refused with `*dbconn.TableLockHeldError` and is retried |
-| error wrapping `preflight.ErrCopySwapProofMismatch` | A slot stands to be dropped and the shape was proven without replication access. Nothing was dropped | Prove the shape with `LogicalDecoding` and call again |
+| error wrapping `preflight.ErrCopySwapProofMismatch` | A slot stands to be dropped and the shape, or the `GoneTable`, was proven without replication access. Nothing was dropped | Prove it with replication access and call again |
+| `cutover-outcome-ambiguous` (`DiscardGone`) | The row is in `cutover` and no relation bears the table's name, so the catalog cannot say whether the swap committed. Nothing was dropped | Operator: read the catalog; neither the shadow nor a retained `_old` table can be proven the run's to drop. When the swap committed, the `_old` table is the only copy of the rows left, so keep it |
+| `shadow-foreign-relation` (`DiscardGone`) | A relation under the shadow's name is not the shadow the row's proof records, by OID, kind, or owner. Nothing was dropped | Operator: the relation is not the run's; remove or rename it, then call again |
+| `shadow-unrecorded` (`DiscardGone`) | No row, and a relation bears the shadow's name: with the table gone, nothing says whose it is. Nothing was dropped | Operator: drop it by hand once it is known not to be wanted, then call again for any slot left |
+| `resume-source-changed` (`DiscardGone`) | The row's source, by the OID its proof records, still exists under another name: it was renamed or moved to another schema, not dropped, and a blocked-writes run's fence is still on it. Nothing was dropped | Operator: rename the table back, then discard it with `Discard` under its shape proof |
+| error wrapping `preflight.ErrRelationExists` (`DiscardGone`, or `CheckTableGone` before it) | A relation bears the name: a table made after the proof was minted, by the time the lock was taken, or a relation of another kind, such as a view. Nothing was dropped | Prove the name again once: when `CheckCopySwapShape` proves a table, discard it with `Discard`; anything else under the name is the operator's to rename or drop |
 | any other error | A drop failed partway, or the context's deadline ended the wait for a walsender holding a live row's slot. `Discarded` names each leftover the call dropped before it; a drop the error interrupted is not named, though part of it may be gone (a slot dropped before its publication). The row still records whatever stands | Call `Discard` again, after ending a holder if one kept the slot; each step is idempotent, and its `Discarded` names only what that call dropped |
 
 ## The engine's own tables in a host's table listing
