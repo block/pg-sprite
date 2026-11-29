@@ -129,7 +129,10 @@ func (e *PrivilegeError) Error() string {
 // carries is the catalog-resolved owner the copy-and-swap path will SET
 // ROLE to for shadow objects. It records whether replication access was
 // among the verified grants, so a later check that needs it can tell a
-// proof that covers it from one that does not.
+// proof that covers it from one that does not. It proves the engine
+// role's access only: the owner's own USAGE and CREATE on the schema,
+// which the copy-and-swap shadow build needs, is proven by
+// CheckCopySwapEnvironment.
 type PrivilegedRole struct {
 	role            string
 	owner           string

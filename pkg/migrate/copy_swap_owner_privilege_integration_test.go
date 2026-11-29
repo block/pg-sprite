@@ -56,14 +56,25 @@ func TestCopyAndSwapRefusesAnOwnerThatCannotCreateInTheSchema(t *testing.T) {
 			assert.NoError(t, err)
 		}
 	})
-	var database string
-	require.NoError(t, super.QueryRow(t.Context(), `SELECT current_database()`).Scan(&database))
+	var database, admin string
+	require.NoError(t, super.QueryRow(t.Context(), `SELECT current_database(), current_user`).Scan(&database, &admin))
+	// The admin connection is not a superuser on every fixture (Supabase's
+	// postgres role is not), so OWNER TO needs the admin to be a member of
+	// the new owner and the new owner to hold CREATE on the schema, and the
+	// cleanup's REASSIGN OWNED needs the admin to be a member of both
+	// roles. The owner holds the schema privileges only for the handover,
+	// so the run still meets an owner without them. The grantee is spelled
+	// by name: the Supabase image crashes on GRANT ... TO CURRENT_USER.
 	db.exec(t, fmt.Sprintf(`
+		GRANT %[1]s, %[2]s TO %[4]s;
+		GRANT USAGE, CREATE ON SCHEMA {schema} TO %[1]s;
 		ALTER TABLE {schema}.orders OWNER TO %[1]s;
+		REVOKE USAGE, CREATE ON SCHEMA {schema} FROM %[1]s;
 		GRANT %[1]s TO %[2]s;
 		GRANT USAGE, CREATE ON SCHEMA {schema} TO %[2]s;
 		GRANT CREATE ON DATABASE %[3]s TO %[2]s`,
-		pgx.Identifier{owner}.Sanitize(), pgx.Identifier{engine}.Sanitize(), pgx.Identifier{database}.Sanitize()))
+		pgx.Identifier{owner}.Sanitize(), pgx.Identifier{engine}.Sanitize(), pgx.Identifier{database}.Sanitize(),
+		pgx.Identifier{admin}.Sanitize()))
 
 	u, err := url.Parse(dbURL)
 	require.NoError(t, err)

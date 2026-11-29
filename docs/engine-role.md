@@ -77,8 +77,15 @@ the schema granted to the owner (or to a role the owner inherits from). An engin
 that holds them directly while the owner does not passes Tier 2 and would fail at the
 shadow build; `preflight.CheckCopySwapEnvironment` refuses it first, as
 `insufficient-privileges` naming the owner and the exact `GRANT ... ON SCHEMA ... TO
-<owner>`. A discard proves only the ladder and the table's shape, builds nothing, and is
-not asked for the owner's access.
+<owner>`. `preflight.CheckPrivileges` does not prove the owner's schema access, so a
+`PrivilegedRole` for Tier 3 does not mean the route will run: a caller that gates on the ladder
+alone, such as an onboarding check, also runs `CheckCopySwapEnvironment` or grants the owner
+`USAGE` and `CREATE` up front. The check covers the schema only: the build also needs, as the
+owner, `CREATE` on the source's tablespace when it is not the default, and `USAGE` on the column
+types and collations the shadow copies, and a missing one fails at the build with permission
+denied. A discard proves only the ladder and the table's shape and builds nothing, but drops
+the shadow as the owner, which needs `USAGE` on the schema; the discard does not check it, so
+an owner without it fails the drop with permission denied.
 
 Copy-and-swap uses the empty shadow plus the transaction-scoped `pkg/schemadiff` scratch schema
 for execute-and-introspect; it does not add a higher privilege tier or require `CREATEDB`. See
