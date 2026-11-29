@@ -1587,7 +1587,13 @@ durable scratch database or `CREATEDB`: its gated DDL executes against the empty
 checkpoint fingerprint uses the rolled-back, transaction-scoped `pkg/schemadiff` scratch schema.
 The server is the semantic authority and client-side parsing is advisory. *Enforced today:*
 declarative diff; for the copy-and-swap route, `pkg/preflight` `CheckPrivileges` (tiered
-grants, including the logical-decoding role), `CheckCopySwapShape` (PK usability, `REPLICA
+grants, including the logical-decoding role), `CheckCopySwapStatisticsAccess` (the table
+owner's ownership of each extended-statistics object the swap renames, and `USAGE` and
+`CREATE` on each one's schema, the table's own included, pinned by
+`TestCheckCopySwapRefusesAStatisticsObjectInASchemaTheOwnerCannotCreateIn`,
+`TestCheckCopySwapRefusesAStatisticsObjectInTheTablesSchemaTheOwnerCannotCreateIn`,
+`TestCheckCopySwapRefusesAStatisticsObjectTheOwnerDoesNotOwn`, and
+`TestCopyAndSwapRefusesAStatisticsObjectInASchemaWithoutCreateAtPreflight`), `CheckCopySwapShape` (PK usability, `REPLICA
 IDENTITY`, and the dependents RF-2 names), and `CheckCopySwapEnvironment`
 (`wal_level`, the derived slot name's availability, slot and WAL-sender headroom,
 caller-measured disk headroom against the shadow copy's requirement plus, for a run that
