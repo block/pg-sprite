@@ -128,6 +128,11 @@ type Column struct {
 	// refuses it (ErrMultipleOwnedSequences) rather than export one of
 	// them. Not part of the table's shape, so it never reaches a digest.
 	MultipleOwnedSequences bool `json:"-"`
+	// SequenceName is the schema-qualified, quoted name of the sequence the
+	// column owns, empty when it owns none: what a refusal names for the
+	// owner to alter, runnable on any search_path. Not part of the table's
+	// shape, so it never reaches a digest.
+	SequenceName string `json:"-"`
 }
 
 // SequenceOptions are the declared parameters of a column-owned sequence

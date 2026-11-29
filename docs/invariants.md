@@ -568,7 +568,10 @@ operator, the `pg_total_relation_size(oid)` call included — a planted
 `<schema>, pg_catalog` path do not change the size it reads,
 `TestMeasureResumeHeldReadsTheRealShadowSizeUnderAPlantedSizeFunction` and
 `TestMeasureResumeHeldSizesTheShadowAloneUnderALookalikeNameEquals`, and every name in the
-query is checked qualified by `TestShadowBytesSQLQualifiesEveryName`), `pkg/migrate`
+query is checked qualified by `TestShadowBytesSQLQualifiesEveryName`; `WriteFenceStands`,
+which a stopped run's verdict and a status reader call on the caller's pool, reads the fence by
+name through `pg_catalog.to_regclass` and qualifies every name, as does the swap's by-OID read
+of the same trigger, both checked by `TestWriteFenceStateReadsQualifyEveryName`), `pkg/migrate`
 (`resolveTarget`, the unqualified-target resolve, and `lockedTable`, the accept-blocking
 acknowledgement's locked-table lookup, qualify every function, relation, type, and operator;
 `to_regclass` still resolves the bare name on the session's path, which is the caller's intent;
@@ -866,12 +869,23 @@ requests its lock under its lock budget once the holder is gone, and ends withou
 `executor.LingeringHolderError`, when the holder is still there, so the wait adds at most `HolderWait` to the bound
 and never queues a step behind a holder it outlasted (`pkg/executor/lock_holder_wait.go`;
 `TestExecuteNativeWaitsOutsideTheLockQueueWhileAReaderHoldsTheTable`,
-`TestExecuteNativeEndsWithoutQueueingWhenAReaderOutlastsTheWait`); `pkg/schemachange.Cutover` takes `ACCESS EXCLUSIVE` on the
-source and the shadow in one `LOCK TABLE` under the transaction's `lock_timeout`, and on
-`lock_not_available` or `deadlock_detected` rolls back and retries after a linearly growing
+`TestExecuteNativeEndsWithoutQueueingWhenAReaderOutlastsTheWait`); `pkg/schemachange.Cutover` waits
+the same way, through `executor.AwaitAccessExclusive`, before each attempt, for at most the attempt's
+`lock_timeout`, while a reader or writer holds the source or the shadow, and an attempt whose holder
+outlasts the wait requests no lock, then takes `ACCESS EXCLUSIVE` on the
+source and the shadow in one `LOCK TABLE` under the transaction's `lock_timeout`, and on a
+lingering holder, `lock_not_available`, or `deadlock_detected` rolls back and retries after a linearly growing
 backoff for a bounded number of attempts (`CutoverOptions.LockAttempts`, `LockBackoff`), then
-returns `ErrLockRetriesExhausted` with the source still live (reader-held-then-released and
-never-released tests); in `pkg/copier` and `pkg/checksum`, every statement on the caller's
+returns `ErrLockRetriesExhausted` with the source still live, naming the last holder
+(`TestCutoverWaitsOutsideTheLockQueueUntilAReaderLetsGo`,
+`TestCutoverStopsWithoutRequestingItsLockWhenAReaderOutlastsEveryAttempt`, and the maintenance-lock
+held-then-released and never-released tests); a live `Runner` first waits for no reader or writer
+to hold either table while its capture still applies the stream, for at most the attempts' lock
+timeouts and backoffs together, and stops before its row says `cutover` with
+`executor.LingeringHolderError` when a holder outlasts that
+(`pkg/schemachange/cutover_holder_wait.go`; `TestHolderWaitWindowIsTheCutoversWholeRetryWindow`,
+`TestRunnerStopsALiveCutoverWithoutQueueingWritesBehindAReader`,
+`TestRunnerCutsOverOnceAReaderEndsMidWait`); in `pkg/copier` and `pkg/checksum`, every statement on the caller's
 pool — chunk copy, resume clear, progress measurement, chunk cut, digest, repair — runs inside a
 transaction that sets its own `lock_timeout` and `statement_timeout` before reading, so a pool
 built without `pkg/dbconn`'s session defaults still bounds every lock wait (a cut queued behind

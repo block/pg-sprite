@@ -65,8 +65,10 @@ type statusRun struct {
 	// Slot is the replication slot the row names, null for a run that
 	// decodes no WAL.
 	Slot *statusSlot `json:"slot"`
-	// WriteFence is true when the table carries the write fence, which
-	// refuses every write to it.
+	// WriteFence is true when the table carries a trigger of the write
+	// fence's name (schemachange.WriteFencePresent), whatever its
+	// enablement; a migrate verdict's writes_blocked instead says whether
+	// that fence refuses application writes (schemachange.WriteFenceStands).
 	WriteFence bool `json:"write_fence"`
 }
 

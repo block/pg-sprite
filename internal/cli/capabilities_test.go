@@ -3,6 +3,7 @@ package cli
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -147,7 +148,7 @@ func TestCapabilitiesTextPrintsEveryRowInFull(t *testing.T) {
 		capabilities.DoorRefused:       "ref",
 		capabilities.DoorNotApplicable: "n/a",
 	}
-	var sawOwner, sawPreview bool
+	var sawOwner, sawPreview, sawMinServer bool
 	for i, row := range rows {
 		block := blocks[i]
 		assert.Equal(t, strings.Join(strings.Fields(row.Operation), " "), block.name, "row %s prints its whole name", row.ID)
@@ -168,6 +169,12 @@ func TestCapabilitiesTextPrintsEveryRowInFull(t *testing.T) {
 			assert.Equal(t, "preview: runs only with migrate --copy-and-swap", rest[0], "preview row %s names its opt-in flag", row.ID)
 			rest = rest[1:]
 		}
+		if row.MinServerMajor != 0 {
+			sawMinServer = true
+			require.NotEmpty(t, rest, row.ID)
+			assert.Equal(t, fmt.Sprintf("needs PostgreSQL %d or later", row.MinServerMajor), rest[0], "row %s names the oldest major it runs on", row.ID)
+			rest = rest[1:]
+		}
 		if row.OwningToolClass != "" {
 			sawOwner = true
 			require.NotEmpty(t, rest, row.ID)
@@ -178,6 +185,7 @@ func TestCapabilitiesTextPrintsEveryRowInFull(t *testing.T) {
 	}
 	assert.True(t, sawOwner, "the registry has rows with an owning tool class")
 	assert.True(t, sawPreview, "the registry has preview rows")
+	assert.True(t, sawMinServer, "the registry has rows that need a later server major")
 
 	for line := range strings.SplitSeq(out.String(), "\n") {
 		assert.LessOrEqual(t, utf8.RuneCountInString(line), dryRunTextWidth, "line fits the wrap width the dry-run prose uses: %q", line)
@@ -215,6 +223,51 @@ func TestCapabilitiesTextDistinguishesTheColumnRetypeRows(t *testing.T) {
 		"    ✅ t1 · preview · copy_and_swap · migrate: yes · diff: yes\n"+
 		"    preview: runs only with migrate --copy-and-swap\n"+
 		"\n")
+}
+
+// A ga row that PostgreSQL before 18 refuses says so in the text, so a
+// reader on an older server does not take `ga` to mean it runs there; the
+// plain partitioned foreign key, which runs on every supported major
+// through its own flow, carries no such line.
+func TestCapabilitiesTextNamesTheOldestServerMajor(t *testing.T) {
+	rows, err := capabilities.Rows()
+	require.NoError(t, err)
+	var out bytes.Buffer
+	require.NoError(t, writeCapabilitiesText(&out, palette{}, rows))
+
+	assert.Contains(t, out.String(), "\n"+
+		"  `ADD FOREIGN KEY ... NOT VALID` on a **partitioned parent**\n"+
+		"    ✅ t1 · ga · native_safer_sequence · migrate: yes · diff: yes\n"+
+		"    needs PostgreSQL 18 or later\n"+
+		"\n")
+	assert.Contains(t, out.String(), "\n"+
+		"  `ADD FOREIGN KEY` on a **partitioned parent**\n"+
+		"    ✅ t1 · ga · native_planned_flow · migrate: yes · diff: yes\n"+
+		"\n")
+}
+
+// A row's extra lines print in a fixed order under its attribute line:
+// the preview opt-in, the oldest server major, then the owner. No registry
+// row carries all three, so a row built here pins the order.
+func TestCapabilityBlockOrdersItsExtraLines(t *testing.T) {
+	row := capabilities.Row{
+		Operation:       "an operation",
+		Tier:            capabilities.TierOne,
+		StatusMark:      capabilities.StatusSupported,
+		Maturity:        capabilities.MaturityPreview,
+		EnginePath:      capabilities.PathCopyAndSwap,
+		MinServerMajor:  18,
+		OwningToolClass: "another tool",
+		FrontDoors:      capabilities.FrontDoors{Migrate: capabilities.DoorSupported, Diff: capabilities.DoorSupported},
+	}
+	var b strings.Builder
+	writeCapabilityBlock(&b, row)
+
+	assert.Equal(t, "  an operation\n"+
+		"    ✅ t1 · preview · copy_and_swap · migrate: yes · diff: yes\n"+
+		"    preview: runs only with migrate --copy-and-swap\n"+
+		"    needs PostgreSQL 18 or later\n"+
+		"    owner: another tool\n", b.String())
 }
 
 // Color styles only the area labels, so the listing reads the same with
