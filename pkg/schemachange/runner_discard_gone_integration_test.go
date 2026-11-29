@@ -234,6 +234,51 @@ func TestRunnerDiscardGoneRefusesACutoverRow(t *testing.T) {
 	assert.True(t, f.relationExists(t, old), "the retained source is left as found")
 }
 
+// A cutover row and a table made under the name after the proof: the name
+// is read again under the lock before the row's phase is judged, so the
+// discard stops at the table, discarded under its shape proof, rather than
+// refusing the row as though nothing bore the name.
+func TestRunnerDiscardGoneStopsAtATableMadeAfterTheProofBeforeJudgingACutoverRow(t *testing.T) {
+	f := newRunnerFixture(t)
+	f.createOrders(t)
+	f.committedCutoverRow(t)
+	f.exec(t, `DROP TABLE %s.orders CASCADE`)
+	gone := proveGone(t, f.pool, f.schema, "orders", false)
+	f.exec(t, `
+		CREATE TABLE %s.orders (
+			id bigint PRIMARY KEY
+		)`)
+
+	discarded, err := discardGoneWith(t, f.cfg, f.store, f.pool, gone)
+	require.ErrorIs(t, err, preflight.ErrRelationExists)
+	assert.Empty(t, schemachange.RefusalCauseOf(err), "the table that exists is not judged as the cutover row")
+	assert.True(t, discarded.Nothing())
+	assert.Equal(t, checkpoint.PhaseCutover, f.inspectRow(t, "orders").Phase, "the row is left as found")
+}
+
+// A source renamed out of the way leaves its name unbound, as a drop does,
+// but keeps what the run left on it: a quiesced run's write fence stays on
+// orders_archived. The discard reads the source OID the row records, finds
+// it under the new name, and is refused as resume-source-changed before
+// anything is dropped, so the row that records the fence stands.
+func TestRunnerDiscardGoneRefusesASourceRenamedAwayWithTheRunsFence(t *testing.T) {
+	f := newRunnerFixture(t)
+	f.createOrders(t)
+	_, err := f.run(t, "orders", restartAlter, schemachange.RunOptions{AfterCheckpoint: (&stopAfter{phase: checkpoint.PhaseVerifying}).hook})
+	require.ErrorIs(t, err, errStopHere)
+	f.exec(t, `ALTER TABLE %s.orders RENAME TO orders_archived`)
+	gone := proveGone(t, f.pool, f.schema, "orders", false)
+
+	discarded, err := discardGoneWith(t, f.cfg, f.store, f.pool, gone)
+	require.Error(t, err)
+	assert.Equal(t, schemachange.CauseResumeSourceChanged, schemachange.RefusalCauseOf(err))
+	assert.True(t, discarded.Nothing())
+	fenced, err := schemachange.WriteFencePresent(t.Context(), f.pool, f.schema, "orders_archived")
+	require.NoError(t, err)
+	assert.True(t, fenced, "the fence is still on the renamed table")
+	assert.Equal(t, leftoverState{Shadow: true, Row: true}, readLeftovers(t, f.pool, gone), "the shadow and the row that records the fence stand")
+}
+
 // The proof is time-of-check: a table made under the name after the proof
 // was minted is read again under the lock, and the discard stops before
 // dropping anything, since that table is discarded under its shape proof.

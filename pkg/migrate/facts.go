@@ -61,7 +61,11 @@ type Facts struct {
 // be NULL in (preflight.NullFilledColumns), and which columns it adds once
 // the table has no column number left (preflight.ReadColumnNumbers). For one that adds an unnamed CHECK or
 // FOREIGN KEY it also reads the constraint names the schema already uses,
-// so the safer sequence names the constraint as the server would.
+// so the safer sequence names the constraint as the server would. For
+// every table it reads the logical replication subscriptions that write
+// it (preflight.ReadSubscriptions). For one that adds columns it also
+// reads the publications that would send them and the replication slots
+// that may read those (preflight.ReadTablePublishing).
 func LiveFacts(ctx context.Context, pool *pgxpool.Pool,
 	st statement.Statement) (Facts, error) {
 	if st.Kind() == statement.KindRenameIndex {
@@ -90,6 +94,9 @@ func LiveFacts(ctx context.Context, pool *pgxpool.Pool,
 		return Facts{}, err
 	}
 	classifier := planner.FactsFrom(live)
+	if classifier.Subscriptions, err = preflight.ReadSubscriptions(ctx, pool, schema, st.Table()); err != nil {
+		return Facts{}, err
+	}
 	adds, err := addsColumn(st)
 	if err != nil {
 		return Facts{}, err
@@ -108,6 +115,8 @@ func LiveFacts(ctx context.Context, pool *pgxpool.Pool,
 		classifier.ViewReaders = deps.ViewReaders
 		classifier.DependentPolicies, classifier.DropDependentPolicies, classifier.OwnDependentPolicies = deps.Policies.Tree, deps.Policies.Drop, deps.Policies.Own
 		classifier.DependentTriggers = planner.ColumnDependents(deps.Triggers)
+		classifier.TriggerReads = planner.ColumnDependents(deps.TriggerReads)
+		classifier.UncheckedTriggers = planner.ColumnDependents(deps.UncheckedTriggers)
 		classifier.DependentPublications = planner.ColumnDependents(deps.Publications)
 		classifier.DependentGeneratedColumns = planner.ColumnDependents(deps.GeneratedColumns)
 		classifier.GeneratedColumnCopies = planner.ColumnDependents(deps.GeneratedColumnCopies)
@@ -121,6 +130,9 @@ func LiveFacts(ctx context.Context, pool *pgxpool.Pool,
 	}
 	if adds {
 		if classifier.AddColumnProofs, err = preflight.AddColumnRewrites(ctx, pool, schema, st.Table(), st.SQL()); err != nil {
+			return Facts{}, err
+		}
+		if classifier.Publishing, err = preflight.ReadTablePublishing(ctx, pool, schema, st.Table()); err != nil {
 			return Facts{}, err
 		}
 	}

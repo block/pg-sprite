@@ -109,6 +109,26 @@ func TestDiscardOfADroppedTableRefusesARelationThatIsNotTheRunsShadow(t *testing
 	assert.Equal(t, checkpoint.PhaseVerifying, row.Phase)
 }
 
+// A view made under the dropped table's name is not a table, so the name
+// resolves to the run left behind, but it is not gone either: the discard
+// is refused as relation-exists with exit 2 and a report, and the shadow
+// and the row stand.
+func TestDiscardOfADroppedTableRefusesAViewUnderItsName(t *testing.T) {
+	f := newDiscardFixture(t, testutil.StartPostgres(t))
+	stopped := f.stopRetypeAt(t, checkpoint.PhaseVerifying, true)
+	f.dropOrders(t)
+	f.exec(t, `CREATE VIEW %s.orders AS SELECT 1 AS id`)
+
+	report, err := runDiscard(t, f.url, f.table())
+	require.ErrorIs(t, err, verdict.ErrRefused)
+	assert.Equal(t, discardOutcomeRefused, report.Outcome)
+	assert.Equal(t, discardCauseRelationExists, report.Cause)
+	assert.True(t, f.relationPresent(t, stopped.ShadowTable), "the shadow stands")
+	row, found := f.row(t)
+	require.True(t, found, "the row stands")
+	assert.Equal(t, checkpoint.PhaseVerifying, row.Phase)
+}
+
 // A name no table bears and no run left anything under still fails with
 // exit 1 and no report, as a mistyped name does: nothing says a run was
 // ever there, so it is not read as nothing to discard.

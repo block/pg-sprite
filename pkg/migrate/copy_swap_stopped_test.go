@@ -13,13 +13,15 @@ import (
 
 // stoppedRetype is a copy-and-swap run of a retype that blocked the
 // table's writes — its row names no slot or publication — stopped in
-// verifying, before its swap, where a restart could still discard it.
+// verifying, before its swap, where a restart could still discard it, with
+// its fence standing on the table.
 var stoppedRetype = stoppedRun{
 	cp: checkpoint.Checkpoint{
 		Statement: `ALTER TABLE shop.orders ALTER COLUMN qty TYPE bigint`,
 		Phase:     checkpoint.PhaseVerifying,
 	},
-	found: true,
+	found:  true,
+	fenced: true,
 }
 
 // The declarative door's remedy is a command that runs: resuming the
@@ -38,8 +40,32 @@ func TestDesiredRunStoppedDetailNamesTheFlagThatOpensTheRoute(t *testing.T) {
 // copy-and-swap; an index rename or drop never can, so its refusal names
 // only finishing the stopped run.
 func TestStoppedRunDetailOffersTheRestartOnlyToARestartableStatement(t *testing.T) {
-	assert.Contains(t, stoppedRunDetail("shop.orders", stoppedRetype, true), "--restart SCHEMA.TABLE")
+	assert.Contains(t, stoppedRunDetail("shop.orders", stoppedRetype, true), "run it with --copy-and-swap --restart shop.orders")
 	assert.NotContains(t, stoppedRunDetail("shop.orders", stoppedRetype, false), "--restart")
+}
+
+// The detail is the CLI operator's: it names the CLI's flags and the
+// discard command for the stopped table, and none of the library's option
+// names, which a library host has no use for in prose and a CLI operator
+// cannot type.
+func TestStoppedRunDetailNamesOnlyCLIFlagsAndCommands(t *testing.T) {
+	for _, restartable := range []bool{true, false} {
+		detail := stoppedRunDetail("shop.orders", stoppedRetype, restartable)
+		assert.Contains(t, detail, "pg-sprite discard shop.orders", "restartable=%v", restartable)
+		assert.NotContains(t, detail, "CopySwapOptions", "restartable=%v", restartable)
+		assert.NotContains(t, detail, "Enabled", "restartable=%v", restartable)
+	}
+}
+
+// A run stopped in cutover may have committed its swap, which neither a
+// restart nor a discard undoes, so only finishing it is offered.
+func TestStoppedRunDetailOffersOnlyFinishingAStoppedCutover(t *testing.T) {
+	cutover := stoppedRetype
+	cutover.cp.Phase = checkpoint.PhaseCutover
+	detail := stoppedRunDetail("shop.orders", cutover, true)
+	assert.Contains(t, detail, "run the stopped statement again with migrate --alter, --copy-and-swap, and --block-writes shop.orders to finish it, then run this one")
+	assert.NotContains(t, detail, "--restart")
+	assert.NotContains(t, detail, "pg-sprite discard")
 }
 
 // stoppedLiveRetype is stoppedRetype made by a live run: its row names the
@@ -69,8 +95,8 @@ func TestStoppedRunVerdictKeysItsWayOutOnTheRowsModeAndPhase(t *testing.T) {
 	v := copySwapRunStoppedVerdict(st, "shop.orders", stoppedRetype, false)
 	assert.True(t, v.WritesBlocked)
 	assert.Contains(t, v.Detail, "run the stopped statement again with migrate --alter, --copy-and-swap, and --block-writes shop.orders to finish it")
-	assert.Contains(t, v.Detail, "or abandon it with pg-sprite discard shop.orders")
-	assert.Contains(t, v.Detail, "until then the source stays fenced and every write to it fails with SQLSTATE 55006")
+	assert.Contains(t, v.Detail, "or abandon the stopped run without running its change with pg-sprite discard shop.orders")
+	assert.Contains(t, v.Detail, "until then the source stays fenced and every application write to it fails with SQLSTATE 55006")
 
 	v = copySwapRunStoppedVerdict(st, "shop.orders", cutover, true)
 	assert.True(t, v.WritesBlocked)
@@ -78,10 +104,18 @@ func TestStoppedRunVerdictKeysItsWayOutOnTheRowsModeAndPhase(t *testing.T) {
 	assert.NotContains(t, v.Detail, "--restart")
 	assert.Contains(t, v.Detail, "until then the source, or after a committed swap its retained copy, stays fenced")
 
+	unfenced := stoppedRetype
+	unfenced.fenced = false
+	v = copySwapRunStoppedVerdict(st, "shop.orders", unfenced, false)
+	assert.False(t, v.WritesBlocked, "a row whose fence the catalog does not show leaves the table taking writes")
+	assert.Contains(t, v.Detail, "run the stopped statement again with migrate --alter, --copy-and-swap, and --block-writes shop.orders to finish it")
+	assert.Contains(t, v.Detail, "the checkpoint row remains, but no write fence stands on the source, so the table takes writes meanwhile")
+	assert.NotContains(t, v.Detail, "stays fenced")
+
 	v = copySwapRunStoppedVerdict(st, "shop.orders", stoppedLiveRetype, false)
 	assert.False(t, v.WritesBlocked, "a live run fences nothing")
 	assert.Contains(t, v.Detail, "run the stopped statement again to finish it")
-	assert.Contains(t, v.Detail, "or abandon it with pg-sprite discard shop.orders")
+	assert.Contains(t, v.Detail, "or abandon the stopped run without running its change with pg-sprite discard shop.orders")
 	assert.NotContains(t, v.Detail, "--block-writes")
 }
 
@@ -96,19 +130,24 @@ func TestModeMismatchVerdictKeysTheDiscardOnThePhase(t *testing.T) {
 	r, ok := shadowRefusal(schemachange.CauseResumeModeMismatch)
 	require.True(t, ok)
 
-	v := modeMismatchVerdict(st, r, holdSlot, checkpoint.PhaseCopying)
+	v := modeMismatchVerdict(st, r, holdSlot, true, checkpoint.PhaseCopying)
 	assert.True(t, v.WritesBlocked)
 	assert.Contains(t, v.Detail, "running this statement with migrate --alter, --copy-and-swap, and --block-writes shop.orders")
 	assert.Contains(t, v.Detail, "or abandon it with pg-sprite discard shop.orders")
 	assert.Contains(t, v.Detail, "until then the source stays fenced")
 
-	v = modeMismatchVerdict(st, r, holdSlot, checkpoint.PhaseCutover)
+	v = modeMismatchVerdict(st, r, holdSlot, true, checkpoint.PhaseCutover)
 	assert.True(t, v.WritesBlocked)
 	assert.NotContains(t, v.Detail, "pg-sprite discard")
 	assert.Contains(t, v.Detail, "its swap may already have committed")
 	assert.Contains(t, v.Detail, "until then the source, or after a committed swap its retained copy, stays fenced")
 
-	v = modeMismatchVerdict(st, r, holdFence, checkpoint.PhaseCutover)
+	v = modeMismatchVerdict(st, r, holdSlot, false, checkpoint.PhaseCopying)
+	assert.False(t, v.WritesBlocked, "a stopped run whose fence the catalog does not show leaves the table taking writes")
+	assert.Contains(t, v.Detail, "the checkpoint row remains, but no write fence stands on the source, so the table takes writes meanwhile")
+	assert.NotContains(t, v.Detail, "stays fenced")
+
+	v = modeMismatchVerdict(st, r, holdFence, false, checkpoint.PhaseCutover)
 	assert.False(t, v.WritesBlocked)
 	assert.NotContains(t, v.Detail, "pg-sprite discard")
 	assert.Contains(t, v.Detail, "without --block-writes")

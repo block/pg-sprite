@@ -41,7 +41,14 @@ import (
 //   - A cutover row is refused as cutover-outcome-ambiguous and nothing is
 //     dropped: whether a swap committed is read from the relation bearing
 //     the source's name (LK-4), and none does, so neither the shadow nor
-//     a retained _old table can be proven the run's to drop.
+//     a retained _old table can be proven the run's to drop. The name is
+//     read again before the phase is judged, so a table made under it
+//     since is the preflight.ErrRelationExists above.
+//   - A row whose source, by the OID its proof records, stands under
+//     another name is refused as resume-source-changed and nothing is
+//     dropped: the table was renamed or moved, not dropped, and keeps
+//     whatever the run left on it, an offline run's write fence included,
+//     which the row is the record of (ST-2).
 //   - A done row is refused as resume-row-terminal, as Discard refuses it.
 //   - No row: a slot and publication of the derived names are dropped as
 //     Discard drops an unrecorded one, as the orphan reaper would. A
@@ -102,9 +109,20 @@ func (r *Runner) discardGoneRun(ctx context.Context, pool *pgxpool.Pool, lock *d
 	if err != nil {
 		return discarded, err
 	}
-	found, shadowOID, err := r.findGoneLeftovers(ctx, pool, lock, gone)
+	found, shadowOID, err := r.findGoneLeftovers(ctx, pool, lock, gone, proof.SourceOID)
 	if err != nil {
 		return discarded, err
+	}
+	if cp.Phase == checkpoint.PhaseCutover {
+		// INV: LK-4 — a swap's outcome is read from the relation bearing
+		// the source's name, and none does, so it is never assumed.
+		return discarded, refuse(CauseOutcomeAmbiguous, nil, "checkpoint row for %s.%s is in phase %s and nothing bears the name %s.%s, so the catalog cannot say whether the swap committed; the shadow, any retained %s, and the row are left for an operator to read", cp.Schema, cp.Table, cp.Phase, cp.Schema, cp.Table, OldName(cp.Schema, cp.Table))
+	}
+	if found.source != "" {
+		// INV: ST-2 — the source was renamed or moved, not dropped, so a
+		// quiesced run's fence still stands on it; the row that records
+		// the fence is never deleted while it does.
+		return discarded, refuse(CauseResumeSourceChanged, nil, "%s.%s no longer exists but the run's source, relation %d, is now %s and keeps whatever the run left on it; rename it back to %s.%s and discard it as a table that exists", cp.Schema, cp.Table, proof.SourceOID, found.source, cp.Schema, cp.Table)
 	}
 	if found.shadow && shadowOID != proof.ShadowOID {
 		// INV: ST-5 — the shadow dropped is the relation the row's proof
@@ -146,11 +164,6 @@ func goneRowProof(gone preflight.GoneTable, cp checkpoint.Checkpoint) (Proof, er
 	if cp.SlotName != "" && cp.SlotName != gone.DecodingName() {
 		return Proof{}, refuse(CauseResumeRowMismatch, nil, "checkpoint row for %s.%s names slot %s, the table's derived name is %s; a discard drops only the table's own slot", cp.Schema, cp.Table, cp.SlotName, gone.DecodingName())
 	}
-	if cp.Phase == checkpoint.PhaseCutover {
-		// INV: LK-4 — a swap's outcome is read from the relation bearing
-		// the source's name, and none does, so it is never assumed.
-		return Proof{}, refuse(CauseOutcomeAmbiguous, nil, "checkpoint row for %s.%s is in phase %s and nothing bears the name %s.%s, so the catalog cannot say whether the swap committed; the shadow, any retained %s, and the row are left for an operator to read", cp.Schema, cp.Table, cp.Phase, cp.Schema, cp.Table, OldName(cp.Schema, cp.Table))
-	}
 	proof, err := rowProof(cp)
 	if err != nil {
 		return Proof{}, err
@@ -175,7 +188,7 @@ func goneRowProof(gone preflight.GoneTable, cp checkpoint.Checkpoint) (Proof, er
 // is refused: nothing says whose it is.
 func (r *Runner) discardGoneLeftovers(ctx context.Context, pool *pgxpool.Pool, lock *dbconn.TableLockSession, gone preflight.GoneTable) (Discarded, error) {
 	discarded := Discarded{Schema: gone.Schema(), Table: gone.Table()}
-	found, shadowOID, err := r.findGoneLeftovers(ctx, pool, lock, gone)
+	found, shadowOID, err := r.findGoneLeftovers(ctx, pool, lock, gone, 0)
 	if err != nil {
 		return discarded, err
 	}
@@ -207,9 +220,12 @@ func (r *Runner) discardGoneLeftovers(ctx context.Context, pool *pgxpool.Pool, l
 // read-only transaction that confirms the table lock (LK-1) and reads the
 // source's name again: a relation bearing it is a table to discard under
 // its shape proof, not this one. Under the lock no run on the table can
-// make or drop any of them.
-func (r *Runner) findGoneLeftovers(ctx context.Context, pool *pgxpool.Pool, lock *dbconn.TableLockSession, gone preflight.GoneTable) (leftovers, uint32, error) {
-	found, shadowOID, err := r.findGoneRelations(ctx, pool, lock, gone)
+// make or drop any of them. A row's discard passes the source OID its
+// proof records, and found.source names the relation of that OID when one
+// still stands under another name; the no-row discard has no OID and
+// passes 0, which no relation bears.
+func (r *Runner) findGoneLeftovers(ctx context.Context, pool *pgxpool.Pool, lock *dbconn.TableLockSession, gone preflight.GoneTable, recordedSource uint32) (leftovers, uint32, error) {
+	found, shadowOID, err := r.findGoneRelations(ctx, pool, lock, gone, recordedSource)
 	if err != nil {
 		return leftovers{}, 0, err
 	}
@@ -220,9 +236,9 @@ func (r *Runner) findGoneLeftovers(ctx context.Context, pool *pgxpool.Pool, lock
 	return found, shadowOID, nil
 }
 
-// findGoneRelations reads the source's name, the shadow, and the
-// publication.
-func (r *Runner) findGoneRelations(ctx context.Context, pool *pgxpool.Pool, lock *dbconn.TableLockSession, gone preflight.GoneTable) (leftovers, uint32, error) {
+// findGoneRelations reads the source's name, the relation of the recorded
+// source OID, the shadow, and the publication.
+func (r *Runner) findGoneRelations(ctx context.Context, pool *pgxpool.Pool, lock *dbconn.TableLockSession, gone preflight.GoneTable, recordedSource uint32) (leftovers, uint32, error) {
 	schema, table := gone.Schema(), gone.Table()
 	ctx, stop := lock.Bind(ctx)
 	defer stop()
@@ -253,6 +269,13 @@ func (r *Runner) findGoneRelations(ctx context.Context, pool *pgxpool.Pool, lock
 		return leftovers{}, 0, fmt.Errorf("%w: %s.%s is relation %d again; discard it as a table that exists", preflight.ErrRelationExists, schema, table, sourceOID)
 	}
 	var found leftovers
+	movedSchema, movedName, moved, err := lookupRelationName(ctx, tx, recordedSource)
+	if err != nil {
+		return leftovers{}, 0, err
+	}
+	if moved {
+		found.source = pgx.Identifier{movedSchema, movedName}.Sanitize()
+	}
 	shadowOID, shadowFound, err := lookupRelation(ctx, tx, schema, ShadowName(schema, table))
 	if err != nil {
 		return leftovers{}, 0, err

@@ -64,6 +64,10 @@ const (
 	// never taken. It is the token migrate's verdict carries for the same
 	// refusal.
 	discardCauseTableLockUnconfirmed = string(executor.CodeTableLockUnconfirmed)
+	// discardCauseRelationExists: the name the discard took for a table
+	// since dropped is borne by a relation, one that is not a table or a
+	// table made after the name was read.
+	discardCauseRelationExists = "relation-exists"
 )
 
 // errDiscardTableAmbiguous reports a SCHEMA.TABLE name that names a table
@@ -346,10 +350,14 @@ func proveDiscardShape(ctx context.Context, pool *pgxpool.Pool, schema, table st
 
 // discardPreflightRefusal sorts an error from proving the table into the
 // refusal cause it stands for: a missing privilege, or a table shape the
-// copy-and-swap route does not take. Anything else is not a refusal.
+// copy-and-swap route does not take, or a relation that is not a table
+// under the name of one since dropped. Anything else is not a refusal.
 func discardPreflightRefusal(err error) (string, bool) {
 	if _, ok := errors.AsType[*preflight.PrivilegeError](err); ok {
 		return string(verdict.ReasonInsufficientPrivileges), true
+	}
+	if errors.Is(err, preflight.ErrRelationExists) {
+		return discardCauseRelationExists, true
 	}
 	if cause := preflight.CopySwapRefusalCauseOf(err); cause != "" {
 		return string(cause), true
@@ -360,8 +368,9 @@ func discardPreflightRefusal(err error) (string, bool) {
 // discardRefusal sorts an error from the discard into the refusal cause it
 // stands for. A shadow refusal carries its own cause; a lock another
 // session holds, a lock session that cannot read its own start, a held
-// unrecorded slot, and a slot the role may not drop are refusals of their
-// own. Anything else is not a refusal.
+// unrecorded slot, a slot the role may not drop, and a relation made under
+// the name of a table since dropped are refusals of their own. Anything
+// else is not a refusal.
 func discardRefusal(err error) (string, bool) {
 	if cause := schemachange.RefusalCauseOf(err); cause != "" {
 		return string(cause), true
@@ -377,6 +386,9 @@ func discardRefusal(err error) (string, bool) {
 	}
 	if errors.Is(err, preflight.ErrCopySwapProofMismatch) {
 		return string(verdict.ReasonInsufficientPrivileges), true
+	}
+	if errors.Is(err, preflight.ErrRelationExists) {
+		return discardCauseRelationExists, true
 	}
 	return "", false
 }
