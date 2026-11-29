@@ -374,20 +374,51 @@ func swapLSN(result schemachange.Result) string {
 // copySwapPreflightVerdict folds a copy-and-swap preflight error into Run's
 // contract: a missing privilege and a refused shape or environment are
 // refused verdicts; anything else stopped the pipeline before a verdict. A
-// table refused for having no primary key carries the guidance to add one,
-// and its detail states the steps and where the guide is; every other key
-// shape has no online route and carries none.
+// refused shape lists every shape cause the table has, each under the class
+// it declares. A table refused for having no primary key carries the
+// guidance to add one, and its detail states the steps and where the guide
+// is; every other key shape has no online route and carries none.
 func copySwapPreflightVerdict(st statement.Statement, err error) (verdict.Verdict, error) {
 	r, detail, classifyErr := classifyCopySwapPreflight(err)
 	if classifyErr != nil {
 		return verdict.Verdict{}, classifyErr
 	}
 	v := refusedVerdict(st, r, detail)
-	if shape, ok := errors.AsType[*preflight.UnsupportedCopySwapShapeError](err); ok && shape.NoPrimaryKey {
+	shape, ok := errors.AsType[*preflight.UnsupportedCopySwapShapeError](err)
+	if !ok {
+		return v, nil
+	}
+	if v.Causes, err = copySwapShapeCauses(shape.Causes); err != nil {
+		return verdict.Verdict{}, err
+	}
+	if shape.NoPrimaryKey {
+		// The first cause's next step already says to add the key, so the
+		// detail only links the steps rather than saying it again.
 		v.Guidance = suggest.GuidanceAddIntegerPrimaryKey
-		v.Detail += "; to run it through copy-and-swap, " + manualPath(v.Guidance)
+		v.Detail += "; the steps to add one online are at " + suggest.PrimaryKeysGuideURL + " (guidance " + string(v.Guidance) + ")"
 	}
 	return v, nil
+}
+
+// copySwapShapeCauses renders a shape refusal's causes for the verdict,
+// each under the class its cause declares, and fails closed on a cause
+// outside the closed set, as the verdict's own cause does.
+func copySwapShapeCauses(causes []preflight.CopySwapShapeCause) ([]verdict.RefusalCause, error) {
+	var rendered []verdict.RefusalCause
+	for _, c := range causes {
+		r, ok := copySwapPreflightRefusal(c.Cause)
+		if !ok {
+			return nil, fmt.Errorf("%w: copy-and-swap shape refusal lists unclassified cause %q",
+				executor.ErrInvariantViolation, c.Cause)
+		}
+		rendered = append(rendered, verdict.RefusalCause{
+			Cause:    r.Cause(),
+			Class:    r.Class(),
+			Detail:   c.Detail,
+			NextStep: c.NextStep,
+		})
+	}
+	return rendered, nil
 }
 
 // classifyCopySwapPreflight sorts an error out of preflight.CheckCopySwap

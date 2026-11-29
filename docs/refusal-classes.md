@@ -163,7 +163,10 @@ writes anything ([ST-6](invariants.md#st-6--preflight-before-the-first-write),
 [RF-1](invariants.md#refusals-and-preflight-rf), [RF-2](invariants.md#refusals-and-preflight-rf)).
 `CheckCopySwapShape` raises the shape causes as an `*UnsupportedCopySwapShapeError` and
 `CheckCopySwapEnvironment` raises the cluster and volume causes as a
-`*CopySwapEnvironmentError`; `CopySwapRefusalCauseOf` reads the cause through either. An
+`*CopySwapEnvironmentError`; `CopySwapRefusalCauseOf` reads the cause through either. A shape
+refusal reports every shape cause the table has in one refusal: its `Cause` is the first the
+check decides, in the order of the table below, and its `Causes` lists all of them, each with
+its detail, naming the objects behind it, and one next step. An
 environment refusal also carries the typed `CopySwapSetting` the operator must change
 (`wal_level`, or `rds.logical_replication` where the server defines that parameter;
 `max_replication_slots` or `max_wal_senders`; none for disk), so an adapter never parses
@@ -189,12 +192,19 @@ one of these causes on a verdict under the single reason `copy-and-swap-refused`
 `cause` is the preflight cause unchanged, so an adapter that switches on this table's first
 column reads the same token off the verdict, and its `class` is the class fixed here
 (`pkg/migrate/copy_swap_refusal.go`, pinned against this closed set by the registry's
-completeness test).
+completeness test). A shape refusal's verdict also carries `causes`: every shape cause, the
+verdict's own `cause` first, each with its `cause`, `class`, `detail`, and `next_step`, so a
+table with several shapes outside the route has all of them reported by one run. `class` and `cause` stay
+the first cause's, so a consumer that reads only those is unchanged, and they stay the verdict's
+routing authority; `causes` is for showing each cause. The shape check decides the replica identity
+last, so the verdict's class is `environmental` only when a `NOTHING` replica identity is the table's
+one cause, never while a capability boundary is listed beside it.
 
 | `CopySwapRefusalCause` | What the refusal says | `class` | Why |
 | --- | --- | --- | --- |
 | `copy-and-swap-pk-unsupported` | The table has no single non-deferrable `smallint`, `integer`, or `bigint` primary-key column for the chunker to range over and the buffer to key on | `capability-boundary` | Wider key shapes are a planned engine capability ([D4](copy-and-swap-design.md#d4--restrict-the-chunk-key-to-one-integer-family-primary-key)). Until then, a table with no primary key can add one online as [primary-keys.md](primary-keys.md#add-a-primary-key-online) shows, and its verdict carries `guidance` [`add-integer-primary-key`](suggest-report.md#add-integer-primary-key) to say so; a table whose key is `uuid`, text, composite, or `DEFERRABLE` has no online route today ([primary-keys.md](primary-keys.md#tables-with-a-uuid-text-composite-or-deferrable-key)), so its verdict carries no `guidance`. |
-| `copy-and-swap-replica-identity` | The table's replica identity is `NOTHING` or a named index; `DEFAULT` or `FULL` is required | `environmental` | The same table is admitted after `ALTER TABLE … REPLICA IDENTITY DEFAULT` or `FULL`; the action that unblocks it is a catalog change, not an engine release. |
+| `copy-and-swap-replica-identity` | The table's replica identity is `NOTHING`; `DEFAULT` or `FULL` is required | `environmental` | The same table is admitted after `ALTER TABLE … REPLICA IDENTITY DEFAULT` or `FULL`; the action that unblocks it is a catalog change, not an engine release, and since `NOTHING` gives decoders no old key at all, adding one takes nothing from another consumer. |
+| `copy-and-swap-replica-identity-index` | The table's replica identity is a named index (the detail names it); `DEFAULT` or `FULL` is required | `capability-boundary` | The index is the old-row key every logical decoding consumer of the table receives, so switching it is the table's design, not a setting the refusal can take for granted; decoding through an index identity is a planned capability. The next step says to switch to `DEFAULT` only when no other consumer relies on the index. |
 | `copy-and-swap-foreign-keys` | A foreign key references the table or leaves it | `capability-boundary` | An OID-bound dependent the rename swap would strand on the old table; re-pointing it is a planned capability. |
 | `copy-and-swap-triggers` | The table has a user trigger or a rewrite rule | `capability-boundary` | As above. |
 | `copy-and-swap-partitioned` | The table is a partitioned parent, a partition, or part of an inheritance tree | `capability-boundary` | The per-partition copy-and-swap flow is a planned capability. |
