@@ -21,7 +21,8 @@ import (
 // Refusal verdicts are printed to out and returned as verdict.ErrRefused so
 // the entry point maps them to the refusal exit code; an execution failure
 // prints a failed verdict — the stable executor code plus the committed
-// prefix — and still returns the operational error. --dry-run diverts to
+// prefix — and still returns the operational error, behind a line that
+// points at the verdict when the verdict states it. --dry-run diverts to
 // the classify-and-route plan instead.
 func (c *MigrateCmd) run(ctx context.Context, out io.Writer) error {
 	if err := c.validateInput(); err != nil {
@@ -72,7 +73,7 @@ func (c *MigrateCmd) run(ctx context.Context, out io.Writer) error {
 				return emitErr
 			}
 		}
-		return printedRunError(v, runErr)
+		return printedVerdictError(v, runErr)
 	}
 	return c.emit(out, v)
 }

@@ -14,6 +14,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/block/pg-sprite/internal/testutil"
+	"github.com/block/pg-sprite/pkg/checkpoint"
 	"github.com/block/pg-sprite/pkg/dbconn"
 	"github.com/block/pg-sprite/pkg/diffplan"
 	"github.com/block/pg-sprite/pkg/executor"
@@ -89,6 +90,13 @@ ALTER DEFAULT PRIVILEGES FOR ROLE %s IN SCHEMA %s GRANT SELECT, INSERT, UPDATE, 
     value text
 );
 CREATE INDEX t_value_idx ON t (value);`)
+	// The checkpoint store exists, made by the admin, and the engine role
+	// may not read it, as on a server other runs share: the create's check
+	// for a stopped run then looks for the run's leftovers in the catalog,
+	// on a schema the engine role holds no USAGE on of its own.
+	store, err := checkpoint.NewStore(admin, checkpoint.Options{})
+	require.NoError(t, err)
+	require.NoError(t, store.Ensure(t.Context()))
 	opts := runOptions()
 	opts.CreateOwner = owner
 	res, err := migrate.RunDesired(t.Context(), engine, migrate.DesiredRequest{Schema: schema, Desired: desired}, opts)
@@ -727,18 +735,19 @@ CREATE INDEX t_v_idx ON t (v);`
 
 	t.Run("stops at an execution-time refusal", func(t *testing.T) {
 		schema := testutil.NewSchema(t, pool)
-		_, err := pool.Exec(t.Context(), fmt.Sprintf("CREATE TABLE %s.t (id int PRIMARY KEY, v varchar(10))", schema))
+		_, err := pool.Exec(t.Context(), fmt.Sprintf(
+			"CREATE TABLE %[1]s.t (id int PRIMARY KEY, v varchar(10)); CREATE INDEX t_v_old ON %[1]s.t (v)", schema))
 		require.NoError(t, err)
 
 		// The plan admits at plan time (diffplan applies no size guard),
-		// but Run size-guards the blind type change to text, which no
-		// probe proves catalog-only: with the threshold below one heap
-		// page the first statement refuses at execution time and
-		// everything after it is never attempted.
+		// but Run size-guards the type change to text, which an existing
+		// index reads and so is not proven catalog-only: with the
+		// threshold below one heap page the first statement refuses at
+		// execution time and everything after it is never attempted.
 		opts := runOptions()
 		opts.MaxTableSizeBytes = 1
 		res, err := migrate.RunDesired(t.Context(), pool,
-			migrate.DesiredRequest{Schema: schema, Desired: parseDesired(t, desiredSQL)}, opts)
+			migrate.DesiredRequest{Schema: schema, Desired: parseDesired(t, desiredSQL+"\nCREATE INDEX t_v_old ON t (v);")}, opts)
 		require.NoError(t, err, "an execution-time refusal is a result, not an error")
 		assert.Equal(t, verdict.OutcomeRefused, res.Outcome)
 		assert.Equal(t, verdict.ReasonTableTooLarge, res.Reason,

@@ -18,7 +18,7 @@ the reviewer's distillation.
 - Dangerous APIs accept proof types (`statement.Statement`, `statement.DesiredSchema`,
   `preflight.PreflightedTable`, `preflight.AbsentTarget`, `preflight.CreationRole`,
   `preflight.PrivilegedRole`, `preflight.CopySwapShape`, `preflight.CopySwapTarget`,
-  `schemachange.BuiltShadow`, `checksum.VerifiedShadow`, `checksum.CleanWatermark`,
+  `preflight.GoneTable`, `schemachange.BuiltShadow`, `checksum.VerifiedShadow`, `checksum.CleanWatermark`,
   `dbconn.TableLock`) with package-private constructors — never a
   raw string or bool that a caller could fabricate. Core code re-verifies its own
   preconditions; it never trusts that the planner or CLI checked.

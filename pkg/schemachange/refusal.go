@@ -217,6 +217,10 @@ const (
 	// run cannot resume; it is started over (RunOptions.Restart) or
 	// discarded (Runner.Discard). Nothing is written, and the refusal
 	// wraps a *StandingRunError naming what the stopped run leaves.
+	// Runner.DiscardGone refuses with it too when no relation bears the
+	// row's table name but the source, by the OID the row's proof records,
+	// stands under another name: it was renamed or moved, not dropped, and
+	// keeps whatever the run left on it. Nothing is dropped.
 	CauseResumeSourceChanged RefusalCause = "resume-source-changed"
 	// CauseResumeRowDecoding means the checkpoint row handed to a resume
 	// is one neither kind of run writes (ST-3): it names a slot without a

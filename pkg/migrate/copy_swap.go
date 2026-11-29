@@ -181,8 +181,11 @@ type CopySwapOptions struct {
 	// outside the lock queue, for a reader or writer of the table to
 	// finish, and then how long its lock request may wait in the queue.
 	// Zero takes the default, three seconds. On an opened route a nonzero
-	// value below one millisecond, or not shorter than the swap's
-	// thirty-second statement timeout, is refused before anything is read.
+	// value below one millisecond, or not shorter than half the swap's
+	// thirty-second statement timeout, is refused before anything is read,
+	// whatever the statement routes to: the swap waits for the source's
+	// lock and the shadow's in one statement, so two waits must fit in
+	// it. The refusal is a plain error, like the other Options checks.
 	//
 	// The two set the window a reader-blocked cutover stops in. A live
 	// run first waits outside the lock queue, with its stream still
@@ -230,8 +233,9 @@ type CopySwapOptions struct {
 // validateCutover refuses cutover budgets the swap could not honour, naming
 // the field, before any database work: an attempt count outside one to
 // schemachange.MaxLockAttempts, and a lock timeout below PostgreSQL's
-// one-millisecond resolution or not shorter than the swap's statement
-// timeout, which would cut the first queued attempt short with no retry.
+// one-millisecond resolution or not shorter than half the swap's statement
+// timeout, since the swap waits for two locks in one statement and two
+// waits that overrun it end the run with no retry.
 // Zero takes each default. A closed route reads neither, so neither is
 // checked: a host that shares one lock timeout between its native budget
 // and the cutover is not refused a native statement over it.
@@ -250,8 +254,8 @@ func (o CopySwapOptions) validateCutover() error {
 		return fmt.Errorf("migrate: Options.CopySwap.CutoverLockTimeout must be at least 1ms, got %s; zero takes the default of %s",
 			o.CutoverLockTimeout, dbconn.DefaultLockTimeout)
 	}
-	if o.CutoverLockTimeout >= dbconn.DefaultStatementTimeout {
-		return fmt.Errorf("migrate: Options.CopySwap.CutoverLockTimeout must be shorter than the swap's %s statement timeout, got %s",
+	if 2*o.CutoverLockTimeout >= dbconn.DefaultStatementTimeout {
+		return fmt.Errorf("migrate: Options.CopySwap.CutoverLockTimeout must be shorter than half the swap's %s statement timeout, since the swap waits for two locks in one statement; got %s",
 			dbconn.DefaultStatementTimeout, o.CutoverLockTimeout)
 	}
 	return nil
@@ -365,7 +369,7 @@ func copyAndSwap(ctx context.Context, pool *pgxpool.Pool, st statement.Statement
 	}
 	target, err := checkCopySwap(ctx, pool, store, st.Schema(), st.Table(), opts.CopySwap)
 	if err != nil {
-		return copySwapPreflightVerdict(st, err)
+		return copySwapRunPreflightVerdict(ctx, pool, st, opts.CopySwap, err)
 	}
 	logger.Debug("copy-and-swap preflight passed",
 		"decodes_wal", target.DecodesWAL(), "keep_old", opts.CopySwap.KeepOld)

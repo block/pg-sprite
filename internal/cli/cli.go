@@ -51,7 +51,7 @@ func New(version string) *CLI {
 type DBFlags struct {
 	URL              string        `help:"PostgreSQL connection URL or key=value DSN." env:"PGSPRITE_URL" required:""`
 	CACert           string        `help:"CA bundle path for verify-full TLS. Overrides the URL's sslmode: every network host is verified against the bundle, with no plaintext or unverified fallback; refused with sslmode=disable. RDS/Aurora endpoints verify with the embedded bundle automatically, every host of a multi-host URL included." env:"PGSPRITE_CA_CERT" type:"existingfile"`
-	LockTimeout      time.Duration `help:"Session lock_timeout applied to every statement. At least 1ms; 0 uses the default. Under migrate --copy-and-swap it also bounds each cutover attempt (see --cutover-attempts), and must then be shorter than the swap's 30s statement timeout." default:"3s"`
+	LockTimeout      time.Duration `help:"Session lock_timeout applied to every statement. At least 1ms; 0 uses the default. Under migrate --copy-and-swap it also bounds each cutover attempt (see --cutover-attempts), and must then be shorter than 15s, half the swap's 30s statement timeout, whatever the statement routes to." default:"3s"`
 	StatementTimeout time.Duration `help:"Session statement_timeout applied to every statement. At least 1ms; 0 uses the default." default:"30s"`
 	Debug            bool          `help:"Log statement-level tracing and lifecycle diagnostics to stderr."`
 
@@ -130,6 +130,7 @@ type MigrateCmd struct {
 	Desired           string        `help:"Converge one table from a desired SQL file; mutually exclusive with --alter." type:"existingfile"`
 	Schema            string        `help:"Target schema for --desired." default:"public"`
 	ExtensionSchema   []string      `help:"Schema whose extension types, functions, and operators the desired file names unqualified, such as extensions for a column typed citext; repeat or comma-separate for several, searched in order after --schema and public. Plans still print each such name qualified. Not supported for a file that declares row security. Requires --desired." name:"extension-schema" placeholder:"SCHEMA"`
+	ForeignKeySchema  []string      `help:"Schema other than --schema whose tables the desired file's foreign keys may reference, such as auth for a key into auth.users; repeat or comma-separate for several. Without it the plan refuses every reference into another schema. Not supported for a file that declares row security or an enum type. Requires --desired." name:"foreign-key-schema" placeholder:"SCHEMA"`
 	MaxTableSize      byteSize      `help:"Size threshold above which the optimistic attempt is skipped, measured as the table's full on-disk footprint: heap, indexes, and TOAST, all partitions (binary units: B, KiB, MiB, GiB, TiB). Planner-proven online steps (concurrent index builds, constraint validation) are not size-guarded." default:"1GiB"`
 	IndexBuildTimeout time.Duration `help:"Overall bound (statement_timeout) for one concurrent index build step; expect large tables to need a generous value." default:"30m"`
 	ValidateTimeout   time.Duration `help:"Overall bound (statement_timeout) for one VALIDATE CONSTRAINT step; expect large tables to need a generous value." default:"30m"`
@@ -143,7 +144,7 @@ type MigrateCmd struct {
 	CopyAndSwap       bool          `help:"Preview: open the copy-and-swap route for this run. A statement the planner routes to copy-and-swap (a column retype and the other changes PostgreSQL can only apply by rewriting the table) is otherwise refused before anything runs (exit 2, reason copy-and-swap-refused, cause copy-and-swap-not-enabled); every native route is unaffected. The route is still preflighted, size-guarded, and governed by --free-disk, --slot-lag-ceiling, --cutover-attempts, --lock-timeout, --keep-old, --block-writes, and --restart. A --dry-run without it reports the same refusal the run gives; with it, the plan the opened route runs." name:"copy-and-swap"`
 	FreeDisk          byteSize      `help:"Free space on the volume the table lives on, for a statement the planner routes to copy-and-swap; the preflight refuses the run when the shadow table and its indexes would not fit, and a live run also when they and the --slot-lag-ceiling (1GiB unless set) would not fit together; a resumed run is asked only for what is left to grow, less the shadow and slot WAL the stopped run already holds (binary units: B, KiB, MiB, GiB, TiB). Unset means no space and refuses." name:"free-disk" placeholder:"SIZE"`
 	SlotLagCeiling    byteSize      `help:"WAL a live copy-and-swap's replication slot may hold before the run stops: a stop threshold checked each catch-up cycle, not a limit the server enforces. A resume checks it once more before it starts, against the WAL the slot already holds unconfirmed, and is refused (resume-slot-backlog) over it. The slot and the saved progress stay for the next run to resume from, and the stopped slot keeps retaining WAL while the source takes writes, so resume promptly or drop it deliberately. A positive whole number of bytes, optionally with a binary unit (B, KiB, MiB, GiB, TiB; KB, MB, GB, TB are binary too). Unset is 1GiB. A live run needs more than about 15 seconds and a catch-up cycle of the cluster's WAL (the copy's own writes included), with margin, or it stops with cause wal-retained even while it keeps up. Raise it when a run stopped with cause wal-retained or wal-retained-hard-limit and no open or prepared write transaction holds the WAL back, or with cause stream-behind, whose slot keeps more unconfirmed WAL than the ceiling after the stop (raise it with margin above what the slot holds unconfirmed at the resume), with free space on the volume for the WAL the slot may hold: the preflight counts the ceiling once against --free-disk beside the shadow table, while the slot may reach about three times it, plus a catch-up cycle of the cluster's WAL, before the run stops. Cannot be combined with --dry-run, or with --block-writes, whose run holds no slot." name:"slot-lag-ceiling" placeholder:"SIZE"`
-	CutoverAttempts   int           `help:"Attempts a copy-and-swap's cutover makes to take its brief ACCESS EXCLUSIVE lock before the run stops (exit 1, code budget-lock-exceeded), with the shadow table and saved progress kept for the next run to resume from. Each attempt waits up to --lock-timeout, outside the lock queue, for a reader or writer of the table to finish, then requests the lock for at most --lock-timeout; a live run first waits outside the queue for the whole budget, still streaming, before its swap. A reader that holds the table through the cutover stops the run after about the attempts times --lock-timeout, plus a backoff of 0.5s, 1s, and so on between attempts: 20s with the defaults. Lower it, or --lock-timeout, to give way sooner on a hot table; raise it to wait longer on a busy one. Between 1 and 10; unset is 5. Cannot be combined with --dry-run." name:"cutover-attempts" placeholder:"N"`
+	CutoverAttempts   int           `help:"Attempts a copy-and-swap's cutover makes to take its brief ACCESS EXCLUSIVE lock before the run stops (exit 1, code budget-lock-exceeded), with the shadow table and saved progress kept for the next run to resume from. Each attempt waits up to --lock-timeout, outside the lock queue, for a reader or writer of the table to finish, then requests the lock for at most --lock-timeout; a live run first waits outside the queue for the whole budget, still streaming, before its swap. A reader that holds the table through the cutover stops the run after about the attempts times --lock-timeout, plus a backoff of 0.5s, 1s, and so on between attempts: 20s with the defaults, and about 172s at the largest values allowed. Lower it, or --lock-timeout, to give way sooner on a hot table; raise it to wait longer on a busy one, knowing that a --block-writes run keeps the table's writes blocked for that whole wait and after the stop, and that each queued lock request on a live run stalls the application for up to --lock-timeout. Between 1 and 10; unset is 5. Cannot be combined with --dry-run." name:"cutover-attempts" placeholder:"N"`
 	KeepOld           bool          `help:"After a copy-and-swap, keep the retained source table under its _old name for a rollback window you end by hand, instead of dropping it before the run reports done." name:"keep-old"`
 	BlockWrites       string        `help:"Offline mode: block the table's writes for the length of a copy-and-swap: the run fences writes instead of streaming them through a replication slot, and needs no logical decoding from the server, but every write that reaches the fence fails with SQLSTATE 55006 until the swap; if the run stops or is killed first, writes keep failing until it is finished (the same command again, --block-writes included) or abandoned (pg-sprite discard SCHEMA.TABLE). The value is the typed acknowledgement: it must name the resolved schema-qualified target table exactly. Cannot be combined with --desired." name:"block-writes" placeholder:"SCHEMA.TABLE"`
 	Restart           string        `help:"Start a copy-and-swap over instead of resuming the leftover of an earlier run: the leftover shadow table, checkpoint row, and write fence or replication slot are discarded under the run's lock, then the statement runs from the beginning. The value is the typed acknowledgement: it must name the resolved schema-qualified target table exactly. A leftover whose swap already committed is not discarded; run the statement without this flag to finish it. Cannot be combined with --force, --accept-blocking, --dry-run, or --desired." placeholder:"SCHEMA.TABLE"`
@@ -187,6 +188,9 @@ func (c *MigrateCmd) Validate(kctx *kong.Context) error {
 	}
 	if c.Desired == "" && len(c.ExtensionSchema) > 0 {
 		return errors.New("--extension-schema requires --desired; qualify extension names in --alter instead")
+	}
+	if c.Desired == "" && len(c.ForeignKeySchema) > 0 {
+		return errors.New("--foreign-key-schema requires --desired; --alter runs a qualified reference as written")
 	}
 	if c.DryRun && c.Force != "" {
 		return errors.New("--force cannot be combined with --dry-run: the dry run reports the unforced plan")
@@ -235,15 +239,17 @@ func (c *MigrateCmd) Validate(kctx *kong.Context) error {
 // could not honour, naming the flag. An explicit --cutover-attempts must
 // be between one and schemachange.MaxLockAttempts: zero is the library's
 // "unset", so typed on the command line it would silently mean five. With
-// the route open, --lock-timeout bounds each cutover attempt and must be
-// shorter than the swap's statement timeout, or the first queued attempt
-// would end on the statement timeout with no retry.
+// the route open, --lock-timeout bounds each cutover attempt, whatever the
+// statement routes to, and must be shorter than half the swap's statement
+// timeout: the swap waits for two locks in one statement, and two waits
+// that overrun it end the run with no retry.
 func (c *MigrateCmd) validateCutoverBudget(kctx *kong.Context) error {
 	if flagSupplied(kctx, "cutover-attempts") && (c.CutoverAttempts < 1 || c.CutoverAttempts > schemachange.MaxLockAttempts) {
 		return fmt.Errorf("--cutover-attempts must be between 1 and %d, got %d", schemachange.MaxLockAttempts, c.CutoverAttempts)
 	}
-	if c.CopyAndSwap && c.LockTimeout >= dbconn.DefaultStatementTimeout {
-		return fmt.Errorf("--lock-timeout %s bounds each copy-and-swap cutover attempt and must be shorter than the swap's %s statement timeout", c.LockTimeout, dbconn.DefaultStatementTimeout)
+	if c.CopyAndSwap && 2*c.LockTimeout >= dbconn.DefaultStatementTimeout {
+		return fmt.Errorf("--lock-timeout %s bounds each copy-and-swap cutover attempt once --copy-and-swap opens the route, whatever the statement, and must be shorter than half the swap's %s statement timeout, since the swap waits for two locks in one statement",
+			c.LockTimeout, dbconn.DefaultStatementTimeout)
 	}
 	return nil
 }
@@ -281,11 +287,12 @@ type DiffCmd struct {
 	DBFlags     `embed:""`
 	OutputFlags `embed:""`
 
-	Desired         string   `help:"Path to the desired-state CREATE TABLE .sql file." name:"desired" type:"existingfile" required:""`
-	Schema          string   `help:"Schema containing the live table." default:"public"`
-	ExtensionSchema []string `help:"Schema whose extension types, functions, and operators the desired file names unqualified, such as extensions for a column typed citext; repeat or comma-separate for several, searched in order after --schema and public. Plans still print each such name qualified. Not supported for a file that declares row security." name:"extension-schema" placeholder:"SCHEMA"`
-	JSON            bool     `help:"Emit the plan as JSON."`
-	SQL             bool     `help:"Print the plan as an executable SQL script instead of the diagnostic report."`
+	Desired          string   `help:"Path to the desired-state CREATE TABLE .sql file." name:"desired" type:"existingfile" required:""`
+	Schema           string   `help:"Schema containing the live table." default:"public"`
+	ExtensionSchema  []string `help:"Schema whose extension types, functions, and operators the desired file names unqualified, such as extensions for a column typed citext; repeat or comma-separate for several, searched in order after --schema and public. Plans still print each such name qualified. Not supported for a file that declares row security." name:"extension-schema" placeholder:"SCHEMA"`
+	ForeignKeySchema []string `help:"Schema other than --schema whose tables the desired file's foreign keys may reference, such as auth for a key into auth.users; repeat or comma-separate for several. Without it the plan refuses every reference into another schema. Not supported for a file that declares row security or an enum type." name:"foreign-key-schema" placeholder:"SCHEMA"`
+	JSON             bool     `help:"Emit the plan as JSON."`
+	SQL              bool     `help:"Print the plan as an executable SQL script instead of the diagnostic report."`
 }
 
 // Validate rejects flag combinations with no coherent meaning: --json and

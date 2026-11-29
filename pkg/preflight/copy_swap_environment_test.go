@@ -15,13 +15,15 @@ import (
 func sufficientCopySwapEnvironment() (copySwapEnvironmentFacts, CopySwapEnvironment) {
 	const tableBytes, ceilingBytes = 1 << 20, 1 << 20
 	facts := copySwapEnvironmentFacts{
-		walLevel:            "logical",
-		maxReplicationSlots: 4,
-		usedSlots:           3,
-		maxWALSenders:       4,
-		usedWALSenders:      4 - copySwapWALSenders,
-		slotName:            CopySwapDecodingName("app", "public", "orders"),
-		totalBytes:          tableBytes,
+		copySwapDecodingFacts: copySwapDecodingFacts{
+			walLevel:            "logical",
+			maxReplicationSlots: 4,
+			usedSlots:           3,
+			maxWALSenders:       4,
+			usedWALSenders:      4 - copySwapWALSenders,
+			slotName:            CopySwapDecodingName("app", "public", "orders"),
+		},
+		totalBytes: tableBytes,
 	}
 	env := CopySwapEnvironment{
 		LogicalDecoding:     true,

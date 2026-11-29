@@ -124,7 +124,15 @@ func (r *Runner) Discard(ctx context.Context, pool *pgxpool.Pool, shape prefligh
 	if pool == nil {
 		return Discarded{}, fmt.Errorf("%w: a discard requires a pool", ErrInvariantViolation)
 	}
-	schema, table := shape.Schema(), shape.Table()
+	return r.underDiscardLock(ctx, shape.Schema(), shape.Table(), func(lock *dbconn.TableLockSession) (Discarded, error) {
+		return r.discard(ctx, pool, lock, shape)
+	})
+}
+
+// underDiscardLock runs discard under the table's lock, taken by the
+// table's names and released before it returns, as Discard documents for
+// both kinds of discard.
+func (r *Runner) underDiscardLock(ctx context.Context, schema, table string, discard func(*dbconn.TableLockSession) (Discarded, error)) (discarded Discarded, err error) {
 	// INV: LK-1 — the discard holds the run's lock, so it cannot overlap a
 	// run on the table; a held lock is refused at once, never waited for.
 	lock, err := dbconn.AcquireTableLock(ctx, r.cfg, schema, table)
@@ -140,7 +148,7 @@ func (r *Runner) Discard(ctx context.Context, pool *pgxpool.Pool, shape prefligh
 			err = joinDiscardRelease(err, schema, table, lock.Release(releaseCtx))
 		}
 	}()
-	discarded, err = r.discard(ctx, pool, lock, shape)
+	discarded, err = discard(lock)
 	if err != nil {
 		return discarded, lockLossCause(lock, fmt.Errorf("discard %s.%s: %w", schema, table, err))
 	}
@@ -262,7 +270,10 @@ func (r *Runner) discardLeftovers(ctx context.Context, pool *pgxpool.Pool, lock 
 		discarded.WriteFence = true
 	}
 	if found.slot || found.publication {
-		if err := r.discardOrphanSlot(ctx, pool, shape); err != nil {
+		dropIdle := func(ctx context.Context) error {
+			return decode.DropIdleSlot(ctx, r.cfg, pool, shape.DecodingName())
+		}
+		if err := r.discardOrphanSlot(ctx, shape, dropIdle); err != nil {
 			return discarded, err
 		}
 		discarded.Slot, discarded.Publication = found.names(shape)
@@ -274,7 +285,10 @@ func (r *Runner) discardLeftovers(ctx context.Context, pool *pgxpool.Pool, lock 
 // name that no checkpoint row records, the way the reaper drops an orphan:
 // under the engine's lock on the slot's name, after reading every table's
 // rows again for one that names it, and without waiting for a holder.
-func (r *Runner) discardOrphanSlot(ctx context.Context, pool *pgxpool.Pool, shape preflight.CopySwapShape) error {
+// dropIdle is the drop itself, run under the slot's lock: decode.DropIdleSlot
+// for a table that stands, decode.DropIdleSlotOfGoneTable for one proven
+// gone, the only drop that takes the publication DROP TABLE emptied.
+func (r *Runner) discardOrphanSlot(ctx context.Context, shape discardTable, dropIdle func(context.Context) error) error {
 	name := shape.DecodingName()
 	return r.store.WithSlotLock(ctx, r.cfg, name, func(ctx context.Context) error {
 		cp, err := r.store.Inspect(ctx, shape.Schema(), shape.Table())
@@ -300,7 +314,7 @@ func (r *Runner) discardOrphanSlot(ctx context.Context, pool *pgxpool.Pool, shap
 		}
 		// INV: ST-3 — an unrecorded slot is dropped only while no process
 		// holds it; a held slot is its holder's and is left as found.
-		if err := decode.DropIdleSlot(ctx, r.cfg, pool, name); err != nil {
+		if err := dropIdle(ctx); err != nil {
 			return fmt.Errorf("discard unrecorded slot %s: %w", name, err)
 		}
 		return nil
@@ -315,7 +329,7 @@ func (r *Runner) discardOrphanSlot(ctx context.Context, pool *pgxpool.Pool, shap
 // the fence are gone; discardOrphanSlot still judges both again, the row
 // under the slot's lock and the holder at the drop itself, so a row saved
 // or a holder attached after this check is refused there.
-func (r *Runner) refuseUndroppableOrphan(ctx context.Context, shape preflight.CopySwapShape, found leftovers) error {
+func (r *Runner) refuseUndroppableOrphan(ctx context.Context, shape discardTable, found leftovers) error {
 	if !found.slot && !found.publication {
 		return nil
 	}
@@ -339,7 +353,7 @@ func (r *Runner) refuseUndroppableOrphan(ctx context.Context, shape preflight.Co
 
 // foreignOrphanSlot is the resume-slot-foreign refusal of a slot of the
 // table's derived name that another table's live row names.
-func foreignOrphanSlot(shape preflight.CopySwapShape) error {
+func foreignOrphanSlot(shape discardTable) error {
 	name := shape.DecodingName()
 	foreign := &decode.ForeignStateError{Object: decode.ForeignObjectSlot, Name: name,
 		Detail: "a checkpoint row of another table names it"}
@@ -347,14 +361,25 @@ func foreignOrphanSlot(shape preflight.CopySwapShape) error {
 }
 
 // requireReplication refuses a discard that would drop a slot under a
-// shape whose privilege proof did not verify replication access: the drop
-// runs on a replication connection, and refusing first keeps a discard
-// from dropping the shadow and then stopping at the slot.
-func requireReplication(shape preflight.CopySwapShape, found leftovers) error {
+// proof that did not verify replication access: the drop runs on a
+// replication connection, and refusing first keeps a discard from
+// dropping the shadow and then stopping at the slot.
+func requireReplication(shape discardTable, found leftovers) error {
 	if !found.slot || shape.LogicalDecoding() {
 		return nil
 	}
-	return fmt.Errorf("%w: discarding %s.%s drops replication slot %s, but the shape's privilege proof did not verify replication access", preflight.ErrCopySwapProofMismatch, shape.Schema(), shape.Table(), shape.DecodingName())
+	return fmt.Errorf("%w: discarding %s.%s drops replication slot %s, but the proof the discard was handed did not verify replication access", preflight.ErrCopySwapProofMismatch, shape.Schema(), shape.Table(), shape.DecodingName())
+}
+
+// discardTable is what a discard reads from either proof it takes: the
+// preflight.CopySwapShape of a table that stands, or the
+// preflight.GoneTable of one since dropped. Both derive the slot and
+// publication name from the table's names alone.
+type discardTable interface {
+	Schema() string
+	Table() string
+	DecodingName() string
+	LogicalDecoding() bool
 }
 
 // leftovers is what the catalog shows under the names a run on the table
@@ -365,11 +390,14 @@ type leftovers struct {
 	shadow, fence, slot, publication bool
 	held                             bool
 	holder                           int32
+	// source is, for a discard of a table no name binds, the qualified
+	// name the run's recorded source now bears, empty when it was dropped.
+	source string
 }
 
 // names returns the slot and publication names found, empty for each the
 // catalog does not show.
-func (l leftovers) names(shape preflight.CopySwapShape) (slot, publication string) {
+func (l leftovers) names(shape discardTable) (slot, publication string) {
 	if l.slot {
 		slot = shape.DecodingName()
 	}
@@ -430,9 +458,15 @@ func (r *Runner) findLeftovers(ctx context.Context, pool *pgxpool.Pool, lock *db
 	if err != nil {
 		return leftovers{}, err
 	}
-	status, slotFound, err := decode.InspectSlot(ctx, pool, shape.DecodingName())
+	return readLeftoverSlot(ctx, pool, shape.DecodingName(), found)
+}
+
+// readLeftoverSlot adds to found the slot of the derived name, which only
+// a slot of the engine's in this database counts as.
+func readLeftoverSlot(ctx context.Context, pool *pgxpool.Pool, name string, found leftovers) (leftovers, error) {
+	status, slotFound, err := decode.InspectSlot(ctx, pool, name)
 	if err != nil {
-		return leftovers{}, fmt.Errorf("inspect slot %s: %w", shape.DecodingName(), err)
+		return leftovers{}, fmt.Errorf("inspect slot %s: %w", name, err)
 	}
 	found.slot = slotFound && status.Own
 	found.held = found.slot && status.Active

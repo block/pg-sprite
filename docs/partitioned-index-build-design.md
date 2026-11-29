@@ -68,12 +68,20 @@ pg-sprite run on the same parent is refused:
      tree before step 1 (`ErrPartitionDetachPending`), and the attach step's
      proof treats such a partition as no longer in the tree.
    - A **unique** index must contain the partition key of every partitioned
-     table in the tree among its plain key columns. PostgreSQL checks each
-     partitioned table only when that table gets its index, so the flow checks
-     every level once, after the first tree read and before step 1, and refuses
-     a mismatch with nothing created (`*UniqueIndexPartitionKeyError`, wrapping
+     table in the tree among its plain key columns, each under the key's
+     collation and with the equality operator of the key's operator class.
+     PostgreSQL checks each partitioned table only when that table gets its
+     index: on the parent a mismatch is refused at step 1, which creates
+     nothing, but on a sub-partitioned partition only at that partition's step,
+     after the parent's invalid index exists, and a rerun would resume into
+     that index and fail at the same step. So the flow checks every level
+     once, after the first tree read and before step 1, and refuses a mismatch
+     with nothing created (`*UniqueIndexPartitionKeyError`, wrapping
      `ErrUniqueIndexPartitionKey`; `Missing` names each table, as `Schema` and
-     `Table`, and the columns its key lacks, in key order). `migrate` maps it to
+     `Table`, the columns its key lacks, in key order, and in `Mismatched` the
+     columns it names only under another collation or equality operator, each
+     with the `Mismatch` and the key's collation or operator class as `Want`).
+     `migrate` maps it to
      an `unsupported-statement`, `by-design` refusal. A dry run reads the same
      keys and reports the same refusal; a host that plans through the library
      calls `migrate.AdmitPartitionedUniqueIndex` with a pool from `pkg/dbconn`.
@@ -81,12 +89,24 @@ pg-sprite run on the same parent is refused:
      on the scratch schema runs the server's own check first, and the run stops
      with that server error before anything executes.
 
-     The check matches columns by exact name. The server also requires each
-     matched column to share the partition key's collation and equality
-     operator. On the parent a mismatch is refused at step 1, which creates
-     nothing; on a sub-partitioned partition it is refused only at that
-     partition's step, after the parent's invalid index exists, and a rerun
-     resumes into that index and fails at the same step. Once the parent's index
+     The check matches columns by exact name, then compares, as PostgreSQL's
+     `DefineIndex` does, the element's collation (the one it names, else the
+     column's) with `pg_partitioned_table.partcollation`, and the btree
+     equality operator of the element's operator class (the one it names,
+     else the default btree class of the column's type) with the equality
+     member of the key's operator class family in `partclass` (hash equality
+     for hash partitioning, btree equality otherwise). A collation or operator
+     class the element names resolves as the server resolves it on the
+     request's `search_path`. What the check cannot resolve as the server
+     does is not judged and stays the server's check: a name that resolves
+     to nothing, which the server refuses at step 1, and the equality operator
+     of an element that names no operator class on a type whose default btree
+     class is polymorphic, such as an enum, an array, a range, or a composite.
+     An element on a type with no default class of its own, such as `varchar`,
+     takes the class the server's `GetDefaultOpClass` picks among the default
+     classes its implicit binary-coercible casts reach, the preferred type's
+     first (`text_ops` for `varchar`, not `bpchar_ops`), so a `varchar` key
+     under `bpchar_pattern_ops` is refused before anything is created. Once the parent's index
      exists, the server refuses a partition created or attached later whose key
      the index does not contain; a sub-partitioned partition attached between
      the check and step 1 is seen by neither and fails the run at its own step
@@ -336,7 +356,11 @@ same definition instead of building one. The flow relies on that:
    calls `AdmitPartitionedKeyShape` for the same answer.
 2. **Under the advisory table lock**, before any partition is touched: the
    target must be partitioned; the key must include every partition key column
-   (the unique index check above, with its error); the parent must not already
+   (the unique index check above, with its error; a constraint's key takes each
+   column's own collation and its type's default operator class, so a partition
+   key under another collation or equality operator is refused there too, where the
+   parent's `ADD CONSTRAINT` would fail only after every partition's key was
+   built); the parent must not already
    have another constraint under the name, a relation holding the name its index
    would take, or, for a primary key, another primary key
    (`partitioned-key-parent-conflict`); a primary key's columns must be

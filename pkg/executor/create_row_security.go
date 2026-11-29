@@ -105,7 +105,10 @@ func executeDesiredRowSecurity(attempt context.Context, pool *pgxpool.Pool, sche
 // after the comparison refuses as a create collision. The supplied SQL is
 // compared, never executed directly. createOwner is not part of the compared
 // sequence, so the caller passes the owner its preview used: the owner
-// bypasses the table's policies unless they are forced.
+// bypasses the table's policies unless they are forced. It reads no
+// copy-and-swap checkpoint row: a host goes through
+// migrate.RunReviewedCreateWithRowSecurity, which checks for a stopped
+// copy-and-swap run under the table's lock.
 func ExecuteReviewedCreateWithRowSecurity(ctx context.Context, pool *pgxpool.Pool, schema, createOwner string, desired statement.DesiredWithRowSecurity, reviewed []string, b Budget) (RowSecurityReport, error) {
 	if err := b.validate(); err != nil {
 		return RowSecurityReport{}, err
@@ -310,6 +313,9 @@ func executeCreateWithRowSecurity(ctx context.Context, pool *pgxpool.Pool, at pr
 			return RowSecurityReport{}, fmt.Errorf("create %s: %w", target, asCreateCollision(err))
 		}
 		report.Statements = append(report.Statements, step.statement.SQL())
+	}
+	if err := schemadiff.ConfirmExtensionMembers(ctx, tx, schema, table, desired.ExtensionSchemas()); err != nil {
+		return RowSecurityReport{}, fmt.Errorf("create %s: %w", target, err)
 	}
 	if err := verifyUncommittedNames(ctx, tx, at, ownedClaims); err != nil {
 		return RowSecurityReport{}, err
