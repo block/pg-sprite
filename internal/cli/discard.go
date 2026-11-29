@@ -115,7 +115,8 @@ func newDiscardReport(table string, outcome discardOutcome, discarded schemachan
 // schemachange.Runner.Discard, under the shape proof the discard takes. A
 // refusal before anything was dropped prints a refused report and returns
 // verdict.ErrRefused; a discard that fails after dropping part of what the
-// run left prints a stopped report and returns the error. A failure before
+// run left prints a stopped report, whose detail is the error, and returns
+// the error behind a line that points at the report. A failure before
 // any drop that is not a refusal, such as a connection failure, prints
 // nothing.
 func (c *DiscardCmd) run(ctx context.Context, out io.Writer) error {
@@ -181,7 +182,18 @@ func (c *DiscardCmd) run(ctx context.Context, out io.Writer) error {
 		if errors.Is(err, decode.ErrSlotDroppedPublicationLeft) {
 			report.PublicationLeft = shape.DecodingName()
 		}
-		return c.finish(out, report, fmt.Errorf("discard %s: %w", c.Table, err))
+		stopped := fmt.Errorf("discard %s: %w", c.Table, err)
+		if writeErr := c.write(out, report); writeErr != nil {
+			return errors.Join(stopped, writeErr)
+		}
+		// The report's detail is the error, so the error line points at
+		// the report instead of printing it again.
+		return &printedFailureError{
+			subject: "the discard of " + c.Table,
+			outcome: withCode(string(outcome), cause),
+			printed: "report",
+			err:     stopped,
+		}
 	default:
 		return fmt.Errorf("discard %s: %w", c.Table, err)
 	}

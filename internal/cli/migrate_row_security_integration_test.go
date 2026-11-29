@@ -45,6 +45,7 @@ func TestMigrateDesiredRLSLockTimeoutPreservesState(t *testing.T) {
 	assert.Equal(t, "55P03", v.SQLState)
 	assert.Equal(t, "canceling statement due to lock timeout", v.ServerError)
 	assert.Empty(t, v.ExecutedSQL)
+	assertPrintedOnce(t, out.String(), err, "the schema change on "+schema+".documents", "failed (budget-lock-exceeded)", v.ServerError)
 	after, err := schemadiff.Introspect(t.Context(), pool, schema, "documents")
 	require.NoError(t, err)
 	assert.Equal(t, before, after)

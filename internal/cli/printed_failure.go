@@ -1,0 +1,129 @@
+package cli
+
+import (
+	"errors"
+	"fmt"
+	"strings"
+
+	"github.com/block/pg-sprite/pkg/migrate"
+	"github.com/block/pg-sprite/pkg/verdict"
+)
+
+// printedFailureError is the error a command returns once it has printed
+// a failed verdict, or a stopped report, that already states the failure.
+// The printed account gives the operator what happened and what to do
+// next, so the entry point's error line names the table and the outcome
+// and points at it instead of printing the same account a second time. It
+// wraps the run's error, so errors.Is and errors.As still reach the
+// library's typed errors and the exit code is the one the run's error maps
+// to.
+type printedFailureError struct {
+	// subject is what failed, naming its table: "the schema change on
+	// public.orders".
+	subject string
+	// outcome is the printed outcome with its code: "failed (data-fault)".
+	outcome string
+	// printed names what stdout holds: "verdict" or "report".
+	printed string
+	err     error
+}
+
+func (e *printedFailureError) Error() string {
+	return fmt.Sprintf("%s %s; the %s on stdout says what happened and what to do next", e.subject, e.outcome, e.printed)
+}
+
+func (e *printedFailureError) Unwrap() error { return e.err }
+
+// printedVerdictError is the error a migrate run returns after printing
+// v for runErr: when v is a failed verdict that states runErr, an error
+// line that points at the verdict; otherwise runErr as it is, so a cause
+// the verdict leaves out still reaches stderr.
+func printedVerdictError(v verdict.Verdict, runErr error) error {
+	if v.Outcome != verdict.OutcomeFailed || !verdictStatesError(v, runErr) {
+		return runErr
+	}
+	return &printedFailureError{
+		subject: schemaChangeOn(v.Table),
+		outcome: withCode("failed", v.Code),
+		printed: "verdict",
+		err:     runErr,
+	}
+}
+
+// printedDesiredError is the error a desired-state run returns after
+// printing result for runErr. A run stops at its failed statement, so a
+// failed statement's verdict, when there is one, is the last, and it
+// decides the error line. A run whose statements all committed but whose
+// convergence is unproven states the error in the result's own detail.
+func printedDesiredError(result migrate.DesiredResult, runErr error) error {
+	if n := len(result.Verdicts); n > 0 && result.Verdicts[n-1].Outcome == verdict.OutcomeFailed {
+		return printedVerdictError(result.Verdicts[n-1], runErr)
+	}
+	if result.Outcome != verdict.OutcomeFailed || !detailStatesError(result.Detail, runErr) {
+		return runErr
+	}
+	outcome := "failed"
+	if result.Convergence != nil {
+		outcome = withCode(outcome, string(result.Convergence.Status))
+	}
+	return &printedFailureError{
+		subject: schemaChangeOn(qualifiedPlanTable(result)),
+		outcome: outcome,
+		printed: "verdict",
+		err:     runErr,
+	}
+}
+
+// verdictStatesError reports whether the failed verdict v already states
+// err. A slot-lag stop's detail is built from the slot's reading, which
+// its slot_lag figures carry, rather than from the error's text, and says
+// everything the error does; any other verdict states err when its detail
+// holds the text of err or of an error err wraps.
+func verdictStatesError(v verdict.Verdict, err error) bool {
+	if v.SlotLag != nil {
+		return true
+	}
+	return detailStatesError(v.Detail, err)
+}
+
+// detailStatesError reports whether detail holds the text of err or of an
+// error err wraps. The verdict is built from the error a step returned,
+// and the callers above that step wrap it only with context the printed
+// verdict carries already, such as the table or the statement's place in
+// the plan, so a detail that holds the step's error states the failure.
+func detailStatesError(detail string, err error) bool {
+	for e := err; e != nil; e = errors.Unwrap(e) {
+		if text := e.Error(); text != "" && strings.Contains(detail, text) {
+			return true
+		}
+	}
+	return false
+}
+
+// schemaChangeOn names a schema change by its table, or without one when
+// the verdict names none.
+func schemaChangeOn(table string) string {
+	if table == "" {
+		return "the schema change"
+	}
+	return "the schema change on " + table
+}
+
+// withCode appends a non-empty code to the outcome in parentheses, as the
+// verdict's headline spells it.
+func withCode(outcome, code string) string {
+	if code == "" {
+		return outcome
+	}
+	return fmt.Sprintf("%s (%s)", outcome, code)
+}
+
+// qualifiedPlanTable is the desired-state plan's table, qualified by its
+// schema when the plan names one, and empty for a plan with no table, such
+// as an enum type's.
+func qualifiedPlanTable(result migrate.DesiredResult) string {
+	if result.Plan.Table == "" || result.Plan.Schema == "" {
+		return result.Plan.Table
+	}
+	return result.Plan.Schema + "." + result.Plan.Table
+}

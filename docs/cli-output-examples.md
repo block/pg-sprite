@@ -347,11 +347,12 @@ row has an upper-case email. The verdict on stdout names the failed step, the
 committed prefix that remains (`executed_sql`), and the PostgreSQL error that
 stopped it (`sqlstate` and `server_error`, the error's primary message). The
 DETAIL line is left out, but the primary message of a data fault (SQLSTATE
-class 22) can still name a row's value. stderr carries the same error
-with the step it failed. The constraint now exists `NOT VALID`, so
-fix the rows and then run the failed step (`failed_step_sql`) to finish. Do
-not rerun the original `ADD CONSTRAINT`: the constraint already exists, so it
-fails with `duplicate_object` (see the
+class 22) can still name a row's value. The detail names the step but not
+the error, so stderr carries the full error with the step it failed. The
+constraint now exists `NOT VALID`, so fix the rows and then run the failed
+step (`failed_step_sql`) to finish. Do not rerun the original
+`ADD CONSTRAINT`: the constraint already exists, so it fails with
+`duplicate_object` (see the
 [retry paths](execution-model.md#the-committed-prefix)):
 
 ```console
@@ -404,7 +405,8 @@ finish, the verdict carries the same `code: data-fault` without `abandoned`,
 its hold and checkpoint row remain, and the detail says so: fix the data or the
 statement and rerun with `--restart SCHEMA.TABLE`. A consumer branches on the
 `abandoned` field, not on the detail's wording
-([execution model](execution-model.md)):
+([execution model](execution-model.md)). The detail holds the run's error, so
+the stderr line points at the verdict instead of repeating it:
 
 ```console
 $ pg-sprite migrate --alter 'ALTER TABLE orders ALTER COLUMN note TYPE varchar(32)' --copy-and-swap --free-disk 2GiB --json
@@ -419,7 +421,7 @@ $ pg-sprite migrate --alter 'ALTER TABLE orders ALTER COLUMN note TYPE varchar(3
 ```
 
 ```text
-pg-sprite: error: run public.orders: copy-and-swap run on public.orders abandoned on a data fault: copy chunk [2001, 4000] of public.orders into _pgsprite_c74da4a21f58f903_new: ERROR: value too long for type character varying(32) (SQLSTATE 22001)
+pg-sprite: error: the schema change on public.orders failed (data-fault); the verdict on stdout says what happened and what to do next
 ```
 
 A live copy-and-swap run that its replication slot's lag ceiling stopped fails
@@ -447,7 +449,7 @@ failed (slot-lag-exceeded)
 ```
 
 ```text
-pg-sprite: error: the copy-and-swap run on public.c200 stopped at its slot-lag ceiling (slot-lag-exceeded); the verdict on stdout says how to resume
+pg-sprite: error: the schema change on public.c200 failed (slot-lag-exceeded); the verdict on stdout says what happened and what to do next
 ```
 
 With `--json` the same stop prints:

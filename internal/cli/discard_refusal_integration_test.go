@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	neturl "net/url"
 	"strings"
@@ -97,6 +98,16 @@ func TestDiscardOfAHeldUnrecordedSlotStopsAfterTheShadow(t *testing.T) {
 	assert.ErrorIs(t, err, decode.ErrSlotActive)
 	assert.Equal(t, discardOutcomeStopped, report.Outcome)
 	assert.Equal(t, discardCauseSlotActive, report.Cause)
+	// The report's detail is the error, so the error line points at it.
+	stderr, code := entryPointStderr(err)
+	assert.Equal(t, exitFailed, code)
+	printed, ok := errors.AsType[*printedFailureError](err)
+	require.True(t, ok, "the error line points at the report: %v", err)
+	assert.Equal(t, "the discard of "+f.table(), printed.subject)
+	assert.Equal(t, "stopped (slot-active)", printed.outcome)
+	assert.Equal(t, "report", printed.printed)
+	assert.Contains(t, report.Detail, decode.ErrSlotActive.Error())
+	assert.NotContains(t, stderr, decode.ErrSlotActive.Error())
 	assert.Equal(t, stopped.ShadowTable, report.Shadow)
 	assert.Empty(t, report.Slot)
 	assert.Empty(t, report.Publication)

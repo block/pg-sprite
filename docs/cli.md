@@ -884,6 +884,15 @@ Each JSON shape is versioned:
 - [Reap report](#reap-report) above for `reap`
 - [Discard report](#discard-report) above for `discard`
 
+stderr is for the operator, not the script. A refusal prints its verdict and
+no error line. A failure prints its verdict, or a stopped `discard` its report,
+and one error line. When the printed detail already holds the error, that line
+names the table and the outcome and points at stdout, such as
+`pg-sprite: error: the schema change on public.orders failed (data-fault); the verdict on stdout says what happened and what to do next`;
+when the detail leaves the error out, the line carries the full error. An
+error before any verdict, such as a bad flag or an unreachable database,
+prints only its full error line.
+
 [cli-output-examples.md](cli-output-examples.md) has one captured example of
 every output, and an orchestrator that embeds the engine as a Go library should
 start at [schemabot-integration.md](schemabot-integration.md).

@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	neturl "net/url"
 	"os"
@@ -540,6 +541,13 @@ func TestMigrateFailedSequenceEmitsFailedVerdict(t *testing.T) {
 	assert.Equal(t, 2, v.FailedStep, "the VALIDATE CONSTRAINT step is the second of the four")
 	assert.Len(t, v.ExecutedSQL, 1, "exactly the scaffold step committed before the failure")
 	assert.False(t, v.Forced)
+	// The detail names the step, not the error that failed it, so the
+	// error line keeps the whole error.
+	_, pointed := errors.AsType[*printedFailureError](err)
+	assert.False(t, pointed, "the verdict's detail does not hold the error")
+	stderr, code := entryPointStderr(err)
+	assert.Equal(t, exitFailed, code)
+	assert.Contains(t, stderr, err.Error())
 
 	// The verdict's committed prefix must describe real state: the scaffold
 	// CHECK constraint survives the failed run.

@@ -82,8 +82,10 @@ func (c *MigrateCmd) runDesiredRowSecurity(ctx context.Context, out io.Writer, d
 	}
 	runReport, runErr := executor.ExecuteDesiredRowSecurity(ctx, pool, c.Schema, "", desired, b)
 	v := rowSecurityVerdict(c.Schema+"."+desired.Table(), runReport, runErr)
-	emitErr := c.emit(out, v)
-	return errors.Join(emitErr, runErr)
+	if emitErr := c.emit(out, v); emitErr != nil {
+		return errors.Join(emitErr, runErr)
+	}
+	return printedVerdictError(v, runErr)
 }
 
 // rejectPinOnAtomicRowSecurity refuses a pin or a destructive
