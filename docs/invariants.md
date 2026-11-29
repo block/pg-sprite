@@ -805,7 +805,14 @@ lock itself before it reads the row or drops anything, and a held lock refuses i
 reach the pool's database, before they read the checkpoint row, and run the row security
 change under the session's `Bind` context, so a run in progress stops the change at once with
 `TableLockHeldError`, nothing executed
-(`TestRunRowSecurityStopsAtOnceWhileTheTableLockIsHeld`); `pkg/migrate` `Run` and `RunDesired` prove, before the
+(`TestRunRowSecurityStopsAtOnceWhileTheTableLockIsHeld`); a lock session that cannot read its
+own start (`dbconn.ErrSessionStartHidden`) is refused before the lock is taken at every door,
+each in a failed `table-lock-unconfirmed` verdict that says nothing was created
+(`TestCopyAndSwapRefusesALockSessionThatCannotReadItsOwnStart`,
+`TestDiscardRefusesALockSessionThatCannotReadItsOwnStart`,
+`TestRunRowSecurityRefusesALockSessionThatCannotReadItsOwnStart`, and
+`TestPartitionedFailureVerdictsNameAHiddenLockSession` for the partitioned builds' verdicts);
+`pkg/migrate` `Run` and `RunDesired` prove, before the
 preflight and before the lock session opens, that `CopySwapOptions.Connection` reaches the
 pool's database (the cluster's system identifier and `current_database()` on both sides), and
 stop with `CopySwapConnectionMismatchError` otherwise, since an advisory lock taken in another
@@ -1620,6 +1627,14 @@ table in a partition or inheritance tree through `preflight.CheckCopySwapPartiti
 `migrate.AdmitCopySwapPartitioning` and `migrate.AdmitPlanCopySwapPartitioning` call: the
 same catalog facts and the same `CheckCopySwapShape` decision, minting no proof, so it too is a
 read-only surface rather than a second enforcement.
+Ahead of that, they read whether the run's options open the copy-and-swap route at all through
+`migrate.AdmitCopySwapRoute` and `migrate.AdmitPlanCopySwapRoute`, built from the same flags the
+run's options are: the first asks the gate `Run` asks (`refusesClosedCopySwap`), and the second is
+the gate `RunDesired`'s admission asks, so a dry run without `--copy-and-swap` ends in the run's
+`copy-and-swap-not-enabled` refusal rather than an executable plan. The gate is not a
+preflight check (it refuses before the route's preflight runs); *Enforced:* `pkg/migrate`
+`refusesClosedCopySwap`, which `Run` asks, and `admitCopySwap`, which `RunDesired` asks through
+`AdmitPlanCopySwapRoute` (tests `TestRefusesClosedCopySwapTruthTable`, `TestAdmitCopySwap`).
 The partitioned foreign key build's catalog refusals are read before the first write through
 `executor.AdmitPartitionedForeignKey` (for a desired plan, `migrate.AdmitPlanPartitionedForeignKeys`);
 the build repeats them under its lock, and that reading decides.

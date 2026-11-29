@@ -184,22 +184,59 @@ func TestCopyAndSwapRunsAQuiescedTableToOneVerdict(t *testing.T) {
 	assert.False(t, f.relationExists(t, schemachange.OldName(f.schema, "orders")), "the retained source is dropped")
 }
 
-// KeepOld leaves the retained source under its _old name, and the verdict's
-// detail says it is kept rather than dropped, so the operator reading it
-// knows a rollback window is open.
+// KeepOld leaves the retained source under its _old name, and the verdict
+// names it — retained_table and the detail both — with the DROP TABLE that
+// ends the rollback window, so the operator need not search the catalog.
+// Running that statement drops the retained table and every index it
+// carries, and a second copy-and-swap of the table then runs.
 func TestCopyAndSwapKeepsTheOldTableWhenAsked(t *testing.T) {
 	f := newCopySwapFixture(t)
 	f.createOrders(t)
 	opts := f.options()
 	opts.CopySwap.KeepOld = true
+	old := schemachange.OldName(f.schema, "orders")
+	retained := pgx.Identifier{f.schema, old}.Sanitize()
 
 	v, err := f.run(t, `ALTER TABLE {schema}.orders DROP COLUMN note`, opts)
 	require.NoError(t, err)
 
 	assert.Equal(t, verdict.OutcomeExecutedViaCopyAndSwap, v.Outcome)
-	assert.Contains(t, v.Detail, "kept under its _old name")
-	assert.True(t, f.relationExists(t, schemachange.OldName(f.schema, "orders")), "the retained source is kept")
-	assert.True(t, f.hasColumn(t, schemachange.OldName(f.schema, "orders"), "note"), "the retained source has the source's shape")
+	assert.Equal(t, retained, v.RetainedTable)
+	assert.Contains(t, v.Detail, "the retained source is kept as "+retained+"; DROP TABLE "+retained+" removes it")
+	assert.True(t, f.relationExists(t, old), "the retained source is kept")
+	assert.True(t, f.hasColumn(t, old, "note"), "the retained source has the source's shape")
+
+	// While the rollback window is open, the next copy-and-swap of the
+	// table is refused before anything is built, and its detail names the
+	// same DROP TABLE the first verdict gave.
+	refused, err := f.run(t, `ALTER TABLE {schema}.orders ALTER COLUMN qty TYPE bigint`, f.options())
+	require.NoError(t, err)
+	assert.Equal(t, verdict.OutcomeRefused, refused.Outcome)
+	assert.Equal(t, verdict.Cause(schemachange.CauseResumeTerminal), refused.Cause)
+	assert.Contains(t, refused.Detail, "DROP TABLE "+retained+" removes it")
+	assert.Equal(t, "integer", f.columnType(t, "orders", "qty"), "nothing ran for the refused statement")
+
+	f.exec(t, "DROP TABLE "+v.RetainedTable)
+	assert.False(t, f.relationExists(t, old), "the named statement drops the retained source")
+	var leftover int
+	require.NoError(t, f.pool.QueryRow(t.Context(), `
+		SELECT count(*)
+		FROM pg_class c
+		JOIN pg_namespace n ON n.oid = c.relnamespace
+		WHERE n.nspname = $1
+		  AND c.relname LIKE '\_pgsprite\_%'`, f.schema).Scan(&leftover))
+	assert.Zero(t, leftover, "the retained source's renamed indexes went with it")
+	// The bigserial's sequence was handed to the live table at the swap,
+	// so dropping the retained source leaves it in place: a new row still
+	// gets the next id after the 2500 the fixture inserted.
+	var id int64
+	require.NoError(t, f.pool.QueryRow(t.Context(), f.inSchema(`
+		INSERT INTO {schema}.orders (qty) VALUES (1) RETURNING id`)).Scan(&id))
+	assert.EqualValues(t, 2501, id, "the live table's sequence survives the drop")
+
+	again, err := f.run(t, `ALTER TABLE {schema}.orders ALTER COLUMN qty TYPE bigint`, f.options())
+	require.NoError(t, err)
+	assert.Equal(t, verdict.OutcomeExecutedViaCopyAndSwap, again.Outcome, "the rollback window is over, so the table runs again")
 }
 
 // A table shape the route does not carry refuses before anything is built:

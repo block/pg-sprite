@@ -103,7 +103,10 @@ var schemaSeq atomic.Int64
 // test on a shared server gets a database of its own when it must observe
 // an exact session set (e.g. none), or when it plans a change whose
 // preflight probe creates a temporary table under a lock_timeout too short
-// to wait out another package's catalog churn, such as an ADD COLUMN.
+// to wait out another package's catalog churn, such as an ADD COLUMN. A
+// test that runs CREATE INDEX CONCURRENTLY itself needs one too: the build
+// waits for every older snapshot in its database, which another package's
+// open transactions can hold past the pool's lock_timeout.
 // serverURL must be in URL form (postgres://...), which StartPostgres
 // always returns.
 func NewDatabase(t *testing.T, serverURL string) string {
