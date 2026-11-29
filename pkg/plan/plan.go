@@ -97,7 +97,9 @@ import (
 // Version 40 added the replicating_publications and replication_slots
 // decision fields.
 // Version 41 added the trigger_reads and unchecked_triggers decision fields.
-const FormatVersion = 41
+// Version 42 added the catalog_only_steps decision field and widened
+// proven_catalog_only to every shape the server proves.
+const FormatVersion = 42
 
 // Source identifies which front door derived the plan.
 type Source string

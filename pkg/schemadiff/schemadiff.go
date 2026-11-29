@@ -191,6 +191,9 @@ func (c Column) IsGenerated() bool {
 // ForeignKeyReference is the table a foreign key references, by name in the
 // key's own schema, and the referenced columns in key order.
 type ForeignKeyReference struct {
+	// Schema is the referenced table's schema when it is another schema
+	// than the referencing table's own, and empty when the two share one.
+	Schema  string
 	Table   string
 	Columns []string
 }

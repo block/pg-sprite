@@ -78,7 +78,11 @@ func (c *MigrateCmd) runDesiredRowSecurity(ctx context.Context, out io.Writer, d
 		// The run stopped before it reached the table, with no verdict.
 		return runErr
 	}
-	return errors.Join(c.emit(out, explainRowSecurityShape(v, runErr)), runErr)
+	v = explainRowSecurityShape(v, runErr)
+	if emitErr := c.emit(out, v); emitErr != nil {
+		return errors.Join(emitErr, runErr)
+	}
+	return printedVerdictError(v, runErr)
 }
 
 // explainRowSecurityShape replaces a refused verdict's detail, when the

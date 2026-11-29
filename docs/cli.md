@@ -523,6 +523,9 @@ run ends by planning again to confirm nothing is left.
   remove or move one.
 - Extension types named without a schema, such as `citext` installed in
   `extensions`, need `--extension-schema extensions`.
+- A foreign key into a table in another schema, such as `auth.users`, needs
+  `--foreign-key-schema auth`. Without it the file is refused before
+  anything is planned.
 
 ### Apply a reviewed drop
 
@@ -1105,7 +1108,7 @@ and row, checksum, and catch-up counters directly; that snapshot is the
 $ pg-sprite migrate --dry-run --json --alter "ALTER TABLE orders ADD COLUMN ref text UNIQUE" > plan.json; echo $?
 2
 $ jq -c '{format_version, table, disposition}' plan.json
-{"format_version": 41,"table":"orders","disposition":"rewrite-required"}
+{"format_version": 42,"table":"orders","disposition":"rewrite-required"}
 ```
 
 The exit code answers the question a pipeline asks first, without parsing
@@ -1129,6 +1132,15 @@ Each JSON shape is versioned:
 - [Status report](#status-report) above for `status`
 - [Reap report](#reap-report) above for `reap`
 - [Discard report](#discard-report) above for `discard`
+
+stderr is for the operator, not the script. A refusal prints its verdict and
+no error line. A failure prints its verdict, or a stopped `discard` its report,
+and one error line. When the printed detail already holds the error, that line
+names the table and the outcome and points at stdout, such as
+`pg-sprite: error: the schema change on public.orders failed (data-fault); the verdict on stdout says what happened and what to do next`;
+when the detail leaves the error out, the line carries the full error. An
+error before any verdict, such as a bad flag or an unreachable database,
+prints only its full error line.
 
 [cli-output-examples.md](cli-output-examples.md) has one captured example of
 every output, and an orchestrator that embeds the engine as a Go library should

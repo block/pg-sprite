@@ -1,6 +1,7 @@
 package schemadiff_test
 
 import (
+	"errors"
 	"fmt"
 	"testing"
 
@@ -150,4 +151,45 @@ func TestIntrospectDesiredCountsConstraintsCopiedFromAnExtensionSchema(t *testin
 		defs[con.Name] = con.Def
 	}
 	assert.Equal(t, map[string]string{"t_a_key": "UNIQUE (a)", "t_b_key": "UNIQUE (b)"}, defs)
+}
+
+// An extension schema can also hold an application's own objects. The file
+// reaches the schema to name an extension's objects, so a column default
+// that resolves to the application's make_id() there, or a column whose type
+// is the application's domain there, refuses the file and names the object,
+// whether the file names it bare or qualified with the schema. An array of an
+// extension's type is the extension's, and builds.
+func TestIntrospectDesiredRefusesANonExtensionObjectInAnExtensionSchema(t *testing.T) {
+	pool := extensionDatabase(t)
+	schema := testutil.NewSchema(t, pool)
+	_, err := pool.Exec(t.Context(), `
+		CREATE FUNCTION extensions.make_id() RETURNS bigint LANGUAGE sql AS 'SELECT 1';
+		CREATE DOMAIN extensions.label AS text`)
+	require.NoError(t, err)
+
+	for name, tt := range map[string]struct{ sql, object string }{
+		"bare function":      {"CREATE TABLE accounts (id bigint PRIMARY KEY DEFAULT make_id())", "make_id()"},
+		"qualified function": {"CREATE TABLE accounts (id bigint PRIMARY KEY DEFAULT extensions.make_id())", "make_id()"},
+		"bare domain":        {"CREATE TABLE accounts (id bigint PRIMARY KEY, name label)", "label"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ds, err := statement.ParseDesired(tt.sql)
+			require.NoError(t, err)
+			widened, err := ds.WithExtensionSchemas("extensions")
+			require.NoError(t, err)
+			_, err = schemadiff.IntrospectDesired(t.Context(), pool, schema, widened)
+			refusal, ok := errors.AsType[*schemadiff.NonExtensionObjectError](err)
+			require.True(t, ok, "want a refusal, got %v", err)
+			assert.ErrorIs(t, err, schemadiff.ErrNonExtensionObject)
+			assert.Equal(t, "extensions", refusal.Schema)
+			assert.Contains(t, refusal.Object, tt.object)
+		})
+	}
+
+	ds, err := statement.ParseDesired("CREATE TABLE accounts (id bigint PRIMARY KEY, tags citext[])")
+	require.NoError(t, err)
+	widened, err := ds.WithExtensionSchemas("extensions")
+	require.NoError(t, err)
+	_, err = schemadiff.IntrospectDesired(t.Context(), pool, schema, widened)
+	require.NoError(t, err)
 }
