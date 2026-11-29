@@ -661,8 +661,13 @@ func failedWhat(code string) string {
 // the CREATE TABLE committed and its owned-name verification then failed
 // or could not complete: the table stands, and the detail says so rather
 // than claiming a rollback. A step whose COMMIT did not return success may
-// have landed, so it is reported as unknown, never as rolled back.
+// have landed, so it is reported as unknown, never as rolled back. A step
+// whose wait outside the lock queue ran out never requested its lock, so
+// the detail names the session that held the table it references instead.
 func createFailureDetail(err error) string {
+	if holderErr, ok := errors.AsType[*executor.LingeringHolderError](err); ok {
+		return holderErr.Error() + "; the step was not executed; Code names the outcome"
+	}
 	if errors.As(err, new(*executor.CommitOutcomeUnknownError)) {
 		return "the step's COMMIT did not return success, so whether it committed cannot be established from the client; " +
 			"inspect the catalog for what the step creates before retrying; Code names the outcome"

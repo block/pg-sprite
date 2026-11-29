@@ -63,6 +63,15 @@ func TestVerdictNamesTheLingeringHolder(t *testing.T) {
 			"the text verdict names the holder too")
 	})
 
+	t.Run("a desired-state create step names the holder of the table it references", func(t *testing.T) {
+		err := &executor.SequenceStepError{Step: 1, Total: 2, Kind: executor.StepBrief, Err: lingeringReader()}
+		v := WithServerError(verdict.Verdict{Outcome: verdict.OutcomeFailed, Detail: createFailureDetail(err)}, err)
+		assert.Equal(t, wantLockHolder, v.LockHolder)
+		assert.Equal(t, `backend 4123 (idle in transaction, transaction open for 1m2s, application "reporting", query started 1m1s ago) held a lock on billing.invoices `+
+			"for the whole 20s the step waited, so the step did not request its lock and no reader or writer queued behind it; the step was not executed; Code names the outcome", v.Detail,
+			"the text verdict names the holder too")
+	})
+
 	t.Run("a copy-and-swap cutover names the holder", func(t *testing.T) {
 		err := fmt.Errorf("run billing.invoices: cutover rolled back after 5 attempts: %w",
 			errors.Join(errors.New("lock retries exhausted"), lingeringReader()))
