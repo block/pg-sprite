@@ -175,6 +175,12 @@ func (c *MigrateCmd) runDryRun(ctx context.Context, out io.Writer) error {
 					return admitErr
 				}
 				if refused {
+					// The apply also lists the environment problems a
+					// preview finds beside a shape refusal.
+					v, admitErr = migrate.PreviewCopySwapEnvironment(ctx, pool, st, report.Schema, v, c.BlockWrites != "")
+					if admitErr != nil {
+						return admitErr
+					}
 					return c.emit(out, v)
 				}
 				continue
