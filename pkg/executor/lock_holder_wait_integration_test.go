@@ -249,7 +249,7 @@ func TestExecuteDropTableWaitsOutsideTheLockQueueWhileAReaderHoldsTheTable(t *te
 // while a reader holds the table, naming the reader, so an operator can see
 // what the drop waits for and cancel it. Cancelling the drop during that wait
 // ends it before it requests the table's lock: the table is still there after
-// the reader ends, and the step finishes as cancelled.
+// the reader ends, and the step finishes as failed with context.Canceled.
 func TestExecuteDropTableWithProgressCancelledWhileAReaderHoldsTheTableKeepsTheTable(t *testing.T) {
 	pool, schema := newPool(t)
 	createCounterTable(t, pool, schema)
