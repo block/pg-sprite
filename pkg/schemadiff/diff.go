@@ -193,6 +193,15 @@ type Change struct {
 	// values the dropped object kept unique. Explanatory: the fingerprint
 	// covers the statements that build the object it names.
 	UniquenessKeptBy string `json:"-"`
+	// LookupsKeptBy is set on the drop of an index, unique or not, or of a
+	// unique constraint, when another index or key of the desired table
+	// answers every lookup the dropped one's index answers, and is in place before the drop runs: kept
+	// from the live table, or built earlier in the plan by a statement the
+	// drop waits for. It names that object, so a query planned on the
+	// dropped index has one to use. The drop still removes the dropped
+	// index, so it stays destructive. Explanatory: the fingerprint covers
+	// the statements that build the object it names.
+	LookupsKeptBy string `json:"-"`
 	// Renames is set on a ChangeRenameIndex: the live index the rename
 	// gives the desired name and the definition the plan matched it by.
 	// The rename runs only while the index still has that definition.
@@ -235,7 +244,9 @@ type DroppedObject struct {
 	// Definition is what the object was when the diff read it.
 	Definition string `json:"definition"`
 	// Dependents, for a column, are the objects that go with it when it is
-	// dropped, rendered by [Dependent.String] in a stable order. Execution
+	// dropped, rendered by [Dependent.String] in a stable order. An index or
+	// constraint an earlier change of the plan drops or replaces is left out
+	// (see pruneSettledDependents). Execution
 	// refuses a drop that would take along anything the plan did not list;
 	// an entry the table has lost since is no reason to refuse.
 	Dependents []string `json:"dependents,omitempty"`
@@ -516,6 +527,9 @@ func Diff(schema string, live, desired Model) ([]Change, error) {
 		foreignKeys:  installsForeignKey(desired, liveCons, desiredCons),
 		checks:       addsCheck(desired, liveCons),
 		retyped:      retypedColumns(live, desired.Columns),
+		partitioned:  partitioned,
+		desired:      desired,
+		lookups:      make(map[lookupQuery]lookupAnswer),
 	}
 	// A held foreign key waits for the foreign keys the plan adds or
 	// validates, which come last; every other held drop goes before them, so a foreign key
@@ -523,9 +537,11 @@ func Diff(schema string, live, desired Model) ([]Change, error) {
 	var heldChanges, heldForeignKeys []Change
 	waits := func(ch Change) bool { return !columnsFirst && held.holds(ch) }
 	appendDrop := func(ch Change) {
-		ch.UniquenessKeptBy = held.uniquenessKeeper(ch, waits(ch), partitioned, desired)
+		wait := waits(ch)
+		ch.UniquenessKeptBy = held.uniquenessKeeper(ch, wait, partitioned, desired)
+		ch.LookupsKeptBy, _ = held.lookupKeeper(ch, wait)
 		switch {
-		case !waits(ch):
+		case !wait:
 			changes = append(changes, ch)
 		case held.dropsForeignKey(ch):
 			heldForeignKeys = append(heldForeignKeys, ch)
@@ -654,6 +670,7 @@ func Diff(schema string, live, desired Model) ([]Change, error) {
 	notNullDrops := dropNotNullChanges(table, live, desiredCols)
 	notNullAfterKeySwap := replacesPrimaryKey(replaced)
 	if columnsFirst {
+		pruneSettledDependents(changes, columnDrops)
 		changes = append(changes, columnDrops...)
 		columnDrops = nil
 	}
@@ -814,6 +831,7 @@ func Diff(schema string, live, desired Model) ([]Change, error) {
 	// Deferred column drops close the plan. Nothing before them can rewrite
 	// the table (changesColumnsFirst), so each still has the attribute
 	// number it was reviewed by.
+	pruneSettledDependents(changes, columnDrops)
 	changes = append(changes, columnDrops...)
 
 	return changes, nil

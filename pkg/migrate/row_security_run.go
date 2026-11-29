@@ -40,7 +40,11 @@ var (
 //     discard, or another row security change at work on the table — ends
 //     the call at once in a failed verdict, with an error matching
 //     *dbconn.TableLockHeldError beside it and nothing executed, as [Run]
-//     reports a copy-and-swap run that finds the lock held.
+//     reports a copy-and-swap run that finds the lock held. A lock session
+//     that cannot read when it started is refused before the lock is
+//     taken, in a failed verdict coded table-lock-unconfirmed with an
+//     error matching dbconn.ErrSessionStartHidden beside it, nothing
+//     locked or executed.
 //   - Holding the lock, it reads the table's checkpoint row as [Run] does,
 //     and a copy-and-swap run stopped on the table refuses the change with
 //     cause copy-and-swap-run-stopped, the verdict
@@ -124,6 +128,9 @@ func runRowSecurityLocked(ctx context.Context, pool *pgxpool.Pool, req RowSecuri
 	if _, held := errors.AsType[*dbconn.TableLockHeldError](err); held {
 		return tableLockHeldVerdict(target, err), fmt.Errorf("migrate: row security on %s: %w", target, err)
 	}
+	if errors.Is(err, dbconn.ErrSessionStartHidden) {
+		return sessionStartHiddenVerdict(target, err), fmt.Errorf("migrate: row security on %s: %w", target, err)
+	}
 	if err != nil {
 		return verdict.Verdict{}, fmt.Errorf("migrate: row security on %s: %w", target, err)
 	}
@@ -181,6 +188,28 @@ func tableLockHeldVerdict(table string, err error) verdict.Verdict {
 		Detail: err.Error() + ": a copy-and-swap run, a discard, a partitioned index, key, or foreign key build, or another row security change is at work on the table; " +
 			"nothing was executed; run the change again once it has ended",
 	}
+}
+
+// sessionStartHiddenVerdict is the failed verdict of a change whose lock
+// session cannot read when it started, so the lock it would take could not
+// be confirmed: nothing was locked or executed, and the error names the
+// grant that lets the change run.
+func sessionStartHiddenVerdict(table string, err error) verdict.Verdict {
+	return verdict.Verdict{
+		Table:   table,
+		Outcome: verdict.OutcomeFailed,
+		Code:    string(executor.OutcomeCode(err)),
+		Detail:  err.Error() + "; nothing was locked or executed",
+	}
+}
+
+// sessionStartHiddenDetail is the detail of a partitioned build whose lock
+// session cannot read when it started. The lock is the build's first step,
+// so the build created nothing, and a rerun stops at the same place until
+// the connection or the grant the error names changes.
+func sessionStartHiddenDetail(build string) string {
+	return fmt.Sprintf("the table lock was never taken, so the %s created nothing, and running the same statement again stops here again: %v",
+		build, dbconn.ErrSessionStartHidden)
 }
 
 // releaseRowSecurityLock lets the table's lock go once the change has
