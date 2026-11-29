@@ -6,7 +6,13 @@ import (
 	"time"
 
 	"github.com/block/pg-sprite/pkg/checkpoint"
+	"github.com/block/pg-sprite/pkg/decode"
 )
+
+// nothingToShowLine is the whole report when there is no session and no
+// unfinished row. A pgsprite_ slot no row names still keeps WAL and is not
+// a run, so the line points at the command that lists such slots.
+const nothingToShowLine = "no pg-sprite sessions or stopped runs; pg-sprite reap --dry-run lists any pgsprite_ slot no checkpoint row names\n"
 
 // renderStatus is the human-readable status report: the live sessions,
 // then every run with a checkpoint row in a non-terminal phase, each
@@ -15,7 +21,7 @@ func renderStatus(r statusReport) string {
 	var b strings.Builder
 	unread := checkpointTableNote(r.CheckpointTable)
 	if len(r.Sessions) == 0 && len(r.StoppedRuns) == 0 && unread == "" {
-		b.WriteString("no pg-sprite sessions or stopped runs\n")
+		b.WriteString(nothingToShowLine)
 		return b.String()
 	}
 	writeSessions(&b, r.Sessions)
@@ -44,6 +50,8 @@ func checkpointTableNote(state checkpointTableState) string {
 	case checkpointTableOlderEngine:
 		return fmt.Sprintf("%s.%s was created by an older pg-sprite; run status with that version, or let a schema change of this version upgrade it",
 			checkpoint.SchemaName, checkpoint.TableName)
+	case checkpointTableStandby:
+		return "this server is a standby, and whether a run is going and what its slot holds are known only on the primary; run status against the primary"
 	default:
 		return ""
 	}
@@ -102,7 +110,10 @@ func slotSummary(slot statusSlot) string {
 	if slot.Active {
 		holder = "active"
 	}
-	retained := "retained WAL unknown (the server cannot report it, as on a standby)"
+	if slot.WALStatus == string(decode.WALStatusLost) {
+		return fmt.Sprintf("%s, wal_status lost; the server removed WAL it needs, so a resume creates a new slot and reconciles the copy against the source", holder)
+	}
+	retained := "retained WAL unknown (the slot has no restart position)"
 	if slot.RetainedBytes != nil {
 		retained = "retaining " + formatBytes(uint64(max(*slot.RetainedBytes, 0))) + " of WAL"
 	}

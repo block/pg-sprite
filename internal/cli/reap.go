@@ -133,7 +133,14 @@ func (c *ReapCmd) run(ctx context.Context, out io.Writer) error {
 	}
 	report := newReapReport(c.DryRun, reaped)
 	if err == nil && len(reaped.Live) > 0 {
-		report.LiveRuns, err = liveRuns(ctx, store, reaped.Live)
+		// The owners only label the kept slots; the pass is done either
+		// way, so failing to read them is an operator record on stderr and
+		// leaves the pass's outcome and exit code as they are.
+		var ownersErr error
+		if report.LiveRuns, ownersErr = liveRuns(ctx, store, reaped.Live); ownersErr != nil {
+			c.audit().Warn("live slots will be listed without the tables whose runs own them",
+				"live_slots", len(reaped.Live), "error", ownersErr)
+		}
 	}
 	report.Stopped = reaped.Failed != ""
 	if errors.Is(err, decode.ErrSlotDroppedPublicationLeft) {
@@ -249,7 +256,7 @@ func writeLiveSection(b *strings.Builder, live []string, runs []reapLiveRun) {
 			fmt.Fprintf(b, "  %s\n", name)
 			continue
 		}
-		fmt.Fprintf(b, "  %s  run on %s; resume it with the same migrate command, or let it go: pg-sprite discard %s\n", name, table, table)
+		fmt.Fprintf(b, "  %s  run on %s; pg-sprite status shows whether it is running, and a stopped run resumes with the same migrate command or lets the slot go with: pg-sprite discard %s\n", name, table, table)
 	}
 }
 

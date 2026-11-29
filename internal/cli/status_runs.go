@@ -33,6 +33,12 @@ const (
 	// no run of this version has upgraded it yet, so stopped runs are
 	// unknown, not absent.
 	checkpointTableOlderEngine checkpointTableState = "older-engine"
+	// checkpointTableStandby: the server is in recovery. The rows replicate
+	// from the primary, but the table lock that shows a run is going and
+	// the slot it decodes from are the primary's alone, so here every run
+	// would read as stopped with its slot gone. Stopped runs are unknown,
+	// not absent; status against the primary reads them.
+	checkpointTableStandby checkpointTableState = "standby"
 )
 
 // sqlstateInsufficientPrivilege is the SQLSTATE PostgreSQL raises when the
@@ -83,15 +89,22 @@ type statusSlot struct {
 	WALStatus string `json:"wal_status"`
 	// RetainedBytes is the WAL the slot keeps on the volume,
 	// pg_current_wal_lsn() - restart_lsn; null when it does not exist or
-	// the server cannot say, as on a standby.
+	// has no restart position, as a lost slot does.
 	RetainedBytes *int64 `json:"retained_bytes"`
 }
 
 // readStatusRuns lists the runs with a checkpoint row in a non-terminal
-// phase, each with what it holds now. A checkpoint table the database does
-// not have, the role may not read, or an older engine shaped is reported
-// as such with no runs, not as an error.
+// phase, each with what it holds now. A server in recovery, or a checkpoint
+// table the database does not have, the role may not read, or an older
+// engine shaped, is reported as such with no runs, not as an error.
 func readStatusRuns(ctx context.Context, pool *pgxpool.Pool) (checkpointTableState, []statusRun, error) {
+	var inRecovery bool
+	if err := pool.QueryRow(ctx, `SELECT pg_catalog.pg_is_in_recovery()`).Scan(&inRecovery); err != nil {
+		return "", nil, fmt.Errorf("read whether the server is in recovery: %w", err)
+	}
+	if inRecovery {
+		return checkpointTableStandby, []statusRun{}, nil
+	}
 	store, err := checkpoint.NewStore(pool, checkpoint.Options{})
 	if err != nil {
 		return "", nil, err

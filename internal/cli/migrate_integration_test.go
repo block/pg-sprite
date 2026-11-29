@@ -1406,7 +1406,7 @@ func TestStatusReportsNoSessions(t *testing.T) {
 	cmd := &StatusCmd{DBFlags: DBFlags{URL: url}}
 	var text strings.Builder
 	require.NoError(t, cmd.run(t.Context(), &text))
-	assert.Equal(t, "no pg-sprite sessions or stopped runs\n", text.String())
+	assert.Equal(t, "no pg-sprite sessions or stopped runs; pg-sprite reap --dry-run lists any pgsprite_ slot no checkpoint row names\n", text.String())
 }
 
 // runStatusJSON runs status --json against url and decodes its report.

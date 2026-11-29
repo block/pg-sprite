@@ -106,7 +106,7 @@ func TestReapDryRunNamesTheDiscardForAStoppedRunsSlot(t *testing.T) {
 	var text strings.Builder
 	require.NoError(t, (&ReapCmd{DBFlags: DBFlags{URL: f.url}, DryRun: true}).run(t.Context(), &text))
 	assert.Contains(t, text.String(), "  "+stopped.SlotName+"  run on "+f.table()+
-		"; resume it with the same migrate command, or let it go: pg-sprite discard "+f.table()+"\n")
+		"; pg-sprite status shows whether it is running, and a stopped run resumes with the same migrate command or lets the slot go with: pg-sprite discard "+f.table()+"\n")
 }
 
 // Running the stopped retype again resumes it, and the run says so on
@@ -124,7 +124,7 @@ func TestMigrateResumeOfAStoppedRunSaysSoWithoutDebug(t *testing.T) {
 	require.NoError(t, cmd.run(t.Context(), &out), out.String())
 
 	assert.False(t, cmd.Debug)
-	assert.Contains(t, diag.String(), `level=INFO msg="resuming a stopped copy-and-swap run"`)
+	assert.Contains(t, diag.String(), `level=INFO msg="attempting to resume a stopped copy-and-swap run"`)
 	assert.Contains(t, diag.String(), fmt.Sprintf("schema=%s table=orders phase=copying", f.schema))
 	assert.Equal(t, "bigint", f.qtyType(t), "the resumed run finished the change")
 }

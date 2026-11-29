@@ -637,7 +637,13 @@ session holds the table's lock for is shown as `running (pid N)` with no next
 step. A stopped run ends with its two ways out: run the same statement again,
 which [resumes](copy-and-swap.md#stop-resume-and-start-over) it, or
 [`discard`](#abandon-a-stopped-copy-and-swap-run) it. With nothing to show,
-`status` prints `no pg-sprite sessions or stopped runs`.
+`status` prints `no pg-sprite sessions or stopped runs`, and points at
+[`reap --dry-run`](#drop-orphan-slots) for a `pgsprite_` slot no checkpoint row
+names, which is not a run but still keeps WAL.
+
+Run `status` against the primary. A run's table lock and its replication slot
+live only there, so on a standby every run would look stopped with its slot
+gone; `status` on a server in recovery reports the runs as unknown instead.
 
 A database where no copy-and-swap run ever ran has no checkpoint table, and
 `status` reports no runs. A role that may not read
@@ -651,13 +657,15 @@ place of the list, never that there are none.
 
 `status --json` prints one object, `format_version` 1. A consumer must reject a
 version it does not know; the version is bumped whenever a field is added,
-removed, or changes meaning.
+removed, or changes meaning. Releases before the report was versioned printed
+the session list as a bare top-level array; that list is now the `sessions`
+field, so a consumer that decoded the array decodes this object instead.
 
 | Field | Meaning |
 |---|---|
 | `format_version` | The report's shape, 1 |
 | `sessions` | The live pg-sprite sessions on the connected database: `pid`, `state`, `wait_event`, `running_for`, and the first 80 characters of `query` |
-| `checkpoint_table` | `present` when the runs were read; `absent` when the database has no checkpoint table, so no run ever saved one; `permission-denied` or `older-engine` when the runs could not be read, and `stopped_runs` is empty without meaning there are none |
+| `checkpoint_table` | `present` when the runs were read; `absent` when the database has no checkpoint table, so no run ever saved one; `permission-denied`, `older-engine`, or `standby` (the server is in recovery, so whether a run is going is known only on the primary) when the runs could not be read, and `stopped_runs` is empty without meaning there are none |
 | `stopped_runs` | Every copy-and-swap run with a checkpoint row in a non-terminal phase, in table order, with the fields below; a run in progress is included with `running` true |
 | `stopped_runs[].table` | The table, as `SCHEMA.TABLE` in the spelling `discard` and `--restart` take |
 | `stopped_runs[].statement` | The statement the run carries out, `""` in a row an older pg-sprite wrote |
@@ -665,7 +673,7 @@ removed, or changes meaning.
 | `stopped_runs[].updated_at` | When the run last saved its row, RFC 3339 |
 | `stopped_runs[].running` | True while a session holds the table's lock, as a run in progress or a discard does |
 | `stopped_runs[].running_pid` | That session's backend pid, `0` when `running` is false |
-| `stopped_runs[].slot` | The replication slot the row names, `null` for a run that decodes no WAL: `name`; `exists`, false when no logical slot of the name is in this database, so a resume makes a new one and reconciles; `active`; `wal_status`; `retained_bytes`, the WAL it keeps, `null` when it does not exist or the server cannot say, as on a standby |
+| `stopped_runs[].slot` | The replication slot the row names, `null` for a run that decodes no WAL: `name`; `exists`, false when no logical slot of the name is in this database, so a resume makes a new one and reconciles; `active`; `wal_status`; `retained_bytes`, the WAL it keeps, `null` when it does not exist or has no restart position, as a slot with `wal_status` `lost` does |
 | `stopped_runs[].write_fence` | True when the table carries the write fence, which refuses every write to it |
 
 Both lists are always arrays, never `null`.
@@ -736,7 +744,7 @@ $ pg-sprite reap --dry-run
 would drop (orphans, with any publication of the engine's shape): 1
   pgsprite_deadbeef
 live (kept: a checkpoint row in a non-terminal phase names it): 1
-  pgsprite_cafebabe  run on public.orders; resume it with the same migrate command, or let it go: pg-sprite discard public.orders
+  pgsprite_cafebabe  run on public.orders; pg-sprite status shows whether it is running, and a stopped run resumes with the same migrate command or lets the slot go with: pg-sprite discard public.orders
 active (kept: a process holds it): 0
 foreign (kept: wears the pgsprite_ prefix without the engine's name shape or output plugin): 1
   pgsprite_backup
@@ -744,10 +752,15 @@ dry run: nothing was dropped
 ```
 
 A live slot belongs to a stopped or running copy-and-swap run, which `reap`
-names beside it: run the same statement again to resume it, or let the slot go
-with the [`discard`](#abandon-a-stopped-copy-and-swap-run) it prints, which
-drops the run's shadow and checkpoint row with it.
-[`status`](#find-stopped-copy-and-swap-runs) shows how much WAL it retains.
+names beside it. [`status`](#find-stopped-copy-and-swap-runs) shows whether
+that run is running, how much WAL the slot retains, and, for a run past its
+swap, that only the same statement finishes it. A stopped run is resumed by
+running the same statement again, or its slot is let go with the
+[`discard`](#abandon-a-stopped-copy-and-swap-run) `reap` prints, which drops
+the run's shadow and checkpoint row with it; a discard of a running run is
+refused on the table's lock. If `reap` cannot read which runs own the live
+slots, it lists them without their tables, says so on stderr, and exits as the
+pass did.
 
 A slot a live row names, a slot a process holds, and a `pgsprite_` slot the
 engine did not make (another name shape, or an output plugin other than

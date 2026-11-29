@@ -312,7 +312,8 @@ starts a new copy and a new slot in the same command.
 
 To drop a stopped run's slot by hand, first confirm no run is going:
 
-- `pg-sprite status` shows no `START_REPLICATION SLOT` query for the slot and lists the run as
+- `pg-sprite status`, run against the primary (on a standby it reports the runs as unknown),
+  shows no `START_REPLICATION SLOT` query for the slot and lists the run as
   `stopped`, not `running`, and the checkpoint row's `updated_at` (its `last saved` time, or the
   query in [Check the slot](#check-the-slot)) has stopped advancing.
 - The slot reads `active = false`:

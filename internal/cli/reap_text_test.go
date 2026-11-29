@@ -41,7 +41,7 @@ func TestRenderReapNamesTheRunThatOwnsALiveSlot(t *testing.T) {
 	})
 	assert.Equal(t, "would drop (orphans, with any publication of the engine's shape): 0\n"+
 		"live (kept: a checkpoint row in a non-terminal phase names it): 2\n"+
-		"  pgsprite_cafebabe  run on public.orders; resume it with the same migrate command, or let it go: pg-sprite discard public.orders\n"+
+		"  pgsprite_cafebabe  run on public.orders; pg-sprite status shows whether it is running, and a stopped run resumes with the same migrate command or lets the slot go with: pg-sprite discard public.orders\n"+
 		"  pgsprite_0badf00d\n"+
 		"active (kept: a process holds it): 0\n"+
 		"foreign (kept: wears the pgsprite_ prefix without the engine's name shape or output plugin): 0\n"+

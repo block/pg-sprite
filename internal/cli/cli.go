@@ -104,7 +104,9 @@ func (f DBFlags) diagWriter() io.Writer {
 // audit returns the operator audit logger: info-level text on stderr (or
 // the test override), always on — an audit record of a deliberate safety
 // override (warn) or of a resumed copy-and-swap run (info) must not depend
-// on --debug. The machine-readable counterpart of an override is the
+// on --debug. Only operator records belong here: whatever is printed at
+// info or above reaches every user, so diagnostics go to the --debug
+// logger instead. The machine-readable counterpart of an override is the
 // verdict itself.
 func (f DBFlags) audit() *slog.Logger {
 	out := f.diagOut

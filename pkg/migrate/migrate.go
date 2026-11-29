@@ -434,8 +434,11 @@ func runStatement(ctx context.Context, pool *pgxpool.Pool, st statement.Statemen
 		// it, Options.Force included: the override chooses a native attempt
 		// over a shadow table, and this change already has one. The resume
 		// is an operator record, not a diagnostic: a run that picks up
-		// another run's shadow and slot says so without --debug.
-		opts.audit().Info("resuming a stopped copy-and-swap run",
+		// another run's shadow and slot says so without --debug. The row
+		// was read without the table lock, so the record names the attempt:
+		// the lock and the preflight that follow decide whether it goes
+		// ahead, and a refusal reports its own verdict.
+		opts.audit().Info("attempting to resume a stopped copy-and-swap run",
 			"schema", st.Schema(), "table", st.Table(), "phase", stopped.cp.Phase.String(),
 			"last_saved", stopped.cp.UpdatedAt, "route", string(classified.Route))
 		v, err = copyAndSwap(ctx, pool, st, opts, step, logger)
