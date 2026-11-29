@@ -101,8 +101,12 @@ pg-sprite run on the same parent is refused:
      does is not judged and stays the server's check: a name that resolves
      to nothing, which the server refuses at step 1, and the equality operator
      of an element that names no operator class on a type whose default btree
-     class is polymorphic or binary-coercible rather than defined for the type
-     itself, such as an enum, an array, or `varchar`. Once the parent's index
+     class is polymorphic, such as an enum, an array, a range, or a composite.
+     An element on a type with no default class of its own, such as `varchar`,
+     takes the class the server's `GetDefaultOpClass` picks among the default
+     classes its implicit binary-coercible casts reach, the preferred type's
+     first (`text_ops` for `varchar`, not `bpchar_ops`), so a `varchar` key
+     under `bpchar_pattern_ops` is refused before anything is created. Once the parent's index
      exists, the server refuses a partition created or attached later whose key
      the index does not contain; a sub-partitioned partition attached between
      the check and step 1 is seen by neither and fails the run at its own step

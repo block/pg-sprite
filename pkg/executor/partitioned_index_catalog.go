@@ -80,13 +80,43 @@ func partitionKeys(ctx context.Context, q querier, oids []uint32) (map[uint32][]
 // family for the class's input type under the equality strategy of the
 // partitioning: hash equality (1) for hash, btree equality (3) otherwise,
 // the operator PostgreSQL's DefineIndex compares an index element's btree
-// equality with.
+// equality with. The column's default btree equality, the one an element
+// that names no operator class compares with, is that of the default class
+// GetDefaultOpClass picks for the column's base type: the one default class
+// for exactly that type; else, among the default classes whose input type
+// the base type reaches through an implicit binary-coercible cast, the one
+// whose input type is the preferred type of the base type's category, as
+// varchar reaches both bpchar's and text's and takes text's; else the only
+// such class. It is NULL, and the element is left to the server, when none
+// of those picks exactly one class, or when the base type is an array, an
+// enum, a range, or a composite, which the server serves through a
+// polymorphic default class.
 const partitionKeysSQL = `SELECT pt.partrelid, a.attname::pg_catalog.text, k.collid, a.attcollation,
 		        cn.nspname::pg_catalog.text, co.collname::pg_catalog.text,
 		        ocn.nspname::pg_catalog.text, oc.opcname::pg_catalog.text,
 		        eq.amopopr,
-		        (SELECT pg_catalog.min(d.amopopr)
+		        (SELECT CASE
+		                  WHEN pg_catalog.count(*) FILTER (WHERE dc.opcintype OPERATOR(pg_catalog.=) bt.oid)
+		                       OPERATOR(pg_catalog.=) 1
+		                  THEN pg_catalog.min(d.amopopr) FILTER (WHERE dc.opcintype OPERATOR(pg_catalog.=) bt.oid)
+		                  WHEN pg_catalog.count(*) FILTER (WHERE dc.opcintype OPERATOR(pg_catalog.=) bt.oid)
+		                       OPERATOR(pg_catalog.<>) 0
+		                    OR bt.typtype OPERATOR(pg_catalog.<>) 'b'
+		                    OR bt.typcategory OPERATOR(pg_catalog.=) 'A'
+		                  THEN NULL
+		                  WHEN pg_catalog.count(*) FILTER (WHERE ct.typispreferred
+		                         AND ct.typcategory OPERATOR(pg_catalog.=) bt.typcategory)
+		                       OPERATOR(pg_catalog.=) 1
+		                  THEN pg_catalog.min(d.amopopr) FILTER (WHERE ct.typispreferred
+		                         AND ct.typcategory OPERATOR(pg_catalog.=) bt.typcategory)
+		                  WHEN pg_catalog.count(*) FILTER (WHERE ct.typispreferred
+		                         AND ct.typcategory OPERATOR(pg_catalog.=) bt.typcategory)
+		                       OPERATOR(pg_catalog.=) 0
+		                   AND pg_catalog.count(*) OPERATOR(pg_catalog.=) 1
+		                  THEN pg_catalog.min(d.amopopr)
+		                END
 		           FROM pg_catalog.pg_opclass dc
+		           JOIN pg_catalog.pg_type ct ON ct.oid OPERATOR(pg_catalog.=) dc.opcintype
 		           JOIN pg_catalog.pg_am m ON m.oid OPERATOR(pg_catalog.=) dc.opcmethod
 		           JOIN pg_catalog.pg_amop d
 		             ON d.amopfamily OPERATOR(pg_catalog.=) dc.opcfamily
@@ -95,9 +125,13 @@ const partitionKeysSQL = `SELECT pt.partrelid, a.attname::pg_catalog.text, k.col
 		            AND d.amopstrategy OPERATOR(pg_catalog.=) 3
 		          WHERE m.amname OPERATOR(pg_catalog.=) 'btree'
 		            AND dc.opcdefault
-		            AND dc.opcintype OPERATOR(pg_catalog.=)
-		                CASE WHEN ty.typtype OPERATOR(pg_catalog.=) 'd' THEN ty.typbasetype ELSE ty.oid END
-		         HAVING pg_catalog.count(*) OPERATOR(pg_catalog.=) 1)
+		            AND (dc.opcintype OPERATOR(pg_catalog.=) bt.oid
+		                 OR EXISTS (SELECT
+		                              FROM pg_catalog.pg_cast c
+		                             WHERE c.castsource OPERATOR(pg_catalog.=) bt.oid
+		                               AND c.casttarget OPERATOR(pg_catalog.=) dc.opcintype
+		                               AND c.castmethod OPERATOR(pg_catalog.=) 'b'
+		                               AND c.castcontext OPERATOR(pg_catalog.=) 'i')))
 		   FROM pg_catalog.pg_partitioned_table pt
 		  CROSS JOIN LATERAL ROWS FROM (
 		          pg_catalog.unnest(pt.partattrs::pg_catalog.int2[]),
@@ -107,6 +141,9 @@ const partitionKeysSQL = `SELECT pt.partrelid, a.attname::pg_catalog.text, k.col
 		   LEFT JOIN pg_catalog.pg_attribute a
 		     ON a.attrelid OPERATOR(pg_catalog.=) pt.partrelid AND a.attnum OPERATOR(pg_catalog.=) k.attnum
 		   LEFT JOIN pg_catalog.pg_type ty ON ty.oid OPERATOR(pg_catalog.=) a.atttypid
+		   LEFT JOIN pg_catalog.pg_type bt
+		     ON bt.oid OPERATOR(pg_catalog.=)
+		        CASE WHEN ty.typtype OPERATOR(pg_catalog.=) 'd' THEN ty.typbasetype ELSE ty.oid END
 		   LEFT JOIN pg_catalog.pg_collation co ON co.oid OPERATOR(pg_catalog.=) k.collid
 		   LEFT JOIN pg_catalog.pg_namespace cn ON cn.oid OPERATOR(pg_catalog.=) co.collnamespace
 		   JOIN pg_catalog.pg_opclass oc ON oc.oid OPERATOR(pg_catalog.=) k.classid

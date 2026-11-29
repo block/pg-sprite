@@ -135,6 +135,20 @@ func TestCheckUniquePartitionKeysMatchesCollationAndEquality(t *testing.T) {
 		require.NoError(t, checkUniquePartitionKeys("app", "events_key", elems, []keyedTable{events}, byKind))
 	})
 
+	// The server matches a key column against one element: the first
+	// element below has the key's collation but another equality operator,
+	// the second the key's equality operator but another collation, so
+	// neither matches, and together they do not either.
+	t.Run("the collation and the equality operator must hold in one element", func(t *testing.T) {
+		elems := []keyElement{
+			{column: "kind", namesCollation: true, collation: testDefaultCollation, namesOpclass: true, equality: testRecordEquality},
+			{column: "kind", namesCollation: true, collation: testCCollation},
+		}
+		assert.Equal(t, []MissingPartitionKey{{Schema: "app", Table: "events", Mismatched: []MismatchedPartitionKeyColumn{
+			{Column: "kind", Mismatch: PartitionKeyMismatchEquality, Want: "pg_catalog.text_ops"},
+		}}}, refusal(t, elems, byKind))
+	})
+
 	// What the check cannot resolve as the server does is left to the
 	// server, which refuses an unknown name at the parent's own step.
 	t.Run("a name or a default the check could not resolve is not judged", func(t *testing.T) {
@@ -143,6 +157,11 @@ func TestCheckUniquePartitionKeysMatchesCollationAndEquality(t *testing.T) {
 		noDefault := textKey("kind")
 		noDefault.defaultEquality = 0
 		require.NoError(t, checkUniquePartitionKeys("app", "events_key", columns("kind"), []keyedTable{events}, map[uint32][]partitionKeyColumn{1: {noDefault}}))
+		noKeyEquality := textKey("kind")
+		noKeyEquality.equality = 0
+		namesAnother := []keyElement{{column: "kind", namesOpclass: true, equality: testRecordEquality}}
+		require.NoError(t, checkUniquePartitionKeys("app", "events_key", namesAnother, []keyedTable{events}, map[uint32][]partitionKeyColumn{1: {noKeyEquality}}),
+			"a key whose own equality operator the read could not resolve is not judged, whatever class the element names")
 	})
 }
 

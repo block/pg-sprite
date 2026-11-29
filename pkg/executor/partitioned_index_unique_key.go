@@ -25,10 +25,12 @@ import (
 // The check matches columns by name, as the partitions of a tree name their
 // columns alike. An element's collation is the one it names, else its
 // column's; its equality operator is that of the operator class it names,
-// else of its column type's default btree class. A name or default the check
-// cannot resolve as the server does is not judged, which leaves that element
-// to the server's own check, as an element of a type the server serves
-// through a polymorphic or binary-coercible default class is.
+// else of its column type's default btree class, which for a type with no
+// default class of its own, such as varchar, is the one its implicit
+// binary-coercible cast reaches. A name or default the check cannot resolve
+// as the server does is not judged, which leaves that element to the
+// server's own check, as an element of a type the server serves through a
+// polymorphic default class (an array, an enum, a range, a composite) is.
 
 // UniqueIndexPartitionKeyError reports a unique index whose plain key columns
 // do not contain the partition key of every partitioned table in the tree. It
@@ -81,6 +83,8 @@ type MismatchedPartitionKeyColumn struct {
 	Mismatch PartitionKeyMismatch
 	// Want names, schema-qualified, the partition key's collation for a
 	// collation mismatch, or its operator class for an equality mismatch.
+	// It is display text, not quoted for SQL: quote each part before
+	// writing it into a statement, as a collation such as "C" needs.
 	Want string
 }
 

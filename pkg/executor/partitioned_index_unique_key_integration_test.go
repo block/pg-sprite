@@ -111,6 +111,51 @@ func TestPartitionedUniqueIndexMatchesEachSubPartitionKeysCollationAndEquality(t
 			f.requireUniqueBuilt(t, fmt.Sprintf(`CREATE UNIQUE INDEX idx_events_key ON %s.events (region, id, kind)`, f.schema))
 		})
 
+		// varchar has no default btree class of its own. It reaches both
+		// bpchar_ops and text_ops through binary-coercible casts, and the
+		// server takes text_ops, text being the preferred string type, so an
+		// element that names no class compares with =(text,text). The
+		// sub-partition key's bpchar_pattern_ops compares with
+		// =(character,character), another operator.
+		t.Run("a varchar key column under its default class against a bpchar class key", func(t *testing.T) {
+			f := newFixture(t)
+			partitions := f.eventsByRegionThenKind(t, "varchar", "LIST (kind bpchar_pattern_ops)", "IN ('click')")
+
+			f.requireMismatchRefused(t, fmt.Sprintf(`CREATE UNIQUE INDEX idx_events_key ON %s.events (region, id, kind)`, f.schema),
+				partitions, executor.MismatchedPartitionKeyColumn{Column: "kind", Mismatch: executor.PartitionKeyMismatchEquality, Want: "pg_catalog.bpchar_pattern_ops"})
+
+			f.requireUniqueBuilt(t, fmt.Sprintf(`CREATE UNIQUE INDEX idx_events_key ON %s.events (region, id, kind bpchar_pattern_ops)`, f.schema))
+		})
+
+		// varchar_pattern_ops compares with the same =(text,text) as the
+		// text_ops a varchar element takes by default, so an element that
+		// names no class matches the key and the index is built.
+		t.Run("a varchar key column under its default class against a varchar pattern key", func(t *testing.T) {
+			f := newFixture(t)
+			f.eventsByRegionThenKind(t, "varchar", "LIST (kind varchar_pattern_ops)", "IN ('click')")
+
+			f.requireUniqueBuilt(t, fmt.Sprintf(`CREATE UNIQUE INDEX idx_events_key ON %s.events (region, id, kind)`, f.schema))
+		})
+
+		// A collation the index names without a schema resolves in the
+		// request's schema, after the catalog, and a schema-qualified one in
+		// its schema; "C" is another collation object than kind_c, whatever
+		// their locales.
+		t.Run("a collation in the request's schema, unqualified and qualified", func(t *testing.T) {
+			f := newFixture(t)
+			f.exec(t, `CREATE COLLATION %s.kind_c (provider = libc, locale = 'C')`, f.schema)
+			partitions := f.eventsByRegionThenKind(t, "text",
+				fmt.Sprintf(`LIST (kind COLLATE %s.kind_c)`, f.schema), "IN ('click')")
+
+			f.requireMismatchRefused(t, fmt.Sprintf(`CREATE UNIQUE INDEX idx_events_key ON %s.events (region, id, kind COLLATE "C")`, f.schema),
+				partitions, executor.MismatchedPartitionKeyColumn{Column: "kind", Mismatch: executor.PartitionKeyMismatchCollation, Want: f.schema + ".kind_c"})
+
+			require.NoError(t, executor.AdmitPartitionedUniqueIndex(t.Context(), f.pool,
+				fmt.Sprintf(`CREATE UNIQUE INDEX idx_events_key ON %[1]s.events (region, id, kind COLLATE %[1]s.kind_c)`, f.schema)),
+				"the schema-qualified name resolves to the key's collation")
+			f.requireUniqueBuilt(t, fmt.Sprintf(`CREATE UNIQUE INDEX idx_events_key ON %s.events (region, id, kind COLLATE kind_c)`, f.schema))
+		})
+
 		// A hash partition key's equality is its hash operator class's,
 		// which for text is the same = the index's btree class compares
 		// with, so the index matches it.
