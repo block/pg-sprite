@@ -115,6 +115,26 @@ func TestSessionsOnASQLASCIIDatabaseTakeItsBytesAsStored(t *testing.T) {
 	assert.Equal(t, "SQL_ASCII", string(results[0].Rows[0][0]), "the stream prints such a row as stored")
 }
 
+// pgx runs a simple-protocol query that has arguments only with
+// client_encoding UTF8, and a session on a SQL_ASCII database pins
+// SQL_ASCII, so a pool asked for the simple protocol there is refused when
+// it opens, naming the mode to use instead, rather than failing every
+// parameterized statement later. The exec mode opens and runs one.
+func TestNewPoolRefusesTheSimpleProtocolOnASQLASCIIDatabase(t *testing.T) {
+	dbURL := testutil.NewDatabaseWithEncoding(t, testutil.StartPostgres(t), "SQL_ASCII")
+
+	_, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: dbURL, QueryExecMode: pgx.QueryExecModeSimpleProtocol})
+	require.ErrorIs(t, err, dbconn.ErrSimpleProtocolOnSQLASCII)
+	assert.Contains(t, err.Error(), "QueryExecModeExec", "the refusal names the mode to use")
+
+	pool, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: dbURL, QueryExecMode: pgx.QueryExecModeExec})
+	require.NoError(t, err)
+	t.Cleanup(pool.Close)
+	var echoed string
+	require.NoError(t, pool.QueryRow(t.Context(), "SELECT $1::text", "plain").Scan(&echoed))
+	assert.Equal(t, "plain", echoed)
+}
+
 // A transaction-mode pooler gives a client no stable server session, so a
 // bound set on one statement's backend may simply not be there for the next
 // one. The engine would run unbounded while believing it was bounded: an

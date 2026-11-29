@@ -2,6 +2,7 @@ package dbconn
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/jackc/pgx/v5"
@@ -107,11 +108,24 @@ func outputFormatStatements(serverEncoding string) []string {
 	return statements
 }
 
+// ErrSimpleProtocolOnSQLASCII is returned when a pool on a SQL_ASCII
+// database is configured for pgx's simple protocol. The session pins
+// client_encoding SQL_ASCII on such a database (see clientEncoding), and pgx
+// runs a simple-protocol query that has arguments only with client_encoding
+// UTF8, so every parameterized statement would fail. Use
+// pgx.QueryExecModeExec, which also suits a pooler that cannot keep
+// prepared statements.
+var ErrSimpleProtocolOnSQLASCII = errors.New("pgx's simple protocol cannot run parameterized statements on a SQL_ASCII database; set QueryExecMode to pgx.QueryExecModeExec")
+
 // pinOutputFormat is the AfterConnect hook that applies sessionOutputFormat
 // as statements on every new connection, so a pooler that drops startup
 // parameters cannot leave a connection on the database's own settings.
 func pinOutputFormat(ctx context.Context, conn *pgx.Conn) error {
-	for _, statement := range outputFormatStatements(conn.PgConn().ParameterStatus("server_encoding")) {
+	serverEncoding := conn.PgConn().ParameterStatus("server_encoding")
+	if serverEncoding == sqlASCII && conn.Config().DefaultQueryExecMode == pgx.QueryExecModeSimpleProtocol {
+		return ErrSimpleProtocolOnSQLASCII
+	}
+	for _, statement := range outputFormatStatements(serverEncoding) {
 		if _, err := conn.Exec(ctx, statement); err != nil {
 			return fmt.Errorf("pin session output format with %q: %w", statement, err)
 		}

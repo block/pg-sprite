@@ -95,7 +95,10 @@ type Config struct {
 	// QueryExecMode overrides pgx's default protocol usage — e.g.
 	// pgx.QueryExecModeExec when a transaction-pooling proxy that cannot
 	// handle prepared statements sits in front of the pool. Zero keeps pgx's
-	// default (statement caching).
+	// default (statement caching). pgx.QueryExecModeSimpleProtocol is
+	// refused on a SQL_ASCII database (ErrSimpleProtocolOnSQLASCII): pgx
+	// runs a simple-protocol query that has arguments only with
+	// client_encoding UTF8, and such a database's sessions pin SQL_ASCII.
 	QueryExecMode pgx.QueryExecMode
 	// Logger, when set, enables statement-level tracing (pgx tracelog) at
 	// debug level through the given slog logger.
