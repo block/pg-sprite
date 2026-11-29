@@ -141,23 +141,32 @@ are explained in the [suggest report contract](suggest-report.md#caveats-caveats
 
 ### Read the support matrix
 
-Excerpt, the first rows:
+Excerpt, the first area's opening row and its two column-retype rows:
 
 ```console
 $ pg-sprite capabilities
-AREA          OPERATION                     TIER MATURITY BACKEND        FRONT DOORS    OWNER     STATUS
-column_chang… `ADD COLUMN` (no default, a … t1   ga       native_as_is   m:yes d:yes    —         ✅
-column_chang… `ADD COLUMN` with volatile d… t2   —        copy_and_swap  m:ref d:ref    —         🟡
-column_chang… `DROP COLUMN`                 t1   ga       native_as_is   m:yes d:yes    —         ✅
-column_chang… `ALTER COLUMN TYPE`, general… t1   preview  copy_and_swap  m:yes d:yes    —         ✅
-column_chang… `RENAME COLUMN` / `RENAME TA… t3   —        none           m:ref d:n/a    —         ❌
+column_changes:
+  `ADD COLUMN` (no default, a constant default, or a non-volatile default
+  such as `now()`)
+    ✅ t1 · ga · native_as_is · migrate: yes · diff: yes
+
+  `ALTER COLUMN TYPE`, binary-coercible (proven against live column facts)
+    ✅ t1 · ga · native_as_is · migrate: yes · diff: yes
+
+  `ALTER COLUMN TYPE`, general (or with `USING`)
+    ✅ t1 · preview · copy_and_swap · migrate: yes · diff: yes
+    preview: runs only with migrate --copy-and-swap
 ```
 
-`m:` is `migrate` and `d:` is the declarative `diff`; `yes` runs, `ref` is
-refused today. `MATURITY` is set on supported rows only: `ga` is generally
-available, and `preview` runs only when the run opts in, such as
-`--copy-and-swap`. The full matrix, with the reason for every row, is
-[capabilities.md](capabilities.md); `--json` prints it for automation.
+Each operation is one block under its area: the full name, wrapped, then
+its status mark and tier, its maturity (supported rows only), its backend,
+and whether `migrate` and the declarative `diff` admit it (`yes` runs,
+`ref` is refused today, `n/a` does not apply). `ga` is generally available;
+a `preview` row also names the `migrate` flag a run passes to opt in
+(`diff` plans the route without opening it). A row that
+another tool owns names it on an `owner:` line. The full matrix, with the
+reason for every row, is [capabilities.md](capabilities.md); `--json`
+prints it for automation.
 
 ## Run a schema change
 
