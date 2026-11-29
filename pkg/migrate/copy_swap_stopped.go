@@ -208,12 +208,13 @@ func AdmitStoppedRun(ctx context.Context, pool *pgxpool.Pool, st statement.State
 // statement is not the stopped run's own is refused as the run refuses it
 // when that statement meets the stopped run, with the statement's verdict.
 // A plan whose first statement is the stopped one resumes the run and is
-// not refused, and so is a plan that creates the table, which the run
-// sends down its create path. Call it once a non-empty plan is admitted,
-// as the run reaches its first statement only then.
+// not refused. A plan that creates the table is refused as the run's
+// create path refuses it over a run stopped on a table of that name. Call
+// it once a non-empty plan is admitted, as the run reaches its first
+// statement only then.
 func AdmitPlanStoppedRun(ctx context.Context, pool *pgxpool.Pool, report plan.Report) (DesiredResult, bool, error) {
 	if report.TableExists != nil && !*report.TableExists {
-		return DesiredResult{}, false, nil
+		return refuseCreateOverStoppedRun(ctx, pool, report)
 	}
 	if len(report.Statements) == 0 {
 		return refuseEmptyPlanOverStoppedRun(ctx, pool, report)
@@ -278,6 +279,47 @@ func refuseEmptyPlanOverStoppedRun(ctx context.Context, pool *pgxpool.Pool, repo
 	}
 	return DesiredResult{Plan: report}.refused(copySwapRunStoppedRefusal(),
 		desiredRunStoppedDetail("the live table matches the desired schema", report.Schema, report.Table, stopped)), true, nil
+}
+
+// refuseCreateOverStoppedRun refuses a desired plan that creates its table
+// while a copy-and-swap run on a table of that name is stopped: the run's
+// source was dropped and its row, its shadow or retained source, and any
+// slot stayed. They describe the dropped table, not the one the plan
+// creates, so a table created beside them would meet that run's row on
+// its first copy-and-swap run. [RunRowSecurity] refuses its own create
+// over the same row.
+func refuseCreateOverStoppedRun(ctx context.Context, pool *pgxpool.Pool, report plan.Report) (DesiredResult, bool, error) {
+	stopped, err := findStoppedRun(ctx, pool, report.Schema, report.Table)
+	if err != nil {
+		return DesiredResult{}, false, err
+	}
+	if !stopped.standing() {
+		return DesiredResult{}, false, nil
+	}
+	return DesiredResult{Plan: report}.refused(copySwapRunStoppedRefusal(),
+		createOverStoppedRunDetail(report.Schema, report.Table, stopped)), true, nil
+}
+
+// createOverStoppedRunDetail is the refusal detail for a plan that creates
+// schema.table over the stopped run, with the way to remove the run by
+// hand: a discard proves the shape of the table it discards for, and the
+// table is gone.
+func createOverStoppedRunDetail(schema, table string, s stoppedRun) string {
+	target := schema + "." + table
+	lead := fmt.Sprintf("the plan creates %s, but a copy-and-swap run of %q on a table of that name stopped in phase %s "+
+		"and its checkpoint row still stands", target, s.cp.Statement, s.cp.Phase)
+	if s.unjudged != "" {
+		lead = fmt.Sprintf("the plan creates %s, but a copy-and-swap run on a table of that name left %s standing, "+
+			"and this pg-sprite cannot judge it: %s", target, s.leftover, s.unjudged)
+	}
+	return fmt.Sprintf("%s; that run describes the dropped table, and a table created beside it would meet its row. "+
+		"pg-sprite discard (Runner.Discard) cannot remove it, since it proves the shape of a table that no longer exists: "+
+		"with no run in flight, delete the row for %s from pgsprite.pgsprite_checkpoint, drop %s or %s, whichever stands, "+
+		"and run pg-sprite reap (Store.ReapOrphanSlots), which drops the run's slot, if it has one, once no row names it; "+
+		"then run the plan again; nothing was executed",
+		lead, target,
+		pgx.Identifier{schema, schemachange.ShadowName(schema, table)}.Sanitize(),
+		pgx.Identifier{schema, schemachange.OldName(schema, table)}.Sanitize())
 }
 
 // desiredRunStoppedDetail is the declarative door's refusal detail for a
