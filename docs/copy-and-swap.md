@@ -315,7 +315,7 @@ retry. Every step below runs under it:
 |---|---|---|
 | Shadow build (`LIKE`) | `ACCESS SHARE` on the source | DDL on the table |
 | Write fence install (`--block-writes`) | `SHARE ROW EXCLUSIVE` on the source | an open write transaction, DDL |
-| Write fence removal (`--block-writes` with `--restart` or `--keep-old`) | `ACCESS EXCLUSIVE` on the source or the `_old` table | any reader or writer |
+| Write fence removal (`--block-writes` with `--keep-old`; every `--restart`, live runs included; the unwind after a failed first save) | `ACCESS EXCLUSIVE` on the source or the `_old` table, requested even when no fence stands | any reader or writer, and the readers and writers that queue behind the request |
 | Each copy chunk, verification chunk, and flush of captured changes | `ACCESS SHARE` on the source and the shadow | DDL on the table |
 | Cutover gate, the shadow's and the swapped table's inspection on a resume | none of its own: catalog reads | — |
 | Each cutover attempt | `ACCESS EXCLUSIVE` on the source and the shadow | any reader or writer (see below) |
@@ -331,7 +331,9 @@ keeps that value for the copy chunks.
 
 ### Cutover
 
-The swap takes a brief `ACCESS EXCLUSIVE` lock on the table and its shadow. pg-sprite never
+The swap takes an `ACCESS EXCLUSIVE` lock on the table and its shadow, brief at the defaults:
+it is held through the final drain and the renames, each statement bounded by its own timeout,
+so a raised `--lock-timeout` lengthens the longest hold too. pg-sprite never
 queues that lock behind a reader or writer: each attempt first waits, outside the lock queue,
 for every transaction that holds the table to finish, then requests the lock under
 `lock_timeout`, so the application waits behind the request for at most that long. An attempt

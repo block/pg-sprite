@@ -653,7 +653,10 @@ the lock timeout plus the backoffs between them, 20 s at the defaults. `LockTime
 shadow build, the write fence, each copy, verification, and flush transaction, and the old-table
 drop; a nonzero `Copier.LockTimeout` keeps the copy chunks), and such a step that waits it out
 stops the run `code: execution-failed` with the server's `55P03` in the returned error and the row
-kept for a resume; the CLI wires the native
+kept for a resume. The statements that run on the adapter's pool rather than in a step (the
+preflight reads, the checkpoint table and row, the run's advisory locks, and `CREATE PUBLICATION`)
+take the pool's session `lock_timeout`, so an adapter builds its pool with the same value, as the
+CLI does from the same flag. The CLI wires the native
 `--lock-timeout` into `LockTimeout`, so an adapter that shares one lock budget across
 routes passes it to both, and a value the route would refuse fails an opened route's call before
 any database work, whatever the statement routes to, with no verdict and a plain error like the
