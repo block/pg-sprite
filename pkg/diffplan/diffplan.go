@@ -177,6 +177,22 @@ func Plan(ctx context.Context, pool *pgxpool.Pool, req Request) (plan.Report, er
 			if facts.KeyedColumns, err = preflight.KeyedColumns(ctx, pool, req.Schema, ds.Table()); err != nil {
 				return plan.Report{}, err
 			}
+			// A CHECK, index, or key the same plan adds is not on the live
+			// table yet, and one added before a type change is checked or
+			// rebuilt by it, so the read proves nothing then.
+			if !addsCheckIndexOrKey(changes) {
+				if facts.CheckedColumns, err = preflight.CheckedColumns(ctx, pool, req.Schema, ds.Table()); err != nil {
+					return plan.Report{}, err
+				}
+			}
+		}
+		if facts.DefaultsRunNoUserCode, facts.ChecksRunNoUserCode, err = expressionProofs(ctx, pool, req.Schema, ds.Table(), changes); err != nil {
+			return plan.Report{}, err
+		}
+		if hasChange(changes, schemadiff.ChangeSetNotNull) {
+			if facts.ValidatedNotNull, err = preflight.ValidatedNotNullColumns(ctx, pool, req.Schema, ds.Table()); err != nil {
+				return plan.Report{}, err
+			}
 		}
 	}
 	report.TableExists = &tableExists
@@ -367,6 +383,42 @@ func refuseDesiredPartitionedIndexTablespace(ds statement.DesiredSchema, report 
 		}
 	}
 	return nil
+}
+
+// hasChange reports whether one of changes is of kind.
+func hasChange(changes []schemadiff.Change, kind schemadiff.ChangeKind) bool {
+	return slices.ContainsFunc(changes, func(ch schemadiff.Change) bool { return ch.Kind == kind })
+}
+
+// addsCheckIndexOrKey reports whether one of changes adds a CHECK, an index,
+// or a foreign key, any of which a type change on a column it reads checks
+// again or rebuilds.
+func addsCheckIndexOrKey(changes []schemadiff.Change) bool {
+	return slices.ContainsFunc(changes, func(ch schemadiff.Change) bool {
+		switch ch.Kind {
+		case schemadiff.ChangeAddConstraint, schemadiff.ChangeAddForeignKey, schemadiff.ChangeCreateIndex:
+			return true
+		}
+		return false
+	})
+}
+
+// expressionProofs has the server prove, for every SET DEFAULT and CHECK the
+// changes set or add, whether its expression refers to anything a user
+// defined (preflight.ProveExpressions).
+func expressionProofs(ctx context.Context, pool *pgxpool.Pool, schema, table string, changes []schemadiff.Change) (map[string]bool, map[string]bool, error) {
+	var proof preflight.ExpressionProof
+	for _, ch := range changes {
+		if ch.Kind != schemadiff.ChangeSetDefault && ch.Kind != schemadiff.ChangeAddConstraint {
+			continue
+		}
+		proven, err := preflight.ProveExpressions(ctx, pool, schema, table, ch.SQL)
+		if err != nil {
+			return nil, nil, err
+		}
+		proof.Merge(proven)
+	}
+	return proof.DefaultsRunNoUserCode, proof.ChecksRunNoUserCode, nil
 }
 
 // addsAColumn reports whether one of changes adds a column, the only change
