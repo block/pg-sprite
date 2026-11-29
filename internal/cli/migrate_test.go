@@ -203,7 +203,7 @@ func TestCopySwapFlagsWireIntoEnginePolicy(t *testing.T) {
 		assert.True(t, c.Migrate.CopyAndSwap)
 	})
 
-	for _, flag := range []string{"--free-disk=1GiB", "--slot-lag-ceiling=2GiB", "--keep-old", "--block-writes=public.t"} {
+	for _, flag := range []string{"--free-disk=1GiB", "--slot-lag-ceiling=2GiB", "--cutover-attempts=2", "--keep-old", "--block-writes=public.t"} {
 		t.Run("rejects "+flag+" with --dry-run", func(t *testing.T) {
 			c := New("test")
 			k, err := kong.New(c, kong.Vars{"version": "test"})

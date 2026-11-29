@@ -32,6 +32,43 @@ func TestCutoverOptionsValidateRefusesNegativeBounds(t *testing.T) {
 		"the embedded transaction bounds are validated too")
 }
 
+// The attempts are capped, so no caller can turn the bounded retry into a
+// wait of hours, and two lock timeouts must fit inside the swap's
+// statement timeout: the swap waits for the source's lock and the
+// shadow's in one statement, and a statement timeout that ends those waits
+// is not retried. The defaults pass both checks.
+func TestCutoverOptionsValidateRefusesUnboundedBudgets(t *testing.T) {
+	require.NoError(t, CutoverOptions{LockAttempts: MaxLockAttempts}.validate())
+	require.ErrorIs(t, CutoverOptions{LockAttempts: MaxLockAttempts + 1}.validate(), ErrInvalidOptions)
+
+	require.NoError(t, CutoverOptions{Options: Options{LockTimeout: 14 * time.Second}}.validate(),
+		"two 14s waits fit inside the default 30s statement timeout")
+	require.ErrorIs(t, CutoverOptions{Options: Options{LockTimeout: 20 * time.Second}}.validate(), ErrInvalidOptions,
+		"two 20s waits do not fit inside the default 30s statement timeout")
+	require.ErrorIs(t, CutoverOptions{Options: Options{LockTimeout: 15 * time.Second}}.validate(), ErrInvalidOptions,
+		"two 15s waits fill the default statement timeout exactly")
+	require.ErrorIs(t, CutoverOptions{Options: Options{LockTimeout: 2 * time.Second, StatementTimeout: 3 * time.Second}}.validate(), ErrInvalidOptions,
+		"two 2s waits do not fit inside a caller's own 3s statement timeout")
+	require.ErrorIs(t, CutoverOptions{Options: Options{StatementTimeout: 6 * time.Second}}.validate(), ErrInvalidOptions,
+		"two of the default 3s lock waits fill a 6s statement timeout")
+}
+
+// The exhausted retry names its attempts in a typed field and still
+// matches the sentinel and reaches the last attempt's failure.
+func TestLockRetriesExhaustedErrorUnwrapsToTheSentinelAndTheLastFailure(t *testing.T) {
+	last := &pgconn.PgError{Code: codeLockNotAvailable}
+	err := rolledBack(&LockRetriesExhaustedError{Schema: "app", Table: "orders", Attempts: 2, Last: last})
+
+	exhausted, ok := errors.AsType[*LockRetriesExhaustedError](err)
+	require.True(t, ok)
+	assert.Equal(t, 2, exhausted.Attempts)
+	require.ErrorIs(t, err, ErrLockRetriesExhausted)
+	require.ErrorIs(t, err, ErrCutoverRolledBack)
+	pgErr, ok := errors.AsType[*pgconn.PgError](err)
+	require.True(t, ok)
+	assert.Equal(t, codeLockNotAvailable, pgErr.Code)
+}
+
 // The wait outside the lock queue before a live run's swap lasts as long
 // as the bounded attempts would: every attempt's lock_timeout plus the
 // backoff between them, which grows by one step after each failure. At the
