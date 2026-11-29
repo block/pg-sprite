@@ -11,6 +11,7 @@ import (
 
 	"github.com/block/pg-sprite/pkg/executor"
 	"github.com/block/pg-sprite/pkg/plan"
+	"github.com/block/pg-sprite/pkg/preflight"
 	"github.com/block/pg-sprite/pkg/router"
 	"github.com/block/pg-sprite/pkg/schemadiff"
 	"github.com/block/pg-sprite/pkg/verdict"
@@ -337,4 +338,72 @@ func TestCreateFailureDetailNamesWhatTheStepLeft(t *testing.T) {
 	assert.Contains(t, unverified, "committed and was not rolled back")
 	assert.Contains(t, unverified, "unproven")
 	assert.NotContains(t, unverified, "the step's bounded attempt failed and rolled back")
+}
+
+// A pin of the fingerprint a dry run gives its refused preview of a
+// destructive plan is refused like any other mismatch, but the refusal names
+// the value to pin instead of blaming a change to the table or the file.
+func TestCheckPlanPinNamesThePlanWhenTheRefusedPreviewIsPinned(t *testing.T) {
+	exists := true
+	report := plan.Report{
+		Schema:      "app",
+		Table:       "t",
+		TableExists: &exists,
+		Disposition: router.DispositionExecute,
+		Statements: []plan.Statement{
+			{SQL: "ALTER TABLE app.t ADD COLUMN v text", Disposition: router.DispositionExecute},
+			{
+				SQL: "ALTER TABLE app.t DROP COLUMN legacy", Destructive: true, Disposition: router.DispositionExecute,
+				Drops: &schemadiff.DroppedObject{Kind: schemadiff.DroppedColumn, Name: "legacy", Definition: "legacy bigint"},
+			},
+		},
+	}
+	report.Fingerprint = report.ComputeFingerprint()
+	preview := report
+	plan.RefuseDestructive(&preview)
+	require.NotEqual(t, report.Fingerprint, preview.Fingerprint)
+
+	res, ok := CheckPlanPin(preview.Fingerprint, report)
+	require.False(t, ok)
+	assert.Equal(t, verdict.ReasonPlanFingerprintMismatch, res.Reason)
+	assert.Equal(t, verdict.CausePinnedRefusedPreview, res.Cause)
+	assert.Equal(t, fmt.Sprintf(
+		"the pinned fingerprint %s identifies a dry run's refused preview of this plan, which no run executes; "+
+			"pin the plan's own fingerprint, %s", preview.Fingerprint, report.Fingerprint), res.Detail)
+
+	res, ok = CheckPlanPin("sha256:older", report)
+	require.False(t, ok)
+	assert.Equal(t, verdict.CauseNone, res.Cause, "any other pin still blames a change")
+	assert.Contains(t, res.Detail, "the live table or the desired schema changed")
+
+	_, ok = CheckPlanPin(report.Fingerprint, report)
+	assert.True(t, ok)
+}
+
+// A statement refused for the table's shape at its own preflight, after
+// admission passed, is folded into the desired result with every shape
+// cause, the same list its own verdict carries, so a host reads causes
+// from the result wherever the refusal surfaced. The detail says which
+// statement was refused and what committed before it.
+func TestRefusedAtExecutionCarriesTheStatementsShapeCauses(t *testing.T) {
+	st := parseCopySwapStatement(t)
+	shapeErr := &preflight.UnsupportedCopySwapShapeError{
+		Cause:  preflight.CopySwapCauseTriggers,
+		Detail: "the table has 1 user trigger (orders_audit)",
+		Causes: []preflight.CopySwapShapeCause{
+			{Cause: preflight.CopySwapCauseTriggers, Detail: "the table has 1 user trigger (orders_audit)", NextStep: "make this change another way"},
+			{Cause: preflight.CopySwapCausePublicationMember, Detail: "1 publication other than the engine's own publishes the table: app_pub", NextStep: "make this change another way"},
+		},
+	}
+	v, err := copySwapPreflightVerdict(st, shapeErr)
+	require.NoError(t, err)
+	require.Len(t, v.Causes, 2)
+
+	got, err := DesiredResult{}.refusedAtExecution(v, 1, 2)
+
+	require.NoError(t, err)
+	assert.Equal(t, verdict.OutcomeRefused, got.Outcome)
+	assert.Equal(t, verdict.Cause(preflight.CopySwapCauseTriggers), got.Cause)
+	assert.Equal(t, v.Causes, got.Causes)
+	assert.Equal(t, "planned statement 2 of 2 was refused at execution time; the 1 preceding statements committed and remain in effect", got.Detail)
 }

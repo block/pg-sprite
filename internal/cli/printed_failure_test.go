@@ -68,7 +68,9 @@ func TestPrintedVerdictErrorPointsASlotLagStopAtItsVerdict(t *testing.T) {
 // line points at the verdict and the chain is intact.
 func TestPrintedVerdictErrorPointsADetailThatHoldsTheErrorAtItsVerdict(t *testing.T) {
 	stepErr := &executor.RowSecurityOutcomeUnknownError{Err: context.Canceled}
-	v := rowSecurityVerdict("public.documents", executor.RowSecurityReport{}, stepErr)
+	// The failed verdict migrate.RunRowSecurity prints: its detail is the step's error.
+	v := verdict.Verdict{Outcome: verdict.OutcomeFailed, Code: string(executor.CodeRowSecurityOutcomeUnknown),
+		Table: "public.documents", Detail: stepErr.Error()}
 	runErr := fmt.Errorf("apply row security: %w", stepErr)
 
 	err := printedVerdictError(v, runErr)
@@ -114,6 +116,35 @@ func TestPrintedDesiredErrorPointsAnUnprovenConvergenceAtTheResult(t *testing.T)
 	err := printedDesiredError(result, runErr)
 	assert.Equal(t, "the schema change on public.orders failed (not-converged); the verdict on stdout says what happened and what to do next", err.Error())
 	assert.ErrorIs(t, err, migrate.ErrNotConverged)
+}
+
+// A desired-state run stops at its failed statement, so the last of the
+// printed verdicts is the slot lag stop's, and the error line points at
+// it. The statement before it executed; pointing at that one would leave
+// the library's account as the error line.
+func TestFinishDesiredPointsASlotLagStopAtItsVerdict(t *testing.T) {
+	lag := &decode.SlotLagExceededError{Slot: "pgsprite_x", Cause: decode.SlotLagWALRetained,
+		Retained: 3 << 20, Unconfirmed: 1 << 20, Ceiling: 1 << 20}
+	runErr := fmt.Errorf("planned statement 2: run public.c200: %w", lag)
+	result := migrate.DesiredResult{
+		Outcome: verdict.OutcomeFailed,
+		Detail:  "stopped at statement 2",
+		Verdicts: []verdict.Verdict{
+			{Outcome: verdict.OutcomeExecuted, Table: "public.c200",
+				Statement: "CREATE INDEX CONCURRENTLY c200_v ON public.c200 (v)"},
+			{Outcome: verdict.OutcomeFailed, Code: string(executor.CodeSlotLagExceeded), Table: "public.c200",
+				Statement: "ALTER TABLE public.c200 ALTER COLUMN v TYPE bigint"},
+		},
+	}
+	cmd := &MigrateCmd{JSON: true}
+	var out strings.Builder
+
+	err := cmd.finishDesired(&out, result, runErr)
+
+	assert.Equal(t, "the schema change on public.c200 failed (slot-lag-exceeded); the verdict on stdout says what happened and what to do next", err.Error())
+	got, ok := errors.AsType[*decode.SlotLagExceededError](err)
+	assert.True(t, ok)
+	assert.Same(t, lag, got)
 }
 
 // A desired-state run that stopped before its statement reached a verdict

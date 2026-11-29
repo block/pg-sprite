@@ -14,6 +14,7 @@ import (
 	"github.com/block/pg-sprite/pkg/checkpoint"
 	"github.com/block/pg-sprite/pkg/dbconn"
 	"github.com/block/pg-sprite/pkg/decode"
+	"github.com/block/pg-sprite/pkg/executor"
 	"github.com/block/pg-sprite/pkg/preflight"
 	"github.com/block/pg-sprite/pkg/schemachange"
 	"github.com/block/pg-sprite/pkg/verdict"
@@ -58,6 +59,15 @@ const (
 	// discardCauseSlotActive: a process holds the replication slot of the
 	// table's derived name that no checkpoint row records.
 	discardCauseSlotActive = "slot-active"
+	// discardCauseTableLockUnconfirmed: the table lock session runs as a
+	// role that cannot read when its own session started, so the lock was
+	// never taken. It is the token migrate's verdict carries for the same
+	// refusal.
+	discardCauseTableLockUnconfirmed = string(executor.CodeTableLockUnconfirmed)
+	// discardCauseRelationExists: the name the discard took for a table
+	// since dropped is borne by a relation, one that is not a table or a
+	// table made after the name was read.
+	discardCauseRelationExists = "relation-exists"
 )
 
 // errDiscardTableAmbiguous reports a SCHEMA.TABLE name that names a table
@@ -73,7 +83,8 @@ type discardReport struct {
 	// Cause is the typed refusal cause of a refused or stopped discard,
 	// empty otherwise and for a stop that was not a refusal.
 	Cause string `json:"cause"`
-	// Detail is the error behind a refused or stopped discard.
+	// Detail is the error behind a refused or stopped discard, or the
+	// table lock's release error after a discard that completed.
 	Detail string `json:"detail"`
 	// RowPhase is the phase of the checkpoint row deleted.
 	RowPhase string `json:"row_phase"`
@@ -111,14 +122,28 @@ func newDiscardReport(table string, outcome discardOutcome, discarded schemachan
 	return report
 }
 
+// discardProof is the proof one discard runs under, with the call that
+// discards under it: schemachange.Runner.Discard under the shape of a
+// table that stands, or schemachange.Runner.DiscardGone under the
+// preflight.GoneTable of one since dropped.
+type discardProof struct {
+	// decodingName is the slot and publication name the table derives.
+	decodingName string
+	// replicationErr is the access check's refusal of the role's
+	// replication access, nil when the proof covers it.
+	replicationErr error
+	discard        func(context.Context, *schemachange.Runner, *pgxpool.Pool) (schemachange.Discarded, error)
+}
+
 // run discards the stopped copy-and-swap run on the named table through
-// schemachange.Runner.Discard, under the shape proof the discard takes. A
-// refusal before anything was dropped prints a refused report and returns
-// verdict.ErrRefused; a discard that fails after dropping part of what the
-// run left prints a stopped report, whose detail is the error, and returns
-// the error behind a line that points at the report. A failure before
-// any drop that is not a refusal, such as a connection failure, prints
-// nothing.
+// schemachange.Runner.Discard, under the shape proof the discard takes, or,
+// when no table bears the name but a stopped run left something under it,
+// through schemachange.Runner.DiscardGone. A refusal before anything was
+// dropped prints a refused report and returns verdict.ErrRefused; a
+// discard that fails after dropping part of what the run left prints a
+// stopped report, whose detail is the error, and returns the error behind
+// a line that points at the report. A failure before any drop that is not
+// a refusal, such as a connection failure, prints nothing.
 func (c *DiscardCmd) run(ctx context.Context, out io.Writer) error {
 	if !strings.Contains(c.Table, ".") {
 		return fmt.Errorf("discard needs the table as SCHEMA.TABLE, as --restart names it; got %q", c.Table)
@@ -129,12 +154,16 @@ func (c *DiscardCmd) run(ctx context.Context, out io.Writer) error {
 		return err
 	}
 	defer pool.Close()
-	schema, table, err := resolveDiscardTable(ctx, pool, c.Table)
+	store, err := checkpoint.NewStore(pool, checkpoint.Options{})
+	if err != nil {
+		return err
+	}
+	schema, table, exists, err := resolveDiscardTarget(ctx, pool, store, c.Table)
 	if err != nil {
 		return err
 	}
 
-	shape, replicationErr, err := proveDiscardShape(ctx, pool, schema, table)
+	proof, err := proveDiscard(ctx, pool, schema, table, exists)
 	if err != nil {
 		cause, ok := discardPreflightRefusal(err)
 		if !ok {
@@ -144,25 +173,18 @@ func (c *DiscardCmd) run(ctx context.Context, out io.Writer) error {
 		report.Cause, report.Detail = cause, err.Error()
 		return c.finish(out, report, verdict.ErrRefused)
 	}
-	store, err := checkpoint.NewStore(pool, checkpoint.Options{})
-	if err != nil {
-		return err
-	}
 	runner, err := schemachange.NewRunner(cfg, store, schemachange.RunOptions{})
 	if err != nil {
 		return err
 	}
 	c.audit().Warn("discard requested; whatever a stopped copy-and-swap run on the table left will be dropped and its change not run",
-		"schema", schema, "table", table)
+		"schema", schema, "table", table, "table_exists", exists)
 	discardCtx, cancel := context.WithTimeout(ctx, discardTimeout)
 	defer cancel()
-	discarded, err := runner.Discard(discardCtx, pool, shape)
+	discarded, err := proof.discard(discardCtx, runner, pool)
+	replicationErr := proof.replicationErr
 	if err == nil {
-		outcome := discardOutcomeDiscarded
-		if discarded.Nothing() {
-			outcome = discardOutcomeNothing
-		}
-		return c.finish(out, newDiscardReport(c.Table, outcome, discarded), nil)
+		return c.finish(out, newDiscardReport(c.Table, completedOutcome(discarded), discarded), nil)
 	}
 	if errors.Is(err, preflight.ErrCopySwapProofMismatch) && replicationErr != nil {
 		// The run holds a slot, and dropping it needs the replication
@@ -172,6 +194,12 @@ func (c *DiscardCmd) run(ctx context.Context, out io.Writer) error {
 	}
 	outcome, cause := discardFailure(err, discarded)
 	switch outcome {
+	case discardOutcomeDiscarded, discardOutcomeNothing:
+		// The discard completed and only the table lock's release failed;
+		// the lock is free once the server sees its session gone.
+		report := newDiscardReport(c.Table, outcome, discarded)
+		report.Detail = err.Error()
+		return c.finish(out, report, nil)
 	case discardOutcomeRefused:
 		report := newDiscardReport(c.Table, outcome, discarded)
 		report.Cause, report.Detail = cause, err.Error()
@@ -180,7 +208,7 @@ func (c *DiscardCmd) run(ctx context.Context, out io.Writer) error {
 		report := newDiscardReport(c.Table, outcome, discarded)
 		report.Cause, report.Detail = cause, err.Error()
 		if errors.Is(err, decode.ErrSlotDroppedPublicationLeft) {
-			report.PublicationLeft = shape.DecodingName()
+			report.PublicationLeft = proof.decodingName
 		}
 		stopped := fmt.Errorf("discard %s: %w", c.Table, err)
 		if writeErr := c.write(out, report); writeErr != nil {
@@ -205,8 +233,13 @@ func (c *DiscardCmd) run(ctx context.Context, out io.Writer) error {
 // stopped when something is gone, and no outcome, which prints no report,
 // for a failure before anything was dropped that is not a refusal. A
 // publication left after its slot is a stop even when the call names
-// nothing it dropped, since the slot of its name is gone.
+// nothing it dropped, since the slot of its name is gone. A discard that
+// completed before its table lock's release failed is sorted as it would
+// be with no error, since nothing it found is left.
 func discardFailure(err error, discarded schemachange.Discarded) (discardOutcome, string) {
+	if errors.Is(err, schemachange.ErrLockReleaseFailed) {
+		return completedOutcome(discarded), ""
+	}
 	cause, refused := discardRefusal(err)
 	if errors.Is(err, decode.ErrSlotDroppedPublicationLeft) {
 		return discardOutcomeStopped, cause
@@ -218,6 +251,15 @@ func discardFailure(err error, discarded schemachange.Discarded) (discardOutcome
 		return discardOutcomeRefused, cause
 	}
 	return "", ""
+}
+
+// completedOutcome is the outcome of a discard that completed: discarded
+// when it dropped something, nothing-to-discard when it found nothing.
+func completedOutcome(discarded schemachange.Discarded) discardOutcome {
+	if discarded.Nothing() {
+		return discardOutcomeNothing
+	}
+	return discardOutcomeDiscarded
 }
 
 // finish prints the report and returns result, or the write's error
@@ -274,6 +316,25 @@ func resolveDiscardTable(ctx context.Context, pool *pgxpool.Pool, flat string) (
 	}
 }
 
+// proveDiscard proves the table for the discard: its shape when it
+// exists, its absence when it is gone.
+func proveDiscard(ctx context.Context, pool *pgxpool.Pool, schema, table string, exists bool) (discardProof, error) {
+	if !exists {
+		return proveGoneTable(ctx, pool, schema, table)
+	}
+	shape, replicationErr, err := proveDiscardShape(ctx, pool, schema, table)
+	if err != nil {
+		return discardProof{}, err
+	}
+	return discardProof{
+		decodingName:   shape.DecodingName(),
+		replicationErr: replicationErr,
+		discard: func(ctx context.Context, runner *schemachange.Runner, pool *pgxpool.Pool) (schemachange.Discarded, error) {
+			return runner.Discard(ctx, pool, shape)
+		},
+	}, nil
+}
+
 // proveDiscardShape proves the table for the discard: the copy-and-swap
 // privileges and shape, with no environment check, since a discard grows
 // nothing. Replication access is proven when the role has it, since
@@ -301,10 +362,14 @@ func proveDiscardShape(ctx context.Context, pool *pgxpool.Pool, schema, table st
 
 // discardPreflightRefusal sorts an error from proving the table into the
 // refusal cause it stands for: a missing privilege, or a table shape the
-// copy-and-swap route does not take. Anything else is not a refusal.
+// copy-and-swap route does not take, or a relation that is not a table
+// under the name of one since dropped. Anything else is not a refusal.
 func discardPreflightRefusal(err error) (string, bool) {
 	if _, ok := errors.AsType[*preflight.PrivilegeError](err); ok {
 		return string(verdict.ReasonInsufficientPrivileges), true
+	}
+	if errors.Is(err, preflight.ErrRelationExists) {
+		return discardCauseRelationExists, true
 	}
 	if cause := preflight.CopySwapRefusalCauseOf(err); cause != "" {
 		return string(cause), true
@@ -314,8 +379,10 @@ func discardPreflightRefusal(err error) (string, bool) {
 
 // discardRefusal sorts an error from the discard into the refusal cause it
 // stands for. A shadow refusal carries its own cause; a lock another
-// session holds, a held unrecorded slot, and a slot the role may not drop
-// are refusals of their own. Anything else is not a refusal.
+// session holds, a lock session that cannot read its own start, a held
+// unrecorded slot, a slot the role may not drop, and a relation made under
+// the name of a table since dropped are refusals of their own. Anything
+// else is not a refusal.
 func discardRefusal(err error) (string, bool) {
 	if cause := schemachange.RefusalCauseOf(err); cause != "" {
 		return string(cause), true
@@ -323,11 +390,17 @@ func discardRefusal(err error) (string, bool) {
 	if _, ok := errors.AsType[*dbconn.TableLockHeldError](err); ok {
 		return discardCauseTableLockHeld, true
 	}
+	if errors.Is(err, dbconn.ErrSessionStartHidden) {
+		return discardCauseTableLockUnconfirmed, true
+	}
 	if errors.Is(err, decode.ErrSlotActive) {
 		return discardCauseSlotActive, true
 	}
 	if errors.Is(err, preflight.ErrCopySwapProofMismatch) {
 		return string(verdict.ReasonInsufficientPrivileges), true
+	}
+	if errors.Is(err, preflight.ErrRelationExists) {
+		return discardCauseRelationExists, true
 	}
 	return "", false
 }
@@ -359,6 +432,7 @@ func renderDiscard(report discardReport) string {
 		fmt.Fprintf(&b, "discarded the stopped copy-and-swap run on %s; its change was not run\n", report.Table)
 	case discardOutcomeNothing:
 		fmt.Fprintf(&b, "nothing to discard on %s: no checkpoint row, shadow table, write fence, or replication slot of a copy-and-swap run\n", report.Table)
+		writeReleaseFailure(&b, report)
 		return b.String()
 	case discardOutcomeRefused:
 		fmt.Fprintf(&b, "refused to discard the run on %s (%s): %s\nnothing was dropped\n", report.Table, report.Cause, report.Detail)
@@ -367,6 +441,9 @@ func renderDiscard(report discardReport) string {
 		fmt.Fprintf(&b, "the discard on %s stopped partway: %s\n", report.Table, report.Detail)
 	}
 	writeDiscarded(&b, report)
+	if report.Outcome == discardOutcomeDiscarded {
+		writeReleaseFailure(&b, report)
+	}
 	if report.Outcome == discardOutcomeStopped {
 		fmt.Fprintf(&b, "run discard %s again to drop what is left\n", report.Table)
 	}
@@ -374,6 +451,15 @@ func renderDiscard(report discardReport) string {
 		fmt.Fprintf(&b, "a publication %s that discard leaves again is not of the engine's shape: drop it by hand once nothing uses it\n", report.PublicationLeft)
 	}
 	return b.String()
+}
+
+// writeReleaseFailure writes the table lock's release error a completed
+// discard's report carries, if any: the discard is done, and the lock is
+// free once the server sees its session gone.
+func writeReleaseFailure(b *strings.Builder, report discardReport) {
+	if report.Detail != "" {
+		fmt.Fprintf(b, "the discard is complete, but releasing the table lock failed: %s\nthe lock is freed when the server ends its session; nothing needs to be discarded again\n", report.Detail)
+	}
 }
 
 // writeDiscarded writes one line for each leftover the report names.

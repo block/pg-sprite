@@ -169,14 +169,69 @@ func manualPath(g suggest.Guidance) string {
 }
 
 // backendUnavailableVerdict is the refusal for a change whose backend has no
-// carrying path for it in this build.
+// carrying path for it in this build. A column add the planner could not
+// prove in place is routed there only because its probe met a lock another
+// session held, so its detail says that and that planning again once the
+// lock is released may prove it, rather than that the table is rewritten.
 func backendUnavailableVerdict(st statement.Statement, rs router.Statement) verdict.Verdict {
+	detail := fmt.Sprintf("the change requires the %s strategy, which does not carry this operation yet: "+
+		"PostgreSQL would rewrite the table under ACCESS EXCLUSIVE for the whole operation", rs.Backend)
+	if d, ok := firstUnprovenAddColumn(rs.Decisions); ok {
+		detail = fmt.Sprintf("the planner could not prove that %s runs in place: its probe needed a lock another session held, "+
+			"and it does not wait for one, so the change would need the %s strategy, which does not carry this operation yet; "+
+			"plan the change again once the lock is released", d.Operation, rs.Backend)
+	}
+	constrained := firstConstrainedType(rs.Decisions)
+	if constrained != "" {
+		detail = detail + "; " + planner.ConstrainedTypeHelp(constrained)
+	}
 	return verdict.Verdict{
-		Statement: st.SQL(),
-		Table:     qualified(st),
-		Detail: fmt.Sprintf("the change requires the %s strategy, which does not carry this operation yet: "+
-			"PostgreSQL would rewrite the table under ACCESS EXCLUSIVE for the whole operation", rs.Backend),
+		Statement:       st.SQL(),
+		Table:           qualified(st),
+		Detail:          detail,
+		ConstrainedType: constrained,
 	}.WithRefusal(backendUnavailableRefusal())
+}
+
+// firstConstrainedType is the domain of the first decision that adds a
+// column of a domain with constraints, which is what forces the rewrite,
+// and "" when no decision does.
+func firstConstrainedType(decisions []planner.Decision) string {
+	for _, d := range decisions {
+		if d.ConstrainedType != "" {
+			return d.ConstrainedType
+		}
+	}
+	return ""
+}
+
+// firstUnprovenAddColumn returns the first column add the planner routed
+// to copy-and-swap without a proof, when nothing else in the statement is
+// routed there: with live facts, an unproven add is a probe that met a
+// lock it would not wait for, so planning again can route the statement
+// natively. A statement with another copy-and-swap operation stays
+// refused whatever the probe proves, so it gets the usual detail.
+func firstUnprovenAddColumn(decisions []planner.Decision) (planner.Decision, bool) {
+	var unproven planner.Decision
+	found := false
+	for _, d := range decisions {
+		if d.Route != planner.RouteCopyAndSwap {
+			continue
+		}
+		if !isUnprovenAddColumn(d) {
+			return planner.Decision{}, false
+		}
+		if !found {
+			unproven, found = d, true
+		}
+	}
+	return unproven, found
+}
+
+// isUnprovenAddColumn reports whether d adds a column the planner could
+// not prove is added in place.
+func isUnprovenAddColumn(d planner.Decision) bool {
+	return d.Kind == statement.OpAddColumn && d.Unverified
 }
 
 // routeRefusalVerdict is the refusal for a statement the planner refused:
@@ -198,6 +253,10 @@ func routeRefusalVerdict(st statement.Statement, rs router.Statement) verdict.Ve
 	v.DependentTriggers = d.DependentTriggers
 	v.DependentPublications = d.DependentPublications
 	v.DependentGeneratedColumns = d.DependentGeneratedColumns
+	v.NotNullFromType = d.NotNullFromType
+	if d.Reason == planner.ReasonColumnLimit {
+		v.ColumnLimit = d.ColumnLimit
+	}
 	if d.Reason == planner.ReasonPartitionKey {
 		v.PartitionKeyTables = d.PartitionKeyTables
 	}
@@ -229,8 +288,15 @@ func refusedDecisionDetail(d planner.Decision) (string, bool) {
 		return fmt.Sprintf("%s changes a column in the partition key of %s, and PostgreSQL never retypes or drops a partition key column; %s",
 			d.Operation, strings.Join(d.PartitionKeyTables, ", "), planner.PartitionKeyHelp), true
 	case planner.ReasonNotNullWithoutDefault:
+		help := planner.NotNullWithoutDefaultHelp
+		if d.NotNullFromType != "" {
+			help = planner.NotNullFromTypeHelp(d.NotNullFromType)
+		}
 		return fmt.Sprintf("%s adds a NOT NULL column with no default to a table that holds rows, "+
-			"and PostgreSQL refuses it because every existing row would hold NULL; %s", d.Operation, planner.NotNullWithoutDefaultHelp), true
+			"and PostgreSQL refuses it because every existing row would hold NULL; %s", d.Operation, help), true
+	case planner.ReasonColumnLimit:
+		return fmt.Sprintf("%s adds a column to %s, and a dropped column keeps its number until the table is rebuilt; %s",
+			d.Operation, planner.ColumnLimitSubject(d.ColumnLimit), planner.ColumnLimitHelp(d.ColumnLimit)), true
 	case planner.ReasonCascadingDrop:
 		return fmt.Sprintf("%s uses CASCADE, which also drops the objects that depend on it, such as views, row-level security policies, or other tables' foreign keys, "+
 			"outside this statement's table; drop each dependent object explicitly, then resubmit without CASCADE, "+
@@ -371,7 +437,7 @@ func failureVerdict(st statement.Statement, err error,
 		Detail:    "execution failed; nothing committed — a started bounded attempt rolls back",
 	}
 	unknown := errors.As(err, new(*executor.CommitOutcomeUnknownError))
-	leftover, buildFault := indexBuildDataFaultDetail(err)
+	leftover, indexFault := indexBuildFaultDetail(err)
 	published, _ := errors.AsType[*executor.PublishedColumnError](err)
 	var stepErr *executor.SequenceStepError
 	if !errors.As(err, &stepErr) {
@@ -380,7 +446,7 @@ func failureVerdict(st statement.Statement, err error,
 			v.Detail = fmt.Sprintf("outcome unknown: the COMMIT did not return success, "+
 				"so whether the change committed cannot be established from the client — inspect the catalog for %s before retrying",
 				v.Table)
-		case buildFault:
+		case indexFault:
 			v.Detail = leftover
 		case published != nil:
 			v.Detail = published.Reason() + "; nothing was dropped"
@@ -407,14 +473,14 @@ func failureVerdict(st statement.Statement, err error,
 	case len(v.ExecutedSQL) > 0:
 		v.Detail = fmt.Sprintf("sequence step %d of %d failed; the %d committed steps' state remains — the planner sequence's partial-failure contract says how a retry resumes",
 			stepErr.Step, stepErr.Total, len(v.ExecutedSQL))
-	case buildFault, published != nil:
+	case indexFault, published != nil:
 		v.Detail = fmt.Sprintf("sequence step %d of %d failed; no earlier steps had committed",
 			stepErr.Step, stepErr.Total)
 	default:
 		v.Detail = fmt.Sprintf("sequence step %d of %d failed; no earlier steps had committed — Code names the outcome and any state the failed step itself left",
 			stepErr.Step, stepErr.Total)
 	}
-	if buildFault {
+	if indexFault {
 		v.Detail += "; " + leftover
 	}
 	if published != nil {
@@ -429,24 +495,48 @@ func failureVerdict(st statement.Statement, err error,
 	return v
 }
 
-// indexBuildDataFaultDetail says what a concurrent index build that failed
-// on the table's rows left, for the failed verdict's detail: its code is
-// data-fault, which names the rows rather than the invalid index the
-// build left under the requested name, so the detail names that index and
-// how it is removed once the rows are corrected. It reports false for
-// every other failure.
-func indexBuildDataFaultDetail(err error) (string, bool) {
+// indexBuildFaultDetail says what a concurrent index build that failed on
+// a permanent cause left, for the failed verdict's detail: its code is
+// data-fault (the table's rows) or resource-exhausted (the server's
+// resources or limits), which name the cause rather than the invalid index
+// the build left under the requested name, so the detail names that index
+// and how it is removed once the cause is fixed. It reports false for every
+// other failure.
+func indexBuildFaultDetail(err error) (string, bool) {
 	invalidErr, ok := errors.AsType[*executor.InvalidIndexError](err)
-	if !ok || invalidErr.Code() != executor.CodeDataFault {
+	if !ok {
 		return "", false
 	}
 	index := pgx.Identifier{invalidErr.Schema, invalidErr.Index}.Sanitize()
-	fault := rowsViolateIndex("the table's rows", index)
-	if !errors.Is(invalidErr.Cleanup, executor.ErrBuildLeftInvalidIndex) {
-		return fault + "; " + unprovenInvalidIndexLeftover, true
+	switch invalidErr.Code() {
+	case executor.CodeDataFault:
+		return leftoverDetail(invalidErr, rowsViolateIndex("the table's rows", index), "correct the rows", index), true
+	case executor.CodeResourceExhausted:
+		return leftoverDetail(invalidErr, resourceExhaustedIndex(index), "free the resource or raise the limit", index), true
+	default:
+		return "", false
 	}
-	return fmt.Sprintf("%s; the failed build left the index behind invalid, which blocks a rerun under that name — correct the rows, then DROP INDEX CONCURRENTLY %s and run the change again",
-		fault, index), true
+}
+
+// leftoverDetail appends to a fault clause what the failed build left under
+// the index's name: its proven own leftover blocks a rerun until the fix and
+// the drop, and an entry the run could not prove its own is only to be
+// inspected.
+func leftoverDetail(invalidErr *executor.InvalidIndexError, fault, fix, index string) string {
+	if !errors.Is(invalidErr.Cleanup, executor.ErrBuildLeftInvalidIndex) {
+		return fault + "; " + unprovenInvalidIndexLeftover
+	}
+	return fmt.Sprintf("%s; the failed build left the index behind invalid, which blocks a rerun under that name — %s, then DROP INDEX CONCURRENTLY %s and run the change again",
+		fault, fix, index)
+}
+
+// resourceExhaustedIndex is the clause a resource-exhausted detail of an
+// index build leads with: which index's build ran out of a server resource
+// or hit a configured limit, and that every rerun fails the same way until
+// an operator frees the resource or raises the limit. The server error says
+// which resource.
+func resourceExhaustedIndex(index string) string {
+	return fmt.Sprintf("the server ran out of a resource or hit a configured limit during the concurrent build of index %s, so every rerun fails the same way until the resource is freed or the limit raised", index)
 }
 
 // rowsViolateIndex is the clause a data-fault detail of an index build leads
@@ -456,7 +546,7 @@ func rowsViolateIndex(rows, index string) string {
 	return fmt.Sprintf("%s violate index %s, so its concurrent build failed and every rerun meets the same rows until they are corrected", rows, index)
 }
 
-// unprovenInvalidIndexLeftover is what a data-fault detail says of an invalid
+// unprovenInvalidIndexLeftover is what a failed build's detail says of an invalid
 // index under the build's name that the run could not prove its own.
 const unprovenInvalidIndexLeftover = "an invalid index remains under that name which the run could not prove its own — inspect it before any removal, see docs/invalid-index-recovery.md"
 

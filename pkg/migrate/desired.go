@@ -125,11 +125,18 @@ type DesiredResult struct {
 	// Cause narrows the refusal reason to its typed discriminator, the
 	// same token the statement verdict would carry: the copy-and-swap
 	// gate or preflight cause of a whole-plan refusal at admission, the
-	// changed-foreign-key or undeclarable-foreign-key cause of a
-	// declarative-foreign-key refusal at admission, or the cause of the
+	// changed-foreign-key, column-first-foreign-key, or
+	// undeclarable-foreign-key cause of a declarative-foreign-key refusal at
+	// admission, or the cause of the
 	// statement verdict that stopped execution. Empty when
 	// the reason has none or Outcome is not refused.
 	Cause verdict.Cause `json:"cause,omitempty"`
+	// Causes is set on a copy-and-swap-refused result whose preflight
+	// refused the table's shape, at admission or at a statement's own
+	// preflight during execution: every shape cause the table has, in the
+	// order the preflight decides them, so the first is Cause and carries
+	// Class, as on the imperative verdict. Empty for every other result.
+	Causes []verdict.RefusalCause `json:"causes,omitempty"`
 	// Detail is the human explanation: why refused, what committed, or
 	// that there was nothing to do.
 	Detail string `json:"detail,omitempty"`
@@ -477,17 +484,7 @@ func executePlan(ctx context.Context, pool *pgxpool.Pool, report plan.Report, op
 		}
 		result.Verdicts = append(result.Verdicts, v)
 		if v.Outcome == verdict.OutcomeRefused {
-			// INV: RF-7 — the aggregate carries the statement verdict's
-			// classified refusal; a refused verdict Run produced without
-			// a valid class is a breach of the engine's own contract.
-			ref, err := v.Refusal()
-			if err != nil {
-				result.Outcome = verdict.OutcomeFailed
-				result.Detail = committedPrefixDetail(i, len(report.Statements), "was refused at execution time")
-				return result, fmt.Errorf("%w: planned statement %d refused without a classified refusal: %w",
-					executor.ErrInvariantViolation, i+1, err)
-			}
-			return result.refused(ref, committedPrefixDetail(i, len(report.Statements), "was refused at execution time")), nil
+			return result.refusedAtExecution(v, i, len(report.Statements))
 		}
 	}
 	// INV: ST-12 — executed only when a plan derived after the last commit
@@ -817,10 +814,27 @@ func CheckPlanPin(expected string, report plan.Report) (DesiredResult, bool) {
 	if expected == "" || len(report.Statements) == 0 || expected == report.Fingerprint {
 		return DesiredResult{}, true
 	}
+	if pinsRefusedPreview(expected, report) {
+		return DesiredResult{Plan: report}.refused(pinnedRefusedPreviewRefusal(), fmt.Sprintf(
+			"the pinned fingerprint %s identifies a dry run's refused preview of this plan, which no run executes; "+
+				"pin the plan's own fingerprint, %s",
+			expected, report.Fingerprint)), false
+	}
 	return DesiredResult{Plan: report}.refused(fingerprintMismatchRefusal(), fmt.Sprintf(
 		"the plan derived at execution time (fingerprint %s) is not the pinned plan (fingerprint %s); "+
 			"the live table or the desired schema changed since the plan was reviewed — re-review the new plan",
 		report.Fingerprint, expected)), false
+}
+
+// pinsRefusedPreview reports whether expected is the fingerprint a
+// desired-state dry run gives its refused preview of report. That preview
+// withdraws a plan holding a destructive statement, so its fingerprint
+// identifies a plan no run executes, and a pin of it means the operator
+// copied the wrong value rather than that the table or the file changed.
+func pinsRefusedPreview(expected string, report plan.Report) bool {
+	preview := report
+	plan.RefuseDestructive(&preview)
+	return preview.PinnableFingerprint != "" && expected == preview.Fingerprint
 }
 
 // destructiveAcknowledged reports whether the request names the plan's table
@@ -948,15 +962,38 @@ func statementRefusal(i int, ps plan.Statement) (verdict.Refusal, string) {
 func foreignKeyDropRefusalDetail(cause verdict.Cause) string {
 	switch cause {
 	case verdict.CauseChangedForeignKey:
-		return "drops a foreign key the file changes under the same name where the new key cannot be added in the same statement, " +
+		return "drops a foreign key the file changes under the same name on a partitioned table, where the new key cannot be added in the same statement, " +
 			"which would leave writes checked against no key until the new one is added — declare the changed key under a new name"
+	case verdict.CauseColumnFirstForeignKey:
+		return "drops a foreign key ahead of the key the plan adds or validates, because the plan also changes a column and runs its drops first, " +
+			"which would leave writes checked against no key until the new one is added — apply the column change on its own first, then the foreign key change"
 	case verdict.CauseUndeclarableForeignKey:
 		return "drops a foreign key a desired file cannot declare, one into another schema or one onto its own table through a standalone unique index — " +
 			"to remove it, run the statement through the imperative front door (migrate --alter)"
 	default:
-		return "drops a foreign key: either the file changes it under the same name where the new key cannot be added in the same statement, so declare the changed key under a new name, " +
+		return "drops a foreign key: either the file changes it under the same name on a partitioned table, so declare the changed key under a new name, " +
+			"or the plan also changes a column and runs its drops first, so apply the column change on its own first, " +
 			"or a desired file cannot declare it, so remove it through the imperative front door (migrate --alter)"
 	}
+}
+
+// refusedAtExecution folds the refused verdict v of planned statement i of
+// n into the aggregate result: the statement's classified refusal and, for
+// a shape refusal, its list of every shape cause, so a host reads causes
+// from the result wherever the refusal surfaced.
+func (r DesiredResult) refusedAtExecution(v verdict.Verdict, i, n int) (DesiredResult, error) {
+	// INV: RF-7 — the aggregate carries the statement verdict's
+	// classified refusal; a refused verdict Run produced without a valid
+	// class is a breach of the engine's own contract.
+	ref, err := v.Refusal()
+	if err != nil {
+		r.Outcome = verdict.OutcomeFailed
+		r.Detail = committedPrefixDetail(i, n, "was refused at execution time")
+		return r, fmt.Errorf("%w: planned statement %d refused without a classified refusal: %w",
+			executor.ErrInvariantViolation, i+1, err)
+	}
+	r.Causes = v.Causes
+	return r.refused(ref, committedPrefixDetail(i, n, "was refused at execution time")), nil
 }
 
 // committedPrefixDetail states how far convergence got when execution

@@ -22,6 +22,9 @@ func TestSuggestedSlotLagCeiling(t *testing.T) {
 		{"one byte past a power of two moves to the next", 256<<20 + 1, 64 << 20, 1 << 30, "1GiB"},
 		{"never below twice the ceiling", 65 << 20, 100 << 20, 256 << 20, "256MiB"},
 		{"twice a power-of-two ceiling is the floor", 64<<20 + 1, 128 << 20, 256 << 20, "256MiB"},
+		// Twice the retained WAL alone would be 32 MiB, under the ceiling
+		// that just stopped the run.
+		{"retained WAL far below the ceiling still suggests twice the ceiling", 10 << 20, 100 << 20, 256 << 20, "256MiB"},
 		{"a ceiling of one byte suggests at least two", 1, 1, 2, "2"},
 		{"a retained WAL near the largest int64 holds at the largest power of two", math.MaxInt64 - 1, 1 << 30, 1 << 62, "4194304TiB"},
 	}

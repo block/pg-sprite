@@ -31,9 +31,16 @@ var ErrSourceNotFound = errors.New("source table not found")
 // writeFenceFunctionSQL creates or replaces the fence's function. The
 // function refuses every statement that calls it, naming the table from
 // the trigger context so the same function serves every fenced table.
-// It is created once per database, as the engine role, and owned by it.
-// The body runs in the writer's session under whatever search_path the
-// writer has, so every name in it is qualified with pg_catalog.
+// Its hint is for the application's operator, who sees the refusal
+// without seeing the run: the fence outlives a run that stops or is
+// killed, so the hint names the two ways to lift it — the same migrate
+// with --block-writes finishes the run, discard abandons it — with the
+// table spelled as both commands take it, schema and name joined by a
+// dot, unquoted. Every install replaces the body, so a database whose
+// function an older engine created takes this body at its next fenced
+// run. It is created once per database, as the engine role, and owned by
+// it. The body runs in the writer's session under whatever search_path
+// the writer has, so every name in it is qualified with pg_catalog.
 // INV: CO-9
 const writeFenceFunctionSQL = `
 CREATE OR REPLACE FUNCTION ` + preflight.EngineSchema + `.` + WriteFenceTrigger + `() RETURNS trigger
@@ -42,7 +49,9 @@ BEGIN
 	RAISE EXCEPTION USING
 		ERRCODE = '` + WriteFenceSQLState + `',
 		MESSAGE = pg_catalog.format('%I.%I is quiesced for a copy-and-swap schema change; the write is refused', TG_TABLE_SCHEMA, TG_TABLE_NAME),
-		HINT = 'Wait for the schema change to complete, or stop it and drop its write fence.';
+		HINT = pg_catalog.format('A pg-sprite copy-and-swap blocks writes to %I.%I until the run finishes, and the block stays when the run stops or is killed. '
+			'If no run is in progress, finish it by running the same pg-sprite migrate again with --block-writes %s.%s, or abandon it with pg-sprite discard %s.%s.',
+			TG_TABLE_SCHEMA, TG_TABLE_NAME, TG_TABLE_SCHEMA, TG_TABLE_NAME, TG_TABLE_SCHEMA, TG_TABLE_NAME);
 END
 $pgsprite$`
 
@@ -65,6 +74,11 @@ const writeFenceTriggerType = 2 + 4 + 8 + 16 + 32
 // every session, whatever its session_replication_role.
 const triggerEnabledAlways = "A"
 
+// triggerEnabledOrigin is pg_trigger.tgenabled for a trigger that fires in
+// a session whose session_replication_role is origin or local, as an
+// application's sessions are, and not in a replica-role session.
+const triggerEnabledOrigin = "O"
+
 // writeFenceStateSQL reads the enablement of the engine's fence on one
 // relation: the row exists only for a trigger of the fence's name, calling
 // the fence's function in the engine's schema, of the shape the install
@@ -75,12 +89,28 @@ const triggerEnabledAlways = "A"
 // than the fence, so it yields no row and the swap refuses it as a fence
 // that is gone. Every catalog name is qualified, so the read does not
 // depend on the session's search_path (CO-9).
-const writeFenceStateSQL = `
+const writeFenceStateSQL = writeFenceStateSelectSQL + `
+WHERE tg.tgrelid OPERATOR(pg_catalog.=) $1::pg_catalog.oid` + writeFenceShapeSQL
+
+// writeFenceStateByNameSQL is writeFenceStateSQL for the relation under a
+// name, $1 being the schema-qualified, quoted name: to_regclass resolves a
+// qualified name without the search_path and yields NULL, so no row, for a
+// name nothing bears. Every catalog name is qualified (CO-9).
+const writeFenceStateByNameSQL = writeFenceStateSelectSQL + `
+WHERE tg.tgrelid OPERATOR(pg_catalog.=) pg_catalog.to_regclass($1::pg_catalog.text)::pg_catalog.oid` + writeFenceShapeSQL
+
+// writeFenceStateSelectSQL selects the enablement of a trigger together
+// with the function it calls, for writeFenceShapeSQL to judge.
+const writeFenceStateSelectSQL = `
 SELECT tg.tgenabled::pg_catalog.text
 FROM pg_catalog.pg_trigger tg
 JOIN pg_catalog.pg_proc p ON p.oid OPERATOR(pg_catalog.=) tg.tgfoid
-JOIN pg_catalog.pg_namespace pn ON pn.oid OPERATOR(pg_catalog.=) p.pronamespace
-WHERE tg.tgrelid OPERATOR(pg_catalog.=) $1::pg_catalog.oid
+JOIN pg_catalog.pg_namespace pn ON pn.oid OPERATOR(pg_catalog.=) p.pronamespace`
+
+// writeFenceShapeSQL keeps only a trigger of the fence's name ($2) calling
+// the fence's function in the engine's schema ($3), of the shape the
+// install gives it ($4 being writeFenceTriggerType).
+const writeFenceShapeSQL = `
   AND tg.tgname::pg_catalog.text OPERATOR(pg_catalog.=) $2::pg_catalog.text
   AND p.proname::pg_catalog.text OPERATOR(pg_catalog.=) $2::pg_catalog.text
   AND pn.nspname::pg_catalog.text OPERATOR(pg_catalog.=) $3::pg_catalog.text
@@ -186,6 +216,42 @@ func confirmWriteFence(ctx context.Context, tx pgx.Tx, built BuiltShadow) error 
 			schema, table, enabled, triggerEnabledAlways)
 	}
 	return nil
+}
+
+// WriteFenceStands reports whether schema.table carries the engine's write
+// fence in a state that refuses an application's writes: a trigger of the
+// fence's name and install shape, calling the fence's function in the
+// engine's schema, enabled ALWAYS as the install leaves it or for origin
+// sessions, which an application's sessions are. A fence disabled, or
+// enabled for replica sessions only, lets those writes through, and a
+// trigger of the name in another shape or calling another function is not
+// the fence, so for both it reports false, as for a table without the
+// trigger or a name no relation bears. It is a read and nothing more: it
+// takes no lock and needs none, so a caller that has let the table go may
+// call it, and it decides nothing a write may rest on; its qualified
+// catalog reads do not depend on db's search_path (CO-9).
+func WriteFenceStands(ctx context.Context, db dbconn.RowQuerier, schema, table string) (bool, error) {
+	var enabled string
+	err := db.QueryRow(ctx, writeFenceStateByNameSQL, pgx.Identifier{schema, table}.Sanitize(),
+		WriteFenceTrigger, preflight.EngineSchema, writeFenceTriggerType).Scan(&enabled)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("read write fence state on %s.%s: %w", schema, table, err)
+	}
+	return refusesApplicationWrites(enabled), nil
+}
+
+// refusesApplicationWrites reports whether a trigger in tgenabled state
+// enabled fires in an application's sessions.
+func refusesApplicationWrites(enabled string) bool {
+	switch enabled {
+	case triggerEnabledAlways, triggerEnabledOrigin:
+		return true
+	default:
+		return false
+	}
 }
 
 // DropWriteFence takes the write fence off the source of a run that is

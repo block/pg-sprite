@@ -9,6 +9,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/block/pg-sprite/pkg/planner"
+	"github.com/block/pg-sprite/pkg/preflight"
 	"github.com/block/pg-sprite/pkg/schemadiff"
 	"github.com/block/pg-sprite/pkg/statement"
 )
@@ -520,6 +521,37 @@ func TestClassifyRefusesChangingAColumnATriggerNames(t *testing.T) {
 		assert.Equal(t, reason, d.Reason, sql)
 		assert.Empty(t, d.DependentTriggers, sql)
 	}
+}
+
+// A trigger whose function reads a column records no dependency on it, so
+// PostgreSQL lets the column be retyped or dropped and the trigger then
+// fails. The decision names such a trigger, and a trigger whose function
+// cannot be checked, without changing the route the change takes. A rename,
+// which the function does not follow either, names neither: renaming is
+// already an app-breaking change of its own.
+func TestClassifyNamesTriggersWhoseFunctionReadsTheColumn(t *testing.T) {
+	reads := []string{`"stamp" ON "public"."orders" (function "public"."stamp"() line 3)`}
+	unchecked := []string{`"audit" ON "public"."orders" (function "public"."audit"() runs dynamic SQL)`}
+	facts := planner.Facts{
+		ColumnTypes:       map[string]string{"status": "character varying(16)", "note": "text"},
+		TriggerReads:      dependentsEverywhere("status", reads),
+		UncheckedTriggers: planner.ColumnDependents{Tree: map[string][]string{"status": unchecked, "note": unchecked}, Drop: map[string][]string{"status": unchecked, "note": unchecked}, Own: map[string][]string{"status": unchecked, "note": unchecked}},
+	}
+	for sql, reason := range map[string]planner.Reason{
+		"ALTER TABLE orders ALTER COLUMN status TYPE varchar(64)": planner.ReasonBinaryCoercible,
+		"ALTER TABLE orders DROP COLUMN status":                   planner.ReasonMetadataOnly,
+	} {
+		d := classifyWithFacts(t, sql, facts)
+		assert.Equal(t, reason, d.Reason, sql)
+		assert.Equal(t, reads, d.TriggerReads, sql)
+		assert.Equal(t, unchecked, d.UncheckedTriggers, sql)
+	}
+	d := classifyWithFacts(t, "ALTER TABLE orders DROP COLUMN note", facts)
+	assert.Empty(t, d.TriggerReads, "no function reads note")
+	assert.Equal(t, unchecked, d.UncheckedTriggers)
+	d = classifyWithFacts(t, "ALTER TABLE orders RENAME COLUMN status TO state", facts)
+	assert.Empty(t, d.TriggerReads)
+	assert.Empty(t, d.UncheckedTriggers)
 }
 
 // PostgreSQL refuses to retype or drop a column a publication's column
@@ -1297,6 +1329,175 @@ func TestClassifyRefusesANotNullColumnNothingFillsOnATableWithRows(t *testing.T)
 	assert.Equal(t, planner.RouteNative, d.Route)
 }
 
+// Adding a column is refused when the table has no column number left
+// (Facts.ColumnLimitReached), ahead of every other way the add could run;
+// without the fact it classifies as usual.
+func TestClassifyRefusesAColumnAddPastTheColumnLimit(t *testing.T) {
+	numbers := preflight.ColumnNumbers{Fullest: []preflight.FullTable{{Name: `"app"."events"`, Root: true}}}
+	full := planner.Facts{
+		ColumnLimitReached: map[string]bool{"kind": true},
+		ColumnNumbers:      numbers,
+		ColumnTypes:        map[string]string{"id": "bigint"},
+		AddColumnProofs:    map[string]statement.AddColumnProof{"kind": statement.AddColumnInPlace},
+	}
+	d := classifyWithFacts(t, "ALTER TABLE events ADD COLUMN kind text", full)
+	assert.Equal(t, planner.ReasonColumnLimit, d.Reason)
+	assert.Equal(t, planner.RouteRefuse, d.Route)
+	assert.Equal(t, &numbers, d.ColumnLimit, "the decision carries the read that names the tables at the limit")
+
+	roomy := full
+	roomy.ColumnLimitReached = nil
+	d = classifyWithFacts(t, "ALTER TABLE events ADD COLUMN kind text", roomy)
+	assert.Equal(t, planner.ReasonMetadataOnly, d.Reason)
+	assert.Nil(t, d.ColumnLimit)
+}
+
+// The column-limit refusal names the tables that have used every number,
+// the table itself or the partitions or inheritance children below it, and
+// gives the rebuild for each. When the table has numbers left, the subject
+// and the offer to add fewer columns both say how many.
+func TestColumnLimitSubjectAndHelp(t *testing.T) {
+	const givesBack = "which gives back the numbers its dropped columns hold (VACUUM FULL does not)"
+	for name, tc := range map[string]struct {
+		numbers *preflight.ColumnNumbers
+		subject string
+		help    string
+	}{
+		"no read": {
+			subject: "a table that has used all 1600 of PostgreSQL's column numbers",
+			help:    "copy the table into a new one, " + givesBack,
+		},
+		"the table itself, none free": {
+			numbers: &preflight.ColumnNumbers{Fullest: []preflight.FullTable{{Name: `"app"."events"`, Root: true}}},
+			subject: "a table that has used all 1600 of PostgreSQL's column numbers",
+			help:    "copy the table into a new one, " + givesBack + "; until then no column number is free",
+		},
+		"the table itself, one free": {
+			numbers: &preflight.ColumnNumbers{Left: 1, Fullest: []preflight.FullTable{{Name: `"app"."events"`, Root: true}}},
+			subject: "a table that has used all but 1 of PostgreSQL's 1600 column numbers",
+			help:    "copy the table into a new one, " + givesBack + ", or add at most 1 column",
+		},
+		"a partition, none free": {
+			numbers: &preflight.ColumnNumbers{Fullest: []preflight.FullTable{{Name: `"app"."ledger_1"`, Partition: true}}},
+			subject: `a table whose partition "app"."ledger_1" has used all 1600 of PostgreSQL's column numbers`,
+			help: `copy partition "app"."ledger_1" into a new table, ` + givesBack +
+				", then detach the partition and attach the copy in its place; until then no column number is free",
+		},
+		"an inheritance child, three free": {
+			numbers: &preflight.ColumnNumbers{Left: 3, Fullest: []preflight.FullTable{{Name: `"app"."child"`}}},
+			subject: `a table whose inheritance child "app"."child" has used all but 3 of PostgreSQL's 1600 column numbers`,
+			help: `copy inheritance child "app"."child" into a new table, ` + givesBack +
+				", then make the copy inherit from the same parent in its place, or add at most 3 columns",
+		},
+		"two partitions": {
+			numbers: &preflight.ColumnNumbers{Fullest: []preflight.FullTable{
+				{Name: `"app"."ledger_1"`, Partition: true}, {Name: `"app"."ledger_2"`, Partition: true},
+			}},
+			subject: `a table whose partitions "app"."ledger_1", "app"."ledger_2" have used all 1600 of PostgreSQL's column numbers`,
+			help: `copy each of the partitions "app"."ledger_1", "app"."ledger_2" into a new table, ` + givesBack +
+				", then put each copy in its table's place: detach a partition and attach its copy, or make a child's copy inherit from the same parent" +
+				"; until then no column number is free",
+		},
+		"the table and a partition": {
+			numbers: &preflight.ColumnNumbers{Fullest: []preflight.FullTable{
+				{Name: `"app"."ledger"`, Root: true}, {Name: `"app"."ledger_1"`, Partition: true},
+			}},
+			subject: `a table that has used all 1600 of PostgreSQL's column numbers, as have its partition "app"."ledger_1"`,
+			help:    "copy the table into a new one, " + givesBack + `, and copy its partition "app"."ledger_1" the same way; until then no column number is free`,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			assert.Equal(t, tc.subject, planner.ColumnLimitSubject(tc.numbers))
+			assert.Equal(t, tc.help, planner.ColumnLimitHelp(tc.numbers))
+		})
+	}
+}
+
+// Each new column takes one of the numbers left, in statement order, and the
+// ones added after the last number is gone are past the limit. A column the
+// table already has takes none, a re-added dropped column takes a new one,
+// and a drop gives none back.
+func TestColumnsPastLimit(t *testing.T) {
+	ops := func(sql string) []statement.Op {
+		t.Helper()
+		parsed, err := statement.ParseOps(sql)
+		require.NoError(t, err)
+		return parsed
+	}
+	live := map[string]string{"id": "bigint", "email": "text"}
+
+	past, left := planner.ColumnsPastLimit(ops("ALTER TABLE events ADD COLUMN a int, ADD COLUMN b int, ADD COLUMN c int"), live, 2)
+	assert.Equal(t, map[string]bool{"c": true}, past)
+	assert.Zero(t, left)
+
+	past, left = planner.ColumnsPastLimit(ops("ALTER TABLE events ADD COLUMN a int"), live, 3)
+	assert.Nil(t, past)
+	assert.Equal(t, 2, left)
+
+	past, left = planner.ColumnsPastLimit(ops("ALTER TABLE events ADD COLUMN IF NOT EXISTS email text"), live, 0)
+	assert.Nil(t, past, "a column the table already has takes no number")
+	assert.Zero(t, left)
+
+	past, _ = planner.ColumnsPastLimit(ops("ALTER TABLE events DROP COLUMN email, ADD COLUMN email text"), live, 0)
+	assert.Equal(t, map[string]bool{"email": true}, past, "a re-added column takes a new number, and the drop gives none back")
+
+	past, _ = planner.ColumnsPastLimit(ops("ALTER TABLE events DROP COLUMN email"), live, 0)
+	assert.Nil(t, past)
+}
+
+// A refused NOT NULL column whose statement never spells NOT NULL takes it
+// from its type, a domain, so the refusal names that type: the manual
+// paths of a spelled NOT NULL do not exist for it. A spelled NOT NULL or an
+// inline PRIMARY KEY names no type.
+func TestClassifyNamesTheTypeANotNullColumnTakesItsNotNullFrom(t *testing.T) {
+	for sql, want := range map[string]string{
+		"ALTER TABLE customers ADD COLUMN tier tier_required":                  `"tier_required"`,
+		"ALTER TABLE customers ADD COLUMN tier billing.tier_required":          `"billing"."tier_required"`,
+		`ALTER TABLE customers ADD COLUMN tier "Billing"."tier.req"`:           `"Billing"."tier.req"`,
+		"ALTER TABLE customers ADD COLUMN tier billing.tier_required NOT NULL": "",
+		"ALTER TABLE customers ADD COLUMN tier text NOT NULL":                  "",
+		"ALTER TABLE customers ADD COLUMN tier bigint PRIMARY KEY":             "",
+	} {
+		facts := planner.Facts{
+			NullFilledColumns: map[string]bool{"tier": true},
+			ColumnTypes:       map[string]string{"id": "bigint", "email": "text"},
+			AddColumnProofs:   map[string]statement.AddColumnProof{"tier": statement.AddColumnInPlace},
+		}
+		d := classifyWithFacts(t, sql, facts)
+		assert.Equal(t, planner.ReasonNotNullWithoutDefault, d.Reason, sql)
+		assert.Equal(t, want, d.NotNullFromType, sql)
+	}
+	assert.Equal(t, `the column's type, "billing"."tier_required", is a domain that makes it NOT NULL, so the column needs a default, `+
+		"and with one PostgreSQL rewrites the table to check every row against the domain; "+
+		"add the column with the type the domain is defined over instead (for a domain over another domain, the first type in the chain that is not a domain), "+
+		"with NOT NULL and a constant DEFAULT if a domain in the chain declares NOT NULL, "+
+		"and add each CHECK the chain declares as NOT VALID, then VALIDATE CONSTRAINT",
+		planner.NotNullFromTypeHelp(`"billing"."tier_required"`))
+}
+
+// An added column of a domain with constraints rewrites the table whatever
+// its default, and the decision names the domain so the help can point at
+// its base type.
+func TestClassifyNamesTheConstrainedTypeAnAddedColumnRewritesFor(t *testing.T) {
+	for sql, want := range map[string]string{
+		"ALTER TABLE customers ADD COLUMN qty positive_qty DEFAULT 1":         `"positive_qty"`,
+		"ALTER TABLE customers ADD COLUMN qty billing.positive_qty DEFAULT 1": `"billing"."positive_qty"`,
+	} {
+		facts := planner.Facts{
+			ColumnTypes:     map[string]string{"id": "bigint", "email": "text"},
+			AddColumnProofs: map[string]statement.AddColumnProof{"qty": statement.AddColumnTypeRewrites},
+		}
+		d := classifyWithFacts(t, sql, facts)
+		assert.Equal(t, planner.ReasonTypeRewrite, d.Reason, sql)
+		assert.Equal(t, want, d.ConstrainedType, sql)
+	}
+	d := classifyWithFacts(t, "ALTER TABLE customers ADD COLUMN qty int DEFAULT 1", planner.Facts{
+		ColumnTypes:     map[string]string{"id": "bigint", "email": "text"},
+		AddColumnProofs: map[string]statement.AddColumnProof{"qty": statement.AddColumnInPlace},
+	})
+	assert.Empty(t, d.ConstrainedType, "a column added in place names no constrained type")
+}
+
 // The columns whose rows may be left NULL are the ones added with no
 // DEFAULT of their own that the table does not already have, NOT NULL or
 // not, since a domain or an inline PRIMARY KEY can make a column NOT NULL
@@ -1648,7 +1849,153 @@ func TestReasonsVocabularyPinned(t *testing.T) {
 		planner.ReasonDependentGeneratedColumn,
 		planner.ReasonPartitionKey,
 		planner.ReasonNotNullWithoutDefault,
+		planner.ReasonColumnLimit,
 		planner.ReasonCascadingDrop,
 		planner.ReasonUnsupportedOperation,
 	}, planner.Reasons())
+}
+
+// The manual path for a blocking view names everything a dropped view
+// loses, so a consumer that reads the lists to word the path in its own
+// language gives the same complete list.
+func TestViewsHelpNamesEveryViewLoss(t *testing.T) {
+	d := planner.Decision{
+		DependentViews:             []string{`"app"."v"`, `"app"."mv"`},
+		DependentMaterializedViews: []string{`"app"."mv"`},
+		DependentFix:               planner.DependentFixRecreateAroundChange,
+	}
+	help := d.ViewsHelp()
+	for _, loss := range append(planner.ViewLosses(), planner.MaterializedViewLosses()...) {
+		assert.Contains(t, help, loss.Phrase(), loss)
+	}
+}
+
+// What a dropped view loses is a contract a consumer maps by token, so
+// adding, removing, or renaming one is a visible change here, and so is
+// rewording the phrase a token renders as.
+func TestViewLossesVocabularyPinned(t *testing.T) {
+	assert.Equal(t, []planner.ViewLoss{
+		planner.ViewLossGrants,
+		planner.ViewLossComment,
+		planner.ViewLossOwner,
+		planner.ViewLossOptions,
+		planner.ViewLossRules,
+		planner.ViewLossInsteadOfTriggers,
+		planner.ViewLossColumnDefaults,
+	}, planner.ViewLosses())
+	assert.Equal(t, []planner.ViewLoss{planner.ViewLossIndexes}, planner.MaterializedViewLosses())
+	for loss, phrase := range map[planner.ViewLoss]string{
+		planner.ViewLossGrants:            "grants",
+		planner.ViewLossComment:           "comment",
+		planner.ViewLossOwner:             "owner",
+		planner.ViewLossOptions:           "options such as security_barrier",
+		planner.ViewLossRules:             "rules",
+		planner.ViewLossInsteadOfTriggers: "INSTEAD OF triggers",
+		planner.ViewLossColumnDefaults:    "column defaults",
+		planner.ViewLossIndexes:           "indexes",
+	} {
+		assert.Equal(t, phrase, loss.Phrase(), loss)
+	}
+}
+
+// An added column that is not generated, and a new table, name the
+// publications that send them and the slots that may read them; no other
+// operation does, and none changes the route.
+func TestClassifyNamesThePublicationsANewColumnReaches(t *testing.T) {
+	publishing := preflight.Publishing{Publications: []string{`"pub_all"`}, Slots: []string{`"sub_orders"`}}
+	facts := planner.Facts{
+		ColumnTypes: map[string]string{"id": "bigint", "status": "text"},
+		Publishing:  publishing,
+	}
+	for sql, reached := range map[string]bool{
+		"ALTER TABLE orders ADD COLUMN placed date":                                            true,
+		"ALTER TABLE orders ADD COLUMN placed date NOT NULL DEFAULT '2026-01-01'":              true,
+		"ALTER TABLE orders ADD COLUMN total numeric GENERATED ALWAYS AS (id * 2) STORED":      false,
+		"CREATE TABLE refunds (id bigint PRIMARY KEY)":                                         true,
+		"ALTER TABLE orders DROP COLUMN status":                                                false,
+		"ALTER TABLE orders ALTER COLUMN status TYPE varchar(16)":                              false,
+		"CREATE INDEX CONCURRENTLY orders_status_idx ON orders (status)":                       false,
+		"ALTER TABLE orders ADD CONSTRAINT orders_status_check CHECK (status <> '') NOT VALID": false,
+	} {
+		d := classifyWithFacts(t, sql, facts)
+		if reached {
+			assert.Equal(t, publishing.Publications, d.ReplicatingPublications, sql)
+			assert.Equal(t, publishing.Slots, d.ReplicationSlots, sql)
+		} else {
+			assert.Empty(t, d.ReplicatingPublications, sql)
+			assert.Empty(t, d.ReplicationSlots, sql)
+		}
+		assert.Equal(t, classifyWithFacts(t, sql, planner.Facts{ColumnTypes: facts.ColumnTypes}).Route, d.Route, sql)
+	}
+
+	// A publication that sends stored generated columns sends an added
+	// one, and only those publications are named for it.
+	facts.Publishing.Publications = []string{`"pub_all"`, `"pub_generated"`}
+	facts.Publishing.GeneratedPublications = []string{`"pub_generated"`}
+	d := classifyWithFacts(t, "ALTER TABLE orders ADD COLUMN total numeric GENERATED ALWAYS AS (id * 2) STORED", facts)
+	assert.Equal(t, []string{`"pub_generated"`}, d.ReplicatingPublications)
+	assert.Equal(t, publishing.Slots, d.ReplicationSlots)
+}
+
+// On a table a logical replication subscription writes, a change that
+// leaves the table unable to take what the publisher sends names the
+// subscription as stopped, and one that adds a rule a later row can break
+// names it as one that row can stall. Neither changes the route. Under
+// ONLY, a subscription that writes only a table below does not count, and
+// a foreign key, which a subscriber's apply worker never checks, names
+// nothing.
+func TestClassifyNamesTheSubscriptionsAChangeStops(t *testing.T) {
+	sub := []string{`"sub_orders"`}
+	facts := planner.Facts{
+		ColumnTypes:   map[string]string{"id": "bigint", "status": "text", "kind": "text"},
+		Subscriptions: preflight.Subscriptions{Tree: sub, Own: sub},
+	}
+	for sql, want := range map[string]struct{ stops, mayStall []string }{
+		"ALTER TABLE orders DROP COLUMN status":                                                     {stops: sub},
+		"ALTER TABLE orders ALTER COLUMN status TYPE varchar(16)":                                   {stops: sub},
+		"ALTER TABLE orders ALTER COLUMN status SET NOT NULL":                                       {stops: sub},
+		"ALTER TABLE orders ADD COLUMN placed date NOT NULL":                                        {stops: sub},
+		"ALTER TABLE orders ADD COLUMN placed date NOT NULL DEFAULT '2026-01-01'":                   {},
+		"ALTER TABLE orders ADD COLUMN placed date":                                                 {},
+		"ALTER TABLE orders ADD COLUMN code text UNIQUE":                                            {mayStall: sub},
+		"ALTER TABLE orders ADD CONSTRAINT orders_kind_key UNIQUE (kind)":                           {mayStall: sub},
+		"ALTER TABLE orders ADD CONSTRAINT orders_kind_check CHECK (kind <> '')":                    {mayStall: sub},
+		"ALTER TABLE orders ADD CONSTRAINT orders_kind_key UNIQUE USING INDEX kix":                  {},
+		"ALTER TABLE orders ADD CONSTRAINT orders_id_fkey FOREIGN KEY (id) REFERENCES parents (id)": {},
+		"CREATE UNIQUE INDEX CONCURRENTLY orders_kind_key ON orders (kind)":                         {mayStall: sub},
+		"CREATE INDEX CONCURRENTLY orders_kind_idx ON orders (kind)":                                {},
+		"ALTER TABLE orders RENAME COLUMN status TO state":                                          {stops: sub},
+		"ALTER TABLE orders RENAME TO purchases":                                                    {stops: sub},
+		"ALTER TABLE orders SET SCHEMA archive":                                                     {stops: sub},
+		"ALTER TABLE orders ALTER COLUMN status TYPE varchar(16) USING status::varchar(16)":         {stops: sub},
+		"ALTER TABLE orders ADD COLUMN ref bigint PRIMARY KEY":                                      {stops: sub},
+	} {
+		d := classifyWithFacts(t, sql, facts)
+		assert.Equal(t, want.stops, d.StopsSubscriptions, sql)
+		assert.Equal(t, want.mayStall, d.MayStallSubscriptions, sql)
+		assert.Equal(t, classifyWithFacts(t, sql, planner.Facts{ColumnTypes: facts.ColumnTypes}).Route, d.Route, sql)
+	}
+
+	// A retype the planner proves a relabel to a wider type leaves the
+	// column taking every value it took before.
+	widened := classifyWithFacts(t, "ALTER TABLE orders ALTER COLUMN kind TYPE varchar(32)",
+		planner.Facts{ColumnTypes: map[string]string{"kind": "character varying(16)"}, Subscriptions: facts.Subscriptions})
+	assert.Equal(t, planner.ReasonBinaryCoercible, widened.Reason)
+	assert.Empty(t, widened.StopsSubscriptions)
+	assert.Empty(t, widened.MayStallSubscriptions)
+
+	// Dropping the index the subscriber finds rows by, or the key that
+	// owns it, stops the next UPDATE or DELETE unless the publisher sends
+	// whole rows; any other drop does not.
+	keyed := planner.Facts{ColumnTypes: facts.ColumnTypes, Subscriptions: preflight.Subscriptions{
+		Tree: sub, Own: sub, IdentityIndexes: []string{"orders_pkey"}, IdentityConstraints: []string{"orders_pkey"},
+	}}
+	assert.Equal(t, sub, classifyWithFacts(t, "ALTER TABLE orders DROP CONSTRAINT orders_pkey", keyed).StopsSubscriptions)
+	assert.Equal(t, sub, classifyWithFacts(t, "DROP INDEX CONCURRENTLY orders_pkey", keyed).StopsSubscriptions)
+	assert.Empty(t, classifyWithFacts(t, "ALTER TABLE orders DROP CONSTRAINT orders_kind_key", keyed).StopsSubscriptions)
+	assert.Empty(t, classifyWithFacts(t, "DROP INDEX CONCURRENTLY orders_kind_idx", keyed).StopsSubscriptions)
+
+	below := planner.Facts{ColumnTypes: facts.ColumnTypes, Subscriptions: preflight.Subscriptions{Tree: sub}}
+	assert.Equal(t, sub, classifyWithFacts(t, "ALTER TABLE orders DROP COLUMN status", below).StopsSubscriptions)
+	assert.Empty(t, classifyWithFacts(t, "ALTER TABLE ONLY orders DROP COLUMN status", below).StopsSubscriptions)
 }

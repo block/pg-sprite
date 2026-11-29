@@ -58,7 +58,9 @@ func ExecuteIndexRename(ctx context.Context, pool *pgxpool.Pool, pt preflight.Pr
 // in the same transaction, each attempt also refuses with
 // ErrRenamedIndexDrift unless the index is valid and still has
 // renames.Def, so an index replaced under the same name since planning is
-// not given the desired name. A statement that does not rename
+// not given the desired name. A partitioned index's partition indexes that
+// carry the name the partitioned index build derived from the old name are
+// renamed with it, in the same transaction (see renamePartitionIndexes). A statement that does not rename
 // renames.Index is refused as an invariant violation before anything runs.
 func ExecutePlannedIndexRenameWithProgress(ctx context.Context, pool *pgxpool.Pool, pt preflight.PreflightedTable, st statement.Statement, b Budget, retry RetryPolicy, renames schemadiff.IndexRename, tracker *progress.Tracker) (err error) {
 	if tracker == nil {
@@ -129,7 +131,13 @@ func executeIndexRename(ctx context.Context, pool *pgxpool.Pool, pt preflight.Pr
 			return err
 		}
 		after := func(ctx context.Context, tx pgx.Tx) error {
-			return refuseRenamedOtherRelation(ctx, tx, pt, rel, st.RenamedTo(), checked)
+			if err := refuseRenamedOtherRelation(ctx, tx, pt, rel, st.RenamedTo(), checked); err != nil {
+				return err
+			}
+			if renames == nil {
+				return nil
+			}
+			return renamePartitionIndexes(ctx, tx, checked, rel.Name, st.RenamedTo())
 		}
 		return executeBoundedAttemptAs(ctx, pool, st, b, AttemptSearchPath(pt.Schema(), nil), "", before, after)
 	}, sleepContext, func(attempt int) {

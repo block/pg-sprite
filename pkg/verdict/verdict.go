@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/block/pg-sprite/pkg/preflight"
 	"github.com/block/pg-sprite/pkg/refusal"
 	"github.com/block/pg-sprite/pkg/suggest"
 )
@@ -529,18 +530,31 @@ const (
 	// decode.SlotLagWALRetainedHardLimit's.
 	CauseSlotLagWALRetainedHardLimit Cause = "wal-retained-hard-limit"
 	// CauseChangedForeignKey: under ReasonDeclarativeForeignKey, the plan
-	// drops a foreign key it changes under the same name before the new key
-	// is added, because the two cannot share one statement: the table is
-	// partitioned, or the plan also retypes a column or drops one beside an
-	// added column that may rewrite the table. Declaring the
-	// changed key under a new name adds it before the old one is dropped.
+	// drops a foreign key it changes under the same name on a partitioned
+	// table before the new key is added, because the server refuses a
+	// NOT VALID foreign key there and the two cannot share one statement.
+	// Declaring the changed key under a new name adds it before the old one
+	// is dropped.
 	CauseChangedForeignKey Cause = "changed-foreign-key"
+	// CauseColumnFirstForeignKey: under ReasonDeclarativeForeignKey, the plan
+	// drops a foreign key ahead of the key it adds or validates because it
+	// also retypes a column, or drops one beside an added column that may
+	// rewrite the table, and such a plan runs its drops first. A new name for
+	// the key does not help; applying the column change on its own first,
+	// and the foreign key change after it, does.
+	CauseColumnFirstForeignKey Cause = "column-first-foreign-key"
 	// CauseUndeclarableForeignKey: under ReasonDeclarativeForeignKey, the
 	// plan drops a live foreign key a desired file cannot declare, one into
 	// another schema or one from a table to itself through a standalone
 	// unique index, so the diff plans its drop whatever the file says. The
 	// imperative front door removes it.
 	CauseUndeclarableForeignKey Cause = "undeclarable-foreign-key"
+	// CausePinnedRefusedPreview: under ReasonPlanFingerprintMismatch, the
+	// pinned fingerprint is the one a desired-state dry run gives its refused
+	// preview of a destructive plan, which no run executes. Nothing changed
+	// since the review; the operator pinned the wrong value, and the detail
+	// names the plan's own fingerprint to pin instead.
+	CausePinnedRefusedPreview Cause = "pinned-refused-preview"
 )
 
 // Verdict is the structured outcome of one migrate invocation.
@@ -608,14 +622,27 @@ type Verdict struct {
 	Table string `json:"table,omitempty"`
 	// Detail is the human explanation: why refused, or what committed.
 	Detail string `json:"detail,omitempty"`
+	// Causes is set on a copy-and-swap-refused verdict the route's
+	// preflight refused for the table's shape: every shape cause the table
+	// has, in the order the preflight decides them, so the first is Cause
+	// and carries Class. One run reports them all, each with the objects
+	// behind it and one next step. Empty for every other verdict, an
+	// environment refusal of the same route included.
+	Causes []RefusalCause `json:"causes,omitempty"`
 	// WritesBlocked is true on an executed, failed, or refused copy-and-swap
 	// verdict whose run blocked the table's writes (offline mode,
 	// --block-writes): the write fence went on, and every write that reached
-	// it was refused with SQLSTATE 55006. On a failed verdict it is set only
-	// when the fence went on, and Detail says whether it still stands; on a
-	// refused verdict it is set only when the stopped run's fence still
-	// stands. A blocked-writes run that stopped before its fence went on
-	// reports false, since the table kept taking writes. False for every
+	// it was refused with SQLSTATE 55006. On a failed verdict it is set when
+	// the stopped run's fence still stands, read from the catalog after the
+	// stop, or when the run was abandoned after its fence went on, which
+	// Detail says took it off again; on a refused verdict it is set only
+	// when the catalog shows the stopped run's fence still standing. A
+	// blocked-writes run that stopped before its fence went on reports
+	// false, since the table kept taking writes, and so does one whose
+	// checkpoint row remains with no fence standing — the table dropped and
+	// created again, or the fence dropped or disabled by hand — since the
+	// table takes writes. A catalog read that fails after the stop reports
+	// the fence, and its error rides with the verdict. False for every
 	// other verdict, including a live run's.
 	WritesBlocked bool `json:"writes_blocked,omitempty"`
 	// SwapLSN is set on an executed-via-copy-and-swap verdict whose run
@@ -639,6 +666,14 @@ type Verdict struct {
 	// committed makes no pass, and an empty table has nothing to compare —
 	// and for every other verdict.
 	Verification *Verification `json:"verification,omitempty"`
+	// RetainedTable is set on an executed-via-copy-and-swap verdict whose
+	// run kept the retained source (--keep-old, CopySwapOptions.KeepOld):
+	// the name the source table bears after the swap, schema-qualified with
+	// every identifier quoted, as DROP TABLE takes it (for example
+	// "public"."_pgsprite_c74da4a21f58f903_old"). Dropping it ends the
+	// rollback window. Empty for every other verdict, including a run that
+	// dropped the retained source.
+	RetainedTable string `json:"retained_table,omitempty"`
 	// SlotLag is set on a failed verdict coded slot-lag-exceeded that
 	// carries the slot's reading at the stop: the slot, its measures, the
 	// ceiling it crossed, and the ceiling a resume is suggested to run
@@ -741,6 +776,24 @@ type Verdict struct {
 	// the plan report's partition-key decision carries. Empty for every
 	// other verdict.
 	PartitionKeyTables []string `json:"partition_key_tables,omitempty"`
+	// NotNullFromType is the added column's type, as the statement spells
+	// it with every identifier quoted, when a not-null-without-default
+	// refusal's column is NOT NULL only because that type, a domain, makes
+	// it so. The same value the plan report's refused decision carries.
+	// Empty for every other verdict.
+	NotNullFromType string `json:"not_null_from_type,omitempty"`
+	// ConstrainedType is the added column's type, as the statement spells
+	// it with every identifier quoted, when a backend-unavailable refusal
+	// is forced by adding a column of a domain with constraints, which
+	// PostgreSQL checks against every row by rewriting the table. The same
+	// value the plan report's type-rewrite decision carries. Empty for
+	// every other verdict.
+	ConstrainedType string `json:"constrained_type,omitempty"`
+	// ColumnLimit is how many column numbers the table had free before a
+	// column-limit refusal's change, and the tables that have used the
+	// most numbers: the ones to rebuild. The same value the plan report's
+	// column-limit decision carries. Nil for every other verdict.
+	ColumnLimit *preflight.ColumnNumbers `json:"column_limit,omitempty"`
 	// ExecutedSQL is the ordered SQL the engine actually ran and committed.
 	// On an executed verdict it is the substituted safer native sequence
 	// (empty when the submitted form ran as-is — a non-empty value is what
@@ -768,12 +821,29 @@ type Verdict struct {
 	// StatementTimeout is the explicit statement execution budget.
 	StatementTimeout string `json:"statement_timeout,omitempty"`
 	// StatisticsRefresh reports the ANALYZE a committed type change owes
-	// the planner; nil when the statement retyped no column.
+	// the planner, and on a copy-and-swap verdict the ANALYZE of the new
+	// table the run made before its swap; nil when a native statement
+	// retyped no column, and when a copy-and-swap run only finished a swap
+	// an earlier run made.
 	StatisticsRefresh *StatisticsRefresh `json:"statistics_refresh,omitempty"`
 	// IndexUsage is the live usage evidence of the index a destructive-change
 	// refusal of an accepted DROP INDEX would have dropped; nil for every
 	// other verdict.
 	IndexUsage *IndexUsage `json:"index_usage,omitempty"`
+}
+
+// RefusalCause is one of several causes behind a refusal: its typed cause,
+// the routing class that cause declares, the fact behind it, and what the
+// operator does about it.
+type RefusalCause struct {
+	// Cause is the typed cause, in the vocabulary of Verdict.Cause.
+	Cause Cause `json:"cause"`
+	// Class is the routing class the cause declares.
+	Class Class `json:"class"`
+	// Detail is the fact behind the cause, naming the objects involved.
+	Detail string `json:"detail"`
+	// NextStep is the one thing the operator does about the cause.
+	NextStep string `json:"next_step"`
 }
 
 // RefusedStatement is one statement a desired file refused and where it
@@ -898,13 +968,16 @@ func (u IndexUsage) Summary() string {
 	return s
 }
 
-// StatisticsRefresh is the outcome of re-analyzing a table after a
-// committed type change, which deletes the retyped columns' planner
-// statistics. The change stays committed whether or not the refresh ran,
-// so a refresh still owed leaves the verdict executed and names the
-// ANALYZE to run.
+// StatisticsRefresh is the outcome of analyzing a table a committed change
+// left without planner statistics: a native type change, which deletes the
+// retyped columns' statistics, or a copy-and-swap, whose swapped-in table
+// is a new relation with none of its own. The change stays committed
+// whether or not the refresh ran, so a refresh still owed leaves the
+// verdict executed and names the ANALYZE to run.
 type StatisticsRefresh struct {
 	// Columns are the columns the statement retyped, in statement order.
+	// On a copy-and-swap verdict the ANALYZE covers every column of the
+	// new table, and Columns is empty for a statement that retyped none.
 	Columns []string `json:"columns"`
 	// Refreshed reports that the ANALYZE committed.
 	Refreshed bool `json:"refreshed"`
@@ -963,7 +1036,9 @@ func (v Verdict) String() string {
 	if v.Cause != CauseNone {
 		fmt.Fprintf(&b, "\n  cause:     %s", v.Cause)
 	}
-	fmt.Fprintf(&b, "\n  statement: %s", v.Statement)
+	if v.Statement != "" {
+		fmt.Fprintf(&b, "\n  statement: %s", v.Statement)
+	}
 	if v.Attempts > 0 {
 		fmt.Fprintf(&b, "\n  attempts:  %d", v.Attempts)
 	}

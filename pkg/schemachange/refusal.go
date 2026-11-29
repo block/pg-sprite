@@ -137,21 +137,27 @@ const (
 	// CauseSchemaDrift means the source's or the shadow's introspected model
 	// no longer matches the fingerprint the build recorded (ST-5): a
 	// column, constraint, index, storage parameter, or column-owned
-	// sequence declaration was added, dropped, or changed since.
+	// sequence declaration was added, dropped, or changed since. From
+	// Runner.Run the error also carries a *StandingRunError (errors.As)
+	// naming what the stopped run leaves.
 	CauseSchemaDrift RefusalCause = "cutover-schema-drift"
 	// CauseFidelityDrift means the source's or the shadow's metadata — owner,
 	// grants, policies, comment, replica identity, statistics targets,
 	// unvalidated checks, or identity columns and their sequences —
-	// no longer matches the snapshot the build recorded (ST-5).
+	// no longer matches the snapshot the build recorded (ST-5). From
+	// Runner.Run the error also carries a *StandingRunError (errors.As)
+	// naming what the stopped run leaves.
 	CauseFidelityDrift RefusalCause = "cutover-fidelity-drift"
 	// CauseIndexInvalid means a shadow index has pg_index.indisvalid false
 	// (ST-5): swapping it in would put an index the planner never uses
 	// under the user's name.
 	CauseIndexInvalid RefusalCause = "cutover-index-invalid"
 	// CauseNameTaken means a name cutover must assign is already worn
-	// (D8): a derived _old name by a relation or statistics object in the
-	// schema, or a source dependent's name by a shadow constraint that is
-	// not the one being renamed to it.
+	// (D8): a derived _old name by a relation in the table's schema or by
+	// a statistics object in the schema the object it names lives in, the
+	// shadow name of a statistics copy the swap moves into another schema
+	// by an object already there, or a source dependent's name by a shadow
+	// constraint that is not the one being renamed to it.
 	CauseNameTaken RefusalCause = "cutover-name-taken"
 	// CauseSwapMismatch means the catalog, re-read inside the swap
 	// transaction after the renames and handoffs, does not show what the
@@ -195,17 +201,45 @@ const (
 	// CauseResumeRowMismatch means the checkpoint row handed to a resume
 	// does not describe the proven target and built shadow (ST-2): it is
 	// keyed on another table, names another shadow or slot, or carries the
-	// fingerprints of another statement.
+	// fingerprints of another statement than the shadow embodies.
 	CauseResumeRowMismatch RefusalCause = "resume-row-mismatch"
+	// CauseResumeSourceChanged means the checkpoint row handed to a
+	// resume (Runner.Run or Reconciler.Reconcile) still describes the
+	// shadow under its name, but the source no longer matches what the row
+	// recorded of it (ST-2): another relation bears its name with the same
+	// model, as when the table is dropped and created again, or its
+	// introspected model differs from the source fingerprint — a column, constraint,
+	// index, storage parameter, or column-owned sequence declaration was
+	// added, dropped, or changed — or its metadata differs from the
+	// source's fidelity snapshot in the row's proof, since the build, by
+	// something other than the engine. The
+	// shadow no longer embodies the statement against this source, so the
+	// run cannot resume; it is started over (RunOptions.Restart) or
+	// discarded (Runner.Discard). Nothing is written, and the refusal
+	// wraps a *StandingRunError naming what the stopped run leaves.
+	// Runner.DiscardGone refuses with it too when no relation bears the
+	// row's table name but the source, by the OID the row's proof records,
+	// stands under another name: it was renamed or moved, not dropped, and
+	// keeps whatever the run left on it. Nothing is dropped.
+	CauseResumeSourceChanged RefusalCause = "resume-source-changed"
 	// CauseResumeRowDecoding means the checkpoint row handed to a resume
-	// was written by the other kind of run (ST-3): the quiesced runner was
-	// handed a row that names a slot or publication, or is in a phase only
-	// a run that decodes WAL enters; or the live runner was handed a row
-	// that names no slot. Continuing a decoding row without its slot would
-	// leave the slot as nobody's and the changes it carried unapplied, and
-	// a quiesced row names no position a stream could start from, so the
-	// row is refused either way.
+	// is one neither kind of run writes (ST-3): it names a slot without a
+	// publication or a publication without a slot, or it names neither
+	// and stands in a phase only a run that decodes WAL enters. Nothing
+	// says which kind of run made it, so neither continues it. A row the
+	// other kind of run wrote is CauseResumeModeMismatch.
 	CauseResumeRowDecoding RefusalCause = "resume-row-decoding"
+	// CauseResumeModeMismatch means the checkpoint row handed to a resume
+	// was written by the other kind of run (ST-3): the quiesced runner was
+	// handed a row that names a slot and publication, a live run's; or the
+	// live runner was handed a row that names neither, a quiesced run's,
+	// whose source the stopped run left fenced. Continuing a decoding row
+	// without its slot would leave the slot as nobody's and the changes it
+	// carried unapplied, and a quiesced row names no position a stream
+	// could start from, so the row is refused either way and nothing is
+	// written. The stopped run is finished by a run of its own kind, or
+	// discarded (Runner.Discard).
+	CauseResumeModeMismatch RefusalCause = "resume-mode-mismatch"
 	// CauseShadowUnrecorded means a relation already bears the target's
 	// derived shadow name while no checkpoint row records a run for the
 	// target (ST-2). The row is the only record of which statement a shadow
@@ -316,7 +350,9 @@ func RefusalCauses() []RefusalCause {
 		CauseRestartSwapCommitted,
 		CauseFinishAdmissionStale,
 		CauseResumeRowMismatch,
+		CauseResumeSourceChanged,
 		CauseResumeRowDecoding,
+		CauseResumeModeMismatch,
 		CauseShadowUnrecorded,
 		CauseResumeShadowGone,
 		CauseResumeSlotForeign,
@@ -360,9 +396,9 @@ func (c RefusalCause) Invariant() string {
 		return "LK-4"
 	case CauseResumeTerminal, CauseResumeSlotHeld:
 		return "ST-4"
-	case CauseResumeRowMismatch, CauseShadowUnrecorded, CauseResumeShadowGone:
+	case CauseResumeRowMismatch, CauseResumeSourceChanged, CauseShadowUnrecorded, CauseResumeShadowGone:
 		return "ST-2"
-	case CauseResumeSlotForeign, CauseResumeRowDecoding, CauseResumeSlotBacklog:
+	case CauseResumeSlotForeign, CauseResumeRowDecoding, CauseResumeModeMismatch, CauseResumeSlotBacklog:
 		return "ST-3"
 	default:
 		return ""
@@ -372,8 +408,9 @@ func (c RefusalCause) Invariant() string {
 // Class is the routing class of the cause, from docs/refusal-classes.md:
 // what kind of boundary the importer is looking at. A cause that describes
 // a lock, a proof, a relation, a slot, or a row whose state moved under the
-// operation is environmental — state outside the engine stopped a
-// supportable change. A statement the engine declines to carry as written
+// operation, or a stopped run of the other kind that holds the table, is
+// environmental — state outside the engine stopped a supportable change.
+// A statement the engine declines to carry as written
 // — a conversion the copy cannot reproduce, a re-added or new column it
 // cannot fill, a new identity or sequence the swap cannot carry — is a capability
 // boundary. Every other cause is an invariant violation: an
@@ -392,8 +429,9 @@ func (c RefusalCause) Class() refusal.Class {
 		CauseShadowOwner, CauseForeignRelation, CauseIdentityHandoff, CauseDrainDeferred,
 		CauseRelationReplaced, CauseSchemaDrift, CauseFidelityDrift, CauseIndexInvalid,
 		CauseNameTaken, CauseOutcomeAmbiguous, CauseCutoverUnfenced, CauseShadowUnrecorded,
-		CauseResumeShadowGone, CauseResumeSlotForeign, CauseResumeSlotHeld, CauseResumeSlotBacklog,
-		CauseRestartSwapCommitted, CauseCopyConversionDrift, CauseFinishAdmissionStale:
+		CauseResumeShadowGone, CauseResumeSourceChanged, CauseResumeSlotForeign, CauseResumeSlotHeld, CauseResumeSlotBacklog,
+		CauseRestartSwapCommitted, CauseCopyConversionDrift, CauseFinishAdmissionStale,
+		CauseResumeModeMismatch:
 		return refusal.ClassEnvironmental
 	case CauseStatementConversion, CauseStatementReadd, CauseStatementNewColumn, CauseStatementNewSequence:
 		return refusal.ClassCapabilityBoundary

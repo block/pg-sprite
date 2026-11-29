@@ -99,9 +99,15 @@ var schemaSeq atomic.Int64
 
 // NewDatabase creates a unique throwaway database on the server at serverURL,
 // sets it up for cleanup, and returns a URL that connects to it. Throwaway
-// schemas do not isolate pg_stat_activity, so a test that must observe an
-// exact session set (e.g. none) on a shared server gets a database of its
-// own. serverURL must be in URL form (postgres://...), which StartPostgres
+// schemas do not isolate pg_stat_activity or the system catalogs, so a
+// test on a shared server gets a database of its own when it must observe
+// an exact session set (e.g. none), or when it plans a change whose
+// preflight probe creates a temporary table under a lock_timeout too short
+// to wait out another package's catalog churn, such as an ADD COLUMN. A
+// test that runs CREATE INDEX CONCURRENTLY itself needs one too: the build
+// waits for every older snapshot in its database, which another package's
+// open transactions can hold past the pool's lock_timeout.
+// serverURL must be in URL form (postgres://...), which StartPostgres
 // always returns.
 func NewDatabase(t *testing.T, serverURL string) string {
 	t.Helper()
@@ -112,10 +118,29 @@ func NewDatabase(t *testing.T, serverURL string) string {
 // given server encoding (e.g. "SQL_ASCII") under the C locale, for tests
 // whose subject is how the engine treats the bytes a database stores.
 // template0 is the template, as a server encoding other than the
-// cluster's requires.
+// cluster's requires. From PostgreSQL 15 the libc locale provider is named
+// too: a cluster initialized with ICU passes that provider on by default,
+// and ICU refuses encodings such as SQL_ASCII.
 func NewDatabaseWithEncoding(t *testing.T, serverURL, encoding string) string {
 	t.Helper()
-	return newDatabase(t, serverURL, " ENCODING "+quoteLiteral(encoding)+" LC_COLLATE 'C' LC_CTYPE 'C' TEMPLATE template0")
+	options := " ENCODING " + quoteLiteral(encoding) + " LC_COLLATE 'C' LC_CTYPE 'C' TEMPLATE template0"
+	if serverVersionNum(t, serverURL) >= 150000 {
+		options += " LOCALE_PROVIDER libc"
+	}
+	return newDatabase(t, serverURL, options)
+}
+
+// serverVersionNum returns the server_version_num of the server serverURL
+// connects to.
+func serverVersionNum(t *testing.T, serverURL string) int {
+	t.Helper()
+	conn, err := pgx.Connect(t.Context(), serverURL)
+	require.NoError(t, err, "connect to read the server version")
+	defer func() { require.NoError(t, conn.Close(context.WithoutCancel(t.Context())), "close version connection") }()
+	var version int
+	require.NoError(t, conn.QueryRow(t.Context(), "SELECT pg_catalog.current_setting('server_version_num')::int").Scan(&version),
+		"read server_version_num")
+	return version
 }
 
 // NewDatabaseFromTemplate is NewDatabase for a database cloned from the
@@ -182,7 +207,10 @@ func NewCatalogShadowingPool(t *testing.T, serverURL, schema string) *pgxpool.Po
 
 // NewSchema creates a unique throwaway schema on pool, sets it up for
 // cleanup, and returns its name. Tests qualify their objects with it so
-// parallel tests on one container never collide.
+// parallel tests on one container never collide. A schema isolates objects,
+// not sessions: pg_stat_activity spans the server, so a test that waits on
+// another session's lock wait names the session holding the lock
+// (BlockedBy) rather than matching statement text.
 func NewSchema(t *testing.T, pool *pgxpool.Pool) string {
 	t.Helper()
 	name := fmt.Sprintf("t_%d_%d", os.Getpid(), schemaSeq.Add(1))

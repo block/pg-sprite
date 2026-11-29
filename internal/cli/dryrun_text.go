@@ -11,6 +11,7 @@ import (
 	"github.com/block/pg-sprite/pkg/planner"
 	"github.com/block/pg-sprite/pkg/router"
 	"github.com/block/pg-sprite/pkg/schemadiff"
+	"github.com/block/pg-sprite/pkg/statement"
 	"github.com/block/pg-sprite/pkg/suggest"
 	"github.com/block/pg-sprite/pkg/verdict"
 )
@@ -54,9 +55,30 @@ func writeDryRunText(out io.Writer, pal palette, report plan.Report) error {
 	w.printf("  nothing was executed\n")
 	if refused == 0 && steps > 0 && !tableMissing(report) {
 		w.entry("apply:")
-		w.printf("  re-run without --dry-run\n")
+		if routesCopySwap(report) {
+			// The dry run reached this plan with --copy-and-swap, which
+			// the re-run keeps. The route's preflight also reads the free
+			// space a dry run cannot take and, for a live run, logical
+			// decoding on the server.
+			text := fmt.Sprintf("re-run without --dry-run, adding --free-disk SIZE, the free space on the table's volume; "+
+				"the server needs logical decoding, or add --block-writes %s.%s to block the table's writes instead",
+				report.Schema, report.Table)
+			for _, line := range wrapWords(text, dryRunTextWidth-2) {
+				w.printf("  %s\n", line)
+			}
+		} else {
+			w.printf("  re-run without --dry-run\n")
+		}
 	}
 	return w.err
+}
+
+// routesCopySwap reports whether the plan runs a statement through the
+// copy-and-swap backend.
+func routesCopySwap(report plan.Report) bool {
+	return slices.ContainsFunc(report.Statements, func(ps plan.Statement) bool {
+		return ps.Disposition == router.DispositionExecute && ps.Backend == router.BackendCopyAndSwap
+	})
 }
 
 // writeDependentHelp writes the manual path for each kind of dependent
@@ -85,6 +107,33 @@ func writeDependentHelp(w *stickyWriter, d planner.Decision) {
 	help(planner.ReasonDependentGeneratedColumn, "generated column", "generated columns", d.DependentGeneratedColumns, planner.GeneratedColumnHelp)
 }
 
+// writeTriggerReads warns of each trigger whose function reads the column
+// d changes, which PostgreSQL lets the change break, and notes each whose
+// function cannot be checked.
+func writeTriggerReads(w *stickyWriter, d planner.Decision) {
+	for _, trigger := range d.TriggerReads {
+		w.diag("warning", "", fmt.Sprintf("%s — trigger %s reads the column, and PostgreSQL does not stop the change; change the trigger function first, or the trigger fails on every row it fires on", d.Operation, trigger))
+	}
+	for _, trigger := range d.UncheckedTriggers {
+		w.diag("note", "", fmt.Sprintf("trigger %s may read the column; check its function before the change", trigger))
+	}
+}
+
+// writeSubscriptions warns of the logical replication subscriptions whose
+// replication into the table d stops, and notes those whose replication a
+// row the publisher sends later can stall. PostgreSQL lets both changes
+// run; the subscriber fails only when the publisher's next change arrives.
+func writeSubscriptions(w *stickyWriter, d planner.Decision) {
+	if len(d.StopsSubscriptions) > 0 {
+		w.diag("warning", "", fmt.Sprintf("%s — replication into this table from %s stops on the first change the publisher sends that the table can no longer take; %s",
+			d.Operation, planner.DependentsPhrase("subscription", "subscriptions", d.StopsSubscriptions), planner.SubscriptionHelp(d.Kind)))
+	}
+	if len(d.MayStallSubscriptions) > 0 {
+		w.diag("note", "", fmt.Sprintf("%s — replication into this table from %s stops at the first row the publisher sends that breaks the new rule; %s",
+			d.Operation, planner.DependentsPhrase("subscription", "subscriptions", d.MayStallSubscriptions), planner.MayStallSubscriptionHelp))
+	}
+}
+
 // writeStatementDiagnostics renders one plan statement's labeled entries —
 // the statement itself, its refusal, its classifications, guidance, the
 // substitution notes, and the docs anchors — and returns the execution
@@ -100,27 +149,46 @@ func writeStatementDiagnostics(w *stickyWriter, n int, ps plan.Statement, runner
 	codes := writeRefusal(w, ps)
 	refused = len(codes) // at most one refusal code per statement
 	// Every not-null-without-default column of a statement shares one
-	// manual path, printed once after the first of them.
+	// manual path, printed once after the first of them, except a column
+	// whose type makes it NOT NULL, whose path names that type.
 	notNullHelped := false
+	columnLimitHelped := false
 	for _, d := range ps.Decisions {
 		w.diag(decisionSeverity(ps, d), string(d.Reason),
-			fmt.Sprintf("%s — %s", d.Operation, impactText(d.Reason)))
+			fmt.Sprintf("%s — %s", d.Operation, decisionImpactText(d)))
 		codes = appendCode(codes, string(d.Reason))
 		if d.ReadsInTimeZone != "" {
 			w.diag("note", "", fmt.Sprintf("%s converts each stored value in the session time zone %s", d.Operation, d.ReadsInTimeZone))
 		}
 		writeDependentHelp(w, d)
+		writeTriggerReads(w, d)
+		writeSubscriptions(w, d)
 		if len(d.PartitionKeyTables) > 0 {
 			w.diag("help", "", planner.PartitionKeyHelp)
 		}
-		if d.Reason == planner.ReasonNotNullWithoutDefault && !notNullHelped {
+		if d.ConstrainedType != "" {
+			w.diag("help", "", planner.ConstrainedTypeHelp(d.ConstrainedType))
+		}
+		writePublishing(w, d)
+		switch {
+		case d.Reason != planner.ReasonNotNullWithoutDefault:
+		case d.NotNullFromType != "":
+			w.diag("help", "", planner.NotNullFromTypeHelp(d.NotNullFromType))
+		case !notNullHelped:
 			notNullHelped = true
 			w.diag("help", "", planner.NotNullWithoutDefaultHelp)
+		}
+		if d.Reason == planner.ReasonColumnLimit && !columnLimitHelped {
+			columnLimitHelped = true
+			w.diag("help", "", planner.ColumnLimitHelp(d.ColumnLimit))
 		}
 	}
 	if ps.Destructive {
 		w.diag("warning", "destructive", "this change discards live data or structure")
 		codes = appendCode(codes, "destructive")
+		for _, note := range keeperNotes(ps) {
+			w.diag("note", "", note)
+		}
 	}
 	if unverifiedDecision(ps) {
 		w.diag("note", "", "the table was not introspected, so this is the conservative classification; with live facts the same change may classify as cheaper")
@@ -145,6 +213,36 @@ func writeStatementDiagnostics(w *stickyWriter, n int, ps plan.Statement, runner
 		}
 	}
 	return steps, refused
+}
+
+// keeperNotes names the index or key that keeps what a dropped index or
+// unique constraint gave the table: the uniqueness it enforced, the lookups
+// it answered, or both. That object is in place before the drop runs,
+// either live already or built earlier in the plan. Each name is quoted the
+// way PostgreSQL quotes it, so it can be copied into SQL.
+func keeperNotes(ps plan.Statement) []string {
+	const inPlace = ", and is in place before this drop runs"
+	unique, lookups := ps.UniquenessKeptBy, ps.LookupsKeptBy
+	if unique != "" {
+		unique = statement.QuoteIdent(unique)
+	}
+	if lookups != "" {
+		lookups = statement.QuoteIdent(lookups)
+	}
+	switch {
+	case unique != "" && unique == lookups:
+		return []string{unique + " keeps the same uniqueness and answers the same lookups" + inPlace}
+	case unique != "" && lookups != "":
+		return []string{
+			unique + " keeps the same uniqueness" + inPlace,
+			lookups + " answers the same lookups" + inPlace,
+		}
+	case unique != "":
+		return []string{unique + " keeps the same uniqueness" + inPlace}
+	case lookups != "":
+		return []string{lookups + " answers the same lookups" + inPlace}
+	}
+	return nil
 }
 
 // tableMissing reports whether the plan's target table was introspected
@@ -360,6 +458,17 @@ func substituted(ps plan.Statement) bool {
 	return len(ps.ExecSQL) > 0 && (len(ps.ExecSQL) != 1 || ps.ExecSQL[0] != ps.SQL)
 }
 
+// decisionImpactText is impactText for one decision, naming what the
+// decision's own facts let it name: a column-limit decision names the table
+// at the limit and how many numbers are left.
+func decisionImpactText(d planner.Decision) string {
+	if d.Reason == planner.ReasonColumnLimit && d.ColumnLimit != nil {
+		return "adds a column to " + planner.ColumnLimitSubject(d.ColumnLimit) +
+			"; a dropped column keeps its number until the table is rebuilt"
+	}
+	return impactText(d.Reason)
+}
+
 // impactText renders what running an operation's submitted form does to
 // the table, keyed by the planner's typed reason. An unknown reason renders
 // as itself: the typed value is the contract, the prose is display only.
@@ -405,6 +514,8 @@ func impactText(r planner.Reason) string {
 		return "changes a partition key column; PostgreSQL never retypes or drops one"
 	case planner.ReasonNotNullWithoutDefault:
 		return "adds a NOT NULL column with no default to a table that holds rows; PostgreSQL refuses this because every existing row would hold NULL"
+	case planner.ReasonColumnLimit:
+		return "adds a column to a table that has used all of PostgreSQL's column numbers; a dropped column keeps its number until the table is rebuilt"
 	case planner.ReasonCascadingDrop:
 		return "CASCADE also drops the views, row-level security policies, and other tables' foreign keys that depend on it; drop those explicitly and resubmit without CASCADE"
 	case planner.ReasonUnsupportedOperation:
@@ -421,21 +532,26 @@ func verdictText(r verdict.Reason) string {
 	case verdict.ReasonUnsupportedPartitionedParent:
 		return "the target is a partitioned table and this operation is not supported on partitioned parents"
 	case verdict.ReasonDeclarativeForeignKey:
-		return "desired-state apply does not drop this foreign key: either the file changes it under the same name on a partitioned table or in a plan that also retypes a column or drops one beside an added column that may rewrite the table, which would leave writes checked against no key until the new one is added, so declare the changed key under a new name; " +
-			"or a desired file cannot declare it, since it references another schema or its own table through a standalone unique index, so to remove it, run the statement with pg-sprite migrate --alter"
+		return "desired-state apply does not drop this foreign key. " +
+			"If the file changes it under the same name on a partitioned table, the drop would leave writes checked against no key until the new one is added, so declare the changed key under a new name; " +
+			"if the plan also retypes a column, or drops one beside an added column that may rewrite the table, it would drop this key before adding the new one, so apply the column change on its own first, then the foreign key change; " +
+			"if a desired file cannot declare it, since it references another schema or its own table through a standalone unique index, run the statement with pg-sprite migrate --alter to remove it"
 	default:
 		return string(r)
 	}
 }
 
 // foreignKeyRefusalText names the one remedy for a refused foreign-key drop
-// when the refusal's cause says which kind of drop it is, and both when it
-// does not, as for a report decoded from JSON, which carries no cause.
+// when the refusal's cause says which kind of drop it is, and every remedy when
+// it does not, as for a report from an older version that carries no cause.
 func foreignKeyRefusalText(cause verdict.Cause) string {
 	switch cause {
 	case verdict.CauseChangedForeignKey:
-		return "desired-state apply does not drop this foreign key: the file changes it under the same name on a partitioned table or in a plan that also retypes a column or drops one beside an added column that may rewrite the table, " +
+		return "desired-state apply does not drop this foreign key: the file changes it under the same name on a partitioned table, " +
 			"which would leave writes checked against no key until the new one is added, so declare the changed key under a new name"
+	case verdict.CauseColumnFirstForeignKey:
+		return "desired-state apply does not drop this foreign key: the plan changes a column too, so it would drop this key before adding the new one, " +
+			"and writes in between would be checked against no key. Apply the column change on its own first, then the foreign key change"
 	case verdict.CauseUndeclarableForeignKey:
 		return "desired-state apply does not drop this foreign key: a desired file cannot declare it, since it references another schema or its own table through a standalone unique index, " +
 			"so to remove it, run the statement with pg-sprite migrate --alter"
@@ -505,6 +621,10 @@ func refuseText(ps plan.Statement, r verdict.Reason) string {
 	if d.Reason == planner.ReasonNotNullWithoutDefault {
 		return d.Operation + " adds a NOT NULL column with no default to a table that holds rows, " +
 			"and PostgreSQL refuses it because every existing row would hold NULL"
+	}
+	if d.Reason == planner.ReasonColumnLimit {
+		return d.Operation + " adds a column to " + planner.ColumnLimitSubject(d.ColumnLimit) +
+			", and a dropped column keeps its number until the table is rebuilt"
 	}
 	return "the planner knows no safe path for " + d.Operation
 }
@@ -596,4 +716,22 @@ func wrapWords(text string, width int) []string {
 		lines = append(lines, line.String())
 	}
 	return lines
+}
+
+// writePublishing warns when d sends logical replication subscribers a
+// column or a table they may not have yet, naming the publications that
+// send it and the slots that may be reading them.
+func writePublishing(w *stickyWriter, d planner.Decision) {
+	if len(d.ReplicatingPublications) == 0 {
+		return
+	}
+	publications := planner.DependentsPhrase("publication", "publications", d.ReplicatingPublications)
+	slots := planner.DependentsPhrase("pgoutput slot", "pgoutput slots", d.ReplicationSlots)
+	what := fmt.Sprintf("%s sends this column to logical replication, which %s may be reading; a subscriber without the column stops at the first change that carries it",
+		publications, slots)
+	if d.Kind == statement.OpCreateTable {
+		what = fmt.Sprintf("%s publishes every new table in this schema, which %s may be reading; a subscriber without the table stops at the first change to it",
+			publications, slots)
+	}
+	w.diag("warning", "", fmt.Sprintf("%s — %s, halting every table in its subscription; %s", d.Operation, what, planner.PublishingHelp(d.Kind)))
 }

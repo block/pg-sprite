@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/block/pg-sprite/pkg/executor"
 	"github.com/block/pg-sprite/pkg/migrate"
 	"github.com/block/pg-sprite/pkg/verdict"
 )
@@ -75,12 +76,13 @@ func printedDesiredError(result migrate.DesiredResult, runErr error) error {
 }
 
 // verdictStatesError reports whether the failed verdict v already states
-// err. A slot-lag stop's detail is built from the slot's reading, which
-// its slot_lag figures carry, rather than from the error's text, and says
-// everything the error does; any other verdict states err when its detail
-// holds the text of err or of an error err wraps.
+// err. A slot-lag stop's detail is built from the slot's reading rather
+// than from the error's text, and says everything the error does, so a
+// verdict with its code or its slot_lag figures states it; any other
+// verdict states err when its detail holds the text of err or of an error
+// err wraps.
 func verdictStatesError(v verdict.Verdict, err error) bool {
-	if v.SlotLag != nil {
+	if v.SlotLag != nil || v.Code == string(executor.CodeSlotLagExceeded) {
 		return true
 	}
 	return detailStatesError(v.Detail, err)
