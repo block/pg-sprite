@@ -107,6 +107,33 @@ func writeDependentHelp(w *stickyWriter, d planner.Decision) {
 	help(planner.ReasonDependentGeneratedColumn, "generated column", "generated columns", d.DependentGeneratedColumns, planner.GeneratedColumnHelp)
 }
 
+// writeTriggerReads warns of each trigger whose function reads the column
+// d changes, which PostgreSQL lets the change break, and notes each whose
+// function cannot be checked.
+func writeTriggerReads(w *stickyWriter, d planner.Decision) {
+	for _, trigger := range d.TriggerReads {
+		w.diag("warning", "", fmt.Sprintf("%s — trigger %s reads the column, and PostgreSQL does not stop the change; change the trigger function first, or the trigger fails on every row it fires on", d.Operation, trigger))
+	}
+	for _, trigger := range d.UncheckedTriggers {
+		w.diag("note", "", fmt.Sprintf("trigger %s may read the column; check its function before the change", trigger))
+	}
+}
+
+// writeSubscriptions warns of the logical replication subscriptions whose
+// replication into the table d stops, and notes those whose replication a
+// row the publisher sends later can stall. PostgreSQL lets both changes
+// run; the subscriber fails only when the publisher's next change arrives.
+func writeSubscriptions(w *stickyWriter, d planner.Decision) {
+	if len(d.StopsSubscriptions) > 0 {
+		w.diag("warning", "", fmt.Sprintf("%s — replication into this table from %s stops on the first change the publisher sends that the table can no longer take; %s",
+			d.Operation, planner.DependentsPhrase("subscription", "subscriptions", d.StopsSubscriptions), planner.SubscriptionHelp(d.Kind)))
+	}
+	if len(d.MayStallSubscriptions) > 0 {
+		w.diag("note", "", fmt.Sprintf("%s — replication into this table from %s stops at the first row the publisher sends that breaks the new rule; %s",
+			d.Operation, planner.DependentsPhrase("subscription", "subscriptions", d.MayStallSubscriptions), planner.MayStallSubscriptionHelp))
+	}
+}
+
 // writeStatementDiagnostics renders one plan statement's labeled entries —
 // the statement itself, its refusal, its classifications, guidance, the
 // substitution notes, and the docs anchors — and returns the execution
@@ -134,12 +161,15 @@ func writeStatementDiagnostics(w *stickyWriter, n int, ps plan.Statement, runner
 			w.diag("note", "", fmt.Sprintf("%s converts each stored value in the session time zone %s", d.Operation, d.ReadsInTimeZone))
 		}
 		writeDependentHelp(w, d)
+		writeTriggerReads(w, d)
+		writeSubscriptions(w, d)
 		if len(d.PartitionKeyTables) > 0 {
 			w.diag("help", "", planner.PartitionKeyHelp)
 		}
 		if d.ConstrainedType != "" {
 			w.diag("help", "", planner.ConstrainedTypeHelp(d.ConstrainedType))
 		}
+		writePublishing(w, d)
 		switch {
 		case d.Reason != planner.ReasonNotNullWithoutDefault:
 		case d.NotNullFromType != "":
@@ -686,4 +716,22 @@ func wrapWords(text string, width int) []string {
 		lines = append(lines, line.String())
 	}
 	return lines
+}
+
+// writePublishing warns when d sends logical replication subscribers a
+// column or a table they may not have yet, naming the publications that
+// send it and the slots that may be reading them.
+func writePublishing(w *stickyWriter, d planner.Decision) {
+	if len(d.ReplicatingPublications) == 0 {
+		return
+	}
+	publications := planner.DependentsPhrase("publication", "publications", d.ReplicatingPublications)
+	slots := planner.DependentsPhrase("pgoutput slot", "pgoutput slots", d.ReplicationSlots)
+	what := fmt.Sprintf("%s sends this column to logical replication, which %s may be reading; a subscriber without the column stops at the first change that carries it",
+		publications, slots)
+	if d.Kind == statement.OpCreateTable {
+		what = fmt.Sprintf("%s publishes every new table in this schema, which %s may be reading; a subscriber without the table stops at the first change to it",
+			publications, slots)
+	}
+	w.diag("warning", "", fmt.Sprintf("%s — %s, halting every table in its subscription; %s", d.Operation, what, planner.PublishingHelp(d.Kind)))
 }

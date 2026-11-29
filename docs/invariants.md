@@ -568,7 +568,10 @@ operator, the `pg_total_relation_size(oid)` call included — a planted
 `<schema>, pg_catalog` path do not change the size it reads,
 `TestMeasureResumeHeldReadsTheRealShadowSizeUnderAPlantedSizeFunction` and
 `TestMeasureResumeHeldSizesTheShadowAloneUnderALookalikeNameEquals`, and every name in the
-query is checked qualified by `TestShadowBytesSQLQualifiesEveryName`), `pkg/migrate`
+query is checked qualified by `TestShadowBytesSQLQualifiesEveryName`; `WriteFenceStands`,
+which a stopped run's verdict and a status reader call on the caller's pool, reads the fence by
+name through `pg_catalog.to_regclass` and qualifies every name, as does the swap's by-OID read
+of the same trigger, both checked by `TestWriteFenceStateReadsQualifyEveryName`), `pkg/migrate`
 (`resolveTarget`, the unqualified-target resolve, and `lockedTable`, the accept-blocking
 acknowledgement's locked-table lookup, qualify every function, relation, type, and operator;
 `to_regclass` still resolves the bare name on the session's path, which is the caller's intent;
@@ -800,7 +803,9 @@ and rival-backend tests), so a run whose lock went to another engine cannot stam
 checkpoint over the newer engine's row; `pkg/schemachange` `Runner.Discard` takes the table's
 lock itself before it reads the row or drops anything, and a held lock refuses it at once with
 `TableLockHeldError`, touching nothing, so a discard cannot overlap a run on the table
-(`TestRunnerDiscardRefusesWhileARunHoldsTheTableLock`); `pkg/migrate` `RunRowSecurity` and
+(`TestRunnerDiscardRefusesWhileARunHoldsTheTableLock`), and `Runner.DiscardGone`, the discard
+of a table dropped after its run stopped, takes the same lock by the table's names through the
+same `underDiscardLock`; `pkg/migrate` `RunRowSecurity` and
 `RunReviewedRowSecurity` take the table's lock the same way, from `Options.Connection` proven to
 reach the pool's database, before they read the checkpoint row, and run the row security
 change under the session's `Bind` context, so a run in progress stops the change at once with
@@ -866,12 +871,23 @@ requests its lock under its lock budget once the holder is gone, and ends withou
 `executor.LingeringHolderError`, when the holder is still there, so the wait adds at most `HolderWait` to the bound
 and never queues a step behind a holder it outlasted (`pkg/executor/lock_holder_wait.go`;
 `TestExecuteNativeWaitsOutsideTheLockQueueWhileAReaderHoldsTheTable`,
-`TestExecuteNativeEndsWithoutQueueingWhenAReaderOutlastsTheWait`); `pkg/schemachange.Cutover` takes `ACCESS EXCLUSIVE` on the
-source and the shadow in one `LOCK TABLE` under the transaction's `lock_timeout`, and on
-`lock_not_available` or `deadlock_detected` rolls back and retries after a linearly growing
+`TestExecuteNativeEndsWithoutQueueingWhenAReaderOutlastsTheWait`); `pkg/schemachange.Cutover` waits
+the same way, through `executor.AwaitAccessExclusive`, before each attempt, for at most the attempt's
+`lock_timeout`, while a reader or writer holds the source or the shadow, and an attempt whose holder
+outlasts the wait requests no lock, then takes `ACCESS EXCLUSIVE` on the
+source and the shadow in one `LOCK TABLE` under the transaction's `lock_timeout`, and on a
+lingering holder, `lock_not_available`, or `deadlock_detected` rolls back and retries after a linearly growing
 backoff for a bounded number of attempts (`CutoverOptions.LockAttempts`, `LockBackoff`), then
-returns `ErrLockRetriesExhausted` with the source still live (reader-held-then-released and
-never-released tests); in `pkg/copier` and `pkg/checksum`, every statement on the caller's
+returns `ErrLockRetriesExhausted` with the source still live, naming the last holder
+(`TestCutoverWaitsOutsideTheLockQueueUntilAReaderLetsGo`,
+`TestCutoverStopsWithoutRequestingItsLockWhenAReaderOutlastsEveryAttempt`, and the maintenance-lock
+held-then-released and never-released tests); a live `Runner` first waits for no reader or writer
+to hold either table while its capture still applies the stream, for at most the attempts' lock
+timeouts and backoffs together, and stops before its row says `cutover` with
+`executor.LingeringHolderError` when a holder outlasts that
+(`pkg/schemachange/cutover_holder_wait.go`; `TestHolderWaitWindowIsTheCutoversWholeRetryWindow`,
+`TestRunnerStopsALiveCutoverWithoutQueueingWritesBehindAReader`,
+`TestRunnerCutsOverOnceAReaderEndsMidWait`); in `pkg/copier` and `pkg/checksum`, every statement on the caller's
 pool — chunk copy, resume clear, progress measurement, chunk cut, digest, repair — runs inside a
 transaction that sets its own `lock_timeout` and `statement_timeout` before reading, so a pool
 built without `pkg/dbconn`'s session defaults still bounds every lock wait (a cut queued behind
@@ -1265,7 +1281,11 @@ stands; the refusal writes nothing, so a live row's slot stays with it for the o
 row — deleting only the row the run was shown — so a restart that stops partway leaves a row that
 still records what stands, and `Runner.discardUnrecorded` drops a shadow and any fence no row
 records; a done row is never discarded (stops-at-the-fence-leaves-the-row,
-does-not-discard-a-done-row tests).
+does-not-discard-a-done-row tests). `Runner.DiscardGone` keeps the same order for a table no
+name binds, and deletes no row while what it records may stand: a source that the row's proof
+records by OID and that now bears another name was renamed, not dropped, and keeps an offline
+run's fence, so it is refused as `resume-source-changed` before anything is dropped
+(refuses-a-source-renamed-away-with-the-run's-fence test).
 `TestLoadRetriesAcrossATerminatedBackend`,
 `TestLoadReportsAnotherStatementsRowAsIncompatible`,
 `TestLoadReportsAnotherFormatVersionAsIncompatible`,
@@ -1388,7 +1408,11 @@ dropped, and again at the slot for a row or holder that arrived in between
 (`TestRunnerDiscardRefusesAHeldUnrecordedSlotBeforeDroppingAnything`) — where
 `Runner.checkDiscardable` drops a slot only when it is the target's derived name and refuses any other
 as `resume-row-mismatch` before discarding anything (refuses-a-row-naming-another-engine-slot
-test); the slot
+test), and `Runner.DiscardGone`, for a table dropped after its run stopped, holds a row's slot
+to the same rule (`goneRowProof`) and drops it, or one no row names, only through
+`decode.DropSlotOfGoneTable` or `decode.DropIdleSlotOfGoneTable`, the only drops that take the
+publication `DROP TABLE` left publishing no table as the engine's (`TestRunnerDiscardGone*`,
+`TestReapOrphanSlotsRefusesAPublicationThatPublishesNoTable`); the slot
 is dropped once the swap has committed, before the old table is settled, and a run resumed on
 a swapped row drops the slot it left too). Each runner refuses the other kind's row as
 `resume-mode-mismatch`, an `environmental` refusal that writes nothing: a quiesced target's
@@ -1573,7 +1597,13 @@ durable scratch database or `CREATEDB`: its gated DDL executes against the empty
 checkpoint fingerprint uses the rolled-back, transaction-scoped `pkg/schemadiff` scratch schema.
 The server is the semantic authority and client-side parsing is advisory. *Enforced today:*
 declarative diff; for the copy-and-swap route, `pkg/preflight` `CheckPrivileges` (tiered
-grants, including the logical-decoding role), `CheckCopySwapShape` (PK usability, `REPLICA
+grants, including the logical-decoding role), `CheckCopySwapStatisticsAccess` (the table
+owner's ownership of each extended-statistics object the swap renames, and `USAGE` and
+`CREATE` on each one's schema, the table's own included, pinned by
+`TestCheckCopySwapRefusesAStatisticsObjectInASchemaTheOwnerCannotCreateIn`,
+`TestCheckCopySwapRefusesAStatisticsObjectInTheTablesSchemaTheOwnerCannotCreateIn`,
+`TestCheckCopySwapRefusesAStatisticsObjectTheOwnerDoesNotOwn`, and
+`TestCopyAndSwapRefusesAStatisticsObjectInASchemaWithoutCreateAtPreflight`), `CheckCopySwapShape` (PK usability, `REPLICA
 IDENTITY`, and the dependents RF-2 names), and `CheckCopySwapEnvironment`
 (`wal_level`, the derived slot name's availability, slot and WAL-sender headroom,
 caller-measured disk headroom against the shadow copy's requirement plus, for a run that

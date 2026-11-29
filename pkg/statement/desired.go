@@ -159,6 +159,7 @@ type DesiredSchema struct {
 	foreignKeys      bool
 	primaryKey       bool
 	permanent        bool
+	partition        bool
 	referenced       []string
 	statements       []Statement
 	extensionSchemas []string
@@ -176,6 +177,14 @@ func (ds DesiredSchema) HasForeignKeys() bool { return ds.foreignKeys }
 // key. A publication can publish such a table, and under the default replica
 // identity it then has no key to decode an UPDATE or DELETE by.
 func (ds DesiredSchema) PermanentWithoutPrimaryKey() bool { return ds.permanent && !ds.primaryKey }
+
+// Permanent reports whether the CREATE TABLE creates a permanent table,
+// neither UNLOGGED nor TEMPORARY: the only kind a publication publishes.
+func (ds DesiredSchema) Permanent() bool { return ds.permanent }
+
+// PartitionOf reports whether the CREATE TABLE creates a partition of
+// another table.
+func (ds DesiredSchema) PartitionOf() bool { return ds.partition }
 
 // ReferencedTables returns the unqualified names of the other tables the
 // CREATE TABLE's foreign keys reference, sorted and distinct; a
@@ -274,6 +283,7 @@ func parseDesiredTree(source *desiredSource, stmts []fileStatement) (DesiredSche
 		if st.kind == KindCreateTable {
 			ds.table = st.table
 			partition = isPartition(raw.GetStmt().GetCreateStmt())
+			ds.partition = partition
 			ds.foreignKeys = len(foreignKeyConstraints(raw.GetStmt().GetCreateStmt())) > 0
 			ds.primaryKey = declaresPrimaryKey(raw.GetStmt().GetCreateStmt())
 			ds.permanent = raw.GetStmt().GetCreateStmt().GetRelation().GetRelpersistence() == "p"

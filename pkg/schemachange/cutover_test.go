@@ -12,6 +12,8 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/block/pg-sprite/pkg/executor"
 )
 
 // Zero bounds take the defaults and a negative bound is refused: a negative
@@ -30,11 +32,26 @@ func TestCutoverOptionsValidateRefusesNegativeBounds(t *testing.T) {
 		"the embedded transaction bounds are validated too")
 }
 
-// Only the two SQLSTATEs a bounded lock acquisition is designed to end in
-// are retried: lock_timeout expiry and a deadlock the server broke. A
-// statement timeout, a refusal, or a plain error ends the loop, because
+// The wait outside the lock queue before a live run's swap lasts as long
+// as the bounded attempts would: every attempt's lock_timeout plus the
+// backoff between them, which grows by one step after each failure. At the
+// defaults that is 5 × 3 s of lock waits and 0.5 s × (1+2+3+4) of backoff.
+func TestHolderWaitWindowIsTheCutoversWholeRetryWindow(t *testing.T) {
+	assert.Equal(t, 20*time.Second, CutoverOptions{}.holderWaitWindow())
+	assert.Equal(t, 2*time.Second+100*time.Millisecond, CutoverOptions{
+		Options:      Options{LockTimeout: time.Second},
+		LockAttempts: 2,
+		LockBackoff:  100 * time.Millisecond,
+	}.holderWaitWindow(), "2 × 1 s of lock waits and one 100 ms backoff step")
+}
+
+// Only the ends a bounded lock acquisition is designed for are retried: a
+// reader or writer that outlasted the wait outside the lock queue, so no
+// lock was requested, lock_timeout expiry, and a deadlock the server broke.
+// A statement timeout, a refusal, or a plain error ends the loop, because
 // retrying them would not change the answer.
-func TestLockRetryableMatchesOnlyLockTimeoutAndDeadlock(t *testing.T) {
+func TestLockRetryableMatchesOnlyTheBoundedLockEnds(t *testing.T) {
+	assert.True(t, lockRetryable(fmt.Errorf("cutover: %w", &executor.LingeringHolderError{PID: 4242, Table: "s.t", Watched: time.Second})))
 	assert.True(t, lockRetryable(fmt.Errorf("lock: %w", &pgconn.PgError{Code: codeLockNotAvailable})))
 	assert.True(t, lockRetryable(&pgconn.PgError{Code: codeDeadlockDetected}))
 
