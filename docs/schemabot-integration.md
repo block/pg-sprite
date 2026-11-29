@@ -194,7 +194,11 @@ implementation time):
   `IsUnsafe`, with a data-loss `UnsafeReason`, behind the same unsafe acknowledgment as
   SchemaBot's MySQL path. It records the table's definition at plan time with
   `schemadiff.DroppedTableDefinition` and runs the acknowledged drop with
-  `executor.ExecuteDropTable`, which refuses if the table changed since the review.
+  `executor.ExecuteDropTableWithProgress`, which refuses if the table changed since the
+  review. Pass the step's tracker: while a reader or writer holds the table, progress
+  names the holder the drop waits for outside the lock queue, and cancelling the step's
+  context during that wait ends it before the drop requests the table's lock, so the
+  table stays. `executor.ExecuteDropTable` runs the same drop untracked.
   Store the rendered string, not the model: the model's JSON leaves out
   `IncomingForeignKeys` and `TableDependents`, so it does not render back to the same
   definition. Never render it again just before the drop, which would compare the table
