@@ -1,15 +1,38 @@
 package schemachange
 
 import (
+	"errors"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/block/pg-sprite/pkg/checksum"
 	"github.com/block/pg-sprite/pkg/copier"
 	"github.com/block/pg-sprite/pkg/progress"
 )
+
+// A reconcile answers a source changed under the stopped run with the
+// cause the Runner's resume gives it, naming what the run leaves, and a
+// row for another statement's shadow with the row's mismatch.
+func TestReconcileRowCheckBlamesAChangedSourceAsTheRunnerDoes(t *testing.T) {
+	built, cp, _ := resumableShadow()
+	r := &Reconciler{shadow: built}
+	require.NoError(t, r.checkShadowRow(cp))
+
+	altered := cp
+	altered.SourceFingerprint = "sha256:altered"
+	err := r.checkShadowRow(altered)
+	assert.Equal(t, CauseResumeSourceChanged, RefusalCauseOf(err))
+	standing, ok := errors.AsType[*StandingRunError](err)
+	require.True(t, ok, "a changed source names what the run leaves")
+	assert.Equal(t, HoldReplicationSlot, standing.Hold)
+
+	other := cp
+	other.SourceFingerprint, other.TargetFingerprint = "sha256:altered", "sha256:other"
+	assert.Equal(t, CauseResumeRowMismatch, RefusalCauseOf(r.checkShadowRow(other)))
+}
 
 // The reconcile's clear of the shadow is bounded exactly as its pass is:
 // the same lock_timeout and statement_timeout on every batch (LK-2) and
