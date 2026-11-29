@@ -65,7 +65,20 @@ requires no additional grant in any tier. Naming the holder of a contended lock 
 | 0 | Connect and resolve the target | `LOGIN`; `CONNECT` on the database; `USAGE` on the target schema (directly or via membership) | `has_database_privilege`, `has_schema_privilege(..., 'USAGE')` |
 | 1 | In-place `ALTER TABLE` (the instant and fast native paths), `ALTER INDEX ... RENAME TO`, `ALTER TYPE ... ADD VALUE`, and a reviewed `DROP TABLE` | Inheritable **membership in the owning role** — the table's, or for `ADD VALUE` the enum type's; an `ADD COLUMN` also needs `TEMPORARY` on the database, which PostgreSQL grants to `PUBLIC` by default | `pg_has_role(current_user, <owner>, 'USAGE')` |
 | 2 | Index builds: `CREATE INDEX [CONCURRENTLY]`, and the `ALTER TABLE` shapes that build one — `ADD CONSTRAINT UNIQUE` / `PRIMARY KEY` / `EXCLUDE` without `USING INDEX`, or `ADD COLUMN` with an inline `UNIQUE` / `PRIMARY KEY` | Tier 1 + **`CREATE` on the target schema** — table ownership alone is refused with `permission denied for schema` | `has_schema_privilege(..., 'CREATE')` |
-| 3 | Copy-and-swap | Tier 2 + membership usable with `SET ROLE` (for owner-correct shadow objects); for logical-decoding CDC: `rds_replication` membership (Aurora/RDS) or the `REPLICATION` attribute (self-managed) | `pg_has_role(..., 'SET')` (16+; on 14–15 the Tier 1 `USAGE` check already proves `SET ROLE` access — membership options arrive in 16); `pg_has_role(current_user, 'rds_replication', 'MEMBER')` |
+| 3 | Copy-and-swap | Tier 2 + membership usable with `SET ROLE` (for owner-correct shadow objects) + **`USAGE` and `CREATE` on the target schema for the owning role itself**, since the shadow is built as the owner; for logical-decoding CDC: `rds_replication` membership (Aurora/RDS) or the `REPLICATION` attribute (self-managed) | `pg_has_role(..., 'SET')` (16+; on 14–15 the Tier 1 `USAGE` check already proves `SET ROLE` access — membership options arrive in 16); `has_schema_privilege(<owner>, <schema>, 'USAGE')` and `'CREATE'`; `pg_has_role(current_user, 'rds_replication', 'MEMBER')` |
+
+Every check above but the owner's schema access is about the engine role, which runs the
+native paths: a
+`CREATE INDEX [CONCURRENTLY]` runs as the engine role, so Tier 2's `CREATE` may be the
+engine role's own or inherited from the owner. Copy-and-swap's writing steps instead run
+`SET LOCAL ROLE <owner>`, and a role that has switched to the owner holds only the owner's
+privileges, so `CREATE TABLE ... (LIKE ...)` for the shadow needs `USAGE` and `CREATE` on
+the schema granted to the owner (or to a role the owner inherits from). An engine role
+that holds them directly while the owner does not passes Tier 2 and would fail at the
+shadow build; `preflight.CheckCopySwapEnvironment` refuses it first, as
+`insufficient-privileges` naming the owner and the exact `GRANT ... ON SCHEMA ... TO
+<owner>`. A discard proves only the ladder and the table's shape, builds nothing, and is
+not asked for the owner's access.
 
 Copy-and-swap uses the empty shadow plus the transaction-scoped `pkg/schemadiff` scratch schema
 for execute-and-introspect; it does not add a higher privilege tier or require `CREATEDB`. See
@@ -180,7 +193,10 @@ For a target whose tables are owned by `app_owner` in schema `app`:
 -- Tier 1: owner-gated DDL through membership
 GRANT app_owner TO pgsprite_engine;
 
--- Tier 2: index builds and shadow objects live in the schema
+-- Tier 2: index builds and shadow objects live in the schema. Grant it to
+-- the owner, not the engine role: the engine inherits it through the Tier 1
+-- membership, and copy-and-swap builds its shadow as the owner, which a
+-- grant to the engine role does not cover
 GRANT USAGE, CREATE ON SCHEMA app TO app_owner;  -- if the owner lacks it
 
 -- Tier 3: shadow objects are created under the owner, so the membership

@@ -181,8 +181,11 @@ type copySwapEnvironmentFacts struct {
 	totalBytes   int64
 }
 
-// CheckCopySwapEnvironment verifies that the cluster and the volume can
-// carry a copy-and-swap of the proven shape: when the run decodes WAL,
+// CheckCopySwapEnvironment verifies that the table's owner, whom every
+// writing step runs as, holds USAGE and CREATE on the table's schema —
+// a *PrivilegeError naming the owner when it does not — and that the
+// cluster and the volume can carry a copy-and-swap of the proven shape:
+// when the run decodes WAL,
 // logical decoding is enabled, no other database holds the slot name the
 // route derives for the target, and a slot and the WAL senders for the
 // route's two replication connections are free; in every run the
@@ -192,7 +195,9 @@ type copySwapEnvironmentFacts struct {
 // replication access, or it is a proof mismatch, as is a pool on any
 // database other than the one the shape was proven in. On success it mints the
 // CopySwapTarget — the only way one is minted — recording the run mode it
-// was verified for; a refusal is a *CopySwapEnvironmentError. The reads are
+// was verified for; a refusal of the cluster or the volume is a
+// *CopySwapEnvironmentError. The owner's access is decided first: no
+// setting the operator changes lets the owner build the shadow. The reads are
 // pg_catalog-qualified, so the result does not depend on the pool's
 // search_path; the pool should still come from dbconn.NewPool, which bounds
 // every session's timeouts.
@@ -202,6 +207,9 @@ func CheckCopySwapEnvironment(ctx context.Context, pool *pgxpool.Pool, shape Cop
 	}
 	if env.LogicalDecoding && !shape.LogicalDecoding() {
 		return CopySwapTarget{}, fmt.Errorf("%w: the run decodes WAL but the shape's privilege proof did not verify replication access", ErrCopySwapProofMismatch)
+	}
+	if err := checkCopySwapOwnerSchema(ctx, pool, shape); err != nil {
+		return CopySwapTarget{}, err
 	}
 	facts, err := gatherCopySwapEnvironmentFacts(ctx, pool, shape)
 	if err != nil {

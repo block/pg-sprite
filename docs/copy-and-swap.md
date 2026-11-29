@@ -91,7 +91,10 @@ Both:
   [copy-and-swap row in limitations.md](limitations.md) lists, such as foreign keys,
   triggers, dependent views, or partitioning. The preflight refuses anything else with a
   typed `copy-and-swap-refused` cause before it builds anything;
-- the privileges in [engine-role.md](engine-role.md) for tier 3;
+- the privileges in [engine-role.md](engine-role.md) for tier 3, including `USAGE` and
+  `CREATE` on the table's schema for the table's owner itself: the shadow is built as the
+  owner, so a grant to the engine role alone is refused as `insufficient-privileges` with
+  the owner's `GRANT`;
 - `--free-disk`, described next.
 
 A table with several shapes copy-and-swap doesn't carry is refused once, with all of them.
