@@ -24,6 +24,15 @@ import (
 // guess.
 var ErrAddColumnProbeUnavailable = errors.New("the add-column proof cannot create its temporary table")
 
+// ErrAddColumnProbeLocked means an add-column probe needed a lock another
+// session held, on a system catalog or on an object the column's type or
+// default uses, and did not wait for it, so it proved nothing. The probe
+// never opens the live table. AddColumnFillsNull returns it, since a NULL
+// fill has no safe default answer; AddColumnRewrites does not, and reports
+// the column as statement.AddColumnUnproven instead. A later attempt
+// succeeds once the lock is released.
+var ErrAddColumnProbeLocked = errors.New("the probe could not take a lock at once")
+
 // AddColumnRewrites reports, for each column the ALTER TABLE in sql adds to
 // schema.table, what the server proved about adding it: whether it
 // rewrites the table, and if so whether the column's default or its type
@@ -132,10 +141,6 @@ const (
 	sqlstateReadOnlySQLTransaction = "25006"
 )
 
-// errProbeLockNotAvailable means a probe needed a lock it could not take
-// at once, so it proved nothing.
-var errProbeLockNotAvailable = errors.New("the probe could not take a lock at once")
-
 // proveAddColumn reports what the server proves about adding one column:
 // the probe adds it as the statement does, and when that rewrites, a
 // second probe adds the column's type alone to tell which one is the
@@ -148,7 +153,7 @@ var errProbeLockNotAvailable = errors.New("the probe could not take a lock at on
 func proveAddColumn(ctx context.Context, tx pgx.Tx, probeTable, column, probe string) (statement.AddColumnProof, error) {
 	added, err := probeRewrite(ctx, tx, probeTable, column, func(string) string { return probe })
 	switch {
-	case errors.Is(err, errProbeLockNotAvailable):
+	case errors.Is(err, ErrAddColumnProbeLocked):
 		return statement.AddColumnUnproven, nil
 	case err != nil:
 		return "", err
@@ -168,7 +173,7 @@ func proveAddColumn(ctx context.Context, tx pgx.Tx, probeTable, column, probe st
 		return "ALTER TABLE " + probeIdent + " ADD COLUMN " + pgx.Identifier{column}.Sanitize() + " " + added.typeName
 	})
 	switch {
-	case errors.Is(err, errProbeLockNotAvailable):
+	case errors.Is(err, ErrAddColumnProbeLocked):
 		return statement.AddColumnUnproven, nil
 	case err != nil:
 		return "", fmt.Errorf("add the type of column %q alone: %w", column, err)
@@ -247,15 +252,15 @@ SELECT EXISTS (
 // reports whether it replaced the table's storage, whether the server
 // must read every row to check the column's NOT NULL, and the type it
 // resolved for column. A lock the probe cannot take at once is
-// errProbeLockNotAvailable. The savepoint is rolled back either way,
+// ErrAddColumnProbeLocked. The savepoint is rolled back either way,
 // dropping the probe table and releasing its locks.
 func probeRewrite(ctx context.Context, tx pgx.Tx, probeTable, column string, alter func(probeIdent string) string) (outcome probeOutcome, err error) {
 	probeIdent := pgx.Identifier{"pg_temp", probeTable}.Sanitize()
 	if _, err := tx.Exec(ctx, "SAVEPOINT pgsprite_probe"); err != nil {
 		return probeOutcome{}, fmt.Errorf("open the probe savepoint: %w", err)
 	}
-	if _, err := tx.Exec(ctx, "CREATE TEMPORARY TABLE "+pgx.Identifier{probeTable}.Sanitize()+" ()"); err != nil {
-		return probeOutcome{}, probeTableError(err)
+	if err := createProbeTable(ctx, tx, probeTable); err != nil {
+		return probeOutcome{}, err
 	}
 	// INV: CO-9 — every function, operator, relation, and type in the
 	// probe's reads is pg_catalog-qualified: the probe runs on the
@@ -269,7 +274,7 @@ func probeRewrite(ctx context.Context, tx pgx.Tx, probeTable, column string, alt
 	var pgErr *pgconn.PgError
 	switch {
 	case errors.As(err, &pgErr) && pgErr.Code == sqlstateLockNotAvailable:
-		err = errProbeLockNotAvailable
+		err = ErrAddColumnProbeLocked
 	case err != nil:
 		return probeOutcome{}, err
 	default:
@@ -294,6 +299,27 @@ func probeRewrite(ctx context.Context, tx pgx.Tx, probeTable, column string, alt
 		return probeOutcome{}, fmt.Errorf("roll back the probe savepoint: %w", rollbackErr)
 	}
 	return outcome, err
+}
+
+// createProbeTable creates the empty probe table inside the savepoint the
+// caller opened. Creating it writes to the system catalogs, so a session
+// that holds a lock on one of them, autovacuum truncating it among them,
+// makes the creation's one-millisecond lock_timeout expire. That proves
+// nothing about the column, so the savepoint is rolled back, which keeps
+// the transaction usable for the next probe, and the error wraps
+// ErrAddColumnProbeLocked. Any other failure is probeTableError's.
+func createProbeTable(ctx context.Context, tx pgx.Tx, probeTable string) error {
+	_, err := tx.Exec(ctx, "CREATE TEMPORARY TABLE "+pgx.Identifier{probeTable}.Sanitize()+" ()")
+	if err == nil {
+		return nil
+	}
+	if pgErr, ok := errors.AsType[*pgconn.PgError](err); !ok || pgErr.Code != sqlstateLockNotAvailable {
+		return probeTableError(err)
+	}
+	if _, rollbackErr := tx.Exec(ctx, "ROLLBACK TO SAVEPOINT pgsprite_probe"); rollbackErr != nil {
+		return fmt.Errorf("roll back the probe savepoint: %w", rollbackErr)
+	}
+	return fmt.Errorf("create the probe table: %w: %w", ErrAddColumnProbeLocked, err)
 }
 
 // probeTableError separates the server refusing the probe table, which

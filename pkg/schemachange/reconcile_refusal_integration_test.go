@@ -216,10 +216,12 @@ func TestReconcileResumesInCopyingBelowAPartialWatermark(t *testing.T) {
 	assertRepairsCoverExactly(t, reconciled.Outcome.Repairs, []int64{100}, []int64{250})
 }
 
-// A row that records another source statement than the built shadow's is
-// refused, as a row for another target statement is: the pass would
-// compare a shadow built for a different source shape.
-func TestReconcileRefusesARowOfAnotherSourceShape(t *testing.T) {
+// A row whose shadow is the built one but whose source fingerprint is not
+// the source's shape now is refused as the Runner's resume refuses it, as
+// a source changed under the stopped run: the pass would compare a shadow
+// built for a source shape that is gone. The refusal names what the run
+// leaves, and no slot is made.
+func TestReconcileRefusesARowWhoseSourceShapeMoved(t *testing.T) {
 	f := newReconcileFixture(t, 100)
 	shadow := f.buildShadow(t)
 	cp := f.row(shadow, checkpoint.PhaseCatchingUp, copier.NewWatermark(math.MaxInt64), f.target.DecodingName(), 0)
@@ -228,7 +230,10 @@ func TestReconcileRefusesARowOfAnotherSourceShape(t *testing.T) {
 	reconciler, err := schemachange.NewReconciler(f.cfg, f.lock, f.store, f.target, shadow, checksum.Options{})
 	require.NoError(t, err)
 	_, err = reconciler.Reconcile(t.Context(), f.pool, cp)
-	assert.Equal(t, schemachange.CauseResumeRowMismatch, schemachange.RefusalCauseOf(err))
+	assert.Equal(t, schemachange.CauseResumeSourceChanged, schemachange.RefusalCauseOf(err))
+	standing, ok := errors.AsType[*schemachange.StandingRunError](err)
+	require.True(t, ok, "the refusal names what the run leaves")
+	assert.Equal(t, schemachange.HoldReplicationSlot, standing.Hold)
 	f.assertNoSlot(t)
 }
 

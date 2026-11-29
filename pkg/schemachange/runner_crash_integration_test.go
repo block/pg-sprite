@@ -207,6 +207,11 @@ func TestRunnerResumesFromCutoverAfterTheSwapCommitted(t *testing.T) {
 	assert.True(t, result.OldTableDropped)
 	assert.False(t, f.relationExists(t, schemachange.OldName(f.schema, "orders")))
 	assert.False(t, f.hasColumn(t, "orders", "note"))
+	// The swap above was made by hand with no ANALYZE, as a run that
+	// stopped before reporting it may have left it, so the resumed run
+	// reports the swapped-in table as not analyzed.
+	require.NotNil(t, result.Statistics, "the swapped-in table was never analyzed")
+	assert.False(t, result.Statistics.Analyzed)
 }
 
 // The same resume when the old table is already gone — the run died

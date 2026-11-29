@@ -42,7 +42,10 @@ const sqlstateClassIntegrityConstraintViolation = "23"
 // Each column is first added to a temporary table holding one row
 // (AddColumnFillsNull), which needs no privilege on the table and no lock
 // on it; the table's rows are read (TableHasRows) only when one of the
-// columns would be left NULL there.
+// columns would be left NULL there. A probe that meets another session's
+// lock returns ErrAddColumnProbeLocked, and a locked table
+// ErrTableRowsLocked; either way a later attempt can answer once the lock
+// is released.
 func NullFilledColumns(ctx context.Context, pool *pgxpool.Pool, schema, table, sql string, columns []string) (map[string]bool, error) {
 	if len(columns) == 0 {
 		return nil, nil
@@ -75,7 +78,8 @@ func NullFilledColumns(ctx context.Context, pool *pgxpool.Pool, schema, table, s
 //
 // The probes run like AddColumnRewrites': in a transaction that is always
 // rolled back, each in a savepoint, on the statement's search_path, and
-// never waiting for a lock. The live table is never opened.
+// never waiting for a lock. The live table is never opened. A probe that
+// meets a lock another session holds returns ErrAddColumnProbeLocked.
 func AddColumnFillsNull(ctx context.Context, pool *pgxpool.Pool, schema, table, sql string, columns []string) (map[string]bool, error) {
 	probeTable, err := probeTableName()
 	if err != nil {
@@ -132,8 +136,11 @@ func probeFillsNull(ctx context.Context, tx pgx.Tx, probeTable, probe string) (b
 	if _, err := tx.Exec(ctx, "SAVEPOINT pgsprite_probe"); err != nil {
 		return false, fmt.Errorf("open the probe savepoint: %w", err)
 	}
-	if _, err := tx.Exec(ctx, "CREATE TEMPORARY TABLE "+pgx.Identifier{probeTable}.Sanitize()+" ()"); err != nil {
-		return false, probeTableError(err)
+	if err := createProbeTable(ctx, tx, probeTable); err != nil {
+		// A lock the creation could not take is the same answer as one
+		// the probe's ALTER could not take: a NULL fill has no safe
+		// default, so the plan fails with it.
+		return false, err
 	}
 	if _, err := tx.Exec(ctx, "INSERT INTO "+pgx.Identifier{"pg_temp", probeTable}.Sanitize()+" DEFAULT VALUES"); err != nil {
 		return false, fmt.Errorf("insert the probe row: %w", err)
@@ -154,7 +161,7 @@ func probeFillsNull(ctx context.Context, tx pgx.Tx, probeTable, probe string) (b
 		// add-column proof, which can call the column unproven and route it
 		// the conservative way, a NULL fill has no safe default answer, so
 		// the plan fails.
-		return false, fmt.Errorf("%w: %w", errProbeLockNotAvailable, probeErr)
+		return false, fmt.Errorf("%w: %w", ErrAddColumnProbeLocked, probeErr)
 	case errors.As(probeErr, &pgErr) && strings.HasPrefix(pgErr.Code, sqlstateClassIntegrityConstraintViolation):
 		return false, nil
 	default:
