@@ -115,10 +115,29 @@ func NewDatabase(t *testing.T, serverURL string) string {
 // given server encoding (e.g. "SQL_ASCII") under the C locale, for tests
 // whose subject is how the engine treats the bytes a database stores.
 // template0 is the template, as a server encoding other than the
-// cluster's requires.
+// cluster's requires. From PostgreSQL 15 the libc locale provider is named
+// too: a cluster initialized with ICU passes that provider on by default,
+// and ICU refuses encodings such as SQL_ASCII.
 func NewDatabaseWithEncoding(t *testing.T, serverURL, encoding string) string {
 	t.Helper()
-	return newDatabase(t, serverURL, " ENCODING "+quoteLiteral(encoding)+" LC_COLLATE 'C' LC_CTYPE 'C' TEMPLATE template0")
+	options := " ENCODING " + quoteLiteral(encoding) + " LC_COLLATE 'C' LC_CTYPE 'C' TEMPLATE template0"
+	if serverVersionNum(t, serverURL) >= 150000 {
+		options += " LOCALE_PROVIDER libc"
+	}
+	return newDatabase(t, serverURL, options)
+}
+
+// serverVersionNum returns the server_version_num of the server serverURL
+// connects to.
+func serverVersionNum(t *testing.T, serverURL string) int {
+	t.Helper()
+	conn, err := pgx.Connect(t.Context(), serverURL)
+	require.NoError(t, err, "connect to read the server version")
+	defer func() { require.NoError(t, conn.Close(context.WithoutCancel(t.Context())), "close version connection") }()
+	var version int
+	require.NoError(t, conn.QueryRow(t.Context(), "SELECT pg_catalog.current_setting('server_version_num')::int").Scan(&version),
+		"read server_version_num")
+	return version
 }
 
 // NewDatabaseFromTemplate is NewDatabase for a database cloned from the

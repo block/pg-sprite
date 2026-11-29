@@ -172,6 +172,8 @@ func rowSecurityShapeReason(shape error) string {
 		return "it sets TOAST storage parameters"
 	case errors.Is(refusal, schemadiff.ErrUnrenderableMergedConstraints):
 		return "two of its constraints repeat each other on the same columns"
+	case errors.Is(refusal, schemadiff.ErrUnrenderableEncoding):
+		return "its definition holds text that is not valid UTF-8"
 	case errors.Is(refusal, schemadiff.ErrUnrenderableUnattachedIndex):
 		return "one of its partitioned indexes is not attached on every partition"
 	default:

@@ -95,7 +95,10 @@ type Config struct {
 	// QueryExecMode overrides pgx's default protocol usage — e.g.
 	// pgx.QueryExecModeExec when a transaction-pooling proxy that cannot
 	// handle prepared statements sits in front of the pool. Zero keeps pgx's
-	// default (statement caching).
+	// default (statement caching). pgx.QueryExecModeSimpleProtocol is
+	// refused on a SQL_ASCII database (ErrSimpleProtocolOnSQLASCII): pgx
+	// runs a simple-protocol query that has arguments only with
+	// client_encoding UTF8, and such a database's sessions pin SQL_ASCII.
 	QueryExecMode pgx.QueryExecMode
 	// Logger, when set, enables statement-level tracing (pgx tracelog) at
 	// debug level through the given slog logger.
@@ -283,6 +286,7 @@ func buildPoolConfig(cfg Config) (*pgxpool.Config, error) {
 	rp["lock_timeout"] = strconv.FormatInt(lockTimeout.Milliseconds(), 10)
 	rp["statement_timeout"] = strconv.FormatInt(stmtTimeout.Milliseconds(), 10)
 	rp["application_name"] = "pg-sprite"
+	requestOutputFormat(rp)
 	// The same two bounds are also applied as statements on every new
 	// connection. A startup parameter is the earliest a bound can take
 	// effect, but it is the pooler's to forward: PgBouncer drops any
@@ -293,9 +297,11 @@ func buildPoolConfig(cfg Config) (*pgxpool.Config, error) {
 	// it persists for the connection's life.
 	//
 	// The bounds are applied before the search_path repair so that the
-	// repair's own statements run under them too.
+	// repair's own statements run under them too. The output format is
+	// pinned the same way, by statement, for the same reason.
 	pc.AfterConnect = chainAfterConnect(
 		applySessionBounds(lockTimeout, stmtTimeout),
+		pinOutputFormat,
 		unshadowCatalog,
 	)
 
