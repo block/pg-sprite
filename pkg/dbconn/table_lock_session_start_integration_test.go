@@ -2,34 +2,14 @@ package dbconn_test
 
 import (
 	"context"
-	"net/url"
 	"testing"
 
-	"github.com/jackc/pgx/v5"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/block/pg-sprite/internal/testutil"
 	"github.com/block/pg-sprite/pkg/dbconn"
 )
-
-// switchedRoleURL is serverURL with the role connection parameter set, so
-// every session logs in as the URL's user and then runs as role. The
-// parameter is set through the parsed URL, and pgx's own parse confirms it
-// reaches the startup packet.
-func switchedRoleURL(t *testing.T, serverURL, role string) string {
-	t.Helper()
-	u, err := url.Parse(serverURL)
-	require.NoError(t, err, "parse server URL")
-	query := u.Query()
-	query.Set("role", role)
-	u.RawQuery = query.Encode()
-	switched := u.String()
-	parsed, err := pgx.ParseConfig(switched)
-	require.NoError(t, err, "parse the switched-role URL")
-	require.Equal(t, role, parsed.RuntimeParams["role"], "the role parameter rides the startup packet")
-	return switched
-}
 
 // tableLockHeld reports, from a connection of its own, whether any session
 // holds the table lock for schema.table.
@@ -61,7 +41,7 @@ func TestTableLockRefusesASessionThatCannotReadItsOwnStart(t *testing.T) {
 	t.Cleanup(admin.Close)
 	role := testutil.NewRole(t, admin, "NOLOGIN")
 
-	session, err := dbconn.AcquireTableLock(t.Context(), dbconn.Config{URL: switchedRoleURL(t, serverURL, role)}, "app", "orders")
+	session, err := dbconn.AcquireTableLock(t.Context(), dbconn.Config{URL: testutil.SwitchedRoleURL(t, serverURL, role)}, "app", "orders")
 	if session != nil {
 		t.Cleanup(func() { assert.NoError(t, session.Release(context.WithoutCancel(t.Context()))) })
 	}
@@ -79,7 +59,7 @@ func TestTableLockAcquiresForASwitchedRoleWithReadAllStats(t *testing.T) {
 	t.Cleanup(admin.Close)
 	role := testutil.NewRole(t, admin, "NOLOGIN IN ROLE pg_read_all_stats")
 
-	session, err := dbconn.AcquireTableLock(t.Context(), dbconn.Config{URL: switchedRoleURL(t, serverURL, role)}, "app", "orders")
+	session, err := dbconn.AcquireTableLock(t.Context(), dbconn.Config{URL: testutil.SwitchedRoleURL(t, serverURL, role)}, "app", "orders")
 	require.NoError(t, err)
 	t.Cleanup(func() { assert.NoError(t, session.Release(context.WithoutCancel(t.Context()))) })
 	assert.False(t, session.BackendStart().IsZero())

@@ -22,6 +22,7 @@ import (
 	"github.com/block/pg-sprite/pkg/dbconn"
 	"github.com/block/pg-sprite/pkg/executor"
 	"github.com/block/pg-sprite/pkg/preflight"
+	"github.com/block/pg-sprite/pkg/schemachange"
 	"github.com/block/pg-sprite/pkg/suggest"
 	"github.com/block/pg-sprite/pkg/verdict"
 )
@@ -306,6 +307,40 @@ func TestMigrateRunsTypeRewriteViaCopyAndSwap(t *testing.T) {
 		`SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
 		 WHERE n.nspname = $1 AND c.relname LIKE '%\_old'`, schema).Scan(&retained))
 	assert.Equal(t, 0, retained, "without --keep-old the retained source is dropped")
+}
+
+// With --keep-old the text verdict names the retained source exactly,
+// quoted and schema-qualified, and the DROP TABLE that ends the rollback
+// window, so the operator can drop it later without searching pg_class.
+func TestMigrateKeepOldNamesTheRetainedTable(t *testing.T) {
+	url := testutil.StartPostgres(t)
+	pool, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: url})
+	require.NoError(t, err)
+	defer pool.Close()
+	schema := testutil.NewSchema(t, pool)
+	_, err = pool.Exec(t.Context(), fmt.Sprintf(`
+		CREATE TABLE %s.t (
+			id int PRIMARY KEY,
+			v  text
+		)`, schema))
+	require.NoError(t, err)
+	_, err = pool.Exec(t.Context(), fmt.Sprintf(
+		"INSERT INTO %s.t SELECT g, repeat('x', 100) FROM generate_series(1, 1000) g", schema))
+	require.NoError(t, err)
+
+	cmd := newMigrateCmd(url, fmt.Sprintf("ALTER TABLE %s.t ALTER COLUMN id TYPE bigint", schema))
+	cmd.CopyAndSwap = true
+	cmd.FreeDisk = byteSize(testutil.UnlimitedDisk)
+	cmd.BlockWrites = schema + ".t"
+	cmd.KeepOld = true
+	var out strings.Builder
+	require.NoError(t, cmd.run(t.Context(), &out))
+
+	retained := pgx.Identifier{schema, schemachange.OldName(schema, "t")}.Sanitize()
+	assert.Contains(t, out.String(), "the retained source is kept as "+retained+"; DROP TABLE "+retained+" removes it")
+	var exists bool
+	require.NoError(t, pool.QueryRow(t.Context(), `SELECT to_regclass($1) IS NOT NULL`, retained).Scan(&exists))
+	assert.True(t, exists, "the named table is the retained source")
 }
 
 // Without --copy-and-swap the route stays closed: a statement the planner

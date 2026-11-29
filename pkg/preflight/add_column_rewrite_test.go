@@ -1,11 +1,17 @@
 package preflight
 
 import (
+	"context"
 	"errors"
+	"strings"
 	"testing"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/block/pg-sprite/pkg/statement"
 )
 
 // The server refusing the probe table is told apart by SQLSTATE: a
@@ -32,4 +38,98 @@ func TestProbeTableErrorNamesTheFix(t *testing.T) {
 			assert.Contains(t, err.Error(), tc.fix)
 		})
 	}
+}
+
+// fakeProbeTx answers a probe's statements by their leading keyword: a
+// statement with an entry in fail returns that error, and every statement
+// is recorded in order. Only Exec is implemented; the probes under test
+// call nothing else before the failure they are tested on.
+type fakeProbeTx struct {
+	pgx.Tx
+	fail map[string]error
+	ran  []string
+}
+
+func (f *fakeProbeTx) Exec(_ context.Context, sql string, _ ...any) (pgconn.CommandTag, error) {
+	f.ran = append(f.ran, sql)
+	for prefix, err := range f.fail {
+		if strings.HasPrefix(sql, prefix) {
+			return pgconn.CommandTag{}, err
+		}
+	}
+	return pgconn.CommandTag{}, nil
+}
+
+const (
+	createProbe   = "CREATE TEMPORARY TABLE"
+	rollbackProbe = "ROLLBACK TO SAVEPOINT pgsprite_probe"
+)
+
+// A catalog lock the probe table's creation cannot take at once proves
+// nothing about the column: the savepoint is rolled back so the
+// transaction stays usable, and the error is ErrAddColumnProbeLocked,
+// keeping the server's error.
+func TestCreateProbeTableOnACatalogLockRollsBackAndIsLocked(t *testing.T) {
+	server := &pgconn.PgError{Code: sqlstateLockNotAvailable, Message: "canceling statement due to lock timeout"}
+	tx := &fakeProbeTx{fail: map[string]error{createProbe: server}}
+
+	err := createProbeTable(t.Context(), tx, "probe")
+
+	require.ErrorIs(t, err, ErrAddColumnProbeLocked)
+	assert.ErrorIs(t, err, error(server))
+	assert.NotErrorIs(t, err, ErrAddColumnProbeUnavailable)
+	require.Len(t, tx.ran, 2)
+	assert.Equal(t, rollbackProbe, tx.ran[1])
+}
+
+// When the savepoint cannot be rolled back after the lock, the
+// transaction is unusable for the next probe, so that failure is returned
+// and the column is not read as merely unproven.
+func TestCreateProbeTableWhoseRollbackFailsIsNotLocked(t *testing.T) {
+	rollback := errors.New("connection reset")
+	tx := &fakeProbeTx{fail: map[string]error{
+		createProbe:   &pgconn.PgError{Code: sqlstateLockNotAvailable},
+		rollbackProbe: rollback,
+	}}
+
+	err := createProbeTable(t.Context(), tx, "probe")
+
+	require.ErrorIs(t, err, rollback)
+	assert.NotErrorIs(t, err, ErrAddColumnProbeLocked)
+}
+
+// A server that refuses the probe table for another reason is still
+// probeTableError's: a read-only server is ErrAddColumnProbeUnavailable,
+// not a lock, and nothing is rolled back for it here.
+func TestCreateProbeTableOnAReadOnlyServerIsUnavailable(t *testing.T) {
+	tx := &fakeProbeTx{fail: map[string]error{createProbe: &pgconn.PgError{Code: sqlstateReadOnlySQLTransaction}}}
+
+	err := createProbeTable(t.Context(), tx, "probe")
+
+	require.ErrorIs(t, err, ErrAddColumnProbeUnavailable)
+	assert.NotErrorIs(t, err, ErrAddColumnProbeLocked)
+	assert.Equal(t, []string{tx.ran[0]}, tx.ran, "no savepoint rollback for a refusal")
+}
+
+// The add-column proof reads a locked probe table creation as the column
+// being unproven, which routes it off the native path, rather than
+// failing the plan.
+func TestProveAddColumnIsUnprovenWhenTheProbeTableIsLocked(t *testing.T) {
+	tx := &fakeProbeTx{fail: map[string]error{createProbe: &pgconn.PgError{Code: sqlstateLockNotAvailable}}}
+
+	proof, err := proveAddColumn(t.Context(), tx, "probe", "note", "ALTER TABLE pg_temp.probe ADD COLUMN note text")
+
+	require.NoError(t, err)
+	assert.Equal(t, statement.AddColumnUnproven, proof)
+}
+
+// The NULL-fill probe has no safe default answer, so a locked probe table
+// creation fails it with ErrAddColumnProbeLocked.
+func TestProbeFillsNullFailsWhenTheProbeTableIsLocked(t *testing.T) {
+	tx := &fakeProbeTx{fail: map[string]error{createProbe: &pgconn.PgError{Code: sqlstateLockNotAvailable}}}
+
+	filled, err := probeFillsNull(t.Context(), tx, "probe", "ALTER TABLE pg_temp.probe ADD COLUMN note text NOT NULL")
+
+	require.ErrorIs(t, err, ErrAddColumnProbeLocked)
+	assert.False(t, filled)
 }

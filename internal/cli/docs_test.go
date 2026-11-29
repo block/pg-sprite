@@ -18,6 +18,7 @@ import (
 	"github.com/block/pg-sprite/pkg/plan"
 	"github.com/block/pg-sprite/pkg/planner"
 	"github.com/block/pg-sprite/pkg/router"
+	"github.com/block/pg-sprite/pkg/schemachange"
 	"github.com/block/pg-sprite/pkg/schemadiff"
 	"github.com/block/pg-sprite/pkg/statement"
 	"github.com/block/pg-sprite/pkg/verdict"
@@ -76,7 +77,7 @@ func TestCLIOutputExamplesMatchPipelineOutput(t *testing.T) {
 	raw, err := os.ReadFile(cliOutputExamplesDoc)
 	require.NoError(t, err)
 	blocks := regexp.MustCompile("(?s)```console\n\\$ pg-sprite [^\n]*--json\n(.*?)```").FindAllStringSubmatch(string(raw), -1)
-	require.Len(t, blocks, 22, "the doc publishes twenty-two captured --json outputs")
+	require.Len(t, blocks, 23, "the doc publishes twenty-three captured --json outputs")
 
 	// A live plan proves the added column against the server; a nullable
 	// column with no default is added in place, so the plan marks it
@@ -166,12 +167,34 @@ func TestCLIOutputExamplesMatchPipelineOutput(t *testing.T) {
 		Outcome:   verdict.OutcomeExecutedViaCopyAndSwap,
 		Statement: "ALTER TABLE users ALTER COLUMN id TYPE text",
 		Table:     "public.users",
-		Detail:    "verified 1000 rows in 2 chunks; the retained source is dropped",
-		SwapLSN:   "0/1A2B3C8",
+		Detail: "verified 1000 rows in 2 chunks; the retained source is dropped; " +
+			"the new table was analyzed before the swap, so the planner has its statistics",
+		SwapLSN: "0/1A2B3C8",
 		Verification: &verdict.Verification{
 			Rows:   1000,
 			Chunks: 2,
 		},
+		StatisticsRefresh: &verdict.StatisticsRefresh{Columns: []string{"id"}, Refreshed: true},
+	}
+	// The --keep-old run's verdict names the retained source it kept, in
+	// the detail and as retained_table; the migrate package's tests pin
+	// the detail's wording and the derived name.
+	keptOld := `"public"."` + schemachange.OldName("public", "orders") + `"`
+	executedKeepingOld := verdict.Verdict{
+		Outcome:   verdict.OutcomeExecutedViaCopyAndSwap,
+		Statement: "ALTER TABLE orders ALTER COLUMN qty TYPE bigint",
+		Table:     "public.orders",
+		Detail: "verified 1000 rows in 2 chunks; the retained source is kept as " + keptOld +
+			"; DROP TABLE " + keptOld + " removes it with its indexes once it is no longer needed, " +
+			"and a later copy-and-swap of this table is refused until then; " +
+			"the new table was analyzed before the swap, so the planner has its statistics",
+		SwapLSN: "0/1A2B3C8",
+		Verification: &verdict.Verification{
+			Rows:   1000,
+			Chunks: 2,
+		},
+		RetainedTable:     keptOld,
+		StatisticsRefresh: &verdict.StatisticsRefresh{Columns: []string{"qty"}, Refreshed: true},
 	}
 	// A live plan proves the default against the server; clock_timestamp()
 	// is computed per row, so the probe reports the default rewrites.
@@ -274,7 +297,7 @@ func TestCLIOutputExamplesMatchPipelineOutput(t *testing.T) {
 	require.True(t, ok, "a storage parameter difference is a desired-file refusal: %v", tunedErr)
 
 	want := []any{metadataOnly, saferIdiom, executed, acceptedBlocking, failedSequence, dataFault, modeMismatch, rewriteRequired,
-		copyAndSwapRouted, executedViaCopyAndSwap, backendUnavailable, partitionedBuild, partitionedBuilt, partitioned,
+		copyAndSwapRouted, executedViaCopyAndSwap, executedKeepingOld, backendUnavailable, partitionedBuild, partitionedBuilt, partitioned,
 		destructiveRefused, destructive, dropNote, lintReport, partitionsRefused, diff, typeFileRefused, tunedRefused}
 	for i, w := range want {
 		marshaled, err := json.Marshal(w)
