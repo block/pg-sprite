@@ -188,8 +188,7 @@ func TestExecuteRowSecurityAcceptsToastParametersBesideADroppedColumn(t *testing
 	}
 }
 
-// A serial whose sequence is declared away from its defaults, whether tuned
-// or left integer when its column was widened to bigint, is something only
+// A serial whose sequence is tuned away from its defaults is something only
 // export refuses: the serial shorthand cannot state the declaration, but a
 // policy change builds nothing from the table's rendering, so the apply
 // goes ahead.
@@ -197,8 +196,6 @@ func TestExecuteRowSecurityAcceptsADeclaredSerialSequence(t *testing.T) {
 	for _, tc := range []struct{ name, setup string }{
 		{"a tuned serial", `CREATE TABLE %[1]s.documents (id bigserial PRIMARY KEY, owner_id bigint NOT NULL);
  ALTER SEQUENCE %[1]s.documents_id_seq MAXVALUE 5000 CACHE 10;`},
-		{"a widened serial", `CREATE TABLE %[1]s.documents (id serial PRIMARY KEY, owner_id bigint NOT NULL);
- ALTER TABLE %[1]s.documents ALTER COLUMN id TYPE bigint;`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			pool, schema := rlsFixture(t)
@@ -225,6 +222,34 @@ func TestExecuteRowSecurityAcceptsADeclaredSerialSequence(t *testing.T) {
 			assert.Equal(t, "(owner_id = 9)", qual)
 		})
 	}
+}
+
+// A serial widened to bigint by hand keeps an integer sequence, which the
+// file's bigserial does not declare, so the table differs from the file in
+// a way no plan converges. A policy change on it is refused with nothing
+// changed, naming the ALTER SEQUENCE that closes the gap.
+func TestExecuteRowSecurityRefusesAWidenedSerialWithAnIntegerSequence(t *testing.T) {
+	pool, schema := rlsFixture(t)
+	_, err := pool.Exec(t.Context(), fmt.Sprintf(`DROP TABLE %[1]s.documents;
+ CREATE TABLE %[1]s.documents (id serial PRIMARY KEY, owner_id bigint NOT NULL);
+ ALTER TABLE %[1]s.documents ALTER COLUMN id TYPE bigint;
+ ALTER TABLE %[1]s.documents ENABLE ROW LEVEL SECURITY;
+ CREATE POLICY readers ON %[1]s.documents FOR SELECT USING (owner_id = 7);`, schema))
+	require.NoError(t, err)
+
+	_, err = applyRLS(t, pool, schema, `CREATE TABLE documents (
+     id bigserial PRIMARY KEY,
+     owner_id bigint NOT NULL
+ );
+ ALTER TABLE documents ENABLE ROW LEVEL SECURITY;
+ CREATE POLICY readers ON documents FOR SELECT USING (owner_id = 9);`)
+	require.ErrorIs(t, err, schemadiff.ErrUnsupportedChange)
+	assert.ErrorContains(t, err, "run ALTER SEQUENCE documents_id_seq AS bigint on the target first")
+	var qual string
+	require.NoError(t, pool.QueryRow(t.Context(),
+		"SELECT pg_get_expr(polqual, polrelid) FROM pg_policy WHERE polrelid = $1::regclass AND polname = 'readers'",
+		schema+".documents").Scan(&qual))
+	assert.Equal(t, "(owner_id = 7)", qual, "nothing changed")
 }
 
 // The atomic executor changes only row security. A file whose row security
