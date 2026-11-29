@@ -60,6 +60,12 @@ The per-table session lock uses `pg_try_advisory_lock`, which is available to ev
 requires no additional grant in any tier. Naming the holder of a contended lock reads
 `pg_stat_activity`; a role that cannot see other sessions still gets the holder's backend PID.
 
+Before a copy-and-swap run takes that lock, it proves the pool and the lock connection reach
+the same database by reading `pg_control_system()` on both. PostgreSQL 14 to 18 let `PUBLIC`
+execute it, so no tier needs a grant for it, `pg_monitor` included. A server that revokes it
+from `PUBLIC` stops the run before anything executes, with the server's `permission denied`
+(SQLSTATE `42501`); grant `EXECUTE` on `pg_catalog.pg_control_system()` to the engine role.
+
 | Tier | Capability | Required access | Preflight check |
 | --- | --- | --- | --- |
 | 0 | Connect and resolve the target | `LOGIN`; `CONNECT` on the database; `USAGE` on the target schema (directly or via membership) | `has_database_privilege`, `has_schema_privilege(..., 'USAGE')` |

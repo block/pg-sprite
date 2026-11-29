@@ -246,6 +246,95 @@ func TestCopyAndSwapStopsWhenEitherSideCannotBeIdentified(t *testing.T) {
 	})
 }
 
+// leastPrivilegeEnginePassword is the engine role's password in
+// TestCopyAndSwapIdentifiesBothSidesAsALeastPrivilegeEngineRole.
+const leastPrivilegeEnginePassword = "least-privilege-engine-password"
+
+// The identity check reads pg_control_system() on both sides, and every
+// supported major lets PUBLIC execute it, so an engine role provisioned with
+// only the grants docs/engine-role.md lists for a fenced copy-and-swap passes
+// it with no extra grant: no superuser, no pg_monitor, no EXECUTE granted on
+// the function. The role is a member of the table's owner, which holds USAGE
+// and CREATE on app, and has CREATE on the database for the engine's schema
+// and the scratch schema. With the pool and the route connection both logged
+// in as that role, the retype runs to the copy-and-swap outcome.
+func TestCopyAndSwapIdentifiesBothSidesAsALeastPrivilegeEngineRole(t *testing.T) {
+	dbURL := testutil.NewDatabase(t, testutil.StartPostgres(t))
+	admin, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: dbURL})
+	require.NoError(t, err)
+	t.Cleanup(admin.Close)
+	owner := testutil.NewRole(t, admin, "NOLOGIN")
+	engine := testutil.NewRole(t, admin, "LOGIN PASSWORD '"+leastPrivilegeEnginePassword+"'")
+	t.Cleanup(func() {
+		// The owner owns the table and the engine the engine's schema by
+		// then; the roles' drops need nothing left behind. Cleanups run in
+		// reverse, so this runs before the drops.
+		_, err := admin.Exec(context.WithoutCancel(t.Context()), fmt.Sprintf(
+			"DROP OWNED BY %s, %s", pgx.Identifier{owner}.Sanitize(), pgx.Identifier{engine}.Sanitize()))
+		assert.NoError(t, err)
+	})
+	// The admin connection is not a superuser on every fixture, so OWNER TO
+	// needs the admin to be a member of the owner. The grantee is spelled by
+	// name: the Supabase image crashes on GRANT ... TO CURRENT_USER.
+	var adminRole string
+	require.NoError(t, admin.QueryRow(t.Context(), "SELECT current_user").Scan(&adminRole))
+	_, err = admin.Exec(t.Context(), fmt.Sprintf(`
+		GRANT %[1]s TO %[2]s;
+		GRANT %[1]s TO %[3]s;
+		GRANT CREATE ON DATABASE %[4]s TO %[3]s;
+		CREATE SCHEMA app;
+		GRANT USAGE, CREATE ON SCHEMA app TO %[1]s;
+		CREATE TABLE app.orders (
+		    id  int PRIMARY KEY,
+		    qty integer NOT NULL
+		);
+		INSERT INTO app.orders (id, qty)
+		SELECT g, g FROM generate_series(1, 100) g;
+		ALTER TABLE app.orders OWNER TO %[1]s`,
+		pgx.Identifier{owner}.Sanitize(), pgx.Identifier{adminRole}.Sanitize(),
+		pgx.Identifier{engine}.Sanitize(), pgx.Identifier{databaseName(t, dbURL)}.Sanitize()))
+	require.NoError(t, err)
+
+	// The function keeps the server's default ACL, and the role reaches it
+	// through PUBLIC alone.
+	var defaultACL, superuser, monitor, canExecute bool
+	require.NoError(t, admin.QueryRow(t.Context(), `
+		SELECT p.proacl IS NULL,
+		       r.rolsuper,
+		       pg_catalog.pg_has_role(r.rolname, 'pg_monitor', 'MEMBER'),
+		       pg_catalog.has_function_privilege(r.rolname, 'pg_catalog.pg_control_system()', 'EXECUTE')
+		FROM pg_catalog.pg_proc p, pg_catalog.pg_roles r
+		WHERE p.oid = 'pg_catalog.pg_control_system()'::pg_catalog.regprocedure
+		  AND r.rolname = $1`, engine).Scan(&defaultACL, &superuser, &monitor, &canExecute))
+	assert.True(t, defaultACL, "pg_control_system() carries the server's default ACL")
+	assert.False(t, superuser, "the engine role is not a superuser")
+	assert.False(t, monitor, "the engine role is not a member of pg_monitor")
+	assert.True(t, canExecute, "PUBLIC may execute pg_control_system()")
+
+	engineURL := withUser(t, dbURL, engine, leastPrivilegeEnginePassword)
+	enginePool, err := dbconn.NewPool(t.Context(), dbconn.Config{
+		URL:           engineURL,
+		MaxConnsFloor: migrate.CopySwapMinConns(copier.Options{}),
+	})
+	require.NoError(t, err)
+	t.Cleanup(enginePool.Close)
+
+	v, err := migrate.Run(t.Context(), enginePool,
+		parseOne(t, "ALTER TABLE app.orders ALTER COLUMN id TYPE bigint"),
+		copySwapRunOptions(engineURL, "app.orders"))
+	require.NoError(t, err)
+	assert.Equal(t, verdict.OutcomeExecutedViaCopyAndSwap, v.Outcome, "%s: %s", v.Reason, v.Detail)
+	var typ, tableOwner string
+	require.NoError(t, admin.QueryRow(t.Context(), `
+		SELECT pg_catalog.format_type(a.atttypid, a.atttypmod), c.relowner::pg_catalog.regrole::pg_catalog.text
+		FROM pg_catalog.pg_attribute a
+		JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
+		WHERE a.attrelid = 'app.orders'::pg_catalog.regclass
+		  AND a.attname = 'id'`).Scan(&typ, &tableOwner))
+	assert.Equal(t, "bigint", typ)
+	assert.Equal(t, owner, tableOwner, "the swapped-in table belongs to the owner, not the engine role")
+}
+
 // assertStopsBeforeAnyStatement runs the retype through Run and, as a
 // desired schema that also adds a column natively ahead of the retype,
 // through RunDesired, both on runPool with opts, and asserts that each stops
