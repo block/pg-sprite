@@ -156,8 +156,9 @@ func TestIntrospectDesiredCountsConstraintsCopiedFromAnExtensionSchema(t *testin
 // An extension schema can also hold an application's own objects. The file
 // reaches the schema to name an extension's objects, so a column default
 // that resolves to the application's make_id() there, or a column whose type
-// is the application's domain there, refuses the file and names the object.
-// An array of an extension's type is the extension's, and builds.
+// is the application's domain there, refuses the file and names the object,
+// whether the file names it bare or qualified with the schema. An array of an
+// extension's type is the extension's, and builds.
 func TestIntrospectDesiredRefusesANonExtensionObjectInAnExtensionSchema(t *testing.T) {
 	pool := extensionDatabase(t)
 	schema := testutil.NewSchema(t, pool)
@@ -166,11 +167,12 @@ func TestIntrospectDesiredRefusesANonExtensionObjectInAnExtensionSchema(t *testi
 		CREATE DOMAIN extensions.label AS text`)
 	require.NoError(t, err)
 
-	for _, tt := range []struct{ sql, object string }{
-		{"CREATE TABLE accounts (id bigint PRIMARY KEY DEFAULT make_id())", "make_id()"},
-		{"CREATE TABLE accounts (id bigint PRIMARY KEY, name label)", "label"},
+	for name, tt := range map[string]struct{ sql, object string }{
+		"bare function":      {"CREATE TABLE accounts (id bigint PRIMARY KEY DEFAULT make_id())", "make_id()"},
+		"qualified function": {"CREATE TABLE accounts (id bigint PRIMARY KEY DEFAULT extensions.make_id())", "make_id()"},
+		"bare domain":        {"CREATE TABLE accounts (id bigint PRIMARY KEY, name label)", "label"},
 	} {
-		t.Run(tt.object, func(t *testing.T) {
+		t.Run(name, func(t *testing.T) {
 			ds, err := statement.ParseDesired(tt.sql)
 			require.NoError(t, err)
 			widened, err := ds.WithExtensionSchemas("extensions")

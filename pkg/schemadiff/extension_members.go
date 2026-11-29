@@ -8,12 +8,13 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-// ErrNonExtensionObject is returned when a desired file's unqualified name
-// resolved, through an extension schema, to an object no extension installs.
-// The file reaches an extension schema so it can name an extension's types,
-// functions and operator classes, not an application's own objects that
-// happen to share the schema.
-var ErrNonExtensionObject = errors.New("an unqualified name resolved, through an extension schema, to an object no extension installs")
+// ErrNonExtensionObject is returned when a desired table uses an object in an
+// extension schema that no extension installs. The file reaches an extension
+// schema so it can name an extension's types, functions and operator classes,
+// not an application's own objects that happen to share the schema. The
+// catalog keeps no record of how the file wrote a name, so the rule holds
+// whether the file names the object bare or qualified with its schema.
+var ErrNonExtensionObject = errors.New("the table uses an object in an extension schema that no extension installs")
 
 // NonExtensionObjectError is [ErrNonExtensionObject] for one object.
 type NonExtensionObjectError struct {
@@ -25,7 +26,7 @@ type NonExtensionObjectError struct {
 }
 
 func (e *NonExtensionObjectError) Error() string {
-	return fmt.Sprintf("%v: %s in schema %s; name it with its schema, or move it out of the extension schema", ErrNonExtensionObject, e.Object, e.Schema)
+	return fmt.Sprintf("%v: %s in schema %s; move it out of that schema, or stop listing the schema as an extension schema", ErrNonExtensionObject, e.Object, e.Schema)
 }
 
 // Unwrap returns [ErrNonExtensionObject].
