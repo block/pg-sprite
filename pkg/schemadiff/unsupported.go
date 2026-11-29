@@ -29,6 +29,9 @@ const (
 	CauseAddedColumnCollation UnsupportedCause = "added-column-collation"
 	// CauseCollationChange refuses when an existing column's collation differs.
 	CauseCollationChange UnsupportedCause = "collation-change"
+	// CauseColumnStorage refuses when an existing column's compression method
+	// or storage mode differs.
+	CauseColumnStorage UnsupportedCause = "column-storage"
 	// CauseIdentity refuses when an existing column gains or loses identity, or a column
 	// to add declares an identity the plan cannot express.
 	CauseIdentity UnsupportedCause = "identity"
@@ -88,6 +91,7 @@ func UnsupportedCauses() []UnsupportedCause {
 		CauseSerialDefault,
 		CauseAddedColumnCollation,
 		CauseCollationChange,
+		CauseColumnStorage,
 		CauseIdentity,
 		CauseIdentitySequence,
 		CauseGenerated,
