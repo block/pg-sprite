@@ -141,23 +141,32 @@ are explained in the [suggest report contract](suggest-report.md#caveats-caveats
 
 ### Read the support matrix
 
-Excerpt, the first rows:
+Excerpt, the first area's opening row and its two column-retype rows:
 
 ```console
 $ pg-sprite capabilities
-AREA          OPERATION                     TIER MATURITY BACKEND        FRONT DOORS    OWNER     STATUS
-column_chang… `ADD COLUMN` (no default, a … t1   ga       native_as_is   m:yes d:yes    —         ✅
-column_chang… `ADD COLUMN` with volatile d… t2   —        copy_and_swap  m:ref d:ref    —         🟡
-column_chang… `DROP COLUMN`                 t1   ga       native_as_is   m:yes d:yes    —         ✅
-column_chang… `ALTER COLUMN TYPE`, general… t1   preview  copy_and_swap  m:yes d:yes    —         ✅
-column_chang… `RENAME COLUMN` / `RENAME TA… t3   —        none           m:ref d:n/a    —         ❌
+column_changes:
+  `ADD COLUMN` (no default, a constant default, or a non-volatile default
+  such as `now()`)
+    ✅ t1 · ga · native_as_is · migrate: yes · diff: yes
+
+  `ALTER COLUMN TYPE`, binary-coercible (proven against live column facts)
+    ✅ t1 · ga · native_as_is · migrate: yes · diff: yes
+
+  `ALTER COLUMN TYPE`, general (or with `USING`)
+    ✅ t1 · preview · copy_and_swap · migrate: yes · diff: yes
+    preview: runs only with migrate --copy-and-swap
 ```
 
-`m:` is `migrate` and `d:` is the declarative `diff`; `yes` runs, `ref` is
-refused today. `MATURITY` is set on supported rows only: `ga` is generally
-available, and `preview` runs only when the run opts in, such as
-`--copy-and-swap`. The full matrix, with the reason for every row, is
-[capabilities.md](capabilities.md); `--json` prints it for automation.
+Each operation is one block under its area: the full name, wrapped, then
+its status mark and tier, its maturity (supported rows only), its backend,
+and whether `migrate` and the declarative `diff` admit it (`yes` runs,
+`ref` is refused today, `n/a` does not apply). `ga` is generally available;
+a `preview` row also names the `migrate` flag a run passes to opt in
+(`diff` plans the route without opening it). A row that
+another tool owns names it on an `owner:` line. The full matrix, with the
+reason for every row, is [capabilities.md](capabilities.md); `--json`
+prints it for automation.
 
 ## Run a schema change
 
@@ -296,7 +305,7 @@ to copy-and-swap: it copies the rows into a shadow table while streaming live
 writes, verifies the copy, and swaps the tables under a brief lock.
 
 ```console
-$ pg-sprite migrate --dry-run --alter "ALTER TABLE orders ALTER COLUMN user_id TYPE bigint"
+$ pg-sprite migrate --dry-run --copy-and-swap --alter "ALTER TABLE orders ALTER COLUMN user_id TYPE bigint"
 statement 1:
   ALTER TABLE orders ALTER COLUMN user_id TYPE bigint;
 
@@ -312,10 +321,23 @@ note:
   open the preview route, --free-disk, and logical decoding on the server;
   --block-writes instead blocks the table's writes until the swap (offline
   mode))
+…
+apply:
+  re-run without --dry-run, adding --free-disk SIZE, the free space on the
+  table's volume; the server needs logical decoding, or add --block-writes
+  public.orders to block the table's writes instead
 ```
 
 The route is in preview, so the run must open it with `--copy-and-swap`, and
-must say how much disk is free so the preflight can check the shadow fits:
+must say how much disk is free so the preflight can check the shadow fits.
+The dry run takes `--copy-and-swap` as the run does: without it, the dry run
+ends in the run's own `copy-and-swap-refused` verdict, cause
+`copy-and-swap-not-enabled`, and exits 2, so a pipeline that gates on the dry
+run does not pass a change the run refuses. The route's other flags
+(`--free-disk`, `--slot-lag-ceiling`, `--keep-old`, `--block-writes`) are for
+the run only: the dry run executes nothing and checks no free space, so it
+rejects them, and a wrapper that shares one flag list between the two drops
+them from the dry run.
 
 ```console
 $ pg-sprite migrate --copy-and-swap --free-disk 10GiB --alter "ALTER TABLE orders ALTER COLUMN user_id TYPE bigint"
@@ -329,7 +351,8 @@ Without `--copy-and-swap` the same command is refused with
 `copy-and-swap-refused` and nothing runs. A table shape copy-and-swap does not
 carry is refused the same way, with every shape the table has listed in one
 refusal (`causes` in `--json`), each with the objects behind it and what to do
-next. A live run needs `wal_level=logical`;
+next; `migrate --desired --json` carries the same `causes` on a plan it refuses
+whole for the table's shape. A live run needs `wal_level=logical`;
 `--block-writes SCHEMA.TABLE` runs without it by blocking the table's writes
 until the swap, and, if the run stops or is killed first, until it is finished
 or discarded. A stopped run resumes when you run the same command again, in the
@@ -338,9 +361,35 @@ same mode: a run of the other mode, such as the stopped statement run without
 `resume-mode-mismatch` and told which flag to add or drop.
 `--restart SCHEMA.TABLE` starts it over, and
 [`discard SCHEMA.TABLE`](#abandon-a-stopped-copy-and-swap-run) abandons it
-without running the change. Choosing between live and
-offline, what a run needs, and how to stop one are in
+without running the change. A run whose table you changed by hand since it
+started — a column or an index added, say — cannot resume: its cutover stops
+with `cutover-schema-drift`, or running the same command again is refused with
+`resume-source-changed` (exit 2), and the detail names the shadow, the slot or
+fence, and the checkpoint row the run leaves, and both ways past them:
+
+```console
+$ pg-sprite migrate --copy-and-swap --free-disk 10GiB --alter "ALTER TABLE orders ALTER COLUMN user_id TYPE bigint"
+refused (copy-and-swap-refused)
+  table:     public.orders
+  class:     environmental
+  statement: ALTER TABLE public.orders ALTER COLUMN user_id TYPE bigint
+  detail:    public.orders changed since this run built its shadow (for example a column or index added by hand); the stopped run cannot resume, and it leaves shadow table public._pgsprite_c74da4a21f58f903_new, replication slot pgsprite_a725d037, which retains WAL on the server until it is dropped, publication pgsprite_a725d037, and the checkpoint row in phase verifying; start over by running the same pg-sprite migrate command with --restart public.orders, or abandon the run without running the change with pg-sprite discard public.orders
+```
+
+Choosing between live and offline, what a run needs, and how to stop one are in
 [copy-and-swap.md](copy-and-swap.md).
+
+`--keep-old` keeps the old table for a rollback window instead of dropping it. The
+detail then names it and the statement that drops it once you no longer need it
+(`--json` also carries the name as `retained_table`):
+
+```console
+$ pg-sprite migrate --copy-and-swap --free-disk 10GiB --keep-old --alter "ALTER TABLE orders ALTER COLUMN user_id TYPE bigint"
+executed via copy-and-swap
+  table:     public.orders
+  statement: ALTER TABLE public.orders ALTER COLUMN user_id TYPE bigint
+  detail:    verified 5000 rows in 3 chunks; the retained source is kept as "public"."_pgsprite_c74da4a21f58f903_old"; DROP TABLE "public"."_pgsprite_c74da4a21f58f903_old" removes it with its indexes once it is no longer needed, and a later copy-and-swap of this table is refused until then; the new table was analyzed before the swap, so the planner has its statistics
+```
 
 ## Manage tables from schema files
 
@@ -371,7 +420,9 @@ CREATE INDEX orders_total_idx ON orders USING btree (total);
 
 `pull` never overwrites a file, and refuses a table it cannot render
 faithfully. A `diff` against a freshly pulled file reports no changes, which
-proves the baseline. [pull.md](pull.md) covers the refused shapes.
+proves the baseline. [pull.md](pull.md) covers the refused shapes. `pull`
+writes no file for a copy-and-swap run's own tables, such as the
+`_pgsprite_<hash>_old` table `--keep-old` retains.
 `pg-sprite fmt schema/orders.sql` prints a hand-edited file in canonical form,
 without a database. `pg-sprite lint --desired schema/orders.sql` runs, also
 without a database, the file admission `diff` and `migrate --desired` share: a
@@ -512,6 +563,23 @@ executed natively
   detail:    committed within budgets (lock 3s, statement 30s): the change was effectively instant
   allowed:   the statement's data loss was acknowledged (allow-destructive)
 executed-natively: converged: all 2 planned statements committed and a fresh plan is empty
+```
+
+When another index or key keeps what a dropped index gave the table, the plan
+names it under the destructive warning. Here the file replaces the index on
+`orders(user_id)` with one on `(user_id, created_at)`, which pg-sprite builds
+first:
+
+```console
+statement 2:
+  DROP INDEX public.orders_user_id_idx;
+
+warning[destructive]:
+  this change discards live data or structure
+
+note:
+  orders_user_id_created_at_idx answers the same lookups, and is in place
+  before this drop runs
 ```
 
 A dry run checks the pin the same way, so a stale pin is caught before the
@@ -742,6 +810,24 @@ WHERE slot_name LIKE 'pgsprite_%';
 it verifies and swaps. A slot with `active` false belongs to a stopped run: it
 keeps WAL on the server until you resume the run or start it over, as
 [copy-and-swap.md](copy-and-swap.md#stop-resume-and-start-over) describes.
+
+When the slot holds more WAL than `--slot-lag-ceiling`, the run stops (exit 1,
+`failed (slot-lag-exceeded)`) and keeps the slot and its progress. The detail's
+first line names the slot, the WAL it holds, and the ceiling; the next gives the
+command that resumes it, with a suggested ceiling:
+
+```console
+  detail:    stopped: slot pgsprite_9f3b2c71 holds 238.7 MiB of WAL, over the 64 MiB slot-lag ceiling; the checkpoint row and the slot stay.
+             Rerun the same statement with --slot-lag-ceiling 512MiB to resume, or run pg-sprite discard public.c200 to drop the run and free the WAL.
+```
+
+The suggestion is twice the WAL the slot retained, never below twice the
+ceiling, rounded up to a power of two. With `--json` the verdict's `slot_lag`
+object carries `slot`, `retained_bytes`, `unconfirmed_bytes`, `ceiling_bytes`,
+`suggested_ceiling_bytes`, and `resumable`, so a script resumes without reading
+the detail. stderr gets one line pointing at the verdict. The full example is
+in [cli-output-examples.md](cli-output-examples.md), and what each cause means
+is in [replication-slots.md](replication-slots.md#the-slot-lag-ceiling).
 
 ### Drop orphan slots
 
