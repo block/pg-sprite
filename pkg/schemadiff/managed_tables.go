@@ -30,9 +30,9 @@ const listManagedTablesSQL = `
 // ListManagedTables returns, sorted by name, the tables of a live PostgreSQL
 // schema that a declarative schema directory is expected to account for: the
 // set pull enumerates before it exports each one. Ordinary tables and
-// partitioned parents are listed, INHERITS children among them; partitions
-// are represented by their parent's PARTITION BY and extension members
-// belong to their extension, so neither is a table an owner declares. The
+// partitioned parents are listed, INHERITS children among them. Partitions
+// are not: no desired file can declare one, so [ListUnmodeledObjects]
+// reports them, and extension members belong to their extension. The
 // copy-and-swap route's own tables — a stopped run's shadow, a source
 // retained under --keep-old — are the engine's, named as
 // IsEngineRelationName matches, and are not listed either: a listing that
