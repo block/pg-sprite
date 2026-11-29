@@ -164,7 +164,10 @@ writes anything ([ST-6](invariants.md#st-6--preflight-before-the-first-write),
 [RF-1](invariants.md#refusals-and-preflight-rf), [RF-2](invariants.md#refusals-and-preflight-rf)).
 `CheckCopySwapShape` raises the shape causes as an `*UnsupportedCopySwapShapeError` and
 `CheckCopySwapEnvironment` raises the cluster and volume causes as a
-`*CopySwapEnvironmentError`; `CopySwapRefusalCauseOf` reads the cause through either. A shape
+`*CopySwapEnvironmentError`; `CopySwapRefusalCauseOf` reads the cause through either. A table
+owner without `USAGE` and `CREATE` on the table's schema, which `CheckCopySwapEnvironment`
+checks before the cluster and volume, is no cause here: it is a `*PrivilegeError`, refused as
+`insufficient-privileges` like every missing grant. A shape
 refusal reports every shape cause the table has in one refusal: its `Cause` is the first the
 check decides, in the order of the table below, and its `Causes` lists all of them, each with
 its detail, naming the objects behind it, and one next step. An
