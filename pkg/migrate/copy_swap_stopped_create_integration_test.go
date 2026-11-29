@@ -6,7 +6,9 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/block/pg-sprite/pkg/checkpoint"
 	"github.com/block/pg-sprite/pkg/diffplan"
+	"github.com/block/pg-sprite/pkg/preflight"
 	"github.com/block/pg-sprite/pkg/schemachange"
 	"github.com/block/pg-sprite/pkg/statement"
 	"github.com/block/pg-sprite/pkg/verdict"
@@ -52,7 +54,7 @@ func ordersDesired(t *testing.T) statement.DesiredSchema {
 // their own create: the row and the shadow describe the dropped table, and
 // a table created beside them would meet that row on its next
 // copy-and-swap run. Nothing is created, and the row and the shadow stay as
-// they were for the operator to remove.
+// they were for pg-sprite discard, which the detail names, to remove.
 func TestRunDesiredRefusesToCreateATableOverAStoppedCopySwapRun(t *testing.T) {
 	f := newCopySwapFixtureOwnStore(t)
 	f.dropOrdersUnderStoppedRetype(t)
@@ -68,6 +70,7 @@ func TestRunDesiredRefusesToCreateATableOverAStoppedCopySwapRun(t *testing.T) {
 	assert.False(t, f.relationExists(t, "orders"), "nothing was created")
 	assert.Equal(t, before, f.inspectRow(t), "the stopped run's row is untouched")
 	assert.True(t, f.relationExists(t, schemachange.ShadowName(f.schema, "orders")), "the stopped run's shadow stands")
+	assert.Contains(t, res.Detail, "run pg-sprite discard "+f.schema+".orders", "the way out is the discard by name")
 }
 
 // The dry run of the same file forecasts the refusal the apply gives, the
@@ -92,19 +95,32 @@ func TestAdmitPlanStoppedRunForecastsTheCreateRefusal(t *testing.T) {
 	assert.Equal(t, applied, forecast)
 }
 
-// pg-sprite discard proves the shape of the table it discards for, and
-// orders is gone, so the stopped run is removed by hand as the refusal
-// says: its row deleted and its shadow dropped (the run blocked writes, so
-// it holds no slot for pg-sprite reap, and DROP TABLE took its fence). The
-// same file then creates orders.
-func TestRunDesiredCreatesTheTableOnceTheStoppedRunIsRemovedByHand(t *testing.T) {
+// discardGoneOrders discards the stopped run on orders, a table no longer
+// there, as pg-sprite discard does: by the table's name, with replication
+// access proven when the run holds a slot.
+func (f copySwapFixture) discardGoneOrders(t *testing.T, logicalDecoding bool) schemachange.Discarded {
+	t.Helper()
+	gone, err := preflight.CheckTableGone(t.Context(), f.pool, f.schema, "orders", logicalDecoding)
+	require.NoError(t, err)
+	store, err := checkpoint.NewStore(f.pool, checkpoint.Options{})
+	require.NoError(t, err)
+	runner, err := schemachange.NewRunner(f.cfg, store, schemachange.RunOptions{})
+	require.NoError(t, err)
+	discarded, err := runner.DiscardGone(t.Context(), f.pool, gone)
+	require.NoError(t, err)
+	return discarded
+}
+
+// The refusal's remedy is the discard by the table's name, which drops the
+// shadow and deletes the row (the run blocked writes, so it holds no slot,
+// and DROP TABLE took its fence). The same file then creates orders.
+func TestRunDesiredCreatesTheTableOnceTheStoppedRunIsDiscarded(t *testing.T) {
 	f := newCopySwapFixtureOwnStore(t)
 	f.dropOrdersUnderStoppedRetype(t)
-	f.exec(t, `
-		DELETE FROM pgsprite.pgsprite_checkpoint
-		WHERE schema_name = '{schema}'
-			AND table_name = 'orders'`)
-	f.exec(t, `DROP TABLE {schema}.`+schemachange.ShadowName(f.schema, "orders"))
+
+	discarded := f.discardGoneOrders(t, false)
+	assert.Equal(t, schemachange.ShadowName(f.schema, "orders"), discarded.Shadow)
+	assert.Equal(t, checkpoint.PhaseVerifying, discarded.RowPhase)
 
 	res, err := RunDesired(t.Context(), f.pool, DesiredRequest{Schema: f.schema, Desired: ordersDesired(t)}, DefaultOptions())
 	require.NoError(t, err)
@@ -112,4 +128,41 @@ func TestRunDesiredCreatesTheTableOnceTheStoppedRunIsRemovedByHand(t *testing.T)
 	assert.Len(t, res.Verdicts, 2, "the CREATE TABLE and the index build")
 	assert.True(t, f.relationExists(t, "orders"))
 	assert.True(t, f.relationExists(t, "orders_qty_idx"))
+}
+
+// A live run of the retype, stopped mid-copy, holds a replication slot and
+// a publication besides its shadow and row, and DROP TABLE leaves all four.
+// The create is refused over them, and its detail names the discard by the
+// table's name, which drops all four, slot and publication included. The
+// same file then creates orders, and no slot of the run's name is left to
+// hold WAL.
+func TestRunDesiredCreatesTheTableOnceALiveStoppedRunIsDiscarded(t *testing.T) {
+	f := newDecodingCopySwapFixture(t)
+	f.createOrders(t)
+	live := f.options()
+	live.CopySwap.BlockWrites = ""
+	f.stopMidCopy(t, `
+		ALTER TABLE {schema}.orders
+			ALTER COLUMN qty TYPE bigint`, live)
+	slot := f.inspectRow(t).SlotName
+	require.NotEmpty(t, slot, "a live run streams through a slot")
+	f.exec(t, `DROP TABLE {schema}.orders CASCADE`)
+
+	refused, err := RunDesired(t.Context(), f.pool, DesiredRequest{Schema: f.schema, Desired: ordersDesired(t)}, DefaultOptions())
+	require.NoError(t, err)
+	assert.Equal(t, verdict.CauseCopyAndSwapRunStopped, refused.Cause, "%s: %s", refused.Reason, refused.Detail)
+	assert.Contains(t, refused.Detail, "run pg-sprite discard "+f.schema+".orders")
+
+	discarded := f.discardGoneOrders(t, true)
+	assert.Equal(t, slot, discarded.Slot)
+	assert.Equal(t, slot, discarded.Publication)
+
+	res, err := RunDesired(t.Context(), f.pool, DesiredRequest{Schema: f.schema, Desired: ordersDesired(t)}, DefaultOptions())
+	require.NoError(t, err)
+	assert.Equal(t, verdict.OutcomeExecuted, res.Outcome, "%s: %s", res.Reason, res.Detail)
+	assert.True(t, f.relationExists(t, "orders"))
+	var slotLeft bool
+	require.NoError(t, f.pool.QueryRow(t.Context(),
+		`SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_replication_slots WHERE slot_name = $1)`, slot).Scan(&slotLeft))
+	assert.False(t, slotLeft, "the run's slot no longer holds WAL")
 }

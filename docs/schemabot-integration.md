@@ -1449,12 +1449,17 @@ A plan that creates its table checks too. A run's source can be dropped while th
 stopped (`DROP TABLE ... CASCADE` takes the table and its write fence, not the shadow), and
 the run's row, its shadow, and any slot then describe a table that no longer exists. A desired
 file that creates a table of that name is refused with the same cause before anything is
-created, dry run and apply alike, as the row security doors refuse their own create. `pg-sprite
-discard` cannot remove such a run, since it proves the shape of the table it discards for:
-with no run in flight, delete the table's row from `pgsprite.pgsprite_checkpoint`, drop the
-shadow (`_pgsprite_…_new` in the table's schema) or the retained source (`_pgsprite_…_old`),
-whichever stands, and run `pg-sprite reap` (`Store.ReapOrphanSlots`) for a live run's slot,
-which no row then names; the file then creates the table.
+created, dry run and apply alike, as the row security doors refuse their own create. The
+refusal's detail names the way out: `pg-sprite discard SCHEMA.TABLE`
+(`schemachange.Runner.DiscardGone`, [below](#discarding-without-running-the-change)) takes the
+run by the table's name and drops its shadow, its slot and publication, and its row; the
+shadow may be the last copy of the rows the run copied, so rename it first to keep them. The
+file then creates the table. A `cutover` row is the exception: the discard refuses it, since
+no table is left to say whether its swap committed, and when it did the retained source
+(`_pgsprite_…_old`) is the table's rows before the change and the only copy left, so the
+detail says to keep it and to remove the run by hand once the catalog has been read. A host
+that routes this cause by its remedy reads `Plan.TableExists`: `false` is this case, where
+the stopped run cannot be resumed and only the discard clears it.
 
 **What `--restart` excludes.** It is a copy-and-swap acknowledgement, so it is an error —
 before any verdict, with nothing executed or discarded — on a statement the router sends
