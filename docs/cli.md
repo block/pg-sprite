@@ -396,7 +396,9 @@ holds the table through the cutover stops the run
 (`code: budget-lock-exceeded`), with nothing swapped, after about
 `--cutover-attempts` (5) times `--lock-timeout` (3s) plus a backoff between
 attempts, 20s by default; `--cutover-attempts 2 --lock-timeout 1s` gives way
-after 2.5s ([cutover lock budget](copy-and-swap.md#cutover-lock-budget)).
+after 2.5s, and the largest budget allowed, 10 attempts with `--lock-timeout`
+just under 15s, waits about 172s, with a `--block-writes` run's writes blocked
+throughout ([cutover lock budget](copy-and-swap.md#cutover-lock-budget)).
 Choosing between live and offline, what a run needs, and how to stop one are
 in [copy-and-swap.md](copy-and-swap.md).
 

@@ -661,8 +661,10 @@ reads of `pg_locks` 200 ms apart, and a transaction seen holding `ACCESS SHARE`,
 While a run waits, its tracker carries `detail.lock_holder_wait` naming the holder's backend.
 
 **The budget is the operator's.** `LockAttempts` (1 to `schemachange.MaxLockAttempts`, 10;
-default 5) and the cutover's `lock_timeout` (default 3 s, shorter than the swap's
-`statement_timeout`, which a lock wait would otherwise hit first and end the attempts unretried)
+default 5) and the cutover's `lock_timeout` (default 3 s, shorter than half the swap's
+`statement_timeout`: the swap's one `LOCK TABLE` waits for the source and the shadow in turn,
+each wait under `lock_timeout`, and two waits that reach the statement timeout end the attempts
+unretried)
 reach the swap from `migrate.CopySwapOptions.CutoverLockAttempts` and `CutoverLockTimeout`, and on
 the CLI from `--cutover-attempts` and the shared `--lock-timeout`, the same lock budget every
 native step runs under. They set both the live run's window and each attempt's wait, so one pair

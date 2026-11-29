@@ -107,8 +107,12 @@ type CutoverOptions struct {
 	// LockAttempts is how many times the swap tries to take ACCESS
 	// EXCLUSIVE before giving up (LK-2), at most MaxLockAttempts. Zero
 	// means the default, five. Options.LockTimeout bounds each attempt's
-	// wait outside the lock queue and its wait in it, and must be shorter
-	// than Options.StatementTimeout.
+	// wait outside the lock queue and each lock wait in it, and must be
+	// shorter than half of Options.StatementTimeout, since the swap waits
+	// for the source's lock and the shadow's in one statement. Cutover and
+	// the Runner refuse other options with ErrInvalidOptions before any
+	// attempt, so a statement timeout at or under twice the lock timeout
+	// (six seconds with the default three-second lock timeout) is refused.
 	LockAttempts int
 	// LockBackoff is the wait after the first failed attempt; each later
 	// wait is one step longer. Zero means the default.
@@ -162,11 +166,15 @@ func (o CutoverOptions) validate() error {
 	if o.LockBackoff < 0 {
 		return fmt.Errorf("%w: lock backoff %s is negative; use zero for the default", ErrInvalidOptions, o.LockBackoff)
 	}
-	// A lock wait as long as the statement timeout is cut short by the
-	// statement timeout, which the retry loop does not retry, so the run
-	// would stop on its first queued attempt with the rest never tried.
-	if o.lockTimeout() >= o.statementTimeout() {
-		return fmt.Errorf("%w: lock timeout %s must be shorter than the swap's statement timeout %s", ErrInvalidOptions, o.lockTimeout(), o.statementTimeout())
+	// The swap locks the source and the shadow in one statement, and
+	// lock_timeout bounds each of the two lock waits while
+	// statement_timeout bounds the statement. Two waits that do not fit
+	// inside it end on the statement timeout, which the retry loop does
+	// not retry, so the run would stop with the rest of its attempts never
+	// tried.
+	if 2*o.lockTimeout() >= o.statementTimeout() {
+		return fmt.Errorf("%w: lock timeout %s must be shorter than half the swap's statement timeout %s, since the swap waits for two locks in one statement",
+			ErrInvalidOptions, o.lockTimeout(), o.statementTimeout())
 	}
 	return nil
 }

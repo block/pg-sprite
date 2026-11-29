@@ -28,7 +28,8 @@ func TestCutoverBudgetFlagsReachTheCopySwapPolicy(t *testing.T) {
 }
 
 // An attempt count outside one to ten, zero included, and, with the route
-// open, a lock timeout no shorter than the swap's 30s statement timeout are
+// open, a lock timeout no shorter than 15s, half the swap's 30s statement
+// timeout since the swap waits for two locks in one statement, are
 // usage errors: exit 1 with the flag named on stderr and nothing on stdout,
 // before anything dials the server. Zero is refused rather than read as
 // the default so a typed value always means the attempts it spells.
@@ -41,7 +42,7 @@ func TestCutoverBudgetFlagsRefuseAnUnboundedBudget(t *testing.T) {
 		{name: "zero attempts", flag: "--cutover-attempts=0", want: "--cutover-attempts"},
 		{name: "negative attempts", flag: "--cutover-attempts=-1", want: "--cutover-attempts"},
 		{name: "attempts above the cap", flag: "--cutover-attempts=11", want: "--cutover-attempts"},
-		{name: "lock timeout equal to the statement timeout", flag: "--lock-timeout=30s", want: "--lock-timeout"},
+		{name: "lock timeout of half the statement timeout", flag: "--lock-timeout=15s", want: "--lock-timeout"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var stdout, stderr bytes.Buffer
@@ -58,7 +59,7 @@ func TestCutoverBudgetFlagsRefuseAnUnboundedBudget(t *testing.T) {
 	}
 }
 
-// A lock timeout of 30s or more is still a native step's budget to set:
+// A lock timeout of 15s or more is still a native step's budget to set:
 // with the copy-and-swap route closed, the cutover never runs, so the
 // grammar does not refuse it.
 func TestALongLockTimeoutIsRefusedOnlyWithTheRouteOpen(t *testing.T) {

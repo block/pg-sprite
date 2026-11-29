@@ -33,21 +33,24 @@ func TestCutoverOptionsValidateRefusesNegativeBounds(t *testing.T) {
 }
 
 // The attempts are capped, so no caller can turn the bounded retry into a
-// wait of hours, and the lock timeout must be shorter than the swap's
-// statement timeout, or the first queued attempt would end on the
-// statement timeout, which is not retried. The defaults pass both checks.
+// wait of hours, and two lock timeouts must fit inside the swap's
+// statement timeout: the swap waits for the source's lock and the
+// shadow's in one statement, and a statement timeout that ends those waits
+// is not retried. The defaults pass both checks.
 func TestCutoverOptionsValidateRefusesUnboundedBudgets(t *testing.T) {
 	require.NoError(t, CutoverOptions{LockAttempts: MaxLockAttempts}.validate())
 	require.ErrorIs(t, CutoverOptions{LockAttempts: MaxLockAttempts + 1}.validate(), ErrInvalidOptions)
 
-	require.NoError(t, CutoverOptions{Options: Options{LockTimeout: 29 * time.Second}}.validate(),
-		"just under the default 30s statement timeout")
-	require.ErrorIs(t, CutoverOptions{Options: Options{LockTimeout: 30 * time.Second}}.validate(), ErrInvalidOptions,
-		"equal to the default statement timeout")
-	require.ErrorIs(t, CutoverOptions{Options: Options{LockTimeout: 2 * time.Second, StatementTimeout: time.Second}}.validate(), ErrInvalidOptions,
-		"longer than a caller's own statement timeout")
-	require.ErrorIs(t, CutoverOptions{Options: Options{StatementTimeout: 2 * time.Second}}.validate(), ErrInvalidOptions,
-		"the default 3s lock timeout is longer than a 2s statement timeout")
+	require.NoError(t, CutoverOptions{Options: Options{LockTimeout: 14 * time.Second}}.validate(),
+		"two 14s waits fit inside the default 30s statement timeout")
+	require.ErrorIs(t, CutoverOptions{Options: Options{LockTimeout: 20 * time.Second}}.validate(), ErrInvalidOptions,
+		"two 20s waits do not fit inside the default 30s statement timeout")
+	require.ErrorIs(t, CutoverOptions{Options: Options{LockTimeout: 15 * time.Second}}.validate(), ErrInvalidOptions,
+		"two 15s waits fill the default statement timeout exactly")
+	require.ErrorIs(t, CutoverOptions{Options: Options{LockTimeout: 2 * time.Second, StatementTimeout: 3 * time.Second}}.validate(), ErrInvalidOptions,
+		"two 2s waits do not fit inside a caller's own 3s statement timeout")
+	require.ErrorIs(t, CutoverOptions{Options: Options{StatementTimeout: 6 * time.Second}}.validate(), ErrInvalidOptions,
+		"two of the default 3s lock waits fill a 6s statement timeout")
 }
 
 // The exhausted retry names its attempts in a typed field and still

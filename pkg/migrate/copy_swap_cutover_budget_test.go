@@ -28,8 +28,9 @@ func TestCopySwapCutoverBudgetsReachTheRunner(t *testing.T) {
 
 // An opened route refuses, before any database work, a cutover budget the
 // swap could not honour: attempts outside one to the cap, a lock timeout
-// PostgreSQL would read as no timeout, and one the swap's statement timeout
-// would cut short with no retry. A closed route reads neither field, so a
+// PostgreSQL would read as no timeout, and one whose two lock waits, on the
+// source and the shadow in one statement, the swap's 30s statement timeout
+// could cut short with no retry. A closed route reads neither field, so a
 // host that shares one lock timeout with its native budget is not refused.
 func TestCopySwapCutoverBudgetsAreBounded(t *testing.T) {
 	for _, tc := range []struct {
@@ -40,12 +41,12 @@ func TestCopySwapCutoverBudgetsAreBounded(t *testing.T) {
 	}{
 		{name: "defaults", refused: false},
 		{name: "a tightened budget", attempts: 1, timeout: time.Millisecond, refused: false},
-		{name: "the most attempts", attempts: schemachange.MaxLockAttempts, timeout: 29 * time.Second, refused: false},
+		{name: "the most attempts", attempts: schemachange.MaxLockAttempts, timeout: 14999 * time.Millisecond, refused: false},
 		{name: "negative attempts", attempts: -1, refused: true},
 		{name: "attempts above the cap", attempts: schemachange.MaxLockAttempts + 1, refused: true},
 		{name: "a negative lock timeout", timeout: -time.Second, refused: true},
 		{name: "a lock timeout below a millisecond", timeout: 999 * time.Microsecond, refused: true},
-		{name: "a lock timeout equal to the statement timeout", timeout: 30 * time.Second, refused: true},
+		{name: "a lock timeout of half the statement timeout", timeout: 15 * time.Second, refused: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			opts := DefaultOptions()

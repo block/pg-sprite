@@ -645,12 +645,17 @@ this route: the Runner's sessions carry `pkg/dbconn`'s bounded `lock_timeout` an
 `statement_timeout`, the cutover runs its own bounded lock retry, budgeted by
 `CutoverLockAttempts` (1 to `schemachange.MaxLockAttempts`; zero takes five) and
 `CutoverLockTimeout` (each attempt's wait outside the lock queue and in it; zero takes 3 s, and a
-value must be shorter than the swap's 30 s `statement_timeout`) — a reader that holds the table
+value must be shorter than 15 s, half the swap's 30 s `statement_timeout`, since the swap waits for
+the source's lock and the shadow's in one statement) — a reader that holds the table
 through the cutover stops the run, `code: budget-lock-exceeded`, after about the attempts times
 the lock timeout plus the backoffs between them, 20 s at the defaults; the CLI wires the native
 `--lock-timeout` into `CutoverLockTimeout`, so an adapter that shares one lock budget across
 routes passes it to both, and a value the route would refuse fails an opened route's call before
-any database work, with no verdict. The budget is not checkpointed, so a resume may pass another.
+any database work, whatever the statement routes to, with no verdict and a plain error like the
+other `Options` checks, not one matching `schemachange.ErrInvalidOptions`. A direct caller of
+`schemachange.Cutover` or the Runner is held to the same relation between its own
+`Options.LockTimeout` and `Options.StatementTimeout`, refused with `ErrInvalidOptions` before
+the first attempt. The budget is not checkpointed, so a resume may pass another.
 The size ceiling guards
 the native route's blind bounded attempt, which this route never makes. A statement routed to copy-and-swap and run with `--force`
 does not take this route at all: `--force` keeps its one meaning, the submitted form run

@@ -318,8 +318,9 @@ Two flags set the budget:
 - `--lock-timeout` (`CopySwapOptions.CutoverLockTimeout`): how long each attempt waits outside
   the queue and then in it; 3s unless set. It is the same lock budget the native steps run
   under, so one flag says how long the application may wait behind any lock request
-  pg-sprite makes. With `--copy-and-swap` it must be shorter than the swap's 30s statement
-  timeout, which would otherwise cut the first queued attempt short with no retry.
+  pg-sprite makes. With `--copy-and-swap` it must be shorter than 15s, whatever the
+  statement routes to: the swap waits for the table's lock and the shadow's in one statement
+  under a 30s statement timeout, and two waits that overrun it end the run with no retry.
 
 A reader or writer that holds the table through the cutover stops the run after about the
 attempts times the lock timeout, plus the backoffs between them: 5 × 3s + 5s = 20s with the
@@ -329,8 +330,12 @@ the backend that held the table; nothing was swapped, and the shadow, the saved 
 the run's slot or fence stay, so running the same command again once that transaction has
 ended resumes the run and finishes the swap. Lower the budget to give way sooner on a hot table
 whose readers cannot tolerate even a short stall; raise it to wait longer on a busy one whose
-long reports keep outlasting the default. The budget is a property of each run, not of the
-saved progress: a resume may pass a different one.
+long reports keep outlasting the default. Raising it has a cost at both ends. At the largest
+values allowed, 10 attempts of just under 15s, a reader that never lets go holds the run for
+about 172s before it stops; a `--block-writes` run keeps the table's writes blocked for all of
+that and after the stop, until the same command runs again; and on a live run each lock
+request that does queue stalls the application behind it for up to `--lock-timeout`. The
+budget is a property of each run, not of the saved progress: a resume may pass a different one.
 
 ## Run it
 
