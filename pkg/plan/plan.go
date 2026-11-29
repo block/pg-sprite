@@ -92,7 +92,8 @@ import (
 // kind of foreign-key drop a declarative-foreign-key refusal is.
 // Version 37 added the published-without-key create-shape cause.
 // Version 38 added the statement-level lookups_kept_by field.
-const FormatVersion = 38
+// Version 39 added the trigger_reads and unchecked_triggers decision fields.
+const FormatVersion = 39
 
 // Source identifies which front door derived the plan.
 type Source string

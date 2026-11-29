@@ -523,6 +523,37 @@ func TestClassifyRefusesChangingAColumnATriggerNames(t *testing.T) {
 	}
 }
 
+// A trigger whose function reads a column records no dependency on it, so
+// PostgreSQL lets the column be retyped or dropped and the trigger then
+// fails. The decision names such a trigger, and a trigger whose function
+// cannot be checked, without changing the route the change takes. A rename,
+// which the function does not follow either, names neither: renaming is
+// already an app-breaking change of its own.
+func TestClassifyNamesTriggersWhoseFunctionReadsTheColumn(t *testing.T) {
+	reads := []string{`"stamp" ON "public"."orders" (function "public"."stamp"() line 3)`}
+	unchecked := []string{`"audit" ON "public"."orders" (function "public"."audit"() runs dynamic SQL)`}
+	facts := planner.Facts{
+		ColumnTypes:       map[string]string{"status": "character varying(16)", "note": "text"},
+		TriggerReads:      dependentsEverywhere("status", reads),
+		UncheckedTriggers: planner.ColumnDependents{Tree: map[string][]string{"status": unchecked, "note": unchecked}, Drop: map[string][]string{"status": unchecked, "note": unchecked}, Own: map[string][]string{"status": unchecked, "note": unchecked}},
+	}
+	for sql, reason := range map[string]planner.Reason{
+		"ALTER TABLE orders ALTER COLUMN status TYPE varchar(64)": planner.ReasonBinaryCoercible,
+		"ALTER TABLE orders DROP COLUMN status":                   planner.ReasonMetadataOnly,
+	} {
+		d := classifyWithFacts(t, sql, facts)
+		assert.Equal(t, reason, d.Reason, sql)
+		assert.Equal(t, reads, d.TriggerReads, sql)
+		assert.Equal(t, unchecked, d.UncheckedTriggers, sql)
+	}
+	d := classifyWithFacts(t, "ALTER TABLE orders DROP COLUMN note", facts)
+	assert.Empty(t, d.TriggerReads, "no function reads note")
+	assert.Equal(t, unchecked, d.UncheckedTriggers)
+	d = classifyWithFacts(t, "ALTER TABLE orders RENAME COLUMN status TO state", facts)
+	assert.Empty(t, d.TriggerReads)
+	assert.Empty(t, d.UncheckedTriggers)
+}
+
 // PostgreSQL refuses to retype or drop a column a publication's column
 // list or row filter names, so either change is refused with the
 // publications named and a manual path that suits the change. A rename,

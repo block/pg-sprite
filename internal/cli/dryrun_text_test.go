@@ -1056,3 +1056,33 @@ func TestDryRunTextColumnLimitRefusal(t *testing.T) {
 	assert.Contains(t, text, onlineDDLReferenceURL+"#column-limit")
 	assert.NotContains(t, text, "knows no safe path")
 }
+
+// A change that runs is still warned of when a trigger's function reads
+// the column it drops, since PostgreSQL lets the drop break the trigger,
+// and a trigger whose function cannot be checked is noted.
+func TestDryRunTextWarnsOfATriggerWhoseFunctionReadsTheColumn(t *testing.T) {
+	report := plan.NewReport(plan.SourceAlter)
+	report.Schema, report.Table, report.ServerVersion = "app", "orders", "16.10"
+	report.Disposition = router.DispositionExecute
+	report.Statements = append(report.Statements, plan.Statement{
+		SQL:         "ALTER TABLE app.orders DROP COLUMN updated_at",
+		Route:       planner.RouteNative,
+		Disposition: router.DispositionExecute,
+		Destructive: true,
+		Decisions: []planner.Decision{{
+			Kind:              statement.OpDropColumn,
+			Operation:         "DROP COLUMN updated_at",
+			Route:             planner.RouteNative,
+			Reason:            planner.ReasonMetadataOnly,
+			Destructive:       true,
+			TriggerReads:      []string{`"set_updated_at" ON "app"."orders" (function "app"."set_updated_at"() line 6)`},
+			UncheckedTriggers: []string{`"audit" ON "app"."orders" (function "app"."audit"() runs dynamic SQL)`},
+		}},
+	})
+
+	var out strings.Builder
+	require.NoError(t, writeDryRunText(&out, palette{}, report))
+	text := strings.Join(strings.Fields(out.String()), " ")
+	assert.Contains(t, text, `warning: DROP COLUMN updated_at — trigger "set_updated_at" ON "app"."orders" (function "app"."set_updated_at"() line 6) reads the column, and PostgreSQL does not stop the change; change the trigger function first, or the trigger fails on every row it fires on`)
+	assert.Contains(t, text, `note: trigger "audit" ON "app"."orders" (function "app"."audit"() runs dynamic SQL) may read the column; check its function before the change`)
+}

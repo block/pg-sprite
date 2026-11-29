@@ -108,6 +108,8 @@ func LiveFacts(ctx context.Context, pool *pgxpool.Pool,
 		classifier.ViewReaders = deps.ViewReaders
 		classifier.DependentPolicies, classifier.DropDependentPolicies, classifier.OwnDependentPolicies = deps.Policies.Tree, deps.Policies.Drop, deps.Policies.Own
 		classifier.DependentTriggers = planner.ColumnDependents(deps.Triggers)
+		classifier.TriggerReads = planner.ColumnDependents(deps.TriggerReads)
+		classifier.UncheckedTriggers = planner.ColumnDependents(deps.UncheckedTriggers)
 		classifier.DependentPublications = planner.ColumnDependents(deps.Publications)
 		classifier.DependentGeneratedColumns = planner.ColumnDependents(deps.GeneratedColumns)
 		classifier.GeneratedColumnCopies = planner.ColumnDependents(deps.GeneratedColumnCopies)
