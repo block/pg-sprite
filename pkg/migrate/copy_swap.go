@@ -338,6 +338,9 @@ func checkCopySwap(ctx context.Context, pool *pgxpool.Pool, store *checkpoint.St
 // preflight, so nothing is created. A pool whose sessions cannot read when
 // they started is a failed verdict with the table-lock-unconfirmed code and
 // an error wrapping dbconn.ErrSessionStartHidden, before the preflight too.
+// A table lock another session holds is a failed verdict with the
+// table-lock-held code and an error matching *dbconn.TableLockHeldError,
+// after the preflight and before the run creates anything.
 func copyAndSwap(ctx context.Context, pool *pgxpool.Pool, st statement.Statement,
 	opts Options, step int, logger *slog.Logger) (verdict.Verdict, error) {
 	if !opts.CopySwap.Enabled {
@@ -382,7 +385,7 @@ func copyAndSwap(ctx context.Context, pool *pgxpool.Pool, st statement.Statement
 	result, err := runner.Run(ctx, pool, target, st)
 	logShadowStatistics(logger, st, result)
 	switch {
-	case hold == holdFence && refusedAtHeldLock(err):
+	case hold == holdFence && refusedAtHeldTableLock(err):
 		// The run stopped at the table lock, before it touched the table:
 		// any row or fence there belongs to the session holding the lock.
 		hold = holdNone
@@ -706,7 +709,7 @@ func copySwapRunVerdict(st statement.Statement, hold sourceHold, err error) (ver
 		Statement:     st.SQL(),
 		Table:         qualified(st),
 		Detail:        "the copy-and-swap run stopped: " + err.Error() + "; " + copySwapStoppedRemedy(hold, err),
-		WritesBlocked: hold == holdFence && !refusedAtHeldLock(err),
+		WritesBlocked: hold == holdFence && !refusedAtHeldTableLock(err),
 		Abandoned:     runAbandoned(err),
 	}
 	if lag := slotLagStop(err); code == executor.CodeSlotLagExceeded && lag != nil {
@@ -729,14 +732,6 @@ func runAbandoned(err error) bool {
 	return errors.As(err, &abandoned)
 }
 
-// refusedAtHeldLock reports whether the run stopped at the table lock
-// another session holds (*dbconn.TableLockHeldError), before it built,
-// fenced, or saved anything.
-func refusedAtHeldLock(err error) bool {
-	_, held := errors.AsType[*dbconn.TableLockHeldError](err)
-	return held
-}
-
 // isDivergence reports whether the run stopped because the shadow did not
 // match the source (*checksum.DivergenceError).
 func isDivergence(err error) bool {
@@ -757,11 +752,53 @@ func stoppedBeforeTableLock(err error) bool {
 	return !errors.Is(err, schemachange.ErrCutoverRolledBack)
 }
 
+// refusedForHeldTableLock returns the refusal of a run that never took its
+// table lock because another session holds it — a run in progress, a
+// discard, a partitioned build, or a row security change on the table —
+// which copySwapFailureCode reports as table-lock-held. A lock seen held by
+// another backend after the run took its own is a breach, not this refusal.
+func refusedForHeldTableLock(err error) (*dbconn.TableLockHeldError, bool) {
+	if copySwapFailureCode(err) != executor.CodeTableLockHeld {
+		return nil, false
+	}
+	return errors.AsType[*dbconn.TableLockHeldError](err)
+}
+
+// refusedAtHeldTableLock reports whether the run was refused at the table
+// lock another session holds (refusedForHeldTableLock), before it built,
+// fenced, or saved anything, so any fence or row on the table is that
+// session's.
+func refusedAtHeldTableLock(err error) bool {
+	_, refused := refusedForHeldTableLock(err)
+	return refused
+}
+
+// heldTableLockRemedy says what the operator does with a run refused
+// because holder has the table lock: nothing was created or changed, and
+// this run placed no write fence and saved no checkpoint row, so whatever
+// stands on the table is the holder's, and the same statement runs again
+// once the holder ends. The holder is named by its backend PID when the
+// catalog reported one; the error text beside the remedy carries its
+// application_name too.
+func heldTableLockRemedy(holder dbconn.TableLockHolder) string {
+	who := "the holder"
+	if holder.PID != 0 {
+		who = fmt.Sprintf("backend %d", holder.PID)
+	}
+	return "another session holds the table's lock, so the run was refused before it took the lock and nothing was created or changed: " +
+		"this run placed no write fence and saved no checkpoint row, so whatever stands on the table is that session's; " +
+		"run the same statement again once " + who + " has ended; when it is a session a stopped run left behind, " +
+		"find it with pg-sprite status or in pg_stat_activity"
+}
+
 // copySwapStoppedRemedy says what the operator does with a stopped run.
 // A session that cannot read when it started stops the run before its
 // table lock is taken (stoppedBeforeTableLock), so nothing was created,
 // saved, or held, and a rerun stops at the same place until the role is
 // fixed; the detail says so whatever hold the run would have taken.
+// A table lock another session holds refuses the run at the same point
+// (refusedForHeldTableLock): this run created and changed nothing, and the
+// detail names the holder to wait for rather than a row to resume from.
 // A data fault from the server — a value the new type will not hold, a
 // constraint the rows break — is one the Runner has already acted on: the
 // next run would meet the same rows, so the Runner abandoned this one
@@ -797,9 +834,8 @@ func stoppedBeforeTableLock(err error) bool {
 // CLI operator and names CLI flags; a host routes on the returned error
 // instead.
 func copySwapStoppedRemedy(hold sourceHold, err error) string {
-	if refusedAtHeldLock(err) {
-		return "another session holds the table's lock, so this run created nothing, placed no write fence, and saved no checkpoint row; " +
-			"whatever stands on the table is that session's, and running the same statement again once it has ended starts from the beginning"
+	if held, ok := refusedForHeldTableLock(err); ok {
+		return heldTableLockRemedy(held.Holder)
 	}
 	if stoppedBeforeTableLock(err) {
 		return "the table lock was never taken, so nothing was created or changed; running the same statement again stops here again " +
@@ -881,11 +917,22 @@ func slotBacklogRefusalDetail(backlog *schemachange.SlotBacklogError) string {
 // the breach, the fault, and a divergence each outrank the slot lag stop. A
 // divergence is an execution failure whose remedy is a restart, so a slot
 // lag code beside it would invite a resume that verifies the same copy.
+// A table lock another session holds is table-lock-held through
+// executor.OutcomeCode only when no breach rides with it: the Runner's
+// working transactions report the lock seen held by another backend as
+// their own invariant violation, so only the Runner's refused acquisition
+// reaches the code.
 func copySwapFailureCode(err error) executor.Code {
 	switch {
 	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
 		return executor.CodeCancelledByCaller
 	case errors.Is(err, schemachange.ErrInvariantViolation):
+		return executor.CodeInvariantViolation
+	case errors.Is(err, checkpoint.ErrInvariantViolation):
+		// The store's own breach, such as a save whose transaction saw the
+		// table lock held by another backend: it outranks the
+		// *dbconn.TableLockHeldError it carries, which names a run that took
+		// its lock and then lost the table, not one refused before it.
 		return executor.CodeInvariantViolation
 	case schemachange.IsDataFault(err):
 		return executor.CodeDataFault

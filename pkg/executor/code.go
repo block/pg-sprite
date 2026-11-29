@@ -119,6 +119,13 @@ const (
 	// session itself runs as for any table lock, refused before the lock
 	// is taken (dbconn.ErrSessionStartHidden).
 	CodeTableLockUnconfirmed Code = "table-lock-unconfirmed"
+	// CodeTableLockHeld: another session holds the table's advisory lock —
+	// a copy-and-swap run, a discard, a partitioned build, or a row security
+	// change at work on the table — so the call was refused before it took
+	// the lock, and nothing was created or changed. The
+	// *dbconn.TableLockHeldError beside it names the holder. It clears when
+	// the holder ends, so it is not permanent.
+	CodeTableLockHeld Code = "table-lock-held"
 	// CodePartitionedForeignKeyNameTaken: the name a partitioned table's
 	// foreign key needs on a partition is held by another constraint; the
 	// occupant is left for an operator.
@@ -485,6 +492,7 @@ func Codes() []Code {
 		CodeForeignTablePartition,
 		CodeUniqueIndexPartitionKey,
 		CodeTableLockUnconfirmed,
+		CodeTableLockHeld,
 		CodePartitionedForeignKeyNameTaken,
 		CodePartitionedForeignKeyConflict,
 		CodePartitionedForeignKeyReferencedTable,
@@ -744,6 +752,12 @@ func sentinelCode(err error) Code {
 		// missing visibility as a pool that cannot read it, refused before
 		// the lock is taken, with the same remedy.
 		return CodeTableLockUnconfirmed
+	case tableLockHeld(err):
+		// The lock was refused before it was taken, so nothing ran; what
+		// dbconn joins to the refusal — a failed lookup of the holder, the
+		// refused session's close — does not change that. Only an invariant
+		// breach in the same chain outranks it, as it outranks every code.
+		return CodeTableLockHeld
 	case errors.Is(err, ErrPartitionedForeignKeyNameTaken):
 		return CodePartitionedForeignKeyNameTaken
 	case errors.Is(err, ErrPartitionedForeignKeyConflict):
@@ -899,6 +913,13 @@ func sentinelCode(err error) Code {
 	default:
 		return CodeExecutionFailed
 	}
+}
+
+// tableLockHeld reports whether err carries dbconn's refusal of a table
+// lock another session holds.
+func tableLockHeld(err error) bool {
+	_, ok := errors.AsType[*dbconn.TableLockHeldError](err)
+	return ok
 }
 
 // Code returns the budget outcome's stable code. A budget error whose
