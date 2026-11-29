@@ -106,3 +106,30 @@ jobs:
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-checksums: dist/checksums.txt
+
+  # Opens a formula update in block/homebrew-tap for this release, so
+  # `brew install block/tap/pg-sprite` tracks every release. A separate job so
+  # a tap failure shows on its own, never marks the release as failed, and
+  # runs with no access to this repository: its only credential is a token
+  # scoped to the tap.
+  homebrew:
+    needs: release
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Create a block/homebrew-tap token
+        id: tap-token
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          app-id: ${{ secrets.BLOCK_HOMEBREW_TAP_APP_ID }}
+          private-key: ${{ secrets.BLOCK_HOMEBREW_TAP_PRIVATE_KEY }}
+          owner: block
+          repositories: homebrew-tap
+
+      - name: Trigger the formula bump
+        env:
+          GITHUB_TOKEN: ${{ steps.tap-token.outputs.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh workflow run bump-formula.yaml --repo block/homebrew-tap \
+            -f repo=block/pg-sprite -f formula=pg-sprite -f "tag=$TAG"
