@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -397,9 +398,11 @@ func TestIntrospectReferencedByExcludesSelfReference(t *testing.T) {
 // nextval default. Two tables share one standalone sequence that happens to
 // carry the serial-style name of the first: rendering either as serial
 // would silently convert the shared sequence into a private one and break
-// the shared-ID invariant, so both refuse. A genuinely owned sequence still
-// renders.
-func TestRenderRefusesStandaloneSequenceWithSerialName(t *testing.T) {
+// the shared-ID invariant, so both render the default naming the shared
+// sequence and re-diff to no change. A table renamed after it was created
+// keeps its owned sequence under the old name and renders the same way. A
+// genuinely owned sequence still renders as serial.
+func TestRenderSequenceDefaultsNameTheLiveSequence(t *testing.T) {
 	pool, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: testutil.StartPostgres(t)})
 	require.NoError(t, err)
 	defer pool.Close()
@@ -409,20 +412,27 @@ func TestRenderRefusesStandaloneSequenceWithSerialName(t *testing.T) {
 		fmt.Sprintf("CREATE SEQUENCE %s.events_id_seq", schema),
 		fmt.Sprintf("CREATE TABLE %s.events (id bigint NOT NULL DEFAULT nextval('%s.events_id_seq'::regclass), name text)", schema, schema),
 		fmt.Sprintf("CREATE TABLE %s.orders (id bigint NOT NULL DEFAULT nextval('%s.events_id_seq'::regclass), name text)", schema, schema),
+		fmt.Sprintf("CREATE TABLE %s.orders_old (id bigserial PRIMARY KEY, name text)", schema),
+		fmt.Sprintf("ALTER TABLE %s.orders_old RENAME TO purchases", schema),
 		fmt.Sprintf("CREATE TABLE %s.owned (id bigserial NOT NULL, name text)", schema),
 	} {
 		_, err := pool.Exec(t.Context(), ddl)
 		require.NoError(t, err)
 	}
 
-	for _, table := range []string{"events", "orders"} {
+	for table, sequence := range map[string]string{"events": "events_id_seq", "orders": "events_id_seq", "purchases": "orders_old_id_seq"} {
 		live, err := schemadiff.Introspect(t.Context(), pool, schema, table)
 		require.NoError(t, err)
 		require.True(t, live.Columns[0].SequenceDefault)
-		assert.False(t, live.Columns[0].SequenceOwned, "a standalone sequence is not owned, whatever its name")
-		_, err = schemadiff.Render(live)
-		require.ErrorIs(t, err, schemadiff.ErrUnrenderableDefault, "table %s", table)
+		rendered, err := schemadiff.Render(live)
+		require.NoError(t, err, "table %s", table)
+		assert.Contains(t, rendered, `"id" bigint DEFAULT nextval('`+sequence+`'::regclass) NOT NULL`, "table %s", table)
+		assert.NotContains(t, rendered, "serial", "table %s", table)
+		_, _, changes := roundTrip(t, pool, schema, table)
+		assert.Empty(t, changes, "table %s re-diffs to no change", table)
 	}
+	assert.Equal(t, []string{"events_id_seq", "orders_old_id_seq", "owned_id_seq"}, sequenceNames(t, pool, schema),
+		"planning created no sequence on the live schema")
 
 	owned, err := schemadiff.Introspect(t.Context(), pool, schema, "owned")
 	require.NoError(t, err)
@@ -893,4 +903,15 @@ func TestDiffWidensAnIdentityWithADeclaredSequence(t *testing.T) {
 			assert.Equal(t, desired.Columns[0].Sequence, converged.Columns[0].Sequence)
 		})
 	}
+}
+
+// sequenceNames lists the sequences in schema, so a test sees that planning
+// left the live schema's sequences as they were.
+func sequenceNames(t *testing.T, pool *pgxpool.Pool, schema string) []string {
+	t.Helper()
+	rows, err := pool.Query(t.Context(), "SELECT sequence_name::text FROM information_schema.sequences WHERE sequence_schema = $1 ORDER BY 1", schema)
+	require.NoError(t, err)
+	names, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	require.NoError(t, err)
+	return names
 }
