@@ -167,6 +167,16 @@ func (e *CopySwapEnvironmentError) Error() string {
 // copySwapEnvironmentFacts is one snapshot of every cluster fact the
 // environment check decides on, gathered in a single round trip.
 type copySwapEnvironmentFacts struct {
+	copySwapDecodingFacts
+	totalBytes int64
+}
+
+// copySwapDecodingFacts are the cluster facts a run that decodes WAL is
+// decided on: settings, cluster-wide slot and WAL sender occupancy, and the
+// slots carrying the target's derived name. None of them is a fact about
+// the table's relation, so PreviewCopySwapEnvironment reads them without
+// the shape proof.
+type copySwapDecodingFacts struct {
 	walLevel            string
 	rdsParameterPresent bool
 	maxReplicationSlots int64
@@ -178,11 +188,13 @@ type copySwapEnvironmentFacts struct {
 	// database's logical slot.
 	slotName     string
 	foreignSlots int64
-	totalBytes   int64
 }
 
-// CheckCopySwapEnvironment verifies that the cluster and the volume can
-// carry a copy-and-swap of the proven shape: when the run decodes WAL,
+// CheckCopySwapEnvironment verifies that the table's owner, whom every
+// writing step runs as, holds USAGE and CREATE on the table's schema —
+// a *PrivilegeError naming the owner when it does not — and that the
+// cluster and the volume can carry a copy-and-swap of the proven shape:
+// when the run decodes WAL,
 // logical decoding is enabled, no other database holds the slot name the
 // route derives for the target, and a slot and the WAL senders for the
 // route's two replication connections are free; in every run the
@@ -192,7 +204,9 @@ type copySwapEnvironmentFacts struct {
 // replication access, or it is a proof mismatch, as is a pool on any
 // database other than the one the shape was proven in. On success it mints the
 // CopySwapTarget — the only way one is minted — recording the run mode it
-// was verified for; a refusal is a *CopySwapEnvironmentError. The reads are
+// was verified for; a refusal of the cluster or the volume is a
+// *CopySwapEnvironmentError. The owner's access is decided first: no
+// setting the operator changes lets the owner build the shadow. The reads are
 // pg_catalog-qualified, so the result does not depend on the pool's
 // search_path; the pool should still come from dbconn.NewPool, which bounds
 // every session's timeouts.
@@ -202,6 +216,9 @@ func CheckCopySwapEnvironment(ctx context.Context, pool *pgxpool.Pool, shape Cop
 	}
 	if env.LogicalDecoding && !shape.LogicalDecoding() {
 		return CopySwapTarget{}, fmt.Errorf("%w: the run decodes WAL but the shape's privilege proof did not verify replication access", ErrCopySwapProofMismatch)
+	}
+	if err := checkCopySwapOwnerSchema(ctx, pool, shape); err != nil {
+		return CopySwapTarget{}, err
 	}
 	facts, err := gatherCopySwapEnvironmentFacts(ctx, pool, shape)
 	if err != nil {
@@ -222,40 +239,71 @@ func CheckCopySwapEnvironment(ctx context.Context, pool *pgxpool.Pool, shape Cop
 // operator must make first.
 func refuseCopySwapEnvironment(f copySwapEnvironmentFacts, env CopySwapEnvironment) *CopySwapEnvironmentError {
 	if env.LogicalDecoding {
-		if f.walLevel != walLevelLogical {
-			return refuseLogicalDecoding(f)
-		}
-		if f.foreignSlots > 0 {
-			return &CopySwapEnvironmentError{
-				Cause:  CopySwapCauseSlotCollision,
-				Detail: fmt.Sprintf("replication slot %s already exists and is not this database's logical slot; the route can neither share nor drop it", f.slotName),
-			}
-		}
-		if free := f.maxReplicationSlots - f.usedSlots; free < 1 {
-			return &CopySwapEnvironmentError{
-				Cause:   CopySwapCauseSlotHeadroom,
-				Setting: CopySwapSettingMaxReplicationSlots,
-				Detail:  fmt.Sprintf("%d of max_replication_slots = %d are in use; one free slot is required", f.usedSlots, f.maxReplicationSlots),
-			}
-		}
-		if free := f.maxWALSenders - f.usedWALSenders; free < copySwapWALSenders {
-			return &CopySwapEnvironmentError{
-				Cause:   CopySwapCauseSlotHeadroom,
-				Setting: CopySwapSettingMaxWALSenders,
-				Detail: fmt.Sprintf("%d of max_wal_senders = %d are in use; %d free WAL senders are required: the run holds one at a time, first to create the slot and later to decode its stream, and the second is headroom",
-					f.usedWALSenders, f.maxWALSenders, copySwapWALSenders),
+		for _, refuse := range copySwapDecodingChecks() {
+			if refusal := refuse(f.copySwapDecodingFacts); refusal != nil {
+				return refusal
 			}
 		}
 	}
 	return refuseCopySwapDisk(f, env)
 }
 
-// refuseLogicalDecoding names the setting that enables logical decoding on
-// this server: the RDS parameter where the server carries it, because
-// wal_level cannot be set directly there; wal_level itself everywhere else.
-// A managed service other than RDS that drives wal_level from a switch of
-// its own is not detected, so the refusal names wal_level there too.
-func refuseLogicalDecoding(f copySwapEnvironmentFacts) *CopySwapEnvironmentError {
+// copySwapDecodingChecks are the checks a run that decodes WAL must pass, in
+// the order the environment check decides them: enablement, then the slot
+// name, then slot and WAL sender capacity. Each returns its refusal, or nil
+// when the facts satisfy it.
+func copySwapDecodingChecks() []func(copySwapDecodingFacts) *CopySwapEnvironmentError {
+	return []func(copySwapDecodingFacts) *CopySwapEnvironmentError{
+		refuseLogicalDecoding,
+		refuseSlotCollision,
+		refuseSlotHeadroom,
+		refuseWALSenderHeadroom,
+	}
+}
+
+func refuseSlotCollision(f copySwapDecodingFacts) *CopySwapEnvironmentError {
+	if f.foreignSlots == 0 {
+		return nil
+	}
+	return &CopySwapEnvironmentError{
+		Cause:  CopySwapCauseSlotCollision,
+		Detail: fmt.Sprintf("replication slot %s already exists and is not this database's logical slot; the route can neither share nor drop it", f.slotName),
+	}
+}
+
+func refuseSlotHeadroom(f copySwapDecodingFacts) *CopySwapEnvironmentError {
+	if free := f.maxReplicationSlots - f.usedSlots; free >= 1 {
+		return nil
+	}
+	return &CopySwapEnvironmentError{
+		Cause:   CopySwapCauseSlotHeadroom,
+		Setting: CopySwapSettingMaxReplicationSlots,
+		Detail:  fmt.Sprintf("%d of max_replication_slots = %d are in use; one free slot is required", f.usedSlots, f.maxReplicationSlots),
+	}
+}
+
+func refuseWALSenderHeadroom(f copySwapDecodingFacts) *CopySwapEnvironmentError {
+	if free := f.maxWALSenders - f.usedWALSenders; free >= copySwapWALSenders {
+		return nil
+	}
+	return &CopySwapEnvironmentError{
+		Cause:   CopySwapCauseSlotHeadroom,
+		Setting: CopySwapSettingMaxWALSenders,
+		Detail: fmt.Sprintf("%d of max_wal_senders = %d are in use; %d free WAL senders are required: the run holds one at a time, first to create the slot and later to decode its stream, and the second is headroom",
+			f.usedWALSenders, f.maxWALSenders, copySwapWALSenders),
+	}
+}
+
+// refuseLogicalDecoding refuses a server whose wal_level is not logical,
+// naming the setting that enables logical decoding on it: the RDS parameter
+// where the server carries it, because wal_level cannot be set directly
+// there; wal_level itself everywhere else. A managed service other than RDS
+// that drives wal_level from a switch of its own is not detected, so the
+// refusal names wal_level there too.
+func refuseLogicalDecoding(f copySwapDecodingFacts) *CopySwapEnvironmentError {
+	if f.walLevel == walLevelLogical {
+		return nil
+	}
 	if f.rdsParameterPresent {
 		return &CopySwapEnvironmentError{
 			Cause:   CopySwapCauseLogicalDecodingUnavailable,
@@ -269,6 +317,27 @@ func refuseLogicalDecoding(f copySwapEnvironmentFacts) *CopySwapEnvironmentError
 		Detail:  fmt.Sprintf("wal_level is %s; set wal_level = logical (a restart-only setting)", f.walLevel),
 	}
 }
+
+// copySwapDecodingFactsColumns selects copySwapDecodingFacts in field order,
+// with $1 the derived slot name: the settings, the cluster-wide slot and WAL
+// sender counts, and the slots of that name that are not this database's
+// logical slot. They read settings and the replication views only, never a
+// relation, so they take no lock on the table or the shadow.
+//
+// INV: CO-9 — operators are qualified too; IS DISTINCT FROM resolves =
+// through the search_path, so a physical slot (NULL database) is matched
+// with an explicit IS NULL and a qualified <>.
+const copySwapDecodingFactsColumns = `
+		       pg_catalog.current_setting('wal_level')::pg_catalog.text,
+		       pg_catalog.current_setting('rds.logical_replication', true) IS NOT NULL,
+		       pg_catalog.current_setting('max_replication_slots')::bigint,
+		       (SELECT pg_catalog.count(*) FROM pg_catalog.pg_replication_slots),
+		       pg_catalog.current_setting('max_wal_senders')::bigint,
+		       (SELECT pg_catalog.count(*) FROM pg_catalog.pg_stat_replication),
+		       (SELECT pg_catalog.count(*) FROM pg_catalog.pg_replication_slots s
+		         WHERE s.slot_name OPERATOR(pg_catalog.=) $1
+		           AND (s.database IS NULL
+		             OR s.database OPERATOR(pg_catalog.<>) pg_catalog.current_database()))`
 
 // gatherCopySwapEnvironmentFacts snapshots the settings, the slot and WAL
 // sender occupancy, the slots carrying the target's derived name, and the
@@ -284,25 +353,13 @@ func refuseLogicalDecoding(f copySwapEnvironmentFacts) *CopySwapEnvironmentError
 // pg_catalog-qualified so the facts resolve to the real catalog whatever
 // search_path the session carries.
 func gatherCopySwapEnvironmentFacts(ctx context.Context, pool *pgxpool.Pool, shape CopySwapShape) (copySwapEnvironmentFacts, error) {
-	// INV: CO-9 — operators are qualified too; IS DISTINCT FROM resolves =
-	// through the search_path, so a physical slot (NULL database) is
-	// matched with an explicit IS NULL and a qualified <>.
-	const q = `
-		SELECT pg_catalog.current_setting('wal_level')::pg_catalog.text,
-		       pg_catalog.current_setting('rds.logical_replication', true) IS NOT NULL,
-		       pg_catalog.current_setting('max_replication_slots')::bigint,
-		       (SELECT pg_catalog.count(*) FROM pg_catalog.pg_replication_slots),
-		       pg_catalog.current_setting('max_wal_senders')::bigint,
-		       (SELECT pg_catalog.count(*) FROM pg_catalog.pg_stat_replication),
-		       (SELECT pg_catalog.count(*) FROM pg_catalog.pg_replication_slots s
-		         WHERE s.slot_name OPERATOR(pg_catalog.=) $2
-		           AND (s.database IS NULL
-		             OR s.database OPERATOR(pg_catalog.<>) pg_catalog.current_database())),
+	const q = `SELECT ` + copySwapDecodingFactsColumns + `,
 		       (SELECT pg_catalog.pg_total_relation_size(c.oid) FROM pg_catalog.pg_class c
-		         WHERE c.oid OPERATOR(pg_catalog.=) $1 AND pg_catalog.current_database() OPERATOR(pg_catalog.=) $3)`
-	f := copySwapEnvironmentFacts{slotName: shape.DecodingName()}
+		         WHERE c.oid OPERATOR(pg_catalog.=) $2 AND pg_catalog.current_database() OPERATOR(pg_catalog.=) $3)`
+	var f copySwapEnvironmentFacts
+	f.slotName = shape.DecodingName()
 	var totalBytes *int64
-	err := pool.QueryRow(ctx, q, shape.oid, f.slotName, shape.database).Scan(
+	err := pool.QueryRow(ctx, q, f.slotName, shape.oid, shape.database).Scan(
 		&f.walLevel, &f.rdsParameterPresent, &f.maxReplicationSlots, &f.usedSlots, &f.maxWALSenders, &f.usedWALSenders, &f.foreignSlots, &totalBytes)
 	if err != nil {
 		return copySwapEnvironmentFacts{}, fmt.Errorf("gather copy-and-swap environment facts for %s: %w", qualifiedName(shape.Schema(), shape.Table()), err)

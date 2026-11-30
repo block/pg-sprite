@@ -29,6 +29,10 @@ func TestCreateShadowRefusesAShadowTheSourceOwnerDoesNotOwn(t *testing.T) {
 	require.NoError(t, err)
 	_, err = pool.Exec(t.Context(), `ALTER TABLE `+pgx.Identifier{schema, "widgets"}.Sanitize()+` OWNER TO `+pgx.Identifier{owner}.Sanitize())
 	require.NoError(t, err)
+	// The preflight mints a target only for an owner that can build the
+	// shadow in the schema.
+	_, err = pool.Exec(t.Context(), `GRANT USAGE, CREATE ON SCHEMA `+pgx.Identifier{schema}.Sanitize()+` TO `+pgx.Identifier{owner}.Sanitize())
+	require.NoError(t, err)
 	target, err := preflight.CheckCopySwap(t.Context(), pool, schema, "widgets", preflight.CopySwapEnvironment{FreeDiskBytes: testutil.UnlimitedDisk})
 	require.NoError(t, err)
 

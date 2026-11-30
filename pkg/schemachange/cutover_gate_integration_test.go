@@ -10,6 +10,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/block/pg-sprite/internal/testutil"
 	"github.com/block/pg-sprite/pkg/checksum"
 	"github.com/block/pg-sprite/pkg/copier"
 	"github.com/block/pg-sprite/pkg/dbconn"
@@ -118,7 +119,7 @@ func TestGateCutoverPairsDependentsByDefinitionAndListsOwnedSequences(t *testing
 	}, ready.Indexes())
 	assert.Equal(t, schemachange.DependentPairing{
 		Pairs: []schemachange.DependentPair{
-			{Kind: schemachange.DependentStatistics, SourceName: "orders_qty_sku_stat", ShadowName: shadow + "_qty_sku_stat"},
+			{Kind: schemachange.DependentStatistics, Schema: f.schema, SourceName: "orders_qty_sku_stat", ShadowName: shadow + "_qty_sku_stat"},
 		},
 		UnpairedSource: []string{},
 		UnpairedShadow: []string{},
@@ -582,6 +583,23 @@ func TestGateCutoverRefusesWhenADependentOrSequenceOldNameIsTaken(t *testing.T) 
 		s := f.stage(t, "orders", `ALTER TABLE %s.orders DROP COLUMN note`)
 
 		f.exec(t, `CREATE TABLE %s.`+schemachange.OldDependentName(f.schema, "orders", "orders_qty_sku_stat")+` (leftover integer)`)
+
+		_, err := f.gate(t, s)
+		assert.Equal(t, schemachange.CauseNameTaken, schemachange.RefusalCauseOf(err))
+	})
+	t.Run("statistics object in another schema", func(t *testing.T) {
+		// The swap renames a statistics object where it lives, so the
+		// leftover that blocks it is in that schema, not the table's.
+		f := newShadowFixture(t)
+		f.createOrders(t)
+		elsewhere := testutil.NewSchema(t, f.pool)
+		f.exec(t, `
+			CREATE STATISTICS `+elsewhere+`.orders_stats (ndistinct)
+			ON qty, sku
+			FROM %s.orders`)
+		s := f.stage(t, "orders", `ALTER TABLE %s.orders DROP COLUMN note`)
+
+		f.exec(t, `CREATE TABLE `+elsewhere+`.`+schemachange.OldDependentName(f.schema, "orders", "orders_stats")+` (leftover integer)`)
 
 		_, err := f.gate(t, s)
 		assert.Equal(t, schemachange.CauseNameTaken, schemachange.RefusalCauseOf(err))

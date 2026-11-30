@@ -130,8 +130,9 @@ type Options struct {
 	// ADD PRIMARY KEY, or ADD UNIQUE on a partitioned table, or an ADD
 	// FOREIGN KEY on one before PostgreSQL 18, takes the parent's table lock
 	// on a session of its own, and so does a row security change through
-	// [RunRowSecurity] or [RunReviewedRowSecurity]. It must reach the database the pool was
-	// dialed with, which the run proves before it opens anything; a run that
+	// [RunRowSecurity], [RunReviewedRowSecurity], or
+	// [RunReviewedCreateWithRowSecurity]. It must reach the database the
+	// pool was dialed with, which the run proves before it opens anything; a run that
 	// needs it and finds it unset
 	// returns [ErrConnectionRequired]. The CLI always sets it. A statement
 	// that needs no dedicated session never reads it.
@@ -217,6 +218,9 @@ func (o Options) validate() error {
 	}
 	if o.CopySwap.SlotLagCeilingBytes < 0 {
 		return fmt.Errorf("migrate: Options.CopySwap.SlotLagCeilingBytes must not be negative, got %d; zero takes the one GiB default", o.CopySwap.SlotLagCeilingBytes)
+	}
+	if err := o.CopySwap.validateLockBudgets(); err != nil {
+		return err
 	}
 	if o.Progress != nil && o.CopySwap.Copier.Tracker != nil {
 		return errors.New("migrate: Options.Progress reports the copy along with every other step; leave Options.CopySwap.Copier.Tracker nil")
@@ -758,9 +762,7 @@ func execute(ctx context.Context, pool *pgxpool.Pool, st statement.Statement,
 		v.Detail = fmt.Sprintf("forced: the submitted form ran as-is under budgets (lock %s, statement %s), overriding the engine's routing",
 			opts.Budget.Brief.LockTimeout, opts.Budget.Brief.StatementTimeout)
 	}
-	if detail, ok := detachDetail(rep, opts.Budget.Brief); ok {
-		v.Detail = detail
-	}
+	describeDetach(&v, rep, opts.Budget.Brief)
 	v.StatisticsRefresh = refreshRetypedStatistics(ctx, pool, pt, st, opts.Budget.Brief, logger)
 	v.Detail += statisticsDetail(v.StatisticsRefresh)
 	return v, nil

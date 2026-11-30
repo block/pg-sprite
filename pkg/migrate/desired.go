@@ -48,6 +48,10 @@ type DesiredRequest struct {
 	Schema string
 	// Desired is the parsed desired-state schema for the table.
 	Desired statement.DesiredSchema
+	// ForeignKeySchemas names the schemas, other than Schema, that a
+	// desired foreign key may reference a table in; see
+	// diffplan.Request.ForeignKeySchemas. Empty admits none.
+	ForeignKeySchemas []string
 	// ExpectedFingerprint optionally pins the plan: when set, the plan
 	// derived at execution time must carry exactly this fingerprint
 	// (plan.Report.Fingerprint) or nothing runs. It is how a caller that
@@ -198,7 +202,11 @@ func (r DesiredResult) refused(ref verdict.Refusal, detail string) DesiredResult
 // free and the role can create in the schema, then runs the CREATE TABLE
 // and the index builds as brief bounded steps. An occupied name is a typed
 // [verdict.ReasonCreateCollision] refusal — the caller re-derives the plan
-// against the live catalog rather than assuming the occupant's shape.
+// against the live catalog rather than assuming the occupant's shape. A
+// copy-and-swap run stopped on a table of that name, whose source was
+// dropped while its checkpoint row and shadow stayed, refuses the create
+// with cause copy-and-swap-run-stopped before anything runs: the row
+// describes the dropped table, and a table created beside it would meet it.
 //
 // Plan-time admission is all-or-nothing: a plan that contains a
 // destructive statement without the request's destructive acknowledgement,
@@ -305,8 +313,8 @@ func runDesired(ctx context.Context, pool *pgxpool.Pool, req DesiredRequest, opt
 	if err := checkDesiredAcceptBlocking(req, opts); err != nil {
 		return DesiredResult{}, err
 	}
-	report, err := diffplan.Plan(ctx, pool, diffplan.Request{Schema: req.Schema, Desired: req.Desired})
-	if ref, ok := desiredPlanRefusal(err); ok {
+	report, err := diffplan.Plan(ctx, pool, diffplan.Request{Schema: req.Schema, Desired: req.Desired, ForeignKeySchemas: req.ForeignKeySchemas})
+	if ref, ok := desiredRunRefusal(err); ok {
 		return DesiredResult{}.refused(ref, fmt.Sprintf("%v; nothing was planned or executed", err)), nil
 	}
 	if err != nil {
@@ -392,7 +400,7 @@ func runDesired(ctx context.Context, pool *pgxpool.Pool, req DesiredRequest, opt
 	}
 
 	return executePlan(ctx, pool, report, opts, req.AllowDestructive, req.AcceptBlocking, func(ctx context.Context) (plan.Report, error) {
-		return diffplan.Plan(ctx, pool, diffplan.Request{Schema: req.Schema, Desired: req.Desired})
+		return diffplan.Plan(ctx, pool, diffplan.Request{Schema: req.Schema, Desired: req.Desired, ForeignKeySchemas: req.ForeignKeySchemas})
 	})
 }
 
@@ -548,10 +556,11 @@ func (r DesiredResult) unproven(n int, err error) (DesiredResult, error) {
 // the point of use — and the executor's create path runs the CREATE TABLE
 // first and then the index builds, each as one brief bounded step.
 //
-// The result mirrors the convergence loop's shapes. An occupied target name
-// or a missing creation grant is a whole-plan refusal — nothing has
-// executed. Once steps start committing, semantics are committed-prefix: a
-// created table stays created when a later index build fails, the verdicts
+// The result mirrors the convergence loop's shapes. A copy-and-swap run
+// stopped on the table's name, an occupied target name, or a missing
+// creation grant is a whole-plan refusal — nothing has executed. Once
+// steps start committing, semantics are committed-prefix: a created table
+// stays created when a later index build fails, the verdicts
 // disclose exactly how far the create got, and a rerun re-derives the plan
 // against the live catalog — which now sees the table — and converges the
 // remainder through the alter loop.
@@ -561,6 +570,16 @@ func runCreate(ctx context.Context, pool *pgxpool.Pool, req DesiredRequest, repo
 		result.Outcome = verdict.OutcomeFailed
 		result.Detail = committedPrefixDetail(0, len(report.Statements), stoppedBeforeVerdict)
 		return result, err
+	}
+	// INV: ST-2 — the stopped run's row is read before anything is created,
+	// so the create never builds a table beside a row that describes
+	// another one.
+	refused, held, err := refuseCreateOverStoppedRun(ctx, pool, report)
+	if err != nil {
+		return stopBefore(err)
+	}
+	if held {
+		return refused, nil
 	}
 	at, err := preflight.CheckTableAbsent(ctx, pool, req.Schema, report.Table)
 	if preflight.IsNameOccupied(err) {
@@ -668,6 +687,11 @@ func createFailureDetail(err error) string {
 	}
 	if errors.Is(err, executor.ErrCreateNamesUnverified) {
 		return fmt.Sprintf("the step's CREATE TABLE committed and was not rolled back, and whether the table owns every claimed name is unproven: %v; Code names the outcome", err)
+	}
+	if holderErr, ok := errors.AsType[*executor.LingeringHolderError](err); ok {
+		// The step never requested its lock; the detail names the session
+		// in the way, as lock_holder does.
+		return "the step was not attempted: " + holderErr.Error() + "; it runs unchanged once that transaction ends; Code names the outcome"
 	}
 	return "the step's bounded attempt failed and rolled back; Code names the outcome"
 }

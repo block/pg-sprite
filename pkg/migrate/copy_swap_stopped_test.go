@@ -36,6 +36,41 @@ func TestDesiredRunStoppedDetailNamesTheFlagThatOpensTheRoute(t *testing.T) {
 	assert.Contains(t, detail, "run that statement again with migrate --alter, --copy-and-swap, and --block-writes shop.orders to finish it")
 }
 
+// The declarative door offers the discard beside the finish, which also
+// clears a run whose table was dropped since, as the row security doors
+// meet it on a reviewed create; a run stopped in cutover may have committed
+// its swap, which a discard does not undo, so it is offered only the
+// finish.
+func TestDesiredRunStoppedDetailOffersTheDiscardBeforeCutover(t *testing.T) {
+	detail := desiredRunStoppedDetail("the file's row security runs on the table in one transaction", "shop", "orders", stoppedRetype)
+	assert.Contains(t, detail, "or pg-sprite discard shop.orders to drop what it left without running it")
+	cutover := stoppedRetype
+	cutover.cp.Phase = checkpoint.PhaseCutover
+	detail = desiredRunStoppedDetail("the file's row security runs on the table in one transaction", "shop", "orders", cutover)
+	assert.NotContains(t, detail, "pg-sprite discard")
+}
+
+// A create over a dropped table's stopped run names the discard that takes
+// the run by the table's name, and warns that the shadow may hold the only
+// copy of the rows it copied. A cutover row's discard is refused, since no
+// table is left to say whether its swap committed, so its detail keeps the
+// retained source and gives the removal by hand instead.
+func TestCreateOverStoppedRunDetailNamesTheDiscardExceptForACutoverRow(t *testing.T) {
+	shadow := `"shop"."` + schemachange.ShadowName("shop", "orders") + `"`
+	old := `"shop"."` + schemachange.OldName("shop", "orders") + `"`
+	detail := createOverStoppedRunDetail("shop", "orders", stoppedLiveRetype)
+	assert.Contains(t, detail, "run pg-sprite discard shop.orders (Runner.DiscardGone)")
+	assert.Contains(t, detail, shadow+" may be the last copy of the rows the run copied")
+	assert.NotContains(t, detail, "pgsprite_checkpoint", "the discard deletes the row")
+
+	cutover := stoppedRetype
+	cutover.cp.Phase = checkpoint.PhaseCutover
+	detail = createOverStoppedRunDetail("shop", "orders", cutover)
+	assert.Contains(t, detail, "pg-sprite discard refuses this run")
+	assert.Contains(t, detail, old+" is the table's rows before the change, and the only copy left, so keep it")
+	assert.Contains(t, detail, "pgsprite.pgsprite_checkpoint")
+}
+
 // The restart is offered only to a statement that can route to
 // copy-and-swap; an index rename or drop never can, so its refusal names
 // only finishing the stopped run.

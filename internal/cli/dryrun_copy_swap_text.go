@@ -32,10 +32,13 @@ func (c *MigrateCmd) copySwapFlags() copySwapRunFlags {
 
 // writeCopySwapRunFlags names, for a plan that runs a statement through
 // copy-and-swap, how the run would run it under the flags the dry run took:
-// live or offline, the free disk the preflight checked, what becomes of the
-// old table, and whether an earlier run's leftover is discarded first. The
-// plan reaches the text only when the route's preflight passed under these
-// flags.
+// live or offline, the free disk declared, what becomes of the old table,
+// and whether an earlier run's leftover is discarded first. The plan
+// reaches the text only when the route's preflight passed under these
+// flags. The preflight asks the free disk for what this run still needs: a
+// fresh run's whole shadow, a resumed run's growth, and nothing for a run
+// that only finishes a committed swap, so the text claims no more than
+// that the declared space covers it.
 func writeCopySwapRunFlags(w *stickyWriter, report plan.Report, flags copySwapRunFlags) {
 	table := report.Schema + "." + report.Table
 	w.entry("copy-and-swap:")
@@ -43,7 +46,7 @@ func writeCopySwapRunFlags(w *stickyWriter, report plan.Report, flags copySwapRu
 	if flags.blockWrites != "" {
 		lines = append(lines, fmt.Sprintf("offline (--block-writes): every write to %s fails with SQLSTATE 55006 from the moment the run fences it until the swap, "+
 			"and the run needs no logical decoding", table))
-		lines = append(lines, fmt.Sprintf("free disk (--free-disk): %s, which the preflight found the shadow table and its indexes fit",
+		lines = append(lines, fmt.Sprintf("free disk (--free-disk): %s declared, which the preflight found covers the space this run still needs",
 			formatBytes(uint64(flags.freeDisk))))
 	} else {
 		ceiling, source := flags.slotLagCeiling, "--slot-lag-ceiling"
@@ -51,8 +54,8 @@ func writeCopySwapRunFlags(w *stickyWriter, report plan.Report, flags copySwapRu
 			ceiling, source = decode.DefaultSlotLagCeiling, "the --slot-lag-ceiling default"
 		}
 		lines = append(lines, fmt.Sprintf("live: writes to %s keep flowing and stream through a replication slot, "+
-			"and the run stops once the slot holds more than %s of WAL (%s)", table, formatBytes(uint64(ceiling)), source))
-		lines = append(lines, fmt.Sprintf("free disk (--free-disk): %s, which the preflight found the shadow table, its indexes, and that ceiling fit",
+			"and a run that streams stops once the slot holds more than %s of WAL (%s)", table, formatBytes(uint64(ceiling)), source))
+		lines = append(lines, fmt.Sprintf("free disk (--free-disk): %s declared, which the preflight found covers the space this run still needs, that ceiling included",
 			formatBytes(uint64(flags.freeDisk))))
 	}
 	if flags.keepOld {

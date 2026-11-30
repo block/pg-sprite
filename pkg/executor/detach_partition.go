@@ -47,27 +47,38 @@ type detachTarget struct {
 // statement. A partition left detach-pending by an earlier run is finished
 // with DETACH PARTITION ... FINALIZE instead. A lock budget exhausted before
 // the first transaction commits is retried by retry like any brief step;
-// once the partition is detach-pending a retry runs FINALIZE. finished
-// reports that a FINALIZE ended the detach, whether an earlier run or an
-// earlier attempt of this step left the partition pending. A step that
-// stops with the partition still pending returns ErrDetachInterrupted.
-func detachPartitionConcurrently(ctx context.Context, pool *pgxpool.Pool, pt preflight.PreflightedTable, st statement.Statement, b Budget, retry RetryPolicy) (finished bool, err error) {
+// once the partition is detach-pending a retry runs FINALIZE. A partition
+// that is already a table of its own with the table's columns, because an
+// earlier run or a detach the server finished after its client went away
+// detached it, is reported as found detached and nothing runs. end reports
+// which of those ended the step; a FINALIZE is reported whether an earlier
+// run or an earlier attempt of this step left the partition pending. A step
+// that stops with the partition still pending returns ErrDetachInterrupted.
+func detachPartitionConcurrently(ctx context.Context, pool *pgxpool.Pool, pt preflight.PreflightedTable, st statement.Statement, b Budget, retry RetryPolicy) (end detachEnd, err error) {
 	if err := b.validate(); err != nil {
-		return false, err
+		return detachRan, err
 	}
 	target, err := resolveDetachTarget(ctx, pool, pt, st, b)
 	if err != nil {
-		return false, err
+		return detachRan, err
+	}
+	detached, err := target.detachedAlready(ctx, pool)
+	if err != nil {
+		return detachRan, err
+	}
+	if detached {
+		return detachFoundDetached, nil
 	}
 	pending, err := target.pending(ctx, pool)
 	if err != nil {
-		return false, err
+		return detachRan, err
 	}
 	if !pending {
 		if err := target.refuseOtherPending(ctx, pool); err != nil {
-			return false, err
+			return detachRan, err
 		}
 	}
+	end = detachRan
 	err = executeWithLockRetry(ctx, retry, func(ctx context.Context) error {
 		sql := st.SQL()
 		if pending {
@@ -75,7 +86,9 @@ func detachPartitionConcurrently(ctx context.Context, pool *pgxpool.Pool, pt pre
 		}
 		runErr := runDetachAttempt(ctx, pool, pt.Schema(), sql, b)
 		if runErr == nil {
-			finished = pending
+			if pending {
+				end = detachFinishedPending
+			}
 			return nil
 		}
 		// The first transaction may have committed before the failure, so
@@ -95,12 +108,12 @@ func detachPartitionConcurrently(ctx context.Context, pool *pgxpool.Pool, pt pre
 	if err != nil && pending {
 		// err is kept as text, so the outcome code names the pending
 		// partition rather than the budget that stopped the wait.
-		return false, fmt.Errorf("%w: %s; finish it with %s, or run the same statement again. The finish waits "+
+		return detachRan, fmt.Errorf("%w: %s; finish it with %s, or run the same statement again. The finish waits "+
 			"for every transaction that could still see the partition through the table, under the lock budget, so "+
 			"while a transaction older than that budget stays open, raise the lock budget or let it end first (%s)",
 			ErrDetachInterrupted, target.partition, target.finalizeSQL, err.Error())
 	}
-	return finished, err
+	return end, err
 }
 
 // runDetachAttempt runs sql on a session of its own, outside a transaction

@@ -53,7 +53,8 @@ type Facts struct {
 // For an ALTER TABLE that retypes or drops a column it reads which views
 // and policies depend on each column (preflight.ReadColumnDependents), the
 // session time zone (preflight.SessionTimeZone), and which columns an
-// index or a foreign key reads (preflight.KeyedColumns), and
+// index or a foreign key reads (preflight.KeyedColumns) or a CHECK reads
+// (preflight.CheckedColumns), and
 // for one that adds columns, has the server prove whether each one
 // rewrites the table (preflight.AddColumnRewrites), and for each of those
 // with no DEFAULT of its own whether it is NOT NULL, as spelled or through
@@ -63,7 +64,13 @@ type Facts struct {
 // FOREIGN KEY it also reads the constraint names the schema already uses,
 // so the safer sequence names the constraint as the server would. For
 // every table it reads the logical replication subscriptions that write
-// it (preflight.ReadSubscriptions).
+// it (preflight.ReadSubscriptions). For one that adds columns it also
+// reads the publications that would send them and the replication slots
+// that may read those (preflight.ReadTablePublishing). For an ALTER TABLE
+// it has the server prove whether each default it sets and each CHECK it
+// adds refers to anything a user defined (preflight.ProveExpressions), and
+// for one that sets NOT NULL it reads which columns a validated CHECK
+// (column IS NOT NULL) already covers (preflight.ValidatedNotNullColumns).
 func LiveFacts(ctx context.Context, pool *pgxpool.Pool,
 	st statement.Statement) (Facts, error) {
 	if st.Kind() == statement.KindRenameIndex {
@@ -113,6 +120,8 @@ func LiveFacts(ctx context.Context, pool *pgxpool.Pool,
 		classifier.ViewReaders = deps.ViewReaders
 		classifier.DependentPolicies, classifier.DropDependentPolicies, classifier.OwnDependentPolicies = deps.Policies.Tree, deps.Policies.Drop, deps.Policies.Own
 		classifier.DependentTriggers = planner.ColumnDependents(deps.Triggers)
+		classifier.TriggerReads = planner.ColumnDependents(deps.TriggerReads)
+		classifier.UncheckedTriggers = planner.ColumnDependents(deps.UncheckedTriggers)
 		classifier.DependentPublications = planner.ColumnDependents(deps.Publications)
 		classifier.DependentGeneratedColumns = planner.ColumnDependents(deps.GeneratedColumns)
 		classifier.GeneratedColumnCopies = planner.ColumnDependents(deps.GeneratedColumnCopies)
@@ -123,9 +132,31 @@ func LiveFacts(ctx context.Context, pool *pgxpool.Pool,
 		if classifier.KeyedColumns, err = preflight.KeyedColumns(ctx, pool, schema, st.Table()); err != nil {
 			return Facts{}, err
 		}
+		if classifier.CheckedColumns, err = preflight.CheckedColumns(ctx, pool, schema, st.Table()); err != nil {
+			return Facts{}, err
+		}
+	}
+	if st.Kind() == statement.KindAlterTable {
+		proof, err := preflight.ProveExpressions(ctx, pool, schema, st.Table(), st.SQL())
+		if err != nil {
+			return Facts{}, err
+		}
+		classifier.DefaultsRunNoUserCode, classifier.ChecksRunNoUserCode = proof.DefaultsRunNoUserCode, proof.ChecksRunNoUserCode
+	}
+	setsNotNull, err := hasOp(st, statement.OpSetNotNull)
+	if err != nil {
+		return Facts{}, err
+	}
+	if setsNotNull {
+		if classifier.ValidatedNotNull, err = preflight.ValidatedNotNullColumns(ctx, pool, schema, st.Table()); err != nil {
+			return Facts{}, err
+		}
 	}
 	if adds {
 		if classifier.AddColumnProofs, err = preflight.AddColumnRewrites(ctx, pool, schema, st.Table(), st.SQL()); err != nil {
+			return Facts{}, err
+		}
+		if classifier.Publishing, err = preflight.ReadTablePublishing(ctx, pool, schema, st.Table()); err != nil {
 			return Facts{}, err
 		}
 	}
@@ -220,6 +251,18 @@ func addsColumn(st statement.Statement) (bool, error) {
 		return false, fmt.Errorf("read the operations of %q: %w", st.SQL(), err)
 	}
 	return slices.ContainsFunc(ops, func(op statement.Op) bool { return op.Kind == statement.OpAddColumn }), nil
+}
+
+// hasOp reports whether st is an ALTER TABLE with an operation of kind.
+func hasOp(st statement.Statement, kind statement.OpKind) (bool, error) {
+	if st.Kind() != statement.KindAlterTable {
+		return false, nil
+	}
+	ops, err := statement.ParseOps(st.SQL())
+	if err != nil {
+		return false, fmt.Errorf("read the operations of %q: %w", st.SQL(), err)
+	}
+	return slices.ContainsFunc(ops, func(op statement.Op) bool { return op.Kind == kind }), nil
 }
 
 // nullFillCandidates names the columns an ALTER TABLE st adds with no

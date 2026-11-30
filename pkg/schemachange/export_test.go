@@ -73,5 +73,7 @@ func JoinDiscardRelease(discardErr error, schema, table string, releaseErr error
 // row records, so a test reaches the checks it makes under the slot's
 // lock, which the up-front refusal otherwise answers first.
 func DiscardOrphanSlot(ctx context.Context, r *Runner, pool *pgxpool.Pool, shape preflight.CopySwapShape) error {
-	return r.discardOrphanSlot(ctx, pool, shape)
+	return r.discardOrphanSlot(ctx, shape, func(ctx context.Context) error {
+		return decode.DropIdleSlot(ctx, r.cfg, pool, shape.DecodingName())
+	})
 }

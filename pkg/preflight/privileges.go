@@ -50,6 +50,12 @@ const (
 	// CheckCreatePrivileges, never by CheckPrivileges, whose ladder walks
 	// facts about an existing table.
 	TierCreateTable
+	// TierPlan covers planning a desired-state file: CREATE on the
+	// database, for the scratch schema every declarative plan builds the
+	// desired table in and rolls back. It sits off the ladder like
+	// TierCreateTable, because the plan needs it before it knows what the
+	// change is. It is checked by CheckPlanPrivileges.
+	TierPlan
 )
 
 // String names the tier's capability for refusal messages.
@@ -65,6 +71,8 @@ func (t Tier) String() string {
 		return "copy-and-swap"
 	case TierCreateTable:
 		return "create a new table"
+	case TierPlan:
+		return "planning a schema file"
 	default:
 		return fmt.Sprintf("unknown tier %d", int(t))
 	}
@@ -102,12 +110,21 @@ type PrivilegeError struct {
 	// the operator — for example when its grantee differs from the role
 	// the Check names. Empty when the Grant speaks for itself.
 	Hint string
+	// Owner names the table's owner when the failed check is about the
+	// owner's own access rather than the engine role's: copy-and-swap
+	// builds its shadow as the owner. Empty for a check about the engine
+	// role.
+	Owner string
 }
 
 // Error implements the error interface.
 func (e *PrivilegeError) Error() string {
-	msg := fmt.Sprintf("engine role lacks access for %s: %s is false; provision with: %s",
+	msg := fmt.Sprintf("missing access for %s: %s is false; provision with: %s",
 		e.Tier, e.Check, e.Grant)
+	if e.Owner != "" {
+		msg = fmt.Sprintf("table owner %s lacks access for %s: %s is false; provision with: %s",
+			e.Owner, e.Tier, e.Check, e.Grant)
+	}
 	if e.Hint != "" {
 		msg += " — " + e.Hint
 	}
@@ -120,7 +137,10 @@ func (e *PrivilegeError) Error() string {
 // carries is the catalog-resolved owner the copy-and-swap path will SET
 // ROLE to for shadow objects. It records whether replication access was
 // among the verified grants, so a later check that needs it can tell a
-// proof that covers it from one that does not.
+// proof that covers it from one that does not. It proves the engine
+// role's access only: the owner's own USAGE and CREATE on the schema,
+// which the copy-and-swap shadow build needs, is proven by
+// CheckCopySwapEnvironment.
 type PrivilegedRole struct {
 	role            string
 	owner           string
@@ -368,10 +388,12 @@ func checkTierLadder(ctx context.Context, pool *pgxpool.Pool, f accessFacts, tie
 	if tier < TierIndexBuild {
 		return nil
 	}
-	// The owner is the grantee: index builds and shadow objects live in
-	// the schema, and granting CREATE to the owning role covers every
-	// member engine role at once (the engine inherits it through the
-	// Tier 1 membership).
+	// The owner is the grantee: an index build runs as the engine role and
+	// lives in the schema, and granting CREATE to the owning role covers
+	// every member engine role at once (the engine inherits it through the
+	// Tier 1 membership). The copy-and-swap shadow is built as the owner,
+	// whose own access CheckCopySwapEnvironment proves: this rung checks
+	// the engine role, which may hold CREATE the owner does not.
 	if !f.schemaCreate {
 		return &PrivilegeError{
 			Tier:  TierIndexBuild,

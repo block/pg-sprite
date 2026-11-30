@@ -210,7 +210,7 @@ func TestCopySwapFlagsWireIntoEnginePolicy(t *testing.T) {
 	t.Run("accepts the run's copy-and-swap flags with --dry-run", func(t *testing.T) {
 		for _, run := range [][]string{
 			{"--copy-and-swap", "--free-disk=1GiB", "--keep-old", "--block-writes=public.t"},
-			{"--copy-and-swap", "--free-disk=1GiB", "--slot-lag-ceiling=2GiB", "--keep-old"},
+			{"--copy-and-swap", "--free-disk=1GiB", "--slot-lag-ceiling=2GiB", "--cutover-attempts=2", "--keep-old"},
 			{"--copy-and-swap", "--free-disk=1GiB", "--keep-old", "--block-writes=public.t", "--restart=public.t"},
 		} {
 			c := New("test")
@@ -247,12 +247,14 @@ func TestCopySwapFlagsWireIntoEnginePolicy(t *testing.T) {
 			"--copy-and-swap",
 			"--free-disk=1GiB",
 			"--slot-lag-ceiling=2GiB",
+			"--cutover-attempts=2",
 			"--keep-old",
 		})
 		require.NoError(t, err)
 		got := c.Migrate.desiredOptions(nil).CopySwap
 		assert.Equal(t, int64(1<<30), got.FreeDiskBytes)
 		assert.Equal(t, int64(2<<30), got.SlotLagCeilingBytes)
+		assert.Equal(t, 2, got.CutoverLockAttempts)
 		assert.True(t, got.KeepOld)
 	})
 

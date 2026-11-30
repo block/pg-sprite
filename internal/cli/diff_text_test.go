@@ -601,7 +601,7 @@ func TestDiffTextCopyAndSwapNotePointsOfflineModeAtAlter(t *testing.T) {
 	imperative.Disposition = router.DispositionExecute
 	imperative.Statements = append(imperative.Statements, statement)
 	out.Reset()
-	require.NoError(t, writeDryRunText(&out, palette{}, imperative, copySwapRunFlags{blockWrites: "app.orders", freeDisk: 1 << 30}))
+	require.NoError(t, writeDryRunTextWithCopySwapFlags(&out, palette{}, imperative, copySwapRunFlags{blockWrites: "app.orders", freeDisk: 1 << 30}))
 	text = flat(out.String())
 	assert.Contains(t, text, "offline (--block-writes): every write to app.orders fails with SQLSTATE 55006")
 	assert.NotContains(t, text, "migrate --alter --block-writes")
@@ -653,7 +653,7 @@ func TestDiffTextCopyAndSwapNoteSaysWhichPreflightTheDryRunRan(t *testing.T) {
 	first := render(report(retype), flags)
 	assert.Contains(t, first, ran+"; the run reads it again before this statement executes")
 	assert.NotContains(t, first, atRunTime)
-	assert.Contains(t, first, "free disk (--free-disk): 10.0 GiB, which the preflight found the shadow table, its indexes, and that ceiling fit")
+	assert.Contains(t, first, "free disk (--free-disk): 10.0 GiB declared, which the preflight found covers the space this run still needs, that ceiling included")
 	assert.Contains(t, first, "the old table is kept under its _old name after the swap, for you to drop (--keep-old)")
 
 	later := render(report(addColumn, retype), flags)

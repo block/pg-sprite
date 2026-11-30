@@ -35,9 +35,15 @@ func (c *DiffCmd) run(ctx context.Context, out io.Writer) error {
 		return desiredFileRefusal(out, c.palette(out), c.JSON, c.SQL, err, "")
 	}
 	if enumType, ok := file.EnumType(); ok {
+		if err := refuseForeignKeySchemas(c.ForeignKeySchema, "an enum type file, which declares no foreign key"); err != nil {
+			return err
+		}
 		return c.runEnumTypeDiff(ctx, out, enumType)
 	}
 	if rowSecurity, ok := file.RowSecurity(); ok {
+		if err := refuseForeignKeySchemas(c.ForeignKeySchema, "a file that declares row security, which may not declare a foreign key"); err != nil {
+			return err
+		}
 		if rowSecurity, err = rowSecurity.WithExtensionSchemas(c.ExtensionSchema...); err != nil {
 			return fmt.Errorf("--extension-schema: %w", err)
 		}
@@ -58,7 +64,7 @@ func (c *DiffCmd) run(ctx context.Context, out io.Writer) error {
 	}
 	defer pool.Close()
 
-	report, err := diffplan.Plan(ctx, pool, diffplan.Request{Schema: c.Schema, Desired: ds})
+	report, err := diffplan.Plan(ctx, pool, diffplan.Request{Schema: c.Schema, Desired: ds, ForeignKeySchemas: c.ForeignKeySchema})
 	if err != nil {
 		return desiredFileRefusal(out, c.palette(out), c.JSON, c.SQL, err, ds.Statements()[0].SQL())
 	}
