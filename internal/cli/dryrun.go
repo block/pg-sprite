@@ -31,7 +31,8 @@ import (
 // --slot-lag-ceiling, and --restart, which writes nothing, and
 // the executor's shape admission of the routed steps, once they are known, when
 // no earlier apply check refuses first, and the partitioned index and key
-// builds' check of a unique key against the tree's partition keys. So the
+// builds' check of a unique key against the tree's partition keys, and a
+// concurrent detach's read of the tree's pending detaches. So the
 // command line of a run with --dry-run added reports what that run would do.
 // The checks that need the apply's
 // live facts — the size guard and the privilege preflight of a native
@@ -197,7 +198,7 @@ func (c *MigrateCmd) runDryRun(ctx context.Context, out io.Writer) error {
 	// executor, not the sequence executor, so the sequence admission does
 	// not apply to them.
 	if !tableMissing(report) && !runsOwnExecutor(st) {
-		for _, ps := range report.Statements {
+		for i, ps := range report.Statements {
 			if ps.Disposition != router.DispositionExecute {
 				continue
 			}
@@ -251,6 +252,25 @@ func (c *MigrateCmd) runDryRun(ctx context.Context, out io.Writer) error {
 				v.AllowedDestructive = ps.Destructive
 				return c.emit(out, v)
 			}
+			// The detach then reads the partition's state before it runs:
+			// a partition left detach-pending is finished with FINALIZE,
+			// which the plan shows in place of the statement, and while
+			// another partition of the table is detach-pending the apply
+			// fails before anything runs, which the dry run reports with
+			// the apply's failed verdict and exit.
+			execSQL, v, previewErr := migrate.PreviewDetachPartition(ctx, pool, st, report.Schema, report.Table,
+				ps.ExecSQL, opts.Budget.Brief)
+			if previewErr != nil {
+				if v.Outcome != verdict.OutcomeFailed {
+					return previewErr
+				}
+				v.AllowedDestructive = ps.Destructive
+				if emitErr := c.emit(out, v); emitErr != nil {
+					return emitErr
+				}
+				return printedVerdictError(v, previewErr)
+			}
+			report.Statements[i].ExecSQL = execSQL
 		}
 	}
 	report.Fingerprint = report.ComputeFingerprint()
