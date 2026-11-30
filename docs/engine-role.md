@@ -90,9 +90,12 @@ an owner without it fails the drop with permission denied.
 Copy-and-swap uses the empty shadow plus the transaction-scoped `pkg/schemadiff` scratch schema
 for execute-and-introspect; it does not add a higher privilege tier or require `CREATEDB`. See
 [the D1 decision](copy-and-swap-design.md#d1--no-durable-scratch-database). The scratch schema
-does need `CREATE` **on the database** (`CREATE SCHEMA` is a database-level privilege) — a
-requirement of every declarative plan, not only copy-and-swap, that the tier table does not yet
-carry and preflight's privilege probe does not yet check; both are open follow-ups. The
+does need `CREATE` **on the database** (`CREATE SCHEMA` is a database-level privilege), a
+requirement of every declarative plan, not only copy-and-swap. `preflight.CheckPlanPrivileges`
+checks it in the session that builds the scratch schema, before `CREATE SCHEMA` runs, after
+Tier 0's `USAGE` on the target schema. A role without it gets a `*preflight.PrivilegeError` at
+the off-ladder `TierPlan`, whose `Grant` is `GRANT CREATE ON DATABASE <database> TO <role>`,
+and `migrate.RunDesired` returns it as an `insufficient-privileges` refusal. The
 checkpoint table ([D3](copy-and-swap-design.md#d3--store-checkpoints-in-the-target-database))
 lives in an engine-owned `pgsprite` schema created on first use, so a copy-and-swap run needs
 the same database-level `CREATE` once, and `pkg/checkpoint` reports the server's refusal as is

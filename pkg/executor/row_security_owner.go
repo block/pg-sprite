@@ -6,6 +6,8 @@ import (
 	"fmt"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/block/pg-sprite/pkg/preflight"
 )
 
 // ErrRowSecurityRefused means the declaration, target shape, or privileges must
@@ -28,15 +30,14 @@ var ErrRowSecurityOwnerRequired = errors.New("connect as the table owner or a ro
 var ErrRowSecurityDatabaseCreateRequired = errors.New("grant CREATE on the database to the execution role for scratch inspection")
 
 func checkRowSecurityPrivileges(ctx context.Context, tx pgx.Tx, schema, table string) error {
-	var owner, createSchema bool
+	var owner bool
 	// INV: CO-9 — every relation, function, and operator is pg_catalog-qualified.
 	err := tx.QueryRow(ctx, `
-		SELECT pg_catalog.pg_has_role(current_user, c.relowner, 'USAGE'),
-		       pg_catalog.has_database_privilege(current_user, pg_catalog.current_database(), 'CREATE')
+		SELECT pg_catalog.pg_has_role(current_user, c.relowner, 'USAGE')
 		FROM pg_catalog.pg_class c
 		JOIN pg_catalog.pg_namespace n ON n.oid OPERATOR(pg_catalog.=) c.relnamespace
 		WHERE n.nspname OPERATOR(pg_catalog.=) $1 AND c.relname OPERATOR(pg_catalog.=) $2`,
-		schema, table).Scan(&owner, &createSchema)
+		schema, table).Scan(&owner)
 	target := pgx.Identifier{schema, table}.Sanitize()
 	if errors.Is(err, pgx.ErrNoRows) {
 		return fmt.Errorf("check row security owner for %s: %w", target, ErrTableNotFound)
@@ -47,8 +48,14 @@ func checkRowSecurityPrivileges(ctx context.Context, tx pgx.Tx, schema, table st
 	if !owner {
 		return fmt.Errorf("row security on %s requires owner privileges: %w: %w: %w", target, ErrRowSecurityRefused, ErrRowSecurityPrivileges, ErrRowSecurityOwnerRequired)
 	}
-	if !createSchema {
-		return fmt.Errorf("row security on %s requires CREATE on the database for scratch inspection: %w: %w: %w", target, ErrRowSecurityRefused, ErrRowSecurityPrivileges, ErrRowSecurityDatabaseCreateRequired)
+	// The scratch inspection needs CREATE on the database. The refusal
+	// carries the *preflight.PrivilegeError naming the grant, beside the
+	// row security sentinels callers already match.
+	if err := preflight.CheckPlanPrivileges(ctx, tx, schema); err != nil {
+		if privErr, ok := errors.AsType[*preflight.PrivilegeError](err); ok {
+			return fmt.Errorf("row security on %s requires CREATE on the database for scratch inspection: %w: %w: %w: %w", target, ErrRowSecurityRefused, ErrRowSecurityPrivileges, ErrRowSecurityDatabaseCreateRequired, privErr)
+		}
+		return fmt.Errorf("check row security scratch access for %s: %w", target, err)
 	}
 	return nil
 }
