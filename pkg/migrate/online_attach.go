@@ -9,6 +9,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/block/pg-sprite/pkg/dbconn"
 	"github.com/block/pg-sprite/pkg/executor"
 	"github.com/block/pg-sprite/pkg/preflight"
 	"github.com/block/pg-sprite/pkg/statement"
@@ -117,7 +118,8 @@ func onlineAttachDetail(rep executor.AttachPartitionReport) string {
 // table, and takes the DEFAULT partition's proof off again unless the table
 // is attached, so the detail claims neither that nothing changed nor what
 // remains: it says how to find out, and that running the same statement
-// again resumes.
+// again resumes. A table lock the session cannot confirm is the exception:
+// the lock was never taken and nothing was given to the table.
 func onlineAttachFailureVerdict(st statement.Statement, err error) verdict.Verdict {
 	v := verdict.Verdict{
 		Outcome:   verdict.OutcomeFailed,
@@ -128,6 +130,10 @@ func onlineAttachFailureVerdict(st statement.Statement, err error) verdict.Verdi
 	if _, commitUnknown := errors.AsType[*executor.CommitOutcomeUnknownError](err); commitUnknown {
 		v.Detail = fmt.Sprintf("outcome unknown: a COMMIT did not return success, so whether the attach committed cannot be established from the client; "+
 			"inspect the partitions of %s, then run the same statement again, which finds the table attached or attaches it", v.Table)
+		return v
+	}
+	if errors.Is(err, dbconn.ErrSessionStartHidden) {
+		v.Detail = sessionStartHiddenDetail("online attach")
 		return v
 	}
 	if executor.Code(v.Code).Permanent() {

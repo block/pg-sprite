@@ -38,7 +38,6 @@ var executingPackages = map[string][]string{
 	"executor": {
 		"AdmitAttachPartitionShape",
 		"AdmitDetachPartition",
-		"AdmitAttachPartitionShape",
 		"AdmitPartitionedForeignKey",
 		"AdmitPartitionedForeignKeyShape",
 		"AdmitPartitionedIndexShape",

@@ -1202,6 +1202,60 @@ func TestFingerprintCoversPartitionedIndexBuildExecution(t *testing.T) {
 		"an autocommit execution is not hashed, so dry-run and run fingerprints that differ only in it agree")
 }
 
+// An ATTACH PARTITION run as the online attach is a different plan from the
+// same text run as written, which scans the new table under ACCESS
+// EXCLUSIVE, so a pin taken on one cannot run the other.
+func TestFingerprintCoversOnlineAttachExecution(t *testing.T) {
+	const sql = `ALTER TABLE app.events ATTACH PARTITION app.events_2026 FOR VALUES FROM (1) TO (2)`
+	literal := plan.Statement{
+		SQL:         sql,
+		ExecSQL:     []string{sql},
+		Route:       planner.RouteNative,
+		Backend:     router.BackendNative,
+		Disposition: router.DispositionExecute,
+	}
+	online := literal
+	online.Execution = planner.ExecutionOnlineAttach
+
+	assert.NotEqual(t,
+		plan.Fingerprint([]plan.Statement{literal}),
+		plan.Fingerprint([]plan.Statement{online}),
+		"the online attach is not the ATTACH as written")
+}
+
+// RouteOnlineAttach lifts a rewrite-required ATTACH PARTITION ... FOR
+// VALUES to the online attach and leaves a DEFAULT bound rewrite-required.
+// A report whose other statement still needs a rewrite stays
+// rewrite-required although the attach itself executes.
+func TestRouteOnlineAttachLiftsOnlyABoundedAttach(t *testing.T) {
+	const bounded = `ALTER TABLE app.events ATTACH PARTITION app.events_2026 FOR VALUES FROM (1) TO (2)`
+	const defaultBound = `ALTER TABLE app.events ATTACH PARTITION app.events_other DEFAULT`
+	rewrite := func(sql string) plan.Statement {
+		return plan.Statement{SQL: sql, Route: planner.RouteNative, Disposition: router.DispositionRewriteRequired}
+	}
+
+	r := plan.Report{Disposition: router.DispositionRewriteRequired, Statements: []plan.Statement{rewrite(bounded)}}
+	require.NoError(t, plan.RouteOnlineAttach(&r))
+	assert.Equal(t, router.DispositionExecute, r.Disposition)
+	assert.Equal(t, router.DispositionExecute, r.Statements[0].Disposition)
+	assert.Equal(t, planner.ExecutionOnlineAttach, r.Statements[0].Execution)
+	assert.Equal(t, []string{bounded}, r.Statements[0].ExecSQL)
+
+	r = plan.Report{Disposition: router.DispositionRewriteRequired, Statements: []plan.Statement{rewrite(defaultBound)}}
+	require.NoError(t, plan.RouteOnlineAttach(&r))
+	assert.Equal(t, router.DispositionRewriteRequired, r.Disposition)
+	assert.Equal(t, router.DispositionRewriteRequired, r.Statements[0].Disposition)
+	assert.Empty(t, r.Statements[0].Execution)
+
+	r = plan.Report{Disposition: router.DispositionRewriteRequired, Statements: []plan.Statement{
+		rewrite(bounded), rewrite(`ALTER TABLE app.events ALTER COLUMN id TYPE bigint`),
+	}}
+	require.NoError(t, plan.RouteOnlineAttach(&r))
+	assert.Equal(t, router.DispositionRewriteRequired, r.Disposition)
+	assert.Equal(t, router.DispositionExecute, r.Statements[0].Disposition)
+	assert.Equal(t, router.DispositionRewriteRequired, r.Statements[1].Disposition)
+}
+
 // A reviewed drop of a partitioned table's index pins the blocking form it
 // runs as: the same refused statement with no step to run, or with the
 // plain drop as an ordinary step, is a different plan, so a pin taken on one
