@@ -240,25 +240,55 @@ func TestDesiredSchemaWithExtensionSchemasRefusals(t *testing.T) {
 }
 
 // A table declared with PARTITION BY holds no rows itself, so a consumer
-// creating one needs to know it is partitioned, apart from whether it is a
-// partition of another table.
+// creating one needs to know it is partitioned.
 func TestDesiredSchemaReportsAPartitionedTable(t *testing.T) {
-	for _, tc := range []struct {
-		name        string
-		sql         string
-		partitioned bool
-		partitionOf bool
-	}{
-		{name: "plain table", sql: "create table visits (id bigint primary key)"},
-		{name: "partitioned table", sql: "create table visits (id bigint, at timestamptz not null) partition by range (at)", partitioned: true},
-		{name: "partition", sql: "create table visits_2026 partition of visits for values from ('2026-01-01') to ('2027-01-01')", partitionOf: true},
-		{name: "partitioned partition", sql: "create table visits_2026 partition of visits for values from ('2026-01-01') to ('2027-01-01') partition by list (id)", partitioned: true, partitionOf: true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			ds, err := ParseDesired(tc.sql)
-			require.NoError(t, err)
-			assert.Equal(t, tc.partitioned, ds.Partitioned())
-			assert.Equal(t, tc.partitionOf, ds.PartitionOf())
-		})
-	}
+	ds, err := ParseDesired(`
+CREATE TABLE visits (
+  id bigint,
+  at timestamptz NOT NULL
+)
+PARTITION BY RANGE (at);`)
+	require.NoError(t, err)
+
+	assert.True(t, ds.Partitioned())
+	assert.False(t, ds.PartitionOf())
+}
+
+// A partition of another table is not itself partitioned unless it declares
+// a partition key of its own.
+func TestDesiredSchemaReportsAPartitionAsNotPartitioned(t *testing.T) {
+	ds, err := ParseDesired(`
+CREATE TABLE visits_2026
+  PARTITION OF visits
+  FOR VALUES FROM ('2026-01-01') TO ('2027-01-01');`)
+	require.NoError(t, err)
+
+	assert.False(t, ds.Partitioned())
+	assert.True(t, ds.PartitionOf())
+}
+
+// A partition that declares its own partition key is both a partition and
+// partitioned, and each accessor reports its own clause.
+func TestDesiredSchemaReportsAPartitionedPartition(t *testing.T) {
+	ds, err := ParseDesired(`
+CREATE TABLE visits_2026
+  PARTITION OF visits
+  FOR VALUES FROM ('2026-01-01') TO ('2027-01-01')
+  PARTITION BY LIST (id);`)
+	require.NoError(t, err)
+
+	assert.True(t, ds.Partitioned())
+	assert.True(t, ds.PartitionOf())
+}
+
+// A plain table is neither partitioned nor a partition.
+func TestDesiredSchemaReportsAPlainTableAsNotPartitioned(t *testing.T) {
+	ds, err := ParseDesired(`
+CREATE TABLE visits (
+  id bigint PRIMARY KEY
+);`)
+	require.NoError(t, err)
+
+	assert.False(t, ds.Partitioned())
+	assert.False(t, ds.PartitionOf())
 }

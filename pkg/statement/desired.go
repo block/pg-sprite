@@ -304,7 +304,7 @@ func parseDesiredTree(source *desiredSource, stmts []fileStatement) (DesiredSche
 			ds.table = st.table
 			partition = isPartition(raw.GetStmt().GetCreateStmt())
 			ds.partition = partition
-			ds.partitioned = raw.GetStmt().GetCreateStmt().GetPartspec() != nil
+			ds.partitioned = isPartitioned(raw.GetStmt().GetCreateStmt())
 			ds.foreignKeys = len(foreignKeyConstraints(raw.GetStmt().GetCreateStmt())) > 0
 			ds.primaryKey = declaresPrimaryKey(raw.GetStmt().GetCreateStmt())
 			ds.permanent = raw.GetStmt().GetCreateStmt().GetRelation().GetRelpersistence() == "p"
@@ -430,6 +430,12 @@ func admitDesiredStatement(source *desiredSource, raw *pganalyze.RawStmt, seenTa
 // table (PARTITION OF ... FOR VALUES or DEFAULT).
 func isPartition(create *pganalyze.CreateStmt) bool {
 	return create.GetPartbound() != nil
+}
+
+// isPartitioned reports whether the CREATE TABLE declares a partition key
+// with PARTITION BY.
+func isPartitioned(create *pganalyze.CreateStmt) bool {
+	return create.GetPartspec() != nil
 }
 
 // declaresPrimaryKey reports whether the CREATE TABLE declares a primary
