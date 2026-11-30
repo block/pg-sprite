@@ -109,6 +109,17 @@ type killRun struct {
 	// Outcome and Code are the verdict's, for the run that printed one.
 	Outcome string `json:"outcome,omitempty"`
 	Code    string `json:"code,omitempty"`
+	// Phases are the stretches of phases the kill poll saw this run in,
+	// from its first read after the run started to its last before the
+	// run exited; checkPhasesSpanRun holds their durations to RunMillis.
+	Phases []runPhase `json:"phases"`
+	// StdoutTail and StderrTail are the end of the binary's stdout and
+	// stderr, at most runOutputTailBytes each (outputTail), and
+	// StdoutBytes and StderrBytes each stream's full size.
+	StdoutTail  string `json:"stdout_tail,omitempty"`
+	StdoutBytes int    `json:"stdout_bytes"`
+	StderrTail  string `json:"stderr_tail,omitempty"`
+	StderrBytes int    `json:"stderr_bytes"`
 }
 
 // readKillConfig skips the test unless the operator asked for the kill
@@ -182,7 +193,7 @@ func TestLoadProofKill(t *testing.T) {
 	shadow, waited, killsErr := killAndRerun(t, ctx, runCtx, c, pool, store, table, load, release, started, res)
 	if killsErr != nil {
 		// The phases the poll saw are the failed run's forensics.
-		res.recordWatch(watch.stop(), started)
+		res.recordPoll(watch.stop())
 		res.recordLoad(load.Snapshot(), load.Progress())
 	}
 	require.NoError(t, killsErr)
@@ -196,7 +207,9 @@ func TestLoadProofKill(t *testing.T) {
 	atExit := load.Progress()
 	res.RunMillis = exited.Sub(started).Milliseconds()
 	w := watch.stop()
-	res.recordWatch(w, started)
+	// Each run records its own phases; the watch's span every run, kills
+	// and outages included, so only its slot and sequence are kept.
+	res.recordPoll(w)
 	res.recordOutput(output)
 	// As in the binary proof, the load is recorded before any judgement.
 	res.recordLoad(load.Snapshot(), atExit)
@@ -206,10 +219,13 @@ func TestLoadProofKill(t *testing.T) {
 		RunMillis:             exited.Sub(k.started).Milliseconds(),
 		SlotReleaseWaitMillis: waited.Milliseconds(),
 		ExitCode:              k.code,
+		Phases:                runPhases(k.phases, k.started),
 	})
 	final := &res.Runs[len(res.Runs)-1]
+	final.keepOutput(k.stdout, k.stderr)
 
 	require.NoError(t, finalErr)
+	require.NoError(t, checkPhasesSpanRun(final.Phases, final.RunMillis), "run %d", final.Run)
 	require.NoError(t, checkResumedPastCopy(k.firstPhase), "run %d", final.Run)
 	require.Equal(t, 0, k.code, "binary stdout: %s; stderr: %s", output, k.stderr)
 	var v verdict.Verdict
@@ -290,8 +306,10 @@ func killAndRerun(t *testing.T, ctx, runCtx context.Context, c config, pool *pgx
 			ShadowBytesAtKill:     k.fill.ShadowBytes,
 			SourceBytesAtKill:     k.fill.SourceBytes,
 			ExitCode:              k.code,
+			Phases:                runPhases(k.phases, k.started),
 		})
 		run := &res.Runs[len(res.Runs)-1]
+		run.keepOutput(k.stdout, k.stderr)
 		if k.sent {
 			run.KilledIn = point.phase().String()
 		}
@@ -307,6 +325,9 @@ func killAndRerun(t *testing.T, ctx, runCtx context.Context, c config, pool *pgx
 			run.FirstSavedWatermark = &saved
 		}
 		if err != nil {
+			return 0, 0, fmt.Errorf("run %d: %w", run.Run, err)
+		}
+		if err := checkPhasesSpanRun(run.Phases, run.RunMillis); err != nil {
 			return 0, 0, fmt.Errorf("run %d: %w", run.Run, err)
 		}
 		if after == killMidCopy {
@@ -396,12 +417,14 @@ type killed struct {
 	// when it read none.
 	firstSaved copier.Watermark
 	firstPhase checkpoint.Phase
+	// phases is every read the poll made of the row, in order.
+	phases []phaseSample
 	// signal and code are how the binary ended: SIGKILL and -1 when the
 	// kill landed, zero and its exit code when it exited on its own first.
 	signal syscall.Signal
 	code   int
-	// stdout and stderr are the binary's, kept for a run that exited on
-	// its own.
+	// stdout and stderr are the binary's, whole; the record keeps their
+	// ends (keepOutput).
 	stdout, stderr string
 }
 
@@ -444,8 +467,11 @@ func runUntilKilled(t *testing.T, ctx, runCtx context.Context, c config, pool *p
 		wg      sync.WaitGroup
 		pollErr error
 	)
-	// The poll's goroutine alone writes firstPhase and firstSaved until it
-	// is waited for.
+	// The poll's goroutine alone writes phases, firstPhase, and firstSaved
+	// until it is waited for.
+	sample := func(phase checkpoint.Phase, at time.Time) {
+		k.phases = append(k.phases, phaseSample{Phase: phase, At: at})
+	}
 	seen := func(cp checkpoint.Checkpoint) {
 		if k.firstPhase == phaseNotSeen {
 			k.firstPhase = cp.Phase
@@ -458,7 +484,7 @@ func runUntilKilled(t *testing.T, ctx, runCtx context.Context, c config, pool *p
 		}
 	}
 	wg.Go(func() {
-		k.sent, k.fill, k.verify, pollErr = killWhenReached(pollCtx, pool, store, table, point, cmd.Process, seen, stderr)
+		k.sent, k.fill, k.verify, pollErr = killWhenReached(pollCtx, pool, store, table, point, cmd.Process, sample, seen, stderr)
 		if pollErr != nil {
 			killBinary()
 		}
@@ -549,12 +575,13 @@ func binaryBackends(ctx context.Context, pool *pgxpool.Pool) ([]int32, error) {
 // sizes every killPollInterval, and at once whenever lines reports the
 // verify pass past 0%, until a reading together with the last verify
 // progress line shows the run at point, then sends proc SIGKILL, handing
-// seen every row it reads. It reports whether it sent the signal to a
-// process still running, and the sizes and verify progress it judged
+// seen every row it reads and sample the phase of every read, phaseNotSeen
+// for a read that found no row yet. It reports whether it sent the signal
+// to a process still running, and the sizes and verify progress it judged
 // then. It ends without sending when ctx ends — the binary exited first —
 // and returns any read error other than the row or its table not existing
 // yet.
-func killWhenReached(ctx context.Context, pool *pgxpool.Pool, store *checkpoint.Store, table testutil.WorkloadTable, point killPoint, proc *os.Process, seen func(checkpoint.Checkpoint), lines *progressLines) (bool, copyFill, verifySeen, error) {
+func killWhenReached(ctx context.Context, pool *pgxpool.Pool, store *checkpoint.Store, table testutil.WorkloadTable, point killPoint, proc *os.Process, sample func(checkpoint.Phase, time.Time), seen func(checkpoint.Checkpoint), lines *progressLines) (bool, copyFill, verifySeen, error) {
 	ticker := time.NewTicker(killPollInterval)
 	defer ticker.Stop()
 	for {
@@ -569,6 +596,7 @@ func killWhenReached(ctx context.Context, pool *pgxpool.Pool, store *checkpoint.
 		verify := lines.verify()
 		cp, err := store.Inspect(ctx, table.Schema, table.Table)
 		if errors.Is(err, checkpoint.ErrNotFound) || errors.Is(err, checkpoint.ErrTableMissing) {
+			sample(phaseNotSeen, time.Now())
 			continue
 		}
 		if ctx.Err() != nil {
@@ -577,6 +605,7 @@ func killWhenReached(ctx context.Context, pool *pgxpool.Pool, store *checkpoint.
 		if err != nil {
 			return false, copyFill{}, verifySeen{}, fmt.Errorf("inspect the checkpoint row: %w", err)
 		}
+		sample(cp.Phase, time.Now())
 		seen(cp)
 		fill, err := readCopyFill(ctx, pool, table.Schema, table.Table, cp.ShadowTable)
 		if ctx.Err() != nil {
