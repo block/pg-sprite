@@ -99,7 +99,7 @@ func replacedInPlace(partitioned, columnsFirst bool, schema string, liveCons map
 			}
 			continue
 		}
-		if !ok || had.Def == con.Def || validatesInPlace(had, con) || !sameConstraintFamily(had, con) {
+		if !ok || had.Def == con.Def || validatesInPlace(had, con) || keptNotValid(had, con) || !sameConstraintFamily(had, con) {
 			continue
 		}
 		if partitioned && !isCheckConstraint(con) {
@@ -597,7 +597,7 @@ func replaceIndexWithKeyChanges(table, schema string, con Constraint, r inPlaceR
 }
 
 // replaceRuleChanges drops had and adds con NOT VALID in one statement, then
-// validates con on its own.
+// validates con on its own, unless the file declares con NOT VALID.
 func replaceRuleChanges(table, schema string, had, con Constraint) ([]Change, error) {
 	name := pgx.Identifier{con.Name}.Sanitize()
 	sql := "ALTER TABLE " + table + " DROP CONSTRAINT " + pgx.Identifier{had.Name}.Sanitize() +
@@ -611,14 +611,18 @@ func replaceRuleChanges(table, schema string, had, con Constraint) ([]Change, er
 		sql = qualified
 		references = con.References
 	}
+	swap := Change{
+		SQL:         sql,
+		Kind:        addConstraintKind(con),
+		Destructive: true,
+		References:  references,
+		Drops:       &DroppedObject{Kind: DroppedConstraint, Name: had.Name, Definition: had.Def},
+	}
+	if con.DeclaredNotValid {
+		return []Change{swap}, nil
+	}
 	return []Change{
-		{
-			SQL:         sql,
-			Kind:        addConstraintKind(con),
-			Destructive: true,
-			References:  references,
-			Drops:       &DroppedObject{Kind: DroppedConstraint, Name: had.Name, Definition: had.Def},
-		},
+		swap,
 		{
 			SQL:       "ALTER TABLE " + table + " VALIDATE CONSTRAINT " + name,
 			Kind:      validateConstraintKind(con),

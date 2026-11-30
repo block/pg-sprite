@@ -658,7 +658,9 @@ func introspectColumnDependents(ctx context.Context, tx Querier, oid uint32) (ma
 	// A publication whose column list or row filter names a column does not
 	// go with it: the server refuses the drop while the publication names
 	// the column, and the planner refuses that drop first, so the
-	// publication's edge is not listed.
+	// publication's edge is not listed. A rewrite rule that reads the
+	// column, a view's included, does not go with it either, for the same
+	// reason, so no pg_rewrite edge is listed.
 	//
 	// INV: CO-9 — every catalog name in this query is pg_catalog-qualified.
 	rows, err := tx.Query(ctx, `
@@ -705,6 +707,7 @@ func introspectColumnDependents(ctx context.Context, tx Querier, oid uint32) (ma
 		  AND d.refobjid OPERATOR(pg_catalog.=) $1 AND d.refobjsubid OPERATOR(pg_catalog.>) 0
 		  AND d.classid OPERATOR(pg_catalog.<>) 'pg_catalog.pg_constraint'::pg_catalog.regclass
 		  AND d.classid OPERATOR(pg_catalog.<>) 'pg_catalog.pg_publication_rel'::pg_catalog.regclass
+		  AND d.classid OPERATOR(pg_catalog.<>) 'pg_catalog.pg_rewrite'::pg_catalog.regclass
 		  AND NOT (d.classid OPERATOR(pg_catalog.=) 'pg_catalog.pg_class'::pg_catalog.regclass AND EXISTS (
 		      SELECT 1 FROM pg_catalog.pg_class c
 		      WHERE c.oid OPERATOR(pg_catalog.=) d.objid
@@ -778,6 +781,11 @@ func introspectConstraints(ctx context.Context, tx Querier, oid uint32, keyIndex
 		                             AND k.conkey OPERATOR(pg_catalog.@>) con.confkey
 		                             AND k.conkey OPERATOR(pg_catalog.<@) con.confkey),
 		       CASE WHEN con.contype OPERATOR(pg_catalog.=) 'f' THEN ref.relname::pg_catalog.text ELSE '' END,
+		       CASE WHEN con.contype OPERATOR(pg_catalog.=) 'f'
+		                 AND ref.relnamespace OPERATOR(pg_catalog.<>) own.relnamespace
+		            THEN (SELECT n.nspname::pg_catalog.text FROM pg_catalog.pg_namespace AS n
+		                  WHERE n.oid OPERATOR(pg_catalog.=) ref.relnamespace)
+		            ELSE '' END,
 		       ARRAY(SELECT a.attname::pg_catalog.text
 		             FROM pg_catalog.unnest(con.confkey) WITH ORDINALITY AS k(attnum, n)
 		             JOIN pg_catalog.pg_attribute AS a
@@ -797,13 +805,13 @@ func introspectConstraints(ctx context.Context, tx Querier, oid uint32, keyIndex
 	var cons []Constraint
 	for rows.Next() {
 		var c Constraint
-		var refTable string
+		var refTable, refSchema string
 		var refColumns []string
-		if err := rows.Scan(&c.Name, &c.Def, &c.ForeignKey, &c.Primary, &c.IndexDef, &c.Deferrable, &c.InitiallyDeferred, &c.NotValid, &c.IndexInvalid, &c.ReferencesOtherSchema, &c.SelfReferencesStandaloneIndex, &refTable, &refColumns); err != nil {
+		if err := rows.Scan(&c.Name, &c.Def, &c.ForeignKey, &c.Primary, &c.IndexDef, &c.Deferrable, &c.InitiallyDeferred, &c.NotValid, &c.IndexInvalid, &c.ReferencesOtherSchema, &c.SelfReferencesStandaloneIndex, &refTable, &refSchema, &refColumns); err != nil {
 			return nil, fmt.Errorf("scan constraint: %w", err)
 		}
 		if c.ForeignKey {
-			c.References = &ForeignKeyReference{Table: refTable, Columns: refColumns}
+			c.References = &ForeignKeyReference{Schema: refSchema, Table: refTable, Columns: refColumns}
 		}
 		if c.IndexDef != "" {
 			if c.IndexDef, err = statement.Qualify(c.IndexDef, ""); err != nil {

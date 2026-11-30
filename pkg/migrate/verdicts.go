@@ -56,7 +56,7 @@ func Gate(st statement.Statement) (verdict.Verdict, bool) {
 		v.Detail = "migrate changes an existing table; to converge a table onto a desired-state CREATE TABLE, " +
 			"use the declarative front door — diff the desired schema against the live database"
 	default:
-		v.Detail = "only ALTER TABLE, CREATE INDEX, ALTER INDEX ... RENAME TO, and ALTER TYPE ... ADD VALUE statements are supported by the imperative front door"
+		v.Detail = "only ALTER TABLE, CREATE INDEX, ALTER INDEX ... RENAME TO, ALTER TYPE ... ADD VALUE, and CREATE TYPE ... AS ENUM statements are supported by the imperative front door"
 	}
 	return v, true
 }
@@ -251,6 +251,7 @@ func routeRefusalVerdict(st statement.Statement, rs router.Statement) verdict.Ve
 	v.DependentViews = d.DependentViews
 	v.DependentPolicies = d.DependentPolicies
 	v.DependentTriggers = d.DependentTriggers
+	v.DependentRules = d.DependentRules
 	v.DependentPublications = d.DependentPublications
 	v.DependentGeneratedColumns = d.DependentGeneratedColumns
 	v.NotNullFromType = d.NotNullFromType
@@ -327,6 +328,9 @@ func dependentDetail(d planner.Decision) (string, bool) {
 		return fmt.Sprintf("%s changes a column named by %s, and PostgreSQL refuses to retype or drop a column "+
 			"while a trigger's UPDATE OF list or WHEN condition names it; %s",
 			d.Operation, planner.DependentsPhrase("trigger", "triggers", d.DependentTriggers), d.DependentFix.Help("triggers")), true
+	case planner.ReasonDependentRule:
+		return fmt.Sprintf("%s changes a column read by %s, and PostgreSQL refuses to retype or drop a column while a rule reads it; %s",
+			d.Operation, planner.DependentsPhrase("rule", "rules", d.DependentRules), d.DependentFix.Help("rules")), true
 	case planner.ReasonDependentPublication:
 		return fmt.Sprintf("%s changes a column named by %s, and PostgreSQL refuses to retype or drop a column "+
 			"while a publication's column list or row filter names it; %s",
@@ -486,6 +490,11 @@ func failureVerdict(st statement.Statement, err error,
 	if published != nil {
 		v.Detail += "; " + published.Reason()
 	}
+	if holderErr, ok := errors.AsType[*executor.LingeringHolderError](err); ok {
+		// The step never requested its lock; the detail names the session
+		// in the way, as the refusal of a step run as written does.
+		v.Detail += "; " + holderErr.Error()
+	}
 	if errors.Is(err, executor.ErrDetachInterrupted) {
 		// The step's own first transaction committed, which the generic
 		// wording above denies; the error names the partition and the
@@ -553,14 +562,18 @@ const unprovenInvalidIndexLeftover = "an invalid index remains under that name w
 // WithServerError records on a failed verdict the server error that
 // failed it: the SQLSTATE and primary message of the first
 // *pgconn.PgError in err's chain, the same text the returned error
-// prints. A verdict that did not fail, or a failure that was not a
-// server error, is returned unchanged. Run and RunDesired apply it to
-// their own verdicts; a caller that builds a failed verdict itself, such
-// as the CLI's row-security path, applies it after classifying refusals.
+// prints. It also records the session that held the table when err
+// carries a wait outside the lock queue that ran out with a holder still
+// there (lock_holder). A verdict that did not fail is returned unchanged,
+// and a failure that was not a server error gets no SQLSTATE. Run and
+// RunDesired apply it to their own verdicts; a caller that builds a failed
+// verdict itself, such as the CLI's row-security path, applies it after
+// classifying refusals.
 func WithServerError(v verdict.Verdict, err error) verdict.Verdict {
 	if v.Outcome != verdict.OutcomeFailed {
 		return v
 	}
+	v.LockHolder = lockHolder(err)
 	var pgErr *pgconn.PgError
 	if !errors.As(err, &pgErr) {
 		return v
@@ -599,10 +612,11 @@ func execRefusal(st statement.Statement, err error,
 		// the lock it never requested is what the lock budget bounds: the
 		// refusal is the lock budget's, naming the transaction in the way.
 		return verdict.Verdict{
-			Statement: st.SQL(),
-			Table:     qualified(st),
-			Forced:    forced,
-			Detail:    holderErr.Error() + "; nothing was executed, and the statement runs unchanged once that transaction ends",
+			Statement:  st.SQL(),
+			Table:      qualified(st),
+			Forced:     forced,
+			Detail:     holderErr.Error() + "; nothing was executed, and the statement runs unchanged once that transaction ends",
+			LockHolder: lockHolder(err),
 		}.WithRefusal(budgetExceededRefusal().WithCause(verdict.CauseLockBudget)), true
 	}
 	var budgetErr *executor.BudgetError

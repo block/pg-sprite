@@ -605,6 +605,48 @@ func TestClassifyNamesAPublicationBesideATrigger(t *testing.T) {
 	assert.Equal(t, `publication "orders_pub"`, d.OtherDependents())
 }
 
+// PostgreSQL refuses to retype or drop a column a rewrite rule
+// reads, even a type change it would relabel, so either change is refused
+// with the rules named and the manual path for each. A rename is not
+// refused, since a rule follows the column.
+func TestClassifyRefusesChangingAColumnARuleReads(t *testing.T) {
+	facts := planner.Facts{
+		ColumnTypes:    map[string]string{"status": "character varying(16)", "note": "text"},
+		DependentRules: dependentsEverywhere("status", []string{`"orders_soft_delete" ON "public"."orders"`}),
+	}
+	for sql, fix := range map[string]planner.DependentFix{
+		"ALTER TABLE orders DROP COLUMN status":                                     planner.DependentFixRewriteDependents,
+		"ALTER TABLE orders ALTER COLUMN status TYPE varchar(64)":                   planner.DependentFixRecreateAroundChange,
+		"ALTER TABLE orders ALTER COLUMN status TYPE integer USING status::integer": planner.DependentFixExpandContract,
+	} {
+		d := classifyWithFacts(t, sql, facts)
+		assert.Equal(t, planner.RouteRefuse, d.Route, sql)
+		assert.Equal(t, planner.ReasonDependentRule, d.Reason, sql)
+		assert.Equal(t, []string{`"orders_soft_delete" ON "public"."orders"`}, d.DependentRules, sql)
+		assert.Equal(t, fix, d.DependentFix, sql)
+	}
+	d := classifyWithFacts(t, "ALTER TABLE orders RENAME COLUMN status TO state", facts)
+	assert.Equal(t, planner.ReasonAppBreakingRename, d.Reason)
+	assert.Empty(t, d.DependentRules)
+	d = classifyWithFacts(t, "ALTER TABLE orders DROP COLUMN note", facts)
+	assert.Equal(t, planner.ReasonMetadataOnly, d.Reason, "a column no rule reads drops as before")
+}
+
+// A trigger and a rule both block a drop: the reason names the trigger,
+// the kind checked first, and the rule is still named so the manual path
+// clears both.
+func TestClassifyNamesARuleBesideATrigger(t *testing.T) {
+	facts := planner.Facts{
+		ColumnTypes:       map[string]string{"status": "character varying(16)"},
+		DependentTriggers: dependentsEverywhere("status", []string{`"audit_status" ON "public"."orders"`}),
+		DependentRules:    dependentsEverywhere("status", []string{`"orders_log" ON "public"."orders"`}),
+	}
+	d := classifyWithFacts(t, "ALTER TABLE orders DROP COLUMN status", facts)
+	assert.Equal(t, planner.ReasonDependentTrigger, d.Reason)
+	assert.Equal(t, []string{`"orders_log" ON "public"."orders"`}, d.DependentRules)
+	assert.Equal(t, `rule "orders_log" ON "public"."orders"`, d.OtherDependents())
+}
+
 // PostgreSQL refuses to retype or drop a column a generated column reads,
 // so either change is refused with the generated columns named.
 func TestClassifyRefusesChangingAColumnAGeneratedColumnReads(t *testing.T) {
@@ -1177,6 +1219,86 @@ func TestClassifySetNotNullSequenceResumesAtALiveHelper(t *testing.T) {
 	assert.Len(t, other.Decisions[0].SaferSQL, 4, "another column's helper is added as usual")
 }
 
+// A column already NOT NULL on every table of the tree leaves SET NOT NULL
+// nothing to prove: PostgreSQL treats the statement as a no-op on the
+// catalog, so the decision builds no sequence whose VALIDATE would read
+// every row for nothing.
+func TestClassifySetNotNullOnAColumnAlreadyNotNullBuildsNoSequence(t *testing.T) {
+	held := facts
+	held.NotNullColumns = map[string]bool{"age": true}
+	plan, err := planner.Classify("ALTER TABLE s.t ALTER COLUMN age SET NOT NULL", held)
+	require.NoError(t, err)
+	require.Len(t, plan.Decisions, 1)
+	d := plan.Decisions[0]
+	assert.Equal(t, planner.RouteNative, d.Route)
+	assert.Equal(t, planner.ReasonMetadataOnly, d.Reason)
+	assert.True(t, d.ProvenCatalogOnly)
+	assert.Empty(t, d.SaferSQL)
+	assert.Empty(t, d.CatalogOnlySteps)
+
+	other, err := planner.Classify("ALTER TABLE s.t ALTER COLUMN name SET NOT NULL", held)
+	require.NoError(t, err)
+	assert.Len(t, other.Decisions[0].SaferSQL, 4, "a column that allows NULL still takes the sequence")
+}
+
+// A run that stopped after its SET NOT NULL and before dropping its helper
+// leaves the column NOT NULL and the helper on the table, rejecting writes.
+// The column is not done until the helper is gone, so the sequence resumes
+// at the helper and its last step drops it.
+func TestClassifySetNotNullOnAColumnAlreadyNotNullStillDropsALiveHelper(t *testing.T) {
+	stopped := facts
+	stopped.NotNullColumns = map[string]bool{"age": true}
+	stopped.NotNullHelpers = map[string]bool{"age": true}
+	plan, err := planner.Classify("ALTER TABLE s.t ALTER COLUMN age SET NOT NULL", stopped)
+	require.NoError(t, err)
+	require.Len(t, plan.Decisions, 1)
+	d := plan.Decisions[0]
+	assert.Equal(t, planner.ReasonSaferIdiom, d.Reason)
+	assert.Equal(t, []string{
+		`ALTER TABLE "s"."t" VALIDATE CONSTRAINT "t_age_not_null_check"`,
+		`ALTER TABLE "s"."t" ALTER COLUMN "age" SET NOT NULL`,
+		`ALTER TABLE "s"."t" DROP CONSTRAINT "t_age_not_null_check"`,
+	}, d.SaferSQL)
+}
+
+// PostgreSQL runs a DROP NOT NULL before a SET NOT NULL wherever it is
+// written, so in
+//
+//	ALTER TABLE s.t ALTER COLUMN age DROP NOT NULL, ALTER COLUMN age SET NOT NULL
+//
+// the SET NOT NULL meets a nullable column and scans every row, even though
+// the facts say age is NOT NULL before the statement.
+func TestClassifySetNotNullAfterADropNotNullInTheSameStatementIsNotAlreadyHeld(t *testing.T) {
+	held := facts
+	held.NotNullColumns = map[string]bool{"age": true}
+	plan, err := planner.Classify("ALTER TABLE s.t ALTER COLUMN age DROP NOT NULL, ALTER COLUMN age SET NOT NULL", held)
+	require.NoError(t, err)
+	require.Len(t, plan.Decisions, 2)
+	setNotNull := plan.Decisions[1]
+	assert.Equal(t, planner.ReasonSaferIdiom, setNotNull.Reason)
+	assert.False(t, setNotNull.ProvenCatalogOnly, "the DROP NOT NULL runs first, so the SET NOT NULL scans every row")
+}
+
+// A SET NOT NULL on a column already NOT NULL changes nothing on the table,
+// so it stops no subscription: the subscriber's copy already refuses the
+// NULLs it will refuse after.
+func TestClassifySetNotNullOnAColumnAlreadyNotNullStopsNoSubscription(t *testing.T) {
+	sub := []string{`"sub_orders"`}
+	held := facts
+	held.NotNullColumns = map[string]bool{"age": true}
+	held.Subscriptions = preflight.Subscriptions{Tree: sub, Own: sub}
+
+	plan, err := planner.Classify("ALTER TABLE s.t ALTER COLUMN age SET NOT NULL", held)
+	require.NoError(t, err)
+	require.Len(t, plan.Decisions, 1)
+	assert.Equal(t, planner.ReasonMetadataOnly, plan.Decisions[0].Reason)
+	assert.Empty(t, plan.Decisions[0].StopsSubscriptions)
+
+	nullable, err := planner.Classify("ALTER TABLE s.t ALTER COLUMN name SET NOT NULL", held)
+	require.NoError(t, err)
+	assert.Equal(t, sub, nullable.Decisions[0].StopsSubscriptions, "a column that allows NULL still stops the subscription")
+}
+
 func TestClassifyAddPrimaryKeySequence(t *testing.T) {
 	d := classifyOne(t, "ALTER TABLE s.t ADD CONSTRAINT t_pkey PRIMARY KEY (id)")
 	assert.Equal(t, []string{
@@ -1592,10 +1714,11 @@ func TestClassifyAddColumnByTheProvenRewrite(t *testing.T) {
 			reason: planner.ReasonVolatileDefault,
 		},
 		{
-			name:   "stable default stored in the catalog",
-			sql:    "ALTER TABLE t ADD COLUMN created timestamptz NOT NULL DEFAULT now()",
-			route:  planner.RouteNative,
-			reason: planner.ReasonFastDefault,
+			name:    "stable default stored in the catalog",
+			sql:     "ALTER TABLE t ADD COLUMN created timestamptz NOT NULL DEFAULT now()",
+			route:   planner.RouteNative,
+			reason:  planner.ReasonFastDefault,
+			catalog: true,
 		},
 		{
 			name:    "constant default stored in the catalog",
@@ -1690,7 +1813,7 @@ func TestClassifyAddColumnByTheProvenRewrite(t *testing.T) {
 			assert.Equal(t, tc.reason, plan.Decisions[0].Reason)
 			assert.Equal(t, tc.unverified, plan.Decisions[0].Unverified)
 			assert.Equal(t, tc.catalog, plan.Decisions[0].ProvenCatalogOnly,
-				"only a column with no default or a literal one, that the server proved neither rewrites, scans the table, nor runs user code, is catalog-only")
+				"only a column the server proved neither rewrites, scans the table, nor runs user code for is catalog-only")
 		})
 	}
 }
@@ -1698,8 +1821,9 @@ func TestClassifyAddColumnByTheProvenRewrite(t *testing.T) {
 // Dropping a column, a default, a NOT NULL, or a constraint, and renaming an
 // index, change only the catalog: PostgreSQL never rewrites or reads the
 // table and runs no user code for them, so each is marked catalog-only. Setting a default is not
-// marked, since coercing it to a user-defined column type runs that type's
-// input function under the lock. Changing a column's storage options or a
+// marked without the server's proof (Facts.DefaultsRunNoUserCode), since
+// coercing it to a user-defined column type runs that type's input function
+// under the lock. Changing a column's storage options or a
 // table's options is metadata-only too but is not marked, and a cascading
 // drop is refused before any mark.
 func TestClassifyMarksCatalogOnlyKinds(t *testing.T) {
@@ -1845,6 +1969,7 @@ func TestReasonsVocabularyPinned(t *testing.T) {
 		planner.ReasonDependentView,
 		planner.ReasonDependentPolicy,
 		planner.ReasonDependentTrigger,
+		planner.ReasonDependentRule,
 		planner.ReasonDependentPublication,
 		planner.ReasonDependentGeneratedColumn,
 		planner.ReasonPartitionKey,

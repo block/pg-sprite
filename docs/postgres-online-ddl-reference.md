@@ -56,9 +56,9 @@ catalog change is instant; the running application code that still uses the old 
 what breaks, so `migrate` refuses it as `rewrite-required` unless forced). `replica-identity` is a refusal: the operation would drop what the table's
 replica identity index keys on. `dependent-view` is a refusal too: the operation retypes or
 drops a column a view reads, which PostgreSQL refuses, and `dependent-policy`,
-`dependent-trigger`, `dependent-publication`, `dependent-generated-column`, and
+`dependent-trigger`, `dependent-rule`, `dependent-publication`, `dependent-generated-column`, and
 `partition-key` are the same refusal for a column a row-level security policy, a trigger, a
-publication's column list or row filter, a generated column, or a partition key depends on. `not-null-without-default` is a refusal: the operation adds a `NOT NULL` column
+rewrite rule, a publication's column list or row filter, a generated column, or a partition key depends on. `not-null-without-default` is a refusal: the operation adds a `NOT NULL` column
 that nothing fills to a table with rows, which PostgreSQL refuses. `column-limit` is a refusal:
 the operation adds a column to a table that has no column number left. `cascading-drop` is a
 refusal as well:
@@ -511,13 +511,14 @@ adding the column does not rewrite it.
 | runs as written | brief `ACCESS EXCLUSIVE` | none — column relabeled in place | 0 |
 
 PostgreSQL refuses the statement outright when a view, a row-level security policy, a
-trigger's `UPDATE OF` list or `WHEN` condition, a publication's column list or row filter, a
+trigger's `UPDATE OF` list or `WHEN` condition, a rewrite rule, a publication's column list or row filter, a
 `STORED` generated column, or a partition key depends on the altered column. The planner
 reads those dependents from the catalog and refuses the change as
 [`dependent-view`](#dependent-view), [`dependent-policy`](#dependent-policy),
-[`dependent-trigger`](#dependent-trigger), [`dependent-publication`](#dependent-publication),
+[`dependent-trigger`](#dependent-trigger), [`dependent-rule`](#dependent-rule),
+[`dependent-publication`](#dependent-publication),
 [`dependent-generated-column`](#dependent-generated-column), or
-[`partition-key`](#partition-key) instead; a rule is left to the server's own refusal. See
+[`partition-key`](#partition-key) instead. See
 [No rewrite is not no cost](binary-coercible-type-changes.md#no-rewrite-is-not-no-cost).
 
 The type change is binary-coercible (for example `varchar(50)` → `varchar(100)`,
@@ -767,6 +768,27 @@ parent is not named on its own: PostgreSQL drops the clones with the parent's tr
 and refuses to drop one alone. When a view or a policy also depends on the column,
 the decision's reason names those first, and `dependent_triggers` still names the
 triggers.
+
+### `dependent-rule`
+
+| Verdict | Lock | Scan / rewrite | Dry-run exit |
+|---|---|---|---|
+| refused — never executed | — | — | 2 |
+
+The operation changes the type of, or drops, a column that a rewrite rule reads in its
+`WHERE` condition or its actions. PostgreSQL refuses both while the rule
+exists (`cannot alter type of a column used by a view or rule`, and `cannot drop column
+… because other objects depend on it` for a drop), even a type change it would otherwise
+relabel without a rewrite, so the statement could only fail. A rule counts wherever it
+is defined: a rule on another table, or a rule a view carries beside its query, blocks
+the change too. A view's own query is a rule as well, and is named under
+`dependent-view` instead.
+The change reaches partitions and inheritance children the same way as for
+`dependent-view`. The plan names each rule as `"rule" ON "schema"."table"` in
+`decisions[].dependent_rules`, and a refused run's verdict in `dependent_rules`, which
+is the form `DROP RULE` takes. The manual path follows the same three cases as
+`dependent-policy`. When a view, a policy, or a trigger also depends on the column, the
+decision's reason names those first, and `dependent_rules` still names the rules.
 
 ### `dependent-publication`
 
@@ -1050,8 +1072,9 @@ cannot route.
 |---|---|---|---|
 | refused — never executed | — | — | 2 |
 
-The live table has a foreign key into another schema. A desired file names
-tables unqualified, so it cannot declare that key, and `diff` plans its drop
+The live table has a foreign key into another schema that the plan's
+`ForeignKeySchemas` does not list. A desired file can qualify a reference only
+with a listed schema, so it cannot declare that key, and `diff` plans its drop
 whatever the file says. The drop is shown for review and refused, so a
 desired-state run never removes a key the file had no way to keep. To remove
 it, run the statement with

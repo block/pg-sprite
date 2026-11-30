@@ -19,7 +19,7 @@ PINS_FILE ?= compose/supabase.yml
 # Guide whose tested versions must name each of those pins' versions.
 GUIDE_FILE ?= docs/supabase.md
 
-.PHONY: build gen-capabilities check-capabilities check-vulnerabilities check-guide-versions check-image-pins test-image-pins test test-unit test-db test-db-slow test-db-rest test-own-server test-supported-postgres test-aws-boundary load-proof load-proof-library load-proof-kill slot-release-proof test-slot-release-proof-issue lint setup db-up db-down demos clean demo demo-seed demo-check replay replay-refresh replay-down
+.PHONY: build gen-capabilities check-capabilities check-vulnerabilities check-guide-versions check-image-pins test-image-pins test test-unit test-db test-db-slow test-db-rest test-own-server test-supported-postgres test-aws-boundary load-proof load-proof-library load-proof-library-immediate load-proof-kill slot-release-proof test-slot-release-proof-issue lint setup db-up db-down demos clean demo demo-seed demo-check replay replay-refresh replay-down
 
 # The first target is make's default goal: keep build here so a bare
 # `make` builds the binary rather than rewriting a checked-in document.
@@ -75,7 +75,7 @@ test-db-rest:
 # run it beside test-db, and internal/testutil's own-server completeness test
 # holds the list here to the helper's callers.
 test-own-server:
-	PG_DSN= $(GO) test $(RACE) -count=1 -run '^(TestServerMajorMatchesRequestedVersion|TestCheckPrivilegesReplicationAccess|TestCheckPrivilegesTreatsAnRDSReplicationOwnerAsPrivileged|TestBuildShadowDoesNotWidenAGrantToTheRoleNamedPUBLIC|TestBuildShadowKeepsTheSourceTablespace|TestIntrospectReplicaIdentityUnderAPublicationForAllTables|TestMigrateSetTablespaceOnAPartitionedParentMovesNoPartition|TestVerifySessionSettingsReadsTheBoundsWhileTheCatalogIsLocked|TestListUnmodeledObjectsNamesOperatorClassesAndFamilies)$$' ./internal/cli ./internal/testutil ./pkg/dbconn ./pkg/preflight ./pkg/schemachange ./pkg/schemadiff
+	PG_DSN= $(GO) test $(RACE) -count=1 -run '^(TestServerMajorMatchesRequestedVersion|TestCheckPrivilegesReplicationAccess|TestCheckPrivilegesTreatsAnRDSReplicationOwnerAsPrivileged|TestBuildShadowDoesNotWidenAGrantToTheRoleNamedPUBLIC|TestBuildShadowKeepsTheSourceTablespace|TestIntrospectReplicaIdentityUnderAPublicationForAllTables|TestMigrateSetTablespaceOnAPartitionedParentMovesNoPartition|TestVerifySessionSettingsReadsTheBoundsWhileTheCatalogIsLocked|TestListUnmodeledObjectsNamesOperatorClassesAndFamilies|TestListUnmodeledObjectsListsAForeignPartitionOnce)$$' ./internal/cli ./internal/testutil ./pkg/dbconn ./pkg/preflight ./pkg/schemachange ./pkg/schemadiff
 
 # Full suite against every supported PostgreSQL major (14 -> 18) via
 # testcontainers — the local mirror of the CI matrix.
@@ -114,6 +114,14 @@ load-proof: build $(LOAD_PROOF_DB)
 # docs/testing.md#the-library-load-proof.
 load-proof-library: $(LOAD_PROOF_DB)
 	@LOAD_PROOF_LIBRARY=1 LOAD_PROOF_DSN="$(LOAD_PROOF_DSN)" $(GO) test -count=1 -timeout 3h -run '^TestLoadProofLibrary$$' -v ./integration/loadproof
+
+# The library proof with a host that resumes at once after each stop while
+# a stand-in stream still holds the slot, retrying while the resume is
+# refused as resume-slot-held. Same variables and database as load-proof;
+# writes results-library-immediate.json. What it proves:
+# docs/testing.md#the-library-load-proof.
+load-proof-library-immediate: $(LOAD_PROOF_DB)
+	@LOAD_PROOF_LIBRARY_IMMEDIATE=1 LOAD_PROOF_DSN="$(LOAD_PROOF_DSN)" $(GO) test -count=1 -timeout 3h -run '^TestLoadProofLibraryImmediateResume$$' -v ./integration/loadproof
 
 # The load proof's crash variant: the same change under the same load, run
 # through the built binary, killed with SIGKILL mid-copy and mid-verify and

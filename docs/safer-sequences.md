@@ -99,7 +99,7 @@ the tool itself (see below):
 
 | Submitted (blocking) form | Safer sequence |
 |---|---|
-| `ALTER COLUMN … SET NOT NULL` | 4 steps: `NOT VALID` CHECK → `VALIDATE` → `SET NOT NULL` (catalog flip) → drop the scaffold — [worked through step by step](execution-model.md#the-committed-prefix) |
+| `ALTER COLUMN … SET NOT NULL` | 4 steps: `NOT VALID` CHECK → `VALIDATE` → `SET NOT NULL` (catalog flip) → drop the scaffold — [worked through step by step](execution-model.md#the-committed-prefix). None on a column already `NOT NULL` on the table and every table below it, with no scaffold left: the run executes nothing and its verdict carries `already_not_null: true` |
 | `ADD UNIQUE` (direct) | 2 steps: `CREATE UNIQUE INDEX CONCURRENTLY` → `ADD CONSTRAINT … USING INDEX` (this page's example) |
 | `ADD PRIMARY KEY` (direct) | The same 2 steps — **on a column already `NOT NULL`**. On a nullable column, adopting the index must also set `NOT NULL`, and PostgreSQL validates that by scanning the heap under `ACCESS EXCLUSIVE` — the blocking work the substitution exists to avoid, and a scan the brief step budget cancels. Reach `NOT NULL` first via the 4-step sequence above, then add the primary key |
 | `ADD CHECK` / `ADD FOREIGN KEY` (direct) | 2 steps: `ADD CONSTRAINT … NOT VALID` → `VALIDATE CONSTRAINT` — the validation scan runs under a lock that lets reads and writes proceed |

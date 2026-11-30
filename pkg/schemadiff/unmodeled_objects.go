@@ -27,6 +27,11 @@ const (
 	UnmodeledMaterializedView UnmodeledKind = "materialized view"
 	// UnmodeledForeignTable is a foreign table.
 	UnmodeledForeignTable UnmodeledKind = "foreign table"
+	// UnmodeledPartition is a partition of a partitioned table, including
+	// one that is itself partitioned. A desired file declares the
+	// partitioned table alone. A foreign table attached as a partition is
+	// listed as a foreign table.
+	UnmodeledPartition UnmodeledKind = "partition"
 	// UnmodeledDomain is a domain type.
 	UnmodeledDomain UnmodeledKind = "domain"
 	// UnmodeledCompositeType is a standalone composite type (CREATE TYPE ...
@@ -92,7 +97,9 @@ type UnmodeledObject struct {
 // extension, and objects internal to another (a range type's multirange
 // and constructor functions, an identity sequence, a composite type's
 // relation, which the type itself stands for, a view's defining rule, a
-// foreign key's triggers). Each arm excludes what the model already
+// foreign key's triggers). An internal dependency of an object on a part of
+// itself, such as a partitioned table's on its partition key columns, does
+// not make it internal to another. Each arm excludes what the model already
 // carries: an enum is modeled, a serial's or identity column's sequence
 // travels with its column, and the row type of a table, view, or sequence
 // is part of that relation. A sequence counts as a serial's under the rule
@@ -132,6 +139,12 @@ const listUnmodeledObjectsSQL = `
 	                       AND ad.adnum OPERATOR(pg_catalog.=) own.refobjsubid
 	                       AND dep.refclassid OPERATOR(pg_catalog.=) 'pg_catalog.pg_class'::pg_catalog.regclass
 	                       AND dep.refobjid OPERATOR(pg_catalog.=) c.oid)))))
+	    UNION ALL
+	    SELECT 'pg_catalog.pg_class'::pg_catalog.regclass, c.oid, 'partition', c.relname::pg_catalog.text
+	    FROM pg_catalog.pg_class c
+	    WHERE c.relnamespace OPERATOR(pg_catalog.=) (SELECT oid FROM ns)
+	      AND c.relispartition
+	      AND c.relkind OPERATOR(pg_catalog.=) ANY (ARRAY['r', 'p']::pg_catalog."char"[])
 	    UNION ALL
 	    SELECT 'pg_catalog.pg_type'::pg_catalog.regclass, t.oid,
 	           CASE t.typtype WHEN 'd' THEN 'domain' WHEN 'r' THEN 'range type' WHEN 'c' THEN 'composite type' WHEN 'b' THEN 'base type' END,
@@ -232,13 +245,15 @@ const listUnmodeledObjectsSQL = `
 	    WHERE e.classid OPERATOR(pg_catalog.=) o.classid
 	      AND e.objid OPERATOR(pg_catalog.=) o.objid
 	      AND e.deptype OPERATOR(pg_catalog.=) ANY (ARRAY['e', 'i']::pg_catalog."char"[])
+	      AND NOT (e.refclassid OPERATOR(pg_catalog.=) o.classid
+	               AND e.refobjid OPERATOR(pg_catalog.=) o.objid)
 	)
 	ORDER BY o.kind COLLATE pg_catalog."C", o.name COLLATE pg_catalog."C"`
 
 // ListUnmodeledObjects returns the objects of a live PostgreSQL schema that
 // no desired file can declare, sorted by kind and then name, byte for byte
 // on every server: sequences no column carries, views, materialized views,
-// foreign tables, domains, standalone composite, range, and base types,
+// foreign tables, partitions, domains, standalone composite, range, and base types,
 // collations, functions, operators, operator classes and families, text
 // search configurations, dictionaries, parsers, and templates, conversions,
 // triggers, rules, and extended statistics. A database built from the

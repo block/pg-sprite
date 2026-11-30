@@ -288,10 +288,19 @@ live schema (introspected)  ─┘                          │
   For a foreign key, the scratch build first creates an empty
   `LIKE ... INCLUDING INDEXES` copy of each referenced table, so an unqualified reference
   binds to the copy rather than resolving through the search_path to a live table it would
-  lock. An added foreign key runs as `NOT VALID` then `VALIDATE CONSTRAINT`, a new table is
-  created with its foreign keys, and a dropped foreign key runs as a destructive, checked
-  `DROP CONSTRAINT`, except one into another schema, which a desired file cannot declare and
-  whose drop is refused with `declarative-foreign-key`. A schema-qualified reference is refused at admission. Changes
+  lock. A reference qualified with a schema the request lists in `ForeignKeySchemas` binds
+  the same way, to a copy in a stand-in schema made for that schema, and the stand-in's name
+  is mapped back to the listed schema before the plan compares the key with the live one. A
+  qualified reference into any other schema is refused before the scratch build: one into
+  the target schema asks to be left unqualified, one into a schema on the read path or one
+  the request does not list is refused with `declarative-foreign-key`, and one into a system
+  schema is refused at admission. An added foreign key runs as `NOT VALID` then
+  `VALIDATE CONSTRAINT`, a new table is created with its foreign keys, and a dropped foreign
+  key runs as a destructive, checked `DROP CONSTRAINT`, except one the file cannot declare,
+  such as a key into a schema the request does not list, whose drop is refused with
+  `declarative-foreign-key`. Dropping a foreign key locks the table it references too, so
+  the wait outside the lock queue reads that table from the catalog and waits there as
+  well. Changes
   the plan cannot express — identity or generation changes on an existing column, adopting a
   sequence-backed (serial) default whose sequence only existed in the rolled-back scratch
   transaction — are refused as unsupported rather than emitted as an unexecutable plan.

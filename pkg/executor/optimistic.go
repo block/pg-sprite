@@ -381,6 +381,10 @@ func executeNative(ctx context.Context, pool *pgxpool.Pool, pt preflight.Preflig
 	if err != nil {
 		return err
 	}
+	tables, err = withDroppedForeignKeyTables(ctx, pool, st, pt.Schema(), pt.Table(), tables)
+	if err != nil {
+		return err
+	}
 	// INV: LK-2 — the step requests its lock once no long-lived reader or
 	// writer holds one on a table it locks, so it never sits at the head of
 	// the lock queue behind one, and ends without requesting it when one is
@@ -443,6 +447,13 @@ func executeBoundedAttemptAs(ctx context.Context, pool *pgxpool.Pool, st stateme
 	}
 	if _, err := tx.Exec(ctx, setBudgets); err != nil {
 		return fmt.Errorf("set attempt budgets: %w", err)
+	}
+	// INV: LK-2 — a commit that would wait for a missing synchronous
+	// standby is refused before the lock: no server timeout ends the commit's
+	// wait, a cancel ends it only once the commit already stands, and the
+	// lock would block the table's reads meanwhile.
+	if err := RefuseCommitWaitingOnMissingStandby(ctx, tx); err != nil {
+		return err
 	}
 	if role != "" {
 		if _, err := tx.Exec(ctx, "SET LOCAL ROLE "+pgx.Identifier{role}.Sanitize()); err != nil {

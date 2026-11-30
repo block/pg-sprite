@@ -20,6 +20,7 @@ var stoppedRunChecks = []string{
 	"findStoppedRun",
 	"refuseOverStoppedRun",
 	"refuseEmptyPlanOverStoppedRun",
+	"refuseCreateOverStoppedRun",
 	"AdmitStoppedRun",
 	"AdmitPlanStoppedRun",
 	"AdmitRowSecurityStoppedRun",
@@ -35,6 +36,7 @@ var stoppedRunChecks = []string{
 // executing.
 var executingPackages = map[string][]string{
 	"executor": {
+		"AdmitAttachPartitionShape",
 		"AdmitDetachPartition",
 		"AdmitPartitionedForeignKey",
 		"AdmitPartitionedForeignKeyShape",
@@ -65,13 +67,12 @@ var executingPackages = map[string][]string{
 var stoppedRunExempt = map[string]string{
 	"addEnumValue": "ALTER TYPE ... ADD VALUE names a type and locks no table, and an enum label is not part of a " +
 		"table's shape, so a stopped run still resumes and finishes after it",
+	"createEnumType": "CREATE TYPE ... AS ENUM makes a type no table uses yet and locks no table, so no stopped " +
+		"run's table is under it",
 	"RunDesiredEnumType": "an enum type's plan converges a type, not a table: its empty plan reports the type " +
-		"converged, and its statements are ADD VALUE, which addEnumValue runs",
+		"converged, and its statements are CREATE TYPE or ADD VALUE, which createEnumType and addEnumValue run",
 	"dropPlannedPartitionedIndex": "it drops an index of a partitioned table, and copy-and-swap refuses a partitioned " +
 		"table before it builds anything, so no run can be stopped on it",
-	"runCreate": "it runs only when the plan finds the table missing and preflight.CheckTableAbsent proves it absent " +
-		"in the executing session, and a copy-and-swap run holds an existing table; AdmitPlanStoppedRun admits a " +
-		"creating plan the same way",
 }
 
 // Every way an exported front door of this package can reach a call that

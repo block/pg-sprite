@@ -15,7 +15,7 @@ generated-column addition route to the backend and are refused `backend-unavaila
 | Classification | v1 surface |
 | --- | --- |
 | Supported in v1 | Rewrite-requiring `ALTER COLUMN … TYPE`, initially `integer` → `bigint` identity primary keys, `text` → `varchar(n)`, and `numeric` precision/scale widening; volatile-default `ADD COLUMN`; and `STORED` generated-column addition. The table is permanent, has one `smallint`, `integer`, or `bigint` primary-key column (a usable primary key), and has a replica identity of `DEFAULT` or `FULL`; no incoming or outgoing foreign keys, triggers, partitioning/inheritance, or rules; no dependent views or materialized views; no publication other than the engine's own publishing it (explicit membership, `FOR ALL TABLES`, or `FOR TABLES IN SCHEMA`); no subscription applying into it; no other object depending on its OID or row type; and no `FORCE ROW LEVEL SECURITY`. Every name the route derives is a fixed width under PostgreSQL's 63-byte identifier limit (`NAMEDATALEN - 1`), so no source name can be refused for length. Foreign keys, triggers, dependent views, publications, subscriptions, and the remaining `pg_depend` dependents are what a rename swap strands (RF-2): they would follow the retained `_old` table, not the live one, or publish the shadow's copy writes. |
-| Typed refusal | Unsupported key (`copy-and-swap-pk-unsupported`); replica identity `NOTHING` (`copy-and-swap-replica-identity`) or a named index (`copy-and-swap-replica-identity-index`); foreign keys (`copy-and-swap-foreign-keys`); triggers or rules (`copy-and-swap-triggers`); partitioned or inherited tables (`copy-and-swap-partitioned`); unlogged tables (`copy-and-swap-unlogged`); forced row-level security (`copy-and-swap-force-rls`); dependent views or materialized views (`copy-and-swap-dependent-views`); a publication other than the engine's own (`copy-and-swap-publication-member`); a subscription applying into the table (`copy-and-swap-subscription-target`); any other OID- or row-type-bound dependent (`copy-and-swap-dependents`); unavailable logical decoding (`copy-and-swap-logical-decoding-unavailable`); insufficient replication-slot or WAL-sender capacity (`copy-and-swap-slot-headroom`); a same-named slot owned by another database or held as a physical slot (`copy-and-swap-slot-collision`); or insufficient disk (`copy-and-swap-disk-headroom`). Insufficient grants are refused by the tiered privilege check that runs first (`*preflight.PrivilegeError`, reason `insufficient-privileges`), naming the exact `GRANT`. Every refusal names its reason, and a shape refusal names every shape cause the table has, each with its objects and next step. |
+| Typed refusal | Unsupported key (`copy-and-swap-pk-unsupported`); replica identity `NOTHING` (`copy-and-swap-replica-identity`) or a named index (`copy-and-swap-replica-identity-index`); foreign keys (`copy-and-swap-foreign-keys`); triggers or rules (`copy-and-swap-triggers`); partitioned or inherited tables (`copy-and-swap-partitioned`); unlogged tables (`copy-and-swap-unlogged`); forced row-level security (`copy-and-swap-force-rls`); dependent views or materialized views (`copy-and-swap-dependent-views`); a publication other than the engine's own (`copy-and-swap-publication-member`); a subscription applying into the table (`copy-and-swap-subscription-target`); any other OID- or row-type-bound dependent (`copy-and-swap-dependents`); unavailable logical decoding (`copy-and-swap-logical-decoding-unavailable`); insufficient replication-slot or WAL-sender capacity (`copy-and-swap-slot-headroom`); a same-named slot owned by another database or held as a physical slot (`copy-and-swap-slot-collision`); or insufficient disk (`copy-and-swap-disk-headroom`). Insufficient grants are refused as `*preflight.PrivilegeError` (reason `insufficient-privileges`), naming the exact `GRANT`: the engine role's by the tiered privilege check that runs first, and the table owner's `USAGE` and `CREATE` on the schema by the environment check, after the shape check. Every refusal names its reason, and a shape refusal names every shape cause the table has, each with its objects and next step. |
 | Out of scope | All other table shapes and operations, including primary-key changes, receive a typed refusal rather than an unsafe approximation. |
 
 ## Decisions
@@ -37,6 +37,16 @@ safer-sequence rewrite uses to add `CONCURRENTLY`. No other node changes; the se
 DDL remain the server's. The executor re-verifies the retargeted statement before running it:
 re-parsed, it must equal the gated statement in every respect except the target relation, which
 must equal the shadow (the ST-7 check, with the shadow as the permitted target).
+
+**`NOT VALID` constraints in a desired file.** `CREATE TABLE` accepts `NOT VALID` on a table
+`CHECK` or `FOREIGN KEY` constraint and ignores it, so building the file as written would validate
+a constraint the file leaves unvalidated. For such a file the scratch build runs
+`DeferNotValidConstraints` instead: it removes those constraints from the parsed `CREATE TABLE`,
+reprints the rest through the deparser, and adds each one after it with
+`ALTER TABLE ... ADD CONSTRAINT ... NOT VALID`, in declared order. No other node changes, but every
+other clause of that file then reaches the scratch table as the deparser prints it rather than byte
+for byte as written. That deparse-fidelity risk is accepted for these files only; a file with no
+`NOT VALID` constraint runs as written.
 
 **Which columns are copied.** The copy list names a source column only when it is the same
 column on the shadow after the statement, not merely a column of the same name. A column the
@@ -655,10 +665,24 @@ reads of `pg_locks` 200 ms apart, and a transaction seen holding `ACCESS SHARE`,
 - **Every swap attempt.** Each attempt waits for at most its own `lock_timeout`, the time it would
   otherwise spend in the queue. An attempt whose holder outlasts that begins no transaction and
   counts as a failed attempt, so the attempts and backoffs bound the cutover as before, and
-  `ErrLockRetriesExhausted` wraps the last holder's error. This covers a quiesced run, a caller
+  `ErrLockRetriesExhausted` (through `*LockRetriesExhaustedError`) wraps the last holder's error. This covers a quiesced run, a caller
   of `Cutover`, and a holder that arrives after a live run's capture ended.
 
 While a run waits, its tracker carries `detail.lock_holder_wait` naming the holder's backend.
+
+**The budget is the operator's.** `LockAttempts` (1 to `schemachange.MaxLockAttempts`, 10;
+default 5) and the cutover's `lock_timeout` (default 3 s, shorter than half the swap's
+`statement_timeout`: the swap's one `LOCK TABLE` waits for the source and the shadow in turn,
+each wait under `lock_timeout`, and two waits that reach the statement timeout end the attempts
+unretried)
+reach the swap from `migrate.CopySwapOptions.CutoverLockAttempts` and `LockTimeout`, and on
+the CLI from `--cutover-attempts` and the shared `--lock-timeout`, the same lock budget every
+native step runs under. They set both the live run's window and each attempt's wait, so one pair
+of numbers says how long a reader-blocked cutover lasts: 2 × 1 s plus a 0.5 s backoff stops one in
+2.5 s. The backoff stays the engine's: it only spaces the attempts, and the attempts and the lock
+timeout already set the window. An exhausted swap returns `*LockRetriesExhaustedError`, which
+names its attempts and matches `ErrLockRetriesExhausted`. The budget is not checkpointed: it is a
+property of each run, and a resume may pass another.
 
 **Why.** A `LOCK TABLE` behind a reader waits at the head of the lock queue, and every reader and
 writer arriving after it waits behind the request, so each attempt stalled the application for
@@ -687,8 +711,21 @@ the stream would go unconfirmed for the whole wait and every change of it would 
 drain under `ACCESS EXCLUSIVE`. Restarting the capture between attempts would keep it running but
 reopens the stream per attempt for no gain over waiting before the capture ends.
 
-**Where enforced.** `pkg/schemachange` (`awaitSwapLocks`, `Runner.awaitCutoverLocks`) over
-`pkg/executor` (`AwaitAccessExclusive`); LK-2.
+**One lock timeout for the whole run.** `LockTimeout` is not the cutover's alone: `pkg/migrate`
+hands the same value to every step of the run that locks the source, the shadow, or the retained
+source — `RunOptions.Shadow` (the shadow build, the write fence's install and removal, the gate,
+the inspections, and the old-table drop), `Copier` (unless the host set the copier's own),
+`Checksum`, `Applier`, and `Cutover` — so a run told to give way after one second does so at the
+old-table drop as at the swap, and each such stop leaves the row for the next run to resume. Zero
+keeps every step's own default. The engine's own objects keep their bounds: the checkpoint table,
+the advisory table lock, and the slot conflict with no application session, and `CREATE
+PUBLICATION … FOR TABLE` takes `SHARE UPDATE EXCLUSIVE`, which no reader or writer conflicts
+with, under the pool's session `lock_timeout`, which the CLI sets from the same flag.
+
+**Where enforced.** `pkg/schemachange` (`awaitSwapLocks`, `Runner.awaitCutoverLocks`, and the
+budget's bounds in `CutoverOptions.validate`) over `pkg/executor` (`AwaitAccessExclusive`); the
+run-wide lock timeout in `pkg/migrate` (`CopySwapOptions.runOptions`, and its bounds in
+`validateLockBudgets`); LK-2.
 
 ## Live verification
 

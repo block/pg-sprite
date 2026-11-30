@@ -5,7 +5,55 @@ import (
 	"fmt"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/block/pg-sprite/pkg/preflight"
 )
+
+// NeedsPartitionedForeignKeyBuild reports whether the server pool connects
+// to needs the partitioned foreign key build to add a foreign key to a
+// partitioned table online: true before PostgreSQL 18
+// (preflight.PartitionedNotValidForeignKeyMajor), which refuses ADD FOREIGN
+// KEY ... NOT VALID on a partitioned table, and false from it, where the
+// ordinary NOT VALID then VALIDATE steps add it and the build refuses with
+// ErrPartitionedForeignKeyNotValidSupported. A host's route asks it before
+// it chooses between the two, so the choice takes no table lock: it reads the
+// server version in one bounded read-only transaction on the pool, which
+// must come from pkg/dbconn, so a pool with either session budget off is
+// refused as every brief step refuses it. The build still checks the server
+// under its lock.
+//
+// The answer is about the server alone, not the statement or the table:
+// pair it with AdmitPartitionedForeignKeyShape, or call
+// preflight.RoutesToPartitionedForeignKeyBuild when the host already holds
+// the server major and the statement. True says only that the server is
+// before 18, not that pg-sprite supports it. The boolean means nothing when
+// the error is not nil, and a host that gets an error does not route.
+func NeedsPartitionedForeignKeyBuild(ctx context.Context, pool *pgxpool.Pool) (bool, error) {
+	var versionNum int
+	err := briefTx{pool: pool}.read(ctx, "read the server version", func(ctx context.Context, q querier) error {
+		if err := q.QueryRow(ctx, `SELECT pg_catalog.current_setting('server_version_num')::pg_catalog.int4`).Scan(&versionNum); err != nil {
+			return fmt.Errorf("read server_version_num: %w", err)
+		}
+		return nil
+	})
+	if err != nil {
+		return false, err
+	}
+	return partitionedFKBuildNeeded(serverMajorOf(versionNum)), nil
+}
+
+// serverMajorOf is the major version a server_version_num names: 170004 is
+// 17 and 180000 is 18.
+func serverMajorOf(versionNum int) int {
+	return versionNum / 10000
+}
+
+// partitionedFKBuildNeeded reports whether a server of major version
+// serverMajor refuses NOT VALID on a partitioned table's foreign key, so
+// only the partitioned foreign key build adds it online.
+func partitionedFKBuildNeeded(serverMajor int) bool {
+	return serverMajor < preflight.PartitionedNotValidForeignKeyMajor
+}
 
 // AdmitPartitionedForeignKey is the catalog half of the partitioned foreign
 // key build's admission, for a statement AdmitPartitionedForeignKeyShape
@@ -43,7 +91,7 @@ func AdmitPartitionedForeignKey(ctx context.Context, pool *pgxpool.Pool, sql str
 		if err := q.QueryRow(ctx, `SELECT pg_catalog.current_setting('server_version_num')::pg_catalog.int4`).Scan(&versionNum); err != nil {
 			return fmt.Errorf("read server_version_num: %w", err)
 		}
-		if err := spec.refuseDeleteSetColumns(versionNum / 10000); err != nil {
+		if err := spec.refuseDeleteSetColumns(serverMajorOf(versionNum)); err != nil {
 			return err
 		}
 		var err error

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 	"unicode/utf8"
 
@@ -12,13 +13,11 @@ import (
 	"github.com/block/pg-sprite/pkg/statement"
 )
 
-// ErrUnrenderableDefault is returned when a column carries a
-// sequence-backed default that is not the canonical serial form. A desired
-// schema file cannot define a standalone sequence, so the only
-// sequence-backed default a rendered file can reproduce is the serial
-// shorthand (an owned sequence named <table>_<column>_seq on a NOT NULL
-// integer column). Anything else — a shared sequence, a renamed or
-// truncated sequence name, a nullable column — must be resolved by hand.
+// ErrUnrenderableDefault was returned for a sequence-backed default that is
+// not the canonical serial form.
+//
+// Deprecated: Render writes such a default as the server prints it, naming
+// the live sequence, and no longer returns this verdict.
 var ErrUnrenderableDefault = errors.New("sequence-backed default cannot be rendered as a desired schema")
 
 // ErrUnrenderablePartition is returned for a partition. The model does not
@@ -92,7 +91,6 @@ var ErrUnrenderableEncoding = errors.New("definition holds text that cannot be w
 // renderRefusals returns every verdict the renderer refuses a table with.
 func renderRefusals() []error {
 	return []error{
-		ErrUnrenderableDefault,
 		ErrUnrenderablePartition,
 		ErrUnrenderableInheritance,
 		ErrUnrenderableForeignKey,
@@ -132,10 +130,12 @@ func RenderRefusal(err error) (error, bool) {
 // output with IntrospectDesired reproduces the model's names and
 // definitions, so diffing it against the table it came from yields no
 // changes — the round-trip contract the integration tests enforce.
-// Validity is not rendered: an index the table carries invalid — an
-// unfinished concurrent build — renders as its definition and materializes
-// valid, so the round-trip diff of such a table is exactly the create-index
-// change that rebuilds it.
+// An index the table carries invalid on a plain table — an unfinished
+// concurrent build, abandoned or still running — is left out: the file
+// declares what the table delivers, and the server never uses that entry.
+// UnfinishedBuilds lists what was left out, so a caller can report it. The
+// round-trip diff of such a table is empty, and the diff's advisories name
+// the entry it leaves in place.
 // A partitioned parent renders with its PARTITION BY clause and its indexes
 // declared on the whole table; its partitions are not rendered, and one
 // with an index some partition lacks is refused.
@@ -148,8 +148,8 @@ type RenderOptions struct {
 	// ForeignKeys writes the table's own foreign keys, each as its
 	// constraint in the CREATE TABLE, and renders a table other tables
 	// reference instead of refusing it. Still refused: a foreign key whose
-	// referenced table is in another schema, because a desired file names
-	// tables only in its own schema (statement.ErrQualifiedName); one from
+	// referenced table is in another schema that ForeignKeySchemas does not
+	// name (statement.ErrQualifiedName); one from
 	// the table to itself whose referenced columns are unique only through
 	// a standalone index, which the CREATE TABLE would declare before the
 	// index exists (ErrUnrenderableForeignKey); and one on a table rendered
@@ -160,6 +160,16 @@ type RenderOptions struct {
 	// written in the file of the table that holds it. A baseline that
 	// leaves a referencing table out drops that table's foreign key.
 	ForeignKeys bool
+	// ForeignKeySchemas names the schemas, other than the table's own, a
+	// rendered foreign key may reference a table in; such a key is written
+	// with its reference schema-qualified, as a desired file declares it.
+	// It is the list a plan of the rendered file is given (see
+	// DesiredOptions), so a file rendered with it plans. A key into a
+	// schema the live definition prints unqualified, because the table is
+	// read with that schema on its path, is refused all the same: the
+	// rendered file would name the table as if it were in the table's own
+	// schema.
+	ForeignKeySchemas []string
 	// RowSecurity writes the table's row security settings and policies
 	// after it, as RenderWithRowSecurity does.
 	RowSecurity bool
@@ -202,7 +212,7 @@ func renderTable(m Model, opts RenderOptions) (string, error) {
 	if len(m.ReferencedBy) != 0 && !opts.ForeignKeys {
 		return "", fmt.Errorf("render table %q: referenced by foreign keys (%s): %w", m.Table, strings.Join(m.ReferencedBy, ", "), ErrUnrenderableForeignKey)
 	}
-	if err := unrenderableForeignKey(m); err != nil {
+	if err := unrenderableForeignKey(m, opts.ForeignKeySchemas); err != nil {
 		return "", fmt.Errorf("render table %q: %w", m.Table, err)
 	}
 	if m.Unlogged {
@@ -219,15 +229,11 @@ func renderTable(m Model, opts RenderOptions) (string, error) {
 		}
 		defs = append(defs, "    "+def)
 	}
-	// CREATE TABLE ignores NOT VALID, so a constraint the live table has not
-	// validated renders as the validated one the file actually declares; the
-	// diff then plans its validation.
+	// A constraint the live table has not validated renders with the NOT
+	// VALID its definition ends with, which a desired file declares to keep
+	// it unvalidated, so the file matches the table as it is.
 	for _, con := range m.Constraints {
-		def := con.Def
-		if con.NotValid {
-			def = strings.TrimSuffix(def, notValidSuffix)
-		}
-		defs = append(defs, "    CONSTRAINT "+pgx.Identifier{con.Name}.Sanitize()+" "+def)
+		defs = append(defs, "    CONSTRAINT "+pgx.Identifier{con.Name}.Sanitize()+" "+con.Def)
 	}
 
 	var b strings.Builder
@@ -252,6 +258,9 @@ func renderTable(m Model, opts RenderOptions) (string, error) {
 	}
 	b.WriteString(";\n")
 	for _, ix := range m.Indexes {
+		if isUnfinishedBuild(m.PartitionKey != "", ix) {
+			continue
+		}
 		def, err := renderIndexDef(m, ix)
 		if err != nil {
 			return "", fmt.Errorf("render table %q: %w", m.Table, err)
@@ -267,6 +276,22 @@ func renderTable(m Model, opts RenderOptions) (string, error) {
 		return "", fmt.Errorf("render table %q: output not admissible as a desired schema: %w", m.Table, err)
 	}
 	return out, nil
+}
+
+// UnfinishedBuilds returns the indexes Render leaves out of a plain table:
+// each invalid entry (pg_index.indisvalid false), a concurrent build that did
+// not finish, abandoned or still running. The server keeps the entry but
+// never uses it, so a caller rendering the table reports these instead. A
+// partitioned parent's invalid entry is not an unfinished build, and Render
+// refuses the parent instead.
+func UnfinishedBuilds(m Model) []Index {
+	var out []Index
+	for _, ix := range m.Indexes {
+		if isUnfinishedBuild(m.PartitionKey != "", ix) {
+			out = append(out, ix)
+		}
+	}
+	return out
 }
 
 // repeatedIndexConstraint returns the first pair of PRIMARY KEY, UNIQUE,
@@ -321,7 +346,7 @@ func renderOptions(opts []string) (string, error) {
 // renderColumnDef renders one column for CREATE TABLE. A serial column is
 // rendered back to its pseudo-type so the desired file recreates the owned
 // sequence on the scratch schema; every other sequence-backed default is
-// refused because the sequence it references cannot exist there. An
+// written as the server prints it, naming the live sequence. An
 // explicit column collation is written after the type, schema-qualified as
 // the catalog names it, so the file materializes to the same collation and
 // a later plan compares it; a declared storage mode and compression method
@@ -336,14 +361,20 @@ func renderColumnDef(table string, c Column) (string, error) {
 		return "", fmt.Errorf("column %q: %w", c.Name, ErrMultipleOwnedSequences)
 	}
 	if c.SequenceDefault {
-		st, ok := serialType(table, c)
-		if !ok {
-			return "", fmt.Errorf("column %q default %q: %w", c.Name, c.Default, ErrUnrenderableDefault)
+		if st, ok := serialType(table, c); ok {
+			if c.Sequence != nil {
+				return "", fmt.Errorf("column %q serial sequence declared as %s: %w", c.Name, formatSequence(c.Sequence), ErrUnrenderableSequenceOptions)
+			}
+			return pgx.Identifier{c.Name}.Sanitize() + " " + st + " NOT NULL", nil
 		}
 		if c.Sequence != nil {
-			return "", fmt.Errorf("column %q serial sequence declared as %s: %w", c.Name, formatSequence(c.Sequence), ErrUnrenderableSequenceOptions)
+			return "", fmt.Errorf("column %q sequence declared as %s: %w", c.Name, formatSequence(c.Sequence), ErrUnrenderableSequenceOptions)
 		}
-		return pgx.Identifier{c.Name}.Sanitize() + " " + st + " NOT NULL", nil
+		// Any other sequence default, on a sequence shared with other
+		// columns or owned under a name serial would not give it, renders
+		// as the server prints it. The file names the live sequence, which
+		// the scratch build resolves the default to, so it re-diffs to no
+		// change and never creates or rebinds a sequence.
 	}
 	if err := identityExpressible(c); err != nil {
 		return "", err
@@ -373,8 +404,8 @@ func identityExpressible(c Column) error {
 // ownership, and rendering it as serial would silently convert a shared
 // sequence into a private one), and a default of nextval on the sequence
 // named <table>_<column>_seq, spelled the way the server prints it
-// (serialDefault). A truncated sequence name fails closed to
-// ErrUnrenderableDefault.
+// (serialDefault). A truncated sequence name is not the serial form, so
+// the column renders with its nextval default instead.
 func serialType(table string, c Column) (string, bool) {
 	base, ok := map[string]string{
 		"smallint": "smallserial",
@@ -409,21 +440,39 @@ func serialDefault(sequence string) string {
 }
 
 // unrenderableForeignKey refuses a foreign key of the table that a desired
-// file cannot declare faithfully: one into another schema, which a file
-// cannot name, and one from the table to itself whose referenced columns are
-// unique only through a standalone index, which the file's CREATE TABLE
-// would declare before the index exists.
-func unrenderableForeignKey(m Model) error {
+// file cannot declare faithfully: one into another schema that foreign does
+// not name, or whose definition does not name that schema, and one from the
+// table to itself whose referenced columns are unique only through a
+// standalone index, which the file's CREATE TABLE would declare before the
+// index exists.
+func unrenderableForeignKey(m Model, foreign []string) error {
 	for _, con := range m.Constraints {
 		switch {
 		case !con.ForeignKey:
-		case con.ReferencesOtherSchema:
+		case con.ReferencesOtherSchema && !ForeignReferenceDeclarable(con, foreign):
 			return fmt.Errorf("foreign key %q references a table in another schema: %w", con.Name, statement.ErrQualifiedName)
 		case con.SelfReferencesStandaloneIndex:
 			return fmt.Errorf("foreign key %q references the table's own columns through a standalone unique index; declare the index as an immediate UNIQUE constraint first: %w", con.Name, ErrUnrenderableForeignKey)
 		}
 	}
 	return nil
+}
+
+// ForeignReferenceDeclarable reports whether con, a foreign key into another
+// schema, is one a desired file declares when its plan may reach the
+// schemas foreign names: its referenced schema is listed, and its
+// definition, read by the parser, names that schema rather than leaving the
+// table unqualified. Such a key renders with its reference qualified, and a
+// file that leaves it out plans its drop like any other key's.
+func ForeignReferenceDeclarable(con Constraint, foreign []string) bool {
+	if con.References == nil || con.References.Schema == "" || !slices.Contains(foreign, con.References.Schema) {
+		return false
+	}
+	refs, err := statement.ForeignKeyReferencedTables("ALTER TABLE t ADD CONSTRAINT c " + con.Def)
+	if err != nil || len(refs) != 1 {
+		return false
+	}
+	return refs[0] == statement.TableName{Schema: con.References.Schema, Name: con.References.Table}
 }
 
 // ownForeignKeys returns the names of the foreign keys the table itself

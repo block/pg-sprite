@@ -135,6 +135,30 @@ func TestNewPoolRefusesTheSimpleProtocolOnASQLASCIIDatabase(t *testing.T) {
 	assert.Equal(t, "plain", echoed)
 }
 
+// A session-mode PgBouncer keeps one server session per client, but it
+// refuses a startup parameter it does not track, and the pool sends its
+// session bounds and output format that way. The refusal is typed and names both halves of the
+// fix, the pool mode and the parameters to ignore, so an operator who already
+// runs session mode is not told only to run session mode.
+func TestNewPoolNamesTheStartupParametersASessionPoolerRefuses(t *testing.T) {
+	pooledURL := testutil.StartPostgresBehindPgBouncerWith(t, testutil.SessionPooling,
+		map[string]string{"IGNORE_STARTUP_PARAMETERS": "extra_float_digits"})
+
+	_, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: pooledURL})
+
+	require.ErrorIs(t, err, dbconn.ErrStartupParameterRefused)
+	// PgBouncer names the first parameter it does not track, in its own order.
+	assert.Regexp(t, `it refused (lock_timeout|statement_timeout);`, err.Error())
+	assert.Contains(t, err.Error(), "lock_timeout, statement_timeout and extra_float_digits in its ignore_startup_parameters")
+
+	// A dedicated session sends the same startup parameters, so it reports
+	// the same typed refusal.
+	conn, err := dbconn.ConnectSession(t.Context(), dbconn.Config{URL: pooledURL})
+	require.Nil(t, conn)
+	require.ErrorIs(t, err, dbconn.ErrStartupParameterRefused)
+	assert.Regexp(t, `it refused (lock_timeout|statement_timeout);`, err.Error())
+}
+
 // A transaction-mode pooler gives a client no stable server session, so a
 // bound set on one statement's backend may simply not be there for the next
 // one. The engine would run unbounded while believing it was bounded: an

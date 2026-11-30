@@ -35,9 +35,15 @@ func (c *DiffCmd) run(ctx context.Context, out io.Writer) error {
 		return desiredFileRefusal(out, c.palette(out), c.JSON, c.SQL, err, "")
 	}
 	if enumType, ok := file.EnumType(); ok {
+		if err := refuseForeignKeySchemas(c.ForeignKeySchema, "an enum type file, which declares no foreign key"); err != nil {
+			return err
+		}
 		return c.runEnumTypeDiff(ctx, out, enumType)
 	}
 	if rowSecurity, ok := file.RowSecurity(); ok {
+		if err := refuseForeignKeySchemas(c.ForeignKeySchema, "a file that declares row security, which may not declare a foreign key"); err != nil {
+			return err
+		}
 		if rowSecurity, err = rowSecurity.WithExtensionSchemas(c.ExtensionSchema...); err != nil {
 			return fmt.Errorf("--extension-schema: %w", err)
 		}
@@ -58,7 +64,7 @@ func (c *DiffCmd) run(ctx context.Context, out io.Writer) error {
 	}
 	defer pool.Close()
 
-	report, err := diffplan.Plan(ctx, pool, diffplan.Request{Schema: c.Schema, Desired: ds})
+	report, err := diffplan.Plan(ctx, pool, diffplan.Request{Schema: c.Schema, Desired: ds, ForeignKeySchemas: c.ForeignKeySchema})
 	if err != nil {
 		return desiredFileRefusal(out, c.palette(out), c.JSON, c.SQL, err, ds.Statements()[0].SQL())
 	}
@@ -67,7 +73,7 @@ func (c *DiffCmd) run(ctx context.Context, out io.Writer) error {
 		"table_exists", report.TableExists != nil && *report.TableExists,
 		"disposition", string(report.Disposition))
 
-	return c.writeDiffReport(out, report)
+	return c.writeDiffReport(out, report, nil)
 }
 
 // runEnumTypeDiff is the diff flow for a desired enum type file: the plan
@@ -87,10 +93,14 @@ func (c *DiffCmd) runEnumTypeDiff(ctx context.Context, out io.Writer, desired st
 		return desiredFileRefusal(out, c.palette(out), c.JSON, c.SQL, err, desired.Statements()[0].SQL())
 	}
 	logger.Debug("enum type diff derived", "schema", report.Schema, "type", report.Type, "changes", len(report.Statements))
-	return c.writeDiffReport(out, report)
+	return c.writeDiffReport(out, report, nil)
 }
 
-func (c *DiffCmd) writeDiffReport(out io.Writer, report plan.Report) error {
+// writeDiffReport prints report in the command's format. preflight is the
+// copy-and-swap policy a desired-state dry run ran the route's preflight
+// under for the plan, which the text names, or nil when no preflight ran,
+// as for diff.
+func (c *DiffCmd) writeDiffReport(out io.Writer, report plan.Report, preflight *copySwapRunFlags) error {
 	var err error
 	switch {
 	case c.JSON:
@@ -98,7 +108,7 @@ func (c *DiffCmd) writeDiffReport(out io.Writer, report plan.Report) error {
 	case c.SQL:
 		err = writePlanText(out, report)
 	default:
-		err = writeDiffText(out, c.palette(out), report)
+		err = writeDiffText(out, c.palette(out), report, preflight)
 	}
 	if err != nil {
 		return err

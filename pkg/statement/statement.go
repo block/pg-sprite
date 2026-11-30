@@ -15,6 +15,7 @@ package statement
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	pganalyze "github.com/pganalyze/pg_query_go/v6"
@@ -44,6 +45,9 @@ const (
 	// not a table, so it carries the type as its EnumType and no table
 	// target.
 	KindAddEnumValue
+	// KindCreateEnumType is CREATE TYPE ... AS ENUM. It names a type, not
+	// a table, so it carries the type as its EnumType and no table target.
+	KindCreateEnumType
 )
 
 // Kinds returns the closed set of statement kinds, KindOther first. The
@@ -62,6 +66,7 @@ func Kinds() []Kind {
 		KindCatalogWork,
 		KindRenameIndex,
 		KindAddEnumValue,
+		KindCreateEnumType,
 	}
 }
 
@@ -88,6 +93,8 @@ func (k Kind) String() string {
 		return "ALTER INDEX RENAME"
 	case KindAddEnumValue:
 		return "ALTER TYPE ADD VALUE"
+	case KindCreateEnumType:
+		return "CREATE TYPE AS ENUM"
 	default:
 		return "other"
 	}
@@ -109,6 +116,7 @@ type Statement struct {
 	enumType      TypeName
 	enumValue     string
 	enumNeighbor  string
+	enumLabels    []string
 	cascades      bool
 	buildsIndex   bool
 	// finalizesDetach is true for an ALTER TABLE with a DETACH
@@ -227,7 +235,8 @@ type TypeName struct {
 }
 
 // EnumType returns the enum type an ALTER TYPE ... ADD VALUE adds a value
-// to; the zero value for every other statement.
+// to, or the one a CREATE TYPE ... AS ENUM creates; the zero value for every
+// other statement.
 func (s Statement) EnumType() TypeName { return s.enumType }
 
 // AddedEnumValue returns the label an ALTER TYPE ... ADD VALUE adds, as the
@@ -239,6 +248,10 @@ func (s Statement) AddedEnumValue() string { return s.enumValue }
 // for every other statement. A position next to the empty label is not an
 // enum value add, so a set position is never the empty label.
 func (s Statement) EnumValueNeighbor() string { return s.enumNeighbor }
+
+// CreatedEnumLabels returns the labels a CREATE TYPE ... AS ENUM declares,
+// in declared order; nil for every other statement.
+func (s Statement) CreatedEnumLabels() []string { return slices.Clone(s.enumLabels) }
 
 // Cascades reports whether a DROP INDEX used CASCADE, which also drops the
 // objects that depend on the index. It is always false for other statements.
@@ -374,6 +387,23 @@ func ParseOne(sql string) (Statement, error) {
 		st.enumType = name
 		st.enumValue = enum.GetNewVal()
 		st.enumNeighbor = enum.GetNewValNeighbor()
+	case node.GetCreateEnumStmt() != nil:
+		// A CREATE TYPE ... AS ENUM named by at most a schema and a type is
+		// KindCreateEnumType. A name that also spells the database stays
+		// catalog work, which the gate refuses as direct operator work.
+		create := node.GetCreateEnumStmt()
+		name, ok := typeName(create.GetTypeName())
+		if !ok {
+			st.kind = KindCatalogWork
+			return st, nil
+		}
+		labels, err := enumLabels(create)
+		if err != nil {
+			return Statement{}, err
+		}
+		st.kind = KindCreateEnumType
+		st.enumType = name
+		st.enumLabels = labels
 	case node.GetAlterObjectSchemaStmt() != nil:
 		// ALTER TABLE ... SET SCHEMA parses as AlterObjectSchemaStmt; only
 		// the table-targeted form is KindAlterTable.

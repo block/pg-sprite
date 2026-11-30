@@ -110,10 +110,22 @@ is a smoke tour of the built binary, not a second test suite.
   one relation name (`pkg/statement` `Qualify`), and, for a `CREATE TABLE`, the foreign-key references it
   carries into the same schema (or stripped back to unqualified form), which changes no semantics (see
   [docs/copy-and-swap-design.md](docs/copy-and-swap-design.md#d1--no-durable-scratch-database)).
+  The scratch build of a foreign key into another listed schema may also change only the schema
+  qualifying that reference: `RetargetForeignKeyReferences` points it at the stand-in schema built
+  for that schema's table, and `RetargetForeignKeyDefinition` points the read-back constraint
+  definition back, splicing the schema at the position the parser gives and keeping every other
+  byte as the server printed it.
   A second executable-SQL edit is permitted for a partitioned table's index build: `OnlyIndex` and
   `PartitionIndex` change one `CREATE INDEX`'s name, target relation, and `ONLY` and `CONCURRENTLY`
   flags, and nothing in its key, expressions, or predicate (see
   [docs/partitioned-index-build-design.md](docs/partitioned-index-build-design.md)).
+  A third executable-SQL edit is permitted for the scratch build of a desired `CREATE TABLE` that
+  declares a table `CHECK` or `FOREIGN KEY` constraint `NOT VALID`, which `CREATE TABLE` ignores:
+  `DeferNotValidConstraints` removes those constraints from the parsed statement, reprints the rest
+  through the deparser, and adds each one after it as `ALTER TABLE ... ADD CONSTRAINT ... NOT VALID`.
+  Every other clause of such a file reaches the scratch table as the deparser prints it, not as
+  written; a file with no `NOT VALID` constraint runs as written (see
+  [docs/copy-and-swap-design.md](docs/copy-and-swap-design.md#d1--no-durable-scratch-database)).
   A separate comparison-only exception permits `RowSecurityChange.CanonicalSQLForNamespace` to erase
   only the validated operation target's schema on a fresh parsed tree. The comparison key
   must already include the canonical namespace and table.

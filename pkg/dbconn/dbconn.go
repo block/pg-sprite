@@ -13,6 +13,7 @@ import (
 	"log/slog"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -71,6 +72,18 @@ type Config struct {
 	// RDS/Aurora endpoint beside another host refuses with
 	// ErrMixedRDSAndOtherHosts.
 	CACertPath string
+
+	// ApplicationName is the application_name every session reports, and so
+	// what pg_stat_activity, and a TableLockHeldError naming the session
+	// holding a table lock, show for it. A caller sets it to say which
+	// process, and which run of it, a session belongs to, so a refusal read
+	// from another process names the run in the way. Empty means
+	// "pg-sprite". PostgreSQL keeps the first 63 bytes and replaces any
+	// character outside printable ASCII with a question mark. A name holding
+	// a NUL byte is refused before any connection is opened: the startup
+	// packet carries each parameter as a NUL-terminated string, so the
+	// server would never see the name to replace it.
+	ApplicationName string
 
 	// Pool sizing and lifecycle. Zero values keep pgxpool's defaults.
 	//
@@ -132,6 +145,9 @@ func NewPool(ctx context.Context, cfg Config) (*pgxpool.Pool, error) {
 	}
 	if err := pool.Ping(ctx); err != nil {
 		pool.Close()
+		if refusal := startupParameterRefusal(err, pc.ConnConfig.RuntimeParams); refusal != nil {
+			return nil, refusal
+		}
 		return nil, fmt.Errorf("ping after connect: %w", err)
 	}
 	if err := verifySessionSettings(ctx, pool, sessionBounds(resolveTimeouts(cfg))); err != nil {
@@ -269,10 +285,35 @@ func ConcurrentIndexProgress(ctx context.Context, session RowQuerier, backendPID
 	return p, true, nil
 }
 
+// defaultApplicationName is the application_name of a session whose Config
+// names none.
+const defaultApplicationName = "pg-sprite"
+
+// validateApplicationName refuses an ApplicationName that cannot reach the
+// server intact. Every other byte is the server's to replace; a NUL would end
+// the parameter inside the startup packet.
+func validateApplicationName(cfg Config) error {
+	if strings.ContainsRune(cfg.ApplicationName, 0) {
+		return fmt.Errorf("application name %q contains a NUL byte, which a PostgreSQL startup parameter cannot carry", cfg.ApplicationName)
+	}
+	return nil
+}
+
+// applicationName is the application_name cfg's sessions report.
+func applicationName(cfg Config) string {
+	if cfg.ApplicationName == "" {
+		return defaultApplicationName
+	}
+	return cfg.ApplicationName
+}
+
 // buildPoolConfig translates Config into a pgxpool configuration. It is pure
 // (no dialing), so every option's wiring is unit-testable without a server.
 func buildPoolConfig(cfg Config) (*pgxpool.Config, error) {
 	if err := validateTimeouts(cfg); err != nil {
+		return nil, err
+	}
+	if err := validateApplicationName(cfg); err != nil {
 		return nil, err
 	}
 	pc, err := pgxpool.ParseConfig(cfg.URL)
@@ -285,7 +326,7 @@ func buildPoolConfig(cfg Config) (*pgxpool.Config, error) {
 	// A bare integer is interpreted by PostgreSQL as milliseconds.
 	rp["lock_timeout"] = strconv.FormatInt(lockTimeout.Milliseconds(), 10)
 	rp["statement_timeout"] = strconv.FormatInt(stmtTimeout.Milliseconds(), 10)
-	rp["application_name"] = "pg-sprite"
+	rp["application_name"] = applicationName(cfg)
 	requestOutputFormat(rp)
 	// The same two bounds are also applied as statements on every new
 	// connection. A startup parameter is the earliest a bound can take

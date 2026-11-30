@@ -105,8 +105,8 @@ func TestAcceptBlockingFlagGrammar(t *testing.T) {
 // the route's dedicated sessions dial from, the free space the preflight
 // sizes the shadow against, and the two operator choices. They reach the
 // engine policy as typed values — a size in bytes, not the flag's spelling
-// — and they are refused on a dry run, which executes nothing for them to
-// govern.
+// — and an --alter dry run takes them as the run does, so it can run the
+// route's preflight under them.
 func TestCopySwapFlagsWireIntoEnginePolicy(t *testing.T) {
 	t.Run("wires the opt-in, connection, free space, and choices", func(t *testing.T) {
 		c := parseMigrate(t, "--copy-and-swap", "--free-disk", "20GiB", "--keep-old", "--block-writes", "app.orders")
@@ -203,22 +203,60 @@ func TestCopySwapFlagsWireIntoEnginePolicy(t *testing.T) {
 		assert.True(t, c.Migrate.CopyAndSwap)
 	})
 
-	for _, flag := range []string{"--free-disk=1GiB", "--slot-lag-ceiling=2GiB", "--keep-old", "--block-writes=public.t"} {
-		t.Run("rejects "+flag+" with --dry-run", func(t *testing.T) {
+	// The run's own command line with --dry-run added is a valid dry run:
+	// an --alter dry run runs the route's preflight under the run's
+	// copy-and-swap flags, so it reports what that run would do instead of
+	// making the operator keep a second command line for the preview.
+	t.Run("accepts the run's copy-and-swap flags with --dry-run", func(t *testing.T) {
+		for _, run := range [][]string{
+			{"--copy-and-swap", "--free-disk=1GiB", "--keep-old", "--block-writes=public.t"},
+			{"--copy-and-swap", "--free-disk=1GiB", "--slot-lag-ceiling=2GiB", "--cutover-attempts=2", "--keep-old"},
+			{"--copy-and-swap", "--free-disk=1GiB", "--keep-old", "--block-writes=public.t", "--restart=public.t"},
+		} {
 			c := New("test")
 			k, err := kong.New(c, kong.Vars{"version": "test"})
 			require.NoError(t, err)
-			_, err = k.Parse([]string{
+			_, err = k.Parse(append([]string{
 				"migrate",
 				"--url", "postgres://user@localhost:5432/app",
 				"--alter", "ALTER TABLE t ALTER COLUMN c TYPE bigint",
 				"--dry-run",
-				flag,
-			})
-			require.Error(t, err)
-			assert.Contains(t, err.Error(), "cannot be combined with --dry-run")
+			}, run...))
+			require.NoError(t, err, "%v", run)
+			assert.True(t, c.Migrate.DryRun)
+			got := c.Migrate.options(nil).CopySwap
+			assert.Equal(t, int64(1<<30), got.FreeDiskBytes, "%v", run)
+			assert.True(t, got.KeepOld, "%v", run)
+		}
+	})
+
+	// A desired-state dry run takes the run's own copy-and-swap flags too:
+	// it runs the route's preflight under them once against the live table,
+	// as the run's admission does before any planned statement runs.
+	t.Run("accepts the run's copy-and-swap flags with --desired --dry-run", func(t *testing.T) {
+		desired := filepath.Join(t.TempDir(), "t.sql")
+		require.NoError(t, os.WriteFile(desired, []byte("CREATE TABLE t (c bigint);\n"), 0o600))
+		c := New("test")
+		k, err := kong.New(c, kong.Vars{"version": "test"})
+		require.NoError(t, err)
+		_, err = k.Parse([]string{
+			"migrate",
+			"--url", "postgres://user@localhost:5432/app",
+			"--desired", desired,
+			"--dry-run",
+			"--copy-and-swap",
+			"--free-disk=1GiB",
+			"--slot-lag-ceiling=2GiB",
+			"--cutover-attempts=2",
+			"--keep-old",
 		})
-	}
+		require.NoError(t, err)
+		got := c.Migrate.desiredOptions(nil).CopySwap
+		assert.Equal(t, int64(1<<30), got.FreeDiskBytes)
+		assert.Equal(t, int64(2<<30), got.SlotLagCeilingBytes)
+		assert.Equal(t, 2, got.CutoverLockAttempts)
+		assert.True(t, got.KeepOld)
+	})
 
 	// An offline run holds no replication slot, so a ceiling typed with
 	// --block-writes would bound nothing; the grammar refuses it rather than
@@ -242,9 +280,9 @@ func TestCopySwapFlagsWireIntoEnginePolicy(t *testing.T) {
 
 // --restart acknowledges discarding a copy-and-swap leftover, so it wires
 // into the engine policy as the typed acknowledgement and is refused by the
-// grammar wherever no copy-and-swap can run: a dry run executes nothing,
-// and --force or --accept-blocking steer the statement away from the
-// copy-and-swap backend.
+// grammar wherever no copy-and-swap can run: --force or --accept-blocking
+// steer the statement away from the copy-and-swap backend. A dry run takes
+// it, checking the route as the run that starts over would.
 func TestRestartFlagGrammarAndWiring(t *testing.T) {
 	t.Run("wires the acknowledgement into the copy-and-swap policy", func(t *testing.T) {
 		got := parseMigrate(t, "--restart", "public.t").options(nil).CopySwap
@@ -272,7 +310,6 @@ func TestRestartFlagGrammarAndWiring(t *testing.T) {
 		args []string
 		want string
 	}{
-		{"dry run", []string{"--dry-run"}, "--restart cannot be combined with --dry-run"},
 		{"force", []string{"--force", "public.t"}, "--restart cannot be combined with --force"},
 		{"accept blocking", []string{"--accept-blocking", "public.t", "--statement-timeout", "10s"}, "--restart cannot be combined with --accept-blocking"},
 	} {

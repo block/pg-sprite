@@ -16,7 +16,7 @@ the reviewer's distillation.
 - Core packages: every loop, queue, retry, and wait must be bounded. An unbounded anything in
   a core package is a review-blocking defect.
 - Dangerous APIs accept proof types (`statement.Statement`, `statement.DesiredSchema`,
-  `preflight.PreflightedTable`, `preflight.AbsentTarget`, `preflight.CreationRole`,
+  `preflight.PreflightedTable`, `preflight.AbsentTarget`, `preflight.AbsentType`, `preflight.CreationRole`,
   `preflight.PrivilegedRole`, `preflight.CopySwapShape`, `preflight.CopySwapTarget`,
   `preflight.GoneTable`, `schemachange.BuiltShadow`, `checksum.VerifiedShadow`, `checksum.CleanWatermark`,
   `dbconn.TableLock`) with package-private constructors — never a
