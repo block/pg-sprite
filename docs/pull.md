@@ -34,14 +34,23 @@ A partitioned parent is exported without its partitions, so its file creates
 an empty parent; create and attach the partitions outside pg-sprite.
 An invalid index on a plain table, a concurrent build that did not finish, is
 left out of its table's file, since the table does not deliver it. The report
-names each one under its table's `PULLED` line with the fix: drop it with
-`DROP INDEX CONCURRENTLY`, or rebuild it with `REINDEX INDEX CONCURRENTLY`.
+names each one under its table's `PULLED` line with the fix for its state:
+
+- an abandoned build: drop it with `DROP INDEX CONCURRENTLY`, or rebuild it
+  with `REINDEX INDEX CONCURRENTLY`;
+- a build still running: wait for it to finish, then remove the file and pull
+  again, since a file without the index would drop it once it is built;
+- a build this role cannot see: check `pg_stat_progress_create_index` as a
+  role with `pg_read_all_stats`, then wait or drop as above.
+
+An entry pg-sprite's own recovery has set aside (`pgsprite_abandoned_*`) is
+left out of the file and the report, since the recovery drops it.
 
 Tables are processed independently rather than fail-fast. The text report has
 one `PULLED`, `REFUSED`, or `ERROR` result per table and a final count. A fully
 successful export exits 0; one or more model refusals exit 2; an operational
 error (including an existing output file, unsafe or case-colliding file names,
-or a missing schema) exits 1. If both refusals and operational errors occur,
+a missing schema, or a failed read of the schema's invalid indexes) exits 1. If both refusals and operational errors occur,
 the operational error takes precedence. `pull` does not currently have JSON
 output.
 

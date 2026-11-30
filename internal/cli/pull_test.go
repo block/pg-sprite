@@ -12,6 +12,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/block/pg-sprite/pkg/schemadiff"
 	"github.com/block/pg-sprite/pkg/verdict"
 )
 
@@ -37,7 +38,7 @@ func TestPullTablesContinuesAfterFailures(t *testing.T) {
 	require.Len(t, results, 3)
 	assert.Equal(t, pullStatusRefused, results[0].status)
 	assert.Equal(t, pullStatusPulled, results[1].status)
-	assert.Equal(t, []string{"good_email_key"}, results[1].leftOut)
+	assert.Equal(t, []leftOutIndex{{name: "good_email_key"}}, results[1].leftOut)
 	assert.Equal(t, pullStatusError, results[2].status)
 	assert.ErrorIs(t, pullResultsError(results), ErrPullFailed)
 }
@@ -85,7 +86,10 @@ func TestTableOutputPathRejectsPathSeparators(t *testing.T) {
 
 func TestWritePullTextSummarizesOutcomes(t *testing.T) {
 	results := []pullResult{
-		{table: "accounts", path: "schema/accounts.sql", status: pullStatusPulled, leftOut: []string{"accounts_email_key"}},
+		{table: "accounts", path: "schema/accounts.sql", status: pullStatusPulled, leftOut: []leftOutIndex{{
+			name: "accounts_email_key",
+			fix:  "invalid, a concurrent build that did not finish; drop it with DROP INDEX CONCURRENTLY, or rebuild it with REINDEX INDEX CONCURRENTLY",
+		}}},
 		{table: "metrics", status: pullStatusRefused, err: errors.New("partitioned")},
 		{table: "events", status: pullStatusError, err: errors.New("exists")},
 	}
@@ -96,6 +100,49 @@ func TestWritePullTextSummarizesOutcomes(t *testing.T) {
 		"REFUSED metrics: partitioned\n"+
 		"ERROR   events: exists\n"+
 		"Summary: 1 pulled, 1 refused, 1 errors\n", out.String())
+}
+
+func TestLeftOutFixFitsTheBuildState(t *testing.T) {
+	const path = "schema/events.sql"
+	for _, tc := range []struct {
+		name         string
+		ix           schemadiff.InvalidIndex
+		stillInvalid bool
+		want         string
+	}{
+		{
+			name:         "abandoned",
+			ix:           schemadiff.InvalidIndex{BuilderObservable: true},
+			stillInvalid: true,
+			want:         "invalid, a concurrent build that did not finish; drop it with DROP INDEX CONCURRENTLY, or rebuild it with REINDEX INDEX CONCURRENTLY",
+		},
+		{
+			name:         "still building",
+			ix:           schemadiff.InvalidIndex{BuilderPID: 4242, BuilderObservable: true},
+			stillInvalid: true,
+			want:         "still being built by backend 4242; once the build finishes, remove schema/events.sql and pull again, since this file would drop the index",
+		},
+		{
+			name:         "builder unobservable",
+			ix:           schemadiff.InvalidIndex{},
+			stillInvalid: true,
+			want:         "invalid, and this role cannot see whether a build is still running; check pg_stat_progress_create_index as a role with pg_read_all_stats: if a build is running, wait for it, then remove schema/events.sql and pull again; if none is, drop it with DROP INDEX CONCURRENTLY or rebuild it with REINDEX INDEX CONCURRENTLY",
+		},
+		{
+			name: "no longer invalid",
+			want: "no longer invalid since the pull read it; remove schema/events.sql and pull again",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, leftOutFix(tc.ix, tc.stillInvalid, path))
+		})
+	}
+}
+
+func TestDescribeLeftOutSkipsTheCatalogReadWhenNothingIsLeftOut(t *testing.T) {
+	results := []pullResult{{table: "accounts", status: pullStatusPulled}}
+	// A nil querier would panic if describeLeftOut read the catalog.
+	require.NoError(t, describeLeftOut(t.Context(), nil, "public", results))
 }
 
 func TestWritePullTextRejectsUnknownStatus(t *testing.T) {
