@@ -148,3 +148,61 @@ func TestMigrateDryRunDecidesTheDefaultWriteWindowLikeApply(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, verdict.OutcomeExecuted, v.Outcome)
 }
+
+// The online attach refuses a table that does not exist before it gives the
+// parent anything, and the dry run reads the same catalog, so it ends in the
+// same refusal verdict and exit code rather than a plan.
+func TestMigrateDryRunRefusesAnAttachOfAMissingTableLikeApply(t *testing.T) {
+	url := testutil.StartPostgres(t)
+	pool, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: url})
+	require.NoError(t, err)
+	t.Cleanup(pool.Close)
+	schema := testutil.NewSchema(t, pool)
+	_, err = pool.Exec(t.Context(), fmt.Sprintf(`
+		CREATE TABLE %[1]s.orders (
+		    id  bigint NOT NULL,
+		    day date NOT NULL
+		) PARTITION BY RANGE (day)`, schema))
+	require.NoError(t, err)
+	alter := fmt.Sprintf(`ALTER TABLE %[1]s.orders ATTACH PARTITION %[1]s.orders_2027 FOR VALUES FROM ('2027-01-01') TO ('2028-01-01')`, schema)
+
+	applied, err := runMigrate(t, newMigrateCmd(url, alter))
+	require.ErrorIs(t, err, verdict.ErrRefused)
+
+	dry := newMigrateCmd(url, alter)
+	dry.DryRun = true
+	planned, err := runMigrate(t, dry)
+	require.ErrorIs(t, err, verdict.ErrRefused, "the refusal exit code must not depend on --dry-run")
+	assert.Equal(t, verdict.ReasonUnsupportedStatement, planned.Reason)
+	assert.Equal(t, applied, planned, "the dry run must report the refusal the run reports")
+}
+
+// An index rename runs through its own executor, which reads no
+// acknowledgement, so the run ignores --accept-default-write-window naming
+// another table, and the dry run plans the rename rather than rejecting the
+// flag.
+func TestMigrateDryRunIgnoresTheDefaultWindowFlagForAnIndexRenameLikeApply(t *testing.T) {
+	url := testutil.StartPostgres(t)
+	pool, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: url})
+	require.NoError(t, err)
+	t.Cleanup(pool.Close)
+	schema := testutil.NewSchema(t, pool)
+	_, err = pool.Exec(t.Context(), fmt.Sprintf(`
+		CREATE TABLE %[1]s.orders (
+		    id bigint NOT NULL
+		);
+		CREATE INDEX orders_id_idx ON %[1]s.orders (id)`, schema))
+	require.NoError(t, err)
+	alter := fmt.Sprintf(`ALTER INDEX %[1]s.orders_id_idx RENAME TO orders_id_key`, schema)
+
+	dry := newMigrateCmd(url, alter)
+	dry.AcceptDefaultWriteWindow = schema + ".other"
+	planned := dryRunPlanOf(t, dry)
+	assert.Equal(t, router.DispositionExecute, planned.Disposition)
+
+	run := newMigrateCmd(url, alter)
+	run.AcceptDefaultWriteWindow = schema + ".other"
+	v, err := runMigrate(t, run)
+	require.NoError(t, err)
+	assert.Equal(t, verdict.OutcomeExecuted, v.Outcome)
+}

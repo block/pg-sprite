@@ -311,10 +311,12 @@ type attachResolved struct {
 
 func (f attachPartitionFlow) run(ctx context.Context) error {
 	table, target, err := f.resolveTarget(ctx)
+	// resolveTarget names the table once it has resolved it, so a bound it
+	// cannot prove stops a report that still says which table it was.
+	f.rep.Schema, f.rep.Table = table.schema, table.name
 	if err != nil {
 		return err
 	}
-	f.rep.Schema, f.rep.Table = table.schema, table.name
 	if !target.hasDefault() {
 		return f.attachTarget(ctx, table, target)
 	}

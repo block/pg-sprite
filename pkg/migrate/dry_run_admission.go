@@ -115,6 +115,10 @@ func AdmitOnlineAttachRequest(st statement.Statement, schema string, steps []str
 // DEFAULT partition. The checks the attach makes while it prepares the
 // table are not part of it, so a dry run does not claim them. The verdict,
 // the boolean, and the error mean what they mean for [AdmitRoutedSteps].
+//
+// acceptWindow is taken as given: a caller sets it only after
+// [AdmitAcceptDefaultWriteWindow] has checked that the acknowledgement names
+// the table, as [Run] checks it before it runs anything.
 func AdmitOnlineAttachCatalog(ctx context.Context, pool *pgxpool.Pool, st statement.Statement, schema string, steps []string, acceptWindow bool) (verdict.Verdict, bool, error) {
 	var windowErr error
 	v, refused, err := admitRoutedAs(st, schema, steps, func(steps []string) error {
