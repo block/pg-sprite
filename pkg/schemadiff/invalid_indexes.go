@@ -24,16 +24,49 @@ type InvalidIndex struct {
 	// Unattached names, for an index on a partitioned parent, each partition
 	// with no valid index attached to it. It is empty for any other table.
 	Unattached []string
+	// Ready is pg_index.indisready. The server maintains a ready index on
+	// every write, so a ready unique index still rejects writes that repeat
+	// its key while it is invalid. A build that failed before its index
+	// became ready leaves one no write touches.
+	Ready bool
+	// BuilderPID is the backend building or reindexing this index right now,
+	// as pg_stat_progress_create_index shows it, or zero when none is
+	// visible. Dropping an index a backend is building races that build.
+	BuilderPID uint32
+	// BuilderObservable reports whether a zero BuilderPID means no backend
+	// is building the index. It is false when this role cannot see every
+	// index command in the database, because the view withholds another
+	// role's command from a reader without pg_read_all_stats, or when the
+	// session does not track activity; a build may then be running unseen.
+	BuilderObservable bool
 }
 
 // listInvalidIndexesSQL lists every invalid index on a table in the schema
 // that is not owned by an extension. For a partitioned parent it also names
-// the partitions with no valid index attached to the parent's index.
+// the partitions with no valid index attached to the parent's index. The
+// builder columns follow the executor's inspection of one invalid index: a
+// build reports its index's OID in pg_stat_progress_create_index as soon as
+// the entry exists, and a progress row in this database whose table the view
+// withholds is a command this role cannot see, which may be building any of
+// these indexes. Progress rows are cluster-wide, so both are scoped to the
+// current database.
 //
 // INV: CO-9 — every catalog name in this query is pg_catalog-qualified.
 const listInvalidIndexesSQL = `
 	SELECT t.relname, ic.relname, i.indisunique, t.relispartition,
-	       t.relkind OPERATOR(pg_catalog.=) 'p',
+	       t.relkind OPERATOR(pg_catalog.=) 'p', i.indisready,
+	       (SELECT p.pid
+	          FROM pg_catalog.pg_stat_progress_create_index p
+	         WHERE p.datname OPERATOR(pg_catalog.=) pg_catalog.current_database()
+	           AND p.index_relid OPERATOR(pg_catalog.=) ic.oid
+	         ORDER BY p.pid
+	         LIMIT 1),
+	       NOT EXISTS (
+	           SELECT 1
+	           FROM pg_catalog.pg_stat_progress_create_index p
+	           WHERE p.datname OPERATOR(pg_catalog.=) pg_catalog.current_database()
+	             AND p.relid IS NULL)
+	         AND pg_catalog.current_setting('track_activities') OPERATOR(pg_catalog.=) 'on',
 	       CASE WHEN t.relkind OPERATOR(pg_catalog.=) 'p' THEN ARRAY(
 	           SELECT pc.relname
 	           FROM pg_catalog.pg_inherits inh
@@ -76,9 +109,15 @@ func ListInvalidIndexes(ctx context.Context, q Querier, schema string) ([]Invali
 	defer rows.Close()
 	var out []InvalidIndex
 	for rows.Next() {
-		var ix InvalidIndex
-		if err := rows.Scan(&ix.Table, &ix.Name, &ix.Unique, &ix.Partition, &ix.Partitioned, &ix.Unattached); err != nil {
+		var (
+			ix         InvalidIndex
+			builderPID *int32
+		)
+		if err := rows.Scan(&ix.Table, &ix.Name, &ix.Unique, &ix.Partition, &ix.Partitioned, &ix.Ready, &builderPID, &ix.BuilderObservable, &ix.Unattached); err != nil {
 			return nil, fmt.Errorf("scan invalid index in schema %q: %w", schema, err)
+		}
+		if builderPID != nil && *builderPID > 0 {
+			ix.BuilderPID = uint32(*builderPID)
 		}
 		if IsEngineRelationName(ix.Table) {
 			continue
