@@ -773,6 +773,13 @@ type Verdict struct {
 	// carries, present whenever one blocks the change, whatever the
 	// refusal's reason, and empty otherwise.
 	DependentTriggers []string `json:"dependent_triggers,omitempty"`
+	// DependentRules names the rewrite rules that read the column a
+	// refused statement retypes or drops, each rendered "rule" ON
+	// "schema"."table" with every identifier quoted, sorted. The same list
+	// the plan report's refused decision carries, present whenever one
+	// blocks the change, whatever the refusal's reason, and empty
+	// otherwise.
+	DependentRules []string `json:"dependent_rules,omitempty"`
 	// DependentPublications names the publications whose column list or
 	// row filter for the table names the column a refused statement
 	// retypes or drops, each rendered "publication" with its identifier

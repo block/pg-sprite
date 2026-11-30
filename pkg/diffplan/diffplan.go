@@ -200,6 +200,7 @@ func Plan(ctx context.Context, pool *pgxpool.Pool, req Request) (plan.Report, er
 			facts.ViewReaders = deps.ViewReaders
 			facts.DependentPolicies, facts.DropDependentPolicies, facts.OwnDependentPolicies = deps.Policies.Tree, deps.Policies.Drop, deps.Policies.Own
 			facts.DependentTriggers = planner.ColumnDependents(deps.Triggers)
+			facts.DependentRules = planner.ColumnDependents(deps.Rules)
 			facts.TriggerReads = planner.ColumnDependents(deps.TriggerReads)
 			facts.UncheckedTriggers = planner.ColumnDependents(deps.UncheckedTriggers)
 			facts.DependentPublications = planner.ColumnDependents(deps.Publications)
