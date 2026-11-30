@@ -125,9 +125,10 @@ func TestRenderSerialColumnOnAQuotedTableName(t *testing.T) {
 	}
 }
 
-// Sequence-backed defaults that are not the canonical serial form fail
-// closed: a rendered file could never recreate the sequence they reference.
-func TestRenderRefusesUnrenderableSequenceDefaults(t *testing.T) {
+// A sequence-backed default that is not the canonical serial form renders
+// as the server prints it, naming the live sequence, rather than as serial:
+// a serial would create a sequence the column does not have.
+func TestRenderSequenceDefaultsThatAreNotSerial(t *testing.T) {
 	tests := []struct {
 		name string
 		col  Column
@@ -165,8 +166,10 @@ func TestRenderRefusesUnrenderableSequenceDefaults(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			m := base()
 			m.Columns[0] = tt.col
-			_, err := Render(m)
-			require.ErrorIs(t, err, ErrUnrenderableDefault)
+			rendered, err := Render(m)
+			require.NoError(t, err)
+			assert.Contains(t, rendered, columnDef(tt.col), "the default names the live sequence as the server prints it")
+			assert.NotContains(t, rendered, "serial")
 		})
 	}
 }
@@ -198,6 +201,36 @@ func TestRenderPartitionedParentGolden(t *testing.T) {
 
 CREATE INDEX events_name_idx ON events USING btree (name);
 `, out)
+}
+
+// An invalid index on a plain table is a concurrent build that did not
+// finish: the server never uses it, so the file leaves it out, and
+// UnfinishedBuilds names it for the caller to report. Its uniqueness is read
+// from the definition.
+func TestRenderLeavesOutAnUnfinishedBuild(t *testing.T) {
+	m := base()
+	m.Indexes = append(m.Indexes, Index{Name: "events_email_key", Def: "CREATE UNIQUE INDEX events_email_key ON events USING btree (email)", Invalid: true})
+
+	out, err := Render(m)
+	require.NoError(t, err)
+	assert.Contains(t, out, "CREATE INDEX events_name_idx ON events USING btree (name);")
+	assert.NotContains(t, out, "events_email_key")
+
+	unfinished := UnfinishedBuilds(m)
+	require.Len(t, unfinished, 1)
+	assert.Equal(t, "events_email_key", unfinished[0].Name)
+	assert.True(t, unfinished[0].Unique())
+	assert.False(t, m.Indexes[0].Unique(), "events_name_idx is a plain index")
+	assert.Empty(t, UnfinishedBuilds(base()))
+}
+
+// A partitioned parent's invalid index is not an unfinished build, so it is
+// never listed as one; Render refuses the parent instead.
+func TestUnfinishedBuildsLeavesOutAPartitionedParent(t *testing.T) {
+	m := base()
+	m.PartitionKey = "RANGE (id)"
+	m.Indexes = []Index{{Name: "events_name_idx", Def: "CREATE INDEX events_name_idx ON ONLY events USING btree (name)", Invalid: true}}
+	assert.Empty(t, UnfinishedBuilds(m))
 }
 
 // An invalid index on a partitioned parent is one some partition has no

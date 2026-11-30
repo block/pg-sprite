@@ -40,7 +40,7 @@ func withPartitionedFKServer(t *testing.T, run func(t *testing.T, newFixture fun
 	t.Cleanup(pool.Close)
 	major, err := dbconn.ServerMajor(t.Context(), pool)
 	require.NoError(t, err)
-	if major >= partitionedFKNotValidMajor {
+	if !partitionedFKBuildNeeded(major) {
 		t.Skipf("PostgreSQL %d accepts NOT VALID on a partitioned table's foreign key, and the build refuses it", major)
 	}
 	run(t, func(t *testing.T) partitionedFKFixture {
@@ -619,7 +619,7 @@ func TestAddPartitionedForeignKeyRefusesWhereNotValidWorks(t *testing.T) {
 	t.Cleanup(pool.Close)
 	major, err := dbconn.ServerMajor(t.Context(), pool)
 	require.NoError(t, err)
-	if major < partitionedFKNotValidMajor {
+	if partitionedFKBuildNeeded(major) {
 		t.Skipf("PostgreSQL %d refuses NOT VALID on a partitioned table's foreign key, and the build runs", major)
 	}
 	f := partitionedFKFixture{fkFixture: fkFixture{pool: pool, schema: testutil.NewSchema(t, pool)}, cfg: cfg}

@@ -18,9 +18,9 @@ import (
 )
 
 // ErrEnumValueAcknowledgement means an acknowledgement was given for an
-// ALTER TYPE ... ADD VALUE, which none of the table acknowledgements apply
-// to. Nothing has executed.
-var ErrEnumValueAcknowledgement = errors.New("the acknowledgement does not apply to ALTER TYPE ... ADD VALUE")
+// ALTER TYPE ... ADD VALUE or a CREATE TYPE ... AS ENUM, which none of the
+// table acknowledgements apply to. Nothing has executed.
+var ErrEnumValueAcknowledgement = errors.New("the acknowledgement does not apply to a statement that names an enum type")
 
 // enumTypeFacts is LiveFacts for an ALTER TYPE ... ADD VALUE: the statement
 // names a type that no table owns, so the facts carry the type's schema and
@@ -40,7 +40,7 @@ func enumTypeFacts(ctx context.Context, pool *pgxpool.Pool, st statement.Stateme
 // attempt that confirms before the commit that the label went to that
 // type.
 func addEnumValue(ctx context.Context, pool *pgxpool.Pool, st statement.Statement, opts Options, step int, logger *slog.Logger) (verdict.Verdict, error) {
-	if err := rejectTableAcks(opts); err != nil {
+	if err := RejectTypeStatementAcks(st, opts); err != nil {
 		return verdict.Verdict{}, err
 	}
 	canonical, err := statement.Canonical(st.SQL())
@@ -92,23 +92,38 @@ func addEnumValue(ctx context.Context, pool *pgxpool.Pool, st statement.Statemen
 	}, nil
 }
 
-// rejectTableAcks refuses every acknowledgement that names a table for an
-// ALTER TYPE ... ADD VALUE, which names a type, never runs through
-// copy-and-swap, and discards nothing.
-func rejectTableAcks(opts Options) error {
+// RejectTypeStatementAcks refuses, for a statement that names a type, every
+// acknowledgement that names a table, as the apply does before it runs the
+// statement; a dry run calls it to end in the same error. Any other
+// statement passes.
+func RejectTypeStatementAcks(st statement.Statement, opts Options) error {
+	switch st.Kind() {
+	case statement.KindAddEnumValue:
+		return rejectTableAcks(opts, "adding an enum value")
+	case statement.KindCreateEnumType:
+		return rejectTableAcks(opts, "creating an enum type")
+	}
+	return nil
+}
+
+// rejectTableAcks refuses every acknowledgement that names a table for a
+// statement that names a type (ALTER TYPE ... ADD VALUE, CREATE TYPE ... AS
+// ENUM), which never runs through copy-and-swap and discards nothing. what
+// names the operation, such as "adding an enum value".
+func rejectTableAcks(opts Options, what string) error {
 	switch {
 	case opts.Force != "":
 		return fmt.Errorf("%w: force names a table, and this statement names a type; nothing was executed",
 			ErrEnumValueAcknowledgement)
 	case opts.CopySwap.Restart != "":
-		return fmt.Errorf("%w: adding an enum value never runs through copy-and-swap; nothing was executed",
-			ErrEnumValueAcknowledgement)
+		return fmt.Errorf("%w: %s never runs through copy-and-swap; nothing was executed",
+			ErrEnumValueAcknowledgement, what)
 	case opts.CopySwap.BlockWrites != "":
-		return fmt.Errorf("%w: block-writes names a table to fence, and adding an enum value never runs through copy-and-swap; nothing was executed",
-			ErrEnumValueAcknowledgement)
+		return fmt.Errorf("%w: block-writes names a table to fence, and %s never runs through copy-and-swap; nothing was executed",
+			ErrEnumValueAcknowledgement, what)
 	case opts.AllowDestructive != "":
-		return fmt.Errorf("%w: allow-destructive names a table, and adding an enum value discards nothing; nothing was executed",
-			ErrEnumValueAcknowledgement)
+		return fmt.Errorf("%w: allow-destructive names a table, and %s discards nothing; nothing was executed",
+			ErrEnumValueAcknowledgement, what)
 	}
 	return nil
 }

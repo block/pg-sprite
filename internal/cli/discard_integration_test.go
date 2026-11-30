@@ -145,16 +145,7 @@ func (f discardFixture) row(t *testing.T) (checkpoint.Checkpoint, bool) {
 // the name.
 func (f discardFixture) relationPresent(t *testing.T, name string) bool {
 	t.Helper()
-	var present bool
-	require.NoError(t, f.pool.QueryRow(t.Context(), `
-		SELECT EXISTS (
-			SELECT 1
-			FROM pg_catalog.pg_class c
-			JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-			WHERE n.nspname = $1
-			  AND c.relname = $2
-		)`, f.schema, name).Scan(&present))
-	return present
+	return relationInSchema(t, f.pool, f.schema, name)
 }
 
 // insertOrder writes one row to the source, returning the server's error.
@@ -170,14 +161,7 @@ func (f discardFixture) insertOrder(t *testing.T, id int) error {
 // once its swap committed.
 func (f discardFixture) qtyType(t *testing.T) string {
 	t.Helper()
-	var typ string
-	require.NoError(t, f.pool.QueryRow(t.Context(), `
-		SELECT data_type
-		FROM information_schema.columns
-		WHERE table_schema = $1
-		  AND table_name = 'orders'
-		  AND column_name = 'qty'`, f.schema).Scan(&typ))
-	return typ
+	return qtyTypeInSchema(t, f.pool, f.schema)
 }
 
 // assertSourceUntouched checks that orders still has the shape and the

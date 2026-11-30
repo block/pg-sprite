@@ -17,6 +17,7 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -51,6 +52,14 @@ const quarantinePrefix = "pgsprite_abandoned_"
 // renamed to before it is dropped.
 func quarantineName(oid uint32) string {
 	return quarantinePrefix + strconv.FormatUint(uint64(oid), 10)
+}
+
+// IsQuarantinedIndex reports whether index is a name the recovery gives an
+// abandoned entry it is about to drop. Such an entry is pg-sprite's own
+// debris, so a caller that reports a table's invalid indexes can leave it
+// out: the recovery that renamed it drops it.
+func IsQuarantinedIndex(index string) bool {
+	return strings.HasPrefix(index, quarantinePrefix)
 }
 
 // DroppedIndex records one abandoned invalid index the recovery removed.

@@ -15,6 +15,7 @@ package schemadiff
 import (
 	"math"
 	"slices"
+	"strings"
 
 	"github.com/block/pg-sprite/pkg/statement"
 )
@@ -224,9 +225,15 @@ type Constraint struct {
 	InitiallyDeferred bool `json:"-"`
 	// NotValid reports a check or foreign-key constraint the server has not
 	// validated (pg_constraint.convalidated is false), which Def ends with
-	// " NOT VALID". Only a live table carries one: CREATE TABLE ignores NOT
-	// VALID, so a desired constraint is always validated.
+	// " NOT VALID". Only a live table carries one: a desired constraint
+	// declared NOT VALID carries DeclaredNotValid instead.
 	NotValid bool `json:"-"`
+	// DeclaredNotValid reports a desired check or foreign-key constraint the
+	// file declares NOT VALID, and Def is its definition validated. A live
+	// constraint with that definition matches it whether or not the server
+	// has validated it, and the plan adds it NOT VALID without validating
+	// it. Only a desired model carries one.
+	DeclaredNotValid bool `json:"-"`
 	// ReferencesOtherSchema reports a foreign key whose referenced table is
 	// in another schema than the table's own. Def prints such a reference
 	// unqualified when that schema is on the introspection search_path
@@ -295,6 +302,12 @@ type Index struct {
 	// dependency on the index, so the index cannot be dropped while one
 	// remains. Only a live model carries them.
 	ReferencedBy []IncomingForeignKey `json:"-"`
+}
+
+// Unique reports whether the index enforces uniqueness, as its
+// server-decompiled definition states.
+func (ix Index) Unique() bool {
+	return strings.HasPrefix(ix.Def, "CREATE UNIQUE INDEX ")
 }
 
 // ReplicaIdentityKeys is what the replica identity indexes of a table are

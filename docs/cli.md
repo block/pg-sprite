@@ -371,10 +371,20 @@ privileges of the role the dry run connects as, so preview as the role that
 runs the change. The dry run does not dial the route's lock session or check
 the pool's size; the run does both before its preflight. `--force` and
 `--accept-blocking` stay refused with `--dry-run`, which reports the plan
-without the override. `migrate --desired --dry-run` refuses `--free-disk`,
-`--slot-lag-ceiling`, `--cutover-attempts`, and `--keep-old`: it previews the plan without the
-route's preflight, which the run makes for each copy-and-swap statement when
-it reaches it.
+without the override. `migrate --desired --dry-run` takes `--copy-and-swap`,
+`--free-disk`, `--slot-lag-ceiling`, `--cutover-attempts`, and `--keep-old` too, and
+makes the check the run makes before any planned statement runs: the route's preflight,
+once, against the live table, writing nothing. A refusal there ends the dry
+run in the run's own whole-plan refusal, exit 2, with every shape cause listed.
+The run reads the preflight again when it reaches each copy-and-swap
+statement, against the table the statements planned before it leave; the dry
+run cannot read that table, so the plan's note on such a statement says the
+preflight is checked again at execution time. For a table a copy-and-swap run
+is stopped on, the preflight reads the leftover shadow table's size, which
+waits up to `--lock-timeout` for a session altering that shadow. Without
+`--free-disk`, `migrate --desired --dry-run --copy-and-swap` on a plan that
+copies ends in `copy-and-swap-disk-headroom`, exit 2, as the run does, so a
+pipeline that gates on the dry run passes it the `--free-disk` the run takes.
 
 ```console
 $ pg-sprite migrate --copy-and-swap --free-disk 10GiB --alter "ALTER TABLE orders ALTER COLUMN user_id TYPE bigint"
@@ -389,9 +399,10 @@ Without `--copy-and-swap` the same command is refused with
 carry is refused the same way, with every shape the table has listed in one
 refusal (`causes` in `--json`), each with the objects behind it and what to do
 next; `migrate --desired --json` carries the same `causes` on a plan it refuses
-whole for the table's shape. A live run refused for its shape also lists the
-server settings it would be refused for once the shape passes, such as
-`wal_level`, marked `"advisory": true`
+whole for the table's shape. A live run refused for its shape, and a
+`migrate --desired` plan refused for it, also list the server settings the run
+would be refused for once the shape passes, such as `wal_level`, marked
+`"advisory": true`
 ([copy-and-swap.md](copy-and-swap.md#what-each-run-needs)).
 A live run needs `wal_level=logical`;
 `--block-writes SCHEMA.TABLE` runs without it by blocking the table's writes
@@ -522,6 +533,18 @@ plan:
 
 fingerprint:
   sha256:6f0c1d52e9b3a7a48d1e5c0b92f4a7d3e8c6b1a09d2f7e4c3b5a8d6e1f0c9b2a
+
+diff:
+  nothing was executed
+
+sql:
+  re-run with --sql to print the plan as an executable SQL script
+
+apply:
+  pg-sprite migrate --schema public --desired schema/orders.sql --expect-fingerprint sha256:6f0c1d52e9b3a7a48d1e5c0b92f4a7d3e8c6b1a09d2f7e4c3b5a8d6e1f0c9b2a
+  runs the plan in order, refusing blocking forms and substituting safer
+  online sequences, then plans again to confirm nothing is left; the pin
+  refuses, executing nothing, a plan that changed since this review
 ```
 
 `diff` changes nothing: it builds the file in a scratch schema inside a
@@ -530,10 +553,26 @@ transaction it always rolls back, and compares that with the live table.
 [execute-and-introspect.md](execute-and-introspect.md) explains why it asks
 PostgreSQL rather than parsing the file itself.
 
+`migrate --desired schema/orders.sql --dry-run` prints the same report, closed
+by `dry-run:` instead of `diff:`. The `apply:` line is the command that runs
+the reviewed plan, with the file and schema flags you passed. It names the
+file by its absolute path, so the line runs from any directory, and quotes
+each word for a POSIX shell (sh, bash, zsh). It carries no connection flags,
+so pass the ones you used again: `--url` and `--ca-cert`, unless they come
+from `PGSPRITE_URL` and `PGSPRITE_CA_CERT`, and `--lock-timeout` and
+`--statement-timeout`, which otherwise take their defaults. A plan that
+drops something also needs `--allow-destructive`, and one that routes a
+statement to copy-and-swap also needs `--copy-and-swap` and `--free-disk`;
+the report names those flags rather than adding them to the command. A plan
+that does both is refused by every run, so the report ends in that refusal
+instead of a command: make the drop alone first, then the other change. A dry
+run that already took `--copy-and-swap` and ran the route's preflight ends in
+`re-run without --dry-run` instead, since its own command line is the run.
+
 ### Apply the file
 
 ```console
-$ pg-sprite migrate --desired schema/orders.sql
+$ pg-sprite migrate --schema public --desired schema/orders.sql --expect-fingerprint sha256:6f0c1d52e9b3a7a48d1e5c0b92f4a7d3e8c6b1a09d2f7e4c3b5a8d6e1f0c9b2a
 executed natively
   table:     public.orders
   statement: ALTER TABLE public.orders ADD COLUMN status text DEFAULT ('new'::text) NOT NULL
@@ -541,7 +580,7 @@ executed natively
 executed natively
   table:     public.orders
   statement: CREATE INDEX orders_user_id_idx ON public.orders USING btree (user_id)
-  detail:    the submitted form blocks; pg-sprite ran the safer native sequence instead — all 1 steps committed
+  detail:    the submitted form blocks; pg-sprite ran the safer native sequence instead — its 1 step committed
   executed as:
     1. CREATE INDEX CONCURRENTLY orders_user_id_idx ON public.orders USING btree (user_id)
 executed-natively: converged: all 2 planned statements committed and a fresh plan is empty
@@ -1165,7 +1204,7 @@ and row, checksum, and catch-up counters directly; that snapshot is the
 $ pg-sprite migrate --dry-run --json --alter "ALTER TABLE orders ADD COLUMN ref text UNIQUE" > plan.json; echo $?
 2
 $ jq -c '{format_version, table, disposition}' plan.json
-{"format_version": 43,"table":"orders","disposition":"rewrite-required"}
+{"format_version": 45,"table":"orders","disposition":"rewrite-required"}
 ```
 
 The exit code answers the question a pipeline asks first, without parsing

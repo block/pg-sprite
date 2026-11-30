@@ -104,6 +104,41 @@ func TestDesiredEnumTypeFileRefusesADroppedLabel(t *testing.T) {
 	assert.Equal(t, []string{"new", "paid"}, live.Labels, "nothing was added")
 }
 
+// An enum type file planned against a schema that does not exist, as a
+// mistyped --schema names, is refused by diff and by migrate --desired as a
+// schema the environment must supply, with exit 2, rather than planned as a
+// create the apply cannot run. Nothing is created.
+func TestDesiredEnumTypeFileRefusesAMissingSchema(t *testing.T) {
+	url := testutil.StartPostgres(t)
+	pool, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: url})
+	require.NoError(t, err)
+	t.Cleanup(pool.Close)
+	missing := testutil.NewSchema(t, pool) + "_missing"
+	const file = "CREATE TYPE order_status AS ENUM ('new', 'paid');\n"
+
+	diff := newDiffCmd(t, url, missing, file)
+	diff.JSON = true
+	var out strings.Builder
+	require.ErrorIs(t, diff.run(t.Context(), &out), verdict.ErrRefused)
+	var v verdict.Verdict
+	require.NoError(t, json.Unmarshal([]byte(out.String()), &v), out.String())
+	assert.Equal(t, verdict.OutcomeRefused, v.Outcome)
+	assert.Equal(t, verdict.ClassEnvironmental, v.Class)
+	assert.Equal(t, verdict.ReasonUnsupportedStatement, v.Reason)
+	assert.Contains(t, v.Detail, "schema "+missing+" does not exist")
+
+	for _, dryRun := range []bool{true, false} {
+		cmd := desiredCommand(t, url, missing, file)
+		cmd.DryRun = dryRun
+		out.Reset()
+		require.ErrorIs(t, cmd.run(t.Context(), &out), verdict.ErrRefused, "dry run %t", dryRun)
+		assert.Contains(t, out.String(), "schema "+missing+" does not exist", "dry run %t", dryRun)
+	}
+	var exists bool
+	require.NoError(t, pool.QueryRow(t.Context(), "SELECT EXISTS (SELECT FROM pg_namespace WHERE nspname = $1)", missing).Scan(&exists))
+	assert.False(t, exists)
+}
+
 // migrate --desired --dry-run on an enum type file prints the plan diff
 // prints for the same file and adds nothing. A file the type cannot
 // converge onto is refused at planning with the refusal verdict and exit 2,
