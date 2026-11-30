@@ -28,7 +28,9 @@ import (
 // after its swap commits: when the run saves cutover, a second session
 // takes the checkpoint row FOR UPDATE and holds it, so the swap commits
 // and the done save then fails on its lock timeout, leaving the row in
-// cutover. KeepOld keeps the retained source on the volume, so the run the
+// cutover. Only the fixture's own row is held: the checkpoint table may be
+// shared with other tests, whose saves would wait out the same lock
+// timeout. KeepOld keeps the retained source on the volume, so the run the
 // test makes next has the old table to drop.
 func (f copySwapFixture) crashAfterSwap(t *testing.T, st statement.Statement, opts Options) {
 	t.Helper()
@@ -46,7 +48,9 @@ func (f copySwapFixture) crashAfterSwap(t *testing.T, st statement.Statement, op
 		_, err = tx.Exec(ctx, `
 			SELECT 1
 			FROM pgsprite.pgsprite_checkpoint
-			FOR UPDATE`)
+			WHERE schema_name = $1
+				AND table_name = 'orders'
+			FOR UPDATE`, f.schema)
 		return err
 	}
 	v, err := Run(t.Context(), f.pool, st, opts)

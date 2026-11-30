@@ -30,7 +30,9 @@ import (
 // The crash is a real one at the done save: when the first run saves
 // cutover, a second session takes the checkpoint row FOR UPDATE and holds
 // it, so the swap commits and the done save then fails on its lock
-// timeout, leaving the row in cutover.
+// timeout, leaving the row in cutover. Only the test's own row is held: the
+// checkpoint table may be shared with other tests, whose saves would wait
+// out the same lock timeout.
 func TestRunFinishesACommittedSwapOnATightVolume(t *testing.T) {
 	f := newCopySwapFixture(t)
 	f.createOrders(t)
@@ -53,7 +55,9 @@ func TestRunFinishesACommittedSwapOnATightVolume(t *testing.T) {
 		_, err = tx.Exec(ctx, `
 			SELECT 1
 			FROM pgsprite.pgsprite_checkpoint
-			FOR UPDATE`)
+			WHERE schema_name = $1
+				AND table_name = 'orders'
+			FOR UPDATE`, f.schema)
 		return err
 	}
 	v, err := Run(t.Context(), f.pool, st, first)
