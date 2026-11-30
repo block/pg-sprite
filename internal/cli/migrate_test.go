@@ -210,7 +210,7 @@ func TestCopySwapFlagsWireIntoEnginePolicy(t *testing.T) {
 	t.Run("accepts the run's copy-and-swap flags with --dry-run", func(t *testing.T) {
 		for _, run := range [][]string{
 			{"--copy-and-swap", "--free-disk=1GiB", "--keep-old", "--block-writes=public.t"},
-			{"--copy-and-swap", "--free-disk=1GiB", "--slot-lag-ceiling=2GiB", "--keep-old"},
+			{"--copy-and-swap", "--free-disk=1GiB", "--slot-lag-ceiling=2GiB", "--cutover-attempts=2", "--keep-old"},
 			{"--copy-and-swap", "--free-disk=1GiB", "--keep-old", "--block-writes=public.t", "--restart=public.t"},
 		} {
 			c := New("test")
@@ -234,7 +234,7 @@ func TestCopySwapFlagsWireIntoEnginePolicy(t *testing.T) {
 	// preflight, which the run makes per statement against the table the
 	// statements before it leave, so the flags the preflight reads would
 	// claim a check the preview never made.
-	for _, flag := range []string{"--free-disk=1GiB", "--slot-lag-ceiling=2GiB", "--keep-old"} {
+	for _, flag := range []string{"--free-disk=1GiB", "--slot-lag-ceiling=2GiB", "--cutover-attempts=2", "--keep-old"} {
 		t.Run("rejects "+flag+" with --desired --dry-run", func(t *testing.T) {
 			desired := filepath.Join(t.TempDir(), "t.sql")
 			require.NoError(t, os.WriteFile(desired, []byte("CREATE TABLE t (c bigint);\n"), 0o600))

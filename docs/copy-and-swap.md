@@ -17,6 +17,7 @@ choose, what each needs, and how to stop, resume, and start over. The design is 
 - [What each run needs](#what-each-run-needs)
 - [Free disk space](#free-disk-space)
 - [Slot lag ceiling](#slot-lag-ceiling)
+- [Cutover lock budget](#cutover-lock-budget)
 - [Run it](#run-it)
 - [Stop, resume, and start over](#stop-resume-and-start-over)
 
@@ -42,8 +43,8 @@ $ pg-sprite migrate --free-disk 1GiB --json \
 }
 ```
 
-The other route flags — `--free-disk`, `--slot-lag-ceiling`, `--block-writes`, `--keep-old`,
-`--restart` — open nothing on their own; they govern a run that `--copy-and-swap` has opened.
+The other route flags — `--free-disk`, `--slot-lag-ceiling`, `--cutover-attempts`,
+`--block-writes`, `--keep-old`, `--restart` — open nothing on their own; they govern a run that `--copy-and-swap` has opened.
 `--dry-run` takes the flag as the run does: without it, the dry run ends in this same refusal
 verdict and exit 2, so a check on the dry run never passes a change its run refuses. With it,
 `migrate --alter --dry-run` takes the other route flags as the run does too and runs the
@@ -53,8 +54,8 @@ or a role without the route's privileges ends the dry run in the run's own refus
 exit 2, and otherwise it prints the plan the run executes, whose `apply:` line is the same
 command without `--dry-run`. So the run's command line with `--dry-run` added previews that
 run, and a pipeline keeps one command line for both. `migrate --desired --dry-run` previews
-the plan without the route's preflight, so it refuses `--free-disk`, `--slot-lag-ceiling`, and
-`--keep-old`. With
+the plan without the route's preflight, so it refuses `--free-disk`, `--slot-lag-ceiling`,
+`--cutover-attempts`, and `--keep-old`. With
 `--desired`, a derived plan that routes any statement to copy-and-swap is refused whole,
 native statements included, unless the flag is set. `--force` keeps its meaning: it runs the
 statement natively, bypassing the route and this gate alike.
@@ -101,7 +102,10 @@ Both:
   [copy-and-swap row in limitations.md](limitations.md) lists, such as foreign keys,
   triggers, dependent views, or partitioning. The preflight refuses anything else with a
   typed `copy-and-swap-refused` cause before it builds anything;
-- the privileges in [engine-role.md](engine-role.md) for tier 3;
+- the privileges in [engine-role.md](engine-role.md) for tier 3, including those the swap needs
+  on the table's extended-statistics objects and `USAGE` and `CREATE` on the table's schema
+  for the table's owner itself: the shadow is built as the owner, so a grant to the engine
+  role alone is refused as `insufficient-privileges` with the owner's `GRANT`;
 - `--free-disk`, described next.
 
 A table with several shapes copy-and-swap doesn't carry is refused once, with all of them.
@@ -146,8 +150,32 @@ No next step asks you to drop a trigger, foreign key, publication, policy, or vi
 run: the application would lose what it does while the copy runs. The shapes you can change
 safely are a missing primary key, which you add online as [primary-keys.md](primary-keys.md)
 shows, and a replica identity of `NOTHING`, which `ALTER TABLE ... REPLICA IDENTITY DEFAULT`
-fixes. The environment checks below run only once the table's shape passes, so a
-table refused for its shape can still be refused for its environment on the next run.
+fixes.
+
+The environment checks below run only once the table's shape passes, because they take the
+shape's proof as input. So that a table refused for its shape does not learn on the next run
+that the server needs a restart, a live run refused for its shape also previews the
+environment checks that need no proof: logical decoding (`wal_level`), a replication slot
+another database or a physical slot holds under the name the run would use, and free
+replication slots and WAL senders. Each problem the preview finds is listed after the
+shape causes, under its usual environment cause, with `"advisory": true`:
+
+```json
+    {
+      "cause": "copy-and-swap-logical-decoding-unavailable",
+      "class": "environmental",
+      "detail": "wal_level is replica; set wal_level = logical (a restart-only setting)",
+      "next_step": "set wal_level = logical, which takes effect only after a server restart, or run the change with the table's writes blocked, which decodes no WAL; this is a preview: the full environment check runs once the table's shape passes",
+      "advisory": true
+    }
+```
+
+The preview reads server settings and the replication views only, so it takes no lock on the
+table. It leaves out the disk check, which reads the table's size (a read that locks the
+table) and what a stopped run already holds (a read that locks the shadow). An offline run
+(`--block-writes`) needs none of the previewed facts, so it gets no preview. The preview
+decides nothing: once the shape passes, the full environment check runs as below and may
+still refuse, for disk headroom or a setting that changed in between.
 
 Live runs also need logical decoding. Without it, a live run is refused before anything is built:
 
@@ -282,6 +310,42 @@ What to do for each cause, including how to find a transaction holding the WAL a
 resume with a higher ceiling, is the runbook's
 [The run stopped at the ceiling](replication-slots.md#the-run-stopped-at-the-ceiling).
 
+## Cutover lock budget
+
+The swap takes a brief `ACCESS EXCLUSIVE` lock on the table and its shadow. pg-sprite never
+queues that lock behind a reader or writer: each attempt first waits, outside the lock queue,
+for every transaction that holds the table to finish, then requests the lock under
+`lock_timeout`, so the application waits behind the request for at most that long. An attempt
+that finds the table still held, or whose lock request times out, gives way and tries again
+after a backoff of half a second, then one second, and so on. A live run first waits outside
+the queue for the whole budget, its stream still applied, before it ends its stream and swaps.
+
+Two flags set the budget:
+
+- `--cutover-attempts N` (`CopySwapOptions.CutoverLockAttempts`): how many attempts the
+  swap makes, from 1 to 10; 5 unless set.
+- `--lock-timeout` (`CopySwapOptions.CutoverLockTimeout`): how long each attempt waits outside
+  the queue and then in it; 3s unless set. It is the same lock budget the native steps run
+  under, so one flag says how long the application may wait behind any lock request
+  pg-sprite makes. With `--copy-and-swap` it must be shorter than 15s, whatever the
+  statement routes to: the swap waits for the table's lock and the shadow's in one statement
+  under a 30s statement timeout, and two waits that overrun it end the run with no retry.
+
+A reader or writer that holds the table through the cutover stops the run after about the
+attempts times the lock timeout, plus the backoffs between them: 5 × 3s + 5s = 20s with the
+defaults, 2 × 1s + 0.5s = 2.5s with `--cutover-attempts 2 --lock-timeout 1s`. The run stops
+with a failed verdict (exit 1) whose `code` is `budget-lock-exceeded` and whose detail names
+the backend that held the table; nothing was swapped, and the shadow, the saved progress, and
+the run's slot or fence stay, so running the same command again once that transaction has
+ended resumes the run and finishes the swap. Lower the budget to give way sooner on a hot table
+whose readers cannot tolerate even a short stall; raise it to wait longer on a busy one whose
+long reports keep outlasting the default. Raising it has a cost at both ends. At the largest
+values allowed, 10 attempts of just under 15s, a reader that never lets go holds the run for
+about 172s before it stops; a `--block-writes` run keeps the table's writes blocked for all of
+that and after the stop, until the same command runs again; and on a live run each lock
+request that does queue stalls the application behind it for up to `--lock-timeout`. The
+budget is a property of each run, not of the saved progress: a resume may pass a different one.
+
 ## Run it
 
 ```sh
@@ -399,6 +463,19 @@ tables an orchestrator expects schema files to account for
 ([how a host hides them](schemabot-integration.md#the-engines-own-tables-in-a-hosts-table-listing)).
 Treat `_pgsprite_` as a reserved prefix: a table of your own named in exactly that shape is
 treated as the engine's too.
+
+The new table keeps the names the old one's indexes, constraints, and extended-statistics
+objects had, and each statistics object stays in its own schema, which can differ from the
+table's: `CREATE STATISTICS` without a schema puts the object in the first schema on the
+`search_path`. A kept old table's indexes and statistics objects carry derived
+`_pgsprite_…_old_…` names, each statistics object in the schema it was in.
+
+The swap renames and moves those statistics objects as the table's owner, so the owner must own
+each one and hold `USAGE` and `CREATE` on each one's schema, the table's own included. The
+preflight checks this before anything is built and refuses `insufficient-privileges` naming the
+object, its schema, and the exact `GRANT` or `ALTER STATISTICS … OWNER TO` to run, rather than
+letting the swap roll back after the whole copy; see
+[engine-role.md](engine-role.md#extended-statistics-at-the-swap).
 
 ## Stop, resume, and start over
 

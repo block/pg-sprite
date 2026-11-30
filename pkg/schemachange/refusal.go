@@ -153,9 +153,11 @@ const (
 	// under the user's name.
 	CauseIndexInvalid RefusalCause = "cutover-index-invalid"
 	// CauseNameTaken means a name cutover must assign is already worn
-	// (D8): a derived _old name by a relation or statistics object in the
-	// schema, or a source dependent's name by a shadow constraint that is
-	// not the one being renamed to it.
+	// (D8): a derived _old name by a relation in the table's schema or by
+	// a statistics object in the schema the object it names lives in, the
+	// shadow name of a statistics copy the swap moves into another schema
+	// by an object already there, or a source dependent's name by a shadow
+	// constraint that is not the one being renamed to it.
 	CauseNameTaken RefusalCause = "cutover-name-taken"
 	// CauseSwapMismatch means the catalog, re-read inside the swap
 	// transaction after the renames and handoffs, does not show what the
@@ -215,6 +217,10 @@ const (
 	// run cannot resume; it is started over (RunOptions.Restart) or
 	// discarded (Runner.Discard). Nothing is written, and the refusal
 	// wraps a *StandingRunError naming what the stopped run leaves.
+	// Runner.DiscardGone refuses with it too when no relation bears the
+	// row's table name but the source, by the OID the row's proof records,
+	// stands under another name: it was renamed or moved, not dropped, and
+	// keeps whatever the run left on it. Nothing is dropped.
 	CauseResumeSourceChanged RefusalCause = "resume-source-changed"
 	// CauseResumeRowDecoding means the checkpoint row handed to a resume
 	// is one neither kind of run writes (ST-3): it names a slot without a

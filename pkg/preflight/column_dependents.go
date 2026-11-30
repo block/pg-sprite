@@ -39,8 +39,22 @@ type ColumnDependents struct {
 	// Triggers are the triggers whose UPDATE OF list or WHEN condition
 	// names the column, each rendered "trigger" ON "schema"."table", the
 	// form DROP TRIGGER takes. A trigger whose function reads the column
-	// records no dependency on it and does not block the change.
+	// records no dependency on it and does not block the change; it is
+	// named in TriggerReads instead.
 	Triggers DependentObjects
+	// TriggerReads are the triggers whose PL/pgSQL function reads the
+	// column as NEW.column or OLD.column, each rendered "trigger" ON
+	// "schema"."table" (function "schema"."function"() line N). PostgreSQL
+	// records no dependency for such a read, so it lets the change run,
+	// and the trigger then fails on every row it fires on.
+	TriggerReads DependentObjects
+	// UncheckedTriggers are the triggers whose function may read the
+	// column without the read being visible: a function in a language
+	// other than PL/pgSQL, or a PL/pgSQL body that runs dynamic SQL or
+	// passes the whole row to an expression. Each is rendered "trigger" ON
+	// "schema"."table" (function "schema"."function"() <why>), and every
+	// column of the trigger's table names it.
+	UncheckedTriggers DependentObjects
 	// Publications are the publications whose column list or row filter
 	// for the table names the column, each rendered "publication", the
 	// form ALTER PUBLICATION takes. A publication that publishes the
@@ -114,12 +128,17 @@ func ReadColumnDependents(ctx context.Context, pool *pgxpool.Pool, schema, table
 		return ColumnDependents{}, fmt.Errorf("read the views that read the views on %s: %w", name, err)
 	}
 	materialized = slices.Compact(slices.Sorted(slices.Values(append(materialized, readerMaterialized...))))
+	if err := addTriggerReads(ctx, pool, tables); err != nil {
+		return ColumnDependents{}, fmt.Errorf("read the trigger functions on %s: %w", name, err)
+	}
 	deps := ColumnDependents{
 		MaterializedViews:     materialized,
 		ViewReaders:           readers,
 		Views:                 newDependentObjects(),
 		Policies:              newDependentObjects(),
 		Triggers:              newDependentObjects(),
+		TriggerReads:          newDependentObjects(),
+		UncheckedTriggers:     newDependentObjects(),
 		Publications:          newDependentObjects(),
 		GeneratedColumns:      newDependentObjects(),
 		PartitionKeys:         newDependentObjects(),
@@ -141,6 +160,8 @@ func ReadColumnDependents(ctx context.Context, pool *pgxpool.Pool, schema, table
 		dependentView:         deps.Views,
 		dependentPolicy:       deps.Policies,
 		dependentTrigger:      deps.Triggers,
+		dependentTriggerRead:  deps.TriggerReads,
+		dependentUnchecked:    deps.UncheckedTriggers,
 		dependentPublication:  deps.Publications,
 		dependentGenerated:    deps.GeneratedColumns,
 		dependentPartitionKey: deps.PartitionKeys,
@@ -223,8 +244,10 @@ type dependentColumn struct {
 // dependentName names one dependent of a kind: a view or a partitioned
 // table by relation alone, a policy or a trigger by member and the table
 // it is defined on, a publication by member alone, and a generated column
-// by member and its table.
-type dependentName struct{ kind, schema, relation, member string }
+// by member and its table. A trigger whose function reads the column also
+// carries the function and the detail its rendering ends with: the body
+// lines that read the column, or why the body cannot be checked.
+type dependentName struct{ kind, schema, relation, member, function, detail string }
 
 // The kinds of dependent readDependentTree reports.
 const (
@@ -234,6 +257,8 @@ const (
 	dependentMaterializedView = "materialized-view"
 	dependentPolicy           = "policy"
 	dependentTrigger          = "trigger"
+	dependentTriggerRead      = "trigger-read"
+	dependentUnchecked        = "unchecked-trigger"
 	dependentPublication      = "publication"
 	dependentGenerated        = "generated"
 	dependentPartitionKey     = "partition-key"
@@ -545,7 +570,8 @@ func setDependents(into map[string][]string, column string, deps []dependentName
 		return
 	}
 	sorted := slices.SortedFunc(slices.Values(deps), func(a, b dependentName) int {
-		return cmp.Or(cmp.Compare(a.schema, b.schema), cmp.Compare(a.relation, b.relation), cmp.Compare(a.member, b.member))
+		return cmp.Or(cmp.Compare(a.schema, b.schema), cmp.Compare(a.relation, b.relation), cmp.Compare(a.member, b.member),
+			cmp.Compare(a.function, b.function), cmp.Compare(a.detail, b.detail))
 	})
 	sorted = slices.Compact(sorted)
 	out := make([]string, len(sorted))
@@ -560,9 +586,17 @@ func setDependents(into map[string][]string, column string, deps []dependentName
 // "schema"."table" for a policy and "trigger" ON "schema"."table" for a
 // trigger, the forms their DROP statements take, "publication" for a
 // publication, the form ALTER PUBLICATION takes, and
-// "schema"."table"."column" for a generated column.
+// "schema"."table"."column" for a generated column. A trigger whose
+// function reads the column is the trigger followed by its function and
+// the detail in parentheses.
 func (d dependentName) render() string {
 	switch d.kind {
+	case dependentTriggerRead, dependentUnchecked:
+		detail := "function " + d.function
+		if d.detail != "" {
+			detail += " " + d.detail
+		}
+		return pgx.Identifier{d.member}.Sanitize() + " ON " + pgx.Identifier{d.schema, d.relation}.Sanitize() + " (" + detail + ")"
 	case dependentPolicy, dependentTrigger:
 		return pgx.Identifier{d.member}.Sanitize() + " ON " + pgx.Identifier{d.schema, d.relation}.Sanitize()
 	case dependentGenerated:

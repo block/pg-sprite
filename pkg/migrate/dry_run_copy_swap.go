@@ -108,7 +108,7 @@ func AdmitCopySwapPreflight(ctx context.Context, pool *pgxpool.Pool, st statemen
 	if err == nil {
 		return verdict.Verdict{}, false, nil
 	}
-	v, err := copySwapPreflightVerdict(target, err)
+	v, err := copySwapRunPreflightVerdict(ctx, pool, target, opts.CopySwap, err)
 	if err != nil {
 		return verdict.Verdict{}, false, err
 	}

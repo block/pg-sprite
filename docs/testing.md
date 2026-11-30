@@ -718,7 +718,7 @@ same package cover the rest of it.
 | `pull`: per-table export, refuse-don't-guess shapes, create-only file writes, and the managed-table catalog query | [CLI pull](../internal/cli/pull_integration_test.go), [pkg/schemadiff](../pkg/schemadiff/managed_tables_integration_test.go) |
 | Capability matrix: YAML validity, tier rules, rendered page agreement, `capabilities --json` contract | [pkg/capabilities](../pkg/capabilities/capabilities_test.go), [CLI](../internal/cli/capabilities_test.go) |
 | Progress snapshots, the observer seam, and `CancelBuild` | [pkg/progress](../pkg/progress/progress_test.go) |
-| Copy-and-swap preflight: privilege, shape, and environment refusals | [pkg/preflight](../pkg/preflight/copy_swap_check_integration_test.go) |
+| Copy-and-swap preflight: privilege, shape, statistics access, and environment refusals | [pkg/preflight](../pkg/preflight/copy_swap_check_integration_test.go) |
 | Chunked copy: keyset chunks, the guarded never-overwriting chunk insert, the in-flight ledger, resume from the watermark | [pkg/copier](../pkg/copier/copier_integration_test.go), [chunker](../pkg/copier/chunker_test.go) |
 | Logical decoding and the slot lifecycle | [pkg/decode](../pkg/decode/stream_integration_test.go), [slots](../pkg/decode/slot_integration_test.go) |
 | Catch-up apply: buffer, flusher, and the stream consumer loop | [pkg/applier](../pkg/applier/catchup_integration_test.go), [flusher](../pkg/applier/flusher_integration_test.go) |

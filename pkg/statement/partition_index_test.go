@@ -106,25 +106,33 @@ func TestPartitionedIndexEditsRefuseUneditableStatements(t *testing.T) {
 	assert.NotErrorIs(t, err, statement.ErrNotCreateIndex)
 }
 
-// IndexKeyColumns names the key's plain columns in key order. An expression
-// key and an INCLUDE column are not key columns.
-func TestIndexKeyColumnsNamesThePlainKeyColumns(t *testing.T) {
+// IndexKeyElements names the key's plain columns in key order, each with the
+// collation and operator class it names as written. An expression key and an
+// INCLUDE column are not key columns.
+func TestIndexKeyElementsNamesThePlainKeyColumns(t *testing.T) {
 	tests := []struct {
 		name string
 		sql  string
-		want []string
+		want []statement.IndexKeyElement
 	}{
-		{"plain columns", "CREATE UNIQUE INDEX i ON app.events (id, ts)", []string{"id", "ts"}},
-		{"an expression key", "CREATE UNIQUE INDEX i ON app.events (id, lower(region))", []string{"id"}},
-		{"an include column", "CREATE UNIQUE INDEX i ON app.events (id) INCLUDE (ts)", []string{"id"}},
+		{"plain columns", "CREATE UNIQUE INDEX i ON app.events (id, ts)",
+			[]statement.IndexKeyElement{{Column: "id"}, {Column: "ts"}}},
+		{"an expression key", "CREATE UNIQUE INDEX i ON app.events (id, lower(region))",
+			[]statement.IndexKeyElement{{Column: "id"}}},
+		{"an include column", "CREATE UNIQUE INDEX i ON app.events (id) INCLUDE (ts)",
+			[]statement.IndexKeyElement{{Column: "id"}}},
+		{"a collation and an operator class", `CREATE UNIQUE INDEX i ON app.events (id, kind COLLATE "C" text_pattern_ops)`,
+			[]statement.IndexKeyElement{{Column: "id"}, {Column: "kind", Collation: []string{"C"}, Opclass: []string{"text_pattern_ops"}}}},
+		{"schema-qualified names", `CREATE UNIQUE INDEX i ON app.events (kind COLLATE pg_catalog."POSIX" app.kind_ops)`,
+			[]statement.IndexKeyElement{{Column: "kind", Collation: []string{"pg_catalog", "POSIX"}, Opclass: []string{"app", "kind_ops"}}}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := statement.IndexKeyColumns(tt.sql)
+			got, err := statement.IndexKeyElements(tt.sql)
 			require.NoError(t, err)
 			assert.Equal(t, tt.want, got)
 		})
 	}
-	_, err := statement.IndexKeyColumns("CREATE INDEX ON app.events (id)")
+	_, err := statement.IndexKeyElements("CREATE INDEX ON app.events (id)")
 	assert.ErrorIs(t, err, statement.ErrIndexUnnamed)
 }

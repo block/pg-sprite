@@ -778,6 +778,11 @@ func introspectConstraints(ctx context.Context, tx Querier, oid uint32, keyIndex
 		                             AND k.conkey OPERATOR(pg_catalog.@>) con.confkey
 		                             AND k.conkey OPERATOR(pg_catalog.<@) con.confkey),
 		       CASE WHEN con.contype OPERATOR(pg_catalog.=) 'f' THEN ref.relname::pg_catalog.text ELSE '' END,
+		       CASE WHEN con.contype OPERATOR(pg_catalog.=) 'f'
+		                 AND ref.relnamespace OPERATOR(pg_catalog.<>) own.relnamespace
+		            THEN (SELECT n.nspname::pg_catalog.text FROM pg_catalog.pg_namespace AS n
+		                  WHERE n.oid OPERATOR(pg_catalog.=) ref.relnamespace)
+		            ELSE '' END,
 		       ARRAY(SELECT a.attname::pg_catalog.text
 		             FROM pg_catalog.unnest(con.confkey) WITH ORDINALITY AS k(attnum, n)
 		             JOIN pg_catalog.pg_attribute AS a
@@ -797,13 +802,13 @@ func introspectConstraints(ctx context.Context, tx Querier, oid uint32, keyIndex
 	var cons []Constraint
 	for rows.Next() {
 		var c Constraint
-		var refTable string
+		var refTable, refSchema string
 		var refColumns []string
-		if err := rows.Scan(&c.Name, &c.Def, &c.ForeignKey, &c.Primary, &c.IndexDef, &c.Deferrable, &c.InitiallyDeferred, &c.NotValid, &c.IndexInvalid, &c.ReferencesOtherSchema, &c.SelfReferencesStandaloneIndex, &refTable, &refColumns); err != nil {
+		if err := rows.Scan(&c.Name, &c.Def, &c.ForeignKey, &c.Primary, &c.IndexDef, &c.Deferrable, &c.InitiallyDeferred, &c.NotValid, &c.IndexInvalid, &c.ReferencesOtherSchema, &c.SelfReferencesStandaloneIndex, &refTable, &refSchema, &refColumns); err != nil {
 			return nil, fmt.Errorf("scan constraint: %w", err)
 		}
 		if c.ForeignKey {
-			c.References = &ForeignKeyReference{Table: refTable, Columns: refColumns}
+			c.References = &ForeignKeyReference{Schema: refSchema, Table: refTable, Columns: refColumns}
 		}
 		if c.IndexDef != "" {
 			if c.IndexDef, err = statement.Qualify(c.IndexDef, ""); err != nil {

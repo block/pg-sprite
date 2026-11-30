@@ -220,3 +220,55 @@ func TestMigrateDryRunRefusesALiveCopySwapWithoutLogicalDecodingLikeTheRun(t *te
 	assert.Equal(t, verdict.Cause(preflight.CopySwapCauseLogicalDecodingUnavailable), dryRun.Cause)
 	assert.Equal(t, applied, dryRun, "the dry run reports the refusal the run reports")
 }
+
+// A trigger on orders is a shape the route refuses, and the shape is
+// checked before the environment, so on a server whose wal_level is
+// replica a live run is refused for the trigger. Beside it the run lists
+// the missing logical decoding that a preview of the environment found,
+// marked advisory, so the operator learns about the restart-only setting
+// in the same refusal. The same command line with --dry-run ends in that
+// same verdict, advisory cause included.
+func TestMigrateDryRunListsTheEnvironmentBesideAShapeRefusalLikeTheRun(t *testing.T) {
+	url := testutil.StartPostgresWithSettings(t, "wal_level=replica")
+	pool, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: url})
+	require.NoError(t, err)
+	t.Cleanup(pool.Close)
+	schema := testutil.NewSchema(t, pool)
+	_, err = pool.Exec(t.Context(), fmt.Sprintf(`
+		CREATE TABLE %s.orders (
+			id         bigint PRIMARY KEY,
+			qty        integer NOT NULL,
+			updated_at timestamptz
+		)`, schema))
+	require.NoError(t, err)
+	_, err = pool.Exec(t.Context(), fmt.Sprintf(`
+		CREATE FUNCTION %s.set_updated_at() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN
+			NEW.updated_at := now();
+			RETURN NEW;
+		END $$`, schema))
+	require.NoError(t, err)
+	_, err = pool.Exec(t.Context(), fmt.Sprintf(`
+		CREATE TRIGGER orders_set_updated_at
+			BEFORE UPDATE ON %[1]s.orders
+			FOR EACH ROW EXECUTE FUNCTION %[1]s.set_updated_at()`, schema))
+	require.NoError(t, err)
+	run := []string{
+		"--url", url, "--json",
+		"--copy-and-swap",
+		"--free-disk", "1GiB",
+		"--alter", fmt.Sprintf("ALTER TABLE %s.orders ALTER COLUMN qty TYPE bigint", schema),
+	}
+
+	dryRun, err := runVerdict(t, parseMigrateCommand(t, append(run, "--dry-run")...))
+	require.ErrorIs(t, err, verdict.ErrRefused)
+	applied, err := runVerdict(t, parseMigrateCommand(t, run...))
+	require.ErrorIs(t, err, verdict.ErrRefused)
+
+	assert.Equal(t, verdict.Cause(preflight.CopySwapCauseTriggers), dryRun.Cause, "the shape cause stays the verdict's own")
+	require.Len(t, dryRun.Causes, 2)
+	assert.False(t, dryRun.Causes[0].Advisory, "the shape check decided the trigger")
+	assert.Equal(t, verdict.Cause(preflight.CopySwapCauseLogicalDecodingUnavailable), dryRun.Causes[1].Cause)
+	assert.True(t, dryRun.Causes[1].Advisory, "a preview found it; the environment check did not run")
+	assert.Equal(t, applied, dryRun, "the dry run reports the refusal the run reports")
+}
