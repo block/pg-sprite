@@ -118,7 +118,7 @@ func TestRetryWhileSlotHeldEndsOnTheFirstCallNotRefusedAsHeld(t *testing.T) {
 	t.Run("refused twice, then executed", func(t *testing.T) {
 		var n, checks int
 		check := func(context.Context) error { checks++; return nil }
-		a, held, err := retryWhileSlotHeld(t.Context(), calls(&n, heldVerdict, heldVerdict, executed), check, time.Minute)
+		a, held, err := retryWhileSlotHeld(t.Context(), calls(&n, heldVerdict, heldVerdict, executed), check, heldRetryBackoff, time.Minute)
 		require.NoError(t, err)
 		assert.Equal(t, executed, a.verdict)
 		assert.Equal(t, 2, held.count)
@@ -129,7 +129,7 @@ func TestRetryWhileSlotHeldEndsOnTheFirstCallNotRefusedAsHeld(t *testing.T) {
 
 	t.Run("another refusal returns at once", func(t *testing.T) {
 		var n int
-		a, held, err := retryWhileSlotHeld(t.Context(), calls(&n, backlog), accept, time.Minute)
+		a, held, err := retryWhileSlotHeld(t.Context(), calls(&n, backlog), accept, heldRetryBackoff, time.Minute)
 		require.NoError(t, err)
 		assert.Equal(t, backlog, a.verdict)
 		assert.Zero(t, held.count)
@@ -140,7 +140,7 @@ func TestRetryWhileSlotHeldEndsOnTheFirstCallNotRefusedAsHeld(t *testing.T) {
 		var n int
 		rowChanged := errors.New("the refusal changed the checkpoint row")
 		reject := func(context.Context) error { return rowChanged }
-		_, held, err := retryWhileSlotHeld(t.Context(), calls(&n, heldVerdict, executed), reject, time.Minute)
+		_, held, err := retryWhileSlotHeld(t.Context(), calls(&n, heldVerdict, executed), reject, heldRetryBackoff, time.Minute)
 		require.ErrorIs(t, err, rowChanged)
 		assert.Equal(t, 1, held.count)
 		assert.Equal(t, 1, n, "no call after the rejected refusal")
@@ -148,10 +148,24 @@ func TestRetryWhileSlotHeldEndsOnTheFirstCallNotRefusedAsHeld(t *testing.T) {
 
 	t.Run("a slot held past the deadline", func(t *testing.T) {
 		var n int
-		_, held, err := retryWhileSlotHeld(t.Context(), calls(&n, heldVerdict), accept, 300*time.Millisecond)
+		_, held, err := retryWhileSlotHeld(t.Context(), calls(&n, heldVerdict), accept, heldRetryBackoff, 300*time.Millisecond)
 		require.ErrorIs(t, err, errSlotStillHeld)
 		assert.Equal(t, n, held.count, "every call was refused and counted")
 		assert.Greater(t, n, 1, "the host called again before the deadline")
+	})
+
+	// A backoff of zero is ready as soon as the select starts, as is a
+	// deadline already past, so every select below finds both ready and
+	// picks either. The host makes its first call and no other.
+	t.Run("no call starts once the deadline has passed", func(t *testing.T) {
+		noWait := func(int) time.Duration { return 0 }
+		for range 64 {
+			var n int
+			_, held, err := retryWhileSlotHeld(t.Context(), calls(&n, heldVerdict), accept, noWait, 0)
+			require.ErrorIs(t, err, errSlotStillHeld)
+			require.Equal(t, 1, n, "a call started after the deadline")
+			require.Equal(t, 1, held.count)
+		}
 	})
 }
 

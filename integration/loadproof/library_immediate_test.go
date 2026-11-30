@@ -217,18 +217,19 @@ func runRetryingWhileSlotHeld(ctx context.Context, h host, table testutil.Worklo
 		}
 		return nil
 	}
-	return retryWhileSlotHeld(ctx, call, afterRefusal, slotHeldRetryDeadline)
+	return retryWhileSlotHeld(ctx, call, afterRefusal, heldRetryBackoff, slotHeldRetryDeadline)
 }
 
-// retryWhileSlotHeld makes call, and makes it again after heldRetryBackoff
+// retryWhileSlotHeld makes call, and makes it again after backoff(retry)
 // while its verdict is a refusal as resume-slot-held, for at most
 // deadline. It returns the first call that was not refused that way, with
 // the retries before it. After each refused call afterRefusal checks what
 // the host requires of a refusal before it calls again. Its own error is
 // the host's: a call's error, a refused call afterRefusal rejects, or a
 // slot still held at the deadline, which wraps errSlotStillHeld. A call
-// in flight when the deadline passes runs to its end under ctx.
-func retryWhileSlotHeld(ctx context.Context, call func(context.Context) (attempt, error), afterRefusal func(context.Context) error, deadline time.Duration) (attempt, slotHeldRetries, error) {
+// in flight when the deadline passes runs to its end under ctx, and no
+// call starts after it.
+func retryWhileSlotHeld(ctx context.Context, call func(context.Context) (attempt, error), afterRefusal func(context.Context) error, backoff func(retry int) time.Duration, deadline time.Duration) (attempt, slotHeldRetries, error) {
 	began := time.Now()
 	retryCtx, cancel := context.WithTimeoutCause(ctx, deadline, fmt.Errorf("%w after %s", errSlotStillHeld, deadline))
 	defer cancel()
@@ -247,12 +248,17 @@ func retryWhileSlotHeld(ctx context.Context, call func(context.Context) (attempt
 		if err := afterRefusal(ctx); err != nil {
 			return a, held, fmt.Errorf("call refused as %s: %w", schemachange.CauseResumeSlotHeld, err)
 		}
-		backoff := time.NewTimer(heldRetryBackoff(held.count))
+		wait := time.NewTimer(backoff(held.count))
 		select {
 		case <-retryCtx.Done():
-			backoff.Stop()
+			wait.Stop()
+		case <-wait.C:
+		}
+		// The backoff and the deadline can both be ready when the select
+		// wakes, and select picks either, so the deadline is read again
+		// before another call starts.
+		if retryCtx.Err() != nil {
 			return a, held, fmt.Errorf("resume refused as %s %d times: %w", schemachange.CauseResumeSlotHeld, held.count, context.Cause(retryCtx))
-		case <-backoff.C:
 		}
 	}
 }

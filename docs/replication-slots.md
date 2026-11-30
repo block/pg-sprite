@@ -411,7 +411,9 @@ clean save:
   copies again from there. A run killed before its first save copies from the start.
 - **Resume the same way:** run the same command again. If the resume refuses with
   `resume-slot-held`, the old stream's server process has not exited yet. It ends within
-  `wal_sender_timeout` (60 seconds by default); run the command again then.
+  `wal_sender_timeout` (60 seconds by default); run the command again then. A server whose
+  `wal_sender_timeout` is `0` never ends it: end it yourself as
+  [Free the WAL](#free-the-wal-resume-drop-the-slot-or-start-over) says.
 
 ### After a failover
 
@@ -461,7 +463,9 @@ decisions as this page, from typed errors rather than the CLI's prose:
 - A lost slot is a `*decode.SlotLostError`, matched with `errors.Is(err, decode.ErrSlotLost)`;
   the next run reconciles.
 - A resume refused because the old stream still holds the slot carries the refusal cause
-  `schemachange.CauseResumeSlotHeld` (`resume-slot-held`); retry after `wal_sender_timeout`.
+  `schemachange.CauseResumeSlotHeld` (`resume-slot-held`); retry after `wal_sender_timeout`,
+  within a bound of your own, since a server whose `wal_sender_timeout` is `0` never ends the
+  old stream and an operator has to.
 - A resume refused because the slot already holds more unconfirmed WAL than the run's
   `SlotLagCeiling` carries `schemachange.CauseResumeSlotBacklog` (`resume-slot-backlog`) and
   wraps a `*schemachange.SlotBacklogError` with the slot, its `Unconfirmed` WAL, and the
