@@ -1,7 +1,6 @@
 package migrate
 
 import (
-	"context"
 	"testing"
 
 	"github.com/jackc/pgx/v5"
@@ -30,9 +29,7 @@ import (
 // The crash is a real one at the done save: when the first run saves
 // cutover, a second session takes the checkpoint row FOR UPDATE and holds
 // it, so the swap commits and the done save then fails on its lock
-// timeout, leaving the row in cutover. Only the test's own row is held: the
-// checkpoint table may be shared with other tests, whose saves would wait
-// out the same lock timeout.
+// timeout, leaving the row in cutover.
 func TestRunFinishesACommittedSwapOnATightVolume(t *testing.T) {
 	f := newCopySwapFixture(t)
 	f.createOrders(t)
@@ -43,25 +40,9 @@ func TestRunFinishesACommittedSwapOnATightVolume(t *testing.T) {
 	first := f.options()
 	first.CopySwap.KeepOld = true
 	var holder pgx.Tx
-	first.CopySwap.OnCheckpoint = func(ctx context.Context, cp checkpoint.Checkpoint) error {
-		if cp.Phase != checkpoint.PhaseCutover {
-			return nil
-		}
-		tx, err := f.pool.Begin(context.WithoutCancel(ctx))
-		if err != nil {
-			return err
-		}
-		holder = tx
-		_, err = tx.Exec(ctx, `
-			SELECT 1
-			FROM pgsprite.pgsprite_checkpoint
-			WHERE schema_name = $1
-				AND table_name = 'orders'
-			FOR UPDATE`, f.schema)
-		return err
-	}
+	first.CopySwap.OnCheckpoint = f.holdCheckpointRowAtCutover(t, &holder)
 	v, err := Run(t.Context(), f.pool, st, first)
-	require.Error(t, err, "the done save timed out on the held row")
+	requireDoneSaveTimedOut(t, err)
 	assert.Equal(t, verdict.OutcomeFailed, v.Outcome)
 	require.NotNil(t, holder)
 	require.NoError(t, holder.Rollback(t.Context()))
