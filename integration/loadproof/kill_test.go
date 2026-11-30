@@ -92,6 +92,20 @@ type killRun struct {
 	// CommittedWhileStopped is how many writes the load committed after a
 	// killed run died and before the next run started.
 	CommittedWhileStopped int `json:"committed_while_stopped,omitempty"`
+	// OutageKeysWritten is, for a copy killed after a save, the keys the
+	// harness updated or deleted at or below WatermarkAtKill after the kill
+	// and before the next run, each a write that changed a row.
+	OutageKeysWritten []int64 `json:"outage_keys_written,omitempty"`
+	// OutageWritesAtOrBelowWatermark is how many of OutageKeysWritten
+	// landed at or below WatermarkAtKill. Only the kept slot carries those
+	// into the new table, and checkOutageWritesAtOrBelow requires at least
+	// one.
+	OutageWritesAtOrBelowWatermark int `json:"outage_writes_at_or_below_watermark,omitempty"`
+	// LoadWritesAtOrBelowWatermark is how many of the load's writes the
+	// progress counter published after the kill landed at or below
+	// WatermarkAtKill. It is a diagnostic, not evidence: a write that
+	// committed just before the kill can be published after it.
+	LoadWritesAtOrBelowWatermark int `json:"load_writes_at_or_below_watermark,omitempty"`
 	// Outcome and Code are the verdict's, for the run that printed one.
 	Outcome string `json:"outcome,omitempty"`
 	Code    string `json:"code,omitempty"`
@@ -221,6 +235,10 @@ func TestLoadProofKill(t *testing.T) {
 	res.recordLoad(summary, atExit)
 
 	assertRowsConverged(t, ctx, pool, table, summary, swap, res)
+	excluded := excludedKeys(summary, swap)
+	for _, run := range res.Runs {
+		assert.NoError(t, checkOutageKeysJudged(run.OutageKeysWritten, excluded), "run %d", run.Run)
+	}
 	assertCatalogMatchesNative(t, pool, table, shape)
 	window := swapWindow{opened: w.MarkAt, closed: exited}
 	for _, f := range summary.Failures {
@@ -239,12 +257,16 @@ func TestLoadProofKill(t *testing.T) {
 // for at most release, for the server to let go of the dead run's slot —
 // a rerun that met it held would be refused as resume-slot-held — and for
 // the load to commit a few writes per worker, so the stopped interval
-// holds writes only the kept slot can carry into the new table. It records
-// every run in res as it ends and returns the shadow's OID and the last
-// slot wait, with an error when a kill did not land where it was aimed, a
-// rerun built another shadow or copied from below the killed copy's save,
-// or a wait ran out. An operator's interrupt fails the test at once, so
-// its cleanups run.
+// holds writes for the kept slot to decode. After a copy killed past a
+// save it also updates and deletes keys at or below that save itself
+// (writeAtOrBelow), and holds the interval to at least one of those writes
+// (checkOutageWritesAtOrBelow), since the resumed copy carries a write
+// above the save by itself. It records every run in res as it ends and
+// returns the shadow's OID and the last slot wait, with an error when
+// a kill did not land where it was aimed, a rerun built another shadow or
+// copied from below the killed copy's save, no write while the binary was
+// down landed at or below that save, or a wait ran out. An operator's
+// interrupt fails the test at once, so its cleanups run.
 func killAndRerun(t *testing.T, ctx, runCtx context.Context, c config, pool *pgxpool.Pool, store *checkpoint.Store, table testutil.WorkloadTable, load *testutil.LoadGenerator, release time.Duration, started time.Time, res *results) (uint32, time.Duration, error) {
 	t.Helper()
 	var (
@@ -292,7 +314,7 @@ func killAndRerun(t *testing.T, ctx, runCtx context.Context, c config, pool *pgx
 				return 0, 0, fmt.Errorf("run %d: %w", run.Run, err)
 			}
 		}
-		committedAtKill := load.Progress().Committed()
+		atKill := load.Progress()
 		// A backend of the dead binary still in a statement can yet commit
 		// a save, so the row is read once they have all left.
 		exitWait, err := waitForDeadRunBackends(runCtx, pool, deadRunBackendsDeadline(release))
@@ -323,11 +345,35 @@ func killAndRerun(t *testing.T, ctx, runCtx context.Context, c config, pool *pgx
 		shadow = run.ShadowOID
 		t.Logf("run %d killed in %s after %s; the row stands in %s; last verify progress %q", run.Run, run.KilledIn,
 			time.Duration(run.RunMillis)*time.Millisecond, run.RowPhase, run.VerifyProgressAtKill)
+		// The frontier is the save a killed copy left; a copy killed before
+		// its first save leaves none, and its rerun copies every key again.
+		var frontier *int64
+		if point == killMidCopy {
+			frontier = run.WatermarkAtKill
+		}
+		if point == killMidCopy && frontier == nil {
+			t.Logf("run %d: the copy was killed before its first save, so the outage is not held to a write at or below a save", run.Run)
+		}
+		if frontier != nil {
+			if run.OutageKeysWritten, err = writeAtOrBelow(runCtx, pool, table, *frontier); err != nil {
+				return 0, 0, fmt.Errorf("before run %d: %w", run.Run+1, err)
+			}
+		}
 		if waited, err = waitForSlotIdle(runCtx, pool, store, table, release); err != nil {
 			return 0, 0, fmt.Errorf("before run %d: %w", run.Run+1, err)
 		}
-		if run.CommittedWhileStopped, err = waitForStoppedWrites(runCtx, load, committedAtKill, stoppedWritesPerWorker*c.Workers); err != nil {
+		if run.CommittedWhileStopped, err = waitForStoppedWrites(runCtx, load, atKill.Committed(), stoppedWritesPerWorker*c.Workers); err != nil {
 			return 0, 0, fmt.Errorf("before run %d: %w", run.Run+1, err)
+		}
+		if frontier != nil {
+			if run.OutageWritesAtOrBelowWatermark, err = checkOutageWritesAtOrBelow(*frontier, run.OutageKeysWritten); err != nil {
+				return 0, 0, fmt.Errorf("before run %d: %w", run.Run+1, err)
+			}
+			var loadKeys []int64
+			for _, touch := range load.Snapshot().Touches[atKill.Touched:] {
+				loadKeys = append(loadKeys, touch.ID)
+			}
+			run.LoadWritesAtOrBelowWatermark = keysAtOrBelow(*frontier, loadKeys)
 		}
 	}
 	return shadow, waited, nil

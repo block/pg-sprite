@@ -99,9 +99,10 @@ const stoppedWritesDeadline = 30 * time.Second
 
 // waitForStoppedWrites waits until the load has committed at least want
 // writes beyond since, its count when the cancelled call returned, so the
-// interval in which no call runs holds writes that only the slot the
-// stopped run kept can carry into the new table. It returns how many the
-// load committed beyond since.
+// interval in which no call runs holds writes for the slot the stopped run
+// kept to decode. Only those at or below the stopped run's saved watermark
+// must reach the new table through the slot, which the load's random keys
+// do not ensure. It returns how many the load committed beyond since.
 func waitForStoppedWrites(ctx context.Context, load *testutil.LoadGenerator, since, want int) (int, error) {
 	giveUp := time.NewTimer(stoppedWritesDeadline)
 	defer giveUp.Stop()
