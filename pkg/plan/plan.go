@@ -102,7 +102,9 @@ import (
 // Version 43 added the online-attach execution contract and its part in the
 // fingerprint, which an ATTACH PARTITION ... FOR VALUES carries instead of
 // rewrite-required.
-const FormatVersion = 43
+// Version 44 added the create-enum-type change kind, which a plan for a
+// desired enum type file carries when the schema lacks the type.
+const FormatVersion = 44
 
 // Source identifies which front door derived the plan.
 type Source string

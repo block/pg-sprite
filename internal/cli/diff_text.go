@@ -31,8 +31,14 @@ const invalidIndexRunbookURL = "https://github.com/block/pg-sprite/blob/main/doc
 // typed reason alone does not carry. The plan's advisories — the invalid
 // indexes the diff observed and declined to drop — render as warnings after
 // the statements, with the typed kind as the rule code, so an empty plan
-// over a table carrying debris never reads as converged.
-func writeDiffText(out io.Writer, pal palette, report plan.Report) error {
+// over a table carrying debris never reads as converged. preflight is the
+// copy-and-swap policy a desired-state dry run ran the route's preflight
+// under, once against the live table as the run's admission does, or nil
+// when none ran, as for diff; with it, each copy-and-swap statement says
+// whether that reading is the one the run makes when it reaches the
+// statement — it is not once a statement planned before it changes the
+// table — and the policy is named as the imperative dry run names it.
+func writeDiffText(out io.Writer, pal palette, report plan.Report, preflight *copySwapRunFlags) error {
 	w := &stickyWriter{out: out, pal: pal}
 	if tableMissing(report) {
 		if report.Disposition == router.DispositionExecute {
@@ -57,7 +63,7 @@ func writeDiffText(out io.Writer, pal palette, report plan.Report) error {
 	}
 	steps, refused := 0, 0
 	for i, ps := range report.Statements {
-		s, r := writeStatementDiagnostics(w, i+1, ps, "pg-sprite migrate", report.Schema+"."+report.Table)
+		s, r := writeStatementDiagnostics(w, i+1, ps, "pg-sprite migrate", report.Schema+"."+report.Table, desiredPreflightRead(preflight, i))
 		steps += s
 		refused += r
 		if ps.Cause != "" {
@@ -65,6 +71,9 @@ func writeDiffText(out io.Writer, pal palette, report plan.Report) error {
 		}
 	}
 	writeAdvisoryDiagnostics(w, report.Advisories)
+	if preflight != nil && routesCopySwap(report) && !tableMissing(report) {
+		writeCopySwapRunFlags(w, report, *preflight)
+	}
 	w.entry("plan:")
 	w.printf("  %s — %s, %s to run, %d refused\n", targetText(report),
 		countNoun(len(report.Statements), "statement"), countNoun(steps, "step"), refused)
@@ -82,6 +91,13 @@ func writeDiffText(out io.Writer, pal palette, report plan.Report) error {
 	// the honest route.
 	if refused == 0 && steps > 0 && !tableMissing(report) {
 		w.entry("apply:")
+		if preflight != nil {
+			// The dry run admitted the plan under the run's own
+			// copy-and-swap flags, so the run is this command line without
+			// --dry-run.
+			w.printf("  re-run without --dry-run\n")
+			return w.err
+		}
 		w.printf("  run each statement via pg-sprite migrate --alter '…', which refuses\n")
 		w.printf("  blocking forms and substitutes safer online sequences\n")
 		if routesCopySwap(report) {
@@ -90,6 +106,21 @@ func writeDiffText(out io.Writer, pal palette, report plan.Report) error {
 		}
 	}
 	return w.err
+}
+
+// desiredPreflightRead is what the report knows of the copy-and-swap
+// route's preflight for the desired plan's statement at index i, given the
+// policy a dry run ran it under, or nil when none ran. Every statement of a
+// desired plan is on the one table it converges, so any statement planned
+// before i changes the table the run's own reading at i sees.
+func desiredPreflightRead(preflight *copySwapRunFlags, i int) copySwapPreflightRead {
+	if preflight == nil {
+		return copySwapPreflightNotRun
+	}
+	if i > 0 {
+		return copySwapPreflightAtRunTime
+	}
+	return copySwapPreflightRan
 }
 
 // writeAdvisoryDiagnostics renders each plan advisory as a warning whose

@@ -1914,6 +1914,11 @@ func classifyOp(op statement.Op, st statement.Statement, facts Facts, sql string
 		// can use the new label once the statement commits.
 		d.Route, d.Reason = RouteNative, ReasonMetadataOnly
 
+	case statement.OpCreateEnumType:
+		// Creating a type writes its catalog rows and locks nothing a
+		// session already uses: no table can use a type before it exists.
+		d.Route, d.Reason = RouteNative, ReasonMetadataOnly
+
 	default:
 		d.Route, d.Reason = RouteRefuse, ReasonUnsupportedOperation
 	}

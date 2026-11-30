@@ -20,11 +20,17 @@ func desiredRunRefusal(err error) (verdict.Refusal, bool) {
 }
 
 // desiredPlanRefusal classifies a planning error that refuses a desired
-// file before anything executes: a table shape the planner cannot build, or
-// a change the diff does not derive. ok is false for every other error.
+// file before anything executes: a table shape the planner cannot build, a
+// change the diff does not derive, or a schema that does not exist. ok is
+// false for every other error.
 func desiredPlanRefusal(err error) (verdict.Refusal, bool) {
 	if ref, ok := desiredShapeRefusal(err); ok {
 		return ref, true
+	}
+	// A schema that does not exist, as a mistyped --schema names, is one
+	// the environment must supply before anything can be planned in it.
+	if errors.Is(err, preflight.ErrSchemaNotFound) {
+		return verdict.Environmental(verdict.ReasonUnsupportedStatement), true
 	}
 	return unsupportedChangeRefusal(err)
 }

@@ -102,7 +102,9 @@ func TestPrintedVerdictErrorKeepsAnErrorWithoutAFailedVerdict(t *testing.T) {
 
 // A desired-state run whose statements all committed but whose
 // convergence check failed states the error in the result's detail, so
-// its error line points at the result and names the convergence status.
+// its error line points at the result. The text closing line prints the
+// outcome and the detail, not the convergence status, so the error line
+// names no code stdout does not show.
 func TestPrintedDesiredErrorPointsAnUnprovenConvergenceAtTheResult(t *testing.T) {
 	runErr := fmt.Errorf("%w; a rerun would plan: ALTER TABLE public.orders ADD COLUMN note text", migrate.ErrNotConverged)
 	result := migrate.DesiredResult{
@@ -114,8 +116,33 @@ func TestPrintedDesiredErrorPointsAnUnprovenConvergenceAtTheResult(t *testing.T)
 	}
 
 	err := printedDesiredError(result, runErr)
-	assert.Equal(t, "the schema change on public.orders failed (not-converged); the verdict on stdout says what happened and what to do next", err.Error())
+	assert.Equal(t, "the schema change on public.orders failed; the verdict on stdout says what happened and what to do next", err.Error())
 	assert.ErrorIs(t, err, migrate.ErrNotConverged)
+}
+
+// A refused desired-state result prints the refusal, not the run's
+// error, so even a detail that holds the error's text leaves the error as
+// it is: the pointer line is for a failure, and a refusal's exit code and
+// silence on stderr follow from the error itself.
+func TestPrintedDesiredErrorLeavesANonFailedResultAlone(t *testing.T) {
+	runErr := errors.New("the file was refused: a rename needs the expand-contract idiom")
+	result := migrate.DesiredResult{Outcome: verdict.OutcomeRefused, Detail: runErr.Error()}
+	assert.Same(t, runErr, printedDesiredError(result, runErr))
+}
+
+// A cancelled step's error ends in context.Canceled, whose few words a
+// detail can carry in prose about some other cause. A detail that holds
+// only the sentinel's text does not state the error, so the error line
+// keeps the full error, which says which step stopped.
+func TestPrintedVerdictErrorKeepsAnErrorWhoseOnlyMatchIsASentinel(t *testing.T) {
+	runErr := fmt.Errorf("copy chunk [1, 2000] of public.orders: %w", context.Canceled)
+	v := verdict.Verdict{
+		Outcome: verdict.OutcomeFailed,
+		Table:   "public.orders",
+		Code:    "cancelled-by-caller",
+		Detail:  "the run stopped when its context ended (context canceled); rerun the same statement to resume it",
+	}
+	assert.Same(t, runErr, printedVerdictError(v, runErr))
 }
 
 // A desired-state run stops at its failed statement, so the last of the

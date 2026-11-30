@@ -86,6 +86,10 @@ const (
 	// ChangeAddEnumValue adds a label to an enum type (ALTER TYPE ... ADD
 	// VALUE), the one change a desired enum type file plans.
 	ChangeAddEnumValue ChangeKind = "add-enum-value"
+	// ChangeCreateEnumType creates an enum type (CREATE TYPE ... AS ENUM)
+	// the schema lacks, the change a desired enum type file plans for a
+	// new type.
+	ChangeCreateEnumType ChangeKind = "create-enum-type"
 )
 
 // ChangeKinds returns the closed set of ChangeKind values. It is part of
@@ -113,6 +117,7 @@ func ChangeKinds() []ChangeKind {
 		ChangeCreateIndex,
 		ChangeRenameIndex,
 		ChangeAddEnumValue,
+		ChangeCreateEnumType,
 	}
 }
 

@@ -93,9 +93,14 @@ func (c *MigrateCmd) runDryRun(ctx context.Context, out io.Writer) error {
 	// table, and that a restart has a copy-and-swap run to start over,
 	// before its stopped-run, destructive, and copy-and-swap gates, and so
 	// does the dry run. A missing target
-	// table keeps its table-not-found report, and an index rename and an
-	// enum value add run through their own executors before the apply
-	// reads either acknowledgement.
+	// table keeps its table-not-found report, and an index rename, an
+	// enum value add, and an enum type create run through their own
+	// executors before the apply reads either acknowledgement.
+	// A statement that names a type refuses every acknowledgement that
+	// names a table before its executor runs, and so does the dry run.
+	if err := migrate.RejectTypeStatementAcks(st, opts); err != nil {
+		return err
+	}
 	tableFound := facts.TableExists == nil || *facts.TableExists
 	if tableFound && !runsOwnExecutor(st) {
 		if err := migrate.CheckCopySwapAcknowledgements(ctx, pool, st, facts.Schema, facts.Table,
@@ -209,9 +214,9 @@ func (c *MigrateCmd) runDryRun(ctx context.Context, out io.Writer) error {
 	// verdict instead of an executable plan. The checks that need live
 	// facts (size guard, privileges) stay the apply's; a missing target
 	// table is reported as such, since the apply stops there first. An
-	// index rename and an enum value add are each run by their own
-	// executor, not the sequence executor, so the sequence admission does
-	// not apply to them.
+	// index rename, an enum value add, and an enum type create are each run
+	// by their own executor, not the sequence executor, so the sequence
+	// admission does not apply to them.
 	if !tableMissing(report) && !runsOwnExecutor(st) {
 		for _, ps := range report.Statements {
 			if ps.Disposition != router.DispositionExecute {
@@ -319,5 +324,9 @@ func (c *MigrateCmd) partitionedCatalogAdmission(e planner.Execution) func(conte
 // runsOwnExecutor reports whether the apply runs the statement through an
 // executor of its own rather than the sequence executor.
 func runsOwnExecutor(st statement.Statement) bool {
-	return st.Kind() == statement.KindRenameIndex || st.Kind() == statement.KindAddEnumValue
+	switch st.Kind() {
+	case statement.KindRenameIndex, statement.KindAddEnumValue, statement.KindCreateEnumType:
+		return true
+	}
+	return false
 }

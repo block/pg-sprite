@@ -98,6 +98,13 @@ var noRewriteCases = map[string][]noRewriteCase{
 			statement: "ALTER TYPE %[1]s.mood ADD VALUE 'calm' BEFORE 'sad'",
 		},
 	},
+	"create-type-as-enum": {
+		{
+			name:      "create an enum type beside a table",
+			setup:     slices.Clone(noRewriteFixture),
+			statement: "CREATE TYPE %[1]s.mood AS ENUM ('happy', 'sad')",
+		},
+	},
 	"enum-typed-columns-on-plain-tables": {
 		{
 			name:      "add an enum column with a constant default",
