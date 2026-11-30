@@ -80,7 +80,7 @@ func TestMigrateDesiredRLSStopsAtOnceWhileTheTableLockIsHeld(t *testing.T) {
 	var v verdict.Verdict
 	require.NoError(t, json.Unmarshal([]byte(out.String()), &v))
 	assert.Equal(t, verdict.OutcomeFailed, v.Outcome)
-	assert.Equal(t, string(executor.CodeExecutionFailed), v.Code)
+	assert.Equal(t, string(executor.CodeTableLockHeld), v.Code)
 	assert.Equal(t, schema+".documents", v.Table)
 	assert.Empty(t, v.ExecutedSQL)
 	after, err := schemadiff.Introspect(t.Context(), pool, schema, "documents")

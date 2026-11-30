@@ -277,7 +277,12 @@ A trigger that injects a fault must also confine it to its own schema's
 objects — matching the `schema_name` or `object_identity` that
 `pg_event_trigger_ddl_commands()` reports, not statement text alone —
 or another package's DDL on the shared database is refused or loses its
-connection.
+connection. The same holds for a test that holds a lock to stop a run:
+`pgsprite.pgsprite_checkpoint` is one table per database, shared by every
+test on the server, so a hold on it names the run's own `(schema_name,
+table_name)` row, as `holdCheckpointRowAtCutover` in `pkg/migrate` does, or
+the test takes a database of its own (`newCopySwapFixtureOwnStore`);
+otherwise another package's checkpoint save waits out its lock timeout.
 
 The privilege-ladder tests additionally create throwaway **cluster-level
 roles** (`NewRole`), so the role behind an external `PG_DSN` needs

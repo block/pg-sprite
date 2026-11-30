@@ -149,12 +149,12 @@ func siteRefusals() []siteRefusal {
 // gateRefusal classifies the statement-type gate's refusal of a kind the
 // imperative front door does not admit. ok is false for the admitted kinds
 // (ALTER TABLE, CREATE INDEX, ALTER INDEX ... RENAME TO, ALTER TYPE ...
-// ADD VALUE). concurrent distinguishes the already-safe maintenance forms —
+// ADD VALUE, CREATE TYPE ... AS ENUM). concurrent distinguishes the already-safe maintenance forms —
 // which pg-sprite need not wrap — from the plain forms it refuses in favor
 // of their concurrent idiom.
 func gateRefusal(kind statement.Kind, concurrent bool, target statement.IndexTarget) (verdict.Refusal, bool) {
 	switch kind {
-	case statement.KindAlterTable, statement.KindCreateIndex, statement.KindRenameIndex, statement.KindAddEnumValue:
+	case statement.KindAlterTable, statement.KindCreateIndex, statement.KindRenameIndex, statement.KindAddEnumValue, statement.KindCreateEnumType:
 		return verdict.Refusal{}, false
 	case statement.KindDropIndex, statement.KindReindex:
 		// A concurrent form is the safe idiom to run directly only when
@@ -208,6 +208,7 @@ func admissionSentinels() []error {
 		executor.ErrDetachDefaultPartition,
 		executor.ErrNotAddKeyConstraint,
 		executor.ErrPartitionedKeyUnsupportedShape,
+		executor.ErrAttachPartitionUnsupportedShape,
 	}
 }
 
@@ -403,6 +404,10 @@ func desiredStatementRefusal(kind statement.Kind) (verdict.Refusal, bool) {
 		return verdict.Refusal{}, false
 	case statement.KindDataChange, statement.KindProvisioning, statement.KindCatalogWork, statement.KindOther:
 		return gateRefusal(kind, false, statement.IndexTargetNone)
+	case statement.KindCreateEnumType:
+		// A desired table file does not hold an enum type: it is catalog
+		// work that belongs in an enum type file of its own.
+		return gateRefusal(statement.KindCatalogWork, false, statement.IndexTargetNone)
 	default:
 		return verdict.ByDesign(verdict.ReasonUnsupportedStatement), true
 	}

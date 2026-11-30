@@ -17,7 +17,7 @@ choose, what each needs, and how to stop, resume, and start over. The design is 
 - [What each run needs](#what-each-run-needs)
 - [Free disk space](#free-disk-space)
 - [Slot lag ceiling](#slot-lag-ceiling)
-- [Cutover lock budget](#cutover-lock-budget)
+- [Lock budget](#lock-budget)
 - [Run it](#run-it)
 - [Stop, resume, and start over](#stop-resume-and-start-over)
 
@@ -46,9 +46,19 @@ $ pg-sprite migrate --free-disk 1GiB --json \
 The other route flags — `--free-disk`, `--slot-lag-ceiling`, `--cutover-attempts`,
 `--block-writes`, `--keep-old`, `--restart` — open nothing on their own; they govern a run that `--copy-and-swap` has opened.
 `--dry-run` takes the flag as the run does: without it, the dry run ends in this same refusal
-verdict and exit 2, so a check on the dry run never passes a change its run refuses; with it,
-the dry run prints the plan the opened route runs, and its `apply:` line names the
-`--free-disk` the run still needs. With
+verdict and exit 2, so a check on the dry run never passes a change its run refuses. With it,
+`migrate --alter --dry-run` takes the other route flags as the run does too and runs the
+route's preflight under them, writing nothing: a live run on a server without logical
+decoding, a shadow that would not fit `--free-disk`, a table shape the route does not carry,
+or a role without the route's privileges ends the dry run in the run's own refusal verdict,
+exit 2, and otherwise it prints the plan the run executes, whose `apply:` line is the same
+command without `--dry-run`. So the run's command line with `--dry-run` added previews that
+run, except for two refusals the run makes under the table's lock from a stopped run's row: `restart-swap-committed`, when `--restart` names a run whose swap already committed (rerun without `--restart` to finish it), and `resume-row-terminal`, when a finished `--keep-old` run's retained source still stands (end the rollback window first); the dry run reports the plan for both. A pipeline keeps one command line for both. `migrate --desired --dry-run` takes
+`--free-disk`, `--slot-lag-ceiling`, `--cutover-attempts`, and `--keep-old` as the run does and makes the run's
+admission check: the route's preflight, once, against the live table, before any planned
+statement runs, writing nothing, ending in the run's own whole-plan refusal when it refuses. A
+copy-and-swap statement planned after another statement is checked again when the run reaches
+it, against the table that statement leaves, and the dry run's plan says so. With
 `--desired`, a derived plan that routes any statement to copy-and-swap is refused whole,
 native statements included, unless the flag is set. `--force` keeps its meaning: it runs the
 statement natively, bypassing the route and this gate alike.
@@ -96,7 +106,9 @@ Both:
   triggers, dependent views, or partitioning. The preflight refuses anything else with a
   typed `copy-and-swap-refused` cause before it builds anything;
 - the privileges in [engine-role.md](engine-role.md) for tier 3, including those the swap needs
-  on the table's extended-statistics objects;
+  on the table's extended-statistics objects and `USAGE` and `CREATE` on the table's schema
+  for the table's owner itself: the shadow is built as the owner, so a grant to the engine
+  role alone is refused as `insufficient-privileges` with the owner's `GRANT`;
 - `--free-disk`, described next.
 
 A table with several shapes copy-and-swap doesn't carry is refused once, with all of them.
@@ -303,9 +315,39 @@ What to do for each cause, including how to find a transaction holding the WAL a
 resume with a higher ceiling, is the runbook's
 [The run stopped at the ceiling](replication-slots.md#the-run-stopped-at-the-ceiling).
 
-## Cutover lock budget
+## Lock budget
 
-The swap takes a brief `ACCESS EXCLUSIVE` lock on the table and its shadow. pg-sprite never
+`--lock-timeout` (`CopySwapOptions.LockTimeout`; 3s unless set) is the `lock_timeout` of every
+step of the run that locks the table, its shadow, or the retained source, the same lock budget
+the native steps run under, so one flag says how long the application may wait behind any lock
+request pg-sprite makes. With `--copy-and-swap` it must be shorter than 15s, whatever the
+statement routes to: the swap waits for the table's lock and the shadow's in one statement
+under the steps' 30s statement timeout, and two waits that overrun it end the run with no
+retry. Every step below runs under it:
+
+| Step | Lock on the user's table | What can block it |
+|---|---|---|
+| Shadow build (`LIKE`) | `ACCESS SHARE` on the source | DDL on the table |
+| Write fence install (`--block-writes`) | `SHARE ROW EXCLUSIVE` on the source | an open write transaction, DDL |
+| Write fence removal (`--block-writes` with `--keep-old`; every `--restart`, live runs included; the unwind after a failed first save) | `ACCESS EXCLUSIVE` on the source or the `_old` table, requested even when no fence stands | any reader or writer, and the readers and writers that queue behind the request |
+| Each copy chunk, verification chunk, and flush of captured changes | `ACCESS SHARE` on the source and the shadow | DDL on the table |
+| Cutover gate, the shadow's and the swapped table's inspection on a resume | none of its own: catalog reads | — |
+| Each cutover attempt | `ACCESS EXCLUSIVE` on the source and the shadow | any reader or writer (see below) |
+| Drop of the retained source (without `--keep-old`) | `ACCESS EXCLUSIVE` on the `_old` table | any reader or writer of the old table |
+
+A step outside the cutover that waits out the lock timeout stops the run with a failed verdict
+(exit 1) carrying the server's lock-timeout error (SQLSTATE `55P03`); the saved progress stays,
+so running the same command again resumes the run from the step it stopped at. The checkpoint
+table, the run's advisory table lock, and the replication slot are the engine's own, and the
+publication's `CREATE PUBLICATION` takes a lock that conflicts with no reader or writer, so
+those keep their own bounds. A library host that sets `CopySwapOptions.Copier.LockTimeout`
+keeps that value for the copy chunks.
+
+### Cutover
+
+The swap takes an `ACCESS EXCLUSIVE` lock on the table and its shadow, brief at the defaults:
+it is held through the final drain and the renames, each statement bounded by its own timeout,
+so a raised `--lock-timeout` lengthens the longest hold too. pg-sprite never
 queues that lock behind a reader or writer: each attempt first waits, outside the lock queue,
 for every transaction that holds the table to finish, then requests the lock under
 `lock_timeout`, so the application waits behind the request for at most that long. An attempt
@@ -313,16 +355,12 @@ that finds the table still held, or whose lock request times out, gives way and 
 after a backoff of half a second, then one second, and so on. A live run first waits outside
 the queue for the whole budget, its stream still applied, before it ends its stream and swaps.
 
-Two flags set the budget:
+Two flags set the cutover's budget:
 
 - `--cutover-attempts N` (`CopySwapOptions.CutoverLockAttempts`): how many attempts the
   swap makes, from 1 to 10; 5 unless set.
-- `--lock-timeout` (`CopySwapOptions.CutoverLockTimeout`): how long each attempt waits outside
-  the queue and then in it; 3s unless set. It is the same lock budget the native steps run
-  under, so one flag says how long the application may wait behind any lock request
-  pg-sprite makes. With `--copy-and-swap` it must be shorter than 15s, whatever the
-  statement routes to: the swap waits for the table's lock and the shadow's in one statement
-  under a 30s statement timeout, and two waits that overrun it end the run with no retry.
+- `--lock-timeout` (`CopySwapOptions.LockTimeout`): how long each attempt waits outside
+  the queue and then in it.
 
 A reader or writer that holds the table through the cutover stops the run after about the
 attempts times the lock timeout, plus the backoffs between them: 5 × 3s + 5s = 20s with the
@@ -344,8 +382,9 @@ budget is a property of each run, not of the saved progress: a resume may pass a
 ```sh
 export PGSPRITE_URL='postgres://app_owner:…@db-primary.example.com:5432/shop?sslmode=verify-full'
 
-# Preview: route the statement and print the plan, run nothing
-pg-sprite migrate --dry-run --copy-and-swap \
+# Preview: the live run's command line with --dry-run added; runs the route's
+# preflight under its flags and prints the plan, or the run's refusal, and writes nothing
+pg-sprite migrate --copy-and-swap --free-disk 50GiB --dry-run \
   --alter 'ALTER TABLE public.orders ALTER COLUMN amount TYPE numeric(12,2)'
 
 # Live: the application keeps writing

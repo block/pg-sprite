@@ -129,7 +129,9 @@ type Options struct {
 	// from when a statement needs one the pool cannot supply: a CREATE INDEX,
 	// ADD PRIMARY KEY, or ADD UNIQUE on a partitioned table, or an ADD
 	// FOREIGN KEY on one before PostgreSQL 18, takes the parent's table lock
-	// on a session of its own, and so does a row security change through
+	// on a session of its own, and so do an ATTACH PARTITION ... FOR VALUES
+	// run as the online attach, checked before its shape, and a row
+	// security change through
 	// [RunRowSecurity], [RunReviewedRowSecurity], or
 	// [RunReviewedCreateWithRowSecurity]. It must reach the database the
 	// pool was dialed with, which the run proves before it opens anything; a run that
@@ -219,7 +221,7 @@ func (o Options) validate() error {
 	if o.CopySwap.SlotLagCeilingBytes < 0 {
 		return fmt.Errorf("migrate: Options.CopySwap.SlotLagCeilingBytes must not be negative, got %d; zero takes the one GiB default", o.CopySwap.SlotLagCeilingBytes)
 	}
-	if err := o.CopySwap.validateCutover(); err != nil {
+	if err := o.CopySwap.validateLockBudgets(); err != nil {
 		return err
 	}
 	if o.Progress != nil && o.CopySwap.Copier.Tracker != nil {
@@ -346,6 +348,9 @@ func runStatement(ctx context.Context, pool *pgxpool.Pool, st statement.Statemen
 	if st.Kind() == statement.KindAddEnumValue {
 		return addEnumValue(ctx, pool, st, opts, step, logger)
 	}
+	if st.Kind() == statement.KindCreateEnumType {
+		return createEnumType(ctx, pool, st, opts, step, logger)
+	}
 	st, err = resolveTarget(ctx, pool, st, logger)
 	if err != nil {
 		return verdict.Verdict{}, err
@@ -435,8 +440,17 @@ func runStatement(ctx context.Context, pool *pgxpool.Pool, st statement.Statemen
 		auditRestart(opts.audit(), st)
 	}
 
+	// A lone SET NOT NULL on a column the live table already holds NOT NULL
+	// has nothing to run: the safer sequence would only scan the table to
+	// prove what the catalog already says.
+	heldColumn, held, err := notNullAlreadyHeld(st, facts.Classifier)
+	if err != nil {
+		return verdict.Verdict{}, err
+	}
+
 	var v verdict.Verdict
-	if resumes {
+	switch {
+	case resumes:
 		// The stopped run's statement goes back to the route that started
 		// it, Options.Force included: the override chooses a native attempt
 		// over a shadow table, and this change already has one. The resume
@@ -449,7 +463,9 @@ func runStatement(ctx context.Context, pool *pgxpool.Pool, st statement.Statemen
 			"schema", st.Schema(), "table", st.Table(), "phase", stopped.cp.Phase.String(),
 			"last_saved", stopped.cp.UpdatedAt, "route", string(classified.Route))
 		v, err = copyAndSwap(ctx, pool, st, opts, step, logger)
-	} else {
+	case held:
+		v, err = runNotNullAlreadyHeld(ctx, pool, st, heldColumn)
+	default:
 		v, err = dispatch(ctx, pool, st, canonical, rs, opts, step, adopts, validates, dropped, logger)
 	}
 	if allowedDestructive && v.Outcome != "" {
@@ -487,6 +503,16 @@ func dispatch(ctx context.Context, pool *pgxpool.Pool, st statement.Statement, c
 		return execute(ctx, pool, st, execSQL, rs.Plan, substituted, forced, opts, step, adopts, validates, dropped, logger)
 	case router.DispositionRewriteRequired:
 		if opts.Force == "" {
+			// An ATTACH PARTITION ... FOR VALUES runs as the online
+			// attach, which builds from the catalog the proofs the planner
+			// cannot construct from the statement.
+			attaches, err := preflight.RoutesToOnlineAttach(st.SQL())
+			if err != nil {
+				return verdict.Verdict{}, err
+			}
+			if attaches {
+				return onlineAttach(ctx, pool, st, opts, step, logger)
+			}
 			return rewriteRequiredVerdict(st, rs)
 		}
 		auditForce(opts.audit(), st, rs)
@@ -762,9 +788,7 @@ func execute(ctx context.Context, pool *pgxpool.Pool, st statement.Statement,
 		v.Detail = fmt.Sprintf("forced: the submitted form ran as-is under budgets (lock %s, statement %s), overriding the engine's routing",
 			opts.Budget.Brief.LockTimeout, opts.Budget.Brief.StatementTimeout)
 	}
-	if detail, ok := detachDetail(rep, opts.Budget.Brief); ok {
-		v.Detail = detail
-	}
+	describeDetach(&v, rep, opts.Budget.Brief)
 	v.StatisticsRefresh = refreshRetypedStatistics(ctx, pool, pt, st, opts.Budget.Brief, logger)
 	v.Detail += statisticsDetail(v.StatisticsRefresh)
 	return v, nil

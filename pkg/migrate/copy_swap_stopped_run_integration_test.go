@@ -2,9 +2,12 @@ package migrate
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"testing"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -34,7 +37,29 @@ func (f copySwapFixture) crashAfterSwap(t *testing.T, st statement.Statement, op
 	t.Helper()
 	opts.CopySwap.KeepOld = true
 	var holder pgx.Tx
-	opts.CopySwap.OnCheckpoint = func(ctx context.Context, cp checkpoint.Checkpoint) error {
+	opts.CopySwap.OnCheckpoint = f.holdCheckpointRowAtCutover(t, &holder)
+	v, err := Run(t.Context(), f.pool, st, opts)
+	requireDoneSaveTimedOut(t, err)
+	require.Equal(t, verdict.OutcomeFailed, v.Outcome)
+	require.NotNil(t, holder)
+	require.NoError(t, holder.Rollback(t.Context()))
+	require.Equal(t, checkpoint.PhaseCutover, f.inspectRow(t).Phase)
+	require.True(t, f.relationExists(t, schemachange.OldName(f.schema, "orders")),
+		"the swap committed and the retained source is on the volume")
+}
+
+// holdCheckpointRowAtCutover is an OnCheckpoint hook that, once the run has
+// saved cutover, opens a second session that takes the run's checkpoint
+// row FOR UPDATE and keeps it in *holder, so the run's done save waits out
+// its lock timeout and the run stops with its swap committed. The
+// checkpoint table is shared by every test on the server, so the hold names
+// the run's own (schema, table) row and refuses to hold any other number of
+// rows: a wider lock would stall other tests' saves, and a lock that held
+// nothing would let the run finish. The test rolls the holder back once the
+// run has stopped; a cleanup rolls it back too, so a test that fails first
+// does not keep its connection and stall the fixture's pool close.
+func (f copySwapFixture) holdCheckpointRowAtCutover(t *testing.T, holder *pgx.Tx) func(context.Context, checkpoint.Checkpoint) error {
+	return func(ctx context.Context, cp checkpoint.Checkpoint) error {
 		if cp.Phase != checkpoint.PhaseCutover {
 			return nil
 		}
@@ -42,21 +67,37 @@ func (f copySwapFixture) crashAfterSwap(t *testing.T, st statement.Statement, op
 		if err != nil {
 			return err
 		}
-		holder = tx
-		_, err = tx.Exec(ctx, `
+		*holder = tx
+		t.Cleanup(func() {
+			if err := tx.Rollback(context.WithoutCancel(t.Context())); err != nil && !errors.Is(err, pgx.ErrTxClosed) {
+				t.Errorf("roll back the checkpoint row holder: %v", err)
+			}
+		})
+		held, err := tx.Exec(ctx, `
 			SELECT 1
 			FROM pgsprite.pgsprite_checkpoint
-			FOR UPDATE`)
-		return err
+			WHERE schema_name = $1
+				AND table_name = $2
+			FOR UPDATE`, cp.Schema, cp.Table)
+		if err != nil {
+			return err
+		}
+		if held.RowsAffected() != 1 {
+			return fmt.Errorf("held %d checkpoint rows, want only the row of %s.%s", held.RowsAffected(), cp.Schema, cp.Table)
+		}
+		return nil
 	}
-	v, err := Run(t.Context(), f.pool, st, opts)
-	require.Error(t, err, "the done save timed out on the held row")
-	require.Equal(t, verdict.OutcomeFailed, v.Outcome)
-	require.NotNil(t, holder)
-	require.NoError(t, holder.Rollback(t.Context()))
-	require.Equal(t, checkpoint.PhaseCutover, f.inspectRow(t).Phase)
-	require.True(t, f.relationExists(t, schemachange.OldName(f.schema, "orders")),
-		"the swap committed and the retained source is on the volume")
+}
+
+// requireDoneSaveTimedOut checks that a run stopped by
+// holdCheckpointRowAtCutover stopped on its done save's lock timeout, the
+// server's SQLSTATE 55P03, and not on an error of the hook itself, whose
+// text the failure then prints.
+func requireDoneSaveTimedOut(t *testing.T, err error) {
+	t.Helper()
+	pgErr, ok := errors.AsType[*pgconn.PgError](err)
+	require.True(t, ok, "the done save timed out on the held row: %v", err)
+	require.Equal(t, "55P03", pgErr.Code, "the done save timed out on the held row: %v", err)
 }
 
 // A copy-and-swap run of

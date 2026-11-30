@@ -30,8 +30,9 @@ import (
 // Reasons vocabulary; version 10 added the dependent-trigger,
 // dependent-generated-column, and partition-key planner reasons; version 11
 // added the dependent-publication planner reason; version 12 added the
-// column-limit planner reason.
-const FormatVersion = 12
+// column-limit planner reason; version 13 added the dependent-rule planner
+// reason.
+const FormatVersion = 13
 
 // Severity ranks a finding by what the engine would do with it.
 type Severity string

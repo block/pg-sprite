@@ -150,7 +150,7 @@ func TestRunRowSecurityStopsAtOnceWhileTheTableLockIsHeld(t *testing.T) {
 		require.True(t, ok, "%s: want the held lock's error, got %v", name, err)
 		assert.Equal(t, holder.BackendPID(), held.Holder.PID, name)
 		assert.Equal(t, verdict.OutcomeFailed, v.Outcome, "%s: %s", name, v.Detail)
-		assert.Equal(t, string(executor.CodeExecutionFailed), v.Code, name)
+		assert.Equal(t, string(executor.CodeTableLockHeld), v.Code, name)
 		assert.Equal(t, f.schema+".orders", v.Table, name)
 		assert.Empty(t, v.ExecutedSQL, name)
 	}
@@ -335,7 +335,8 @@ func TestRunReviewedCreateWithRowSecurityRefusesOverAStoppedRunOnADroppedTable(t
 // copy-and-swap run, a discard, or another row security change does while
 // it works. The lock is keyed on the name, so the reviewed create takes it
 // before the table exists and stops at once, without waiting: a failed
-// verdict, the held lock's error naming the holder, and nothing created.
+// verdict under the held lock's code, the held lock's error naming the
+// holder, and nothing created.
 func TestRunReviewedCreateWithRowSecurityStopsAtOnceWhileTheTableLockIsHeld(t *testing.T) {
 	f := newCopySwapFixture(t)
 	reviewed := f.previewOrdersCreate(t)
@@ -351,7 +352,7 @@ func TestRunReviewedCreateWithRowSecurityStopsAtOnceWhileTheTableLockIsHeld(t *t
 	require.True(t, ok, "want the held lock's error, got %v", err)
 	assert.Equal(t, holder.BackendPID(), held.Holder.PID)
 	assert.Equal(t, verdict.OutcomeFailed, v.Outcome, v.Detail)
-	assert.Equal(t, string(executor.CodeExecutionFailed), v.Code)
+	assert.Equal(t, string(executor.CodeTableLockHeld), v.Code)
 	assert.Equal(t, f.schema+".orders", v.Table)
 	assert.Empty(t, v.ExecutedSQL)
 	assert.False(t, f.relationExists(t, "orders"), "nothing was created")

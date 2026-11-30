@@ -85,8 +85,8 @@ func TestRunDesiredEnumTypeAddsLabelsInDeclaredOrder(t *testing.T) {
 }
 
 // A desired enum type file the live type cannot converge onto is refused
-// before anything runs, classed by why: a type that does not exist yet or a
-// label the file dropped is the owner's to fix directly, labels listed out
+// before anything runs, classed by why: a label the file dropped is the
+// owner's to fix directly, labels listed out
 // of live order are the file's to correct, and a name that holds a table's
 // row type is not an enum at all. The live type keeps its labels.
 func TestRunDesiredEnumTypeRefusesWhatItCannotConverge(t *testing.T) {
@@ -99,8 +99,6 @@ func TestRunDesiredEnumTypeRefusesWhatItCannotConverge(t *testing.T) {
 		class   verdict.Class
 		owner   verdict.Owner
 	}{
-		{"missing type", "", `CREATE TYPE order_status AS ENUM ('new');`,
-			"does not exist, and a plan never creates a type", verdict.ClassNoOnlineSafetyProblem, verdict.OwnerDirectOperator},
 		{"label removed", `CREATE TYPE %s.order_status AS ENUM ('new', 'paid', 'shipped')`,
 			`CREATE TYPE order_status AS ENUM ('new', 'shipped');`,
 			"carries ('paid'), which the file no longer lists", verdict.ClassNoOnlineSafetyProblem, verdict.OwnerDirectOperator},
@@ -256,4 +254,95 @@ func TestRunDesiredEnumTypeFailsWhenTheTypeChangesAfterTheLastCommit(t *testing.
 	require.Len(t, res.Verdicts, 1)
 	assert.Equal(t, verdict.OutcomeExecuted, res.Verdicts[0].Outcome)
 	assert.Equal(t, []string{"new", "paid", "stray"}, liveEnumLabels(t, pool, schema, "order_status"))
+}
+
+// A desired enum type file for a type the schema lacks plans one native
+// CREATE TYPE with the file's labels in declared order. The run creates it,
+// and a second run finds the type converged.
+func TestRunDesiredEnumTypeCreatesAMissingType(t *testing.T) {
+	pool := enumPool(t)
+	schema := testutil.NewSchema(t, pool)
+	desired := parseEnumType(t, `CREATE TYPE order_status AS ENUM ('new', 'paid', 'shipped');`)
+
+	report, err := diffplan.PlanEnumType(t.Context(), pool, schema, desired)
+	require.NoError(t, err)
+	assert.Equal(t, "order_status", report.Type)
+	assert.Equal(t, router.DispositionExecute, report.Disposition)
+	require.Len(t, report.Statements, 1)
+	st := report.Statements[0]
+	assert.Equal(t, fmt.Sprintf("CREATE TYPE %s.order_status AS ENUM ('new', 'paid', 'shipped')", schema), st.SQL)
+	assert.Equal(t, schemadiff.ChangeCreateEnumType, st.Kind)
+	assert.Equal(t, planner.RouteNative, st.Route)
+	assert.Equal(t, router.BackendNative, st.Backend)
+	assert.False(t, st.Destructive)
+
+	res, err := migrate.RunDesiredEnumType(t.Context(), pool,
+		migrate.EnumTypeRequest{Schema: schema, Desired: desired, ExpectedFingerprint: report.Fingerprint}, runOptions())
+	require.NoError(t, err)
+	assert.Equal(t, verdict.OutcomeExecuted, res.Outcome, "%s: %s", res.Reason, res.Detail)
+	require.Len(t, res.Verdicts, 1)
+	assert.Equal(t, verdict.OutcomeExecuted, res.Verdicts[0].Outcome, res.Verdicts[0].Detail)
+	assert.Contains(t, res.Verdicts[0].Detail, "created enum type "+schema+".order_status")
+	assert.Equal(t, []string{"new", "paid", "shipped"}, liveEnumLabels(t, pool, schema, "order_status"))
+
+	again, err := migrate.RunDesiredEnumType(t.Context(), pool,
+		migrate.EnumTypeRequest{Schema: schema, Desired: desired}, runOptions())
+	require.NoError(t, err)
+	assert.Equal(t, verdict.OutcomeExecuted, again.Outcome)
+	assert.Empty(t, again.Plan.Statements)
+	assert.Contains(t, again.Detail, "already converged")
+}
+
+// The imperative door creates an enum type in the named schema, refuses a
+// second CREATE TYPE at a name a type or a table's row type already holds as
+// a collision without changing the occupant, and refuses a table
+// acknowledgement, which does not apply to a type.
+func TestRunCreatesAnEnumType(t *testing.T) {
+	pool := enumPool(t)
+	schema := testutil.NewSchema(t, pool)
+	create := fmt.Sprintf("CREATE TYPE %s.mood AS ENUM ('happy', 'sad')", schema)
+
+	v, err := migrate.Run(t.Context(), pool, parseOne(t, create), runOptions())
+	require.NoError(t, err)
+	assert.Equal(t, verdict.OutcomeExecuted, v.Outcome, "%s: %s", v.Reason, v.Detail)
+	assert.Equal(t, []string{"happy", "sad"}, liveEnumLabels(t, pool, schema, "mood"))
+
+	v, err = migrate.Run(t.Context(), pool, parseOne(t, fmt.Sprintf("CREATE TYPE %s.mood AS ENUM ('calm')", schema)), runOptions())
+	require.NoError(t, err)
+	assert.Equal(t, verdict.OutcomeRefused, v.Outcome)
+	assert.Equal(t, verdict.ReasonCreateCollision, v.Reason)
+	assert.Contains(t, v.Detail, "nothing was executed")
+	assert.Equal(t, []string{"happy", "sad"}, liveEnumLabels(t, pool, schema, "mood"))
+
+	_, err = pool.Exec(t.Context(), fmt.Sprintf("CREATE TABLE %s.orders (id int)", schema))
+	require.NoError(t, err)
+	v, err = migrate.Run(t.Context(), pool, parseOne(t, fmt.Sprintf("CREATE TYPE %s.orders AS ENUM ('a')", schema)), runOptions())
+	require.NoError(t, err)
+	assert.Equal(t, verdict.OutcomeRefused, v.Outcome)
+	assert.Equal(t, verdict.ReasonCreateCollision, v.Reason)
+	assert.Contains(t, v.Detail, "row type")
+
+	opts := runOptions()
+	opts.AllowDestructive = schema + ".orders"
+	_, err = migrate.Run(t.Context(), pool, parseOne(t, fmt.Sprintf("CREATE TYPE %s.weather AS ENUM ('a')", schema)), opts)
+	require.ErrorIs(t, err, migrate.ErrEnumValueAcknowledgement)
+	assert.Contains(t, err.Error(), "creating an enum type discards nothing")
+}
+
+// An unqualified CREATE TYPE ... AS ENUM lands in the session's creation
+// schema, the first schema on its search_path.
+func TestRunCreatesAnUnqualifiedEnumTypeInTheCreationSchema(t *testing.T) {
+	pool := enumPool(t)
+	schema := testutil.NewSchema(t, pool)
+	pc := pool.Config().Copy()
+	pc.ConnConfig.RuntimeParams["search_path"] = schema + ", public"
+	scoped, err := pgxpool.NewWithConfig(t.Context(), pc)
+	require.NoError(t, err)
+	t.Cleanup(scoped.Close)
+
+	v, err := migrate.Run(t.Context(), scoped, parseOne(t, "CREATE TYPE mood AS ENUM ('happy')"), runOptions())
+	require.NoError(t, err)
+	assert.Equal(t, verdict.OutcomeExecuted, v.Outcome, "%s: %s", v.Reason, v.Detail)
+	assert.Contains(t, v.Detail, "created enum type "+schema+".mood")
+	assert.Equal(t, []string{"happy"}, liveEnumLabels(t, pool, schema, "mood"))
 }

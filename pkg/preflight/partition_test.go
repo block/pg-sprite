@@ -262,3 +262,20 @@ func TestEveryPartitionRefusalCauseNamesItsClass(t *testing.T) {
 	assert.Empty(t, PartitionRefusalCause("").Class())
 	assert.Empty(t, PartitionRefusalCause("not-a-cause").Class())
 }
+
+// An ATTACH PARTITION ... FOR VALUES of every strategy routes to the online
+// attach. A DEFAULT bound does not, since the attach cannot prove it, and
+// neither does any other statement.
+func TestRoutesToOnlineAttach(t *testing.T) {
+	for sql, want := range map[string]bool{
+		`ALTER TABLE app.events ATTACH PARTITION app.e1 FOR VALUES FROM (1) TO (2)`:               true,
+		`ALTER TABLE app.events ATTACH PARTITION app.e1 FOR VALUES IN (1, 2)`:                     true,
+		`ALTER TABLE app.events ATTACH PARTITION app.e1 FOR VALUES WITH (MODULUS 4, REMAINDER 1)`: true,
+		`ALTER TABLE app.events ATTACH PARTITION app.e1 DEFAULT`:                                  false,
+		`ALTER TABLE app.events ADD COLUMN note text`:                                             false,
+	} {
+		got, err := RoutesToOnlineAttach(sql)
+		require.NoError(t, err, sql)
+		assert.Equal(t, want, got, sql)
+	}
+}

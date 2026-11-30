@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -67,11 +68,11 @@ func TestRenderRoundTripsLiveTable(t *testing.T) {
 	assert.Empty(t, changes, "diffing a table against its own rendering must yield no changes")
 }
 
-// A live check constraint left NOT VALID renders as the validated constraint
-// the desired file can declare, since CREATE TABLE ignores NOT VALID. The
-// baseline re-diffs to that one validation rather than to zero, and the
-// models differ only in the constraint's validity.
-func TestRenderNotValidConstraintRendersValidated(t *testing.T) {
+// A live check constraint left NOT VALID renders with NOT VALID, which a
+// desired file declares to keep it unvalidated, so the baseline re-diffs to
+// zero changes. The desired model carries the constraint validated and
+// declared NOT VALID.
+func TestRenderNotValidConstraintKeepsNotValid(t *testing.T) {
 	pool, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: testutil.StartPostgres(t)})
 	require.NoError(t, err)
 	t.Cleanup(pool.Close)
@@ -85,24 +86,22 @@ func TestRenderNotValidConstraintRendersValidated(t *testing.T) {
 	require.NoError(t, err)
 	rendered, err := schemadiff.Render(live)
 	require.NoError(t, err)
-	assert.Contains(t, rendered, `CONSTRAINT "qty_positive" CHECK ((qty > 0))`)
-	assert.NotContains(t, rendered, "NOT VALID")
+	assert.Contains(t, rendered, `CONSTRAINT "qty_positive" CHECK ((qty > 0)) NOT VALID`)
 
 	live, desired, changes := roundTrip(t, pool, schema, "events")
-	require.Len(t, changes, 1)
-	assert.Equal(t, schemadiff.ChangeValidateConstraint, changes[0].Kind)
-	assert.Equal(t, fmt.Sprintf(`ALTER TABLE "%s"."events" VALIDATE CONSTRAINT "qty_positive"`, schema), changes[0].SQL)
+	assert.Empty(t, changes, "the rendered file matches the unvalidated constraint")
 
-	validated := live
-	validated.Constraints = append([]schemadiff.Constraint(nil), live.Constraints...)
-	for i, con := range validated.Constraints {
+	declared := live
+	declared.Constraints = append([]schemadiff.Constraint(nil), live.Constraints...)
+	for i, con := range declared.Constraints {
 		if con.Name == "qty_positive" {
 			require.True(t, con.NotValid)
-			validated.Constraints[i].Def = "CHECK ((qty > 0))"
-			validated.Constraints[i].NotValid = false
+			declared.Constraints[i].Def = "CHECK ((qty > 0))"
+			declared.Constraints[i].NotValid = false
+			declared.Constraints[i].DeclaredNotValid = true
 		}
 	}
-	assert.Equal(t, modeltest.Comparable(validated), modeltest.Comparable(desired))
+	assert.Equal(t, modeltest.Comparable(declared), modeltest.Comparable(desired))
 }
 
 // A serial table round-trips through the serial pseudo-type: the rendered
@@ -399,9 +398,11 @@ func TestIntrospectReferencedByExcludesSelfReference(t *testing.T) {
 // nextval default. Two tables share one standalone sequence that happens to
 // carry the serial-style name of the first: rendering either as serial
 // would silently convert the shared sequence into a private one and break
-// the shared-ID invariant, so both refuse. A genuinely owned sequence still
-// renders.
-func TestRenderRefusesStandaloneSequenceWithSerialName(t *testing.T) {
+// the shared-ID invariant, so both render the default naming the shared
+// sequence and re-diff to no change. A table renamed after it was created
+// keeps its owned sequence under the old name and renders the same way. A
+// genuinely owned sequence still renders as serial.
+func TestRenderSequenceDefaultsNameTheLiveSequence(t *testing.T) {
 	pool, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: testutil.StartPostgres(t)})
 	require.NoError(t, err)
 	defer pool.Close()
@@ -411,20 +412,27 @@ func TestRenderRefusesStandaloneSequenceWithSerialName(t *testing.T) {
 		fmt.Sprintf("CREATE SEQUENCE %s.events_id_seq", schema),
 		fmt.Sprintf("CREATE TABLE %s.events (id bigint NOT NULL DEFAULT nextval('%s.events_id_seq'::regclass), name text)", schema, schema),
 		fmt.Sprintf("CREATE TABLE %s.orders (id bigint NOT NULL DEFAULT nextval('%s.events_id_seq'::regclass), name text)", schema, schema),
+		fmt.Sprintf("CREATE TABLE %s.orders_old (id bigserial PRIMARY KEY, name text)", schema),
+		fmt.Sprintf("ALTER TABLE %s.orders_old RENAME TO purchases", schema),
 		fmt.Sprintf("CREATE TABLE %s.owned (id bigserial NOT NULL, name text)", schema),
 	} {
 		_, err := pool.Exec(t.Context(), ddl)
 		require.NoError(t, err)
 	}
 
-	for _, table := range []string{"events", "orders"} {
+	for table, sequence := range map[string]string{"events": "events_id_seq", "orders": "events_id_seq", "purchases": "orders_old_id_seq"} {
 		live, err := schemadiff.Introspect(t.Context(), pool, schema, table)
 		require.NoError(t, err)
 		require.True(t, live.Columns[0].SequenceDefault)
-		assert.False(t, live.Columns[0].SequenceOwned, "a standalone sequence is not owned, whatever its name")
-		_, err = schemadiff.Render(live)
-		require.ErrorIs(t, err, schemadiff.ErrUnrenderableDefault, "table %s", table)
+		rendered, err := schemadiff.Render(live)
+		require.NoError(t, err, "table %s", table)
+		assert.Contains(t, rendered, `"id" bigint DEFAULT nextval('`+sequence+`'::regclass) NOT NULL`, "table %s", table)
+		assert.NotContains(t, rendered, "serial", "table %s", table)
+		_, _, changes := roundTrip(t, pool, schema, table)
+		assert.Empty(t, changes, "table %s re-diffs to no change", table)
 	}
+	assert.Equal(t, []string{"events_id_seq", "orders_old_id_seq", "owned_id_seq"}, sequenceNames(t, pool, schema),
+		"planning created no sequence on the live schema")
 
 	owned, err := schemadiff.Introspect(t.Context(), pool, schema, "owned")
 	require.NoError(t, err)
@@ -895,4 +903,15 @@ func TestDiffWidensAnIdentityWithADeclaredSequence(t *testing.T) {
 			assert.Equal(t, desired.Columns[0].Sequence, converged.Columns[0].Sequence)
 		})
 	}
+}
+
+// sequenceNames lists the sequences in schema, so a test sees that planning
+// left the live schema's sequences as they were.
+func sequenceNames(t *testing.T, pool *pgxpool.Pool, schema string) []string {
+	t.Helper()
+	rows, err := pool.Query(t.Context(), "SELECT sequence_name::text FROM information_schema.sequences WHERE sequence_schema = $1 ORDER BY 1", schema)
+	require.NoError(t, err)
+	names, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	require.NoError(t, err)
+	return names
 }
