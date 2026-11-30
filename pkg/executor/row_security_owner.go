@@ -48,14 +48,28 @@ func checkRowSecurityPrivileges(ctx context.Context, tx pgx.Tx, schema, table st
 	if !owner {
 		return fmt.Errorf("row security on %s requires owner privileges: %w: %w: %w", target, ErrRowSecurityRefused, ErrRowSecurityPrivileges, ErrRowSecurityOwnerRequired)
 	}
-	// The scratch inspection needs CREATE on the database. The refusal
-	// carries the *preflight.PrivilegeError naming the grant, beside the
-	// row security sentinels callers already match.
-	if err := preflight.CheckPlanPrivileges(ctx, tx, schema); err != nil {
-		if privErr, ok := errors.AsType[*preflight.PrivilegeError](err); ok {
-			return fmt.Errorf("row security on %s requires CREATE on the database for scratch inspection: %w: %w: %w: %w", target, ErrRowSecurityRefused, ErrRowSecurityPrivileges, ErrRowSecurityDatabaseCreateRequired, privErr)
-		}
+	return checkScratchPrivilege(ctx, tx, schema, target)
+}
+
+// checkScratchPrivilege refuses before any DDL when the session cannot build
+// the scratch schema the row security is inspected in: it needs USAGE on the
+// target schema, then CREATE on the database (preflight.CheckPlanPrivileges).
+// The refusal carries the *preflight.PrivilegeError naming the grant, beside
+// the row security sentinels callers already match, and only the database
+// grant carries ErrRowSecurityDatabaseCreateRequired.
+func checkScratchPrivilege(ctx context.Context, tx pgx.Tx, schema, target string) error {
+	err := preflight.CheckPlanPrivileges(ctx, tx, schema)
+	if err == nil {
+		return nil
+	}
+	privErr, ok := errors.AsType[*preflight.PrivilegeError](err)
+	if !ok {
 		return fmt.Errorf("check row security scratch access for %s: %w", target, err)
 	}
-	return nil
+	if privErr.Tier == preflight.TierPlan {
+		return fmt.Errorf("row security on %s requires CREATE on the database for scratch inspection: %w: %w: %w: %w",
+			target, ErrRowSecurityRefused, ErrRowSecurityPrivileges, ErrRowSecurityDatabaseCreateRequired, privErr)
+	}
+	return fmt.Errorf("row security on %s requires USAGE on its schema: %w: %w: %w",
+		target, ErrRowSecurityRefused, ErrRowSecurityPrivileges, privErr)
 }

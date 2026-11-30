@@ -63,6 +63,7 @@ requires no additional grant in any tier. Naming the holder of a contended lock 
 | Tier | Capability | Required access | Preflight check |
 | --- | --- | --- | --- |
 | 0 | Connect and resolve the target | `LOGIN`; `CONNECT` on the database; `USAGE` on the target schema (directly or via membership) | `has_database_privilege`, `has_schema_privilege(..., 'USAGE')` |
+| Plan | Every declarative plan (`diff`, `migrate --desired`), for its scratch schema | Tier 0 + **`CREATE` on the database** | `has_database_privilege(..., 'CREATE')` (`preflight.CheckPlanPrivileges`) |
 | 1 | In-place `ALTER TABLE` (the instant and fast native paths), `ALTER INDEX ... RENAME TO`, `ALTER TYPE ... ADD VALUE`, and a reviewed `DROP TABLE` | Inheritable **membership in the owning role** — the table's, or for `ADD VALUE` the enum type's; an `ADD COLUMN` also needs `TEMPORARY` on the database, which PostgreSQL grants to `PUBLIC` by default | `pg_has_role(current_user, <owner>, 'USAGE')` |
 | 2 | Index builds: `CREATE INDEX [CONCURRENTLY]`, and the `ALTER TABLE` shapes that build one — `ADD CONSTRAINT UNIQUE` / `PRIMARY KEY` / `EXCLUDE` without `USING INDEX`, or `ADD COLUMN` with an inline `UNIQUE` / `PRIMARY KEY` | Tier 1 + **`CREATE` on the target schema** — table ownership alone is refused with `permission denied for schema` | `has_schema_privilege(..., 'CREATE')` |
 | 3 | Copy-and-swap | Tier 2 + membership usable with `SET ROLE` (for owner-correct shadow objects) + **`USAGE` and `CREATE` on the target schema for the owning role itself**, since the shadow is built as the owner; for logical-decoding CDC: `rds_replication` membership (Aurora/RDS) or the `REPLICATION` attribute (self-managed); for the swap's statistics renames, the owning role owns every extended-statistics object on the table, and holds `USAGE` and `CREATE` on the schema of each one outside the table's schema | `pg_has_role(..., 'SET')` (16+; on 14–15 the Tier 1 `USAGE` check already proves `SET ROLE` access — membership options arrive in 16); `has_schema_privilege(<owner>, <schema>, 'USAGE')` and `'CREATE'`; `pg_has_role(current_user, 'rds_replication', 'MEMBER')`; `pg_has_role(<owner>, <statistics owner>, 'USAGE')` and `has_schema_privilege(<owner>, <statistics schema>, 'USAGE' / 'CREATE')` (`preflight.CheckCopySwapStatisticsAccess`) |
@@ -217,9 +218,13 @@ needs it.
 
 ## Provisioning
 
-For a target whose tables are owned by `app_owner` in schema `app`:
+For a target whose tables are owned by `app_owner` in schema `app`, in database `appdb`:
 
 ```sql
+-- Every declarative plan builds a transaction-scoped scratch schema, and
+-- CREATE SCHEMA needs CREATE on the database
+GRANT CREATE ON DATABASE appdb TO pgsprite_engine;
+
 -- Tier 1: owner-gated DDL through membership
 GRANT app_owner TO pgsprite_engine;
 
