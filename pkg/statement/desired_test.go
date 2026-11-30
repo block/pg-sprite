@@ -238,3 +238,27 @@ func TestDesiredSchemaWithExtensionSchemasRefusals(t *testing.T) {
 		})
 	}
 }
+
+// A table declared with PARTITION BY holds no rows itself, so a consumer
+// creating one needs to know it is partitioned, apart from whether it is a
+// partition of another table.
+func TestDesiredSchemaReportsAPartitionedTable(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		sql         string
+		partitioned bool
+		partitionOf bool
+	}{
+		{name: "plain table", sql: "create table visits (id bigint primary key)"},
+		{name: "partitioned table", sql: "create table visits (id bigint, at timestamptz not null) partition by range (at)", partitioned: true},
+		{name: "partition", sql: "create table visits_2026 partition of visits for values from ('2026-01-01') to ('2027-01-01')", partitionOf: true},
+		{name: "partitioned partition", sql: "create table visits_2026 partition of visits for values from ('2026-01-01') to ('2027-01-01') partition by list (id)", partitioned: true, partitionOf: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ds, err := ParseDesired(tc.sql)
+			require.NoError(t, err)
+			assert.Equal(t, tc.partitioned, ds.Partitioned())
+			assert.Equal(t, tc.partitionOf, ds.PartitionOf())
+		})
+	}
+}
