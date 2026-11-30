@@ -72,6 +72,15 @@ type Config struct {
 	// ErrMixedRDSAndOtherHosts.
 	CACertPath string
 
+	// ApplicationName is the application_name every session reports, and so
+	// what pg_stat_activity, and a TableLockHeldError naming the session
+	// holding a table lock, show for it. A caller sets it to say which
+	// process, and which run of it, a session belongs to, so a refusal read
+	// from another process names the run in the way. Empty means
+	// "pg-sprite". PostgreSQL keeps the first 63 bytes and replaces any
+	// character outside printable ASCII with a question mark.
+	ApplicationName string
+
 	// Pool sizing and lifecycle. Zero values keep pgxpool's defaults.
 	//
 	// NOTE: the advisory-lock connection (LK-1) must NOT come from this pool:
@@ -272,6 +281,18 @@ func ConcurrentIndexProgress(ctx context.Context, session RowQuerier, backendPID
 	return p, true, nil
 }
 
+// defaultApplicationName is the application_name of a session whose Config
+// names none.
+const defaultApplicationName = "pg-sprite"
+
+// applicationName is the application_name cfg's sessions report.
+func applicationName(cfg Config) string {
+	if cfg.ApplicationName == "" {
+		return defaultApplicationName
+	}
+	return cfg.ApplicationName
+}
+
 // buildPoolConfig translates Config into a pgxpool configuration. It is pure
 // (no dialing), so every option's wiring is unit-testable without a server.
 func buildPoolConfig(cfg Config) (*pgxpool.Config, error) {
@@ -288,7 +309,7 @@ func buildPoolConfig(cfg Config) (*pgxpool.Config, error) {
 	// A bare integer is interpreted by PostgreSQL as milliseconds.
 	rp["lock_timeout"] = strconv.FormatInt(lockTimeout.Milliseconds(), 10)
 	rp["statement_timeout"] = strconv.FormatInt(stmtTimeout.Milliseconds(), 10)
-	rp["application_name"] = "pg-sprite"
+	rp["application_name"] = applicationName(cfg)
 	requestOutputFormat(rp)
 	// The same two bounds are also applied as statements on every new
 	// connection. A startup parameter is the earliest a bound can take
