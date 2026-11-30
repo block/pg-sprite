@@ -99,7 +99,7 @@ import (
 // Version 41 added the trigger_reads and unchecked_triggers decision fields.
 // Version 42 added the catalog_only_steps decision field and widened
 // proven_catalog_only to every shape the server proves.
-const FormatVersion = 42
+const FormatVersion = 43
 
 // Source identifies which front door derived the plan.
 type Source string
