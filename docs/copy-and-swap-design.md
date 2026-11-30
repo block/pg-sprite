@@ -384,6 +384,17 @@ other, publication and all, in `Dropped` with the close's error on `Unclosed`
 (`decode.ErrSlotDroppedConnectionNotClosed`), and the pass goes on; a slot of the name still
 there stops the pass at it, in `Failed` alone, publication kept.
 
+A host that calls `decode.DropSlot` or `decode.DropIdleSlot` itself reads the drop's outcome from
+the error:
+
+- `nil`: the slot and the publication of its name are gone.
+- `decode.ErrSlotDroppedConnectionNotClosed`: both are gone; only the drop's replication
+  connection failed to close, and the close's error is in the chain.
+- `decode.ErrSlotDroppedPublicationLeft`: the slot is gone; the publication the error names is
+  left.
+- Any other error: the publication is left, and the slot may be too. It is gone only when the
+  server ran the drop and its reply was lost, so a host that must know reads `decode.InspectSlot`.
+
 ```go
 // reapOrphans drops the engine's orphan slots in the database cfg names.
 func reapOrphans(ctx context.Context, cfg dbconn.Config) error {

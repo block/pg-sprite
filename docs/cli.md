@@ -901,7 +901,10 @@ the replication connection a drop ran on fails to close after the server
 ran the drop, `reap` reads the catalog on its ordinary connection: a slot
 no longer there is dropped like any other, its publication with it, and
 the pass goes on, writing the close's failure to stderr as a warning; a
-slot of the name still there stops the pass at it, publication kept.
+slot of the name still there stops the pass at it, publication kept. The
+close's failure leaves nothing to clean up, so it does not change the exit
+code, and the `--json` report lists the slot in `dropped` with no mark of
+it: a script that alerts on a failed close reads stderr.
 
 A database without the checkpoint table has no row that can show a slot is
 an orphan, so `reap` examines no slot there, drops nothing, and exits 0. A

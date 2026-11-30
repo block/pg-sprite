@@ -185,7 +185,11 @@ func CreateSlot(ctx context.Context, cfg dbconn.Config, pool *pgxpool.Pool, targ
 // DropSlot drops it — waiting out a holder under ctx alone, refusing a
 // foreign slot of the name as a *ForeignStateError — and the publication is
 // then verified as CreateSlot verifies it, so a publication that is not the
-// route's own is refused rather than adopted.
+// route's own is refused rather than adopted. A drop the catalog confirms
+// whose replication connection then fails to close stops the replacement
+// before the create, with the close's error: the old slot is gone and no
+// new one exists, so the caller's next attempt finds no slot to drop and
+// creates one.
 //
 // The publication stays because the source stays live: a write to the
 // target table looks up the publications that publish it while it runs,
@@ -203,7 +207,7 @@ func ReplaceSlot(ctx context.Context, cfg dbconn.Config, pool *pgxpool.Pool, tar
 		return nil, err
 	}
 	if closeErr != nil {
-		return nil, closeErr
+		return nil, fmt.Errorf("replace slot %s: the old slot is dropped, no new slot was created: %w", name, closeErr)
 	}
 	return CreateSlot(ctx, cfg, pool, target)
 }

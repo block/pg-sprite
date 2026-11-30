@@ -5,6 +5,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -63,6 +64,63 @@ func TestDropIdleSlotOfAHeldSlotWhoseConnectionFailsToCloseLeavesBoth(t *testing
 	require.NoError(t, err)
 	assert.True(t, found, "the holder keeps the slot")
 	assert.True(t, f.publicationExists(t, slot.Name()), "a slot drop that was refused leaves the publication")
+}
+
+// A drop whose wait the caller's context ends is not a drop, and a close
+// that fails after it does not make it one: the holder keeps the slot, the
+// publication stays, and the close's error rides beside the context's
+// without the sentinel that would call the drop complete (ST-3).
+func TestDropSlotEndedByItsContextWhoseConnectionFailsToCloseIsNotADrop(t *testing.T) {
+	f := newSlotFixture(t)
+	slot := f.createSlot(t)
+	require.NoError(t, slot.Close(t.Context()))
+	release := f.holdSlot(t, slot)
+	defer release()
+	fault := &testutil.SlotDropFault{FailClose: true}
+	cfg := f.cfg
+	cfg.BeforeConnect = fault.BeforeConnect
+
+	dropCtx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
+	defer cancel()
+	err := decode.DropSlot(dropCtx, cfg, f.pool, slot.Name())
+
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.ErrorIs(t, err, testutil.ErrInjectedCloseFailure, "the close's error rides beside the failure")
+	assert.NotErrorIs(t, err, decode.ErrSlotDroppedConnectionNotClosed)
+	assert.NotErrorIs(t, err, decode.ErrSlotDroppedPublicationLeft)
+	assert.Equal(t, int64(1), fault.ClosesFailed())
+	_, found, err := decode.InspectSlot(t.Context(), f.pool, slot.Name())
+	require.NoError(t, err)
+	assert.True(t, found, "the holder keeps the slot")
+	assert.True(t, f.publicationExists(t, slot.Name()), "a slot drop that failed leaves the publication")
+}
+
+// Both recoveries in one drop: the replication connection fails to close
+// after the server ran the drop, and the first catalog read that confirms
+// it loses its backend. The second read on another pool connection shows
+// no slot, so the publication is dropped and the close's error comes back
+// as ErrSlotDroppedConnectionNotClosed (ST-3).
+func TestDropSlotWhoseConnectionFailsToCloseConfirmsOnAFreshRead(t *testing.T) {
+	f := newSlotFixture(t)
+	slot := f.createSlot(t)
+	require.NoError(t, slot.Close(t.Context()))
+	fault := &testutil.SlotDropFault{FailClose: true}
+	cfg := f.cfg
+	cfg.BeforeConnect = fault.BeforeConnect
+	var terminated atomic.Int64
+	pool := poolLosingASlotReadAfterTheDrop(t, f, fault, &terminated)
+
+	err := decode.DropSlot(t.Context(), cfg, pool, slot.Name())
+
+	require.ErrorIs(t, err, decode.ErrSlotDroppedConnectionNotClosed)
+	require.ErrorIs(t, err, testutil.ErrInjectedCloseFailure, "the close's own error is in the chain")
+	assert.NotErrorIs(t, err, decode.ErrSlotDroppedPublicationLeft)
+	assert.Equal(t, int64(1), fault.ClosesFailed())
+	assert.Equal(t, int64(1), terminated.Load(), "the first confirming read lost its backend")
+	_, found, err := decode.InspectSlot(t.Context(), f.pool, slot.Name())
+	require.NoError(t, err)
+	assert.False(t, found, "the server ran the drop")
+	assert.False(t, f.publicationExists(t, slot.Name()), "the publication went after the slot")
 }
 
 // The catalog read that confirms a drop runs on the pool after the server

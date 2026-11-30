@@ -40,7 +40,10 @@ var ErrSlotDroppedPublicationLeft = errors.New("no slot of the name remains; pub
 // drop. A drop that failed, or that left the publication, returns its own
 // error joined with the close's, without this sentinel, so errors.Is(err,
 // ErrSlotDroppedConnectionNotClosed) never makes a partial drop read as
-// complete.
+// complete. Store.ReapOrphanSlots counts such a slot dropped and goes on;
+// the copy-and-swap runner and discard stop on the error as on any other,
+// and a rerun finds no slot or publication left to drop. ReplaceSlot,
+// which keeps the publication, returns its own error instead.
 var ErrSlotDroppedConnectionNotClosed = errors.New("slot and publication dropped; closing the replication connection failed")
 
 // DropSlot drops the engine's replication slot and publication of the given
