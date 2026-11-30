@@ -4,7 +4,8 @@ This is the provisioning contract for the PostgreSQL role pg-sprite connects as 
 **engine role**. It answers one question precisely: *what is the minimum access a database
 user needs to run schema changes against tables it does not own?* Every requirement here is
 mechanically checkable, and the engine's preflight refuses with the exact missing `GRANT`
-rather than failing mid-change.
+rather than failing mid-change, except the database identity read below, which no default
+server restricts.
 
 The contract is deliberately tiered: a team that only ever needs in-place `ALTER TABLE` and
 online index builds should not be asked to provision replication access it will never use.
@@ -61,10 +62,20 @@ requires no additional grant in any tier. Naming the holder of a contended lock 
 `pg_stat_activity`; a role that cannot see other sessions still gets the holder's backend PID.
 
 Before a copy-and-swap run takes that lock, it proves the pool and the lock connection reach
-the same database by reading `pg_control_system()` on both. PostgreSQL 14 to 18 let `PUBLIC`
-execute it, so no tier needs a grant for it, `pg_monitor` included. A server that revokes it
-from `PUBLIC` stops the run before anything executes, with the server's `permission denied`
-(SQLSTATE `42501`); grant `EXECUTE` on `pg_catalog.pg_control_system()` to the engine role.
+the same database by reading `pg_control_system()` on both. The partitioned index, key, and
+foreign key builds and the row security route make the same check before they take the lock,
+and a live copy-and-swap's slot lock and replication stream read it too. PostgreSQL 14 to 18
+let `PUBLIC` execute it, so no tier needs a grant for it, `pg_monitor` included.
+
+This is the one requirement with no preflight check. A server that revokes the function from
+`PUBLIC` stops the run before anything executes, with no verdict and the server's
+`permission denied` (SQLSTATE `42501`) in the returned error. The fix is run by the function's
+owner (a superuser on a self-managed server) or a role holding the privilege with grant
+option; from any other session the `GRANT` changes nothing and PostgreSQL only warns:
+
+```sql
+GRANT EXECUTE ON FUNCTION pg_catalog.pg_control_system() TO pgsprite_engine;
+```
 
 | Tier | Capability | Required access | Preflight check |
 | --- | --- | --- | --- |
