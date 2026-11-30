@@ -464,7 +464,7 @@ func runStatement(ctx context.Context, pool *pgxpool.Pool, st statement.Statemen
 			"last_saved", stopped.cp.UpdatedAt, "route", string(classified.Route))
 		v, err = copyAndSwap(ctx, pool, st, opts, step, logger)
 	case held:
-		v = notNullAlreadyHeldVerdict(st, heldColumn)
+		v, err = runNotNullAlreadyHeld(ctx, pool, st, heldColumn)
 	default:
 		v, err = dispatch(ctx, pool, st, canonical, rs, opts, step, adopts, validates, dropped, logger)
 	}

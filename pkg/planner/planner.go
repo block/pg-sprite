@@ -1076,7 +1076,11 @@ type Facts struct {
 	// NULL, on the table and every table below it
 	// (preflight.NotNullColumns), so SET NOT NULL changes nothing. A
 	// column absent from the map allows NULL somewhere in the tree, or the
-	// fact was not read, as in an offline lint.
+	// fact was not read, as in an offline lint. Set it only together with
+	// NotNullHelpers, read from the same table: a column NOT NULL whose
+	// helper CHECK an earlier run left still takes the sequence, which drops
+	// the helper, and without NotNullHelpers it is taken for a no-op and the
+	// helper stays (NotNullAlreadyHeld).
 	NotNullColumns map[string]bool
 	// Publishing names the publications that send the table's changes,
 	// or a new table's, and the pgoutput slots that may read them
@@ -1535,6 +1539,10 @@ func subscriptionsReached(op statement.Op, reason Reason, subs preflight.Subscri
 	case op.Kind == statement.OpAlterColumnType && reason == ReasonBinaryCoercible:
 		// The new type accepts every value of the old one, which already
 		// accepts everything the publisher sends.
+		return nil, nil
+	case op.Kind == statement.OpSetNotNull && reason == ReasonMetadataOnly:
+		// The column is already NOT NULL (NotNullAlreadyHeld), so the
+		// subscriber's table already refuses what it will refuse after.
 		return nil, nil
 	case stopsReplication(op), subs.DropsIdentity(op.Kind, op.Name, op.Indexes):
 		return reached, nil

@@ -14,6 +14,7 @@ import (
 	"github.com/block/pg-sprite/pkg/executor"
 	"github.com/block/pg-sprite/pkg/migrate"
 	"github.com/block/pg-sprite/pkg/planner"
+	"github.com/block/pg-sprite/pkg/suggest"
 	"github.com/block/pg-sprite/pkg/verdict"
 )
 
@@ -54,6 +55,7 @@ func TestRunSetNotNullOnAColumnAlreadyNotNullRunsNothing(t *testing.T) {
 	assert.Equal(t, verdict.OutcomeExecuted, v.Outcome, v.Detail)
 	assert.Equal(t, schema+".orders", v.Table)
 	assert.Empty(t, v.ExecutedSQL, "no step ran")
+	assert.True(t, v.AlreadyNotNull, "the verdict says nothing ran because the column was already NOT NULL")
 	assert.False(t, v.Forced)
 	assert.Empty(t, v.Code)
 	assert.Empty(t, scans.of("orders"), "nothing read the table's rows")
@@ -125,9 +127,127 @@ func TestRunSetNotNullDropsTheHelperARunLeftAfterSettingNotNull(t *testing.T) {
 		fmt.Sprintf(`ALTER TABLE "%s"."orders" ALTER COLUMN "customer_id" SET NOT NULL`, schema),
 		fmt.Sprintf(`ALTER TABLE "%s"."orders" DROP CONSTRAINT "orders_customer_id_not_null_check"`, schema),
 	}, v.ExecutedSQL)
+	assert.False(t, v.AlreadyNotNull, "the helper was still on the table, so the run had work to do")
 	assert.False(t, constraintOnTable(t, pool, schema, "orders", "orders_customer_id_not_null_check"), "the last step drops the helper")
 	assert.True(t, columnNotNull(t, pool, schema, "orders", "customer_id"))
 	assert.Empty(t, scans.of("orders"), "nothing read the table's rows")
+}
+
+// A role that does not own the table could not run
+//
+//	ALTER TABLE orders ALTER COLUMN customer_id SET NOT NULL
+//
+// PostgreSQL checks ownership before it looks at the column, so the run
+// refuses the role with the privilege it lacks, as it does for a column that
+// allows NULL, rather than report the change converged.
+func TestRunSetNotNullOnAColumnAlreadyNotNullRefusesARoleThatDoesNotOwnTheTable(t *testing.T) {
+	serverURL := testutil.StartPostgres(t)
+	pool, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: serverURL})
+	require.NoError(t, err)
+	t.Cleanup(pool.Close)
+	schema := testutil.NewSchema(t, pool)
+	_, err = pool.Exec(t.Context(), fmt.Sprintf(`
+		CREATE TABLE %[1]s.orders (
+			id          bigint PRIMARY KEY,
+			customer_id bigint NOT NULL
+		)`, schema))
+	require.NoError(t, err)
+	engine, _ := enumRole(t, pool, schema, serverURL, true)
+
+	v, err := migrate.Run(t.Context(), engine,
+		parseOne(t, fmt.Sprintf(`ALTER TABLE %s.orders ALTER COLUMN customer_id SET NOT NULL`, schema)), runOptions())
+	require.NoError(t, err, "a missing privilege is a refusal, not an error")
+	assert.Equal(t, verdict.OutcomeRefused, v.Outcome, v.Detail)
+	assert.Equal(t, verdict.ReasonInsufficientPrivileges, v.Reason)
+	assert.False(t, v.AlreadyNotNull)
+}
+
+// The column must be NOT NULL on every table of the tree, sub-partitions
+// included, and is matched by its exact name. With
+//
+//	CREATE TABLE events (
+//	    id       bigint NOT NULL,
+//	    "Due At" date NOT NULL,
+//	    region   text NOT NULL
+//	) PARTITION BY LIST (region);
+//
+// and a partition itself partitioned by "Due At", a SET NOT NULL on "Due At"
+// runs nothing.
+func TestRunSetNotNullOnAColumnNotNullAcrossASubPartitionedTreeRunsNothing(t *testing.T) {
+	pool, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: testutil.StartPostgres(t)})
+	require.NoError(t, err)
+	t.Cleanup(pool.Close)
+	schema := testutil.NewSchema(t, pool)
+	_, err = pool.Exec(t.Context(), fmt.Sprintf(`
+		CREATE TABLE %[1]s.events (
+			id       bigint NOT NULL,
+			"Due At" date NOT NULL,
+			region   text NOT NULL
+		) PARTITION BY LIST (region);
+		CREATE TABLE %[1]s.events_eu PARTITION OF %[1]s.events
+			FOR VALUES IN ('eu')
+			PARTITION BY RANGE ("Due At");
+		CREATE TABLE %[1]s.events_eu_2027 PARTITION OF %[1]s.events_eu
+			FOR VALUES FROM ('2027-01-01') TO ('2028-01-01');
+		INSERT INTO %[1]s.events VALUES (1, '2027-03-01', 'eu')`, schema))
+	require.NoError(t, err)
+
+	v, err := migrate.Run(t.Context(), pool,
+		parseOne(t, fmt.Sprintf(`ALTER TABLE %s.events ALTER COLUMN "Due At" SET NOT NULL`, schema)), runOptions())
+	require.NoError(t, err)
+	assert.Equal(t, verdict.OutcomeExecuted, v.Outcome, v.Detail)
+	assert.True(t, v.AlreadyNotNull)
+	assert.Empty(t, v.ExecutedSQL)
+}
+
+// PostgreSQL runs the DROP NOT NULL of
+//
+//	ALTER TABLE orders ALTER COLUMN customer_id DROP NOT NULL, ALTER COLUMN customer_id SET NOT NULL
+//
+// before its SET NOT NULL, so the SET NOT NULL meets a nullable column and
+// would scan every row: the statement is not the no-op a lone SET NOT NULL
+// on that column is. It blocks the table and has no safer form as one
+// statement, so it is refused with the guidance to split it, and the column
+// stays NOT NULL.
+func TestRunSetNotNullAfterADropNotNullInTheSameStatementIsNotANoOp(t *testing.T) {
+	pool, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: testutil.StartPostgres(t)})
+	require.NoError(t, err)
+	t.Cleanup(pool.Close)
+	schema := testutil.NewSchema(t, pool)
+	_, err = pool.Exec(t.Context(), fmt.Sprintf(`
+		CREATE TABLE %[1]s.orders (
+			id          bigint PRIMARY KEY,
+			customer_id bigint NOT NULL
+		)`, schema))
+	require.NoError(t, err)
+	opts := runOptions()
+	opts.AllowDestructive = schema + ".orders"
+
+	v, err := migrate.Run(t.Context(), pool, parseOne(t, fmt.Sprintf(`
+		ALTER TABLE %s.orders
+			ALTER COLUMN customer_id DROP NOT NULL,
+			ALTER COLUMN customer_id SET NOT NULL`, schema)), opts)
+	require.NoError(t, err)
+	assert.Equal(t, verdict.OutcomeRefused, v.Outcome, v.Detail)
+	assert.Equal(t, suggest.GuidanceSplitStatement, v.Guidance)
+	assert.False(t, v.AlreadyNotNull)
+	assert.Empty(t, v.ExecutedSQL)
+	assert.True(t, columnNotNull(t, pool, schema, "orders", "customer_id"))
+
+	// Under --force the statement runs as written, whichever operation is
+	// written first: the SET NOT NULL leading it is not a lone one, so the
+	// run is not taken for the no-op.
+	opts.Force = schema + ".orders"
+	forced := fmt.Sprintf(`
+		ALTER TABLE %s.orders
+			ALTER COLUMN customer_id SET NOT NULL,
+			ALTER COLUMN customer_id DROP NOT NULL`, schema)
+	v, err = migrate.Run(t.Context(), pool, parseOne(t, forced), opts)
+	require.NoError(t, err)
+	assert.Equal(t, verdict.OutcomeExecuted, v.Outcome, v.Detail)
+	assert.False(t, v.AlreadyNotNull)
+	assert.True(t, v.Forced)
+	assert.True(t, columnNotNull(t, pool, schema, "orders", "customer_id"), "PostgreSQL runs the DROP NOT NULL first")
 }
 
 // A run of the online sequence stopped after adding its helper and before

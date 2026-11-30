@@ -1102,6 +1102,7 @@ is codified upstream in SchemaBot's
 and PostgreSQL `lock_timeout`). Contract points for the PostgreSQL adapter:
 
 - **A rerun detach that finds nothing to do.** An `executed-natively` verdict with `already_detached: true` ran nothing: the named partition was already a table of its own with the table's columns ([execution model](execution-model.md)), and `executed_sql` is empty for that reason, not because the submitted form ran as-is. Record it as done without recording a statement as run; the `partition-detach-interrupted` row below is the rerun that leads here. A library caller of `executor.RunSequence` reads the same from `StepReport.AlreadyDetached` on a nil error.
+- **A `SET NOT NULL` on a column already `NOT NULL`.** An `executed-natively` verdict with `already_not_null: true` ran nothing: the column was already `NOT NULL` on the table and every table below it, with no helper check of an earlier run left, and `executed_sql` is empty for that reason. Record it as done without recording a statement as run. The run still checks the role's privileges first, so a role that could not run the statement gets `insufficient-privileges`, as for a column that allows `NULL`.
 - **Refusal source.** On the Spirit side the refused-statement signal is Spirit's own refusal;
   here it is pg-sprite's classify verdict. `Plan` maps a pg-sprite *refuse* →
   `engine.ExecutionModeBlocked` with the refusal reason as `ModeReason`. Only after that

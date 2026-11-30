@@ -1,11 +1,15 @@
 package migrate
 
 import (
+	"context"
+	"errors"
 	"fmt"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/block/pg-sprite/pkg/planner"
+	"github.com/block/pg-sprite/pkg/preflight"
 	"github.com/block/pg-sprite/pkg/statement"
 	"github.com/block/pg-sprite/pkg/verdict"
 )
@@ -27,15 +31,30 @@ func notNullAlreadyHeld(st statement.Statement, facts planner.Facts) (string, bo
 	return ops[0].Column, planner.NotNullAlreadyHeld(ops[0].Column, facts), nil
 }
 
-// notNullAlreadyHeldVerdict is the verdict of a SET NOT NULL on a column
-// already NOT NULL on the table and every table below it: executed, with
-// nothing run, as for any change the live table already matches.
-func notNullAlreadyHeldVerdict(st statement.Statement, column string) verdict.Verdict {
+// runNotNullAlreadyHeld ends a SET NOT NULL on a column already NOT NULL on
+// the table and every table below it: executed, with nothing run, as for
+// any change the live table already matches. The role must still hold what
+// the statement needs, as PostgreSQL would check before it found nothing to
+// do, so a role that could not run it is refused with the privilege it
+// lacks rather than told the change converged.
+func runNotNullAlreadyHeld(ctx context.Context, pool *pgxpool.Pool, st statement.Statement, column string) (verdict.Verdict, error) {
+	tier, err := preflight.RequiredTier([]string{st.SQL()})
+	if err != nil {
+		return verdict.Verdict{}, err
+	}
+	_, err = preflight.CheckPrivileges(ctx, pool, st.Schema(), st.Table(), preflight.Requirement{Tier: tier})
+	if privErr, ok := errors.AsType[*preflight.PrivilegeError](err); ok {
+		return privilegeVerdict(st, privErr, false), nil
+	}
+	if err != nil {
+		return verdict.Verdict{}, err
+	}
 	return verdict.Verdict{
-		Outcome:   verdict.OutcomeExecuted,
-		Statement: st.SQL(),
-		Table:     qualified(st),
+		Outcome:        verdict.OutcomeExecuted,
+		Statement:      st.SQL(),
+		Table:          qualified(st),
+		AlreadyNotNull: true,
 		Detail: fmt.Sprintf("already converged: column %s is already NOT NULL on %s and every table below it; nothing to run",
 			pgx.Identifier{column}.Sanitize(), qualified(st)),
-	}
+	}, nil
 }

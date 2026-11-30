@@ -1219,6 +1219,44 @@ func TestClassifySetNotNullOnAColumnAlreadyNotNullStillDropsALiveHelper(t *testi
 	}, d.SaferSQL)
 }
 
+// PostgreSQL runs a DROP NOT NULL before a SET NOT NULL wherever it is
+// written, so in
+//
+//	ALTER TABLE s.t ALTER COLUMN age DROP NOT NULL, ALTER COLUMN age SET NOT NULL
+//
+// the SET NOT NULL meets a nullable column and scans every row, even though
+// the facts say age is NOT NULL before the statement.
+func TestClassifySetNotNullAfterADropNotNullInTheSameStatementIsNotAlreadyHeld(t *testing.T) {
+	held := facts
+	held.NotNullColumns = map[string]bool{"age": true}
+	plan, err := planner.Classify("ALTER TABLE s.t ALTER COLUMN age DROP NOT NULL, ALTER COLUMN age SET NOT NULL", held)
+	require.NoError(t, err)
+	require.Len(t, plan.Decisions, 2)
+	setNotNull := plan.Decisions[1]
+	assert.Equal(t, planner.ReasonSaferIdiom, setNotNull.Reason)
+	assert.False(t, setNotNull.ProvenCatalogOnly, "the DROP NOT NULL runs first, so the SET NOT NULL scans every row")
+}
+
+// A SET NOT NULL on a column already NOT NULL changes nothing on the table,
+// so it stops no subscription: the subscriber's copy already refuses the
+// NULLs it will refuse after.
+func TestClassifySetNotNullOnAColumnAlreadyNotNullStopsNoSubscription(t *testing.T) {
+	sub := []string{`"sub_orders"`}
+	held := facts
+	held.NotNullColumns = map[string]bool{"age": true}
+	held.Subscriptions = preflight.Subscriptions{Tree: sub, Own: sub}
+
+	plan, err := planner.Classify("ALTER TABLE s.t ALTER COLUMN age SET NOT NULL", held)
+	require.NoError(t, err)
+	require.Len(t, plan.Decisions, 1)
+	assert.Equal(t, planner.ReasonMetadataOnly, plan.Decisions[0].Reason)
+	assert.Empty(t, plan.Decisions[0].StopsSubscriptions)
+
+	nullable, err := planner.Classify("ALTER TABLE s.t ALTER COLUMN name SET NOT NULL", held)
+	require.NoError(t, err)
+	assert.Equal(t, sub, nullable.Decisions[0].StopsSubscriptions, "a column that allows NULL still stops the subscription")
+}
+
 func TestClassifyAddPrimaryKeySequence(t *testing.T) {
 	d := classifyOne(t, "ALTER TABLE s.t ADD CONSTRAINT t_pkey PRIMARY KEY (id)")
 	assert.Equal(t, []string{
