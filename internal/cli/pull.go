@@ -33,9 +33,13 @@ type pullResult struct {
 	path   string
 	status pullStatus
 	err    error
+	// leftOut names the table's unfinished index builds, which the file
+	// leaves out because the table does not deliver them.
+	leftOut []string
 }
 
-type tablePuller func(context.Context, *pgxpool.Pool, string, string, string) error
+// tablePuller writes one table's file and returns the indexes it left out.
+type tablePuller func(context.Context, *pgxpool.Pool, string, string, string) ([]string, error)
 
 func (c *PullCmd) run(ctx context.Context, out io.Writer) error {
 	pool, err := dbconn.NewPool(ctx, c.Config())
@@ -87,8 +91,8 @@ func pullTables(ctx context.Context, pool *pgxpool.Pool, schema, outDir string, 
 			continue
 		}
 		seenPaths[pathKey] = table
-		err = pull(ctx, pool, schema, table, path)
-		result := pullResult{table: table, path: path, status: pullStatusPulled}
+		leftOut, err := pull(ctx, pool, schema, table, path)
+		result := pullResult{table: table, path: path, status: pullStatusPulled, leftOut: leftOut}
 		if err != nil {
 			result.status = pullStatusError
 			result.err = err
@@ -114,19 +118,23 @@ type renderRefusal struct{ err error }
 func (e *renderRefusal) Error() string { return e.err.Error() }
 func (e *renderRefusal) Unwrap() error { return e.err }
 
-func pullOneTable(ctx context.Context, pool *pgxpool.Pool, schema, table, path string) error {
+func pullOneTable(ctx context.Context, pool *pgxpool.Pool, schema, table, path string) ([]string, error) {
 	model, err := schemadiff.Introspect(ctx, pool, schema, table)
 	if err != nil {
-		return fmt.Errorf("introspect %s.%s: %w", schema, table, err)
+		return nil, fmt.Errorf("introspect %s.%s: %w", schema, table, err)
 	}
 	rendered, err := schemadiff.Render(model)
 	if errors.Is(err, schemadiff.ErrUnrenderableRowSecurity) {
 		rendered, err = schemadiff.RenderWithRowSecurity(model)
 	}
 	if err != nil {
-		return &renderRefusal{err: err}
+		return nil, &renderRefusal{err: err}
 	}
-	return pullRenderedFile(path, rendered)
+	var leftOut []string
+	for _, ix := range schemadiff.UnfinishedBuilds(model) {
+		leftOut = append(leftOut, ix.Name)
+	}
+	return leftOut, pullRenderedFile(path, rendered)
 }
 
 func pullRenderedFile(path, rendered string) error {
@@ -154,6 +162,12 @@ func writePullText(out io.Writer, results []pullResult) error {
 		case pullStatusPulled:
 			counts[result.status]++
 			_, err = fmt.Fprintf(out, "PULLED  %s -> %s\n", result.table, result.path)
+			for _, index := range result.leftOut {
+				if err != nil {
+					break
+				}
+				_, err = fmt.Fprintf(out, "  left out index %s: invalid, a concurrent build that did not finish; drop it with DROP INDEX CONCURRENTLY, or rebuild it with REINDEX INDEX CONCURRENTLY\n", index)
+			}
 		case pullStatusRefused:
 			counts[result.status]++
 			_, err = fmt.Fprintf(out, "REFUSED %s: %v\n", result.table, result.err)
