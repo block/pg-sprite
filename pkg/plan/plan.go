@@ -104,7 +104,9 @@ import (
 // rewrite-required.
 // Version 44 added the create-enum-type change kind, which a plan for a
 // desired enum type file carries when the schema lacks the type.
-const FormatVersion = 44
+// Version 45 added the dependent-rule reason and the dependent_rules
+// decision field.
+const FormatVersion = 45
 
 // Source identifies which front door derived the plan.
 type Source string

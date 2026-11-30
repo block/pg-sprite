@@ -900,9 +900,11 @@ step rolls back, every partition's foreign key stays, and the rerun adopts them.
 advisory lock. A plain `ATTACH PARTITION` scans the new table and the parent's `DEFAULT`
 partition, builds the parent's missing indexes, and validates its foreign keys, all under
 `ACCESS EXCLUSIVE`. The flow does each of those first while writes go on: a validated `CHECK` on
-the new table that implies the bound, the parent's `CHECK`s and `NOT NULL`s, its indexes built
-concurrently, its foreign keys added `NOT VALID` and validated, and last a validated `CHECK` on
-the `DEFAULT` partition that excludes the bound. The `ATTACH` then changes only the catalog and
+the new table that implies the bound, the parent's `CHECK`s, its `NOT NULL`s (one helper `CHECK`
+covers every such column and is validated once, so the new table is scanned once for all of them,
+and each `SET NOT NULL` skips its scan), its indexes built concurrently, its foreign keys added
+`NOT VALID` and validated, and last a validated `CHECK` on the `DEFAULT` partition that excludes
+the bound. The `ATTACH` then changes only the catalog and
 drops both proof `CHECK`s in its own transaction; an `ATTACH` that would still scan or build is
 refused rather than run. `migrate.Run` routes a lone `ATTACH PARTITION ... FOR VALUES` to it
 without `--force`, under `Budget.Brief` for the `ATTACH`, `Budget.Validate` for the proofs,
@@ -928,8 +930,16 @@ CONSTRAINT` that removes it, and an operator runs it unless the table turns out 
 Everything else a stop leaves stays on the new table, and **running the same statement again
 resumes from it**: the bound proof (a `CHECK` named `pgsprite_attach_bound_...`, enforced for new
 rows, refusing only rows the attach would refuse), the parent's `CHECK`s and `NOT NULL`s, the
-built indexes and key constraints, and the validated foreign keys. A rerun that finds the table
-already attached drops any proof still there and reports each as a `dropped` step.
+`NOT NULL` helper (a `CHECK` named `pgsprite_attach_notnull_...`, enforced for new rows in every
+column it covers from the moment it is added, which the rerun uses or drops), the built indexes
+and key constraints, and the validated foreign keys. One helper covers every `NOT NULL` column, so
+the step runs one `ADD` and one `VALIDATE` for all of them, then each column's `SET NOT NULL`,
+then one `DROP`. The helper's name is derived from the columns it covers, so a helper left before
+the parent's `NOT NULL` columns changed is not the rerun's proof; the rerun drops it once every
+column is `NOT NULL`, with any one-column helpers an older release left. A run stopped on that
+older release validates once more on this one, because its one-column helpers cannot prove the
+combined `CHECK`. A rerun that finds the table already attached drops
+any proof still there and reports each as a `dropped` step.
 
 | Outcome | Persists | Retry | Orchestrator action |
 | --- | --- | --- | --- |
@@ -1102,6 +1112,7 @@ is codified upstream in SchemaBot's
 and PostgreSQL `lock_timeout`). Contract points for the PostgreSQL adapter:
 
 - **A rerun detach that finds nothing to do.** An `executed-natively` verdict with `already_detached: true` ran nothing: the named partition was already a table of its own with the table's columns ([execution model](execution-model.md)), and `executed_sql` is empty for that reason, not because the submitted form ran as-is. Record it as done without recording a statement as run; the `partition-detach-interrupted` row below is the rerun that leads here. A library caller of `executor.RunSequence` reads the same from `StepReport.AlreadyDetached` on a nil error.
+- **A `SET NOT NULL` on a column already `NOT NULL`.** An `executed-natively` verdict with `already_not_null: true` ran nothing: the column was already `NOT NULL` on the table and every table below it, with no helper check of an earlier run left, and `executed_sql` is empty for that reason. Record it as done without recording a statement as run. The run still checks the role's privileges first, so a role that could not run the statement gets `insufficient-privileges`, as for a column that allows `NULL`.
 - **Refusal source.** On the Spirit side the refused-statement signal is Spirit's own refusal;
   here it is pg-sprite's classify verdict. `Plan` maps a pg-sprite *refuse* →
   `engine.ExecutionModeBlocked` with the refusal reason as `ModeReason`. Only after that
