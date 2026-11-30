@@ -198,7 +198,10 @@ the same binary through a real project's schema-change history and is not
 a CI gate; so is the [load proof](#the-load-proof) (`make load-proof`), which
 drives it through a copy-and-swap under a concurrent write load, and its
 [library variant](#the-library-load-proof) (`make load-proof-library`), which
-drives the same change through `migrate.Run`, and its
+drives the same change through `migrate.Run`, with its
+[immediate-resume variant](#resuming-at-once-while-the-slot-is-held)
+(`make load-proof-library-immediate`), which resumes while a lost host's
+stream still holds the slot, and its
 [kill variant](#the-kill-load-proof) (`make load-proof-kill`), which kills
 the binary with SIGKILL and runs it again. *Binds:*
 Phase 2 (first executing command). *Source:* pgroll `make examples` CI job; pg_repack driving its CLI through `pg_regress`.
@@ -241,6 +244,7 @@ capability no peer suite has.
 | `make replay` / `make replay-refresh` / `make replay-down` | Corpus replay ([replay/README.md](../replay/README.md)): drive the built binary through a pinned real-project schema-change history, asserting each statement's typed outcome. Operator-run, not a CI gate. |
 | `make load-proof LOAD_PROOF_FREE_DISK=…` | The [load proof](#the-load-proof): the built binary carries a copy-and-swap over a large table while a concurrent workload writes it, and writes `results.json`. Operator-run, not a CI gate; skipped unless `LOAD_PROOF=1`, which the target sets. |
 | `make load-proof-library LOAD_PROOF_FREE_DISK=…` | The [library load proof](#the-library-load-proof): the same change under the same load, driven in-process through `migrate.Run`, cancelled through its context mid-copy and mid-verify and resumed each time, and writes `results-library.json`. Operator-run, not a CI gate; skipped unless `LOAD_PROOF_LIBRARY=1`, which the target sets. |
+| `make load-proof-library-immediate LOAD_PROOF_FREE_DISK=…` | The [immediate-resume variant](#resuming-at-once-while-the-slot-is-held) of the library load proof: after each stop a stand-in for a lost host holds the slot, the host resumes at once and retries while the call is refused as `resume-slot-held`, and writes `results-library-immediate.json`. Operator-run, not a CI gate; skipped unless `LOAD_PROOF_LIBRARY_IMMEDIATE=1`, which the target sets. |
 | `make load-proof-kill LOAD_PROOF_FREE_DISK=…` | The [kill load proof](#the-kill-load-proof): the same change under the same load, run through the built binary, killed with SIGKILL mid-copy and mid-verify and run again each time, and writes `results-kill.json`. Operator-run, not a CI gate; skipped unless `LOAD_PROOF_KILL=1`, which the target sets. |
 | `make slot-release-proof` | The slot release proof: a catch-up on a busy source runs on the real clock through two of PostgreSQL's own slot releases (about 15 seconds apart) with the slot's retained WAL crossing the lag ceiling before each, and logs the slot's positions at every reading. `PG_VERSION` selects the major. A minute or more of wall-clock time per run, so not a merge gate; skipped unless `SLOT_RELEASE_PROOF=1`, which the target sets. CI runs it as the `Slot Release Proof` workflow weekly on `main` (and on demand), once per major 14 → 18 with each major a separate job, and on any pull request that changes the workflow or the proof's test file; the workflow is not part of `all-green`. Each scheduled run also re-enables the workflow through the API, so GitHub's 60-day inactivity rule does not switch the schedule off. A red job is the first place to look when a major's release cadence may have changed, but on a shared runner it can also be contention or an image pull, so read the logged positions before changing the sizing rule. GitHub itself opens no issue for a failed scheduled run (it emails only whoever last edited the schedule), so the workflow's `report` job does: after every scheduled run, a run that did not pass on every major opens one issue labelled `slot-release-proof`, or comments on the open one, with the run's link, the date, and the majors that did not pass; the next scheduled run that passes comments with its link and closes the issue. The job adopts only an issue it opened (the label and its own title), so a hand-written issue that shares the label is never commented on or closed, and it creates the label only when it opens an issue. A cancelled or skipped proof counts as not passing, since it proved nothing that week, and never closes the issue; on-demand and pull-request runs never touch it, and neither does a re-run of an older scheduled run once a newer one exists. The issue reports scheduled runs that happened and whose proof finished: a schedule GitHub or an admin disabled files nothing, and a failed `keepalive` turns the run red without filing, so the badge and the Actions tab remain the check for those. The job runs `scripts/slot-release-proof-issue.sh`, which `make test-slot-release-proof-issue` drives through each outcome against a stand-in `gh` in CI's unit job. The badge at the top of the README shows the latest scheduled run on `main`. Unit tests in `internal/testutil` pin the target to a test that exists, the matrix to the majors `make test-supported-postgres` runs, and the `report` job to every matrix job, the schedule alone, and the only `issues: write` token. The unit tests in `pkg/applier` pin the same release model on every pull request. |
 
@@ -399,11 +403,16 @@ close by. It then makes three calls with the same statement:
    verification pass (`checksum`) has compared a chunk.
 3. The third resumes from the `verifying` row and runs to its verdict.
 
-Before each resume the host waits for the server to let go of the slot the cancelled call
-held, as an importer must, since a resume that meets the slot still held is refused as
-`resume-slot-held`, and for the load to commit a few writes per worker while no call runs,
-so the stopped interval always holds writes that only the kept slot can carry into the new
-table. Nothing is timed: the phases are read from the save and the tracker, and each wait is
+Before each resume the host waits for the server to show the slot the cancelled call held
+free. A host's own cancel has already let go of it when `migrate.Run` returns, so that wait
+ends at once; a host that starts after the previous one died meets the slot held until the
+server ends the lost walsender, and is refused as `resume-slot-held` until then, which
+[the immediate-resume variant](#resuming-at-once-while-the-slot-is-held) proves. The host
+also waits for the load to commit a few writes per worker while no call runs.
+Those writes reach the new table through the kept slot only when they land at or below the
+cancelled call's saved watermark, and the load's random keys can all land above it, so this
+proof does not show the slot carried any; the kill proof below writes at or below the save
+itself. Nothing is timed: the phases are read from the save and the tracker, and each wait is
 a poll with a named deadline.
 
 A pass proves, beyond what the load proof's oracles prove of the result:
@@ -437,6 +446,37 @@ encoded as the binary prints it, with the same `verification` object.
 The library proof has been shown to pass at 20,000 and 50,000 rows on a laptop with
 `fsync=off` under the default load, and not yet at the default table size, which needs the
 same host as the load proof's default run.
+
+#### Resuming at once while the slot is held
+
+`make load-proof-library-immediate LOAD_PROOF_FREE_DISK=<free space>` runs
+`TestLoadProofLibraryImmediateResume` in
+[integration/loadproof](../integration/loadproof/library_immediate_test.go): the same
+proof, with a host that does not wait for the slot before it resumes. It is skipped unless
+`LOAD_PROOF_LIBRARY_IMMEDIATE=1`, which the target sets, and writes
+`results-library-immediate.json`.
+
+A cancelled call has already let go of its slot when `migrate.Run` returns, since its
+capture waits for the walsender to leave, so a host's own cancel never leaves the slot
+held. What does is a host that died or lost its network mid-stream: its walsender holds the
+slot until the server's `wal_sender_timeout` ends it. After each stop the proof stands one
+in: a replication connection, opened with its own `wal_sender_timeout` of 5 seconds, starts
+streaming from the stopped run's slot and then never reads or answers again, and the host
+resumes once the server shows that walsender holding the slot. The host calls `migrate.Run`
+at once, and calls again while the verdict is `refused` with cause `resume-slot-held` —
+read from the verdict's cause, never its text — backing off from 50 ms, doubling to at most
+a second, for at most the stand-in's timeout plus 30 seconds. A host's own bound must
+exceed its server's `wal_sender_timeout` (60 seconds by default), not the stand-in's
+5 seconds, which the proof sets only to keep itself quick. Every refused call must give
+back the host's connections and leave the checkpoint row exactly as it was before the first
+call, which the proof checks after each refusal.
+
+A pass proves what the library proof proves, and that every call after a stop was made
+while the stand-in held the slot and was refused as `resume-slot-held` at least once before
+the server let go and the resume went through. Each attempt's record adds
+`slot_held_retries`, the refused calls before it; `slot_held_wait_ms`, how long after its
+first call the one that went through started; and `slot_holder_pid`, the stand-in's
+backend.
 
 ### The kill load proof
 
@@ -493,7 +533,12 @@ Before each rerun the harness waits, for at most the server's `wal_sender_timeou
 seconds, for the server to let go of the slot the dead binary held, since a rerun that meets
 it held is refused as `resume-slot-held`; it never drops or takes over the slot. It also waits
 for the load to commit a few writes per worker, so the interval in which no binary runs holds
-writes only the kept slot can carry into the new table. A kill in `catching_up` is not made:
+writes only the kept slot can carry into the new table. Only a write at or below the copy's
+saved watermark needs the slot, since the resumed copy starts above it and copies a write
+above it by itself, and the load's random writes may all land above a watermark that stands
+low in the key space. So after the copy kill, once it has read the watermark the row saved,
+the harness itself updates the highest key at or below it and deletes the next one down,
+beside the load's writes. A kill in `catching_up` is not made:
 at a smoke size that phase lasts less than a poll or two, so a kill aimed at it would land
 only some of the time.
 
@@ -511,6 +556,16 @@ A pass proves, beyond what the load proof's oracles prove of the result:
   absent), the rerun copies again from the first key into the same shadow, and the proof
   asserts only what the next bullets do; `resumed_from_save` is then `false` on every run,
   so such a pass is not read as a proof of resuming from a save;
+- the interval after the copy kill held a write only the kept slot can carry: the harness
+  updates and deletes keys at or below the watermark the killed run saved, and at least one
+  of those writes changed a row (`outage_keys_written`,
+  `outage_writes_at_or_below_watermark`). The load's writes are not counted, since its
+  progress counter can publish a write that committed just before the kill after it;
+  `load_writes_at_or_below_watermark` records them as a diagnostic. The row oracle below
+  then holds the new table to those keys, and the proof fails if it left every one of them
+  out. A copy killed before its first save has no watermark, and this is not asserted: the
+  test log says so, and the record has neither `watermark_at_kill` nor
+  `outage_writes_at_or_below_watermark` for that run;
 - the run resumed from the `verifying` row did not copy again: the first row the poll saw
   while it ran stood in `verifying` or a later phase, and no poll saw the row in `copying`
   after it had seen it in `verifying`;
@@ -532,7 +587,11 @@ its exit code, how long the dead binary's backends took to leave (`backends_exit
 the row's phase and watermark after it (`watermark_at_kill`), for the killed copy's rerun
 the first watermark the poll saw it save (`first_saved_watermark`) and whether that was
 held to the killed run's save (`resumed_from_save`), the shadow's OID, the writes the load
-committed before the next run, and, for the last run, the verdict's outcome and code.
+committed before the next run, and, for the last run, the verdict's outcome and code. After
+the copy kill it also records the keys the harness wrote at or below the save
+(`outage_keys_written`), how many of them landed there
+(`outage_writes_at_or_below_watermark`), and how many of the load's writes did
+(`load_writes_at_or_below_watermark`).
 The phase list the checkpoint poll records spans all three runs, `phase_sequence` lists the
 phases in the order the poll saw them, and `verdict` is the last run's stdout.
 
