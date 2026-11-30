@@ -19,6 +19,7 @@ points here.
 - [Execution-mode verdicts and direct execution](#execution-mode-verdicts-and-direct-execution)
 - [Stopping, resuming, and starting over](#stopping-resuming-and-starting-over)
 - [The engine's own tables in a host's table listing](#the-engines-own-tables-in-a-hosts-table-listing)
+- [The engine's own CHECK constraints an online attach adds](#the-engines-own-check-constraints-an-online-attach-adds)
 - [Design constraints the integration imposes](#design-constraints-the-integration-imposes)
 
 ## Overview
@@ -1675,6 +1676,51 @@ The engine's checkpoint table lives in its own schema, `pgsprite`, and the plann
 objects in a `pgsprite_scratch_<random>` schema inside a transaction that is always rolled
 back; a listing scoped to the host's own schemas never sees either, so neither needs a filter
 unless a host manages the `pgsprite` schema itself.
+
+## The engine's own CHECK constraints an online attach adds
+
+The online `ATTACH PARTITION` (see
+[Outcomes of an online `ATTACH PARTITION`](#outcomes-of-an-online-attach-partition)) adds
+`CHECK` constraints of its own that no schema file declares. Each one's name is
+`pgsprite_attach_<kind>_<digest>`, where `<digest>` is the first sixteen lowercase hex digits
+of the SHA-256 of the constraint's expression, so a rerun of the same statement finds the
+`CHECK` an earlier run added, and a `CHECK` derived from another bound or another set of
+columns carries another name and is never taken for the rerun's:
+
+| Kind | On | What it refuses from the moment it is added | When the flow drops it |
+| --- | --- | --- | --- |
+| `bound` | the table being attached | rows whose key lies outside the new bound, which the `ATTACH` would refuse too | in the `ATTACH`'s own transaction; a stopped run leaves it for the rerun |
+| `notnull` | the table being attached | `NULL` in any column the parent declares `NOT NULL` | right after each covered column's `SET NOT NULL`; a stopped run leaves it for the rerun, which uses it or drops it |
+| `default` | the parent's `DEFAULT` partition | rows whose key lies inside the new bound, which the parent routes there until the `ATTACH` commits | in the `ATTACH`'s own transaction, and by the run itself when it stops without attaching |
+
+A `CHECK` of the parent the flow gives the table keeps the parent's name, because the `ATTACH`
+matches it by name; it is the parent's constraint, not the engine's, and it stays.
+
+Each `CHECK` is added `NOT VALID` and validated afterwards. PostgreSQL enforces a `NOT VALID`
+`CHECK` for every row inserted or updated from the moment it is added; only the rows already
+there wait for the validation. So a `default` `CHECK` left in place, whether `NOT VALID` or
+validated, makes every write the parent routes to the `DEFAULT` partition inside the new bound
+fail with SQLSTATE `23514` (`check_violation`). That is why the flow refuses a parent with a
+`DEFAULT` partition unless the caller accepts that write window, adds the `default` `CHECK` last,
+and drops it again whenever a run stops without attaching. The `bound` and `notnull` `CHECK`s
+refuse nothing the attach would not refuse anyway, so they are kept for the rerun.
+
+The flow adds them in this order, each step's `CHECK` validated before the next step begins:
+
+1. the `bound` `CHECK` on the table being attached;
+2. the parent's `CHECK`s on that table, then one `notnull` `CHECK` covering every column the
+   parent declares `NOT NULL`, each column's `SET NOT NULL`, and the drop of the `notnull`
+   `CHECK`;
+3. the parent's indexes and key constraints, then its foreign keys, which add no `CHECK`;
+4. last, the `default` `CHECK` on the `DEFAULT` partition, when the parent has one;
+5. the `ATTACH`, which drops the `bound` and `default` `CHECK`s in its own transaction.
+
+So a run that stops at any step leaves at most a `bound` and a `notnull` `CHECK` on the table
+being attached. It leaves a `default` `CHECK` on the `DEFAULT` partition only when its process
+ends before the drop runs, or when the drop itself fails, in which case the error names the
+`CHECK` and the `ALTER TABLE ... DROP CONSTRAINT` that removes it; rerunning the same statement
+drops it, by attaching or by stopping again. A `CHECK` an earlier run derived from another bound
+carries another digest, so a run of a different statement neither uses nor drops it.
 
 ## Design constraints the integration imposes
 
