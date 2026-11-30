@@ -57,7 +57,7 @@ func (c *DiffCmd) writeRowSecurityPlan(out io.Writer, desired statement.DesiredW
 		}
 		return desiredFileRefusal(out, c.palette(out), c.JSON, c.SQL, err, create)
 	}
-	return c.writeDiffReport(out, report)
+	return c.writeDiffReport(out, report, nil)
 }
 
 // A refused comparison has no executable plan. Emit the existing verdict shape

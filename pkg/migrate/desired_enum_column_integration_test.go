@@ -172,3 +172,66 @@ func TestRunDesiredCreatesATableWithAnEnumColumn(t *testing.T) {
 		);`,
 		`CREATE TABLE %s.accounts (id bigint PRIMARY KEY, state account_state NOT NULL DEFAULT 'open')`)
 }
+
+// A change that adds an enum type and a column of it, run before the type
+// exists, is refused at plan time with nothing executed: the table's plan
+// builds the desired table on the server, which rejects the unknown type,
+// so neither a new table nor a live one is touched. Once the enum type's own
+// file has created the type, the same table files plan and run.
+func TestRunDesiredRefusesAColumnOfAnEnumTheSchemaLacks(t *testing.T) {
+	pool := enumPool(t)
+	schema := testutil.NewSchema(t, pool)
+	_, err := pool.Exec(t.Context(), fmt.Sprintf(`CREATE TABLE %s.accounts (id bigint PRIMARY KEY)`, schema))
+	require.NoError(t, err)
+	live := migrate.DesiredRequest{Schema: schema, Desired: parseDesired(t,
+		`CREATE TABLE accounts (id bigint PRIMARY KEY, state account_state);`)}
+	fresh := migrate.DesiredRequest{Schema: schema, Desired: parseDesired(t,
+		`CREATE TABLE ledgers (id bigint PRIMARY KEY, state account_state NOT NULL);`)}
+
+	for name, req := range map[string]migrate.DesiredRequest{"live table": live, "new table": fresh} {
+		t.Run(name+" before the type exists", func(t *testing.T) {
+			res, err := migrate.RunDesired(t.Context(), pool, req, runOptions())
+			require.NoError(t, err)
+			assert.Equal(t, verdict.OutcomeRefused, res.Outcome, "%s: %s", res.Reason, res.Detail)
+			assert.Equal(t, verdict.ReasonUnsupportedStatement, res.Reason)
+			assert.Contains(t, res.Detail, `type "account_state" does not exist`)
+			assert.Contains(t, res.Detail, "nothing was planned or executed")
+		})
+	}
+	assert.Equal(t, []string{"id"}, tableColumns(t, pool, schema, "accounts"), "the live table is untouched")
+	assert.False(t, tableExists(t, pool, schema, "ledgers"), "the new table was not created")
+
+	created, err := migrate.RunDesiredEnumType(t.Context(), pool, migrate.EnumTypeRequest{Schema: schema,
+		Desired: parseEnumType(t, `CREATE TYPE account_state AS ENUM ('open', 'closed');`)}, runOptions())
+	require.NoError(t, err)
+	require.Equal(t, verdict.OutcomeExecuted, created.Outcome, "%s: %s", created.Reason, created.Detail)
+
+	for name, req := range map[string]migrate.DesiredRequest{"live table": live, "new table": fresh} {
+		t.Run(name+" after the type exists", func(t *testing.T) {
+			res, err := migrate.RunDesired(t.Context(), pool, req, runOptions())
+			require.NoError(t, err)
+			assert.Equal(t, verdict.OutcomeExecuted, res.Outcome, "%s: %s", res.Reason, res.Detail)
+			assert.Len(t, res.Plan.Statements, 1)
+		})
+	}
+	assert.Equal(t, []string{"id", "state"}, tableColumns(t, pool, schema, "accounts"))
+	assert.Equal(t, []string{"id", "state"}, tableColumns(t, pool, schema, "ledgers"))
+}
+
+// tableColumns lists the named table's columns in ordinal order.
+func tableColumns(t *testing.T, pool *pgxpool.Pool, schema, table string) []string {
+	t.Helper()
+	rows, err := pool.Query(t.Context(),
+		`SELECT column_name FROM information_schema.columns
+		  WHERE table_schema = $1 AND table_name = $2 ORDER BY ordinal_position`, schema, table)
+	require.NoError(t, err)
+	defer rows.Close()
+	var cols []string
+	for rows.Next() {
+		var c string
+		require.NoError(t, rows.Scan(&c))
+		cols = append(cols, c)
+	}
+	require.NoError(t, rows.Err())
+	return cols
+}

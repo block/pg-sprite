@@ -77,6 +77,16 @@ var migrateClaims = map[string]migrateClaim{
 			`ALTER TYPE %[1]s.account_state ADD VALUE IF NOT EXISTS 'frozen'`,
 		},
 	},
+	// Creating an enum type locks no table: no table can use the type
+	// before it exists, so migrate checks the schema and proves the name
+	// free.
+	"create-type-as-enum": {
+		setup: `
+			CREATE TABLE %[1]s.accounts (
+				id bigint PRIMARY KEY
+			)`,
+		statements: []string{`CREATE TYPE %[1]s.account_state AS ENUM ('open', 'frozen', 'closed')`},
+	},
 	// An enum column is an ordinary column to the native routes: the add
 	// with a constant default, the default change, and the index each run
 	// as they would for a built-in type.
@@ -238,6 +248,23 @@ var migrateClaims = map[string]migrateClaim{
 			CREATE TABLE %[1]s.events_2 PARTITION OF %[1]s.events FOR VALUES FROM (100) TO (200)`,
 		statements: []string{
 			`ALTER TABLE %[1]s.events ADD CONSTRAINT events_owner_fk FOREIGN KEY (owner_id) REFERENCES %[1]s.owners (id)`,
+		},
+	},
+	// The attach runs as the online attach: the table is given a validated
+	// CHECK proving the bound and the parent's key first, so the ATTACH
+	// scans and builds nothing.
+	"attach-partition": {
+		setup: `
+			CREATE TABLE %[1]s.events (
+				id bigint NOT NULL,
+				PRIMARY KEY (id)
+			) PARTITION BY RANGE (id);
+			CREATE TABLE %[1]s.events_low (
+				id bigint NOT NULL
+			);
+			INSERT INTO %[1]s.events_low (id) SELECT g FROM generate_series(0, 999) g`,
+		statements: []string{
+			`ALTER TABLE %[1]s.events ATTACH PARTITION %[1]s.events_low FOR VALUES FROM (0) TO (1000)`,
 		},
 	},
 	"index-build-on-a-partitioned-parent": {

@@ -199,6 +199,30 @@ func TestOutcomeCodeMapsTypedOutcomes(t *testing.T) {
 		{name: "unique index partition key", err: fmt.Errorf("app.t: %w", executor.ErrUniqueIndexPartitionKey), want: executor.CodeUniqueIndexPartitionKey},
 		{name: "table lock unconfirmed", err: fmt.Errorf("app.t: %w", executor.ErrTableLockUnconfirmed), want: executor.CodeTableLockUnconfirmed},
 		{name: "table lock session start hidden", err: fmt.Errorf("lock app.t for build: %w", dbconn.ErrSessionStartHidden), want: executor.CodeTableLockUnconfirmed},
+		{
+			name: "table lock held by another session",
+			err: fmt.Errorf("lock app.t for build: %w", &dbconn.TableLockHeldError{
+				Schema: "app", Table: "t", Holder: dbconn.TableLockHolder{PID: 4242, ApplicationName: "pg-sprite"},
+			}),
+			want: executor.CodeTableLockHeld,
+		},
+		{
+			// dbconn joins a failed holder lookup and the refused session's
+			// close to the refusal; the lock was still never taken.
+			name: "table lock held joined with a failed holder lookup",
+			err: fmt.Errorf("lock app.t for build: %w", errors.Join(
+				&dbconn.TableLockHeldError{Schema: "app", Table: "t"},
+				errors.New("look up the table lock holder: connection reset"))),
+			want: executor.CodeTableLockHeld,
+		},
+		{
+			// A session that saw the lock held by another backend mid-run has
+			// contradicted the lock it trusted: the breach outranks the hold.
+			name: "invariant violation outranks a held table lock",
+			err: fmt.Errorf("%w (LK-1): %w", executor.ErrInvariantViolation,
+				&dbconn.TableLockHeldError{Schema: "app", Table: "t", Holder: dbconn.TableLockHolder{PID: 4242}}),
+			want: executor.CodeInvariantViolation,
+		},
 		{name: "partitioned foreign key name taken", err: fmt.Errorf("app.t_p1: %w", executor.ErrPartitionedForeignKeyNameTaken), want: executor.CodePartitionedForeignKeyNameTaken},
 		{name: "partitioned foreign key conflict", err: fmt.Errorf("app.t_p1: %w", executor.ErrPartitionedForeignKeyConflict), want: executor.CodePartitionedForeignKeyConflict},
 		{name: "partitioned foreign key referenced table", err: fmt.Errorf("app.r: %w", executor.ErrPartitionedForeignKeyReferencedTable), want: executor.CodePartitionedForeignKeyReferencedTable},
@@ -238,6 +262,7 @@ func TestOutcomeCodeMapsTypedOutcomes(t *testing.T) {
 		{name: "enum type drift", err: fmt.Errorf("add value: %w", executor.ErrEnumTypeDrift), want: executor.CodeEnumTypeDrift},
 		{name: "enum label exists", err: fmt.Errorf("add value: %w", executor.ErrEnumLabelExists), want: executor.CodeEnumLabelExists},
 		{name: "enum neighbor missing", err: fmt.Errorf("add value: %w", executor.ErrEnumNeighborMissing), want: executor.CodeEnumNeighborMissing},
+		{name: "enum type create mismatch", err: fmt.Errorf("create type: %w", executor.ErrEnumTypeCreateMismatch), want: executor.CodeEnumTypeCreateMismatch},
 		{name: "table not found", err: executor.ErrTableNotFound, want: executor.CodeTableNotFound},
 		{name: "invariant violation", err: executor.ErrInvariantViolation, want: executor.CodeInvariantViolation},
 		{name: "untyped error is the fallback", err: errors.New("connection reset"), want: executor.CodeExecutionFailed},
@@ -302,6 +327,7 @@ func TestCodePermanentClassifiesEveryCode(t *testing.T) {
 		executor.CodeForeignTablePartition:                  true,
 		executor.CodeUniqueIndexPartitionKey:                true,
 		executor.CodeTableLockUnconfirmed:                   true,
+		executor.CodeTableLockHeld:                          false,
 		executor.CodePartitionedForeignKeyNameTaken:         true,
 		executor.CodePartitionedForeignKeyConflict:          true,
 		executor.CodePartitionedForeignKeyReferencedTable:   true,
@@ -371,6 +397,7 @@ func TestCodePermanentClassifiesEveryCode(t *testing.T) {
 		executor.CodeEnumTypeDrift:                          true,
 		executor.CodeEnumLabelExists:                        true,
 		executor.CodeEnumNeighborMissing:                    true,
+		executor.CodeEnumTypeCreateMismatch:                 true,
 		executor.CodeTableNotFound:                          true,
 		executor.CodeDataFault:                              true,
 		executor.CodeResourceExhausted:                      true,

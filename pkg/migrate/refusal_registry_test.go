@@ -153,6 +153,7 @@ func TestRefusalRegistryIsComplete(t *testing.T) {
 		"gate:CREATE INDEX/concurrent=false", "gate:CREATE INDEX/concurrent=true",
 		"gate:ALTER INDEX RENAME/concurrent=false", "gate:ALTER INDEX RENAME/concurrent=true",
 		"gate:ALTER TYPE ADD VALUE/concurrent=false", "gate:ALTER TYPE ADD VALUE/concurrent=true",
+		"gate:CREATE TYPE AS ENUM/concurrent=false", "gate:CREATE TYPE AS ENUM/concurrent=true",
 		"desired-file:disallowed CREATE TABLE", "desired-file:disallowed CREATE INDEX",
 	}, admitted, "only the admitted kinds may leave the gate and the desired file unclassified")
 	for _, sentinel := range []string{

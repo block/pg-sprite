@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -69,7 +70,15 @@ var ErrAddColumnProbeLocked = errors.New("the probe could not take a lock at onc
 // ErrAddColumnProbeUnavailable. A probe that fails for any other reason,
 // such as a column type that does not exist, is returned as an error,
 // never read as an answer.
-func AddColumnRewrites(ctx context.Context, pool *pgxpool.Pool, schema, table, sql string) (map[string]statement.AddColumnProof, error) {
+//
+// newEnumTypes are the enum types the same change creates before sql runs.
+// Each is created, with its declared labels, in the probe transaction's
+// temporary schema, which the server searches first for a type name, so a
+// column of a type the change also creates resolves as it will once the
+// change has created it. A caller lists only types schema does not hold.
+// When one cannot be created because a lock is not granted at once, every
+// column is reported as statement.AddColumnUnproven.
+func AddColumnRewrites(ctx context.Context, pool *pgxpool.Pool, schema, table, sql string, newEnumTypes ...statement.DesiredEnumType) (map[string]statement.AddColumnProof, error) {
 	probeTable, err := probeTableName()
 	if err != nil {
 		return nil, err
@@ -117,8 +126,18 @@ func AddColumnRewrites(ctx context.Context, pool *pgxpool.Pool, schema, table, s
 	}
 
 	proofs := make(map[string]statement.AddColumnProof, len(probes))
+	locked := false
+	if err := createProbeEnumTypes(ctx, tx, newEnumTypes); errors.Is(err, ErrAddColumnProbeLocked) {
+		locked = true
+	} else if err != nil {
+		return nil, err
+	}
 	for column, probe := range probes {
 		if probe.IfNotExists && existing[column] {
+			continue
+		}
+		if locked {
+			proofs[column] = statement.AddColumnUnproven
 			continue
 		}
 		proofs[column], err = proveAddColumn(ctx, tx, probeTable, column, probe.SQL)
@@ -358,6 +377,30 @@ func createProbeTable(ctx context.Context, tx pgx.Tx, probeTable string) error {
 		return fmt.Errorf("roll back the probe savepoint: %w", rollbackErr)
 	}
 	return fmt.Errorf("create the probe table: %w: %w", ErrAddColumnProbeLocked, err)
+}
+
+// createProbeEnumTypes creates each enum type the change creates in the
+// session's temporary schema, which lives only as long as the probe
+// transaction and which the server searches first for a type name. A
+// creation that needs a lock it is not granted at once returns
+// ErrAddColumnProbeLocked, and the transaction is then aborted and proves
+// nothing. A server that refuses the temporary schema is probeTableError's.
+func createProbeEnumTypes(ctx context.Context, tx pgx.Tx, types []statement.DesiredEnumType) error {
+	for _, desired := range types {
+		labels := desired.Labels()
+		quoted := make([]string, len(labels))
+		for i, label := range labels {
+			quoted[i] = "'" + strings.ReplaceAll(label, "'", "''") + "'"
+		}
+		sql := "CREATE TYPE " + pgx.Identifier{"pg_temp", desired.Name()}.Sanitize() + " AS ENUM (" + strings.Join(quoted, ", ") + ")"
+		if _, err := tx.Exec(ctx, sql); err != nil {
+			if pgErr, ok := errors.AsType[*pgconn.PgError](err); ok && pgErr.Code == sqlstateLockNotAvailable {
+				return fmt.Errorf("create enum type %q for the probe: %w: %w", desired.Name(), ErrAddColumnProbeLocked, err)
+			}
+			return fmt.Errorf("create enum type %q for the probe: %w", desired.Name(), probeTableError(err))
+		}
+	}
+	return nil
 }
 
 // probeTableError separates the server refusing the probe table, which

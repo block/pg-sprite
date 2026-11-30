@@ -76,7 +76,7 @@ func TestCheckCopySwapReportsEachCheckInItsOwnVocabulary(t *testing.T) {
 func TestCheckCopySwapAsksForReplicationOnlyWhenTheRunDecodesWAL(t *testing.T) {
 	f := newPrivilegeFixture(t)
 	f.grant(t, fmt.Sprintf("GRANT USAGE, CREATE ON SCHEMA %s TO %s",
-		f.schema, pgx.Identifier{f.role}.Sanitize()))
+		f.schema, pgx.Identifier{f.owner}.Sanitize()))
 	f.grant(t, fmt.Sprintf("GRANT %s TO %s",
 		pgx.Identifier{f.owner}.Sanitize(), pgx.Identifier{f.role}.Sanitize()))
 
@@ -92,4 +92,48 @@ func TestCheckCopySwapAsksForReplicationOnlyWhenTheRunDecodesWAL(t *testing.T) {
 	require.ErrorAs(t, err, &privErr)
 	assert.Equal(t, fmt.Sprintf("ALTER ROLE %s WITH REPLICATION",
 		pgx.Identifier{f.role}.Sanitize()), privErr.Grant)
+}
+
+// The shadow is built as the table's owner, so the owner's own USAGE and
+// CREATE on the schema are what the build needs; an engine role that holds
+// them directly does not lend them to the owner. With the engine role
+// holding both and the owner neither, the ladder and the shape pass — a
+// discard, which proves only those two and creates nothing, is admitted —
+// but the fold refuses the run, naming the owner and granting exactly what
+// it lacks: both privileges first, then USAGE alone once CREATE is granted.
+// With both granted the target is minted.
+func TestCheckCopySwapRefusesAnOwnerWithoutSchemaAccess(t *testing.T) {
+	f := newPrivilegeFixture(t)
+	f.grant(t, fmt.Sprintf("GRANT USAGE, CREATE ON SCHEMA %s TO %s",
+		f.schema, pgx.Identifier{f.role}.Sanitize()))
+	f.grant(t, fmt.Sprintf("GRANT %s TO %s",
+		pgx.Identifier{f.owner}.Sanitize(), pgx.Identifier{f.role}.Sanitize()))
+	quiesced := preflight.CopySwapEnvironment{FreeDiskBytes: testutil.UnlimitedDisk}
+
+	role, err := preflight.CheckPrivileges(t.Context(), f.engine, f.schema, "target",
+		preflight.Requirement{Tier: preflight.TierCopyAndSwap})
+	require.NoError(t, err, "the ladder checks the engine role, which holds the schema access")
+	_, err = preflight.CheckCopySwapShape(t.Context(), f.engine, f.schema, "target", role)
+	require.NoError(t, err, "the discard's proof does not ask the owner for schema access")
+
+	_, err = preflight.CheckCopySwap(t.Context(), f.engine, f.schema, "target", quiesced)
+	var privErr *preflight.PrivilegeError
+	require.ErrorAs(t, err, &privErr)
+	assert.Equal(t, preflight.TierCopyAndSwap, privErr.Tier)
+	assert.Equal(t, f.owner, privErr.Owner)
+	assert.Equal(t, fmt.Sprintf("GRANT USAGE, CREATE ON SCHEMA %s TO %s",
+		pgx.Identifier{f.schema}.Sanitize(), pgx.Identifier{f.owner}.Sanitize()), privErr.Grant)
+
+	f.grant(t, fmt.Sprintf("GRANT CREATE ON SCHEMA %s TO %s",
+		f.schema, pgx.Identifier{f.owner}.Sanitize()))
+	_, err = preflight.CheckCopySwap(t.Context(), f.engine, f.schema, "target", quiesced)
+	require.ErrorAs(t, err, &privErr)
+	assert.Equal(t, f.owner, privErr.Owner)
+	assert.Equal(t, fmt.Sprintf("GRANT USAGE ON SCHEMA %s TO %s",
+		pgx.Identifier{f.schema}.Sanitize(), pgx.Identifier{f.owner}.Sanitize()), privErr.Grant)
+
+	f.grant(t, privErr.Grant)
+	target, err := preflight.CheckCopySwap(t.Context(), f.engine, f.schema, "target", quiesced)
+	require.NoError(t, err)
+	assert.Equal(t, f.owner, target.OwnerRole())
 }

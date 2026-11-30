@@ -17,6 +17,7 @@ import (
 	"github.com/block/pg-sprite/pkg/copier"
 	"github.com/block/pg-sprite/pkg/dbconn"
 	"github.com/block/pg-sprite/pkg/migrate"
+	"github.com/block/pg-sprite/pkg/schemachange"
 	"github.com/block/pg-sprite/pkg/statement"
 	"github.com/block/pg-sprite/pkg/verdict"
 )
@@ -112,11 +113,14 @@ func requireStoppedRunRefusal(t *testing.T, err error, out string) {
 //
 // is refused over the stopped retype, so its dry run is too, rather than
 // print a plan the apply will not run. The dry run of the stopped retype
-// itself is not refused over the stopped run: with --copy-and-swap its apply
-// resumes the run, and without it the apply refuses the closed route, and
-// so does the dry run.
+// itself is not refused over the stopped run: with --copy-and-swap and the
+// stopped run's --block-writes its apply resumes the run, and so does the
+// dry run's plan; without --copy-and-swap the apply refuses the closed
+// route, and live, without --block-writes, it refuses to resume a run that
+// blocked writes, and so does the dry run each time. Under --restart the
+// dry run plans the run that starts over and discards nothing.
 func TestMigrateDryRunRefusesAnotherStatementOverAStoppedCopySwapRun(t *testing.T) {
-	url, schema, _ := stoppedOrders(t)
+	url, schema, pool := stoppedOrders(t)
 
 	drop := newMigrateCmd(url, fmt.Sprintf(`
 		ALTER TABLE %s.orders
@@ -140,12 +144,34 @@ func TestMigrateDryRunRefusesAnotherStatementOverAStoppedCopySwapRun(t *testing.
 	assert.Equal(t, verdict.ReasonCopyAndSwapRefused, res.Reason)
 	assert.Equal(t, verdict.CauseCopyAndSwapNotEnabled, res.Cause, "the resume needs the route opened, as the apply does")
 
-	retype := newMigrateCmd(url, retypeSQL)
-	retype.DryRun = true
-	retype.CopyAndSwap = true
-	retype.JSON = true
-	var plan strings.Builder
-	require.NoError(t, retype.run(t.Context(), &plan), plan.String())
+	live := newMigrateCmd(url, retypeSQL)
+	live.DryRun = true
+	live.CopyAndSwap = true
+	live.FreeDisk = byteSize(testutil.UnlimitedDisk)
+	live.JSON = true
+	var mismatch strings.Builder
+	require.ErrorIs(t, live.run(t.Context(), &mismatch), verdict.ErrRefused, mismatch.String())
+	require.NoError(t, json.Unmarshal([]byte(mismatch.String()), &res), mismatch.String())
+	assert.Equal(t, verdict.ReasonCopyAndSwapRefused, res.Reason)
+	assert.Equal(t, verdict.Cause(schemachange.CauseResumeModeMismatch), res.Cause,
+		"a live resume of a run that blocked writes is refused, as the apply refuses it")
+
+	for _, restart := range []string{"", schema + ".orders"} {
+		retype := newMigrateCmd(url, retypeSQL)
+		retype.DryRun = true
+		retype.CopyAndSwap = true
+		retype.FreeDisk = byteSize(testutil.UnlimitedDisk)
+		retype.BlockWrites = schema + ".orders"
+		retype.Restart = restart
+		retype.JSON = true
+		var plan strings.Builder
+		require.NoError(t, retype.run(t.Context(), &plan), "restart %q: %s", restart, plan.String())
+	}
+	store, err := checkpoint.NewStore(pool, checkpoint.Options{})
+	require.NoError(t, err)
+	cp, err := store.Inspect(t.Context(), schema, "orders")
+	require.NoError(t, err, "the dry run under --restart discarded nothing")
+	assert.Equal(t, checkpoint.PhaseVerifying, cp.Phase)
 }
 
 // A desired file that matches the source — which a run stopped before its
