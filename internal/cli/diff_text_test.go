@@ -601,7 +601,7 @@ func TestDiffTextCopyAndSwapNotePointsOfflineModeAtAlter(t *testing.T) {
 	imperative.Disposition = router.DispositionExecute
 	imperative.Statements = append(imperative.Statements, statement)
 	out.Reset()
-	require.NoError(t, writeDryRunText(&out, palette{}, imperative, copySwapRunFlags{blockWrites: "app.orders", freeDisk: 1 << 30}))
+	require.NoError(t, writeDryRunTextWithCopySwapFlags(&out, palette{}, imperative, copySwapRunFlags{blockWrites: "app.orders", freeDisk: 1 << 30}))
 	text = flat(out.String())
 	assert.Contains(t, text, "offline (--block-writes): every write to app.orders fails with SQLSTATE 55006")
 	assert.NotContains(t, text, "migrate --alter --block-writes")

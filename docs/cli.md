@@ -338,10 +338,10 @@ note:
 …
 copy-and-swap:
   - live: writes to public.orders keep flowing and stream through a
-    replication slot, and the run stops once the slot holds more than 1.0
-    GiB of WAL (the --slot-lag-ceiling default)
-  - free disk (--free-disk): 10.0 GiB, which the preflight found the
-    shadow table, its indexes, and that ceiling fit
+    replication slot, and a run that streams stops once the slot holds
+    more than 1.0 GiB of WAL (the --slot-lag-ceiling default)
+  - free disk (--free-disk): 10.0 GiB declared, which the preflight found
+    covers the space this run still needs, that ceiling included
   - the old table is dropped before the run reports done
 …
 apply:

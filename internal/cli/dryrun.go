@@ -106,20 +106,18 @@ func (c *MigrateCmd) runDryRun(ctx context.Context, out io.Writer) error {
 	// statement and before its other gates, and so does the dry run. Under
 	// --restart the apply discards the stopped run instead, so neither
 	// refuses.
-	if c.Restart == "" {
-		v, refused, err := migrate.AdmitStoppedRun(ctx, pool, st, facts.Schema, facts.Table)
-		if err != nil {
-			return err
-		}
-		if refused {
-			return c.emit(out, v)
-		}
+	v, refused, err := migrate.AdmitStoppedRun(ctx, pool, st, facts.Schema, facts.Table, opts)
+	if err != nil {
+		return err
+	}
+	if refused {
+		return c.emit(out, v)
 	}
 	// The apply refuses a destructive statement before any route runs it,
 	// so without the acknowledgement the dry run ends in that same refusal
 	// verdict; with it, the plan below is the one the acknowledged apply
 	// takes.
-	v, refused, err := migrate.AdmitDestructive(st, facts.Schema, routed.Statements[0], c.AllowDestructive)
+	v, refused, err = migrate.AdmitDestructive(st, facts.Schema, routed.Statements[0], c.AllowDestructive)
 	if err != nil {
 		return err
 	}
@@ -261,7 +259,7 @@ func (c *MigrateCmd) runDryRun(ctx context.Context, out io.Writer) error {
 		if err := writeJSON(out, report); err != nil {
 			return err
 		}
-	} else if err := writeDryRunText(out, c.palette(out), report, c.copySwapFlags()); err != nil {
+	} else if err := writeDryRunTextWithCopySwapFlags(out, c.palette(out), report, c.copySwapFlags()); err != nil {
 		return err
 	}
 	// A plan execution would not run exits with the refusal code — the same

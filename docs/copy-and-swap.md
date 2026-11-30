@@ -53,7 +53,7 @@ decoding, a shadow that would not fit `--free-disk`, a table shape the route doe
 or a role without the route's privileges ends the dry run in the run's own refusal verdict,
 exit 2, and otherwise it prints the plan the run executes, whose `apply:` line is the same
 command without `--dry-run`. So the run's command line with `--dry-run` added previews that
-run, and a pipeline keeps one command line for both. `migrate --desired --dry-run` previews
+run, except for two refusals the run makes under the table's lock from a stopped run's row: `restart-swap-committed`, when `--restart` names a run whose swap already committed (rerun without `--restart` to finish it), and `resume-row-terminal`, when a finished `--keep-old` run's retained source still stands (end the rollback window first); the dry run reports the plan for both. A pipeline keeps one command line for both. `migrate --desired --dry-run` previews
 the plan without the route's preflight, so it refuses `--free-disk`, `--slot-lag-ceiling`,
 `--cutover-attempts`, and `--keep-old`. With
 `--desired`, a derived plan that routes any statement to copy-and-swap is refused whole,
