@@ -91,7 +91,6 @@ var ErrUnrenderableEncoding = errors.New("definition holds text that cannot be w
 // renderRefusals returns every verdict the renderer refuses a table with.
 func renderRefusals() []error {
 	return []error{
-		ErrUnrenderableDefault,
 		ErrUnrenderablePartition,
 		ErrUnrenderableInheritance,
 		ErrUnrenderableForeignKey,

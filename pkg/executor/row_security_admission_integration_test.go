@@ -224,6 +224,49 @@ func TestExecuteRowSecurityAcceptsADeclaredSerialSequence(t *testing.T) {
 	}
 }
 
+// A column whose default draws from a sequence the table does not own, one
+// that several tables share or one a renamed table kept, renders as the
+// server prints it, naming the live sequence. A policy change on such a
+// table goes ahead and leaves the sequence as it was.
+func TestExecuteRowSecurityAcceptsADefaultOnASequenceItDoesNotOwn(t *testing.T) {
+	for _, tc := range []struct{ name, setup, column, sequence string }{
+		{"a shared sequence", `CREATE SEQUENCE %[1]s.doc_ids;
+ CREATE TABLE %[1]s.documents (id bigint NOT NULL DEFAULT nextval('%[1]s.doc_ids'), owner_id bigint NOT NULL);`,
+			"id bigint DEFAULT nextval('doc_ids'::regclass) NOT NULL", "doc_ids"},
+		{"a renamed serial table", `CREATE TABLE %[1]s.orders_old (id bigserial, owner_id bigint NOT NULL);
+ ALTER TABLE %[1]s.orders_old RENAME TO documents;`,
+			"id bigint DEFAULT nextval('orders_old_id_seq'::regclass) NOT NULL", "orders_old_id_seq"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pool, schema := rlsFixture(t)
+			_, err := pool.Exec(t.Context(), fmt.Sprintf(`DROP TABLE %[1]s.documents;
+ `+tc.setup+`
+ ALTER TABLE %[1]s.documents ENABLE ROW LEVEL SECURITY;
+ CREATE POLICY readers ON %[1]s.documents FOR SELECT USING (owner_id = 7);`, schema))
+			require.NoError(t, err)
+
+			_, err = applyRLS(t, pool, schema, `CREATE TABLE documents (
+     `+tc.column+`,
+     owner_id bigint NOT NULL
+ );
+ ALTER TABLE documents ENABLE ROW LEVEL SECURITY;
+ CREATE POLICY readers ON documents FOR SELECT USING (owner_id = 9);`)
+			require.NoError(t, err)
+			var qual string
+			require.NoError(t, pool.QueryRow(t.Context(),
+				"SELECT pg_get_expr(polqual, polrelid) FROM pg_policy WHERE polrelid = $1::regclass AND polname = 'readers'",
+				schema+".documents").Scan(&qual))
+			assert.Equal(t, "(owner_id = 9)", qual)
+			var sequences []string
+			rows, err := pool.Query(t.Context(), "SELECT sequencename FROM pg_sequences WHERE schemaname = $1 ORDER BY 1", schema)
+			require.NoError(t, err)
+			sequences, err = pgx.CollectRows(rows, pgx.RowTo[string])
+			require.NoError(t, err)
+			assert.Equal(t, []string{tc.sequence}, sequences, "the apply creates no sequence")
+		})
+	}
+}
+
 // A serial widened to bigint by hand keeps an integer sequence, which the
 // file's bigserial does not declare, so the table differs from the file in
 // a way no plan converges. A policy change on it is refused with nothing
