@@ -8,6 +8,7 @@ import (
 	"math"
 	"strconv"
 	"strings"
+	"unicode"
 )
 
 // suffixMultiplier maps an accepted (lowercased) size suffix to its
@@ -32,10 +33,11 @@ func suffixMultiplier(suffix string) (mult int64, ok bool) {
 
 // Parse reads text as a positive whole number of bytes with an optional
 // binary unit (B, KiB, MiB, GiB, TiB; KB, MB, GB, TB are binary too), case
-// insensitive, with surrounding and inner whitespace ignored.
+// insensitive, with surrounding and inner whitespace ignored. Every trailing
+// letter is read as the unit, so an unknown unit is reported as typed.
 func Parse(text string) (int64, error) {
 	s := strings.TrimSpace(strings.ToLower(text))
-	digits := strings.TrimRight(s, "bkmgit ")
+	digits := strings.TrimRightFunc(s, func(r rune) bool { return r == ' ' || unicode.IsLetter(r) })
 	suffix := strings.TrimSpace(s[len(digits):])
 	mult, ok := suffixMultiplier(suffix)
 	if !ok {

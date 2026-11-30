@@ -1,6 +1,7 @@
 package bytesize
 
 import (
+	"strconv"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -40,12 +41,12 @@ func TestParse(t *testing.T) {
 		{name: "empty", in: "", wantErr: `parse size "": strconv.ParseInt: parsing "": invalid syntax`},
 		{name: "only spaces", in: "   ", wantErr: `parse size "   ": strconv.ParseInt: parsing "": invalid syntax`},
 		{name: "unit without number", in: "GiB", wantErr: `parse size "GiB": strconv.ParseInt: parsing "": invalid syntax`},
-		{name: "word", in: "lots", wantErr: `parse size "lots": strconv.ParseInt: parsing "lots": invalid syntax`},
+		{name: "word", in: "lots", wantErr: `unknown size suffix "lots" in "lots" (use B, KiB, MiB, GiB, or TiB)`},
 		{name: "fraction", in: "1.5GiB", wantErr: `parse size "1.5GiB": strconv.ParseInt: parsing "1.5": invalid syntax`},
-		{name: "unknown letter before B", in: "1XB", wantErr: `parse size "1XB": strconv.ParseInt: parsing "1x": invalid syntax`},
+		{name: "unknown letter before B", in: "1XB", wantErr: `unknown size suffix "xb" in "1XB" (use B, KiB, MiB, GiB, or TiB)`},
 		{name: "doubled unit", in: "1kk", wantErr: `unknown size suffix "kk" in "1kk" (use B, KiB, MiB, GiB, or TiB)`},
 		{name: "truncated unit", in: "1Gi", wantErr: `unknown size suffix "gi" in "1Gi" (use B, KiB, MiB, GiB, or TiB)`},
-		{name: "PiB is not offered", in: "40 PiB", wantErr: `unknown size suffix "ib" in "40 PiB" (use B, KiB, MiB, GiB, or TiB)`},
+		{name: "PiB is not offered", in: "40 PiB", wantErr: `unknown size suffix "pib" in "40 PiB" (use B, KiB, MiB, GiB, or TiB)`},
 		{name: "zero", in: "0", wantErr: `size must be positive, got "0"`},
 		{name: "zero with unit", in: "0GiB", wantErr: `size must be positive, got "0GiB"`},
 		{name: "negative", in: "-5MiB", wantErr: `size must be positive, got "-5MiB"`},
@@ -66,4 +67,14 @@ func TestParse(t *testing.T) {
 			assert.Equal(t, tt.want, got)
 		})
 	}
+}
+
+// The number error stays reachable through the wrap, so a caller can tell a
+// value past int64 from one that is not a number at all.
+func TestParseKeepsTheNumberErrorInTheChain(t *testing.T) {
+	_, err := Parse("9223372036854775808")
+	require.ErrorIs(t, err, strconv.ErrRange)
+
+	_, err = Parse("1.5GiB")
+	require.ErrorIs(t, err, strconv.ErrSyntax)
 }
