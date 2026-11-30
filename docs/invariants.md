@@ -1678,12 +1678,15 @@ runs the same check so a resume of such a shadow stops before the copy
 target before the first step runs. `migrate --dry-run` reports the same shape refusals through
 `migrate.AdmitRoutedSteps`, a read-only surface of that admission rather than a second
 enforcement; the size guard and privilege preflight need live facts and stay the apply's.
-`migrate --dry-run` and `migrate --desired --dry-run` read the copy-and-swap shape refusal of a
+`migrate --desired --dry-run` reads the copy-and-swap shape refusal of a
 table in a partition or inheritance tree through `preflight.CheckCopySwapPartitioning`, which
-`migrate.AdmitCopySwapPartitioning` and `migrate.AdmitPlanCopySwapPartitioning` call: the
+`migrate.AdmitPlanCopySwapPartitioning` calls: the
 same catalog facts and the same `CheckCopySwapShape` decision, minting no proof, so it too is a
-read-only surface rather than a second enforcement. Beside a copy-and-swap shape refusal of a
-live run, `migrate.Run` and the imperative dry run (`migrate.PreviewCopySwapEnvironment`)
+read-only surface rather than a second enforcement. `migrate --alter --dry-run` runs the route's
+whole preflight, `schemachange.CheckCopySwap`, under the run's copy-and-swap options through
+`migrate.AdmitCopySwapPreflight`; that preflight writes nothing (ST-6), and the proof it mints
+is discarded, so the run mints its own. Beside a copy-and-swap shape refusal of a
+live run, `migrate.Run` and the imperative dry run (`migrate.AdmitCopySwapPreflight`)
 list the logical-decoding facts `preflight.PreviewCopySwapEnvironment` reads from settings and
 the replication views, without the shape proof and without a lock on any relation, each marked
 `advisory`: it mints nothing and decides nothing, and `CheckCopySwapEnvironment` still decides

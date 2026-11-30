@@ -568,7 +568,8 @@ func TestDiffTextRefusedStatementDropsApply(t *testing.T) {
 
 // Desired-state execution rejects --block-writes, so a desired plan's
 // copy-and-swap note points offline mode at migrate --alter for its table,
-// while the imperative dry run of the same statement keeps the flag.
+// while the imperative dry run of the same statement, which takes the flag
+// itself, names the offline run it took.
 func TestDiffTextCopyAndSwapNotePointsOfflineModeAtAlter(t *testing.T) {
 	statement := plan.Statement{
 		SQL:         `ALTER TABLE "orders" ALTER COLUMN "qty" TYPE bigint`,
@@ -600,9 +601,9 @@ func TestDiffTextCopyAndSwapNotePointsOfflineModeAtAlter(t *testing.T) {
 	imperative.Disposition = router.DispositionExecute
 	imperative.Statements = append(imperative.Statements, statement)
 	out.Reset()
-	require.NoError(t, writeDryRunText(&out, palette{}, imperative))
+	require.NoError(t, writeDryRunTextWithCopySwapFlags(&out, palette{}, imperative, copySwapRunFlags{blockWrites: "app.orders", freeDisk: 1 << 30}))
 	text = flat(out.String())
-	assert.Contains(t, text, "--block-writes instead blocks the table's writes until the swap (offline mode)")
+	assert.Contains(t, text, "offline (--block-writes): every write to app.orders fails with SQLSTATE 55006")
 	assert.NotContains(t, text, "migrate --alter --block-writes")
 }
 

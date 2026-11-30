@@ -46,9 +46,16 @@ $ pg-sprite migrate --free-disk 1GiB --json \
 The other route flags — `--free-disk`, `--slot-lag-ceiling`, `--cutover-attempts`,
 `--block-writes`, `--keep-old`, `--restart` — open nothing on their own; they govern a run that `--copy-and-swap` has opened.
 `--dry-run` takes the flag as the run does: without it, the dry run ends in this same refusal
-verdict and exit 2, so a check on the dry run never passes a change its run refuses; with it,
-the dry run prints the plan the opened route runs, and its `apply:` line names the
-`--free-disk` the run still needs. With
+verdict and exit 2, so a check on the dry run never passes a change its run refuses. With it,
+`migrate --alter --dry-run` takes the other route flags as the run does too and runs the
+route's preflight under them, writing nothing: a live run on a server without logical
+decoding, a shadow that would not fit `--free-disk`, a table shape the route does not carry,
+or a role without the route's privileges ends the dry run in the run's own refusal verdict,
+exit 2, and otherwise it prints the plan the run executes, whose `apply:` line is the same
+command without `--dry-run`. So the run's command line with `--dry-run` added previews that
+run, except for two refusals the run makes under the table's lock from a stopped run's row: `restart-swap-committed`, when `--restart` names a run whose swap already committed (rerun without `--restart` to finish it), and `resume-row-terminal`, when a finished `--keep-old` run's retained source still stands (end the rollback window first); the dry run reports the plan for both. A pipeline keeps one command line for both. `migrate --desired --dry-run` previews
+the plan without the route's preflight, so it refuses `--free-disk`, `--slot-lag-ceiling`,
+`--cutover-attempts`, and `--keep-old`. With
 `--desired`, a derived plan that routes any statement to copy-and-swap is refused whole,
 native statements included, unless the flag is set. `--force` keeps its meaning: it runs the
 statement natively, bypassing the route and this gate alike.
@@ -370,8 +377,9 @@ budget is a property of each run, not of the saved progress: a resume may pass a
 ```sh
 export PGSPRITE_URL='postgres://app_owner:…@db-primary.example.com:5432/shop?sslmode=verify-full'
 
-# Preview: route the statement and print the plan, run nothing
-pg-sprite migrate --dry-run --copy-and-swap \
+# Preview: the live run's command line with --dry-run added; runs the route's
+# preflight under its flags and prints the plan, or the run's refusal, and writes nothing
+pg-sprite migrate --copy-and-swap --free-disk 50GiB --dry-run \
   --alter 'ALTER TABLE public.orders ALTER COLUMN amount TYPE numeric(12,2)'
 
 # Live: the application keeps writing

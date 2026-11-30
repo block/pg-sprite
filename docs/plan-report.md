@@ -13,10 +13,16 @@ refuse the statement before planning it, or refuse its routed steps from their s
 an unsupported statement kind, an unnamed or `IF NOT EXISTS` index build, a `DETACH
 PARTITION` from a table with a `DEFAULT` partition, a statement routed to copy-and-swap without
 `--copy-and-swap`, which keeps the preview route closed (cause `copy-and-swap-not-enabled`), or
-one routed there, with the route opened, on a partitioned parent, a partition, or a member of an
-inheritance tree (cause
+one routed there, with the route opened, that the route's preflight refuses under the dry run's
+own `--block-writes`, `--free-disk`, `--slot-lag-ceiling`, and `--restart`, which take the
+values the run with the same command line takes: a partitioned parent, a partition, or a
+member of an inheritance tree (cause
 `copy-and-swap-partitioned`, or `copy-and-swap-unlogged` or `copy-and-swap-force-rls` when the
-table is also UNLOGGED or forces row security). `diff --json` and `migrate --desired --dry-run --json` do the same when the desired
+table is also UNLOGGED or forces row security), any other table shape the route does not
+carry, a role without the route's privileges, a live run on a server without logical decoding
+(cause `copy-and-swap-logical-decoding-unavailable`), or a shadow that would not fit the
+declared free disk (cause `copy-and-swap-disk-headroom`). So the run's command line with
+`--dry-run` added previews that run, except for two refusals the run makes under the table's lock from a stopped run's row: `restart-swap-committed`, when `--restart` names a run whose swap already committed (rerun without `--restart` to finish it), and `resume-row-terminal`, when a finished `--keep-old` run's retained source still stands (end the rollback window first); the dry run reports the plan for both; the preflight writes nothing. The JSON report does not echo the copy-and-swap flags the preflight ran under; the text output names them, and a consumer that records the checked run keeps its command line beside the report. `diff --json` and `migrate --desired --dry-run --json` do the same when the desired
 file itself is refused before a plan exists: a statement the file may not hold (a type, a data
 change), a second table, partitions of a table, a table shape the planner cannot build, or a
 difference the diff does not converge (storage parameters, persistence, a collation, an identity,
@@ -230,7 +236,7 @@ and privilege checks because it needs no connection.
 
 | Value | Meaning |
 |---|---|
-| `execute` | The engine would run it now — natively, or through the copy-and-swap backend when that is the statement's `backend`. The disposition is decided from the statement and the table's shape as planned; it does not run the copy-and-swap preflight (free disk, logical decoding, triggers, dependent views, publication membership), which execution reads before any statement of the plan runs and which can refuse the whole plan with `copy-and-swap-refused` and nothing executed. (A `migrate` dry run reads one shape fact of that preflight, a table in a partition or inheritance tree, and ends in the refusal instead of a report; see the top of this page.) Nor does a `diff` report say whether a run will open the route: copy-and-swap is in preview, and a run without `--copy-and-swap` (`CopySwapOptions.Enabled`) refuses the plan the same way with cause `copy-and-swap-not-enabled`. A `migrate` dry run takes `--copy-and-swap` as its run does and, without it, ends in that refusal instead of a report, so a report it prints with this disposition is one whose run opens the route. |
+| `execute` | The engine would run it now — natively, or through the copy-and-swap backend when that is the statement's `backend`. The disposition is decided from the statement and the table's shape as planned; it does not run the copy-and-swap preflight (free disk, logical decoding, triggers, dependent views, publication membership), which execution reads before any statement of the plan runs and which can refuse the whole plan with `copy-and-swap-refused` and nothing executed. (A `migrate --alter` dry run runs that preflight under its own copy-and-swap flags and ends in the refusal instead of a report; see the top of this page.) Nor does a `diff` report say whether a run will open the route: copy-and-swap is in preview, and a run without `--copy-and-swap` (`CopySwapOptions.Enabled`) refuses the plan the same way with cause `copy-and-swap-not-enabled`. A `migrate` dry run takes `--copy-and-swap` as its run does and, without it, ends in that refusal instead of a report, so a report it prints with this disposition is one whose run opens the route. |
 | `rewrite-required` | Native but not executable as submitted — it blocks the table, or it is a rename that breaks every running application instance still using the old name — and no safer sequence could be constructed; `guidance` names the manual path. `migrate` runs it as written only when `--force` names the table. |
 | `unavailable` | Routed to copy-and-swap for an operation the engine does not carry yet; nothing executes. |
 | `refuse` | The planner refused the statement; no backend is assigned. |

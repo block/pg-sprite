@@ -54,13 +54,18 @@ func dryRunPlanOf(t *testing.T, cmd *MigrateCmd) plan.Report {
 	return report
 }
 
-// copySwapDryRunPlan is dryRunPlan with --copy-and-swap, which a dry run of
-// a statement routed to copy-and-swap needs to report the plan rather than
-// the closed route's refusal, as its run needs it to execute.
-func copySwapDryRunPlan(t *testing.T, url, alter string) plan.Report {
+// copySwapDryRunPlan is dryRunPlan with the flags an offline copy-and-swap
+// run of table takes — --copy-and-swap, --free-disk, and --block-writes —
+// which a dry run of a statement routed to copy-and-swap needs to report
+// the plan rather than the closed route's or its preflight's refusal, as
+// its run needs them to execute. Offline, the test server needs no logical
+// decoding.
+func copySwapDryRunPlan(t *testing.T, url, table, alter string) plan.Report {
 	t.Helper()
 	cmd := newMigrateCmd(url, alter)
 	cmd.CopyAndSwap = true
+	cmd.FreeDisk = byteSize(testutil.UnlimitedDisk)
+	cmd.BlockWrites = table
 	return dryRunPlanOf(t, cmd)
 }
 
@@ -118,7 +123,7 @@ func TestMigrateDryRunRoutesRewriteWithoutExecuting(t *testing.T) {
 	_, err = pool.Exec(t.Context(), fmt.Sprintf("CREATE TABLE %s.t (id int PRIMARY KEY)", schema))
 	require.NoError(t, err)
 
-	report := copySwapDryRunPlan(t, url, fmt.Sprintf("ALTER TABLE %s.t ALTER COLUMN id TYPE bigint", schema))
+	report := copySwapDryRunPlan(t, url, schema+".t", fmt.Sprintf("ALTER TABLE %s.t ALTER COLUMN id TYPE bigint", schema))
 	assert.Equal(t, router.DispositionExecute, report.Disposition)
 	require.Len(t, report.Statements, 1)
 	st := report.Statements[0]
@@ -206,7 +211,7 @@ func TestMigrateDryRunRoutesTimestamptzToTimestampAsRewrite(t *testing.T) {
 	)`, schema))
 	require.NoError(t, err)
 
-	report := copySwapDryRunPlan(t, url, fmt.Sprintf("ALTER TABLE %s.t ALTER COLUMN ts TYPE timestamp(3)", schema))
+	report := copySwapDryRunPlan(t, url, schema+".t", fmt.Sprintf("ALTER TABLE %s.t ALTER COLUMN ts TYPE timestamp(3)", schema))
 	assert.Equal(t, router.DispositionExecute, report.Disposition)
 	require.Len(t, report.Statements, 1)
 	st := report.Statements[0]
@@ -236,7 +241,7 @@ func TestMigrateDryRunRoutesCollatedColumnRetypeAsRewrite(t *testing.T) {
 	_, err = pool.Exec(t.Context(), fmt.Sprintf(`CREATE INDEX t_c ON %s.t (c)`, schema))
 	require.NoError(t, err)
 
-	report := copySwapDryRunPlan(t, url, fmt.Sprintf("ALTER TABLE %s.t ALTER COLUMN c TYPE varchar(100)", schema))
+	report := copySwapDryRunPlan(t, url, schema+".t", fmt.Sprintf("ALTER TABLE %s.t ALTER COLUMN c TYPE varchar(100)", schema))
 	require.Len(t, report.Statements, 1)
 	st := report.Statements[0]
 	assert.Equal(t, planner.RouteCopyAndSwap, st.Route)
