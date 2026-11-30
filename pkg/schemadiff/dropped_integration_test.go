@@ -181,7 +181,8 @@ func TestDroppedColumnDoesNotListAPublication(t *testing.T) {
 // A rewrite rule that reads a column does not go with the column, whether
 // the rule is one a table carries or the one that defines a view: the
 // server refuses the drop while it stands, so a dropped column does not
-// list it.
+// list it. An index on the same column does go with it, so it stays listed
+// beside the rule.
 func TestDroppedColumnDoesNotListARule(t *testing.T) {
 	pool, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: testutil.StartPostgres(t)})
 	require.NoError(t, err)
@@ -191,7 +192,9 @@ func TestDroppedColumnDoesNotListARule(t *testing.T) {
 		CREATE TABLE %[1]s.t (id bigint PRIMARY KEY, note text, deleted_at timestamptz);
 		CREATE RULE soft_delete AS ON DELETE TO %[1]s.t
 		    DO INSTEAD UPDATE %[1]s.t SET deleted_at = pg_catalog.now() WHERE id = OLD.id;
-		CREATE VIEW %[1]s.notes AS SELECT id, note FROM %[1]s.t`, schema))
+		CREATE VIEW %[1]s.notes AS SELECT id, note FROM %[1]s.t;
+		CREATE INDEX t_deleted_at_idx ON %[1]s.t (deleted_at);
+		CREATE INDEX t_note_idx ON %[1]s.t (note)`, schema))
 	require.NoError(t, err)
 
 	for _, column := range []string{"deleted_at", "note"} {
@@ -201,6 +204,8 @@ func TestDroppedColumnDoesNotListARule(t *testing.T) {
 		assert.Equal(t, "2BP01", pgErr.Code, column)
 
 		drop := modeltest.PlannedDrop(t, pool, schema, "t", schemadiff.DroppedColumn, column)
-		assert.Empty(t, drop.Dependents, column)
+		index := fmt.Sprintf("t_%s_idx", column)
+		assert.Equal(t, []string{fmt.Sprintf("index %[1]s: CREATE INDEX %[1]s ON %[2]s.t USING btree (%[3]s)", index, schema, column)},
+			drop.Dependents, column)
 	}
 }
