@@ -208,6 +208,7 @@ func admissionSentinels() []error {
 		executor.ErrDetachDefaultPartition,
 		executor.ErrNotAddKeyConstraint,
 		executor.ErrPartitionedKeyUnsupportedShape,
+		executor.ErrAttachPartitionUnsupportedShape,
 	}
 }
 

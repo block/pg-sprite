@@ -345,15 +345,15 @@ rows:
   - id: attach-partition
     area: "partitioned_tables"
     operation: "`ATTACH PARTITION`"
-    tier: "t2"
-    status_mark: "🟡"
+    tier: "t1"
+    status_mark: "✅"
     engine_path: "native_planned_flow"
+    maturity: "ga"
     online_safety_problem: true
     front_doors:
-      migrate: refused
+      migrate: supported
       diff: not_applicable
-    refusal_reason: not-native-safe-rewrite-required
-    reason_notes: "Without `--force`, a typed refusal with nothing executed: the attach scans the partition to validate its bound unless a validated `CHECK` already proves it, and the engine does not yet construct that proof. The safer idiom is surfaced as guidance: pre-prove the bound with a validated `CHECK` on the new table, exclude it with a validated `CHECK` on the parent's `DEFAULT` partition if it has one, build the parent's indexes on the new table first, a unique one backing its constraint through `USING INDEX`, and give it each of the parent's foreign keys, validated (`ADD ... NOT VALID`, then `VALIDATE`), so the attach neither scans nor builds. The new table must also carry the parent's `CHECK` constraints, under the same names and validated, and `NOT NULL` wherever the parent declares it, or the attach refuses it. `--force SCHEMA.TABLE` runs the blocking `ATTACH PARTITION` as submitted under bounded budgets, taking the blocking lock, and records the override. The classify-first flow that constructs the proof itself is planned. A desired schema cannot express an attach, so `diff` never produces one"
+    reason_notes: "Run as written, the attach scans the new table under `ACCESS EXCLUSIVE` to validate its bound and builds the parent's indexes on it, so `migrate --alter` runs a lone `ATTACH PARTITION ... FOR VALUES` as the online attach instead: while writes continue, the table is given a validated `CHECK` proving the bound, the parent's `CHECK` constraints and `NOT NULL`s, the parent's indexes built concurrently (a unique one backing its constraint through `USING INDEX`), and each of the parent's foreign keys, validated; then the `ATTACH` runs in one brief transaction that scans and builds nothing, and the proof `CHECK` is dropped. Each step commits on its own, and running the same statement again resumes, or finds the table attached and changes nothing. A row outside the bound fails the run with nothing attached. A parent with a `DEFAULT` partition is refused (`unsupported-statement`, `capability-boundary`) before anything runs, since excluding the bound from it refuses writes inside the bound until the attach; an `ATTACH PARTITION ... DEFAULT` stays rewrite-required. `--force SCHEMA.TABLE` runs the blocking `ATTACH PARTITION` as submitted under bounded budgets and records the override. A desired schema cannot express an attach, so `diff` never produces one"
   - id: detach-partition-concurrently
     area: "partitioned_tables"
     operation: "`DETACH PARTITION [CONCURRENTLY]`"

@@ -36,6 +36,7 @@ var stoppedRunChecks = []string{
 // executing.
 var executingPackages = map[string][]string{
 	"executor": {
+		"AdmitAttachPartitionShape",
 		"AdmitDetachPartition",
 		"AdmitPartitionedForeignKey",
 		"AdmitPartitionedForeignKeyShape",
