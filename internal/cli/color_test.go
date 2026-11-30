@@ -135,8 +135,8 @@ func TestDiffTextColorWrapsLabelsOnly(t *testing.T) {
 	report.TableExists = &exists
 
 	var plain, colored strings.Builder
-	require.NoError(t, writeDiffText(&plain, palette{}, report, nil))
-	require.NoError(t, writeDiffText(&colored, palette{enabled: true}, report, nil))
+	require.NoError(t, writeDiffText(&plain, palette{}, report, diffFraming{}))
+	require.NoError(t, writeDiffText(&colored, palette{enabled: true}, report, diffFraming{}))
 
 	assert.Contains(t, colored.String(), ansiWarning)
 	assert.Contains(t, colored.String(), ansiBold)
