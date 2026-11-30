@@ -984,6 +984,20 @@ to another pass (it would validate that leaf under the locks), for a bounded num
 reads back that every leaf's adopted foreign key is the one its leaf step validated, under the
 same OID, rolling back with an invariant violation otherwise
 (`TestAddPartitionedForeignKeyParentStepLocks`, `TestAddPartitionedForeignKeyParentStepFailsClosed`).
+The online attach's proof and constraint steps hold `ACCESS EXCLUSIVE` on one table only for three
+catalog-only statements, each in a brief transaction under the pool's `lock_timeout` and
+`statement_timeout` and each requested only after the wait outside the lock queue above: a proof's
+or the `NOT NULL` helper's `ADD CONSTRAINT ... CHECK ... NOT VALID`, which scans nothing
+(`pkg/executor/attach_proof.go`), each column's `SET NOT NULL`, which runs only once the validated
+helper proves the column holds no `NULL`, so it skips its scan
+(`pkg/executor/attach_constraints.go`), and the `DROP CONSTRAINT` of a proof or the helper
+(`pkg/executor/attach_proof_drop.go`, which `DropAttachLeftovers` in
+`pkg/executor/attach_leftovers.go` drops through too); the scan is the `VALIDATE CONSTRAINT`'s, under
+`SHARE UPDATE EXCLUSIVE` and the caller's `ValidateBudget`
+(`TestEnsureAttachProofAddStopsOnItsLockBudget`, `TestEnsureAttachProofWaitsOutALongReaderBeforeItsAdd`,
+`TestEnsureAttachProofValidateStoppedOnItsLockBudgetResumes`, `TestDropAttachProofWaitsOutALongReader`,
+`TestEnsureAttachConstraintsWaitsOutALongReaderBeforeSetNotNull`,
+`TestEnsureAttachConstraintsValidatesOneHelperForThreeNotNullColumns`).
 A commit on a server that waits for synchronous standbys holds the step's locks until a standby
 confirms it. PostgreSQL turns `statement_timeout` off before it finishes the transaction, so no
 server timeout ends the wait; a cancel ends it, but only after the commit is durable on the primary,
@@ -1796,6 +1810,27 @@ parent could adopt whose `ON DELETE` column list is not the requested one, the r
 (`TestAddPartitionedForeignKeyParentStepFailsClosed`); a rerun reports the parent's foreign key
 done only when every partition carries one it adopted
 (`TestRequireAdoptedFKEverywhereRefusesAPartitionTheParentsDidNotAdopt`).
+The online attach's proof and constraint steps (`pkg/executor/attach_proof.go`,
+`pkg/executor/attach_proof_drop.go`, and `pkg/executor/attach_constraints.go`, unexported) name a
+table and a constraint in every `ADD`, `VALIDATE`, `SET NOT NULL`, and `DROP`, and in the
+transaction that runs each one they lock the table `SHARE UPDATE EXCLUSIVE`, ahead of the
+statement's own lock, and prove under it that its name still resolves to the plain table the run resolved
+(`lockAndProveAttachProofTable`) and decide again from the constraint under the name
+(`readAttachProof`, `decideAttachProof`): a `CHECK` the step decided on must keep its OID and state,
+the `NOT NULL` helper must still be validated before a `SET NOT NULL`, and a name held by a
+constraint that is not that `CHECK` — for a parent's `CHECK` or the helper, one of another
+expression — is refused as `attach-partition-proof-name-taken` and left as it is; the constraint
+step also proves the parent is still a partitioned table before and after it runs
+(`TestEnsureAttachProofRefusesATableRenamedSinceItWasResolved`,
+`TestEnsureAttachProofRefusesACheckChangedBeforeItsValidate`,
+`TestEnsureAttachProofTakesACheckThatLandedBeforeItsAdd`, `TestSetAttachNotNullRefusesAMissingHelper`,
+`TestEnsureAttachConstraintsRefusesAnotherCheckUnderTheHelpersName`,
+`TestEnsureAttachConstraintsRefusesAParentThatIsGone`,
+`TestDropAttachProofRefusesANameHeldByAnotherConstraint`). `DropAttachLeftovers`
+(`pkg/executor/attach_leftovers.go`) drops only a `CHECK` the host was shown by `AttachLeftovers`
+for the same statement that a list read under the parent's advisory lock still takes for the
+attach's, through the same drop, and refuses one whose name another constraint now holds
+(`TestDropAttachLeftoversRefusesACheckUnderTheHelpersNameItDidNotAdd`).
 *Source:* adversarial review of the optimistic front door.
 
 ### ST-8 — A desired schema's statements carry execution order in the proof

@@ -962,6 +962,20 @@ the pool's `lock_timeout` bounds each. A host that drives the flow as a step of 
 through `AttachPartitionOnlineAsStep` sees each statement on the tracker, but not live progress
 of the concurrent index builds. The codes are in [execution-model](execution-model.md#outcome-codes).
 
+A host that abandons a stopped attach instead of rerunning it lists what the run left with
+`executor.AttachLeftovers(ctx, pool, pt, sql)`, on the same preflighted parent and statement: one
+`AttachLeftover` per `CHECK` the attach added and left, with its `kind` (`bound-proof`,
+`default-proof`, or `not-null-helper`), table, constraint name, and whether it is still `NOT VALID`.
+Each of them goes on refusing new rows until it is dropped. The list takes no lock and changes
+nothing. `executor.DropAttachLeftovers(ctx, cfg, pool, pt, sql, leftovers, holderWait)` drops the
+ones the host was shown, under the parent's table lock (a run in progress is `table-lock-held`), each
+in a brief transaction under the pool's budgets after a wait outside the lock queue of at most
+`holderWait`, and returns those it dropped. A `CHECK` is taken for the attach's only by the name the
+flow derives from its expression, so a constraint that does not carry it is never listed or dropped,
+and one that took a listed name since the list is refused as `attach-partition-proof-name-taken` and
+left as it is. The copies of the parent's `CHECK`s carry the parent's names and are not listed; drop
+them by hand if the table will not be attached. The CLI has no command for this.
+
 ### Wiring the build through `migrate.Run` and `migrate.RunDesired`
 
 A `CREATE INDEX` on a partitioned table that reaches `migrate.Run` or `migrate.RunDesired` runs
