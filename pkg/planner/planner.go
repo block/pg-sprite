@@ -153,8 +153,9 @@ const (
 	ReasonGeneratedStored Reason = "generated-stored"
 	// ReasonTypeRewrite: a type PostgreSQL must check or convert row by
 	// row — a type conversion it cannot relabel (rewrite plus reindex), a
-	// type change that moves the column's collation (reindex alone), or an
-	// added column of a domain type with constraints.
+	// type change that moves the column's collation or retypes a column a
+	// partitioned parent's index reads (reindex alone), or an added column
+	// of a domain type with constraints.
 	ReasonTypeRewrite Reason = "type-rewrite"
 	// ReasonRelocation: SET TABLESPACE moves the heap — a rewrite-scale
 	// copy.
@@ -1056,6 +1057,13 @@ type Facts struct {
 	// or on a table below it (preflight.CheckedColumns). Nil when the fact
 	// was not read; a column absent from a non-nil map has no CHECK.
 	CheckedColumns map[string]bool
+	// PartitionedIndexColumns are the columns of a partitioned parent that
+	// one of its partitioned indexes reads (preflight.PartitionedIndexColumns):
+	// a type change on one rebuilds every partition's attached index under
+	// the change's exclusive lock, even a change PostgreSQL relabels. Nil when
+	// the fact was not read; a column absent from a non-nil map has no
+	// partitioned index.
+	PartitionedIndexColumns map[string]bool
 	// DefaultsRunNoUserCode names the columns whose SET DEFAULT in the
 	// statement the server proved refers to nothing a user defined
 	// (preflight.ProveExpressions). A column absent from the map is
@@ -2106,9 +2114,28 @@ func classifyTypeChange(op statement.Op, facts Facts) (Route, Reason, bool) {
 		return classifyTimeZoneSwap(op, next, facts)
 	}
 	if binaryCoercible(old, next) {
-		return RouteNative, ReasonBinaryCoercible, false
+		return classifyRelabel(op, facts)
 	}
 	return RouteCopyAndSwap, ReasonTypeRewrite, false
+}
+
+// classifyRelabel classifies a type change PostgreSQL relabels in place. On
+// a partitioned parent it still rebuilds, under the change's exclusive lock
+// on the whole tree, every partition's index attached to a partitioned index
+// that reads the column, so such a change is a rewrite-scale change, not a
+// relabel; a parent whose partitioned indexes were not read fails closed to
+// it, marked unverified.
+func classifyRelabel(op statement.Op, facts Facts) (Route, Reason, bool) {
+	if facts.Storage != StoragePartitionedParent {
+		return RouteNative, ReasonBinaryCoercible, false
+	}
+	if facts.PartitionedIndexColumns == nil {
+		return RouteCopyAndSwap, ReasonTypeRewrite, true
+	}
+	if facts.PartitionedIndexColumns[op.Column] {
+		return RouteCopyAndSwap, ReasonTypeRewrite, false
+	}
+	return RouteNative, ReasonBinaryCoercible, false
 }
 
 // classifyTimeZoneSwap classifies a change between timestamp and
