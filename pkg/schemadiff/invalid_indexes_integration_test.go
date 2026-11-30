@@ -44,9 +44,7 @@ ALTER INDEX %[1]s.metrics_host_idx ATTACH PARTITION %[1]s.metrics_2026_host_idx;
 	require.NoError(t, err)
 	assert.Equal(t, []schemadiff.InvalidIndex{
 		{Table: "events", Name: "events_name_key", Unique: true},
-		{Table: "metrics", Name: "metrics_host_idx", Unattached: []string{"metrics_2027"}},
+		{Table: "metrics", Name: "metrics_host_idx", Partitioned: true, Unattached: []string{"metrics_2027"}},
 		{Table: "metrics_2026", Name: "metrics_2026_host_key", Unique: true, Partition: true},
 	}, got)
-	assert.True(t, got[1].Partitioned())
-	assert.False(t, got[0].Partitioned())
 }

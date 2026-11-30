@@ -17,16 +17,14 @@ type InvalidIndex struct {
 	Unique bool
 	// Partition reports whether Table is a partition of another table.
 	Partition bool
+	// Partitioned reports whether Table is a partitioned parent. Its index is
+	// invalid while a partition has no valid index attached to it, rather
+	// than because a build did not finish.
+	Partitioned bool
 	// Unattached names, for an index on a partitioned parent, each partition
-	// with no valid index attached to it. Such a parent index stays invalid
-	// until every partition has one. It is empty for any other table.
+	// with no valid index attached to it. It is empty for any other table.
 	Unattached []string
 }
-
-// Partitioned reports whether the index is on a partitioned parent, which is
-// invalid while a partition has no index attached to it rather than because a
-// build did not finish.
-func (ix InvalidIndex) Partitioned() bool { return len(ix.Unattached) > 0 }
 
 // listInvalidIndexesSQL lists every invalid index on a table in the schema
 // that is not owned by an extension. For a partitioned parent it also names
@@ -35,6 +33,7 @@ func (ix InvalidIndex) Partitioned() bool { return len(ix.Unattached) > 0 }
 // INV: CO-9 — every catalog name in this query is pg_catalog-qualified.
 const listInvalidIndexesSQL = `
 	SELECT t.relname, ic.relname, i.indisunique, t.relispartition,
+	       t.relkind OPERATOR(pg_catalog.=) 'p',
 	       CASE WHEN t.relkind OPERATOR(pg_catalog.=) 'p' THEN ARRAY(
 	           SELECT pc.relname
 	           FROM pg_catalog.pg_inherits inh
@@ -78,7 +77,7 @@ func ListInvalidIndexes(ctx context.Context, q Querier, schema string) ([]Invali
 	var out []InvalidIndex
 	for rows.Next() {
 		var ix InvalidIndex
-		if err := rows.Scan(&ix.Table, &ix.Name, &ix.Unique, &ix.Partition, &ix.Unattached); err != nil {
+		if err := rows.Scan(&ix.Table, &ix.Name, &ix.Unique, &ix.Partition, &ix.Partitioned, &ix.Unattached); err != nil {
 			return nil, fmt.Errorf("scan invalid index in schema %q: %w", schema, err)
 		}
 		if IsEngineRelationName(ix.Table) {
