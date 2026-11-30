@@ -975,8 +975,9 @@ the whole discard gives up after five minutes.
 
 It is refused, with exit 2 and nothing dropped, when:
 
-- a run on the table is in progress (`table-lock-held`): stop it with Ctrl-C
-  or `SIGTERM` first;
+- a run on the table is in progress (`table-lock-held`: the refusal's cause
+  here, and the code on the failed verdict `migrate` reports when another
+  session holds the table's lock): stop it with Ctrl-C or `SIGTERM` first;
 - the connection logs in as one role and runs as another (the `role`
   connection parameter, or `SET ROLE`) that cannot read when its own session
   started, so the table lock cannot identify its session
