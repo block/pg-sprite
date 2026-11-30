@@ -129,7 +129,20 @@ autocommit-each-step has two shapes in the executor:
   step's report sets `finished_pending_detach` (`StepReport.FinishedPendingDetach`)
   when a `FINALIZE` ended the detach, whether an earlier run or an earlier
   attempt of the same step left the partition pending; it is informational,
-  and the verdict does not carry it.
+  and the verdict does not carry it. A rerun that finds the partition
+  already a table of its own — the state an earlier run, or a concurrent
+  detach the server finished after its client went away, leaves — runs nothing:
+  the step's report sets `already_detached` (`StepReport.AlreadyDetached`),
+  and the verdict is `executed-natively` with `already_detached: true` and
+  no `executed_sql`. PostgreSQL keeps no record of a finished detach, so the
+  proof is the shape every partition keeps: the name resolves to a table,
+  not a partition of any table and not the table itself, with exactly the
+  table's columns by name, type, and collation. A table of that name and
+  those columns that never was a partition passes the same check, and the
+  run leaves it as it found it, not a partition of the table. Any other
+  name runs the statement, and PostgreSQL's `42P01` (the code it gives
+  both a name that resolves to nothing and a table that is not a
+  partition) fails the run as `execution-failed`.
 
 Each step's class is the `kind` field of its step report in the JSON
 verdict — the field retry logic branches on. A failed `brief` step means
@@ -383,7 +396,7 @@ concurrently is.
 
 | Code | Permanent | Meaning |
 | --- | --- | --- |
-| `budget-lock-exceeded` | no | The lock was not granted within `lock_timeout`, or a transaction held the table for the whole wait outside the lock queue, so the lock was never requested; nothing executed. A copy-and-swap run whose cutover a reader or writer outlasted stops with it too, its checkpoint row and slot or fence kept for a resume. When a transaction held the table, the verdict's `lock_holder` names it |
+| `budget-lock-exceeded` | no | The lock was not granted within `lock_timeout`, or a transaction held the table for the whole wait outside the lock queue, so the lock was never requested; nothing executed. A copy-and-swap run whose cutover a reader or writer outlasted stops with it too, its checkpoint row and slot or fence kept for a resume. A copy-and-swap step outside the cutover that waits out the run's `--lock-timeout` (the shadow build, the write fence, a copy, verification, or flush transaction, the old-table drop) is `execution-failed` instead, with the server's `55P03` in the returned error. When a transaction held the table, the verdict's `lock_holder` names it |
 | `budget-statement-exceeded` | no | The statement ran past `statement_timeout` and was cancelled |
 | `slot-lag-exceeded` | no | A live copy-and-swap run stopped because its replication slot crossed the slot lag ceiling; the checkpoint row and the slot stay. The failed verdict's `cause` names the measure that crossed: `stream-behind`, `wal-retained`, or `wal-retained-hard-limit` ([replication-slots.md](replication-slots.md#the-slot-lag-ceiling)). Its `slot_lag` object carries `slot`, `retained_bytes`, `unconfirmed_bytes`, `ceiling_bytes`, `suggested_ceiling_bytes`, and `resumable`. Not permanent, but the retry depends on the cause; see below the table |
 | `row-security-plan-changed` | yes | Preview again and review the new ordered SQL before retrying; no target RLS statements ran |
@@ -483,7 +496,7 @@ concurrently is.
 | `data-fault` | yes | The server rejected the table's rows as the statement would shape them (SQLSTATE class 22 or 23). The code names the fault, not the cleanup: a concurrent index build that failed on its rows (duplicate values under a unique index, an index expression raising on a row) returns an `*InvalidIndexError` whose `Recoverable()` is false and whose `Cleanup` says what it left — its own invalid index occupies the name, so correct the rows, drop it with `DROP INDEX CONCURRENTLY`, and run the change again ([runbook](invalid-index-recovery.md#a-build-that-failed-on-its-rows-data-fault)); a partitioned table's index build that stopped on one partition's rows names that partition and the invalid index it left there when the run proved that index its own, and once the rows are corrected the same statement run again drops that index itself and resumes; the copy-and-swap run abandoned itself when the verdict says `abandoned: true` (the error is a `*schemachange.AbandonedError`; match it with `errors.As`), so correct the data or the statement and run it again from the beginning; otherwise the abandon did not finish, the hold on the source and the checkpoint row stay, and the detail says to correct the data or the statement and start the run over with `--restart SCHEMA.TABLE` |
 | `resource-exhausted` | yes | A concurrent index build failed because the server ran out of a resource or hit a configured limit (SQLSTATE class 53: a full disk, out of memory, or a limit such as `temp_file_limit`). Like `data-fault`, it names the fault, not the cleanup: the build returns an `*InvalidIndexError` whose `Recoverable()` is false and whose `Cleanup` says what it left. A rebuild hits the same limit, so free the resource or raise the limit, drop the leftover with `DROP INDEX CONCURRENTLY`, and run the change again ([runbook](invalid-index-recovery.md#a-build-that-ran-out-of-a-resource-resource-exhausted)) |
 | `invariant-violation` | yes | A breach of the invariant registry; never a retry candidate. It outranks every other code: an error that carries the breach maps here whichever typed failure wraps it, and the typed errors' own `Code()` methods agree |
-| `execution-failed` | no | Fallback for a failure outside the typed set — an operational error to investigate, not a refusal to branch on |
+| `execution-failed` | no | Fallback for a failure outside the typed set — an operational error to investigate, not a refusal to branch on. It also carries a copy-and-swap step outside the cutover that waited out the run's lock timeout: match `*pgconn.PgError` with SQLSTATE `55P03` in the returned error to tell a reader in the way from another failure, and run the same command again to resume |
 
 `slot-lag-exceeded` is not permanent, but whether a resume goes on depends on its `cause`.
 A `wal-retained` or `wal-retained-hard-limit` stop can resume under the same ceiling once

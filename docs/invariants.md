@@ -861,7 +861,9 @@ for older transactions included, and `statement_timeout` the whole statement. Th
 cancelled wait leaves is a detach-pending partition, which the server keeps consistent (reads
 through the table leave it out, rows in its range are refused) and the executor detects from
 `pg_inherits.inhdetachpending` and finishes with `DETACH PARTITION ... FINALIZE` when the same
-statement runs again, so the bound costs a rerun rather than an unrecoverable state. *Enforced:* every DDL execution path in the
+statement runs again, so the bound costs a rerun rather than an unrecoverable state; a detach the
+server finished after its client went away leaves the partition a table of its own with the
+table's columns, which the rerun reports as `already_detached` without running anything, from catalog reads in one read-only snapshot that take no lock (`pkg/executor/detach_partition_done.go`; `TestRunSequenceReportsATableWithTheParentsColumnsAsAlreadyDetached`, `TestRunReportsAPartitionItDetachedAsAlreadyDetachedOnARerun`). *Enforced:* every DDL execution path in the
 native and copy-and-swap executors; before a native step, a create step that adds a foreign key, a table drop,
 an attach proof's `ADD` or `DROP` of its CHECK, or the online `ATTACH PARTITION` itself
 (`pkg/executor/attach_proof.go`, `pkg/executor/attach_partition.go`, and the flow that composes
@@ -896,7 +898,14 @@ timeouts and backoffs together, and stops before its row says `cutover` with
 `executor.LingeringHolderError` when a holder outlasts that
 (`pkg/schemachange/cutover_holder_wait.go`; `TestHolderWaitWindowIsTheCutoversWholeRetryWindow`,
 `TestRunnerStopsALiveCutoverWithoutQueueingWritesBehindAReader`,
-`TestRunnerCutsOverOnceAReaderEndsMidWait`); in `pkg/copier` and `pkg/checksum`, every statement on the caller's
+`TestRunnerCutsOverOnceAReaderEndsMidWait`); `pkg/migrate` hands a copy-and-swap run's one
+`CopySwapOptions.LockTimeout` (the CLI's `--lock-timeout`) to every step that locks the source,
+the shadow, or the retained source — the shadow build, the write fence, each copy, verification,
+and flush transaction, the gate, the inspections, each cutover attempt, and the old-table drop —
+and refuses one not shorter than half those steps' `statement_timeout` before anything is read, so a
+lowered budget bounds the old-table drop as it bounds the swap
+(`TestCopySwapLockTimeoutReachesEveryStep`,
+`TestCopyAndSwapOldTableDropGivesWayWithinTheRunsLockTimeout`); in `pkg/copier` and `pkg/checksum`, every statement on the caller's
 pool — chunk copy, resume clear, progress measurement, chunk cut, digest, repair — runs inside a
 transaction that sets its own `lock_timeout` and `statement_timeout` before reading, so a pool
 built without `pkg/dbconn`'s session defaults still bounds every lock wait (a cut queued behind
@@ -1671,12 +1680,15 @@ runs the same check so a resume of such a shadow stops before the copy
 target before the first step runs. `migrate --dry-run` reports the same shape refusals through
 `migrate.AdmitRoutedSteps`, a read-only surface of that admission rather than a second
 enforcement; the size guard and privilege preflight need live facts and stay the apply's.
-`migrate --dry-run` and `migrate --desired --dry-run` read the copy-and-swap shape refusal of a
+`migrate --desired --dry-run` reads the copy-and-swap shape refusal of a
 table in a partition or inheritance tree through `preflight.CheckCopySwapPartitioning`, which
-`migrate.AdmitCopySwapPartitioning` and `migrate.AdmitPlanCopySwapPartitioning` call: the
+`migrate.AdmitPlanCopySwapPartitioning` calls: the
 same catalog facts and the same `CheckCopySwapShape` decision, minting no proof, so it too is a
-read-only surface rather than a second enforcement. Beside a copy-and-swap shape refusal of a
-live run, `migrate.Run` and the imperative dry run (`migrate.PreviewCopySwapEnvironment`)
+read-only surface rather than a second enforcement. `migrate --alter --dry-run` runs the route's
+whole preflight, `schemachange.CheckCopySwap`, under the run's copy-and-swap options through
+`migrate.AdmitCopySwapPreflight`; that preflight writes nothing (ST-6), and the proof it mints
+is discarded, so the run mints its own. Beside a copy-and-swap shape refusal of a
+live run, `migrate.Run` and the imperative dry run (`migrate.AdmitCopySwapPreflight`)
 list the logical-decoding facts `preflight.PreviewCopySwapEnvironment` reads from settings and
 the replication views, without the shape proof and without a lock on any relation, each marked
 `advisory`: it mints nothing and decides nothing, and `CheckCopySwapEnvironment` still decides

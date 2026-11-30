@@ -136,8 +136,9 @@ The short version — the full rules live in [docs/tcb-model.md](docs/tcb-model.
   ST-2 keys on is the digest of the execute-and-introspect model, and the design fixes that
   model as `pkg/schemadiff`'s ([copy-and-swap D1](docs/copy-and-swap-design.md#d1--no-durable-scratch-database));
   a second in-core introspection would have to stay identical to it to be worth anything.
-  `pkg/schemadiff` imports only `pgx/v5`, `pkg/dbconn`, and `pkg/statement`, so no new
-  third-party code enters the core, but its introspection queries now carry the core's review
+  `pkg/schemadiff` imports only `pgx/v5`, `pkg/dbconn`, `pkg/statement`, and `pkg/preflight`,
+  whose `CheckPlanPrivileges` gives the scratch build its typed refusal for a missing grant,
+  so no new third-party code enters the core, but its introspection queries now carry the core's review
   bar even though the package's diff and render duties stay periphery.
   pg-sprite **never imports `block/spirit` as a module**: we port ideas with citations, not
   code.
