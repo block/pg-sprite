@@ -110,14 +110,13 @@ func TestMigrateSlotLagStopPrintsOneRemedyAndResumesUnderTheSuggestedCeiling(t *
 	assert.Equal(t, suggested, int64(flagCeiling), "the spelled ceiling is the suggested one")
 
 	// What the CLI prints for the stop in its text form: the verdict, then
-	// the entry point's error line.
+	// the entry point's error line, which points at the verdict.
 	var text strings.Builder
 	require.NoError(t, writeVerdictText(&text, palette{}, v))
-	printed := text.String() + "pg-sprite: error: " + runErr.Error() + "\n"
-	assert.Equal(t, 1, strings.Count(printed, lead), "the stop is told once:\n%s", printed)
-	assert.NotContains(t, printed, "SlotLagCeiling", "the CLI names its flag, not the library's option")
+	assertPrintedOnce(t, text.String(), runErr, "the schema change on "+qualified, "failed (slot-lag-exceeded)", lead)
+	stderr, _ := entryPointStderr(runErr)
+	assert.NotContains(t, text.String()+stderr, "SlotLagCeiling", "the CLI names its flag, not the library's option")
 	assert.NotContains(t, out.String(), "SlotLagCeiling", "the JSON detail names the flag, not the library's option")
-	assert.Contains(t, runErr.Error(), qualified)
 
 	status, found, err := decode.InspectSlot(t.Context(), pool, exceeded.Slot)
 	require.NoError(t, err)

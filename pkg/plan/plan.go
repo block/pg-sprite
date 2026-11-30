@@ -97,10 +97,12 @@ import (
 // Version 40 added the replicating_publications and replication_slots
 // decision fields.
 // Version 41 added the trigger_reads and unchecked_triggers decision fields.
-// Version 42 added the online-attach execution contract and its part in the
+// Version 42 added the catalog_only_steps decision field and widened
+// proven_catalog_only to every shape the server proves.
+// Version 43 added the online-attach execution contract and its part in the
 // fingerprint, which an ATTACH PARTITION ... FOR VALUES carries instead of
 // rewrite-required.
-const FormatVersion = 42
+const FormatVersion = 43
 
 // Source identifies which front door derived the plan.
 type Source string
