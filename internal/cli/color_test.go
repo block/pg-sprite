@@ -135,8 +135,8 @@ func TestDiffTextColorWrapsLabelsOnly(t *testing.T) {
 	report.TableExists = &exists
 
 	var plain, colored strings.Builder
-	require.NoError(t, writeDiffText(&plain, palette{}, report))
-	require.NoError(t, writeDiffText(&colored, palette{enabled: true}, report))
+	require.NoError(t, writeDiffText(&plain, palette{}, report, nil))
+	require.NoError(t, writeDiffText(&colored, palette{enabled: true}, report, nil))
 
 	assert.Contains(t, colored.String(), ansiWarning)
 	assert.Contains(t, colored.String(), ansiBold)
@@ -183,6 +183,7 @@ func fullVerdict(t *testing.T) verdict.Verdict {
 		DependentViews:            []string{`"public"."v"`},
 		DependentPolicies:         []string{`"p" ON "public"."t"`},
 		DependentTriggers:         []string{`"tr" ON "public"."t"`},
+		DependentRules:            []string{`"r" ON "public"."t"`},
 		DependentPublications:     []string{`"pub"`},
 		DependentGeneratedColumns: []string{`"public"."t"."g"`},
 		PartitionKeyTables:        []string{`"public"."t"`},
@@ -202,6 +203,7 @@ func fullVerdict(t *testing.T) verdict.Verdict {
 		SlotLag:                   &verdict.SlotLag{Slot: "pgsprite_x", RetainedBytes: 3 << 20, UnconfirmedBytes: 1 << 20, CeilingBytes: 1 << 20, SuggestedCeilingBytes: 8 << 20, Resumable: true},
 		TableCreated:              true,
 		AlreadyDetached:           true,
+		AlreadyNotNull:            true,
 		ExtensionSchemas:          []string{"extensions"},
 		Abandoned:                 true,
 		LockTimeout:               "3s",

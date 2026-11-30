@@ -73,6 +73,26 @@ type DesiredOptions struct {
 	// foreign key into a managed schema would tie this table's plan to a
 	// table another plan may change. Empty admits none.
 	ForeignKeySchemas []string
+	// NewEnumTypes are the enum types the same change creates in the target
+	// schema before this table's statements run. The scratch build creates
+	// each one first, with its declared labels, so a column of a type the
+	// change also creates binds to it, as it will when the change runs. A
+	// caller lists only types the live schema does not hold: one listed
+	// here shadows a live type of the same name. diffplan.Plan refuses such
+	// a listing before it builds anything.
+	NewEnumTypes []statement.DesiredEnumType
+	// NewTables are the tables the same change creates in the target
+	// schema, each parsed from its own desired file. A table the desired
+	// foreign keys reference, directly or through another listed table, is
+	// built on the scratch schema from its file before this table's
+	// statements run, in foreign key order, so a key to a table the change
+	// also creates binds to it, as it will when the change runs. An entry
+	// for the desired table itself is skipped, so a caller can pass the
+	// same list for every file it plans. A cycle among the tables reached
+	// fails with a *statement.ForeignKeyCycleError. A caller lists only
+	// tables the live schema does not hold; diffplan.Plan refuses a listed
+	// table that it reaches and that already exists.
+	NewTables []statement.DesiredSchema
 }
 
 // ErrForeignKeySchemaNotAllowed is returned when a desired foreign key
@@ -87,11 +107,39 @@ var ErrForeignKeySchemaNotAllowed = errors.New("a foreign key references a table
 // and the model prints the reference under the referenced schema's name, as
 // the live table's definition does.
 func IntrospectDesiredWith(ctx context.Context, db *pgxpool.Pool, schema string, desired statement.DesiredSchema, opts DesiredOptions) (Model, error) {
-	foreign := desired.ForeignReferencedTables()
-	if err := refuseUnreachableForeignSchemas(desired.Table(), schema, foreign, opts.ForeignKeySchemas); err != nil {
-		return Model{}, err
+	newTables, err := statement.ReferencedNewTables(desired, opts.NewTables)
+	if err != nil {
+		return Model{}, fmt.Errorf("order the new tables %q references: %w", desired.Table(), err)
 	}
-	refs := referencedFrom{schema: schema, tables: desired.ReferencedTables(), foreign: foreign}
+	refs := referencedFrom{schema: schema, enumTypes: opts.NewEnumTypes, newTables: newTables}
+	built := map[string]bool{}
+	for _, nt := range newTables {
+		built[nt.Table()] = true
+	}
+	// The stand-ins serve every table the scratch build creates: a new
+	// table that references a live table binds to its copy, as the desired
+	// table does.
+	liveSeen := map[string]bool{}
+	foreignSeen := map[statement.TableName]bool{}
+	for _, ds := range append(slices.Clone(newTables), desired) {
+		foreign := ds.ForeignReferencedTables()
+		if err := refuseUnreachableForeignSchemas(ds.Table(), schema, foreign, opts.ForeignKeySchemas); err != nil {
+			return Model{}, err
+		}
+		for _, ref := range foreign {
+			if !foreignSeen[ref] {
+				foreignSeen[ref] = true
+				refs.foreign = append(refs.foreign, ref)
+			}
+		}
+		for _, table := range ds.ReferencedTables() {
+			if built[table] || liveSeen[table] {
+				continue
+			}
+			liveSeen[table] = true
+			refs.tables = append(refs.tables, table)
+		}
+	}
 	return introspectDesiredStatements(ctx, db, desired.Table(), desired.Statements(), refs, desired.ExtensionSchemas())
 }
 
@@ -120,14 +168,22 @@ func refuseUnreachableForeignSchemas(table, target string, foreign []statement.T
 }
 
 // referencedFrom names the live tables the scratch schema copies before the
-// desired statements run, and the schema they are read from. The zero value
-// copies nothing.
+// desired statements run, the schema they are read from, and the enum types
+// the change creates. The zero value copies and creates nothing.
 type referencedFrom struct {
 	schema string
 	tables []string
 	// foreign are the tables in other schemas, each copied into a stand-in
 	// schema created for its schema.
 	foreign []statement.TableName
+	// enumTypes are the enum types the change creates, each created on the
+	// scratch schema before the desired statements run.
+	enumTypes []statement.DesiredEnumType
+	// newTables are the tables the change creates that the desired table
+	// references, in foreign key order, each built on the scratch schema
+	// from its own statements after the enum types and before the desired
+	// statements run.
+	newTables []statement.DesiredSchema
 }
 
 func introspectDesiredStatements(ctx context.Context, db *pgxpool.Pool, table string, statements []statement.Statement, refs referencedFrom, extensions []string) (Model, error) {
@@ -153,6 +209,11 @@ func introspectDesiredTransaction(ctx context.Context, tx pgx.Tx, table string, 
 
 	if err := refuseLiveParent(statements); err != nil {
 		return Model{}, err
+	}
+	for _, nt := range refs.newTables {
+		if err := refuseLiveParent(nt.Statements()); err != nil {
+			return Model{}, fmt.Errorf("new table %s that %s references: %w", nt.Table(), table, err)
+		}
 	}
 
 	scratch, err := scratchSchemaName()
@@ -186,8 +247,8 @@ func introspectDesiredTransaction(ctx context.Context, tx pgx.Tx, table string, 
 	// covers them.
 	path := scratchSearchPath(scratch, refs.schema)
 	runPath := dbconn.WithExtensionSchemas(path, extensions)
-	if _, err := tx.Exec(ctx, dbconn.LocalSearchPath(runPath...)); err != nil {
-		return Model{}, fmt.Errorf("set scratch search_path: %w", err)
+	if err := setScratchSearchPath(ctx, tx, runPath); err != nil {
+		return Model{}, err
 	}
 	if err := createReferencedStandIns(ctx, tx, scratch, refs.schema, refs.tables); err != nil {
 		return Model{}, err
@@ -196,29 +257,29 @@ func introspectDesiredTransaction(ctx context.Context, tx pgx.Tx, table string, 
 	if err != nil {
 		return Model{}, err
 	}
-	// Statements arrive in execution order — the CREATE TABLE first — so
-	// an index never replays before the table it targets exists.
-	policyPath := false
-	for _, st := range statements {
-		if st.Kind() == statement.KindProvisioning && !policyPath {
-			// Helpers and types in policy expressions must be qualified. Do not
-			// accidentally bind an unqualified helper in public instead of the
-			// target schema. The target itself remains scratch-relative.
-			if _, err := tx.Exec(ctx, dbconn.LocalSearchPath(scratch)); err != nil {
-				return Model{}, fmt.Errorf("set policy scratch search_path: %w", err)
-			}
-			policyPath = true
-		}
-		sql, err := standIns.retarget(st)
-		if err != nil {
+	if err := createNewEnumTypes(ctx, tx, scratch, refs.enumTypes); err != nil {
+		return Model{}, err
+	}
+	// Each new table the desired table references is built from its own
+	// statements, under the path its file runs under, in the order the
+	// change creates them, so a foreign key binds to the table it will
+	// reference when the change runs.
+	for _, nt := range refs.newTables {
+		ntPath := dbconn.WithExtensionSchemas(path, nt.ExtensionSchemas())
+		if err := setScratchSearchPath(ctx, tx, ntPath); err != nil {
 			return Model{}, err
 		}
-		if _, err := tx.Exec(ctx, sql); err != nil {
-			if rejected := desiredStatementRejection(st.SQL(), err); rejected != nil {
-				return Model{}, rejected
-			}
-			return Model{}, fmt.Errorf("execute desired statement on scratch schema: %w", err)
+		if err := replayDesiredStatements(ctx, tx, scratch, nt.Statements(), standIns); err != nil {
+			return Model{}, fmt.Errorf("build new table %s that %s references: %w", nt.Table(), table, err)
 		}
+	}
+	// The desired file runs under its own path, never under the path the
+	// last new table's file was built under.
+	if err := setScratchSearchPath(ctx, tx, runPath); err != nil {
+		return Model{}, err
+	}
+	if err := replayDesiredStatements(ctx, tx, scratch, statements, standIns); err != nil {
+		return Model{}, err
 	}
 	if err := confirmForeignKeysBindScratch(ctx, tx, append([]string{scratch}, standIns.schemas()...), table); err != nil {
 		return Model{}, err
@@ -230,6 +291,7 @@ func introspectDesiredTransaction(ctx context.Context, tx pgx.Tx, table string, 
 	if err != nil {
 		return Model{}, fmt.Errorf("introspect desired state: %w", err)
 	}
+	declareNotValid(&m)
 	if err := confirmIndexConstraintsBuilt(ctx, tx, runPath, statements, m); err != nil {
 		return Model{}, err
 	}
@@ -246,6 +308,54 @@ func introspectDesiredTransaction(ctx context.Context, tx pgx.Tx, table string, 
 		return Model{}, fmt.Errorf("roll back scratch schema: %w", err)
 	}
 	return m, nil
+}
+
+// setScratchSearchPath sets the scratch build's search_path for the rest of
+// the transaction.
+func setScratchSearchPath(ctx context.Context, tx pgx.Tx, path []string) error {
+	if _, err := tx.Exec(ctx, dbconn.LocalSearchPath(path...)); err != nil {
+		return fmt.Errorf("set scratch search_path: %w", err)
+	}
+	return nil
+}
+
+// replayDesiredStatements runs one desired file's statements on the scratch
+// schema. Statements arrive in execution order — the CREATE TABLE first —
+// so an index never replays before the table it targets exists. From the
+// first policy statement on, the path is the scratch schema alone, so the
+// caller sets the path again before it replays another file.
+func replayDesiredStatements(ctx context.Context, tx pgx.Tx, scratch string, statements []statement.Statement, standIns foreignStandIns) error {
+	policyPath := false
+	for _, st := range statements {
+		if st.Kind() == statement.KindProvisioning && !policyPath {
+			// Helpers and types in policy expressions must be qualified. Do not
+			// accidentally bind an unqualified helper in public instead of the
+			// target schema. The target itself remains scratch-relative.
+			if _, err := tx.Exec(ctx, dbconn.LocalSearchPath(scratch)); err != nil {
+				return fmt.Errorf("set policy scratch search_path: %w", err)
+			}
+			policyPath = true
+		}
+		sql, err := standIns.retarget(st)
+		if err != nil {
+			return err
+		}
+		// A constraint the file declares NOT VALID is added apart, so the
+		// scratch table carries it unvalidated as the file declares it.
+		built, err := statement.DeferNotValidConstraints(sql)
+		if err != nil {
+			return fmt.Errorf("defer NOT VALID constraints of desired statement: %w", err)
+		}
+		for _, sql := range built {
+			if _, err := tx.Exec(ctx, sql); err != nil {
+				if rejected := desiredStatementRejection(st.SQL(), err); rejected != nil {
+					return rejected
+				}
+				return fmt.Errorf("execute desired statement on scratch schema: %w", err)
+			}
+		}
+	}
+	return nil
 }
 
 // confirmIndexConstraintsBuilt proves the scratch table holds every PRIMARY
@@ -397,4 +507,39 @@ func scratchSchemaName() (string, error) {
 		return "", fmt.Errorf("generate scratch schema name: %w", err)
 	}
 	return ScratchSchemaPrefix + hex.EncodeToString(b[:]), nil
+}
+
+// createNewEnumTypes creates on the scratch schema each enum type the change
+// creates, with its declared labels, so the desired statements bind a column
+// of that type exactly as they will once the change has created it. The
+// scratch schema is first on the path, so an unqualified name resolves there,
+// and the model prints it unqualified, as a live type in the target does.
+func createNewEnumTypes(ctx context.Context, tx pgx.Tx, scratch string, types []statement.DesiredEnumType) error {
+	for _, desired := range types {
+		changes, err := CreateEnumType(scratch, desired)
+		if err != nil {
+			return err
+		}
+		for _, c := range changes {
+			if _, err := tx.Exec(ctx, c.SQL); err != nil {
+				return fmt.Errorf("create enum type %q on the scratch schema: %w", desired.Name(), err)
+			}
+		}
+	}
+	return nil
+}
+
+// declareNotValid records each constraint the scratch table left NOT VALID
+// as one the file declares NOT VALID, with its validated definition. The
+// diff compares definitions without the suffix, so a live copy matches it
+// validated or not.
+func declareNotValid(m *Model) {
+	for i, con := range m.Constraints {
+		if !con.NotValid {
+			continue
+		}
+		m.Constraints[i].Def = strings.TrimSuffix(con.Def, notValidSuffix)
+		m.Constraints[i].NotValid = false
+		m.Constraints[i].DeclaredNotValid = true
+	}
 }

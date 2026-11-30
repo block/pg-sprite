@@ -1,8 +1,10 @@
 package cli
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"io"
 	"strings"
 
 	"github.com/block/pg-sprite/pkg/executor"
@@ -55,7 +57,9 @@ func printedVerdictError(v verdict.Verdict, runErr error) error {
 // printing result for runErr. A run stops at its failed statement, so a
 // failed statement's verdict, when there is one, is the last, and it
 // decides the error line. A run whose statements all committed but whose
-// convergence is unproven states the error in the result's own detail.
+// convergence is unproven states the error in the result's own detail. A
+// result that is not failed, such as a refusal, keeps runErr as it is: its
+// printed account is the refusal, not the run's error.
 func printedDesiredError(result migrate.DesiredResult, runErr error) error {
 	if n := len(result.Verdicts); n > 0 && result.Verdicts[n-1].Outcome == verdict.OutcomeFailed {
 		return printedVerdictError(result.Verdicts[n-1], runErr)
@@ -63,13 +67,11 @@ func printedDesiredError(result migrate.DesiredResult, runErr error) error {
 	if result.Outcome != verdict.OutcomeFailed || !detailStatesError(result.Detail, runErr) {
 		return runErr
 	}
-	outcome := "failed"
-	if result.Convergence != nil {
-		outcome = withCode(outcome, string(result.Convergence.Status))
-	}
+	// The closing line prints the outcome and the detail, not the
+	// convergence status, so the error line names only what it printed.
 	return &printedFailureError{
 		subject: schemaChangeOn(qualifiedPlanTable(result)),
-		outcome: outcome,
+		outcome: string(verdict.OutcomeFailed),
 		printed: "verdict",
 		err:     runErr,
 	}
@@ -92,10 +94,32 @@ func verdictStatesError(v verdict.Verdict, err error) bool {
 // error err wraps. The verdict is built from the error a step returned,
 // and the callers above that step wrap it only with context the printed
 // verdict carries already, such as the table or the statement's place in
-// the plan, so a detail that holds the step's error states the failure.
+// the plan, so a detail that holds the step's error states the failure. A
+// bare sentinel such as context.Canceled or io.EOF is no such error: its
+// few words can stand in a detail's prose that names some other cause, so
+// a layer that is one never counts, and the error line keeps the full
+// error unless a layer with its own text matches.
 func detailStatesError(detail string, err error) bool {
 	for e := err; e != nil; e = errors.Unwrap(e) {
+		if isBareSentinel(e) {
+			continue
+		}
 		if text := e.Error(); text != "" && strings.Contains(detail, text) {
+			return true
+		}
+	}
+	return false
+}
+
+// isBareSentinel reports whether e is a layer that wraps nothing and is
+// one of the standard library's sentinel errors, whose text says what
+// ended a read or a wait but not which step failed or why.
+func isBareSentinel(e error) bool {
+	if errors.Unwrap(e) != nil {
+		return false
+	}
+	for _, sentinel := range []error{context.Canceled, context.DeadlineExceeded, io.EOF, io.ErrUnexpectedEOF} {
+		if errors.Is(e, sentinel) {
 			return true
 		}
 	}

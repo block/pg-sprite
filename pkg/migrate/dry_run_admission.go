@@ -192,7 +192,7 @@ func AdmitCopySwapRoute(ctx context.Context, pool *pgxpool.Pool, st statement.St
 // host that plans through the library calls it with a pool from
 // pkg/dbconn. schema and the verdict, the boolean, and the
 // error mean what they mean for [AdmitRoutedSteps]: the boolean is true
-// when it refuses, the opposite sense of [AdmitPlanCopySwapPartitioning],
+// when it refuses, the opposite sense of [AdmitPlanCopySwapPreflight],
 // which follows [AdmitPlan].
 func AdmitCopySwapPartitioning(ctx context.Context, pool *pgxpool.Pool, st statement.Statement, schema string) (verdict.Verdict, bool, error) {
 	unqualified := st.Schema() == "" && st.Table() != ""

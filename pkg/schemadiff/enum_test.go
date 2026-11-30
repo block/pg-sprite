@@ -83,6 +83,22 @@ func TestDiffEnumTypeFillsAnEmptyType(t *testing.T) {
 	assert.Equal(t, `ALTER TYPE public.status ADD VALUE 'b'`, changes[1].SQL)
 }
 
+// A type the schema lacks is created whole: one CREATE TYPE in the target
+// schema with every label in declared order, quoted, and not destructive.
+func TestCreateEnumTypeCreatesTheDeclaredType(t *testing.T) {
+	changes, err := CreateEnumType("app", desiredEnum(t, "CREATE TYPE \"Status\" AS ENUM ('new', 'it''s paid')"))
+	require.NoError(t, err)
+	require.Len(t, changes, 1)
+	assert.Equal(t, `CREATE TYPE app."Status" AS ENUM ('new', 'it''s paid')`, changes[0].SQL)
+	assert.Equal(t, ChangeCreateEnumType, changes[0].Kind)
+	assert.False(t, changes[0].Destructive)
+
+	changes, err = CreateEnumType("app", desiredEnum(t, "CREATE TYPE placeholder AS ENUM ()"))
+	require.NoError(t, err)
+	require.Len(t, changes, 1)
+	assert.Equal(t, `CREATE TYPE app.placeholder AS ENUM ()`, changes[0].SQL)
+}
+
 // PostgreSQL cannot drop or move an enum label, so a file that drops a
 // live label (removed or renamed) or lists the live labels in another
 // order is refused with its cause, and nothing is planned.

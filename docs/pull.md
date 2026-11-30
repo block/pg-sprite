@@ -32,12 +32,25 @@ directory when necessary but never overwrites a file. Move or delete an old
 baseline before refreshing it.
 A partitioned parent is exported without its partitions, so its file creates
 an empty parent; create and attach the partitions outside pg-sprite.
+An invalid index on a plain table, a concurrent build that did not finish, is
+left out of its table's file, since the table does not deliver it. The report
+names each one under its table's `PULLED` line with the fix for its state:
+
+- an abandoned build: drop it with `DROP INDEX CONCURRENTLY`, or rebuild it
+  with `REINDEX INDEX CONCURRENTLY`;
+- a build still running: wait for it to finish, then remove the file and pull
+  again, since a file without the index would drop it once it is built;
+- a build this role cannot see: check `pg_stat_progress_create_index` as a
+  role with `pg_read_all_stats`, then wait or drop as above.
+
+An entry pg-sprite's own recovery has set aside (`pgsprite_abandoned_*`) is
+left out of the file and the report, since the recovery drops it.
 
 Tables are processed independently rather than fail-fast. The text report has
 one `PULLED`, `REFUSED`, or `ERROR` result per table and a final count. A fully
 successful export exits 0; one or more model refusals exit 2; an operational
 error (including an existing output file, unsafe or case-colliding file names,
-or a missing schema) exits 1. If both refusals and operational errors occur,
+a missing schema, or a failed read of the schema's invalid indexes) exits 1. If both refusals and operational errors occur,
 the operational error takes precedence. `pull` does not currently have JSON
 output.
 
@@ -85,19 +98,15 @@ This is the command-level form of `schemadiff.Render`'s round-trip guarantee:
 its own output as a desired file, and integration tests materialize that output
 and prove that its diff from the source model is empty.
 
-The one table that does not round-trip to zero is one carrying an invalid index
-— a concurrent build that did not finish, or is still running. `pull` renders
-the index like any other (validity is not part of a desired file), and `diff`
-then plans exactly one `create-index` change for it: the entry carries the name
-and definition but does not deliver the index, so the plan is its rebuild. The
-plan report names the entry in an `invalid-index-rebuild` advisory
-(`advisories[]` in `diff --json`, a `warning[invalid-index-rebuild]` line in the
-text output; see [plan-report.md](plan-report.md#advisory-kinds-advisorieskind-diff-source-only)), so a freshly
-pulled baseline that re-diffs to a lone `create-index` announces itself as the
-table carrying an unfinished build rather than leaving the reader to infer it.
-Clear an abandoned entry per the [invalid-index runbook](invalid-index-recovery.md)
-— or wait for a build still running to finish — before recording the baseline as
-verified.
+A table carrying an invalid index still round-trips to zero, because `pull`
+leaves the entry out. `diff` then names the live entry in an
+`invalid-index-undeclared` advisory (`advisories[]` in `diff --json`, a
+`warning[invalid-index-undeclared]` line in the text output; see
+[plan-report.md](plan-report.md#advisory-kinds-advisorieskind-diff-source-only)),
+so the unfinished build stays visible after the baseline is recorded. Clear an
+abandoned entry per the [invalid-index runbook](invalid-index-recovery.md), or
+wait for a build still running to finish. Declaring the index in the file
+afterwards plans its build like any new index.
 
 ## Refused table shapes
 
@@ -114,8 +123,13 @@ without losing meaning. Current refusals include:
 - unlogged tables;
 - two `PRIMARY KEY`, `UNIQUE`, or `EXCLUDE` constraints declared the same way,
   which one `CREATE TABLE` would build as one; and
-- sequence-backed defaults that cannot be rendered as an owned `serial` form,
-  including a serial whose sequence is declared away from the defaults.
+- a serial whose sequence is declared away from the defaults.
+
+A sequence-backed default that is not an owned `serial` form, such as one on a
+sequence several tables share, or on the sequence of a table renamed after it
+was created, is exported as the server prints it:
+`DEFAULT nextval('orders_old_id_seq'::regclass)`. The file names the live
+sequence, so it re-diffs to no change and never creates one.
 
 Extension-owned tables are excluded from enumeration, and so are the copy-and-swap
 route's own tables — a stopped run's `_pgsprite_<hash>_new` shadow and a table

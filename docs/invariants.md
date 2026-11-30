@@ -984,6 +984,20 @@ to another pass (it would validate that leaf under the locks), for a bounded num
 reads back that every leaf's adopted foreign key is the one its leaf step validated, under the
 same OID, rolling back with an invariant violation otherwise
 (`TestAddPartitionedForeignKeyParentStepLocks`, `TestAddPartitionedForeignKeyParentStepFailsClosed`).
+A commit on a server that waits for synchronous standbys holds the step's locks until a standby
+confirms it. PostgreSQL turns `statement_timeout` off before it finishes the transaction, so no
+server timeout ends the wait; a cancel ends it, but only after the commit is durable on the primary,
+so the change stands and may not have replicated. Therefore a native step, an accepted blocking step, a
+blocking index drop, a table drop, a row security change, and each cutover swap attempt read `synchronous_standby_names`,
+`synchronous_commit`, and `pg_stat_replication` in their own transaction before their first lock, and are
+refused with `executor.SynchronousStandbyMissingError` (`synchronous-standby-missing`) when fewer
+synchronous standbys are connected than each commit waits for, or when the role cannot see whether
+they are synchronous. The check is one sample taken before the first lock, so a standby that
+disconnects after it still leaves the commit waiting (`pkg/executor/sync_standby.go`;
+`TestExecuteNativeRefusesWhileSynchronousStandbyMissing`,
+`TestExecuteNativeRefusesWhenTheRoleCannotSeeTheStandby`,
+`TestExecuteNativeRunsWithSynchronousStandbyConnected`,
+`TestCutoverRefusesWhileSynchronousStandbyMissing`).
 *Source:* [design-principles](design-principles.md#correctness-and-safety), [mysql-vs-postgresql](mysql-vs-postgresql.md#why-ddl-is-dangerous-the-lock-queue);
 CIC exception from the validation review.
 
@@ -1681,14 +1695,12 @@ runs the same check so a resume of such a shadow stops before the copy
 target before the first step runs. `migrate --dry-run` reports the same shape refusals through
 `migrate.AdmitRoutedSteps`, a read-only surface of that admission rather than a second
 enforcement; the size guard and privilege preflight need live facts and stay the apply's.
-`migrate --desired --dry-run` reads the copy-and-swap shape refusal of a
-table in a partition or inheritance tree through `preflight.CheckCopySwapPartitioning`, which
-`migrate.AdmitPlanCopySwapPartitioning` calls: the
-same catalog facts and the same `CheckCopySwapShape` decision, minting no proof, so it too is a
-read-only surface rather than a second enforcement. `migrate --alter --dry-run` runs the route's
+`migrate --alter --dry-run` runs the route's
 whole preflight, `schemachange.CheckCopySwap`, under the run's copy-and-swap options through
-`migrate.AdmitCopySwapPreflight`; that preflight writes nothing (ST-6), and the proof it mints
-is discarded, so the run mints its own. Beside a copy-and-swap shape refusal of a
+`migrate.AdmitCopySwapPreflight`, and `migrate --desired --dry-run` runs it once against the
+live table, as `RunDesired`'s admission does, through `migrate.AdmitPlanCopySwapPreflight`;
+that preflight writes nothing (ST-6), and the proof it mints is discarded, so the run mints its
+own. Beside a copy-and-swap shape refusal of a
 live run, `migrate.Run` and the imperative dry run (`migrate.AdmitCopySwapPreflight`)
 list the logical-decoding facts `preflight.PreviewCopySwapEnvironment` reads from settings and
 the replication views, without the shape proof and without a lock on any relation, each marked

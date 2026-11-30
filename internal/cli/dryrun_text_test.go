@@ -732,6 +732,19 @@ func TestDryRunTextHiddenDependentRefusalsNameTheObjects(t *testing.T) {
 			anchor:  "#dependent-trigger",
 		},
 		{
+			name: "rule",
+			decision: planner.Decision{
+				Kind:           statement.OpDropColumn,
+				Operation:      "DROP COLUMN deleted_at",
+				Reason:         planner.ReasonDependentRule,
+				DependentRules: []string{`"orders_soft_delete" ON "app"."orders"`},
+				DependentFix:   planner.DependentFixRewriteDependents,
+			},
+			refusal: `DROP COLUMN deleted_at changes a column read by rule "orders_soft_delete" ON "app"."orders", and PostgreSQL refuses to retype or drop a column while a rule reads it`,
+			help:    "help: change those rules so they no longer read the column, then re-plan the drop",
+			anchor:  "#dependent-rule",
+		},
+		{
 			name: "trigger and generated column",
 			decision: planner.Decision{
 				Operation:                 "ALTER COLUMN status TYPE varchar(64)",

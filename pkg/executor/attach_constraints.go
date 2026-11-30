@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -24,10 +25,12 @@ import (
 //     validated under SHARE UPDATE EXCLUSIVE (ensureAttachProof). The copy
 //     is validated even when the parent's own CHECK is NOT VALID: the step
 //     is deliberately stricter there than the attach;
-//   - each column the parent declares NOT NULL gets a helper CHECK (column
-//     IS NOT NULL, as the server prints it), added NOT VALID and validated
-//     the same way, then SET NOT NULL in a brief transaction, which the
-//     validated CHECK lets skip its scan, and the helper is dropped.
+//   - the columns the parent declares NOT NULL share one helper CHECK (the
+//     AND of each column's IS NOT NULL, as the server prints it), added NOT
+//     VALID and validated the same way, so the table is scanned once
+//     however many columns there are. Each column is then SET NOT NULL in
+//     a brief transaction, which the validated CHECK lets skip its scan,
+//     and the helper is dropped once every column is NOT NULL.
 //
 // Every step reads the catalog and decides, so a rerun resumes, and a helper
 // left behind by a stop after SET NOT NULL is dropped by the next call.
@@ -117,12 +120,10 @@ func ensureAttachConstraints(ctx context.Context, pool *pgxpool.Pool, parentOID 
 		}
 		results = append(results, attachConstraintResult{check: c.name, action: checkAction(res.action)})
 	}
-	for _, column := range notNulls {
-		action, err := ensureAttachNotNull(ctx, pool, tx, table, column, b, holderWait, tracker, started)
-		if err != nil {
-			return results, fmt.Errorf("make column %q of %s NOT NULL: %w", column, table.qualified(), err)
-		}
-		results = append(results, attachConstraintResult{column: column, action: action})
+	notNullResults, err := ensureAttachNotNulls(ctx, pool, tx, table, notNulls, b, holderWait, tracker, started)
+	results = append(results, notNullResults...)
+	if err != nil {
+		return results, err
 	}
 	now, err := readAttachParent(ctx, tx, parentOID, table)
 	if err != nil {
@@ -188,45 +189,173 @@ func checkAction(a attachProofAction) attachConstraintAction {
 	}
 }
 
-// ensureAttachNotNull brings one column to NOT NULL online: the helper CHECK
-// proves it holds no NULL, SET NOT NULL then skips its scan, and the helper
-// is dropped. A column already NOT NULL only has a leftover helper dropped.
-// A nullable column of a composite type is refused before anything is
-// added. A CHECK under the helper's name with another expression is
-// refused, and neither used as the proof nor dropped (decideAttachProof).
-func ensureAttachNotNull(ctx context.Context, pool *pgxpool.Pool, tx briefTx, table attachTable, column string, b ValidateBudget,
-	holderWait time.Duration, tracker *progress.Tracker, started attachProofStatementStarted) (attachConstraintAction, error) {
-	col, err := readAttachColumn(ctx, tx, table, column)
-	if err != nil {
-		return "", err
+// ensureAttachNotNulls brings the columns to NOT NULL online: one helper
+// CHECK, validated once, proves that none of them holds a NULL, each
+// nullable column's SET NOT NULL then skips its scan, and the helper is
+// dropped once every column is NOT NULL. Every column is read, and a column
+// the table lacks, a NOT VALID not-null constraint, or a nullable column of
+// a composite type refused, before anything is added. A CHECK under the
+// helper's name with another expression is refused, and neither used as
+// the proof nor dropped (decideAttachProof). It returns what it did for
+// each column, in the parent's column order, up to the first error.
+//
+// The helper's name is derived from the columns it covers, so a helper a
+// stopped run left for another set of columns, because the parent's NOT
+// NULL columns changed before the rerun, is not this one: it is not used as
+// the proof, and is dropped with the one-column helpers of an older release
+// once every column is NOT NULL (dropLeftAttachHelpers).
+func ensureAttachNotNulls(ctx context.Context, pool *pgxpool.Pool, tx briefTx, table attachTable, columns []string, b ValidateBudget,
+	holderWait time.Duration, tracker *progress.Tracker, started attachProofStatementStarted) ([]attachConstraintResult, error) {
+	read := make([]attachColumn, len(columns))
+	for i, column := range columns {
+		col, err := readAttachColumn(ctx, tx, table, column)
+		if err != nil {
+			return nil, fmt.Errorf("make column %q of %s NOT NULL: %w", column, table.qualified(), err)
+		}
+		if col.rowType && !col.notNull {
+			return nil, fmt.Errorf("make column %q of %s NOT NULL: %w", column, table.qualified(), errAttachColumnRowType)
+		}
+		read[i] = col
 	}
-	helper := table.proof(attachProofNotNull, "("+col.printed+" IS NOT NULL)", "")
-	action := attachConstraintFound
-	if !col.notNull {
-		if col.rowType {
-			return "", fmt.Errorf("%w: column %q of %s", errAttachColumnRowType, column, table.qualified())
+	results := make([]attachConstraintResult, 0, len(columns))
+	helper, covered := attachNotNullHelper(table, read)
+	if !covered {
+		// No column, or every column a composite one already NOT NULL: there
+		// is nothing to set, and only a helper an earlier run left to drop.
+		for _, column := range columns {
+			results = append(results, attachConstraintResult{column: column, action: attachConstraintFound})
 		}
+		return results, dropLeftAttachHelpers(ctx, pool, tx, table, holderWait, tracker, started)
+	}
+	var nullable []string
+	for i, column := range columns {
+		if !read[i].notNull {
+			nullable = append(nullable, column)
+		}
+	}
+	if len(nullable) > 0 {
 		if _, err := ensureAttachProof(ctx, pool, helper, b, holderWait, tracker, started); err != nil {
-			return "", err
+			return nil, fmt.Errorf("prove columns %q of %s hold no NULL: %w", nullable, table.qualified(), err)
 		}
-		setSQL := "ALTER TABLE " + pgx.Identifier{table.schema, table.name}.Sanitize() +
-			" ALTER COLUMN " + pgx.Identifier{column}.Sanitize() + " SET NOT NULL"
-		// INV: LK-2 — SET NOT NULL takes ACCESS EXCLUSIVE, so it requests its
-		// lock once no long-lived reader or writer holds the table, or once
-		// holderWait runs out.
-		if _, err := waitOutsideLockQueue(ctx, pool, helper.lockedTables(), holderWait, systemHolderWaitClock(), trackerHolderWaitReport(tracker)); err != nil {
-			return "", err
+	}
+	for i, column := range columns {
+		if read[i].notNull {
+			results = append(results, attachConstraintResult{column: column, action: attachConstraintFound})
+			continue
 		}
-		reportAttachProofStatement(started, progress.OperationBrief, setSQL)
-		if err := setAttachNotNull(ctx, tx, helper, column, setSQL); err != nil {
-			return "", err
+		if err := setAttachColumnNotNull(ctx, pool, tx, helper, column, holderWait, tracker, started); err != nil {
+			return results, fmt.Errorf("make column %q of %s NOT NULL: %w", column, table.qualified(), err)
 		}
-		action = attachConstraintSetNotNull
+		results = append(results, attachConstraintResult{column: column, action: attachConstraintSetNotNull})
 	}
 	if err := dropAttachHelper(ctx, pool, tx, helper, holderWait, tracker, started); err != nil {
-		return "", err
+		return results, fmt.Errorf("drop the NOT NULL helper of %s: %w", table.qualified(), err)
 	}
-	return action, nil
+	if err := dropLeftAttachHelpers(ctx, pool, tx, table, holderWait, tracker, started); err != nil {
+		return results, err
+	}
+	return results, nil
+}
+
+// dropLeftAttachHelpers drops every not-null helper an earlier run left on
+// the table for another set of columns: one stopped before the parent's NOT
+// NULL columns changed, or a one-column helper of an older release. Each
+// would go on refusing a NULL in a column the parent may allow. A CHECK is
+// taken for a helper only when its name is the one the step derives from its
+// expression, so a constraint the step did not add is never dropped. It runs
+// once every column the parent requires is NOT NULL, so no helper is still
+// needed as a proof.
+func dropLeftAttachHelpers(ctx context.Context, pool *pgxpool.Pool, tx briefTx, table attachTable,
+	holderWait time.Duration, tracker *progress.Tracker, started attachProofStatementStarted) error {
+	var left []attachProof
+	err := tx.read(ctx, "list the NOT NULL helpers left on "+table.qualified(), func(ctx context.Context, q querier) error {
+		left = nil
+		rows, err := q.Query(ctx, attachNotNullHelpersSQL, table.oid, attachProofNamePrefix+string(attachProofNotNull)+"_")
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var name, expr string
+			if err := rows.Scan(&name, &expr); err != nil {
+				return err
+			}
+			if helper := table.proof(attachProofNotNull, expr, ""); helper.name() == name {
+				left = append(left, helper)
+			}
+		}
+		return rows.Err()
+	})
+	if err != nil {
+		return fmt.Errorf("list the NOT NULL helpers left on %s: %w", table.qualified(), err)
+	}
+	for _, helper := range left {
+		if err := dropAttachHelper(ctx, pool, tx, helper, holderWait, tracker, started); err != nil {
+			return fmt.Errorf("drop the NOT NULL helper %s left on %s: %w", helper.name(), table.qualified(), err)
+		}
+	}
+	return nil
+}
+
+// attachNotNullHelpersSQL lists the table's CHECKs whose name starts with
+// the not-null helper's prefix, with their expressions as the server prints
+// them, in name order. Every relation, operator, and function is
+// pg_catalog-qualified (CO-9).
+const attachNotNullHelpersSQL = `SELECT conname::pg_catalog.text, pg_catalog.pg_get_expr(conbin, conrelid)
+	  FROM pg_catalog.pg_constraint
+	 WHERE conrelid OPERATOR(pg_catalog.=) $1
+	   AND contype OPERATOR(pg_catalog.=) 'c'
+	   AND pg_catalog.starts_with(conname::pg_catalog.text, $2)
+	 ORDER BY conname`
+
+// attachNotNullHelper is the helper CHECK for the columns: the AND of each
+// column's IS NOT NULL, in the parent's column order, as the server prints
+// it, so readAttachProof finds it by its text; with one column, that
+// column's IS NOT NULL alone. It covers the columns already NOT NULL too, so
+// its expression, and the name derived from it, stay the same on a rerun
+// after a stop between two SET NOT NULLs. A composite column is left out: it
+// is reached here only already NOT NULL, and its IS NOT NULL is the row
+// test, which a row with a NULL field fails. It reports false when no
+// column is left.
+func attachNotNullHelper(table attachTable, columns []attachColumn) (attachProof, bool) {
+	terms := attachNotNullTerms(columns)
+	switch len(terms) {
+	case 0:
+		return attachProof{}, false
+	case 1:
+		return table.proof(attachProofNotNull, terms[0], ""), true
+	default:
+		return table.proof(attachProofNotNull, "("+strings.Join(terms, " AND ")+")", ""), true
+	}
+}
+
+// attachNotNullTerms is each non-composite column's IS NOT NULL, as the
+// server prints it inside a CHECK.
+func attachNotNullTerms(columns []attachColumn) []string {
+	terms := make([]string, 0, len(columns))
+	for _, c := range columns {
+		if c.rowType {
+			continue
+		}
+		terms = append(terms, "("+c.printed+" IS NOT NULL)")
+	}
+	return terms
+}
+
+// setAttachColumnNotNull waits outside the lock queue, then sets the column
+// NOT NULL on the validated helper's proof (setAttachNotNull).
+func setAttachColumnNotNull(ctx context.Context, pool *pgxpool.Pool, tx briefTx, helper attachProof, column string,
+	holderWait time.Duration, tracker *progress.Tracker, started attachProofStatementStarted) error {
+	setSQL := "ALTER TABLE " + pgx.Identifier{helper.schema, helper.table}.Sanitize() +
+		" ALTER COLUMN " + pgx.Identifier{column}.Sanitize() + " SET NOT NULL"
+	// INV: LK-2 — SET NOT NULL takes ACCESS EXCLUSIVE, so it requests its
+	// lock once no long-lived reader or writer holds the table, or once
+	// holderWait runs out.
+	if _, err := waitOutsideLockQueue(ctx, pool, helper.lockedTables(), holderWait, systemHolderWaitClock(), trackerHolderWaitReport(tracker)); err != nil {
+		return err
+	}
+	reportAttachProofStatement(started, progress.OperationBrief, setSQL)
+	return setAttachNotNull(ctx, tx, helper, column, setSQL)
 }
 
 // attachColumn is one column of the table as the step reads it.

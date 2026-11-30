@@ -103,10 +103,14 @@ import (
 // Version 43 added the online-attach execution contract and its part in the
 // fingerprint, which an ATTACH PARTITION ... FOR VALUES carries instead of
 // rewrite-required.
-// Version 44 added the statement-level resumes field, which the statement
+// Version 44 added the create-enum-type change kind, which a plan for a
+// desired enum type file carries when the schema lacks the type.
+// Version 45 added the dependent-rule reason and the dependent_rules
+// decision field.
+// Version 46 added the statement-level resumes field, which the statement
 // of a stopped copy-and-swap run carries with the copy-and-swap route and
 // backend in place of the route against the table's current shape.
-const FormatVersion = 44
+const FormatVersion = 46
 
 // Source identifies which front door derived the plan.
 type Source string
