@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -1070,7 +1071,8 @@ func TestResumeStoppedRunPlansTheResume(t *testing.T) {
 	}}
 	native := plan.Fingerprint(r.Statements)
 
-	require.NoError(t, plan.ResumeStoppedRun(&r, plan.Resume{Phase: "cutover"}))
+	saved := time.Date(2026, 11, 30, 8, 0, 0, 0, time.UTC)
+	require.NoError(t, plan.ResumeStoppedRun(&r, plan.Resume{Phase: "cutover", Mode: plan.ResumeOffline, LastSaved: saved}))
 	r.Fingerprint = r.ComputeFingerprint()
 	assert.NotEqual(t, native, r.Fingerprint, "the resume runs a different backend, so it is a different plan")
 
@@ -1095,10 +1097,76 @@ func TestResumeStoppedRunPlansTheResume(t *testing.T) {
 				"decisions": [
 					{"operation": "ALTER COLUMN qty TYPE bigint", "destructive": false, "route": "native", "reason": "metadata-only"}
 				],
-				"resumes": {"phase": "cutover"}
+				"resumes": {"phase": "cutover", "mode": "offline", "last_saved": "2026-11-30T08:00:00Z"}
 			}
 		]
 	}`, r.Fingerprint), string(raw))
+}
+
+// A run stopped after its swap committed has put the statement's shape
+// live, and that shape may route to a refusal. The resume withdraws the
+// refusal from the statement and the report: the run hands the statement
+// to copy-and-swap, so neither the refusal, its manual path, nor a safer
+// native sequence describes what runs.
+func TestResumeStoppedRunWithdrawsARefusal(t *testing.T) {
+	eligible := true
+	r := plan.NewReport(plan.SourceAlter)
+	r.Schema, r.Table = "app", "orders"
+	r.Disposition = router.DispositionRewriteRequired
+	r.Reason, r.Class, r.Owner = verdict.ReasonUnsupportedStatement, verdict.ClassByDesign, verdict.OwnerDirectOperator
+	r.Statements = []plan.Statement{{
+		SQL:                         "ALTER TABLE app.orders ALTER COLUMN qty TYPE bigint",
+		Route:                       planner.RouteRefuse,
+		Disposition:                 router.DispositionRewriteRequired,
+		Reason:                      verdict.ReasonUnsupportedStatement,
+		Class:                       verdict.ClassByDesign,
+		Owner:                       verdict.OwnerDirectOperator,
+		BlockingPassthroughEligible: &eligible,
+		Cause:                       executor.CreateShapeInherits,
+		RefusalCause:                verdict.CauseColumnFirstForeignKey,
+		Guidance:                    suggest.GuidanceSplitStatement,
+		Decisions: []planner.Decision{{
+			Operation:         "ALTER COLUMN qty TYPE bigint",
+			Route:             planner.RouteRefuse,
+			SaferSQL:          []string{"SELECT 1"},
+			SaferSQLExecution: planner.ExecutionAutocommit,
+		}},
+		ExecSQL:   []string{"SELECT 1"},
+		Execution: planner.ExecutionAutocommit,
+	}}
+
+	require.NoError(t, plan.ResumeStoppedRun(&r, plan.Resume{Phase: "cutover"}))
+	st := r.Statements[0]
+	assert.Equal(t, planner.RouteCopyAndSwap, st.Route)
+	assert.Equal(t, router.BackendCopyAndSwap, st.Backend)
+	assert.Equal(t, router.DispositionExecute, st.Disposition)
+	assert.Equal(t, router.DispositionExecute, r.Disposition)
+	assert.Empty(t, st.Reason)
+	assert.Empty(t, st.Class)
+	assert.Empty(t, st.Owner)
+	assert.Empty(t, r.Reason)
+	assert.Empty(t, r.Class)
+	assert.Empty(t, r.Owner)
+	assert.Nil(t, st.BlockingPassthroughEligible)
+	assert.Empty(t, st.Cause)
+	assert.Empty(t, st.RefusalCause)
+	assert.Empty(t, st.Guidance)
+	assert.Empty(t, st.ExecSQL)
+	assert.Empty(t, st.Execution)
+	assert.Nil(t, st.Decisions[0].SaferSQL)
+	assert.Empty(t, st.Decisions[0].SaferSQLExecution)
+	assert.Equal(t, &plan.Resume{Phase: "cutover"}, st.Resumes)
+}
+
+// Only the imperative dry run's one-statement plan can carry the
+// statement a stopped run records, so a report of any other length is
+// refused rather than marked.
+func TestResumeStoppedRunRefusesAnyOtherLength(t *testing.T) {
+	r := plan.NewReport(plan.SourceAlter)
+	require.Error(t, plan.ResumeStoppedRun(&r, plan.Resume{Phase: "copying"}))
+	r.Statements = make([]plan.Statement, 2)
+	require.Error(t, plan.ResumeStoppedRun(&r, plan.Resume{Phase: "copying"}))
+	assert.Nil(t, r.Statements[0].Resumes)
 }
 
 // The report-level advisories ride alongside an empty statement list with

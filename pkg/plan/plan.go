@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"hash"
+	"time"
 
 	"github.com/block/pg-sprite/pkg/executor"
 	"github.com/block/pg-sprite/pkg/planner"
@@ -316,7 +317,27 @@ type Resume struct {
 	// cutover). The run reads its row again under the table's lock and
 	// carries on from the phase it finds then.
 	Phase string `json:"phase"`
+	// Mode is how the stopped run handled the table's writes, which a
+	// resume must match: offline, blocking them, or live, streaming them
+	// through a replication slot. Absent when the row records neither.
+	Mode ResumeMode `json:"mode,omitempty"`
+	// LastSaved is when the stopped run last saved its row, which says how
+	// long ago it stopped.
+	LastSaved time.Time `json:"last_saved"`
 }
+
+// ResumeMode is how a stopped copy-and-swap run handled the table's
+// writes.
+type ResumeMode string
+
+const (
+	// ResumeOffline is a run that blocked the table's writes
+	// (--block-writes); only an offline run resumes it.
+	ResumeOffline ResumeMode = "offline"
+	// ResumeLive is a run that streamed the table's writes through a
+	// replication slot; only a live run resumes it.
+	ResumeLive ResumeMode = "live"
+)
 
 // Report is the dry-run plan for one change against one table.
 type Report struct {

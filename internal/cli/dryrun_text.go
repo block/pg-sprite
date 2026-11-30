@@ -152,7 +152,14 @@ func writeStatementDiagnostics(w *stickyWriter, n int, ps plan.Statement, runner
 	// whose type makes it NOT NULL, whose path names that type.
 	notNullHelped := false
 	columnLimitHelped := false
-	for _, d := range ps.Decisions {
+	decisions := ps.Decisions
+	if ps.Resumes != nil {
+		// The decisions classify the table's current shape, which the run
+		// does not route: it resumes the stopped copy-and-swap run, and the
+		// resume note below says so.
+		decisions = nil
+	}
+	for _, d := range decisions {
 		w.diag(decisionSeverity(ps, d), string(d.Reason),
 			fmt.Sprintf("%s — %s", d.Operation, decisionImpactText(d)))
 		codes = appendCode(codes, string(d.Reason))

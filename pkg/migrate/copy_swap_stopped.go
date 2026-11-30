@@ -293,7 +293,21 @@ func ResumesStoppedRun(ctx context.Context, pool *pgxpool.Pool, st statement.Sta
 	if opts.CopySwap.Restart != "" {
 		return plan.Resume{}, false, nil
 	}
-	return plan.Resume{Phase: stopped.cp.Phase.String()}, true, nil
+	return plan.Resume{Phase: stopped.cp.Phase.String(), Mode: stopped.resumeMode(), LastSaved: stopped.cp.UpdatedAt}, true, nil
+}
+
+// resumeMode is how the stopped run handled the table's writes, by the
+// slot and publication its row names, or "" when it names one and not the
+// other.
+func (s stoppedRun) resumeMode() plan.ResumeMode {
+	switch {
+	case s.stoppedBlockingWrites():
+		return plan.ResumeOffline
+	case s.stoppedLive():
+		return plan.ResumeLive
+	default:
+		return ""
+	}
 }
 
 // AdmitPlanStoppedRun is the desired-state dry run's forecast of what a
