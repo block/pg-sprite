@@ -32,9 +32,12 @@ export PGSPRITE_URL='postgres://pgsprite:pgsprite@localhost:5432/pgsprite?sslmod
 
 Every session pg-sprite opens runs under a bounded `lock_timeout` (3s) and,
 for ordinary statements, a `statement_timeout` (30s); `--lock-timeout` and
-`--statement-timeout` change them. `--lock-timeout` also bounds each attempt
-of a copy-and-swap's cutover lock, and with `--copy-and-swap` must be shorter
-than the swap's own 30s `statement_timeout`. The two long steps have budgets of their
+`--statement-timeout` change them. `--lock-timeout` is also the `lock_timeout`
+of every copy-and-swap step that locks the table, its shadow, or the old table
+(the shadow build, the write fence, the copy, the verification, the cutover
+attempts, the drop of the old table), and with `--copy-and-swap` must be
+shorter than 15s, half those steps' own 30s `statement_timeout`, since the swap
+waits for two locks in one statement. The two long steps have budgets of their
 own, which `--statement-timeout` does not extend: a concurrent index build
 (`--index-build-timeout`, 30m) and a `VALIDATE CONSTRAINT`
 (`--validate-timeout`, 30m). For TLS, pass a CA bundle with `--ca-cert` (or
@@ -323,7 +326,7 @@ to copy-and-swap: it copies the rows into a shadow table while streaming live
 writes, verifies the copy, and swaps the tables under a brief lock.
 
 ```console
-$ pg-sprite migrate --dry-run --copy-and-swap --alter "ALTER TABLE orders ALTER COLUMN user_id TYPE bigint"
+$ pg-sprite migrate --copy-and-swap --free-disk 10GiB --dry-run --alter "ALTER TABLE orders ALTER COLUMN user_id TYPE bigint"
 statement 1:
   ALTER TABLE orders ALTER COLUMN user_id TYPE bigint;
 
@@ -334,28 +337,49 @@ note[type-rewrite]:
 
 note:
   pg-sprite will run it as a copy-and-swap: build a shadow table with the
-  change applied, copy the rows into it while streaming live writes,
-  verify, then swap the two under a brief lock (needs --copy-and-swap to
-  open the preview route, --free-disk, and logical decoding on the server;
-  --block-writes instead blocks the table's writes until the swap (offline
-  mode))
+  change applied, copy the rows into it, verify, then swap the two under a
+  brief lock
+
+note:
+  this dry run ran the route's preflight under this command's flags —
+  privileges, the table's shape, logical decoding for a live run, free
+  disk — and wrote nothing; the run reads it again before anything
+  executes
+…
+copy-and-swap:
+  - live: writes to public.orders keep flowing and stream through a
+    replication slot, and a run that streams stops once the slot holds
+    more than 1.0 GiB of WAL (the --slot-lag-ceiling default)
+  - free disk (--free-disk): 10.0 GiB declared, which the preflight found
+    covers the space this run still needs, that ceiling included
+  - the old table is dropped before the run reports done
 …
 apply:
-  re-run without --dry-run, adding --free-disk SIZE, the free space on the
-  table's volume; the server needs logical decoding, or add --block-writes
-  public.orders to block the table's writes instead
+  re-run without --dry-run
 ```
 
 The route is in preview, so the run must open it with `--copy-and-swap`, and
 must say how much disk is free so the preflight can check the shadow fits.
-The dry run takes `--copy-and-swap` as the run does: without it, the dry run
-ends in the run's own `copy-and-swap-refused` verdict, cause
-`copy-and-swap-not-enabled`, and exits 2, so a pipeline that gates on the dry
-run does not pass a change the run refuses. The route's other flags
-(`--free-disk`, `--slot-lag-ceiling`, `--keep-old`, `--block-writes`) are for
-the run only: the dry run executes nothing and checks no free space, so it
-rejects them, and a wrapper that shares one flag list between the two drops
-them from the dry run.
+Add `--dry-run` to the run's command line to preview that run: the dry run
+takes every flag the run takes (`--copy-and-swap`, `--free-disk`,
+`--slot-lag-ceiling`, `--keep-old`, `--block-writes`, `--restart`), runs the
+route's preflight under them, writes nothing, and ends in the verdict and
+exit code the run would give, or in the plan, whose `apply:` line is the same
+command without `--dry-run`. Without `--copy-and-swap` the dry run ends in the
+run's own `copy-and-swap-refused` verdict, cause `copy-and-swap-not-enabled`;
+live on a server without logical decoding, in cause
+`copy-and-swap-logical-decoding-unavailable`; with a `--free-disk` the shadow
+would not fit, or none, in cause `copy-and-swap-disk-headroom`. Each exits 2,
+so a pipeline that gates on the dry run does not pass a change the run
+refuses, and keeps one command line for both. The preflight checks the
+privileges of the role the dry run connects as, so preview as the role that
+runs the change. The dry run does not dial the route's lock session or check
+the pool's size; the run does both before its preflight. `--force` and
+`--accept-blocking` stay refused with `--dry-run`, which reports the plan
+without the override. `migrate --desired --dry-run` refuses `--free-disk`,
+`--slot-lag-ceiling`, `--cutover-attempts`, and `--keep-old`: it previews the plan without the
+route's preflight, which the run makes for each copy-and-swap statement when
+it reaches it.
 
 ```console
 $ pg-sprite migrate --copy-and-swap --free-disk 10GiB --alter "ALTER TABLE orders ALTER COLUMN user_id TYPE bigint"
@@ -405,7 +429,9 @@ holds the table through the cutover stops the run
 attempts, 20s by default; `--cutover-attempts 2 --lock-timeout 1s` gives way
 after 2.5s, and the largest budget allowed, 10 attempts with `--lock-timeout`
 just under 15s, waits about 172s, with a `--block-writes` run's writes blocked
-throughout ([cutover lock budget](copy-and-swap.md#cutover-lock-budget)).
+throughout ([cutover](copy-and-swap.md#cutover)). Every other step of the
+run that locks the table, the drop of the old table included, gives way after
+`--lock-timeout` too ([lock budget](copy-and-swap.md#lock-budget)).
 Choosing between live and offline, what a run needs, and how to stop one are
 in [copy-and-swap.md](copy-and-swap.md).
 

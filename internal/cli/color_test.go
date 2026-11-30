@@ -201,6 +201,7 @@ func fullVerdict(t *testing.T) verdict.Verdict {
 		RetainedTable:             `"public"."_pgsprite_0000000000000000_old"`,
 		SlotLag:                   &verdict.SlotLag{Slot: "pgsprite_x", RetainedBytes: 3 << 20, UnconfirmedBytes: 1 << 20, CeilingBytes: 1 << 20, SuggestedCeilingBytes: 8 << 20, Resumable: true},
 		TableCreated:              true,
+		AlreadyDetached:           true,
 		ExtensionSchemas:          []string{"extensions"},
 		Abandoned:                 true,
 		LockTimeout:               "3s",
