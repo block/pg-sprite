@@ -74,6 +74,17 @@ func (e *CreateSetStepError) Unwrap() error { return e.Err }
 // ErrEmptyCreateSet is returned for a create set with no type and no table.
 var ErrEmptyCreateSet = errors.New("the create set creates nothing")
 
+// ErrCreateSetPlanChanged is returned by a reviewed create set whose
+// statements, in the order the set would run them, differ from the reviewed
+// ones.
+var ErrCreateSetPlanChanged = errors.New("create set SQL differs from the reviewed plan")
+
+// ErrCreateSetRowTypeColumn is returned for a create set where a column is
+// declared with the row type of another table of the set. Which type the
+// column gets would depend on the order the tables run in: before that table
+// exists the name can resolve to another type on the search path.
+var ErrCreateSetRowTypeColumn = errors.New("a column of the create set has the row type of another table of the set")
+
 // ExecuteCreateSet creates every enum type and table in set in one
 // transaction, so the change either creates all of them or none. A failure
 // anywhere, including a name an occupant took after the probe, rolls the
@@ -84,30 +95,73 @@ var ErrEmptyCreateSet = errors.New("the create set creates nothing")
 // and admitted by shape before the transaction begins. The names the set
 // claims are probed free first, and a name two members claim refuses the
 // set. The types run first, then the tables, each after every table of the
-// set its foreign keys reference; a cycle among them refuses the set. A
-// foreign key to a live table takes SHARE ROW EXCLUSIVE on that table, so
-// the set first waits out that table's long-lived writers, as a stepwise
-// create does, and holds the lock until the commit.
+// set its foreign keys reference, whether a reference is unqualified or names
+// the set's schema; a cycle among them refuses the set. A foreign key to a
+// live table takes SHARE ROW EXCLUSIVE on that table and holds it until the
+// commit, so the tables that reference live tables, and those that depend on
+// them, run after every other table, and each attempt first waits out the
+// live tables' long-lived writers, as a stepwise create does.
 //
-// Before committing, the transaction reads every new object back: each type
-// is an enum with the file's labels, each table owns every first-choice name
-// it claimed and reaches only extension objects in an extension schema, and
-// every object belongs to the creation role. b.LockTimeout and
+// Once every statement has run, the transaction reads every new object back:
+// each type is an enum with the file's labels, each table owns every
+// first-choice name it claimed and reaches only extension objects in an
+// extension schema, and every object belongs to the creation role. Reading
+// back after the last statement catches a change an event trigger fired by
+// any of the set's statements made to any of its objects. b.LockTimeout and
 // b.StatementTimeout bound each statement; a lock timeout retries the whole
 // set under retry. A failed commit is a *CommitOutcomeUnknownError.
 func ExecuteCreateSet(ctx context.Context, pool *pgxpool.Pool, set CreateSet, b Budget, retry RetryPolicy) (CreateSetReport, error) {
-	return executeCreateSet(ctx, pool, set, b, retry, nil)
+	return executeCreateSet(ctx, pool, set, b, retry, nil, createSetRun{})
 }
 
 // ExecuteCreateSetWithProgress is ExecuteCreateSet reporting each statement
 // to tracker as it runs.
-func ExecuteCreateSetWithProgress(ctx context.Context, pool *pgxpool.Pool, set CreateSet, b Budget, retry RetryPolicy, tracker *progress.Tracker) (rep CreateSetReport, err error) {
+func ExecuteCreateSetWithProgress(ctx context.Context, pool *pgxpool.Pool, set CreateSet, b Budget, retry RetryPolicy, tracker *progress.Tracker) (CreateSetReport, error) {
+	return executeCreateSetWithProgress(ctx, pool, set, b, retry, tracker, createSetRun{})
+}
+
+// PreviewCreateSet runs everything ExecuteCreateSet runs, including the
+// readback that proves every object was created as declared, and then rolls
+// back. The report lists the statements in the order execution would run
+// them, which is the sequence ExecuteReviewedCreateSet compares. Nothing is
+// visible to other sessions at any point. The set's DDL does run, so what a
+// rollback does not undo survives the preview, such as a sequence an event
+// trigger on that DDL advances, and the set's locks on live tables are taken
+// and held until the rollback.
+func PreviewCreateSet(ctx context.Context, pool *pgxpool.Pool, set CreateSet, b Budget, retry RetryPolicy) (CreateSetReport, error) {
+	return executeCreateSet(ctx, pool, set, b, retry, nil, createSetRun{preview: true})
+}
+
+// ExecuteReviewedCreateSet creates set as ExecuteCreateSet does, and runs
+// only what reviewed lists. The complete ordered sequence the set would run
+// is compared with reviewed before any DDL, including order and duplicates,
+// and any difference refuses with ErrCreateSetPlanChanged. The supplied SQL
+// is compared, never executed directly.
+func ExecuteReviewedCreateSet(ctx context.Context, pool *pgxpool.Pool, set CreateSet, reviewed []string, b Budget, retry RetryPolicy) (CreateSetReport, error) {
+	return executeCreateSet(ctx, pool, set, b, retry, nil, createSetRun{bound: true, reviewed: slices.Clone(reviewed)})
+}
+
+// ExecuteReviewedCreateSetWithProgress is ExecuteReviewedCreateSet reporting
+// each statement to tracker as it runs.
+func ExecuteReviewedCreateSetWithProgress(ctx context.Context, pool *pgxpool.Pool, set CreateSet, reviewed []string, b Budget, retry RetryPolicy, tracker *progress.Tracker) (CreateSetReport, error) {
+	return executeCreateSetWithProgress(ctx, pool, set, b, retry, tracker, createSetRun{bound: true, reviewed: slices.Clone(reviewed)})
+}
+
+func executeCreateSetWithProgress(ctx context.Context, pool *pgxpool.Pool, set CreateSet, b Budget, retry RetryPolicy, tracker *progress.Tracker, run createSetRun) (rep CreateSetReport, err error) {
 	if tracker == nil {
 		return rep, fmt.Errorf("%w: progress tracker is required", ErrInvariantViolation)
 	}
 	tracker.Start(createSetStatementCount(set), progress.OperationAdmitting)
 	defer func() { tracker.Finish(err) }()
-	return executeCreateSet(ctx, pool, set, b, retry, tracker)
+	return executeCreateSet(ctx, pool, set, b, retry, tracker, run)
+}
+
+// createSetRun selects how a create set ends: committed, rolled back as a
+// preview, or, when bound, run only if its statements are reviewed.
+type createSetRun struct {
+	preview  bool
+	bound    bool
+	reviewed []string
 }
 
 // createSetStatementCount is how many statements set runs: one per type and
@@ -127,9 +181,11 @@ type createSetTableRun struct {
 	steps       []statement.Statement
 	claims      []string
 	ownedClaims []string
+	// live lists the tables outside the set its foreign keys reference.
+	live []lockedTable
 }
 
-func executeCreateSet(ctx context.Context, pool *pgxpool.Pool, set CreateSet, b Budget, retry RetryPolicy, tracker *progress.Tracker) (CreateSetReport, error) {
+func executeCreateSet(ctx context.Context, pool *pgxpool.Pool, set CreateSet, b Budget, retry RetryPolicy, tracker *progress.Tracker, run createSetRun) (CreateSetReport, error) {
 	var rep CreateSetReport
 	if err := b.validate(); err != nil {
 		return rep, err
@@ -157,6 +213,15 @@ func executeCreateSet(ctx context.Context, pool *pgxpool.Pool, set CreateSet, b 
 	if err := refuseDuplicateCreateSetNames(set.Types, tables); err != nil {
 		return rep, err
 	}
+	if err := refuseCreateSetRowTypeColumns(schema, tables); err != nil {
+		return rep, err
+	}
+	// A reviewed set compares the complete ordered sequence before any DDL.
+	if run.bound {
+		if planned := createSetStatements(set.Types, tables); !slices.Equal(run.reviewed, planned) {
+			return rep, fmt.Errorf("review the create set for %s: %w", createSetName(schema, set.Types, tables), ErrCreateSetPlanChanged)
+		}
+	}
 	// Every deterministic relation name the set claims is proved free before
 	// the transaction begins, so an occupied name refuses the set with
 	// nothing run. CheckTableAbsent already covers each table's own name.
@@ -171,23 +236,21 @@ func executeCreateSet(ctx context.Context, pool *pgxpool.Pool, set CreateSet, b 
 			return rep, fmt.Errorf("verify the names %s claims are absent: %w", qualifiedName(schema, table.absent.Table()), err)
 		}
 	}
-	// INV: LK-2 — a foreign key to a live table takes SHARE ROW EXCLUSIVE
-	// on it, so the set waits out that table's long-lived writers before it
-	// requests the lock. A reference to a table of the set locks nothing
-	// another session holds.
-	referenced, err := createSetLiveReferences(schema, tables)
-	if err != nil {
-		return rep, err
-	}
-	if err := awaitLockQueue(ctx, pool, referenced, retry.HolderWait, systemHolderWaitClock(), trackerHolderWaitReport(tracker)); err != nil {
-		return rep, fmt.Errorf("wait for the tables the create set references: %w", err)
-	}
+	referenced := createSetLiveReferences(tables)
 	total := len(set.Types)
 	for _, table := range tables {
 		total += len(table.steps)
 	}
 	err = executeWithLockRetryObserved(ctx, retry, func(ctx context.Context) error {
-		statements, err := runCreateSet(ctx, pool, set.Role, set.Types, tables, total, b, tracker)
+		// INV: LK-2 — a foreign key to a live table takes SHARE ROW EXCLUSIVE
+		// on it, so every attempt waits out that table's long-lived writers
+		// before it requests the lock: a writer that arrived during an
+		// attempt that timed out is waited out again. A reference to a table
+		// of the set locks nothing another session holds.
+		if err := awaitLockQueue(ctx, pool, referenced, retry.HolderWait, systemHolderWaitClock(), trackerHolderWaitReport(tracker)); err != nil {
+			return fmt.Errorf("wait for the tables the create set references: %w", err)
+		}
+		statements, err := runCreateSet(ctx, pool, set.Role, set.Types, tables, total, b, tracker, run.preview)
 		if err != nil {
 			return err
 		}
@@ -235,7 +298,8 @@ func checkCreateSetTypes(schema string, types []CreateSetType) error {
 
 // admitCreateSetTables verifies each table's proofs, admits its statements,
 // and orders the tables so each comes after the tables of the set its
-// foreign keys reference.
+// foreign keys reference, with the tables that reference live tables, and
+// those that depend on them, after the rest.
 func admitCreateSetTables(schema string, members []CreateSetTable) ([]createSetTableRun, error) {
 	byTable := make(map[string]CreateSetTable, len(members))
 	desired := make([]statement.DesiredSchema, 0, len(members))
@@ -261,7 +325,7 @@ func admitCreateSetTables(schema string, members []CreateSetTable) ([]createSetT
 		byTable[ds.Table()] = member
 		desired = append(desired, ds)
 	}
-	ordered, err := statement.ForeignKeyOrder(desired)
+	ordered, err := statement.ForeignKeyOrderIn(schema, desired)
 	if err != nil {
 		return nil, fmt.Errorf("order the create set's tables by their foreign keys: %w", err)
 	}
@@ -283,7 +347,70 @@ func admitCreateSetTables(schema string, members []CreateSetTable) ([]createSetT
 		run.ownedClaims = slices.DeleteFunc(slices.Clone(admitted[0].claims), func(name string) bool { return name == ds.Table() })
 		runs = append(runs, run)
 	}
-	return runs, nil
+	inSet := func(ref lockedTable) bool {
+		return ref.schema == schema && slices.ContainsFunc(runs, func(t createSetTableRun) bool { return t.absent.Table() == ref.table })
+	}
+	for i := range runs {
+		for _, step := range runs[i].steps {
+			var err error
+			runs[i].live, err = withReferencedTables(step, schema, runs[i].live)
+			if err != nil {
+				return nil, err
+			}
+		}
+		runs[i].live = slices.DeleteFunc(runs[i].live, inSet)
+	}
+	return deferLiveReferences(schema, runs), nil
+}
+
+// deferLiveReferences reorders runs, already in foreign key order, so the
+// tables that hold a lock on a live table run after every table that does
+// not need to follow one. A table that references a live table takes SHARE
+// ROW EXCLUSIVE on it and holds it until the commit, so every statement run
+// after it lengthens the wait of the live table's writers. Those tables, and
+// the tables that reference them directly or through others, keep their
+// foreign key order after the rest, which keep theirs: the tables before
+// them reference none of them, so the order stays valid.
+func deferLiveReferences(schema string, runs []createSetTableRun) []createSetTableRun {
+	follows := make(map[string]bool, len(runs))
+	for _, run := range runs {
+		// runs is in foreign key order, so every table run references has
+		// already been marked.
+		follows[run.absent.Table()] = len(run.live) > 0 ||
+			slices.ContainsFunc(run.desired.ReferencedTablesIn(schema), func(ref string) bool { return follows[ref] })
+	}
+	ordered := make([]createSetTableRun, 0, len(runs))
+	for _, late := range []bool{false, true} {
+		for _, run := range runs {
+			if follows[run.absent.Table()] == late {
+				ordered = append(ordered, run)
+			}
+		}
+	}
+	return ordered
+}
+
+// createSetName names a set by its first table, or by its first type when it
+// creates no table.
+func createSetName(schema string, types []CreateSetType, tables []createSetTableRun) string {
+	if len(tables) > 0 {
+		return qualifiedName(schema, tables[0].absent.Table())
+	}
+	return qualifiedName(schema, types[0].Absent.Name())
+}
+
+// createSetStatements is every statement the set runs, in run order.
+func createSetStatements(types []CreateSetType, tables []createSetTableRun) []string {
+	var planned []string
+	for _, typ := range types {
+		planned = append(planned, typ.Statement.SQL())
+	}
+	for _, table := range tables {
+		for _, step := range table.steps {
+			planned = append(planned, step.SQL())
+		}
+	}
+	return planned
 }
 
 // refuseDuplicateCreateSetNames refuses a set where two members claim one
@@ -321,28 +448,45 @@ func refuseDuplicateCreateSetNames(types []CreateSetType, tables []createSetTabl
 	return nil
 }
 
-// createSetLiveReferences lists the tables outside the set that the set's
-// foreign keys reference.
-func createSetLiveReferences(schema string, tables []createSetTableRun) ([]lockedTable, error) {
-	inSet := func(ref lockedTable) bool {
-		return ref.schema == schema && slices.ContainsFunc(tables, func(t createSetTableRun) bool { return t.absent.Table() == ref.table })
-	}
-	var referenced []lockedTable
+// refuseCreateSetRowTypeColumns refuses a set where a column is declared with
+// a table of the set as its type, unqualified or qualified with the set's
+// schema. Such a column is bound when its own table runs, so the type it gets
+// would follow the run order rather than the files.
+func refuseCreateSetRowTypeColumns(schema string, tables []createSetTableRun) error {
 	for _, table := range tables {
-		for _, step := range table.steps {
-			var err error
-			referenced, err = withReferencedTables(step, schema, referenced)
-			if err != nil {
-				return nil, err
+		for _, typ := range table.desired.ColumnTypes() {
+			if typ.Schema != "" && typ.Schema != schema {
+				continue
+			}
+			for _, other := range tables {
+				if other.absent.Table() == typ.Name {
+					return fmt.Errorf("%w: table %q has a column of type %q",
+						ErrCreateSetRowTypeColumn, table.absent.Table(), typ.Name)
+				}
 			}
 		}
 	}
-	return slices.DeleteFunc(referenced, inSet), nil
+	return nil
+}
+
+// createSetLiveReferences lists, once each, the tables outside the set that
+// the set's foreign keys reference.
+func createSetLiveReferences(tables []createSetTableRun) []lockedTable {
+	var referenced []lockedTable
+	for _, table := range tables {
+		for _, ref := range table.live {
+			if !slices.ContainsFunc(referenced, func(t lockedTable) bool { return t.schema == ref.schema && t.table == ref.table }) {
+				referenced = append(referenced, ref)
+			}
+		}
+	}
+	return referenced
 }
 
 // runCreateSet is one attempt: it runs the set in one transaction, verifies
-// every new object, and commits. It returns the statements it ran in order.
-func runCreateSet(ctx context.Context, pool *pgxpool.Pool, cr preflight.CreationRole, types []CreateSetType, tables []createSetTableRun, total int, b Budget, tracker *progress.Tracker) ([]string, error) {
+// every new object, and commits, or rolls back for a preview. It returns the
+// statements it ran in order.
+func runCreateSet(ctx context.Context, pool *pgxpool.Pool, cr preflight.CreationRole, types []CreateSetType, tables []createSetTableRun, total int, b Budget, tracker *progress.Tracker, preview bool) ([]string, error) {
 	tx, err := pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
 	if err != nil {
 		return nil, fmt.Errorf("begin create set: %w", err)
@@ -399,33 +543,38 @@ func runCreateSet(ctx context.Context, pool *pgxpool.Pool, cr preflight.Creation
 		if err := run(typ.Statement); err != nil {
 			return nil, err
 		}
-		// INV: ST-9 — the type is an enum with the file's labels, created by
-		// this transaction and owned by the creation role.
-		if err := confirmEnumTypeCreated(ctx, tx, typ.Absent, typ.Statement.CreatedEnumLabels(), cr.Owner()); err != nil {
-			return nil, &CreateSetStepError{Step: len(ran), Total: total, SQL: typ.Statement.SQL(), Err: err}
-		}
 	}
 	for _, table := range tables {
-		target := qualifiedName(schema, table.absent.Table())
 		// The table's statements resolve names as the plan's scratch build
 		// did: the schema, public, then its extension schemas.
 		if _, err := tx.Exec(ctx, dbconn.LocalSearchPath(AttemptSearchPath(schema, table.desired.ExtensionSchemas())...)); err != nil {
-			return nil, fmt.Errorf("set create search path for %s: %w", target, err)
+			return nil, fmt.Errorf("set create search path for %s: %w", qualifiedName(schema, table.absent.Table()), err)
 		}
 		for _, step := range table.steps {
 			if err := run(step); err != nil {
 				return nil, err
 			}
 		}
+	}
+	// Every object is read back after the set's last statement, so a change
+	// an event trigger fired by any statement made to any object is caught.
+	for i, typ := range types {
+		// INV: ST-9 — the type is an enum with the file's labels, created by
+		// this transaction and owned by the creation role.
+		if err := confirmEnumTypeCreated(ctx, tx, typ.Absent, typ.Statement.CreatedEnumLabels(), cr.Owner()); err != nil {
+			return nil, &CreateSetStepError{Step: i + 1, Total: total, SQL: typ.Statement.SQL(), Err: err}
+		}
+	}
+	for _, table := range tables {
+		target := qualifiedName(schema, table.absent.Table())
 		if err := schemadiff.ConfirmExtensionMembers(ctx, tx, schema, table.absent.Table(), table.desired.ExtensionSchemas()); err != nil {
 			return nil, fmt.Errorf("create %s: %w", target, err)
 		}
 		if err := verifyUncommittedNames(ctx, tx, table.absent, table.ownedClaims); err != nil {
 			return nil, err
 		}
-		// INV: ST-9 — the table commits owned by the creation role. The owner
-		// is read after its statements ran, so a change an event trigger made
-		// is caught. The executor never repairs ownership.
+		// INV: ST-9 — the table commits owned by the creation role. The
+		// executor never repairs ownership.
 		owner, err := readTableOwner(ctx, tx, table.absent)
 		if err != nil {
 			return nil, fmt.Errorf("read the owner of %s before commit: %w", target, err)
@@ -434,6 +583,12 @@ func runCreateSet(ctx context.Context, pool *pgxpool.Pool, cr preflight.Creation
 			return nil, fmt.Errorf("%w: ST-9: %s would be owned by %s, not %s; nothing was committed",
 				ErrInvariantViolation, target, owner, cr.Owner())
 		}
+	}
+	if preview {
+		if err := tx.Rollback(ctx); err != nil {
+			return nil, fmt.Errorf("roll back the create set preview: %w", err)
+		}
+		return ran, nil
 	}
 	if err := tx.Commit(ctx); err != nil {
 		// INV: LK-4 — a COMMIT that did not return success may still have

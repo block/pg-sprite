@@ -167,6 +167,7 @@ type DesiredSchema struct {
 	partitioned      bool
 	referenced       []string
 	foreign          []TableName
+	columnTypes      []TypeName
 	statements       []Statement
 	extensionSchemas []string
 }
@@ -208,6 +209,29 @@ func (ds DesiredSchema) ReferencedTables() []string { return slices.Clone(ds.ref
 // TABLE's foreign keys reference by a schema-qualified name, sorted and
 // distinct. The slice is a copy.
 func (ds DesiredSchema) ForeignReferencedTables() []TableName { return slices.Clone(ds.foreign) }
+
+// ReferencedTablesIn returns the names of the other tables in schema that the
+// CREATE TABLE's foreign keys reference, sorted and distinct, for a table
+// created in schema: the unqualified references, and those that name schema
+// itself, as REFERENCES schema.table. A self-reference is not listed, in
+// either spelling. The slice is a copy.
+func (ds DesiredSchema) ReferencedTablesIn(schema string) []string {
+	names := slices.Clone(ds.referenced)
+	for _, ref := range ds.foreign {
+		if ref.Schema == schema && ref.Name != ds.table && !slices.Contains(names, ref.Name) {
+			names = append(names, ref.Name)
+		}
+	}
+	slices.Sort(names)
+	return names
+}
+
+// ColumnTypes returns, once each and in declaration order, the types the
+// table's columns are declared with, an array column by its element type.
+// Schema is the qualification as written, empty when the name resolves on
+// the search path; a type the grammar qualifies with pg_catalog, such as
+// varchar, is listed unqualified.
+func (ds DesiredSchema) ColumnTypes() []TypeName { return slices.Clone(ds.columnTypes) }
 
 // Statements returns the admitted statements in execution order: the
 // CREATE TABLE first, the indexes in input order after it — an index
@@ -308,6 +332,7 @@ func parseDesiredTree(source *desiredSource, stmts []fileStatement) (DesiredSche
 			ds.foreignKeys = len(foreignKeyConstraints(raw.GetStmt().GetCreateStmt())) > 0
 			ds.primaryKey = declaresPrimaryKey(raw.GetStmt().GetCreateStmt())
 			ds.permanent = raw.GetStmt().GetCreateStmt().GetRelation().GetRelpersistence() == "p"
+			ds.columnTypes = columnTypes(raw.GetStmt().GetCreateStmt())
 			if ds.referenced, ds.foreign, err = referencedTables(raw.GetStmt().GetCreateStmt()); err != nil {
 				if err := refused.refuse(i, raw, err); err != nil {
 					return DesiredSchema{}, err
@@ -518,4 +543,22 @@ func deparseOne(node *pganalyze.Node) (string, error) {
 		return "", fmt.Errorf("deparse statement: %w", err)
 	}
 	return out, nil
+}
+
+// columnTypes lists, once each, the types create's columns are declared with.
+func columnTypes(create *pganalyze.CreateStmt) []TypeName {
+	var types []TypeName
+	for _, elt := range create.GetTableElts() {
+		col := elt.GetColumnDef()
+		if col == nil || col.GetTypeName() == nil {
+			continue
+		}
+		name, _ := typeRef(col.GetTypeName())
+		schema, _ := typeQualifiers(col.GetTypeName())
+		typ := TypeName{Schema: schema, Name: name}
+		if name != "" && !slices.Contains(types, typ) {
+			types = append(types, typ)
+		}
+	}
+	return types
 }

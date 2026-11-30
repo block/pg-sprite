@@ -392,20 +392,35 @@ The caller mints the same proofs as for each object on its own: one
 - admits each table's desired file as `ExecuteCreate` does;
 - refuses with `ErrDuplicateCreateName` when two members claim one name, including an enum
   type named after a table of the set, whose row type takes that name;
-- orders the tables so each comes after the tables of the set it references, and refuses a
-  cycle among them with a `*statement.ForeignKeyCycleError` (a self-reference is not one);
-- probes `pg_class` for every name the set claims;
-- waits out the long-lived writers of each live table the set's foreign keys reference.
+- refuses with `ErrCreateSetRowTypeColumn` a column declared with the row type of another
+  table of the set, since the type it would get depends on which table runs first;
+- orders the tables so each comes after the tables of the set it references, whether the
+  foreign key leaves the table unqualified or names the set's schema, and refuses a cycle
+  among them with a `*statement.ForeignKeyCycleError` (a self-reference is not one);
+- probes `pg_class` for every name the set claims.
 
-The transaction runs the types first, then each table's statements. Before it commits, it
-reads every object back: each type is an enum with the file's labels, each table owns
-every first-choice name it claimed and reaches only extension objects in an extension
-schema, and every object belongs to the creation role. Any failure rolls the set back. A
+A foreign key to a live table holds `SHARE ROW EXCLUSIVE` on that table until the commit.
+To keep that hold short, the tables that reference a live table, and the tables that
+depend on them, run after every other table of the set. Each attempt first waits out the
+long-lived writers of each live table the set references, so a retry waits again for a
+writer that arrived during the attempt before it.
+
+The transaction runs the types first, then each table's statements. After the last
+statement, and before it commits, it reads every object back: each type is an enum with
+the file's labels, each table owns every first-choice name it claimed and reaches only
+extension objects in an extension schema, and every object belongs to the creation role.
+Reading back after the last statement catches a change that an event trigger fired by any
+of the set's statements made to any of its objects. Any failure rolls the set back. A
 failed statement is a `*executor.CreateSetStepError` naming its position; a collision with
 a name taken after the probe is `ErrCreateCollision`; a lock timeout retries the whole set
 under the `RetryPolicy`; and a failed commit is a `*executor.CommitOutcomeUnknownError`.
-A foreign key to a live table holds `SHARE ROW EXCLUSIVE` on that table until the commit,
-while the set's remaining statements run on tables no other session can see.
+
+`executor.PreviewCreateSet` runs the same transaction, readback included, and rolls it
+back. Its report lists the statements in the order the set runs them.
+`executor.ExecuteReviewedCreateSet` takes that list as the reviewed sequence and compares
+it with the sequence the set would run before any DDL; a difference in content, order, or
+count refuses with `ErrCreateSetPlanChanged`. The `WithProgress` variants report each
+statement to a `progress.Tracker`.
 
 ### Routing the resume path's refusals
 

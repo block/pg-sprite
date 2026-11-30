@@ -97,3 +97,23 @@ func TestReferencedNewTables(t *testing.T) {
 		assert.Contains(t, err.Error(), "teams references users")
 	})
 }
+
+// A foreign key that names the tables' own schema, REFERENCES app.orders,
+// orders its table as an unqualified one does. One that names another schema
+// reaches a table outside the list, and a self-reference in either spelling
+// is not a dependency.
+func TestForeignKeyOrderInFollowsReferencesQualifiedWithTheSchema(t *testing.T) {
+	tables := parseTables(t,
+		"CREATE TABLE line_items (id bigint PRIMARY KEY, order_id bigint REFERENCES app.orders (id), parent_id bigint REFERENCES app.line_items (id));",
+		"CREATE TABLE orders (id bigint PRIMARY KEY, account_id bigint REFERENCES billing.line_items (id));",
+	)
+	ordered, err := ForeignKeyOrderIn("app", tables)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"orders", "line_items"}, tableNames(ordered))
+	assert.Equal(t, []string{"orders"}, tables[0].ReferencedTablesIn("app"))
+	assert.Empty(t, tables[1].ReferencedTablesIn("app"))
+
+	unqualified, err := ForeignKeyOrder(tables)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"line_items", "orders"}, tableNames(unqualified), "ForeignKeyOrder alone does not read the schema")
+}
