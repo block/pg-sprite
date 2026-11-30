@@ -31,6 +31,13 @@ func TestBuildPoolConfigReportsTheCallersApplicationName(t *testing.T) {
 	assert.Equal(t, "schemabot apply-7f3a", pc.ConnConfig.RuntimeParams["application_name"])
 }
 
+func TestBuildPoolConfigRefusesAnApplicationNameWithANulByte(t *testing.T) {
+	_, err := buildPoolConfig(Config{URL: testURL, ApplicationName: "schemabot apply-7f3a\x00extra"})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "NUL byte")
+	assert.Contains(t, err.Error(), "apply-7f3a")
+}
+
 func TestBuildPoolConfigDefaults(t *testing.T) {
 	pc, err := buildPoolConfig(Config{URL: testURL})
 	require.NoError(t, err)

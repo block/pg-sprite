@@ -13,6 +13,7 @@ import (
 	"log/slog"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -78,7 +79,10 @@ type Config struct {
 	// process, and which run of it, a session belongs to, so a refusal read
 	// from another process names the run in the way. Empty means
 	// "pg-sprite". PostgreSQL keeps the first 63 bytes and replaces any
-	// character outside printable ASCII with a question mark.
+	// character outside printable ASCII with a question mark. A name holding
+	// a NUL byte is refused before any connection is opened: the startup
+	// packet carries each parameter as a NUL-terminated string, so the
+	// server would never see the name to replace it.
 	ApplicationName string
 
 	// Pool sizing and lifecycle. Zero values keep pgxpool's defaults.
@@ -285,6 +289,16 @@ func ConcurrentIndexProgress(ctx context.Context, session RowQuerier, backendPID
 // names none.
 const defaultApplicationName = "pg-sprite"
 
+// validateApplicationName refuses an ApplicationName that cannot reach the
+// server intact. Every other byte is the server's to replace; a NUL would end
+// the parameter inside the startup packet.
+func validateApplicationName(cfg Config) error {
+	if strings.ContainsRune(cfg.ApplicationName, 0) {
+		return fmt.Errorf("application name %q contains a NUL byte, which a PostgreSQL startup parameter cannot carry", cfg.ApplicationName)
+	}
+	return nil
+}
+
 // applicationName is the application_name cfg's sessions report.
 func applicationName(cfg Config) string {
 	if cfg.ApplicationName == "" {
@@ -297,6 +311,9 @@ func applicationName(cfg Config) string {
 // (no dialing), so every option's wiring is unit-testable without a server.
 func buildPoolConfig(cfg Config) (*pgxpool.Config, error) {
 	if err := validateTimeouts(cfg); err != nil {
+		return nil, err
+	}
+	if err := validateApplicationName(cfg); err != nil {
 		return nil, err
 	}
 	pc, err := pgxpool.ParseConfig(cfg.URL)
