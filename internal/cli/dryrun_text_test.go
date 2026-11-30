@@ -190,11 +190,9 @@ func TestDryRunTextPartitionedForeignKeyBuild(t *testing.T) {
 	assert.NotContains(t, text, "runs as written")
 }
 
-// A copy-and-swap route the engine carries renders as one step: no literal
-// SQL is listed, the note says what the run does, and the apply footer
-// invites the real run with what the route's preflight needs on top of
-// the --copy-and-swap a dry run reaches this plan with.
-func TestDryRunTextCopyAndSwapExecutes(t *testing.T) {
+// copySwapRetypeReport is an executable plan that runs one column retype on
+// public.users through copy-and-swap.
+func copySwapRetypeReport() plan.Report {
 	report := plan.NewReport(plan.SourceAlter)
 	report.Schema, report.Table, report.ServerVersion = "public", "users", "16.10"
 	report.Disposition = router.DispositionExecute
@@ -209,23 +207,62 @@ func TestDryRunTextCopyAndSwapExecutes(t *testing.T) {
 			Reason:    planner.ReasonTypeRewrite,
 		}},
 	})
+	return report
+}
 
+// A copy-and-swap route the engine carries renders as one step: no literal
+// SQL is listed, the notes say what the run does and that this dry run ran
+// the route's preflight under its flags, the copy-and-swap entry names how
+// the run with those flags runs it — offline under --block-writes, with the
+// free disk the preflight checked, the old table kept under --keep-old, and
+// a leftover discarded under --restart — and the apply footer is the
+// command line without --dry-run, since the dry run took every flag the run
+// needs.
+func TestDryRunTextCopyAndSwapExecutes(t *testing.T) {
 	var out strings.Builder
-	require.NoError(t, writeDryRunText(&out, palette{}, report))
+	require.NoError(t, writeDryRunTextWithCopySwapFlags(&out, palette{}, copySwapRetypeReport(), copySwapRunFlags{
+		blockWrites: "public.users",
+		freeDisk:    1 << 30,
+		keepOld:     true,
+		restart:     "public.users",
+	}))
 	text := out.String()
+	flat := strings.Join(strings.Fields(text), " ")
 	assert.Contains(t, text, "note[type-rewrite]:\n  alter column type — converting or checking every row for the column's\n  type forces a full")
 	assert.Contains(t, text, "note:\n  pg-sprite will run it as a copy-and-swap: build a shadow table")
-	assert.Contains(t, text, "(needs --copy-and-swap to\n  open the preview route, --free-disk, and logical decoding on the server;", "the note names every flag the real run needs, the preview gate first")
-	assert.Contains(t, text, "is not part of this dry run", "the note says the route's preflight is read at the run, not here")
+	assert.Contains(t, flat, "this dry run ran the route's preflight under this command's flags", "the note says the route's preflight ran here")
+	assert.NotContains(t, flat, "is not part of this dry run")
 	assert.Contains(t, text, "  "+onlineDDLReferenceURL+"#type-rewrite\n")
+	assert.Contains(t, flat, "copy-and-swap: - offline (--block-writes): every write to public.users fails with SQLSTATE 55006")
+	assert.Contains(t, flat, "- free disk (--free-disk): 1.0 GiB declared, which the preflight found covers the space this run still needs")
+	assert.Contains(t, flat, "- the old table is kept under its _old name after the swap, for you to drop (--keep-old)")
+	assert.Contains(t, flat, "- an earlier run's leftover on public.users, if one stands, is discarded before the run starts over (--restart)")
+	assert.NotContains(t, flat, "replication slot", "an offline run holds no slot")
 	assert.Contains(t, text, "plan:\n  public.users (PostgreSQL 16.10) — 1 statement, 1 step to run, 0 refused\n")
-	assert.Contains(t, text, "apply:\n"+
-		"  re-run without --dry-run, adding --free-disk SIZE, the free space on the\n"+
-		"  table's volume; the server needs logical decoding, or add --block-writes\n"+
-		"  public.users to block the table's writes instead\n",
-		"the apply footer names what the route's preflight asks of the run beyond --copy-and-swap, which the re-run keeps")
+	assert.Contains(t, text, "apply:\n  re-run without --dry-run\n",
+		"the dry run took the run's flags, so the run is this command line without --dry-run")
 	assert.NotContains(t, text, "error[")
 	assert.NotContains(t, text, "runs as written")
+}
+
+// A live copy-and-swap names the replication slot and the WAL the run lets
+// it hold before it stops — the --slot-lag-ceiling default when unset —
+// counts that ceiling in the space the preflight checked, and drops the
+// old table without --keep-old.
+func TestDryRunTextCopyAndSwapLive(t *testing.T) {
+	var out strings.Builder
+	require.NoError(t, writeDryRunTextWithCopySwapFlags(&out, palette{}, copySwapRetypeReport(), copySwapRunFlags{freeDisk: 50 << 30}))
+	flat := strings.Join(strings.Fields(out.String()), " ")
+	assert.Contains(t, flat, "copy-and-swap: - live: writes to public.users keep flowing and stream through a replication slot, "+
+		"and a run that streams stops once the slot holds more than 1.0 GiB of WAL (the --slot-lag-ceiling default)")
+	assert.Contains(t, flat, "- free disk (--free-disk): 50.0 GiB declared, which the preflight found covers the space this run still needs, that ceiling included")
+	assert.Contains(t, flat, "- the old table is dropped before the run reports done")
+	assert.NotContains(t, flat, "--restart")
+
+	out.Reset()
+	require.NoError(t, writeDryRunTextWithCopySwapFlags(&out, palette{}, copySwapRetypeReport(), copySwapRunFlags{freeDisk: 50 << 30, slotLagCeiling: 4 << 30}))
+	flat = strings.Join(strings.Fields(out.String()), " ")
+	assert.Contains(t, flat, "more than 4.0 GiB of WAL (--slot-lag-ceiling)")
 }
 
 // A copy-and-swap route for an operation the engine does not carry yet is
@@ -693,6 +730,19 @@ func TestDryRunTextHiddenDependentRefusalsNameTheObjects(t *testing.T) {
 			refusal: `ALTER COLUMN status TYPE varchar(64) changes a column named by trigger "audit_status" ON "app"."orders", and PostgreSQL refuses to retype or drop a column while a trigger's UPDATE OF list or WHEN condition names it`,
 			help:    "help: this type change runs in place, without rewriting the table, so in one transaction drop those triggers, run the change, and recreate them",
 			anchor:  "#dependent-trigger",
+		},
+		{
+			name: "rule",
+			decision: planner.Decision{
+				Kind:           statement.OpDropColumn,
+				Operation:      "DROP COLUMN deleted_at",
+				Reason:         planner.ReasonDependentRule,
+				DependentRules: []string{`"orders_soft_delete" ON "app"."orders"`},
+				DependentFix:   planner.DependentFixRewriteDependents,
+			},
+			refusal: `DROP COLUMN deleted_at changes a column read by rule "orders_soft_delete" ON "app"."orders", and PostgreSQL refuses to retype or drop a column while a rule reads it`,
+			help:    "help: change those rules so they no longer read the column, then re-plan the drop",
+			anchor:  "#dependent-rule",
 		},
 		{
 			name: "trigger and generated column",

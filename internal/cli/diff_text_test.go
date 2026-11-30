@@ -137,6 +137,70 @@ apply:
 `), out.String())
 }
 
+// The destructive acknowledgement names the table as one shell word, so a
+// schema with a space pastes back as the single argument the run takes.
+func TestDiffTextApplyQuotesTheDestructiveAcknowledgement(t *testing.T) {
+	report := desiredReport(true)
+	report.Schema = "sales ops"
+	for i := range report.Statements {
+		report.Statements[i].ExecSQL = []string{report.Statements[i].SQL}
+		report.Statements[i].Backend = router.BackendNative
+	}
+	report.Fingerprint = report.ComputeFingerprint()
+
+	var out strings.Builder
+	require.NoError(t, writeDiffText(&out, palette{}, report, diffFraming{desired: "schema/orders.sql"}))
+	assert.Contains(t, strings.Join(strings.Fields(out.String()), " "), "the run also needs --allow-destructive 'sales ops.orders' — review the drops above first")
+}
+
+// A plan with one runnable statement and one refused statement runs
+// nothing, since admission refuses a plan whole, so the report prints no
+// command for it.
+func TestDiffTextMixedRefusedPlanDropsApply(t *testing.T) {
+	report := desiredReport(false)
+	report.Statements[0].ExecSQL = []string{report.Statements[0].SQL}
+	report.Statements[0].Backend = router.BackendNative
+	report.Statements = append(report.Statements, plan.Statement{
+		SQL:         `ALTER TABLE app.orders ADD COLUMN joined timestamptz DEFAULT now()`,
+		Route:       planner.RouteCopyAndSwap,
+		Backend:     router.BackendCopyAndSwap,
+		Disposition: router.DispositionUnavailable,
+	})
+	report.Disposition = router.DispositionUnavailable
+	report.Fingerprint = report.ComputeFingerprint()
+
+	var out strings.Builder
+	require.NoError(t, writeDiffText(&out, palette{}, report, diffFraming{desired: "schema/orders.sql"}))
+	text := out.String()
+	assert.Contains(t, text, "2 statements, 1 step to run, 1 refused\n")
+	assert.NotContains(t, text, "apply:")
+}
+
+// A plan that drops a column and routes another statement to copy-and-swap
+// is refused by every run, whatever it acknowledges: the drop would commit
+// before the copy-and-swap step is checked. The report gives that refusal
+// instead of a command and flags that cannot make it run.
+func TestDiffTextDropWithCopySwapGivesTheRefusalNotACommand(t *testing.T) {
+	report := desiredReport(true)
+	report.Statements[0].ExecSQL = []string{report.Statements[0].SQL}
+	report.Statements[0].Backend = router.BackendNative
+	report.Statements = append(report.Statements, plan.Statement{
+		SQL:         `ALTER TABLE app.orders ALTER COLUMN qty TYPE bigint`,
+		Route:       planner.RouteCopyAndSwap,
+		Backend:     router.BackendCopyAndSwap,
+		Disposition: router.DispositionExecute,
+	})
+	report.Fingerprint = report.ComputeFingerprint()
+
+	var out strings.Builder
+	require.NoError(t, writeDiffText(&out, palette{}, report, diffFraming{desired: "schema/orders.sql"}))
+	text := strings.Join(strings.Fields(out.String()), " ")
+	assert.NotContains(t, text, "apply:")
+	assert.NotContains(t, text, "--allow-destructive app.orders")
+	assert.Contains(t, text, "no run accepts this plan as it stands: planned statement 2 discards live structure "+
+		"(ALTER TABLE app.orders DROP COLUMN legacy) and planned statement 3 (ALTER TABLE app.orders ALTER COLUMN qty TYPE bigint) routes to copy-and-swap")
+}
+
 // migrate --desired --dry-run renders its preview through the same report:
 // it closes with dry-run, not diff, and since migrate has no --sql it points
 // at the diff that prints the script, with the same file and flags.
@@ -661,7 +725,8 @@ func TestDiffTextRefusedStatementDropsApply(t *testing.T) {
 
 // Desired-state execution rejects --block-writes, so a desired plan's
 // copy-and-swap note points offline mode at migrate --alter for its table,
-// while the imperative dry run of the same statement keeps the flag.
+// while the imperative dry run of the same statement, which takes the flag
+// itself, names the offline run it took.
 func TestDiffTextCopyAndSwapNotePointsOfflineModeAtAlter(t *testing.T) {
 	statement := plan.Statement{
 		SQL:         `ALTER TABLE "orders" ALTER COLUMN "qty" TYPE bigint`,
@@ -693,10 +758,74 @@ func TestDiffTextCopyAndSwapNotePointsOfflineModeAtAlter(t *testing.T) {
 	imperative.Disposition = router.DispositionExecute
 	imperative.Statements = append(imperative.Statements, statement)
 	out.Reset()
-	require.NoError(t, writeDryRunText(&out, palette{}, imperative))
+	require.NoError(t, writeDryRunTextWithCopySwapFlags(&out, palette{}, imperative, copySwapRunFlags{blockWrites: "app.orders", freeDisk: 1 << 30}))
 	text = flat(out.String())
-	assert.Contains(t, text, "--block-writes instead blocks the table's writes until the swap (offline mode)")
+	assert.Contains(t, text, "offline (--block-writes): every write to app.orders fails with SQLSTATE 55006")
 	assert.NotContains(t, text, "migrate --alter --block-writes")
+}
+
+// A desired-state dry run ran the route's preflight once against the live
+// table, as the run's admission does. A copy-and-swap statement the plan
+// leads with says the preflight ran for it; one a statement planned before
+// it changes the table for says the run checks it again at execution time,
+// against the table that statement leaves. Either way the text names the
+// flags the preflight ran under. diff runs no preflight and says so.
+func TestDiffTextCopyAndSwapNoteSaysWhichPreflightTheDryRunRan(t *testing.T) {
+	retype := plan.Statement{
+		SQL:         `ALTER TABLE "app"."orders" ALTER COLUMN "qty" TYPE bigint`,
+		Route:       planner.RouteCopyAndSwap,
+		Backend:     router.BackendCopyAndSwap,
+		Disposition: router.DispositionExecute,
+		Decisions: []planner.Decision{{
+			Operation: "ALTER COLUMN qty TYPE int8",
+			Route:     planner.RouteCopyAndSwap,
+			Reason:    planner.ReasonTypeRewrite,
+		}},
+	}
+	addColumn := plan.Statement{
+		SQL:         `ALTER TABLE "app"."orders" ADD COLUMN "note" text`,
+		Route:       planner.RouteNative,
+		Backend:     router.BackendNative,
+		Disposition: router.DispositionExecute,
+		ExecSQL:     []string{`ALTER TABLE "app"."orders" ADD COLUMN "note" text`},
+	}
+	report := func(statements ...plan.Statement) plan.Report {
+		r := plan.NewReport(plan.SourceDiff)
+		r.Schema, r.Table, r.ServerVersion = "app", "orders", "16.10"
+		r.Disposition = router.DispositionExecute
+		exists := true
+		r.TableExists = &exists
+		r.Statements = statements
+		return r
+	}
+	render := func(r plan.Report, flags *copySwapRunFlags) string {
+		var out strings.Builder
+		require.NoError(t, writeDiffText(&out, palette{}, r, diffFraming{desired: "schema/orders.sql", preflight: flags}))
+		return strings.Join(strings.Fields(out.String()), " ")
+	}
+	flags := &copySwapRunFlags{freeDisk: 10 << 30, keepOld: true}
+	ran := "this dry run ran the route's preflight under this command's flags against the live table — privileges, the table's shape, logical decoding, free disk — as the run does before any planned statement executes, and wrote nothing"
+	atRunTime := "the statements planned before this one change the table first, so the run checks this statement's preflight again at execution time, against the table they leave, which this dry run cannot read, and refuses it there with those statements already committed when it fails"
+
+	first := render(report(retype), flags)
+	assert.Contains(t, first, ran+"; the run reads it again before this statement executes")
+	assert.NotContains(t, first, atRunTime)
+	assert.Contains(t, first, "free disk (--free-disk): 10.0 GiB declared, which the preflight found covers the space this run still needs, that ceiling included")
+	assert.Contains(t, first, "the old table is kept under its _old name after the swap, for you to drop (--keep-old)")
+	// The dry run took the run's flags, so the run is the same command line.
+	assert.True(t, strings.HasSuffix(first, "apply: re-run without --dry-run"), first)
+
+	later := render(report(addColumn, retype), flags)
+	assert.Contains(t, later, ran+"; "+atRunTime)
+	assert.NotContains(t, later, "the run reads it again before this statement executes")
+	assert.True(t, strings.HasSuffix(later, "apply: re-run without --dry-run"), later)
+
+	diff := render(report(addColumn, retype), nil)
+	assert.Contains(t, diff, "the route's preflight — free disk, logical decoding, triggers, dependent views, publication membership — is not part of this dry run")
+	assert.NotContains(t, diff, ran)
+	assert.NotContains(t, diff, "copy-and-swap: -")
+	assert.Contains(t, diff, "apply: pg-sprite migrate --schema app --desired schema/orders.sql ")
+	assert.True(t, strings.HasSuffix(diff, "a copy-and-swap statement also needs --copy-and-swap, which opens the preview route, and --free-disk SIZE, the free space on the table's volume"), diff)
 }
 
 // The refusal exit contract keys off the report's disposition, and a

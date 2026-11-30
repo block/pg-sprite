@@ -36,8 +36,16 @@ const invalidIndexRunbookURL = "https://github.com/block/pg-sprite/blob/main/doc
 // typed reason alone does not carry. The plan's advisories — the invalid
 // indexes the diff observed and declined to drop — render as warnings after
 // the statements, with the typed kind as the rule code, so an empty plan
-// over a table carrying debris never reads as converged.
+// over a table carrying debris never reads as converged. framing.preflight
+// is the copy-and-swap policy a desired-state dry run ran the route's
+// preflight under, once against the live table as the run's admission
+// does, or nil when none ran, as for diff; with it, each copy-and-swap
+// statement says whether that reading is the one the run makes when it
+// reaches the statement — it is not once a statement planned before it
+// changes the table — and the policy is named as the imperative dry run
+// names it.
 func writeDiffText(out io.Writer, pal palette, report plan.Report, framing diffFraming) error {
+	preflight := framing.preflight
 	w := &stickyWriter{out: out, pal: pal}
 	if tableMissing(report) {
 		if report.Disposition == router.DispositionExecute {
@@ -62,7 +70,7 @@ func writeDiffText(out io.Writer, pal palette, report plan.Report, framing diffF
 	}
 	steps, refused := 0, 0
 	for i, ps := range report.Statements {
-		s, r := writeStatementDiagnostics(w, i+1, ps, "pg-sprite migrate", report.Schema+"."+report.Table)
+		s, r := writeStatementDiagnostics(w, i+1, ps, "pg-sprite migrate", report.Schema+"."+report.Table, desiredPreflightRead(preflight, i))
 		steps += s
 		refused += r
 		if ps.Cause != "" {
@@ -70,6 +78,9 @@ func writeDiffText(out io.Writer, pal palette, report plan.Report, framing diffF
 		}
 	}
 	writeAdvisoryDiagnostics(w, report.Advisories)
+	if preflight != nil && routesCopySwap(report) && !tableMissing(report) {
+		writeCopySwapRunFlags(w, report, *preflight)
+	}
 	w.entry("plan:")
 	w.printf("  %s — %s, %s to run, %d refused\n", targetText(report),
 		countNoun(len(report.Statements), "statement"), countNoun(steps, "step"), refused)
@@ -90,9 +101,23 @@ func writeDiffText(out io.Writer, pal palette, report plan.Report, framing diffF
 		w.entry("sql:")
 		w.printf("  re-run with --sql to print the plan as an executable SQL script\n")
 	}
-	if refused == 0 && steps > 0 {
-		writeDesiredApply(w, report, args)
+	if refused > 0 || steps == 0 {
+		return w.err
 	}
+	if preflight != nil {
+		// The dry run admitted the plan under the run's own copy-and-swap
+		// flags, so the run is this command line without --dry-run.
+		w.entry("apply:")
+		w.printf("  re-run without --dry-run\n")
+		return w.err
+	}
+	if refusal, ok := refusedEvenWhenPinned(report, true); !ok {
+		// No acknowledgement lets a run execute this plan, so the report
+		// gives the run's refusal rather than a command it refuses.
+		w.diag("note", "", "no run accepts this plan as it stands: "+refusal.Detail)
+		return w.err
+	}
+	writeDesiredApply(w, report, args)
 	return w.err
 }
 
@@ -117,7 +142,7 @@ func writeDesiredApply(w *stickyWriter, report plan.Report, args string) {
 		text += "; the pin refuses, executing nothing, a plan that changed since this review"
 	}
 	if hasDestructive(report) {
-		text += fmt.Sprintf("; the plan discards live structure, so the run also needs --allow-destructive %s.%s — review the drops above first", report.Schema, report.Table)
+		text += fmt.Sprintf("; the plan discards live structure, so the run also needs --allow-destructive %s — review the drops above first", shellWord(report.Schema+"."+report.Table))
 	}
 	if routesCopySwap(report) {
 		text += "; a copy-and-swap statement also needs --copy-and-swap, which opens the preview route, and --free-disk SIZE, the free space on the table's volume"
@@ -129,12 +154,14 @@ func writeDesiredApply(w *stickyWriter, report plan.Report, args string) {
 
 // diffFraming is what the text report knows of the command that derived
 // it: the desired file as the reader passed it, the foreign key schemas the
-// plan was allowed, and whether the report is a migrate --desired --dry-run
-// preview rather than a diff.
+// plan was allowed, whether the report is a migrate --desired --dry-run
+// preview rather than a diff, and the copy-and-swap policy such a dry run
+// ran the route's preflight under, or nil when none ran.
 type diffFraming struct {
 	desired           string
 	foreignKeySchemas []string
 	dryRun            bool
+	preflight         *copySwapRunFlags
 }
 
 // desiredArgs is the --schema, --desired, and schema-resolution flags that
@@ -169,6 +196,21 @@ func shellUnsafe(r rune) bool {
 		return false
 	}
 	return !strings.ContainsRune("_-./:@%+=,", r)
+}
+
+// desiredPreflightRead is what the report knows of the copy-and-swap
+// route's preflight for the desired plan's statement at index i, given the
+// policy a dry run ran it under, or nil when none ran. Every statement of a
+// desired plan is on the one table it converges, so any statement planned
+// before i changes the table the run's own reading at i sees.
+func desiredPreflightRead(preflight *copySwapRunFlags, i int) copySwapPreflightRead {
+	if preflight == nil {
+		return copySwapPreflightNotRun
+	}
+	if i > 0 {
+		return copySwapPreflightAtRunTime
+	}
+	return copySwapPreflightRan
 }
 
 // writeAdvisoryDiagnostics renders each plan advisory as a warning whose

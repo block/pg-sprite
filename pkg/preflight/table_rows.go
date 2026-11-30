@@ -80,7 +80,9 @@ func NullFilledColumns(ctx context.Context, pool *pgxpool.Pool, schema, table, s
 // rolled back, each in a savepoint, on the statement's search_path, and
 // never waiting for a lock. The live table is never opened. A probe that
 // meets a lock another session holds returns ErrAddColumnProbeLocked.
-func AddColumnFillsNull(ctx context.Context, pool *pgxpool.Pool, schema, table, sql string, columns []string) (map[string]bool, error) {
+// newEnumTypes are the enum types the same change creates before sql runs,
+// created for the probes as AddColumnRewrites creates them.
+func AddColumnFillsNull(ctx context.Context, pool *pgxpool.Pool, schema, table, sql string, columns []string, newEnumTypes ...statement.DesiredEnumType) (map[string]bool, error) {
 	probeTable, err := probeTableName()
 	if err != nil {
 		return nil, err
@@ -110,6 +112,9 @@ func AddColumnFillsNull(ctx context.Context, pool *pgxpool.Pool, schema, table, 
 		setup += "; " + dbconn.LocalSearchPath(st.Schema(), "public")
 	}
 	if _, err := tx.Exec(ctx, setup); err != nil {
+		return nil, fmt.Errorf("set up the NULL-fill probe for %s: %w", qualifiedName(schema, table), err)
+	}
+	if err := createProbeEnumTypes(ctx, tx, newEnumTypes); err != nil {
 		return nil, fmt.Errorf("set up the NULL-fill probe for %s: %w", qualifiedName(schema, table), err)
 	}
 	fills := map[string]bool{}

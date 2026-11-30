@@ -15,6 +15,7 @@ import (
 
 	"github.com/block/pg-sprite/internal/testutil"
 	"github.com/block/pg-sprite/pkg/dbconn"
+	"github.com/block/pg-sprite/pkg/migrate"
 	"github.com/block/pg-sprite/pkg/plan"
 	"github.com/block/pg-sprite/pkg/planner"
 	"github.com/block/pg-sprite/pkg/router"
@@ -54,13 +55,18 @@ func dryRunPlanOf(t *testing.T, cmd *MigrateCmd) plan.Report {
 	return report
 }
 
-// copySwapDryRunPlan is dryRunPlan with --copy-and-swap, which a dry run of
-// a statement routed to copy-and-swap needs to report the plan rather than
-// the closed route's refusal, as its run needs it to execute.
-func copySwapDryRunPlan(t *testing.T, url, alter string) plan.Report {
+// copySwapDryRunPlan is dryRunPlan with the flags an offline copy-and-swap
+// run of table takes — --copy-and-swap, --free-disk, and --block-writes —
+// which a dry run of a statement routed to copy-and-swap needs to report
+// the plan rather than the closed route's or its preflight's refusal, as
+// its run needs them to execute. Offline, the test server needs no logical
+// decoding.
+func copySwapDryRunPlan(t *testing.T, url, table, alter string) plan.Report {
 	t.Helper()
 	cmd := newMigrateCmd(url, alter)
 	cmd.CopyAndSwap = true
+	cmd.FreeDisk = byteSize(testutil.UnlimitedDisk)
+	cmd.BlockWrites = table
 	return dryRunPlanOf(t, cmd)
 }
 
@@ -106,6 +112,50 @@ func TestMigrateDryRunPlansAnIndexRenameFromTheConstraintItBacks(t *testing.T) {
 	assert.Equal(t, 2, names, "dry-run must not rename anything")
 }
 
+// An enum type create names a type the schema does not hold yet, so its
+// dry run plans the create as executable, as the apply runs it, and creates
+// nothing. An acknowledgement that names a table ends the dry run in the
+// error the apply returns for it.
+func TestMigrateDryRunPlansAnEnumTypeCreate(t *testing.T) {
+	url := testutil.StartPostgres(t)
+	pool, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: url})
+	require.NoError(t, err)
+	defer pool.Close()
+	schema := testutil.NewSchema(t, pool)
+	create := fmt.Sprintf("CREATE TYPE %s.order_status AS ENUM ('new', 'paid')", schema)
+
+	report := dryRunPlan(t, url, create)
+	assert.Equal(t, router.DispositionExecute, report.Disposition)
+	assert.Equal(t, schema, report.Schema)
+	assert.Empty(t, report.Table, "an enum type create names no table")
+	require.Len(t, report.Statements, 1)
+	assert.Equal(t, planner.ReasonMetadataOnly, report.Statements[0].Decisions[0].Reason)
+	var created bool
+	require.NoError(t, pool.QueryRow(t.Context(),
+		`SELECT EXISTS (SELECT 1 FROM pg_type WHERE typnamespace = $1::regnamespace AND typname = 'order_status')`,
+		schema).Scan(&created))
+	assert.False(t, created, "dry-run must not create the type")
+
+	for name, acknowledge := range map[string]func(*MigrateCmd){
+		"restart":      func(c *MigrateCmd) { c.Restart = schema + ".orders" },
+		"block-writes": func(c *MigrateCmd) { c.BlockWrites = schema + ".orders" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			apply := newMigrateCmd(url, create)
+			acknowledge(apply)
+			applyErr := apply.run(t.Context(), &strings.Builder{})
+			require.ErrorIs(t, applyErr, migrate.ErrEnumValueAcknowledgement)
+
+			dry := newMigrateCmd(url, create)
+			acknowledge(dry)
+			dry.DryRun = true
+			dryErr := dry.run(t.Context(), &strings.Builder{})
+			require.ErrorIs(t, dryErr, migrate.ErrEnumValueAcknowledgement)
+			assert.Equal(t, applyErr.Error(), dryErr.Error(), "the dry run must end in the apply's error")
+		})
+	}
+}
+
 // A rewrite-requiring type change dry-runs, with the route opened, to the
 // copy-and-swap backend as executable — the route the real run takes — and nothing executes: the
 // live column type is untouched.
@@ -118,7 +168,7 @@ func TestMigrateDryRunRoutesRewriteWithoutExecuting(t *testing.T) {
 	_, err = pool.Exec(t.Context(), fmt.Sprintf("CREATE TABLE %s.t (id int PRIMARY KEY)", schema))
 	require.NoError(t, err)
 
-	report := copySwapDryRunPlan(t, url, fmt.Sprintf("ALTER TABLE %s.t ALTER COLUMN id TYPE bigint", schema))
+	report := copySwapDryRunPlan(t, url, schema+".t", fmt.Sprintf("ALTER TABLE %s.t ALTER COLUMN id TYPE bigint", schema))
 	assert.Equal(t, router.DispositionExecute, report.Disposition)
 	require.Len(t, report.Statements, 1)
 	st := report.Statements[0]
@@ -206,7 +256,7 @@ func TestMigrateDryRunRoutesTimestamptzToTimestampAsRewrite(t *testing.T) {
 	)`, schema))
 	require.NoError(t, err)
 
-	report := copySwapDryRunPlan(t, url, fmt.Sprintf("ALTER TABLE %s.t ALTER COLUMN ts TYPE timestamp(3)", schema))
+	report := copySwapDryRunPlan(t, url, schema+".t", fmt.Sprintf("ALTER TABLE %s.t ALTER COLUMN ts TYPE timestamp(3)", schema))
 	assert.Equal(t, router.DispositionExecute, report.Disposition)
 	require.Len(t, report.Statements, 1)
 	st := report.Statements[0]
@@ -236,7 +286,7 @@ func TestMigrateDryRunRoutesCollatedColumnRetypeAsRewrite(t *testing.T) {
 	_, err = pool.Exec(t.Context(), fmt.Sprintf(`CREATE INDEX t_c ON %s.t (c)`, schema))
 	require.NoError(t, err)
 
-	report := copySwapDryRunPlan(t, url, fmt.Sprintf("ALTER TABLE %s.t ALTER COLUMN c TYPE varchar(100)", schema))
+	report := copySwapDryRunPlan(t, url, schema+".t", fmt.Sprintf("ALTER TABLE %s.t ALTER COLUMN c TYPE varchar(100)", schema))
 	require.Len(t, report.Statements, 1)
 	st := report.Statements[0]
 	assert.Equal(t, planner.RouteCopyAndSwap, st.Route)

@@ -31,7 +31,7 @@ func TestAdmitStoppedRunNamesAnUnqualifiedStatementQualified(t *testing.T) {
 		ALTER TABLE orders
 			DROP COLUMN note`)
 	require.NoError(t, err)
-	v, refused, err := AdmitStoppedRun(t.Context(), f.pool, drop, f.schema, "orders")
+	v, refused, err := AdmitStoppedRun(t.Context(), f.pool, drop, f.schema, "orders", Options{})
 	require.NoError(t, err)
 	require.True(t, refused)
 	f.requireStoppedRunRefusal(t, v)
@@ -39,6 +39,34 @@ func TestAdmitStoppedRunNamesAnUnqualifiedStatementQualified(t *testing.T) {
 	require.NoError(t, err, v.Statement)
 	assert.Equal(t, f.schema, named.Schema(), v.Statement)
 	assert.Equal(t, "orders", named.Table(), v.Statement)
+}
+
+// Under the restart acknowledgement Run discards the stopped run on orders
+// instead of refusing another statement over it, so the dry run's forecast
+// of
+//
+//	ALTER TABLE orders ALTER COLUMN qty TYPE numeric
+//
+// with the same acknowledgement is not refused either, while without it the
+// same statement meets the stopped run.
+func TestAdmitStoppedRunIsLiftedByTheRestartAcknowledgement(t *testing.T) {
+	f := newCopySwapFixture(t)
+	f.createOrders(t)
+	f.stopRetypeAtVerifying(t)
+	retype, err := statement.ParseOne(`
+		ALTER TABLE orders
+			ALTER COLUMN qty TYPE numeric`)
+	require.NoError(t, err)
+
+	_, refused, err := AdmitStoppedRun(t.Context(), f.pool, retype, f.schema, "orders", Options{})
+	require.NoError(t, err)
+	require.True(t, refused, "without the acknowledgement another statement meets the stopped run")
+
+	restart := Options{}
+	restart.CopySwap.Restart = f.schema + ".orders"
+	_, refused, err = AdmitStoppedRun(t.Context(), f.pool, retype, f.schema, "orders", restart)
+	require.NoError(t, err)
+	assert.False(t, refused, "the run discards the stopped run under --restart, so the dry run does not refuse")
 }
 
 // A desired plan whose first statement is the stopped retype,
@@ -88,7 +116,7 @@ func TestStoppedRunChecksRefuseOverARowOfAnotherFormat(t *testing.T) {
 		ALTER TABLE {schema}.orders
 			DROP COLUMN note`))
 	require.NoError(t, err)
-	v, refused, err := AdmitStoppedRun(t.Context(), f.pool, drop, f.schema, "orders")
+	v, refused, err := AdmitStoppedRun(t.Context(), f.pool, drop, f.schema, "orders", Options{})
 	require.NoError(t, err)
 	require.True(t, refused, "alter")
 	f.requireStoppedRunRefusal(t, v)

@@ -10,6 +10,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -78,6 +79,13 @@ ALTER DEFAULT PRIVILEGES FOR ROLE %s IN SCHEMA %s GRANT SELECT, INSERT, UPDATE, 
 			t.Logf("revoke default privileges for %s: %v", owner, err)
 		}
 	})
+	// The plan builds the desired table in a scratch schema as the engine
+	// role itself, so the engine role holds what every plan needs: USAGE on
+	// the target schema and CREATE on the database.
+	_, err = admin.Exec(t.Context(), fmt.Sprintf("GRANT USAGE ON SCHEMA %s TO %s",
+		pgx.Identifier{schema}.Sanitize(), pgx.Identifier{engineRole}.Sanitize()))
+	require.NoError(t, err)
+	grantPlanPrivilege(t, admin, engineRole)
 	u, err := url.Parse(serverURL)
 	require.NoError(t, err)
 	u.User = url.UserPassword(engineRole, password)
@@ -101,7 +109,7 @@ CREATE INDEX t_value_idx ON t (value);`)
 	opts.CreateOwner = owner
 	res, err := migrate.RunDesired(t.Context(), engine, migrate.DesiredRequest{Schema: schema, Desired: desired}, opts)
 	require.NoError(t, err)
-	assert.Equal(t, verdict.OutcomeExecuted, res.Outcome)
+	assert.Equal(t, verdict.OutcomeExecuted, res.Outcome, "%s: %s", res.Reason, res.Detail)
 	require.Len(t, res.Verdicts, 2)
 	for _, relation := range []string{"t", "t_id_seq", "t_pkey", "t_value_idx"} {
 		var actual string
@@ -324,6 +332,7 @@ CREATE INDEX t_v_idx ON t (v);`
 		_, err := pool.Exec(t.Context(), fmt.Sprintf("GRANT USAGE ON SCHEMA %s TO %s",
 			schema, pgx.Identifier{role}.Sanitize()))
 		require.NoError(t, err)
+		grantPlanPrivilege(t, pool, role)
 		u, err := url.Parse(serverURL)
 		require.NoError(t, err)
 		u.User = url.UserPassword(role, password)
@@ -468,37 +477,27 @@ CREATE INDEX t_v_idx ON t (v);`
 		assert.Empty(t, res.Plan.Statements, "a clean greenfield create converges on its second run")
 	})
 
-	t.Run("a failed index build keeps the created table and discloses the prefix", func(t *testing.T) {
-		// An index on a column the table does not have passes admission
-		// (shape and target) and the claimed-name probe (the name is free),
-		// so the create path commits the CREATE TABLE and fails on the
-		// index step — committed-prefix semantics, disclosed by the
-		// verdicts: the executed create, then the failed build with the
-		// failing plan statement named.
+	t.Run("an index the server rejects is refused at plan and creates nothing", func(t *testing.T) {
+		// An index on a column the table does not have passes the create
+		// path's shape checks, but the plan builds the desired table on the
+		// scratch schema first, where the server rejects the index, so the
+		// plan is refused and the CREATE TABLE never runs.
 		schema := testutil.NewSchema(t, pool)
 		res, err := migrate.RunDesired(t.Context(), pool,
 			migrate.DesiredRequest{Schema: schema, Desired: parseDesired(t, `
 				CREATE TABLE t (id int PRIMARY KEY, v text);
 				CREATE INDEX t_missing_idx ON t (missing);`)}, runOptions())
-		require.Error(t, err, "a mid-plan execution failure returns the failed result with the error")
-		assert.Equal(t, verdict.OutcomeFailed, res.Outcome)
-		require.Len(t, res.Verdicts, 2, "the committed create and the failed index build")
-		assert.Equal(t, verdict.OutcomeExecuted, res.Verdicts[0].Outcome)
-		assert.Contains(t, res.Verdicts[0].Statement, "CREATE TABLE")
-		assert.Equal(t, verdict.OutcomeFailed, res.Verdicts[1].Outcome)
-		assert.Equal(t, string(executor.CodeExecutionFailed), res.Verdicts[1].Code)
-		assert.Contains(t, res.Verdicts[1].Statement, "t_missing_idx",
-			"the failed verdict names the plan statement that failed, not the one before it")
-		assert.Equal(t, "42703", res.Verdicts[1].SQLState, "the verdict carries the server's SQLSTATE")
-		assert.Equal(t, `column "missing" does not exist`, res.Verdicts[1].ServerError)
-		assert.Contains(t, res.Detail, "planned statement 2 of 2 failed",
-			"the disclosure counts the committed prefix")
+		require.NoError(t, err, "a statement the server rejects at plan is a refusal, not an error")
+		assert.Equal(t, verdict.OutcomeRefused, res.Outcome)
+		assert.Equal(t, verdict.ReasonUnsupportedStatement, res.Reason)
+		assert.Contains(t, res.Detail, `column "missing" does not exist`)
+		assert.Empty(t, res.Verdicts, "nothing was attempted")
 
 		var exists bool
 		require.NoError(t, pool.QueryRow(t.Context(),
 			`SELECT EXISTS (SELECT 1 FROM information_schema.tables
 			 WHERE table_schema = $1 AND table_name = 't')`, schema).Scan(&exists))
-		assert.True(t, exists, "the committed CREATE TABLE stays committed")
+		assert.False(t, exists, "the refused plan must not create the table")
 	})
 
 	t.Run("a check the rows break fails validation and names the server error", func(t *testing.T) {
@@ -933,4 +932,23 @@ func TestRunDesiredRetypeKeepsAPulledCollation(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, verdict.OutcomeExecuted, res.Outcome)
 	assert.Empty(t, res.Plan.Statements, "the converged table plans no statements")
+}
+
+// grantPlanPrivilege grants a role CREATE on the current database, which
+// every declarative plan needs for its scratch schema, and revokes it before
+// the role is dropped: cleanups run in reverse, so a role made before this
+// call outlives the revoke.
+func grantPlanPrivilege(t *testing.T, admin *pgxpool.Pool, role string) {
+	t.Helper()
+	var database string
+	require.NoError(t, admin.QueryRow(t.Context(), "SELECT pg_catalog.current_database()").Scan(&database))
+	target := pgx.Identifier{database}.Sanitize() + " TO " + pgx.Identifier{role}.Sanitize()
+	_, err := admin.Exec(t.Context(), "GRANT CREATE ON DATABASE "+target)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		revoke := "REVOKE CREATE ON DATABASE " + pgx.Identifier{database}.Sanitize() + " FROM " + pgx.Identifier{role}.Sanitize()
+		if _, err := admin.Exec(context.WithoutCancel(t.Context()), revoke); err != nil {
+			t.Logf("revoke CREATE on database %s from %s: %v", database, role, err)
+		}
+	})
 }

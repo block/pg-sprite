@@ -445,18 +445,26 @@ CREATE UNIQUE INDEX events_name_key ON events (name);
 		{Kind: schemadiff.AdvisoryInvalidIndexRebuild, Index: "events_name_key"},
 	}, schemadiff.Advisories(live, want), "the non-destructive create is accompanied by the advisory that completing it removes the leftover")
 
-	// A baseline pulled from the table renders the leftover like any other
-	// index and materializes it valid, so the round trip diffs to exactly
-	// the rebuild.
+	// A baseline pulled from the table leaves the leftover out, since the
+	// table does not deliver it, and names it as an unfinished build. The
+	// round trip diffs to nothing, and the advisory still names the entry.
 	rendered, err := schemadiff.Render(live)
 	require.NoError(t, err)
+	assert.NotContains(t, rendered, "events_name_key")
+	unfinished := schemadiff.UnfinishedBuilds(live)
+	require.Len(t, unfinished, 1)
+	assert.Equal(t, "events_name_key", unfinished[0].Name)
+	assert.True(t, unfinished[0].Unique())
 	baselineDS, err := statement.ParseDesired(rendered)
 	require.NoError(t, err)
 	baseline, err := schemadiff.IntrospectDesired(t.Context(), pool, schema, baselineDS)
 	require.NoError(t, err)
 	roundTrip, err := schemadiff.Diff(schema, live, baseline)
 	require.NoError(t, err)
-	assert.Equal(t, changes, roundTrip, "the pulled baseline re-diffs to the rebuild and nothing else")
+	assert.Empty(t, roundTrip, "the pulled baseline declares what the table delivers")
+	assert.Equal(t, []schemadiff.Advisory{
+		{Kind: schemadiff.AdvisoryInvalidIndexUndeclared, Index: "events_name_key"},
+	}, schemadiff.Advisories(live, baseline), "the empty round trip still names the leftover it leaves in place")
 
 	// The planned create cannot run against the occupied name: the server
 	// rejects it as a duplicate relation. That is the executor's cue to

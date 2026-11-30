@@ -47,6 +47,26 @@ type Request struct {
 	// schemadiff.DesiredOptions). Empty refuses every such reference with
 	// schemadiff.ErrForeignKeySchemaNotAllowed.
 	ForeignKeySchemas []string
+	// NewEnumTypes are the enum types the same change creates in Schema
+	// before this table's statements run, so a column of a type the change
+	// also creates plans against it; see schemadiff.DesiredOptions.NewEnumTypes.
+	// Plan refuses a listed name that Schema already holds, as a type or a
+	// table's row type, since planning against the listed type would hide
+	// the live one. It is for a caller that plans several files of one
+	// change together: pg-sprite's own diff and migrate take one file at a
+	// time, and an enum type file runs before the table file that uses it.
+	NewEnumTypes []statement.DesiredEnumType
+	// NewTables are the tables the same change creates in Schema, each
+	// parsed from its own desired file, so a foreign key to a table the
+	// change also creates plans against it; see
+	// schemadiff.DesiredOptions.NewTables. The change must create the
+	// tables Plan reaches from Desired before Desired's own statements run,
+	// in the order statement.ReferencedNewTables gives. Plan refuses a
+	// table it reaches that Schema already holds, since planning against
+	// the listed file would hide the live table, and a foreign key cycle
+	// among them. Like NewEnumTypes, it is for a caller that plans several
+	// files of one change together.
+	NewTables []statement.DesiredSchema
 }
 
 // Plan derives the ordered, classified, and routed convergence plan for the
@@ -71,12 +91,20 @@ func Plan(ctx context.Context, pool *pgxpool.Pool, req Request) (plan.Report, er
 	if ds.Table() == "" {
 		return plan.Report{}, errors.New("plan desired schema: desired state names no table")
 	}
-	desiredOpts := schemadiff.DesiredOptions{ForeignKeySchemas: req.ForeignKeySchemas}
+	for _, enumType := range req.NewEnumTypes {
+		if _, err := preflight.CheckTypeAbsent(ctx, pool, req.Schema, enumType.Name()); err != nil {
+			return plan.Report{}, fmt.Errorf("plan desired schema: new enum type %s cannot be created: %w", enumType.Name(), err)
+		}
+	}
+	newTables, err := reachedNewTables(ctx, pool, req.Schema, ds, req.NewTables)
+	if err != nil {
+		return plan.Report{}, err
+	}
+	desiredOpts := schemadiff.DesiredOptions{ForeignKeySchemas: req.ForeignKeySchemas, NewEnumTypes: req.NewEnumTypes, NewTables: newTables}
 
 	report := plan.NewReport(plan.SourceDiff)
 	report.Schema = req.Schema
 	report.Table = ds.Table()
-	var err error
 	if report.ServerVersion, err = dbconn.ServerVersion(ctx, pool); err != nil {
 		return plan.Report{}, err
 	}
@@ -100,18 +128,25 @@ func Plan(ctx context.Context, pool *pgxpool.Pool, req Request) (plan.Report, er
 				return plan.Report{}, err
 			}
 		}
-		// A new table's foreign keys reference tables that must already
-		// exist, in the target schema or in another schema the request
-		// lets the plan reach. Building the desired table in the
-		// scratch schema checks each one, so planning refuses a missing or
-		// unreadable table, and one whose referenced columns the role cannot
-		// reference, instead of leaving the create to fail.
-		if len(ds.ReferencedTables()) > 0 || len(ds.ForeignReferencedTables()) > 0 {
+		// The desired table is built in the scratch schema before the plan
+		// is reported, so the server refuses at plan time whatever it would
+		// refuse at the create, and nothing runs: a type that does not
+		// exist, such as an enum type the same change creates, a referenced
+		// table that is missing or unreadable, a referenced column the role
+		// cannot reference, or something used in an extension schema that is
+		// not an extension's own object. A file whose create shape is
+		// refused below is not built: the refusal names its cause, and
+		// building a PARTITION OF would lock the live parent.
+		shapeRefused, err := refusesACreateShape(req.Schema, ds)
+		if err != nil {
+			return plan.Report{}, err
+		}
+		if !shapeRefused {
 			desired, err := schemadiff.IntrospectDesiredWith(ctx, pool, req.Schema, ds, desiredOpts)
 			if err != nil {
 				return plan.Report{}, err
 			}
-			if err := requireReferencesForCreatedKeys(ctx, pool, req.Schema, desired); err != nil {
+			if err := requireReferencesForCreatedKeys(ctx, pool, req.Schema, desired, newTables); err != nil {
 				return plan.Report{}, err
 			}
 		}
@@ -134,14 +169,14 @@ func Plan(ctx context.Context, pool *pgxpool.Pool, req Request) (plan.Report, er
 		if changes, facts.NotNullHelpers, err = resumeNotNullHelpers(ctx, pool, ds.Table(), changes); err != nil {
 			return plan.Report{}, err
 		}
-		if err := requireReferencesForAddedKeys(ctx, pool, req.Schema, changes); err != nil {
+		if err := requireReferencesForAddedKeys(ctx, pool, req.Schema, changes, newTables); err != nil {
 			return plan.Report{}, err
 		}
 		// The diff never drops an unfinished index build; the report
 		// carries each one it saw so an empty or non-destructive plan does
 		// not read as a clean table.
 		report.Advisories = schemadiff.Advisories(live, desired)
-		if facts.AddColumnProofs, err = addColumnProofs(ctx, pool, req.Schema, ds.Table(), changes); err != nil {
+		if facts.AddColumnProofs, err = addColumnProofs(ctx, pool, req.Schema, ds.Table(), changes, req.NewEnumTypes); err != nil {
 			return plan.Report{}, err
 		}
 		if addsAColumn(changes) {
@@ -149,7 +184,7 @@ func Plan(ctx context.Context, pool *pgxpool.Pool, req Request) (plan.Report, er
 				return plan.Report{}, err
 			}
 		}
-		if facts.NullFilledColumns, err = nullFilledColumns(ctx, pool, req.Schema, ds.Table(), changes, facts.ColumnTypes); err != nil {
+		if facts.NullFilledColumns, err = nullFilledColumns(ctx, pool, req.Schema, ds.Table(), changes, facts.ColumnTypes, req.NewEnumTypes); err != nil {
 			return plan.Report{}, err
 		}
 		if facts.ColumnLimitReached, facts.ColumnNumbers, err = columnLimitReached(ctx, pool, req.Schema, ds.Table(), changes, facts.ColumnTypes); err != nil {
@@ -165,6 +200,7 @@ func Plan(ctx context.Context, pool *pgxpool.Pool, req Request) (plan.Report, er
 			facts.ViewReaders = deps.ViewReaders
 			facts.DependentPolicies, facts.DropDependentPolicies, facts.OwnDependentPolicies = deps.Policies.Tree, deps.Policies.Drop, deps.Policies.Own
 			facts.DependentTriggers = planner.ColumnDependents(deps.Triggers)
+			facts.DependentRules = planner.ColumnDependents(deps.Rules)
 			facts.TriggerReads = planner.ColumnDependents(deps.TriggerReads)
 			facts.UncheckedTriggers = planner.ColumnDependents(deps.UncheckedTriggers)
 			facts.DependentPublications = planner.ColumnDependents(deps.Publications)
@@ -238,6 +274,21 @@ func Plan(ctx context.Context, pool *pgxpool.Pool, req Request) (plan.Report, er
 	return report, nil
 }
 
+// refusesACreateShape reports whether the create path refuses any statement
+// of a new table's desired file for its shape (executor.CreateShapeRefusals).
+func refusesACreateShape(schema string, ds statement.DesiredSchema) (bool, error) {
+	refused, err := executor.CreateShapeRefusals(schema, ds)
+	if err != nil {
+		return false, err
+	}
+	for _, r := range refused {
+		if r != nil {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 // refusePublishedWithoutKey refuses the CREATE TABLE of a new permanent
 // table that declares no primary key while a publication publishes the
 // updates or deletes of every new table in its schema. The table would be
@@ -303,12 +354,45 @@ func routePartitionedTarget(report *plan.Report, serverMajor int) error {
 	return plan.RoutePartitionedParent(report, serverMajor)
 }
 
+// reachedNewTables returns the tables in newTables that desired's foreign
+// keys reach, in the order the change creates them, after proving that
+// schema holds none of them yet.
+func reachedNewTables(ctx context.Context, pool *pgxpool.Pool, schema string, desired statement.DesiredSchema, newTables []statement.DesiredSchema) ([]statement.DesiredSchema, error) {
+	reached, err := statement.ReferencedNewTables(desired, newTables)
+	if err != nil {
+		return nil, fmt.Errorf("plan desired schema: order the new tables %s references: %w", desired.Table(), err)
+	}
+	for _, nt := range reached {
+		if _, err := preflight.CheckTableAbsent(ctx, pool, schema, nt.Table()); err != nil {
+			return nil, fmt.Errorf("plan desired schema: new table %s that %s references cannot be created: %w", nt.Table(), desired.Table(), err)
+		}
+	}
+	return reached, nil
+}
+
+// referencesNewTable reports whether ref names one of the tables the change
+// creates. The role that creates a table owns it, so a key to it needs no
+// REFERENCES grant, and the table is not there to check yet.
+func referencesNewTable(ref schemadiff.ForeignKeyReference, newTables []statement.DesiredSchema) bool {
+	if ref.Schema != "" {
+		return false
+	}
+	return slices.ContainsFunc(newTables, func(nt statement.DesiredSchema) bool { return nt.Table() == ref.Table })
+}
+
+// referencesTableTheChangeCreates reports whether ref names the new table
+// itself, or another table the change creates.
+func referencesTableTheChangeCreates(ref schemadiff.ForeignKeyReference, table string, newTables []statement.DesiredSchema) bool {
+	return (ref.Schema == "" && ref.Table == table) || referencesNewTable(ref, newTables)
+}
+
 // requireReferencesForAddedKeys checks the REFERENCES privilege for each
 // foreign key the plan adds to the live table. A key the plan leaves alone,
-// or only validates, needs no such check.
-func requireReferencesForAddedKeys(ctx context.Context, pool *pgxpool.Pool, schema string, changes []schemadiff.Change) error {
+// or only validates, needs no such check, nor does a key to a table the
+// change creates.
+func requireReferencesForAddedKeys(ctx context.Context, pool *pgxpool.Pool, schema string, changes []schemadiff.Change, newTables []statement.DesiredSchema) error {
 	for _, change := range changes {
-		if change.References == nil {
+		if change.References == nil || referencesNewTable(*change.References, newTables) {
 			continue
 		}
 		if err := schemadiff.RequireReferencesPrivilege(ctx, pool, schema, *change.References); err != nil {
@@ -320,10 +404,11 @@ func requireReferencesForAddedKeys(ctx context.Context, pool *pgxpool.Pool, sche
 
 // requireReferencesForCreatedKeys checks the REFERENCES privilege for each
 // foreign key a new table declares to another table. A key to the new table
-// itself needs none, since the role creating the table owns it.
-func requireReferencesForCreatedKeys(ctx context.Context, pool *pgxpool.Pool, schema string, desired schemadiff.Model) error {
+// itself, or to another table the change creates, needs none, since the
+// role creating the table owns it.
+func requireReferencesForCreatedKeys(ctx context.Context, pool *pgxpool.Pool, schema string, desired schemadiff.Model, newTables []statement.DesiredSchema) error {
 	for _, con := range desired.Constraints {
-		if con.References == nil || (con.References.Schema == "" && con.References.Table == desired.Table) {
+		if con.References == nil || referencesTableTheChangeCreates(*con.References, desired.Table, newTables) {
 			continue
 		}
 		if err := schemadiff.RequireReferencesPrivilege(ctx, pool, schema, *con.References); err != nil {
@@ -428,14 +513,15 @@ func addsAColumn(changes []schemadiff.Change) bool {
 }
 
 // addColumnProofs has the server prove, for every column the changes add
-// to the live table, whether adding it rewrites the table.
-func addColumnProofs(ctx context.Context, pool *pgxpool.Pool, schema, table string, changes []schemadiff.Change) (map[string]statement.AddColumnProof, error) {
+// to the live table, whether adding it rewrites the table. newEnumTypes are the enum types
+// the same change creates, which a column may use.
+func addColumnProofs(ctx context.Context, pool *pgxpool.Pool, schema, table string, changes []schemadiff.Change, newEnumTypes []statement.DesiredEnumType) (map[string]statement.AddColumnProof, error) {
 	var proofs map[string]statement.AddColumnProof
 	for _, ch := range changes {
 		if ch.Kind != schemadiff.ChangeAddColumn {
 			continue
 		}
-		proven, err := preflight.AddColumnRewrites(ctx, pool, schema, table, ch.SQL)
+		proven, err := preflight.AddColumnRewrites(ctx, pool, schema, table, ch.SQL, newEnumTypes...)
 		if err != nil {
 			return nil, err
 		}
@@ -453,7 +539,8 @@ func addColumnProofs(ctx context.Context, pool *pgxpool.Pool, schema, table stri
 // NULL in (preflight.AddColumnFillsNull, then preflight.TableHasRows once
 // for all of them). columns are the table's live columns; a column an
 // earlier change drops is a new column again when a later change adds it.
-func nullFilledColumns(ctx context.Context, pool *pgxpool.Pool, schema, table string, changes []schemadiff.Change, columns map[string]string) (map[string]bool, error) {
+// newEnumTypes are the enum types the same change creates.
+func nullFilledColumns(ctx context.Context, pool *pgxpool.Pool, schema, table string, changes []schemadiff.Change, columns map[string]string, newEnumTypes []statement.DesiredEnumType) (map[string]bool, error) {
 	present := maps.Clone(columns)
 	fills := map[string]bool{}
 	for _, ch := range changes {
@@ -470,7 +557,7 @@ func nullFilledColumns(ctx context.Context, pool *pgxpool.Pool, schema, table st
 		if len(candidates) == 0 {
 			continue
 		}
-		filled, err := preflight.AddColumnFillsNull(ctx, pool, schema, table, ch.SQL, candidates)
+		filled, err := preflight.AddColumnFillsNull(ctx, pool, schema, table, ch.SQL, candidates, newEnumTypes...)
 		if err != nil {
 			return nil, err
 		}

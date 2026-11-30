@@ -92,8 +92,12 @@ func (f *partitionedFKFlow) resolve(ctx context.Context) error {
 		if err := q.QueryRow(ctx, `SELECT pg_catalog.current_setting('server_version_num')::pg_catalog.int4`).Scan(&versionNum); err != nil {
 			return fmt.Errorf("read server_version_num: %w", err)
 		}
-		major := versionNum / 10000
-		if major >= partitionedFKNotValidMajor {
+		major := serverMajorOf(versionNum)
+		// A route that read the server version, or called
+		// NeedsPartitionedForeignKeyBuild, has already sent such a server's
+		// foreign key to the ordinary steps; this is the build's own check,
+		// for a caller that did not.
+		if !partitionedFKBuildNeeded(major) {
 			return fmt.Errorf("%w: PostgreSQL %d; add %s with ADD FOREIGN KEY ... NOT VALID, then VALIDATE CONSTRAINT",
 				ErrPartitionedForeignKeyNotValidSupported, major, f.req.spec.name)
 		}
