@@ -885,11 +885,15 @@ CONSTRAINT` that removes it, and an operator runs it unless the table turns out 
 Everything else a stop leaves stays on the new table, and **running the same statement again
 resumes from it**: the bound proof (a `CHECK` named `pgsprite_attach_bound_...`, enforced for new
 rows, refusing only rows the attach would refuse), the parent's `CHECK`s and `NOT NULL`s, the
-`NOT NULL` helper (a `CHECK` named `pgsprite_attach_notnull_...`, enforced for new rows, which the
-rerun uses or drops), the built indexes and key constraints, and the validated foreign keys. The
-helper's name is derived from the columns it covers, so a helper left before the parent's
-`NOT NULL` columns changed is not the rerun's and stays for an operator to drop; one-column
-helpers an older release left are dropped. A rerun that finds the table already attached drops
+`NOT NULL` helper (a `CHECK` named `pgsprite_attach_notnull_...`, enforced for new rows in every
+column it covers from the moment it is added, which the rerun uses or drops), the built indexes
+and key constraints, and the validated foreign keys. One helper covers every `NOT NULL` column, so
+the step runs one `ADD` and one `VALIDATE` for all of them, then each column's `SET NOT NULL`,
+then one `DROP`. The helper's name is derived from the columns it covers, so a helper left before
+the parent's `NOT NULL` columns changed is not the rerun's proof; the rerun drops it once every
+column is `NOT NULL`, with any one-column helpers an older release left. A run stopped on that
+older release validates once more on this one, because its one-column helpers cannot prove the
+combined `CHECK`. A rerun that finds the table already attached drops
 any proof still there and reports each as a `dropped` step.
 
 | Outcome | Persists | Retry | Orchestrator action |

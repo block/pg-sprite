@@ -201,9 +201,9 @@ func checkAction(a attachProofAction) attachConstraintAction {
 //
 // The helper's name is derived from the columns it covers, so a helper a
 // stopped run left for another set of columns, because the parent's NOT
-// NULL columns changed before the rerun, is not this one: it is neither
-// used nor dropped, and stays on the table under its derived
-// pgsprite_attach_notnull_ name for an operator to drop.
+// NULL columns changed before the rerun, is not this one: it is not used as
+// the proof, and is dropped with the one-column helpers of an older release
+// once every column is NOT NULL (dropLeftAttachHelpers).
 func ensureAttachNotNulls(ctx context.Context, pool *pgxpool.Pool, tx briefTx, table attachTable, columns []string, b ValidateBudget,
 	holderWait time.Duration, tracker *progress.Tracker, started attachProofStatementStarted) ([]attachConstraintResult, error) {
 	read := make([]attachColumn, len(columns))
@@ -220,16 +220,22 @@ func ensureAttachNotNulls(ctx context.Context, pool *pgxpool.Pool, tx briefTx, t
 	results := make([]attachConstraintResult, 0, len(columns))
 	helper, covered := attachNotNullHelper(table, read)
 	if !covered {
-		// Every column is a composite one already NOT NULL: there is nothing
-		// to set and no helper to drop.
+		// No column, or every column a composite one already NOT NULL: there
+		// is nothing to set, and only a helper an earlier run left to drop.
 		for _, column := range columns {
 			results = append(results, attachConstraintResult{column: column, action: attachConstraintFound})
 		}
-		return results, nil
+		return results, dropLeftAttachHelpers(ctx, pool, tx, table, holderWait, tracker, started)
 	}
-	if slices.ContainsFunc(read, func(c attachColumn) bool { return !c.notNull }) {
+	var nullable []string
+	for i, column := range columns {
+		if !read[i].notNull {
+			nullable = append(nullable, column)
+		}
+	}
+	if len(nullable) > 0 {
 		if _, err := ensureAttachProof(ctx, pool, helper, b, holderWait, tracker, started); err != nil {
-			return nil, fmt.Errorf("prove columns %v of %s hold no NULL: %w", columns, table.qualified(), err)
+			return nil, fmt.Errorf("prove columns %q of %s hold no NULL: %w", nullable, table.qualified(), err)
 		}
 	}
 	for i, column := range columns {
@@ -245,13 +251,62 @@ func ensureAttachNotNulls(ctx context.Context, pool *pgxpool.Pool, tx briefTx, t
 	if err := dropAttachHelper(ctx, pool, tx, helper, holderWait, tracker, started); err != nil {
 		return results, fmt.Errorf("drop the NOT NULL helper of %s: %w", table.qualified(), err)
 	}
-	for _, perColumn := range attachPerColumnHelpers(table, read) {
-		if err := dropAttachHelper(ctx, pool, tx, perColumn, holderWait, tracker, started); err != nil {
-			return results, fmt.Errorf("drop the NOT NULL helper of %s: %w", table.qualified(), err)
-		}
+	if err := dropLeftAttachHelpers(ctx, pool, tx, table, holderWait, tracker, started); err != nil {
+		return results, err
 	}
 	return results, nil
 }
+
+// dropLeftAttachHelpers drops every not-null helper an earlier run left on
+// the table for another set of columns: one stopped before the parent's NOT
+// NULL columns changed, or a one-column helper of an older release. Each
+// would go on refusing a NULL in a column the parent may allow. A CHECK is
+// taken for a helper only when its name is the one the step derives from its
+// expression, so a constraint the step did not add is never dropped. It runs
+// once every column the parent requires is NOT NULL, so no helper is still
+// needed as a proof.
+func dropLeftAttachHelpers(ctx context.Context, pool *pgxpool.Pool, tx briefTx, table attachTable,
+	holderWait time.Duration, tracker *progress.Tracker, started attachProofStatementStarted) error {
+	var left []attachProof
+	err := tx.read(ctx, "list the NOT NULL helpers left on "+table.qualified(), func(ctx context.Context, q querier) error {
+		left = nil
+		rows, err := q.Query(ctx, attachNotNullHelpersSQL, table.oid, attachProofNamePrefix+string(attachProofNotNull)+"_")
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var name, expr string
+			if err := rows.Scan(&name, &expr); err != nil {
+				return err
+			}
+			if helper := table.proof(attachProofNotNull, expr, ""); helper.name() == name {
+				left = append(left, helper)
+			}
+		}
+		return rows.Err()
+	})
+	if err != nil {
+		return fmt.Errorf("list the NOT NULL helpers left on %s: %w", table.qualified(), err)
+	}
+	for _, helper := range left {
+		if err := dropAttachHelper(ctx, pool, tx, helper, holderWait, tracker, started); err != nil {
+			return fmt.Errorf("drop the NOT NULL helper %s left on %s: %w", helper.name(), table.qualified(), err)
+		}
+	}
+	return nil
+}
+
+// attachNotNullHelpersSQL lists the table's CHECKs whose name starts with
+// the not-null helper's prefix, with their expressions as the server prints
+// them, in name order. Every relation, operator, and function is
+// pg_catalog-qualified (CO-9).
+const attachNotNullHelpersSQL = `SELECT conname::pg_catalog.text, pg_catalog.pg_get_expr(conbin, conrelid)
+	  FROM pg_catalog.pg_constraint
+	 WHERE conrelid OPERATOR(pg_catalog.=) $1
+	   AND contype OPERATOR(pg_catalog.=) 'c'
+	   AND pg_catalog.starts_with(conname::pg_catalog.text, $2)
+	 ORDER BY conname`
 
 // attachNotNullHelper is the helper CHECK for the columns: the AND of each
 // column's IS NOT NULL, in the parent's column order, as the server prints
@@ -272,22 +327,6 @@ func attachNotNullHelper(table attachTable, columns []attachColumn) (attachProof
 	default:
 		return table.proof(attachProofNotNull, "("+strings.Join(terms, " AND ")+")", ""), true
 	}
-}
-
-// attachPerColumnHelpers is the one-column helper CHECK of each column the
-// shared helper covers, which an older release added in its place; the step
-// drops any it finds. With one column the shared helper is that column's,
-// already dropped, so there are none.
-func attachPerColumnHelpers(table attachTable, columns []attachColumn) []attachProof {
-	terms := attachNotNullTerms(columns)
-	if len(terms) < 2 {
-		return nil
-	}
-	helpers := make([]attachProof, 0, len(terms))
-	for _, term := range terms {
-		helpers = append(helpers, table.proof(attachProofNotNull, term, ""))
-	}
-	return helpers
 }
 
 // attachNotNullTerms is each non-composite column's IS NOT NULL, as the

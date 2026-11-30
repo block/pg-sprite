@@ -1,6 +1,7 @@
 package executor
 
 import (
+	"slices"
 	"strings"
 	"testing"
 
@@ -190,7 +191,8 @@ func TestEnsureAttachConstraintsResumesFromWhereAStopLeftTheHelper(t *testing.T)
 // and shipped's, NOT VALID. Each is named from its one column's expression,
 // which the step derives again and compares, so it is recognized as the
 // step's own: the run adds the shared helper for the columns, and once every
-// column is NOT NULL it drops the shared helper and the two per-column ones.
+// column is NOT NULL it drops the shared helper and then the two per-column
+// ones, in name order.
 func TestEnsureAttachConstraintsDropsPerColumnHelpersAnOlderReleaseLeft(t *testing.T) {
 	withAttachProofServer(t, func(t *testing.T, newFixture func(t *testing.T) attachProofFixture) {
 		f := newFixture(t)
@@ -203,6 +205,8 @@ func TestEnsureAttachConstraintsDropsPerColumnHelpersAnOlderReleaseLeft(t *testi
 		f.exec(t, `ALTER TABLE %[1]s.shipments_2027
 			ADD CONSTRAINT `+pgx.Identifier{shippedHelper.name()}.Sanitize()+` CHECK (shipped IS NOT NULL) NOT VALID`)
 		helper := table.proof(attachProofNotNull, shipmentsHelperExpr, "")
+		older := []attachProof{idHelper, shippedHelper}
+		slices.SortFunc(older, func(a, b attachProof) int { return strings.Compare(a.name(), b.name()) })
 
 		var ran []ranStatement
 		_, err := ensureAttachConstraints(t.Context(), f.pool, parent, table, attachProofTestBudget, 0, nil, recordStatements(&ran))
@@ -213,8 +217,8 @@ func TestEnsureAttachConstraintsDropsPerColumnHelpersAnOlderReleaseLeft(t *testi
 			{op: progress.OperationBrief, sql: setNotNullSQL(f, "shipments_2027", "shipped")},
 			{op: progress.OperationBrief, sql: setNotNullSQL(f, "shipments_2027", "Carrier Code")},
 			{op: progress.OperationBrief, sql: helper.dropSQL()},
-			{op: progress.OperationBrief, sql: idHelper.dropSQL()},
-			{op: progress.OperationBrief, sql: shippedHelper.dropSQL()},
+			{op: progress.OperationBrief, sql: older[0].dropSQL()},
+			{op: progress.OperationBrief, sql: older[1].dropSQL()},
 		}, ran)
 		assert.Empty(t, f.checks(t, "shipments_2027"), "no helper of either release is left")
 
@@ -261,5 +265,161 @@ func TestEnsureAttachConstraintsLeavesACompositeNotNullColumnOutOfTheHelper(t *t
 			{column: "p", action: attachConstraintFound},
 		}, results)
 		assert.Empty(t, f.checks(t, "events_2027"))
+	})
+}
+
+// A NULL in region stops the first run at the helper's validation, which
+// leaves the helper over id and region NOT VALID, refusing new NULLs in
+// both. The operator then loosens the parent with
+//
+//	ALTER TABLE orders ALTER COLUMN region DROP NOT NULL
+//
+// and the rerun derives a helper over id alone, under another name. Once id
+// is NOT NULL, the rerun drops both helpers: the one left for id and region
+// would otherwise go on refusing a NULL region, which the parent allows.
+func TestEnsureAttachConstraintsDropsAHelperLeftForAColumnTheParentNoLongerRequires(t *testing.T) {
+	withAttachProofServer(t, func(t *testing.T, newFixture func(t *testing.T) attachProofFixture) {
+		f := newFixture(t)
+		f.exec(t, `
+			CREATE TABLE %[1]s.orders (
+				id bigint NOT NULL,
+				region text NOT NULL,
+				day date
+			) PARTITION BY RANGE (day);
+			CREATE TABLE %[1]s.orders_2027 (
+				id bigint,
+				region text,
+				day date
+			);
+			INSERT INTO %[1]s.orders_2027 VALUES (1, NULL, '2027-01-02')`)
+		parent, table := f.tableOID(t, "orders"), f.attachTable(t, "orders_2027")
+		stale := table.proof(attachProofNotNull, "((id IS NOT NULL) AND (region IS NOT NULL))", "")
+		helper := table.proof(attachProofNotNull, "(id IS NOT NULL)", "")
+
+		_, err := ensureAttachConstraints(t.Context(), f.pool, parent, table, attachProofTestBudget, 0, nil, nil)
+		require.ErrorIs(t, err, errAttachProofViolation)
+		require.Equal(t, map[string]bool{stale.name(): false}, f.checks(t, "orders_2027"), "the stop left the helper over id and region")
+
+		f.exec(t, `ALTER TABLE %[1]s.orders ALTER COLUMN region DROP NOT NULL`)
+		var ran []ranStatement
+		_, err = ensureAttachConstraints(t.Context(), f.pool, parent, table, attachProofTestBudget, 0, nil, recordStatements(&ran))
+		require.NoError(t, err)
+		assert.Equal(t, []ranStatement{
+			{op: progress.OperationBrief, sql: helper.addSQL()},
+			{op: progress.OperationValidate, sql: helper.validateSQL()},
+			{op: progress.OperationBrief, sql: setNotNullSQL(f, "orders_2027", "id")},
+			{op: progress.OperationBrief, sql: helper.dropSQL()},
+			{op: progress.OperationBrief, sql: stale.dropSQL()},
+		}, ran)
+		assert.Empty(t, f.checks(t, "orders_2027"), "no helper is left to refuse a NULL region")
+	})
+}
+
+// When the operator loosens the parent's only NOT NULL column, region, after
+// a NULL stopped the first run, the rerun has no column to set and adds no
+// helper, and still drops the one the stop left over region.
+func TestEnsureAttachConstraintsDropsAHelperLeftWhenTheParentNoLongerRequiresAnyColumn(t *testing.T) {
+	withAttachProofServer(t, func(t *testing.T, newFixture func(t *testing.T) attachProofFixture) {
+		f := newFixture(t)
+		f.exec(t, `
+			CREATE TABLE %[1]s.orders (
+				id bigint,
+				region text NOT NULL,
+				day date
+			) PARTITION BY RANGE (day);
+			CREATE TABLE %[1]s.orders_2027 (
+				id bigint,
+				region text,
+				day date
+			);
+			INSERT INTO %[1]s.orders_2027 VALUES (1, NULL, '2027-01-02')`)
+		parent, table := f.tableOID(t, "orders"), f.attachTable(t, "orders_2027")
+		stale := table.proof(attachProofNotNull, "(region IS NOT NULL)", "")
+
+		_, err := ensureAttachConstraints(t.Context(), f.pool, parent, table, attachProofTestBudget, 0, nil, nil)
+		require.ErrorIs(t, err, errAttachProofViolation)
+		require.Equal(t, map[string]bool{stale.name(): false}, f.checks(t, "orders_2027"), "the stop left the helper over region")
+
+		f.exec(t, `ALTER TABLE %[1]s.orders ALTER COLUMN region DROP NOT NULL`)
+		var ran []ranStatement
+		results, err := ensureAttachConstraints(t.Context(), f.pool, parent, table, attachProofTestBudget, 0, nil, recordStatements(&ran))
+		require.NoError(t, err)
+		assert.Empty(t, results, "the parent declares no NOT NULL column")
+		assert.Equal(t, []ranStatement{{op: progress.OperationBrief, sql: stale.dropSQL()}}, ran)
+		assert.Empty(t, f.checks(t, "orders_2027"), "no helper is left to refuse a NULL region")
+	})
+}
+
+// A CHECK under the helper's prefix whose name is not the digest of its own
+// expression is not one the step added, so the rerun leaves it.
+func TestEnsureAttachConstraintsKeepsACheckUnderTheHelperPrefixItDidNotAdd(t *testing.T) {
+	withAttachProofServer(t, func(t *testing.T, newFixture func(t *testing.T) attachProofFixture) {
+		f := newFixture(t)
+		f.exec(t, shipmentsParent)
+		f.exec(t, `ALTER TABLE %[1]s.shipments_2027
+			ADD CONSTRAINT pgsprite_attach_notnull_operator_own CHECK (note IS NOT NULL) NOT VALID`)
+
+		_, err := ensureAttachConstraints(t.Context(), f.pool, f.tableOID(t, "shipments"), f.attachTable(t, "shipments_2027"),
+			attachProofTestBudget, 0, nil, nil)
+		require.NoError(t, err)
+		assert.Equal(t, map[string]bool{"pgsprite_attach_notnull_operator_own": false}, f.checks(t, "shipments_2027"))
+	})
+}
+
+// A nullable composite column is refused before anything is added, even
+// with a nullable plain column ahead of it: no helper is validated and id
+// is not set NOT NULL.
+func TestEnsureAttachConstraintsRefusesACompositeColumnBeforeSettingAnEarlierOne(t *testing.T) {
+	withAttachProofServer(t, func(t *testing.T, newFixture func(t *testing.T) attachProofFixture) {
+		f := newFixture(t)
+		f.exec(t, `
+			CREATE TYPE %[1]s.pair AS (
+				a int,
+				b int
+			);
+			CREATE TABLE %[1]s.events (
+				id bigint NOT NULL,
+				p %[1]s.pair NOT NULL,
+				day date
+			) PARTITION BY RANGE (day);
+			CREATE TABLE %[1]s.events_2027 (
+				id bigint,
+				p %[1]s.pair,
+				day date
+			);
+			INSERT INTO %[1]s.events_2027 VALUES (1, ROW(1, NULL)::%[1]s.pair, '2027-01-02')`)
+
+		var ran []ranStatement
+		_, err := ensureAttachConstraints(t.Context(), f.pool, f.tableOID(t, "events"), f.attachTable(t, "events_2027"),
+			attachProofTestBudget, 0, nil, recordStatements(&ran))
+		require.ErrorIs(t, err, errAttachColumnRowType)
+		assert.Empty(t, ran, "nothing was added or set")
+		assert.False(t, f.notNull(t, "events_2027", "id"))
+		assert.Empty(t, f.checks(t, "events_2027"))
+	})
+}
+
+// A table whose columns are already NOT NULL needs no proof: the step adds,
+// validates, and drops nothing, so a rerun after the last SET NOT NULL does
+// not scan the table again.
+func TestEnsureAttachConstraintsAddsNoHelperWhenEveryColumnIsAlreadyNotNull(t *testing.T) {
+	withAttachProofServer(t, func(t *testing.T, newFixture func(t *testing.T) attachProofFixture) {
+		f := newFixture(t)
+		f.exec(t, shipmentsParent)
+		f.exec(t, `ALTER TABLE %[1]s.shipments_2027
+			ALTER COLUMN id SET NOT NULL,
+			ALTER COLUMN shipped SET NOT NULL,
+			ALTER COLUMN "Carrier Code" SET NOT NULL`)
+
+		var ran []ranStatement
+		results, err := ensureAttachConstraints(t.Context(), f.pool, f.tableOID(t, "shipments"), f.attachTable(t, "shipments_2027"),
+			attachProofTestBudget, 0, nil, recordStatements(&ran))
+		require.NoError(t, err)
+		assert.Empty(t, ran, "no helper is added, validated or dropped")
+		assert.Equal(t, []attachConstraintResult{
+			{column: "id", action: attachConstraintFound},
+			{column: "shipped", action: attachConstraintFound},
+			{column: "Carrier Code", action: attachConstraintFound},
+		}, results)
 	})
 }
