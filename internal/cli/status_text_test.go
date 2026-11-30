@@ -140,6 +140,29 @@ func TestRenderStatusCutoverRunFencedOnTheRetainedSource(t *testing.T) {
 		"    (discard is refused once the swap has committed; the same migrate command then finishes the change)\n", text)
 }
 
+// Before the cutover no swap has carried the fence anywhere, so a fence
+// that stands is the table's own even when the read of the trigger on the
+// table came first and missed it, as a fence installed between the two
+// reads leaves the run.
+func TestRenderStatusRunningRunBeforeCutoverFencedOnTheTable(t *testing.T) {
+	text := renderStatus(statusReport{
+		Sessions:        []session{},
+		CheckpointTable: checkpointTablePresent,
+		StoppedRuns: []statusRun{{
+			Table:              "public.orders",
+			Phase:              "copying",
+			UpdatedAt:          time.Date(2026, 11, 28, 10, 15, 2, 0, time.UTC),
+			Running:            true,
+			RunningPID:         4242,
+			WriteFenceStanding: true,
+		}},
+	})
+	assert.Equal(t, "no active pg-sprite sessions\n"+
+		"copy-and-swap runs with a checkpoint row: 1\n"+
+		"  public.orders: running (pid 4242) in phase copying, last saved 2026-11-28T10:15:02Z\n"+
+		"    write fence: installed and refusing writes; every write to public.orders is refused until the run finishes or is discarded\n", text)
+}
+
 // A lost slot has no restart position, so its retained WAL is unknown for
 // that reason, and the line says a resume reconciles; a negative retained
 // figure, which the server reports when the slot's restart position is

@@ -162,13 +162,26 @@ func TestStatusShowsTheWriteFenceOfAStoppedOfflineRun(t *testing.T) {
 // trigger on the table, which a discard takes off, so write_fence stays
 // true; but the trigger no longer fires, so the table takes writes and
 // write_fence_standing is false, as the migrate verdict's writes_blocked
-// says for the same table. Its resume still carries --block-writes: the
-// stopped run blocked writes, whatever has since been done to its fence.
+// says for the same table. A table under the retained copy's name with a
+// fence that stands does not count either: before the cutover no swap has
+// carried the run's fence there. Its resume still carries --block-writes:
+// the disabled trigger is still the run's fence.
 func TestStatusShowsAWriteFenceDisabledByHandAsNotStanding(t *testing.T) {
 	f := newDiscardFixture(t, testutil.NewDatabase(t, testutil.StartPostgres(t)))
 	f.stopRetypeAt(t, checkpoint.PhaseVerifying, true)
 	f.exec(t, `ALTER TABLE %s.orders DISABLE TRIGGER pgsprite_write_fence`)
 	f.exec(t, `INSERT INTO %s.orders (id, qty) VALUES (5001, 1)`)
+	old := pgx.Identifier{f.schema, schemachange.OldName(f.schema, "orders")}.Sanitize()
+	_, err := f.pool.Exec(t.Context(), `CREATE TABLE `+old+` (id int PRIMARY KEY)`)
+	require.NoError(t, err)
+	_, err = f.pool.Exec(t.Context(), `
+		CREATE TRIGGER pgsprite_write_fence
+			BEFORE INSERT OR UPDATE OR DELETE OR TRUNCATE ON `+old+`
+			FOR EACH STATEMENT
+			EXECUTE FUNCTION pgsprite.pgsprite_write_fence()`)
+	require.NoError(t, err)
+	_, err = f.pool.Exec(t.Context(), `ALTER TABLE `+old+` ENABLE ALWAYS TRIGGER pgsprite_write_fence`)
+	require.NoError(t, err)
 
 	report := runStatusJSON(t, f.url)
 
@@ -176,7 +189,7 @@ func TestStatusShowsAWriteFenceDisabledByHandAsNotStanding(t *testing.T) {
 	run := report.StoppedRuns[0]
 	assert.Equal(t, "verifying", run.Phase)
 	assert.True(t, run.WriteFence, "the disabled trigger is still on the table")
-	assert.False(t, run.WriteFenceStanding, "a disabled fence refuses no write")
+	assert.False(t, run.WriteFenceStanding, "a disabled fence refuses no write, and a verifying row's retained copy is not read")
 
 	cmd := &StatusCmd{DBFlags: DBFlags{URL: f.url}}
 	var text strings.Builder

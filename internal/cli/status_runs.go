@@ -81,8 +81,10 @@ type statusRun struct {
 // stand until someone resumes or discards it.
 func (r statusRun) stopped() bool { return !r.Running }
 
-// fenced reports whether the run left a write fence, standing or not, so
-// it is a run that blocked writes and resumes with --block-writes.
+// fenced reports whether the run left a write fence, standing or not, on
+// the table or on its retained copy, so its resume carries --block-writes.
+// A fence dropped by hand leaves neither, and the resume is then printed
+// without the flag.
 func (r statusRun) fenced() bool {
 	if r.WriteFence {
 		return true
