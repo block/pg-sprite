@@ -7,15 +7,16 @@ import (
 )
 
 // StandingRunError names what a run that stopped short of its swap leaves
-// standing when it stops on a table changed under it: the shadow it
-// built, its hold on the source, and its checkpoint row. None of them is
-// released by the stop, and the run cannot go on as it is, so they stand
-// until the run is started over (RunOptions.Restart) or discarded
-// (Runner.Discard). A live run's slot keeps the server's WAL from the
-// row's applied position on for as long as it stands. It rides beside
-// the refusal that stopped the run, read with errors.As, so a front door
-// can name the leftovers and its own spelling of the two ways past them
-// without parsing the refusal's text.
+// standing when a refusal stops it, or refuses its resume, while its
+// checkpoint row stands for this target: the shadow it built, its hold on
+// the source, and its checkpoint row. None of them is released by the
+// refusal. They stand until the run is resumed, where acting on the
+// refusal's cause lets it go on, or started over (RunOptions.Restart) or
+// discarded (Runner.Discard), the two ways past a run that cannot go on as
+// it is. A live run's slot keeps the server's WAL from the row's applied
+// position on for as long as it stands. It rides beside the refusal, read
+// with errors.As, so a front door can name the leftovers and its own
+// spelling of the ways past them without parsing the refusal's text.
 type StandingRunError struct {
 	// Schema and Table name the source the run changes.
 	Schema string
@@ -87,17 +88,28 @@ func standingRun(cp checkpoint.Checkpoint) *StandingRunError {
 	}
 }
 
-// withStandingRun adds to a refusal that stops the run on a table changed
-// under it at the cutover gate — cutover-schema-drift or
-// cutover-fidelity-drift — what the run cp records leaves standing, so the
-// caller learns what it is paying for and how to get past it. The refusal
-// is kept as returned, wrappers and all; any other error is returned
-// unchanged.
+// withStandingRun adds to a refusal the run's phases return, once dispatch
+// has accepted the row cp as this target's, what that run leaves standing,
+// so the caller learns what it is paying for and how to get past it: the
+// cutover gate's cutover-schema-drift and cutover-fidelity-drift, a
+// copy-conversion-drift the copy, the verification, or the catch-up meets,
+// and the slot readings a live resume is refused on, resume-slot-held and
+// resume-slot-backlog. The refusal is kept as returned, wrappers and all;
+// any other error is returned unchanged. A slot of the derived name that
+// is not the route's (resume-slot-foreign) names nothing: the hold the
+// row records is not what stands under its name, and neither a restart
+// nor a discard drops it.
 func withStandingRun(err error, cp checkpoint.Checkpoint) error {
 	switch RefusalCauseOf(err) {
-	case CauseSchemaDrift, CauseFidelityDrift:
-		return fmt.Errorf("%w; %w", err, standingRun(cp))
+	case CauseSchemaDrift, CauseFidelityDrift, CauseCopyConversionDrift, CauseResumeSlotHeld, CauseResumeSlotBacklog:
+		return leavesStanding(err, cp)
 	default:
 		return err
 	}
+}
+
+// leavesStanding joins to refusal what the run cp records leaves standing,
+// keeping the refusal's own text free of the library's remedy.
+func leavesStanding(refusal error, cp checkpoint.Checkpoint) error {
+	return fmt.Errorf("%w; %w", refusal, standingRun(cp))
 }

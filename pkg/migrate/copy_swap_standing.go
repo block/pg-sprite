@@ -7,13 +7,13 @@ import (
 	"github.com/block/pg-sprite/pkg/schemachange"
 )
 
-// This file is the CLI operator's account of a copy-and-swap run stopped
-// on a table changed under it: what the run leaves standing, and the two
-// commands past it. The Runner names what stands on a
-// *schemachange.StandingRunError beside its refusal, with its own remedy
-// in the library's option names; the verdict detail names the CLI's
-// commands instead, as copySwapStoppedRemedy's does, and a library host
-// routes on the verdict's cause.
+// This file is the CLI operator's account of a copy-and-swap run a refusal
+// stopped, or refused to resume, with its checkpoint row standing: what
+// the run leaves standing, and the two commands past it. The Runner names
+// what stands on a *schemachange.StandingRunError beside its refusal, with
+// its own remedy in the library's option names; the verdict detail names
+// the CLI's commands instead, as copySwapStoppedRemedy's does, and a
+// library host routes on the verdict's cause.
 
 // sourceChangedDetail is the detail of a resume refused as
 // resume-source-changed: the table was changed since the stopped run
@@ -26,11 +26,16 @@ func sourceChangedDetail(standing *schemachange.StandingRunError) string {
 		table, standing.Leftovers(), standingRunRemedy(table))
 }
 
-// cutoverDriftDetail is the detail of a run the cutover gate stopped
-// because the source or the shadow changed under it: the gate's own
-// account, what the run leaves, and the two commands past it. A refusal
-// that names nothing the run leaves is rendered as it came.
-func cutoverDriftDetail(err error) string {
+// standingRefusalDetail is the detail of a refusal with cause that leaves
+// a stopped run standing and has no account of its own here: a run the
+// cutover gate stopped because the source or the shadow changed under it,
+// a resume of a run whose shadow changed under it, a run or a resume over
+// a catalog changed under its conversions, and a resume whose slot another
+// backend holds. It is the refusal's own account, what the run leaves, how
+// the run goes on where acting on the cause lets it, and the two commands
+// past it. A refusal that names nothing the run leaves, such as a row that
+// is not this table's run, is rendered as it came.
+func standingRefusalDetail(cause schemachange.RefusalCause, err error) string {
 	standing, ok := errors.AsType[*schemachange.StandingRunError](err)
 	if !ok {
 		return err.Error()
@@ -40,7 +45,21 @@ func cutoverDriftDetail(err error) string {
 		return err.Error()
 	}
 	table := standing.Schema + "." + standing.Table
-	return fmt.Sprintf("%s; the run stopped and leaves %s; %s", refused.Error(), standing.Leftovers(), standingRunRemedy(table))
+	return fmt.Sprintf("%s; the run stopped and leaves %s; %s%s", refused.Error(), standing.Leftovers(), standingResume(cause), standingRunRemedy(table))
+}
+
+// standingResume is how a run stopped on cause goes on once the cause is
+// acted on, ending where standingRunRemedy's ways past it begin; empty for
+// a cause no action short of a restart gets past.
+func standingResume(cause schemachange.RefusalCause) string {
+	switch cause {
+	case schemachange.CauseCopyConversionDrift:
+		return "to resume, undo the change to the functions, operators, types, or collations the conversion expressions name and run the same pg-sprite migrate command again, or "
+	case schemachange.CauseResumeSlotHeld:
+		return "to resume, run the same pg-sprite migrate command again once the backend holding the slot lets it go, or "
+	default:
+		return ""
+	}
 }
 
 // holdNote ends the detail of a refusal that leaves a run's checkpoint

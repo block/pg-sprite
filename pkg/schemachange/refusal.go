@@ -201,7 +201,11 @@ const (
 	// CauseResumeRowMismatch means the checkpoint row handed to a resume
 	// does not describe the proven target and built shadow (ST-2): it is
 	// keyed on another table, names another shadow or slot, or carries the
-	// fingerprints of another statement than the shadow embodies.
+	// fingerprints of another statement than the shadow embodies. When the
+	// shadow under the derived name is the one the row names and has
+	// changed since the build — its fingerprint or its proof — the error
+	// from Runner.Run or Reconciler.Reconcile also carries a
+	// *StandingRunError (errors.As) naming what the stopped run leaves.
 	CauseResumeRowMismatch RefusalCause = "resume-row-mismatch"
 	// CauseResumeSourceChanged means the checkpoint row handed to a
 	// resume (Runner.Run or Reconciler.Reconcile) still describes the
@@ -267,7 +271,8 @@ const (
 	// backend holds it (ST-4), so no stream can be opened on it now. The
 	// holder is named; a walsender of this engine's earlier process lets go
 	// within wal_sender_timeout of losing its client, and the resume is
-	// inspected again after it.
+	// inspected again after it. From Runner.Run the error also carries a
+	// *StandingRunError (errors.As) naming what the stopped run leaves.
 	CauseResumeSlotHeld RefusalCause = "resume-slot-held"
 	// CauseResumeSlotBacklog means the row's slot is intact and free, but
 	// it already holds more WAL its stream has not confirmed than the
@@ -278,7 +283,9 @@ const (
 	// row stopped in cutover whose swap rolled back is first written back
 	// to catching_up. The refusal wraps a *SlotBacklogError with the
 	// slot's figures. The resume needs a higher ceiling, with room on the
-	// volume for the backlog, or a restart.
+	// volume for the backlog, or a restart. From Runner.Run the error also
+	// carries a *StandingRunError (errors.As) naming what the stopped run
+	// leaves.
 	CauseResumeSlotBacklog RefusalCause = "resume-slot-backlog"
 	// CauseCopyShadowMismatch means the shadow the Runner handed its copier
 	// does not describe a copy into the proven target's shadow (ST-6): the
@@ -294,7 +301,9 @@ const (
 	// copy-conversion-drift and the drift the verifier's reads and the
 	// flusher's writes refuse on during verification and catch-up, and a
 	// resume mints it for a row whose proof differs from the one the
-	// inspection re-derives in its conversion fingerprint alone.
+	// inspection re-derives in its conversion fingerprint alone. From
+	// Runner.Run the error also carries a *StandingRunError (errors.As)
+	// naming what the stopped run leaves.
 	CauseCopyConversionDrift RefusalCause = "copy-conversion-drift"
 	// CauseCopyFrontierBroken means the copier's own accounting of the key
 	// space broke (CO-4): a chunk was cut or claimed out of order, or the
