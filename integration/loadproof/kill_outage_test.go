@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"testing"
 
 	"github.com/jackc/pgx/v5"
@@ -25,18 +26,44 @@ var errNoOutageWriteAtOrBelowFrontier = errors.New("no write while the binary wa
 // through, and requires at least one. A row at or below the frontier is
 // already in the shadow, and the resumed copy starts above it, so only the
 // kept replication slot can carry a write to it into the new table; a
-// write above the frontier is copied by the resumed copy itself.
+// write above the frontier is copied by the resumed copy itself. The keys
+// are the harness's own confirmed writes: the load's progress counter can
+// publish a write that committed before the kill after the kill was
+// recorded, so its writes are not evidence of the outage.
 func checkOutageWritesAtOrBelow(frontier int64, keys []int64) (int, error) {
+	n := keysAtOrBelow(frontier, keys)
+	if n == 0 {
+		return 0, fmt.Errorf("%w: %d writes, all above key %d", errNoOutageWriteAtOrBelowFrontier, len(keys), frontier)
+	}
+	return n, nil
+}
+
+// keysAtOrBelow is how many of keys are at or below frontier.
+func keysAtOrBelow(frontier int64, keys []int64) int {
 	n := 0
 	for _, key := range keys {
 		if key <= frontier {
 			n++
 		}
 	}
-	if n == 0 {
-		return 0, fmt.Errorf("%w: %d writes, all above key %d", errNoOutageWriteAtOrBelowFrontier, len(keys), frontier)
+	return n
+}
+
+// checkOutageKeysJudged requires that the row oracle judged at least one of
+// the keys the harness wrote during an outage: a key the load wrote after
+// the swap, or whose write it never heard back from, is left out of the
+// comparison, and a proof whose every outage key was left out never held
+// the new table to a write only the kept slot could carry.
+func checkOutageKeysJudged(written, excluded []int64) error {
+	if len(written) == 0 {
+		return nil
 	}
-	return n, nil
+	for _, key := range written {
+		if !slices.Contains(excluded, key) {
+			return nil
+		}
+	}
+	return fmt.Errorf("the row oracle left out every key the harness wrote while the binary was down (%v), so none of them was judged", written)
 }
 
 // writeAtOrBelow updates the highest key at or below frontier and deletes
@@ -104,5 +131,20 @@ func TestCheckOutageWritesAtOrBelowRequiresOneWriteTheSlotMustCarry(t *testing.T
 		n, err := checkOutageWritesAtOrBelow(frontier, []int64{1, 2001, 2001, 9000})
 		require.NoError(t, err)
 		assert.Equal(t, 3, n)
+	})
+}
+
+// The row oracle leaves out a key the load wrote after the swap, so an
+// outage key it left out was not judged. One judged key is enough; an
+// outage with no harness keys has nothing to judge.
+func TestCheckOutageKeysJudgedRequiresOneKeyTheOracleCompared(t *testing.T) {
+	t.Run("every key left out", func(t *testing.T) {
+		require.Error(t, checkOutageKeysJudged([]int64{6, 5}, []int64{2, 5, 6, 40}))
+	})
+	t.Run("one key judged", func(t *testing.T) {
+		require.NoError(t, checkOutageKeysJudged([]int64{6, 5}, []int64{2, 6, 40}))
+	})
+	t.Run("no harness keys", func(t *testing.T) {
+		require.NoError(t, checkOutageKeysJudged(nil, []int64{2, 6}))
 	})
 }

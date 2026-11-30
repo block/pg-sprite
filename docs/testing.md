@@ -396,9 +396,11 @@ close by. It then makes three calls with the same statement:
 
 Before each resume the host waits for the server to let go of the slot the cancelled call
 held, as an importer must, since a resume that meets the slot still held is refused as
-`resume-slot-held`, and for the load to commit a few writes per worker while no call runs,
-so the stopped interval always holds writes that only the kept slot can carry into the new
-table. Nothing is timed: the phases are read from the save and the tracker, and each wait is
+`resume-slot-held`, and for the load to commit a few writes per worker while no call runs.
+Those writes reach the new table through the kept slot only when they land at or below the
+cancelled call's saved watermark, and the load's random keys can all land above it, so this
+proof does not show the slot carried any; the kill proof below writes at or below the save
+itself. Nothing is timed: the phases are read from the save and the tracker, and each wait is
 a poll with a named deadline.
 
 A pass proves, beyond what the load proof's oracles prove of the result:
@@ -511,11 +513,16 @@ A pass proves, beyond what the load proof's oracles prove of the result:
   absent), the rerun copies again from the first key into the same shadow, and the proof
   asserts only what the next bullets do; `resumed_from_save` is then `false` on every run,
   so such a pass is not read as a proof of resuming from a save;
-- the interval after the copy kill held a write only the kept slot can carry: of the
-  harness's writes and the load's writes committed after the kill and before the rerun, at
-  least one is to a key at or below the watermark the killed run saved
-  (`outage_writes_at_or_below_watermark`), and the row oracle below then holds the new table
-  to it. A copy killed before its first save has no watermark, and this is not asserted;
+- the interval after the copy kill held a write only the kept slot can carry: the harness
+  updates and deletes keys at or below the watermark the killed run saved, and at least one
+  of those writes changed a row (`outage_keys_written`,
+  `outage_writes_at_or_below_watermark`). The load's writes are not counted, since its
+  progress counter can publish a write that committed just before the kill after it;
+  `load_writes_at_or_below_watermark` records them as a diagnostic. The row oracle below
+  then holds the new table to those keys, and the proof fails if it left every one of them
+  out. A copy killed before its first save has no watermark, and this is not asserted: the
+  test log says so, and the record has neither `watermark_at_kill` nor
+  `outage_writes_at_or_below_watermark` for that run;
 - the run resumed from the `verifying` row did not copy again: the first row the poll saw
   while it ran stood in `verifying` or a later phase, and no poll saw the row in `copying`
   after it had seen it in `verifying`;
@@ -537,9 +544,11 @@ its exit code, how long the dead binary's backends took to leave (`backends_exit
 the row's phase and watermark after it (`watermark_at_kill`), for the killed copy's rerun
 the first watermark the poll saw it save (`first_saved_watermark`) and whether that was
 held to the killed run's save (`resumed_from_save`), the shadow's OID, the writes the load
-committed before the next run, after the copy kill how many writes in that interval landed
-at or below its save (`outage_writes_at_or_below_watermark`), and, for the last run, the
-verdict's outcome and code.
+committed before the next run, and, for the last run, the verdict's outcome and code. After
+the copy kill it also records the keys the harness wrote at or below the save
+(`outage_keys_written`), how many of them landed there
+(`outage_writes_at_or_below_watermark`), and how many of the load's writes did
+(`load_writes_at_or_below_watermark`).
 The phase list the checkpoint poll records spans all three runs, `phase_sequence` lists the
 phases in the order the poll saw them, and `verdict` is the last run's stdout.
 
