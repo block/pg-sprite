@@ -334,6 +334,55 @@ func TestReadColumnDependentsPoliciesForADrop(t *testing.T) {
 // the oracle: each named object blocks the change on its own, with every
 // named object removed the change succeeds, and the column nothing names
 // retypes with every trigger in place.
+// ReadColumnDependents names the rewrite rules on tables that read a column,
+// in their condition or their actions, wherever the rule is defined, as
+// "rule" ON "schema"."table". A view's own query is a rule too, and is
+// named among the views instead. A rule on an inheritance child counts for
+// the tree, not for the table alone.
+func TestReadColumnDependentsRules(t *testing.T) {
+	url := testutil.StartPostgres(t)
+	pool, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: url})
+	require.NoError(t, err)
+	defer pool.Close()
+
+	schema := testutil.NewSchema(t, pool)
+	_, err = pool.Exec(t.Context(), fmt.Sprintf(`
+		CREATE TABLE %[1]s.orders (id bigint PRIMARY KEY, status varchar(16), deleted_at timestamp, note text);
+		CREATE TABLE %[1]s.orders_archive () INHERITS (%[1]s.orders);
+		CREATE TABLE %[1]s.events (id bigint PRIMARY KEY, order_id bigint);
+		CREATE RULE orders_soft_delete AS ON DELETE TO %[1]s.orders
+			DO INSTEAD UPDATE %[1]s.orders SET deleted_at = now() WHERE id = OLD.id;
+		CREATE RULE "Log Events" AS ON INSERT TO %[1]s.events
+			DO ALSO UPDATE %[1]s.orders SET note = 'event' WHERE id = NEW.order_id AND status = 'open';
+		CREATE RULE archive_status AS ON UPDATE TO %[1]s.orders_archive
+			WHERE NEW.status = 'gone' DO INSTEAD NOTHING;
+		CREATE VIEW %[1]s.open_orders AS SELECT id, status FROM %[1]s.orders`, schema))
+	require.NoError(t, err)
+
+	on := func(rule, table string) string { return fmt.Sprintf(`%s ON "%s"."%s"`, rule, schema, table) }
+	orders, err := preflight.ReadColumnDependents(t.Context(), pool, schema, "orders")
+	require.NoError(t, err)
+	own := map[string][]string{
+		"id":         {on(`"Log Events"`, "events"), on(`"orders_soft_delete"`, "orders")},
+		"status":     {on(`"Log Events"`, "events")},
+		"deleted_at": {on(`"orders_soft_delete"`, "orders")},
+		"note":       {on(`"Log Events"`, "events")},
+	}
+	assert.Equal(t, own, orders.Rules.Own)
+	tree := map[string][]string{
+		"id":         own["id"],
+		"status":     {on(`"Log Events"`, "events"), on(`"archive_status"`, "orders_archive")},
+		"deleted_at": own["deleted_at"],
+		"note":       own["note"],
+	}
+	assert.Equal(t, tree, orders.Rules.Tree)
+	assert.Equal(t, tree, orders.Rules.Drop, "the child inherits status without declaring it")
+	assert.Equal(t, map[string][]string{
+		"id":     {fmt.Sprintf(`"%s"."open_orders"`, schema)},
+		"status": {fmt.Sprintf(`"%s"."open_orders"`, schema)},
+	}, orders.Views.Own, "a view's query is named among the views, not the rules")
+}
+
 func TestReadColumnDependentsTriggersAndGeneratedColumns(t *testing.T) {
 	url := testutil.StartPostgres(t)
 	pool, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: url})

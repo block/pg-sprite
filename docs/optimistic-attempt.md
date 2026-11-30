@@ -387,6 +387,7 @@ against `sizeGuardApplies`):
 | `dependent-view` | n/a — refused at plan time |
 | `dependent-policy` | n/a — refused at plan time |
 | `dependent-trigger` | n/a — refused at plan time |
+| `dependent-rule` | n/a — refused at plan time |
 | `dependent-publication` | n/a — refused at plan time |
 | `dependent-generated-column` | n/a — refused at plan time |
 | `partition-key` | n/a — refused at plan time |

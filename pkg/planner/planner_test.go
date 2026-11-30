@@ -605,6 +605,48 @@ func TestClassifyNamesAPublicationBesideATrigger(t *testing.T) {
 	assert.Equal(t, `publication "orders_pub"`, d.OtherDependents())
 }
 
+// PostgreSQL refuses to retype or drop a column a table's rewrite rule
+// reads, even a type change it would relabel, so either change is refused
+// with the rules named and the manual path for each. A rename is not
+// refused, since a rule follows the column.
+func TestClassifyRefusesChangingAColumnARuleReads(t *testing.T) {
+	facts := planner.Facts{
+		ColumnTypes:    map[string]string{"status": "character varying(16)", "note": "text"},
+		DependentRules: dependentsEverywhere("status", []string{`"orders_soft_delete" ON "public"."orders"`}),
+	}
+	for sql, fix := range map[string]planner.DependentFix{
+		"ALTER TABLE orders DROP COLUMN status":                                     planner.DependentFixRewriteDependents,
+		"ALTER TABLE orders ALTER COLUMN status TYPE varchar(64)":                   planner.DependentFixRecreateAroundChange,
+		"ALTER TABLE orders ALTER COLUMN status TYPE integer USING status::integer": planner.DependentFixExpandContract,
+	} {
+		d := classifyWithFacts(t, sql, facts)
+		assert.Equal(t, planner.RouteRefuse, d.Route, sql)
+		assert.Equal(t, planner.ReasonDependentRule, d.Reason, sql)
+		assert.Equal(t, []string{`"orders_soft_delete" ON "public"."orders"`}, d.DependentRules, sql)
+		assert.Equal(t, fix, d.DependentFix, sql)
+	}
+	d := classifyWithFacts(t, "ALTER TABLE orders RENAME COLUMN status TO state", facts)
+	assert.Equal(t, planner.ReasonAppBreakingRename, d.Reason)
+	assert.Empty(t, d.DependentRules)
+	d = classifyWithFacts(t, "ALTER TABLE orders DROP COLUMN note", facts)
+	assert.Equal(t, planner.ReasonMetadataOnly, d.Reason, "a column no rule reads drops as before")
+}
+
+// A trigger and a rule both block a drop: the reason names the trigger,
+// the kind checked first, and the rule is still named so the manual path
+// clears both.
+func TestClassifyNamesARuleBesideATrigger(t *testing.T) {
+	facts := planner.Facts{
+		ColumnTypes:       map[string]string{"status": "character varying(16)"},
+		DependentTriggers: dependentsEverywhere("status", []string{`"audit_status" ON "public"."orders"`}),
+		DependentRules:    dependentsEverywhere("status", []string{`"orders_log" ON "public"."orders"`}),
+	}
+	d := classifyWithFacts(t, "ALTER TABLE orders DROP COLUMN status", facts)
+	assert.Equal(t, planner.ReasonDependentTrigger, d.Reason)
+	assert.Equal(t, []string{`"orders_log" ON "public"."orders"`}, d.DependentRules)
+	assert.Equal(t, `rule "orders_log" ON "public"."orders"`, d.OtherDependents())
+}
+
 // PostgreSQL refuses to retype or drop a column a generated column reads,
 // so either change is refused with the generated columns named.
 func TestClassifyRefusesChangingAColumnAGeneratedColumnReads(t *testing.T) {
@@ -1927,6 +1969,7 @@ func TestReasonsVocabularyPinned(t *testing.T) {
 		planner.ReasonDependentView,
 		planner.ReasonDependentPolicy,
 		planner.ReasonDependentTrigger,
+		planner.ReasonDependentRule,
 		planner.ReasonDependentPublication,
 		planner.ReasonDependentGeneratedColumn,
 		planner.ReasonPartitionKey,

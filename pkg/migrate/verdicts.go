@@ -251,6 +251,7 @@ func routeRefusalVerdict(st statement.Statement, rs router.Statement) verdict.Ve
 	v.DependentViews = d.DependentViews
 	v.DependentPolicies = d.DependentPolicies
 	v.DependentTriggers = d.DependentTriggers
+	v.DependentRules = d.DependentRules
 	v.DependentPublications = d.DependentPublications
 	v.DependentGeneratedColumns = d.DependentGeneratedColumns
 	v.NotNullFromType = d.NotNullFromType
@@ -327,6 +328,9 @@ func dependentDetail(d planner.Decision) (string, bool) {
 		return fmt.Sprintf("%s changes a column named by %s, and PostgreSQL refuses to retype or drop a column "+
 			"while a trigger's UPDATE OF list or WHEN condition names it; %s",
 			d.Operation, planner.DependentsPhrase("trigger", "triggers", d.DependentTriggers), d.DependentFix.Help("triggers")), true
+	case planner.ReasonDependentRule:
+		return fmt.Sprintf("%s changes a column read by %s, and PostgreSQL refuses to retype or drop a column while a rule reads it; %s",
+			d.Operation, planner.DependentsPhrase("rule", "rules", d.DependentRules), d.DependentFix.Help("rules")), true
 	case planner.ReasonDependentPublication:
 		return fmt.Sprintf("%s changes a column named by %s, and PostgreSQL refuses to retype or drop a column "+
 			"while a publication's column list or row filter names it; %s",

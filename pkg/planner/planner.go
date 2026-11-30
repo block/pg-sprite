@@ -89,6 +89,7 @@ func Reasons() []Reason {
 		ReasonDependentView,
 		ReasonDependentPolicy,
 		ReasonDependentTrigger,
+		ReasonDependentRule,
 		ReasonDependentPublication,
 		ReasonDependentGeneratedColumn,
 		ReasonPartitionKey,
@@ -195,6 +196,13 @@ const (
 	// column does not count, since the server records no dependency for
 	// it.
 	ReasonDependentTrigger Reason = "dependent-trigger"
+	// ReasonDependentRule: the operation changes the type of, or drops, a
+	// column that a table's rewrite rule reads in its condition or
+	// actions. PostgreSQL refuses both while the rule exists, even a type
+	// change that rewrites nothing, so the statement could only fail. The
+	// decision names the rules; drop them first and recreate them after
+	// the change, then re-plan.
+	ReasonDependentRule Reason = "dependent-rule"
 	// ReasonDependentPublication: the operation changes the type of, or
 	// drops, a column that a publication's column list or row filter for
 	// the table names. PostgreSQL refuses both while the publication
@@ -428,6 +436,11 @@ type Decision struct {
 	// "schema"."table" with every identifier quoted, present whenever one
 	// blocks the change, whatever the decision's reason.
 	DependentTriggers []string `json:"dependent_triggers,omitempty"`
+	// DependentRules names the table rewrite rules that read the column,
+	// each rendered "rule" ON "schema"."table" with every identifier
+	// quoted, present whenever one blocks the change, whatever the
+	// decision's reason.
+	DependentRules []string `json:"dependent_rules,omitempty"`
 	// TriggerReads names the triggers whose PL/pgSQL function reads the
 	// column as NEW.column or OLD.column, each rendered "trigger" ON
 	// "schema"."table" (function "schema"."function"() line N), present
@@ -872,6 +885,7 @@ func (d Decision) OtherDependents() string {
 	}
 	add(ReasonDependentPolicy, "policy", "policies", d.DependentPolicies)
 	add(ReasonDependentTrigger, "trigger", "triggers", d.DependentTriggers)
+	add(ReasonDependentRule, "rule", "rules", d.DependentRules)
 	add(ReasonDependentPublication, "publication", "publications", d.DependentPublications)
 	add(ReasonDependentGeneratedColumn, "generated column", "generated columns", d.DependentGeneratedColumns)
 	return strings.Join(others, " and ")
@@ -977,6 +991,10 @@ type Facts struct {
 	// reads the column is not one: the server records no dependency for
 	// it and lets the change run.
 	DependentTriggers ColumnDependents
+	// DependentRules maps a column to the table rewrite rules that read it
+	// (preflight.ReadColumnDependents), each rendered "rule" ON
+	// "schema"."table".
+	DependentRules ColumnDependents
 	// TriggerReads maps a column to the triggers whose PL/pgSQL function
 	// reads it as NEW.column or OLD.column (preflight.ColumnDependents).
 	TriggerReads ColumnDependents
@@ -1689,8 +1707,8 @@ func withoutInheritedCopies(generated []string, copies ColumnDependents) []strin
 }
 
 // dependentReason is the refusal reason for the first kind of dependent
-// that blocks d, in the order views, policies, triggers, publications,
-// generated columns.
+// that blocks d, in the order views, policies, triggers, rules,
+// publications, generated columns.
 func dependentReason(d Decision) (Reason, bool) {
 	switch {
 	case len(d.DependentViews) > 0:
@@ -1699,6 +1717,8 @@ func dependentReason(d Decision) (Reason, bool) {
 		return ReasonDependentPolicy, true
 	case len(d.DependentTriggers) > 0:
 		return ReasonDependentTrigger, true
+	case len(d.DependentRules) > 0:
+		return ReasonDependentRule, true
 	case len(d.DependentPublications) > 0:
 		return ReasonDependentPublication, true
 	case len(d.DependentGeneratedColumns) > 0:
@@ -1750,11 +1770,12 @@ func classifyOp(op statement.Op, st statement.Statement, facts Facts, sql string
 	}
 	d.DependentPolicies = policiesReadingColumn(op, facts)
 	d.DependentTriggers = facts.DependentTriggers.reached(op)
+	d.DependentRules = facts.DependentRules.reached(op)
 	d.TriggerReads = facts.TriggerReads.reached(op)
 	d.UncheckedTriggers = facts.UncheckedTriggers.reached(op)
 	d.DependentPublications = facts.DependentPublications.reached(op)
 	d.DependentGeneratedColumns = withoutInheritedCopies(facts.DependentGeneratedColumns.reached(op), facts.GeneratedColumnCopies)
-	if len(d.DependentViews) > 0 || len(d.DependentPolicies) > 0 || len(d.DependentTriggers) > 0 {
+	if len(d.DependentViews) > 0 || len(d.DependentPolicies) > 0 || len(d.DependentTriggers) > 0 || len(d.DependentRules) > 0 {
 		d.DependentFix = dependentFix(op, facts)
 	}
 	if reason, blocked := dependentReason(d); blocked {

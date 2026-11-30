@@ -12,7 +12,7 @@ import (
 
 // ColumnDependents names, per column, the objects whose definitions read
 // it and that PostgreSQL will not let a type change or a drop of the
-// column outlive: views, row-level security policies, triggers,
+// column outlive: views, row-level security policies, triggers, rules,
 // publications, generated columns, and partition keys.
 type ColumnDependents struct {
 	// Views are the views and materialized views that read the column,
@@ -42,6 +42,12 @@ type ColumnDependents struct {
 	// records no dependency on it and does not block the change; it is
 	// named in TriggerReads instead.
 	Triggers DependentObjects
+	// Rules are the rewrite rules on a table, not a view's own query, whose
+	// condition or actions read the column, each rendered "rule" ON
+	// "schema"."table", the form DROP RULE takes. A rule counts wherever it
+	// is defined: one on another table that reads the column blocks the
+	// change too.
+	Rules DependentObjects
 	// TriggerReads are the triggers whose PL/pgSQL function reads the
 	// column as NEW.column or OLD.column, each rendered "trigger" ON
 	// "schema"."table" (function "schema"."function"() line N). PostgreSQL
@@ -92,7 +98,7 @@ type DependentObjects struct {
 }
 
 // ReadColumnDependents reads which views, materialized views, policies,
-// triggers, publications, generated columns, and partition keys read each column of
+// triggers, rules, publications, generated columns, and partition keys read each column of
 // schema.table, and the same-named column of every table below it. A
 // column only a table below has is left out: no change to the table
 // reaches it.
@@ -109,7 +115,7 @@ type DependentObjects struct {
 // from the dropped table loses it. Partitions never declare a column of
 // their own, so a drop reaches every partition. The dependency is the one
 // pg_depend records to the column: from the view's rewrite rule, the
-// policy, the trigger, the publication's entry for the table, or the generated column (from its expression on
+// policy, the trigger, the table's rule, the publication's entry for the table, or the generated column (from its expression on
 // PostgreSQL 15 and later, from the generated column itself before that),
 // and from the column to its own table for a partition key column. A
 // trigger a partition clones from a parent's trigger in the tree is named
@@ -137,6 +143,7 @@ func ReadColumnDependents(ctx context.Context, pool *pgxpool.Pool, schema, table
 		Views:                 newDependentObjects(),
 		Policies:              newDependentObjects(),
 		Triggers:              newDependentObjects(),
+		Rules:                 newDependentObjects(),
 		TriggerReads:          newDependentObjects(),
 		UncheckedTriggers:     newDependentObjects(),
 		Publications:          newDependentObjects(),
@@ -160,6 +167,7 @@ func ReadColumnDependents(ctx context.Context, pool *pgxpool.Pool, schema, table
 		dependentView:         deps.Views,
 		dependentPolicy:       deps.Policies,
 		dependentTrigger:      deps.Triggers,
+		dependentRule:         deps.Rules,
 		dependentTriggerRead:  deps.TriggerReads,
 		dependentUnchecked:    deps.UncheckedTriggers,
 		dependentPublication:  deps.Publications,
@@ -257,6 +265,7 @@ const (
 	dependentMaterializedView = "materialized-view"
 	dependentPolicy           = "policy"
 	dependentTrigger          = "trigger"
+	dependentRule             = "rule"
 	dependentTriggerRead      = "trigger-read"
 	dependentUnchecked        = "unchecked-trigger"
 	dependentPublication      = "publication"
@@ -336,6 +345,17 @@ func readDependentTree(ctx context.Context, pool *pgxpool.Pool, schema, table st
 				JOIN tree parent ON parent.oid OPERATOR(pg_catalog.=) pt.tgrelid
 				WHERE pt.oid OPERATOR(pg_catalog.=) tg.tgparentid
 			  )
+			UNION
+			SELECT 'rule'::pg_catalog.text, n.nspname, c.relname, r.rulename
+			FROM pg_catalog.pg_depend d
+			JOIN pg_catalog.pg_rewrite r ON r.oid OPERATOR(pg_catalog.=) d.objid
+			JOIN pg_catalog.pg_class c ON c.oid OPERATOR(pg_catalog.=) r.ev_class
+			JOIN pg_catalog.pg_namespace n ON n.oid OPERATOR(pg_catalog.=) c.relnamespace
+			WHERE d.classid OPERATOR(pg_catalog.=) 'pg_catalog.pg_rewrite'::pg_catalog.regclass
+			  AND d.refclassid OPERATOR(pg_catalog.=) 'pg_catalog.pg_class'::pg_catalog.regclass
+			  AND d.refobjid OPERATOR(pg_catalog.=) tree.oid
+			  AND d.refobjsubid OPERATOR(pg_catalog.=) a.attnum
+			  AND c.relkind OPERATOR(pg_catalog.<>) ALL ('{v,m}'::pg_catalog."char"[])
 			UNION
 			SELECT 'publication'::pg_catalog.text, '', '', pub.pubname
 			FROM pg_catalog.pg_depend d
@@ -427,7 +447,7 @@ func readDependentTree(ctx context.Context, pool *pgxpool.Pool, schema, table st
 			d.kind = dependentView
 			materialized = append(materialized, d.render())
 		case dependentView, dependentPartitionKey:
-		case dependentPolicy, dependentTrigger, dependentGenerated:
+		case dependentPolicy, dependentTrigger, dependentRule, dependentGenerated:
 			d.member = *member
 		case dependentPublication:
 			// A publication is a database object, not a table's: one that
@@ -597,7 +617,7 @@ func (d dependentName) render() string {
 			detail += " " + d.detail
 		}
 		return pgx.Identifier{d.member}.Sanitize() + " ON " + pgx.Identifier{d.schema, d.relation}.Sanitize() + " (" + detail + ")"
-	case dependentPolicy, dependentTrigger:
+	case dependentPolicy, dependentTrigger, dependentRule:
 		return pgx.Identifier{d.member}.Sanitize() + " ON " + pgx.Identifier{d.schema, d.relation}.Sanitize()
 	case dependentGenerated:
 		return pgx.Identifier{d.schema, d.relation, d.member}.Sanitize()
