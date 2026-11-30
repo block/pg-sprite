@@ -14,12 +14,15 @@ import (
 // severity[code]: entry beneath it, and the report closes with a lint
 // summary. Display only — the JSON report is the machine contract; the
 // codes are the same typed values the JSON report carries. A clean report
-// prints nothing.
+// prints the lint summary alone, so a run that checked something never
+// looks like one that did nothing.
 func writeLintText(out io.Writer, pal palette, name string, report lint.Report) error {
-	if len(report.Findings) == 0 {
-		return nil
-	}
 	w := &stickyWriter{out: out, pal: pal}
+	if len(report.Findings) == 0 {
+		w.entry("lint:")
+		w.printf("  %s — no findings\n", name)
+		return w.err
+	}
 	statement := 0
 	var docs []string
 	for _, f := range report.Findings {

@@ -33,7 +33,7 @@ and `--expect-fingerprint` together (see [Apply a reviewed
 drop](cli.md#apply-a-reviewed-drop)).
 Exit 2 covers every refusal cause; the exit code answers *should this
 proceed*, the report's typed `reason` and disposition answer *why not*. The contract is
-`migrate`'s: `lint` exits 1 when a script has error-severity findings
+`migrate`'s: `lint` exits 2 when a script has error-severity findings
 (warnings alone exit 0) and `lint --desired` exits 2 when it refuses a desired file, and `diff` prints the plan and exits 2 when it
 contains a statement execution would refuse — a missing table is diff's
 greenfield case (the plan creates the table), not a refusal, unlike the
@@ -101,7 +101,7 @@ here first.
 A usage error exits 1 and writes the usage and the error to stderr; stdout
 carries only the command's output, including under `--json`.
 
-Refusals from every command — `migrate`, its dry run, `diff`, and `pull` — share
+Refusals from every command — `migrate`, its dry run, `diff`, `pull`, and `lint` — share
 exit 2, so a gate branches on the status without caring which subcommand produced
 it; exit 3 is `migrate`'s alone, because no other command executes DDL, and only
 `migrate --accept-blocking` reaches the passthrough that produces it.
@@ -111,10 +111,13 @@ non-zero status as failure is fail-closed for all three non-zero codes; a caller
 that deliberately permits the passthrough allows 3 explicitly. The rationale is in
 [lock-budgeted-passthrough.md](lock-budgeted-passthrough.md#exit-codes).
 
-`lint --desired` refuses with exit 2 as well. The offline `lint` exits 1 when a
-script has error-severity findings (warnings alone exit 0), and `suggest` exits 0
-on any script it can parse — its findings never gate; only an unreadable or
-unparsable script exits 1.
+The offline `lint` refuses with exit 2 as well: a script with error-severity
+findings, the statements pg-sprite would refuse, exits 2 after the report, and
+so does a desired file `lint --desired` refuses; warnings alone exit 0. A
+missing, unreadable, or unparsable file is an input error and exits 1, as
+`migrate` does for a statement that does not parse, so a gate tells a refused
+script from a broken job. `suggest` exits 0 on any script it can parse — its
+findings never gate; only an unreadable or unparsable script exits 1.
 
 Two more cases a caller must handle:
 
@@ -1136,6 +1139,39 @@ $ pg-sprite lint /tmp/changes.sql --json
   "errors": 0,
   "warnings": 2
 }
+```
+
+### A statement pg-sprite would refuse (`unsupported-operation`) — exit 2
+
+An error-severity finding is a refusal: the report prints, then the command
+exits 2 with no error line, the code every other command uses for a refusal.
+
+```console
+$ pg-sprite lint /tmp/bad.sql
+/tmp/bad.sql:1:1:
+  ALTER TABLE users ADD CONSTRAINT no_overlap EXCLUDE USING gist (room WITH =);
+
+error[unsupported-operation]:
+  ADD CONSTRAINT no_overlap — pg-sprite does not recognize this operation
+  and will not run it
+
+docs:
+  https://github.com/block/pg-sprite/blob/main/docs/postgres-online-ddl-reference.md#unsupported-operation
+
+lint:
+  /tmp/bad.sql — 1 finding, 1 error, 0 warnings
+```
+
+### A clean script — exit 0
+
+A script with no findings still closes with the summary; under `--json` it
+prints the empty report (`"findings": []`). `lint --desired` prints the same
+line for an admitted file.
+
+```console
+$ pg-sprite lint /tmp/ok.sql
+lint:
+  /tmp/ok.sql — no findings
 ```
 
 ### A desired file refused offline (`lint --desired`) — exit 2

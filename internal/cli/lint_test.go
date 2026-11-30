@@ -14,12 +14,88 @@ import (
 	"github.com/block/pg-sprite/pkg/verdict"
 )
 
-func TestLintCleanScriptPrintsNothing(t *testing.T) {
+// A clean script still closes with the lint summary, so a run that checked
+// the file never looks like one that did nothing. This is the renderer's
+// own unit test — everything else asserts typed fields.
+func TestLintCleanScriptPrintsTheCleanSummary(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "ok.sql")
+	require.NoError(t, os.WriteFile(path,
+		[]byte("CREATE INDEX CONCURRENTLY orders_user_id_idx ON orders (user_id);\n"), 0o600))
+
 	var out strings.Builder
-	cmd := LintCmd{}
-	err := cmd.runLint(strings.NewReader("CREATE TABLE t (id int)"), &out)
+	err := (&LintCmd{Path: path}).runLint(strings.NewReader(""), &out)
 	require.NoError(t, err)
-	assert.Empty(t, out.String())
+	assert.Equal(t, "lint:\n  "+path+" — no findings\n", out.String())
+
+	out.Reset()
+	err = (&LintCmd{}).runLint(strings.NewReader("CREATE TABLE t (id int)"), &out)
+	require.NoError(t, err)
+	assert.Equal(t, "lint:\n  <stdin> — no findings\n", out.String())
+}
+
+// Under --json a clean script prints the empty report, not nothing, so a
+// consumer always has a document to parse.
+func TestLintCleanScriptJSONIsTheEmptyReport(t *testing.T) {
+	var out strings.Builder
+	err := (&LintCmd{JSON: true}).runLint(strings.NewReader(
+		"CREATE INDEX CONCURRENTLY orders_user_id_idx ON orders (user_id);"), &out)
+	require.NoError(t, err)
+	var report lint.Report
+	require.NoError(t, json.Unmarshal([]byte(out.String()), &report), out.String())
+	assert.Equal(t, lint.EmptyReport(), report)
+}
+
+// lint shares the closed exit mapping: a script with an error-severity
+// finding is a refusal (exit 2, like every other command's refusal, with no
+// error line — the report already says why), while a script that cannot be
+// read or parsed is an input error (exit 1, as migrate's unparsable
+// statement is), and a clean or warnings-only script exits 0.
+func TestLintExitCodes(t *testing.T) {
+	missing := filepath.Join(t.TempDir(), "nope.sql")
+	cases := []struct {
+		name       string
+		cmd        LintCmd
+		script     string
+		wantCode   int
+		wantReport bool
+	}{
+		{
+			name:     "clean script",
+			script:   "CREATE INDEX CONCURRENTLY orders_user_id_idx ON orders (user_id);",
+			wantCode: 0,
+		},
+		{
+			name:     "warnings only: a blocking index build",
+			script:   "CREATE INDEX orders_user_id_idx ON orders (user_id);",
+			wantCode: 0,
+		},
+		{
+			name:     "refused: an exclusion constraint the engine does not recognize",
+			script:   "ALTER TABLE rooms ADD CONSTRAINT no_overlap EXCLUDE USING gist (room WITH =);",
+			wantCode: verdict.ExitCodeRefused,
+		},
+		{
+			name:       "unparsable script",
+			script:     "CREATE TABEL t (id int);",
+			wantCode:   exitFailed,
+			wantReport: true,
+		},
+		{
+			name:       "missing file",
+			cmd:        LintCmd{Path: missing},
+			wantCode:   exitFailed,
+			wantReport: true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var out strings.Builder
+			err := tc.cmd.runLint(strings.NewReader(tc.script), &out)
+			code, report := exitStatus(err)
+			assert.Equal(t, tc.wantCode, code, "err: %v", err)
+			assert.Equal(t, tc.wantReport, report)
+		})
+	}
 }
 
 // Warning findings are reported but do not fail the command; only
@@ -34,6 +110,7 @@ func TestLintWarningsPassErrorsFail(t *testing.T) {
 	err = cmd.runLint(strings.NewReader(
 		"ALTER TABLE t ADD CONSTRAINT no_overlap EXCLUDE USING gist (room WITH =)"), &out)
 	require.ErrorIs(t, err, ErrLintFindings)
+	require.ErrorIs(t, err, verdict.ErrRefused)
 
 	var report lint.Report
 	require.NoError(t, json.Unmarshal([]byte(out.String()), &report))
@@ -169,6 +246,8 @@ func TestLintParseFailureIsErrorNotFinding(t *testing.T) {
 	err := cmd.runLint(strings.NewReader("CREATE TABEL t (id int)"), &out)
 	require.Error(t, err)
 	assert.NotErrorIs(t, err, ErrLintFindings)
+	assert.NotErrorIs(t, err, verdict.ErrRefused, "invalid SQL is an input error, not a refusal")
+	assert.Empty(t, out.String())
 }
 
 // lint --desired checks a desired schema file with the admission diff and
@@ -193,8 +272,10 @@ CREATE POLICY owners ON documents FOR ALL USING (owner_id = current_setting('app
 
 		out.Reset()
 		require.NoError(t, (&LintCmd{Desired: true}).runLint(strings.NewReader(admitted), &out))
-		assert.Empty(t, out.String())
+		assert.Equal(t, "lint:\n  <stdin> — no findings\n", out.String(),
+			"an admitted file closes with the clean summary")
 
+		out.Reset()
 		require.NoError(t, (&LintCmd{Desired: true, JSON: true}).runLint(strings.NewReader(admitted), &out))
 		var report lint.Report
 		require.NoError(t, json.Unmarshal([]byte(out.String()), &report))
@@ -205,7 +286,7 @@ CREATE POLICY owners ON documents FOR ALL USING (owner_id = current_setting('app
 		var out strings.Builder
 		require.NoError(t, (&LintCmd{Desired: true}).runLint(strings.NewReader(
 			"CREATE TYPE status AS ENUM ('active', 'closed');\n"), &out))
-		assert.Empty(t, out.String())
+		assert.Equal(t, "lint:\n  <stdin> — no findings\n", out.String())
 	})
 
 	cases := []struct {
