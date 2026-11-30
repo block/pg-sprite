@@ -179,6 +179,54 @@ func TestPrintedVerdictErrorPointsADetailThatHoldsAJoinedLayer(t *testing.T) {
 	assert.True(t, ok, "the detail holds the whole error, so the error line points at it")
 }
 
+// errors.Join(err, cleanupErr) with a nil cleanupErr says only err, so a
+// layer that joins context.Canceled with nothing is as bare as the
+// sentinel, and a detail whose prose mentions "context canceled" keeps the
+// full error line.
+func TestPrintedVerdictErrorKeepsAnErrorWhoseOnlyMatchIsASentinelJoinedWithNothing(t *testing.T) {
+	var closeErr error
+	runErr := fmt.Errorf("copy chunk [1, 2000] of public.orders: %w", errors.Join(context.Canceled, closeErr))
+	v := verdict.Verdict{
+		Outcome: verdict.OutcomeFailed,
+		Table:   "public.orders",
+		Code:    "cancelled-by-caller",
+		Detail:  "the run stopped when its context ended (context canceled); rerun the same statement to resume it",
+	}
+	assert.Same(t, runErr, printedVerdictError(v, runErr))
+}
+
+// The detail is built from the step's error, and the layer above it joins
+// that error with context.Canceled. The detail states every error the layer
+// joins that is not a bare sentinel, so the error line points at the verdict.
+func TestPrintedVerdictErrorPointsADetailThatHoldsTheStepErrorAJoinedLayerWraps(t *testing.T) {
+	stepErr := fmt.Errorf("lock session lost: %w", errors.New("connection reset"))
+	runErr := fmt.Errorf("copy chunk [1, 2000] of public.orders: %w: %w", stepErr, context.Canceled)
+	v := verdict.Verdict{
+		Outcome: verdict.OutcomeFailed,
+		Table:   "public.orders",
+		Code:    "execution-failed",
+		Detail:  "the copy-and-swap run stopped: " + stepErr.Error() + "; rerun the same statement to resume it",
+	}
+	_, ok := errors.AsType[*printedFailureError](printedVerdictError(v, runErr))
+	assert.True(t, ok, "the detail holds the step's own error, which the layer wraps")
+}
+
+// errors.Join(stepErr, closeErr) where the detail states the step's error
+// but not the close error: pointing at the verdict would drop the close
+// error from stderr, so the error line keeps the full error.
+func TestPrintedVerdictErrorKeepsAJoinedCloseErrorTheDetailDoesNotState(t *testing.T) {
+	stepErr := errors.New("lock session lost")
+	runErr := fmt.Errorf("copy chunk [1, 2000] of public.orders: %w",
+		errors.Join(stepErr, errors.New("close copy connection: broken pipe")))
+	v := verdict.Verdict{
+		Outcome: verdict.OutcomeFailed,
+		Table:   "public.orders",
+		Code:    "execution-failed",
+		Detail:  "the copy-and-swap run stopped: " + stepErr.Error() + "; rerun the same statement to resume it",
+	}
+	assert.Same(t, runErr, printedVerdictError(v, runErr))
+}
+
 // A desired-state run stops at its failed statement, so the last of the
 // printed verdicts is the slot lag stop's, and the error line points at
 // it. The statement before it executed; pointing at that one would leave

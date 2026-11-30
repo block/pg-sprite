@@ -2,7 +2,6 @@ package cli
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"slices"
@@ -99,26 +98,59 @@ func verdictStatesError(v verdict.Verdict, err error) bool {
 // bare sentinel such as context.Canceled or io.EOF is no such error: its
 // few words can stand in a detail's prose that names some other cause, so
 // a layer that is one never counts, and the error line keeps the full
-// error unless a layer with its own text matches.
+// error unless a layer with its own text matches. A layer that joins
+// several errors, through errors.Join or more than one %w, is stated when
+// its own text is, or when the detail states every error it joins that is
+// not a bare sentinel (detailStatesEveryError).
 func detailStatesError(detail string, err error) bool {
-	for e := err; e != nil; e = errors.Unwrap(e) {
-		if isBareSentinel(e) {
-			continue
-		}
-		if text := e.Error(); text != "" && strings.Contains(detail, text) {
+	if err == nil {
+		return false
+	}
+	if !isBareSentinel(err) {
+		if text := err.Error(); text != "" && strings.Contains(detail, text) {
 			return true
 		}
+	}
+	// The switch asks how this one layer wraps, which errors.As cannot:
+	// errors.As would answer for the first layer down the chain that wraps.
+	var layer any = err
+	switch layer := layer.(type) {
+	case interface{ Unwrap() []error }:
+		return detailStatesEveryError(detail, layer.Unwrap())
+	case interface{ Unwrap() error }:
+		return detailStatesError(detail, layer.Unwrap())
 	}
 	return false
 }
 
-// isBareSentinel reports whether the layer e is itself one of the standard
-// library's sentinel errors, whose text says what ended a read or a wait
-// but not which step failed or why. It compares the layer, not the tree
-// under it: a layer that joins a sentinel with other errors, through
-// errors.Join or more than one %w, has text of its own and is not one.
+// detailStatesEveryError reports whether detail states each of errs that is
+// not a bare sentinel, and at least one is. A detail that states the step's
+// error but not a close error joined beside it leaves the close error to
+// the full error line, rather than dropping it from stderr.
+func detailStatesEveryError(detail string, errs []error) bool {
+	stated := false
+	for _, e := range errs {
+		if e == nil || isBareSentinel(e) {
+			continue
+		}
+		if !detailStatesError(detail, e) {
+			return false
+		}
+		stated = true
+	}
+	return stated
+}
+
+// isBareSentinel reports whether the layer e says no more than one of the
+// standard library's sentinel errors, whose text says what ended a read or
+// a wait but not which step failed or why: its text is the sentinel's. That
+// is the sentinel itself, a %w of it with no words around it, and an
+// errors.Join of it and a nil error. A layer that joins a sentinel with an
+// error of its own has text of its own and is not one.
 func isBareSentinel(e error) bool {
-	return slices.Contains([]error{context.Canceled, context.DeadlineExceeded, io.EOF, io.ErrUnexpectedEOF}, e)
+	text := e.Error()
+	return slices.ContainsFunc([]error{context.Canceled, context.DeadlineExceeded, io.EOF, io.ErrUnexpectedEOF},
+		func(sentinel error) bool { return text == sentinel.Error() })
 }
 
 // schemaChangeOn names a schema change by its table, or without one when
