@@ -1268,3 +1268,36 @@ func TestDryRunTextWarnsOfTheSubscriptionsAChangeStops(t *testing.T) {
 	assert.Contains(t, text, `warning: DROP COLUMN note — replication into this table from subscription "sub_orders" stops on the first change the publisher sends that the table can no longer take; drop the column on the publisher first, or take it out of the publication, then run the change here`)
 	assert.Contains(t, text, `note: ADD CONSTRAINT orders_kind_check CHECK — replication into this table from subscriptions "sub_orders", "sub_audit" stops at the first row the publisher sends that breaks the new rule; add the same rule on the publisher first, so it never sends a row that breaks it`)
 }
+
+// A retype whose copy-and-swap run stopped after its swap committed now
+// classifies as metadata-only against the swapped-in table, but the run
+// resumes the stopped copy-and-swap run instead. The report names the
+// resume and the phase, and leaves out the current shape's classification,
+// which describes a run that does not happen.
+func TestDryRunTextNamesTheResumeOfAStoppedRun(t *testing.T) {
+	r := plan.NewReport(plan.SourceAlter)
+	r.Schema, r.Table, r.ServerVersion = "public", "orders", "16.10"
+	r.Disposition = router.DispositionExecute
+	r.Statements = []plan.Statement{{
+		SQL:         `ALTER TABLE "orders" ALTER COLUMN "qty" TYPE bigint`,
+		Route:       planner.RouteNative,
+		Backend:     router.BackendNative,
+		Disposition: router.DispositionExecute,
+		Decisions: []planner.Decision{{
+			Operation: "ALTER COLUMN qty TYPE bigint",
+			Route:     planner.RouteNative,
+			Reason:    planner.ReasonMetadataOnly,
+		}},
+		ExecSQL:   []string{`ALTER TABLE "orders" ALTER COLUMN "qty" TYPE bigint`},
+		Execution: planner.ExecutionAutocommit,
+	}}
+	require.NoError(t, plan.ResumeStoppedRun(&r, plan.Resume{Phase: "cutover", Mode: plan.ResumeOffline}))
+
+	var out strings.Builder
+	require.NoError(t, writeDryRunTextWithCopySwapFlags(&out, palette{}, r, copySwapRunFlags{blockWrites: "public.orders"}))
+	text := strings.Join(strings.Fields(out.String()), " ")
+	assert.Contains(t, text, "pg-sprite will resume the copy-and-swap run of this statement stopped in phase cutover")
+	assert.NotContains(t, text, "will run it as a copy-and-swap")
+	assert.NotContains(t, text, "metadata-only")
+	assert.Contains(t, out.String(), "plan:\n  public.orders (PostgreSQL 16.10) — 1 statement, 1 step to run, 0 refused\n")
+}

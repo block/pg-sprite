@@ -172,7 +172,14 @@ func writeStatementDiagnostics(w *stickyWriter, n int, ps plan.Statement, runner
 	// whose type makes it NOT NULL, whose path names that type.
 	notNullHelped := false
 	columnLimitHelped := false
-	for _, d := range ps.Decisions {
+	decisions := ps.Decisions
+	if ps.Resumes != nil {
+		// The decisions classify the table's current shape, which the run
+		// does not route: it resumes the stopped copy-and-swap run, and the
+		// resume note below says so.
+		decisions = nil
+	}
+	for _, d := range decisions {
 		w.diag(decisionSeverity(ps, d), string(d.Reason),
 			fmt.Sprintf("%s — %s", d.Operation, decisionImpactText(d)))
 		codes = appendCode(codes, string(d.Reason))
@@ -345,7 +352,12 @@ func writeExecutionNotes(w *stickyWriter, ps plan.Statement, runner, desiredTabl
 		if desiredTable == "" {
 			// The imperative dry run ran the route's preflight under the
 			// run's own flags, which its copy-and-swap entry names.
-			w.diag("note", "", runner+" will run it as a copy-and-swap: build a shadow table with the change applied, copy the rows into it, verify, then swap the two under a brief lock")
+			if ps.Resumes != nil {
+				w.diag("note", "", runner+" will resume the copy-and-swap run of this statement stopped in phase "+ps.Resumes.Phase+
+					": it carries on from that phase with what the run left standing, whatever the statement routes to against the table's current shape")
+			} else {
+				w.diag("note", "", runner+" will run it as a copy-and-swap: build a shadow table with the change applied, copy the rows into it, verify, then swap the two under a brief lock")
+			}
 			w.diag("note", "", "this dry run ran the route's preflight under this command's flags — privileges, the table's shape, logical decoding for a live run, free disk — and wrote nothing; the run reads it again before anything executes")
 			return 1
 		}

@@ -1282,7 +1282,8 @@ table between the read and the change's commit
 table since dropped refuses a create at the name
 (`TestRunReviewedCreateWithRowSecurityRefusesOverAStoppedRunOnADroppedTable`); and `AdmitStoppedRun`,
 `AdmitPlanStoppedRun`, and `AdmitRowSecurityStoppedRun` in the dry runs, which end in the
-refusal the apply gives. The row security executors read no row themselves: a host reaches them
+refusal the apply gives, beside `ResumesStoppedRun`, which reads the same row to plan the resume
+of the stopped statement and runs nothing. The row security executors read no row themselves: a host reaches them
 through the migrate doors. `ALTER TYPE ... ADD VALUE` is exempt: it locks no table and changes
 nothing in a table's model; and so is a reviewed plan's blocking drop of a partitioned table's
 index, since no copy-and-swap run can stop on a partitioned table.

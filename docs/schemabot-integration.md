@@ -1581,9 +1581,15 @@ then judges the row itself under the table's lock. With neither relation standin
 as they would with no row. `--dry-run` reads the row the same way, imperative and desired-state
 alike (`migrate.AdmitStoppedRun`, `migrate.AdmitPlanStoppedRun`, and
 `migrate.AdmitRowSecurityStoppedRun` are the checks it makes), and ends in the refusal the
-apply would give, at the point the apply gives it; the dry run of the stopped statement itself
-is not refused and shows the route against the table's current shape, while the apply resumes
-it through copy-and-swap. Two paths make no check, deliberately: `ALTER TYPE ... ADD VALUE`
+apply would give, at the point the apply gives it. The imperative dry run of the stopped
+statement itself is not refused: its plan shows the resume the apply makes, the statement
+carrying the `copy-and-swap` route and backend and a `resumes` object naming the phase the run
+stopped in, its mode, and when it last saved ([plan report](plan-report.md#statement-fields)),
+whatever it routes to against the table's current shape. A desired-state dry run whose plan
+starts with the stopped statement is admitted as a resume, but its plan shows that statement
+against the table's current shape, with no `resumes`. A host asks the same question with `migrate.ResumesStoppedRun` beside
+`migrate.AdmitStoppedRun`: refused by the one, resumed by the other, routed as usual when
+neither; `plan.ResumeStoppedRun` marks its report. Two paths make no check, deliberately: `ALTER TYPE ... ADD VALUE`
 names a type and locks no table, and an enum label is not part of a table's shape, so it
 cannot change what a stopped run holds — the label is added and the stopped run still resumes
 and finishes; and a reviewed plan's blocking drop of a partitioned table's index (under
