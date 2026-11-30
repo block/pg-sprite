@@ -107,7 +107,10 @@ func TestResumesStoppedRunAnswersOnlyForTheStoppedStatement(t *testing.T) {
 	resume, resumes, err := ResumesStoppedRun(t.Context(), f.pool, retype, f.schema, "orders", Options{})
 	require.NoError(t, err)
 	require.True(t, resumes, "the stopped statement resumes its run")
-	assert.Equal(t, plan.Resume{Phase: "verifying"}, resume)
+	assert.Equal(t, "verifying", resume.Phase)
+	assert.Equal(t, plan.ResumeOffline, resume.Mode, "the stopped run fenced the source's writes")
+	row := f.inspectRow(t)
+	assert.True(t, row.UpdatedAt.Equal(resume.LastSaved), "the resume names the row's last save: %v, row %v", resume.LastSaved, row.UpdatedAt)
 
 	restart := Options{}
 	restart.CopySwap.Restart = f.schema + ".orders"
