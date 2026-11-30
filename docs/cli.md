@@ -32,7 +32,12 @@ export PGSPRITE_URL='postgres://pgsprite:pgsprite@localhost:5432/pgsprite?sslmod
 
 Every session pg-sprite opens runs under a bounded `lock_timeout` (3s) and,
 for ordinary statements, a `statement_timeout` (30s); `--lock-timeout` and
-`--statement-timeout` change them. The two long steps have budgets of their
+`--statement-timeout` change them. `--lock-timeout` is also the `lock_timeout`
+of every copy-and-swap step that locks the table, its shadow, or the old table
+(the shadow build, the write fence, the copy, the verification, the cutover
+attempts, the drop of the old table), and with `--copy-and-swap` must be
+shorter than 15s, half those steps' own 30s `statement_timeout`, since the swap
+waits for two locks in one statement. The two long steps have budgets of their
 own, which `--statement-timeout` does not extend: a concurrent index build
 (`--index-build-timeout`, 30m) and a `VALIDATE CONSTRAINT`
 (`--validate-timeout`, 30m). For TLS, pass a CA bundle with `--ca-cert` (or
@@ -314,7 +319,7 @@ to copy-and-swap: it copies the rows into a shadow table while streaming live
 writes, verifies the copy, and swaps the tables under a brief lock.
 
 ```console
-$ pg-sprite migrate --dry-run --copy-and-swap --alter "ALTER TABLE orders ALTER COLUMN user_id TYPE bigint"
+$ pg-sprite migrate --copy-and-swap --free-disk 10GiB --dry-run --alter "ALTER TABLE orders ALTER COLUMN user_id TYPE bigint"
 statement 1:
   ALTER TABLE orders ALTER COLUMN user_id TYPE bigint;
 
@@ -325,28 +330,49 @@ note[type-rewrite]:
 
 note:
   pg-sprite will run it as a copy-and-swap: build a shadow table with the
-  change applied, copy the rows into it while streaming live writes,
-  verify, then swap the two under a brief lock (needs --copy-and-swap to
-  open the preview route, --free-disk, and logical decoding on the server;
-  --block-writes instead blocks the table's writes until the swap (offline
-  mode))
+  change applied, copy the rows into it, verify, then swap the two under a
+  brief lock
+
+note:
+  this dry run ran the route's preflight under this command's flags —
+  privileges, the table's shape, logical decoding for a live run, free
+  disk — and wrote nothing; the run reads it again before anything
+  executes
+…
+copy-and-swap:
+  - live: writes to public.orders keep flowing and stream through a
+    replication slot, and a run that streams stops once the slot holds
+    more than 1.0 GiB of WAL (the --slot-lag-ceiling default)
+  - free disk (--free-disk): 10.0 GiB declared, which the preflight found
+    covers the space this run still needs, that ceiling included
+  - the old table is dropped before the run reports done
 …
 apply:
-  re-run without --dry-run, adding --free-disk SIZE, the free space on the
-  table's volume; the server needs logical decoding, or add --block-writes
-  public.orders to block the table's writes instead
+  re-run without --dry-run
 ```
 
 The route is in preview, so the run must open it with `--copy-and-swap`, and
 must say how much disk is free so the preflight can check the shadow fits.
-The dry run takes `--copy-and-swap` as the run does: without it, the dry run
-ends in the run's own `copy-and-swap-refused` verdict, cause
-`copy-and-swap-not-enabled`, and exits 2, so a pipeline that gates on the dry
-run does not pass a change the run refuses. The route's other flags
-(`--free-disk`, `--slot-lag-ceiling`, `--keep-old`, `--block-writes`) are for
-the run only: the dry run executes nothing and checks no free space, so it
-rejects them, and a wrapper that shares one flag list between the two drops
-them from the dry run.
+Add `--dry-run` to the run's command line to preview that run: the dry run
+takes every flag the run takes (`--copy-and-swap`, `--free-disk`,
+`--slot-lag-ceiling`, `--keep-old`, `--block-writes`, `--restart`), runs the
+route's preflight under them, writes nothing, and ends in the verdict and
+exit code the run would give, or in the plan, whose `apply:` line is the same
+command without `--dry-run`. Without `--copy-and-swap` the dry run ends in the
+run's own `copy-and-swap-refused` verdict, cause `copy-and-swap-not-enabled`;
+live on a server without logical decoding, in cause
+`copy-and-swap-logical-decoding-unavailable`; with a `--free-disk` the shadow
+would not fit, or none, in cause `copy-and-swap-disk-headroom`. Each exits 2,
+so a pipeline that gates on the dry run does not pass a change the run
+refuses, and keeps one command line for both. The preflight checks the
+privileges of the role the dry run connects as, so preview as the role that
+runs the change. The dry run does not dial the route's lock session or check
+the pool's size; the run does both before its preflight. `--force` and
+`--accept-blocking` stay refused with `--dry-run`, which reports the plan
+without the override. `migrate --desired --dry-run` refuses `--free-disk`,
+`--slot-lag-ceiling`, `--cutover-attempts`, and `--keep-old`: it previews the plan without the
+route's preflight, which the run makes for each copy-and-swap statement when
+it reaches it.
 
 ```console
 $ pg-sprite migrate --copy-and-swap --free-disk 10GiB --alter "ALTER TABLE orders ALTER COLUMN user_id TYPE bigint"
@@ -389,8 +415,18 @@ refused (copy-and-swap-refused)
   detail:    public.orders changed since this run built its shadow (for example a column or index added by hand); the stopped run cannot resume, and it leaves shadow table public._pgsprite_c74da4a21f58f903_new, replication slot pgsprite_a725d037, which retains WAL on the server until it is dropped, publication pgsprite_a725d037, and the checkpoint row in phase verifying; start over by running the same pg-sprite migrate command with --restart public.orders, or abandon the run without running the change with pg-sprite discard public.orders
 ```
 
-Choosing between live and offline, what a run needs, and how to stop one are in
-[copy-and-swap.md](copy-and-swap.md).
+The swap never queues its lock behind a reader or writer: a transaction that
+holds the table through the cutover stops the run
+(`code: budget-lock-exceeded`), with nothing swapped, after about
+`--cutover-attempts` (5) times `--lock-timeout` (3s) plus a backoff between
+attempts, 20s by default; `--cutover-attempts 2 --lock-timeout 1s` gives way
+after 2.5s, and the largest budget allowed, 10 attempts with `--lock-timeout`
+just under 15s, waits about 172s, with a `--block-writes` run's writes blocked
+throughout ([cutover](copy-and-swap.md#cutover)). Every other step of the
+run that locks the table, the drop of the old table included, gives way after
+`--lock-timeout` too ([lock budget](copy-and-swap.md#lock-budget)).
+Choosing between live and offline, what a run needs, and how to stop one are
+in [copy-and-swap.md](copy-and-swap.md).
 
 `--keep-old` keeps the old table for a rollback window instead of dropping it. The
 detail then names it and the statement that drops it once you no longer need it
@@ -522,6 +558,9 @@ run ends by planning again to confirm nothing is left.
   remove or move one.
 - Extension types named without a schema, such as `citext` installed in
   `extensions`, need `--extension-schema extensions`.
+- A foreign key into a table in another schema, such as `auth.users`, needs
+  `--foreign-key-schema auth`. Without it the file is refused before
+  anything is planned.
 
 ### Apply a reviewed drop
 
@@ -708,8 +747,9 @@ A copy-and-swap run that stops before it finishes, whether killed, cut off,
 or refused at its cutover, has no session left, but it still holds its shadow
 table, its checkpoint row, and either a replication slot (a live run) or a
 write fence (a `--block-writes` run). The slot keeps WAL on the server until
-someone acts, and the fence refuses every write to the table. `status` lists
-every run with a checkpoint row in a non-terminal phase after the sessions:
+someone acts, and the fence refuses every write to the table until an
+operator disables it. `status` lists every run with a checkpoint row in a
+non-terminal phase after the sessions:
 
 ```console
 $ pg-sprite status
@@ -724,11 +764,16 @@ copy-and-swap runs with a checkpoint row: 1
 Each run shows its phase, when it last saved its row, the statement, and what
 it holds: the slot with its `wal_status` and the WAL it retains
 (`pg_current_wal_lsn()` minus its `restart_lsn`), and the write fence when one
-is installed, in which case the resume line adds `--block-writes`. A run a
-session holds the table's lock for is shown as `running (pid N)` with no next
-step. A stopped run ends with its two ways out: run the same statement again,
-which [resumes](copy-and-swap.md#stop-resume-and-start-over) it, or
-[`discard`](#abandon-a-stopped-copy-and-swap-run) it. With nothing to show,
+is installed, in which case the resume line adds `--block-writes`. The fence
+line says whether the fence refuses the table's writes: a fence trigger
+disabled by hand, or enabled for replica sessions only, is still installed (a
+discard takes it off) but lets writes through, as the `writes_blocked` of a
+`migrate` verdict on the same table reports. For a run stopped in phase
+`cutover`, whose swap may have committed and carried the fence to the retained
+source, the fence on that copy counts too. A run a session holds the table's
+lock for is shown as `running (pid N)` with no next step. A stopped run ends
+with its two ways out: run the same statement again, which
+[resumes](copy-and-swap.md#stop-resume-and-start-over) it, or [`discard`](#abandon-a-stopped-copy-and-swap-run) it. With nothing to show,
 `status` prints `no pg-sprite sessions or stopped runs`, and points at
 [`reap --dry-run`](#drop-orphan-slots) for a `pgsprite_` slot no checkpoint row
 names, which is not a run but still keeps WAL.
@@ -766,7 +811,10 @@ field, so a consumer that decoded the array decodes this object instead.
 | `stopped_runs[].running` | True while a session holds the table's lock, as a run in progress or a discard does |
 | `stopped_runs[].running_pid` | That session's backend pid, `0` when `running` is false |
 | `stopped_runs[].slot` | The replication slot the row names, `null` for a run that decodes no WAL: `name`; `exists`, false when no logical slot of the name is in this database, so a resume makes a new one and reconciles; `active`; `wal_status`; `retained_bytes`, the WAL it keeps, `null` when it does not exist or has no restart position, as a slot with `wal_status` `lost` does |
-| `stopped_runs[].write_fence` | True when the table carries the write fence, which refuses every write to it |
+| `stopped_runs[].write_fence` | True when the table carries a trigger of the write fence's name, whatever its enablement: what `discard` takes off. It does not say the fence refuses writes; `write_fence_standing` does |
+| `stopped_runs[].write_fence_standing` | The `writes_blocked` of a `migrate` verdict on the same table, under the name that pairs it with `write_fence` (`schemachange.WriteFenceStands`). True when the run's write fence refuses application writes: the fence is on the table, enabled `ALWAYS` as the run installed it or for origin sessions, and of the fence's shape. For a row in phase `cutover` the fence on the retained source counts too, so this can be true while `write_fence` is false; the table under the source's name is then the swapped-in one, which takes writes, and the fence refuses writes to the retained source only |
+
+A fence state `status` cannot read fails the command with no report, so `false` in `write_fence` or `write_fence_standing` always means the fence was read and found absent or not refusing writes.
 
 Both lists are always arrays, never `null`.
 
@@ -962,8 +1010,9 @@ the whole discard gives up after five minutes.
 
 It is refused, with exit 2 and nothing dropped, when:
 
-- a run on the table is in progress (`table-lock-held`): stop it with Ctrl-C
-  or `SIGTERM` first;
+- a run on the table is in progress (`table-lock-held`: the refusal's cause
+  here, and the code on the failed verdict `migrate` reports when another
+  session holds the table's lock): stop it with Ctrl-C or `SIGTERM` first;
 - the connection logs in as one role and runs as another (the `role`
   connection parameter, or `SET ROLE`) that cannot read when its own session
   started, so the table lock cannot identify its session
@@ -1104,7 +1153,7 @@ and row, checksum, and catch-up counters directly; that snapshot is the
 $ pg-sprite migrate --dry-run --json --alter "ALTER TABLE orders ADD COLUMN ref text UNIQUE" > plan.json; echo $?
 2
 $ jq -c '{format_version, table, disposition}' plan.json
-{"format_version": 41,"table":"orders","disposition":"rewrite-required"}
+{"format_version": 43,"table":"orders","disposition":"rewrite-required"}
 ```
 
 The exit code answers the question a pipeline asks first, without parsing
@@ -1128,6 +1177,15 @@ Each JSON shape is versioned:
 - [Status report](#status-report) above for `status`
 - [Reap report](#reap-report) above for `reap`
 - [Discard report](#discard-report) above for `discard`
+
+stderr is for the operator, not the script. A refusal prints its verdict and
+no error line. A failure prints its verdict, or a stopped `discard` its report,
+and one error line. When the printed detail already holds the error, that line
+names the table and the outcome and points at stdout, such as
+`pg-sprite: error: the schema change on public.orders failed (data-fault); the verdict on stdout says what happened and what to do next`;
+when the detail leaves the error out, the line carries the full error. An
+error before any verdict, such as a bad flag or an unreachable database,
+prints only its full error line.
 
 [cli-output-examples.md](cli-output-examples.md) has one captured example of
 every output, and an orchestrator that embeds the engine as a Go library should

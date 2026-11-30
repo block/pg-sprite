@@ -288,6 +288,8 @@ func TestBuildPartitionedIndexRefusesWhatItCannotBuild(t *testing.T) {
 			require.ErrorAs(t, err, &lockErr)
 			assert.Equal(t, f.schema, lockErr.Schema)
 			assert.Equal(t, "orders", lockErr.Table)
+			assert.Equal(t, held.BackendPID(), lockErr.Holder.PID)
+			assert.Equal(t, executor.CodeTableLockHeld, executor.OutcomeCode(err))
 			f.requireNothingBuilt(t, "orders", partitions...)
 
 			require.NoError(t, held.Release(t.Context()))

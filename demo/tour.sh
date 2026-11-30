@@ -70,10 +70,12 @@ dry_run() {
     if [ -n "${6:-}" ]; then
         ack=(--allow-destructive "$6")
     fi
-    # A copy-and-swap row opens the preview route, as its run must;
+    # A copy-and-swap row takes the flags its run takes — the preview
+    # route opened and the free disk declared, as execute_copy_swap runs
+    # it — since the dry run runs the route's preflight under them;
     # refused_closed_copy_swap covers the closed form.
     if [ "$route" = copy-and-swap ]; then
-        ack+=(--copy-and-swap)
+        ack+=(--copy-and-swap --free-disk 2GiB)
     fi
     step "$sql"
     if [ "$CHECK" = 1 ]; then
@@ -83,7 +85,7 @@ dry_run() {
         else
             assert_eq "dry-run refusal exit of [$sql]" 2 "$status"
         fi
-        assert_eq "plan format_version of [$sql]" 41 "$(jq -r '.format_version' <<<"$out")"
+        assert_eq "plan format_version of [$sql]" 43 "$(jq -r '.format_version' <<<"$out")"
         assert_eq "disposition of [$sql]" "$disposition" "$(jq -r '.disposition' <<<"$out")"
         assert_eq "route of [$sql]" "$route" "$(jq -r '.statements[0].route' <<<"$out")"
         assert_eq "reason of [$sql]" "$reason" "$(jq -r '.statements[0].decisions[0].reason' <<<"$out")"
@@ -342,7 +344,7 @@ diff_plan() {
     if [ "$CHECK" = 1 ]; then
         out=$("$PGS" diff --url "$PG_DSN" --desired "$desired" --schema public --json) || status=$?
         assert_eq "diff exit of [$desired]" 0 "$status"
-        assert_eq "diff format_version of [$desired]" 41 "$(jq -r '.format_version' <<<"$out")"
+        assert_eq "diff format_version of [$desired]" 43 "$(jq -r '.format_version' <<<"$out")"
         assert_eq "statement count of [$desired]" "$count" "$(jq -r '.statements | length' <<<"$out")"
         case "$(jq -r '.statements[0].sql' <<<"$out")" in
         *"$fragment"*) ;;
@@ -369,7 +371,7 @@ diff_advisory() {
     if [ "$CHECK" = 1 ]; then
         out=$("$PGS" diff --url "$PG_DSN" --desired "$desired" --schema public --json) || status=$?
         assert_eq "diff exit of [$desired]" 0 "$status"
-        assert_eq "diff format_version of [$desired]" 41 "$(jq -r '.format_version' <<<"$out")"
+        assert_eq "diff format_version of [$desired]" 43 "$(jq -r '.format_version' <<<"$out")"
         assert_eq "diff disposition of [$desired]" execute "$(jq -r '.disposition' <<<"$out")"
         assert_eq "statement count of [$desired]" "$count" "$(jq -r '.statements | length' <<<"$out")"
         assert_eq "advisory count of [$desired]" 1 "$(jq -r '.advisories | length' <<<"$out")"
@@ -397,7 +399,7 @@ diff_refused() {
     if [ "$CHECK" = 1 ]; then
         out=$("$PGS" diff --url "$PG_DSN" --desired "$desired" --schema public --json) || status=$?
         assert_eq "diff refusal exit of [$desired]" 2 "$status"
-        assert_eq "diff format_version of [$desired]" 41 "$(jq -r '.format_version' <<<"$out")"
+        assert_eq "diff format_version of [$desired]" 43 "$(jq -r '.format_version' <<<"$out")"
         assert_eq "diff disposition of [$desired]" refuse "$(jq -r '.disposition' <<<"$out")"
         assert_eq "diff reason of [$desired]" unsupported-statement "$(jq -r '.statements[0].reason' <<<"$out")"
         assert_eq "diff class of [$desired]" "$class" "$(jq -r '.statements[0].class' <<<"$out")"
@@ -438,7 +440,7 @@ run_pull() {
             out=$("$PGS" diff --url "$PG_DSN" --schema public --desired "$desired" --json) || status=$?
             assert_eq "diff exit of [$desired]" 0 "$status"
             # Plan report contract version (plan.FormatVersion), same pin as diff_plan.
-            assert_eq "diff format_version of [$desired]" 41 "$(jq -r '.format_version' <<<"$out")"
+            assert_eq "diff format_version of [$desired]" 43 "$(jq -r '.format_version' <<<"$out")"
             assert_eq "diff disposition of [$desired]" execute "$(jq -r '.disposition' <<<"$out")"
             case "$(basename "$desired")" in
             contacts.sql)

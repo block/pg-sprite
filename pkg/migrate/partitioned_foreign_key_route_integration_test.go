@@ -6,10 +6,10 @@ import (
 	"fmt"
 	"testing"
 
-	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/block/pg-sprite/internal/testutil"
 	"github.com/block/pg-sprite/pkg/dbconn"
 	"github.com/block/pg-sprite/pkg/migrate"
 	"github.com/block/pg-sprite/pkg/verdict"
@@ -24,31 +24,6 @@ func holdEventsTableLock(t *testing.T, url, schema string) *dbconn.TableLockSess
 	require.NoError(t, err)
 	t.Cleanup(func() { assert.NoError(t, lock.Release(context.WithoutCancel(t.Context()))) })
 	return lock
-}
-
-// tableLockHolders lists the backends that hold the table lock key, read
-// from pg_locks in the pool's database.
-func tableLockHolders(t *testing.T, pool *pgxpool.Pool, key dbconn.TableLockKey) []uint32 {
-	t.Helper()
-	rows, err := pool.Query(t.Context(), `
-		SELECT pid
-		  FROM pg_locks
-		 WHERE locktype = 'advisory'
-		   AND granted
-		   AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
-		   AND classid::bigint = $1
-		   AND objid::bigint = $2
-		 ORDER BY pid`,
-		int64(uint32(key.ClassID)), int64(uint32(key.ObjID)))
-	require.NoError(t, err)
-	var pids []uint32
-	for rows.Next() {
-		var pid uint32
-		require.NoError(t, rows.Scan(&pid))
-		pids = append(pids, pid)
-	}
-	require.NoError(t, rows.Err())
-	return pids
 }
 
 // On PostgreSQL 18 and later, migrate.Run adds a partitioned table's foreign
@@ -80,7 +55,7 @@ func TestRunAddsAPartitionedForeignKeyNotValidThenValidateFromPostgres18(t *test
 		fmt.Sprintf(`ALTER TABLE %q.%q VALIDATE CONSTRAINT %q`, schema, "events", "events_account_fk"),
 	}, v.ExecutedSQL)
 	assert.Equal(t, 3, foreignKeysIn(t, pool, schema), "the parent's foreign key and the one it cloned onto each partition")
-	assert.Equal(t, []uint32{lock.BackendPID()}, tableLockHolders(t, pool, lock.Lock().Key()),
+	assert.Equal(t, []uint32{lock.BackendPID()}, testutil.AdvisoryLockHolders(t, pool, lock.Lock().Key().ClassID, lock.Lock().Key().ObjID),
 		"the test's session is the table lock's only holder")
 }
 
@@ -104,6 +79,6 @@ func TestRunRoutesAPartitionedForeignKeyToTheBuildBeforePostgres18(t *testing.T)
 	assert.Equal(t, lock.BackendPID(), heldErr.Holder.PID)
 	assert.Equal(t, verdict.OutcomeFailed, v.Outcome)
 	assert.Zero(t, foreignKeysIn(t, pool, schema), "nothing was added")
-	assert.Equal(t, []uint32{lock.BackendPID()}, tableLockHolders(t, pool, lock.Lock().Key()),
+	assert.Equal(t, []uint32{lock.BackendPID()}, testutil.AdvisoryLockHolders(t, pool, lock.Lock().Key().ClassID, lock.Lock().Key().ObjID),
 		"the test's session is the table lock's only holder")
 }

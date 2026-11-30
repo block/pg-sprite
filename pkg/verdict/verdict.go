@@ -697,6 +697,15 @@ type Verdict struct {
 	// already existed. Detail says the same for a reader. False for every
 	// other verdict.
 	TableCreated bool `json:"table_created,omitempty"`
+	// AlreadyDetached is true on an executed verdict for a DETACH PARTITION
+	// whose partition was already a table of its own with the table's
+	// columns when the run read the catalog, so nothing ran. That is the
+	// state an earlier run, or a concurrent detach the server finished after
+	// its client went away, leaves; the catalog keeps no record of a finished
+	// detach, so a same-shaped table that never was a partition reads the
+	// same. ExecutedSQL is empty, and Detail says the same for a reader.
+	// False for every other verdict.
+	AlreadyDetached bool `json:"already_detached,omitempty"`
 	// ExtensionSchemas is set on a verdict whose run created the table
 	// from a desired file that named extension schemas: the schemas the
 	// create's unqualified names also resolved against, in search order
@@ -799,7 +808,8 @@ type Verdict struct {
 	// ExecutedSQL is the ordered SQL the engine actually ran and committed.
 	// On an executed verdict it is the substituted safer native sequence
 	// (empty when the submitted form ran as-is — a non-empty value is what
-	// tells automation a substitution happened). On a failed verdict it is
+	// tells automation a substitution happened — or when nothing ran
+	// because AlreadyDetached is set). On a failed verdict it is
 	// the committed prefix that remains: empty means nothing is known to
 	// have committed — and nothing at all did, unless Code is an
 	// outcome-unknown code, in which case the failed step itself (or the
@@ -832,6 +842,11 @@ type Verdict struct {
 	// refusal of an accepted DROP INDEX would have dropped; nil for every
 	// other verdict.
 	IndexUsage *IndexUsage `json:"index_usage,omitempty"`
+	// LockHolder is the session that held the table through a step's or a
+	// copy-and-swap cutover's whole wait outside the lock queue, so the
+	// lock was never requested; nil for every verdict that did not end on
+	// such a holder.
+	LockHolder *LockHolder `json:"lock_holder,omitempty"`
 }
 
 // RefusalCause is one of several causes behind a refusal: its typed cause,

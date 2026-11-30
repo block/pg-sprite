@@ -6,6 +6,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -200,12 +201,14 @@ func fullVerdict(t *testing.T) verdict.Verdict {
 		RetainedTable:             `"public"."_pgsprite_0000000000000000_old"`,
 		SlotLag:                   &verdict.SlotLag{Slot: "pgsprite_x", RetainedBytes: 3 << 20, UnconfirmedBytes: 1 << 20, CeilingBytes: 1 << 20, SuggestedCeilingBytes: 8 << 20, Resumable: true},
 		TableCreated:              true,
+		AlreadyDetached:           true,
 		ExtensionSchemas:          []string{"extensions"},
 		Abandoned:                 true,
 		LockTimeout:               "3s",
 		StatementTimeout:          "10m",
 		StatisticsRefresh:         &verdict.StatisticsRefresh{Columns: []string{"c"}, Pending: `ANALYZE "t"`},
 		IndexUsage:                &verdict.IndexUsage{IdxScans: 7, Unique: true, TrackCounts: true},
+		LockHolder:                &verdict.LockHolder{PID: 4123, Table: "public.t", Held: 3 * time.Second},
 		RefusedStatements: []verdict.RefusedStatement{
 			{Statement: 2, Line: 6, Column: 1, Detail: "statement kind not allowed in a desired schema: COMMENT ON TABLE t IS 'x'"},
 			{Statement: 3, Line: 8, Column: 3, Detail: "statement kind not allowed in a desired schema: CREATE FUNCTION f() ..."},

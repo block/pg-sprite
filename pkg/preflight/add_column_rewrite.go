@@ -213,11 +213,12 @@ const firstNormalObjectIDLiteral = "16384"
 // array of one), since a domain brings its own default and checks and a
 // composite or range can carry a domain; and anything the stored default
 // depends on that a user defined, such as a function, operator, cast, or
-// such a type. Built-in functions, operators, and types run fixed code
-// that reads no user table, and an enum's input reads only the catalog.
-// A collation runs no SQL, and the only relation a constant default can
-// depend on is one a regclass literal names, which is resolved from the
-// catalog when the statement is parsed.
+// such a type; and a built-in that reads a whole table, which
+// refsRunUserCode names. Other built-in functions, operators, and types
+// run fixed code that reads no user table, and an enum's input reads only
+// the catalog. A collation runs no SQL, and a relation the default
+// depends on is one a regclass literal names, which is resolved from the
+// catalog when the statement is parsed; reading it takes a function.
 //
 // INV: CO-9 — pg_catalog-qualified like the probe's other reads.
 const runsUserCodeQuery = `WITH col AS (
@@ -234,10 +235,39 @@ const runsUserCodeQuery = `WITH col AS (
 	  AND dep.objid OPERATOR(pg_catalog.=) d.oid
 	WHERE dep.refclassid OPERATOR(pg_catalog.<>) 'pg_catalog.pg_class'::pg_catalog.regclass
 	  AND dep.refclassid OPERATOR(pg_catalog.<>) 'pg_catalog.pg_collation'::pg_catalog.regclass
+	UNION ALL
+	SELECT 'pg_catalog.pg_proc'::pg_catalog.regclass, f.id[1]::pg_catalog.oid FROM col
+	JOIN pg_catalog.pg_attrdef d ON d.adrelid OPERATOR(pg_catalog.=) col.attrelid
+	  AND d.adnum OPERATOR(pg_catalog.=) col.attnum
+	CROSS JOIN LATERAL pg_catalog.regexp_matches(d.adbin::pg_catalog.text, ` + calledFunctionPattern + `, 'g') AS f(id)
 )
-SELECT EXISTS (
+` + refsRunUserCode
+
+// calledFunctionPattern matches each function a stored expression tree
+// calls, capturing its OID. pg_depend never lists a built-in object, since
+// the built-in catalog is pinned, so a built-in the expression calls is
+// found only in the tree itself.
+const calledFunctionPattern = `':funcid ([0-9]+)'`
+
+// refsRunUserCode completes a query whose refs CTE lists the objects
+// (refclassid, refobjid) an expression evaluates: it reports whether any of
+// them was defined outside the built-in catalog, an enum type, or an array
+// of a built-in or enum type, excepted. A built-in function that runs a
+// query over a table counts too: the XML mapping functions table_to_xml,
+// schema_to_xml, database_to_xml, and their xmlschema forms are STABLE, so
+// a default that calls one is stored without a rewrite, yet evaluating it
+// once reads every row of the tables it maps. Every other built-in that
+// runs a query is VOLATILE, which rewrites the table and is never stored.
+// Built-ins reach refs from the expression tree (calledFunctionPattern),
+// not from pg_depend.
+const refsRunUserCode = `SELECT EXISTS (
 	SELECT 1 FROM refs r
-	WHERE r.refobjid OPERATOR(pg_catalog.>=) ` + firstNormalObjectIDLiteral + `::pg_catalog.oid
+	WHERE EXISTS (
+		SELECT 1 FROM pg_catalog.pg_proc p
+		WHERE r.refclassid OPERATOR(pg_catalog.=) 'pg_catalog.pg_proc'::pg_catalog.regclass
+		  AND p.oid OPERATOR(pg_catalog.=) r.refobjid
+		  AND p.proname OPERATOR(pg_catalog.~) '^(table|schema|database)_to_xml')
+	OR r.refobjid OPERATOR(pg_catalog.>=) ` + firstNormalObjectIDLiteral + `::pg_catalog.oid
 	  AND NOT EXISTS (
 		SELECT 1 FROM pg_catalog.pg_type t
 		LEFT JOIN pg_catalog.pg_type e ON t.typcategory OPERATOR(pg_catalog.=) 'A'

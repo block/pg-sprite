@@ -4,7 +4,6 @@ import (
 	"context"
 	"testing"
 
-	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -19,6 +18,16 @@ import (
 func TestPartitionedFKBuildNeededStopsAtPostgres18(t *testing.T) {
 	for major, want := range map[int]bool{14: true, 15: true, 16: true, 17: true, 18: false, 19: false} {
 		assert.Equal(t, want, partitionedFKBuildNeeded(major), "PostgreSQL %d", major)
+	}
+}
+
+// The cutoff falls between the last 17 release and 18.0 as the server
+// reports them in server_version_num, so a wrong divisor moves it.
+func TestServerVersionNumNamesTheBuildCutoffExactly(t *testing.T) {
+	for versionNum, want := range map[int]bool{
+		140000: true, 170000: true, 179999: true, 180000: false, 180003: false, 190000: false,
+	} {
+		assert.Equal(t, want, partitionedFKBuildNeeded(serverMajorOf(versionNum)), "server_version_num %d", versionNum)
 	}
 }
 
@@ -43,31 +52,6 @@ func TestNeedsPartitionedForeignKeyBuildAnswersWithoutTheTableLock(t *testing.T)
 
 	require.NoError(t, err)
 	assert.Equal(t, major < 18, needs, "PostgreSQL %d", major)
-	assert.Equal(t, []uint32{lock.BackendPID()}, tableLockHolders(t, pool, lock.Lock().Key()),
+	assert.Equal(t, []uint32{lock.BackendPID()}, testutil.AdvisoryLockHolders(t, pool, lock.Lock().Key().ClassID, lock.Lock().Key().ObjID),
 		"the test's session is the table lock's only holder")
-}
-
-// tableLockHolders lists the backends that hold the table lock key, read
-// from pg_locks in the pool's database.
-func tableLockHolders(t *testing.T, pool *pgxpool.Pool, key dbconn.TableLockKey) []uint32 {
-	t.Helper()
-	rows, err := pool.Query(t.Context(), `
-		SELECT pid
-		  FROM pg_locks
-		 WHERE locktype = 'advisory'
-		   AND granted
-		   AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
-		   AND classid::bigint = $1
-		   AND objid::bigint = $2
-		 ORDER BY pid`,
-		int64(uint32(key.ClassID)), int64(uint32(key.ObjID)))
-	require.NoError(t, err)
-	var pids []uint32
-	for rows.Next() {
-		var pid uint32
-		require.NoError(t, rows.Scan(&pid))
-		pids = append(pids, pid)
-	}
-	require.NoError(t, rows.Err())
-	return pids
 }

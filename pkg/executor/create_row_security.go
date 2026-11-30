@@ -265,7 +265,7 @@ func executeCreateWithRowSecurity(ctx context.Context, pool *pgxpool.Pool, at pr
 	}
 	schema, table := at.Schema(), at.Table()
 	target := pgx.Identifier{schema, table}.Sanitize()
-	if err := checkScratchPrivilege(ctx, tx, target); err != nil {
+	if err := checkScratchPrivilege(ctx, tx, schema, target); err != nil {
 		return RowSecurityReport{}, err
 	}
 	// The scratch build runs as the session role and rolls back before the
@@ -313,6 +313,9 @@ func executeCreateWithRowSecurity(ctx context.Context, pool *pgxpool.Pool, at pr
 			return RowSecurityReport{}, fmt.Errorf("create %s: %w", target, asCreateCollision(err))
 		}
 		report.Statements = append(report.Statements, step.statement.SQL())
+	}
+	if err := schemadiff.ConfirmExtensionMembers(ctx, tx, schema, table, desired.ExtensionSchemas()); err != nil {
+		return RowSecurityReport{}, fmt.Errorf("create %s: %w", target, err)
 	}
 	if err := verifyUncommittedNames(ctx, tx, at, ownedClaims); err != nil {
 		return RowSecurityReport{}, err
@@ -383,21 +386,4 @@ func verifyUncommittedNames(ctx context.Context, tx pgx.Tx, at preflight.AbsentT
 	}
 	return fmt.Errorf("%w: %s would own %s instead of %s; nothing was committed",
 		ErrCreateCollision, target, quotedList(unclaimed), quotedList(missing))
-}
-
-// checkScratchPrivilege refuses before any DDL when the session cannot create
-// the scratch schema the row security is built in.
-func checkScratchPrivilege(ctx context.Context, tx pgx.Tx, target string) error {
-	var create bool
-	// INV: CO-9 — every function is pg_catalog-qualified.
-	err := tx.QueryRow(ctx,
-		"SELECT pg_catalog.has_database_privilege(current_user, pg_catalog.current_database(), 'CREATE')").Scan(&create)
-	if err != nil {
-		return fmt.Errorf("check scratch privilege for %s: %w", target, err)
-	}
-	if !create {
-		return fmt.Errorf("row security on %s requires CREATE on the database for scratch inspection: %w: %w: %w",
-			target, ErrRowSecurityRefused, ErrRowSecurityPrivileges, ErrRowSecurityDatabaseCreateRequired)
-	}
-	return nil
 }

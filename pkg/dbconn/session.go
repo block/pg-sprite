@@ -40,6 +40,9 @@ func connectDedicated(ctx context.Context, cfg Config) (*pgx.Conn, *pgxpool.Conf
 	}
 	conn, err := pgx.ConnectConfig(ctx, connConfig)
 	if err != nil {
+		if refusal := startupParameterRefusal(err, connConfig.RuntimeParams); refusal != nil {
+			return nil, nil, refusal
+		}
 		return nil, nil, fmt.Errorf("connect dedicated session: %w", err)
 	}
 	if err := pc.AfterConnect(ctx, conn); err != nil {

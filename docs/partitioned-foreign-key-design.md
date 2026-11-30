@@ -130,11 +130,11 @@ partitioned table to `AddPartitionedForeignKeyAsStep` on PostgreSQL 14–17, on 
 statement (`preflight.RoutesToPartitionedForeignKeyBuild`), before the planner's plain-table
 `NOT VALID` then `VALIDATE` steps meet the partitioned-parent refusal. On 18 those steps run as
 they are. The route reads the server version before any lock, so on 18 the run never reaches
-the build's lock. A host that chooses its own route asks `executor.NeedsPartitionedForeignKeyBuild`,
-a read of the server version that takes no table lock; the build still refuses 18 under its
-lock for a caller that did not ask. One cutoff, `preflight.PartitionedNotValidForeignKeyMajor`, decides the route, the
-partitioned-parent refusal of a `NOT VALID` foreign key, and the build's own check. A forced
-run and a submitted `NOT VALID` are not routed. The dry run plans the statement with the
+the build's lock. A host that chooses its own route asks
+`executor.NeedsPartitionedForeignKeyBuild`, a read of the server version that takes no table
+lock; the build still refuses 18 under its lock for a caller that did not ask. One cutoff,
+`preflight.PartitionedNotValidForeignKeyMajor`, decides the route, the partitioned-parent
+refusal of a `NOT VALID` foreign key, and the build's own check. A forced run and a submitted `NOT VALID` are not routed. The dry run plans the statement with the
 execution `partitioned-foreign-key-build` and reports the build's shape refusals
 (`not-add-foreign-key`, `partitioned-foreign-key-unsupported-shape`) and, through
 `migrate.AdmitPartitionedForeignKeyCatalog` and `executor.AdmitPartitionedForeignKey`, the
