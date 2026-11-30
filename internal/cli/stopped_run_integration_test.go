@@ -330,6 +330,10 @@ func TestMigrateDesiredRunsAnEmptyPlanOnceTheStoppedLiveCopySwapRunIsDiscarded(t
 	err := desiredCommand(t, f.url, f.schema, reverted).run(t.Context(), &refusal)
 	requireStoppedRunRefusal(t, err, refusal.String())
 	assert.True(t, slotPresent(t, f.pool, stopped.SlotName), "the refusal left the stopped run's slot")
+	assert.True(t, publicationPresent(t, f.pool, stopped.PublicationName), "the refusal left the stopped run's publication")
+	assert.True(t, f.relationPresent(t, stopped.ShadowTable), "the refusal left the stopped run's shadow")
+	_, found := f.row(t)
+	assert.True(t, found, "the refusal left the stopped run's row")
 
 	report, err := runDiscard(t, f.url, f.table())
 	require.NoError(t, err)
@@ -342,6 +346,12 @@ func TestMigrateDesiredRunsAnEmptyPlanOnceTheStoppedLiveCopySwapRunIsDiscarded(t
 		Slot:          stopped.SlotName,
 		Publication:   stopped.PublicationName,
 	}, report)
+	// The discard itself removes all four, before any desired run.
+	assert.False(t, slotPresent(t, f.pool, stopped.SlotName), "the discard dropped the slot")
+	assert.False(t, publicationPresent(t, f.pool, stopped.PublicationName), "the discard dropped the publication")
+	assert.False(t, f.relationPresent(t, stopped.ShadowTable), "the discard dropped the shadow")
+	_, found = f.row(t)
+	assert.False(t, found, "the discard deleted the row")
 
 	var converged strings.Builder
 	require.NoError(t, desiredCommand(t, f.url, f.schema, reverted).run(t.Context(), &converged), converged.String())
@@ -354,7 +364,7 @@ func TestMigrateDesiredRunsAnEmptyPlanOnceTheStoppedLiveCopySwapRunIsDiscarded(t
 	assert.False(t, slotPresent(t, f.pool, stopped.SlotName), "the slot no longer holds WAL")
 	assert.False(t, publicationPresent(t, f.pool, stopped.PublicationName))
 	assert.False(t, f.relationPresent(t, stopped.ShadowTable))
-	_, found := f.row(t)
+	_, found = f.row(t)
 	assert.False(t, found, "the checkpoint row is deleted")
 	f.assertSourceUntouched(t, 1000)
 }
