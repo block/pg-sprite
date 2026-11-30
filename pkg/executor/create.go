@@ -39,11 +39,13 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/block/pg-sprite/pkg/preflight"
 	"github.com/block/pg-sprite/pkg/progress"
+	"github.com/block/pg-sprite/pkg/schemadiff"
 	"github.com/block/pg-sprite/pkg/statement"
 )
 
@@ -296,7 +298,12 @@ func executeCreate(ctx context.Context, pool *pgxpool.Pool, at preflight.AbsentT
 			if cr.SetsRole() {
 				owner = cr.Owner()
 			}
-			return executeBoundedAttemptAs(ctx, pool, step, b, AttemptSearchPath(at.Schema(), ds.ExtensionSchemas()), owner, nil, nil)
+			// Each step can resolve a name through an extension schema, so
+			// each proves, before it commits, that the table reaches only
+			// extension objects there, as the plan's scratch build did.
+			return executeBoundedAttemptAs(ctx, pool, step, b, AttemptSearchPath(at.Schema(), ds.ExtensionSchemas()), owner, nil, func(ctx context.Context, tx pgx.Tx) error {
+				return schemadiff.ConfirmExtensionMembers(ctx, tx, at.Schema(), at.Table(), ds.ExtensionSchemas())
+			})
 		}, sleepContext, func(attempt int) {
 			if tracker != nil {
 				tracker.SetAttempt(attempt)

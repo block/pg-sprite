@@ -11,6 +11,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/block/pg-sprite/pkg/dbconn"
 	"github.com/block/pg-sprite/pkg/progress"
 	"github.com/block/pg-sprite/pkg/statement"
 )
@@ -110,6 +111,57 @@ func withReferencedTables(st statement.Statement, schema string, tables []locked
 		if !listed {
 			tables = append(tables, lockedTable{schema: ref.Schema, table: ref.Name, descendants: true, modes: writeLockModes()})
 		}
+	}
+	return tables, nil
+}
+
+// withDroppedForeignKeyTables adds the table each foreign key the statement
+// drops from schema.table references, other than those already listed. The
+// statement names only the constraint, so the referenced table is read from
+// the catalog. Dropping a foreign key takes ACCESS EXCLUSIVE on the table it
+// references, so the step waits there for readers and writers too.
+func withDroppedForeignKeyTables(ctx context.Context, q dbconn.Querier, st statement.Statement, schema, table string, tables []lockedTable) ([]lockedTable, error) {
+	ops, err := statement.ParseOps(st.SQL())
+	if err != nil {
+		return nil, fmt.Errorf("read the constraints %q drops: %w", st.SQL(), err)
+	}
+	var dropped []string
+	for _, op := range ops {
+		if op.Kind == statement.OpDropConstraint {
+			dropped = append(dropped, op.Name)
+		}
+	}
+	if len(dropped) == 0 {
+		return tables, nil
+	}
+	// INV: CO-9 — every relation and operator is pg_catalog-qualified.
+	rows, err := q.Query(ctx, `
+		SELECT refn.nspname, ref.relname
+		FROM pg_catalog.pg_constraint con
+		JOIN pg_catalog.pg_class rel ON rel.oid OPERATOR(pg_catalog.=) con.conrelid
+		JOIN pg_catalog.pg_namespace reln ON reln.oid OPERATOR(pg_catalog.=) rel.relnamespace
+		JOIN pg_catalog.pg_class ref ON ref.oid OPERATOR(pg_catalog.=) con.confrelid
+		JOIN pg_catalog.pg_namespace refn ON refn.oid OPERATOR(pg_catalog.=) ref.relnamespace
+		WHERE con.contype OPERATOR(pg_catalog.=) 'f'
+		      AND reln.nspname OPERATOR(pg_catalog.=) $1 AND rel.relname OPERATOR(pg_catalog.=) $2
+		      AND con.conname OPERATOR(pg_catalog.=) ANY ($3::pg_catalog.text[])
+		ORDER BY refn.nspname, ref.relname`, schema, table, dropped)
+	if err != nil {
+		return nil, fmt.Errorf("read the tables the foreign keys %q drops reference: %w", st.SQL(), err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var refSchema, refTable string
+		if err := rows.Scan(&refSchema, &refTable); err != nil {
+			return nil, fmt.Errorf("read a table the foreign keys %q drops reference: %w", st.SQL(), err)
+		}
+		listed := slices.ContainsFunc(tables, func(t lockedTable) bool { return t.schema == refSchema && t.table == refTable })
+		if !listed {
+			tables = append(tables, lockedTable{schema: refSchema, table: refTable, descendants: true, modes: readAndWriteLockModes()})
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("read the tables the foreign keys %q drops reference: %w", st.SQL(), err)
 	}
 	return tables, nil
 }
@@ -282,9 +334,12 @@ func waitOutsideLockQueue(ctx context.Context, pool *pgxpool.Pool, tables []lock
 	return holderWaitOutcome{waited: clock.now().Sub(start)}, nil
 }
 
-// LingeringHolderError reports that a transaction kept a lock that reads or
-// writes take on a table the step locks for the whole of
-// RetryPolicy.HolderWait, so the step ended without requesting its lock: an
+// LingeringHolderError reports that no gap in the locks that reads or
+// writes take on a table the step locks appeared for the whole of
+// RetryPolicy.HolderWait: one transaction kept such a lock, or
+// transactions that each held one overlapped without a break, and PID is
+// the one that had held its lock longest at the end. So the step ended
+// without requesting its lock: an
 // attempt queued behind that transaction would hold every later reader and
 // writer of the table behind itself for its lock budget, and a transaction
 // that outlasts the wait is not one the lock budget is there to absorb. The

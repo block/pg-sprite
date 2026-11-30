@@ -892,7 +892,7 @@ func TestDiscloseGreenfieldExecutionRequiresAbsentTable(t *testing.T) {
 }
 
 // The JSON shape is the adapter-facing contract: exact keys, exact
-// omissions. A consumer pins format_version 37 against this test.
+// omissions. A consumer pins format_version 43 against this test.
 func TestReportJSONShape(t *testing.T) {
 	exists := true
 	r := plan.Report{
@@ -921,6 +921,7 @@ func TestReportJSONShape(t *testing.T) {
 				Execution:        planner.ExecutionAutocommit,
 				ReplacedBy:       "t_c_idx1",
 				UniquenessKeptBy: "t_c_key",
+				LookupsKeptBy:    "t_c_d_idx",
 			},
 			{
 				SQL:         "ALTER TABLE t ADD COLUMN nickname text UNIQUE",
@@ -960,7 +961,7 @@ func TestReportJSONShape(t *testing.T) {
 	raw, err := json.Marshal(r)
 	require.NoError(t, err)
 	assert.JSONEq(t, fmt.Sprintf(`{
-		"format_version": 37,
+		"format_version": 43,
 		"source": "diff",
 		"schema": "public",
 		"table": "t",
@@ -982,7 +983,8 @@ func TestReportJSONShape(t *testing.T) {
 				"exec_sql": ["DROP INDEX CONCURRENTLY t_c_idx"],
 				"execution": "autocommit-each-step",
 				"replaced_by": "t_c_idx1",
-				"uniqueness_kept_by": "t_c_key"
+				"uniqueness_kept_by": "t_c_key",
+				"lookups_kept_by": "t_c_d_idx"
 			},
 			{
 				"sql": "ALTER TABLE t ADD COLUMN nickname text UNIQUE",
@@ -1030,7 +1032,7 @@ func TestReportJSONOmitsUnsetOptionalFields(t *testing.T) {
 	raw, err := json.Marshal(r)
 	require.NoError(t, err)
 	assert.JSONEq(t, `{
-		"format_version": 37,
+		"format_version": 43,
 		"source": "alter",
 		"disposition": "execute",
 		"fingerprint": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
@@ -1055,7 +1057,7 @@ func TestReportJSONAdvisoriesShape(t *testing.T) {
 	raw, err := json.Marshal(r)
 	require.NoError(t, err)
 	assert.JSONEq(t, `{
-		"format_version": 37,
+		"format_version": 43,
 		"source": "diff",
 		"schema": "public",
 		"table": "t",
@@ -1129,9 +1131,10 @@ func TestFingerprintCoversExecutionNotExplanation(t *testing.T) {
 	explained.Cause = executor.CreateShapePartitionOf
 	explained.ReplacedBy = "t_c_idx_new"
 	explained.UniquenessKeptBy = "t_c_key"
+	explained.LookupsKeptBy = "t_c_d_idx"
 	explained.Publications = []string{"cdc"}
 	assert.Equal(t, base, plan.Fingerprint([]plan.Statement{explained, b}),
-		"decisions, kind, destructive, guidance, reason, cause, replaced_by, uniqueness_kept_by, and publications are explanatory: identity unchanged")
+		"decisions, kind, destructive, guidance, reason, cause, replaced_by, uniqueness_kept_by, lookups_kept_by, and publications are explanatory: identity unchanged")
 
 	assert.NotEqual(t, base, plan.Fingerprint([]plan.Statement{b, a}),
 		"statement order is part of identity")
@@ -1197,6 +1200,60 @@ func TestFingerprintCoversPartitionedIndexBuildExecution(t *testing.T) {
 		plan.Fingerprint([]plan.Statement{literal}),
 		plan.Fingerprint([]plan.Statement{autocommit}),
 		"an autocommit execution is not hashed, so dry-run and run fingerprints that differ only in it agree")
+}
+
+// An ATTACH PARTITION run as the online attach is a different plan from the
+// same text run as written, which scans the new table under ACCESS
+// EXCLUSIVE, so a pin taken on one cannot run the other.
+func TestFingerprintCoversOnlineAttachExecution(t *testing.T) {
+	const sql = `ALTER TABLE app.events ATTACH PARTITION app.events_2026 FOR VALUES FROM (1) TO (2)`
+	literal := plan.Statement{
+		SQL:         sql,
+		ExecSQL:     []string{sql},
+		Route:       planner.RouteNative,
+		Backend:     router.BackendNative,
+		Disposition: router.DispositionExecute,
+	}
+	online := literal
+	online.Execution = planner.ExecutionOnlineAttach
+
+	assert.NotEqual(t,
+		plan.Fingerprint([]plan.Statement{literal}),
+		plan.Fingerprint([]plan.Statement{online}),
+		"the online attach is not the ATTACH as written")
+}
+
+// RouteOnlineAttach lifts a rewrite-required ATTACH PARTITION ... FOR
+// VALUES to the online attach and leaves a DEFAULT bound rewrite-required.
+// A report whose other statement still needs a rewrite stays
+// rewrite-required although the attach itself executes.
+func TestRouteOnlineAttachLiftsOnlyABoundedAttach(t *testing.T) {
+	const bounded = `ALTER TABLE app.events ATTACH PARTITION app.events_2026 FOR VALUES FROM (1) TO (2)`
+	const defaultBound = `ALTER TABLE app.events ATTACH PARTITION app.events_other DEFAULT`
+	rewrite := func(sql string) plan.Statement {
+		return plan.Statement{SQL: sql, Route: planner.RouteNative, Disposition: router.DispositionRewriteRequired}
+	}
+
+	r := plan.Report{Disposition: router.DispositionRewriteRequired, Statements: []plan.Statement{rewrite(bounded)}}
+	require.NoError(t, plan.RouteOnlineAttach(&r))
+	assert.Equal(t, router.DispositionExecute, r.Disposition)
+	assert.Equal(t, router.DispositionExecute, r.Statements[0].Disposition)
+	assert.Equal(t, planner.ExecutionOnlineAttach, r.Statements[0].Execution)
+	assert.Equal(t, []string{bounded}, r.Statements[0].ExecSQL)
+
+	r = plan.Report{Disposition: router.DispositionRewriteRequired, Statements: []plan.Statement{rewrite(defaultBound)}}
+	require.NoError(t, plan.RouteOnlineAttach(&r))
+	assert.Equal(t, router.DispositionRewriteRequired, r.Disposition)
+	assert.Equal(t, router.DispositionRewriteRequired, r.Statements[0].Disposition)
+	assert.Empty(t, r.Statements[0].Execution)
+
+	r = plan.Report{Disposition: router.DispositionRewriteRequired, Statements: []plan.Statement{
+		rewrite(bounded), rewrite(`ALTER TABLE app.events ALTER COLUMN id TYPE bigint`),
+	}}
+	require.NoError(t, plan.RouteOnlineAttach(&r))
+	assert.Equal(t, router.DispositionRewriteRequired, r.Disposition)
+	assert.Equal(t, router.DispositionExecute, r.Statements[0].Disposition)
+	assert.Equal(t, router.DispositionRewriteRequired, r.Statements[1].Disposition)
 }
 
 // A reviewed drop of a partitioned table's index pins the blocking form it
@@ -1289,7 +1346,7 @@ func TestFingerprintCoversExtensionSchemas(t *testing.T) {
 }
 
 // Sources is the closed vocabulary a consumer branches on; the set is
-// pinned to format_version 37.
+// pinned to format_version 43.
 func TestSourcesVocabularyPinned(t *testing.T) {
 	assert.Equal(t, []plan.Source{plan.SourceAlter, plan.SourceDiff}, plan.Sources())
 }

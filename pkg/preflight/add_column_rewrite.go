@@ -24,6 +24,15 @@ import (
 // guess.
 var ErrAddColumnProbeUnavailable = errors.New("the add-column proof cannot create its temporary table")
 
+// ErrAddColumnProbeLocked means an add-column probe needed a lock another
+// session held, on a system catalog or on an object the column's type or
+// default uses, and did not wait for it, so it proved nothing. The probe
+// never opens the live table. AddColumnFillsNull returns it, since a NULL
+// fill has no safe default answer; AddColumnRewrites does not, and reports
+// the column as statement.AddColumnUnproven instead. A later attempt
+// succeeds once the lock is released.
+var ErrAddColumnProbeLocked = errors.New("the probe could not take a lock at once")
+
 // AddColumnRewrites reports, for each column the ALTER TABLE in sql adds to
 // schema.table, what the server proved about adding it: whether it
 // rewrites the table, and if so whether the column's default or its type
@@ -132,10 +141,6 @@ const (
 	sqlstateReadOnlySQLTransaction = "25006"
 )
 
-// errProbeLockNotAvailable means a probe needed a lock it could not take
-// at once, so it proved nothing.
-var errProbeLockNotAvailable = errors.New("the probe could not take a lock at once")
-
 // proveAddColumn reports what the server proves about adding one column:
 // the probe adds it as the statement does, and when that rewrites, a
 // second probe adds the column's type alone to tell which one is the
@@ -148,7 +153,7 @@ var errProbeLockNotAvailable = errors.New("the probe could not take a lock at on
 func proveAddColumn(ctx context.Context, tx pgx.Tx, probeTable, column, probe string) (statement.AddColumnProof, error) {
 	added, err := probeRewrite(ctx, tx, probeTable, column, func(string) string { return probe })
 	switch {
-	case errors.Is(err, errProbeLockNotAvailable):
+	case errors.Is(err, ErrAddColumnProbeLocked):
 		return statement.AddColumnUnproven, nil
 	case err != nil:
 		return "", err
@@ -168,7 +173,7 @@ func proveAddColumn(ctx context.Context, tx pgx.Tx, probeTable, column, probe st
 		return "ALTER TABLE " + probeIdent + " ADD COLUMN " + pgx.Identifier{column}.Sanitize() + " " + added.typeName
 	})
 	switch {
-	case errors.Is(err, errProbeLockNotAvailable):
+	case errors.Is(err, ErrAddColumnProbeLocked):
 		return statement.AddColumnUnproven, nil
 	case err != nil:
 		return "", fmt.Errorf("add the type of column %q alone: %w", column, err)
@@ -208,11 +213,12 @@ const firstNormalObjectIDLiteral = "16384"
 // array of one), since a domain brings its own default and checks and a
 // composite or range can carry a domain; and anything the stored default
 // depends on that a user defined, such as a function, operator, cast, or
-// such a type. Built-in functions, operators, and types run fixed code
-// that reads no user table, and an enum's input reads only the catalog.
-// A collation runs no SQL, and the only relation a constant default can
-// depend on is one a regclass literal names, which is resolved from the
-// catalog when the statement is parsed.
+// such a type; and a built-in that reads a whole table, which
+// refsRunUserCode names. Other built-in functions, operators, and types
+// run fixed code that reads no user table, and an enum's input reads only
+// the catalog. A collation runs no SQL, and a relation the default
+// depends on is one a regclass literal names, which is resolved from the
+// catalog when the statement is parsed; reading it takes a function.
 //
 // INV: CO-9 — pg_catalog-qualified like the probe's other reads.
 const runsUserCodeQuery = `WITH col AS (
@@ -229,10 +235,39 @@ const runsUserCodeQuery = `WITH col AS (
 	  AND dep.objid OPERATOR(pg_catalog.=) d.oid
 	WHERE dep.refclassid OPERATOR(pg_catalog.<>) 'pg_catalog.pg_class'::pg_catalog.regclass
 	  AND dep.refclassid OPERATOR(pg_catalog.<>) 'pg_catalog.pg_collation'::pg_catalog.regclass
+	UNION ALL
+	SELECT 'pg_catalog.pg_proc'::pg_catalog.regclass, f.id[1]::pg_catalog.oid FROM col
+	JOIN pg_catalog.pg_attrdef d ON d.adrelid OPERATOR(pg_catalog.=) col.attrelid
+	  AND d.adnum OPERATOR(pg_catalog.=) col.attnum
+	CROSS JOIN LATERAL pg_catalog.regexp_matches(d.adbin::pg_catalog.text, ` + calledFunctionPattern + `, 'g') AS f(id)
 )
-SELECT EXISTS (
+` + refsRunUserCode
+
+// calledFunctionPattern matches each function a stored expression tree
+// calls, capturing its OID. pg_depend never lists a built-in object, since
+// the built-in catalog is pinned, so a built-in the expression calls is
+// found only in the tree itself.
+const calledFunctionPattern = `':funcid ([0-9]+)'`
+
+// refsRunUserCode completes a query whose refs CTE lists the objects
+// (refclassid, refobjid) an expression evaluates: it reports whether any of
+// them was defined outside the built-in catalog, an enum type, or an array
+// of a built-in or enum type, excepted. A built-in function that runs a
+// query over a table counts too: the XML mapping functions table_to_xml,
+// schema_to_xml, database_to_xml, and their xmlschema forms are STABLE, so
+// a default that calls one is stored without a rewrite, yet evaluating it
+// once reads every row of the tables it maps. Every other built-in that
+// runs a query is VOLATILE, which rewrites the table and is never stored.
+// Built-ins reach refs from the expression tree (calledFunctionPattern),
+// not from pg_depend.
+const refsRunUserCode = `SELECT EXISTS (
 	SELECT 1 FROM refs r
-	WHERE r.refobjid OPERATOR(pg_catalog.>=) ` + firstNormalObjectIDLiteral + `::pg_catalog.oid
+	WHERE EXISTS (
+		SELECT 1 FROM pg_catalog.pg_proc p
+		WHERE r.refclassid OPERATOR(pg_catalog.=) 'pg_catalog.pg_proc'::pg_catalog.regclass
+		  AND p.oid OPERATOR(pg_catalog.=) r.refobjid
+		  AND p.proname OPERATOR(pg_catalog.~) '^(table|schema|database)_to_xml')
+	OR r.refobjid OPERATOR(pg_catalog.>=) ` + firstNormalObjectIDLiteral + `::pg_catalog.oid
 	  AND NOT EXISTS (
 		SELECT 1 FROM pg_catalog.pg_type t
 		LEFT JOIN pg_catalog.pg_type e ON t.typcategory OPERATOR(pg_catalog.=) 'A'
@@ -246,17 +281,34 @@ SELECT EXISTS (
 // qualified name against a fresh probe table, inside a savepoint, and
 // reports whether it replaced the table's storage, whether the server
 // must read every row to check the column's NOT NULL, and the type it
-// resolved for column. A lock the probe cannot take at once is
-// errProbeLockNotAvailable. The savepoint is rolled back either way,
+// resolved for column. A lock the probe cannot take at once, whether the
+// ALTER or one of the catalog reads around it needs it, is
+// ErrAddColumnProbeLocked. The savepoint is rolled back either way,
 // dropping the probe table and releasing its locks.
-func probeRewrite(ctx context.Context, tx pgx.Tx, probeTable, column string, alter func(probeIdent string) string) (outcome probeOutcome, err error) {
-	probeIdent := pgx.Identifier{"pg_temp", probeTable}.Sanitize()
+func probeRewrite(ctx context.Context, tx pgx.Tx, probeTable, column string, alter func(probeIdent string) string) (probeOutcome, error) {
 	if _, err := tx.Exec(ctx, "SAVEPOINT pgsprite_probe"); err != nil {
 		return probeOutcome{}, fmt.Errorf("open the probe savepoint: %w", err)
 	}
-	if _, err := tx.Exec(ctx, "CREATE TEMPORARY TABLE "+pgx.Identifier{probeTable}.Sanitize()+" ()"); err != nil {
-		return probeOutcome{}, probeTableError(err)
+	if err := createProbeTable(ctx, tx, probeTable); err != nil {
+		return probeOutcome{}, err
 	}
+	outcome, err := alterProbeTable(ctx, tx, pgx.Identifier{"pg_temp", probeTable}.Sanitize(), column, alter)
+	if err != nil {
+		if pgErr, ok := errors.AsType[*pgconn.PgError](err); !ok || pgErr.Code != sqlstateLockNotAvailable {
+			return probeOutcome{}, err
+		}
+		outcome, err = probeOutcome{}, fmt.Errorf("%w: %w", ErrAddColumnProbeLocked, err)
+	}
+	if _, rollbackErr := tx.Exec(ctx, "ROLLBACK TO SAVEPOINT pgsprite_probe"); rollbackErr != nil {
+		return probeOutcome{}, fmt.Errorf("roll back the probe savepoint: %w", rollbackErr)
+	}
+	return outcome, err
+}
+
+// alterProbeTable reads the probe table's storage, runs the ALTER, and
+// reads what it changed. Every step can meet a catalog lock another
+// session holds, and probeRewrite decides what that means.
+func alterProbeTable(ctx context.Context, tx pgx.Tx, probeIdent, column string, alter func(probeIdent string) string) (outcome probeOutcome, err error) {
 	// INV: CO-9 — every function, operator, relation, and type in the
 	// probe's reads is pg_catalog-qualified: the probe runs on the
 	// statement's path, and a planted (oid, regclass) = there would
@@ -265,35 +317,47 @@ func probeRewrite(ctx context.Context, tx pgx.Tx, probeTable, column string, alt
 	if err := tx.QueryRow(ctx, "SELECT pg_catalog.pg_relation_filenode($1::pg_catalog.regclass)", probeIdent).Scan(&before); err != nil {
 		return probeOutcome{}, fmt.Errorf("read the probe table's storage before adding column %q: %w", column, err)
 	}
-	_, err = tx.Exec(ctx, alter(probeIdent))
-	var pgErr *pgconn.PgError
-	switch {
-	case errors.As(err, &pgErr) && pgErr.Code == sqlstateLockNotAvailable:
-		err = errProbeLockNotAvailable
-	case err != nil:
+	if _, err := tx.Exec(ctx, alter(probeIdent)); err != nil {
 		return probeOutcome{}, err
-	default:
-		// atthasmissing is set when the server stored one value for every
-		// existing row (a fast default). A NOT NULL column without it gets
-		// NULL in those rows, so the server scans the table to prove it
-		// has none; that scan replaces no storage, so the filenode alone
-		// cannot show it.
-		if err := tx.QueryRow(ctx, `SELECT pg_catalog.pg_relation_filenode($1::pg_catalog.regclass),
-			pg_catalog.format_type(atttypid, atttypmod), attnotnull AND NOT atthasmissing
-			FROM pg_catalog.pg_attribute
-			WHERE attrelid OPERATOR(pg_catalog.=) $1::pg_catalog.regclass
-			  AND attname OPERATOR(pg_catalog.=) $2`, probeIdent, column).Scan(&after, &outcome.typeName, &outcome.checksNotNull); err != nil {
-			return probeOutcome{}, fmt.Errorf("read the probe table's storage after adding column %q: %w", column, err)
-		}
-		outcome.rewrites = before != after
-		if err := tx.QueryRow(ctx, runsUserCodeQuery, probeIdent, column).Scan(&outcome.runsUserCode); err != nil {
-			return probeOutcome{}, fmt.Errorf("read what adding column %q to the probe table evaluates: %w", column, err)
-		}
+	}
+	// atthasmissing is set when the server stored one value for every
+	// existing row (a fast default). A NOT NULL column without it gets
+	// NULL in those rows, so the server scans the table to prove it
+	// has none; that scan replaces no storage, so the filenode alone
+	// cannot show it.
+	if err := tx.QueryRow(ctx, `SELECT pg_catalog.pg_relation_filenode($1::pg_catalog.regclass),
+		pg_catalog.format_type(atttypid, atttypmod), attnotnull AND NOT atthasmissing
+		FROM pg_catalog.pg_attribute
+		WHERE attrelid OPERATOR(pg_catalog.=) $1::pg_catalog.regclass
+		  AND attname OPERATOR(pg_catalog.=) $2`, probeIdent, column).Scan(&after, &outcome.typeName, &outcome.checksNotNull); err != nil {
+		return probeOutcome{}, fmt.Errorf("read the probe table's storage after adding column %q: %w", column, err)
+	}
+	outcome.rewrites = before != after
+	if err := tx.QueryRow(ctx, runsUserCodeQuery, probeIdent, column).Scan(&outcome.runsUserCode); err != nil {
+		return probeOutcome{}, fmt.Errorf("read what adding column %q to the probe table evaluates: %w", column, err)
+	}
+	return outcome, nil
+}
+
+// createProbeTable creates the empty probe table inside the savepoint the
+// caller opened. Creating it writes to the system catalogs, so a session
+// that holds a lock on one of them, autovacuum truncating it among them,
+// makes the creation's one-millisecond lock_timeout expire. That proves
+// nothing about the column, so the savepoint is rolled back, which keeps
+// the transaction usable for the next probe, and the error wraps
+// ErrAddColumnProbeLocked. Any other failure is probeTableError's.
+func createProbeTable(ctx context.Context, tx pgx.Tx, probeTable string) error {
+	_, err := tx.Exec(ctx, "CREATE TEMPORARY TABLE "+pgx.Identifier{probeTable}.Sanitize()+" ()")
+	if err == nil {
+		return nil
+	}
+	if pgErr, ok := errors.AsType[*pgconn.PgError](err); !ok || pgErr.Code != sqlstateLockNotAvailable {
+		return probeTableError(err)
 	}
 	if _, rollbackErr := tx.Exec(ctx, "ROLLBACK TO SAVEPOINT pgsprite_probe"); rollbackErr != nil {
-		return probeOutcome{}, fmt.Errorf("roll back the probe savepoint: %w", rollbackErr)
+		return fmt.Errorf("roll back the probe savepoint: %w", rollbackErr)
 	}
-	return outcome, err
+	return fmt.Errorf("create the probe table: %w: %w", ErrAddColumnProbeLocked, err)
 }
 
 // probeTableError separates the server refusing the probe table, which

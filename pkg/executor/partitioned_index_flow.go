@@ -162,11 +162,12 @@ func (f *partitionedIndexFlow) readTree(ctx context.Context) ([]partitionNode, e
 
 // refuseUncoveredPartitionKeys refuses a unique index whose plain key columns
 // do not contain the partition key of the parent and of every sub-partitioned
-// partition in tree, with the *UniqueIndexPartitionKeyError that names each
-// table and its missing columns.
+// partition in tree, each under the key's collation and equality operator,
+// with the *UniqueIndexPartitionKeyError that names each table and its
+// missing or mismatched columns.
 func (f *partitionedIndexFlow) refuseUncoveredPartitionKeys(ctx context.Context, tree []partitionNode) error {
 	return f.tx.read(ctx, "read the partition keys", func(ctx context.Context, q querier) error {
-		return readUncoveredPartitionKeys(ctx, q, f.req.schema, f.req.index, f.req.keyColumns, keyedTables(f.target, tree))
+		return readUncoveredPartitionKeys(ctx, q, f.req.schema, f.req.index, f.req.keyElements, keyedTables(f.target, tree))
 	})
 }
 

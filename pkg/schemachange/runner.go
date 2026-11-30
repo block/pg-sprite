@@ -28,9 +28,9 @@ const defaultCheckpointInterval = 10 * time.Second
 // of each step they configure. Applier, Catchup, and Live bound the steps
 // only a run that decodes WAL has, and are not read by a quiesced run.
 type RunOptions struct {
-	// Shadow bounds the shadow build, inspection, cutover gate, swapped
-	// table inspection, and old table drop, and Discard's shadow drop and
-	// write fence removal.
+	// Shadow bounds the shadow build, inspection, cutover gate, the
+	// shadow's ANALYZE before the swap, swapped table inspection, and old
+	// table drop, and Discard's shadow drop and write fence removal.
 	Shadow Options
 	// Copier bounds the copy.
 	Copier copier.Options
@@ -243,9 +243,10 @@ func (o RunOptions) livePoll() time.Duration {
 //     renamed shadow holds every row the source held at the swap (CO-1,
 //     ST-4). No fence is installed.
 //
-// The two runs never resume each other's rows: a row that names a slot is
-// a live run's, one that names none a quiesced run's, and a Runner that
-// finds the other kind refuses it as resume-row-decoding (ST-3).
+// The two runs never resume each other's rows: a row that names a slot and
+// publication is a live run's, one that names neither a quiesced run's, and
+// a Runner that finds the other kind refuses it as resume-mode-mismatch
+// (ST-3). A row neither kind writes is refused as resume-row-decoding.
 type Runner struct {
 	cfg   dbconn.Config
 	store *checkpoint.Store
@@ -320,6 +321,16 @@ type Result struct {
 	// A run the slot lag ceiling stopped carries the same count on the
 	// *decode.SlotLagExceededError it returns.
 	CopyPaced copier.Paced
+	// Statistics is the outcome of the ANALYZE this run made of its shadow
+	// after the cutover gate and before the swap, which the swapped-in
+	// table's planner statistics come from. An ANALYZE that ran out of its
+	// budgets or that the server rejected stops nothing, so it is reported
+	// here rather than returned; a lost table lock, a refusal, or an ended
+	// context stops the run instead. A run that only finished an earlier
+	// swap (FinishedEarlierSwap) made no ANALYZE: Statistics reports the
+	// swapped-in table as not analyzed when it has never been analyzed or
+	// its statistics could not be read, and is nil otherwise.
+	Statistics *ShadowStatistics
 }
 
 // NewRunner prepares runs over the database cfg names, writing the
@@ -365,8 +376,10 @@ func NewRunner(cfg dbconn.Config, store *checkpoint.Store, opts RunOptions) (*Ru
 //     records, never the one the caller changed its mind to.
 //   - A row before its cutover: the shadow under the row's name is
 //     inspected and its proof must equal the one the row carries, or the
-//     row is refused as resume-row-mismatch; the run continues from the
-//     row's phase and watermark. A row whose shadow no relation bears is
+//     row is refused as resume-row-mismatch — or as resume-source-changed
+//     when the shadow is the row's and the source alone changed since the
+//     build, which wraps a *StandingRunError naming what the run leaves;
+//     the run continues from the row's phase and watermark. A row whose shadow no relation bears is
 //     refused as resume-shadow-gone, the counterpart of shadow-unrecorded,
 //     and the row — with the slot a live row names — is left for the
 //     operator to drop and delete. A live run reads its slot too
@@ -384,16 +397,20 @@ func NewRunner(cfg dbconn.Config, store *checkpoint.Store, opts RunOptions) (*Ru
 //     sets RunOptions.ReplaceDone, under which a done row whose retained
 //     source is gone is deleted here, inside this run's lock session, and
 //     the run starts fresh; a failed row is refused either way.
-//   - A row of the other kind of run — one naming a slot, or in a phase
-//     only a live run enters, met by a quiesced Runner; one naming none,
-//     met by a live Runner — is refused as resume-row-decoding.
+//   - A row of the other kind of run — one naming a slot and publication,
+//     met by a quiesced Runner; one naming neither, met by a live Runner —
+//     is refused as resume-mode-mismatch, and a row neither kind writes —
+//     one naming a slot or a publication alone, or naming neither in a
+//     phase only a live run enters — as resume-row-decoding.
 //
 // A quiesced run's phases then run in order — the write fence on the
 // source, installed over the one a stopped run left; copy, saving the
 // landed watermark once its first chunk past the row's lands, every
 // CheckpointInterval after, and when the copy ends; one
 // verification pass through the complete watermark under
-// checksum.DivergenceAbort; the cutover gate; the row saved in
+// checksum.DivergenceAbort; the cutover gate; an ANALYZE of the shadow,
+// so the table the swap moves in has planner statistics, whose budget or
+// server failure is reported on Result.Statistics and stops nothing; the row saved in
 // PhaseCutover; the swap; the old table drop, or under KeepOld the fence
 // taken off the old table; the row saved in PhaseDone.
 //
@@ -404,13 +421,14 @@ func NewRunner(cfg dbconn.Config, store *checkpoint.Store, opts RunOptions) (*Ru
 // ends once the stream has confirmed past a marker written to the WAL
 // after the copy; and through one live verification pass under
 // checksum.DivergenceAbort, which settles each chunk the stream was still
-// carrying changes for. Capture then stops, the row is saved in
-// PhaseCutover with the position confirmed so far, and the swap applies
-// every change committed since under its own lock, in its own
-// transaction, before it renames — so the renamed shadow holds every row
-// the source held at the swap (CO-1). The slot is dropped once the swap
-// has committed, then the old table is dropped or kept as for a quiesced
-// run and the row saved in PhaseDone.
+// carrying changes for; then the cutover gate and the shadow's ANALYZE, as
+// for a quiesced run, with the stream still applied. Capture then stops,
+// the row is saved in PhaseCutover with the position confirmed so far,
+// and the swap applies every change committed since under its own lock,
+// in its own transaction, before it renames — so the renamed shadow
+// holds every row the source held at the swap (CO-1). The slot is
+// dropped once the swap has committed, then the old table is dropped or
+// kept as for a quiesced run and the row saved in PhaseDone.
 //
 // The row is never written to PhaseFailed: a run that stops leaves the
 // row where its last save put it, with the fence or the slot in place,
@@ -420,7 +438,11 @@ func NewRunner(cfg dbconn.Config, store *checkpoint.Store, opts RunOptions) (*Ru
 // with DropWriteFence or drops the slot with decode.DropSlot, and deletes
 // the row, or runs the statement again with RunOptions.Restart, which
 // does those steps under the run's own lock; no Run without the restart
-// goes back to the copy. A run that stopped on a data fault (IsDataFault)
+// goes back to the copy. A run the cutover gate stops because the source
+// or the shadow changed under it (cutover-schema-drift,
+// cutover-fidelity-drift) cannot go on either, and returns the refusal
+// with a *StandingRunError beside it naming the shadow, the fence or the
+// slot, and the row it leaves for a restart or Runner.Discard. A run that stopped on a data fault (IsDataFault)
 // — the server rejecting the rows as the statement would shape them, in
 // the copy, the stream's apply, or the swap's drain — is the one stop the Runner does not leave to resume,
 // since every resume would meet the same rows: it is discarded whole
@@ -480,17 +502,21 @@ func (r *Runner) run(ctx context.Context, pool *pgxpool.Pool, lock *dbconn.Table
 		return Result{}, err
 	}
 	result := Result{Shadow: state.proof, FinishedEarlierSwap: state.swapped}
-	if !state.swapped {
+	if state.swapped {
+		state.statistics = finishedSwapStatistics(ctx, pool, state.proof.ShadowOID)
+	} else {
 		report, err := r.swap(ctx, pool, lock, target, &state)
 		result.Verification = report
 		if err != nil {
 			err = driftRefusal(err, state.cp.Schema, state.cp.Table)
+			err = withStandingRun(err, state.cp)
 			return Result{}, r.abandonOnDataFault(ctx, pool, lock, target, &state, err)
 		}
 	}
 	result.Reconciled = state.reconciled
 	result.Reconciliation = state.reconciliation
 	result.CopyPaced = state.copyPaced
+	result.Statistics = state.statistics
 	if target.DecodesWAL() {
 		// The swap has committed, so the slot has carried its last change;
 		// a run resumed on a swapped row drops the slot it left too.
@@ -568,6 +594,9 @@ func (r *Runner) swapQuiesced(ctx context.Context, pool *pgxpool.Pool, lock *dbc
 	}
 	ready, err := GateCutover(ctx, pool, lock, state.built, verified, r.opts.Shadow)
 	if err != nil {
+		return report, err
+	}
+	if err := r.analyzeShadowStatistics(ctx, pool, lock, state); err != nil {
 		return report, err
 	}
 	if state.cp.Phase != checkpoint.PhaseCutover {

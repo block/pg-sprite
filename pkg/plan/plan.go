@@ -91,7 +91,18 @@ import (
 // cause of a refusal whose reason spans more than one meaning, such as which
 // kind of foreign-key drop a declarative-foreign-key refusal is.
 // Version 37 added the published-without-key create-shape cause.
-const FormatVersion = 37
+// Version 38 added the statement-level lookups_kept_by field.
+// Version 39 added the stops_subscriptions and may_stall_subscriptions
+// decision fields.
+// Version 40 added the replicating_publications and replication_slots
+// decision fields.
+// Version 41 added the trigger_reads and unchecked_triggers decision fields.
+// Version 42 added the catalog_only_steps decision field and widened
+// proven_catalog_only to every shape the server proves.
+// Version 43 added the online-attach execution contract and its part in the
+// fingerprint, which an ATTACH PARTITION ... FOR VALUES carries instead of
+// rewrite-required.
+const FormatVersion = 43
 
 // Source identifies which front door derived the plan.
 type Source string
@@ -186,6 +197,15 @@ type Statement struct {
 	// Explanatory: the fingerprint covers the statements that build the
 	// object it names, not this field.
 	UniquenessKeptBy string `json:"uniqueness_kept_by,omitempty"`
+	// LookupsKeptBy is set on a diff-derived drop of an index, unique or
+	// not, or of a unique constraint, when another index or key of the
+	// desired table answers every lookup the dropped one's index answers and is in place before the drop
+	// runs (see schemadiff.Change.LookupsKeptBy). It names that index or
+	// constraint, so a reviewer reads that queries keep an index to use.
+	// The drop still removes an object, so it stays destructive.
+	// Explanatory: the fingerprint covers the statements that build the
+	// object it names, not this field.
+	LookupsKeptBy string `json:"lookups_kept_by,omitempty"`
 	// Renames is the index a diff-derived ALTER INDEX ... RENAME TO
 	// renames and the definition it must still have when the rename runs
 	// (see schemadiff.Change.Renames). Out of the JSON report for the same
@@ -373,7 +393,7 @@ func RoutePartitionedParent(report *Report, serverMajor int) error {
 	causes := make([]preflight.PartitionRefusalCause, len(report.Statements))
 	for i := range report.Statements {
 		st := &report.Statements[i]
-		if st.Execution == planner.ExecutionPartitionedKeyBuild || st.Execution == planner.ExecutionPartitionedForeignKeyBuild {
+		if routedOnStatement(st.Execution) {
 			continue
 		}
 		routes, err := preflight.RoutesToPartitionedIndexBuild(st.ExecSQL)
@@ -522,6 +542,63 @@ func routePartitionedForeignKeyBuilds(report *Report, serverMajor int, admittedS
 		routeToPartitionedBuild(st, planner.ExecutionPartitionedForeignKeyBuild)
 	}
 	return nil
+}
+
+// routedOnStatement reports whether a front door already routed the
+// statement, on the statement as submitted, to an execution that runs it as
+// a flow of its own, which the partitioned-parent policy leaves alone.
+func routedOnStatement(e planner.Execution) bool {
+	switch e {
+	case planner.ExecutionPartitionedKeyBuild, planner.ExecutionPartitionedForeignKeyBuild, planner.ExecutionOnlineAttach:
+		return true
+	default:
+		return false
+	}
+}
+
+// RouteOnlineAttach routes, in a report whose target is a partitioned
+// table, every statement the router marked rewrite-required that is an
+// ATTACH PARTITION ... FOR VALUES (preflight.RoutesToOnlineAttach) to the
+// online attach: the statement executes, its one step is the statement
+// itself with the execution online-attach, and it carries no manual
+// guidance. The planner cannot construct the attach's proofs from the
+// statement, so it offers no safer sequence; the online attach builds them
+// from the live catalog when it runs. The imperative dry run calls it before
+// RoutePartitionedParent, which leaves the routed statement alone. The
+// report executes when every statement now does.
+func RouteOnlineAttach(report *Report) error {
+	lifted := false
+	for i := range report.Statements {
+		st := &report.Statements[i]
+		if st.Disposition != router.DispositionRewriteRequired {
+			continue
+		}
+		routes, err := preflight.RoutesToOnlineAttach(st.SQL)
+		if err != nil {
+			return err
+		}
+		if !routes {
+			continue
+		}
+		st.Disposition = router.DispositionExecute
+		st.Guidance = ""
+		routeToPartitionedBuild(st, planner.ExecutionOnlineAttach)
+		lifted = true
+	}
+	if lifted && allExecute(report.Statements) {
+		report.Disposition = router.DispositionExecute
+	}
+	return nil
+}
+
+// allExecute reports whether every statement executes.
+func allExecute(statements []Statement) bool {
+	for _, st := range statements {
+		if st.Disposition != router.DispositionExecute {
+			return false
+		}
+	}
+	return true
 }
 
 // routeToPartitionedBuild makes the statement's execution the named
@@ -848,13 +925,15 @@ func (r Report) ComputeFingerprint() string {
 // hashesExecution reports whether the fingerprint covers a statement's
 // execution: one whose exec_sql is the statement as written and whose
 // execution decides how it runs — the partitioned index, key, and foreign
-// key builds, and the accepted blocking drop of a partitioned table's index.
+// key builds, the online attach, and the accepted blocking drop of a
+// partitioned table's index.
 // Every other execution is derived from exec_sql and keeps the identity it
 // always had.
 func hashesExecution(e planner.Execution) bool {
 	switch e {
 	case planner.ExecutionPartitionedIndexBuild, planner.ExecutionPartitionedKeyBuild,
-		planner.ExecutionPartitionedForeignKeyBuild, planner.ExecutionBlockingIndexDrop:
+		planner.ExecutionPartitionedForeignKeyBuild, planner.ExecutionBlockingIndexDrop,
+		planner.ExecutionOnlineAttach:
 		return true
 	default:
 		return false

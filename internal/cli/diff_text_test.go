@@ -79,6 +79,39 @@ apply:
 `, out.String())
 }
 
+// A plan that routes a statement to copy-and-swap points at migrate as any
+// executable plan does, and names what migrate needs to run that statement:
+// without --copy-and-swap it refuses it, and without --free-disk the
+// route's preflight does.
+func TestDiffTextCopyAndSwapApplyNamesTheRouteFlags(t *testing.T) {
+	report := plan.NewReport(plan.SourceDiff)
+	report.Schema, report.Table, report.ServerVersion = "app", "orders", "16.10"
+	report.Disposition = router.DispositionExecute
+	exists := true
+	report.TableExists = &exists
+	report.Statements = append(report.Statements, plan.Statement{
+		SQL:         `ALTER TABLE "app"."orders" ALTER COLUMN "qty" TYPE bigint`,
+		Route:       planner.RouteCopyAndSwap,
+		Backend:     router.BackendCopyAndSwap,
+		Disposition: router.DispositionExecute,
+		Decisions: []planner.Decision{{
+			Operation: "ALTER COLUMN qty TYPE int8",
+			Route:     planner.RouteCopyAndSwap,
+			Reason:    planner.ReasonTypeRewrite,
+		}},
+	})
+
+	var out strings.Builder
+	require.NoError(t, writeDiffText(&out, palette{}, report))
+	assert.True(t, strings.HasSuffix(out.String(), `
+apply:
+  run each statement via pg-sprite migrate --alter '…', which refuses
+  blocking forms and substitutes safer online sequences
+  a copy-and-swap statement also needs --copy-and-swap, which opens
+  the preview route, and --free-disk SIZE
+`), out.String())
+}
+
 // A missing table is diff's greenfield case, not an error: the report leads
 // with a note that the plan creates the table from the full desired schema.
 func TestDiffTextGreenfieldLeadsWithNote(t *testing.T) {
@@ -535,7 +568,8 @@ func TestDiffTextRefusedStatementDropsApply(t *testing.T) {
 
 // Desired-state execution rejects --block-writes, so a desired plan's
 // copy-and-swap note points offline mode at migrate --alter for its table,
-// while the imperative dry run of the same statement keeps the flag.
+// while the imperative dry run of the same statement, which takes the flag
+// itself, names the offline run it took.
 func TestDiffTextCopyAndSwapNotePointsOfflineModeAtAlter(t *testing.T) {
 	statement := plan.Statement{
 		SQL:         `ALTER TABLE "orders" ALTER COLUMN "qty" TYPE bigint`,
@@ -567,9 +601,9 @@ func TestDiffTextCopyAndSwapNotePointsOfflineModeAtAlter(t *testing.T) {
 	imperative.Disposition = router.DispositionExecute
 	imperative.Statements = append(imperative.Statements, statement)
 	out.Reset()
-	require.NoError(t, writeDryRunText(&out, palette{}, imperative))
+	require.NoError(t, writeDryRunTextWithCopySwapFlags(&out, palette{}, imperative, copySwapRunFlags{blockWrites: "app.orders", freeDisk: 1 << 30}))
 	text = flat(out.String())
-	assert.Contains(t, text, "--block-writes instead blocks the table's writes until the swap (offline mode)")
+	assert.Contains(t, text, "offline (--block-writes): every write to app.orders fails with SQLSTATE 55006")
 	assert.NotContains(t, text, "migrate --alter --block-writes")
 }
 

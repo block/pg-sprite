@@ -78,7 +78,7 @@ func TestDesiredForeignKeyScratchReads(t *testing.T) {
 			)`, pgx.Identifier{scratch}.Sanitize(), pgx.Identifier{schema}.Sanitize()))
 		require.NoError(t, err, "bind two scratch foreign keys to the live referenced tables")
 
-		err = confirmForeignKeysBindScratch(t.Context(), tx, scratch, "orders")
+		err = confirmForeignKeysBindScratch(t.Context(), tx, []string{scratch}, "orders")
 		require.ErrorIs(t, err, dbconn.ErrInvariantViolation)
 		assert.ErrorContains(t, err, `["orders_customer_fk" "orders_store_fk"]`,
 			"both escaped foreign keys are named in name order; the primary key and check constraint are not")

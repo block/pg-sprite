@@ -9,7 +9,8 @@ import (
 // AdmitPartitionedKey is the catalog half of the partitioned key build's
 // admission, for a statement AdmitPartitionedKeyShape admitted: a key that
 // does not include every partition key column of every partitioned table
-// under the target, or a target partitioned by an expression, is refused with
+// under the target, under the key's collation and equality operator, or a
+// target partitioned by an expression, is refused with
 // a *UniqueIndexPartitionKeyError, and a tree with a sub-partitioned
 // partition is refused with ErrPartitionedKeySubPartitioned. These are the
 // build's own refusals, which the build returns under its table lock before
@@ -38,7 +39,7 @@ func AdmitPartitionedKey(ctx context.Context, pool *pgxpool.Pool, sql string) er
 		if tree, err = listPartitionTree(ctx, q, target.tableOID); err != nil {
 			return err
 		}
-		return readUncoveredPartitionKeys(ctx, q, target.schema, spec.name, spec.columns, keyedTables(target, tree))
+		return readUncoveredPartitionKeys(ctx, q, target.schema, spec.name, plainKeyElements(spec.columns), keyedTables(target, tree))
 	})
 	if err != nil {
 		return err

@@ -166,6 +166,11 @@ type StepReport struct {
 	// partition left detach-pending by an earlier run and finished it with
 	// DETACH PARTITION ... FINALIZE.
 	FinishedPendingDetach bool `json:"finished_pending_detach,omitempty"`
+	// AlreadyDetached is true for a detach step that found its partition
+	// already a table of its own with the table's columns, detached by an
+	// earlier run or by a detach the server finished after its client went
+	// away, and ran nothing.
+	AlreadyDetached bool `json:"already_detached,omitempty"`
 }
 
 // SequenceReport is the record of a sequence run: one report per committed
@@ -370,10 +375,10 @@ func runSequence(ctx context.Context, pool *pgxpool.Pool, pt preflight.Preflight
 			start = tracker.Now()
 		}
 		var indexReport *IndexBuildReport
-		finishedPendingDetach := false
+		detach := detachRan
 		switch step.kind {
 		case StepDetachPartition:
-			finishedPendingDetach, err = detachPartitionConcurrently(ctx, pool, pt, step.st, b.Brief, retry)
+			detach, err = detachPartitionConcurrently(ctx, pool, pt, step.st, b.Brief, retry)
 		case StepConcurrentIndexBuild:
 			r, buildErr := buildIndexConcurrently(ctx, pool, step.st.SQL(), b.Concurrent, tracker)
 			err = buildErr
@@ -414,7 +419,8 @@ func runSequence(ctx context.Context, pool *pgxpool.Pool, pt preflight.Preflight
 			Kind:                  step.kind,
 			Duration:              duration,
 			Index:                 indexReport,
-			FinishedPendingDetach: finishedPendingDetach,
+			FinishedPendingDetach: detach == detachFinishedPending,
+			AlreadyDetached:       detach == detachFoundDetached,
 		})
 	}
 	return rep, nil

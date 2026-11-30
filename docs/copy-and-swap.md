@@ -39,13 +39,23 @@ $ pg-sprite migrate --free-disk 1GiB --json \
   "cause": "copy-and-swap-not-enabled",
   "statement": "ALTER TABLE public.order_archive ALTER COLUMN amount TYPE numeric(12,2)",
   "table": "public.order_archive",
-  "detail": "copy-and-swap is in preview and not enabled for this run: the change needs a shadow-table copy and cutover, which runs only when the policy opts in (migrate --copy-and-swap on the CLI, Options.CopySwap.Enabled in the library); nothing was executed"
+  "detail": "copy-and-swap is in preview and not enabled for this run: the change needs a shadow-table copy and cutover, which runs only when the policy opts in (migrate --copy-and-swap on the CLI, with --free-disk SIZE naming the free space on the table's volume, which the route's preflight checks; Options.CopySwap.Enabled in the library); nothing was executed"
 }
 ```
 
 The other route flags — `--free-disk`, `--slot-lag-ceiling`, `--cutover-attempts`,
-`--block-writes`, `--keep-old`, `--restart` — open nothing on their own; they govern a run that `--copy-and-swap` has opened. The flag does not
-combine with `--dry-run`, which never runs anything and so needs no opening. With
+`--block-writes`, `--keep-old`, `--restart` — open nothing on their own; they govern a run that `--copy-and-swap` has opened.
+`--dry-run` takes the flag as the run does: without it, the dry run ends in this same refusal
+verdict and exit 2, so a check on the dry run never passes a change its run refuses. With it,
+`migrate --alter --dry-run` takes the other route flags as the run does too and runs the
+route's preflight under them, writing nothing: a live run on a server without logical
+decoding, a shadow that would not fit `--free-disk`, a table shape the route does not carry,
+or a role without the route's privileges ends the dry run in the run's own refusal verdict,
+exit 2, and otherwise it prints the plan the run executes, whose `apply:` line is the same
+command without `--dry-run`. So the run's command line with `--dry-run` added previews that
+run, except for two refusals the run makes under the table's lock from a stopped run's row: `restart-swap-committed`, when `--restart` names a run whose swap already committed (rerun without `--restart` to finish it), and `resume-row-terminal`, when a finished `--keep-old` run's retained source still stands (end the rollback window first); the dry run reports the plan for both. A pipeline keeps one command line for both. `migrate --desired --dry-run` previews
+the plan without the route's preflight, so it refuses `--free-disk`, `--slot-lag-ceiling`,
+`--cutover-attempts`, and `--keep-old`. With
 `--desired`, a derived plan that routes any statement to copy-and-swap is refused whole,
 native statements included, unless the flag is set. `--force` keeps its meaning: it runs the
 statement natively, bypassing the route and this gate alike.
@@ -56,7 +66,7 @@ Every example on this page that runs a copy-and-swap carries the flag.
 
 | | Live (default) | Offline (`--block-writes SCHEMA.TABLE`) |
 | --- | --- | --- |
-| Application writes during the run | Keep working. pg-sprite reads them from the WAL through a logical replication slot and replays them onto the shadow. | Refused. pg-sprite fences the table with a trigger, and every write fails with SQLSTATE `55006` until the swap commits. |
+| Application writes during the run | Keep working. pg-sprite reads them from the WAL through a logical replication slot and replays them onto the shadow. | Refused. pg-sprite fences the table with a trigger, and every write fails with SQLSTATE `55006` until the swap commits. If the run stops or is killed first, writes keep failing until you finish or discard it ([below](#stop-resume-and-start-over)). |
 | Server requirements | `wal_level = logical`, a free replication slot, and two free WAL senders | None beyond the copy itself |
 | Holds on the server while it runs | A replication slot, which keeps WAL until pg-sprite consumes it | A trigger on the table |
 | Run time | Copy, then catch up with the writes made meanwhile, verify, swap | Copy, verify, swap |
@@ -92,7 +102,10 @@ Both:
   [copy-and-swap row in limitations.md](limitations.md) lists, such as foreign keys,
   triggers, dependent views, or partitioning. The preflight refuses anything else with a
   typed `copy-and-swap-refused` cause before it builds anything;
-- the privileges in [engine-role.md](engine-role.md) for tier 3;
+- the privileges in [engine-role.md](engine-role.md) for tier 3, including those the swap needs
+  on the table's extended-statistics objects and `USAGE` and `CREATE` on the table's schema
+  for the table's owner itself: the shadow is built as the owner, so a grant to the engine
+  role alone is refused as `insufficient-privileges` with the owner's `GRANT`;
 - `--free-disk`, described next.
 
 A table with several shapes copy-and-swap doesn't carry is refused once, with all of them.
@@ -137,8 +150,32 @@ No next step asks you to drop a trigger, foreign key, publication, policy, or vi
 run: the application would lose what it does while the copy runs. The shapes you can change
 safely are a missing primary key, which you add online as [primary-keys.md](primary-keys.md)
 shows, and a replica identity of `NOTHING`, which `ALTER TABLE ... REPLICA IDENTITY DEFAULT`
-fixes. The environment checks below run only once the table's shape passes, so a
-table refused for its shape can still be refused for its environment on the next run.
+fixes.
+
+The environment checks below run only once the table's shape passes, because they take the
+shape's proof as input. So that a table refused for its shape does not learn on the next run
+that the server needs a restart, a live run refused for its shape also previews the
+environment checks that need no proof: logical decoding (`wal_level`), a replication slot
+another database or a physical slot holds under the name the run would use, and free
+replication slots and WAL senders. Each problem the preview finds is listed after the
+shape causes, under its usual environment cause, with `"advisory": true`:
+
+```json
+    {
+      "cause": "copy-and-swap-logical-decoding-unavailable",
+      "class": "environmental",
+      "detail": "wal_level is replica; set wal_level = logical (a restart-only setting)",
+      "next_step": "set wal_level = logical, which takes effect only after a server restart, or run the change with the table's writes blocked, which decodes no WAL; this is a preview: the full environment check runs once the table's shape passes",
+      "advisory": true
+    }
+```
+
+The preview reads server settings and the replication views only, so it takes no lock on the
+table. It leaves out the disk check, which reads the table's size (a read that locks the
+table) and what a stopped run already holds (a read that locks the shadow). An offline run
+(`--block-writes`) needs none of the previewed facts, so it gets no preview. The preview
+decides nothing: once the shape passes, the full environment check runs as below and may
+still refuse, for disk headroom or a setting that changed in between.
 
 Live runs also need logical decoding. Without it, a live run is refused before anything is built:
 
@@ -239,8 +276,11 @@ seconds and a catch-up cycle of the cluster's WAL, with margin, or it stops `wal
 while pg-sprite keeps up (see below); a ceiling well below the default stops a busy run sooner,
 not more safely.
 
-The run stops with a failed verdict (exit 1) whose detail says which of three causes ended it;
-with `--json` the verdict's `code` is `slot-lag-exceeded` and its `cause` is that cause's token,
+The run stops with a failed verdict (exit 1) whose detail says which of three causes ended it
+and spells a ceiling to rerun with: twice the WAL the slot retained, never below twice the
+ceiling, rounded up to a power of two;
+with `--json` the verdict's `code` is `slot-lag-exceeded`, its `cause` is that cause's token,
+and its `slot_lag` object carries the slot's figures and that suggested ceiling,
 and the library's `decode.SlotLagExceededError` carries the same as its `Cause`. The
 slot and the saved progress stay for the next run to resume from, though a resume under the
 same ceiling can stop again, depending on the cause:
@@ -275,15 +315,16 @@ resume with a higher ceiling, is the runbook's
 `--lock-timeout` (`CopySwapOptions.LockTimeout`; 3s unless set) is the `lock_timeout` of every
 step of the run that locks the table, its shadow, or the retained source, the same lock budget
 the native steps run under, so one flag says how long the application may wait behind any lock
-request pg-sprite makes. With `--copy-and-swap` it must be shorter than the steps' 30s
-statement timeout, which would otherwise end a lock wait as a statement timeout. Every step
-below runs under it:
+request pg-sprite makes. With `--copy-and-swap` it must be shorter than 15s, whatever the
+statement routes to: the swap waits for the table's lock and the shadow's in one statement
+under the steps' 30s statement timeout, and two waits that overrun it end the run with no
+retry. Every step below runs under it:
 
 | Step | Lock on the user's table | What can block it |
 |---|---|---|
 | Shadow build (`LIKE`) | `ACCESS SHARE` on the source | DDL on the table |
 | Write fence install (`--block-writes`) | `SHARE ROW EXCLUSIVE` on the source | an open write transaction, DDL |
-| Write fence removal (`--block-writes` with `--restart` or `--keep-old`) | `ACCESS EXCLUSIVE` on the source or the `_old` table | any reader or writer |
+| Write fence removal (`--block-writes` with `--keep-old`; every `--restart`, live runs included; the unwind after a failed first save) | `ACCESS EXCLUSIVE` on the source or the `_old` table, requested even when no fence stands | any reader or writer, and the readers and writers that queue behind the request |
 | Each copy chunk, verification chunk, and flush of captured changes | `ACCESS SHARE` on the source and the shadow | DDL on the table |
 | Cutover gate, the shadow's and the swapped table's inspection on a resume | none of its own: catalog reads | — |
 | Each cutover attempt | `ACCESS EXCLUSIVE` on the source and the shadow | any reader or writer (see below) |
@@ -307,7 +348,9 @@ before; a second discard finishes the job
 
 ### Cutover
 
-The swap takes a brief `ACCESS EXCLUSIVE` lock on the table and its shadow. pg-sprite never
+The swap takes an `ACCESS EXCLUSIVE` lock on the table and its shadow, brief at the defaults:
+it is held through the final drain and the renames, each statement bounded by its own timeout,
+so a raised `--lock-timeout` lengthens the longest hold too. pg-sprite never
 queues that lock behind a reader or writer: each attempt first waits, outside the lock queue,
 for every transaction that holds the table to finish, then requests the lock under
 `lock_timeout`, so the application waits behind the request for at most that long. An attempt
@@ -330,16 +373,21 @@ the backend that held the table; nothing was swapped, and the shadow, the saved 
 the run's slot or fence stay, so running the same command again once that transaction has
 ended resumes the run and finishes the swap. Lower the budget to give way sooner on a hot table
 whose readers cannot tolerate even a short stall; raise it to wait longer on a busy one whose
-long reports keep outlasting the default. The budget is a property of each run, not of the
-saved progress: a resume may pass a different one.
+long reports keep outlasting the default. Raising it has a cost at both ends. At the largest
+values allowed, 10 attempts of just under 15s, a reader that never lets go holds the run for
+about 172s before it stops; a `--block-writes` run keeps the table's writes blocked for all of
+that and after the stop, until the same command runs again; and on a live run each lock
+request that does queue stalls the application behind it for up to `--lock-timeout`. The
+budget is a property of each run, not of the saved progress: a resume may pass a different one.
 
 ## Run it
 
 ```sh
 export PGSPRITE_URL='postgres://app_owner:…@db-primary.example.com:5432/shop?sslmode=verify-full'
 
-# Preview: route the statement and print the plan, run nothing
-pg-sprite migrate --dry-run \
+# Preview: the live run's command line with --dry-run added; runs the route's
+# preflight under its flags and prints the plan, or the run's refusal, and writes nothing
+pg-sprite migrate --copy-and-swap --free-disk 50GiB --dry-run \
   --alter 'ALTER TABLE public.orders ALTER COLUMN amount TYPE numeric(12,2)'
 
 # Live: the application keeps writing
@@ -361,7 +409,7 @@ run above, with `--json`:
   "outcome": "executed-via-copy-and-swap",
   "statement": "ALTER TABLE public.orders ALTER COLUMN amount TYPE numeric(12,2)",
   "table": "public.orders",
-  "detail": "verified 52693 rows in 26 chunks (1 settled against the stream); the retained source is dropped",
+  "detail": "verified 52693 rows in 26 chunks (1 settled against the stream); the retained source is dropped; the new table was analyzed before the swap, so the planner has its statistics",
   "swap_lsn": "0/3F2A1B8",
   "verification": {
     "rows": 52693,
@@ -369,6 +417,12 @@ run above, with `--json`:
     "settled": 1,
     "unsettled": 2,
     "carried": 3
+  },
+  "statistics_refresh": {
+    "columns": [
+      "amount"
+    ],
+    "refreshed": true
   }
 }
 ```
@@ -384,17 +438,89 @@ for the swap to compare under its lock (`carried`, a count, never the keys). `de
 the rows, chunks, and settled chunks too; `unsettled` and `carried` are only in the object.
 On this outcome a non-zero `unsettled` or `carried` is a record, not a warning: the swap compared those keys under its lock and would have refused had any differed.
 
+The table the swap moves in is a new relation, and a new relation has no planner statistics:
+no row count and nothing in `pg_stats`. Left that way, the planner estimates every query on
+the table from defaults until autovacuum next analyzes it, which on a busy server can be
+minutes, and on a table with `autovacuum_enabled = false` (a storage parameter the swap keeps)
+is never. So once the verification pass and the cutover gate have passed, pg-sprite runs a
+whole-table `ANALYZE` on the shadow, before the swap. `ANALYZE` only reads a sample of the
+shadow and blocks neither the copy's writes, a live run's catch-up, nor anything on the
+source. In a `--block-writes` run the source's writes are fenced until the swap, so the
+fence lasts as long as the `ANALYZE` too: up to the lock and statement budgets (3 s and
+30 s) longer. The per-column and extended statistics targets the shadow carries over from the
+source are already set, so it samples as the source would be sampled. The statistics belong
+to the shadow's relation, which the swap renames to the source's name, so the planner has the
+row count, per-column statistics, and extended statistics data the moment the swap commits.
+`statistics_refresh` reports it in the same shape the native type change uses
+([binary-coercible-type-changes.md](binary-coercible-type-changes.md)): `columns` lists the
+columns the statement retyped (an empty list for a statement that retyped none; the
+`ANALYZE` covers every column either way) and `refreshed` says the `ANALYZE` committed. An
+`ANALYZE` that cannot run within the run's lock and statement budgets — another `ANALYZE` or
+a `VACUUM` holding the shadow, say — does not stop the run or the swap: the swap goes ahead,
+`refreshed` is `false`, `pending` names the `ANALYZE` to run on the table, and `detail` says
+the new table has no planner statistics. Run it as the table's owner: the server skips a
+table the caller does not own with only a warning, which leaves it without statistics.
+A lost table lock or a shadow replaced under its name stops the run instead, with that cause.
+
+A run that only finished a swap an earlier run committed made no `ANALYZE` of its own. It
+reads the swapped-in table's row count instead, and reports `pending` when the table has
+never been analyzed (or when the read fails); otherwise it reports no `statistics_refresh`.
+An absent `statistics_refresh` means the run says nothing about the table's statistics, not
+that the table has them; read the field, not the end of `detail`, which is prose.
+
 The old table is dropped once the swap commits. Add `--keep-old` to keep it under its `_old`
-name for a rollback window; you drop it yourself when the window ends.
+name for a rollback window; you drop it yourself when the window ends. The verdict names it:
+`detail` gives the name and the statement that drops it, and the JSON verdict carries the same
+name as `retained_table`, schema-qualified and quoted, for example
+`"public"."_pgsprite_c74da4a21f58f903_old"` for `public.orders`:
+
+```text
+detail:    verified 5000 rows in 3 chunks; the retained source is kept as "public"."_pgsprite_c74da4a21f58f903_old"; DROP TABLE "public"."_pgsprite_c74da4a21f58f903_old" removes it with its indexes once it is no longer needed, and a later copy-and-swap of this table is refused until then; the new table was analyzed before the swap, so the planner has its statistics
+```
+
+`DROP TABLE` on that name is all the window needs to end: the retained table's renamed indexes,
+extended statistics, and identity sequences go with it, an offline run's write fence was
+already taken off it, and the sequences behind `serial` columns now belong to the live table, so
+they stay. Run it as the table's owner or a role that inherits it, as pg-sprite's own drop
+does, and with a `lock_timeout` set if sessions might still hold the retained table, since the
+drop waits for `ACCESS EXCLUSIVE`. Until it is dropped, another copy-and-swap of the same table
+is refused `copy-and-swap-refused` with cause `resume-row-terminal`, whose `detail` names the
+same `DROP TABLE`; once it is, the next one runs.
+
+Every table the route makes or keeps is named from a hash of the source's schema-qualified
+name, sixteen lowercase hex digits: the shadow is `_pgsprite_<hash>_new` while a run is
+under way or stopped, and the kept table is `_pgsprite_<hash>_old`, with its indexes,
+extended statistics, and identity sequences renamed to `_pgsprite_<hash>_old_<hash>`. These
+are the engine's tables, not yours to declare: `pull` writes no file for them, and
+`schemadiff.ListManagedTables` and `schemadiff.IsEngineRelationName` leave them out of the
+tables an orchestrator expects schema files to account for
+([how a host hides them](schemabot-integration.md#the-engines-own-tables-in-a-hosts-table-listing)).
+Treat `_pgsprite_` as a reserved prefix: a table of your own named in exactly that shape is
+treated as the engine's too.
+
+The new table keeps the names the old one's indexes, constraints, and extended-statistics
+objects had, and each statistics object stays in its own schema, which can differ from the
+table's: `CREATE STATISTICS` without a schema puts the object in the first schema on the
+`search_path`. A kept old table's indexes and statistics objects carry derived
+`_pgsprite_…_old_…` names, each statistics object in the schema it was in.
+
+The swap renames and moves those statistics objects as the table's owner, so the owner must own
+each one and hold `USAGE` and `CREATE` on each one's schema, the table's own included. The
+preflight checks this before anything is built and refuses `insufficient-privileges` naming the
+object, its schema, and the exact `GRANT` or `ALTER STATISTICS … OWNER TO` to run, rather than
+letting the swap roll back after the whole copy; see
+[engine-role.md](engine-role.md#extended-statistics-at-the-swap).
 
 ## Stop, resume, and start over
 
 | You want to | Do this |
 | --- | --- |
 | Stop a running change | Press Ctrl-C, or send `SIGTERM`, once. The run saves where its copy reached and exits. The table keeps its fence (offline) or its replication slot (live) until you resume or start over. |
-| Resume it | Run the same command again — `--copy-and-swap` included, since the resume is a copy-and-swap run too — with `--block-writes SCHEMA.TABLE` if the run blocked writes. It continues from where it stopped; unless the slot was lost, nothing is copied twice. If a live run's replication slot is gone or the server reports it lost (after a failover, or when the server drops a slot that retained too much WAL), or a reconcile stopped partway, the resume reconciles first, with no flag needed: it creates a new slot, compares every landed chunk against the source, recopies only those that differ, and then continues. The comparison takes time in proportion to the rows already copied ([ST-4](invariants.md#st-4--slot-loss-is-a-modeled-state-transition-not-a-crash)). |
+| Find a stopped run | Run `pg-sprite status`. It lists every run with a checkpoint row that has not finished: its table, statement, phase, and last save, the WAL its slot retains or the write fence it left, and the resume and discard commands for it. `pg-sprite reap --dry-run` also names the run that owns each slot it keeps. See [Find stopped copy-and-swap runs](cli.md#find-stopped-copy-and-swap-runs). |
+| Resume it | Run the same command again — `--copy-and-swap` included, since the resume is a copy-and-swap run too — with `--block-writes SCHEMA.TABLE` if the run blocked writes. It prints `attempting to resume a stopped copy-and-swap run` on stderr, with the table, the phase it resumes from, and when the stopped run last saved; the table lock and the preflight then decide whether it goes ahead, and a refused resume reports its verdict as usual. A resume that goes ahead continues from where it stopped; unless the slot was lost, nothing is copied twice. If a live run's replication slot is gone or the server reports it lost (after a failover, or when the server drops a slot that retained too much WAL), or a reconcile stopped partway, the resume reconciles first, with no flag needed: it creates a new slot, compares every landed chunk against the source, recopies only those that differ, and then continues. The comparison takes time in proportion to the rows already copied ([ST-4](invariants.md#st-4--slot-loss-is-a-modeled-state-transition-not-a-crash)). |
 | Start over | Run the same command (again with `--copy-and-swap`) plus `--restart SCHEMA.TABLE`, naming the table exactly. pg-sprite discards the shadow, the fence or slot, and the saved progress, then runs from the beginning. `--restart` applies to `migrate --alter` only: `migrate --desired` rejects it, because there the derived plan, not you, decides which run the flag would discard. A stopped `--desired` copy resumes when you run the plan again; to start it over, run the stopped statement with `migrate --alter --copy-and-swap --restart SCHEMA.TABLE` first. The failed run's detail numbers the statement that stopped ("planned statement N of M"), and `pg-sprite diff --desired FILE --sql` prints the plan's statements. |
 | Abandon it | Run `pg-sprite discard SCHEMA.TABLE`, naming the table exactly as `--restart` does. pg-sprite drops the shadow, the fence or slot and publication, and the saved progress, and does not run the change: the table keeps its shape and rows, and takes writes again if the run blocked them. It is refused while a run is in progress and once the run's swap has committed, when the change is already live and the same command finishes it. See [Abandon a stopped copy-and-swap run](cli.md#abandon-a-stopped-copy-and-swap-run). |
+| Recover from a table changed by hand | Changing the table yourself while a run is in progress or stopped — adding a column or an index, say, or changing its grants or comment — leaves the shadow describing a table that no longer exists, so the run cannot go on. A run in progress stops at its cutover with `cutover-schema-drift` (or `cutover-fidelity-drift`), and running the same command again is refused with `resume-source-changed` (exit 2, class `environmental`). Both refusals' detail names what the run leaves — the shadow table, the fence, or the replication slot (which keeps WAL until it is dropped) and its publication, and the saved progress — and the two ways past it: run the same command with `--restart SCHEMA.TABLE`, which builds a fresh shadow from the table as it is now and so keeps what you changed, or `pg-sprite discard SCHEMA.TABLE`. A change made to the shadow table itself is refused as `resume-row-mismatch` instead: that is not a change pg-sprite expects anyone to make, so read the catalog before starting over. |
 | Recover from bad data | When the server rejects a row under the new type or a constraint, the run reports `code: data-fault` and tries to abandon itself. Follow the verdict's detail: if it says the run was abandoned, nothing is left behind, so fix the data or the statement and run it again. If it says the run could not be abandoned, the shadow and the fence or slot remain, so fix the data or the statement and run it with `--restart SCHEMA.TABLE`. |
 
 ```sh
@@ -403,4 +529,21 @@ pg-sprite migrate --copy-and-swap --free-disk 50GiB --block-writes public.order_
 ```
 
 A stopped live run keeps its replication slot, and the slot keeps WAL on the server. Resume it,
-start it over, or discard it promptly rather than leaving it.
+start it over, or discard it promptly rather than leaving it; `pg-sprite status` shows how much
+WAL it holds.
+
+A stopped offline run keeps its write fence, whether it stopped cleanly or was killed, so the
+table stays offline for writes until you resume or discard it. The fence keeps the shadow a
+true copy of the table; it is not left behind by mistake. The application's writes fail with a
+hint that names the table and both ways out:
+
+```text
+ERROR:  public.orders is quiesced for a copy-and-swap schema change; the write is refused
+HINT:  A pg-sprite copy-and-swap blocks writes to public.orders until the run finishes, and the block stays when the run stops or is killed. If no run is in progress, finish it by running the same pg-sprite migrate again with --block-writes public.orders, or abandon it with pg-sprite discard public.orders.
+```
+
+A run resumes only in the mode it started in. Running the stopped statement again without
+`--block-writes` after an offline run, or with it after a live run, is refused with cause
+`resume-mode-mismatch` (class `environmental`) before anything changes, and the detail names the
+flag to add or drop and `pg-sprite discard SCHEMA.TABLE`. The fence or slot of the stopped run
+stays as it was.

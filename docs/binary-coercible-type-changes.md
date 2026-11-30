@@ -381,7 +381,9 @@ statement rolls back; the time and lock are spent regardless).
   statement the same way** — `cannot alter type of a column used in a trigger definition`.
   A trigger whose function reads the column does not, because the server records no
   dependency on it. The planner refuses the change as `dependent-trigger`, naming the
-  triggers, before the statement reaches the server.
+  triggers, before the statement reaches the server. A trigger whose PL/pgSQL function
+  reads the column is named in the decision's `trigger_reads` instead, with the line that
+  reads it, since the server lets the change run and the trigger then fails.
 - **A publication whose column list or row filter names the column blocks the statement the
   same way** — `cannot alter type of a column used by a publication WHERE clause`, which the
   server says for a column list too. A publication without a column list or row filter does
@@ -545,6 +547,9 @@ and `statistics_refresh.pending` names the `ANALYZE` still to run. That happens 
 `VACUUM` or another `ANALYZE` holds a table past the lock budget, when the role cannot act
 as the owner of every table covered (the server would skip the others with only a warning),
 or when a child is a foreign table, whose wrapper may not be able to sample it.
+A type change that runs through copy-and-swap analyzes its shadow before the swap instead,
+so the new table has statistics the moment it is swapped in, and reports it in the same
+field ([copy-and-swap.md](copy-and-swap.md#run-it)).
 
 ## Source pointers
 

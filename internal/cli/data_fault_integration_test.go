@@ -16,6 +16,7 @@ import (
 	"github.com/block/pg-sprite/pkg/copier"
 	"github.com/block/pg-sprite/pkg/dbconn"
 	"github.com/block/pg-sprite/pkg/executor"
+	"github.com/block/pg-sprite/pkg/migrate"
 	"github.com/block/pg-sprite/pkg/schemachange"
 	"github.com/block/pg-sprite/pkg/verdict"
 )
@@ -116,6 +117,55 @@ func TestMigrateReportsALiveDataFaultAndLeavesNothingBehind(t *testing.T) {
 	assert.Zero(t, publications, "the publication is dropped with the slot")
 }
 
+// The same data fault through the declarative front door. The table is
+//
+//	CREATE TABLE notes (
+//	    id bigint PRIMARY KEY,
+//	    note text NOT NULL
+//	);
+//
+// with one note longer than the desired file's varchar(32) holds, so the
+// planned ALTER COLUMN TYPE runs through copy-and-swap and the copy meets
+// the row. The run exits 1 with the statement's failed data-fault verdict,
+// whose detail holds the run's error, so the error line points at the
+// verdict rather than telling the abandonment again.
+func TestMigrateDesiredReportsADataFaultOnce(t *testing.T) {
+	serverURL := testutil.StartPostgresWithSettings(t, "wal_level=logical", "wal_sender_timeout=2s")
+	url := testutil.NewDatabase(t, serverURL)
+	pool, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: url})
+	require.NoError(t, err)
+	defer pool.Close()
+	schema := testutil.NewSchema(t, pool)
+	_, err = pool.Exec(t.Context(), fmt.Sprintf(`
+		CREATE TABLE %[1]s.notes (
+			id bigint PRIMARY KEY,
+			note text NOT NULL
+		);
+		INSERT INTO %[1]s.notes (id, note) VALUES
+			(1, 'short'),
+			(2, repeat('x', 64))`, schema))
+	require.NoError(t, err)
+	desired := `CREATE TABLE notes (
+ id bigint PRIMARY KEY,
+ note varchar(32) NOT NULL
+ );`
+
+	cmd := desiredCommand(t, url, schema, desired, "--copy-and-swap", "--free-disk", "1TiB")
+	var out strings.Builder
+	runErr := cmd.run(t.Context(), &out)
+
+	require.Error(t, runErr, "a data fault is an operational error")
+	require.NotErrorIs(t, runErr, verdict.ErrRefused, "a data fault is not a refusal: the process exits 1, not 2")
+	var result migrate.DesiredResult
+	require.NoError(t, json.Unmarshal([]byte(out.String()), &result), out.String())
+	assert.Equal(t, verdict.OutcomeFailed, result.Outcome)
+	require.Len(t, result.Verdicts, 1)
+	v := result.Verdicts[0]
+	assert.Equal(t, string(executor.CodeDataFault), v.Code)
+	assert.True(t, v.Abandoned)
+	assertPrintedOnce(t, out.String(), runErr, "the schema change on "+schema+".notes", "failed (data-fault)", "abandoned on a data fault")
+}
+
 // plantDataFault seeds table and widens one row's label past
 // dataFaultLabelWidth.
 func plantDataFault(t *testing.T, pool *pgxpool.Pool, table testutil.WorkloadTable) {
@@ -161,6 +211,9 @@ func assertDataFaultVerdict(t *testing.T, runErr error, stdout string, table tes
 	assert.Contains(t, v.Detail, "the run was abandoned")
 	assert.Contains(t, v.Detail, released)
 	assert.NotContains(t, v.Detail, "--restart", "nothing remains for a restart to discard")
+	// The detail holds the run's error, so the error line points at the
+	// verdict instead of telling the abandonment a second time.
+	assertPrintedOnce(t, stdout, runErr, "the schema change on "+v.Table, "failed (data-fault)", "abandoned on a data fault")
 }
 
 // assertDataFaultLeftNothing holds the server to what an abandon promises:

@@ -13,7 +13,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// The scratch build's two catalog reads compare oid with oid and oid with a
+// The scratch build's catalog reads compare oid with oid and oid with a
 // bound parameter, so no planted overload can change their answers: there is
 // no shadowing-path probe that could tell a qualified read from an unqualified
 // one. The qualification is held by its text instead: every SELECT literal in
@@ -22,7 +22,7 @@ import (
 // either read without its qualifier fails here.
 func TestDesiredForeignKeyReadsQualifyEveryRelationAndOperator(t *testing.T) {
 	queries := selectLiterals(t, "desired_foreign_key.go")
-	require.Len(t, queries, 3, "desired_foreign_key.go holds the REFERENCES check, the stand-in index read, and the binding proof")
+	require.Len(t, queries, 4, "desired_foreign_key.go holds the REFERENCES check, the stand-in index read, the binding proof, and the schema quoting")
 
 	relation := regexp.MustCompile(`(?i)\b(?:FROM|JOIN)\s+(\S+)`)
 	for _, query := range queries {

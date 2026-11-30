@@ -6,6 +6,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/block/pg-sprite/internal/testutil"
 	"github.com/block/pg-sprite/pkg/schemachange"
 )
 
@@ -80,6 +81,39 @@ func TestBuildShadowCarriesExtendedStatisticsTargets(t *testing.T) {
 		assert.Equal(t, want, built.ShadowFidelity().ExtendedStatisticsTargets)
 		assert.Equal(t, want, f.extendedStatisticsTargets(t, shadow),
 			"LIKE does not carry the targets; the builder sets them on the shadow's copies")
+	})
+
+	// Two statistics objects of one name on one table, one in the table's
+	// schema and one in another, each keep their own target: the snapshot
+	// names the other schema, and each shadow copy gets its own object's
+	// target rather than one copy getting both in turn.
+	t.Run("same-named objects in two schemas keep their own targets", func(t *testing.T) {
+		f := newShadowFixture(t)
+		other := testutil.NewSchema(t, f.pool)
+		f.exec(t, `
+			CREATE TABLE %s.orders (
+				id   bigint PRIMARY KEY,
+				qty  integer NOT NULL,
+				note text,
+				sku  text
+			)`)
+		f.exec(t, `CREATE STATISTICS %s.dup_stat (ndistinct) ON qty, note FROM %s.orders`)
+		f.exec(t, `CREATE STATISTICS `+other+`.dup_stat (ndistinct) ON qty, sku FROM %s.orders`)
+		f.exec(t, `ALTER STATISTICS %s.dup_stat SET STATISTICS 500`)
+		f.exec(t, `ALTER STATISTICS `+other+`.dup_stat SET STATISTICS 10`)
+
+		built, err := f.build(t, "orders", `ALTER TABLE %s.orders ADD COLUMN extra text`)
+		require.NoError(t, err)
+
+		assert.Equal(t, []schemachange.ExtendedStatisticsTarget{
+			{Name: "dup_stat", Target: 500},
+			{Schema: other, Name: "dup_stat", Target: 10},
+		}, built.Fidelity().ExtendedStatisticsTargets)
+		shadow := built.ShadowTable()
+		assert.Equal(t, []schemachange.ExtendedStatisticsTarget{
+			{Name: shadow + "_qty_note_stat", Target: 500},
+			{Name: shadow + "_qty_sku_stat", Target: 10},
+		}, f.extendedStatisticsTargets(t, shadow))
 	})
 
 	t.Run("a type change resets the target of the object it rebuilds, as PostgreSQL does", func(t *testing.T) {
