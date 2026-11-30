@@ -49,15 +49,6 @@ type Request struct {
 	ForeignKeySchemas []string
 }
 
-// newTableNeedsScratchBuild reports whether planning a table the target
-// lacks must build the desired table in a scratch schema: to check the tables
-// its foreign keys reference, or to prove that what it uses in an extension
-// schema belongs to an extension.
-func newTableNeedsScratchBuild(ds statement.DesiredSchema) bool {
-	references := len(ds.ReferencedTables()) > 0 || len(ds.ForeignReferencedTables()) > 0
-	return references || len(ds.ExtensionSchemas()) > 0
-}
-
 // Plan derives the ordered, classified, and routed convergence plan for the
 // desired schema against the live database: introspect the live table,
 // derive the changes (the full qualified desired schema when the table does
@@ -109,15 +100,20 @@ func Plan(ctx context.Context, pool *pgxpool.Pool, req Request) (plan.Report, er
 				return plan.Report{}, err
 			}
 		}
-		// A new table's foreign keys reference tables that must already
-		// exist, in the target schema or in another schema the request
-		// lets the plan reach. Building the desired table in the
-		// scratch schema checks each one, so planning refuses a missing or
-		// unreadable table, and one whose referenced columns the role cannot
-		// reference, instead of leaving the create to fail. The same build
-		// proves that whatever the table uses in an extension schema is an
-		// extension's own object, so a plan refuses what the create would.
-		if newTableNeedsScratchBuild(ds) {
+		// The desired table is built in the scratch schema before the plan
+		// is reported, so the server refuses at plan time whatever it would
+		// refuse at the create, and nothing runs: a type that does not
+		// exist, such as an enum type the same change creates, a referenced
+		// table that is missing or unreadable, a referenced column the role
+		// cannot reference, or something used in an extension schema that is
+		// not an extension's own object. A file whose create shape is
+		// refused below is not built: the refusal names its cause, and
+		// building a PARTITION OF would lock the live parent.
+		shapeRefused, err := refusesACreateShape(req.Schema, ds)
+		if err != nil {
+			return plan.Report{}, err
+		}
+		if !shapeRefused {
 			desired, err := schemadiff.IntrospectDesiredWith(ctx, pool, req.Schema, ds, desiredOpts)
 			if err != nil {
 				return plan.Report{}, err
@@ -247,6 +243,21 @@ func Plan(ctx context.Context, pool *pgxpool.Pool, req Request) (plan.Report, er
 	report.ExtensionSchemas = ds.ExtensionSchemas()
 	report.Fingerprint = report.ComputeFingerprint()
 	return report, nil
+}
+
+// refusesACreateShape reports whether the create path refuses any statement
+// of a new table's desired file for its shape (executor.CreateShapeRefusals).
+func refusesACreateShape(schema string, ds statement.DesiredSchema) (bool, error) {
+	refused, err := executor.CreateShapeRefusals(schema, ds)
+	if err != nil {
+		return false, err
+	}
+	for _, r := range refused {
+		if r != nil {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // refusePublishedWithoutKey refuses the CREATE TABLE of a new permanent
