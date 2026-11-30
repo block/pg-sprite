@@ -1,11 +1,13 @@
 package migrate_test
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"testing"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -28,7 +30,7 @@ func TestRunDesiredRefusesARoleWithoutCreateOnTheDatabase(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(admin.Close)
 
-	role := testutil.NewRole(t, admin, "NOLOGIN")
+	role := newPlanRole(t, admin)
 	schema := testutil.NewSchema(t, admin)
 	quotedRole := pgx.Identifier{role}.Sanitize()
 	_, err = admin.Exec(t.Context(), fmt.Sprintf(`
@@ -72,7 +74,7 @@ func TestCheckPlanPrivilegesWalksTheGrants(t *testing.T) {
 	admin, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: databaseURL})
 	require.NoError(t, err)
 	t.Cleanup(admin.Close)
-	role := testutil.NewRole(t, admin, "NOLOGIN")
+	role := newPlanRole(t, admin)
 	schema := testutil.NewSchema(t, admin)
 	pool, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: testutil.SwitchedRoleURL(t, databaseURL, role)})
 	require.NoError(t, err)
@@ -99,4 +101,26 @@ func TestCheckPlanPrivilegesWalksTheGrants(t *testing.T) {
 
 	require.NoError(t, preflight.CheckPlanPrivileges(t.Context(), pool, schema))
 	require.NoError(t, preflight.CheckPlanPrivileges(t.Context(), pool, "no_such_schema"), "a missing schema is left to the plan")
+}
+
+// newPlanRole creates a throwaway role the admin can switch a session to and
+// hand objects to. The admin is not a superuser on every fixture (Supabase's
+// postgres role is not), so it takes membership in the role; the role is no
+// member of the admin, so a session switched to it holds only its own grants.
+// The grantee is spelled by name: the Supabase image crashes on
+// GRANT ... TO CURRENT_USER.
+func newPlanRole(t *testing.T, admin *pgxpool.Pool) string {
+	t.Helper()
+	role := testutil.NewRole(t, admin, "NOLOGIN")
+	t.Cleanup(func() {
+		// What the role owns or was granted goes before the role's drop;
+		// cleanups run in reverse, so this runs first.
+		_, err := admin.Exec(context.WithoutCancel(t.Context()), "DROP OWNED BY "+pgx.Identifier{role}.Sanitize())
+		assert.NoError(t, err)
+	})
+	var adminRole string
+	require.NoError(t, admin.QueryRow(t.Context(), "SELECT current_user").Scan(&adminRole))
+	_, err := admin.Exec(t.Context(), "GRANT "+pgx.Identifier{role}.Sanitize()+" TO "+pgx.Identifier{adminRole}.Sanitize())
+	require.NoError(t, err)
+	return role
 }
