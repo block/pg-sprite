@@ -655,15 +655,20 @@ func TestDiffTextCopyAndSwapNoteSaysWhichPreflightTheDryRunRan(t *testing.T) {
 	assert.NotContains(t, first, atRunTime)
 	assert.Contains(t, first, "free disk (--free-disk): 10.0 GiB declared, which the preflight found covers the space this run still needs, that ceiling included")
 	assert.Contains(t, first, "the old table is kept under its _old name after the swap, for you to drop (--keep-old)")
+	// The dry run took the run's flags, so the run is the same command line.
+	assert.True(t, strings.HasSuffix(first, "apply: re-run without --dry-run"), first)
 
 	later := render(report(addColumn, retype), flags)
 	assert.Contains(t, later, ran+"; "+atRunTime)
 	assert.NotContains(t, later, "the run reads it again before this statement executes")
+	assert.True(t, strings.HasSuffix(later, "apply: re-run without --dry-run"), later)
 
 	diff := render(report(addColumn, retype), nil)
 	assert.Contains(t, diff, "the route's preflight — free disk, logical decoding, triggers, dependent views, publication membership — is not part of this dry run")
 	assert.NotContains(t, diff, ran)
 	assert.NotContains(t, diff, "copy-and-swap: -")
+	assert.True(t, strings.HasSuffix(diff, "apply: run each statement via pg-sprite migrate --alter '…', which refuses blocking forms and substitutes safer online sequences "+
+		"a copy-and-swap statement also needs --copy-and-swap, which opens the preview route, and --free-disk SIZE"), diff)
 }
 
 // The refusal exit contract keys off the report's disposition, and a

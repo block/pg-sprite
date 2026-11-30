@@ -117,11 +117,10 @@ func (c *MigrateCmd) previewDesired(ctx context.Context, pool *pgxpool.Pool, out
 		// does the dry run, with the options the run builds, writing
 		// nothing.
 		refusal, admitted, err := migrate.AdmitPlanCopySwapPreflight(ctx, pool, report, c.desiredOptions(c.diag()))
-		if err != nil {
-			return err
-		}
 		if !admitted {
-			return c.finishDesired(out, refusal, nil)
+			// A preflight that could not finish comes with the failed
+			// result the run ends in, which is printed beside the error.
+			return c.finishDesired(out, refusal, err)
 		}
 		preflighted = routesCopySwap(report)
 		refusal, admitted, err = migrate.AdmitPlanPartitionedKeys(ctx, pool, report)

@@ -377,7 +377,12 @@ run in the run's own whole-plan refusal, exit 2, with every shape cause listed.
 The run reads the preflight again when it reaches each copy-and-swap
 statement, against the table the statements planned before it leave; the dry
 run cannot read that table, so the plan's note on such a statement says the
-preflight is checked again at execution time.
+preflight is checked again at execution time. For a table a copy-and-swap run
+is stopped on, the preflight reads the leftover shadow table's size, which
+waits up to `--lock-timeout` for a session altering that shadow. Without
+`--free-disk`, `migrate --desired --dry-run --copy-and-swap` on a plan that
+copies ends in `copy-and-swap-disk-headroom`, exit 2, as the run does, so a
+pipeline that gates on the dry run passes it the `--free-disk` the run takes.
 
 ```console
 $ pg-sprite migrate --copy-and-swap --free-disk 10GiB --alter "ALTER TABLE orders ALTER COLUMN user_id TYPE bigint"

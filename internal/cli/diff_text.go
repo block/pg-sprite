@@ -91,6 +91,13 @@ func writeDiffText(out io.Writer, pal palette, report plan.Report, preflight *co
 	// the honest route.
 	if refused == 0 && steps > 0 && !tableMissing(report) {
 		w.entry("apply:")
+		if preflight != nil {
+			// The dry run admitted the plan under the run's own
+			// copy-and-swap flags, so the run is this command line without
+			// --dry-run.
+			w.printf("  re-run without --dry-run\n")
+			return w.err
+		}
 		w.printf("  run each statement via pg-sprite migrate --alter '…', which refuses\n")
 		w.printf("  blocking forms and substitutes safer online sequences\n")
 		if routesCopySwap(report) {
