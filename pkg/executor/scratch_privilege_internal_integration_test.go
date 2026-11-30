@@ -62,7 +62,7 @@ func TestCheckScratchPrivilegeNamesTheMissingGrant(t *testing.T) {
 	_, err = pool.Exec(t.Context(), "GRANT CREATE ON DATABASE "+pgx.Identifier{database}.Sanitize()+" TO "+pgx.Identifier{role}.Sanitize())
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		_, err := pool.Exec(t.Context(), "REVOKE CREATE ON DATABASE "+pgx.Identifier{database}.Sanitize()+" FROM "+pgx.Identifier{role}.Sanitize())
+		_, err := pool.Exec(context.WithoutCancel(t.Context()), "REVOKE CREATE ON DATABASE "+pgx.Identifier{database}.Sanitize()+" FROM "+pgx.Identifier{role}.Sanitize())
 		assert.NoError(t, err)
 	})
 	require.NoError(t, check(t))
