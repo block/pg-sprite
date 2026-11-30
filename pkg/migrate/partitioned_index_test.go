@@ -1,6 +1,7 @@
 package migrate
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"testing"
@@ -42,6 +43,7 @@ func TestPartitionedIndexFailureVerdictClaimsOnlyWhatTheErrorProves(t *testing.T
 			v := partitionedIndexFailureVerdict(st, tc.err)
 			assert.Equal(t, verdict.OutcomeFailed, v.Outcome)
 			assert.Equal(t, "billing.orders", v.Table)
+			assert.Nil(t, v.PartitionedIndexFault, "no partition's rows stopped the build")
 			assert.Contains(t, v.Detail, "steps before the stop may have committed")
 			assert.Contains(t, v.Detail, "inspect the indexes of billing.orders and its partitions")
 			assert.Contains(t, v.Detail, "run the same statement again")
@@ -64,10 +66,11 @@ func TestPartitionedIndexFailureVerdictClaimsOnlyWhatTheErrorProves(t *testing.T
 }
 
 // A partition whose rows break a unique index stops the build with a
-// data-fault verdict that names the partition and the invalid index the
-// failed build left on it, and that a rerun meets the same rows until they
-// are corrected. An invalid index the run could not prove its own is placed
-// on no table and gets the investigation steps the plain build gives.
+// data-fault verdict whose partitioned_index_fault names the partition and
+// the invalid index the failed build left on it, resumable once the rows are
+// corrected. An invalid index the run could not prove its own is placed on
+// no table and is not resumable: it gets the investigation steps the plain
+// build gives.
 func TestPartitionedIndexFailureVerdictNamesThePartitionOfADataFault(t *testing.T) {
 	st, err := statement.ParseOne("CREATE UNIQUE INDEX orders_id_uq ON billing.orders (id, placed_on)")
 	require.NoError(t, err)
@@ -82,25 +85,70 @@ func TestPartitionedIndexFailureVerdictNamesThePartitionOfADataFault(t *testing.
 		v := partitionedIndexFailureVerdict(st, failed(executor.ErrBuildLeftInvalidIndex))
 		assert.Equal(t, verdict.OutcomeFailed, v.Outcome)
 		assert.Equal(t, string(executor.CodeDataFault), v.Code)
-		assert.Contains(t, v.Detail, `the rows of partition "billing"."orders_2026_02" violate index "billing"."orders_id_uq_p16397"`)
-		assert.Contains(t, v.Detail, "every rerun meets the same rows until they are corrected")
-		assert.Contains(t, v.Detail, "correct the rows, then run the same statement again")
-		assert.Contains(t, v.Detail, `"billing"."orders_id_uq_p16397" invalid on "billing"."orders_2026_02"`)
-		assert.Contains(t, v.Detail, "the partitions after it not yet reached by this run")
-		assert.NotContains(t, v.Detail, "fix the cause the error names")
+		assert.Equal(t, &verdict.PartitionedIndexFault{
+			Index:     `"billing"."orders_id_uq_p16397"`,
+			Partition: `"billing"."orders_2026_02"`,
+			Resumable: true,
+		}, v.PartitionedIndexFault)
 	})
 	t.Run("a leftover not proven this run's own", func(t *testing.T) {
 		v := partitionedIndexFailureVerdict(st, failed(executor.ErrAbandonmentUnproven))
 		assert.Equal(t, string(executor.CodeDataFault), v.Code)
-		assert.Contains(t, v.Detail, `violate index "billing"."orders_id_uq_p16397"`)
-		assert.Contains(t, v.Detail, "inspect it before any removal")
-		assert.NotContains(t, v.Detail, "orders_2026_02", "the leftover is not placed on a table the run did not prove")
-		assert.NotContains(t, v.Detail, "run the same statement again")
+		assert.Equal(t, &verdict.PartitionedIndexFault{Index: `"billing"."orders_id_uq_p16397"`}, v.PartitionedIndexFault,
+			"the leftover is placed on no table the run did not prove, and is inspected before a rerun")
 	})
 }
 
+// The documented routing rule for a failed data-fault verdict
+// (docs/schemabot-integration.md, "When to start over rather than resume")
+// keys on three fields: abandoned (a copy-and-swap run the engine discarded:
+// rerun as written), failed_step (a native concurrent build: drop its
+// leftover, rerun), and partitioned_index_fault (a partitioned index build:
+// correct the rows, rerun, and the rerun resumes the build); a data-fault
+// verdict with none of them is a copy-and-swap run whose abandon did not
+// finish, the one that starts over with --restart. The partitioned build's
+// verdict, read back from its JSON as an adapter reads it, lands on "correct
+// the rows, rerun" and never on the restart branch.
+func TestPartitionedIndexDataFaultRoutesToFixTheRowsAndRerun(t *testing.T) {
+	st, err := statement.ParseOne("CREATE UNIQUE INDEX orders_id_uq ON billing.orders (id, placed_on)")
+	require.NoError(t, err)
+	v := partitionedIndexFailureVerdict(st, fmt.Errorf("build the index of partition billing.orders_2026_02: %w", &executor.InvalidIndexError{
+		Schema: "billing", Index: "orders_id_uq_p16397", Table: "orders_2026_02",
+		Build:   &pgconn.PgError{Code: "23505", Message: `could not create unique index "orders_id_uq_p16397"`},
+		Cleanup: executor.ErrBuildLeftInvalidIndex,
+	}))
+	js, err := v.JSON()
+	require.NoError(t, err)
+	var decoded verdict.Verdict
+	require.NoError(t, json.Unmarshal([]byte(js), &decoded))
+
+	assert.Equal(t, string(executor.CodeDataFault), decoded.Code)
+	assert.False(t, decoded.Abandoned, "not a copy-and-swap run the engine discarded")
+	assert.Zero(t, decoded.FailedStep, "not a native concurrent build's sequence step")
+	require.NotNil(t, decoded.PartitionedIndexFault, "the marker that keeps the verdict off the --restart branch")
+	assert.True(t, decoded.PartitionedIndexFault.Resumable, "correct the rows, then the same statement resumes the build")
+	assert.Equal(t, `"billing"."orders_2026_02"`, decoded.PartitionedIndexFault.Partition)
+	assert.Equal(t, `"billing"."orders_id_uq_p16397"`, decoded.PartitionedIndexFault.Index)
+}
+
+// The detail is rendered from the typed fault, so it names the same
+// partition and index the field carries, and advises a rerun only when the
+// fault is resumable.
+func TestPartitionedIndexDataFaultDetailRendersTheFault(t *testing.T) {
+	resumable := partitionedIndexDataFaultDetail("billing.orders", &verdict.PartitionedIndexFault{
+		Index: `"billing"."orders_id_uq_p16397"`, Partition: `"billing"."orders_2026_02"`, Resumable: true,
+	})
+	assert.Contains(t, resumable, `the rows of partition "billing"."orders_2026_02" violate index "billing"."orders_id_uq_p16397"`)
+	assert.Contains(t, resumable, "correct the rows, then run the same statement again")
+
+	unproven := partitionedIndexDataFaultDetail("billing.orders", &verdict.PartitionedIndexFault{Index: `"billing"."orders_id_uq_p16397"`})
+	assert.Contains(t, unproven, `violate index "billing"."orders_id_uq_p16397"`)
+	assert.Contains(t, unproven, "inspect it before any removal")
+	assert.NotContains(t, unproven, "run the same statement again")
+}
+
 // PostgreSQL lets a partition live in another schema than its parent. The
-// detail names the partition and its index by the partition's own schema,
+// fault names the partition and its index by the partition's own schema,
 // which the failed build's error carries, never by the parent's.
 func TestPartitionedIndexFailureVerdictNamesAPartitionInAnotherSchema(t *testing.T) {
 	st, err := statement.ParseOne("CREATE UNIQUE INDEX orders_id_uq ON billing.orders (id, placed_on)")
@@ -112,22 +160,25 @@ func TestPartitionedIndexFailureVerdictNamesAPartitionInAnotherSchema(t *testing
 	}))
 	assert.Equal(t, string(executor.CodeDataFault), v.Code)
 	assert.Equal(t, "billing.orders", v.Table, "the verdict's table is the parent the statement named")
-	assert.Contains(t, v.Detail, `the rows of partition "archive"."orders_2026_02" violate index "archive"."orders_id_uq_p16397"`)
-	assert.Contains(t, v.Detail, `"archive"."orders_id_uq_p16397" invalid on "archive"."orders_2026_02"`)
+	assert.Equal(t, &verdict.PartitionedIndexFault{
+		Index:     `"archive"."orders_id_uq_p16397"`,
+		Partition: `"archive"."orders_2026_02"`,
+		Resumable: true,
+	}, v.PartitionedIndexFault)
 }
 
 // A rerun whose recovery of a partition's invalid index meets another
 // backend still building it fails with an *InvalidIndexError that names the
 // partition, but its code is invalid-index-build-in-flight, not data-fault:
-// the rows are not at fault, so the data-fault detail does not apply.
-func TestPartitionedIndexDataFaultDetailLeavesAnInFlightBuildAlone(t *testing.T) {
+// the rows are not at fault, so the verdict carries no partitioned fault.
+func TestPartitionedIndexDataFaultLeavesAnInFlightBuildAlone(t *testing.T) {
 	err := fmt.Errorf("recover the invalid index billing.orders_id_uq_p16397 on partition billing.orders_2026_02: %w", &executor.InvalidIndexError{
 		Schema: "billing", Index: "orders_id_uq_p16397", Table: "orders_2026_02", BuilderPID: 4242,
 		Cleanup: executor.ErrInvalidIndexBuildInFlight,
 	})
-	_, dataFault := partitionedIndexDataFaultDetail("billing.orders", err)
-	assert.False(t, dataFault)
 	st, parseErr := statement.ParseOne("CREATE UNIQUE INDEX orders_id_uq ON billing.orders (id, placed_on)")
 	require.NoError(t, parseErr)
-	assert.Equal(t, string(executor.CodeInvalidIndexBuildInFlight), partitionedIndexFailureVerdict(st, err).Code)
+	v := partitionedIndexFailureVerdict(st, err)
+	assert.Equal(t, string(executor.CodeInvalidIndexBuildInFlight), v.Code)
+	assert.Nil(t, v.PartitionedIndexFault)
 }

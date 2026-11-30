@@ -804,6 +804,7 @@ so "what persists" below is also what the rerun builds on. Route each outcome by
 | `partitioned-index-unsettled` | everything finished | yes, after a wait | Partitions kept appearing faster than the build covered them. Retry the same statement; if it repeats, involve an operator to stop whatever is creating partitions |
 | `invariant-violation` | whatever was finished; nothing on a table that was swapped in | no | The build refused to act on what it could not prove, and an adapter treats every case the same way: stop and surface the error to an operator, who reads its text (the text is for the operator, not for routing). The cases are: a table, partition, or index changed under the build while it ran (ST-7); a concurrent build landed on a replacement table, and its index is left in place and named, because the build cannot prove the index is its own; a partition was detached, renamed, or replaced after its index was built, and the error gives the last-known names of the index and the partition; the `dbconn.Config` and the pool reach different databases or servers, caught before any step (LK-1); the lock session dropped mid-run (LK-1), which also matches `errors.Is(err, dbconn.ErrTableLockLost)`, and the interrupted step can leave an invalid index or a commit whose outcome is unknown, which the rerun removes or reads under its own proof; or the catalog holds what the build does not recognize, such as an invalid attached partition index. The operator inspects the catalog (the parent's index and its partitions), repairs or fixes the wiring, re-plans, and reruns |
 | `invalid-index-*` | the invalid index | per the [invalid-index table](#invalid-index-outcomes-of-a-concurrent-index-build) | A partition's concurrent build left an invalid index. A rerun removes a leftover it proves abandoned and builds again, so there is no separate recovery call; the codes that say no (`invalid-index-build-in-flight`, `invalid-index-other-table`, `invalid-index-not-droppable`, `invalid-index-unproven`) route as in that table |
+| `data-fault` | the parent's invalid index, the partition indexes built before the stop, and the failed partition's invalid index | yes, once the rows are corrected; never `--restart` | A partition's rows broke the index (duplicate values under a unique index, or an index expression raising on a row). `migrate.Run`'s failed verdict carries `partitioned_index_fault`: `index` and `partition` name the invalid index and the partition it sits on, and `resumable: true` says the rerun drops that index itself and resumes. Correct the partition's rows, then run the same statement again. With `resumable: false` the run could not prove the index its own and names no partition: inspect it first ([runbook](invalid-index-recovery.md#a-build-that-failed-on-its-rows-data-fault)) |
 | `commit-outcome-unknown` | unknown for the last step | no, inspect first | A step's `COMMIT` did not return success. Read the catalog (the parent's index and its partitions) before rerunning |
 | `budget-lock-exceeded`, `budget-statement-exceeded` | whatever was finished | yes | A step's lock or statement bound ran out. Retry the same statement later; the finished partitions are not redone |
 | `execution-failed` | unknown for the last step | no, inspect first | A failure outside the typed set: the statement text holds more than one statement (`statement.ErrNotOneStatement`), a step was cancelled as one side of a deadlock (SQLSTATE 40P01, for example against a concurrent `DETACH PARTITION`), or the server returned another error. Surface to an operator; a deadlock commits nothing of its step, so a rerun resumes |
@@ -1399,22 +1400,39 @@ same shadow and stops the same way — and a data fault whose abandon itself fai
 says the run "could not be abandoned" and names the discard error). For both, correct the
 data or the statement, then run it with `--restart`; the corrected run builds its shadow from
 the source as it now is. An adapter tells the two data-fault outcomes apart by the verdict's
-`abandoned` field, not by the detail's wording: `code: data-fault` with `abandoned: true` is
-rerun as written; `code: data-fault` without it is rerun with `--restart`. A `data-fault`
-verdict that carries `failed_step` is not a copy-and-swap run at all but a native concurrent
-index build that failed on the rows (duplicate values under a unique index): there is no run
-to restart, and the build's own invalid index is the leftover to drop once the rows are
-corrected ([runbook](invalid-index-recovery.md#a-build-that-failed-on-its-rows-data-fault)). A
-`data-fault` verdict from a partitioned table's index build carries neither `abandoned` nor
-`failed_step`, and it is not a copy-and-swap run either: there is no run to restart. When
-the run proved the invalid index the build left its own, the detail names it and the
-partition whose rows broke the index, and once the rows are corrected the same statement
-run again drops that index itself and resumes; otherwise the detail names the index but no
-partition, and says to inspect it before any removal
-([runbook](invalid-index-recovery.md#a-build-that-failed-on-its-rows-data-fault)). On `RunDesired` the
-field is on the failed entry of `DesiredResult.Verdicts`, not on the aggregate. An engine from
-before the field existed abandons the same way but never writes it, so an adapter that reads
-CLI output from binaries of mixed age keeps reading the detail for those.
+`abandoned` field, not by the detail's wording. Route a `code: data-fault` verdict on its
+typed fields, in this order:
+
+1. `abandoned: true` — the copy-and-swap run was discarded: correct the data or the
+   statement, then rerun as written.
+2. `partitioned_index_fault` present — a partitioned table's index build stopped on one
+   partition's rows (duplicate values under a unique index, or an index expression raising
+   on a row). It is not a copy-and-swap run: there is no run to restart, and `--restart`
+   is never the remedy. The build kept the parent's invalid index and the partition indexes
+   built before the stop. `partitioned_index_fault.index` is the invalid index the failed
+   build left and `partition` the partition it sits on, whose rows broke it, each
+   schema-qualified with every identifier quoted, in the partition's own schema, as
+   `DROP INDEX CONCURRENTLY` takes them. With `resumable: true` the run proved that index its
+   own: correct the partition's rows, then run the same statement again; the rerun drops
+   that index itself, builds it again, and resumes from the partitions already done, and a
+   later partition whose rows also break the index stops it the same way, with that
+   partition in the field. With `resumable: false` the run could not prove the index its
+   own, so `partition` is absent: inspect the index before any removal
+   ([runbook](invalid-index-recovery.md#a-build-that-failed-on-its-rows-data-fault)), then
+   correct the rows and rerun.
+3. `failed_step` present — a native concurrent index build failed on the rows: there is no
+   run to restart, and the build's own invalid index is the leftover to drop once the rows
+   are corrected ([runbook](invalid-index-recovery.md#a-build-that-failed-on-its-rows-data-fault)).
+4. None of them, from a statement that ran through copy-and-swap — a run whose abandon did
+   not finish: correct the data or the statement, then rerun with `--restart`. The other
+   data-fault verdicts, from a partitioned table's key, foreign key, or partition attach,
+   route as their own outcome tables above say.
+
+On `RunDesired` the fields are on the failed entry of `DesiredResult.Verdicts`, not on the
+aggregate. An engine from before `abandoned` existed abandons the same way but never writes
+it, and one from before `partitioned_index_fault` existed names the partition and its index
+only in the detail, so an adapter that reads CLI output from binaries of mixed age keeps
+reading the detail for those.
 
 **What a restart will not discard.** A `cutover` row whose swap the catalog shows committed
 is refused with `restart-swap-committed` and left as found: the shadow already bears the
