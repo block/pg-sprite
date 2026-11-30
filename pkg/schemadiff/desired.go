@@ -291,6 +291,7 @@ func introspectDesiredTransaction(ctx context.Context, tx pgx.Tx, table string, 
 	if err != nil {
 		return Model{}, fmt.Errorf("introspect desired state: %w", err)
 	}
+	declareNotValid(&m)
 	if err := confirmIndexConstraintsBuilt(ctx, tx, runPath, statements, m); err != nil {
 		return Model{}, err
 	}
@@ -339,11 +340,19 @@ func replayDesiredStatements(ctx context.Context, tx pgx.Tx, scratch string, sta
 		if err != nil {
 			return err
 		}
-		if _, err := tx.Exec(ctx, sql); err != nil {
-			if rejected := desiredStatementRejection(st.SQL(), err); rejected != nil {
-				return rejected
+		// A constraint the file declares NOT VALID is added apart, so the
+		// scratch table carries it unvalidated as the file declares it.
+		built, err := statement.DeferNotValidConstraints(sql)
+		if err != nil {
+			return fmt.Errorf("defer NOT VALID constraints of desired statement: %w", err)
+		}
+		for _, sql := range built {
+			if _, err := tx.Exec(ctx, sql); err != nil {
+				if rejected := desiredStatementRejection(st.SQL(), err); rejected != nil {
+					return rejected
+				}
+				return fmt.Errorf("execute desired statement on scratch schema: %w", err)
 			}
-			return fmt.Errorf("execute desired statement on scratch schema: %w", err)
 		}
 	}
 	return nil
@@ -518,4 +527,19 @@ func createNewEnumTypes(ctx context.Context, tx pgx.Tx, scratch string, types []
 		}
 	}
 	return nil
+}
+
+// declareNotValid records each constraint the scratch table left NOT VALID
+// as one the file declares NOT VALID, with its validated definition. The
+// diff compares definitions without the suffix, so a live copy matches it
+// validated or not.
+func declareNotValid(m *Model) {
+	for i, con := range m.Constraints {
+		if !con.NotValid {
+			continue
+		}
+		m.Constraints[i].Def = strings.TrimSuffix(con.Def, notValidSuffix)
+		m.Constraints[i].NotValid = false
+		m.Constraints[i].DeclaredNotValid = true
+	}
 }

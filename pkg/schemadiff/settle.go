@@ -187,8 +187,9 @@ func adoptReplayedText(live, desired Model) Model {
 		}
 		// A live constraint left NOT VALID prints its definition with the
 		// suffix, which no replay carries. The replay is matched without
-		// it and the desired constraint stays validated, so the diff plans
-		// the VALIDATE instead of a drop and add.
+		// it and the desired constraint keeps its validated definition, so
+		// the diff plans the VALIDATE, or keeps the constraint when the file
+		// declares it NOT VALID, instead of a drop and add.
 		if def := liveDefWithoutNotValid(l); slices.Contains(c.DefReplays, def) {
 			desired.Constraints[i].Def = def
 		}
@@ -490,8 +491,9 @@ func onChain(text, first string, replays []string) bool {
 }
 
 // liveDefWithoutNotValid is a live constraint's definition without the
-// NOT VALID suffix the server prints for one left unvalidated, which no
-// desired text carries: CREATE TABLE always validates.
+// NOT VALID suffix the server prints for one left unvalidated. A desired
+// definition never carries it: one the file declares NOT VALID is held
+// validated, with DeclaredNotValid set.
 func liveDefWithoutNotValid(l Constraint) string {
 	if l.NotValid {
 		return strings.TrimSuffix(l.Def, notValidSuffix)

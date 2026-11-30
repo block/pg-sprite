@@ -38,6 +38,16 @@ DDL remain the server's. The executor re-verifies the retargeted statement befor
 re-parsed, it must equal the gated statement in every respect except the target relation, which
 must equal the shadow (the ST-7 check, with the shadow as the permitted target).
 
+**`NOT VALID` constraints in a desired file.** `CREATE TABLE` accepts `NOT VALID` on a table
+`CHECK` or `FOREIGN KEY` constraint and ignores it, so building the file as written would validate
+a constraint the file leaves unvalidated. For such a file the scratch build runs
+`DeferNotValidConstraints` instead: it removes those constraints from the parsed `CREATE TABLE`,
+reprints the rest through the deparser, and adds each one after it with
+`ALTER TABLE ... ADD CONSTRAINT ... NOT VALID`, in declared order. No other node changes, but every
+other clause of that file then reaches the scratch table as the deparser prints it rather than byte
+for byte as written. That deparse-fidelity risk is accepted for these files only; a file with no
+`NOT VALID` constraint runs as written.
+
 **Which columns are copied.** The copy list names a source column only when it is the same
 column on the shadow after the statement, not merely a column of the same name. A column the
 statement dropped and added again under one name is a new column: it takes its own default (or
