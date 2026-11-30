@@ -490,8 +490,9 @@ func onChain(text, first string, replays []string) bool {
 }
 
 // liveDefWithoutNotValid is a live constraint's definition without the
-// NOT VALID suffix the server prints for one left unvalidated, which no
-// desired text carries: CREATE TABLE always validates.
+// NOT VALID suffix the server prints for one left unvalidated. A desired
+// definition never carries it: one the file declares NOT VALID is held
+// validated, with DeclaredNotValid set.
 func liveDefWithoutNotValid(l Constraint) string {
 	if l.NotValid {
 		return strings.TrimSuffix(l.Def, notValidSuffix)

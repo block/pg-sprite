@@ -81,3 +81,63 @@ func constraintValidity(t *testing.T, pool *pgxpool.Pool, schema, name string) [
 	require.NoError(t, err)
 	return validity
 }
+
+// A desired check constraint the file declares NOT VALID is added NOT VALID
+// and left unvalidated, so rows that violate it stay and the run succeeds.
+// The next run plans nothing, and still plans nothing once the constraint
+// is validated by hand. Changing its definition while it stays declared NOT
+// VALID plans a swap without a validation, and taking NOT VALID out of the
+// file plans the one validation.
+func TestRunDesiredKeepsAConstraintTheFileDeclaresNotValid(t *testing.T) {
+	pool, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: testutil.StartPostgres(t)})
+	require.NoError(t, err)
+	t.Cleanup(pool.Close)
+	schema := testutil.NewSchema(t, pool)
+	table := pgx.Identifier{schema, "t"}.Sanitize()
+	_, err = pool.Exec(t.Context(), fmt.Sprintf(`
+		CREATE TABLE %[1]s (id int PRIMARY KEY, qty int);
+		INSERT INTO %[1]s VALUES (1, -1)`, table))
+	require.NoError(t, err)
+	run := func(file string) migrate.DesiredResult {
+		t.Helper()
+		res, err := migrate.RunDesired(t.Context(), pool, migrate.DesiredRequest{Schema: schema, Desired: parseDesired(t, file)}, runOptions())
+		require.NoError(t, err)
+		return res
+	}
+	sqls := func(res migrate.DesiredResult) []string {
+		var out []string
+		for _, st := range res.Plan.Statements {
+			out = append(out, st.SQL)
+		}
+		return out
+	}
+
+	res := run("CREATE TABLE t (id int PRIMARY KEY, qty int, CONSTRAINT t_qty_check CHECK (qty > 0) NOT VALID)")
+	assert.Equal(t, verdict.OutcomeExecuted, res.Outcome)
+	assert.Equal(t, []string{fmt.Sprintf("ALTER TABLE %s.t ADD CONSTRAINT t_qty_check CHECK (qty > 0) NOT VALID", schema)}, sqls(res))
+	assert.Equal(t, []bool{false}, constraintValidity(t, pool, schema, "t_qty_check"), "the constraint stays unvalidated")
+
+	assert.Empty(t, sqls(run("CREATE TABLE t (id int PRIMARY KEY, qty int, CONSTRAINT t_qty_check CHECK (qty > 0) NOT VALID)")),
+		"the unvalidated constraint matches the file")
+
+	res = run("CREATE TABLE t (id int PRIMARY KEY, qty int, CONSTRAINT t_qty_check CHECK (qty >= 0) NOT VALID)")
+	assert.Equal(t, []string{fmt.Sprintf("ALTER TABLE %s.t DROP CONSTRAINT t_qty_check, ADD CONSTRAINT t_qty_check CHECK (qty >= 0) NOT VALID", schema)}, sqls(res),
+		"a changed definition swaps without a validation")
+	assert.True(t, res.Plan.Statements[0].Destructive)
+
+	_, err = pool.Exec(t.Context(), fmt.Sprintf(`
+		UPDATE %[1]s SET qty = 1;
+		ALTER TABLE %[1]s VALIDATE CONSTRAINT t_qty_check`, table))
+	require.NoError(t, err)
+	assert.Empty(t, sqls(run("CREATE TABLE t (id int PRIMARY KEY, qty int, CONSTRAINT t_qty_check CHECK (qty > 0) NOT VALID)")),
+		"a validated constraint still matches a file that declares it NOT VALID")
+
+	_, err = pool.Exec(t.Context(), fmt.Sprintf(`
+		ALTER TABLE %[1]s DROP CONSTRAINT t_qty_check;
+		ALTER TABLE %[1]s ADD CONSTRAINT t_qty_check CHECK (qty > 0) NOT VALID`, table))
+	require.NoError(t, err)
+	res = run("CREATE TABLE t (id int PRIMARY KEY, qty int, CONSTRAINT t_qty_check CHECK (qty > 0))")
+	assert.Equal(t, []string{fmt.Sprintf("ALTER TABLE %s.t VALIDATE CONSTRAINT t_qty_check", schema)}, sqls(res),
+		"a file without NOT VALID validates the constraint")
+	assert.Equal(t, []bool{true}, constraintValidity(t, pool, schema, "t_qty_check"))
+}
