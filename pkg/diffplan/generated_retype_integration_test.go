@@ -96,3 +96,30 @@ func TestPlanSetsAGenerationExpressionTheFileChangesAcrossARetype(t *testing.T) 
 	assert.Equal(t, router.DispositionRefuse, set.Disposition)
 	assert.Equal(t, verdict.ReasonUnsupportedStatement, set.Reason)
 }
+
+// A file that replaces email with contact and generates email_lower from
+// contact changes the expression. The live lower((email)::text) reads a
+// column the file's table does not have, so its replay there is refused
+// (42703) and matches nothing, and the plan carries the SET EXPRESSION
+// the file asks for.
+func TestPlanSetsTheExpressionWhenTheLiveOneReadsAColumnTheFileDrops(t *testing.T) {
+	pool, schema := newContactsTable(t)
+	ds := parseDesired(t, `
+		CREATE TABLE contacts (
+			id bigint PRIMARY KEY,
+			contact text NOT NULL,
+			email_lower text GENERATED ALWAYS AS (lower(contact)) STORED
+		);`)
+
+	report, err := diffplan.Plan(t.Context(), pool, diffplan.Request{Schema: schema, Desired: ds})
+	require.NoError(t, err)
+
+	var sets []string
+	for _, st := range report.Statements {
+		if st.Kind == schemadiff.ChangeSetGeneratedExpression {
+			sets = append(sets, st.SQL)
+		}
+	}
+	assert.Equal(t, []string{fmt.Sprintf(
+		"ALTER TABLE %s.contacts ALTER COLUMN email_lower SET EXPRESSION AS (lower(contact))", schema)}, sets)
+}
