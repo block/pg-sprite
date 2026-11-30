@@ -44,6 +44,24 @@ func checkAcceptDefaultWriteWindowAck(st statement.Statement, ack string) error 
 	return ackAcceptDefaultWriteWindow.mismatch(qualified(st), ack)
 }
 
+// AdmitAcceptDefaultWriteWindow is the dry run's check of a non-empty
+// accept-default-write-window acknowledgement: it must name st's table,
+// resolved to schema when st is unqualified, exactly as [Run] requires, or
+// [ErrAcceptDefaultWriteWindowMismatch] is returned.
+func AdmitAcceptDefaultWriteWindow(st statement.Statement, schema, ack string) error {
+	if st.Schema() != "" {
+		return checkAcceptDefaultWriteWindowAck(st, ack)
+	}
+	if schema == "" {
+		return fmt.Errorf("admit the accept-default-write-window acknowledgement for %s: %w", st.Table(), errAdmissionSchemaUnknown)
+	}
+	resolved, err := resolveForVerdict(st, schema)
+	if err != nil {
+		return err
+	}
+	return checkAcceptDefaultWriteWindowAck(resolved, ack)
+}
+
 // auditAcceptDefaultWriteWindow records, before the attach starts, that the
 // operator accepted the DEFAULT partition's write window. The record is
 // warn-level and unconditional, as the force and block-writes audits are:

@@ -285,9 +285,9 @@ func TestRestartFlagGrammarAndWiring(t *testing.T) {
 }
 
 // --accept-default-write-window reaches the engine policy, and is outside the
-// grammar where no online attach runs: a dry run does not read the DEFAULT
-// partition, --force runs the blocking ATTACH, and a desired file cannot
-// express an attach.
+// grammar where no online attach runs: --force runs the blocking ATTACH, and
+// a desired file cannot express an attach. A dry run takes it, to plan the
+// attach as the accepted run takes it.
 func TestAcceptDefaultWriteWindowFlagGrammarAndWiring(t *testing.T) {
 	t.Run("wires the acknowledgement into the policy", func(t *testing.T) {
 		got := parseMigrate(t, "--accept-default-write-window", "public.t").options(nil)
@@ -305,6 +305,9 @@ func TestAcceptDefaultWriteWindowFlagGrammarAndWiring(t *testing.T) {
 		}, args...))
 		return err
 	}
+	t.Run("takes a dry run", func(t *testing.T) {
+		require.NoError(t, parse("--alter", "ALTER TABLE t ATTACH PARTITION t_1 FOR VALUES IN (1)", "--dry-run"))
+	})
 	desired := filepath.Join(t.TempDir(), "t.sql")
 	require.NoError(t, os.WriteFile(desired, []byte("CREATE TABLE t (id bigint PRIMARY KEY);"), 0600))
 	for _, tc := range []struct {
@@ -312,7 +315,6 @@ func TestAcceptDefaultWriteWindowFlagGrammarAndWiring(t *testing.T) {
 		args []string
 		want string
 	}{
-		{"dry run", []string{"--alter", "ALTER TABLE t ATTACH PARTITION t_1 FOR VALUES IN (1)", "--dry-run"}, "--accept-default-write-window cannot be combined with --dry-run"},
 		{"force", []string{"--alter", "ALTER TABLE t ATTACH PARTITION t_1 FOR VALUES IN (1)", "--force", "public.t"}, "--accept-default-write-window cannot be combined with --force"},
 		{"desired", []string{"--desired", desired}, "--accept-default-write-window cannot be combined with --desired"},
 	} {
