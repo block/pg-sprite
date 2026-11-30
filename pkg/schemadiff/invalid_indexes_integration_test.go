@@ -101,7 +101,8 @@ func TestListInvalidIndexesNamesABuildStillRunning(t *testing.T) {
 	t.Cleanup(func() {
 		cancelBuild()
 		select {
-		case <-done:
+		case err := <-done:
+			t.Logf("the cancelled build returned: %v", err)
 		case <-time.After(30 * time.Second):
 			t.Error("the cancelled build did not return")
 		}
