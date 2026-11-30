@@ -23,8 +23,10 @@ func TestCheckScratchPrivilegeNamesTheMissingGrant(t *testing.T) {
 	pool, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: testutil.StartPostgres(t)})
 	require.NoError(t, err)
 	t.Cleanup(pool.Close)
-	schema := testutil.NewSchema(t, pool)
+	// The role is made first so that cleanup, which runs in reverse, drops
+	// the schema and the grant on it before it drops the role.
 	role := testutil.NewRole(t, pool, "NOLOGIN")
+	schema := testutil.NewSchema(t, pool)
 	var database string
 	require.NoError(t, pool.QueryRow(t.Context(), "SELECT current_database()").Scan(&database))
 	target := pgx.Identifier{schema, "documents"}.Sanitize()
