@@ -129,7 +129,9 @@ type Options struct {
 	// from when a statement needs one the pool cannot supply: a CREATE INDEX,
 	// ADD PRIMARY KEY, or ADD UNIQUE on a partitioned table, or an ADD
 	// FOREIGN KEY on one before PostgreSQL 18, takes the parent's table lock
-	// on a session of its own, and so does a row security change through
+	// on a session of its own, and so do an ATTACH PARTITION ... FOR VALUES
+	// run as the online attach, checked before its shape, and a row
+	// security change through
 	// [RunRowSecurity], [RunReviewedRowSecurity], or
 	// [RunReviewedCreateWithRowSecurity]. It must reach the database the
 	// pool was dialed with, which the run proves before it opens anything; a run that
@@ -346,6 +348,9 @@ func runStatement(ctx context.Context, pool *pgxpool.Pool, st statement.Statemen
 	if st.Kind() == statement.KindAddEnumValue {
 		return addEnumValue(ctx, pool, st, opts, step, logger)
 	}
+	if st.Kind() == statement.KindCreateEnumType {
+		return createEnumType(ctx, pool, st, opts, step, logger)
+	}
 	st, err = resolveTarget(ctx, pool, st, logger)
 	if err != nil {
 		return verdict.Verdict{}, err
@@ -487,6 +492,16 @@ func dispatch(ctx context.Context, pool *pgxpool.Pool, st statement.Statement, c
 		return execute(ctx, pool, st, execSQL, rs.Plan, substituted, forced, opts, step, adopts, validates, dropped, logger)
 	case router.DispositionRewriteRequired:
 		if opts.Force == "" {
+			// An ATTACH PARTITION ... FOR VALUES runs as the online
+			// attach, which builds from the catalog the proofs the planner
+			// cannot construct from the statement.
+			attaches, err := preflight.RoutesToOnlineAttach(st.SQL())
+			if err != nil {
+				return verdict.Verdict{}, err
+			}
+			if attaches {
+				return onlineAttach(ctx, pool, st, opts, step, logger)
+			}
 			return rewriteRequiredVerdict(st, rs)
 		}
 		auditForce(opts.audit(), st, rs)

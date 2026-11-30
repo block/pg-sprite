@@ -15,6 +15,7 @@ import (
 
 	"github.com/block/pg-sprite/internal/testutil"
 	"github.com/block/pg-sprite/pkg/dbconn"
+	"github.com/block/pg-sprite/pkg/migrate"
 	"github.com/block/pg-sprite/pkg/plan"
 	"github.com/block/pg-sprite/pkg/planner"
 	"github.com/block/pg-sprite/pkg/router"
@@ -109,6 +110,50 @@ func TestMigrateDryRunPlansAnIndexRenameFromTheConstraintItBacks(t *testing.T) {
 		`SELECT count(*) FROM pg_class WHERE relnamespace = $1::regnamespace AND relname IN ('users_email_idx', 'users_handle_key')`,
 		schema).Scan(&names))
 	assert.Equal(t, 2, names, "dry-run must not rename anything")
+}
+
+// An enum type create names a type the schema does not hold yet, so its
+// dry run plans the create as executable, as the apply runs it, and creates
+// nothing. An acknowledgement that names a table ends the dry run in the
+// error the apply returns for it.
+func TestMigrateDryRunPlansAnEnumTypeCreate(t *testing.T) {
+	url := testutil.StartPostgres(t)
+	pool, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: url})
+	require.NoError(t, err)
+	defer pool.Close()
+	schema := testutil.NewSchema(t, pool)
+	create := fmt.Sprintf("CREATE TYPE %s.order_status AS ENUM ('new', 'paid')", schema)
+
+	report := dryRunPlan(t, url, create)
+	assert.Equal(t, router.DispositionExecute, report.Disposition)
+	assert.Equal(t, schema, report.Schema)
+	assert.Empty(t, report.Table, "an enum type create names no table")
+	require.Len(t, report.Statements, 1)
+	assert.Equal(t, planner.ReasonMetadataOnly, report.Statements[0].Decisions[0].Reason)
+	var created bool
+	require.NoError(t, pool.QueryRow(t.Context(),
+		`SELECT EXISTS (SELECT 1 FROM pg_type WHERE typnamespace = $1::regnamespace AND typname = 'order_status')`,
+		schema).Scan(&created))
+	assert.False(t, created, "dry-run must not create the type")
+
+	for name, acknowledge := range map[string]func(*MigrateCmd){
+		"restart":      func(c *MigrateCmd) { c.Restart = schema + ".orders" },
+		"block-writes": func(c *MigrateCmd) { c.BlockWrites = schema + ".orders" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			apply := newMigrateCmd(url, create)
+			acknowledge(apply)
+			applyErr := apply.run(t.Context(), &strings.Builder{})
+			require.ErrorIs(t, applyErr, migrate.ErrEnumValueAcknowledgement)
+
+			dry := newMigrateCmd(url, create)
+			acknowledge(dry)
+			dry.DryRun = true
+			dryErr := dry.run(t.Context(), &strings.Builder{})
+			require.ErrorIs(t, dryErr, migrate.ErrEnumValueAcknowledgement)
+			assert.Equal(t, applyErr.Error(), dryErr.Error(), "the dry run must end in the apply's error")
+		})
+	}
 }
 
 // A rewrite-requiring type change dry-runs, with the route opened, to the

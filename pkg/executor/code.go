@@ -422,6 +422,12 @@ const (
 	// planning; nothing was added. Plan again against the catalog as it
 	// stands.
 	CodeEnumNeighborMissing Code = "enum-neighbor-missing"
+	// CodeEnumTypeCreateMismatch: a CREATE TYPE ... AS ENUM did not create,
+	// in its own transaction, the enum type the engine proved absent with
+	// the statement's labels and the expected owner; the attempt rolled
+	// back and nothing was created. Plan again against the catalog as it
+	// stands.
+	CodeEnumTypeCreateMismatch Code = "enum-type-create-mismatch"
 	// CodeTableNotFound: the statement's qualified table does not exist.
 	CodeTableNotFound Code = "table-not-found"
 	// CodeDataFault: the server rejected the table's rows as the statement
@@ -562,6 +568,7 @@ func Codes() []Code {
 		CodeEnumTypeDrift,
 		CodeEnumLabelExists,
 		CodeEnumNeighborMissing,
+		CodeEnumTypeCreateMismatch,
 		CodeTableNotFound,
 		CodeDataFault,
 		CodeResourceExhausted,
@@ -654,6 +661,7 @@ func (c Code) Permanent() bool {
 		CodeEnumTypeDrift,
 		CodeEnumLabelExists,
 		CodeEnumNeighborMissing,
+		CodeEnumTypeCreateMismatch,
 		CodeTableNotFound,
 		CodeDataFault,
 		CodeResourceExhausted,
@@ -908,6 +916,8 @@ func sentinelCode(err error) Code {
 		return CodeEnumLabelExists
 	case errors.Is(err, ErrEnumNeighborMissing):
 		return CodeEnumNeighborMissing
+	case errors.Is(err, ErrEnumTypeCreateMismatch):
+		return CodeEnumTypeCreateMismatch
 	case errors.Is(err, ErrTableNotFound):
 		return CodeTableNotFound
 	default:

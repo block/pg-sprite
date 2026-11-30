@@ -133,10 +133,12 @@ func RenderRefusal(err error) (error, bool) {
 // output with IntrospectDesired reproduces the model's names and
 // definitions, so diffing it against the table it came from yields no
 // changes — the round-trip contract the integration tests enforce.
-// Validity is not rendered: an index the table carries invalid — an
-// unfinished concurrent build — renders as its definition and materializes
-// valid, so the round-trip diff of such a table is exactly the create-index
-// change that rebuilds it.
+// An index the table carries invalid on a plain table — an unfinished
+// concurrent build, abandoned or still running — is left out: the file
+// declares what the table delivers, and the server never uses that entry.
+// UnfinishedBuilds lists what was left out, so a caller can report it. The
+// round-trip diff of such a table is empty, and the diff's advisories name
+// the entry it leaves in place.
 // A partitioned parent renders with its PARTITION BY clause and its indexes
 // declared on the whole table; its partitions are not rendered, and one
 // with an index some partition lacks is refused.
@@ -263,6 +265,9 @@ func renderTable(m Model, opts RenderOptions) (string, error) {
 	}
 	b.WriteString(";\n")
 	for _, ix := range m.Indexes {
+		if isUnfinishedBuild(m.PartitionKey != "", ix) {
+			continue
+		}
 		def, err := renderIndexDef(m, ix)
 		if err != nil {
 			return "", fmt.Errorf("render table %q: %w", m.Table, err)
@@ -278,6 +283,22 @@ func renderTable(m Model, opts RenderOptions) (string, error) {
 		return "", fmt.Errorf("render table %q: output not admissible as a desired schema: %w", m.Table, err)
 	}
 	return out, nil
+}
+
+// UnfinishedBuilds returns the indexes Render leaves out of a plain table:
+// each invalid entry (pg_index.indisvalid false), a concurrent build that did
+// not finish, abandoned or still running. The server keeps the entry but
+// never uses it, so a caller rendering the table reports these instead. A
+// partitioned parent's invalid entry is not an unfinished build, and Render
+// refuses the parent instead.
+func UnfinishedBuilds(m Model) []Index {
+	var out []Index
+	for _, ix := range m.Indexes {
+		if isUnfinishedBuild(m.PartitionKey != "", ix) {
+			out = append(out, ix)
+		}
+	}
+	return out
 }
 
 // repeatedIndexConstraint returns the first pair of PRIMARY KEY, UNIQUE,

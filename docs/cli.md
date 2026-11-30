@@ -369,10 +369,20 @@ privileges of the role the dry run connects as, so preview as the role that
 runs the change. The dry run does not dial the route's lock session or check
 the pool's size; the run does both before its preflight. `--force` and
 `--accept-blocking` stay refused with `--dry-run`, which reports the plan
-without the override. `migrate --desired --dry-run` refuses `--free-disk`,
-`--slot-lag-ceiling`, `--cutover-attempts`, and `--keep-old`: it previews the plan without the
-route's preflight, which the run makes for each copy-and-swap statement when
-it reaches it.
+without the override. `migrate --desired --dry-run` takes `--copy-and-swap`,
+`--free-disk`, `--slot-lag-ceiling`, `--cutover-attempts`, and `--keep-old` too, and
+makes the check the run makes before any planned statement runs: the route's preflight,
+once, against the live table, writing nothing. A refusal there ends the dry
+run in the run's own whole-plan refusal, exit 2, with every shape cause listed.
+The run reads the preflight again when it reaches each copy-and-swap
+statement, against the table the statements planned before it leave; the dry
+run cannot read that table, so the plan's note on such a statement says the
+preflight is checked again at execution time. For a table a copy-and-swap run
+is stopped on, the preflight reads the leftover shadow table's size, which
+waits up to `--lock-timeout` for a session altering that shadow. Without
+`--free-disk`, `migrate --desired --dry-run --copy-and-swap` on a plan that
+copies ends in `copy-and-swap-disk-headroom`, exit 2, as the run does, so a
+pipeline that gates on the dry run passes it the `--free-disk` the run takes.
 
 ```console
 $ pg-sprite migrate --copy-and-swap --free-disk 10GiB --alter "ALTER TABLE orders ALTER COLUMN user_id TYPE bigint"
@@ -747,8 +757,9 @@ A copy-and-swap run that stops before it finishes, whether killed, cut off,
 or refused at its cutover, has no session left, but it still holds its shadow
 table, its checkpoint row, and either a replication slot (a live run) or a
 write fence (a `--block-writes` run). The slot keeps WAL on the server until
-someone acts, and the fence refuses every write to the table. `status` lists
-every run with a checkpoint row in a non-terminal phase after the sessions:
+someone acts, and the fence refuses every write to the table until an
+operator disables it. `status` lists every run with a checkpoint row in a
+non-terminal phase after the sessions:
 
 ```console
 $ pg-sprite status
@@ -763,11 +774,16 @@ copy-and-swap runs with a checkpoint row: 1
 Each run shows its phase, when it last saved its row, the statement, and what
 it holds: the slot with its `wal_status` and the WAL it retains
 (`pg_current_wal_lsn()` minus its `restart_lsn`), and the write fence when one
-is installed, in which case the resume line adds `--block-writes`. A run a
-session holds the table's lock for is shown as `running (pid N)` with no next
-step. A stopped run ends with its two ways out: run the same statement again,
-which [resumes](copy-and-swap.md#stop-resume-and-start-over) it, or
-[`discard`](#abandon-a-stopped-copy-and-swap-run) it. With nothing to show,
+is installed, in which case the resume line adds `--block-writes`. The fence
+line says whether the fence refuses the table's writes: a fence trigger
+disabled by hand, or enabled for replica sessions only, is still installed (a
+discard takes it off) but lets writes through, as the `writes_blocked` of a
+`migrate` verdict on the same table reports. For a run stopped in phase
+`cutover`, whose swap may have committed and carried the fence to the retained
+source, the fence on that copy counts too. A run a session holds the table's
+lock for is shown as `running (pid N)` with no next step. A stopped run ends
+with its two ways out: run the same statement again, which
+[resumes](copy-and-swap.md#stop-resume-and-start-over) it, or [`discard`](#abandon-a-stopped-copy-and-swap-run) it. With nothing to show,
 `status` prints `no pg-sprite sessions or stopped runs`, and points at
 [`reap --dry-run`](#drop-orphan-slots) for a `pgsprite_` slot no checkpoint row
 names, which is not a run but still keeps WAL.
@@ -805,7 +821,10 @@ field, so a consumer that decoded the array decodes this object instead.
 | `stopped_runs[].running` | True while a session holds the table's lock, as a run in progress or a discard does |
 | `stopped_runs[].running_pid` | That session's backend pid, `0` when `running` is false |
 | `stopped_runs[].slot` | The replication slot the row names, `null` for a run that decodes no WAL: `name`; `exists`, false when no logical slot of the name is in this database, so a resume makes a new one and reconciles; `active`; `wal_status`; `retained_bytes`, the WAL it keeps, `null` when it does not exist or has no restart position, as a slot with `wal_status` `lost` does |
-| `stopped_runs[].write_fence` | True when the table carries the write fence, which refuses every write to it |
+| `stopped_runs[].write_fence` | True when the table carries a trigger of the write fence's name, whatever its enablement: what `discard` takes off. It does not say the fence refuses writes; `write_fence_standing` does |
+| `stopped_runs[].write_fence_standing` | The `writes_blocked` of a `migrate` verdict on the same table, under the name that pairs it with `write_fence` (`schemachange.WriteFenceStands`). True when the run's write fence refuses application writes: the fence is on the table, enabled `ALWAYS` as the run installed it or for origin sessions, and of the fence's shape. For a row in phase `cutover` the fence on the retained source counts too, so this can be true while `write_fence` is false; the table under the source's name is then the swapped-in one, which takes writes, and the fence refuses writes to the retained source only |
+
+A fence state `status` cannot read fails the command with no report, so `false` in `write_fence` or `write_fence_standing` always means the fence was read and found absent or not refusing writes.
 
 Both lists are always arrays, never `null`.
 
@@ -1144,7 +1163,7 @@ and row, checksum, and catch-up counters directly; that snapshot is the
 $ pg-sprite migrate --dry-run --json --alter "ALTER TABLE orders ADD COLUMN ref text UNIQUE" > plan.json; echo $?
 2
 $ jq -c '{format_version, table, disposition}' plan.json
-{"format_version": 42,"table":"orders","disposition":"rewrite-required"}
+{"format_version": 44,"table":"orders","disposition":"rewrite-required"}
 ```
 
 The exit code answers the question a pipeline asks first, without parsing

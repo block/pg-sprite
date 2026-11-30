@@ -15,6 +15,7 @@ package schemadiff
 import (
 	"math"
 	"slices"
+	"strings"
 
 	"github.com/block/pg-sprite/pkg/statement"
 )
@@ -295,6 +296,12 @@ type Index struct {
 	// dependency on the index, so the index cannot be dropped while one
 	// remains. Only a live model carries them.
 	ReferencedBy []IncomingForeignKey `json:"-"`
+}
+
+// Unique reports whether the index enforces uniqueness, as its
+// server-decompiled definition states.
+func (ix Index) Unique() bool {
+	return strings.HasPrefix(ix.Def, "CREATE UNIQUE INDEX ")
 }
 
 // ReplicaIdentityKeys is what the replica identity indexes of a table are
