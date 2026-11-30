@@ -130,7 +130,7 @@ rows:
     front_doors:
       migrate: supported
       diff: supported
-    reason_notes: "Executed as the native four-step pattern: `ADD CONSTRAINT ... CHECK (col IS NOT NULL) NOT VALID` → online `VALIDATE` → `SET NOT NULL` (catalog flip, PG 12+) → drop the scaffold check"
+    reason_notes: "Executed as the native four-step pattern: `ADD CONSTRAINT ... CHECK (col IS NOT NULL) NOT VALID` → online `VALIDATE` → `SET NOT NULL` (catalog flip, PG 12+) → drop the scaffold check. A scaffold check an earlier run left is picked up where it stopped: the sequence starts at its `VALIDATE` and still drops it. `migrate --alter` on a column already `NOT NULL` on the table and every partition or inheritance child, with no scaffold check left, runs nothing and reports `executed-natively` with `already_not_null: true` and no `executed_sql`, after the same privilege check; the dry run classifies it `metadata-only` with no safer sequence"
   - id: rename-column-rename-table
     area: "column_changes"
     operation: "`RENAME COLUMN` / `RENAME TABLE`"
