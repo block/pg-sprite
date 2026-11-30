@@ -121,7 +121,8 @@ both CHECKs (NOT VALID, then VALIDATE), build the parent's indexes on the child 
 `CONCURRENTLY` (a unique one backing its constraint through `ADD CONSTRAINT … USING INDEX`),
 attach, then drop the CHECKs. The CHECKs cannot be constructed from the statement alone, so
 `suggest` offers no rewrite; `migrate --alter` builds them from the live catalog and runs the
-whole pattern itself on a parent without a `DEFAULT` partition. The steps are in the
+whole pattern itself, unless the parent has a `DEFAULT` partition or a bound, index, or key
+it cannot prove or give ([refusals](capabilities.md#partitioned-tables)). The steps are in the
 [online-DDL reference](postgres-online-ddl-reference.md#safe-pattern-attach-a-partition-without-a-scan-or-an-index-build).
 
 ### `not-null-scaffold`
