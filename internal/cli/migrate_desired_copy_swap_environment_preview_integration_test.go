@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"fmt"
 	"testing"
 
@@ -9,6 +10,7 @@ import (
 
 	"github.com/block/pg-sprite/internal/testutil"
 	"github.com/block/pg-sprite/pkg/dbconn"
+	"github.com/block/pg-sprite/pkg/preflight"
 )
 
 // The copy-and-swap environment check needs the shape proof, so it runs only
@@ -70,6 +72,8 @@ func TestMigrateDesiredCopySwapShapeRefusalPreviewsTheEnvironment(t *testing.T) 
 		assert.True(t, decoding.Advisory, "the environment check did not run; a preview found it")
 		assert.Equal(t, "wal_level is replica; set wal_level = logical (a restart-only setting)", decoding.Detail)
 		assert.Contains(t, decoding.NextStep, "set wal_level = logical, which takes effect only after a server restart")
+		assert.Contains(t, decoding.NextStep, "or run each planned statement with migrate --alter --block-writes "+schema+".audited",
+			"the desired door takes no block-writes acknowledgement, so it names the imperative one")
 		assert.Contains(t, decoding.NextStep, "the full environment check runs once the table's shape passes")
 
 		assert.Contains(t, result.Detail, "a preview of the environment check, which runs once the shape passes, also found: copy-and-swap-logical-decoding-unavailable")
@@ -100,4 +104,59 @@ func TestMigrateDesiredCopySwapShapeRefusalPreviewsTheEnvironment(t *testing.T) 
 		assert.True(t, dryWire.Causes[1].Advisory)
 		assert.Equal(t, applied, dryRun, "the dry run must report the refusal the run reports")
 	})
+}
+
+// On a server that decodes WAL, a physical replication slot already holds the
+// name the run's slot would take, which the run derives from the database,
+// the plan's schema, and its table. A desired file that widens a column of a
+// table with an updated_at trigger is refused for the trigger, and the
+// refusal lists the slot collision as advisory, naming the slot to drop: the
+// preview reads the plan's own schema and table.
+func TestMigrateDesiredCopySwapShapeRefusalPreviewsASlotCollision(t *testing.T) {
+	url := testutil.StartPostgresWithSettings(t, "wal_level=logical")
+	pool, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: url})
+	require.NoError(t, err)
+	t.Cleanup(pool.Close)
+	schema := testutil.NewSchema(t, pool)
+	_, err = pool.Exec(t.Context(), fmt.Sprintf(`
+		CREATE TABLE %[1]s.audited (
+			id         bigint PRIMARY KEY,
+			amount     integer,
+			updated_at timestamptz
+		);
+		CREATE FUNCTION %[1]s.set_updated_at() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN
+			NEW.updated_at := now();
+			RETURN NEW;
+		END $$;
+		CREATE TRIGGER audited_set_updated_at
+			BEFORE UPDATE ON %[1]s.audited
+			FOR EACH ROW EXECUTE FUNCTION %[1]s.set_updated_at()`, schema))
+	require.NoError(t, err)
+	var database string
+	require.NoError(t, pool.QueryRow(t.Context(), `SELECT current_database()`).Scan(&database))
+	slot := preflight.CopySwapDecodingName(database, schema, "audited")
+	_, err = pool.Exec(t.Context(), `SELECT pg_create_physical_replication_slot($1)`, slot)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_, err := pool.Exec(context.WithoutCancel(t.Context()), `SELECT pg_drop_replication_slot($1)`, slot)
+		if err != nil {
+			t.Logf("drop replication slot %s: %v", slot, err)
+		}
+	})
+
+	wire, _ := runDesiredRefused(t, desiredCommand(t, url, schema, `CREATE TABLE audited (
+ id bigint PRIMARY KEY,
+ amount bigint,
+ updated_at timestamptz
+ );`, "--copy-and-swap", "--free-disk", "1TiB"))
+
+	assert.Equal(t, "copy-and-swap-triggers", wire.Cause, "the shape cause stays the result's own")
+	require.Len(t, wire.Causes, 2)
+	assert.Equal(t, "copy-and-swap-triggers", wire.Causes[0].Cause)
+	assert.False(t, wire.Causes[0].Advisory)
+	collision := wire.Causes[1]
+	assert.Equal(t, "copy-and-swap-slot-collision", collision.Cause)
+	assert.True(t, collision.Advisory)
+	assert.Contains(t, collision.NextStep, "drop replication slot "+slot)
 }

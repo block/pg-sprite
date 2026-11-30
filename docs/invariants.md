@@ -1701,7 +1701,8 @@ live table, as `RunDesired`'s admission does, through `migrate.AdmitPlanCopySwap
 that preflight writes nothing (ST-6), and the proof it mints is discarded, so the run mints its
 own. Beside a copy-and-swap shape refusal of a
 live run, `migrate.Run` and the imperative dry run (`migrate.AdmitCopySwapPreflight`),
-and desired-state admission and its dry run (`migrate.AdmitPlanCopySwapPreflight`),
+and desired-state admission and its dry run (`previewCopySwapRunPlan`, which `RunDesired`'s
+admission and `migrate.AdmitPlanCopySwapPreflight` reach through the one `preflightCopySwapPlan`),
 list the logical-decoding facts `preflight.PreviewCopySwapEnvironment` reads from settings and
 the replication views, without the shape proof and without a lock on any relation, each marked
 `advisory`: it mints nothing and decides nothing, and `CheckCopySwapEnvironment` still decides

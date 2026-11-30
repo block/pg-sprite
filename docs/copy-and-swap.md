@@ -178,7 +178,9 @@ table. It leaves out the disk check, which reads the table's size (a read that l
 table) and what a stopped run already holds (a read that locks the shadow). An offline run
 (`--block-writes`) needs none of the previewed facts, so it gets no preview. `migrate
 --desired` takes no `--block-writes` and always runs live, so a plan it refuses for the
-table's shape, in its `--dry-run` too, lists the same advisory causes. The preview
+table's shape, in its `--dry-run` too, lists the same advisory causes; their next step names
+`migrate --alter --block-writes SCHEMA.TABLE`, one planned statement at a time, as the way to
+run offline instead. The preview
 decides nothing: once the shape passes, the full environment check runs as below and may
 still refuse, for disk headroom or a setting that changed in between.
 
