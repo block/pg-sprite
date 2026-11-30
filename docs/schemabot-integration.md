@@ -909,8 +909,10 @@ and recorded in the audit log; without it a parent with a `DEFAULT` partition is
 (`unsupported-statement`, `by-design`, the detail naming the acknowledgement), and a
 `DEFAULT` bound stays `not-native-safe-rewrite-required`. That refusal adds nothing, but first
 drops an exclusion `CHECK` an earlier run with the window accepted left on the `DEFAULT`
-partition, after waiting for its readers and writers. The dry run reads no catalog for the
-attach, so it plans a parent with a `DEFAULT` partition as executing; only the run refuses it.
+partition, after waiting for its readers and writers. The dry run makes the same catalog
+checks the attach makes before it gives the table anything (`migrate.AdmitOnlineAttachCatalog`)
+and ends in the same refusal, without dropping that `CHECK`; with the acknowledgement it plans the
+attach as executing.
 `--force` runs the blocking `ATTACH PARTITION` as written.
 
 The `DEFAULT` partition's proof refuses the writes the parent routes there inside the new bound
