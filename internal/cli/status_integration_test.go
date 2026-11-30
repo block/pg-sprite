@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -220,10 +221,17 @@ func TestStatusFollowsTheRetainedSourceForACutoverRowsWriteFence(t *testing.T) {
 			FOR UPDATE`, f.schema)
 		return err
 	}
+	// The run's pool is the one the migrate command builds, sized for the
+	// copy-and-swap route; a default pool on a small runner is refused.
+	pool, err := dbconn.NewPool(t.Context(), cmd.Config())
+	require.NoError(t, err)
+	t.Cleanup(pool.Close)
 	st, err := statement.ParseOne(cmd.Alter)
 	require.NoError(t, err)
-	_, err = migrate.Run(t.Context(), f.pool, st, opts)
-	require.Error(t, err, "the done save timed out on the locked row")
+	_, err = migrate.Run(t.Context(), pool, st, opts)
+	var pgErr *pgconn.PgError
+	require.ErrorAs(t, err, &pgErr, "the done save timed out on the locked row")
+	require.Equal(t, "55P03", pgErr.Code, "the done save timed out on the locked row: lock_not_available")
 	require.NotNil(t, holder)
 	require.NoError(t, holder.Rollback(t.Context()))
 	require.Equal(t, "bigint", f.qtyType(t), "the swap committed: the table under the source's name has the new type")
