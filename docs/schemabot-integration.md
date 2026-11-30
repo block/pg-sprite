@@ -1130,7 +1130,10 @@ and PostgreSQL `lock_timeout`). Contract points for the PostgreSQL adapter:
   operator, and its wording is not a contract. A failure whose printed detail already holds
   the error prints a stderr line that only names the table and the outcome and points at
   stdout ([cli.md](cli.md#use-the-cli-from-scripts-and-agents)), so a host that shows the operator only
-  stderr shows no cause: show the verdict's `detail` instead.
+  stderr shows no cause: show the verdict's `detail` instead. For `migrate --desired`, `code`
+  and `abandoned` are on the entries of `verdicts[]`, an unproven convergence is
+  `convergence.status`, and the text to show is the failed entry's `detail`, or the result's
+  own `detail` when no statement reached a verdict.
 - **A rename refusal is an operator decision, not a retry.** `RENAME COLUMN` and `RENAME TO`
   refuse as `not-native-safe-rewrite-required` with class `by-design` and `guidance`
   `expand-contract-column` (a column) or `coordinated-table-rename` (a table). Retrying, or

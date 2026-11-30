@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 
 	"github.com/block/pg-sprite/pkg/executor"
@@ -111,19 +112,13 @@ func detailStatesError(detail string, err error) bool {
 	return false
 }
 
-// isBareSentinel reports whether e is a layer that wraps nothing and is
-// one of the standard library's sentinel errors, whose text says what
-// ended a read or a wait but not which step failed or why.
+// isBareSentinel reports whether the layer e is itself one of the standard
+// library's sentinel errors, whose text says what ended a read or a wait
+// but not which step failed or why. It compares the layer, not the tree
+// under it: a layer that joins a sentinel with other errors, through
+// errors.Join or more than one %w, has text of its own and is not one.
 func isBareSentinel(e error) bool {
-	if errors.Unwrap(e) != nil {
-		return false
-	}
-	for _, sentinel := range []error{context.Canceled, context.DeadlineExceeded, io.EOF, io.ErrUnexpectedEOF} {
-		if errors.Is(e, sentinel) {
-			return true
-		}
-	}
-	return false
+	return slices.Contains([]error{context.Canceled, context.DeadlineExceeded, io.EOF, io.ErrUnexpectedEOF}, e)
 }
 
 // schemaChangeOn names a schema change by its table, or without one when

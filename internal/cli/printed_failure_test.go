@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"strings"
 	"testing"
 
@@ -143,6 +144,39 @@ func TestPrintedVerdictErrorKeepsAnErrorWhoseOnlyMatchIsASentinel(t *testing.T) 
 		Detail:  "the run stopped when its context ended (context canceled); rerun the same statement to resume it",
 	}
 	assert.Same(t, runErr, printedVerdictError(v, runErr))
+}
+
+// Every sentinel the error line discounts is as short as context.Canceled,
+// and io.EOF's three letters stand inside many words, so a detail that holds
+// only a sentinel's text keeps the full error line for each of them.
+func TestPrintedVerdictErrorKeepsAnErrorWhoseOnlyMatchIsAnyBareSentinel(t *testing.T) {
+	for _, sentinel := range []error{context.Canceled, context.DeadlineExceeded, io.EOF, io.ErrUnexpectedEOF} {
+		t.Run(sentinel.Error(), func(t *testing.T) {
+			runErr := fmt.Errorf("copy chunk [1, 2000] of public.orders: %w", sentinel)
+			v := verdict.Verdict{
+				Outcome: verdict.OutcomeFailed,
+				Table:   "public.orders",
+				Code:    "execution-failed",
+				Detail:  "the run stopped (" + sentinel.Error() + "); rerun the same statement to resume it",
+			}
+			assert.Same(t, runErr, printedVerdictError(v, runErr))
+		})
+	}
+}
+
+// A layer that joins a sentinel with an error of its own, with two %w, has a
+// sentence of its own, so a detail that holds that sentence states the error
+// and the error line points at the verdict.
+func TestPrintedVerdictErrorPointsADetailThatHoldsAJoinedLayer(t *testing.T) {
+	runErr := fmt.Errorf("copy chunk [1, 2000] of public.orders: %w: %w", errors.New("lock session lost"), context.Canceled)
+	v := verdict.Verdict{
+		Outcome: verdict.OutcomeFailed,
+		Table:   "public.orders",
+		Code:    "execution-failed",
+		Detail:  "the copy-and-swap run stopped: " + runErr.Error() + "; rerun the same statement to resume it",
+	}
+	_, ok := errors.AsType[*printedFailureError](printedVerdictError(v, runErr))
+	assert.True(t, ok, "the detail holds the whole error, so the error line points at it")
 }
 
 // A desired-state run stops at its failed statement, so the last of the
