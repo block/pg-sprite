@@ -247,18 +247,18 @@ func stoppedRunDetail(table string, s stoppedRun, restartable bool) string {
 
 // AdmitStoppedRun is the dry run's forecast of the check [Run] makes once
 // it has routed st: a copy-and-swap run stopped on st's table schema.table
-// refuses any statement but its own, with the verdict Run gives. A dry run
-// carries no restart acknowledgement, so none lifts the refusal. A
-// statement with no table, such as an ALTER TYPE ... ADD VALUE, meets no
-// stopped run. The row is read without the table's lock, as Run reads it.
-// An unqualified st's verdict names the statement the way Run's does,
-// qualified with schema.
-func AdmitStoppedRun(ctx context.Context, pool *pgxpool.Pool, st statement.Statement, schema, table string) (verdict.Verdict, bool, error) {
+// refuses any statement but its own, with the verdict Run gives. opts are
+// the run's options: under its restart acknowledgement Run discards the
+// stopped run instead, so neither refuses. A statement with no table, such
+// as an ALTER TYPE ... ADD VALUE, meets no stopped run. The row is read
+// without the table's lock, as Run reads it. An unqualified st's verdict
+// names the statement the way Run's does, qualified with schema.
+func AdmitStoppedRun(ctx context.Context, pool *pgxpool.Pool, st statement.Statement, schema, table string, opts Options) (verdict.Verdict, bool, error) {
 	stopped, err := findStoppedRun(ctx, pool, schema, table)
 	if err != nil {
 		return verdict.Verdict{}, false, err
 	}
-	if !stopped.blocks(st, Options{}) {
+	if !stopped.blocks(st, opts) {
 		return verdict.Verdict{}, false, nil
 	}
 	target := st
