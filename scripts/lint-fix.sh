@@ -47,6 +47,24 @@ if [ -z "$LINT_CMD" ]; then
     LINT_CMD="docker run --rm -v $(pwd):/app -w /app golangci/golangci-lint:latest golangci-lint"
 fi
 
+# golangci-lint allows one run at a time per machine, through a lock file in
+# the temp dir. --allow-serial-runners makes each run below wait for that lock
+# instead of failing, but the wait is silent and has no time limit. Say which
+# process holds the lock, so a commit that looks hung shows what it is waiting
+# on, and a stuck run can be found and stopped. A Docker run has its own temp
+# dir, so it never waits on the host's lock.
+note_lint_lock_holder() {
+    if [[ "$LINT_CMD" == docker* ]] || ! command -v lsof >/dev/null 2>&1; then
+        return 0
+    fi
+    local lock_dir="${TMPDIR:-/tmp}"
+    local holders
+    holders=$(lsof -t "${lock_dir%/}/golangci-lint.lock" 2>/dev/null | tr '\n' ' ' || true)
+    if [ -n "$holders" ]; then
+        echo "Waiting for another golangci-lint run to finish (pid ${holders% })..."
+    fi
+}
+
 # Detect the merge-base so we only flag issues introduced by this branch.
 # If merge-base equals HEAD (e.g., after git reset --soft for squashing),
 # skip --new-from-rev to avoid treating every changed line as "new".
@@ -70,13 +88,15 @@ fi
 PACKAGES=$(echo "$STAGED_GO_FILES" | xargs -n1 dirname | sort -u | sed 's|^|./|' | sed 's|$|/...|')
 
 echo "Running golangci-lint --fix..."
+note_lint_lock_holder
 # shellcheck disable=SC2086
-$LINT_CMD run --fix --timeout=5m $PACKAGES || true
+$LINT_CMD run --fix --allow-serial-runners --timeout=5m $PACKAGES || true
 
 restage_fixed_files
 
+note_lint_lock_holder
 # shellcheck disable=SC2086
-if ! $LINT_CMD run --timeout=5m $new_flag $PACKAGES; then
+if ! $LINT_CMD run --allow-serial-runners --timeout=5m $new_flag $PACKAGES; then
     echo ""
     echo "golangci-lint found issues that cannot be auto-fixed."
     echo "Please fix them manually before committing."
