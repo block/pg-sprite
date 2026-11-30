@@ -187,8 +187,9 @@ func adoptReplayedText(live, desired Model) Model {
 		}
 		// A live constraint left NOT VALID prints its definition with the
 		// suffix, which no replay carries. The replay is matched without
-		// it and the desired constraint stays validated, so the diff plans
-		// the VALIDATE instead of a drop and add.
+		// it and the desired constraint keeps its validated definition, so
+		// the diff plans the VALIDATE, or keeps the constraint when the file
+		// declares it NOT VALID, instead of a drop and add.
 		if def := liveDefWithoutNotValid(l); slices.Contains(c.DefReplays, def) {
 			desired.Constraints[i].Def = def
 		}
