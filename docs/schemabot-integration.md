@@ -801,7 +801,7 @@ so "what persists" below is also what the rerun builds on. Route each outcome by
 | `unique-index-partition-key` | nothing | no, permanent | The unique index does not contain the partition key of the parent and of every sub-partitioned partition among its plain key columns, each under the key's collation and with the equality operator of its operator class. `migrate --alter` ends in an `unsupported-statement`, `by-design` refusal; `*executor.UniqueIndexPartitionKeyError` names each table (`Schema`, `Table`), the columns its key lacks (`Missing`), and the columns it names only under another collation or equality operator (`Mismatched`); an entry can carry `Mismatched` with empty `Columns`, so a host that renders the refusal itself renders both. `Want` names the key's collation or operator class as display text, schema-qualified and unquoted; quote each part before putting it in SQL (`pg_catalog."C"`). A host learns the refusal before applying by calling `migrate.AdmitPartitionedUniqueIndex` with a pool from `pkg/dbconn`. A desired-state plan stops earlier, with the server's own error from the scratch build. Add the missing columns to the index, name each mismatched one under the key's collation and operator class, then re-plan |
 | `partition-detach-pending` | nothing when the tree is first read; whatever was finished when a later pass finds it | no, permanent | A partition's `DETACH PARTITION ... CONCURRENTLY` did not finish, and the server leaves that partition out when it attaches an index or drops a parent's column; a concurrent detach of another partition of the same table is refused too, since a table detaches one partition at a time. Surface to an operator to finish the detach with `ALTER TABLE ... DETACH PARTITION ... FINALIZE`, then rerun |
 | `detach-default-partition` | nothing | no, permanent | The table has a `DEFAULT` partition, so PostgreSQL cannot detach one of its partitions concurrently. `migrate --alter` ends in an `unsupported-statement`, `by-design` refusal, in `--dry-run` too. Surface to an operator, who chooses the blocking plain detach (`--force` with `--allow-destructive`) or detaches the `DEFAULT` partition first |
-| `partition-detach-interrupted` | the partition stays detach-pending: reads through the table already leave it out, and rows in its range are refused | yes | A `DETACH PARTITION ... CONCURRENTLY` committed its first transaction and then ran out of its lock or statement budget, or was cancelled, while it waited for older transactions. Rerun the same statement; the rerun finds the pending detach and finishes it with `DETACH PARTITION ... FINALIZE`. The rerun waits for older transactions under the same lock budget, so while a transaction older than that budget stays open, raise the lock budget for the rerun or tell an operator which session to end. Until then, writes routed to that partition's range fail |
+| `partition-detach-interrupted` | the partition stays detach-pending: reads through the table already leave it out, and rows in its range are refused | yes | A `DETACH PARTITION ... CONCURRENTLY` committed its first transaction and then ran out of its lock or statement budget, or was cancelled, while it waited for older transactions. Rerun the same statement; the rerun finds the pending detach and finishes it with `DETACH PARTITION ... FINALIZE`. When the server finished the detach anyway, or an earlier rerun did, the rerun finds the partition a table of its own with the table's columns and ends `executed-natively` with `already_detached: true` and no `executed_sql`, running nothing. The rerun waits for older transactions under the same lock budget, so while a transaction older than that budget stays open, raise the lock budget for the rerun or tell an operator which session to end. Until then, writes routed to that partition's range fail |
 | `table-lock-unconfirmed` | nothing | no, permanent | A role cannot see when the session holding the table lock started, so the build cannot confirm the lock is its own. When it is the lock session's own role, because the `dbconn.Config` logs in as one role and runs as another (`dbconn.ErrSessionStartHidden`, refused before the lock is taken), connect as that role directly, or grant it `pg_read_all_stats`, which also lets it read every session's query text and statistics across the cluster. When it is the pool's role (`executor.ErrTableLockUnconfirmed`), connect the pool as the role the `dbconn.Config` uses, or grant the pool's role `pg_read_all_stats`. Then rerun |
 | `partitioned-index-name-taken` | whatever was finished | no, permanent | A relation that is not the requested index holds a name the build needs. The build never renames or drops it; an operator removes or renames the occupant, then the same statement resumes |
 | `partitioned-index-unsettled` | everything finished | yes, after a wait | Partitions kept appearing faster than the build covered them. Retry the same statement; if it repeats, involve an operator to stop whatever is creating partitions |
@@ -899,8 +899,16 @@ the new table that implies the bound, the parent's `CHECK`s and `NOT NULL`s, its
 concurrently, its foreign keys added `NOT VALID` and validated, and last a validated `CHECK` on
 the `DEFAULT` partition that excludes the bound. The `ATTACH` then changes only the catalog and
 drops both proof `CHECK`s in its own transaction; an `ATTACH` that would still scan or build is
-refused rather than run. It is a library entry only: `migrate` does not route an
-`ATTACH PARTITION` to it, and still refuses one without `--force` (`not-native-safe-rewrite-required`).
+refused rather than run. `migrate.Run` routes a lone `ATTACH PARTITION ... FOR VALUES` to it
+without `--force`, under `Budget.Brief` for the `ATTACH`, `Budget.Validate` for the proofs,
+and `Budget.Concurrent` for the index builds, and its dry run plans the statement with the
+`online-attach` execution. It does not set `AcceptDefaultWriteWindow`, so a parent with a
+`DEFAULT` partition is refused there (`unsupported-statement`, `capability-boundary`), and a
+`DEFAULT` bound stays `not-native-safe-rewrite-required`. That refusal adds nothing, but first
+drops an exclusion `CHECK` an earlier run with the window accepted left on the `DEFAULT`
+partition, after waiting for its readers and writers. The dry run reads no catalog for the
+attach, so it plans a parent with a `DEFAULT` partition as executing; only the run refuses it.
+`--force` runs the blocking `ATTACH PARTITION` as written.
 
 The `DEFAULT` partition's proof refuses the writes the parent routes there inside the new bound
 from when it is added until the attach commits, so the flow refuses a parent with a `DEFAULT`
@@ -920,7 +928,7 @@ already attached drops any proof still there and reports each as a `dropped` ste
 
 | Outcome | Persists | Retry | Orchestrator action |
 | --- | --- | --- | --- |
-| `attach-partition-unsupported-shape` | nothing | no, permanent | The statement is not one `ATTACH PARTITION ... FOR VALUES` on a schema-qualified parent (another statement, an unqualified parent, a `DEFAULT` bound). Fix the statement |
+| `attach-partition-unsupported-shape` | nothing | no, permanent | The statement is not one `ATTACH PARTITION ... FOR VALUES` on a schema-qualified parent (another statement, an unqualified parent, a `DEFAULT` bound; `migrate.Run` never sends it a `DEFAULT` bound, which stays `not-native-safe-rewrite-required` there). Fix the statement |
 | `attach-partition-table` | nothing added; a proof an earlier run left on the `DEFAULT` partition is dropped | no, permanent | The new table is missing, not a plain table, already a partition or inheritance child, or its columns differ from the parent's by name, type, or collation; or the `DEFAULT` partition is not a plain table. An operator fixes the table, then the same statement runs |
 | `attach-partition-default-window` | nothing added; a proof an earlier run left on the `DEFAULT` partition is dropped | no, permanent | The parent has a `DEFAULT` partition and the caller did not accept its write window. Set `AcceptDefaultWriteWindow`, or detach the `DEFAULT` partition first |
 | `pool-too-small` | nothing | no, permanent | The pool holds fewer connections than a concurrent index build needs; refused before the lock is taken. Resize the pool |
@@ -945,7 +953,9 @@ A `CREATE INDEX` on a partitioned table that reaches `migrate.Run` or `migrate.R
 as this build; the plan statement carries `execution: partitioned-index-build`. The same wiring
 serves the key build, which both route a lone `ADD PRIMARY KEY` or `ADD UNIQUE` on a
 partitioned table to (`partitioned-key-build`), and the foreign key build, which both route
-a foreign key on a partitioned table to before PostgreSQL 18 (`partitioned-foreign-key-build`).
+a foreign key on a partitioned table to before PostgreSQL 18 (`partitioned-foreign-key-build`),
+and the online attach, which `migrate.Run` routes a lone `ATTACH PARTITION ... FOR VALUES` to
+(`online-attach`).
 Each build takes
 the parent's table lock on a dedicated session, which the pool cannot supply, so the adapter
 sets `migrate.Options.Connection` to the `dbconn.Config` the pool was dialed with. It must
@@ -1086,6 +1096,7 @@ is codified upstream in SchemaBot's
 — written with PostgreSQL explicitly in mind (it names the `pg_class.reltuples = -1` sentinel
 and PostgreSQL `lock_timeout`). Contract points for the PostgreSQL adapter:
 
+- **A rerun detach that finds nothing to do.** An `executed-natively` verdict with `already_detached: true` ran nothing: the named partition was already a table of its own with the table's columns ([execution model](execution-model.md)), and `executed_sql` is empty for that reason, not because the submitted form ran as-is. Record it as done without recording a statement as run; the `partition-detach-interrupted` row below is the rerun that leads here. A library caller of `executor.RunSequence` reads the same from `StepReport.AlreadyDetached` on a nil error.
 - **Refusal source.** On the Spirit side the refused-statement signal is Spirit's own refusal;
   here it is pg-sprite's classify verdict. `Plan` maps a pg-sprite *refuse* →
   `engine.ExecutionModeBlocked` with the refusal reason as `ModeReason`. Only after that

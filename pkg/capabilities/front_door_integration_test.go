@@ -250,6 +250,23 @@ var migrateClaims = map[string]migrateClaim{
 			`ALTER TABLE %[1]s.events ADD CONSTRAINT events_owner_fk FOREIGN KEY (owner_id) REFERENCES %[1]s.owners (id)`,
 		},
 	},
+	// The attach runs as the online attach: the table is given a validated
+	// CHECK proving the bound and the parent's key first, so the ATTACH
+	// scans and builds nothing.
+	"attach-partition": {
+		setup: `
+			CREATE TABLE %[1]s.events (
+				id bigint NOT NULL,
+				PRIMARY KEY (id)
+			) PARTITION BY RANGE (id);
+			CREATE TABLE %[1]s.events_low (
+				id bigint NOT NULL
+			);
+			INSERT INTO %[1]s.events_low (id) SELECT g FROM generate_series(0, 999) g`,
+		statements: []string{
+			`ALTER TABLE %[1]s.events ATTACH PARTITION %[1]s.events_low FOR VALUES FROM (0) TO (1000)`,
+		},
+	},
 	"index-build-on-a-partitioned-parent": {
 		setup: `
 			CREATE TABLE %[1]s.events (

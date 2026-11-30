@@ -184,6 +184,12 @@ func (c *MigrateCmd) runDryRun(ctx context.Context, out io.Writer) error {
 		if err = plan.RoutePartitionedForeignKeyBuilds(&report, facts.Target.ServerMajor()); err != nil {
 			return err
 		}
+		// An ATTACH PARTITION ... FOR VALUES runs as the online attach on
+		// apply, which builds the proofs the planner cannot, so the dry run
+		// plans it as executing rather than rewrite-required.
+		if err = plan.RouteOnlineAttach(&report); err != nil {
+			return err
+		}
 		if err = plan.RoutePartitionedParent(&report, facts.Target.ServerMajor()); err != nil {
 			return err
 		}
@@ -216,6 +222,8 @@ func (c *MigrateCmd) runDryRun(ctx context.Context, out io.Writer) error {
 				admit = migrate.AdmitPartitionedKeyRequest
 			case planner.ExecutionPartitionedForeignKeyBuild:
 				admit = migrate.AdmitPartitionedForeignKeyRequest
+			case planner.ExecutionOnlineAttach:
+				admit = migrate.AdmitOnlineAttachRequest
 			}
 			v, refused, admitErr := admit(st, report.Schema, ps.ExecSQL)
 			if admitErr != nil {

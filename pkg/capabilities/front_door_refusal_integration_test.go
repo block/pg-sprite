@@ -20,22 +20,6 @@ import (
 // migrate front door must refuse with the row's refusal_reason. Consumers
 // filter on the published token, so it must be the one migrate emits.
 var migrateRefusals = map[string]migrateClaim{
-	// The attach scans the partition to prove its bound, and the engine
-	// does not yet construct the CHECK that would let it skip the scan.
-	"attach-partition": {
-		setup: `
-			CREATE TABLE %[1]s.events (
-				id bigint NOT NULL,
-				PRIMARY KEY (id)
-			) PARTITION BY RANGE (id);
-			CREATE TABLE %[1]s.events_low (
-				id bigint NOT NULL,
-				PRIMARY KEY (id)
-			)`,
-		statements: []string{
-			`ALTER TABLE %[1]s.events ATTACH PARTITION %[1]s.events_low FOR VALUES FROM (0) TO (1000)`,
-		},
-	},
 	// A retype of a partitioned table routes to copy-and-swap, which does not
 	// carry a partition tree; the route refuses it whether or not the run
 	// opened it.

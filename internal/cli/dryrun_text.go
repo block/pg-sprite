@@ -345,6 +345,11 @@ func writeExecutionNotes(w *stickyWriter, ps plan.Statement, runner, desiredTabl
 		w.diag("note", "", "the partitions are listed when the run starts, each step commits on its own, and an interrupted run is resumed by running the same statement again")
 		return 1
 	}
+	if ps.Execution == planner.ExecutionOnlineAttach {
+		w.diag("note", "", runner+" will attach the table online instead of running the statement: give it a validated CHECK proving the bound, the parent's CHECKs and NOT NULLs, the parent's indexes built concurrently, and validated foreign keys while writes continue, then run the ATTACH, which scans and builds nothing in one brief transaction")
+		w.diag("note", "", "each step commits on its own, and an interrupted run is resumed by running the same statement again")
+		return 1
+	}
 	if substituted(ps) {
 		w.diag("note", "", runner+" will run a safer online sequence instead:")
 		for n, sql := range ps.ExecSQL {
