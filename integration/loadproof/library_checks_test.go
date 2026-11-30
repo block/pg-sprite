@@ -2,6 +2,7 @@ package loadproof_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"testing"
@@ -90,6 +91,68 @@ func TestSlotHeldRefusalIsOnlyTheResumeSlotHeldCause(t *testing.T) {
 			assert.Equal(t, tc.want, slotHeldRefusal(tc.v))
 		})
 	}
+}
+
+// A host resuming at once calls again only while the call is refused as
+// resume-slot-held, checks every refusal before the next call, and stops
+// at its deadline: two refusals then a run that executed count two; a
+// refusal of another cause returns at once with none counted; a refusal
+// its check rejects ends the retries with the check's error; and a slot
+// held past the deadline ends them with errSlotStillHeld, every call
+// counted.
+func TestRetryWhileSlotHeldEndsOnTheFirstCallNotRefusedAsHeld(t *testing.T) {
+	heldVerdict := verdict.Verdict{Outcome: verdict.OutcomeRefused, Cause: verdict.Cause(schemachange.CauseResumeSlotHeld)}
+	backlog := verdict.Verdict{Outcome: verdict.OutcomeRefused, Cause: verdict.Cause(schemachange.CauseResumeSlotBacklog)}
+	executed := verdict.Verdict{Outcome: verdict.OutcomeExecutedViaCopyAndSwap}
+	// calls returns a call that gives the verdicts in order, the last one
+	// for every call after them, and counts its calls in *n.
+	calls := func(n *int, verdicts ...verdict.Verdict) func(context.Context) (attempt, error) {
+		return func(context.Context) (attempt, error) {
+			v := verdicts[min(*n, len(verdicts)-1)]
+			*n++
+			return attempt{verdict: v}, nil
+		}
+	}
+	accept := func(context.Context) error { return nil }
+
+	t.Run("refused twice, then executed", func(t *testing.T) {
+		var n, checks int
+		check := func(context.Context) error { checks++; return nil }
+		a, held, err := retryWhileSlotHeld(t.Context(), calls(&n, heldVerdict, heldVerdict, executed), check, time.Minute)
+		require.NoError(t, err)
+		assert.Equal(t, executed, a.verdict)
+		assert.Equal(t, 2, held.count)
+		assert.Equal(t, 3, n)
+		assert.Equal(t, 2, checks, "each refusal is checked before the next call")
+		assert.Positive(t, held.waited, "the call that went through started after the backoffs")
+	})
+
+	t.Run("another refusal returns at once", func(t *testing.T) {
+		var n int
+		a, held, err := retryWhileSlotHeld(t.Context(), calls(&n, backlog), accept, time.Minute)
+		require.NoError(t, err)
+		assert.Equal(t, backlog, a.verdict)
+		assert.Zero(t, held.count)
+		assert.Equal(t, 1, n)
+	})
+
+	t.Run("a refusal the check rejects ends the retries", func(t *testing.T) {
+		var n int
+		rowChanged := errors.New("the refusal changed the checkpoint row")
+		reject := func(context.Context) error { return rowChanged }
+		_, held, err := retryWhileSlotHeld(t.Context(), calls(&n, heldVerdict, executed), reject, time.Minute)
+		require.ErrorIs(t, err, rowChanged)
+		assert.Equal(t, 1, held.count)
+		assert.Equal(t, 1, n, "no call after the rejected refusal")
+	})
+
+	t.Run("a slot held past the deadline", func(t *testing.T) {
+		var n int
+		_, held, err := retryWhileSlotHeld(t.Context(), calls(&n, heldVerdict), accept, 300*time.Millisecond)
+		require.ErrorIs(t, err, errSlotStillHeld)
+		assert.Equal(t, n, held.count, "every call was refused and counted")
+		assert.Greater(t, n, 1, "the host called again before the deadline")
+	})
 }
 
 // The wait between refused resumes doubles from the poll interval and

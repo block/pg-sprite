@@ -185,7 +185,7 @@ func runAttempts(t *testing.T, ctx, runCtx context.Context, h host, table testut
 			hostErr error
 		)
 		if holder != nil {
-			a, held, hostErr = runRetryingWhileSlotHeld(runCtx, h, stop, started)
+			a, held, hostErr = runRetryingWhileSlotHeld(runCtx, h, table, stop, started)
 			a.info.SlotHolderPID = holder.pid
 			holder.close(t)
 			holder = nil

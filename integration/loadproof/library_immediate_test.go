@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
@@ -189,21 +190,52 @@ type slotHeldRetries struct {
 }
 
 // runRetryingWhileSlotHeld makes the host's call after a stop at once, as
-// a host that does not wait for the slot does, and calls again after
-// heldRetryBackoff while Run refuses it as resume-slot-held, for at most
-// slotHeldRetryDeadline. It returns the first call that was not refused
-// that way, with the retries before it; every refused call must give back
-// the host's connections before the next. Its own error is the host's: a
-// tracker it could not read, connections a refused call kept, or a slot
-// still held at the deadline.
-func runRetryingWhileSlotHeld(ctx context.Context, h host, stop stopPoint, started time.Time) (attempt, slotHeldRetries, error) {
+// a host that does not wait for the slot does, and calls again while Run
+// refuses it as resume-slot-held, as retryWhileSlotHeld does, for at most
+// slotHeldRetryDeadline. A refused call must give back the host's
+// connections and leave the table's checkpoint row exactly as it was
+// before the first call, UpdatedAt included, so a refusal that saved
+// anything is reported rather than absorbed by the next call.
+func runRetryingWhileSlotHeld(ctx context.Context, h host, table testutil.WorkloadTable, stop stopPoint, started time.Time) (attempt, slotHeldRetries, error) {
+	before, err := h.store.Inspect(ctx, table.Schema, table.Table)
+	if err != nil {
+		return attempt{}, slotHeldRetries{}, fmt.Errorf("inspect the checkpoint row before the resume: %w", err)
+	}
+	call := func(ctx context.Context) (attempt, error) {
+		return runAttempt(ctx, h, stop, started)
+	}
+	afterRefusal := func(ctx context.Context) error {
+		if err := waitForConnsReturned(ctx, h); err != nil {
+			return err
+		}
+		after, err := h.store.Inspect(ctx, table.Schema, table.Table)
+		if err != nil {
+			return fmt.Errorf("inspect the checkpoint row after the refusal: %w", err)
+		}
+		if !reflect.DeepEqual(before, after) {
+			return fmt.Errorf("the refusal changed the checkpoint row: was %+v, now %+v", before, after)
+		}
+		return nil
+	}
+	return retryWhileSlotHeld(ctx, call, afterRefusal, slotHeldRetryDeadline)
+}
+
+// retryWhileSlotHeld makes call, and makes it again after heldRetryBackoff
+// while its verdict is a refusal as resume-slot-held, for at most
+// deadline. It returns the first call that was not refused that way, with
+// the retries before it. After each refused call afterRefusal checks what
+// the host requires of a refusal before it calls again. Its own error is
+// the host's: a call's error, a refused call afterRefusal rejects, or a
+// slot still held at the deadline, which wraps errSlotStillHeld. A call
+// in flight when the deadline passes runs to its end under ctx.
+func retryWhileSlotHeld(ctx context.Context, call func(context.Context) (attempt, error), afterRefusal func(context.Context) error, deadline time.Duration) (attempt, slotHeldRetries, error) {
 	began := time.Now()
-	retryCtx, cancel := context.WithTimeoutCause(ctx, slotHeldRetryDeadline, fmt.Errorf("%w after %s", errSlotStillHeld, slotHeldRetryDeadline))
+	retryCtx, cancel := context.WithTimeoutCause(ctx, deadline, fmt.Errorf("%w after %s", errSlotStillHeld, deadline))
 	defer cancel()
 	var held slotHeldRetries
 	for {
 		callStarted := time.Now()
-		a, err := runAttempt(ctx, h, stop, started)
+		a, err := call(ctx)
 		if err != nil {
 			return a, held, err
 		}
@@ -212,7 +244,7 @@ func runRetryingWhileSlotHeld(ctx context.Context, h host, stop stopPoint, start
 			return a, held, nil
 		}
 		held.count++
-		if err := waitForConnsReturned(ctx, h); err != nil {
+		if err := afterRefusal(ctx); err != nil {
 			return a, held, fmt.Errorf("call refused as %s: %w", schemachange.CauseResumeSlotHeld, err)
 		}
 		backoff := time.NewTimer(heldRetryBackoff(held.count))
