@@ -271,7 +271,7 @@ Per refusal, the operational move an orchestrator makes
 | `not-native-safe-table-too-large` | Policy — an operator raises the threshold deliberately |
 | `insufficient-privileges` | Operator action — `detail` names the exact `GRANT` |
 | `backend-unavailable`, `cause: add-column-probe-locked` | Transient — a column add's proof met another session's lock; plan and run the same statement again once the lock is released |
-| `destructive-change`, `plan-fingerprint-mismatch`, `backend-unavailable`, `copy-and-swap-refused` | Human decision — never auto-retried |
+| `destructive-change`, `plan-fingerprint-mismatch`, `backend-unavailable` with no cause, `copy-and-swap-refused` | Human decision — never auto-retried |
 
 ## The size guard knob
 

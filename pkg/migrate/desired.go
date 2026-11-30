@@ -947,6 +947,11 @@ func statementRefusal(i int, ps plan.Statement) (verdict.Refusal, string) {
 		// here is always one that blocks the table.
 		return rewriteRequiredRefusal(), detail("blocks and has no safer native sequence")
 	case router.DispositionUnavailable:
+		if d, ok := firstUnprovenAddColumn(ps.Decisions); ok {
+			return addColumnProbeLockedRefusal(), detail(fmt.Sprintf(
+				"could not be proven to run in place: the probe for %s needed a lock another session held; plan the change again once the lock is released",
+				d.Operation))
+		}
 		return backendUnavailableRefusal(), detail("routes to an execution strategy that does not carry this operation yet")
 	case router.DispositionRefuse:
 		// The plan-side registry classified the statement when it was

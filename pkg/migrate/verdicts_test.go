@@ -6,6 +6,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/block/pg-sprite/pkg/plan"
 	"github.com/block/pg-sprite/pkg/planner"
 	"github.com/block/pg-sprite/pkg/router"
 	"github.com/block/pg-sprite/pkg/statement"
@@ -83,6 +84,51 @@ func TestBackendUnavailableVerdictForAnUnprovenAddBesideARewriteSaysItRewrites(t
 	assert.Equal(t, verdict.ClassCapabilityBoundary, v.Class)
 	assert.Contains(t, v.Detail, "PostgreSQL would rewrite the table")
 	assert.NotContains(t, v.Detail, "plan the change again")
+}
+
+// The probe gives no proof for an ADD COLUMN IF NOT EXISTS of a column the
+// table already has, so the add is unverified without having met a lock.
+// Planning again changes nothing for it, so the refusal carries no retry
+// cause.
+func TestBackendUnavailableVerdictForAnUnprobedAddCarriesNoRetryCause(t *testing.T) {
+	st, rs := routedAddColumn(t, `ALTER TABLE app.accounts ADD COLUMN IF NOT EXISTS created timestamptz DEFAULT clock_timestamp()`,
+		map[string]statement.AddColumnProof{})
+
+	v := backendUnavailableVerdict(st, rs)
+
+	assert.Equal(t, verdict.ReasonBackendUnavailable, v.Reason)
+	assert.Equal(t, verdict.CauseNone, v.Cause)
+	assert.Equal(t, verdict.ClassCapabilityBoundary, v.Class)
+	assert.NotContains(t, v.Detail, "plan the change again")
+}
+
+// One add met a lock and another was never probed: the unprobed add stays
+// off the native path however often the statement is planned, so the
+// statement carries no retry cause.
+func TestBackendUnavailableVerdictForALockedAddBesideAnUnprobedAddCarriesNoRetryCause(t *testing.T) {
+	st, rs := routedAddColumn(t, `ALTER TABLE app.accounts
+		ADD COLUMN note text DEFAULT 'none',
+		ADD COLUMN IF NOT EXISTS created timestamptz DEFAULT clock_timestamp()`,
+		map[string]statement.AddColumnProof{"note": statement.AddColumnUnproven})
+
+	v := backendUnavailableVerdict(st, rs)
+
+	assert.Equal(t, verdict.CauseNone, v.Cause)
+	assert.Equal(t, verdict.ClassCapabilityBoundary, v.Class)
+}
+
+// A desired-state plan reaches the same unproven add through the same
+// probe, so its whole-plan refusal carries the same cause and class as the
+// one-statement door's.
+func TestDesiredRefusalOfALockedAddCarriesTheRetryCause(t *testing.T) {
+	sql := `ALTER TABLE app.accounts ADD COLUMN note text DEFAULT 'none'`
+	_, rs := routedAddColumn(t, sql, map[string]statement.AddColumnProof{"note": statement.AddColumnUnproven})
+
+	r, detail := statementRefusal(0, plan.Statement{SQL: sql, Disposition: rs.Disposition, Decisions: rs.Decisions})
+
+	assert.Equal(t, verdict.CauseAddColumnProbeLocked, r.Cause())
+	assert.Equal(t, verdict.ClassEnvironmental, r.Class())
+	assert.Contains(t, detail, "plan the change again once the lock is released")
 }
 
 // A rewrite-required verdict's detail states the steps its guidance names,

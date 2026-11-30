@@ -209,11 +209,12 @@ func firstConstrainedType(decisions []planner.Decision) string {
 }
 
 // firstUnprovenAddColumn returns the first column add the planner routed
-// to copy-and-swap without a proof, when nothing else in the statement is
-// routed there: with live facts, an unproven add is a probe that met a
-// lock it would not wait for, so planning again can route the statement
-// natively. A statement with another copy-and-swap operation stays
-// refused whatever the probe proves, so it gets the usual detail.
+// to copy-and-swap because its probe met a lock it would not wait for,
+// when every operation the statement routes there is such an add: planning
+// again once the lock is released can route the statement natively. A
+// statement with any other copy-and-swap operation, an unproven add whose
+// probe did not run among them, stays refused whatever a new plan proves,
+// so it gets the usual detail.
 func firstUnprovenAddColumn(decisions []planner.Decision) (planner.Decision, bool) {
 	var unproven planner.Decision
 	found := false
@@ -232,9 +233,9 @@ func firstUnprovenAddColumn(decisions []planner.Decision) (planner.Decision, boo
 }
 
 // isUnprovenAddColumn reports whether d adds a column the planner could
-// not prove is added in place.
+// not prove is added in place because the proof met another session's lock.
 func isUnprovenAddColumn(d planner.Decision) bool {
-	return d.Kind == statement.OpAddColumn && d.Unverified
+	return d.Kind == statement.OpAddColumn && d.ProbeLocked
 }
 
 // routeRefusalVerdict is the refusal for a statement the planner refused:
