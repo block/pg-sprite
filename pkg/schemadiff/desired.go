@@ -273,10 +273,10 @@ func introspectDesiredTransaction(ctx context.Context, tx pgx.Tx, table string, 
 			return Model{}, fmt.Errorf("build new table %s that %s references: %w", nt.Table(), table, err)
 		}
 	}
-	if len(refs.newTables) > 0 {
-		if err := setScratchSearchPath(ctx, tx, runPath); err != nil {
-			return Model{}, err
-		}
+	// The desired file runs under its own path, never under the path the
+	// last new table's file was built under.
+	if err := setScratchSearchPath(ctx, tx, runPath); err != nil {
+		return Model{}, err
 	}
 	if err := replayDesiredStatements(ctx, tx, scratch, statements, standIns); err != nil {
 		return Model{}, err

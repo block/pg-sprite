@@ -161,3 +161,43 @@ func TestPlanFailsWhenAReferencedNewTableCannotBeBuilt(t *testing.T) {
 	assert.ErrorContains(t, err, "team_kind")
 	requireNoLiveTables(t, pool, schema, "teams", "members")
 }
+
+// Each referenced new table is built under the path its own file lists, and
+// the file that references it runs under its own path again. A new table
+// whose file lists the extensions schema can use citext; a referencing file
+// that lists no extension schema cannot resolve citext through it.
+func TestPlanBuildsEachReferencedNewTableUnderItsOwnPath(t *testing.T) {
+	pool, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: testutil.NewDatabase(t, testutil.StartPostgres(t))})
+	require.NoError(t, err)
+	t.Cleanup(pool.Close)
+	schema := testutil.NewSchema(t, pool)
+	_, err = pool.Exec(t.Context(), `
+		CREATE SCHEMA extensions;
+		CREATE EXTENSION citext WITH SCHEMA extensions`)
+	require.NoError(t, err)
+	withExtensions := func(sql string) statement.DesiredSchema {
+		ds, err := parseDesired(t, sql).WithExtensionSchemas("extensions")
+		require.NoError(t, err)
+		return ds
+	}
+	plan := func(desired, teams statement.DesiredSchema) error {
+		_, err := diffplan.Plan(t.Context(), pool, diffplan.Request{
+			Schema: schema, Desired: desired, NewTables: []statement.DesiredSchema{teams, desired},
+		})
+		return err
+	}
+	teams := withExtensions("CREATE TABLE teams (id bigint PRIMARY KEY, handle citext NOT NULL);")
+
+	members := parseDesired(t, "CREATE TABLE members (id bigint PRIMARY KEY, team_id bigint REFERENCES teams (id));")
+	require.NoError(t, plan(members, teams))
+
+	leaky := parseDesired(t, "CREATE TABLE members (id bigint PRIMARY KEY, team_id bigint REFERENCES teams (id), nick citext);")
+	err = plan(leaky, teams)
+	require.Error(t, err)
+	assert.ErrorContains(t, err, `type "citext" does not exist`)
+
+	widened := withExtensions("CREATE TABLE members (id bigint PRIMARY KEY, team_id bigint REFERENCES teams (id), nick citext);")
+	plainTeams := parseDesired(t, "CREATE TABLE teams (id bigint PRIMARY KEY);")
+	require.NoError(t, plan(widened, plainTeams))
+	requireNoLiveTables(t, pool, schema, "teams", "members")
+}
