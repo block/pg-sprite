@@ -126,6 +126,15 @@ const (
 	// *dbconn.TableLockHeldError beside it names the holder. It clears when
 	// the holder ends, so it is not permanent.
 	CodeTableLockHeld Code = "table-lock-held"
+	// CodeSynchronousStandbyMissing: the server waits for synchronous
+	// standbys on every commit and fewer are connected than it needs, or
+	// this role cannot see whether they are, so a step that takes a lock
+	// reads wait on was refused before it took the lock: its commit would
+	// hold the lock until a standby returns. Nothing was executed. The
+	// *SynchronousStandbyMissingError beside it names the setting and the
+	// counts. It clears when the standby returns, or once the role can see
+	// the standbys, so it is not permanent.
+	CodeSynchronousStandbyMissing Code = "synchronous-standby-missing"
 	// CodePartitionedForeignKeyNameTaken: the name a partitioned table's
 	// foreign key needs on a partition is held by another constraint; the
 	// occupant is left for an operator.
@@ -499,6 +508,7 @@ func Codes() []Code {
 		CodeUniqueIndexPartitionKey,
 		CodeTableLockUnconfirmed,
 		CodeTableLockHeld,
+		CodeSynchronousStandbyMissing,
 		CodePartitionedForeignKeyNameTaken,
 		CodePartitionedForeignKeyConflict,
 		CodePartitionedForeignKeyReferencedTable,
@@ -714,6 +724,9 @@ func OutcomeCode(err error) Code {
 	}
 	if _, ok := errors.AsType[*DropOutcomeUnknownError](err); ok {
 		return CodeDropOutcomeUnknown
+	}
+	if standbyErr, ok := errors.AsType[*SynchronousStandbyMissingError](err); ok {
+		return standbyErr.Code()
 	}
 	return sentinelCode(err)
 }
