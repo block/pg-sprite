@@ -9,6 +9,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/block/pg-sprite/pkg/dbconn"
 	"github.com/block/pg-sprite/pkg/preflight"
 	"github.com/block/pg-sprite/pkg/statement"
 )
@@ -213,4 +214,67 @@ func TestValidatedNotNullColumnsNeedsEveryPartition(t *testing.T) {
 	columns, err = preflight.ValidatedNotNullColumns(t.Context(), f.pool, f.schema, "p")
 	require.NoError(t, err)
 	assert.Equal(t, map[string]bool{"note": true}, columns)
+}
+
+// NotNullColumns names a column once it is NOT NULL, since SET NOT NULL on
+// it then changes nothing. The primary key's column is NOT NULL from the
+// start.
+func TestNotNullColumns(t *testing.T) {
+	f := newRewriteFixture(t)
+	columns, err := preflight.NotNullColumns(t.Context(), f.pool, f.schema, "t")
+	require.NoError(t, err)
+	assert.Equal(t, map[string]bool{"id": true}, columns)
+
+	f.exec(t, `ALTER TABLE %[1]s.t ALTER COLUMN note SET NOT NULL`)
+	columns, err = preflight.NotNullColumns(t.Context(), f.pool, f.schema, "t")
+	require.NoError(t, err)
+	assert.Equal(t, map[string]bool{"id": true, "note": true}, columns)
+}
+
+// Before PostgreSQL 18 an inheritance child can drop the NOT NULL it
+// inherited, and SET NOT NULL on the parent then reaches the child and
+// reads its rows, so the parent's column does not count as NOT NULL. From
+// PostgreSQL 18 the child cannot drop it.
+func TestNotNullColumnsNeedsEveryInheritanceChild(t *testing.T) {
+	f := newRewriteFixture(t)
+	major, err := dbconn.ServerMajor(t.Context(), f.pool)
+	require.NoError(t, err)
+	if major >= 18 {
+		t.Skip("PostgreSQL 18 refuses to drop a NOT NULL a child inherits")
+	}
+	f.exec(t, `
+		CREATE TABLE %[1]s.parent (
+			id   bigint NOT NULL,
+			note text NOT NULL
+		)`)
+	f.exec(t, `CREATE TABLE %[1]s.child () INHERITS (%[1]s.parent)`)
+	columns, err := preflight.NotNullColumns(t.Context(), f.pool, f.schema, "parent")
+	require.NoError(t, err)
+	assert.Equal(t, map[string]bool{"id": true, "note": true}, columns)
+
+	f.exec(t, `ALTER TABLE %[1]s.child ALTER COLUMN note DROP NOT NULL`)
+	columns, err = preflight.NotNullColumns(t.Context(), f.pool, f.schema, "parent")
+	require.NoError(t, err)
+	assert.Equal(t, map[string]bool{"id": true}, columns, "the child allows NULL in note")
+}
+
+// From PostgreSQL 18 a NOT NULL can be added NOT VALID: the column is marked
+// NOT NULL, but existing rows were never checked, and SET NOT NULL validates
+// it by reading every row. Such a column does not count as NOT NULL.
+func TestNotNullColumnsLeavesOutANotValidNotNull(t *testing.T) {
+	f := newRewriteFixture(t)
+	major, err := dbconn.ServerMajor(t.Context(), f.pool)
+	require.NoError(t, err)
+	if major < 18 {
+		t.Skip("NOT VALID NOT NULL constraints arrived in PostgreSQL 18")
+	}
+	f.exec(t, `ALTER TABLE %[1]s.t ADD CONSTRAINT note_not_null NOT NULL note NOT VALID`)
+	columns, err := preflight.NotNullColumns(t.Context(), f.pool, f.schema, "t")
+	require.NoError(t, err)
+	assert.Equal(t, map[string]bool{"id": true}, columns)
+
+	f.exec(t, `ALTER TABLE %[1]s.t VALIDATE CONSTRAINT note_not_null`)
+	columns, err = preflight.NotNullColumns(t.Context(), f.pool, f.schema, "t")
+	require.NoError(t, err)
+	assert.Equal(t, map[string]bool{"id": true, "note": true}, columns)
 }

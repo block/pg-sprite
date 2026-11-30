@@ -45,8 +45,9 @@ const (
 	// parent, under the parent's name, which the attach requires the table
 	// to carry validated.
 	attachProofParent attachProofKind = "parent"
-	// attachProofNotNull: on the attached table, a column holds no NULL,
-	// which lets SET NOT NULL skip its scan.
+	// attachProofNotNull: on the attached table, the columns the parent
+	// declares NOT NULL hold no NULL, which lets each column's SET NOT NULL
+	// skip its scan.
 	attachProofNotNull attachProofKind = "notnull"
 )
 
@@ -90,8 +91,8 @@ type attachProof struct {
 	schema   string
 	table    string
 	// expr is the CHECK's expression: as attachBoundCheck rendered it, as
-	// the server printed the parent's (pg_get_expr), or a column's IS NOT
-	// NULL as the server prints it.
+	// the server printed the parent's (pg_get_expr), or the AND of the
+	// columns' IS NOT NULL as the server prints it.
 	expr string
 	// constraint is the parent's constraint name, for attachProofParent
 	// only; every other kind derives its name.
@@ -104,7 +105,9 @@ func (p attachProof) qualified() string { return qualifiedName(p.schema, p.table
 // name, which the attach matches by. Every other proof is the prefix, the
 // kind, and a digest of the expression: deterministic, so a rerun finds the
 // CHECK an earlier run added, and changing with the expression, so a CHECK
-// of another bound or column is never taken for this one.
+// of another bound or set of columns is never taken for this one. The digest
+// keeps the name within the server's identifier limit however long the
+// expression is.
 func (p attachProof) name() string {
 	if p.kind == attachProofParent {
 		return p.constraint

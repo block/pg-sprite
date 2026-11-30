@@ -25,16 +25,19 @@ type EnumTypeRequest struct {
 	ExpectedFingerprint string
 }
 
-// RunDesiredEnumType converges one live enum type onto its desired file:
-// derive the plan with [diffplan.PlanEnumType], admit it as a whole, then
-// run each planned ALTER TYPE ... ADD VALUE back through the full [Run]
-// pipeline, which resolves the type, checks the role may alter it, and
+// RunDesiredEnumType converges one enum type onto its desired file: derive
+// the plan with [diffplan.PlanEnumType], admit it as a whole, then run each
+// planned statement back through the full [Run] pipeline. A type the schema
+// lacks is created by one CREATE TYPE ... AS ENUM, which checks the role may
+// create in the schema and confirms before the commit that it created exactly
+// the declared type. A live type gains each missing label by an ALTER TYPE
+// ... ADD VALUE, which resolves the type, checks the role may alter it, and
 // confirms before each commit that the label reached that type. Each label
 // commits on its own; a later refusal or failure leaves the earlier labels
 // added, and the verdicts say how far the run got.
 //
-// A missing type, a name that holds another kind of type, and a file that
-// drops or reorders a live label are refused before anything runs, as is a
+// A name that holds another kind of type, and a file that drops or reorders
+// a live label, are refused before anything runs, as is a
 // plan whose fingerprint is not the pinned one. Convergence is verified,
 // not assumed: after the last label commits, the plan is derived again and
 // the run is executed only when it is empty.
@@ -56,7 +59,7 @@ func RunDesiredEnumType(ctx context.Context, pool *pgxpool.Pool, req EnumTypeReq
 		return diffplan.PlanEnumType(ctx, pool, req.Schema, req.Desired)
 	}
 	report, err := replan(ctx)
-	if ref, ok := desiredPlanRefusal(err); ok {
+	if ref, ok := desiredRunRefusal(err); ok {
 		return DesiredResult{}.refused(ref, fmt.Sprintf("%v; nothing was planned or executed", err)), nil
 	}
 	if err != nil {

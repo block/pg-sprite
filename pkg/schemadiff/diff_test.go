@@ -803,6 +803,7 @@ func TestChangeKindsVocabularyPinned(t *testing.T) {
 		ChangeCreateIndex,
 		ChangeRenameIndex,
 		ChangeAddEnumValue,
+		ChangeCreateEnumType,
 	}, ChangeKinds())
 }
 

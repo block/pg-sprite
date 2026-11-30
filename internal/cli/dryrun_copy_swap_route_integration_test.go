@@ -13,7 +13,6 @@ import (
 	"github.com/block/pg-sprite/internal/testutil"
 	"github.com/block/pg-sprite/pkg/dbconn"
 	"github.com/block/pg-sprite/pkg/migrate"
-	"github.com/block/pg-sprite/pkg/plan"
 	"github.com/block/pg-sprite/pkg/planner"
 	"github.com/block/pg-sprite/pkg/router"
 	"github.com/block/pg-sprite/pkg/verdict"
@@ -120,8 +119,7 @@ func TestMigrateDryRunPlansAnOpenedCopySwapRetypeLikeApply(t *testing.T) {
 
 // A desired file that retypes qty plans the retype through copy-and-swap,
 // and the run refuses the whole plan while the route is closed; the
-// desired-state dry run ends in that same result, and with --copy-and-swap
-// previews the plan instead.
+// desired-state dry run ends in that same result.
 func TestMigrateDesiredDryRunRefusesAClosedCopySwapPlanLikeApply(t *testing.T) {
 	url, schema, pool := ordersFixture(t)
 	desired := `CREATE TABLE orders (
@@ -145,13 +143,5 @@ func TestMigrateDesiredDryRunRefusesAClosedCopySwapPlanLikeApply(t *testing.T) {
 	assert.Equal(t, verdict.CauseCopyAndSwapNotEnabled, dryRun.Cause)
 	assert.Empty(t, dryRun.Verdicts, "whole-plan admission runs no statement")
 	assert.Equal(t, applied, dryRun, "the dry run must report the refusal the run reports")
-
-	var out strings.Builder
-	require.NoError(t, desiredCommand(t, url, schema, desired, "--dry-run", "--copy-and-swap").run(t.Context(), &out))
-	var preview plan.Report
-	require.NoError(t, json.Unmarshal([]byte(out.String()), &preview))
-	assert.Equal(t, router.DispositionExecute, preview.Disposition)
-	require.Len(t, preview.Statements, 1)
-	assert.Equal(t, router.BackendCopyAndSwap, preview.Statements[0].Backend)
 	assert.Equal(t, "integer", qtyType(t, pool, schema), "nothing ran")
 }

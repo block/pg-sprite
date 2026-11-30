@@ -216,6 +216,13 @@ func TestOutcomeCodeMapsTypedOutcomes(t *testing.T) {
 			want: executor.CodeTableLockHeld,
 		},
 		{
+			name: "synchronous standby missing",
+			err: fmt.Errorf("add column to app.t: %w", &executor.SynchronousStandbyMissingError{
+				StandbyNames: "ghost", Required: 1,
+			}),
+			want: executor.CodeSynchronousStandbyMissing,
+		},
+		{
 			// A session that saw the lock held by another backend mid-run has
 			// contradicted the lock it trusted: the breach outranks the hold.
 			name: "invariant violation outranks a held table lock",
@@ -262,6 +269,7 @@ func TestOutcomeCodeMapsTypedOutcomes(t *testing.T) {
 		{name: "enum type drift", err: fmt.Errorf("add value: %w", executor.ErrEnumTypeDrift), want: executor.CodeEnumTypeDrift},
 		{name: "enum label exists", err: fmt.Errorf("add value: %w", executor.ErrEnumLabelExists), want: executor.CodeEnumLabelExists},
 		{name: "enum neighbor missing", err: fmt.Errorf("add value: %w", executor.ErrEnumNeighborMissing), want: executor.CodeEnumNeighborMissing},
+		{name: "enum type create mismatch", err: fmt.Errorf("create type: %w", executor.ErrEnumTypeCreateMismatch), want: executor.CodeEnumTypeCreateMismatch},
 		{name: "table not found", err: executor.ErrTableNotFound, want: executor.CodeTableNotFound},
 		{name: "invariant violation", err: executor.ErrInvariantViolation, want: executor.CodeInvariantViolation},
 		{name: "untyped error is the fallback", err: errors.New("connection reset"), want: executor.CodeExecutionFailed},
@@ -327,6 +335,7 @@ func TestCodePermanentClassifiesEveryCode(t *testing.T) {
 		executor.CodeUniqueIndexPartitionKey:                true,
 		executor.CodeTableLockUnconfirmed:                   true,
 		executor.CodeTableLockHeld:                          false,
+		executor.CodeSynchronousStandbyMissing:              false,
 		executor.CodePartitionedForeignKeyNameTaken:         true,
 		executor.CodePartitionedForeignKeyConflict:          true,
 		executor.CodePartitionedForeignKeyReferencedTable:   true,
@@ -396,6 +405,7 @@ func TestCodePermanentClassifiesEveryCode(t *testing.T) {
 		executor.CodeEnumTypeDrift:                          true,
 		executor.CodeEnumLabelExists:                        true,
 		executor.CodeEnumNeighborMissing:                    true,
+		executor.CodeEnumTypeCreateMismatch:                 true,
 		executor.CodeTableNotFound:                          true,
 		executor.CodeDataFault:                              true,
 		executor.CodeResourceExhausted:                      true,
