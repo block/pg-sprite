@@ -9,6 +9,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/block/pg-sprite/pkg/dbconn"
+	"github.com/block/pg-sprite/pkg/preflight"
 )
 
 // ErrSlotActive reports a slot DropIdleSlot found held by a walsender or a
@@ -56,8 +57,14 @@ var ErrSlotDroppedPublicationLeft = errors.New("no slot of the name remains; pub
 // so pool's role needs what that read needs, EXECUTE on pg_is_in_recovery(),
 // pg_current_wal_lsn() and pg_wal_lsn_diff() (PUBLIC holds it by default),
 // and a read that fails refuses the drop.
+//
+// A publication of the name with the route's settings that publishes no
+// table is refused like any other publication that is not the route's:
+// DROP TABLE leaves the route's publication so, but so does an operator
+// emptying it by hand, and without proof that the table is gone the drop
+// cannot tell the two apart. DropSlotOfGoneTable is the drop that takes it.
 func DropSlot(ctx context.Context, cfg dbconn.Config, pool *pgxpool.Pool, name string) error {
-	return dropSlotAndPublication(ctx, cfg, pool, name, true)
+	return dropSlotAndPublication(ctx, cfg, pool, name, true, publicationShape.notTheRoutes)
 }
 
 // DropIdleSlot is DropSlot for a caller that must not wait out a holder: the
@@ -68,21 +75,63 @@ func DropSlot(ctx context.Context, cfg dbconn.Config, pool *pgxpool.Pool, name s
 // read before it, so a slot that becomes held between a caller's read and
 // the drop is still left alone. Everything else is as for DropSlot,
 // ErrSlotDroppedPublicationLeft for a publication left after the slot's
-// drop included.
+// drop and the refusal of a publication that publishes no table included.
 func DropIdleSlot(ctx context.Context, cfg dbconn.Config, pool *pgxpool.Pool, name string) error {
-	return dropSlotAndPublication(ctx, cfg, pool, name, false)
+	return dropSlotAndPublication(ctx, cfg, pool, name, false, publicationShape.notTheRoutes)
 }
 
-// dropSlotAndPublication is the drop behind DropSlot and DropIdleSlot: the
-// slot, then the publication of the name. A slot drop that fails or is
-// refused leaves the publication in place; a publication drop that fails or
-// is refused once the slot is gone is ErrSlotDroppedPublicationLeft, so the
-// caller learns the slot went.
-func dropSlotAndPublication(ctx context.Context, cfg dbconn.Config, pool *pgxpool.Pool, name string, wait bool) error {
+// DropSlotOfGoneTable is DropSlot for the slot and publication a live
+// copy-and-swap run left on a table since dropped, named from gone's
+// database, schema, and table (gone.DecodingName). It differs from DropSlot
+// in one judgement alone: a publication of the name with the route's
+// settings that publishes no table is taken as the route's and dropped,
+// since DROP TABLE takes the table out of every publication and gone
+// proves the table is gone. A publication with any other settings, or
+// with a table membership that is not the route's, is refused as DropSlot
+// refuses it. It is for discarding such a run (schemachange
+// Runner.DiscardGone) and nothing else.
+func DropSlotOfGoneTable(ctx context.Context, cfg dbconn.Config, pool *pgxpool.Pool, gone preflight.GoneTable) error {
+	name, err := goneTableSlotName(gone)
+	if err != nil {
+		return err
+	}
+	return dropSlotAndPublication(ctx, cfg, pool, name, true, publicationShape.notTheRoutesOfGoneTable)
+}
+
+// DropIdleSlotOfGoneTable is DropIdleSlot with DropSlotOfGoneTable's one
+// difference: a publication of the route's settings that publishes no
+// table is dropped, since gone proves the table is gone. It is for
+// discarding an unrecorded slot of such a table (schemachange
+// Runner.DiscardGone) and nothing else.
+func DropIdleSlotOfGoneTable(ctx context.Context, cfg dbconn.Config, pool *pgxpool.Pool, gone preflight.GoneTable) error {
+	name, err := goneTableSlotName(gone)
+	if err != nil {
+		return err
+	}
+	return dropSlotAndPublication(ctx, cfg, pool, name, false, publicationShape.notTheRoutesOfGoneTable)
+}
+
+// goneTableSlotName is the slot name a gone-table proof derives, refusing
+// the zero proof, which names no table.
+func goneTableSlotName(gone preflight.GoneTable) (string, error) {
+	if gone.Database() == "" || gone.Schema() == "" || gone.Table() == "" {
+		// INV: ST-6
+		return "", fmt.Errorf("%w: ST-6: the gone-table proof is empty", ErrInvariantViolation)
+	}
+	return gone.DecodingName(), nil
+}
+
+// dropSlotAndPublication is the drop behind DropSlot, DropIdleSlot, and
+// their gone-table forms: the slot, then the publication of the name,
+// judged by judge. A slot drop that fails or is refused leaves the
+// publication in place; a publication drop that fails or is refused once
+// the slot is gone is ErrSlotDroppedPublicationLeft, so the caller learns
+// the slot went.
+func dropSlotAndPublication(ctx context.Context, cfg dbconn.Config, pool *pgxpool.Pool, name string, wait bool, judge publicationJudge) error {
 	if err := dropSlot(ctx, cfg, pool, name, wait); err != nil {
 		return err
 	}
-	if err := dropOwnPublication(ctx, pool, name); err != nil {
+	if err := dropOwnPublication(ctx, pool, name, judge); err != nil {
 		return fmt.Errorf("%w: %w", ErrSlotDroppedPublicationLeft, err)
 	}
 	return nil

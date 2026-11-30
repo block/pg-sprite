@@ -5,11 +5,13 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/block/pg-sprite/pkg/dbconn"
 	"github.com/block/pg-sprite/pkg/progress"
 	"github.com/block/pg-sprite/pkg/statement"
 )
@@ -109,6 +111,57 @@ func withReferencedTables(st statement.Statement, schema string, tables []locked
 		if !listed {
 			tables = append(tables, lockedTable{schema: ref.Schema, table: ref.Name, descendants: true, modes: writeLockModes()})
 		}
+	}
+	return tables, nil
+}
+
+// withDroppedForeignKeyTables adds the table each foreign key the statement
+// drops from schema.table references, other than those already listed. The
+// statement names only the constraint, so the referenced table is read from
+// the catalog. Dropping a foreign key takes ACCESS EXCLUSIVE on the table it
+// references, so the step waits there for readers and writers too.
+func withDroppedForeignKeyTables(ctx context.Context, q dbconn.Querier, st statement.Statement, schema, table string, tables []lockedTable) ([]lockedTable, error) {
+	ops, err := statement.ParseOps(st.SQL())
+	if err != nil {
+		return nil, fmt.Errorf("read the constraints %q drops: %w", st.SQL(), err)
+	}
+	var dropped []string
+	for _, op := range ops {
+		if op.Kind == statement.OpDropConstraint {
+			dropped = append(dropped, op.Name)
+		}
+	}
+	if len(dropped) == 0 {
+		return tables, nil
+	}
+	// INV: CO-9 — every relation and operator is pg_catalog-qualified.
+	rows, err := q.Query(ctx, `
+		SELECT refn.nspname, ref.relname
+		FROM pg_catalog.pg_constraint con
+		JOIN pg_catalog.pg_class rel ON rel.oid OPERATOR(pg_catalog.=) con.conrelid
+		JOIN pg_catalog.pg_namespace reln ON reln.oid OPERATOR(pg_catalog.=) rel.relnamespace
+		JOIN pg_catalog.pg_class ref ON ref.oid OPERATOR(pg_catalog.=) con.confrelid
+		JOIN pg_catalog.pg_namespace refn ON refn.oid OPERATOR(pg_catalog.=) ref.relnamespace
+		WHERE con.contype OPERATOR(pg_catalog.=) 'f'
+		      AND reln.nspname OPERATOR(pg_catalog.=) $1 AND rel.relname OPERATOR(pg_catalog.=) $2
+		      AND con.conname OPERATOR(pg_catalog.=) ANY ($3::pg_catalog.text[])
+		ORDER BY refn.nspname, ref.relname`, schema, table, dropped)
+	if err != nil {
+		return nil, fmt.Errorf("read the tables the foreign keys %q drops reference: %w", st.SQL(), err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var refSchema, refTable string
+		if err := rows.Scan(&refSchema, &refTable); err != nil {
+			return nil, fmt.Errorf("read a table the foreign keys %q drops reference: %w", st.SQL(), err)
+		}
+		listed := slices.ContainsFunc(tables, func(t lockedTable) bool { return t.schema == refSchema && t.table == refTable })
+		if !listed {
+			tables = append(tables, lockedTable{schema: refSchema, table: refTable, descendants: true, modes: readAndWriteLockModes()})
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("read the tables the foreign keys %q drops reference: %w", st.SQL(), err)
 	}
 	return tables, nil
 }
@@ -281,9 +334,12 @@ func waitOutsideLockQueue(ctx context.Context, pool *pgxpool.Pool, tables []lock
 	return holderWaitOutcome{waited: clock.now().Sub(start)}, nil
 }
 
-// LingeringHolderError reports that a transaction kept a lock that reads or
-// writes take on a table the step locks for the whole of
-// RetryPolicy.HolderWait, so the step ended without requesting its lock: an
+// LingeringHolderError reports that no gap in the locks that reads or
+// writes take on a table the step locks appeared for the whole of
+// RetryPolicy.HolderWait: one transaction kept such a lock, or
+// transactions that each held one overlapped without a break, and PID is
+// the one that had held its lock longest at the end. So the step ended
+// without requesting its lock: an
 // attempt queued behind that transaction would hold every later reader and
 // writer of the table behind itself for its lock budget, and a transaction
 // that outlasts the wait is not one the lock budget is there to absorb. The
@@ -304,6 +360,12 @@ type LingeringHolderError struct {
 	// that describes it failed.
 	State          string
 	TransactionAge time.Duration
+	// ApplicationName is the session's application_name, and QueryAge how
+	// long ago its current or last query started; both are empty under the
+	// same conditions as State, and ApplicationName also when the client
+	// set none.
+	ApplicationName string
+	QueryAge        time.Duration
 
 	// describeErr is the failed read of the holder's session, named in the
 	// message so the operator knows why State is empty.
@@ -321,11 +383,8 @@ func (e *LingeringHolderError) Code() Code {
 // Error implements the error interface.
 func (e *LingeringHolderError) Error() string {
 	backend := fmt.Sprintf("backend %d", e.PID)
-	switch {
-	case e.State != "" && e.TransactionAge > 0:
-		backend += fmt.Sprintf(" (%s, transaction open for %s)", e.State, e.TransactionAge.Round(time.Second))
-	case e.State != "":
-		backend += fmt.Sprintf(" (%s)", e.State)
+	if described := e.describedSession(); len(described) > 0 {
+		backend += " (" + strings.Join(described, ", ") + ")"
 	}
 	msg := fmt.Sprintf("%s held a lock on %s for the whole %s the step waited, so the step did not request its lock and no reader or writer queued behind it",
 		backend, e.Table, e.Watched.Round(time.Second))
@@ -333,6 +392,50 @@ func (e *LingeringHolderError) Error() string {
 		msg += fmt.Sprintf(" (its session could not be described: %v)", e.describeErr)
 	}
 	return msg
+}
+
+// describedSession is what pg_stat_activity showed of the holder's
+// session, in the order an operator reads it: what it is doing, how long
+// its transaction has been open, which client it is, and when its query
+// started. A session the role cannot see shows nothing.
+func (e *LingeringHolderError) describedSession() []string {
+	if e.State == "" {
+		return nil
+	}
+	described := []string{e.State}
+	if e.TransactionAge > 0 {
+		described = append(described, "transaction open for "+e.TransactionAge.Round(time.Second).String())
+	}
+	if e.ApplicationName != "" {
+		described = append(described, fmt.Sprintf("application %q", e.ApplicationName))
+	}
+	if e.QueryAge > 0 {
+		described = append(described, "query started "+e.QueryAge.Round(time.Second).String()+" ago")
+	}
+	return described
+}
+
+// AwaitAccessExclusive is the wait outside the lock queue for a caller about
+// to request ACCESS EXCLUSIVE on tables, each named in schema and locked
+// with its partitions and inheritance children, as LOCK TABLE without ONLY
+// locks them. It returns nil once no reader or writer has held a lock on
+// any of them across two reads of pg_locks lockHolderSampleGap apart, and
+// a *LingeringHolderError naming the holder when one still held its lock
+// once limit ran out, in which case the caller must not request the lock:
+// it would queue behind the holder, and every later reader and writer of
+// the table behind itself. now and sleep are the wait's clock. report, when
+// set, receives the lingering holder while the wait lasts and nil when it
+// ends.
+func AwaitAccessExclusive(ctx context.Context, pool *pgxpool.Pool, schema string, tables []string, limit time.Duration,
+	now func() time.Time, sleep func(context.Context, time.Duration) error, report func(*progress.LockHolderWait)) error {
+	locked := make([]lockedTable, 0, len(tables))
+	for _, table := range tables {
+		locked = append(locked, lockedTable{schema: schema, table: table, descendants: true, modes: readAndWriteLockModes()})
+	}
+	if report == nil {
+		report = func(*progress.LockHolderWait) {}
+	}
+	return awaitLockQueue(ctx, pool, locked, limit, holderWaitClock{now: now, sleep: sleep}, report)
 }
 
 // awaitLockQueue waits outside the lock queue (waitOutsideLockQueue) and
@@ -357,25 +460,27 @@ func awaitLockQueue(ctx context.Context, pool *pgxpool.Pool, tables []lockedTabl
 	return lingering
 }
 
-// describeHolder fills in the holder's state and transaction age from
-// pg_stat_activity, so an operator can tell a session left idle in a
-// transaction from a long report. The wait itself reads only pg_locks, which
-// needs no privilege; pg_stat_activity shows another role's session only to
-// a role allowed to see it, so for any other role the two stay empty. A
-// session that ended since the wait's last read has nothing to describe.
-// The query text is left out: it can carry row values.
+// describeHolder fills in the holder's state, transaction age, application
+// name, and query age from pg_stat_activity, so an operator can tell a
+// session left idle in a transaction from a long report, and which client
+// it is. The wait itself reads only pg_locks, which needs no privilege;
+// pg_stat_activity shows another role's session only to a role allowed to
+// see it, so for any other role they stay empty. A session that ended since
+// the wait's last read has nothing to describe. The query text is left out:
+// it can carry row values.
 //
-// The description is best effort: a read that fails leaves the two empty
+// The description is best effort: a read that fails leaves them empty
 // and its error is named in the message, so the step still ends with the
 // typed error that names the holder and carries the lock budget's code, not
 // a generic failure.
 func describeHolder(ctx context.Context, pool *pgxpool.Pool, lingering *LingeringHolderError) {
-	var state *string
-	var age *time.Duration
+	var state, application *string
+	var age, queryAge *time.Duration
 	err := pool.QueryRow(ctx, `
-		SELECT a.state, pg_catalog.now() OPERATOR(pg_catalog.-) a.xact_start
+		SELECT a.state, pg_catalog.now() OPERATOR(pg_catalog.-) a.xact_start,
+			a.application_name, pg_catalog.now() OPERATOR(pg_catalog.-) a.query_start
 		FROM pg_catalog.pg_stat_activity a
-		WHERE a.pid OPERATOR(pg_catalog.=) $1`, int32(lingering.PID)).Scan(&state, &age)
+		WHERE a.pid OPERATOR(pg_catalog.=) $1`, int32(lingering.PID)).Scan(&state, &age, &application, &queryAge)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return
 	}
@@ -388,6 +493,12 @@ func describeHolder(ctx context.Context, pool *pgxpool.Pool, lingering *Lingerin
 	}
 	if age != nil {
 		lingering.TransactionAge = *age
+	}
+	if application != nil {
+		lingering.ApplicationName = *application
+	}
+	if queryAge != nil {
+		lingering.QueryAge = *queryAge
 	}
 }
 

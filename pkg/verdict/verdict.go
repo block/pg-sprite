@@ -626,17 +626,25 @@ type Verdict struct {
 	// preflight refused for the table's shape: every shape cause the table
 	// has, in the order the preflight decides them, so the first is Cause
 	// and carries Class. One run reports them all, each with the objects
-	// behind it and one next step. Empty for every other verdict, an
-	// environment refusal of the same route included.
+	// behind it and one next step. On a live migrate.Run (one that decodes
+	// WAL) the shape causes are followed by the environment causes a
+	// read-only preview finds, each marked Advisory. Empty for every other verdict,
+	// an environment refusal of the same route included.
 	Causes []RefusalCause `json:"causes,omitempty"`
 	// WritesBlocked is true on an executed, failed, or refused copy-and-swap
 	// verdict whose run blocked the table's writes (offline mode,
 	// --block-writes): the write fence went on, and every write that reached
-	// it was refused with SQLSTATE 55006. On a failed verdict it is set only
-	// when the fence went on, and Detail says whether it still stands; on a
-	// refused verdict it is set only when the stopped run's fence still
-	// stands. A blocked-writes run that stopped before its fence went on
-	// reports false, since the table kept taking writes. False for every
+	// it was refused with SQLSTATE 55006. On a failed verdict it is set when
+	// the stopped run's fence still stands, read from the catalog after the
+	// stop, or when the run was abandoned after its fence went on, which
+	// Detail says took it off again; on a refused verdict it is set only
+	// when the catalog shows the stopped run's fence still standing. A
+	// blocked-writes run that stopped before its fence went on reports
+	// false, since the table kept taking writes, and so does one whose
+	// checkpoint row remains with no fence standing — the table dropped and
+	// created again, or the fence dropped or disabled by hand — since the
+	// table takes writes. A catalog read that fails after the stop reports
+	// the fence, and its error rides with the verdict. False for every
 	// other verdict, including a live run's.
 	WritesBlocked bool `json:"writes_blocked,omitempty"`
 	// SwapLSN is set on an executed-via-copy-and-swap verdict whose run
@@ -689,6 +697,15 @@ type Verdict struct {
 	// already existed. Detail says the same for a reader. False for every
 	// other verdict.
 	TableCreated bool `json:"table_created,omitempty"`
+	// AlreadyDetached is true on an executed verdict for a DETACH PARTITION
+	// whose partition was already a table of its own with the table's
+	// columns when the run read the catalog, so nothing ran. That is the
+	// state an earlier run, or a concurrent detach the server finished after
+	// its client went away, leaves; the catalog keeps no record of a finished
+	// detach, so a same-shaped table that never was a partition reads the
+	// same. ExecutedSQL is empty, and Detail says the same for a reader.
+	// False for every other verdict.
+	AlreadyDetached bool `json:"already_detached,omitempty"`
 	// ExtensionSchemas is set on a verdict whose run created the table
 	// from a desired file that named extension schemas: the schemas the
 	// create's unqualified names also resolved against, in search order
@@ -791,7 +808,8 @@ type Verdict struct {
 	// ExecutedSQL is the ordered SQL the engine actually ran and committed.
 	// On an executed verdict it is the substituted safer native sequence
 	// (empty when the submitted form ran as-is — a non-empty value is what
-	// tells automation a substitution happened). On a failed verdict it is
+	// tells automation a substitution happened — or when nothing ran
+	// because AlreadyDetached is set). On a failed verdict it is
 	// the committed prefix that remains: empty means nothing is known to
 	// have committed — and nothing at all did, unless Code is an
 	// outcome-unknown code, in which case the failed step itself (or the
@@ -824,6 +842,11 @@ type Verdict struct {
 	// refusal of an accepted DROP INDEX would have dropped; nil for every
 	// other verdict.
 	IndexUsage *IndexUsage `json:"index_usage,omitempty"`
+	// LockHolder is the session that held the table through a step's or a
+	// copy-and-swap cutover's whole wait outside the lock queue, so the
+	// lock was never requested; nil for every verdict that did not end on
+	// such a holder.
+	LockHolder *LockHolder `json:"lock_holder,omitempty"`
 }
 
 // RefusalCause is one of several causes behind a refusal: its typed cause,
@@ -838,6 +861,12 @@ type RefusalCause struct {
 	Detail string `json:"detail"`
 	// NextStep is the one thing the operator does about the cause.
 	NextStep string `json:"next_step"`
+	// Advisory marks a cause found by a preview rather than decided by the
+	// check that refused: an environment cause listed beside a
+	// copy-and-swap shape refusal, read without the proof the environment
+	// check takes. The environment check itself runs, and may refuse
+	// again, once the shape passes. False for every cause that refused.
+	Advisory bool `json:"advisory,omitempty"`
 }
 
 // RefusedStatement is one statement a desired file refused and where it

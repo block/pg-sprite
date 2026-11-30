@@ -77,7 +77,7 @@ func TestCLIOutputExamplesMatchPipelineOutput(t *testing.T) {
 	raw, err := os.ReadFile(cliOutputExamplesDoc)
 	require.NoError(t, err)
 	blocks := regexp.MustCompile("(?s)```console\n\\$ pg-sprite [^\n]*--json\n(.*?)```").FindAllStringSubmatch(string(raw), -1)
-	require.Len(t, blocks, 23, "the doc publishes twenty-three captured --json outputs")
+	require.Len(t, blocks, 24, "the doc publishes twenty-four captured --json outputs")
 
 	// A live plan proves the added column against the server; a nullable
 	// column with no default is added in place, so the plan marks it
@@ -157,9 +157,31 @@ func TestCLIOutputExamplesMatchPipelineOutput(t *testing.T) {
 			"finish the stopped run by running this statement with migrate --alter, --copy-and-swap, and --block-writes public.orders " +
 			"(migrate.Run with CopySwapOptions.BlockWrites; desired-state execution takes no block-writes acknowledgement), " +
 			"or abandon it with pg-sprite discard public.orders (schemachange.Runner.Discard); " +
-			"until then the source stays fenced and every write to it fails with SQLSTATE 55006; nothing was executed",
+			"until then the source stays fenced and every application write to it fails with SQLSTATE 55006; nothing was executed",
 		WritesBlocked: true,
 	}.WithRefusal(verdict.Environmental(verdict.ReasonCopyAndSwapRefused).WithCause("resume-mode-mismatch"))
+	// The cutover a reader outlasted is captured from a run that blocked
+	// writes; lock_holder is the migrate package's record of the holder the
+	// error carries, and the detail its rendering of the stopped run.
+	cutoverHolder := migrate.WithServerError(verdict.Verdict{
+		Outcome:   verdict.OutcomeFailed,
+		Code:      string(executor.CodeBudgetLockExceeded),
+		Statement: "ALTER TABLE public.orders ALTER COLUMN qty TYPE bigint",
+		Table:     "public.orders",
+		Detail: "the copy-and-swap run stopped: run public.orders: cutover rolled back: cutover lock retries exhausted after 5 attempts on public.orders: " +
+			`backend 4123 (idle in transaction, transaction open for 1m2s, application "reporting", query started 1m1s ago) ` +
+			"held a lock on public.orders for the whole 3s the step waited, so the step did not request its lock and no reader or writer queued behind it; " +
+			"any checkpoint row it saved remains and the source stays fenced against writes until the same statement is run again, which resumes from the row",
+		WritesBlocked: true,
+	}, &executor.LingeringHolderError{
+		PID:             4123,
+		Table:           "public.orders",
+		Watched:         2951036417 * time.Nanosecond,
+		State:           "idle in transaction",
+		TransactionAge:  62 * time.Second,
+		ApplicationName: "reporting",
+		QueryAge:        61 * time.Second,
+	})
 	// The executed verdict is captured from a run; its detail is the
 	// verdict's own rendering of the verification pass and the retained
 	// source's fate, which the migrate package's tests pin.
@@ -296,7 +318,7 @@ func TestCLIOutputExamplesMatchPipelineOutput(t *testing.T) {
 	tunedRefused, ok := migrate.DesiredFileRefusal(tunedErr, accounts.Statements()[0].SQL())
 	require.True(t, ok, "a storage parameter difference is a desired-file refusal: %v", tunedErr)
 
-	want := []any{metadataOnly, saferIdiom, executed, acceptedBlocking, failedSequence, dataFault, modeMismatch, rewriteRequired,
+	want := []any{metadataOnly, saferIdiom, executed, acceptedBlocking, failedSequence, dataFault, modeMismatch, cutoverHolder, rewriteRequired,
 		copyAndSwapRouted, executedViaCopyAndSwap, executedKeepingOld, backendUnavailable, partitionedBuild, partitionedBuilt, partitioned,
 		destructiveRefused, destructive, dropNote, lintReport, partitionsRefused, diff, typeFileRefused, tunedRefused}
 	for i, w := range want {

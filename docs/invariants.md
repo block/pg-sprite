@@ -568,7 +568,10 @@ operator, the `pg_total_relation_size(oid)` call included — a planted
 `<schema>, pg_catalog` path do not change the size it reads,
 `TestMeasureResumeHeldReadsTheRealShadowSizeUnderAPlantedSizeFunction` and
 `TestMeasureResumeHeldSizesTheShadowAloneUnderALookalikeNameEquals`, and every name in the
-query is checked qualified by `TestShadowBytesSQLQualifiesEveryName`), `pkg/migrate`
+query is checked qualified by `TestShadowBytesSQLQualifiesEveryName`; `WriteFenceStands`,
+which a stopped run's verdict and a status reader call on the caller's pool, reads the fence by
+name through `pg_catalog.to_regclass` and qualifies every name, as does the swap's by-OID read
+of the same trigger, both checked by `TestWriteFenceStateReadsQualifyEveryName`), `pkg/migrate`
 (`resolveTarget`, the unqualified-target resolve, and `lockedTable`, the accept-blocking
 acknowledgement's locked-table lookup, qualify every function, relation, type, and operator;
 `to_regclass` still resolves the bare name on the session's path, which is the caller's intent;
@@ -800,12 +803,16 @@ and rival-backend tests), so a run whose lock went to another engine cannot stam
 checkpoint over the newer engine's row; `pkg/schemachange` `Runner.Discard` takes the table's
 lock itself before it reads the row or drops anything, and a held lock refuses it at once with
 `TableLockHeldError`, touching nothing, so a discard cannot overlap a run on the table
-(`TestRunnerDiscardRefusesWhileARunHoldsTheTableLock`); `pkg/migrate` `RunRowSecurity` and
-`RunReviewedRowSecurity` take the table's lock the same way, from `Options.Connection` proven to
-reach the pool's database, before they read the checkpoint row, and run the row security
-change under the session's `Bind` context, so a run in progress stops the change at once with
-`TableLockHeldError`, nothing executed
-(`TestRunRowSecurityStopsAtOnceWhileTheTableLockIsHeld`); a lock session that cannot read its
+(`TestRunnerDiscardRefusesWhileARunHoldsTheTableLock`), and `Runner.DiscardGone`, the discard
+of a table dropped after its run stopped, takes the same lock by the table's names through the
+same `underDiscardLock`; `pkg/migrate` `RunRowSecurity`,
+`RunReviewedRowSecurity`, and `RunReviewedCreateWithRowSecurity` take the table's lock the same
+way, from `Options.Connection` proven to reach the pool's database, before they read the
+checkpoint row, and run the row security change under the session's `Bind` context, so a run in
+progress stops the change at once with `TableLockHeldError`, nothing executed; the lock is keyed
+on the name, so a create takes it before its table exists
+(`TestRunRowSecurityStopsAtOnceWhileTheTableLockIsHeld`,
+`TestRunReviewedCreateWithRowSecurityStopsAtOnceWhileTheTableLockIsHeld`); a lock session that cannot read its
 own start (`dbconn.ErrSessionStartHidden`) is refused before the lock is taken at every door,
 each in a failed `table-lock-unconfirmed` verdict that says nothing was created
 (`TestCopyAndSwapRefusesALockSessionThatCannotReadItsOwnStart`,
@@ -854,7 +861,9 @@ for older transactions included, and `statement_timeout` the whole statement. Th
 cancelled wait leaves is a detach-pending partition, which the server keeps consistent (reads
 through the table leave it out, rows in its range are refused) and the executor detects from
 `pg_inherits.inhdetachpending` and finishes with `DETACH PARTITION ... FINALIZE` when the same
-statement runs again, so the bound costs a rerun rather than an unrecoverable state. *Enforced:* every DDL execution path in the
+statement runs again, so the bound costs a rerun rather than an unrecoverable state; a detach the
+server finished after its client went away leaves the partition a table of its own with the
+table's columns, which the rerun reports as `already_detached` without running anything, from catalog reads in one read-only snapshot that take no lock (`pkg/executor/detach_partition_done.go`; `TestRunSequenceReportsATableWithTheParentsColumnsAsAlreadyDetached`, `TestRunReportsAPartitionItDetachedAsAlreadyDetachedOnARerun`). *Enforced:* every DDL execution path in the
 native and copy-and-swap executors; before a native step, a create step that adds a foreign key, a table drop,
 an attach proof's `ADD` or `DROP` of its CHECK, or the online `ATTACH PARTITION` itself
 (`pkg/executor/attach_proof.go`, `pkg/executor/attach_partition.go`, and the flow that composes
@@ -866,12 +875,37 @@ requests its lock under its lock budget once the holder is gone, and ends withou
 `executor.LingeringHolderError`, when the holder is still there, so the wait adds at most `HolderWait` to the bound
 and never queues a step behind a holder it outlasted (`pkg/executor/lock_holder_wait.go`;
 `TestExecuteNativeWaitsOutsideTheLockQueueWhileAReaderHoldsTheTable`,
-`TestExecuteNativeEndsWithoutQueueingWhenAReaderOutlastsTheWait`); `pkg/schemachange.Cutover` takes `ACCESS EXCLUSIVE` on the
-source and the shadow in one `LOCK TABLE` under the transaction's `lock_timeout`, and on
-`lock_not_available` or `deadlock_detected` rolls back and retries after a linearly growing
+`TestExecuteNativeEndsWithoutQueueingWhenAReaderOutlastsTheWait`); `pkg/schemachange.Cutover` waits
+the same way, through `executor.AwaitAccessExclusive`, before each attempt, for at most the attempt's
+`lock_timeout`, while a reader or writer holds the source or the shadow, and an attempt whose holder
+outlasts the wait requests no lock, then takes `ACCESS EXCLUSIVE` on the
+source and the shadow in one `LOCK TABLE` under the transaction's `lock_timeout`, and on a
+lingering holder, `lock_not_available`, or `deadlock_detected` rolls back and retries after a linearly growing
 backoff for a bounded number of attempts (`CutoverOptions.LockAttempts`, `LockBackoff`), then
-returns `ErrLockRetriesExhausted` with the source still live (reader-held-then-released and
-never-released tests); in `pkg/copier` and `pkg/checksum`, every statement on the caller's
+returns `ErrLockRetriesExhausted` with the source still live, naming the last holder
+(`TestCutoverWaitsOutsideTheLockQueueUntilAReaderLetsGo`,
+`TestCutoverStopsWithoutRequestingItsLockWhenAReaderOutlastsEveryAttempt`, and the maintenance-lock
+held-then-released and never-released tests). The bound itself is checked before any attempt:
+`CutoverOptions.validate` refuses more than `MaxLockAttempts` attempts and a `lock_timeout` whose
+two waits, on the source and on the shadow in the one `LOCK TABLE`, would not fit inside the
+swap's `statement_timeout`, which would end the attempts unretried, and
+`migrate.CopySwapOptions.validateCutover` and the CLI's `validateCutoverBudget` refuse the same
+budget before any connection (`TestCutoverOptionsValidateRefusesUnboundedBudgets`,
+`TestCopySwapCutoverBudgetsAreBounded`, `TestCutoverBudgetFlagsRefuseAnUnboundedBudget`). A live
+`Runner` first waits for no reader or writer
+to hold either table while its capture still applies the stream, for at most the attempts' lock
+timeouts and backoffs together, and stops before its row says `cutover` with
+`executor.LingeringHolderError` when a holder outlasts that
+(`pkg/schemachange/cutover_holder_wait.go`; `TestHolderWaitWindowIsTheCutoversWholeRetryWindow`,
+`TestRunnerStopsALiveCutoverWithoutQueueingWritesBehindAReader`,
+`TestRunnerCutsOverOnceAReaderEndsMidWait`); `pkg/migrate` hands a copy-and-swap run's one
+`CopySwapOptions.LockTimeout` (the CLI's `--lock-timeout`) to every step that locks the source,
+the shadow, or the retained source — the shadow build, the write fence, each copy, verification,
+and flush transaction, the gate, the inspections, each cutover attempt, and the old-table drop —
+and refuses one not shorter than half those steps' `statement_timeout` before anything is read, so a
+lowered budget bounds the old-table drop as it bounds the swap
+(`TestCopySwapLockTimeoutReachesEveryStep`,
+`TestCopyAndSwapOldTableDropGivesWayWithinTheRunsLockTimeout`); in `pkg/copier` and `pkg/checksum`, every statement on the caller's
 pool — chunk copy, resume clear, progress measurement, chunk cut, digest, repair — runs inside a
 transaction that sets its own `lock_timeout` and `statement_timeout` before reading, so a pool
 built without `pkg/dbconn`'s session defaults still bounds every lock wait (a cut queued behind
@@ -1223,16 +1257,21 @@ table while the catalog shows the run's shadow or retained source. Every other d
 on the table reads the row the same way before it does: `refuseOverStoppedRun` for an index
 rename, the accepted blocking passthrough, and a reviewed plan's index drop;
 `refuseEmptyPlanOverStoppedRun` for an empty plan in `RunDesired` and
-`RunDesiredWithRowSecurity`; `RunRowSecurity` and `RunReviewedRowSecurity` before a row
-security file's atomic change, which read the row under the table's lock (LK-1), taken first
-and never waited for, so no run starts on the table between the read and the change's commit
-(`TestRunRowSecurityStopsAtOnceWhileTheTableLockIsHeld`); and `AdmitStoppedRun`,
+`RunDesiredWithRowSecurity`; `refuseCreateOverStoppedRun` for a desired plan that creates its
+table, whose name a run stopped on a table since dropped still holds with its row and shadow
+(`TestRunDesiredRefusesToCreateATableOverAStoppedCopySwapRun`);
+`RunRowSecurity`, `RunReviewedRowSecurity`, and
+`RunReviewedCreateWithRowSecurity` before a row security file's atomic change, which read the
+row under the table's lock (LK-1), taken first and never waited for, so no run starts on the
+table between the read and the change's commit
+(`TestRunRowSecurityStopsAtOnceWhileTheTableLockIsHeld`), and a row a stopped run left for a
+table since dropped refuses a create at the name
+(`TestRunReviewedCreateWithRowSecurityRefusesOverAStoppedRunOnADroppedTable`); and `AdmitStoppedRun`,
 `AdmitPlanStoppedRun`, and `AdmitRowSecurityStoppedRun` in the dry runs, which end in the
 refusal the apply gives. The row security executors read no row themselves: a host reaches them
 through the migrate doors. `ALTER TYPE ... ADD VALUE` is exempt: it locks no table and changes
-nothing in a table's model; so is a reviewed plan's blocking drop of a partitioned table's
-index, since no copy-and-swap run can stop on a partitioned table; and so is a desired plan that
-creates its table, which runs only once the executing session finds the table absent.
+nothing in a table's model; and so is a reviewed plan's blocking drop of a partitioned table's
+index, since no copy-and-swap run can stop on a partitioned table.
 `TestEveryDoorChecksForAStoppedRunBeforeItExecutes` walks the package's source from every exported
 function and fails on a path to an executor call, a copy-and-swap `Runner`, or a desired plan
 reported converged that passes none of these checks and is not one of these exemptions. The walk
@@ -1265,7 +1304,11 @@ stands; the refusal writes nothing, so a live row's slot stays with it for the o
 row — deleting only the row the run was shown — so a restart that stops partway leaves a row that
 still records what stands, and `Runner.discardUnrecorded` drops a shadow and any fence no row
 records; a done row is never discarded (stops-at-the-fence-leaves-the-row,
-does-not-discard-a-done-row tests).
+does-not-discard-a-done-row tests). `Runner.DiscardGone` keeps the same order for a table no
+name binds, and deletes no row while what it records may stand: a source that the row's proof
+records by OID and that now bears another name was renamed, not dropped, and keeps an offline
+run's fence, so it is refused as `resume-source-changed` before anything is dropped
+(refuses-a-source-renamed-away-with-the-run's-fence test).
 `TestLoadRetriesAcrossATerminatedBackend`,
 `TestLoadReportsAnotherStatementsRowAsIncompatible`,
 `TestLoadReportsAnotherFormatVersionAsIncompatible`,
@@ -1388,7 +1431,11 @@ dropped, and again at the slot for a row or holder that arrived in between
 (`TestRunnerDiscardRefusesAHeldUnrecordedSlotBeforeDroppingAnything`) — where
 `Runner.checkDiscardable` drops a slot only when it is the target's derived name and refuses any other
 as `resume-row-mismatch` before discarding anything (refuses-a-row-naming-another-engine-slot
-test); the slot
+test), and `Runner.DiscardGone`, for a table dropped after its run stopped, holds a row's slot
+to the same rule (`goneRowProof`) and drops it, or one no row names, only through
+`decode.DropSlotOfGoneTable` or `decode.DropIdleSlotOfGoneTable`, the only drops that take the
+publication `DROP TABLE` left publishing no table as the engine's (`TestRunnerDiscardGone*`,
+`TestReapOrphanSlotsRefusesAPublicationThatPublishesNoTable`); the slot
 is dropped once the swap has committed, before the old table is settled, and a run resumed on
 a swapped row drops the slot it left too). Each runner refuses the other kind's row as
 `resume-mode-mismatch`, an `environmental` refusal that writes nothing: a quiesced target's
@@ -1573,9 +1620,20 @@ durable scratch database or `CREATEDB`: its gated DDL executes against the empty
 checkpoint fingerprint uses the rolled-back, transaction-scoped `pkg/schemadiff` scratch schema.
 The server is the semantic authority and client-side parsing is advisory. *Enforced today:*
 declarative diff; for the copy-and-swap route, `pkg/preflight` `CheckPrivileges` (tiered
-grants, including the logical-decoding role), `CheckCopySwapShape` (PK usability, `REPLICA
+grants, including the logical-decoding role), `CheckCopySwapStatisticsAccess` (the table
+owner's ownership of each extended-statistics object the swap renames, and `USAGE` and
+`CREATE` on each one's schema, the table's own included, pinned by
+`TestCheckCopySwapRefusesAStatisticsObjectInASchemaTheOwnerCannotCreateIn`,
+`TestCheckCopySwapRefusesAStatisticsObjectInTheTablesSchemaTheOwnerCannotCreateIn`,
+`TestCheckCopySwapRefusesAStatisticsObjectTheOwnerDoesNotOwn`, and
+`TestCopyAndSwapRefusesAStatisticsObjectInASchemaWithoutCreateAtPreflight`), `CheckCopySwapShape` (PK usability, `REPLICA
 IDENTITY`, and the dependents RF-2 names), and `CheckCopySwapEnvironment`
-(`wal_level`, the derived slot name's availability, slot and WAL-sender headroom,
+(first the table owner's own `USAGE` and `CREATE` on the table's schema, which the shadow
+build runs as and an engine role's own grant does not cover, refused as a `PrivilegeError`
+naming the owner and the `GRANT` and pinned by
+`TestCheckCopySwapRefusesAnOwnerWithoutSchemaAccess` and
+`TestCopyAndSwapRefusesAnOwnerThatCannotCreateInTheSchema`; then `wal_level`, the derived
+slot name's availability, slot and WAL-sender headroom,
 caller-measured disk headroom against the shadow copy's requirement plus, for a run that
 decodes WAL, the slot lag ceiling, each less what `pkg/schemachange` `MeasureResumeHeld`
 reads from the server that a resumed run already holds of it, and nothing for a run that
@@ -1622,11 +1680,19 @@ runs the same check so a resume of such a shadow stops before the copy
 target before the first step runs. `migrate --dry-run` reports the same shape refusals through
 `migrate.AdmitRoutedSteps`, a read-only surface of that admission rather than a second
 enforcement; the size guard and privilege preflight need live facts and stay the apply's.
-`migrate --dry-run` and `migrate --desired --dry-run` read the copy-and-swap shape refusal of a
+`migrate --desired --dry-run` reads the copy-and-swap shape refusal of a
 table in a partition or inheritance tree through `preflight.CheckCopySwapPartitioning`, which
-`migrate.AdmitCopySwapPartitioning` and `migrate.AdmitPlanCopySwapPartitioning` call: the
+`migrate.AdmitPlanCopySwapPartitioning` calls: the
 same catalog facts and the same `CheckCopySwapShape` decision, minting no proof, so it too is a
-read-only surface rather than a second enforcement.
+read-only surface rather than a second enforcement. `migrate --alter --dry-run` runs the route's
+whole preflight, `schemachange.CheckCopySwap`, under the run's copy-and-swap options through
+`migrate.AdmitCopySwapPreflight`; that preflight writes nothing (ST-6), and the proof it mints
+is discarded, so the run mints its own. Beside a copy-and-swap shape refusal of a
+live run, `migrate.Run` and the imperative dry run (`migrate.AdmitCopySwapPreflight`)
+list the logical-decoding facts `preflight.PreviewCopySwapEnvironment` reads from settings and
+the replication views, without the shape proof and without a lock on any relation, each marked
+`advisory`: it mints nothing and decides nothing, and `CheckCopySwapEnvironment` still decides
+the environment once the shape passes.
 Ahead of that, they read whether the run's options open the copy-and-swap route at all through
 `migrate.AdmitCopySwapRoute` and `migrate.AdmitPlanCopySwapRoute`, built from the same flags the
 run's options are: the first asks the gate `Run` asks (`refusesClosedCopySwap`), and the second is
@@ -1905,7 +1971,8 @@ Each refusal is a preflight **error with a stated reason** — never a warning, 
   them); a key a desired file adds runs as the same build when the build admits its shape
   (`plan.RouteDesiredPartitionedKeyBuilds`, gated by `executor.AdmitPartitionedKeyShape`), one it
   does not keeps the planner's steps and is refused, and a key the build's catalog admission
-  refuses (a partition key column left out, a sub-partitioned partition) refuses the whole
+  refuses (a partition key column left out or named under another collation or equality
+  operator than the key's, a sub-partitioned partition) refuses the whole
   desired plan before its first statement. On PostgreSQL before 18, an unforced lone named
   `ADD FOREIGN KEY` on a partitioned parent through `migrate --alter` is not refused either: it runs as the partitioned foreign key
   build (each partition's foreign key added `NOT VALID` and validated, then the parent's

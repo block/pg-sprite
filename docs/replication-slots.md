@@ -209,7 +209,7 @@ Before you start:
 | Ctrl-C or `SIGTERM`, once | Stops the run cleanly: saves the copy's progress and exits. The slot stays. | Pausing a run. Resume soon. |
 | Run the same command again | Resumes from the saved progress and drains the slot; a slot already holding more unconfirmed WAL than the ceiling is refused first (`resume-slot-backlog`). | After a stop whose detail says the same statement resumes. A divergence stop, or a data fault the run could not abandon, stops again on a rerun; its detail says to use `--restart`. After a `stream-behind` stop, raise `--slot-lag-ceiling` too. |
 | `--restart SCHEMA.TABLE` | Discards the shadow, the slot, and the saved progress, then runs from the beginning in the same command, with a new copy and a new slot. | Starting over. On a volume that is nearly full, drop the slot by hand or discard the run instead: `--restart` starts filling it again at once. |
-| `pg-sprite discard SCHEMA.TABLE` | Drops the stopped run's shadow, slot and publication, and saved progress, and does not run the change. Refused while a run holds the table and once the swap has committed. | Abandoning the change, or freeing the WAL and the shadow's disk when you will not run it soon. |
+| `pg-sprite discard SCHEMA.TABLE` | Drops the stopped run's shadow, slot and publication, and saved progress, and does not run the change, also after the table was dropped. Refused while a run holds the table and once the swap has committed. | Abandoning the change, or freeing the WAL and the shadow's disk when you will not run it soon. |
 | `pg-sprite reap` | Drops `pgsprite_` slots no in-flight run owns. Never touches a slot a run's row names. | Cleaning up after a run that ended before its row was written, or whose cleanup did not finish. |
 | `pg_drop_replication_slot('<name>')` | Drops a stopped run's slot by hand. The server frees the WAL at its next checkpoint; the shadow and saved progress stay. | Disk is running out and you cannot resume now. |
 | `max_slot_wal_keep_size` (server) | PostgreSQL's own hard limit for every slot on the server. | A backstop above the run's own hard limit: more than three times the ceiling plus a catch-up cycle of the cluster's WAL (`decode.RetainedHardLimit` gives the first figure). Set lower, it invalidates healthy runs, which then reconcile and compare every chunk. It invalidates any slot past it, not only pg-sprite's. |
@@ -379,7 +379,13 @@ pg-sprite discard public.orders
 It is refused while a run holds the table, so stop a run that is still going first, and once
 the swap has committed, when the change is already live and the same `migrate` command
 finishes it ([Abandon a stopped copy-and-swap run](cli.md#abandon-a-stopped-copy-and-swap-run)).
-A library caller discards with `Runner.Discard`, which the command calls.
+It works after the table itself was dropped too: the slot's name derives from the
+database, schema, and table names, so `pg-sprite discard public.orders` still finds and drops
+the slot, its publication (which `DROP TABLE` leaves publishing nothing), the shadow, and the
+row. Only this discard drops a pg-sprite publication that publishes no table, since only it has
+proven the table gone; `reap`, `--restart`, and a discard of a table that stands refuse one, as
+an operator emptying it by hand leaves it the same way. A library caller discards with `Runner.Discard`, which the command calls, or with
+`Runner.DiscardGone` for a table that no longer exists.
 
 ### The volume is already full
 
@@ -434,7 +440,9 @@ pg-sprite reap             # drop the orphans and their publications
 
 `reap` keeps a slot an in-flight row names, a slot a process holds, and any `pgsprite_` slot the
 engine did not create, so it never frees a stopped run's slot. It drops slots and publications
-only: shadow tables, checkpoint rows, and table data are never touched. Free a stopped run's slot by resuming,
+only: shadow tables, checkpoint rows, and table data are never touched. An orphan whose
+publication publishes no table, as `DROP TABLE` leaves it, loses its slot and keeps the
+publication; `pg-sprite discard SCHEMA.TABLE` of the dropped table drops it. Free a stopped run's slot by resuming,
 dropping it by hand, or `--restart`, as above. The full report is in
 [cli.md](cli.md#drop-orphan-slots).
 

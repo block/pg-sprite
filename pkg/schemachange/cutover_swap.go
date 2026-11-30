@@ -153,8 +153,8 @@ func renameForSwap(ctx context.Context, tx pgx.Tx, ready CutoverReady) error {
 			return err
 		}
 	}
-	for _, name := range ready.statistics.sourceNames() {
-		if err := renameStatistics(ctx, tx, schema, name, OldDependentName(schema, source, name)); err != nil {
+	for _, s := range ready.sourceStatistics {
+		if err := renameStatistics(ctx, tx, s.schema, s.name, OldDependentName(schema, source, s.name)); err != nil {
 			return err
 		}
 	}
@@ -175,7 +175,12 @@ func renameForSwap(ctx context.Context, tx pgx.Tx, ready CutoverReady) error {
 		}
 	}
 	for _, pair := range ready.statistics.Pairs {
-		if err := renameStatistics(ctx, tx, schema, pair.ShadowName, pair.SourceName); err != nil {
+		if pair.Schema != schema {
+			if err := moveStatistics(ctx, tx, schema, pair.ShadowName, pair.Schema); err != nil {
+				return err
+			}
+		}
+		if err := renameStatistics(ctx, tx, pair.Schema, pair.ShadowName, pair.SourceName); err != nil {
 			return err
 		}
 	}
@@ -202,6 +207,18 @@ func renameStatistics(ctx context.Context, tx pgx.Tx, schema, from, to string) e
 	sql := "ALTER STATISTICS " + pgx.Identifier{schema, from}.Sanitize() + " RENAME TO " + pgx.Identifier{to}.Sanitize()
 	if _, err := tx.Exec(ctx, sql); err != nil {
 		return fmt.Errorf("rename statistics %s.%s to %s: %w", schema, from, to, err)
+	}
+	return nil
+}
+
+// moveStatistics moves a shadow extended-statistics object out of the
+// table's schema, where LIKE created it, into the schema of the source
+// object it takes over, before the rename gives it that object's name:
+// ALTER STATISTICS … RENAME keeps an object in its schema.
+func moveStatistics(ctx context.Context, tx pgx.Tx, schema, name, to string) error {
+	sql := "ALTER STATISTICS " + pgx.Identifier{schema, name}.Sanitize() + " SET SCHEMA " + pgx.Identifier{to}.Sanitize()
+	if _, err := tx.Exec(ctx, sql); err != nil {
+		return fmt.Errorf("move statistics %s.%s to schema %s: %w", schema, name, to, err)
 	}
 	return nil
 }

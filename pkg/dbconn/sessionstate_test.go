@@ -1,8 +1,11 @@
 package dbconn
 
 import (
+	"errors"
+	"fmt"
 	"testing"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -44,5 +47,31 @@ func TestShownMillisecondsRefusesTextThatIsNotAShownTimeout(t *testing.T) {
 	} {
 		_, err := shownMilliseconds(shown)
 		assert.Error(t, err, shown)
+	}
+}
+
+// PgBouncer refuses a startup parameter it does not track with a FATAL
+// protocol_violation naming the parameter. Only a refusal of a parameter the
+// pool sent is the one listing it in ignore_startup_parameters fixes; the
+// same SQLSTATE with any other message, or a refusal of a parameter the pool
+// did not send, stays untyped.
+func TestRefusedStartupParameterNamesOnlyAParameterThePoolSent(t *testing.T) {
+	sent := map[string]string{"lock_timeout": "3000", "statement_timeout": "30000", "extra_float_digits": "3"}
+	refusal := func(message string) error {
+		return fmt.Errorf("ping: %w", &pgconn.PgError{Severity: "FATAL", Code: "08P01", Message: message})
+	}
+	for name := range sent {
+		got, ok := refusedStartupParameter(refusal("unsupported startup parameter: "+name), sent)
+		assert.True(t, ok, name)
+		assert.Equal(t, name, got)
+	}
+	for _, err := range []error{
+		refusal("unsupported startup parameter: search_path"),
+		refusal("query_wait_timeout"),
+		fmt.Errorf("ping: %w", &pgconn.PgError{Code: "28P01", Message: "unsupported startup parameter: lock_timeout"}),
+		errors.New("unsupported startup parameter: lock_timeout"),
+	} {
+		_, ok := refusedStartupParameter(err, sent)
+		assert.False(t, ok, err.Error())
 	}
 }

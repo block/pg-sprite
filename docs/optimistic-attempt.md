@@ -314,23 +314,38 @@ it — unless every operation in it is proven catalog-only (`sizeGuardApplies` i
 | **Forced** run (operator acknowledged override) | **Yes** | A forced run bypasses shape admission but not the size guard — it is still one blind bounded attempt |
 
 An operation is proven catalog-only when PostgreSQL has no path that touches the
-table's rows or run user code: `DROP COLUMN`, `DROP DEFAULT`, `DROP NOT NULL`,
-`DROP CONSTRAINT`, `ALTER INDEX ... RENAME TO`, and an `ADD COLUMN` that meets
-both of these:
+table's rows or runs user code. `DROP COLUMN`, `DROP DEFAULT`, `DROP NOT NULL`,
+`DROP CONSTRAINT`, and `ALTER INDEX ... RENAME TO` always qualify. The rest
+qualify only on what the server proves against the live table, for each plan:
 
-- It has no default, or a literal one such as `0` or `'free'`.
-- Its probe proved it adds in place, checks no `NOT NULL` against every row, and
-  evaluates nothing a user defined: no domain, and no function, cast, or operator
-  outside the built-in catalog. An enum type counts as built in.
+| Operation | Proven catalog-only when |
+|---|---|
+| `ADD COLUMN` | Its probe proved it adds in place and checks no `NOT NULL` against every row. Its default is a literal or a non-volatile built-in such as `now()`, evaluated once. |
+| `SET DEFAULT` | Its probe proved the new default refers to nothing a user defined, the column's type included. |
+| `ADD CONSTRAINT ... CHECK ... NOT VALID` | Its probe proved the expression refers to nothing a user defined. |
+| `ADD CONSTRAINT ... FOREIGN KEY ... NOT VALID` | Always: it checks no row and runs no user code. |
+| `ALTER COLUMN ... TYPE` | The change is binary coercible, such as widening a `varchar` or raising a `numeric` precision at the same scale. No index, key, `CHECK`, or stored generated column reads the column, and it is not between `timestamp` and `timestamptz`. |
+| `ALTER COLUMN ... SET NOT NULL` | It is the statement's only operation, and a validated `CHECK (column IS NOT NULL)` covers the table and every partition. The proof is read before the statement runs, and another operation in the same statement could drop that check. |
 
-`SET DEFAULT` stays guarded. PostgreSQL coerces the new default to the
-column's type under the lock, and for a user-defined type that runs the
-type's input function, which can read any table.
+"Nothing a user defined" means no domain, and no function, cast, or operator
+outside the built-in catalog. An enum type counts as built in. A built-in that
+reads a whole table, `table_to_xml`, `schema_to_xml`, `database_to_xml`, and
+their `xmlschema` forms, counts as user code. The `ADD COLUMN`, `SET DEFAULT` and
+`CHECK` proofs are probes: each runs on a scratch copy of the table inside a
+transaction that is rolled back, and never waits for a lock. The type change and
+`SET NOT NULL` proofs are catalog reads of the indexes, keys and checks on the
+column. A proof that errors, times out, or is refused proves nothing, and the
+operation stays guarded.
 
-An expression default such as `now()` stays guarded. PostgreSQL evaluates it once
-under the lock, with the session's settings, and a function it calls can read any
-table, so the probe's answer does not bound its cost. The
-[plan report](plan-report.md) shows the mark per decision.
+A safer sequence is not catalog-only as a whole, since its `VALIDATE` reads every
+row, so it carries `catalog_only_steps`: the steps around the validation that are.
+A consumer that limits table size can let those steps through. The
+[plan report](plan-report.md) shows both marks per decision.
+
+A catalog-only change still takes a strong lock: `ACCESS EXCLUSIVE` on the table,
+except a `NOT VALID` foreign key, which takes `SHARE ROW EXCLUSIVE` on both tables.
+The attempt's lock timeout and retry bound the wait for the lock as for every other
+statement.
 
 Event triggers are outside the proof. An enabled event trigger that fires on
 `ALTER TABLE` runs its own code under the statement's lock, on a table of any size,

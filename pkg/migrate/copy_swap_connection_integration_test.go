@@ -2,12 +2,14 @@ package migrate_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/url"
 	"strings"
 	"testing"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -235,15 +237,121 @@ func TestCopyAndSwapStopsWhenEitherSideCannotBeIdentified(t *testing.T) {
 	roleURL := withUser(t, d.poolURL, role, "unidentified")
 
 	t.Run("the connection", func(t *testing.T) {
-		assertStopsBeforeAnyStatement(t, d, d.pool, schema, copySwapRunOptions(roleURL, schema+".orders"))
+		assertPermissionDenied(t, assertStopsBeforeAnyStatement(t, d, d.pool, schema, copySwapRunOptions(roleURL, schema+".orders")))
 	})
 
 	t.Run("the pool", func(t *testing.T) {
 		rolePool, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: roleURL})
 		require.NoError(t, err)
 		t.Cleanup(rolePool.Close)
-		assertStopsBeforeAnyStatement(t, d, rolePool, schema, copySwapRunOptions(d.poolURL, schema+".orders"))
+		assertPermissionDenied(t, assertStopsBeforeAnyStatement(t, d, rolePool, schema, copySwapRunOptions(d.poolURL, schema+".orders")))
 	})
+}
+
+// assertPermissionDenied asserts that each front door's error carries the
+// server's refusal of the identity read, SQLSTATE 42501, which the engine
+// role guide tells an operator to expect.
+func assertPermissionDenied(t *testing.T, errs []error) {
+	t.Helper()
+	for _, err := range errs {
+		pgErr, ok := errors.AsType[*pgconn.PgError](err)
+		require.True(t, ok, "the server's refusal is reachable from the error: %v", err)
+		assert.Equal(t, "42501", pgErr.Code)
+	}
+}
+
+// leastPrivilegeEnginePassword is the engine role's password in
+// TestCopyAndSwapIdentifiesBothSidesAsALeastPrivilegeEngineRole.
+const leastPrivilegeEnginePassword = "least-privilege-engine-password"
+
+// The identity check reads pg_control_system() on both sides, and every
+// supported major lets PUBLIC execute it, so an engine role provisioned with
+// only the grants docs/engine-role.md lists for a fenced copy-and-swap passes
+// it with no extra grant: no superuser, no pg_monitor, no EXECUTE granted on
+// the function. The role is a member of the table's owner, which holds USAGE
+// and CREATE on app, and has CREATE on the database for the engine's schema
+// and the scratch schema. With the pool and the route connection both logged
+// in as that role, the retype runs to the copy-and-swap outcome.
+func TestCopyAndSwapIdentifiesBothSidesAsALeastPrivilegeEngineRole(t *testing.T) {
+	dbURL := testutil.NewDatabase(t, testutil.StartPostgres(t))
+	admin, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: dbURL})
+	require.NoError(t, err)
+	t.Cleanup(admin.Close)
+	owner := testutil.NewRole(t, admin, "NOLOGIN")
+	engine := testutil.NewRole(t, admin, "LOGIN PASSWORD '"+leastPrivilegeEnginePassword+"'")
+	t.Cleanup(func() {
+		// The owner owns the table and the engine the engine's schema by
+		// then; the roles' drops need nothing left behind. Cleanups run in
+		// reverse, so this runs before the drops.
+		_, err := admin.Exec(context.WithoutCancel(t.Context()), fmt.Sprintf(
+			"DROP OWNED BY %s, %s", pgx.Identifier{owner}.Sanitize(), pgx.Identifier{engine}.Sanitize()))
+		assert.NoError(t, err)
+	})
+	// The admin connection is not a superuser on every fixture, so OWNER TO
+	// needs the admin to be a member of the owner, and the cleanup's DROP
+	// OWNED needs it to be a member of the engine role too, which gives the
+	// engine role nothing. The grantee is spelled by name: the Supabase
+	// image crashes on GRANT ... TO CURRENT_USER.
+	var adminRole string
+	require.NoError(t, admin.QueryRow(t.Context(), "SELECT current_user").Scan(&adminRole))
+	_, err = admin.Exec(t.Context(), fmt.Sprintf(`
+		GRANT %[1]s TO %[2]s;
+		GRANT %[3]s TO %[2]s;
+		GRANT %[1]s TO %[3]s;
+		GRANT CREATE ON DATABASE %[4]s TO %[3]s;
+		CREATE SCHEMA app;
+		GRANT USAGE, CREATE ON SCHEMA app TO %[1]s;
+		CREATE TABLE app.orders (
+		    id  int PRIMARY KEY,
+		    qty integer NOT NULL
+		);
+		INSERT INTO app.orders (id, qty)
+		SELECT g, g FROM generate_series(1, 100) g;
+		ALTER TABLE app.orders OWNER TO %[1]s`,
+		pgx.Identifier{owner}.Sanitize(), pgx.Identifier{adminRole}.Sanitize(),
+		pgx.Identifier{engine}.Sanitize(), pgx.Identifier{databaseName(t, dbURL)}.Sanitize()))
+	require.NoError(t, err)
+
+	// PUBLIC may execute the function, through the server's default ACL or
+	// an explicit grant, and the role reaches it through PUBLIC alone.
+	var publicExecute, superuser, monitor, canExecute bool
+	require.NoError(t, admin.QueryRow(t.Context(), `
+		SELECT p.proacl IS NULL
+		       OR EXISTS (SELECT 1 FROM pg_catalog.aclexplode(p.proacl) a
+		                  WHERE a.grantee = 0 AND a.privilege_type = 'EXECUTE'),
+		       r.rolsuper,
+		       pg_catalog.pg_has_role(r.rolname, 'pg_monitor', 'MEMBER'),
+		       pg_catalog.has_function_privilege(r.rolname, 'pg_catalog.pg_control_system()', 'EXECUTE')
+		FROM pg_catalog.pg_proc p, pg_catalog.pg_roles r
+		WHERE p.oid = 'pg_catalog.pg_control_system()'::pg_catalog.regprocedure
+		  AND r.rolname = $1`, engine).Scan(&publicExecute, &superuser, &monitor, &canExecute))
+	assert.True(t, publicExecute, "PUBLIC may execute pg_control_system()")
+	assert.False(t, superuser, "the engine role is not a superuser")
+	assert.False(t, monitor, "the engine role is not a member of pg_monitor")
+	assert.True(t, canExecute, "the engine role may execute pg_control_system()")
+
+	engineURL := withUser(t, dbURL, engine, leastPrivilegeEnginePassword)
+	enginePool, err := dbconn.NewPool(t.Context(), dbconn.Config{
+		URL:           engineURL,
+		MaxConnsFloor: migrate.CopySwapMinConns(copier.Options{}),
+	})
+	require.NoError(t, err)
+	t.Cleanup(enginePool.Close)
+
+	v, err := migrate.Run(t.Context(), enginePool,
+		parseOne(t, "ALTER TABLE app.orders ALTER COLUMN id TYPE bigint"),
+		copySwapRunOptions(engineURL, "app.orders"))
+	require.NoError(t, err)
+	assert.Equal(t, verdict.OutcomeExecutedViaCopyAndSwap, v.Outcome, "%s: %s", v.Reason, v.Detail)
+	var typ, tableOwner string
+	require.NoError(t, admin.QueryRow(t.Context(), `
+		SELECT pg_catalog.format_type(a.atttypid, a.atttypmod), c.relowner::pg_catalog.regrole::pg_catalog.text
+		FROM pg_catalog.pg_attribute a
+		JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
+		WHERE a.attrelid = 'app.orders'::pg_catalog.regclass
+		  AND a.attname = 'id'`).Scan(&typ, &tableOwner))
+	assert.Equal(t, "bigint", typ)
+	assert.Equal(t, owner, tableOwner, "the swapped-in table belongs to the owner, not the engine role")
 }
 
 // assertStopsBeforeAnyStatement runs the retype through Run and, as a
@@ -251,22 +359,23 @@ func TestCopyAndSwapStopsWhenEitherSideCannotBeIdentified(t *testing.T) {
 // through RunDesired, both on runPool with opts, and asserts that each stops
 // with an error other than the mismatch and that nothing was executed: no
 // verdict, no statement attempted, the source and the native column
-// untouched, and no engine schema in the pool's database.
-func assertStopsBeforeAnyStatement(t *testing.T, d twoDatabases, runPool *pgxpool.Pool, schema string, opts migrate.Options) {
+// untouched, and no engine schema in the pool's database. It returns the
+// two errors, Run's first.
+func assertStopsBeforeAnyStatement(t *testing.T, d twoDatabases, runPool *pgxpool.Pool, schema string, opts migrate.Options) []error {
 	t.Helper()
 	var mismatch *migrate.CopySwapConnectionMismatchError
 
-	v, err := migrate.Run(t.Context(), runPool,
+	v, runErr := migrate.Run(t.Context(), runPool,
 		parseOne(t, fmt.Sprintf("ALTER TABLE %s.orders ALTER COLUMN id TYPE bigint", schema)), opts)
-	require.Error(t, err)
-	assert.NotErrorAs(t, err, &mismatch)
+	require.Error(t, runErr)
+	assert.NotErrorAs(t, runErr, &mismatch)
 	assert.Zero(t, v, "nothing was executed, so there is no verdict")
 
 	// Desired-state execution rejects the block-writes acknowledgement, so
 	// the desired run takes the same wiring without it.
 	desiredOpts := opts
 	desiredOpts.CopySwap.BlockWrites = ""
-	res, err := migrate.RunDesired(t.Context(), runPool, migrate.DesiredRequest{
+	res, desiredErr := migrate.RunDesired(t.Context(), runPool, migrate.DesiredRequest{
 		Schema: schema,
 		Desired: parseDesired(t, `CREATE TABLE orders (
 			id   bigint PRIMARY KEY,
@@ -274,8 +383,8 @@ func assertStopsBeforeAnyStatement(t *testing.T, d twoDatabases, runPool *pgxpoo
 			note text
 		)`),
 	}, desiredOpts)
-	require.Error(t, err)
-	assert.NotErrorAs(t, err, &mismatch)
+	require.Error(t, desiredErr)
+	assert.NotErrorAs(t, desiredErr, &mismatch)
 	assert.Equal(t, verdict.OutcomeFailed, res.Outcome)
 	assert.Empty(t, res.Verdicts, "no statement was attempted")
 
@@ -286,6 +395,7 @@ func assertStopsBeforeAnyStatement(t *testing.T, d twoDatabases, runPool *pgxpoo
 		 WHERE table_schema = $1 AND table_name = 'orders' AND column_name = 'note')`, schema).Scan(&hasNote))
 	assert.False(t, hasNote, "the native statement ahead of the retype did not run")
 	assert.False(t, hasEngineSchema(t, d.poolURL), "no checkpoint row was written")
+	return []error{runErr, desiredErr}
 }
 
 // databaseName returns the database a URL-form DSN names.

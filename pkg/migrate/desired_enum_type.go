@@ -56,7 +56,7 @@ func RunDesiredEnumType(ctx context.Context, pool *pgxpool.Pool, req EnumTypeReq
 		return diffplan.PlanEnumType(ctx, pool, req.Schema, req.Desired)
 	}
 	report, err := replan(ctx)
-	if ref, ok := desiredPlanRefusal(err); ok {
+	if ref, ok := desiredRunRefusal(err); ok {
 		return DesiredResult{}.refused(ref, fmt.Sprintf("%v; nothing was planned or executed", err)), nil
 	}
 	if err != nil {

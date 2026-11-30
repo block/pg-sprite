@@ -3,9 +3,21 @@ package migrate
 import (
 	"errors"
 
+	"github.com/block/pg-sprite/pkg/preflight"
 	"github.com/block/pg-sprite/pkg/schemadiff"
 	"github.com/block/pg-sprite/pkg/verdict"
 )
+
+// desiredRunRefusal classifies a planning error that refuses a desired-state
+// run before anything executes: a role that lacks the access planning needs,
+// such as CREATE on the database for the scratch schema, or a refusal of the
+// file itself. ok is false for every other error.
+func desiredRunRefusal(err error) (verdict.Refusal, bool) {
+	if _, ok := errors.AsType[*preflight.PrivilegeError](err); ok {
+		return insufficientPrivilegesRefusal(), true
+	}
+	return desiredPlanRefusal(err)
+}
 
 // desiredPlanRefusal classifies a planning error that refuses a desired
 // file before anything executes: a table shape the planner cannot build, or
@@ -57,7 +69,7 @@ func unsupportedChangeRefusal(err error) (verdict.Refusal, bool) {
 // planner does not construct.
 func unsupportedCauseRefusal(cause schemadiff.UnsupportedCause) (verdict.Refusal, bool) {
 	switch cause {
-	case schemadiff.CauseStorageParameters, schemadiff.CauseColumnStorage, schemadiff.CauseIdentitySequence,
+	case schemadiff.CauseStorageParameters, schemadiff.CauseColumnStorage, schemadiff.CauseIdentitySequence, schemadiff.CauseSerialSequenceType,
 		schemadiff.CauseEnumTypeMissing, schemadiff.CauseEnumValueRemoved:
 		return verdict.NoOnlineSafetyProblem(verdict.ReasonUnsupportedStatement, verdict.OwnerDirectOperator), true
 	case schemadiff.CauseEnumValueReordered, schemadiff.CauseReplacementIndexName, schemadiff.CauseReferencedIndex,

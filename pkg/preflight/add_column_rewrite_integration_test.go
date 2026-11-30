@@ -37,7 +37,10 @@ type rewriteFixture struct {
 
 func newRewriteFixture(t *testing.T) rewriteFixture {
 	t.Helper()
-	dsn := testutil.StartPostgres(t)
+	// A database of its own: the probe gives up on any catalog lock it
+	// cannot take at once, and other packages' tests churn the catalogs
+	// of the shared one.
+	dsn := testutil.NewDatabase(t, testutil.StartPostgres(t))
 	pool, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: dsn})
 	require.NoError(t, err)
 	t.Cleanup(pool.Close)
@@ -260,17 +263,23 @@ func TestAddColumnRewritesAsTheServerDecides(t *testing.T) {
 	}
 }
 
-// A default that counts the target table's rows is evaluated once, so the
+// A default that reads the target table's rows is evaluated once, so the
 // probe sees no rewrite, but that one evaluation reads the whole table
 // under the statement's ACCESS EXCLUSIVE lock. The proof marks it as
-// running user code, so the column is never taken as catalog-only.
+// running user code, so the column is never taken as catalog-only, whether
+// a user's function reads the table or a built-in such as table_to_xml,
+// which is STABLE and so stored rather than computed per row.
 func TestAddColumnRewritesMarksADefaultThatReadsTheTable(t *testing.T) {
 	f := newRewriteFixture(t)
 
-	proofs := f.prove(t, `ALTER TABLE %[1]s.t ADD COLUMN counted bigint DEFAULT %[1]s.row_count()`)
-	assert.Equal(t, map[string]statement.AddColumnProof{
-		"counted": statement.AddColumnInPlaceRunsUserCode,
-	}, proofs)
+	for column, alter := range map[string]string{
+		"counted":  `ALTER TABLE %[1]s.t ADD COLUMN counted bigint DEFAULT %[1]s.row_count()`,
+		"snapshot": `ALTER TABLE %[1]s.t ADD COLUMN snapshot xml DEFAULT table_to_xml('%[1]s.t'::regclass, true, false, '')`,
+	} {
+		assert.Equal(t, map[string]statement.AddColumnProof{
+			column: statement.AddColumnInPlaceRunsUserCode,
+		}, f.prove(t, alter))
+	}
 }
 
 // A statement adding several columns is proved one column at a time, and

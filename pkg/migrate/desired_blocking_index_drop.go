@@ -106,7 +106,9 @@ func partitionedIndexDropDetail(report plan.Report, i int, ps plan.Statement) st
 // partitioned table's index, statement ps of an admitted plan at the given
 // step: the plain DROP INDEX the plan discloses, in one engine-owned
 // transaction under the run's brief budgets, after the executor reads the
-// index again under the table's lock. A commit is the
+// index again under the table's lock. The old index of a replaced index is
+// dropped only while its replacement is still valid with the definition the
+// plan built, read under the same lock. A commit is the
 // executed-without-online-safety verdict carrying the accepted refusal; an
 // exhausted lock budget and a drop the executor will not run are refusals,
 // with nothing dropped; every other failure is a failed verdict and an
@@ -132,7 +134,12 @@ func dropPlannedPartitionedIndex(ctx context.Context, pool *pgxpool.Pool, report
 	auditAcceptBlocking(opts.audit(), st, table, proof, budget)
 
 	opts.startStep(step, ps.SQL)
-	rep, err := executor.ExecuteBlockingPartitionedIndexDrop(ctx, pool, report.Schema, report.Table, index, definition, budget)
+	var rep executor.BlockingIndexDrop
+	if ps.Replacement != nil {
+		rep, err = executor.ExecuteReplacedBlockingPartitionedIndexDrop(ctx, pool, report.Schema, report.Table, index, definition, *ps.Replacement, budget)
+	} else {
+		rep, err = executor.ExecuteBlockingPartitionedIndexDrop(ctx, pool, report.Schema, report.Table, index, definition, budget)
+	}
 	logger := opts.logger()
 	base := verdict.Verdict{Statement: ps.SQL, Table: table, AllowedDestructive: true}
 	if errors.Is(err, executor.ErrUnsupportedAcceptedBlocking) {
@@ -194,6 +201,9 @@ func plannedBlockingIndexDrop(report plan.Report, ps plan.Statement, st statemen
 		return "", "", fmt.Errorf("%w: planned blocking drop %q carries no definition of index %s",
 			executor.ErrInvariantViolation, ps.SQL, rel.Name)
 	}
+	if err := checkPlannedReplacement(ps); err != nil {
+		return "", "", err
+	}
 	if ps.Execution != planner.ExecutionBlockingIndexDrop || len(ps.ExecSQL) != 1 || ps.ExecSQL[0] != ps.SQL {
 		return "", "", fmt.Errorf("%w: planned blocking drop %q does not run as itself with the blocking-index-drop execution",
 			executor.ErrInvariantViolation, ps.SQL)
@@ -208,6 +218,9 @@ func blockingIndexDropFailureDetail(err error, table, index string) string {
 	switch {
 	case errors.Is(err, executor.ErrDroppedIndexDrift):
 		return fmt.Sprintf("the index changed since the plan was derived, so nothing was dropped on %s; re-plan and review the new plan", table)
+	case errors.Is(err, executor.ErrReplacementIndexDrift):
+		return fmt.Sprintf("the index built to replace %s changed since the plan was derived, so nothing was dropped on %s and %s still enforces its definition; "+
+			"re-plan, which builds %s_new again when it is gone and resumes its build when it is invalid with the desired definition", index, table, index, index)
 	case errors.As(err, new(*executor.BlockingOutcomeUnknownError)):
 		return fmt.Sprintf("outcome unknown: the connection or the caller's context ended after DROP INDEX %s was submitted, "+
 			"so whether it committed cannot be established from the client — inspect the indexes of %s before retrying", index, table)

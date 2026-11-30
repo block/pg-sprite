@@ -28,6 +28,11 @@ import (
 type stoppedRun struct {
 	cp    checkpoint.Checkpoint
 	found bool
+	// fenced, for a run that blocked writes, says that the catalog shows
+	// its write fence standing (stoppedFenceStands); a row whose table was
+	// dropped and created again, or whose fence was dropped or disabled by
+	// hand, has none, and the table takes writes.
+	fenced bool
 	// unjudged, when set, says why the table has a run this engine cannot
 	// judge: its row cannot be read or is not one this engine understands,
 	// and the run's shadow or retained source stands in the catalog. Such
@@ -42,7 +47,9 @@ type stoppedRun struct {
 // hold the table's lock, it is a forecast, which a Runner judges again
 // under the lock; [RunRowSecurity] reads it while it holds the lock. No
 // table (a statement that names none), no row, no
-// checkpoint store, and a terminal row are no stopped run. A row the read
+// checkpoint store, and a terminal row are no stopped run. For a run that
+// blocked writes it reads, from the catalog, whether its fence stands. A
+// row the read
 // cannot judge — the store refuses this role (42501), the store was shaped
 // by an older engine, or the row is in another format or a phase this
 // engine does not know — is a stopped run exactly when the catalog, which
@@ -61,7 +68,7 @@ func findStoppedRun(ctx context.Context, pool *pgxpool.Pool, schema, table strin
 	cp, err := store.Inspect(ctx, schema, table)
 	switch {
 	case err == nil:
-		return stoppedRun{cp: cp, found: !cp.Phase.Terminal()}, nil
+		return judgedRun(ctx, pool, schema, table, cp)
 	case errors.Is(err, checkpoint.ErrNotFound), errors.Is(err, checkpoint.ErrTableMissing):
 		return stoppedRun{}, nil
 	case errors.Is(err, checkpoint.ErrTableBehind):
@@ -75,6 +82,34 @@ func findStoppedRun(ctx context.Context, pool *pgxpool.Pool, schema, table strin
 	return stoppedRun{}, fmt.Errorf("look for a stopped copy-and-swap run on %s.%s: %w", schema, table, err)
 }
 
+// judgedRun is the stopped run a readable row cp of schema.table records,
+// with whether the fence of a run that blocked writes stands.
+func judgedRun(ctx context.Context, pool *pgxpool.Pool, schema, table string, cp checkpoint.Checkpoint) (stoppedRun, error) {
+	s := stoppedRun{cp: cp, found: !cp.Phase.Terminal()}
+	if !s.stoppedBlockingWrites() {
+		return s, nil
+	}
+	fenced, err := stoppedFenceStands(ctx, pool, schema, table, cp.Phase)
+	if err != nil {
+		return stoppedRun{}, err
+	}
+	s.fenced = fenced
+	return s, nil
+}
+
+// leftoverRelationSQL reports whether a relation bears the name $2 in the
+// schema $1. It reads pg_class and pg_namespace by name, which every role
+// may read, rather than resolving the name, which needs USAGE on the
+// schema: a role that creates a table as its owner, through SET ROLE, may
+// have none of its own. Every catalog name is qualified (CO-9).
+const leftoverRelationSQL = `
+SELECT EXISTS (
+	SELECT 1
+	FROM pg_catalog.pg_class c
+	JOIN pg_catalog.pg_namespace n ON n.oid OPERATOR(pg_catalog.=) c.relnamespace
+	WHERE n.nspname OPERATOR(pg_catalog.=) $1
+	  AND c.relname OPERATOR(pg_catalog.=) $2)`
+
 // unjudgedRun looks in the catalog for the relations a copy-and-swap run
 // of schema.table leaves standing until it is finished or discarded — its
 // shadow before the swap, the retained source after it — and reports an
@@ -83,8 +118,7 @@ func findStoppedRun(ctx context.Context, pool *pgxpool.Pool, schema, table strin
 func unjudgedRun(ctx context.Context, pool *pgxpool.Pool, schema, table, reason string) (stoppedRun, error) {
 	for _, name := range []string{schemachange.ShadowName(schema, table), schemachange.OldName(schema, table)} {
 		var exists bool
-		if err := pool.QueryRow(ctx, `SELECT pg_catalog.to_regclass($1) IS NOT NULL`,
-			pgx.Identifier{schema, name}.Sanitize()).Scan(&exists); err != nil {
+		if err := pool.QueryRow(ctx, leftoverRelationSQL, schema, name).Scan(&exists); err != nil {
 			return stoppedRun{}, fmt.Errorf("look for a stopped copy-and-swap run's %s on %s.%s: %w", name, schema, table, err)
 		}
 		if exists {
@@ -101,7 +135,8 @@ func (s stoppedRun) standing() bool {
 
 // stoppedBlockingWrites reports whether the stopped run blocked the
 // table's writes: its row names neither a slot nor a publication, as a
-// quiesced run's never does, so its write fence stands.
+// quiesced run's never does. Whether its write fence still stands is
+// fenced.
 func (s stoppedRun) stoppedBlockingWrites() bool {
 	return s.found && s.cp.SlotName == "" && s.cp.PublicationName == ""
 }
@@ -169,7 +204,7 @@ func refuseOverStoppedRun(ctx context.Context, pool *pgxpool.Pool, st statement.
 func copySwapRunStoppedVerdict(st statement.Statement, table string, s stoppedRun, restartable bool) verdict.Verdict {
 	v := refusedVerdict(st, copySwapRunStoppedRefusal(), stoppedRunDetail(table, s, restartable)+"; nothing was executed")
 	v.Table = table
-	v.WritesBlocked = s.stoppedBlockingWrites()
+	v.WritesBlocked = s.fenced
 	return v
 }
 
@@ -178,7 +213,7 @@ func copySwapRunStoppedVerdict(st statement.Statement, table string, s stoppedRu
 // discard only before the run's cutover, whose swap may have committed and
 // which neither undoes. A run that blocked the table's writes is finished
 // only by a run that blocks them too, so its statement is named with the
-// acknowledgement, and the detail says its fence stands. The detail is
+// acknowledgement, and the detail says whether its fence stands. The detail is
 // written for the CLI operator and names CLI flags and commands, as
 // copySwapStoppedRemedy's does; a library host routes on the verdict's
 // cause, and its restart acknowledgement is CopySwapOptions.Restart with
@@ -205,29 +240,25 @@ func stoppedRunDetail(table string, s stoppedRun, restartable bool) string {
 		detail += fmt.Sprintf(", or abandon the stopped run without running its change with pg-sprite discard %s, then run this one", table)
 	}
 	if s.stoppedBlockingWrites() {
-		fenced := "the source stays fenced"
-		if pastSwap {
-			fenced = "the source, or after a committed swap its retained copy, stays fenced"
-		}
-		detail += fmt.Sprintf("; until then %s and every write to it fails with SQLSTATE %s", fenced, schemachange.WriteFenceSQLState)
+		detail += "; " + stoppedFenceClause(s.fenced, pastSwap)
 	}
 	return detail
 }
 
 // AdmitStoppedRun is the dry run's forecast of the check [Run] makes once
 // it has routed st: a copy-and-swap run stopped on st's table schema.table
-// refuses any statement but its own, with the verdict Run gives. A dry run
-// carries no restart acknowledgement, so none lifts the refusal. A
-// statement with no table, such as an ALTER TYPE ... ADD VALUE, meets no
-// stopped run. The row is read without the table's lock, as Run reads it.
-// An unqualified st's verdict names the statement the way Run's does,
-// qualified with schema.
-func AdmitStoppedRun(ctx context.Context, pool *pgxpool.Pool, st statement.Statement, schema, table string) (verdict.Verdict, bool, error) {
+// refuses any statement but its own, with the verdict Run gives. opts are
+// the run's options: under its restart acknowledgement Run discards the
+// stopped run instead, so neither refuses. A statement with no table, such
+// as an ALTER TYPE ... ADD VALUE, meets no stopped run. The row is read
+// without the table's lock, as Run reads it. An unqualified st's verdict
+// names the statement the way Run's does, qualified with schema.
+func AdmitStoppedRun(ctx context.Context, pool *pgxpool.Pool, st statement.Statement, schema, table string, opts Options) (verdict.Verdict, bool, error) {
 	stopped, err := findStoppedRun(ctx, pool, schema, table)
 	if err != nil {
 		return verdict.Verdict{}, false, err
 	}
-	if !stopped.blocks(st, Options{}) {
+	if !stopped.blocks(st, opts) {
 		return verdict.Verdict{}, false, nil
 	}
 	target := st
@@ -245,12 +276,13 @@ func AdmitStoppedRun(ctx context.Context, pool *pgxpool.Pool, st statement.State
 // statement is not the stopped run's own is refused as the run refuses it
 // when that statement meets the stopped run, with the statement's verdict.
 // A plan whose first statement is the stopped one resumes the run and is
-// not refused, and so is a plan that creates the table, which the run
-// sends down its create path. Call it once a non-empty plan is admitted,
-// as the run reaches its first statement only then.
+// not refused. A plan that creates the table is refused as the run's
+// create path refuses it over a run stopped on a table of that name. Call
+// it once a non-empty plan is admitted, as the run reaches its first
+// statement only then.
 func AdmitPlanStoppedRun(ctx context.Context, pool *pgxpool.Pool, report plan.Report) (DesiredResult, bool, error) {
 	if report.TableExists != nil && !*report.TableExists {
-		return DesiredResult{}, false, nil
+		return refuseCreateOverStoppedRun(ctx, pool, report)
 	}
 	if len(report.Statements) == 0 {
 		return refuseEmptyPlanOverStoppedRun(ctx, pool, report)
@@ -276,12 +308,13 @@ func AdmitPlanStoppedRun(ctx context.Context, pool *pgxpool.Pool, report plan.Re
 }
 
 // AdmitRowSecurityStoppedRun is the dry run's forecast of the check
-// [RunRowSecurity] and [RunReviewedRowSecurity] make for a desired file's
-// row security change on schema.table, which runs in one transaction of
-// its own: no statement of a stopped copy-and-swap run is among its
-// changes, so a run stopped on the table refuses it, and nothing runs. The
-// row is read without the table's lock; the run reads it again under the
-// lock.
+// [RunRowSecurity], [RunReviewedRowSecurity], and
+// [RunReviewedCreateWithRowSecurity] make for a desired file's row security
+// change on schema.table, which runs in one transaction of its own, the
+// table's create included: no statement of a stopped copy-and-swap run is
+// among its changes, so a run stopped on the table refuses it, and nothing
+// runs. The row is read without the table's lock; the run reads it again
+// under the lock.
 func AdmitRowSecurityStoppedRun(ctx context.Context, pool *pgxpool.Pool, schema, table string) (verdict.Verdict, bool, error) {
 	stopped, err := findStoppedRun(ctx, pool, schema, table)
 	if err != nil {
@@ -317,6 +350,61 @@ func refuseEmptyPlanOverStoppedRun(ctx context.Context, pool *pgxpool.Pool, repo
 		desiredRunStoppedDetail("the live table matches the desired schema", report.Schema, report.Table, stopped)), true, nil
 }
 
+// refuseCreateOverStoppedRun refuses a desired plan that creates its table
+// while a copy-and-swap run on a table of that name is stopped: the run's
+// source was dropped and its row, its shadow or retained source, and any
+// slot stayed. They describe the dropped table, not the one the plan
+// creates, so a table created beside them would meet that run's row on
+// its first copy-and-swap run. [RunRowSecurity] refuses its own create
+// over the same row.
+func refuseCreateOverStoppedRun(ctx context.Context, pool *pgxpool.Pool, report plan.Report) (DesiredResult, bool, error) {
+	stopped, err := findStoppedRun(ctx, pool, report.Schema, report.Table)
+	if err != nil {
+		return DesiredResult{}, false, err
+	}
+	if !stopped.standing() {
+		return DesiredResult{}, false, nil
+	}
+	return DesiredResult{Plan: report}.refused(copySwapRunStoppedRefusal(),
+		createOverStoppedRunDetail(report.Schema, report.Table, stopped)), true, nil
+}
+
+// createOverStoppedRunDetail is the refusal detail for a plan that creates
+// schema.table over the stopped run, with what removes the run: its table
+// is gone, so a discard takes it by the table's name.
+func createOverStoppedRunDetail(schema, table string, s stoppedRun) string {
+	target := schema + "." + table
+	lead := fmt.Sprintf("the plan creates %s, but a copy-and-swap run of %q on a table of that name stopped in phase %s "+
+		"and its checkpoint row still stands", target, s.cp.Statement, s.cp.Phase)
+	if s.unjudged != "" {
+		lead = fmt.Sprintf("the plan creates %s, but a copy-and-swap run on a table of that name left %s standing, "+
+			"and this pg-sprite cannot judge it: %s", target, s.leftover, s.unjudged)
+	}
+	return fmt.Sprintf("%s; that run describes the dropped table, and a table created beside it would meet its row; %s; "+
+		"then run the plan again; nothing was executed", lead, goneTableRemedy(schema, table, s))
+}
+
+// goneTableRemedy says how to remove the stopped run s on schema.table, a
+// table no longer there. A discard takes it by the table's name, except a
+// cutover row, whose swap no table is left to judge: its retained source
+// may be the only copy of the rows, so the operator reads the catalog and
+// removes the run by hand.
+func goneTableRemedy(schema, table string, s stoppedRun) string {
+	target := schema + "." + table
+	shadow := pgx.Identifier{schema, schemachange.ShadowName(schema, table)}.Sanitize()
+	old := pgx.Identifier{schema, schemachange.OldName(schema, table)}.Sanitize()
+	if s.found && s.cp.Phase == checkpoint.PhaseCutover {
+		return fmt.Sprintf("pg-sprite discard refuses this run, since no table is left to say whether its swap committed: "+
+			"when it did, %s is the table's rows before the change, and the only copy left, so keep it (rename it out of the way) "+
+			"or drop it once it is not wanted; with no run in flight, drop %s if it stands, delete the row for %s from "+
+			"pgsprite.pgsprite_checkpoint, and run pg-sprite reap (Store.ReapOrphanSlots) for the run's slot, if it has one",
+			old, shadow, target)
+	}
+	return fmt.Sprintf("run pg-sprite discard %s (Runner.DiscardGone) to drop what the run left: its row, %s, and its slot "+
+		"and publication, if it has them; %s may be the last copy of the rows the run copied, so rename it first to keep them",
+		target, shadow, shadow)
+}
+
 // desiredRunStoppedDetail is the declarative door's refusal detail for a
 // change it runs without a statement of the stopped run — an empty plan, or
 // a row security change — while a copy-and-swap run on the table is
@@ -330,7 +418,12 @@ func desiredRunStoppedDetail(lead, schema, table string, s stoppedRun) string {
 	if s.stoppedBlockingWrites() {
 		flags = fmt.Sprintf("migrate --alter, --copy-and-swap, and --block-writes %s.%s", schema, table)
 	}
+	discard := fmt.Sprintf(", or pg-sprite discard %s.%s to drop what it left without running it, "+
+		"which also clears a run whose table was dropped since", schema, table)
+	if s.cp.Phase == checkpoint.PhaseCutover {
+		discard = ""
+	}
 	return fmt.Sprintf("%s, but a copy-and-swap run of %q on %s.%s stopped in phase %s; "+
-		"run that statement again with %s to finish it; nothing was executed",
-		lead, s.cp.Statement, schema, table, s.cp.Phase, flags)
+		"run that statement again with %s to finish it%s; nothing was executed",
+		lead, s.cp.Statement, schema, table, s.cp.Phase, flags, discard)
 }

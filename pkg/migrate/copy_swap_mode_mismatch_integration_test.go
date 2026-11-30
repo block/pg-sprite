@@ -112,7 +112,7 @@ func TestBlockWritesRunStoppedMidCopyNamesTheWayOut(t *testing.T) {
 		"finish the stopped run by running this statement with migrate --alter, --copy-and-swap, and --block-writes %[1]s "+
 		"(migrate.Run with CopySwapOptions.BlockWrites; desired-state execution takes no block-writes acknowledgement), "+
 		"or abandon it with pg-sprite discard %[1]s (schemachange.Runner.Discard); "+
-		"until then the source stays fenced and every write to it fails with SQLSTATE 55006; nothing was executed", table),
+		"until then the source stays fenced and every application write to it fails with SQLSTATE 55006; nothing was executed", table),
 		v.Detail, "the detail names the flag to add and the command that abandons the run")
 	assert.Equal(t, checkpoint.PhaseCopying, f.inspectRow(t).Phase, "the refused run leaves the row as it found it")
 	var slots int

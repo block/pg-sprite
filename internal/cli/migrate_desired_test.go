@@ -144,3 +144,47 @@ func TestDesiredTextSummaryShowsAWholeRunRefusalsClass(t *testing.T) {
 	require.NoError(t, writeDesiredSummary(&out, palette{}, executed))
 	assert.Equal(t, "executed-natively: converged\n", out.String())
 }
+
+func TestMigrateAlterRejectsForeignKeySchemaFlag(t *testing.T) {
+	root := New("test")
+	parser, err := kong.New(root, kong.Vars{"version": "test"})
+	require.NoError(t, err)
+	_, err = parser.Parse([]string{"migrate", "--url", "postgres://localhost/test", "--alter", "ALTER TABLE documents ADD COLUMN body text", "--foreign-key-schema", "auth"})
+	require.EqualError(t, err, "migrate: --foreign-key-schema requires --desired; --alter runs a qualified reference as written")
+}
+
+// --foreign-key-schema is refused before connecting for a desired file that
+// cannot declare a foreign key, rather than ignored; the port refuses every
+// connection, so reaching it would fail differently.
+func TestDesiredFileWithoutForeignKeysRefusesForeignKeySchema(t *testing.T) {
+	for name, tc := range map[string]struct{ sql, want string }{
+		"enum type": {
+			sql:  "CREATE TYPE mood AS ENUM ('happy', 'sad');",
+			want: "--foreign-key-schema does not apply to an enum type file, which declares no foreign key",
+		},
+		"row security": {
+			sql: `CREATE TABLE documents (id int PRIMARY KEY);
+ ALTER TABLE documents ENABLE ROW LEVEL SECURITY;`,
+			want: "--foreign-key-schema does not apply to a file that declares row security, which may not declare a foreign key",
+		},
+	} {
+		t.Run("migrate "+name, func(t *testing.T) {
+			var out strings.Builder
+			err := desiredCommand(t, "postgres://localhost:1/test", "public", tc.sql, "--foreign-key-schema", "auth").run(t.Context(), &out)
+			require.EqualError(t, err, tc.want)
+			assert.Empty(t, out.String())
+		})
+		t.Run("diff "+name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "schema.sql")
+			require.NoError(t, os.WriteFile(path, []byte(tc.sql), 0600))
+			root := New("test")
+			parser, err := kong.New(root, kong.Vars{"version": "test"})
+			require.NoError(t, err)
+			_, err = parser.Parse([]string{"diff", "--url", "postgres://localhost:1/test", "--desired", path, "--foreign-key-schema", "auth"})
+			require.NoError(t, err)
+			var out strings.Builder
+			require.EqualError(t, root.Diff.run(t.Context(), &out), tc.want)
+			assert.Empty(t, out.String())
+		})
+	}
+}

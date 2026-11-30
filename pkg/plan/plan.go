@@ -92,7 +92,14 @@ import (
 // kind of foreign-key drop a declarative-foreign-key refusal is.
 // Version 37 added the published-without-key create-shape cause.
 // Version 38 added the statement-level lookups_kept_by field.
-const FormatVersion = 38
+// Version 39 added the stops_subscriptions and may_stall_subscriptions
+// decision fields.
+// Version 40 added the replicating_publications and replication_slots
+// decision fields.
+// Version 41 added the trigger_reads and unchecked_triggers decision fields.
+// Version 42 added the catalog_only_steps decision field and widened
+// proven_catalog_only to every shape the server proves.
+const FormatVersion = 42
 
 // Source identifies which front door derived the plan.
 type Source string

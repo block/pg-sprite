@@ -149,8 +149,8 @@ func readSwappedTable(ctx context.Context, tx pgx.Tx, expected Proof) (SwappedTa
 		liveOID:    liveOID,
 		oldOID:     oldOID,
 		owner:      expected.Fidelity.Owner,
-		indexes:    pairByDerivedName(DependentIndex, schema, table, indexNames(oldIndexes), indexNames(liveIndexes)),
-		statistics: pairByDerivedName(DependentStatistics, schema, table, dependentNames(oldStatistics), dependentNames(liveStatistics)),
+		indexes:    pairByDerivedName(DependentIndex, schema, table, indexesByName(oldIndexes), indexesByName(liveIndexes)),
+		statistics: pairByDerivedName(DependentStatistics, schema, table, oldStatistics, liveStatistics),
 		sequences:  sequences,
 		identities: identities,
 	}, nil
@@ -331,30 +331,31 @@ func confirmHandoff(expected Proof, live []IdentityColumn) error {
 // table carries that derived name. A live dependent with no such partner
 // kept its shadow-derived name; an old-table dependent with no such
 // partner is listed under the derived name it bears, since the hash the
-// name was derived from has no inverse. The live order decides the pair
-// order.
-func pairByDerivedName(kind DependentKind, schema, table string, old, live []string) DependentPairing {
-	unpairedOld := make(map[string]bool, len(old))
-	for _, name := range old {
-		unpairedOld[name] = true
+// name was derived from has no inverse. An extended-statistics object pairs
+// only within its own schema, where the swap left both partners. The live
+// order decides the pair order.
+func pairByDerivedName(kind DependentKind, schema, table string, old, live []dependent) DependentPairing {
+	unpairedOld := make(map[dependent]bool, len(old))
+	for _, d := range old {
+		unpairedOld[dependent{schema: d.schema, name: d.name}] = true
 	}
 	pairing := DependentPairing{
 		Pairs:          []DependentPair{},
 		UnpairedSource: []string{},
 		UnpairedShadow: []string{},
 	}
-	for _, name := range live {
-		derived := OldDependentName(schema, table, name)
+	for _, d := range live {
+		derived := dependent{schema: d.schema, name: OldDependentName(schema, table, d.name)}
 		if !unpairedOld[derived] {
-			pairing.UnpairedShadow = append(pairing.UnpairedShadow, name)
+			pairing.UnpairedShadow = append(pairing.UnpairedShadow, d.name)
 			continue
 		}
-		pairing.Pairs = append(pairing.Pairs, DependentPair{Kind: kind, SourceName: name})
+		pairing.Pairs = append(pairing.Pairs, DependentPair{Kind: kind, Schema: d.schema, SourceName: d.name})
 		delete(unpairedOld, derived)
 	}
-	for _, name := range old {
-		if unpairedOld[name] {
-			pairing.UnpairedSource = append(pairing.UnpairedSource, name)
+	for _, d := range old {
+		if unpairedOld[dependent{schema: d.schema, name: d.name}] {
+			pairing.UnpairedSource = append(pairing.UnpairedSource, d.name)
 		}
 	}
 	return pairing
