@@ -8,6 +8,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/block/pg-sprite/pkg/dbconn"
+	"github.com/block/pg-sprite/pkg/executor"
 	"github.com/block/pg-sprite/pkg/preflight"
 )
 
@@ -66,6 +67,12 @@ func swapInTx(ctx context.Context, tx pgx.Tx, lock *dbconn.TableLockSession, rea
 		return SwappedTable{}, err
 	}
 	if err := confirmTableLock(ctx, tx, lock); err != nil {
+		return SwappedTable{}, err
+	}
+	// INV: LK-2 — a swap whose commit would wait for a missing synchronous
+	// standby is refused before the lock, since PostgreSQL keeps waiting
+	// through every budget and the lock would block the source's reads.
+	if err := executor.RefuseCommitWaitingOnMissingStandby(ctx, tx); err != nil {
 		return SwappedTable{}, err
 	}
 	if err := lockForSwap(ctx, tx, built); err != nil {

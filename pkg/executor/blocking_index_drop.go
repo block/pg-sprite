@@ -106,6 +106,12 @@ func executeBlockingPartitionedIndexDrop(ctx context.Context, pool *pgxpool.Pool
 	if _, err := tx.Exec(ctx, settings); err != nil {
 		return BlockingIndexDrop{}, fmt.Errorf("set the blocking drop budgets: %w", err)
 	}
+	// INV: LK-2 — a commit that would wait for a missing synchronous
+	// standby is refused before the lock, since PostgreSQL keeps waiting
+	// through every budget and the lock would block the table's reads.
+	if err := RefuseCommitWaitingOnMissingStandby(ctx, tx); err != nil {
+		return BlockingIndexDrop{}, err
+	}
 	// The index is read under the search_path the plan's definition was read
 	// under, the schema then public, so an expression's function or an
 	// operator class in the schema prints alike in both reads.

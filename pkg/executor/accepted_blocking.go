@@ -138,6 +138,12 @@ func executeAcceptedBlocking(ctx context.Context, pool *pgxpool.Pool, sql string
 	if _, err := tx.Exec(ctx, settings); err != nil {
 		return BlockingReport{}, fmt.Errorf("set accepted blocking budgets: %w", err)
 	}
+	// INV: LK-2 — a commit that would wait for a missing synchronous
+	// standby is refused before the lock, since PostgreSQL keeps waiting
+	// through every budget and the lock would block the table's reads.
+	if err := RefuseCommitWaitingOnMissingStandby(ctx, tx); err != nil {
+		return BlockingReport{}, err
+	}
 	if table != nil {
 		// INV: AB-2 — the acknowledged table's lock is requested on its own,
 		// before the DDL, so every way the wait can end — lock_timeout, a

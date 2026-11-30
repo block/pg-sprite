@@ -141,6 +141,12 @@ func dropTableAttempt(ctx context.Context, pool *pgxpool.Pool, schema, table, de
 	if _, err := tx.Exec(ctx, setBudgets); err != nil {
 		return fmt.Errorf("set the budgets of the drop of %s: %w", target, err)
 	}
+	// INV: LK-2 — a commit that would wait for a missing synchronous
+	// standby is refused before the lock, since PostgreSQL keeps waiting
+	// through every budget and the lock would block the table's reads.
+	if err := RefuseCommitWaitingOnMissingStandby(ctx, tx); err != nil {
+		return err
+	}
 	if err := refuseNonTableBeforeLock(ctx, tx, schema, table, target, b); err != nil {
 		return err
 	}
