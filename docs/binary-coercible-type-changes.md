@@ -491,9 +491,10 @@ and an inheritance child's index are kept, as on a plain table. So on a parent t
 relabels only a column that no partitioned index reads, as a key, in an expression, or in a
 predicate, whether the index stands alone or backs a constraint. It reads those indexes off
 the live parent, takes the rewrite route for a column one of them reads, and takes it marked
-unverified when they were not read. The rewrite route refuses a partitioned parent
-(`copy-and-swap-refused`, cause `copy-and-swap-partitioned`), so such a change is refused
-with nothing executed. A foreign key on the column does not change the decision: it is
+unverified when they were not read. The change is refused with `copy-and-swap-refused` and
+nothing executed: cause `copy-and-swap-not-enabled` while the run has not opened the
+copy-and-swap route, the default, and `copy-and-swap-partitioned` once it has, since that
+route refuses a partitioned parent. A foreign key on the column does not change the decision: it is
 re-created without a scan, on a parent as on a plain table.
 
 The `timestamp ↔ timestamptz` rule reads two facts off the live database: the session

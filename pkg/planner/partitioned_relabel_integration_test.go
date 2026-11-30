@@ -38,6 +38,9 @@ func TestRelabelOnAPartitionedParentMatchesTheServer(t *testing.T) {
 		index    string
 		route    planner.Route
 		rebuilds bool
+		// subPartitioned makes orders_2026 a partitioned table with one
+		// partition of its own.
+		subPartitioned bool
 	}{
 		{
 			name:  "no index reads the column",
@@ -75,10 +78,25 @@ func TestRelabelOnAPartitionedParentMatchesTheServer(t *testing.T) {
 			index: "CREATE INDEX orders_2026_note_idx ON %[1]s.orders_2026 (note)",
 			route: planner.RouteNative,
 		},
+		{
+			// A partitioned partition's own partitioned index is attached to
+			// nothing on orders, yet the change reaches it through the tree.
+			name:           "a sub-partition's own partitioned index",
+			index:          "CREATE INDEX orders_2026_note_idx ON %[1]s.orders_2026 (note)",
+			route:          planner.RouteCopyAndSwap,
+			rebuilds:       true,
+			subPartitioned: true,
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			schema := testutil.NewSchema(t, pool)
+			sub := ""
+			if tc.subPartitioned {
+				sub = fmt.Sprintf(` PARTITION BY RANGE (id);
+				CREATE TABLE %[1]s.orders_2026_all PARTITION OF %[1]s.orders_2026
+				    FOR VALUES FROM (MINVALUE) TO (MAXVALUE)`, pgx.Identifier{schema}.Sanitize())
+			}
 			_, err := pool.Exec(t.Context(), fmt.Sprintf(`
 				CREATE TABLE %[1]s.orders (
 				    id   bigint NOT NULL,
@@ -86,12 +104,12 @@ func TestRelabelOnAPartitionedParentMatchesTheServer(t *testing.T) {
 				    note varchar(10)
 				) PARTITION BY RANGE (day);
 				CREATE TABLE %[1]s.orders_2026 PARTITION OF %[1]s.orders
-				    FOR VALUES FROM ('2026-01-01') TO ('2027-01-01');
+				    FOR VALUES FROM ('2026-01-01') TO ('2027-01-01')%[2]s;
 				CREATE TABLE %[1]s.orders_2027 PARTITION OF %[1]s.orders
 				    FOR VALUES FROM ('2027-01-01') TO ('2028-01-01');
 				INSERT INTO %[1]s.orders
 				SELECT g, DATE '2026-01-01' + (g %% 700), 'n' || g FROM generate_series(1, 500) g`,
-				pgx.Identifier{schema}.Sanitize()))
+				pgx.Identifier{schema}.Sanitize(), sub))
 			require.NoError(t, err)
 			if tc.index != "" {
 				_, err = pool.Exec(t.Context(), fmt.Sprintf(tc.index, pgx.Identifier{schema}.Sanitize()))

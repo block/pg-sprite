@@ -95,6 +95,58 @@ func TestClassifySetTablespaceOnAPartitionedParentIsMetadataOnly(t *testing.T) {
 	assert.False(t, heap.Decisions[0].Unverified, "a heap read live is a proven move")
 }
 
+// Widening a varchar relabels the column in place, but on a partitioned
+// parent it rebuilds every partition's index attached to a partitioned
+// index that reads the column, so only a parent whose partitioned indexes
+// were read and do not read the column keeps the native route. A parent
+// whose partitioned indexes were not read fails closed, marked unverified,
+// and a heap table never consults the fact.
+func TestClassifyRelabelOnAPartitionedParent(t *testing.T) {
+	const alter = "ALTER TABLE orders ALTER COLUMN note TYPE varchar(20)"
+	types := map[string]string{"note": "character varying(10)"}
+	for name, tc := range map[string]struct {
+		facts      planner.Facts
+		route      planner.Route
+		reason     planner.Reason
+		unverified bool
+	}{
+		"a partitioned index reads the column": {
+			planner.Facts{ColumnTypes: types, Storage: planner.StoragePartitionedParent,
+				PartitionedIndexColumns: map[string]bool{"note": true}},
+			planner.RouteCopyAndSwap, planner.ReasonTypeRewrite, false,
+		},
+		"a partitioned index reads another column": {
+			planner.Facts{ColumnTypes: types, Storage: planner.StoragePartitionedParent,
+				PartitionedIndexColumns: map[string]bool{"id": true}},
+			planner.RouteNative, planner.ReasonBinaryCoercible, false,
+		},
+		"no partitioned index": {
+			planner.Facts{ColumnTypes: types, Storage: planner.StoragePartitionedParent,
+				PartitionedIndexColumns: map[string]bool{}},
+			planner.RouteNative, planner.ReasonBinaryCoercible, false,
+		},
+		"the partitioned indexes were not read": {
+			planner.Facts{ColumnTypes: types, Storage: planner.StoragePartitionedParent},
+			planner.RouteCopyAndSwap, planner.ReasonTypeRewrite, true,
+		},
+		"a heap table ignores the partitioned fact": {
+			planner.Facts{ColumnTypes: types, Storage: planner.StorageHeap,
+				PartitionedIndexColumns: map[string]bool{"note": true}},
+			planner.RouteNative, planner.ReasonBinaryCoercible, false,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			plan, err := planner.Classify(alter, tc.facts)
+			require.NoError(t, err)
+			require.Len(t, plan.Decisions, 1)
+			d := plan.Decisions[0]
+			assert.Equal(t, tc.route, d.Route)
+			assert.Equal(t, tc.reason, d.Reason)
+			assert.Equal(t, tc.unverified, d.Unverified)
+		})
+	}
+}
+
 // Without the storage fact, as in an offline lint, the planner cannot tell
 // a heap from a partitioned parent: it fails closed to the move and marks
 // the decision unverified, since the same statement may be metadata-only.

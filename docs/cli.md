@@ -324,9 +324,10 @@ statement 1:
   ALTER TABLE orders ALTER COLUMN user_id TYPE bigint;
 
 note[type-rewrite]:
-  ALTER COLUMN user_id TYPE int8 — converting or checking every row for
-  the column's type forces a full table rewrite under an exclusive lock
-  that blocks reads and writes
+  ALTER COLUMN user_id TYPE int8 — the column's new type forces a full
+  table rewrite, or a rebuild of every index on the column (every
+  partition's, on a partitioned table), under an exclusive lock that blocks
+  reads and writes
 
 note:
   pg-sprite will run it as a copy-and-swap: build a shadow table with the

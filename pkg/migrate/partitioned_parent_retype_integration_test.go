@@ -11,6 +11,9 @@ import (
 	"github.com/block/pg-sprite/internal/testutil"
 	"github.com/block/pg-sprite/pkg/dbconn"
 	"github.com/block/pg-sprite/pkg/migrate"
+	"github.com/block/pg-sprite/pkg/plan"
+	"github.com/block/pg-sprite/pkg/planner"
+	"github.com/block/pg-sprite/pkg/schemadiff"
 	"github.com/block/pg-sprite/pkg/verdict"
 )
 
@@ -92,6 +95,7 @@ func TestRunRefusesAParentRetypeThatWouldRebuildEveryPartitionIndex(t *testing.T
 	require.NoError(t, err, "a refusal returns no error")
 	assert.Equal(t, verdict.OutcomeRefused, v.Outcome)
 	assert.Equal(t, verdict.ReasonCopyAndSwapRefused, v.Reason)
+	assert.Equal(t, verdict.CauseCopyAndSwapNotEnabled, v.Cause, "a run that has not opened copy-and-swap stops at its gate")
 	assert.Equal(t, before, indexFilenode(t, pool, schema, "orders_2026_note_idx"), "no partition index was rebuilt")
 	assert.Equal(t, "character varying(10)", columnTypeOf(t, pool, schema, "orders_2026", "note"))
 }
@@ -133,6 +137,39 @@ CREATE INDEX orders_note_idx ON orders USING btree (note);`, label, note)
 		require.NoError(t, err)
 		assert.Equal(t, verdict.OutcomeRefused, res.Outcome)
 		assert.Equal(t, before, indexFilenode(t, pool, schema, "orders_2027_note_idx"), "no partition index was rebuilt")
+		assert.Equal(t, "character varying(10)", columnTypeOf(t, pool, schema, "orders_2027", "note"))
+	})
+
+	// The planner reads the partitioned index off the live table, so a file
+	// that removes it in the same plan does not make the retype a relabel:
+	// the plan still routes the retype to copy-and-swap, and the drop needs a
+	// run of its own before the column is retyped.
+	t.Run("removing the index in the same file still routes the retype to copy-and-swap", func(t *testing.T) {
+		pool, schema := retypeOrders(t)
+		before := indexFilenode(t, pool, schema, "orders_2027_note_idx")
+		res, err := migrate.RunDesired(t.Context(), pool, migrate.DesiredRequest{
+			Schema: schema,
+			Desired: parseDesired(t, `CREATE TABLE "orders" (
+    "id" bigint NOT NULL,
+    "day" date NOT NULL,
+    "label" character varying(10),
+    "note" character varying(20),
+    CONSTRAINT "orders_pkey" PRIMARY KEY (id, day)
+) PARTITION BY RANGE (day);`),
+		}, runOptions())
+		require.NoError(t, err)
+		assert.Equal(t, verdict.OutcomeRefused, res.Outcome)
+		var retype *plan.Statement
+		for i := range res.Plan.Statements {
+			if res.Plan.Statements[i].Kind == schemadiff.ChangeAlterType {
+				retype = &res.Plan.Statements[i]
+			}
+		}
+		require.NotNil(t, retype, "the plan retypes note")
+		require.Len(t, retype.Decisions, 1)
+		assert.Equal(t, planner.RouteCopyAndSwap, retype.Decisions[0].Route, "the retype is classified against the live index")
+		assert.False(t, retype.Decisions[0].Unverified)
+		assert.Equal(t, before, indexFilenode(t, pool, schema, "orders_2027_note_idx"), "the index was neither dropped nor rebuilt")
 		assert.Equal(t, "character varying(10)", columnTypeOf(t, pool, schema, "orders_2027", "note"))
 	})
 }
