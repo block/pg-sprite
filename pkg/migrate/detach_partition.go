@@ -42,8 +42,9 @@ func describeDetach(v *verdict.Verdict, rep executor.SequenceReport, b executor.
 		if step.AlreadyDetached {
 			v.AlreadyDetached = true
 			v.ExecutedSQL = nil
-			v.Detail = "the partition is already a table of its own with the table's columns, so nothing ran: an " +
-				"earlier run detached it, or the server finished a concurrent detach after its client went away"
+			v.Detail = "the named partition is already a table of its own with exactly the table's columns, so nothing ran; " +
+				"the catalog keeps no record of a finished detach, so pg-sprite cannot tell whether this table was ever the " +
+				"table's partition, only that it is not one now"
 			return
 		}
 		if step.FinishedPendingDetach {

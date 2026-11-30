@@ -4,6 +4,10 @@ import (
 	"context"
 	"fmt"
 	"maps"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 // The already-detached check of a concurrent detach. A detach the client
@@ -28,27 +32,39 @@ import (
 // detach. A name that resolves to nothing, to the parent itself, to a
 // relation that is not a table, to a partition of any table, or to a table
 // whose columns differ from the parent's is left for the statement to run
-// and PostgreSQL to report.
-func (t detachTarget) detachedAlready(ctx context.Context, q querier) (bool, error) {
+// and PostgreSQL to report. Every read runs in one read-only REPEATABLE
+// READ transaction, so all of them see one snapshot of the catalog: an
+// ATTACH PARTITION that commits between them cannot make an attached
+// partition read as a table of its own.
+func (t detachTarget) detachedAlready(ctx context.Context, pool *pgxpool.Pool) (bool, error) {
 	if t.finalizeSQL == "" {
 		return false, nil
 	}
 	if t.partitionOID == t.parentOID {
 		return false, nil
 	}
-	standalone, err := t.standaloneTable(ctx, q)
+	tx, err := pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+	if err != nil {
+		return false, fmt.Errorf("begin the already-detached read of %s: %w", t.partition, err)
+	}
+	defer func() {
+		cleanup, stop := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer stop()
+		_ = tx.Rollback(cleanup)
+	}()
+	standalone, err := t.standaloneTable(ctx, tx)
 	if err != nil {
 		return false, err
 	}
 	if !standalone {
 		return false, nil
 	}
-	return t.hasParentColumns(ctx, q)
+	return t.hasParentColumns(ctx, tx)
 }
 
 // standaloneTable reports whether the partition resolves to a plain or
-// partitioned table that is not a partition of any table, a detach-pending
-// partition included.
+// partitioned table that is not a partition of any table. A detach-pending
+// partition is still a partition, so it is not standalone.
 func (t detachTarget) standaloneTable(ctx context.Context, q querier) (bool, error) {
 	// INV: CO-9 — every catalog name in this query is pg_catalog-qualified.
 	const query = `

@@ -130,8 +130,8 @@ autocommit-each-step has two shapes in the executor:
   when a `FINALIZE` ended the detach, whether an earlier run or an earlier
   attempt of the same step left the partition pending; it is informational,
   and the verdict does not carry it. A rerun that finds the partition
-  already a table of its own — an earlier run detached it, or the server
-  finished a concurrent detach after its client went away — runs nothing:
+  already a table of its own — the state an earlier run, or a concurrent
+  detach the server finished after its client went away, leaves — runs nothing:
   the step's report sets `already_detached` (`StepReport.AlreadyDetached`),
   and the verdict is `executed-natively` with `already_detached: true` and
   no `executed_sql`. PostgreSQL keeps no record of a finished detach, so the

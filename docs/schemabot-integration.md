@@ -1061,6 +1061,7 @@ is codified upstream in SchemaBot's
 — written with PostgreSQL explicitly in mind (it names the `pg_class.reltuples = -1` sentinel
 and PostgreSQL `lock_timeout`). Contract points for the PostgreSQL adapter:
 
+- **A rerun detach that finds nothing to do.** An `executed-natively` verdict with `already_detached: true` ran nothing: the named partition was already a table of its own with the table's columns ([execution model](execution-model.md)), and `executed_sql` is empty for that reason, not because the submitted form ran as-is. Record it as done without recording a statement as run; the `partition-detach-interrupted` row below is the rerun that leads here. A library caller of `executor.RunSequence` reads the same from `StepReport.AlreadyDetached` on a nil error.
 - **Refusal source.** On the Spirit side the refused-statement signal is Spirit's own refusal;
   here it is pg-sprite's classify verdict. `Plan` maps a pg-sprite *refuse* →
   `engine.ExecutionModeBlocked` with the refusal reason as `ModeReason`. Only after that
