@@ -1626,7 +1626,12 @@ owner's ownership of each extended-statistics object the swap renames, and `USAG
 `TestCheckCopySwapRefusesAStatisticsObjectTheOwnerDoesNotOwn`, and
 `TestCopyAndSwapRefusesAStatisticsObjectInASchemaWithoutCreateAtPreflight`), `CheckCopySwapShape` (PK usability, `REPLICA
 IDENTITY`, and the dependents RF-2 names), and `CheckCopySwapEnvironment`
-(`wal_level`, the derived slot name's availability, slot and WAL-sender headroom,
+(first the table owner's own `USAGE` and `CREATE` on the table's schema, which the shadow
+build runs as and an engine role's own grant does not cover, refused as a `PrivilegeError`
+naming the owner and the `GRANT` and pinned by
+`TestCheckCopySwapRefusesAnOwnerWithoutSchemaAccess` and
+`TestCopyAndSwapRefusesAnOwnerThatCannotCreateInTheSchema`; then `wal_level`, the derived
+slot name's availability, slot and WAL-sender headroom,
 caller-measured disk headroom against the shadow copy's requirement plus, for a run that
 decodes WAL, the slot lag ceiling, each less what `pkg/schemachange` `MeasureResumeHeld`
 reads from the server that a resumed run already holds of it, and nothing for a run that
