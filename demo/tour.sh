@@ -70,10 +70,12 @@ dry_run() {
     if [ -n "${6:-}" ]; then
         ack=(--allow-destructive "$6")
     fi
-    # A copy-and-swap row opens the preview route, as its run must;
+    # A copy-and-swap row takes the flags its run takes — the preview
+    # route opened and the free disk declared, as execute_copy_swap runs
+    # it — since the dry run runs the route's preflight under them;
     # refused_closed_copy_swap covers the closed form.
     if [ "$route" = copy-and-swap ]; then
-        ack+=(--copy-and-swap)
+        ack+=(--copy-and-swap --free-disk 2GiB)
     fi
     step "$sql"
     if [ "$CHECK" = 1 ]; then

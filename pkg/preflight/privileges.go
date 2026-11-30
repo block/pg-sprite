@@ -50,6 +50,12 @@ const (
 	// CheckCreatePrivileges, never by CheckPrivileges, whose ladder walks
 	// facts about an existing table.
 	TierCreateTable
+	// TierPlan covers planning a desired-state file: CREATE on the
+	// database, for the scratch schema every declarative plan builds the
+	// desired table in and rolls back. It sits off the ladder like
+	// TierCreateTable, because the plan needs it before it knows what the
+	// change is. It is checked by CheckPlanPrivileges.
+	TierPlan
 )
 
 // String names the tier's capability for refusal messages.
@@ -65,6 +71,8 @@ func (t Tier) String() string {
 		return "copy-and-swap"
 	case TierCreateTable:
 		return "create a new table"
+	case TierPlan:
+		return "planning a schema file"
 	default:
 		return fmt.Sprintf("unknown tier %d", int(t))
 	}

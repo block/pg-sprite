@@ -121,7 +121,7 @@ func TestRunCopySwapLiveCutoverStopsWithinATightenedBudget(t *testing.T) {
 	opts := f.options()
 	opts.Progress = tracker
 	opts.CopySwap.CutoverLockAttempts = 2
-	opts.CopySwap.CutoverLockTimeout = time.Second
+	opts.CopySwap.LockTimeout = time.Second
 	opts.CopySwap.OnCheckpoint = func(ctx context.Context, cp checkpoint.Checkpoint) error {
 		if cp.Phase == checkpoint.PhaseVerifying {
 			reader.open(ctx, f.url, f.table.Qualified())

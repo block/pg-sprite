@@ -6,6 +6,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -99,4 +101,154 @@ func TestRunSequenceReportsTheFinalizeThatEndedItsOwnInterruptedDetach(t *testin
 		SELECT EXISTS (SELECT 1 FROM pg_inherits
 		                WHERE inhrelid = (quote_ident($1) || '.events_2024')::regclass)`, schema).Scan(&attached))
 	assert.False(t, attached, "the partition is a table of its own")
+}
+
+// detachFixture creates events, range-partitioned by day, with one
+// partition, on a database of its own, and returns the pool and schema.
+func detachFixture(t *testing.T) (*pgxpool.Pool, string) {
+	t.Helper()
+	pool, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: testutil.NewDatabase(t, testutil.StartPostgres(t))})
+	require.NoError(t, err)
+	t.Cleanup(pool.Close)
+	schema := testutil.NewSchema(t, pool)
+	_, err = pool.Exec(t.Context(), fmt.Sprintf(`
+		CREATE TABLE %[1]s.events (
+			id bigint NOT NULL,
+			day date NOT NULL,
+			PRIMARY KEY (id, day)
+		) PARTITION BY RANGE (day);
+		CREATE TABLE %[1]s.events_2024 PARTITION OF %[1]s.events
+			FOR VALUES FROM ('2024-01-01') TO ('2025-01-01')`, schema))
+	require.NoError(t, err)
+	return pool, schema
+}
+
+// A table that was never a partition of events but carries the name the
+// detach names and exactly the columns of events looks, in the catalog,
+// like a partition an earlier run detached: PostgreSQL keeps no record of a
+// finished detach. The step reports it already detached and runs nothing,
+// which leaves the catalog as it was: the table is not a partition of
+// events either way.
+func TestRunSequenceReportsATableWithTheParentsColumnsAsAlreadyDetached(t *testing.T) {
+	pool, schema := detachFixture(t)
+	_, err := pool.Exec(t.Context(), fmt.Sprintf(`
+		CREATE TABLE %s.events_2023 (
+			day date NOT NULL,
+			id bigint NOT NULL
+		)`, schema))
+	require.NoError(t, err)
+	pt := mustPreflight(t, pool, schema, "events")
+
+	rep, err := executor.RunSequence(t.Context(), pool, pt, []string{fmt.Sprintf(
+		"ALTER TABLE %[1]s.events DETACH PARTITION %[1]s.events_2023 CONCURRENTLY", schema)}, runBudget, executor.RetryPolicy{MaxAttempts: 1})
+	require.NoError(t, err)
+	require.Len(t, rep.Steps, 1)
+	assert.True(t, rep.Steps[0].AlreadyDetached, "column order does not matter, only names, types, and collations")
+	assert.False(t, rep.Steps[0].FinishedPendingDetach)
+}
+
+// A partition of another table is not a detached partition of this one,
+// whatever its columns, so the step runs the statement and PostgreSQL
+// refuses it.
+func TestRunSequenceRunsADetachOfAnotherTablesPartition(t *testing.T) {
+	pool, schema := detachFixture(t)
+	_, err := pool.Exec(t.Context(), fmt.Sprintf(`
+		CREATE TABLE %[1]s.archive (
+			id bigint NOT NULL,
+			day date NOT NULL
+		) PARTITION BY RANGE (day);
+		CREATE TABLE %[1]s.archive_2023 PARTITION OF %[1]s.archive
+			FOR VALUES FROM ('2023-01-01') TO ('2024-01-01')`, schema))
+	require.NoError(t, err)
+	pt := mustPreflight(t, pool, schema, "events")
+
+	_, err = executor.RunSequence(t.Context(), pool, pt, []string{fmt.Sprintf(
+		"ALTER TABLE %[1]s.events DETACH PARTITION %[1]s.archive_2023 CONCURRENTLY", schema)}, runBudget, executor.RetryPolicy{MaxAttempts: 1})
+	var pgErr *pgconn.PgError
+	require.ErrorAs(t, err, &pgErr)
+	// 42P01 (undefined_table) is the code PostgreSQL gives a table that is
+	// not a partition of the table it is detached from.
+	assert.Equal(t, "42P01", pgErr.Code)
+}
+
+// runDetachOfEvents2023 runs the concurrent detach of events_2023 from
+// events as a one-step sequence and returns its report and error.
+func runDetachOfEvents2023(t *testing.T, pool *pgxpool.Pool, schema string) (executor.SequenceReport, error) {
+	t.Helper()
+	pt := mustPreflight(t, pool, schema, "events")
+	return executor.RunSequence(t.Context(), pool, pt, []string{fmt.Sprintf(
+		"ALTER TABLE %[1]s.events DETACH PARTITION %[1]s.events_2023 CONCURRENTLY", schema)}, runBudget, executor.RetryPolicy{MaxAttempts: 1})
+}
+
+// requireDetachRan asserts that the step did not report the partition
+// already detached: it ran the statement, which PostgreSQL refused.
+func requireDetachRan(t *testing.T, rep executor.SequenceReport, err error) {
+	t.Helper()
+	require.Error(t, err, "the statement ran and PostgreSQL refused it")
+	for _, step := range rep.Steps {
+		assert.False(t, step.AlreadyDetached)
+	}
+}
+
+// A view is not a table, so a view named events_2023 that selects exactly
+// the columns of events is not a detached partition: the step runs the
+// statement and PostgreSQL refuses it.
+func TestRunSequenceRunsTheDetachOfAViewWithTheParentsColumns(t *testing.T) {
+	pool, schema := detachFixture(t)
+	_, err := pool.Exec(t.Context(), fmt.Sprintf(`
+		CREATE VIEW %[1]s.events_2023 AS
+			SELECT id, day
+			  FROM %[1]s.events`, schema))
+	require.NoError(t, err)
+
+	rep, err := runDetachOfEvents2023(t, pool, schema)
+	requireDetachRan(t, rep, err)
+}
+
+// A partition keeps the parent's column types, so a table whose id is
+// integer where events has bigint was never this table's partition: the
+// step runs the statement and PostgreSQL refuses it.
+func TestRunSequenceRunsTheDetachOfATableWhoseColumnTypeDiffers(t *testing.T) {
+	pool, schema := detachFixture(t)
+	_, err := pool.Exec(t.Context(), fmt.Sprintf(`
+		CREATE TABLE %s.events_2023 (
+			id  integer NOT NULL,
+			day date NOT NULL
+		)`, schema))
+	require.NoError(t, err)
+
+	rep, err := runDetachOfEvents2023(t, pool, schema)
+	requireDetachRan(t, rep, err)
+}
+
+// A detached partition has exactly the parent's columns, so a table with
+// every column of events and one more is not one: the step runs the
+// statement and PostgreSQL refuses it.
+func TestRunSequenceRunsTheDetachOfATableWithAnExtraColumn(t *testing.T) {
+	pool, schema := detachFixture(t)
+	_, err := pool.Exec(t.Context(), fmt.Sprintf(`
+		CREATE TABLE %s.events_2023 (
+			id   bigint NOT NULL,
+			day  date NOT NULL,
+			note text
+		)`, schema))
+	require.NoError(t, err)
+
+	rep, err := runDetachOfEvents2023(t, pool, schema)
+	requireDetachRan(t, rep, err)
+}
+
+// Naming the table as its own partition,
+//
+//	ALTER TABLE events DETACH PARTITION events CONCURRENTLY
+//
+// would compare events with itself, so the step does not read it as
+// detached: it runs the statement and PostgreSQL refuses it.
+func TestRunSequenceRunsTheDetachOfTheTableFromItself(t *testing.T) {
+	pool, schema := detachFixture(t)
+	pt := mustPreflight(t, pool, schema, "events")
+
+	rep, err := executor.RunSequence(t.Context(), pool, pt, []string{fmt.Sprintf(
+		"ALTER TABLE %[1]s.events DETACH PARTITION %[1]s.events CONCURRENTLY", schema)}, runBudget, executor.RetryPolicy{MaxAttempts: 1})
+	requireDetachRan(t, rep, err)
 }

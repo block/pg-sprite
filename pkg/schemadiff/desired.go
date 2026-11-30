@@ -14,6 +14,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/block/pg-sprite/pkg/dbconn"
+	"github.com/block/pg-sprite/pkg/preflight"
 	"github.com/block/pg-sprite/pkg/statement"
 )
 
@@ -159,6 +160,13 @@ func introspectDesiredTransaction(ctx context.Context, tx pgx.Tx, table string, 
 		return Model{}, err
 	}
 
+	// CREATE SCHEMA needs CREATE on the database, and the desired
+	// statements need USAGE on the target schema to reach its types and
+	// sequences. A role without either gets a *preflight.PrivilegeError
+	// naming the grant, not an error that names none.
+	if err := preflight.CheckPlanPrivileges(ctx, tx, refs.schema); err != nil {
+		return Model{}, err
+	}
 	if _, err := tx.Exec(ctx, "CREATE SCHEMA "+pgx.Identifier{scratch}.Sanitize()); err != nil {
 		return Model{}, fmt.Errorf("create scratch schema: %w", err)
 	}

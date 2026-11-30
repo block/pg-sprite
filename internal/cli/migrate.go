@@ -106,7 +106,7 @@ func (c *MigrateCmd) options(logger *slog.Logger) migrate.Options {
 			FreeDiskBytes:       int64(c.FreeDisk),
 			SlotLagCeilingBytes: int64(c.SlotLagCeiling),
 			CutoverLockAttempts: c.CutoverAttempts,
-			CutoverLockTimeout:  c.LockTimeout,
+			LockTimeout:         c.LockTimeout,
 			KeepOld:             c.KeepOld,
 			BlockWrites:         c.BlockWrites,
 			Restart:             c.Restart,
