@@ -47,6 +47,11 @@ type Request struct {
 	// schemadiff.DesiredOptions). Empty refuses every such reference with
 	// schemadiff.ErrForeignKeySchemaNotAllowed.
 	ForeignKeySchemas []string
+	// NewEnumTypes are the enum types the same change creates in Schema
+	// before this table's statements run, so a column of a type the change
+	// also creates plans against it. List only types Schema does not hold
+	// yet; see schemadiff.DesiredOptions.NewEnumTypes.
+	NewEnumTypes []statement.DesiredEnumType
 }
 
 // Plan derives the ordered, classified, and routed convergence plan for the
@@ -71,7 +76,7 @@ func Plan(ctx context.Context, pool *pgxpool.Pool, req Request) (plan.Report, er
 	if ds.Table() == "" {
 		return plan.Report{}, errors.New("plan desired schema: desired state names no table")
 	}
-	desiredOpts := schemadiff.DesiredOptions{ForeignKeySchemas: req.ForeignKeySchemas}
+	desiredOpts := schemadiff.DesiredOptions{ForeignKeySchemas: req.ForeignKeySchemas, NewEnumTypes: req.NewEnumTypes}
 
 	report := plan.NewReport(plan.SourceDiff)
 	report.Schema = req.Schema
@@ -148,7 +153,7 @@ func Plan(ctx context.Context, pool *pgxpool.Pool, req Request) (plan.Report, er
 		// carries each one it saw so an empty or non-destructive plan does
 		// not read as a clean table.
 		report.Advisories = schemadiff.Advisories(live, desired)
-		if facts.AddColumnProofs, err = addColumnProofs(ctx, pool, req.Schema, ds.Table(), changes); err != nil {
+		if facts.AddColumnProofs, err = addColumnProofs(ctx, pool, req.Schema, ds.Table(), changes, req.NewEnumTypes); err != nil {
 			return plan.Report{}, err
 		}
 		if addsAColumn(changes) {
@@ -156,7 +161,7 @@ func Plan(ctx context.Context, pool *pgxpool.Pool, req Request) (plan.Report, er
 				return plan.Report{}, err
 			}
 		}
-		if facts.NullFilledColumns, err = nullFilledColumns(ctx, pool, req.Schema, ds.Table(), changes, facts.ColumnTypes); err != nil {
+		if facts.NullFilledColumns, err = nullFilledColumns(ctx, pool, req.Schema, ds.Table(), changes, facts.ColumnTypes, req.NewEnumTypes); err != nil {
 			return plan.Report{}, err
 		}
 		if facts.ColumnLimitReached, facts.ColumnNumbers, err = columnLimitReached(ctx, pool, req.Schema, ds.Table(), changes, facts.ColumnTypes); err != nil {
@@ -450,14 +455,15 @@ func addsAColumn(changes []schemadiff.Change) bool {
 }
 
 // addColumnProofs has the server prove, for every column the changes add
-// to the live table, whether adding it rewrites the table.
-func addColumnProofs(ctx context.Context, pool *pgxpool.Pool, schema, table string, changes []schemadiff.Change) (map[string]statement.AddColumnProof, error) {
+// to the live table, whether adding it rewrites the table. newEnumTypes are the enum types
+// the same change creates, which a column may use.
+func addColumnProofs(ctx context.Context, pool *pgxpool.Pool, schema, table string, changes []schemadiff.Change, newEnumTypes []statement.DesiredEnumType) (map[string]statement.AddColumnProof, error) {
 	var proofs map[string]statement.AddColumnProof
 	for _, ch := range changes {
 		if ch.Kind != schemadiff.ChangeAddColumn {
 			continue
 		}
-		proven, err := preflight.AddColumnRewrites(ctx, pool, schema, table, ch.SQL)
+		proven, err := preflight.AddColumnRewrites(ctx, pool, schema, table, ch.SQL, newEnumTypes...)
 		if err != nil {
 			return nil, err
 		}
@@ -475,7 +481,8 @@ func addColumnProofs(ctx context.Context, pool *pgxpool.Pool, schema, table stri
 // NULL in (preflight.AddColumnFillsNull, then preflight.TableHasRows once
 // for all of them). columns are the table's live columns; a column an
 // earlier change drops is a new column again when a later change adds it.
-func nullFilledColumns(ctx context.Context, pool *pgxpool.Pool, schema, table string, changes []schemadiff.Change, columns map[string]string) (map[string]bool, error) {
+// newEnumTypes are the enum types the same change creates.
+func nullFilledColumns(ctx context.Context, pool *pgxpool.Pool, schema, table string, changes []schemadiff.Change, columns map[string]string, newEnumTypes []statement.DesiredEnumType) (map[string]bool, error) {
 	present := maps.Clone(columns)
 	fills := map[string]bool{}
 	for _, ch := range changes {
@@ -492,7 +499,7 @@ func nullFilledColumns(ctx context.Context, pool *pgxpool.Pool, schema, table st
 		if len(candidates) == 0 {
 			continue
 		}
-		filled, err := preflight.AddColumnFillsNull(ctx, pool, schema, table, ch.SQL, candidates)
+		filled, err := preflight.AddColumnFillsNull(ctx, pool, schema, table, ch.SQL, candidates, newEnumTypes...)
 		if err != nil {
 			return nil, err
 		}
