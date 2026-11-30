@@ -980,6 +980,16 @@ by hand, and `reap` cannot tell the two apart. When the table was dropped,
 [`pg-sprite discard SCHEMA.TABLE`](#abandon-a-stopped-copy-and-swap-run)
 of that table drops the publication.
 
+A drop is reported only once the catalog no longer shows the slot. When
+the replication connection a drop ran on fails to close after the server
+ran the drop, `reap` reads the catalog on its ordinary connection: a slot
+no longer there is dropped like any other, its publication with it, and
+the pass goes on, writing the close's failure to stderr as a warning; a
+slot of the name still there stops the pass at it, publication kept. The
+close's failure leaves nothing to clean up, so it does not change the exit
+code, and the `--json` report lists the slot in `dropped` with no mark of
+it: a script that alerts on a failed close reads stderr.
+
 A database without the checkpoint table has no row that can show a slot is
 an orphan, so `reap` examines no slot there, drops nothing, and exits 0. A
 `pgsprite_` slot in such a database still keeps WAL; check
@@ -999,7 +1009,7 @@ removed, or changes meaning.
 | `dry_run` | True for `--dry-run` |
 | `checkpoint_table_exists` | False when the database has no checkpoint table: no slot was examined and every list is empty |
 | `stopped` | True when the pass failed at a slot; the lists hold what was sorted before it, and the command exits 1 |
-| `failed` | The slot the pass stopped at, `""` when it did not stop. Its slot may already be gone: the drop removes the slot before its publication, and a slot the drop reports gone with its publication left is also the last entry of `dropped` and the entry of `publication_left` |
+| `failed` | The slot the pass stopped at, `""` when it did not stop. A slot the drop reports gone with its publication left is also the last entry of `dropped` and the entry of `publication_left`. Any other `failed` slot may already be gone only when the drop's outcome never reached `reap`: the server's reply to the drop was lost, or both catalog reads that confirm it failed. A drop whose replication connection fails to close after the server ran it is judged by the catalog: a slot the catalog no longer shows is in `dropped`, with its publication dropped, and the close's failure is a warning on stderr |
 | `dropped` | Orphans the run dropped, publications included except for a slot in `publication_left`; empty in a dry run |
 | `publication_left` | The slot of `dropped` whose same-named publication the drop refused or failed to drop, left in place; at most the `failed` slot, empty in a dry run |
 | `would_drop` | Orphans a real run would drop now; empty in a real run |
