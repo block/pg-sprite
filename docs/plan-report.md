@@ -31,10 +31,18 @@ branches on the exit code and on whether `format_version` is present before read
 as a report. ([CLI output examples](cli-output-examples.md) shows
 both shapes.) `migrate --desired --dry-run --json` also ends, exit 2, in the run's whole-plan
 refusal result instead of a report when a planned statement routes to copy-and-swap without
-`--copy-and-swap` (cause `copy-and-swap-not-enabled`), or, with the route opened, on a
-partitioned parent, a partition, or a member of an inheritance tree (cause
-`copy-and-swap-partitioned`); that result embeds this report under `plan`, while `diff --json`
-prints the report with the statement's `execute` disposition.
+`--copy-and-swap` (cause `copy-and-swap-not-enabled`), or, with the route opened, when the
+route's preflight, which the run reads once against the live table before any planned statement
+runs and the dry run reads the same way under the run's `--free-disk` and `--slot-lag-ceiling`,
+refuses it: a table shape the route does not carry, such as a partitioned parent, a partition,
+or a member of an inheritance tree (cause `copy-and-swap-partitioned`) or a trigger (cause
+`copy-and-swap-triggers`), every shape cause listed under `causes`; a role without the route's
+privileges; a server without logical decoding; or a shadow that would not fit the declared free
+disk (cause `copy-and-swap-disk-headroom`). That result embeds this report under `plan`, while
+`diff --json` reads no preflight and prints the report with the statement's `execute`
+disposition. The run reads the preflight again when it reaches each copy-and-swap statement,
+against the table the statements planned before it leave, which no dry run can read; the text
+report says so on such a statement.
 
 ## Versioning: `format_version`
 

@@ -44,7 +44,7 @@ func TestDiffTextSaferIdiomSubstitution(t *testing.T) {
 	})
 
 	var out strings.Builder
-	require.NoError(t, writeDiffText(&out, palette{}, report))
+	require.NoError(t, writeDiffText(&out, palette{}, report, nil))
 	assert.Equal(t, `statement 1:
   ALTER TABLE "users" ADD CONSTRAINT "u" UNIQUE ("email");
 
@@ -102,7 +102,7 @@ func TestDiffTextCopyAndSwapApplyNamesTheRouteFlags(t *testing.T) {
 	})
 
 	var out strings.Builder
-	require.NoError(t, writeDiffText(&out, palette{}, report))
+	require.NoError(t, writeDiffText(&out, palette{}, report, nil))
 	assert.True(t, strings.HasSuffix(out.String(), `
 apply:
   run each statement via pg-sprite migrate --alter '…', which refuses
@@ -131,7 +131,7 @@ func TestDiffTextGreenfieldLeadsWithNote(t *testing.T) {
 	})
 
 	var out strings.Builder
-	require.NoError(t, writeDiffText(&out, palette{}, report))
+	require.NoError(t, writeDiffText(&out, palette{}, report, nil))
 	text := out.String()
 	assert.True(t, strings.HasPrefix(text, "note:\n  the table public.widgets does not exist — the plan creates it from the\n  full desired schema\n"),
 		"the greenfield note must lead the report: %s", text)
@@ -165,7 +165,7 @@ func TestDiffTextGreenfieldRefusedNoteAndCause(t *testing.T) {
 	})
 
 	var out strings.Builder
-	require.NoError(t, writeDiffText(&out, palette{}, report))
+	require.NoError(t, writeDiffText(&out, palette{}, report, nil))
 	text := out.String()
 	assert.True(t, strings.HasPrefix(text, "note:\n  the table public.child does not exist — the plan is the full desired\n  schema, and a statement in it is refused, so nothing would be created\n"),
 		"the greenfield note must say the plan is refused: %s", text)
@@ -195,7 +195,7 @@ func TestDiffTextGreenfieldRefusedWithoutCause(t *testing.T) {
 	})
 
 	var out strings.Builder
-	require.NoError(t, writeDiffText(&out, palette{}, report))
+	require.NoError(t, writeDiffText(&out, palette{}, report, nil))
 	assert.NotContains(t, out.String(), "the create path refuses this statement")
 	assert.Contains(t, out.String(), "error[unsupported-statement]:\n  refused — ")
 }
@@ -393,7 +393,7 @@ func TestDiffTextGreenfieldIndexRendersMetadataOnly(t *testing.T) {
 	})
 
 	var out strings.Builder
-	require.NoError(t, writeDiffText(&out, palette{}, report))
+	require.NoError(t, writeDiffText(&out, palette{}, report, nil))
 	text := out.String()
 	assert.Contains(t, text, "statement 1:\n  "+sql+";\n")
 	assert.Contains(t, text, "note[metadata-only]:\n  create index — a brief catalog-only change")
@@ -414,7 +414,7 @@ func TestDiffTextNoChanges(t *testing.T) {
 	report.TableExists = &exists
 
 	var out strings.Builder
-	require.NoError(t, writeDiffText(&out, palette{}, report))
+	require.NoError(t, writeDiffText(&out, palette{}, report, nil))
 	assert.Equal(t, `plan:
   public.users (PostgreSQL 16.10) — no changes; the live table matches the desired schema
 `, out.String())
@@ -435,7 +435,7 @@ func TestDiffTextEmptyPlanWithAdvisoryIsNotConverged(t *testing.T) {
 	}
 
 	var out strings.Builder
-	require.NoError(t, writeDiffText(&out, palette{}, report))
+	require.NoError(t, writeDiffText(&out, palette{}, report, nil))
 	text := out.String()
 	assert.True(t, strings.HasPrefix(text, "warning[invalid-index-undeclared]:\n  index \"users_email_idx_ccnew\" is an unfinished concurrent build"),
 		"the advisory leads with its typed kind as the rule code: %s", text)
@@ -475,7 +475,7 @@ func TestDiffTextRebuildAdvisoryFollowsStatements(t *testing.T) {
 	}
 
 	var out strings.Builder
-	require.NoError(t, writeDiffText(&out, palette{}, report))
+	require.NoError(t, writeDiffText(&out, palette{}, report, nil))
 	text := out.String()
 	statementAt := strings.Index(text, "statement 1:\n  "+sql+";\n")
 	advisoryAt := strings.Index(text, "warning[invalid-index-rebuild]:\n  index \"users_email_key\" is an unfinished concurrent build")
@@ -557,7 +557,7 @@ func TestDiffTextRefusedStatementDropsApply(t *testing.T) {
 	})
 
 	var out strings.Builder
-	require.NoError(t, writeDiffText(&out, palette{}, report))
+	require.NoError(t, writeDiffText(&out, palette{}, report, nil))
 	text := out.String()
 	assert.Contains(t, text, "error[backend-unavailable]:\n  refused — needs the copy-and-swap backend")
 	assert.Contains(t, text, "1 statement, 0 steps to run, 1 refused\n")
@@ -591,7 +591,7 @@ func TestDiffTextCopyAndSwapNotePointsOfflineModeAtAlter(t *testing.T) {
 	desired.TableExists = &exists
 	desired.Statements = append(desired.Statements, statement)
 	var out strings.Builder
-	require.NoError(t, writeDiffText(&out, palette{}, desired))
+	require.NoError(t, writeDiffText(&out, palette{}, desired, nil))
 	text := flat(out.String())
 	assert.Contains(t, text, "offline mode, which blocks the table's writes until the swap, runs one statement at a time with pg-sprite migrate --alter --block-writes app.orders")
 	assert.NotContains(t, text, "--block-writes instead")
@@ -605,6 +605,70 @@ func TestDiffTextCopyAndSwapNotePointsOfflineModeAtAlter(t *testing.T) {
 	text = flat(out.String())
 	assert.Contains(t, text, "offline (--block-writes): every write to app.orders fails with SQLSTATE 55006")
 	assert.NotContains(t, text, "migrate --alter --block-writes")
+}
+
+// A desired-state dry run ran the route's preflight once against the live
+// table, as the run's admission does. A copy-and-swap statement the plan
+// leads with says the preflight ran for it; one a statement planned before
+// it changes the table for says the run checks it again at execution time,
+// against the table that statement leaves. Either way the text names the
+// flags the preflight ran under. diff runs no preflight and says so.
+func TestDiffTextCopyAndSwapNoteSaysWhichPreflightTheDryRunRan(t *testing.T) {
+	retype := plan.Statement{
+		SQL:         `ALTER TABLE "app"."orders" ALTER COLUMN "qty" TYPE bigint`,
+		Route:       planner.RouteCopyAndSwap,
+		Backend:     router.BackendCopyAndSwap,
+		Disposition: router.DispositionExecute,
+		Decisions: []planner.Decision{{
+			Operation: "ALTER COLUMN qty TYPE int8",
+			Route:     planner.RouteCopyAndSwap,
+			Reason:    planner.ReasonTypeRewrite,
+		}},
+	}
+	addColumn := plan.Statement{
+		SQL:         `ALTER TABLE "app"."orders" ADD COLUMN "note" text`,
+		Route:       planner.RouteNative,
+		Backend:     router.BackendNative,
+		Disposition: router.DispositionExecute,
+		ExecSQL:     []string{`ALTER TABLE "app"."orders" ADD COLUMN "note" text`},
+	}
+	report := func(statements ...plan.Statement) plan.Report {
+		r := plan.NewReport(plan.SourceDiff)
+		r.Schema, r.Table, r.ServerVersion = "app", "orders", "16.10"
+		r.Disposition = router.DispositionExecute
+		exists := true
+		r.TableExists = &exists
+		r.Statements = statements
+		return r
+	}
+	render := func(r plan.Report, flags *copySwapRunFlags) string {
+		var out strings.Builder
+		require.NoError(t, writeDiffText(&out, palette{}, r, flags))
+		return strings.Join(strings.Fields(out.String()), " ")
+	}
+	flags := &copySwapRunFlags{freeDisk: 10 << 30, keepOld: true}
+	ran := "this dry run ran the route's preflight under this command's flags against the live table — privileges, the table's shape, logical decoding, free disk — as the run does before any planned statement executes, and wrote nothing"
+	atRunTime := "the statements planned before this one change the table first, so the run checks this statement's preflight again at execution time, against the table they leave, which this dry run cannot read, and refuses it there with those statements already committed when it fails"
+
+	first := render(report(retype), flags)
+	assert.Contains(t, first, ran+"; the run reads it again before this statement executes")
+	assert.NotContains(t, first, atRunTime)
+	assert.Contains(t, first, "free disk (--free-disk): 10.0 GiB declared, which the preflight found covers the space this run still needs, that ceiling included")
+	assert.Contains(t, first, "the old table is kept under its _old name after the swap, for you to drop (--keep-old)")
+	// The dry run took the run's flags, so the run is the same command line.
+	assert.True(t, strings.HasSuffix(first, "apply: re-run without --dry-run"), first)
+
+	later := render(report(addColumn, retype), flags)
+	assert.Contains(t, later, ran+"; "+atRunTime)
+	assert.NotContains(t, later, "the run reads it again before this statement executes")
+	assert.True(t, strings.HasSuffix(later, "apply: re-run without --dry-run"), later)
+
+	diff := render(report(addColumn, retype), nil)
+	assert.Contains(t, diff, "the route's preflight — free disk, logical decoding, triggers, dependent views, publication membership — is not part of this dry run")
+	assert.NotContains(t, diff, ran)
+	assert.NotContains(t, diff, "copy-and-swap: -")
+	assert.True(t, strings.HasSuffix(diff, "apply: run each statement via pg-sprite migrate --alter '…', which refuses blocking forms and substitutes safer online sequences "+
+		"a copy-and-swap statement also needs --copy-and-swap, which opens the preview route, and --free-disk SIZE"), diff)
 }
 
 // The refusal exit contract keys off the report's disposition, and a
