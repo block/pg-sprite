@@ -164,7 +164,6 @@ type DesiredSchema struct {
 	primaryKey       bool
 	permanent        bool
 	partition        bool
-	partitioned      bool
 	referenced       []string
 	foreign          []TableName
 	statements       []Statement
@@ -191,10 +190,6 @@ func (ds DesiredSchema) Permanent() bool { return ds.permanent }
 // PartitionOf reports whether the CREATE TABLE creates a partition of
 // another table.
 func (ds DesiredSchema) PartitionOf() bool { return ds.partition }
-
-// Partitioned reports whether the CREATE TABLE declares a partition key
-// (PARTITION BY), so the table holds rows only in partitions of its own.
-func (ds DesiredSchema) Partitioned() bool { return ds.partitioned }
 
 // ReferencedTables returns the unqualified names of the other tables the
 // CREATE TABLE's foreign keys reference, sorted and distinct; a
@@ -301,7 +296,6 @@ func parseDesiredTree(source *desiredSource, stmts []fileStatement) (DesiredSche
 			ds.table = st.table
 			partition = isPartition(raw.GetStmt().GetCreateStmt())
 			ds.partition = partition
-			ds.partitioned = raw.GetStmt().GetCreateStmt().GetPartspec() != nil
 			ds.foreignKeys = len(foreignKeyConstraints(raw.GetStmt().GetCreateStmt())) > 0
 			ds.primaryKey = declaresPrimaryKey(raw.GetStmt().GetCreateStmt())
 			ds.permanent = raw.GetStmt().GetCreateStmt().GetRelation().GetRelpersistence() == "p"

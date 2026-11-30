@@ -24,25 +24,6 @@ create index events_name_idx on events (name);`)
 	assert.Equal(t, "CREATE INDEX events_name_idx ON events USING btree (name)", statements[1].SQL())
 }
 
-// Partitioned reports a CREATE TABLE that declares a partition key, of any
-// strategy, and no other table.
-func TestDesiredSchemaPartitioned(t *testing.T) {
-	cases := map[string]bool{
-		"create table events (id bigint, at timestamptz) partition by range (at)": true,
-		"create table events (id bigint, region text) partition by list (region)": true,
-		"create table events (id bigint) partition by hash (id)":                  true,
-		"create table events (id bigint primary key)":                             false,
-	}
-	for sql, want := range cases {
-		t.Run(sql, func(t *testing.T) {
-			ds, err := ParseDesired(sql)
-			require.NoError(t, err)
-			assert.Equal(t, want, ds.Partitioned())
-			assert.False(t, ds.PartitionOf())
-		})
-	}
-}
-
 // A desired file may list an index before its table; Statements must
 // return execution order — the CREATE TABLE first — because every
 // consumer replays the slice verbatim and an index cannot be built
