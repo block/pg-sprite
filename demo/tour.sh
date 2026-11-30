@@ -427,12 +427,11 @@ run_pull() {
         "$PGS" pull --url "$PG_DSN" --schema public --out "$out_dir" || echo "(exit $?)"
     fi
 
-    # Every exported file re-diffs to zero statements — except the one table
-    # carrying an invalid index (contacts, seeded that way): pull renders the
-    # index like any other, so its baseline re-diffs to exactly one
-    # create-index, and the plan's rebuild advisory names the entry. That
-    # lone create is the signal that a just-exported table carries an
-    # unfinished build (docs/pull.md).
+    # Every exported file re-diffs to zero statements. The one table carrying
+    # an invalid index (contacts, seeded that way) does too, because pull
+    # leaves the index out of its file; the plan's invalid-index-undeclared
+    # advisory names the entry, so the unfinished build stays visible
+    # (docs/pull.md).
     for desired in "$out_dir"/*.sql; do
         step "zero-diff proof: $desired"
         status=0
@@ -444,9 +443,9 @@ run_pull() {
             assert_eq "diff disposition of [$desired]" execute "$(jq -r '.disposition' <<<"$out")"
             case "$(basename "$desired")" in
             contacts.sql)
-                assert_eq "rebuild diff of [$desired]" 1 "$(jq -r '.statements | length' <<<"$out")"
-                assert_eq "rebuild kind of [$desired]" create-index "$(jq -r '.statements[0].kind' <<<"$out")"
-                assert_eq "advisory kind of [$desired]" invalid-index-rebuild "$(jq -r '.advisories[0].kind' <<<"$out")"
+                assert_eq "zero diff of [$desired]" 0 "$(jq -r '.statements | length' <<<"$out")"
+                assert_eq "advisory kind of [$desired]" invalid-index-undeclared "$(jq -r '.advisories[0].kind' <<<"$out")"
+                assert_eq "advisory index of [$desired]" contacts_email_key "$(jq -r '.advisories[0].index' <<<"$out")"
                 ;;
             *)
                 assert_eq "zero diff of [$desired]" 0 "$(jq -r '.statements | length' <<<"$out")"
