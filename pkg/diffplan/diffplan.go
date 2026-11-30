@@ -49,8 +49,12 @@ type Request struct {
 	ForeignKeySchemas []string
 	// NewEnumTypes are the enum types the same change creates in Schema
 	// before this table's statements run, so a column of a type the change
-	// also creates plans against it. List only types Schema does not hold
-	// yet; see schemadiff.DesiredOptions.NewEnumTypes.
+	// also creates plans against it; see schemadiff.DesiredOptions.NewEnumTypes.
+	// Plan refuses a listed name that Schema already holds, as a type or a
+	// table's row type, since planning against the listed type would hide
+	// the live one. It is for a caller that plans several files of one
+	// change together: pg-sprite's own diff and migrate take one file at a
+	// time, and an enum type file runs before the table file that uses it.
 	NewEnumTypes []statement.DesiredEnumType
 }
 
@@ -75,6 +79,11 @@ func Plan(ctx context.Context, pool *pgxpool.Pool, req Request) (plan.Report, er
 	ds := req.Desired
 	if ds.Table() == "" {
 		return plan.Report{}, errors.New("plan desired schema: desired state names no table")
+	}
+	for _, enumType := range req.NewEnumTypes {
+		if _, err := preflight.CheckTypeAbsent(ctx, pool, req.Schema, enumType.Name()); err != nil {
+			return plan.Report{}, fmt.Errorf("plan desired schema: new enum type %s cannot be created: %w", enumType.Name(), err)
+		}
 	}
 	desiredOpts := schemadiff.DesiredOptions{ForeignKeySchemas: req.ForeignKeySchemas, NewEnumTypes: req.NewEnumTypes}
 

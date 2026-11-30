@@ -10,6 +10,7 @@ import (
 	"github.com/block/pg-sprite/internal/testutil"
 	"github.com/block/pg-sprite/pkg/dbconn"
 	"github.com/block/pg-sprite/pkg/diffplan"
+	"github.com/block/pg-sprite/pkg/preflight"
 	"github.com/block/pg-sprite/pkg/statement"
 )
 
@@ -75,4 +76,37 @@ func TestPlanUsesAnEnumTypeTheSameChangeCreates(t *testing.T) {
 	var exists bool
 	require.NoError(t, pool.QueryRow(t.Context(), "SELECT to_regtype($1) IS NOT NULL", schema+".order_status").Scan(&exists))
 	assert.False(t, exists, "planning never creates the type on the live schema")
+}
+
+// A caller that lists a type the schema already holds is refused before
+// anything is built: planning against the listed labels would hide the live
+// type's, whether the name belongs to a standalone type or to a table's row
+// type. A schema that does not exist is refused the same way, since the
+// listed type could not be created there.
+func TestPlanRefusesANewEnumTypeTheSchemaAlreadyHolds(t *testing.T) {
+	pool, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: testutil.StartPostgres(t)})
+	require.NoError(t, err)
+	t.Cleanup(pool.Close)
+	schema := testutil.NewSchema(t, pool)
+	_, err = pool.Exec(t.Context(), fmt.Sprintf(`
+		CREATE TYPE %[1]s.order_status AS ENUM ('new');
+		CREATE TABLE %[1]s.orders (id bigint PRIMARY KEY)`, schema))
+	require.NoError(t, err)
+	table := parseDesired(t, "CREATE TABLE orders (id bigint PRIMARY KEY, status order_status);")
+
+	for _, tc := range []struct {
+		name, schema, typeSQL string
+		want                  error
+	}{
+		{"a standalone type", schema, "CREATE TYPE order_status AS ENUM ('new', 'paid');", preflight.ErrTypeExists},
+		{"a table's row type", schema, "CREATE TYPE orders AS ENUM ('new');", preflight.ErrRelationExists},
+		{"a missing schema", schema + "_missing", "CREATE TYPE order_status AS ENUM ('new');", preflight.ErrSchemaNotFound},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := diffplan.Plan(t.Context(), pool, diffplan.Request{
+				Schema: tc.schema, Desired: table, NewEnumTypes: []statement.DesiredEnumType{newEnumType(t, tc.typeSQL)},
+			})
+			require.ErrorIs(t, err, tc.want)
+		})
+	}
 }

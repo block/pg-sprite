@@ -78,7 +78,8 @@ type DesiredOptions struct {
 	// each one first, with its declared labels, so a column of a type the
 	// change also creates binds to it, as it will when the change runs. A
 	// caller lists only types the live schema does not hold: one listed
-	// here shadows a live type of the same name.
+	// here shadows a live type of the same name. diffplan.Plan refuses such
+	// a listing before it builds anything.
 	NewEnumTypes []statement.DesiredEnumType
 }
 
