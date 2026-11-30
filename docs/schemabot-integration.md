@@ -374,6 +374,39 @@ then refuses with `ErrRelationExists`, and the gate stays closed until the decla
 front door re-diffs the live catalog and converges the remainder — the orchestrator never
 assumes the failed run left nothing behind.
 
+### Creating a change's new objects in one transaction
+
+When a change creates several new objects in one schema, such as an enum type and the
+tables that use it, or tables whose foreign keys reference each other, a caller can create
+them all with `executor.ExecuteCreateSet` instead of one `ExecuteEnumTypeCreate` or
+`ExecuteCreate` per object. The set commits whole or not at all, so a failure part-way
+leaves the schema as it was, and a fresh plan sees none of the set's objects instead of a
+committed prefix to converge.
+
+The caller mints the same proofs as for each object on its own: one
+`preflight.CheckTypeAbsent` per type, one `preflight.CheckTableAbsent` per table, and one
+`preflight.CheckCreatePrivileges` for the schema, then passes them in an
+`executor.CreateSet`. Before the transaction begins, the executor:
+
+- checks every proof against the schema the creation role was verified in;
+- admits each table's desired file as `ExecuteCreate` does;
+- refuses with `ErrDuplicateCreateName` when two members claim one name, including an enum
+  type named after a table of the set, whose row type takes that name;
+- orders the tables so each comes after the tables of the set it references, and refuses a
+  cycle among them with a `*statement.ForeignKeyCycleError` (a self-reference is not one);
+- probes `pg_class` for every name the set claims;
+- waits out the long-lived writers of each live table the set's foreign keys reference.
+
+The transaction runs the types first, then each table's statements. Before it commits, it
+reads every object back: each type is an enum with the file's labels, each table owns
+every first-choice name it claimed and reaches only extension objects in an extension
+schema, and every object belongs to the creation role. Any failure rolls the set back. A
+failed statement is a `*executor.CreateSetStepError` naming its position; a collision with
+a name taken after the probe is `ErrCreateCollision`; a lock timeout retries the whole set
+under the `RetryPolicy`; and a failed commit is a `*executor.CommitOutcomeUnknownError`.
+A foreign key to a live table holds `SHARE ROW EXCLUSIVE` on that table until the commit,
+while the set's remaining statements run on tables no other session can see.
+
 ### Routing the resume path's refusals
 
 `Start` on a copy-and-swap target is two reads and, when the second says so, one write:
