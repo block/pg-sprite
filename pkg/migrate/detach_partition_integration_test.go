@@ -2,7 +2,6 @@ package migrate_test
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"sync"
 	"testing"
@@ -66,17 +65,7 @@ func detachOptions(schema string) migrate.Options {
 // schema.events, and whether its detach is pending.
 func partitionState(t *testing.T, pool *pgxpool.Pool, schema, table string) (attached, pending bool) {
 	t.Helper()
-	err := pool.QueryRow(t.Context(), `
-		SELECT true, inhdetachpending
-		  FROM pg_inherits
-		 WHERE inhrelid = (quote_ident($1) || '.' || quote_ident($2))::regclass
-		   AND inhparent = (quote_ident($1) || '.events')::regclass`,
-		schema, table).Scan(&attached, &pending)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return false, false
-	}
-	require.NoError(t, err)
-	return attached, pending
+	return partitionOf(t, pool, pgx.Identifier{schema, "events"}, pgx.Identifier{schema, table})
 }
 
 // openReader begins a transaction that reads events and stays open until

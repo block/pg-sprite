@@ -229,15 +229,11 @@ func renderTable(m Model, opts RenderOptions) (string, error) {
 		}
 		defs = append(defs, "    "+def)
 	}
-	// CREATE TABLE ignores NOT VALID, so a constraint the live table has not
-	// validated renders as the validated one the file actually declares; the
-	// diff then plans its validation.
+	// A constraint the live table has not validated renders with the NOT
+	// VALID its definition ends with, which a desired file declares to keep
+	// it unvalidated, so the file matches the table as it is.
 	for _, con := range m.Constraints {
-		def := con.Def
-		if con.NotValid {
-			def = strings.TrimSuffix(def, notValidSuffix)
-		}
-		defs = append(defs, "    CONSTRAINT "+pgx.Identifier{con.Name}.Sanitize()+" "+def)
+		defs = append(defs, "    CONSTRAINT "+pgx.Identifier{con.Name}.Sanitize()+" "+con.Def)
 	}
 
 	var b strings.Builder
