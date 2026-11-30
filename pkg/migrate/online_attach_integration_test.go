@@ -1,6 +1,7 @@
 package migrate_test
 
 import (
+	"errors"
 	"fmt"
 	"testing"
 
@@ -120,8 +121,9 @@ func TestRunAttachesAPartitionOnline(t *testing.T) {
 		})
 
 		// The DEFAULT partition's proof would refuse writes inside the new
-		// bound until the attach, which this route does not accept on the
-		// operator's behalf: a refusal with nothing added to orders_2027.
+		// bound until the attach, which the engine never accepts on the
+		// operator's behalf: a refusal, by design, with nothing added to
+		// orders_2027, whose detail names the acknowledgement.
 		t.Run("refuses a parent with a DEFAULT partition", func(t *testing.T) {
 			pool, opts, schema := newSchema(t)
 			_, err := pool.Exec(t.Context(), fmt.Sprintf(`
@@ -132,7 +134,44 @@ func TestRunAttachesAPartitionOnline(t *testing.T) {
 			require.NoError(t, err)
 			assert.Equal(t, verdict.OutcomeRefused, v.Outcome)
 			assert.Equal(t, verdict.ReasonUnsupportedStatement, v.Reason)
-			assert.Equal(t, verdict.ClassCapabilityBoundary, v.Class)
+			assert.Equal(t, verdict.ClassByDesign, v.Class)
+			assert.Contains(t, v.Detail, "--accept-default-write-window "+schema+".orders")
+			assert.Empty(t, partitionBoundOf(t, pool, schema, "orders_2027"))
+			assert.Zero(t, constraintsOn(t, pool, schema, "orders_2027"))
+		})
+
+		// With the window accepted, the attach runs beside the DEFAULT
+		// partition: the DEFAULT partition's row outside the bound stays
+		// there, orders_2027 is attached, and no proof CHECK is left on
+		// either table.
+		t.Run("runs beside a DEFAULT partition once the window is accepted", func(t *testing.T) {
+			pool, opts, schema := newSchema(t)
+			_, err := pool.Exec(t.Context(), fmt.Sprintf(`
+				CREATE TABLE %[1]s.orders_default PARTITION OF %[1]s.orders DEFAULT;
+				INSERT INTO %[1]s.orders (id, day, total) VALUES (1, '2030-06-01', 5)`, schema))
+			require.NoError(t, err)
+			opts.AcceptDefaultWriteWindow = schema + ".orders"
+
+			v, err := migrate.Run(t.Context(), pool, parseOne(t, fmt.Sprintf(attachOrders2027, schema)), opts)
+			require.NoError(t, err)
+			assert.Equal(t, verdict.OutcomeExecuted, v.Outcome, v.Detail)
+			assert.Equal(t, "FOR VALUES FROM ('2027-01-01') TO ('2028-01-01')", partitionBoundOf(t, pool, schema, "orders_2027"))
+			assert.Equal(t, 2, constraintsOn(t, pool, schema, "orders_2027"), "the parent's key and CHECK, and no proof")
+			assert.Equal(t, 2, constraintsOn(t, pool, schema, "orders_default"), "the parent's key and CHECK, and no proof")
+		})
+
+		// The acknowledgement names the partitioned table the statement
+		// attaches to; one naming the partition is a usage error, and
+		// nothing runs.
+		t.Run("refuses an acknowledgement that names another table", func(t *testing.T) {
+			pool, opts, schema := newSchema(t)
+			opts.AcceptDefaultWriteWindow = schema + ".orders_2027"
+
+			_, err := migrate.Run(t.Context(), pool, parseOne(t, fmt.Sprintf(attachOrders2027, schema)), opts)
+			require.ErrorIs(t, err, migrate.ErrAcceptDefaultWriteWindowMismatch)
+			mismatch, ok := errors.AsType[*migrate.AcknowledgementMismatchError](err)
+			require.True(t, ok)
+			assert.Equal(t, schema+".orders", mismatch.Table)
 			assert.Empty(t, partitionBoundOf(t, pool, schema, "orders_2027"))
 			assert.Zero(t, constraintsOn(t, pool, schema, "orders_2027"))
 		})

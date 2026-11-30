@@ -111,6 +111,7 @@ func (c *MigrateCmd) options(logger *slog.Logger) migrate.Options {
 			BlockWrites:         c.BlockWrites,
 			Restart:             c.Restart,
 		},
+		AcceptDefaultWriteWindow: c.AcceptDefaultWriteWindow,
 	}
 }
 

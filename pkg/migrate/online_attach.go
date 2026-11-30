@@ -52,15 +52,25 @@ func onlineAttach(ctx context.Context, pool *pgxpool.Pool, st statement.Statemen
 		return verdict.Verdict{}, fmt.Errorf("migrate: %w", err)
 	}
 	logger.Debug("routing an ATTACH PARTITION to the online attach", "table", qualified(st))
+	acceptWindow := opts.AcceptDefaultWriteWindow != ""
+	if acceptWindow {
+		auditAcceptDefaultWriteWindow(opts.audit(), st)
+	}
 	start := time.Now()
 	rep, err := executor.AttachPartitionOnlineAsStep(ctx, opts.Connection, pool, pt, st.SQL(), executor.AttachPartitionOptions{
-		Attach:     opts.Budget.Brief,
-		Validate:   opts.Budget.Validate,
-		Index:      opts.Budget.Concurrent,
-		HolderWait: opts.retry().HolderWait,
+		Attach:                   opts.Budget.Brief,
+		Validate:                 opts.Budget.Validate,
+		Index:                    opts.Budget.Concurrent,
+		HolderWait:               opts.retry().HolderWait,
+		AcceptDefaultWriteWindow: acceptWindow,
 	}, opts.runStep(step))
 	elapsed := time.Since(start)
 	if err != nil {
+		if errors.Is(err, executor.ErrAttachPartitionDefaultWindow) {
+			v := defaultWindowRefusalVerdict(st, err)
+			logger.Debug("online attach refused", "reason", string(v.Reason), "class", string(v.Class), "elapsed", elapsed)
+			return v, nil
+		}
 		if r, refused := onlineAttachRefusal(err); refused {
 			v := admissionRefusalVerdict(st, err, r, false)
 			logger.Debug("online attach refused", "reason", string(v.Reason), "class", string(v.Class), "elapsed", elapsed)
@@ -83,11 +93,13 @@ func onlineAttach(ctx context.Context, pool *pgxpool.Pool, st statement.Statemen
 // onlineAttachRefusal classifies the online attach's upfront refusals, each
 // decided under its lock before it gives the table anything (a proof an
 // earlier run left on the DEFAULT partition may be dropped): the shape, the
-// table to attach, a DEFAULT partition, and a bound the attach cannot prove.
-// A table that is missing, not a plain table, or does not match the parent's
-// columns is environmental, since the statement runs once the table changes.
-// A DEFAULT partition and an unprovable bound are shapes the route does not
-// take yet: a capability boundary. ok is false for every other stop.
+// table to attach, and a bound the attach cannot prove. A DEFAULT
+// partition's window the operator did not accept is refused apart
+// (defaultWindowRefusalVerdict). A table that is missing, not a plain
+// table, or does not match the parent's columns is environmental, since the
+// statement runs once the table changes. An unprovable bound is a shape the
+// route does not take yet: a capability boundary. ok is false for every
+// other stop.
 func onlineAttachRefusal(err error) (verdict.Refusal, bool) {
 	if r, ok := admissionRefusal(err); ok {
 		return r, true
@@ -95,7 +107,7 @@ func onlineAttachRefusal(err error) (verdict.Refusal, bool) {
 	switch executor.OutcomeCode(err) {
 	case executor.CodeAttachPartitionTable:
 		return verdict.Environmental(verdict.ReasonUnsupportedStatement), true
-	case executor.CodeAttachPartitionDefaultWindow, executor.CodeAttachPartitionBoundUnprovable:
+	case executor.CodeAttachPartitionBoundUnprovable:
 		return verdict.CapabilityBoundary(verdict.ReasonUnsupportedStatement), true
 	default:
 		return verdict.Refusal{}, false

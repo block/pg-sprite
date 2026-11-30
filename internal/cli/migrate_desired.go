@@ -43,6 +43,9 @@ func (c *MigrateCmd) validateInput() error {
 		if c.AllowDestructive != "" && c.ExpectFingerprint == "" {
 			return errors.New("--allow-destructive with --desired requires --expect-fingerprint: a destructive plan runs only when the run pins the reviewed plan; review it with diff --desired, then pass its fingerprint")
 		}
+		if c.AcceptDefaultWriteWindow != "" {
+			return errors.New("--accept-default-write-window cannot be combined with --desired: a desired schema cannot express an attach, so no plan opens the window")
+		}
 		if c.BlockWrites != "" {
 			return errors.New("--block-writes cannot be combined with --desired: the plan, not the operator, decides how many copies would block the table's writes; run each statement with migrate --alter --block-writes instead")
 		}

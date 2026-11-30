@@ -10,8 +10,9 @@ import (
 // acknowledgement names a table other than the one it must name. Nothing has
 // executed. It unwraps to the acknowledgement's own sentinel —
 // [ErrForceMismatch], [ErrAcceptBlockingMismatch],
-// [ErrAllowDestructiveMismatch], [ErrRestartMismatch], or
-// [ErrBlockWritesMismatch] — so errors.Is answers that sentinel and no
+// [ErrAllowDestructiveMismatch], [ErrRestartMismatch],
+// [ErrBlockWritesMismatch], or [ErrAcceptDefaultWriteWindowMismatch] — so
+// errors.Is answers that sentinel and no
 // other. An adapter that asks whether an error is any wrong-table
 // acknowledgement uses errors.As once, and one that shows the operator what
 // they gave and what the target is reads the fields rather than the message.
@@ -73,6 +74,8 @@ func (a ackKind) mismatchErr() error {
 		return ErrRestartMismatch
 	case ackBlockWrites:
 		return ErrBlockWritesMismatch
+	case ackAcceptDefaultWriteWindow:
+		return ErrAcceptDefaultWriteWindowMismatch
 	default:
 		return nil
 	}

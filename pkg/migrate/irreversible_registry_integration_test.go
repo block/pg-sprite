@@ -51,6 +51,10 @@ type irreversibleScenario struct {
 	// orders table (two partitions, the index events_kind_idx on the
 	// parent), and whose index tree must still stand after the refusal.
 	partitionedEvents bool
+	// setup is SQL, with {schema} standing for the table's schema, run on
+	// the fixture before the scenario, for an entry whose statement needs a
+	// table shape the fixture does not build.
+	setup string
 }
 
 // newPartitionedEvents creates the range-partitioned events table with
@@ -213,7 +217,42 @@ func irreversibleScenarios() map[string]irreversibleScenario {
 			cause:    verdict.Cause(preflight.CopySwapCauseLogicalDecodingUnavailable),
 			mismatch: mismatchIs(ErrBlockWritesMismatch),
 		},
+		// The orders table is given a DEFAULT partition in place of
+		// orders_high, and orders_mid to attach beside it: the attach would
+		// refuse the DEFAULT partition's writes inside the new bound until
+		// it commits.
+		"online attach beside a DEFAULT partition": {
+			sql: `ALTER TABLE {schema}.orders ATTACH PARTITION {schema}.orders_mid FOR VALUES FROM (500) TO (600)`,
+			options: func(cfg dbconn.Config, _, ack string) Options {
+				opts := DefaultOptions()
+				opts.Connection = cfg
+				opts.AcceptDefaultWriteWindow = ack
+				return opts
+			},
+			mismatch:          mismatchIs(ErrAcceptDefaultWriteWindowMismatch),
+			partitionedOrders: true,
+			setup: `
+				ALTER TABLE {schema}.orders DETACH PARTITION {schema}.orders_high;
+				CREATE TABLE {schema}.orders_default PARTITION OF {schema}.orders DEFAULT;
+				CREATE TABLE {schema}.orders_mid (
+					id   bigint,
+					qty  integer,
+					note text
+				)`,
+		},
 	}
+}
+
+// withSetup runs the scenario's setup on the fixture and returns the
+// table's catalog state after it, or before unchanged when there is none.
+func (sc irreversibleScenario) withSetup(t *testing.T, pool *pgxpool.Pool, schema, before string) string {
+	t.Helper()
+	if sc.setup == "" {
+		return before
+	}
+	_, err := pool.Exec(t.Context(), strings.ReplaceAll(sc.setup, "{schema}", schema))
+	require.NoError(t, err)
+	return tableCatalogState(t, pool, schema)
 }
 
 // Every operation in the acknowledgement registry is refused, with the
@@ -251,6 +290,7 @@ func TestIrreversibleOperationsAreGated(t *testing.T) {
 			if op.refusal != "" {
 				t.Run("refused without the acknowledgement", func(t *testing.T) {
 					cfg, pool, schema, before := newIrreversibleFixture(t, serverURL, sc.partitionedOrders)
+					before = sc.withSetup(t, pool, schema, before)
 					if sc.partitionedEvents {
 						newPartitionedEvents(t, pool, schema)
 					}
@@ -270,6 +310,7 @@ func TestIrreversibleOperationsAreGated(t *testing.T) {
 			if sc.leftover {
 				t.Run("a stopped run's leftover stays without the acknowledgement", func(t *testing.T) {
 					cfg, pool, schema, before := newIrreversibleFixture(t, serverURL, sc.partitionedOrders)
+					before = sc.withSetup(t, pool, schema, before)
 					table := schema + ".orders"
 					shadow := pgx.Identifier{schema, schemachange.ShadowName(schema, "orders")}.Sanitize()
 					_, err := pool.Exec(t.Context(), `CREATE TABLE `+shadow+` (id bigint PRIMARY KEY)`)
@@ -289,6 +330,7 @@ func TestIrreversibleOperationsAreGated(t *testing.T) {
 
 			t.Run("a usage error when the acknowledgement names another table", func(t *testing.T) {
 				cfg, pool, schema, before := newIrreversibleFixture(t, serverURL, sc.partitionedOrders)
+				before = sc.withSetup(t, pool, schema, before)
 				if sc.partitionedEvents {
 					newPartitionedEvents(t, pool, schema)
 				}

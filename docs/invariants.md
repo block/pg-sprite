@@ -2176,8 +2176,8 @@ Each refusal is a preflight **error with a stated reason** — never a warning, 
   its converged-table return), and the CLI's dry run all apply to the resolved table,
   `ErrAllowDestructiveNeedsFingerprint`; `ErrForceNotSupported`,
   `ErrAcceptBlockingNotSupported`, `ErrAllowDestructiveNotSupported`, `ErrRestartNotSupported`,
-  `ErrBlockWritesNotSupported`; `ErrForceMismatch`, `ErrAcceptBlockingMismatch`,
-  `ErrAllowDestructiveMismatch`, `ErrRestartMismatch`, `ErrBlockWritesMismatch`, each the
+  `ErrBlockWritesNotSupported`, `ErrAcceptDefaultWriteWindowNotSupported`; `ErrForceMismatch`, `ErrAcceptBlockingMismatch`,
+  `ErrAllowDestructiveMismatch`, `ErrRestartMismatch`, `ErrBlockWritesMismatch`, `ErrAcceptDefaultWriteWindowMismatch`, each the
   `Unwrap` of an `AcknowledgementMismatchError` through `mismatchErr`;
   `TestEveryAcknowledgementKindUnwrapsToItsOwnMismatchSentinel`), `pkg/planner` (`DestructiveOpKinds`), `internal/cli`
   (`validateInput`). *Test obligation:* `TestIrreversibleOperationRegistryIsComplete` for the
