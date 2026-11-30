@@ -51,7 +51,7 @@ func New(version string) *CLI {
 type DBFlags struct {
 	URL              string        `help:"PostgreSQL connection URL or key=value DSN." env:"PGSPRITE_URL" required:""`
 	CACert           string        `help:"CA bundle path for verify-full TLS. Overrides the URL's sslmode: every network host is verified against the bundle, with no plaintext or unverified fallback; refused with sslmode=disable. RDS/Aurora endpoints verify with the embedded bundle automatically, every host of a multi-host URL included." env:"PGSPRITE_CA_CERT" type:"existingfile"`
-	LockTimeout      time.Duration `help:"Session lock_timeout applied to every statement. At least 1ms; 0 uses the default. Under migrate --copy-and-swap it also bounds each cutover attempt (see --cutover-attempts), and must then be shorter than 15s, half the swap's 30s statement timeout, whatever the statement routes to." default:"3s"`
+	LockTimeout      time.Duration `help:"Session lock_timeout applied to every statement. At least 1ms; 0 uses the default. Under migrate --copy-and-swap it is also the lock_timeout of every step that locks the table, its shadow, or the old table (the copy-and-swap guide lists them; see --cutover-attempts for the swap), and must then be shorter than 15s, whatever the statement routes to." default:"3s"`
 	StatementTimeout time.Duration `help:"Session statement_timeout applied to every statement. At least 1ms; 0 uses the default." default:"30s"`
 	Debug            bool          `help:"Log statement-level tracing and lifecycle diagnostics to stderr."`
 
@@ -235,20 +235,20 @@ func (c *MigrateCmd) Validate(kctx *kong.Context) error {
 	return c.validateCutoverBudget(kctx)
 }
 
-// validateCutoverBudget refuses a copy-and-swap cutover budget the swap
-// could not honour, naming the flag. An explicit --cutover-attempts must
-// be between one and schemachange.MaxLockAttempts: zero is the library's
+// validateCutoverBudget refuses a copy-and-swap lock budget the run could
+// not honour, naming the flag. An explicit --cutover-attempts must be
+// between one and schemachange.MaxLockAttempts: zero is the library's
 // "unset", so typed on the command line it would silently mean five. With
-// the route open, --lock-timeout bounds each cutover attempt, whatever the
-// statement routes to, and must be shorter than half the swap's statement
-// timeout: the swap waits for two locks in one statement, and two waits
-// that overrun it end the run with no retry.
+// the route open, --lock-timeout bounds every lock wait of the run,
+// whatever the statement routes to, and must be shorter than half its
+// steps' statement timeout: the swap waits for two locks in one
+// statement, and two waits that overrun it end the run with no retry.
 func (c *MigrateCmd) validateCutoverBudget(kctx *kong.Context) error {
 	if flagSupplied(kctx, "cutover-attempts") && (c.CutoverAttempts < 1 || c.CutoverAttempts > schemachange.MaxLockAttempts) {
 		return fmt.Errorf("--cutover-attempts must be between 1 and %d, got %d", schemachange.MaxLockAttempts, c.CutoverAttempts)
 	}
 	if c.CopyAndSwap && 2*c.LockTimeout >= dbconn.DefaultStatementTimeout {
-		return fmt.Errorf("--lock-timeout %s bounds each copy-and-swap cutover attempt once --copy-and-swap opens the route, whatever the statement, and must be shorter than half the swap's %s statement timeout, since the swap waits for two locks in one statement",
+		return fmt.Errorf("--lock-timeout %s bounds every lock wait of the copy-and-swap run once --copy-and-swap opens the route, whatever the statement, and must be shorter than half its steps' %s statement timeout, since the swap waits for two locks in one statement",
 			c.LockTimeout, dbconn.DefaultStatementTimeout)
 	}
 	return nil

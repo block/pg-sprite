@@ -32,9 +32,12 @@ export PGSPRITE_URL='postgres://pgsprite:pgsprite@localhost:5432/pgsprite?sslmod
 
 Every session pg-sprite opens runs under a bounded `lock_timeout` (3s) and,
 for ordinary statements, a `statement_timeout` (30s); `--lock-timeout` and
-`--statement-timeout` change them. `--lock-timeout` also bounds each attempt
-of a copy-and-swap's cutover lock, and with `--copy-and-swap` must be shorter
-than the swap's own 30s `statement_timeout`. The two long steps have budgets of their
+`--statement-timeout` change them. `--lock-timeout` is also the `lock_timeout`
+of every copy-and-swap step that locks the table, its shadow, or the old table
+(the shadow build, the write fence, the copy, the verification, the cutover
+attempts, the drop of the old table), and with `--copy-and-swap` must be
+shorter than 15s, half those steps' own 30s `statement_timeout`, since the swap
+waits for two locks in one statement. The two long steps have budgets of their
 own, which `--statement-timeout` does not extend: a concurrent index build
 (`--index-build-timeout`, 30m) and a `VALIDATE CONSTRAINT`
 (`--validate-timeout`, 30m). For TLS, pass a CA bundle with `--ca-cert` (or
@@ -398,7 +401,9 @@ holds the table through the cutover stops the run
 attempts, 20s by default; `--cutover-attempts 2 --lock-timeout 1s` gives way
 after 2.5s, and the largest budget allowed, 10 attempts with `--lock-timeout`
 just under 15s, waits about 172s, with a `--block-writes` run's writes blocked
-throughout ([cutover lock budget](copy-and-swap.md#cutover-lock-budget)).
+throughout ([cutover](copy-and-swap.md#cutover)). Every other step of the
+run that locks the table, the drop of the old table included, gives way after
+`--lock-timeout` too ([lock budget](copy-and-swap.md#lock-budget)).
 Choosing between live and offline, what a run needs, and how to stop one are
 in [copy-and-swap.md](copy-and-swap.md).
 

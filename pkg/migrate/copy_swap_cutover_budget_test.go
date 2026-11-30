@@ -16,7 +16,7 @@ import (
 // neither cuts over under the swap's own defaults.
 func TestCopySwapCutoverBudgetsReachTheRunner(t *testing.T) {
 	logger := slog.New(slog.DiscardHandler)
-	got := CopySwapOptions{CutoverLockAttempts: 2, CutoverLockTimeout: time.Second}.runOptions(logger).Cutover
+	got := CopySwapOptions{CutoverLockAttempts: 2, LockTimeout: time.Second}.runOptions(logger).Cutover
 	assert.Equal(t, schemachange.CutoverOptions{
 		Options:      schemachange.Options{LockTimeout: time.Second},
 		LockAttempts: 2,
@@ -37,24 +37,26 @@ func TestCopySwapCutoverBudgetsAreBounded(t *testing.T) {
 		name     string
 		attempts int
 		timeout  time.Duration
-		refused  bool
+		// refused is the field the refusal names; empty for an admitted
+		// budget.
+		refused string
 	}{
-		{name: "defaults", refused: false},
-		{name: "a tightened budget", attempts: 1, timeout: time.Millisecond, refused: false},
-		{name: "the most attempts", attempts: schemachange.MaxLockAttempts, timeout: 14999 * time.Millisecond, refused: false},
-		{name: "negative attempts", attempts: -1, refused: true},
-		{name: "attempts above the cap", attempts: schemachange.MaxLockAttempts + 1, refused: true},
-		{name: "a negative lock timeout", timeout: -time.Second, refused: true},
-		{name: "a lock timeout below a millisecond", timeout: 999 * time.Microsecond, refused: true},
-		{name: "a lock timeout of half the statement timeout", timeout: 15 * time.Second, refused: true},
+		{name: "defaults"},
+		{name: "a tightened budget", attempts: 1, timeout: time.Millisecond},
+		{name: "the most attempts", attempts: schemachange.MaxLockAttempts, timeout: 14999 * time.Millisecond},
+		{name: "negative attempts", attempts: -1, refused: "Options.CopySwap.CutoverLockAttempts"},
+		{name: "attempts above the cap", attempts: schemachange.MaxLockAttempts + 1, refused: "Options.CopySwap.CutoverLockAttempts"},
+		{name: "a negative lock timeout", timeout: -time.Second, refused: "Options.CopySwap.LockTimeout"},
+		{name: "a lock timeout below a millisecond", timeout: 999 * time.Microsecond, refused: "Options.CopySwap.LockTimeout"},
+		{name: "a lock timeout of half the statement timeout", timeout: 15 * time.Second, refused: "Options.CopySwap.LockTimeout"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			opts := DefaultOptions()
-			opts.CopySwap = CopySwapOptions{Enabled: true, CutoverLockAttempts: tc.attempts, CutoverLockTimeout: tc.timeout}
+			opts.CopySwap = CopySwapOptions{Enabled: true, CutoverLockAttempts: tc.attempts, LockTimeout: tc.timeout}
 			err := opts.validate()
-			if tc.refused {
+			if tc.refused != "" {
 				require.Error(t, err)
-				assert.Contains(t, err.Error(), "Options.CopySwap.CutoverLock")
+				assert.Contains(t, err.Error(), tc.refused, "the refusal names the field")
 				return
 			}
 			require.NoError(t, err)
@@ -63,7 +65,7 @@ func TestCopySwapCutoverBudgetsAreBounded(t *testing.T) {
 
 	t.Run("a closed route reads neither", func(t *testing.T) {
 		opts := DefaultOptions()
-		opts.CopySwap = CopySwapOptions{CutoverLockAttempts: -1, CutoverLockTimeout: 45 * time.Second}
+		opts.CopySwap = CopySwapOptions{CutoverLockAttempts: -1, LockTimeout: 45 * time.Second}
 		require.NoError(t, opts.validate())
 	})
 }
