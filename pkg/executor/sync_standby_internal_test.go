@@ -24,6 +24,9 @@ func TestRequiredSynchronousStandbys(t *testing.T) {
 		"FIRST 2 a":        1,
 		"FIRSTNAME (a)":    1,
 		"FIRST  4  (a, b)": 4,
+		"ANY\v2\v(a, b)":   2,
+		"\vFIRST\f3\r(a)":  3,
+		"\v2\t(a, b)":      2,
 	}
 	for names, want := range cases {
 		assert.Equal(t, want, requiredSynchronousStandbys(names), "synchronous_standby_names %q", names)
@@ -49,6 +52,17 @@ func TestSynchronousStandbyRefusal(t *testing.T) {
 			require.NotNil(t, got, mode)
 			assert.Equal(t, SynchronousStandbyMissingError{StandbyNames: "ghost", Required: 1}, *got, mode)
 		}
+	})
+	t.Run("a quorum separated by a vertical tab", func(t *testing.T) {
+		got := synchronousStandbyRefusal(synchronousStandbyFacts{standbyNames: "ANY\v2 (a, b)", synchronousCommit: "on", synchronous: 1})
+		require.NotNil(t, got, "PostgreSQL reads the vertical tab as whitespace, so two standbys must confirm")
+		assert.Equal(t, 2, got.Required)
+		assert.Equal(t, 1, got.Connected)
+	})
+	t.Run("a name the scanner reads as a standby, not as whitespace", func(t *testing.T) {
+		got := synchronousStandbyRefusal(synchronousStandbyFacts{standbyNames: "\u00a0", synchronousCommit: "on"})
+		require.NotNil(t, got, "a no-break space is a name byte to PostgreSQL's scanner")
+		assert.Equal(t, 1, got.Required)
 	})
 	t.Run("fewer standbys than the quorum", func(t *testing.T) {
 		got := synchronousStandbyRefusal(synchronousStandbyFacts{standbyNames: "FIRST 2 (a, b)", synchronousCommit: "on", synchronous: 1})

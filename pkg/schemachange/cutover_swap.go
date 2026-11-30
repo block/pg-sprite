@@ -70,8 +70,9 @@ func swapInTx(ctx context.Context, tx pgx.Tx, lock *dbconn.TableLockSession, rea
 		return SwappedTable{}, err
 	}
 	// INV: LK-2 — a swap whose commit would wait for a missing synchronous
-	// standby is refused before the lock, since PostgreSQL keeps waiting
-	// through every budget and the lock would block the source's reads.
+	// standby is refused before the lock: no server timeout ends the commit's
+	// wait, a cancel ends it only once the commit already stands, and the
+	// lock would block the source's reads meanwhile.
 	if err := executor.RefuseCommitWaitingOnMissingStandby(ctx, tx); err != nil {
 		return SwappedTable{}, err
 	}

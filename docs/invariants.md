@@ -984,13 +984,16 @@ to another pass (it would validate that leaf under the locks), for a bounded num
 reads back that every leaf's adopted foreign key is the one its leaf step validated, under the
 same OID, rolling back with an invariant violation otherwise
 (`TestAddPartitionedForeignKeyParentStepLocks`, `TestAddPartitionedForeignKeyParentStepFailsClosed`).
-A commit on a server that waits for synchronous standbys keeps waiting through a cancel and every
-budget, and holds the step's locks while it does, so a native step, an accepted blocking step, a
+A commit on a server that waits for synchronous standbys holds the step's locks until a standby
+confirms it. PostgreSQL turns `statement_timeout` off before it finishes the transaction, so no
+server timeout ends the wait; a cancel ends it, but only after the commit is durable on the primary,
+so the change stands and may not have replicated. Therefore a native step, an accepted blocking step, a
 blocking index drop, a table drop, a row security change, and each cutover swap attempt read `synchronous_standby_names`,
 `synchronous_commit`, and `pg_stat_replication` in their own transaction before their first lock, and are
 refused with `executor.SynchronousStandbyMissingError` (`synchronous-standby-missing`) when fewer
 synchronous standbys are connected than each commit waits for, or when the role cannot see whether
-they are synchronous (`pkg/executor/sync_standby.go`;
+they are synchronous. The check is one sample taken before the first lock, so a standby that
+disconnects after it still leaves the commit waiting (`pkg/executor/sync_standby.go`;
 `TestExecuteNativeRefusesWhileSynchronousStandbyMissing`,
 `TestExecuteNativeRefusesWhenTheRoleCannotSeeTheStandby`,
 `TestExecuteNativeRunsWithSynchronousStandbyConnected`,

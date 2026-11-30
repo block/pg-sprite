@@ -12,10 +12,16 @@ import (
 
 // SynchronousStandbyMissingError refuses a step that takes a lock reads wait
 // on when the server is configured to wait for synchronous standbys that are
-// not there. Every commit on such a server waits until enough standbys
-// confirm it, and PostgreSQL keeps waiting through a cancel or a
-// statement_timeout, so the step's commit would hold its lock, and block the
-// table's reads, until a standby returns. Nothing was executed.
+// not there. Every commit on such a server waits, still holding the step's
+// locks, until enough standbys confirm it. PostgreSQL turns statement_timeout
+// off before it finishes a transaction, so no server timeout ends that wait.
+// A cancel does end it, but only after the commit is already durable on the
+// primary: the change stands and may not have reached any standby. So the
+// step's commit would block the table's reads until a standby returns or a
+// cancel leaves it committed but unreplicated. Nothing was executed.
+//
+// The check reads the standbys once, before the step's first lock. A standby
+// that disconnects after that read still leaves the commit waiting.
 //
 // Hidden counts the WAL senders whose state this role cannot read: without
 // pg_monitor or pg_read_all_stats a role sees that a standby is connected
@@ -111,7 +117,7 @@ func RefuseCommitWaitingOnMissingStandby(ctx context.Context, tx pgx.Tx) error {
 // value is taken to wait, so a setting this code does not know never lets a
 // step run on a guess.
 func synchronousStandbyRefusal(f synchronousStandbyFacts) *SynchronousStandbyMissingError {
-	if strings.TrimSpace(f.standbyNames) == "" {
+	if strings.Trim(f.standbyNames, " \t\n\r\f\v") == "" {
 		return nil
 	}
 	switch strings.ToLower(f.synchronousCommit) {
@@ -130,10 +136,16 @@ func synchronousStandbyRefusal(f synchronousStandbyFacts) *SynchronousStandbyMis
 	}
 }
 
+// postgresSpace is the whitespace PostgreSQL's synchronous_standby_names
+// scanner skips: space, tab, newline, carriage return, form feed and
+// vertical tab. Go's \s leaves out the vertical tab, and Unicode-aware
+// trimming takes in characters the scanner reads as part of a name.
+const postgresSpace = `[ \t\n\r\f\v]`
+
 // numSyncPattern matches the FIRST num_sync (...) and ANY num_sync (...)
 // forms of synchronous_standby_names, and the bare num_sync (...) form,
 // which means FIRST. A list of names alone means one standby.
-var numSyncPattern = regexp.MustCompile(`(?i)^\s*(?:(?:first|any)\s+)?(\d+)\s*\(`)
+var numSyncPattern = regexp.MustCompile(`(?i)^` + postgresSpace + `*(?:(?:first|any)` + postgresSpace + `+)?(\d+)` + postgresSpace + `*\(`)
 
 // requiredSynchronousStandbys is how many standbys must confirm each commit
 // under the synchronous_standby_names value names.
