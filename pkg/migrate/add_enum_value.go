@@ -40,7 +40,7 @@ func enumTypeFacts(ctx context.Context, pool *pgxpool.Pool, st statement.Stateme
 // attempt that confirms before the commit that the label went to that
 // type.
 func addEnumValue(ctx context.Context, pool *pgxpool.Pool, st statement.Statement, opts Options, step int, logger *slog.Logger) (verdict.Verdict, error) {
-	if err := rejectTableAcks(opts, "adding an enum value"); err != nil {
+	if err := RejectTypeStatementAcks(st, opts); err != nil {
 		return verdict.Verdict{}, err
 	}
 	canonical, err := statement.Canonical(st.SQL())
@@ -90,6 +90,20 @@ func addEnumValue(ctx context.Context, pool *pgxpool.Pool, st statement.Statemen
 		Detail: fmt.Sprintf("committed within budgets (lock %s, statement %s): %s carries the value, and no table was locked",
 			opts.Budget.Brief.LockTimeout, opts.Budget.Brief.StatementTimeout, et.Qualified()),
 	}, nil
+}
+
+// RejectTypeStatementAcks refuses, for a statement that names a type, every
+// acknowledgement that names a table, as the apply does before it runs the
+// statement; a dry run calls it to end in the same error. Any other
+// statement passes.
+func RejectTypeStatementAcks(st statement.Statement, opts Options) error {
+	switch st.Kind() {
+	case statement.KindAddEnumValue:
+		return rejectTableAcks(opts, "adding an enum value")
+	case statement.KindCreateEnumType:
+		return rejectTableAcks(opts, "creating an enum type")
+	}
+	return nil
 }
 
 // rejectTableAcks refuses every acknowledgement that names a table for a

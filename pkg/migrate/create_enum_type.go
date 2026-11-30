@@ -25,7 +25,7 @@ import (
 // attempt that confirms before the commit that it created exactly the
 // declared type, owned by the create owner.
 func createEnumType(ctx context.Context, pool *pgxpool.Pool, st statement.Statement, opts Options, step int, logger *slog.Logger) (verdict.Verdict, error) {
-	if err := rejectTableAcks(opts, "creating an enum type"); err != nil {
+	if err := RejectTypeStatementAcks(st, opts); err != nil {
 		return verdict.Verdict{}, err
 	}
 	canonical, err := statement.Canonical(st.SQL())
