@@ -35,6 +35,7 @@ The invariant registry (invariant IDs referenced below) lives in
 | `pkg/diffplan` — desired schema → routed convergence plan, the declarative front door as a library (the CLI `diff` and embedding orchestrators share it) | ❌ periphery | exists | — |
 | `pkg/migrate` — one gated statement → resolve, classify, route, execute → one verdict; the imperative front door as a library (the CLI `migrate` and embedding orchestrators share it), plus the desired-state execution loop (`RunDesired`: derive the convergence plan, admit it as a whole, run each planned statement back through the same pipeline) | ❌ periphery² | exists | CO-9 (the target resolve and the accept-blocking table lookup are `pg_catalog`-qualified) |
 | `internal/cli` — CLI, flags, help, prompts | ❌ periphery | `migrate`, `pull`, `diff`, `fmt`, `lint`, `suggest`, `capabilities`, `status`, `reap`, and `discard` exist | — |
+| `internal/bytesize` — the size syntax the CLI's size flags and the load proofs read | ❌ periphery | exists; stdlib only | — |
 | `pkg/progress` — strategy-wide progress snapshots; the executors' observation seam (core imports it, so its locking discipline is core-critical); the `WorkSource` seam for engine-measured steps such as the copy and the checksum pass | ✅ core | native progress and the work-source seam exist; the copier and the checksum verifier fill it | — |
 | orchestrator adapter | ❌ periphery | planned (Phase 11) | OC-* hold *at* the boundary |
 | `internal/testutil` | ❌ test-only | exists | — |
@@ -74,7 +75,7 @@ The short version — the full rules live in [docs/tcb-model.md](docs/tcb-model.
   requester is (CLI, planner, orchestrator). The periphery may request; the core enforces.
 - **Domain types make illegal states unrepresentable.** Validating passages return proof types
   with package-private constructors (`statement.Statement`, `statement.DesiredSchema`,
-  `preflight.PreflightedTable`, `preflight.AbsentTarget`, `preflight.CreationRole`,
+  `preflight.PreflightedTable`, `preflight.AbsentTarget`, `preflight.AbsentType`, `preflight.CreationRole`,
   `preflight.PrivilegedRole`, `preflight.EnumTarget`, `preflight.CopySwapShape`, `preflight.CopySwapTarget`,
   `preflight.GoneTable`,
   `dbconn.TableLock`, `checksum.VerifiedShadow`, and `checksum.CleanWatermark`); dangerous
@@ -136,8 +137,9 @@ The short version — the full rules live in [docs/tcb-model.md](docs/tcb-model.
   ST-2 keys on is the digest of the execute-and-introspect model, and the design fixes that
   model as `pkg/schemadiff`'s ([copy-and-swap D1](docs/copy-and-swap-design.md#d1--no-durable-scratch-database));
   a second in-core introspection would have to stay identical to it to be worth anything.
-  `pkg/schemadiff` imports only `pgx/v5`, `pkg/dbconn`, and `pkg/statement`, so no new
-  third-party code enters the core, but its introspection queries now carry the core's review
+  `pkg/schemadiff` imports only `pgx/v5`, `pkg/dbconn`, `pkg/statement`, and `pkg/preflight`,
+  whose `CheckPlanPrivileges` gives the scratch build its typed refusal for a missing grant,
+  so no new third-party code enters the core, but its introspection queries now carry the core's review
   bar even though the package's diff and render duties stay periphery.
   pg-sprite **never imports `block/spirit` as a module**: we port ideas with citations, not
   code.

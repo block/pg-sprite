@@ -314,7 +314,7 @@ func runDesired(ctx context.Context, pool *pgxpool.Pool, req DesiredRequest, opt
 		return DesiredResult{}, err
 	}
 	report, err := diffplan.Plan(ctx, pool, diffplan.Request{Schema: req.Schema, Desired: req.Desired, ForeignKeySchemas: req.ForeignKeySchemas})
-	if ref, ok := desiredPlanRefusal(err); ok {
+	if ref, ok := desiredRunRefusal(err); ok {
 		return DesiredResult{}.refused(ref, fmt.Sprintf("%v; nothing was planned or executed", err)), nil
 	}
 	if err != nil {

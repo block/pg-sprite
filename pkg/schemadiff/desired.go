@@ -14,6 +14,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/block/pg-sprite/pkg/dbconn"
+	"github.com/block/pg-sprite/pkg/preflight"
 	"github.com/block/pg-sprite/pkg/statement"
 )
 
@@ -72,6 +73,14 @@ type DesiredOptions struct {
 	// foreign key into a managed schema would tie this table's plan to a
 	// table another plan may change. Empty admits none.
 	ForeignKeySchemas []string
+	// NewEnumTypes are the enum types the same change creates in the target
+	// schema before this table's statements run. The scratch build creates
+	// each one first, with its declared labels, so a column of a type the
+	// change also creates binds to it, as it will when the change runs. A
+	// caller lists only types the live schema does not hold: one listed
+	// here shadows a live type of the same name. diffplan.Plan refuses such
+	// a listing before it builds anything.
+	NewEnumTypes []statement.DesiredEnumType
 }
 
 // ErrForeignKeySchemaNotAllowed is returned when a desired foreign key
@@ -90,7 +99,7 @@ func IntrospectDesiredWith(ctx context.Context, db *pgxpool.Pool, schema string,
 	if err := refuseUnreachableForeignSchemas(desired.Table(), schema, foreign, opts.ForeignKeySchemas); err != nil {
 		return Model{}, err
 	}
-	refs := referencedFrom{schema: schema, tables: desired.ReferencedTables(), foreign: foreign}
+	refs := referencedFrom{schema: schema, tables: desired.ReferencedTables(), foreign: foreign, enumTypes: opts.NewEnumTypes}
 	return introspectDesiredStatements(ctx, db, desired.Table(), desired.Statements(), refs, desired.ExtensionSchemas())
 }
 
@@ -119,14 +128,17 @@ func refuseUnreachableForeignSchemas(table, target string, foreign []statement.T
 }
 
 // referencedFrom names the live tables the scratch schema copies before the
-// desired statements run, and the schema they are read from. The zero value
-// copies nothing.
+// desired statements run, the schema they are read from, and the enum types
+// the change creates. The zero value copies and creates nothing.
 type referencedFrom struct {
 	schema string
 	tables []string
 	// foreign are the tables in other schemas, each copied into a stand-in
 	// schema created for its schema.
 	foreign []statement.TableName
+	// enumTypes are the enum types the change creates, each created on the
+	// scratch schema before the desired statements run.
+	enumTypes []statement.DesiredEnumType
 }
 
 func introspectDesiredStatements(ctx context.Context, db *pgxpool.Pool, table string, statements []statement.Statement, refs referencedFrom, extensions []string) (Model, error) {
@@ -159,6 +171,13 @@ func introspectDesiredTransaction(ctx context.Context, tx pgx.Tx, table string, 
 		return Model{}, err
 	}
 
+	// CREATE SCHEMA needs CREATE on the database, and the desired
+	// statements need USAGE on the target schema to reach its types and
+	// sequences. A role without either gets a *preflight.PrivilegeError
+	// naming the grant, not an error that names none.
+	if err := preflight.CheckPlanPrivileges(ctx, tx, refs.schema); err != nil {
+		return Model{}, err
+	}
 	if _, err := tx.Exec(ctx, "CREATE SCHEMA "+pgx.Identifier{scratch}.Sanitize()); err != nil {
 		return Model{}, fmt.Errorf("create scratch schema: %w", err)
 	}
@@ -186,6 +205,9 @@ func introspectDesiredTransaction(ctx context.Context, tx pgx.Tx, table string, 
 	}
 	standIns, err := createForeignStandIns(ctx, tx, refs.foreign)
 	if err != nil {
+		return Model{}, err
+	}
+	if err := createNewEnumTypes(ctx, tx, scratch, refs.enumTypes); err != nil {
 		return Model{}, err
 	}
 	// Statements arrive in execution order — the CREATE TABLE first — so
@@ -389,4 +411,24 @@ func scratchSchemaName() (string, error) {
 		return "", fmt.Errorf("generate scratch schema name: %w", err)
 	}
 	return ScratchSchemaPrefix + hex.EncodeToString(b[:]), nil
+}
+
+// createNewEnumTypes creates on the scratch schema each enum type the change
+// creates, with its declared labels, so the desired statements bind a column
+// of that type exactly as they will once the change has created it. The
+// scratch schema is first on the path, so an unqualified name resolves there,
+// and the model prints it unqualified, as a live type in the target does.
+func createNewEnumTypes(ctx context.Context, tx pgx.Tx, scratch string, types []statement.DesiredEnumType) error {
+	for _, desired := range types {
+		changes, err := CreateEnumType(scratch, desired)
+		if err != nil {
+			return err
+		}
+		for _, c := range changes {
+			if _, err := tx.Exec(ctx, c.SQL); err != nil {
+				return fmt.Errorf("create enum type %q on the scratch schema: %w", desired.Name(), err)
+			}
+		}
+	}
+	return nil
 }

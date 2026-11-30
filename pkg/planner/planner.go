@@ -302,6 +302,17 @@ const (
 	// leaves the partition constraints finished so far; running the same
 	// statement again resumes from them.
 	ExecutionPartitionedKeyBuild Execution = "partitioned-key-build"
+	// ExecutionOnlineAttach: the one step is an ALTER TABLE ... ATTACH
+	// PARTITION ... FOR VALUES, and it runs as the online attach, not as the
+	// statement: the new table is given a validated CHECK that implies the
+	// bound, the parent's CHECKs and NOT NULLs, its indexes built
+	// concurrently, and its foreign keys validated, all while writes go on,
+	// and the ATTACH then changes only the catalog. The statement must not be
+	// run as written, which would scan the new table and build its indexes
+	// under ACCESS EXCLUSIVE. A failed or interrupted run leaves what the
+	// earlier steps finished on the new table; running the same statement
+	// again resumes from it.
+	ExecutionOnlineAttach Execution = "online-attach"
 )
 
 // Executions returns the closed set of Execution values. It is part of the
@@ -309,7 +320,7 @@ const (
 // format_version bump, and a consumer that meets an unrecognized value must
 // treat the sequence as unknown and refuse to run it.
 func Executions() []Execution {
-	return []Execution{ExecutionAutocommit, ExecutionPartitionedIndexBuild, ExecutionBlockingIndexDrop, ExecutionPartitionedKeyBuild, ExecutionPartitionedForeignKeyBuild}
+	return []Execution{ExecutionAutocommit, ExecutionPartitionedIndexBuild, ExecutionBlockingIndexDrop, ExecutionPartitionedKeyBuild, ExecutionPartitionedForeignKeyBuild, ExecutionOnlineAttach}
 }
 
 // Decision is the classification of one operation.
@@ -1901,6 +1912,11 @@ func classifyOp(op statement.Op, st statement.Statement, facts Facts, sql string
 		// alone: no table that uses the type is locked, scanned, or
 		// rewritten, and the existing labels keep their order. Sessions
 		// can use the new label once the statement commits.
+		d.Route, d.Reason = RouteNative, ReasonMetadataOnly
+
+	case statement.OpCreateEnumType:
+		// Creating a type writes its catalog rows and locks nothing a
+		// session already uses: no table can use a type before it exists.
 		d.Route, d.Reason = RouteNative, ReasonMetadataOnly
 
 	default:

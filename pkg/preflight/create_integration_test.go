@@ -2,6 +2,7 @@ package preflight_test
 
 import (
 	"fmt"
+	"slices"
 	"testing"
 
 	"github.com/jackc/pgx/v5"
@@ -251,4 +252,53 @@ func TestCheckCreatePrivilegesRefusesEmptySearchPath(t *testing.T) {
 	assert.ErrorIs(t, err, preflight.ErrNoCreationSchema)
 	assert.NotErrorIs(t, err, preflight.ErrSchemaNotFound,
 		"an unresolvable search_path is not a missing schema — there is no schema name to report missing")
+}
+
+// The create proof reports who owns the schema's existing tables, so a
+// caller can tell an operator that a created table will be owned by a role
+// none of its neighbors use. Only ordinary and partitioned tables count: a
+// view or a sequence is not where the application's table grants live.
+func TestCheckCreatePrivilegesReportsTheSchemaTableOwners(t *testing.T) {
+	serverURL := testutil.StartPostgres(t)
+	admin, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: serverURL})
+	require.NoError(t, err)
+	t.Cleanup(admin.Close)
+	schema := testutil.NewSchema(t, admin)
+	ctx := t.Context()
+
+	const password = "create-test-password"
+	role := testutil.NewRole(t, admin, "LOGIN PASSWORD '"+password+"'")
+	engine := connectAs(t, serverURL, role, password)
+	_, err = admin.Exec(ctx, fmt.Sprintf("GRANT USAGE, CREATE ON SCHEMA %s TO %s",
+		pgx.Identifier{schema}.Sanitize(), pgx.Identifier{role}.Sanitize()))
+	require.NoError(t, err)
+
+	proof, err := preflight.CheckCreatePrivileges(ctx, engine, schema)
+	require.NoError(t, err)
+	assert.Empty(t, proof.SchemaTableOwners(), "an empty schema has no neighbors")
+
+	appOwner := testutil.NewRole(t, admin, "")
+	otherOwner := testutil.NewRole(t, admin, "")
+	viewOwner := testutil.NewRole(t, admin, "")
+	q := pgx.Identifier{schema}.Sanitize()
+	for _, stmt := range []string{
+		fmt.Sprintf("CREATE TABLE %s.orders (id bigint)", q),
+		fmt.Sprintf("CREATE TABLE %s.items (id bigint)", q),
+		fmt.Sprintf("CREATE TABLE %s.events (id bigint) PARTITION BY RANGE (id)", q),
+		fmt.Sprintf("CREATE VIEW %s.order_ids AS SELECT id FROM %s.orders", q, q),
+		fmt.Sprintf("ALTER TABLE %s.orders OWNER TO %s", q, pgx.Identifier{appOwner}.Sanitize()),
+		fmt.Sprintf("ALTER TABLE %s.items OWNER TO %s", q, pgx.Identifier{appOwner}.Sanitize()),
+		fmt.Sprintf("ALTER TABLE %s.events OWNER TO %s", q, pgx.Identifier{otherOwner}.Sanitize()),
+		fmt.Sprintf("ALTER VIEW %s.order_ids OWNER TO %s", q, pgx.Identifier{viewOwner}.Sanitize()),
+	} {
+		_, err = admin.Exec(ctx, stmt)
+		require.NoError(t, err, stmt)
+	}
+
+	proof, err = preflight.CheckCreatePrivileges(ctx, engine, schema)
+	require.NoError(t, err)
+	want := []string{appOwner, otherOwner}
+	slices.Sort(want)
+	assert.Equal(t, want, proof.SchemaTableOwners())
+	assert.Equal(t, role, proof.Owner(), "the created table's owner is none of them")
 }

@@ -84,16 +84,19 @@ func TestMigrateDryRunRefusesAClosedCopySwapRetypeLikeApply(t *testing.T) {
 	assert.Equal(t, "integer", qtyType(t, pool, schema), "neither the dry run nor the refused run changed the column")
 }
 
-// The same retype with --copy-and-swap: the dry run reports the plan the
-// opened route runs, executable on the copy-and-swap backend with exit 0,
-// and the run with the flag (offline, so the test server needs no logical
-// decoding) executes it through that route.
+// The same retype with --copy-and-swap and the flags its run takes: the dry
+// run reports the plan the opened route runs, executable on the
+// copy-and-swap backend with exit 0, and the run with the flags (offline,
+// so the test server needs no logical decoding) executes it through that
+// route.
 func TestMigrateDryRunPlansAnOpenedCopySwapRetypeLikeApply(t *testing.T) {
 	url, schema, pool := ordersFixture(t)
 	alter := fmt.Sprintf("ALTER TABLE %s.orders ALTER COLUMN qty TYPE bigint", schema)
 
 	dry := newMigrateCmd(url, alter)
 	dry.CopyAndSwap = true
+	dry.FreeDisk = byteSize(testutil.UnlimitedDisk)
+	dry.BlockWrites = schema + ".orders"
 	report := dryRunPlanOf(t, dry)
 	assert.Equal(t, router.DispositionExecute, report.Disposition)
 	require.Len(t, report.Statements, 1)

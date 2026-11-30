@@ -49,7 +49,10 @@ does not evaluate the apply's size guard or privilege preflight; those need
 live facts the dry run does not gather, and the apply runs them first. So a
 shape refusal on `--dry-run` is the apply's verdict when no earlier apply
 check refuses first: a role without the grant dry-runs to the shape refusal
-and applies to `insufficient-privileges`, both exit 2. The JSON report schema is
+and applies to `insufficient-privileges`, both exit 2. A statement routed to
+copy-and-swap is the exception: the dry run takes the run's copy-and-swap
+flags and runs the route's preflight under them, privileges included, so it
+ends in the run's own `copy-and-swap-refused` verdict, writing nothing. The JSON report schema is
 [plan-report.md](plan-report.md).
 
 - [Exit codes](#exit-codes)
@@ -202,7 +205,7 @@ itself.
 ```console
 $ pg-sprite migrate --alter 'ALTER TABLE users ADD COLUMN note text' --dry-run --json
 {
-  "format_version": 42,
+  "format_version": 44,
   "source": "alter",
   "schema": "public",
   "table": "users",
@@ -244,7 +247,7 @@ plans the safer online sequence instead: the decision carries it in
 ```console
 $ pg-sprite migrate --alter 'ALTER TABLE users ADD CONSTRAINT users_email_key UNIQUE (email)' --dry-run --json
 {
-  "format_version": 42,
+  "format_version": 44,
   "source": "alter",
   "schema": "public",
   "table": "users",
@@ -585,7 +588,7 @@ column first, then build the constraint as a separate, named
 ```console
 $ pg-sprite migrate --alter 'ALTER TABLE users ADD COLUMN nickname text UNIQUE' --dry-run --json
 {
-  "format_version": 42,
+  "format_version": 44,
   "source": "alter",
   "schema": "public",
   "table": "users",
@@ -622,15 +625,22 @@ plan's disposition is `execute`, the statement's `route` and `backend` are
 `copy-and-swap`, and the decision's `reason` says why the native path was
 not taken. No `exec_sql` is offered — the backend derives the shadow
 table's shape by running the statement against an empty copy, so there is
-no native SQL to show. The route is in preview, so the dry run takes
-`--copy-and-swap` as the run does; without it, the dry run prints the run's
-own refusal verdict instead of this report — `copy-and-swap-refused`, cause
-`copy-and-swap-not-enabled` — and exits 2.
+no native SQL to show. The dry run takes the run's own copy-and-swap flags,
+so this is the run's command line with `--dry-run` added. The route is in
+preview: without `--copy-and-swap`, the dry run prints the run's own refusal
+verdict instead of this report — `copy-and-swap-refused`, cause
+`copy-and-swap-not-enabled` — and exits 2. With it, the dry run runs the
+route's preflight under `--free-disk`, `--block-writes`, `--slot-lag-ceiling`,
+and `--restart`, writing nothing, and ends in the run's own refusal verdict,
+exit 2, when the preflight refuses: cause
+`copy-and-swap-logical-decoding-unavailable` for a live run on a server
+without logical decoding, `copy-and-swap-disk-headroom` for a shadow that
+would not fit the declared free disk.
 
 ```console
-$ pg-sprite migrate --alter 'ALTER TABLE users ALTER COLUMN id TYPE text' --dry-run --copy-and-swap --json
+$ pg-sprite migrate --alter 'ALTER TABLE users ALTER COLUMN id TYPE text' --dry-run --copy-and-swap --free-disk 10GiB --json
 {
-  "format_version": 42,
+  "format_version": 44,
   "source": "alter",
   "schema": "public",
   "table": "users",
@@ -658,7 +668,7 @@ $ pg-sprite migrate --alter 'ALTER TABLE users ALTER COLUMN id TYPE text' --dry-
 }
 ```
 
-Without `--dry-run` the run needs `--copy-and-swap`, which opens the route for
+The same command without `--dry-run` runs it. Dry run or run, the command needs `--copy-and-swap`, which opens the route for
 the run (the route is in preview; without the flag the front door refuses with
 `copy-and-swap-refused` / cause `copy-and-swap-not-enabled` before the route's
 preflight runs or anything is written), `--free-disk` (the preflight refuses with `copy-and-swap-refused` /
@@ -771,7 +781,7 @@ column, a relocation — so the plan is `unavailable` and nothing executes.
 ```console
 $ pg-sprite migrate --alter 'ALTER TABLE users ADD COLUMN joined timestamptz DEFAULT clock_timestamp()' --dry-run --json
 {
-  "format_version": 42,
+  "format_version": 44,
   "source": "alter",
   "schema": "public",
   "table": "users",
@@ -810,7 +820,7 @@ when it starts.
 ```console
 $ pg-sprite migrate --alter 'CREATE INDEX events_created_idx ON events (created)' --dry-run --json
 {
-  "format_version": 42,
+  "format_version": 44,
   "source": "alter",
   "schema": "public",
   "table": "events",
@@ -906,7 +916,7 @@ cause is the report-level `reason`.
 ```console
 $ pg-sprite migrate --alter 'ALTER TABLE events ADD CONSTRAINT events_pkey PRIMARY KEY USING INDEX events_id_idx' --dry-run --json
 {
-  "format_version": 42,
+  "format_version": 44,
   "source": "alter",
   "schema": "public",
   "table": "events",
@@ -972,7 +982,7 @@ table. A mismatched acknowledgement executes nothing and exits 1.
 ```console
 $ pg-sprite migrate --alter 'ALTER TABLE users DROP COLUMN email' --dry-run --allow-destructive public.users --json
 {
-  "format_version": 42,
+  "format_version": 44,
   "source": "alter",
   "schema": "public",
   "table": "users",
@@ -1017,7 +1027,7 @@ object it removes, and the fingerprint covers it.
 ```console
 $ pg-sprite migrate --desired orders.sql --dry-run --json
 {
-  "format_version": 42,
+  "format_version": 44,
   "source": "diff",
   "schema": "public",
   "table": "orders",
@@ -1195,7 +1205,7 @@ CREATE TABLE users (
 ```console
 $ pg-sprite diff --desired /tmp/users.sql --json
 {
-  "format_version": 42,
+  "format_version": 44,
   "source": "diff",
   "schema": "public",
   "table": "users",
