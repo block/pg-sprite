@@ -7,6 +7,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/block/pg-sprite/pkg/progress"
 	"github.com/block/pg-sprite/pkg/statement"
 )
 
@@ -81,7 +82,13 @@ type parentIndex struct {
 // yet a partition, and every read proves it still is. The caller holds the
 // parent's advisory table lock (LK-1), and the pool needs the concurrent
 // build's two connections.
-func ensureAttachIndexes(ctx context.Context, pool *pgxpool.Pool, parentOID uint32, table partitionNode, b ConcurrentBudget) ([]attachIndexResult, error) {
+//
+// Every concurrent build, and every removal of an earlier build's debris,
+// is told to started first, and each build reports to tracker, which polls
+// the build's progress and stops it with Tracker.CancelBuild (LK-2). Either
+// may be nil.
+func ensureAttachIndexes(ctx context.Context, pool *pgxpool.Pool, parentOID uint32, table partitionNode, b ConcurrentBudget,
+	tracker *progress.Tracker, started attachProofStatementStarted) ([]attachIndexResult, error) {
 	if !table.standalone {
 		return nil, fmt.Errorf("%w: the attach index step takes a standalone table, got %s", ErrInvariantViolation, table.qualified())
 	}
@@ -115,12 +122,12 @@ func ensureAttachIndexes(ctx context.Context, pool *pgxpool.Pool, parentOID uint
 		case pi.contype == "x":
 			err = fmt.Errorf("%w: index %s backs an exclusion constraint", errAttachIndexUnsupported, pi.facts.name)
 		case pi.contype != "":
-			res, err = ensureAttachKeyIndex(ctx, pool, tx, pi, table, taken, b)
+			res, err = ensureAttachKeyIndex(ctx, pool, tx, pi, table, taken, b, tracker, started)
 		case paired[i] != 0:
 			res = attachIndexResult{parentIndex: pi.facts.name, action: attachIndexFound,
 				index: tableIndexName[paired[i]], indexOID: paired[i]}
 		default:
-			res, err = ensureAttachPlainIndex(ctx, pool, tx, pi, table, taken, b)
+			res, err = ensureAttachPlainIndex(ctx, pool, tx, pi, table, taken, b, tracker, started)
 		}
 		if err != nil {
 			return results, fmt.Errorf("give %s the index of %s: %w", table.qualified(), pi.facts.name, err)
@@ -159,9 +166,10 @@ func takenByOthers(parent []parentIndex, paired []uint32, results []attachIndexR
 // ensureAttachPlainIndex builds, concurrently under the derived name, the
 // table's index for a parent index that backs no constraint and that the
 // pairing gives no table index, unless an earlier run's build of it is
-// already there.
+// already there. The build reports to tracker and started, each of which
+// may be nil.
 func ensureAttachPlainIndex(ctx context.Context, pool *pgxpool.Pool, tx briefTx, pi parentIndex, table partitionNode,
-	taken map[uint32]string, b ConcurrentBudget) (attachIndexResult, error) {
+	taken map[uint32]string, b ConcurrentBudget, tracker *progress.Tracker, started attachProofStatementStarted) (attachIndexResult, error) {
 	name := derivedPartitionIndexName(pi.facts.name, table.oid)
 	res := attachIndexResult{parentIndex: pi.facts.name, action: attachIndexFound}
 	found, debris, err := findAttachIndex(ctx, tx, pi, table, name, taken)
@@ -185,6 +193,9 @@ func ensureAttachPlainIndex(ctx context.Context, pool *pgxpool.Pool, tx briefTx,
 		return attachIndexResult{}, err
 	}
 	if debris {
+		if started != nil {
+			started(progress.OperationConcurrentIndex, buildSQL)
+		}
 		// An invalid index under the derived name, or one an earlier
 		// recovery quarantined, is an earlier run's failed build. The
 		// recovery proves it abandoned, quarantines it by OID, and drops
@@ -197,7 +208,12 @@ func ensureAttachPlainIndex(ctx context.Context, pool *pgxpool.Pool, tx briefTx,
 				qualifiedName(table.schema, name), table.qualified(), err)
 		}
 	}
-	built, err := buildIndexConcurrentlyOn(ctx, pool, buildSQL, b, nil, table.oid)
+	// INV: LK-2 — the build reports to the run's tracker, so the host can
+	// watch it and stop it with Tracker.CancelBuild.
+	if started != nil {
+		started(progress.OperationConcurrentIndex, buildSQL)
+	}
+	built, err := buildIndexConcurrentlyOn(ctx, pool, buildSQL, b, tracker, table.oid)
 	if err != nil {
 		return attachIndexResult{}, fmt.Errorf("build the index of %s: %w", table.qualified(), err)
 	}
@@ -272,9 +288,9 @@ func judgeAttachIndexOccupant(occ relationFacts, pi parentIndex, table partition
 // columns and nothing else, so a parent constraint whose index is anything
 // more, or a DEFERRABLE one, is refused here before anything is built. The
 // step neither adopts nor reports an index that taken gives another parent
-// index.
+// index. Its build reports to tracker and started, each of which may be nil.
 func ensureAttachKeyIndex(ctx context.Context, pool *pgxpool.Pool, tx briefTx, pi parentIndex, table partitionNode,
-	taken map[uint32]string, b ConcurrentBudget) (attachIndexResult, error) {
+	taken map[uint32]string, b ConcurrentBudget, tracker *progress.Tracker, started attachProofStatementStarted) (attachIndexResult, error) {
 	if pi.deferrable {
 		return attachIndexResult{}, fmt.Errorf("%w: constraint %s is DEFERRABLE", errAttachIndexUnsupported, pi.constraint)
 	}
@@ -298,7 +314,7 @@ func ensureAttachKeyIndex(ctx context.Context, pool *pgxpool.Pool, tx briefTx, p
 		return attachIndexResult{}, fmt.Errorf("%w: the index of constraint %s is not a plain unique btree index on its columns",
 			errAttachIndexUnsupported, pi.constraint)
 	}
-	leaf, err := ensureLeafKeyExcept(ctx, pool, spec, table, taken, b)
+	leaf, err := ensureLeafKeyExcept(ctx, pool, spec, table, taken, b, tracker, started)
 	if err != nil {
 		return attachIndexResult{}, err
 	}

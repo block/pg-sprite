@@ -944,13 +944,17 @@ already attached drops any proof still there and reports each as a `dropped` ste
 | `attach-partition-parent-changed` | the new table's work so far; the `DEFAULT` partition's proof dropped | yes | The parent's `CHECK`s or `NOT NULL` columns changed during the run. Rerun the same statement; if it repeats, find what else changes the parent |
 | `attach-partition-not-ready` | the new table's work so far; the `DEFAULT` partition's proof dropped | yes | Something removed what an earlier step gave the new table or the `DEFAULT` partition, or the `DEFAULT` partition changed, before the `ATTACH`, which would then have scanned or built; it ran nothing. Rerun the same statement; if it repeats, find what else changes them |
 | `budget-lock-exceeded`, `budget-statement-exceeded`, `cancelled-by-caller`, `commit-outcome-unknown` | the new table's work so far; the `DEFAULT` partition's proof dropped unless the table is attached | yes | Rerun the same statement; it resumes. After `commit-outcome-unknown` the rerun finds the table attached or attaches it. When dropping the `DEFAULT` partition's proof after another stop runs out of budget, the budget code is reported even when that stop was permanent; the rerun finishes the drop and then reports the permanent code |
+| `invalid-index-own-leftover` with `cancelled-externally` inside | the new table's work so far, and the invalid index the stopped build left; the `DEFAULT` partition's proof dropped | yes | A host stopped one of the index step's concurrent builds with `Tracker.CancelBuild`, or an operator cancelled its backend. Rerun the same statement when the attach is wanted again: the rerun proves the invalid index abandoned, removes it, and builds it again |
+| `partitioned-key-name-taken`, `partitioned-key-conflict`, `partitioned-key-nullable-column` | the new table's work so far; the `DEFAULT` partition's proof dropped | no, permanent | The parent's `PRIMARY KEY` or `UNIQUE` constraint reaches the new table through the partitioned key build's leaf step, and the new table stands in its way: a relation or constraint holds the name the key needs, the table already has a key constraint that conflicts with the parent's, or a primary key column allows NULL. Its error names the table to attach. An operator resolves it, then the same statement resumes |
 | `invariant-violation`, `table-lock-unconfirmed`, `table-lock-held`, and the index and foreign key steps' own codes | as for the row above | as in [the partitioned index build table](#outcomes-of-a-partitioned-index-build) | Route as there |
 
 The index step's `ADD CONSTRAINT ... USING INDEX` and the foreign key step's `ADD ... NOT VALID`
 request their locks without waiting outside the lock queue, so `HolderWait` does not cover them;
 the pool's `lock_timeout` bounds each. A host that drives the flow as a step of its own run
-through `AttachPartitionOnlineAsStep` sees each statement on the tracker, but not live progress
-of the concurrent index builds. The codes are in [execution-model](execution-model.md#outcome-codes).
+through `AttachPartitionOnlineAsStep` sees each statement on the tracker, and, while one of the
+index step's concurrent builds runs, that build as the step's statement with its live progress
+(operation `concurrent-index-build`, the server's phase and counters); `Tracker.CancelBuild` stops it,
+with the outcome in the `invalid-index-own-leftover` row above. The codes are in [execution-model](execution-model.md#outcome-codes).
 
 ### Wiring the build through `migrate.Run` and `migrate.RunDesired`
 

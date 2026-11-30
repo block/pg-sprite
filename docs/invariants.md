@@ -920,6 +920,13 @@ disturb: `Tracker.Progress` reads the build's progress on that session detached 
 observer's context and under its own deadline, set above `pkg/dbconn`'s default
 `statement_timeout` so a slow read ends server-side with the session intact, because a context
 that ends mid-query closes the connection; `Tracker.CancelBuild` signals the same way.
+The online attach's index step hands the run's tracker to each concurrent build it starts, the
+plain index builds of `pkg/executor/attach_index.go` and the key builds of the leaf key step it
+reuses (`ensureLeafKeyExcept`), so a host driving `AttachPartitionOnlineAsStep` reads the build's
+progress and stops it with `Tracker.CancelBuild`; the stopped run fails with the build's invalid
+index, which a rerun removes under proof and builds again
+(`TestAttachPartitionOnlineReportsAndCancelsAPlainIndexBuildOnTheTracker`,
+`TestAttachPartitionOnlineReportsAndCancelsAKeyIndexBuildOnTheTracker`).
 *Enforced:* `pkg/progress` (`Tracker.Progress`, `progressReadTimeout`;
 `TestProgressRunsTheBuildReadDetachedFromTheObserver`,
 `TestProgressBuildReadDeadlineOutlastsTheServerStatementTimeout`, and
