@@ -552,10 +552,17 @@ PostgreSQL rather than parsing the file itself.
 
 `migrate --desired schema/orders.sql --dry-run` prints the same report, closed
 by `dry-run:` instead of `diff:`. The `apply:` line is the command that runs
-the reviewed plan, with the file and schema flags you passed. A plan that
+the reviewed plan, with the file and schema flags you passed. It names the
+file by its absolute path, so the line runs from any directory, and quotes
+each word for a POSIX shell (sh, bash, zsh). It carries no connection flags,
+so pass the ones you used again: `--url` and `--ca-cert`, unless they come
+from `PGSPRITE_URL` and `PGSPRITE_CA_CERT`, and `--lock-timeout` and
+`--statement-timeout`, which otherwise take their defaults. A plan that
 drops something also needs `--allow-destructive`, and one that routes a
 statement to copy-and-swap also needs `--copy-and-swap` and `--free-disk`;
-the report names those flags rather than adding them to the command. A dry
+the report names those flags rather than adding them to the command. A plan
+that does both is refused by every run, so the report ends in that refusal
+instead of a command: make the drop alone first, then the other change. A dry
 run that already took `--copy-and-swap` and ran the route's preflight ends in
 `re-run without --dry-run` instead, since its own command line is the run.
 
