@@ -899,8 +899,16 @@ the new table that implies the bound, the parent's `CHECK`s and `NOT NULL`s, its
 concurrently, its foreign keys added `NOT VALID` and validated, and last a validated `CHECK` on
 the `DEFAULT` partition that excludes the bound. The `ATTACH` then changes only the catalog and
 drops both proof `CHECK`s in its own transaction; an `ATTACH` that would still scan or build is
-refused rather than run. It is a library entry only: `migrate` does not route an
-`ATTACH PARTITION` to it, and still refuses one without `--force` (`not-native-safe-rewrite-required`).
+refused rather than run. `migrate.Run` routes a lone `ATTACH PARTITION ... FOR VALUES` to it
+without `--force`, under `Budget.Brief` for the `ATTACH`, `Budget.Validate` for the proofs,
+and `Budget.Concurrent` for the index builds, and its dry run plans the statement with the
+`online-attach` execution. It does not set `AcceptDefaultWriteWindow`, so a parent with a
+`DEFAULT` partition is refused there (`unsupported-statement`, `capability-boundary`), and a
+`DEFAULT` bound stays `not-native-safe-rewrite-required`. That refusal adds nothing, but first
+drops an exclusion `CHECK` an earlier run with the window accepted left on the `DEFAULT`
+partition, after waiting for its readers and writers. The dry run reads no catalog for the
+attach, so it plans a parent with a `DEFAULT` partition as executing; only the run refuses it.
+`--force` runs the blocking `ATTACH PARTITION` as written.
 
 The `DEFAULT` partition's proof refuses the writes the parent routes there inside the new bound
 from when it is added until the attach commits, so the flow refuses a parent with a `DEFAULT`
@@ -920,7 +928,7 @@ already attached drops any proof still there and reports each as a `dropped` ste
 
 | Outcome | Persists | Retry | Orchestrator action |
 | --- | --- | --- | --- |
-| `attach-partition-unsupported-shape` | nothing | no, permanent | The statement is not one `ATTACH PARTITION ... FOR VALUES` on a schema-qualified parent (another statement, an unqualified parent, a `DEFAULT` bound). Fix the statement |
+| `attach-partition-unsupported-shape` | nothing | no, permanent | The statement is not one `ATTACH PARTITION ... FOR VALUES` on a schema-qualified parent (another statement, an unqualified parent, a `DEFAULT` bound; `migrate.Run` never sends it a `DEFAULT` bound, which stays `not-native-safe-rewrite-required` there). Fix the statement |
 | `attach-partition-table` | nothing added; a proof an earlier run left on the `DEFAULT` partition is dropped | no, permanent | The new table is missing, not a plain table, already a partition or inheritance child, or its columns differ from the parent's by name, type, or collation; or the `DEFAULT` partition is not a plain table. An operator fixes the table, then the same statement runs |
 | `attach-partition-default-window` | nothing added; a proof an earlier run left on the `DEFAULT` partition is dropped | no, permanent | The parent has a `DEFAULT` partition and the caller did not accept its write window. Set `AcceptDefaultWriteWindow`, or detach the `DEFAULT` partition first |
 | `pool-too-small` | nothing | no, permanent | The pool holds fewer connections than a concurrent index build needs; refused before the lock is taken. Resize the pool |
@@ -945,7 +953,9 @@ A `CREATE INDEX` on a partitioned table that reaches `migrate.Run` or `migrate.R
 as this build; the plan statement carries `execution: partitioned-index-build`. The same wiring
 serves the key build, which both route a lone `ADD PRIMARY KEY` or `ADD UNIQUE` on a
 partitioned table to (`partitioned-key-build`), and the foreign key build, which both route
-a foreign key on a partitioned table to before PostgreSQL 18 (`partitioned-foreign-key-build`).
+a foreign key on a partitioned table to before PostgreSQL 18 (`partitioned-foreign-key-build`),
+and the online attach, which `migrate.Run` routes a lone `ATTACH PARTITION ... FOR VALUES` to
+(`online-attach`).
 Each build takes
 the parent's table lock on a dedicated session, which the pool cannot supply, so the adapter
 sets `migrate.Options.Connection` to the `dbconn.Config` the pool was dialed with. It must
