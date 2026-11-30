@@ -16,9 +16,9 @@ import (
 )
 
 // A column that a trigger's UPDATE OF list or WHEN condition names, that
-// a generated column reads, or that is in a partition key cannot be
-// retyped or dropped; PostgreSQL refuses even a widening it would
-// otherwise relabel without a rewrite. The run is refused at plan time
+// a rewrite rule or a generated column reads, or that is in a partition
+// key cannot be retyped or dropped; PostgreSQL refuses even a widening it
+// would otherwise relabel without a rewrite. The run is refused at plan time
 // with the blocking objects named, so the operator learns what to change
 // before anything reaches the server, and the column is left as it was.
 // A column only a trigger's function body reads still retypes, because
@@ -41,13 +41,16 @@ func TestRunRefusesChangingAColumnHiddenDependentsNeed(t *testing.T) {
 				qty int,
 				amount numeric(10, 2),
 				total numeric GENERATED ALWAYS AS (amount * 2) STORED,
-				note varchar(100)
+				note varchar(100),
+				deleted_by varchar(32)
 			);
 			INSERT INTO %[1]s.orders (id, status, qty, amount) VALUES (1, 'new', 1, 9.99);
 			CREATE TRIGGER audit_status BEFORE UPDATE OF status ON %[1]s.orders
 				FOR EACH ROW EXECUTE FUNCTION %[1]s.touch();
 			CREATE TRIGGER positive_qty BEFORE UPDATE ON %[1]s.orders
 				FOR EACH ROW WHEN (NEW.qty > 0) EXECUTE FUNCTION %[1]s.touch();
+			CREATE RULE soft_delete AS ON DELETE TO %[1]s.orders
+				DO INSTEAD UPDATE %[1]s.orders SET deleted_by = current_user WHERE id = OLD.id;
 			CREATE TABLE %[1]s.events (id bigint, region varchar(8), kind text) PARTITION BY LIST (region);
 			CREATE TABLE %[1]s.events_eu PARTITION OF %[1]s.events FOR VALUES IN ('eu')`, schema))
 		require.NoError(t, err)
@@ -76,6 +79,22 @@ func TestRunRefusesChangingAColumnHiddenDependentsNeed(t *testing.T) {
 			named:  func(s string) []string { return []string{fmt.Sprintf(`"positive_qty" ON "%s"."orders"`, s)} },
 			field:  func(v verdict.Verdict) []string { return v.DependentTriggers },
 			detail: "a column named by trigger ", help: planner.DependentFixRewriteDependents.Help("triggers"),
+		},
+		{
+			name:      "a rule blocks a widening",
+			statement: "ALTER TABLE %s.orders ALTER COLUMN deleted_by TYPE varchar(64)",
+			table:     "orders", column: "deleted_by", columnType: "character varying(32)",
+			named:  func(s string) []string { return []string{fmt.Sprintf(`"soft_delete" ON "%s"."orders"`, s)} },
+			field:  func(v verdict.Verdict) []string { return v.DependentRules },
+			detail: "a column read by rule ", help: planner.DependentFixRecreateAroundChange.Help("rules"),
+		},
+		{
+			name:      "a rule blocks a drop",
+			statement: "ALTER TABLE %s.orders DROP COLUMN deleted_by",
+			table:     "orders", column: "deleted_by", columnType: "character varying(32)",
+			named:  func(s string) []string { return []string{fmt.Sprintf(`"soft_delete" ON "%s"."orders"`, s)} },
+			field:  func(v verdict.Verdict) []string { return v.DependentRules },
+			detail: "a column read by rule ", help: planner.DependentFixRewriteDependents.Help("rules"),
 		},
 		{
 			name:      "a generated column blocks a widening",

@@ -197,7 +197,7 @@ const (
 	// it.
 	ReasonDependentTrigger Reason = "dependent-trigger"
 	// ReasonDependentRule: the operation changes the type of, or drops, a
-	// column that a table's rewrite rule reads in its condition or
+	// column that a rewrite rule reads in its condition or
 	// actions. PostgreSQL refuses both while the rule exists, even a type
 	// change that rewrites nothing, so the statement could only fail. The
 	// decision names the rules; drop them first and recreate them after
@@ -436,7 +436,7 @@ type Decision struct {
 	// "schema"."table" with every identifier quoted, present whenever one
 	// blocks the change, whatever the decision's reason.
 	DependentTriggers []string `json:"dependent_triggers,omitempty"`
-	// DependentRules names the table rewrite rules that read the column,
+	// DependentRules names the rewrite rules that read the column,
 	// each rendered "rule" ON "schema"."table" with every identifier
 	// quoted, present whenever one blocks the change, whatever the
 	// decision's reason.
@@ -991,7 +991,7 @@ type Facts struct {
 	// reads the column is not one: the server records no dependency for
 	// it and lets the change run.
 	DependentTriggers ColumnDependents
-	// DependentRules maps a column to the table rewrite rules that read it
+	// DependentRules maps a column to the rewrite rules that read it
 	// (preflight.ReadColumnDependents), each rendered "rule" ON
 	// "schema"."table".
 	DependentRules ColumnDependents

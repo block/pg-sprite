@@ -42,11 +42,11 @@ type ColumnDependents struct {
 	// records no dependency on it and does not block the change; it is
 	// named in TriggerReads instead.
 	Triggers DependentObjects
-	// Rules are the rewrite rules on a table, not a view's own query, whose
-	// condition or actions read the column, each rendered "rule" ON
-	// "schema"."table", the form DROP RULE takes. A rule counts wherever it
-	// is defined: one on another table that reads the column blocks the
-	// change too.
+	// Rules are the rewrite rules whose condition or actions read the
+	// column, each rendered "rule" ON "schema"."table", the form DROP RULE
+	// takes. A rule counts wherever it is defined: one on another table, or
+	// one a view carries beside its query, blocks the change too. A view's
+	// own query is its _RETURN rule, which Views names as the view instead.
 	Rules DependentObjects
 	// TriggerReads are the triggers whose PL/pgSQL function reads the
 	// column as NEW.column or OLD.column, each rendered "trigger" ON
@@ -115,8 +115,9 @@ type DependentObjects struct {
 // from the dropped table loses it. Partitions never declare a column of
 // their own, so a drop reaches every partition. The dependency is the one
 // pg_depend records to the column: from the view's rewrite rule, the
-// policy, the trigger, the table's rule, the publication's entry for the table, or the generated column (from its expression on
-// PostgreSQL 15 and later, from the generated column itself before that),
+// policy, the trigger, the rule, the publication's entry for the table,
+// or the generated column (from its expression on PostgreSQL 15 and
+// later, from the generated column itself before that),
 // and from the column to its own table for a partition key column. A
 // trigger a partition clones from a parent's trigger in the tree is named
 // once, as the parent's: PostgreSQL drops the clones with it and refuses
@@ -320,6 +321,7 @@ func readDependentTree(ctx context.Context, pool *pgxpool.Pool, schema, table st
 			  AND d.refobjsubid OPERATOR(pg_catalog.=) a.attnum
 			  AND v.oid OPERATOR(pg_catalog.<>) tree.oid
 			  AND v.relkind OPERATOR(pg_catalog.=) ANY ('{v,m}'::pg_catalog."char"[])
+			  AND r.rulename OPERATOR(pg_catalog.=) '_RETURN'
 			UNION
 			SELECT 'policy'::pg_catalog.text, n.nspname, c.relname, p.polname
 			FROM pg_catalog.pg_depend d
@@ -355,7 +357,8 @@ func readDependentTree(ctx context.Context, pool *pgxpool.Pool, schema, table st
 			  AND d.refclassid OPERATOR(pg_catalog.=) 'pg_catalog.pg_class'::pg_catalog.regclass
 			  AND d.refobjid OPERATOR(pg_catalog.=) tree.oid
 			  AND d.refobjsubid OPERATOR(pg_catalog.=) a.attnum
-			  AND c.relkind OPERATOR(pg_catalog.<>) ALL ('{v,m}'::pg_catalog."char"[])
+			  AND (c.relkind OPERATOR(pg_catalog.<>) ALL ('{v,m}'::pg_catalog."char"[])
+			       OR r.rulename OPERATOR(pg_catalog.<>) '_RETURN')
 			UNION
 			SELECT 'publication'::pg_catalog.text, '', '', pub.pubname
 			FROM pg_catalog.pg_depend d

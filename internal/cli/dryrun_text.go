@@ -552,7 +552,7 @@ func impactText(r planner.Reason) string {
 	case planner.ReasonDependentTrigger:
 		return "changes a column a trigger's UPDATE OF list or WHEN condition names; PostgreSQL refuses this until the trigger is dropped"
 	case planner.ReasonDependentRule:
-		return "changes a column a table's rule reads; PostgreSQL refuses this until the rule is dropped"
+		return "changes a column a rewrite rule reads; PostgreSQL refuses this until the rule is dropped"
 	case planner.ReasonDependentPublication:
 		return "changes a column a publication's column list or row filter names; PostgreSQL refuses this until the publication stops naming it"
 	case planner.ReasonDependentGeneratedColumn:

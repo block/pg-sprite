@@ -605,7 +605,7 @@ func TestClassifyNamesAPublicationBesideATrigger(t *testing.T) {
 	assert.Equal(t, `publication "orders_pub"`, d.OtherDependents())
 }
 
-// PostgreSQL refuses to retype or drop a column a table's rewrite rule
+// PostgreSQL refuses to retype or drop a column a rewrite rule
 // reads, even a type change it would relabel, so either change is refused
 // with the rules named and the manual path for each. A rename is not
 // refused, since a rule follows the column.
