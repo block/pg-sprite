@@ -79,6 +79,10 @@ func LiveFacts(ctx context.Context, pool *pgxpool.Pool,
 	if st.Kind() == statement.KindAddEnumValue {
 		return enumTypeFacts(ctx, pool, st)
 	}
+	if st.Kind() == statement.KindCreateEnumType {
+		// A type that does not exist yet has no live facts to read.
+		return Facts{Schema: st.EnumType().Schema}, nil
+	}
 	if st.Table() == "" {
 		return Facts{Schema: st.Schema()}, nil
 	}

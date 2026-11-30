@@ -75,7 +75,7 @@ The short version — the full rules live in [docs/tcb-model.md](docs/tcb-model.
   requester is (CLI, planner, orchestrator). The periphery may request; the core enforces.
 - **Domain types make illegal states unrepresentable.** Validating passages return proof types
   with package-private constructors (`statement.Statement`, `statement.DesiredSchema`,
-  `preflight.PreflightedTable`, `preflight.AbsentTarget`, `preflight.CreationRole`,
+  `preflight.PreflightedTable`, `preflight.AbsentTarget`, `preflight.AbsentType`, `preflight.CreationRole`,
   `preflight.PrivilegedRole`, `preflight.EnumTarget`, `preflight.CopySwapShape`, `preflight.CopySwapTarget`,
   `preflight.GoneTable`,
   `dbconn.TableLock`, `checksum.VerifiedShadow`, and `checksum.CleanWatermark`); dangerous
