@@ -3,12 +3,14 @@ package diffplan
 import (
 	"context"
 	"errors"
+	"fmt"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/block/pg-sprite/pkg/dbconn"
 	"github.com/block/pg-sprite/pkg/plan"
 	"github.com/block/pg-sprite/pkg/planner"
+	"github.com/block/pg-sprite/pkg/preflight"
 	"github.com/block/pg-sprite/pkg/schemadiff"
 	"github.com/block/pg-sprite/pkg/statement"
 )
@@ -25,7 +27,8 @@ import (
 //
 // A name that holds another kind of type, and a file that drops or reorders
 // a live label, return the *schemadiff.UnsupportedChangeError for the cause,
-// and nothing is planned. Unlike Plan, PlanEnumType only
+// and nothing is planned. A schema that does not exist returns
+// preflight.ErrSchemaNotFound. Unlike Plan, PlanEnumType only
 // reads the catalog, so a read-only connection serves it. It does not close
 // the pool.
 func PlanEnumType(ctx context.Context, pool *pgxpool.Pool, schema string, desired statement.DesiredEnumType) (plan.Report, error) {
@@ -57,6 +60,12 @@ func PlanEnumType(ctx context.Context, pool *pgxpool.Pool, schema string, desire
 func enumTypeChanges(ctx context.Context, pool *pgxpool.Pool, schema string, desired statement.DesiredEnumType) ([]schemadiff.Change, error) {
 	live, err := schemadiff.IntrospectEnumType(ctx, pool, schema, desired.Name())
 	if unsupported, ok := errors.AsType[*schemadiff.UnsupportedChangeError](err); ok && unsupported.Cause == schemadiff.CauseEnumTypeMissing {
+		// A schema that does not exist holds no type either, and the apply
+		// cannot create one there, so the plan proves the name free in an
+		// existing schema before it plans the create.
+		if _, err := preflight.CheckTypeAbsent(ctx, pool, schema, desired.Name()); err != nil {
+			return nil, fmt.Errorf("plan desired enum type %s: %w", desired.Name(), err)
+		}
 		return schemadiff.CreateEnumType(schema, desired)
 	}
 	if err != nil {
