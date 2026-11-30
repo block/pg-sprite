@@ -139,7 +139,9 @@ type DesiredResult struct {
 	// refused the table's shape, at admission or at a statement's own
 	// preflight during execution: every shape cause the table has, in the
 	// order the preflight decides them, so the first is Cause and carries
-	// Class, as on the imperative verdict. Empty for every other result.
+	// Class, as on the imperative verdict, followed by the environment
+	// causes a preview found, each marked Advisory, as a live run's
+	// verdict lists them. Empty for every other result.
 	Causes []verdict.RefusalCause `json:"causes,omitempty"`
 	// Detail is the human explanation: why refused, what committed, or
 	// that there was nothing to do.
