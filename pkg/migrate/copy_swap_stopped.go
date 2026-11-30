@@ -247,7 +247,8 @@ func stoppedRunDetail(table string, s stoppedRun, restartable bool) string {
 
 // AdmitStoppedRun is the dry run's forecast of the check [Run] makes once
 // it has routed st: a copy-and-swap run stopped on st's table schema.table
-// refuses any statement but its own, with the verdict Run gives. opts are
+// refuses any statement but its own, with the verdict Run gives; its own
+// resumes it, which [ResumesStoppedRun] reports. opts are
 // the run's options: under its restart acknowledgement Run discards the
 // stopped run instead, so neither refuses. A statement with no table, such
 // as an ALTER TYPE ... ADD VALUE, meets no stopped run. The row is read
@@ -268,6 +269,31 @@ func AdmitStoppedRun(ctx context.Context, pool *pgxpool.Pool, st statement.State
 		}
 	}
 	return copySwapRunStoppedVerdict(target, schema+"."+table, stopped, true), true, nil
+}
+
+// ResumesStoppedRun is the dry run's forecast of the resume [Run] makes
+// once it has routed st: when st is the statement a copy-and-swap run
+// stopped on st's table schema.table records, Run hands it back to
+// copy-and-swap whatever it routes to against the table's current shape,
+// and ResumesStoppedRun returns the resume, with the phase the run stopped
+// in, for plan.ResumeStoppedRun to mark the plan with. opts are the run's
+// options: under the restart acknowledgement Run discards the stopped run
+// and starts over, so there is no resume. Together with [AdmitStoppedRun]
+// it answers what a stopped run does to st: refused there, resumed here,
+// and routed as usual when neither. The row is read without the table's
+// lock, as Run reads it, and the run reads it again under the lock.
+func ResumesStoppedRun(ctx context.Context, pool *pgxpool.Pool, st statement.Statement, schema, table string, opts Options) (plan.Resume, bool, error) {
+	stopped, err := findStoppedRun(ctx, pool, schema, table)
+	if err != nil {
+		return plan.Resume{}, false, err
+	}
+	if !stopped.resumedBy(st) {
+		return plan.Resume{}, false, nil
+	}
+	if opts.CopySwap.Restart != "" {
+		return plan.Resume{}, false, nil
+	}
+	return plan.Resume{Phase: stopped.cp.Phase.String()}, true, nil
 }
 
 // AdmitPlanStoppedRun is the desired-state dry run's forecast of what a

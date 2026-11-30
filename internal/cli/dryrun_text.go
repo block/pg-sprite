@@ -321,7 +321,12 @@ func writeExecutionNotes(w *stickyWriter, ps plan.Statement, runner, desiredTabl
 		if desiredTable == "" {
 			// The imperative dry run ran the route's preflight under the
 			// run's own flags, which its copy-and-swap entry names.
-			w.diag("note", "", runner+" will run it as a copy-and-swap: build a shadow table with the change applied, copy the rows into it, verify, then swap the two under a brief lock")
+			if ps.Resumes != nil {
+				w.diag("note", "", runner+" will resume the copy-and-swap run of this statement stopped in phase "+ps.Resumes.Phase+
+					": it carries on from that phase with what the run left standing, whatever the statement routes to against the table's current shape")
+			} else {
+				w.diag("note", "", runner+" will run it as a copy-and-swap: build a shadow table with the change applied, copy the rows into it, verify, then swap the two under a brief lock")
+			}
 			w.diag("note", "", "this dry run ran the route's preflight under this command's flags — privileges, the table's shape, logical decoding for a live run, free disk — and wrote nothing; the run reads it again before anything executes")
 			return 1
 		}

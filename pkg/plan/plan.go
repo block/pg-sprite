@@ -102,7 +102,10 @@ import (
 // Version 43 added the online-attach execution contract and its part in the
 // fingerprint, which an ATTACH PARTITION ... FOR VALUES carries instead of
 // rewrite-required.
-const FormatVersion = 43
+// Version 44 added the statement-level resumes field, which the statement
+// of a stopped copy-and-swap run carries with the copy-and-swap route and
+// backend in place of the route against the table's current shape.
+const FormatVersion = 44
 
 // Source identifies which front door derived the plan.
 type Source string
@@ -298,6 +301,21 @@ type Statement struct {
 	// rewrite-required. Explanatory, so it is excluded from the
 	// fingerprint.
 	Guidance suggest.Guidance `json:"guidance,omitempty"`
+	// Resumes is present when the statement is the one a copy-and-swap run
+	// stopped on the table records, which a run resumes through
+	// copy-and-swap whatever the statement routes to against the table's
+	// current shape (ResumeStoppedRun). Explanatory, so it is excluded from
+	// the fingerprint; the route and backend it sets are not.
+	Resumes *Resume `json:"resumes,omitempty"`
+}
+
+// Resume is the stopped copy-and-swap run a statement resumes.
+type Resume struct {
+	// Phase is the phase the run stopped in, by the checkpoint's stable
+	// phase name (copying, catching_up, reconciling, verifying, or
+	// cutover). The run reads its row again under the table's lock and
+	// carries on from the phase it finds then.
+	Phase string `json:"phase"`
 }
 
 // Report is the dry-run plan for one change against one table.
@@ -588,6 +606,40 @@ func RouteOnlineAttach(report *Report) error {
 	if lifted && allExecute(report.Statements) {
 		report.Disposition = router.DispositionExecute
 	}
+	return nil
+}
+
+// ResumeStoppedRun marks the one statement of an alter-source report as
+// the statement of the copy-and-swap run stopped on the report's table,
+// which the run resumes in place of the route the router chose against the
+// table's current shape: a run stopped after its swap committed has already
+// put the statement's shape live, so the statement may route elsewhere.
+// The statement carries the copy-and-swap route and backend, executes,
+// and carries resume as Resumes; the planner's decisions stay as they
+// classified the current shape, without a safer sequence, since nothing
+// native runs, and every refusal and execution field is cleared.
+// The report executes. A report of any other length is a contract
+// violation: only the imperative dry run plans one statement a stopped run
+// can record.
+func ResumeStoppedRun(report *Report, resume Resume) error {
+	if len(report.Statements) != 1 {
+		return fmt.Errorf("resume stopped copy-and-swap run: %d planned statements, want 1", len(report.Statements))
+	}
+	st := &report.Statements[0]
+	st.Route = planner.RouteCopyAndSwap
+	st.Backend = router.BackendCopyAndSwap
+	st.Disposition = router.DispositionExecute
+	st.Reason, st.Class, st.Owner = "", "", ""
+	st.BlockingPassthroughEligible = nil
+	st.Cause = ""
+	st.RefusalCause = ""
+	st.ExecSQL = nil
+	st.Execution = ""
+	st.Guidance = ""
+	withdrawSaferAdvice(st)
+	st.Resumes = &resume
+	report.Disposition = router.DispositionExecute
+	report.Reason, report.Class, report.Owner = "", "", ""
 	return nil
 }
 

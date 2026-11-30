@@ -17,6 +17,9 @@ import (
 	"github.com/block/pg-sprite/pkg/copier"
 	"github.com/block/pg-sprite/pkg/dbconn"
 	"github.com/block/pg-sprite/pkg/migrate"
+	"github.com/block/pg-sprite/pkg/plan"
+	"github.com/block/pg-sprite/pkg/planner"
+	"github.com/block/pg-sprite/pkg/router"
 	"github.com/block/pg-sprite/pkg/schemachange"
 	"github.com/block/pg-sprite/pkg/statement"
 	"github.com/block/pg-sprite/pkg/verdict"
@@ -114,8 +117,9 @@ func requireStoppedRunRefusal(t *testing.T, err error, out string) {
 // is refused over the stopped retype, so its dry run is too, rather than
 // print a plan the apply will not run. The dry run of the stopped retype
 // itself is not refused over the stopped run: with --copy-and-swap and the
-// stopped run's --block-writes its apply resumes the run, and so does the
-// dry run's plan; without --copy-and-swap the apply refuses the closed
+// stopped run's --block-writes its apply resumes the run, and the dry run's
+// plan says so, the statement carrying the copy-and-swap route and backend
+// and the phase it resumes from; without --copy-and-swap the apply refuses the closed
 // route, and live, without --block-writes, it refuses to resume a run that
 // blocked writes, and so does the dry run each time. Under --restart the
 // dry run plans the run that starts over and discards nothing.
@@ -164,8 +168,24 @@ func TestMigrateDryRunRefusesAnotherStatementOverAStoppedCopySwapRun(t *testing.
 		retype.BlockWrites = schema + ".orders"
 		retype.Restart = restart
 		retype.JSON = true
-		var plan strings.Builder
-		require.NoError(t, retype.run(t.Context(), &plan), "restart %q: %s", restart, plan.String())
+		var out strings.Builder
+		require.NoError(t, retype.run(t.Context(), &out), "restart %q: %s", restart, out.String())
+		var report plan.Report
+		require.NoError(t, json.Unmarshal([]byte(out.String()), &report), out.String())
+		assert.Equal(t, plan.FormatVersion, report.FormatVersion)
+		assert.Equal(t, router.DispositionExecute, report.Disposition, out.String())
+		require.Len(t, report.Statements, 1, out.String())
+		ps := report.Statements[0]
+		assert.Equal(t, planner.RouteCopyAndSwap, ps.Route, out.String())
+		assert.Equal(t, router.BackendCopyAndSwap, ps.Backend, out.String())
+		assert.Equal(t, router.DispositionExecute, ps.Disposition, out.String())
+		assert.Empty(t, ps.ExecSQL, out.String())
+		if restart == "" {
+			assert.Equal(t, &plan.Resume{Phase: checkpoint.PhaseVerifying.String()}, ps.Resumes,
+				"the dry run plans the resume the apply makes: %s", out.String())
+		} else {
+			assert.Nil(t, ps.Resumes, "under --restart the run starts over, so the plan resumes nothing: %s", out.String())
+		}
 	}
 	store, err := checkpoint.NewStore(pool, checkpoint.Options{})
 	require.NoError(t, err)

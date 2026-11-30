@@ -194,6 +194,21 @@ func (c *MigrateCmd) runDryRun(ctx context.Context, out io.Writer) error {
 			return err
 		}
 	}
+	// The apply hands the statement a copy-and-swap run stopped on the
+	// table records back to copy-and-swap, whatever it routes to against
+	// the table's current shape, and resumes the run, so the dry run plans
+	// that resume. A missing target table keeps its table-not-found report.
+	if !tableMissing(report) {
+		resume, resumes, err := migrate.ResumesStoppedRun(ctx, pool, st, facts.Schema, facts.Table, opts)
+		if err != nil {
+			return err
+		}
+		if resumes {
+			if err = plan.ResumeStoppedRun(&report, resume); err != nil {
+				return err
+			}
+		}
+	}
 	// A refusal the apply decides from the routed steps' shape alone is
 	// knowable now, so the dry run ends in that same refusal
 	// verdict instead of an executable plan. The checks that need live

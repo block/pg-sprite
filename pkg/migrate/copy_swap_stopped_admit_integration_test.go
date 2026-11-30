@@ -69,6 +69,53 @@ func TestAdmitStoppedRunIsLiftedByTheRestartAcknowledgement(t *testing.T) {
 	assert.False(t, refused, "the run discards the stopped run under --restart, so the dry run does not refuse")
 }
 
+// A host asks what the stopped retype of qty does to a statement with
+// AdmitStoppedRun and ResumesStoppedRun together. Another change,
+//
+//	ALTER TABLE orders DROP COLUMN note
+//
+// is refused and resumes nothing. The stopped statement itself, spelled
+// unqualified,
+//
+//	ALTER TABLE orders ALTER COLUMN qty TYPE bigint
+//
+// is not refused and resumes the run stopped in verifying, except under
+// the restart acknowledgement, where Run discards the run and starts over.
+func TestResumesStoppedRunAnswersOnlyForTheStoppedStatement(t *testing.T) {
+	f := newCopySwapFixture(t)
+	f.createOrders(t)
+	f.stopRetypeAtVerifying(t)
+
+	drop, err := statement.ParseOne(`
+		ALTER TABLE orders
+			DROP COLUMN note`)
+	require.NoError(t, err)
+	_, refused, err := AdmitStoppedRun(t.Context(), f.pool, drop, f.schema, "orders", Options{})
+	require.NoError(t, err)
+	assert.True(t, refused, "another statement meets the stopped run")
+	_, resumes, err := ResumesStoppedRun(t.Context(), f.pool, drop, f.schema, "orders", Options{})
+	require.NoError(t, err)
+	assert.False(t, resumes, "another statement resumes nothing")
+
+	retype, err := statement.ParseOne(`
+		ALTER TABLE orders
+			ALTER COLUMN qty TYPE bigint`)
+	require.NoError(t, err)
+	_, refused, err = AdmitStoppedRun(t.Context(), f.pool, retype, f.schema, "orders", Options{})
+	require.NoError(t, err)
+	assert.False(t, refused, "the stopped statement is not refused over its own run")
+	resume, resumes, err := ResumesStoppedRun(t.Context(), f.pool, retype, f.schema, "orders", Options{})
+	require.NoError(t, err)
+	require.True(t, resumes, "the stopped statement resumes its run")
+	assert.Equal(t, plan.Resume{Phase: "verifying"}, resume)
+
+	restart := Options{}
+	restart.CopySwap.Restart = f.schema + ".orders"
+	_, resumes, err = ResumesStoppedRun(t.Context(), f.pool, retype, f.schema, "orders", restart)
+	require.NoError(t, err)
+	assert.False(t, resumes, "under --restart the run starts over rather than resume")
+}
+
 // A desired plan whose first statement is the stopped retype,
 //
 //	ALTER TABLE orders ALTER COLUMN qty TYPE bigint
