@@ -172,14 +172,17 @@ func manualPath(g suggest.Guidance) string {
 // carrying path for it in this build. A column add the planner could not
 // prove in place is routed there only because its probe met a lock another
 // session held, so its detail says that and that planning again once the
-// lock is released may prove it, rather than that the table is rewritten.
+// lock is released may prove it, rather than that the table is rewritten,
+// and its refusal carries the typed cause an orchestrator retries on.
 func backendUnavailableVerdict(st statement.Statement, rs router.Statement) verdict.Verdict {
 	detail := fmt.Sprintf("the change requires the %s strategy, which does not carry this operation yet: "+
 		"PostgreSQL would rewrite the table under ACCESS EXCLUSIVE for the whole operation", rs.Backend)
+	refusal := backendUnavailableRefusal()
 	if d, ok := firstUnprovenAddColumn(rs.Decisions); ok {
 		detail = fmt.Sprintf("the planner could not prove that %s runs in place: its probe needed a lock another session held, "+
 			"and it does not wait for one, so the change would need the %s strategy, which does not carry this operation yet; "+
 			"plan the change again once the lock is released", d.Operation, rs.Backend)
+		refusal = addColumnProbeLockedRefusal()
 	}
 	constrained := firstConstrainedType(rs.Decisions)
 	if constrained != "" {
@@ -190,7 +193,7 @@ func backendUnavailableVerdict(st statement.Statement, rs router.Statement) verd
 		Table:           qualified(st),
 		Detail:          detail,
 		ConstrainedType: constrained,
-	}.WithRefusal(backendUnavailableRefusal())
+	}.WithRefusal(refusal)
 }
 
 // firstConstrainedType is the domain of the first decision that adds a

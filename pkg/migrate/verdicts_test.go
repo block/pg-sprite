@@ -29,6 +29,8 @@ func routedAddColumn(t *testing.T, sql string, proofs map[string]statement.AddCo
 
 // A column add routed off the native path only because its probe met
 // another session's lock is still the backend-unavailable refusal, but
+// it carries the add-column-probe-locked cause and the environmental
+// class, so an orchestrator retries it without reading the detail, and
 // its detail says the rewrite is unproven and to plan again once the
 // lock is released, not that PostgreSQL would rewrite the table.
 func TestBackendUnavailableVerdictForAnUnprovenAddColumnSaysToPlanAgain(t *testing.T) {
@@ -38,27 +40,36 @@ func TestBackendUnavailableVerdictForAnUnprovenAddColumnSaysToPlanAgain(t *testi
 	v := backendUnavailableVerdict(st, rs)
 
 	assert.Equal(t, verdict.ReasonBackendUnavailable, v.Reason)
-	assert.Equal(t, verdict.ClassCapabilityBoundary, v.Class)
+	assert.Equal(t, verdict.CauseAddColumnProbeLocked, v.Cause)
+	assert.Equal(t, verdict.ClassEnvironmental, v.Class)
+	r, err := v.Refusal()
+	require.NoError(t, err, "the verdict's refusal fields are the registry's")
+	assert.Equal(t, addColumnProbeLockedRefusal(), r)
 	assert.Contains(t, v.Detail, "could not prove")
 	assert.Contains(t, v.Detail, "plan the change again once the lock is released")
 	assert.NotContains(t, v.Detail, "PostgreSQL would rewrite the table")
 }
 
 // A column add the probe proved rewrites the table keeps the rewrite
-// detail: planning again would not change the answer.
+// detail and the capability-boundary refusal with no cause: planning
+// again would not change the answer.
 func TestBackendUnavailableVerdictForAProvenRewriteSaysItRewrites(t *testing.T) {
 	st, rs := routedAddColumn(t, `ALTER TABLE app.accounts ADD COLUMN created timestamptz DEFAULT clock_timestamp()`,
 		map[string]statement.AddColumnProof{"created": statement.AddColumnDefaultRewrites})
 
 	v := backendUnavailableVerdict(st, rs)
 
+	assert.Equal(t, verdict.ReasonBackendUnavailable, v.Reason)
+	assert.Equal(t, verdict.CauseNone, v.Cause)
+	assert.Equal(t, verdict.ClassCapabilityBoundary, v.Class)
 	assert.Contains(t, v.Detail, "PostgreSQL would rewrite the table")
 	assert.NotContains(t, v.Detail, "plan the change again")
 }
 
 // An unproven add beside an operation that rewrites the table whatever
-// the probe proves keeps the rewrite detail, since planning again would
-// still refuse the statement.
+// the probe proves keeps the rewrite detail and the capability-boundary
+// refusal with no cause, since planning again would still refuse the
+// statement.
 func TestBackendUnavailableVerdictForAnUnprovenAddBesideARewriteSaysItRewrites(t *testing.T) {
 	st, rs := routedAddColumn(t, `ALTER TABLE app.accounts
 		ADD COLUMN note text DEFAULT 'none',
@@ -67,6 +78,9 @@ func TestBackendUnavailableVerdictForAnUnprovenAddBesideARewriteSaysItRewrites(t
 
 	v := backendUnavailableVerdict(st, rs)
 
+	assert.Equal(t, verdict.ReasonBackendUnavailable, v.Reason)
+	assert.Equal(t, verdict.CauseNone, v.Cause)
+	assert.Equal(t, verdict.ClassCapabilityBoundary, v.Class)
 	assert.Contains(t, v.Detail, "PostgreSQL would rewrite the table")
 	assert.NotContains(t, v.Detail, "plan the change again")
 }

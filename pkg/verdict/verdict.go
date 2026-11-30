@@ -555,6 +555,13 @@ const (
 	// since the review; the operator pinned the wrong value, and the detail
 	// names the plan's own fingerprint to pin instead.
 	CausePinnedRefusedPreview Cause = "pinned-refused-preview"
+	// CauseAddColumnProbeLocked: under ReasonBackendUnavailable, every
+	// operation the statement routes off the native path is a column add
+	// whose catalog-only proof met a lock another session held, which the
+	// probe does not wait for. Nothing was executed; planning the same
+	// statement again once the lock is released can prove the add runs in
+	// place, so the refusal is environmental rather than a missing backend.
+	CauseAddColumnProbeLocked Cause = "add-column-probe-locked"
 )
 
 // Verdict is the structured outcome of one migrate invocation.
