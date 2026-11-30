@@ -84,6 +84,14 @@ type attemptInfo struct {
 	// SlotIdleWaitMillis is how long the host waited, before the call, for
 	// the server to let go of the slot the previous call held.
 	SlotIdleWaitMillis int64 `json:"slot_idle_wait_ms"`
+	// SlotHeldRetries is how many times a host resuming at once was refused
+	// as resume-slot-held before this call went through, and
+	// SlotHeldWaitMillis how long after its first call this one started.
+	// SlotHolderPID is the backend of the stand-in stream that held the
+	// slot when the host resumed.
+	SlotHeldRetries    int    `json:"slot_held_retries"`
+	SlotHeldWaitMillis int64  `json:"slot_held_wait_ms,omitempty"`
+	SlotHolderPID      uint32 `json:"slot_holder_pid,omitempty"`
 	// CancelledIn is the phase the host cancelled the call in, empty for
 	// the call that ran to its verdict.
 	CancelledIn string `json:"cancelled_in,omitempty"`

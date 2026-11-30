@@ -162,23 +162,41 @@ func waitForConnsReturned(ctx context.Context, h host) error {
 const stoppedWritesPerWorker = 3
 
 // runAttempts makes the host's calls to migrate.Run: one cancelled at each
-// of hostStops, each followed, once the server has let go of the slot and
-// the load has written while no call runs, by a call with the same
-// statement that resumes from the checkpoint row, the last of them run to
-// its verdict. Each resuming call is held to the run the stop left
-// (checkResumed), and every call to returning the host's connections. It
-// records every call in res as it returns and returns the last call made,
-// with an error when a call did not stop where the host cancelled it, did
-// not resume, held connections, or the host itself failed; the caller
-// records the run before judging it. An operator's interrupt fails the
-// test at once, so its cleanups run.
-func runAttempts(t *testing.T, ctx, runCtx context.Context, h host, table testutil.WorkloadTable, load *testutil.LoadGenerator, workers int, started time.Time, res *results) (attempt, error) {
+// of hostStops, each followed, once the load has written while no call
+// runs, by a call with the same statement that resumes from the checkpoint
+// row, the last of them run to its verdict. Under resumeOnceIdle the host
+// first waits for the server to let go of the slot; under resumeAtOnce a
+// stand-in for a lost host's stream holds the slot and the host resumes at
+// once, retrying while the resume is refused as resume-slot-held. Each
+// resuming call is held to the run the stop left (checkResumed), and every
+// call to returning the host's connections. It records every call in res
+// as it returns and returns the last call made, with an error when a call
+// did not stop where the host cancelled it, did not resume, held
+// connections, or the host itself failed; the caller records the run
+// before judging it. An operator's interrupt fails the test at once, so
+// its cleanups run.
+func runAttempts(t *testing.T, ctx, runCtx context.Context, h host, table testutil.WorkloadTable, load *testutil.LoadGenerator, workers int, started time.Time, policy resumePolicy, res *results) (attempt, error) {
 	t.Helper()
+	var holder *lingeringHolder
 	call := func(stop stopPoint, waited time.Duration) (attempt, *attemptInfo, error) {
-		a, hostErr := runAttempt(runCtx, h, stop, started)
+		var (
+			a       attempt
+			held    slotHeldRetries
+			hostErr error
+		)
+		if holder != nil {
+			a, held, hostErr = runRetryingWhileSlotHeld(runCtx, h, stop, started)
+			a.info.SlotHolderPID = holder.pid
+			holder.close(t)
+			holder = nil
+		} else {
+			a, hostErr = runAttempt(runCtx, h, stop, started)
+		}
 		require.NoError(t, context.Cause(ctx), "the proof was interrupted: the run was cancelled, and the cleanups remove its replication slot and the seeded table")
 		a.info.Attempt = len(res.Attempts) + 1
 		a.info.SlotIdleWaitMillis = waited.Milliseconds()
+		a.info.SlotHeldRetries = held.count
+		a.info.SlotHeldWaitMillis = held.waited.Milliseconds()
 		res.Attempts = append(res.Attempts, a.info)
 		info := &res.Attempts[len(res.Attempts)-1]
 		if hostErr != nil {
@@ -210,11 +228,18 @@ func runAttempts(t *testing.T, ctx, runCtx context.Context, h host, table testut
 		}
 		t.Logf("attempt %d cancelled in %s after %s; the row stands in %s", info.Attempt, info.CancelledIn,
 			time.Duration(info.RunMillis)*time.Millisecond, info.RowPhase)
-		if waited, err = waitForSlotIdle(runCtx, h.pool, h.store, table, slotIdleDeadline); err != nil {
-			return a, fmt.Errorf("before attempt %d: %w", info.Attempt+1, err)
+		if policy == resumeOnceIdle {
+			if waited, err = waitForSlotIdle(runCtx, h.pool, h.store, table, slotIdleDeadline); err != nil {
+				return a, fmt.Errorf("before attempt %d: %w", info.Attempt+1, err)
+			}
 		}
 		if info.CommittedWhileStopped, err = waitForStoppedWrites(runCtx, load, committedAtReturn, stoppedWritesPerWorker*workers); err != nil {
 			return a, fmt.Errorf("before attempt %d: %w", info.Attempt+1, err)
+		}
+		if policy == resumeAtOnce {
+			if holder, err = holdSlotAsALostHost(t, runCtx, h, table); err != nil {
+				return a, fmt.Errorf("before attempt %d: %w", info.Attempt+1, err)
+			}
 		}
 		stopped := *info
 		previous, prevStop = &stopped, stop
@@ -244,7 +269,15 @@ func TestLoadProofLibrary(t *testing.T) {
 	if os.Getenv("LOAD_PROOF_LIBRARY") != "1" {
 		t.Skip("set LOAD_PROOF_LIBRARY=1 to run the library load proof; `make load-proof-library` sets everything")
 	}
-	c := readTarget(t, defaultLibraryResults)
+	runLibraryProof(t, defaultLibraryResults, resumeOnceIdle)
+}
+
+// runLibraryProof runs the library proof with the host resuming under
+// policy, and writes its record to resultsFile unless LOAD_PROOF_RESULTS
+// moves it.
+func runLibraryProof(t *testing.T, resultsFile string, policy resumePolicy) {
+	t.Helper()
+	c := readTarget(t, resultsFile)
 	ctx := interruptible(t)
 	res := newResults(c)
 	t.Cleanup(func() {
@@ -277,7 +310,7 @@ func TestLoadProofLibrary(t *testing.T) {
 	atStart := load.Progress()
 	started := time.Now()
 	res.StartedAt = started
-	final, attemptsErr := runAttempts(t, ctx, runCtx, h, table, load, c.Workers, started, res)
+	final, attemptsErr := runAttempts(t, ctx, runCtx, h, table, load, c.Workers, started, policy, res)
 	exited := time.Now()
 	atExit := load.Progress()
 	res.RunMillis = exited.Sub(started).Milliseconds()
@@ -289,6 +322,9 @@ func TestLoadProofLibrary(t *testing.T) {
 	res.recordLoad(load.Snapshot(), atExit)
 
 	require.NoError(t, attemptsErr)
+	if policy == resumeAtOnce {
+		requireEveryResumeMetTheHeldSlot(t, res.Attempts)
+	}
 	require.NoError(t, final.err, "verdict %s: %s", v.Reason, v.Detail)
 	require.Equal(t, verdict.OutcomeExecutedViaCopyAndSwap, v.Outcome, "%s: %s", v.Reason, v.Detail)
 	require.NotEmpty(t, v.SwapLSN, "a run that committed its own swap reports the swap's WAL position")

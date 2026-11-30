@@ -433,6 +433,33 @@ The library proof has been shown to pass at 20,000 and 50,000 rows on a laptop w
 `fsync=off` under the default load, and not yet at the default table size, which needs the
 same host as the load proof's default run.
 
+#### Resuming at once while the slot is held
+
+`make load-proof-library-immediate LOAD_PROOF_FREE_DISK=<free space>` runs
+`TestLoadProofLibraryImmediateResume` in
+[integration/loadproof](../integration/loadproof/library_immediate_test.go): the same
+proof, with a host that does not wait for the slot before it resumes. It is skipped unless
+`LOAD_PROOF_LIBRARY_IMMEDIATE=1`, which the target sets, and writes
+`results-library-immediate.json`.
+
+A cancelled call has already let go of its slot when `migrate.Run` returns, since its
+capture waits for the walsender to leave, so a host's own cancel never leaves the slot
+held. What does is a host that died or lost its network mid-stream: its walsender holds the
+slot until the server's `wal_sender_timeout` ends it. After each stop the proof stands one
+in: a replication connection, opened with its own `wal_sender_timeout` of 5 seconds, starts
+streaming from the stopped run's slot and then never reads or answers again, and the host
+resumes once the server shows that walsender holding the slot. The host calls `migrate.Run`
+at once, and calls again while the verdict is `refused` with cause `resume-slot-held` —
+read from the verdict's cause, never its text — backing off from 50 ms, doubling to at most
+a second, for at most the stand-in's timeout plus 30 seconds.
+
+A pass proves what the library proof proves, and that every call after a stop was made
+while the stand-in held the slot and was refused as `resume-slot-held` at least once before
+the server let go and the resume went through. Each attempt's record adds
+`slot_held_retries`, the refused calls before it; `slot_held_wait_ms`, how long after its
+first call the one that went through started; and `slot_holder_pid`, the stand-in's
+backend.
+
 ### The kill load proof
 
 `make load-proof-kill LOAD_PROOF_FREE_DISK=<free space>` builds `bin/pg-sprite` and runs

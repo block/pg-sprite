@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -14,6 +15,7 @@ import (
 	"github.com/block/pg-sprite/pkg/copier"
 	"github.com/block/pg-sprite/pkg/executor"
 	"github.com/block/pg-sprite/pkg/progress"
+	"github.com/block/pg-sprite/pkg/schemachange"
 	"github.com/block/pg-sprite/pkg/verdict"
 )
 
@@ -65,6 +67,39 @@ func TestMidVerifyNeedsAComparedChunkInTheChecksumStep(t *testing.T) {
 // that runs to its verdict.
 func TestHostStopsMidCopyThenMidVerify(t *testing.T) {
 	assert.Equal(t, []stopPoint{stopMidCopy, stopMidVerify}, hostStops())
+}
+
+// A host resuming at once calls again only on the refusal of a held slot,
+// read from the verdict's cause: another refusal, a failure, and a run
+// that executed end its retries.
+func TestSlotHeldRefusalIsOnlyTheResumeSlotHeldCause(t *testing.T) {
+	cases := map[string]struct {
+		v    verdict.Verdict
+		want bool
+	}{
+		"refused, slot held": {verdict.Verdict{Outcome: verdict.OutcomeRefused,
+			Cause: verdict.Cause(schemachange.CauseResumeSlotHeld)}, true},
+		"refused, slot backlog": {verdict.Verdict{Outcome: verdict.OutcomeRefused,
+			Cause: verdict.Cause(schemachange.CauseResumeSlotBacklog)}, false},
+		"failed, slot held cause": {verdict.Verdict{Outcome: verdict.OutcomeFailed,
+			Cause: verdict.Cause(schemachange.CauseResumeSlotHeld)}, false},
+		"executed": {verdict.Verdict{Outcome: verdict.OutcomeExecutedViaCopyAndSwap}, false},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			assert.Equal(t, tc.want, slotHeldRefusal(tc.v))
+		})
+	}
+}
+
+// The wait between refused resumes doubles from the poll interval and
+// stops growing at its cap.
+func TestHeldRetryBackoffDoublesUpToItsCap(t *testing.T) {
+	assert.Equal(t, 50*time.Millisecond, heldRetryBackoff(1))
+	assert.Equal(t, 100*time.Millisecond, heldRetryBackoff(2))
+	assert.Equal(t, 800*time.Millisecond, heldRetryBackoff(5))
+	assert.Equal(t, time.Second, heldRetryBackoff(6))
+	assert.Equal(t, time.Second, heldRetryBackoff(50))
 }
 
 // checkStoppedAt refuses an attempt the host's cancel did not stop before
