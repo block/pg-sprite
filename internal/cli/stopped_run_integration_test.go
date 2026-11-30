@@ -30,7 +30,9 @@ import (
 // then send another change on orders through the front doors a run takes
 // apart from the imperative pipeline: the dry runs, which must end in the
 // refusal the run would, and the desired file's row security change, which
-// runs in a transaction of its own.
+// runs in a transaction of its own. They also discard the stopped run and
+// send the refused change again, which then runs: the discard is the way
+// out the refusal names.
 
 // errStopped is what the checkpoint hook stops the copy-and-swap run with.
 var errStopped = errors.New("stopped in verifying")
@@ -228,6 +230,7 @@ func TestMigrateDesiredRunsAnEmptyPlanOnceTheStoppedCopySwapRunIsDiscarded(t *te
 	require.NoError(t, json.Unmarshal([]byte(refusal.String()), &refused), refusal.String())
 	assert.Empty(t, refused.Plan.Statements, "the source still has the file's shape")
 	assert.Empty(t, refused.Verdicts, "nothing was attempted")
+	assert.Contains(t, refused.Detail, "pg-sprite discard "+schema+".orders", "the refusal names the way out")
 	cp, err := store.Inspect(t.Context(), schema, "orders")
 	require.NoError(t, err, "the refusal left the stopped run's row")
 	assert.Equal(t, checkpoint.PhaseVerifying, cp.Phase)
@@ -252,25 +255,13 @@ func TestMigrateDesiredRunsAnEmptyPlanOnceTheStoppedCopySwapRunIsDiscarded(t *te
 	assert.Empty(t, res.Cause)
 	assert.Empty(t, res.Plan.Statements, "nothing to run: the table has the file's shape")
 	assert.Empty(t, res.Verdicts)
+	assert.Contains(t, res.Detail, "already converged", "nothing ran because the table already matches")
 
 	_, err = store.Inspect(t.Context(), schema, "orders")
 	require.ErrorIs(t, err, checkpoint.ErrNotFound, "the discard deleted the stopped run's row")
 	assert.False(t, relationInSchema(t, pool, schema, shadow), "the shadow is dropped")
 	assert.False(t, relationInSchema(t, pool, schema, schemachange.OldName(schema, "orders")), "no retained source: the swap never ran")
-	var slots int
-	require.NoError(t, pool.QueryRow(t.Context(), `
-		SELECT count(*)
-		FROM pg_catalog.pg_replication_slots
-		WHERE database = current_database()`).Scan(&slots))
-	assert.Zero(t, slots, "no replication slot holds WAL for the database")
-	var qtyType string
-	require.NoError(t, pool.QueryRow(t.Context(), `
-		SELECT data_type
-		FROM information_schema.columns
-		WHERE table_schema = $1
-		  AND table_name = 'orders'
-		  AND column_name = 'qty'`, schema).Scan(&qtyType))
-	assert.Equal(t, "integer", qtyType, "the stopped retype was discarded, not run")
+	assert.Equal(t, "integer", qtyTypeInSchema(t, pool, schema), "the stopped retype was discarded, not run")
 	_, err = pool.Exec(t.Context(), fmt.Sprintf(`
 		INSERT INTO %s.orders (qty, note)
 		VALUES (501, 'note 501')`, schema))
@@ -295,6 +286,77 @@ func relationInSchema(t *testing.T, pool *pgxpool.Pool, schema, name string) boo
 			  AND c.relname = $2
 		)`, schema, name).Scan(&present))
 	return present
+}
+
+// qtyTypeInSchema is the type of schema's orders.qty: integer before the
+// retype, bigint once its swap committed.
+func qtyTypeInSchema(t *testing.T, pool *pgxpool.Pool, schema string) string {
+	t.Helper()
+	var typ string
+	require.NoError(t, pool.QueryRow(t.Context(), `
+		SELECT data_type
+		FROM information_schema.columns
+		WHERE table_schema = $1
+		  AND table_name = 'orders'
+		  AND column_name = 'qty'`, schema).Scan(&typ))
+	return typ
+}
+
+// A desired file that reverts orders to
+//
+//	CREATE TABLE orders (
+//	    id  int PRIMARY KEY,
+//	    qty int NOT NULL
+//	);
+//
+// while a live copy-and-swap retype of qty is stopped in catching_up is
+// refused, as the offline run's is, but here the run holds a replication
+// slot and a publication, which keep WAL pinned until someone discards. The
+// discard drops both with the shadow and the row, and the same desired run
+// then converges with nothing to run.
+func TestMigrateDesiredRunsAnEmptyPlanOnceTheStoppedLiveCopySwapRunIsDiscarded(t *testing.T) {
+	f := newDiscardFixture(t, testutil.StartPostgresWithSettings(t, "wal_level=logical", "wal_sender_timeout=2s"))
+	stopped := f.stopRetypeAt(t, checkpoint.PhaseCatchingUp, false)
+	require.NotEmpty(t, stopped.SlotName, "a live run names its slot")
+	require.True(t, slotPresent(t, f.pool, stopped.SlotName))
+	require.True(t, publicationPresent(t, f.pool, stopped.PublicationName))
+	const reverted = `
+		CREATE TABLE orders (
+			id  int PRIMARY KEY,
+			qty int NOT NULL
+		);`
+
+	var refusal strings.Builder
+	err := desiredCommand(t, f.url, f.schema, reverted).run(t.Context(), &refusal)
+	requireStoppedRunRefusal(t, err, refusal.String())
+	assert.True(t, slotPresent(t, f.pool, stopped.SlotName), "the refusal left the stopped run's slot")
+
+	report, err := runDiscard(t, f.url, f.table())
+	require.NoError(t, err)
+	assert.Equal(t, discardReport{
+		FormatVersion: discardFormatVersion,
+		Table:         f.table(),
+		Outcome:       discardOutcomeDiscarded,
+		RowPhase:      "catching_up",
+		Shadow:        stopped.ShadowTable,
+		Slot:          stopped.SlotName,
+		Publication:   stopped.PublicationName,
+	}, report)
+
+	var converged strings.Builder
+	require.NoError(t, desiredCommand(t, f.url, f.schema, reverted).run(t.Context(), &converged), converged.String())
+	var res migrate.DesiredResult
+	require.NoError(t, json.Unmarshal([]byte(converged.String()), &res), converged.String())
+	assert.Equal(t, verdict.OutcomeExecuted, res.Outcome, "%s: %s", res.Reason, res.Detail)
+	assert.Empty(t, res.Plan.Statements, "nothing to run: the table has the file's shape")
+	assert.Contains(t, res.Detail, "already converged", "nothing ran because the table already matches")
+
+	assert.False(t, slotPresent(t, f.pool, stopped.SlotName), "the slot no longer holds WAL")
+	assert.False(t, publicationPresent(t, f.pool, stopped.PublicationName))
+	assert.False(t, f.relationPresent(t, stopped.ShadowTable))
+	_, found := f.row(t)
+	assert.False(t, found, "the checkpoint row is deleted")
+	f.assertSourceUntouched(t, 1000)
 }
 
 // A desired file that adds a column plans
