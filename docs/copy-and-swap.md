@@ -367,8 +367,8 @@ Two flags set the cutover's budget:
 A reader or writer that holds the table through the cutover stops the run after about the
 attempts times the lock timeout, plus the backoffs between them: 5 × 3s + 5s = 20s with the
 defaults, 2 × 1s + 0.5s = 2.5s with `--cutover-attempts 2 --lock-timeout 1s`. The run stops
-with a failed verdict (exit 1) whose `code` is `budget-lock-exceeded` and whose detail names
-the backend that held the table; nothing was swapped, and the shadow, the saved progress, and
+with a failed verdict (exit 1) whose `code` is `budget-lock-exceeded`, whose detail names
+the backend that held the table, and whose `attempts` is how many of the attempts ran; nothing was swapped, and the shadow, the saved progress, and
 the run's slot or fence stay, so running the same command again once that transaction has
 ended resumes the run and finishes the swap. Lower the budget to give way sooner on a hot table
 whose readers cannot tolerate even a short stall; raise it to wait longer on a busy one whose

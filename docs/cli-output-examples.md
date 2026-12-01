@@ -547,7 +547,9 @@ saw it holding, and `state`, `application_name`, `transaction_age_ns`, and
 cannot see the session; the query text is never carried), and `attempts` is
 how many cutover attempts ran, `--cutover-attempts` (five by default). A live
 run that the transaction outlasts in its wait before the cutover makes no
-attempt, so its verdict carries no `attempts`. End or wait out
+attempt, so its verdict carries no `attempts`; only a live run waits there, so
+a `--block-writes` run's verdict without `attempts` comes from a binary that
+predates the field. End or wait out
 that transaction, then run the same statement again; it resumes from the
 checkpoint row. A step that is not a copy-and-swap names its holder the same
 way, on its `budget-lock-exceeded` failure or its `not-native-safe-budget-exceeded`

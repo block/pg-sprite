@@ -429,7 +429,7 @@ refused (copy-and-swap-refused)
 
 The swap never queues its lock behind a reader or writer: a transaction that
 holds the table through the cutover stops the run
-(`code: budget-lock-exceeded`), with nothing swapped, after about
+(`code: budget-lock-exceeded`, with `attempts` saying how many ran), with nothing swapped, after about
 `--cutover-attempts` (5) times `--lock-timeout` (3s) plus a backoff between
 attempts, 20s by default; `--cutover-attempts 2 --lock-timeout 1s` gives way
 after 2.5s, and the largest budget allowed, 10 attempts with `--lock-timeout`
