@@ -110,7 +110,12 @@ import (
 // Version 46 added the statement-level resumes field, which the statement
 // of a stopped copy-and-swap run carries with the copy-and-swap route and
 // backend in place of the route against the table's current shape.
-const FormatVersion = 46
+// Version 47 added the enum-label-kept advisory kind and the advisory-level
+// label field, which a plan for a desired enum type file carries for each
+// live label the file no longer lists, in place of the enum-value-removed
+// refusal, and made the advisory-level index field present only on the
+// invalid-index kinds.
+const FormatVersion = 47
 
 // Source identifies which front door derived the plan.
 type Source string
@@ -405,9 +410,11 @@ type Report struct {
 	// Statements is the ordered plan; empty means there is nothing to do.
 	Statements []Statement `json:"statements"`
 	// Advisories are the typed observations the diff made about the live
-	// table that produced no statement (schemadiff.Advisory): the invalid
-	// indexes it saw and declined to drop. Present only on a diff-source
-	// plan whose table exists, and only when there is something to report.
+	// table or enum type that produced no statement (schemadiff.Advisory):
+	// the invalid indexes it saw and declined to drop, and the enum labels
+	// the file no longer lists, which PostgreSQL cannot drop. Present only on
+	// a diff-source plan whose table or type exists, and only when there is
+	// something to report.
 	// Advisory, not executable — the change list and the destructive gate
 	// are unaffected, and an empty Statements with an advisory present
 	// means the table is not clean even though there is nothing to run.
