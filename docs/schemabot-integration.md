@@ -1004,6 +1004,14 @@ any proof still there and reports each as a `dropped` step.
 | `budget-lock-exceeded`, `budget-statement-exceeded`, `cancelled-by-caller`, `commit-outcome-unknown` | the new table's work so far; the `DEFAULT` partition's proof dropped unless the table is attached | yes | Rerun the same statement; it resumes. After `commit-outcome-unknown` the rerun finds the table attached or attaches it. When dropping the `DEFAULT` partition's proof after another stop runs out of budget, the budget code is reported even when that stop was permanent; the rerun finishes the drop and then reports the permanent code |
 | `invariant-violation`, `table-lock-unconfirmed`, `table-lock-held`, and the index and foreign key steps' own codes | as for the row above | as in [the partitioned index build table](#outcomes-of-a-partitioned-index-build) | Route as there |
 
+A `data-fault` from a proof `CHECK` is an `*executor.AttachProofViolationError`, which a host
+reads with `errors.As` rather than parsing the error text: `Schema` and `Table` name the table
+the `CHECK` is on, `Constraint` its exact name, and `Kind` which proof it is
+(`AttachProofViolationBound`, `AttachProofViolationDefault`, `AttachProofViolationParent`, or
+`AttachProofViolationNotNull`); for the `DEFAULT` partition's proof, `DropErr` is set when
+dropping it again failed and the `CHECK` still stands. The failed verdict's detail is unchanged
+and carries none of these as fields.
+
 The index step's `ADD CONSTRAINT ... USING INDEX` and the foreign key step's `ADD ... NOT VALID`
 request their locks without waiting outside the lock queue, so `HolderWait` does not cover them;
 the pool's `lock_timeout` bounds each. A host that drives the flow as a step of its own run
