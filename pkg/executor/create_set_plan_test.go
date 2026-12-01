@@ -82,6 +82,7 @@ func TestPlanCreateSetRefusesWhatExecutionRefuses(t *testing.T) {
 		{
 			name:    "a type in another schema",
 			types:   []string{"CREATE TYPE billing.order_status AS ENUM ('new')"},
+			wantIs:  executor.ErrInvariantViolation,
 			wantErr: `the create set in schema "app" creates type "billing"."order_status" in another schema`,
 		},
 		{

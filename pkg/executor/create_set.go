@@ -352,7 +352,7 @@ func checkPlannedCreateSetTypes(schema string, types []statement.Statement) ([]s
 		}
 		ref := st.EnumType()
 		if ref.Schema != "" && ref.Schema != schema {
-			return nil, fmt.Errorf("the create set in schema %q creates type %s in another schema", schema, typeNameText(ref))
+			return nil, fmt.Errorf("%w: the create set in schema %q creates type %s in another schema", ErrInvariantViolation, schema, typeNameText(ref))
 		}
 		if slices.Contains(names, ref.Name) {
 			return nil, fmt.Errorf("%w: type %s is created twice", ErrDuplicateCreateName, qualifiedName(schema, ref.Name))

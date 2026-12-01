@@ -415,9 +415,15 @@ failed statement is a `*executor.CreateSetStepError` naming its position; a coll
 a name taken after the probe is `ErrCreateCollision`; a lock timeout retries the whole set
 under the `RetryPolicy`; and a failed commit is a `*executor.CommitOutcomeUnknownError`.
 
+`executor.PlanCreateSet` returns the statements in the order the set runs them, and the
+tables in that order, from the types and desired files alone, without a database. It is
+how a planner shows the reviewed sequence. It refuses everything execution refuses from
+the statements alone: a duplicate type or table, two members that claim one name
+(`ErrDuplicateCreateName`), a type named after a table, a row-type column, a type in
+another schema (`ErrInvariantViolation`), and an empty set.
 `executor.PreviewCreateSet` runs the same transaction, readback included, and rolls it
-back. Its report lists the statements in the order the set runs them.
-`executor.ExecuteReviewedCreateSet` takes that list as the reviewed sequence and compares
+back. Its report lists the same statements in the same order.
+`executor.ExecuteReviewedCreateSet` takes either list as the reviewed sequence and compares
 it with the sequence the set would run before any DDL; a difference in content, order, or
 count refuses with `ErrCreateSetPlanChanged`. The `WithProgress` variants report each
 statement to a `progress.Tracker`.
