@@ -418,7 +418,11 @@ finish, the verdict carries the same `code: data-fault` without `abandoned`,
 its hold and checkpoint row remain, and the detail says so: fix the data or the
 statement and rerun with `--restart SCHEMA.TABLE`. A consumer branches on the
 `abandoned` field, not on the detail's wording
-([execution model](execution-model.md)). The detail holds the run's error, so
+([execution model](execution-model.md)). Other builds also stop with
+`data-fault` and no `abandoned`, and `--restart` is not their remedy: a
+partitioned table's index build is shown [below](#data-fault-in-a-partitioned-index-build-data-fault--exit-1),
+and the integration guide gives the order in which to
+[route every `data-fault` verdict](schemabot-integration.md#stopping-resuming-and-starting-over). The detail holds the run's error, so
 the stderr line points at the verdict instead of repeating it:
 
 ```console
@@ -489,6 +493,39 @@ With `--json` the same stop prints:
 `suggested_ceiling_bytes` is twice `retained_bytes`, never below twice
 `ceiling_bytes`, rounded up to a power of two; `resumable` says the checkpoint
 row and the slot stay, so running the same statement again resumes the run.
+
+### Data fault in a partitioned index build (`data-fault`) — exit 1
+
+A unique index on a partitioned table is built one partition at a time. Here
+the `events_2026_02` partition holds the same `(id, created_at)` row twice, so
+that partition's concurrent build fails with SQLSTATE `23505` and the build
+stops there. There is no copy-and-swap run, so there is nothing to abandon or
+restart: the verdict carries no `abandoned` and no `failed_step`, and
+`partitioned_index_fault` names the invalid index the failed build left and the
+partition it sits on. With `"resumable": true`, correct that partition's rows
+and run the same statement again; the rerun drops that invalid index, builds it
+again, and resumes from the partitions already done. With `"resumable": false`
+the field names no partition: inspect the index before removing anything
+([invalid-index recovery](invalid-index-recovery.md#a-build-that-failed-on-its-rows-data-fault)).
+`--restart` is never the remedy here:
+
+```console
+$ pg-sprite migrate --alter 'CREATE UNIQUE INDEX events_id_uq ON public.events (id, created_at)' --json
+{
+  "outcome": "failed",
+  "code": "data-fault",
+  "sqlstate": "23505",
+  "server_error": "could not create unique index \"events_id_uq_p16397\"",
+  "statement": "CREATE UNIQUE INDEX events_id_uq ON public.events (id, created_at)",
+  "table": "public.events",
+  "detail": "the rows of partition \"public\".\"events_2026_02\" violate index \"public\".\"events_id_uq_p16397\", so its concurrent build failed and every rerun meets the same rows until they are corrected; the partitioned index build stopped there, leaving the index of public.events invalid, the partition indexes built before the stop in place, and the partitions after it not yet reached by this run, and \"public\".\"events_id_uq_p16397\" invalid on \"public\".\"events_2026_02\" — correct the rows, then run the same statement again: it drops that invalid index, builds it again, and resumes from what it had built, and a later partition whose rows break the index stops it the same way",
+  "partitioned_index_fault": {
+    "index": "\"public\".\"events_id_uq_p16397\"",
+    "partition": "\"public\".\"events_2026_02\"",
+    "resumable": true
+  }
+}
+```
 
 ### Refused: the table changed under a stopped copy-and-swap run (`resume-source-changed`) — exit 2
 
