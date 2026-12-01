@@ -147,6 +147,51 @@ func ExecuteReviewedCreateSetWithProgress(ctx context.Context, pool *pgxpool.Poo
 	return executeCreateSetWithProgress(ctx, pool, set, b, retry, tracker, createSetRun{bound: true, reviewed: slices.Clone(reviewed)})
 }
 
+// CreateSetPlan is what a create set runs, read from its statements alone.
+type CreateSetPlan struct {
+	// Statements is every statement the set runs, in run order.
+	Statements []string
+	// Tables names the set's tables in the order they run.
+	Tables []string
+}
+
+// PlanCreateSet returns what a create set of types and tables in schema
+// runs, in the order ExecuteCreateSet runs it, without reading a database:
+// the types in the order given, then each table's statements, with the
+// tables ordered as execution orders them. It refuses what execution refuses
+// from the statements alone before any DDL runs: a type or a table created
+// twice, two members claiming one name, a desired file a create does not
+// admit, and a column with the row type of another table of the set. A
+// planner shows this sequence for review and passes it to
+// ExecuteReviewedCreateSet, so the reviewed order is the order the set runs.
+func PlanCreateSet(schema string, types []statement.Statement, tables []statement.DesiredSchema) (CreateSetPlan, error) {
+	if schema == "" {
+		return CreateSetPlan{}, errors.New("plan a create set: no schema")
+	}
+	if len(types) == 0 && len(tables) == 0 {
+		return CreateSetPlan{}, ErrEmptyCreateSet
+	}
+	names, err := checkPlannedCreateSetTypes(schema, types)
+	if err != nil {
+		return CreateSetPlan{}, err
+	}
+	runs, err := orderCreateSetTables(schema, tables)
+	if err != nil {
+		return CreateSetPlan{}, err
+	}
+	if err := refuseDuplicateCreateSetNames(names, runs); err != nil {
+		return CreateSetPlan{}, err
+	}
+	if err := refuseCreateSetRowTypeColumns(schema, runs); err != nil {
+		return CreateSetPlan{}, err
+	}
+	plan := CreateSetPlan{Statements: createSetStatements(types, runs)}
+	for _, run := range runs {
+		plan.Tables = append(plan.Tables, run.desired.Table())
+	}
+	return plan, nil
+}
+
 func executeCreateSetWithProgress(ctx context.Context, pool *pgxpool.Pool, set CreateSet, b Budget, retry RetryPolicy, tracker *progress.Tracker, run createSetRun) (rep CreateSetReport, err error) {
 	if tracker == nil {
 		return rep, fmt.Errorf("%w: progress tracker is required", ErrInvariantViolation)
@@ -210,7 +255,7 @@ func executeCreateSet(ctx context.Context, pool *pgxpool.Pool, set CreateSet, b 
 	if err != nil {
 		return rep, err
 	}
-	if err := refuseDuplicateCreateSetNames(set.Types, tables); err != nil {
+	if err := refuseDuplicateCreateSetNames(createSetTypeNames(set.Types), tables); err != nil {
 		return rep, err
 	}
 	if err := refuseCreateSetRowTypeColumns(schema, tables); err != nil {
@@ -218,7 +263,7 @@ func executeCreateSet(ctx context.Context, pool *pgxpool.Pool, set CreateSet, b 
 	}
 	// A reviewed set compares the complete ordered sequence before any DDL.
 	if run.bound {
-		if planned := createSetStatements(set.Types, tables); !slices.Equal(run.reviewed, planned) {
+		if planned := createSetStatements(createSetTypeStatements(set.Types), tables); !slices.Equal(run.reviewed, planned) {
 			return rep, fmt.Errorf("review the create set for %s: %w", createSetName(schema, set.Types, tables), ErrCreateSetPlanChanged)
 		}
 	}
@@ -296,12 +341,33 @@ func checkCreateSetTypes(schema string, types []CreateSetType) error {
 	return nil
 }
 
+// checkPlannedCreateSetTypes checks each planned type's statement as
+// checkCreateSetTypes does, without a proof, and returns the types' names in
+// order.
+func checkPlannedCreateSetTypes(schema string, types []statement.Statement) ([]string, error) {
+	names := make([]string, 0, len(types))
+	for _, st := range types {
+		if st.Kind() != statement.KindCreateEnumType {
+			return nil, fmt.Errorf("a create set's type runs CREATE TYPE ... AS ENUM, got %s", st.Kind())
+		}
+		ref := st.EnumType()
+		if ref.Schema != "" && ref.Schema != schema {
+			return nil, fmt.Errorf("%w: the create set in schema %q creates type %s in another schema", ErrInvariantViolation, schema, typeNameText(ref))
+		}
+		if slices.Contains(names, ref.Name) {
+			return nil, fmt.Errorf("%w: type %s is created twice", ErrDuplicateCreateName, qualifiedName(schema, ref.Name))
+		}
+		names = append(names, ref.Name)
+	}
+	return names, nil
+}
+
 // admitCreateSetTables verifies each table's proofs, admits its statements,
 // and orders the tables so each comes after the tables of the set its
 // foreign keys reference, with the tables that reference live tables, and
 // those that depend on them, after the rest.
 func admitCreateSetTables(schema string, members []CreateSetTable) ([]createSetTableRun, error) {
-	byTable := make(map[string]CreateSetTable, len(members))
+	absent := make(map[string]preflight.AbsentTarget, len(members))
 	desired := make([]statement.DesiredSchema, 0, len(members))
 	for _, member := range members {
 		at, ds := member.Absent, member.Desired
@@ -319,11 +385,32 @@ func admitCreateSetTables(schema string, members []CreateSetTable) ([]createSetT
 			return nil, fmt.Errorf("%w: ST-7: desired schema targets %q but absence was verified for %q",
 				ErrInvariantViolation, ds.Table(), at.Table())
 		}
-		if _, dup := byTable[ds.Table()]; dup {
+		absent[ds.Table()] = at
+		desired = append(desired, ds)
+	}
+	runs, err := orderCreateSetTables(schema, desired)
+	if err != nil {
+		return nil, err
+	}
+	for i := range runs {
+		runs[i].absent = absent[runs[i].desired.Table()]
+	}
+	return runs, nil
+}
+
+// orderCreateSetTables admits each table's statements and orders the tables
+// as admitCreateSetTables does. It reads only the desired files, so planning
+// and execution order a set the same way.
+func orderCreateSetTables(schema string, desired []statement.DesiredSchema) ([]createSetTableRun, error) {
+	seen := make(map[string]bool, len(desired))
+	for _, ds := range desired {
+		if ds.Table() == "" {
+			return nil, fmt.Errorf("%w: desired schema carries no admitted CREATE TABLE", ErrInvariantViolation)
+		}
+		if seen[ds.Table()] {
 			return nil, fmt.Errorf("%w: table %s is created twice", ErrDuplicateCreateName, qualifiedName(schema, ds.Table()))
 		}
-		byTable[ds.Table()] = member
-		desired = append(desired, ds)
+		seen[ds.Table()] = true
 	}
 	ordered, err := statement.ForeignKeyOrderIn(schema, desired)
 	if err != nil {
@@ -331,12 +418,11 @@ func admitCreateSetTables(schema string, members []CreateSetTable) ([]createSetT
 	}
 	runs := make([]createSetTableRun, 0, len(ordered))
 	for _, ds := range ordered {
-		member := byTable[ds.Table()]
-		admitted, err := admitCreateSteps(member.Absent, ds)
+		admitted, err := admitCreateStepsIn(schema, ds)
 		if err != nil {
 			return nil, fmt.Errorf("admit the desired file for %s: %w", qualifiedName(schema, ds.Table()), err)
 		}
-		run := createSetTableRun{absent: member.Absent, desired: ds}
+		run := createSetTableRun{desired: ds}
 		for _, step := range admitted {
 			run.steps = append(run.steps, step.statement)
 			run.claims = append(run.claims, step.claims...)
@@ -348,7 +434,7 @@ func admitCreateSetTables(schema string, members []CreateSetTable) ([]createSetT
 		runs = append(runs, run)
 	}
 	inSet := func(ref lockedTable) bool {
-		return ref.schema == schema && slices.ContainsFunc(runs, func(t createSetTableRun) bool { return t.absent.Table() == ref.table })
+		return ref.schema == schema && slices.ContainsFunc(runs, func(t createSetTableRun) bool { return t.desired.Table() == ref.table })
 	}
 	for i := range runs {
 		for _, step := range runs[i].steps {
@@ -376,13 +462,13 @@ func deferLiveReferences(schema string, runs []createSetTableRun) []createSetTab
 	for _, run := range runs {
 		// runs is in foreign key order, so every table run references has
 		// already been marked.
-		follows[run.absent.Table()] = len(run.live) > 0 ||
+		follows[run.desired.Table()] = len(run.live) > 0 ||
 			slices.ContainsFunc(run.desired.ReferencedTablesIn(schema), func(ref string) bool { return follows[ref] })
 	}
 	ordered := make([]createSetTableRun, 0, len(runs))
 	for _, late := range []bool{false, true} {
 		for _, run := range runs {
-			if follows[run.absent.Table()] == late {
+			if follows[run.desired.Table()] == late {
 				ordered = append(ordered, run)
 			}
 		}
@@ -394,16 +480,16 @@ func deferLiveReferences(schema string, runs []createSetTableRun) []createSetTab
 // creates no table.
 func createSetName(schema string, types []CreateSetType, tables []createSetTableRun) string {
 	if len(tables) > 0 {
-		return qualifiedName(schema, tables[0].absent.Table())
+		return qualifiedName(schema, tables[0].desired.Table())
 	}
 	return qualifiedName(schema, types[0].Absent.Name())
 }
 
 // createSetStatements is every statement the set runs, in run order.
-func createSetStatements(types []CreateSetType, tables []createSetTableRun) []string {
+func createSetStatements(types []statement.Statement, tables []createSetTableRun) []string {
 	var planned []string
 	for _, typ := range types {
-		planned = append(planned, typ.Statement.SQL())
+		planned = append(planned, typ.SQL())
 	}
 	for _, table := range tables {
 		for _, step := range table.steps {
@@ -413,11 +499,29 @@ func createSetStatements(types []CreateSetType, tables []createSetTableRun) []st
 	return planned
 }
 
+// createSetTypeNames lists the names of a set's types, in order.
+func createSetTypeNames(types []CreateSetType) []string {
+	names := make([]string, 0, len(types))
+	for _, typ := range types {
+		names = append(names, typ.Absent.Name())
+	}
+	return names
+}
+
+// createSetTypeStatements lists the statements of a set's types, in order.
+func createSetTypeStatements(types []CreateSetType) []statement.Statement {
+	statements := make([]statement.Statement, 0, len(types))
+	for _, typ := range types {
+		statements = append(statements, typ.Statement)
+	}
+	return statements
+}
+
 // refuseDuplicateCreateSetNames refuses a set where two members claim one
 // name: two tables claiming one index name, or an enum type named after a
 // table of the set, whose row type takes the table's name. Each table's own
 // file was already checked on its own.
-func refuseDuplicateCreateSetNames(types []CreateSetType, tables []createSetTableRun) error {
+func refuseDuplicateCreateSetNames(types []string, tables []createSetTableRun) error {
 	claimant := make(map[string]string)
 	claim := func(name, by string) error {
 		if other, taken := claimant[name]; taken && other != by {
@@ -427,8 +531,8 @@ func refuseDuplicateCreateSetNames(types []CreateSetType, tables []createSetTabl
 		return nil
 	}
 	for _, table := range tables {
-		by := "table " + strconv.Quote(table.absent.Table())
-		if err := claim(table.absent.Table(), by); err != nil {
+		by := "table " + strconv.Quote(table.desired.Table())
+		if err := claim(table.desired.Table(), by); err != nil {
 			return err
 		}
 		for _, name := range table.claims {
@@ -439,9 +543,9 @@ func refuseDuplicateCreateSetNames(types []CreateSetType, tables []createSetTabl
 	}
 	for _, typ := range types {
 		for _, table := range tables {
-			if table.absent.Table() == typ.Absent.Name() {
+			if table.desired.Table() == typ {
 				return fmt.Errorf("%w: enum type %q has the name of table %q, whose row type takes it",
-					ErrDuplicateCreateName, typ.Absent.Name(), table.absent.Table())
+					ErrDuplicateCreateName, typ, table.desired.Table())
 			}
 		}
 	}
@@ -459,9 +563,9 @@ func refuseCreateSetRowTypeColumns(schema string, tables []createSetTableRun) er
 				continue
 			}
 			for _, other := range tables {
-				if other.absent.Table() == typ.Name {
+				if other.desired.Table() == typ.Name {
 					return fmt.Errorf("%w: table %q has a column of type %q",
-						ErrCreateSetRowTypeColumn, table.absent.Table(), typ.Name)
+						ErrCreateSetRowTypeColumn, table.desired.Table(), typ.Name)
 				}
 			}
 		}

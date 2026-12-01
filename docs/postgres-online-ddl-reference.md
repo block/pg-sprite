@@ -1020,7 +1020,7 @@ reviewed plan and `--allow-destructive` names the table.
 
 | Verdict | Lock | Scan / rewrite | Lint exit |
 |---|---|---|---|
-| lint error — the script fails at this statement | none: PostgreSQL refuses the statement before it starts | — | 1 |
+| lint error — the script fails at this statement | none: PostgreSQL refuses the statement before it starts | — | 2 |
 
 A `CONCURRENTLY` operation (`CREATE INDEX`, `DROP INDEX`, `REINDEX`, or `DETACH
 PARTITION`) sits inside a transaction block the script opens with `BEGIN` or
@@ -1033,7 +1033,7 @@ it is a property of the script, and `migrate` takes one statement at a time.
 
 | Verdict | Lock | Scan / rewrite | Lint exit |
 |---|---|---|---|
-| lint warning — runs, but blocks | the lock the earlier statement took, held until `COMMIT` | full validation scan under that lock | 1 |
+| lint warning — runs, but blocks | the lock the earlier statement took, held until `COMMIT` | full validation scan under that lock | 0 on its own; 2 for a script, whose `BEGIN` and `COMMIT` are error findings |
 
 A `VALIDATE CONSTRAINT` sits inside a transaction block the script opens with
 `BEGIN` or `START TRANSACTION`, after an earlier statement in the same block locked
