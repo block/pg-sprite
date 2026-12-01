@@ -262,11 +262,29 @@ ALTER TABLE t ADD CONSTRAINT t_pkey PRIMARY KEY USING INDEX t_pkey;  -- brief lo
 | `SET (fillfactor=...)` and most reloptions | SHARE UPDATE EXCLUSIVE | No | Yes | ❌ No | Applies to new rows |
 | `CLUSTER` / `VACUUM FULL` | ACCESS EXCLUSIVE | **Yes** (full rewrite) | No | ✅ **Yes** (`pg_repack`) | Use `pg_repack` |
 | `CREATE TABLE ... PARTITION OF` | ACCESS EXCLUSIVE on **parent** (brief) | No | Blocked on parent while held | ❌ No | Brief unless the parent has a `DEFAULT` partition, which it scans while it holds the parent; it also queues behind long-running queries and then blocks every reader of the parent. With a `DEFAULT` partition, create the table on its own and [attach it](#safe-pattern-attach-a-partition-without-a-scan-or-an-index-build) instead |
-| `ATTACH PARTITION` | SHARE UPDATE EXCLUSIVE on parent; ACCESS EXCLUSIVE on the attached table and on the `DEFAULT` partition, which are scanned unless proven | No | Yes on the parent; blocked on the attached table and `DEFAULT` while held | ➖ Native pattern | [Prove the bound on both tables and build the parent's indexes first](#safe-pattern-attach-a-partition-without-a-scan-or-an-index-build) |
+| `ATTACH PARTITION` | SHARE UPDATE EXCLUSIVE on parent; ACCESS EXCLUSIVE on the attached table and on the `DEFAULT` partition, which are scanned unless proven | No | Yes on the parent; blocked on the attached table and `DEFAULT` while held | ➖ Native pattern | [Prove the bound on both tables and build the parent's indexes first](#safe-pattern-attach-a-partition-without-a-scan-or-an-index-build); `migrate --alter` does this itself unless the parent has a `DEFAULT` partition or a bound, index, or key it cannot prove or give ([refusals](capabilities.md#partitioned-tables)) |
 | `DETACH PARTITION` | ACCESS EXCLUSIVE on parent and partition | No | No | ➖ Use `CONCURRENTLY` | The only detach when the parent has a `DEFAULT` partition |
 | `DETACH PARTITION CONCURRENTLY` | SHARE UPDATE EXCLUSIVE on parent and partition, then ACCESS EXCLUSIVE on the partition alone | No | Yes | ❌ No | PG 14+; two transactions, never in a transaction block; refused when the parent has a `DEFAULT` partition. Between them it waits for every transaction that could still see the partition through the parent (a lock wait, so `lock_timeout` cancels it), and rows routed into the partition's range fail meanwhile; an interrupted run leaves the partition detach-pending until `DETACH PARTITION ... FINALIZE` |
 
 ### Safe pattern: attach a partition without a scan or an index build
+
+pg-sprite runs this pattern for you: `migrate --alter` takes a lone
+`ALTER TABLE schema.parent ATTACH PARTITION table FOR VALUES ...` and runs it as the
+online attach, which reads the parent from the catalog and, while writes continue, gives
+the table a validated `CHECK` proving the bound, the parent's `CHECK` constraints and
+`NOT NULL`s, the parent's indexes built concurrently (a unique one backing its constraint
+through `USING INDEX`), and the parent's foreign keys, validated. It then attaches in one
+brief transaction that scans and builds nothing, and drops its proof `CHECK`. Each step
+commits on its own, and running the same statement again resumes. The refusals and failure
+codes are in [capabilities.md](capabilities.md#partitioned-tables), and what `--dry-run`
+shows is the [`online-attach` execution contract](plan-report.md#execution-contracts-execution-safer_sql_execution).
+It refuses a parent that has a `DEFAULT` partition, a bound it cannot prove with a `CHECK`
+(such as an expression or collated partition key), and a parent index, key, or foreign key
+it cannot give the table (such as an `EXCLUDE` constraint or a `DEFERRABLE` key), and
+`ATTACH PARTITION ... DEFAULT` stays refused; for those the manual steps below remain the
+online path, where you write the proof yourself
+([limitations](limitations.md#boundaries-at-a-glance)).
+The rest of this section explains what the attach proves and how to do it by hand.
 
 `ATTACH PARTITION` does up to four pieces of work, and skips each one only when something
 already proves it is unnecessary:
