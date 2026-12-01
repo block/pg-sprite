@@ -1185,7 +1185,13 @@ and PostgreSQL `lock_timeout`). Contract points for the PostgreSQL adapter:
   statement routed to copy-and-swap on a table in a partition or inheritance tree): it exits 2
   and carries no `format_version`
   or `fingerprint`, so branch on the exit code and on `format_version` before reading a
-  report. For a table the copy-and-swap preflight refuses `migrate --desired --dry-run` ends,
+  report. It can also end in the run's failed verdict, exit 1: a `DETACH PARTITION` while
+  another partition of the table is detach-pending is reported with `outcome: failed` and
+  code `partition-detach-pending`, as the apply reports it, so route on `code` rather than
+  treat exit 1 as a connection or usage error. A library host previews the same detach with
+  `migrate.AdmitDetachPartition` and then `migrate.PreviewDetachPartition` under the brief
+  budget, which returns the `FINALIZE` that finishes a pending detach as the step, or that
+  failed verdict. For a table the copy-and-swap preflight refuses `migrate --desired --dry-run` ends,
   exit 2, in the run's whole-plan refusal result, with the report under `plan`, while
   `diff --json` does not read the route's preflight and prints the report with the
   statement's `execute` disposition; an orchestrator that plans through `diff --json` meets

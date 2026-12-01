@@ -22,15 +22,17 @@ import (
 // The step reads the catalog again when it runs; that reading is the one
 // that decides. pool must come from pkg/dbconn.
 func PreviewDetachPartition(ctx context.Context, pool *pgxpool.Pool, schema, table, sql string, b Budget) (string, error) {
-	if err := b.validate(); err != nil {
-		return "", err
-	}
 	st, err := statement.ParseOne(sql)
 	if err != nil {
 		return "", err
 	}
 	concurrent, err := isConcurrentDetach(st)
 	if err != nil || !concurrent {
+		return "", err
+	}
+	// Only a concurrent detach takes a session, so only its budget is
+	// checked here; the run checks every step's.
+	if err := b.validate(); err != nil {
 		return "", err
 	}
 	target, start, err := inspectDetach(ctx, pool, schema, table, st, b)
