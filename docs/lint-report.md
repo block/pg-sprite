@@ -15,7 +15,8 @@ and the closed vocabularies below (codes, severities, and the embedded planner r
 adding a value to any of them is a contract change and bumps `format_version`, even if no
 field is added or renamed.
 
-The current version is **12**: version 12 added the `column-limit` reason to the embedded
+The current version is **13**: version 13 added the `dependent-rule` reason to the
+embedded Reasons vocabulary. Version 12 added the `column-limit` reason to the embedded
 Reasons vocabulary. Version 11 added the `dependent-publication` reason to the
 embedded Reasons vocabulary. Version 10 added the `dependent-trigger`,
 `dependent-generated-column`, and `partition-key` reasons to the embedded Reasons
@@ -27,7 +28,7 @@ table. Version 5 added the `cascading-drop` reason to the embedded
 Reasons vocabulary. Version 4 added the `dependent-view` reason. Version 3 added the
 `concurrent-in-transaction` code. Version 2 added the `replica-identity` reason. The linter
 never reports `replica-identity`, `dependent-view`, `dependent-policy`, `dependent-trigger`,
-`dependent-publication`, `dependent-generated-column`, `partition-key`, `not-null-without-default`, or `column-limit`,
+`dependent-rule`, `dependent-publication`, `dependent-generated-column`, `partition-key`, `not-null-without-default`, or `column-limit`,
 because each is judged from live facts (the table's replica identity, the objects that depend on a column,
 whether the table holds rows, the column numbers it has used) the linter does not have. It does
 report `cascading-drop`, which it reads from the statement, on an `unsupported-operation`

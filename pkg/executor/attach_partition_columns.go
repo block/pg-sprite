@@ -34,8 +34,8 @@ const attachColumnsSQL = `SELECT a.attname::pg_catalog.text,
 	ORDER BY a.attname`
 
 // readAttachColumns reads the table's live columns, in name order.
-func readAttachColumns(ctx context.Context, tx pgx.Tx, oid uint32) ([]string, map[string]attachColumnShape, error) {
-	rows, err := tx.Query(ctx, attachColumnsSQL, oid)
+func readAttachColumns(ctx context.Context, q querier, oid uint32) ([]string, map[string]attachColumnShape, error) {
+	rows, err := q.Query(ctx, attachColumnsSQL, oid)
 	if err != nil {
 		return nil, nil, fmt.Errorf("read the columns of table %d: %w", oid, err)
 	}

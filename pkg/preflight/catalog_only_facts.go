@@ -294,6 +294,57 @@ func ValidatedNotNullColumns(ctx context.Context, pool *pgxpool.Pool, schema, ta
 	return readColumnSet(ctx, pool, q, "validated not-null", schema, table)
 }
 
+// NotNullColumns names the columns of schema.table that are already NOT NULL
+// on the table and on every partition and inheritance child below it, so
+// ALTER COLUMN ... SET NOT NULL on one of them changes nothing. From
+// PostgreSQL 18 a column can carry a NOT VALID NOT NULL constraint, which
+// still sets attnotnull, and SET NOT NULL then validates it by reading every
+// row; such a column, or one that allows NULL on one table of the tree, is
+// left out.
+func NotNullColumns(ctx context.Context, pool *pgxpool.Pool, schema, table string) (map[string]bool, error) {
+	// INV: CO-9 — pg_catalog-qualified, the table found by name.
+	const q = `
+		WITH RECURSIVE tree(relid) AS (
+			SELECT c.oid
+			FROM pg_catalog.pg_class c
+			JOIN pg_catalog.pg_namespace n ON n.oid OPERATOR(pg_catalog.=) c.relnamespace
+			WHERE n.nspname OPERATOR(pg_catalog.=) $1 AND c.relname OPERATOR(pg_catalog.=) $2
+			UNION
+			SELECT i.inhrelid
+			FROM pg_catalog.pg_inherits i
+			JOIN tree t ON i.inhparent OPERATOR(pg_catalog.=) t.relid
+		), root AS (
+			SELECT c.oid AS relid
+			FROM pg_catalog.pg_class c
+			JOIN pg_catalog.pg_namespace n ON n.oid OPERATOR(pg_catalog.=) c.relnamespace
+			WHERE n.nspname OPERATOR(pg_catalog.=) $1 AND c.relname OPERATOR(pg_catalog.=) $2
+		)
+		SELECT a.attname
+		FROM root r
+		JOIN pg_catalog.pg_attribute a
+		  ON a.attrelid OPERATOR(pg_catalog.=) r.relid
+		 AND a.attnum OPERATOR(pg_catalog.>) 0
+		 AND NOT a.attisdropped
+		WHERE NOT EXISTS (
+			SELECT FROM tree t
+			WHERE NOT EXISTS (
+				SELECT FROM pg_catalog.pg_attribute ta
+				WHERE ta.attrelid OPERATOR(pg_catalog.=) t.relid
+				  AND ta.attname OPERATOR(pg_catalog.=) a.attname
+				  AND NOT ta.attisdropped
+				  AND ta.attnotnull
+				  AND NOT EXISTS (
+					SELECT FROM pg_catalog.pg_constraint k
+					WHERE k.conrelid OPERATOR(pg_catalog.=) t.relid
+					  AND k.contype OPERATOR(pg_catalog.=) 'n'
+					  AND NOT k.convalidated
+					  AND ta.attnum OPERATOR(pg_catalog.=) ANY (k.conkey)
+				  )
+			)
+		)`
+	return readColumnSet(ctx, pool, q, "not-null", schema, table)
+}
+
 // readColumnSet runs q, which selects column names for schema.table, and
 // returns them as a set.
 func readColumnSet(ctx context.Context, pool *pgxpool.Pool, q, what, schema, table string) (map[string]bool, error) {

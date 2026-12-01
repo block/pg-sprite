@@ -75,10 +75,6 @@ var (
 	ErrPartitionedForeignKeyNotValidSupported = errors.New("the server accepts NOT VALID on a partitioned table's foreign key, so the ordinary NOT VALID then VALIDATE route adds it online")
 )
 
-// partitionedFKNotValidMajor is the first PostgreSQL major that accepts ADD
-// FOREIGN KEY ... NOT VALID on a partitioned table.
-const partitionedFKNotValidMajor = 18
-
 // PartitionForeignKeyAction says what the build did to give one partition the
 // foreign key the parent's adopts.
 type PartitionForeignKeyAction string

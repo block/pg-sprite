@@ -52,7 +52,11 @@ var ErrExpressionUnsettled = errors.New("the server prints a desired expression 
 // same way however often it is parsed, and leaving it alone keeps a replica
 // identity or a foreign key that rests on it in place. The scratch table
 // is empty, so each replay is a catalog change. A model with nothing to
-// replay is returned as it is, without a further introspection.
+// replay is returned as it is, without a further introspection, unless it
+// has a generation expression on a server that cannot replace one: there
+// the live texts are still matched (recordLivePrecursors), so a live
+// expression the server printed with a cast for a column the file retypes
+// is taken as the desired one it is.
 func settleDesired(ctx context.Context, tx pgx.Tx, scratch, target, table string, path []string, m Model) (Model, error) {
 	r, err := newReplayer(ctx, tx, scratch, table, path, m)
 	if err != nil {
@@ -60,7 +64,10 @@ func settleDesired(ctx context.Context, tx pgx.Tx, scratch, target, table string
 	}
 	stmts := r.statements(m)
 	if len(stmts) == 0 {
-		return m, nil
+		if !r.replaysGenerationOnStandIn(m) {
+			return m, nil
+		}
+		return r.recordLivePrecursors(ctx, target, cloneReplayed(m))
 	}
 	settled := cloneReplayed(m)
 	current := m
@@ -180,8 +187,9 @@ func adoptReplayedText(live, desired Model) Model {
 		}
 		// A live constraint left NOT VALID prints its definition with the
 		// suffix, which no replay carries. The replay is matched without
-		// it and the desired constraint stays validated, so the diff plans
-		// the VALIDATE instead of a drop and add.
+		// it and the desired constraint keeps its validated definition, so
+		// the diff plans the VALIDATE, or keeps the constraint when the file
+		// declares it NOT VALID, instead of a drop and add.
 		if def := liveDefWithoutNotValid(l); slices.Contains(c.DefReplays, def) {
 			desired.Constraints[i].Def = def
 		}
@@ -280,12 +288,15 @@ func (r replayer) run(ctx context.Context, tx pgx.Tx, stmts []string) error {
 // recordLivePrecursors records on settled each live text that is not on its
 // definition's chain but prints onto it when replayed on the scratch table:
 // the text a desired file pulled from the live table carries, one replay
-// behind what building that file prints. The live text is replayed in a
-// savepoint that is always rolled back, so the scratch table keeps the
-// settled texts. A check the file leaves unnamed is compared with every
-// live check the file does not name (livePrecursorCandidates), since its
-// live copy may hold another generated name. A live table that does not
-// exist yet has nothing to match.
+// behind what building that file prints, and a live text the server
+// printed against a column type the file changes, which it prints on the
+// file's type without the cast (replayLiveColumnExpression). The live text
+// is replayed in a savepoint that is always rolled back, so the scratch
+// table keeps the settled texts. A check the file leaves unnamed is
+// compared with every live check the file does not name
+// (livePrecursorCandidates), since its live copy may hold another
+// generated name. A live table that does not exist yet has nothing to
+// match.
 func (r replayer) recordLivePrecursors(ctx context.Context, target string, settled Model) (Model, error) {
 	if target == "" {
 		return settled, nil
@@ -307,13 +318,11 @@ func (r replayer) recordLivePrecursors(ctx context.Context, target string, settl
 			onChain(l.Default, c.Default, c.DefaultReplays) {
 			continue
 		}
-		candidate := c
-		candidate.Default = l.Default
-		after, ok, err := r.replayInSavepoint(ctx, Model{Columns: []Column{candidate}})
+		printed, ok, err := r.replayLiveColumnExpression(ctx, c, l.Default)
 		if err != nil {
 			return Model{}, err
 		}
-		if ok && onChain(columnDefault(after, c.Name), c.Default, c.DefaultReplays) {
+		if ok && onChain(printed, c.Default, c.DefaultReplays) {
 			settled.Columns[i].DefaultReplays = append(settled.Columns[i].DefaultReplays, l.Default)
 		}
 	}
@@ -429,6 +438,13 @@ func (r replayer) replayInSavepoint(ctx context.Context, m Model) (Model, bool, 
 	if len(stmts) == 0 {
 		return Model{}, false, nil
 	}
+	return r.runInSavepoint(ctx, stmts)
+}
+
+// runInSavepoint runs stmts on the scratch table in a savepoint,
+// introspects the result, and rolls the savepoint back. A class 42 refusal
+// reports false, as replayInSavepoint describes.
+func (r replayer) runInSavepoint(ctx context.Context, stmts []string) (Model, bool, error) {
 	sp, err := r.tx.Begin(ctx)
 	if err != nil {
 		return Model{}, false, fmt.Errorf("begin live expression replay: %w", err)
@@ -475,8 +491,9 @@ func onChain(text, first string, replays []string) bool {
 }
 
 // liveDefWithoutNotValid is a live constraint's definition without the
-// NOT VALID suffix the server prints for one left unvalidated, which no
-// desired text carries: CREATE TABLE always validates.
+// NOT VALID suffix the server prints for one left unvalidated. A desired
+// definition never carries it: one the file declares NOT VALID is held
+// validated, with DeclaredNotValid set.
 func liveDefWithoutNotValid(l Constraint) string {
 	if l.NotValid {
 		return strings.TrimSuffix(l.Def, notValidSuffix)
@@ -507,6 +524,56 @@ func replayColumnExpression(target string, col Column, canReplaceExpressions boo
 		return fmt.Sprintf("ALTER TABLE %s ALTER COLUMN %s SET EXPRESSION AS (%s)", target, name, col.Default), true
 	}
 	return fmt.Sprintf("ALTER TABLE %s ALTER COLUMN %s SET DEFAULT %s", target, name, col.Default), true
+}
+
+// standInColumn names the column a live generation expression is added
+// under on the scratch table of a server without SET EXPRESSION. A desired
+// column of the same name makes the server refuse the addition with a
+// class 42 error, so the live text is not matched and the diff plans the
+// change it sees.
+const standInColumn = "pgsprite_live_generation_expression"
+
+// replaysGenerationOnStandIn reports whether m has a generation expression
+// the server cannot replace in place, so a live text is matched against it
+// on a stand-in column instead (replayLiveColumnExpression).
+func (r replayer) replaysGenerationOnStandIn(m Model) bool {
+	if r.canReplaceExpressions {
+		return false
+	}
+	return slices.ContainsFunc(m.Columns, func(c Column) bool { return c.Generated && hasReplayableExpression(c) })
+}
+
+// replayLiveColumnExpression returns the text the server prints for live,
+// a live column's default or generation expression, once it is set as
+// col's on the scratch table, which carries the file's column types. A
+// stored generated expression that reads a column the file retypes is
+// printed there without the cast the live type made the server add, such
+// as lower(email) for a live lower((email)::text) once email is text.
+//
+// A server without SET EXPRESSION cannot replace col's generation
+// expression, so live is added on the scratch table as a stand-in column
+// of col's type and collation, which the server coerces it to as it does
+// for col, and the stand-in's expression is read back. Either way the
+// replay runs in a rolled-back savepoint and reports false when the server
+// refuses it with a class 42 error, as replayInSavepoint describes.
+func (r replayer) replayLiveColumnExpression(ctx context.Context, col Column, live string) (string, bool, error) {
+	if col.Generated && !r.canReplaceExpressions {
+		target := pgx.Identifier{r.scratch, r.table}.Sanitize()
+		add := fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s %s GENERATED ALWAYS AS (%s) STORED",
+			target, pgx.Identifier{standInColumn}.Sanitize(), collatedType(col), live)
+		after, ok, err := r.runInSavepoint(ctx, []string{add})
+		if err != nil {
+			return "", false, err
+		}
+		return columnDefault(after, standInColumn), ok, nil
+	}
+	candidate := col
+	candidate.Default = live
+	after, ok, err := r.replayInSavepoint(ctx, Model{Columns: []Column{candidate}})
+	if err != nil {
+		return "", false, err
+	}
+	return columnDefault(after, col.Name), ok, nil
 }
 
 // hasReplayableExpression reports whether a column carries an expression a

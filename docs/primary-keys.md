@@ -80,7 +80,7 @@ $ pg-sprite migrate --alter 'CREATE INDEX events_kind_idx ON public.events (kind
 executed natively
   table:     public.events
   statement: CREATE INDEX events_kind_idx ON public.events (kind)
-  detail:    the submitted form blocks; pg-sprite ran the safer native sequence instead — all 1 steps committed
+  detail:    the submitted form blocks; pg-sprite ran the safer native sequence instead — its 1 step committed
   executed as:
     1. CREATE INDEX CONCURRENTLY events_kind_idx ON public.events USING btree (kind)
 ```
