@@ -37,7 +37,9 @@ of every copy-and-swap step that locks the table, its shadow, or the old table
 (the shadow build, the write fence, the copy, the verification, the cutover
 attempts, the drop of the old table), and with `--copy-and-swap` must be
 shorter than 15s, half those steps' own 30s `statement_timeout`, since the swap
-waits for two locks in one statement. The two long steps have budgets of their
+waits for two locks in one statement. `discard`'s shadow drop (of a standing or
+a gone table) and fence removal wait for one lock each, so there it must be
+shorter than their 30s `statement_timeout`. The two long steps have budgets of their
 own, which `--statement-timeout` does not extend: a concurrent index build
 (`--index-build-timeout`, 30m) and a `VALIDATE CONSTRAINT`
 (`--validate-timeout`, 30m). For TLS, pass a CA bundle with `--ca-cert` (or
@@ -1057,6 +1059,20 @@ that is not of the engine's shape (it publishes other tables, say), which
 run's slot waits for a server process still holding it, such as the stream
 of a run whose host died, which the server ends after `wal_sender_timeout`;
 the whole discard gives up after five minutes.
+
+Dropping the shadow and taking the fence off each take an `ACCESS EXCLUSIVE`
+lock, which waits behind any reader or writer of that table, and the
+application's queries queue behind the wait. `--lock-timeout` (3s) bounds each
+such wait, the shadow drop of a run whose table is gone included, and must be
+shorter than the drops' 30s `statement_timeout`. It is the same flag as a
+copy-and-swap run's ([lock budget](copy-and-swap.md#lock-budget)), but the
+discard does not first wait outside the lock queue for a holder to leave, as the
+run's cutover does: the drop requests its lock at once, so the table's queries
+queue for as long as the budget lasts, and a larger `--lock-timeout` queues them
+longer. Keep it short on a busy table and run `discard` again instead. A drop
+that waits it out stops the discard with the server's lock-timeout error (SQLSTATE `55P03`) in `detail`: `stopped`
+with exit 1 when something was already dropped, a plain error with no report
+when nothing was. Run `discard` again once the long reader has finished.
 
 It is refused, with exit 2 and nothing dropped, when:
 

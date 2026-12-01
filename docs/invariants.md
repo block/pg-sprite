@@ -905,7 +905,15 @@ and flush transaction, the gate, the inspections, each cutover attempt, and the 
 and refuses one not shorter than half those steps' `statement_timeout` before anything is read, so a
 lowered budget bounds the old-table drop as it bounds the swap
 (`TestCopySwapLockTimeoutReachesEveryStep`,
-`TestCopyAndSwapOldTableDropGivesWayWithinTheRunsLockTimeout`); in `pkg/copier` and `pkg/checksum`, every statement on the caller's
+`TestCopyAndSwapOldTableDropGivesWayWithinTheRunsLockTimeout`); `pg-sprite discard` hands its
+`--lock-timeout` to the `Runner` as `RunOptions.Shadow.LockTimeout`, the bound of each of
+`Discard`'s and `DiscardGone`'s `ACCESS EXCLUSIVE` drops — the shadow drop and the write fence
+removal, recorded or left without a row — and refuses one not shorter than their
+`statement_timeout` before anything dials (`TestDiscardLockTimeoutReachesTheDrops`,
+`TestDiscardRefusesALockTimeoutNoShorterThanTheStatementTimeout`,
+`TestDiscardShadowDropGivesWayWithinItsLockTimeout`,
+`TestDiscardFenceRemovalGivesWayWithinItsLockTimeout`,
+`TestDiscardOfAnUnrecordedFenceGivesWayWithinItsLockTimeout`); in `pkg/copier` and `pkg/checksum`, every statement on the caller's
 pool — chunk copy, resume clear, progress measurement, chunk cut, digest, repair — runs inside a
 transaction that sets its own `lock_timeout` and `statement_timeout` before reading, so a pool
 built without `pkg/dbconn`'s session defaults still bounds every lock wait (a cut queued behind
