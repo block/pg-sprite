@@ -213,6 +213,9 @@ func Plan(ctx context.Context, pool *pgxpool.Pool, req Request) (plan.Report, er
 			if facts.KeyedColumns, err = preflight.KeyedColumns(ctx, pool, req.Schema, ds.Table()); err != nil {
 				return plan.Report{}, err
 			}
+			if facts.PartitionedIndexColumns, err = preflight.PartitionedIndexColumns(ctx, pool, req.Schema, ds.Table()); err != nil {
+				return plan.Report{}, err
+			}
 			// A CHECK, index, or key the same plan adds is not on the live
 			// table yet, and one added before a type change is checked or
 			// rebuilt by it, so the read proves nothing then.

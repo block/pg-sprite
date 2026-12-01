@@ -228,7 +228,7 @@ func TestDryRunTextCopyAndSwapExecutes(t *testing.T) {
 	}))
 	text := out.String()
 	flat := strings.Join(strings.Fields(text), " ")
-	assert.Contains(t, text, "note[type-rewrite]:\n  alter column type — converting or checking every row for the column's\n  type forces a full")
+	assert.Contains(t, text, "note[type-rewrite]:\n  alter column type — the column's new type forces a full table rewrite,\n  or a rebuild of every index on the column")
 	assert.Contains(t, text, "note:\n  pg-sprite will run it as a copy-and-swap: build a shadow table")
 	assert.Contains(t, flat, "this dry run ran the route's preflight under this command's flags", "the note says the route's preflight ran here")
 	assert.NotContains(t, flat, "is not part of this dry run")
