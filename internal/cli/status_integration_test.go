@@ -2,10 +2,13 @@ package cli
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"io"
 	"log/slog"
 	neturl "net/url"
 	"os"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -72,7 +75,8 @@ func TestStatusListsAStoppedLiveRunWithItsSlotAndTheDiscard(t *testing.T) {
 	assert.False(t, run.Running)
 	assert.Zero(t, run.RunningPID)
 	assert.False(t, run.WriteFence, "a live run fences nothing")
-	assert.False(t, run.WriteFenceStanding, "a live run fences nothing")
+	assert.Equal(t, new(false), run.WriteFenceStanding, "a live run fences nothing")
+	assert.Nil(t, run.WriteFenceStandingUnknown)
 	require.NotNil(t, run.Slot)
 	assert.Equal(t, stopped.SlotName, run.Slot.Name)
 	assert.True(t, run.Slot.Exists)
@@ -149,7 +153,7 @@ func TestStatusShowsTheWriteFenceOfAStoppedOfflineRun(t *testing.T) {
 	assert.Equal(t, "verifying", run.Phase)
 	assert.Nil(t, run.Slot, "an offline run decodes no WAL")
 	assert.True(t, run.WriteFence)
-	assert.True(t, run.WriteFenceStanding, "the fence is enabled as the run installed it, so it refuses writes")
+	assert.Equal(t, new(true), run.WriteFenceStanding, "the fence is enabled as the run installed it, so it refuses writes")
 
 	cmd := &StatusCmd{DBFlags: DBFlags{URL: f.url}}
 	var text strings.Builder
@@ -189,7 +193,7 @@ func TestStatusShowsAWriteFenceDisabledByHandAsNotStanding(t *testing.T) {
 	run := report.StoppedRuns[0]
 	assert.Equal(t, "verifying", run.Phase)
 	assert.True(t, run.WriteFence, "the disabled trigger is still on the table")
-	assert.False(t, run.WriteFenceStanding, "a disabled fence refuses no write, and a verifying row's retained copy is not read")
+	assert.Equal(t, new(false), run.WriteFenceStanding, "a disabled fence refuses no write, and a verifying row's retained copy is not read")
 
 	cmd := &StatusCmd{DBFlags: DBFlags{URL: f.url}}
 	var text strings.Builder
@@ -264,12 +268,113 @@ func TestStatusFollowsTheRetainedSourceForACutoverRowsWriteFence(t *testing.T) {
 	run := report.StoppedRuns[0]
 	assert.Equal(t, "cutover", run.Phase)
 	assert.False(t, run.WriteFence, "the swapped-in table carries no fence")
-	assert.True(t, run.WriteFenceStanding, "the retained source carries the fence, enabled")
+	assert.Equal(t, new(true), run.WriteFenceStanding, "the retained source carries the fence, enabled")
 
 	status := &StatusCmd{DBFlags: DBFlags{URL: f.url}}
 	var text strings.Builder
 	require.NoError(t, status.run(t.Context(), &text))
 	assert.Contains(t, text.String(), "--block-writes "+f.table()+" to resume")
+}
+
+// Whether a run's write fence refuses writes is read by resolving its table
+// by name, which needs USAGE on the table's schema. A role that may read
+// the checkpoint table but not enter one run's schema still gets the whole
+// report: the sessions, every other run, and that run listed with the
+// trigger it carries, read from the catalogs, and write_fence_standing null
+// with write_fence_standing_unknown saying why, never false. The run in
+// the schema the role may enter is held by a session, as a run in progress
+// holds it, so the report lists a session too.
+func TestStatusReportsTheFenceOfARunInASchemaTheRoleMayNotEnterAsUnknown(t *testing.T) {
+	url := testutil.NewDatabase(t, testutil.StartPostgres(t))
+	readable := newDiscardFixture(t, url)
+	hidden := newDiscardFixture(t, url)
+	readable.stopRetypeAt(t, checkpoint.PhaseVerifying, true)
+	hidden.stopRetypeAt(t, checkpoint.PhaseVerifying, true)
+
+	// Roles are cluster-global, so a unique name plus a cleanup drop keeps
+	// a shared server reusable. The role may read the checkpoint table and
+	// enter the readable run's schema, and nothing in the hidden run's.
+	role := fmt.Sprintf("status_fence_reader_%d", os.Getpid())
+	quoted := pgx.Identifier{role}.Sanitize()
+	_, err := readable.pool.Exec(t.Context(), "CREATE ROLE "+quoted+" LOGIN PASSWORD 'status-test-only'")
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		ctx := context.WithoutCancel(t.Context())
+		_, err := readable.pool.Exec(ctx, "DROP OWNED BY "+quoted)
+		assert.NoError(t, err)
+		_, err = readable.pool.Exec(ctx, "DROP ROLE IF EXISTS "+quoted)
+		assert.NoError(t, err)
+	})
+	_, err = readable.pool.Exec(t.Context(), "GRANT USAGE ON SCHEMA pgsprite TO "+quoted)
+	require.NoError(t, err)
+	_, err = readable.pool.Exec(t.Context(), "GRANT SELECT ON pgsprite.pgsprite_checkpoint TO "+quoted)
+	require.NoError(t, err)
+	readable.exec(t, "GRANT USAGE ON SCHEMA %s TO "+quoted)
+	u, err := neturl.Parse(url)
+	require.NoError(t, err)
+	u.User = neturl.UserPassword(role, "status-test-only")
+
+	holder, err := dbconn.AcquireTableLock(t.Context(), dbconn.Config{URL: url}, readable.schema, "orders")
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, holder.Release(context.WithoutCancel(t.Context()))) })
+
+	report := runStatusJSON(t, u.String())
+
+	assert.Equal(t, checkpointTablePresent, report.CheckpointTable)
+	assert.Contains(t, sessionPIDs(report.Sessions), int(holder.BackendPID()), "the session holding the readable run's table is listed")
+	runs := map[string]statusRun{}
+	for _, run := range report.StoppedRuns {
+		runs[run.Table] = run
+	}
+	require.Contains(t, runs, readable.table())
+	require.Contains(t, runs, hidden.table())
+
+	seen := runs[readable.table()]
+	assert.True(t, seen.Running)
+	assert.Equal(t, holder.BackendPID(), seen.RunningPID)
+	assert.True(t, seen.WriteFence)
+	assert.Equal(t, new(true), seen.WriteFenceStanding, "the role may enter this schema, so the fence is read")
+	assert.Nil(t, seen.WriteFenceStandingUnknown)
+
+	unseen := runs[hidden.table()]
+	assert.False(t, unseen.Running)
+	assert.Equal(t, "verifying", unseen.Phase)
+	assert.True(t, unseen.WriteFence, "the trigger is read from the catalogs, which need no schema privilege")
+	assert.Nil(t, unseen.WriteFenceStanding, "whether the fence refuses writes is unknown, not false")
+	require.NotNil(t, unseen.WriteFenceStandingUnknown)
+	assert.Equal(t, writeFenceUnknownPermissionDenied, *unseen.WriteFenceStandingUnknown)
+
+	// The JSON carries the unknown as an explicit null beside its reason,
+	// not as a missing field.
+	cmd := &StatusCmd{DBFlags: DBFlags{URL: u.String()}, JSON: true}
+	var out strings.Builder
+	require.NoError(t, cmd.run(t.Context(), &out))
+	var raw struct {
+		StoppedRuns []map[string]json.RawMessage `json:"stopped_runs"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(out.String()), &raw), out.String())
+	var hiddenRaw map[string]json.RawMessage
+	for _, run := range raw.StoppedRuns {
+		if string(run["table"]) == strconv.Quote(hidden.table()) {
+			hiddenRaw = run
+		}
+	}
+	require.NotNil(t, hiddenRaw, out.String())
+	assert.Equal(t, "null", string(hiddenRaw["write_fence_standing"]))
+	assert.Equal(t, `"permission-denied"`, string(hiddenRaw["write_fence_standing_unknown"]))
+
+	// The text report is written too, with no error.
+	text := &StatusCmd{DBFlags: DBFlags{URL: u.String()}}
+	require.NoError(t, text.run(t.Context(), io.Discard))
+}
+
+// sessionPIDs lists the backend pids of the report's sessions.
+func sessionPIDs(sessions []session) []int {
+	pids := make([]int, 0, len(sessions))
+	for _, s := range sessions {
+		pids = append(pids, s.PID)
+	}
+	return pids
 }
 
 // A role that may not read the checkpoint table cannot know whether a run
