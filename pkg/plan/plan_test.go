@@ -156,6 +156,57 @@ func TestFromRoutedStampsUnsupportedStatementOnRefusal(t *testing.T) {
 	st, err := plan.FromRouted(rs)
 	require.NoError(t, err)
 	assert.Equal(t, verdict.ReasonUnsupportedStatement, st.Reason)
+	assert.Equal(t, verdict.ClassCapabilityBoundary, st.Class)
+}
+
+// A SET TABLESPACE on a partitioned parent that PostgreSQL would refuse for
+// the tablespace it names is a refusal of the run's environment, not of the
+// engine: the same statement runs once the tablespace exists or the role
+// holds CREATE on it. The refusal is keyed on the refused decision's reason.
+func TestFromRoutedKeysATablespaceRefusalOnItsReason(t *testing.T) {
+	cases := map[planner.Reason]verdict.Reason{
+		planner.ReasonTablespaceNotFound:     verdict.ReasonUnsupportedStatement,
+		planner.ReasonTablespaceCreateDenied: verdict.ReasonInsufficientPrivileges,
+	}
+	for reason, want := range cases {
+		rs := router.Statement{
+			Plan: planner.Plan{
+				Statement: "ALTER TABLE app.events SET TABLESPACE archive",
+				Route:     planner.RouteRefuse,
+				Decisions: []planner.Decision{{
+					Operation: "SET TABLESPACE archive",
+					Route:     planner.RouteRefuse,
+					Reason:    reason,
+				}},
+			},
+			Disposition: router.DispositionRefuse,
+		}
+		st, err := plan.FromRouted(rs)
+		require.NoError(t, err)
+		assert.Equal(t, want, st.Reason, reason)
+		assert.Equal(t, verdict.ClassEnvironmental, st.Class, reason)
+		assert.Empty(t, st.Owner, reason)
+	}
+}
+
+// A missing tablespace beside an operation the engine has no safe path for
+// is not environmental: creating the tablespace would only uncover the
+// other refusal. The class is the same whichever subcommand comes first.
+func TestATablespaceRefusalDoesNotMakeAMixedRefusalEnvironmental(t *testing.T) {
+	for _, sql := range []string{
+		"ALTER TABLE app.events SET TABLESPACE archive, DROP COLUMN c CASCADE",
+		"ALTER TABLE app.events DROP COLUMN c CASCADE, SET TABLESPACE archive",
+	} {
+		p, err := planner.Classify(sql, planner.Facts{
+			Storage:     planner.StoragePartitionedParent,
+			Tablespaces: map[string]preflight.TablespaceUse{"archive": preflight.TablespaceMissing},
+		})
+		require.NoError(t, err)
+		st, err := plan.FromRouted(router.Route([]planner.Plan{p}).Statements[0])
+		require.NoError(t, err)
+		assert.Equal(t, verdict.ReasonUnsupportedStatement, st.Reason, sql)
+		assert.Equal(t, verdict.ClassCapabilityBoundary, st.Class, sql)
+	}
 }
 
 func TestRefuseUnsupportedPartitionedParentWithdrawsExecutionAdvice(t *testing.T) {
@@ -893,7 +944,7 @@ func TestDiscloseGreenfieldExecutionRequiresAbsentTable(t *testing.T) {
 }
 
 // The JSON shape is the adapter-facing contract: exact keys, exact
-// omissions. A consumer pins format_version 48 against this test.
+// omissions. A consumer pins format_version 49 against this test.
 func TestReportJSONShape(t *testing.T) {
 	exists := true
 	r := plan.Report{
@@ -974,7 +1025,7 @@ func TestReportJSONShape(t *testing.T) {
 	raw, err := json.Marshal(r)
 	require.NoError(t, err)
 	assert.JSONEq(t, fmt.Sprintf(`{
-		"format_version": 48,
+		"format_version": 49,
 		"source": "diff",
 		"schema": "public",
 		"table": "t",
@@ -1055,7 +1106,7 @@ func TestReportJSONOmitsUnsetOptionalFields(t *testing.T) {
 	raw, err := json.Marshal(r)
 	require.NoError(t, err)
 	assert.JSONEq(t, `{
-		"format_version": 48,
+		"format_version": 49,
 		"source": "alter",
 		"disposition": "execute",
 		"fingerprint": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
@@ -1101,7 +1152,7 @@ func TestResumeStoppedRunPlansTheResume(t *testing.T) {
 	raw, err := json.Marshal(r)
 	require.NoError(t, err)
 	assert.JSONEq(t, fmt.Sprintf(`{
-		"format_version": 48,
+		"format_version": 49,
 		"source": "alter",
 		"schema": "app",
 		"table": "orders",
@@ -1208,7 +1259,7 @@ func TestReportJSONAdvisoriesShape(t *testing.T) {
 	raw, err := json.Marshal(r)
 	require.NoError(t, err)
 	assert.JSONEq(t, `{
-		"format_version": 48,
+		"format_version": 49,
 		"source": "diff",
 		"schema": "public",
 		"table": "t",
