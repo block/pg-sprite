@@ -1061,8 +1061,11 @@ that is not of the engine's shape (it publishes other tables, say), which
 `discard` never drops: check that nothing uses it, drop it by hand with
 `DROP PUBLICATION`, and run `discard` again. Dropping a live
 run's slot waits for a server process still holding it, such as the stream
-of a run whose host died, which the server ends after `wal_sender_timeout`;
-the whole discard gives up after five minutes.
+of a run whose host died, which the server ends after `wal_sender_timeout`,
+or, where that is `0`, only once the connection is found dead, which can take
+hours; the whole discard gives up after five minutes, and a holder still
+connected then is ended as
+[Free the WAL](replication-slots.md#free-the-wal-resume-drop-the-slot-or-start-over) says.
 
 Dropping the shadow and taking the fence off each take an `ACCESS EXCLUSIVE`
 lock, which waits behind any reader or writer of that table, and the

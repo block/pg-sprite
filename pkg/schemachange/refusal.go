@@ -266,8 +266,9 @@ const (
 	// CauseResumeSlotHeld means the row's slot is intact but another
 	// backend holds it (ST-4), so no stream can be opened on it now. The
 	// holder is named; a walsender of this engine's earlier process lets go
-	// within wal_sender_timeout of losing its client, and the resume is
-	// inspected again after it.
+	// within wal_sender_timeout of losing its client, or, on a server where
+	// that is zero, only once the connection is found dead, which can take
+	// hours. The resume is inspected again after it.
 	CauseResumeSlotHeld RefusalCause = "resume-slot-held"
 	// CauseResumeSlotBacklog means the row's slot is intact and free, but
 	// it already holds more WAL its stream has not confirmed than the
