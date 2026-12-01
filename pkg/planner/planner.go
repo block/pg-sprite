@@ -508,6 +508,10 @@ type Decision struct {
 	// Adding a nullable column of that type is impossible, so the manual
 	// path is the type's base type instead (see NotNullFromTypeHelp).
 	NotNullFromType string `json:"not_null_from_type,omitempty"`
+	// Column is the column the operation adds, as the statement names it,
+	// unquoted. Present only for not-null-without-default decisions, so a
+	// consumer can name the column the refusal is about.
+	Column string `json:"column,omitempty"`
 	// ConstrainedType is the added column's type, as the statement spells
 	// it with every identifier quoted, when that type is a domain with constraints, which PostgreSQL
 	// checks against every row by rewriting the table whatever default the
@@ -515,6 +519,11 @@ type Decision struct {
 	// path is the domain's base type with its constraints on the column
 	// instead (see ConstrainedTypeHelp).
 	ConstrainedType string `json:"constrained_type,omitempty"`
+	// LiveType is the column's type before an ALTER COLUMN TYPE, as
+	// format_type renders it, when the live schema has the column. Present
+	// only for alter-column-type decisions. statement.StepTypeFit reads it to
+	// list the live values the new type cannot hold.
+	LiveType string `json:"live_type,omitempty"`
 	// ReplicatingPublications names the publications that send the change
 	// on to logical replication, each rendered "publication" with its
 	// identifier quoted, when the operation adds a column they send or
@@ -1823,6 +1832,7 @@ func classifyOp(op statement.Op, st statement.Statement, facts Facts, sql string
 			d.Route, d.Reason, d.ColumnLimit = RouteRefuse, ReasonColumnLimit, &numbers
 		case fillsNotNullWithNull(op, facts):
 			d.Route, d.Reason, d.NotNullFromType = RouteRefuse, ReasonNotNullWithoutDefault, notNullFromType(op)
+			d.Column = op.Column
 		case op.GeneratedStored:
 			d.Route, d.Reason = RouteCopyAndSwap, ReasonGeneratedStored
 		case addColumnProof(op, facts) == statement.AddColumnDefaultRewrites:
@@ -1906,6 +1916,7 @@ func classifyOp(op statement.Op, st statement.Statement, facts Facts, sql string
 
 	case statement.OpAlterColumnType:
 		d.Route, d.Reason, d.Unverified = classifyTypeChange(op, facts)
+		d.LiveType = facts.ColumnTypes[op.Column]
 		if swapsTimeZone(op, facts) {
 			d.ReadsInTimeZone = facts.SessionTimeZone
 		}

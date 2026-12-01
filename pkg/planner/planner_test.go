@@ -1484,8 +1484,9 @@ func TestClassifyNoFactsIsConservative(t *testing.T) {
 }
 
 // Adding a NOT NULL column is refused when the server proved a row of the
-// table would hold NULL in it (Facts.NullFilledColumns); on an empty
-// table, or without the fact, it classifies as usual.
+// table would hold NULL in it (Facts.NullFilledColumns), and the refusal
+// names the column; on an empty table, or without the fact, it classifies
+// as usual.
 func TestClassifyRefusesANotNullColumnNothingFillsOnATableWithRows(t *testing.T) {
 	populated := planner.Facts{
 		NullFilledColumns: map[string]bool{"tier": true},
@@ -1495,6 +1496,7 @@ func TestClassifyRefusesANotNullColumnNothingFillsOnATableWithRows(t *testing.T)
 	d := classifyWithFacts(t, "ALTER TABLE customers ADD COLUMN tier text NOT NULL", populated)
 	assert.Equal(t, planner.ReasonNotNullWithoutDefault, d.Reason)
 	assert.Equal(t, planner.RouteRefuse, d.Route)
+	assert.Equal(t, "tier", d.Column, "the refusal names the column it adds")
 
 	empty := populated
 	empty.NullFilledColumns = nil
@@ -2175,4 +2177,14 @@ func TestClassifyNamesTheSubscriptionsAChangeStops(t *testing.T) {
 	below := planner.Facts{ColumnTypes: facts.ColumnTypes, Subscriptions: preflight.Subscriptions{Tree: sub}}
 	assert.Equal(t, sub, classifyWithFacts(t, "ALTER TABLE orders DROP COLUMN status", below).StopsSubscriptions)
 	assert.Empty(t, classifyWithFacts(t, "ALTER TABLE ONLY orders DROP COLUMN status", below).StopsSubscriptions)
+}
+
+// A type change carries the column's live type, which statement.StepTypeFit
+// reads to list the values the new type cannot hold. A column the live
+// schema lacks carries none, and no other operation carries one.
+func TestClassifyCarriesTheLiveTypeOfARetypedColumn(t *testing.T) {
+	assert.Equal(t, "text", classifyOne(t, "ALTER TABLE t ALTER COLUMN txt TYPE varchar(4)").LiveType)
+	assert.Equal(t, "character varying(50)[]", classifyOne(t, "ALTER TABLE t ALTER COLUMN varr TYPE text[]").LiveType)
+	assert.Empty(t, classifyOne(t, "ALTER TABLE t ALTER COLUMN missing TYPE varchar(4)").LiveType)
+	assert.Empty(t, classifyOne(t, "ALTER TABLE t ALTER COLUMN txt SET DEFAULT 'x'").LiveType)
 }

@@ -115,7 +115,10 @@ import (
 // live label the file no longer lists, in place of the enum-value-removed
 // refusal, and made the advisory-level index field present only on the
 // invalid-index kinds.
-const FormatVersion = 47
+// Version 48 added the live_type decision field, the column's type before an
+// ALTER COLUMN TYPE, and the column decision field, the column a
+// not-null-without-default refusal adds.
+const FormatVersion = 48
 
 // Source identifies which front door derived the plan.
 type Source string
