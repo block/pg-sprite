@@ -71,8 +71,11 @@ type TableLockHolder struct {
 	State           string
 }
 
-// TableLockHeldError reports that another session holds a table's advisory
-// lock. Holder names that session when the catalog answered the lookup;
+// TableLockHeldError reports that AcquireTableLock was refused because
+// another session holds a table's advisory lock: nothing was taken, so the
+// caller may retry once the holder ends. A session that took the lock and
+// then sees another backend holding it is TableLockHeldElsewhereError
+// instead. Holder names that session when the catalog answered the lookup;
 // its zero value means the lock was released again before the lookup ran,
 // or the lookup itself failed (the failure is joined to this error).
 type TableLockHeldError struct {
@@ -86,11 +89,18 @@ func (e *TableLockHeldError) Error() string {
 	if e.Holder.PID == 0 {
 		return msg
 	}
-	msg += fmt.Sprintf(" by backend %d", e.Holder.PID)
-	if e.Holder.ApplicationName != "" {
-		msg += fmt.Sprintf(" (application_name %q", e.Holder.ApplicationName)
-		if !e.Holder.BackendStart.IsZero() {
-			msg += fmt.Sprintf(", connected since %s", e.Holder.BackendStart.UTC().Format(time.RFC3339))
+	return msg + " " + describeTableLockHolder(e.Holder)
+}
+
+// describeTableLockHolder renders a known holder as "by backend PID",
+// followed by its application_name and connect time when the catalog showed
+// them.
+func describeTableLockHolder(holder TableLockHolder) string {
+	msg := fmt.Sprintf("by backend %d", holder.PID)
+	if holder.ApplicationName != "" {
+		msg += fmt.Sprintf(" (application_name %q", holder.ApplicationName)
+		if !holder.BackendStart.IsZero() {
+			msg += fmt.Sprintf(", connected since %s", holder.BackendStart.UTC().Format(time.RFC3339))
 		}
 		msg += ")"
 	}

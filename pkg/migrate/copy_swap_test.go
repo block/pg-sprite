@@ -744,6 +744,20 @@ func TestCopySwapRunVerdictForAHeldTableLock(t *testing.T) {
 		_, refused := refusedForHeldTableLock(runErr)
 		assert.False(t, refused, "the run took its lock before the flush")
 	})
+
+	// A consumer that wraps Confirm's breach in no invariant sentinel of its
+	// own still reports the lost lock as a breach: the breach is its own
+	// type, not the acquisition's refusal.
+	t.Run("a bare confirmation that sees the lock held elsewhere is an invariant violation", func(t *testing.T) {
+		runErr := fmt.Errorf("run billing.orders: confirm the table lock: %w", &dbconn.TableLockHeldElsewhereError{
+			Schema: "billing", Table: "orders", Holder: held.Holder,
+		})
+		v, _ := copySwapRunVerdict(st, holdSlot, runErr)
+		assert.Equal(t, string(executor.CodeInvariantViolation), v.Code)
+		assert.Equal(t, executor.CodeInvariantViolation, copySwapFailureCode(runErr))
+		_, refused := refusedForHeldTableLock(runErr)
+		assert.False(t, refused, "the run took its lock before the confirmation")
+	})
 }
 
 // The remedy for a run refused over a held table lock is its own: the run

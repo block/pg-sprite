@@ -216,6 +216,16 @@ func TestOutcomeCodeMapsTypedOutcomes(t *testing.T) {
 			want: executor.CodeTableLockHeld,
 		},
 		{
+			// Confirm's report that another backend holds a lock this
+			// session took, wrapped by no caller sentinel: the session lost
+			// the table mid-run, a breach, never a retry-after-a-wait.
+			name: "table lock held elsewhere after it was taken",
+			err: fmt.Errorf("confirm from the build transaction: %w", &dbconn.TableLockHeldElsewhereError{
+				Schema: "app", Table: "t", Holder: dbconn.TableLockHolder{PID: 4242, ApplicationName: "pg-sprite"},
+			}),
+			want: executor.CodeInvariantViolation,
+		},
+		{
 			name: "synchronous standby missing",
 			err: fmt.Errorf("add column to app.t: %w", &executor.SynchronousStandbyMissingError{
 				StandbyNames: "ghost", Required: 1,
