@@ -133,13 +133,18 @@ func TestPartitionedIndexDataFaultRoutesToFixTheRowsAndRerun(t *testing.T) {
 
 // The detail is rendered from the typed fault, so it names the same
 // partition and index the field carries, and advises a rerun only when the
-// fault is resumable.
+// fault is resumable. A resumable detail also says what the stop left: the
+// failed build's invalid index on the partition, not on the parent, and
+// partitions the run has not reached yet, any of which can stop a rerun.
 func TestPartitionedIndexDataFaultDetailRendersTheFault(t *testing.T) {
 	resumable := partitionedIndexDataFaultDetail("billing.orders", &verdict.PartitionedIndexFault{
 		Index: `"billing"."orders_id_uq_p16397"`, Partition: `"billing"."orders_2026_02"`, Resumable: true,
 	})
 	assert.Contains(t, resumable, `the rows of partition "billing"."orders_2026_02" violate index "billing"."orders_id_uq_p16397"`)
 	assert.Contains(t, resumable, "correct the rows, then run the same statement again")
+	assert.Contains(t, resumable, `"billing"."orders_id_uq_p16397" invalid on "billing"."orders_2026_02"`)
+	assert.Contains(t, resumable, "the partitions after it not yet reached by this run")
+	assert.Contains(t, resumable, "every rerun meets the same rows until they are corrected")
 
 	unproven := partitionedIndexDataFaultDetail("billing.orders", &verdict.PartitionedIndexFault{Index: `"billing"."orders_id_uq_p16397"`})
 	assert.Contains(t, unproven, `violate index "billing"."orders_id_uq_p16397"`)
