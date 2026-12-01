@@ -123,8 +123,13 @@ without losing meaning. Current refusals include:
 - unlogged tables;
 - two `PRIMARY KEY`, `UNIQUE`, or `EXCLUDE` constraints declared the same way,
   which one `CREATE TABLE` would build as one; and
-- sequence-backed defaults that cannot be rendered as an owned `serial` form,
-  including a serial whose sequence is declared away from the defaults.
+- a serial whose sequence is declared away from the defaults.
+
+A sequence-backed default that is not an owned `serial` form, such as one on a
+sequence several tables share, or on the sequence of a table renamed after it
+was created, is exported as the server prints it:
+`DEFAULT nextval('orders_old_id_seq'::regclass)`. The file names the live
+sequence, so it re-diffs to no change and never creates one.
 
 Extension-owned tables are excluded from enumeration, and so are the copy-and-swap
 route's own tables — a stopped run's `_pgsprite_<hash>_new` shadow and a table

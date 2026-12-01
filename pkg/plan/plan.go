@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"hash"
+	"time"
 
 	"github.com/block/pg-sprite/pkg/executor"
 	"github.com/block/pg-sprite/pkg/planner"
@@ -104,7 +105,12 @@ import (
 // rewrite-required.
 // Version 44 added the create-enum-type change kind, which a plan for a
 // desired enum type file carries when the schema lacks the type.
-const FormatVersion = 44
+// Version 45 added the dependent-rule reason and the dependent_rules
+// decision field.
+// Version 46 added the statement-level resumes field, which the statement
+// of a stopped copy-and-swap run carries with the copy-and-swap route and
+// backend in place of the route against the table's current shape.
+const FormatVersion = 46
 
 // Source identifies which front door derived the plan.
 type Source string
@@ -300,7 +306,42 @@ type Statement struct {
 	// rewrite-required. Explanatory, so it is excluded from the
 	// fingerprint.
 	Guidance suggest.Guidance `json:"guidance,omitempty"`
+	// Resumes is present when the statement is the one a copy-and-swap run
+	// stopped on the table records, which a run resumes through
+	// copy-and-swap whatever the statement routes to against the table's
+	// current shape (ResumeStoppedRun). Explanatory, so it is excluded from
+	// the fingerprint; the route and backend it sets are not.
+	Resumes *Resume `json:"resumes,omitempty"`
 }
+
+// Resume is the stopped copy-and-swap run a statement resumes.
+type Resume struct {
+	// Phase is the phase the run stopped in, by the checkpoint's stable
+	// phase name (copying, catching_up, reconciling, verifying, or
+	// cutover). The run reads its row again under the table's lock and
+	// carries on from the phase it finds then.
+	Phase string `json:"phase"`
+	// Mode is how the stopped run handled the table's writes, which a
+	// resume must match: offline, blocking them, or live, streaming them
+	// through a replication slot. Absent when the row records neither.
+	Mode ResumeMode `json:"mode,omitempty"`
+	// LastSaved is when the stopped run last saved its row, which says how
+	// long ago it stopped.
+	LastSaved time.Time `json:"last_saved"`
+}
+
+// ResumeMode is how a stopped copy-and-swap run handled the table's
+// writes.
+type ResumeMode string
+
+const (
+	// ResumeOffline is a run that blocked the table's writes
+	// (--block-writes); only an offline run resumes it.
+	ResumeOffline ResumeMode = "offline"
+	// ResumeLive is a run that streamed the table's writes through a
+	// replication slot; only a live run resumes it.
+	ResumeLive ResumeMode = "live"
+)
 
 // Report is the dry-run plan for one change against one table.
 type Report struct {
@@ -590,6 +631,40 @@ func RouteOnlineAttach(report *Report) error {
 	if lifted && allExecute(report.Statements) {
 		report.Disposition = router.DispositionExecute
 	}
+	return nil
+}
+
+// ResumeStoppedRun marks the one statement of an alter-source report as
+// the statement of the copy-and-swap run stopped on the report's table,
+// which the run resumes in place of the route the router chose against the
+// table's current shape: a run stopped after its swap committed has already
+// put the statement's shape live, so the statement may route elsewhere.
+// The statement carries the copy-and-swap route and backend, executes,
+// and carries resume as Resumes; the planner's decisions stay as they
+// classified the current shape, without a safer sequence, since nothing
+// native runs, and every refusal and execution field is cleared.
+// The report executes. A report of any other length is a contract
+// violation: only the imperative dry run plans one statement a stopped run
+// can record.
+func ResumeStoppedRun(report *Report, resume Resume) error {
+	if len(report.Statements) != 1 {
+		return fmt.Errorf("resume stopped copy-and-swap run: %d planned statements, want 1", len(report.Statements))
+	}
+	st := &report.Statements[0]
+	st.Route = planner.RouteCopyAndSwap
+	st.Backend = router.BackendCopyAndSwap
+	st.Disposition = router.DispositionExecute
+	st.Reason, st.Class, st.Owner = "", "", ""
+	st.BlockingPassthroughEligible = nil
+	st.Cause = ""
+	st.RefusalCause = ""
+	st.ExecSQL = nil
+	st.Execution = ""
+	st.Guidance = ""
+	withdrawSaferAdvice(st)
+	st.Resumes = &resume
+	report.Disposition = router.DispositionExecute
+	report.Reason, report.Class, report.Owner = "", "", ""
 	return nil
 }
 

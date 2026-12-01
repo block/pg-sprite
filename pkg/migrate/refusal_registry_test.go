@@ -174,6 +174,7 @@ func TestRefusalRegistryIsComplete(t *testing.T) {
 		"gate:" + statement.KindOther.String() + "/concurrent=false",
 		"site:plan-incoherent",
 		"site:copy-and-swap-not-enabled",
+		"site:backend-unavailable/add-column-probe-locked",
 	} {
 		assert.True(t, hasKey(keys, sentinel), "sentinel key %q missing from the walk", sentinel)
 	}

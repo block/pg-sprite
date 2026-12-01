@@ -176,7 +176,11 @@ shape causes, under its usual environment cause, with `"advisory": true`:
 The preview reads server settings and the replication views only, so it takes no lock on the
 table. It leaves out the disk check, which reads the table's size (a read that locks the
 table) and what a stopped run already holds (a read that locks the shadow). An offline run
-(`--block-writes`) needs none of the previewed facts, so it gets no preview. The preview
+(`--block-writes`) needs none of the previewed facts, so it gets no preview. `migrate
+--desired` takes no `--block-writes` and always runs live, so a plan it refuses for the
+table's shape, in its `--dry-run` too, lists the same advisory causes; their next step names
+`migrate --alter --block-writes SCHEMA.TABLE`, one planned statement at a time, as the way to
+run offline instead. The preview
 decides nothing: once the shape passes, the full environment check runs as below and may
 still refuse, for disk headroom or a setting that changed in between.
 
@@ -340,6 +344,16 @@ table, the run's advisory table lock, and the replication slot are the engine's 
 publication's `CREATE PUBLICATION` takes a lock that conflicts with no reader or writer, so
 those keep their own bounds. A library host that sets `CopySwapOptions.Copier.LockTimeout`
 keeps that value for the copy chunks.
+
+`pg-sprite discard` runs under the same budget: its shadow drop and its write fence removal
+each take `ACCESS EXCLUSIVE` (on the shadow, and on the source of a `--block-writes` run)
+under `--lock-timeout` (`RunOptions.Shadow.LockTimeout` for a library caller of
+`Runner.Discard` and `Runner.DiscardGone`; 3s unless set), which must be shorter than their
+30s statement timeout. Unlike the cutover, a drop requests its lock without first waiting
+outside the queue, so the table's queries queue behind it for up to the whole budget. A
+drop that waits it out stops the discard with SQLSTATE `55P03`, beside what it dropped
+before; a second discard finishes the job
+([Abandon a stopped copy-and-swap run](cli.md#abandon-a-stopped-copy-and-swap-run)).
 
 ### Cutover
 

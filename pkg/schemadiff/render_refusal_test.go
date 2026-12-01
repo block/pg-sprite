@@ -34,7 +34,8 @@ func TestRenderRefusalNamesTheVerdict(t *testing.T) {
 }
 
 // Every ErrUnrenderable verdict the package declares is one RenderRefusal
-// recognizes, so a new verdict cannot reach a caller unnamed.
+// recognizes, so a new verdict cannot reach a caller unnamed. A verdict
+// marked Deprecated is one Render no longer returns, so it is not listed.
 func TestRenderRefusalsCoverEveryUnrenderableVerdict(t *testing.T) {
 	sources, err := filepath.Glob("*.go")
 	require.NoError(t, err)
@@ -44,7 +45,6 @@ func TestRenderRefusalsCoverEveryUnrenderableVerdict(t *testing.T) {
 		listed[verdict.Error()] = true
 	}
 	declared := map[string]error{
-		"ErrUnrenderableDefault":                ErrUnrenderableDefault,
 		"ErrUnrenderablePartition":              ErrUnrenderablePartition,
 		"ErrUnrenderableInheritance":            ErrUnrenderableInheritance,
 		"ErrUnrenderableForeignKey":             ErrUnrenderableForeignKey,
@@ -63,11 +63,14 @@ func TestRenderRefusalsCoverEveryUnrenderableVerdict(t *testing.T) {
 		if strings.HasSuffix(source, "_test.go") {
 			continue
 		}
-		file, err := parser.ParseFile(fileSet, source, nil, 0)
+		file, err := parser.ParseFile(fileSet, source, nil, parser.ParseComments)
 		require.NoError(t, err)
 		for _, decl := range file.Decls {
 			gen, ok := decl.(*ast.GenDecl)
 			if !ok || gen.Tok != token.VAR {
+				continue
+			}
+			if strings.Contains(gen.Doc.Text(), "Deprecated:") {
 				continue
 			}
 			for _, spec := range gen.Specs {

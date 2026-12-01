@@ -378,3 +378,13 @@ func TestExecRefusal(t *testing.T) {
 		assert.False(t, refused)
 	})
 }
+
+// A substituted sequence's detail counts its committed steps in the right
+// number: a CREATE INDEX runs as one concurrent build, a UNIQUE constraint
+// as a concurrent build and an ADD CONSTRAINT ... USING INDEX.
+func TestSaferSequenceDetailCountsSteps(t *testing.T) {
+	assert.Equal(t, "the submitted form blocks; pg-sprite ran the safer native sequence instead — its 1 step committed",
+		saferSequenceDetail(1))
+	assert.Equal(t, "the submitted form blocks; pg-sprite ran the safer native sequence instead — all 2 steps committed",
+		saferSequenceDetail(2))
+}
