@@ -126,6 +126,12 @@ is a smoke tour of the built binary, not a second test suite.
   Every other clause of such a file reaches the scratch table as the deparser prints it, not as
   written; a file with no `NOT VALID` constraint runs as written (see
   [docs/copy-and-swap-design.md](docs/copy-and-swap-design.md#d1--no-durable-scratch-database)).
+  A fourth executable-SQL edit is permitted for the online create of a partition: `CreatedPartition`
+  builds, from a bare `CREATE TABLE name PARTITION OF parent FOR VALUES ...`, the
+  `ALTER TABLE parent ATTACH PARTITION name FOR VALUES ...` that attaches a table of that name,
+  reusing the `CREATE`'s own relation and bound nodes unchanged, and reads the deparsed statement
+  back to confirm it names the same tables and bound. It refuses every other clause of the
+  `CREATE` rather than carry it.
   A separate comparison-only exception permits `RowSecurityChange.CanonicalSQLForNamespace` to erase
   only the validated operation target's schema on a fresh parsed tree. The comparison key
   must already include the canonical namespace and table.
