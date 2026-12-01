@@ -377,7 +377,7 @@ rows:
     front_doors:
       migrate: supported
       diff: not_applicable
-    reason_notes: "Metadata-only: a partitioned parent has no storage, so PostgreSQL records the tablespace as the default for partitions created later, under a brief `ACCESS EXCLUSIVE` on the parent alone, and moves no existing partition or index. Runs as written under bounded locks. Moving an existing partition is a `SET TABLESPACE` on that partition, a rewrite refused as in the `SET TABLESPACE` row. `ALTER INDEX ... SET TABLESPACE` is not taken by the imperative front door. A desired file does not express a table's tablespace, so `diff` never produces one"
+    reason_notes: "Metadata-only: a partitioned parent has no storage, so PostgreSQL records the tablespace as the default for partitions created later, under a brief `ACCESS EXCLUSIVE` on the parent alone, and moves no existing partition or index. Runs as written under bounded locks. A tablespace the server does not have is refused with `tablespace-not-found`, and one other than the database's default that the role holds no `CREATE` on with `tablespace-create-denied`, both `environmental`, in `--dry-run` too, before anything runs, as PostgreSQL would refuse them (SQLSTATE `42704`, `42501`). Moving an existing partition is a `SET TABLESPACE` on that partition, a rewrite refused as in the `SET TABLESPACE` row. `ALTER INDEX ... SET TABLESPACE` is not taken by the imperative front door. A desired file does not express a table's tablespace, so `diff` never produces one"
   - id: partitioned-parents-in-the-declarative-model
     area: "partitioned_tables"
     operation: "Partitioned parents in the **declarative model**"
