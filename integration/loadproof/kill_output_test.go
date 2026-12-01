@@ -13,14 +13,18 @@ import (
 // that logs without bound is cut to its end, where it died.
 const runOutputTailBytes = 16 << 10
 
-// outputTail returns at most the last limit bytes of s. When it cuts s, it
-// drops the partial line the cut leaves at the start, unless the kept bytes
-// hold no line break at all.
+// outputTail returns at most the last limit bytes of s. When it cuts s
+// inside a line, it drops the partial line the cut leaves at the start,
+// unless the kept bytes hold no other line; a cut on a line start keeps
+// every line.
 func outputTail(s string, limit int) string {
 	if len(s) <= limit {
 		return s
 	}
 	tail := s[len(s)-limit:]
+	if s[len(s)-limit-1] == '\n' {
+		return tail
+	}
 	if i := strings.IndexByte(tail, '\n'); i >= 0 && i+1 < len(tail) {
 		return tail[i+1:]
 	}
@@ -35,9 +39,12 @@ func (r *killRun) keepOutput(stdout, stderr string) {
 }
 
 // A stream within the bound is kept whole; a longer one is cut to its last
-// bytes from the first whole line in them, and a single line longer than
-// the bound to its last bytes.
+// bytes from the first whole line in them, every line kept when the cut
+// falls on a line start, and a single line longer than the bound, its
+// line break included, to its last bytes.
 func TestOutputTailKeepsTheEndOfAStream(t *testing.T) {
+	assert.Equal(t, "bb\ncc\n", outputTail("aa\nbb\ncc\n", 6), "a cut on a line start")
+	assert.Equal(t, "xxx\n", outputTail("xxxxxxxxxxxxxxxxxx\n", 4), "a line whose break is the last byte kept")
 	assert.Empty(t, outputTail("", 16))
 	assert.Equal(t, "step 1/6  copy\n", outputTail("step 1/6  copy\n", 16))
 	assert.Equal(t, "line three\n", outputTail("line one\nline two\nline three\n", 16))

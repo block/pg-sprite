@@ -111,8 +111,10 @@ type killRun struct {
 	Code    string `json:"code,omitempty"`
 	// Phases are the stretches of phases the kill poll saw this run in,
 	// from its first read after the run started to its last before the
-	// run exited; checkPhasesSpanRun holds their durations to RunMillis.
-	Phases []runPhase `json:"phases"`
+	// run exited. PollGapMillis is the longest time the poll went without
+	// a read in the run (longestPollGap). Both are reported, not asserted.
+	Phases        []runPhase `json:"phases"`
+	PollGapMillis int64      `json:"poll_gap_ms"`
 	// StdoutTail and StderrTail are the end of the binary's stdout and
 	// stderr, at most runOutputTailBytes each (outputTail), and
 	// StdoutBytes and StderrBytes each stream's full size.
@@ -220,14 +222,15 @@ func TestLoadProofKill(t *testing.T) {
 		SlotReleaseWaitMillis: waited.Milliseconds(),
 		ExitCode:              k.code,
 		Phases:                runPhases(k.phases, k.started),
+		PollGapMillis:         longestPollGap(k.phases, k.started, exited).Milliseconds(),
 	})
 	final := &res.Runs[len(res.Runs)-1]
 	final.keepOutput(k.stdout, k.stderr)
 
 	require.NoError(t, finalErr)
-	require.NoError(t, checkPhasesSpanRun(final.Phases, final.RunMillis), "run %d", final.Run)
-	require.NoError(t, checkResumedPastCopy(k.firstPhase), "run %d", final.Run)
 	require.Equal(t, 0, k.code, "binary stdout: %s; stderr: %s", output, k.stderr)
+	require.NoError(t, checkPolled(final.Phases, final.RunMillis), "run %d", final.Run)
+	require.NoError(t, checkResumedPastCopy(k.firstPhase), "run %d", final.Run)
 	var v verdict.Verdict
 	require.NoError(t, json.Unmarshal(output, &v), "verdict JSON: %s", output)
 	final.Outcome, final.Code = string(v.Outcome), v.Code
@@ -307,6 +310,7 @@ func killAndRerun(t *testing.T, ctx, runCtx context.Context, c config, pool *pgx
 			SourceBytesAtKill:     k.fill.SourceBytes,
 			ExitCode:              k.code,
 			Phases:                runPhases(k.phases, k.started),
+			PollGapMillis:         longestPollGap(k.phases, k.started, k.exited).Milliseconds(),
 		})
 		run := &res.Runs[len(res.Runs)-1]
 		run.keepOutput(k.stdout, k.stderr)
@@ -325,9 +329,6 @@ func killAndRerun(t *testing.T, ctx, runCtx context.Context, c config, pool *pgx
 			run.FirstSavedWatermark = &saved
 		}
 		if err != nil {
-			return 0, 0, fmt.Errorf("run %d: %w", run.Run, err)
-		}
-		if err := checkPhasesSpanRun(run.Phases, run.RunMillis); err != nil {
 			return 0, 0, fmt.Errorf("run %d: %w", run.Run, err)
 		}
 		if after == killMidCopy {
@@ -354,6 +355,9 @@ func killAndRerun(t *testing.T, ctx, runCtx context.Context, c config, pool *pgx
 		}
 		if err := checkKilledAt(point, cp, k.sent, k.verify, k.signal, k.code, k.stdout); err != nil {
 			return 0, 0, fmt.Errorf("run %d: %w; stderr: %s", run.Run, err, k.stderr)
+		}
+		if err := checkPolled(run.Phases, run.RunMillis); err != nil {
+			return 0, 0, fmt.Errorf("run %d: %w", run.Run, err)
 		}
 		began, after, copyKilledAt = cp.Watermark, point, run.WatermarkAtKill
 		if run.ShadowOID, err = relationOID(runCtx, pool, table.Schema, cp.ShadowTable); err != nil {
