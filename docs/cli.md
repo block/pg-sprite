@@ -1065,18 +1065,23 @@ of a run whose host died, which the server ends after `wal_sender_timeout`;
 the whole discard gives up after five minutes.
 
 Dropping the shadow and taking the fence off each take an `ACCESS EXCLUSIVE`
-lock, which waits behind any reader or writer of that table, and the
-application's queries queue behind the wait. `--lock-timeout` (3s) bounds each
-such wait, the shadow drop of a run whose table is gone included, and must be
-shorter than the drops' 30s `statement_timeout`. It is the same flag as a
-copy-and-swap run's ([lock budget](copy-and-swap.md#lock-budget)), but the
-discard does not first wait outside the lock queue for a holder to leave, as the
-run's cutover does: the drop requests its lock at once, so the table's queries
-queue for as long as the budget lasts, and a larger `--lock-timeout` queues them
-longer. Keep it short on a busy table and run `discard` again instead. A drop
-that waits it out stops the discard with the server's lock-timeout error (SQLSTATE `55P03`) in `detail`: `stopped`
-with exit 1 when something was already dropped, a plain error with no report
-when nothing was. Run `discard` again once the long reader has finished.
+lock. `--lock-timeout` (3s) bounds each request, the shadow drop of a run whose table
+is gone included, and must be shorter than the drops' 30s `statement_timeout`.
+It is the same flag as a copy-and-swap run's
+([lock budget](copy-and-swap.md#lock-budget)). Taking the fence off locks the
+table itself, so, as the run's cutover does, the discard first waits outside
+the lock queue, for up to `--lock-timeout`, while a reader or writer holds the
+table, and requests the lock only once it has gone: the application's queries
+never queue behind a request waiting on that reader, and a larger
+`--lock-timeout` only lets the discard wait longer for it. A reader or writer
+that outlasts the wait stops the discard before the lock is requested, with the
+shadow already dropped and the fence and the row still standing: `stopped`
+with exit 1, the session named in `detail`. Dropping the shadow locks only the
+shadow, which no application reads, so it requests its lock at once; a session
+still reading the shadow past the budget stops the discard with the server's
+lock-timeout error (SQLSTATE `55P03`) in a plain error with no report, since
+nothing was dropped. Either way, run `discard` again once the long reader has
+finished.
 
 It is refused, with exit 2 and nothing dropped, when:
 

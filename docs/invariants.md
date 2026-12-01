@@ -911,9 +911,19 @@ lowered budget bounds the old-table drop as it bounds the swap
 removal, recorded or left without a row — and refuses one not shorter than their
 `statement_timeout` before anything dials (`TestDiscardLockTimeoutReachesTheDrops`,
 `TestDiscardRefusesALockTimeoutNoShorterThanTheStatementTimeout`,
-`TestDiscardShadowDropGivesWayWithinItsLockTimeout`,
-`TestDiscardFenceRemovalGivesWayWithinItsLockTimeout`,
-`TestDiscardOfAnUnrecordedFenceGivesWayWithinItsLockTimeout`); in `pkg/copier` and `pkg/checksum`, every statement on the caller's
+`TestDiscardShadowDropGivesWayWithinItsLockTimeout`); `Discard`'s write fence removal, whose
+`DROP TRIGGER` takes `ACCESS EXCLUSIVE` on the source, first waits outside the lock queue, through
+`executor.AwaitAccessExclusive` as each cutover attempt does, for at most that lock timeout, while a
+reader or writer holds the source, and a holder that outlasts the wait stops the discard with
+`executor.LingeringHolderError` before the lock is requested, the shadow already dropped and the
+fence and the row standing for a second discard (`pkg/schemachange/runner_discard_holder_wait.go`;
+`TestRunnerDiscardStopsWithoutQueueingWhenAReaderOutlastsTheWait`,
+`TestRunnerDiscardTakesTheFenceOffOnceAReaderLeavesWithinTheWait`,
+`TestDiscardFenceRemovalWaitsOutsideTheQueueForItsLockTimeout`,
+`TestDiscardOfAnUnrecordedFenceWaitsOutsideTheQueueForItsLockTimeout`); the shadow drop, of a
+standing or a gone table, does not wait, since `DROP TABLE` on the shadow locks the shadow, its
+indexes, and its TOAST table and nothing of the source's, so only a session reading the shadow
+queues behind it; in `pkg/copier` and `pkg/checksum`, every statement on the caller's
 pool — chunk copy, resume clear, progress measurement, chunk cut, digest, repair — runs inside a
 transaction that sets its own `lock_timeout` and `statement_timeout` before reading, so a pool
 built without `pkg/dbconn`'s session defaults still bounds every lock wait (a cut queued behind

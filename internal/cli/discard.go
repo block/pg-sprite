@@ -232,7 +232,8 @@ func (c *DiscardCmd) run(ctx context.Context, out io.Writer) error {
 // lock_timeout of every step that locks the table or its shadow — the
 // shadow drop and the write fence removal, each taking ACCESS EXCLUSIVE,
 // and the shadow drop of a run whose table is gone —
-// as it is for a copy-and-swap run, rather than each step's own default.
+// as it is for a copy-and-swap run, rather than each step's own default,
+// and the longest the fence removal first waits outside the lock queue.
 // The checkpoint row's delete and the publication drop run on the pool,
 // whose sessions take the same lock_timeout from the flag.
 func (c *DiscardCmd) runOptions() schemachange.RunOptions {

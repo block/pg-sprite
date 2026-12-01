@@ -39,7 +39,9 @@ type RunOptions struct {
 	Checksum checksum.Options
 	// Cutover bounds the swap and its ACCESS EXCLUSIVE acquisition, and,
 	// in a live run, the wait outside the lock queue before the capture
-	// ends, which lasts at most as long as its attempts and backoffs.
+	// ends, which lasts at most as long as its attempts and backoffs. Its
+	// Clock and Sleep also time Discard's wait outside the lock queue
+	// before the write fence removal, which Shadow's lock timeout bounds.
 	Cutover CutoverOptions
 	// Applier bounds each flush of captured changes into the shadow, and
 	// the drain the swap runs under its lock.
