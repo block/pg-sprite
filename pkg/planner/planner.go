@@ -89,6 +89,7 @@ func Reasons() []Reason {
 		ReasonDependentView,
 		ReasonDependentPolicy,
 		ReasonDependentTrigger,
+		ReasonDependentRule,
 		ReasonDependentPublication,
 		ReasonDependentGeneratedColumn,
 		ReasonPartitionKey,
@@ -153,8 +154,9 @@ const (
 	ReasonGeneratedStored Reason = "generated-stored"
 	// ReasonTypeRewrite: a type PostgreSQL must check or convert row by
 	// row — a type conversion it cannot relabel (rewrite plus reindex), a
-	// type change that moves the column's collation (reindex alone), or an
-	// added column of a domain type with constraints.
+	// type change that moves the column's collation or retypes a column a
+	// partitioned parent's index reads (reindex alone), or an added column
+	// of a domain type with constraints.
 	ReasonTypeRewrite Reason = "type-rewrite"
 	// ReasonRelocation: SET TABLESPACE moves the heap — a rewrite-scale
 	// copy.
@@ -195,6 +197,13 @@ const (
 	// column does not count, since the server records no dependency for
 	// it.
 	ReasonDependentTrigger Reason = "dependent-trigger"
+	// ReasonDependentRule: the operation changes the type of, or drops, a
+	// column that a rewrite rule reads in its condition or
+	// actions. PostgreSQL refuses both while the rule exists, even a type
+	// change that rewrites nothing, so the statement could only fail. The
+	// decision names the rules; drop them first and recreate them after
+	// the change, then re-plan.
+	ReasonDependentRule Reason = "dependent-rule"
 	// ReasonDependentPublication: the operation changes the type of, or
 	// drops, a column that a publication's column list or row filter for
 	// the table names. PostgreSQL refuses both while the publication
@@ -302,6 +311,17 @@ const (
 	// leaves the partition constraints finished so far; running the same
 	// statement again resumes from them.
 	ExecutionPartitionedKeyBuild Execution = "partitioned-key-build"
+	// ExecutionOnlineAttach: the one step is an ALTER TABLE ... ATTACH
+	// PARTITION ... FOR VALUES, and it runs as the online attach, not as the
+	// statement: the new table is given a validated CHECK that implies the
+	// bound, the parent's CHECKs and NOT NULLs, its indexes built
+	// concurrently, and its foreign keys validated, all while writes go on,
+	// and the ATTACH then changes only the catalog. The statement must not be
+	// run as written, which would scan the new table and build its indexes
+	// under ACCESS EXCLUSIVE. A failed or interrupted run leaves what the
+	// earlier steps finished on the new table; running the same statement
+	// again resumes from it.
+	ExecutionOnlineAttach Execution = "online-attach"
 )
 
 // Executions returns the closed set of Execution values. It is part of the
@@ -309,7 +329,7 @@ const (
 // format_version bump, and a consumer that meets an unrecognized value must
 // treat the sequence as unknown and refuse to run it.
 func Executions() []Execution {
-	return []Execution{ExecutionAutocommit, ExecutionPartitionedIndexBuild, ExecutionBlockingIndexDrop, ExecutionPartitionedKeyBuild, ExecutionPartitionedForeignKeyBuild}
+	return []Execution{ExecutionAutocommit, ExecutionPartitionedIndexBuild, ExecutionBlockingIndexDrop, ExecutionPartitionedKeyBuild, ExecutionPartitionedForeignKeyBuild, ExecutionOnlineAttach}
 }
 
 // Decision is the classification of one operation.
@@ -339,6 +359,12 @@ type Decision struct {
 	// of the change: with facts (a live introspection or a supplied
 	// column type) the same operation may classify as native.
 	Unverified bool `json:"unverified,omitempty"`
+	// ProbeLocked marks a column add whose catalog-only proof needed a
+	// lock another session held: the planner routed it as Unverified, and
+	// planning again once that lock is released can prove it in place. An
+	// add that is Unverified for any other reason, such as a proof that was
+	// never run, does not carry it.
+	ProbeLocked bool `json:"probe_locked,omitempty"`
 	// ProvenCatalogOnly marks an operation PostgreSQL runs on the catalog
 	// alone, never rewriting or reading the table's rows and running no
 	// code a user defined, so its cost does not grow with the table.
@@ -353,7 +379,8 @@ type Decision struct {
 	//     expression the server proved refers to nothing a user defined
 	//     (Facts.DefaultsRunNoUserCode, Facts.ChecksRunNoUserCode);
 	//   - a SET NOT NULL a validated CHECK (column IS NOT NULL) already
-	//     proves (Facts.ValidatedNotNull);
+	//     proves (Facts.ValidatedNotNull), or on a column already NOT NULL
+	//     (NotNullAlreadyHeld);
 	//   - a binary-coercible type change on a column no index, foreign key,
 	//     CHECK, or generated column reads, all of which PostgreSQL would
 	//     rebuild or check again.
@@ -416,6 +443,11 @@ type Decision struct {
 	// "schema"."table" with every identifier quoted, present whenever one
 	// blocks the change, whatever the decision's reason.
 	DependentTriggers []string `json:"dependent_triggers,omitempty"`
+	// DependentRules names the rewrite rules that read the column,
+	// each rendered "rule" ON "schema"."table" with every identifier
+	// quoted, present whenever one blocks the change, whatever the
+	// decision's reason.
+	DependentRules []string `json:"dependent_rules,omitempty"`
 	// TriggerReads names the triggers whose PL/pgSQL function reads the
 	// column as NEW.column or OLD.column, each rendered "trigger" ON
 	// "schema"."table" (function "schema"."function"() line N), present
@@ -476,6 +508,10 @@ type Decision struct {
 	// Adding a nullable column of that type is impossible, so the manual
 	// path is the type's base type instead (see NotNullFromTypeHelp).
 	NotNullFromType string `json:"not_null_from_type,omitempty"`
+	// Column is the column the operation adds, as the statement names it,
+	// unquoted. Present only for not-null-without-default decisions, so a
+	// consumer can name the column the refusal is about.
+	Column string `json:"column,omitempty"`
 	// ConstrainedType is the added column's type, as the statement spells
 	// it with every identifier quoted, when that type is a domain with constraints, which PostgreSQL
 	// checks against every row by rewriting the table whatever default the
@@ -483,6 +519,11 @@ type Decision struct {
 	// path is the domain's base type with its constraints on the column
 	// instead (see ConstrainedTypeHelp).
 	ConstrainedType string `json:"constrained_type,omitempty"`
+	// LiveType is the column's type before an ALTER COLUMN TYPE, as
+	// format_type renders it, when the live schema has the column. Present
+	// only for alter-column-type decisions. statement.StepTypeFit reads it to
+	// list the live values the new type cannot hold.
+	LiveType string `json:"live_type,omitempty"`
 	// ReplicatingPublications names the publications that send the change
 	// on to logical replication, each rendered "publication" with its
 	// identifier quoted, when the operation adds a column they send or
@@ -860,6 +901,7 @@ func (d Decision) OtherDependents() string {
 	}
 	add(ReasonDependentPolicy, "policy", "policies", d.DependentPolicies)
 	add(ReasonDependentTrigger, "trigger", "triggers", d.DependentTriggers)
+	add(ReasonDependentRule, "rule", "rules", d.DependentRules)
 	add(ReasonDependentPublication, "publication", "publications", d.DependentPublications)
 	add(ReasonDependentGeneratedColumn, "generated column", "generated columns", d.DependentGeneratedColumns)
 	return strings.Join(others, " and ")
@@ -965,6 +1007,10 @@ type Facts struct {
 	// reads the column is not one: the server records no dependency for
 	// it and lets the change run.
 	DependentTriggers ColumnDependents
+	// DependentRules maps a column to the rewrite rules that read it
+	// (preflight.ReadColumnDependents), each rendered "rule" ON
+	// "schema"."table".
+	DependentRules ColumnDependents
 	// TriggerReads maps a column to the triggers whose PL/pgSQL function
 	// reads it as NEW.column or OLD.column (preflight.ColumnDependents).
 	TriggerReads ColumnDependents
@@ -1045,6 +1091,13 @@ type Facts struct {
 	// or on a table below it (preflight.CheckedColumns). Nil when the fact
 	// was not read; a column absent from a non-nil map has no CHECK.
 	CheckedColumns map[string]bool
+	// PartitionedIndexColumns are the columns of a partitioned parent that
+	// one of its partitioned indexes reads (preflight.PartitionedIndexColumns):
+	// a type change on one rebuilds every partition's attached index under
+	// the change's exclusive lock, even a change PostgreSQL relabels. Nil when
+	// the fact was not read; a column absent from a non-nil map has no
+	// partitioned index.
+	PartitionedIndexColumns map[string]bool
 	// DefaultsRunNoUserCode names the columns whose SET DEFAULT in the
 	// statement the server proved refers to nothing a user defined
 	// (preflight.ProveExpressions). A column absent from the map is
@@ -1060,6 +1113,16 @@ type Facts struct {
 	// (preflight.ValidatedNotNullColumns), so SET NOT NULL reads no row.
 	// A column absent from the map is unproven.
 	ValidatedNotNull map[string]bool
+	// NotNullColumns names the columns already NOT NULL, by a valid NOT
+	// NULL, on the table and every table below it
+	// (preflight.NotNullColumns), so SET NOT NULL changes nothing. A
+	// column absent from the map allows NULL somewhere in the tree, or the
+	// fact was not read, as in an offline lint. Set it only together with
+	// NotNullHelpers, read from the same table: a column NOT NULL whose
+	// helper CHECK an earlier run left still takes the sequence, which drops
+	// the helper, and without NotNullHelpers it is taken for a no-op and the
+	// helper stays (NotNullAlreadyHeld).
+	NotNullColumns map[string]bool
 	// Publishing names the publications that send the table's changes,
 	// or a new table's, and the pgoutput slots that may read them
 	// (preflight.ReadTablePublishing, preflight.ReadNewTablePublishing).
@@ -1518,6 +1581,10 @@ func subscriptionsReached(op statement.Op, reason Reason, subs preflight.Subscri
 		// The new type accepts every value of the old one, which already
 		// accepts everything the publisher sends.
 		return nil, nil
+	case op.Kind == statement.OpSetNotNull && reason == ReasonMetadataOnly:
+		// The column is already NOT NULL (NotNullAlreadyHeld), so the
+		// subscriber's table already refuses what it will refuse after.
+		return nil, nil
 	case stopsReplication(op), subs.DropsIdentity(op.Kind, op.Name, op.Indexes):
 		return reached, nil
 	case mayStallReplication(op):
@@ -1663,8 +1730,8 @@ func withoutInheritedCopies(generated []string, copies ColumnDependents) []strin
 }
 
 // dependentReason is the refusal reason for the first kind of dependent
-// that blocks d, in the order views, policies, triggers, publications,
-// generated columns.
+// that blocks d, in the order views, policies, triggers, rules,
+// publications, generated columns.
 func dependentReason(d Decision) (Reason, bool) {
 	switch {
 	case len(d.DependentViews) > 0:
@@ -1673,6 +1740,8 @@ func dependentReason(d Decision) (Reason, bool) {
 		return ReasonDependentPolicy, true
 	case len(d.DependentTriggers) > 0:
 		return ReasonDependentTrigger, true
+	case len(d.DependentRules) > 0:
+		return ReasonDependentRule, true
 	case len(d.DependentPublications) > 0:
 		return ReasonDependentPublication, true
 	case len(d.DependentGeneratedColumns) > 0:
@@ -1724,11 +1793,12 @@ func classifyOp(op statement.Op, st statement.Statement, facts Facts, sql string
 	}
 	d.DependentPolicies = policiesReadingColumn(op, facts)
 	d.DependentTriggers = facts.DependentTriggers.reached(op)
+	d.DependentRules = facts.DependentRules.reached(op)
 	d.TriggerReads = facts.TriggerReads.reached(op)
 	d.UncheckedTriggers = facts.UncheckedTriggers.reached(op)
 	d.DependentPublications = facts.DependentPublications.reached(op)
 	d.DependentGeneratedColumns = withoutInheritedCopies(facts.DependentGeneratedColumns.reached(op), facts.GeneratedColumnCopies)
-	if len(d.DependentViews) > 0 || len(d.DependentPolicies) > 0 || len(d.DependentTriggers) > 0 {
+	if len(d.DependentViews) > 0 || len(d.DependentPolicies) > 0 || len(d.DependentTriggers) > 0 || len(d.DependentRules) > 0 {
 		d.DependentFix = dependentFix(op, facts)
 	}
 	if reason, blocked := dependentReason(d); blocked {
@@ -1762,6 +1832,7 @@ func classifyOp(op statement.Op, st statement.Statement, facts Facts, sql string
 			d.Route, d.Reason, d.ColumnLimit = RouteRefuse, ReasonColumnLimit, &numbers
 		case fillsNotNullWithNull(op, facts):
 			d.Route, d.Reason, d.NotNullFromType = RouteRefuse, ReasonNotNullWithoutDefault, notNullFromType(op)
+			d.Column = op.Column
 		case op.GeneratedStored:
 			d.Route, d.Reason = RouteCopyAndSwap, ReasonGeneratedStored
 		case addColumnProof(op, facts) == statement.AddColumnDefaultRewrites:
@@ -1769,7 +1840,7 @@ func classifyOp(op statement.Op, st statement.Statement, facts Facts, sql string
 		case addColumnProof(op, facts) == statement.AddColumnTypeRewrites:
 			d.Route, d.Reason, d.ConstrainedType = RouteCopyAndSwap, ReasonTypeRewrite, spelledType(op)
 		case addColumnProof(op, facts) == statement.AddColumnUnproven:
-			d.Route, d.Reason, d.Unverified = RouteCopyAndSwap, unprovenRewriteReason(op), true
+			d.Route, d.Reason, d.Unverified, d.ProbeLocked = RouteCopyAndSwap, unprovenRewriteReason(op), true, true
 		case op.Default == statement.DefaultExpression && !addsInPlace(addColumnProof(op, facts)):
 			// No proof was run, as in an offline lint: the default may be
 			// computed for every row.
@@ -1845,6 +1916,7 @@ func classifyOp(op statement.Op, st statement.Statement, facts Facts, sql string
 
 	case statement.OpAlterColumnType:
 		d.Route, d.Reason, d.Unverified = classifyTypeChange(op, facts)
+		d.LiveType = facts.ColumnTypes[op.Column]
 		if swapsTimeZone(op, facts) {
 			d.ReadsInTimeZone = facts.SessionTimeZone
 		}
@@ -1859,9 +1931,17 @@ func classifyOp(op statement.Op, st statement.Statement, facts Facts, sql string
 		// before the statement runs, and another operation in it can drop
 		// that check: PostgreSQL runs a DROP CONSTRAINT before SET NOT NULL,
 		// which then scans every row.
+		//
+		// A column already NOT NULL on every table of the tree makes the
+		// statement a no-op PostgreSQL runs on the catalog alone, so there
+		// is nothing for the sequence to prove (NotNullAlreadyHeld).
 		d.Route, d.Reason = RouteNative, ReasonSaferIdiom
 		d.ProvenCatalogOnly = single && facts.ValidatedNotNull[op.Column]
-		if single {
+		switch {
+		case single && NotNullAlreadyHeld(op.Column, facts):
+			d.Reason = ReasonMetadataOnly
+			d.ProvenCatalogOnly = true
+		case single:
 			d.SaferSQL, d.CatalogOnlySteps = setNotNullSequence(st, op.Column, facts.NotNullHelpers[op.Column])
 		}
 
@@ -1901,6 +1981,11 @@ func classifyOp(op statement.Op, st statement.Statement, facts Facts, sql string
 		// alone: no table that uses the type is locked, scanned, or
 		// rewritten, and the existing labels keep their order. Sessions
 		// can use the new label once the statement commits.
+		d.Route, d.Reason = RouteNative, ReasonMetadataOnly
+
+	case statement.OpCreateEnumType:
+		// Creating a type writes its catalog rows and locks nothing a
+		// session already uses: no table can use a type before it exists.
 		d.Route, d.Reason = RouteNative, ReasonMetadataOnly
 
 	default:
@@ -2090,9 +2175,28 @@ func classifyTypeChange(op statement.Op, facts Facts) (Route, Reason, bool) {
 		return classifyTimeZoneSwap(op, next, facts)
 	}
 	if binaryCoercible(old, next) {
-		return RouteNative, ReasonBinaryCoercible, false
+		return classifyRelabel(op, facts)
 	}
 	return RouteCopyAndSwap, ReasonTypeRewrite, false
+}
+
+// classifyRelabel classifies a type change PostgreSQL relabels in place. On
+// a partitioned parent it still rebuilds, under the change's exclusive lock
+// on the whole tree, every partition's index attached to a partitioned index
+// that reads the column, so such a change is a rewrite-scale change, not a
+// relabel; a parent whose partitioned indexes were not read fails closed to
+// it, marked unverified.
+func classifyRelabel(op statement.Op, facts Facts) (Route, Reason, bool) {
+	if facts.Storage != StoragePartitionedParent {
+		return RouteNative, ReasonBinaryCoercible, false
+	}
+	if facts.PartitionedIndexColumns == nil {
+		return RouteCopyAndSwap, ReasonTypeRewrite, true
+	}
+	if facts.PartitionedIndexColumns[op.Column] {
+		return RouteCopyAndSwap, ReasonTypeRewrite, false
+	}
+	return RouteNative, ReasonBinaryCoercible, false
 }
 
 // classifyTimeZoneSwap classifies a change between timestamp and
@@ -2434,6 +2538,20 @@ func setNotNullSequence(st statement.Statement, column string, helperLive bool) 
 		return []string{validate, setNotNull, dropHelper}, []string{setNotNull, dropHelper}
 	}
 	return []string{addHelper, validate, setNotNull, dropHelper}, []string{addHelper, setNotNull, dropHelper}
+}
+
+// NotNullAlreadyHeld reports whether a SET NOT NULL on column, as its
+// statement's only operation, has nothing left to do: the column is already
+// NOT NULL on the table and every table below it (Facts.NotNullColumns), and
+// no helper of an earlier run is on the table (Facts.NotNullHelpers). A run
+// that stopped after its SET NOT NULL and before dropping its helper leaves
+// the column NOT NULL and the helper rejecting writes, so that column still
+// takes the sequence, which drops the helper.
+func NotNullAlreadyHeld(column string, facts Facts) bool {
+	if facts.NotNullHelpers[column] {
+		return false
+	}
+	return facts.NotNullColumns[column]
 }
 
 // NotNullHelperName is the name of the helper CHECK the online SET NOT NULL

@@ -102,7 +102,7 @@ func sortedIndexes(indexes []Index) []Index {
 
 // isUniqueIndex reports a unique standalone index.
 func isUniqueIndex(ix Index) bool {
-	return strings.HasPrefix(ix.Def, "CREATE UNIQUE INDEX ")
+	return ix.Unique()
 }
 
 // isUniqueConstraint reports a unique constraint. A live key's IndexDef is

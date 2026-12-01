@@ -14,6 +14,10 @@
 // TestLoadProofLibrary drives the same change in-process through
 // migrate.Run, cancelling and resuming it as an importer does; it is
 // skipped unless LOAD_PROOF_LIBRARY=1, which `make load-proof-library`
+// sets. TestLoadProofLibraryImmediateResume is the same proof with a host
+// that resumes at once while a stand-in stream holds the slot, retrying
+// while the resume is refused as resume-slot-held; it is skipped unless
+// LOAD_PROOF_LIBRARY_IMMEDIATE=1, which `make load-proof-library-immediate`
 // sets. TestLoadProofKill runs the binary as TestLoadProof does, kills it
 // with SIGKILL mid-copy and mid-verify, and runs it again each time, as an
 // operator does after a crash; it is skipped unless LOAD_PROOF_KILL=1,

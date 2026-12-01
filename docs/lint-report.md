@@ -15,7 +15,8 @@ and the closed vocabularies below (codes, severities, and the embedded planner r
 adding a value to any of them is a contract change and bumps `format_version`, even if no
 field is added or renamed.
 
-The current version is **12**: version 12 added the `column-limit` reason to the embedded
+The current version is **13**: version 13 added the `dependent-rule` reason to the
+embedded Reasons vocabulary. Version 12 added the `column-limit` reason to the embedded
 Reasons vocabulary. Version 11 added the `dependent-publication` reason to the
 embedded Reasons vocabulary. Version 10 added the `dependent-trigger`,
 `dependent-generated-column`, and `partition-key` reasons to the embedded Reasons
@@ -27,7 +28,7 @@ table. Version 5 added the `cascading-drop` reason to the embedded
 Reasons vocabulary. Version 4 added the `dependent-view` reason. Version 3 added the
 `concurrent-in-transaction` code. Version 2 added the `replica-identity` reason. The linter
 never reports `replica-identity`, `dependent-view`, `dependent-policy`, `dependent-trigger`,
-`dependent-publication`, `dependent-generated-column`, `partition-key`, `not-null-without-default`, or `column-limit`,
+`dependent-rule`, `dependent-publication`, `dependent-generated-column`, `partition-key`, `not-null-without-default`, or `column-limit`,
 because each is judged from live facts (the table's replica identity, the objects that depend on a column,
 whether the table holds rows, the column numbers it has used) the linter does not have. It does
 report `cascading-drop`, which it reads from the statement, on an `unsupported-operation`
@@ -73,7 +74,8 @@ a desired file may not hold, prints the refusal verdict ([refusal classes](refus
 not this report, and exits 2. Any other rejection is an input error, as it is for `diff`: invalid
 SQL, a schema-qualified name, `CREATE INDEX CONCURRENTLY`, an index on another table, a file with
 no `CREATE TABLE`, or an invalid row-security rule exits 1 with the error and prints no verdict.
-An admitted file is clean: text prints nothing, and `--json` prints this report with no findings.
+An admitted file is clean: text prints the `lint:` summary (`<file> — no findings`), and
+`--json` prints this report with no findings.
 Admission
 does not mean planning will succeed: `diff` can still refuse a table shape it builds on the
 server, such as a lone `PARTITION OF` table, or a difference from the live table, because only
@@ -136,7 +138,7 @@ anchor. The mapping:
 
 | Value | Meaning | Exit behavior |
 |---|---|---|
-| `error` | The engine would refuse the statement — it cannot execute as written. | `pg-sprite lint` exits non-zero. |
+| `error` | The engine would refuse the statement — it cannot execute as written. | `pg-sprite lint` exits 2, the refusal code every command shares. A missing or unparsable script exits 1. |
 | `warning` | The engine would execute the statement, but it has a safer form, needs a heavier path, or discards live structure. | Warnings alone exit zero. |
 
 Only error-severity findings flip the exit code today; a policy layer (per-code gating,
@@ -153,4 +155,5 @@ impact prose, any safer form follows as a `help:` entry with its execution cavea
 The text form is for humans; it is not a machine surface — the one-line
 `file:line:column: severity: …` shape errorformat-style annotators parse is not emitted,
 so automation (including CI annotation) consumes the JSON report and supplies the file
-name it passed in. A clean script prints nothing and exits zero.
+name it passed in. A clean script prints the `lint:` summary alone (`<file> — no
+findings`) and exits zero; under `--json` it prints the empty report.

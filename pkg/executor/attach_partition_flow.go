@@ -235,22 +235,43 @@ func attachPartitionAt(ctx context.Context, cfg dbconn.Config, pool *pgxpool.Poo
 	return rep, err
 }
 
+// AdmitAttachPartitionShape is the statement-shape half of the online
+// attach's admission: one ALTER TABLE schema.parent ATTACH PARTITION table
+// FOR VALUES .... It needs no connection, so a dry run learns the shape
+// refusal the attach would return, ErrAttachPartitionUnsupportedShape,
+// before it runs anything. A statement the parser rejects is returned as
+// the parser's error, untyped.
+func AdmitAttachPartitionShape(sql string) error {
+	_, err := admitAttachPartitionShape(sql)
+	return err
+}
+
+// admitAttachPartitionShape returns the ATTACH the statement is, refusing
+// every shape the online attach does not take.
+func admitAttachPartitionShape(sql string) (statement.AttachPartition, error) {
+	attach, ok, err := statement.AttachedPartition(sql)
+	if err != nil {
+		return attach, err
+	}
+	if !ok {
+		return attach, fmt.Errorf("%w: not a single ALTER TABLE ... ATTACH PARTITION", ErrAttachPartitionUnsupportedShape)
+	}
+	if attach.Bound.Default {
+		return attach, fmt.Errorf("%w: attaching a DEFAULT partition", ErrAttachPartitionUnsupportedShape)
+	}
+	if attach.ParentSchema == "" {
+		return attach, fmt.Errorf("%w: the partitioned table %s is not schema-qualified", ErrAttachPartitionUnsupportedShape, attach.Parent)
+	}
+	return attach, nil
+}
+
 // admitAttachPartition is the attach's admission check: the statement's
 // shape, on the schema-qualified table the preflight verified, which must be
 // partitioned. Nothing is executed on a refusal.
 func admitAttachPartition(sql string, pt preflight.PreflightedTable) (statement.Statement, statement.AttachPartition, error) {
-	attach, ok, err := statement.AttachedPartition(sql)
+	attach, err := admitAttachPartitionShape(sql)
 	if err != nil {
 		return statement.Statement{}, attach, err
-	}
-	if !ok {
-		return statement.Statement{}, attach, fmt.Errorf("%w: not a single ALTER TABLE ... ATTACH PARTITION", ErrAttachPartitionUnsupportedShape)
-	}
-	if attach.Bound.Default {
-		return statement.Statement{}, attach, fmt.Errorf("%w: attaching a DEFAULT partition", ErrAttachPartitionUnsupportedShape)
-	}
-	if attach.ParentSchema == "" {
-		return statement.Statement{}, attach, fmt.Errorf("%w: the partitioned table %s is not schema-qualified", ErrAttachPartitionUnsupportedShape, attach.Parent)
 	}
 	st, err := statement.ParseOne(sql)
 	if err != nil {

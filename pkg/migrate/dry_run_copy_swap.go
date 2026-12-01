@@ -1,0 +1,142 @@
+package migrate
+
+import (
+	"context"
+	"fmt"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/block/pg-sprite/pkg/checkpoint"
+	"github.com/block/pg-sprite/pkg/router"
+	"github.com/block/pg-sprite/pkg/statement"
+	"github.com/block/pg-sprite/pkg/verdict"
+)
+
+// CheckCopySwapAcknowledgements is the dry run's reading of the errors
+// [Run] returns for the copy-and-swap acknowledgements in opts before it
+// gates the statement: a restart or block-writes acknowledgement that does
+// not name st's resolved target is an [AcknowledgementMismatchError], and a
+// restart acknowledgement on a statement the copy-and-swap backend would not
+// execute — rs, st's routed statement, goes elsewhere and st resumes no run
+// stopped on schema.table — is the error Run returns for it. None of them is
+// a refusal, so a dry run that meets one ends where the run ends: in the
+// error, with nothing executed. Call it once st is routed and before its
+// first gate, as Run checks the acknowledgements before any gate refuses.
+// schema.table is the resolved target, as for [AdmitCopySwapRoute].
+func CheckCopySwapAcknowledgements(ctx context.Context, pool *pgxpool.Pool, st statement.Statement, schema, table string,
+	rs router.Statement, opts Options) error {
+	if opts.CopySwap.Restart == "" && opts.CopySwap.BlockWrites == "" {
+		return nil
+	}
+	target, err := resolveAdmissionTarget(st, schema, "check copy-and-swap acknowledgements")
+	if err != nil {
+		return err
+	}
+	if opts.CopySwap.Restart != "" {
+		if err := checkRestartAck(target, opts.CopySwap.Restart); err != nil {
+			return err
+		}
+	}
+	if opts.CopySwap.BlockWrites != "" {
+		if err := checkBlockWritesAck(target, opts.CopySwap.BlockWrites); err != nil {
+			return err
+		}
+	}
+	if opts.CopySwap.Restart == "" {
+		return nil
+	}
+	stopped, err := findStoppedRun(ctx, pool, schema, table)
+	if err != nil {
+		return err
+	}
+	if stopped.resumedBy(st) {
+		return nil
+	}
+	return checkRestartRoute(target, rs)
+}
+
+// AdmitCopySwapPreflight is the dry run's reading of the copy-and-swap
+// route's checks before it writes anything, for a statement the route would
+// run under opts: rs, st's routed statement, goes to the copy-and-swap
+// backend, or st resumes a run stopped on schema.table. It returns the
+// refusal verdict [Run] ends in when one of them refuses: the closed
+// route's, when opts keep it closed; the resume-mode-mismatch refusal of a
+// resume in the other mode than the stopped run's; and the route's
+// preflight — privileges, the table's shape, logical decoding for a live
+// run, and disk headroom against opts.CopySwap.FreeDiskBytes beside the
+// slot lag ceiling — run with the environment and start (a resume or, under
+// the restart acknowledgement, a fresh start) the run's options give it.
+// The preflight writes nothing (ST-6); a resume's measure of what the
+// stopped run already holds locks the leftover shadow for its size read
+// and so waits out a concurrent DDL on it.
+//
+// It claims nothing the run checks only on its own connections: whether
+// opts.CopySwap.Connection reaches the pool's database, whether the pool's
+// sessions can read when they started, and whether the pool is large
+// enough are the run's, and so is everything the run decides under the
+// table's lock. The free disk is the operator's reading, and the run checks
+// it again. Call it once [AdmitCopySwapRoute] admits st. schema, the
+// verdict, and the error mean what they mean for [AdmitRoutedSteps]; the
+// boolean is true when it refuses.
+func AdmitCopySwapPreflight(ctx context.Context, pool *pgxpool.Pool, st statement.Statement, schema, table string,
+	rs router.Statement, opts Options) (verdict.Verdict, bool, error) {
+	stopped, err := findStoppedRun(ctx, pool, schema, table)
+	if err != nil {
+		return verdict.Verdict{}, false, err
+	}
+	resumes := stopped.resumedBy(st)
+	if !runsCopySwap(rs, resumes, opts) {
+		return verdict.Verdict{}, false, nil
+	}
+	target, err := resolveAdmissionTarget(st, schema, "admit copy-and-swap preflight")
+	if err != nil {
+		return verdict.Verdict{}, false, err
+	}
+	if !opts.CopySwap.Enabled {
+		return copySwapNotEnabledVerdict(target), true, nil
+	}
+	if resumes {
+		if v, refused, err := refuseOtherModeRun(target, stopped, opts); refused || err != nil {
+			return v, refused, err
+		}
+	}
+	store, err := checkpoint.NewStore(pool, checkpoint.Options{})
+	if err != nil {
+		return verdict.Verdict{}, false, err
+	}
+	_, err = checkCopySwap(ctx, pool, store, target.Schema(), target.Table(), opts.CopySwap)
+	if err == nil {
+		return verdict.Verdict{}, false, nil
+	}
+	v, err := copySwapRunPreflightVerdict(ctx, pool, target, opts.CopySwap, err)
+	if err != nil {
+		return verdict.Verdict{}, false, err
+	}
+	return v, true, nil
+}
+
+// runsCopySwap reports whether [Run] hands st to the copy-and-swap route:
+// it resumes a stopped run, or rs routes it to the copy-and-swap backend
+// and no force acknowledgement sends it down the native attempt instead.
+func runsCopySwap(rs router.Statement, resumes bool, opts Options) bool {
+	if resumes {
+		return true
+	}
+	if opts.Force != "" {
+		return false
+	}
+	return rs.Disposition == router.DispositionExecute && rs.Backend == router.BackendCopyAndSwap
+}
+
+// resolveAdmissionTarget is st with its table in schema when st named it
+// unqualified, as [Run]'s target resolution leaves it; op names the caller
+// in the error for an unqualified st with no schema.
+func resolveAdmissionTarget(st statement.Statement, schema, op string) (statement.Statement, error) {
+	if st.Schema() != "" || st.Table() == "" {
+		return st, nil
+	}
+	if schema == "" {
+		return statement.Statement{}, fmt.Errorf("%s for %s: %w", op, st.Table(), errAdmissionSchemaUnknown)
+	}
+	return resolveForVerdict(st, schema)
+}

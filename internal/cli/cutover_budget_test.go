@@ -20,11 +20,11 @@ import (
 func TestCutoverBudgetFlagsReachTheCopySwapPolicy(t *testing.T) {
 	got := parseMigrate(t, "--copy-and-swap", "--cutover-attempts", "2", "--lock-timeout", "1s").options(nil).CopySwap
 	assert.Equal(t, 2, got.CutoverLockAttempts)
-	assert.Equal(t, time.Second, got.CutoverLockTimeout)
+	assert.Equal(t, time.Second, got.LockTimeout)
 
 	defaults := parseMigrate(t, "--copy-and-swap").options(nil).CopySwap
 	assert.Zero(t, defaults.CutoverLockAttempts, "zero is the engine's own default of five")
-	assert.Equal(t, dbconn.DefaultLockTimeout, defaults.CutoverLockTimeout)
+	assert.Equal(t, dbconn.DefaultLockTimeout, defaults.LockTimeout)
 }
 
 // An attempt count outside one to ten, zero included, and, with the route

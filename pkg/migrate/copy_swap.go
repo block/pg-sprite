@@ -177,28 +177,41 @@ type CopySwapOptions struct {
 	// anything is read. The CLI sets it from --cutover-attempts.
 	CutoverLockAttempts int
 
-	// CutoverLockTimeout bounds each cutover attempt: how long it waits,
-	// outside the lock queue, for a reader or writer of the table to
-	// finish, and then how long its lock request may wait in the queue.
-	// Zero takes the default, three seconds. On an opened route a nonzero
-	// value below one millisecond, or not shorter than half the swap's
-	// thirty-second statement timeout, is refused before anything is read,
-	// whatever the statement routes to: the swap waits for the source's
-	// lock and the shadow's in one statement, so two waits must fit in
-	// it. The refusal is a plain error, like the other Options checks.
+	// LockTimeout is the lock_timeout of every step of the run that locks
+	// the table, its shadow, or the retained source; the operator's guide
+	// (docs/copy-and-swap.md, "Lock budget") lists the steps. The
+	// statements that run on the caller's pool instead (the preflight
+	// reads, the checkpoint table and row, the run's advisory locks, and
+	// CREATE PUBLICATION) take the pool's session lock_timeout, so a host
+	// builds its pool with the same value; the CLI does. A step outside the
+	// cutover whose lock a reader or writer holds past it stops the run
+	// with the server's lock_timeout error (SQLSTATE 55P03) wrapped in the
+	// returned error, leaving the checkpoint row for the next run to
+	// resume from. Zero keeps each step's default, three seconds. A
+	// nonzero Copier.LockTimeout still bounds the copy chunks instead,
+	// since Copier sizes the copy. On an opened route a nonzero value
+	// below one millisecond, or not shorter than half the steps'
+	// thirty-second statement timeout, is refused before anything is
+	// read, whatever the statement routes to: the swap waits for the
+	// source's lock and the shadow's in one statement, so two waits must
+	// fit in it, and a lock wait the statement timeout cuts short ends as
+	// a statement timeout, which the cutover does not retry. The refusal
+	// is a plain error, like the other Options checks.
 	//
-	// The two set the window a reader-blocked cutover stops in. A live
-	// run first waits outside the lock queue, with its stream still
-	// applied, for as long as all its attempts and the backoffs between
-	// them would take: CutoverLockAttempts times CutoverLockTimeout, plus
-	// half a second after the first attempt, one second after the second,
-	// and so on — twenty seconds with the defaults. A reader that holds
-	// the table past that window stops the run, with code
-	// budget-lock-exceeded and an *executor.LingeringHolderError naming the
-	// reader, before its row says cutover and before any lock is
-	// requested. The CLI sets it from --lock-timeout, the same lock budget
-	// every native step runs under.
-	CutoverLockTimeout time.Duration
+	// It also bounds each cutover attempt's wait outside the lock queue
+	// for a reader or writer of the table to finish, so with
+	// CutoverLockAttempts it sets the window a reader-blocked cutover
+	// stops in. A live run first waits outside the lock queue, with its
+	// stream still applied, for as long as all its attempts and the
+	// backoffs between them would take: CutoverLockAttempts times
+	// LockTimeout, plus half a second after the first attempt, one second
+	// after the second, and so on — twenty seconds with the defaults. A
+	// reader that holds the table past that window stops the run, with
+	// code budget-lock-exceeded and an *executor.LingeringHolderError
+	// naming the reader, before its row says cutover and before any lock
+	// is requested. The CLI sets it from --lock-timeout, the same lock
+	// budget every native step runs under.
+	LockTimeout time.Duration
 
 	// OnCheckpoint, when set, is the run's progress signal: it is called
 	// after every successful save of the checkpoint row with the row as
@@ -230,16 +243,16 @@ type CopySwapOptions struct {
 	OnCheckpoint func(ctx context.Context, cp checkpoint.Checkpoint) error
 }
 
-// validateCutover refuses cutover budgets the swap could not honour, naming
-// the field, before any database work: an attempt count outside one to
-// schemachange.MaxLockAttempts, and a lock timeout below PostgreSQL's
-// one-millisecond resolution or not shorter than half the swap's statement
-// timeout, since the swap waits for two locks in one statement and two
-// waits that overrun it end the run with no retry.
-// Zero takes each default. A closed route reads neither, so neither is
-// checked: a host that shares one lock timeout between its native budget
-// and the cutover is not refused a native statement over it.
-func (o CopySwapOptions) validateCutover() error {
+// validateLockBudgets refuses lock budgets the run could not honour,
+// naming the field, before any database work: a cutover attempt count
+// outside one to schemachange.MaxLockAttempts, and a lock timeout below
+// PostgreSQL's one-millisecond resolution or not shorter than half the
+// steps' statement timeout, since the swap waits for two locks in one
+// statement and two waits that overrun it end the run with no retry. Zero
+// takes each default. A closed route reads neither, so neither is checked:
+// a host that shares one lock timeout between its native budget and the
+// route is not refused a native statement over it.
+func (o CopySwapOptions) validateLockBudgets() error {
 	if !o.Enabled {
 		return nil
 	}
@@ -247,36 +260,46 @@ func (o CopySwapOptions) validateCutover() error {
 		return fmt.Errorf("migrate: Options.CopySwap.CutoverLockAttempts must be between 1 and %d, got %d; zero takes the default of five",
 			schemachange.MaxLockAttempts, o.CutoverLockAttempts)
 	}
-	if o.CutoverLockTimeout == 0 {
+	if o.LockTimeout == 0 {
 		return nil
 	}
-	if o.CutoverLockTimeout < time.Millisecond {
-		return fmt.Errorf("migrate: Options.CopySwap.CutoverLockTimeout must be at least 1ms, got %s; zero takes the default of %s",
-			o.CutoverLockTimeout, dbconn.DefaultLockTimeout)
+	if o.LockTimeout < time.Millisecond {
+		return fmt.Errorf("migrate: Options.CopySwap.LockTimeout must be at least 1ms, got %s; zero takes the default of %s",
+			o.LockTimeout, dbconn.DefaultLockTimeout)
 	}
-	if 2*o.CutoverLockTimeout >= dbconn.DefaultStatementTimeout {
-		return fmt.Errorf("migrate: Options.CopySwap.CutoverLockTimeout must be shorter than half the swap's %s statement timeout, since the swap waits for two locks in one statement; got %s",
-			dbconn.DefaultStatementTimeout, o.CutoverLockTimeout)
+	if 2*o.LockTimeout >= dbconn.DefaultStatementTimeout {
+		return fmt.Errorf("migrate: Options.CopySwap.LockTimeout must be shorter than half the run's %s statement timeout, since the swap waits for two locks in one statement; got %s",
+			dbconn.DefaultStatementTimeout, o.LockTimeout)
 	}
 	return nil
 }
 
 // runOptions is the Runner's policy for the route: the operator's two
-// choices, the host's sizing, slot-lag ceiling, cutover budgets, and
-// progress hook, and the one setting the route fixes — a done row from an
-// earlier run is replaced, since a second change on the table is the next
-// statement, not a rollback window. The catch-up's requeue warnings go to
-// the call's diagnostics logger.
+// choices, the host's sizing, slot-lag ceiling, lock budgets, and progress
+// hook, and the one setting the route fixes — a done row from an earlier
+// run is replaced, since a second change on the table is the next
+// statement, not a rollback window. LockTimeout reaches every step that
+// locks the table, its shadow, or the retained source; the copy chunks
+// keep a lock timeout the host set on Copier. The catch-up's requeue
+// warnings go to the call's diagnostics logger.
 func (o CopySwapOptions) runOptions(logger *slog.Logger) schemachange.RunOptions {
+	steps := schemachange.Options{LockTimeout: o.LockTimeout}
+	copierOpts := o.Copier
+	if copierOpts.LockTimeout == 0 {
+		copierOpts.LockTimeout = o.LockTimeout
+	}
 	return schemachange.RunOptions{
-		Copier:             o.Copier,
+		Shadow:             steps,
+		Copier:             copierOpts,
+		Checksum:           checksum.Options{LockTimeout: o.LockTimeout},
+		Applier:            applier.Options{LockTimeout: o.LockTimeout},
 		KeepOld:            o.KeepOld,
 		ReplaceDone:        true,
 		Restart:            o.Restart != "",
 		CheckpointInterval: o.CheckpointInterval,
 		Catchup:            applier.CatchupOptions{Logger: logger, SlotLagCeiling: o.SlotLagCeilingBytes},
 		Cutover: schemachange.CutoverOptions{
-			Options:      schemachange.Options{LockTimeout: o.CutoverLockTimeout},
+			Options:      steps,
 			LockAttempts: o.CutoverLockAttempts,
 		},
 		AfterCheckpoint: func(ctx context.Context, cp checkpoint.Checkpoint) error {
@@ -338,6 +361,9 @@ func checkCopySwap(ctx context.Context, pool *pgxpool.Pool, store *checkpoint.St
 // preflight, so nothing is created. A pool whose sessions cannot read when
 // they started is a failed verdict with the table-lock-unconfirmed code and
 // an error wrapping dbconn.ErrSessionStartHidden, before the preflight too.
+// A table lock another session holds is a failed verdict with the
+// table-lock-held code and an error matching *dbconn.TableLockHeldError,
+// after the preflight and before the run creates anything.
 func copyAndSwap(ctx context.Context, pool *pgxpool.Pool, st statement.Statement,
 	opts Options, step int, logger *slog.Logger) (verdict.Verdict, error) {
 	if !opts.CopySwap.Enabled {
@@ -382,7 +408,7 @@ func copyAndSwap(ctx context.Context, pool *pgxpool.Pool, st statement.Statement
 	result, err := runner.Run(ctx, pool, target, st)
 	logShadowStatistics(logger, st, result)
 	switch {
-	case hold == holdFence && refusedAtHeldLock(err):
+	case hold == holdFence && refusedAtHeldTableLock(err):
 		// The run stopped at the table lock, before it touched the table:
 		// any row or fence there belongs to the session holding the lock.
 		hold = holdNone
@@ -706,8 +732,9 @@ func copySwapRunVerdict(st statement.Statement, hold sourceHold, err error) (ver
 		Statement:     st.SQL(),
 		Table:         qualified(st),
 		Detail:        "the copy-and-swap run stopped: " + err.Error() + "; " + copySwapStoppedRemedy(qualified(st), hold, err),
-		WritesBlocked: hold == holdFence && !refusedAtHeldLock(err),
+		WritesBlocked: hold == holdFence && !refusedAtHeldTableLock(err),
 		Abandoned:     runAbandoned(err),
+		Attempts:      cutoverAttempts(code, err),
 	}
 	if lag := slotLagStop(err); code == executor.CodeSlotLagExceeded && lag != nil {
 		// The CLI operator acts on the flags and a caller on the figures,
@@ -729,12 +756,26 @@ func runAbandoned(err error) bool {
 	return errors.As(err, &abandoned)
 }
 
-// refusedAtHeldLock reports whether the run stopped at the table lock
-// another session holds (*dbconn.TableLockHeldError), before it built,
-// fenced, or saved anything.
-func refusedAtHeldLock(err error) bool {
-	_, held := errors.AsType[*dbconn.TableLockHeldError](err)
-	return held
+// cutoverAttempts is how many swap attempts ran before the run gave up on
+// the cutover's lock, read off the *schemachange.LockRetriesExhaustedError
+// the swap returns once its CutoverLockAttempts are spent, whether the last
+// attempt met a lingering holder, the server's lock timeout, or its
+// deadlock refusal. It is zero for every other stop, and for a stop whose
+// verdict code is not one of the two such a cutover carries, since an
+// outranking code (a cancellation, a slot lag stop) says something else
+// ended the run. A live run that a reader or writer outlasted in its wait
+// before the cutover stopped on an *executor.LingeringHolderError with no
+// swap attempt made, so it reports zero too, as a native step that never
+// requested its lock does.
+func cutoverAttempts(code executor.Code, err error) int {
+	if code != executor.CodeBudgetLockExceeded && code != executor.CodeExecutionFailed {
+		return 0
+	}
+	exhausted, ok := errors.AsType[*schemachange.LockRetriesExhaustedError](err)
+	if !ok {
+		return 0
+	}
+	return exhausted.Attempts
 }
 
 // isDivergence reports whether the run stopped because the shadow did not
@@ -757,11 +798,53 @@ func stoppedBeforeTableLock(err error) bool {
 	return !errors.Is(err, schemachange.ErrCutoverRolledBack)
 }
 
+// refusedForHeldTableLock returns the refusal of a run that never took its
+// table lock because another session holds it — a run in progress, a
+// discard, a partitioned build, or a row security change on the table —
+// which copySwapFailureCode reports as table-lock-held. A lock seen held by
+// another backend after the run took its own is a breach, not this refusal.
+func refusedForHeldTableLock(err error) (*dbconn.TableLockHeldError, bool) {
+	if copySwapFailureCode(err) != executor.CodeTableLockHeld {
+		return nil, false
+	}
+	return errors.AsType[*dbconn.TableLockHeldError](err)
+}
+
+// refusedAtHeldTableLock reports whether the run was refused at the table
+// lock another session holds (refusedForHeldTableLock), before it built,
+// fenced, or saved anything, so any fence or row on the table is that
+// session's.
+func refusedAtHeldTableLock(err error) bool {
+	_, refused := refusedForHeldTableLock(err)
+	return refused
+}
+
+// heldTableLockRemedy says what the operator does with a run refused
+// because holder has the table lock: nothing was created or changed, and
+// this run placed no write fence and saved no checkpoint row, so whatever
+// stands on the table is the holder's, and the same statement runs again
+// once the holder ends. The holder is named by its backend PID when the
+// catalog reported one; the error text beside the remedy carries its
+// application_name too.
+func heldTableLockRemedy(holder dbconn.TableLockHolder) string {
+	who := "the holder"
+	if holder.PID != 0 {
+		who = fmt.Sprintf("backend %d", holder.PID)
+	}
+	return "another session holds the table's lock, so the run was refused before it took the lock and nothing was created or changed: " +
+		"this run placed no write fence and saved no checkpoint row, so whatever stands on the table is that session's; " +
+		"run the same statement again once " + who + " has ended; when it is a session a stopped run left behind, " +
+		"find it with pg-sprite status or in pg_stat_activity"
+}
+
 // copySwapStoppedRemedy says what the operator does with a stopped run.
 // A session that cannot read when it started stops the run before its
 // table lock is taken (stoppedBeforeTableLock), so nothing was created,
 // saved, or held, and a rerun stops at the same place until the role is
 // fixed; the detail says so whatever hold the run would have taken.
+// A table lock another session holds refuses the run at the same point
+// (refusedForHeldTableLock): this run created and changed nothing, and the
+// detail names the holder to wait for rather than a row to resume from.
 // A data fault from the server — a value the new type will not hold, a
 // constraint the rows break — is one the Runner has already acted on: the
 // next run would meet the same rows, so the Runner abandoned this one
@@ -781,32 +864,30 @@ func stoppedBeforeTableLock(err error) bool {
 // comes after a committed swap — a divergence stops the run before its
 // swap, and a fault in the swap rolls it back — and the restart and the
 // discard each read a cutover row's swap from the catalog and accept one
-// that did not commit. Every
-// other stop is resumed by running the statement again; a live run the
-// slot-lag ceiling stopped because its slot retained too much WAL also
-// names the ceiling to raise, since a resume under the same ceiling meets
-// the same write rate; one it stopped because the stream fell behind names
-// the ceiling to raise, the hand drop of the slot, and the restart, since
-// the slot keeps the unconfirmed WAL over the ceiling and a resume under
-// the same ceiling is refused before it starts; the error
-// text already gives that account, so this detail carries only the flags
-// and the slot to drop. A verdict coded slot-lag-exceeded replaces this
-// detail with slotLagStopDetail, so those two accounts serve a slot lag
-// stop carried beside a code that outranks it. In each case the detail
-// names the hold the run keeps or kept on the source, since that is what
-// the operator is paying for in the meantime: the write fence of a run that
-// blocked writes, or the replication slot of a live run, which pins WAL on
-// the server until it is dropped. A blocked-writes run that stopped before
-// its fence went on left neither, and saved no row to resume from, so the
-// detail says the table kept taking writes; one whose row remains but
-// whose fence the catalog does not show on the source says the table
-// takes writes until the run is resumed. The detail is written for the
-// CLI operator and names CLI flags; a host routes on the returned error
-// instead.
+// that did not commit. Every other stop is resumed by running the
+// statement again; a live run the slot-lag ceiling stopped because its
+// slot retained too much WAL also names the ceiling to raise, since a
+// resume under the same ceiling meets the same write rate; one it stopped
+// because the stream fell behind names the ceiling to raise, the hand drop
+// of the slot, the restart, and the discard, since the slot keeps the
+// unconfirmed WAL over the ceiling and a resume under the same ceiling is
+// refused before it starts; the error text already gives that account, so
+// this detail carries only the flags and the slot to drop. A verdict coded
+// slot-lag-exceeded replaces this detail with slotLagStopDetail, so those
+// two accounts serve a slot lag stop carried beside a code that outranks it.
+// In each case the detail names the hold the run keeps or kept on the
+// source, since that is what the operator is paying for in the meantime:
+// the write fence of a run that blocked writes, or the replication slot of
+// a live run, which pins WAL on the server until it is dropped. A
+// blocked-writes run that stopped before its fence went on left neither,
+// and saved no row to resume from, so the detail says the table kept
+// taking writes; one whose row remains but whose fence the catalog does
+// not show on the source says the table takes writes until the run is
+// resumed. The detail is written for the CLI operator and names CLI
+// flags; a host routes on the returned error instead.
 func copySwapStoppedRemedy(table string, hold sourceHold, err error) string {
-	if refusedAtHeldLock(err) {
-		return "another session holds the table's lock, so this run created nothing, placed no write fence, and saved no checkpoint row; " +
-			"whatever stands on the table is that session's, and running the same statement again once it has ended starts from the beginning"
+	if held, ok := refusedForHeldTableLock(err); ok {
+		return heldTableLockRemedy(held.Holder)
 	}
 	if stoppedBeforeTableLock(err) {
 		return "the table lock was never taken, so nothing was created or changed; running the same statement again stops here again " +
@@ -832,7 +913,7 @@ func copySwapStoppedRemedy(table string, hold sourceHold, err error) string {
 	if runAbandoned(err) {
 		return "the server rejected the rows as the statement would shape them, so the run was abandoned: the shadow is dropped, " + released + ", and the checkpoint row is deleted; correct the data or the statement, then run it again, which starts from the beginning"
 	}
-	startOver := fmt.Sprintf("correct the data or the statement, then start the run over with the restart acknowledgement (--restart %s), which drops the shadow, %s, deletes the checkpoint row, and runs the change from the start, "+
+	startOver := fmt.Sprintf("either correct the data or the statement and start the run over with the restart acknowledgement (--restart %s), which drops the shadow, %s, deletes the checkpoint row, and runs the change from the start, "+
 		"or abandon the run without running the change with pg-sprite discard %s", table, release, table)
 	if isDivergence(err) {
 		return "the shadow did not match the source, so running the same statement again would verify the same copy and stop here again; " + startOver
@@ -897,11 +978,22 @@ func slotBacklogRefusalDetail(table string, backlog *schemachange.SlotBacklogErr
 // the breach, the fault, and a divergence each outrank the slot lag stop. A
 // divergence is an execution failure whose remedy is a restart, so a slot
 // lag code beside it would invite a resume that verifies the same copy.
+// A table lock another session holds is table-lock-held through
+// executor.OutcomeCode only when no breach rides with it: the Runner's
+// working transactions report the lock seen held by another backend as
+// their own invariant violation, so only the Runner's refused acquisition
+// reaches the code.
 func copySwapFailureCode(err error) executor.Code {
 	switch {
 	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
 		return executor.CodeCancelledByCaller
 	case errors.Is(err, schemachange.ErrInvariantViolation):
+		return executor.CodeInvariantViolation
+	case errors.Is(err, checkpoint.ErrInvariantViolation):
+		// The store's own breach, such as a save whose transaction saw the
+		// table lock held by another backend: it outranks the
+		// *dbconn.TableLockHeldError it carries, which names a run that took
+		// its lock and then lost the table, not one refused before it.
 		return executor.CodeInvariantViolation
 	case schemachange.IsDataFault(err):
 		return executor.CodeDataFault

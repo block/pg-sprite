@@ -43,6 +43,7 @@ const (
 	OpDropIndex
 	OpReindex
 	OpAddEnumValue
+	OpCreateEnumType
 )
 
 // OpKinds returns the closed set of operation shapes, OpUnrecognized first.
@@ -75,6 +76,7 @@ func OpKinds() []OpKind {
 		OpDropIndex,
 		OpReindex,
 		OpAddEnumValue,
+		OpCreateEnumType,
 	}
 }
 
@@ -311,6 +313,8 @@ func (o Op) Describe() string {
 		return strings.TrimSpace("REINDEX " + o.Name)
 	case OpAddEnumValue:
 		return "ADD VALUE " + o.Name
+	case OpCreateEnumType:
+		return "CREATE TYPE " + o.Name
 	default:
 		return "unrecognized operation"
 	}
@@ -463,6 +467,12 @@ func ParseOps(sql string) ([]Op, error) {
 			return []Op{{Kind: OpUnrecognized}}, nil
 		}
 		return []Op{{Kind: OpAddEnumValue, Name: enum.GetNewVal(), IfNotExists: enum.GetSkipIfNewValExists()}}, nil
+	case node.GetCreateEnumStmt() != nil:
+		name, ok := typeName(node.GetCreateEnumStmt().GetTypeName())
+		if !ok {
+			return []Op{{Kind: OpUnrecognized}}, nil
+		}
+		return []Op{{Kind: OpCreateEnumType, Name: name.Name}}, nil
 	case node.GetAlterObjectSchemaStmt() != nil:
 		alter := node.GetAlterObjectSchemaStmt()
 		if alter.GetObjectType() != pganalyze.ObjectType_OBJECT_TABLE {

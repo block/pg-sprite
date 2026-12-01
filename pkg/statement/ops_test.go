@@ -237,6 +237,11 @@ func TestParseOpsShapes(t *testing.T) {
 			want: statement.Op{Kind: statement.OpAddEnumValue, Name: "calm", IfNotExists: true},
 		},
 		{
+			name: "create enum type",
+			sql:  "CREATE TYPE app.mood AS ENUM ('happy', 'sad')",
+			want: statement.Op{Kind: statement.OpCreateEnumType, Name: "mood"},
+		},
+		{
 			name: "alter type rename value is unrecognized",
 			sql:  "ALTER TYPE mood RENAME VALUE 'sad' TO 'blue'",
 			want: statement.Op{Kind: statement.OpUnrecognized},

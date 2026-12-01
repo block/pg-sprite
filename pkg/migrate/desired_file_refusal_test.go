@@ -262,7 +262,7 @@ func TestDesiredFileRefusalClassesUnsupportedChanges(t *testing.T) {
 }
 
 // A live enum type the file cannot converge is refused as a desired-file
-// refusal, classed by its cause: a missing type or a dropped label is the
+// refusal, classed by its cause: a missing type or a replaced label is the
 // owner's to fix directly (CREATE TYPE, ALTER TYPE ... RENAME VALUE), labels
 // listed out of live order are the file's to correct, and a name that holds
 // another kind of type waits on a capability.
@@ -288,7 +288,7 @@ func TestDesiredFileRefusalClassesEnumTypeChanges(t *testing.T) {
 		class  verdict.Class
 		owner  verdict.Owner
 	}{
-		{"label removed", []string{"happy", "sad", "meh"}, verdict.ClassNoOnlineSafetyProblem, verdict.OwnerDirectOperator},
+		{"label replaced", []string{"happy", "meh"}, verdict.ClassNoOnlineSafetyProblem, verdict.OwnerDirectOperator},
 		{"labels reordered", []string{"sad", "happy"}, verdict.ClassByDesign, ""},
 	} {
 		_, diffErr := schemadiff.DiffEnumType(schemadiff.EnumType{Schema: "public", Name: "mood", Labels: live.labels}, desired)

@@ -26,14 +26,18 @@ import (
 // the apply makes; so does the refusal of any statement but the stopped
 // one while a copy-and-swap run on the table is stopped, the
 // destructive-change gate, unless --allow-destructive names the table, the
-// closed copy-and-swap route, unless --copy-and-swap opens it, and
+// closed copy-and-swap route, unless --copy-and-swap opens it, the opened
+// route's preflight under the run's own --block-writes, --free-disk,
+// --slot-lag-ceiling, and --restart, which writes nothing, and
 // the executor's shape admission of the routed steps, once they are known, when
-// no earlier apply check refuses first, the partitioned index and key
-// builds' check of a unique key against the tree's partition keys, and the
-// copy-and-swap route's refusal of a table in a partition or inheritance
-// tree. The checks that need the apply's
-// live facts — the size guard and the privilege preflight, which the apply
-// runs before admission, and the rest of the copy-and-swap preflight — are
+// no earlier apply check refuses first, and the partitioned index and key
+// builds' check of a unique key against the tree's partition keys, and a
+// concurrent detach's read of the tree's pending detaches. So the
+// command line of a run with --dry-run added reports what that run would do.
+// The checks that need the apply's
+// live facts — the size guard and the privilege preflight of a native
+// route, which the apply runs before admission, and the copy-and-swap
+// route's checks of its own connections and pool — are
 // not run. Introspecting the
 // target table sharpens type-change classification; a missing table means
 // zero facts and a strictly more conservative plan.
@@ -83,10 +87,32 @@ func (c *MigrateCmd) runDryRun(ctx context.Context, out io.Writer) error {
 	routed := router.Route([]planner.Plan{classified})
 	logger.Debug("statement routed",
 		"route", string(classified.Route), "disposition", string(routed.Disposition))
+	opts := c.options(logger)
+	// The apply checks that --restart and --block-writes name the target
+	// table, and that a restart has a copy-and-swap run to start over,
+	// before its stopped-run, destructive, and copy-and-swap gates, and so
+	// does the dry run. A missing target
+	// table keeps its table-not-found report, and an index rename, an
+	// enum value add, and an enum type create run through their own
+	// executors before the apply reads either acknowledgement.
+	// A statement that names a type refuses every acknowledgement that
+	// names a table before its executor runs, and so does the dry run.
+	if err := migrate.RejectTypeStatementAcks(st, opts); err != nil {
+		return err
+	}
+	tableFound := facts.TableExists == nil || *facts.TableExists
+	if tableFound && !runsOwnExecutor(st) {
+		if err := migrate.CheckCopySwapAcknowledgements(ctx, pool, st, facts.Schema, facts.Table,
+			routed.Statements[0], opts); err != nil {
+			return err
+		}
+	}
 	// The apply refuses any statement but the stopped one while a
 	// copy-and-swap run on the table is stopped, once it has routed the
-	// statement and before its other gates, and so does the dry run.
-	v, refused, err := migrate.AdmitStoppedRun(ctx, pool, st, facts.Schema, facts.Table)
+	// statement and before its other gates, and so does the dry run. Under
+	// --restart the apply discards the stopped run instead, so neither
+	// refuses.
+	v, refused, err := migrate.AdmitStoppedRun(ctx, pool, st, facts.Schema, facts.Table, opts)
 	if err != nil {
 		return err
 	}
@@ -117,12 +143,27 @@ func (c *MigrateCmd) runDryRun(ctx context.Context, out io.Writer) error {
 	// stops first.
 	if !tableMissing(report) {
 		v, refused, err = migrate.AdmitCopySwapRoute(ctx, pool, st, facts.Schema, facts.Table,
-			routed.Statements[0], c.options(logger))
+			routed.Statements[0], opts)
 		if err != nil {
 			return err
 		}
 		if refused {
 			return c.emit(out, v)
+		}
+		// The opened route then runs its preflight under the run's
+		// --block-writes, --free-disk, --slot-lag-ceiling, and --restart
+		// before it writes anything, and so does the dry run, which writes
+		// nothing either: a live run without logical decoding, a shadow
+		// that would not fit the declared free disk, a table of a shape the
+		// route refuses, and a role without the route's privileges end in
+		// the apply's refusal verdict.
+		v, refused, err = migrate.AdmitCopySwapPreflight(ctx, pool, st, facts.Schema, facts.Table,
+			routed.Statements[0], opts)
+		if err != nil {
+			return err
+		}
+		if refused {
+			return c.emit(out, c.cliDiskHeadroomIdiom(v))
 		}
 	}
 	if report.ServerVersion, err = dbconn.ServerVersion(ctx, pool); err != nil {
@@ -149,8 +190,29 @@ func (c *MigrateCmd) runDryRun(ctx context.Context, out io.Writer) error {
 		if err = plan.RoutePartitionedForeignKeyBuilds(&report, facts.Target.ServerMajor()); err != nil {
 			return err
 		}
+		// An ATTACH PARTITION ... FOR VALUES runs as the online attach on
+		// apply, which builds the proofs the planner cannot, so the dry run
+		// plans it as executing rather than rewrite-required.
+		if err = plan.RouteOnlineAttach(&report); err != nil {
+			return err
+		}
 		if err = plan.RoutePartitionedParent(&report, facts.Target.ServerMajor()); err != nil {
 			return err
+		}
+	}
+	// The apply hands the statement a copy-and-swap run stopped on the
+	// table records back to copy-and-swap, whatever it routes to against
+	// the table's current shape, and resumes the run, so the dry run plans
+	// that resume. A missing target table keeps its table-not-found report.
+	if !tableMissing(report) {
+		resume, resumes, err := migrate.ResumesStoppedRun(ctx, pool, st, facts.Schema, facts.Table, opts)
+		if err != nil {
+			return err
+		}
+		if resumes {
+			if err = plan.ResumeStoppedRun(&report, resume); err != nil {
+				return err
+			}
 		}
 	}
 	// A refusal the apply decides from the routed steps' shape alone is
@@ -158,36 +220,18 @@ func (c *MigrateCmd) runDryRun(ctx context.Context, out io.Writer) error {
 	// verdict instead of an executable plan. The checks that need live
 	// facts (size guard, privileges) stay the apply's; a missing target
 	// table is reported as such, since the apply stops there first. An
-	// index rename and an enum value add are each run by their own
-	// executor, not the sequence executor, so the sequence admission does
-	// not apply to them.
+	// index rename, an enum value add, and an enum type create are each run
+	// by their own executor, not the sequence executor, so the sequence
+	// admission does not apply to them.
 	if !tableMissing(report) && !runsOwnExecutor(st) {
-		for _, ps := range report.Statements {
+		for i, ps := range report.Statements {
 			if ps.Disposition != router.DispositionExecute {
-				continue
-			}
-			// The copy-and-swap route's preflight refuses a table in a
-			// partition or inheritance tree before it builds anything,
-			// and so does the dry run, from the same catalog facts.
-			if ps.Backend == router.BackendCopyAndSwap {
-				v, refused, admitErr := migrate.AdmitCopySwapPartitioning(ctx, pool, st, report.Schema)
-				if admitErr != nil {
-					return admitErr
-				}
-				if refused {
-					// The apply also lists the environment problems a
-					// preview finds beside a shape refusal.
-					v, admitErr = migrate.PreviewCopySwapEnvironment(ctx, pool, st, report.Schema, v, c.BlockWrites != "")
-					if admitErr != nil {
-						return admitErr
-					}
-					return c.emit(out, v)
-				}
 				continue
 			}
 			// Only the native route's steps run through the sequence
 			// executor; a copy-and-swap statement has none, since the
-			// engine builds its shadow from the statement itself.
+			// engine builds its shadow from the statement itself, and the
+			// route's preflight above already admitted it.
 			if ps.Route != planner.RouteNative {
 				continue
 			}
@@ -199,6 +243,8 @@ func (c *MigrateCmd) runDryRun(ctx context.Context, out io.Writer) error {
 				admit = migrate.AdmitPartitionedKeyRequest
 			case planner.ExecutionPartitionedForeignKeyBuild:
 				admit = migrate.AdmitPartitionedForeignKeyRequest
+			case planner.ExecutionOnlineAttach:
+				admit = migrate.AdmitOnlineAttachRequest
 			}
 			v, refused, admitErr := admit(st, report.Schema, ps.ExecSQL)
 			if admitErr != nil {
@@ -234,6 +280,25 @@ func (c *MigrateCmd) runDryRun(ctx context.Context, out io.Writer) error {
 				v.AllowedDestructive = ps.Destructive
 				return c.emit(out, v)
 			}
+			// The detach then reads the partition's state before it runs:
+			// a partition left detach-pending is finished with FINALIZE,
+			// which the plan shows in place of the statement, and while
+			// another partition of the table is detach-pending the apply
+			// fails before anything runs, which the dry run reports with
+			// the apply's failed verdict and exit.
+			execSQL, v, previewErr := migrate.PreviewDetachPartition(ctx, pool, st, report.Schema, report.Table,
+				ps.ExecSQL, opts.Budget.Brief)
+			if previewErr != nil {
+				if v.Outcome != verdict.OutcomeFailed {
+					return previewErr
+				}
+				v.AllowedDestructive = ps.Destructive
+				if emitErr := c.emit(out, v); emitErr != nil {
+					return emitErr
+				}
+				return printedVerdictError(v, previewErr)
+			}
+			report.Statements[i].ExecSQL = execSQL
 		}
 	}
 	report.Fingerprint = report.ComputeFingerprint()
@@ -242,7 +307,7 @@ func (c *MigrateCmd) runDryRun(ctx context.Context, out io.Writer) error {
 		if err := writeJSON(out, report); err != nil {
 			return err
 		}
-	} else if err := writeDryRunText(out, c.palette(out), report); err != nil {
+	} else if err := writeDryRunTextWithCopySwapFlags(out, c.palette(out), report, c.copySwapFlags()); err != nil {
 		return err
 	}
 	// A plan execution would not run exits with the refusal code — the same
@@ -276,5 +341,9 @@ func partitionedCatalogAdmission(e planner.Execution) func(context.Context, *pgx
 // runsOwnExecutor reports whether the apply runs the statement through an
 // executor of its own rather than the sequence executor.
 func runsOwnExecutor(st statement.Statement) bool {
-	return st.Kind() == statement.KindRenameIndex || st.Kind() == statement.KindAddEnumValue
+	switch st.Kind() {
+	case statement.KindRenameIndex, statement.KindAddEnumValue, statement.KindCreateEnumType:
+		return true
+	}
+	return false
 }
