@@ -112,9 +112,13 @@ lint:
   /home/dev/shop/changes.sql — 2 findings, 0 errors, 2 warnings
 ```
 
-`lint` reads only the text, so it runs in any CI job. It exits 1 when a file
-has error-severity findings, the statements pg-sprite would refuse; warnings
-alone exit 0. A desired schema file is not a script: check it with
+`lint` reads only the text, so it runs in any CI job. It exits 2, the refusal
+code every command shares, when a file has error-severity findings, the
+statements pg-sprite would refuse; warnings alone exit 0, and a clean file
+still closes with the `lint:` summary, `<file> — no findings`, or `<file> — no
+statements` for a file with none to check. A missing or unparsable file exits 1, so a
+gate can tell a refused script from a broken job. Earlier releases exited 1 for error
+findings too, so a gate that tests for exit 1 must test for 2, or for any nonzero exit. A desired schema file is not a script: check it with
 `lint --desired` (see [Manage tables from schema files](#manage-tables-from-schema-files)). Each code is listed in the [lint report contract](lint-report.md).
 
 ### Get the safer form

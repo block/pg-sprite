@@ -529,13 +529,14 @@ run_offline() {
     fi
 
     # lint gates: risky.sql carries exactly one error-severity finding (the
-    # refused operation), so the exit code and count are knowable — a vague
-    # "something failed" check would also pass on a missing binary.
+    # refused operation), so it exits 2, the refusal code, and the count is
+    # knowable — a vague "something failed" check would also pass on a
+    # missing binary, which exits 1 or 127.
     step "lint risky.sql"
     status=0
     if [ "$CHECK" = 1 ]; then
         out=$("$PGS" lint --json risky.sql) || status=$?
-        assert_eq "lint exit" 1 "$status"
+        assert_eq "lint exit" 2 "$status"
         assert_eq "lint format_version" 13 "$(jq -r '.format_version' <<<"$out")"
         assert_eq "lint errors" 1 "$(jq -r '.errors' <<<"$out")"
     else

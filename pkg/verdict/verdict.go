@@ -29,8 +29,9 @@ const (
 	ExitCodeAcceptedBlocking = 3
 )
 
-// ErrRefused is the sentinel the CLI returns after printing a refusal
-// verdict, so the entry point can map it to ExitCodeRefused.
+// ErrRefused is the sentinel the CLI returns after printing a refusal, a
+// refusal verdict or a lint report with error findings, so the entry point
+// can map it to ExitCodeRefused.
 var ErrRefused = errors.New("refused")
 
 // ErrAcceptedBlocking is returned after an accepted-blocking verdict is

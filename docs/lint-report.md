@@ -74,7 +74,8 @@ a desired file may not hold, prints the refusal verdict ([refusal classes](refus
 not this report, and exits 2. Any other rejection is an input error, as it is for `diff`: invalid
 SQL, a schema-qualified name, `CREATE INDEX CONCURRENTLY`, an index on another table, a file with
 no `CREATE TABLE`, or an invalid row-security rule exits 1 with the error and prints no verdict.
-An admitted file is clean: text prints nothing, and `--json` prints this report with no findings.
+An admitted file is clean: text prints the `lint:` summary (`<file> — no findings`), and
+`--json` prints this report with no findings.
 Admission
 does not mean planning will succeed: `diff` can still refuse a table shape it builds on the
 server, such as a lone `PARTITION OF` table, or a difference from the live table, because only
@@ -137,7 +138,7 @@ anchor. The mapping:
 
 | Value | Meaning | Exit behavior |
 |---|---|---|
-| `error` | The engine would refuse the statement — it cannot execute as written. | `pg-sprite lint` exits non-zero. |
+| `error` | The engine would refuse the statement — it cannot execute as written. | `pg-sprite lint` exits 2, the refusal code every command shares. A missing or unparsable script exits 1. |
 | `warning` | The engine would execute the statement, but it has a safer form, needs a heavier path, or discards live structure. | Warnings alone exit zero. |
 
 Only error-severity findings flip the exit code today; a policy layer (per-code gating,
@@ -154,4 +155,5 @@ impact prose, any safer form follows as a `help:` entry with its execution cavea
 The text form is for humans; it is not a machine surface — the one-line
 `file:line:column: severity: …` shape errorformat-style annotators parse is not emitted,
 so automation (including CI annotation) consumes the JSON report and supplies the file
-name it passed in. A clean script prints nothing and exits zero.
+name it passed in. A clean script prints the `lint:` summary alone (`<file> — no
+findings`) and exits zero; under `--json` it prints the empty report.

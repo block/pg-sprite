@@ -79,8 +79,8 @@ func TestLintTextColorWrapsLabelsOnly(t *testing.T) {
 	require.NoError(t, err)
 
 	var plain, colored strings.Builder
-	require.NoError(t, writeLintText(&plain, palette{}, "change.sql", report))
-	require.NoError(t, writeLintText(&colored, palette{enabled: true}, "change.sql", report))
+	require.NoError(t, writeLintText(&plain, palette{}, "change.sql", report, false))
+	require.NoError(t, writeLintText(&colored, palette{enabled: true}, "change.sql", report, false))
 
 	assert.Contains(t, colored.String(), ansiWarning)
 	assert.Contains(t, colored.String(), ansiBold)
