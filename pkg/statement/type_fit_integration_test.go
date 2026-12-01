@@ -54,15 +54,18 @@ func TestStepTypeFitFinderListsTheRowsTheServerRefuses(t *testing.T) {
 
 	// Each value rounds to two places first, so 9999.995 becomes 10000.00
 	// and no longer fits; -9999.994 rounds down and does. NaN fits and an
-	// infinity does not.
+	// infinity does not. The widest value an unbounded numeric holds, whose
+	// rounding carries past numeric's own limit, is listed rather than
+	// failing the finder.
 	t.Run("numeric to a narrower numeric", func(t *testing.T) {
 		schema := freshSchema(t, pool, "fit_numeric")
 		exec(t, pool, fmt.Sprintf(`
 			CREATE TABLE %[1]s.orders (id bigint PRIMARY KEY, v numeric);
 			INSERT INTO %[1]s.orders VALUES
 				(1, 9999.99), (2, 9999.995), (3, -9999.994), (4, 10000), (5, 'NaN'),
-				(6, 'Infinity'), (7, '-Infinity'), (8, 0.001), (9, NULL), (10, -10000.5)`, schema))
-		assertTypeFitMatchesRefusal(t, pool, schema, "numeric(6,2)", "22003", []int64{2, 4, 6, 7, 10})
+				(6, 'Infinity'), (7, '-Infinity'), (8, 0.001), (9, NULL), (10, -10000.5),
+				(11, CAST(repeat('9', 131072) || '.995' AS numeric))`, schema))
+		assertTypeFitMatchesRefusal(t, pool, schema, "numeric(6,2)", "22003", []int64{2, 4, 6, 7, 10, 11})
 	})
 
 	t.Run("bounded numeric to fewer places", func(t *testing.T) {

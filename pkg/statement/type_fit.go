@@ -66,7 +66,12 @@ func StepTypeFit(table RowTable, sql, liveType string, limit int) (RowCheck, boo
 			return RowCheck{}, false, nil
 		}
 		spelled = fmt.Sprintf("numeric(%d, %d)", precision, scale)
-		breaks = fmt.Sprintf("abs(round(CAST(%s AS numeric), %d)) >= 1e%d", column, scale, digits)
+		// PostgreSQL rounds half away from zero, so a value rounds to
+		// 10^digits or more at scale places exactly when its absolute value
+		// is at least 10^digits less half a unit in the last place. The
+		// finder compares against that bound rather than rounding, since
+		// rounding the widest unbounded value overflows numeric itself.
+		breaks = fmt.Sprintf("abs(CAST(%s AS numeric)) >= 1e%d - 5e%d", column, digits, -(scale + 1))
 		if live.name == "numeric" {
 			breaks = fmt.Sprintf("%s <> 'NaN' AND %s", column, breaks)
 		}

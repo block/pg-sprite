@@ -63,7 +63,7 @@ func TestStepTypeFitNarrowingANumericColumn(t *testing.T) {
 	check := typeFit(t, `ALTER TABLE orders ALTER COLUMN total TYPE numeric(6,2)`, "numeric(12,2)")
 	assert.Equal(t, "total", check.Column)
 	assert.Equal(t, "numeric(6, 2)", check.Type)
-	assert.Equal(t, `SELECT * FROM public.orders WHERE total <> 'NaN' AND abs(round(total::numeric, 2)) >= 1e4 LIMIT 20`, check.Finder)
+	assert.Equal(t, `SELECT * FROM public.orders WHERE total <> 'NaN' AND abs(total::numeric) >= (1e4 - 5e-3) LIMIT 20`, check.Finder)
 
 	typeFit(t, `ALTER TABLE orders ALTER COLUMN total TYPE numeric(6,2)`, "numeric")
 	// Rounding to fewer places can carry a value with as many integer digits
@@ -77,7 +77,7 @@ func TestStepTypeFitNarrowingANumericColumn(t *testing.T) {
 // digits than the new type keeps. An integer column has no NaN to leave out.
 func TestStepTypeFitIntegerToNumeric(t *testing.T) {
 	check := typeFit(t, `ALTER TABLE orders ALTER COLUMN qty TYPE numeric(6,2)`, "integer")
-	assert.Equal(t, `SELECT * FROM public.orders WHERE abs(round(qty::numeric, 2)) >= 1e4 LIMIT 20`, check.Finder)
+	assert.Equal(t, `SELECT * FROM public.orders WHERE abs(qty::numeric) >= (1e4 - 5e-3) LIMIT 20`, check.Finder)
 	typeFit(t, `ALTER TABLE orders ALTER COLUMN qty TYPE numeric(4)`, "smallint")
 	noTypeFit(t, `ALTER TABLE orders ALTER COLUMN qty TYPE numeric(5)`, "smallint")
 	// A negative scale rounds to tens, and 32767 rounds to 32770, which
