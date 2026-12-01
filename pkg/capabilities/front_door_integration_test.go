@@ -267,6 +267,20 @@ var migrateClaims = map[string]migrateClaim{
 			`ALTER TABLE %[1]s.events ATTACH PARTITION %[1]s.events_low FOR VALUES FROM (0) TO (1000)`,
 		},
 	},
+	// The online create of a partition makes the table standalone and runs
+	// the online attach of it, so the parent is never locked against reads.
+	"create-table-partition-of": {
+		setup: `
+			CREATE TABLE %[1]s.events (
+				id bigint NOT NULL,
+				PRIMARY KEY (id)
+			) PARTITION BY RANGE (id);
+			CREATE TABLE %[1]s.events_low PARTITION OF %[1]s.events
+				FOR VALUES FROM (0) TO (1000)`,
+		statements: []string{
+			`CREATE TABLE %[1]s.events_high PARTITION OF %[1]s.events FOR VALUES FROM (1000) TO (2000)`,
+		},
+	},
 	"index-build-on-a-partitioned-parent": {
 		setup: `
 			CREATE TABLE %[1]s.events (

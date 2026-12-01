@@ -42,6 +42,11 @@ func Gate(st statement.Statement) (verdict.Verdict, bool) {
 				"or run this statement directly against the database",
 		}.WithRefusal(verdict.CapabilityBoundary(verdict.ReasonUnsupportedStatement)), true
 	}
+	if st.Kind() == statement.KindCreateTable {
+		if v, refused, handled := gateCreatePartition(st); handled {
+			return v, refused
+		}
+	}
 	r, refused := gateRefusal(st.Kind(), st.Concurrent(), st.IndexTarget())
 	if !refused {
 		return verdict.Verdict{}, false

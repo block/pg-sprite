@@ -50,6 +50,11 @@ func (c *MigrateCmd) runDryRun(ctx context.Context, out io.Writer) error {
 	if v, refused := migrate.Gate(st); refused && !migrate.GateReadsCatalog(st) {
 		return c.emit(out, v)
 	}
+	if st.Kind() == statement.KindCreateTable {
+		// Past the gate, a CREATE TABLE is a PARTITION OF, which the apply
+		// runs as the online create of a partition.
+		return c.emit(out, migrate.CreatePartitionDryRunVerdict(st))
+	}
 
 	pool, err := dbconn.NewPool(ctx, c.Config())
 	if err != nil {
