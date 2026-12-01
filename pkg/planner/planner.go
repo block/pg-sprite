@@ -321,6 +321,16 @@ const (
 	// earlier steps finished on the new table; running the same statement
 	// again resumes from it.
 	ExecutionOnlineAttach Execution = "online-attach"
+	// ExecutionOnlineCreatePartition: the one step is a CREATE TABLE ...
+	// PARTITION OF ... FOR VALUES, and it runs as the online create of a
+	// partition, not as the statement: the table is created standalone with
+	// the parent's columns, which does not lock the parent against reads or
+	// writes, and then attached by the online attach (ExecutionOnlineAttach)
+	// with the statement's own bound. The statement must not be run as
+	// written, which would take ACCESS EXCLUSIVE on the parent. A failed or
+	// interrupted run leaves the table and what the attach finished on it;
+	// running the same statement again resumes from it.
+	ExecutionOnlineCreatePartition Execution = "online-create-partition"
 )
 
 // Executions returns the closed set of Execution values. It is part of the
@@ -328,7 +338,7 @@ const (
 // format_version bump, and a consumer that meets an unrecognized value must
 // treat the sequence as unknown and refuse to run it.
 func Executions() []Execution {
-	return []Execution{ExecutionAutocommit, ExecutionPartitionedIndexBuild, ExecutionBlockingIndexDrop, ExecutionPartitionedKeyBuild, ExecutionPartitionedForeignKeyBuild, ExecutionOnlineAttach}
+	return []Execution{ExecutionAutocommit, ExecutionPartitionedIndexBuild, ExecutionBlockingIndexDrop, ExecutionPartitionedKeyBuild, ExecutionPartitionedForeignKeyBuild, ExecutionOnlineAttach, ExecutionOnlineCreatePartition}
 }
 
 // Decision is the classification of one operation.

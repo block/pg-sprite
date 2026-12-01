@@ -1018,7 +1018,8 @@ serves the key build, which both route a lone `ADD PRIMARY KEY` or `ADD UNIQUE` 
 partitioned table to (`partitioned-key-build`), and the foreign key build, which both route
 a foreign key on a partitioned table to before PostgreSQL 18 (`partitioned-foreign-key-build`),
 and the online attach, which `migrate.Run` routes a lone `ATTACH PARTITION ... FOR VALUES` to
-(`online-attach`).
+(`online-attach`), and the online create of a partition, which it routes a bare
+`CREATE TABLE ... PARTITION OF ... FOR VALUES` to (`online-create-partition`).
 Each build takes
 the parent's table lock on a dedicated session, which the pool cannot supply, so the adapter
 sets `migrate.Options.Connection` to the `dbconn.Config` the pool was dialed with. It must
