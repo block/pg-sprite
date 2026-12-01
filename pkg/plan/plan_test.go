@@ -189,6 +189,26 @@ func TestFromRoutedKeysATablespaceRefusalOnItsReason(t *testing.T) {
 	}
 }
 
+// A missing tablespace beside an operation the engine has no safe path for
+// is not environmental: creating the tablespace would only uncover the
+// other refusal. The class is the same whichever subcommand comes first.
+func TestATablespaceRefusalDoesNotMakeAMixedRefusalEnvironmental(t *testing.T) {
+	for _, sql := range []string{
+		"ALTER TABLE app.events SET TABLESPACE archive, DROP COLUMN c CASCADE",
+		"ALTER TABLE app.events DROP COLUMN c CASCADE, SET TABLESPACE archive",
+	} {
+		p, err := planner.Classify(sql, planner.Facts{
+			Storage:     planner.StoragePartitionedParent,
+			Tablespaces: map[string]preflight.TablespaceUse{"archive": preflight.TablespaceMissing},
+		})
+		require.NoError(t, err)
+		st, err := plan.FromRouted(router.Route([]planner.Plan{p}).Statements[0])
+		require.NoError(t, err)
+		assert.Equal(t, verdict.ReasonUnsupportedStatement, st.Reason, sql)
+		assert.Equal(t, verdict.ClassCapabilityBoundary, st.Class, sql)
+	}
+}
+
 func TestRefuseUnsupportedPartitionedParentWithdrawsExecutionAdvice(t *testing.T) {
 	r := plan.Report{
 		Disposition: router.DispositionExecute,

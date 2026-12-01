@@ -98,6 +98,22 @@ func RouteRefusal(reason planner.Reason) verdict.Refusal {
 	}
 }
 
+// RoutedRefusal classifies a statement the planner refused from all of its
+// refused operations: RouteRefusal of the first one, unless another refused
+// operation is one no change on the server clears, since a retry once the
+// tablespace exists or the grant is made would meet that one again. Then
+// the statement is refused as a capability boundary, whatever the order of
+// its subcommands.
+func RoutedRefusal(decisions []planner.Decision) verdict.Refusal {
+	first := RouteRefusal(FirstRefusedReason(decisions))
+	for _, d := range decisions {
+		if d.Route == planner.RouteRefuse && RouteRefusal(d.Reason).Class() != verdict.ClassEnvironmental {
+			return verdict.CapabilityBoundary(verdict.ReasonUnsupportedStatement)
+		}
+	}
+	return first
+}
+
 // FirstRefusedReason is the planner reason of the first operation the
 // planner refused, the one a route refusal is keyed on and its detail
 // explains; empty when it refused none.

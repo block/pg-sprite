@@ -1188,6 +1188,32 @@ func TestDryRunTextTablespaceCreateDeniedRefusal(t *testing.T) {
 	assert.Contains(t, text, onlineDDLReferenceURL+"#tablespace-create-denied")
 }
 
+// A SET TABLESPACE on a partitioned parent naming a tablespace the server
+// does not have is refused with its cause, the way to clear it, and the
+// reference entry, like the denied grant above.
+func TestDryRunTextTablespaceNotFoundRefusal(t *testing.T) {
+	report := plan.NewReport(plan.SourceAlter)
+	report.Schema, report.Table, report.ServerVersion = "app", "events", "16.10"
+	report.Disposition = router.DispositionRefuse
+	report.Statements = append(report.Statements, plan.Statement{
+		SQL:         "ALTER TABLE app.events SET TABLESPACE archive",
+		Route:       planner.RouteRefuse,
+		Disposition: router.DispositionRefuse,
+		Reason:      verdict.ReasonUnsupportedStatement,
+		Class:       verdict.ClassEnvironmental,
+		Decisions: []planner.Decision{
+			{Operation: "SET TABLESPACE archive", Route: planner.RouteRefuse, Reason: planner.ReasonTablespaceNotFound},
+		},
+	})
+
+	var out strings.Builder
+	require.NoError(t, writeDryRunText(&out, palette{}, report))
+	text := strings.Join(strings.Fields(out.String()), " ")
+	assert.Contains(t, text, `error[unsupported-statement]: refused — SET TABLESPACE archive names a tablespace the server does not have, and PostgreSQL refuses it`)
+	assert.Contains(t, text, "help: "+planner.TablespaceNotFoundHelp)
+	assert.Contains(t, text, onlineDDLReferenceURL+"#tablespace-not-found")
+}
+
 // A change that runs is still warned of when a trigger's function reads
 // the column it drops, since PostgreSQL lets the drop break the trigger,
 // and a trigger whose function cannot be checked is noted.

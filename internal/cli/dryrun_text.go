@@ -709,12 +709,11 @@ func refuseText(ps plan.Statement, r verdict.Reason) string {
 }
 
 // routeRefused reports whether r is the reason of the refusal the planner's
-// first refused operation is keyed on (plan.RouteRefusal), so that
+// refused operations are keyed on (plan.RoutedRefusal), so that
 // operation's decision explains it, as it does for insufficient-privileges
 // on a tablespace the role may not name.
 func routeRefused(ps plan.Statement, r verdict.Reason) bool {
-	reason := plan.FirstRefusedReason(ps.Decisions)
-	return reason != "" && plan.RouteRefusal(reason).Reason() == r
+	return plan.FirstRefusedReason(ps.Decisions) != "" && plan.RoutedRefusal(ps.Decisions).Reason() == r
 }
 
 // firstRefusal returns the first decision the planner refused — the same

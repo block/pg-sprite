@@ -889,7 +889,7 @@ func FromRouted(rs router.Statement) (Statement, error) {
 		// own; stamp the same typed reason the run path's refusal verdict
 		// reports, so a dry-run report and a run receipt for the same
 		// statement match on the typed field alone.
-		r := RouteRefusal(FirstRefusedReason(rs.Decisions))
+		r := RoutedRefusal(rs.Decisions)
 		st.Reason, st.Class, st.Owner = r.Reason(), r.Class(), r.Owner()
 		st.BlockingPassthroughEligible = new(verdict.AcceptedBlockingEligible(r))
 	}

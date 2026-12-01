@@ -75,7 +75,9 @@ func TestFactsFromExtractsStorage(t *testing.T) {
 // EXCLUSIVE for as long as it takes, so it routes to copy-and-swap. A
 // partitioned parent has no heap: the server records the tablespace as
 // the default for partitions created later, under a brief ACCESS EXCLUSIVE
-// on the parent alone, and moves no partition, so it is metadata-only.
+// on the parent alone, and moves no partition, so it is metadata-only. With
+// the tablespace unread the planner cannot tell whether the server accepts
+// the name, so it says so.
 func TestClassifySetTablespaceOnAPartitionedParentIsMetadataOnly(t *testing.T) {
 	const sql = "ALTER TABLE app.events SET TABLESPACE archive"
 
@@ -84,7 +86,7 @@ func TestClassifySetTablespaceOnAPartitionedParentIsMetadataOnly(t *testing.T) {
 	require.Len(t, parent.Decisions, 1)
 	assert.Equal(t, planner.RouteNative, parent.Decisions[0].Route)
 	assert.Equal(t, planner.ReasonMetadataOnly, parent.Decisions[0].Reason)
-	assert.False(t, parent.Decisions[0].Unverified)
+	assert.True(t, parent.Decisions[0].Unverified, "the tablespace was not read")
 	assert.Empty(t, parent.Decisions[0].SaferSQL, "the statement runs as written")
 
 	heap, err := planner.Classify(sql, planner.Facts{Storage: planner.StorageHeap})
@@ -99,19 +101,21 @@ func TestClassifySetTablespaceOnAPartitionedParentIsMetadataOnly(t *testing.T) {
 // anything: a name no tablespace has fails with SQLSTATE 42704, and one the
 // role holds no CREATE on, other than the database's default, with 42501.
 // On a partitioned parent, whose change is otherwise metadata-only, the
-// planner refuses both from the read; a usable or unread tablespace keeps
-// the metadata-only route. A heap's move routes to copy-and-swap whatever
+// planner refuses both from the read; a usable tablespace keeps the
+// metadata-only route, and an unread one keeps it marked unverified. A heap's move routes to copy-and-swap whatever
 // the tablespace.
 func TestClassifySetTablespaceOnAPartitionedParentRefusesATablespaceItCannotName(t *testing.T) {
 	const sql = "ALTER TABLE app.events SET TABLESPACE archive"
 	cases := map[preflight.TablespaceUse]struct {
-		route  planner.Route
-		reason planner.Reason
+		route      planner.Route
+		reason     planner.Reason
+		unverified bool
 	}{
-		preflight.TablespaceMissing:      {planner.RouteRefuse, planner.ReasonTablespaceNotFound},
-		preflight.TablespaceCreateDenied: {planner.RouteRefuse, planner.ReasonTablespaceCreateDenied},
-		preflight.TablespaceUsable:       {planner.RouteNative, planner.ReasonMetadataOnly},
-		preflight.TablespaceUnread:       {planner.RouteNative, planner.ReasonMetadataOnly},
+		preflight.TablespaceMissing:      {planner.RouteRefuse, planner.ReasonTablespaceNotFound, false},
+		preflight.TablespaceCreateDenied: {planner.RouteRefuse, planner.ReasonTablespaceCreateDenied, false},
+		preflight.TablespaceUsable:       {planner.RouteNative, planner.ReasonMetadataOnly, false},
+		preflight.TablespaceUnread:       {planner.RouteNative, planner.ReasonMetadataOnly, true},
+		preflight.TablespaceUse(255):     {planner.RouteNative, planner.ReasonMetadataOnly, true},
 	}
 	for use, want := range cases {
 		parent, err := planner.Classify(sql, planner.Facts{
@@ -122,7 +126,7 @@ func TestClassifySetTablespaceOnAPartitionedParentRefusesATablespaceItCannotName
 		require.Len(t, parent.Decisions, 1)
 		assert.Equal(t, want.route, parent.Decisions[0].Route, use)
 		assert.Equal(t, want.reason, parent.Decisions[0].Reason, use)
-		assert.False(t, parent.Decisions[0].Unverified, use)
+		assert.Equal(t, want.unverified, parent.Decisions[0].Unverified, use)
 	}
 
 	heap, err := planner.Classify(sql, planner.Facts{

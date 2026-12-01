@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -97,6 +98,12 @@ func TestMigrateSetTablespaceOnAPartitionedParentRefusesAMissingTablespace(t *te
 	assert.Equal(t, verdict.ClassEnvironmental, v.Class)
 	assert.Empty(t, v.ExecutedSQL, "nothing was executed")
 	assert.Equal(t, uint32(0), parentTablespace(t, pool, schema), "the parent still records the database's default")
+
+	// The server refuses the statement itself, the second oracle.
+	_, err = pool.Exec(t.Context(), sql)
+	var pgErr *pgconn.PgError
+	require.ErrorAs(t, err, &pgErr)
+	assert.Equal(t, "42704", pgErr.Code, "undefined_object")
 }
 
 // PostgreSQL refuses a SET TABLESPACE naming a tablespace the role holds no
@@ -179,6 +186,15 @@ func TestMigrateSetTablespaceOnAPartitionedParentChecksCreateOnTheTablespace(t *
 	assert.Equal(t, verdict.ClassEnvironmental, v.Class)
 	assert.Empty(t, v.ExecutedSQL, "nothing was executed")
 	assert.Equal(t, uint32(0), parentTablespace(t, pool, schema), "the parent still records the database's default")
+
+	// The server refuses the statement itself for the role.
+	rolePool, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: roleURL})
+	require.NoError(t, err)
+	t.Cleanup(rolePool.Close)
+	_, err = rolePool.Exec(t.Context(), denied)
+	var pgErr *pgconn.PgError
+	require.ErrorAs(t, err, &pgErr)
+	assert.Equal(t, "42501", pgErr.Code, "insufficient_privilege")
 
 	databaseDefault := fmt.Sprintf("ALTER TABLE %s.events SET TABLESPACE pg_default", schema)
 	report = dryRunPlan(t, roleURL, databaseDefault)
