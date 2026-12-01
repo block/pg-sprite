@@ -60,7 +60,9 @@ drops a column a view reads, which PostgreSQL refuses, and `dependent-policy`,
 `partition-key` are the same refusal for a column a row-level security policy, a trigger, a
 rewrite rule, a publication's column list or row filter, a generated column, or a partition key depends on. `not-null-without-default` is a refusal: the operation adds a `NOT NULL` column
 that nothing fills to a table with rows, which PostgreSQL refuses. `column-limit` is a refusal:
-the operation adds a column to a table that has no column number left. `cascading-drop` is a
+the operation adds a column to a table that has no column number left. `tablespace-not-found`
+and `tablespace-create-denied` are refusals: a `SET TABLESPACE` on a partitioned parent names a
+tablespace the server does not have, or one the role may not use. `cascading-drop` is a
 refusal as well:
 the drop's `CASCADE` would also drop objects outside the statement. `unsupported-operation` means the planner does not recognize the operation or
 knows no safe path for it. The exclusion-constraint carve-out above is a known full-scan cost
@@ -938,6 +940,37 @@ an inheritance child, make the copy inherit from the same parent. The plan names
 tables at the limit and the numbers the table has free in `decisions[].column_limit`,
 and the help offers adding fewer columns only when some are free. The planner reads the
 highest number from the catalog; the linter has no live facts and never reports it.
+
+### `tablespace-not-found`
+
+| Verdict | Lock | Scan / rewrite | Dry-run exit |
+|---|---|---|---|
+| refused — never executed | — | — | 2 |
+
+A `SET TABLESPACE` on a partitioned parent names a tablespace the server does not have.
+PostgreSQL looks the tablespace up before it changes anything and refuses the statement
+(`tablespace "…" does not exist`, SQLSTATE `42704`). The planner reads `pg_tablespace` by
+the name the statement gives and refuses the statement with class `environmental`: create
+the tablespace, or name one that exists, then re-plan. A `SET TABLESPACE` on a table with
+storage is `relocation` whatever it names, since its route refuses before anything runs
+anyway. The linter has no live facts and never reports it.
+
+### `tablespace-create-denied`
+
+| Verdict | Lock | Scan / rewrite | Dry-run exit |
+|---|---|---|---|
+| refused — never executed | — | — | 2 |
+
+A `SET TABLESPACE` on a partitioned parent names a tablespace the connected role holds no
+`CREATE` privilege on. PostgreSQL checks that privilege before it changes anything and
+refuses the statement (`permission denied for tablespace …`, SQLSTATE `42501`), except for
+the database's default tablespace, which every role may use without the grant. The
+planner asks the server the same question, `has_tablespace_privilege(tablespace, 'CREATE')`,
+which counts the roles the connected role inherits and passes a superuser, and skips it
+for the database's default tablespace as PostgreSQL does. The refusal carries reason
+`insufficient-privileges` and class `environmental`: grant `CREATE` on the tablespace to the
+role, or name the database's default tablespace, then re-plan. The linter has no live facts
+and never reports it.
 
 ### `cascading-drop`
 

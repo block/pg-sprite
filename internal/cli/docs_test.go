@@ -77,7 +77,7 @@ func TestCLIOutputExamplesMatchPipelineOutput(t *testing.T) {
 	raw, err := os.ReadFile(cliOutputExamplesDoc)
 	require.NoError(t, err)
 	blocks := regexp.MustCompile("(?s)```console\n\\$ pg-sprite [^\n]*--json\n(.*?)```").FindAllStringSubmatch(string(raw), -1)
-	require.Len(t, blocks, 24, "the doc publishes twenty-four captured --json outputs")
+	require.Len(t, blocks, 25, "the doc publishes twenty-five captured --json outputs")
 
 	// A live plan proves the added column against the server; a nullable
 	// column with no default is added in place, so the plan marks it
@@ -144,6 +144,30 @@ func TestCLIOutputExamplesMatchPipelineOutput(t *testing.T) {
 			"the shadow is dropped, its replication slot is dropped, and the checkpoint row is deleted; " +
 			"correct the data or the statement, then run it again, which starts from the beginning",
 		Abandoned: true,
+	}
+	// The partitioned data-fault verdict is the one
+	// TestMigrateReportsDuplicateRowsInAPartitionAsADataFault captures: a
+	// duplicate (id, created_at) in February stops the unique build there,
+	// and the detail is the migrate package's rendering of its typed field.
+	partitionedDataFault := verdict.Verdict{
+		Outcome:     verdict.OutcomeFailed,
+		Code:        string(executor.CodeDataFault),
+		SQLState:    "23505",
+		ServerError: `could not create unique index "events_id_uq_p16397"`,
+		Statement:   "CREATE UNIQUE INDEX events_id_uq ON public.events (id, created_at)",
+		Table:       "public.events",
+		Detail: `the rows of partition "public"."events_2026_02" violate index "public"."events_id_uq_p16397", ` +
+			"so its concurrent build failed and every rerun meets the same rows until they are corrected; " +
+			"the partitioned index build stopped there, leaving the index of public.events invalid, " +
+			"the partition indexes built before the stop in place, and the partitions after it not yet reached by this run, " +
+			`and "public"."events_id_uq_p16397" invalid on "public"."events_2026_02" — correct the rows, then run the same statement again: ` +
+			"it drops that invalid index, builds it again, and resumes from what it had built, " +
+			"and a later partition whose rows break the index stops it the same way",
+		PartitionedIndexFault: &verdict.PartitionedIndexFault{
+			Index:     `"public"."events_id_uq_p16397"`,
+			Partition: `"public"."events_2026_02"`,
+			Resumable: true,
+		},
 	}
 	// The mode-mismatch verdict is captured from a run: a --block-writes
 	// retype of orders stopped mid-copy, then run again without the flag.
@@ -320,7 +344,7 @@ func TestCLIOutputExamplesMatchPipelineOutput(t *testing.T) {
 	tunedRefused, ok := migrate.DesiredFileRefusal(tunedErr, accounts.Statements()[0].SQL())
 	require.True(t, ok, "a storage parameter difference is a desired-file refusal: %v", tunedErr)
 
-	want := []any{metadataOnly, saferIdiom, executed, acceptedBlocking, failedSequence, dataFault, modeMismatch, cutoverHolder, rewriteRequired,
+	want := []any{metadataOnly, saferIdiom, executed, acceptedBlocking, failedSequence, dataFault, partitionedDataFault, modeMismatch, cutoverHolder, rewriteRequired,
 		copyAndSwapRouted, executedViaCopyAndSwap, executedKeepingOld, backendUnavailable, partitionedBuild, partitionedBuilt, partitioned,
 		destructiveRefused, destructive, dropNote, lintReport, partitionsRefused, diff, typeFileRefused, tunedRefused}
 	for i, w := range want {
