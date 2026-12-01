@@ -1166,7 +1166,8 @@ lint:
 
 A script with no findings still closes with the summary; under `--json` it
 prints the empty report (`"findings": []`). `lint --desired` prints the same
-line for an admitted file.
+line for an admitted file. A script that holds no statement, such as one of comments
+alone, prints `<file> — no statements` instead.
 
 ```console
 $ pg-sprite lint /tmp/ok.sql

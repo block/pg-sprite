@@ -1000,7 +1000,7 @@ it is a property of the script, and `migrate` takes one statement at a time.
 
 | Verdict | Lock | Scan / rewrite | Lint exit |
 |---|---|---|---|
-| lint warning — runs, but blocks | the lock the earlier statement took, held until `COMMIT` | full validation scan under that lock | 2 |
+| lint warning — runs, but blocks | the lock the earlier statement took, held until `COMMIT` | full validation scan under that lock | 0 on its own; 2 for a script, whose `BEGIN` and `COMMIT` are error findings |
 
 A `VALIDATE CONSTRAINT` sits inside a transaction block the script opens with
 `BEGIN` or `START TRANSACTION`, after an earlier statement in the same block locked

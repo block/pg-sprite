@@ -31,6 +31,12 @@ func TestLintCleanScriptPrintsTheCleanSummary(t *testing.T) {
 	err = (&LintCmd{}).runLint(strings.NewReader("CREATE TABLE t (id int)"), &out)
 	require.NoError(t, err)
 	assert.Equal(t, "lint:\n  <stdin> — no findings\n", out.String())
+
+	// A script of comments alone checked nothing, and says so.
+	out.Reset()
+	err = (&LintCmd{}).runLint(strings.NewReader("-- nothing to change yet\n"), &out)
+	require.NoError(t, err)
+	assert.Equal(t, "lint:\n  <stdin> — no statements\n", out.String())
 }
 
 // Under --json a clean script prints the empty report, not nothing, so a
@@ -334,6 +340,8 @@ CREATE TABLE events_2026 PARTITION OF events FOR VALUES FROM ('2026-01-01') TO (
 			out.Reset()
 			err = (&LintCmd{Desired: true}).runLint(strings.NewReader(tc.file), &out)
 			require.ErrorIs(t, err, verdict.ErrRefused)
+			assert.Contains(t, out.String(), tc.statement, "text mode prints the refusal verdict")
+			assert.NotContains(t, out.String(), "no findings", "a refused file never reads as clean")
 		})
 	}
 

@@ -15,12 +15,17 @@ import (
 // summary. Display only — the JSON report is the machine contract; the
 // codes are the same typed values the JSON report carries. A clean report
 // prints the lint summary alone, so a run that checked something never
-// looks like one that did nothing.
-func writeLintText(out io.Writer, pal palette, name string, report lint.Report) error {
+// looks like one that did nothing; empty says the script held no statement
+// to check.
+func writeLintText(out io.Writer, pal palette, name string, report lint.Report, empty bool) error {
 	w := &stickyWriter{out: out, pal: pal}
 	if len(report.Findings) == 0 {
 		w.entry("lint:")
-		w.printf("  %s — no findings\n", name)
+		if empty {
+			w.printf("  %s — no statements\n", name)
+		} else {
+			w.printf("  %s — no findings\n", name)
+		}
 		return w.err
 	}
 	statement := 0

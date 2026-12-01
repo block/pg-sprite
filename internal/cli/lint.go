@@ -51,13 +51,28 @@ func (c *LintCmd) runLint(in io.Reader, out io.Writer) error {
 		if err := enc.Encode(report); err != nil {
 			return fmt.Errorf("write lint report: %w", err)
 		}
-	} else if err := writeLintText(out, c.palette(out), sourceName(c.Path), report); err != nil {
+	} else if err := c.writeScriptText(out, string(src), report); err != nil {
 		return err
 	}
 	if report.Errors > 0 {
 		return fmt.Errorf("%w: %w: %d", verdict.ErrRefused, ErrLintFindings, report.Errors)
 	}
 	return nil
+}
+
+// writeScriptText renders a script's report as text. A clean report of a
+// script that holds no statement, such as one of comments alone or an empty
+// file, says so, so a truncated file in a CI log never reads as checked.
+func (c *LintCmd) writeScriptText(out io.Writer, src string, report lint.Report) error {
+	empty := false
+	if len(report.Findings) == 0 {
+		stmts, err := statement.Split(src)
+		if err != nil {
+			return fmt.Errorf("count the script's statements: %w", err)
+		}
+		empty = len(stmts) == 0
+	}
+	return writeLintText(out, c.palette(out), sourceName(c.Path), report, empty)
 }
 
 // lintDesired checks a desired schema file offline with the file admission
@@ -78,7 +93,7 @@ func (c *LintCmd) lintDesired(out io.Writer, src string) error {
 		return desiredFileRefusal(out, c.palette(out), c.JSON, false, err, "")
 	}
 	if !c.JSON {
-		return writeLintText(out, c.palette(out), sourceName(c.Path), lint.EmptyReport())
+		return writeLintText(out, c.palette(out), sourceName(c.Path), lint.EmptyReport(), false)
 	}
 	enc := json.NewEncoder(out)
 	enc.SetIndent("", "  ")
