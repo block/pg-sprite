@@ -131,6 +131,46 @@ func TestDesiredRefusalOfALockedAddCarriesTheRetryCause(t *testing.T) {
 	assert.Contains(t, detail, "plan the change again once the lock is released")
 }
 
+// A desired-state plan whose first refused statement is a locked add and
+// whose later statement blocks the table carries no retry cause: planning
+// again once the lock is released would still meet the blocking statement,
+// so the refusal goes to the operator.
+func TestDesiredRefusalOfALockedAddBeforeABlockingStatementCarriesNoRetryCause(t *testing.T) {
+	sql := `ALTER TABLE app.accounts ADD COLUMN note text DEFAULT 'none'`
+	_, rs := routedAddColumn(t, sql, map[string]statement.AddColumnProof{"note": statement.AddColumnUnproven})
+	report := plan.Report{Statements: []plan.Statement{
+		{SQL: sql, Disposition: rs.Disposition, Decisions: rs.Decisions},
+		{SQL: `ALTER TABLE app.accounts ALTER COLUMN id TYPE text`, Disposition: router.DispositionRewriteRequired},
+	}}
+
+	r, detail, blocked := firstPlanRefusal(report, func(plan.Statement) bool { return false })
+
+	require.True(t, blocked)
+	assert.Equal(t, verdict.ReasonBackendUnavailable, r.Reason(), "the first refused statement still names the refusal")
+	assert.Equal(t, verdict.CauseNone, r.Cause())
+	assert.Equal(t, verdict.ClassCapabilityBoundary, r.Class())
+	assert.Contains(t, detail, "planned statement 1 (")
+}
+
+// A desired-state plan whose every refused statement is a locked add keeps
+// the retry cause: releasing the lock clears each of them.
+func TestDesiredRefusalOfTwoLockedAddsCarriesTheRetryCause(t *testing.T) {
+	first := `ALTER TABLE app.accounts ADD COLUMN note text DEFAULT 'none'`
+	_, rs1 := routedAddColumn(t, first, map[string]statement.AddColumnProof{"note": statement.AddColumnUnproven})
+	second := `ALTER TABLE app.accounts ADD COLUMN tag text DEFAULT 'none'`
+	_, rs2 := routedAddColumn(t, second, map[string]statement.AddColumnProof{"tag": statement.AddColumnUnproven})
+	report := plan.Report{Statements: []plan.Statement{
+		{SQL: first, Disposition: rs1.Disposition, Decisions: rs1.Decisions},
+		{SQL: second, Disposition: rs2.Disposition, Decisions: rs2.Decisions},
+	}}
+
+	r, _, blocked := firstPlanRefusal(report, func(plan.Statement) bool { return false })
+
+	require.True(t, blocked)
+	assert.Equal(t, verdict.CauseAddColumnProbeLocked, r.Cause())
+	assert.Equal(t, verdict.ClassEnvironmental, r.Class())
+}
+
 // A rewrite-required verdict's detail states the steps its guidance names,
 // in the suggest report's wording, and ends in the guidance code for the
 // operator to look up.

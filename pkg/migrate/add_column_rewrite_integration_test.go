@@ -90,7 +90,7 @@ func TestRunAddColumnFollowsTheProvenRewrite(t *testing.T) {
 // cause. Once the lock is released the same statement is proved
 // catalog-only and runs in place.
 func TestRunAddColumnRefusesAnUnprovenAddAsRetryable(t *testing.T) {
-	testutil.SkipOnSharedServer(t, "locks a system catalog, which needs a superuser and would stall every other test on a shared server")
+	testutil.SkipOnSharedServer(t, "locks a system catalog, which needs a superuser")
 	pool, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: testutil.NewDatabase(t, testutil.StartPostgres(t))})
 	require.NoError(t, err)
 	// Cleanups run last-registered first, so the holder's release below

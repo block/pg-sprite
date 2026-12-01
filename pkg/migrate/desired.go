@@ -922,16 +922,37 @@ func acceptedPlanRefusal(report plan.Report, lifted func(plan.Statement) bool) (
 
 // firstPlanRefusal is planRefusal's walk: the refusal of the first
 // non-executable statement lifted does not accept, and true, or false when
-// there is none.
+// there is none. The plan carries the probe-locked retry cause only when
+// every such statement does: a retry once the lock is released would meet
+// any other refusal again, so a plan with one is refused without the cause.
 func firstPlanRefusal(report plan.Report, lifted func(plan.Statement) bool) (verdict.Refusal, string, bool) {
 	for i, ps := range report.Statements {
 		if ps.Disposition == router.DispositionExecute || lifted(ps) {
 			continue
 		}
 		r, detail := statementRefusal(i, ps)
+		if r.Cause() == verdict.CauseAddColumnProbeLocked && laterRefusalOutlastsRetry(report.Statements[i+1:], lifted) {
+			return backendUnavailableRefusal(), fmt.Sprintf(
+				"planned statement %d (%s) could not be proven to run in place because its probe met another session's lock, and a later statement is refused for a reason that releasing the lock does not clear; nothing was executed",
+				i+1, ps.SQL), true
+		}
 		return r, detail, true
 	}
 	return verdict.Refusal{}, "", false
+}
+
+// laterRefusalOutlastsRetry reports whether any statement not lifted is
+// refused for a reason other than a column add's locked probe.
+func laterRefusalOutlastsRetry(statements []plan.Statement, lifted func(plan.Statement) bool) bool {
+	for i, ps := range statements {
+		if ps.Disposition == router.DispositionExecute || lifted(ps) {
+			continue
+		}
+		if r, _ := statementRefusal(i, ps); r.Cause() != verdict.CauseAddColumnProbeLocked {
+			return true
+		}
+	}
+	return false
 }
 
 // statementRefusal maps one non-executable planned statement, at position
