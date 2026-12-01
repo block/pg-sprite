@@ -23,12 +23,12 @@ type EnumType struct {
 
 // IntrospectEnumType reads the enum type schema.name and its labels in sort
 // order. The name is resolved by explicit qualification, never through the
-// search_path. A schema with no type of that name is refused with
-// [CauseEnumTypeMissing], and a type of that name that is not an enum (a
-// domain, a composite, a range, or a table's row type) with
-// [CauseEnumTypeKind]; both are [*UnsupportedChangeError] values, since
-// converging either one means creating or replacing a type, which a plan
-// never derives.
+// search_path. A schema with no type of that name is reported with
+// [CauseEnumTypeMissing], which a plan answers with [CreateEnumType]. A type
+// of that name that is not an enum (a domain, a composite, a range, or a
+// table's row type) is refused with [CauseEnumTypeKind], since converging it
+// means replacing a type, which a plan never derives. Both are
+// [*UnsupportedChangeError] values.
 func IntrospectEnumType(ctx context.Context, db *pgxpool.Pool, schema, name string) (EnumType, error) {
 	// INV: CO-9 — every catalog relation, function, operator, and type is
 	// pg_catalog-qualified, so a planted object on the session's
@@ -50,7 +50,7 @@ func IntrospectEnumType(ctx context.Context, db *pgxpool.Pool, schema, name stri
 	err := db.QueryRow(ctx, q, schema, name).Scan(&isEnum, &labels)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return EnumType{}, unsupported(CauseEnumTypeMissing,
-			"%w: enum type %s does not exist, and a plan never creates a type; create it with CREATE TYPE, then plan again",
+			"%w: enum type %s does not exist",
 			ErrUnsupportedChange, qualified)
 	}
 	if err != nil {
@@ -105,6 +105,25 @@ func DiffEnumType(live EnumType, desired statement.DesiredEnumType) ([]Change, e
 		changes = append(changes, Change{SQL: canonical, Kind: ChangeAddEnumValue})
 	}
 	return changes, nil
+}
+
+// CreateEnumType derives the statement that creates the desired enum type
+// in schema when the schema lacks it: one CREATE TYPE ... AS ENUM listing
+// the desired labels in declared order, schema-qualified, canonical, and
+// kind [ChangeCreateEnumType]. A new type is used by no table yet, so
+// creating it locks nothing a session already uses.
+func CreateEnumType(schema string, desired statement.DesiredEnumType) ([]Change, error) {
+	labels := desired.Labels()
+	quoted := make([]string, len(labels))
+	for i, label := range labels {
+		quoted[i] = quoteLiteral(label)
+	}
+	sql := "CREATE TYPE " + pgx.Identifier{schema, desired.Name()}.Sanitize() + " AS ENUM (" + strings.Join(quoted, ", ") + ")"
+	canonical, err := statement.Canonical(sql)
+	if err != nil {
+		return nil, fmt.Errorf("canonicalize derived statement %q: %w", sql, err)
+	}
+	return []Change{{SQL: canonical, Kind: ChangeCreateEnumType}}, nil
 }
 
 // liveLabelsKept refuses a desired label list that does not keep every live

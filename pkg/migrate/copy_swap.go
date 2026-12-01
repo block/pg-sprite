@@ -177,28 +177,41 @@ type CopySwapOptions struct {
 	// anything is read. The CLI sets it from --cutover-attempts.
 	CutoverLockAttempts int
 
-	// CutoverLockTimeout bounds each cutover attempt: how long it waits,
-	// outside the lock queue, for a reader or writer of the table to
-	// finish, and then how long its lock request may wait in the queue.
-	// Zero takes the default, three seconds. On an opened route a nonzero
-	// value below one millisecond, or not shorter than half the swap's
-	// thirty-second statement timeout, is refused before anything is read,
-	// whatever the statement routes to: the swap waits for the source's
-	// lock and the shadow's in one statement, so two waits must fit in
-	// it. The refusal is a plain error, like the other Options checks.
+	// LockTimeout is the lock_timeout of every step of the run that locks
+	// the table, its shadow, or the retained source; the operator's guide
+	// (docs/copy-and-swap.md, "Lock budget") lists the steps. The
+	// statements that run on the caller's pool instead (the preflight
+	// reads, the checkpoint table and row, the run's advisory locks, and
+	// CREATE PUBLICATION) take the pool's session lock_timeout, so a host
+	// builds its pool with the same value; the CLI does. A step outside the
+	// cutover whose lock a reader or writer holds past it stops the run
+	// with the server's lock_timeout error (SQLSTATE 55P03) wrapped in the
+	// returned error, leaving the checkpoint row for the next run to
+	// resume from. Zero keeps each step's default, three seconds. A
+	// nonzero Copier.LockTimeout still bounds the copy chunks instead,
+	// since Copier sizes the copy. On an opened route a nonzero value
+	// below one millisecond, or not shorter than half the steps'
+	// thirty-second statement timeout, is refused before anything is
+	// read, whatever the statement routes to: the swap waits for the
+	// source's lock and the shadow's in one statement, so two waits must
+	// fit in it, and a lock wait the statement timeout cuts short ends as
+	// a statement timeout, which the cutover does not retry. The refusal
+	// is a plain error, like the other Options checks.
 	//
-	// The two set the window a reader-blocked cutover stops in. A live
-	// run first waits outside the lock queue, with its stream still
-	// applied, for as long as all its attempts and the backoffs between
-	// them would take: CutoverLockAttempts times CutoverLockTimeout, plus
-	// half a second after the first attempt, one second after the second,
-	// and so on — twenty seconds with the defaults. A reader that holds
-	// the table past that window stops the run, with code
-	// budget-lock-exceeded and an *executor.LingeringHolderError naming the
-	// reader, before its row says cutover and before any lock is
-	// requested. The CLI sets it from --lock-timeout, the same lock budget
-	// every native step runs under.
-	CutoverLockTimeout time.Duration
+	// It also bounds each cutover attempt's wait outside the lock queue
+	// for a reader or writer of the table to finish, so with
+	// CutoverLockAttempts it sets the window a reader-blocked cutover
+	// stops in. A live run first waits outside the lock queue, with its
+	// stream still applied, for as long as all its attempts and the
+	// backoffs between them would take: CutoverLockAttempts times
+	// LockTimeout, plus half a second after the first attempt, one second
+	// after the second, and so on — twenty seconds with the defaults. A
+	// reader that holds the table past that window stops the run, with
+	// code budget-lock-exceeded and an *executor.LingeringHolderError
+	// naming the reader, before its row says cutover and before any lock
+	// is requested. The CLI sets it from --lock-timeout, the same lock
+	// budget every native step runs under.
+	LockTimeout time.Duration
 
 	// OnCheckpoint, when set, is the run's progress signal: it is called
 	// after every successful save of the checkpoint row with the row as
@@ -230,16 +243,16 @@ type CopySwapOptions struct {
 	OnCheckpoint func(ctx context.Context, cp checkpoint.Checkpoint) error
 }
 
-// validateCutover refuses cutover budgets the swap could not honour, naming
-// the field, before any database work: an attempt count outside one to
-// schemachange.MaxLockAttempts, and a lock timeout below PostgreSQL's
-// one-millisecond resolution or not shorter than half the swap's statement
-// timeout, since the swap waits for two locks in one statement and two
-// waits that overrun it end the run with no retry.
-// Zero takes each default. A closed route reads neither, so neither is
-// checked: a host that shares one lock timeout between its native budget
-// and the cutover is not refused a native statement over it.
-func (o CopySwapOptions) validateCutover() error {
+// validateLockBudgets refuses lock budgets the run could not honour,
+// naming the field, before any database work: a cutover attempt count
+// outside one to schemachange.MaxLockAttempts, and a lock timeout below
+// PostgreSQL's one-millisecond resolution or not shorter than half the
+// steps' statement timeout, since the swap waits for two locks in one
+// statement and two waits that overrun it end the run with no retry. Zero
+// takes each default. A closed route reads neither, so neither is checked:
+// a host that shares one lock timeout between its native budget and the
+// route is not refused a native statement over it.
+func (o CopySwapOptions) validateLockBudgets() error {
 	if !o.Enabled {
 		return nil
 	}
@@ -247,36 +260,46 @@ func (o CopySwapOptions) validateCutover() error {
 		return fmt.Errorf("migrate: Options.CopySwap.CutoverLockAttempts must be between 1 and %d, got %d; zero takes the default of five",
 			schemachange.MaxLockAttempts, o.CutoverLockAttempts)
 	}
-	if o.CutoverLockTimeout == 0 {
+	if o.LockTimeout == 0 {
 		return nil
 	}
-	if o.CutoverLockTimeout < time.Millisecond {
-		return fmt.Errorf("migrate: Options.CopySwap.CutoverLockTimeout must be at least 1ms, got %s; zero takes the default of %s",
-			o.CutoverLockTimeout, dbconn.DefaultLockTimeout)
+	if o.LockTimeout < time.Millisecond {
+		return fmt.Errorf("migrate: Options.CopySwap.LockTimeout must be at least 1ms, got %s; zero takes the default of %s",
+			o.LockTimeout, dbconn.DefaultLockTimeout)
 	}
-	if 2*o.CutoverLockTimeout >= dbconn.DefaultStatementTimeout {
-		return fmt.Errorf("migrate: Options.CopySwap.CutoverLockTimeout must be shorter than half the swap's %s statement timeout, since the swap waits for two locks in one statement; got %s",
-			dbconn.DefaultStatementTimeout, o.CutoverLockTimeout)
+	if 2*o.LockTimeout >= dbconn.DefaultStatementTimeout {
+		return fmt.Errorf("migrate: Options.CopySwap.LockTimeout must be shorter than half the run's %s statement timeout, since the swap waits for two locks in one statement; got %s",
+			dbconn.DefaultStatementTimeout, o.LockTimeout)
 	}
 	return nil
 }
 
 // runOptions is the Runner's policy for the route: the operator's two
-// choices, the host's sizing, slot-lag ceiling, cutover budgets, and
-// progress hook, and the one setting the route fixes — a done row from an
-// earlier run is replaced, since a second change on the table is the next
-// statement, not a rollback window. The catch-up's requeue warnings go to
-// the call's diagnostics logger.
+// choices, the host's sizing, slot-lag ceiling, lock budgets, and progress
+// hook, and the one setting the route fixes — a done row from an earlier
+// run is replaced, since a second change on the table is the next
+// statement, not a rollback window. LockTimeout reaches every step that
+// locks the table, its shadow, or the retained source; the copy chunks
+// keep a lock timeout the host set on Copier. The catch-up's requeue
+// warnings go to the call's diagnostics logger.
 func (o CopySwapOptions) runOptions(logger *slog.Logger) schemachange.RunOptions {
+	steps := schemachange.Options{LockTimeout: o.LockTimeout}
+	copierOpts := o.Copier
+	if copierOpts.LockTimeout == 0 {
+		copierOpts.LockTimeout = o.LockTimeout
+	}
 	return schemachange.RunOptions{
-		Copier:             o.Copier,
+		Shadow:             steps,
+		Copier:             copierOpts,
+		Checksum:           checksum.Options{LockTimeout: o.LockTimeout},
+		Applier:            applier.Options{LockTimeout: o.LockTimeout},
 		KeepOld:            o.KeepOld,
 		ReplaceDone:        true,
 		Restart:            o.Restart != "",
 		CheckpointInterval: o.CheckpointInterval,
 		Catchup:            applier.CatchupOptions{Logger: logger, SlotLagCeiling: o.SlotLagCeilingBytes},
 		Cutover: schemachange.CutoverOptions{
-			Options:      schemachange.Options{LockTimeout: o.CutoverLockTimeout},
+			Options:      steps,
 			LockAttempts: o.CutoverLockAttempts,
 		},
 		AfterCheckpoint: func(ctx context.Context, cp checkpoint.Checkpoint) error {

@@ -1,7 +1,6 @@
 package migrate
 
 import (
-	"context"
 	"testing"
 
 	"github.com/jackc/pgx/v5"
@@ -41,23 +40,9 @@ func TestRunFinishesACommittedSwapOnATightVolume(t *testing.T) {
 	first := f.options()
 	first.CopySwap.KeepOld = true
 	var holder pgx.Tx
-	first.CopySwap.OnCheckpoint = func(ctx context.Context, cp checkpoint.Checkpoint) error {
-		if cp.Phase != checkpoint.PhaseCutover {
-			return nil
-		}
-		tx, err := f.pool.Begin(context.WithoutCancel(ctx))
-		if err != nil {
-			return err
-		}
-		holder = tx
-		_, err = tx.Exec(ctx, `
-			SELECT 1
-			FROM pgsprite.pgsprite_checkpoint
-			FOR UPDATE`)
-		return err
-	}
+	first.CopySwap.OnCheckpoint = f.holdCheckpointRowAtCutover(t, &holder)
 	v, err := Run(t.Context(), f.pool, st, first)
-	require.Error(t, err, "the done save timed out on the held row")
+	requireDoneSaveTimedOut(t, err)
 	assert.Equal(t, verdict.OutcomeFailed, v.Outcome)
 	require.NotNil(t, holder)
 	require.NoError(t, holder.Rollback(t.Context()))

@@ -91,6 +91,22 @@ func AdmitPartitionedForeignKeyRequest(st statement.Statement, schema string, st
 	})
 }
 
+// AdmitOnlineAttachRequest is [AdmitRoutedSteps] for a statement routed to
+// the online attach, whose one step is the ATTACH PARTITION itself: it runs
+// the attach's own static admission, so a shape the attach does not take is
+// refused in the dry run as it is in the run. Everything the attach decides
+// from the catalog (the table, the DEFAULT partition, the bound's proof, and
+// what the parent requires of the table) is read under the attach's lock,
+// so a dry run does not claim it.
+func AdmitOnlineAttachRequest(st statement.Statement, schema string, steps []string) (verdict.Verdict, bool, error) {
+	return admitRouted(st, schema, steps, func(steps []string) error {
+		if len(steps) != 1 {
+			return fmt.Errorf("%w: the online attach runs one statement, got %d", executor.ErrInvariantViolation, len(steps))
+		}
+		return executor.AdmitAttachPartitionShape(steps[0])
+	})
+}
+
 // AdmitPartitionedForeignKeyCatalog is the catalog half of the partitioned
 // foreign key build's admission, for a statement
 // [AdmitPartitionedForeignKeyRequest] admitted, read from the live catalog
@@ -176,7 +192,7 @@ func AdmitCopySwapRoute(ctx context.Context, pool *pgxpool.Pool, st statement.St
 // host that plans through the library calls it with a pool from
 // pkg/dbconn. schema and the verdict, the boolean, and the
 // error mean what they mean for [AdmitRoutedSteps]: the boolean is true
-// when it refuses, the opposite sense of [AdmitPlanCopySwapPartitioning],
+// when it refuses, the opposite sense of [AdmitPlanCopySwapPreflight],
 // which follows [AdmitPlan].
 func AdmitCopySwapPartitioning(ctx context.Context, pool *pgxpool.Pool, st statement.Statement, schema string) (verdict.Verdict, bool, error) {
 	unqualified := st.Schema() == "" && st.Table() != ""

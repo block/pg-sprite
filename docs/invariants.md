@@ -861,7 +861,9 @@ for older transactions included, and `statement_timeout` the whole statement. Th
 cancelled wait leaves is a detach-pending partition, which the server keeps consistent (reads
 through the table leave it out, rows in its range are refused) and the executor detects from
 `pg_inherits.inhdetachpending` and finishes with `DETACH PARTITION ... FINALIZE` when the same
-statement runs again, so the bound costs a rerun rather than an unrecoverable state. *Enforced:* every DDL execution path in the
+statement runs again, so the bound costs a rerun rather than an unrecoverable state; a detach the
+server finished after its client went away leaves the partition a table of its own with the
+table's columns, which the rerun reports as `already_detached` without running anything, from catalog reads in one read-only snapshot that take no lock (`pkg/executor/detach_partition_done.go`; `TestRunSequenceReportsATableWithTheParentsColumnsAsAlreadyDetached`, `TestRunReportsAPartitionItDetachedAsAlreadyDetachedOnARerun`). *Enforced:* every DDL execution path in the
 native and copy-and-swap executors; before a native step, a create step that adds a foreign key, a table drop,
 an attach proof's `ADD` or `DROP` of its CHECK, or the online `ATTACH PARTITION` itself
 (`pkg/executor/attach_proof.go`, `pkg/executor/attach_partition.go`, and the flow that composes
@@ -896,7 +898,14 @@ timeouts and backoffs together, and stops before its row says `cutover` with
 `executor.LingeringHolderError` when a holder outlasts that
 (`pkg/schemachange/cutover_holder_wait.go`; `TestHolderWaitWindowIsTheCutoversWholeRetryWindow`,
 `TestRunnerStopsALiveCutoverWithoutQueueingWritesBehindAReader`,
-`TestRunnerCutsOverOnceAReaderEndsMidWait`); in `pkg/copier` and `pkg/checksum`, every statement on the caller's
+`TestRunnerCutsOverOnceAReaderEndsMidWait`); `pkg/migrate` hands a copy-and-swap run's one
+`CopySwapOptions.LockTimeout` (the CLI's `--lock-timeout`) to every step that locks the source,
+the shadow, or the retained source — the shadow build, the write fence, each copy, verification,
+and flush transaction, the gate, the inspections, each cutover attempt, and the old-table drop —
+and refuses one not shorter than half those steps' `statement_timeout` before anything is read, so a
+lowered budget bounds the old-table drop as it bounds the swap
+(`TestCopySwapLockTimeoutReachesEveryStep`,
+`TestCopyAndSwapOldTableDropGivesWayWithinTheRunsLockTimeout`); in `pkg/copier` and `pkg/checksum`, every statement on the caller's
 pool — chunk copy, resume clear, progress measurement, chunk cut, digest, repair — runs inside a
 transaction that sets its own `lock_timeout` and `statement_timeout` before reading, so a pool
 built without `pkg/dbconn`'s session defaults still bounds every lock wait (a cut queued behind
@@ -975,6 +984,20 @@ to another pass (it would validate that leaf under the locks), for a bounded num
 reads back that every leaf's adopted foreign key is the one its leaf step validated, under the
 same OID, rolling back with an invariant violation otherwise
 (`TestAddPartitionedForeignKeyParentStepLocks`, `TestAddPartitionedForeignKeyParentStepFailsClosed`).
+A commit on a server that waits for synchronous standbys holds the step's locks until a standby
+confirms it. PostgreSQL turns `statement_timeout` off before it finishes the transaction, so no
+server timeout ends the wait; a cancel ends it, but only after the commit is durable on the primary,
+so the change stands and may not have replicated. Therefore a native step, an accepted blocking step, a
+blocking index drop, a table drop, a row security change, and each cutover swap attempt read `synchronous_standby_names`,
+`synchronous_commit`, and `pg_stat_replication` in their own transaction before their first lock, and are
+refused with `executor.SynchronousStandbyMissingError` (`synchronous-standby-missing`) when fewer
+synchronous standbys are connected than each commit waits for, or when the role cannot see whether
+they are synchronous. The check is one sample taken before the first lock, so a standby that
+disconnects after it still leaves the commit waiting (`pkg/executor/sync_standby.go`;
+`TestExecuteNativeRefusesWhileSynchronousStandbyMissing`,
+`TestExecuteNativeRefusesWhenTheRoleCannotSeeTheStandby`,
+`TestExecuteNativeRunsWithSynchronousStandbyConnected`,
+`TestCutoverRefusesWhileSynchronousStandbyMissing`).
 *Source:* [design-principles](design-principles.md#correctness-and-safety), [mysql-vs-postgresql](mysql-vs-postgresql.md#why-ddl-is-dangerous-the-lock-queue);
 CIC exception from the validation review.
 
@@ -1259,7 +1282,8 @@ table between the read and the change's commit
 table since dropped refuses a create at the name
 (`TestRunReviewedCreateWithRowSecurityRefusesOverAStoppedRunOnADroppedTable`); and `AdmitStoppedRun`,
 `AdmitPlanStoppedRun`, and `AdmitRowSecurityStoppedRun` in the dry runs, which end in the
-refusal the apply gives. The row security executors read no row themselves: a host reaches them
+refusal the apply gives, beside `ResumesStoppedRun`, which reads the same row to plan the resume
+of the stopped statement and runs nothing. The row security executors read no row themselves: a host reaches them
 through the migrate doors. `ALTER TYPE ... ADD VALUE` is exempt: it locks no table and changes
 nothing in a table's model; and so is a reviewed plan's blocking drop of a partitioned table's
 index, since no copy-and-swap run can stop on a partitioned table.
@@ -1340,6 +1364,7 @@ attempt to reuse — and drops a slot the server created but did not describe us
 sessions of one database on one cluster, by `IDENTIFY_SYSTEM` against `pg_control_system()`,
 before any slot command or `START_REPLICATION`; `DropSlot` waits for a holder under the
 caller's context alone, reports a cut-off wait as an error and never as a drop, reports a drop only once the catalog no longer shows the slot,
+reading the catalog on the pool once more when that read fails and judging a drop the server ran whose replication connection then fails to close by the same read, so a slot the catalog no longer shows has its publication dropped as after a clean drop and the close's error returned as `ErrSlotDroppedConnectionNotClosed` (`TestDropSlotWhoseConnectionFailsToCloseDropsThePublicationToo`, `TestDropSlotConfirmsOnAFreshReadWhenTheFirstConfirmingReadFails`, `TestDropSlotWhoseConnectionFailsToCloseConfirmsOnAFreshRead`), while a refused drop or one whose wait the caller's context ended never carries it (`TestDropIdleSlotOfAHeldSlotWhoseConnectionFailsToCloseLeavesBoth`, `TestDropSlotEndedByItsContextWhoseConnectionFailsToCloseIsNotADrop`),
 drops only a slot `InspectSlot` reads as `Own` (the one ownership rule the drop and resume share; any read error refuses the drop, so the drop needs every function the inspection runs — `TestDropSlotRefusedWhenTheOwnershipReadFails`),
 drops only a publication of the shape `CreateSlot` makes, reports a publication it refuses or
 fails to drop once the slot is gone as `ErrSlotDroppedPublicationLeft` joined with the
@@ -1381,7 +1406,12 @@ the first failure and names the slot in `Failed`, a slot the drop took before it
 was refused listed in `Dropped` too
 (`TestReapOrphanSlotsReportsASlotDroppedBeforeItsPublicationWasRefused`) and a slot whose drop
 failed before it was gone never listed there
-(`TestReapOrphanSlotsWhoseDropFailsBeforeTheSlotIsGoneListsNothingDropped`); a database whose checkpoint table does not
+(`TestReapOrphanSlotsWhoseDropFailsBeforeTheSlotIsGoneListsNothingDropped`); a drop whose
+replication connection fails to close is listed in `Dropped`, publication dropped, with the
+close's error on `Unclosed`, and the pass goes on
+(`TestReapOrphanSlotsCarriesADropWhoseConnectionFailsToCloseOnToThePublication`), unless the
+catalog still shows a slot of the name, which stops the pass at it in `Failed` alone
+(`TestReapOrphanSlotsStopsAtASlotTheCatalogStillShowsAfterAFailedClose`); a database whose checkpoint table does not
 exist is refused with `ErrTableMissing` rather than read as all orphans; two reapers over one
 database take turns at each slot, the one that waited finding the slot gone;
 `Store.PreviewOrphanSlots` sorts the same reads by the same rule under no lock and drops
@@ -1671,12 +1701,15 @@ runs the same check so a resume of such a shadow stops before the copy
 target before the first step runs. `migrate --dry-run` reports the same shape refusals through
 `migrate.AdmitRoutedSteps`, a read-only surface of that admission rather than a second
 enforcement; the size guard and privilege preflight need live facts and stay the apply's.
-`migrate --dry-run` and `migrate --desired --dry-run` read the copy-and-swap shape refusal of a
-table in a partition or inheritance tree through `preflight.CheckCopySwapPartitioning`, which
-`migrate.AdmitCopySwapPartitioning` and `migrate.AdmitPlanCopySwapPartitioning` call: the
-same catalog facts and the same `CheckCopySwapShape` decision, minting no proof, so it too is a
-read-only surface rather than a second enforcement. Beside a copy-and-swap shape refusal of a
-live run, `migrate.Run` and the imperative dry run (`migrate.PreviewCopySwapEnvironment`)
+`migrate --alter --dry-run` runs the route's
+whole preflight, `schemachange.CheckCopySwap`, under the run's copy-and-swap options through
+`migrate.AdmitCopySwapPreflight`, and `migrate --desired --dry-run` runs it once against the
+live table, as `RunDesired`'s admission does, through `migrate.AdmitPlanCopySwapPreflight`;
+that preflight writes nothing (ST-6), and the proof it mints is discarded, so the run mints its
+own. Beside a copy-and-swap shape refusal of a
+live run, `migrate.Run` and the imperative dry run (`migrate.AdmitCopySwapPreflight`),
+and desired-state admission and its dry run (`previewCopySwapRunPlan`, which `RunDesired`'s
+admission and `migrate.AdmitPlanCopySwapPreflight` reach through the one `preflightCopySwapPlan`),
 list the logical-decoding facts `preflight.PreviewCopySwapEnvironment` reads from settings and
 the replication views, without the shape proof and without a lock on any relation, each marked
 `advisory`: it mints nothing and decides nothing, and `CheckCopySwapEnvironment` still decides

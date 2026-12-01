@@ -2,6 +2,7 @@ package migrate
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -38,7 +39,7 @@ func TestWithCopySwapEnvironmentPreviewAppendsAdvisories(t *testing.T) {
 		Setting:  preflight.CopySwapSettingWALLevel,
 		Detail:   "wal_level is replica",
 		NextStep: "set wal_level = logical",
-	}})
+	}}, copySwapOfflineRemedy)
 	require.NoError(t, err)
 	assert.Equal(t, verdict.Cause(preflight.CopySwapCauseTriggers), got.Cause)
 	assert.Equal(t, verdict.ClassCapabilityBoundary, got.Class)
@@ -48,7 +49,7 @@ func TestWithCopySwapEnvironmentPreviewAppendsAdvisories(t *testing.T) {
 			Cause:    verdict.Cause(preflight.CopySwapCauseLogicalDecodingUnavailable),
 			Class:    verdict.ClassEnvironmental,
 			Detail:   "wal_level is replica",
-			NextStep: "set wal_level = logical; " + copySwapPreviewNote,
+			NextStep: "set wal_level = logical, " + copySwapOfflineRemedy + "; " + copySwapPreviewNote,
 			Advisory: true,
 		},
 	}, got.Causes)
@@ -59,7 +60,7 @@ func TestWithCopySwapEnvironmentPreviewAppendsAdvisories(t *testing.T) {
 func TestWithCopySwapEnvironmentPreviewFailsClosedOnAnUnclassifiedCause(t *testing.T) {
 	_, err := withCopySwapEnvironmentPreview(triggersShapeRefusal(), []preflight.CopySwapEnvironmentAdvisory{{
 		Cause: preflight.CopySwapRefusalCause("copy-and-swap-not-a-cause"),
-	}})
+	}}, copySwapOfflineRemedy)
 	require.ErrorIs(t, err, executor.ErrInvariantViolation)
 }
 
@@ -115,4 +116,76 @@ func TestPreviewCopySwapEnvironmentNeedsTheResolvedSchemaForAnUnqualifiedTarget(
 	require.NoError(t, err)
 	_, err = PreviewCopySwapEnvironment(t.Context(), nil, st, "", triggersShapeRefusal(), false)
 	require.ErrorIs(t, err, errAdmissionSchemaUnknown)
+}
+
+// A desired-state plan refused for its shape keeps that refusal when the
+// preview cannot read the server: the result's cause and shape causes stand,
+// no advisory is added, and the detail says the preview could not be read
+// and still ends in the plan refusal's "nothing was executed". The pool's
+// context is cancelled, so the read fails without reaching any server.
+func TestPreviewCopySwapRunPlanKeepsTheShapeRefusalWhenThePreviewCannotRead(t *testing.T) {
+	pool, err := pgxpool.New(t.Context(), "postgres://pgsprite@127.0.0.1:1/none")
+	require.NoError(t, err)
+	t.Cleanup(pool.Close)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	shapeErr := &preflight.UnsupportedCopySwapShapeError{
+		Cause:  preflight.CopySwapCauseTriggers,
+		Detail: "the table has a trigger",
+		Causes: []preflight.CopySwapShapeCause{
+			{Cause: preflight.CopySwapCauseTriggers, Detail: "the table has a trigger", NextStep: "drop the trigger"},
+		},
+	}
+	r, detail, err := classifyCopySwapPreflight(shapeErr)
+	require.NoError(t, err)
+	refusal, err := refuseCopySwapPlan(ledgerRetype(), 0, shapeErr, r, detail)
+	require.NoError(t, err)
+
+	got, err := previewCopySwapRunPlan(ctx, pool, refusal, ledgerRetype(), 0, detail, true)
+	require.NoError(t, err)
+	assert.Equal(t, verdict.OutcomeRefused, got.Outcome)
+	assert.Equal(t, verdict.Cause(preflight.CopySwapCauseTriggers), got.Cause)
+	assert.Equal(t, []verdict.RefusalCause{{
+		Cause:    verdict.Cause(preflight.CopySwapCauseTriggers),
+		Class:    verdict.ClassCapabilityBoundary,
+		Detail:   "the table has a trigger",
+		NextStep: "drop the trigger",
+	}}, got.Causes)
+	assert.Contains(t, got.Detail, "the preview of the environment check could not be read")
+	assert.True(t, strings.HasSuffix(got.Detail, "; nothing was executed"), got.Detail)
+}
+
+// A refusal that is not for the table's shape lists no causes, so it is
+// returned as it is and the nil pool is never read.
+func TestPreviewCopySwapRunPlanPreviewsNothingForANonShapeRefusal(t *testing.T) {
+	envErr := &preflight.CopySwapEnvironmentError{
+		Cause:  preflight.CopySwapCauseDiskHeadroom,
+		Detail: "free disk is below the shadow's estimate",
+	}
+	r, detail, err := classifyCopySwapPreflight(envErr)
+	require.NoError(t, err)
+	refusal, err := refuseCopySwapPlan(ledgerRetype(), 0, envErr, r, detail)
+	require.NoError(t, err)
+
+	got, err := previewCopySwapRunPlan(t.Context(), nil, refusal, ledgerRetype(), 0, detail, true)
+	require.NoError(t, err)
+	assert.Equal(t, refusal, got)
+}
+
+// A run that decodes no WAL needs none of the previewed facts, so a shape
+// refusal is returned as it is and the nil pool is never read.
+func TestPreviewCopySwapRunPlanPreviewsNothingForARunThatDecodesNoWAL(t *testing.T) {
+	shapeErr := &preflight.UnsupportedCopySwapShapeError{
+		Cause:  preflight.CopySwapCauseTriggers,
+		Detail: "the table has a trigger",
+		Causes: []preflight.CopySwapShapeCause{{Cause: preflight.CopySwapCauseTriggers, Detail: "the table has a trigger"}},
+	}
+	r, detail, err := classifyCopySwapPreflight(shapeErr)
+	require.NoError(t, err)
+	refusal, err := refuseCopySwapPlan(ledgerRetype(), 0, shapeErr, r, detail)
+	require.NoError(t, err)
+
+	got, err := previewCopySwapRunPlan(t.Context(), nil, refusal, ledgerRetype(), 0, detail, false)
+	require.NoError(t, err)
+	assert.Equal(t, refusal, got)
 }

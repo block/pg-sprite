@@ -126,6 +126,15 @@ const (
 	// *dbconn.TableLockHeldError beside it names the holder. It clears when
 	// the holder ends, so it is not permanent.
 	CodeTableLockHeld Code = "table-lock-held"
+	// CodeSynchronousStandbyMissing: the server waits for synchronous
+	// standbys on every commit and fewer are connected than it needs, or
+	// this role cannot see whether they are, so a step that takes a lock
+	// reads wait on was refused before it took the lock: its commit would
+	// hold the lock until a standby returns. Nothing was executed. The
+	// *SynchronousStandbyMissingError beside it names the setting and the
+	// counts. It clears when the standby returns, or once the role can see
+	// the standbys, so it is not permanent.
+	CodeSynchronousStandbyMissing Code = "synchronous-standby-missing"
 	// CodePartitionedForeignKeyNameTaken: the name a partitioned table's
 	// foreign key needs on a partition is held by another constraint; the
 	// occupant is left for an operator.
@@ -422,6 +431,12 @@ const (
 	// planning; nothing was added. Plan again against the catalog as it
 	// stands.
 	CodeEnumNeighborMissing Code = "enum-neighbor-missing"
+	// CodeEnumTypeCreateMismatch: a CREATE TYPE ... AS ENUM did not create,
+	// in its own transaction, the enum type the engine proved absent with
+	// the statement's labels and the expected owner; the attempt rolled
+	// back and nothing was created. Plan again against the catalog as it
+	// stands.
+	CodeEnumTypeCreateMismatch Code = "enum-type-create-mismatch"
 	// CodeTableNotFound: the statement's qualified table does not exist.
 	CodeTableNotFound Code = "table-not-found"
 	// CodeDataFault: the server rejected the table's rows as the statement
@@ -493,6 +508,7 @@ func Codes() []Code {
 		CodeUniqueIndexPartitionKey,
 		CodeTableLockUnconfirmed,
 		CodeTableLockHeld,
+		CodeSynchronousStandbyMissing,
 		CodePartitionedForeignKeyNameTaken,
 		CodePartitionedForeignKeyConflict,
 		CodePartitionedForeignKeyReferencedTable,
@@ -562,6 +578,7 @@ func Codes() []Code {
 		CodeEnumTypeDrift,
 		CodeEnumLabelExists,
 		CodeEnumNeighborMissing,
+		CodeEnumTypeCreateMismatch,
 		CodeTableNotFound,
 		CodeDataFault,
 		CodeResourceExhausted,
@@ -654,6 +671,7 @@ func (c Code) Permanent() bool {
 		CodeEnumTypeDrift,
 		CodeEnumLabelExists,
 		CodeEnumNeighborMissing,
+		CodeEnumTypeCreateMismatch,
 		CodeTableNotFound,
 		CodeDataFault,
 		CodeResourceExhausted,
@@ -706,6 +724,9 @@ func OutcomeCode(err error) Code {
 	}
 	if _, ok := errors.AsType[*DropOutcomeUnknownError](err); ok {
 		return CodeDropOutcomeUnknown
+	}
+	if standbyErr, ok := errors.AsType[*SynchronousStandbyMissingError](err); ok {
+		return standbyErr.Code()
 	}
 	return sentinelCode(err)
 }
@@ -908,6 +929,8 @@ func sentinelCode(err error) Code {
 		return CodeEnumLabelExists
 	case errors.Is(err, ErrEnumNeighborMissing):
 		return CodeEnumNeighborMissing
+	case errors.Is(err, ErrEnumTypeCreateMismatch):
+		return CodeEnumTypeCreateMismatch
 	case errors.Is(err, ErrTableNotFound):
 		return CodeTableNotFound
 	default:
