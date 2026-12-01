@@ -1,6 +1,9 @@
 package schemadiff
 
-import "fmt"
+import (
+	"encoding/json"
+	"fmt"
+)
 
 // AdvisoryKind classifies an observation the diff made but could not turn
 // into a change, so a consumer can act on it without parsing prose.
@@ -71,6 +74,26 @@ type Advisory struct {
 	// Label is the live enum label an enum-label-kept observation is
 	// about.
 	Label string `json:"label,omitempty"`
+}
+
+// MarshalJSON writes label on every enum-label-kept advisory, the empty label
+// PostgreSQL accepts included, since the label is what the observation is
+// about, and leaves it off the invalid-index kinds.
+func (a Advisory) MarshalJSON() ([]byte, error) {
+	type wire struct {
+		Kind  AdvisoryKind `json:"kind"`
+		Index string       `json:"index,omitempty"`
+		Label *string      `json:"label,omitempty"`
+	}
+	w := wire{Kind: a.Kind, Index: a.Index}
+	if a.Kind == AdvisoryEnumLabelKept {
+		w.Label = &a.Label
+	}
+	raw, err := json.Marshal(w)
+	if err != nil {
+		return nil, fmt.Errorf("encode %s advisory: %w", a.Kind, err)
+	}
+	return raw, nil
 }
 
 // Subject renders what the advisory is about for an operator: the index by

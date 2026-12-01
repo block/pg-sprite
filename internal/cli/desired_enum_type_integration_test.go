@@ -109,6 +109,29 @@ func TestDesiredEnumTypeFileKeepsADroppedLabel(t *testing.T) {
 	assert.Equal(t, []string{"new", "paid", "shipped"}, live.Labels, "diff changes nothing")
 }
 
+// A live enum type can hold the empty label, which PostgreSQL accepts when
+// the type is created directly. A file that no longer lists it keeps it,
+// and the JSON advisory still names the label it is about.
+func TestDesiredEnumTypeFileKeepsAnEmptyLabel(t *testing.T) {
+	url := testutil.StartPostgres(t)
+	pool, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: url})
+	require.NoError(t, err)
+	t.Cleanup(pool.Close)
+	schema := testutil.NewSchema(t, pool)
+	_, err = pool.Exec(t.Context(), fmt.Sprintf(`CREATE TYPE %s.order_status AS ENUM ('', 'paid')`, schema))
+	require.NoError(t, err)
+
+	diff := newDiffCmd(t, url, schema, "CREATE TYPE order_status AS ENUM ('paid');\n")
+	diff.JSON = true
+	var out strings.Builder
+	require.NoError(t, diff.run(t.Context(), &out))
+	var report plan.Report
+	require.NoError(t, json.Unmarshal([]byte(out.String()), &report), out.String())
+	assert.Empty(t, report.Statements)
+	assert.Equal(t, []schemadiff.Advisory{{Kind: schemadiff.AdvisoryEnumLabelKept, Label: ""}}, report.Advisories)
+	assert.Contains(t, out.String(), `"label": ""`, "the advisory names the empty label")
+}
+
 // An enum type file that lists a new label in place of a live one is
 // refused by diff and by migrate --desired with the refusal verdict and
 // exit 2, classed for the operator who renames the label directly, and

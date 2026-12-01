@@ -1,6 +1,7 @@
 package schemadiff
 
 import (
+	"encoding/json"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -105,4 +106,25 @@ func TestAdvisoryKindDescriptions(t *testing.T) {
 		assert.NotEqual(t, string(k), k.Description(), "kind %q has no description", k)
 	}
 	assert.Equal(t, "no-such-kind", AdvisoryKind("no-such-kind").Description())
+}
+
+// An enum-label-kept advisory always carries its label, the empty label
+// PostgreSQL accepts included, so a consumer never reads a label-less
+// observation about a label. An invalid-index advisory carries no label.
+func TestAdvisoryJSONCarriesTheEnumLabelEvenWhenEmpty(t *testing.T) {
+	for _, tc := range []struct {
+		advisory Advisory
+		want     string
+	}{
+		{Advisory{Kind: AdvisoryEnumLabelKept, Label: ""}, `{"kind":"enum-label-kept","label":""}`},
+		{Advisory{Kind: AdvisoryEnumLabelKept, Label: "paid"}, `{"kind":"enum-label-kept","label":"paid"}`},
+		{Advisory{Kind: AdvisoryInvalidIndexRebuild, Index: "orders_email_idx"}, `{"kind":"invalid-index-rebuild","index":"orders_email_idx"}`},
+	} {
+		raw, err := json.Marshal(tc.advisory)
+		require.NoError(t, err)
+		assert.JSONEq(t, tc.want, string(raw))
+		var back Advisory
+		require.NoError(t, json.Unmarshal(raw, &back))
+		assert.Equal(t, tc.advisory, back, "the advisory round-trips")
+	}
 }

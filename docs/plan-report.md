@@ -106,7 +106,7 @@ consumer rendering either into a shared surface must clamp and escape them.
 |---|---|---|---|
 | `kind` | string | always | What the diff observed and what completes the plan (see Advisory kinds). Automation branches on this, never on prose. |
 | `index` | string | `invalid-index-rebuild`, `invalid-index-undeclared` | The live index the observation is about. A catalog identifier — clamp and escape it before rendering into a shared surface. |
-| `label` | string | `enum-label-kept` | The live enum label the observation is about, as stored. A label is any text up to 63 bytes — clamp and escape it before rendering into a shared surface. |
+| `label` | string | `enum-label-kept`, even when the label is empty | The live enum label the observation is about, as stored. A label is any text up to 63 bytes — clamp and escape it before rendering into a shared surface. |
 
 ## Statement fields
 
