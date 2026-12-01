@@ -453,7 +453,12 @@ const (
 	// *InvalidIndexError whose Recoverable is false and whose Cleanup
 	// still says what it left: its own invalid index occupies the name,
 	// so correct the rows, drop the leftover concurrently, and run the
-	// change again.
+	// change again. Any other native step reports it when the server's
+	// class 22 or 23 error names the table it stopped on, outside
+	// pg_catalog — SET NOT NULL's or a CHECK's VALIDATE CONSTRAINT over rows
+	// it rejects, a foreign key's over orphan rows. The steps before the
+	// failed one stay committed, as for any failed step, so correct the
+	// rows and resume as the sequence's partial-failure contract says.
 	CodeDataFault Code = "data-fault"
 	// CodeResourceExhausted: a concurrent index build failed because the
 	// server ran out of a resource or hit a configured limit (SQLSTATE class
@@ -933,6 +938,11 @@ func sentinelCode(err error) Code {
 		return CodeEnumTypeCreateMismatch
 	case errors.Is(err, ErrTableNotFound):
 		return CodeTableNotFound
+	case isRelationRowFault(err):
+		// A native step the server stopped on the table's rows, such as
+		// SET NOT NULL's validation over null rows: every rerun meets the
+		// same rows, so it is the permanent data-fault, not the fallback.
+		return CodeDataFault
 	default:
 		return CodeExecutionFailed
 	}

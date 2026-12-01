@@ -1501,10 +1501,23 @@ data or the statement, then run it with `--restart`; the corrected run builds it
 the source as it now is. An adapter tells the two data-fault outcomes apart by the verdict's
 `abandoned` field, not by the detail's wording: `code: data-fault` with `abandoned: true` is
 rerun as written; `code: data-fault` without it is rerun with `--restart`. A `data-fault`
-verdict that carries `failed_step` is not a copy-and-swap run at all but a native concurrent
-index build that failed on the rows (duplicate values under a unique index): there is no run
-to restart, and the build's own invalid index is the leftover to drop once the rows are
-corrected ([runbook](invalid-index-recovery.md#a-build-that-failed-on-its-rows-data-fault)). A
+verdict that carries `failed_step` is not a copy-and-swap run at all but a native-path step
+that failed on the rows: there is no run to restart, and `--restart` does not apply. Fix the
+data, then rerun. For a concurrent index build (duplicate values under a unique index), the
+build's own invalid index is the leftover to drop once the rows are corrected
+([runbook](invalid-index-recovery.md#a-build-that-failed-on-its-rows-data-fault)). For any
+other step — `SET NOT NULL` whose `VALIDATE CONSTRAINT` meets null rows, a `CHECK` or foreign
+key whose validation meets rows that break it — `sqlstate` carries the server's code
+(`23514`, `23503`), `failed_step` and `failed_step_sql` name the step, and `executed_sql` lists
+the steps before it, which stay committed; the rerun follows the planner sequence's
+partial-failure contract ([the committed prefix](execution-model.md#the-committed-prefix)):
+a `SET NOT NULL` runs again as written and takes up the `CHECK` its earlier run left, while an
+`ADD CONSTRAINT` whose `NOT VALID` step committed is finished by running `failed_step_sql`,
+since the original statement now meets the existing constraint. The code is permanent, so
+an adapter that retries every code that is not permanent never retries it against the same
+rows. A forced single attempt
+(`forced: true`) that fails on the rows reports the same code without `failed_step`, and the
+same remedy. A
 `data-fault` verdict from a partitioned table's index build carries neither `abandoned` nor
 `failed_step`, and it is not a copy-and-swap run either: there is no run to restart. When
 the run proved the invalid index the build left its own, the detail names it and the

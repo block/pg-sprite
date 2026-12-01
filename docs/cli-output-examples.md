@@ -68,7 +68,7 @@ ends in the run's own `copy-and-swap-refused` verdict, writing nothing. The JSON
   - [Safer-sequence substitution (`safer-idiom`) — exit 0](#safer-sequence-substitution-safer-idiom--exit-0)
   - [Real execution — exit 0](#real-execution--exit-0)
   - [Accepted blocking refusal (`index-statement`) — exit 3](#accepted-blocking-refusal-index-statement--exit-3)
-  - [Failed mid-sequence (`execution-failed`) — exit 1](#failed-mid-sequence-execution-failed--exit-1)
+  - [Failed mid-sequence (`data-fault`) — exit 1](#failed-mid-sequence-data-fault--exit-1)
   - [Data fault in a copy-and-swap run (`data-fault`) — exit 1](#data-fault-in-a-copy-and-swap-run-data-fault--exit-1)
   - [Refused: the table changed under a stopped copy-and-swap run (`resume-source-changed`) — exit 2](#refused-the-table-changed-under-a-stopped-copy-and-swap-run-resume-source-changed--exit-2)
   - [A reader held the table through the cutover (`budget-lock-exceeded`) — exit 1](#a-reader-held-the-table-through-the-cutover-budget-lock-exceeded--exit-1)
@@ -351,12 +351,15 @@ $ pg-sprite migrate --alter 'DROP INDEX public.users_email_idx' --accept-blockin
 }
 ```
 
-### Failed mid-sequence (`execution-failed`) — exit 1
+### Failed mid-sequence (`data-fault`) — exit 1
 
 Exit 1 means execution started and PostgreSQL refused a step, or the command
 stopped before anything ran. Here the safer sequence for a `CHECK` constraint
 adds it `NOT VALID`, which commits, and then fails to validate it because a
-row has an upper-case email. The verdict on stdout names the failed step, the
+row has an upper-case email. The server's error names the table whose rows
+it rejected, so the code is `data-fault`, which is permanent: running the
+same step again meets the same row until it is corrected. A step that fails
+any other way is `execution-failed`. The verdict on stdout names the failed step, the
 committed prefix that remains (`executed_sql`), and the PostgreSQL error that
 stopped it (`sqlstate` and `server_error`, the error's primary message). The
 DETAIL line is left out, but the primary message of a data fault (SQLSTATE
@@ -372,7 +375,7 @@ step (`failed_step_sql`) to finish. Do not rerun the original
 $ pg-sprite migrate --alter 'ALTER TABLE users ADD CONSTRAINT users_email_lower CHECK (email = lower(email))' --json
 {
   "outcome": "failed",
-  "code": "execution-failed",
+  "code": "data-fault",
   "sqlstate": "23514",
   "server_error": "check constraint \"users_email_lower\" of relation \"users\" is violated by some row",
   "failed_step": 2,
