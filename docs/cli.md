@@ -37,7 +37,9 @@ of every copy-and-swap step that locks the table, its shadow, or the old table
 (the shadow build, the write fence, the copy, the verification, the cutover
 attempts, the drop of the old table), and with `--copy-and-swap` must be
 shorter than 15s, half those steps' own 30s `statement_timeout`, since the swap
-waits for two locks in one statement. The two long steps have budgets of their
+waits for two locks in one statement. `discard`'s shadow drop (of a standing or
+a gone table) and fence removal wait for one lock each, so there it must be
+shorter than their 30s `statement_timeout`. The two long steps have budgets of their
 own, which `--statement-timeout` does not extend: a concurrent index build
 (`--index-build-timeout`, 30m) and a `VALIDATE CONSTRAINT`
 (`--validate-timeout`, 30m). For TLS, pass a CA bundle with `--ca-cert` (or
@@ -110,9 +112,13 @@ lint:
   /home/dev/shop/changes.sql — 2 findings, 0 errors, 2 warnings
 ```
 
-`lint` reads only the text, so it runs in any CI job. It exits 1 when a file
-has error-severity findings, the statements pg-sprite would refuse; warnings
-alone exit 0. A desired schema file is not a script: check it with
+`lint` reads only the text, so it runs in any CI job. It exits 2, the refusal
+code every command shares, when a file has error-severity findings, the
+statements pg-sprite would refuse; warnings alone exit 0, and a clean file
+still closes with the `lint:` summary, `<file> — no findings`, or `<file> — no
+statements` for a file with none to check. A missing or unparsable file exits 1, so a
+gate can tell a refused script from a broken job. Earlier releases exited 1 for error
+findings too, so a gate that tests for exit 1 must test for 2, or for any nonzero exit. A desired schema file is not a script: check it with
 `lint --desired` (see [Manage tables from schema files](#manage-tables-from-schema-files)). Each code is listed in the [lint report contract](lint-report.md).
 
 ### Get the safer form
@@ -333,9 +339,10 @@ statement 1:
   ALTER TABLE orders ALTER COLUMN user_id TYPE bigint;
 
 note[type-rewrite]:
-  ALTER COLUMN user_id TYPE int8 — converting or checking every row for
-  the column's type forces a full table rewrite under an exclusive lock
-  that blocks reads and writes
+  ALTER COLUMN user_id TYPE int8 — the column's new type forces a full
+  table rewrite, or a rebuild of every index on the column (every
+  partition's, on a partitioned table), under an exclusive lock that blocks
+  reads and writes
 
 note:
   pg-sprite will run it as a copy-and-swap: build a shadow table with the
@@ -406,9 +413,10 @@ Without `--copy-and-swap` the same command is refused with
 carry is refused the same way, with every shape the table has listed in one
 refusal (`causes` in `--json`), each with the objects behind it and what to do
 next; `migrate --desired --json` carries the same `causes` on a plan it refuses
-whole for the table's shape. A live run refused for its shape also lists the
-server settings it would be refused for once the shape passes, such as
-`wal_level`, marked `"advisory": true`
+whole for the table's shape. A live run refused for its shape, and a
+`migrate --desired` plan refused for it, also list the server settings the run
+would be refused for once the shape passes, such as `wal_level`, marked
+`"advisory": true`
 ([copy-and-swap.md](copy-and-swap.md#what-each-run-needs)).
 A live run needs `wal_level=logical`;
 `--block-writes SCHEMA.TABLE` runs without it by blocking the table's writes
@@ -436,7 +444,7 @@ refused (copy-and-swap-refused)
 
 The swap never queues its lock behind a reader or writer: a transaction that
 holds the table through the cutover stops the run
-(`code: budget-lock-exceeded`), with nothing swapped, after about
+(`code: budget-lock-exceeded`, with `attempts` saying how many ran), with nothing swapped, after about
 `--cutover-attempts` (5) times `--lock-timeout` (3s) plus a backoff between
 attempts, 20s by default; `--cutover-attempts 2 --lock-timeout 1s` gives way
 after 2.5s, and the largest budget allowed, 10 attempts with `--lock-timeout`
@@ -539,6 +547,18 @@ plan:
 
 fingerprint:
   sha256:6f0c1d52e9b3a7a48d1e5c0b92f4a7d3e8c6b1a09d2f7e4c3b5a8d6e1f0c9b2a
+
+diff:
+  nothing was executed
+
+sql:
+  re-run with --sql to print the plan as an executable SQL script
+
+apply:
+  pg-sprite migrate --schema public --desired schema/orders.sql --expect-fingerprint sha256:6f0c1d52e9b3a7a48d1e5c0b92f4a7d3e8c6b1a09d2f7e4c3b5a8d6e1f0c9b2a
+  runs the plan in order, refusing blocking forms and substituting safer
+  online sequences, then plans again to confirm nothing is left; the pin
+  refuses, executing nothing, a plan that changed since this review
 ```
 
 `diff` changes nothing: it builds the file in a scratch schema inside a
@@ -547,10 +567,26 @@ transaction it always rolls back, and compares that with the live table.
 [execute-and-introspect.md](execute-and-introspect.md) explains why it asks
 PostgreSQL rather than parsing the file itself.
 
+`migrate --desired schema/orders.sql --dry-run` prints the same report, closed
+by `dry-run:` instead of `diff:`. The `apply:` line is the command that runs
+the reviewed plan, with the file and schema flags you passed. It names the
+file by its absolute path, so the line runs from any directory, and quotes
+each word for a POSIX shell (sh, bash, zsh). It carries no connection flags,
+so pass the ones you used again: `--url` and `--ca-cert`, unless they come
+from `PGSPRITE_URL` and `PGSPRITE_CA_CERT`, and `--lock-timeout` and
+`--statement-timeout`, which otherwise take their defaults. A plan that
+drops something also needs `--allow-destructive`, and one that routes a
+statement to copy-and-swap also needs `--copy-and-swap` and `--free-disk`;
+the report names those flags rather than adding them to the command. A plan
+that does both is refused by every run, so the report ends in that refusal
+instead of a command: make the drop alone first, then the other change. A dry
+run that already took `--copy-and-swap` and ran the route's preflight ends in
+`re-run without --dry-run` instead, since its own command line is the run.
+
 ### Apply the file
 
 ```console
-$ pg-sprite migrate --desired schema/orders.sql
+$ pg-sprite migrate --schema public --desired schema/orders.sql --expect-fingerprint sha256:6f0c1d52e9b3a7a48d1e5c0b92f4a7d3e8c6b1a09d2f7e4c3b5a8d6e1f0c9b2a
 executed natively
   table:     public.orders
   statement: ALTER TABLE public.orders ADD COLUMN status text DEFAULT ('new'::text) NOT NULL
@@ -558,7 +594,7 @@ executed natively
 executed natively
   table:     public.orders
   statement: CREATE INDEX orders_user_id_idx ON public.orders USING btree (user_id)
-  detail:    the submitted form blocks; pg-sprite ran the safer native sequence instead — all 1 steps committed
+  detail:    the submitted form blocks; pg-sprite ran the safer native sequence instead — its 1 step committed
   executed as:
     1. CREATE INDEX CONCURRENTLY orders_user_id_idx ON public.orders USING btree (user_id)
 executed-natively: converged: all 2 planned statements committed and a fresh plan is empty
@@ -960,6 +996,16 @@ by hand, and `reap` cannot tell the two apart. When the table was dropped,
 [`pg-sprite discard SCHEMA.TABLE`](#abandon-a-stopped-copy-and-swap-run)
 of that table drops the publication.
 
+A drop is reported only once the catalog no longer shows the slot. When
+the replication connection a drop ran on fails to close after the server
+ran the drop, `reap` reads the catalog on its ordinary connection: a slot
+no longer there is dropped like any other, its publication with it, and
+the pass goes on, writing the close's failure to stderr as a warning; a
+slot of the name still there stops the pass at it, publication kept. The
+close's failure leaves nothing to clean up, so it does not change the exit
+code, and the `--json` report lists the slot in `dropped` with no mark of
+it: a script that alerts on a failed close reads stderr.
+
 A database without the checkpoint table has no row that can show a slot is
 an orphan, so `reap` examines no slot there, drops nothing, and exits 0. A
 `pgsprite_` slot in such a database still keeps WAL; check
@@ -979,7 +1025,7 @@ removed, or changes meaning.
 | `dry_run` | True for `--dry-run` |
 | `checkpoint_table_exists` | False when the database has no checkpoint table: no slot was examined and every list is empty |
 | `stopped` | True when the pass failed at a slot; the lists hold what was sorted before it, and the command exits 1 |
-| `failed` | The slot the pass stopped at, `""` when it did not stop. Its slot may already be gone: the drop removes the slot before its publication, and a slot the drop reports gone with its publication left is also the last entry of `dropped` and the entry of `publication_left` |
+| `failed` | The slot the pass stopped at, `""` when it did not stop. A slot the drop reports gone with its publication left is also the last entry of `dropped` and the entry of `publication_left`. Any other `failed` slot may already be gone only when the drop's outcome never reached `reap`: the server's reply to the drop was lost, or both catalog reads that confirm it failed. A drop whose replication connection fails to close after the server ran it is judged by the catalog: a slot the catalog no longer shows is in `dropped`, with its publication dropped, and the close's failure is a warning on stderr |
 | `dropped` | Orphans the run dropped, publications included except for a slot in `publication_left`; empty in a dry run |
 | `publication_left` | The slot of `dropped` whose same-named publication the drop refused or failed to drop, left in place; at most the `failed` slot, empty in a dry run |
 | `would_drop` | Orphans a real run would drop now; empty in a real run |
@@ -1026,6 +1072,20 @@ that is not of the engine's shape (it publishes other tables, say), which
 run's slot waits for a server process still holding it, such as the stream
 of a run whose host died, which the server ends after `wal_sender_timeout`;
 the whole discard gives up after five minutes.
+
+Dropping the shadow and taking the fence off each take an `ACCESS EXCLUSIVE`
+lock, which waits behind any reader or writer of that table, and the
+application's queries queue behind the wait. `--lock-timeout` (3s) bounds each
+such wait, the shadow drop of a run whose table is gone included, and must be
+shorter than the drops' 30s `statement_timeout`. It is the same flag as a
+copy-and-swap run's ([lock budget](copy-and-swap.md#lock-budget)), but the
+discard does not first wait outside the lock queue for a holder to leave, as the
+run's cutover does: the drop requests its lock at once, so the table's queries
+queue for as long as the budget lasts, and a larger `--lock-timeout` queues them
+longer. Keep it short on a busy table and run `discard` again instead. A drop
+that waits it out stops the discard with the server's lock-timeout error (SQLSTATE `55P03`) in `detail`: `stopped`
+with exit 1 when something was already dropped, a plain error with no report
+when nothing was. Run `discard` again once the long reader has finished.
 
 It is refused, with exit 2 and nothing dropped, when:
 
@@ -1172,7 +1232,7 @@ and row, checksum, and catch-up counters directly; that snapshot is the
 $ pg-sprite migrate --dry-run --json --alter "ALTER TABLE orders ADD COLUMN ref text UNIQUE" > plan.json; echo $?
 2
 $ jq -c '{format_version, table, disposition}' plan.json
-{"format_version": 44,"table":"orders","disposition":"rewrite-required"}
+{"format_version": 49,"table":"orders","disposition":"rewrite-required"}
 ```
 
 The exit code answers the question a pipeline asks first, without parsing

@@ -51,7 +51,7 @@ func New(version string) *CLI {
 type DBFlags struct {
 	URL              string        `help:"PostgreSQL connection URL or key=value DSN." env:"PGSPRITE_URL" required:""`
 	CACert           string        `help:"CA bundle path for verify-full TLS. Overrides the URL's sslmode: every network host is verified against the bundle, with no plaintext or unverified fallback; refused with sslmode=disable. RDS/Aurora endpoints verify with the embedded bundle automatically, every host of a multi-host URL included." env:"PGSPRITE_CA_CERT" type:"existingfile"`
-	LockTimeout      time.Duration `help:"Session lock_timeout applied to every statement. At least 1ms; 0 uses the default. Under migrate --copy-and-swap it is also the lock_timeout of every step that locks the table, its shadow, or the old table (the copy-and-swap guide lists them; see --cutover-attempts for the swap), and must then be shorter than 15s, whatever the statement routes to." default:"3s"`
+	LockTimeout      time.Duration `help:"Session lock_timeout applied to every statement. At least 1ms; 0 uses the default. Under migrate --copy-and-swap it is also the lock_timeout of every step that locks the table, its shadow, or the old table (the copy-and-swap guide lists them; see --cutover-attempts for the swap), and must then be shorter than 15s, whatever the statement routes to. Under discard it is the lock_timeout of the shadow drop and the write fence removal, and must be shorter than their 30s statement timeout." default:"3s"`
 	StatementTimeout time.Duration `help:"Session statement_timeout applied to every statement. At least 1ms; 0 uses the default." default:"30s"`
 	Debug            bool          `help:"Log statement-level tracing and lifecycle diagnostics to stderr."`
 
@@ -288,6 +288,11 @@ type DiffCmd struct {
 	ForeignKeySchema []string `help:"Schema other than --schema whose tables the desired file's foreign keys may reference, such as auth for a key into auth.users; repeat or comma-separate for several. Without it the plan refuses every reference into another schema. Not supported for a file that declares row security or an enum type." name:"foreign-key-schema" placeholder:"SCHEMA"`
 	JSON             bool     `help:"Emit the plan as JSON."`
 	SQL              bool     `help:"Print the plan as an executable SQL script instead of the diagnostic report."`
+
+	// dryRun is not a flag: migrate --desired --dry-run sets it when it
+	// renders its preview through this command's report writer, so the
+	// report names the command that executed nothing.
+	dryRun bool
 }
 
 // Validate rejects flag combinations with no coherent meaning: --json and
@@ -386,6 +391,18 @@ type DiscardCmd struct {
 
 	Table string `arg:"" name:"table" placeholder:"SCHEMA.TABLE" help:"The table whose stopped run to discard, named exactly as --restart names it: the schema-qualified name, an unquoted name in lower case."`
 	JSON  bool   `help:"Emit the report as JSON."`
+}
+
+// Validate refuses a lock budget the discard could not honour, naming the
+// flag. --lock-timeout is the lock_timeout of every drop that locks the
+// table or its shadow, and those drops run under a 30s statement timeout,
+// so a lock timeout no shorter than it would end a lock wait as a
+// statement timeout instead.
+func (c *DiscardCmd) Validate() error {
+	if c.LockTimeout >= dbconn.DefaultStatementTimeout {
+		return fmt.Errorf("--lock-timeout %s bounds every lock wait of the discard and must be shorter than its steps' %s statement timeout", c.LockTimeout, dbconn.DefaultStatementTimeout)
+	}
+	return nil
 }
 
 // Run implements the discard subcommand.

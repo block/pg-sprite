@@ -29,9 +29,11 @@ import (
 // the lock budget's code, budget-lock-exceeded, not execution-failed: a
 // host branches on the code, and this one says the run stopped on a
 // transaction it can end, so the same statement resumes once it has. The
-// run takes the cutover's default budget — five attempts, each waiting up
-// to the three-second lock timeout, with backoffs between them — since the
-// front door does not expose it, so each stop takes about twenty seconds.
+// live run takes the cutover's default budget — five attempts, each waiting
+// up to the three-second lock timeout, with backoffs between them — so its
+// stop takes about twenty seconds. The blocked-writes run takes two
+// attempts, so the attempts its verdict reports are the budget it was
+// given, not the default.
 
 // cutoverHolderAlter is the change every test here runs: a scale change
 // rewrites every amount, so the planner routes it to copy-and-swap.
@@ -119,8 +121,9 @@ func assertStoppedOnTheReader(t *testing.T, f liveFixture, reader *cutoverReader
 //
 //	ALTER TABLE workload ALTER COLUMN amount TYPE numeric(14,4)
 //
-// whose source a reader holds through every cutover attempt stops with
-// budget-lock-exceeded, naming the reader's backend. The quiesced run
+// whose source a reader holds through both of its two cutover attempts
+// stops with budget-lock-exceeded, naming the reader's backend, and its
+// verdict's attempts says both ran. The quiesced run
 // writes its row to cutover before it swaps, and every attempt rolled
 // back, so the row stays in cutover, amount keeps its type, and the fence
 // stays on the source: the verdict says writes are blocked, and an insert
@@ -137,11 +140,13 @@ func TestRunCopySwapBlockWritesCutoverOutlastedByAReaderStopsOnTheLockBudget(t *
 
 	var reader cutoverReader
 	first := quiesced
+	first.CopySwap.CutoverLockAttempts = 2
 	first.CopySwap.OnCheckpoint = reader.openAtVerifying(t, f)
 	v, err := runBounded(t, f, st, first)
 
 	assertStoppedOnTheReader(t, f, &reader, v, err)
 	assert.ErrorIs(t, err, schemachange.ErrLockRetriesExhausted, "every attempt ended on the reader")
+	assert.Equal(t, 2, v.Attempts, "the verdict reports the two attempts the run's budget allowed")
 	assert.ErrorIs(t, err, schemachange.ErrCutoverRolledBack, "the source stayed live")
 	assert.True(t, v.WritesBlocked, "the fence stays on the source while the run is stopped")
 	assert.Equal(t, checkpoint.PhaseCutover, f.inspectRow(t).Phase, "the row stays where the run stopped, for the resume")
@@ -187,6 +192,7 @@ func TestRunCopySwapLiveCutoverOutlastedByAReaderStopsOnTheLockBudget(t *testing
 
 	assertStoppedOnTheReader(t, f, &reader, v, err)
 	assert.NotErrorIs(t, err, schemachange.ErrCutoverRolledBack, "the run stopped before any swap attempt")
+	assert.Zero(t, v.Attempts, "no swap attempt ran, so the verdict reports none")
 	assert.False(t, v.WritesBlocked, "a live run holds no fence")
 	row := f.inspectRow(t)
 	assert.Equal(t, checkpoint.PhaseVerifying, row.Phase, "the run stopped before its row said cutover")

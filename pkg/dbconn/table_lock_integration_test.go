@@ -69,6 +69,26 @@ func TestTableLockTwoInstanceRefusal(t *testing.T) {
 	require.NoError(t, second.Release(t.Context()))
 }
 
+// TestTableLockRefusalNamesTheHoldersApplication proves a caller's
+// ApplicationName is what the refusal reads back for the session holding a
+// table lock, so a second process is told which run is in its way.
+func TestTableLockRefusalNamesTheHoldersApplication(t *testing.T) {
+	url := testutil.StartPostgres(t)
+	const holderName = "schemabot apply-7f3a on deploy-a"
+
+	first, err := dbconn.AcquireTableLock(t.Context(), dbconn.Config{URL: url, ApplicationName: holderName}, "app", "orders")
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		assert.NoError(t, first.Release(context.WithoutCancel(t.Context())))
+	})
+
+	_, err = dbconn.AcquireTableLock(t.Context(), dbconn.Config{URL: url, ApplicationName: "schemabot apply-91c2 on laptop"}, "app", "orders")
+	var heldErr *dbconn.TableLockHeldError
+	require.ErrorAs(t, err, &heldErr)
+	assert.Equal(t, holderName, heldErr.Holder.ApplicationName)
+	assert.Contains(t, heldErr.Error(), `application_name "schemabot apply-7f3a on deploy-a"`)
+}
+
 func TestTableLockKeepaliveLoss(t *testing.T) {
 	url := testutil.StartPostgres(t)
 	cfg := dbconn.Config{URL: url}

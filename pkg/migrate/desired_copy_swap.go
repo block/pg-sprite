@@ -43,8 +43,9 @@ import (
 // which is a CopySwapConnectionMismatchError, a pool whose sessions cannot
 // read when they started, which wraps dbconn.ErrSessionStartHidden, a pool smaller than
 // CopySwapMinConns, which wraps executor.ErrPoolTooSmall, a preflight
-// that could not finish, or a shape refusal that lists a cause outside the
-// closed set, which wraps executor.ErrInvariantViolation — is a failed
+// that could not finish, or a shape refusal, or the environment preview
+// beside it, that lists a cause outside the closed set, which wraps
+// executor.ErrInvariantViolation — is a failed
 // result carrying the plan and no verdict, with its error. Nothing has
 // executed in either case and the detail says so.
 func admitCopySwap(ctx context.Context, pool *pgxpool.Pool, report plan.Report, opts Options) (DesiredResult, bool, error) {
@@ -107,7 +108,8 @@ func admitCopySwap(ctx context.Context, pool *pgxpool.Pool, report plan.Report, 
 // [AdmitCopySwapPreflight]. A plan with no copy-and-swap statement is
 // admitted without a read. The boolean is false when it refuses, as for
 // [AdmitPlan]; a non-nil error is a preflight that could not finish, or a
-// shape refusal with a cause outside the closed set, which wraps
+// shape refusal, or the environment preview beside it, with a cause outside
+// the closed set, which wraps
 // executor.ErrInvariantViolation, and nothing has been decided. It comes
 // with the failed result carrying the plan that the run ends in for the
 // same error, so a caller can show it as the run would.
@@ -168,6 +170,10 @@ func preflightCopySwapPlan(ctx context.Context, pool *pgxpool.Pool, report plan.
 	if err != nil {
 		return DesiredResult{}, false, "the route's preflight refused the table with a cause outside the closed set", err
 	}
+	refusal, err = previewCopySwapRunPlan(ctx, pool, refusal, report, first, detail, opts.CopySwap.environment().LogicalDecoding)
+	if err != nil {
+		return DesiredResult{}, false, "the environment preview beside its shape refusal listed a fact outside the closed set", err
+	}
 	return refusal, true, "", nil
 }
 
@@ -202,11 +208,10 @@ func AdmitPlanCopySwapRoute(report plan.Report, opts Options) (DesiredResult, bo
 // preflight refused, naming the first planned statement that routes to it.
 // A refusal for the table's shape lists every shape cause, as the
 // imperative verdict does; a cause outside the closed set is an invariant
-// violation, and nothing is refused.
+// violation, and nothing is refused. [refuseCopySwapRunPlan] adds the
+// environment preview.
 func refuseCopySwapPlan(report plan.Report, first int, preflightErr error, r verdict.Refusal, detail string) (DesiredResult, error) {
-	result := DesiredResult{Plan: report}.refused(r, fmt.Sprintf(
-		"planned statement %d (%s) routes to copy-and-swap, whose preflight refused the table: %s; nothing was executed",
-		first+1, report.Statements[first].SQL, detail))
+	result := DesiredResult{Plan: report}.refused(r, copySwapPlanRefusalDetail(report, first, detail))
 	shape, ok := errors.AsType[*preflight.UnsupportedCopySwapShapeError](preflightErr)
 	if !ok {
 		return result, nil
@@ -217,6 +222,15 @@ func refuseCopySwapPlan(report plan.Report, first int, preflightErr error, r ver
 	}
 	result.Causes = causes
 	return result, nil
+}
+
+// copySwapPlanRefusalDetail is the detail of a whole-plan refusal for a
+// table the route's preflight refused: the first routed statement, then
+// the preflight's own detail.
+func copySwapPlanRefusalDetail(report plan.Report, first int, detail string) string {
+	return fmt.Sprintf(
+		"planned statement %d (%s) routes to copy-and-swap, whose preflight refused the table: %s; nothing was executed",
+		first+1, report.Statements[first].SQL, detail)
 }
 
 // firstCopySwapStatement returns the position of the first planned

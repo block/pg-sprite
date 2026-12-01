@@ -140,7 +140,7 @@ below):
     "migrate": "supported",
     "diff": "supported"
   },
-  "reason_notes": "Supported on version 18 and later; refused on 14–17 with an environmental class"
+  "reason_notes": "Supported on version 18 and later; refused on 14–17 with an environmental class. This row is a partitioned referencing table; a plain table's foreign key into a partitioned table is the `ADD CHECK` / `ADD FOREIGN KEY` row"
 }
 ```
 
