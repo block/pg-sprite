@@ -208,7 +208,7 @@ itself.
 ```console
 $ pg-sprite migrate --alter 'ALTER TABLE users ADD COLUMN note text' --dry-run --json
 {
-  "format_version": 47,
+  "format_version": 49,
   "source": "alter",
   "schema": "public",
   "table": "users",
@@ -250,7 +250,7 @@ plans the safer online sequence instead: the decision carries it in
 ```console
 $ pg-sprite migrate --alter 'ALTER TABLE users ADD CONSTRAINT users_email_key UNIQUE (email)' --dry-run --json
 {
-  "format_version": 47,
+  "format_version": 49,
   "source": "alter",
   "schema": "public",
   "table": "users",
@@ -547,7 +547,12 @@ requesting the lock and nothing was swapped. The verdict's `lock_holder` names
 that session for a machine: `pid` is its backend, `held_ns` how long the wait
 saw it holding, and `state`, `application_name`, `transaction_age_ns`, and
 `query_age_ns` come from `pg_stat_activity` (absent when the connected role
-cannot see the session; the query text is never carried). End or wait out
+cannot see the session; the query text is never carried), and `attempts` is
+how many cutover attempts ran, `--cutover-attempts` (five by default). A live
+run that the transaction outlasts in its wait before the cutover makes no
+attempt, so its verdict carries no `attempts`; only a live run waits there, so
+a `--block-writes` run's verdict without `attempts` comes from a binary that
+predates the field. End or wait out
 that transaction, then run the same statement again; it resumes from the
 checkpoint row. A step that is not a copy-and-swap names its holder the same
 way, on its `budget-lock-exceeded` failure or its `not-native-safe-budget-exceeded`
@@ -558,6 +563,7 @@ $ pg-sprite migrate --alter 'ALTER TABLE orders ALTER COLUMN qty TYPE bigint' --
 {
   "outcome": "failed",
   "code": "budget-lock-exceeded",
+  "attempts": 5,
   "statement": "ALTER TABLE public.orders ALTER COLUMN qty TYPE bigint",
   "table": "public.orders",
   "detail": "the copy-and-swap run stopped: run public.orders: cutover rolled back: cutover lock retries exhausted after 5 attempts on public.orders: backend 4123 (idle in transaction, transaction open for 1m2s, application \"reporting\", query started 1m1s ago) held a lock on public.orders for the whole 3s the step waited, so the step did not request its lock and no reader or writer queued behind it; any checkpoint row it saved remains and the source stays fenced against writes until the same statement is run again, which resumes from the row",
@@ -591,7 +597,7 @@ column first, then build the constraint as a separate, named
 ```console
 $ pg-sprite migrate --alter 'ALTER TABLE users ADD COLUMN nickname text UNIQUE' --dry-run --json
 {
-  "format_version": 47,
+  "format_version": 49,
   "source": "alter",
   "schema": "public",
   "table": "users",
@@ -643,7 +649,7 @@ would not fit the declared free disk.
 ```console
 $ pg-sprite migrate --alter 'ALTER TABLE users ALTER COLUMN id TYPE text' --dry-run --copy-and-swap --free-disk 10GiB --json
 {
-  "format_version": 47,
+  "format_version": 49,
   "source": "alter",
   "schema": "public",
   "table": "users",
@@ -663,7 +669,8 @@ $ pg-sprite migrate --alter 'ALTER TABLE users ALTER COLUMN id TYPE text' --dry-
           "operation": "ALTER COLUMN id TYPE text",
           "destructive": false,
           "route": "copy-and-swap",
-          "reason": "type-rewrite"
+          "reason": "type-rewrite",
+          "live_type": "bigint"
         }
       ]
     }
@@ -784,7 +791,7 @@ column, a relocation — so the plan is `unavailable` and nothing executes.
 ```console
 $ pg-sprite migrate --alter 'ALTER TABLE users ADD COLUMN joined timestamptz DEFAULT clock_timestamp()' --dry-run --json
 {
-  "format_version": 47,
+  "format_version": 49,
   "source": "alter",
   "schema": "public",
   "table": "users",
@@ -823,7 +830,7 @@ when it starts.
 ```console
 $ pg-sprite migrate --alter 'CREATE INDEX events_created_idx ON events (created)' --dry-run --json
 {
-  "format_version": 47,
+  "format_version": 49,
   "source": "alter",
   "schema": "public",
   "table": "events",
@@ -919,7 +926,7 @@ cause is the report-level `reason`.
 ```console
 $ pg-sprite migrate --alter 'ALTER TABLE events ADD CONSTRAINT events_pkey PRIMARY KEY USING INDEX events_id_idx' --dry-run --json
 {
-  "format_version": 47,
+  "format_version": 49,
   "source": "alter",
   "schema": "public",
   "table": "events",
@@ -985,7 +992,7 @@ table. A mismatched acknowledgement executes nothing and exits 1.
 ```console
 $ pg-sprite migrate --alter 'ALTER TABLE users DROP COLUMN email' --dry-run --allow-destructive public.users --json
 {
-  "format_version": 47,
+  "format_version": 49,
   "source": "alter",
   "schema": "public",
   "table": "users",
@@ -1030,7 +1037,7 @@ object it removes, and the fingerprint covers it.
 ```console
 $ pg-sprite migrate --desired orders.sql --dry-run --json
 {
-  "format_version": 47,
+  "format_version": 49,
   "source": "diff",
   "schema": "public",
   "table": "orders",
@@ -1242,7 +1249,7 @@ CREATE TABLE users (
 ```console
 $ pg-sprite diff --desired /tmp/users.sql --json
 {
-  "format_version": 47,
+  "format_version": 49,
   "source": "diff",
   "schema": "public",
   "table": "users",

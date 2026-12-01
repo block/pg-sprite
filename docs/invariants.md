@@ -1946,7 +1946,7 @@ the create-name checks), because deriving a plan needs `CREATE` on the database.
 *Enforced:* `pkg/migrate` (`RunDesired` → `verifyConverged`; for a file that declares row
 security, `RunDesiredWithRowSecurity` → `verifyRowSecurityConverged`, whose fresh plan
 includes the row security; for an enum type file, `RunDesiredEnumType` → `executePlan` →
-`verifyConverged`, whose fresh plan reads the type again). Tests: `TestRunDesired`,
+`verifyConverged`, whose fresh plan reads the type again and must keep no label the reviewed plan did not). Tests: `TestRunDesired`,
 `TestRunDesiredFailsWhenTheTableStillDiffersAfterTheLastCommit`,
 `TestRunDesiredFailsWhenTheConvergenceReplanCannotBeBuilt`,
 `TestRunDesiredWithRowSecurityFailsWhenThePoliciesChangeDuringTheRun`,

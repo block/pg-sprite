@@ -944,7 +944,7 @@ func TestDiscloseGreenfieldExecutionRequiresAbsentTable(t *testing.T) {
 }
 
 // The JSON shape is the adapter-facing contract: exact keys, exact
-// omissions. A consumer pins format_version 47 against this test.
+// omissions. A consumer pins format_version 49 against this test.
 func TestReportJSONShape(t *testing.T) {
 	exists := true
 	r := plan.Report{
@@ -988,6 +988,18 @@ func TestReportJSONShape(t *testing.T) {
 				Guidance: suggest.GuidanceAddColumnThenConstraint,
 			},
 			{
+				SQL:         "ALTER TABLE t ALTER COLUMN code TYPE varchar(4)",
+				Route:       planner.RouteCopyAndSwap,
+				Backend:     router.BackendCopyAndSwap,
+				Disposition: router.DispositionExecute,
+				Decisions: []planner.Decision{{
+					Operation: "ALTER COLUMN code TYPE",
+					Route:     planner.RouteCopyAndSwap,
+					Reason:    planner.ReasonTypeRewrite,
+					LiveType:  "text",
+				}},
+			},
+			{
 				SQL:         "ALTER TABLE t NO SUCH THING",
 				Route:       planner.RouteRefuse,
 				Disposition: router.DispositionRefuse,
@@ -1013,7 +1025,7 @@ func TestReportJSONShape(t *testing.T) {
 	raw, err := json.Marshal(r)
 	require.NoError(t, err)
 	assert.JSONEq(t, fmt.Sprintf(`{
-		"format_version": 47,
+		"format_version": 49,
 		"source": "diff",
 		"schema": "public",
 		"table": "t",
@@ -1050,6 +1062,16 @@ func TestReportJSONShape(t *testing.T) {
 				"guidance": "add-column-then-constraint"
 			},
 			{
+				"sql": "ALTER TABLE t ALTER COLUMN code TYPE varchar(4)",
+				"destructive": false,
+				"route": "copy-and-swap",
+				"backend": "copy-and-swap",
+				"disposition": "execute",
+				"decisions": [
+					{"operation": "ALTER COLUMN code TYPE", "destructive": false, "route": "copy-and-swap", "reason": "type-rewrite", "live_type": "text"}
+				]
+			},
+			{
 				"sql": "ALTER TABLE t NO SUCH THING",
 				"destructive": false,
 				"route": "refuse",
@@ -1084,7 +1106,7 @@ func TestReportJSONOmitsUnsetOptionalFields(t *testing.T) {
 	raw, err := json.Marshal(r)
 	require.NoError(t, err)
 	assert.JSONEq(t, `{
-		"format_version": 47,
+		"format_version": 49,
 		"source": "alter",
 		"disposition": "execute",
 		"fingerprint": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
@@ -1130,7 +1152,7 @@ func TestResumeStoppedRunPlansTheResume(t *testing.T) {
 	raw, err := json.Marshal(r)
 	require.NoError(t, err)
 	assert.JSONEq(t, fmt.Sprintf(`{
-		"format_version": 47,
+		"format_version": 49,
 		"source": "alter",
 		"schema": "app",
 		"table": "orders",
@@ -1237,7 +1259,7 @@ func TestReportJSONAdvisoriesShape(t *testing.T) {
 	raw, err := json.Marshal(r)
 	require.NoError(t, err)
 	assert.JSONEq(t, `{
-		"format_version": 47,
+		"format_version": 49,
 		"source": "diff",
 		"schema": "public",
 		"table": "t",

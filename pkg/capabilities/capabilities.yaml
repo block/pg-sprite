@@ -669,7 +669,7 @@ rows:
       migrate: refused
       diff: refused
     refusal_reason: unsupported-statement
-    reason_notes: "PostgreSQL has no `DROP VALUE`; this is a type swap + table rewrite, planned on copy-and-swap. Today the imperative door refuses `ALTER TYPE ... RENAME VALUE` as `unsupported-statement`, since the only `ALTER TYPE` form it takes is `ADD VALUE`, and `DROP VALUE` does not parse. A desired enum type file that no longer lists a live label is refused as `unsupported-statement` for the direct operator, who renames the label with `ALTER TYPE ... RENAME VALUE` or keeps it in the file; one that lists the live labels in another order is refused by design, since PostgreSQL cannot move a label"
+    reason_notes: "PostgreSQL has no `DROP VALUE`; this is a type swap + table rewrite, planned on copy-and-swap. Today the imperative door refuses `ALTER TYPE ... RENAME VALUE` as `unsupported-statement`, since the only `ALTER TYPE` form it takes is `ADD VALUE`, and `DROP VALUE` does not parse. A desired enum type file that no longer lists a live label keeps it on the type, reported as an `enum-label-kept` advisory; one that lists a new label in a dropped label's place is refused as `unsupported-statement` for the direct operator, who runs the `ALTER TYPE ... RENAME VALUE` the detail names or lists both labels; one that lists the live labels in another order is refused by design, since PostgreSQL cannot move a label"
   - id: enum-domain-type-creation-and-drop
     area: "types_and_non_table_objects"
     operation: "Domain and other type creation, and type drop"

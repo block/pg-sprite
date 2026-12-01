@@ -435,7 +435,7 @@ refused (copy-and-swap-refused)
 
 The swap never queues its lock behind a reader or writer: a transaction that
 holds the table through the cutover stops the run
-(`code: budget-lock-exceeded`), with nothing swapped, after about
+(`code: budget-lock-exceeded`, with `attempts` saying how many ran), with nothing swapped, after about
 `--cutover-attempts` (5) times `--lock-timeout` (3s) plus a backoff between
 attempts, 20s by default; `--cutover-attempts 2 --lock-timeout 1s` gives way
 after 2.5s, and the largest budget allowed, 10 attempts with `--lock-timeout`
@@ -1223,7 +1223,7 @@ and row, checksum, and catch-up counters directly; that snapshot is the
 $ pg-sprite migrate --dry-run --json --alter "ALTER TABLE orders ADD COLUMN ref text UNIQUE" > plan.json; echo $?
 2
 $ jq -c '{format_version, table, disposition}' plan.json
-{"format_version": 47,"table":"orders","disposition":"rewrite-required"}
+{"format_version": 49,"table":"orders","disposition":"rewrite-required"}
 ```
 
 The exit code answers the question a pipeline asks first, without parsing
