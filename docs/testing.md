@@ -592,8 +592,25 @@ the copy kill it also records the keys the harness wrote at or below the save
 (`outage_keys_written`), how many of them landed there
 (`outage_writes_at_or_below_watermark`), and how many of the load's writes did
 (`load_writes_at_or_below_watermark`).
-The phase list the checkpoint poll records spans all three runs, `phase_sequence` lists the
-phases in the order the poll saw them, and `verdict` is the last run's stdout.
+Each run also carries its own `phases`, from the kill poll's reads of the row during that run
+alone: each stretch of consecutive reads in one phase, with when the poll first and last saw
+it relative to the run's start (`first_seen_ms`, `last_seen_ms`), how many reads saw it
+(`polls`), and how long it lasted (`duration_ms`): until the poll first saw the next stretch,
+or, for the last, until it last saw it. Reads before the first run had saved its row are the
+stretch `no_row`; a rerun starts on the row the killed run left, so its first stretch begins in
+the phase that run was killed in, which the new run's own saves then continue or replace. A
+phase the row went back to is a stretch of its own. `poll_gap_ms` is the longest time the poll
+went without a read in the run: from the start to its first read, between two reads, or from
+its last read to the exit, so a stall in the middle of a run shows there rather than inside a
+stretch's duration. The durations and the gap are reported, not asserted, since they carry the
+poll's own read latency; the proof fails a run only when the poll never read its row, after the
+checks on how the run ended. Each run also keeps the end of the binary's output, killed runs
+included: `stdout_tail` and `stderr_tail` hold at most the last 16 KiB of each stream, starting
+at a whole line when cut, and `stdout_bytes` and `stderr_bytes` each stream's full size. The
+tails are the binary's output as printed, so read them before sharing a record. The record has
+no top-level `phases`, since a list across the three runs would time each phase across kills
+and outages; `phase_sequence` lists every phase the checkpoint poll saw across the runs, in
+order, and `verdict` is the last run's stdout.
 
 The kill proof has been shown to pass at 20,000 and 50,000 rows on a laptop with `fsync=off`
 under the default load, and not yet at the default table size, which needs the same host as
