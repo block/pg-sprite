@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 
@@ -72,17 +73,21 @@ func IntrospectEnumType(ctx context.Context, db *pgxpool.Pool, schema, name stri
 // declared order. Each statement is schema-qualified, canonical, and kind
 // [ChangeAddEnumValue].
 //
-// PostgreSQL can add an enum label but cannot drop or move one, so the live
-// labels must appear in the desired list in the same order. A live label
-// the file no longer lists, removed or renamed, is refused with
-// [CauseEnumValueRemoved], and live labels the file lists in another order
-// with [CauseEnumValueReordered]. An empty result means the type matches.
+// PostgreSQL can add an enum label but cannot drop or move one. Live labels
+// the file lists in another order are refused with
+// [CauseEnumValueReordered]. A live label the file no longer lists stays on
+// the type: no statement touches it, and [EnumAdvisories] reports it, so a
+// file that reverts a label addition still plans. A live label the file
+// replaces with a new one in the same place may be a rename, which an added
+// label would not perform, so it is refused with [CauseEnumValueRemoved],
+// naming the ALTER TYPE ... RENAME VALUE that performs it. An empty result
+// means the type carries every label the file lists.
 func DiffEnumType(live EnumType, desired statement.DesiredEnumType) ([]Change, error) {
 	if live.Name != desired.Name() {
 		return nil, fmt.Errorf("%w: live enum type %q, desired %q", ErrDifferentTypes, live.Name, desired.Name())
 	}
 	labels := desired.Labels()
-	if err := liveLabelsKept(live.Schema+"."+live.Name, live.Labels, labels); err != nil {
+	if err := liveLabelsKept(live, labels); err != nil {
 		return nil, err
 	}
 	present := make(map[string]bool, len(live.Labels))
@@ -126,30 +131,80 @@ func CreateEnumType(schema string, desired statement.DesiredEnumType) ([]Change,
 	return []Change{{SQL: canonical, Kind: ChangeCreateEnumType}}, nil
 }
 
-// liveLabelsKept refuses a desired label list that does not keep every live
-// label in its live order: a missing label is a removal (or a rename), and
-// every label present but out of order is a reorder.
-func liveLabelsKept(qualified string, live, desired []string) error {
-	var removed []string
-	for _, label := range live {
-		if !slices.Contains(desired, label) {
-			removed = append(removed, label)
+// EnumAdvisories reports each label of the live enum type that the desired
+// file no longer lists, in live order, as an [AdvisoryEnumLabelKept]. It
+// describes a type DiffEnumType planned: the labels the plan leaves on the
+// type because PostgreSQL cannot drop them.
+func EnumAdvisories(live EnumType, desired statement.DesiredEnumType) []Advisory {
+	labels := desired.Labels()
+	var advisories []Advisory
+	for _, label := range live.Labels {
+		if !slices.Contains(labels, label) {
+			advisories = append(advisories, Advisory{Kind: AdvisoryEnumLabelKept, Label: label})
 		}
 	}
-	if len(removed) > 0 {
-		return unsupported(CauseEnumValueRemoved,
-			"%w: enum type %s carries %s, which the file no longer lists; PostgreSQL cannot drop an enum label, "+
-				"so rename it with ALTER TYPE ... RENAME VALUE or keep it in the file",
-			ErrUnsupportedChange, qualified, quoteLabels(removed))
-	}
-	kept := slices.DeleteFunc(slices.Clone(desired), func(l string) bool { return !slices.Contains(live, l) })
-	if !slices.Equal(kept, live) {
+	return advisories
+}
+
+// liveLabelsKept refuses a desired label list PostgreSQL cannot converge
+// the live type onto. The live labels the file still lists must keep their
+// live order, since a label cannot move. A live label the file dropped is
+// refused only when the file lists a new label in its place: between the
+// same two kept labels, or at the same end. That is the shape of a rename,
+// and adding the new label would leave the old one beside it instead.
+func liveLabelsKept(live EnumType, desired []string) error {
+	qualified := live.Schema + "." + live.Name
+	liveKept := slices.DeleteFunc(slices.Clone(live.Labels), func(l string) bool { return !slices.Contains(desired, l) })
+	desiredKept := slices.DeleteFunc(slices.Clone(desired), func(l string) bool { return !slices.Contains(live.Labels, l) })
+	if !slices.Equal(desiredKept, liveKept) {
 		return unsupported(CauseEnumValueReordered,
 			"%w: enum type %s sorts its labels as %s, and the file lists them as %s; PostgreSQL cannot move an "+
 				"enum label, so list them in the live order",
-			ErrUnsupportedChange, qualified, quoteLabels(live), quoteLabels(kept))
+			ErrUnsupportedChange, qualified, quoteLabels(liveKept), quoteLabels(desiredKept))
+	}
+	removed := labelsByGap(live.Labels, desired)
+	added := labelsByGap(desired, live.Labels)
+	for _, gap := range slices.Sorted(maps.Keys(removed)) {
+		old, replacing := removed[gap], added[gap]
+		if len(replacing) == 0 {
+			continue
+		}
+		if len(old) == 1 && len(replacing) == 1 {
+			rename := "ALTER TYPE " + pgx.Identifier{live.Schema, live.Name}.Sanitize() +
+				" RENAME VALUE " + quoteLiteral(old[0]) + " TO " + quoteLiteral(replacing[0])
+			return unsupported(CauseEnumValueRemoved,
+				"%w: enum type %s carries %s, which the file no longer lists, and the file lists %s in its place; "+
+					"PostgreSQL cannot drop an enum label, so to rename it run %s on the database and plan again, "+
+					"or list both labels in the file to keep %s and add %s",
+				ErrUnsupportedChange, qualified, quoteLiteral(old[0]), quoteLiteral(replacing[0]),
+				rename, quoteLiteral(old[0]), quoteLiteral(replacing[0]))
+		}
+		return unsupported(CauseEnumValueRemoved,
+			"%w: enum type %s carries %s, which the file no longer lists, and the file lists %s in their place; "+
+				"PostgreSQL cannot drop an enum label, so to rename them run ALTER TYPE %s RENAME VALUE for each "+
+				"on the database and plan again, or list the old labels in the file beside the new ones",
+			ErrUnsupportedChange, qualified, quoteLabels(old), quoteLabels(replacing),
+			pgx.Identifier{live.Schema, live.Name}.Sanitize())
 	}
 	return nil
+}
+
+// labelsByGap groups the labels of list that other lacks by the gap they
+// sit in: the number of labels both lists hold that come before them. Two
+// lists that hold their shared labels in the same order number the gaps
+// alike, so a label one list dropped and a label the other added sit in the
+// same gap when they take the same place.
+func labelsByGap(list, other []string) map[int][]string {
+	gaps := make(map[int][]string)
+	shared := 0
+	for _, label := range list {
+		if slices.Contains(other, label) {
+			shared++
+			continue
+		}
+		gaps[shared] = append(gaps[shared], label)
+	}
+	return gaps
 }
 
 // quoteLiteral renders s as an SQL string literal.

@@ -393,7 +393,13 @@ func readTableOwner(ctx context.Context, db querier, at preflight.AbsentTarget) 
 // verify the CREATE TABLE's own claims after it commits; duplicates within
 // the set are already refused here, so the names are distinct.
 func admitCreateSteps(at preflight.AbsentTarget, ds statement.DesiredSchema) ([]createStep, error) {
-	checked, err := checkCreateSteps(at.Schema(), ds)
+	return admitCreateStepsIn(at.Schema(), ds)
+}
+
+// admitCreateStepsIn is admitCreateSteps for a table in schema, read from the
+// desired file alone.
+func admitCreateStepsIn(schema string, ds statement.DesiredSchema) ([]createStep, error) {
+	checked, err := checkCreateSteps(schema, ds)
 	if err != nil {
 		return nil, err
 	}

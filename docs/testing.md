@@ -408,9 +408,11 @@ free. A host's own cancel has already let go of it when `migrate.Run` returns, s
 ends at once; a host that starts after the previous one died meets the slot held until the
 server ends the lost walsender, and is refused as `resume-slot-held` until then, which
 [the immediate-resume variant](#resuming-at-once-while-the-slot-is-held) proves. The host
-also waits for the load to commit a few writes per worker while no call runs,
-so the stopped interval always holds writes that only the kept slot can carry into the new
-table. Nothing is timed: the phases are read from the save and the tracker, and each wait is
+also waits for the load to commit a few writes per worker while no call runs.
+Those writes reach the new table through the kept slot only when they land at or below the
+cancelled call's saved watermark, and the load's random keys can all land above it, so this
+proof does not show the slot carried any; the kill proof below writes at or below the save
+itself. Nothing is timed: the phases are read from the save and the tracker, and each wait is
 a poll with a named deadline.
 
 A pass proves, beyond what the load proof's oracles prove of the result:
@@ -531,7 +533,12 @@ Before each rerun the harness waits, for at most the server's `wal_sender_timeou
 seconds, for the server to let go of the slot the dead binary held, since a rerun that meets
 it held is refused as `resume-slot-held`; it never drops or takes over the slot. It also waits
 for the load to commit a few writes per worker, so the interval in which no binary runs holds
-writes only the kept slot can carry into the new table. A kill in `catching_up` is not made:
+writes only the kept slot can carry into the new table. Only a write at or below the copy's
+saved watermark needs the slot, since the resumed copy starts above it and copies a write
+above it by itself, and the load's random writes may all land above a watermark that stands
+low in the key space. So after the copy kill, once it has read the watermark the row saved,
+the harness itself updates the highest key at or below it and deletes the next one down,
+beside the load's writes. A kill in `catching_up` is not made:
 at a smoke size that phase lasts less than a poll or two, so a kill aimed at it would land
 only some of the time.
 
@@ -549,6 +556,16 @@ A pass proves, beyond what the load proof's oracles prove of the result:
   absent), the rerun copies again from the first key into the same shadow, and the proof
   asserts only what the next bullets do; `resumed_from_save` is then `false` on every run,
   so such a pass is not read as a proof of resuming from a save;
+- the interval after the copy kill held a write only the kept slot can carry: the harness
+  updates and deletes keys at or below the watermark the killed run saved, and at least one
+  of those writes changed a row (`outage_keys_written`,
+  `outage_writes_at_or_below_watermark`). The load's writes are not counted, since its
+  progress counter can publish a write that committed just before the kill after it;
+  `load_writes_at_or_below_watermark` records them as a diagnostic. The row oracle below
+  then holds the new table to those keys, and the proof fails if it left every one of them
+  out. A copy killed before its first save has no watermark, and this is not asserted: the
+  test log says so, and the record has neither `watermark_at_kill` nor
+  `outage_writes_at_or_below_watermark` for that run;
 - the run resumed from the `verifying` row did not copy again: the first row the poll saw
   while it ran stood in `verifying` or a later phase, and no poll saw the row in `copying`
   after it had seen it in `verifying`;
@@ -570,9 +587,30 @@ its exit code, how long the dead binary's backends took to leave (`backends_exit
 the row's phase and watermark after it (`watermark_at_kill`), for the killed copy's rerun
 the first watermark the poll saw it save (`first_saved_watermark`) and whether that was
 held to the killed run's save (`resumed_from_save`), the shadow's OID, the writes the load
-committed before the next run, and, for the last run, the verdict's outcome and code.
-The phase list the checkpoint poll records spans all three runs, `phase_sequence` lists the
-phases in the order the poll saw them, and `verdict` is the last run's stdout.
+committed before the next run, and, for the last run, the verdict's outcome and code. After
+the copy kill it also records the keys the harness wrote at or below the save
+(`outage_keys_written`), how many of them landed there
+(`outage_writes_at_or_below_watermark`), and how many of the load's writes did
+(`load_writes_at_or_below_watermark`).
+Each run also carries its own `phases`, from the kill poll's reads of the row during that run
+alone: each stretch of consecutive reads in one phase, with when the poll first and last saw
+it relative to the run's start (`first_seen_ms`, `last_seen_ms`), how many reads saw it
+(`polls`), and how long it lasted (`duration_ms`): until the poll first saw the next stretch,
+or, for the last, until it last saw it. Reads before the first run had saved its row are the
+stretch `no_row`; a rerun starts on the row the killed run left, so its first stretch begins in
+the phase that run was killed in, which the new run's own saves then continue or replace. A
+phase the row went back to is a stretch of its own. `poll_gap_ms` is the longest time the poll
+went without a read in the run: from the start to its first read, between two reads, or from
+its last read to the exit, so a stall in the middle of a run shows there rather than inside a
+stretch's duration. The durations and the gap are reported, not asserted, since they carry the
+poll's own read latency; the proof fails a run only when the poll never read its row, after the
+checks on how the run ended. Each run also keeps the end of the binary's output, killed runs
+included: `stdout_tail` and `stderr_tail` hold at most the last 16 KiB of each stream, starting
+at a whole line when cut, and `stdout_bytes` and `stderr_bytes` each stream's full size. The
+tails are the binary's output as printed, so read them before sharing a record. The record has
+no top-level `phases`, since a list across the three runs would time each phase across kills
+and outages; `phase_sequence` lists every phase the checkpoint poll saw across the runs, in
+order, and `verdict` is the last run's stdout.
 
 The kill proof has been shown to pass at 20,000 and 50,000 rows on a laptop with `fsync=off`
 under the default load, and not yet at the default table size, which needs the same host as

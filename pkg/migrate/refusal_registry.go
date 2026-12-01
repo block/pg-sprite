@@ -49,6 +49,15 @@ func backendUnavailableRefusal() verdict.Refusal {
 	return verdict.CapabilityBoundary(verdict.ReasonBackendUnavailable)
 }
 
+// addColumnProbeLockedRefusal: the statement routes off the native path only
+// because a column add's catalog-only proof met another session's lock. The
+// engine may run it natively once the lock is released and the statement is
+// planned again, so the class is environmental, not a missing backend.
+func addColumnProbeLockedRefusal() verdict.Refusal {
+	return verdict.Environmental(verdict.ReasonBackendUnavailable).
+		WithCause(verdict.CauseAddColumnProbeLocked)
+}
+
 // tableTooLargeRefusal: the size policy prevents a blind bounded attempt.
 func tableTooLargeRefusal() verdict.Refusal {
 	return verdict.Environmental(verdict.ReasonTableTooLarge)
@@ -127,6 +136,7 @@ func siteRefusals() []siteRefusal {
 		{"rewrite-required", rewriteRequiredRefusal()},
 		{"app-breaking-rename", appBreakingRenameRefusal()},
 		{"backend-unavailable", backendUnavailableRefusal()},
+		{"backend-unavailable/add-column-probe-locked", addColumnProbeLockedRefusal()},
 		{"table-too-large", tableTooLargeRefusal()},
 		{"insufficient-privileges", insufficientPrivilegesRefusal()},
 		{"budget-exceeded", budgetExceededRefusal()},

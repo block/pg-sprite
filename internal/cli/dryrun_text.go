@@ -172,7 +172,14 @@ func writeStatementDiagnostics(w *stickyWriter, n int, ps plan.Statement, runner
 	// whose type makes it NOT NULL, whose path names that type.
 	notNullHelped := false
 	columnLimitHelped := false
-	for _, d := range ps.Decisions {
+	decisions := ps.Decisions
+	if ps.Resumes != nil {
+		// The decisions classify the table's current shape, which the run
+		// does not route: it resumes the stopped copy-and-swap run, and the
+		// resume note below says so.
+		decisions = nil
+	}
+	for _, d := range decisions {
 		w.diag(decisionSeverity(ps, d), string(d.Reason),
 			fmt.Sprintf("%s — %s", d.Operation, decisionImpactText(d)))
 		codes = appendCode(codes, string(d.Reason))
@@ -200,6 +207,12 @@ func writeStatementDiagnostics(w *stickyWriter, n int, ps plan.Statement, runner
 		if d.Reason == planner.ReasonColumnLimit && !columnLimitHelped {
 			columnLimitHelped = true
 			w.diag("help", "", planner.ColumnLimitHelp(d.ColumnLimit))
+		}
+		if d.Reason == planner.ReasonTablespaceNotFound {
+			w.diag("help", "", planner.TablespaceNotFoundHelp)
+		}
+		if d.Reason == planner.ReasonTablespaceCreateDenied {
+			w.diag("help", "", planner.TablespaceCreateDeniedHelp)
 		}
 	}
 	if ps.Destructive {
@@ -345,7 +358,12 @@ func writeExecutionNotes(w *stickyWriter, ps plan.Statement, runner, desiredTabl
 		if desiredTable == "" {
 			// The imperative dry run ran the route's preflight under the
 			// run's own flags, which its copy-and-swap entry names.
-			w.diag("note", "", runner+" will run it as a copy-and-swap: build a shadow table with the change applied, copy the rows into it, verify, then swap the two under a brief lock")
+			if ps.Resumes != nil {
+				w.diag("note", "", runner+" will resume the copy-and-swap run of this statement stopped in phase "+ps.Resumes.Phase+
+					": it carries on from that phase with what the run left standing, whatever the statement routes to against the table's current shape")
+			} else {
+				w.diag("note", "", runner+" will run it as a copy-and-swap: build a shadow table with the change applied, copy the rows into it, verify, then swap the two under a brief lock")
+			}
 			w.diag("note", "", "this dry run ran the route's preflight under this command's flags — privileges, the table's shape, logical decoding for a live run, free disk — and wrote nothing; the run reads it again before anything executes")
 			return 1
 		}
@@ -538,7 +556,7 @@ func impactText(r planner.Reason) string {
 	case planner.ReasonGeneratedStored:
 		return "computing the stored column forces a full table rewrite under an exclusive lock that blocks reads and writes"
 	case planner.ReasonTypeRewrite:
-		return "converting or checking every row for the column's type forces a full table rewrite under an exclusive lock that blocks reads and writes"
+		return "the column's new type forces a full table rewrite, or a rebuild of every index on the column (every partition's, on a partitioned table), under an exclusive lock that blocks reads and writes"
 	case planner.ReasonRelocation:
 		return "physically moves the table's storage: rewrite-scale I/O under an exclusive lock that blocks reads and writes"
 	case planner.ReasonPartitionParentLock:
@@ -563,6 +581,10 @@ func impactText(r planner.Reason) string {
 		return "adds a NOT NULL column with no default to a table that holds rows; PostgreSQL refuses this because every existing row would hold NULL"
 	case planner.ReasonColumnLimit:
 		return "adds a column to a table that has used all of PostgreSQL's column numbers; a dropped column keeps its number until the table is rebuilt"
+	case planner.ReasonTablespaceNotFound:
+		return "names a tablespace the server does not have; PostgreSQL refuses this"
+	case planner.ReasonTablespaceCreateDenied:
+		return "names a tablespace the connected role holds no CREATE privilege on; PostgreSQL refuses this"
 	case planner.ReasonCascadingDrop:
 		return "CASCADE also drops the views, row-level security policies, and other tables' foreign keys that depend on it; drop those explicitly and resubmit without CASCADE"
 	case planner.ReasonUnsupportedOperation:
@@ -627,7 +649,7 @@ func refuseText(ps plan.Statement, r verdict.Reason) string {
 	if r == verdict.ReasonDeclarativeForeignKey {
 		return foreignKeyRefusalText(ps.RefusalCause)
 	}
-	if r != verdict.ReasonUnsupportedStatement {
+	if r != verdict.ReasonUnsupportedStatement && !routeRefused(ps, r) {
 		return verdictText(r)
 	}
 	if ps.Kind == schemadiff.ChangeSetGeneratedExpression {
@@ -677,7 +699,21 @@ func refuseText(ps plan.Statement, r verdict.Reason) string {
 		return d.Operation + " adds a column to " + planner.ColumnLimitSubject(d.ColumnLimit) +
 			", and a dropped column keeps its number until the table is rebuilt"
 	}
+	if d.Reason == planner.ReasonTablespaceNotFound {
+		return d.Operation + " names a tablespace the server does not have, and PostgreSQL refuses it"
+	}
+	if d.Reason == planner.ReasonTablespaceCreateDenied {
+		return d.Operation + " names a tablespace the connected role holds no CREATE privilege on, and PostgreSQL refuses it"
+	}
 	return "the planner knows no safe path for " + d.Operation
+}
+
+// routeRefused reports whether r is the reason of the refusal the planner's
+// refused operations are keyed on (plan.RoutedRefusal), so that
+// operation's decision explains it, as it does for insufficient-privileges
+// on a tablespace the role may not name.
+func routeRefused(ps plan.Statement, r verdict.Reason) bool {
+	return plan.FirstRefusedReason(ps.Decisions) != "" && plan.RoutedRefusal(ps.Decisions).Reason() == r
 }
 
 // firstRefusal returns the first decision the planner refused — the same

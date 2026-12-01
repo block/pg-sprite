@@ -175,7 +175,7 @@ func (c *DiscardCmd) run(ctx context.Context, out io.Writer) error {
 		report.Cause, report.Detail = cause, err.Error()
 		return c.finish(out, report, verdict.ErrRefused)
 	}
-	runner, err := schemachange.NewRunner(cfg, store, schemachange.RunOptions{})
+	runner, err := schemachange.NewRunner(cfg, store, c.runOptions())
 	if err != nil {
 		return err
 	}
@@ -227,6 +227,17 @@ func (c *DiscardCmd) run(ctx context.Context, out io.Writer) error {
 	default:
 		return fmt.Errorf("discard %s: %w", c.Table, err)
 	}
+}
+
+// runOptions is the Runner's policy for the discard: --lock-timeout is the
+// lock_timeout of every step that locks the table or its shadow — the
+// shadow drop and the write fence removal, each taking ACCESS EXCLUSIVE,
+// and the shadow drop of a run whose table is gone —
+// as it is for a copy-and-swap run, rather than each step's own default.
+// The checkpoint row's delete and the publication drop run on the pool,
+// whose sessions take the same lock_timeout from the flag.
+func (c *DiscardCmd) runOptions() schemachange.RunOptions {
+	return schemachange.RunOptions{Shadow: schemachange.Options{LockTimeout: c.LockTimeout}}
 }
 
 // discardFailure sorts a discard that returned err after dropping
