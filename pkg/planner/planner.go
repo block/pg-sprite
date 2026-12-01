@@ -515,6 +515,11 @@ type Decision struct {
 	// path is the domain's base type with its constraints on the column
 	// instead (see ConstrainedTypeHelp).
 	ConstrainedType string `json:"constrained_type,omitempty"`
+	// LiveType is the column's type before an ALTER COLUMN TYPE, as
+	// format_type renders it, when the live schema has the column. Present
+	// only for alter-column-type decisions. statement.StepTypeFit reads it to
+	// list the live values the new type cannot hold.
+	LiveType string `json:"live_type,omitempty"`
 	// ReplicatingPublications names the publications that send the change
 	// on to logical replication, each rendered "publication" with its
 	// identifier quoted, when the operation adds a column they send or
@@ -1906,6 +1911,7 @@ func classifyOp(op statement.Op, st statement.Statement, facts Facts, sql string
 
 	case statement.OpAlterColumnType:
 		d.Route, d.Reason, d.Unverified = classifyTypeChange(op, facts)
+		d.LiveType = facts.ColumnTypes[op.Column]
 		if swapsTimeZone(op, facts) {
 			d.ReadsInTimeZone = facts.SessionTimeZone
 		}
