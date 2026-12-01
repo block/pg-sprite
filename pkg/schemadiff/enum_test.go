@@ -99,9 +99,10 @@ func TestCreateEnumTypeCreatesTheDeclaredType(t *testing.T) {
 	assert.Equal(t, `CREATE TYPE app.placeholder AS ENUM ()`, changes[0].SQL)
 }
 
-// PostgreSQL cannot drop or move an enum label, so a file that drops a
-// live label (removed or renamed) or lists the live labels in another
-// order is refused with its cause, and nothing is planned.
+// PostgreSQL cannot drop or move an enum label, so a file that lists a new
+// label in place of a live one (a rename it cannot tell from a swap) or
+// lists the live labels in another order is refused with its cause, and
+// nothing is planned.
 func TestDiffEnumTypeRefusesWhatPostgreSQLCannotDo(t *testing.T) {
 	live := EnumType{Schema: "app", Name: "member_role", Labels: []string{"owner", "admin", "member"}}
 	cases := []struct {
@@ -111,16 +112,24 @@ func TestDiffEnumTypeRefusesWhatPostgreSQLCannotDo(t *testing.T) {
 		message string
 	}{
 		{
-			name:    "removed",
-			desired: "CREATE TYPE member_role AS ENUM ('owner', 'member')",
-			cause:   CauseEnumValueRemoved,
-			message: "enum type app.member_role carries ('admin'), which the file no longer lists",
-		},
-		{
-			name:    "renamed",
+			name:    "replaced in place",
 			desired: "CREATE TYPE member_role AS ENUM ('owner', 'administrator', 'member')",
 			cause:   CauseEnumValueRemoved,
-			message: "rename it with ALTER TYPE ... RENAME VALUE",
+			message: "enum type app.member_role carries 'admin', which the file no longer lists, and the file lists 'administrator' in its place; " +
+				`PostgreSQL cannot drop an enum label, so to rename it run ALTER TYPE "app"."member_role" RENAME VALUE 'admin' TO 'administrator' on the database and plan again, ` +
+				"or list both labels in the file to keep 'admin' and add 'administrator'",
+		},
+		{
+			name:    "replaced at the end",
+			desired: "CREATE TYPE member_role AS ENUM ('owner', 'admin', 'guest')",
+			cause:   CauseEnumValueRemoved,
+			message: `RENAME VALUE 'member' TO 'guest'`,
+		},
+		{
+			name:    "several replaced in one place",
+			desired: "CREATE TYPE member_role AS ENUM ('owner', 'editor', 'viewer')",
+			cause:   CauseEnumValueRemoved,
+			message: "carries ('admin', 'member'), which the file no longer lists, and the file lists ('editor', 'viewer') in their place",
 		},
 		{
 			name:    "reordered",
@@ -140,6 +149,68 @@ func TestDiffEnumTypeRefusesWhatPostgreSQLCannotDo(t *testing.T) {
 			assert.Contains(t, err.Error(), tc.message)
 		})
 	}
+}
+
+// A live label the file no longer lists, with no new label in its place,
+// stays on the type: PostgreSQL cannot drop it, so the diff plans only the
+// labels the file adds, and EnumAdvisories names each kept label in live
+// order.
+func TestDiffEnumTypeKeepsALabelTheFileDropped(t *testing.T) {
+	live := EnumType{Schema: "app", Name: "member_role", Labels: []string{"owner", "admin", "member", "guest"}}
+	cases := []struct {
+		name    string
+		desired string
+		changes []string
+		kept    []string
+	}{
+		{
+			name:    "one label dropped",
+			desired: "CREATE TYPE member_role AS ENUM ('owner', 'member', 'guest')",
+			kept:    []string{"admin"},
+		},
+		{
+			name:    "labels dropped at both ends",
+			desired: "CREATE TYPE member_role AS ENUM ('admin', 'member')",
+			kept:    []string{"owner", "guest"},
+		},
+		{
+			name:    "a label dropped and another added elsewhere",
+			desired: "CREATE TYPE member_role AS ENUM ('owner', 'member', 'guest', 'banned')",
+			changes: []string{`ALTER TYPE app.member_role ADD VALUE 'banned'`},
+			kept:    []string{"admin"},
+		},
+		{
+			name:    "every label still listed",
+			desired: "CREATE TYPE member_role AS ENUM ('owner', 'admin', 'member', 'guest')",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			desired := desiredEnum(t, tc.desired)
+			changes, err := DiffEnumType(live, desired)
+			require.NoError(t, err)
+			var sql []string
+			for _, c := range changes {
+				assert.Equal(t, ChangeAddEnumValue, c.Kind)
+				sql = append(sql, c.SQL)
+			}
+			assert.Equal(t, tc.changes, sql)
+			var kept []string
+			for _, a := range EnumAdvisories(live, desired) {
+				assert.Equal(t, AdvisoryEnumLabelKept, a.Kind)
+				assert.Empty(t, a.Index)
+				kept = append(kept, a.Label)
+			}
+			assert.Equal(t, tc.kept, kept)
+		})
+	}
+}
+
+// An enum label advisory names its label as the literal a file lists it as,
+// quotes doubled, and an index advisory names its index.
+func TestAdvisorySubject(t *testing.T) {
+	assert.Equal(t, `label 'it''s'`, Advisory{Kind: AdvisoryEnumLabelKept, Label: "it's"}.Subject())
+	assert.Equal(t, `index "orders_idx"`, Advisory{Kind: AdvisoryInvalidIndexUndeclared, Index: "orders_idx"}.Subject())
 }
 
 // Diffing one type against another is a caller bug, refused rather than

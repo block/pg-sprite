@@ -94,6 +94,7 @@ func TestAdvisoryKindsVocabularyPinned(t *testing.T) {
 	assert.Equal(t, []AdvisoryKind{
 		AdvisoryInvalidIndexRebuild,
 		AdvisoryInvalidIndexUndeclared,
+		AdvisoryEnumLabelKept,
 	}, AdvisoryKinds())
 }
 
