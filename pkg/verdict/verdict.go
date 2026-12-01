@@ -29,8 +29,9 @@ const (
 	ExitCodeAcceptedBlocking = 3
 )
 
-// ErrRefused is the sentinel the CLI returns after printing a refusal
-// verdict, so the entry point can map it to ExitCodeRefused.
+// ErrRefused is the sentinel the CLI returns after printing a refusal, a
+// refusal verdict or a lint report with error findings, so the entry point
+// can map it to ExitCodeRefused.
 var ErrRefused = errors.New("refused")
 
 // ErrAcceptedBlocking is returned after an accepted-blocking verdict is
@@ -555,6 +556,13 @@ const (
 	// since the review; the operator pinned the wrong value, and the detail
 	// names the plan's own fingerprint to pin instead.
 	CausePinnedRefusedPreview Cause = "pinned-refused-preview"
+	// CauseAddColumnProbeLocked: under ReasonBackendUnavailable, every
+	// operation the statement routes off the native path is a column add
+	// whose catalog-only proof met a lock another session held, which the
+	// probe does not wait for. Nothing was executed; planning the same
+	// statement again once the lock is released can prove the add runs in
+	// place, so the refusal is environmental rather than a missing backend.
+	CauseAddColumnProbeLocked Cause = "add-column-probe-locked"
 )
 
 // Verdict is the structured outcome of one migrate invocation.
@@ -612,8 +620,14 @@ type Verdict struct {
 	// be assumed to resume here until the catalog is inspected.
 	FailedStepSQL string `json:"failed_step_sql,omitempty"`
 	// Attempts is how many bounded attempts ran before a lock-budget
-	// refusal, so automation can tell an exhausted bounded retry from a
-	// single cancelled attempt; zero for every other verdict.
+	// refusal, or before a copy-and-swap run stopped because its cutover
+	// spent every lock attempt (code budget-lock-exceeded, or
+	// execution-failed when the last attempt ended on the server's lock
+	// timeout or deadlock refusal), so automation can tell an exhausted
+	// bounded retry from a single cancelled attempt; zero for every other
+	// verdict, including one whose code outranks the spent cutover and a
+	// live copy-and-swap run that a reader or writer outlasted before it
+	// made any cutover attempt.
 	Attempts int `json:"attempts,omitempty"`
 	// Statement is the submitted SQL.
 	Statement string `json:"statement"`
@@ -697,6 +711,21 @@ type Verdict struct {
 	// already existed. Detail says the same for a reader. False for every
 	// other verdict.
 	TableCreated bool `json:"table_created,omitempty"`
+	// AlreadyDetached is true on an executed verdict for a DETACH PARTITION
+	// whose partition was already a table of its own with the table's
+	// columns when the run read the catalog, so nothing ran. That is the
+	// state an earlier run, or a concurrent detach the server finished after
+	// its client went away, leaves; the catalog keeps no record of a finished
+	// detach, so a same-shaped table that never was a partition reads the
+	// same. ExecutedSQL is empty, and Detail says the same for a reader.
+	// False for every other verdict.
+	AlreadyDetached bool `json:"already_detached,omitempty"`
+	// AlreadyNotNull is true on an executed verdict for a lone SET NOT NULL
+	// whose column was already NOT NULL on the table and every table below
+	// it, with no helper CHECK of an earlier run left, when the run read the
+	// catalog, so nothing ran. ExecutedSQL is empty, and Detail says the
+	// same for a reader. False for every other verdict.
+	AlreadyNotNull bool `json:"already_not_null,omitempty"`
 	// ExtensionSchemas is set on a verdict whose run created the table
 	// from a desired file that named extension schemas: the schemas the
 	// create's unqualified names also resolved against, in search order
@@ -767,6 +796,13 @@ type Verdict struct {
 	// carries, present whenever one blocks the change, whatever the
 	// refusal's reason, and empty otherwise.
 	DependentTriggers []string `json:"dependent_triggers,omitempty"`
+	// DependentRules names the rewrite rules that read the column a
+	// refused statement retypes or drops, each rendered "rule" ON
+	// "schema"."table" with every identifier quoted, sorted. The same list
+	// the plan report's refused decision carries, present whenever one
+	// blocks the change, whatever the refusal's reason, and empty
+	// otherwise.
+	DependentRules []string `json:"dependent_rules,omitempty"`
 	// DependentPublications names the publications whose column list or
 	// row filter for the table names the column a refused statement
 	// retypes or drops, each rendered "publication" with its identifier
@@ -808,7 +844,9 @@ type Verdict struct {
 	// ExecutedSQL is the ordered SQL the engine actually ran and committed.
 	// On an executed verdict it is the substituted safer native sequence
 	// (empty when the submitted form ran as-is — a non-empty value is what
-	// tells automation a substitution happened). On a failed verdict it is
+	// tells automation a substitution happened — or when nothing ran
+	// because AlreadyDetached or AlreadyNotNull is set). On a failed verdict
+	// it is
 	// the committed prefix that remains: empty means nothing is known to
 	// have committed — and nothing at all did, unless Code is an
 	// outcome-unknown code, in which case the failed step itself (or the

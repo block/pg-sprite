@@ -91,9 +91,14 @@ func (c *MigrateCmd) runDryRun(ctx context.Context, out io.Writer) error {
 	// table, and that a restart has a copy-and-swap run to start over,
 	// before its stopped-run, destructive, and copy-and-swap gates, and so
 	// does the dry run. A missing target
-	// table keeps its table-not-found report, and an index rename and an
-	// enum value add run through their own executors before the apply
-	// reads either acknowledgement.
+	// table keeps its table-not-found report, and an index rename, an
+	// enum value add, and an enum type create run through their own
+	// executors before the apply reads either acknowledgement.
+	// A statement that names a type refuses every acknowledgement that
+	// names a table before its executor runs, and so does the dry run.
+	if err := migrate.RejectTypeStatementAcks(st, opts); err != nil {
+		return err
+	}
 	tableFound := facts.TableExists == nil || *facts.TableExists
 	if tableFound && !runsOwnExecutor(st) {
 		if err := migrate.CheckCopySwapAcknowledgements(ctx, pool, st, facts.Schema, facts.Table,
@@ -184,8 +189,29 @@ func (c *MigrateCmd) runDryRun(ctx context.Context, out io.Writer) error {
 		if err = plan.RoutePartitionedForeignKeyBuilds(&report, facts.Target.ServerMajor()); err != nil {
 			return err
 		}
+		// An ATTACH PARTITION ... FOR VALUES runs as the online attach on
+		// apply, which builds the proofs the planner cannot, so the dry run
+		// plans it as executing rather than rewrite-required.
+		if err = plan.RouteOnlineAttach(&report); err != nil {
+			return err
+		}
 		if err = plan.RoutePartitionedParent(&report, facts.Target.ServerMajor()); err != nil {
 			return err
+		}
+	}
+	// The apply hands the statement a copy-and-swap run stopped on the
+	// table records back to copy-and-swap, whatever it routes to against
+	// the table's current shape, and resumes the run, so the dry run plans
+	// that resume. A missing target table keeps its table-not-found report.
+	if !tableMissing(report) {
+		resume, resumes, err := migrate.ResumesStoppedRun(ctx, pool, st, facts.Schema, facts.Table, opts)
+		if err != nil {
+			return err
+		}
+		if resumes {
+			if err = plan.ResumeStoppedRun(&report, resume); err != nil {
+				return err
+			}
 		}
 	}
 	// A refusal the apply decides from the routed steps' shape alone is
@@ -193,9 +219,9 @@ func (c *MigrateCmd) runDryRun(ctx context.Context, out io.Writer) error {
 	// verdict instead of an executable plan. The checks that need live
 	// facts (size guard, privileges) stay the apply's; a missing target
 	// table is reported as such, since the apply stops there first. An
-	// index rename and an enum value add are each run by their own
-	// executor, not the sequence executor, so the sequence admission does
-	// not apply to them.
+	// index rename, an enum value add, and an enum type create are each run
+	// by their own executor, not the sequence executor, so the sequence
+	// admission does not apply to them.
 	if !tableMissing(report) && !runsOwnExecutor(st) {
 		for _, ps := range report.Statements {
 			if ps.Disposition != router.DispositionExecute {
@@ -216,6 +242,8 @@ func (c *MigrateCmd) runDryRun(ctx context.Context, out io.Writer) error {
 				admit = migrate.AdmitPartitionedKeyRequest
 			case planner.ExecutionPartitionedForeignKeyBuild:
 				admit = migrate.AdmitPartitionedForeignKeyRequest
+			case planner.ExecutionOnlineAttach:
+				admit = migrate.AdmitOnlineAttachRequest
 			}
 			v, refused, admitErr := admit(st, report.Schema, ps.ExecSQL)
 			if admitErr != nil {
@@ -293,5 +321,9 @@ func partitionedCatalogAdmission(e planner.Execution) func(context.Context, *pgx
 // runsOwnExecutor reports whether the apply runs the statement through an
 // executor of its own rather than the sequence executor.
 func runsOwnExecutor(st statement.Statement) bool {
-	return st.Kind() == statement.KindRenameIndex || st.Kind() == statement.KindAddEnumValue
+	switch st.Kind() {
+	case statement.KindRenameIndex, statement.KindAddEnumValue, statement.KindCreateEnumType:
+		return true
+	}
+	return false
 }

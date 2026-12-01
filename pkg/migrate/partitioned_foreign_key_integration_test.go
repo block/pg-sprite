@@ -15,22 +15,29 @@ import (
 	"github.com/block/pg-sprite/pkg/verdict"
 )
 
-// partitionedEvents creates accounts and events partitioned by created_at,
-// with two partitions whose rows all reference an account, and returns the
-// pool, the connection URL, and the schema. It skips on PostgreSQL 18 and
-// later, where the foreign key takes the ordinary NOT VALID then VALIDATE
-// route rather than the partitioned build.
+// partitionedEvents is partitionedEventsOnServer, skipped on PostgreSQL 18
+// and later, where the foreign key takes the ordinary NOT VALID then
+// VALIDATE route rather than the partitioned build.
 func partitionedEvents(t *testing.T) (*pgxpool.Pool, string, string) {
 	t.Helper()
-	url := testutil.StartPostgres(t)
-	pool, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: url})
-	require.NoError(t, err)
-	t.Cleanup(pool.Close)
+	pool, url, schema := partitionedEventsOnServer(t)
 	major, err := dbconn.ServerMajor(t.Context(), pool)
 	require.NoError(t, err)
 	if major >= 18 {
 		t.Skipf("PostgreSQL %d accepts NOT VALID on a partitioned table, so the foreign key takes the ordinary route", major)
 	}
+	return pool, url, schema
+}
+
+// partitionedEventsOnServer creates accounts and events partitioned by
+// created_at, with two partitions whose rows all reference an account, and
+// returns the pool, the connection URL, and the schema.
+func partitionedEventsOnServer(t *testing.T) (*pgxpool.Pool, string, string) {
+	t.Helper()
+	url := testutil.StartPostgres(t)
+	pool, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: url})
+	require.NoError(t, err)
+	t.Cleanup(pool.Close)
 	schema := testutil.NewSchema(t, pool)
 	_, err = pool.Exec(t.Context(), fmt.Sprintf(`
 		CREATE TABLE %[1]s.accounts (

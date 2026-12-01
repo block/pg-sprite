@@ -172,9 +172,29 @@ func addsKeyOverColumns(op statement.Op) bool {
 	return op.Constraint == statement.ConstraintPrimaryKey || op.Constraint == statement.ConstraintUnique
 }
 
-// partitionedNotValidForeignKeyMajor is the first PostgreSQL major that
-// accepts ADD FOREIGN KEY ... NOT VALID on a partitioned table.
-const partitionedNotValidForeignKeyMajor = 18
+// RoutesToOnlineAttach reports whether a statement is the ATTACH PARTITION
+// the online attach carries: an ALTER TABLE whose only subcommand attaches a
+// table FOR VALUES. A front door asks it of the submitted statement, which
+// the planner marks rewrite-required because the submitted form scans the
+// new table under ACCESS EXCLUSIVE, and runs the online attach with the
+// statement itself. An attach of a DEFAULT partition is false: the flow
+// cannot prove a table holds no row of any other partition's bound, so it
+// stays rewrite-required. A statement that does not parse is an error.
+func RoutesToOnlineAttach(sql string) (bool, error) {
+	attach, ok, err := statement.AttachedPartition(sql)
+	if err != nil {
+		return false, fmt.Errorf("check online attach routing: %w", err)
+	}
+	return ok && !attach.Bound.Default, nil
+}
+
+// PartitionedNotValidForeignKeyMajor is the first PostgreSQL major that
+// accepts ADD FOREIGN KEY ... NOT VALID on a partitioned table. Before it, a
+// foreign key on a partitioned table is added online only by the
+// partitioned foreign key build (pkg/executor); from it, by the ordinary NOT
+// VALID then VALIDATE steps. It is the one cutoff the routing here, the
+// partitioned-parent refusal, and the build's own server check share.
+const PartitionedNotValidForeignKeyMajor = 18
 
 // RoutesToPartitionedForeignKeyBuild reports whether a statement whose target
 // is a partitioned table, on a server of major version serverMajor, is the
@@ -193,7 +213,7 @@ const partitionedNotValidForeignKeyMajor = 18
 // meet RefusesPartitionedParent as before. A statement that does not parse is
 // an error, as it is for RefusesPartitionedParent.
 func RoutesToPartitionedForeignKeyBuild(serverMajor int, sql string) (bool, error) {
-	if serverMajor >= partitionedNotValidForeignKeyMajor {
+	if serverMajor >= PartitionedNotValidForeignKeyMajor {
 		return false, nil
 	}
 	st, err := statement.ParseOne(sql)
@@ -261,7 +281,7 @@ func RefusesPartitionedParent(serverMajor int, execSQL []string) (PartitionRefus
 			if op.Kind == statement.OpAddConstraint && op.UsingIndex {
 				return PartitionCauseIndexAdoption, nil
 			}
-			if serverMajor < 18 && op.Kind == statement.OpAddConstraint &&
+			if serverMajor < PartitionedNotValidForeignKeyMajor && op.Kind == statement.OpAddConstraint &&
 				op.Constraint == statement.ConstraintForeignKey && op.NotValid {
 				return PartitionCauseNotValidForeignKey, nil
 			}

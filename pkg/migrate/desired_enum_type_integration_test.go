@@ -84,9 +84,46 @@ func TestRunDesiredEnumTypeAddsLabelsInDeclaredOrder(t *testing.T) {
 	assert.Contains(t, again.Detail, "already converged")
 }
 
+// A desired enum type file that reverts a label addition no longer lists a
+// label the live type carries. PostgreSQL cannot drop it, so the plan adds
+// only the label the file adds and names the dropped one as kept. The run
+// adds that label, leaves the dropped one in place, and says the type keeps
+// it; a second run finds nothing to do and says the same.
+func TestRunDesiredEnumTypeKeepsALabelTheFileDropped(t *testing.T) {
+	pool := enumPool(t)
+	schema := testutil.NewSchema(t, pool)
+	_, err := pool.Exec(t.Context(), fmt.Sprintf(`CREATE TYPE %s.order_status AS ENUM ('new', 'paid', 'shipped')`, schema))
+	require.NoError(t, err)
+	desired := parseEnumType(t, `CREATE TYPE order_status AS ENUM ('new', 'shipped', 'delivered');`)
+	kept := []schemadiff.Advisory{{Kind: schemadiff.AdvisoryEnumLabelKept, Label: "paid"}}
+
+	report, err := diffplan.PlanEnumType(t.Context(), pool, schema, desired)
+	require.NoError(t, err)
+	assert.Equal(t, router.DispositionExecute, report.Disposition)
+	require.Len(t, report.Statements, 1)
+	assert.Equal(t, fmt.Sprintf("ALTER TYPE %s.order_status ADD VALUE 'delivered'", schema), report.Statements[0].SQL)
+	assert.Equal(t, kept, report.Advisories)
+
+	res, err := migrate.RunDesiredEnumType(t.Context(), pool,
+		migrate.EnumTypeRequest{Schema: schema, Desired: desired, ExpectedFingerprint: report.Fingerprint}, runOptions())
+	require.NoError(t, err)
+	assert.Equal(t, verdict.OutcomeExecuted, res.Outcome, "%s: %s", res.Reason, res.Detail)
+	require.Len(t, res.Verdicts, 1)
+	assert.Equal(t, []string{"new", "paid", "shipped", "delivered"}, liveEnumLabels(t, pool, schema, "order_status"))
+
+	again, err := migrate.RunDesiredEnumType(t.Context(), pool,
+		migrate.EnumTypeRequest{Schema: schema, Desired: desired}, runOptions())
+	require.NoError(t, err)
+	assert.Equal(t, verdict.OutcomeExecuted, again.Outcome)
+	assert.Empty(t, again.Plan.Statements)
+	assert.Equal(t, kept, again.Plan.Advisories)
+	assert.Equal(t, "already converged: the live enum type carries every label the file lists; nothing to run; "+
+		"PostgreSQL cannot drop an enum label, so the type keeps label 'paid', which the file no longer lists", again.Detail)
+}
+
 // A desired enum type file the live type cannot converge onto is refused
-// before anything runs, classed by why: a type that does not exist yet or a
-// label the file dropped is the owner's to fix directly, labels listed out
+// before anything runs, classed by why: a label the file replaced is the
+// owner's to fix directly, labels listed out
 // of live order are the file's to correct, and a name that holds a table's
 // row type is not an enum at all. The live type keeps its labels.
 func TestRunDesiredEnumTypeRefusesWhatItCannotConverge(t *testing.T) {
@@ -99,14 +136,9 @@ func TestRunDesiredEnumTypeRefusesWhatItCannotConverge(t *testing.T) {
 		class   verdict.Class
 		owner   verdict.Owner
 	}{
-		{"missing type", "", `CREATE TYPE order_status AS ENUM ('new');`,
-			"does not exist, and a plan never creates a type", verdict.ClassNoOnlineSafetyProblem, verdict.OwnerDirectOperator},
-		{"label removed", `CREATE TYPE %s.order_status AS ENUM ('new', 'paid', 'shipped')`,
-			`CREATE TYPE order_status AS ENUM ('new', 'shipped');`,
-			"carries ('paid'), which the file no longer lists", verdict.ClassNoOnlineSafetyProblem, verdict.OwnerDirectOperator},
-		{"label renamed", `CREATE TYPE %s.order_status AS ENUM ('new', 'paid')`,
+		{"label replaced", `CREATE TYPE %s.order_status AS ENUM ('new', 'paid')`,
 			`CREATE TYPE order_status AS ENUM ('new', 'settled');`,
-			"carries ('paid'), which the file no longer lists", verdict.ClassNoOnlineSafetyProblem, verdict.OwnerDirectOperator},
+			`RENAME VALUE 'paid' TO 'settled' on the database`, verdict.ClassNoOnlineSafetyProblem, verdict.OwnerDirectOperator},
 		{"labels reordered", `CREATE TYPE %s.order_status AS ENUM ('new', 'paid')`,
 			`CREATE TYPE order_status AS ENUM ('paid', 'new', 'shipped');`,
 			"sorts its labels as ('new', 'paid'), and the file lists them as ('paid', 'new')", verdict.ClassByDesign, ""},
@@ -227,10 +259,10 @@ func TestRunDesiredEnumTypeRefusesAStalePlan(t *testing.T) {
 // A run reports executed only when the type, read again after its last
 // commit, matches the file. Here an event trigger stands in for another
 // session: when the run adds a label, it adds one the file does not list.
-// The fresh plan is then a refusal, since PostgreSQL cannot drop a label,
-// so the run fails with convergence unverifiable rather than reporting
-// executed, and the label it added stays committed with its verdict
-// executed.
+// The fresh plan keeps a label neither the file nor the reviewed plan
+// lists, so the run fails with convergence unverifiable rather than
+// reporting executed, and the label it added stays committed with its
+// verdict executed.
 func TestRunDesiredEnumTypeFailsWhenTheTypeChangesAfterTheLastCommit(t *testing.T) {
 	pool := enumPool(t)
 	schema := testutil.NewSchema(t, pool)
@@ -250,10 +282,101 @@ func TestRunDesiredEnumTypeFailsWhenTheTypeChangesAfterTheLastCommit(t *testing.
 		migrate.EnumTypeRequest{Schema: schema, Desired: desired}, runOptions())
 	require.Error(t, err)
 	assert.NotErrorIs(t, err, migrate.ErrNotConverged)
-	assert.ErrorIs(t, err, schemadiff.ErrUnsupportedChange)
+	assert.ErrorContains(t, err, "carries label 'stray', which neither the file nor the reviewed plan lists, so the type changed during the run")
 	assert.Equal(t, verdict.OutcomeFailed, res.Outcome)
 	assert.Equal(t, &migrate.Convergence{Status: migrate.ConvergenceUnverifiable}, res.Convergence)
 	require.Len(t, res.Verdicts, 1)
 	assert.Equal(t, verdict.OutcomeExecuted, res.Verdicts[0].Outcome)
 	assert.Equal(t, []string{"new", "paid", "stray"}, liveEnumLabels(t, pool, schema, "order_status"))
+}
+
+// A desired enum type file for a type the schema lacks plans one native
+// CREATE TYPE with the file's labels in declared order. The run creates it,
+// and a second run finds the type converged.
+func TestRunDesiredEnumTypeCreatesAMissingType(t *testing.T) {
+	pool := enumPool(t)
+	schema := testutil.NewSchema(t, pool)
+	desired := parseEnumType(t, `CREATE TYPE order_status AS ENUM ('new', 'paid', 'shipped');`)
+
+	report, err := diffplan.PlanEnumType(t.Context(), pool, schema, desired)
+	require.NoError(t, err)
+	assert.Equal(t, "order_status", report.Type)
+	assert.Equal(t, router.DispositionExecute, report.Disposition)
+	require.Len(t, report.Statements, 1)
+	st := report.Statements[0]
+	assert.Equal(t, fmt.Sprintf("CREATE TYPE %s.order_status AS ENUM ('new', 'paid', 'shipped')", schema), st.SQL)
+	assert.Equal(t, schemadiff.ChangeCreateEnumType, st.Kind)
+	assert.Equal(t, planner.RouteNative, st.Route)
+	assert.Equal(t, router.BackendNative, st.Backend)
+	assert.False(t, st.Destructive)
+
+	res, err := migrate.RunDesiredEnumType(t.Context(), pool,
+		migrate.EnumTypeRequest{Schema: schema, Desired: desired, ExpectedFingerprint: report.Fingerprint}, runOptions())
+	require.NoError(t, err)
+	assert.Equal(t, verdict.OutcomeExecuted, res.Outcome, "%s: %s", res.Reason, res.Detail)
+	require.Len(t, res.Verdicts, 1)
+	assert.Equal(t, verdict.OutcomeExecuted, res.Verdicts[0].Outcome, res.Verdicts[0].Detail)
+	assert.Contains(t, res.Verdicts[0].Detail, "created enum type "+schema+".order_status")
+	assert.Equal(t, []string{"new", "paid", "shipped"}, liveEnumLabels(t, pool, schema, "order_status"))
+
+	again, err := migrate.RunDesiredEnumType(t.Context(), pool,
+		migrate.EnumTypeRequest{Schema: schema, Desired: desired}, runOptions())
+	require.NoError(t, err)
+	assert.Equal(t, verdict.OutcomeExecuted, again.Outcome)
+	assert.Empty(t, again.Plan.Statements)
+	assert.Contains(t, again.Detail, "already converged")
+}
+
+// The imperative door creates an enum type in the named schema, refuses a
+// second CREATE TYPE at a name a type or a table's row type already holds as
+// a collision without changing the occupant, and refuses a table
+// acknowledgement, which does not apply to a type.
+func TestRunCreatesAnEnumType(t *testing.T) {
+	pool := enumPool(t)
+	schema := testutil.NewSchema(t, pool)
+	create := fmt.Sprintf("CREATE TYPE %s.mood AS ENUM ('happy', 'sad')", schema)
+
+	v, err := migrate.Run(t.Context(), pool, parseOne(t, create), runOptions())
+	require.NoError(t, err)
+	assert.Equal(t, verdict.OutcomeExecuted, v.Outcome, "%s: %s", v.Reason, v.Detail)
+	assert.Equal(t, []string{"happy", "sad"}, liveEnumLabels(t, pool, schema, "mood"))
+
+	v, err = migrate.Run(t.Context(), pool, parseOne(t, fmt.Sprintf("CREATE TYPE %s.mood AS ENUM ('calm')", schema)), runOptions())
+	require.NoError(t, err)
+	assert.Equal(t, verdict.OutcomeRefused, v.Outcome)
+	assert.Equal(t, verdict.ReasonCreateCollision, v.Reason)
+	assert.Contains(t, v.Detail, "nothing was executed")
+	assert.Equal(t, []string{"happy", "sad"}, liveEnumLabels(t, pool, schema, "mood"))
+
+	_, err = pool.Exec(t.Context(), fmt.Sprintf("CREATE TABLE %s.orders (id int)", schema))
+	require.NoError(t, err)
+	v, err = migrate.Run(t.Context(), pool, parseOne(t, fmt.Sprintf("CREATE TYPE %s.orders AS ENUM ('a')", schema)), runOptions())
+	require.NoError(t, err)
+	assert.Equal(t, verdict.OutcomeRefused, v.Outcome)
+	assert.Equal(t, verdict.ReasonCreateCollision, v.Reason)
+	assert.Contains(t, v.Detail, "row type")
+
+	opts := runOptions()
+	opts.AllowDestructive = schema + ".orders"
+	_, err = migrate.Run(t.Context(), pool, parseOne(t, fmt.Sprintf("CREATE TYPE %s.weather AS ENUM ('a')", schema)), opts)
+	require.ErrorIs(t, err, migrate.ErrEnumValueAcknowledgement)
+	assert.Contains(t, err.Error(), "creating an enum type discards nothing")
+}
+
+// An unqualified CREATE TYPE ... AS ENUM lands in the session's creation
+// schema, the first schema on its search_path.
+func TestRunCreatesAnUnqualifiedEnumTypeInTheCreationSchema(t *testing.T) {
+	pool := enumPool(t)
+	schema := testutil.NewSchema(t, pool)
+	pc := pool.Config().Copy()
+	pc.ConnConfig.RuntimeParams["search_path"] = schema + ", public"
+	scoped, err := pgxpool.NewWithConfig(t.Context(), pc)
+	require.NoError(t, err)
+	t.Cleanup(scoped.Close)
+
+	v, err := migrate.Run(t.Context(), scoped, parseOne(t, "CREATE TYPE mood AS ENUM ('happy')"), runOptions())
+	require.NoError(t, err)
+	assert.Equal(t, verdict.OutcomeExecuted, v.Outcome, "%s: %s", v.Reason, v.Detail)
+	assert.Contains(t, v.Detail, "created enum type "+schema+".mood")
+	assert.Equal(t, []string{"happy"}, liveEnumLabels(t, pool, schema, "mood"))
 }

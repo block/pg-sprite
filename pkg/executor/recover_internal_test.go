@@ -411,3 +411,11 @@ func TestIsBoundedOutcomeRoutesEveryCancellationCause(t *testing.T) {
 		})
 	}
 }
+
+// The name the recovery gives an abandoned entry marks it as pg-sprite's own
+// debris; any other name, including one that only mentions the prefix, does not.
+func TestIsQuarantinedIndex(t *testing.T) {
+	assert.True(t, IsQuarantinedIndex(quarantineName(337820)))
+	assert.False(t, IsQuarantinedIndex("events_name_key"))
+	assert.False(t, IsQuarantinedIndex("old_pgsprite_abandoned_1"))
+}

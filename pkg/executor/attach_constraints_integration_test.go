@@ -131,23 +131,19 @@ func TestEnsureAttachConstraintsGivesTheTableTheParentsChecksAndNotNulls(t *test
 			func(_ progress.Operation, sql string) { ran = append(ran, sql) })
 		require.NoError(t, err)
 		qualified := pgx.Identifier{f.schema, "payments_2027"}.Sanitize()
-		// Each helper's expression is the server's own print of it.
-		idHelper := table.proof(attachProofNotNull, "(id IS NOT NULL)", "")
-		paidHelper := table.proof(attachProofNotNull, "(paid IS NOT NULL)", "")
+		// The helper's expression is the server's own print of it.
+		helper := table.proof(attachProofNotNull, "((id IS NOT NULL) AND (paid IS NOT NULL))", "")
 		assert.Equal(t, []string{
 			table.proof(attachProofParent, "(amount > 0)", "payments_amount_positive").addSQL(),
 			table.proof(attachProofParent, "(amount > 0)", "payments_amount_positive").validateSQL(),
 			table.proof(attachProofParent, "(length(currency) = 3)", "payments_currency_code").addSQL(),
 			table.proof(attachProofParent, "(length(currency) = 3)", "payments_currency_code").validateSQL(),
-			idHelper.addSQL(),
-			idHelper.validateSQL(),
+			helper.addSQL(),
+			helper.validateSQL(),
 			"ALTER TABLE " + qualified + ` ALTER COLUMN "id" SET NOT NULL`,
-			"ALTER TABLE " + qualified + " DROP CONSTRAINT " + pgx.Identifier{idHelper.name()}.Sanitize(),
-			paidHelper.addSQL(),
-			paidHelper.validateSQL(),
 			"ALTER TABLE " + qualified + ` ALTER COLUMN "paid" SET NOT NULL`,
-			"ALTER TABLE " + qualified + " DROP CONSTRAINT " + pgx.Identifier{paidHelper.name()}.Sanitize(),
-		}, ran, "each column's helper is validated before SET NOT NULL and dropped after it")
+			"ALTER TABLE " + qualified + " DROP CONSTRAINT " + pgx.Identifier{helper.name()}.Sanitize(),
+		}, ran, "one helper covers both columns, validated before either SET NOT NULL and dropped after both")
 		assert.Equal(t, []attachConstraintResult{
 			{check: "payments_amount_positive", action: attachConstraintAdded},
 			{check: "payments_currency_code", action: attachConstraintAdded},
@@ -186,7 +182,7 @@ func TestEnsureAttachConstraintsFailsOnANullAndResumesOnceFixed(t *testing.T) {
 		f.exec(t, paymentsParent)
 		f.exec(t, `INSERT INTO %[1]s.payments_2027 VALUES (NULL, '2027-03-01', 9, 'EUR')`)
 		parent, table := f.tableOID(t, "payments"), f.attachTable(t, "payments_2027")
-		helper := table.proof(attachProofNotNull, "(id IS NOT NULL)", "")
+		helper := table.proof(attachProofNotNull, "((id IS NOT NULL) AND (paid IS NOT NULL))", "")
 
 		_, err := ensureAttachConstraints(t.Context(), f.pool, parent, table, attachProofTestBudget, 0, nil, nil)
 		require.ErrorIs(t, err, errAttachProofViolation)

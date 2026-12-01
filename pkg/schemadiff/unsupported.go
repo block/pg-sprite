@@ -47,14 +47,19 @@ const (
 	// a generated name the server's numbering would truncate to fit the
 	// identifier limit, which the plan does not reproduce.
 	CauseGeneratedCheckName UnsupportedCause = "generated-check-name"
-	// CauseEnumTypeMissing refuses when the enum type a desired enum type file
-	// declares does not exist in the schema.
+	// CauseEnumTypeMissing is IntrospectEnumType's report that the enum type a
+	// desired enum type file declares does not exist in the schema. A plan
+	// for the file creates the type in its place (CreateEnumType), so a
+	// diffplan plan never refuses with it.
 	CauseEnumTypeMissing UnsupportedCause = "enum-type-missing"
 	// CauseEnumTypeKind refuses when the name a desired enum type file
 	// declares holds a type that is not an enum.
 	CauseEnumTypeKind UnsupportedCause = "enum-type-kind"
 	// CauseEnumValueRemoved refuses when the live enum type carries a label
-	// the desired file no longer lists, removed or renamed.
+	// the desired file no longer lists and the file lists a new label in its
+	// place, which may be a rename. A label the file dropped with nothing in
+	// its place is not refused: it stays on the type, reported as an
+	// AdvisoryEnumLabelKept.
 	CauseEnumValueRemoved UnsupportedCause = "enum-value-removed"
 	// CauseEnumValueReordered refuses when the desired file lists the live
 	// enum type's labels in another order.

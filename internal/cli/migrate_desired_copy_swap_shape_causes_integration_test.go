@@ -30,6 +30,7 @@ type desiredShapeCausesWire struct {
 		Class    string `json:"class"`
 		Detail   string `json:"detail"`
 		NextStep string `json:"next_step"`
+		Advisory bool   `json:"advisory"`
 	} `json:"causes"`
 	Verdicts []json.RawMessage `json:"verdicts"`
 }
@@ -84,8 +85,10 @@ func shapeCausesFixture(t *testing.T, pool *pgxpool.Pool, schema, table string) 
 // parsing detail. cause and class stay the first cause's, FORCE ROW LEVEL
 // SECURITY, which the preflight decides before any dependent. The file
 // declares no row security, so the plan leaves the table's policies alone.
+// The server decodes WAL, so the environment preview finds nothing to list
+// after the shape causes.
 func TestMigrateDesiredCopySwapShapeRefusalListsEveryCause(t *testing.T) {
-	url := testutil.StartPostgres(t)
+	url := testutil.StartPostgresWithSettings(t, "wal_level=logical")
 	pool, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: url})
 	require.NoError(t, err)
 	t.Cleanup(pool.Close)
@@ -136,9 +139,10 @@ func TestMigrateDesiredCopySwapShapeRefusalListsEveryCause(t *testing.T) {
 // same causes: here FORCE ROW LEVEL SECURITY first, then the partitioned
 // parent, the trigger, and the publication. The dry run opens the route with
 // --copy-and-swap as the run does, so the two report the same result,
-// causes included.
+// causes included. The server decodes WAL, so neither lists an advisory
+// environment cause.
 func TestMigrateDesiredDryRunListsEveryCopySwapShapeCauseLikeTheRun(t *testing.T) {
-	url := testutil.StartPostgres(t)
+	url := testutil.StartPostgresWithSettings(t, "wal_level=logical")
 	pool, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: url})
 	require.NoError(t, err)
 	t.Cleanup(pool.Close)

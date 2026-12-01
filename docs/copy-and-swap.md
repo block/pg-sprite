@@ -53,9 +53,12 @@ decoding, a shadow that would not fit `--free-disk`, a table shape the route doe
 or a role without the route's privileges ends the dry run in the run's own refusal verdict,
 exit 2, and otherwise it prints the plan the run executes, whose `apply:` line is the same
 command without `--dry-run`. So the run's command line with `--dry-run` added previews that
-run, except for two refusals the run makes under the table's lock from a stopped run's row: `restart-swap-committed`, when `--restart` names a run whose swap already committed (rerun without `--restart` to finish it), and `resume-row-terminal`, when a finished `--keep-old` run's retained source still stands (end the rollback window first); the dry run reports the plan for both. A pipeline keeps one command line for both. `migrate --desired --dry-run` previews
-the plan without the route's preflight, so it refuses `--free-disk`, `--slot-lag-ceiling`,
-`--cutover-attempts`, and `--keep-old`. With
+run, except for two refusals the run makes under the table's lock from a stopped run's row: `restart-swap-committed`, when `--restart` names a run whose swap already committed (rerun without `--restart` to finish it), and `resume-row-terminal`, when a finished `--keep-old` run's retained source still stands (end the rollback window first); the dry run reports the plan for both. A pipeline keeps one command line for both. `migrate --desired --dry-run` takes
+`--free-disk`, `--slot-lag-ceiling`, `--cutover-attempts`, and `--keep-old` as the run does and makes the run's
+admission check: the route's preflight, once, against the live table, before any planned
+statement runs, writing nothing, ending in the run's own whole-plan refusal when it refuses. A
+copy-and-swap statement planned after another statement is checked again when the run reaches
+it, against the table that statement leaves, and the dry run's plan says so. With
 `--desired`, a derived plan that routes any statement to copy-and-swap is refused whole,
 native statements included, unless the flag is set. `--force` keeps its meaning: it runs the
 statement natively, bypassing the route and this gate alike.
@@ -173,7 +176,11 @@ shape causes, under its usual environment cause, with `"advisory": true`:
 The preview reads server settings and the replication views only, so it takes no lock on the
 table. It leaves out the disk check, which reads the table's size (a read that locks the
 table) and what a stopped run already holds (a read that locks the shadow). An offline run
-(`--block-writes`) needs none of the previewed facts, so it gets no preview. The preview
+(`--block-writes`) needs none of the previewed facts, so it gets no preview. `migrate
+--desired` takes no `--block-writes` and always runs live, so a plan it refuses for the
+table's shape, in its `--dry-run` too, lists the same advisory causes; their next step names
+`migrate --alter --block-writes SCHEMA.TABLE`, one planned statement at a time, as the way to
+run offline instead. The preview
 decides nothing: once the shape passes, the full environment check runs as below and may
 still refuse, for disk headroom or a setting that changed in between.
 
@@ -338,6 +345,16 @@ publication's `CREATE PUBLICATION` takes a lock that conflicts with no reader or
 those keep their own bounds. A library host that sets `CopySwapOptions.Copier.LockTimeout`
 keeps that value for the copy chunks.
 
+`pg-sprite discard` runs under the same budget: its shadow drop and its write fence removal
+each take `ACCESS EXCLUSIVE` (on the shadow, and on the source of a `--block-writes` run)
+under `--lock-timeout` (`RunOptions.Shadow.LockTimeout` for a library caller of
+`Runner.Discard` and `Runner.DiscardGone`; 3s unless set), which must be shorter than their
+30s statement timeout. Unlike the cutover, a drop requests its lock without first waiting
+outside the queue, so the table's queries queue behind it for up to the whole budget. A
+drop that waits it out stops the discard with SQLSTATE `55P03`, beside what it dropped
+before; a second discard finishes the job
+([Abandon a stopped copy-and-swap run](cli.md#abandon-a-stopped-copy-and-swap-run)).
+
 ### Cutover
 
 The swap takes an `ACCESS EXCLUSIVE` lock on the table and its shadow, brief at the defaults:
@@ -360,8 +377,8 @@ Two flags set the cutover's budget:
 A reader or writer that holds the table through the cutover stops the run after about the
 attempts times the lock timeout, plus the backoffs between them: 5 × 3s + 5s = 20s with the
 defaults, 2 × 1s + 0.5s = 2.5s with `--cutover-attempts 2 --lock-timeout 1s`. The run stops
-with a failed verdict (exit 1) whose `code` is `budget-lock-exceeded` and whose detail names
-the backend that held the table; nothing was swapped, and the shadow, the saved progress, and
+with a failed verdict (exit 1) whose `code` is `budget-lock-exceeded`, whose detail names
+the backend that held the table, and whose `attempts` is how many of the attempts ran; nothing was swapped, and the shadow, the saved progress, and
 the run's slot or fence stay, so running the same command again once that transaction has
 ended resumes the run and finishes the swap. Lower the budget to give way sooner on a hot table
 whose readers cannot tolerate even a short stall; raise it to wait longer on a busy one whose

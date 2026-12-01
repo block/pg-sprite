@@ -1,0 +1,135 @@
+package schemadiff_test
+
+import (
+	"context"
+	"fmt"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/block/pg-sprite/internal/testutil"
+	"github.com/block/pg-sprite/pkg/dbconn"
+	"github.com/block/pg-sprite/pkg/schemadiff"
+)
+
+// A schema holding an unfinished unique build on a plain table, an unfinished
+// build on a partition, and a partitioned parent's index that one partition
+// has no index attached to lists all three, each with what an operator needs
+// to fix it: whether a rebuild meets duplicates, whether the table is a
+// partition, and which partitions a parent index is missing on. A build that
+// failed on duplicate rows leaves an index no write maintains. Valid indexes
+// are not listed.
+func TestListInvalidIndexes(t *testing.T) {
+	pool, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: testutil.StartPostgres(t)})
+	require.NoError(t, err)
+	t.Cleanup(pool.Close)
+	schema := testutil.NewSchema(t, pool)
+
+	_, err = pool.Exec(t.Context(), fmt.Sprintf(`
+CREATE TABLE %[1]s.events (id bigint PRIMARY KEY, name text NOT NULL);
+INSERT INTO %[1]s.events VALUES (1, 'dup'), (2, 'dup');
+CREATE TABLE %[1]s.metrics (id bigint NOT NULL, at date NOT NULL, host text) PARTITION BY RANGE (at);
+CREATE TABLE %[1]s.metrics_2026 PARTITION OF %[1]s.metrics FOR VALUES FROM ('2026-01-01') TO ('2027-01-01');
+CREATE TABLE %[1]s.metrics_2027 PARTITION OF %[1]s.metrics FOR VALUES FROM ('2027-01-01') TO ('2028-01-01');
+INSERT INTO %[1]s.metrics_2026 VALUES (1, '2026-03-01', 'a'), (2, '2026-03-01', 'a');
+CREATE INDEX metrics_host_idx ON ONLY %[1]s.metrics (host);
+CREATE INDEX metrics_2026_host_idx ON %[1]s.metrics_2026 (host);
+ALTER INDEX %[1]s.metrics_host_idx ATTACH PARTITION %[1]s.metrics_2026_host_idx;`, schema))
+	require.NoError(t, err)
+	_, err = pool.Exec(t.Context(), fmt.Sprintf("CREATE UNIQUE INDEX CONCURRENTLY events_name_key ON %s.events (name)", schema))
+	require.Error(t, err, "a unique build over duplicates leaves an invalid entry")
+	_, err = pool.Exec(t.Context(), fmt.Sprintf("CREATE UNIQUE INDEX CONCURRENTLY metrics_2026_host_key ON %s.metrics_2026 (host)", schema))
+	require.Error(t, err, "a unique build over duplicates leaves an invalid entry on the partition")
+
+	got, err := schemadiff.ListInvalidIndexes(t.Context(), pool, schema)
+	require.NoError(t, err)
+	assert.Equal(t, []schemadiff.InvalidIndex{
+		{Table: "events", Name: "events_name_key", Unique: true, BuilderObservable: true},
+		{Table: "metrics", Name: "metrics_host_idx", Partitioned: true, Unattached: []string{"metrics_2027"}, Ready: true, BuilderObservable: true},
+		{Table: "metrics_2026", Name: "metrics_2026_host_key", Unique: true, Partition: true, BuilderObservable: true},
+	}, got)
+}
+
+// An invalid index a backend is still building names that backend, so a
+// caller can say to wait for the build rather than drop the index under it.
+// A role without pg_read_all_stats sees the build's progress row with its
+// target withheld, so for that role no builder is visible and the silence is
+// reported as unobservable rather than as no build.
+func TestListInvalidIndexesNamesABuildStillRunning(t *testing.T) {
+	url := testutil.StartPostgres(t)
+	superuser, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: url})
+	require.NoError(t, err)
+	t.Cleanup(superuser.Close)
+	schema := testutil.NewSchema(t, superuser)
+
+	role := "limited_" + schema
+	_, err = superuser.Exec(t.Context(), fmt.Sprintf(`
+		CREATE ROLE %[1]s LOGIN PASSWORD 'limited';
+		GRANT USAGE ON SCHEMA %[2]s TO %[1]s;
+		CREATE TABLE %[2]s.t (id int PRIMARY KEY, c int);
+		INSERT INTO %[2]s.t VALUES (1, 7), (2, 8)`, role, schema))
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_, err := superuser.Exec(context.WithoutCancel(t.Context()), fmt.Sprintf("DROP OWNED BY %[1]s; DROP ROLE %[1]s", role))
+		if err != nil {
+			t.Logf("drop role %s: %v", role, err)
+		}
+	})
+	limited, err := dbconn.NewPool(t.Context(), dbconn.Config{
+		URL: url,
+		BeforeConnect: func(_ context.Context, cc *pgx.ConnConfig) error {
+			cc.User = role
+			cc.Password = "limited"
+			return nil
+		},
+	})
+	require.NoError(t, err)
+	t.Cleanup(limited.Close)
+
+	// A repeatable-read snapshot holds the build in its wait for older
+	// snapshots, after its catalog entry exists and before it is valid.
+	blocker, err := superuser.BeginTx(t.Context(), pgx.TxOptions{IsoLevel: pgx.RepeatableRead})
+	require.NoError(t, err)
+	var n int
+	require.NoError(t, blocker.QueryRow(t.Context(), fmt.Sprintf("SELECT count(*) FROM %s.t", schema)).Scan(&n))
+	buildCtx, cancelBuild := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	t.Cleanup(func() {
+		cancelBuild()
+		select {
+		case err := <-done:
+			t.Logf("the cancelled build returned: %v", err)
+		case <-time.After(30 * time.Second):
+			t.Error("the cancelled build did not return")
+		}
+		require.NoError(t, blocker.Rollback(context.WithoutCancel(t.Context())))
+	})
+	go func() {
+		_, err := superuser.Exec(buildCtx, fmt.Sprintf("CREATE INDEX CONCURRENTLY t_c_idx ON %s.t (c)", schema))
+		done <- err
+	}()
+
+	var running schemadiff.InvalidIndex
+	require.Eventually(t, func() bool {
+		got, err := schemadiff.ListInvalidIndexes(t.Context(), superuser, schema)
+		require.NoError(t, err)
+		if len(got) != 1 || got[0].BuilderPID == 0 {
+			return false
+		}
+		running = got[0]
+		return true
+	}, 30*time.Second, 50*time.Millisecond, "the blocked build must show as building its index")
+	assert.Equal(t, "t_c_idx", running.Name)
+	assert.True(t, running.BuilderObservable)
+
+	hidden, err := schemadiff.ListInvalidIndexes(t.Context(), limited, schema)
+	require.NoError(t, err)
+	require.Len(t, hidden, 1)
+	assert.Equal(t, "t_c_idx", hidden[0].Name)
+	assert.Zero(t, hidden[0].BuilderPID, "the view withholds another role's build from this role")
+	assert.False(t, hidden[0].BuilderObservable, "a withheld build is unobservable, not absent")
+}
