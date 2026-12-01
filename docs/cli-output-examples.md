@@ -44,7 +44,12 @@ a verdict, not a plan report — and exit 2. So does an unacknowledged
 destructive statement, and so do statements whose routed
 steps the executor refuses from their shape alone before running anything
 (an unnamed or `IF NOT EXISTS` index build), or from the catalog (a
-`DETACH PARTITION` beside a `DEFAULT` partition). The dry run
+`DETACH PARTITION` beside a `DEFAULT` partition). A `DETACH PARTITION`
+also reads the partition tree's pending detaches as the apply does: a
+partition left detach-pending plans its `DETACH PARTITION ... FINALIZE` as
+the step in `exec_sql`, and while another partition of the table is
+detach-pending the dry run prints the apply's failed verdict
+(`partition-detach-pending`) and exits 1. The dry run
 does not evaluate the apply's size guard or privilege preflight; those need
 live facts the dry run does not gather, and the apply runs them first. So a
 shape refusal on `--dry-run` is the apply's verdict when no earlier apply
@@ -208,7 +213,7 @@ itself.
 ```console
 $ pg-sprite migrate --alter 'ALTER TABLE users ADD COLUMN note text' --dry-run --json
 {
-  "format_version": 48,
+  "format_version": 49,
   "source": "alter",
   "schema": "public",
   "table": "users",
@@ -250,7 +255,7 @@ plans the safer online sequence instead: the decision carries it in
 ```console
 $ pg-sprite migrate --alter 'ALTER TABLE users ADD CONSTRAINT users_email_key UNIQUE (email)' --dry-run --json
 {
-  "format_version": 48,
+  "format_version": 49,
   "source": "alter",
   "schema": "public",
   "table": "users",
@@ -597,7 +602,7 @@ column first, then build the constraint as a separate, named
 ```console
 $ pg-sprite migrate --alter 'ALTER TABLE users ADD COLUMN nickname text UNIQUE' --dry-run --json
 {
-  "format_version": 48,
+  "format_version": 49,
   "source": "alter",
   "schema": "public",
   "table": "users",
@@ -649,7 +654,7 @@ would not fit the declared free disk.
 ```console
 $ pg-sprite migrate --alter 'ALTER TABLE users ALTER COLUMN id TYPE text' --dry-run --copy-and-swap --free-disk 10GiB --json
 {
-  "format_version": 48,
+  "format_version": 49,
   "source": "alter",
   "schema": "public",
   "table": "users",
@@ -791,7 +796,7 @@ column, a relocation — so the plan is `unavailable` and nothing executes.
 ```console
 $ pg-sprite migrate --alter 'ALTER TABLE users ADD COLUMN joined timestamptz DEFAULT clock_timestamp()' --dry-run --json
 {
-  "format_version": 48,
+  "format_version": 49,
   "source": "alter",
   "schema": "public",
   "table": "users",
@@ -830,7 +835,7 @@ when it starts.
 ```console
 $ pg-sprite migrate --alter 'CREATE INDEX events_created_idx ON events (created)' --dry-run --json
 {
-  "format_version": 48,
+  "format_version": 49,
   "source": "alter",
   "schema": "public",
   "table": "events",
@@ -926,7 +931,7 @@ cause is the report-level `reason`.
 ```console
 $ pg-sprite migrate --alter 'ALTER TABLE events ADD CONSTRAINT events_pkey PRIMARY KEY USING INDEX events_id_idx' --dry-run --json
 {
-  "format_version": 48,
+  "format_version": 49,
   "source": "alter",
   "schema": "public",
   "table": "events",
@@ -992,7 +997,7 @@ table. A mismatched acknowledgement executes nothing and exits 1.
 ```console
 $ pg-sprite migrate --alter 'ALTER TABLE users DROP COLUMN email' --dry-run --allow-destructive public.users --json
 {
-  "format_version": 48,
+  "format_version": 49,
   "source": "alter",
   "schema": "public",
   "table": "users",
@@ -1037,7 +1042,7 @@ object it removes, and the fingerprint covers it.
 ```console
 $ pg-sprite migrate --desired orders.sql --dry-run --json
 {
-  "format_version": 48,
+  "format_version": 49,
   "source": "diff",
   "schema": "public",
   "table": "orders",
@@ -1110,7 +1115,7 @@ ALTER TABLE users ADD CONSTRAINT users_email_key UNIQUE (email);
 ```console
 $ pg-sprite lint /tmp/changes.sql --json
 {
-  "format_version": 13,
+  "format_version": 14,
   "postgres_versions": "14-18",
   "findings": [
     {
@@ -1249,7 +1254,7 @@ CREATE TABLE users (
 ```console
 $ pg-sprite diff --desired /tmp/users.sql --json
 {
-  "format_version": 48,
+  "format_version": 49,
   "source": "diff",
   "schema": "public",
   "table": "users",

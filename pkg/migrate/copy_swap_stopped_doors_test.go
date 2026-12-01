@@ -48,6 +48,7 @@ var executingPackages = map[string][]string{
 		"Code",
 		"DefaultRetryPolicy",
 		"OutcomeCode",
+		"PreviewDetachPartition",
 	},
 	"schemachange": {
 		"CheckCopySwap",
