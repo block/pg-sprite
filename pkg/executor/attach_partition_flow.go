@@ -191,7 +191,7 @@ type AttachPartitionReport struct {
 // A pool smaller than a concurrent index build needs is refused with
 // ErrPoolTooSmall before the lock is taken.
 func AttachPartitionOnline(ctx context.Context, cfg dbconn.Config, pool *pgxpool.Pool, pt preflight.PreflightedTable, sql string, o AttachPartitionOptions) (AttachPartitionReport, error) {
-	return attachPartitionAt(ctx, cfg, pool, pt, sql, o, nil, 0)
+	return attachPartitionWith(ctx, cfg, pool, pt, sql, false, o, nil, 0)
 }
 
 // AttachPartitionOnlineAsStep is AttachPartitionOnline reported to the run
@@ -202,10 +202,13 @@ func AttachPartitionOnlineAsStep(ctx context.Context, cfg dbconn.Config, pool *p
 	if err := at.validate(); err != nil {
 		return AttachPartitionReport{}, err
 	}
-	return attachPartitionAt(ctx, cfg, pool, pt, sql, o, at.Tracker, at.Step)
+	return attachPartitionWith(ctx, cfg, pool, pt, sql, false, o, at.Tracker, at.Step)
 }
 
-func attachPartitionAt(ctx context.Context, cfg dbconn.Config, pool *pgxpool.Pool, pt preflight.PreflightedTable, sql string, o AttachPartitionOptions, tracker *progress.Tracker, runStep int) (AttachPartitionReport, error) {
+// attachPartitionWith runs the online attach of the ATTACH sql, first
+// creating the table it attaches when create is set (see
+// CreatePartitionOnline).
+func attachPartitionWith(ctx context.Context, cfg dbconn.Config, pool *pgxpool.Pool, pt preflight.PreflightedTable, sql string, create bool, o AttachPartitionOptions, tracker *progress.Tracker, runStep int) (AttachPartitionReport, error) {
 	rep := AttachPartitionReport{ParentSchema: pt.Schema(), Parent: pt.Table()}
 	if err := o.validate(); err != nil {
 		return rep, err
@@ -225,7 +228,7 @@ func attachPartitionAt(ctx context.Context, cfg dbconn.Config, pool *pgxpool.Poo
 	ran := false
 	err = runUnderParentLock(ctx, cfg, pool, pt.Schema(), pt.Table(), "the online attach", func(lockedCtx context.Context) error {
 		ran = true
-		f := attachPartitionFlow{pool: pool, st: st, attach: attach, searchPath: AttemptSearchPath(pt.Schema(), nil), opts: o, tracker: tracker, runStep: runStep, rep: &rep}
+		f := attachPartitionFlow{pool: pool, st: st, attach: attach, create: create, searchPath: AttemptSearchPath(pt.Schema(), nil), opts: o, tracker: tracker, runStep: runStep, rep: &rep}
 		return f.run(lockedCtx)
 	})
 	if !ran {
@@ -292,9 +295,11 @@ func admitAttachPartition(sql string, pt preflight.PreflightedTable) (statement.
 // attachPartitionFlow is one run of the online attach under the parent's
 // advisory lock.
 type attachPartitionFlow struct {
-	pool       *pgxpool.Pool
-	st         statement.Statement
-	attach     statement.AttachPartition
+	pool   *pgxpool.Pool
+	st     statement.Statement
+	attach statement.AttachPartition
+	// create is set when the run first creates the table it attaches.
+	create     bool
 	searchPath []string
 	opts       AttachPartitionOptions
 	tracker    *progress.Tracker
@@ -310,6 +315,11 @@ type attachResolved struct {
 }
 
 func (f attachPartitionFlow) run(ctx context.Context) error {
+	if f.create {
+		if err := f.createTable(ctx); err != nil {
+			return err
+		}
+	}
 	r, err := f.resolve(ctx)
 	if err != nil {
 		return err
