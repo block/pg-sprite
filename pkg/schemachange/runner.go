@@ -30,7 +30,8 @@ const defaultCheckpointInterval = 10 * time.Second
 type RunOptions struct {
 	// Shadow bounds the shadow build, inspection, cutover gate, the
 	// shadow's ANALYZE before the swap, swapped table inspection, and old
-	// table drop, and Discard's shadow drop and write fence removal.
+	// table drop, and Discard's shadow drop and write fence removal, and
+	// DiscardGone's shadow drop.
 	Shadow Options
 	// Copier bounds the copy.
 	Copier copier.Options

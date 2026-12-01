@@ -230,7 +230,8 @@ func (c *DiscardCmd) run(ctx context.Context, out io.Writer) error {
 
 // runOptions is the Runner's policy for the discard: --lock-timeout is the
 // lock_timeout of every step that locks the table or its shadow — the
-// shadow drop and the write fence removal, each taking ACCESS EXCLUSIVE —
+// shadow drop and the write fence removal, each taking ACCESS EXCLUSIVE,
+// and the shadow drop of a run whose table is gone —
 // as it is for a copy-and-swap run, rather than each step's own default.
 // The checkpoint row's delete and the publication drop run on the pool,
 // whose sessions take the same lock_timeout from the flag.

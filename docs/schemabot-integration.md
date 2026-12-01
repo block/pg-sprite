@@ -1677,10 +1677,15 @@ hand, and `pg-sprite discard SCHEMA.TABLE` does the same.
 A live row's slot is dropped with `decode.DropSlot`, which waits for a walsender holding it,
 bounded only by the context `Discard` is given, so a host's `Cancel` passes a deadline. The
 shadow drop and the write fence removal each take `ACCESS EXCLUSIVE` under the `Runner`'s
-`RunOptions.Shadow.LockTimeout` (3s when zero); a host passes the same lock budget it gives
-a run (`CopySwapOptions.LockTimeout`), as `pg-sprite discard --lock-timeout` does. A drop
-that waits it out returns the server's lock-timeout error (SQLSTATE `55P03`), and a second
-`Discard` finishes the job. Every error comes back beside a `Discarded` that names what the
+`RunOptions.Shadow.LockTimeout` (3s when zero), and so does `DiscardGone`'s shadow drop; a
+host passes the same lock budget it gives a run (`CopySwapOptions.LockTimeout`), as
+`pg-sprite discard --lock-timeout` does. The budget must be at least 1ms and shorter than
+the drops' statement timeout (`RunOptions.Shadow.StatementTimeout`, 30s when zero).
+`NewRunner` refuses only a budget below 1ms; the CLI also refuses one that is not shorter
+than the statement timeout, and a `Runner` given one ends a drop held that long on the
+statement timeout (SQLSTATE `57014`) rather than the lock timeout. A drop
+that waits its budget out returns the server's lock-timeout error (SQLSTATE `55P03`), and a
+second `Discard` finishes the job. Every error comes back beside a `Discarded` that names what the
 call dropped before it.
 
 | Outcome | What it means | What the adapter does |
@@ -1701,6 +1706,7 @@ call dropped before it.
 | `shadow-unrecorded` (`DiscardGone`) | No row, and a relation bears the shadow's name: with the table gone, nothing says whose it is. Nothing was dropped | Operator: drop it by hand once it is known not to be wanted, then call again for any slot left |
 | `resume-source-changed` (`DiscardGone`) | The row's source, by the OID its proof records, still exists under another name: it was renamed or moved to another schema, not dropped, and a blocked-writes run's fence is still on it. Nothing was dropped | Operator: rename the table back, then discard it with `Discard` under its shape proof |
 | error wrapping `preflight.ErrRelationExists` (`DiscardGone`, or `CheckTableGone` before it) | A relation bears the name: a table made after the proof was minted, by the time the lock was taken, or a relation of another kind, such as a view. Nothing was dropped | Prove the name again once: when `CheckCopySwapShape` proves a table, discard it with `Discard`; anything else under the name is the operator's to rename or drop |
+| error wrapping a `*pgconn.PgError` with `Code` `55P03` | A reader or writer held the shadow, or the source a fence is on, for the whole of `RunOptions.Shadow.LockTimeout`, so that drop gave up without taking its lock. It carries no refusal cause: match it with `errors.As` to `*pgconn.PgError` and branch on `Code`. `Discarded` names what the call dropped before it (nothing when the shadow drop was the one held), and the row still records whatever stands | Call `Discard` again once the holder has ended; nothing the call left is lost, and each step is idempotent |
 | any other error | A drop failed partway, or the context's deadline ended the wait for a walsender holding a live row's slot. `Discarded` names each leftover the call dropped before it; a drop the error interrupted is not named, though part of it may be gone (a slot dropped before its publication). The row still records whatever stands | Call `Discard` again, after ending a holder if one kept the slot; each step is idempotent, and its `Discarded` names only what that call dropped |
 
 ## The engine's own tables in a host's table listing

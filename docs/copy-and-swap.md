@@ -348,7 +348,9 @@ keeps that value for the copy chunks.
 `pg-sprite discard` runs under the same budget: its shadow drop and its write fence removal
 each take `ACCESS EXCLUSIVE` (on the shadow, and on the source of a `--block-writes` run)
 under `--lock-timeout` (`RunOptions.Shadow.LockTimeout` for a library caller of
-`Runner.Discard`; 3s unless set), which must be shorter than their 30s statement timeout. A
+`Runner.Discard` and `Runner.DiscardGone`; 3s unless set), which must be shorter than their
+30s statement timeout. Unlike the cutover, a drop requests its lock without first waiting
+outside the queue, so the table's queries queue behind it for up to the whole budget. A
 drop that waits it out stops the discard with SQLSTATE `55P03`, beside what it dropped
 before; a second discard finishes the job
 ([Abandon a stopped copy-and-swap run](cli.md#abandon-a-stopped-copy-and-swap-run)).
