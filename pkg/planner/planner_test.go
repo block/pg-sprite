@@ -1484,8 +1484,9 @@ func TestClassifyNoFactsIsConservative(t *testing.T) {
 }
 
 // Adding a NOT NULL column is refused when the server proved a row of the
-// table would hold NULL in it (Facts.NullFilledColumns); on an empty
-// table, or without the fact, it classifies as usual.
+// table would hold NULL in it (Facts.NullFilledColumns), and the refusal
+// names the column; on an empty table, or without the fact, it classifies
+// as usual.
 func TestClassifyRefusesANotNullColumnNothingFillsOnATableWithRows(t *testing.T) {
 	populated := planner.Facts{
 		NullFilledColumns: map[string]bool{"tier": true},
@@ -1495,6 +1496,7 @@ func TestClassifyRefusesANotNullColumnNothingFillsOnATableWithRows(t *testing.T)
 	d := classifyWithFacts(t, "ALTER TABLE customers ADD COLUMN tier text NOT NULL", populated)
 	assert.Equal(t, planner.ReasonNotNullWithoutDefault, d.Reason)
 	assert.Equal(t, planner.RouteRefuse, d.Route)
+	assert.Equal(t, "tier", d.Column, "the refusal names the column it adds")
 
 	empty := populated
 	empty.NullFilledColumns = nil

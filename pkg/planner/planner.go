@@ -508,6 +508,10 @@ type Decision struct {
 	// Adding a nullable column of that type is impossible, so the manual
 	// path is the type's base type instead (see NotNullFromTypeHelp).
 	NotNullFromType string `json:"not_null_from_type,omitempty"`
+	// Column is the column the operation adds, as the statement names it,
+	// unquoted. Present only for not-null-without-default decisions, so a
+	// consumer can name the column the refusal is about.
+	Column string `json:"column,omitempty"`
 	// ConstrainedType is the added column's type, as the statement spells
 	// it with every identifier quoted, when that type is a domain with constraints, which PostgreSQL
 	// checks against every row by rewriting the table whatever default the
@@ -1828,6 +1832,7 @@ func classifyOp(op statement.Op, st statement.Statement, facts Facts, sql string
 			d.Route, d.Reason, d.ColumnLimit = RouteRefuse, ReasonColumnLimit, &numbers
 		case fillsNotNullWithNull(op, facts):
 			d.Route, d.Reason, d.NotNullFromType = RouteRefuse, ReasonNotNullWithoutDefault, notNullFromType(op)
+			d.Column = op.Column
 		case op.GeneratedStored:
 			d.Route, d.Reason = RouteCopyAndSwap, ReasonGeneratedStored
 		case addColumnProof(op, facts) == statement.AddColumnDefaultRewrites:
