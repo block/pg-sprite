@@ -13,6 +13,7 @@ import (
 	"github.com/block/pg-sprite/internal/testutil"
 	"github.com/block/pg-sprite/pkg/dbconn"
 	"github.com/block/pg-sprite/pkg/migrate"
+	"github.com/block/pg-sprite/pkg/schemadiff"
 	"github.com/block/pg-sprite/pkg/verdict"
 )
 
@@ -153,23 +154,144 @@ func TestRunAddsAForeignKeyThatReferencesAPartitionedTable(t *testing.T) {
 	requireEnforcedAcrossTheTree(t, pool, schema)
 }
 
-// The desired-state door plans the same sequence for a desired file that
-// adds the key, and converges: a plan derived again afterwards is empty.
-func TestRunDesiredAddsAForeignKeyThatReferencesAPartitionedTable(t *testing.T) {
+// The capability row warns not to VALIDATE a per-partition copy of the key
+// by name. On PostgreSQL 14 to 17 the copy is NOT VALID, and validating it
+// checks every refund against that one partition, so refund 11, whose order
+// is in orders_2027, is reported as a violation of the orders_2026 copy. On
+// PostgreSQL 18 the copy is already validated and the statement does nothing.
+func TestValidatingAPartitionCopyByNameChecksOnlyThatPartition(t *testing.T) {
 	pool, schema := referencedOrders(t)
-	desired := parseDesired(t, `CREATE TABLE refunds (
+	st := parseOne(t, fmt.Sprintf(`
+		ALTER TABLE %[1]s.refunds
+		    ADD CONSTRAINT refunds_order_fk
+		    FOREIGN KEY (order_id, day) REFERENCES %[1]s.orders (id, day)`, schema))
+	_, err := migrate.Run(t.Context(), pool, st, runOptions())
+	require.NoError(t, err)
+
+	var quotedCopy string
+	require.NoError(t, pool.QueryRow(t.Context(), `
+		SELECT format('%I', c.conname)
+		  FROM pg_constraint c
+		  JOIN pg_constraint p ON p.oid = c.conparentid
+		 WHERE p.conname = 'refunds_order_fk'
+		   AND c.confrelid = format('%I.orders_2026', $1::text)::regclass`, schema).Scan(&quotedCopy))
+
+	major, err := dbconn.ServerMajor(t.Context(), pool)
+	require.NoError(t, err)
+	_, err = pool.Exec(t.Context(), fmt.Sprintf(`ALTER TABLE %s.refunds VALIDATE CONSTRAINT %s`, schema, quotedCopy))
+	if major >= 18 {
+		require.NoError(t, err, "the copy is already validated")
+		return
+	}
+	foreignKeyViolation(t, err)
+}
+
+// refundsWithOrderKey is the desired file that adds refunds_order_fk to
+// refunds.
+const refundsWithOrderKey = `CREATE TABLE refunds (
     id bigint NOT NULL,
     order_id bigint,
     day date,
     CONSTRAINT refunds_pkey PRIMARY KEY (id),
     CONSTRAINT refunds_order_fk FOREIGN KEY (order_id, day) REFERENCES orders (id, day)
-);`)
+);`
 
-	res, err := migrate.RunDesired(t.Context(), pool, migrate.DesiredRequest{Schema: schema, Desired: desired}, runOptions())
+// wantDesiredKeySQL is the sequence the desired-state door runs for
+// refundsWithOrderKey.
+func wantDesiredKeySQL(schema string) []string {
+	return []string{
+		fmt.Sprintf(`ALTER TABLE %[1]s.refunds ADD CONSTRAINT refunds_order_fk FOREIGN KEY (order_id, day) REFERENCES %[1]s.orders (id, day) NOT VALID`, schema),
+		fmt.Sprintf(`ALTER TABLE "%s"."refunds" VALIDATE CONSTRAINT "refunds_order_fk"`, schema),
+	}
+}
+
+// requireConverged runs the desired file again and requires it to plan
+// nothing. On PostgreSQL 14 to 17 the per-partition copies stay NOT VALID,
+// so a planner that read them as the table's own keys would plan work here.
+func requireConverged(t *testing.T, pool *pgxpool.Pool, req migrate.DesiredRequest) {
+	t.Helper()
+	again, err := migrate.RunDesired(t.Context(), pool, req, runOptions())
+	require.NoError(t, err)
+	assert.Equal(t, verdict.OutcomeExecuted, again.Outcome)
+	assert.Empty(t, again.Plan.Statements, "the key already matches the desired file")
+}
+
+// The desired-state door plans the same sequence for a desired file that
+// adds the key, and converges: running the file again plans nothing.
+func TestRunDesiredAddsAForeignKeyThatReferencesAPartitionedTable(t *testing.T) {
+	pool, schema := referencedOrders(t)
+	req := migrate.DesiredRequest{Schema: schema, Desired: parseDesired(t, refundsWithOrderKey)}
+
+	res, err := migrate.RunDesired(t.Context(), pool, req, runOptions())
 	require.NoError(t, err)
 	assert.Equal(t, verdict.OutcomeExecuted, res.Outcome)
 	require.Len(t, res.Verdicts, 1)
-	assert.Len(t, res.Verdicts[0].ExecutedSQL, 2, "NOT VALID, then VALIDATE")
+	assert.Equal(t, wantDesiredKeySQL(schema), res.Verdicts[0].ExecutedSQL)
 	assert.Equal(t, wantPartitionCopies(t, pool, schema), partitionCopiesValidated(t, pool, schema))
+	requireConverged(t, pool, req)
+	requireEnforcedAcrossTheTree(t, pool, schema)
+}
+
+// A refund whose order no partition holds fails the VALIDATE: the run fails
+// with the server's foreign key violation and leaves the key NOT VALID and
+// enforced. Once the refund is removed, the same desired file plans only the
+// VALIDATE of the parent's key, not of its per-partition copies, and
+// converges.
+func TestRunDesiredRepairsAFailedValidationOfAForeignKeyThatReferencesAPartitionedTable(t *testing.T) {
+	pool, schema := referencedOrders(t)
+	_, err := pool.Exec(t.Context(), fmt.Sprintf(`INSERT INTO %s.refunds VALUES (15, 99, '2026-05-01')`, schema))
+	require.NoError(t, err)
+	req := migrate.DesiredRequest{Schema: schema, Desired: parseDesired(t, refundsWithOrderKey)}
+
+	res, err := migrate.RunDesired(t.Context(), pool, req, runOptions())
+	foreignKeyViolation(t, err)
+	assert.Equal(t, verdict.OutcomeFailed, res.Outcome, "the orphan refund fails the validation")
+	var validated bool
+	require.NoError(t, pool.QueryRow(t.Context(), `
+		SELECT convalidated FROM pg_constraint
+		 WHERE conname = 'refunds_order_fk' AND conrelid = format('%I.refunds', $1::text)::regclass`,
+		schema).Scan(&validated))
+	assert.False(t, validated, "the key's NOT VALID step committed")
+	_, err = pool.Exec(t.Context(), fmt.Sprintf(`INSERT INTO %s.refunds VALUES (16, 98, '2026-05-01')`, schema))
+	foreignKeyViolation(t, err)
+
+	_, err = pool.Exec(t.Context(), fmt.Sprintf(`DELETE FROM %s.refunds WHERE id = 15`, schema))
+	require.NoError(t, err)
+	res, err = migrate.RunDesired(t.Context(), pool, req, runOptions())
+	require.NoError(t, err)
+	assert.Equal(t, verdict.OutcomeExecuted, res.Outcome, res.Detail)
+	require.Len(t, res.Plan.Statements, 1, "the retry is the one VALIDATE")
+	assert.Equal(t, schemadiff.ChangeValidateForeignKey, res.Plan.Statements[0].Kind)
+	assert.Equal(t, fmt.Sprintf(`ALTER TABLE %s.refunds VALIDATE CONSTRAINT refunds_order_fk`, schema), res.Plan.Statements[0].SQL)
+	requireConverged(t, pool, req)
+	requireEnforcedAcrossTheTree(t, pool, schema)
+}
+
+// A referenced table with a sub-partitioned partition: PostgreSQL copies the
+// key onto orders_2029 and again onto its partition orders_2029_h1. The same
+// sequence runs, the key is enforced on the leaf, and the desired file
+// converges, since the copies at both levels are not the table's own keys.
+func TestRunDesiredAddsAForeignKeyThatReferencesASubPartitionedTable(t *testing.T) {
+	pool, schema := referencedOrders(t)
+	_, err := pool.Exec(t.Context(), fmt.Sprintf(`
+		CREATE TABLE %[1]s.orders_2029 PARTITION OF %[1]s.orders
+		    FOR VALUES FROM ('2029-01-01') TO ('2030-01-01')
+		    PARTITION BY RANGE (day);
+		CREATE TABLE %[1]s.orders_2029_h1 PARTITION OF %[1]s.orders_2029
+		    FOR VALUES FROM ('2029-01-01') TO ('2029-07-01');
+		INSERT INTO %[1]s.orders VALUES (5, '2029-02-01');
+		INSERT INTO %[1]s.refunds VALUES (15, 5, '2029-02-01')`, schema))
+	require.NoError(t, err)
+	req := migrate.DesiredRequest{Schema: schema, Desired: parseDesired(t, refundsWithOrderKey)}
+
+	res, err := migrate.RunDesired(t.Context(), pool, req, runOptions())
+	require.NoError(t, err)
+	assert.Equal(t, verdict.OutcomeExecuted, res.Outcome)
+	require.Len(t, res.Verdicts, 1)
+	assert.Equal(t, wantDesiredKeySQL(schema), res.Verdicts[0].ExecutedSQL)
+	requireConverged(t, pool, req)
+
+	_, err = pool.Exec(t.Context(), fmt.Sprintf(`DELETE FROM %s.orders_2029_h1 WHERE id = 5`, schema))
+	foreignKeyViolation(t, err)
 	requireEnforcedAcrossTheTree(t, pool, schema)
 }
