@@ -1,0 +1,175 @@
+package migrate_test
+
+import (
+	"fmt"
+	"testing"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/block/pg-sprite/internal/testutil"
+	"github.com/block/pg-sprite/pkg/dbconn"
+	"github.com/block/pg-sprite/pkg/migrate"
+	"github.com/block/pg-sprite/pkg/plan"
+	"github.com/block/pg-sprite/pkg/planner"
+	"github.com/block/pg-sprite/pkg/schemadiff"
+	"github.com/block/pg-sprite/pkg/verdict"
+)
+
+// retypeOrders creates orders partitioned by day, with two partitions,
+// a label column no index reads and a note column the partitioned index
+// orders_note_idx reads, and returns the pool and the schema.
+func retypeOrders(t *testing.T) (*pgxpool.Pool, string) {
+	t.Helper()
+	url := testutil.NewDatabase(t, testutil.StartPostgres(t))
+	pool, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: url})
+	require.NoError(t, err)
+	t.Cleanup(pool.Close)
+	schema := testutil.NewSchema(t, pool)
+	_, err = pool.Exec(t.Context(), fmt.Sprintf(`
+		CREATE TABLE %[1]s.orders (
+		    id    bigint NOT NULL,
+		    day   date NOT NULL,
+		    label varchar(10),
+		    note  varchar(10),
+		    CONSTRAINT orders_pkey PRIMARY KEY (id, day)
+		) PARTITION BY RANGE (day);
+		CREATE TABLE %[1]s.orders_2026 PARTITION OF %[1]s.orders
+		    FOR VALUES FROM ('2026-01-01') TO ('2027-01-01');
+		CREATE TABLE %[1]s.orders_2027 PARTITION OF %[1]s.orders
+		    FOR VALUES FROM ('2027-01-01') TO ('2028-01-01');
+		CREATE INDEX orders_note_idx ON %[1]s.orders (note);
+		INSERT INTO %[1]s.orders
+		SELECT g, DATE '2026-01-01' + (g %% 700), 'l' || g, 'n' || g FROM generate_series(1, 500) g`, schema))
+	require.NoError(t, err)
+	return pool, schema
+}
+
+// columnTypeOf reads the declared type of column on schema.table.
+func columnTypeOf(t *testing.T, pool *pgxpool.Pool, schema, table, column string) string {
+	t.Helper()
+	var typ string
+	require.NoError(t, pool.QueryRow(t.Context(), `
+		SELECT format_type(atttypid, atttypmod) FROM pg_attribute
+		 WHERE attrelid = format('%I.%I', $1::text, $2::text)::regclass AND attname = $3`,
+		schema, table, column).Scan(&typ))
+	return typ
+}
+
+// indexFilenode reads the filenode of schema.index.
+func indexFilenode(t *testing.T, pool *pgxpool.Pool, schema, index string) int64 {
+	t.Helper()
+	var node int64
+	require.NoError(t, pool.QueryRow(t.Context(),
+		`SELECT pg_relation_filenode(format('%I.%I', $1::text, $2::text)::regclass)::int8`, schema, index).Scan(&node))
+	return node
+}
+
+// Widening a column of a partitioned parent that no partitioned index reads
+// is a relabel on every partition, so Run executes it natively and each
+// partition carries the new type.
+func TestRunRelabelsAParentColumnNoPartitionedIndexReads(t *testing.T) {
+	pool, schema := retypeOrders(t)
+	st := parseOne(t, fmt.Sprintf(`ALTER TABLE %s.orders ALTER COLUMN label TYPE varchar(20)`, schema))
+
+	v, err := migrate.Run(t.Context(), pool, st, runOptions())
+	require.NoError(t, err)
+	assert.Equal(t, verdict.OutcomeExecuted, v.Outcome)
+	for _, table := range []string{"orders", "orders_2026", "orders_2027"} {
+		assert.Equal(t, "character varying(20)", columnTypeOf(t, pool, schema, table, "label"), table)
+	}
+}
+
+// Widening a column a partitioned index reads would rebuild every
+// partition's index under ACCESS EXCLUSIVE on the whole tree, so it is not a
+// relabel: the planner routes it to copy-and-swap, which the run does not
+// open, and Run refuses it with nothing executed. The partitions' indexes
+// keep their filenodes and the column keeps its type.
+func TestRunRefusesAParentRetypeThatWouldRebuildEveryPartitionIndex(t *testing.T) {
+	pool, schema := retypeOrders(t)
+	before := indexFilenode(t, pool, schema, "orders_2026_note_idx")
+	st := parseOne(t, fmt.Sprintf(`ALTER TABLE %s.orders ALTER COLUMN note TYPE varchar(20)`, schema))
+
+	v, err := migrate.Run(t.Context(), pool, st, runOptions())
+	require.NoError(t, err, "a refusal returns no error")
+	assert.Equal(t, verdict.OutcomeRefused, v.Outcome)
+	assert.Equal(t, verdict.ReasonCopyAndSwapRefused, v.Reason)
+	assert.Equal(t, verdict.CauseCopyAndSwapNotEnabled, v.Cause, "a run that has not opened copy-and-swap stops at its gate")
+	assert.Equal(t, before, indexFilenode(t, pool, schema, "orders_2026_note_idx"), "no partition index was rebuilt")
+	assert.Equal(t, "character varying(10)", columnTypeOf(t, pool, schema, "orders_2026", "note"))
+}
+
+// The desired-state door reads the same fact: a desired file that widens the
+// unindexed column converges natively, and one that widens the indexed
+// column is refused with nothing executed.
+func TestRunDesiredRetypesAParentColumnByItsPartitionedIndexes(t *testing.T) {
+	desired := func(label, note string) string {
+		return fmt.Sprintf(`CREATE TABLE "orders" (
+    "id" bigint NOT NULL,
+    "day" date NOT NULL,
+    "label" %s,
+    "note" %s,
+    CONSTRAINT "orders_pkey" PRIMARY KEY (id, day)
+) PARTITION BY RANGE (day);
+
+CREATE INDEX orders_note_idx ON orders USING btree (note);`, label, note)
+	}
+
+	t.Run("an unindexed column relabels", func(t *testing.T) {
+		pool, schema := retypeOrders(t)
+		res, err := migrate.RunDesired(t.Context(), pool, migrate.DesiredRequest{
+			Schema:  schema,
+			Desired: parseDesired(t, desired("character varying(20)", "character varying(10)")),
+		}, runOptions())
+		require.NoError(t, err)
+		assert.Equal(t, verdict.OutcomeExecuted, res.Outcome)
+		assert.Equal(t, "character varying(20)", columnTypeOf(t, pool, schema, "orders_2027", "label"))
+	})
+
+	t.Run("an indexed column is refused", func(t *testing.T) {
+		pool, schema := retypeOrders(t)
+		before := indexFilenode(t, pool, schema, "orders_2027_note_idx")
+		res, err := migrate.RunDesired(t.Context(), pool, migrate.DesiredRequest{
+			Schema:  schema,
+			Desired: parseDesired(t, desired("character varying(10)", "character varying(20)")),
+		}, runOptions())
+		require.NoError(t, err)
+		assert.Equal(t, verdict.OutcomeRefused, res.Outcome)
+		assert.Equal(t, before, indexFilenode(t, pool, schema, "orders_2027_note_idx"), "no partition index was rebuilt")
+		assert.Equal(t, "character varying(10)", columnTypeOf(t, pool, schema, "orders_2027", "note"))
+	})
+
+	// The planner reads the partitioned index off the live table, so a file
+	// that removes it in the same plan does not make the retype a relabel:
+	// the plan still routes the retype to copy-and-swap, and the drop needs a
+	// run of its own before the column is retyped.
+	t.Run("removing the index in the same file still routes the retype to copy-and-swap", func(t *testing.T) {
+		pool, schema := retypeOrders(t)
+		before := indexFilenode(t, pool, schema, "orders_2027_note_idx")
+		res, err := migrate.RunDesired(t.Context(), pool, migrate.DesiredRequest{
+			Schema: schema,
+			Desired: parseDesired(t, `CREATE TABLE "orders" (
+    "id" bigint NOT NULL,
+    "day" date NOT NULL,
+    "label" character varying(10),
+    "note" character varying(20),
+    CONSTRAINT "orders_pkey" PRIMARY KEY (id, day)
+) PARTITION BY RANGE (day);`),
+		}, runOptions())
+		require.NoError(t, err)
+		assert.Equal(t, verdict.OutcomeRefused, res.Outcome)
+		var retype *plan.Statement
+		for i := range res.Plan.Statements {
+			if res.Plan.Statements[i].Kind == schemadiff.ChangeAlterType {
+				retype = &res.Plan.Statements[i]
+			}
+		}
+		require.NotNil(t, retype, "the plan retypes note")
+		require.Len(t, retype.Decisions, 1)
+		assert.Equal(t, planner.RouteCopyAndSwap, retype.Decisions[0].Route, "the retype is classified against the live index")
+		assert.False(t, retype.Decisions[0].Unverified)
+		assert.Equal(t, before, indexFilenode(t, pool, schema, "orders_2027_note_idx"), "the index was neither dropped nor rebuilt")
+		assert.Equal(t, "character varying(10)", columnTypeOf(t, pool, schema, "orders_2027", "note"))
+	})
+}

@@ -1,6 +1,7 @@
 package migrate_test
 
 import (
+	"context"
 	"fmt"
 	"testing"
 
@@ -10,6 +11,7 @@ import (
 	"github.com/block/pg-sprite/internal/testutil"
 	"github.com/block/pg-sprite/pkg/copier"
 	"github.com/block/pg-sprite/pkg/dbconn"
+	"github.com/block/pg-sprite/pkg/diffplan"
 	"github.com/block/pg-sprite/pkg/migrate"
 	"github.com/block/pg-sprite/pkg/preflight"
 	"github.com/block/pg-sprite/pkg/router"
@@ -266,4 +268,96 @@ func TestRunDesiredRefusesACopyOnAServerWithoutLogicalDecoding(t *testing.T) {
 		`SELECT count(*) FROM information_schema.columns
 		 WHERE table_schema = $1 AND table_name = 't'`, schema).Scan(&columns))
 	assert.Equal(t, 2, columns, "the native ADD COLUMN did not commit")
+}
+
+// A desired-state dry run's copy-and-swap admission is the run's, read
+// against the live table and writing nothing. The table is
+//
+//	CREATE TABLE t (
+//		id       int PRIMARY KEY,
+//		owner_id int NOT NULL
+//	)
+//
+// and the desired file retypes owner_id to bigint, which the router sends
+// through copy-and-swap, and adds note. With no free disk declared the
+// preflight refuses the plan with the very result RunDesired ends in; with
+// room declared it admits it; a preflight that cannot finish comes with
+// the failed result the run gives for the same error. None of the three
+// leaves a slot, a checkpoint table, or a changed column behind. The
+// database is the test's own, so "nothing written" covers all of it.
+func TestAdmitPlanCopySwapPreflightForecastsTheRunsAdmission(t *testing.T) {
+	serverURL := testutil.NewDatabase(t, testutil.StartPostgresWithSettings(t, "wal_level=logical", "wal_sender_timeout=2s"))
+	pool, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: serverURL, MaxConnsFloor: migrate.CopySwapMinConns(copier.Options{})})
+	require.NoError(t, err)
+	defer pool.Close()
+	schema := testutil.NewSchema(t, pool)
+	_, err = pool.Exec(t.Context(), fmt.Sprintf(`
+		CREATE TABLE %s.t (
+			id       int PRIMARY KEY,
+			owner_id int NOT NULL
+		)`, schema))
+	require.NoError(t, err)
+	desired := parseDesired(t, `CREATE TABLE t (
+		id       int PRIMARY KEY,
+		owner_id bigint NOT NULL,
+		note     text
+	)`)
+	report, err := diffplan.Plan(t.Context(), pool, diffplan.Request{Schema: schema, Desired: desired})
+	require.NoError(t, err)
+	require.Len(t, report.Statements, 2, "the plan retypes owner_id and adds note")
+
+	requireNothingWritten := func(t *testing.T) {
+		t.Helper()
+		var slots int
+		require.NoError(t, pool.QueryRow(t.Context(),
+			`SELECT count(*) FROM pg_catalog.pg_replication_slots WHERE database = current_database()`).Scan(&slots))
+		assert.Zero(t, slots, "no replication slot was created")
+		var store *string
+		require.NoError(t, pool.QueryRow(t.Context(),
+			`SELECT pg_catalog.to_regclass('pgsprite.pgsprite_checkpoint')::text`).Scan(&store))
+		assert.Nil(t, store, "no checkpoint table was created")
+		var ownerType string
+		require.NoError(t, pool.QueryRow(t.Context(), `
+			SELECT data_type
+			FROM information_schema.columns
+			WHERE table_schema = $1
+			  AND table_name = 't'
+			  AND column_name = 'owner_id'`, schema).Scan(&ownerType))
+		assert.Equal(t, "integer", ownerType, "owner_id was not retyped")
+	}
+
+	t.Run("no free disk declared: refused with the run's result", func(t *testing.T) {
+		opts := desiredCopySwapOptions(serverURL)
+		opts.CopySwap.FreeDiskBytes = 0
+		forecast, admitted, err := migrate.AdmitPlanCopySwapPreflight(t.Context(), pool, report, opts)
+		require.NoError(t, err, "a preflight refusal is a result, not an error")
+		assert.False(t, admitted)
+		assert.Equal(t, verdict.Cause(preflight.CopySwapCauseDiskHeadroom), forecast.Cause)
+		requireNothingWritten(t)
+
+		applied, err := migrate.RunDesired(t.Context(), pool, migrate.DesiredRequest{Schema: schema, Desired: desired}, opts)
+		require.NoError(t, err)
+		assert.Equal(t, applied, forecast, "the dry run forecasts the refusal the run gives")
+	})
+
+	t.Run("room declared: admitted", func(t *testing.T) {
+		forecast, admitted, err := migrate.AdmitPlanCopySwapPreflight(t.Context(), pool, report, desiredCopySwapOptions(serverURL))
+		require.NoError(t, err)
+		assert.True(t, admitted)
+		assert.Zero(t, forecast)
+		requireNothingWritten(t)
+	})
+
+	t.Run("a preflight that cannot finish: the run's failed result and the error", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		stopped, admitted, err := migrate.AdmitPlanCopySwapPreflight(ctx, pool, report, desiredCopySwapOptions(serverURL))
+		require.ErrorIs(t, err, context.Canceled)
+		assert.False(t, admitted)
+		assert.Equal(t, verdict.OutcomeFailed, stopped.Outcome)
+		assert.Equal(t, report, stopped.Plan, "the result carries the plan, as the run's does")
+		assert.Empty(t, stopped.Verdicts, "no statement was attempted")
+		assert.Contains(t, stopped.Detail, "nothing was executed")
+		requireNothingWritten(t)
+	})
 }

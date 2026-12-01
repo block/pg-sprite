@@ -39,7 +39,7 @@ func TestCopyAndSwapCutoverStopsWithinATightenedBudget(t *testing.T) {
 
 	opts := f.options()
 	opts.CopySwap.CutoverLockAttempts = 2
-	opts.CopySwap.CutoverLockTimeout = time.Second
+	opts.CopySwap.LockTimeout = time.Second
 	var cutoverSaved time.Time
 	opts.CopySwap.OnCheckpoint = func(ctx context.Context, cp checkpoint.Checkpoint) error {
 		if cp.Phase == checkpoint.PhaseCutover {

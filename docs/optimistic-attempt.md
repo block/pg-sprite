@@ -325,7 +325,7 @@ qualify only on what the server proves against the live table, for each plan:
 | `ADD CONSTRAINT ... CHECK ... NOT VALID` | Its probe proved the expression refers to nothing a user defined. |
 | `ADD CONSTRAINT ... FOREIGN KEY ... NOT VALID` | Always: it checks no row and runs no user code. |
 | `ALTER COLUMN ... TYPE` | The change is binary coercible, such as widening a `varchar` or raising a `numeric` precision at the same scale. No index, key, `CHECK`, or stored generated column reads the column, and it is not between `timestamp` and `timestamptz`. |
-| `ALTER COLUMN ... SET NOT NULL` | It is the statement's only operation, and a validated `CHECK (column IS NOT NULL)` covers the table and every partition. The proof is read before the statement runs, and another operation in the same statement could drop that check. |
+| `ALTER COLUMN ... SET NOT NULL` | It is the statement's only operation, and either a validated `CHECK (column IS NOT NULL)` covers the table and every partition, or the column is already `NOT NULL` on the table and every partition or inheritance child with no helper check left, in which case `migrate --alter` runs nothing. The proof is read before the statement runs, and another operation in the same statement could drop that check or that `NOT NULL`. |
 
 "Nothing a user defined" means no domain, and no function, cast, or operator
 outside the built-in catalog. An enum type counts as built in. A built-in that
@@ -387,6 +387,7 @@ against `sizeGuardApplies`):
 | `dependent-view` | n/a — refused at plan time |
 | `dependent-policy` | n/a — refused at plan time |
 | `dependent-trigger` | n/a — refused at plan time |
+| `dependent-rule` | n/a — refused at plan time |
 | `dependent-publication` | n/a — refused at plan time |
 | `dependent-generated-column` | n/a — refused at plan time |
 | `partition-key` | n/a — refused at plan time |

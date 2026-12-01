@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"hash"
+	"time"
 
 	"github.com/block/pg-sprite/pkg/executor"
 	"github.com/block/pg-sprite/pkg/planner"
@@ -99,9 +100,19 @@ import (
 // Version 41 added the trigger_reads and unchecked_triggers decision fields.
 // Version 42 added the catalog_only_steps decision field and widened
 // proven_catalog_only to every shape the server proves.
-// Version 43 added the tablespace-not-found and tablespace-create-denied
+// Version 43 added the online-attach execution contract and its part in the
+// fingerprint, which an ATTACH PARTITION ... FOR VALUES carries instead of
+// rewrite-required.
+// Version 44 added the create-enum-type change kind, which a plan for a
+// desired enum type file carries when the schema lacks the type.
+// Version 45 added the dependent-rule reason and the dependent_rules
+// decision field.
+// Version 46 added the statement-level resumes field, which the statement
+// of a stopped copy-and-swap run carries with the copy-and-swap route and
+// backend in place of the route against the table's current shape.
+// Version 47 added the tablespace-not-found and tablespace-create-denied
 // planner reasons, and keys a planner refusal's class on its reason.
-const FormatVersion = 43
+const FormatVersion = 47
 
 // Source identifies which front door derived the plan.
 type Source string
@@ -297,7 +308,42 @@ type Statement struct {
 	// rewrite-required. Explanatory, so it is excluded from the
 	// fingerprint.
 	Guidance suggest.Guidance `json:"guidance,omitempty"`
+	// Resumes is present when the statement is the one a copy-and-swap run
+	// stopped on the table records, which a run resumes through
+	// copy-and-swap whatever the statement routes to against the table's
+	// current shape (ResumeStoppedRun). Explanatory, so it is excluded from
+	// the fingerprint; the route and backend it sets are not.
+	Resumes *Resume `json:"resumes,omitempty"`
 }
+
+// Resume is the stopped copy-and-swap run a statement resumes.
+type Resume struct {
+	// Phase is the phase the run stopped in, by the checkpoint's stable
+	// phase name (copying, catching_up, reconciling, verifying, or
+	// cutover). The run reads its row again under the table's lock and
+	// carries on from the phase it finds then.
+	Phase string `json:"phase"`
+	// Mode is how the stopped run handled the table's writes, which a
+	// resume must match: offline, blocking them, or live, streaming them
+	// through a replication slot. Absent when the row records neither.
+	Mode ResumeMode `json:"mode,omitempty"`
+	// LastSaved is when the stopped run last saved its row, which says how
+	// long ago it stopped.
+	LastSaved time.Time `json:"last_saved"`
+}
+
+// ResumeMode is how a stopped copy-and-swap run handled the table's
+// writes.
+type ResumeMode string
+
+const (
+	// ResumeOffline is a run that blocked the table's writes
+	// (--block-writes); only an offline run resumes it.
+	ResumeOffline ResumeMode = "offline"
+	// ResumeLive is a run that streamed the table's writes through a
+	// replication slot; only a live run resumes it.
+	ResumeLive ResumeMode = "live"
+)
 
 // Report is the dry-run plan for one change against one table.
 type Report struct {
@@ -392,7 +438,7 @@ func RoutePartitionedParent(report *Report, serverMajor int) error {
 	causes := make([]preflight.PartitionRefusalCause, len(report.Statements))
 	for i := range report.Statements {
 		st := &report.Statements[i]
-		if st.Execution == planner.ExecutionPartitionedKeyBuild || st.Execution == planner.ExecutionPartitionedForeignKeyBuild {
+		if routedOnStatement(st.Execution) {
 			continue
 		}
 		routes, err := preflight.RoutesToPartitionedIndexBuild(st.ExecSQL)
@@ -541,6 +587,97 @@ func routePartitionedForeignKeyBuilds(report *Report, serverMajor int, admittedS
 		routeToPartitionedBuild(st, planner.ExecutionPartitionedForeignKeyBuild)
 	}
 	return nil
+}
+
+// routedOnStatement reports whether a front door already routed the
+// statement, on the statement as submitted, to an execution that runs it as
+// a flow of its own, which the partitioned-parent policy leaves alone.
+func routedOnStatement(e planner.Execution) bool {
+	switch e {
+	case planner.ExecutionPartitionedKeyBuild, planner.ExecutionPartitionedForeignKeyBuild, planner.ExecutionOnlineAttach:
+		return true
+	default:
+		return false
+	}
+}
+
+// RouteOnlineAttach routes, in a report whose target is a partitioned
+// table, every statement the router marked rewrite-required that is an
+// ATTACH PARTITION ... FOR VALUES (preflight.RoutesToOnlineAttach) to the
+// online attach: the statement executes, its one step is the statement
+// itself with the execution online-attach, and it carries no manual
+// guidance. The planner cannot construct the attach's proofs from the
+// statement, so it offers no safer sequence; the online attach builds them
+// from the live catalog when it runs. The imperative dry run calls it before
+// RoutePartitionedParent, which leaves the routed statement alone. The
+// report executes when every statement now does.
+func RouteOnlineAttach(report *Report) error {
+	lifted := false
+	for i := range report.Statements {
+		st := &report.Statements[i]
+		if st.Disposition != router.DispositionRewriteRequired {
+			continue
+		}
+		routes, err := preflight.RoutesToOnlineAttach(st.SQL)
+		if err != nil {
+			return err
+		}
+		if !routes {
+			continue
+		}
+		st.Disposition = router.DispositionExecute
+		st.Guidance = ""
+		routeToPartitionedBuild(st, planner.ExecutionOnlineAttach)
+		lifted = true
+	}
+	if lifted && allExecute(report.Statements) {
+		report.Disposition = router.DispositionExecute
+	}
+	return nil
+}
+
+// ResumeStoppedRun marks the one statement of an alter-source report as
+// the statement of the copy-and-swap run stopped on the report's table,
+// which the run resumes in place of the route the router chose against the
+// table's current shape: a run stopped after its swap committed has already
+// put the statement's shape live, so the statement may route elsewhere.
+// The statement carries the copy-and-swap route and backend, executes,
+// and carries resume as Resumes; the planner's decisions stay as they
+// classified the current shape, without a safer sequence, since nothing
+// native runs, and every refusal and execution field is cleared.
+// The report executes. A report of any other length is a contract
+// violation: only the imperative dry run plans one statement a stopped run
+// can record.
+func ResumeStoppedRun(report *Report, resume Resume) error {
+	if len(report.Statements) != 1 {
+		return fmt.Errorf("resume stopped copy-and-swap run: %d planned statements, want 1", len(report.Statements))
+	}
+	st := &report.Statements[0]
+	st.Route = planner.RouteCopyAndSwap
+	st.Backend = router.BackendCopyAndSwap
+	st.Disposition = router.DispositionExecute
+	st.Reason, st.Class, st.Owner = "", "", ""
+	st.BlockingPassthroughEligible = nil
+	st.Cause = ""
+	st.RefusalCause = ""
+	st.ExecSQL = nil
+	st.Execution = ""
+	st.Guidance = ""
+	withdrawSaferAdvice(st)
+	st.Resumes = &resume
+	report.Disposition = router.DispositionExecute
+	report.Reason, report.Class, report.Owner = "", "", ""
+	return nil
+}
+
+// allExecute reports whether every statement executes.
+func allExecute(statements []Statement) bool {
+	for _, st := range statements {
+		if st.Disposition != router.DispositionExecute {
+			return false
+		}
+	}
+	return true
 }
 
 // routeToPartitionedBuild makes the statement's execution the named
@@ -867,13 +1004,15 @@ func (r Report) ComputeFingerprint() string {
 // hashesExecution reports whether the fingerprint covers a statement's
 // execution: one whose exec_sql is the statement as written and whose
 // execution decides how it runs — the partitioned index, key, and foreign
-// key builds, and the accepted blocking drop of a partitioned table's index.
+// key builds, the online attach, and the accepted blocking drop of a
+// partitioned table's index.
 // Every other execution is derived from exec_sql and keeps the identity it
 // always had.
 func hashesExecution(e planner.Execution) bool {
 	switch e {
 	case planner.ExecutionPartitionedIndexBuild, planner.ExecutionPartitionedKeyBuild,
-		planner.ExecutionPartitionedForeignKeyBuild, planner.ExecutionBlockingIndexDrop:
+		planner.ExecutionPartitionedForeignKeyBuild, planner.ExecutionBlockingIndexDrop,
+		planner.ExecutionOnlineAttach:
 		return true
 	default:
 		return false

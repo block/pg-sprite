@@ -56,9 +56,9 @@ catalog change is instant; the running application code that still uses the old 
 what breaks, so `migrate` refuses it as `rewrite-required` unless forced). `replica-identity` is a refusal: the operation would drop what the table's
 replica identity index keys on. `dependent-view` is a refusal too: the operation retypes or
 drops a column a view reads, which PostgreSQL refuses, and `dependent-policy`,
-`dependent-trigger`, `dependent-publication`, `dependent-generated-column`, and
+`dependent-trigger`, `dependent-rule`, `dependent-publication`, `dependent-generated-column`, and
 `partition-key` are the same refusal for a column a row-level security policy, a trigger, a
-publication's column list or row filter, a generated column, or a partition key depends on. `not-null-without-default` is a refusal: the operation adds a `NOT NULL` column
+rewrite rule, a publication's column list or row filter, a generated column, or a partition key depends on. `not-null-without-default` is a refusal: the operation adds a `NOT NULL` column
 that nothing fills to a table with rows, which PostgreSQL refuses. `column-limit` is a refusal:
 the operation adds a column to a table that has no column number left. `tablespace-not-found`
 and `tablespace-create-denied` are refusals: a `SET TABLESPACE` on a partitioned parent names a
@@ -264,11 +264,29 @@ ALTER TABLE t ADD CONSTRAINT t_pkey PRIMARY KEY USING INDEX t_pkey;  -- brief lo
 | `SET (fillfactor=...)` and most reloptions | SHARE UPDATE EXCLUSIVE | No | Yes | ❌ No | Applies to new rows |
 | `CLUSTER` / `VACUUM FULL` | ACCESS EXCLUSIVE | **Yes** (full rewrite) | No | ✅ **Yes** (`pg_repack`) | Use `pg_repack` |
 | `CREATE TABLE ... PARTITION OF` | ACCESS EXCLUSIVE on **parent** (brief) | No | Blocked on parent while held | ❌ No | Brief unless the parent has a `DEFAULT` partition, which it scans while it holds the parent; it also queues behind long-running queries and then blocks every reader of the parent. With a `DEFAULT` partition, create the table on its own and [attach it](#safe-pattern-attach-a-partition-without-a-scan-or-an-index-build) instead |
-| `ATTACH PARTITION` | SHARE UPDATE EXCLUSIVE on parent; ACCESS EXCLUSIVE on the attached table and on the `DEFAULT` partition, which are scanned unless proven | No | Yes on the parent; blocked on the attached table and `DEFAULT` while held | ➖ Native pattern | [Prove the bound on both tables and build the parent's indexes first](#safe-pattern-attach-a-partition-without-a-scan-or-an-index-build) |
+| `ATTACH PARTITION` | SHARE UPDATE EXCLUSIVE on parent; ACCESS EXCLUSIVE on the attached table and on the `DEFAULT` partition, which are scanned unless proven | No | Yes on the parent; blocked on the attached table and `DEFAULT` while held | ➖ Native pattern | [Prove the bound on both tables and build the parent's indexes first](#safe-pattern-attach-a-partition-without-a-scan-or-an-index-build); `migrate --alter` does this itself unless the parent has a `DEFAULT` partition or a bound, index, or key it cannot prove or give ([refusals](capabilities.md#partitioned-tables)) |
 | `DETACH PARTITION` | ACCESS EXCLUSIVE on parent and partition | No | No | ➖ Use `CONCURRENTLY` | The only detach when the parent has a `DEFAULT` partition |
 | `DETACH PARTITION CONCURRENTLY` | SHARE UPDATE EXCLUSIVE on parent and partition, then ACCESS EXCLUSIVE on the partition alone | No | Yes | ❌ No | PG 14+; two transactions, never in a transaction block; refused when the parent has a `DEFAULT` partition. Between them it waits for every transaction that could still see the partition through the parent (a lock wait, so `lock_timeout` cancels it), and rows routed into the partition's range fail meanwhile; an interrupted run leaves the partition detach-pending until `DETACH PARTITION ... FINALIZE` |
 
 ### Safe pattern: attach a partition without a scan or an index build
+
+pg-sprite runs this pattern for you: `migrate --alter` takes a lone
+`ALTER TABLE schema.parent ATTACH PARTITION table FOR VALUES ...` and runs it as the
+online attach, which reads the parent from the catalog and, while writes continue, gives
+the table a validated `CHECK` proving the bound, the parent's `CHECK` constraints and
+`NOT NULL`s, the parent's indexes built concurrently (a unique one backing its constraint
+through `USING INDEX`), and the parent's foreign keys, validated. It then attaches in one
+brief transaction that scans and builds nothing, and drops its proof `CHECK`. Each step
+commits on its own, and running the same statement again resumes. The refusals and failure
+codes are in [capabilities.md](capabilities.md#partitioned-tables), and what `--dry-run`
+shows is the [`online-attach` execution contract](plan-report.md#execution-contracts-execution-safer_sql_execution).
+It refuses a parent that has a `DEFAULT` partition, a bound it cannot prove with a `CHECK`
+(such as an expression or collated partition key), and a parent index, key, or foreign key
+it cannot give the table (such as an `EXCLUDE` constraint or a `DEFERRABLE` key), and
+`ATTACH PARTITION ... DEFAULT` stays refused; for those the manual steps below remain the
+online path, where you write the proof yourself
+([limitations](limitations.md#boundaries-at-a-glance)).
+The rest of this section explains what the attach proves and how to do it by hand.
 
 `ATTACH PARTITION` does up to four pieces of work, and skips each one only when something
 already proves it is unnecessary:
@@ -513,13 +531,14 @@ adding the column does not rewrite it.
 | runs as written | brief `ACCESS EXCLUSIVE` | none — column relabeled in place | 0 |
 
 PostgreSQL refuses the statement outright when a view, a row-level security policy, a
-trigger's `UPDATE OF` list or `WHEN` condition, a publication's column list or row filter, a
+trigger's `UPDATE OF` list or `WHEN` condition, a rewrite rule, a publication's column list or row filter, a
 `STORED` generated column, or a partition key depends on the altered column. The planner
 reads those dependents from the catalog and refuses the change as
 [`dependent-view`](#dependent-view), [`dependent-policy`](#dependent-policy),
-[`dependent-trigger`](#dependent-trigger), [`dependent-publication`](#dependent-publication),
+[`dependent-trigger`](#dependent-trigger), [`dependent-rule`](#dependent-rule),
+[`dependent-publication`](#dependent-publication),
 [`dependent-generated-column`](#dependent-generated-column), or
-[`partition-key`](#partition-key) instead; a rule is left to the server's own refusal. See
+[`partition-key`](#partition-key) instead. See
 [No rewrite is not no cost](binary-coercible-type-changes.md#no-rewrite-is-not-no-cost).
 
 The type change is binary-coercible (for example `varchar(50)` → `varchar(100)`,
@@ -769,6 +788,27 @@ parent is not named on its own: PostgreSQL drops the clones with the parent's tr
 and refuses to drop one alone. When a view or a policy also depends on the column,
 the decision's reason names those first, and `dependent_triggers` still names the
 triggers.
+
+### `dependent-rule`
+
+| Verdict | Lock | Scan / rewrite | Dry-run exit |
+|---|---|---|---|
+| refused — never executed | — | — | 2 |
+
+The operation changes the type of, or drops, a column that a rewrite rule reads in its
+`WHERE` condition or its actions. PostgreSQL refuses both while the rule
+exists (`cannot alter type of a column used by a view or rule`, and `cannot drop column
+… because other objects depend on it` for a drop), even a type change it would otherwise
+relabel without a rewrite, so the statement could only fail. A rule counts wherever it
+is defined: a rule on another table, or a rule a view carries beside its query, blocks
+the change too. A view's own query is a rule as well, and is named under
+`dependent-view` instead.
+The change reaches partitions and inheritance children the same way as for
+`dependent-view`. The plan names each rule as `"rule" ON "schema"."table"` in
+`decisions[].dependent_rules`, and a refused run's verdict in `dependent_rules`, which
+is the form `DROP RULE` takes. The manual path follows the same three cases as
+`dependent-policy`. When a view, a policy, or a trigger also depends on the column, the
+decision's reason names those first, and `dependent_rules` still names the rules.
 
 ### `dependent-publication`
 

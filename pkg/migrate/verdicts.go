@@ -56,7 +56,7 @@ func Gate(st statement.Statement) (verdict.Verdict, bool) {
 		v.Detail = "migrate changes an existing table; to converge a table onto a desired-state CREATE TABLE, " +
 			"use the declarative front door — diff the desired schema against the live database"
 	default:
-		v.Detail = "only ALTER TABLE, CREATE INDEX, ALTER INDEX ... RENAME TO, and ALTER TYPE ... ADD VALUE statements are supported by the imperative front door"
+		v.Detail = "only ALTER TABLE, CREATE INDEX, ALTER INDEX ... RENAME TO, ALTER TYPE ... ADD VALUE, and CREATE TYPE ... AS ENUM statements are supported by the imperative front door"
 	}
 	return v, true
 }
@@ -251,6 +251,7 @@ func routeRefusalVerdict(st statement.Statement, rs router.Statement) verdict.Ve
 	v.DependentViews = d.DependentViews
 	v.DependentPolicies = d.DependentPolicies
 	v.DependentTriggers = d.DependentTriggers
+	v.DependentRules = d.DependentRules
 	v.DependentPublications = d.DependentPublications
 	v.DependentGeneratedColumns = d.DependentGeneratedColumns
 	v.NotNullFromType = d.NotNullFromType
@@ -333,6 +334,9 @@ func dependentDetail(d planner.Decision) (string, bool) {
 		return fmt.Sprintf("%s changes a column named by %s, and PostgreSQL refuses to retype or drop a column "+
 			"while a trigger's UPDATE OF list or WHEN condition names it; %s",
 			d.Operation, planner.DependentsPhrase("trigger", "triggers", d.DependentTriggers), d.DependentFix.Help("triggers")), true
+	case planner.ReasonDependentRule:
+		return fmt.Sprintf("%s changes a column read by %s, and PostgreSQL refuses to retype or drop a column while a rule reads it; %s",
+			d.Operation, planner.DependentsPhrase("rule", "rules", d.DependentRules), d.DependentFix.Help("rules")), true
 	case planner.ReasonDependentPublication:
 		return fmt.Sprintf("%s changes a column named by %s, and PostgreSQL refuses to retype or drop a column "+
 			"while a publication's column list or row filter names it; %s",

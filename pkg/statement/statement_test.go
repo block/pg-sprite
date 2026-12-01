@@ -313,9 +313,14 @@ func TestParseOneKinds(t *testing.T) {
 			want: Statement{kind: KindCatalogWork},
 		},
 		{
-			name: "create enum type is catalog work",
+			name: "create enum type",
 			sql:  "CREATE TYPE mood AS ENUM ('happy', 'sad')",
-			want: Statement{kind: KindCatalogWork},
+			want: Statement{kind: KindCreateEnumType, enumType: TypeName{Name: "mood"}, enumLabels: []string{"happy", "sad"}},
+		},
+		{
+			name: "create enum type qualified",
+			sql:  "CREATE TYPE app.mood AS ENUM ()",
+			want: Statement{kind: KindCreateEnumType, enumType: TypeName{Schema: "app", Name: "mood"}, enumLabels: []string{}},
 		},
 		{
 			name: "create domain is catalog work",

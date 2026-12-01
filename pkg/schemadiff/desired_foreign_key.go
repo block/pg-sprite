@@ -18,7 +18,8 @@ import (
 // table in the target schema, and a qualified one a table in the schema it
 // names, which the error spells out. The scratch build binds each foreign
 // key to an empty copy of the live referenced table, so the referenced table
-// must already exist.
+// must already exist, or be one the same change creates and the caller lists
+// in DesiredOptions.NewTables.
 var ErrReferencedTableNotFound = errors.New("foreign key references a table that does not exist")
 
 // ErrReferencedTableNotReadable is returned when the planning role lacks

@@ -11,6 +11,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/block/pg-sprite/pkg/executor"
 	"github.com/block/pg-sprite/pkg/verdict"
 )
 
@@ -21,7 +22,7 @@ func validRow() Row {
 func TestEmbeddedCapabilitiesValidate(t *testing.T) {
 	rows, err := Rows()
 	require.NoError(t, err)
-	assert.Len(t, rows, 71)
+	assert.Len(t, rows, 72)
 }
 
 // The engine refuses a partitioned parent with its own target-fact reason
@@ -204,6 +205,27 @@ func TestLoadRejectsBlockScalarCell(t *testing.T) {
       second line
 `))
 	assert.ErrorContains(t, err, "reason_notes must be a single line")
+}
+
+// A row that names the online attach's outcome codes names codes the
+// executor declares, so renaming a code in the executor and its outcome
+// table cannot leave the support matrix citing the old name.
+func TestRowsCiteDeclaredAttachCodes(t *testing.T) {
+	declared := map[string]bool{}
+	for _, c := range executor.Codes() {
+		declared[string(c)] = true
+	}
+	rows, err := Rows()
+	require.NoError(t, err)
+	code := regexp.MustCompile("`(attach-partition-[a-z-]+)`")
+	cited := 0
+	for _, r := range rows {
+		for _, m := range code.FindAllStringSubmatch(r.ReasonNotes, -1) {
+			cited++
+			assert.True(t, declared[m[1]], "row %s cites %q, which executor.Codes() does not declare", r.ID, m[1])
+		}
+	}
+	assert.Positive(t, cited, "the attach-partition row names its codes")
 }
 
 func TestCheckedInMarkdownIsGenerated(t *testing.T) {

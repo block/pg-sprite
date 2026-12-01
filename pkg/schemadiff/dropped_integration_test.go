@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -175,4 +176,36 @@ func TestDroppedColumnDoesNotListAPublication(t *testing.T) {
 
 	drop := modeltest.PlannedDrop(t, pool, schema, "t", schemadiff.DroppedColumn, "note")
 	assert.Empty(t, drop.Dependents)
+}
+
+// A rewrite rule that reads a column does not go with the column, whether
+// the rule is one a table carries or the one that defines a view: the
+// server refuses the drop while it stands, so a dropped column does not
+// list it. An index on the same column does go with it, so it stays listed
+// beside the rule.
+func TestDroppedColumnDoesNotListARule(t *testing.T) {
+	pool, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: testutil.StartPostgres(t)})
+	require.NoError(t, err)
+	t.Cleanup(pool.Close)
+	schema := testutil.NewSchema(t, pool)
+	_, err = pool.Exec(t.Context(), fmt.Sprintf(`
+		CREATE TABLE %[1]s.t (id bigint PRIMARY KEY, note text, deleted_at timestamptz);
+		CREATE RULE soft_delete AS ON DELETE TO %[1]s.t
+		    DO INSTEAD UPDATE %[1]s.t SET deleted_at = pg_catalog.now() WHERE id = OLD.id;
+		CREATE VIEW %[1]s.notes AS SELECT id, note FROM %[1]s.t;
+		CREATE INDEX t_deleted_at_idx ON %[1]s.t (deleted_at);
+		CREATE INDEX t_note_idx ON %[1]s.t (note)`, schema))
+	require.NoError(t, err)
+
+	for _, column := range []string{"deleted_at", "note"} {
+		_, err = pool.Exec(t.Context(), fmt.Sprintf(`ALTER TABLE %s.t DROP COLUMN %s`, pgx.Identifier{schema}.Sanitize(), column))
+		var pgErr *pgconn.PgError
+		require.ErrorAs(t, err, &pgErr, "the server refuses dropping %s while a rule reads it", column)
+		assert.Equal(t, "2BP01", pgErr.Code, column)
+
+		drop := modeltest.PlannedDrop(t, pool, schema, "t", schemadiff.DroppedColumn, column)
+		index := fmt.Sprintf("t_%s_idx", column)
+		assert.Equal(t, []string{fmt.Sprintf("index %[1]s: CREATE INDEX %[1]s ON %[2]s.t USING btree (%[3]s)", index, schema, column)},
+			drop.Dependents, column)
+	}
 }
