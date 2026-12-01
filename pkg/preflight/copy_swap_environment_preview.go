@@ -81,11 +81,13 @@ func gatherCopySwapDecodingFacts(ctx context.Context, pool *pgxpool.Pool, schema
 
 // previewCopySwapDecoding runs every decoding check on the facts and
 // returns an advisory for each that refuses, rather than stopping at the
-// first as the environment check does.
+// first as the environment check does. Nothing a stopped run holds is
+// measured for a preview, so the slot headroom advisory asks for a free
+// slot as a fresh run's check would.
 func previewCopySwapDecoding(f copySwapDecodingFacts) ([]CopySwapEnvironmentAdvisory, error) {
 	var advisories []CopySwapEnvironmentAdvisory
 	for _, refuse := range copySwapDecodingChecks() {
-		refusal := refuse(f)
+		refusal := refuse(f, CopySwapHeld{})
 		if refusal == nil {
 			continue
 		}

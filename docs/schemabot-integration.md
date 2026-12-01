@@ -156,10 +156,9 @@ implementation time):
   would ask for less than the run will have. The call writes nothing, so it is safe before
   the first write; it may wait under its context on a lock on the shadow while it measures
   it. Measure the free disk right before the call: a target checked at plan time is a
-  forecast, and the apply checks again. The slot headroom check still asks a resume for one
-  free replication slot, though a resume reuses the slot it holds; with
-  `max_replication_slots` fully used, the stopped run's slot included, a resume is refused as
-  `copy-and-swap-slot-headroom`. Do not rebuild that chain by hand. How to classify each
+  forecast, and the apply checks again. A resume whose own slot still stands is asked for no
+  free replication slot, since it reopens the stream on that slot or, in a reconcile, drops it
+  before it creates the replacement. Do not rebuild that chain by hand. How to classify each
   refusal of these checks is in
   [refusal-classes.md](refusal-classes.md#copy-and-swap-refused-keyed-on-copyswaprefusalcause).
   A shape refusal is a `*preflight.UnsupportedCopySwapShapeError`; its `Cause` is the first

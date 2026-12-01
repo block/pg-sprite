@@ -19,7 +19,8 @@ const (
 	// neither share nor drop it.
 	CopySwapCauseSlotCollision CopySwapRefusalCause = "copy-and-swap-slot-collision"
 	// CopySwapCauseSlotHeadroom means the cluster has no free replication
-	// slot, or fewer free WAL senders than copySwapWALSenders.
+	// slot for a run that holds none of its own (CopySwapHeld.Slot), or
+	// fewer free WAL senders than copySwapWALSenders.
 	CopySwapCauseSlotHeadroom CopySwapRefusalCause = "copy-and-swap-slot-headroom"
 	// CopySwapCauseDiskHeadroom means the volume's free space is below the
 	// headroom the shadow copy needs, or was not measured at all.
@@ -69,8 +70,9 @@ const (
 type CopySwapEnvironment struct {
 	// LogicalDecoding is whether the run captures changes through a
 	// replication slot. When true the server must have wal_level =
-	// logical, a free replication slot, and a free WAL sender for each of
-	// the route's two replication connections; a quiesced run has no such
+	// logical, a free replication slot unless the run resumes one that
+	// holds its own (Held.Slot), and a free WAL sender for each of the
+	// route's two replication connections; a quiesced run has no such
 	// need.
 	LogicalDecoding bool
 	// FreeDiskBytes is the free space on the volume the database writes
@@ -108,6 +110,15 @@ type CopySwapHeld struct {
 	// restart position to the server's write position. It is counted only
 	// for a run that decodes WAL; a quiesced run holds no slot.
 	RetainedWALBytes int64
+	// Slot reports that a logical slot of this database under the name the
+	// route derives for the target exists for the stopped run, whatever
+	// WAL the server can measure for it or whether it is lost. The run
+	// that resumes takes no slot beyond it: a clean resume reopens its
+	// stream on that slot, and a reconcile drops it before it creates the
+	// replacement under the same name. So the slot headroom check asks
+	// such a run for no free slot; with Slot false it asks for one. It is
+	// counted only for a run that decodes WAL.
+	Slot bool
 	// SwapCommitted reports that the catalog shows the stopped run's swap
 	// committed: the shadow already bears the table's name, so the run
 	// being checked only finishes it — drops the slot, drops the retained
@@ -196,8 +207,9 @@ type copySwapDecodingFacts struct {
 // cluster and the volume can carry a copy-and-swap of the proven shape:
 // when the run decodes WAL,
 // logical decoding is enabled, no other database holds the slot name the
-// route derives for the target, and a slot and the WAL senders for the
-// route's two replication connections are free; in every run the
+// route derives for the target, and a slot — unless a resumed run already
+// holds its own (env.Held.Slot) — and the WAL senders for the route's two
+// replication connections are free; in every run the
 // caller-measured free disk covers the shadow copy, and in a run that
 // decodes WAL it covers the slot lag ceiling beside it. A run
 // that decodes WAL must present a shape whose privilege proof verified
@@ -240,7 +252,7 @@ func CheckCopySwapEnvironment(ctx context.Context, pool *pgxpool.Pool, shape Cop
 func refuseCopySwapEnvironment(f copySwapEnvironmentFacts, env CopySwapEnvironment) *CopySwapEnvironmentError {
 	if env.LogicalDecoding {
 		for _, refuse := range copySwapDecodingChecks() {
-			if refusal := refuse(f.copySwapDecodingFacts); refusal != nil {
+			if refusal := refuse(f.copySwapDecodingFacts, env.Held); refusal != nil {
 				return refusal
 			}
 		}
@@ -251,9 +263,9 @@ func refuseCopySwapEnvironment(f copySwapEnvironmentFacts, env CopySwapEnvironme
 // copySwapDecodingChecks are the checks a run that decodes WAL must pass, in
 // the order the environment check decides them: enablement, then the slot
 // name, then slot and WAL sender capacity. Each returns its refusal, or nil
-// when the facts satisfy it.
-func copySwapDecodingChecks() []func(copySwapDecodingFacts) *CopySwapEnvironmentError {
-	return []func(copySwapDecodingFacts) *CopySwapEnvironmentError{
+// when the facts, and what a resumed run already holds, satisfy it.
+func copySwapDecodingChecks() []func(copySwapDecodingFacts, CopySwapHeld) *CopySwapEnvironmentError {
+	return []func(copySwapDecodingFacts, CopySwapHeld) *CopySwapEnvironmentError{
 		refuseLogicalDecoding,
 		refuseSlotCollision,
 		refuseSlotHeadroom,
@@ -261,7 +273,7 @@ func copySwapDecodingChecks() []func(copySwapDecodingFacts) *CopySwapEnvironment
 	}
 }
 
-func refuseSlotCollision(f copySwapDecodingFacts) *CopySwapEnvironmentError {
+func refuseSlotCollision(f copySwapDecodingFacts, _ CopySwapHeld) *CopySwapEnvironmentError {
 	if f.foreignSlots == 0 {
 		return nil
 	}
@@ -271,7 +283,15 @@ func refuseSlotCollision(f copySwapDecodingFacts) *CopySwapEnvironmentError {
 	}
 }
 
-func refuseSlotHeadroom(f copySwapDecodingFacts) *CopySwapEnvironmentError {
+// refuseSlotHeadroom refuses a cluster with no free replication slot for a
+// run that will create one. A resumed run whose own slot already exists
+// (CopySwapHeld.Slot) creates none beyond it, since that slot is counted
+// among those in use: a clean resume reopens the stream on it, and a
+// reconcile drops it before it creates the replacement.
+func refuseSlotHeadroom(f copySwapDecodingFacts, held CopySwapHeld) *CopySwapEnvironmentError {
+	if held.Slot {
+		return nil
+	}
 	if free := f.maxReplicationSlots - f.usedSlots; free >= 1 {
 		return nil
 	}
@@ -282,7 +302,7 @@ func refuseSlotHeadroom(f copySwapDecodingFacts) *CopySwapEnvironmentError {
 	}
 }
 
-func refuseWALSenderHeadroom(f copySwapDecodingFacts) *CopySwapEnvironmentError {
+func refuseWALSenderHeadroom(f copySwapDecodingFacts, _ CopySwapHeld) *CopySwapEnvironmentError {
 	if free := f.maxWALSenders - f.usedWALSenders; free >= copySwapWALSenders {
 		return nil
 	}
@@ -300,7 +320,7 @@ func refuseWALSenderHeadroom(f copySwapDecodingFacts) *CopySwapEnvironmentError 
 // there; wal_level itself everywhere else. A managed service other than RDS
 // that drives wal_level from a switch of its own is not detected, so the
 // refusal names wal_level there too.
-func refuseLogicalDecoding(f copySwapDecodingFacts) *CopySwapEnvironmentError {
+func refuseLogicalDecoding(f copySwapDecodingFacts, _ CopySwapHeld) *CopySwapEnvironmentError {
 	if f.walLevel == walLevelLogical {
 		return nil
 	}

@@ -130,7 +130,8 @@ guarantee behind this lifecycle, and the rest of this section states its parts.
   its slot.
 - **Created at the start** with an exported snapshot, so the copy reads the table as of exactly
   the slot's starting point and no write falls between the two. A live run needs one free slot
-  under `max_replication_slots` and two free senders under `max_wal_senders`.
+  under `max_replication_slots` and two free senders under `max_wal_senders`; a resume whose
+  slot still stands needs no free slot, since it keeps that one.
 - **Recorded in the checkpoint row.** The table `pgsprite.pgsprite_checkpoint` has one row per
   table in flight, naming the slot, the copy's saved progress (the watermark), and the last
   position applied. A resume reads the row to find where to continue.

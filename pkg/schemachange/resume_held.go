@@ -17,7 +17,10 @@ import (
 // table already holds on the volume, for the environment check to discount
 // from its disk requirement (preflight.CopySwapEnvironment.Held): the
 // shadow's total size, and, for a run that decodes WAL, the WAL the
-// route's slot retains. The checkpoint row only says whether there is a
+// route's slot retains. For a run that decodes WAL it also reports whether
+// that slot exists as this database's logical slot (CopySwapHeld.Slot),
+// lost or not, so the slot headroom check asks no free slot of a resume
+// that holds one. The checkpoint row only says whether there is a
 // run to resume; the shadow and the slot are found by the names the route
 // derives for the table, and their sizes are read from the catalog, never
 // from the row.
@@ -72,7 +75,7 @@ func MeasureResumeHeld(ctx context.Context, pool *pgxpool.Pool, store *checkpoin
 	if !decodesWAL || cp.SlotName == "" {
 		return held, nil
 	}
-	if held.RetainedWALBytes, err = slotRetainedBytes(ctx, pool, shape.DecodingName()); err != nil {
+	if held.Slot, held.RetainedWALBytes, err = heldSlot(ctx, pool, shape.DecodingName()); err != nil {
 		return preflight.CopySwapHeld{}, err
 	}
 	return held, nil
@@ -201,20 +204,25 @@ func shadowBytes(ctx context.Context, pool *pgxpool.Pool, shape preflight.CopySw
 	return *size, nil
 }
 
-// slotRetainedBytes is the WAL the route's slot retains, as the server
-// measures it, or zero when that is not WAL this run will keep counting
-// against its ceiling: no slot of the name, a slot that is not this
-// database's logical slot, a lost slot — a resume replaces it — and a
+// heldSlot reads the route's slot by name and reports whether it is this
+// database's logical slot, and the WAL it retains as the server measures
+// it. The slot counts as held whether or not it is lost and whether or not
+// its WAL can be measured: the resume reopens its stream on it, or a
+// reconcile drops it before creating the replacement, so the run takes no
+// slot beyond it. The WAL is zero when it is not WAL this run will keep
+// counting against its ceiling: no slot of the name, a slot that is not
+// this database's logical slot, a lost slot — a resume replaces it — and a
 // retained figure the server cannot measure.
-func slotRetainedBytes(ctx context.Context, pool *pgxpool.Pool, name string) (int64, error) {
+func heldSlot(ctx context.Context, pool *pgxpool.Pool, name string) (bool, int64, error) {
 	status, found, err := decode.InspectSlot(ctx, pool, name)
 	if err != nil {
-		return 0, err
+		return false, 0, err
 	}
+	held := found && status.Own
 	if !countsRetainedWAL(status, found) {
-		return 0, nil
+		return held, 0, nil
 	}
-	return status.Retained.Bytes, nil
+	return held, status.Retained.Bytes, nil
 }
 
 // countsRetainedWAL reports whether a slot reading proves WAL the resumed
