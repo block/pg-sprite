@@ -372,6 +372,12 @@ type Decision struct {
 	// of the change: with facts (a live introspection or a supplied
 	// column type) the same operation may classify as native.
 	Unverified bool `json:"unverified,omitempty"`
+	// ProbeLocked marks a column add whose catalog-only proof needed a
+	// lock another session held: the planner routed it as Unverified, and
+	// planning again once that lock is released can prove it in place. An
+	// add that is Unverified for any other reason, such as a proof that was
+	// never run, does not carry it.
+	ProbeLocked bool `json:"probe_locked,omitempty"`
 	// ProvenCatalogOnly marks an operation PostgreSQL runs on the catalog
 	// alone, never rewriting or reading the table's rows and running no
 	// code a user defined, so its cost does not grow with the table.
@@ -1086,9 +1092,11 @@ type Facts struct {
 	// Tablespaces maps the tablespace a SET TABLESPACE on a partitioned
 	// parent names to whether the connected role may name it
 	// (preflight.ReadTablespaceUse). A name absent from the map was not
-	// read, as in an offline lint, or for a table with storage, whose move
-	// routes to copy-and-swap; the server's own check at execution remains
-	// the backstop.
+	// read, as in an offline lint or a host that builds Facts itself, or for
+	// a table with storage, whose move routes to copy-and-swap; on a
+	// partitioned parent an unread name keeps the metadata-only route marked
+	// unverified, and the server's own check at execution remains the
+	// backstop.
 	Tablespaces map[string]preflight.TablespaceUse
 	// SessionTimeZone is the TimeZone setting the engine's sessions run
 	// with (preflight.SessionTimeZone): the zone a change between
@@ -1852,7 +1860,7 @@ func classifyOp(op statement.Op, st statement.Statement, facts Facts, sql string
 		case addColumnProof(op, facts) == statement.AddColumnTypeRewrites:
 			d.Route, d.Reason, d.ConstrainedType = RouteCopyAndSwap, ReasonTypeRewrite, spelledType(op)
 		case addColumnProof(op, facts) == statement.AddColumnUnproven:
-			d.Route, d.Reason, d.Unverified = RouteCopyAndSwap, unprovenRewriteReason(op), true
+			d.Route, d.Reason, d.Unverified, d.ProbeLocked = RouteCopyAndSwap, unprovenRewriteReason(op), true, true
 		case op.Default == statement.DefaultExpression && !addsInPlace(addColumnProof(op, facts)):
 			// No proof was run, as in an offline lint: the default may be
 			// computed for every row.
@@ -2159,19 +2167,22 @@ func classifySetTablespace(storage TableStorage, use preflight.TablespaceUse) (R
 }
 
 // classifyParentTablespace routes SET TABLESPACE on a partitioned parent by
-// whether the role may name the tablespace. An unread tablespace keeps the
-// metadata-only route, and the server's own check at execution remains the
-// backstop.
+// whether the role may name the tablespace. A tablespace the planner has no
+// answer for, unread or in a state it does not know, keeps the metadata-only
+// route marked unverified, since the server may still refuse the name; the
+// server's own check at execution remains the backstop.
 func classifyParentTablespace(use preflight.TablespaceUse) (Route, Reason, bool) {
 	switch use {
 	case preflight.TablespaceMissing:
 		return RouteRefuse, ReasonTablespaceNotFound, false
 	case preflight.TablespaceCreateDenied:
 		return RouteRefuse, ReasonTablespaceCreateDenied, false
-	case preflight.TablespaceUnread, preflight.TablespaceUsable:
+	case preflight.TablespaceUsable:
 		return RouteNative, ReasonMetadataOnly, false
+	case preflight.TablespaceUnread:
+		return RouteNative, ReasonMetadataOnly, true
 	}
-	return RouteNative, ReasonMetadataOnly, false
+	return RouteNative, ReasonMetadataOnly, true
 }
 
 // classifyTypeChange routes ALTER COLUMN TYPE: binary-coercible changes are

@@ -1082,7 +1082,11 @@ The plan routes to the copy-and-swap backend for an operation the engine does
 not carry yet — a volatile column default, a stored generated column, a
 relocation. Refused; nothing executes. A general type change (`type-rewrite`)
 is the operation the backend carries today; until the others land they need a
-manual online plan.
+manual online plan. One case is not a missing capability: when the only
+operations routed there are `ADD COLUMN`s whose catalog-only proof met a lock
+another session held, the refusal carries cause `add-column-probe-locked` and
+class `environmental`, and planning the statement again once the lock is
+released can run it natively.
 
 ### `unsupported-partitioned-parent`
 
