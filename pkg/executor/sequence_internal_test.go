@@ -184,6 +184,37 @@ func TestAdmitSequenceNamesTheOffendingStep(t *testing.T) {
 	assert.False(t, errors.As(err, &stepErr), "an admission refusal is not a step failure: nothing executed")
 }
 
+// A DETACH PARTITION ... FINALIZE, the step a dry run plans for a partition
+// left detach-pending, finishes the detach only as the detach step runs it,
+// after reading the partition's state. Replayed as a step it would run as a
+// brief step instead, so admission refuses the whole sequence before its
+// first step runs, while the concurrent detach that finishes the same
+// pending detach keeps its detach class beside an ordinary brief step.
+func TestAdmitSequenceRefusesAReplayedDetachFinalize(t *testing.T) {
+	admitted, err := admitSequence("s", "t", []string{
+		`ALTER TABLE s.t ADD COLUMN note text`,
+		`ALTER TABLE s.t DETACH PARTITION s.p FINALIZE`,
+	})
+	require.ErrorIs(t, err, ErrUnsupportedSequenceStep)
+	assert.ErrorContains(t, err, "DETACH PARTITION ... FINALIZE")
+	assert.ErrorContains(t, err, "sequence step 2 of 2")
+	assert.Nil(t, admitted, "no step is admitted, the brief one before it included")
+	var stepErr *SequenceStepError
+	assert.False(t, errors.As(err, &stepErr), "an admission refusal is not a step failure: nothing executed")
+
+	require.ErrorIs(t, AdmitSequenceShape([]string{`ALTER TABLE s.t DETACH PARTITION s.p FINALIZE`}),
+		ErrUnsupportedSequenceStep, "a dry run's admission refuses it as the run does")
+
+	admitted, err = admitSequence("s", "t", []string{
+		`ALTER TABLE s.t ADD COLUMN note text`,
+		`ALTER TABLE s.t DETACH PARTITION s.p CONCURRENTLY`,
+	})
+	require.NoError(t, err)
+	require.Len(t, admitted, 2)
+	assert.Equal(t, StepBrief, admitted[0].kind)
+	assert.Equal(t, StepDetachPartition, admitted[1].kind)
+}
+
 // AdmitSequenceShape is the target-free half of admission: it refuses the
 // same shapes RunSequence refuses, names the offending step, and does not
 // mind which table a step targets — that proof needs a preflight.

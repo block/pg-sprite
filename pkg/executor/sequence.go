@@ -606,8 +606,16 @@ func admitStepShape(sql string) (sequenceStep, error) {
 // class: in a multi-operation ALTER the validation shares its transaction
 // with the other subcommands, so the whole statement must prove itself
 // under the brief budgets instead. A lone DETACH PARTITION ... CONCURRENTLY
-// gets the detach class; any other CONCURRENTLY subcommand is refused.
+// gets the detach class; any other CONCURRENTLY subcommand is refused. A
+// DETACH PARTITION ... FINALIZE is refused too: it finishes a pending detach
+// only as the detach step runs it, after reading the partition's state, so
+// a step that replays it is pointed at the concurrent detach that finishes
+// it rather than run as a brief step.
 func admitAlterTableStep(st statement.Statement, sql string) (sequenceStep, error) {
+	if st.FinalizesDetach() {
+		return sequenceStep{}, fmt.Errorf("DETACH PARTITION ... FINALIZE: run the DETACH PARTITION ... CONCURRENTLY "+
+			"that started the detach again, which finishes it: %w", ErrUnsupportedSequenceStep)
+	}
 	detaches, err := isConcurrentDetach(st)
 	if err != nil {
 		return sequenceStep{}, err

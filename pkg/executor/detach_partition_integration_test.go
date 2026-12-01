@@ -123,6 +123,34 @@ func detachFixture(t *testing.T) (*pgxpool.Pool, string) {
 	return pool, schema
 }
 
+// A DETACH PARTITION ... FINALIZE, the step a dry run plans for a partition
+// left detach-pending, is not a step RunSequence runs: it would run as a
+// brief step rather than as the detach. Admission refuses the sequence
+// before its first step, so the column the step before it adds is never
+// added and the partition stays attached.
+func TestRunSequenceRefusesADetachFinalizeBeforeAnythingRuns(t *testing.T) {
+	pool, schema := detachFixture(t)
+	pt := mustPreflight(t, pool, schema, "events")
+
+	rep, err := executor.RunSequence(t.Context(), pool, pt, []string{
+		fmt.Sprintf("ALTER TABLE %s.events ADD COLUMN note text", schema),
+		fmt.Sprintf("ALTER TABLE %[1]s.events DETACH PARTITION %[1]s.events_2024 FINALIZE", schema),
+	}, runBudget, executor.RetryPolicy{MaxAttempts: 1})
+	require.ErrorIs(t, err, executor.ErrUnsupportedSequenceStep)
+	assert.Empty(t, rep.Steps, "no step ran")
+
+	var noteAdded, attached bool
+	require.NoError(t, pool.QueryRow(t.Context(), `
+		SELECT EXISTS (SELECT 1 FROM pg_attribute
+		                WHERE attrelid = (quote_ident($1) || '.events')::regclass
+		                  AND attname = 'note'),
+		       EXISTS (SELECT 1 FROM pg_inherits
+		                WHERE inhrelid = (quote_ident($1) || '.events_2024')::regclass
+		                  AND NOT inhdetachpending)`, schema).Scan(&noteAdded, &attached))
+	assert.False(t, noteAdded, "the step before the FINALIZE did not run")
+	assert.True(t, attached, "the partition is still attached")
+}
+
 // A table that was never a partition of events but carries the name the
 // detach names and exactly the columns of events looks, in the catalog,
 // like a partition an earlier run detached: PostgreSQL keeps no record of a
