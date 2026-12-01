@@ -734,6 +734,7 @@ func copySwapRunVerdict(st statement.Statement, hold sourceHold, err error) (ver
 		Detail:        "the copy-and-swap run stopped: " + err.Error() + "; " + copySwapStoppedRemedy(hold, err),
 		WritesBlocked: hold == holdFence && !refusedAtHeldTableLock(err),
 		Abandoned:     runAbandoned(err),
+		Attempts:      cutoverAttempts(code, err),
 	}
 	if lag := slotLagStop(err); code == executor.CodeSlotLagExceeded && lag != nil {
 		// The CLI operator acts on the flags and a caller on the figures,
@@ -753,6 +754,28 @@ func copySwapRunVerdict(st statement.Statement, hold sourceHold, err error) (ver
 func runAbandoned(err error) bool {
 	var abandoned *schemachange.AbandonedError
 	return errors.As(err, &abandoned)
+}
+
+// cutoverAttempts is how many swap attempts ran before the run gave up on
+// the cutover's lock, read off the *schemachange.LockRetriesExhaustedError
+// the swap returns once its CutoverLockAttempts are spent, whether the last
+// attempt met a lingering holder, the server's lock timeout, or its
+// deadlock refusal. It is zero for every other stop, and for a stop whose
+// verdict code is not one of the two such a cutover carries, since an
+// outranking code (a cancellation, a slot lag stop) says something else
+// ended the run. A live run that a reader or writer outlasted in its wait
+// before the cutover stopped on an *executor.LingeringHolderError with no
+// swap attempt made, so it reports zero too, as a native step that never
+// requested its lock does.
+func cutoverAttempts(code executor.Code, err error) int {
+	if code != executor.CodeBudgetLockExceeded && code != executor.CodeExecutionFailed {
+		return 0
+	}
+	exhausted, ok := errors.AsType[*schemachange.LockRetriesExhaustedError](err)
+	if !ok {
+		return 0
+	}
+	return exhausted.Attempts
 }
 
 // isDivergence reports whether the run stopped because the shadow did not

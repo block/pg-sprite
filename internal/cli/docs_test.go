@@ -161,11 +161,13 @@ func TestCLIOutputExamplesMatchPipelineOutput(t *testing.T) {
 		WritesBlocked: true,
 	}.WithRefusal(verdict.Environmental(verdict.ReasonCopyAndSwapRefused).WithCause("resume-mode-mismatch"))
 	// The cutover a reader outlasted is captured from a run that blocked
-	// writes; lock_holder is the migrate package's record of the holder the
-	// error carries, and the detail its rendering of the stopped run.
+	// writes; lock_holder and attempts are the migrate package's record of
+	// the holder and the swap attempts the error carries, and the detail
+	// its rendering of the stopped run.
 	cutoverHolder := migrate.WithServerError(verdict.Verdict{
 		Outcome:   verdict.OutcomeFailed,
 		Code:      string(executor.CodeBudgetLockExceeded),
+		Attempts:  5,
 		Statement: "ALTER TABLE public.orders ALTER COLUMN qty TYPE bigint",
 		Table:     "public.orders",
 		Detail: "the copy-and-swap run stopped: run public.orders: cutover rolled back: cutover lock retries exhausted after 5 attempts on public.orders: " +
