@@ -355,7 +355,7 @@ publication of the same name in place; the next run uses it.
 If `active` is true, look at what holds the slot. If a run is still going, stop it with Ctrl-C
 or `SIGTERM` rather than dropping the slot under it. If the process that ran it is gone
 (killed, or its host lost), the server's stream process for it holds the slot until
-`wal_sender_timeout` passes; see [The run was killed or the host died](#the-run-was-killed-or-the-host-died).
+`wal_sender_timeout` passes, or, where that is `0`, until the connection is found dead; see [The run was killed or the host died](#the-run-was-killed-or-the-host-died).
 Once you know that process is gone, `SELECT pg_terminate_backend(<active_pid>)` ends the
 stream process, which holds no data of its own. The stream process lets go of the slot a
 moment after it ends, and `pg_drop_replication_slot` refuses a slot that is still held
@@ -412,7 +412,9 @@ clean save:
 - **Resume the same way:** run the same command again. If the resume refuses with
   `resume-slot-held`, the old stream's server process has not exited yet. It ends within
   `wal_sender_timeout` (60 seconds by default); run the command again then. A server whose
-  `wal_sender_timeout` is `0` never ends it: end it yourself as
+  `wal_sender_timeout` is `0` does not end it on a timer: it ends only once the connection is
+  found dead, by a failed send or the operating system's TCP keepalive, which can take hours.
+  Once you know the host that ran it is gone, end it yourself as
   [Free the WAL](#free-the-wal-resume-drop-the-slot-or-start-over) says.
 
 ### After a failover
@@ -464,8 +466,9 @@ decisions as this page, from typed errors rather than the CLI's prose:
   the next run reconciles.
 - A resume refused because the old stream still holds the slot carries the refusal cause
   `schemachange.CauseResumeSlotHeld` (`resume-slot-held`); retry after `wal_sender_timeout`,
-  within a bound of your own, since a server whose `wal_sender_timeout` is `0` never ends the
-  old stream and an operator has to.
+  within a bound of your own. A server whose `wal_sender_timeout` is `0` does not end the old
+  stream on a timer, only once the connection is found dead, which can take hours, so a holder
+  still connected at your bound is an operator's to end.
 - A resume refused because the slot already holds more unconfirmed WAL than the run's
   `SlotLagCeiling` carries `schemachange.CauseResumeSlotBacklog` (`resume-slot-backlog`) and
   wraps a `*schemachange.SlotBacklogError` with the slot, its `Unconfirmed` WAL, and the

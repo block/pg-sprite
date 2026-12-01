@@ -228,11 +228,10 @@ func runRetryingWhileSlotHeld(ctx context.Context, h host, table testutil.Worklo
 // the host's: a call's error, a refused call afterRefusal rejects, or a
 // slot still held at the deadline, which wraps errSlotStillHeld. A call
 // in flight when the deadline passes runs to its end under ctx, and no
-// call starts after it.
+// call starts once the monotonic clock has reached the deadline.
 func retryWhileSlotHeld(ctx context.Context, call func(context.Context) (attempt, error), afterRefusal func(context.Context) error, backoff func(retry int) time.Duration, deadline time.Duration) (attempt, slotHeldRetries, error) {
 	began := time.Now()
-	retryCtx, cancel := context.WithTimeoutCause(ctx, deadline, fmt.Errorf("%w after %s", errSlotStillHeld, deadline))
-	defer cancel()
+	stopAt := began.Add(deadline)
 	var held slotHeldRetries
 	for {
 		callStarted := time.Now()
@@ -248,17 +247,19 @@ func retryWhileSlotHeld(ctx context.Context, call func(context.Context) (attempt
 		if err := afterRefusal(ctx); err != nil {
 			return a, held, fmt.Errorf("call refused as %s: %w", schemachange.CauseResumeSlotHeld, err)
 		}
-		wait := time.NewTimer(backoff(held.count))
+		// The wait ends at the deadline at the latest, and the clock, not a
+		// context's timer, decides whether another call starts: a
+		// context's deadline is recorded by a timer callback that can run
+		// after the wait has woken at the same instant.
+		wait := time.NewTimer(min(backoff(held.count), time.Until(stopAt)))
 		select {
-		case <-retryCtx.Done():
+		case <-ctx.Done():
 			wait.Stop()
+			return a, held, fmt.Errorf("resume refused as %s %d times: %w", schemachange.CauseResumeSlotHeld, held.count, context.Cause(ctx))
 		case <-wait.C:
 		}
-		// The backoff and the deadline can both be ready when the select
-		// wakes, and select picks either, so the deadline is read again
-		// before another call starts.
-		if retryCtx.Err() != nil {
-			return a, held, fmt.Errorf("resume refused as %s %d times: %w", schemachange.CauseResumeSlotHeld, held.count, context.Cause(retryCtx))
+		if !time.Now().Before(stopAt) {
+			return a, held, fmt.Errorf("resume refused as %s %d times: %w after %s", schemachange.CauseResumeSlotHeld, held.count, errSlotStillHeld, deadline)
 		}
 	}
 }
