@@ -25,15 +25,16 @@ const (
 // online ATTACH PARTITION when the step validated it. Schema and Table name
 // the table the CHECK is on, Constraint the CHECK's exact name, and Kind
 // which proof it is, so a host can name the rows to fix without parsing the
-// message. The rows are corrected in the data before a rerun; the outcome
-// code is CodeDataFault.
+// message. The rows are corrected in the data before a rerun. OutcomeCode
+// reports CodeDataFault, unless DropErr is set and carries a failure it
+// ranks higher, such as a *BudgetError when the drop ran out of its lock
+// budget; read the code from OutcomeCode, not from the type.
 //
 // Every kind but AttachProofViolationDefault leaves its CHECK NOT VALID on
 // the table being attached, refusing new rows that break it, and the rerun
 // validates it. The DEFAULT partition's CHECK is dropped again, because
 // until the attach it refuses every write the parent routes there for the
-// new bound; DropErr is set when that drop failed and the CHECK still
-// stands.
+// new bound; DropErr is set when the proof step's drop failed.
 //
 // It unwraps to Err, the validation's failure, which carries the server's
 // check_violation (SQLSTATE 23514), and to DropErr when it is set.
@@ -44,8 +45,10 @@ type AttachProofViolationError struct {
 	Kind       AttachProofViolationKind
 	// Err is the validation's failure.
 	Err error
-	// DropErr is why dropping the DEFAULT partition's CHECK failed, for
-	// AttachProofViolationDefault only; nil when it was dropped.
+	// DropErr is why the proof step's drop of the DEFAULT partition's CHECK
+	// failed, for AttachProofViolationDefault only; nil when it was dropped.
+	// The run tries the drop once more before it returns, and the error it
+	// returns says whether that second drop removed the CHECK.
 	DropErr error
 }
 
@@ -64,7 +67,7 @@ func (e *AttachProofViolationError) Error() string {
 			table, e.Constraint, e.Err)
 	case AttachProofViolationDefault:
 		if e.DropErr != nil {
-			return fmt.Sprintf("rows of the DEFAULT partition %s fall inside the new partition's bound, and dropping its CHECK %s failed, so it still refuses new rows for the bound; drop it, move those rows, then rerun: %v (drop: %v)",
+			return fmt.Sprintf("rows of the DEFAULT partition %s fall inside the new partition's bound, and the first drop of its CHECK %s failed; while it stands it refuses new rows for the bound, so drop it if it is still there, move those rows, then rerun: %v (drop: %v)",
 				table, e.Constraint, e.Err, e.DropErr)
 		}
 		return fmt.Sprintf("rows of the DEFAULT partition %s fall inside the new partition's bound; its CHECK %s was dropped, so its writes go on; move those rows into the new table, then rerun: %v",

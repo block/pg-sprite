@@ -1039,13 +1039,20 @@ any proof still there and reports each as a `dropped` step.
 | `invariant-violation`, `table-lock-unconfirmed`, `table-lock-held`, and the index step's own codes | as for the row above | as in [the partitioned index build table](#outcomes-of-a-partitioned-index-build) | Route as there |
 | the foreign key step's own codes (`partitioned-foreign-key-conflict`, `partitioned-foreign-key-referenced-table`, `partitioned-foreign-key-name-taken`) and its `data-fault` with SQLSTATE `23503` | as for the row above | as in [the partitioned foreign key build table](#outcomes-of-a-partitioned-foreign-key-build) | Route as there. `partitioned-foreign-key-conflict` also covers two foreign keys of the parent that differ only in their `ON DELETE` column list, which the attach does not compare: an operator drops one of the two, or runs the plain blocking `ATTACH PARTITION` |
 
-A `data-fault` from a proof `CHECK` is an `*executor.AttachProofViolationError`, which a host
-reads with `errors.As` rather than parsing the error text: `Schema` and `Table` name the table
-the `CHECK` is on, `Constraint` its exact name, and `Kind` which proof it is
+Rows that break a proof `CHECK` stop the run with an `*executor.AttachProofViolationError`,
+which a host reads with `errors.As` rather than parsing the error text.
+`executor.AttachPartitionOnline` and `AttachPartitionOnlineAsStep` return it, and `migrate.Run` returns it wrapped beside the
+failed verdict, so `errors.As` finds it from either. `Schema` and `Table` name the table the
+`CHECK` is on, `Constraint` its exact name, and `Kind` which proof it is
 (`AttachProofViolationBound`, `AttachProofViolationDefault`, `AttachProofViolationParent`, or
-`AttachProofViolationNotNull`); for the `DEFAULT` partition's proof, `DropErr` is set when
-dropping it again failed and the `CHECK` still stands. The failed verdict's detail is unchanged
-and carries none of these as fields.
+`AttachProofViolationNotNull`). A host that meets a `Kind` it does not know treats it as rows to
+fix on the table and `CHECK` the error names. For the `DEFAULT` partition's proof, `DropErr` is
+the failure of the step's own drop of the `CHECK`; the run tries the drop once more before it
+returns, and the returned error says whether that drop removed it. The outcome code is
+`data-fault` unless `DropErr` carries a failure `executor.OutcomeCode` ranks higher, such as
+`budget-lock-exceeded` when the drop ran out of its lock budget, so read the code from
+`OutcomeCode`; the type has no `Code` method. The failed verdict's detail, and so the CLI's
+`--json` output, carries none of these as fields: a wrapper of the CLI has only the message.
 
 The index step's `ADD CONSTRAINT ... USING INDEX` and the foreign key step's `ADD ... NOT VALID`
 request their locks without waiting outside the lock queue, so `HolderWait` does not cover them;
