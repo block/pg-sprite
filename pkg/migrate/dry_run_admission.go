@@ -117,14 +117,22 @@ func AdmitOnlineAttachRequest(st statement.Statement, schema string, steps []str
 // an error, where [Run] returns one. The checks the attach makes while it
 // prepares the table are not part of it, so a dry run does not claim them.
 // The verdict, the boolean, and the error mean what they mean for
-// [AdmitRoutedSteps].
-func AdmitOnlineAttachCatalog(ctx context.Context, pool *pgxpool.Pool, st statement.Statement, schema string, steps []string, acceptWindow bool) (verdict.Verdict, bool, error) {
+// [AdmitRoutedSteps]. windowAccepted is true when the admitted attach opens
+// the DEFAULT partition's write window and acceptWindow accepts it, so the
+// plan can say the run will not refuse it; it is false for a parent with no
+// DEFAULT partition and for a table already attached, where the attach
+// opens no window.
+func AdmitOnlineAttachCatalog(ctx context.Context, pool *pgxpool.Pool, st statement.Statement, schema string, steps []string, acceptWindow bool) (v verdict.Verdict, refused, windowAccepted bool, err error) {
 	var windowErr error
-	v, refused, err := admitRoutedAs(st, schema, steps, func(steps []string) error {
+	v, refused, err = admitRoutedAs(st, schema, steps, func(steps []string) error {
 		if len(steps) != 1 {
 			return fmt.Errorf("%w: the online attach runs one statement, got %d", executor.ErrInvariantViolation, len(steps))
 		}
-		err := executor.AdmitAttachPartition(ctx, pool, steps[0], acceptWindow)
+		// The attach's checks are read without the acknowledgement, so a
+		// window the attach would open is reported whether or not it is
+		// accepted. The window is the last of those checks, so none is
+		// skipped by reading it this way.
+		err := executor.AdmitAttachPartition(ctx, pool, steps[0], false)
 		if errors.Is(err, executor.ErrAttachPartitionDefaultWindow) {
 			// The window's refusal carries its own verdict, built below.
 			windowErr = err
@@ -133,21 +141,24 @@ func AdmitOnlineAttachCatalog(ctx context.Context, pool *pgxpool.Pool, st statem
 		return err
 	}, onlineAttachRefusal)
 	if err != nil {
-		return verdict.Verdict{}, false, err
+		return verdict.Verdict{}, false, false, err
 	}
 	if refused {
-		return v, true, nil
+		return v, true, false, nil
 	}
 	if windowErr == nil {
-		return verdict.Verdict{}, false, nil
+		return verdict.Verdict{}, false, false, nil
+	}
+	if acceptWindow {
+		return verdict.Verdict{}, false, true, nil
 	}
 	target := st
 	if st.Schema() == "" {
 		if target, err = resolveForVerdict(st, schema); err != nil {
-			return verdict.Verdict{}, false, err
+			return verdict.Verdict{}, false, false, err
 		}
 	}
-	return defaultWindowRefusalVerdict(target, windowErr), true, nil
+	return defaultWindowRefusalVerdict(target, windowErr), true, false, nil
 }
 
 // AdmitPartitionedForeignKeyCatalog is the catalog half of the partitioned

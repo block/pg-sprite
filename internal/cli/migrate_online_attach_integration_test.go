@@ -20,7 +20,9 @@ import (
 // An ATTACH PARTITION with a FOR VALUES bound plans as the online attach:
 // the dry run reports it executable with the online-attach execution and
 // attaches nothing, and the apply attaches the table, which then carries the
-// bound the statement gave it. A DEFAULT bound has no online path and stays
+// bound the statement gave it. With no DEFAULT partition the attach opens no
+// write window, so a dry run under --accept-default-write-window neither
+// records nor warns of one. A DEFAULT bound has no online path and stays
 // rewrite-required.
 func TestMigrateAlterAttachesAPartitionOnline(t *testing.T) {
 	url := testutil.StartPostgres(t)
@@ -55,6 +57,20 @@ func TestMigrateAlterAttachesAPartitionOnline(t *testing.T) {
 	assert.Empty(t, report.Statements[0].Guidance)
 	assert.Empty(t, boundOf("orders_2027"), "the dry run attaches nothing")
 
+	// With no DEFAULT partition the attach opens no write window, so an
+	// acknowledgement naming the table accepts nothing the plan records.
+	accepting := newMigrateCmd(url, alter)
+	accepting.AcceptDefaultWriteWindow = schema + ".orders"
+	accepted := dryRunPlanOf(t, accepting)
+	assert.Equal(t, router.DispositionExecute, accepted.Disposition)
+	require.Len(t, accepted.Statements, 1)
+	assert.False(t, accepted.Statements[0].AcceptsDefaultWriteWindow, "a parent with no DEFAULT partition has no window to accept")
+	accepting = newMigrateCmd(url, alter)
+	accepting.AcceptDefaultWriteWindow = schema + ".orders"
+	text, err := dryRunOutput(t, accepting, false)
+	require.NoError(t, err)
+	assert.NotContains(t, text, defaultWriteWindowWarning)
+
 	v, err := runMigrate(t, newMigrateCmd(url, alter))
 	require.NoError(t, err)
 	assert.Equal(t, verdict.OutcomeExecuted, v.Outcome)
@@ -73,10 +89,13 @@ func TestMigrateAlterAttachesAPartitionOnline(t *testing.T) {
 // same catalog the run does. Without the flag the dry run ends in the run's
 // own by-design refusal, with the refusal exit code, so a CI gate on it does
 // not pass an attach its run refuses; with the flag it plans the attach the
-// accepted run executes, and neither dry run gives either table anything. A
+// accepted run executes, records the accepted window in the JSON plan and
+// warns of it in the text plan, and neither dry run gives either table
+// anything. A
 // flag naming another table is rejected as the run rejects it. Once the
 // table is attached, rerunning the statement only drops leftover proofs and
-// opens no window, so both admit it without the flag. A statement naming the
+// opens no window, so both admit it without the flag, and with the flag the
+// plan records no window. A statement naming the
 // attached table under another bound is stopped by both with
 // attach-partition-under-another-bound, which leaves the table as it is.
 func TestMigrateDryRunDecidesTheDefaultWriteWindowLikeApply(t *testing.T) {
@@ -128,11 +147,25 @@ func TestMigrateDryRunDecidesTheDefaultWriteWindowLikeApply(t *testing.T) {
 	assert.Equal(t, verdict.ClassByDesign, dryRefusal.Class)
 	assert.Equal(t, parent, dryRefusal.Table)
 	assert.Equal(t, refusal(newMigrateCmd(url, alter)), dryRefusal, "the dry run must report the refusal the run reports")
+	// The refused dry run prints the refusal, not a plan, and records no
+	// accepted window in either form.
+	refusedJSON, err := dryRunOutput(t, newMigrateCmd(url, alter), true)
+	require.ErrorIs(t, err, verdict.ErrRefused)
+	assert.NotContains(t, refusedJSON, "accepts_default_write_window")
+	refusedText, err := dryRunOutput(t, newMigrateCmd(url, alter), false)
+	require.ErrorIs(t, err, verdict.ErrRefused)
+	assert.NotContains(t, refusedText, defaultWriteWindowWarning)
 
 	accepted := dryRunPlanOf(t, withWindow(newMigrateCmd(url, alter), parent))
 	assert.Equal(t, router.DispositionExecute, accepted.Disposition)
 	require.Len(t, accepted.Statements, 1)
 	assert.Equal(t, planner.ExecutionOnlineAttach, accepted.Statements[0].Execution)
+	assert.True(t, accepted.Statements[0].AcceptsDefaultWriteWindow, "the plan records that the run accepts the DEFAULT partition's write window")
+	assert.Equal(t, accepted.ComputeFingerprint(), accepted.Fingerprint)
+	acceptedText, err := dryRunOutput(t, withWindow(newMigrateCmd(url, alter), parent), false)
+	require.NoError(t, err)
+	assert.Contains(t, acceptedText, defaultWriteWindowWarning, "the text plan names the accepted window")
+	assert.Contains(t, acceptedText, "SQLSTATE 23514")
 	assert.Zero(t, checksOn("orders_2027"), "neither dry run gives the table a proof")
 	assert.Zero(t, checksOn("orders_default"), "neither dry run gives the DEFAULT partition a proof")
 
@@ -147,6 +180,9 @@ func TestMigrateDryRunDecidesTheDefaultWriteWindowLikeApply(t *testing.T) {
 
 	rerun := dryRunPlan(t, url, alter)
 	assert.Equal(t, router.DispositionExecute, rerun.Disposition)
+	acceptedRerun := dryRunPlanOf(t, withWindow(newMigrateCmd(url, alter), parent))
+	require.Len(t, acceptedRerun.Statements, 1)
+	assert.False(t, acceptedRerun.Statements[0].AcceptsDefaultWriteWindow, "an attached table's rerun opens no window to accept")
 	v, err = runMigrate(t, newMigrateCmd(url, alter))
 	require.NoError(t, err)
 	assert.Equal(t, verdict.OutcomeExecuted, v.Outcome)
@@ -165,4 +201,19 @@ func TestMigrateDryRunDecidesTheDefaultWriteWindowLikeApply(t *testing.T) {
 	require.NoError(t, pool.QueryRow(t.Context(),
 		`SELECT pg_get_expr(relpartbound, oid) FROM pg_class WHERE oid = $1::regclass`, schema+".orders_2027").Scan(&bound))
 	assert.Equal(t, "FOR VALUES FROM ('2027-01-01') TO ('2028-01-01')", bound, "the table keeps its bound")
+}
+
+// defaultWriteWindowWarning is the label of the text plan's warning that the
+// run accepts the DEFAULT partition's write window.
+const defaultWriteWindowWarning = "warning[default-write-window]:"
+
+// dryRunOutput runs cmd as a dry run and returns what it printed: the JSON
+// report or verdict when asJSON is set, the text report otherwise.
+func dryRunOutput(t *testing.T, cmd *MigrateCmd, asJSON bool) (string, error) {
+	t.Helper()
+	cmd.DryRun = true
+	cmd.JSON = asJSON
+	var out strings.Builder
+	err := cmd.run(t.Context(), &out)
+	return out.String(), err
 }
