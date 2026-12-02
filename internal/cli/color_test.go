@@ -219,6 +219,7 @@ func fullVerdict(t *testing.T) verdict.Verdict {
 		Causes: []verdict.RefusalCause{
 			{Cause: "copy-and-swap-triggers", Class: verdict.ClassCapabilityBoundary, Detail: "the table has 1 user trigger (tr)", NextStep: "make this change another way"},
 		},
+		PartitionDefaultTablespace: `"archive"`,
 	}
 	rv := reflect.ValueOf(v)
 	for i := range rv.NumField() {

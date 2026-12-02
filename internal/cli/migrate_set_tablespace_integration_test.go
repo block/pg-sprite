@@ -63,6 +63,45 @@ func runSetTablespace(t *testing.T, url, sql string) (verdict.Verdict, error) {
 	return v, runErr
 }
 
+// An ordinary table has a heap of its own, and SET TABLESPACE copies it,
+// with its rows, into the new tablespace. copy-and-swap does not carry the
+// move, so the run needs --force to make the blocking move as written. The
+// verdict is executed with no partition_default_tablespace: that field says
+// a partitioned parent recorded a default and moved nothing, and here the
+// table itself moved, as its reltablespace shows.
+func TestMigrateForcedSetTablespaceOnAnOrdinaryTableCarriesNoPartitionDefault(t *testing.T) {
+	testutil.SkipOnSharedServer(t, "creates a tablespace directory on the server's filesystem")
+	url := testutil.StartPostgres(t)
+	pool, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: url})
+	require.NoError(t, err)
+	t.Cleanup(pool.Close)
+	schema := testutil.NewSchema(t, pool)
+	tablespace := testutil.NewTablespace(t, pool, schema)
+	_, err = pool.Exec(t.Context(), fmt.Sprintf(`
+		CREATE TABLE %[1]s.accounts (
+			id bigint PRIMARY KEY
+		)`, schema))
+	require.NoError(t, err)
+
+	cmd := newMigrateCmd(url, fmt.Sprintf("ALTER TABLE %s.accounts SET TABLESPACE %s", schema, tablespace))
+	cmd.Force = schema + ".accounts"
+	cmd.JSON = true
+	var out strings.Builder
+	require.NoError(t, cmd.run(t.Context(), &out))
+	var v verdict.Verdict
+	require.NoError(t, json.Unmarshal([]byte(out.String()), &v), out.String())
+	assert.Equal(t, verdict.OutcomeExecuted, v.Outcome, v.Detail)
+	assert.True(t, v.Forced)
+	assert.Empty(t, v.PartitionDefaultTablespace, "the table itself moved")
+
+	var recorded string
+	require.NoError(t, pool.QueryRow(t.Context(), `
+		SELECT t.spcname FROM pg_catalog.pg_class c
+		JOIN pg_catalog.pg_tablespace t ON t.oid = c.reltablespace
+		WHERE c.oid = $1::regclass`, schema+".accounts").Scan(&recorded))
+	assert.Equal(t, tablespace, recorded, "the table's heap is in the new tablespace")
+}
+
 // PostgreSQL looks up the tablespace a SET TABLESPACE names before it
 // changes anything, and refuses a name no tablespace has (SQLSTATE 42704).
 // The planner reads pg_tablespace, so the dry run plans the statement as
