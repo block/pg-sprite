@@ -3,6 +3,8 @@ package cli
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 	"testing"
 
@@ -270,12 +272,11 @@ CREATE TABLE events (
 }
 
 // A desired file that adds a column and a primary key to a table with a
-// sub-partitioned partition plans the column add ahead of the key build.
-// The build refuses such a tree from the catalog alone, so the plan is
-// refused whole before anything runs, in the dry run and the run alike: had
-// the run reached the build, the column add would already have committed and
-// the table could never converge.
-func TestMigrateDesiredRefusesAKeyOnASubPartitionedTableBeforeAnythingRuns(t *testing.T) {
+// sub-partitioned partition plans the column add ahead of the key build,
+// and both run: the build gives the month leaves the key, the 2026
+// partition's ADD CONSTRAINT adopts theirs, and the parent's adopts the 2026
+// partition's. The table converges, so a rerun finds nothing to do.
+func TestMigrateDesiredAddsAColumnAndAPrimaryKeyToASubPartitionedTable(t *testing.T) {
 	url := testutil.StartPostgres(t)
 	pool, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: url})
 	require.NoError(t, err)
@@ -305,23 +306,18 @@ CREATE TABLE events (
 	assert.Equal(t, schemadiff.ChangeAddColumn, report.Statements[0].Kind, "the column add is planned ahead of the key")
 	assert.Equal(t, planner.ExecutionPartitionedKeyBuild, report.Statements[1].Execution)
 
-	dryRun, dryRunErr := runDesiredKey(t, url, schema, desired, "--dry-run")
-	require.ErrorIs(t, dryRunErr, verdict.ErrRefused)
 	result, err := runDesiredKey(t, url, schema, desired)
-	require.ErrorIs(t, err, verdict.ErrRefused)
-	assert.Equal(t, verdict.OutcomeRefused, result.Outcome)
-	assert.Equal(t, verdict.ReasonUnsupportedStatement, result.Reason)
-	assert.Equal(t, verdict.ClassCapabilityBoundary, result.Class)
-	assert.Empty(t, result.Verdicts, "no statement was attempted")
-	assert.Equal(t, result, dryRun, "the dry run must report the refusal the run reports")
+	require.NoError(t, err)
+	assert.Equal(t, verdict.OutcomeExecuted, result.Outcome, result.Detail)
+	assert.Equal(t, "converged: all 2 planned statements committed and a fresh plan is empty", result.Detail)
+	require.Len(t, result.Verdicts, 2)
+	assert.Contains(t, result.Verdicts[1].Detail,
+		"2 partitions, 1 built, 0 constrained from an existing index, 0 found already constrained, 1 sub-partitioned given the key by adopting their partitions'")
+	k, found := readKeyAdoption(t, pool, schema, "events_pkey")
+	require.True(t, found, "the parent carries events_pkey")
+	assert.Equal(t, []string{schema + ".events_2026"}, slices.Collect(maps.Keys(k.adopted)))
 
-	var notes int
-	require.NoError(t, pool.QueryRow(t.Context(), `
-		SELECT count(*)
-		  FROM pg_attribute
-		 WHERE attrelid = format('%I.events', $1::text)::regclass
-		   AND attname = 'note'
-		   AND NOT attisdropped`, schema).Scan(&notes))
-	assert.Zero(t, notes, "the column add planned ahead of the key did not commit")
-	assert.Zero(t, indexCountIn(t, pool, schema), "the refusal built no index")
+	again, err := runDesiredKey(t, url, schema, desired)
+	require.NoError(t, err)
+	assert.Equal(t, "already converged: the live table matches the desired schema; nothing to run", again.Detail)
 }

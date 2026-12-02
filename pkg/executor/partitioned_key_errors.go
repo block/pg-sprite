@@ -57,10 +57,6 @@ var (
 	// parent's index would take, or a primary key is requested and the table
 	// already has one.
 	ErrPartitionedKeyParentConflict = errors.New("the partitioned table already has a constraint, an index, or a primary key that stands in the way of the requested key")
-	// ErrPartitionedKeySubPartitioned is returned when a partition of the
-	// target is itself partitioned. The build gives the key to leaf
-	// partitions directly under the target only.
-	ErrPartitionedKeySubPartitioned = errors.New("a partition of the target is itself partitioned, and the partitioned key build takes only leaf partitions directly under the target")
 	// ErrPartitionedKeyUnsettled is returned when partitions kept appearing
 	// without the key constraint for as long as the build's bounded number of
 	// passes. Every partition's finished constraint stays, and a rerun

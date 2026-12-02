@@ -87,6 +87,9 @@ const (
 	// leafKeyBuilt: the index was built concurrently, then given the
 	// constraint.
 	leafKeyBuilt leafKeyAction = "built"
+	// leafKeyAdopted: a sub-partitioned partition's ADD CONSTRAINT adopted
+	// the constraints of the partitions under it.
+	leafKeyAdopted leafKeyAction = "adopted"
 )
 
 // leafKeyResult is the leaf's key constraint once the step is done.

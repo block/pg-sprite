@@ -337,7 +337,7 @@ statement (`preflight.RoutesToPartitionedKeyBuild`), before the plain table's
 `USING INDEX` sequence the planner makes for it meets the partitioned-parent
 refusal; a forced run and `ADD CONSTRAINT ... USING INDEX` still meet that
 refusal. The dry run plans it with the execution `partitioned-key-build` and
-reports the shape, partition key, and sub-partitioned tree refusals; the
+reports the shape and partition key refusals; the
 parent's checks are read only under the build's lock, so for those the dry run
 reports the build and the apply refuses. Desired-state plans (`diff`,
 `migrate --desired`) route the key a file adds too
@@ -367,32 +367,44 @@ same definition instead of building one. The flow relies on that:
    `NOT NULL` on the parent. A parent that already has exactly the requested
    constraint, adopted on every partition, is reported done: that is what a run
    that stopped after its last commit leaves.
-3. **The tree** must hold only leaf partitions directly under the parent: a
-   foreign table (`foreign-table-partition`) and a sub-partitioned partition
-   (`partitioned-key-sub-partitioned`) are refused, and so is a partition whose
+3. **The tree** may hold partitioned partitions at any depth, but not a
+   foreign table (`foreign-table-partition`), which cannot carry the key's
+   index, nor a partition whose
    `DETACH PARTITION ... CONCURRENTLY` has not finished
    (`partition-detach-pending`): it is leaving the tree, so a key given to it
    would not stay the parent's.
 4. **Each leaf** gets its unique index built concurrently and then
    `ADD CONSTRAINT ... USING INDEX` in a brief transaction (`ensureLeafKey`),
-   resumed from whatever the leaf holds.
-5. **The parent's step**, one brief transaction under `lock_timeout` and
+   resumed from whatever the leaf holds. A partitioned partition that already
+   has the requested key, attached to nothing, is reported `found`, and the
+   partitions under it need no step: its constraint already adopted theirs.
+   One with a conflicting key constraint, or a relation under the name its
+   constraint would take, is refused before any leaf is touched.
+5. **Each partitioned partition**, deepest first, takes the parent's step
+   below for the partitions directly under it, under its own derived name
+   `<name>_p<partition OID>`, and is reported `adopted`. On PostgreSQL 14 to 17
+   its `ADD CONSTRAINT` alone would take `ACCESS EXCLUSIVE` on the partition
+   and `SHARE` on the partitions under it; the step's `LOCK TABLE` takes
+   `ACCESS EXCLUSIVE` on all of them, as the parent's does, so the proof holds
+   until the statement runs, and it reads back only the catalog changes.
+6. **The parent's step**, one brief transaction under `lock_timeout` and
    `statement_timeout`:
 
    ```sql
    LOCK TABLE schema.parent IN ACCESS EXCLUSIVE MODE;
-   -- prove the name is still the resolved table; list the tree; every leaf must
-   -- have exactly one unattached constraint of the key, the one its leaf step
-   -- recorded on the recorded index
+   -- prove the name is still the resolved table; list the tree; every partition
+   -- directly under it must have exactly one unattached constraint of the key,
+   -- the one its step recorded on the recorded index
    ALTER TABLE schema.parent ADD CONSTRAINT name PRIMARY KEY (columns);
    -- read back: the parent's constraint and its valid partitioned index, and on
-   -- every leaf the adopted constraint (conparentid) is the recorded one, on
+   -- every direct partition the adopted constraint (conparentid) is the
+   -- recorded one, on
    -- the recorded index OID, now attached to the parent's index
    COMMIT;
    ```
 
    The `LOCK TABLE` takes the locks the `ADD CONSTRAINT` takes, so the proof
-   holds until the statement runs. A leaf no leaf step covered (a partition
+   holds until the statement runs. A partition no step covered (a partition
    created meanwhile) would have its index built under the lock, so the step
    adds nothing and the walk goes round again, up to five passes
    (`partitioned-key-unsettled`). Any other mismatch, before or after the
@@ -405,7 +417,8 @@ same definition instead of building one. The flow relies on that:
    (`TestAddPartitionedKeyParentStepRoundTrips`).
 
 The report (`PartitionedKeyReport`) lists each leaf's constraint, index, and
-action (`found`, `constrained`, or `built`, and whether it recovered debris), the
+action (`found`, `constrained`, `built`, or, for a partitioned partition,
+`adopted`, and whether it recovered debris), the
 parent constraint's OID, the passes, and the duration.
 
 ### Routing from a desired file
@@ -462,7 +475,6 @@ resumes from the partitions already constrained.
 - Primary key and unique constraints added with `ADD CONSTRAINT ... USING INDEX`
   on a parent. PostgreSQL does not support them (`parent-index-adoption`);
   `AddPartitionedKey` above builds the plain form instead.
-- A primary key or unique constraint on a tree with sub-partitioned partitions.
 
 ## Verified against PostgreSQL
 

@@ -257,8 +257,8 @@ func (c *MigrateCmd) runDryRun(ctx context.Context, out io.Writer) error {
 			// and a foreign key's referenced table must be one the build
 			// takes, which only the live catalog knows; the build refuses
 			// one that does not before it creates anything, and so does the
-			// dry run. The key and foreign key builds also refuse a
-			// sub-partitioned tree there.
+			// dry run. The foreign key build also refuses a sub-partitioned
+			// tree there.
 			if catalogAdmit := partitionedCatalogAdmission(ps.Execution); catalogAdmit != nil {
 				v, refused, admitErr = catalogAdmit(ctx, pool, st, report.Schema, ps.ExecSQL)
 				if admitErr != nil {

@@ -15,10 +15,9 @@ import (
 // build's admission ([AdmitPartitionedKeyCatalog]) for a desired-state plan,
 // read from the live catalog on pool for every statement the plan runs as
 // the partitioned key build. A key that does not include every partition key
-// column of every partitioned table under the target, and a tree with a
-// sub-partitioned partition, are refused here before any statement runs, so
-// the statements planned ahead of the build do not commit first and leave
-// the table without the key it was promised. The build's checks of the
+// column of every partitioned table under the target is refused here before
+// any statement runs, so the statements planned ahead of the build do not
+// commit first and leave the table without the key it was promised. The build's checks of the
 // parent, which it reads under its table lock, are not part of it.
 //
 // A plan with no partitioned key build is admitted without a read. The

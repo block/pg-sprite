@@ -39,10 +39,15 @@ const (
 	// PartitionKeyBuilt means the build created the partition's index
 	// concurrently, then gave it the constraint.
 	PartitionKeyBuilt PartitionKeyAction = "built"
+	// PartitionKeyAdopted means the partition is itself partitioned, and the
+	// build added its constraint, which adopted the constraints the build
+	// gave the partitions under it. The partition's ADD CONSTRAINT only
+	// changes the catalog.
+	PartitionKeyAdopted PartitionKeyAction = "adopted"
 )
 
-// PartitionKeyResult is one leaf partition's key constraint as the build left
-// it for the parent's constraint to adopt.
+// PartitionKeyResult is one partition's key constraint as the build left it
+// for the constraint of the table above it to adopt.
 type PartitionKeyResult struct {
 	// Schema and Table identify the partition.
 	Schema string `json:"schema"`
@@ -125,18 +130,19 @@ const maxPartitionedKeyPasses = 5
 //     key over a column the parent allows to be NULL
 //     (ErrPartitionedKeyNullableColumn); a parent that already has exactly
 //     the requested constraint is reported done;
-//  2. refuses a tree that holds a foreign table (ErrForeignTablePartition), a
-//     sub-partitioned partition (ErrPartitionedKeySubPartitioned), or a
-//     partition whose DETACH PARTITION CONCURRENTLY has not finished
+//  2. refuses a tree that holds a foreign table (ErrForeignTablePartition) or
+//     a partition whose DETACH PARTITION CONCURRENTLY has not finished
 //     (ErrPartitionDetachPending), before any partition is touched;
 //  3. gives each leaf the key constraint: a concurrent build of its unique
 //     index, then ADD CONSTRAINT ... USING INDEX, resumed from whatever an
 //     earlier run left;
-//  4. in one brief transaction, locks the tree, proves every partition has
-//     exactly the constraint and index step 3 recorded, runs the parent's
-//     ADD CONSTRAINT, and reads back that it adopted each of them without
-//     building an index; a partition that appeared in the meantime sends the
-//     build round again, up to a fixed number of passes
+//  4. gives each sub-partitioned partition the key constraint, deepest
+//     first, and then the parent: each in one brief transaction that locks
+//     the table and its partitions, proves every partition directly under it
+//     has exactly the constraint and index its step recorded, runs the
+//     table's ADD CONSTRAINT, and reads back that it adopted each of them
+//     without building an index; a partition that appeared in the meantime
+//     sends the build round again, up to a fixed number of passes
 //     (ErrPartitionedKeyUnsettled when they keep appearing).
 //
 // A failure at any point leaves every finished partition's constraint, and

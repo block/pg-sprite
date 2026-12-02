@@ -28,7 +28,7 @@ import (
 // The build's static admission refusals, and the partition key check it makes
 // before it touches anything, are refusals with nothing executed. Its other
 // catalog refusals (the parent stands in the way, a primary key column allows
-// NULL, a sub-partitioned partition) are refusals only when the build stopped
+// NULL) are refusals only when the build stopped
 // before it began a partition's index build or gave any partition the key;
 // after that they are failed verdicts, because something committed.
 func partitionedKeyBuild(ctx context.Context, pool *pgxpool.Pool, pt preflight.PreflightedTable,
@@ -94,9 +94,10 @@ func partitionedKeyDetail(rep executor.PartitionedKeyReport) string {
 		counts[l.Action]++
 	}
 	return fmt.Sprintf("the table is partitioned, so pg-sprite gave each partition the key constraint online and the parent's ADD CONSTRAINT %s adopted them: "+
-		"%d partitions, %d built, %d constrained from an existing index, %d found already constrained",
+		"%d partitions, %d built, %d constrained from an existing index, %d found already constrained, %d sub-partitioned given the key by adopting their partitions'",
 		rep.Constraint, rep.Partitions,
-		counts[executor.PartitionKeyBuilt], counts[executor.PartitionKeyConstrained], counts[executor.PartitionKeyFound])
+		counts[executor.PartitionKeyBuilt], counts[executor.PartitionKeyConstrained], counts[executor.PartitionKeyFound],
+		counts[executor.PartitionKeyAdopted])
 }
 
 // partitionedKeyFailureVerdict is the failed verdict for a partitioned key
