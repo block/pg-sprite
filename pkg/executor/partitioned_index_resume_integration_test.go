@@ -16,11 +16,11 @@ import (
 	"github.com/block/pg-sprite/pkg/progress"
 )
 
-// A unique build over duplicates fails after it creates its catalog entry.
-// The run stops with the server's own error and leaves a valid prefix: the
-// parent's index, the partitions built before, and the invalid debris. After
-// the data is fixed the rerun proves the debris abandoned, removes it, and
-// finishes.
+// A run that died after a partition's build failed leaves what a crash
+// leaves: the parent's invalid index and the failed build's invalid debris
+// under the derived name, with no unwind. The statements below make that
+// state by hand. After the data is fixed the rerun resumes the parent's
+// index, proves the debris abandoned, removes it, and finishes.
 func TestBuildPartitionedIndexRecoversDebrisOfAFailedBuild(t *testing.T) {
 	withPartitionedServer(t, func(t *testing.T, newFixture func(t *testing.T) partitionedFixture) {
 		f := newFixture(t)
@@ -30,14 +30,13 @@ func TestBuildPartitionedIndexRecoversDebrisOfAFailedBuild(t *testing.T) {
 		f.exec(t, `INSERT INTO %s.orders SELECT g, 'us', g, 'u' FROM generate_series(1, 10) g`, f.schema)
 		f.exec(t, `INSERT INTO %s.orders SELECT g, 'ap', g, 'a' FROM generate_series(1, 10) g`, f.schema)
 		stmt := fmt.Sprintf("CREATE UNIQUE INDEX idx_orders_uq ON %s.orders (region, total)", f.schema)
-
-		_, err := f.buildErr(t, "orders", stmt)
-
+		debrisName := f.derived(t, "idx_orders_uq", "orders_eu")
+		f.exec(t, `CREATE UNIQUE INDEX idx_orders_uq ON ONLY %s.orders (region, total)`, f.schema)
+		_, err := f.pool.Exec(t.Context(), fmt.Sprintf(`CREATE UNIQUE INDEX CONCURRENTLY %s ON %s.orders_eu (region, total)`, debrisName, f.schema))
 		require.Error(t, err)
 		var pgErr *pgconn.PgError
 		require.ErrorAs(t, err, &pgErr)
 		assert.Equal(t, sqlstateUniqueViolation, pgErr.Code)
-		debrisName := f.derived(t, "idx_orders_uq", "orders_eu")
 		debris, ok := f.indexesOn(t, "orders_eu")[debrisName]
 		require.True(t, ok, "the failed build leaves its invalid index")
 		assert.False(t, debris.valid)

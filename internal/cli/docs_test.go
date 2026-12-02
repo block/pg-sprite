@@ -158,15 +158,15 @@ func TestCLIOutputExamplesMatchPipelineOutput(t *testing.T) {
 		Table:       "public.events",
 		Detail: `the rows of partition "public"."events_2026_02" violate index "public"."events_id_uq_p16397", ` +
 			"so its concurrent build failed and every rerun meets the same rows until they are corrected; " +
-			"the partitioned index build stopped there, leaving the index of public.events invalid, " +
-			"the partition indexes built before the stop in place, and the partitions after it not yet reached by this run, " +
-			`and "public"."events_id_uq_p16397" invalid on "public"."events_2026_02" — correct the rows, then run the same statement again: ` +
-			"it drops that invalid index, builds it again, and resumes from what it had built, " +
-			"and a later partition whose rows break the index stops it the same way",
+			"the partitioned unique index build stopped there and removed every index it had made — the index of public.events, " +
+			`the partition indexes attached to it, and the failed build's invalid index "public"."events_id_uq_p16397" — ` +
+			"so no partition created later inherits it: correct the rows, then run the same statement again; " +
+			"it builds the index from the beginning, and a partition whose rows break the index stops the build and removes what it made the same way",
 		PartitionedIndexFault: &verdict.PartitionedIndexFault{
 			Index:     `"public"."events_id_uq_p16397"`,
 			Partition: `"public"."events_2026_02"`,
 			Resumable: true,
+			Unwound:   true,
 		},
 	}
 	// The mode-mismatch verdict is captured from a run: a --block-writes
