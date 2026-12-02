@@ -106,9 +106,9 @@ func TestAttachPartitionOnlineProvesANumericKeyWithATypmod(t *testing.T) {
 	})
 }
 
-// A key with a non-default operator class orders values by that class's
-// operators, which the proof does not derive, so the run refuses it before
-// it adds anything.
+// A key that names an operator class is refused rather than proven: the flow
+// does not prove a key whose printed form names a collation or an operator
+// class, so the run refuses it before it adds anything.
 func TestAttachPartitionOnlineRefusesAKeyWithANonDefaultOperatorClass(t *testing.T) {
 	withAttachProofServer(t, func(t *testing.T, newFixture func(t *testing.T) attachProofFixture) {
 		f := newFixture(t)
