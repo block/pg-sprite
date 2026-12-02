@@ -76,6 +76,23 @@ func TestCreatedPartitionDerivesTheAttach(t *testing.T) {
 			// grammar reads as the same bound.
 			want: `ALTER TABLE app.events ATTACH PARTITION app.events_low FOR VALUES FROM (minvalue, minvalue) TO ('2027-02-01', maxvalue)`,
 		},
+		"a range bound of casts": {
+			sql: `
+				CREATE TABLE app.orders_2027
+					PARTITION OF app.orders
+					FOR VALUES FROM ('2027-01-01'::date) TO ('2028-01-01'::date)`,
+			attach: statement.AttachPartition{
+				ParentSchema: "app", Parent: "orders", Schema: "app", Name: "orders_2027",
+				Bound: statement.PartitionBound{
+					Strategy: statement.PartitionByRange,
+					Lower:    []statement.BoundDatum{{Kind: statement.BoundExpression}},
+					Upper:    []statement.BoundDatum{{Kind: statement.BoundExpression}},
+				},
+			},
+			// A cast is an expression, which the bound's values do not spell out;
+			// the read-back compares its parse tree with the CREATE's instead.
+			want: `ALTER TABLE app.orders ATTACH PARTITION app.orders_2027 FOR VALUES FROM ('2027-01-01'::date) TO ('2028-01-01'::date)`,
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			got, ok, err := statement.CreatedPartition(tc.sql)
@@ -117,6 +134,11 @@ func TestCreatedPartitionRefusesShapesItDoesNotCarry(t *testing.T) {
 		"a tablespace":          `CREATE TABLE app.orders_2027 PARTITION OF app.orders FOR VALUES FROM ('2027-01-01') TO ('2028-01-01') TABLESPACE fast`,
 		"an access method":      `CREATE TABLE app.orders_2027 PARTITION OF app.orders FOR VALUES FROM ('2027-01-01') TO ('2028-01-01') USING heap`,
 		"a temporary partition": `CREATE TEMP TABLE orders_2027 PARTITION OF app.orders FOR VALUES FROM ('2027-01-01') TO ('2028-01-01')`,
+		// The grammar takes ON COMMIT on a permanent table; only the server's
+		// analysis refuses it, so the derivation must not drop it silently.
+		"ON COMMIT": `CREATE TABLE app.orders_2027 PARTITION OF app.orders FOR VALUES FROM ('2027-01-01') TO ('2028-01-01') ON COMMIT DROP`,
+		// A foreign partition parses to another node than a CREATE TABLE.
+		"a foreign table": `CREATE FOREIGN TABLE app.orders_2027 PARTITION OF app.orders FOR VALUES FROM ('2027-01-01') TO ('2028-01-01') SERVER archive`,
 	} {
 		t.Run(clause, func(t *testing.T) {
 			_, ok, err := statement.CreatedPartition(sql)

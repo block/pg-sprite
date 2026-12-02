@@ -130,8 +130,9 @@ is a smoke tour of the built binary, not a second test suite.
   builds, from a bare `CREATE TABLE name PARTITION OF parent FOR VALUES ...`, the
   `ALTER TABLE parent ATTACH PARTITION name FOR VALUES ...` that attaches a table of that name,
   reusing the `CREATE`'s own relation and bound nodes unchanged, and reads the deparsed statement
-  back to confirm it names the same tables and bound. It refuses every other clause of the
-  `CREATE` rather than carry it.
+  back to confirm it names the same tables and that its bound's parse tree is the `CREATE`'s,
+  node for node. It refuses every other clause of the `CREATE`, and a foreign table's
+  `PARTITION OF`, rather than carry it.
   A separate comparison-only exception permits `RowSecurityChange.CanonicalSQLForNamespace` to erase
   only the validated operation target's schema on a fresh parsed tree. The comparison key
   must already include the canonical namespace and table.
