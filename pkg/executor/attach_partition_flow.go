@@ -114,12 +114,13 @@ const (
 // AttachPartitionStep is what the flow did for one thing the attach needs.
 type AttachPartitionStep struct {
 	Kind AttachPartitionStepKind `json:"kind"`
-	// Name is the parent's index, constraint, or column, or the proof
-	// CHECK's name.
+	// Name is the parent's index, constraint, or column, the proof CHECK's
+	// name, or, for the table step, the table's name.
 	Name string `json:"name"`
 	// Action is what the step did: found, added, validated, built, keyed,
-	// or set-not-null; for a proof, dropped when the run took it off
-	// outside the ATTACH's own transaction.
+	// or set-not-null; for the table step, created or found; for a proof,
+	// dropped when the run took it off outside the ATTACH's own
+	// transaction.
 	Action string `json:"action"`
 }
 
@@ -361,7 +362,7 @@ func (f attachPartitionFlow) resolveTarget(ctx context.Context) (attachTable, at
 	if err != nil {
 		return table, attachPartitionTarget{}, err
 	}
-	target := attachPartitionTarget{st: f.st, searchPath: f.searchPath, parentOID: r.parentOID, bound: table.proof(attachProofBound, check, "")}
+	target := attachPartitionTarget{st: f.st, searchPath: f.searchPath, parentOID: r.parentOID, bound: table.proof(attachProofBound, check, ""), empty: f.create}
 	if r.deflt.oid != 0 {
 		target.deflt = attachProof{kind: attachProofDefault, tableOID: r.deflt.oid, schema: r.deflt.schema, table: r.deflt.name, expr: exclusion}
 	}
@@ -387,11 +388,20 @@ func (f attachPartitionFlow) refusePrepare(m attachMembership, table attachTable
 	if m.isPartition || len(m.parents) > 0 {
 		return fmt.Errorf("%w: %s is a partition or inheritance child of table %v", ErrAttachPartitionTable, table.qualified(), m.parents)
 	}
-	if target.hasDefault() && !f.opts.AcceptDefaultWriteWindow {
-		return fmt.Errorf("%w: %s; until the attach commits, writes it receives inside the new bound would fail",
-			ErrAttachPartitionDefaultWindow, target.deflt.qualified())
+	if target.hasDefault() {
+		return f.refuseDefaultWindow(target.deflt.qualified())
 	}
 	return nil
+}
+
+// refuseDefaultWindow refuses the DEFAULT partition named deflt unless the
+// caller accepted its write window.
+func (f attachPartitionFlow) refuseDefaultWindow(deflt string) error {
+	if f.opts.AcceptDefaultWriteWindow {
+		return nil
+	}
+	return fmt.Errorf("%w: %s; until the attach commits, writes it receives inside the new bound would fail",
+		ErrAttachPartitionDefaultWindow, deflt)
 }
 
 // attachTarget prepares the table and the DEFAULT partition unless the
@@ -436,22 +446,11 @@ func attachProofStepKind(p attachProof) AttachPartitionStepKind {
 func (f attachPartitionFlow) resolve(ctx context.Context) (attachResolved, error) {
 	var r attachResolved
 	err := briefTx{pool: f.pool}.run(ctx, "resolve the tables of the attach", f.searchPath, false, func(ctx context.Context, tx pgx.Tx) error {
-		parentOID, err := resolveAttachName(ctx, tx, f.attach.ParentSchema, f.attach.Parent)
+		parent, err := f.resolveParent(ctx, tx)
 		if err != nil {
 			return err
 		}
-		if parentOID == 0 {
-			return fmt.Errorf("%w: %s does not exist", ErrNotPartitionedTable, qualifiedName(f.attach.ParentSchema, f.attach.Parent))
-		}
-		parent, found, err := relationByOID(ctx, tx, parentOID)
-		if err != nil {
-			return err
-		}
-		if !found || parent.relkind != "p" {
-			return fmt.Errorf("%w: %s is not a partitioned table when the catalog is read under the table lock",
-				ErrNotPartitionedTable, qualifiedName(f.attach.ParentSchema, f.attach.Parent))
-		}
-		r.parentOID = parentOID
+		r.parentOID = parent.oid
 		tableOID, err := resolveAttachName(ctx, tx, f.attach.Schema, f.attach.Name)
 		if err != nil {
 			return err
@@ -460,34 +459,65 @@ func (f attachPartitionFlow) resolve(ctx context.Context) (attachResolved, error
 		if tableOID == 0 {
 			return fmt.Errorf("%w: %s does not exist", ErrAttachPartitionTable, spelled)
 		}
+		var found bool
 		if r.table, found, err = relationByOID(ctx, tx, tableOID); err != nil {
 			return err
 		}
 		if !found || r.table.relkind != "r" {
 			return fmt.Errorf("%w: %s is of kind %q, and the online attach takes a plain table", ErrAttachPartitionTable, spelled, r.table.relkind)
 		}
-		if err := requireAttachColumns(ctx, tx, parentOID, r.table); err != nil {
+		if err := requireAttachColumns(ctx, tx, parent.oid, r.table); err != nil {
 			return err
 		}
-		var defaultOID uint32
-		if err := tx.QueryRow(ctx, attachDefaultPartitionSQL, parentOID).Scan(&defaultOID); err != nil {
-			return fmt.Errorf("read the DEFAULT partition of %s: %w", qualifiedName(parent.schema, parent.name), err)
-		}
-		if defaultOID != 0 {
-			if r.deflt, found, err = relationByOID(ctx, tx, defaultOID); err != nil {
-				return err
-			}
-			if !found {
-				return fmt.Errorf("%w: ST-7: the DEFAULT partition %d of %s vanished", ErrInvariantViolation, defaultOID, qualifiedName(parent.schema, parent.name))
-			}
-			if r.deflt.relkind != "r" {
-				return fmt.Errorf("%w: the DEFAULT partition %s of %s is of kind %q, and the online attach proves only a plain table's rows",
-					ErrAttachPartitionTable, qualifiedName(r.deflt.schema, r.deflt.name), qualifiedName(parent.schema, parent.name), r.deflt.relkind)
-			}
-		}
-		return nil
+		r.deflt, err = resolveAttachDefault(ctx, tx, parent)
+		return err
 	})
 	return r, err
+}
+
+// resolveParent resolves the parent as the statement spells it and refuses
+// one that is not a partitioned table.
+func (f attachPartitionFlow) resolveParent(ctx context.Context, tx pgx.Tx) (relationFacts, error) {
+	parentOID, err := resolveAttachName(ctx, tx, f.attach.ParentSchema, f.attach.Parent)
+	if err != nil {
+		return relationFacts{}, err
+	}
+	if parentOID == 0 {
+		return relationFacts{}, fmt.Errorf("%w: %s does not exist", ErrNotPartitionedTable, qualifiedName(f.attach.ParentSchema, f.attach.Parent))
+	}
+	parent, found, err := relationByOID(ctx, tx, parentOID)
+	if err != nil {
+		return relationFacts{}, err
+	}
+	if !found || parent.relkind != "p" {
+		return relationFacts{}, fmt.Errorf("%w: %s is not a partitioned table when the catalog is read under the table lock",
+			ErrNotPartitionedTable, qualifiedName(f.attach.ParentSchema, f.attach.Parent))
+	}
+	return parent, nil
+}
+
+// resolveAttachDefault resolves the parent's DEFAULT partition, the zero
+// value for none, and refuses one that is not a plain table.
+func resolveAttachDefault(ctx context.Context, tx pgx.Tx, parent relationFacts) (relationFacts, error) {
+	var defaultOID uint32
+	if err := tx.QueryRow(ctx, attachDefaultPartitionSQL, parent.oid).Scan(&defaultOID); err != nil {
+		return relationFacts{}, fmt.Errorf("read the DEFAULT partition of %s: %w", qualifiedName(parent.schema, parent.name), err)
+	}
+	if defaultOID == 0 {
+		return relationFacts{}, nil
+	}
+	deflt, found, err := relationByOID(ctx, tx, defaultOID)
+	if err != nil {
+		return relationFacts{}, err
+	}
+	if !found {
+		return relationFacts{}, fmt.Errorf("%w: ST-7: the DEFAULT partition %d of %s vanished", ErrInvariantViolation, defaultOID, qualifiedName(parent.schema, parent.name))
+	}
+	if deflt.relkind != "r" {
+		return relationFacts{}, fmt.Errorf("%w: the DEFAULT partition %s of %s is of kind %q, and the online attach proves only a plain table's rows",
+			ErrAttachPartitionTable, qualifiedName(deflt.schema, deflt.name), qualifiedName(parent.schema, parent.name), deflt.relkind)
+	}
+	return deflt, nil
 }
 
 // resolveAttachName resolves a name as the statement spells it, 0 for none.

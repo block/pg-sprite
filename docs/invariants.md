@@ -833,7 +833,9 @@ code (`TestBuildPartitionedIndexReportsALostTableLockAsAnInvariantViolation`); `
 `AttachPartitionOnline` (`pkg/executor/attach_partition_flow.go`) holds the parent's lock the
 same way, through the same `runUnderParentLock`, for every step from the proofs to the `ATTACH`,
 so a second run on the parent is refused with `TableLockHeldError` before it reads anything
-(`TestAttachPartitionOnlineRefusesASecondRunOnTheSameParent`).
+(`TestAttachPartitionOnlineRefusesASecondRunOnTheSameParent`); `CreatePartitionOnline`
+(`pkg/executor/create_partition_online.go`) runs through the same flow, so the lock also covers
+its create of the table before the attach.
 *Source:* Spirit `pkg/dbconn/metadatalock.go` (stated pool invariants). This resolves the
 mutual-exclusion gap called out in the validation review.
 
