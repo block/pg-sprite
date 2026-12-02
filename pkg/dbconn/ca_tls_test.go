@@ -136,6 +136,26 @@ func TestConfigureTLSCACertKeepsClientSettings(t *testing.T) {
 		clientCertsPresented(t, &cc.Config, "db1.example", "db2.example"))
 }
 
+// TestConfigureTLSCACertClientCertSurvivesConnConfigCopy proves the client
+// certificate reaches the server through the copy every production path
+// connects: the pool, the session and the replication connection each
+// connect pc.ConnConfig.Copy(), never the parsed config itself.
+func TestConfigureTLSCACertClientCertSurvivesConnConfigCopy(t *testing.T) {
+	dir := t.TempDir()
+	caPath := filepath.Join(dir, "ca.pem")
+	require.NoError(t, os.WriteFile(caPath, rdsGlobalBundle, 0o600))
+	certPath, keyPath := writeClientCert(t, dir)
+
+	dsn := "host=db1.example,db2.example user=user dbname=app sslmode=verify-full sslnegotiation=direct sslcert=" + certPath + " sslkey=" + keyPath
+	pc, err := pgxpool.ParseConfig(dsn)
+	require.NoError(t, err)
+	require.NoError(t, configureTLS(pc, Config{URL: dsn, CACertPath: caPath}))
+
+	cc := pc.ConnConfig.Copy()
+	assert.Equal(t, map[string]bool{"db1.example": true, "db2.example": true},
+		clientCertsPresented(t, &cc.Config, "db1.example", "db2.example"))
+}
+
 // TestConfigureTLSCACertKeepsEachPortOfOneHost proves attempts are distinct
 // by host and port: one host with two listeners (a server and a pooler)
 // keeps both in the failover list, each verified against the host name.
