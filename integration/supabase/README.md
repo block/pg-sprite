@@ -105,9 +105,11 @@ Handle unrelated upgrades in a separate follow-up. When making an upgrade:
    the same PR. `make check-guide-versions` (also the first step of
    `make check-image-pins`) confirms, offline, that the first paragraph under
    the "What works today" heading names each pinned tag's version (a leading
-   `v` dropped), and fails naming any pin it does not. Keep the versions in
-   that first paragraph and the heading as written: the check reads nothing
-   else
+   `v` dropped) right after the image's name, as in `Realtime 2.153.6`, and
+   fails naming any pin it does not. Keep the versions in that first paragraph
+   and the heading as written: the check reads nothing else. A new image needs
+   a name in the script's `short_name`, and a tag that is not a dotted numeric
+   version (`latest`) cannot be checked; both exit 2
 
 This check is triggered by agent work, not a scheduled update bot. Fresh CI
 runners pull the pinned images on each run, which also exposes unavailable pins,

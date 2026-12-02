@@ -182,7 +182,8 @@ check-capabilities:
 check-vulnerabilities:
 	@scripts/check-vulnerabilities.sh
 
-# Fail if the guide's tested versions do not name each pinned version. Offline:
+# Fail if the guide's tested versions do not name each pinned version after
+# its image's name. Offline:
 # no registry, no Docker. PINS_FILE selects the compose file, GUIDE_FILE the
 # guide.
 check-guide-versions:
