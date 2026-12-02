@@ -327,8 +327,11 @@ cannot apply here. The other acknowledgements work the same way:
   chance (SIGKILL, a lost host) leaves it, and the window, until the same
   statement is run again. Name the partitioned table, not the partition being
   attached. With `--dry-run`, the dry run plans the attach as the accepted run
-  takes it; without the flag, it ends in the same refusal as the run. It
-  cannot be combined with `--force` or `--desired`.
+  takes it; without the flag, it ends in the same refusal as the run, exit 2.
+  The dry run of an attach also ends in the run's refusal for a table the run
+  refuses (missing, not a plain table, or already a child of another table)
+  and for a bound it cannot prove. It cannot be combined with `--force` or
+  `--desired`.
 
 ## Rewrite a table online
 

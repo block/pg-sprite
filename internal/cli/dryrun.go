@@ -109,6 +109,20 @@ func (c *MigrateCmd) runDryRun(ctx context.Context, out io.Writer) error {
 			return err
 		}
 	}
+	// The apply rejects a destructive and then an accept-default-write-window
+	// acknowledgement that does not name the table right after the
+	// copy-and-swap ones, before it reads the table or a stopped run, and so
+	// does the dry run.
+	if c.AllowDestructive != "" {
+		if err := migrate.AdmitAllowDestructiveAck(st, facts.Schema, c.AllowDestructive); err != nil {
+			return err
+		}
+	}
+	if c.AcceptDefaultWriteWindow != "" {
+		if err := migrate.AdmitAcceptDefaultWriteWindow(st, facts.Schema, c.AcceptDefaultWriteWindow); err != nil {
+			return err
+		}
+	}
 	// The apply refuses any statement but the stopped one while a
 	// copy-and-swap run on the table is stopped, once it has routed the
 	// statement and before its other gates, and so does the dry run. Under
@@ -131,14 +145,6 @@ func (c *MigrateCmd) runDryRun(ctx context.Context, out io.Writer) error {
 	}
 	if refused {
 		return c.emit(out, v)
-	}
-	// The apply rejects an accept-default-write-window acknowledgement that
-	// does not name the table before it runs anything, and so does the dry
-	// run.
-	if c.AcceptDefaultWriteWindow != "" {
-		if err = migrate.AdmitAcceptDefaultWriteWindow(st, facts.Schema, c.AcceptDefaultWriteWindow); err != nil {
-			return err
-		}
 	}
 
 	report := plan.NewReport(plan.SourceAlter)
