@@ -15,21 +15,21 @@ import (
 	"github.com/block/pg-sprite/internal/testutil"
 )
 
-// errNoOutageWriteAtOrBelowFrontier reports a copy kill whose outage held
-// no write at or below the killed copy's saved watermark, so the resumed
-// copy itself carried every write the outage held and the kept slot was
-// not shown to carry any.
-var errNoOutageWriteAtOrBelowFrontier = errors.New("no write while the binary was down landed at or below the killed copy's saved watermark")
+// errNoOutageWriteAtOrBelowFrontier reports a stopped copy — killed, or
+// cancelled by its host — whose outage held no write at or below the
+// stopped copy's saved watermark, so the resumed copy itself carried every
+// write the outage held and the kept slot was not shown to carry any.
+var errNoOutageWriteAtOrBelowFrontier = errors.New("no write while the run was stopped landed at or below the stopped copy's saved watermark")
 
-// checkOutageWritesAtOrBelow counts the keys written while no binary ran
-// that are at or below frontier, the key the killed copy's save had landed
-// through, and requires at least one. A row at or below the frontier is
-// already in the shadow, and the resumed copy starts above it, so only the
-// kept replication slot can carry a write to it into the new table; a
-// write above the frontier is copied by the resumed copy itself. The keys
-// are the harness's own confirmed writes: the load's progress counter can
-// publish a write that committed before the kill after the kill was
-// recorded, so its writes are not evidence of the outage.
+// checkOutageWritesAtOrBelow counts the keys written while no run went on
+// that are at or below frontier, the key the stopped copy's save had
+// landed through, and requires at least one. A row at or below the
+// frontier is already in the shadow, and the resumed copy starts above it,
+// so only the kept replication slot can carry a write to it into the new
+// table; a write above the frontier is copied by the resumed copy itself.
+// The keys are the harness's own confirmed writes: the load's progress
+// counter can publish a write that committed before the stop after the
+// stop was recorded, so its writes are not evidence of the outage.
 func checkOutageWritesAtOrBelow(frontier int64, keys []int64) (int, error) {
 	n := keysAtOrBelow(frontier, keys)
 	if n == 0 {
@@ -63,11 +63,11 @@ func checkOutageKeysJudged(written, excluded []int64) error {
 			return nil
 		}
 	}
-	return fmt.Errorf("the row oracle left out every key the harness wrote while the binary was down (%v), so none of them was judged", written)
+	return fmt.Errorf("the row oracle left out every key the harness wrote while the run was stopped (%v), so none of them was judged", written)
 }
 
 // writeAtOrBelow updates the highest key at or below frontier and deletes
-// the next one down, so the outage after a copy kill holds writes only the
+// the next one down, so the outage after a stopped copy holds writes only the
 // kept slot can carry into the new table, whichever keys the load's random
 // writes pick. It returns the keys whose write changed a row: a row the
 // load deleted between the pick and the write is not written.
@@ -98,7 +98,7 @@ func writeAtOrBelow(ctx context.Context, pool *pgxpool.Pool, table testutil.Work
 	for i, key := range picked {
 		tag, err := pool.Exec(ctx, statements[i], key)
 		if err != nil {
-			return written, fmt.Errorf("write key %d of %s while the binary is down: %w", key, table.Qualified(), err)
+			return written, fmt.Errorf("write key %d of %s while the run is stopped: %w", key, table.Qualified(), err)
 		}
 		if tag.RowsAffected() == 1 {
 			written = append(written, key)

@@ -116,6 +116,14 @@ type attemptInfo struct {
 	// CommittedWhileStopped is how many writes the load committed after a
 	// cancelled call returned and before the host's next call started.
 	CommittedWhileStopped int `json:"committed_while_stopped,omitempty"`
+	// OutageKeysWritten is, for a call cancelled mid-copy, the keys the
+	// host updated or deleted at or below WatermarkAtStop after the call
+	// returned and before the next call, each a write that changed a row.
+	// OutageWritesAtOrBelowWatermark is how many of them landed at or
+	// below WatermarkAtStop. Only the kept slot carries those into the new
+	// table, and checkOutageWritesAtOrBelow requires at least one.
+	OutageKeysWritten              []int64 `json:"outage_keys_written,omitempty"`
+	OutageWritesAtOrBelowWatermark int     `json:"outage_writes_at_or_below_watermark,omitempty"`
 	// LastWork is the last of the tracker's counters the host read before
 	// the call returned.
 	LastWork *progress.Work `json:"last_work,omitempty"`
