@@ -98,6 +98,8 @@ jobs:
       # The Slot Release Proof workflow's report job runs this script only on
       # its weekly schedule, so its test runs here, on every PR.
       - run: make test-slot-release-proof-issue
+      # Only the pre-commit hook runs this script, so its test runs here.
+      - run: make test-lint-fix
       - run: make test-unit
 
   lint:
