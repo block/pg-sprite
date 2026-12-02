@@ -58,9 +58,9 @@ func unsupportedChangeRefusal(err error) (verdict.Refusal, bool) {
 // generated name the server would truncate.
 //
 // An enum type the file declares but the schema lacks is created once with
-// CREATE TYPE, which locks no table, and a label the file dropped is renamed
-// with ALTER TYPE ... RENAME VALUE: both are catalog changes the owner runs
-// directly. A file that lists the live labels in another order asks for
+// CREATE TYPE, which locks no table, and a label the file replaced with a
+// new one is renamed with ALTER TYPE ... RENAME VALUE: both are catalog
+// changes the owner runs directly. A file that lists the live labels in another order asks for
 // nothing PostgreSQL can do, so the file is corrected (by design). So is a
 // file that names an object after the temporary name a replaced key's new
 // index is built under: the object is renamed so the key can be replaced

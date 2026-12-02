@@ -86,9 +86,10 @@ func TestMigrateRefusesAUniqueIndexMissingThePartitionKey(t *testing.T) {
 // twice, so the unique index cannot be built there. The build gives January
 // its index and stops at February: the failed verdict is coded data-fault,
 // because the rows are what the operator corrects, the process exits 1 and
-// not with the refusal code, and the detail names the partition, its
-// invalid index, and that a rerun meets the same rows until they are
-// corrected. A rerun with the duplicate still there stops the same way. Once
+// not with the refusal code, and partitioned_index_fault names the partition
+// and its invalid index and says the build resumes, so an adapter sends it to
+// "correct the rows, run again" rather than to a restart. A rerun with the
+// duplicate still there stops the same way. Once
 // the duplicate is deleted, a rerun drops February's invalid index, builds
 // it again, builds March's, and leaves the parent's index valid.
 func TestMigrateReportsDuplicateRowsInAPartitionAsADataFault(t *testing.T) {
@@ -146,11 +147,13 @@ func TestMigrateReportsDuplicateRowsInAPartitionAsADataFault(t *testing.T) {
 		  JOIN pg_class c ON c.oid = i.indexrelid
 		 WHERE i.indrelid = ($1 || '.events_2026_02')::regclass
 		   AND NOT i.indisvalid`, schema).Scan(&partitionIndex))
-	partition := pgx.Identifier{schema, "events_2026_02"}.Sanitize()
-	assert.Contains(t, first.Detail, "the rows of partition "+partition+" violate index "+pgx.Identifier{schema, partitionIndex}.Sanitize())
-	assert.Contains(t, first.Detail, "every rerun meets the same rows until they are corrected")
-	assert.Contains(t, first.Detail, "correct the rows, then run the same statement again", "a rerun is advised only once the rows are corrected")
-	assert.NotContains(t, first.Detail, "fix the cause the error names", "the detail names the cause rather than pointing at the error")
+	assert.Equal(t, &verdict.PartitionedIndexFault{
+		Index:     pgx.Identifier{schema, partitionIndex}.Sanitize(),
+		Partition: pgx.Identifier{schema, "events_2026_02"}.Sanitize(),
+		Resumable: true,
+	}, first.PartitionedIndexFault, "the fault names February and its invalid index, and a rerun resumes once the rows are corrected")
+	assert.False(t, first.Abandoned, "no copy-and-swap run was abandoned")
+	assert.Zero(t, first.FailedStep, "no native sequence step failed, so an adapter has no --restart to send")
 	assert.Equal(t, 3, indexCountIn(t, pool, schema), "the parent's invalid index, January's, and February's invalid one")
 
 	again, err := run()
@@ -162,6 +165,7 @@ func TestMigrateReportsDuplicateRowsInAPartitionAsADataFault(t *testing.T) {
 	fixed, err := run()
 	require.NoError(t, err)
 	assert.Equal(t, verdict.OutcomeExecuted, fixed.Outcome, "detail: %s", fixed.Detail)
+	assert.Nil(t, fixed.PartitionedIndexFault)
 	var invalid int
 	require.NoError(t, pool.QueryRow(t.Context(), `
 		SELECT count(*)

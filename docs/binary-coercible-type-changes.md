@@ -357,14 +357,16 @@ statement rolls back; the time and lock are spent regardless).
   class, same collation, and same opclass options on every key column; no expression
   columns; no predicate; index currently valid. `varchar → text` passes (a `varchar`
   index already uses `text_ops`). An expression index or a partial index on the column is
-  rebuilt regardless.
+  rebuilt regardless, and so is every partition's index attached to a partitioned index
+  on the column ([how pg-sprite classifies that](#how-pg-sprite-classifies-type-changes)).
 - **Constraints referencing the column** are likewise dropped and re-added in the same
   statement.
 - **A view or rule referencing the column blocks the statement outright** —
   `cannot alter type of a column used by a view or rule` — whether or not the change would
-  have been a relabel. The view has to be dropped and recreated around the change. The planner
-  reads which views and materialized views read the column and refuses the change as
-  `dependent-view`, naming them, before the statement reaches the server.
+  have been a relabel. The view or rule has to be dropped and recreated around the change. The
+  planner reads which views, materialized views, and table rules read the column and refuses
+  the change as `dependent-view` or `dependent-rule`, naming them, before the statement
+  reaches the server.
 - **A row-level security policy reading the column blocks the statement outright** —
   `cannot alter type of a column used in a policy definition` — for the same reason, wherever
   the policy is defined. The planner refuses the change as `dependent-policy`, naming the
@@ -481,6 +483,19 @@ expression, partial, or invalid index or one with another operator class, is sti
 under the statement's `ACCESS EXCLUSIVE` lock, as
 [the index caveat above](#no-rewrite-is-not-no-cost) describes. A lower temporal precision rounds every value, a shorter `varbit` truncates, and
 `inet → cidr` masks host bits, so each of those rewrites.
+
+On a partitioned parent even a plain, valid index loses its storage: PostgreSQL rebuilds
+every partition's index attached to a partitioned index that reads the column, under
+`ACCESS EXCLUSIVE` on the whole tree, on every supported version. A partition's own index
+and an inheritance child's index are kept, as on a plain table. So on a parent the planner
+relabels only a column that no partitioned index reads, as a key, in an expression, or in a
+predicate, whether the index stands alone or backs a constraint. It reads those indexes off
+the live parent, takes the rewrite route for a column one of them reads, and takes it marked
+unverified when they were not read. The change is refused with `copy-and-swap-refused` and
+nothing executed: cause `copy-and-swap-not-enabled` while the run has not opened the
+copy-and-swap route, the default, and `copy-and-swap-partitioned` once it has, since that
+route refuses a partitioned parent. A foreign key on the column does not change the decision: it is
+re-created without a scan, on a parent as on a plain table.
 
 The `timestamp ↔ timestamptz` rule reads two facts off the live database: the session
 `TimeZone`, and the indexes and foreign keys on the column, across the table and its

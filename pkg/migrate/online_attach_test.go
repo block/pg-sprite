@@ -20,17 +20,24 @@ const eventsAttach2026 = `
 	    FOR VALUES FROM ('2026-01-01') TO ('2027-01-01')`
 
 // The online attach's upfront stops are refusals: a table the operator can
-// fix is environmental, and a DEFAULT partition the route does not take yet
-// is a capability boundary. Any other stop, such as a lost lock session, is
-// not a refusal and ends in a failed verdict.
+// fix is environmental. A DEFAULT partition's write window is refused apart,
+// by design, naming the acknowledgement that accepts it. Any other stop,
+// such as a lost lock session, is not a refusal and ends in a failed
+// verdict.
 func TestOnlineAttachRefusalClassifiesTheUpfrontStops(t *testing.T) {
 	r, ok := onlineAttachRefusal(fmt.Errorf("attach: %w", executor.ErrAttachPartitionTable))
 	require.True(t, ok)
 	assert.Equal(t, verdict.Environmental(verdict.ReasonUnsupportedStatement), r)
 
-	r, ok = onlineAttachRefusal(fmt.Errorf("attach: %w", executor.ErrAttachPartitionDefaultWindow))
-	require.True(t, ok)
-	assert.Equal(t, verdict.CapabilityBoundary(verdict.ReasonUnsupportedStatement), r)
+	st, err := statement.ParseOne(eventsAttach2026)
+	require.NoError(t, err)
+	v := defaultWindowRefusalVerdict(st, fmt.Errorf("attach: %w", executor.ErrAttachPartitionDefaultWindow))
+	assert.Equal(t, verdict.OutcomeRefused, v.Outcome)
+	assert.Equal(t, verdict.ReasonUnsupportedStatement, v.Reason)
+	assert.Equal(t, verdict.ClassByDesign, v.Class)
+	assert.Contains(t, v.Detail, "--accept-default-write-window app.events")
+	assert.Contains(t, v.Detail, `Options.AcceptDefaultWriteWindow = "app.events"`)
+	assert.Contains(t, v.Detail, "nothing was added to either table")
 
 	_, ok = onlineAttachRefusal(fmt.Errorf("attach: %w", dbconn.ErrTableLockLost))
 	assert.False(t, ok, "a stop after the attach began is a failed verdict, not a refusal")

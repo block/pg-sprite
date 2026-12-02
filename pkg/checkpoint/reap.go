@@ -16,6 +16,7 @@ import (
 // found among the engine slots of the store's database, every slot it
 // reached in exactly one list or in Failed, save the slot a drop took
 // before leaving its publication, which is in Dropped and Failed both.
+// Unclosed is not a list of its own: it annotates slots of Dropped.
 type Reaped struct {
 	// Dropped slots had no checkpoint row, or a terminal one, and no holder:
 	// orphans, dropped with their publications. Only ReapOrphanSlots fills it.
@@ -25,11 +26,20 @@ type Reaped struct {
 	// WouldDrop slots are the orphans a pass would go on to drop now. Only
 	// PreviewOrphanSlots fills it; nothing in it was dropped.
 	WouldDrop []string
+	// Unclosed annotates the slots of Dropped whose drop completed, slot
+	// and publication, but whose replication connection then failed to
+	// close. It lists no slot that is not in Dropped, and the pass goes on
+	// past each.
+	Unclosed []UnclosedDrop
 	// Failed is the orphan the pass stopped at when its lock, its row's
-	// re-read, or its drop failed, and empty otherwise. The slot may be
-	// gone: the drop removes the slot before its publication, and a drop the
-	// server accepted can fail on the client's side. A slot the drop reports
-	// gone with its publication left is in Dropped too.
+	// re-read, or its drop failed, and empty otherwise. A slot the drop
+	// reports gone with its publication left is in Dropped too. A slot in
+	// Failed alone may still be gone only when the drop's outcome never
+	// reached the reaper: the server's reply to the drop was lost, or both
+	// catalog reads that confirm it failed. A drop the server accepted
+	// whose replication connection then failed to close is judged by the
+	// catalog, and is in Dropped (and Unclosed) when the catalog no longer
+	// shows the slot.
 	Failed string
 	// Live slots are named by a checkpoint row in a non-terminal phase: a
 	// schema change in flight or resumable owns each.
@@ -42,6 +52,16 @@ type Reaped struct {
 	// without its output plugin; they are somebody else's and are reported,
 	// never dropped.
 	Foreign []string
+}
+
+// UnclosedDrop is a slot ReapOrphanSlots dropped, publication and all,
+// whose replication connection failed to close after the server accepted
+// the drop and the catalog showed the slot gone. Nothing of the slot
+// remains; Err, which wraps decode.ErrSlotDroppedConnectionNotClosed and the
+// close's own error, is the caller's to record.
+type UnclosedDrop struct {
+	Slot string
+	Err  error
 }
 
 // candidateSlotsSQL lists the slots of the store's database that wear the
@@ -121,6 +141,9 @@ type candidateSlot struct {
 // stopped at in Failed; a slot dropped whose publication the drop then
 // refused or failed to drop (decode.ErrSlotDroppedPublicationLeft) is in
 // Dropped too, since it is gone, and the error names the publication left.
+// A drop that completed but whose replication connection failed to close
+// (decode.ErrSlotDroppedConnectionNotClosed) is no failure: the slot is in
+// Dropped, the close's error in Unclosed, and the pass goes on.
 // Two reapers over one database take turns at each slot; the one that
 // waited finds the slot gone and reports the drop as its own too.
 //
@@ -222,6 +245,14 @@ func (s *Store) dropIfStillOrphan(ctx context.Context, cfg dbconn.Config, name s
 		err = decode.DropIdleSlot(ctx, cfg, s.pool, name)
 		if errors.Is(err, decode.ErrSlotActive) {
 			reaped.Active = append(reaped.Active, name)
+			return nil
+		}
+		if errors.Is(err, decode.ErrSlotDroppedConnectionNotClosed) {
+			// The catalog confirmed the slot gone and the publication went
+			// with it; only the connection's close failed, which leaves
+			// nothing behind, so the pass goes on.
+			reaped.Dropped = append(reaped.Dropped, name)
+			reaped.Unclosed = append(reaped.Unclosed, UnclosedDrop{Slot: name, Err: err})
 			return nil
 		}
 		if errors.Is(err, decode.ErrSlotDroppedPublicationLeft) {

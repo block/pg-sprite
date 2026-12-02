@@ -92,9 +92,36 @@ type killRun struct {
 	// CommittedWhileStopped is how many writes the load committed after a
 	// killed run died and before the next run started.
 	CommittedWhileStopped int `json:"committed_while_stopped,omitempty"`
+	// OutageKeysWritten is, for a copy killed after a save, the keys the
+	// harness updated or deleted at or below WatermarkAtKill after the kill
+	// and before the next run, each a write that changed a row.
+	OutageKeysWritten []int64 `json:"outage_keys_written,omitempty"`
+	// OutageWritesAtOrBelowWatermark is how many of OutageKeysWritten
+	// landed at or below WatermarkAtKill. Only the kept slot carries those
+	// into the new table, and checkOutageWritesAtOrBelow requires at least
+	// one.
+	OutageWritesAtOrBelowWatermark int `json:"outage_writes_at_or_below_watermark,omitempty"`
+	// LoadWritesAtOrBelowWatermark is how many of the load's writes the
+	// progress counter published after the kill landed at or below
+	// WatermarkAtKill. It is a diagnostic, not evidence: a write that
+	// committed just before the kill can be published after it.
+	LoadWritesAtOrBelowWatermark int `json:"load_writes_at_or_below_watermark,omitempty"`
 	// Outcome and Code are the verdict's, for the run that printed one.
 	Outcome string `json:"outcome,omitempty"`
 	Code    string `json:"code,omitempty"`
+	// Phases are the stretches of phases the kill poll saw this run in,
+	// from its first read after the run started to its last before the
+	// run exited. PollGapMillis is the longest time the poll went without
+	// a read in the run (longestPollGap). Both are reported, not asserted.
+	Phases        []runPhase `json:"phases"`
+	PollGapMillis int64      `json:"poll_gap_ms"`
+	// StdoutTail and StderrTail are the end of the binary's stdout and
+	// stderr, at most runOutputTailBytes each (outputTail), and
+	// StdoutBytes and StderrBytes each stream's full size.
+	StdoutTail  string `json:"stdout_tail,omitempty"`
+	StdoutBytes int    `json:"stdout_bytes"`
+	StderrTail  string `json:"stderr_tail,omitempty"`
+	StderrBytes int    `json:"stderr_bytes"`
 }
 
 // readKillConfig skips the test unless the operator asked for the kill
@@ -168,7 +195,7 @@ func TestLoadProofKill(t *testing.T) {
 	shadow, waited, killsErr := killAndRerun(t, ctx, runCtx, c, pool, store, table, load, release, started, res)
 	if killsErr != nil {
 		// The phases the poll saw are the failed run's forensics.
-		res.recordWatch(watch.stop(), started)
+		res.recordPoll(watch.stop())
 		res.recordLoad(load.Snapshot(), load.Progress())
 	}
 	require.NoError(t, killsErr)
@@ -182,7 +209,9 @@ func TestLoadProofKill(t *testing.T) {
 	atExit := load.Progress()
 	res.RunMillis = exited.Sub(started).Milliseconds()
 	w := watch.stop()
-	res.recordWatch(w, started)
+	// Each run records its own phases; the watch's span every run, kills
+	// and outages included, so only its slot and sequence are kept.
+	res.recordPoll(w)
 	res.recordOutput(output)
 	// As in the binary proof, the load is recorded before any judgement.
 	res.recordLoad(load.Snapshot(), atExit)
@@ -192,12 +221,16 @@ func TestLoadProofKill(t *testing.T) {
 		RunMillis:             exited.Sub(k.started).Milliseconds(),
 		SlotReleaseWaitMillis: waited.Milliseconds(),
 		ExitCode:              k.code,
+		Phases:                runPhases(k.phases, k.started),
+		PollGapMillis:         longestPollGap(k.phases, k.started, exited).Milliseconds(),
 	})
 	final := &res.Runs[len(res.Runs)-1]
+	final.keepOutput(k.stdout, k.stderr)
 
 	require.NoError(t, finalErr)
-	require.NoError(t, checkResumedPastCopy(k.firstPhase), "run %d", final.Run)
 	require.Equal(t, 0, k.code, "binary stdout: %s; stderr: %s", output, k.stderr)
+	require.NoError(t, checkPolled(final.Phases, final.RunMillis), "run %d", final.Run)
+	require.NoError(t, checkResumedPastCopy(k.firstPhase), "run %d", final.Run)
 	var v verdict.Verdict
 	require.NoError(t, json.Unmarshal(output, &v), "verdict JSON: %s", output)
 	final.Outcome, final.Code = string(v.Outcome), v.Code
@@ -221,6 +254,10 @@ func TestLoadProofKill(t *testing.T) {
 	res.recordLoad(summary, atExit)
 
 	assertRowsConverged(t, ctx, pool, table, summary, swap, res)
+	excluded := excludedKeys(summary, swap)
+	for _, run := range res.Runs {
+		assert.NoError(t, checkOutageKeysJudged(run.OutageKeysWritten, excluded), "run %d", run.Run)
+	}
 	assertCatalogMatchesNative(t, pool, table, shape)
 	window := swapWindow{opened: w.MarkAt, closed: exited}
 	for _, f := range summary.Failures {
@@ -239,12 +276,16 @@ func TestLoadProofKill(t *testing.T) {
 // for at most release, for the server to let go of the dead run's slot —
 // a rerun that met it held would be refused as resume-slot-held — and for
 // the load to commit a few writes per worker, so the stopped interval
-// holds writes only the kept slot can carry into the new table. It records
-// every run in res as it ends and returns the shadow's OID and the last
-// slot wait, with an error when a kill did not land where it was aimed, a
-// rerun built another shadow or copied from below the killed copy's save,
-// or a wait ran out. An operator's interrupt fails the test at once, so
-// its cleanups run.
+// holds writes for the kept slot to decode. After a copy killed past a
+// save it also updates and deletes keys at or below that save itself
+// (writeAtOrBelow), and holds the interval to at least one of those writes
+// (checkOutageWritesAtOrBelow), since the resumed copy carries a write
+// above the save by itself. It records every run in res as it ends and
+// returns the shadow's OID and the last slot wait, with an error when
+// a kill did not land where it was aimed, a rerun built another shadow or
+// copied from below the killed copy's save, no write while the binary was
+// down landed at or below that save, or a wait ran out. An operator's
+// interrupt fails the test at once, so its cleanups run.
 func killAndRerun(t *testing.T, ctx, runCtx context.Context, c config, pool *pgxpool.Pool, store *checkpoint.Store, table testutil.WorkloadTable, load *testutil.LoadGenerator, release time.Duration, started time.Time, res *results) (uint32, time.Duration, error) {
 	t.Helper()
 	var (
@@ -268,8 +309,11 @@ func killAndRerun(t *testing.T, ctx, runCtx context.Context, c config, pool *pgx
 			ShadowBytesAtKill:     k.fill.ShadowBytes,
 			SourceBytesAtKill:     k.fill.SourceBytes,
 			ExitCode:              k.code,
+			Phases:                runPhases(k.phases, k.started),
+			PollGapMillis:         longestPollGap(k.phases, k.started, k.exited).Milliseconds(),
 		})
 		run := &res.Runs[len(res.Runs)-1]
+		run.keepOutput(k.stdout, k.stderr)
 		if k.sent {
 			run.KilledIn = point.phase().String()
 		}
@@ -292,7 +336,7 @@ func killAndRerun(t *testing.T, ctx, runCtx context.Context, c config, pool *pgx
 				return 0, 0, fmt.Errorf("run %d: %w", run.Run, err)
 			}
 		}
-		committedAtKill := load.Progress().Committed()
+		atKill := load.Progress()
 		// A backend of the dead binary still in a statement can yet commit
 		// a save, so the row is read once they have all left.
 		exitWait, err := waitForDeadRunBackends(runCtx, pool, deadRunBackendsDeadline(release))
@@ -312,6 +356,9 @@ func killAndRerun(t *testing.T, ctx, runCtx context.Context, c config, pool *pgx
 		if err := checkKilledAt(point, cp, k.sent, k.verify, k.signal, k.code, k.stdout); err != nil {
 			return 0, 0, fmt.Errorf("run %d: %w; stderr: %s", run.Run, err, k.stderr)
 		}
+		if err := checkPolled(run.Phases, run.RunMillis); err != nil {
+			return 0, 0, fmt.Errorf("run %d: %w", run.Run, err)
+		}
 		began, after, copyKilledAt = cp.Watermark, point, run.WatermarkAtKill
 		if run.ShadowOID, err = relationOID(runCtx, pool, table.Schema, cp.ShadowTable); err != nil {
 			return 0, 0, fmt.Errorf("run %d: read the shadow the killed run left: %w", run.Run, err)
@@ -323,11 +370,35 @@ func killAndRerun(t *testing.T, ctx, runCtx context.Context, c config, pool *pgx
 		shadow = run.ShadowOID
 		t.Logf("run %d killed in %s after %s; the row stands in %s; last verify progress %q", run.Run, run.KilledIn,
 			time.Duration(run.RunMillis)*time.Millisecond, run.RowPhase, run.VerifyProgressAtKill)
+		// The frontier is the save a killed copy left; a copy killed before
+		// its first save leaves none, and its rerun copies every key again.
+		var frontier *int64
+		if point == killMidCopy {
+			frontier = run.WatermarkAtKill
+		}
+		if point == killMidCopy && frontier == nil {
+			t.Logf("run %d: the copy was killed before its first save, so the outage is not held to a write at or below a save", run.Run)
+		}
+		if frontier != nil {
+			if run.OutageKeysWritten, err = writeAtOrBelow(runCtx, pool, table, *frontier); err != nil {
+				return 0, 0, fmt.Errorf("before run %d: %w", run.Run+1, err)
+			}
+		}
 		if waited, err = waitForSlotIdle(runCtx, pool, store, table, release); err != nil {
 			return 0, 0, fmt.Errorf("before run %d: %w", run.Run+1, err)
 		}
-		if run.CommittedWhileStopped, err = waitForStoppedWrites(runCtx, load, committedAtKill, stoppedWritesPerWorker*c.Workers); err != nil {
+		if run.CommittedWhileStopped, err = waitForStoppedWrites(runCtx, load, atKill.Committed(), stoppedWritesPerWorker*c.Workers); err != nil {
 			return 0, 0, fmt.Errorf("before run %d: %w", run.Run+1, err)
+		}
+		if frontier != nil {
+			if run.OutageWritesAtOrBelowWatermark, err = checkOutageWritesAtOrBelow(*frontier, run.OutageKeysWritten); err != nil {
+				return 0, 0, fmt.Errorf("before run %d: %w", run.Run+1, err)
+			}
+			var loadKeys []int64
+			for _, touch := range load.Snapshot().Touches[atKill.Touched:] {
+				loadKeys = append(loadKeys, touch.ID)
+			}
+			run.LoadWritesAtOrBelowWatermark = keysAtOrBelow(*frontier, loadKeys)
 		}
 	}
 	return shadow, waited, nil
@@ -350,12 +421,14 @@ type killed struct {
 	// when it read none.
 	firstSaved copier.Watermark
 	firstPhase checkpoint.Phase
+	// phases is every read the poll made of the row, in order.
+	phases []phaseSample
 	// signal and code are how the binary ended: SIGKILL and -1 when the
 	// kill landed, zero and its exit code when it exited on its own first.
 	signal syscall.Signal
 	code   int
-	// stdout and stderr are the binary's, kept for a run that exited on
-	// its own.
+	// stdout and stderr are the binary's, whole; the record keeps their
+	// ends (keepOutput).
 	stdout, stderr string
 }
 
@@ -398,8 +471,11 @@ func runUntilKilled(t *testing.T, ctx, runCtx context.Context, c config, pool *p
 		wg      sync.WaitGroup
 		pollErr error
 	)
-	// The poll's goroutine alone writes firstPhase and firstSaved until it
-	// is waited for.
+	// The poll's goroutine alone writes phases, firstPhase, and firstSaved
+	// until it is waited for.
+	sample := func(phase checkpoint.Phase, at time.Time) {
+		k.phases = append(k.phases, phaseSample{Phase: phase, At: at})
+	}
 	seen := func(cp checkpoint.Checkpoint) {
 		if k.firstPhase == phaseNotSeen {
 			k.firstPhase = cp.Phase
@@ -412,7 +488,7 @@ func runUntilKilled(t *testing.T, ctx, runCtx context.Context, c config, pool *p
 		}
 	}
 	wg.Go(func() {
-		k.sent, k.fill, k.verify, pollErr = killWhenReached(pollCtx, pool, store, table, point, cmd.Process, seen, stderr)
+		k.sent, k.fill, k.verify, pollErr = killWhenReached(pollCtx, pool, store, table, point, cmd.Process, sample, seen, stderr)
 		if pollErr != nil {
 			killBinary()
 		}
@@ -503,12 +579,13 @@ func binaryBackends(ctx context.Context, pool *pgxpool.Pool) ([]int32, error) {
 // sizes every killPollInterval, and at once whenever lines reports the
 // verify pass past 0%, until a reading together with the last verify
 // progress line shows the run at point, then sends proc SIGKILL, handing
-// seen every row it reads. It reports whether it sent the signal to a
-// process still running, and the sizes and verify progress it judged
+// seen every row it reads and sample the phase of every read, phaseNotSeen
+// for a read that found no row yet. It reports whether it sent the signal
+// to a process still running, and the sizes and verify progress it judged
 // then. It ends without sending when ctx ends — the binary exited first —
 // and returns any read error other than the row or its table not existing
 // yet.
-func killWhenReached(ctx context.Context, pool *pgxpool.Pool, store *checkpoint.Store, table testutil.WorkloadTable, point killPoint, proc *os.Process, seen func(checkpoint.Checkpoint), lines *progressLines) (bool, copyFill, verifySeen, error) {
+func killWhenReached(ctx context.Context, pool *pgxpool.Pool, store *checkpoint.Store, table testutil.WorkloadTable, point killPoint, proc *os.Process, sample func(checkpoint.Phase, time.Time), seen func(checkpoint.Checkpoint), lines *progressLines) (bool, copyFill, verifySeen, error) {
 	ticker := time.NewTicker(killPollInterval)
 	defer ticker.Stop()
 	for {
@@ -523,6 +600,7 @@ func killWhenReached(ctx context.Context, pool *pgxpool.Pool, store *checkpoint.
 		verify := lines.verify()
 		cp, err := store.Inspect(ctx, table.Schema, table.Table)
 		if errors.Is(err, checkpoint.ErrNotFound) || errors.Is(err, checkpoint.ErrTableMissing) {
+			sample(phaseNotSeen, time.Now())
 			continue
 		}
 		if ctx.Err() != nil {
@@ -531,6 +609,7 @@ func killWhenReached(ctx context.Context, pool *pgxpool.Pool, store *checkpoint.
 		if err != nil {
 			return false, copyFill{}, verifySeen{}, fmt.Errorf("inspect the checkpoint row: %w", err)
 		}
+		sample(cp.Phase, time.Now())
 		seen(cp)
 		fill, err := readCopyFill(ctx, pool, table.Schema, table.Table, cp.ShadowTable)
 		if ctx.Err() != nil {

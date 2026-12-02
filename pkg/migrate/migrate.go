@@ -101,6 +101,19 @@ type Options struct {
 	// needs Force or AcceptBlocking needs both. [RunDesired] rejects it.
 	AllowDestructive string
 
+	// AcceptDefaultWriteWindow is the typed acknowledgement that an online
+	// ATTACH PARTITION may refuse writes to the parent's DEFAULT partition
+	// inside the new bound, from when the attach adds the CHECK that
+	// excludes the bound from it until the attach commits. Without it an
+	// online attach on a parent with a DEFAULT partition is refused before
+	// anything is added. It must name the resolved schema-qualified
+	// partitioned table exactly; empty means that refusal stands. A value
+	// naming any other table returns [ErrAcceptDefaultWriteWindowMismatch],
+	// an [AcknowledgementMismatchError]. It changes nothing else, and Force,
+	// which runs the blocking ATTACH as written, takes no window to accept,
+	// so the two are mutually exclusive. [RunDesired] rejects it.
+	AcceptDefaultWriteWindow string
+
 	// MaxTableSizeBytes is the threshold above which a blind bounded
 	// attempt of the submitted form is refused, measured as the table's
 	// full on-disk footprint: heap, indexes, and TOAST, all partitions.
@@ -214,6 +227,9 @@ func (o Options) validate() error {
 	}
 	if o.Force != "" && o.AcceptBlocking != "" {
 		return errors.New("migrate: Options.Force and Options.AcceptBlocking are mutually exclusive; a statement reaches one routing decision and one acknowledgement names it")
+	}
+	if o.Force != "" && o.AcceptDefaultWriteWindow != "" {
+		return errors.New("migrate: Options.Force and Options.AcceptDefaultWriteWindow are mutually exclusive; the forced ATTACH runs as written and opens no DEFAULT partition write window to accept")
 	}
 	if o.CopySwap.Restart != "" && (o.Force != "" || o.AcceptBlocking != "") {
 		return errors.New("migrate: Options.CopySwap.Restart acknowledges a copy-and-swap run starting over, which Options.Force and Options.AcceptBlocking both route away from; name one acknowledgement")
@@ -375,6 +391,11 @@ func runStatement(ctx context.Context, pool *pgxpool.Pool, st statement.Statemen
 			return verdict.Verdict{}, err
 		}
 	}
+	if opts.AcceptDefaultWriteWindow != "" {
+		if err := checkAcceptDefaultWriteWindowAck(st, opts.AcceptDefaultWriteWindow); err != nil {
+			return verdict.Verdict{}, err
+		}
+	}
 
 	facts, err := LiveFacts(ctx, pool, st)
 	if err != nil {
@@ -440,8 +461,17 @@ func runStatement(ctx context.Context, pool *pgxpool.Pool, st statement.Statemen
 		auditRestart(opts.audit(), st)
 	}
 
+	// A lone SET NOT NULL on a column the live table already holds NOT NULL
+	// has nothing to run: the safer sequence would only scan the table to
+	// prove what the catalog already says.
+	heldColumn, held, err := notNullAlreadyHeld(st, facts.Classifier)
+	if err != nil {
+		return verdict.Verdict{}, err
+	}
+
 	var v verdict.Verdict
-	if resumes {
+	switch {
+	case resumes:
 		// The stopped run's statement goes back to the route that started
 		// it, Options.Force included: the override chooses a native attempt
 		// over a shadow table, and this change already has one. The resume
@@ -454,7 +484,9 @@ func runStatement(ctx context.Context, pool *pgxpool.Pool, st statement.Statemen
 			"schema", st.Schema(), "table", st.Table(), "phase", stopped.cp.Phase.String(),
 			"last_saved", stopped.cp.UpdatedAt, "route", string(classified.Route))
 		v, err = copyAndSwap(ctx, pool, st, opts, step, logger)
-	} else {
+	case held:
+		v, err = runNotNullAlreadyHeld(ctx, pool, st, heldColumn)
+	default:
 		v, err = dispatch(ctx, pool, st, canonical, rs, opts, step, adopts, validates, dropped, logger)
 	}
 	if allowedDestructive && v.Outcome != "" {
@@ -770,8 +802,7 @@ func execute(ctx context.Context, pool *pgxpool.Pool, st statement.Statement,
 	}
 	if substituted {
 		v.ExecutedSQL = execSQL
-		v.Detail = fmt.Sprintf("the submitted form blocks; pg-sprite ran the safer native sequence instead — all %d steps committed",
-			len(execSQL))
+		v.Detail = saferSequenceDetail(len(execSQL))
 	}
 	if forced {
 		v.Detail = fmt.Sprintf("forced: the submitted form ran as-is under budgets (lock %s, statement %s), overriding the engine's routing",
@@ -811,6 +842,16 @@ func refreshRetypedStatistics(ctx context.Context, pool *pgxpool.Pool, pt prefli
 	logger.Debug("table statistics refreshed after a type change",
 		"table", qualified(st), "columns", columns, "analyze", analyze)
 	return &verdict.StatisticsRefresh{Columns: columns, Refreshed: true}
+}
+
+// saferSequenceDetail is the detail of a verdict whose statement ran as the
+// planner's safer native sequence of steps commands, every one committed.
+func saferSequenceDetail(steps int) string {
+	committed := fmt.Sprintf("all %d steps committed", steps)
+	if steps == 1 {
+		committed = "its 1 step committed"
+	}
+	return "the submitted form blocks; pg-sprite ran the safer native sequence instead — " + committed
 }
 
 // statisticsDetail is the sentence a verdict's detail gains from its

@@ -24,9 +24,10 @@ type CopySwapEnvironmentAdvisory struct {
 	// Detail is the measurement behind the cause, worded as the
 	// environment refusal words it.
 	Detail string
-	// NextStep is what the operator does about it. It does not say why
-	// the full environment check has not run; the caller that knows the
-	// shape was refused adds that.
+	// NextStep is the change to the server that clears it. It does not
+	// say why the full environment check has not run, nor how to run the
+	// change offline instead, which decodes no WAL; the caller knows the
+	// shape was refused and which door it is on, and adds both.
 	NextStep string
 }
 
@@ -96,7 +97,7 @@ func previewCopySwapDecoding(f copySwapDecodingFacts) ([]CopySwapEnvironmentAdvi
 			Cause:    refusal.Cause,
 			Setting:  refusal.Setting,
 			Detail:   refusal.Detail,
-			NextStep: step + ", or run the change with the table's writes blocked, which decodes no WAL",
+			NextStep: step,
 		})
 	}
 	return advisories, nil

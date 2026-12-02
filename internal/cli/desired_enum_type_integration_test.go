@@ -67,10 +67,76 @@ func TestDesiredEnumTypeFileDiffsAndConverges(t *testing.T) {
 	assert.Equal(t, fmt.Sprintf("-- no changes: enum type %s.order_status carries every label the file lists\n", schema), out.String())
 }
 
-// An enum type file that dropped a live label is refused by diff and by
-// migrate --desired with the refusal verdict and exit 2, classed for the
-// operator who renames the label directly, and nothing is added.
-func TestDesiredEnumTypeFileRefusesADroppedLabel(t *testing.T) {
+// An enum type file that no longer lists a live label, with nothing in its
+// place, plans nothing for it: PostgreSQL cannot drop the label, so diff
+// reports it kept in every format, exits clean, and changes nothing.
+func TestDesiredEnumTypeFileKeepsADroppedLabel(t *testing.T) {
+	url := testutil.StartPostgres(t)
+	pool, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: url})
+	require.NoError(t, err)
+	t.Cleanup(pool.Close)
+	schema := testutil.NewSchema(t, pool)
+	_, err = pool.Exec(t.Context(), fmt.Sprintf(`CREATE TYPE %s.order_status AS ENUM ('new', 'paid', 'shipped')`, schema))
+	require.NoError(t, err)
+	const file = "CREATE TYPE order_status AS ENUM ('new', 'shipped');\n"
+
+	diff := newDiffCmd(t, url, schema, file)
+	diff.JSON = true
+	var out strings.Builder
+	require.NoError(t, diff.run(t.Context(), &out))
+	var report plan.Report
+	require.NoError(t, json.Unmarshal([]byte(out.String()), &report), out.String())
+	assert.Empty(t, report.Statements)
+	assert.Equal(t, []schemadiff.Advisory{{Kind: schemadiff.AdvisoryEnumLabelKept, Label: "paid"}}, report.Advisories)
+	assert.Contains(t, out.String(), `"advisories": [`)
+	assert.NotContains(t, out.String(), `"index"`, "an enum label advisory names no index")
+
+	diff.JSON, diff.SQL = false, true
+	out.Reset()
+	require.NoError(t, diff.run(t.Context(), &out))
+	assert.Equal(t, fmt.Sprintf("-- no changes: enum type %s.order_status carries every label the file lists\n", schema)+
+		"-- enum-label-kept: label 'paid' "+schemadiff.AdvisoryEnumLabelKept.Description()+"\n", out.String())
+
+	diff.SQL = false
+	out.Reset()
+	require.NoError(t, diff.run(t.Context(), &out))
+	assert.Contains(t, out.String(), "warning[enum-label-kept]:\n  label 'paid' is on the live enum type")
+	assert.Contains(t, out.String(), "no changes; the live type carries every label the file lists and keeps 1 label the file no longer lists")
+	assert.NotContains(t, out.String(), invalidIndexRunbookURL)
+
+	live, err := schemadiff.IntrospectEnumType(t.Context(), pool, schema, "order_status")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"new", "paid", "shipped"}, live.Labels, "diff changes nothing")
+}
+
+// A live enum type can hold the empty label, which PostgreSQL accepts when
+// the type is created directly. A file that no longer lists it keeps it,
+// and the JSON advisory still names the label it is about.
+func TestDesiredEnumTypeFileKeepsAnEmptyLabel(t *testing.T) {
+	url := testutil.StartPostgres(t)
+	pool, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: url})
+	require.NoError(t, err)
+	t.Cleanup(pool.Close)
+	schema := testutil.NewSchema(t, pool)
+	_, err = pool.Exec(t.Context(), fmt.Sprintf(`CREATE TYPE %s.order_status AS ENUM ('', 'paid')`, schema))
+	require.NoError(t, err)
+
+	diff := newDiffCmd(t, url, schema, "CREATE TYPE order_status AS ENUM ('paid');\n")
+	diff.JSON = true
+	var out strings.Builder
+	require.NoError(t, diff.run(t.Context(), &out))
+	var report plan.Report
+	require.NoError(t, json.Unmarshal([]byte(out.String()), &report), out.String())
+	assert.Empty(t, report.Statements)
+	assert.Equal(t, []schemadiff.Advisory{{Kind: schemadiff.AdvisoryEnumLabelKept, Label: ""}}, report.Advisories)
+	assert.Contains(t, out.String(), `"label": ""`, "the advisory names the empty label")
+}
+
+// An enum type file that lists a new label in place of a live one is
+// refused by diff and by migrate --desired with the refusal verdict and
+// exit 2, classed for the operator who renames the label directly, and
+// nothing is added.
+func TestDesiredEnumTypeFileRefusesAReplacedLabel(t *testing.T) {
 	url := testutil.StartPostgres(t)
 	pool, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: url})
 	require.NoError(t, err)
@@ -91,7 +157,7 @@ func TestDesiredEnumTypeFileRefusesADroppedLabel(t *testing.T) {
 	assert.Equal(t, verdict.ClassNoOnlineSafetyProblem, v.Class)
 	assert.Equal(t, verdict.OwnerDirectOperator, v.Owner)
 	assert.Equal(t, "CREATE TYPE order_status AS ENUM ('new', 'shipped')", v.Statement)
-	assert.Contains(t, v.Detail, "carries ('paid'), which the file no longer lists")
+	assert.Contains(t, v.Detail, "carries 'paid', which the file no longer lists, and the file lists 'shipped' in its place")
 
 	out.Reset()
 	require.ErrorIs(t, desiredCommand(t, url, schema, file).run(t.Context(), &out), verdict.ErrRefused)
@@ -226,7 +292,7 @@ func TestDesiredEnumTypeFileDryRun(t *testing.T) {
 		assert.Equal(t, verdict.ReasonUnsupportedStatement, v.Reason)
 		assert.Equal(t, verdict.ClassNoOnlineSafetyProblem, v.Class)
 		assert.Equal(t, verdict.OwnerDirectOperator, v.Owner)
-		assert.Contains(t, v.Detail, "carries ('paid'), which the file no longer lists")
+		assert.Contains(t, v.Detail, "carries 'paid', which the file no longer lists, and the file lists 'shipped' in its place")
 
 		live, err := schemadiff.IntrospectEnumType(t.Context(), pool, schema, "order_status")
 		require.NoError(t, err)
