@@ -47,8 +47,13 @@ func checkAcceptDefaultWriteWindowAck(st statement.Statement, ack string) error 
 // AdmitAcceptDefaultWriteWindow is the dry run's check of a non-empty
 // accept-default-write-window acknowledgement: it must name st's table,
 // resolved to schema when st is unqualified, exactly as [Run] requires, or
-// [ErrAcceptDefaultWriteWindowMismatch] is returned.
+// [ErrAcceptDefaultWriteWindowMismatch] is returned. An index rename, an
+// enum value add, and an enum type create pass whatever ack names: [Run]
+// sends them to their own executors before it reads the acknowledgement.
 func AdmitAcceptDefaultWriteWindow(st statement.Statement, schema, ack string) error {
+	if runsOwnExecutorBeforeAcks(st) {
+		return nil
+	}
 	if st.Schema() != "" {
 		return checkAcceptDefaultWriteWindowAck(st, ack)
 	}
@@ -60,6 +65,16 @@ func AdmitAcceptDefaultWriteWindow(st statement.Statement, schema, ack string) e
 		return err
 	}
 	return checkAcceptDefaultWriteWindowAck(resolved, ack)
+}
+
+// runsOwnExecutorBeforeAcks reports whether [Run] sends st to its own
+// executor before it reads the table acknowledgements.
+func runsOwnExecutorBeforeAcks(st statement.Statement) bool {
+	switch st.Kind() {
+	case statement.KindRenameIndex, statement.KindAddEnumValue, statement.KindCreateEnumType:
+		return true
+	}
+	return false
 }
 
 // auditAcceptDefaultWriteWindow records, before the attach starts, that the

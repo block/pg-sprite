@@ -132,7 +132,9 @@ type AttachPartitionReport struct {
 	// ParentSchema and Parent identify the partitioned table.
 	ParentSchema string `json:"parent_schema"`
 	Parent       string `json:"parent"`
-	// Schema and Table identify the attached table.
+	// Schema and Table identify the attached table. They are set, on an
+	// error too, once the flow has resolved the table, and empty when it
+	// stopped before resolving it.
 	Schema string `json:"schema,omitempty"`
 	Table  string `json:"table,omitempty"`
 	// Bound is the partition's FOR VALUES clause as the server prints it.
@@ -311,8 +313,10 @@ type attachResolved struct {
 
 func (f attachPartitionFlow) run(ctx context.Context) error {
 	table, target, err := f.resolveTarget(ctx)
-	// resolveTarget names the table once it has resolved it, so a bound it
-	// cannot prove stops a report that still says which table it was.
+	// The report takes the table's names before the error is checked: a
+	// bound resolveTarget cannot prove comes back with the table resolved,
+	// so the report still says which table it was. A table it could not
+	// resolve leaves both names empty.
 	f.rep.Schema, f.rep.Table = table.schema, table.name
 	if err != nil {
 		return err

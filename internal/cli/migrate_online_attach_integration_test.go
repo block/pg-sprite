@@ -195,6 +195,65 @@ func TestMigrateDryRunRefusesAnAttachOfAMissingTableLikeApply(t *testing.T) {
 	assert.Equal(t, applied, planned, "the dry run must report the refusal the run reports")
 }
 
+// The run checks the destructive acknowledgement and then the
+// accept-default-write-window one before it reads the table, so a dry run of
+// a DROP COLUMN fails where the run fails: with only the window flag naming
+// another table it is that mismatch, not the destructive refusal verdict the
+// later gate would give, and with both flags naming another table it is the
+// destructive mismatch.
+func TestMigrateDryRunChecksTheAcknowledgementsInTheRunsOrder(t *testing.T) {
+	url := testutil.StartPostgres(t)
+	pool, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: url})
+	require.NoError(t, err)
+	t.Cleanup(pool.Close)
+	schema := testutil.NewSchema(t, pool)
+	_, err = pool.Exec(t.Context(), fmt.Sprintf(`
+		CREATE TABLE %[1]s.orders (
+		    id   bigint NOT NULL,
+		    note text
+		)`, schema))
+	require.NoError(t, err)
+	alter := fmt.Sprintf(`ALTER TABLE %[1]s.orders DROP COLUMN note`, schema)
+
+	windowOnly := func(cmd *MigrateCmd) *MigrateCmd {
+		cmd.AcceptDefaultWriteWindow = schema + ".another"
+		return cmd
+	}
+	both := func(cmd *MigrateCmd) *MigrateCmd {
+		cmd.AllowDestructive = schema + ".other"
+		cmd.AcceptDefaultWriteWindow = schema + ".another"
+		return cmd
+	}
+	for _, c := range []struct {
+		name  string
+		flags func(*MigrateCmd) *MigrateCmd
+		want  error
+	}{
+		{"the window flag alone", windowOnly, migrate.ErrAcceptDefaultWriteWindowMismatch},
+		{"both flags", both, migrate.ErrAllowDestructiveMismatch},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			var runOut strings.Builder
+			require.ErrorIs(t, c.flags(newMigrateCmd(url, alter)).run(t.Context(), &runOut), c.want)
+			assert.Empty(t, runOut.String(), "a rejected acknowledgement reports no verdict")
+
+			dry := c.flags(newMigrateCmd(url, alter))
+			dry.DryRun = true
+			var dryOut strings.Builder
+			require.ErrorIs(t, dry.run(t.Context(), &dryOut), c.want, "the dry run must fail where the run fails")
+			assert.Empty(t, dryOut.String(), "a rejected acknowledgement plans nothing")
+		})
+	}
+	var note int
+	require.NoError(t, pool.QueryRow(t.Context(), `
+		SELECT count(*)
+		FROM pg_catalog.pg_attribute
+		WHERE attrelid = $1::regclass
+		  AND attname = 'note'
+		  AND NOT attisdropped`, schema+".orders").Scan(&note))
+	assert.Equal(t, 1, note, "no run dropped the column")
+}
+
 // An index rename runs through its own executor, which reads no
 // acknowledgement, so the run ignores --accept-default-write-window naming
 // another table, and the dry run plans the rename rather than rejecting the

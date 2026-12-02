@@ -109,11 +109,16 @@ func (c *MigrateCmd) runDryRun(ctx context.Context, out io.Writer) error {
 			return err
 		}
 	}
-	// The apply rejects an accept-default-write-window acknowledgement that
-	// does not name the table right after the copy-and-swap ones, before it
-	// reads the table or a stopped run, and so does the dry run. It reads
-	// none for a statement that runs through its own executor.
-	if c.AcceptDefaultWriteWindow != "" && !runsOwnExecutor(st) {
+	// The apply rejects a destructive and then an accept-default-write-window
+	// acknowledgement that does not name the table right after the
+	// copy-and-swap ones, before it reads the table or a stopped run, and so
+	// does the dry run.
+	if c.AllowDestructive != "" {
+		if err := migrate.AdmitAllowDestructiveAck(st, facts.Schema, c.AllowDestructive); err != nil {
+			return err
+		}
+	}
+	if c.AcceptDefaultWriteWindow != "" {
 		if err := migrate.AdmitAcceptDefaultWriteWindow(st, facts.Schema, c.AcceptDefaultWriteWindow); err != nil {
 			return err
 		}
