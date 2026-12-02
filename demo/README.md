@@ -35,13 +35,13 @@ routes/reasons/destructive flags and `format_version`, verdict outcomes,
 reasons, and classes, the `allowed_destructive` audit field, the substituted `executed_sql` shape (step count plus a
 distinguishing fragment, so a regression that drops `CONCURRENTLY` or
 collapses the `SET NOT NULL` sequence turns the job red), statement counts —
-and on exit codes (`0` success, `2` refusal, `3` accepted-blocking commit,
-`1` lint gate, mismatched acknowledgement, and the data-fault `failed`
-verdict). The `pull`
+and on exit codes (`0` success, `2` refusal, including the lint gate, `3`
+accepted-blocking commit, `1` mismatched acknowledgement and the data-fault
+`failed` verdict). The `pull`
 step has no JSON mode, so check mode asserts only its exit code and exported
-file count, then uses each `diff --json` report to assert zero statements (one
-`create-index` plus its `invalid-index-rebuild` advisory for the table seeded
-with an invalid index). It never
+file count, then uses each `diff --json` report to assert zero statements (plus
+an `invalid-index-undeclared` advisory for the table seeded with an invalid
+index, whose file leaves the index out). It never
 asserts on human-facing prose, which is free to change. CI runs
 this as the `demo` job ("smoke test (built pg-sprite artifact)"): the
 built `bin/pg-sprite` exercised end-to-end against compose PostgreSQL.

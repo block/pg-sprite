@@ -39,7 +39,7 @@ func desiredReport(destructive bool) plan.Report {
 func TestDiffTextPrintsTheFingerprint(t *testing.T) {
 	report := desiredReport(true)
 	var out strings.Builder
-	require.NoError(t, writeDiffText(&out, palette{}, report))
+	require.NoError(t, writeDiffText(&out, palette{}, report, diffFraming{}))
 	assert.Contains(t, out.String(), "plan:\n  app.orders — 2 statements, 0 steps to run, 0 refused\n\nfingerprint:\n  "+report.Fingerprint+"\n\ndiff:\n")
 }
 
@@ -50,7 +50,7 @@ func TestDiffTextPrintsThePinnableFingerprintOfARefusedPreview(t *testing.T) {
 	preview, pinnable := (&MigrateCmd{}).previewDesiredPlan(report)
 	require.Equal(t, report.Fingerprint, pinnable)
 	var out strings.Builder
-	require.NoError(t, writeDiffText(&out, palette{}, preview))
+	require.NoError(t, writeDiffText(&out, palette{}, preview, diffFraming{}))
 	assert.Contains(t, out.String(), "fingerprint:\n  "+report.Fingerprint+"\n")
 	assert.NotContains(t, out.String(), preview.Fingerprint)
 }
@@ -101,12 +101,12 @@ func TestWriteDesiredPreviewNamesTheWayThrough(t *testing.T) {
 	report := desiredReport(true)
 
 	var text strings.Builder
-	require.ErrorIs(t, (&MigrateCmd{}).writeDesiredPreview(&text, report), verdict.ErrRefused)
+	require.ErrorIs(t, (&MigrateCmd{}).writeDesiredPreview(&text, report, false), verdict.ErrRefused)
 	assert.Contains(t, text.String(), "to run this plan, add to the command:\n  --expect-fingerprint "+report.Fingerprint+" --allow-destructive app.orders\n")
 	assert.Contains(t, text.String(), "fingerprint:\n  "+report.Fingerprint+"\n", "the fingerprint the text prints is the one to pin")
 
 	var js strings.Builder
-	require.ErrorIs(t, (&MigrateCmd{JSON: true}).writeDesiredPreview(&js, report), verdict.ErrRefused)
+	require.ErrorIs(t, (&MigrateCmd{JSON: true}).writeDesiredPreview(&js, report, false), verdict.ErrRefused)
 	assert.NotContains(t, js.String(), "--expect-fingerprint")
 	var got plan.Report
 	require.NoError(t, json.Unmarshal([]byte(js.String()), &got))
@@ -117,11 +117,25 @@ func TestWriteDesiredPreviewNamesTheWayThrough(t *testing.T) {
 	for _, asJSON := range []bool{false, true} {
 		var out strings.Builder
 		pinned.JSON = asJSON
-		require.NoError(t, pinned.writeDesiredPreview(&out, report))
+		require.NoError(t, pinned.writeDesiredPreview(&out, report, false))
 		assert.NotContains(t, out.String(), "a run refuses a plan")
 		assert.NotContains(t, out.String(), "pinnable_fingerprint")
 		assert.Contains(t, out.String(), report.Fingerprint)
 	}
+}
+
+// A desired-state dry run's text preview says the dry run executed nothing,
+// and points at the run of the same file, pinned to the plan it previewed.
+func TestWriteDesiredPreviewPointsAtTheRun(t *testing.T) {
+	report := desiredReport(false)
+	report.Statements[0].ExecSQL = []string{report.Statements[0].SQL}
+	report.Statements[0].Backend = router.BackendNative
+	report.Fingerprint = report.ComputeFingerprint()
+
+	var out strings.Builder
+	require.NoError(t, (&MigrateCmd{Desired: "schema/orders.sql", Schema: "app"}).writeDesiredPreview(&out, report, false))
+	assert.Contains(t, out.String(), "dry-run:\n  nothing was executed\n")
+	assert.Contains(t, out.String(), "apply:\n  pg-sprite migrate --schema app --desired schema/orders.sql --expect-fingerprint "+report.Fingerprint+"\n")
 }
 
 // A destructive plan the pin and the acknowledgement cannot unlock is
@@ -161,7 +175,7 @@ func TestWriteDesiredPreviewShowsARefusalTheFlagsCannotLift(t *testing.T) {
 				{AllowDestructive: "app.orders", ExpectFingerprint: tc.report.Fingerprint},
 			} {
 				var out strings.Builder
-				require.ErrorIs(t, cmd.writeDesiredPreview(&out, tc.report), verdict.ErrRefused)
+				require.ErrorIs(t, cmd.writeDesiredPreview(&out, tc.report, false), verdict.ErrRefused)
 				// The text renderer wraps lines, so compare with the
 				// whitespace collapsed.
 				text := strings.Join(strings.Fields(out.String()), " ")
@@ -191,7 +205,7 @@ func TestWriteDesiredPreviewChecksThePinAndTheTable(t *testing.T) {
 			t.Run(name, func(t *testing.T) {
 				var out strings.Builder
 				c := &MigrateCmd{AllowDestructive: "app.other", ExpectFingerprint: report.Fingerprint, JSON: asJSON}
-				err := c.writeDesiredPreview(&out, report)
+				err := c.writeDesiredPreview(&out, report, false)
 				require.ErrorIs(t, err, migrate.ErrAllowDestructiveMismatch)
 				assert.NotErrorIs(t, err, verdict.ErrRefused, "a usage error, not a refusal")
 				assert.Empty(t, out.String(), "nothing is rendered")
@@ -204,15 +218,15 @@ func TestWriteDesiredPreviewChecksThePinAndTheTable(t *testing.T) {
 		t.Run("stale pin on "+name, func(t *testing.T) {
 			var text strings.Builder
 			c := &MigrateCmd{ExpectFingerprint: "sha256:older"}
-			require.ErrorIs(t, c.writeDesiredPreview(&text, report), verdict.ErrRefused)
+			require.ErrorIs(t, c.writeDesiredPreview(&text, report, false), verdict.ErrRefused)
 			assert.Contains(t, text.String(), "refused ("+string(verdict.ReasonPlanFingerprintMismatch)+")")
 			assert.Contains(t, text.String(), "is not the pinned plan (fingerprint sha256:older)")
 			assert.Contains(t, text.String(), report.Fingerprint)
-			assert.NotContains(t, text.String(), "diff:", "a stale pin previews no plan")
+			assert.NotContains(t, text.String(), "dry-run:", "a stale pin previews no plan")
 
 			var js strings.Builder
 			c.JSON = true
-			require.ErrorIs(t, c.writeDesiredPreview(&js, report), verdict.ErrRefused)
+			require.ErrorIs(t, c.writeDesiredPreview(&js, report, false), verdict.ErrRefused)
 			assert.Contains(t, js.String(), `"reason": "`+string(verdict.ReasonPlanFingerprintMismatch)+`"`)
 		})
 	}
@@ -222,7 +236,7 @@ func TestWriteDesiredPreviewChecksThePinAndTheTable(t *testing.T) {
 		preview, _ := (&MigrateCmd{}).previewDesiredPlan(report)
 		var text strings.Builder
 		c := &MigrateCmd{AllowDestructive: "app.orders", ExpectFingerprint: preview.Fingerprint}
-		require.ErrorIs(t, c.writeDesiredPreview(&text, report), verdict.ErrRefused)
+		require.ErrorIs(t, c.writeDesiredPreview(&text, report, false), verdict.ErrRefused)
 		flat := strings.Join(strings.Fields(text.String()), " ")
 		assert.Contains(t, flat, "identifies a dry run's refused preview of this plan, which no run executes; pin the plan's own fingerprint, "+report.Fingerprint)
 		assert.NotContains(t, flat, "changed since the plan was reviewed")
@@ -230,6 +244,6 @@ func TestWriteDesiredPreviewChecksThePinAndTheTable(t *testing.T) {
 
 	var out strings.Builder
 	additive := reports["a plan that drops nothing"]
-	require.NoError(t, (&MigrateCmd{ExpectFingerprint: additive.Fingerprint}).writeDesiredPreview(&out, additive))
+	require.NoError(t, (&MigrateCmd{ExpectFingerprint: additive.Fingerprint}).writeDesiredPreview(&out, additive, false))
 	assert.Contains(t, out.String(), "fingerprint:\n  "+additive.Fingerprint, "a pin for the plan previews it")
 }

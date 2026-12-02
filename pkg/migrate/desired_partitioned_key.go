@@ -23,7 +23,7 @@ import (
 //
 // A plan with no partitioned key build is admitted without a read. The
 // result, the boolean, and the error mean what they mean for
-// [AdmitPlanCopySwapPartitioning]: the boolean is true when the plan is
+// [AdmitPlanCopySwapPreflight]: the boolean is true when the plan is
 // admitted, and a refusal is a refused result carrying the plan, naming the
 // planned statement the build refused. A host that plans through the library
 // calls it with a pool from pkg/dbconn.

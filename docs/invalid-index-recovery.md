@@ -206,7 +206,8 @@ state's section below before removing anything.
 
 A partitioned table's index build differs once the rows are corrected. Each partition's
 index is built under a name of its own, and when the run proved the failed build's
-invalid index its own, the verdict names it and the partition whose rows broke it. Correct
+invalid index its own, the verdict names it and the partition whose rows broke it, in
+`partitioned_index_fault` (`index`, `partition`, and `resumable: true`). Correct
 the rows, then run the same statement again: the rerun is not refused, it proves that index
 abandoned, drops it, builds it again, and resumes from the partitions already done.
 Dropping it first with `DROP INDEX CONCURRENTLY` also works. Partitions are built one at a

@@ -32,6 +32,10 @@ const (
 	// conflict under its operators. Its operators define the conflict, which
 	// no plain comparison reproduces, so it carries no finder.
 	RowRuleExclusion
+	// RowRuleTypeFit is a column retyped to a type that bounds its values:
+	// PostgreSQL converts every row, and the change fails on the first value
+	// the new type cannot hold. StepTypeFit reads it.
+	RowRuleTypeFit
 )
 
 // RowTable is the table whose existing rows a step checks.
@@ -53,8 +57,11 @@ type RowCheck struct {
 	// Constraint names the constraint or index the step adds or validates,
 	// empty for a SET NOT NULL or a definition that names none.
 	Constraint string
-	// Column is the column a NOT NULL rule covers.
+	// Column is the column a NOT NULL or type-fit rule covers.
 	Column string
+	// Type is the type a type-fit rule converts the column to, as SQL spells
+	// it: varchar(4), numeric(10, 2), integer.
+	Type string
 	// Parent is the table a foreign key references, quoted, and qualified
 	// whenever its schema is known.
 	Parent string

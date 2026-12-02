@@ -2,9 +2,12 @@ package cli_test
 
 import (
 	"bytes"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/block/pg-sprite/internal/cli"
 )
@@ -67,17 +70,52 @@ func TestMainReportsUsageAndErrorOnStderr(t *testing.T) {
 	assert.Contains(t, stderr.String(), "pg-sprite: error: unknown flag --no-such-flag")
 }
 
-// risky.sql carries one error-severity finding, so lint returns an error
-// after parsing succeeded: an operational failure, exit 1, reported on stderr.
+// The command line parses, but the script it names does not: lint returns
+// an input error after kong is done, exit 1, reported on stderr.
 func TestMainMapsARunErrorToExitOneWithTheErrorOnStderr(t *testing.T) {
 	clearFlagEnv(t)
+	path := filepath.Join(t.TempDir(), "bad.sql")
+	require.NoError(t, os.WriteFile(path, []byte("CREATE TABEL t (id int);\n"), 0o600))
 	var stdout, stderr bytes.Buffer
 
-	code := cli.Main([]string{"lint", "--json", "../../demo/risky.sql"}, "test", &stdout, &stderr)
+	code := cli.Main([]string{"lint", "--json", path}, "test", &stdout, &stderr)
 
 	assert.Equal(t, 1, code)
-	assert.Contains(t, stderr.String(), "pg-sprite: error: lint found errors: 1")
+	assert.Contains(t, stderr.String(), "pg-sprite: error: parse script:")
 	assert.NotContains(t, stderr.String(), "Usage:", "a run error is not a usage error")
+}
+
+// A CI gate must tell a statement pg-sprite would refuse from a broken job:
+// lint exits 2 for error-severity findings, the refusal code every command
+// shares, with no error line (the report already names the findings), and
+// exits 1 for a file that does not exist. risky.sql carries one
+// error-severity finding.
+func TestMainLintExitCodes(t *testing.T) {
+	clearFlagEnv(t)
+	dir := t.TempDir()
+	clean := filepath.Join(dir, "ok.sql")
+	require.NoError(t, os.WriteFile(clean,
+		[]byte("CREATE INDEX CONCURRENTLY orders_user_id_idx ON orders (user_id);\n"), 0o600))
+	tests := []struct {
+		name       string
+		path       string
+		wantCode   int
+		wantStderr bool
+	}{
+		{name: "refused", path: "../../demo/risky.sql", wantCode: 2},
+		{name: "missing file", path: filepath.Join(dir, "nope.sql"), wantCode: 1, wantStderr: true},
+		{name: "clean", path: clean, wantCode: 0},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var stdout, stderr bytes.Buffer
+
+			code := cli.Main([]string{"lint", "--json", tt.path}, "test", &stdout, &stderr)
+
+			assert.Equal(t, tt.wantCode, code)
+			assert.Equal(t, tt.wantStderr, stderr.Len() > 0, stderr.String())
+		})
+	}
 }
 
 // --help and --version end inside kong's parse; Main returns 0 for both

@@ -11,6 +11,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -36,9 +37,10 @@ var ErrCreateOwnerNotFound = errors.New("create owner role not found")
 // case the create fails with the server's own insufficient-privilege
 // error rather than a typed refusal.
 type CreationRole struct {
-	role   string
-	owner  string
-	schema string
+	role        string
+	owner       string
+	schema      string
+	tableOwners []string
 }
 
 // Role returns the connected role the checks ran as — the identity whose
@@ -55,6 +57,13 @@ func (c CreationRole) SetsRole() bool { return c.owner != c.role }
 
 // Schema returns the resolved schema the access was verified in.
 func (c CreationRole) Schema() string { return c.schema }
+
+// SchemaTableOwners returns the roles that own the schema's existing
+// ordinary and partitioned tables, sorted and without duplicates, as of the
+// check. A caller compares it with Owner to tell an operator that a created
+// table will be owned by a role none of its neighbors use, which leaves it
+// outside the grants the application's roles follow.
+func (c CreationRole) SchemaTableOwners() []string { return slices.Clone(c.tableOwners) }
 
 // CheckCreatePrivileges verifies the connected role can create a table in
 // the schema (the session's creation schema, current_schema(), when schema
@@ -101,16 +110,20 @@ func CheckCreatePrivilegesAs(ctx context.Context, pool *pgxpool.Pool, schema, ow
 		       COALESCE(pg_catalog.has_schema_privilege(CASE WHEN $2 OPERATOR(pg_catalog.=) '' THEN current_user::pg_catalog.regrole::pg_catalog.oid ELSE (SELECT oid FROM pg_catalog.pg_roles WHERE rolname OPERATOR(pg_catalog.=) $2) END, n.oid, 'USAGE'), false),
 		       COALESCE(pg_catalog.has_schema_privilege(CASE WHEN $2 OPERATOR(pg_catalog.=) '' THEN current_user::pg_catalog.regrole::pg_catalog.oid ELSE (SELECT oid FROM pg_catalog.pg_roles WHERE rolname OPERATOR(pg_catalog.=) $2) END, n.oid, 'CREATE'), false),
 		       CASE WHEN $2 OPERATOR(pg_catalog.=) '' OR $2 OPERATOR(pg_catalog.=) current_user THEN false
-		            ELSE COALESCE(` + ownerPrivilegedFor("(SELECT oid FROM pg_catalog.pg_roles WHERE rolname OPERATOR(pg_catalog.=) $2)") + `, false) END
+		            ELSE COALESCE(` + ownerPrivilegedFor("(SELECT oid FROM pg_catalog.pg_roles WHERE rolname OPERATOR(pg_catalog.=) $2)") + `, false) END,
+		       ARRAY(SELECT DISTINCT pg_catalog.pg_get_userbyid(c.relowner)::pg_catalog.text
+		             FROM pg_catalog.pg_class c
+		             WHERE c.relnamespace OPERATOR(pg_catalog.=) n.oid AND c.relkind OPERATOR(pg_catalog.=) ANY (ARRAY['r', 'p']::pg_catalog."char"[]))
 		FROM (SELECT CASE WHEN $1 OPERATOR(pg_catalog.=) '' THEN pg_catalog.current_schema() ELSE $1 END AS nspname) s
 		LEFT JOIN pg_catalog.pg_namespace n ON n.nspname OPERATOR(pg_catalog.=) s.nspname`
 	var targetSchema *string
 	var schemaExists, ownerExists, ownerMember, canConnect, schemaUsage, schemaCreate, ownerPrivileged bool
 	var versionNum int
 	var role, database string
+	var tableOwners []string
 	if err := pool.QueryRow(ctx, q, schema, owner).Scan(
 		&targetSchema, &schemaExists, &role, &database,
-		&versionNum, &ownerExists, &ownerMember, &canConnect, &schemaUsage, &schemaCreate, &ownerPrivileged); err != nil {
+		&versionNum, &ownerExists, &ownerMember, &canConnect, &schemaUsage, &schemaCreate, &ownerPrivileged, &tableOwners); err != nil {
 		return CreationRole{}, fmt.Errorf("gather create access facts for schema %q: %w", schema, err)
 	}
 	if targetSchema == nil {
@@ -169,7 +182,10 @@ func CheckCreatePrivilegesAs(ctx context.Context, pool *pgxpool.Pool, schema, ow
 			return CreationRole{}, err
 		}
 	}
-	return CreationRole{role: role, owner: createRole, schema: *targetSchema}, nil
+	// Sorted here rather than by the query's ORDER BY, whose order follows
+	// the database's collation.
+	slices.Sort(tableOwners)
+	return CreationRole{role: role, owner: createRole, schema: *targetSchema, tableOwners: tableOwners}, nil
 }
 
 // privilegedCreateOwnerRemedy is the create path's refusal for a create owner

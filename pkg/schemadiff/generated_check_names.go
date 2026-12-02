@@ -163,7 +163,8 @@ func nextGeneratedCheckName(name string, taken map[string]bool) (string, error) 
 // sameCheck reports whether a live constraint is a check constraint with
 // the desired check's definition, as printed or as one of its replays. A
 // live check left NOT VALID matches on its definition without the suffix,
-// so the diff validates it instead of dropping and re-adding it.
+// so the diff validates it, or keeps it when the file declares it NOT
+// VALID, instead of dropping and re-adding it.
 func sameCheck(live, desired Constraint) bool {
 	if !isCheckConstraint(live) {
 		return false

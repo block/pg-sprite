@@ -10,6 +10,7 @@ import (
 
 	"github.com/block/pg-sprite/pkg/executor"
 	"github.com/block/pg-sprite/pkg/plan"
+	"github.com/block/pg-sprite/pkg/planner"
 	"github.com/block/pg-sprite/pkg/preflight"
 	"github.com/block/pg-sprite/pkg/schemachange"
 	"github.com/block/pg-sprite/pkg/schemadiff"
@@ -121,7 +122,9 @@ func deriveRefusalKeys() (keys []classifiedKey, admitted []string) {
 	for _, s := range siteRefusals() {
 		keys = append(keys, classifiedKey{"site:" + s.site, s.refusal, true})
 	}
-	keys = append(keys, classifiedKey{"route", plan.RouteRefusal(), true})
+	for _, reason := range planner.Reasons() {
+		keys = append(keys, classifiedKey{"route:" + string(reason), plan.RouteRefusal(reason), true})
+	}
 	keys = append(keys, classifiedKey{"row-security-review", plan.RowSecurityReviewRefusal(), true})
 	return keys, admitted
 }
@@ -153,6 +156,7 @@ func TestRefusalRegistryIsComplete(t *testing.T) {
 		"gate:CREATE INDEX/concurrent=false", "gate:CREATE INDEX/concurrent=true",
 		"gate:ALTER INDEX RENAME/concurrent=false", "gate:ALTER INDEX RENAME/concurrent=true",
 		"gate:ALTER TYPE ADD VALUE/concurrent=false", "gate:ALTER TYPE ADD VALUE/concurrent=true",
+		"gate:CREATE TYPE AS ENUM/concurrent=false", "gate:CREATE TYPE AS ENUM/concurrent=true",
 		"desired-file:disallowed CREATE TABLE", "desired-file:disallowed CREATE INDEX",
 	}, admitted, "only the admitted kinds may leave the gate and the desired file unclassified")
 	for _, sentinel := range []string{
@@ -173,6 +177,7 @@ func TestRefusalRegistryIsComplete(t *testing.T) {
 		"gate:" + statement.KindOther.String() + "/concurrent=false",
 		"site:plan-incoherent",
 		"site:copy-and-swap-not-enabled",
+		"site:backend-unavailable/add-column-probe-locked",
 	} {
 		assert.True(t, hasKey(keys, sentinel), "sentinel key %q missing from the walk", sentinel)
 	}

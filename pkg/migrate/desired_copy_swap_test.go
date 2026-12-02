@@ -67,6 +67,36 @@ func TestAdmitCopySwap(t *testing.T) {
 	})
 }
 
+// A desired-state dry run's copy-and-swap admission reads the database only
+// where the run's does: a wholly native plan is admitted without a read,
+// and a routed plan under a policy that keeps the route closed is refused
+// whole, with the run's result, before the preflight reads anything.
+func TestAdmitPlanCopySwapPreflightReadsNothingTheRunDoesNotRead(t *testing.T) {
+	t.Run("a native plan is admitted without a read", func(t *testing.T) {
+		report := plan.Report{Schema: "billing", Table: "orders", Statements: []plan.Statement{
+			{SQL: "ALTER TABLE billing.orders ADD COLUMN note text", Backend: router.BackendNative},
+		}}
+		refused, admitted, err := AdmitPlanCopySwapPreflight(t.Context(), nil, report, Options{})
+		require.NoError(t, err)
+		assert.True(t, admitted)
+		assert.Zero(t, refused)
+	})
+
+	t.Run("a routed plan under the closed route is refused as the run refuses it", func(t *testing.T) {
+		report := plan.Report{Schema: "billing", Table: "orders", Statements: []plan.Statement{
+			{SQL: "ALTER TABLE billing.orders ADD COLUMN note text", Backend: router.BackendNative},
+			{SQL: "ALTER TABLE billing.orders ALTER COLUMN id TYPE bigint", Backend: router.BackendCopyAndSwap},
+		}}
+		dryRun, admitted, err := AdmitPlanCopySwapPreflight(t.Context(), nil, report, Options{})
+		require.NoError(t, err)
+		assert.False(t, admitted)
+		run, _, err := admitCopySwap(t.Context(), nil, report, Options{})
+		require.NoError(t, err)
+		assert.Equal(t, run, dryRun)
+		assert.Equal(t, verdict.CauseCopyAndSwapNotEnabled, dryRun.Cause)
+	})
+}
+
 // ledgerRetype is a plan whose one statement the router sends to
 // copy-and-swap, for the shape refusal tests below.
 func ledgerRetype() plan.Report {

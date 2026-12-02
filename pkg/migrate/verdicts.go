@@ -56,7 +56,7 @@ func Gate(st statement.Statement) (verdict.Verdict, bool) {
 		v.Detail = "migrate changes an existing table; to converge a table onto a desired-state CREATE TABLE, " +
 			"use the declarative front door — diff the desired schema against the live database"
 	default:
-		v.Detail = "only ALTER TABLE, CREATE INDEX, ALTER INDEX ... RENAME TO, and ALTER TYPE ... ADD VALUE statements are supported by the imperative front door"
+		v.Detail = "only ALTER TABLE, CREATE INDEX, ALTER INDEX ... RENAME TO, ALTER TYPE ... ADD VALUE, and CREATE TYPE ... AS ENUM statements are supported by the imperative front door"
 	}
 	return v, true
 }
@@ -172,14 +172,17 @@ func manualPath(g suggest.Guidance) string {
 // carrying path for it in this build. A column add the planner could not
 // prove in place is routed there only because its probe met a lock another
 // session held, so its detail says that and that planning again once the
-// lock is released may prove it, rather than that the table is rewritten.
+// lock is released may prove it, rather than that the table is rewritten,
+// and its refusal carries the typed cause an orchestrator retries on.
 func backendUnavailableVerdict(st statement.Statement, rs router.Statement) verdict.Verdict {
 	detail := fmt.Sprintf("the change requires the %s strategy, which does not carry this operation yet: "+
 		"PostgreSQL would rewrite the table under ACCESS EXCLUSIVE for the whole operation", rs.Backend)
+	refusal := backendUnavailableRefusal()
 	if d, ok := firstUnprovenAddColumn(rs.Decisions); ok {
 		detail = fmt.Sprintf("the planner could not prove that %s runs in place: its probe needed a lock another session held, "+
 			"and it does not wait for one, so the change would need the %s strategy, which does not carry this operation yet; "+
 			"plan the change again once the lock is released", d.Operation, rs.Backend)
+		refusal = addColumnProbeLockedRefusal()
 	}
 	constrained := firstConstrainedType(rs.Decisions)
 	if constrained != "" {
@@ -190,7 +193,7 @@ func backendUnavailableVerdict(st statement.Statement, rs router.Statement) verd
 		Table:           qualified(st),
 		Detail:          detail,
 		ConstrainedType: constrained,
-	}.WithRefusal(backendUnavailableRefusal())
+	}.WithRefusal(refusal)
 }
 
 // firstConstrainedType is the domain of the first decision that adds a
@@ -206,11 +209,12 @@ func firstConstrainedType(decisions []planner.Decision) string {
 }
 
 // firstUnprovenAddColumn returns the first column add the planner routed
-// to copy-and-swap without a proof, when nothing else in the statement is
-// routed there: with live facts, an unproven add is a probe that met a
-// lock it would not wait for, so planning again can route the statement
-// natively. A statement with another copy-and-swap operation stays
-// refused whatever the probe proves, so it gets the usual detail.
+// to copy-and-swap because its probe met a lock it would not wait for,
+// when every operation the statement routes there is such an add: planning
+// again once the lock is released can route the statement natively. A
+// statement with any other copy-and-swap operation, an unproven add whose
+// probe did not run among them, stays refused whatever a new plan proves,
+// so it gets the usual detail.
 func firstUnprovenAddColumn(decisions []planner.Decision) (planner.Decision, bool) {
 	var unproven planner.Decision
 	found := false
@@ -229,9 +233,9 @@ func firstUnprovenAddColumn(decisions []planner.Decision) (planner.Decision, boo
 }
 
 // isUnprovenAddColumn reports whether d adds a column the planner could
-// not prove is added in place.
+// not prove is added in place because the proof met another session's lock.
 func isUnprovenAddColumn(d planner.Decision) bool {
-	return d.Kind == statement.OpAddColumn && d.Unverified
+	return d.Kind == statement.OpAddColumn && d.ProbeLocked
 }
 
 // routeRefusalVerdict is the refusal for a statement the planner refused:
@@ -242,7 +246,7 @@ func routeRefusalVerdict(st statement.Statement, rs router.Statement) verdict.Ve
 		Statement: st.SQL(),
 		Table:     qualified(st),
 		Detail:    "the planner knows no safe path for this statement",
-	}.WithRefusal(plan.RouteRefusal())
+	}.WithRefusal(plan.RoutedRefusal(rs.Decisions))
 	d, ok := firstRefusedDecision(rs.Decisions)
 	if !ok {
 		return v
@@ -251,6 +255,7 @@ func routeRefusalVerdict(st statement.Statement, rs router.Statement) verdict.Ve
 	v.DependentViews = d.DependentViews
 	v.DependentPolicies = d.DependentPolicies
 	v.DependentTriggers = d.DependentTriggers
+	v.DependentRules = d.DependentRules
 	v.DependentPublications = d.DependentPublications
 	v.DependentGeneratedColumns = d.DependentGeneratedColumns
 	v.NotNullFromType = d.NotNullFromType
@@ -297,6 +302,12 @@ func refusedDecisionDetail(d planner.Decision) (string, bool) {
 	case planner.ReasonColumnLimit:
 		return fmt.Sprintf("%s adds a column to %s, and a dropped column keeps its number until the table is rebuilt; %s",
 			d.Operation, planner.ColumnLimitSubject(d.ColumnLimit), planner.ColumnLimitHelp(d.ColumnLimit)), true
+	case planner.ReasonTablespaceNotFound:
+		return fmt.Sprintf("%s names a tablespace the server does not have, and PostgreSQL refuses it; %s",
+			d.Operation, planner.TablespaceNotFoundHelp), true
+	case planner.ReasonTablespaceCreateDenied:
+		return fmt.Sprintf("%s names a tablespace the connected role holds no CREATE privilege on, and PostgreSQL refuses it; %s",
+			d.Operation, planner.TablespaceCreateDeniedHelp), true
 	case planner.ReasonCascadingDrop:
 		return fmt.Sprintf("%s uses CASCADE, which also drops the objects that depend on it, such as views, row-level security policies, or other tables' foreign keys, "+
 			"outside this statement's table; drop each dependent object explicitly, then resubmit without CASCADE, "+
@@ -327,6 +338,9 @@ func dependentDetail(d planner.Decision) (string, bool) {
 		return fmt.Sprintf("%s changes a column named by %s, and PostgreSQL refuses to retype or drop a column "+
 			"while a trigger's UPDATE OF list or WHEN condition names it; %s",
 			d.Operation, planner.DependentsPhrase("trigger", "triggers", d.DependentTriggers), d.DependentFix.Help("triggers")), true
+	case planner.ReasonDependentRule:
+		return fmt.Sprintf("%s changes a column read by %s, and PostgreSQL refuses to retype or drop a column while a rule reads it; %s",
+			d.Operation, planner.DependentsPhrase("rule", "rules", d.DependentRules), d.DependentFix.Help("rules")), true
 	case planner.ReasonDependentPublication:
 		return fmt.Sprintf("%s changes a column named by %s, and PostgreSQL refuses to retype or drop a column "+
 			"while a publication's column list or row filter names it; %s",
