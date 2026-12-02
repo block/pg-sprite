@@ -1,6 +1,7 @@
 package schemachange_test
 
 import (
+	"errors"
 	"fmt"
 	"testing"
 
@@ -100,7 +101,9 @@ const laterSaveCeiling = 16 << 20
 // A resume of a run stopped after its copy goes through the same check: the
 // source writes more WAL than the ceiling while nothing captures it, so a
 // resume under that ceiling is refused as resume-slot-backlog, carrying
-// the slot's figures, and the slot confirms nothing. A row stopped in
+// the slot's figures and what the stopped run leaves — its shadow, its
+// slot, which goes on retaining WAL, and its row in the phase the refusal
+// leaves it — and the slot confirms nothing. A row stopped in
 // catching_up or verifying is left as it was. A row stopped in cutover,
 // before its swap ran, is the one the refusal leaves changed: the run
 // writes it back to catching_up before it reads the slot, since the resume
@@ -139,6 +142,12 @@ func TestRunnerRefusesAResumeOverItsSlotBacklogFromEveryLaterSave(t *testing.T) 
 			assert.Equal(t, row.SlotName, backlog.Slot)
 			assert.Equal(t, int64(laterSaveCeiling), backlog.Ceiling)
 			assert.GreaterOrEqual(t, backlog.Unconfirmed, stopped.Unconfirmed.Bytes, "no stream confirmed anything after the filler")
+			standing, ok := errors.AsType[*schemachange.StandingRunError](err)
+			require.True(t, ok, "the refusal names what the stopped run leaves")
+			assert.Equal(t, schemachange.HoldReplicationSlot, standing.Hold)
+			assert.Equal(t, row.SlotName, standing.Slot)
+			assert.Equal(t, row.ShadowTable, standing.Shadow)
+			assert.Equal(t, refusedPhase, standing.Phase, "the row as the refusal leaves it")
 			refused, found, err := decode.InspectSlot(t.Context(), f.pool, row.SlotName)
 			require.NoError(t, err)
 			require.True(t, found)

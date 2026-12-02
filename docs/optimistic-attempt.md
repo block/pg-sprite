@@ -270,7 +270,8 @@ Per refusal, the operational move an orchestrator makes
 | `not-native-safe-budget-exceeded`, `cause: statement-budget` | Terminal today; not yet routed into copy-and-swap |
 | `not-native-safe-table-too-large` | Policy — an operator raises the threshold deliberately |
 | `insufficient-privileges` | Operator action — `detail` names the exact `GRANT` |
-| `destructive-change`, `plan-fingerprint-mismatch`, `backend-unavailable`, `copy-and-swap-refused` | Human decision — never auto-retried |
+| `backend-unavailable`, `cause: add-column-probe-locked` | Transient — a column add's proof met another session's lock; plan and run the same statement again once the lock is released |
+| `destructive-change`, `plan-fingerprint-mismatch`, `backend-unavailable` with no cause, `copy-and-swap-refused` | Human decision — never auto-retried |
 
 ## The size guard knob
 
@@ -393,6 +394,8 @@ against `sizeGuardApplies`):
 | `partition-key` | n/a — refused at plan time |
 | `not-null-without-default` | n/a — refused at plan time |
 | `column-limit` | n/a — refused at plan time |
+| `tablespace-not-found` | n/a — refused at plan time |
+| `tablespace-create-denied` | n/a — refused at plan time |
 | `cascading-drop` | n/a — refused at plan time |
 | `unsupported-operation` | n/a — refused at plan time |
 

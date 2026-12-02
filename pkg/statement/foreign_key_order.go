@@ -47,6 +47,17 @@ func (e *ForeignKeyCycleError) Unwrap() error { return ErrForeignKeyCycle }
 // references among the listed tables form a cycle, and with
 // ErrDuplicateNewTable when two entries declare the same table.
 func ForeignKeyOrder(tables []DesiredSchema) ([]DesiredSchema, error) {
+	return foreignKeyOrder(tables, DesiredSchema.ReferencedTables)
+}
+
+// ForeignKeyOrderIn is ForeignKeyOrder for tables that are all created in
+// schema: a foreign key that names schema itself, as REFERENCES
+// schema.table, orders its table as an unqualified reference does.
+func ForeignKeyOrderIn(schema string, tables []DesiredSchema) ([]DesiredSchema, error) {
+	return foreignKeyOrder(tables, func(ds DesiredSchema) []string { return ds.ReferencedTablesIn(schema) })
+}
+
+func foreignKeyOrder(tables []DesiredSchema, references func(DesiredSchema) []string) ([]DesiredSchema, error) {
 	byName := make(map[string]DesiredSchema, len(tables))
 	for _, ds := range tables {
 		if _, dup := byName[ds.Table()]; dup {
@@ -78,7 +89,7 @@ func ForeignKeyOrder(tables []DesiredSchema) ([]DesiredSchema, error) {
 		}
 		state[name] = visiting
 		stack = append(stack, name)
-		for _, ref := range byName[name].ReferencedTables() {
+		for _, ref := range references(byName[name]) {
 			if _, listed := byName[ref]; !listed {
 				continue
 			}

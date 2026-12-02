@@ -292,3 +292,24 @@ CREATE TABLE visits (
 	assert.False(t, ds.Partitioned())
 	assert.False(t, ds.PartitionOf())
 }
+
+// ColumnTypes lists each column type once, in declaration order: an array by
+// its element type, a qualified type with its schema, and a keyword type the
+// grammar qualifies with pg_catalog unqualified.
+func TestDesiredColumnTypes(t *testing.T) {
+	ds, err := ParseDesired(`CREATE TABLE shipments (
+		id bigint PRIMARY KEY,
+		ship_to addresses,
+		history addresses[],
+		status billing.ship_status,
+		note varchar(40)
+	);`)
+	require.NoError(t, err)
+
+	assert.Equal(t, []TypeName{
+		{Name: "int8"},
+		{Name: "addresses"},
+		{Schema: "billing", Name: "ship_status"},
+		{Name: "varchar"},
+	}, ds.ColumnTypes())
+}

@@ -70,28 +70,31 @@ func stringFieldsSetTo(opts migrate.Options, want string) []string {
 // another fails.
 func TestEveryAcknowledgementFlagMapsToARegistryEntry(t *testing.T) {
 	sentinels := map[string]error{
-		"force":             migrate.ErrForceNotSupported,
-		"accept-blocking":   migrate.ErrAcceptBlockingNotSupported,
-		"allow-destructive": migrate.ErrAllowDestructiveNotSupported,
-		"restart":           migrate.ErrRestartNotSupported,
-		"block-writes":      migrate.ErrBlockWritesNotSupported,
+		"force":                       migrate.ErrForceNotSupported,
+		"accept-blocking":             migrate.ErrAcceptBlockingNotSupported,
+		"allow-destructive":           migrate.ErrAllowDestructiveNotSupported,
+		"restart":                     migrate.ErrRestartNotSupported,
+		"block-writes":                migrate.ErrBlockWritesNotSupported,
+		"accept-default-write-window": migrate.ErrAcceptDefaultWriteWindowNotSupported,
 	}
 	// Every acknowledgement also refuses one that names another table with
 	// a sentinel of its own, so an embedder can tell which input to send
 	// back; TestEachMismatchHasItsOwnSentinel pins that each is distinct.
 	mismatches := map[string]error{
-		"force":             migrate.ErrForceMismatch,
-		"accept-blocking":   migrate.ErrAcceptBlockingMismatch,
-		"allow-destructive": migrate.ErrAllowDestructiveMismatch,
-		"restart":           migrate.ErrRestartMismatch,
-		"block-writes":      migrate.ErrBlockWritesMismatch,
+		"force":                       migrate.ErrForceMismatch,
+		"accept-blocking":             migrate.ErrAcceptBlockingMismatch,
+		"allow-destructive":           migrate.ErrAllowDestructiveMismatch,
+		"restart":                     migrate.ErrRestartMismatch,
+		"block-writes":                migrate.ErrBlockWritesMismatch,
+		"accept-default-write-window": migrate.ErrAcceptDefaultWriteWindowMismatch,
 	}
 	fields := map[string]string{
-		"force":             "Options.Force",
-		"accept-blocking":   "Options.AcceptBlocking",
-		"allow-destructive": "Options.AllowDestructive",
-		"restart":           "CopySwapOptions.Restart",
-		"block-writes":      "CopySwapOptions.BlockWrites",
+		"force":                       "Options.Force",
+		"accept-blocking":             "Options.AcceptBlocking",
+		"allow-destructive":           "Options.AllowDestructive",
+		"restart":                     "CopySwapOptions.Restart",
+		"block-writes":                "CopySwapOptions.BlockWrites",
+		"accept-default-write-window": "Options.AcceptDefaultWriteWindow",
 	}
 	// Every migrate flag that is not a typed acknowledgement: none of them
 	// accepts a loss for one table.

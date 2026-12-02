@@ -2,7 +2,9 @@ package migrate
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
@@ -27,6 +29,66 @@ func AdmitDetachPartition(ctx context.Context, pool *pgxpool.Pool, st statement.
 		}
 		return nil
 	})
+}
+
+// PreviewDetachPartition is the dry run's reading of what a DETACH
+// PARTITION ... CONCURRENTLY step [Run] executes finds before it runs
+// anything (executor.PreviewDetachPartition), for steps
+// [AdmitDetachPartition] admitted on the table schema.table under the
+// brief budget b. It returns the steps the run executes: a partition left
+// detach-pending is finished with its DETACH PARTITION ... FINALIZE in
+// place of the statement. While another partition of the table is
+// detach-pending the run fails before anything executes, and so does the
+// preview: it returns the failed verdict [Run] returns, code
+// partition-detach-pending, with its error. A partition already a table of
+// its own leaves the steps unchanged. Every other step is returned as it
+// is.
+func PreviewDetachPartition(ctx context.Context, pool *pgxpool.Pool, st statement.Statement, schema, table string,
+	steps []string, b executor.Budget) ([]string, verdict.Verdict, error) {
+	runs := slices.Clone(steps)
+	for i, sql := range steps {
+		finalize, err := executor.PreviewDetachPartition(ctx, pool, schema, table, sql, b)
+		if errors.Is(err, executor.ErrPartitionDetachPending) {
+			v, runErr := detachPendingVerdict(st, schema, steps, i, err)
+			return nil, v, runErr
+		}
+		if err != nil {
+			return nil, verdict.Verdict{}, fmt.Errorf("preview detach on %s.%s: %w", schema, table, err)
+		}
+		if finalize != "" {
+			runs[i] = finalize
+		}
+	}
+	return runs, verdict.Verdict{}, nil
+}
+
+// detachPendingVerdict is the failed verdict [Run] returns, with its error,
+// when step i of steps stops on another partition's pending detach before
+// anything executes: the step is reported as [Run] reports it, with the
+// statement and its steps qualified by schema as [Run] qualifies them.
+func detachPendingVerdict(st statement.Statement, schema string, steps []string, i int, err error) (verdict.Verdict, error) {
+	target := st
+	if st.Schema() == "" && st.Table() != "" {
+		resolved, resolveErr := resolveForVerdict(st, schema)
+		if resolveErr != nil {
+			return verdict.Verdict{}, resolveErr
+		}
+		target = resolved
+		qualifiedSteps, qualifyErr := qualifySteps(steps, schema)
+		if qualifyErr != nil {
+			return verdict.Verdict{}, qualifyErr
+		}
+		steps = qualifiedSteps
+	}
+	stepErr := &executor.SequenceStepError{
+		Step:  i + 1,
+		Total: len(steps),
+		Kind:  executor.StepDetachPartition,
+		SQL:   steps[i],
+		Err:   err,
+	}
+	return failureVerdict(target, stepErr, executor.SequenceReport{}, false),
+		fmt.Errorf("preview schema change on %s: %w", qualified(target), stepErr)
 }
 
 // describeDetach sets the executed verdict's detail for a run whose steps

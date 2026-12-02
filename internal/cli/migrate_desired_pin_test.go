@@ -39,7 +39,7 @@ func desiredReport(destructive bool) plan.Report {
 func TestDiffTextPrintsTheFingerprint(t *testing.T) {
 	report := desiredReport(true)
 	var out strings.Builder
-	require.NoError(t, writeDiffText(&out, palette{}, report, nil))
+	require.NoError(t, writeDiffText(&out, palette{}, report, diffFraming{}))
 	assert.Contains(t, out.String(), "plan:\n  app.orders — 2 statements, 0 steps to run, 0 refused\n\nfingerprint:\n  "+report.Fingerprint+"\n\ndiff:\n")
 }
 
@@ -50,7 +50,7 @@ func TestDiffTextPrintsThePinnableFingerprintOfARefusedPreview(t *testing.T) {
 	preview, pinnable := (&MigrateCmd{}).previewDesiredPlan(report)
 	require.Equal(t, report.Fingerprint, pinnable)
 	var out strings.Builder
-	require.NoError(t, writeDiffText(&out, palette{}, preview, nil))
+	require.NoError(t, writeDiffText(&out, palette{}, preview, diffFraming{}))
 	assert.Contains(t, out.String(), "fingerprint:\n  "+report.Fingerprint+"\n")
 	assert.NotContains(t, out.String(), preview.Fingerprint)
 }
@@ -122,6 +122,20 @@ func TestWriteDesiredPreviewNamesTheWayThrough(t *testing.T) {
 		assert.NotContains(t, out.String(), "pinnable_fingerprint")
 		assert.Contains(t, out.String(), report.Fingerprint)
 	}
+}
+
+// A desired-state dry run's text preview says the dry run executed nothing,
+// and points at the run of the same file, pinned to the plan it previewed.
+func TestWriteDesiredPreviewPointsAtTheRun(t *testing.T) {
+	report := desiredReport(false)
+	report.Statements[0].ExecSQL = []string{report.Statements[0].SQL}
+	report.Statements[0].Backend = router.BackendNative
+	report.Fingerprint = report.ComputeFingerprint()
+
+	var out strings.Builder
+	require.NoError(t, (&MigrateCmd{Desired: "schema/orders.sql", Schema: "app"}).writeDesiredPreview(&out, report, false))
+	assert.Contains(t, out.String(), "dry-run:\n  nothing was executed\n")
+	assert.Contains(t, out.String(), "apply:\n  pg-sprite migrate --schema app --desired schema/orders.sql --expect-fingerprint "+report.Fingerprint+"\n")
 }
 
 // A destructive plan the pin and the acknowledgement cannot unlock is
@@ -208,7 +222,7 @@ func TestWriteDesiredPreviewChecksThePinAndTheTable(t *testing.T) {
 			assert.Contains(t, text.String(), "refused ("+string(verdict.ReasonPlanFingerprintMismatch)+")")
 			assert.Contains(t, text.String(), "is not the pinned plan (fingerprint sha256:older)")
 			assert.Contains(t, text.String(), report.Fingerprint)
-			assert.NotContains(t, text.String(), "diff:", "a stale pin previews no plan")
+			assert.NotContains(t, text.String(), "dry-run:", "a stale pin previews no plan")
 
 			var js strings.Builder
 			c.JSON = true
