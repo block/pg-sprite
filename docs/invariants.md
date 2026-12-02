@@ -2335,7 +2335,7 @@ empty plan carries the advisory and the unchanged fingerprint.
 
 `stop` / `start` / `cutover` / `cancel` are stored durably and reconciled to completion or
 explicit failure; they are never dropped on a crash, and never retried unboundedly without fresh
-operator intent. *Source:* SchemaBot `docs/grpc-control-edge-cases.md`.
+operator intent. *Source:* SchemaBot `docs/design/grpc-control-edge-cases.md`.
 
 ### OC-4 — TOCTOU discipline on all async state
 
@@ -2349,7 +2349,7 @@ AGENTS.md ("TOCTOU review").
 
 The engine's schema-change identifier is an **opaque external ID** to any orchestrator; the
 orchestrator's user-facing identifier is never routed to the engine. Every engine API takes
-exactly one of them, by name. *Source:* SchemaBot `docs/grpc-control-edge-cases.md`
+exactly one of them, by name. *Source:* SchemaBot `docs/design/grpc-control-edge-cases.md`
 ("Remote apply ID invariant").
 
 ### OC-6 — Shared interfaces stay engine-agnostic
