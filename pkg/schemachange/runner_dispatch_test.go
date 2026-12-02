@@ -30,9 +30,10 @@ func resumableShadow() (BuiltShadow, checkpoint.Checkpoint, Proof) {
 
 // A resume blames the source only when the shadow under the derived name
 // is still the row's: a source altered, re-described, or dropped and
-// created again with the same shape is resume-source-changed and names
-// what the run leaves; a changed shadow, or both fingerprints moved, is
-// the row's mismatch; an unchanged shadow and source resume.
+// created again with the same shape is resume-source-changed; a changed
+// shadow, or both fingerprints moved, is the row's mismatch; either names
+// what the run leaves, since the row names the shadow under the derived
+// name; an unchanged shadow and source resume.
 func TestCheckRowDescribesClassifiesWhoChanged(t *testing.T) {
 	for name, tc := range map[string]struct {
 		change func(*BuiltShadow)
@@ -64,12 +65,39 @@ func TestCheckRowDescribesClassifiesWhoChanged(t *testing.T) {
 			}
 			assert.Equal(t, tc.want, RefusalCauseOf(err))
 			standing, ok := errors.AsType[*StandingRunError](err)
-			assert.Equal(t, tc.want == CauseResumeSourceChanged, ok, "only a changed source names what the run leaves")
-			if ok {
-				assert.Equal(t, HoldReplicationSlot, standing.Hold)
-			}
+			require.True(t, ok, "the refusal names what the run leaves")
+			assert.Equal(t, HoldReplicationSlot, standing.Hold)
+			assert.Equal(t, cp.ShadowTable, standing.Shadow)
 		})
 	}
+}
+
+// A row naming a shadow other than the one under the derived name is the
+// row's mismatch and names nothing the run leaves: the shadow it records
+// is not the one a restart or a discard of the table drops.
+func TestCheckRowDescribesNamesNothingForAnotherShadow(t *testing.T) {
+	built, cp, row := resumableShadow()
+	cp.ShadowTable = "_pgsprite_c200_other"
+	err := checkRowDescribes(cp, row, built)
+	assert.Equal(t, CauseResumeRowMismatch, RefusalCauseOf(err))
+	_, ok := errors.AsType[*StandingRunError](err)
+	assert.False(t, ok)
+}
+
+// A row whose proof differs from the re-derived one in its conversion
+// fingerprint alone is the copy's drift, which a resume goes on past once
+// the change is undone, and names what the run leaves meanwhile.
+func TestCheckRowDescribesNamesWhatAConversionDriftLeaves(t *testing.T) {
+	built, cp, _ := resumableShadow()
+	built.conversions = map[string]string{"amount": "amount * 100"}
+	built.conversionFingerprint = "sha256:now"
+	row := built.Proof()
+	row.ConversionFingerprint = "sha256:build"
+	err := checkRowDescribes(cp, row, built)
+	assert.Equal(t, CauseCopyConversionDrift, RefusalCauseOf(err))
+	standing, ok := errors.AsType[*StandingRunError](err)
+	require.True(t, ok, "the refusal names what the run leaves")
+	assert.Equal(t, HoldReplicationSlot, standing.Hold)
 }
 
 // convertingProof is the proof of a shadow that retypes qty through a USING

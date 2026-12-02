@@ -381,7 +381,7 @@ func TestReasonAndCauseTokensAreFlat(t *testing.T) {
 		string(CauseSlotLagStreamBehind), string(CauseSlotLagWALRetained),
 		string(CauseSlotLagWALRetainedHardLimit),
 		string(CauseChangedForeignKey), string(CauseColumnFirstForeignKey), string(CauseUndeclarableForeignKey),
-		string(CausePinnedRefusedPreview),
+		string(CausePinnedRefusedPreview), string(CauseAddColumnProbeLocked),
 	}
 	for _, r := range Reasons() {
 		toks = append(toks, string(r))

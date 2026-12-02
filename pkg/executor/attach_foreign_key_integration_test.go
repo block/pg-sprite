@@ -2,6 +2,8 @@ package executor
 
 import (
 	"context"
+	"maps"
+	"slices"
 
 	"testing"
 
@@ -257,9 +259,51 @@ func TestEnsureAttachForeignKeysRefusesTwoParentForeignKeysOfOneDefinition(t *te
 }
 
 // Every refusal runs before the first ADD: a parent whose second foreign key
-// has an ON DELETE column list is refused before its first, supported one is
-// added and validated, a scan the attach could not use.
+// references a partitioned table is refused before its first, supported one
+// is added and validated, a scan the attach could not use.
 func TestEnsureAttachForeignKeysRefusesBeforeBuildingAnEarlierOne(t *testing.T) {
+	withAttachProofServer(t, func(t *testing.T, newFixture func(t *testing.T) attachProofFixture) {
+		f := newFixture(t)
+		f.exec(t, `
+			CREATE TABLE %[1]s.accounts (
+				id bigint PRIMARY KEY
+			);
+			CREATE TABLE %[1]s.ledgers (
+				id bigint NOT NULL,
+				region int NOT NULL,
+				PRIMARY KEY (id, region)
+			) PARTITION BY LIST (region);
+			CREATE TABLE %[1]s.ledgers_1 PARTITION OF %[1]s.ledgers FOR VALUES IN (1);
+			CREATE TABLE %[1]s.cards (
+				id bigint NOT NULL,
+				issued date NOT NULL,
+				account_id bigint,
+				ledger_id bigint,
+				ledger_region int,
+				CONSTRAINT cards_account_fk FOREIGN KEY (account_id) REFERENCES %[1]s.accounts (id),
+				CONSTRAINT cards_ledger_fk FOREIGN KEY (ledger_id, ledger_region) REFERENCES %[1]s.ledgers (id, region)
+			) PARTITION BY RANGE (issued);
+			CREATE TABLE %[1]s.cards_2027 (
+				id bigint NOT NULL,
+				issued date NOT NULL,
+				account_id bigint,
+				ledger_id bigint,
+				ledger_region int
+			)`)
+		_, err := ensureAttachForeignKeys(t.Context(), f.pool, f.parentOID(t, "cards"), f.standalone(t, "cards_2027"), attachProofTestBudget, nil)
+		require.ErrorIs(t, err, ErrPartitionedForeignKeyReferencedTable)
+		assert.Empty(t, f.tableFKs(t, "cards_2027"), "the refused foreign key is refused before the supported one is built and validated")
+	})
+}
+
+// From PostgreSQL 15 an ON DELETE SET NULL or SET DEFAULT can name the
+// columns it clears. The step gives the table the parent's column list by
+// column name: here the table declares its columns in another order, so
+// account_id is the table's column 1 and the parent's column 3, and a list
+// copied by number would name the table's id instead. The attach adopts the
+// table's foreign key, which it picks without comparing the list, and the
+// adopted foreign key clears account_id alone.
+func TestEnsureAttachForeignKeysGivesTheTableAnOnDeleteColumnList(t *testing.T) {
 	withAttachProofServer(t, func(t *testing.T, newFixture func(t *testing.T) attachProofFixture) {
 		f := newFixture(t)
 		if major := f.serverMajor(t); major < 15 {
@@ -267,25 +311,57 @@ func TestEnsureAttachForeignKeysRefusesBeforeBuildingAnEarlierOne(t *testing.T) 
 		}
 		f.exec(t, `
 			CREATE TABLE %[1]s.accounts (
-				id bigint PRIMARY KEY
+				id bigint NOT NULL,
+				region int NOT NULL,
+				PRIMARY KEY (id, region)
 			);
+			INSERT INTO %[1]s.accounts VALUES (1, 7);
 			CREATE TABLE %[1]s.cards (
 				id bigint NOT NULL,
 				issued date NOT NULL,
 				account_id bigint,
-				owner_id bigint,
-				CONSTRAINT cards_account_fk FOREIGN KEY (account_id) REFERENCES %[1]s.accounts (id),
-				CONSTRAINT cards_owner_fk FOREIGN KEY (owner_id) REFERENCES %[1]s.accounts (id) ON DELETE SET NULL (owner_id)
+				region int,
+				CONSTRAINT cards_account_fk FOREIGN KEY (account_id, region)
+					REFERENCES %[1]s.accounts (id, region) ON DELETE SET NULL (account_id)
 			) PARTITION BY RANGE (issued);
 			CREATE TABLE %[1]s.cards_2027 (
-				id bigint NOT NULL,
-				issued date NOT NULL,
 				account_id bigint,
-				owner_id bigint
-			)`)
-		_, err := ensureAttachForeignKeys(t.Context(), f.pool, f.parentOID(t, "cards"), f.standalone(t, "cards_2027"), attachProofTestBudget, nil)
-		require.ErrorIs(t, err, errAttachForeignKeyUnsupported)
-		assert.Empty(t, f.tableFKs(t, "cards_2027"), "the unsupported foreign key is refused before the supported one is built and validated")
+				region int,
+				id bigint NOT NULL,
+				issued date NOT NULL
+			);
+			INSERT INTO %[1]s.cards_2027 VALUES (1, 7, 100, '2027-03-01')`)
+		parent, table := f.parentOID(t, "cards"), f.standalone(t, "cards_2027")
+
+		var ran []string
+		results, err := ensureAttachForeignKeys(t.Context(), f.pool, parent, table, attachProofTestBudget,
+			func(_ progress.Operation, sql string) { ran = append(ran, sql) })
+		require.NoError(t, err)
+		require.Len(t, results, 1)
+		assert.Equal(t, leafFKAdded, results[0].action)
+		require.NotEmpty(t, ran)
+		assert.Contains(t, ran[0], `ON DELETE SET NULL ("account_id")`)
+
+		// The online attach's check before the ATTACH reads the table's
+		// foreign key, column list included, as the one the attach adopts.
+		rep, err := f.attachOnlineTo(t, "cards", f.pool, `ALTER TABLE %[1]s.cards
+			ATTACH PARTITION %[1]s.cards_2027
+			FOR VALUES FROM ('2027-01-01') TO ('2028-01-01')`, attachFlowOptions, RunStep{})
+		require.NoError(t, err)
+		require.True(t, rep.Attached)
+		assert.Contains(t, rep.Steps, AttachPartitionStep{Kind: AttachPartitionStepForeignKey, Name: "cards_account_fk", Action: "found"})
+		after := f.tableFKs(t, "cards_2027")
+		require.Len(t, after, 1, "the attach created no foreign key of its own")
+		assert.Equal(t, tableFK{oid: results[0].constraintOID, validated: true, adopted: true}, after[results[0].constraint])
+
+		f.exec(t, `DELETE FROM %[1]s.accounts WHERE id = 1`)
+		var accountID *int64
+		var region *int
+		require.NoError(t, f.pool.QueryRow(t.Context(), "SELECT account_id, region FROM "+
+			pgx.Identifier{f.schema, "cards_2027"}.Sanitize()).Scan(&accountID, &region))
+		assert.Nil(t, accountID, "the delete clears account_id")
+		require.NotNil(t, region)
+		assert.Equal(t, 7, *region, "and leaves region, which the list does not name")
 	})
 }
 
@@ -378,32 +454,75 @@ func TestEnsureAttachForeignKeysOnANotValidAndANotEnforcedParentForeignKey(t *te
 // not the standalone table the step works on.
 func TestEnsureAttachForeignKeysRefusesAForeignKeyItCannotGive(t *testing.T) {
 	withAttachProofServer(t, func(t *testing.T, newFixture func(t *testing.T) attachProofFixture) {
-		// ON DELETE SET NULL takes a column list from PostgreSQL 15. The
-		// leaf step does not render one.
-		t.Run("an ON DELETE column list", func(t *testing.T) {
+		// The attach picks the table's foreign key to adopt without
+		// comparing the ON DELETE column list (PostgreSQL 15), so two parent
+		// foreign keys that differ only in it are one definition to it: it
+		// would adopt the table's foreign key for one of them only.
+		t.Run("two foreign keys that differ only in their ON DELETE column list", func(t *testing.T) {
 			f := newFixture(t)
 			if major := f.serverMajor(t); major < 15 {
 				t.Skipf("PostgreSQL %d has no ON DELETE column list", major)
 			}
 			f.exec(t, `
 				CREATE TABLE %[1]s.accounts (
-					id bigint PRIMARY KEY
+					id bigint NOT NULL,
+					region int NOT NULL,
+					PRIMARY KEY (id, region)
 				);
 				CREATE TABLE %[1]s.cards (
 					id bigint NOT NULL,
 					issued date NOT NULL,
 					account_id bigint,
-					CONSTRAINT cards_account_fk FOREIGN KEY (account_id)
-						REFERENCES %[1]s.accounts (id) ON DELETE SET NULL (account_id)
+					region int,
+					CONSTRAINT cards_account_fk FOREIGN KEY (account_id, region)
+						REFERENCES %[1]s.accounts (id, region) ON DELETE SET NULL (account_id),
+					CONSTRAINT cards_region_fk FOREIGN KEY (account_id, region)
+						REFERENCES %[1]s.accounts (id, region) ON DELETE SET NULL (region)
 				) PARTITION BY RANGE (issued);
 				CREATE TABLE %[1]s.cards_2027 (
 					id bigint NOT NULL,
 					issued date NOT NULL,
-					account_id bigint
+					account_id bigint,
+					region int
 				)`)
 			_, err := ensureAttachForeignKeys(t.Context(), f.pool, f.parentOID(t, "cards"), f.standalone(t, "cards_2027"), attachProofTestBudget, nil)
-			require.ErrorIs(t, err, errAttachForeignKeyUnsupported)
+			require.ErrorIs(t, err, ErrPartitionedForeignKeyConflict)
 			assert.Empty(t, f.tableFKs(t, "cards_2027"))
+		})
+
+		// A foreign key the table already has that differs from the parent's
+		// only in its column list is one the attach could adopt in place of
+		// the one the step would add, so the step refuses it and adds nothing.
+		t.Run("a table foreign key that differs only in its ON DELETE column list", func(t *testing.T) {
+			f := newFixture(t)
+			if major := f.serverMajor(t); major < 15 {
+				t.Skipf("PostgreSQL %d has no ON DELETE column list", major)
+			}
+			f.exec(t, `
+				CREATE TABLE %[1]s.accounts (
+					id bigint NOT NULL,
+					region int NOT NULL,
+					PRIMARY KEY (id, region)
+				);
+				CREATE TABLE %[1]s.cards (
+					id bigint NOT NULL,
+					issued date NOT NULL,
+					account_id bigint,
+					region int,
+					CONSTRAINT cards_account_fk FOREIGN KEY (account_id, region)
+						REFERENCES %[1]s.accounts (id, region) ON DELETE SET NULL (account_id)
+				) PARTITION BY RANGE (issued);
+				CREATE TABLE %[1]s.cards_2027 (
+					id bigint NOT NULL,
+					issued date NOT NULL,
+					account_id bigint,
+					region int,
+					CONSTRAINT cards_2027_account_fk FOREIGN KEY (account_id, region)
+						REFERENCES %[1]s.accounts (id, region) ON DELETE SET NULL
+				)`)
+			_, err := ensureAttachForeignKeys(t.Context(), f.pool, f.parentOID(t, "cards"), f.standalone(t, "cards_2027"), attachProofTestBudget, nil)
+			require.ErrorIs(t, err, ErrPartitionedForeignKeyConflict)
+			assert.Equal(t, []string{"cards_2027_account_fk"}, slices.Collect(maps.Keys(f.tableFKs(t, "cards_2027"))))
 		})
 
 		// A foreign key to a partitioned table puts one more foreign key on

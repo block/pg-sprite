@@ -387,7 +387,23 @@ It stops at the first drop that fails and returns the slots sorted so far, and t
 at in `Failed`, beside the error. The drop takes the slot before the publication of the same
 name, so a slot whose publication is then refused as not the route's, or fails to drop, is gone
 and in `Dropped` as well as `Failed`, and the error (`decode.ErrSlotDroppedPublicationLeft`,
-joined with the publication's own error) names the publication left for the operator.
+joined with the publication's own error) names the publication left for the operator. A drop
+the server ran whose replication connection then fails to close is judged by the catalog on the
+store's pool, read once more if the first read fails: a slot no longer there is dropped like any
+other, publication and all, in `Dropped` with the close's error on `Unclosed`
+(`decode.ErrSlotDroppedConnectionNotClosed`), and the pass goes on; a slot of the name still
+there stops the pass at it, in `Failed` alone, publication kept.
+
+A host that calls `decode.DropSlot` or `decode.DropIdleSlot` itself reads the drop's outcome from
+the error:
+
+- `nil`: the slot and the publication of its name are gone.
+- `decode.ErrSlotDroppedConnectionNotClosed`: both are gone; only the drop's replication
+  connection failed to close, and the close's error is in the chain.
+- `decode.ErrSlotDroppedPublicationLeft`: the slot is gone; the publication the error names is
+  left.
+- Any other error: the publication is left, and the slot may be too. It is gone only when the
+  server ran the drop and its reply was lost, so a host that must know reads `decode.InspectSlot`.
 
 ```go
 // reapOrphans drops the engine's orphan slots in the database cfg names.
@@ -406,6 +422,11 @@ func reapOrphans(ctx context.Context, cfg dbconn.Config) error {
 		return nil // no schema change has run in this database, so it has no engine slots
 	}
 	// A pass that stopped still dropped what it lists, so log the report before the error.
+	for _, unclosed := range reaped.Unclosed {
+		// Dropped, publication and all; only the drop's connection failed to close.
+		slog.Warn("orphan slot dropped; its replication connection failed to close",
+			"slot", unclosed.Slot, "error", unclosed.Err)
+	}
 	slog.Info("reaped orphan slots",
 		"dropped", reaped.Dropped, "failed", reaped.Failed, "live", reaped.Live,
 		"active", reaped.Active, "foreign", reaped.Foreign,

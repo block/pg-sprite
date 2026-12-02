@@ -177,6 +177,12 @@ const (
 	// back before the parent's statement; every partition's foreign key
 	// stays, and a rerun decides each partition again.
 	CodePartitionedForeignKeyLeafChanged Code = "partitioned-foreign-key-leaf-changed"
+	// CodePartitionedForeignKeyDeadlocked: the server cancelled the parent's
+	// step as one side of a deadlock (SQLSTATE 40P01), against a
+	// transaction that read or wrote the referenced table and then wrote the
+	// partitioned table; the step rolled back, every partition's foreign key
+	// stays, and a rerun adopts them.
+	CodePartitionedForeignKeyDeadlocked Code = "partitioned-foreign-key-deadlocked"
 	// CodePartitionDetachPending: the partition tree holds a partition
 	// whose concurrent detach did not finish, so no index can be attached
 	// for it.
@@ -261,9 +267,6 @@ const (
 	// the online attach cannot give the table, such as an EXCLUDE
 	// constraint's or a DEFERRABLE key's; nothing was built for it.
 	CodeAttachPartitionIndexUnsupported Code = "attach-partition-index-unsupported"
-	// CodeAttachPartitionForeignKeyUnsupported: the parent has a foreign key the
-	// online attach cannot give the table; nothing was added for it.
-	CodeAttachPartitionForeignKeyUnsupported Code = "attach-partition-foreign-key-unsupported"
 	// CodeAttachPartitionUnderAnotherBound: the table is already a partition of the
 	// parent under a bound other than the statement's; it is left as it is.
 	CodeAttachPartitionUnderAnotherBound Code = "attach-partition-under-another-bound"
@@ -519,6 +522,7 @@ func Codes() []Code {
 		CodePartitionedForeignKeyNotValidSupported,
 		CodePartitionedForeignKeyUnsettled,
 		CodePartitionedForeignKeyLeafChanged,
+		CodePartitionedForeignKeyDeadlocked,
 		CodePartitionDetachPending,
 		CodeDetachDefaultPartition,
 		CodeDetachInterrupted,
@@ -541,7 +545,6 @@ func Codes() []Code {
 		CodeAttachPartitionNotNullNotValid,
 		CodeAttachPartitionColumnRowType,
 		CodeAttachPartitionIndexUnsupported,
-		CodeAttachPartitionForeignKeyUnsupported,
 		CodeAttachPartitionUnderAnotherBound,
 		CodeAttachPartitionParentChanged,
 		CodeAttachPartitionNotReady,
@@ -638,7 +641,6 @@ func (c Code) Permanent() bool {
 		CodeAttachPartitionNotNullNotValid,
 		CodeAttachPartitionColumnRowType,
 		CodeAttachPartitionIndexUnsupported,
-		CodeAttachPartitionForeignKeyUnsupported,
 		CodeAttachPartitionUnderAnotherBound,
 		CodeEmptySequence,
 		CodeUnsupportedSequenceStep,
@@ -799,6 +801,8 @@ func sentinelCode(err error) Code {
 		return CodePartitionedForeignKeyUnsettled
 	case errors.Is(err, ErrPartitionedForeignKeyLeafChanged):
 		return CodePartitionedForeignKeyLeafChanged
+	case errors.Is(err, ErrPartitionedForeignKeyDeadlocked):
+		return CodePartitionedForeignKeyDeadlocked
 	case errors.Is(err, ErrPartitionedForeignKeyViolation):
 		// The rows break the foreign key: the same fault the code names for
 		// any statement, corrected in the data before a rerun.
@@ -855,8 +859,6 @@ func sentinelCode(err error) Code {
 		// The index step refuses a table that is not plain first, under this
 		// code; the proof step's check is the same refusal reached later.
 		return CodeAttachPartitionIndexUnsupported
-	case errors.Is(err, errAttachForeignKeyUnsupported):
-		return CodeAttachPartitionForeignKeyUnsupported
 	case errors.Is(err, errAttachedUnderAnotherBound):
 		return CodeAttachPartitionUnderAnotherBound
 	case errors.Is(err, errAttachParentChanged):

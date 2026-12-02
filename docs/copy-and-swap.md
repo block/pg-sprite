@@ -176,7 +176,11 @@ shape causes, under its usual environment cause, with `"advisory": true`:
 The preview reads server settings and the replication views only, so it takes no lock on the
 table. It leaves out the disk check, which reads the table's size (a read that locks the
 table) and what a stopped run already holds (a read that locks the shadow). An offline run
-(`--block-writes`) needs none of the previewed facts, so it gets no preview. The preview
+(`--block-writes`) needs none of the previewed facts, so it gets no preview. `migrate
+--desired` takes no `--block-writes` and always runs live, so a plan it refuses for the
+table's shape, in its `--dry-run` too, lists the same advisory causes; their next step names
+`migrate --alter --block-writes SCHEMA.TABLE`, one planned statement at a time, as the way to
+run offline instead. The preview
 decides nothing: once the shape passes, the full environment check runs as below and may
 still refuse, for disk headroom or a setting that changed in between.
 
@@ -341,6 +345,16 @@ publication's `CREATE PUBLICATION` takes a lock that conflicts with no reader or
 those keep their own bounds. A library host that sets `CopySwapOptions.Copier.LockTimeout`
 keeps that value for the copy chunks.
 
+`pg-sprite discard` runs under the same budget: its shadow drop and its write fence removal
+each take `ACCESS EXCLUSIVE` (on the shadow, and on the source of a `--block-writes` run)
+under `--lock-timeout` (`RunOptions.Shadow.LockTimeout` for a library caller of
+`Runner.Discard` and `Runner.DiscardGone`; 3s unless set), which must be shorter than their
+30s statement timeout. Unlike the cutover, a drop requests its lock without first waiting
+outside the queue, so the table's queries queue behind it for up to the whole budget. A
+drop that waits it out stops the discard with SQLSTATE `55P03`, beside what it dropped
+before; a second discard finishes the job
+([Abandon a stopped copy-and-swap run](cli.md#abandon-a-stopped-copy-and-swap-run)).
+
 ### Cutover
 
 The swap takes an `ACCESS EXCLUSIVE` lock on the table and its shadow, brief at the defaults:
@@ -363,8 +377,8 @@ Two flags set the cutover's budget:
 A reader or writer that holds the table through the cutover stops the run after about the
 attempts times the lock timeout, plus the backoffs between them: 5 × 3s + 5s = 20s with the
 defaults, 2 × 1s + 0.5s = 2.5s with `--cutover-attempts 2 --lock-timeout 1s`. The run stops
-with a failed verdict (exit 1) whose `code` is `budget-lock-exceeded` and whose detail names
-the backend that held the table; nothing was swapped, and the shadow, the saved progress, and
+with a failed verdict (exit 1) whose `code` is `budget-lock-exceeded`, whose detail names
+the backend that held the table, and whose `attempts` is how many of the attempts ran; nothing was swapped, and the shadow, the saved progress, and
 the run's slot or fence stay, so running the same command again once that transaction has
 ended resumes the run and finishes the swap. Lower the budget to give way sooner on a hot table
 whose readers cannot tolerate even a short stall; raise it to wait longer on a busy one whose
@@ -516,7 +530,7 @@ letting the swap roll back after the whole copy; see
 | Start over | Run the same command (again with `--copy-and-swap`) plus `--restart SCHEMA.TABLE`, naming the table exactly. pg-sprite discards the shadow, the fence or slot, and the saved progress, then runs from the beginning. `--restart` applies to `migrate --alter` only: `migrate --desired` rejects it, because there the derived plan, not you, decides which run the flag would discard. A stopped `--desired` copy resumes when you run the plan again; to start it over, run the stopped statement with `migrate --alter --copy-and-swap --restart SCHEMA.TABLE` first. The failed run's detail numbers the statement that stopped ("planned statement N of M"), and `pg-sprite diff --desired FILE --sql` prints the plan's statements. |
 | Abandon it | Run `pg-sprite discard SCHEMA.TABLE`, naming the table exactly as `--restart` does. pg-sprite drops the shadow, the fence or slot and publication, and the saved progress, and does not run the change: the table keeps its shape and rows, and takes writes again if the run blocked them. It is refused while a run is in progress and once the run's swap has committed, when the change is already live and the same command finishes it. See [Abandon a stopped copy-and-swap run](cli.md#abandon-a-stopped-copy-and-swap-run). |
 | Recover from a table changed by hand | Changing the table yourself while a run is in progress or stopped — adding a column or an index, say, or changing its grants or comment — leaves the shadow describing a table that no longer exists, so the run cannot go on. A run in progress stops at its cutover with `cutover-schema-drift` (or `cutover-fidelity-drift`), and running the same command again is refused with `resume-source-changed` (exit 2, class `environmental`). Both refusals' detail names what the run leaves — the shadow table, the fence, or the replication slot (which keeps WAL until it is dropped) and its publication, and the saved progress — and the two ways past it: run the same command with `--restart SCHEMA.TABLE`, which builds a fresh shadow from the table as it is now and so keeps what you changed, or `pg-sprite discard SCHEMA.TABLE`. A change made to the shadow table itself is refused as `resume-row-mismatch` instead: that is not a change pg-sprite expects anyone to make, so read the catalog before starting over. |
-| Recover from bad data | When the server rejects a row under the new type or a constraint, the run reports `code: data-fault` and tries to abandon itself. Follow the verdict's detail: if it says the run was abandoned, nothing is left behind, so fix the data or the statement and run it again. If it says the run could not be abandoned, the shadow and the fence or slot remain, so fix the data or the statement and run it with `--restart SCHEMA.TABLE`. |
+| Recover from bad data | When the server rejects a row under the new type or a constraint, the run reports `code: data-fault` and tries to abandon itself. Follow the verdict's detail: if it says the run was abandoned, nothing is left behind, so fix the data or the statement and run it again. If it says the run could not be abandoned, the shadow and the fence or slot remain, so fix the data or the statement and run it with `--restart SCHEMA.TABLE`, or abandon it with `pg-sprite discard SCHEMA.TABLE` (`Runner.Discard`). |
 
 ```sh
 pg-sprite migrate --copy-and-swap --free-disk 50GiB --block-writes public.order_archive --restart public.order_archive \
