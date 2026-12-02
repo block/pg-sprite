@@ -544,8 +544,9 @@ which run on whatever pool the caller passes, qualify every function they call �
 `pg_terminate_backend`, `pg_blocking_pids`, `unnest`, or `current_setting` planted on a
 shadowing `<schema>, pg_catalog` path is never consulted, one test per lookalike in
 `terminate_integration_test.go`; the table lock's `pg_locks` reads — the holder read
-`Confirm` runs from a working transaction on the caller's pool, and the lock session's own
-hold check — spell every comparison `OPERATOR(pg_catalog.=)`, every cast
+`Confirm` runs from a working transaction on the caller's pool, the lock session's own
+hold check, and the key `LookupTableLockHolder` derives on the caller's connection first —
+spell every comparison `OPERATOR(pg_catalog.=)`, every cast
 `::pg_catalog.int8`, and every function through `pg_catalog`, so a lookalike `text = text`
 that answers false cannot hide the holder and refuse a confirmation the session is owed,
 the text held by `TestAdvisoryLockReadsQualifyEveryRelationFunctionCastAndOperator`),

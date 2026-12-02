@@ -552,10 +552,9 @@ the pool besides; an importer running many tables from one process sizes for bot
   the engine's reads. `checkpoint.NewStore` accepts any `*pgxpool.Pool`. On a pool built another
   way, these reads spell every relation, function, cast, and operator through `pg_catalog`, so
   they hold whatever its `search_path`: `Store.Ensure`, `Store.Load`, the reaper, the slot
-  lock, `decode.MarkWAL`, `applier.ReadSnapshot`, and the catch-up's position read. `Store.Save`
-  and `Store.Delete` qualify their own statements, but first confirm the table lock through a
-  `pkg/dbconn` read whose comparisons are not qualified yet, so a lookalike `=` on that path makes
-  them refuse rather than write. Such a pool also brings its own timeouts or runs without them.
+  lock, `decode.MarkWAL`, `applier.ReadSnapshot`, the catch-up's position read, `Store.Save` and
+  `Store.Delete` with the table lock confirmation they run first, and
+  `dbconn.LookupTableLockHolder`. Such a pool also brings its own timeouts or runs without them.
 
 ### What `Runner.Run` returns
 

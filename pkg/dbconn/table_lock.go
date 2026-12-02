@@ -26,8 +26,10 @@ const TableLockClassID int32 = 0x70677370
 // table "schema.t" render differently — and it is the form an operator can
 // paste into a runbook query. hashtext is a property of the server rather
 // than of the string, so the key is reproducible only by asking the same
-// server, which is why it is never derived client-side.
-const tableLockObjIDSQL = "hashtext(quote_ident($1) || '.' || quote_ident($2))"
+// server, which is why it is never derived client-side. LookupTableLockHolder
+// runs it on a caller's connection, whose search_path pg-sprite did not set,
+// so every function and operator is spelled through pg_catalog (CO-9).
+const tableLockObjIDSQL = "pg_catalog.hashtext(pg_catalog.quote_ident($1) OPERATOR(pg_catalog.||) '.' OPERATOR(pg_catalog.||) pg_catalog.quote_ident($2))"
 
 // ErrInvariantViolation is returned when a dbconn proof cannot be constructed safely.
 var ErrInvariantViolation = errors.New("invariant violation")
@@ -263,8 +265,10 @@ func LookupTableLockHolder(ctx context.Context, conn AdvisoryLockHolder, schema,
 // connection's own database. It runs on whatever connection confirms the
 // lock — Confirm's is a working transaction on the caller's pool, whose
 // search_path pg-sprite did not set — so every relation, function, cast,
-// and operator is spelled through pg_catalog: a lookalike text = or
-// int8 = planted on that path cannot hide the holder or invent one (CO-9).
+// and operator is spelled through pg_catalog, which it resolves whatever
+// that path lists ahead of pg_catalog (CO-9). The checkpoint store's integration
+// test runs it under a lookalike text =; the other spellings are pinned by
+// TestAdvisoryLockReadsQualifyEveryRelationFunctionCastAndOperator.
 //
 // INV: LK-1 — the database predicate is what makes a confirmation from a
 // working connection mean "held in the database this transaction writes
