@@ -36,10 +36,12 @@ type reapReport struct {
 	// the slots sorted before it, Failed names it, and the command exits 1.
 	Stopped bool `json:"stopped"`
 	// Failed is the orphan the pass stopped at, empty when it did not stop.
-	// Its slot may be gone: the drop removes the slot before its
-	// publication. A slot whose drop went through before its publication
-	// was refused or failed to drop is gone, so it is also the last entry of
-	// Dropped and is named in PublicationLeft.
+	// A slot whose drop went through before its publication was refused or
+	// failed to drop is gone, so it is also the last entry of Dropped and is
+	// named in PublicationLeft. Otherwise its slot may be gone only when the
+	// drop's outcome never reached the reaper; a drop whose replication
+	// connection merely failed to close is judged by the catalog and is in
+	// Dropped, not here.
 	Failed string `json:"failed"`
 	// Dropped are the orphan slots the run dropped, publications included
 	// except for any slot in PublicationLeft.
@@ -119,6 +121,14 @@ func (c *ReapCmd) run(ctx context.Context, out io.Writer) error {
 		reaped, err = store.PreviewOrphanSlots(ctx)
 	} else {
 		reaped, err = store.ReapOrphanSlots(ctx, cfg)
+	}
+	for _, unclosed := range reaped.Unclosed {
+		// The slot and its publication are gone and the pass went on;
+		// the close's failure leaves nothing to act on, so it is an
+		// operator record on stderr and changes neither report nor exit
+		// code.
+		c.audit().Warn("orphan slot dropped with its publication; its replication connection failed to close",
+			"slot", unclosed.Slot, "error", unclosed.Err)
 	}
 	if err != nil && reapedNothing(reaped) {
 		if errors.Is(err, checkpoint.ErrTableMissing) {

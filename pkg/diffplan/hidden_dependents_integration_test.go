@@ -16,10 +16,10 @@ import (
 	"github.com/block/pg-sprite/pkg/verdict"
 )
 
-// A desired file that widens a column a trigger's UPDATE OF list names,
-// and retypes a partition key column, plans both changes as refused
-// statements naming the trigger and the partitioned table, since
-// PostgreSQL would refuse each. The rest of the file stays planned as
+// A desired file that widens a column a trigger's UPDATE OF list names or
+// a rewrite rule reads, and retypes a partition key column, plans each
+// change as a refused statement naming the trigger, the rule, or the
+// partitioned table, since PostgreSQL would refuse each. The rest of the file stays planned as
 // usual.
 func TestPlanRefusesChangingAColumnHiddenDependentsNeed(t *testing.T) {
 	url := testutil.StartPostgres(t)
@@ -33,6 +33,9 @@ func TestPlanRefusesChangingAColumnHiddenDependentsNeed(t *testing.T) {
 		CREATE TABLE %[1]s.orders (id bigint PRIMARY KEY, status varchar(16));
 		CREATE TRIGGER audit_status BEFORE UPDATE OF status ON %[1]s.orders
 			FOR EACH ROW EXECUTE FUNCTION %[1]s.noop();
+		CREATE TABLE %[1]s.invoices (id bigint PRIMARY KEY, memo varchar(16));
+		CREATE RULE void_invoice AS ON DELETE TO %[1]s.invoices
+			DO INSTEAD UPDATE %[1]s.invoices SET memo = 'void' WHERE id = OLD.id;
 		CREATE TABLE %[1]s.events (id bigint, region varchar(8)) PARTITION BY LIST (region)`, schema))
 	require.NoError(t, err)
 
@@ -48,6 +51,16 @@ func TestPlanRefusesChangingAColumnHiddenDependentsNeed(t *testing.T) {
 			check: func(t *testing.T, d planner.Decision) {
 				assert.Equal(t, planner.ReasonDependentTrigger, d.Reason)
 				assert.Equal(t, []string{fmt.Sprintf(`"audit_status" ON "%s"."orders"`, schema)}, d.DependentTriggers)
+			},
+		},
+		{
+			name:    "rule",
+			desired: `CREATE TABLE invoices (id bigint PRIMARY KEY, memo varchar(64), kind text);`,
+			refused: fmt.Sprintf("ALTER TABLE %s.invoices ALTER COLUMN memo TYPE varchar(64)", schema),
+			planned: fmt.Sprintf("ALTER TABLE %s.invoices ADD COLUMN kind text", schema),
+			check: func(t *testing.T, d planner.Decision) {
+				assert.Equal(t, planner.ReasonDependentRule, d.Reason)
+				assert.Equal(t, []string{fmt.Sprintf(`"void_invoice" ON "%s"."invoices"`, schema)}, d.DependentRules)
 			},
 		},
 		{

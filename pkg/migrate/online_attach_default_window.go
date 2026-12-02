@@ -77,13 +77,17 @@ func auditAcceptDefaultWriteWindow(audit *slog.Logger, st statement.Statement) {
 // defaultWindowRefusalVerdict is the refusal for an online attach beside a
 // DEFAULT partition without the acknowledgement. It is by design: the
 // engine runs the attach once the operator accepts the window, and never
-// accepts it for them.
+// accepts it for them. The run's refusal may first drop a proof an earlier
+// accepted run left on the DEFAULT partition, so the detail says nothing
+// was added rather than that nothing ran. It names the acknowledgement as
+// the CLI flag and as the library option, since an embedder sets the option.
 func defaultWindowRefusalVerdict(st statement.Statement, err error) verdict.Verdict {
 	return verdict.Verdict{
 		Statement: st.SQL(),
 		Table:     qualified(st),
-		Detail: fmt.Sprintf("%v; nothing was executed. The online attach would add a CHECK to the DEFAULT partition that excludes the new bound, "+
-			"and from then until the attach commits a write the table routes there inside the bound fails with SQLSTATE 23514. "+
-			"To accept that, rerun with --accept-default-write-window %s; or detach the DEFAULT partition first", err, qualified(st)),
+		Detail: fmt.Sprintf("%v; nothing was added to either table. The online attach would add a CHECK to the DEFAULT partition that excludes the new bound, "+
+			"and from then until the attach commits, for as long as that CHECK's validation scans the DEFAULT partition and then the attach, "+
+			"a write the table routes there inside the bound fails with SQLSTATE 23514. "+
+			"To accept that, rerun with --accept-default-write-window %[2]s (Options.AcceptDefaultWriteWindow = %[2]q); or detach the DEFAULT partition first", err, qualified(st)),
 	}.WithRefusal(verdict.ByDesign(verdict.ReasonUnsupportedStatement))
 }

@@ -1,6 +1,8 @@
 package migrate_test
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"testing"
 
@@ -79,6 +81,61 @@ func TestRunAddColumnFollowsTheProvenRewrite(t *testing.T) {
 		assert.Equal(t, before, filenode(t, pool, schema+".t"), "adding the column must not rewrite the table")
 		assert.True(t, hasColumn(t, pool, schema, "created"))
 	})
+}
+
+// A column add whose proof meets another session's lock on a system catalog
+// the probe writes to is left unproven, so the statement is refused
+// backend-unavailable with the add-column-probe-locked cause and the
+// environmental class, nothing changed: an orchestrator retries on the
+// cause. Once the lock is released the same statement is proved
+// catalog-only and runs in place.
+func TestRunAddColumnRefusesAnUnprovenAddAsRetryable(t *testing.T) {
+	testutil.SkipOnSharedServer(t, "locks a system catalog, which needs a superuser")
+	pool, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: testutil.NewDatabase(t, testutil.StartPostgres(t))})
+	require.NoError(t, err)
+	// Cleanups run last-registered first, so the holder's release below
+	// runs before the pool closes; a pool closed with the holder's
+	// connection still out waits for it forever.
+	t.Cleanup(pool.Close)
+	schema := testutil.NewSchema(t, pool)
+	_, err = pool.Exec(t.Context(), fmt.Sprintf(`
+		CREATE TABLE %[1]s.t (
+			id bigint PRIMARY KEY
+		);
+		INSERT INTO %[1]s.t VALUES (1)`, schema))
+	require.NoError(t, err)
+	before := filenode(t, pool, schema+".t")
+
+	// SHARE on pg_depend: creating the probe's temporary table writes to
+	// it, and no catalog read waits on it. The database is the test's own
+	// because a catalog lock on a shared server would stall other tests.
+	holder, err := pool.Begin(t.Context())
+	require.NoError(t, err)
+	release := func() {
+		if err := holder.Rollback(context.WithoutCancel(t.Context())); err != nil && !errors.Is(err, pgx.ErrTxClosed) {
+			t.Logf("release the catalog lock: %v", err)
+		}
+	}
+	t.Cleanup(release)
+	_, err = holder.Exec(t.Context(), "LOCK TABLE pg_catalog.pg_depend IN SHARE MODE")
+	require.NoError(t, err)
+
+	alter := fmt.Sprintf(`ALTER TABLE %s.t ADD COLUMN note text DEFAULT 'none'`, schema)
+	v, err := migrate.Run(t.Context(), pool, parseOne(t, alter), runOptions())
+	require.NoError(t, err)
+	assert.Equal(t, verdict.OutcomeRefused, v.Outcome)
+	assert.Equal(t, verdict.ReasonBackendUnavailable, v.Reason)
+	assert.Equal(t, verdict.CauseAddColumnProbeLocked, v.Cause)
+	assert.Equal(t, verdict.ClassEnvironmental, v.Class)
+	assert.False(t, hasColumn(t, pool, schema, "note"), "the refused change must not touch the schema")
+
+	release()
+	v, err = migrate.Run(t.Context(), pool, parseOne(t, alter), runOptions())
+	require.NoError(t, err)
+	assert.Equal(t, verdict.OutcomeExecuted, v.Outcome)
+	assert.Equal(t, verdict.CauseNone, v.Cause)
+	assert.Equal(t, before, filenode(t, pool, schema+".t"), "a catalog-only add must not rewrite the table")
+	assert.True(t, hasColumn(t, pool, schema, "note"))
 }
 
 func filenode(t *testing.T, pool *pgxpool.Pool, table string) uint32 {

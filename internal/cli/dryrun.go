@@ -31,9 +31,10 @@ import (
 // --slot-lag-ceiling, and --restart, which writes nothing, and
 // the executor's shape admission of the routed steps, once they are known, when
 // no earlier apply check refuses first, the partitioned index and key
-// builds' check of a unique key against the tree's partition keys, and the
+// builds' check of a unique key against the tree's partition keys, the
 // online attach's checks of its table, its bound, and a DEFAULT partition
-// whose write window --accept-default-write-window does not accept. So the
+// whose write window --accept-default-write-window does not accept, and a
+// concurrent detach's read of the tree's pending detaches. So the
 // command line of a run with --dry-run added reports what that run would do.
 // The checks that need the apply's
 // live facts — the size guard and the privilege preflight of a native
@@ -93,9 +94,14 @@ func (c *MigrateCmd) runDryRun(ctx context.Context, out io.Writer) error {
 	// table, and that a restart has a copy-and-swap run to start over,
 	// before its stopped-run, destructive, and copy-and-swap gates, and so
 	// does the dry run. A missing target
-	// table keeps its table-not-found report, and an index rename and an
-	// enum value add run through their own executors before the apply
-	// reads either acknowledgement.
+	// table keeps its table-not-found report, and an index rename, an
+	// enum value add, and an enum type create run through their own
+	// executors before the apply reads either acknowledgement.
+	// A statement that names a type refuses every acknowledgement that
+	// names a table before its executor runs, and so does the dry run.
+	if err := migrate.RejectTypeStatementAcks(st, opts); err != nil {
+		return err
+	}
 	tableFound := facts.TableExists == nil || *facts.TableExists
 	if tableFound && !runsOwnExecutor(st) {
 		if err := migrate.CheckCopySwapAcknowledgements(ctx, pool, st, facts.Schema, facts.Table,
@@ -205,16 +211,31 @@ func (c *MigrateCmd) runDryRun(ctx context.Context, out io.Writer) error {
 			return err
 		}
 	}
+	// The apply hands the statement a copy-and-swap run stopped on the
+	// table records back to copy-and-swap, whatever it routes to against
+	// the table's current shape, and resumes the run, so the dry run plans
+	// that resume. A missing target table keeps its table-not-found report.
+	if !tableMissing(report) {
+		resume, resumes, err := migrate.ResumesStoppedRun(ctx, pool, st, facts.Schema, facts.Table, opts)
+		if err != nil {
+			return err
+		}
+		if resumes {
+			if err = plan.ResumeStoppedRun(&report, resume); err != nil {
+				return err
+			}
+		}
+	}
 	// A refusal the apply decides from the routed steps' shape alone is
 	// knowable now, so the dry run ends in that same refusal
 	// verdict instead of an executable plan. The checks that need live
 	// facts (size guard, privileges) stay the apply's; a missing target
 	// table is reported as such, since the apply stops there first. An
-	// index rename and an enum value add are each run by their own
-	// executor, not the sequence executor, so the sequence admission does
-	// not apply to them.
+	// index rename, an enum value add, and an enum type create are each run
+	// by their own executor, not the sequence executor, so the sequence
+	// admission does not apply to them.
 	if !tableMissing(report) && !runsOwnExecutor(st) {
-		for _, ps := range report.Statements {
+		for i, ps := range report.Statements {
 			if ps.Disposition != router.DispositionExecute {
 				continue
 			}
@@ -272,6 +293,25 @@ func (c *MigrateCmd) runDryRun(ctx context.Context, out io.Writer) error {
 				v.AllowedDestructive = ps.Destructive
 				return c.emit(out, v)
 			}
+			// The detach then reads the partition's state before it runs:
+			// a partition left detach-pending is finished with FINALIZE,
+			// which the plan shows in place of the statement, and while
+			// another partition of the table is detach-pending the apply
+			// fails before anything runs, which the dry run reports with
+			// the apply's failed verdict and exit.
+			execSQL, v, previewErr := migrate.PreviewDetachPartition(ctx, pool, st, report.Schema, report.Table,
+				ps.ExecSQL, opts.Budget.Brief)
+			if previewErr != nil {
+				if v.Outcome != verdict.OutcomeFailed {
+					return previewErr
+				}
+				v.AllowedDestructive = ps.Destructive
+				if emitErr := c.emit(out, v); emitErr != nil {
+					return emitErr
+				}
+				return printedVerdictError(v, previewErr)
+			}
+			report.Statements[i].ExecSQL = execSQL
 		}
 	}
 	report.Fingerprint = report.ComputeFingerprint()
@@ -320,5 +360,9 @@ func (c *MigrateCmd) partitionedCatalogAdmission(e planner.Execution) func(conte
 // runsOwnExecutor reports whether the apply runs the statement through an
 // executor of its own rather than the sequence executor.
 func runsOwnExecutor(st statement.Statement) bool {
-	return st.Kind() == statement.KindRenameIndex || st.Kind() == statement.KindAddEnumValue
+	switch st.Kind() {
+	case statement.KindRenameIndex, statement.KindAddEnumValue, statement.KindCreateEnumType:
+		return true
+	}
+	return false
 }

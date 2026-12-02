@@ -79,8 +79,8 @@ func TestLintTextColorWrapsLabelsOnly(t *testing.T) {
 	require.NoError(t, err)
 
 	var plain, colored strings.Builder
-	require.NoError(t, writeLintText(&plain, palette{}, "change.sql", report))
-	require.NoError(t, writeLintText(&colored, palette{enabled: true}, "change.sql", report))
+	require.NoError(t, writeLintText(&plain, palette{}, "change.sql", report, false))
+	require.NoError(t, writeLintText(&colored, palette{enabled: true}, "change.sql", report, false))
 
 	assert.Contains(t, colored.String(), ansiWarning)
 	assert.Contains(t, colored.String(), ansiBold)
@@ -135,8 +135,8 @@ func TestDiffTextColorWrapsLabelsOnly(t *testing.T) {
 	report.TableExists = &exists
 
 	var plain, colored strings.Builder
-	require.NoError(t, writeDiffText(&plain, palette{}, report))
-	require.NoError(t, writeDiffText(&colored, palette{enabled: true}, report))
+	require.NoError(t, writeDiffText(&plain, palette{}, report, diffFraming{}))
+	require.NoError(t, writeDiffText(&colored, palette{enabled: true}, report, diffFraming{}))
 
 	assert.Contains(t, colored.String(), ansiWarning)
 	assert.Contains(t, colored.String(), ansiBold)
@@ -183,6 +183,7 @@ func fullVerdict(t *testing.T) verdict.Verdict {
 		DependentViews:            []string{`"public"."v"`},
 		DependentPolicies:         []string{`"p" ON "public"."t"`},
 		DependentTriggers:         []string{`"tr" ON "public"."t"`},
+		DependentRules:            []string{`"r" ON "public"."t"`},
 		DependentPublications:     []string{`"pub"`},
 		DependentGeneratedColumns: []string{`"public"."t"."g"`},
 		PartitionKeyTables:        []string{`"public"."t"`},
@@ -202,6 +203,7 @@ func fullVerdict(t *testing.T) verdict.Verdict {
 		SlotLag:                   &verdict.SlotLag{Slot: "pgsprite_x", RetainedBytes: 3 << 20, UnconfirmedBytes: 1 << 20, CeilingBytes: 1 << 20, SuggestedCeilingBytes: 8 << 20, Resumable: true},
 		TableCreated:              true,
 		AlreadyDetached:           true,
+		AlreadyNotNull:            true,
 		ExtensionSchemas:          []string{"extensions"},
 		Abandoned:                 true,
 		LockTimeout:               "3s",
@@ -209,6 +211,7 @@ func fullVerdict(t *testing.T) verdict.Verdict {
 		StatisticsRefresh:         &verdict.StatisticsRefresh{Columns: []string{"c"}, Pending: `ANALYZE "t"`},
 		IndexUsage:                &verdict.IndexUsage{IdxScans: 7, Unique: true, TrackCounts: true},
 		LockHolder:                &verdict.LockHolder{PID: 4123, Table: "public.t", Held: 3 * time.Second},
+		PartitionedIndexFault:     &verdict.PartitionedIndexFault{Index: `"public"."t_uq_p16397"`, Partition: `"public"."t_2026_02"`, Resumable: true},
 		RefusedStatements: []verdict.RefusedStatement{
 			{Statement: 2, Line: 6, Column: 1, Detail: "statement kind not allowed in a desired schema: COMMENT ON TABLE t IS 'x'"},
 			{Statement: 3, Line: 8, Column: 3, Detail: "statement kind not allowed in a desired schema: CREATE FUNCTION f() ..."},

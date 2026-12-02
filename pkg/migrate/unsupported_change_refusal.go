@@ -20,11 +20,17 @@ func desiredRunRefusal(err error) (verdict.Refusal, bool) {
 }
 
 // desiredPlanRefusal classifies a planning error that refuses a desired
-// file before anything executes: a table shape the planner cannot build, or
-// a change the diff does not derive. ok is false for every other error.
+// file before anything executes: a table shape the planner cannot build, a
+// change the diff does not derive, or a schema that does not exist. ok is
+// false for every other error.
 func desiredPlanRefusal(err error) (verdict.Refusal, bool) {
 	if ref, ok := desiredShapeRefusal(err); ok {
 		return ref, true
+	}
+	// A schema that does not exist, as a mistyped --schema names, is one
+	// the environment must supply before anything can be planned in it.
+	if errors.Is(err, preflight.ErrSchemaNotFound) {
+		return verdict.Environmental(verdict.ReasonUnsupportedStatement), true
 	}
 	return unsupportedChangeRefusal(err)
 }
@@ -52,9 +58,9 @@ func unsupportedChangeRefusal(err error) (verdict.Refusal, bool) {
 // generated name the server would truncate.
 //
 // An enum type the file declares but the schema lacks is created once with
-// CREATE TYPE, which locks no table, and a label the file dropped is renamed
-// with ALTER TYPE ... RENAME VALUE: both are catalog changes the owner runs
-// directly. A file that lists the live labels in another order asks for
+// CREATE TYPE, which locks no table, and a label the file replaced with a
+// new one is renamed with ALTER TYPE ... RENAME VALUE: both are catalog
+// changes the owner runs directly. A file that lists the live labels in another order asks for
 // nothing PostgreSQL can do, so the file is corrected (by design). So is a
 // file that names an object after the temporary name a replaced key's new
 // index is built under: the object is renamed so the key can be replaced

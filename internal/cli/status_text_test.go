@@ -94,6 +94,75 @@ func TestRenderStatusCutoverRunCarriesTheDiscardCaveat(t *testing.T) {
 		"    (discard is refused once the swap has committed; the same migrate command then finishes the change)\n", text)
 }
 
+// A stopped offline run's fence line says whether the fence refuses the
+// table's writes: a standing fence refuses them, and a fence trigger that
+// no longer fires, disabled by hand, lets them through. Either way the run
+// blocked writes, so its resume carries --block-writes.
+func TestRenderStatusStandingAndNotStandingWriteFence(t *testing.T) {
+	saved := time.Date(2026, 11, 28, 10, 15, 2, 0, time.UTC)
+	text := renderStatus(statusReport{
+		Sessions:        []session{},
+		CheckpointTable: checkpointTablePresent,
+		StoppedRuns: []statusRun{
+			{Table: "public.ledger", Phase: "verifying", UpdatedAt: saved, WriteFence: true, WriteFenceStanding: false},
+			{Table: "public.orders", Phase: "verifying", UpdatedAt: saved, WriteFence: true, WriteFenceStanding: true},
+		},
+	})
+	assert.Equal(t, "no active pg-sprite sessions\n"+
+		"copy-and-swap runs with a checkpoint row: 2\n"+
+		"  public.ledger: stopped in phase verifying, last saved 2026-11-28T10:15:02Z\n"+
+		"    write fence: installed but not refusing writes (disabled, enabled for replica sessions only, or not of the fence's shape); public.ledger takes writes meanwhile\n"+
+		"    next: re-run the same pg-sprite migrate --copy-and-swap command with --block-writes public.ledger to resume, or abandon the change with: pg-sprite discard public.ledger\n"+
+		"  public.orders: stopped in phase verifying, last saved 2026-11-28T10:15:02Z\n"+
+		"    write fence: installed and refusing writes; every write to public.orders is refused until the run finishes or is discarded\n"+
+		"    next: re-run the same pg-sprite migrate --copy-and-swap command with --block-writes public.orders to resume, or abandon the change with: pg-sprite discard public.orders\n", text)
+}
+
+// A cutover row whose swap committed carried its standing fence to the
+// retained source, so the table itself carries none: the fence line says
+// where the fence stands, and the resume still carries --block-writes.
+func TestRenderStatusCutoverRunFencedOnTheRetainedSource(t *testing.T) {
+	text := renderStatus(statusReport{
+		Sessions:        []session{},
+		CheckpointTable: checkpointTablePresent,
+		StoppedRuns: []statusRun{{
+			Table:              "public.orders",
+			Phase:              "cutover",
+			UpdatedAt:          time.Date(2026, 11, 28, 10, 15, 2, 0, time.UTC),
+			WriteFenceStanding: true,
+		}},
+	})
+	assert.Equal(t, "no active pg-sprite sessions\n"+
+		"copy-and-swap runs with a checkpoint row: 1\n"+
+		"  public.orders: stopped in phase cutover, last saved 2026-11-28T10:15:02Z\n"+
+		"    write fence: installed on the retained source the swap left, and refusing writes to it until the run finishes\n"+
+		"    next: re-run the same pg-sprite migrate --copy-and-swap command with --block-writes public.orders to resume, or abandon the change with: pg-sprite discard public.orders\n"+
+		"    (discard is refused once the swap has committed; the same migrate command then finishes the change)\n", text)
+}
+
+// Before the cutover no swap has carried the fence anywhere, so a fence
+// that stands is the table's own even when the read of the trigger on the
+// table came first and missed it, as a fence installed between the two
+// reads leaves the run.
+func TestRenderStatusRunningRunBeforeCutoverFencedOnTheTable(t *testing.T) {
+	text := renderStatus(statusReport{
+		Sessions:        []session{},
+		CheckpointTable: checkpointTablePresent,
+		StoppedRuns: []statusRun{{
+			Table:              "public.orders",
+			Phase:              "copying",
+			UpdatedAt:          time.Date(2026, 11, 28, 10, 15, 2, 0, time.UTC),
+			Running:            true,
+			RunningPID:         4242,
+			WriteFenceStanding: true,
+		}},
+	})
+	assert.Equal(t, "no active pg-sprite sessions\n"+
+		"copy-and-swap runs with a checkpoint row: 1\n"+
+		"  public.orders: running (pid 4242) in phase copying, last saved 2026-11-28T10:15:02Z\n"+
+		"    write fence: installed and refusing writes; every write to public.orders is refused until the run finishes or is discarded\n", text)
+}
+
 // A lost slot has no restart position, so its retained WAL is unknown for
 // that reason, and the line says a resume reconciles; a negative retained
 // figure, which the server reports when the slot's restart position is

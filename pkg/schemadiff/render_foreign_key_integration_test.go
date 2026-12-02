@@ -79,10 +79,9 @@ func TestRenderWithForeignKeysRoundTrips(t *testing.T) {
 	assert.Contains(t, employees, `CONSTRAINT "employees_manager_id_fkey" FOREIGN KEY (manager_id) REFERENCES employees(id)`)
 }
 
-// A foreign key the live table has not validated renders as the validated
-// one a file declares, so the diff plans its validation rather than hiding
-// it, as for a CHECK constraint.
-func TestRenderWithForeignKeysPlansValidationOfANotValidKey(t *testing.T) {
+// A foreign key the live table has not validated renders with NOT VALID, as
+// a CHECK constraint does, so the file matches the table as it is.
+func TestRenderWithForeignKeysKeepsANotValidKey(t *testing.T) {
 	pool, schema := foreignKeyPool(t,
 		"CREATE TABLE %[1]s.users (id bigint PRIMARY KEY)",
 		"CREATE TABLE %[1]s.orders (id bigint PRIMARY KEY, user_id bigint)",
@@ -90,9 +89,8 @@ func TestRenderWithForeignKeysPlansValidationOfANotValidKey(t *testing.T) {
 	)
 
 	rendered, changes := roundTripWithForeignKeys(t, pool, schema, "orders")
-	assert.NotContains(t, rendered, "NOT VALID")
-	require.Len(t, changes, 1)
-	assert.Equal(t, schemadiff.ChangeValidateForeignKey, changes[0].Kind)
+	assert.Contains(t, rendered, `CONSTRAINT "orders_user_fkey" FOREIGN KEY (user_id) REFERENCES users(id) NOT VALID`)
+	assert.Empty(t, changes)
 }
 
 // A foreign key into another schema is refused, because a desired file names

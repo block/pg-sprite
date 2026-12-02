@@ -188,9 +188,13 @@ func RoutesToOnlineAttach(sql string) (bool, error) {
 	return ok && !attach.Bound.Default, nil
 }
 
-// partitionedNotValidForeignKeyMajor is the first PostgreSQL major that
-// accepts ADD FOREIGN KEY ... NOT VALID on a partitioned table.
-const partitionedNotValidForeignKeyMajor = 18
+// PartitionedNotValidForeignKeyMajor is the first PostgreSQL major that
+// accepts ADD FOREIGN KEY ... NOT VALID on a partitioned table. Before it, a
+// foreign key on a partitioned table is added online only by the
+// partitioned foreign key build (pkg/executor); from it, by the ordinary NOT
+// VALID then VALIDATE steps. It is the one cutoff the routing here, the
+// partitioned-parent refusal, and the build's own server check share.
+const PartitionedNotValidForeignKeyMajor = 18
 
 // RoutesToPartitionedForeignKeyBuild reports whether a statement whose target
 // is a partitioned table, on a server of major version serverMajor, is the
@@ -209,7 +213,7 @@ const partitionedNotValidForeignKeyMajor = 18
 // meet RefusesPartitionedParent as before. A statement that does not parse is
 // an error, as it is for RefusesPartitionedParent.
 func RoutesToPartitionedForeignKeyBuild(serverMajor int, sql string) (bool, error) {
-	if serverMajor >= partitionedNotValidForeignKeyMajor {
+	if serverMajor >= PartitionedNotValidForeignKeyMajor {
 		return false, nil
 	}
 	st, err := statement.ParseOne(sql)
@@ -277,7 +281,7 @@ func RefusesPartitionedParent(serverMajor int, execSQL []string) (PartitionRefus
 			if op.Kind == statement.OpAddConstraint && op.UsingIndex {
 				return PartitionCauseIndexAdoption, nil
 			}
-			if serverMajor < 18 && op.Kind == statement.OpAddConstraint &&
+			if serverMajor < PartitionedNotValidForeignKeyMajor && op.Kind == statement.OpAddConstraint &&
 				op.Constraint == statement.ConstraintForeignKey && op.NotValid {
 				return PartitionCauseNotValidForeignKey, nil
 			}
