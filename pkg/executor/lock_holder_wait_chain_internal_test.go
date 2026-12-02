@@ -2,7 +2,7 @@
 // chain of short readers on the table, each opened before the one before it
 // commits, ends the wait as run out although no reader held the table for
 // the whole of it (docs/copy-and-swap-design.md, "What the wait cannot
-// pass").
+// pass"), while a reader that ends before the next one opens lets it pass.
 
 package executor
 
@@ -80,6 +80,7 @@ func TestWaitOutsideLockQueueRunsOutOnAChainOfOverlappingReaders(t *testing.T) {
 	const chainLength = 5
 	clock.sleep = func(ctx context.Context, d time.Duration) error {
 		n := len(fake.sleeps) + 1
+		require.LessOrEqual(t, n, chainLength, "unexpected extra lock-holder sample")
 		if n < chainLength {
 			readers = append(readers, openChainReader(ctx, t, f.admin, f.schema))
 		}
@@ -114,4 +115,37 @@ func TestWaitOutsideLockQueueRunsOutOnAChainOfOverlappingReaders(t *testing.T) {
 		{PID: uint32(last.pid), Table: table, Waited: limit - lockHolderReadReserve, Limit: limit},
 		nil,
 	}, reports, "each read names the oldest reader still open, which moves along the chain")
+}
+
+// The other side of the line: a reader that commits before the next one
+// opens leaves two consecutive reads with no holder in common, so the wait
+// passes at the second read. That is the ordinary traffic a lock budget
+// absorbs, and only an overlap, as in the chain above, ends the wait.
+//
+//	read at  0 ms: reader 0
+//	read at 200 ms: reader 1       (0 committed before 1 opened)
+func TestWaitOutsideLockQueuePassesWhenTheNextReaderOpensAfterTheLastEnded(t *testing.T) {
+	f := newHolderWaitFixture(t)
+	f.exec(t, `
+		CREATE TABLE %s.t (
+			id int PRIMARY KEY
+		)`)
+	tables, err := nativeLockedTables(parseStatement(t, fmt.Sprintf("ALTER TABLE %s.t ADD COLUMN note text", f.schema)), f.schema, "t")
+	require.NoError(t, err)
+
+	first := openChainReader(t.Context(), t, f.admin, f.schema)
+	fake := &fakeHolderWaitClock{at: time.Unix(0, 0)}
+	clock := fake.clock()
+	sleep := clock.sleep
+	clock.sleep = func(ctx context.Context, d time.Duration) error {
+		require.Empty(t, fake.sleeps, "the wait passes at its second read")
+		require.NoError(t, first.tx.Commit(ctx), "the first reader ends before the second opens")
+		openChainReader(ctx, t, f.admin, f.schema)
+		return sleep(ctx, d)
+	}
+
+	outcome, err := waitOutsideLockQueue(t.Context(), f.admin, tables, time.Second, clock, func(*progress.LockHolderWait) {})
+	require.NoError(t, err)
+	assert.False(t, outcome.exhausted, "two reads with no holder in common pass the wait")
+	assert.Equal(t, lockHolderSampleGap, outcome.waited)
 }
