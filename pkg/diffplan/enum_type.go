@@ -3,27 +3,35 @@ package diffplan
 import (
 	"context"
 	"errors"
+	"fmt"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/block/pg-sprite/pkg/dbconn"
 	"github.com/block/pg-sprite/pkg/plan"
 	"github.com/block/pg-sprite/pkg/planner"
+	"github.com/block/pg-sprite/pkg/preflight"
 	"github.com/block/pg-sprite/pkg/schemadiff"
 	"github.com/block/pg-sprite/pkg/statement"
 )
 
 // PlanEnumType derives the routed convergence plan for a desired enum type
-// against the live type of the same name in schema: an ALTER TYPE ... ADD
-// VALUE for each label the type lacks, in declared order
-// (schemadiff.DiffEnumType), classified and routed like every planned
-// statement. Adding a label locks only the type, never a table that uses
-// it. The report names the type in Type and has no Table; an empty plan
-// means the type matches.
+// against the live type of the same name in schema: a CREATE TYPE ... AS
+// ENUM when the schema lacks the type (schemadiff.CreateEnumType), and
+// otherwise an ALTER TYPE ... ADD VALUE for each label the type lacks, in
+// declared order (schemadiff.DiffEnumType), classified and routed like every
+// planned statement. Creating a type locks nothing a session uses, and
+// adding a label locks only the type, never a table that uses it. The
+// report names the type in Type and has no Table; an empty plan means the
+// type carries every label the file lists. A live label the file no longer
+// lists stays on the type, since PostgreSQL cannot drop one, and the report's
+// Advisories name it (schemadiff.EnumAdvisories), so an empty plan with an
+// advisory is a type that carries more than the file lists.
 //
-// A missing type, a name that holds another kind of type, and a file that
-// drops or reorders a live label return the *schemadiff.UnsupportedChangeError
-// for the cause, and nothing is planned. Unlike Plan, PlanEnumType only
+// A name that holds another kind of type, a file that reorders the live
+// labels, and a file that lists a new label in place of a live one return the
+// *schemadiff.UnsupportedChangeError for the cause, and nothing is planned. A schema that does not exist returns
+// preflight.ErrSchemaNotFound. Unlike Plan, PlanEnumType only
 // reads the catalog, so a read-only connection serves it. It does not close
 // the pool.
 func PlanEnumType(ctx context.Context, pool *pgxpool.Pool, schema string, desired statement.DesiredEnumType) (plan.Report, error) {
@@ -33,16 +41,13 @@ func PlanEnumType(ctx context.Context, pool *pgxpool.Pool, schema string, desire
 	if desired.Name() == "" {
 		return plan.Report{}, errors.New("plan desired enum type: desired state names no type")
 	}
-	live, err := schemadiff.IntrospectEnumType(ctx, pool, schema, desired.Name())
-	if err != nil {
-		return plan.Report{}, err
-	}
-	changes, err := schemadiff.DiffEnumType(live, desired)
+	changes, advisories, err := enumTypeChanges(ctx, pool, schema, desired)
 	if err != nil {
 		return plan.Report{}, err
 	}
 	report := plan.NewReport(plan.SourceDiff)
 	report.Schema, report.Type = schema, desired.Name()
+	report.Advisories = advisories
 	if report.ServerVersion, err = dbconn.ServerVersion(ctx, pool); err != nil {
 		return plan.Report{}, err
 	}
@@ -51,4 +56,30 @@ func PlanEnumType(ctx context.Context, pool *pgxpool.Pool, schema string, desire
 	}
 	report.Fingerprint = report.ComputeFingerprint()
 	return report, nil
+}
+
+// enumTypeChanges derives the changes that converge schema's type of the
+// desired name onto the desired enum type: its creation when the schema
+// lacks a type of that name, and the labels it lacks otherwise, with the
+// live labels the file no longer lists as advisories.
+func enumTypeChanges(ctx context.Context, pool *pgxpool.Pool, schema string, desired statement.DesiredEnumType) ([]schemadiff.Change, []schemadiff.Advisory, error) {
+	live, err := schemadiff.IntrospectEnumType(ctx, pool, schema, desired.Name())
+	if unsupported, ok := errors.AsType[*schemadiff.UnsupportedChangeError](err); ok && unsupported.Cause == schemadiff.CauseEnumTypeMissing {
+		// A schema that does not exist holds no type either, and the apply
+		// cannot create one there, so the plan proves the name free in an
+		// existing schema before it plans the create.
+		if _, err := preflight.CheckTypeAbsent(ctx, pool, schema, desired.Name()); err != nil {
+			return nil, nil, fmt.Errorf("plan desired enum type %s: %w", desired.Name(), err)
+		}
+		changes, err := schemadiff.CreateEnumType(schema, desired)
+		return changes, nil, err
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	changes, err := schemadiff.DiffEnumType(live, desired)
+	if err != nil {
+		return nil, nil, err
+	}
+	return changes, schemadiff.EnumAdvisories(live, desired), nil
 }

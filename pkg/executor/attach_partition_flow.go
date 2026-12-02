@@ -235,22 +235,43 @@ func attachPartitionAt(ctx context.Context, cfg dbconn.Config, pool *pgxpool.Poo
 	return rep, err
 }
 
+// AdmitAttachPartitionShape is the statement-shape half of the online
+// attach's admission: one ALTER TABLE schema.parent ATTACH PARTITION table
+// FOR VALUES .... It needs no connection, so a dry run learns the shape
+// refusal the attach would return, ErrAttachPartitionUnsupportedShape,
+// before it runs anything. A statement the parser rejects is returned as
+// the parser's error, untyped.
+func AdmitAttachPartitionShape(sql string) error {
+	_, err := admitAttachPartitionShape(sql)
+	return err
+}
+
+// admitAttachPartitionShape returns the ATTACH the statement is, refusing
+// every shape the online attach does not take.
+func admitAttachPartitionShape(sql string) (statement.AttachPartition, error) {
+	attach, ok, err := statement.AttachedPartition(sql)
+	if err != nil {
+		return attach, err
+	}
+	if !ok {
+		return attach, fmt.Errorf("%w: not a single ALTER TABLE ... ATTACH PARTITION", ErrAttachPartitionUnsupportedShape)
+	}
+	if attach.Bound.Default {
+		return attach, fmt.Errorf("%w: attaching a DEFAULT partition", ErrAttachPartitionUnsupportedShape)
+	}
+	if attach.ParentSchema == "" {
+		return attach, fmt.Errorf("%w: the partitioned table %s is not schema-qualified", ErrAttachPartitionUnsupportedShape, attach.Parent)
+	}
+	return attach, nil
+}
+
 // admitAttachPartition is the attach's admission check: the statement's
 // shape, on the schema-qualified table the preflight verified, which must be
 // partitioned. Nothing is executed on a refusal.
 func admitAttachPartition(sql string, pt preflight.PreflightedTable) (statement.Statement, statement.AttachPartition, error) {
-	attach, ok, err := statement.AttachedPartition(sql)
+	attach, err := admitAttachPartitionShape(sql)
 	if err != nil {
 		return statement.Statement{}, attach, err
-	}
-	if !ok {
-		return statement.Statement{}, attach, fmt.Errorf("%w: not a single ALTER TABLE ... ATTACH PARTITION", ErrAttachPartitionUnsupportedShape)
-	}
-	if attach.Bound.Default {
-		return statement.Statement{}, attach, fmt.Errorf("%w: attaching a DEFAULT partition", ErrAttachPartitionUnsupportedShape)
-	}
-	if attach.ParentSchema == "" {
-		return statement.Statement{}, attach, fmt.Errorf("%w: the partitioned table %s is not schema-qualified", ErrAttachPartitionUnsupportedShape, attach.Parent)
 	}
 	st, err := statement.ParseOne(sql)
 	if err != nil {
@@ -289,21 +310,14 @@ type attachResolved struct {
 }
 
 func (f attachPartitionFlow) run(ctx context.Context) error {
-	r, err := f.resolve(ctx)
+	table, target, err := f.resolveTarget(ctx)
 	if err != nil {
 		return err
 	}
-	table := attachTable{oid: r.table.oid, schema: r.table.schema, name: r.table.name}
 	f.rep.Schema, f.rep.Table = table.schema, table.name
-	check, exclusion, err := deriveAttachBoundCheck(ctx, briefTx{pool: f.pool}, r.parentOID, f.attach.Bound)
-	if err != nil {
-		return err
-	}
-	target := attachPartitionTarget{st: f.st, searchPath: f.searchPath, parentOID: r.parentOID, bound: table.proof(attachProofBound, check, "")}
-	if r.deflt.oid == 0 {
+	if !target.hasDefault() {
 		return f.attachTarget(ctx, table, target)
 	}
-	target.deflt = attachProof{kind: attachProofDefault, tableOID: r.deflt.oid, schema: r.deflt.schema, table: r.deflt.name, expr: exclusion}
 	// A run that stops without attaching takes the DEFAULT partition's
 	// proof off again, whichever step stopped it: the write window it opens
 	// was accepted for an attach, not for a stopped run.
@@ -313,15 +327,57 @@ func (f attachPartitionFlow) run(ctx context.Context) error {
 	return nil
 }
 
-// attachTarget prepares the table and the DEFAULT partition unless the
-// table is already attached, then runs the attach step.
-func (f attachPartitionFlow) attachTarget(ctx context.Context, table attachTable, target attachPartitionTarget) error {
+// resolveTarget resolves the tables of the attach and derives the proofs of
+// its bound: the table's CHECK implying the bound and, when the parent has a
+// DEFAULT partition, that partition's CHECK excluding it. It refuses what
+// resolve refuses and a bound the attach cannot prove.
+func (f attachPartitionFlow) resolveTarget(ctx context.Context) (attachTable, attachPartitionTarget, error) {
+	r, err := f.resolve(ctx)
+	if err != nil {
+		return attachTable{}, attachPartitionTarget{}, err
+	}
+	table := attachTable{oid: r.table.oid, schema: r.table.schema, name: r.table.name}
+	check, exclusion, err := deriveAttachBoundCheck(ctx, briefTx{pool: f.pool}, r.parentOID, f.attach.Bound)
+	if err != nil {
+		return table, attachPartitionTarget{}, err
+	}
+	target := attachPartitionTarget{st: f.st, searchPath: f.searchPath, parentOID: r.parentOID, bound: table.proof(attachProofBound, check, "")}
+	if r.deflt.oid != 0 {
+		target.deflt = attachProof{kind: attachProofDefault, tableOID: r.deflt.oid, schema: r.deflt.schema, table: r.deflt.name, expr: exclusion}
+	}
+	return table, target, nil
+}
+
+// readMembership reads the parents of the table the attach resolved.
+func (f attachPartitionFlow) readMembership(ctx context.Context, table attachTable, target attachPartitionTarget) (attachMembership, error) {
 	var m attachMembership
 	err := briefTx{pool: f.pool}.read(ctx, "read the parents of "+table.qualified(), func(ctx context.Context, q querier) error {
 		var err error
 		m, err = readAttachMembership(ctx, q, target.bound)
 		return err
 	})
+	return m, err
+}
+
+// refusePrepare returns the attach's refusal of a table it would prepare: one
+// that is already a partition or inheritance child of another table, and a
+// DEFAULT partition whose write window the caller did not accept. It is the
+// last refusal before the attach gives the table anything.
+func (f attachPartitionFlow) refusePrepare(m attachMembership, table attachTable, target attachPartitionTarget) error {
+	if m.isPartition || len(m.parents) > 0 {
+		return fmt.Errorf("%w: %s is a partition or inheritance child of table %v", ErrAttachPartitionTable, table.qualified(), m.parents)
+	}
+	if target.hasDefault() && !f.opts.AcceptDefaultWriteWindow {
+		return fmt.Errorf("%w: %s; until the attach commits, writes it receives inside the new bound would fail",
+			ErrAttachPartitionDefaultWindow, target.deflt.qualified())
+	}
+	return nil
+}
+
+// attachTarget prepares the table and the DEFAULT partition unless the
+// table is already attached, then runs the attach step.
+func (f attachPartitionFlow) attachTarget(ctx context.Context, table attachTable, target attachPartitionTarget) error {
+	m, err := f.readMembership(ctx, table, target)
 	if err != nil {
 		return err
 	}
@@ -430,12 +486,8 @@ func resolveAttachName(ctx context.Context, tx pgx.Tx, schema, name string) (uin
 // prepare gives the standalone table, and the DEFAULT partition, everything
 // the attach needs to change only the catalog.
 func (f attachPartitionFlow) prepare(ctx context.Context, parentOID uint32, m attachMembership, table attachTable, target attachPartitionTarget) error {
-	if m.isPartition || len(m.parents) > 0 {
-		return fmt.Errorf("%w: %s is a partition or inheritance child of table %v", ErrAttachPartitionTable, table.qualified(), m.parents)
-	}
-	if target.hasDefault() && !f.opts.AcceptDefaultWriteWindow {
-		return fmt.Errorf("%w: %s; until the attach commits, writes it receives inside the new bound would fail",
-			ErrAttachPartitionDefaultWindow, target.deflt.qualified())
+	if err := f.refusePrepare(m, table, target); err != nil {
+		return err
 	}
 	proof, err := ensureAttachProof(ctx, f.pool, target.bound, f.opts.Validate, f.opts.HolderWait, f.tracker, f.started)
 	if err != nil {

@@ -1,0 +1,168 @@
+package cli
+
+import (
+	"fmt"
+	"strings"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/block/pg-sprite/internal/testutil"
+	"github.com/block/pg-sprite/pkg/dbconn"
+	"github.com/block/pg-sprite/pkg/executor"
+	"github.com/block/pg-sprite/pkg/migrate"
+	"github.com/block/pg-sprite/pkg/planner"
+	"github.com/block/pg-sprite/pkg/router"
+	"github.com/block/pg-sprite/pkg/verdict"
+)
+
+// An ATTACH PARTITION with a FOR VALUES bound plans as the online attach:
+// the dry run reports it executable with the online-attach execution and
+// attaches nothing, and the apply attaches the table, which then carries the
+// bound the statement gave it. A DEFAULT bound has no online path and stays
+// rewrite-required.
+func TestMigrateAlterAttachesAPartitionOnline(t *testing.T) {
+	url := testutil.StartPostgres(t)
+	pool, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: url})
+	require.NoError(t, err)
+	t.Cleanup(pool.Close)
+	schema := testutil.NewSchema(t, pool)
+	_, err = pool.Exec(t.Context(), fmt.Sprintf(`
+		CREATE TABLE %[1]s.orders (
+		    id  bigint NOT NULL,
+		    day date NOT NULL,
+		    CONSTRAINT orders_pkey PRIMARY KEY (id, day)
+		) PARTITION BY RANGE (day);
+		CREATE TABLE %[1]s.orders_2026 PARTITION OF %[1]s.orders
+		    FOR VALUES FROM ('2026-01-01') TO ('2027-01-01');
+		CREATE TABLE %[1]s.orders_2027 (id bigint, day date);
+		INSERT INTO %[1]s.orders_2027 SELECT g, DATE '2027-01-01' + (g %% 365) FROM generate_series(1, 200) g;
+		CREATE TABLE %[1]s.orders_other (id bigint NOT NULL, day date NOT NULL)`, schema))
+	require.NoError(t, err)
+	boundOf := func(table string) string {
+		var bound string
+		require.NoError(t, pool.QueryRow(t.Context(),
+			fmt.Sprintf(`SELECT COALESCE(pg_get_expr(relpartbound, oid), '') FROM pg_class WHERE oid = '%s.%s'::regclass`, schema, table)).Scan(&bound))
+		return bound
+	}
+	alter := fmt.Sprintf(`ALTER TABLE %[1]s.orders ATTACH PARTITION %[1]s.orders_2027 FOR VALUES FROM ('2027-01-01') TO ('2028-01-01')`, schema)
+
+	report := dryRunPlan(t, url, alter)
+	assert.Equal(t, router.DispositionExecute, report.Disposition)
+	require.Len(t, report.Statements, 1)
+	assert.Equal(t, planner.ExecutionOnlineAttach, report.Statements[0].Execution)
+	assert.Empty(t, report.Statements[0].Guidance)
+	assert.Empty(t, boundOf("orders_2027"), "the dry run attaches nothing")
+
+	v, err := runMigrate(t, newMigrateCmd(url, alter))
+	require.NoError(t, err)
+	assert.Equal(t, verdict.OutcomeExecuted, v.Outcome)
+	assert.Equal(t, schema+".orders", v.Table)
+	assert.Contains(t, v.Detail, "then attached it FOR VALUES FROM ('2027-01-01') TO ('2028-01-01')")
+	assert.Equal(t, "FOR VALUES FROM ('2027-01-01') TO ('2028-01-01')", boundOf("orders_2027"))
+
+	deflt := dryRunPlan(t, url, fmt.Sprintf(`ALTER TABLE %[1]s.orders ATTACH PARTITION %[1]s.orders_other DEFAULT`, schema))
+	assert.Equal(t, router.DispositionRewriteRequired, deflt.Disposition)
+	require.Len(t, deflt.Statements, 1)
+	assert.NotEqual(t, planner.ExecutionOnlineAttach, deflt.Statements[0].Execution)
+}
+
+// Beside a DEFAULT partition the online attach opens a write window on it,
+// which only --accept-default-write-window accepts, and the dry run reads the
+// same catalog the run does. Without the flag the dry run ends in the run's
+// own by-design refusal, with the refusal exit code, so a CI gate on it does
+// not pass an attach its run refuses; with the flag it plans the attach the
+// accepted run executes, and neither dry run gives either table anything. A
+// flag naming another table is rejected as the run rejects it. Once the
+// table is attached, rerunning the statement only drops leftover proofs and
+// opens no window, so both admit it without the flag. A statement naming the
+// attached table under another bound is stopped by both with
+// attach-partition-under-another-bound, which leaves the table as it is.
+func TestMigrateDryRunDecidesTheDefaultWriteWindowLikeApply(t *testing.T) {
+	url := testutil.StartPostgres(t)
+	pool, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: url})
+	require.NoError(t, err)
+	t.Cleanup(pool.Close)
+	schema := testutil.NewSchema(t, pool)
+	_, err = pool.Exec(t.Context(), fmt.Sprintf(`
+		CREATE TABLE %[1]s.orders (
+		    id  bigint NOT NULL,
+		    day date NOT NULL
+		) PARTITION BY RANGE (day);
+		CREATE TABLE %[1]s.orders_2026 PARTITION OF %[1]s.orders
+		    FOR VALUES FROM ('2026-01-01') TO ('2027-01-01');
+		CREATE TABLE %[1]s.orders_default PARTITION OF %[1]s.orders DEFAULT;
+		INSERT INTO %[1]s.orders VALUES (1, DATE '2030-06-01');
+		CREATE TABLE %[1]s.orders_2027 (
+		    id  bigint NOT NULL,
+		    day date NOT NULL
+		);
+		INSERT INTO %[1]s.orders_2027 SELECT g, DATE '2027-01-01' + (g %% 365) FROM generate_series(1, 200) g`, schema))
+	require.NoError(t, err)
+	parent := schema + ".orders"
+	alter := fmt.Sprintf(`ALTER TABLE %[1]s.orders ATTACH PARTITION %[1]s.orders_2027 FOR VALUES FROM ('2027-01-01') TO ('2028-01-01')`, schema)
+	checksOn := func(table string) int {
+		var n int
+		require.NoError(t, pool.QueryRow(t.Context(),
+			`SELECT count(*) FROM pg_constraint WHERE conrelid = $1::regclass AND contype = 'c'`, schema+"."+table).Scan(&n))
+		return n
+	}
+	refusal := func(cmd *MigrateCmd) verdict.Verdict {
+		v, err := runMigrate(t, cmd)
+		require.ErrorIs(t, err, verdict.ErrRefused, "the refusal exit code must not depend on --dry-run")
+		return v
+	}
+	withWindow := func(cmd *MigrateCmd, ack string) *MigrateCmd {
+		cmd.AcceptDefaultWriteWindow = ack
+		return cmd
+	}
+	dry := func(cmd *MigrateCmd) *MigrateCmd {
+		cmd.DryRun = true
+		return cmd
+	}
+
+	dryRefusal := refusal(dry(newMigrateCmd(url, alter)))
+	assert.Equal(t, verdict.OutcomeRefused, dryRefusal.Outcome)
+	assert.Equal(t, verdict.ReasonUnsupportedStatement, dryRefusal.Reason)
+	assert.Equal(t, verdict.ClassByDesign, dryRefusal.Class)
+	assert.Equal(t, parent, dryRefusal.Table)
+	assert.Equal(t, refusal(newMigrateCmd(url, alter)), dryRefusal, "the dry run must report the refusal the run reports")
+
+	accepted := dryRunPlanOf(t, withWindow(newMigrateCmd(url, alter), parent))
+	assert.Equal(t, router.DispositionExecute, accepted.Disposition)
+	require.Len(t, accepted.Statements, 1)
+	assert.Equal(t, planner.ExecutionOnlineAttach, accepted.Statements[0].Execution)
+	assert.Zero(t, checksOn("orders_2027"), "neither dry run gives the table a proof")
+	assert.Zero(t, checksOn("orders_default"), "neither dry run gives the DEFAULT partition a proof")
+
+	var out strings.Builder
+	err = dry(withWindow(newMigrateCmd(url, alter), schema+".orders_2027")).run(t.Context(), &out)
+	require.ErrorIs(t, err, migrate.ErrAcceptDefaultWriteWindowMismatch)
+	assert.Empty(t, out.String(), "a rejected acknowledgement plans nothing")
+
+	v, err := runMigrate(t, withWindow(newMigrateCmd(url, alter), parent))
+	require.NoError(t, err)
+	assert.Equal(t, verdict.OutcomeExecuted, v.Outcome)
+
+	rerun := dryRunPlan(t, url, alter)
+	assert.Equal(t, router.DispositionExecute, rerun.Disposition)
+	v, err = runMigrate(t, newMigrateCmd(url, alter))
+	require.NoError(t, err)
+	assert.Equal(t, verdict.OutcomeExecuted, v.Outcome)
+
+	// orders_2027 is attached FOR VALUES FROM ('2027-01-01') TO
+	// ('2028-01-01'); this statement asks for half of that year.
+	otherBound := fmt.Sprintf(`ALTER TABLE %[1]s.orders ATTACH PARTITION %[1]s.orders_2027 FOR VALUES FROM ('2027-01-01') TO ('2027-07-01')`, schema)
+	out.Reset()
+	err = dry(newMigrateCmd(url, otherBound)).run(t.Context(), &out)
+	require.Error(t, err, "the dry run stops where the run stops")
+	assert.Equal(t, executor.CodeAttachPartitionUnderAnotherBound, executor.OutcomeCode(err))
+	v, err = runMigrate(t, newMigrateCmd(url, otherBound))
+	require.Error(t, err)
+	assert.Equal(t, string(executor.CodeAttachPartitionUnderAnotherBound), v.Code)
+	var bound string
+	require.NoError(t, pool.QueryRow(t.Context(),
+		`SELECT pg_get_expr(relpartbound, oid) FROM pg_class WHERE oid = $1::regclass`, schema+".orders_2027").Scan(&bound))
+	assert.Equal(t, "FOR VALUES FROM ('2027-01-01') TO ('2028-01-01')", bound, "the table keeps its bound")
+}

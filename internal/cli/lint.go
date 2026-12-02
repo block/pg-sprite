@@ -9,10 +9,14 @@ import (
 
 	"github.com/block/pg-sprite/pkg/lint"
 	"github.com/block/pg-sprite/pkg/statement"
+	"github.com/block/pg-sprite/pkg/verdict"
 )
 
 // ErrLintFindings is returned by lint when the script has error-severity
-// findings, so the process exits non-zero; warnings alone pass.
+// findings, the statements the engine would refuse. It is always wrapped
+// together with verdict.ErrRefused, so the process exits with the refusal
+// code, as every other command does for a refusal; warnings alone pass. An
+// unreadable or unparsable script is an input error and exits 1.
 var ErrLintFindings = errors.New("lint found errors")
 
 // onlineDDLReferenceURL is where output that recommends a safer form sends
@@ -22,7 +26,8 @@ const onlineDDLReferenceURL = "https://github.com/block/pg-sprite/blob/main/docs
 
 // runLint lints a DDL script: parse every statement through the PostgreSQL
 // grammar, classify it with zero live facts, and report typed findings.
-// Offline — no database. A clean script prints nothing.
+// Offline — no database. A clean script prints the lint summary alone, or
+// the empty report under --json.
 func (c *LintCmd) runLint(in io.Reader, out io.Writer) error {
 	var src []byte
 	var err error
@@ -46,13 +51,28 @@ func (c *LintCmd) runLint(in io.Reader, out io.Writer) error {
 		if err := enc.Encode(report); err != nil {
 			return fmt.Errorf("write lint report: %w", err)
 		}
-	} else if err := writeLintText(out, c.palette(out), sourceName(c.Path), report); err != nil {
+	} else if err := c.writeScriptText(out, string(src), report); err != nil {
 		return err
 	}
 	if report.Errors > 0 {
-		return fmt.Errorf("%w: %d", ErrLintFindings, report.Errors)
+		return fmt.Errorf("%w: %w: %d", verdict.ErrRefused, ErrLintFindings, report.Errors)
 	}
 	return nil
+}
+
+// writeScriptText renders a script's report as text. A clean report of a
+// script that holds no statement, such as one of comments alone or an empty
+// file, says so, so a truncated file in a CI log never reads as checked.
+func (c *LintCmd) writeScriptText(out io.Writer, src string, report lint.Report) error {
+	empty := false
+	if len(report.Findings) == 0 {
+		stmts, err := statement.Split(src)
+		if err != nil {
+			return fmt.Errorf("count the script's statements: %w", err)
+		}
+		empty = len(stmts) == 0
+	}
+	return writeLintText(out, c.palette(out), sourceName(c.Path), report, empty)
 }
 
 // lintDesired checks a desired schema file offline with the file admission
@@ -62,18 +82,18 @@ func (c *LintCmd) runLint(in io.Reader, out io.Writer) error {
 // schema-qualified name, CREATE INDEX CONCURRENTLY, an index on another
 // table, no CREATE TABLE, an invalid row-security rule, or invalid SQL) is an
 // input error, as it is for diff: it exits 1 with the error and prints no
-// verdict. An admitted file is clean: text prints nothing and JSON prints the
-// empty lint report. Its statements are declarations, not operations, so the
-// script rules do not apply to them; how the file differs from a live table
-// is diff's to report, because only diff reads the table, and so is a table
-// shape refused when the server builds it: admission does not mean planning
-// will succeed.
+// verdict. An admitted file is clean: text prints the clean summary line and
+// JSON prints the empty lint report. Its statements are declarations, not
+// operations, so the script rules do not apply to them; how the file differs
+// from a live table is diff's to report, because only diff reads the table,
+// and so is a table shape refused when the server builds it: admission does
+// not mean planning will succeed.
 func (c *LintCmd) lintDesired(out io.Writer, src string) error {
 	if _, err := statement.ParseDesiredFile(src); err != nil {
 		return desiredFileRefusal(out, c.palette(out), c.JSON, false, err, "")
 	}
 	if !c.JSON {
-		return nil
+		return writeLintText(out, c.palette(out), sourceName(c.Path), lint.EmptyReport(), false)
 	}
 	enc := json.NewEncoder(out)
 	enc.SetIndent("", "  ")

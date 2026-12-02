@@ -73,7 +73,7 @@ func (c *DiffCmd) run(ctx context.Context, out io.Writer) error {
 		"table_exists", report.TableExists != nil && *report.TableExists,
 		"disposition", string(report.Disposition))
 
-	return c.writeDiffReport(out, report)
+	return c.writeDiffReport(out, report, nil)
 }
 
 // runEnumTypeDiff is the diff flow for a desired enum type file: the plan
@@ -93,10 +93,14 @@ func (c *DiffCmd) runEnumTypeDiff(ctx context.Context, out io.Writer, desired st
 		return desiredFileRefusal(out, c.palette(out), c.JSON, c.SQL, err, desired.Statements()[0].SQL())
 	}
 	logger.Debug("enum type diff derived", "schema", report.Schema, "type", report.Type, "changes", len(report.Statements))
-	return c.writeDiffReport(out, report)
+	return c.writeDiffReport(out, report, nil)
 }
 
-func (c *DiffCmd) writeDiffReport(out io.Writer, report plan.Report) error {
+// writeDiffReport prints report in the command's format. preflight is the
+// copy-and-swap policy a desired-state dry run ran the route's preflight
+// under for the plan, which the text names, or nil when no preflight ran,
+// as for diff.
+func (c *DiffCmd) writeDiffReport(out io.Writer, report plan.Report, preflight *copySwapRunFlags) error {
 	var err error
 	switch {
 	case c.JSON:
@@ -104,7 +108,7 @@ func (c *DiffCmd) writeDiffReport(out io.Writer, report plan.Report) error {
 	case c.SQL:
 		err = writePlanText(out, report)
 	default:
-		err = writeDiffText(out, c.palette(out), report)
+		err = writeDiffText(out, c.palette(out), report, diffFraming{desired: c.Desired, foreignKeySchemas: c.ForeignKeySchema, dryRun: c.dryRun, preflight: preflight})
 	}
 	if err != nil {
 		return err
@@ -151,7 +155,7 @@ func writePlanText(out io.Writer, report plan.Report) error {
 			if _, err := fmt.Fprintln(out, sqlDiagnosticComment(fmt.Sprintf("no changes: enum type %s.%s carries every label the file lists", report.Schema, report.Type))); err != nil {
 				return fmt.Errorf("write plan: %w", err)
 			}
-			return nil
+			return writeAdvisoryText(out, report.Advisories)
 		}
 		if len(report.Advisories) == 0 {
 			if _, err := fmt.Fprintln(out, "-- no changes: live table matches the desired schema"); err != nil {
@@ -192,11 +196,11 @@ func writePlanText(out io.Writer, report plan.Report) error {
 }
 
 // writeAdvisoryText emits each plan advisory as an SQL comment: the typed
-// kind, the index, and the kind's description. Comments only — an advisory
-// is never a statement to run.
+// kind, the index or label, and the kind's description. Comments only — an
+// advisory is never a statement to run.
 func writeAdvisoryText(out io.Writer, advisories []schemadiff.Advisory) error {
 	for _, a := range advisories {
-		if _, err := fmt.Fprintln(out, sqlDiagnosticComment(fmt.Sprintf("%s: index %q %s", a.Kind, a.Index, a.Kind.Description()))); err != nil {
+		if _, err := fmt.Fprintln(out, sqlDiagnosticComment(fmt.Sprintf("%s: %s %s", a.Kind, a.Subject(), a.Kind.Description()))); err != nil {
 			return fmt.Errorf("write plan: %w", err)
 		}
 	}

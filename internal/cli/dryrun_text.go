@@ -45,7 +45,7 @@ func writeDryRunTextWithCopySwapFlags(out io.Writer, pal palette, report plan.Re
 	w := &stickyWriter{out: out, pal: pal}
 	steps, refused := 0, 0
 	for i, ps := range report.Statements {
-		s, r := writeStatementDiagnostics(w, i+1, ps, "pg-sprite", "")
+		s, r := writeStatementDiagnostics(w, i+1, ps, "pg-sprite", "", copySwapPreflightRan)
 		steps += s
 		refused += r
 	}
@@ -102,6 +102,7 @@ func writeDependentHelp(w *stickyWriter, d planner.Decision) {
 	}
 	help(planner.ReasonDependentPolicy, "policy", "policies", d.DependentPolicies, d.DependentFix.Help("policies"))
 	help(planner.ReasonDependentTrigger, "trigger", "triggers", d.DependentTriggers, d.DependentFix.Help("triggers"))
+	help(planner.ReasonDependentRule, "rule", "rules", d.DependentRules, d.DependentFix.Help("rules"))
 	help(planner.ReasonDependentPublication, "publication", "publications", d.DependentPublications, planner.PublicationHelp(d.Kind))
 	help(planner.ReasonDependentGeneratedColumn, "generated column", "generated columns", d.DependentGeneratedColumns, planner.GeneratedColumnHelp)
 }
@@ -133,6 +134,25 @@ func writeSubscriptions(w *stickyWriter, d planner.Decision) {
 	}
 }
 
+// copySwapPreflightRead is what a report's reader knows of the
+// copy-and-swap route's preflight for one statement the route runs.
+type copySwapPreflightRead int
+
+const (
+	// copySwapPreflightNotRun: the report ran no preflight, as diff runs
+	// none.
+	copySwapPreflightNotRun copySwapPreflightRead = iota
+	// copySwapPreflightRan: the dry run ran it under the command's flags
+	// against the table as the statement finds it.
+	copySwapPreflightRan
+	// copySwapPreflightAtRunTime: the dry run ran it under the command's
+	// flags against the live table, as the run's admission does, but
+	// statements planned before this one change the table first, so the
+	// run's reading when it reaches this statement is one only the run can
+	// make.
+	copySwapPreflightAtRunTime
+)
+
 // writeStatementDiagnostics renders one plan statement's labeled entries —
 // the statement itself, its refusal, its classifications, guidance, the
 // substitution notes, and the docs anchors — and returns the execution
@@ -140,9 +160,9 @@ func writeSubscriptions(w *stickyWriter, d planner.Decision) {
 // runner names what executes the plan in the substitution note: the dry-run
 // report speaks as the invocation itself ("pg-sprite" — re-run without
 // --dry-run), while the diff report never executes and routes execution
-// through the migrate front door ("pg-sprite migrate"). desiredTable is as
-// writeExecutionNotes takes it.
-func writeStatementDiagnostics(w *stickyWriter, n int, ps plan.Statement, runner, desiredTable string) (steps, refused int) {
+// through the migrate front door ("pg-sprite migrate"). desiredTable and
+// preflight are as writeExecutionNotes takes them.
+func writeStatementDiagnostics(w *stickyWriter, n int, ps plan.Statement, runner, desiredTable string, preflight copySwapPreflightRead) (steps, refused int) {
 	w.entry(fmt.Sprintf("statement %d:", n))
 	w.printf("  %s;\n", ps.SQL)
 	codes := writeRefusal(w, ps)
@@ -152,7 +172,14 @@ func writeStatementDiagnostics(w *stickyWriter, n int, ps plan.Statement, runner
 	// whose type makes it NOT NULL, whose path names that type.
 	notNullHelped := false
 	columnLimitHelped := false
-	for _, d := range ps.Decisions {
+	decisions := ps.Decisions
+	if ps.Resumes != nil {
+		// The decisions classify the table's current shape, which the run
+		// does not route: it resumes the stopped copy-and-swap run, and the
+		// resume note below says so.
+		decisions = nil
+	}
+	for _, d := range decisions {
 		w.diag(decisionSeverity(ps, d), string(d.Reason),
 			fmt.Sprintf("%s — %s", d.Operation, decisionImpactText(d)))
 		codes = appendCode(codes, string(d.Reason))
@@ -181,6 +208,12 @@ func writeStatementDiagnostics(w *stickyWriter, n int, ps plan.Statement, runner
 			columnLimitHelped = true
 			w.diag("help", "", planner.ColumnLimitHelp(d.ColumnLimit))
 		}
+		if d.Reason == planner.ReasonTablespaceNotFound {
+			w.diag("help", "", planner.TablespaceNotFoundHelp)
+		}
+		if d.Reason == planner.ReasonTablespaceCreateDenied {
+			w.diag("help", "", planner.TablespaceCreateDeniedHelp)
+		}
 	}
 	if ps.Destructive {
 		w.diag("warning", "destructive", "this change discards live data or structure")
@@ -200,7 +233,7 @@ func writeStatementDiagnostics(w *stickyWriter, n int, ps plan.Statement, runner
 		w.diag("help", string(ps.Guidance), suggest.ManualPath(ps.Guidance))
 	}
 	if ps.Disposition == router.DispositionExecute {
-		steps = writeExecutionNotes(w, ps, runner, desiredTable)
+		steps = writeExecutionNotes(w, ps, runner, desiredTable, preflight)
 	}
 	if len(codes) > 0 {
 		w.entry("docs:")
@@ -312,20 +345,39 @@ func rewriteRequiredRefusalText(ps plan.Statement) string {
 //
 // desiredTable is the table a desired-state plan converges, or "" for an
 // imperative statement. An imperative dry run takes the run's copy-and-swap
-// flags and runs the route's preflight under them, so its note says so; a
-// desired-state preview runs none, so its note names what the run needs.
+// flags and runs the route's preflight under them, so its note says so. For
+// a desired-state plan, preflight says what the report knows of the
+// preflight: diff runs none, so its note names what the run needs; a
+// desired-state dry run runs it once against the live table, as the run's
+// admission does, so its note says so, and for a statement the plan changes
+// the table before, that the run checks it again at execution time.
 // Desired-state execution rejects --block-writes, so a desired plan's note
 // points offline mode at migrate --alter instead.
-func writeExecutionNotes(w *stickyWriter, ps plan.Statement, runner, desiredTable string) int {
+func writeExecutionNotes(w *stickyWriter, ps plan.Statement, runner, desiredTable string, preflight copySwapPreflightRead) int {
 	if ps.Backend == router.BackendCopyAndSwap {
 		if desiredTable == "" {
 			// The imperative dry run ran the route's preflight under the
 			// run's own flags, which its copy-and-swap entry names.
-			w.diag("note", "", runner+" will run it as a copy-and-swap: build a shadow table with the change applied, copy the rows into it, verify, then swap the two under a brief lock")
+			if ps.Resumes != nil {
+				w.diag("note", "", runner+" will resume the copy-and-swap run of this statement stopped in phase "+ps.Resumes.Phase+
+					": it carries on from that phase with what the run left standing, whatever the statement routes to against the table's current shape")
+			} else {
+				w.diag("note", "", runner+" will run it as a copy-and-swap: build a shadow table with the change applied, copy the rows into it, verify, then swap the two under a brief lock")
+			}
 			w.diag("note", "", "this dry run ran the route's preflight under this command's flags — privileges, the table's shape, logical decoding for a live run, free disk — and wrote nothing; the run reads it again before anything executes")
 			return 1
 		}
 		offline := "offline mode, which blocks the table's writes until the swap, runs one statement at a time with pg-sprite migrate --alter --block-writes " + desiredTable
+		if preflight != copySwapPreflightNotRun {
+			w.diag("note", "", runner+" will run it as a copy-and-swap: build a shadow table with the change applied, copy the rows into it while streaming live writes, verify, then swap the two under a brief lock ("+offline+")")
+			ran := "this dry run ran the route's preflight under this command's flags against the live table — privileges, the table's shape, logical decoding, free disk — as the run does before any planned statement executes, and wrote nothing"
+			if preflight == copySwapPreflightAtRunTime {
+				w.diag("note", "", ran+"; the statements planned before this one change the table first, so the run checks this statement's preflight again at execution time, against the table they leave, which this dry run cannot read, and refuses it there with those statements already committed when it fails")
+				return 1
+			}
+			w.diag("note", "", ran+"; the run reads it again before this statement executes")
+			return 1
+		}
 		w.diag("note", "", runner+" will run it as a copy-and-swap: build a shadow table with the change applied, copy the rows into it while streaming live writes, verify, then swap the two under a brief lock (needs --copy-and-swap to open the preview route, --free-disk, and logical decoding on the server; "+offline+")")
 		w.diag("note", "", "the route's preflight — free disk, logical decoding, triggers, dependent views, publication membership — is not part of this dry run; the run reads it before anything executes and refuses with nothing run when it fails")
 		return 1
@@ -343,6 +395,11 @@ func writeExecutionNotes(w *stickyWriter, ps plan.Statement, runner, desiredTabl
 	if ps.Execution == planner.ExecutionPartitionedForeignKeyBuild {
 		w.diag("note", "", runner+" will add the foreign key partition by partition instead of running the statement: give each partition the foreign key NOT VALID and validate it while writes continue, then run the parent's ADD CONSTRAINT, which adopts them in one brief transaction that validates nothing and holds ACCESS EXCLUSIVE on the referenced table")
 		w.diag("note", "", "the partitions are listed when the run starts, each step commits on its own, and an interrupted run is resumed by running the same statement again")
+		return 1
+	}
+	if ps.Execution == planner.ExecutionOnlineAttach {
+		w.diag("note", "", runner+" will attach the table online instead of running the statement: give it a validated CHECK proving the bound, the parent's CHECKs and NOT NULLs, the parent's indexes built concurrently, and validated foreign keys while writes continue, then run the ATTACH, which scans and builds nothing in one brief transaction")
+		w.diag("note", "", "each step commits on its own, and an interrupted run is resumed by running the same statement again")
 		return 1
 	}
 	if substituted(ps) {
@@ -499,7 +556,7 @@ func impactText(r planner.Reason) string {
 	case planner.ReasonGeneratedStored:
 		return "computing the stored column forces a full table rewrite under an exclusive lock that blocks reads and writes"
 	case planner.ReasonTypeRewrite:
-		return "converting or checking every row for the column's type forces a full table rewrite under an exclusive lock that blocks reads and writes"
+		return "the column's new type forces a full table rewrite, or a rebuild of every index on the column (every partition's, on a partitioned table), under an exclusive lock that blocks reads and writes"
 	case planner.ReasonRelocation:
 		return "physically moves the table's storage: rewrite-scale I/O under an exclusive lock that blocks reads and writes"
 	case planner.ReasonPartitionParentLock:
@@ -512,6 +569,8 @@ func impactText(r planner.Reason) string {
 		return "changes a column a row-level security policy reads; PostgreSQL refuses this until the policy is dropped"
 	case planner.ReasonDependentTrigger:
 		return "changes a column a trigger's UPDATE OF list or WHEN condition names; PostgreSQL refuses this until the trigger is dropped"
+	case planner.ReasonDependentRule:
+		return "changes a column a rewrite rule reads; PostgreSQL refuses this until the rule is dropped"
 	case planner.ReasonDependentPublication:
 		return "changes a column a publication's column list or row filter names; PostgreSQL refuses this until the publication stops naming it"
 	case planner.ReasonDependentGeneratedColumn:
@@ -522,6 +581,10 @@ func impactText(r planner.Reason) string {
 		return "adds a NOT NULL column with no default to a table that holds rows; PostgreSQL refuses this because every existing row would hold NULL"
 	case planner.ReasonColumnLimit:
 		return "adds a column to a table that has used all of PostgreSQL's column numbers; a dropped column keeps its number until the table is rebuilt"
+	case planner.ReasonTablespaceNotFound:
+		return "names a tablespace the server does not have; PostgreSQL refuses this"
+	case planner.ReasonTablespaceCreateDenied:
+		return "names a tablespace the connected role holds no CREATE privilege on; PostgreSQL refuses this"
 	case planner.ReasonCascadingDrop:
 		return "CASCADE also drops the views, row-level security policies, and other tables' foreign keys that depend on it; drop those explicitly and resubmit without CASCADE"
 	case planner.ReasonUnsupportedOperation:
@@ -586,7 +649,7 @@ func refuseText(ps plan.Statement, r verdict.Reason) string {
 	if r == verdict.ReasonDeclarativeForeignKey {
 		return foreignKeyRefusalText(ps.RefusalCause)
 	}
-	if r != verdict.ReasonUnsupportedStatement {
+	if r != verdict.ReasonUnsupportedStatement && !routeRefused(ps, r) {
 		return verdictText(r)
 	}
 	if ps.Kind == schemadiff.ChangeSetGeneratedExpression {
@@ -611,6 +674,10 @@ func refuseText(ps plan.Statement, r verdict.Reason) string {
 		return d.Operation + " changes a column named by " + planner.DependentsPhrase("trigger", "triggers", d.DependentTriggers) +
 			", and PostgreSQL refuses to retype or drop a column while a trigger's UPDATE OF list or WHEN condition names it"
 	}
+	if d.Reason == planner.ReasonDependentRule {
+		return d.Operation + " changes a column read by " + planner.DependentsPhrase("rule", "rules", d.DependentRules) +
+			", and PostgreSQL refuses to retype or drop a column while a rule reads it"
+	}
 	if d.Reason == planner.ReasonDependentPublication {
 		return d.Operation + " changes a column named by " + planner.DependentsPhrase("publication", "publications", d.DependentPublications) +
 			", and PostgreSQL refuses to retype or drop a column while a publication's column list or row filter names it"
@@ -632,7 +699,21 @@ func refuseText(ps plan.Statement, r verdict.Reason) string {
 		return d.Operation + " adds a column to " + planner.ColumnLimitSubject(d.ColumnLimit) +
 			", and a dropped column keeps its number until the table is rebuilt"
 	}
+	if d.Reason == planner.ReasonTablespaceNotFound {
+		return d.Operation + " names a tablespace the server does not have, and PostgreSQL refuses it"
+	}
+	if d.Reason == planner.ReasonTablespaceCreateDenied {
+		return d.Operation + " names a tablespace the connected role holds no CREATE privilege on, and PostgreSQL refuses it"
+	}
 	return "the planner knows no safe path for " + d.Operation
+}
+
+// routeRefused reports whether r is the reason of the refusal the planner's
+// refused operations are keyed on (plan.RoutedRefusal), so that
+// operation's decision explains it, as it does for insufficient-privileges
+// on a tablespace the role may not name.
+func routeRefused(ps plan.Statement, r verdict.Reason) bool {
+	return plan.FirstRefusedReason(ps.Decisions) != "" && plan.RoutedRefusal(ps.Decisions).Reason() == r
 }
 
 // firstRefusal returns the first decision the planner refused — the same

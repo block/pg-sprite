@@ -6,6 +6,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/block/pg-sprite/pkg/plan"
 	"github.com/block/pg-sprite/pkg/planner"
 	"github.com/block/pg-sprite/pkg/router"
 	"github.com/block/pg-sprite/pkg/statement"
@@ -29,6 +30,8 @@ func routedAddColumn(t *testing.T, sql string, proofs map[string]statement.AddCo
 
 // A column add routed off the native path only because its probe met
 // another session's lock is still the backend-unavailable refusal, but
+// it carries the add-column-probe-locked cause and the environmental
+// class, so an orchestrator retries it without reading the detail, and
 // its detail says the rewrite is unproven and to plan again once the
 // lock is released, not that PostgreSQL would rewrite the table.
 func TestBackendUnavailableVerdictForAnUnprovenAddColumnSaysToPlanAgain(t *testing.T) {
@@ -38,27 +41,36 @@ func TestBackendUnavailableVerdictForAnUnprovenAddColumnSaysToPlanAgain(t *testi
 	v := backendUnavailableVerdict(st, rs)
 
 	assert.Equal(t, verdict.ReasonBackendUnavailable, v.Reason)
-	assert.Equal(t, verdict.ClassCapabilityBoundary, v.Class)
+	assert.Equal(t, verdict.CauseAddColumnProbeLocked, v.Cause)
+	assert.Equal(t, verdict.ClassEnvironmental, v.Class)
+	r, err := v.Refusal()
+	require.NoError(t, err, "the verdict's refusal fields are the registry's")
+	assert.Equal(t, addColumnProbeLockedRefusal(), r)
 	assert.Contains(t, v.Detail, "could not prove")
 	assert.Contains(t, v.Detail, "plan the change again once the lock is released")
 	assert.NotContains(t, v.Detail, "PostgreSQL would rewrite the table")
 }
 
 // A column add the probe proved rewrites the table keeps the rewrite
-// detail: planning again would not change the answer.
+// detail and the capability-boundary refusal with no cause: planning
+// again would not change the answer.
 func TestBackendUnavailableVerdictForAProvenRewriteSaysItRewrites(t *testing.T) {
 	st, rs := routedAddColumn(t, `ALTER TABLE app.accounts ADD COLUMN created timestamptz DEFAULT clock_timestamp()`,
 		map[string]statement.AddColumnProof{"created": statement.AddColumnDefaultRewrites})
 
 	v := backendUnavailableVerdict(st, rs)
 
+	assert.Equal(t, verdict.ReasonBackendUnavailable, v.Reason)
+	assert.Equal(t, verdict.CauseNone, v.Cause)
+	assert.Equal(t, verdict.ClassCapabilityBoundary, v.Class)
 	assert.Contains(t, v.Detail, "PostgreSQL would rewrite the table")
 	assert.NotContains(t, v.Detail, "plan the change again")
 }
 
 // An unproven add beside an operation that rewrites the table whatever
-// the probe proves keeps the rewrite detail, since planning again would
-// still refuse the statement.
+// the probe proves keeps the rewrite detail and the capability-boundary
+// refusal with no cause, since planning again would still refuse the
+// statement.
 func TestBackendUnavailableVerdictForAnUnprovenAddBesideARewriteSaysItRewrites(t *testing.T) {
 	st, rs := routedAddColumn(t, `ALTER TABLE app.accounts
 		ADD COLUMN note text DEFAULT 'none',
@@ -67,8 +79,96 @@ func TestBackendUnavailableVerdictForAnUnprovenAddBesideARewriteSaysItRewrites(t
 
 	v := backendUnavailableVerdict(st, rs)
 
+	assert.Equal(t, verdict.ReasonBackendUnavailable, v.Reason)
+	assert.Equal(t, verdict.CauseNone, v.Cause)
+	assert.Equal(t, verdict.ClassCapabilityBoundary, v.Class)
 	assert.Contains(t, v.Detail, "PostgreSQL would rewrite the table")
 	assert.NotContains(t, v.Detail, "plan the change again")
+}
+
+// The probe gives no proof for an ADD COLUMN IF NOT EXISTS of a column the
+// table already has, so the add is unverified without having met a lock.
+// Planning again changes nothing for it, so the refusal carries no retry
+// cause.
+func TestBackendUnavailableVerdictForAnUnprobedAddCarriesNoRetryCause(t *testing.T) {
+	st, rs := routedAddColumn(t, `ALTER TABLE app.accounts ADD COLUMN IF NOT EXISTS created timestamptz DEFAULT clock_timestamp()`,
+		map[string]statement.AddColumnProof{})
+
+	v := backendUnavailableVerdict(st, rs)
+
+	assert.Equal(t, verdict.ReasonBackendUnavailable, v.Reason)
+	assert.Equal(t, verdict.CauseNone, v.Cause)
+	assert.Equal(t, verdict.ClassCapabilityBoundary, v.Class)
+	assert.NotContains(t, v.Detail, "plan the change again")
+}
+
+// One add met a lock and another was never probed: the unprobed add stays
+// off the native path however often the statement is planned, so the
+// statement carries no retry cause.
+func TestBackendUnavailableVerdictForALockedAddBesideAnUnprobedAddCarriesNoRetryCause(t *testing.T) {
+	st, rs := routedAddColumn(t, `ALTER TABLE app.accounts
+		ADD COLUMN note text DEFAULT 'none',
+		ADD COLUMN IF NOT EXISTS created timestamptz DEFAULT clock_timestamp()`,
+		map[string]statement.AddColumnProof{"note": statement.AddColumnUnproven})
+
+	v := backendUnavailableVerdict(st, rs)
+
+	assert.Equal(t, verdict.CauseNone, v.Cause)
+	assert.Equal(t, verdict.ClassCapabilityBoundary, v.Class)
+}
+
+// A desired-state plan reaches the same unproven add through the same
+// probe, so its whole-plan refusal carries the same cause and class as the
+// one-statement door's.
+func TestDesiredRefusalOfALockedAddCarriesTheRetryCause(t *testing.T) {
+	sql := `ALTER TABLE app.accounts ADD COLUMN note text DEFAULT 'none'`
+	_, rs := routedAddColumn(t, sql, map[string]statement.AddColumnProof{"note": statement.AddColumnUnproven})
+
+	r, detail := statementRefusal(0, plan.Statement{SQL: sql, Disposition: rs.Disposition, Decisions: rs.Decisions})
+
+	assert.Equal(t, verdict.CauseAddColumnProbeLocked, r.Cause())
+	assert.Equal(t, verdict.ClassEnvironmental, r.Class())
+	assert.Contains(t, detail, "plan the change again once the lock is released")
+}
+
+// A desired-state plan whose first refused statement is a locked add and
+// whose later statement blocks the table carries no retry cause: planning
+// again once the lock is released would still meet the blocking statement,
+// so the refusal goes to the operator.
+func TestDesiredRefusalOfALockedAddBeforeABlockingStatementCarriesNoRetryCause(t *testing.T) {
+	sql := `ALTER TABLE app.accounts ADD COLUMN note text DEFAULT 'none'`
+	_, rs := routedAddColumn(t, sql, map[string]statement.AddColumnProof{"note": statement.AddColumnUnproven})
+	report := plan.Report{Statements: []plan.Statement{
+		{SQL: sql, Disposition: rs.Disposition, Decisions: rs.Decisions},
+		{SQL: `ALTER TABLE app.accounts ALTER COLUMN id TYPE text`, Disposition: router.DispositionRewriteRequired},
+	}}
+
+	r, detail, blocked := firstPlanRefusal(report, func(plan.Statement) bool { return false })
+
+	require.True(t, blocked)
+	assert.Equal(t, verdict.ReasonBackendUnavailable, r.Reason(), "the first refused statement still names the refusal")
+	assert.Equal(t, verdict.CauseNone, r.Cause())
+	assert.Equal(t, verdict.ClassCapabilityBoundary, r.Class())
+	assert.Contains(t, detail, "planned statement 1 (")
+}
+
+// A desired-state plan whose every refused statement is a locked add keeps
+// the retry cause: releasing the lock clears each of them.
+func TestDesiredRefusalOfTwoLockedAddsCarriesTheRetryCause(t *testing.T) {
+	first := `ALTER TABLE app.accounts ADD COLUMN note text DEFAULT 'none'`
+	_, rs1 := routedAddColumn(t, first, map[string]statement.AddColumnProof{"note": statement.AddColumnUnproven})
+	second := `ALTER TABLE app.accounts ADD COLUMN tag text DEFAULT 'none'`
+	_, rs2 := routedAddColumn(t, second, map[string]statement.AddColumnProof{"tag": statement.AddColumnUnproven})
+	report := plan.Report{Statements: []plan.Statement{
+		{SQL: first, Disposition: rs1.Disposition, Decisions: rs1.Decisions},
+		{SQL: second, Disposition: rs2.Disposition, Decisions: rs2.Decisions},
+	}}
+
+	r, _, blocked := firstPlanRefusal(report, func(plan.Statement) bool { return false })
+
+	require.True(t, blocked)
+	assert.Equal(t, verdict.CauseAddColumnProbeLocked, r.Cause())
+	assert.Equal(t, verdict.ClassEnvironmental, r.Class())
 }
 
 // A rewrite-required verdict's detail states the steps its guidance names,

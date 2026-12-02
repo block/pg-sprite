@@ -85,7 +85,7 @@ dry_run() {
         else
             assert_eq "dry-run refusal exit of [$sql]" 2 "$status"
         fi
-        assert_eq "plan format_version of [$sql]" 42 "$(jq -r '.format_version' <<<"$out")"
+        assert_eq "plan format_version of [$sql]" 49 "$(jq -r '.format_version' <<<"$out")"
         assert_eq "disposition of [$sql]" "$disposition" "$(jq -r '.disposition' <<<"$out")"
         assert_eq "route of [$sql]" "$route" "$(jq -r '.statements[0].route' <<<"$out")"
         assert_eq "reason of [$sql]" "$reason" "$(jq -r '.statements[0].decisions[0].reason' <<<"$out")"
@@ -344,7 +344,7 @@ diff_plan() {
     if [ "$CHECK" = 1 ]; then
         out=$("$PGS" diff --url "$PG_DSN" --desired "$desired" --schema public --json) || status=$?
         assert_eq "diff exit of [$desired]" 0 "$status"
-        assert_eq "diff format_version of [$desired]" 42 "$(jq -r '.format_version' <<<"$out")"
+        assert_eq "diff format_version of [$desired]" 49 "$(jq -r '.format_version' <<<"$out")"
         assert_eq "statement count of [$desired]" "$count" "$(jq -r '.statements | length' <<<"$out")"
         case "$(jq -r '.statements[0].sql' <<<"$out")" in
         *"$fragment"*) ;;
@@ -371,7 +371,7 @@ diff_advisory() {
     if [ "$CHECK" = 1 ]; then
         out=$("$PGS" diff --url "$PG_DSN" --desired "$desired" --schema public --json) || status=$?
         assert_eq "diff exit of [$desired]" 0 "$status"
-        assert_eq "diff format_version of [$desired]" 42 "$(jq -r '.format_version' <<<"$out")"
+        assert_eq "diff format_version of [$desired]" 49 "$(jq -r '.format_version' <<<"$out")"
         assert_eq "diff disposition of [$desired]" execute "$(jq -r '.disposition' <<<"$out")"
         assert_eq "statement count of [$desired]" "$count" "$(jq -r '.statements | length' <<<"$out")"
         assert_eq "advisory count of [$desired]" 1 "$(jq -r '.advisories | length' <<<"$out")"
@@ -399,7 +399,7 @@ diff_refused() {
     if [ "$CHECK" = 1 ]; then
         out=$("$PGS" diff --url "$PG_DSN" --desired "$desired" --schema public --json) || status=$?
         assert_eq "diff refusal exit of [$desired]" 2 "$status"
-        assert_eq "diff format_version of [$desired]" 42 "$(jq -r '.format_version' <<<"$out")"
+        assert_eq "diff format_version of [$desired]" 49 "$(jq -r '.format_version' <<<"$out")"
         assert_eq "diff disposition of [$desired]" refuse "$(jq -r '.disposition' <<<"$out")"
         assert_eq "diff reason of [$desired]" unsupported-statement "$(jq -r '.statements[0].reason' <<<"$out")"
         assert_eq "diff class of [$desired]" "$class" "$(jq -r '.statements[0].class' <<<"$out")"
@@ -427,12 +427,11 @@ run_pull() {
         "$PGS" pull --url "$PG_DSN" --schema public --out "$out_dir" || echo "(exit $?)"
     fi
 
-    # Every exported file re-diffs to zero statements — except the one table
-    # carrying an invalid index (contacts, seeded that way): pull renders the
-    # index like any other, so its baseline re-diffs to exactly one
-    # create-index, and the plan's rebuild advisory names the entry. That
-    # lone create is the signal that a just-exported table carries an
-    # unfinished build (docs/pull.md).
+    # Every exported file re-diffs to zero statements. The one table carrying
+    # an invalid index (contacts, seeded that way) does too, because pull
+    # leaves the index out of its file; the plan's invalid-index-undeclared
+    # advisory names the entry, so the unfinished build stays visible
+    # (docs/pull.md).
     for desired in "$out_dir"/*.sql; do
         step "zero-diff proof: $desired"
         status=0
@@ -440,13 +439,13 @@ run_pull() {
             out=$("$PGS" diff --url "$PG_DSN" --schema public --desired "$desired" --json) || status=$?
             assert_eq "diff exit of [$desired]" 0 "$status"
             # Plan report contract version (plan.FormatVersion), same pin as diff_plan.
-            assert_eq "diff format_version of [$desired]" 42 "$(jq -r '.format_version' <<<"$out")"
+            assert_eq "diff format_version of [$desired]" 49 "$(jq -r '.format_version' <<<"$out")"
             assert_eq "diff disposition of [$desired]" execute "$(jq -r '.disposition' <<<"$out")"
             case "$(basename "$desired")" in
             contacts.sql)
-                assert_eq "rebuild diff of [$desired]" 1 "$(jq -r '.statements | length' <<<"$out")"
-                assert_eq "rebuild kind of [$desired]" create-index "$(jq -r '.statements[0].kind' <<<"$out")"
-                assert_eq "advisory kind of [$desired]" invalid-index-rebuild "$(jq -r '.advisories[0].kind' <<<"$out")"
+                assert_eq "zero diff of [$desired]" 0 "$(jq -r '.statements | length' <<<"$out")"
+                assert_eq "advisory kind of [$desired]" invalid-index-undeclared "$(jq -r '.advisories[0].kind' <<<"$out")"
+                assert_eq "advisory index of [$desired]" contacts_email_key "$(jq -r '.advisories[0].index' <<<"$out")"
                 ;;
             *)
                 assert_eq "zero diff of [$desired]" 0 "$(jq -r '.statements | length' <<<"$out")"
@@ -530,14 +529,15 @@ run_offline() {
     fi
 
     # lint gates: risky.sql carries exactly one error-severity finding (the
-    # refused operation), so the exit code and count are knowable — a vague
-    # "something failed" check would also pass on a missing binary.
+    # refused operation), so it exits 2, the refusal code, and the count is
+    # knowable — a vague "something failed" check would also pass on a
+    # missing binary, which exits 1 or 127.
     step "lint risky.sql"
     status=0
     if [ "$CHECK" = 1 ]; then
         out=$("$PGS" lint --json risky.sql) || status=$?
-        assert_eq "lint exit" 1 "$status"
-        assert_eq "lint format_version" 12 "$(jq -r '.format_version' <<<"$out")"
+        assert_eq "lint exit" 2 "$status"
+        assert_eq "lint format_version" 14 "$(jq -r '.format_version' <<<"$out")"
         assert_eq "lint errors" 1 "$(jq -r '.errors' <<<"$out")"
     else
         "$PGS" lint risky.sql || echo "(exit $? — error findings gate, by design)"

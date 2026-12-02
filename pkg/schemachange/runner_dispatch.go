@@ -429,14 +429,19 @@ func rowProof(cp checkpoint.Checkpoint) (Proof, error) {
 // proofs that differ only in their conversion fingerprint describe the same
 // shadow over a catalog that has changed under its conversions, and are
 // refused as the copy's own copy-conversion-drift, which undoing the change
-// cures, rather than as a row that does not describe the shadow.
+// cures, rather than as a row that does not describe the shadow. Every
+// refusal past the shadow's name names what the run leaves standing: the
+// shadow under the derived name, the row's hold, and the row, which a
+// restart or a discard of the table drops. A row naming another shadow
+// names nothing, since the shadow it records is not the one under the
+// derived name that a restart or a discard drops.
 func checkRowDescribes(cp checkpoint.Checkpoint, rowProof Proof, built BuiltShadow) error {
 	if cp.ShadowTable != built.ShadowTable() {
 		return refuse(CauseResumeRowMismatch, nil, "checkpoint row for %s.%s names shadow %s, the shadow under the derived name is %s", cp.Schema, cp.Table, cp.ShadowTable, built.ShadowTable())
 	}
 	if cp.TargetFingerprint != built.TargetFingerprint() {
 		// INV: ST-2
-		return refuse(CauseResumeRowMismatch, nil, "checkpoint row for %s.%s carries fingerprints of another statement than the shadow embodies", cp.Schema, cp.Table)
+		return leavesStanding(refuse(CauseResumeRowMismatch, nil, "checkpoint row for %s.%s carries fingerprints of another statement than the shadow embodies", cp.Schema, cp.Table), cp)
 	}
 	if cp.SourceFingerprint != built.SourceFingerprint() {
 		// INV: ST-2 — the shadow is the row's; the source moved under it.
@@ -455,7 +460,7 @@ func checkRowDescribes(cp checkpoint.Checkpoint, rowProof Proof, built BuiltShad
 	}
 	if drifted {
 		// INV: CO-9
-		return refuse(CauseCopyConversionDrift, nil, "the objects the conversion expressions for %s.%s resolve among have changed since the shadow %s was built: fingerprint %s, proof carries %s", cp.Schema, cp.Table, built.ShadowTable(), built.Proof().ConversionFingerprint, rowProof.ConversionFingerprint)
+		return leavesStanding(refuse(CauseCopyConversionDrift, nil, "the objects the conversion expressions for %s.%s resolve among have changed since the shadow %s was built: fingerprint %s, proof carries %s", cp.Schema, cp.Table, built.ShadowTable(), built.Proof().ConversionFingerprint, rowProof.ConversionFingerprint), cp)
 	}
 	replaced, err := onlySourceReplaced(rowProof, built.Proof())
 	if err != nil {
@@ -473,7 +478,7 @@ func checkRowDescribes(cp checkpoint.Checkpoint, rowProof Proof, built BuiltShad
 		// INV: ST-2 — the shadow is the row's; the source's metadata moved under it.
 		return refuse(CauseResumeSourceChanged, []error{standingRun(cp)}, "%s.%s changed since the run built its shadow %s: its owner, grants, policies, comment, replica identity, statistics targets, unvalidated checks, or identity sequence options were changed by something other than the engine, so the stopped run cannot resume", cp.Schema, cp.Table, cp.ShadowTable)
 	}
-	return refuse(CauseResumeRowMismatch, nil, "checkpoint row for %s.%s carries a shadow proof other than the one the shadow under its name re-derives", cp.Schema, cp.Table)
+	return leavesStanding(refuse(CauseResumeRowMismatch, nil, "checkpoint row for %s.%s carries a shadow proof other than the one the shadow under its name re-derives", cp.Schema, cp.Table), cp)
 }
 
 // onlySourceReplaced reports whether the row's proof and the re-derived

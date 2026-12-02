@@ -43,6 +43,9 @@ func (c *MigrateCmd) validateInput() error {
 		if c.AllowDestructive != "" && c.ExpectFingerprint == "" {
 			return errors.New("--allow-destructive with --desired requires --expect-fingerprint: a destructive plan runs only when the run pins the reviewed plan; review it with diff --desired, then pass its fingerprint")
 		}
+		if c.AcceptDefaultWriteWindow != "" {
+			return errors.New("--accept-default-write-window cannot be combined with --desired: a desired schema cannot express an attach, so no plan opens the window")
+		}
 		if c.BlockWrites != "" {
 			return errors.New("--block-writes cannot be combined with --desired: the plan, not the operator, decides how many copies would block the table's writes; run each statement with migrate --alter --block-writes instead")
 		}
@@ -81,7 +84,9 @@ func (c *MigrateCmd) previewDesiredPlan(report plan.Report) (preview plan.Report
 // the run's plan admission accepts, under the dry run's pin and
 // acknowledgement, next meets the closed copy-and-swap route's refusal of a
 // plan that routes a statement there without --copy-and-swap, then the
-// route's refusal of a table in a partition or inheritance tree, and then the partitioned key build's
+// route's preflight under the run's --free-disk and --slot-lag-ceiling,
+// which the run makes once against the live table and the dry run makes
+// the same way, writing nothing, and then the partitioned key build's
 // catalog refusals and the partitioned foreign key build's checks of the
 // referenced table and the partition tree, which the run reads at admission
 // before anything executes, and then a copy-and-swap run stopped on the
@@ -106,26 +111,29 @@ func (c *MigrateCmd) previewDesired(ctx context.Context, pool *pgxpool.Pool, out
 		}
 	}
 	req := migrate.DesiredRequest{ExpectedFingerprint: c.ExpectFingerprint, AllowDestructive: c.AllowDestructive}
+	preflighted := false
 	if _, admitted := migrate.AdmitPlan(req, report); admitted && len(report.Statements) > 0 {
 		// The run refuses a plan that routes a statement to copy-and-swap
-		// unless --copy-and-swap opens the route, first, and so does the dry
-		// run, asking the same gate with the options the run builds.
-		if refusal, admitted := migrate.AdmitPlanCopySwapRoute(report, c.desiredOptions(c.diag())); !admitted {
+		// unless --copy-and-swap opens the route, first, and then runs the
+		// route's preflight once against the live table under its
+		// --free-disk and --slot-lag-ceiling, before any statement runs; so
+		// does the dry run, with the options the run builds, writing
+		// nothing.
+		refusal, admitted, err := migrate.AdmitPlanCopySwapPreflight(ctx, pool, report, c.desiredOptions(c.diag()))
+		if !admitted {
+			// A preflight that could not finish comes with the failed
+			// result the run ends in, which is printed beside the error.
+			return c.finishDesired(out, refusal, err)
+		}
+		preflighted = routesCopySwap(report)
+		refusal, admitted, err = migrate.AdmitPlanPartitionedKeys(ctx, pool, report)
+		if err != nil {
+			return err
+		}
+		if !admitted {
 			return c.finishDesired(out, refusal, nil)
 		}
-		for _, admit := range []func(context.Context, *pgxpool.Pool, plan.Report) (migrate.DesiredResult, bool, error){
-			migrate.AdmitPlanCopySwapPartitioning,
-			migrate.AdmitPlanPartitionedKeys,
-		} {
-			refusal, admitted, err := admit(ctx, pool, report)
-			if err != nil {
-				return err
-			}
-			if !admitted {
-				return c.finishDesired(out, refusal, nil)
-			}
-		}
-		refusal, admitted, err := migrate.AdmitPlanPartitionedForeignKeys(ctx, pool, report)
+		refusal, admitted, err = migrate.AdmitPlanPartitionedForeignKeys(ctx, pool, report)
 		if !admitted {
 			return c.finishDesired(out, refusal, err)
 		}
@@ -140,7 +148,7 @@ func (c *MigrateCmd) previewDesired(ctx context.Context, pool *pgxpool.Pool, out
 			return c.finishDesired(out, refusal, nil)
 		}
 	}
-	return c.writeDesiredPreview(out, report)
+	return c.writeDesiredPreview(out, report, preflighted)
 }
 
 // writeDesiredPreview prints a desired-state dry run's plan and, for a
@@ -148,8 +156,10 @@ func (c *MigrateCmd) previewDesired(ctx context.Context, pool *pgxpool.Pool, out
 // acknowledged table first and the pin next, as the run does, before
 // anything is rendered. A plan the flags cannot lift gets the refusal a
 // pinned run gives it: as the result when the dry run carries the flags,
-// and in place of the flags when it does not.
-func (c *MigrateCmd) writeDesiredPreview(out io.Writer, report plan.Report) error {
+// and in place of the flags when it does not. preflighted is whether the
+// dry run ran the copy-and-swap route's preflight for the plan under this
+// command's flags, which the text names.
+func (c *MigrateCmd) writeDesiredPreview(out io.Writer, report plan.Report, preflighted bool) error {
 	if err := migrate.CheckDesiredAllowDestructiveTable(c.AllowDestructive, report); err != nil {
 		return err
 	}
@@ -164,8 +174,13 @@ func (c *MigrateCmd) writeDesiredPreview(out io.Writer, report plan.Report) erro
 		}
 	}
 	preview, pinnable := c.previewDesiredPlan(report)
-	diff := DiffCmd{DBFlags: c.DBFlags, OutputFlags: c.OutputFlags, Schema: c.Schema, ExtensionSchema: c.ExtensionSchema, ForeignKeySchema: c.ForeignKeySchema, JSON: c.JSON}
-	reportErr := diff.writeDiffReport(out, preview)
+	diff := DiffCmd{DBFlags: c.DBFlags, OutputFlags: c.OutputFlags, Desired: c.Desired, Schema: c.Schema, ExtensionSchema: c.ExtensionSchema, ForeignKeySchema: c.ForeignKeySchema, JSON: c.JSON, dryRun: true}
+	var flags *copySwapRunFlags
+	if preflighted {
+		f := c.copySwapFlags()
+		flags = &f
+	}
+	reportErr := diff.writeDiffReport(out, preview, flags)
 	if pinnable == "" || c.JSON {
 		return reportErr
 	}
@@ -311,7 +326,7 @@ func (c *MigrateCmd) runDesiredEnumType(ctx context.Context, out io.Writer, desi
 	}
 	defer pool.Close()
 	if c.DryRun {
-		diff := DiffCmd{DBFlags: c.DBFlags, OutputFlags: c.OutputFlags, Schema: c.Schema, JSON: c.JSON}
+		diff := DiffCmd{DBFlags: c.DBFlags, OutputFlags: c.OutputFlags, Desired: c.Desired, Schema: c.Schema, JSON: c.JSON, dryRun: true}
 		report, err := diffplan.PlanEnumType(ctx, pool, c.Schema, desired)
 		if err != nil {
 			return desiredFileRefusal(out, c.palette(out), c.JSON, false, err, desired.Statements()[0].SQL())
@@ -319,7 +334,7 @@ func (c *MigrateCmd) runDesiredEnumType(ctx context.Context, out io.Writer, desi
 		if stale, ok := migrate.CheckPlanPin(c.ExpectFingerprint, report); !ok {
 			return c.finishDesired(out, stale, nil)
 		}
-		return diff.writeDiffReport(out, report)
+		return diff.writeDiffReport(out, report, nil)
 	}
 	opts, stopProgress, err := c.startProgress(ctx, c.desiredOptions(c.diag()))
 	if err != nil {

@@ -230,29 +230,33 @@ func TestCopySwapFlagsWireIntoEnginePolicy(t *testing.T) {
 		}
 	})
 
-	// A desired-state dry run previews the plan without the route's
-	// preflight, which the run makes per statement against the table the
-	// statements before it leave, so the flags the preflight reads would
-	// claim a check the preview never made.
-	for _, flag := range []string{"--free-disk=1GiB", "--slot-lag-ceiling=2GiB", "--cutover-attempts=2", "--keep-old"} {
-		t.Run("rejects "+flag+" with --desired --dry-run", func(t *testing.T) {
-			desired := filepath.Join(t.TempDir(), "t.sql")
-			require.NoError(t, os.WriteFile(desired, []byte("CREATE TABLE t (c bigint);\n"), 0o600))
-			c := New("test")
-			k, err := kong.New(c, kong.Vars{"version": "test"})
-			require.NoError(t, err)
-			_, err = k.Parse([]string{
-				"migrate",
-				"--url", "postgres://user@localhost:5432/app",
-				"--desired", desired,
-				"--copy-and-swap",
-				"--dry-run",
-				flag,
-			})
-			require.Error(t, err)
-			assert.Contains(t, err.Error(), "cannot be combined with --desired --dry-run")
+	// A desired-state dry run takes the run's own copy-and-swap flags too:
+	// it runs the route's preflight under them once against the live table,
+	// as the run's admission does before any planned statement runs.
+	t.Run("accepts the run's copy-and-swap flags with --desired --dry-run", func(t *testing.T) {
+		desired := filepath.Join(t.TempDir(), "t.sql")
+		require.NoError(t, os.WriteFile(desired, []byte("CREATE TABLE t (c bigint);\n"), 0o600))
+		c := New("test")
+		k, err := kong.New(c, kong.Vars{"version": "test"})
+		require.NoError(t, err)
+		_, err = k.Parse([]string{
+			"migrate",
+			"--url", "postgres://user@localhost:5432/app",
+			"--desired", desired,
+			"--dry-run",
+			"--copy-and-swap",
+			"--free-disk=1GiB",
+			"--slot-lag-ceiling=2GiB",
+			"--cutover-attempts=2",
+			"--keep-old",
 		})
-	}
+		require.NoError(t, err)
+		got := c.Migrate.desiredOptions(nil).CopySwap
+		assert.Equal(t, int64(1<<30), got.FreeDiskBytes)
+		assert.Equal(t, int64(2<<30), got.SlotLagCeilingBytes)
+		assert.Equal(t, 2, got.CutoverLockAttempts)
+		assert.True(t, got.KeepOld)
+	})
 
 	// An offline run holds no replication slot, so a ceiling typed with
 	// --block-writes would bound nothing; the grammar refuses it rather than
@@ -308,6 +312,48 @@ func TestRestartFlagGrammarAndWiring(t *testing.T) {
 	}{
 		{"force", []string{"--force", "public.t"}, "--restart cannot be combined with --force"},
 		{"accept blocking", []string{"--accept-blocking", "public.t", "--statement-timeout", "10s"}, "--restart cannot be combined with --accept-blocking"},
+	} {
+		t.Run("rejects "+tc.name, func(t *testing.T) {
+			err := parse(tc.args...)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tc.want)
+		})
+	}
+}
+
+// --accept-default-write-window reaches the engine policy, and is outside the
+// grammar where no online attach runs: --force runs the blocking ATTACH, and
+// a desired file cannot express an attach. A dry run takes it, to plan the
+// attach as the accepted run takes it.
+func TestAcceptDefaultWriteWindowFlagGrammarAndWiring(t *testing.T) {
+	t.Run("wires the acknowledgement into the policy", func(t *testing.T) {
+		got := parseMigrate(t, "--accept-default-write-window", "public.t").options(nil)
+		assert.Equal(t, "public.t", got.AcceptDefaultWriteWindow)
+	})
+
+	parse := func(args ...string) error {
+		c := New("test")
+		k, err := kong.New(c, kong.Vars{"version": "test"})
+		require.NoError(t, err)
+		_, err = k.Parse(append([]string{
+			"migrate",
+			"--url", "postgres://user@localhost:5432/app",
+			"--accept-default-write-window", "public.t",
+		}, args...))
+		return err
+	}
+	t.Run("takes a dry run", func(t *testing.T) {
+		require.NoError(t, parse("--alter", "ALTER TABLE t ATTACH PARTITION t_1 FOR VALUES IN (1)", "--dry-run"))
+	})
+	desired := filepath.Join(t.TempDir(), "t.sql")
+	require.NoError(t, os.WriteFile(desired, []byte("CREATE TABLE t (id bigint PRIMARY KEY);"), 0600))
+	for _, tc := range []struct {
+		name string
+		args []string
+		want string
+	}{
+		{"force", []string{"--alter", "ALTER TABLE t ATTACH PARTITION t_1 FOR VALUES IN (1)", "--force", "public.t"}, "--accept-default-write-window cannot be combined with --force"},
+		{"desired", []string{"--desired", desired}, "--accept-default-write-window cannot be combined with --desired"},
 	} {
 		t.Run("rejects "+tc.name, func(t *testing.T) {
 			err := parse(tc.args...)

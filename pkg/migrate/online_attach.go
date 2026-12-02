@@ -1,0 +1,159 @@
+package migrate
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/block/pg-sprite/pkg/dbconn"
+	"github.com/block/pg-sprite/pkg/executor"
+	"github.com/block/pg-sprite/pkg/preflight"
+	"github.com/block/pg-sprite/pkg/statement"
+	"github.com/block/pg-sprite/pkg/verdict"
+)
+
+// onlineAttach runs an ALTER TABLE ... ATTACH PARTITION ... FOR VALUES as
+// the online attach and ends in one verdict. The router marks the statement
+// rewrite-required, because the submitted form scans the new table and the
+// DEFAULT partition and builds the parent's indexes under ACCESS EXCLUSIVE,
+// and the planner cannot construct the proofs that avoid that from the
+// statement alone; the online attach builds them from the live catalog
+// while writes go on, then runs the statement as a catalog-only change. It
+// runs only when the caller did not force the submitted form, which keeps
+// its one meaning: the blocking ATTACH as written.
+//
+// Long work on a large table is the attach's purpose, so it is not size
+// guarded. The connected role needs the index-build tier on the parent,
+// since the attach builds the parent's indexes on the new table.
+//
+// The attach's upfront refusals (onlineAttachRefusal) are refusals with
+// nothing added: each is decided before the attach gives the table
+// anything. Every other stop is a failed verdict: what the earlier steps
+// gave the table stays, and running the same statement again resumes.
+func onlineAttach(ctx context.Context, pool *pgxpool.Pool, st statement.Statement, opts Options, step int, logger *slog.Logger) (verdict.Verdict, error) {
+	pt, err := preflight.CheckTable(ctx, pool, st.Schema(), st.Table(), preflight.NoSizeLimit)
+	if err != nil {
+		return verdict.Verdict{}, err
+	}
+	priv, err := preflight.CheckPrivileges(ctx, pool, st.Schema(), st.Table(),
+		preflight.Requirement{Tier: preflight.TierIndexBuild})
+	if privErr, ok := errors.AsType[*preflight.PrivilegeError](err); ok {
+		return privilegeVerdict(st, privErr, false), nil
+	}
+	if err != nil {
+		return verdict.Verdict{}, err
+	}
+	logger.Debug("privilege preflight passed", "role", priv.Role(), "owner", priv.Owner(), "tier", preflight.TierIndexBuild.String())
+	if err := checkPartitionedIndexConnection(ctx, pool, opts); err != nil {
+		return verdict.Verdict{}, fmt.Errorf("migrate: %w", err)
+	}
+	logger.Debug("routing an ATTACH PARTITION to the online attach", "table", qualified(st))
+	acceptWindow := opts.AcceptDefaultWriteWindow != ""
+	if acceptWindow {
+		auditAcceptDefaultWriteWindow(opts.audit(), st)
+	}
+	start := time.Now()
+	rep, err := executor.AttachPartitionOnlineAsStep(ctx, opts.Connection, pool, pt, st.SQL(), executor.AttachPartitionOptions{
+		Attach:                   opts.Budget.Brief,
+		Validate:                 opts.Budget.Validate,
+		Index:                    opts.Budget.Concurrent,
+		HolderWait:               opts.retry().HolderWait,
+		AcceptDefaultWriteWindow: acceptWindow,
+	}, opts.runStep(step))
+	elapsed := time.Since(start)
+	if err != nil {
+		if errors.Is(err, executor.ErrAttachPartitionDefaultWindow) {
+			v := defaultWindowRefusalVerdict(st, err)
+			logger.Debug("online attach refused", "reason", string(v.Reason), "class", string(v.Class), "elapsed", elapsed)
+			return v, nil
+		}
+		if r, refused := onlineAttachRefusal(err); refused {
+			v := admissionRefusalVerdict(st, err, r, false)
+			logger.Debug("online attach refused", "reason", string(v.Reason), "class", string(v.Class), "elapsed", elapsed)
+			return v, nil
+		}
+		v := onlineAttachFailureVerdict(st, err)
+		logger.Debug("online attach failed", "code", v.Code, "elapsed", elapsed)
+		return v, fmt.Errorf("run schema change on %s: %w", qualified(st), err)
+	}
+	logger.Debug("online attach committed", "table", qualified(st), "partition", rep.Table,
+		"attached", rep.Attached, "steps", len(rep.Steps), "elapsed", elapsed)
+	return verdict.Verdict{
+		Outcome:   verdict.OutcomeExecuted,
+		Statement: st.SQL(),
+		Table:     qualified(st),
+		Detail:    onlineAttachDetail(rep),
+	}, nil
+}
+
+// onlineAttachRefusal classifies the online attach's upfront refusals, each
+// decided under its lock before it gives the table anything (a proof an
+// earlier run left on the DEFAULT partition may be dropped): the shape, the
+// table to attach, and a bound the attach cannot prove. A DEFAULT
+// partition's window the operator did not accept is refused apart
+// (defaultWindowRefusalVerdict). A table that is missing, not a plain
+// table, or does not match the parent's columns is environmental, since the
+// statement runs once the table changes. An unprovable bound is a shape the
+// route does not take yet: a capability boundary. ok is false for every
+// other stop.
+func onlineAttachRefusal(err error) (verdict.Refusal, bool) {
+	if r, ok := admissionRefusal(err); ok {
+		return r, true
+	}
+	switch executor.OutcomeCode(err) {
+	case executor.CodeAttachPartitionTable:
+		return verdict.Environmental(verdict.ReasonUnsupportedStatement), true
+	case executor.CodeAttachPartitionBoundUnprovable:
+		return verdict.CapabilityBoundary(verdict.ReasonUnsupportedStatement), true
+	default:
+		return verdict.Refusal{}, false
+	}
+}
+
+// onlineAttachDetail says what a finished attach did, in one sentence.
+func onlineAttachDetail(rep executor.AttachPartitionReport) string {
+	partition := fmt.Sprintf("%s.%s", rep.Schema, rep.Table)
+	if !rep.Attached {
+		return fmt.Sprintf("%s was already a partition %s; pg-sprite dropped any proof CHECK an earlier run left and changed nothing else", partition, rep.Bound)
+	}
+	return fmt.Sprintf("pg-sprite gave %s what the partitioned parent requires while writes continued (a validated CHECK proving the bound, "+
+		"the parent's CHECKs and NOT NULLs, indexes built concurrently, and validated foreign keys: %d steps), then attached it %s in one brief "+
+		"transaction that scanned and built nothing", partition, len(rep.Steps), rep.Bound)
+}
+
+// onlineAttachFailureVerdict is the failed verdict for an online attach
+// that stopped. The attach never rolls back what its earlier steps gave the
+// table, and takes the DEFAULT partition's proof off again unless the table
+// is attached, so the detail claims neither that nothing changed nor what
+// remains: it says how to find out, and that running the same statement
+// again resumes. A table lock the session cannot confirm is the exception:
+// the lock was never taken and nothing was given to the table.
+func onlineAttachFailureVerdict(st statement.Statement, err error) verdict.Verdict {
+	v := verdict.Verdict{
+		Outcome:   verdict.OutcomeFailed,
+		Code:      string(executor.OutcomeCode(err)),
+		Statement: st.SQL(),
+		Table:     qualified(st),
+	}
+	if _, commitUnknown := errors.AsType[*executor.CommitOutcomeUnknownError](err); commitUnknown {
+		v.Detail = fmt.Sprintf("outcome unknown: a COMMIT did not return success, so whether the attach committed cannot be established from the client; "+
+			"inspect the partitions of %s, then run the same statement again, which finds the table attached or attaches it", v.Table)
+		return v
+	}
+	if errors.Is(err, dbconn.ErrSessionStartHidden) {
+		v.Detail = sessionStartHiddenDetail("online attach")
+		return v
+	}
+	if executor.Code(v.Code).Permanent() {
+		v.Detail = fmt.Sprintf("the online attach stopped on a cause that a rerun does not clear (%s); what earlier steps gave the table stays, "+
+			"so fix the cause the error names, then run the same statement again to resume", v.Code)
+		return v
+	}
+	v.Detail = "the online attach stopped before it attached the table; what earlier steps gave the table stays, " +
+		"so run the same statement again to resume from it"
+	return v
+}

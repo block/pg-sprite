@@ -51,7 +51,7 @@ func New(version string) *CLI {
 type DBFlags struct {
 	URL              string        `help:"PostgreSQL connection URL or key=value DSN." env:"PGSPRITE_URL" required:""`
 	CACert           string        `help:"CA bundle path for verify-full TLS. Overrides the URL's sslmode: every network host is verified against the bundle, with no plaintext or unverified fallback; refused with sslmode=disable. RDS/Aurora endpoints verify with the embedded bundle automatically, every host of a multi-host URL included." env:"PGSPRITE_CA_CERT" type:"existingfile"`
-	LockTimeout      time.Duration `help:"Session lock_timeout applied to every statement. At least 1ms; 0 uses the default. Under migrate --copy-and-swap it is also the lock_timeout of every step that locks the table, its shadow, or the old table (the copy-and-swap guide lists them; see --cutover-attempts for the swap), and must then be shorter than 15s, whatever the statement routes to." default:"3s"`
+	LockTimeout      time.Duration `help:"Session lock_timeout applied to every statement. At least 1ms; 0 uses the default. Under migrate --copy-and-swap it is also the lock_timeout of every step that locks the table, its shadow, or the old table (the copy-and-swap guide lists them; see --cutover-attempts for the swap), and must then be shorter than 15s, whatever the statement routes to. Under discard it is the lock_timeout of the shadow drop and the write fence removal, and must be shorter than their 30s statement timeout." default:"3s"`
 	StatementTimeout time.Duration `help:"Session statement_timeout applied to every statement. At least 1ms; 0 uses the default." default:"30s"`
 	Debug            bool          `help:"Log statement-level tracing and lifecycle diagnostics to stderr."`
 
@@ -131,7 +131,7 @@ type MigrateCmd struct {
 	Schema            string        `help:"Target schema for --desired." default:"public"`
 	ExtensionSchema   []string      `help:"Schema whose extension types, functions, and operators the desired file names unqualified, such as extensions for a column typed citext; repeat or comma-separate for several, searched in order after --schema and public. Plans still print each such name qualified. Not supported for a file that declares row security. Requires --desired." name:"extension-schema" placeholder:"SCHEMA"`
 	ForeignKeySchema  []string      `help:"Schema other than --schema whose tables the desired file's foreign keys may reference, such as auth for a key into auth.users; repeat or comma-separate for several. Without it the plan refuses every reference into another schema. Not supported for a file that declares row security or an enum type. Requires --desired." name:"foreign-key-schema" placeholder:"SCHEMA"`
-	MaxTableSize      byteSize      `help:"Size threshold above which the optimistic attempt is skipped, measured as the table's full on-disk footprint: heap, indexes, and TOAST, all partitions (binary units: B, KiB, MiB, GiB, TiB). Planner-proven online steps (concurrent index builds, constraint validation) are not size-guarded." default:"1GiB"`
+	MaxTableSize      byteSize      `help:"Size threshold above which the optimistic attempt is skipped, measured as the table's full on-disk footprint: heap, indexes, and TOAST, all partitions (binary units: B, KiB, MiB, GiB, TiB; KB, MB, GB, TB are binary too). Planner-proven online steps (concurrent index builds, constraint validation) are not size-guarded." default:"1GiB"`
 	IndexBuildTimeout time.Duration `help:"Overall bound (statement_timeout) for one concurrent index build step; expect large tables to need a generous value." default:"30m"`
 	ValidateTimeout   time.Duration `help:"Overall bound (statement_timeout) for one VALIDATE CONSTRAINT step; expect large tables to need a generous value." default:"30m"`
 	Force             string        `help:"Run the submitted form as-is, overriding a safer-sequence substitution or a rewrite-required/backend-unavailable refusal. The value is the typed acknowledgement: it must name the resolved schema-qualified target table exactly. The forced run is still parsed, preflighted, size-guarded, and budget-bounded; planner refusals (no known safe path) and unsupported statement kinds cannot be forced. Cannot be combined with --desired." placeholder:"SCHEMA.TABLE"`
@@ -142,15 +142,17 @@ type MigrateCmd struct {
 	LockBackoff       time.Duration `help:"Initial exponential backoff between lock-timeout attempts." default:"100ms"`
 	LockBackoffMax    time.Duration `help:"Maximum exponential backoff between lock-timeout attempts." default:"1s"`
 	CopyAndSwap       bool          `help:"Preview: open the copy-and-swap route for this run. A statement the planner routes to copy-and-swap (a column retype and the other changes PostgreSQL can only apply by rewriting the table) is otherwise refused before anything runs (exit 2, reason copy-and-swap-refused, cause copy-and-swap-not-enabled); every native route is unaffected. The route is still preflighted, size-guarded, and governed by --free-disk, --slot-lag-ceiling, --cutover-attempts, --lock-timeout, --keep-old, --block-writes, and --restart. A --dry-run without it reports the same refusal the run gives; with it, the dry run also runs the route's preflight under those flags, writing nothing, and reports the refusal or the plan the run with the same flags gives." name:"copy-and-swap"`
-	FreeDisk          byteSize      `help:"Free space on the volume the table lives on, for a statement the planner routes to copy-and-swap; the preflight refuses the run when the shadow table and its indexes would not fit, and a live run also when they and the --slot-lag-ceiling (1GiB unless set) would not fit together; a resumed run is asked only for what is left to grow, less the shadow and slot WAL the stopped run already holds (binary units: B, KiB, MiB, GiB, TiB). Unset means no space and refuses. A --dry-run checks it the same way. Cannot be combined with --desired --dry-run." name:"free-disk" placeholder:"SIZE"`
-	SlotLagCeiling    byteSize      `help:"WAL a live copy-and-swap's replication slot may hold before the run stops: a stop threshold checked each catch-up cycle, not a limit the server enforces. A resume checks it once more before it starts, against the WAL the slot already holds unconfirmed, and is refused (resume-slot-backlog) over it. The slot and the saved progress stay for the next run to resume from, and the stopped slot keeps retaining WAL while the source takes writes, so resume promptly or drop it deliberately. A positive whole number of bytes, optionally with a binary unit (B, KiB, MiB, GiB, TiB; KB, MB, GB, TB are binary too). Unset is 1GiB. A live run needs more than about 15 seconds and a catch-up cycle of the cluster's WAL (the copy's own writes included), with margin, or it stops with cause wal-retained even while it keeps up. Raise it when a run stopped with cause wal-retained or wal-retained-hard-limit and no open or prepared write transaction holds the WAL back, or with cause stream-behind, whose slot keeps more unconfirmed WAL than the ceiling after the stop (raise it with margin above what the slot holds unconfirmed at the resume), with free space on the volume for the WAL the slot may hold: the preflight counts the ceiling once against --free-disk beside the shadow table, while the slot may reach about three times it, plus a catch-up cycle of the cluster's WAL, before the run stops. A --dry-run counts it against --free-disk the same way. Cannot be combined with --block-writes, whose run holds no slot, or with --desired --dry-run." name:"slot-lag-ceiling" placeholder:"SIZE"`
-	CutoverAttempts   int           `help:"Attempts a copy-and-swap's cutover makes to take its brief ACCESS EXCLUSIVE lock before the run stops (exit 1, code budget-lock-exceeded), with the shadow table and saved progress kept for the next run to resume from. Each attempt waits up to --lock-timeout, outside the lock queue, for a reader or writer of the table to finish, then requests the lock for at most --lock-timeout; a live run first waits outside the queue for the whole budget, still streaming, before its swap. A reader that holds the table through the cutover stops the run after about the attempts times --lock-timeout, plus a backoff of 0.5s, 1s, and so on between attempts: 20s with the defaults, and about 172s at the largest values allowed. Lower it, or --lock-timeout, to give way sooner on a hot table; raise it to wait longer on a busy one, knowing that a --block-writes run keeps the table's writes blocked for that whole wait and after the stop, and that each queued lock request on a live run stalls the application for up to --lock-timeout. Between 1 and 10; unset is 5. Cannot be combined with --desired --dry-run." name:"cutover-attempts" placeholder:"N"`
-	KeepOld           bool          `help:"After a copy-and-swap, keep the retained source table under its _old name for a rollback window you end by hand, instead of dropping it before the run reports done. A --dry-run names the choice in its plan. Cannot be combined with --desired --dry-run." name:"keep-old"`
+	FreeDisk          byteSize      `help:"Free space on the volume the table lives on, for a statement the planner routes to copy-and-swap; the preflight refuses the run when the shadow table and its indexes would not fit, and a live run also when they and the --slot-lag-ceiling (1GiB unless set) would not fit together; a resumed run is asked only for what is left to grow, less the shadow and slot WAL the stopped run already holds (binary units: B, KiB, MiB, GiB, TiB; KB, MB, GB, TB are binary too). Unset means no space and refuses. A --dry-run checks it the same way, with --desired too, where the run checks it once against the live table before any planned statement runs." name:"free-disk" placeholder:"SIZE"`
+	SlotLagCeiling    byteSize      `help:"WAL a live copy-and-swap's replication slot may hold before the run stops: a stop threshold checked each catch-up cycle, not a limit the server enforces. A resume checks it once more before it starts, against the WAL the slot already holds unconfirmed, and is refused (resume-slot-backlog) over it. The slot and the saved progress stay for the next run to resume from, and the stopped slot keeps retaining WAL while the source takes writes, so resume promptly or drop it deliberately. A positive whole number of bytes, optionally with a binary unit (B, KiB, MiB, GiB, TiB; KB, MB, GB, TB are binary too). Unset is 1GiB. A live run needs more than about 15 seconds and a catch-up cycle of the cluster's WAL (the copy's own writes included), with margin, or it stops with cause wal-retained even while it keeps up. Raise it when a run stopped with cause wal-retained or wal-retained-hard-limit and no open or prepared write transaction holds the WAL back, or with cause stream-behind, whose slot keeps more unconfirmed WAL than the ceiling after the stop (raise it with margin above what the slot holds unconfirmed at the resume), with free space on the volume for the WAL the slot may hold: the preflight counts the ceiling once against --free-disk beside the shadow table, while the slot may reach about three times it, plus a catch-up cycle of the cluster's WAL, before the run stops. A --dry-run counts it against --free-disk the same way. Cannot be combined with --block-writes, whose run holds no slot." name:"slot-lag-ceiling" placeholder:"SIZE"`
+	CutoverAttempts   int           `help:"Attempts a copy-and-swap's cutover makes to take its brief ACCESS EXCLUSIVE lock before the run stops (exit 1, code budget-lock-exceeded), with the shadow table and saved progress kept for the next run to resume from. Each attempt waits up to --lock-timeout, outside the lock queue, for a reader or writer of the table to finish, then requests the lock for at most --lock-timeout; a live run first waits outside the queue for the whole budget, still streaming, before its swap. A reader that holds the table through the cutover stops the run after about the attempts times --lock-timeout, plus a backoff of 0.5s, 1s, and so on between attempts: 20s with the defaults, and about 172s at the largest values allowed. Lower it, or --lock-timeout, to give way sooner on a hot table; raise it to wait longer on a busy one, knowing that a --block-writes run keeps the table's writes blocked for that whole wait and after the stop, and that each queued lock request on a live run stalls the application for up to --lock-timeout. Between 1 and 10; unset is 5." name:"cutover-attempts" placeholder:"N"`
+	KeepOld           bool          `help:"After a copy-and-swap, keep the retained source table under its _old name for a rollback window you end by hand, instead of dropping it before the run reports done. A --dry-run names the choice in its plan." name:"keep-old"`
 	BlockWrites       string        `help:"Offline mode: block the table's writes for the length of a copy-and-swap: the run fences writes instead of streaming them through a replication slot, and needs no logical decoding from the server, but every write that reaches the fence fails with SQLSTATE 55006 until the swap; if the run stops or is killed first, writes keep failing until it is finished (the same command again, --block-writes included) or abandoned (pg-sprite discard SCHEMA.TABLE). The value is the typed acknowledgement: it must name the resolved schema-qualified target table exactly. Cannot be combined with --desired." name:"block-writes" placeholder:"SCHEMA.TABLE"`
 	Restart           string        `help:"Start a copy-and-swap over instead of resuming the leftover of an earlier run: the leftover shadow table, checkpoint row, and write fence or replication slot are discarded under the run's lock, then the statement runs from the beginning. The value is the typed acknowledgement: it must name the resolved schema-qualified target table exactly. A leftover whose swap already committed is not discarded; run the statement without this flag to finish it. A --dry-run discards nothing: it checks the route as the run that starts over would. Cannot be combined with --force, --accept-blocking, or --desired." placeholder:"SCHEMA.TABLE"`
 	DryRun            bool          `help:"Classify and route the statement, print the plan, and execute nothing. Add it to a run's command line to preview that run: with --alter it takes the run's copy-and-swap flags and runs the route's preflight under them."`
 	JSON              bool          `help:"Emit the verdict (or dry-run plan) as JSON."`
 	Progress          string        `help:"Show the running change's progress on stderr: the step, operation, percent, and ETA. auto shows it only when stderr is a terminal (TERM=dumb disables it), redrawn in place; always shows it on any stderr, as a plain line per change of step, operation, or ten-percent mark when stderr is not a terminal; never hides it. stdout carries only the verdict either way. Cannot be always with --json or --dry-run." enum:"auto,always,never" default:"auto"`
+
+	AcceptDefaultWriteWindow string `help:"Let an ATTACH PARTITION ... FOR VALUES run online on a table that has a DEFAULT partition. To spare the attach a scan of the DEFAULT partition, the run adds a CHECK to it that excludes the new bound, so from then until the attach commits, a write the table routes to the DEFAULT partition inside the new bound fails with SQLSTATE 23514: for as long as that CHECK's validation scans the DEFAULT partition, up to --validate-timeout, and then the attach, or, after a run killed without its cleanup, until the same statement is run again. Without it such an attach is refused (exit 2) before anything runs. The value is the typed acknowledgement: it must name the resolved schema-qualified partitioned table exactly. With --dry-run, the dry run plans the attach as the accepted run takes it. Cannot be combined with --force or --desired." name:"accept-default-write-window" placeholder:"SCHEMA.TABLE"`
 
 	// progressInterval overrides how often progress is polled, in tests.
 	// Kong ignores unexported fields.
@@ -204,6 +206,9 @@ func (c *MigrateCmd) Validate(kctx *kong.Context) error {
 	if c.Force != "" && c.AcceptBlocking != "" {
 		return errors.New("--accept-blocking cannot be combined with --force: each acknowledges a different decision, and a statement reaches one")
 	}
+	if c.Force != "" && c.AcceptDefaultWriteWindow != "" {
+		return errors.New("--accept-default-write-window cannot be combined with --force: the forced ATTACH runs as written and opens no write window to accept")
+	}
 	if c.Restart != "" && c.Force != "" {
 		return errors.New("--restart cannot be combined with --force: a forced run bypasses copy-and-swap, so there is no leftover to discard")
 	}
@@ -218,18 +223,6 @@ func (c *MigrateCmd) Validate(kctx *kong.Context) error {
 	}
 	if c.AcceptBlocking != "" && !flagSupplied(kctx, "statement-timeout") {
 		return errors.New("--accept-blocking requires --statement-timeout on the same command line: it is the outage bound you accept after the lock is granted, and the default is not an acknowledgement")
-	}
-	if c.DryRun && c.Desired != "" {
-		// --block-writes and --restart are refused with --desired
-		// whatever the mode.
-		for _, name := range []string{"free-disk", "slot-lag-ceiling", "cutover-attempts", "keep-old"} {
-			if flagSupplied(kctx, name) {
-				return fmt.Errorf("--%s cannot be combined with --desired --dry-run: a desired-state dry run previews the plan without the copy-and-swap route's preflight, "+
-					"which the run makes for each copy-and-swap statement when it reaches it, against the table the statements before it leave, "+
-					"so the preview could not report what the run would do with this flag; drop it from the preview, "+
-					"or preview each statement with migrate --alter --dry-run and the run's flags", name)
-			}
-		}
 	}
 	if c.BlockWrites != "" && flagSupplied(kctx, "slot-lag-ceiling") {
 		return errors.New("--slot-lag-ceiling cannot be combined with --block-writes: a run that blocks writes holds no replication slot, so there is no slot lag to bound")
@@ -295,6 +288,11 @@ type DiffCmd struct {
 	ForeignKeySchema []string `help:"Schema other than --schema whose tables the desired file's foreign keys may reference, such as auth for a key into auth.users; repeat or comma-separate for several. Without it the plan refuses every reference into another schema. Not supported for a file that declares row security or an enum type." name:"foreign-key-schema" placeholder:"SCHEMA"`
 	JSON             bool     `help:"Emit the plan as JSON."`
 	SQL              bool     `help:"Print the plan as an executable SQL script instead of the diagnostic report."`
+
+	// dryRun is not a flag: migrate --desired --dry-run sets it when it
+	// renders its preview through this command's report writer, so the
+	// report names the command that executed nothing.
+	dryRun bool
 }
 
 // Validate rejects flag combinations with no coherent meaning: --json and
@@ -393,6 +391,18 @@ type DiscardCmd struct {
 
 	Table string `arg:"" name:"table" placeholder:"SCHEMA.TABLE" help:"The table whose stopped run to discard, named exactly as --restart names it: the schema-qualified name, an unquoted name in lower case."`
 	JSON  bool   `help:"Emit the report as JSON."`
+}
+
+// Validate refuses a lock budget the discard could not honour, naming the
+// flag. --lock-timeout is the lock_timeout of every drop that locks the
+// table or its shadow, and those drops run under a 30s statement timeout,
+// so a lock timeout no shorter than it would end a lock wait as a
+// statement timeout instead.
+func (c *DiscardCmd) Validate() error {
+	if c.LockTimeout >= dbconn.DefaultStatementTimeout {
+		return fmt.Errorf("--lock-timeout %s bounds every lock wait of the discard and must be shorter than its steps' %s statement timeout", c.LockTimeout, dbconn.DefaultStatementTimeout)
+	}
+	return nil
 }
 
 // Run implements the discard subcommand.
