@@ -7,6 +7,9 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/block/pg-sprite/pkg/progress"
+	"github.com/block/pg-sprite/pkg/statement"
 )
 
 // These tests run the index step against the server: it gives a table every
@@ -164,7 +167,9 @@ func TestEnsureAttachIndexesTakesAMatchingIndexOnceEach(t *testing.T) {
 }
 
 // An invalid index under the derived name is an earlier run's failed build:
-// it is removed and the index built again, under the same name, valid.
+// it is removed and the index built again, under the same name, valid. The
+// build's statement reaches the run's step once, after the invalid index is
+// gone, so the step names a build only while one can run.
 func TestEnsureAttachIndexesRebuildsAnEarlierRunsInvalidIndex(t *testing.T) {
 	withAttachProofServer(t, func(t *testing.T, newFixture func(t *testing.T) attachProofFixture) {
 		f := newFixture(t)
@@ -185,17 +190,86 @@ func TestEnsureAttachIndexesRebuildsAnEarlierRunsInvalidIndex(t *testing.T) {
 		_, err := f.pool.Exec(t.Context(), `UPDATE pg_catalog.pg_index SET indisvalid = false WHERE indexrelid = $1`, debris)
 		require.NoError(t, err)
 
-		results, err := ensureAttachIndexes(t.Context(), f.pool, parent, table, attachIndexBudget, nil, nil)
+		var ran []ranStatement
+		debrisLeft := map[string]bool{}
+		started := func(op progress.Operation, sql string) {
+			ran = append(ran, ranStatement{op: op, sql: sql})
+			debrisLeft[sql] = f.relationExists(t, debris)
+		}
+		results, err := ensureAttachIndexes(t.Context(), f.pool, parent, table, attachIndexBudget, nil, started)
 		require.NoError(t, err)
 		require.Len(t, results, 1)
 		assert.Equal(t, attachIndexBuilt, results[0].action)
 		assert.Equal(t, derived, results[0].index)
 		assert.NotEqual(t, debris, results[0].indexOID, "the debris was dropped and the index built anew")
+		var parentDef string
+		require.NoError(t, f.pool.QueryRow(t.Context(), "SELECT pg_catalog.pg_get_indexdef($1::regclass)",
+			pgx.Identifier{f.schema, "events_id_idx"}.Sanitize()).Scan(&parentDef))
+		buildSQL, err := statement.PartitionIndex(parentDef, f.schema, "events_2027", derived, statement.PartitionIndexConcurrently)
+		require.NoError(t, err)
+		assert.Equal(t, []ranStatement{{op: progress.OperationConcurrentIndex, sql: buildSQL}}, ran)
+		assert.False(t, debrisLeft[buildSQL], "the build is reported only once the invalid index is gone")
 		var valid bool
 		require.NoError(t, f.pool.QueryRow(t.Context(), `SELECT indisvalid FROM pg_catalog.pg_index WHERE indexrelid = $1`,
 			results[0].indexOID).Scan(&valid))
 		assert.True(t, valid)
 	})
+}
+
+// An earlier run's invalid build of the parent's primary key index is
+// removed and built again by the partitioned key build's leaf step. Its
+// build reaches the run's step once, after the invalid index is gone, and
+// the brief ADD CONSTRAINT ... USING INDEX that follows is reported too.
+func TestEnsureAttachIndexesRebuildsAnEarlierRunsInvalidKeyIndex(t *testing.T) {
+	withAttachProofServer(t, func(t *testing.T, newFixture func(t *testing.T) attachProofFixture) {
+		f := newFixture(t)
+		f.exec(t, `
+			CREATE TABLE %[1]s.events (
+				id bigint NOT NULL,
+				day date NOT NULL,
+				CONSTRAINT events_pkey PRIMARY KEY (id, day)
+			) PARTITION BY RANGE (day);
+			CREATE TABLE %[1]s.events_2027 (
+				id bigint NOT NULL,
+				day date NOT NULL
+			)`)
+		parent, table := f.parentOID(t, "events"), f.standalone(t, "events_2027")
+		derived := derivedPartitionIndexName("events_pkey", table.oid)
+		f.exec(t, `CREATE UNIQUE INDEX `+pgx.Identifier{derived}.Sanitize()+` ON %[1]s.events_2027 (id, day)`)
+		debris := f.tableIndexes(t, "events_2027")[derived].oid
+		_, err := f.pool.Exec(t.Context(), `UPDATE pg_catalog.pg_index SET indisvalid = false WHERE indexrelid = $1`, debris)
+		require.NoError(t, err)
+
+		var ran []ranStatement
+		debrisLeft := map[string]bool{}
+		started := func(op progress.Operation, sql string) {
+			ran = append(ran, ranStatement{op: op, sql: sql})
+			debrisLeft[sql] = f.relationExists(t, debris)
+		}
+		results, err := ensureAttachIndexes(t.Context(), f.pool, parent, table, attachIndexBudget, nil, started)
+		require.NoError(t, err)
+		require.Len(t, results, 1)
+		assert.Equal(t, derived, results[0].index)
+		assert.NotEqual(t, debris, results[0].indexOID, "the debris was dropped and the index built anew")
+
+		spec := partitionedKeySpec{kind: partitionedPrimaryKey, name: "events_pkey", columns: []string{"id", "day"}}
+		buildSQL := leafKeyIndexSQL(spec, table, derived)
+		assert.Equal(t, []ranStatement{
+			{op: progress.OperationConcurrentIndex, sql: buildSQL},
+			{op: progress.OperationBrief, sql: leafKeyConstraintSQL(spec, table, derived)},
+		}, ran)
+		assert.False(t, debrisLeft[buildSQL], "the build is reported only once the invalid index is gone")
+	})
+}
+
+// relationExists reports whether a relation with the given OID is in the
+// catalog.
+func (f attachProofFixture) relationExists(t *testing.T, oid uint32) bool {
+	t.Helper()
+	var exists bool
+	require.NoError(t, f.pool.QueryRow(t.Context(),
+		`SELECT EXISTS (SELECT FROM pg_catalog.pg_class WHERE oid OPERATOR(pg_catalog.=) $1)`, oid).Scan(&exists))
+	return exists
 }
 
 // Indexes the step cannot give the table are refused, typed, before

@@ -193,9 +193,6 @@ func ensureAttachPlainIndex(ctx context.Context, pool *pgxpool.Pool, tx briefTx,
 		return attachIndexResult{}, err
 	}
 	if debris {
-		if started != nil {
-			started(progress.OperationConcurrentIndex, buildSQL)
-		}
 		// An invalid index under the derived name, or one an earlier
 		// recovery quarantined, is an earlier run's failed build. The
 		// recovery proves it abandoned, quarantines it by OID, and drops
@@ -209,7 +206,9 @@ func ensureAttachPlainIndex(ctx context.Context, pool *pgxpool.Pool, tx briefTx,
 		}
 	}
 	// INV: LK-2 — the build reports to the run's tracker, so the host can
-	// watch it and stop it with Tracker.CancelBuild.
+	// watch it and stop it with Tracker.CancelBuild. Its statement is told
+	// to started only now, once any debris is gone, so the run's step names
+	// a build only while one can run.
 	if started != nil {
 		started(progress.OperationConcurrentIndex, buildSQL)
 	}

@@ -939,6 +939,8 @@ index, which a rerun removes under proof and builds again
 `TestProgressRunsTheBuildReadDetachedFromTheObserver`,
 `TestProgressBuildReadDeadlineOutlastsTheServerStatementTimeout`, and
 `TestProgressReadCancelledMidQueryLeavesTheVerdictSessionUsable` in `pkg/executor`);
+`pkg/executor/attach_index.go` (`ensureAttachPlainIndex`) and `pkg/executor/partitioned_key_leaf.go`
+(`buildLeafKeyIndex`) hand the online attach's tracker to its concurrent builds;
 `pkg/executor` `BuildPartitionedIndex` runs every step except a partition's concurrent build in
 its own transaction and refuses the step when the session's `lock_timeout` or `statement_timeout`
 is 0. Its `ALTER INDEX ... ATTACH PARTITION` holds `ACCESS EXCLUSIVE` on the partition's index
