@@ -111,7 +111,7 @@ func refuseParentForeignKeys(fks []parentForeignKey) error {
 	for i, pfk := range fks {
 		for _, earlier := range fks[:i] {
 			if sameParentFKDefinition(earlier.catalog, pfk.catalog) {
-				return fmt.Errorf("%w: the partitioned parent's foreign keys %s and %s have one definition, and the attach adopts the table's foreign key for one of them only",
+				return fmt.Errorf("%w: the partitioned parent's foreign keys %s and %s have one definition apart from any ON DELETE column list, which the attach does not compare, so it adopts the table's foreign key for one of them only; drop one of the two, or run the plain ATTACH PARTITION, which blocks writes while it validates",
 					ErrPartitionedForeignKeyConflict, earlier.spec.name, pfk.spec.name)
 			}
 		}

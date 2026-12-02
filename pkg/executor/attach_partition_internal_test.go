@@ -165,6 +165,22 @@ func TestPairAttachForeignKeys(t *testing.T) {
 		listKeys := [][]int16{{2, 1}}
 		assert.Equal(t, []uint32{10}, pairAttachForeignKeys(withList, listKeys, []catalogFK{tableFK(10, 2)}))
 		assert.Equal(t, []uint32{0}, pairAttachForeignKeys(withList, listKeys, []catalogFK{tableFK(10, 1)}))
+
+		// The server does not compare the list when it picks among the
+		// table's foreign keys, so one that clears region beside the one
+		// that clears account_id could be the one it adopts, validated or
+		// NOT VALID, whichever comes first.
+		region := tableFK(20, 1)
+		assert.Equal(t, []uint32{0}, pairAttachForeignKeys(withList, listKeys, []catalogFK{tableFK(10, 2), region}))
+		assert.Equal(t, []uint32{0}, pairAttachForeignKeys(withList, listKeys, []catalogFK{region, tableFK(10, 2)}))
+		region.validated = false
+		assert.Equal(t, []uint32{0}, pairAttachForeignKeys(withList, listKeys, []catalogFK{tableFK(10, 2), region}))
+
+		// A list column outside the parent's key, which the server refuses
+		// when it creates the foreign key, pairs nothing.
+		outside := []catalogFK{withList[0]}
+		outside[0].deleteSetColumns = []int16{9}
+		assert.Equal(t, []uint32{0}, pairAttachForeignKeys(outside, listKeys, []catalogFK{tableFK(10, 2)}))
 	})
 
 	// The server may try the NOT VALID one first, and from PostgreSQL 18
