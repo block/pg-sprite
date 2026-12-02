@@ -19,7 +19,7 @@ PINS_FILE ?= compose/supabase.yml
 # Guide whose tested versions must name each of those pins' versions.
 GUIDE_FILE ?= docs/supabase.md
 
-.PHONY: build gen-capabilities check-capabilities check-vulnerabilities check-guide-versions check-image-pins test-image-pins test test-unit test-db test-db-slow test-db-rest test-own-server test-supported-postgres test-aws-boundary load-proof load-proof-library load-proof-library-immediate load-proof-kill slot-release-proof test-slot-release-proof-issue lint setup db-up db-down demos clean demo demo-seed demo-check replay replay-refresh replay-down
+.PHONY: build gen-capabilities check-capabilities check-vulnerabilities check-guide-versions check-image-pins test-image-pins test test-unit test-db test-db-slow test-db-rest test-own-server test-supported-postgres test-aws-boundary load-proof load-proof-library load-proof-library-immediate load-proof-kill slot-release-proof test-slot-release-proof-issue test-lint-fix lint setup db-up db-down demos clean demo demo-seed demo-check replay replay-refresh replay-down
 
 # The first target is make's default goal: keep build here so a bare
 # `make` builds the binary rather than rewriting a checked-in document.
@@ -148,8 +148,13 @@ slot-release-proof:
 test-slot-release-proof-issue:
 	@scripts/slot-release-proof-issue_test.sh
 
+# Drive the pre-commit hook's lint step against stand-in golangci-lint, docker
+# and lsof: no real lint run, no Docker daemon.
+test-lint-fix:
+	@scripts/lint-fix_test.sh
+
 lint:
-	golangci-lint run
+	golangci-lint run --allow-serial-runners
 
 # Regenerate the marked regions of docs/capabilities.md from the embedded
 # matrix (pkg/capabilities/capabilities.yaml); CI fails if they drift. The

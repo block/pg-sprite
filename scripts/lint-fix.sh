@@ -43,25 +43,29 @@ for candidate in golangci-lint "$HOME/go/bin/golangci-lint" "$GOPATH/bin/golangc
         break
     fi
 done
+# golangci-lint allows one run at a time per machine, through a lock file in
+# the temp dir. --allow-serial-runners makes each local run below wait for
+# that lock instead of failing, but the wait is silent and has no time limit.
+# A Docker run has its own temp dir, so it never waits on the host's lock and
+# takes no flag.
+serial_flag="--allow-serial-runners"
 if [ -z "$LINT_CMD" ]; then
     LINT_CMD="docker run --rm -v $(pwd):/app -w /app golangci/golangci-lint:latest golangci-lint"
+    serial_flag=""
 fi
 
-# golangci-lint allows one run at a time per machine, through a lock file in
-# the temp dir. --allow-serial-runners makes each run below wait for that lock
-# instead of failing, but the wait is silent and has no time limit. Say which
-# process holds the lock, so a commit that looks hung shows what it is waiting
-# on, and a stuck run can be found and stopped. A Docker run has its own temp
-# dir, so it never waits on the host's lock.
+# Say which processes hold or wait on the lock, so a commit that looks hung
+# shows what it is waiting on and how to stop waiting. The check runs once,
+# before each lint run, and needs lsof.
 note_lint_lock_holder() {
-    if [[ "$LINT_CMD" == docker* ]] || ! command -v lsof >/dev/null 2>&1; then
+    if [ -z "$serial_flag" ] || ! command -v lsof >/dev/null 2>&1; then
         return 0
     fi
     local lock_dir="${TMPDIR:-/tmp}"
     local holders
     holders=$(lsof -t "${lock_dir%/}/golangci-lint.lock" 2>/dev/null | tr '\n' ' ' || true)
     if [ -n "$holders" ]; then
-        echo "Waiting for another golangci-lint run to finish (pid ${holders% })..."
+        echo "Waiting for another golangci-lint run to finish (pids holding or waiting on the lock: ${holders% }); Ctrl-C aborts the commit..."
     fi
 }
 
@@ -90,13 +94,13 @@ PACKAGES=$(echo "$STAGED_GO_FILES" | xargs -n1 dirname | sort -u | sed 's|^|./|'
 echo "Running golangci-lint --fix..."
 note_lint_lock_holder
 # shellcheck disable=SC2086
-$LINT_CMD run --fix --allow-serial-runners --timeout=5m $PACKAGES || true
+$LINT_CMD run --fix $serial_flag --timeout=5m $PACKAGES || true
 
 restage_fixed_files
 
 note_lint_lock_holder
 # shellcheck disable=SC2086
-if ! $LINT_CMD run --allow-serial-runners --timeout=5m $new_flag $PACKAGES; then
+if ! $LINT_CMD run $serial_flag --timeout=5m $new_flag $PACKAGES; then
     echo ""
     echo "golangci-lint found issues that cannot be auto-fixed."
     echo "Please fix them manually before committing."
