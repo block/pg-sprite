@@ -752,6 +752,9 @@ func Diff(schema string, live, desired Model) ([]Change, error) {
 			}
 			continue
 		}
+		if ok && keptNotValid(had, con) {
+			continue
+		}
 		if ok && validatesInPlace(had, con) {
 			validate := Change{
 				SQL:       "ALTER TABLE " + table + " VALIDATE CONSTRAINT " + pgx.Identifier{con.Name}.Sanitize(),
@@ -766,7 +769,7 @@ func Diff(schema string, live, desired Model) ([]Change, error) {
 			continue
 		}
 		if !ok || had.Def != con.Def {
-			sql := "ALTER TABLE " + table + " ADD CONSTRAINT " + pgx.Identifier{con.Name}.Sanitize() + " " + con.Def
+			sql := "ALTER TABLE " + table + " ADD CONSTRAINT " + pgx.Identifier{con.Name}.Sanitize() + " " + addedDef(con)
 			if con.ForeignKey {
 				qualified, err := statement.QualifyForeignKeyReferences(sql, schema)
 				if err != nil {
@@ -1324,7 +1327,7 @@ func addUsingIndexClause(con Constraint, index string) string {
 // plan drops it (and re-adds a changed one).
 func constraintNeedsDrop(con Constraint, desiredCons map[string]Constraint) bool {
 	want, ok := desiredCons[con.Name]
-	return !ok || (want.Def != con.Def && !validatesInPlace(con, want))
+	return !ok || (want.Def != con.Def && !validatesInPlace(con, want) && !keptNotValid(con, want))
 }
 
 // dropConstraintChange is the destructive drop of a live constraint, with the
@@ -1393,7 +1396,23 @@ func addedKey(con Constraint) *IndexAdoption {
 // definitions' difference would otherwise plan is destructive, and the
 // re-add scans the table again.
 func validatesInPlace(live, desired Constraint) bool {
-	return live.NotValid && !desired.NotValid && live.Def == desired.Def+notValidSuffix
+	return live.NotValid && !desired.DeclaredNotValid && live.Def == desired.Def+notValidSuffix
+}
+
+// keptNotValid reports whether live is the desired constraint left NOT
+// VALID and the file declares it NOT VALID, so the two already match.
+func keptNotValid(live, desired Constraint) bool {
+	return live.NotValid && desired.DeclaredNotValid && live.Def == desired.Def+notValidSuffix
+}
+
+// addedDef is the definition an ADD CONSTRAINT gives a desired constraint:
+// with the NOT VALID suffix when the file declares it, so the plan adds it
+// as declared and leaves it unvalidated.
+func addedDef(con Constraint) string {
+	if con.DeclaredNotValid {
+		return con.Def + notValidSuffix
+	}
+	return con.Def
 }
 
 // constraintsByName indexes constraints for lookup during the diff.

@@ -125,9 +125,10 @@ func TestRenderSerialColumnOnAQuotedTableName(t *testing.T) {
 	}
 }
 
-// Sequence-backed defaults that are not the canonical serial form fail
-// closed: a rendered file could never recreate the sequence they reference.
-func TestRenderRefusesUnrenderableSequenceDefaults(t *testing.T) {
+// A sequence-backed default that is not the canonical serial form renders
+// as the server prints it, naming the live sequence, rather than as serial:
+// a serial would create a sequence the column does not have.
+func TestRenderSequenceDefaultsThatAreNotSerial(t *testing.T) {
 	tests := []struct {
 		name string
 		col  Column
@@ -165,8 +166,10 @@ func TestRenderRefusesUnrenderableSequenceDefaults(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			m := base()
 			m.Columns[0] = tt.col
-			_, err := Render(m)
-			require.ErrorIs(t, err, ErrUnrenderableDefault)
+			rendered, err := Render(m)
+			require.NoError(t, err)
+			assert.Contains(t, rendered, columnDef(tt.col), "the default names the live sequence as the server prints it")
+			assert.NotContains(t, rendered, "serial")
 		})
 	}
 }

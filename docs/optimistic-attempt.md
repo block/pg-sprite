@@ -270,7 +270,8 @@ Per refusal, the operational move an orchestrator makes
 | `not-native-safe-budget-exceeded`, `cause: statement-budget` | Terminal today; not yet routed into copy-and-swap |
 | `not-native-safe-table-too-large` | Policy — an operator raises the threshold deliberately |
 | `insufficient-privileges` | Operator action — `detail` names the exact `GRANT` |
-| `destructive-change`, `plan-fingerprint-mismatch`, `backend-unavailable`, `copy-and-swap-refused` | Human decision — never auto-retried |
+| `backend-unavailable`, `cause: add-column-probe-locked` | Transient — a column add's proof met another session's lock; plan and run the same statement again once the lock is released |
+| `destructive-change`, `plan-fingerprint-mismatch`, `backend-unavailable` with no cause, `copy-and-swap-refused` | Human decision — never auto-retried |
 
 ## The size guard knob
 
@@ -325,7 +326,7 @@ qualify only on what the server proves against the live table, for each plan:
 | `ADD CONSTRAINT ... CHECK ... NOT VALID` | Its probe proved the expression refers to nothing a user defined. |
 | `ADD CONSTRAINT ... FOREIGN KEY ... NOT VALID` | Always: it checks no row and runs no user code. |
 | `ALTER COLUMN ... TYPE` | The change is binary coercible, such as widening a `varchar` or raising a `numeric` precision at the same scale. No index, key, `CHECK`, or stored generated column reads the column, and it is not between `timestamp` and `timestamptz`. |
-| `ALTER COLUMN ... SET NOT NULL` | It is the statement's only operation, and a validated `CHECK (column IS NOT NULL)` covers the table and every partition. The proof is read before the statement runs, and another operation in the same statement could drop that check. |
+| `ALTER COLUMN ... SET NOT NULL` | It is the statement's only operation, and either a validated `CHECK (column IS NOT NULL)` covers the table and every partition, or the column is already `NOT NULL` on the table and every partition or inheritance child with no helper check left, in which case `migrate --alter` runs nothing. The proof is read before the statement runs, and another operation in the same statement could drop that check or that `NOT NULL`. |
 
 "Nothing a user defined" means no domain, and no function, cast, or operator
 outside the built-in catalog. An enum type counts as built in. A built-in that
@@ -387,11 +388,14 @@ against `sizeGuardApplies`):
 | `dependent-view` | n/a — refused at plan time |
 | `dependent-policy` | n/a — refused at plan time |
 | `dependent-trigger` | n/a — refused at plan time |
+| `dependent-rule` | n/a — refused at plan time |
 | `dependent-publication` | n/a — refused at plan time |
 | `dependent-generated-column` | n/a — refused at plan time |
 | `partition-key` | n/a — refused at plan time |
 | `not-null-without-default` | n/a — refused at plan time |
 | `column-limit` | n/a — refused at plan time |
+| `tablespace-not-found` | n/a — refused at plan time |
+| `tablespace-create-denied` | n/a — refused at plan time |
 | `cascading-drop` | n/a — refused at plan time |
 | `unsupported-operation` | n/a — refused at plan time |
 

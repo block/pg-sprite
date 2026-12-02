@@ -162,8 +162,6 @@ func rowSecurityShapeReason(shape error) string {
 		return "it is unlogged"
 	case errors.Is(refusal, schemadiff.ErrUnrenderableVirtual):
 		return "it has a virtual generated column"
-	case errors.Is(refusal, schemadiff.ErrUnrenderableDefault):
-		return "a column default uses a sequence"
 	case errors.Is(refusal, schemadiff.ErrMultipleOwnedSequences):
 		return "a column default uses more than one sequence the column owns"
 	case errors.Is(refusal, schemadiff.ErrUnrenderableSequenceOptions):

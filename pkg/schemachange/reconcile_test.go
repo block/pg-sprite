@@ -15,7 +15,8 @@ import (
 
 // A reconcile answers a source changed under the stopped run with the
 // cause the Runner's resume gives it, naming what the run leaves, and a
-// row for another statement's shadow with the row's mismatch.
+// row for another statement's shadow with the row's mismatch, naming what
+// the run leaves too while the shadow is the one under the derived name.
 func TestReconcileRowCheckBlamesAChangedSourceAsTheRunnerDoes(t *testing.T) {
 	built, cp, _ := resumableShadow()
 	r := &Reconciler{shadow: built}
@@ -31,7 +32,18 @@ func TestReconcileRowCheckBlamesAChangedSourceAsTheRunnerDoes(t *testing.T) {
 
 	other := cp
 	other.SourceFingerprint, other.TargetFingerprint = "sha256:altered", "sha256:other"
-	assert.Equal(t, CauseResumeRowMismatch, RefusalCauseOf(r.checkShadowRow(other)))
+	err = r.checkShadowRow(other)
+	assert.Equal(t, CauseResumeRowMismatch, RefusalCauseOf(err))
+	standing, ok = errors.AsType[*StandingRunError](err)
+	require.True(t, ok, "a changed shadow under the row's name names what the run leaves")
+	assert.Equal(t, HoldReplicationSlot, standing.Hold)
+
+	renamed := cp
+	renamed.ShadowTable = "_pgsprite_c200_other"
+	err = r.checkShadowRow(renamed)
+	assert.Equal(t, CauseResumeRowMismatch, RefusalCauseOf(err))
+	_, ok = errors.AsType[*StandingRunError](err)
+	assert.False(t, ok, "another shadow is not what a restart or a discard drops")
 }
 
 // The reconcile's clear of the shadow is bounded exactly as its pass is:

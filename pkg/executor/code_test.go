@@ -216,6 +216,13 @@ func TestOutcomeCodeMapsTypedOutcomes(t *testing.T) {
 			want: executor.CodeTableLockHeld,
 		},
 		{
+			name: "synchronous standby missing",
+			err: fmt.Errorf("add column to app.t: %w", &executor.SynchronousStandbyMissingError{
+				StandbyNames: "ghost", Required: 1,
+			}),
+			want: executor.CodeSynchronousStandbyMissing,
+		},
+		{
 			// A session that saw the lock held by another backend mid-run has
 			// contradicted the lock it trusted: the breach outranks the hold.
 			name: "invariant violation outranks a held table lock",
@@ -328,6 +335,7 @@ func TestCodePermanentClassifiesEveryCode(t *testing.T) {
 		executor.CodeUniqueIndexPartitionKey:                true,
 		executor.CodeTableLockUnconfirmed:                   true,
 		executor.CodeTableLockHeld:                          false,
+		executor.CodeSynchronousStandbyMissing:              false,
 		executor.CodePartitionedForeignKeyNameTaken:         true,
 		executor.CodePartitionedForeignKeyConflict:          true,
 		executor.CodePartitionedForeignKeyReferencedTable:   true,
@@ -354,7 +362,6 @@ func TestCodePermanentClassifiesEveryCode(t *testing.T) {
 		executor.CodeAttachPartitionNotNullNotValid:         true,
 		executor.CodeAttachPartitionColumnRowType:           true,
 		executor.CodeAttachPartitionIndexUnsupported:        true,
-		executor.CodeAttachPartitionForeignKeyUnsupported:   true,
 		executor.CodeAttachPartitionUnderAnotherBound:       true,
 		executor.CodeAttachPartitionParentChanged:           false,
 		executor.CodeAttachPartitionNotReady:                false,

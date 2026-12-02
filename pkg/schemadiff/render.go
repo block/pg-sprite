@@ -13,13 +13,11 @@ import (
 	"github.com/block/pg-sprite/pkg/statement"
 )
 
-// ErrUnrenderableDefault is returned when a column carries a
-// sequence-backed default that is not the canonical serial form. A desired
-// schema file cannot define a standalone sequence, so the only
-// sequence-backed default a rendered file can reproduce is the serial
-// shorthand (an owned sequence named <table>_<column>_seq on a NOT NULL
-// integer column). Anything else — a shared sequence, a renamed or
-// truncated sequence name, a nullable column — must be resolved by hand.
+// ErrUnrenderableDefault was returned for a sequence-backed default that is
+// not the canonical serial form.
+//
+// Deprecated: Render writes such a default as the server prints it, naming
+// the live sequence, and no longer returns this verdict.
 var ErrUnrenderableDefault = errors.New("sequence-backed default cannot be rendered as a desired schema")
 
 // ErrUnrenderablePartition is returned for a partition. The model does not
@@ -93,7 +91,6 @@ var ErrUnrenderableEncoding = errors.New("definition holds text that cannot be w
 // renderRefusals returns every verdict the renderer refuses a table with.
 func renderRefusals() []error {
 	return []error{
-		ErrUnrenderableDefault,
 		ErrUnrenderablePartition,
 		ErrUnrenderableInheritance,
 		ErrUnrenderableForeignKey,
@@ -232,15 +229,11 @@ func renderTable(m Model, opts RenderOptions) (string, error) {
 		}
 		defs = append(defs, "    "+def)
 	}
-	// CREATE TABLE ignores NOT VALID, so a constraint the live table has not
-	// validated renders as the validated one the file actually declares; the
-	// diff then plans its validation.
+	// A constraint the live table has not validated renders with the NOT
+	// VALID its definition ends with, which a desired file declares to keep
+	// it unvalidated, so the file matches the table as it is.
 	for _, con := range m.Constraints {
-		def := con.Def
-		if con.NotValid {
-			def = strings.TrimSuffix(def, notValidSuffix)
-		}
-		defs = append(defs, "    CONSTRAINT "+pgx.Identifier{con.Name}.Sanitize()+" "+def)
+		defs = append(defs, "    CONSTRAINT "+pgx.Identifier{con.Name}.Sanitize()+" "+con.Def)
 	}
 
 	var b strings.Builder
@@ -353,7 +346,7 @@ func renderOptions(opts []string) (string, error) {
 // renderColumnDef renders one column for CREATE TABLE. A serial column is
 // rendered back to its pseudo-type so the desired file recreates the owned
 // sequence on the scratch schema; every other sequence-backed default is
-// refused because the sequence it references cannot exist there. An
+// written as the server prints it, naming the live sequence. An
 // explicit column collation is written after the type, schema-qualified as
 // the catalog names it, so the file materializes to the same collation and
 // a later plan compares it; a declared storage mode and compression method
@@ -368,14 +361,20 @@ func renderColumnDef(table string, c Column) (string, error) {
 		return "", fmt.Errorf("column %q: %w", c.Name, ErrMultipleOwnedSequences)
 	}
 	if c.SequenceDefault {
-		st, ok := serialType(table, c)
-		if !ok {
-			return "", fmt.Errorf("column %q default %q: %w", c.Name, c.Default, ErrUnrenderableDefault)
+		if st, ok := serialType(table, c); ok {
+			if c.Sequence != nil {
+				return "", fmt.Errorf("column %q serial sequence declared as %s: %w", c.Name, formatSequence(c.Sequence), ErrUnrenderableSequenceOptions)
+			}
+			return pgx.Identifier{c.Name}.Sanitize() + " " + st + " NOT NULL", nil
 		}
 		if c.Sequence != nil {
-			return "", fmt.Errorf("column %q serial sequence declared as %s: %w", c.Name, formatSequence(c.Sequence), ErrUnrenderableSequenceOptions)
+			return "", fmt.Errorf("column %q sequence declared as %s: %w", c.Name, formatSequence(c.Sequence), ErrUnrenderableSequenceOptions)
 		}
-		return pgx.Identifier{c.Name}.Sanitize() + " " + st + " NOT NULL", nil
+		// Any other sequence default, on a sequence shared with other
+		// columns or owned under a name serial would not give it, renders
+		// as the server prints it. The file names the live sequence, which
+		// the scratch build resolves the default to, so it re-diffs to no
+		// change and never creates or rebinds a sequence.
 	}
 	if err := identityExpressible(c); err != nil {
 		return "", err
@@ -405,8 +404,8 @@ func identityExpressible(c Column) error {
 // ownership, and rendering it as serial would silently convert a shared
 // sequence into a private one), and a default of nextval on the sequence
 // named <table>_<column>_seq, spelled the way the server prints it
-// (serialDefault). A truncated sequence name fails closed to
-// ErrUnrenderableDefault.
+// (serialDefault). A truncated sequence name is not the serial form, so
+// the column renders with its nextval default instead.
 func serialType(table string, c Column) (string, bool) {
 	base, ok := map[string]string{
 		"smallint": "smallserial",

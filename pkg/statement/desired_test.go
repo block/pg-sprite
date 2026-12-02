@@ -238,3 +238,78 @@ func TestDesiredSchemaWithExtensionSchemasRefusals(t *testing.T) {
 		})
 	}
 }
+
+// A table declared with PARTITION BY holds no rows itself, so a consumer
+// creating one needs to know it is partitioned.
+func TestDesiredSchemaReportsAPartitionedTable(t *testing.T) {
+	ds, err := ParseDesired(`
+CREATE TABLE visits (
+  id bigint,
+  at timestamptz NOT NULL
+)
+PARTITION BY RANGE (at);`)
+	require.NoError(t, err)
+
+	assert.True(t, ds.Partitioned())
+	assert.False(t, ds.PartitionOf())
+}
+
+// A partition of another table is not itself partitioned unless it declares
+// a partition key of its own.
+func TestDesiredSchemaReportsAPartitionAsNotPartitioned(t *testing.T) {
+	ds, err := ParseDesired(`
+CREATE TABLE visits_2026
+  PARTITION OF visits
+  FOR VALUES FROM ('2026-01-01') TO ('2027-01-01');`)
+	require.NoError(t, err)
+
+	assert.False(t, ds.Partitioned())
+	assert.True(t, ds.PartitionOf())
+}
+
+// A partition that declares its own partition key is both a partition and
+// partitioned, and each accessor reports its own clause.
+func TestDesiredSchemaReportsAPartitionedPartition(t *testing.T) {
+	ds, err := ParseDesired(`
+CREATE TABLE visits_2026
+  PARTITION OF visits
+  FOR VALUES FROM ('2026-01-01') TO ('2027-01-01')
+  PARTITION BY LIST (id);`)
+	require.NoError(t, err)
+
+	assert.True(t, ds.Partitioned())
+	assert.True(t, ds.PartitionOf())
+}
+
+// A plain table is neither partitioned nor a partition.
+func TestDesiredSchemaReportsAPlainTableAsNotPartitioned(t *testing.T) {
+	ds, err := ParseDesired(`
+CREATE TABLE visits (
+  id bigint PRIMARY KEY
+);`)
+	require.NoError(t, err)
+
+	assert.False(t, ds.Partitioned())
+	assert.False(t, ds.PartitionOf())
+}
+
+// ColumnTypes lists each column type once, in declaration order: an array by
+// its element type, a qualified type with its schema, and a keyword type the
+// grammar qualifies with pg_catalog unqualified.
+func TestDesiredColumnTypes(t *testing.T) {
+	ds, err := ParseDesired(`CREATE TABLE shipments (
+		id bigint PRIMARY KEY,
+		ship_to addresses,
+		history addresses[],
+		status billing.ship_status,
+		note varchar(40)
+	);`)
+	require.NoError(t, err)
+
+	assert.Equal(t, []TypeName{
+		{Name: "int8"},
+		{Name: "addresses"},
+		{Schema: "billing", Name: "ship_status"},
+		{Name: "varchar"},
+	}, ds.ColumnTypes())
+}
