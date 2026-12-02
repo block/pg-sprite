@@ -1231,15 +1231,57 @@ func TestResumeStoppedRunWithdrawsARefusal(t *testing.T) {
 	assert.Equal(t, &plan.Resume{Phase: "cutover"}, st.Resumes)
 }
 
-// Only the imperative dry run's one-statement plan can carry the
-// statement a stopped run records, so a report of any other length is
+// An empty report has no statement a stopped run can record, so it is
 // refused rather than marked.
-func TestResumeStoppedRunRefusesAnyOtherLength(t *testing.T) {
-	r := plan.NewReport(plan.SourceAlter)
+func TestResumeStoppedRunRefusesAnEmptyReport(t *testing.T) {
+	r := plan.NewReport(plan.SourceDiff)
 	require.Error(t, plan.ResumeStoppedRun(&r, plan.Resume{Phase: "copying"}))
-	r.Statements = make([]plan.Statement, 2)
-	require.Error(t, plan.ResumeStoppedRun(&r, plan.Resume{Phase: "copying"}))
-	assert.Nil(t, r.Statements[0].Resumes)
+}
+
+// A desired-state plan meets the stopped run with its first statement,
+//
+//	ALTER TABLE app.orders ALTER COLUMN qty TYPE bigint
+//
+// so the resume marks that statement alone and leaves the statement after
+// it,
+//
+//	ALTER TABLE app.orders ADD COLUMN sku text
+//
+// as it was planned. The report executes only once every statement does:
+// a later statement's refusal keeps the report's.
+func TestResumeStoppedRunMarksTheFirstStatementOfAPlan(t *testing.T) {
+	r := plan.NewReport(plan.SourceDiff)
+	r.Schema, r.Table = "app", "orders"
+	r.Disposition = router.DispositionRefuse
+	r.Reason, r.Class = verdict.ReasonUnsupportedStatement, verdict.ClassByDesign
+	add := plan.Statement{
+		SQL:         "ALTER TABLE app.orders ADD COLUMN sku text",
+		Route:       planner.RouteRefuse,
+		Disposition: router.DispositionRefuse,
+		Reason:      verdict.ReasonUnsupportedStatement,
+		Class:       verdict.ClassByDesign,
+	}
+	r.Statements = []plan.Statement{{
+		SQL:         "ALTER TABLE app.orders ALTER COLUMN qty TYPE bigint",
+		Route:       planner.RouteNative,
+		Backend:     router.BackendNative,
+		Disposition: router.DispositionExecute,
+		ExecSQL:     []string{"ALTER TABLE app.orders ALTER COLUMN qty TYPE bigint"},
+		Execution:   planner.ExecutionAutocommit,
+	}, add}
+
+	require.NoError(t, plan.ResumeStoppedRun(&r, plan.Resume{Phase: "catching_up", Mode: plan.ResumeLive}))
+	first := r.Statements[0]
+	assert.Equal(t, planner.RouteCopyAndSwap, first.Route)
+	assert.Equal(t, router.BackendCopyAndSwap, first.Backend)
+	assert.Equal(t, router.DispositionExecute, first.Disposition)
+	assert.Empty(t, first.ExecSQL)
+	assert.Empty(t, first.Execution)
+	assert.Equal(t, &plan.Resume{Phase: "catching_up", Mode: plan.ResumeLive}, first.Resumes)
+	assert.Equal(t, add, r.Statements[1], "the statement after the resumed one is left as planned")
+	assert.Equal(t, router.DispositionRefuse, r.Disposition, "the later statement still refuses")
+	assert.Equal(t, verdict.ReasonUnsupportedStatement, r.Reason)
+	assert.Equal(t, verdict.ClassByDesign, r.Class)
 }
 
 // The report-level advisories ride alongside an empty statement list with

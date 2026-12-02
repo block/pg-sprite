@@ -89,7 +89,9 @@ func (c *MigrateCmd) previewDesiredPlan(report plan.Report) (preview plan.Report
 // before anything executes, and then a copy-and-swap run stopped on the
 // table, which the plan's first statement meets; the dry run prints any such
 // refusal or stop as the run's result, and refuses an empty plan over a
-// stopped run as the run does. Every other plan is previewed by
+// stopped run as the run does. A plan whose first statement is the stopped
+// run's own is previewed with that statement marked as the resume the run
+// makes (markDesiredResume). Every other plan is previewed by
 // writeDesiredPreview, which reports plan admission's refusals as the run
 // would.
 func (c *MigrateCmd) previewDesired(ctx context.Context, pool *pgxpool.Pool, out io.Writer, report plan.Report) error {
@@ -144,8 +146,41 @@ func (c *MigrateCmd) previewDesired(ctx context.Context, pool *pgxpool.Pool, out
 		if refused {
 			return c.finishDesired(out, refusal, nil)
 		}
+		// The stopped statement the run resumes is planned as the resume,
+		// as the imperative dry run plans it.
+		if report, err = markDesiredResume(ctx, pool, report); err != nil {
+			return err
+		}
 	}
 	return c.writeDesiredPreview(out, report, preflighted)
+}
+
+// markDesiredResume marks the plan's first statement with the resume the
+// run makes when it is the statement of a copy-and-swap run stopped on the
+// plan's table: the run hands it back to copy-and-swap whatever it routes
+// to against the table's current shape, as the imperative run does, so the
+// statement carries the copy-and-swap route and backend and the stopped
+// phase. Desired-state execution takes no restart acknowledgement, so the
+// resume is never lifted. The fingerprint stays the derived plan's, the
+// one the run recomputes and pins. The caller's statements are copied
+// before the first changes.
+func markDesiredResume(ctx context.Context, pool *pgxpool.Pool, report plan.Report) (plan.Report, error) {
+	first, err := statement.ParseOne(report.Statements[0].SQL)
+	if err != nil {
+		return report, fmt.Errorf("parse planned statement 1 for a stopped copy-and-swap run: %w", err)
+	}
+	resume, resumes, err := migrate.ResumesStoppedRun(ctx, pool, first, report.Schema, report.Table, migrate.Options{})
+	if err != nil {
+		return report, err
+	}
+	if !resumes {
+		return report, nil
+	}
+	report.Statements = slices.Clone(report.Statements)
+	if err = plan.ResumeStoppedRun(&report, resume); err != nil {
+		return report, err
+	}
+	return report, nil
 }
 
 // writeDesiredPreview prints a desired-state dry run's plan and, for a
