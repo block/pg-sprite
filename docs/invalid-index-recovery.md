@@ -279,7 +279,9 @@ build's debris, and `DROP INDEX CONCURRENTLY` refuses all three, so the recovery
 too — quarantining it would only strand it under a name nobody asked for. The common case
 is a partitioned index awaiting its partitions: attach them (`ALTER INDEX … ATTACH
 PARTITION`) and the entry becomes valid on its own. Removing one is a plain `DROP INDEX`
-under an `ACCESS EXCLUSIVE` lock — a deliberate human decision, never the executor's.
+under an `ACCESS EXCLUSIVE` lock — a deliberate human decision, never the recovery's; for
+a partitioned table's index a desired file no longer declares, that decision is the
+reviewed plan's (see [An unfinished partitioned index build](#an-unfinished-partitioned-index-build)).
 
 ```sql
 SELECT c.relkind, c.relispartition,
@@ -288,6 +290,52 @@ SELECT c.relkind, c.relispartition,
   JOIN pg_namespace n ON n.oid = c.relnamespace
  WHERE n.nspname = 'schema' AND c.relname = 'index';
 ```
+
+### An unfinished partitioned index build
+
+A partitioned index build that is killed or crashes leaves the parent's `ON ONLY` index
+invalid, with the partitions it finished attached under it. PostgreSQL clones that index,
+valid, onto every partition created or attached afterwards, so a leftover unique index
+rejects writes on each new partition even though nobody asked for the index any more.
+There are two ways forward:
+
+- **Finish it.** Run the same `CREATE INDEX` again (`migrate --alter`, or `migrate
+  --desired` with a file that still declares the index): the build resumes from the
+  partitions already attached.
+- **Roll it back.** Remove the index from the desired file and run the reviewed plan:
+  `diff --desired` plans the `DROP INDEX` with execution
+  `unfinished-partitioned-index-drop`, and `migrate --desired --expect-fingerprint …
+  --allow-destructive SCHEMA.TABLE` drops it without `--accept-blocking`. The run takes
+  the table's advisory lock without waiting and stops with `table-lock-held` while another
+  session holds it, as a running build does; stops with `invalid-index-build-in-flight`
+  while `pg_stat_progress_create_index` shows an index build on the table or a partition;
+  and then drops the index in one brief transaction under the run's `--lock-timeout` and
+  `--statement-timeout`, only while it is still invalid with the reviewed definition
+  (`dropped-index-drift` otherwise). Nothing is dropped on any of those stops. The drop
+  also removes every partition index attached under the leftover, an index the build
+  adopted from a partition included, which is why the plan is destructive.
+
+Rolling back leaves two kinds of partition index behind, since neither is attached to the
+parent's: a partition index the killed build had built under its derived name
+(`<index>_p<partition oid>`) but not yet attached, valid, and the invalid debris of a
+partition's concurrent build the kill interrupted. A valid one enforces its definition on
+its partition and a unique one still rejects duplicates there. List them, and drop each
+with `DROP INDEX CONCURRENTLY` once no build is running on the table:
+
+```sql
+SELECT t.relname AS partition, c.relname AS index, i.indisvalid
+  FROM pg_inherits h
+  JOIN pg_class t ON t.oid = h.inhrelid
+  JOIN pg_index i ON i.indrelid = t.oid
+  JOIN pg_class c ON c.oid = i.indexrelid
+ WHERE h.inhparent = 'schema.table'::regclass
+   AND NOT c.relispartition
+   AND c.relname LIKE 'index\_p%';
+```
+
+`migrate --alter` does not take this path: a plain `DROP INDEX` of the leftover is still
+the accepted blocking drop of a partitioned index, under `--accept-blocking` and
+`--allow-destructive`, with no proof that the build has stopped.
 
 ### This role cannot see the builder (`ErrInvalidIndexBuilderUnobservable`)
 

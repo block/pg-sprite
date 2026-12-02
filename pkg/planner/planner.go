@@ -312,6 +312,21 @@ const (
 	// refused and runs only when the operator accepts that lock, in one
 	// engine-owned transaction under explicit lock and statement budgets.
 	ExecutionBlockingIndexDrop Execution = "blocking-index-drop"
+	// ExecutionUnfinishedPartitionedIndexDrop: the one step is the plain
+	// DROP INDEX of a partitioned table's invalid index, the leftover of a
+	// partitioned index build that did not finish, which a desired file no
+	// longer declares. It runs as the engine's proven drop, not as the
+	// statement: under the table's advisory lock, which refuses the drop
+	// while a pg-sprite run holds it, after the progress view shows no
+	// index build on the table or any partition, and in one engine-owned
+	// transaction under the run's brief lock and statement budgets that
+	// reads the index again by OID, still invalid with the planned
+	// definition, before it drops it. The drop takes ACCESS EXCLUSIVE on
+	// the parent and every partition for the catalog change only, and also
+	// removes every partition index attached under the leftover. The
+	// statement must not be run as written, which skips the proof that no
+	// build is still running.
+	ExecutionUnfinishedPartitionedIndexDrop Execution = "unfinished-partitioned-index-drop"
 	// ExecutionPartitionedKeyBuild: the one step is an ALTER TABLE ... ADD
 	// PRIMARY KEY or ADD UNIQUE on a partitioned table, and it runs as the
 	// partitioned key build, not as the statement: each partition's unique
@@ -342,7 +357,7 @@ const (
 // format_version bump, and a consumer that meets an unrecognized value must
 // treat the sequence as unknown and refuse to run it.
 func Executions() []Execution {
-	return []Execution{ExecutionAutocommit, ExecutionPartitionedIndexBuild, ExecutionBlockingIndexDrop, ExecutionPartitionedKeyBuild, ExecutionPartitionedForeignKeyBuild, ExecutionOnlineAttach}
+	return []Execution{ExecutionAutocommit, ExecutionPartitionedIndexBuild, ExecutionBlockingIndexDrop, ExecutionPartitionedKeyBuild, ExecutionPartitionedForeignKeyBuild, ExecutionOnlineAttach, ExecutionUnfinishedPartitionedIndexDrop}
 }
 
 // Decision is the classification of one operation.

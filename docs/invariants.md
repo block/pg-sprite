@@ -1134,12 +1134,27 @@ through this invariant's proven removal — `RebuildAbandonedIndex`, or `DropAba
 when the name must be cleared without completing the plan — or through an operator
 following the runbook; a plain `CREATE INDEX` on the occupied name fails as a duplicate
 relation, and the concurrent build path refuses it by proof rather than drop by name.
+The one invalid index the diff does drop is a partitioned table's, the leftover of a
+partitioned index build, when the desired file no longer declares it
+(`unfinished-partitioned-index-drop`). The server will not drop it concurrently, so the
+proof and the drop share one transaction: the table's advisory lock, which a partitioned
+build holds for its whole run, including between two partitions when it holds no table
+lock, is taken without waiting and refuses the drop while held; a visible
+`pg_stat_progress_create_index` row on the table or any partition refuses it before the
+table lock is requested; then `ACCESS EXCLUSIVE` on the table, which reaches every
+partition and excludes every builder there, including one this role cannot observe, and
+every attach, under bounded budgets, and under it the entry is re-read by OID — still the
+parent's partitioned index with the planned definition, still invalid — immediately before
+the plain `DROP INDEX`, whose effect is read back before the commit. A plain table's
+invalid index is still never dropped by the diff.
 *Enforced:* `pkg/executor` recovery (`recoverAbandonedIndex`, shared by both entry points
 `RebuildAbandonedIndex` and `DropAbandonedIndex`): locked re-verification and rename,
 pre-/post-drop OID checks, droppability predicate, shared-budget accounting, with
 stale-observation tests that alter the catalog between observation and lock on a real
-database. *Source:* PostgreSQL's session-level `ShareUpdateExclusiveLock` on the heap for
-every `CONCURRENTLY` index command; [invalid-index-recovery](invalid-index-recovery.md).
+database; and `DropUnfinishedPartitionedIndex` for a partitioned table's leftover, with
+held-lock, visible-builder, and turned-valid refusal tests that drop nothing. *Source:*
+PostgreSQL's session-level `ShareUpdateExclusiveLock` on the heap for every `CONCURRENTLY`
+index command; [invalid-index-recovery](invalid-index-recovery.md).
 
 ## Accepted blocking execution (AB)
 
