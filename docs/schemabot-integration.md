@@ -1244,8 +1244,9 @@ and PostgreSQL `lock_timeout`). Contract points for the PostgreSQL adapter:
   sequence's step, a desired-state create whose foreign key waited on the table it
   references (`lock_holder.table` is then the referenced table, not the verdict's `table`),
   or a copy-and-swap cutover. Every such verdict carries `lock_holder`:
-  the holder's `pid`, the `table` it held, `held_ns` (how long the wait saw it holding,
-  at most the wait), and, when the connected role can see that session in
+  the holder's `pid`, the `table` it held, `held_ns` (how long the wait saw the table
+  held without a break, by that session or by transactions that overlapped it: the whole
+  wait, so it can exceed how long `pid` itself held it), and, when the connected role can see that session in
   `pg_stat_activity`, its `state`, `application_name`, `transaction_age_ns`, and
   `query_age_ns`; those four are absent otherwise. The query text is never carried, but
   `application_name` is whatever the client set, so escape it like other user text before

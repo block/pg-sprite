@@ -7,8 +7,8 @@ import (
 	"github.com/block/pg-sprite/pkg/verdict"
 )
 
-// lockHolder is the verdict's record of the session that held the table
-// through a wait outside the lock queue, read from the
+// lockHolder is the verdict's record of the session still holding the table
+// when a wait outside the lock queue ran out, read from the
 // *executor.LingeringHolderError in err's chain — a native step's wait or a
 // copy-and-swap cutover's alike. It is nil when err carries none.
 func lockHolder(err error) *verdict.LockHolder {

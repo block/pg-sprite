@@ -307,7 +307,8 @@ func TestExecRefusal(t *testing.T) {
 		require.True(t, refused)
 		assert.Equal(t, verdict.ReasonBudgetExceeded, v.Reason)
 		assert.Equal(t, verdict.CauseLockBudget, v.Cause)
-		assert.Equal(t, "backend 4242 (idle in transaction, transaction open for 5m0s) held a lock on billing.invoices for the whole 30s the step waited, so the step did not request its lock and no reader or writer queued behind it; "+
+		assert.Equal(t, "one transaction, or several overlapping without a break, held a lock on billing.invoices for the whole 30s the step waited, "+
+			"and backend 4242 (idle in transaction, transaction open for 5m0s) still held it when the wait ran out, so the step did not request its lock and no reader or writer queued behind it; "+
 			"nothing was executed, and the statement runs unchanged once that transaction ends", v.Detail)
 	})
 

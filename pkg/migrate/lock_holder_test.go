@@ -58,8 +58,9 @@ func TestVerdictNamesTheLingeringHolder(t *testing.T) {
 		v := WithServerError(failureVerdict(st, err, executor.SequenceReport{}, false), err)
 		assert.Equal(t, wantLockHolder, v.LockHolder)
 		assert.Equal(t, "sequence step 1 of 4 failed; no earlier steps had committed — Code names the outcome and any state the failed step itself left; "+
-			`backend 4123 (idle in transaction, transaction open for 1m2s, application "reporting", query started 1m1s ago) held a lock on billing.invoices `+
-			"for the whole 20s the step waited, so the step did not request its lock and no reader or writer queued behind it", v.Detail,
+			"one transaction, or several overlapping without a break, held a lock on billing.invoices for the whole 20s the step waited, "+
+			`and backend 4123 (idle in transaction, transaction open for 1m2s, application "reporting", query started 1m1s ago) `+
+			"still held it when the wait ran out, so the step did not request its lock and no reader or writer queued behind it", v.Detail,
 			"the text verdict names the holder too")
 	})
 

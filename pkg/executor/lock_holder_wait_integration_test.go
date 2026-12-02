@@ -178,7 +178,7 @@ func TestExecuteNativeEndsWithoutQueueingWhenAReaderOutlastsTheWait(t *testing.T
 	assert.Equal(t, "idle in transaction", holderErr.State, "the reader sits in its open transaction between queries")
 	assert.GreaterOrEqual(t, holderErr.TransactionAge, holderErr.Watched, "its transaction opened before the wait began")
 	assert.Contains(t, err.Error(), fmt.Sprintf("backend %d (idle in transaction, transaction open for ", readerPID))
-	assert.Contains(t, err.Error(), fmt.Sprintf(") held a lock on %s.t for the whole ", schema))
+	assert.Contains(t, err.Error(), fmt.Sprintf("held a lock on %s.t for the whole ", schema))
 	assert.False(t, errors.As(err, new(*executor.BudgetError)), "no attempt ran, so no lock budget was spent")
 	assert.Equal(t, executor.CodeBudgetLockExceeded, executor.OutcomeCode(err), "a lingering holder reports the lock budget's code")
 	assert.GreaterOrEqual(t, elapsed, retry.HolderWait-100*time.Millisecond,
