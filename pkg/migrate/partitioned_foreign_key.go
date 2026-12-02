@@ -96,9 +96,10 @@ func partitionedForeignKeyDetail(rep executor.PartitionedForeignKeyReport) strin
 	}
 	return fmt.Sprintf("the table is partitioned, so pg-sprite gave each partition the foreign key online (NOT VALID, then VALIDATE while writes continued) "+
 		"and the parent's ADD CONSTRAINT %s adopted them in one brief transaction that also held ACCESS EXCLUSIVE on the referenced table: "+
-		"%d partitions, %d found already validated, %d validated, %d added",
+		"%d partitions, %d found already validated, %d validated, %d added, %d sub-partitioned given the foreign key by adopting their partitions'",
 		rep.Constraint, rep.Partitions,
-		counts[executor.PartitionForeignKeyFound], counts[executor.PartitionForeignKeyValidated], counts[executor.PartitionForeignKeyAdded])
+		counts[executor.PartitionForeignKeyFound], counts[executor.PartitionForeignKeyValidated], counts[executor.PartitionForeignKeyAdded],
+		counts[executor.PartitionForeignKeyAdopted])
 }
 
 // partitionedForeignKeyFailureVerdict is the failed verdict for a

@@ -226,8 +226,8 @@ func admissionSentinels() []error {
 // foreign key build's catalog refusals that the imperative front door maps to
 // a refusal verdict when the build returned them before it gave any
 // partition the foreign key (partitionedForeignKeyRefusalVerdict checks
-// that): the parent stands in the way, the referenced table is one the build
-// does not take, or a partition is itself partitioned. The build reads these
+// that): the parent stands in the way, or the referenced table is one the
+// build does not take. The build reads these
 // before it touches a partition, and the tree again on a later pass, so the
 // same error after a partition got its foreign key is a failed verdict
 // instead.
@@ -235,7 +235,6 @@ func partitionedForeignKeySentinels() []error {
 	return []error{
 		executor.ErrPartitionedForeignKeyParentConflict,
 		executor.ErrPartitionedForeignKeyReferencedTable,
-		executor.ErrPartitionedForeignKeySubPartitioned,
 	}
 }
 
@@ -243,9 +242,8 @@ func partitionedForeignKeySentinels() []error {
 // catalog refusal. A parent that already has another constraint under the
 // name, or the same foreign key under another name, is a catalog collision:
 // environmental, since the same statement runs once the table changes. A
-// referenced table that is partitioned, foreign, a view, or inside the tree,
-// and a sub-partitioned partition, are shapes the build does not take yet: a
-// capability boundary. ok is false for an error outside
+// referenced table that is partitioned, foreign, a view, or inside the tree
+// is a shape the build does not take yet: a capability boundary. ok is false for an error outside
 // partitionedForeignKeySentinels().
 func partitionedForeignKeyRefusal(err error) (verdict.Refusal, bool) {
 	if !isInSentinelSet(err, partitionedForeignKeySentinels()) {

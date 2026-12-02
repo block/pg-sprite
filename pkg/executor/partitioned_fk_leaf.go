@@ -220,6 +220,9 @@ const (
 	// leafFKAdded: the step added the foreign key NOT VALID, then validated
 	// it.
 	leafFKAdded leafFKAction = "added"
+	// leafFKAdopted: a sub-partitioned partition's ADD FOREIGN KEY adopted
+	// the foreign keys of the partitions under it.
+	leafFKAdopted leafFKAction = "adopted"
 )
 
 // leafFKResult is the leaf's foreign key once the step is done.

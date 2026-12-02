@@ -42,7 +42,6 @@ func TestPartitionedForeignKeyRefusalVerdictRefusesOnlyWhatRanNothing(t *testing
 		{"not a foreign key", executor.ErrNotAddForeignKey, none, verdict.ClassCapabilityBoundary},
 		{"a parent conflict before any partition", fmt.Errorf("app.events: %w", executor.ErrPartitionedForeignKeyParentConflict), none, verdict.ClassEnvironmental},
 		{"a partitioned referenced table before any partition", fmt.Errorf("app.accounts: %w", executor.ErrPartitionedForeignKeyReferencedTable), none, verdict.ClassCapabilityBoundary},
-		{"a sub-partition before any partition", fmt.Errorf("app.events: %w", executor.ErrPartitionedForeignKeySubPartitioned), none, verdict.ClassCapabilityBoundary},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			v, refused := partitionedForeignKeyRefusalVerdict(st, tc.err, tc.rep)
@@ -60,7 +59,6 @@ func TestPartitionedForeignKeyRefusalVerdictRefusesOnlyWhatRanNothing(t *testing
 		err  error
 		rep  executor.PartitionedForeignKeyReport
 	}{
-		{"a sub-partition after a partition got its foreign key", executor.ErrPartitionedForeignKeySubPartitioned, oneLeaf},
 		{"a referenced table after a partition got its foreign key", executor.ErrPartitionedForeignKeyReferencedTable, oneLeaf},
 		{"a parent conflict after a partition got its foreign key", executor.ErrPartitionedForeignKeyParentConflict, oneLeaf},
 		{"a name taken on a partition", executor.ErrPartitionedForeignKeyNameTaken, none},
@@ -90,7 +88,6 @@ func TestPartitionedForeignKeyFailureVerdictCarriesTheCode(t *testing.T) {
 		fmt.Errorf("app.events_2026_01: %w", executor.ErrPartitionedForeignKeyConflict):  executor.CodePartitionedForeignKeyConflict,
 		fmt.Errorf("app.events: %w", executor.ErrPartitionedForeignKeyUnsettled):         executor.CodePartitionedForeignKeyUnsettled,
 		fmt.Errorf("app.events: %w", executor.ErrPartitionedForeignKeyDeadlocked):        executor.CodePartitionedForeignKeyDeadlocked,
-		fmt.Errorf("app.events: %w", executor.ErrPartitionedForeignKeySubPartitioned):    executor.CodePartitionedForeignKeySubPartitioned,
 	} {
 		v := partitionedForeignKeyFailureVerdict(st, err)
 		assert.Equal(t, verdict.OutcomeFailed, v.Outcome)

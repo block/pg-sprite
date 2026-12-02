@@ -50,10 +50,6 @@ var (
 	// that is not the requested validated foreign key, or already has the
 	// requested foreign key under another name.
 	ErrPartitionedForeignKeyParentConflict = errors.New("the partitioned table already has a constraint that stands in the way of the requested foreign key")
-	// ErrPartitionedForeignKeySubPartitioned is returned when a partition of
-	// the target is itself partitioned. The build gives the foreign key to
-	// leaf partitions directly under the target only.
-	ErrPartitionedForeignKeySubPartitioned = errors.New("a partition of the target is itself partitioned, and the partitioned foreign key build takes only leaf partitions directly under the target")
 	// ErrPartitionedForeignKeyUnsettled is returned when partitions kept
 	// appearing without the foreign key for as long as the build's bounded
 	// number of passes. Every partition's finished foreign key stays, and a
@@ -100,9 +96,14 @@ const (
 	// PartitionForeignKeyAdded means the build added the partition's
 	// foreign key NOT VALID, then validated it.
 	PartitionForeignKeyAdded PartitionForeignKeyAction = "added"
+	// PartitionForeignKeyAdopted means the partition is itself partitioned,
+	// and the build added its foreign key, which adopted the validated foreign
+	// keys the build gave the partitions under it. The partition's ADD
+	// FOREIGN KEY validates nothing; it only changes the catalog.
+	PartitionForeignKeyAdopted PartitionForeignKeyAction = "adopted"
 )
 
-// PartitionForeignKeyResult is one leaf partition's foreign key as the build
+// PartitionForeignKeyResult is one partition's foreign key as the build
 // left it for the parent's to adopt.
 type PartitionForeignKeyResult struct {
 	// Schema and Table identify the partition.
@@ -172,17 +173,18 @@ const maxPartitionedForeignKeyPasses = 5
 //     has another constraint under the name or the same foreign key under
 //     another name (ErrPartitionedForeignKeyParentConflict); a parent that
 //     already has exactly the requested foreign key is reported done;
-//  2. refuses a tree that holds a foreign table (ErrForeignTablePartition),
-//     a sub-partitioned partition (ErrPartitionedForeignKeySubPartitioned),
+//  2. refuses a tree that holds a foreign table (ErrForeignTablePartition)
 //     or an unfinished detach (ErrPartitionDetachPending);
 //  3. gives each leaf the foreign key: ADD FOREIGN KEY ... NOT VALID in a
 //     brief transaction, then VALIDATE CONSTRAINT bounded by b, resumed from
 //     whatever an earlier run left;
-//  4. in one brief transaction, locks the tree and the referenced table,
-//     proves every partition has exactly the validated foreign key step 3
-//     recorded, runs the parent's ADD FOREIGN KEY, and reads back that it
-//     adopted each of them; a partition that appeared in the meantime sends
-//     the build round again, up to a fixed number of passes
+//  4. gives each sub-partitioned partition the foreign key, deepest first,
+//     and then the parent: each in one brief transaction that locks the
+//     table, its partitions, and the referenced table, proves every
+//     partition directly under it has exactly the validated foreign key its
+//     step recorded, runs the table's ADD FOREIGN KEY, and reads back that
+//     it adopted each of them; a partition that appeared in the meantime
+//     sends the build round again, up to a fixed number of passes
 //     (ErrPartitionedForeignKeyUnsettled when they keep appearing).
 //
 // A failure at any point leaves every finished partition's foreign key, and
