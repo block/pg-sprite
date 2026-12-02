@@ -261,9 +261,6 @@ const (
 	// the online attach cannot give the table, such as an EXCLUDE
 	// constraint's or a DEFERRABLE key's; nothing was built for it.
 	CodeAttachPartitionIndexUnsupported Code = "attach-partition-index-unsupported"
-	// CodeAttachPartitionForeignKeyUnsupported: the parent has a foreign key the
-	// online attach cannot give the table; nothing was added for it.
-	CodeAttachPartitionForeignKeyUnsupported Code = "attach-partition-foreign-key-unsupported"
 	// CodeAttachPartitionUnderAnotherBound: the table is already a partition of the
 	// parent under a bound other than the statement's; it is left as it is.
 	CodeAttachPartitionUnderAnotherBound Code = "attach-partition-under-another-bound"
@@ -541,7 +538,6 @@ func Codes() []Code {
 		CodeAttachPartitionNotNullNotValid,
 		CodeAttachPartitionColumnRowType,
 		CodeAttachPartitionIndexUnsupported,
-		CodeAttachPartitionForeignKeyUnsupported,
 		CodeAttachPartitionUnderAnotherBound,
 		CodeAttachPartitionParentChanged,
 		CodeAttachPartitionNotReady,
@@ -638,7 +634,6 @@ func (c Code) Permanent() bool {
 		CodeAttachPartitionNotNullNotValid,
 		CodeAttachPartitionColumnRowType,
 		CodeAttachPartitionIndexUnsupported,
-		CodeAttachPartitionForeignKeyUnsupported,
 		CodeAttachPartitionUnderAnotherBound,
 		CodeEmptySequence,
 		CodeUnsupportedSequenceStep,
@@ -855,8 +850,6 @@ func sentinelCode(err error) Code {
 		// The index step refuses a table that is not plain first, under this
 		// code; the proof step's check is the same refusal reached later.
 		return CodeAttachPartitionIndexUnsupported
-	case errors.Is(err, errAttachForeignKeyUnsupported):
-		return CodeAttachPartitionForeignKeyUnsupported
 	case errors.Is(err, errAttachedUnderAnotherBound):
 		return CodeAttachPartitionUnderAnotherBound
 	case errors.Is(err, errAttachParentChanged):
