@@ -991,7 +991,12 @@ to another pass (it would validate that leaf under the locks), for a bounded num
 `TestAddPartitionedForeignKeyRunsOutOfPasses`), and after the statement the step
 reads back that every leaf's adopted foreign key is the one its leaf step validated, under the
 same OID, rolling back with an invariant violation otherwise
-(`TestAddPartitionedForeignKeyParentStepLocks`, `TestAddPartitionedForeignKeyParentStepFailsClosed`).
+(`TestAddPartitionedForeignKeyParentStepLocks`, `TestAddPartitionedForeignKeyParentStepFailsClosed`);
+the proof and the read-back read every leaf in a fixed number of statements, so the window under
+those locks does not grow in statements with the number of partitions
+(`TestAddPartitionedForeignKeyParentStepRoundTrips`), and a step the server cancels to break a
+deadlock rolls back as `partitioned-foreign-key-deadlocked`, which a rerun gets past
+(`TestAddPartitionedForeignKeyParentStepDeadlock`).
 A commit on a server that waits for synchronous standbys holds the step's locks until a standby
 confirms it. PostgreSQL turns `statement_timeout` off before it finishes the transaction, so no
 server timeout ends the wait; a cancel ends it, but only after the commit is durable on the primary,
@@ -1811,7 +1816,9 @@ adopt by — which is the one its leaf step recorded, refusing a leaf changed si
 `partitioned-foreign-key-leaf-changed`, which a rerun gets past; when the change is a foreign key the
 parent could adopt whose `ON DELETE` column list is not the requested one, the rerun refuses it as
 `partitioned-foreign-key-conflict` before any leaf step
-(`TestAddPartitionedForeignKeyParentStepFailsClosed`); a rerun reports the parent's foreign key
+(`TestAddPartitionedForeignKeyParentStepFailsClosed`); the proof and the read-back read every leaf
+in a fixed number of statements, so the statements under the tree's lock do not grow with the
+number of partitions (`TestAddPartitionedForeignKeyParentStepRoundTrips`); a rerun reports the parent's foreign key
 done only when every partition carries one it adopted
 (`TestRequireAdoptedFKEverywhereRefusesAPartitionTheParentsDidNotAdopt`).
 *Source:* adversarial review of the optimistic front door.

@@ -177,6 +177,12 @@ const (
 	// back before the parent's statement; every partition's foreign key
 	// stays, and a rerun decides each partition again.
 	CodePartitionedForeignKeyLeafChanged Code = "partitioned-foreign-key-leaf-changed"
+	// CodePartitionedForeignKeyDeadlocked: the server cancelled the parent's
+	// step as one side of a deadlock (SQLSTATE 40P01), against a
+	// transaction that read or wrote the referenced table and then wrote the
+	// partitioned table; the step rolled back, every partition's foreign key
+	// stays, and a rerun adopts them.
+	CodePartitionedForeignKeyDeadlocked Code = "partitioned-foreign-key-deadlocked"
 	// CodePartitionDetachPending: the partition tree holds a partition
 	// whose concurrent detach did not finish, so no index can be attached
 	// for it.
@@ -516,6 +522,7 @@ func Codes() []Code {
 		CodePartitionedForeignKeyNotValidSupported,
 		CodePartitionedForeignKeyUnsettled,
 		CodePartitionedForeignKeyLeafChanged,
+		CodePartitionedForeignKeyDeadlocked,
 		CodePartitionDetachPending,
 		CodeDetachDefaultPartition,
 		CodeDetachInterrupted,
@@ -794,6 +801,8 @@ func sentinelCode(err error) Code {
 		return CodePartitionedForeignKeyUnsettled
 	case errors.Is(err, ErrPartitionedForeignKeyLeafChanged):
 		return CodePartitionedForeignKeyLeafChanged
+	case errors.Is(err, ErrPartitionedForeignKeyDeadlocked):
+		return CodePartitionedForeignKeyDeadlocked
 	case errors.Is(err, ErrPartitionedForeignKeyViolation):
 		// The rows break the foreign key: the same fault the code names for
 		// any statement, corrected in the data before a rerun.
