@@ -30,15 +30,22 @@ one is validated, and nothing is added twice.
 
 The parent's step takes the tree's `SHARE ROW EXCLUSIVE` first, then the referenced table's
 `SHARE ROW EXCLUSIVE`, and its `ADD FOREIGN KEY` then asks for the referenced table's
-`ACCESS EXCLUSIVE`, the order the server's own statement takes them. A transaction that reads
-the referenced table holds `ACCESS SHARE` on it, so the step waits for it; if that transaction
-then writes the partitioned table, it waits behind the tree's lock, and the server breaks the
-cycle. When it cancels the step (SQLSTATE 40P01), the build returns
+`ACCESS EXCLUSIVE`, the order the server's own statement takes them. A transaction that holds a
+lock on the referenced table and then writes the partitioned table takes them the other way
+round: the step waits for it on the referenced table, it waits behind the tree's lock, and the
+server breaks the cycle. A writer of the referenced table holds `ROW EXCLUSIVE`, which the
+step's `SHARE ROW EXCLUSIVE` already waits for; a reader holds `ACCESS SHARE`, which only the
+`ADD`'s `ACCESS EXCLUSIVE` waits for. When the server cancels the step (SQLSTATE 40P01), the build returns
 `executor.ErrPartitionedForeignKeyDeadlocked`, code `partitioned-foreign-key-deadlocked`, which
 is not permanent: the step's transaction rolled back, so the parent has no foreign key and every
 leaf keeps its validated one, and a rerun finds each leaf done and adopts them all
 (`TestAddPartitionedForeignKeyParentStepDeadlock`). The build does not retry by itself: the
 other transaction is the application's, and only a rerun after it ends gets past it.
+
+Only the parent's step carries this code. A leaf step takes the leaf's `SHARE ROW EXCLUSIVE` and
+then the referenced table's, so a transaction that writes the referenced table and then that leaf
+can deadlock with it too. That stop is `execution-failed`; its transaction also rolled back, and a
+rerun resumes at that leaf, keeping every leaf already done.
 
 ## Resume decision on one leaf
 

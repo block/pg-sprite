@@ -71,7 +71,8 @@ var (
 	// the parent's step as one side of a deadlock (SQLSTATE 40P01). The step
 	// takes the tree's locks before the referenced table's, the order the
 	// parent's statement takes them, so it meets one against a transaction
-	// that read the referenced table and then writes the partitioned table.
+	// that holds a lock on the referenced table, from a read or a write,
+	// and then writes the partitioned table.
 	// The step's transaction rolls back, so the parent has no foreign key
 	// and every partition's validated foreign key stays; a rerun adopts
 	// them. The server's error stays in the chain.
