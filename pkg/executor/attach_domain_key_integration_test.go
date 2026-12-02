@@ -69,6 +69,36 @@ func TestAttachPartitionOnlineProvesARangeKeyOfADomain(t *testing.T) {
 	})
 }
 
+// A two-column range key whose second column is a domain over date: the
+// proofs cast 'eu' to text, the plain column's type, and the dates to date,
+// each at its own position, and the ATTACH scans neither table.
+func TestAttachPartitionOnlineProvesAMultiColumnRangeKeyWithADomainColumn(t *testing.T) {
+	withAttachProofServer(t, func(t *testing.T, newFixture func(t *testing.T) attachProofFixture) {
+		f := newFixture(t)
+		f.exec(t, `
+			CREATE DOMAIN %[1]s.ledger_day AS date
+				CHECK (VALUE >= '2000-01-01');
+			CREATE TABLE %[1]s.ledger (
+				region text,
+				day %[1]s.ledger_day,
+				id bigint
+			) PARTITION BY RANGE (region, day);
+			CREATE TABLE %[1]s.ledger_default PARTITION OF %[1]s.ledger DEFAULT;
+			INSERT INTO %[1]s.ledger VALUES ('us', '2030-06-01', 1);
+			CREATE TABLE %[1]s.ledger_eu_2027 (
+				region text,
+				day %[1]s.ledger_day,
+				id bigint
+			);
+			INSERT INTO %[1]s.ledger_eu_2027 VALUES ('eu', '2027-03-01', 2)`)
+
+		f.requireAttachesWithoutScanning(t, "ledger", "ledger_eu_2027", "ledger_default", `ALTER TABLE %[1]s.ledger
+			ATTACH PARTITION ledger_eu_2027
+			FOR VALUES FROM ('eu', '2027-01-01') TO ('eu', '2028-01-01')`,
+			"FOR VALUES FROM ('eu', '2027-01-01') TO ('eu', '2028-01-01')")
+	})
+}
+
 // A range key of a domain over a domain over date: the proofs cast to date,
 // the base type at the bottom of the chain.
 func TestAttachPartitionOnlineProvesARangeKeyOfADomainOverADomain(t *testing.T) {
