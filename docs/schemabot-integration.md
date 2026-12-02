@@ -966,12 +966,17 @@ drops both proof `CHECK`s in its own transaction; an `ATTACH` that would still s
 refused rather than run. `migrate.Run` routes a lone `ATTACH PARTITION ... FOR VALUES` to it
 without `--force`, under `Budget.Brief` for the `ATTACH`, `Budget.Validate` for the proofs,
 and `Budget.Concurrent` for the index builds, and its dry run plans the statement with the
-`online-attach` execution. It does not set `AcceptDefaultWriteWindow`, so a parent with a
-`DEFAULT` partition is refused there (`unsupported-statement`, `capability-boundary`), and a
+`online-attach` execution. It sets `AcceptDefaultWriteWindow` only when
+`Options.AcceptDefaultWriteWindow` names the partitioned table (`--accept-default-write-window
+SCHEMA.TABLE`), a typed acknowledgement checked against the resolved target before anything runs
+and recorded in the audit log; without it a parent with a `DEFAULT` partition is refused there
+(`unsupported-statement`, `by-design`, the detail naming the acknowledgement), and a
 `DEFAULT` bound stays `not-native-safe-rewrite-required`. That refusal adds nothing, but first
 drops an exclusion `CHECK` an earlier run with the window accepted left on the `DEFAULT`
-partition, after waiting for its readers and writers. The dry run reads no catalog for the
-attach, so it plans a parent with a `DEFAULT` partition as executing; only the run refuses it.
+partition, after waiting for its readers and writers. The dry run makes the same catalog
+checks the attach makes before it gives the table anything (`migrate.AdmitOnlineAttachCatalog`)
+and ends in the same refusal, without dropping that `CHECK`; with the acknowledgement it plans the
+attach as executing.
 `--force` runs the blocking `ATTACH PARTITION` as written.
 
 The `DEFAULT` partition's proof refuses the writes the parent routes there inside the new bound
@@ -1274,7 +1279,7 @@ and PostgreSQL `lock_timeout`). Contract points for the PostgreSQL adapter:
   table the statement locks — and one that names any other table is
   a usage error with a zero verdict and nothing executed, carrying its own sentinel:
   `ErrForceMismatch`, `ErrAcceptBlockingMismatch`, `ErrAllowDestructiveMismatch`,
-  `ErrRestartMismatch`, `ErrBlockWritesMismatch`. Branch on them with `errors.Is`, not on the
+  `ErrRestartMismatch`, `ErrBlockWritesMismatch`, `ErrAcceptDefaultWriteWindowMismatch`. Branch on them with `errors.Is`, not on the
   message; a retry with the same input fails the same way. Each is a
   `*migrate.AcknowledgementMismatchError`, so one `errors.As` answers whether the error is
   any wrong-table acknowledgement, and its fields carry what to show: `Acknowledgement`
@@ -1293,15 +1298,16 @@ and PostgreSQL `lock_timeout`). Contract points for the PostgreSQL adapter:
   `search_path`, a stale plan — so plan again against the live schema, and treat a mismatch
   that survives the new plan as an adapter defect, not as operator input. `Run` reports the
   first mismatch only. It checks `Force`, `CopySwap.Restart`, `CopySwap.BlockWrites`, and
-  `AllowDestructive`, in that order, before anything runs; `AcceptBlocking` is checked later,
+  `AllowDestructive`, and `AcceptDefaultWriteWindow`, in that order, before anything runs; `AcceptBlocking` is checked later,
   once the statement has been refused and the table it locks has been read, and
   `AllowDestructive` again against that table.
 - <a id="rundesired-takes-no-acknowledgement"></a>**`RunDesired` takes no acknowledgement in `Options`.** Each of `Force`, `AcceptBlocking`,
-  `AllowDestructive`, `CopySwap.Restart`, and `CopySwap.BlockWrites` accepts a loss for one
+  `AllowDestructive`, `CopySwap.Restart`, `CopySwap.BlockWrites`, and `AcceptDefaultWriteWindow` accepts a loss for one
   statement the operator wrote, and a desired-state run executes statements the plan derived.
   Setting one returns its own sentinel before any database work, and setting several returns
   the first one's, in this order: `ErrForceNotSupported`, `ErrAcceptBlockingNotSupported`,
-  `ErrAllowDestructiveNotSupported`, `ErrRestartNotSupported`, `ErrBlockWritesNotSupported`.
+  `ErrAllowDestructiveNotSupported`, `ErrRestartNotSupported`, `ErrBlockWritesNotSupported`,
+  `ErrAcceptDefaultWriteWindowNotSupported`.
   A `BlockWrites` value would let the derived plan, not the operator, decide how many fenced
   copies take the table offline. An adapter that reuses one
   `Options` value for both front doors passes `RunDesired` `opts.WithoutAcknowledgements()`:
@@ -1313,7 +1319,7 @@ and PostgreSQL `lock_timeout`). Contract points for the PostgreSQL adapter:
   acknowledgement `opts` carries and so every one the view sets aside, and runs a statement
   the operator approved through `Run`. `migrate.Acknowledgements()` names every
   acknowledgement the engine takes — `force`, `accept-blocking`, `allow-destructive`,
-  `restart`, `block-writes`, each also the `migrate` command's flag for it — so an adapter
+  `restart`, `block-writes`, `accept-default-write-window`, each also the `migrate` command's flag for it — so an adapter
   that maps its own approval switches onto them can assert in its tests that every one is
   reachable, and learns of one added in a later release. The names are the CLI's flag names,
   so renaming a flag changes them; before v1 there is no compatibility promise. Both return a

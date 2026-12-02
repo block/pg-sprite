@@ -316,6 +316,19 @@ cannot apply here. The other acknowledgements work the same way:
   `--allow-destructive` too, all naming the desired file's table.
 
   See [lock-budgeted-passthrough.md](lock-budgeted-passthrough.md).
+- `--accept-default-write-window SCHEMA.TABLE` lets an
+  `ATTACH PARTITION ... FOR VALUES` run online on a table that has a `DEFAULT`
+  partition. To spare the attach a scan of the `DEFAULT` partition, the run
+  adds a `CHECK` to it that excludes the new bound, so from then until the
+  attach commits, a write the table routes there inside the new bound fails
+  with SQLSTATE `23514`. The window lasts as long as that `CHECK`'s validation
+  scans the `DEFAULT` partition, up to `--validate-timeout`, and then the
+  attach. A plain stop takes the `CHECK` off again; a run killed without that
+  chance (SIGKILL, a lost host) leaves it, and the window, until the same
+  statement is run again. Name the partitioned table, not the partition being
+  attached. With `--dry-run`, the dry run plans the attach as the accepted run
+  takes it; without the flag, it ends in the same refusal as the run. It
+  cannot be combined with `--force` or `--desired`.
 
 ## Rewrite a table online
 
