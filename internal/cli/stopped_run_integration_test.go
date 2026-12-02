@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -17,6 +18,9 @@ import (
 	"github.com/block/pg-sprite/pkg/copier"
 	"github.com/block/pg-sprite/pkg/dbconn"
 	"github.com/block/pg-sprite/pkg/migrate"
+	"github.com/block/pg-sprite/pkg/plan"
+	"github.com/block/pg-sprite/pkg/planner"
+	"github.com/block/pg-sprite/pkg/router"
 	"github.com/block/pg-sprite/pkg/schemachange"
 	"github.com/block/pg-sprite/pkg/statement"
 	"github.com/block/pg-sprite/pkg/verdict"
@@ -47,6 +51,22 @@ var errStopped = errors.New("stopped in verifying")
 // database, so that churn cannot reach this one's.
 func stoppedOrders(t *testing.T) (string, string, *pgxpool.Pool) {
 	t.Helper()
+	url, schema, pool, err := runOrdersRetype(t, func(_ context.Context, _ *pgxpool.Pool, _ string, cp checkpoint.Checkpoint) error {
+		if cp.Phase == checkpoint.PhaseVerifying {
+			return errStopped
+		}
+		return nil
+	})
+	require.ErrorIs(t, err, errStopped)
+	return url, schema, pool
+}
+
+// runOrdersRetype creates orders as stoppedOrders describes and runs the
+// offline retype of qty through copy-and-swap, calling stop after every
+// save of its checkpoint row with the pool and the schema. It returns the
+// database URL, the schema, a pool on it, and the run's error.
+func runOrdersRetype(t *testing.T, stop func(context.Context, *pgxpool.Pool, string, checkpoint.Checkpoint) error) (string, string, *pgxpool.Pool, error) {
+	t.Helper()
 	url := testutil.NewDatabase(t, testutil.StartPostgres(t))
 	cfg := dbconn.Config{URL: url, MaxConnsFloor: migrate.CopySwapMinConns(copier.Options{})}
 	pool, err := dbconn.NewPool(t.Context(), cfg)
@@ -76,16 +96,12 @@ func stoppedOrders(t *testing.T) (string, string, *pgxpool.Pool) {
 		Connection:    cfg,
 		FreeDiskBytes: testutil.UnlimitedDisk,
 		BlockWrites:   schema + ".orders",
-		OnCheckpoint: func(_ context.Context, cp checkpoint.Checkpoint) error {
-			if cp.Phase == checkpoint.PhaseVerifying {
-				return errStopped
-			}
-			return nil
+		OnCheckpoint: func(ctx context.Context, cp checkpoint.Checkpoint) error {
+			return stop(ctx, pool, schema, cp)
 		},
 	}
 	_, err = migrate.Run(t.Context(), pool, retype, opts)
-	require.ErrorIs(t, err, errStopped)
-	return url, schema, pool
+	return url, schema, pool, err
 }
 
 // stoppedRunResult is the part of a verdict or a desired-state result the
@@ -116,8 +132,9 @@ func requireStoppedRunRefusal(t *testing.T, err error, out string) {
 // is refused over the stopped retype, so its dry run is too, rather than
 // print a plan the apply will not run. The dry run of the stopped retype
 // itself is not refused over the stopped run: with --copy-and-swap and the
-// stopped run's --block-writes its apply resumes the run, and so does the
-// dry run's plan; without --copy-and-swap the apply refuses the closed
+// stopped run's --block-writes its apply resumes the run, and the dry run's
+// plan says so, the statement carrying the copy-and-swap route and backend
+// and the phase it resumes from; without --copy-and-swap the apply refuses the closed
 // route, and live, without --block-writes, it refuses to resume a run that
 // blocked writes, and so does the dry run each time. Under --restart the
 // dry run plans the run that starts over and discards nothing.
@@ -158,6 +175,7 @@ func TestMigrateDryRunRefusesAnotherStatementOverAStoppedCopySwapRun(t *testing.
 	assert.Equal(t, verdict.Cause(schemachange.CauseResumeModeMismatch), res.Cause,
 		"a live resume of a run that blocked writes is refused, as the apply refuses it")
 
+	var resumed *plan.Resume
 	for _, restart := range []string{"", schema + ".orders"} {
 		retype := newMigrateCmd(url, retypeSQL)
 		retype.DryRun = true
@@ -166,14 +184,97 @@ func TestMigrateDryRunRefusesAnotherStatementOverAStoppedCopySwapRun(t *testing.
 		retype.BlockWrites = schema + ".orders"
 		retype.Restart = restart
 		retype.JSON = true
-		var plan strings.Builder
-		require.NoError(t, retype.run(t.Context(), &plan), "restart %q: %s", restart, plan.String())
+		var out strings.Builder
+		require.NoError(t, retype.run(t.Context(), &out), "restart %q: %s", restart, out.String())
+		var report plan.Report
+		require.NoError(t, json.Unmarshal([]byte(out.String()), &report), out.String())
+		assert.Equal(t, plan.FormatVersion, report.FormatVersion)
+		assert.Equal(t, router.DispositionExecute, report.Disposition, out.String())
+		require.Len(t, report.Statements, 1, out.String())
+		ps := report.Statements[0]
+		assert.Equal(t, planner.RouteCopyAndSwap, ps.Route, out.String())
+		assert.Equal(t, router.BackendCopyAndSwap, ps.Backend, out.String())
+		assert.Equal(t, router.DispositionExecute, ps.Disposition, out.String())
+		assert.Empty(t, ps.ExecSQL, out.String())
+		if restart == "" {
+			require.NotNil(t, ps.Resumes, "the dry run plans the resume the apply makes: %s", out.String())
+			assert.Equal(t, checkpoint.PhaseVerifying.String(), ps.Resumes.Phase)
+			assert.Equal(t, plan.ResumeOffline, ps.Resumes.Mode, "the stopped run blocked writes")
+			resumed = ps.Resumes
+		} else {
+			assert.Nil(t, ps.Resumes, "under --restart the run starts over, so the plan resumes nothing: %s", out.String())
+		}
 	}
 	store, err := checkpoint.NewStore(pool, checkpoint.Options{})
 	require.NoError(t, err)
 	cp, err := store.Inspect(t.Context(), schema, "orders")
 	require.NoError(t, err, "the dry run under --restart discarded nothing")
 	assert.Equal(t, checkpoint.PhaseVerifying, cp.Phase)
+	require.NotNil(t, resumed)
+	assert.True(t, cp.UpdatedAt.Equal(resumed.LastSaved), "the resume names when the row was last saved: %v, row %v", resumed.LastSaved, cp.UpdatedAt)
+}
+
+// A retype whose copy-and-swap run stopped after its swap committed has put
+// qty's new type live, so against the table's current shape the statement
+// changes nothing a copy-and-swap would. The apply still hands it back to
+// copy-and-swap to finish the run, and the dry run plans that: it exits 0
+// with the statement on the copy-and-swap route, no literal SQL to run,
+// and the resume from cutover. The run is stopped there by holding its
+// checkpoint row locked from the cutover save, so the done save after the
+// swap times out.
+func TestMigrateDryRunPlansTheResumeOfARunWhoseSwapCommitted(t *testing.T) {
+	var holder pgx.Tx
+	url, schema, pool, err := runOrdersRetype(t, func(ctx context.Context, pool *pgxpool.Pool, schema string, cp checkpoint.Checkpoint) error {
+		if cp.Phase != checkpoint.PhaseCutover {
+			return nil
+		}
+		tx, err := pool.Begin(context.WithoutCancel(ctx))
+		if err != nil {
+			return err
+		}
+		holder = tx
+		// Only this run's row: the checkpoint table is shared with every
+		// other test on the server, whose saves would time out on it too.
+		_, err = tx.Exec(ctx, `
+			SELECT 1
+			FROM pgsprite.pgsprite_checkpoint
+			WHERE schema_name = $1
+				AND table_name = 'orders'
+			FOR UPDATE`, schema)
+		return err
+	})
+	require.Error(t, err, "the done save timed out on the locked row")
+	require.NotNil(t, holder)
+	require.NoError(t, holder.Rollback(t.Context()))
+	var qtyType string
+	require.NoError(t, pool.QueryRow(t.Context(), `
+		SELECT format_type(atttypid, atttypmod)
+		FROM pg_attribute
+		WHERE attrelid = format('%I.orders', $1::text)::regclass
+			AND attname = 'qty'`, schema).Scan(&qtyType))
+	require.Equal(t, "bigint", qtyType, "the swap committed: the table under the source's name has the new type")
+
+	retype := newMigrateCmd(url, fmt.Sprintf(`
+		ALTER TABLE %s.orders
+			ALTER COLUMN qty TYPE bigint`, schema))
+	retype.DryRun = true
+	retype.CopyAndSwap = true
+	retype.FreeDisk = byteSize(testutil.UnlimitedDisk)
+	retype.BlockWrites = schema + ".orders"
+	retype.JSON = true
+	var out strings.Builder
+	require.NoError(t, retype.run(t.Context(), &out), out.String())
+	var report plan.Report
+	require.NoError(t, json.Unmarshal([]byte(out.String()), &report), out.String())
+	assert.Equal(t, router.DispositionExecute, report.Disposition, out.String())
+	require.Len(t, report.Statements, 1, out.String())
+	ps := report.Statements[0]
+	assert.Equal(t, planner.RouteCopyAndSwap, ps.Route, out.String())
+	assert.Equal(t, router.BackendCopyAndSwap, ps.Backend, out.String())
+	assert.Empty(t, ps.ExecSQL, out.String())
+	require.NotNil(t, ps.Resumes, out.String())
+	assert.Equal(t, checkpoint.PhaseCutover.String(), ps.Resumes.Phase)
+	assert.Equal(t, plan.ResumeOffline, ps.Resumes.Mode)
 }
 
 // A desired file that matches the source — which a run stopped before its

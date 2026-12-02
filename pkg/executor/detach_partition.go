@@ -58,26 +58,14 @@ func detachPartitionConcurrently(ctx context.Context, pool *pgxpool.Pool, pt pre
 	if err := b.validate(); err != nil {
 		return detachRan, err
 	}
-	target, err := resolveDetachTarget(ctx, pool, pt, st, b)
+	target, start, err := inspectDetach(ctx, pool, pt.Schema(), pt.Table(), st, b)
 	if err != nil {
 		return detachRan, err
 	}
-	detached, err := target.detachedAlready(ctx, pool)
-	if err != nil {
-		return detachRan, err
-	}
-	if detached {
+	if start == detachFoundDetached {
 		return detachFoundDetached, nil
 	}
-	pending, err := target.pending(ctx, pool)
-	if err != nil {
-		return detachRan, err
-	}
-	if !pending {
-		if err := target.refuseOtherPending(ctx, pool); err != nil {
-			return detachRan, err
-		}
-	}
+	pending := start == detachFinishedPending
 	end = detachRan
 	err = executeWithLockRetry(ctx, retry, func(ctx context.Context) error {
 		sql := st.SQL()
@@ -133,11 +121,43 @@ func runDetachAttempt(ctx context.Context, pool *pgxpool.Pool, schema, sql strin
 	return nil
 }
 
+// inspectDetach resolves a concurrent detach step's target and reads, from
+// the catalog and without a lock, what the step finds before it runs
+// anything: the partition already a table of its own (detachFoundDetached),
+// left detach-pending, so the step runs its FINALIZE
+// (detachFinishedPending), or neither (detachRan). In the last case it
+// refuses with ErrPartitionDetachPending when another partition of the
+// table is detach-pending.
+func inspectDetach(ctx context.Context, pool *pgxpool.Pool, schema, table string, st statement.Statement, b Budget) (detachTarget, detachEnd, error) {
+	target, err := resolveDetachTarget(ctx, pool, schema, table, st, b)
+	if err != nil {
+		return detachTarget{}, detachRan, err
+	}
+	detached, err := target.detachedAlready(ctx, pool)
+	if err != nil {
+		return detachTarget{}, detachRan, err
+	}
+	if detached {
+		return target, detachFoundDetached, nil
+	}
+	pending, err := target.pending(ctx, pool)
+	if err != nil {
+		return detachTarget{}, detachRan, err
+	}
+	if pending {
+		return target, detachFinishedPending, nil
+	}
+	if err := target.refuseOtherPending(ctx, pool); err != nil {
+		return detachTarget{}, detachRan, err
+	}
+	return target, detachRan, nil
+}
+
 // resolveDetachTarget resolves the step's table and partition on a session
 // whose search_path is the one the step runs under, so an unqualified
 // partition resolves to the relation the statement detaches. A partition
 // that does not resolve is left for the statement to report.
-func resolveDetachTarget(ctx context.Context, pool *pgxpool.Pool, pt preflight.PreflightedTable, st statement.Statement, b Budget) (detachTarget, error) {
+func resolveDetachTarget(ctx context.Context, pool *pgxpool.Pool, parentSchema, parentTable string, st statement.Statement, b Budget) (detachTarget, error) {
 	partSchema, partName, ok, err := statement.DetachedPartition(st.SQL())
 	if err != nil {
 		return detachTarget{}, err
@@ -145,13 +165,13 @@ func resolveDetachTarget(ctx context.Context, pool *pgxpool.Pool, pt preflight.P
 	if !ok {
 		return detachTarget{}, fmt.Errorf("%w: %q is not a single DETACH PARTITION", ErrInvariantViolation, st.SQL())
 	}
-	parent := pgx.Identifier{pt.Schema(), pt.Table()}.Sanitize()
+	parent := pgx.Identifier{parentSchema, parentTable}.Sanitize()
 	written := pgx.Identifier{partName}
 	if partSchema != "" {
 		written = pgx.Identifier{partSchema, partName}
 	}
 	target := detachTarget{parent: parent, partition: written.Sanitize()}
-	conn, release, err := acquireSessionWithBudgets(ctx, pool, b.LockTimeout.Milliseconds(), b.StatementTimeout.Milliseconds(), pt.Schema())
+	conn, release, err := acquireSessionWithBudgets(ctx, pool, b.LockTimeout.Milliseconds(), b.StatementTimeout.Milliseconds(), parentSchema)
 	if err != nil {
 		return detachTarget{}, err
 	}

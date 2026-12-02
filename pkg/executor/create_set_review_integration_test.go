@@ -357,6 +357,20 @@ func TestPreviewAndReviewedCreateSet(t *testing.T) {
 	require.Len(t, preview.Statements, 3)
 	assertNothingCreated(t, pool, schema)
 
+	// The plan read from the statements alone is the sequence the preview ran.
+	var typeStatements []statement.Statement
+	for _, typ := range set.Types {
+		typeStatements = append(typeStatements, typ.Statement)
+	}
+	var desired []statement.DesiredSchema
+	for _, table := range set.Tables {
+		desired = append(desired, table.Desired)
+	}
+	plan, err := executor.PlanCreateSet(schema, typeStatements, desired)
+	require.NoError(t, err)
+	assert.Equal(t, preview.Statements, plan.Statements)
+	assert.Equal(t, []string{"orders", "refunds"}, plan.Tables)
+
 	reordered := slices.Clone(preview.Statements)
 	reordered[1], reordered[2] = reordered[2], reordered[1]
 	for name, reviewed := range map[string][]string{

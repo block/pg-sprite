@@ -103,3 +103,55 @@ func KeyedColumns(ctx context.Context, pool *pgxpool.Pool, schema, table string)
 	}
 	return keyed, nil
 }
+
+// PartitionedIndexColumns names the columns of the partitioned table
+// schema.table that a partitioned index reads, as a key or in an expression
+// or predicate, whether the index stands alone or backs a constraint, on the
+// table or on any partitioned table below it, since a type change on the
+// table changes the column there too; it is empty for a table that is not
+// partitioned. A type change on such a column rebuilds every partition's
+// index attached to that partitioned index, under the change's exclusive
+// lock on the whole tree, even when PostgreSQL relabels the column in place.
+// A plain table's index on the column is kept, and so are a leaf
+// partition's own index and an inheritance child's.
+func PartitionedIndexColumns(ctx context.Context, pool *pgxpool.Pool, schema, table string) (map[string]bool, error) {
+	// INV: CO-9 — every function, operator, and relation is
+	// pg_catalog-qualified, and the table is found by name, not through
+	// the session search_path.
+	const q = `
+		WITH RECURSIVE tree(relid) AS (
+			SELECT c.oid
+			FROM pg_catalog.pg_class c
+			JOIN pg_catalog.pg_namespace n ON n.oid OPERATOR(pg_catalog.=) c.relnamespace
+			WHERE n.nspname OPERATOR(pg_catalog.=) $1 AND c.relname OPERATOR(pg_catalog.=) $2
+			  AND c.relkind OPERATOR(pg_catalog.=) 'p'
+			UNION
+			SELECT i.inhrelid
+			FROM pg_catalog.pg_inherits i
+			JOIN tree t ON i.inhparent OPERATOR(pg_catalog.=) t.relid
+			JOIN pg_catalog.pg_class c ON c.oid OPERATOR(pg_catalog.=) i.inhrelid
+			WHERE c.relkind OPERATOR(pg_catalog.=) 'p'
+		)
+		SELECT DISTINCT a.attname
+		FROM tree t
+		JOIN pg_catalog.pg_attribute a
+		  ON a.attrelid OPERATOR(pg_catalog.=) t.relid
+		 AND a.attnum OPERATOR(pg_catalog.>) 0
+		 AND NOT a.attisdropped
+		WHERE EXISTS (
+			SELECT FROM pg_catalog.pg_index x
+			JOIN pg_catalog.pg_class i ON i.oid OPERATOR(pg_catalog.=) x.indexrelid
+			WHERE x.indrelid OPERATOR(pg_catalog.=) t.relid
+			  AND i.relkind OPERATOR(pg_catalog.=) 'I'
+			  AND a.attnum OPERATOR(pg_catalog.=) ANY (x.indkey::pg_catalog.int2[])
+		) OR EXISTS (
+			SELECT FROM pg_catalog.pg_depend d
+			JOIN pg_catalog.pg_class i ON i.oid OPERATOR(pg_catalog.=) d.objid
+			WHERE d.classid OPERATOR(pg_catalog.=) 'pg_catalog.pg_class'::pg_catalog.regclass
+			  AND d.refclassid OPERATOR(pg_catalog.=) 'pg_catalog.pg_class'::pg_catalog.regclass
+			  AND d.refobjid OPERATOR(pg_catalog.=) t.relid
+			  AND d.refobjsubid OPERATOR(pg_catalog.=) a.attnum
+			  AND i.relkind OPERATOR(pg_catalog.=) 'I'
+		)`
+	return readColumnSet(ctx, pool, q, "partitioned index", schema, table)
+}

@@ -28,9 +28,9 @@ import (
 
 // Typed refusals of the partitioned foreign key build as a whole. Each is
 // returned before the build creates anything, except
-// ErrPartitionedForeignKeyUnsettled and ErrPartitionedForeignKeyLeafChanged,
-// which leave every partition's finished foreign key in place for a rerun to
-// adopt.
+// ErrPartitionedForeignKeyUnsettled, ErrPartitionedForeignKeyLeafChanged, and
+// ErrPartitionedForeignKeyDeadlocked, which leave every partition's finished
+// foreign key in place for a rerun to adopt.
 var (
 	// ErrNotAddForeignKey is returned when the statement is not one ALTER
 	// TABLE with exactly one ADD FOREIGN KEY subcommand.
@@ -67,6 +67,16 @@ var (
 	// partition's foreign key stays, and a rerun decides each partition
 	// again from what it finds.
 	ErrPartitionedForeignKeyLeafChanged = errors.New("a partition's foreign key changed after its leaf step, before the parent's foreign key was added")
+	// ErrPartitionedForeignKeyDeadlocked is returned when the server cancels
+	// the parent's step as one side of a deadlock (SQLSTATE 40P01). The step
+	// takes the tree's locks before the referenced table's, the order the
+	// parent's statement takes them, so it meets one against a transaction
+	// that holds a lock on the referenced table, from a read or a write,
+	// and then writes the partitioned table.
+	// The step's transaction rolls back, so the parent has no foreign key
+	// and every partition's validated foreign key stays; a rerun adopts
+	// them. The server's error stays in the chain.
+	ErrPartitionedForeignKeyDeadlocked = errors.New("the parent's step of the partitioned foreign key build was cancelled as one side of a deadlock")
 	// ErrPartitionedForeignKeyNotValidSupported is returned on PostgreSQL 18
 	// and later, which accepts ADD FOREIGN KEY ... NOT VALID on a
 	// partitioned table and validates it with VALIDATE CONSTRAINT under

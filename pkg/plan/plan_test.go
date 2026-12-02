@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -155,6 +156,57 @@ func TestFromRoutedStampsUnsupportedStatementOnRefusal(t *testing.T) {
 	st, err := plan.FromRouted(rs)
 	require.NoError(t, err)
 	assert.Equal(t, verdict.ReasonUnsupportedStatement, st.Reason)
+	assert.Equal(t, verdict.ClassCapabilityBoundary, st.Class)
+}
+
+// A SET TABLESPACE on a partitioned parent that PostgreSQL would refuse for
+// the tablespace it names is a refusal of the run's environment, not of the
+// engine: the same statement runs once the tablespace exists or the role
+// holds CREATE on it. The refusal is keyed on the refused decision's reason.
+func TestFromRoutedKeysATablespaceRefusalOnItsReason(t *testing.T) {
+	cases := map[planner.Reason]verdict.Reason{
+		planner.ReasonTablespaceNotFound:     verdict.ReasonUnsupportedStatement,
+		planner.ReasonTablespaceCreateDenied: verdict.ReasonInsufficientPrivileges,
+	}
+	for reason, want := range cases {
+		rs := router.Statement{
+			Plan: planner.Plan{
+				Statement: "ALTER TABLE app.events SET TABLESPACE archive",
+				Route:     planner.RouteRefuse,
+				Decisions: []planner.Decision{{
+					Operation: "SET TABLESPACE archive",
+					Route:     planner.RouteRefuse,
+					Reason:    reason,
+				}},
+			},
+			Disposition: router.DispositionRefuse,
+		}
+		st, err := plan.FromRouted(rs)
+		require.NoError(t, err)
+		assert.Equal(t, want, st.Reason, reason)
+		assert.Equal(t, verdict.ClassEnvironmental, st.Class, reason)
+		assert.Empty(t, st.Owner, reason)
+	}
+}
+
+// A missing tablespace beside an operation the engine has no safe path for
+// is not environmental: creating the tablespace would only uncover the
+// other refusal. The class is the same whichever subcommand comes first.
+func TestATablespaceRefusalDoesNotMakeAMixedRefusalEnvironmental(t *testing.T) {
+	for _, sql := range []string{
+		"ALTER TABLE app.events SET TABLESPACE archive, DROP COLUMN c CASCADE",
+		"ALTER TABLE app.events DROP COLUMN c CASCADE, SET TABLESPACE archive",
+	} {
+		p, err := planner.Classify(sql, planner.Facts{
+			Storage:     planner.StoragePartitionedParent,
+			Tablespaces: map[string]preflight.TablespaceUse{"archive": preflight.TablespaceMissing},
+		})
+		require.NoError(t, err)
+		st, err := plan.FromRouted(router.Route([]planner.Plan{p}).Statements[0])
+		require.NoError(t, err)
+		assert.Equal(t, verdict.ReasonUnsupportedStatement, st.Reason, sql)
+		assert.Equal(t, verdict.ClassCapabilityBoundary, st.Class, sql)
+	}
 }
 
 func TestRefuseUnsupportedPartitionedParentWithdrawsExecutionAdvice(t *testing.T) {
@@ -892,7 +944,7 @@ func TestDiscloseGreenfieldExecutionRequiresAbsentTable(t *testing.T) {
 }
 
 // The JSON shape is the adapter-facing contract: exact keys, exact
-// omissions. A consumer pins format_version 45 against this test.
+// omissions. A consumer pins format_version 49 against this test.
 func TestReportJSONShape(t *testing.T) {
 	exists := true
 	r := plan.Report{
@@ -936,6 +988,18 @@ func TestReportJSONShape(t *testing.T) {
 				Guidance: suggest.GuidanceAddColumnThenConstraint,
 			},
 			{
+				SQL:         "ALTER TABLE t ALTER COLUMN code TYPE varchar(4)",
+				Route:       planner.RouteCopyAndSwap,
+				Backend:     router.BackendCopyAndSwap,
+				Disposition: router.DispositionExecute,
+				Decisions: []planner.Decision{{
+					Operation: "ALTER COLUMN code TYPE",
+					Route:     planner.RouteCopyAndSwap,
+					Reason:    planner.ReasonTypeRewrite,
+					LiveType:  "text",
+				}},
+			},
+			{
 				SQL:         "ALTER TABLE t NO SUCH THING",
 				Route:       planner.RouteRefuse,
 				Disposition: router.DispositionRefuse,
@@ -961,7 +1025,7 @@ func TestReportJSONShape(t *testing.T) {
 	raw, err := json.Marshal(r)
 	require.NoError(t, err)
 	assert.JSONEq(t, fmt.Sprintf(`{
-		"format_version": 45,
+		"format_version": 49,
 		"source": "diff",
 		"schema": "public",
 		"table": "t",
@@ -998,6 +1062,16 @@ func TestReportJSONShape(t *testing.T) {
 				"guidance": "add-column-then-constraint"
 			},
 			{
+				"sql": "ALTER TABLE t ALTER COLUMN code TYPE varchar(4)",
+				"destructive": false,
+				"route": "copy-and-swap",
+				"backend": "copy-and-swap",
+				"disposition": "execute",
+				"decisions": [
+					{"operation": "ALTER COLUMN code TYPE", "destructive": false, "route": "copy-and-swap", "reason": "type-rewrite", "live_type": "text"}
+				]
+			},
+			{
 				"sql": "ALTER TABLE t NO SUCH THING",
 				"destructive": false,
 				"route": "refuse",
@@ -1032,12 +1106,140 @@ func TestReportJSONOmitsUnsetOptionalFields(t *testing.T) {
 	raw, err := json.Marshal(r)
 	require.NoError(t, err)
 	assert.JSONEq(t, `{
-		"format_version": 45,
+		"format_version": 49,
 		"source": "alter",
 		"disposition": "execute",
 		"fingerprint": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
 		"statements": []
 	}`, string(raw))
+}
+
+// A run stopped in cutover after its swap committed has already made qty
+// bigint, so its statement
+//
+//	ALTER TABLE app.orders ALTER COLUMN qty TYPE bigint
+//
+// routes natively against the table's current shape, while the apply
+// resumes the stopped run through copy-and-swap. The resumed statement
+// carries the copy-and-swap route and backend, no native steps, and the
+// stopped phase, and the report executes.
+func TestResumeStoppedRunPlansTheResume(t *testing.T) {
+	exists := true
+	r := plan.NewReport(plan.SourceAlter)
+	r.Schema, r.Table, r.ServerVersion = "app", "orders", "16.4"
+	r.TableExists = &exists
+	r.Disposition = router.DispositionExecute
+	r.Statements = []plan.Statement{{
+		SQL:         "ALTER TABLE app.orders ALTER COLUMN qty TYPE bigint",
+		Route:       planner.RouteNative,
+		Backend:     router.BackendNative,
+		Disposition: router.DispositionExecute,
+		Decisions: []planner.Decision{{
+			Operation: "ALTER COLUMN qty TYPE bigint",
+			Route:     planner.RouteNative,
+			Reason:    planner.ReasonMetadataOnly,
+		}},
+		ExecSQL:   []string{"ALTER TABLE app.orders ALTER COLUMN qty TYPE bigint"},
+		Execution: planner.ExecutionAutocommit,
+	}}
+	native := plan.Fingerprint(r.Statements)
+
+	saved := time.Date(2026, 11, 30, 8, 0, 0, 0, time.UTC)
+	require.NoError(t, plan.ResumeStoppedRun(&r, plan.Resume{Phase: "cutover", Mode: plan.ResumeOffline, LastSaved: saved}))
+	r.Fingerprint = r.ComputeFingerprint()
+	assert.NotEqual(t, native, r.Fingerprint, "the resume runs a different backend, so it is a different plan")
+
+	raw, err := json.Marshal(r)
+	require.NoError(t, err)
+	assert.JSONEq(t, fmt.Sprintf(`{
+		"format_version": 49,
+		"source": "alter",
+		"schema": "app",
+		"table": "orders",
+		"server_version": "16.4",
+		"table_exists": true,
+		"disposition": "execute",
+		"fingerprint": %q,
+		"statements": [
+			{
+				"sql": "ALTER TABLE app.orders ALTER COLUMN qty TYPE bigint",
+				"destructive": false,
+				"route": "copy-and-swap",
+				"backend": "copy-and-swap",
+				"disposition": "execute",
+				"decisions": [
+					{"operation": "ALTER COLUMN qty TYPE bigint", "destructive": false, "route": "native", "reason": "metadata-only"}
+				],
+				"resumes": {"phase": "cutover", "mode": "offline", "last_saved": "2026-11-30T08:00:00Z"}
+			}
+		]
+	}`, r.Fingerprint), string(raw))
+}
+
+// A run stopped after its swap committed has put the statement's shape
+// live, and that shape may route to a refusal. The resume withdraws the
+// refusal from the statement and the report: the run hands the statement
+// to copy-and-swap, so neither the refusal, its manual path, nor a safer
+// native sequence describes what runs.
+func TestResumeStoppedRunWithdrawsARefusal(t *testing.T) {
+	eligible := true
+	r := plan.NewReport(plan.SourceAlter)
+	r.Schema, r.Table = "app", "orders"
+	r.Disposition = router.DispositionRewriteRequired
+	r.Reason, r.Class, r.Owner = verdict.ReasonUnsupportedStatement, verdict.ClassByDesign, verdict.OwnerDirectOperator
+	r.Statements = []plan.Statement{{
+		SQL:                         "ALTER TABLE app.orders ALTER COLUMN qty TYPE bigint",
+		Route:                       planner.RouteRefuse,
+		Disposition:                 router.DispositionRewriteRequired,
+		Reason:                      verdict.ReasonUnsupportedStatement,
+		Class:                       verdict.ClassByDesign,
+		Owner:                       verdict.OwnerDirectOperator,
+		BlockingPassthroughEligible: &eligible,
+		Cause:                       executor.CreateShapeInherits,
+		RefusalCause:                verdict.CauseColumnFirstForeignKey,
+		Guidance:                    suggest.GuidanceSplitStatement,
+		Decisions: []planner.Decision{{
+			Operation:         "ALTER COLUMN qty TYPE bigint",
+			Route:             planner.RouteRefuse,
+			SaferSQL:          []string{"SELECT 1"},
+			SaferSQLExecution: planner.ExecutionAutocommit,
+		}},
+		ExecSQL:   []string{"SELECT 1"},
+		Execution: planner.ExecutionAutocommit,
+	}}
+
+	require.NoError(t, plan.ResumeStoppedRun(&r, plan.Resume{Phase: "cutover"}))
+	st := r.Statements[0]
+	assert.Equal(t, planner.RouteCopyAndSwap, st.Route)
+	assert.Equal(t, router.BackendCopyAndSwap, st.Backend)
+	assert.Equal(t, router.DispositionExecute, st.Disposition)
+	assert.Equal(t, router.DispositionExecute, r.Disposition)
+	assert.Empty(t, st.Reason)
+	assert.Empty(t, st.Class)
+	assert.Empty(t, st.Owner)
+	assert.Empty(t, r.Reason)
+	assert.Empty(t, r.Class)
+	assert.Empty(t, r.Owner)
+	assert.Nil(t, st.BlockingPassthroughEligible)
+	assert.Empty(t, st.Cause)
+	assert.Empty(t, st.RefusalCause)
+	assert.Empty(t, st.Guidance)
+	assert.Empty(t, st.ExecSQL)
+	assert.Empty(t, st.Execution)
+	assert.Nil(t, st.Decisions[0].SaferSQL)
+	assert.Empty(t, st.Decisions[0].SaferSQLExecution)
+	assert.Equal(t, &plan.Resume{Phase: "cutover"}, st.Resumes)
+}
+
+// Only the imperative dry run's one-statement plan can carry the
+// statement a stopped run records, so a report of any other length is
+// refused rather than marked.
+func TestResumeStoppedRunRefusesAnyOtherLength(t *testing.T) {
+	r := plan.NewReport(plan.SourceAlter)
+	require.Error(t, plan.ResumeStoppedRun(&r, plan.Resume{Phase: "copying"}))
+	r.Statements = make([]plan.Statement, 2)
+	require.Error(t, plan.ResumeStoppedRun(&r, plan.Resume{Phase: "copying"}))
+	assert.Nil(t, r.Statements[0].Resumes)
 }
 
 // The report-level advisories ride alongside an empty statement list with
@@ -1057,7 +1259,7 @@ func TestReportJSONAdvisoriesShape(t *testing.T) {
 	raw, err := json.Marshal(r)
 	require.NoError(t, err)
 	assert.JSONEq(t, `{
-		"format_version": 45,
+		"format_version": 49,
 		"source": "diff",
 		"schema": "public",
 		"table": "t",
@@ -1346,7 +1548,7 @@ func TestFingerprintCoversExtensionSchemas(t *testing.T) {
 }
 
 // Sources is the closed vocabulary a consumer branches on; the set is
-// pinned to format_version 45.
+// pinned to format_version 47.
 func TestSourcesVocabularyPinned(t *testing.T) {
 	assert.Equal(t, []plan.Source{plan.SourceAlter, plan.SourceDiff}, plan.Sources())
 }

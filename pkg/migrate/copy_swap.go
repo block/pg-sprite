@@ -689,7 +689,7 @@ func copySwapRunVerdict(st statement.Statement, hold sourceHold, err error) (ver
 			if !ok {
 				return verdict.Verdict{}, fmt.Errorf("%w: %s refusal carries no slot reading", executor.ErrInvariantViolation, cause)
 			}
-			v.Detail = slotBacklogRefusalDetail(backlog)
+			v.Detail = slotBacklogRefusalDetail(qualified(st), backlog)
 		case schemachange.CauseResumeSourceChanged:
 			// The CLI operator acts on the commands, so the detail is
 			// built from what the run leaves rather than the library's
@@ -699,8 +699,9 @@ func copySwapRunVerdict(st statement.Statement, hold sourceHold, err error) (ver
 				return verdict.Verdict{}, fmt.Errorf("%w: %s refusal names nothing the run leaves", executor.ErrInvariantViolation, cause)
 			}
 			v.Detail = sourceChangedDetail(standing)
-		case schemachange.CauseSchemaDrift, schemachange.CauseFidelityDrift:
-			v.Detail = cutoverDriftDetail(err)
+		case schemachange.CauseSchemaDrift, schemachange.CauseFidelityDrift,
+			schemachange.CauseResumeRowMismatch, schemachange.CauseCopyConversionDrift, schemachange.CauseResumeSlotHeld:
+			v.Detail = standingRefusalDetail(cause, err)
 		case schemachange.CauseResumeTerminal:
 			// The CLI operator ends the rollback window with SQL, not the
 			// library's DropOldTable, so a refusal that names the retained
@@ -731,9 +732,10 @@ func copySwapRunVerdict(st statement.Statement, hold sourceHold, err error) (ver
 		Cause:         copySwapFailureCause(code, err),
 		Statement:     st.SQL(),
 		Table:         qualified(st),
-		Detail:        "the copy-and-swap run stopped: " + err.Error() + "; " + copySwapStoppedRemedy(hold, err),
+		Detail:        "the copy-and-swap run stopped: " + err.Error() + "; " + copySwapStoppedRemedy(qualified(st), hold, err),
 		WritesBlocked: hold == holdFence && !refusedAtHeldTableLock(err),
 		Abandoned:     runAbandoned(err),
+		Attempts:      cutoverAttempts(code, err),
 	}
 	if lag := slotLagStop(err); code == executor.CodeSlotLagExceeded && lag != nil {
 		// The CLI operator acts on the flags and a caller on the figures,
@@ -753,6 +755,28 @@ func copySwapRunVerdict(st statement.Statement, hold sourceHold, err error) (ver
 func runAbandoned(err error) bool {
 	var abandoned *schemachange.AbandonedError
 	return errors.As(err, &abandoned)
+}
+
+// cutoverAttempts is how many swap attempts ran before the run gave up on
+// the cutover's lock, read off the *schemachange.LockRetriesExhaustedError
+// the swap returns once its CutoverLockAttempts are spent, whether the last
+// attempt met a lingering holder, the server's lock timeout, or its
+// deadlock refusal. It is zero for every other stop, and for a stop whose
+// verdict code is not one of the two such a cutover carries, since an
+// outranking code (a cancellation, a slot lag stop) says something else
+// ended the run. A live run that a reader or writer outlasted in its wait
+// before the cutover stopped on an *executor.LingeringHolderError with no
+// swap attempt made, so it reports zero too, as a native step that never
+// requested its lock does.
+func cutoverAttempts(code executor.Code, err error) int {
+	if code != executor.CodeBudgetLockExceeded && code != executor.CodeExecutionFailed {
+		return 0
+	}
+	exhausted, ok := errors.AsType[*schemachange.LockRetriesExhaustedError](err)
+	if !ok {
+		return 0
+	}
+	return exhausted.Attempts
 }
 
 // isDivergence reports whether the run stopped because the shadow did not
@@ -832,31 +856,37 @@ func heldTableLockRemedy(holder dbconn.TableLockHolder) string {
 // verifying and the next run verifies the same copy against the same
 // source and diverges again; and a data fault whose abandon did not finish,
 // where the row still stands as far as the discard got. Both have to be
-// started over, and the detail says how: the restart acknowledgement
-// (CopySwapOptions.Restart, `--restart SCHEMA.TABLE` on the CLI) discards
-// what the stopped run left and runs the change from the start. Every
-// other stop is resumed by running the statement again; a live run the
-// slot-lag ceiling stopped because its slot retained too much WAL also
-// names the ceiling to raise, since a resume under the same ceiling meets
-// the same write rate; one it stopped because the stream fell behind names
-// the ceiling to raise, the hand drop of the slot, and the restart, since
-// the slot keeps the unconfirmed WAL over the ceiling and a resume under
-// the same ceiling is refused before it starts; the error
-// text already gives that account, so this detail carries only the flags
-// and the slot to drop. A verdict coded slot-lag-exceeded replaces this
-// detail with slotLagStopDetail, so those two accounts serve a slot lag
-// stop carried beside a code that outranks it. In each case the detail
-// names the hold the run keeps or kept on the source, since that is what
-// the operator is paying for in the meantime: the write fence of a run that
-// blocked writes, or the replication slot of a live run, which pins WAL on
-// the server until it is dropped. A blocked-writes run that stopped before
-// its fence went on left neither, and saved no row to resume from, so the
-// detail says the table kept taking writes; one whose row remains but
-// whose fence the catalog does not show on the source says the table
-// takes writes until the run is resumed. The detail is written for the
-// CLI operator and names CLI flags; a host routes on the returned error
-// instead.
-func copySwapStoppedRemedy(hold sourceHold, err error) string {
+// started over or abandoned, and the detail names table in both ways out:
+// the restart acknowledgement (CopySwapOptions.Restart, `--restart
+// SCHEMA.TABLE` on the CLI) discards what the stopped run left and runs
+// the change from the start, and the discard (`pg-sprite discard
+// SCHEMA.TABLE`, schemachange.Runner.Discard) drops the same and does not
+// run the change. Both are offered whatever the row's phase: neither stop
+// comes after a committed swap — a divergence stops the run before its
+// swap, and a fault in the swap rolls it back — and the restart and the
+// discard each read a cutover row's swap from the catalog and accept one
+// that did not commit. Every other stop is resumed by running the
+// statement again; a live run the slot-lag ceiling stopped because its
+// slot retained too much WAL also names the ceiling to raise, since a
+// resume under the same ceiling meets the same write rate; one it stopped
+// because the stream fell behind names the ceiling to raise, the hand drop
+// of the slot, the restart, and the discard, since the slot keeps the
+// unconfirmed WAL over the ceiling and a resume under the same ceiling is
+// refused before it starts; the error text already gives that account, so
+// this detail carries only the flags and the slot to drop. A verdict coded
+// slot-lag-exceeded replaces this detail with slotLagStopDetail, so those
+// two accounts serve a slot lag stop carried beside a code that outranks it.
+// In each case the detail names the hold the run keeps or kept on the
+// source, since that is what the operator is paying for in the meantime:
+// the write fence of a run that blocked writes, or the replication slot of
+// a live run, which pins WAL on the server until it is dropped. A
+// blocked-writes run that stopped before its fence went on left neither,
+// and saved no row to resume from, so the detail says the table kept
+// taking writes; one whose row remains but whose fence the catalog does
+// not show on the source says the table takes writes until the run is
+// resumed. The detail is written for the CLI operator and names CLI
+// flags; a host routes on the returned error instead.
+func copySwapStoppedRemedy(table string, hold sourceHold, err error) string {
 	if held, ok := refusedForHeldTableLock(err); ok {
 		return heldTableLockRemedy(held.Holder)
 	}
@@ -884,7 +914,8 @@ func copySwapStoppedRemedy(hold sourceHold, err error) string {
 	if runAbandoned(err) {
 		return "the server rejected the rows as the statement would shape them, so the run was abandoned: the shadow is dropped, " + released + ", and the checkpoint row is deleted; correct the data or the statement, then run it again, which starts from the beginning"
 	}
-	startOver := "correct the data or the statement, then start the run over with the restart acknowledgement (--restart SCHEMA.TABLE), which drops the shadow, " + release + ", deletes the checkpoint row, and runs the change from the start"
+	startOver := fmt.Sprintf("either correct the data or the statement and start the run over with the restart acknowledgement (--restart %s), which drops the shadow, %s, deletes the checkpoint row, and runs the change from the start, "+
+		"or abandon the run without running the change with pg-sprite discard %s", table, release, table)
 	if isDivergence(err) {
 		return "the shadow did not match the source, so running the same statement again would verify the same copy and stop here again; " + startOver
 	}
@@ -899,7 +930,7 @@ func copySwapStoppedRemedy(hold sourceHold, err error) string {
 	}
 	if ok && lag.Cause == decode.SlotLagStreamBehind {
 		return resume + "; the WAL the stream had not confirmed, more than the ceiling, stays in the slot, so a resume under the same ceiling is refused before it starts (resume-slot-backlog); " +
-			slotBacklogRemedy
+			slotBacklogRemedy(table)
 	}
 	return resume
 }
@@ -908,24 +939,32 @@ func copySwapStoppedRemedy(hold sourceHold, err error) string {
 // slot-lag ceiling against the volume.
 const raisedCeilingOnDisk = "the resume counts that ceiling against --free-disk beside the shadow, less the shadow already built and the WAL the slot already retains, so pass the free space the volume has now"
 
-// slotBacklogRemedy is what a live run whose slot holds more unconfirmed
-// WAL than its ceiling needs to go on: the stream-behind stop that leaves
-// such a slot and the resume-slot-backlog refusal that meets one both name
-// it.
-const slotBacklogRemedy = "to resume, raise the slot-lag ceiling (--slot-lag-ceiling SIZE) with margin above the slot's unconfirmed WAL as pg_replication_slots reads it then, " +
-	"since the stopped slot keeps adding to it; " + raisedCeilingOnDisk +
-	"; or drop the slot by hand (pg_drop_replication_slot), which keeps the shadow and the checkpoint row, so the next run reconciles with a fresh slot instead of copying everything again" +
-	"; or start the run over with the restart acknowledgement (--restart SCHEMA.TABLE), which drops the shadow, drops the replication slot" +
-	", deletes the checkpoint row, and runs the change from the start, checked against --free-disk as a fresh run"
+// slotBacklogRemedy is what a live run on table whose slot holds more
+// unconfirmed WAL than its ceiling needs to go on, or to be abandoned: the
+// stream-behind stop that leaves such a slot and the resume-slot-backlog
+// refusal that meets one both name it. Neither leaves a row in phase
+// cutover — the stream is judged against the ceiling only before the
+// cutover save, and a resume writes a cutover row whose swap rolled back
+// back to catching_up before it reads the slot — so the discard is always
+// offered.
+func slotBacklogRemedy(table string) string {
+	return "to resume, raise the slot-lag ceiling (--slot-lag-ceiling SIZE) with margin above the slot's unconfirmed WAL as pg_replication_slots reads it then, " +
+		"since the stopped slot keeps adding to it; " + raisedCeilingOnDisk +
+		"; or drop the slot by hand (pg_drop_replication_slot), which keeps the shadow and the checkpoint row, so the next run reconciles with a fresh slot instead of copying everything again" +
+		fmt.Sprintf("; or start the run over with the restart acknowledgement (--restart %s), which drops the shadow, drops the replication slot"+
+			", deletes the checkpoint row, and runs the change from the start, checked against --free-disk as a fresh run"+
+			"; or abandon the run without running the change with pg-sprite discard %s, which drops the shadow, the replication slot, and the checkpoint row", table, table)
+}
 
-// slotBacklogRefusalDetail is the CLI's account of a resume refused for
-// its slot's backlog: the slot's figures, what the refusal left, and the
-// flags that let a resume go on.
-func slotBacklogRefusalDetail(backlog *schemachange.SlotBacklogError) string {
+// slotBacklogRefusalDetail is the CLI's account of a resume on table
+// refused for its slot's backlog: the slot's figures, what the refusal
+// left, the flags that let a resume go on, and the discard that abandons
+// the run.
+func slotBacklogRefusalDetail(table string, backlog *schemachange.SlotBacklogError) string {
 	return fmt.Sprintf("slot %s holds %d bytes of WAL its stream has not confirmed, over the %d-byte slot-lag ceiling, "+
 		"so the resume was refused before its stream opened: no shadow row was cleared or copied and the slot confirmed nothing; "+
 		"the checkpoint row remains and its replication slot stays and pins WAL on the server: ",
-		backlog.Slot, backlog.Unconfirmed, backlog.Ceiling) + slotBacklogRemedy
+		backlog.Slot, backlog.Unconfirmed, backlog.Ceiling) + slotBacklogRemedy(table)
 }
 
 // copySwapFailureCode names the executor outcome code for an error out of

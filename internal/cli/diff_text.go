@@ -58,8 +58,11 @@ func writeDiffText(out io.Writer, pal palette, report plan.Report, framing diffF
 		writeAdvisoryDiagnostics(w, report.Advisories)
 		w.entry("plan:")
 		switch {
-		case report.Type != "":
+		case report.Type != "" && len(report.Advisories) == 0:
 			w.printf("  %s — no changes; the live type carries every label the file lists\n", targetText(report))
+		case report.Type != "":
+			w.printf("  %s — no changes; the live type carries every label the file lists and keeps %s the file no longer lists\n",
+				targetText(report), countNoun(len(report.Advisories), "label"))
 		case len(report.Advisories) == 0:
 			w.printf("  %s — no changes; the live table matches the desired schema\n", targetText(report))
 		default:
@@ -214,18 +217,23 @@ func desiredPreflightRead(preflight *copySwapRunFlags, i int) copySwapPreflightR
 }
 
 // writeAdvisoryDiagnostics renders each plan advisory as a warning whose
-// rule code is the typed kind, followed by one docs pointer at the runbook.
+// rule code is the typed kind, followed by one docs pointer at the
+// invalid-index runbook when an advisory is about an invalid index.
 // A warning, not an error: the plan stays executable and the diff's exit
 // code is unchanged — the operator is being told what the plan will not do.
 func writeAdvisoryDiagnostics(w *stickyWriter, advisories []schemadiff.Advisory) {
 	if len(advisories) == 0 {
 		return
 	}
+	invalidIndex := false
 	for _, a := range advisories {
-		w.diag("warning", string(a.Kind), fmt.Sprintf("index %q %s", a.Index, a.Kind.Description()))
+		w.diag("warning", string(a.Kind), a.Subject()+" "+a.Kind.Description())
+		invalidIndex = invalidIndex || a.Kind != schemadiff.AdvisoryEnumLabelKept
 	}
-	w.entry("docs:")
-	w.printf("  %s\n", invalidIndexRunbookURL)
+	if invalidIndex {
+		w.entry("docs:")
+		w.printf("  %s\n", invalidIndexRunbookURL)
+	}
 }
 
 // diffRefused reports whether the derived plan contains any statement
