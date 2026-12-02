@@ -228,7 +228,7 @@ func TestDryRunTextCopyAndSwapExecutes(t *testing.T) {
 	}))
 	text := out.String()
 	flat := strings.Join(strings.Fields(text), " ")
-	assert.Contains(t, text, "note[type-rewrite]:\n  alter column type — converting or checking every row for the column's\n  type forces a full")
+	assert.Contains(t, text, "note[type-rewrite]:\n  alter column type — the column's new type forces a full table rewrite,\n  or a rebuild of every index on the column")
 	assert.Contains(t, text, "note:\n  pg-sprite will run it as a copy-and-swap: build a shadow table")
 	assert.Contains(t, flat, "this dry run ran the route's preflight under this command's flags", "the note says the route's preflight ran here")
 	assert.NotContains(t, flat, "is not part of this dry run")
@@ -1159,6 +1159,59 @@ func TestDryRunTextColumnLimitRefusal(t *testing.T) {
 	assert.Contains(t, text, `help: copy partition "app"."events_1" into a new table`)
 	assert.Contains(t, text, onlineDDLReferenceURL+"#column-limit")
 	assert.NotContains(t, text, "knows no safe path")
+}
+
+// A SET TABLESPACE refused because the role holds no CREATE on the
+// tablespace carries reason insufficient-privileges, yet its refusal
+// sentence is the planner decision's, naming the operation, with the help
+// that clears it.
+func TestDryRunTextTablespaceCreateDeniedRefusal(t *testing.T) {
+	report := plan.NewReport(plan.SourceAlter)
+	report.Schema, report.Table, report.ServerVersion = "app", "events", "16.10"
+	report.Disposition = router.DispositionRefuse
+	report.Statements = append(report.Statements, plan.Statement{
+		SQL:         "ALTER TABLE app.events SET TABLESPACE archive",
+		Route:       planner.RouteRefuse,
+		Disposition: router.DispositionRefuse,
+		Reason:      verdict.ReasonInsufficientPrivileges,
+		Class:       verdict.ClassEnvironmental,
+		Decisions: []planner.Decision{
+			{Operation: "SET TABLESPACE archive", Route: planner.RouteRefuse, Reason: planner.ReasonTablespaceCreateDenied},
+		},
+	})
+
+	var out strings.Builder
+	require.NoError(t, writeDryRunText(&out, palette{}, report))
+	text := strings.Join(strings.Fields(out.String()), " ")
+	assert.Contains(t, text, `error[insufficient-privileges]: refused — SET TABLESPACE archive names a tablespace the connected role holds no CREATE privilege on, and PostgreSQL refuses it`)
+	assert.Contains(t, text, "help: "+planner.TablespaceCreateDeniedHelp)
+	assert.Contains(t, text, onlineDDLReferenceURL+"#tablespace-create-denied")
+}
+
+// A SET TABLESPACE on a partitioned parent naming a tablespace the server
+// does not have is refused with its cause, the way to clear it, and the
+// reference entry, like the denied grant above.
+func TestDryRunTextTablespaceNotFoundRefusal(t *testing.T) {
+	report := plan.NewReport(plan.SourceAlter)
+	report.Schema, report.Table, report.ServerVersion = "app", "events", "16.10"
+	report.Disposition = router.DispositionRefuse
+	report.Statements = append(report.Statements, plan.Statement{
+		SQL:         "ALTER TABLE app.events SET TABLESPACE archive",
+		Route:       planner.RouteRefuse,
+		Disposition: router.DispositionRefuse,
+		Reason:      verdict.ReasonUnsupportedStatement,
+		Class:       verdict.ClassEnvironmental,
+		Decisions: []planner.Decision{
+			{Operation: "SET TABLESPACE archive", Route: planner.RouteRefuse, Reason: planner.ReasonTablespaceNotFound},
+		},
+	})
+
+	var out strings.Builder
+	require.NoError(t, writeDryRunText(&out, palette{}, report))
+	text := strings.Join(strings.Fields(out.String()), " ")
+	assert.Contains(t, text, `error[unsupported-statement]: refused — SET TABLESPACE archive names a tablespace the server does not have, and PostgreSQL refuses it`)
+	assert.Contains(t, text, "help: "+planner.TablespaceNotFoundHelp)
+	assert.Contains(t, text, onlineDDLReferenceURL+"#tablespace-not-found")
 }
 
 // A change that runs is still warned of when a trigger's function reads

@@ -31,6 +31,8 @@ func withAck(t *testing.T, opts Options, a ackKind, value string) Options {
 		opts.CopySwap.Restart = value
 	case ackBlockWrites:
 		opts.CopySwap.BlockWrites = value
+	case ackAcceptDefaultWriteWindow:
+		opts.AcceptDefaultWriteWindow = value
 	default:
 		t.Fatalf("acknowledgement %q has no Options field in this test", a)
 	}
@@ -105,7 +107,7 @@ func assertSameFields(t *testing.T, want, got reflect.Value, path string) {
 // rejection order, and a caller that changes the slice it was handed
 // changes neither the registry nor the next call's answer.
 func TestAcknowledgementsNamesTheRegistry(t *testing.T) {
-	want := []string{"force", "accept-blocking", "allow-destructive", "restart", "block-writes"}
+	want := []string{"force", "accept-blocking", "allow-destructive", "restart", "block-writes", "accept-default-write-window"}
 	got := Acknowledgements()
 	require.Equal(t, want, got)
 	for i, a := range ackKinds() {
@@ -172,13 +174,13 @@ func TestIrreversibleOperationRegistryIsComplete(t *testing.T) {
 	t.Run("the walk is not vacuous", func(t *testing.T) {
 		require.NotEmpty(t, destructive)
 		require.Contains(t, destructive, statement.OpDropColumn)
-		assert.Len(t, acks, 5)
+		assert.Len(t, acks, 6)
 		keys := make([]string, 0, len(ops))
 		for _, op := range ops {
 			keys = append(keys, op.key)
 		}
 		assert.Contains(t, keys, "copy-and-swap restart")
-		assert.Len(t, ops, len(destructive)+6)
+		assert.Len(t, ops, len(destructive)+7)
 	})
 
 	t.Run("every acknowledgement reads its own field and has its own sentinel", func(t *testing.T) {
@@ -314,6 +316,7 @@ func TestIrreversibleOperationRegistryIsComplete(t *testing.T) {
 			"submitted form that blocks the table":               {ackForce, verdict.ReasonRewriteRequired},
 			"copy-and-swap restart":                              {ackRestart, ""},
 			"copy-and-swap with the table's writes blocked":      {ackBlockWrites, verdict.ReasonCopyAndSwapRefused},
+			"online attach beside a DEFAULT partition":           {ackAcceptDefaultWriteWindow, verdict.ReasonUnsupportedStatement},
 		}
 		seen := 0
 		for _, op := range ops {

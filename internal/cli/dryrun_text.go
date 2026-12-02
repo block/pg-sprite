@@ -208,6 +208,12 @@ func writeStatementDiagnostics(w *stickyWriter, n int, ps plan.Statement, runner
 			columnLimitHelped = true
 			w.diag("help", "", planner.ColumnLimitHelp(d.ColumnLimit))
 		}
+		if d.Reason == planner.ReasonTablespaceNotFound {
+			w.diag("help", "", planner.TablespaceNotFoundHelp)
+		}
+		if d.Reason == planner.ReasonTablespaceCreateDenied {
+			w.diag("help", "", planner.TablespaceCreateDeniedHelp)
+		}
 	}
 	if ps.Destructive {
 		w.diag("warning", "destructive", "this change discards live data or structure")
@@ -550,7 +556,7 @@ func impactText(r planner.Reason) string {
 	case planner.ReasonGeneratedStored:
 		return "computing the stored column forces a full table rewrite under an exclusive lock that blocks reads and writes"
 	case planner.ReasonTypeRewrite:
-		return "converting or checking every row for the column's type forces a full table rewrite under an exclusive lock that blocks reads and writes"
+		return "the column's new type forces a full table rewrite, or a rebuild of every index on the column (every partition's, on a partitioned table), under an exclusive lock that blocks reads and writes"
 	case planner.ReasonRelocation:
 		return "physically moves the table's storage: rewrite-scale I/O under an exclusive lock that blocks reads and writes"
 	case planner.ReasonPartitionParentLock:
@@ -575,6 +581,10 @@ func impactText(r planner.Reason) string {
 		return "adds a NOT NULL column with no default to a table that holds rows; PostgreSQL refuses this because every existing row would hold NULL"
 	case planner.ReasonColumnLimit:
 		return "adds a column to a table that has used all of PostgreSQL's column numbers; a dropped column keeps its number until the table is rebuilt"
+	case planner.ReasonTablespaceNotFound:
+		return "names a tablespace the server does not have; PostgreSQL refuses this"
+	case planner.ReasonTablespaceCreateDenied:
+		return "names a tablespace the connected role holds no CREATE privilege on; PostgreSQL refuses this"
 	case planner.ReasonCascadingDrop:
 		return "CASCADE also drops the views, row-level security policies, and other tables' foreign keys that depend on it; drop those explicitly and resubmit without CASCADE"
 	case planner.ReasonUnsupportedOperation:
@@ -639,7 +649,7 @@ func refuseText(ps plan.Statement, r verdict.Reason) string {
 	if r == verdict.ReasonDeclarativeForeignKey {
 		return foreignKeyRefusalText(ps.RefusalCause)
 	}
-	if r != verdict.ReasonUnsupportedStatement {
+	if r != verdict.ReasonUnsupportedStatement && !routeRefused(ps, r) {
 		return verdictText(r)
 	}
 	if ps.Kind == schemadiff.ChangeSetGeneratedExpression {
@@ -689,7 +699,21 @@ func refuseText(ps plan.Statement, r verdict.Reason) string {
 		return d.Operation + " adds a column to " + planner.ColumnLimitSubject(d.ColumnLimit) +
 			", and a dropped column keeps its number until the table is rebuilt"
 	}
+	if d.Reason == planner.ReasonTablespaceNotFound {
+		return d.Operation + " names a tablespace the server does not have, and PostgreSQL refuses it"
+	}
+	if d.Reason == planner.ReasonTablespaceCreateDenied {
+		return d.Operation + " names a tablespace the connected role holds no CREATE privilege on, and PostgreSQL refuses it"
+	}
 	return "the planner knows no safe path for " + d.Operation
+}
+
+// routeRefused reports whether r is the reason of the refusal the planner's
+// refused operations are keyed on (plan.RoutedRefusal), so that
+// operation's decision explains it, as it does for insufficient-privileges
+// on a tablespace the role may not name.
+func routeRefused(ps plan.Statement, r verdict.Reason) bool {
+	return plan.FirstRefusedReason(ps.Decisions) != "" && plan.RoutedRefusal(ps.Decisions).Reason() == r
 }
 
 // firstRefusal returns the first decision the planner refused — the same

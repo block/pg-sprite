@@ -451,8 +451,9 @@ constraint instead of building another (`constrained`).
 A primary key over a column the live table allows to be `NULL` is planned after
 the `SET NOT NULL` the file's key implies, so it reaches the build with the
 column already `NOT NULL`. Duplicate rows fail a partition's unique build with
-`data-fault`; the error names the partition, and once the rows are fixed the
-next run resumes from the partitions already constrained.
+`data-fault`; the returned error names the partition and its invalid index, but
+the failed verdict does not yet, and once the rows are fixed the next run
+resumes from the partitions already constrained.
 
 ## Out of scope
 

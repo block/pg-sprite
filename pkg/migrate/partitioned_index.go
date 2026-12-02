@@ -196,8 +196,9 @@ func partitionedIndexFailureVerdict(st statement.Statement, err error) verdict.V
 		v.Detail = sessionStartHiddenDetail("partitioned index build")
 		return v
 	}
-	if detail, dataFault := partitionedIndexDataFaultDetail(v.Table, err); dataFault {
-		v.Detail = detail
+	if fault, dataFault := partitionedIndexDataFault(err); dataFault {
+		v.PartitionedIndexFault = fault
+		v.Detail = partitionedIndexDataFaultDetail(v.Table, fault)
 		return v
 	}
 	if executor.Code(v.Code).Permanent() {
@@ -211,32 +212,44 @@ func partitionedIndexFailureVerdict(st statement.Statement, err error) verdict.V
 	return v
 }
 
-// partitionedIndexDataFaultDetail says what a partitioned index build that
-// stopped on one partition's rows left, for the failed verdict's detail. Its
-// code is data-fault, and a rerun meets the same rows until they are
-// corrected, so the detail names the partition and its index, and says what
-// remains: the parent's invalid index with the partition indexes built so
-// far, and the failed build's own invalid index on that partition, which a
-// rerun once the rows are corrected proves abandoned, drops, and builds
-// again. Partitions are processed one at a time and the build stops at the
-// first fault, so the partitions after this one are not reached and a rerun
-// can stop on one of them in turn. An invalid index the run could not
-// prove its own is not placed on any table; it gets the investigation steps
-// the plain build gives. It reports false for every other failure.
-func partitionedIndexDataFaultDetail(table string, err error) (string, bool) {
+// partitionedIndexDataFault reads, from a partitioned index build that
+// stopped on one partition's rows, the partition and the invalid index the
+// failed build left there, for the failed verdict's typed field. Its code is
+// data-fault. When the run proved that index its own, a rerun once the rows
+// are corrected proves it abandoned, drops it, and builds it again, so the
+// fault is resumable and names the partition. An invalid index the run
+// could not prove its own is placed on no table and is not resumable: it
+// gets the investigation steps the plain build gives. It reports false for
+// every other failure.
+func partitionedIndexDataFault(err error) (*verdict.PartitionedIndexFault, bool) {
 	invalidErr, ok := errors.AsType[*executor.InvalidIndexError](err)
 	if !ok || invalidErr.Code() != executor.CodeDataFault {
-		return "", false
+		return nil, false
 	}
-	index := pgx.Identifier{invalidErr.Schema, invalidErr.Index}.Sanitize()
-	if !errors.Is(invalidErr.Cleanup, executor.ErrBuildLeftInvalidIndex) {
+	fault := &verdict.PartitionedIndexFault{Index: pgx.Identifier{invalidErr.Schema, invalidErr.Index}.Sanitize()}
+	if errors.Is(invalidErr.Cleanup, executor.ErrBuildLeftInvalidIndex) {
+		fault.Partition = pgx.Identifier{invalidErr.Schema, invalidErr.Table}.Sanitize()
+		fault.Resumable = true
+	}
+	return fault, true
+}
+
+// partitionedIndexDataFaultDetail says what a partitioned index build that
+// stopped on one partition's rows left, for the failed verdict's detail: a
+// rerun meets the same rows until they are corrected, so the detail names
+// the partition and its index, and says what remains: the parent's invalid
+// index with the partition indexes built so far, and the failed build's own
+// invalid index on that partition. Partitions are processed one at a time
+// and the build stops at the first fault, so the partitions after this one
+// are not reached and a rerun can stop on one of them in turn.
+func partitionedIndexDataFaultDetail(table string, fault *verdict.PartitionedIndexFault) string {
+	if !fault.Resumable {
 		return fmt.Sprintf("%s; the partitioned index build stopped there, %s; %s",
-			rowsViolateIndex("the rows of a partition", index), partitionedBuildStoppedLeaves(table), unprovenInvalidIndexLeftover), true
+			rowsViolateIndex("the rows of a partition", fault.Index), partitionedBuildStoppedLeaves(table), unprovenInvalidIndexLeftover)
 	}
-	partition := pgx.Identifier{invalidErr.Schema, invalidErr.Table}.Sanitize()
 	return fmt.Sprintf("%s; the partitioned index build stopped there, %s, and %s invalid on %s — correct the rows, then run the same statement again: "+
 		"it drops that invalid index, builds it again, and resumes from what it had built, and a later partition whose rows break the index stops it the same way",
-		rowsViolateIndex("the rows of partition "+partition, index), partitionedBuildStoppedLeaves(table), index, partition), true
+		rowsViolateIndex("the rows of partition "+fault.Partition, fault.Index), partitionedBuildStoppedLeaves(table), fault.Index, fault.Partition)
 }
 
 // partitionedBuildStoppedLeaves says what a partitioned index build that
