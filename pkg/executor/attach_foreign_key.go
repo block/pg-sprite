@@ -23,10 +23,6 @@ import (
 // and scans nothing for them. A NOT ENFORCED foreign key of the parent
 // (PostgreSQL 18) needs nothing: the attach clones it without a scan.
 
-// errAttachForeignKeyUnsupported is returned for a foreign key of the parent
-// the leaf step cannot render: one whose ON DELETE names a column list.
-var errAttachForeignKeyUnsupported = errors.New("the step cannot give the table this foreign key of the partitioned parent")
-
 // attachForeignKeyResult is the table's foreign key for one foreign key of
 // the parent.
 type attachForeignKeyResult struct {
@@ -45,10 +41,10 @@ type parentForeignKey struct {
 // ensureAttachForeignKeys gives the table every enforced foreign key of the
 // parent, validated, and returns what it did for each, in the parent foreign
 // keys' OID order. Before anything is added it refuses, typed, a parent with
-// any foreign key the step cannot give the table: one whose ON DELETE names
-// a column list, two of one definition (the attach adopts the table's
-// foreign key for one of them only), and one whose referenced table is
-// partitioned or no longer the one the parent's foreign key references.
+// any foreign key the step cannot give the table: two of one definition (the
+// attach adopts the table's foreign key for one of them only), and one whose
+// referenced table is partitioned or no longer the one the parent's foreign
+// key references.
 // Each foreign key is then the leaf step's work, which reads and decides
 // every call, so a rerun resumes, and refuses, typed, a derived name held by
 // another constraint and two foreign keys of the definition on the table. A
@@ -104,20 +100,18 @@ func ensureAttachForeignKeys(ctx context.Context, pool *pgxpool.Pool, parentOID 
 	return results, nil
 }
 
-// refuseParentForeignKeys refuses the enforced foreign keys of the parent
-// the step cannot give the table, from the parent's catalog alone: one whose
-// ON DELETE names a column list, which the leaf step does not render, and a
-// second of one definition. The attach adopts a table's foreign key for one
-// parent foreign key only and creates and validates its own for the other,
-// and the leaf step cannot give the table two of one definition.
+// refuseParentForeignKeys refuses, from the parent's catalog alone, a second
+// enforced foreign key of one definition. The attach adopts a table's
+// foreign key for one parent foreign key only and creates and validates its
+// own for the other, and the leaf step cannot give the table two of one
+// definition. The definition leaves out the ON DELETE column list, as the
+// attach does when it picks the foreign key to adopt, so two that differ
+// only in it are refused too.
 func refuseParentForeignKeys(fks []parentForeignKey) error {
 	for i, pfk := range fks {
-		if len(pfk.catalog.deleteSetColumns) > 0 {
-			return fmt.Errorf("%w: the ON DELETE of %s names a column list", errAttachForeignKeyUnsupported, pfk.spec.name)
-		}
 		for _, earlier := range fks[:i] {
 			if sameParentFKDefinition(earlier.catalog, pfk.catalog) {
-				return fmt.Errorf("%w: the partitioned parent's foreign keys %s and %s have one definition, and the attach adopts the table's foreign key for one of them only",
+				return fmt.Errorf("%w: the partitioned parent's foreign keys %s and %s have one definition apart from any ON DELETE column list, which the attach does not compare, so it adopts the table's foreign key for one of them only; drop one of the two, or run the plain ATTACH PARTITION, which blocks writes while it validates",
 					ErrPartitionedForeignKeyConflict, earlier.spec.name, pfk.spec.name)
 			}
 		}
@@ -204,9 +198,15 @@ func readParentForeignKeys(ctx context.Context, q querier, parentOID uint32, ser
 }
 
 // parentFKSpec names the parent's foreign key k as the leaf step renders
-// it: its columns, its referenced table and columns, and its rules.
+// it: its columns, its referenced table and columns, and its rules, with
+// the ON DELETE column list by name, since the table numbers its columns
+// apart from the parent.
 func parentFKSpec(ctx context.Context, q querier, parentOID uint32, parentName string, k catalogFK) (partitionedFKSpec, error) {
 	columns, err := fkColumnNames(ctx, q, parentOID, parentName, k.key)
+	if err != nil {
+		return partitionedFKSpec{}, err
+	}
+	deleteSetColumns, err := fkColumnNames(ctx, q, parentOID, parentName, k.deleteSetColumns)
 	if err != nil {
 		return partitionedFKSpec{}, err
 	}
@@ -230,6 +230,7 @@ func parentFKSpec(ctx context.Context, q querier, parentOID uint32, parentName s
 		match:             k.match,
 		onUpdate:          k.onUpdate,
 		onDelete:          k.onDelete,
+		deleteSetColumns:  deleteSetColumns,
 		deferrable:        k.deferrable,
 		initiallyDeferred: k.initiallyDeferred,
 	}, nil
