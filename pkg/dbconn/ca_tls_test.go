@@ -129,10 +129,11 @@ func TestConfigureTLSCACertKeepsClientSettings(t *testing.T) {
 	require.Len(t, cc.Fallbacks, 1)
 	for _, c := range []*tls.Config{cc.TLSConfig, cc.Fallbacks[0].TLSConfig} {
 		require.NotNil(t, c)
-		assert.Len(t, c.Certificates, 1, "attempt for %s presents the client certificate", c.ServerName)
 		assert.Equal(t, []string{"postgresql"}, c.NextProtos, "attempt for %s offers the direct-negotiation protocol", c.ServerName)
 		assert.NotNil(t, c.RootCAs, "attempt for %s still verifies against the bundle", c.ServerName)
 	}
+	assert.Equal(t, map[string]bool{"db1.example": true, "db2.example": true},
+		clientCertsPresented(t, &cc.Config, "db1.example", "db2.example"))
 }
 
 // TestConfigureTLSCACertKeepsEachPortOfOneHost proves attempts are distinct
