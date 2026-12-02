@@ -122,6 +122,10 @@ func AdmitOnlineAttachRequest(st statement.Statement, schema string, steps []str
 // plan can say the run will not refuse it; it is false for a parent with no
 // DEFAULT partition and for a table already attached, where the attach
 // opens no window.
+//
+// acceptWindow is taken as given: a caller sets it only after
+// [AdmitAcceptDefaultWriteWindow] has checked that the acknowledgement names
+// the table, as [Run] checks it before it runs anything.
 func AdmitOnlineAttachCatalog(ctx context.Context, pool *pgxpool.Pool, st statement.Statement, schema string, steps []string, acceptWindow bool) (v verdict.Verdict, refused, windowAccepted bool, err error) {
 	var windowErr error
 	v, refused, err = admitRoutedAs(st, schema, steps, func(steps []string) error {

@@ -362,7 +362,6 @@ func TestCodePermanentClassifiesEveryCode(t *testing.T) {
 		executor.CodeAttachPartitionNotNullNotValid:         true,
 		executor.CodeAttachPartitionColumnRowType:           true,
 		executor.CodeAttachPartitionIndexUnsupported:        true,
-		executor.CodeAttachPartitionForeignKeyUnsupported:   true,
 		executor.CodeAttachPartitionUnderAnotherBound:       true,
 		executor.CodeAttachPartitionParentChanged:           false,
 		executor.CodeAttachPartitionNotReady:                false,
