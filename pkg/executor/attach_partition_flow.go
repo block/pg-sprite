@@ -198,8 +198,12 @@ func AttachPartitionOnline(ctx context.Context, cfg dbconn.Config, pool *pgxpool
 
 // AttachPartitionOnlineAsStep is AttachPartitionOnline reported to the run
 // step at: the whole attach is step at.Step of a run that owns the tracker,
-// and each statement it runs is a statement of that one step. The call never
-// calls Start or Finish.
+// and each statement it runs is a statement of that one step. While one of
+// the index step's concurrent builds runs, the tracker's Progress reads the
+// server's progress of that build, and Tracker.CancelBuild stops it: the
+// run then fails with ErrCancelledExternally inside the *InvalidIndexError
+// the build leaves, and a rerun removes that index and builds it again. The
+// call never calls Start or Finish.
 func AttachPartitionOnlineAsStep(ctx context.Context, cfg dbconn.Config, pool *pgxpool.Pool, pt preflight.PreflightedTable, sql string, o AttachPartitionOptions, at RunStep) (AttachPartitionReport, error) {
 	if err := at.validate(); err != nil {
 		return AttachPartitionReport{}, err
@@ -515,7 +519,7 @@ func (f attachPartitionFlow) prepare(ctx context.Context, parentOID uint32, m at
 		return err
 	}
 	node := standaloneTable(table.oid, table.schema, table.name)
-	indexes, err := ensureAttachIndexes(ctx, f.pool, parentOID, node, f.opts.Index)
+	indexes, err := ensureAttachIndexes(ctx, f.pool, parentOID, node, f.opts.Index, f.tracker, f.started)
 	for _, ix := range indexes {
 		f.record(AttachPartitionStepIndex, ix.parentIndex, string(ix.action))
 	}
