@@ -112,9 +112,12 @@ func AdmitOnlineAttachRequest(st statement.Statement, schema string, steps []str
 // not accept are refused with the verdicts [Run] ends in, decided from the
 // same checks the attach makes before it gives the table anything. Unlike
 // the run's refusal, it drops no proof an earlier accepted run left on the
-// DEFAULT partition. The checks the attach makes while it prepares the
-// table are not part of it, so a dry run does not claim them. The verdict,
-// the boolean, and the error mean what they mean for [AdmitRoutedSteps].
+// DEFAULT partition. A table already attached to the parent under another
+// bound is the attach's failed verdict, not a refusal, so it is returned as
+// an error, where [Run] returns one. The checks the attach makes while it
+// prepares the table are not part of it, so a dry run does not claim them.
+// The verdict, the boolean, and the error mean what they mean for
+// [AdmitRoutedSteps].
 func AdmitOnlineAttachCatalog(ctx context.Context, pool *pgxpool.Pool, st statement.Statement, schema string, steps []string, acceptWindow bool) (verdict.Verdict, bool, error) {
 	var windowErr error
 	v, refused, err := admitRoutedAs(st, schema, steps, func(steps []string) error {

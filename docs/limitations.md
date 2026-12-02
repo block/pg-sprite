@@ -138,7 +138,8 @@ per-operation status.
   it — and `migrate --alter` runs `ATTACH PARTITION ... FOR VALUES` online, proving
   the bound and giving the table the parent's indexes and constraints before a
   brief attach; on a parent with a `DEFAULT` partition only once
-  `--accept-default-write-window` accepts its brief write window.
+  `--accept-default-write-window` accepts the write window it opens there,
+  which lasts as long as the `DEFAULT` partition's validation and the attach.
   `DETACH PARTITION` runs as `DETACH PARTITION ... CONCURRENTLY` under
   `--allow-destructive`, except beside a `DEFAULT` partition, where PostgreSQL
   allows only the blocking form and `--force` has to name the table

@@ -10,6 +10,7 @@ import (
 
 	"github.com/block/pg-sprite/internal/testutil"
 	"github.com/block/pg-sprite/pkg/dbconn"
+	"github.com/block/pg-sprite/pkg/executor"
 	"github.com/block/pg-sprite/pkg/migrate"
 	"github.com/block/pg-sprite/pkg/planner"
 	"github.com/block/pg-sprite/pkg/router"
@@ -75,7 +76,9 @@ func TestMigrateAlterAttachesAPartitionOnline(t *testing.T) {
 // accepted run executes, and neither dry run gives either table anything. A
 // flag naming another table is rejected as the run rejects it. Once the
 // table is attached, rerunning the statement only drops leftover proofs and
-// opens no window, so both admit it without the flag.
+// opens no window, so both admit it without the flag. A statement naming the
+// attached table under another bound is stopped by both with
+// attach-partition-under-another-bound, which leaves the table as it is.
 func TestMigrateDryRunDecidesTheDefaultWriteWindowLikeApply(t *testing.T) {
 	url := testutil.StartPostgres(t)
 	pool, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: url})
@@ -147,4 +150,19 @@ func TestMigrateDryRunDecidesTheDefaultWriteWindowLikeApply(t *testing.T) {
 	v, err = runMigrate(t, newMigrateCmd(url, alter))
 	require.NoError(t, err)
 	assert.Equal(t, verdict.OutcomeExecuted, v.Outcome)
+
+	// orders_2027 is attached FOR VALUES FROM ('2027-01-01') TO
+	// ('2028-01-01'); this statement asks for half of that year.
+	otherBound := fmt.Sprintf(`ALTER TABLE %[1]s.orders ATTACH PARTITION %[1]s.orders_2027 FOR VALUES FROM ('2027-01-01') TO ('2027-07-01')`, schema)
+	out.Reset()
+	err = dry(newMigrateCmd(url, otherBound)).run(t.Context(), &out)
+	require.Error(t, err, "the dry run stops where the run stops")
+	assert.Equal(t, executor.CodeAttachPartitionUnderAnotherBound, executor.OutcomeCode(err))
+	v, err = runMigrate(t, newMigrateCmd(url, otherBound))
+	require.Error(t, err)
+	assert.Equal(t, string(executor.CodeAttachPartitionUnderAnotherBound), v.Code)
+	var bound string
+	require.NoError(t, pool.QueryRow(t.Context(),
+		`SELECT pg_get_expr(relpartbound, oid) FROM pg_class WHERE oid = $1::regclass`, schema+".orders_2027").Scan(&bound))
+	assert.Equal(t, "FOR VALUES FROM ('2027-01-01') TO ('2028-01-01')", bound, "the table keeps its bound")
 }

@@ -36,6 +36,8 @@ func TestOnlineAttachRefusalClassifiesTheUpfrontStops(t *testing.T) {
 	assert.Equal(t, verdict.ReasonUnsupportedStatement, v.Reason)
 	assert.Equal(t, verdict.ClassByDesign, v.Class)
 	assert.Contains(t, v.Detail, "--accept-default-write-window app.events")
+	assert.Contains(t, v.Detail, `Options.AcceptDefaultWriteWindow = "app.events"`)
+	assert.Contains(t, v.Detail, "nothing was added to either table")
 
 	_, ok = onlineAttachRefusal(fmt.Errorf("attach: %w", dbconn.ErrTableLockLost))
 	assert.False(t, ok, "a stop after the attach began is a failed verdict, not a refusal")
