@@ -17,6 +17,18 @@ import (
 // position on for as long as it stands. It rides beside the refusal, read
 // with errors.As, so a front door can name the leftovers and its own
 // spelling of the ways past them without parsing the refusal's text.
+//
+// Whether the run can resume is the refusal's cause, not this error's:
+// after CauseCopyConversionDrift (undo the catalog change),
+// CauseResumeSlotHeld (wait for the holder to let go), and
+// CauseResumeSlotBacklog (raise the slot lag ceiling) the same run goes on;
+// after CauseResumeRowMismatch, CauseResumeSourceChanged, CauseSchemaDrift,
+// and CauseFidelityDrift it is started over or discarded. A
+// CauseResumeShadowGone refusal carries none, since the run's shadow is
+// gone, though its row and its hold, the slot that retains WAL or the fence
+// that refuses writes, still stand until a restart or a discard: a host
+// that reports retained WAL or blocked writes reads that refusal by its
+// cause.
 type StandingRunError struct {
 	// Schema and Table name the source the run changes.
 	Schema string
@@ -47,9 +59,11 @@ const (
 	HoldWriteFence StandingHold = "write-fence"
 )
 
-// Error implements the error interface.
+// Error implements the error interface. It names the leftovers only: the
+// way past them depends on the refusal's cause, which the refusal beside it
+// states.
 func (e *StandingRunError) Error() string {
-	return fmt.Sprintf("the stopped run leaves %s; start it over with RunOptions.Restart or end it with Runner.Discard", e.Leftovers())
+	return fmt.Sprintf("the stopped run leaves %s", e.Leftovers())
 }
 
 // Leftovers lists what the stopped run leaves standing, in the order a

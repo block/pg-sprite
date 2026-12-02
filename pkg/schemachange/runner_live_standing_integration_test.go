@@ -124,6 +124,33 @@ func TestRunnerLiveResumeOverAChangedShadowNamesWhatTheRunLeaves(t *testing.T) {
 	f.assertLiveDone(t, result)
 }
 
+// A live run of the fixture's widening, stopped at its verifying save,
+// whose slot another backend then streams from, as a walsender of the
+// stopped run's process does until it notices its client is gone. The
+// rerun is refused as resume-slot-held with nothing written, and the
+// refusal names the shadow, the slot, and the row the stopped run leaves.
+// The holder is what stops it, not the run, so once the holder lets go the
+// same rerun resumes from the row and completes.
+func TestRunnerLiveResumeWhileAnotherBackendHoldsTheSlotNamesWhatTheRunLeaves(t *testing.T) {
+	f := newDecodingFixture(t, 2500)
+	_, err := f.runLive(t, schemachange.RunOptions{AfterCheckpoint: (&stopAfter{phase: checkpoint.PhaseVerifying}).hook})
+	require.ErrorIs(t, err, errStopHere)
+	row := f.inspectLiveRow(t)
+	release := f.holdSlot(t, row.SlotName, row.LastAppliedLSN)
+
+	_, err = f.runLive(t, schemachange.RunOptions{})
+	require.Error(t, err)
+	assert.Equal(t, schemachange.CauseResumeSlotHeld, schemachange.RefusalCauseOf(err))
+	assertLeavesLiveRun(t, err, row)
+	assert.Equal(t, row, f.inspectLiveRow(t), "the refused resume wrote nothing")
+
+	release()
+	f.awaitSlotReleased(t, row.SlotName)
+	result, err := f.runLive(t, schemachange.RunOptions{})
+	require.NoError(t, err)
+	f.assertLiveDone(t, result)
+}
+
 // inspectLiveRow reads the fixture table's checkpoint row, which a stopped
 // live run left naming its shadow, slot, and publication.
 func (f reconcileFixture) inspectLiveRow(t *testing.T) checkpoint.Checkpoint {

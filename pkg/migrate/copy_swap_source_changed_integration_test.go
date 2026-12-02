@@ -1,6 +1,7 @@
 package migrate
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -170,6 +171,8 @@ func TestRunRefusesToResumeAStoppedRunWhoseShadowChangedByHand(t *testing.T) {
 	assert.Contains(t, v.Detail, "--restart "+f.schema+".orders")
 	assert.Contains(t, v.Detail, "pg-sprite discard "+f.schema+".orders")
 	assert.NotContains(t, v.Detail, "RunOptions", "the detail names the CLI's commands, not the library's options")
+	assert.True(t, strings.HasSuffix(v.Detail, "the source stays fenced against writes until the run is started over or discarded"),
+		"a changed shadow offers no resume: %s", v.Detail)
 	assert.Equal(t, checkpoint.PhaseVerifying, f.inspectRow(t).Phase, "the refusal wrote nothing")
 	assert.Equal(t, "integer", f.columnType(t, "orders", "qty"), "nothing was executed")
 }

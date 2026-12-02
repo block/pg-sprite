@@ -3,6 +3,7 @@ package migrate
 import (
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/block/pg-sprite/pkg/schemachange"
 )
@@ -31,10 +32,12 @@ func sourceChangedDetail(standing *schemachange.StandingRunError) string {
 // cutover gate stopped because the source or the shadow changed under it,
 // a resume of a run whose shadow changed under it, a run or a resume over
 // a catalog changed under its conversions, and a resume whose slot another
-// backend holds. It is the refusal's own account, what the run leaves, how
-// the run goes on where acting on the cause lets it, and the two commands
-// past it. A refusal that names nothing the run leaves, such as a row that
-// is not this table's run, is rendered as it came.
+// backend holds. It is the refusal's own account, any failure joined beside
+// it (a checkpoint save that also failed, say, which tells the reader the
+// row may be behind what ran), what the run leaves, how the run goes on
+// where acting on the cause lets it, and the two commands past it. A
+// refusal that names nothing the run leaves, such as a row that is not
+// this table's run, is rendered as it came.
 func standingRefusalDetail(cause schemachange.RefusalCause, err error) string {
 	standing, ok := errors.AsType[*schemachange.StandingRunError](err)
 	if !ok {
@@ -44,8 +47,41 @@ func standingRefusalDetail(cause schemachange.RefusalCause, err error) string {
 	if !ok {
 		return err.Error()
 	}
+	account := refused.Error()
+	if others := besideRefusal(err, refused, standing); len(others) > 0 {
+		account += "; the stop also met: " + strings.Join(others, "; ")
+	}
 	table := standing.Schema + "." + standing.Table
-	return fmt.Sprintf("%s; the run stopped and leaves %s; %s%s", refused.Error(), standing.Leftovers(), standingResume(cause), standingRunRemedy(table))
+	return fmt.Sprintf("%s; the run stopped and leaves %s; %s%s", account, standing.Leftovers(), standingResume(cause), standingRunRemedy(table))
+}
+
+// besideRefusal is the text of every failure err carries other than the
+// refusal and the standing error, such as a save error joined beside the
+// refusal. A wrapper that holds either of the two is descended into, since
+// its own words only frame them; any other branch is kept whole, with its
+// context. It walks err's tree one node at a time, so it compares each node
+// by identity and reads its own Unwrap, which errors.Is and errors.As would
+// look through.
+func besideRefusal(err error, refused *schemachange.RefusalError, standing *schemachange.StandingRunError) []string {
+	node := any(err)
+	if err == nil || node == any(refused) || node == any(standing) {
+		return nil
+	}
+	if !errors.Is(err, refused) && !errors.Is(err, standing) {
+		return []string{err.Error()}
+	}
+	switch wrapped := node.(type) {
+	case interface{ Unwrap() []error }:
+		var others []string
+		for _, e := range wrapped.Unwrap() {
+			others = append(others, besideRefusal(e, refused, standing)...)
+		}
+		return others
+	case interface{ Unwrap() error }:
+		return besideRefusal(wrapped.Unwrap(), refused, standing)
+	default:
+		return nil
+	}
 }
 
 // standingResume is how a run stopped on cause goes on once the cause is
@@ -65,16 +101,17 @@ func standingResume(cause schemachange.RefusalCause) string {
 // holdNote ends the detail of a refusal that leaves a run's checkpoint
 // row, saying whether its write fence still stands on the source (fenced),
 // as the catalog showed, or the table takes writes. A run stopped on a
-// table changed under it cannot resume, so what it leaves stands until it
-// is started over or discarded; any other refusal's run can still be
-// resumed once its cause is acted on.
+// table or a shadow changed under it cannot resume, so what it leaves
+// stands until it is started over or discarded; any other refusal's run
+// can still be resumed once its cause is acted on.
 func holdNote(cause schemachange.RefusalCause, fenced bool) string {
 	hold := "the source stays fenced against writes"
 	if !fenced {
 		hold = "no write fence stands on the source, so the table takes writes"
 	}
 	switch cause {
-	case schemachange.CauseResumeSourceChanged, schemachange.CauseSchemaDrift, schemachange.CauseFidelityDrift:
+	case schemachange.CauseResumeSourceChanged, schemachange.CauseSchemaDrift, schemachange.CauseFidelityDrift,
+		schemachange.CauseResumeRowMismatch:
 		return "; the checkpoint row remains and " + hold + " until the run is started over or discarded"
 	default:
 		return "; the checkpoint row remains and " + hold + " until the run is resumed or started over, as the cause says"
