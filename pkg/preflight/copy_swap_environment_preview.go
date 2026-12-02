@@ -115,7 +115,7 @@ func copySwapAdvisoryNextStep(refusal *CopySwapEnvironmentError, slotName string
 	case CopySwapSettingRDSLogicalReplication:
 		return "set rds.logical_replication = 1 in the parameter group, which takes effect only after a reboot", nil
 	case CopySwapSettingMaxReplicationSlots:
-		return "drop a replication slot nothing uses, or raise max_replication_slots, which takes effect only after a server restart", nil
+		return "drop a replication slot nothing uses, or raise max_replication_slots, which takes effect only after a server restart; a pgsprite_ slot belongs to a stopped run, so resume or discard that run instead of dropping its slot by hand", nil
 	case CopySwapSettingMaxWALSenders:
 		return "raise max_wal_senders, which takes effect only after a server restart", nil
 	case "":

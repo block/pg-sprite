@@ -117,7 +117,8 @@ type CopySwapHeld struct {
 	// stream on that slot, and a reconcile drops it before it creates the
 	// replacement under the same name. So the slot headroom check asks
 	// such a run for no free slot; with Slot false it asks for one. It is
-	// counted only for a run that decodes WAL.
+	// counted only for a run that decodes WAL. Only MeasureResumeHeld in
+	// package schemachange should set it.
 	Slot bool
 	// SwapCommitted reports that the catalog shows the stopped run's swap
 	// committed: the shadow already bears the table's name, so the run

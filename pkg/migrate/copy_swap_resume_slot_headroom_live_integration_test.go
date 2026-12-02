@@ -106,6 +106,82 @@ func TestRunCopySwapResumeWithEverySlotInUseReusesItsOwnSlot(t *testing.T) {
 	assert.Equal(t, int64(resumeSlotLimit-1), f.usedReplicationSlots(t), "the finished run dropped its slot and left only the fillers")
 }
 
+// A stopped run whose slot the server has given up on still holds that
+// slot: the resume reconciles, dropping the lost slot before it creates
+// the replacement under the same name, so on a cluster with every slot in
+// use the resume's preflight still admits it and the reconcile fits in the
+// slot it freed. The server keeps one WAL segment for slots, so writing
+// past it while the run is stopped, then checkpointing, loses the slot.
+//
+// The table is the live fixture's workload table, and the statement the
+// same scale change as above:
+//
+//	ALTER TABLE workload ALTER COLUMN amount TYPE numeric(14,4)
+func TestRunCopySwapResumeWithEverySlotInUseReplacesItsLostSlot(t *testing.T) {
+	shape := testutil.WorkloadShape{}
+	f := newLiveFixtureOn(t, shape, "wal_sender_timeout=2s", fmt.Sprintf("max_replication_slots=%d", resumeSlotLimit))
+	const alter = `ALTER TABLE %s ALTER COLUMN amount TYPE numeric(14,4)`
+	st := parseOne(t, fmt.Sprintf(alter, f.table.Qualified()))
+
+	stopped := f.options()
+	stopped.CopySwap.OnCheckpoint = func(_ context.Context, cp checkpoint.Checkpoint) error {
+		if cp.Phase == checkpoint.PhaseCatchingUp {
+			return errStopAtCatchUp
+		}
+		return nil
+	}
+	_, err := migrate.Run(t.Context(), f.pool, st, stopped)
+	require.ErrorIs(t, err, errStopAtCatchUp)
+	row := f.inspectRow(t)
+	require.Equal(t, checkpoint.PhaseCatchingUp, row.Phase)
+
+	// Only now does the server cap the WAL it keeps for slots, so the
+	// first run's own copy never loses its slot. Rows written while the run
+	// is stopped push WAL past that cap; the checkpoints let it remove it.
+	for _, sql := range []string{
+		`ALTER SYSTEM SET max_slot_wal_keep_size = '16MB'`,
+		`ALTER SYSTEM SET min_wal_size = '32MB'`,
+		`ALTER SYSTEM SET max_wal_size = '32MB'`,
+		`SELECT pg_reload_conf()`,
+	} {
+		f.exec(t, sql)
+	}
+	f.exec(t, fmt.Sprintf(`
+		INSERT INTO %s (uniq, amount, label, blob)
+		SELECT 1000000 + g, 1, 'while stopped', repeat('x', 1000)
+		FROM generate_series(1, 80000) AS g`, f.table.Qualified()))
+	for _, sql := range []string{`SELECT pg_switch_wal()`, `CHECKPOINT`, `SELECT pg_switch_wal()`, `CHECKPOINT`} {
+		f.exec(t, sql)
+	}
+	var walStatus string
+	require.NoError(t, f.pool.QueryRow(t.Context(),
+		`SELECT wal_status FROM pg_replication_slots WHERE slot_name = $1`, row.SlotName).Scan(&walStatus))
+	require.Equal(t, "lost", walStatus, "the stopped run's slot is lost")
+	// The cap comes off again, or the reconcile's recopy would write past
+	// it and lose the replacement slot too.
+	for _, sql := range []string{
+		`ALTER SYSTEM RESET max_slot_wal_keep_size`,
+		`ALTER SYSTEM RESET min_wal_size`,
+		`ALTER SYSTEM RESET max_wal_size`,
+		`SELECT pg_reload_conf()`,
+	} {
+		f.exec(t, sql)
+	}
+
+	f.fillReplicationSlots(t)
+	require.Equal(t, int64(resumeSlotLimit), f.usedReplicationSlots(t), "every slot is in use, the lost one among them")
+
+	held := f.measureHeld(t)
+	assert.True(t, held.Slot, "a lost slot of the run's name is still the run's to replace")
+	assert.Zero(t, held.RetainedWALBytes, "a lost slot retains no WAL the run can count")
+
+	v, err := migrate.Run(t.Context(), f.pool, st, f.options())
+	require.NoError(t, err)
+	require.Equal(t, verdict.OutcomeExecutedViaCopyAndSwap, v.Outcome, "%s: %s", v.Reason, v.Detail)
+	f.assertZeroDiff(t, shape, alter)
+	assert.Equal(t, int64(resumeSlotLimit-1), f.usedReplicationSlots(t), "the finished run dropped its replacement slot and left only the fillers")
+}
+
 // assertSlotHeadroomRefusal asserts err is the environment check's refusal
 // for no free replication slot.
 func assertSlotHeadroomRefusal(t *testing.T, err error, what string) {

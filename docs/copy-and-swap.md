@@ -70,7 +70,7 @@ Every example on this page that runs a copy-and-swap carries the flag.
 | | Live (default) | Offline (`--block-writes SCHEMA.TABLE`) |
 | --- | --- | --- |
 | Application writes during the run | Keep working. pg-sprite reads them from the WAL through a logical replication slot and replays them onto the shadow. | Refused. pg-sprite fences the table with a trigger, and every write fails with SQLSTATE `55006` until the swap commits. If the run stops or is killed first, writes keep failing until you finish or discard it ([below](#stop-resume-and-start-over)). |
-| Server requirements | `wal_level = logical`, a free replication slot, and two free WAL senders | None beyond the copy itself |
+| Server requirements | `wal_level = logical`, a free replication slot (none for a resume whose own slot still stands, even a lost one), and two free WAL senders | None beyond the copy itself |
 | Holds on the server while it runs | A replication slot, which keeps WAL until pg-sprite consumes it | A trigger on the table |
 | Run time | Copy, then catch up with the writes made meanwhile, verify, swap | Copy, verify, swap |
 
@@ -539,7 +539,9 @@ pg-sprite migrate --copy-and-swap --free-disk 50GiB --block-writes public.order_
 
 A stopped live run keeps its replication slot, and the slot keeps WAL on the server. Resume it,
 start it over, or discard it promptly rather than leaving it; `pg-sprite status` shows how much
-WAL it holds.
+WAL it holds. On a server with every replication slot in use, the stopped run's slot is one of
+them: resume the run, which needs no slot beyond its own, or discard it first, which frees the
+slot a `--restart` or another run then takes. Do not drop a `pgsprite_` slot by hand.
 
 A stopped offline run keeps its write fence, whether it stopped cleanly or was killed, so the
 table stays offline for writes until you resume or discard it. The fence keeps the shadow a

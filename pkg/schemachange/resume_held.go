@@ -34,12 +34,14 @@ import (
 // measured as any other resume.
 //
 // Every reading that does not prove space held counts nothing, so the
-// check falls back to a fresh run's requirement: no row, no checkpoint
-// table, a row this engine cannot read (the run itself refuses it), a
-// terminal row (a done row is replaced by a fresh run), no relation under
-// the shadow's name or one dropped while it is measured, a row that names
-// no slot, and a slot that is missing, another database's, lost, or whose
-// retained WAL the server cannot measure. A read that fails is returned,
+// disk check falls back to a fresh run's requirement: no row, no
+// checkpoint table, a row this engine cannot read (the run itself refuses
+// it), a terminal row (a done row is replaced by a fresh run), no relation
+// under the shadow's name or one dropped while it is measured, a row that
+// names no slot, and a slot that is missing, another database's, lost, or
+// whose retained WAL the server cannot measure. A slot that is lost or
+// unmeasured still exists, so it still sets Slot and the slot headroom
+// check asks no free slot for it. A read that fails is returned,
 // and the preflight does not finish: nothing has been written then. The
 // reads take no lock on the table, so a run holding the table's lock may
 // still grow what is measured; that run keeps this one from starting, and
