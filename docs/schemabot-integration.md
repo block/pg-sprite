@@ -1010,7 +1010,8 @@ the parent's `NOT NULL` columns changed is not the rerun's proof; the rerun drop
 column is `NOT NULL`, with any one-column helpers an older release left. A run stopped on that
 older release validates once more on this one, because its one-column helpers cannot prove the
 combined `CHECK`. A rerun that finds the table already attached drops
-any proof still there and reports each as a `dropped` step.
+any proof still there and reports each as a `dropped` step. To give up on the table instead of
+rerunning, see [abandoning a stopped attach](#abandoning-a-stopped-attach).
 
 | Outcome | Persists | Retry | Orchestrator action |
 | --- | --- | --- | --- |
@@ -1045,19 +1046,38 @@ several builds in a row, and between two of them no build is running, so `Cancel
 tracker to the key builds; `AddPartitionedKeyAsStep` reports each leaf's statement, but its
 builds do not yet report progress or answer `CancelBuild`. The codes are in [execution-model](execution-model.md#outcome-codes).
 
-A host that abandons a stopped attach instead of rerunning it lists what the run left with
-`executor.AttachLeftovers(ctx, pool, pt, sql)`, on the same preflighted parent and statement: one
-`AttachLeftover` per `CHECK` the attach added and left, with its `kind` (`bound-proof`,
-`default-proof`, or `not-null-helper`), table, constraint name, and whether it is still `NOT VALID`.
-Each of them goes on refusing new rows until it is dropped. The list takes no lock and changes
-nothing. `executor.DropAttachLeftovers(ctx, cfg, pool, pt, sql, leftovers, holderWait)` drops the
-ones the host was shown, under the parent's table lock (a run in progress is `table-lock-held`), each
-in a brief transaction under the pool's budgets after a wait outside the lock queue of at most
-`holderWait`, and returns those it dropped. A `CHECK` is taken for the attach's only by the name the
-flow derives from its expression, so a constraint that does not carry it is never listed or dropped,
-and one that took a listed name since the list is refused as `attach-partition-proof-name-taken` and
-left as it is. The copies of the parent's `CHECK`s carry the parent's names and are not listed; drop
-them by hand if the table will not be attached. The CLI has no command for this.
+#### Abandoning a stopped attach
+
+A host that abandons a stopped attach instead of rerunning it lists the proof `CHECK`s the run left
+with `executor.AttachLeftovers(ctx, pool, pt, sql)`, on the same preflighted parent and statement:
+one `AttachLeftover` per proof `CHECK` the attach added and left, with its `kind` (`bound-proof`,
+`default-proof`, or `not-null-helper`; a vocabulary of its own, separate from a report step's
+`kind`), table, constraint name, and whether it is still `NOT VALID`. Each of them goes on refusing
+new rows until it is dropped. The list takes no lock and changes nothing.
+`executor.DropAttachLeftovers(ctx, cfg, pool, pt, sql, leftovers, holderWait)` drops the ones the
+host was shown, under the parent's table lock (a run in progress is `table-lock-held`), each in a
+brief transaction under the pool's budgets after a wait outside the lock queue of at most
+`holderWait`. It returns those it dropped, each once; on an error the result still holds those
+dropped before it, and nothing after the refused entry is dropped. Both calls also return the
+admission and table refusals of the attach itself, with the codes in the table above.
+
+A `CHECK` is taken for the attach's only by the name the flow derives. The bound proof and the
+`DEFAULT` partition's proof are taken by their reserved name alone (`pgsprite_attach_bound_...`,
+`pgsprite_attach_default_...`), as the flow takes them, so a `CHECK` of another expression created
+under that name is listed and dropped as the proof. The `NOT NULL` helper's name is derived from the
+expression the server prints for it, so a `CHECK` of another expression under its name, or a
+constraint that is not a `CHECK` under any listed name, is refused as
+`attach-partition-proof-name-taken` and left as it is.
+
+The names are derived from the statement as this release renders its bound, so keep the statement
+with the run's record and clean up before upgrading pg-sprite: a release that renders the bound
+differently lists no entry for a proof an older release named. The list covers only the proof
+`CHECK`s. Everything else the run gave the table stays and is not listed: the parent's indexes and
+key constraints, its foreign keys (enforced for new rows from the moment they are added), the
+columns set `NOT NULL`, an invalid index a cancelled build left, and the copies of the parent's
+`CHECK`s, which carry the parent's names. An empty list therefore does not mean the table is back
+to what it was; drop those by hand if the table will not be attached. The CLI has no command for
+this.
 
 ### Wiring the build through `migrate.Run` and `migrate.RunDesired`
 

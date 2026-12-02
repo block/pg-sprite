@@ -833,7 +833,11 @@ code (`TestBuildPartitionedIndexReportsALostTableLockAsAnInvariantViolation`); `
 `AttachPartitionOnline` (`pkg/executor/attach_partition_flow.go`) holds the parent's lock the
 same way, through the same `runUnderParentLock`, for every step from the proofs to the `ATTACH`,
 so a second run on the parent is refused with `TableLockHeldError` before it reads anything
-(`TestAttachPartitionOnlineRefusesASecondRunOnTheSameParent`).
+(`TestAttachPartitionOnlineRefusesASecondRunOnTheSameParent`); `pkg/executor`
+`DropAttachLeftovers` (`pkg/executor/attach_leftovers.go`) holds it through the same
+`runUnderParentLock` while it lists a stopped attach's leftovers again and drops them, so it is
+refused with `TableLockHeldError` while a run holds the parent and drops nothing
+(`TestDropAttachLeftoversRefusesAParentWhoseLockAnotherSessionHolds`).
 *Source:* Spirit `pkg/dbconn/metadatalock.go` (stated pool invariants). This resolves the
 mutual-exclusion gap called out in the validation review.
 
@@ -1863,7 +1867,9 @@ step also proves the parent is still a partitioned table before and after it run
 `TestDropAttachProofRefusesANameHeldByAnotherConstraint`). `DropAttachLeftovers`
 (`pkg/executor/attach_leftovers.go`) drops only a `CHECK` the host was shown by `AttachLeftovers`
 for the same statement that a list read under the parent's advisory lock still takes for the
-attach's, through the same drop, and refuses one whose name another constraint now holds
+attach's, through the same drop, and refuses one whose name a constraint now holds that the list
+does not take: one that is not a `CHECK`, or, for the helper, a `CHECK` of another expression. A
+bound or `DEFAULT` partition proof is taken by its reserved name alone, as the flow takes it
 (`TestDropAttachLeftoversRefusesACheckUnderTheHelpersNameItDidNotAdd`).
 *Source:* adversarial review of the optimistic front door.
 
