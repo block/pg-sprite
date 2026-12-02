@@ -22,9 +22,9 @@ import (
 // given OID: its strategy, and for each key column the key as SQL, its type,
 // and its operator class's comparison operators. A key column with an
 // explicit COLLATE or a non-default operator class, a nondeterministic
-// collation, or a composite type, or an expression whose operator class
-// takes a pseudo-type, is refused, and so is a parent that is itself a
-// partition.
+// collation, or a composite type or a domain over one, or an expression
+// whose operator class takes a pseudo-type, is refused, and so is a parent
+// that is itself a partition.
 func readAttachKey(ctx context.Context, q querier, parentOID uint32) (attachKey, error) {
 	var partstrat, keydef, parentLiteral string
 	var parentIsPartition bool
@@ -80,16 +80,18 @@ func catalogStrategy(partstrat string) statement.PartitionStrategy {
 }
 
 // attachKeyColumnsSQL lists the key columns in key order: the column's name
-// (empty for an expression), the type its bound values take, as format_type
-// prints it (the column's type and typmod, or the operator class's input
-// type for an expression), whether that type is a pseudo-type, composite,
-// or collatable, whether the key's collation is nondeterministic, whether
-// the key may be relabeled to its operator class's input type (always for
-// an expression, which has no attribute type), and the operator class's
-// family and input type.
+// (empty for an expression), the type its bound values take, by OID and as
+// format_type prints it (the column's type and typmod, or the operator
+// class's input type for an expression), whether that type is a domain, a
+// pseudo-type, composite, or collatable, whether the key's collation is
+// nondeterministic, whether the key may be relabeled to its operator
+// class's input type (always for an expression, which has no attribute
+// type), and the operator class's family and input type.
 const attachKeyColumnsSQL = `SELECT k.attnum::pg_catalog.int4,
 		       COALESCE(a.attname::pg_catalog.text, ''),
+		       t.oid,
 		       pg_catalog.format_type(t.oid, a.atttypmod),
+		       t.typtype OPERATOR(pg_catalog.=) 'd',
 		       t.typtype OPERATOR(pg_catalog.=) 'p',
 		       t.typtype OPERATOR(pg_catalog.=) 'c',
 		       t.typcollation OPERATOR(pg_catalog.<>) 0,
@@ -111,9 +113,14 @@ const attachKeyColumnsSQL = `SELECT k.attnum::pg_catalog.int4,
 		 ORDER BY k.n`
 
 type attachKeyColumnRow struct {
-	attnum           int32
-	name             string
-	typeSQL          string
+	attnum  int32
+	name    string
+	typeOID uint32
+	typeSQL string
+	domain  bool
+	// baseTypeSQL is the domain's base type, as format_type printed it, and
+	// typeSQL for a type that is not a domain.
+	baseTypeSQL      string
 	pseudo           bool
 	composite        bool
 	collatable       bool
@@ -130,7 +137,7 @@ func readAttachKeyColumns(ctx context.Context, q querier, parentOID uint32, stra
 	}
 	collected, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (attachKeyColumnRow, error) {
 		var c attachKeyColumnRow
-		err := r.Scan(&c.attnum, &c.name, &c.typeSQL, &c.pseudo, &c.composite, &c.collatable, &c.nondeterministic, &c.relabeled, &c.opfamily, &c.opcintype)
+		err := r.Scan(&c.attnum, &c.name, &c.typeOID, &c.typeSQL, &c.domain, &c.pseudo, &c.composite, &c.collatable, &c.nondeterministic, &c.relabeled, &c.opfamily, &c.opcintype)
 		return c, err
 	})
 	if err != nil {
@@ -142,6 +149,15 @@ func readAttachKeyColumns(ctx context.Context, q querier, parentOID uint32, stra
 	}
 	columns := make([]attachKeyColumn, 0, len(collected))
 	for i, row := range collected {
+		row.baseTypeSQL = row.typeSQL
+		if row.domain {
+			base, err := readKeyDomainBase(ctx, q, row.typeOID)
+			if err != nil {
+				return nil, fmt.Errorf("partition key column %d of table %d: %w", i+1, parentOID, err)
+			}
+			row.baseTypeSQL = base.typeSQL
+			row.composite = base.composite
+		}
 		col, err := attachKeyColumnFrom(row, elems[i])
 		if err != nil {
 			return nil, fmt.Errorf("partition key column %d of table %d: %w", i+1, parentOID, err)
@@ -169,10 +185,11 @@ func attachKeyColumnFrom(row attachKeyColumnRow, elem statement.PartitionKeyElem
 	}
 	// The parser reads IS NULL on a composite value as a test of every
 	// field, and the server's partition constraint tests the value itself.
+	// A domain over a composite type is a row value too.
 	if row.composite {
-		return attachKeyColumn{}, fmt.Errorf("%w: the key has a composite type", errAttachBoundUnprovable)
+		return attachKeyColumn{}, fmt.Errorf("%w: the key has a composite type, or a domain over one", errAttachBoundUnprovable)
 	}
-	col := attachKeyColumn{typeSQL: row.typeSQL, collatable: row.collatable, relabeled: row.relabeled}
+	col := attachKeyColumn{typeSQL: row.baseTypeSQL, keyTypeSQL: row.typeSQL, collatable: row.collatable, relabeled: row.relabeled}
 	switch {
 	case row.attnum > 0 && elem.Column == row.name:
 		col.expr = pgx.Identifier{row.name}.Sanitize()
@@ -307,7 +324,8 @@ const quoteLiteralsSQL = `SELECT pg_catalog.quote_literal(v)
 		 ORDER BY n`
 
 // resolveValues renders each constant as CAST(<quoted> AS <type>) for the
-// key column at the same position, with the server quoting the text.
+// key column at the same position, with the server quoting the text, and
+// has the server cast it to the key's own type, a domain included.
 func resolveValues(ctx context.Context, q querier, columns []attachKeyColumn, datums []statement.BoundDatum) ([]boundValue, error) {
 	var texts []string
 	for _, d := range datums {
@@ -329,34 +347,45 @@ func resolveValues(ctx context.Context, q querier, columns []attachKeyColumn, da
 		}
 	}
 	values := make([]boundValue, len(datums))
-	literals := make([]string, 0, len(texts))
+	keyLiterals := make([]string, 0, len(texts))
 	next := 0
 	for i, d := range datums {
 		values[i] = boundValue{kind: d.Kind}
 		if d.Kind == statement.BoundValue {
 			values[i].literal = "CAST(" + quoted[next] + " AS " + columns[i].typeSQL + ")"
-			literals = append(literals, values[i].literal)
+			keyLiterals = append(keyLiterals, "CAST("+quoted[next]+" AS "+columns[i].keyTypeSQL+")")
 			next++
 		}
 	}
-	if err := castBoundValues(ctx, q, literals); err != nil {
+	if err := castBoundValues(ctx, q, keyLiterals); err != nil {
 		return nil, err
 	}
 	return values, nil
 }
 
 // castBoundValues has the server cast each of the bound's values to its key
-// column's type, so a value the type rejects, such as an impossible date,
-// is refused here for every strategy rather than later in a proof's
-// ADD CONSTRAINT. The statement carries that value, so no rerun clears it.
+// column's own type, so a value the type rejects, such as an impossible
+// date, or a value a domain's CHECK rejects, is refused here for every
+// strategy rather than later in a proof's ADD CONSTRAINT or the ATTACH. The
+// statement carries that value, so no rerun clears it. The casts are the
+// query's own output columns: a domain's constraints are checked only when
+// its coercion is evaluated, and the server skips evaluating a subquery's
+// column nothing reads.
 func castBoundValues(ctx context.Context, q querier, literals []string) error {
 	if len(literals) == 0 {
 		return nil
 	}
-	var cast bool
-	err := q.QueryRow(ctx, "SELECT true FROM (SELECT "+strings.Join(literals, ", ")+") AS bound_values").Scan(&cast)
-	if pgErr, ok := errors.AsType[*pgconn.PgError](err); ok && pgErr.Code[:2] == sqlstateClassDataException {
+	rows, err := q.Query(ctx, "SELECT "+strings.Join(literals, ", "))
+	if err == nil {
+		rows.Close()
+		err = rows.Err()
+	}
+	pgErr, isPgErr := errors.AsType[*pgconn.PgError](err)
+	if isPgErr && pgErr.Code[:2] == sqlstateClassDataException {
 		return fmt.Errorf("%w: a value of the bound does not fit the key's type: %w", errAttachBoundUnprovable, err)
+	}
+	if isPgErr && pgErr.Code[:2] == sqlstateClassIntegrityConstraint {
+		return fmt.Errorf("%w: a value of the bound breaks a constraint of the key's domain: %w", errAttachBoundUnprovable, err)
 	}
 	if err != nil {
 		return fmt.Errorf("cast the bound's values to the key's types: %w", err)

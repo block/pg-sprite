@@ -158,7 +158,17 @@ func TestRunnerRefusesConversionDriftDuringVerifyWithTheCopyCause(t *testing.T) 
 	assert.ErrorIs(t, err, schemachange.ErrInvariantViolation)
 	assert.ErrorIs(t, err, checksum.ErrConversionDrift)
 	assert.Equal(t, copier.RefusalCause(""), copier.RefusalCauseOf(err), "the copier saw no drift: every chunk ran before the change")
-	assert.Equal(t, checkpoint.PhaseVerifying, f.inspectRow(t, "orders").Phase, "the refusal is not a data fault; the row stays for a resume")
+	row := f.inspectRow(t, "orders")
+	assert.Equal(t, checkpoint.PhaseVerifying, row.Phase, "the refusal is not a data fault; the row stays for a resume")
+	standing, ok := errors.AsType[*schemachange.StandingRunError](err)
+	require.True(t, ok, "the mid-run refusal names what the stopped run leaves: %v", err)
+	assert.Equal(t, schemachange.StandingRunError{
+		Schema: f.schema,
+		Table:  "orders",
+		Shadow: row.ShadowTable,
+		Hold:   schemachange.HoldWriteFence,
+		Phase:  checkpoint.PhaseVerifying,
+	}, *standing, "a run that blocked writes leaves its fence, not a slot")
 
 	f.exec(t, `DROP OPERATOR %s.* (integer, integer)`)
 	f.exec(t, `DROP FUNCTION %s.times_zero(integer, integer)`)

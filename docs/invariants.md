@@ -905,7 +905,15 @@ and flush transaction, the gate, the inspections, each cutover attempt, and the 
 and refuses one not shorter than half those steps' `statement_timeout` before anything is read, so a
 lowered budget bounds the old-table drop as it bounds the swap
 (`TestCopySwapLockTimeoutReachesEveryStep`,
-`TestCopyAndSwapOldTableDropGivesWayWithinTheRunsLockTimeout`); in `pkg/copier` and `pkg/checksum`, every statement on the caller's
+`TestCopyAndSwapOldTableDropGivesWayWithinTheRunsLockTimeout`); `pg-sprite discard` hands its
+`--lock-timeout` to the `Runner` as `RunOptions.Shadow.LockTimeout`, the bound of each of
+`Discard`'s and `DiscardGone`'s `ACCESS EXCLUSIVE` drops — the shadow drop and the write fence
+removal, recorded or left without a row — and refuses one not shorter than their
+`statement_timeout` before anything dials (`TestDiscardLockTimeoutReachesTheDrops`,
+`TestDiscardRefusesALockTimeoutNoShorterThanTheStatementTimeout`,
+`TestDiscardShadowDropGivesWayWithinItsLockTimeout`,
+`TestDiscardFenceRemovalGivesWayWithinItsLockTimeout`,
+`TestDiscardOfAnUnrecordedFenceGivesWayWithinItsLockTimeout`); in `pkg/copier` and `pkg/checksum`, every statement on the caller's
 pool — chunk copy, resume clear, progress measurement, chunk cut, digest, repair — runs inside a
 transaction that sets its own `lock_timeout` and `statement_timeout` before reading, so a pool
 built without `pkg/dbconn`'s session defaults still bounds every lock wait (a cut queued behind
@@ -920,10 +928,19 @@ disturb: `Tracker.Progress` reads the build's progress on that session detached 
 observer's context and under its own deadline, set above `pkg/dbconn`'s default
 `statement_timeout` so a slow read ends server-side with the session intact, because a context
 that ends mid-query closes the connection; `Tracker.CancelBuild` signals the same way.
+The online attach's index step hands the run's tracker to each concurrent build it starts, the
+plain index builds of `pkg/executor/attach_index.go` and the key builds of the leaf key step it
+reuses (`ensureLeafKeyExcept`), so a host driving `AttachPartitionOnlineAsStep` reads the build's
+progress and stops it with `Tracker.CancelBuild`; the stopped run fails with the build's invalid
+index, which a rerun removes under proof and builds again
+(`TestAttachPartitionOnlineReportsAndCancelsAPlainIndexBuildOnTheTracker`,
+`TestAttachPartitionOnlineReportsAndCancelsAKeyIndexBuildOnTheTracker`).
 *Enforced:* `pkg/progress` (`Tracker.Progress`, `progressReadTimeout`;
 `TestProgressRunsTheBuildReadDetachedFromTheObserver`,
 `TestProgressBuildReadDeadlineOutlastsTheServerStatementTimeout`, and
 `TestProgressReadCancelledMidQueryLeavesTheVerdictSessionUsable` in `pkg/executor`);
+`pkg/executor/attach_index.go` (`ensureAttachPlainIndex`) and `pkg/executor/partitioned_key_leaf.go`
+(`buildLeafKeyIndex`) hand the online attach's tracker to its concurrent builds;
 `pkg/executor` `BuildPartitionedIndex` runs every step except a partition's concurrent build in
 its own transaction and refuses the step when the session's `lock_timeout` or `statement_timeout`
 is 0. Its `ALTER INDEX ... ATTACH PARTITION` holds `ACCESS EXCLUSIVE` on the partition's index
@@ -983,7 +1000,26 @@ to another pass (it would validate that leaf under the locks), for a bounded num
 `TestAddPartitionedForeignKeyRunsOutOfPasses`), and after the statement the step
 reads back that every leaf's adopted foreign key is the one its leaf step validated, under the
 same OID, rolling back with an invariant violation otherwise
-(`TestAddPartitionedForeignKeyParentStepLocks`, `TestAddPartitionedForeignKeyParentStepFailsClosed`).
+(`TestAddPartitionedForeignKeyParentStepLocks`, `TestAddPartitionedForeignKeyParentStepFailsClosed`);
+the proof and the read-back read every leaf in a fixed number of statements, so the window under
+those locks does not grow in statements with the number of partitions
+(`TestAddPartitionedForeignKeyParentStepRoundTrips`), and a step the server cancels to break a
+deadlock rolls back as `partitioned-foreign-key-deadlocked`, which a rerun gets past
+(`TestAddPartitionedForeignKeyParentStepDeadlock`).
+The online attach's proof and constraint steps hold `ACCESS EXCLUSIVE` on one table only for three
+catalog-only statements, each in a brief transaction under the pool's `lock_timeout` and
+`statement_timeout` and each requested only after the wait outside the lock queue above: a proof's
+or the `NOT NULL` helper's `ADD CONSTRAINT ... CHECK ... NOT VALID`, which scans nothing
+(`pkg/executor/attach_proof.go`), each column's `SET NOT NULL`, which runs only once the validated
+helper proves the column holds no `NULL`, so it skips its scan
+(`pkg/executor/attach_constraints.go`), and the `DROP CONSTRAINT` of a proof or the helper
+(`pkg/executor/attach_proof_drop.go`, which `DropAttachLeftovers` in
+`pkg/executor/attach_leftovers.go` drops through too); the scan is the `VALIDATE CONSTRAINT`'s, under
+`SHARE UPDATE EXCLUSIVE` and the caller's `ValidateBudget`
+(`TestEnsureAttachProofAddStopsOnItsLockBudget`, `TestEnsureAttachProofWaitsOutALongReaderBeforeItsAdd`,
+`TestEnsureAttachProofValidateStoppedOnItsLockBudgetResumes`, `TestDropAttachProofWaitsOutALongReader`,
+`TestEnsureAttachConstraintsWaitsOutALongReaderBeforeSetNotNull`,
+`TestEnsureAttachConstraintsValidatesOneHelperForThreeNotNullColumns`).
 A commit on a server that waits for synchronous standbys holds the step's locks until a standby
 confirms it. PostgreSQL turns `statement_timeout` off before it finishes the transaction, so no
 server timeout ends the wait; a cancel ends it, but only after the commit is durable on the primary,
@@ -1282,7 +1318,8 @@ table between the read and the change's commit
 table since dropped refuses a create at the name
 (`TestRunReviewedCreateWithRowSecurityRefusesOverAStoppedRunOnADroppedTable`); and `AdmitStoppedRun`,
 `AdmitPlanStoppedRun`, and `AdmitRowSecurityStoppedRun` in the dry runs, which end in the
-refusal the apply gives. The row security executors read no row themselves: a host reaches them
+refusal the apply gives, beside `ResumesStoppedRun`, which reads the same row to plan the resume
+of the stopped statement and runs nothing. The row security executors read no row themselves: a host reaches them
 through the migrate doors. `ALTER TYPE ... ADD VALUE` is exempt: it locks no table and changes
 nothing in a table's model; and so is a reviewed plan's blocking drop of a partitioned table's
 index, since no copy-and-swap run can stop on a partitioned table.
@@ -1303,7 +1340,8 @@ it was handed, so a row of another source shape is `resume-row-mismatch` before 
 written (refuses-a-row-of-another-source-shape test). The `Runner` reads the row
 through `Store.Inspect` before it knows the statement, and holds a `copying`, `catching_up`,
 `reconciling`, or `verifying` row against the shadow `InspectShadow` re-derives — shadow name, both fingerprints, and the
-JSON-encoded proof the row carries (`resume-row-mismatch` otherwise, except that a row whose shadow fingerprint matches and
+JSON-encoded proof the row carries (`resume-row-mismatch` otherwise, wrapping a `StandingRunError` once the row's shadow name
+is the derived one, as `copy-conversion-drift` for a proof that differs in its conversion fingerprint alone does, except that a row whose shadow fingerprint matches and
 whose source fingerprint, or source relation or source fidelity snapshot alone, differs is `resume-source-changed`: the source was changed under
 the stopped run, the environment's doing rather than the row's, and the refusal wraps a `StandingRunError` naming the shadow,
 the fence or slot and publication, and the row the run leaves for a restart or `Runner.Discard`;
@@ -1363,6 +1401,7 @@ attempt to reuse — and drops a slot the server created but did not describe us
 sessions of one database on one cluster, by `IDENTIFY_SYSTEM` against `pg_control_system()`,
 before any slot command or `START_REPLICATION`; `DropSlot` waits for a holder under the
 caller's context alone, reports a cut-off wait as an error and never as a drop, reports a drop only once the catalog no longer shows the slot,
+reading the catalog on the pool once more when that read fails and judging a drop the server ran whose replication connection then fails to close by the same read, so a slot the catalog no longer shows has its publication dropped as after a clean drop and the close's error returned as `ErrSlotDroppedConnectionNotClosed` (`TestDropSlotWhoseConnectionFailsToCloseDropsThePublicationToo`, `TestDropSlotConfirmsOnAFreshReadWhenTheFirstConfirmingReadFails`, `TestDropSlotWhoseConnectionFailsToCloseConfirmsOnAFreshRead`), while a refused drop or one whose wait the caller's context ended never carries it (`TestDropIdleSlotOfAHeldSlotWhoseConnectionFailsToCloseLeavesBoth`, `TestDropSlotEndedByItsContextWhoseConnectionFailsToCloseIsNotADrop`),
 drops only a slot `InspectSlot` reads as `Own` (the one ownership rule the drop and resume share; any read error refuses the drop, so the drop needs every function the inspection runs — `TestDropSlotRefusedWhenTheOwnershipReadFails`),
 drops only a publication of the shape `CreateSlot` makes, reports a publication it refuses or
 fails to drop once the slot is gone as `ErrSlotDroppedPublicationLeft` joined with the
@@ -1404,7 +1443,12 @@ the first failure and names the slot in `Failed`, a slot the drop took before it
 was refused listed in `Dropped` too
 (`TestReapOrphanSlotsReportsASlotDroppedBeforeItsPublicationWasRefused`) and a slot whose drop
 failed before it was gone never listed there
-(`TestReapOrphanSlotsWhoseDropFailsBeforeTheSlotIsGoneListsNothingDropped`); a database whose checkpoint table does not
+(`TestReapOrphanSlotsWhoseDropFailsBeforeTheSlotIsGoneListsNothingDropped`); a drop whose
+replication connection fails to close is listed in `Dropped`, publication dropped, with the
+close's error on `Unclosed`, and the pass goes on
+(`TestReapOrphanSlotsCarriesADropWhoseConnectionFailsToCloseOnToThePublication`), unless the
+catalog still shows a slot of the name, which stops the pass at it in `Failed` alone
+(`TestReapOrphanSlotsStopsAtASlotTheCatalogStillShowsAfterAFailedClose`); a database whose checkpoint table does not
 exist is refused with `ErrTableMissing` rather than read as all orphans; two reapers over one
 database take turns at each slot, the one that waited finding the slot gone;
 `Store.PreviewOrphanSlots` sorts the same reads by the same rule under no lock and drops
@@ -1795,9 +1839,32 @@ adopt by — which is the one its leaf step recorded, refusing a leaf changed si
 `partitioned-foreign-key-leaf-changed`, which a rerun gets past; when the change is a foreign key the
 parent could adopt whose `ON DELETE` column list is not the requested one, the rerun refuses it as
 `partitioned-foreign-key-conflict` before any leaf step
-(`TestAddPartitionedForeignKeyParentStepFailsClosed`); a rerun reports the parent's foreign key
+(`TestAddPartitionedForeignKeyParentStepFailsClosed`); the proof and the read-back read every leaf
+in a fixed number of statements, so the statements under the tree's lock do not grow with the
+number of partitions (`TestAddPartitionedForeignKeyParentStepRoundTrips`); a rerun reports the parent's foreign key
 done only when every partition carries one it adopted
 (`TestRequireAdoptedFKEverywhereRefusesAPartitionTheParentsDidNotAdopt`).
+The online attach's proof and constraint steps (`pkg/executor/attach_proof.go`,
+`pkg/executor/attach_proof_drop.go`, and `pkg/executor/attach_constraints.go`, unexported) name a
+table and a constraint in every `ADD`, `VALIDATE`, `SET NOT NULL`, and `DROP`, and in the
+transaction that runs each one they lock the table `SHARE UPDATE EXCLUSIVE`, ahead of the
+statement's own lock, and prove under it that its name still resolves to the plain table the run resolved
+(`lockAndProveAttachProofTable`) and decide again from the constraint under the name
+(`readAttachProof`, `decideAttachProof`): a `CHECK` the step decided on must keep its OID and state,
+the `NOT NULL` helper must still be validated before a `SET NOT NULL`, and a name held by a
+constraint that is not that `CHECK` — for a parent's `CHECK` or the helper, one of another
+expression — is refused as `attach-partition-proof-name-taken` and left as it is; the constraint
+step also proves the parent is still a partitioned table before and after it runs
+(`TestEnsureAttachProofRefusesATableRenamedSinceItWasResolved`,
+`TestEnsureAttachProofRefusesACheckChangedBeforeItsValidate`,
+`TestEnsureAttachProofTakesACheckThatLandedBeforeItsAdd`, `TestSetAttachNotNullRefusesAMissingHelper`,
+`TestEnsureAttachConstraintsRefusesAnotherCheckUnderTheHelpersName`,
+`TestEnsureAttachConstraintsRefusesAParentThatIsGone`,
+`TestDropAttachProofRefusesANameHeldByAnotherConstraint`). `DropAttachLeftovers`
+(`pkg/executor/attach_leftovers.go`) drops only a `CHECK` the host was shown by `AttachLeftovers`
+for the same statement that a list read under the parent's advisory lock still takes for the
+attach's, through the same drop, and refuses one whose name another constraint now holds
+(`TestDropAttachLeftoversRefusesACheckUnderTheHelpersNameItDidNotAdd`).
 *Source:* adversarial review of the optimistic front door.
 
 ### ST-8 — A desired schema's statements carry execution order in the proof
@@ -1931,7 +1998,7 @@ the create-name checks), because deriving a plan needs `CREATE` on the database.
 *Enforced:* `pkg/migrate` (`RunDesired` → `verifyConverged`; for a file that declares row
 security, `RunDesiredWithRowSecurity` → `verifyRowSecurityConverged`, whose fresh plan
 includes the row security; for an enum type file, `RunDesiredEnumType` → `executePlan` →
-`verifyConverged`, whose fresh plan reads the type again). Tests: `TestRunDesired`,
+`verifyConverged`, whose fresh plan reads the type again and must keep no label the reviewed plan did not). Tests: `TestRunDesired`,
 `TestRunDesiredFailsWhenTheTableStillDiffersAfterTheLastCommit`,
 `TestRunDesiredFailsWhenTheConvergenceReplanCannotBeBuilt`,
 `TestRunDesiredWithRowSecurityFailsWhenThePoliciesChangeDuringTheRun`,
@@ -2202,8 +2269,8 @@ Each refusal is a preflight **error with a stated reason** — never a warning, 
   its converged-table return), and the CLI's dry run all apply to the resolved table,
   `ErrAllowDestructiveNeedsFingerprint`; `ErrForceNotSupported`,
   `ErrAcceptBlockingNotSupported`, `ErrAllowDestructiveNotSupported`, `ErrRestartNotSupported`,
-  `ErrBlockWritesNotSupported`; `ErrForceMismatch`, `ErrAcceptBlockingMismatch`,
-  `ErrAllowDestructiveMismatch`, `ErrRestartMismatch`, `ErrBlockWritesMismatch`, each the
+  `ErrBlockWritesNotSupported`, `ErrAcceptDefaultWriteWindowNotSupported`; `ErrForceMismatch`, `ErrAcceptBlockingMismatch`,
+  `ErrAllowDestructiveMismatch`, `ErrRestartMismatch`, `ErrBlockWritesMismatch`, `ErrAcceptDefaultWriteWindowMismatch`, each the
   `Unwrap` of an `AcknowledgementMismatchError` through `mismatchErr`;
   `TestEveryAcknowledgementKindUnwrapsToItsOwnMismatchSentinel`), `pkg/planner` (`DestructiveOpKinds`), `internal/cli`
   (`validateInput`). *Test obligation:* `TestIrreversibleOperationRegistryIsComplete` for the

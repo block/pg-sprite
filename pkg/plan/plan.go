@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"hash"
+	"time"
 
 	"github.com/block/pg-sprite/pkg/executor"
 	"github.com/block/pg-sprite/pkg/planner"
@@ -106,7 +107,20 @@ import (
 // desired enum type file carries when the schema lacks the type.
 // Version 45 added the dependent-rule reason and the dependent_rules
 // decision field.
-const FormatVersion = 45
+// Version 46 added the statement-level resumes field, which the statement
+// of a stopped copy-and-swap run carries with the copy-and-swap route and
+// backend in place of the route against the table's current shape.
+// Version 47 added the enum-label-kept advisory kind and the advisory-level
+// label field, which a plan for a desired enum type file carries for each
+// live label the file no longer lists, in place of the enum-value-removed
+// refusal, and made the advisory-level index field present only on the
+// invalid-index kinds.
+// Version 48 added the live_type decision field, the column's type before an
+// ALTER COLUMN TYPE, and the column decision field, the column a
+// not-null-without-default refusal adds.
+// Version 49 added the tablespace-not-found and tablespace-create-denied
+// planner reasons, and keys a planner refusal's class on its reasons.
+const FormatVersion = 49
 
 // Source identifies which front door derived the plan.
 type Source string
@@ -302,7 +316,42 @@ type Statement struct {
 	// rewrite-required. Explanatory, so it is excluded from the
 	// fingerprint.
 	Guidance suggest.Guidance `json:"guidance,omitempty"`
+	// Resumes is present when the statement is the one a copy-and-swap run
+	// stopped on the table records, which a run resumes through
+	// copy-and-swap whatever the statement routes to against the table's
+	// current shape (ResumeStoppedRun). Explanatory, so it is excluded from
+	// the fingerprint; the route and backend it sets are not.
+	Resumes *Resume `json:"resumes,omitempty"`
 }
+
+// Resume is the stopped copy-and-swap run a statement resumes.
+type Resume struct {
+	// Phase is the phase the run stopped in, by the checkpoint's stable
+	// phase name (copying, catching_up, reconciling, verifying, or
+	// cutover). The run reads its row again under the table's lock and
+	// carries on from the phase it finds then.
+	Phase string `json:"phase"`
+	// Mode is how the stopped run handled the table's writes, which a
+	// resume must match: offline, blocking them, or live, streaming them
+	// through a replication slot. Absent when the row records neither.
+	Mode ResumeMode `json:"mode,omitempty"`
+	// LastSaved is when the stopped run last saved its row, which says how
+	// long ago it stopped.
+	LastSaved time.Time `json:"last_saved"`
+}
+
+// ResumeMode is how a stopped copy-and-swap run handled the table's
+// writes.
+type ResumeMode string
+
+const (
+	// ResumeOffline is a run that blocked the table's writes
+	// (--block-writes); only an offline run resumes it.
+	ResumeOffline ResumeMode = "offline"
+	// ResumeLive is a run that streamed the table's writes through a
+	// replication slot; only a live run resumes it.
+	ResumeLive ResumeMode = "live"
+)
 
 // Report is the dry-run plan for one change against one table.
 type Report struct {
@@ -366,9 +415,11 @@ type Report struct {
 	// Statements is the ordered plan; empty means there is nothing to do.
 	Statements []Statement `json:"statements"`
 	// Advisories are the typed observations the diff made about the live
-	// table that produced no statement (schemadiff.Advisory): the invalid
-	// indexes it saw and declined to drop. Present only on a diff-source
-	// plan whose table exists, and only when there is something to report.
+	// table or enum type that produced no statement (schemadiff.Advisory):
+	// the invalid indexes it saw and declined to drop, and the enum labels
+	// the file no longer lists, which PostgreSQL cannot drop. Present only on
+	// a diff-source plan whose table or type exists, and only when there is
+	// something to report.
 	// Advisory, not executable — the change list and the destructive gate
 	// are unaffected, and an empty Statements with an advisory present
 	// means the table is not clean even though there is nothing to run.
@@ -595,6 +646,40 @@ func RouteOnlineAttach(report *Report) error {
 	return nil
 }
 
+// ResumeStoppedRun marks the one statement of an alter-source report as
+// the statement of the copy-and-swap run stopped on the report's table,
+// which the run resumes in place of the route the router chose against the
+// table's current shape: a run stopped after its swap committed has already
+// put the statement's shape live, so the statement may route elsewhere.
+// The statement carries the copy-and-swap route and backend, executes,
+// and carries resume as Resumes; the planner's decisions stay as they
+// classified the current shape, without a safer sequence, since nothing
+// native runs, and every refusal and execution field is cleared.
+// The report executes. A report of any other length is a contract
+// violation: only the imperative dry run plans one statement a stopped run
+// can record.
+func ResumeStoppedRun(report *Report, resume Resume) error {
+	if len(report.Statements) != 1 {
+		return fmt.Errorf("resume stopped copy-and-swap run: %d planned statements, want 1", len(report.Statements))
+	}
+	st := &report.Statements[0]
+	st.Route = planner.RouteCopyAndSwap
+	st.Backend = router.BackendCopyAndSwap
+	st.Disposition = router.DispositionExecute
+	st.Reason, st.Class, st.Owner = "", "", ""
+	st.BlockingPassthroughEligible = nil
+	st.Cause = ""
+	st.RefusalCause = ""
+	st.ExecSQL = nil
+	st.Execution = ""
+	st.Guidance = ""
+	withdrawSaferAdvice(st)
+	st.Resumes = &resume
+	report.Disposition = router.DispositionExecute
+	report.Reason, report.Class, report.Owner = "", "", ""
+	return nil
+}
+
 // allExecute reports whether every statement executes.
 func allExecute(statements []Statement) bool {
 	for _, st := range statements {
@@ -814,7 +899,7 @@ func FromRouted(rs router.Statement) (Statement, error) {
 		// own; stamp the same typed reason the run path's refusal verdict
 		// reports, so a dry-run report and a run receipt for the same
 		// statement match on the typed field alone.
-		r := RouteRefusal()
+		r := RoutedRefusal(rs.Decisions)
 		st.Reason, st.Class, st.Owner = r.Reason(), r.Class(), r.Owner()
 		st.BlockingPassthroughEligible = new(verdict.AcceptedBlockingEligible(r))
 	}

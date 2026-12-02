@@ -11,13 +11,15 @@ import (
 	"github.com/block/pg-sprite/pkg/checkpoint"
 )
 
-// A run the cutover gate stops on a changed table keeps its refusal, cause
-// and wrappers alike, and carries what the row says the run leaves; a
-// refusal the run can be resumed past carries nothing more.
-func TestWithStandingRunNamesWhatADriftStopLeaves(t *testing.T) {
+// A run the cutover gate stops on a changed table, a run stopped on a
+// catalog changed under its conversions, and a live resume refused on its
+// slot's reading keep their refusal, cause and wrappers alike, and carry
+// what the row says the run leaves; a slot of the derived name that is not
+// the route's is not the row's hold, and carries nothing more.
+func TestWithStandingRunNamesWhatAStoppedRunLeaves(t *testing.T) {
 	cp := checkpoint.Checkpoint{Schema: "public", Table: "c200", ShadowTable: "_pgsprite_c200_new",
 		SlotName: "pgsprite_c200", PublicationName: "pgsprite_c200", Phase: checkpoint.PhaseVerifying}
-	for _, cause := range []RefusalCause{CauseSchemaDrift, CauseFidelityDrift} {
+	for _, cause := range []RefusalCause{CauseSchemaDrift, CauseFidelityDrift, CauseCopyConversionDrift, CauseResumeSlotHeld, CauseResumeSlotBacklog} {
 		gate := fmt.Errorf("gate: %w", refuse(cause, nil, "source public.c200 changed"))
 		err := withStandingRun(gate, cp)
 		assert.Equal(t, cause, RefusalCauseOf(err))
@@ -28,8 +30,8 @@ func TestWithStandingRunNamesWhatADriftStopLeaves(t *testing.T) {
 			Slot: "pgsprite_c200", Publication: "pgsprite_c200", Phase: checkpoint.PhaseVerifying}, *standing)
 	}
 
-	held := refuse(CauseResumeSlotHeld, nil, "slot pgsprite_c200 is held by backend 7")
-	assert.Same(t, held, withStandingRun(held, cp))
+	foreign := refuse(CauseResumeSlotForeign, nil, "the slot of the derived name is not this route's")
+	assert.Same(t, foreign, withStandingRun(foreign, cp))
 }
 
 // The leftovers name the hold the run's kind keeps: a live run's slot,

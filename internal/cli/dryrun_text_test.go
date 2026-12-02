@@ -228,7 +228,7 @@ func TestDryRunTextCopyAndSwapExecutes(t *testing.T) {
 	}))
 	text := out.String()
 	flat := strings.Join(strings.Fields(text), " ")
-	assert.Contains(t, text, "note[type-rewrite]:\n  alter column type — converting or checking every row for the column's\n  type forces a full")
+	assert.Contains(t, text, "note[type-rewrite]:\n  alter column type — the column's new type forces a full table rewrite,\n  or a rebuild of every index on the column")
 	assert.Contains(t, text, "note:\n  pg-sprite will run it as a copy-and-swap: build a shadow table")
 	assert.Contains(t, flat, "this dry run ran the route's preflight under this command's flags", "the note says the route's preflight ran here")
 	assert.NotContains(t, flat, "is not part of this dry run")
@@ -1161,6 +1161,59 @@ func TestDryRunTextColumnLimitRefusal(t *testing.T) {
 	assert.NotContains(t, text, "knows no safe path")
 }
 
+// A SET TABLESPACE refused because the role holds no CREATE on the
+// tablespace carries reason insufficient-privileges, yet its refusal
+// sentence is the planner decision's, naming the operation, with the help
+// that clears it.
+func TestDryRunTextTablespaceCreateDeniedRefusal(t *testing.T) {
+	report := plan.NewReport(plan.SourceAlter)
+	report.Schema, report.Table, report.ServerVersion = "app", "events", "16.10"
+	report.Disposition = router.DispositionRefuse
+	report.Statements = append(report.Statements, plan.Statement{
+		SQL:         "ALTER TABLE app.events SET TABLESPACE archive",
+		Route:       planner.RouteRefuse,
+		Disposition: router.DispositionRefuse,
+		Reason:      verdict.ReasonInsufficientPrivileges,
+		Class:       verdict.ClassEnvironmental,
+		Decisions: []planner.Decision{
+			{Operation: "SET TABLESPACE archive", Route: planner.RouteRefuse, Reason: planner.ReasonTablespaceCreateDenied},
+		},
+	})
+
+	var out strings.Builder
+	require.NoError(t, writeDryRunText(&out, palette{}, report))
+	text := strings.Join(strings.Fields(out.String()), " ")
+	assert.Contains(t, text, `error[insufficient-privileges]: refused — SET TABLESPACE archive names a tablespace the connected role holds no CREATE privilege on, and PostgreSQL refuses it`)
+	assert.Contains(t, text, "help: "+planner.TablespaceCreateDeniedHelp)
+	assert.Contains(t, text, onlineDDLReferenceURL+"#tablespace-create-denied")
+}
+
+// A SET TABLESPACE on a partitioned parent naming a tablespace the server
+// does not have is refused with its cause, the way to clear it, and the
+// reference entry, like the denied grant above.
+func TestDryRunTextTablespaceNotFoundRefusal(t *testing.T) {
+	report := plan.NewReport(plan.SourceAlter)
+	report.Schema, report.Table, report.ServerVersion = "app", "events", "16.10"
+	report.Disposition = router.DispositionRefuse
+	report.Statements = append(report.Statements, plan.Statement{
+		SQL:         "ALTER TABLE app.events SET TABLESPACE archive",
+		Route:       planner.RouteRefuse,
+		Disposition: router.DispositionRefuse,
+		Reason:      verdict.ReasonUnsupportedStatement,
+		Class:       verdict.ClassEnvironmental,
+		Decisions: []planner.Decision{
+			{Operation: "SET TABLESPACE archive", Route: planner.RouteRefuse, Reason: planner.ReasonTablespaceNotFound},
+		},
+	})
+
+	var out strings.Builder
+	require.NoError(t, writeDryRunText(&out, palette{}, report))
+	text := strings.Join(strings.Fields(out.String()), " ")
+	assert.Contains(t, text, `error[unsupported-statement]: refused — SET TABLESPACE archive names a tablespace the server does not have, and PostgreSQL refuses it`)
+	assert.Contains(t, text, "help: "+planner.TablespaceNotFoundHelp)
+	assert.Contains(t, text, onlineDDLReferenceURL+"#tablespace-not-found")
+}
+
 // A change that runs is still warned of when a trigger's function reads
 // the column it drops, since PostgreSQL lets the drop break the trigger,
 // and a trigger whose function cannot be checked is noted.
@@ -1267,4 +1320,37 @@ func TestDryRunTextWarnsOfTheSubscriptionsAChangeStops(t *testing.T) {
 	text := strings.Join(strings.Fields(out.String()), " ")
 	assert.Contains(t, text, `warning: DROP COLUMN note — replication into this table from subscription "sub_orders" stops on the first change the publisher sends that the table can no longer take; drop the column on the publisher first, or take it out of the publication, then run the change here`)
 	assert.Contains(t, text, `note: ADD CONSTRAINT orders_kind_check CHECK — replication into this table from subscriptions "sub_orders", "sub_audit" stops at the first row the publisher sends that breaks the new rule; add the same rule on the publisher first, so it never sends a row that breaks it`)
+}
+
+// A retype whose copy-and-swap run stopped after its swap committed now
+// classifies as metadata-only against the swapped-in table, but the run
+// resumes the stopped copy-and-swap run instead. The report names the
+// resume and the phase, and leaves out the current shape's classification,
+// which describes a run that does not happen.
+func TestDryRunTextNamesTheResumeOfAStoppedRun(t *testing.T) {
+	r := plan.NewReport(plan.SourceAlter)
+	r.Schema, r.Table, r.ServerVersion = "public", "orders", "16.10"
+	r.Disposition = router.DispositionExecute
+	r.Statements = []plan.Statement{{
+		SQL:         `ALTER TABLE "orders" ALTER COLUMN "qty" TYPE bigint`,
+		Route:       planner.RouteNative,
+		Backend:     router.BackendNative,
+		Disposition: router.DispositionExecute,
+		Decisions: []planner.Decision{{
+			Operation: "ALTER COLUMN qty TYPE bigint",
+			Route:     planner.RouteNative,
+			Reason:    planner.ReasonMetadataOnly,
+		}},
+		ExecSQL:   []string{`ALTER TABLE "orders" ALTER COLUMN "qty" TYPE bigint`},
+		Execution: planner.ExecutionAutocommit,
+	}}
+	require.NoError(t, plan.ResumeStoppedRun(&r, plan.Resume{Phase: "cutover", Mode: plan.ResumeOffline}))
+
+	var out strings.Builder
+	require.NoError(t, writeDryRunTextWithCopySwapFlags(&out, palette{}, r, copySwapRunFlags{blockWrites: "public.orders"}))
+	text := strings.Join(strings.Fields(out.String()), " ")
+	assert.Contains(t, text, "pg-sprite will resume the copy-and-swap run of this statement stopped in phase cutover")
+	assert.NotContains(t, text, "will run it as a copy-and-swap")
+	assert.NotContains(t, text, "metadata-only")
+	assert.Contains(t, out.String(), "plan:\n  public.orders (PostgreSQL 16.10) — 1 statement, 1 step to run, 0 refused\n")
 }

@@ -101,6 +101,19 @@ type Options struct {
 	// needs Force or AcceptBlocking needs both. [RunDesired] rejects it.
 	AllowDestructive string
 
+	// AcceptDefaultWriteWindow is the typed acknowledgement that an online
+	// ATTACH PARTITION may refuse writes to the parent's DEFAULT partition
+	// inside the new bound, from when the attach adds the CHECK that
+	// excludes the bound from it until the attach commits. Without it an
+	// online attach on a parent with a DEFAULT partition is refused before
+	// anything is added. It must name the resolved schema-qualified
+	// partitioned table exactly; empty means that refusal stands. A value
+	// naming any other table returns [ErrAcceptDefaultWriteWindowMismatch],
+	// an [AcknowledgementMismatchError]. It changes nothing else, and Force,
+	// which runs the blocking ATTACH as written, takes no window to accept,
+	// so the two are mutually exclusive. [RunDesired] rejects it.
+	AcceptDefaultWriteWindow string
+
 	// MaxTableSizeBytes is the threshold above which a blind bounded
 	// attempt of the submitted form is refused, measured as the table's
 	// full on-disk footprint: heap, indexes, and TOAST, all partitions.
@@ -214,6 +227,9 @@ func (o Options) validate() error {
 	}
 	if o.Force != "" && o.AcceptBlocking != "" {
 		return errors.New("migrate: Options.Force and Options.AcceptBlocking are mutually exclusive; a statement reaches one routing decision and one acknowledgement names it")
+	}
+	if o.Force != "" && o.AcceptDefaultWriteWindow != "" {
+		return errors.New("migrate: Options.Force and Options.AcceptDefaultWriteWindow are mutually exclusive; the forced ATTACH runs as written and opens no DEFAULT partition write window to accept")
 	}
 	if o.CopySwap.Restart != "" && (o.Force != "" || o.AcceptBlocking != "") {
 		return errors.New("migrate: Options.CopySwap.Restart acknowledges a copy-and-swap run starting over, which Options.Force and Options.AcceptBlocking both route away from; name one acknowledgement")
@@ -372,6 +388,11 @@ func runStatement(ctx context.Context, pool *pgxpool.Pool, st statement.Statemen
 	}
 	if opts.AllowDestructive != "" {
 		if err := checkAllowDestructiveAck(qualified(st), opts.AllowDestructive); err != nil {
+			return verdict.Verdict{}, err
+		}
+	}
+	if opts.AcceptDefaultWriteWindow != "" {
+		if err := checkAcceptDefaultWriteWindowAck(st, opts.AcceptDefaultWriteWindow); err != nil {
 			return verdict.Verdict{}, err
 		}
 	}

@@ -142,9 +142,9 @@ matrix is [capabilities.md](docs/capabilities.md).
 
 | Exit | Meaning |
 |---|---|
-| 0 | Executed through an online-safe path, or a dry run, `diff`, or `pull` found nothing to refuse |
-| 1 | Failed: a PostgreSQL, operational, or usage error. A safer sequence that stopped partway keeps its committed steps, named in `executed_sql` |
-| 2 | Refused: no online-safe path. The verdict names the typed `reason` and `class`. A `migrate --desired` plan refused partway keeps the statements before it |
+| 0 | Executed through an online-safe path, or a dry run, `diff`, `pull`, or `lint` found nothing to refuse (`lint` warnings alone exit 0) |
+| 1 | Failed: a PostgreSQL, operational, or usage error, or an input file that is missing or does not parse. A safer sequence that stopped partway keeps its committed steps, named in `executed_sql` |
+| 2 | Refused: no online-safe path. The verdict names the typed `reason` and `class`; for `lint`, the report's error-severity findings name the statements. A `migrate --desired` plan refused partway keeps the statements before it |
 | 3 | Committed through the accepted-blocking passthrough, without an online-safety guarantee |
 
 Gate on non-zero. The full rules, including a lost `COMMIT` and library
@@ -170,6 +170,10 @@ make test        # full suite; integration tests need Docker
 make test-unit   # unit tests only
 make demo        # runnable tour of the CLI against a local PostgreSQL
 ```
+
+golangci-lint runs one lint at a time per machine, so a commit can pause while
+another lint run, such as one in a second worktree or your editor, finishes.
+Ctrl-C aborts the commit.
 
 Integration tests run against real PostgreSQL through testcontainers.
 [testing.md](docs/testing.md) covers the version matrix and the local database
