@@ -15,6 +15,10 @@ require (
 	github.com/moby/moby/client v0.6.3
 	github.com/pganalyze/pg_query_go/v6 v6.2.5
 	github.com/stretchr/testify v1.12.1
+	// The two testcontainers-go modules are pinned to an untagged commit that
+	// recreates a reaper being removed instead of failing the first container
+	// start with unexpected container status "removing". Move both to the first
+	// tagged release after v0.45.0.
 	github.com/testcontainers/testcontainers-go v0.45.1-0.20261109125418-f31e98d4ee9b
 	github.com/testcontainers/testcontainers-go/modules/postgres v0.45.1-0.20261109125418-f31e98d4ee9b
 	github.com/wasilibs/go-pgquery v0.0.0-20261127020734-be0bec80c2a1
