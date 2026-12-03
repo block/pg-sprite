@@ -1084,18 +1084,33 @@ connected then is ended as
 [Free the WAL](replication-slots.md#free-the-wal-resume-drop-the-slot-or-start-over) says.
 
 Dropping the shadow and taking the fence off each take an `ACCESS EXCLUSIVE`
-lock, which waits behind any reader or writer of that table, and the
-application's queries queue behind the wait. `--lock-timeout` (3s) bounds each
-such wait, the shadow drop of a run whose table is gone included, and must be
-shorter than the drops' 30s `statement_timeout`. It is the same flag as a
-copy-and-swap run's ([lock budget](copy-and-swap.md#lock-budget)), but the
-discard does not first wait outside the lock queue for a holder to leave, as the
-run's cutover does: the drop requests its lock at once, so the table's queries
-queue for as long as the budget lasts, and a larger `--lock-timeout` queues them
-longer. Keep it short on a busy table and run `discard` again instead. A drop
-that waits it out stops the discard with the server's lock-timeout error (SQLSTATE `55P03`) in `detail`: `stopped`
-with exit 1 when something was already dropped, a plain error with no report
-when nothing was. Run `discard` again once the long reader has finished.
+lock. `--lock-timeout` (3s) bounds each request, the shadow drop of a run whose table
+is gone included, and must be shorter than the drops' 30s `statement_timeout`.
+It is the same flag as a copy-and-swap run's
+([lock budget](copy-and-swap.md#lock-budget)). Taking the fence off locks the
+table itself, so, as the run's cutover does, the discard first waits outside
+the lock queue, for up to `--lock-timeout`, while a reader or writer holds the
+table, and requests the lock only once it has gone: the application's queries
+do not queue behind a request waiting on a reader the wait saw, and a larger
+`--lock-timeout` only lets the discard wait longer for it. The discard prints
+nothing while it waits, so it can pause for up to `--lock-timeout` before it
+reports. The wait does not cover a session holding a stronger lock, such as a
+`VACUUM` or a concurrent index build, or a reader that arrives after its last
+look: the fence's lock request then waits behind that session for up to
+`--lock-timeout` and the discard stops with the server's lock-timeout error
+(SQLSTATE `55P03`), the fence and the row standing. A reader or writer that
+outlasts the wait stops the discard before the lock is requested, with the
+fence and the row still standing: `stopped` with exit 1, `cause` empty, and
+the session named in `detail`; a library caller reads the same stop as
+`budget-lock-exceeded` through `executor.OutcomeCode`. The first such stop
+drops the shadow before it waits; a second one, while the same reader still
+holds the table, finds no shadow, drops nothing, and leaves the fence and the
+row as they were. Dropping the shadow locks only the
+shadow, which no application reads, so it requests its lock at once; a session
+still reading the shadow past the budget stops the discard with the server's
+lock-timeout error (SQLSTATE `55P03`) in a plain error with no report, since
+nothing was dropped. Either way, run `discard` again once the long reader has
+finished.
 
 It is refused, with exit 2 and nothing dropped, when:
 

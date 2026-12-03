@@ -930,9 +930,19 @@ lowered budget bounds the old-table drop as it bounds the swap
 removal, recorded or left without a row — and refuses one not shorter than their
 `statement_timeout` before anything dials (`TestDiscardLockTimeoutReachesTheDrops`,
 `TestDiscardRefusesALockTimeoutNoShorterThanTheStatementTimeout`,
-`TestDiscardShadowDropGivesWayWithinItsLockTimeout`,
-`TestDiscardFenceRemovalGivesWayWithinItsLockTimeout`,
-`TestDiscardOfAnUnrecordedFenceGivesWayWithinItsLockTimeout`); in `pkg/copier` and `pkg/checksum`, every statement on the caller's
+`TestDiscardShadowDropGivesWayWithinItsLockTimeout`); `Discard`'s write fence removal requests
+its `ACCESS EXCLUSIVE` on the source only after waiting outside the lock queue, as each cutover
+attempt does, for a reader or writer of the source to leave, and a holder that outlasts the wait
+stops the discard before the lock is requested; a holder of a stronger mode, or a reader arriving
+after the wait's last look, meets the request under the lock timeout alone
+(`pkg/schemachange/runner_discard_holder_wait.go`;
+`TestRunnerDiscardStopsWithoutQueueingWhenAReaderOutlastsTheWait`,
+`TestRunnerDiscardTakesTheFenceOffOnceAReaderLeavesWithinTheWait`,
+`TestRunnerDiscardGivesWayToAHolderTheWaitDoesNotCover`,
+`TestDiscardFenceRemovalWaitsOutsideTheQueueForItsLockTimeout`,
+`TestDiscardOfAnUnrecordedFenceWaitsOutsideTheQueueForItsLockTimeout`); a `--restart`'s fence
+removal and the unwind after a failed first save request that lock at once, bounded by the lock
+timeout alone; the shadow drop does not wait, since it locks nothing of the source's; in `pkg/copier` and `pkg/checksum`, every statement on the caller's
 pool — chunk copy, resume clear, progress measurement, chunk cut, digest, repair — runs inside a
 transaction that sets its own `lock_timeout` and `statement_timeout` before reading, so a pool
 built without `pkg/dbconn`'s session defaults still bounds every lock wait (a cut queued behind
