@@ -1741,7 +1741,11 @@ build runs as and an engine role's own grant does not cover, refused as a `Privi
 naming the owner and the `GRANT` and pinned by
 `TestCheckCopySwapRefusesAnOwnerWithoutSchemaAccess` and
 `TestCopyAndSwapRefusesAnOwnerThatCannotCreateInTheSchema`; then `wal_level`, the derived
-slot name's availability, slot and WAL-sender headroom,
+slot name's availability, slot and WAL-sender headroom — no free slot asked of a resume
+whose own slot `MeasureResumeHeld` finds standing (`CopySwapHeld.Slot`), since a clean
+resume reopens its stream on that slot and a reconcile drops it before creating the
+replacement, pinned by `TestRefuseCopySwapEnvironmentAsksNoFreeSlotOfAResumeHoldingItsOwn`
+and `TestRunCopySwapResumeWithEverySlotInUseReusesItsOwnSlot` —
 caller-measured disk headroom against the shadow copy's requirement plus, for a run that
 decodes WAL, the slot lag ceiling, each less what `pkg/schemachange` `MeasureResumeHeld`
 reads from the server that a resumed run already holds of it, and nothing for a run that
