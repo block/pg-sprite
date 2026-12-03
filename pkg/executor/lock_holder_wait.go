@@ -555,6 +555,25 @@ func lockedRelations(ctx context.Context, pool *pgxpool.Pool, schema, table stri
 	return relations, nil
 }
 
+// conflictingLockHoldersSQL reads the granted locks in this database on
+// the relations $1 names in the modes $2 names, held by any backend but
+// this one. It runs on the caller's pool, so every catalog name, operator,
+// and type is qualified and a lookalike on the session's search_path
+// cannot hide a holder (CO-9).
+// INV: CO-9
+const conflictingLockHoldersSQL = `
+	SELECT l.virtualtransaction, l.pid, l.relation, l.mode
+	FROM pg_catalog.pg_locks l
+	WHERE l.locktype OPERATOR(pg_catalog.=) 'relation'
+	  AND l.database OPERATOR(pg_catalog.=) (
+		SELECT d.oid FROM pg_catalog.pg_database d
+		WHERE d.datname OPERATOR(pg_catalog.=) pg_catalog.current_database())
+	  AND l.relation OPERATOR(pg_catalog.=) ANY ($1::pg_catalog.oid[])
+	  AND l.mode OPERATOR(pg_catalog.=) ANY ($2::pg_catalog.text[])
+	  AND l.granted
+	  AND l.pid IS NOT NULL
+	  AND l.pid OPERATOR(pg_catalog.<>) pg_catalog.pg_backend_pid()`
+
 // conflictingLockHolders returns, by virtual transaction ID, the sessions
 // other than this one holding a granted lock on one of the relations in a
 // mode that conflicts there, each with its backend's PID and the table it was
@@ -564,18 +583,7 @@ func conflictingLockHolders(ctx context.Context, pool *pgxpool.Pool, relations m
 	for oid := range relations {
 		oids = append(oids, oid)
 	}
-	rows, err := pool.Query(ctx, `
-		SELECT l.virtualtransaction, l.pid, l.relation, l.mode
-		FROM pg_catalog.pg_locks l
-		WHERE l.locktype OPERATOR(pg_catalog.=) 'relation'
-		  AND l.database OPERATOR(pg_catalog.=) (
-			SELECT d.oid FROM pg_catalog.pg_database d
-			WHERE d.datname OPERATOR(pg_catalog.=) pg_catalog.current_database())
-		  AND l.relation OPERATOR(pg_catalog.=) ANY ($1::pg_catalog.oid[])
-		  AND l.mode OPERATOR(pg_catalog.=) ANY ($2::pg_catalog.text[])
-		  AND l.granted
-		  AND l.pid IS NOT NULL
-		  AND l.pid OPERATOR(pg_catalog.<>) pg_catalog.pg_backend_pid()`, oids, readAndWriteLockModes())
+	rows, err := pool.Query(ctx, conflictingLockHoldersSQL, oids, readAndWriteLockModes())
 	if err != nil {
 		return nil, err
 	}

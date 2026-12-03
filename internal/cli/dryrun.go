@@ -30,8 +30,11 @@ import (
 // route's preflight under the run's own --block-writes, --free-disk,
 // --slot-lag-ceiling, and --restart, which writes nothing, and
 // the executor's shape admission of the routed steps, once they are known, when
-// no earlier apply check refuses first, and the partitioned index and key
-// builds' check of a unique key against the tree's partition keys. So the
+// no earlier apply check refuses first, the partitioned index and key
+// builds' check of a unique key against the tree's partition keys, the
+// online attach's checks of its table, its bound, and a DEFAULT partition
+// whose write window --accept-default-write-window does not accept, and a
+// concurrent detach's read of the tree's pending detaches. So the
 // command line of a run with --dry-run added reports what that run would do.
 // The checks that need the apply's
 // live facts — the size guard and the privilege preflight of a native
@@ -108,6 +111,20 @@ func (c *MigrateCmd) runDryRun(ctx context.Context, out io.Writer) error {
 	if tableFound && !runsOwnExecutor(st) {
 		if err := migrate.CheckCopySwapAcknowledgements(ctx, pool, st, facts.Schema, facts.Table,
 			routed.Statements[0], opts); err != nil {
+			return err
+		}
+	}
+	// The apply rejects a destructive and then an accept-default-write-window
+	// acknowledgement that does not name the table right after the
+	// copy-and-swap ones, before it reads the table or a stopped run, and so
+	// does the dry run.
+	if c.AllowDestructive != "" {
+		if err := migrate.AdmitAllowDestructiveAck(st, facts.Schema, c.AllowDestructive); err != nil {
+			return err
+		}
+	}
+	if c.AcceptDefaultWriteWindow != "" {
+		if err := migrate.AdmitAcceptDefaultWriteWindow(st, facts.Schema, c.AcceptDefaultWriteWindow); err != nil {
 			return err
 		}
 	}
@@ -228,7 +245,7 @@ func (c *MigrateCmd) runDryRun(ctx context.Context, out io.Writer) error {
 	// by their own executor, not the sequence executor, so the sequence
 	// admission does not apply to them.
 	if !tableMissing(report) && !runsOwnExecutor(st) {
-		for _, ps := range report.Statements {
+		for i, ps := range report.Statements {
 			if ps.Disposition != router.DispositionExecute {
 				continue
 			}
@@ -262,8 +279,10 @@ func (c *MigrateCmd) runDryRun(ctx context.Context, out io.Writer) error {
 			// takes, which only the live catalog knows; the build refuses
 			// one that does not before it creates anything, and so does the
 			// dry run. The key and foreign key builds also refuse a
-			// sub-partitioned tree there.
-			if catalogAdmit := partitionedCatalogAdmission(ps.Execution); catalogAdmit != nil {
+			// sub-partitioned tree there, and the online attach refuses a
+			// table it does not take, a bound it cannot prove, and a
+			// DEFAULT partition whose write window is not accepted.
+			if catalogAdmit := c.partitionedCatalogAdmission(ps.Execution); catalogAdmit != nil {
 				v, refused, admitErr = catalogAdmit(ctx, pool, st, report.Schema, ps.ExecSQL)
 				if admitErr != nil {
 					return admitErr
@@ -284,6 +303,25 @@ func (c *MigrateCmd) runDryRun(ctx context.Context, out io.Writer) error {
 				v.AllowedDestructive = ps.Destructive
 				return c.emit(out, v)
 			}
+			// The detach then reads the partition's state before it runs:
+			// a partition left detach-pending is finished with FINALIZE,
+			// which the plan shows in place of the statement, and while
+			// another partition of the table is detach-pending the apply
+			// fails before anything runs, which the dry run reports with
+			// the apply's failed verdict and exit.
+			execSQL, v, previewErr := migrate.PreviewDetachPartition(ctx, pool, st, report.Schema, report.Table,
+				ps.ExecSQL, opts.Budget.Brief)
+			if previewErr != nil {
+				if v.Outcome != verdict.OutcomeFailed {
+					return previewErr
+				}
+				v.AllowedDestructive = ps.Destructive
+				if emitErr := c.emit(out, v); emitErr != nil {
+					return emitErr
+				}
+				return printedVerdictError(v, previewErr)
+			}
+			report.Statements[i].ExecSQL = execSQL
 		}
 	}
 	report.Fingerprint = report.ComputeFingerprint()
@@ -308,10 +346,16 @@ func (c *MigrateCmd) runDryRun(ctx context.Context, out io.Writer) error {
 
 // partitionedCatalogAdmission returns the catalog check a partitioned build
 // makes before it creates anything — a unique key against the tree's
-// partition keys, a foreign key's referenced table and tree — or nil for an
-// execution that makes none.
-func partitionedCatalogAdmission(e planner.Execution) func(context.Context, *pgxpool.Pool, statement.Statement, string, []string) (verdict.Verdict, bool, error) {
+// partition keys, a foreign key's referenced table and tree, the online
+// attach's table, bound, and DEFAULT partition under the command's
+// --accept-default-write-window — or nil for an execution that makes none.
+func (c *MigrateCmd) partitionedCatalogAdmission(e planner.Execution) func(context.Context, *pgxpool.Pool, statement.Statement, string, []string) (verdict.Verdict, bool, error) {
 	switch e {
+	case planner.ExecutionOnlineAttach:
+		acceptWindow := c.AcceptDefaultWriteWindow != ""
+		return func(ctx context.Context, pool *pgxpool.Pool, st statement.Statement, schema string, steps []string) (verdict.Verdict, bool, error) {
+			return migrate.AdmitOnlineAttachCatalog(ctx, pool, st, schema, steps, acceptWindow)
+		}
 	case planner.ExecutionPartitionedIndexBuild:
 		return migrate.AdmitPartitionedUniqueIndex
 	case planner.ExecutionPartitionedKeyBuild:

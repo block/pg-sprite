@@ -8,6 +8,8 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/block/pg-sprite/pkg/progress"
 )
 
 // The leaf step of adding a PRIMARY KEY or UNIQUE constraint to a partitioned
@@ -127,21 +129,25 @@ type leafKeyResult struct {
 // renamed. The caller holds the parent's advisory table lock (LK-1), and the
 // pool needs the concurrent build's two connections.
 func ensureLeafKey(ctx context.Context, pool *pgxpool.Pool, spec partitionedKeySpec, node partitionNode, b ConcurrentBudget) (leafKeyResult, error) {
-	return ensureLeafKeyExcept(ctx, pool, spec, node, nil, b)
+	return ensureLeafKeyExcept(ctx, pool, spec, node, nil, b, nil, nil)
 }
 
 // ensureLeafKeyExcept is ensureLeafKey for a table some of whose indexes go
 // to something other than this key: taken maps each such index's OID to what
 // takes it. The step neither adopts nor reports one of them, and builds the
-// key's index when nothing else is left.
+// key's index when nothing else is left. The concurrent build is told to
+// started once an earlier build's debris is removed, just before it runs,
+// and the key constraint's statement before it runs; the build reports to
+// tracker, which polls its progress and stops it with Tracker.CancelBuild
+// (LK-2). Either may be nil.
 func ensureLeafKeyExcept(ctx context.Context, pool *pgxpool.Pool, spec partitionedKeySpec, node partitionNode,
-	taken map[uint32]string, b ConcurrentBudget) (leafKeyResult, error) {
+	taken map[uint32]string, b ConcurrentBudget, tracker *progress.Tracker, started func(op progress.Operation, sql string)) (leafKeyResult, error) {
 	if err := spec.validate(); err != nil {
 		return leafKeyResult{}, err
 	}
 	if node.relkind != "r" {
-		return leafKeyResult{}, fmt.Errorf("%w: partition %s is of kind %q, and the key step takes a leaf partition",
-			ErrInvariantViolation, node.qualified(), node.relkind)
+		return leafKeyResult{}, fmt.Errorf("%w: %s %s is of kind %q, and the key step takes a leaf partition or a plain table",
+			ErrInvariantViolation, node.noun(), node.qualified(), node.relkind)
 	}
 	// A partition whose DETACH PARTITION CONCURRENTLY has begun is leaving
 	// the tree: a key given to it would not stay the parent's. A detach that
@@ -154,7 +160,7 @@ func ensureLeafKeyExcept(ctx context.Context, pool *pgxpool.Pool, spec partition
 	tx := briefTx{pool: pool}
 	name := derivedPartitionIndexName(spec.name, node.oid)
 	var facts leafKeyFacts
-	err := tx.read(ctx, "inspect the key of partition "+node.qualified(), func(ctx context.Context, q querier) error {
+	err := tx.read(ctx, "inspect the key of "+node.noun()+" "+node.qualified(), func(ctx context.Context, q querier) error {
 		var err error
 		facts, err = readLeafKeyFacts(ctx, q, node, spec, name)
 		return err
@@ -186,11 +192,14 @@ func ensureLeafKeyExcept(ctx context.Context, pool *pgxpool.Pool, spec partition
 		result.action = leafKeyBuilt
 		result.recoveredDebris = plan.debris
 		result.buildStarted = true
-		if idx, err = buildLeafKeyIndex(ctx, pool, tx, spec, node, name, want, plan.debris, b); err != nil {
+		if idx, err = buildLeafKeyIndex(ctx, pool, tx, spec, node, name, want, plan.debris, b, tracker, started); err != nil {
 			return leafKeyResult{buildStarted: true}, err
 		}
 	default:
 		return leafKeyResult{}, fmt.Errorf("%w: unknown leaf key state %d", ErrInvariantViolation, plan.state)
+	}
+	if started != nil {
+		started(progress.OperationBrief, leafKeyConstraintSQL(spec, node, idx.name))
 	}
 	constraintOID, err := addLeafKeyConstraint(ctx, tx, spec, node, idx, want)
 	if err != nil {
@@ -217,13 +226,19 @@ func leafKeyIndexSQL(spec partitionedKeySpec, node partitionNode, name string) s
 
 // buildLeafKeyIndex builds the key's index on the leaf under the derived name,
 // first removing an earlier build's debris when the plan found some, and
-// returns it as the catalog reads it after the build.
-func buildLeafKeyIndex(ctx context.Context, pool *pgxpool.Pool, tx briefTx, spec partitionedKeySpec, node partitionNode, name, want string, debris bool, b ConcurrentBudget) (relationFacts, error) {
+// returns it as the catalog reads it after the build. The build reports to
+// tracker and started, each of which may be nil.
+func buildLeafKeyIndex(ctx context.Context, pool *pgxpool.Pool, tx briefTx, spec partitionedKeySpec, node partitionNode, name, want string, debris bool,
+	b ConcurrentBudget, tracker *progress.Tracker, started func(op progress.Operation, sql string)) (relationFacts, error) {
 	// The leaf was read before this call decided to build. A partition
 	// renamed, detached, or replaced since must not get an index under the
 	// name it used to have (INV: ST-7); the build repeats the check on its
 	// own session against the leaf's OID.
-	err := tx.read(ctx, "prove partition "+node.qualified()+" is still in the tree", func(ctx context.Context, q querier) error {
+	proving := "prove partition " + node.qualified() + " is still in the tree"
+	if node.standalone {
+		proving = "prove table " + node.qualified() + " is still a partition of nothing"
+	}
+	err := tx.read(ctx, proving, func(ctx context.Context, q querier) error {
 		return proveNodeIn(ctx, q, node)
 	})
 	if err != nil {
@@ -239,24 +254,30 @@ func buildLeafKeyIndex(ctx context.Context, pool *pgxpool.Pool, tx briefTx, spec
 			minConns: dropRecoveryMinConns,
 			sessions: "recovery session and drop session",
 		}, nil); err != nil {
-			return relationFacts{}, fmt.Errorf("recover the invalid index %s on partition %s: %w",
-				qualifiedName(node.schema, name), node.qualified(), err)
+			return relationFacts{}, fmt.Errorf("recover the invalid index %s on %s %s: %w",
+				qualifiedName(node.schema, name), node.noun(), node.qualified(), err)
 		}
 	}
-	built, err := buildIndexConcurrentlyOn(ctx, pool, buildSQL, b, nil, node.oid)
+	// INV: LK-2 — the build reports to the tracker it is given, so a host
+	// can watch it and stop it with Tracker.CancelBuild. Its statement is
+	// told to started only now, once any debris is gone.
+	if started != nil {
+		started(progress.OperationConcurrentIndex, buildSQL)
+	}
+	built, err := buildIndexConcurrentlyOn(ctx, pool, buildSQL, b, tracker, node.oid)
 	if err != nil {
-		return relationFacts{}, fmt.Errorf("build the key index of partition %s: %w", node.qualified(), err)
+		return relationFacts{}, fmt.Errorf("build the key index of %s %s: %w", node.noun(), node.qualified(), err)
 	}
 	var idx relationFacts
-	err = tx.read(ctx, "read the key index built on partition "+node.qualified(), func(ctx context.Context, q querier) error {
+	err = tx.read(ctx, "read the key index built on "+node.noun()+" "+node.qualified(), func(ctx context.Context, q querier) error {
 		var found bool
 		var err error
 		if idx, found, err = relationByOID(ctx, q, built.IndexOID); err != nil {
 			return err
 		}
 		if !found {
-			return fmt.Errorf("%w: index %s built on partition %s is not in the catalog",
-				ErrInvariantViolation, qualifiedName(node.schema, name), node.qualified())
+			return fmt.Errorf("%w: index %s built on %s %s is not in the catalog",
+				ErrInvariantViolation, qualifiedName(node.schema, name), node.noun(), node.qualified())
 		}
 		return requireLeafKeyIndex(node, idx, want)
 	})
@@ -269,22 +290,31 @@ func buildLeafKeyIndex(ctx context.Context, pool *pgxpool.Pool, tx briefTx, spec
 func requireLeafKeyIndex(node partitionNode, idx relationFacts, want string) error {
 	name := qualifiedName(idx.schema, idx.name)
 	if idx.relkind != "i" || idx.tableOID != node.oid {
-		return fmt.Errorf("%w: ST-7: %s is %s, not an index on partition %s",
-			ErrInvariantViolation, name, describeRelation(idx), node.qualified())
+		return fmt.Errorf("%w: ST-7: %s is %s, not an index on %s %s",
+			ErrInvariantViolation, name, describeRelation(idx), node.noun(), node.qualified())
 	}
 	if !idx.valid || idx.isPartition || idx.backsConstraint {
-		return fmt.Errorf("%w: index %s on partition %s is no longer a valid index attached to nothing and backing no constraint",
-			ErrInvariantViolation, name, node.qualified())
+		return fmt.Errorf("%w: index %s on %s %s is no longer a valid index attached to nothing and backing no constraint",
+			ErrInvariantViolation, name, node.noun(), node.qualified())
 	}
 	key, err := idx.definitionKey()
 	if err != nil {
 		return err
 	}
 	if key != want {
-		return fmt.Errorf("%w: index %s on partition %s does not have the key's definition",
-			ErrInvariantViolation, name, node.qualified())
+		return fmt.Errorf("%w: index %s on %s %s does not have the key's definition",
+			ErrInvariantViolation, name, node.noun(), node.qualified())
 	}
 	return nil
+}
+
+// leafKeyConstraintSQL is the statement that gives the leaf its key
+// constraint over the built index, under the index's name. Every identifier
+// is quoted.
+func leafKeyConstraintSQL(spec partitionedKeySpec, node partitionNode, index string) string {
+	return "ALTER TABLE " + pgx.Identifier{node.schema, node.name}.Sanitize() +
+		" ADD CONSTRAINT " + pgx.Identifier{index}.Sanitize() + " " + spec.kind.clause() +
+		" USING INDEX " + pgx.Identifier{index}.Sanitize()
 }
 
 const leafKeyReadBackSQL = `SELECT k.oid, k.contype::pg_catalog.text, k.conindid, k.conparentid
@@ -301,18 +331,16 @@ const leafKeyReadBackSQL = `SELECT k.oid, k.contype::pg_catalog.text, k.conindid
 // session's lock_timeout and statement_timeout. A rerun after an unknown
 // commit outcome finds the constraint and reports it.
 func addLeafKeyConstraint(ctx context.Context, tx briefTx, spec partitionedKeySpec, node partitionNode, idx relationFacts, want string) (uint32, error) {
-	alterSQL := "ALTER TABLE " + pgx.Identifier{node.schema, node.name}.Sanitize() +
-		" ADD CONSTRAINT " + pgx.Identifier{idx.name}.Sanitize() + " " + spec.kind.clause() +
-		" USING INDEX " + pgx.Identifier{idx.name}.Sanitize()
+	alterSQL := leafKeyConstraintSQL(spec, node, idx.name)
 	var constraintOID uint32
-	err := tx.run(ctx, "add the key constraint of partition "+node.qualified(), catalogReadPath(), true,
+	err := tx.run(ctx, "add the key constraint of "+node.noun()+" "+node.qualified(), catalogReadPath(), true,
 		func(ctx context.Context, tx pgx.Tx) error {
 			// The partition stays in the tree, under its name, until the
 			// transaction ends (INV: ST-7).
 			if err := lockAndProveNode(ctx, tx, node); err != nil {
 				if errors.Is(err, ErrInvariantViolation) {
-					return fmt.Errorf("%w; the index last known as %s (%d) on the partition last known as %s (table %d) was not given its constraint; inspect the catalog for it before dropping or keeping it",
-						err, qualifiedName(idx.schema, idx.name), idx.oid, node.qualified(), node.oid)
+					return fmt.Errorf("%w; the index last known as %s (%d) on the %s last known as %s (table %d) was not given its constraint; inspect the catalog for it before dropping or keeping it",
+						err, qualifiedName(idx.schema, idx.name), idx.oid, node.noun(), node.qualified(), node.oid)
 				}
 				return err
 			}
@@ -363,11 +391,11 @@ func addLeafKeyConstraint(ctx context.Context, tx briefTx, spec partitionedKeySp
 				conparent uint32
 			)
 			if err := tx.QueryRow(ctx, leafKeyReadBackSQL, node.oid, idx.name).Scan(&constraintOID, &contype, &conindid, &conparent); err != nil {
-				return fmt.Errorf("read back the key constraint %s of partition %s: %w", idx.name, node.qualified(), err)
+				return fmt.Errorf("read back the key constraint %s of %s %s: %w", idx.name, node.noun(), node.qualified(), err)
 			}
 			if contype != spec.kind.contype() || conindid != idx.oid || conparent != 0 {
-				return fmt.Errorf("%w: ST-7: after ADD CONSTRAINT, constraint %s on partition %s is not the requested key backed by index %d",
-					ErrInvariantViolation, idx.name, node.qualified(), idx.oid)
+				return fmt.Errorf("%w: ST-7: after ADD CONSTRAINT, constraint %s on %s %s is not the requested key backed by index %d",
+					ErrInvariantViolation, idx.name, node.noun(), node.qualified(), idx.oid)
 			}
 			return proveIdentity(ctx, tx, idx, node.oid)
 		})

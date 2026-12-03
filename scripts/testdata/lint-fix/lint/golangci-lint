@@ -1,0 +1,6 @@
+#!/bin/bash
+#
+# Stand-in golangci-lint for scripts/lint-fix_test.sh. It appends each call's
+# space-joined arguments to $FAKE_DIR/calls and succeeds.
+
+printf 'golangci-lint %s\n' "$*" >>"$FAKE_DIR/calls"

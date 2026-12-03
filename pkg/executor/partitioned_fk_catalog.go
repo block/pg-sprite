@@ -110,29 +110,49 @@ type catalogFK struct {
 	parentOID uint32
 }
 
-const foreignKeysSQLFormat = `SELECT k.oid, k.conname, k.confrelid, k.conkey, k.confkey,
+// foreignKeyColumnsFormat is the columns a catalogFK is read from, in the
+// order foreignKeyScanTargets scans them; the two verbs take the columns
+// foreignKeyVersionColumns gives for the server major.
+const foreignKeyColumnsFormat = `k.oid, k.conname, k.confrelid, k.conkey, k.confkey,
 		        k.confmatchtype::pg_catalog.text, k.confupdtype::pg_catalog.text, k.confdeltype::pg_catalog.text,
 		        %s, %s,
-		        k.condeferrable, k.condeferred, k.convalidated, k.conparentid
+		        k.condeferrable, k.condeferred, k.convalidated, k.conparentid`
+
+const foreignKeysSQLFormat = `SELECT ` + foreignKeyColumnsFormat + `
 		   FROM pg_catalog.pg_constraint k
 		  WHERE k.conrelid OPERATOR(pg_catalog.=) $1
 		    AND k.contype::pg_catalog.text OPERATOR(pg_catalog.=) 'f'
 		  ORDER BY k.oid`
 
-// foreignKeysSQL lists a table's foreign keys. Version 14 has no
-// confdelsetcols, and no ON DELETE column lists, so its query reads an
-// empty list there; versions before 18 have no conenforced, and no NOT
-// ENFORCED foreign keys, so their queries read false there.
-func foreignKeysSQL(serverMajor int) string {
-	deleteSetColumns := `COALESCE(k.confdelsetcols, '{}'::pg_catalog.int2[])`
+// foreignKeyVersionColumns returns the ON DELETE column list and NOT
+// ENFORCED columns for the server major. Version 14 has no confdelsetcols,
+// and no ON DELETE column lists, so its query reads an empty list there;
+// versions before 18 have no conenforced, and no NOT ENFORCED foreign keys,
+// so their queries read false there.
+func foreignKeyVersionColumns(serverMajor int) (deleteSetColumns, notEnforced string) {
+	deleteSetColumns = `COALESCE(k.confdelsetcols, '{}'::pg_catalog.int2[])`
 	if serverMajor < deleteSetColumnsMajor {
 		deleteSetColumns = `'{}'::pg_catalog.int2[]`
 	}
-	notEnforced := `NOT k.conenforced`
+	notEnforced = `NOT k.conenforced`
 	if serverMajor < 18 {
 		notEnforced = `false`
 	}
+	return deleteSetColumns, notEnforced
+}
+
+// foreignKeysSQL lists a table's foreign keys.
+func foreignKeysSQL(serverMajor int) string {
+	deleteSetColumns, notEnforced := foreignKeyVersionColumns(serverMajor)
 	return fmt.Sprintf(foreignKeysSQLFormat, deleteSetColumns, notEnforced)
+}
+
+// foreignKeyScanTargets is where a row of foreignKeyColumnsFormat scans
+// into k.
+func foreignKeyScanTargets(k *catalogFK) []any {
+	return []any{&k.oid, &k.name, &k.refOID, &k.key, &k.refKey,
+		&k.match, &k.onUpdate, &k.onDelete, &k.deleteSetColumns, &k.notEnforced,
+		&k.deferrable, &k.initiallyDeferred, &k.validated, &k.parentOID}
 }
 
 // readForeignKeys lists the foreign keys of the table relOID.
@@ -145,9 +165,7 @@ func readForeignKeys(ctx context.Context, q querier, relOID uint32, relName stri
 	var fks []catalogFK
 	for rows.Next() {
 		var k catalogFK
-		if err := rows.Scan(&k.oid, &k.name, &k.refOID, &k.key, &k.refKey,
-			&k.match, &k.onUpdate, &k.onDelete, &k.deleteSetColumns, &k.notEnforced,
-			&k.deferrable, &k.initiallyDeferred, &k.validated, &k.parentOID); err != nil {
+		if err := rows.Scan(foreignKeyScanTargets(&k)...); err != nil {
 			return nil, fmt.Errorf("scan the foreign keys of %s: %w", relName, err)
 		}
 		fks = append(fks, k)

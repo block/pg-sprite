@@ -90,8 +90,13 @@ func writeStatusRun(b *strings.Builder, run statusRun) {
 		return
 	}
 	resume := "re-run the same pg-sprite migrate --copy-and-swap command"
-	if run.fenced() {
+	switch {
+	case run.fenced():
 		resume += " with --block-writes " + run.Table
+	case run.WriteFenceStandingUnknown != nil:
+		// The fence the swap may have carried to the retained copy could
+		// not be read, so whether the run blocked writes is not known.
+		resume += " (with --block-writes " + run.Table + " if the run blocked writes)"
 	}
 	fmt.Fprintf(b, "    next: %s to resume, or abandon the change with: pg-sprite discard %s\n", resume, run.Table)
 	if run.Phase == checkpoint.PhaseCutover.String() {
@@ -105,17 +110,31 @@ func writeStatusRun(b *strings.Builder, run statusRun) {
 // only, or not of the fence's shape. For a cutover row, a fence that
 // stands with no fence trigger on the table stands on the retained source
 // the committed swap carried it to; before the cutover the standing fence
-// can only be the table's own. A run with no fence writes nothing.
+// can only be the table's own. A fence the role could not read is unknown,
+// never absent. A run with no fence writes nothing.
 func writeFenceLine(b *strings.Builder, run statusRun) {
 	switch {
-	case run.WriteFenceStanding && !run.WriteFence && run.Phase == checkpoint.PhaseCutover.String():
+	case run.WriteFenceStandingUnknown != nil:
+		writeUnknownFenceLine(b, run, *run.WriteFenceStandingUnknown)
+	case run.standing() && !run.WriteFence && run.Phase == checkpoint.PhaseCutover.String():
 		b.WriteString("    write fence: installed on the retained source the swap left, and refusing writes to it until the run finishes\n")
-	case run.WriteFenceStanding:
+	case run.standing():
 		fmt.Fprintf(b, "    write fence: installed and refusing writes; every write to %s is refused until the run finishes or is discarded\n", run.Table)
 	case run.WriteFence:
 		fmt.Fprintf(b, "    write fence: installed but not refusing writes (disabled, enabled for replica sessions only, or not of the fence's shape); %s takes writes meanwhile\n", run.Table)
 	default:
 		// No fence on the table: a live run, or a fence already gone.
+	}
+}
+
+// writeUnknownFenceLine writes the fence line of a run whose fence the
+// role could not read, with why and how to read it.
+func writeUnknownFenceLine(b *strings.Builder, run statusRun, reason writeFenceUnknownReason) {
+	switch reason {
+	case writeFenceUnknownPermissionDenied:
+		fmt.Fprintf(b, "    write fence: unknown (permission denied on schema %s); ask for USAGE on it, or run status as the role that runs schema changes\n", run.schema)
+	default:
+		fmt.Fprintf(b, "    write fence: unknown (%s)\n", reason)
 	}
 }
 

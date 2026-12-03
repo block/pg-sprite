@@ -75,7 +75,9 @@ func TestFactsFromExtractsStorage(t *testing.T) {
 // EXCLUSIVE for as long as it takes, so it routes to copy-and-swap. A
 // partitioned parent has no heap: the server records the tablespace as
 // the default for partitions created later, under a brief ACCESS EXCLUSIVE
-// on the parent alone, and moves no partition, so it is metadata-only.
+// on the parent alone, and moves no partition, so it is metadata-only. With
+// the tablespace unread the planner cannot tell whether the server accepts
+// the name, so it says so.
 func TestClassifySetTablespaceOnAPartitionedParentIsMetadataOnly(t *testing.T) {
 	const sql = "ALTER TABLE app.events SET TABLESPACE archive"
 
@@ -84,7 +86,7 @@ func TestClassifySetTablespaceOnAPartitionedParentIsMetadataOnly(t *testing.T) {
 	require.Len(t, parent.Decisions, 1)
 	assert.Equal(t, planner.RouteNative, parent.Decisions[0].Route)
 	assert.Equal(t, planner.ReasonMetadataOnly, parent.Decisions[0].Reason)
-	assert.False(t, parent.Decisions[0].Unverified)
+	assert.True(t, parent.Decisions[0].Unverified, "the tablespace was not read")
 	assert.Empty(t, parent.Decisions[0].SaferSQL, "the statement runs as written")
 
 	heap, err := planner.Classify(sql, planner.Facts{Storage: planner.StorageHeap})
@@ -93,6 +95,100 @@ func TestClassifySetTablespaceOnAPartitionedParentIsMetadataOnly(t *testing.T) {
 	assert.Equal(t, planner.RouteCopyAndSwap, heap.Decisions[0].Route)
 	assert.Equal(t, planner.ReasonRelocation, heap.Decisions[0].Reason)
 	assert.False(t, heap.Decisions[0].Unverified, "a heap read live is a proven move")
+}
+
+// PostgreSQL checks the tablespace a SET TABLESPACE names before it changes
+// anything: a name no tablespace has fails with SQLSTATE 42704, and one the
+// role holds no CREATE on, other than the database's default, with 42501.
+// On a partitioned parent, whose change is otherwise metadata-only, the
+// planner refuses both from the read; a usable tablespace keeps the
+// metadata-only route, and an unread one keeps it marked unverified. A heap's move routes to copy-and-swap whatever
+// the tablespace.
+func TestClassifySetTablespaceOnAPartitionedParentRefusesATablespaceItCannotName(t *testing.T) {
+	const sql = "ALTER TABLE app.events SET TABLESPACE archive"
+	cases := map[preflight.TablespaceUse]struct {
+		route      planner.Route
+		reason     planner.Reason
+		unverified bool
+	}{
+		preflight.TablespaceMissing:      {planner.RouteRefuse, planner.ReasonTablespaceNotFound, false},
+		preflight.TablespaceCreateDenied: {planner.RouteRefuse, planner.ReasonTablespaceCreateDenied, false},
+		preflight.TablespaceUsable:       {planner.RouteNative, planner.ReasonMetadataOnly, false},
+		preflight.TablespaceUnread:       {planner.RouteNative, planner.ReasonMetadataOnly, true},
+		preflight.TablespaceUse(255):     {planner.RouteNative, planner.ReasonMetadataOnly, true},
+	}
+	for use, want := range cases {
+		parent, err := planner.Classify(sql, planner.Facts{
+			Storage:     planner.StoragePartitionedParent,
+			Tablespaces: map[string]preflight.TablespaceUse{"archive": use},
+		})
+		require.NoError(t, err)
+		require.Len(t, parent.Decisions, 1)
+		assert.Equal(t, want.route, parent.Decisions[0].Route, use)
+		assert.Equal(t, want.reason, parent.Decisions[0].Reason, use)
+		assert.Equal(t, want.unverified, parent.Decisions[0].Unverified, use)
+	}
+
+	heap, err := planner.Classify(sql, planner.Facts{
+		Storage:     planner.StorageHeap,
+		Tablespaces: map[string]preflight.TablespaceUse{"archive": preflight.TablespaceMissing},
+	})
+	require.NoError(t, err)
+	require.Len(t, heap.Decisions, 1)
+	assert.Equal(t, planner.RouteCopyAndSwap, heap.Decisions[0].Route)
+	assert.Equal(t, planner.ReasonRelocation, heap.Decisions[0].Reason)
+}
+
+// Widening a varchar relabels the column in place, but on a partitioned
+// parent it rebuilds every partition's index attached to a partitioned
+// index that reads the column, so only a parent whose partitioned indexes
+// were read and do not read the column keeps the native route. A parent
+// whose partitioned indexes were not read fails closed, marked unverified,
+// and a heap table never consults the fact.
+func TestClassifyRelabelOnAPartitionedParent(t *testing.T) {
+	const alter = "ALTER TABLE orders ALTER COLUMN note TYPE varchar(20)"
+	types := map[string]string{"note": "character varying(10)"}
+	for name, tc := range map[string]struct {
+		facts      planner.Facts
+		route      planner.Route
+		reason     planner.Reason
+		unverified bool
+	}{
+		"a partitioned index reads the column": {
+			planner.Facts{ColumnTypes: types, Storage: planner.StoragePartitionedParent,
+				PartitionedIndexColumns: map[string]bool{"note": true}},
+			planner.RouteCopyAndSwap, planner.ReasonTypeRewrite, false,
+		},
+		"a partitioned index reads another column": {
+			planner.Facts{ColumnTypes: types, Storage: planner.StoragePartitionedParent,
+				PartitionedIndexColumns: map[string]bool{"id": true}},
+			planner.RouteNative, planner.ReasonBinaryCoercible, false,
+		},
+		"no partitioned index": {
+			planner.Facts{ColumnTypes: types, Storage: planner.StoragePartitionedParent,
+				PartitionedIndexColumns: map[string]bool{}},
+			planner.RouteNative, planner.ReasonBinaryCoercible, false,
+		},
+		"the partitioned indexes were not read": {
+			planner.Facts{ColumnTypes: types, Storage: planner.StoragePartitionedParent},
+			planner.RouteCopyAndSwap, planner.ReasonTypeRewrite, true,
+		},
+		"a heap table ignores the partitioned fact": {
+			planner.Facts{ColumnTypes: types, Storage: planner.StorageHeap,
+				PartitionedIndexColumns: map[string]bool{"note": true}},
+			planner.RouteNative, planner.ReasonBinaryCoercible, false,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			plan, err := planner.Classify(alter, tc.facts)
+			require.NoError(t, err)
+			require.Len(t, plan.Decisions, 1)
+			d := plan.Decisions[0]
+			assert.Equal(t, tc.route, d.Route)
+			assert.Equal(t, tc.reason, d.Reason)
+			assert.Equal(t, tc.unverified, d.Unverified)
+		})
+	}
 }
 
 // Without the storage fact, as in an offline lint, the planner cannot tell
@@ -1432,8 +1528,9 @@ func TestClassifyNoFactsIsConservative(t *testing.T) {
 }
 
 // Adding a NOT NULL column is refused when the server proved a row of the
-// table would hold NULL in it (Facts.NullFilledColumns); on an empty
-// table, or without the fact, it classifies as usual.
+// table would hold NULL in it (Facts.NullFilledColumns), and the refusal
+// names the column; on an empty table, or without the fact, it classifies
+// as usual.
 func TestClassifyRefusesANotNullColumnNothingFillsOnATableWithRows(t *testing.T) {
 	populated := planner.Facts{
 		NullFilledColumns: map[string]bool{"tier": true},
@@ -1443,6 +1540,7 @@ func TestClassifyRefusesANotNullColumnNothingFillsOnATableWithRows(t *testing.T)
 	d := classifyWithFacts(t, "ALTER TABLE customers ADD COLUMN tier text NOT NULL", populated)
 	assert.Equal(t, planner.ReasonNotNullWithoutDefault, d.Reason)
 	assert.Equal(t, planner.RouteRefuse, d.Route)
+	assert.Equal(t, "tier", d.Column, "the refusal names the column it adds")
 
 	empty := populated
 	empty.NullFilledColumns = nil
@@ -1975,6 +2073,8 @@ func TestReasonsVocabularyPinned(t *testing.T) {
 		planner.ReasonPartitionKey,
 		planner.ReasonNotNullWithoutDefault,
 		planner.ReasonColumnLimit,
+		planner.ReasonTablespaceNotFound,
+		planner.ReasonTablespaceCreateDenied,
 		planner.ReasonCascadingDrop,
 		planner.ReasonUnsupportedOperation,
 	}, planner.Reasons())
@@ -2123,4 +2223,14 @@ func TestClassifyNamesTheSubscriptionsAChangeStops(t *testing.T) {
 	below := planner.Facts{ColumnTypes: facts.ColumnTypes, Subscriptions: preflight.Subscriptions{Tree: sub}}
 	assert.Equal(t, sub, classifyWithFacts(t, "ALTER TABLE orders DROP COLUMN status", below).StopsSubscriptions)
 	assert.Empty(t, classifyWithFacts(t, "ALTER TABLE ONLY orders DROP COLUMN status", below).StopsSubscriptions)
+}
+
+// A type change carries the column's live type, which statement.StepTypeFit
+// reads to list the values the new type cannot hold. A column the live
+// schema lacks carries none, and no other operation carries one.
+func TestClassifyCarriesTheLiveTypeOfARetypedColumn(t *testing.T) {
+	assert.Equal(t, "text", classifyOne(t, "ALTER TABLE t ALTER COLUMN txt TYPE varchar(4)").LiveType)
+	assert.Equal(t, "character varying(50)[]", classifyOne(t, "ALTER TABLE t ALTER COLUMN varr TYPE text[]").LiveType)
+	assert.Empty(t, classifyOne(t, "ALTER TABLE t ALTER COLUMN missing TYPE varchar(4)").LiveType)
+	assert.Empty(t, classifyOne(t, "ALTER TABLE t ALTER COLUMN txt SET DEFAULT 'x'").LiveType)
 }

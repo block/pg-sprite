@@ -241,6 +241,7 @@ capability no peer suite has.
 | `make check-vulnerabilities` | Scans the module with a pinned `govulncheck` and fails if the code calls into a known vulnerability. CI runs it as the `Vulnerability Scan` workflow on every pull request, on every push to `main`, and daily on `main`; the workflow is not part of `all-green`, and the README's Vulnerability Scan badge shows its latest run on `main`, the daily one included. Exit 3 means reachable findings; any other failure means the scan itself could not run. No Docker. |
 | `make check-guide-versions` | `scripts/check-guide-versions.sh [compose-file] [guide]` confirms, offline, that the first paragraph under the "What works today" heading in [supabase.md](supabase.md) names each pin's tag version as a word of its own (a leading `v` dropped, so `supabase/gotrue:v2.197.0` needs `2.197.0`; `2.197.0-rc1` does not count), and fails naming each pin it does not: a refresh that moves a tag and its digest together otherwise leaves the guide naming a version that never ran. It exits 1 for a missing version and 2 when it cannot check (the heading not found, no paragraph under it, no pins, or an unreadable `image:` line). `PINS_FILE` and `GUIDE_FILE` select other files. CI's `unit` job runs it on every PR, docs-only ones included. No Docker, no network. |
 | `make check-image-pins` | Runs `make check-guide-versions` first. Then it asks each image's registry whether every `image: repo:tag@sha256:…` pin in `compose/supabase.yml` still names its digest (the index digest or one platform manifest in it), and fails naming each pin whose tag resolves elsewhere. Docker pulls by digest and ignores the tag, so a wrong tag otherwise passes CI and misstates the tested versions. `PINS_FILE` selects another compose file. The script, `scripts/check-image-pins.sh [compose-file]`, exits 1 for a mismatched or missing tag and 2 when an image could not be checked — a registry lookup failed twice (unreachable, rate-limited, or not authorized) or an `image:` line is not a pin it can read — so the check is incomplete; through `make` both are a failure. CI's Supabase job runs it before starting the services; on a PR that did not touch `compose/supabase.yml`, exit 1 means a publisher moved a tag (re-pin in a separate PR) and exit 2 is usually the registry (re-run the job). Needs `docker buildx` and network access; no login for public images, `docker login` first for private ones. `make test-image-pins` drives both scripts through each outcome, the registry check against a stand-in docker, with no network; CI's Supabase job runs it first. |
+| `make test-lint-fix` | Drives `scripts/lint-fix.sh`, the pre-commit hook's lint step, against stand-in `golangci-lint`, `docker` and `lsof`: a local run waits for golangci-lint's lock with `--allow-serial-runners` on both passes and names the pids holding or waiting on it, and a Docker run takes neither. No real lint run and no Docker daemon; CI's unit job runs it. |
 | `make replay` / `make replay-refresh` / `make replay-down` | Corpus replay ([replay/README.md](../replay/README.md)): drive the built binary through a pinned real-project schema-change history, asserting each statement's typed outcome. Operator-run, not a CI gate. |
 | `make load-proof LOAD_PROOF_FREE_DISK=…` | The [load proof](#the-load-proof): the built binary carries a copy-and-swap over a large table while a concurrent workload writes it, and writes `results.json`. Operator-run, not a CI gate; skipped unless `LOAD_PROOF=1`, which the target sets. |
 | `make load-proof-library LOAD_PROOF_FREE_DISK=…` | The [library load proof](#the-library-load-proof): the same change under the same load, driven in-process through `migrate.Run`, cancelled through its context mid-copy and mid-verify and resumed each time, and writes `results-library.json`. Operator-run, not a CI gate; skipped unless `LOAD_PROOF_LIBRARY=1`, which the target sets. |
@@ -592,8 +593,25 @@ the copy kill it also records the keys the harness wrote at or below the save
 (`outage_keys_written`), how many of them landed there
 (`outage_writes_at_or_below_watermark`), and how many of the load's writes did
 (`load_writes_at_or_below_watermark`).
-The phase list the checkpoint poll records spans all three runs, `phase_sequence` lists the
-phases in the order the poll saw them, and `verdict` is the last run's stdout.
+Each run also carries its own `phases`, from the kill poll's reads of the row during that run
+alone: each stretch of consecutive reads in one phase, with when the poll first and last saw
+it relative to the run's start (`first_seen_ms`, `last_seen_ms`), how many reads saw it
+(`polls`), and how long it lasted (`duration_ms`): until the poll first saw the next stretch,
+or, for the last, until it last saw it. Reads before the first run had saved its row are the
+stretch `no_row`; a rerun starts on the row the killed run left, so its first stretch begins in
+the phase that run was killed in, which the new run's own saves then continue or replace. A
+phase the row went back to is a stretch of its own. `poll_gap_ms` is the longest time the poll
+went without a read in the run: from the start to its first read, between two reads, or from
+its last read to the exit, so a stall in the middle of a run shows there rather than inside a
+stretch's duration. The durations and the gap are reported, not asserted, since they carry the
+poll's own read latency; the proof fails a run only when the poll never read its row, after the
+checks on how the run ended. Each run also keeps the end of the binary's output, killed runs
+included: `stdout_tail` and `stderr_tail` hold at most the last 16 KiB of each stream, starting
+at a whole line when cut, and `stdout_bytes` and `stderr_bytes` each stream's full size. The
+tails are the binary's output as printed, so read them before sharing a record. The record has
+no top-level `phases`, since a list across the three runs would time each phase across kills
+and outages; `phase_sequence` lists every phase the checkpoint poll saw across the runs, in
+order, and `verdict` is the last run's stdout.
 
 The kill proof has been shown to pass at 20,000 and 50,000 rows on a laptop with `fsync=off`
 under the default load, and not yet at the default table size, which needs the same host as

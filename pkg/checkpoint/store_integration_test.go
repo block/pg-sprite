@@ -591,7 +591,7 @@ func TestSaveRefusesWhenAnotherBackendHoldsTheTable(t *testing.T) {
 
 	err = f.store.Save(t.Context(), stale, ordersCheckpoint())
 	assert.ErrorIs(t, err, checkpoint.ErrInvariantViolation)
-	var heldElsewhere *dbconn.TableLockHeldError
+	var heldElsewhere *dbconn.TableLockHeldElsewhereError
 	assert.ErrorAs(t, err, &heldElsewhere, "the server names the backend that holds the table now")
 	got, err := f.store.Load(t.Context(), "app", "orders", newer.Fingerprints())
 	require.NoError(t, err)

@@ -151,6 +151,38 @@ func TestPairAttachForeignKeys(t *testing.T) {
 		assert.Equal(t, []uint32{0}, pairAttachForeignKeys(parent, keys, []catalogFK{unitTableFK(10, false)}))
 	})
 
+	// The parent's foreign key over (account_id, region), its columns 3 and
+	// 4, clears account_id on delete; the table numbers them 2 and 1. Its
+	// foreign key with the list {2} clears account_id too, and the one with
+	// {1} clears region.
+	t.Run("an ON DELETE column list, numbered as the table numbers it", func(t *testing.T) {
+		withList := []catalogFK{{oid: 1, name: "events_account_fk", refOID: 50, key: []int16{3, 4}, refKey: []int16{1, 2},
+			match: "s", onUpdate: "a", onDelete: "n", deleteSetColumns: []int16{3}, validated: true}}
+		tableFK := func(oid uint32, deleteSet int16) catalogFK {
+			return catalogFK{oid: oid, refOID: 50, key: []int16{2, 1}, refKey: []int16{1, 2},
+				match: "s", onUpdate: "a", onDelete: "n", deleteSetColumns: []int16{deleteSet}, validated: true}
+		}
+		listKeys := [][]int16{{2, 1}}
+		assert.Equal(t, []uint32{10}, pairAttachForeignKeys(withList, listKeys, []catalogFK{tableFK(10, 2)}))
+		assert.Equal(t, []uint32{0}, pairAttachForeignKeys(withList, listKeys, []catalogFK{tableFK(10, 1)}))
+
+		// The server does not compare the list when it picks among the
+		// table's foreign keys, so one that clears region beside the one
+		// that clears account_id could be the one it adopts, validated or
+		// NOT VALID, whichever comes first.
+		region := tableFK(20, 1)
+		assert.Equal(t, []uint32{0}, pairAttachForeignKeys(withList, listKeys, []catalogFK{tableFK(10, 2), region}))
+		assert.Equal(t, []uint32{0}, pairAttachForeignKeys(withList, listKeys, []catalogFK{region, tableFK(10, 2)}))
+		region.validated = false
+		assert.Equal(t, []uint32{0}, pairAttachForeignKeys(withList, listKeys, []catalogFK{tableFK(10, 2), region}))
+
+		// A list column outside the parent's key, which the server refuses
+		// when it creates the foreign key, pairs nothing.
+		outside := []catalogFK{withList[0]}
+		outside[0].deleteSetColumns = []int16{9}
+		assert.Equal(t, []uint32{0}, pairAttachForeignKeys(outside, listKeys, []catalogFK{tableFK(10, 2)}))
+	})
+
 	// The server may try the NOT VALID one first, and from PostgreSQL 18
 	// it would validate that one under the attach's locks.
 	t.Run("a NOT VALID one beside a validated one", func(t *testing.T) {

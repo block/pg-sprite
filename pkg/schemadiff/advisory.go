@@ -1,12 +1,19 @@
 package schemadiff
 
+import (
+	"encoding/json"
+	"fmt"
+)
+
 // AdvisoryKind classifies an observation the diff made but could not turn
 // into a change, so a consumer can act on it without parsing prose.
 type AdvisoryKind string
 
-// The advisory kinds a plan can carry. Both describe an invalid index on a
-// plain table — an unfinished concurrent build, abandoned or still running
-// — which the diff never drops (see indexNeedsDrop).
+// The advisory kinds a plan can carry. The first two describe an invalid
+// index on a plain table — an unfinished concurrent build, abandoned or
+// still running — which the diff never drops (see indexNeedsDrop). The third
+// describes an enum label the desired file no longer lists, which
+// PostgreSQL cannot drop.
 const (
 	// AdvisoryInvalidIndexRebuild marks an invalid index the desired
 	// schema names, with the same or a different definition: the plan
@@ -22,6 +29,11 @@ const (
 	// abandoned entry clears per the invalid-index runbook; a
 	// build still running finishes on its own.
 	AdvisoryInvalidIndexUndeclared AdvisoryKind = "invalid-index-undeclared"
+	// AdvisoryEnumLabelKept marks a label of the live enum type that the
+	// desired file no longer lists, with no new label in its place.
+	// PostgreSQL cannot drop an enum label, so the label stays on the type,
+	// no statement touches it, and rows can still hold it.
+	AdvisoryEnumLabelKept AdvisoryKind = "enum-label-kept"
 )
 
 // AdvisoryKinds returns the closed set of AdvisoryKind values. It is part
@@ -32,6 +44,7 @@ func AdvisoryKinds() []AdvisoryKind {
 	return []AdvisoryKind{
 		AdvisoryInvalidIndexRebuild,
 		AdvisoryInvalidIndexUndeclared,
+		AdvisoryEnumLabelKept,
 	}
 }
 
@@ -43,18 +56,53 @@ func (k AdvisoryKind) Description() string {
 		return "is an unfinished concurrent build (invalid) that the desired schema names; the planned create cannot run against the occupied name, and the plan completes only through the proven-removal path (executor.RebuildAbandonedIndex or the invalid-index runbook), which drops the entry after proving it abandoned"
 	case AdvisoryInvalidIndexUndeclared:
 		return "is an unfinished concurrent build (invalid) that the desired schema does not name; the diff never drops it, so no planned statement touches it and an empty plan does not mean the table is clean — clear an abandoned entry per the invalid-index runbook, or wait for a build still running to finish"
+	case AdvisoryEnumLabelKept:
+		return "is on the live enum type, but the desired file no longer lists it; PostgreSQL cannot drop an enum label, so it stays and rows can still hold it — stop writing it from the code that does"
 	}
 	return string(k)
 }
 
-// Advisory is one typed observation the diff made about the live table
-// that produced no change: reported so a consumer sees what the plan
-// declined to do, never acted on by the engine. The table is the report's.
+// Advisory is one typed observation the diff made about the live table or
+// enum type that produced no change: reported so a consumer sees what the
+// plan declined to do, never acted on by the engine. The table or type is
+// the report's.
 type Advisory struct {
 	// Kind classifies the observation.
 	Kind AdvisoryKind `json:"kind"`
-	// Index is the live index the observation is about.
-	Index string `json:"index"`
+	// Index is the live index an invalid-index observation is about.
+	Index string `json:"index,omitempty"`
+	// Label is the live enum label an enum-label-kept observation is
+	// about.
+	Label string `json:"label,omitempty"`
+}
+
+// MarshalJSON writes label on every enum-label-kept advisory, the empty label
+// PostgreSQL accepts included, since the label is what the observation is
+// about, and leaves it off the invalid-index kinds.
+func (a Advisory) MarshalJSON() ([]byte, error) {
+	type wire struct {
+		Kind  AdvisoryKind `json:"kind"`
+		Index string       `json:"index,omitempty"`
+		Label *string      `json:"label,omitempty"`
+	}
+	w := wire{Kind: a.Kind, Index: a.Index}
+	if a.Kind == AdvisoryEnumLabelKept {
+		w.Label = &a.Label
+	}
+	raw, err := json.Marshal(w)
+	if err != nil {
+		return nil, fmt.Errorf("encode %s advisory: %w", a.Kind, err)
+	}
+	return raw, nil
+}
+
+// Subject renders what the advisory is about for an operator: the index by
+// name, or the enum label as the SQL literal a file lists it as.
+func (a Advisory) Subject() string {
+	if a.Kind == AdvisoryEnumLabelKept {
+		return "label " + quoteLiteral(a.Label)
+	}
+	return fmt.Sprintf("index %q", a.Index)
 }
 
 // Advisories reports every invalid index on a plain live table, in live

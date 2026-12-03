@@ -84,8 +84,45 @@ func TestRunDesiredEnumTypeAddsLabelsInDeclaredOrder(t *testing.T) {
 	assert.Contains(t, again.Detail, "already converged")
 }
 
+// A desired enum type file that reverts a label addition no longer lists a
+// label the live type carries. PostgreSQL cannot drop it, so the plan adds
+// only the label the file adds and names the dropped one as kept. The run
+// adds that label, leaves the dropped one in place, and says the type keeps
+// it; a second run finds nothing to do and says the same.
+func TestRunDesiredEnumTypeKeepsALabelTheFileDropped(t *testing.T) {
+	pool := enumPool(t)
+	schema := testutil.NewSchema(t, pool)
+	_, err := pool.Exec(t.Context(), fmt.Sprintf(`CREATE TYPE %s.order_status AS ENUM ('new', 'paid', 'shipped')`, schema))
+	require.NoError(t, err)
+	desired := parseEnumType(t, `CREATE TYPE order_status AS ENUM ('new', 'shipped', 'delivered');`)
+	kept := []schemadiff.Advisory{{Kind: schemadiff.AdvisoryEnumLabelKept, Label: "paid"}}
+
+	report, err := diffplan.PlanEnumType(t.Context(), pool, schema, desired)
+	require.NoError(t, err)
+	assert.Equal(t, router.DispositionExecute, report.Disposition)
+	require.Len(t, report.Statements, 1)
+	assert.Equal(t, fmt.Sprintf("ALTER TYPE %s.order_status ADD VALUE 'delivered'", schema), report.Statements[0].SQL)
+	assert.Equal(t, kept, report.Advisories)
+
+	res, err := migrate.RunDesiredEnumType(t.Context(), pool,
+		migrate.EnumTypeRequest{Schema: schema, Desired: desired, ExpectedFingerprint: report.Fingerprint}, runOptions())
+	require.NoError(t, err)
+	assert.Equal(t, verdict.OutcomeExecuted, res.Outcome, "%s: %s", res.Reason, res.Detail)
+	require.Len(t, res.Verdicts, 1)
+	assert.Equal(t, []string{"new", "paid", "shipped", "delivered"}, liveEnumLabels(t, pool, schema, "order_status"))
+
+	again, err := migrate.RunDesiredEnumType(t.Context(), pool,
+		migrate.EnumTypeRequest{Schema: schema, Desired: desired}, runOptions())
+	require.NoError(t, err)
+	assert.Equal(t, verdict.OutcomeExecuted, again.Outcome)
+	assert.Empty(t, again.Plan.Statements)
+	assert.Equal(t, kept, again.Plan.Advisories)
+	assert.Equal(t, "already converged: the live enum type carries every label the file lists; nothing to run; "+
+		"PostgreSQL cannot drop an enum label, so the type keeps label 'paid', which the file no longer lists", again.Detail)
+}
+
 // A desired enum type file the live type cannot converge onto is refused
-// before anything runs, classed by why: a label the file dropped is the
+// before anything runs, classed by why: a label the file replaced is the
 // owner's to fix directly, labels listed out
 // of live order are the file's to correct, and a name that holds a table's
 // row type is not an enum at all. The live type keeps its labels.
@@ -99,12 +136,9 @@ func TestRunDesiredEnumTypeRefusesWhatItCannotConverge(t *testing.T) {
 		class   verdict.Class
 		owner   verdict.Owner
 	}{
-		{"label removed", `CREATE TYPE %s.order_status AS ENUM ('new', 'paid', 'shipped')`,
-			`CREATE TYPE order_status AS ENUM ('new', 'shipped');`,
-			"carries ('paid'), which the file no longer lists", verdict.ClassNoOnlineSafetyProblem, verdict.OwnerDirectOperator},
-		{"label renamed", `CREATE TYPE %s.order_status AS ENUM ('new', 'paid')`,
+		{"label replaced", `CREATE TYPE %s.order_status AS ENUM ('new', 'paid')`,
 			`CREATE TYPE order_status AS ENUM ('new', 'settled');`,
-			"carries ('paid'), which the file no longer lists", verdict.ClassNoOnlineSafetyProblem, verdict.OwnerDirectOperator},
+			`RENAME VALUE 'paid' TO 'settled' on the database`, verdict.ClassNoOnlineSafetyProblem, verdict.OwnerDirectOperator},
 		{"labels reordered", `CREATE TYPE %s.order_status AS ENUM ('new', 'paid')`,
 			`CREATE TYPE order_status AS ENUM ('paid', 'new', 'shipped');`,
 			"sorts its labels as ('new', 'paid'), and the file lists them as ('paid', 'new')", verdict.ClassByDesign, ""},
@@ -225,10 +259,10 @@ func TestRunDesiredEnumTypeRefusesAStalePlan(t *testing.T) {
 // A run reports executed only when the type, read again after its last
 // commit, matches the file. Here an event trigger stands in for another
 // session: when the run adds a label, it adds one the file does not list.
-// The fresh plan is then a refusal, since PostgreSQL cannot drop a label,
-// so the run fails with convergence unverifiable rather than reporting
-// executed, and the label it added stays committed with its verdict
-// executed.
+// The fresh plan keeps a label neither the file nor the reviewed plan
+// lists, so the run fails with convergence unverifiable rather than
+// reporting executed, and the label it added stays committed with its
+// verdict executed.
 func TestRunDesiredEnumTypeFailsWhenTheTypeChangesAfterTheLastCommit(t *testing.T) {
 	pool := enumPool(t)
 	schema := testutil.NewSchema(t, pool)
@@ -248,7 +282,7 @@ func TestRunDesiredEnumTypeFailsWhenTheTypeChangesAfterTheLastCommit(t *testing.
 		migrate.EnumTypeRequest{Schema: schema, Desired: desired}, runOptions())
 	require.Error(t, err)
 	assert.NotErrorIs(t, err, migrate.ErrNotConverged)
-	assert.ErrorIs(t, err, schemadiff.ErrUnsupportedChange)
+	assert.ErrorContains(t, err, "carries label 'stray', which neither the file nor the reviewed plan lists, so the type changed during the run")
 	assert.Equal(t, verdict.OutcomeFailed, res.Outcome)
 	assert.Equal(t, &migrate.Convergence{Status: migrate.ConvergenceUnverifiable}, res.Convergence)
 	require.Len(t, res.Verdicts, 1)

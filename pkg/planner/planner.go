@@ -95,6 +95,8 @@ func Reasons() []Reason {
 		ReasonPartitionKey,
 		ReasonNotNullWithoutDefault,
 		ReasonColumnLimit,
+		ReasonTablespaceNotFound,
+		ReasonTablespaceCreateDenied,
 		ReasonCascadingDrop,
 		ReasonUnsupportedOperation,
 	}
@@ -154,8 +156,9 @@ const (
 	ReasonGeneratedStored Reason = "generated-stored"
 	// ReasonTypeRewrite: a type PostgreSQL must check or convert row by
 	// row — a type conversion it cannot relabel (rewrite plus reindex), a
-	// type change that moves the column's collation (reindex alone), or an
-	// added column of a domain type with constraints.
+	// type change that moves the column's collation or retypes a column a
+	// partitioned parent's index reads (reindex alone), or an added column
+	// of a domain type with constraints.
 	ReasonTypeRewrite Reason = "type-rewrite"
 	// ReasonRelocation: SET TABLESPACE moves the heap — a rewrite-scale
 	// copy.
@@ -238,6 +241,17 @@ const (
 	// table is rebuilt, so PostgreSQL refuses the statement (SQLSTATE
 	// 54011) however few live columns the table has; it could only fail.
 	ReasonColumnLimit Reason = "column-limit"
+	// ReasonTablespaceNotFound: SET TABLESPACE on a partitioned parent
+	// names a tablespace the server does not have. PostgreSQL refuses the
+	// statement (SQLSTATE 42704), so it could only fail. Create the
+	// tablespace, or name one that exists, then re-plan.
+	ReasonTablespaceNotFound Reason = "tablespace-not-found"
+	// ReasonTablespaceCreateDenied: SET TABLESPACE on a partitioned parent
+	// names a tablespace, other than the database's default, that the
+	// connected role holds no CREATE privilege on. PostgreSQL refuses the
+	// statement (SQLSTATE 42501), so it could only fail. Grant CREATE on
+	// the tablespace to the role, then re-plan.
+	ReasonTablespaceCreateDenied Reason = "tablespace-create-denied"
 	// ReasonCascadingDrop: a drop with CASCADE, which also drops whatever
 	// depends on what it drops: a view or policy that reads a dropped
 	// column, or another table's foreign key on a dropped key. Those
@@ -298,6 +312,21 @@ const (
 	// refused and runs only when the operator accepts that lock, in one
 	// engine-owned transaction under explicit lock and statement budgets.
 	ExecutionBlockingIndexDrop Execution = "blocking-index-drop"
+	// ExecutionUnfinishedPartitionedIndexDrop: the one step is the plain
+	// DROP INDEX of a partitioned table's invalid index, the leftover of a
+	// partitioned index build that did not finish, which a desired file no
+	// longer declares. It runs as the engine's proven drop, not as the
+	// statement: under the table's advisory lock, which refuses the drop
+	// while a pg-sprite run holds it, after the progress view shows no
+	// index build on the table or any partition, and in one engine-owned
+	// transaction under the run's brief lock and statement budgets that
+	// reads the index again by OID, still invalid with the planned
+	// definition, before it drops it. The drop takes ACCESS EXCLUSIVE on
+	// the parent and every partition for the catalog change only, and also
+	// removes every partition index attached under the leftover. The
+	// statement must not be run as written, which skips the proof that no
+	// build is still running.
+	ExecutionUnfinishedPartitionedIndexDrop Execution = "unfinished-partitioned-index-drop"
 	// ExecutionPartitionedKeyBuild: the one step is an ALTER TABLE ... ADD
 	// PRIMARY KEY or ADD UNIQUE on a partitioned table, and it runs as the
 	// partitioned key build, not as the statement: each partition's unique
@@ -338,7 +367,7 @@ const (
 // format_version bump, and a consumer that meets an unrecognized value must
 // treat the sequence as unknown and refuse to run it.
 func Executions() []Execution {
-	return []Execution{ExecutionAutocommit, ExecutionPartitionedIndexBuild, ExecutionBlockingIndexDrop, ExecutionPartitionedKeyBuild, ExecutionPartitionedForeignKeyBuild, ExecutionOnlineAttach, ExecutionOnlineCreatePartition}
+	return []Execution{ExecutionAutocommit, ExecutionPartitionedIndexBuild, ExecutionBlockingIndexDrop, ExecutionPartitionedKeyBuild, ExecutionPartitionedForeignKeyBuild, ExecutionOnlineAttach, ExecutionOnlineCreatePartition, ExecutionUnfinishedPartitionedIndexDrop}
 }
 
 // Decision is the classification of one operation.
@@ -368,6 +397,12 @@ type Decision struct {
 	// of the change: with facts (a live introspection or a supplied
 	// column type) the same operation may classify as native.
 	Unverified bool `json:"unverified,omitempty"`
+	// ProbeLocked marks a column add whose catalog-only proof needed a
+	// lock another session held: the planner routed it as Unverified, and
+	// planning again once that lock is released can prove it in place. An
+	// add that is Unverified for any other reason, such as a proof that was
+	// never run, does not carry it.
+	ProbeLocked bool `json:"probe_locked,omitempty"`
 	// ProvenCatalogOnly marks an operation PostgreSQL runs on the catalog
 	// alone, never rewriting or reading the table's rows and running no
 	// code a user defined, so its cost does not grow with the table.
@@ -511,6 +546,10 @@ type Decision struct {
 	// Adding a nullable column of that type is impossible, so the manual
 	// path is the type's base type instead (see NotNullFromTypeHelp).
 	NotNullFromType string `json:"not_null_from_type,omitempty"`
+	// Column is the column the operation adds, as the statement names it,
+	// unquoted. Present only for not-null-without-default decisions, so a
+	// consumer can name the column the refusal is about.
+	Column string `json:"column,omitempty"`
 	// ConstrainedType is the added column's type, as the statement spells
 	// it with every identifier quoted, when that type is a domain with constraints, which PostgreSQL
 	// checks against every row by rewriting the table whatever default the
@@ -518,6 +557,11 @@ type Decision struct {
 	// path is the domain's base type with its constraints on the column
 	// instead (see ConstrainedTypeHelp).
 	ConstrainedType string `json:"constrained_type,omitempty"`
+	// LiveType is the column's type before an ALTER COLUMN TYPE, as
+	// format_type renders it, when the live schema has the column. Present
+	// only for alter-column-type decisions. statement.StepTypeFit reads it to
+	// list the live values the new type cannot hold.
+	LiveType string `json:"live_type,omitempty"`
 	// ReplicatingPublications names the publications that send the change
 	// on to logical replication, each rendered "publication" with its
 	// identifier quoted, when the operation adds a column they send or
@@ -621,6 +665,14 @@ const MayStallSubscriptionHelp = "add the same rule on the publisher first, so i
 // decision, phrased to follow a sentence that names the partitioned
 // tables.
 const PartitionKeyHelp = "create a new partitioned table with the new column definition and move the rows into it"
+
+// TablespaceNotFoundHelp is the operator-facing manual path for a
+// tablespace-not-found decision.
+const TablespaceNotFoundHelp = "create the tablespace, or name one that exists, then re-plan"
+
+// TablespaceCreateDeniedHelp is the operator-facing manual path for a
+// tablespace-create-denied decision.
+const TablespaceCreateDeniedHelp = "grant CREATE on the tablespace to the role, or name the database's default tablespace, which needs no grant, then re-plan"
 
 // PublishingHelp is the operator-facing order of work for a change that
 // sends subscribers a column or a table they do not have yet, for the
@@ -1071,6 +1123,15 @@ type Facts struct {
 	// an ordinary table or a partition, none for a partitioned parent.
 	// StorageUnread when the fact was not read, as in an offline lint.
 	Storage TableStorage
+	// Tablespaces maps the tablespace a SET TABLESPACE on a partitioned
+	// parent names to whether the connected role may name it
+	// (preflight.ReadTablespaceUse). A name absent from the map was not
+	// read, as in an offline lint or a host that builds Facts itself, or for
+	// a table with storage, whose move routes to copy-and-swap; on a
+	// partitioned parent an unread name keeps the metadata-only route marked
+	// unverified, and the server's own check at execution remains the
+	// backstop.
+	Tablespaces map[string]preflight.TablespaceUse
 	// SessionTimeZone is the TimeZone setting the engine's sessions run
 	// with (preflight.SessionTimeZone): the zone a change between
 	// timestamp and timestamptz reads every stored value in. Empty when
@@ -1085,6 +1146,13 @@ type Facts struct {
 	// or on a table below it (preflight.CheckedColumns). Nil when the fact
 	// was not read; a column absent from a non-nil map has no CHECK.
 	CheckedColumns map[string]bool
+	// PartitionedIndexColumns are the columns of a partitioned parent that
+	// one of its partitioned indexes reads (preflight.PartitionedIndexColumns):
+	// a type change on one rebuilds every partition's attached index under
+	// the change's exclusive lock, even a change PostgreSQL relabels. Nil when
+	// the fact was not read; a column absent from a non-nil map has no
+	// partitioned index.
+	PartitionedIndexColumns map[string]bool
 	// DefaultsRunNoUserCode names the columns whose SET DEFAULT in the
 	// statement the server proved refers to nothing a user defined
 	// (preflight.ProveExpressions). A column absent from the map is
@@ -1819,6 +1887,7 @@ func classifyOp(op statement.Op, st statement.Statement, facts Facts, sql string
 			d.Route, d.Reason, d.ColumnLimit = RouteRefuse, ReasonColumnLimit, &numbers
 		case fillsNotNullWithNull(op, facts):
 			d.Route, d.Reason, d.NotNullFromType = RouteRefuse, ReasonNotNullWithoutDefault, notNullFromType(op)
+			d.Column = op.Column
 		case op.GeneratedStored:
 			d.Route, d.Reason = RouteCopyAndSwap, ReasonGeneratedStored
 		case addColumnProof(op, facts) == statement.AddColumnDefaultRewrites:
@@ -1826,7 +1895,7 @@ func classifyOp(op statement.Op, st statement.Statement, facts Facts, sql string
 		case addColumnProof(op, facts) == statement.AddColumnTypeRewrites:
 			d.Route, d.Reason, d.ConstrainedType = RouteCopyAndSwap, ReasonTypeRewrite, spelledType(op)
 		case addColumnProof(op, facts) == statement.AddColumnUnproven:
-			d.Route, d.Reason, d.Unverified = RouteCopyAndSwap, unprovenRewriteReason(op), true
+			d.Route, d.Reason, d.Unverified, d.ProbeLocked = RouteCopyAndSwap, unprovenRewriteReason(op), true, true
 		case op.Default == statement.DefaultExpression && !addsInPlace(addColumnProof(op, facts)):
 			// No proof was run, as in an offline lint: the default may be
 			// computed for every row.
@@ -1902,6 +1971,7 @@ func classifyOp(op statement.Op, st statement.Statement, facts Facts, sql string
 
 	case statement.OpAlterColumnType:
 		d.Route, d.Reason, d.Unverified = classifyTypeChange(op, facts)
+		d.LiveType = facts.ColumnTypes[op.Column]
 		if swapsTimeZone(op, facts) {
 			d.ReadsInTimeZone = facts.SessionTimeZone
 		}
@@ -1931,7 +2001,7 @@ func classifyOp(op statement.Op, st statement.Statement, facts Facts, sql string
 		}
 
 	case statement.OpSetTablespace:
-		d.Route, d.Reason, d.Unverified = classifySetTablespace(facts.Storage)
+		d.Route, d.Reason, d.Unverified = classifySetTablespace(facts.Storage, facts.Tablespaces[op.Name])
 
 	case statement.OpAddConstraint:
 		d = classifyAddConstraint(op, st, sql, single)
@@ -2117,16 +2187,38 @@ func constraintNaming(facts Facts) statement.ConstraintNaming {
 // the tablespace as the default for partitions created later, under a
 // brief ACCESS EXCLUSIVE on the parent alone, and moves no existing
 // partition or index. Unread storage fails closed to the move, and says so.
-func classifySetTablespace(storage TableStorage) (Route, Reason, bool) {
+// On a partitioned parent the statement could still only fail when it names
+// a tablespace the server does not have or the role may not use, which
+// PostgreSQL checks before it changes anything.
+func classifySetTablespace(storage TableStorage, use preflight.TablespaceUse) (Route, Reason, bool) {
 	switch storage {
 	case StoragePartitionedParent:
-		return RouteNative, ReasonMetadataOnly, false
+		return classifyParentTablespace(use)
 	case StorageHeap:
 		return RouteCopyAndSwap, ReasonRelocation, false
 	case StorageUnread:
 		return RouteCopyAndSwap, ReasonRelocation, true
 	}
 	return RouteCopyAndSwap, ReasonRelocation, true
+}
+
+// classifyParentTablespace routes SET TABLESPACE on a partitioned parent by
+// whether the role may name the tablespace. A tablespace the planner has no
+// answer for, unread or in a state it does not know, keeps the metadata-only
+// route marked unverified, since the server may still refuse the name; the
+// server's own check at execution remains the backstop.
+func classifyParentTablespace(use preflight.TablespaceUse) (Route, Reason, bool) {
+	switch use {
+	case preflight.TablespaceMissing:
+		return RouteRefuse, ReasonTablespaceNotFound, false
+	case preflight.TablespaceCreateDenied:
+		return RouteRefuse, ReasonTablespaceCreateDenied, false
+	case preflight.TablespaceUsable:
+		return RouteNative, ReasonMetadataOnly, false
+	case preflight.TablespaceUnread:
+		return RouteNative, ReasonMetadataOnly, true
+	}
+	return RouteNative, ReasonMetadataOnly, true
 }
 
 // classifyTypeChange routes ALTER COLUMN TYPE: binary-coercible changes are
@@ -2160,9 +2252,28 @@ func classifyTypeChange(op statement.Op, facts Facts) (Route, Reason, bool) {
 		return classifyTimeZoneSwap(op, next, facts)
 	}
 	if binaryCoercible(old, next) {
-		return RouteNative, ReasonBinaryCoercible, false
+		return classifyRelabel(op, facts)
 	}
 	return RouteCopyAndSwap, ReasonTypeRewrite, false
+}
+
+// classifyRelabel classifies a type change PostgreSQL relabels in place. On
+// a partitioned parent it still rebuilds, under the change's exclusive lock
+// on the whole tree, every partition's index attached to a partitioned index
+// that reads the column, so such a change is a rewrite-scale change, not a
+// relabel; a parent whose partitioned indexes were not read fails closed to
+// it, marked unverified.
+func classifyRelabel(op statement.Op, facts Facts) (Route, Reason, bool) {
+	if facts.Storage != StoragePartitionedParent {
+		return RouteNative, ReasonBinaryCoercible, false
+	}
+	if facts.PartitionedIndexColumns == nil {
+		return RouteCopyAndSwap, ReasonTypeRewrite, true
+	}
+	if facts.PartitionedIndexColumns[op.Column] {
+		return RouteCopyAndSwap, ReasonTypeRewrite, false
+	}
+	return RouteNative, ReasonBinaryCoercible, false
 }
 
 // classifyTimeZoneSwap classifies a change between timestamp and

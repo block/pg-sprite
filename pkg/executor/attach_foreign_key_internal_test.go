@@ -38,3 +38,24 @@ func TestProveParentFKReference(t *testing.T) {
 	assert.NoError(t, proveParentFKReference(pfk, fkReference{oid: 100, schema: "app", table: "accounts"}))
 	assert.ErrorIs(t, proveParentFKReference(pfk, fkReference{oid: 200, schema: "app", table: "accounts"}), ErrInvariantViolation)
 }
+
+// The parent's two foreign keys over (account_id, region), its columns 3
+// and 4, both ON DELETE SET NULL: one clears account_id, the other region.
+// The attach does not compare the lists when it picks the table's foreign
+// key to adopt, so it would adopt one for both, and the pair is refused. Two
+// that differ in their action are two definitions and pass.
+func TestRefuseParentForeignKeysTwoThatDifferOnlyInTheirList(t *testing.T) {
+	base := catalogFK{refOID: 50, key: []int16{3, 4}, refKey: []int16{1, 2},
+		match: "s", onUpdate: "a", onDelete: "n", validated: true}
+	account, region := base, base
+	account.name, account.deleteSetColumns = "cards_account_fk", []int16{3}
+	region.name, region.deleteSetColumns = "cards_region_fk", []int16{4}
+	fks := []parentForeignKey{
+		{spec: partitionedFKSpec{name: account.name}, catalog: account},
+		{spec: partitionedFKSpec{name: region.name}, catalog: region},
+	}
+	require.ErrorIs(t, refuseParentForeignKeys(fks), ErrPartitionedForeignKeyConflict)
+
+	fks[1].catalog.onDelete, fks[1].catalog.deleteSetColumns = "c", nil
+	assert.NoError(t, refuseParentForeignKeys(fks))
+}

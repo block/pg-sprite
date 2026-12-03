@@ -79,8 +79,8 @@ func TestLintTextColorWrapsLabelsOnly(t *testing.T) {
 	require.NoError(t, err)
 
 	var plain, colored strings.Builder
-	require.NoError(t, writeLintText(&plain, palette{}, "change.sql", report))
-	require.NoError(t, writeLintText(&colored, palette{enabled: true}, "change.sql", report))
+	require.NoError(t, writeLintText(&plain, palette{}, "change.sql", report, false))
+	require.NoError(t, writeLintText(&colored, palette{enabled: true}, "change.sql", report, false))
 
 	assert.Contains(t, colored.String(), ansiWarning)
 	assert.Contains(t, colored.String(), ansiBold)
@@ -211,6 +211,7 @@ func fullVerdict(t *testing.T) verdict.Verdict {
 		StatisticsRefresh:         &verdict.StatisticsRefresh{Columns: []string{"c"}, Pending: `ANALYZE "t"`},
 		IndexUsage:                &verdict.IndexUsage{IdxScans: 7, Unique: true, TrackCounts: true},
 		LockHolder:                &verdict.LockHolder{PID: 4123, Table: "public.t", Held: 3 * time.Second},
+		PartitionedIndexFault:     &verdict.PartitionedIndexFault{Index: `"public"."t_uq_p16397"`, Partition: `"public"."t_2026_02"`, Resumable: true},
 		RefusedStatements: []verdict.RefusedStatement{
 			{Statement: 2, Line: 6, Column: 1, Detail: "statement kind not allowed in a desired schema: COMMENT ON TABLE t IS 'x'"},
 			{Statement: 3, Line: 8, Column: 3, Detail: "statement kind not allowed in a desired schema: CREATE FUNCTION f() ..."},

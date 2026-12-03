@@ -60,7 +60,9 @@ drops a column a view reads, which PostgreSQL refuses, and `dependent-policy`,
 `partition-key` are the same refusal for a column a row-level security policy, a trigger, a
 rewrite rule, a publication's column list or row filter, a generated column, or a partition key depends on. `not-null-without-default` is a refusal: the operation adds a `NOT NULL` column
 that nothing fills to a table with rows, which PostgreSQL refuses. `column-limit` is a refusal:
-the operation adds a column to a table that has no column number left. `cascading-drop` is a
+the operation adds a column to a table that has no column number left. `tablespace-not-found`
+and `tablespace-create-denied` are refusals: a `SET TABLESPACE` on a partitioned parent names a
+tablespace the server does not have, or one the role may not use. `cascading-drop` is a
 refusal as well:
 the drop's `CASCADE` would also drop objects outside the statement. `unsupported-operation` means the planner does not recognize the operation or
 knows no safe path for it. The exclusion-constraint carve-out above is a known full-scan cost
@@ -261,12 +263,30 @@ ALTER TABLE t ADD CONSTRAINT t_pkey PRIMARY KEY USING INDEX t_pkey;  -- brief lo
 | `SET TABLESPACE` on a **partitioned parent** | ACCESS EXCLUSIVE on **parent** (brief) | No | Blocked on parent while held | ❌ No | The parent has no heap: sets the default tablespace for partitions created later and moves no existing partition or index. [`metadata-only`](#metadata-only) |
 | `SET (fillfactor=...)` and most reloptions | SHARE UPDATE EXCLUSIVE | No | Yes | ❌ No | Applies to new rows |
 | `CLUSTER` / `VACUUM FULL` | ACCESS EXCLUSIVE | **Yes** (full rewrite) | No | ✅ **Yes** (`pg_repack`) | Use `pg_repack` |
-| `CREATE TABLE ... PARTITION OF` | ACCESS EXCLUSIVE on **parent** (brief) | No | Blocked on parent while held | ❌ No | Brief unless the parent has a `DEFAULT` partition, which it scans while it holds the parent; it also queues behind long-running queries and then blocks every reader of the parent. With a `DEFAULT` partition, create the table on its own and [attach it](#safe-pattern-attach-a-partition-without-a-scan-or-an-index-build) instead |
-| `ATTACH PARTITION` | SHARE UPDATE EXCLUSIVE on parent; ACCESS EXCLUSIVE on the attached table and on the `DEFAULT` partition, which are scanned unless proven | No | Yes on the parent; blocked on the attached table and `DEFAULT` while held | ➖ Native pattern | [Prove the bound on both tables and build the parent's indexes first](#safe-pattern-attach-a-partition-without-a-scan-or-an-index-build) |
+| `CREATE TABLE ... PARTITION OF` | ACCESS EXCLUSIVE on **parent** (brief) | No | Blocked on parent while held | ❌ No | Brief unless the parent has a `DEFAULT` partition, which it scans while it holds the parent; it also queues behind long-running queries and then blocks every reader of the parent. With a `DEFAULT` partition, create the table on its own and [attach it](#safe-pattern-attach-a-partition-without-a-scan-or-an-index-build) instead. `pg-sprite migrate --alter` runs a bare, schema-qualified `CREATE TABLE ... PARTITION OF ... FOR VALUES` that way, without locking the parent against reads or writes, on a parent with no `DEFAULT` partition |
+| `ATTACH PARTITION` | SHARE UPDATE EXCLUSIVE on parent; ACCESS EXCLUSIVE on the attached table and on the `DEFAULT` partition, which are scanned unless proven | No | Yes on the parent; blocked on the attached table and `DEFAULT` while held | ➖ Native pattern | [Prove the bound on both tables and build the parent's indexes first](#safe-pattern-attach-a-partition-without-a-scan-or-an-index-build); `migrate --alter` does this itself unless the parent has a `DEFAULT` partition or a bound, index, or key it cannot prove or give ([refusals](capabilities.md#partitioned-tables)) |
 | `DETACH PARTITION` | ACCESS EXCLUSIVE on parent and partition | No | No | ➖ Use `CONCURRENTLY` | The only detach when the parent has a `DEFAULT` partition |
 | `DETACH PARTITION CONCURRENTLY` | SHARE UPDATE EXCLUSIVE on parent and partition, then ACCESS EXCLUSIVE on the partition alone | No | Yes | ❌ No | PG 14+; two transactions, never in a transaction block; refused when the parent has a `DEFAULT` partition. Between them it waits for every transaction that could still see the partition through the parent (a lock wait, so `lock_timeout` cancels it), and rows routed into the partition's range fail meanwhile; an interrupted run leaves the partition detach-pending until `DETACH PARTITION ... FINALIZE` |
 
 ### Safe pattern: attach a partition without a scan or an index build
+
+pg-sprite runs this pattern for you: `migrate --alter` takes a lone
+`ALTER TABLE schema.parent ATTACH PARTITION table FOR VALUES ...` and runs it as the
+online attach, which reads the parent from the catalog and, while writes continue, gives
+the table a validated `CHECK` proving the bound, the parent's `CHECK` constraints and
+`NOT NULL`s, the parent's indexes built concurrently (a unique one backing its constraint
+through `USING INDEX`), and the parent's foreign keys, validated. It then attaches in one
+brief transaction that scans and builds nothing, and drops its proof `CHECK`. Each step
+commits on its own, and running the same statement again resumes. The refusals and failure
+codes are in [capabilities.md](capabilities.md#partitioned-tables), and what `--dry-run`
+shows is the [`online-attach` execution contract](plan-report.md#execution-contracts-execution-safer_sql_execution).
+It refuses a parent that has a `DEFAULT` partition, a bound it cannot prove with a `CHECK`
+(such as an expression or collated partition key), and a parent index, key, or foreign key
+it cannot give the table (such as an `EXCLUDE` constraint or a `DEFERRABLE` key), and
+`ATTACH PARTITION ... DEFAULT` stays refused; for those the manual steps below remain the
+online path, where you write the proof yourself
+([limitations](limitations.md#boundaries-at-a-glance)).
+The rest of this section explains what the attach proves and how to do it by hand.
 
 `ATTACH PARTITION` does up to four pieces of work, and skips each one only when something
 already proves it is unnecessary:
@@ -921,6 +941,37 @@ tables at the limit and the numbers the table has free in `decisions[].column_li
 and the help offers adding fewer columns only when some are free. The planner reads the
 highest number from the catalog; the linter has no live facts and never reports it.
 
+### `tablespace-not-found`
+
+| Verdict | Lock | Scan / rewrite | Dry-run exit |
+|---|---|---|---|
+| refused — never executed | — | — | 2 |
+
+A `SET TABLESPACE` on a partitioned parent names a tablespace the server does not have.
+PostgreSQL looks the tablespace up before it changes anything and refuses the statement
+(`tablespace "…" does not exist`, SQLSTATE `42704`). The planner reads `pg_tablespace` by
+the name the statement gives and refuses the statement with class `environmental`: create
+the tablespace, or name one that exists, then re-plan. A `SET TABLESPACE` on a table with
+storage is `relocation` whatever it names, since its route refuses before anything runs
+anyway. The linter has no live facts and never reports it.
+
+### `tablespace-create-denied`
+
+| Verdict | Lock | Scan / rewrite | Dry-run exit |
+|---|---|---|---|
+| refused — never executed | — | — | 2 |
+
+A `SET TABLESPACE` on a partitioned parent names a tablespace the connected role holds no
+`CREATE` privilege on. PostgreSQL checks that privilege before it changes anything and
+refuses the statement (`permission denied for tablespace …`, SQLSTATE `42501`), except for
+the database's default tablespace, which every role may use without the grant. The
+planner asks the server the same question, `has_tablespace_privilege(tablespace, 'CREATE')`,
+which counts the roles the connected role inherits and passes a superuser, and skips it
+for the database's default tablespace as PostgreSQL does. The refusal carries reason
+`insufficient-privileges` and class `environmental`: grant `CREATE` on the tablespace to the
+role, or name the database's default tablespace, then re-plan. The linter has no live facts
+and never reports it.
+
 ### `cascading-drop`
 
 | Verdict | Lock | Scan / rewrite | Dry-run exit |
@@ -969,7 +1020,7 @@ reviewed plan and `--allow-destructive` names the table.
 
 | Verdict | Lock | Scan / rewrite | Lint exit |
 |---|---|---|---|
-| lint error — the script fails at this statement | none: PostgreSQL refuses the statement before it starts | — | 1 |
+| lint error — the script fails at this statement | none: PostgreSQL refuses the statement before it starts | — | 2 |
 
 A `CONCURRENTLY` operation (`CREATE INDEX`, `DROP INDEX`, `REINDEX`, or `DETACH
 PARTITION`) sits inside a transaction block the script opens with `BEGIN` or
@@ -982,7 +1033,7 @@ it is a property of the script, and `migrate` takes one statement at a time.
 
 | Verdict | Lock | Scan / rewrite | Lint exit |
 |---|---|---|---|
-| lint warning — runs, but blocks | the lock the earlier statement took, held until `COMMIT` | full validation scan under that lock | 1 |
+| lint warning — runs, but blocks | the lock the earlier statement took, held until `COMMIT` | full validation scan under that lock | 0 on its own; 2 for a script, whose `BEGIN` and `COMMIT` are error findings |
 
 A `VALIDATE CONSTRAINT` sits inside a transaction block the script opens with
 `BEGIN` or `START TRANSACTION`, after an earlier statement in the same block locked
@@ -1031,7 +1082,11 @@ The plan routes to the copy-and-swap backend for an operation the engine does
 not carry yet — a volatile column default, a stored generated column, a
 relocation. Refused; nothing executes. A general type change (`type-rewrite`)
 is the operation the backend carries today; until the others land they need a
-manual online plan.
+manual online plan. One case is not a missing capability: when the only
+operations routed there are `ADD COLUMN`s whose catalog-only proof met a lock
+another session held, the refusal carries cause `add-column-probe-locked` and
+class `environmental`, and planning the statement again once the lock is
+released can run it natively.
 
 ### `unsupported-partitioned-parent`
 

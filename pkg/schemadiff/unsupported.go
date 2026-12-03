@@ -56,7 +56,10 @@ const (
 	// declares holds a type that is not an enum.
 	CauseEnumTypeKind UnsupportedCause = "enum-type-kind"
 	// CauseEnumValueRemoved refuses when the live enum type carries a label
-	// the desired file no longer lists, removed or renamed.
+	// the desired file no longer lists and the file lists a new label in its
+	// place, which may be a rename. A label the file dropped with nothing in
+	// its place is not refused: it stays on the type, reported as an
+	// AdvisoryEnumLabelKept.
 	CauseEnumValueRemoved UnsupportedCause = "enum-value-removed"
 	// CauseEnumValueReordered refuses when the desired file lists the live
 	// enum type's labels in another order.

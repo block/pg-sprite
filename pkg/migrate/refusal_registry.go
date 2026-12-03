@@ -49,6 +49,15 @@ func backendUnavailableRefusal() verdict.Refusal {
 	return verdict.CapabilityBoundary(verdict.ReasonBackendUnavailable)
 }
 
+// addColumnProbeLockedRefusal: the statement routes off the native path only
+// because a column add's catalog-only proof met another session's lock. The
+// engine may run it natively once the lock is released and the statement is
+// planned again, so the class is environmental, not a missing backend.
+func addColumnProbeLockedRefusal() verdict.Refusal {
+	return verdict.Environmental(verdict.ReasonBackendUnavailable).
+		WithCause(verdict.CauseAddColumnProbeLocked)
+}
+
 // tableTooLargeRefusal: the size policy prevents a blind bounded attempt.
 func tableTooLargeRefusal() verdict.Refusal {
 	return verdict.Environmental(verdict.ReasonTableTooLarge)
@@ -127,6 +136,7 @@ func siteRefusals() []siteRefusal {
 		{"rewrite-required", rewriteRequiredRefusal()},
 		{"app-breaking-rename", appBreakingRenameRefusal()},
 		{"backend-unavailable", backendUnavailableRefusal()},
+		{"backend-unavailable/add-column-probe-locked", addColumnProbeLockedRefusal()},
 		{"table-too-large", tableTooLargeRefusal()},
 		{"insufficient-privileges", insufficientPrivilegesRefusal()},
 		{"budget-exceeded", budgetExceededRefusal()},
@@ -149,7 +159,9 @@ func siteRefusals() []siteRefusal {
 // gateRefusal classifies the statement-type gate's refusal of a kind the
 // imperative front door does not admit. ok is false for the admitted kinds
 // (ALTER TABLE, CREATE INDEX, ALTER INDEX ... RENAME TO, ALTER TYPE ...
-// ADD VALUE, CREATE TYPE ... AS ENUM). concurrent distinguishes the already-safe maintenance forms —
+// ADD VALUE, CREATE TYPE ... AS ENUM). Gate admits a CREATE TABLE ...
+// PARTITION OF before it asks, so a CREATE TABLE that reaches it is any
+// other one. concurrent distinguishes the already-safe maintenance forms —
 // which pg-sprite need not wrap — from the plain forms it refuses in favor
 // of their concurrent idiom.
 func gateRefusal(kind statement.Kind, concurrent bool, target statement.IndexTarget) (verdict.Refusal, bool) {
