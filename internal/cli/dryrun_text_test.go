@@ -405,14 +405,15 @@ func TestDryRunTextRefusalAndDestructive(t *testing.T) {
 	assert.Contains(t, text, "1 refused\n")
 }
 
-// A dropped index or unique constraint names what keeps its uniqueness and
-// its lookups under the destructive warning, so a reviewer reads that the
-// drop lets no duplicate in and leaves queries an index to use.
+// A dropped index or constraint names what keeps its uniqueness, its
+// lookups or its rule under the destructive warning, so a reviewer reads
+// that the drop lets no duplicate in, leaves queries an index to use, and
+// leaves every row checked.
 func TestDryRunTextNamesWhatKeepsADroppedIndex(t *testing.T) {
 	cases := []struct {
-		name            string
-		unique, lookups string
-		want            []string
+		name                  string
+		unique, lookups, rule string
+		want                  []string
 	}{
 		{name: "lookups only", lookups: "posts_user_id_created_at_idx",
 			want: []string{"note:\n  posts_user_id_created_at_idx answers the same lookups, and is in place\n  before this drop runs\n"}},
@@ -422,6 +423,8 @@ func TestDryRunTextNamesWhatKeepsADroppedIndex(t *testing.T) {
 			want: []string{"note:\n  posts_slug_key keeps the same uniqueness and answers the same lookups,\n  and is in place before this drop runs\n"}},
 		{name: "mixed-case name prints quoted", lookups: "Posts_Slug_Idx",
 			want: []string{"note:\n  \"Posts_Slug_Idx\" answers the same lookups, and is in place before this\n  drop runs\n"}},
+		{name: "a renamed rule", rule: "posts_author_fk",
+			want: []string{"note:\n  posts_author_fk checks every row against the same rule, and is in place\n  before this drop runs\n"}},
 		{name: "two objects", unique: "posts_slug_key", lookups: "posts_slug_idx",
 			want: []string{
 				"note:\n  posts_slug_key keeps the same uniqueness, and is in place before this\n  drop runs\n",
@@ -440,6 +443,7 @@ func TestDryRunTextNamesWhatKeepsADroppedIndex(t *testing.T) {
 				Disposition:      router.DispositionExecute,
 				UniquenessKeptBy: tc.unique,
 				LookupsKeptBy:    tc.lookups,
+				RuleKeptBy:       tc.rule,
 			})
 
 			var out strings.Builder
