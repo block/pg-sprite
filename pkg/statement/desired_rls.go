@@ -75,6 +75,7 @@ type DesiredWithRowSecurity struct {
 	definition  DesiredSchema
 	statements  []Statement
 	policyReads []QualifiedName
+	policies    []string
 }
 
 // Table returns the declaration's unqualified table name.
@@ -115,6 +116,12 @@ func (d DesiredWithRowSecurity) WithExtensionSchemas(schemas ...string) (Desired
 // schema-qualified as the file names it, sorted and without duplicates. The
 // slice is a copy.
 func (d DesiredWithRowSecurity) PolicyReads() []QualifiedName { return slices.Clone(d.policyReads) }
+
+// Policies returns the names of the policies the file declares on its table,
+// sorted. A consumer that is told a policy reads a column learns from it
+// whether the file declares that policy or something outside the file does.
+// The slice is a copy.
+func (d DesiredWithRowSecurity) Policies() []string { return slices.Clone(d.policies) }
 
 // ParseDesiredWithRowSecurity admits table/index definitions followed by RLS
 // settings, policies, and policy comments. It requires explicit ENABLE/DISABLE;
@@ -168,6 +175,9 @@ func parseDesiredWithRowSecurityTree(source *desiredSource, tree *pganalyze.Pars
 			return DesiredWithRowSecurity{}, err
 		}
 		d.policyReads = append(d.policyReads, reads...)
+		if policy := node.GetCreatePolicyStmt(); policy != nil {
+			d.policies = append(d.policies, policy.GetPolicyName())
+		}
 		if target != d.table {
 			return DesiredWithRowSecurity{}, ErrRowSecurityDeclaration
 		}
@@ -188,6 +198,7 @@ func parseDesiredWithRowSecurityTree(source *desiredSource, tree *pganalyze.Pars
 	d.statements = append(d.statements, comments...)
 	slices.SortFunc(d.policyReads, compareQualifiedNames)
 	d.policyReads = slices.Compact(d.policyReads)
+	slices.Sort(d.policies)
 	return d, nil
 }
 

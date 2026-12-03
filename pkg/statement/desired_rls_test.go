@@ -237,3 +237,25 @@ func TestDesiredWithRowSecurityWithExtensionSchemas(t *testing.T) {
 	_, err = d.WithExtensionSchemas("pg_catalog")
 	require.ErrorIs(t, err, ErrExtensionSchema)
 }
+
+// The declaration names the policies the file declares on its table, so a
+// consumer told that a policy reads a column can tell whether this file
+// declares it. A file that enables row security with no policy declares none.
+func TestParseDesiredWithRowSecurityNamesItsPolicies(t *testing.T) {
+	ds, err := ParseDesiredWithRowSecurity(`CREATE TABLE documents (id bigint, owner_id bigint);
+ ALTER TABLE documents ENABLE ROW LEVEL SECURITY;
+ CREATE POLICY writers ON documents FOR INSERT WITH CHECK (owner_id = 1);
+ CREATE POLICY "Owners read" ON documents FOR SELECT USING (owner_id = 1);
+ COMMENT ON POLICY writers ON documents IS 'inserts by the owner';`)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"Owners read", "writers"}, ds.Policies())
+
+	returned := ds.Policies()
+	returned[0] = "changed"
+	assert.Equal(t, []string{"Owners read", "writers"}, ds.Policies(), "Policies returns a copy")
+
+	none, err := ParseDesiredWithRowSecurity(`CREATE TABLE documents (id bigint);
+ ALTER TABLE documents ENABLE ROW LEVEL SECURITY;`)
+	require.NoError(t, err)
+	assert.Empty(t, none.Policies())
+}
