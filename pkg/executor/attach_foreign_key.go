@@ -47,7 +47,9 @@ type parentForeignKey struct {
 // key references.
 // Each foreign key is then the leaf step's work, which reads and decides
 // every call, so a rerun resumes, and refuses, typed, a derived name held by
-// another constraint and two foreign keys of the definition on the table. A
+// another constraint, two foreign keys of the definition on the table, and
+// one on the table, validated or NOT VALID, whose ON DELETE column list is
+// not the parent's, which the attach could adopt in place of the step's. A
 // failure returns the results of the foreign keys before it, which stay on
 // the table. The table is a standalone node, not yet a partition, and every
 // statement proves it still is. Each VALIDATE is bounded by b. The caller
@@ -91,7 +93,7 @@ func ensureAttachForeignKeys(ctx context.Context, pool *pgxpool.Pool, parentOID 
 	}
 	results := make([]attachForeignKeyResult, 0, len(enforced))
 	for i, pfk := range enforced {
-		res, err := ensureLeafForeignKey(ctx, pool, resolvedFK{spec: pfk.spec, ref: refs[i], serverMajor: major}, table, b, started)
+		res, err := ensureLeafForeignKey(ctx, pool, resolvedFK{spec: pfk.spec, ref: refs[i], serverMajor: major, attach: true}, table, b, started)
 		if err != nil {
 			return results, fmt.Errorf("give %s the foreign key %s: %w", table.qualified(), pfk.spec.name, err)
 		}

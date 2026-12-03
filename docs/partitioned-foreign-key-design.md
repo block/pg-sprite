@@ -58,6 +58,7 @@ rerun resumes at that leaf, keeping every leaf already done.
 | Two or more matching foreign keys | refused, `partitioned-foreign-key-conflict` |
 | A matching foreign key already attached to a parent's | refused, `partitioned-foreign-key-conflict` |
 | A validated foreign key, attached to nothing, that matches but for its `ON DELETE` column list | refused, `partitioned-foreign-key-conflict` |
+| A `NOT VALID` foreign key, attached to nothing, that matches but for its `ON DELETE` column list | left alone by the build; refused, `partitioned-foreign-key-conflict`, by the online attach's foreign key step |
 
 "Matching" is the comparison the server makes before it adopts: the same referenced table, the
 same referencing and referenced columns in order, the same `MATCH`, `ON UPDATE`, `ON DELETE`,
@@ -68,7 +69,14 @@ the first such key by name, so one that differs only in its list could be adopte
 step's, and with it a delete rule the parent does not have. That key is refused: recreate it with
 the requested list, or drop it, and rerun. A foreign key of another list that is `NOT VALID` or
 already attached to a parent's is not one the server adopts, and is left alone, as are foreign
-keys of another definition. PostgreSQL 14 has no column list, and the dry run and the build refuse one
+keys of another definition. The online attach gives a standalone table its parent's foreign keys
+through the same leaf step, and there a `NOT VALID` one of another list is refused too, on every
+major from 15. From PostgreSQL 18 the attach adopts a `NOT VALID` foreign key and validates it
+under its `ACCESS EXCLUSIVE` lock, so the attach's check before the `ATTACH` counts such a key,
+on every major, as one the attach may pick in place of the step's. A foreign key the step added
+beside it would leave the table never ready, every rerun stopping with the retryable
+`attach-partition-not-ready`; the step refuses it first, permanently, naming it. Recreate it with
+the parent's list, or drop it, and rerun. PostgreSQL 14 has no column list, and the dry run and the build refuse one
 there (`partitioned-foreign-key-unsupported-shape`). The build decides every
 partition before its first leaf step, so a refusal on a late partition leaves the earlier ones as
 they were.

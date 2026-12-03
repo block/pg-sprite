@@ -525,6 +525,58 @@ func TestEnsureAttachForeignKeysRefusesAForeignKeyItCannotGive(t *testing.T) {
 			assert.Equal(t, []string{"cards_2027_account_fk"}, slices.Collect(maps.Keys(f.tableFKs(t, "cards_2027"))))
 		})
 
+		// The same foreign key NOT VALID is one the check before the ATTACH
+		// counts as a candidate the attach may pick, and from PostgreSQL 18
+		// the attach adopts a NOT VALID one and validates it under its
+		// lock. A foreign key the step added beside it would never make the
+		// table ready, so every rerun of the online attach would stop at
+		// that check; the step refuses it instead, permanently, naming it,
+		// and adds nothing.
+		t.Run("a NOT VALID table foreign key that differs only in its ON DELETE column list", func(t *testing.T) {
+			f := newFixture(t)
+			if major := f.serverMajor(t); major < 15 {
+				t.Skipf("PostgreSQL %d has no ON DELETE column list", major)
+			}
+			f.exec(t, `
+				CREATE TABLE %[1]s.accounts (
+					id bigint NOT NULL,
+					region int NOT NULL,
+					PRIMARY KEY (id, region)
+				);
+				CREATE TABLE %[1]s.cards (
+					id bigint NOT NULL,
+					issued date NOT NULL,
+					account_id bigint,
+					region int,
+					CONSTRAINT cards_account_fk FOREIGN KEY (account_id, region)
+						REFERENCES %[1]s.accounts (id, region) ON DELETE SET NULL (account_id)
+				) PARTITION BY RANGE (issued);
+				CREATE TABLE %[1]s.cards_2027 (
+					id bigint NOT NULL,
+					issued date NOT NULL,
+					account_id bigint,
+					region int
+				);
+				ALTER TABLE %[1]s.cards_2027
+					ADD CONSTRAINT cards_2027_account_fk FOREIGN KEY (account_id, region)
+					REFERENCES %[1]s.accounts (id, region) ON DELETE SET NULL NOT VALID`)
+			before := f.tableFKs(t, "cards_2027")
+			require.Len(t, before, 1)
+			require.False(t, before["cards_2027_account_fk"].validated)
+
+			for range 2 {
+				_, err := f.attachOnlineTo(t, "cards", f.pool, `ALTER TABLE %[1]s.cards
+					ATTACH PARTITION %[1]s.cards_2027
+					FOR VALUES FROM ('2027-01-01') TO ('2028-01-01')`, attachFlowOptions, RunStep{})
+				require.ErrorIs(t, err, ErrPartitionedForeignKeyConflict)
+				assert.Equal(t, CodePartitionedForeignKeyConflict, OutcomeCode(err))
+				assert.True(t, OutcomeCode(err).Permanent(), "a rerun meets the same foreign key")
+				assert.ErrorContains(t, err, "cards_2027_account_fk")
+				assert.Equal(t, before, f.tableFKs(t, "cards_2027"), "no foreign key is added or validated")
+				assert.Empty(t, f.partitionBound(t, "cards_2027"), "the table is not attached")
+			}
+		})
+
 		// A foreign key to a partitioned table puts one more foreign key on
 		// the referencing table per referenced partition. The step reads
 		// past those and refuses the partitioned reference.

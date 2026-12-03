@@ -30,6 +30,13 @@ type resolvedFK struct {
 	spec        partitionedFKSpec
 	ref         fkReference
 	serverMajor int
+	// attach is whether the step gives a standalone table a foreign key of
+	// the parent it is about to be attached to, rather than a leaf of the
+	// partitioned foreign key build. The attach's check before the ATTACH
+	// (pairAttachForeignKeys) counts a NOT VALID foreign key of the
+	// definition as one the attach may pick, so the decision refuses more
+	// for it (decideLeafForeignKey).
+	attach bool
 }
 
 // resolveFKReference resolves the referenced table by name and its
@@ -329,12 +336,18 @@ type leafFKPlan struct {
 // statement does not adopt them. One it would adopt (isAdoptable) that
 // differs only in its ON DELETE column list is refused, because the server
 // picks among the adoptable ones by name, so it could take that one in place
-// of the step's.
+// of the step's. For an attach, the same foreign key NOT VALID is refused
+// too (refuseNotValidColumnListFK).
 func decideLeafForeignKey(node partitionNode, name string, fk resolvedFK, facts leafFKFacts) (leafFKPlan, error) {
 	for _, k := range adoptableForeignKeys(facts.foreignKeys, fk.spec, facts.attnums, fk.ref) {
 		if !k.isRequested(fk.spec, facts.attnums, fk.ref) {
 			return leafFKPlan{}, fmt.Errorf("%w: foreign key %s on partition %s has an ON DELETE column list, which the server does not compare when it chooses the foreign key the parent's statement adopts, so the parent's could adopt it in place of the requested one",
 				ErrPartitionedForeignKeyConflict, k.name, node.qualified())
+		}
+	}
+	if fk.attach {
+		if err := refuseNotValidColumnListFK(node, fk, facts); err != nil {
+			return leafFKPlan{}, err
 		}
 	}
 	matches := requestedForeignKeys(facts.foreignKeys, fk.spec, facts.attnums, fk.ref)
@@ -363,4 +376,35 @@ func decideLeafForeignKey(node partitionNode, name string, fk resolvedFK, facts 
 			ErrPartitionedForeignKeyNameTaken, node.qualified(), name)
 	}
 	return leafFKPlan{state: leafFKAddNeeded}, nil
+}
+
+// refuseNotValidColumnListFK refuses, for an attach, a NOT VALID foreign key
+// attached to no parent's that has the requested definition apart from its
+// ON DELETE column list (notValidColumnListFK). The attach does not compare
+// the list when it picks the table's foreign key to adopt, and from
+// PostgreSQL 18 it adopts a NOT VALID one and validates it under its ACCESS
+// EXCLUSIVE lock. Its check before the ATTACH (pairAttachForeignKeys)
+// therefore counts such a foreign key, on every major, as one the attach may
+// pick in place of the step's, and a foreign key the step added beside it
+// would never make the table ready: every rerun would stop at that check.
+// The partitioned foreign key build leaves such a foreign key alone, since
+// PostgreSQL 14 to 17 adopt only a validated one.
+func refuseNotValidColumnListFK(node partitionNode, fk resolvedFK, facts leafFKFacts) error {
+	for _, k := range facts.foreignKeys {
+		if notValidColumnListFK(k, fk, facts.attnums) {
+			return fmt.Errorf("%w: foreign key %s on %s is NOT VALID and has an ON DELETE column list other than the parent's; the attach does not compare the list when it chooses the foreign key to adopt, and from PostgreSQL 18 it adopts a NOT VALID one and validates it under its lock, so it could adopt this one in place of the requested one; drop it, or replace it with one of the parent's column list",
+				ErrPartitionedForeignKeyConflict, k.name, node.qualified())
+		}
+	}
+	return nil
+}
+
+// notValidColumnListFK reports whether k is NOT VALID, attached to no
+// parent's foreign key, and of the requested definition on a table whose
+// foreign key columns are attnums except for its ON DELETE column list.
+func notValidColumnListFK(k catalogFK, fk resolvedFK, attnums []int16) bool {
+	if k.validated || k.parentOID != 0 {
+		return false
+	}
+	return k.sameDefinition(fk.spec, attnums, fk.ref) && !k.isRequested(fk.spec, attnums, fk.ref)
 }

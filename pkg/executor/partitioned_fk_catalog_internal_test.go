@@ -171,6 +171,25 @@ func TestDecideLeafForeignKeyRefusals(t *testing.T) {
 			require.ErrorIs(t, err, ErrPartitionedForeignKeyConflict)
 		})
 	}
+
+	// The online attach's check before the ATTACH counts the same foreign
+	// key NOT VALID as one the attach may pick, so for an attach it is
+	// refused too, naming it, whether or not the requested one is there.
+	// The partitioned build leaves it alone (TestDecideLeafForeignKey).
+	attach := setNull
+	attach.attach = true
+	notValidListed := listed
+	notValidListed.validated = false
+	for name, fks := range map[string][]catalogFK{
+		"alone":                    {notValidListed},
+		"beside the requested one": {exact, notValidListed},
+	} {
+		t.Run("for an attach, a NOT VALID column-list foreign key "+name, func(t *testing.T) {
+			_, err := decideLeafForeignKey(node, derived, attach, leafFKFacts{attnums: []int16{2}, foreignKeys: fks, nameHeld: true})
+			require.ErrorIs(t, err, ErrPartitionedForeignKeyConflict)
+			assert.ErrorContains(t, err, "a_jan_account_fk")
+		})
+	}
 }
 
 // The parent adopts a partition's foreign key only when every rule matches,
