@@ -178,3 +178,28 @@ func TestAttachPartitionOnlineStopsAtADefaultRowInsideTheBound(t *testing.T) {
 		assert.Empty(t, f.proofConstraints(t, "orders_default"))
 	})
 }
+
+// A hash bound on a text key has no CHECK that implies it, so the attach
+// stops before it gives the table anything. The stop happens after the
+// table was resolved, so the report still names it.
+func TestAttachPartitionOnlineNamesTheTableWhenTheBoundIsUnprovable(t *testing.T) {
+	withAttachProofServer(t, func(t *testing.T, newFixture func(t *testing.T) attachProofFixture) {
+		f := newFixture(t)
+		f.exec(t, `
+			CREATE TABLE %[1]s.tags (
+				name text
+			) PARTITION BY HASH (name);
+			CREATE TABLE %[1]s.tags_p0 (
+				name text
+			)`)
+
+		rep, err := f.attachOnlineTo(t, "tags", f.pool, `ALTER TABLE %[1]s.tags
+			ATTACH PARTITION %[1]s.tags_p0
+			FOR VALUES WITH (MODULUS 2, REMAINDER 0)`, attachFlowOptions, RunStep{})
+
+		require.ErrorIs(t, err, errAttachBoundUnprovable)
+		assert.Equal(t, f.schema, rep.Schema)
+		assert.Equal(t, "tags_p0", rep.Table)
+		assert.Empty(t, rep.Steps, "nothing was given to the table")
+	})
+}

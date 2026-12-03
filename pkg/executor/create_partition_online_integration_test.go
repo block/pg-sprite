@@ -53,9 +53,25 @@ const createEvents2027Online = `CREATE TABLE %[1]s.events_2027
 // for the fixture's schema, preflighting the events table.
 func (f attachProofFixture) createOnline(t *testing.T, sql string) (AttachPartitionReport, error) {
 	t.Helper()
+	return f.createOnlineWith(t, sql, attachFlowOptions)
+}
+
+// createOnlineWith is createOnline under the options o.
+func (f attachProofFixture) createOnlineWith(t *testing.T, sql string, o AttachPartitionOptions) (AttachPartitionReport, error) {
+	t.Helper()
 	pt, err := preflight.CheckTable(t.Context(), f.pool, f.schema, "events", preflight.NoSizeLimit)
 	require.NoError(t, err)
-	return CreatePartitionOnline(t.Context(), dbconn.Config{URL: f.url}, f.pool, pt, fmt.Sprintf(sql, f.schema), attachFlowOptions)
+	return CreatePartitionOnline(t.Context(), dbconn.Config{URL: f.url}, f.pool, pt, fmt.Sprintf(sql, f.schema), o)
+}
+
+// tableExists reports whether the fixture's schema holds a relation named
+// table.
+func (f attachProofFixture) tableExists(t *testing.T, table string) bool {
+	t.Helper()
+	var exists bool
+	require.NoError(t, f.pool.QueryRow(t.Context(), `SELECT to_regclass($1) IS NOT NULL`,
+		pgx.Identifier{f.schema, table}.Sanitize()).Scan(&exists))
+	return exists
 }
 
 // partitionCatalog describes a partition as the catalog holds it, with every
@@ -119,6 +135,9 @@ func TestCreatePartitionOnlineMakesThePartitionThePlainStatementMakes(t *testing
 		require.NoError(t, err)
 		require.NotEmpty(t, rep.Steps)
 		assert.Equal(t, AttachPartitionStep{Kind: AttachPartitionStepTable, Name: "events_2027", Action: "created"}, rep.Steps[0])
+		// The create copied the parent's CHECK, so the attach finds it
+		// rather than adding and validating its own.
+		assert.Contains(t, rep.Steps, AttachPartitionStep{Kind: AttachPartitionStepCheck, Name: "events_total_check", Action: "found"})
 		assert.True(t, rep.Attached)
 		assert.Equal(t, "events_2027", rep.Table)
 		assert.Equal(t, "FOR VALUES FROM ('2027-01-01') TO ('2028-01-01')", rep.Bound)
@@ -220,9 +239,53 @@ func TestCreatePartitionOnlineRefusesAnotherShape(t *testing.T) {
 			ATTACH PARTITION %[1]s.events_2026
 			FOR VALUES FROM ('2026-01-01') TO ('2027-01-01')`)
 		require.ErrorIs(t, err, statement.ErrCreatePartitionShape)
-		var exists bool
-		require.NoError(t, f.pool.QueryRow(t.Context(), `SELECT to_regclass($1) IS NOT NULL`,
-			pgx.Identifier{f.schema, "events_default2"}.Sanitize()).Scan(&exists))
-		assert.False(t, exists)
+		assert.False(t, f.tableExists(t, "events_default2"))
+	})
+}
+
+// A refusal that depends only on the parent comes before the create, so it
+// leaves no table under the name for a rerun to trip over. The parent has a
+// DEFAULT partition, and the caller did not accept its write window: the
+// run is refused and events_2027 does not exist. Accepting the window, the
+// rerun creates and attaches the partition.
+func TestCreatePartitionOnlineRefusesADefaultPartitionWithoutTheWriteWindowBeforeCreatingTheTable(t *testing.T) {
+	withAttachProofServer(t, func(t *testing.T, newFixture func(t *testing.T) attachProofFixture) {
+		f := newFixture(t)
+		f.exec(t, eventsCreateParent)
+		refusing := attachFlowOptions
+		refusing.AcceptDefaultWriteWindow = false
+
+		rep, err := f.createOnlineWith(t, createEvents2027Online, refusing)
+		require.ErrorIs(t, err, ErrAttachPartitionDefaultWindow)
+		assert.Equal(t, CodeAttachPartitionDefaultWindow, OutcomeCode(err))
+		assert.Empty(t, rep.Steps)
+		assert.False(t, f.tableExists(t, "events_2027"))
+
+		again, err := f.createOnline(t, createEvents2027Online)
+		require.NoError(t, err)
+		require.NotEmpty(t, again.Steps)
+		assert.Equal(t, AttachPartitionStep{Kind: AttachPartitionStepTable, Name: "events_2027", Action: "created"}, again.Steps[0])
+		assert.True(t, again.Attached)
+	})
+}
+
+// The table the online create made must still be empty when it is
+// attached: a writer that added rows to it after the create would have them
+// attached as if the CREATE had made them. The target carries that the table
+// must be empty, and events_2027 holds two rows inside the bound, so the
+// ATTACH transaction refuses under its ACCESS EXCLUSIVE lock and the table
+// stays standalone. The same table, attached by a target that does not need
+// it empty, attaches (TestAttachPartitionOnlineAttachesWithoutAScanAndDropsTheProofs).
+func TestCreatePartitionOnlineRefusesRowsAWriterAddedBeforeTheAttach(t *testing.T) {
+	withAttachProofServer(t, func(t *testing.T, newFixture func(t *testing.T) attachProofFixture) {
+		f := newFixture(t)
+		f.exec(t, eventsAttachParent)
+		target := f.attachTarget(t)
+		target.empty = true
+
+		_, err := attachPartitionOnline(t.Context(), f.pool, target, attachPartitionBudget, 0, nil, nil)
+		require.ErrorIs(t, err, ErrAttachPartitionTable)
+		assert.Equal(t, CodeAttachPartitionTable, OutcomeCode(err))
+		assert.Empty(t, f.partitionBound(t, "events_2027"))
 	})
 }

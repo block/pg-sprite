@@ -155,7 +155,7 @@ func writePlanText(out io.Writer, report plan.Report) error {
 			if _, err := fmt.Fprintln(out, sqlDiagnosticComment(fmt.Sprintf("no changes: enum type %s.%s carries every label the file lists", report.Schema, report.Type))); err != nil {
 				return fmt.Errorf("write plan: %w", err)
 			}
-			return nil
+			return writeAdvisoryText(out, report.Advisories)
 		}
 		if len(report.Advisories) == 0 {
 			if _, err := fmt.Fprintln(out, "-- no changes: live table matches the desired schema"); err != nil {
@@ -196,11 +196,11 @@ func writePlanText(out io.Writer, report plan.Report) error {
 }
 
 // writeAdvisoryText emits each plan advisory as an SQL comment: the typed
-// kind, the index, and the kind's description. Comments only — an advisory
-// is never a statement to run.
+// kind, the index or label, and the kind's description. Comments only — an
+// advisory is never a statement to run.
 func writeAdvisoryText(out io.Writer, advisories []schemadiff.Advisory) error {
 	for _, a := range advisories {
-		if _, err := fmt.Fprintln(out, sqlDiagnosticComment(fmt.Sprintf("%s: index %q %s", a.Kind, a.Index, a.Kind.Description()))); err != nil {
+		if _, err := fmt.Fprintln(out, sqlDiagnosticComment(fmt.Sprintf("%s: %s %s", a.Kind, a.Subject(), a.Kind.Description()))); err != nil {
 			return fmt.Errorf("write plan: %w", err)
 		}
 	}
@@ -239,6 +239,17 @@ func writeChangeText(out io.Writer, ps plan.Statement) error {
 		// invalid, or fails on the name of a build it would resume, so it is
 		// commented out like a refusal.
 		return writeEngineOnlyBuild(out, ps)
+	}
+	if ps.Execution == planner.ExecutionUnfinishedPartitionedIndexDrop {
+		// Run as written, the drop skips the proof that no build of the
+		// index is still running, so it is commented out like a refusal.
+		if _, err := fmt.Fprintln(out, "-- only the engine runs this drop, once it has proven no build of the index is still running: use pg-sprite migrate --desired"); err != nil {
+			return fmt.Errorf("write plan: %w", err)
+		}
+		if _, err := fmt.Fprintln(out, sqlDiagnosticComment(ps.SQL+";")); err != nil {
+			return fmt.Errorf("write plan: %w", err)
+		}
+		return nil
 	}
 	if ps.Execution == planner.ExecutionPartitionedKeyBuild {
 		// The build gives each partition the key online and then adds the

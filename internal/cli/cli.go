@@ -51,7 +51,7 @@ func New(version string) *CLI {
 type DBFlags struct {
 	URL              string        `help:"PostgreSQL connection URL or key=value DSN." env:"PGSPRITE_URL" required:""`
 	CACert           string        `help:"CA bundle path for verify-full TLS. Overrides the URL's sslmode: every network host is verified against the bundle, with no plaintext or unverified fallback; refused with sslmode=disable. RDS/Aurora endpoints verify with the embedded bundle automatically, every host of a multi-host URL included." env:"PGSPRITE_CA_CERT" type:"existingfile"`
-	LockTimeout      time.Duration `help:"Session lock_timeout applied to every statement. At least 1ms; 0 uses the default. Under migrate --copy-and-swap it is also the lock_timeout of every step that locks the table, its shadow, or the old table (the copy-and-swap guide lists them; see --cutover-attempts for the swap), and must then be shorter than 15s, whatever the statement routes to." default:"3s"`
+	LockTimeout      time.Duration `help:"Session lock_timeout applied to every statement. At least 1ms; 0 uses the default. Under migrate --copy-and-swap it is also the lock_timeout of every step that locks the table, its shadow, or the old table (the copy-and-swap guide lists them; see --cutover-attempts for the swap), and must then be shorter than 15s, whatever the statement routes to. Under discard it is the lock_timeout of the shadow drop and the write fence removal, and must be shorter than their 30s statement timeout." default:"3s"`
 	StatementTimeout time.Duration `help:"Session statement_timeout applied to every statement. At least 1ms; 0 uses the default." default:"30s"`
 	Debug            bool          `help:"Log statement-level tracing and lifecycle diagnostics to stderr."`
 
@@ -152,6 +152,8 @@ type MigrateCmd struct {
 	JSON              bool          `help:"Emit the verdict (or dry-run plan) as JSON."`
 	Progress          string        `help:"Show the running change's progress on stderr: the step, operation, percent, and ETA. auto shows it only when stderr is a terminal (TERM=dumb disables it), redrawn in place; always shows it on any stderr, as a plain line per change of step, operation, or ten-percent mark when stderr is not a terminal; never hides it. stdout carries only the verdict either way. Cannot be always with --json or --dry-run." enum:"auto,always,never" default:"auto"`
 
+	AcceptDefaultWriteWindow string `help:"Let an ATTACH PARTITION ... FOR VALUES run online on a table that has a DEFAULT partition. To spare the attach a scan of the DEFAULT partition, the run adds a CHECK to it that excludes the new bound, so from then until the attach commits, a write the table routes to the DEFAULT partition inside the new bound fails with SQLSTATE 23514: for as long as that CHECK's validation scans the DEFAULT partition, up to --validate-timeout, and then the attach, or, after a run killed without its cleanup, until the same statement is run again. Without it such an attach is refused (exit 2) before anything runs. The value is the typed acknowledgement: it must name the resolved schema-qualified partitioned table exactly. With --dry-run, the dry run plans the attach as the accepted run takes it. Cannot be combined with --force or --desired." name:"accept-default-write-window" placeholder:"SCHEMA.TABLE"`
+
 	// progressInterval overrides how often progress is polled, in tests.
 	// Kong ignores unexported fields.
 	progressInterval time.Duration
@@ -203,6 +205,9 @@ func (c *MigrateCmd) Validate(kctx *kong.Context) error {
 	}
 	if c.Force != "" && c.AcceptBlocking != "" {
 		return errors.New("--accept-blocking cannot be combined with --force: each acknowledges a different decision, and a statement reaches one")
+	}
+	if c.Force != "" && c.AcceptDefaultWriteWindow != "" {
+		return errors.New("--accept-default-write-window cannot be combined with --force: the forced ATTACH runs as written and opens no write window to accept")
 	}
 	if c.Restart != "" && c.Force != "" {
 		return errors.New("--restart cannot be combined with --force: a forced run bypasses copy-and-swap, so there is no leftover to discard")
@@ -386,6 +391,18 @@ type DiscardCmd struct {
 
 	Table string `arg:"" name:"table" placeholder:"SCHEMA.TABLE" help:"The table whose stopped run to discard, named exactly as --restart names it: the schema-qualified name, an unquoted name in lower case."`
 	JSON  bool   `help:"Emit the report as JSON."`
+}
+
+// Validate refuses a lock budget the discard could not honour, naming the
+// flag. --lock-timeout is the lock_timeout of every drop that locks the
+// table or its shadow, and those drops run under a 30s statement timeout,
+// so a lock timeout no shorter than it would end a lock wait as a
+// statement timeout instead.
+func (c *DiscardCmd) Validate() error {
+	if c.LockTimeout >= dbconn.DefaultStatementTimeout {
+		return fmt.Errorf("--lock-timeout %s bounds every lock wait of the discard and must be shorter than its steps' %s statement timeout", c.LockTimeout, dbconn.DefaultStatementTimeout)
+	}
+	return nil
 }
 
 // Run implements the discard subcommand.

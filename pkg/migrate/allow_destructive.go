@@ -124,6 +124,25 @@ func destructiveChangeVerdict(st statement.Statement, ops []string) (verdict.Ver
 	return v.WithRefusal(destructiveChangeRefusal()), nil
 }
 
+// AdmitAllowDestructiveAck is the dry run's check of a non-empty destructive
+// acknowledgement on its own: it must name st's table, resolved to schema
+// when st is unqualified, exactly as [Run] requires, or
+// [ErrAllowDestructiveMismatch] is returned. [Run] checks it before the
+// accept-default-write-window acknowledgement and before it reads the table
+// or a stopped run, so a dry run that should fail where the run fails calls
+// it right after [CheckCopySwapAcknowledgements]. [AdmitDestructive] makes
+// the same check when its ack is set.
+func AdmitAllowDestructiveAck(st statement.Statement, schema, ack string) error {
+	table := qualified(st)
+	if st.Schema() == "" && st.Table() != "" {
+		if schema == "" {
+			return fmt.Errorf("admit destructive change for %s: %w", st.Table(), errAdmissionSchemaUnknown)
+		}
+		table = schema + "." + st.Table()
+	}
+	return checkAllowDestructiveAck(table, ack)
+}
+
 // AdmitDestructive is the destructive-change gate a dry run applies to the
 // statement it routed, with the result [Run] reaches for the same statement
 // and acknowledgement: the refusal verdict when the routed statement rs
@@ -136,16 +155,12 @@ func destructiveChangeVerdict(st statement.Statement, ops []string) (verdict.Ver
 // unqualified st's verdict names the table and statement the way [Run]'s
 // does, qualified.
 func AdmitDestructive(st statement.Statement, schema string, rs router.Statement, ack string) (verdict.Verdict, bool, error) {
+	if ack != "" {
+		return verdict.Verdict{}, false, AdmitAllowDestructiveAck(st, schema, ack)
+	}
 	unqualified := st.Schema() == "" && st.Table() != ""
 	if unqualified && schema == "" {
 		return verdict.Verdict{}, false, fmt.Errorf("admit destructive change for %s: %w", st.Table(), errAdmissionSchemaUnknown)
-	}
-	table := qualified(st)
-	if unqualified {
-		table = schema + "." + st.Table()
-	}
-	if ack != "" {
-		return verdict.Verdict{}, false, checkAllowDestructiveAck(table, ack)
 	}
 	ops := destructiveOperations(rs)
 	if len(ops) == 0 {

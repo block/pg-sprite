@@ -24,10 +24,27 @@ var ErrSlotActive = errors.New("replication slot is held by another process")
 // joined with the publication drop's own error, a *ForeignStateError for a
 // publication that is not the route's, so a caller routing on that error
 // still sees it. The publication left wears the slot's name. A slot drop
-// the server accepted whose replication connection then fails to close, or
-// whose confirming catalog read fails, is not this error: the drop returns
-// that failure before the publication is reached, and the slot may be gone.
+// the server accepted whose replication connection then fails to close
+// still goes on to the publication once the catalog shows no slot of the
+// name, so a publication left after it is this error too, joined with the
+// close's error as well.
 var ErrSlotDroppedPublicationLeft = errors.New("no slot of the name remains; publication of its name left in place")
+
+// ErrSlotDroppedConnectionNotClosed reports a drop that completed — the
+// server accepted DROP_REPLICATION_SLOT, the catalog read on the pool no
+// longer shows a slot of the name, and the publication of the name is
+// dropped or was absent — whose replication connection then failed to
+// close. It wraps the close's own error. Nothing of the slot or the
+// publication remains, so a caller that reports what it removed counts
+// both as gone and records the close's error; it is not a failure of the
+// drop. A drop that failed, or that left the publication, returns its own
+// error joined with the close's, without this sentinel, so errors.Is(err,
+// ErrSlotDroppedConnectionNotClosed) never makes a partial drop read as
+// complete. Store.ReapOrphanSlots counts such a slot dropped and goes on;
+// the copy-and-swap runner and discard stop on the error as on any other,
+// and a rerun finds no slot or publication left to drop. ReplaceSlot,
+// which keeps the publication, returns its own error instead.
+var ErrSlotDroppedConnectionNotClosed = errors.New("slot and publication dropped; closing the replication connection failed")
 
 // DropSlot drops the engine's replication slot and publication of the given
 // name from pool's database. The slot is dropped with DROP_REPLICATION_SLOT
@@ -41,6 +58,15 @@ var ErrSlotDroppedPublicationLeft = errors.New("no slot of the name remains; pub
 // that must know what the server did re-reads InspectSlot. A drop is
 // reported only once the catalog no longer shows the slot. A slot already absent is success, so the drop is
 // idempotent.
+//
+// That catalog read runs on pool, not on the replication connection, so a
+// replication connection that fails to close after the server accepted the
+// drop does not stop it: once the read shows no slot of the name, the
+// publication is dropped as after a clean drop, and the close's error comes
+// back as ErrSlotDroppedConnectionNotClosed. A confirming read that fails is
+// made once more on pool, and the drop is reported failed only when that
+// one fails too; a slot of the name the read still shows is never reported
+// dropped, and its publication stays.
 //
 // Only the engine's own state is dropped: a slot of the name that belongs to
 // another database or is physical, and a publication of the name that is not
@@ -75,7 +101,9 @@ func DropSlot(ctx context.Context, cfg dbconn.Config, pool *pgxpool.Pool, name s
 // read before it, so a slot that becomes held between a caller's read and
 // the drop is still left alone. Everything else is as for DropSlot,
 // ErrSlotDroppedPublicationLeft for a publication left after the slot's
-// drop and the refusal of a publication that publishes no table included.
+// drop, ErrSlotDroppedConnectionNotClosed for a completed drop whose
+// connection failed to close, and the refusal of a publication that
+// publishes no table included.
 func DropIdleSlot(ctx context.Context, cfg dbconn.Config, pool *pgxpool.Pool, name string) error {
 	return dropSlotAndPublication(ctx, cfg, pool, name, false, publicationShape.notTheRoutes)
 }
@@ -126,23 +154,32 @@ func goneTableSlotName(gone preflight.GoneTable) (string, error) {
 // judged by judge. A slot drop that fails or is refused leaves the
 // publication in place; a publication drop that fails or is refused once
 // the slot is gone is ErrSlotDroppedPublicationLeft, so the caller learns
-// the slot went.
+// the slot went. A replication connection that failed to close after a
+// drop the catalog confirms does not stop the publication's drop; the
+// close's error comes back with the outcome, as
+// ErrSlotDroppedConnectionNotClosed when the drop completed.
 func dropSlotAndPublication(ctx context.Context, cfg dbconn.Config, pool *pgxpool.Pool, name string, wait bool, judge publicationJudge) error {
-	if err := dropSlot(ctx, cfg, pool, name, wait); err != nil {
+	closeErr, err := dropSlot(ctx, cfg, pool, name, wait)
+	if err != nil {
 		return err
 	}
 	if err := dropOwnPublication(ctx, pool, name, judge); err != nil {
-		return fmt.Errorf("%w: %w", ErrSlotDroppedPublicationLeft, err)
+		return errors.Join(fmt.Errorf("%w: %w", ErrSlotDroppedPublicationLeft, err), closeErr)
+	}
+	if closeErr != nil {
+		return fmt.Errorf("drop slot %s: %w: %w", name, ErrSlotDroppedConnectionNotClosed, closeErr)
 	}
 	return nil
 }
 
 // dropSlot drops the engine's slot of the name and nothing else; wait says
 // whether the server is to wait for a holder or refuse with ErrSlotActive.
-// A slot already absent is success.
-func dropSlot(ctx context.Context, cfg dbconn.Config, pool *pgxpool.Pool, name string, wait bool) error {
+// A slot already absent is success. err is set when the slot may still be
+// there; closeErr is set, with err nil, when the catalog shows the slot
+// gone but the replication connection the drop ran on failed to close.
+func dropSlot(ctx context.Context, cfg dbconn.Config, pool *pgxpool.Pool, name string, wait bool) (closeErr, err error) {
 	if !slotNamePattern.MatchString(name) {
-		return fmt.Errorf("%w: ST-3: %q is not an engine slot name", ErrInvariantViolation, name)
+		return nil, fmt.Errorf("%w: ST-3: %q is not an engine slot name", ErrInvariantViolation, name)
 	}
 	// INV: ST-3 — the slot is judged the engine's by InspectSlot's Own, the
 	// one statement that spells "a logical slot of the pool's own
@@ -150,28 +187,45 @@ func dropSlot(ctx context.Context, cfg dbconn.Config, pool *pgxpool.Pool, name s
 	// read that fails or cannot be parsed refuses the drop.
 	status, found, err := InspectSlot(ctx, pool, name)
 	if err != nil {
-		return fmt.Errorf("drop slot %s: %w", name, err)
+		return nil, fmt.Errorf("drop slot %s: %w", name, err)
 	}
 	if !found {
-		return nil
+		return nil, nil
 	}
 	if !status.Own {
-		return foreignSlot(name)
+		return nil, foreignSlot(name)
 	}
-	if err := dropReplicationSlot(ctx, cfg, pool, name, wait); err != nil {
-		return err
+	closeErr, err = dropReplicationSlot(ctx, cfg, pool, name, wait)
+	if err != nil {
+		return nil, err
 	}
-	return confirmSlotGone(ctx, pool, name)
+	// The server accepted the drop or found no slot of the name, so
+	// whether the slot is gone is the catalog's to say on pool, whatever
+	// became of the replication connection afterwards.
+	if err := confirmSlotGone(ctx, pool, name); err != nil {
+		return nil, errors.Join(err, closeErr)
+	}
+	return closeErr, nil
 }
 
 // confirmSlotGone re-reads the catalog after a drop the server accepted and
-// refuses to report a drop while the slot is still there.
+// refuses to report a drop while a slot of the name is still there. The
+// drop's outcome is already decided on the server, so a read that fails is
+// made once more on pool, which hands out another connection when the
+// failure ended the first one's; a second failure is returned with the
+// first.
 func confirmSlotGone(ctx context.Context, pool *pgxpool.Pool, name string) error {
 	_, found, err := InspectSlot(ctx, pool, name)
 	if err != nil {
-		return fmt.Errorf("confirm drop of slot %s: %w", name, err)
+		var again error
+		_, found, again = InspectSlot(ctx, pool, name)
+		if again != nil {
+			return fmt.Errorf("confirm drop of slot %s: %w", name, errors.Join(err, again))
+		}
 	}
-	// INV: ST-3 — success means the catalog no longer shows the slot.
+	// INV: ST-3 — success means the catalog no longer shows a slot of the
+	// name: the one dropped, or one made since under the name, is never
+	// reported dropped.
 	if found {
 		return fmt.Errorf("%w: ST-3: slot %s is still present after its drop was accepted", ErrInvariantViolation, name)
 	}
@@ -181,36 +235,37 @@ func confirmSlotGone(ctx context.Context, pool *pgxpool.Pool, name string) error
 // dropReplicationSlot issues the drop on its own replication connection,
 // proven to be on pool's server first, and closes it afterwards whatever
 // the outcome. With wait the server waits for a holder; without it a held
-// slot is ErrSlotActive.
-func dropReplicationSlot(ctx context.Context, cfg dbconn.Config, pool *pgxpool.Pool, name string, wait bool) error {
+// slot is ErrSlotActive. A drop the server accepted, or found nothing to
+// drop for, returns err nil and the close's failure, if any, as closeErr;
+// any other outcome returns the close's failure joined into err.
+func dropReplicationSlot(ctx context.Context, cfg dbconn.Config, pool *pgxpool.Pool, name string, wait bool) (closeErr, err error) {
 	conn, err := dbconn.ConnectReplication(ctx, cfg, dbconn.WithServerSideCancel(slotCommandCancelGrace))
 	if err != nil {
-		return fmt.Errorf("drop slot %s: %w", name, err)
+		return nil, fmt.Errorf("drop slot %s: %w", name, err)
 	}
 	if _, err := proveSameServer(ctx, conn, pool); err != nil {
-		return errors.Join(fmt.Errorf("drop slot %s: %w", name, err), conn.Close(context.WithoutCancel(ctx)))
+		return nil, errors.Join(fmt.Errorf("drop slot %s: %w", name, err), conn.Close(context.WithoutCancel(ctx)))
 	}
 	// INV: ST-3 — a wait for the holder is bounded by ctx alone; ending it
 	// cancels the drop on the server and is an error to the caller, not a
 	// dropped slot.
-	err = endedByContext(ctx, pglogrepl.DropReplicationSlot(ctx, conn, name, pglogrepl.DropReplicationSlotOptions{Wait: wait}))
-	var closeErr error
+	dropErr := endedByContext(ctx, pglogrepl.DropReplicationSlot(ctx, conn, name, pglogrepl.DropReplicationSlotOptions{Wait: wait}))
 	if err := conn.Close(context.WithoutCancel(ctx)); err != nil {
 		closeErr = fmt.Errorf("close replication connection for slot %s: %w", name, err)
 	}
 	switch {
-	case err == nil:
-		return closeErr
-	case isSQLState(err, sqlstateUndefinedObject):
+	case dropErr == nil:
+		return closeErr, nil
+	case isSQLState(dropErr, sqlstateUndefinedObject):
 		// The slot went away between the catalog read and the drop on the
 		// server the proof tied the connection to; the outcome the caller
 		// asked for holds.
-		return closeErr
-	case !wait && isSQLState(err, sqlstateObjectInUse):
+		return closeErr, nil
+	case !wait && isSQLState(dropErr, sqlstateObjectInUse):
 		// INV: ST-3 — a slot held at the drop is its holder's; the server's
 		// verdict at the drop itself outranks any catalog read before it.
-		return errors.Join(fmt.Errorf("drop slot %s: %w: %w", name, ErrSlotActive, err), closeErr)
+		return nil, errors.Join(fmt.Errorf("drop slot %s: %w: %w", name, ErrSlotActive, dropErr), closeErr)
 	default:
-		return errors.Join(fmt.Errorf("drop slot %s: %w", name, err), closeErr)
+		return nil, errors.Join(fmt.Errorf("drop slot %s: %w", name, dropErr), closeErr)
 	}
 }

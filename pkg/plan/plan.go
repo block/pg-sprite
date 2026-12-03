@@ -110,7 +110,21 @@ import (
 // Version 46 added the statement-level resumes field, which the statement
 // of a stopped copy-and-swap run carries with the copy-and-swap route and
 // backend in place of the route against the table's current shape.
-const FormatVersion = 46
+// Version 47 added the enum-label-kept advisory kind and the advisory-level
+// label field, which a plan for a desired enum type file carries for each
+// live label the file no longer lists, in place of the enum-value-removed
+// refusal, and made the advisory-level index field present only on the
+// invalid-index kinds.
+// Version 48 added the live_type decision field, the column's type before an
+// ALTER COLUMN TYPE, and the column decision field, the column a
+// not-null-without-default refusal adds.
+// Version 49 added the tablespace-not-found and tablespace-create-denied
+// planner reasons, and keys a planner refusal's class on its reasons.
+// Version 50 added the unfinished-partitioned-index-drop execution contract
+// and its part in the fingerprint, which a desired-state drop of a
+// partitioned table's invalid index carries instead of the refused
+// blocking-index-drop.
+const FormatVersion = 50
 
 // Source identifies which front door derived the plan.
 type Source string
@@ -405,9 +419,11 @@ type Report struct {
 	// Statements is the ordered plan; empty means there is nothing to do.
 	Statements []Statement `json:"statements"`
 	// Advisories are the typed observations the diff made about the live
-	// table that produced no statement (schemadiff.Advisory): the invalid
-	// indexes it saw and declined to drop. Present only on a diff-source
-	// plan whose table exists, and only when there is something to report.
+	// table or enum type that produced no statement (schemadiff.Advisory):
+	// the invalid indexes it saw and declined to drop, and the enum labels
+	// the file no longer lists, which PostgreSQL cannot drop. Present only on
+	// a diff-source plan whose table or type exists, and only when there is
+	// something to report.
 	// Advisory, not executable — the change list and the destructive gate
 	// are unaffected, and an empty Statements with an advisory present
 	// means the table is not clean even though there is nothing to run.
@@ -592,7 +608,8 @@ func routePartitionedForeignKeyBuilds(report *Report, serverMajor int, admittedS
 // a flow of its own, which the partitioned-parent policy leaves alone.
 func routedOnStatement(e planner.Execution) bool {
 	switch e {
-	case planner.ExecutionPartitionedKeyBuild, planner.ExecutionPartitionedForeignKeyBuild, planner.ExecutionOnlineAttach:
+	case planner.ExecutionPartitionedKeyBuild, planner.ExecutionPartitionedForeignKeyBuild, planner.ExecutionOnlineAttach,
+		planner.ExecutionUnfinishedPartitionedIndexDrop:
 		return true
 	default:
 		return false
@@ -887,7 +904,7 @@ func FromRouted(rs router.Statement) (Statement, error) {
 		// own; stamp the same typed reason the run path's refusal verdict
 		// reports, so a dry-run report and a run receipt for the same
 		// statement match on the typed field alone.
-		r := RouteRefusal()
+		r := RoutedRefusal(rs.Decisions)
 		st.Reason, st.Class, st.Owner = r.Reason(), r.Class(), r.Owner()
 		st.BlockingPassthroughEligible = new(verdict.AcceptedBlockingEligible(r))
 	}
@@ -948,7 +965,9 @@ func RewriteRequiredGuidance(rs router.Statement) (suggest.Guidance, error) {
 // KEY, an ALTER TABLE ... ADD FOREIGN KEY) is a different plan.
 // A refused drop of a partitioned table's index that carries the
 // blocking-index-drop execution hashes it the same way, so a reviewed plan
-// cannot switch drop forms unnoticed.
+// cannot switch drop forms unnoticed, and so does the drop of an unfinished
+// partitioned index build's leftover that carries the
+// unfinished-partitioned-index-drop execution.
 // Every other statement leaves its execution out, so its identity is the one
 // it always had. The exact
 // serialization is part of the contract (docs/plan-report.md) and changes
@@ -1002,15 +1021,16 @@ func (r Report) ComputeFingerprint() string {
 // hashesExecution reports whether the fingerprint covers a statement's
 // execution: one whose exec_sql is the statement as written and whose
 // execution decides how it runs — the partitioned index, key, and foreign
-// key builds, the online attach, and the accepted blocking drop of a
-// partitioned table's index.
+// key builds, the online attach, the accepted blocking drop of a
+// partitioned table's index, and the proven drop of an unfinished
+// partitioned index build's leftover.
 // Every other execution is derived from exec_sql and keeps the identity it
 // always had.
 func hashesExecution(e planner.Execution) bool {
 	switch e {
 	case planner.ExecutionPartitionedIndexBuild, planner.ExecutionPartitionedKeyBuild,
 		planner.ExecutionPartitionedForeignKeyBuild, planner.ExecutionBlockingIndexDrop,
-		planner.ExecutionOnlineAttach:
+		planner.ExecutionOnlineAttach, planner.ExecutionUnfinishedPartitionedIndexDrop:
 		return true
 	default:
 		return false

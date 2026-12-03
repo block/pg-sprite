@@ -237,20 +237,27 @@ func pairAdvisoryLock(key TableLockKey) advisoryLockRef {
 	}
 }
 
+// sessionHoldsAdvisoryLockSQL reports whether this backend is granted the
+// advisory lock ($1 objsubid, $2 classid, $3 objid, as advisoryLockRef
+// holds them). Every relation, function, cast, and operator is spelled
+// through pg_catalog, so a lookalike = or pg_backend_pid on the session's
+// search_path cannot answer for the catalog (CO-9).
+// INV: CO-9
+const sessionHoldsAdvisoryLockSQL = `SELECT EXISTS (
+	SELECT 1 FROM pg_catalog.pg_locks
+	 WHERE locktype OPERATOR(pg_catalog.=) 'advisory'
+	   AND granted
+	   AND objsubid OPERATOR(pg_catalog.=) $1
+	   AND classid::pg_catalog.int8 OPERATOR(pg_catalog.=) $2
+	   AND objid::pg_catalog.int8 OPERATOR(pg_catalog.=) $3
+	   AND pid OPERATOR(pg_catalog.=) pg_catalog.pg_backend_pid()
+)`
+
 // sessionHoldsAdvisoryLock reports whether the session behind conn is the
 // one holding the advisory lock ref.
 func sessionHoldsAdvisoryLock(ctx context.Context, conn AdvisoryLockHolder, ref advisoryLockRef) (bool, error) {
-	const query = `SELECT EXISTS (
-		SELECT 1 FROM pg_catalog.pg_locks
-		 WHERE locktype = 'advisory'
-		   AND granted
-		   AND objsubid = $1
-		   AND classid::bigint = $2
-		   AND objid::bigint = $3
-		   AND pid = pg_backend_pid()
-	)`
 	var held bool
-	if err := conn.QueryRow(ctx, query, ref.objsubid, ref.classID, ref.objID).Scan(&held); err != nil {
+	if err := conn.QueryRow(ctx, sessionHoldsAdvisoryLockSQL, ref.objsubid, ref.classID, ref.objID).Scan(&held); err != nil {
 		return false, fmt.Errorf("read the advisory lock holder from pg_locks: %w", err)
 	}
 	return held, nil

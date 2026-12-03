@@ -86,11 +86,13 @@ func TestMigrateRefusesAUniqueIndexMissingThePartitionKey(t *testing.T) {
 // twice, so the unique index cannot be built there. The build gives January
 // its index and stops at February: the failed verdict is coded data-fault,
 // because the rows are what the operator corrects, the process exits 1 and
-// not with the refusal code, and the detail names the partition, its
-// invalid index, and that a rerun meets the same rows until they are
-// corrected. A rerun with the duplicate still there stops the same way. Once
-// the duplicate is deleted, a rerun drops February's invalid index, builds
-// it again, builds March's, and leaves the parent's index valid.
+// not with the refusal code, and partitioned_index_fault names the partition
+// and its index and says the build removed what it had made, so an adapter
+// sends it to "correct the rows, run again" rather than to a restart, and no
+// partition created later inherits the unique index. A rerun with the
+// duplicate still there stops the same way. Once the duplicate is deleted, a
+// rerun builds the index from the beginning and leaves the parent's index
+// valid.
 func TestMigrateReportsDuplicateRowsInAPartitionAsADataFault(t *testing.T) {
 	url := testutil.StartPostgres(t)
 	pool, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: url})
@@ -138,20 +140,21 @@ func TestMigrateReportsDuplicateRowsInAPartitionAsADataFault(t *testing.T) {
 	assert.Equal(t, schema+".events", first.Table)
 
 	// The partition's index takes a name derived from the partition's OID,
-	// so it is read from the catalog: the one invalid index on February.
-	var partitionIndex string
-	require.NoError(t, pool.QueryRow(t.Context(), `
-		SELECT c.relname
-		  FROM pg_index i
-		  JOIN pg_class c ON c.oid = i.indexrelid
-		 WHERE i.indrelid = ($1 || '.events_2026_02')::regclass
-		   AND NOT i.indisvalid`, schema).Scan(&partitionIndex))
-	partition := pgx.Identifier{schema, "events_2026_02"}.Sanitize()
-	assert.Contains(t, first.Detail, "the rows of partition "+partition+" violate index "+pgx.Identifier{schema, partitionIndex}.Sanitize())
-	assert.Contains(t, first.Detail, "every rerun meets the same rows until they are corrected")
-	assert.Contains(t, first.Detail, "correct the rows, then run the same statement again", "a rerun is advised only once the rows are corrected")
-	assert.NotContains(t, first.Detail, "fix the cause the error names", "the detail names the cause rather than pointing at the error")
-	assert.Equal(t, 3, indexCountIn(t, pool, schema), "the parent's invalid index, January's, and February's invalid one")
+	// "<index>_p<oid>".
+	var februaryOID uint32
+	require.NoError(t, pool.QueryRow(t.Context(),
+		`SELECT ($1 || '.events_2026_02')::regclass::oid`, schema).Scan(&februaryOID))
+	partitionIndex := fmt.Sprintf("events_id_uq_p%d", februaryOID)
+	assert.Equal(t, &verdict.PartitionedIndexFault{
+		Index:     pgx.Identifier{schema, partitionIndex}.Sanitize(),
+		Partition: pgx.Identifier{schema, "events_2026_02"}.Sanitize(),
+		Resumable: true,
+		Unwound:   true,
+	}, first.PartitionedIndexFault, "the fault names February and its index, says the build removed what it made, and a rerun runs once the rows are corrected")
+	assert.False(t, first.Abandoned, "no copy-and-swap run was abandoned")
+	assert.Zero(t, first.FailedStep, "no native sequence step failed, so an adapter has no --restart to send")
+	assert.Zero(t, indexCountIn(t, pool, schema),
+		"the unique build removed the parent's index, January's attached to it, and February's invalid one, so no partition created later inherits it")
 
 	again, err := run()
 	require.Error(t, err)
@@ -162,6 +165,7 @@ func TestMigrateReportsDuplicateRowsInAPartitionAsADataFault(t *testing.T) {
 	fixed, err := run()
 	require.NoError(t, err)
 	assert.Equal(t, verdict.OutcomeExecuted, fixed.Outcome, "detail: %s", fixed.Detail)
+	assert.Nil(t, fixed.PartitionedIndexFault)
 	var invalid int
 	require.NoError(t, pool.QueryRow(t.Context(), `
 		SELECT count(*)
@@ -169,7 +173,7 @@ func TestMigrateReportsDuplicateRowsInAPartitionAsADataFault(t *testing.T) {
 		  JOIN pg_class t ON t.oid = i.indrelid
 		 WHERE t.relnamespace = $1::regnamespace
 		   AND NOT i.indisvalid`, schema).Scan(&invalid))
-	assert.Zero(t, invalid, "the rerun replaced February's invalid index and the parent's index is valid")
+	assert.Zero(t, invalid, "every partition's index and the parent's index are valid")
 	assert.Equal(t, 4, indexCountIn(t, pool, schema), "the parent's index and one per partition")
 }
 

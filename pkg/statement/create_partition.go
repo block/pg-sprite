@@ -3,9 +3,10 @@ package statement
 import (
 	"errors"
 	"fmt"
-	"slices"
 
 	pganalyze "github.com/pganalyze/pg_query_go/v6"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/reflect/protoreflect"
 )
 
 // ErrCreatePartitionShape is returned for a CREATE TABLE ... PARTITION OF
@@ -31,12 +32,19 @@ type CreatePartition struct {
 
 // CreatedPartition returns the CREATE TABLE ... PARTITION OF a statement
 // is. ok is false for every other statement. A PARTITION OF in a form the
-// online create does not take returns ErrCreatePartitionShape naming the
-// clause.
+// online create does not take, a foreign table's included, returns
+// ErrCreatePartitionShape; its text names the clause for a reader, and a
+// caller routes on the sentinel alone (errors.Is), not on the text.
 func CreatedPartition(sql string) (CreatePartition, bool, error) {
 	node, err := parseSingle(sql)
 	if err != nil {
 		return CreatePartition{}, false, err
+	}
+	// A foreign table can be a partition too; the online create builds a
+	// plain table, so that PARTITION OF is refused rather than read as some
+	// other statement.
+	if node.GetCreateForeignTableStmt().GetBaseStmt().GetPartbound() != nil {
+		return CreatePartition{}, false, fmt.Errorf("%w: the statement has a foreign table", ErrCreatePartitionShape)
 	}
 	create := node.GetCreateStmt()
 	if create == nil || create.GetPartbound() == nil {
@@ -66,12 +74,6 @@ func CreatedPartition(sql string) (CreatePartition, bool, error) {
 	if err != nil {
 		return CreatePartition{}, false, err
 	}
-	// The deparsed ATTACH is read back and must name the same tables and
-	// bound as the CREATE, or it is not the statement the CREATE described.
-	got, ok, err := AttachedPartition(attachSQL)
-	if err != nil {
-		return CreatePartition{}, false, fmt.Errorf("read back the attach of partition %s: %w", create.GetRelation().GetRelname(), err)
-	}
 	expected := AttachPartition{
 		ParentSchema: parent.GetSchemaname(),
 		Parent:       parent.GetRelname(),
@@ -79,11 +81,69 @@ func CreatedPartition(sql string) (CreatePartition, bool, error) {
 		Name:         create.GetRelation().GetRelname(),
 		Bound:        want,
 	}
-	if !ok || !sameAttach(got, expected) {
-		return CreatePartition{}, false, fmt.Errorf("%w: the attach deparsed from %q reads back as %+v, not %+v",
-			ErrUnexpectedPartitionBound, sql, got, expected)
+	if err := readBackAttach(attachSQL, expected, create.GetPartbound()); err != nil {
+		return CreatePartition{}, false, fmt.Errorf("read back the attach of partition %s: %w", create.GetRelation().GetRelname(), err)
 	}
 	return CreatePartition{Attach: expected, AttachSQL: attachSQL}, true, nil
+}
+
+// readBackAttach parses the deparsed ATTACH again and requires it to name
+// the tables expected names and to carry a bound whose parse tree is the
+// CREATE's, so an expression bound is compared node for node, not only by
+// its kind. It returns ErrUnexpectedPartitionBound otherwise.
+func readBackAttach(attachSQL string, expected AttachPartition, bound *pganalyze.PartitionBoundSpec) error {
+	got, ok, err := AttachedPartition(attachSQL)
+	if err != nil {
+		return err
+	}
+	if !ok || !sameAttachTables(got, expected) {
+		return fmt.Errorf("%w: the deparsed attach names %s.%s and %s.%s, not %s.%s and %s.%s", ErrUnexpectedPartitionBound,
+			got.ParentSchema, got.Parent, got.Schema, got.Name, expected.ParentSchema, expected.Parent, expected.Schema, expected.Name)
+	}
+	node, err := parseSingle(attachSQL)
+	if err != nil {
+		return err
+	}
+	readBound := node.GetAlterTableStmt().GetCmds()[0].GetAlterTableCmd().GetDef().GetPartitionCmd().GetBound()
+	if !proto.Equal(withoutLocations(readBound), withoutLocations(bound)) {
+		return fmt.Errorf("%w: the deparsed attach's bound is not the statement's", ErrUnexpectedPartitionBound)
+	}
+	return nil
+}
+
+// sameAttachTables reports whether two attaches name the same parent and
+// table.
+func sameAttachTables(a, b AttachPartition) bool {
+	return a.ParentSchema == b.ParentSchema && a.Parent == b.Parent && a.Schema == b.Schema && a.Name == b.Name
+}
+
+// withoutLocations is a copy of a parse tree with every node's location
+// cleared: where a node sat in the statement text is not part of what it
+// says, and the deparsed text places every node elsewhere.
+func withoutLocations(m proto.Message) proto.Message {
+	c := proto.Clone(m)
+	clearLocations(c.ProtoReflect())
+	return c
+}
+
+func clearLocations(m protoreflect.Message) {
+	var location protoreflect.FieldDescriptor
+	m.Range(func(fd protoreflect.FieldDescriptor, v protoreflect.Value) bool {
+		switch {
+		case fd.Name() == "location":
+			location = fd
+		case fd.IsList() && fd.Message() != nil:
+			for i := range v.List().Len() {
+				clearLocations(v.List().Get(i).Message())
+			}
+		case fd.Message() != nil && !fd.IsMap():
+			clearLocations(v.Message())
+		}
+		return true
+	})
+	if location != nil {
+		m.Clear(location)
+	}
 }
 
 // refuseCreatePartitionShape returns ErrCreatePartitionShape for a clause of
@@ -100,6 +160,8 @@ func refuseCreatePartitionShape(create *pganalyze.CreateStmt) error {
 		return refuse("a DEFAULT bound")
 	case len(create.GetTableElts()) > 0:
 		return refuse("a column list or table constraint")
+	// The grammar puts a table constraint in tableElts, above; this refuses
+	// one a parser might place in constraints instead.
 	case len(create.GetConstraints()) > 0:
 		return refuse("a table constraint")
 	case create.GetIfNotExists():
@@ -118,17 +180,4 @@ func refuseCreatePartitionShape(create *pganalyze.CreateStmt) error {
 		return refuse("ON COMMIT")
 	}
 	return nil
-}
-
-// sameAttach reports whether two attaches name the same tables and bound.
-func sameAttach(a, b AttachPartition) bool {
-	return a.ParentSchema == b.ParentSchema && a.Parent == b.Parent &&
-		a.Schema == b.Schema && a.Name == b.Name && sameBound(a.Bound, b.Bound)
-}
-
-// sameBound reports whether two bounds have the same form and values.
-func sameBound(a, b PartitionBound) bool {
-	return a.Default == b.Default && a.Strategy == b.Strategy &&
-		a.Modulus == b.Modulus && a.Remainder == b.Remainder &&
-		slices.Equal(a.List, b.List) && slices.Equal(a.Lower, b.Lower) && slices.Equal(a.Upper, b.Upper)
 }

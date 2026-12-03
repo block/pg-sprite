@@ -29,8 +29,9 @@ const (
 	ExitCodeAcceptedBlocking = 3
 )
 
-// ErrRefused is the sentinel the CLI returns after printing a refusal
-// verdict, so the entry point can map it to ExitCodeRefused.
+// ErrRefused is the sentinel the CLI returns after printing a refusal, a
+// refusal verdict or a lint report with error findings, so the entry point
+// can map it to ExitCodeRefused.
 var ErrRefused = errors.New("refused")
 
 // ErrAcceptedBlocking is returned after an accepted-blocking verdict is
@@ -555,6 +556,13 @@ const (
 	// since the review; the operator pinned the wrong value, and the detail
 	// names the plan's own fingerprint to pin instead.
 	CausePinnedRefusedPreview Cause = "pinned-refused-preview"
+	// CauseAddColumnProbeLocked: under ReasonBackendUnavailable, every
+	// operation the statement routes off the native path is a column add
+	// whose catalog-only proof met a lock another session held, which the
+	// probe does not wait for. Nothing was executed; planning the same
+	// statement again once the lock is released can prove the add runs in
+	// place, so the refusal is environmental rather than a missing backend.
+	CauseAddColumnProbeLocked Cause = "add-column-probe-locked"
 )
 
 // Verdict is the structured outcome of one migrate invocation.
@@ -612,8 +620,14 @@ type Verdict struct {
 	// be assumed to resume here until the catalog is inspected.
 	FailedStepSQL string `json:"failed_step_sql,omitempty"`
 	// Attempts is how many bounded attempts ran before a lock-budget
-	// refusal, so automation can tell an exhausted bounded retry from a
-	// single cancelled attempt; zero for every other verdict.
+	// refusal, or before a copy-and-swap run stopped because its cutover
+	// spent every lock attempt (code budget-lock-exceeded, or
+	// execution-failed when the last attempt ended on the server's lock
+	// timeout or deadlock refusal), so automation can tell an exhausted
+	// bounded retry from a single cancelled attempt; zero for every other
+	// verdict, including one whose code outranks the spent cutover and a
+	// live copy-and-swap run that a reader or writer outlasted before it
+	// made any cutover attempt.
 	Attempts int `json:"attempts,omitempty"`
 	// Statement is the submitted SQL.
 	Statement string `json:"statement"`
@@ -730,7 +744,9 @@ type Verdict struct {
 	// data-fault verdict that carries FailedStep is a native concurrent
 	// index build that failed on the rows, not a copy-and-swap run: there
 	// is no run to abandon or restart, and the build's invalid index is
-	// the leftover Detail names. It is the field automation branches on;
+	// the leftover Detail names. A data-fault verdict that carries
+	// PartitionedIndexFault is a partitioned table's index build, not a
+	// copy-and-swap run either. It is the field automation branches on;
 	// Detail says the same for a reader.
 	// False for every other verdict, including a refusal: a run whose lock
 	// session is lost after its discard finished comes back as the
@@ -738,6 +754,14 @@ type Verdict struct {
 	// so. On RunDesired it is set on the failed entry of
 	// DesiredResult.Verdicts, not on the aggregate.
 	Abandoned bool `json:"abandoned,omitempty"`
+	// PartitionedIndexFault is set on a failed data-fault verdict of a
+	// partitioned table's index build that stopped on one partition's rows:
+	// the partition and its index the rows broke, and, for a unique build,
+	// whether it removed what it had made or which indexes remain. It is the
+	// field automation branches on to send the verdict to "correct the
+	// rows, then run the same statement again" rather than to a restart;
+	// Detail says the same for a reader. Nil for every other verdict.
+	PartitionedIndexFault *PartitionedIndexFault `json:"partitioned_index_fault,omitempty"`
 	// SaferIdiom is a native alternative to the refused statement, when one
 	// exists (e.g. CREATE INDEX CONCURRENTLY, ADD CONSTRAINT ... NOT VALID).
 	SaferIdiom string `json:"safer_idiom,omitempty"`
