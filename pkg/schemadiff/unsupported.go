@@ -134,16 +134,18 @@ type UnsupportedChangeError struct {
 type SerialSequenceType struct {
 	// Column is the serial column's name.
 	Column string
-	// Sequence is the owned sequence's schema-qualified name, as the
-	// refusal's ALTER SEQUENCE names it.
+	// Sequence is the owned sequence's schema-qualified, quoted name, as the
+	// refusal's ALTER SEQUENCE names it. It is ready to run as written, so a
+	// consumer does not quote it again.
 	Sequence string
 	// Live is the live sequence's type.
 	Live string
 	// Desired is the sequence type the desired serial implies.
 	Desired string
 	// ColumnRetyped is true when the desired column's type also differs from
-	// the live column's, so once the sequence has the desired type the next
-	// diff retypes the column.
+	// the live column's. It says nothing about which side to change: when
+	// the desired sequence type is narrower, the refusal keeps the live
+	// sequence and asks for the file to declare the wider serial instead.
 	ColumnRetyped bool
 }
 
