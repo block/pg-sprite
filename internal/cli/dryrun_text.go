@@ -166,11 +166,7 @@ func writeStatementDiagnostics(w *stickyWriter, n int, ps plan.Statement, runner
 	w.entry(fmt.Sprintf("statement %d:", n))
 	// A server older than PostgreSQL 17 cannot run SET EXPRESSION, so the
 	// plan shows the drop and re-add that state the change there.
-	if ps.DropAndAdd != "" {
-		w.printf("  %s;\n", ps.DropAndAdd)
-	} else {
-		w.printf("  %s;\n", ps.SQL)
-	}
+	w.printf("  %s;\n", refusedStatementSQL(ps))
 	codes := writeRefusal(w, ps)
 	refused = len(codes) // at most one refusal code per statement
 	// Every not-null-without-default column of a statement shares one

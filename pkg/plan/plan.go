@@ -253,7 +253,10 @@ type Statement struct {
 	// EXPRESSION: the drop and re-add of the column that replaces its
 	// expression there (see schemadiff.Change.DropAndAdd), so a reviewer
 	// sees a statement the server can run. It also drops the column's
-	// indexes and every object that depends on it. It is never executed,
+	// indexes and constraints, fails while anything outside the table
+	// depends on the column, such as a view, policy, trigger, rule, or
+	// another table's foreign key, and moves the column to the end of the table. It is
+	// never executed,
 	// since the statement it stands for is refused. Explanatory: the
 	// fingerprint does not cover it.
 	DropAndAdd string `json:"drop_and_add,omitempty"`

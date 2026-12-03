@@ -105,7 +105,8 @@ func Plan(ctx context.Context, pool *pgxpool.Pool, req Request) (plan.Report, er
 	report := plan.NewReport(plan.SourceDiff)
 	report.Schema = req.Schema
 	report.Table = ds.Table()
-	if report.ServerVersion, err = dbconn.ServerVersion(ctx, pool); err != nil {
+	var serverMajor int
+	if report.ServerVersion, serverMajor, err = dbconn.ServerVersionAndMajor(ctx, pool); err != nil {
 		return plan.Report{}, err
 	}
 
@@ -238,7 +239,7 @@ func Plan(ctx context.Context, pool *pgxpool.Pool, req Request) (plan.Report, er
 	if report.Statements, report.Disposition, err = classifyChanges(changes, facts); err != nil {
 		return plan.Report{}, err
 	}
-	if err := showDropAndAddWithoutSetExpression(ctx, pool, report.Statements, changes); err != nil {
+	if err := showDropAndAddWithoutSetExpression(serverMajor, report.Statements, changes); err != nil {
 		return plan.Report{}, err
 	}
 	if err := recordNotNullScaffolds(ctx, pool, report.Statements); err != nil {
@@ -713,15 +714,9 @@ func classifyChanges(changes []schemadiff.Change, facts planner.Facts) ([]plan.S
 // planned against a server older than PostgreSQL 17 the drop and re-add that
 // replaces the expression there, since that server cannot run SET EXPRESSION.
 // statements and changes are in the same order, one statement per change.
-func showDropAndAddWithoutSetExpression(ctx context.Context, pool *pgxpool.Pool, statements []plan.Statement, changes []schemadiff.Change) error {
-	if !slices.ContainsFunc(changes, func(ch schemadiff.Change) bool { return ch.DropAndAdd != "" }) {
-		return nil
-	}
-	major, err := dbconn.ServerMajor(ctx, pool)
-	if err != nil {
-		return fmt.Errorf("plan a generated expression change: %w", err)
-	}
-	if major >= 17 {
+// serverMajor is the major version of the server the plan reads.
+func showDropAndAddWithoutSetExpression(serverMajor int, statements []plan.Statement, changes []schemadiff.Change) error {
+	if serverMajor >= 17 {
 		return nil
 	}
 	for i, ch := range changes {

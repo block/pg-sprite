@@ -224,8 +224,10 @@ type Change struct {
 	// that replaces the expression on a server older than PostgreSQL 17,
 	// which has no SET EXPRESSION. It drops the column and adds it back
 	// under the desired definition, which also drops the column's indexes
-	// and every object that depends on it. It is shown for review and never
-	// executed: the change it stands for is refused.
+	// and constraints, fails while anything outside the
+	// table depends on the column, such as a view, policy, trigger, rule,
+	// or another table's foreign key, and moves the column to the end of the table. It is shown for
+	// review and never executed: the change it stands for is refused.
 	DropAndAdd string `json:"-"`
 }
 

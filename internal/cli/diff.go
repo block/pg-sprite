@@ -207,6 +207,16 @@ func writeAdvisoryText(out io.Writer, advisories []schemadiff.Advisory) error {
 	return nil
 }
 
+// refusedStatementSQL is the SQL a plan shows for a refused statement: the
+// drop and re-add of a generated column on a server with no SET EXPRESSION,
+// which a reviewer could run there by hand, otherwise the statement itself.
+func refusedStatementSQL(ps plan.Statement) string {
+	if ps.DropAndAdd != "" {
+		return ps.DropAndAdd
+	}
+	return ps.SQL
+}
+
 // writeChangeText emits one annotated statement of the text plan. A
 // refused statement, and one only the engine can run, is emitted as an SQL
 // comment: the script is copy-pasteable, and it must never carry a statement
@@ -227,7 +237,7 @@ func writeChangeText(out io.Writer, ps plan.Statement) error {
 				return fmt.Errorf("write plan: %w", err)
 			}
 		}
-		if _, err := fmt.Fprintln(out, sqlDiagnosticComment(ps.SQL+";")); err != nil {
+		if _, err := fmt.Fprintln(out, sqlDiagnosticComment(refusedStatementSQL(ps)+";")); err != nil {
 			return fmt.Errorf("write plan: %w", err)
 		}
 		return nil
