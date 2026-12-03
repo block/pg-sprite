@@ -411,6 +411,12 @@ type IndexReplacement struct {
 type ConstraintValidation struct {
 	Constraint string
 	Def        string
+	// ParentSchema is, on a foreign key, the schema of the table it
+	// references, and empty on every other constraint. Def names that table
+	// unqualified whenever the search_path the plan reads under resolves it,
+	// and that path holds both the constraint's own schema and public, so
+	// Def alone does not say which of the two holds the table.
+	ParentSchema string `json:",omitempty"`
 }
 
 // Diff derives the ordered statement list that converges live onto desired.
@@ -781,7 +787,7 @@ func Diff(schema string, live, desired Model) ([]Change, error) {
 			validate := Change{
 				SQL:       "ALTER TABLE " + table + " VALIDATE CONSTRAINT " + pgx.Identifier{con.Name}.Sanitize(),
 				Kind:      validateConstraintKind(con),
-				Validates: &ConstraintValidation{Constraint: con.Name, Def: had.Def},
+				Validates: &ConstraintValidation{Constraint: con.Name, Def: had.Def, ParentSchema: referencedSchema(had, schema)},
 			}
 			if con.ForeignKey {
 				foreignKeys = append(foreignKeys, validate)
@@ -798,7 +804,7 @@ func Diff(schema string, live, desired Model) ([]Change, error) {
 					return nil, fmt.Errorf("qualify foreign key %s: %w", con.Name, err)
 				}
 				sql = qualified
-				foreignKeys = append(foreignKeys, Change{SQL: sql, Kind: addConstraintKind(con), AddsNotValid: addedNotValid(con), References: con.References})
+				foreignKeys = append(foreignKeys, Change{SQL: sql, Kind: addConstraintKind(con), AddsNotValid: addedNotValid(con, schema), References: con.References})
 				continue
 			}
 			if isKey(con) {
@@ -811,7 +817,7 @@ func Diff(schema string, live, desired Model) ([]Change, error) {
 				}
 				sql = withOptions
 			}
-			changes = append(changes, Change{SQL: sql, Kind: addConstraintKind(con), AddsNotValid: addedNotValid(con), AddsKey: addedKey(con)})
+			changes = append(changes, Change{SQL: sql, Kind: addConstraintKind(con), AddsNotValid: addedNotValid(con, schema), AddsKey: addedKey(con)})
 		}
 	}
 
@@ -1396,12 +1402,33 @@ const notValidSuffix = " NOT VALID"
 // addedNotValid is the record an added CHECK or FOREIGN KEY carries of the
 // definition it has once added NOT VALID: its desired definition with the
 // suffix the server prints for an unvalidated constraint. Nil for every other
-// constraint, which the server cannot add NOT VALID.
-func addedNotValid(con Constraint) *ConstraintValidation {
-	if !con.ForeignKey && !strings.HasPrefix(con.Def, "CHECK ") {
+// constraint, which the server cannot add NOT VALID. schema is the schema of
+// the table that holds the constraint.
+func addedNotValid(con Constraint, schema string) *ConstraintValidation {
+	if !isRule(con) {
 		return nil
 	}
-	return &ConstraintValidation{Constraint: con.Name, Def: con.Def + notValidSuffix}
+	return &ConstraintValidation{Constraint: con.Name, Def: con.Def + notValidSuffix, ParentSchema: referencedSchema(con, schema)}
+}
+
+// isRule reports a CHECK or FOREIGN KEY: a constraint the server can add NOT
+// VALID and validate apart.
+func isRule(con Constraint) bool {
+	return con.ForeignKey || strings.HasPrefix(con.Def, "CHECK ")
+}
+
+// referencedSchema is the schema of the table a foreign key references, as
+// the catalog records it, where schema holds the constraint's own table. It
+// is empty for any other constraint, and for a foreign key with no record of
+// its reference, whose parent's schema is then unknown.
+func referencedSchema(con Constraint, schema string) string {
+	if !con.ForeignKey || con.References == nil {
+		return ""
+	}
+	if con.References.Schema == "" {
+		return schema
+	}
+	return con.References.Schema
 }
 
 // addedKey is the index a new primary key or unique constraint owns, under

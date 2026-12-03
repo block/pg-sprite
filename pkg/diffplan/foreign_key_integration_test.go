@@ -141,8 +141,9 @@ func TestPlanAddForeignKeyRunsAsNotValidThenValidate(t *testing.T) {
 		fmt.Sprintf(`ALTER TABLE "%s"."orders" VALIDATE CONSTRAINT "orders_user_id_fkey"`, schema),
 	}, st.ExecSQL)
 	assert.Equal(t, &schemadiff.ConstraintValidation{
-		Constraint: "orders_user_id_fkey",
-		Def:        "FOREIGN KEY (user_id) REFERENCES users(id) NOT VALID",
+		Constraint:   "orders_user_id_fkey",
+		Def:          "FOREIGN KEY (user_id) REFERENCES users(id) NOT VALID",
+		ParentSchema: schema,
 	}, st.Validates, "the validation step checks the key its add left, so it never validates a key put in its place")
 	assert.Equal(t, router.DispositionExecute, report.Disposition)
 }
