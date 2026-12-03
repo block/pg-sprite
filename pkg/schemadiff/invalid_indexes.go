@@ -29,6 +29,12 @@ type InvalidIndex struct {
 	// its key while it is invalid. A build that failed before its index
 	// became ready leaves one no write touches.
 	Ready bool
+	// Bytes is the index's own size on disk, as pg_relation_size reports it.
+	// A ready index costs a write to every row change while it serves no
+	// read, and a large one is the size a rebuild has to write again. An index
+	// on a partitioned parent has no storage of its own, so its Bytes is zero;
+	// each partition's index reports its own.
+	Bytes int64
 	// BuilderPID is the backend building or reindexing this index right now,
 	// as pg_stat_progress_create_index shows it, or zero when none is
 	// visible. Dropping an index a backend is building races that build.
@@ -55,6 +61,7 @@ type InvalidIndex struct {
 const listInvalidIndexesSQL = `
 	SELECT t.relname, ic.relname, i.indisunique, t.relispartition,
 	       t.relkind OPERATOR(pg_catalog.=) 'p', i.indisready,
+	       pg_catalog.pg_relation_size(ic.oid),
 	       (SELECT p.pid
 	          FROM pg_catalog.pg_stat_progress_create_index p
 	         WHERE p.datname OPERATOR(pg_catalog.=) pg_catalog.current_database()
@@ -113,7 +120,7 @@ func ListInvalidIndexes(ctx context.Context, q Querier, schema string) ([]Invali
 			ix         InvalidIndex
 			builderPID *int32
 		)
-		if err := rows.Scan(&ix.Table, &ix.Name, &ix.Unique, &ix.Partition, &ix.Partitioned, &ix.Ready, &builderPID, &ix.BuilderObservable, &ix.Unattached); err != nil {
+		if err := rows.Scan(&ix.Table, &ix.Name, &ix.Unique, &ix.Partition, &ix.Partitioned, &ix.Ready, &ix.Bytes, &builderPID, &ix.BuilderObservable, &ix.Unattached); err != nil {
 			return nil, fmt.Errorf("scan invalid index in schema %q: %w", schema, err)
 		}
 		if builderPID != nil && *builderPID > 0 {

@@ -47,6 +47,11 @@ ALTER INDEX %[1]s.metrics_host_idx ATTACH PARTITION %[1]s.metrics_2026_host_idx;
 
 	got, err := schemadiff.ListInvalidIndexes(t.Context(), pool, schema)
 	require.NoError(t, err)
+	require.Len(t, got, 3)
+	assert.Zero(t, got[1].Bytes, "a partitioned parent's index has no storage of its own")
+	for i := range got {
+		got[i].Bytes = 0 // a failed build's size depends on how far it wrote
+	}
 	assert.Equal(t, []schemadiff.InvalidIndex{
 		{Table: "events", Name: "events_name_key", Unique: true, BuilderObservable: true},
 		{Table: "metrics", Name: "metrics_host_idx", Partitioned: true, Unattached: []string{"metrics_2027"}, Ready: true, BuilderObservable: true},
@@ -132,4 +137,35 @@ func TestListInvalidIndexesNamesABuildStillRunning(t *testing.T) {
 	assert.Equal(t, "t_c_idx", hidden[0].Name)
 	assert.Zero(t, hidden[0].BuilderPID, "the view withholds another role's build from this role")
 	assert.False(t, hidden[0].BuilderObservable, "a withheld build is unobservable, not absent")
+}
+
+// An invalid index that writes still maintain, such as the old copy a
+// cancelled REINDEX CONCURRENTLY leaves behind, reports its size on disk, so a
+// caller can say what it costs every write. The size is the index's own, not
+// its table's.
+func TestListInvalidIndexesReportsTheIndexSize(t *testing.T) {
+	pool, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: testutil.StartPostgres(t)})
+	require.NoError(t, err)
+	t.Cleanup(pool.Close)
+	schema := testutil.NewSchema(t, pool)
+
+	_, err = pool.Exec(t.Context(), fmt.Sprintf(`
+CREATE TABLE %[1]s.pads (id bigint PRIMARY KEY, pad text NOT NULL);
+INSERT INTO %[1]s.pads SELECT g, pg_catalog.repeat('x', 200) FROM pg_catalog.generate_series(1, 2000) g;
+CREATE INDEX pads_pad_idx_ccold ON %[1]s.pads (pad);
+UPDATE pg_catalog.pg_index SET indisvalid = false WHERE indexrelid = '%[1]s.pads_pad_idx_ccold'::regclass;`, schema))
+	require.NoError(t, err)
+	var indexBytes, tableBytes int64
+	require.NoError(t, pool.QueryRow(t.Context(), fmt.Sprintf(
+		"SELECT pg_catalog.pg_relation_size('%[1]s.pads_pad_idx_ccold'::regclass), pg_catalog.pg_relation_size('%[1]s.pads'::regclass)", schema)).
+		Scan(&indexBytes, &tableBytes))
+	require.NotEqual(t, tableBytes, indexBytes)
+
+	got, err := schemadiff.ListInvalidIndexes(t.Context(), pool, schema)
+	require.NoError(t, err)
+	require.Len(t, got, 1)
+	assert.Equal(t, "pads_pad_idx_ccold", got[0].Name)
+	assert.True(t, got[0].Ready, "writes still maintain it")
+	assert.Equal(t, indexBytes, got[0].Bytes)
+	assert.Greater(t, got[0].Bytes, int64(8192), "the index holds every row")
 }
