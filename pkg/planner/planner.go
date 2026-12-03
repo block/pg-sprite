@@ -417,14 +417,21 @@ type Decision struct {
 	// statement's lock whatever the table's size, bounded by the attempt's
 	// budget like any other statement. The operation still takes its lock,
 	// and runs under the executor's lock_timeout like any other.
+	//
+	// The proof is of the operation as submitted, which a forced run
+	// executes. It says nothing of SaferSQL: a SET NOT NULL over a validated
+	// check is proven, yet its sequence validates a helper check, adding it
+	// first when it is absent, which reads every row. A caller that runs SaferSQL reads which of
+	// its steps are catalog-only from CatalogOnlySteps alone.
 	ProvenCatalogOnly bool `json:"proven_catalog_only,omitempty"`
 	// CatalogOnlySteps lists the steps of SaferSQL that change only the
-	// catalog, by the same rule as ProvenCatalogOnly, for a decision that
-	// is not proven as a whole: the NOT VALID step of an added CHECK or
-	// foreign key, and every step of the SET NOT NULL sequence but its
-	// VALIDATE, since its SET NOT NULL runs once the VALIDATE before it has
-	// proven the column holds no NULL. A step absent from the list is not
-	// proven. Each entry is spelled exactly as it is in SaferSQL.
+	// catalog, by the same rule as ProvenCatalogOnly: the NOT VALID step of
+	// an added CHECK or foreign key, and every step of the SET NOT NULL
+	// sequence but its VALIDATE, since its SET NOT NULL runs once the
+	// VALIDATE before it has proven the column holds no NULL. It is set
+	// whether or not ProvenCatalogOnly proves the operation as submitted. A
+	// step absent from the list is not proven. Each entry is spelled exactly
+	// as it is in SaferSQL.
 	CatalogOnlySteps []string `json:"catalog_only_steps,omitempty"`
 	// SaferSQL is the ordered safer native sequence, present only for
 	// safer-idiom decisions where the planner could construct it. It is a
@@ -1976,6 +1983,11 @@ func classifyOp(op statement.Op, st statement.Statement, facts Facts, sql string
 		// before the statement runs, and another operation in it can drop
 		// that check: PostgreSQL runs a DROP CONSTRAINT before SET NOT NULL,
 		// which then scans every row.
+		//
+		// The sequence still runs over a validated check. The facts were
+		// read at plan time, and a check dropped before the apply would leave
+		// a bare SET NOT NULL to scan every row under ACCESS EXCLUSIVE, while
+		// the sequence validates its helper under SHARE UPDATE EXCLUSIVE.
 		//
 		// A column already NOT NULL on every table of the tree makes the
 		// statement a no-op PostgreSQL runs on the catalog alone, so there
