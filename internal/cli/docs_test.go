@@ -77,7 +77,7 @@ func TestCLIOutputExamplesMatchPipelineOutput(t *testing.T) {
 	raw, err := os.ReadFile(cliOutputExamplesDoc)
 	require.NoError(t, err)
 	blocks := regexp.MustCompile("(?s)```console\n\\$ pg-sprite [^\n]*--json\n(.*?)```").FindAllStringSubmatch(string(raw), -1)
-	require.Len(t, blocks, 25, "the doc publishes twenty-five captured --json outputs")
+	require.Len(t, blocks, 26, "the doc publishes twenty-six captured --json outputs")
 
 	// A live plan proves the added column against the server; a nullable
 	// column with no default is added in place, so the plan marks it
@@ -169,6 +169,28 @@ func TestCLIOutputExamplesMatchPipelineOutput(t *testing.T) {
 			Resumable: true,
 		},
 	}
+	// The changed-source refusal is a live run's, stopped in verifying and
+	// then met by a column added by hand; its detail is the migrate
+	// package's rendering of what the run leaves, and standing_run the
+	// same leftovers typed, which TestMigrateJSONNamesTheSlotAStoppedLiveRunLeaves
+	// reads from a real run.
+	sourceChanged := verdict.Verdict{
+		Statement: "ALTER TABLE public.orders ALTER COLUMN user_id TYPE bigint",
+		Table:     "public.orders",
+		Detail: "public.orders changed since this run built its shadow (for example a column or index added by hand); " +
+			"the stopped run cannot resume, and it leaves shadow table public." + schemachange.ShadowName("public", "orders") + ", " +
+			"replication slot pgsprite_a725d037, which retains WAL on the server until it is dropped, publication pgsprite_a725d037, " +
+			"and the checkpoint row in phase verifying; " +
+			"start over by running the same pg-sprite migrate command with --restart public.orders, " +
+			"or abandon the run without running the change with pg-sprite discard public.orders",
+		StandingRun: &verdict.StandingRun{
+			Shadow:      `"public"."` + schemachange.ShadowName("public", "orders") + `"`,
+			Hold:        verdict.StandingHoldSlot,
+			Slot:        "pgsprite_a725d037",
+			Publication: `"pgsprite_a725d037"`,
+			Phase:       "verifying",
+		},
+	}.WithRefusal(verdict.Environmental(verdict.ReasonCopyAndSwapRefused).WithCause(verdict.Cause(schemachange.CauseResumeSourceChanged)))
 	// The mode-mismatch verdict is captured from a run: a --block-writes
 	// retype of orders stopped mid-copy, then run again without the flag.
 	// Its detail is the migrate package's rendering of the refusal, which
@@ -344,7 +366,7 @@ func TestCLIOutputExamplesMatchPipelineOutput(t *testing.T) {
 	tunedRefused, ok := migrate.DesiredFileRefusal(tunedErr, accounts.Statements()[0].SQL())
 	require.True(t, ok, "a storage parameter difference is a desired-file refusal: %v", tunedErr)
 
-	want := []any{metadataOnly, saferIdiom, executed, acceptedBlocking, failedSequence, dataFault, partitionedDataFault, modeMismatch, cutoverHolder, rewriteRequired,
+	want := []any{metadataOnly, saferIdiom, executed, acceptedBlocking, failedSequence, dataFault, partitionedDataFault, sourceChanged, modeMismatch, cutoverHolder, rewriteRequired,
 		copyAndSwapRouted, executedViaCopyAndSwap, executedKeepingOld, backendUnavailable, partitionedBuild, partitionedBuilt, partitioned,
 		destructiveRefused, destructive, dropNote, lintReport, partitionsRefused, diff, typeFileRefused, tunedRefused}
 	for i, w := range want {
