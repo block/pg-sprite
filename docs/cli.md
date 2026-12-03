@@ -848,13 +848,16 @@ A database where no copy-and-swap run ever ran has no checkpoint table, and
 `status` reports no runs. A role that may not read
 `pgsprite.pgsprite_checkpoint`, or a table an older pg-sprite created that no
 run of this version has upgraded, makes the runs unknown: `status` says so in
-place of the list, never that there are none.
+place of the list, never that there are none. A role that may read the table
+but has no `USAGE` on one run's schema still gets every run; that run's fence
+line reads `write fence: unknown (permission denied on schema X)`, since
+whether the fence refuses writes is read by the table's name.
 
 `--json` prints the [status report](#status-report).
 
 #### Status report
 
-`status --json` prints one object, `format_version` 1. A consumer must reject a
+`status --json` prints one object, `format_version` 2. A consumer must reject a
 version it does not know; the version is bumped whenever a field is added,
 removed, or changes meaning. Releases before the report was versioned printed
 the session list as a bare top-level array; that list is now the `sessions`
@@ -862,7 +865,7 @@ field, so a consumer that decoded the array decodes this object instead.
 
 | Field | Meaning |
 |---|---|
-| `format_version` | The report's shape, 1 |
+| `format_version` | The report's shape, 2 |
 | `sessions` | The live pg-sprite sessions on the connected database: `pid`, `state`, `wait_event`, `running_for`, and the first 80 characters of `query` |
 | `checkpoint_table` | `present` when the runs were read; `absent` when the database has no checkpoint table, so no run ever saved one; `permission-denied`, `older-engine`, or `standby` (the server is in recovery, so whether a run is going is known only on the primary) when the runs could not be read, and `stopped_runs` is empty without meaning there are none |
 | `stopped_runs` | Every copy-and-swap run with a checkpoint row in a non-terminal phase, in table order, with the fields below; a run in progress is included with `running` true |
@@ -874,9 +877,10 @@ field, so a consumer that decoded the array decodes this object instead.
 | `stopped_runs[].running_pid` | That session's backend pid, `0` when `running` is false |
 | `stopped_runs[].slot` | The replication slot the row names, `null` for a run that decodes no WAL: `name`; `exists`, false when no logical slot of the name is in this database, so a resume makes a new one and reconciles; `active`; `wal_status`; `retained_bytes`, the WAL it keeps, `null` when it does not exist or has no restart position, as a slot with `wal_status` `lost` does |
 | `stopped_runs[].write_fence` | True when the table carries a trigger of the write fence's name, whatever its enablement: what `discard` takes off. It does not say the fence refuses writes; `write_fence_standing` does |
-| `stopped_runs[].write_fence_standing` | The `writes_blocked` of a `migrate` verdict on the same table, under the name that pairs it with `write_fence` (`schemachange.WriteFenceStands`). True when the run's write fence refuses application writes: the fence is on the table, enabled `ALWAYS` as the run installed it or for origin sessions, and of the fence's shape. For a row in phase `cutover` the fence on the retained source counts too, so this can be true while `write_fence` is false; the table under the source's name is then the swapped-in one, which takes writes, and the fence refuses writes to the retained source only |
+| `stopped_runs[].write_fence_standing` | The `writes_blocked` of a `migrate` verdict on the same table, under the name that pairs it with `write_fence` (`schemachange.WriteFenceStands`). True when the run's write fence refuses application writes: the fence is on the table, enabled `ALWAYS` as the run installed it or for origin sessions, and of the fence's shape. For a row in phase `cutover` the fence on the retained source counts too, so this can be true while `write_fence` is false; the table under the source's name is then the swapped-in one, which takes writes, and the fence refuses writes to the retained source only. `null` when it could not be read, and `write_fence_standing_unknown` then says why. Before version 2 the field was always a boolean |
+| `stopped_runs[].write_fence_standing_unknown` | Why `write_fence_standing` is `null`, and `null` when it was read: `permission-denied` when the role has no `USAGE` on the table's schema, which reading the fence by the table's name needs. A later version may add reasons; treat one you do not recognize as unknown too |
 
-A fence state `status` cannot read fails the command with no report, so `false` in `write_fence` or `write_fence_standing` always means the fence was read and found absent or not refusing writes.
+`write_fence` is read from the system catalogs, which every role may read, so it is always known. `write_fence_standing` resolves the table by name, which needs `USAGE` on its schema: a role without it gets that run's `write_fence_standing` as `null` with `write_fence_standing_unknown` `permission-denied`, and the rest of the report as usual. A run with no fence trigger on the table, outside phase `cutover`, is known not to refuse writes from `write_fence` alone, so it reports `false` without that read. Any other fence state `status` cannot read fails the command with no report, so `false` in `write_fence` or `write_fence_standing` always means the fence was read and found absent or not refusing writes. Treat `null` as "writes may or may not be refused", never as `false`; `write_fence` still says whether a fence trigger is on the table. For a `cutover` row with `null` and `write_fence` false, the fence may stand on the retained source, so the text report's resume line names `--block-writes` as needed only if the run blocked writes.
 
 Both lists are always arrays, never `null`.
 

@@ -1700,7 +1700,10 @@ reader picks between the two exported reads by the question it asks:
 what a discard takes off and `pg-sprite status` reports as `write_fence`, and
 `schemachange.WriteFenceStands` says that trigger refuses application writes, which is what
 `writes_blocked` reports and `pg-sprite status` reports as `write_fence_standing`, read on the
-retained source too for a `cutover` row as `writes_blocked` reads it. The desired-state
+retained source too for a `cutover` row as `writes_blocked` reads it. `WriteFenceStands`
+resolves the table by name, so for a role without `USAGE` on its schema it returns the
+server's permission error rather than an answer: handle the error, never read its `false`;
+`pg-sprite status` reports that case as `write_fence_standing` `null`. The desired-state
 changes that run outside `Run` are refused the same way before they touch the table: a
 reviewed plan's `DROP INDEX CONCURRENTLY`, and a row security file's change, which runs in one
 transaction through `migrate.RunRowSecurity` (`migrate.RunReviewedRowSecurity` for a reviewed

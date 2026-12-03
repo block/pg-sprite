@@ -73,13 +73,34 @@ type statusRun struct {
 	// application writes (schemachange.WriteFenceStands), read as a
 	// migrate verdict's writes_blocked reads it: on the table, or, for a
 	// row in phase cutover, whose swap may have committed and carried the
-	// fence to the retained copy, on that copy.
-	WriteFenceStanding bool `json:"write_fence_standing"`
+	// fence to the retained copy, on that copy. It is nil when the fence
+	// could not be read, and WriteFenceStandingUnknown then says why.
+	WriteFenceStanding *bool `json:"write_fence_standing"`
+	// WriteFenceStandingUnknown is why WriteFenceStanding is nil, and nil
+	// when it was read.
+	WriteFenceStandingUnknown *writeFenceUnknownReason `json:"write_fence_standing_unknown"`
+	// schema is the table's schema, which the text names when the fence
+	// in it could not be read.
+	schema string
 }
+
+// writeFenceUnknownReason is why the status report could not read whether
+// a run's write fence refuses writes.
+type writeFenceUnknownReason string
+
+// writeFenceUnknownPermissionDenied: the role has no USAGE on the table's
+// schema, so the table cannot be resolved by name to read its fence.
+const writeFenceUnknownPermissionDenied writeFenceUnknownReason = "permission-denied"
 
 // stopped reports whether no session is running the run: its leftovers
 // stand until someone resumes or discards it.
 func (r statusRun) stopped() bool { return !r.Running }
+
+// standing reports whether the run's write fence was read and found to
+// refuse writes; a fence that could not be read is not known to stand.
+func (r statusRun) standing() bool {
+	return r.WriteFenceStanding != nil && *r.WriteFenceStanding
+}
 
 // fenced reports whether the run left a write fence, standing or not, on
 // the table or on its retained copy, so its resume carries --block-writes.
@@ -89,7 +110,7 @@ func (r statusRun) fenced() bool {
 	if r.WriteFence {
 		return true
 	}
-	return r.WriteFenceStanding
+	return r.standing()
 }
 
 // statusSlot is the replication slot a run's row names, as
@@ -156,10 +177,17 @@ func unreadableCheckpointTable(err error) (checkpointTableState, bool) {
 	if errors.Is(err, checkpoint.ErrTableBehind) {
 		return checkpointTableOlderEngine, true
 	}
-	if pgErr, ok := errors.AsType[*pgconn.PgError](err); ok && pgErr.Code == sqlstateInsufficientPrivilege {
+	if insufficientPrivilege(err) {
 		return checkpointTablePermissionDenied, true
 	}
 	return "", false
+}
+
+// insufficientPrivilege reports whether err is PostgreSQL refusing the
+// role a privilege the statement needs.
+func insufficientPrivilege(err error) bool {
+	pgErr, ok := errors.AsType[*pgconn.PgError](err)
+	return ok && pgErr.Code == sqlstateInsufficientPrivilege
 }
 
 // readStatusRun reads what the run on row's table holds now: the session
@@ -170,6 +198,7 @@ func readStatusRun(ctx context.Context, pool *pgxpool.Pool, row checkpoint.Unfin
 		Statement: row.Statement,
 		Phase:     row.Phase,
 		UpdatedAt: row.UpdatedAt,
+		schema:    row.Schema,
 	}
 	holder, held, err := dbconn.LookupTableLockHolder(ctx, pool, row.Schema, row.Table)
 	if err != nil {
@@ -179,7 +208,18 @@ func readStatusRun(ctx context.Context, pool *pgxpool.Pool, row checkpoint.Unfin
 	if run.WriteFence, err = schemachange.WriteFencePresent(ctx, pool, row.Schema, row.Table); err != nil {
 		return statusRun{}, err
 	}
-	if run.WriteFenceStanding, err = writeFenceStanding(ctx, pool, row); err != nil {
+	standing, err := writeFenceStanding(ctx, pool, row, run.WriteFence)
+	switch {
+	case err == nil:
+		run.WriteFenceStanding = &standing
+	case insufficientPrivilege(err):
+		// Whether the fence refuses writes is read by resolving the table
+		// by name, which needs USAGE on its schema; the trigger's presence
+		// is read from the catalogs alone. One schema the role may not
+		// enter leaves this run's fence unknown, not the whole report.
+		reason := writeFenceUnknownPermissionDenied
+		run.WriteFenceStandingUnknown = &reason
+	default:
 		return statusRun{}, err
 	}
 	if row.SlotName == "" {
@@ -208,12 +248,22 @@ func readStatusRun(ctx context.Context, pool *pgxpool.Pool, row checkpoint.Unfin
 // run's writes_blocked. Before its swap the fence stands on the source; a
 // swap commits in phase cutover and carries the fence to the retained
 // copy, so for a cutover row the retained copy's fence counts too.
-func writeFenceStanding(ctx context.Context, pool *pgxpool.Pool, row checkpoint.Unfinished) (bool, error) {
+// present is whether a fence trigger is on the table, as
+// schemachange.WriteFencePresent read it from the catalogs.
+func writeFenceStanding(ctx context.Context, pool *pgxpool.Pool, row checkpoint.Unfinished, present bool) (bool, error) {
+	cutover := row.Phase == checkpoint.PhaseCutover.String()
+	if !present && !cutover {
+		// No fence trigger is on the table and no swap can have carried one
+		// to a retained copy, so nothing refuses writes: the answer needs no
+		// read by name, which a role without USAGE on the schema could not
+		// make.
+		return false, nil
+	}
 	standing, err := schemachange.WriteFenceStands(ctx, pool, row.Schema, row.Table)
 	if err != nil {
 		return false, err
 	}
-	if standing || row.Phase != checkpoint.PhaseCutover.String() {
+	if standing || !cutover {
 		return standing, nil
 	}
 	return schemachange.WriteFenceStands(ctx, pool, row.Schema, schemachange.OldName(row.Schema, row.Table))
