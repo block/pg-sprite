@@ -267,12 +267,10 @@ func (c *MigrateCmd) runDesired(ctx context.Context, out io.Writer) error {
 		return c.runDesiredEnumType(ctx, out, enumType)
 	}
 	if rowSecurity, ok := file.RowSecurity(); ok {
-		if err := refuseForeignKeySchemas(c.ForeignKeySchema, "a file that declares row security, which may not declare a foreign key"); err != nil {
-			return err
-		}
 		if rowSecurity, err = rowSecurity.WithExtensionSchemas(c.ExtensionSchema...); err != nil {
 			return fmt.Errorf("--extension-schema: %w", err)
 		}
+		rowSecurity = rowSecurity.WithForeignKeySchemas(c.ForeignKeySchema...)
 		return c.runDesiredRowSecurity(ctx, out, rowSecurity)
 	}
 	desired, ok := file.Schema()

@@ -18,6 +18,7 @@ import (
 	"github.com/block/pg-sprite/pkg/plan"
 	"github.com/block/pg-sprite/pkg/router"
 	"github.com/block/pg-sprite/pkg/schemadiff"
+	"github.com/block/pg-sprite/pkg/statement"
 	"github.com/block/pg-sprite/pkg/verdict"
 )
 
@@ -682,4 +683,49 @@ CREATE TABLE orders (
 CREATE INDEX users_pkey ON orders (user_id);
 CREATE INDEX pgsprite_standin_index_0 ON orders (id, user_id);`)
 	assert.Empty(t, report.Statements)
+}
+
+// A table with row security and a foreign key into another schema plans the
+// way its file declares it, with that schema listed. Unchanged, the plan is
+// empty. A column the file adds plans as that one table change, and the key
+// and the row security stay as they are.
+func TestPlanWithRowSecurityKeepsAForeignKeyIntoAnotherSchema(t *testing.T) {
+	pool, schema := foreignKeyPool(t)
+	auth := schema + "_auth"
+	_, err := pool.Exec(t.Context(), fmt.Sprintf(`
+		CREATE SCHEMA %[2]s;
+		CREATE TABLE %[2]s.users (id uuid PRIMARY KEY);
+		CREATE TABLE %[1]s.todos (
+			id bigint PRIMARY KEY,
+			user_id uuid NOT NULL REFERENCES %[2]s.users (id) ON DELETE CASCADE
+		);
+		ALTER TABLE %[1]s.todos ENABLE ROW LEVEL SECURITY;
+		CREATE POLICY own_todos ON %[1]s.todos USING (user_id IS NOT NULL)`, schema, auth))
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_, err := pool.Exec(context.WithoutCancel(t.Context()), fmt.Sprintf("DROP SCHEMA IF EXISTS %s CASCADE", auth))
+		if err != nil {
+			t.Logf("drop schema %s: %v", auth, err)
+		}
+	})
+	file := func(columns string) statement.DesiredWithRowSecurity {
+		d, err := statement.ParseDesiredWithRowSecurity(fmt.Sprintf(`
+CREATE TABLE todos (
+    id bigint PRIMARY KEY,
+    user_id uuid NOT NULL REFERENCES %s.users (id) ON DELETE CASCADE%s
+);
+ALTER TABLE todos ENABLE ROW LEVEL SECURITY;
+CREATE POLICY own_todos ON todos USING (user_id IS NOT NULL);`, auth, columns))
+		require.NoError(t, err)
+		return d.WithForeignKeySchemas(auth)
+	}
+
+	report, err := diffplan.PlanWithRowSecurity(t.Context(), pool, schema, file(""))
+	require.NoError(t, err)
+	assert.Empty(t, report.Statements)
+
+	report, err = diffplan.PlanWithRowSecurity(t.Context(), pool, schema, file(",\n    task text"))
+	require.NoError(t, err)
+	require.Len(t, report.Statements, 1)
+	assert.Equal(t, fmt.Sprintf("ALTER TABLE %s.todos ADD COLUMN task text", schema), report.Statements[0].SQL)
 }

@@ -209,7 +209,7 @@ func TestMissingTableRefusalMatchesOnlyTheDeclarationError(t *testing.T) {
 	_, err := ParseDesiredWithRowSecurity(`ALTER TABLE documents ENABLE ROW LEVEL SECURITY;`)
 	require.ErrorIs(t, err, ErrRowSecurityDeclaration)
 	require.ErrorIs(t, err, ErrRowSecurityTableDefinitionRequired)
-	for _, other := range []error{ErrPolicyRelationDependency, ErrPolicyReadsOwnTable, ErrPolicyReadsCatalog, ErrPolicyLocksRows, ErrRowSecurityForeignKey, ErrParseDesired, ErrNoCreateTable} {
+	for _, other := range []error{ErrPolicyRelationDependency, ErrPolicyReadsOwnTable, ErrPolicyReadsCatalog, ErrPolicyLocksRows, ErrParseDesired, ErrNoCreateTable} {
 		assert.NotErrorIs(t, err, other)
 	}
 	assert.NotErrorIs(t, ErrRowSecurityDeclaration, ErrRowSecurityTableDefinitionRequired)
