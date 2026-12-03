@@ -19,6 +19,7 @@ points here.
 - [Execution-mode verdicts and direct execution](#execution-mode-verdicts-and-direct-execution)
 - [Stopping, resuming, and starting over](#stopping-resuming-and-starting-over)
 - [The engine's own tables in a host's table listing](#the-engines-own-tables-in-a-hosts-table-listing)
+- [The engine's own CHECK constraints an online attach adds](#the-engines-own-check-constraints-an-online-attach-adds)
 - [Design constraints the integration imposes](#design-constraints-the-integration-imposes)
 
 ## Overview
@@ -960,10 +961,12 @@ and each `SET NOT NULL` skips its scan), its indexes built concurrently, its for
 `NOT VALID` and validated, and last a validated `CHECK` on the `DEFAULT` partition that excludes
 the bound. The `ATTACH` then changes only the catalog and
 drops both proof `CHECK`s in its own transaction; an `ATTACH` that would still scan or build is
-refused rather than run. `migrate.Run` routes a lone `ATTACH PARTITION ... FOR VALUES` to it
-without `--force`, under `Budget.Brief` for the `ATTACH`, `Budget.Validate` for the proofs,
-and `Budget.Concurrent` for the index builds, and its dry run plans the statement with the
-`online-attach` execution. It sets `AcceptDefaultWriteWindow` only when
+refused rather than run. One key shape is the exception: on a key whose column is a domain
+type, PostgreSQL does not take the proofs as implying the bound, so the `ATTACH` scans both
+tables under `ACCESS EXCLUSIVE`, stopped only by `Budget.Brief`. `migrate.Run` routes a lone
+`ATTACH PARTITION ... FOR VALUES` to it without `--force`, under `Budget.Brief` for the
+`ATTACH`, `Budget.Validate` for the proofs, and `Budget.Concurrent` for the index builds, and
+its dry run plans the statement with the `online-attach` execution. It sets `AcceptDefaultWriteWindow` only when
 `Options.AcceptDefaultWriteWindow` names the partitioned table (`--accept-default-write-window
 SCHEMA.TABLE`), a typed acknowledgement checked against the resolved target before anything runs
 and recorded in the audit log; without it a parent with a `DEFAULT` partition is refused there
@@ -985,6 +988,19 @@ the catalog half takes the acceptance as given, and a wrong one would plan an at
 `DEFAULT` partition refuses writes inside the new bound.
 `--force` runs the blocking `ATTACH PARTITION` as written.
 
+`executor.CreatePartitionOnline` (and `CreatePartitionOnlineAsStep`) runs a reviewed bare
+`CREATE TABLE name PARTITION OF schema.parent FOR VALUES ...` through the same flow, under the
+same lock. Before it creates anything it makes the refusals that depend only on the parent: a
+parent that is not partitioned, a `DEFAULT` partition that is not a plain table or whose write
+window is not accepted, and a bound the attach cannot prove, so none of them leaves a table under
+the name. It then creates the table standalone with the parent's columns (`CREATE TABLE name (LIKE
+parent ...)`), recorded as a step of kind `table` with action `created`, or `found` when a rerun
+finds the table, and runs the online attach of it with the `CREATE`'s own bound. A table of that
+name that holds rows, when the run first finds it or under the `ATTACH`'s own lock, is refused with
+`attach-partition-table`: the `CREATE` makes a new, empty partition. A statement with any other
+clause is refused with `attach-partition-unsupported-shape`. A host that switches on a step's
+`kind` should treat a kind it does not know as informational, since new steps may be added.
+
 The `DEFAULT` partition's proof refuses the writes the parent routes there inside the new bound
 from when it is added until the attach commits, so the flow refuses a parent with a `DEFAULT`
 partition unless `AttachPartitionOptions.AcceptDefaultWriteWindow` is set, and adds that proof
@@ -994,6 +1010,15 @@ under a context of its own, bounded by `HolderWait` plus a short cleanup budget,
 the report as a step of kind `default-proof` with action `dropped`; the report is returned with
 the error. If that drop itself fails, the error names the `CHECK` and the `ALTER TABLE ... DROP
 CONSTRAINT` that removes it, and an operator runs it unless the table turns out to be attached.
+
+A key of a domain type is proven through the domain's base type: the proofs cast the bound's
+values to it, while the values are still checked against the domain's own constraints before
+anything is added. A proof's name is derived from its expression, so a proof a release older than
+this one left for a domain-keyed parent, which cast to the domain, is not found by a rerun on this
+release: the rerun adds its own, and the older `CHECK` stays. An older `DEFAULT` partition proof
+left that way goes on refusing writes routed to the `DEFAULT` partition inside the bound, so before
+upgrading, finish or clean up a stopped attach on such a parent, or afterwards drop the older
+`pgsprite_attach_default_...` and `pgsprite_attach_bound_...` `CHECK`s by hand.
 
 Everything else a stop leaves stays on the new table, and **running the same statement again
 resumes from it**: the bound proof (a `CHECK` named `pgsprite_attach_bound_...`, enforced for new
@@ -1011,12 +1036,12 @@ any proof still there and reports each as a `dropped` step.
 
 | Outcome | Persists | Retry | Orchestrator action |
 | --- | --- | --- | --- |
-| `attach-partition-unsupported-shape` | nothing | no, permanent | The statement is not one `ATTACH PARTITION ... FOR VALUES` on a schema-qualified parent (another statement, an unqualified parent, a `DEFAULT` bound; `migrate.Run` never sends it a `DEFAULT` bound, which stays `not-native-safe-rewrite-required` there). Fix the statement |
-| `attach-partition-table` | nothing added; a proof an earlier run left on the `DEFAULT` partition is dropped | no, permanent | The new table is missing, not a plain table, already a partition or inheritance child, or its columns differ from the parent's by name, type, or collation; or the `DEFAULT` partition is not a plain table. The dry run reports a missing table, one that is not a plain table, and a child table as the same refusal (`AdmitOnlineAttachCatalog`). An operator fixes the table, then the same statement runs |
+| `attach-partition-unsupported-shape` | nothing | no, permanent | The statement is not one `ATTACH PARTITION ... FOR VALUES` on a schema-qualified parent (another statement, an unqualified parent, a `DEFAULT` bound; `migrate.Run` never sends it a `DEFAULT` bound, which stays `not-native-safe-rewrite-required` there), or, for `CreatePartitionOnline`, not a bare `CREATE TABLE ... PARTITION OF ... FOR VALUES`. Fix the statement |
+| `attach-partition-table` | nothing added; a proof an earlier run left on the `DEFAULT` partition is dropped | no, permanent | The new table is missing, not a plain table, already a partition or inheritance child, or its columns differ from the parent's by name, type, or collation; or the `DEFAULT` partition is not a plain table; or, for `CreatePartitionOnline`, a table of that name holds rows. The dry run reports a missing table, one that is not a plain table, and a child table as the same refusal (`AdmitOnlineAttachCatalog`). An operator fixes the table, then the same statement runs |
 | `attach-partition-default-window` | nothing added; a proof an earlier run left on the `DEFAULT` partition is dropped | no, permanent | The parent has a `DEFAULT` partition and the caller did not accept its write window. Set `AcceptDefaultWriteWindow`, or detach the `DEFAULT` partition first |
 | `pool-too-small` | nothing | no, permanent | The pool holds fewer connections than a concurrent index build needs; refused before the lock is taken. Resize the pool |
 | `data-fault` | the new table's work so far, its bound proof `NOT VALID`; never the `DEFAULT` partition's proof | no, permanent | Rows of the new table fall outside the bound or break a `CHECK` of the parent, or rows of the `DEFAULT` partition fall inside the bound; the error names the table and the `CHECK`, and carries SQLSTATE `23514` (`check_violation`). Move or correct those rows, then rerun |
-| `attach-partition-bound-unprovable` | nothing added; a proof an earlier run left on the `DEFAULT` partition stays | no, permanent | The partition key (an expression, a composite type, an explicit or nondeterministic collation, a non-default operator class) or the statement's bound is one the flow cannot prove ahead of the attach: a `DEFAULT` bound, a bound of another strategy than the key's, values that do not match the key's columns or that its type rejects, an empty range, a `NULL` or an expression where a constant is required, `MINVALUE` or `MAXVALUE` in a list, or a list of more than 100 values the proof cannot match. The dry run reports it as the same refusal (`AdmitOnlineAttachCatalog`). Fix the statement, or surface to an operator when the key is the cause |
+| `attach-partition-bound-unprovable` | nothing added; a proof an earlier run left on the `DEFAULT` partition stays | no, permanent | The partition key (an expression, a composite type or a domain over one, an explicit or nondeterministic collation, a non-default operator class) or the statement's bound is one the flow cannot prove ahead of the attach: a `DEFAULT` bound, a bound of another strategy than the key's, values that do not match the key's columns or that its type, or a constraint of its domain, rejects, an empty range, a `NULL` or an expression where a constant is required, `MINVALUE` or `MAXVALUE` in a list, or a list of more than 100 values the proof cannot match. The dry run reports it as the same refusal (`AdmitOnlineAttachCatalog`). Fix the statement, or surface to an operator when the key is the cause |
 | `attach-partition-proof-name-taken`, `attach-partition-column-missing`, `attach-partition-not-null-not-valid`, `attach-partition-column-row-type`, `attach-partition-index-unsupported` | the new table's work so far; the `DEFAULT` partition's proof dropped | no, permanent | Something on the new table or the parent stands in the way of an online attach, and the code names it: a constraint holding a name a `CHECK` needs, a column the parent declares `NOT NULL` that the table lacks, a `NOT VALID` not-null constraint, a nullable composite column, or an `EXCLUDE` or `DEFERRABLE` key of the parent. An operator resolves it, then the same statement resumes |
 | `attach-partition-under-another-bound` | nothing added; the table and any proof an earlier run left, on it or on the `DEFAULT` partition, stay | no, permanent | The table is already a partition of the parent under another bound. Surface to an operator |
 | `attach-partition-parent-changed` | the new table's work so far; the `DEFAULT` partition's proof dropped | yes | The parent's `CHECK`s or `NOT NULL` columns changed during the run. Rerun the same statement; if it repeats, find what else changes the parent |
@@ -1026,6 +1051,21 @@ any proof still there and reports each as a `dropped` step.
 | `partitioned-key-name-taken`, `partitioned-key-conflict`, `partitioned-key-nullable-column` | the new table's work so far; the index step runs before the `DEFAULT` partition's proof is added, so there is none to drop | no, permanent | The parent's `PRIMARY KEY` or `UNIQUE` constraint reaches the new table through the partitioned key build's leaf step, and the new table stands in its way: a relation or constraint holds the name the key needs, the table already has a key constraint that conflicts with the parent's, or a primary key column allows NULL. Its error names the table to attach. An operator resolves it, then the same statement resumes |
 | `invariant-violation`, `table-lock-unconfirmed`, `table-lock-held`, and the index step's own codes | as for the row above | as in [the partitioned index build table](#outcomes-of-a-partitioned-index-build) | Route as there |
 | the foreign key step's own codes (`partitioned-foreign-key-conflict`, `partitioned-foreign-key-referenced-table`, `partitioned-foreign-key-name-taken`) and its `data-fault` with SQLSTATE `23503` | as for the row above | as in [the partitioned foreign key build table](#outcomes-of-a-partitioned-foreign-key-build) | Route as there. `partitioned-foreign-key-conflict` also covers two foreign keys of the parent that differ only in their `ON DELETE` column list, which the attach does not compare: an operator drops one of the two, or runs the plain blocking `ATTACH PARTITION` |
+
+Rows that break a proof `CHECK` stop the run with an `*executor.AttachProofViolationError`,
+which a host reads with `errors.As` rather than parsing the error text.
+`executor.AttachPartitionOnline` and `AttachPartitionOnlineAsStep` return it, and `migrate.Run` returns it wrapped beside the
+failed verdict, so `errors.As` finds it from either. `Schema` and `Table` name the table the
+`CHECK` is on, `Constraint` its exact name, and `Kind` which proof it is
+(`AttachProofViolationBound`, `AttachProofViolationDefault`, `AttachProofViolationParent`, or
+`AttachProofViolationNotNull`). A host that meets a `Kind` it does not know treats it as rows to
+fix on the table and `CHECK` the error names. For the `DEFAULT` partition's proof, `DropErr` is
+the failure of the step's own drop of the `CHECK`; the run tries the drop once more before it
+returns, and the returned error says whether that drop removed it. The outcome code is
+`data-fault` unless `DropErr` carries a failure `executor.OutcomeCode` ranks higher, such as
+`budget-lock-exceeded` when the drop ran out of its lock budget, so read the code from
+`OutcomeCode`; the type has no `Code` method. The failed verdict's detail, and so the CLI's
+`--json` output, carries none of these as fields: a wrapper of the CLI has only the message.
 
 The index step's `ADD CONSTRAINT ... USING INDEX` and the foreign key step's `ADD ... NOT VALID`
 request their locks without waiting outside the lock queue, so `HolderWait` does not cover them;
@@ -1041,6 +1081,20 @@ several builds in a row, and between two of them no build is running, so `Cancel
 `CancelBuild` while the run is alive, or end the run's context. Only the attach hands its
 tracker to the key builds; `AddPartitionedKeyAsStep` reports each leaf's statement, but its
 builds do not yet report progress or answer `CancelBuild`. The codes are in [execution-model](execution-model.md#outcome-codes).
+
+A host that abandons a stopped attach instead of rerunning it lists what the run left with
+`executor.AttachLeftovers(ctx, pool, pt, sql)`, on the same preflighted parent and statement: one
+`AttachLeftover` per `CHECK` the attach added and left, with its `kind` (`bound-proof`,
+`default-proof`, or `not-null-helper`), table, constraint name, and whether it is still `NOT VALID`.
+Each of them goes on refusing new rows until it is dropped. The list takes no lock and changes
+nothing. `executor.DropAttachLeftovers(ctx, cfg, pool, pt, sql, leftovers, holderWait)` drops the
+ones the host was shown, under the parent's table lock (a run in progress is `table-lock-held`), each
+in a brief transaction under the pool's budgets after a wait outside the lock queue of at most
+`holderWait`, and returns those it dropped. A `CHECK` is taken for the attach's only by the name the
+flow derives from its expression, so a constraint that does not carry it is never listed or dropped,
+and one that took a listed name since the list is refused as `attach-partition-proof-name-taken` and
+left as it is. The copies of the parent's `CHECK`s carry the parent's names and are not listed; drop
+them by hand if the table will not be attached. The CLI has no command for this.
 
 ### Wiring the build through `migrate.Run` and `migrate.RunDesired`
 
@@ -1410,7 +1464,14 @@ and PostgreSQL `lock_timeout`). Contract points for the PostgreSQL adapter:
   committed it ends `executed-without-online-safety` as a whole (the CLI exits 3). SchemaBot
   does not set the field: like `Options.AcceptBlocking`, it is an operator's acceptance of
   blocking, which [the passthrough design](lock-budgeted-passthrough.md#orchestrator-exposure)
-  keeps out of an author's reach.
+  keeps out of an author's reach. The exception is an invalid index of a partitioned table, the
+  leftover of a partitioned index build that did not finish: its drop carries
+  `execution: unfinished-partitioned-index-drop` (`format_version` 50 and later) with the
+  `execute` disposition, and `RunDesired` runs it under the pin and `AllowDestructive` alone,
+  needing `Options.Connection` as the partitioned builds do. It stops with `table-lock-held`
+  while another session holds the table's advisory lock and with `invalid-index-build-in-flight`
+  while an index build runs on the tree, dropping nothing, and its verdict is `executed`
+  ([partitioned index build](partitioned-index-build-design.md#rolling-back-an-unfinished-build)).
 - **Plan-time verdicts are advisory; the executor re-resolves.** The stored verdict exists so
   operators learn about engine limitations at plan time, but it is estimate-based and stale by
   apply time. SchemaBot's own engines re-evaluate the refusal/policy predicate per statement
@@ -1811,6 +1872,61 @@ The engine's checkpoint table lives in its own schema, `pgsprite`, and the plann
 objects in a `pgsprite_scratch_<random>` schema inside a transaction that is always rolled
 back; a listing scoped to the host's own schemas never sees either, so neither needs a filter
 unless a host manages the `pgsprite` schema itself.
+
+## The engine's own CHECK constraints an online attach adds
+
+The online `ATTACH PARTITION` (see
+[Outcomes of an online `ATTACH PARTITION`](#outcomes-of-an-online-attach-partition)) adds
+`CHECK` constraints of its own that no schema file declares. Each one's name is
+`pgsprite_attach_<kind>_<digest>`, where `<digest>` is the first sixteen lowercase hex digits
+of the SHA-256 of the constraint's expression, so a rerun of the same statement finds the
+`CHECK` an earlier run added, and a `CHECK` derived from another bound or another set of
+columns carries another name and is never taken for the rerun's:
+
+| Kind | On | What it refuses from the moment it is added | When the flow drops it |
+| --- | --- | --- | --- |
+| `bound` | the table being attached | rows whose key lies outside the new bound, which the `ATTACH` would refuse too | in the `ATTACH`'s own transaction; a stopped run leaves it for the rerun |
+| `notnull` | the table being attached | `NULL` in any column the parent declares `NOT NULL` | once, after the last covered column's `SET NOT NULL`; a stopped run leaves it for the rerun, which uses it or drops it |
+| `default` | the parent's `DEFAULT` partition | rows whose key lies inside the new bound, which the parent routes there until the `ATTACH` commits | in the `ATTACH`'s own transaction, and by the run itself when it stops without attaching |
+
+A `CHECK` of the parent the flow gives the table keeps the parent's name, because the `ATTACH`
+matches it by name; it is the parent's constraint, not the engine's, and it stays.
+
+Each `CHECK` is added `NOT VALID` and validated afterwards. PostgreSQL enforces a `NOT VALID`
+`CHECK` for every row inserted or updated from the moment it is added; only the rows already
+there wait for the validation. So a `default` `CHECK` left in place, whether `NOT VALID` or
+validated, makes every write the parent routes to the `DEFAULT` partition inside the new bound
+fail with SQLSTATE `23514` (`check_violation`). That is why the flow refuses a parent with a
+`DEFAULT` partition unless the caller accepts that write window, adds the `default` `CHECK` last,
+and drops it again whenever a run stops without attaching. The `bound` and `notnull` `CHECK`s
+refuse nothing the attach would not refuse anyway, so they are kept for the rerun.
+
+The flow adds them in this order, each step's `CHECK` validated before the next step begins:
+
+1. the `bound` `CHECK` on the table being attached;
+2. the parent's `CHECK`s on that table, then one `notnull` `CHECK` covering every column the
+   parent declares `NOT NULL`, each column's `SET NOT NULL`, and the drop of the `notnull`
+   `CHECK`;
+3. the parent's indexes and key constraints, then its foreign keys, which add no `CHECK`;
+4. last, the `default` `CHECK` on the `DEFAULT` partition, when the parent has one;
+5. the `ATTACH`, which drops the `bound` and `default` `CHECK`s in its own transaction.
+
+So a run that stops at any step leaves at most a `bound` and a `notnull` `CHECK` on the table
+being attached. It leaves a `default` `CHECK` on the `DEFAULT` partition only when its process
+ends before the drop runs, or when the drop itself fails, in which case the error names the
+`CHECK` and the `ALTER TABLE ... DROP CONSTRAINT` that removes it. Rerunning the same statement
+drops it, by attaching or by stopping again, unless the rerun is refused as
+`attach-partition-bound-unprovable` or `attach-partition-under-another-bound`, which leave the
+`CHECK` for an operator. A `CHECK` an earlier run derived from another bound carries another
+digest, so a run of a different statement neither uses nor drops it.
+
+Nothing in pg-sprite filters these `CHECK`s out of a constraint read, its own schema diff
+included, so a host that reads or diffs the table's constraints while an attach is stopped sees
+them. Match the `pgsprite_attach_` prefix and treat them as the attach's state, not drift: rerun
+the statement, or abandon the attach. To abandon it, drop each one with
+`ALTER TABLE <table> DROP CONSTRAINT <name>`, on the table being attached and on the `DEFAULT`
+partition; until then the `bound` `CHECK` keeps refusing rows outside a bound the table will
+never have.
 
 ## Design constraints the integration imposes
 

@@ -56,9 +56,25 @@ func TestConfigureTLSRDSAutoTLSKeepsClientSettings(t *testing.T) {
 	require.Len(t, cc.Fallbacks, 1)
 	for _, c := range []*tls.Config{cc.TLSConfig, cc.Fallbacks[0].TLSConfig} {
 		require.NotNil(t, c)
-		assert.Len(t, c.Certificates, 1, "attempt for %s presents the client certificate", c.ServerName)
 		assert.Equal(t, []string{"postgresql"}, c.NextProtos, "attempt for %s offers the direct-negotiation protocol", c.ServerName)
 	}
+	assert.Equal(t, map[string]bool{rdsWriterHost: true, rdsReplicaHost: true},
+		clientCertsPresented(t, &cc.Config, rdsWriterHost, rdsReplicaHost))
+}
+
+// TestConfigureTLSRDSExplicitSSLModeKeepsClientCert proves the embedded
+// roots an explicit sslmode=verify-full is given leave the client
+// certificate from sslcert / sslkey on every attempt.
+func TestConfigureTLSRDSExplicitSSLModeKeepsClientCert(t *testing.T) {
+	certPath, keyPath := writeClientCert(t, t.TempDir())
+	pc, err := parseForTLS(t, "host="+rdsWriterHost+","+rdsReplicaHost+" user=user dbname=app sslmode=verify-full sslnegotiation=direct sslcert="+certPath+" sslkey="+keyPath)
+	require.NoError(t, err)
+
+	cc := pc.ConnConfig
+	require.Len(t, cc.Fallbacks, 1)
+	assertVerifiesAgainstRDSBundle(t, cc.TLSConfig, rdsWriterHost)
+	assert.Equal(t, map[string]bool{rdsWriterHost: true, rdsReplicaHost: true},
+		clientCertsPresented(t, &cc.Config, rdsWriterHost, rdsReplicaHost))
 }
 
 // TestConfigureTLSRDSAutoTLSLeavesUnixSocketsLocal proves a unix-domain
