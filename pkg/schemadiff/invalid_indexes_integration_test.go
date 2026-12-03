@@ -139,10 +139,11 @@ func TestListInvalidIndexesNamesABuildStillRunning(t *testing.T) {
 	assert.False(t, hidden[0].BuilderObservable, "a withheld build is unobservable, not absent")
 }
 
-// An invalid index that writes still maintain, such as the old copy a
-// cancelled REINDEX CONCURRENTLY leaves behind, reports its size on disk, so a
-// caller can say what it costs every write. The size is the index's own, not
-// its table's.
+// An invalid index that writes still maintain reports its size on disk, so a
+// caller can say what it costs every write. A concurrent build cancelled
+// while it waits for older snapshots leaves one: its rows are built and
+// writes update it, but it never became valid. The size is the index's own,
+// not its table's.
 func TestListInvalidIndexesReportsTheIndexSize(t *testing.T) {
 	pool, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: testutil.StartPostgres(t)})
 	require.NoError(t, err)
@@ -151,20 +152,52 @@ func TestListInvalidIndexesReportsTheIndexSize(t *testing.T) {
 
 	_, err = pool.Exec(t.Context(), fmt.Sprintf(`
 CREATE TABLE %[1]s.pads (id bigint PRIMARY KEY, pad text NOT NULL);
-INSERT INTO %[1]s.pads SELECT g, pg_catalog.repeat('x', 200) FROM pg_catalog.generate_series(1, 2000) g;
-CREATE INDEX pads_pad_idx_ccold ON %[1]s.pads (pad);
-UPDATE pg_catalog.pg_index SET indisvalid = false WHERE indexrelid = '%[1]s.pads_pad_idx_ccold'::regclass;`, schema))
+INSERT INTO %[1]s.pads SELECT g, pg_catalog.repeat('x', 200) FROM pg_catalog.generate_series(1, 2000) g;`, schema))
 	require.NoError(t, err)
+
+	// A repeatable-read snapshot holds the build in its wait for older
+	// snapshots, after it built the index's rows and made it ready.
+	blocker, err := pool.BeginTx(t.Context(), pgx.TxOptions{IsoLevel: pgx.RepeatableRead})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = blocker.Rollback(context.WithoutCancel(t.Context())) })
+	var n int
+	require.NoError(t, blocker.QueryRow(t.Context(), fmt.Sprintf("SELECT count(*) FROM %s.pads", schema)).Scan(&n))
+	done := make(chan error, 1)
+	go func() {
+		_, err := pool.Exec(t.Context(), fmt.Sprintf("CREATE INDEX CONCURRENTLY pads_pad_idx ON %s.pads (pad)", schema))
+		done <- err
+	}()
+	var builder uint32
+	require.Eventually(t, func() bool {
+		got, err := schemadiff.ListInvalidIndexes(t.Context(), pool, schema)
+		require.NoError(t, err)
+		if len(got) != 1 || !got[0].Ready || got[0].BuilderPID == 0 {
+			return false
+		}
+		builder = got[0].BuilderPID
+		return true
+	}, 30*time.Second, 50*time.Millisecond, "the held build must reach a ready index")
+	var cancelled bool
+	require.NoError(t, pool.QueryRow(t.Context(), "SELECT pg_catalog.pg_cancel_backend($1)", int32(builder)).Scan(&cancelled))
+	require.True(t, cancelled)
+	select {
+	case err := <-done:
+		require.Error(t, err, "the cancelled build must not finish")
+	case <-time.After(30 * time.Second):
+		t.Fatal("the cancelled build did not return")
+	}
+	require.NoError(t, blocker.Rollback(t.Context()))
+
 	var indexBytes, tableBytes int64
 	require.NoError(t, pool.QueryRow(t.Context(), fmt.Sprintf(
-		"SELECT pg_catalog.pg_relation_size('%[1]s.pads_pad_idx_ccold'::regclass), pg_catalog.pg_relation_size('%[1]s.pads'::regclass)", schema)).
+		"SELECT pg_catalog.pg_relation_size('%[1]s.pads_pad_idx'::regclass), pg_catalog.pg_relation_size('%[1]s.pads'::regclass)", schema)).
 		Scan(&indexBytes, &tableBytes))
 	require.NotEqual(t, tableBytes, indexBytes)
 
 	got, err := schemadiff.ListInvalidIndexes(t.Context(), pool, schema)
 	require.NoError(t, err)
 	require.Len(t, got, 1)
-	assert.Equal(t, "pads_pad_idx_ccold", got[0].Name)
+	assert.Equal(t, "pads_pad_idx", got[0].Name)
 	assert.True(t, got[0].Ready, "writes still maintain it")
 	assert.Equal(t, indexBytes, got[0].Bytes)
 	assert.Greater(t, got[0].Bytes, int64(8192), "the index holds every row")
