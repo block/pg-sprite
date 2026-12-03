@@ -358,6 +358,32 @@ func TestDiffValidatesANotValidConstraintInPlace(t *testing.T) {
 		assert.Equal(t, &ConstraintValidation{Constraint: fk.Name, Def: fk.Def + " NOT VALID"}, changes[0].Validates)
 	})
 
+	// The definition names the parent unqualified whether it lives in the
+	// table's schema or in public, so the record names its schema from the
+	// catalog's reference.
+	t.Run("foreign key records its parent's schema", func(t *testing.T) {
+		for _, tt := range []struct {
+			name, refSchema, want string
+		}{
+			{name: "the table's own schema", refSchema: "", want: "app"},
+			{name: "another schema", refSchema: "public", want: "public"},
+		} {
+			t.Run(tt.name, func(t *testing.T) {
+				ref := fk
+				ref.References = &ForeignKeyReference{Schema: tt.refSchema, Table: "owners", Columns: []string{"id"}}
+				changes, err := Diff("app", with(notValid(ref)), with(ref))
+				require.NoError(t, err)
+				require.Len(t, changes, 1)
+				assert.Equal(t, &ConstraintValidation{Constraint: fk.Name, Def: fk.Def + " NOT VALID", ParentSchema: tt.want}, changes[0].Validates)
+
+				added, err := Diff("app", base(), with(ref))
+				require.NoError(t, err)
+				require.Len(t, added, 1)
+				assert.Equal(t, &ConstraintValidation{Constraint: fk.Name, Def: fk.Def + " NOT VALID", ParentSchema: tt.want}, added[0].AddsNotValid)
+			})
+		}
+	})
+
 	t.Run("definition also changed", func(t *testing.T) {
 		changed := Constraint{Name: check.Name, Def: "CHECK ((length((name)::text) > 1))"}
 		changes, err := Diff("public", with(notValid(check)), with(changed))

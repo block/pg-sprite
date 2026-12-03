@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	neturl "net/url"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -18,6 +20,7 @@ import (
 	"github.com/block/pg-sprite/pkg/plan"
 	"github.com/block/pg-sprite/pkg/router"
 	"github.com/block/pg-sprite/pkg/schemadiff"
+	"github.com/block/pg-sprite/pkg/statement"
 	"github.com/block/pg-sprite/pkg/verdict"
 )
 
@@ -141,8 +144,9 @@ func TestPlanAddForeignKeyRunsAsNotValidThenValidate(t *testing.T) {
 		fmt.Sprintf(`ALTER TABLE "%s"."orders" VALIDATE CONSTRAINT "orders_user_id_fkey"`, schema),
 	}, st.ExecSQL)
 	assert.Equal(t, &schemadiff.ConstraintValidation{
-		Constraint: "orders_user_id_fkey",
-		Def:        "FOREIGN KEY (user_id) REFERENCES users(id) NOT VALID",
+		Constraint:   "orders_user_id_fkey",
+		Def:          "FOREIGN KEY (user_id) REFERENCES users(id) NOT VALID",
+		ParentSchema: schema,
 	}, st.Validates, "the validation step checks the key its add left, so it never validates a key put in its place")
 	assert.Equal(t, router.DispositionExecute, report.Disposition)
 }
@@ -682,4 +686,77 @@ CREATE TABLE orders (
 CREATE INDEX users_pkey ON orders (user_id);
 CREATE INDEX pgsprite_standin_index_0 ON orders (id, user_id);`)
 	assert.Empty(t, report.Statements)
+}
+
+// A table outside public whose foreign key references a table in public is
+// validated from the definition pg_get_constraintdef prints under the plan's
+// search path, which names that parent unqualified. A desired file cannot
+// name a public parent from another schema, so the plan here is the diff of
+// the live catalog against itself with the key validated. The plan records
+// the parent's schema from the catalog, so the finder for the rows that fail
+// the validation reads the public parent even after a table of the same name
+// appears in the child's own schema, and it lists exactly the row with no
+// parent.
+func TestPlanValidatedForeignKeyToAPublicParentFindsItsOrphans(t *testing.T) {
+	pool, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: testutil.StartPostgres(t)})
+	require.NoError(t, err)
+	t.Cleanup(pool.Close)
+	schema := testutil.NewSchema(t, pool)
+	parent := schema + "_accounts"
+	_, err = pool.Exec(t.Context(), fmt.Sprintf(`
+		CREATE TABLE public.%[2]s (id bigint PRIMARY KEY);
+		INSERT INTO public.%[2]s VALUES (1);
+		CREATE TABLE %[1]s.orders (id bigint PRIMARY KEY, account_id bigint NOT NULL);
+		INSERT INTO %[1]s.orders VALUES (10, 1), (20, 2);
+		ALTER TABLE %[1]s.orders ADD CONSTRAINT orders_account_id_fkey
+			FOREIGN KEY (account_id) REFERENCES public.%[2]s (id) NOT VALID`, schema, parent))
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_, err := pool.Exec(context.WithoutCancel(t.Context()), fmt.Sprintf("DROP TABLE IF EXISTS public.%s CASCADE", parent))
+		if err != nil {
+			t.Logf("drop public parent %s: %v", parent, err)
+		}
+	})
+
+	live, err := schemadiff.Introspect(t.Context(), pool, schema, "orders")
+	require.NoError(t, err)
+	desired := live
+	desired.Constraints = slices.Clone(live.Constraints)
+	validated := false
+	for i, con := range desired.Constraints {
+		if con.Name != "orders_account_id_fkey" {
+			continue
+		}
+		require.True(t, con.NotValid, "the live key is not yet validated")
+		desired.Constraints[i].NotValid = false
+		desired.Constraints[i].Def = strings.TrimSuffix(con.Def, " NOT VALID")
+		validated = true
+	}
+	require.True(t, validated, "the live table carries the key")
+
+	changes, err := schemadiff.Diff(schema, live, desired)
+	require.NoError(t, err)
+	require.Len(t, changes, 1)
+	st := changes[0]
+	require.Equal(t, schemadiff.ChangeValidateForeignKey, st.Kind)
+	require.NotNil(t, st.Validates)
+	assert.Equal(t, fmt.Sprintf("FOREIGN KEY (account_id) REFERENCES %s(id) NOT VALID", parent), st.Validates.Def, "the definition names the parent unqualified")
+	assert.Equal(t, "public", st.Validates.ParentSchema)
+
+	// A table of the parent's name in the child's schema would capture an
+	// unqualified name resolved on that schema first.
+	_, err = pool.Exec(t.Context(), fmt.Sprintf("CREATE TABLE %s.%s (id bigint PRIMARY KEY)", schema, parent))
+	require.NoError(t, err)
+
+	check, ok, err := statement.StepRowCheck(statement.RowTable{Schema: schema, Table: "orders", ParentSchema: st.Validates.ParentSchema},
+		st.SQL, st.Validates.Def, 10)
+	require.NoError(t, err)
+	require.True(t, ok)
+	assert.Equal(t, "public."+parent, check.Parent)
+	require.NotEmpty(t, check.Finder)
+	rows, err := pool.Query(t.Context(), check.Finder)
+	require.NoError(t, err)
+	orphans, err := pgx.CollectRows(rows, pgx.RowTo[int64])
+	require.NoError(t, err)
+	assert.Equal(t, []int64{2}, orphans, "only the row whose parent is missing from public breaks the key")
 }
