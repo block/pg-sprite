@@ -979,6 +979,29 @@ func TestDryRunTextGeneratedExpressionRefusal(t *testing.T) {
 	assert.NotContains(t, text, "the planner knows no safe path")
 }
 
+// On a server older than PostgreSQL 17 the refused generated-expression
+// change is printed as the drop and re-add that states it there, never as a
+// SET EXPRESSION the server cannot run.
+func TestDryRunTextGeneratedExpressionShowsDropAndAddBeforeSeventeen(t *testing.T) {
+	report := plan.NewReport(plan.SourceDiff)
+	report.Schema, report.Table, report.ServerVersion = "public", "orders", "16.4"
+	report.Disposition = router.DispositionRefuse
+	report.Statements = append(report.Statements, plan.Statement{
+		SQL:         "ALTER TABLE public.orders ALTER COLUMN total SET EXPRESSION AS ((qty * price) + 1)",
+		DropAndAdd:  "ALTER TABLE public.orders DROP total, ADD COLUMN total int GENERATED ALWAYS AS ((qty * price) + 1) STORED",
+		Kind:        schemadiff.ChangeSetGeneratedExpression,
+		Route:       planner.RouteRefuse,
+		Disposition: router.DispositionRefuse,
+		Reason:      verdict.ReasonUnsupportedStatement,
+		Class:       verdict.ClassCapabilityBoundary,
+	})
+
+	var out strings.Builder
+	require.NoError(t, writeDryRunText(&out, palette{}, report))
+	assert.Contains(t, out.String(), "  ALTER TABLE public.orders DROP total, ADD COLUMN total int GENERATED ALWAYS AS ((qty * price) + 1) STORED;\n")
+	assert.NotContains(t, out.String(), "SET EXPRESSION AS")
+}
+
 // A refusal that names an owner renders class and owner on one note, so
 // the human reading the text sees who the work is handed to; a statement
 // the report leaves unclassified renders no class note at all rather than
