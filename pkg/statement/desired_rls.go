@@ -60,6 +60,12 @@ var ErrPolicyReadsCatalog = errors.New("a policy cannot read a pg_catalog table"
 // session holding EXCLUSIVE, where a plain read takes only ACCESS SHARE.
 var ErrPolicyLocksRows = errors.New("a policy cannot lock the rows it reads, such as with FOR SHARE or FOR UPDATE")
 
+// ErrRowSecurityForeignKey is kept so code that names it still compiles.
+//
+// Deprecated: a row-security desired file may declare foreign keys, so
+// nothing returns this error.
+var ErrRowSecurityForeignKey = errors.New("foreign keys are not supported in desired row security")
+
 // DesiredWithRowSecurity proves declaration syntax for scratch inspection and
 // the dedicated atomic RLS executor. It is distinct from DesiredSchema; generic
 // native and create executors cannot accept it. Live safety needs executor checks.
