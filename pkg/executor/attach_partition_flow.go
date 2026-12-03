@@ -166,7 +166,8 @@ type AttachPartitionReport struct {
 //
 //  1. resolves the parent, the table, and the parent's DEFAULT partition,
 //     and refuses a table that is not a standalone plain table with the
-//     parent's columns, or a DEFAULT partition that is not a plain table
+//     parent's columns, or a DEFAULT partition that is not a plain or
+//     partitioned table, or has a partition below it that is neither
 //     (ErrAttachPartitionTable), and a DEFAULT partition the caller did not
 //     accept the write window of (ErrAttachPartitionDefaultWindow);
 //  2. gives the table a validated CHECK that implies the bound, which from
@@ -470,15 +471,44 @@ func (f attachPartitionFlow) resolve(ctx context.Context) (attachResolved, error
 			if !found {
 				return fmt.Errorf("%w: ST-7: the DEFAULT partition %d of %s vanished", ErrInvariantViolation, defaultOID, qualifiedName(parent.schema, parent.name))
 			}
-			if r.deflt.relkind != "r" {
-				return fmt.Errorf("%w: the DEFAULT partition %s of %s is of kind %q, and the online attach proves only a plain table's rows",
-					ErrAttachPartitionTable, qualifiedName(r.deflt.schema, r.deflt.name), qualifiedName(parent.schema, parent.name), r.deflt.relkind)
+			if err := requireAttachDefaultTree(ctx, tx, r.deflt.oid, qualifiedName(r.deflt.schema, r.deflt.name)); err != nil {
+				return err
 			}
 		}
 		return nil
 	})
 	return r, err
 }
+
+// requireAttachDefaultTree refuses a DEFAULT partition whose rows the
+// exclusion proof cannot prove: one that is neither a plain nor a
+// partitioned table, or a partitioned one with a partition at any level
+// that is neither, such as a foreign table, whose CHECK the server marks
+// validated without reading its rows.
+func requireAttachDefaultTree(ctx context.Context, q querier, defaultOID uint32, spelled string) error {
+	var rel, relkind string
+	err := q.QueryRow(ctx, attachDefaultTreeKindSQL, defaultOID).Scan(&rel, &relkind)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("read the partitions of the DEFAULT partition %s: %w", spelled, err)
+	}
+	return fmt.Errorf("%w: %s, the DEFAULT partition %s or a partition below it, is of kind %q, and the online attach proves only a plain or partitioned table's rows",
+		ErrAttachPartitionTable, rel, spelled, relkind)
+}
+
+// attachDefaultTreeKindSQL finds, in the DEFAULT partition's tree, which
+// lists the DEFAULT partition itself and every partition below it at any
+// level, a relation that is neither a plain nor a partitioned table, in
+// name order. Every relation, operator, and function is
+// pg_catalog-qualified (CO-9).
+const attachDefaultTreeKindSQL = `SELECT c.oid::pg_catalog.regclass::pg_catalog.text, c.relkind::pg_catalog.text
+	  FROM pg_catalog.pg_partition_tree($1::pg_catalog.oid::pg_catalog.regclass) t
+	  JOIN pg_catalog.pg_class c ON c.oid OPERATOR(pg_catalog.=) t.relid
+	 WHERE c.relkind::pg_catalog.text NOT IN ('r', 'p')
+	 ORDER BY 1
+	 LIMIT 1`
 
 // resolveAttachName resolves a name as the statement spells it, 0 for none.
 func resolveAttachName(ctx context.Context, tx pgx.Tx, schema, name string) (uint32, error) {

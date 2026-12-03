@@ -319,7 +319,7 @@ func resolveAttachLeftoverTables(ctx context.Context, tx briefTx, attach stateme
 		if err != nil {
 			return err
 		}
-		if found && deflt.relkind == "r" {
+		if found && (deflt.relkind == "r" || deflt.relkind == "p") {
 			r.deflt = deflt
 		}
 		return nil

@@ -265,10 +265,12 @@ func attachPartitionOnline(ctx context.Context, pool *pgxpool.Pool, t attachPart
 		return attachPartitionResult{action: attachPartitionFound, bound: membership.bound, dropped: dropped}, nil
 	}
 	// INV: LK-2 — the ATTACH takes ACCESS EXCLUSIVE on the table and the
-	// DEFAULT partition, and then SHARE ROW EXCLUSIVE on the tables it
-	// reaches through foreign keys, so it requests its locks once no
-	// long-lived reader or writer holds the first two, and no long-lived
-	// writer the others, or once holderWait runs out.
+	// DEFAULT partition, the proofs' drop in the same transaction takes it
+	// on every partition below either, and the ATTACH then takes SHARE ROW
+	// EXCLUSIVE on the tables it reaches through foreign keys, so it
+	// requests its locks once no long-lived reader or writer holds the
+	// first of these, and no long-lived writer the others, or once
+	// holderWait runs out.
 	var locked []lockedTable
 	for _, p := range t.proofs() {
 		locked = append(locked, p.lockedTables()...)
@@ -380,8 +382,11 @@ func presentAttachProofs(ctx context.Context, q querier, proofs []attachProof) (
 // lockAttachTables takes, under the transaction's lock_timeout (LK-2), the
 // locks the ATTACH takes, in its order: SHARE UPDATE EXCLUSIVE on the
 // parent, then ACCESS EXCLUSIVE on its DEFAULT partition and on the table
-// (lockOrder). It then proves each proof's table under its name, a plain
-// table.
+// (lockOrder). It then proves each proof's table under its name, a plain or
+// partitioned table, and the DEFAULT partition's tree free of a partition
+// its proof did not read, such as a foreign table created under it since
+// the run resolved it; the ACCESS EXCLUSIVE excludes any further change to
+// that tree until the attach commits.
 func lockAttachTables(ctx context.Context, tx pgx.Tx, parent relationFacts, t attachPartitionTarget) error {
 	if err := lockOnly(ctx, tx, parent.schema, parent.name, "SHARE UPDATE EXCLUSIVE"); err != nil {
 		return err
@@ -391,6 +396,12 @@ func lockAttachTables(ctx context.Context, tx pgx.Tx, parent relationFacts, t at
 			return err
 		}
 		if err := lockAndProveAttachProofTable(ctx, tx, p); err != nil {
+			return err
+		}
+		if p.kind != attachProofDefault {
+			continue
+		}
+		if err := requireAttachDefaultTree(ctx, tx, p.tableOID, p.qualified()); err != nil {
 			return err
 		}
 	}
