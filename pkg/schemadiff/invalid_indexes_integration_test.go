@@ -202,3 +202,61 @@ INSERT INTO %[1]s.pads SELECT g, pg_catalog.repeat('x', 200) FROM pg_catalog.gen
 	assert.Equal(t, indexBytes, got[0].Bytes)
 	assert.Greater(t, got[0].Bytes, int64(8192), "the index holds every row")
 }
+
+// An operator drops an invalid index while a listing runs. The listing has
+// already read the index from the catalog, and its size read waits on the
+// drop's lock. Once the drop commits the index is gone, so the listing leaves
+// it out and still lists the rest, rather than failing as a whole.
+func TestListInvalidIndexesLeavesOutAnIndexDroppedWhileItWaits(t *testing.T) {
+	url := testutil.StartPostgres(t)
+	pool, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: url, LockTimeout: 30 * time.Second})
+	require.NoError(t, err)
+	t.Cleanup(pool.Close)
+	schema := testutil.NewSchema(t, pool)
+
+	_, err = pool.Exec(t.Context(), fmt.Sprintf(`
+CREATE TABLE %[1]s.events (id bigint PRIMARY KEY, name text NOT NULL, kind text NOT NULL);
+INSERT INTO %[1]s.events VALUES (1, 'dup', 'a'), (2, 'dup', 'a');`, schema))
+	require.NoError(t, err)
+	for _, ddl := range []string{
+		"CREATE UNIQUE INDEX CONCURRENTLY events_name_key ON %s.events (name)",
+		"CREATE UNIQUE INDEX CONCURRENTLY events_kind_key ON %s.events (kind)",
+	} {
+		_, err = pool.Exec(t.Context(), fmt.Sprintf(ddl, schema))
+		require.Error(t, err, "a unique build over duplicates leaves an invalid entry")
+	}
+
+	dropper, err := pool.Begin(t.Context())
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = dropper.Rollback(context.WithoutCancel(t.Context())) })
+	_, err = dropper.Exec(t.Context(), fmt.Sprintf("DROP INDEX %s.events_kind_key", schema))
+	require.NoError(t, err)
+
+	type listing struct {
+		got []schemadiff.InvalidIndex
+		err error
+	}
+	done := make(chan listing, 1)
+	go func() {
+		got, err := schemadiff.ListInvalidIndexes(t.Context(), pool, schema)
+		done <- listing{got, err}
+	}()
+	require.Eventually(t, func() bool {
+		var waiting bool
+		require.NoError(t, pool.QueryRow(t.Context(), `
+			SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_locks l
+			               JOIN pg_catalog.pg_class c ON c.oid = l.relation
+			               WHERE NOT l.granted AND c.relname = 'events_kind_key')`).Scan(&waiting))
+		return waiting
+	}, 30*time.Second, 20*time.Millisecond, "the listing must wait on the drop's lock")
+	require.NoError(t, dropper.Commit(t.Context()))
+
+	select {
+	case result := <-done:
+		require.NoError(t, result.err)
+		require.Len(t, result.got, 1)
+		assert.Equal(t, "events_name_key", result.got[0].Name)
+	case <-time.After(30 * time.Second):
+		t.Fatal("the listing did not return after the drop committed")
+	}
+}
