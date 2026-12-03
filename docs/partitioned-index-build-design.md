@@ -188,6 +188,60 @@ taken), and compares the probe's printed definition with the existing index's.
   could never become valid through it. The flow fails with an invariant
   violation naming the partition and the index.
 
+### Rolling back an unfinished build
+
+A run that is killed or crashes leaves the parent's `ON ONLY` index invalid, and
+PostgreSQL clones every index of a partitioned table, valid or not, onto a
+partition created or attached later, as a valid index. A leftover unique index
+therefore rejects, on every new partition, writes that a schema without the
+index allows. An operator who rolls the desired file back to drop the index
+must be able to remove it, so a desired-state plan drops a partitioned parent's
+invalid index the file no longer declares, as the execution
+`unfinished-partitioned-index-drop` (`executor.DropUnfinishedPartitionedIndex`),
+without `--accept-blocking`. It drops nothing until it has proven no build of
+the index is still running:
+
+1. It takes the table's advisory lock without waiting, the same lock the flow
+   holds for its whole run. A flow between two partitions holds no table lock at
+   all, so this is the only proof one is not running; a lock another session
+   holds stops the drop with `table-lock-held` (`*dbconn.TableLockHeldError`)
+   and nothing dropped. The lock session is dialed from the `dbconn.Config` and
+   confirmed in the pool's database as the flow's is.
+2. Under that lock it reads `pg_stat_progress_create_index` for an index build
+   on the table or any partition in its tree, such as one an operator started by
+   hand, and stops with `invalid-index-build-in-flight` and nothing dropped when
+   it finds one. It reads the view before it requests the table's lock so that
+   the drop does not queue behind a build it can see and block the tree's
+   writes for its `lock_timeout`.
+3. In one engine-owned transaction under the run's brief `lock_timeout` and
+   `statement_timeout` it locks the table `ACCESS EXCLUSIVE`, which reaches
+   every partition. Every index build holds its table's `SHARE UPDATE EXCLUSIVE`
+   or stronger until it ends, so once granted the lock also waits out a build the
+   view hid from this role (a build run by hand, statement by statement, holds no
+   lock between two of its statements and is not excluded; see LK-5), and an attach,
+   which takes `ACCESS SHARE` on the
+   parent and the partition, cannot turn the index valid under it. It reads the
+   index again: still the parent's partitioned index, not attached under another,
+   with the plan's definition, and, by that OID, still invalid; anything else is
+   `dropped-index-drift`, nothing dropped. The plain `DROP INDEX` (never
+   `CONCURRENTLY`, which PostgreSQL rejects for a partitioned index) then removes
+   the parent's index and every partition index attached under it, and the
+   transaction reads back that none is left before it commits.
+
+The drop changes only the catalog, so once granted the lock is held only for
+that change and the read-back. That is why it runs as an ordinary step of a reviewed plan rather than
+as an accepted blocking statement: it is the same brief, bounded
+`ACCESS EXCLUSIVE` window the partitioned key build's parent step takes. It is
+still destructive and needs `--expect-fingerprint` and `--allow-destructive`:
+the partition indexes attached under the leftover go with it, including an
+index the flow adopted from a partition, which existed before the build and
+answered that partition's lookups. A partition index the killed run had built
+but not yet attached, and invalid debris under a derived name, are not attached
+to the leftover; they stay on their partitions for the
+[runbook](invalid-index-recovery.md#an-unfinished-partitioned-index-build).
+A valid partitioned index the file removes keeps the `blocking-index-drop`
+path, and so does an invalid one the file redefines under the same name.
+
 ### A tree that changes during a run
 
 The tree is listed at the start of each pass, and a build can take long. Every
@@ -326,6 +380,8 @@ predicate.
 - **Diff.** An invalid partitioned index on the live parent whose definition
   matches the desired one plans as an unfinished build (the same `CREATE INDEX`),
   so a desired run that crashed mid-flow resumes instead of re-planning empty.
+  One the desired file no longer declares plans as its proven drop
+  ([Rolling back an unfinished build](#rolling-back-an-unfinished-build)).
 
 ## Primary key and unique constraints
 

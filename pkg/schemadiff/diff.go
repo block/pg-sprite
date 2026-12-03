@@ -263,10 +263,22 @@ type DroppedObject struct {
 	// In-process only: the JSON plan carries Dependents, and execution
 	// checks only those.
 	DependentObjects []Dependent `json:"-"`
+	// Redefined, for an index, is set when the desired table declares an
+	// index of the same name with another definition: the drop makes way for
+	// that index rather than removing it. In-process only, as Replacement is.
+	Redefined bool `json:"-"`
 	// Replacement, for a constraint, is the index that replaces it, which
 	// the run attaches from the plan's [Change.Replacement]. The constraint
 	// is dropped only while that index is still in place.
 	Replacement *IndexReplacement `json:"-"`
+	// Invalid, for an index, reports that it was invalid when the diff read
+	// it. Only a partitioned parent's invalid index is ever dropped, and
+	// there it is a partitioned index build that did not finish: a plan
+	// routes its drop to the proof that no build is still running
+	// (plan.RouteUnfinishedPartitionedIndexDrops). In-process only: the
+	// statement's execution carries the route into the JSON plan and the
+	// fingerprint.
+	Invalid bool `json:"-"`
 }
 
 // Dependent is an object that goes with a column when the column is dropped.
@@ -606,7 +618,7 @@ func Diff(schema string, live, desired Model) ([]Change, error) {
 				SQL:         "DROP INDEX " + pgx.Identifier{schema, ix.Name}.Sanitize(),
 				Kind:        ChangeDropIndex,
 				Destructive: true,
-				Drops:       &DroppedObject{Kind: DroppedIndex, Name: ix.Name, Definition: ix.Def},
+				Drops:       &DroppedObject{Kind: DroppedIndex, Name: ix.Name, Definition: ix.Def, Invalid: ix.Invalid, Redefined: changed},
 			})
 		}
 	}

@@ -1464,7 +1464,14 @@ and PostgreSQL `lock_timeout`). Contract points for the PostgreSQL adapter:
   committed it ends `executed-without-online-safety` as a whole (the CLI exits 3). SchemaBot
   does not set the field: like `Options.AcceptBlocking`, it is an operator's acceptance of
   blocking, which [the passthrough design](lock-budgeted-passthrough.md#orchestrator-exposure)
-  keeps out of an author's reach.
+  keeps out of an author's reach. The exception is an invalid index of a partitioned table, the
+  leftover of a partitioned index build that did not finish: its drop carries
+  `execution: unfinished-partitioned-index-drop` (`format_version` 50 and later) with the
+  `execute` disposition, and `RunDesired` runs it under the pin and `AllowDestructive` alone,
+  needing `Options.Connection` as the partitioned builds do. It stops with `table-lock-held`
+  while another session holds the table's advisory lock and with `invalid-index-build-in-flight`
+  while an index build runs on the tree, dropping nothing, and its verdict is `executed`
+  ([partitioned index build](partitioned-index-build-design.md#rolling-back-an-unfinished-build)).
 - **Plan-time verdicts are advisory; the executor re-resolves.** The stored verdict exists so
   operators learn about engine limitations at plan time, but it is estimate-based and stale by
   apply time. SchemaBot's own engines re-evaluate the refusal/policy predicate per statement

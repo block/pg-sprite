@@ -524,6 +524,43 @@ func TestPlanTextCommentsOutAPartitionedForeignKeyBuild(t *testing.T) {
 	}
 }
 
+// The proven drop of an unfinished partitioned index build's leftover is
+// commented out of the text plan: run as written, the plain DROP INDEX skips
+// the proof that no build of the index is still running.
+func TestPlanTextCommentsOutAnUnfinishedPartitionedIndexDrop(t *testing.T) {
+	const sql = `DROP INDEX app.events_region_ref_key`
+	report := plan.NewReport(plan.SourceDiff)
+	report.Schema, report.Table, report.ServerVersion = "app", "events", "16.10"
+	report.Disposition = router.DispositionExecute
+	exists := true
+	report.TableExists = &exists
+	report.Statements = []plan.Statement{{
+		SQL:         sql,
+		Kind:        schemadiff.ChangeDropIndex,
+		Destructive: true,
+		Route:       planner.RouteNative,
+		Backend:     router.BackendNative,
+		Disposition: router.DispositionExecute,
+		ExecSQL:     []string{sql},
+		Execution:   planner.ExecutionUnfinishedPartitionedIndexDrop,
+		Decisions: []planner.Decision{{
+			Operation:   "drop index",
+			Route:       planner.RouteNative,
+			Reason:      planner.ReasonSaferIdiom,
+			Destructive: true,
+		}},
+	}}
+
+	var out strings.Builder
+	require.NoError(t, writePlanText(&out, report))
+	text := out.String()
+	assert.Contains(t, text, "-- only the engine runs this drop, once it has proven no build of the index is still running: use pg-sprite migrate --desired\n"+
+		"-- "+sql+";\n")
+	for line := range strings.SplitSeq(strings.TrimSpace(text), "\n") {
+		assert.True(t, line == "" || strings.HasPrefix(line, "--"), "no drop is runnable as written: %q", line)
+	}
+}
+
 // A greenfield index build renders as the metadata-only note the planner
 // already gives the CREATE TABLE — never as the safer-idiom warning that
 // would tell the reader a table nobody reads yet is about to be locked.

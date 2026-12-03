@@ -120,7 +120,11 @@ import (
 // not-null-without-default refusal adds.
 // Version 49 added the tablespace-not-found and tablespace-create-denied
 // planner reasons, and keys a planner refusal's class on its reasons.
-const FormatVersion = 49
+// Version 50 added the unfinished-partitioned-index-drop execution contract
+// and its part in the fingerprint, which a desired-state drop of a
+// partitioned table's invalid index carries instead of the refused
+// blocking-index-drop.
+const FormatVersion = 50
 
 // Source identifies which front door derived the plan.
 type Source string
@@ -604,7 +608,8 @@ func routePartitionedForeignKeyBuilds(report *Report, serverMajor int, admittedS
 // a flow of its own, which the partitioned-parent policy leaves alone.
 func routedOnStatement(e planner.Execution) bool {
 	switch e {
-	case planner.ExecutionPartitionedKeyBuild, planner.ExecutionPartitionedForeignKeyBuild, planner.ExecutionOnlineAttach:
+	case planner.ExecutionPartitionedKeyBuild, planner.ExecutionPartitionedForeignKeyBuild, planner.ExecutionOnlineAttach,
+		planner.ExecutionUnfinishedPartitionedIndexDrop:
 		return true
 	default:
 		return false
@@ -960,7 +965,9 @@ func RewriteRequiredGuidance(rs router.Statement) (suggest.Guidance, error) {
 // KEY, an ALTER TABLE ... ADD FOREIGN KEY) is a different plan.
 // A refused drop of a partitioned table's index that carries the
 // blocking-index-drop execution hashes it the same way, so a reviewed plan
-// cannot switch drop forms unnoticed.
+// cannot switch drop forms unnoticed, and so does the drop of an unfinished
+// partitioned index build's leftover that carries the
+// unfinished-partitioned-index-drop execution.
 // Every other statement leaves its execution out, so its identity is the one
 // it always had. The exact
 // serialization is part of the contract (docs/plan-report.md) and changes
@@ -1014,15 +1021,16 @@ func (r Report) ComputeFingerprint() string {
 // hashesExecution reports whether the fingerprint covers a statement's
 // execution: one whose exec_sql is the statement as written and whose
 // execution decides how it runs — the partitioned index, key, and foreign
-// key builds, the online attach, and the accepted blocking drop of a
-// partitioned table's index.
+// key builds, the online attach, the accepted blocking drop of a
+// partitioned table's index, and the proven drop of an unfinished
+// partitioned index build's leftover.
 // Every other execution is derived from exec_sql and keeps the identity it
 // always had.
 func hashesExecution(e planner.Execution) bool {
 	switch e {
 	case planner.ExecutionPartitionedIndexBuild, planner.ExecutionPartitionedKeyBuild,
 		planner.ExecutionPartitionedForeignKeyBuild, planner.ExecutionBlockingIndexDrop,
-		planner.ExecutionOnlineAttach:
+		planner.ExecutionOnlineAttach, planner.ExecutionUnfinishedPartitionedIndexDrop:
 		return true
 	default:
 		return false
