@@ -22,12 +22,15 @@ import (
 var ErrCreatePartitionAcknowledgement = errors.New("the acknowledgement does not apply to the online create of a partition")
 
 // gateCreatePartition is the statement-type gate for a CREATE TABLE. A bare
-// CREATE TABLE name PARTITION OF parent FOR VALUES ... proceeds, to run as
-// the online create of a partition. A PARTITION OF in another form is a
-// capability boundary that names the clause the online create does not
-// take. Any other CREATE TABLE is not a partition, and handled is false.
+// CREATE TABLE schema.name PARTITION OF parent FOR VALUES ... proceeds, to
+// run as the online create of a partition. A PARTITION OF in another form
+// is a capability boundary that names the clause the online create does not
+// take, and so is an unqualified partition name: PostgreSQL creates it in
+// the session's first schema on the search_path, which the operator's
+// session and pg-sprite's need not share. Any other CREATE TABLE is not a
+// partition, and handled is false.
 func gateCreatePartition(st statement.Statement) (v verdict.Verdict, refused, handled bool) {
-	_, ok, err := statement.CreatedPartition(st.SQL())
+	created, ok, err := statement.CreatedPartition(st.SQL())
 	if errors.Is(err, statement.ErrCreatePartitionShape) {
 		return verdict.Verdict{
 			Statement: st.SQL(),
@@ -39,6 +42,13 @@ func gateCreatePartition(st statement.Statement) (v verdict.Verdict, refused, ha
 		// The statement parsed once already; a CREATE the reader cannot
 		// take keeps the gate's refusal of a CREATE TABLE.
 		return verdict.Verdict{}, false, false
+	}
+	if ok && created.Attach.Schema == "" {
+		return verdict.Verdict{
+			Statement: st.SQL(),
+			Detail: fmt.Sprintf("the partition %s is not schema-qualified, and PostgreSQL would create it in the first schema of the session's "+
+				"search_path, which need not be the one pg-sprite creates it in; qualify the name with the schema it belongs in", created.Attach.Name),
+		}.WithRefusal(verdict.CapabilityBoundary(verdict.ReasonUnsupportedStatement)), true, true
 	}
 	return verdict.Verdict{}, false, ok
 }
@@ -64,10 +74,11 @@ func CreatePartitionDryRunVerdict(st statement.Statement) verdict.Verdict {
 // (executor.CreatePartitionOnline), so the parent is never locked against
 // reads or writes.
 //
-// The parent must be schema-qualified, as the online attach's is. The
-// connected role needs the index-build tier on the parent, since the attach
-// builds the parent's indexes on the new table, and the right to create in
-// the new table's schema: the parent's, when the name is unqualified. A
+// The parent must be schema-qualified, as the online attach's is, and so
+// must the new table (gateCreatePartition). The connected role needs the
+// index-build tier on the parent, since the attach builds the parent's
+// indexes on the new table, and the right to create in the new table's
+// schema. A
 // copy-and-swap run stopped on a table of the new partition's name refuses
 // it; none can stand on the parent, since copy-and-swap refuses a
 // partitioned table.
@@ -116,9 +127,6 @@ func runOnlineCreatePartition(ctx context.Context, pool *pgxpool.Pool, st, attac
 		return verdict.Verdict{}, err
 	}
 	schema := created.Attach.Schema
-	if schema == "" {
-		schema = created.Attach.ParentSchema
-	}
 	if _, err := preflight.CheckCreatePrivileges(ctx, pool, schema); err != nil {
 		if privErr, ok := errors.AsType[*preflight.PrivilegeError](err); ok {
 			return privilegeVerdict(attach, privErr, false), nil
@@ -194,6 +202,9 @@ func rejectCreatePartitionAcks(opts Options) error {
 			ErrCreatePartitionAcknowledgement)
 	case opts.AllowDestructive != "":
 		return fmt.Errorf("%w: creating a partition discards nothing; nothing was executed",
+			ErrCreatePartitionAcknowledgement)
+	case opts.AcceptBlocking != "":
+		return fmt.Errorf("%w: the online create of a partition has no blocking form to accept; nothing was executed",
 			ErrCreatePartitionAcknowledgement)
 	}
 	return nil

@@ -999,6 +999,27 @@ name that holds rows, when the run first finds it or under the `ATTACH`'s own lo
 clause is refused with `attach-partition-unsupported-shape`. A host that switches on a step's
 `kind` should treat a kind it does not know as informational, since new steps may be added.
 
+`migrate.Run` routes a bare, schema-qualified `CREATE TABLE schema.name PARTITION OF
+schema.parent FOR VALUES ...` to it, with no acknowledgement. What a host sees:
+
+- The verdict's `Table` is the partitioned parent and its `Statement` is the `CREATE`; the new
+  partition is named only in the detail. A host that locks or reports by `Table` sees the parent,
+  which is also the table whose lock the run holds.
+- It needs `Options.Connection`, as the online attach does, and returns
+  `migrate.ErrConnectionRequired`, with no verdict, when it is unset.
+- Any acknowledgement (`Force`, `AcceptBlocking`, `AllowDestructive`, `CopySwap.Restart`,
+  `CopySwap.BlockWrites`) returns `migrate.ErrCreatePartitionAcknowledgement`, with no verdict and
+  nothing executed: the route has no blocking form, discards nothing, and never runs through
+  copy-and-swap.
+- Its refusals and failures are the online attach's, with the same codes, and running the same
+  statement again resumes. A `DEFAULT` bound, an unqualified parent or partition name, and any
+  other clause are refused at the gate (`unsupported-statement`, `capability-boundary`) before a
+  connection is used.
+- Its dry run (`migrate.CreatePartitionDryRunVerdict`) refuses the statement as a
+  `capability-boundary` without planning it, though the run would execute it. A host that uses the
+  dry run as a gate must not map that verdict to "cannot run"; match it by the statement kind
+  (`CREATE TABLE ... PARTITION OF`) and the gate's admission (`migrate.Gate` passes it), and run it.
+
 The `DEFAULT` partition's proof refuses the writes the parent routes there inside the new bound
 from when it is added until the attach commits, so the flow refuses a parent with a `DEFAULT`
 partition unless `AttachPartitionOptions.AcceptDefaultWriteWindow` is set, and adds that proof
@@ -1102,7 +1123,8 @@ serves the key build, which both route a lone `ADD PRIMARY KEY` or `ADD UNIQUE` 
 partitioned table to (`partitioned-key-build`), and the foreign key build, which both route
 a foreign key on a partitioned table to before PostgreSQL 18 (`partitioned-foreign-key-build`),
 and the online attach, which `migrate.Run` routes a lone `ATTACH PARTITION ... FOR VALUES` to
-(`online-attach`).
+(`online-attach`), and the online create of a partition, which `migrate.Run` routes a bare
+`CREATE TABLE ... PARTITION OF ... FOR VALUES` to.
 Each build takes
 the parent's table lock on a dedicated session, which the pool cannot supply, so the adapter
 sets `migrate.Options.Connection` to the `dbconn.Config` the pool was dialed with. It must

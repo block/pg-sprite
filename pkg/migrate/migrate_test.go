@@ -81,6 +81,18 @@ func TestGate(t *testing.T) {
 		assert.False(t, refused)
 	})
 
+	// PostgreSQL creates an unqualified name in the session's first schema
+	// on the search_path, which need not be the one pg-sprite would create
+	// it in, so the partition name must be qualified.
+	t.Run("a create of an unqualified partition is a capability boundary", func(t *testing.T) {
+		v, refused := Gate(parse(t, `CREATE TABLE invoices_2027
+			PARTITION OF billing.invoices
+			FOR VALUES FROM ('2027-01-01') TO ('2028-01-01')`))
+		require.True(t, refused)
+		assert.Equal(t, verdict.ReasonUnsupportedStatement, v.Reason)
+		assert.Equal(t, verdict.ClassCapabilityBoundary, v.Class)
+	})
+
 	t.Run("a create of a DEFAULT partition is a capability boundary", func(t *testing.T) {
 		v, refused := Gate(parse(t, `CREATE TABLE billing.invoices_default
 			PARTITION OF billing.invoices

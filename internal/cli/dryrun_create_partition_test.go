@@ -25,3 +25,18 @@ func TestDryRunRefusesTheOnlineCreateOfAPartition(t *testing.T) {
 	assert.Equal(t, verdict.ReasonUnsupportedStatement, v.Reason)
 	assert.Equal(t, verdict.ClassCapabilityBoundary, v.Class)
 }
+
+// A PARTITION OF the online create does not take is refused as a capability
+// boundary before a connection, and the CLI does not point it at the
+// declarative front door, which refuses a PARTITION OF too.
+func TestRefusedCreateOfAPartitionDoesNotPointAtDiff(t *testing.T) {
+	cmd := newMigrateCmd("postgres://pgsprite@127.0.0.1:1/none", `CREATE TABLE app.events_default
+		PARTITION OF app.events
+		DEFAULT`)
+
+	v, err := runMigrate(t, cmd)
+	require.Error(t, err, "a refusal exits with the refusal code")
+	assert.Equal(t, verdict.OutcomeRefused, v.Outcome)
+	assert.Equal(t, verdict.ClassCapabilityBoundary, v.Class)
+	assert.Empty(t, v.SaferIdiom, "the declarative door refuses PARTITION OF")
+}
