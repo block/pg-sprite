@@ -69,6 +69,50 @@ func TestMigrateAlterCreatesAPartitionOnline(t *testing.T) {
 	assert.Equal(t, "FOR VALUES FROM ('2027-01-01') TO ('2028-01-01')", bound)
 }
 
+// A partition of orders, an ordinary table, cannot be created: the dry run
+// refuses it as the apply does, with the same verdict on orders, and
+// neither creates the table. A parent that does not exist ends the dry run
+// with the refusal exit too.
+func TestMigrateAlterRefusesAPartitionOfATableThatIsNotPartitioned(t *testing.T) {
+	url := testutil.StartPostgres(t)
+	pool, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: url})
+	require.NoError(t, err)
+	t.Cleanup(pool.Close)
+	schema := testutil.NewSchema(t, pool)
+	_, err = pool.Exec(t.Context(), fmt.Sprintf(`
+		CREATE TABLE %[1]s.orders (
+		    id  bigint NOT NULL,
+		    day date NOT NULL
+		)`, schema))
+	require.NoError(t, err)
+	create := fmt.Sprintf(`CREATE TABLE %[1]s.orders_2027
+	    PARTITION OF %[1]s.orders
+	    FOR VALUES FROM ('2027-01-01') TO ('2028-01-01')`, schema)
+
+	dry := newMigrateCmd(url, create)
+	dry.DryRun = true
+	forecast, err := runMigrate(t, dry)
+	require.ErrorIs(t, err, verdict.ErrRefused)
+	assert.Equal(t, verdict.OutcomeRefused, forecast.Outcome)
+	assert.Equal(t, verdict.ReasonUnsupportedStatement, forecast.Reason)
+	assert.Equal(t, verdict.ClassEnvironmental, forecast.Class)
+	assert.Equal(t, schema+".orders", forecast.Table)
+
+	applied, err := runMigrate(t, newMigrateCmd(url, create))
+	require.ErrorIs(t, err, verdict.ErrRefused)
+	assert.Equal(t, forecast, applied, "the apply refuses it with the dry run's verdict")
+	var created bool
+	require.NoError(t, pool.QueryRow(t.Context(), `SELECT to_regclass($1) IS NOT NULL`, schema+".orders_2027").Scan(&created))
+	assert.False(t, created, "nothing was created")
+
+	missing := newMigrateCmd(url, fmt.Sprintf(`CREATE TABLE %[1]s.items_2027
+	    PARTITION OF %[1]s.items
+	    FOR VALUES FROM ('2027-01-01') TO ('2028-01-01')`, schema))
+	missing.DryRun = true
+	_, err = runMigrate(t, missing)
+	require.ErrorIs(t, err, verdict.ErrRefused, "a missing parent exits with the refusal code")
+}
+
 // The dry run refuses what the apply refuses before it reads the parent:
 // an unqualified parent, which the online attach does not take, with the
 // apply's verdict; and a DEFAULT bound, which the gate refuses without a

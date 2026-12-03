@@ -1393,7 +1393,10 @@ row under the table's lock (LK-1), taken first and never waited for, so no run s
 table between the read and the change's commit
 (`TestRunRowSecurityStopsAtOnceWhileTheTableLockIsHeld`), and a row a stopped run left for a
 table since dropped refuses a create at the name
-(`TestRunReviewedCreateWithRowSecurityRefusesOverAStoppedRunOnADroppedTable`); and `AdmitStoppedRun`,
+(`TestRunReviewedCreateWithRowSecurityRefusesOverAStoppedRunOnADroppedTable`);
+`admitCreatePartition` for a `CREATE TABLE ... PARTITION OF`, in the run and, as
+`AdmitCreatePartition`, in its dry run, over a run stopped on a table of the new partition's
+name (`TestRunRefusesToCreateAPartitionOverAStoppedCopySwapRun`); and `AdmitStoppedRun`,
 `AdmitPlanStoppedRun`, and `AdmitRowSecurityStoppedRun` in the dry runs, which end in the
 refusal the apply gives, beside `ResumesStoppedRun`, which reads the same row to plan the resume
 of the stopped statement and runs nothing. The row security executors read no row themselves: a host reaches them

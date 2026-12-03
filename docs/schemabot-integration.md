@@ -1017,9 +1017,12 @@ schema.parent FOR VALUES ...` to it, with no acknowledgement. What a host sees:
   connection is used.
 - Its dry run makes the checks the run makes before it reads the parent
   (`migrate.AdmitCreatePartition`) and plans the statement on the parent with the
-  `online-create-partition` execution, whose `exec_sql` carries the statement. It does not read
-  the parent's `DEFAULT` partition or anything else the attach decides under its lock, so only the
-  run refuses those.
+  `online-create-partition` execution, whose `exec_sql` carries the statement. A parent that is not
+  a partitioned table is refused (`unsupported-statement`, `environmental`) by both. The dry run
+  does not read the parent's `DEFAULT` partition or anything else the attach decides under its
+  lock, nor make the run's privilege and connection checks, so only the run refuses those.
+  `migrate.AdmitCreatePartition` replaces `migrate.CreatePartitionDryRunVerdict`, which refused
+  every such statement.
 
 The `DEFAULT` partition's proof refuses the writes the parent routes there inside the new bound
 from when it is added until the attach commits, so the flow refuses a parent with a `DEFAULT`

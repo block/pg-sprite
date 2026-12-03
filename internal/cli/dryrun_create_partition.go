@@ -17,12 +17,14 @@ import (
 // runCreatePartitionDryRun is the dry run of a CREATE TABLE ... PARTITION
 // OF the gate admitted, which the apply runs as the online create of a
 // partition. It makes the checks the apply makes before it reads the parent
-// (migrate.AdmitCreatePartition), and plans the statement on the
-// partitioned parent with the online-create-partition execution. Like the
-// online attach's dry run, it reads nothing the attach decides under its
-// lock: the parent's DEFAULT partition, the bound's proof, and what the
-// parent requires of the table are the run's. A parent that does not exist
-// is reported as a missing table, which exits with the refusal code.
+// (migrate.AdmitCreatePartition), refuses a parent that is not partitioned
+// as the run does, and plans the statement on the partitioned parent with
+// the online-create-partition execution. Unlike the online attach's dry
+// run, it reads nothing the attach decides under its lock, since the table
+// it would attach does not exist yet: the parent's DEFAULT partition, the
+// bound's proof, and what the parent requires of the table are the run's.
+// A parent that does not exist is reported as a missing table, which exits
+// with the refusal code.
 func (c *MigrateCmd) runCreatePartitionDryRun(ctx context.Context, out io.Writer, st statement.Statement) error {
 	logger := c.diag()
 	pool, err := dbconn.NewPool(ctx, c.Config())
@@ -70,6 +72,11 @@ func (c *MigrateCmd) runCreatePartitionDryRun(ctx context.Context, out io.Writer
 		report.Statements = append(report.Statements, ps)
 	}
 	if !tableMissing(report) {
+		// The planner does not read the parent's kind, so a parent that is
+		// not partitioned is refused here, as the run refuses it.
+		if v, refused := migrate.RefuseCreatePartitionParent(st, attach, facts.Target.Partitioned()); refused {
+			return c.emit(out, v)
+		}
 		if err := plan.RouteOnlineCreatePartition(&report); err != nil {
 			return err
 		}
