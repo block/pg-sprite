@@ -285,8 +285,8 @@ too — quarantining it would only strand it under a name nobody asked for. The 
 is a partitioned index awaiting its partitions: attach them (`ALTER INDEX … ATTACH
 PARTITION`) and the entry becomes valid on its own. Removing one is a plain `DROP INDEX`
 under an `ACCESS EXCLUSIVE` lock — a deliberate human decision, never the recovery's; for
-a partitioned table's index a desired file no longer declares, that decision is the
-reviewed plan's (see [An unfinished partitioned index build](#an-unfinished-partitioned-index-build)).
+a partitioned table's index, that decision is the reviewed plan's or the operator's
+`DROP INDEX` under `--allow-destructive` (see [An unfinished partitioned index build](#an-unfinished-partitioned-index-build)).
 
 ```sql
 SELECT c.relkind, c.relispartition,
@@ -319,6 +319,17 @@ There are two ways forward:
   (`dropped-index-drift` otherwise). Nothing is dropped on any of those stops. The drop
   also removes every partition index attached under the leftover, an index the build
   adopted from a partition included, which is why the plan is destructive.
+- **Roll it back with one statement.** `migrate --alter "DROP INDEX schema.index"
+  --allow-destructive SCHEMA.TABLE`, naming the partitioned table, runs the same proven
+  drop with the same stops, again without `--accept-blocking`, and exits 0 with outcome
+  `executed`; the definition it checks under the lock is the one it reads just before.
+  Without `--allow-destructive` it is refused with `destructive-change` (exit 2) and the
+  index's usage evidence, and nothing is dropped; a stop on the table's lock or a build in
+  flight is a failed verdict (exit 1) carrying `table-lock-held` or
+  `invalid-index-build-in-flight`. Add `--dry-run` to see the refusal or, acknowledged,
+  the plan with execution `unfinished-partitioned-index-drop` first. Submit the plain
+  form: `DROP INDEX CONCURRENTLY` is refused, since PostgreSQL rejects it for a
+  partitioned index.
 
 Rolling back leaves two kinds of partition index behind, since neither is attached to the
 parent's: a partition index the killed build had built under its derived name but not yet
@@ -369,10 +380,6 @@ A build someone runs by hand, statement by statement, shows in neither while it 
 between two statements, holding no lock: the drop then succeeds, and that build's next
 `ALTER INDEX ... ATTACH PARTITION` fails because the parent's index is gone. Before rolling
 back, make sure no one is building the index by hand.
-
-`migrate --alter` does not take this path: a plain `DROP INDEX` of the leftover is still
-the accepted blocking drop of a partitioned index, under `--accept-blocking` and
-`--allow-destructive`, with no proof that the build has stopped.
 
 ### This role cannot see the builder (`ErrInvalidIndexBuilderUnobservable`)
 

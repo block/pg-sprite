@@ -1492,6 +1492,10 @@ and PostgreSQL `lock_timeout`). Contract points for the PostgreSQL adapter:
   while another session holds the table's advisory lock and with `invalid-index-build-in-flight`
   while an index build runs on the tree, dropping nothing, and its verdict is `executed`
   ([partitioned index build](partitioned-index-build-design.md#rolling-back-an-unfinished-build)).
+  `Run` takes the same drop for the plain `DROP INDEX` of such an index under
+  `AllowDestructive` and `Options.Connection`, which `GateWithCatalog` lets through
+  (`RunsUnfinishedPartitionedIndexDrop`), and `PlanUnfinishedPartitionedIndexDrop` is its
+  dry run.
 - **Plan-time verdicts are advisory; the executor re-resolves.** The stored verdict exists so
   operators learn about engine limitations at plan time, but it is estimate-based and stale by
   apply time. SchemaBot's own engines re-evaluate the refusal/policy predicate per statement

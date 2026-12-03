@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"slices"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -44,12 +43,24 @@ func dropPlannedUnfinishedPartitionedIndex(ctx context.Context, pool *pgxpool.Po
 	if err := checkPartitionedIndexConnection(ctx, pool, opts); err != nil {
 		return verdict.Verdict{}, fmt.Errorf("migrate: %w", err)
 	}
-	table := desiredTable(report)
+	return executeUnfinishedPartitionedIndexDrop(ctx, pool, st, ps.SQL, report.Schema, report.Table, index, definition, opts, step)
+}
+
+// executeUnfinishedPartitionedIndexDrop runs the proven drop of index, the
+// leftover of an unfinished build on the partitioned table schema.name, for
+// the statement st, which the verdict names as sql, and maps its outcome to
+// the verdict both front doors report. definition is the one the caller read
+// for the index, which the executor reads again under the table's lock. The
+// caller has admitted the drop against the destructive acknowledgement and
+// checked Options.Connection against the pool.
+func executeUnfinishedPartitionedIndexDrop(ctx context.Context, pool *pgxpool.Pool, st statement.Statement, sql string,
+	schema, name, index, definition string, opts Options, step int) (verdict.Verdict, error) {
+	table := schema + "." + name
 	auditAllowDestructive(opts.audit(), st, table)
 	budget := blockingDropBudget(opts)
 
-	opts.startStep(step, ps.SQL)
-	rep, err := executor.DropUnfinishedPartitionedIndex(ctx, opts.Connection, pool, report.Schema, report.Table, index, definition, budget)
+	opts.startStep(step, sql)
+	rep, err := executor.DropUnfinishedPartitionedIndex(ctx, opts.Connection, pool, schema, name, index, definition, budget)
 	logger := opts.logger()
 	if errors.Is(err, executor.ErrUnsupportedAcceptedBlocking) {
 		v := admissionRefusalVerdict(st, err, verdict.CapabilityBoundary(verdict.ReasonUnsupportedStatement), false)
@@ -60,7 +71,7 @@ func dropPlannedUnfinishedPartitionedIndex(ctx context.Context, pool *pgxpool.Po
 		// INV: LK-2 — the lock was never granted, so nothing was dropped.
 		v := budgetVerdict(st, budgetErr, false, false)
 		v.Table, v.AllowedDestructive = table, true
-		logger.Debug("planned unfinished partitioned index drop refused", "table", table, "index", index, "reason", string(v.Reason))
+		logger.Debug("unfinished partitioned index drop refused", "table", table, "index", index, "reason", string(v.Reason))
 		return v, nil
 	}
 	if err != nil {
@@ -68,16 +79,16 @@ func dropPlannedUnfinishedPartitionedIndex(ctx context.Context, pool *pgxpool.Po
 		v.Table, v.AllowedDestructive = table, true
 		v.Detail = unfinishedPartitionedIndexDropFailureDetail(err, table, index)
 		v = WithServerError(v, err)
-		logger.Debug("planned unfinished partitioned index drop failed", "table", table, "index", index, "code", v.Code)
+		logger.Debug("unfinished partitioned index drop failed", "table", table, "index", index, "code", v.Code)
 		return v, fmt.Errorf("drop the unfinished partitioned index %s on %s: %w", index, table, err)
 	}
-	logger.Debug("planned unfinished partitioned index drop committed", "table", table, "index", index, "elapsed", rep.Duration)
+	logger.Debug("unfinished partitioned index drop committed", "table", table, "index", index, "elapsed", rep.Duration)
 	return verdict.Verdict{
 		Outcome:            verdict.OutcomeExecuted,
-		Statement:          ps.SQL,
+		Statement:          sql,
 		Table:              table,
 		AllowedDestructive: true,
-		ExecutedSQL:        slices.Clone(ps.ExecSQL),
+		ExecutedSQL:        []string{sql},
 		Detail: fmt.Sprintf("index %s was an unfinished partitioned index build's invalid leftover, and no build of it was running: "+
 			"the plain DROP INDEX ran in %s under the table's lock with budgets (lock %s, statement %s), which held %s and every "+
 			"partition of it for the catalog change only, and the drop removed %s",
@@ -125,11 +136,11 @@ func plannedUnfinishedPartitionedIndexDrop(report plan.Report, ps plan.Statement
 func unfinishedPartitionedIndexDropFailureDetail(err error, table, index string) string {
 	if _, ok := errors.AsType[*dbconn.TableLockHeldError](err); ok {
 		return fmt.Sprintf("another session holds the table lock of %s, as a partitioned index build does for its whole run, so nothing was dropped and index %s still stands; "+
-			"run the same plan again once that session has ended, or find it with pg-sprite status or in pg_stat_activity", table, index)
+			"run the drop again once that session has ended, or find it with pg-sprite status or in pg_stat_activity", table, index)
 	}
 	if errors.Is(err, executor.ErrInvalidIndexBuildInFlight) {
 		return fmt.Sprintf("a backend is building an index on %s or one of its partitions, so nothing was dropped and index %s still stands; "+
-			"run the same plan again once that build has ended", table, index)
+			"run the drop again once that build has ended", table, index)
 	}
 	return blockingIndexDropFailureDetail(err, table, index)
 }
