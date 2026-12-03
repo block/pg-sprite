@@ -250,6 +250,10 @@ func TestParseDesiredWithRowSecurityNamesItsPolicies(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, []string{"Owners read", "writers"}, ds.Policies())
 
+	returned := ds.Policies()
+	returned[0] = "changed"
+	assert.Equal(t, []string{"Owners read", "writers"}, ds.Policies(), "Policies returns a copy")
+
 	none, err := ParseDesiredWithRowSecurity(`CREATE TABLE documents (id bigint);
  ALTER TABLE documents ENABLE ROW LEVEL SECURITY;`)
 	require.NoError(t, err)
