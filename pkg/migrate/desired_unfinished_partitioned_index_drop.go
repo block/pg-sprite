@@ -89,7 +89,7 @@ func dropPlannedUnfinishedPartitionedIndex(ctx context.Context, pool *pgxpool.Po
 // plannedUnfinishedPartitionedIndexDrop returns the index the plan statement
 // drops and the definition the plan carried for it, after checking the
 // statement is the shape this path runs: a plain DROP INDEX of one invalid
-// index in the plan's own schema, with no replacement, that carries the
+// index in the plan's own schema, with no replacement or redefinition, that carries the
 // unfinished-partitioned-index-drop execution with itself as its one step.
 // Anything else breaches the planner's contract, and nothing runs.
 func plannedUnfinishedPartitionedIndexDrop(report plan.Report, ps plan.Statement, st statement.Statement) (index, definition string, err error) {
@@ -106,6 +106,10 @@ func plannedUnfinishedPartitionedIndexDrop(report plan.Report, ps plan.Statement
 	if ps.ReplacedBy != "" || ps.Replacement != nil {
 		return "", "", fmt.Errorf("%w: planned unfinished partitioned index drop %q carries a replacement, which this drop does not check",
 			executor.ErrInvariantViolation, ps.SQL)
+	}
+	if ps.Drops.Redefined {
+		return "", "", fmt.Errorf("%w: planned unfinished partitioned index drop %q makes way for a redefinition of %s, which takes the blocking drop",
+			executor.ErrInvariantViolation, ps.SQL, rel.Name)
 	}
 	if ps.Execution != planner.ExecutionUnfinishedPartitionedIndexDrop || len(ps.ExecSQL) != 1 || ps.ExecSQL[0] != ps.SQL {
 		return "", "", fmt.Errorf("%w: planned unfinished partitioned index drop %q does not run as itself with the %s execution",

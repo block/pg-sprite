@@ -191,3 +191,27 @@ func TestPlanNeverDropsAPlainTablesInvalidIndex(t *testing.T) {
 	assert.Empty(t, report.Statements)
 	assert.Equal(t, []schemadiff.Advisory{{Kind: schemadiff.AdvisoryInvalidIndexUndeclared, Index: "accounts_ref_key"}}, report.Advisories)
 }
+
+// A desired file that declares the killed build's index under the same name
+// with another definition redefines it rather than rolling it back, so its
+// drop keeps the refused blocking drop and needs --accept-blocking: the
+// proven drop is only for a leftover the file no longer declares. The plan
+// drops the leftover and then builds the new definition.
+func TestPlanKeepsTheBlockingDropForARedefinedUnfinishedPartitionedIndex(t *testing.T) {
+	pool, _, schema := seedEventsWithUnfinishedRefKey(t)
+	report, err := diffplan.Plan(t.Context(), pool, diffplan.Request{Schema: schema, Desired: parseDesired(t, `CREATE TABLE events (
+    id     bigint NOT NULL,
+    region text   NOT NULL,
+    ref    text   NOT NULL
+) PARTITION BY LIST (region);
+CREATE UNIQUE INDEX events_region_ref_key ON events (region, ref, id);`)})
+	require.NoError(t, err)
+
+	require.Len(t, report.Statements, 2)
+	drop := report.Statements[0]
+	assert.Equal(t, fmt.Sprintf("DROP INDEX %s.events_region_ref_key", schema), drop.SQL)
+	assert.Equal(t, planner.ExecutionBlockingIndexDrop, drop.Execution)
+	assert.Equal(t, router.DispositionRefuse, drop.Disposition)
+	assert.Equal(t, schemadiff.ChangeCreateIndex, report.Statements[1].Kind)
+	assert.Equal(t, router.DispositionRefuse, report.Disposition)
+}

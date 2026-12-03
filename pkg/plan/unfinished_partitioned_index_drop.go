@@ -32,12 +32,17 @@ func RouteUnfinishedPartitionedIndexDrops(report *Report) {
 
 // dropsUnfinishedPartitionedIndex reports whether st is an executable native
 // drop of one reviewed index that the diff read as invalid, with no
-// replacement: the shape the proven drop runs.
+// replacement, that the desired table no longer declares: the shape the
+// proven drop runs. A drop that makes way for a redefinition under the same
+// name keeps the blocking drop, which the operator accepts.
 func dropsUnfinishedPartitionedIndex(st Statement) bool {
 	if st.Kind != schemadiff.ChangeDropIndex || st.Disposition != router.DispositionExecute || st.Route != planner.RouteNative {
 		return false
 	}
 	if st.Drops == nil || st.Drops.Kind != schemadiff.DroppedIndex || !st.Drops.Invalid {
+		return false
+	}
+	if st.Drops.Redefined {
 		return false
 	}
 	return st.ReplacedBy == "" && st.Replacement == nil

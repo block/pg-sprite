@@ -61,16 +61,20 @@ func TestRouteUnfinishedPartitionedIndexDropsRoutesAnInvalidIndexDrop(t *testing
 	assert.Equal(t, router.DispositionExecute, r.Disposition)
 }
 
-// A valid partitioned index, and an invalid one the plan replaces, keep the
-// refused blocking drop: only a complete index's drop needs the blocking
-// lock accepted, and a replaced one's drop is checked against its
-// replacement on the blocking path.
+// A valid partitioned index, an invalid one the plan replaces, and an
+// invalid one the desired file redefines under the same name keep the
+// refused blocking drop: a complete index's drop needs the blocking lock
+// accepted, a replaced one's drop is checked against its replacement on the
+// blocking path, and a redefinition is a change the operator accepts, not a
+// rollback of a leftover.
 func TestRouteUnfinishedPartitionedIndexDropsLeavesOtherDropsToTheBlockingDrop(t *testing.T) {
 	valid := partitionedIndexDrop(false)
 	replaced := partitionedIndexDrop(true)
 	replaced.ReplacedBy = "p_ref_key_new"
 	replaced.Replacement = &schemadiff.IndexReplacement{Index: "p_ref_key_new", Def: "CREATE UNIQUE INDEX p_ref_key_new ON ONLY s.p USING btree (region, ref, id)"}
-	for name, st := range map[string]plan.Statement{"valid": valid, "replaced": replaced} {
+	redefined := partitionedIndexDrop(true)
+	redefined.Drops.Redefined = true
+	for name, st := range map[string]plan.Statement{"valid": valid, "replaced": replaced, "redefined": redefined} {
 		t.Run(name, func(t *testing.T) {
 			r := plan.Report{Disposition: router.DispositionExecute, Statements: []plan.Statement{st}}
 

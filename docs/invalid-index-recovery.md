@@ -316,22 +316,54 @@ There are two ways forward:
   adopted from a partition included, which is why the plan is destructive.
 
 Rolling back leaves two kinds of partition index behind, since neither is attached to the
-parent's: a partition index the killed build had built under its derived name
-(`<index>_p<partition oid>`) but not yet attached, valid, and the invalid debris of a
-partition's concurrent build the kill interrupted. A valid one enforces its definition on
-its partition and a unique one still rejects duplicates there. List them, and drop each
-with `DROP INDEX CONCURRENTLY` once no build is running on the table:
+parent's: a partition index the killed build had built under its derived name but not yet
+attached, valid, and the invalid debris of a partition's concurrent build the kill
+interrupted. A valid one enforces its definition on its partition and a unique one still
+rejects duplicates there. The derived name is `<index>_p<partition oid>`, with the
+partition's own OID; when that would pass 63 bytes, the index name is cut short and an
+8-character digest of it is inserted before `_p<partition oid>`.
+
+The query below lists **candidates**, not indexes to drop: every index on every partition
+of the tree, nested ones included, that is attached to no parent index and whose name ends
+in its own partition's `_p<oid>`. An index someone created by hand can match. Drop a
+candidate with `DROP INDEX CONCURRENTLY` only once no build is running on the table, and
+only when its name is the derived name of the index you rolled back (the whole name, or its
+cut-short prefix and digest) and its definition is that index's definition on that
+partition:
 
 ```sql
-SELECT t.relname AS partition, c.relname AS index, i.indisvalid
-  FROM pg_inherits h
-  JOIN pg_class t ON t.oid = h.inhrelid
+SELECT format('%I.%I', tn.nspname, t.relname) AS partition,
+       format('%I.%I', cn.nspname, c.relname) AS index,
+       i.indisvalid,
+       pg_get_indexdef(c.oid) AS definition
+  FROM pg_partition_tree('schema.table'::regclass) p
+  JOIN pg_class t ON t.oid = p.relid
+  JOIN pg_namespace tn ON tn.oid = t.relnamespace
   JOIN pg_index i ON i.indrelid = t.oid
   JOIN pg_class c ON c.oid = i.indexrelid
- WHERE h.inhparent = 'schema.table'::regclass
+  JOIN pg_namespace cn ON cn.oid = c.relnamespace
+ WHERE p.level > 0
    AND NOT c.relispartition
-   AND c.relname LIKE 'index\_p%';
+   AND right(c.relname, length('_p' || t.oid)) = '_p' || t.oid;
 ```
+
+A run stopped with `table-lock-held` names the session holding the table's advisory lock;
+`pg-sprite status` shows a pg-sprite run on the table. A run stopped with
+`invalid-index-build-in-flight` names the backend whose build it saw; this query shows
+every index build on the tree and who runs it:
+
+```sql
+SELECT a.pid, a.usename, a.application_name, a.state, a.query_start, p.phase,
+       p.relid::regclass AS table_name, p.index_relid::regclass AS index_name
+  FROM pg_stat_progress_create_index p
+  JOIN pg_stat_activity a ON a.pid = p.pid
+ WHERE p.relid IN (SELECT relid FROM pg_partition_tree('schema.table'::regclass));
+```
+
+A build someone runs by hand, statement by statement, shows in neither while it sits
+between two statements, holding no lock: the drop then succeeds, and that build's next
+`ALTER INDEX ... ATTACH PARTITION` fails because the parent's index is gone. Before rolling
+back, make sure no one is building the index by hand.
 
 `migrate --alter` does not take this path: a plain `DROP INDEX` of the leftover is still
 the accepted blocking drop of a partitioned index, under `--accept-blocking` and

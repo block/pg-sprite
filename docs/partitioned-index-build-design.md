@@ -217,7 +217,9 @@ the index is still running:
    `statement_timeout` it locks the table `ACCESS EXCLUSIVE`, which reaches
    every partition. Every index build holds its table's `SHARE UPDATE EXCLUSIVE`
    or stronger until it ends, so once granted the lock also waits out a build the
-   view hid from this role, and an attach, which takes `ACCESS SHARE` on the
+   view hid from this role (a build run by hand, statement by statement, holds no
+   lock between two of its statements and is not excluded; see LK-5), and an attach,
+   which takes `ACCESS SHARE` on the
    parent and the partition, cannot turn the index valid under it. It reads the
    index again: still the parent's partitioned index, not attached under another,
    with the plan's definition, and, by that OID, still invalid; anything else is

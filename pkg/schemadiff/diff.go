@@ -263,6 +263,10 @@ type DroppedObject struct {
 	// In-process only: the JSON plan carries Dependents, and execution
 	// checks only those.
 	DependentObjects []Dependent `json:"-"`
+	// Redefined, for an index, is set when the desired table declares an
+	// index of the same name with another definition: the drop makes way for
+	// that index rather than removing it. In-process only, as Replacement is.
+	Redefined bool `json:"-"`
 	// Replacement, for a constraint, is the index that replaces it, which
 	// the run attaches from the plan's [Change.Replacement]. The constraint
 	// is dropped only while that index is still in place.
@@ -614,7 +618,7 @@ func Diff(schema string, live, desired Model) ([]Change, error) {
 				SQL:         "DROP INDEX " + pgx.Identifier{schema, ix.Name}.Sanitize(),
 				Kind:        ChangeDropIndex,
 				Destructive: true,
-				Drops:       &DroppedObject{Kind: DroppedIndex, Name: ix.Name, Definition: ix.Def, Invalid: ix.Invalid},
+				Drops:       &DroppedObject{Kind: DroppedIndex, Name: ix.Name, Definition: ix.Def, Invalid: ix.Invalid, Redefined: changed},
 			})
 		}
 	}
