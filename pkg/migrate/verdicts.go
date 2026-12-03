@@ -23,7 +23,8 @@ import (
 // [GateWithCatalog]. ALTER TABLE, CREATE INDEX, and ALTER
 // INDEX ... RENAME TO proceed to classification (a blocking CREATE INDEX
 // is substituted with its concurrent build, a submitted concurrent build
-// is driven directly); the
+// is driven directly), and a bare, qualified CREATE TABLE ... PARTITION OF
+// proceeds to run as the online create of a partition; the
 // index-maintenance forms the executor cannot drive yet are pointed at
 // their concurrent idiom, everything else is unsupported. Refused
 // statements are never executed. Gate needs no database, so a caller can
@@ -41,6 +42,11 @@ func Gate(st statement.Statement) (verdict.Verdict, bool) {
 				"DETACH PARTITION ... CONCURRENTLY statement that started the detach again finishes it, " +
 				"or run this statement directly against the database",
 		}.WithRefusal(verdict.CapabilityBoundary(verdict.ReasonUnsupportedStatement)), true
+	}
+	if st.Kind() == statement.KindCreateTable {
+		if v, refused, handled := gateCreatePartition(st); handled {
+			return v, refused
+		}
 	}
 	r, refused := gateRefusal(st.Kind(), st.Concurrent(), st.IndexTarget())
 	if !refused {

@@ -321,6 +321,48 @@ func TestRestartFlagGrammarAndWiring(t *testing.T) {
 	}
 }
 
+// --accept-default-write-window reaches the engine policy, and is outside the
+// grammar where no online attach runs: --force runs the blocking ATTACH, and
+// a desired file cannot express an attach. A dry run takes it, to plan the
+// attach as the accepted run takes it.
+func TestAcceptDefaultWriteWindowFlagGrammarAndWiring(t *testing.T) {
+	t.Run("wires the acknowledgement into the policy", func(t *testing.T) {
+		got := parseMigrate(t, "--accept-default-write-window", "public.t").options(nil)
+		assert.Equal(t, "public.t", got.AcceptDefaultWriteWindow)
+	})
+
+	parse := func(args ...string) error {
+		c := New("test")
+		k, err := kong.New(c, kong.Vars{"version": "test"})
+		require.NoError(t, err)
+		_, err = k.Parse(append([]string{
+			"migrate",
+			"--url", "postgres://user@localhost:5432/app",
+			"--accept-default-write-window", "public.t",
+		}, args...))
+		return err
+	}
+	t.Run("takes a dry run", func(t *testing.T) {
+		require.NoError(t, parse("--alter", "ALTER TABLE t ATTACH PARTITION t_1 FOR VALUES IN (1)", "--dry-run"))
+	})
+	desired := filepath.Join(t.TempDir(), "t.sql")
+	require.NoError(t, os.WriteFile(desired, []byte("CREATE TABLE t (id bigint PRIMARY KEY);"), 0600))
+	for _, tc := range []struct {
+		name string
+		args []string
+		want string
+	}{
+		{"force", []string{"--alter", "ALTER TABLE t ATTACH PARTITION t_1 FOR VALUES IN (1)", "--force", "public.t"}, "--accept-default-write-window cannot be combined with --force"},
+		{"desired", []string{"--desired", desired}, "--accept-default-write-window cannot be combined with --desired"},
+	} {
+		t.Run("rejects "+tc.name, func(t *testing.T) {
+			err := parse(tc.args...)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tc.want)
+		})
+	}
+}
+
 // The disk-headroom refusal names the flag that supplies the measurement
 // only when no measurement was supplied: the library's wording says the
 // space was not measured, and this front door owns the spelling of how to

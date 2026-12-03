@@ -55,7 +55,7 @@ func readLeafKeyColumns(ctx context.Context, q querier, node partitionNode, name
 			return nil, fmt.Errorf("table %s has no column %q for the key", node.qualified(), name)
 		}
 		if err != nil {
-			return nil, fmt.Errorf("read key column %q of partition %s: %w", name, node.qualified(), err)
+			return nil, fmt.Errorf("read key column %q of %s %s: %w", name, node.noun(), node.qualified(), err)
 		}
 		c.notNull = attNotNull && !notNullNotValid
 		columns = append(columns, c)
@@ -106,7 +106,7 @@ const leafConstraintsSQL = `SELECT k.oid, k.conname, k.contype::pg_catalog.text,
 func readLeafConstraints(ctx context.Context, q querier, node partitionNode) ([]leafConstraint, error) {
 	rows, err := q.Query(ctx, leafConstraintsSQL, node.oid)
 	if err != nil {
-		return nil, fmt.Errorf("list the key constraints of partition %s: %w", node.qualified(), err)
+		return nil, fmt.Errorf("list the key constraints of %s %s: %w", node.noun(), node.qualified(), err)
 	}
 	var (
 		found    []leafConstraint
@@ -117,14 +117,14 @@ func readLeafConstraints(ctx context.Context, q querier, node partitionNode) ([]
 		var conindid uint32
 		if err := rows.Scan(&c.oid, &c.name, &c.contype, &conindid, &c.parentOID, &c.deferrable, &c.key); err != nil {
 			rows.Close()
-			return nil, fmt.Errorf("scan the key constraints of partition %s: %w", node.qualified(), err)
+			return nil, fmt.Errorf("scan the key constraints of %s %s: %w", node.noun(), node.qualified(), err)
 		}
 		found = append(found, c)
 		indexOID = append(indexOID, conindid)
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("list the key constraints of partition %s: %w", node.qualified(), err)
+		return nil, fmt.Errorf("list the key constraints of %s %s: %w", node.noun(), node.qualified(), err)
 	}
 	for i := range found {
 		idx, ok, err := relationByOID(ctx, q, indexOID[i])
@@ -132,8 +132,8 @@ func readLeafConstraints(ctx context.Context, q querier, node partitionNode) ([]
 			return nil, err
 		}
 		if !ok {
-			return nil, fmt.Errorf("%w: index %d of constraint %s on partition %s is not in the catalog",
-				ErrInvariantViolation, indexOID[i], found[i].name, node.qualified())
+			return nil, fmt.Errorf("%w: index %d of constraint %s on %s %s is not in the catalog",
+				ErrInvariantViolation, indexOID[i], found[i].name, node.noun(), node.qualified())
 		}
 		found[i].index = idx
 	}
@@ -188,7 +188,7 @@ func readLeafKeyFacts(ctx context.Context, q querier, node partitionNode, spec p
 		return facts, err
 	}
 	if err := q.QueryRow(ctx, constraintNamedSQL, node.oid, name).Scan(&facts.nameHeldByConstraint); err != nil {
-		return facts, fmt.Errorf("look for constraint %s on partition %s: %w", name, node.qualified(), err)
+		return facts, fmt.Errorf("look for constraint %s on %s %s: %w", name, node.noun(), node.qualified(), err)
 	}
 	if facts.reusable, err = reusableIndexes(ctx, q, node.oid); err != nil {
 		return facts, err
@@ -278,8 +278,8 @@ func decideLeafKey(spec partitionedKeySpec, node partitionNode, name string, fac
 		return leafKeyPlan{}, err
 	}
 	if facts.nameHeldByConstraint {
-		return leafKeyPlan{}, fmt.Errorf("%w: partition %s already has a constraint named %s that is not the requested key",
-			ErrPartitionedKeyNameTaken, node.qualified(), name)
+		return leafKeyPlan{}, fmt.Errorf("%w: %s %s already has a constraint named %s that is not the requested key",
+			ErrPartitionedKeyNameTaken, node.noun(), node.qualified(), name)
 	}
 	if facts.occupied {
 		return judgeLeafKeyOccupant(node, facts.occupant, want)
@@ -326,8 +326,8 @@ func matchingLeafConstraint(spec partitionedKeySpec, node partitionNode, facts l
 		for _, c := range matches {
 			names = append(names, c.name)
 		}
-		return nil, fmt.Errorf("%w: partition %s has %d constraints that each match the requested key: %s",
-			ErrPartitionedKeyConflict, node.qualified(), len(matches), strings.Join(names, ", "))
+		return nil, fmt.Errorf("%w: %s %s has %d constraints that each match the requested key: %s",
+			ErrPartitionedKeyConflict, node.noun(), node.qualified(), len(matches), strings.Join(names, ", "))
 	}
 }
 
@@ -355,14 +355,14 @@ func (c leafConstraint) isRequestedKey(spec partitionedKeySpec, want string) (bo
 func conflictingLeafConstraint(spec partitionedKeySpec, node partitionNode, columns []leafKeyColumn, c leafConstraint, equal bool) error {
 	switch {
 	case equal && c.parentOID != 0:
-		return fmt.Errorf("%w: constraint %s on partition %s is the requested key but is already attached to the constraint with OID %d of a parent table",
-			ErrPartitionedKeyConflict, c.name, node.qualified(), c.parentOID)
+		return fmt.Errorf("%w: constraint %s on %s %s is the requested key but is already attached to the constraint with OID %d of a parent table",
+			ErrPartitionedKeyConflict, c.name, node.noun(), node.qualified(), c.parentOID)
 	case !equal && sameKeyColumns(c.key, columns):
-		return fmt.Errorf("%w: constraint %s on partition %s covers the key's columns but is not the requested %s of that definition",
-			ErrPartitionedKeyConflict, c.name, node.qualified(), spec.kind.clause())
+		return fmt.Errorf("%w: constraint %s on %s %s covers the key's columns but is not the requested %s of that definition",
+			ErrPartitionedKeyConflict, c.name, node.noun(), node.qualified(), spec.kind.clause())
 	case !equal && spec.kind == partitionedPrimaryKey && c.contype == partitionedPrimaryKey.contype():
-		return fmt.Errorf("%w: partition %s already has primary key %s on other columns",
-			ErrPartitionedKeyConflict, node.qualified(), c.name)
+		return fmt.Errorf("%w: %s %s already has primary key %s on other columns",
+			ErrPartitionedKeyConflict, node.noun(), node.qualified(), c.name)
 	}
 	return nil
 }
@@ -393,8 +393,8 @@ func requireNotNullForPrimaryKey(spec partitionedKeySpec, node partitionNode, co
 	if len(nullable) == 0 {
 		return nil
 	}
-	return fmt.Errorf("%w: partition %s allows NULL in %s; make the columns NOT NULL first, validating any NOT VALID not-null constraint on them",
-		ErrPartitionedKeyNullableColumn, node.qualified(), strings.Join(nullable, ", "))
+	return fmt.Errorf("%w: %s %s allows NULL in %s; make the columns NOT NULL first, validating any NOT VALID not-null constraint on them",
+		ErrPartitionedKeyNullableColumn, node.noun(), node.qualified(), strings.Join(nullable, ", "))
 }
 
 // judgeLeafKeyOccupant decides what the relation under the derived name is: a
@@ -411,16 +411,16 @@ func judgeLeafKeyOccupant(node partitionNode, occ relationFacts, want string) (l
 		return leafKeyPlan{}, fmt.Errorf("%w: %s is attached to a partitioned index", ErrPartitionedKeyNameTaken, name)
 	}
 	if occ.backsConstraint {
-		return leafKeyPlan{}, fmt.Errorf("%w: %s backs a constraint on partition %s that is not the requested key",
-			ErrPartitionedKeyNameTaken, name, node.qualified())
+		return leafKeyPlan{}, fmt.Errorf("%w: %s backs a constraint on %s %s that is not the requested key",
+			ErrPartitionedKeyNameTaken, name, node.noun(), node.qualified())
 	}
 	key, err := occ.definitionKey()
 	if err != nil {
 		return leafKeyPlan{}, err
 	}
 	if key != want {
-		return leafKeyPlan{}, fmt.Errorf("%w: %s on partition %s does not have the key's definition",
-			ErrPartitionedKeyNameTaken, name, node.qualified())
+		return leafKeyPlan{}, fmt.Errorf("%w: %s on %s %s does not have the key's definition",
+			ErrPartitionedKeyNameTaken, name, node.noun(), node.qualified())
 	}
 	if !occ.valid {
 		return leafKeyPlan{state: leafKeyBuildNeeded, debris: true}, nil

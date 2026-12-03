@@ -699,8 +699,9 @@ func copySwapRunVerdict(st statement.Statement, hold sourceHold, err error) (ver
 				return verdict.Verdict{}, fmt.Errorf("%w: %s refusal names nothing the run leaves", executor.ErrInvariantViolation, cause)
 			}
 			v.Detail = sourceChangedDetail(standing)
-		case schemachange.CauseSchemaDrift, schemachange.CauseFidelityDrift:
-			v.Detail = cutoverDriftDetail(err)
+		case schemachange.CauseSchemaDrift, schemachange.CauseFidelityDrift,
+			schemachange.CauseResumeRowMismatch, schemachange.CauseCopyConversionDrift, schemachange.CauseResumeSlotHeld:
+			v.Detail = standingRefusalDetail(cause, err)
 		case schemachange.CauseResumeTerminal:
 			// The CLI operator ends the rollback window with SQL, not the
 			// library's DropOldTable, so a refusal that names the retained

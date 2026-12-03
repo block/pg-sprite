@@ -74,9 +74,14 @@ const (
 
 // readRetryable reports whether a failed read of the checkpoint row may be
 // repeated: anything the engine treats as transient, plus a session the
-// server ended from outside it.
+// server ended from outside it, and a connection pgx reports as closed while
+// it waited for the answer, which the engine keeps terminal because a write
+// may have reached the server.
 func readRetryable(err error) bool {
 	if dbconn.Retryable(err) {
+		return true
+	}
+	if errors.Is(err, pgconn.ErrConnClosed) {
 		return true
 	}
 	var pgErr *pgconn.PgError

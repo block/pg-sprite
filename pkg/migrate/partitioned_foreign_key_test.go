@@ -68,6 +68,7 @@ func TestPartitionedForeignKeyRefusalVerdictRefusesOnlyWhatRanNothing(t *testing
 		{"a foreign table partition", executor.ErrForeignTablePartition, none},
 		{"a pending detach", executor.ErrPartitionDetachPending, none},
 		{"partitions that kept appearing", executor.ErrPartitionedForeignKeyUnsettled, oneLeaf},
+		{"a deadlock in the parent's step", executor.ErrPartitionedForeignKeyDeadlocked, oneLeaf},
 		{"a server that takes NOT VALID", executor.ErrPartitionedForeignKeyNotValidSupported, none},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -88,6 +89,7 @@ func TestPartitionedForeignKeyFailureVerdictCarriesTheCode(t *testing.T) {
 		fmt.Errorf("app.events_2026_01: %w", executor.ErrPartitionedForeignKeyNameTaken): executor.CodePartitionedForeignKeyNameTaken,
 		fmt.Errorf("app.events_2026_01: %w", executor.ErrPartitionedForeignKeyConflict):  executor.CodePartitionedForeignKeyConflict,
 		fmt.Errorf("app.events: %w", executor.ErrPartitionedForeignKeyUnsettled):         executor.CodePartitionedForeignKeyUnsettled,
+		fmt.Errorf("app.events: %w", executor.ErrPartitionedForeignKeyDeadlocked):        executor.CodePartitionedForeignKeyDeadlocked,
 		fmt.Errorf("app.events: %w", executor.ErrPartitionedForeignKeySubPartitioned):    executor.CodePartitionedForeignKeySubPartitioned,
 	} {
 		v := partitionedForeignKeyFailureVerdict(st, err)

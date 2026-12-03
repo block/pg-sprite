@@ -53,17 +53,22 @@ func pinEveryAttempt(cc *pgconn.Config, roots *x509.CertPool) {
 		if isUnixSocket(target) {
 			return nil
 		}
-		c := &tls.Config{
-			RootCAs:    roots,
-			ServerName: target.host,
-			MinVersion: tls.VersionTLS12,
+		p := parsed[target]
+		if p == nil {
+			return &tls.Config{RootCAs: roots, ServerName: target.host, MinVersion: tls.VersionTLS12}
 		}
-		if p := parsed[target]; p != nil {
-			c.Certificates = p.Certificates
-			c.GetClientCertificate = p.GetClientCertificate
-			c.NextProtos = p.NextProtos
+		// The config pgx parsed is rewritten in place, not replaced: pgx
+		// keys the client certificate it loads from sslcert / sslkey to that
+		// config, so a new or cloned one would connect without it.
+		*p = tls.Config{
+			RootCAs:              roots,
+			ServerName:           target.host,
+			MinVersion:           tls.VersionTLS12,
+			Certificates:         p.Certificates,
+			GetClientCertificate: p.GetClientCertificate,
+			NextProtos:           p.NextProtos,
 		}
-		return c
+		return p
 	}
 
 	primary := hostPort{cc.Host, cc.Port}

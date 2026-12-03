@@ -240,6 +240,17 @@ func writeChangeText(out io.Writer, ps plan.Statement) error {
 		// commented out like a refusal.
 		return writeEngineOnlyBuild(out, ps)
 	}
+	if ps.Execution == planner.ExecutionUnfinishedPartitionedIndexDrop {
+		// Run as written, the drop skips the proof that no build of the
+		// index is still running, so it is commented out like a refusal.
+		if _, err := fmt.Fprintln(out, "-- only the engine runs this drop, once it has proven no build of the index is still running: use pg-sprite migrate --desired"); err != nil {
+			return fmt.Errorf("write plan: %w", err)
+		}
+		if _, err := fmt.Fprintln(out, sqlDiagnosticComment(ps.SQL+";")); err != nil {
+			return fmt.Errorf("write plan: %w", err)
+		}
+		return nil
+	}
 	if ps.Execution == planner.ExecutionPartitionedKeyBuild {
 		// The build gives each partition the key online and then adds the
 		// parent's constraint, which adopts them. Run as written, the
