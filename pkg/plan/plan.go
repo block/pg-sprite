@@ -124,7 +124,10 @@ import (
 // and its part in the fingerprint, which a desired-state drop of a
 // partitioned table's invalid index carries instead of the refused
 // blocking-index-drop.
-const FormatVersion = 50
+// Version 51 added the statement-level rule_kept_by field, which names the
+// check or foreign key constraint that keeps the rule a dropped constraint
+// enforced, and which the fingerprint does not cover.
+const FormatVersion = 51
 
 // Source identifies which front door derived the plan.
 type Source string
@@ -228,6 +231,15 @@ type Statement struct {
 	// Explanatory: the fingerprint covers the statements that build the
 	// object it names, not this field.
 	LookupsKeptBy string `json:"lookups_kept_by,omitempty"`
+	// RuleKeptBy is set on a diff-derived DROP CONSTRAINT of a CHECK or
+	// foreign key when the desired table has a constraint with the same
+	// definition under another name in place when the drop runs (see
+	// schemadiff.Change.RuleKeptBy). It names that constraint, so a
+	// reviewer reads a rename as one rather than as a rule that stops being
+	// checked. The drop still removes the old name, so it stays
+	// destructive. Explanatory: the fingerprint covers the statements that
+	// add the constraint it names, not this field.
+	RuleKeptBy string `json:"rule_kept_by,omitempty"`
 	// Renames is the index a diff-derived ALTER INDEX ... RENAME TO
 	// renames and the definition it must still have when the rename runs
 	// (see schemadiff.Change.Renames). Out of the JSON report for the same

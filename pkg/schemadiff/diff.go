@@ -207,6 +207,15 @@ type Change struct {
 	// index, so it stays destructive. Explanatory: the fingerprint covers
 	// the statements that build the object it names.
 	LookupsKeptBy string `json:"-"`
+	// RuleKeptBy is set on the DROP CONSTRAINT of a CHECK or foreign key
+	// when the desired table declares a constraint with the same definition
+	// under another name that is in place when the drop runs: the live
+	// table already has it as declared, or the drop waits for the plan to
+	// add it. It names that constraint, so a rename reads as one: every
+	// row stays checked against the same rule. The drop still removes the
+	// dropped constraint's name, so it stays destructive. Explanatory: the
+	// fingerprint covers the statements that add the constraint it names.
+	RuleKeptBy string `json:"-"`
 	// Renames is set on a ChangeRenameIndex: the live index the rename
 	// gives the desired name and the definition the plan matched it by.
 	// The rename runs only while the index still has that definition.
@@ -557,6 +566,7 @@ func Diff(schema string, live, desired Model) ([]Change, error) {
 		wait := waits(ch)
 		ch.UniquenessKeptBy = held.uniquenessKeeper(ch, wait, partitioned, desired)
 		ch.LookupsKeptBy, _ = held.lookupKeeper(ch, wait)
+		ch.RuleKeptBy = held.ruleKeeper(ch, wait)
 		switch {
 		case !wait:
 			changes = append(changes, ch)
