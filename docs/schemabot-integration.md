@@ -1298,7 +1298,9 @@ and PostgreSQL `lock_timeout`). Contract points for the PostgreSQL adapter:
   treat exit 1 as a connection or usage error. A library host previews the same detach with
   `migrate.AdmitDetachPartition` and then `migrate.PreviewDetachPartition` under the brief
   budget, which returns the `FINALIZE` that finishes a pending detach as the step, or that
-  failed verdict. For a table the copy-and-swap preflight refuses `migrate --desired --dry-run` ends,
+  failed verdict. That `FINALIZE` is shown, not run: `executor.RunSequence` refuses a step that
+  carries one, so the apply hands back the original `DETACH PARTITION ... CONCURRENTLY`, which
+  finishes the pending detach. For a table the copy-and-swap preflight refuses `migrate --desired --dry-run` ends,
   exit 2, in the run's whole-plan refusal result, with the report under `plan`, while
   `diff --json` does not read the route's preflight and prints the report with the
   statement's `execute` disposition; an orchestrator that plans through `diff --json` meets

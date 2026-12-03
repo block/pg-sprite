@@ -607,14 +607,16 @@ func admitStepShape(sql string) (sequenceStep, error) {
 // with the other subcommands, so the whole statement must prove itself
 // under the brief budgets instead. A lone DETACH PARTITION ... CONCURRENTLY
 // gets the detach class; any other CONCURRENTLY subcommand is refused. A
-// DETACH PARTITION ... FINALIZE is refused too: it finishes a pending detach
-// only as the detach step runs it, after reading the partition's state, so
-// a step that replays it is pointed at the concurrent detach that finishes
-// it rather than run as a brief step.
+// DETACH PARTITION ... FINALIZE is refused too, by its shape and whatever
+// the partition's state: it finishes a pending detach only as the detach
+// step runs it, after reading that state, so a step that carries it is
+// pointed at the concurrent detach that finishes it rather than run as a
+// brief step.
 func admitAlterTableStep(st statement.Statement, sql string) (sequenceStep, error) {
 	if st.FinalizesDetach() {
-		return sequenceStep{}, fmt.Errorf("DETACH PARTITION ... FINALIZE: run the DETACH PARTITION ... CONCURRENTLY "+
-			"that started the detach again, which finishes it: %w", ErrUnsupportedSequenceStep)
+		return sequenceStep{}, fmt.Errorf("pg-sprite does not run DETACH PARTITION ... FINALIZE as written; running the "+
+			"DETACH PARTITION ... CONCURRENTLY statement that started the detach again finishes it, "+
+			"or run this statement directly against the database: %w", ErrUnsupportedSequenceStep)
 	}
 	detaches, err := isConcurrentDetach(st)
 	if err != nil {
