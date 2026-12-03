@@ -85,7 +85,8 @@ func (f *partitionedFKFlow) run(ctx context.Context) error {
 // resolve re-proves, under the lock, what the preflight proved before it:
 // the table the statement names exists and is partitioned. In the same read
 // it refuses a server that has the native route, and resolves the
-// referenced table and its columns.
+// referenced table and its columns, the primary key's when the statement
+// names none.
 func (f *partitionedFKFlow) resolve(ctx context.Context) error {
 	return f.tx.read(ctx, "resolve the partitioned table and the referenced table", func(ctx context.Context, q querier) error {
 		var versionNum int
@@ -116,11 +117,11 @@ func (f *partitionedFKFlow) resolve(ctx context.Context) error {
 			return fmt.Errorf("%w: %s is not a partitioned table when the catalog is read under the table lock",
 				ErrNotPartitionedTable, qualifiedName(target.schema, target.table))
 		}
-		ref, err := resolveFKReference(ctx, q, f.req.spec)
+		spec, ref, err := resolveFKTarget(ctx, q, f.req.spec)
 		if err != nil {
 			return err
 		}
-		f.target, f.fk = target, resolvedFK{spec: f.req.spec, ref: ref, serverMajor: major}
+		f.target, f.fk = target, resolvedFK{spec: spec, ref: ref, serverMajor: major}
 		return nil
 	})
 }

@@ -110,12 +110,27 @@ func fkActionClause(code string) (string, bool) {
 	}
 }
 
-// validate refuses a spec the step cannot act on.
+// validate refuses a spec the step cannot act on: one validateRequested
+// refuses, or one whose referenced columns were never resolved.
 func (s partitionedFKSpec) validate() error {
+	if len(s.refColumns) == 0 {
+		return fmt.Errorf("%w: foreign key %s names no referenced columns, which the build resolves to the primary key's before any step",
+			ErrInvariantViolation, s.name)
+	}
+	return s.validateRequested()
+}
+
+// validateRequested refuses a requested spec the build cannot act on. An
+// empty referenced column list is taken: it references the primary key,
+// whose columns resolveFKTarget reads under the build's lock.
+func (s partitionedFKSpec) validateRequested() error {
 	if s.name == "" {
 		return fmt.Errorf("%w: the foreign key has no name", ErrInvariantViolation)
 	}
-	if len(s.columns) == 0 || len(s.columns) != len(s.refColumns) {
+	if len(s.columns) == 0 {
+		return fmt.Errorf("%w: foreign key %s has no columns", ErrInvariantViolation, s.name)
+	}
+	if len(s.refColumns) > 0 && len(s.columns) != len(s.refColumns) {
 		return fmt.Errorf("%w: foreign key %s has %d columns referencing %d",
 			ErrInvariantViolation, s.name, len(s.columns), len(s.refColumns))
 	}
