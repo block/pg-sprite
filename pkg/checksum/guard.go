@@ -159,22 +159,14 @@ func (v *Verifier) confirmLock(ctx context.Context, conn dbconn.AdvisoryLockHold
 	if err == nil {
 		return nil
 	}
-	if lockDenied(err) {
+	// Both of Confirm's answers that the session does not hold the table
+	// match ErrInvariantViolation; a lookup that got no answer matches
+	// neither.
+	if errors.Is(err, ErrInvariantViolation) {
 		// INV: LK-1
 		return fmt.Errorf("%w (LK-1): %w", ErrInvariantViolation, err)
 	}
 	return fmt.Errorf("confirm the table lock from the verification transaction: %w", err)
-}
-
-// lockDenied reports whether a Confirm error is the server's word that the
-// session does not hold the table, in either of the two forms dbconn gives
-// it.
-func lockDenied(err error) bool {
-	if errors.Is(err, dbconn.ErrTableLockNotHeld) {
-		return true
-	}
-	var heldElsewhere *dbconn.TableLockHeldElsewhereError
-	return errors.As(err, &heldElsewhere)
 }
 
 // relationOIDsSQL resolves the source ($2) and shadow ($3) in schema $1 by

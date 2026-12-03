@@ -2,15 +2,22 @@ package dbconn
 
 import (
 	"context"
-	"errors"
 	"fmt"
 )
 
 // ErrTableLockNotHeld reports that no session holds a table's advisory lock
 // at the moment a working transaction asked the server to confirm it. The
-// lock session believed it held the table, so the caller about to write
-// treats it as its own invariant violation.
-var ErrTableLockNotHeld = errors.New("no session holds the table lock")
+// lock session believed it held the table, so it is an LK-1 breach and
+// matches ErrInvariantViolation, like TableLockHeldElsewhereError.
+var ErrTableLockNotHeld error = tableLockNotHeldError{}
+
+type tableLockNotHeldError struct{}
+
+func (tableLockNotHeldError) Error() string { return "no session holds the table lock" }
+
+// Unwrap marks the missing lock as ErrInvariantViolation, so errors.Is
+// reports the fail-closed outcome whichever caller wraps it.
+func (tableLockNotHeldError) Unwrap() error { return ErrInvariantViolation }
 
 // TableLockHeldElsewhereError reports that a working transaction found a
 // table's advisory lock granted to another backend than the lock session
@@ -48,11 +55,12 @@ func (e *TableLockHeldElsewhereError) Unwrap() error {
 // table.
 //
 // A missing lock is ErrTableLockNotHeld naming the table; a lock granted to a
-// different backend is a *TableLockHeldElsewhereError naming it, which also
-// matches ErrInvariantViolation, since no caller can read another holder of
-// a lock its session took as anything but a breach. Confirm reports what the
-// server said and leaves the refusal to the caller, which names the
-// invariant it enforces once, in its own words.
+// different backend is a *TableLockHeldElsewhereError naming it. Both match
+// ErrInvariantViolation, since no caller can read either loss of a lock its
+// session took as anything but a breach. A lookup that got no answer from
+// the server matches neither. Callers wrap the breach to name the invariant
+// once, in their own words, or pick their own refusal cause from the two
+// outcomes.
 func (s *TableLockSession) Confirm(ctx context.Context, conn AdvisoryLockHolder) error {
 	name := tableLockQualifiedName(s.lock.Schema(), s.lock.Table())
 	holder, found, err := lookupTableLockHolder(ctx, conn, s.lock.Key())

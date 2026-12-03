@@ -771,6 +771,8 @@ Schema changes serialize per table via a **session-scoped advisory lock** — th
   transaction's confirmation (`TableLockSession.Confirm`) that finds the lock granted to another
   backend is a different type, `TableLockHeldElsewhereError`, which matches
   `ErrInvariantViolation`: the session lost the table it took, a breach, not contention to retry.
+  A confirmation that finds no session holding the lock is `ErrTableLockNotHeld`, which matches
+  `ErrInvariantViolation` for the same reason.
 - A **keepalive** confirms the session still holds the lock on an interval strictly shorter than
   any server/idle timeout that could kill the session (`idle_session_timeout` on the target, the
   pooler's idle limit in front of it); the default is a pg-sprite constant, not derived from any
