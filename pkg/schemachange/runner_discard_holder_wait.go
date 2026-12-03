@@ -31,22 +31,24 @@ func (r *Runner) removeFence(ctx context.Context, pool *pgxpool.Pool, lock *dbco
 // arriving after it queued behind the request for as long as the lock
 // timeout lasts. The wait is the one each cutover attempt makes
 // (executor.AwaitAccessExclusive, for at most the attempt's lock timeout),
-// timed by the cutover options' clock and sleep and reported on the run's
-// tracker, so a
-// holder that outlasts it stops the discard with the
-// *executor.LingeringHolderError naming the holder, whose code is the lock
-// budget's, before the fence's lock is requested: the fence and the row
-// stand, and a second discard finishes the job once the holder is gone.
-// What the wait leaves to the lock timeout is the cutover's too: a holder
-// of a stronger mode, and a reader that arrives between the wait's last
-// read of pg_locks and the drop.
+// timed by the cutover options' clock and sleep, and reported on the run's
+// tracker when the host supplies one. A holder that outlasts it stops the
+// discard with the *executor.LingeringHolderError naming the holder, whose
+// code is the lock budget's, before the fence's lock is requested: the
+// fence and the row stand, and a second discard finishes the job once the
+// holder is gone. What the wait leaves to the lock timeout is the
+// cutover's too: a holder of a stronger mode, and a reader that arrives
+// between the wait's last read of pg_locks and the drop.
 //
 // The shadow drop does not wait. DROP TABLE on the shadow locks the shadow,
 // its indexes, and its TOAST table, and nothing of the source's, its
 // sequences included: the shape proof admits no foreign key, trigger, or
 // dependent that would make the drop reach another relation. Only a
 // session reading the shadow, which no application does, can hold it up,
-// and only such sessions queue behind it.
+// and only such sessions queue behind it. That holds while the shadow
+// carries no constraint referencing another relation: a shadow that did
+// would make the drop request ACCESS EXCLUSIVE on that relation at once,
+// and the drop would need this wait too.
 func (r *Runner) removeFenceOutsideQueue(ctx context.Context, pool *pgxpool.Pool, lock *dbconn.TableLockSession, target provenTable) error {
 	if err := requireTableLock(lock, target.Schema(), target.Table()); err != nil {
 		return err

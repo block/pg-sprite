@@ -1088,11 +1088,21 @@ It is the same flag as a copy-and-swap run's
 table itself, so, as the run's cutover does, the discard first waits outside
 the lock queue, for up to `--lock-timeout`, while a reader or writer holds the
 table, and requests the lock only once it has gone: the application's queries
-never queue behind a request waiting on that reader, and a larger
-`--lock-timeout` only lets the discard wait longer for it. A reader or writer
-that outlasts the wait stops the discard before the lock is requested, with the
-shadow already dropped and the fence and the row still standing: `stopped`
-with exit 1, the session named in `detail`. Dropping the shadow locks only the
+do not queue behind a request waiting on a reader the wait saw, and a larger
+`--lock-timeout` only lets the discard wait longer for it. The discard prints
+nothing while it waits, so it can pause for up to `--lock-timeout` before it
+reports. The wait does not cover a session holding a stronger lock, such as a
+`VACUUM` or a concurrent index build, or a reader that arrives after its last
+look: the fence's lock request then waits behind that session for up to
+`--lock-timeout` and the discard stops with the server's lock-timeout error
+(SQLSTATE `55P03`), the fence and the row standing. A reader or writer that
+outlasts the wait stops the discard before the lock is requested, with the
+fence and the row still standing: `stopped` with exit 1, `cause` empty, and
+the session named in `detail`; a library caller reads the same stop as
+`budget-lock-exceeded` through `executor.OutcomeCode`. The first such stop
+drops the shadow before it waits; a second one, while the same reader still
+holds the table, finds no shadow, drops nothing, and leaves the fence and the
+row as they were. Dropping the shadow locks only the
 shadow, which no application reads, so it requests its lock at once; a session
 still reading the shadow past the budget stops the discard with the server's
 lock-timeout error (SQLSTATE `55P03`) in a plain error with no report, since

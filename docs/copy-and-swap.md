@@ -353,7 +353,8 @@ under `--lock-timeout` (`RunOptions.Shadow.LockTimeout` for a library caller of
 lock queue, for up to the same budget, while a reader or writer holds the source, so the
 table's queries do not queue behind a request waiting on it; a holder that outlasts the wait
 stops the discard before the lock is requested, with `executor.LingeringHolderError` naming it
-(`budget-lock-exceeded`), beside the shadow already dropped. The shadow drop locks the shadow
+(`budget-lock-exceeded`), beside the shadow already dropped. A `--restart` of the same run
+takes the fence off without this wait, as the table above says. The shadow drop locks the shadow
 alone, which no application reads, so it requests its lock at once, and a session holding the
 shadow past the budget stops the discard with SQLSTATE `55P03` before anything is dropped.
 Either way a second discard finishes the job
