@@ -26,9 +26,11 @@ func TestDataFaultRuleMatchesSchemachange(t *testing.T) {
 
 // A native step other than a concurrent index build is a data fault when
 // the server's class 22 or 23 error names the relation whose rows it
-// rejected, outside pg_catalog: every rerun meets the same rows, so the
-// code is permanent. A catalog collision and an error that names no
-// relation stay execution-failed, which is not permanent.
+// rejected, outside pg_catalog, and a VALIDATE CONSTRAINT step is one on
+// any class 22 or 23 error outside pg_catalog, since it evaluates only rows:
+// every rerun meets the same rows, so the code is permanent. A catalog
+// collision, and an error that names no relation at any other step, stay
+// execution-failed, which is not permanent.
 func TestOutcomeCodeOfANativeStepRowFault(t *testing.T) {
 	validateStep := func(err error) error {
 		return &executor.SequenceStepError{
@@ -63,6 +65,20 @@ func TestOutcomeCodeOfANativeStepRowFault(t *testing.T) {
 			want: executor.CodeDataFault,
 		},
 		{
+			// An accepted blocking unique or exclusion build over duplicate
+			// rows names the table the rows are in.
+			name: "a unique violation of a blocking build naming the table",
+			err: &executor.BlockingExecutionError{Err: &pgconn.PgError{Code: "23505", SchemaName: "s", TableName: "t",
+				ConstraintName: "t_k_idx"}},
+			want: executor.CodeDataFault,
+		},
+		{
+			name: "an exclusion violation of a blocking build naming the table",
+			err: &executor.BlockingExecutionError{Err: &pgconn.PgError{Code: "23P01", SchemaName: "s", TableName: "t",
+				ConstraintName: "t_during_excl"}},
+			want: executor.CodeDataFault,
+		},
+		{
 			name: "a value too long for a column of the named table",
 			err:  &pgconn.PgError{Code: "22001", SchemaName: "s", TableName: "t", ColumnName: "v"},
 			want: executor.CodeDataFault,
@@ -90,8 +106,30 @@ func TestOutcomeCodeOfANativeStepRowFault(t *testing.T) {
 			want: executor.CodeExecutionFailed,
 		},
 		{
-			name: "a division by zero naming no relation",
+			// A VALIDATE CONSTRAINT step evaluates only the table's rows,
+			// so a CHECK expression raising on one is a row fault even
+			// though the server names no relation.
+			name: "a division by zero at a validate step",
 			err:  validateStep(&pgconn.PgError{Code: "22012"}),
+			want: executor.CodeDataFault,
+		},
+		{
+			name: "a failed cast at a validate step",
+			err:  validateStep(&pgconn.PgError{Code: "22P02"}),
+			want: executor.CodeDataFault,
+		},
+		{
+			// A brief step also runs the statement's own text, which can
+			// raise the same error with no row involved.
+			name: "a division by zero at a brief step naming no relation",
+			err: &executor.SequenceStepError{Step: 1, Total: 1, Kind: executor.StepBrief,
+				SQL: "ALTER TABLE s.t ALTER COLUMN v SET DEFAULT 1 / 0", Err: &pgconn.PgError{Code: "22012"}},
+			want: executor.CodeExecutionFailed,
+		},
+		{
+			name: "a catalog collision at a validate step",
+			err: validateStep(&pgconn.PgError{Code: "23505", SchemaName: "pg_catalog", TableName: "pg_class",
+				ConstraintName: "pg_class_relname_nsp_index"}),
 			want: executor.CodeExecutionFailed,
 		},
 		{

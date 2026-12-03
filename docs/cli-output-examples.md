@@ -358,8 +358,8 @@ stopped before anything ran. Here the safer sequence for a `CHECK` constraint
 adds it `NOT VALID`, which commits, and then fails to validate it because a
 row has an upper-case email. The server's error names the table whose rows
 it rejected, so the code is `data-fault`, which is permanent: running the
-same step again meets the same row until it is corrected. A step that fails
-any other way is `execution-failed`. The verdict on stdout names the failed step, the
+same step again meets the same row until it is corrected. Otherwise, a failure
+no typed code covers falls back to `execution-failed`. The verdict on stdout names the failed step, the
 committed prefix that remains (`executed_sql`), and the PostgreSQL error that
 stopped it (`sqlstate` and `server_error`, the error's primary message). The
 DETAIL line is left out, but the primary message of a data fault (SQLSTATE

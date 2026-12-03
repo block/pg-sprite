@@ -55,10 +55,13 @@ func isDataFault(err error) bool {
 // pg_type's unique index), clears once the other session's object is seen,
 // and is not a row fault. An error that names no relation is not judged a
 // row fault either: an invalid_parameter_value (22023) from a statement's
-// option or an enum label, or a value an expression raises on (a CHECK's
-// division by zero, 22012, or a failed cast, 22P02) — the server does not
-// say whether a row or the statement's own text raised it, so it stays
-// execution-failed. A class 22 or 23 error naming a user relation other
+// option or an enum label, or a value an expression raises on (a division
+// by zero, 22012, or a failed cast, 22P02) — the server does not say
+// whether a row or the statement's own text raised it, so it stays
+// execution-failed, except at a VALIDATE CONSTRAINT step, where only rows
+// are evaluated (isValidateRowFault). In practice the server names a
+// relation on a constraint violation (class 23), and on few class 22
+// errors. A class 22 or 23 error naming a user relation other
 // than the step's target maps to data-fault too, and the one native step
 // known to raise one is still stopped by rows: a DETACH PARTITION from a
 // table another table's foreign key references fails with 23503 naming
@@ -70,6 +73,20 @@ func isRelationRowFault(err error) bool {
 	}
 	pgErr, ok := errors.AsType[*pgconn.PgError](err)
 	return ok && pgErr.TableName != ""
+}
+
+// isValidateRowFault reports whether stepErr is a VALIDATE CONSTRAINT step
+// stopped by a class 22 or 23 error outside the server's catalogs, whether
+// or not the error names a relation. The step scans the table's existing
+// rows against a constraint already added NOT VALID, which evaluated
+// nothing, so what raised it is a row: a CHECK expression's division by
+// zero (22012) or failed cast (22P02) names no relation, yet every rerun
+// meets the same row until it is corrected.
+func isValidateRowFault(stepErr *SequenceStepError) bool {
+	if stepErr.Kind != StepValidateConstraint {
+		return false
+	}
+	return isDataFault(stepErr.Err) && !violatesCatalog(stepErr.Err)
 }
 
 // sqlstateClassInsufficientResources is SQLSTATE class 53: the server ran

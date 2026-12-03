@@ -86,6 +86,37 @@ func TestRunReportsSetNotNullOverNullRowsAsADataFault(t *testing.T) {
 	assert.Zero(t, checks, "the rerun took up the first run's NOT VALID CHECK and dropped it")
 }
 
+// ADD CONSTRAINT ... CHECK runs natively as the CHECK added NOT VALID, then
+// its VALIDATE CONSTRAINT over the existing rows. Here the expression
+// divides by qty and one row holds a zero, so the validation raises
+// division_by_zero, which names no relation. The validation evaluates only
+// rows, so the verdict is still the permanent data-fault on that step:
+//
+//	ALTER TABLE orders ADD CONSTRAINT orders_ratio_check CHECK (100 / qty > 0)
+func TestRunReportsACheckRaisingOnARowAtValidationAsADataFault(t *testing.T) {
+	pool := nativeDataFaultPool(t)
+	schema := testutil.NewSchema(t, pool)
+	_, err := pool.Exec(t.Context(), fmt.Sprintf(`
+		CREATE TABLE %[1]s.orders (
+			id  int PRIMARY KEY,
+			qty int NOT NULL
+		);
+		INSERT INTO %[1]s.orders VALUES (1, 4), (2, 0)`, schema))
+	require.NoError(t, err)
+	sql := fmt.Sprintf(`ALTER TABLE %s.orders ADD CONSTRAINT orders_ratio_check CHECK (100 / qty > 0)`, schema)
+
+	v, err := migrate.Run(t.Context(), pool, parseOne(t, sql), runOptions())
+	require.Error(t, err)
+	pgErr, ok := errors.AsType[*pgconn.PgError](err)
+	require.True(t, ok, "the server's error rides in the chain: %v", err)
+	assert.Equal(t, "22012", pgErr.Code)
+	assert.Empty(t, pgErr.TableName, "the server names no relation for an expression's error")
+	assert.Equal(t, verdict.OutcomeFailed, v.Outcome)
+	assert.Equal(t, string(executor.CodeDataFault), v.Code)
+	assert.True(t, executor.Code(v.Code).Permanent(), "a retry of the same statement meets the same zero")
+	assert.Contains(t, v.FailedStepSQL, "VALIDATE CONSTRAINT")
+}
+
 // A rename that another session beats to the new name collides in
 // pg_class's unique name index: the other session's CREATE TABLE is
 // uncommitted when the rename checks the name, so the rename waits on it
