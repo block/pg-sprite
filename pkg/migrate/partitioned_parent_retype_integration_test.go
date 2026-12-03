@@ -9,6 +9,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/block/pg-sprite/internal/testutil"
+	"github.com/block/pg-sprite/pkg/copier"
 	"github.com/block/pg-sprite/pkg/dbconn"
 	"github.com/block/pg-sprite/pkg/migrate"
 	"github.com/block/pg-sprite/pkg/plan"
@@ -24,7 +25,10 @@ import (
 func retypeOrders(t *testing.T) (*pgxpool.Pool, string) {
 	t.Helper()
 	url := testutil.NewDatabase(t, testutil.StartPostgres(t))
-	pool, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: url})
+	// The pool holds every session copy-and-swap needs, so a run with the
+	// route opened reaches its preflight on a runner with few CPUs, where
+	// the default pool is smaller.
+	pool, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: url, MaxConnsFloor: migrate.CopySwapMinConns(copier.Options{})})
 	require.NoError(t, err)
 	t.Cleanup(pool.Close)
 	schema := testutil.NewSchema(t, pool)
