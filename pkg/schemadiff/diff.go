@@ -1177,27 +1177,37 @@ func checkSerialSequenceType(live, desired Column) error {
 	if have == want {
 		return nil
 	}
+	detail := &SerialSequenceType{Column: live.Name, Sequence: live.SequenceName, Live: have, Desired: want, ColumnRetyped: live.Type != desired.Type}
 	if narrows(have, want) {
 		// Narrowing the sequence fails once it has issued a value past the
 		// narrower type's maximum, so the file is what changes. When only
 		// the sequence was widened, ahead of widening the column, narrowing
 		// it back is the other way out.
 		if live.Type == desired.Type {
-			return unsupported(CauseSerialSequenceType,
+			return withSerialSequence(detail, unsupported(CauseSerialSequenceType,
 				"%w: column %q owns a sequence of type %s, but the desired column's sequence is %s; declare the column %s in the file to widen the column to match, or, if the sequence has issued no value past the %s maximum, run ALTER SEQUENCE %s AS %s on the target",
-				ErrUnsupportedChange, live.Name, have, want, serialOf(have), want, live.SequenceName, want)
+				ErrUnsupportedChange, live.Name, have, want, serialOf(have), want, live.SequenceName, want))
 		}
-		return unsupported(CauseSerialSequenceType,
+		return withSerialSequence(detail, unsupported(CauseSerialSequenceType,
 			"%w: column %q owns a sequence of type %s, but the desired column's sequence is %s; declare the column %s in the file to keep the live sequence",
-			ErrUnsupportedChange, live.Name, have, want, serialOf(have))
+			ErrUnsupportedChange, live.Name, have, want, serialOf(have)))
 	}
 	next := ""
-	if live.Type != desired.Type {
+	if detail.ColumnRetyped {
 		next = ", and the next plan retypes the column"
 	}
-	return unsupported(CauseSerialSequenceType,
+	return withSerialSequence(detail, unsupported(CauseSerialSequenceType,
 		"%w: column %q owns a sequence of type %s, but the desired column's sequence is %s, and changing the column's type never retypes its sequence; run ALTER SEQUENCE %s AS %s on the target first%s",
-		ErrUnsupportedChange, live.Name, have, want, live.SequenceName, want, next)
+		ErrUnsupportedChange, live.Name, have, want, live.SequenceName, want, next))
+}
+
+// withSerialSequence attaches detail to a CauseSerialSequenceType refusal
+// from unsupported, so the refusal carries the sequence and types it names.
+func withSerialSequence(detail *SerialSequenceType, err error) error {
+	if refusal, ok := errors.AsType[*UnsupportedChangeError](err); ok {
+		refusal.SerialSequence = detail
+	}
+	return err
 }
 
 // sequenceWidth ranks the types a sequence can have by their range, zero
