@@ -281,15 +281,20 @@ func TestStatusFollowsTheRetainedSourceForACutoverRowsWriteFence(t *testing.T) {
 // the checkpoint table but not enter one run's schema still gets the whole
 // report: the sessions, every other run, and that run listed with the
 // trigger it carries, read from the catalogs, and write_fence_standing null
-// with write_fence_standing_unknown saying why, never false. The run in
-// the schema the role may enter is held by a session, as a run in progress
-// holds it, so the report lists a session too.
+// with write_fence_standing_unknown saying why, never false. A live run in
+// another schema the role may not enter carries no fence trigger, which
+// the catalogs show, so its fence is known not to refuse writes and is
+// reported false without a read by name. The run in the schema the role
+// may enter is held by a session, as a run in progress holds it, so the
+// report lists a session too.
 func TestStatusReportsTheFenceOfARunInASchemaTheRoleMayNotEnterAsUnknown(t *testing.T) {
-	url := testutil.NewDatabase(t, testutil.StartPostgres(t))
+	url := testutil.NewDatabase(t, testutil.StartPostgresWithSettings(t, "wal_level=logical", "wal_sender_timeout=2s"))
 	readable := newDiscardFixture(t, url)
 	hidden := newDiscardFixture(t, url)
 	readable.stopRetypeAt(t, checkpoint.PhaseVerifying, true)
 	hidden.stopRetypeAt(t, checkpoint.PhaseVerifying, true)
+	hiddenLive := newDiscardFixture(t, url)
+	hiddenLive.stopRetypeAt(t, checkpoint.PhaseCatchingUp, false)
 
 	// Roles are cluster-global, so a unique name plus a cleanup drop keeps
 	// a shared server reusable. The role may read the checkpoint table and
@@ -328,6 +333,7 @@ func TestStatusReportsTheFenceOfARunInASchemaTheRoleMayNotEnterAsUnknown(t *test
 	}
 	require.Contains(t, runs, readable.table())
 	require.Contains(t, runs, hidden.table())
+	require.Contains(t, runs, hiddenLive.table())
 
 	seen := runs[readable.table()]
 	assert.True(t, seen.Running)
@@ -343,6 +349,11 @@ func TestStatusReportsTheFenceOfARunInASchemaTheRoleMayNotEnterAsUnknown(t *test
 	assert.Nil(t, unseen.WriteFenceStanding, "whether the fence refuses writes is unknown, not false")
 	require.NotNil(t, unseen.WriteFenceStandingUnknown)
 	assert.Equal(t, writeFenceUnknownPermissionDenied, *unseen.WriteFenceStandingUnknown)
+
+	live := runs[hiddenLive.table()]
+	assert.False(t, live.WriteFence, "a live run installs no fence trigger")
+	assert.Equal(t, new(false), live.WriteFenceStanding, "no trigger and no swap: known not to refuse writes, though the role may not enter the schema")
+	assert.Nil(t, live.WriteFenceStandingUnknown)
 
 	// The JSON carries the unknown as an explicit null beside its reason,
 	// not as a missing field.

@@ -188,6 +188,27 @@ func TestRenderStatusWriteFenceUnknownForASchemaTheRoleMayNotEnter(t *testing.T)
 		"    next: re-run the same pg-sprite migrate --copy-and-swap command with --block-writes billing.orders to resume, or abandon the change with: pg-sprite discard billing.orders\n", text)
 }
 
+// After a committed swap the table under the source's name carries no
+// fence trigger, and the fence, if the run blocked writes, stands on the
+// retained copy. When that copy cannot be read the resume line cannot say
+// whether --block-writes is needed, so it names the flag as conditional
+// rather than leaving it out.
+func TestRenderStatusResumeOfACutoverRowWhoseFenceIsUnknown(t *testing.T) {
+	reason := writeFenceUnknownPermissionDenied
+	text := renderStatus(statusReport{
+		Sessions:        []session{},
+		CheckpointTable: checkpointTablePresent,
+		StoppedRuns: []statusRun{{
+			Table:                     "billing.orders",
+			Phase:                     "cutover",
+			UpdatedAt:                 time.Date(2026, 11, 28, 10, 15, 2, 0, time.UTC),
+			WriteFenceStandingUnknown: &reason,
+			schema:                    "billing",
+		}},
+	})
+	assert.Contains(t, text, "    next: re-run the same pg-sprite migrate --copy-and-swap command (with --block-writes billing.orders if the run blocked writes) to resume, or abandon the change with: pg-sprite discard billing.orders\n")
+}
+
 // A lost slot has no restart position, so its retained WAL is unknown for
 // that reason, and the line says a resume reconciles; a negative retained
 // figure, which the server reports when the slot's restart position is

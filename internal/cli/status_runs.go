@@ -208,7 +208,7 @@ func readStatusRun(ctx context.Context, pool *pgxpool.Pool, row checkpoint.Unfin
 	if run.WriteFence, err = schemachange.WriteFencePresent(ctx, pool, row.Schema, row.Table); err != nil {
 		return statusRun{}, err
 	}
-	standing, err := writeFenceStanding(ctx, pool, row)
+	standing, err := writeFenceStanding(ctx, pool, row, run.WriteFence)
 	switch {
 	case err == nil:
 		run.WriteFenceStanding = &standing
@@ -248,12 +248,22 @@ func readStatusRun(ctx context.Context, pool *pgxpool.Pool, row checkpoint.Unfin
 // run's writes_blocked. Before its swap the fence stands on the source; a
 // swap commits in phase cutover and carries the fence to the retained
 // copy, so for a cutover row the retained copy's fence counts too.
-func writeFenceStanding(ctx context.Context, pool *pgxpool.Pool, row checkpoint.Unfinished) (bool, error) {
+// present is whether a fence trigger is on the table, as
+// schemachange.WriteFencePresent read it from the catalogs.
+func writeFenceStanding(ctx context.Context, pool *pgxpool.Pool, row checkpoint.Unfinished, present bool) (bool, error) {
+	cutover := row.Phase == checkpoint.PhaseCutover.String()
+	if !present && !cutover {
+		// No fence trigger is on the table and no swap can have carried one
+		// to a retained copy, so nothing refuses writes: the answer needs no
+		// read by name, which a role without USAGE on the schema could not
+		// make.
+		return false, nil
+	}
 	standing, err := schemachange.WriteFenceStands(ctx, pool, row.Schema, row.Table)
 	if err != nil {
 		return false, err
 	}
-	if standing || row.Phase != checkpoint.PhaseCutover.String() {
+	if standing || !cutover {
 		return standing, nil
 	}
 	return schemachange.WriteFenceStands(ctx, pool, row.Schema, schemachange.OldName(row.Schema, row.Table))
