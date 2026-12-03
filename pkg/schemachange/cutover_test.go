@@ -99,7 +99,8 @@ func TestLockRetryableMatchesOnlyTheBoundedLockEnds(t *testing.T) {
 }
 
 // A lost connection is recognised by the server's own termination codes,
-// any connection-exception class code, a network error, an EOF, or pgx's
+// any connection-exception class code, a network error, an EOF, pgx's
+// report that the connection closed while it waited for the answer, or its
 // report that nothing was sent; the answers the server did give — a lock
 // timeout, a statement timeout — are not lost connections, so the outcome
 // of those attempts is never inspected as if it were unknown.
@@ -110,6 +111,8 @@ func TestConnectionLostDistinguishesLostConnectionsFromServerAnswers(t *testing.
 	assert.True(t, connectionLost(&net.OpError{Op: "write", Err: errors.New("broken pipe")}))
 	assert.True(t, connectionLost(fmt.Errorf("read: %w", io.EOF)))
 	assert.True(t, connectionLost(io.ErrUnexpectedEOF))
+	assert.True(t, connectionLost(fmt.Errorf("commit: %w", pgconn.ErrConnClosed)),
+		"pgx reports a connection that closed while waiting for the answer as ErrConnClosed, not as safe to retry")
 
 	assert.False(t, connectionLost(&pgconn.PgError{Code: codeLockNotAvailable}))
 	assert.False(t, connectionLost(&pgconn.PgError{Code: "57014"}), "a statement timeout is an answer")

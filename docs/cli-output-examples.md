@@ -44,7 +44,12 @@ a verdict, not a plan report — and exit 2. So does an unacknowledged
 destructive statement, and so do statements whose routed
 steps the executor refuses from their shape alone before running anything
 (an unnamed or `IF NOT EXISTS` index build), or from the catalog (a
-`DETACH PARTITION` beside a `DEFAULT` partition). The dry run
+`DETACH PARTITION` beside a `DEFAULT` partition). A `DETACH PARTITION`
+also reads the partition tree's pending detaches as the apply does: a
+partition left detach-pending plans its `DETACH PARTITION ... FINALIZE` as
+the step in `exec_sql`, and while another partition of the table is
+detach-pending the dry run prints the apply's failed verdict
+(`partition-detach-pending`) and exits 1. The dry run
 does not evaluate the apply's size guard or privilege preflight; those need
 live facts the dry run does not gather, and the apply runs them first. So a
 shape refusal on `--dry-run` is the apply's verdict when no earlier apply
@@ -208,7 +213,7 @@ itself.
 ```console
 $ pg-sprite migrate --alter 'ALTER TABLE users ADD COLUMN note text' --dry-run --json
 {
-  "format_version": 48,
+  "format_version": 49,
   "source": "alter",
   "schema": "public",
   "table": "users",
@@ -250,7 +255,7 @@ plans the safer online sequence instead: the decision carries it in
 ```console
 $ pg-sprite migrate --alter 'ALTER TABLE users ADD CONSTRAINT users_email_key UNIQUE (email)' --dry-run --json
 {
-  "format_version": 48,
+  "format_version": 49,
   "source": "alter",
   "schema": "public",
   "table": "users",
@@ -413,7 +418,11 @@ finish, the verdict carries the same `code: data-fault` without `abandoned`,
 its hold and checkpoint row remain, and the detail says so: fix the data or the
 statement and rerun with `--restart SCHEMA.TABLE`. A consumer branches on the
 `abandoned` field, not on the detail's wording
-([execution model](execution-model.md)). The detail holds the run's error, so
+([execution model](execution-model.md)). Other builds also stop with
+`data-fault` and no `abandoned`, and `--restart` is not their remedy: a
+partitioned table's index build is shown [below](#data-fault-in-a-partitioned-index-build-data-fault--exit-1),
+and the integration guide gives the order in which to
+[route every `data-fault` verdict](schemabot-integration.md#stopping-resuming-and-starting-over). The detail holds the run's error, so
 the stderr line points at the verdict instead of repeating it:
 
 ```console
@@ -484,6 +493,39 @@ With `--json` the same stop prints:
 `suggested_ceiling_bytes` is twice `retained_bytes`, never below twice
 `ceiling_bytes`, rounded up to a power of two; `resumable` says the checkpoint
 row and the slot stay, so running the same statement again resumes the run.
+
+### Data fault in a partitioned index build (`data-fault`) — exit 1
+
+A unique index on a partitioned table is built one partition at a time. Here
+the `events_2026_02` partition holds the same `(id, created_at)` row twice, so
+that partition's concurrent build fails with SQLSTATE `23505` and the build
+stops there. There is no copy-and-swap run, so there is nothing to abandon or
+restart: the verdict carries no `abandoned` and no `failed_step`, and
+`partitioned_index_fault` names the invalid index the failed build left and the
+partition it sits on. With `"resumable": true`, correct that partition's rows
+and run the same statement again; the rerun drops that invalid index, builds it
+again, and resumes from the partitions already done. With `"resumable": false`
+the field names no partition: inspect the index before removing anything
+([invalid-index recovery](invalid-index-recovery.md#a-build-that-failed-on-its-rows-data-fault)).
+`--restart` is never the remedy here:
+
+```console
+$ pg-sprite migrate --alter 'CREATE UNIQUE INDEX events_id_uq ON public.events (id, created_at)' --json
+{
+  "outcome": "failed",
+  "code": "data-fault",
+  "sqlstate": "23505",
+  "server_error": "could not create unique index \"events_id_uq_p16397\"",
+  "statement": "CREATE UNIQUE INDEX events_id_uq ON public.events (id, created_at)",
+  "table": "public.events",
+  "detail": "the rows of partition \"public\".\"events_2026_02\" violate index \"public\".\"events_id_uq_p16397\", so its concurrent build failed and every rerun meets the same rows until they are corrected; the partitioned index build stopped there, leaving the index of public.events invalid, the partition indexes built before the stop in place, and the partitions after it not yet reached by this run, and \"public\".\"events_id_uq_p16397\" invalid on \"public\".\"events_2026_02\" — correct the rows, then run the same statement again: it drops that invalid index, builds it again, and resumes from what it had built, and a later partition whose rows break the index stops it the same way",
+  "partitioned_index_fault": {
+    "index": "\"public\".\"events_id_uq_p16397\"",
+    "partition": "\"public\".\"events_2026_02\"",
+    "resumable": true
+  }
+}
+```
 
 ### Refused: the table changed under a stopped copy-and-swap run (`resume-source-changed`) — exit 2
 
@@ -597,7 +639,7 @@ column first, then build the constraint as a separate, named
 ```console
 $ pg-sprite migrate --alter 'ALTER TABLE users ADD COLUMN nickname text UNIQUE' --dry-run --json
 {
-  "format_version": 48,
+  "format_version": 49,
   "source": "alter",
   "schema": "public",
   "table": "users",
@@ -649,7 +691,7 @@ would not fit the declared free disk.
 ```console
 $ pg-sprite migrate --alter 'ALTER TABLE users ALTER COLUMN id TYPE text' --dry-run --copy-and-swap --free-disk 10GiB --json
 {
-  "format_version": 48,
+  "format_version": 49,
   "source": "alter",
   "schema": "public",
   "table": "users",
@@ -791,7 +833,7 @@ column, a relocation — so the plan is `unavailable` and nothing executes.
 ```console
 $ pg-sprite migrate --alter 'ALTER TABLE users ADD COLUMN joined timestamptz DEFAULT clock_timestamp()' --dry-run --json
 {
-  "format_version": 48,
+  "format_version": 49,
   "source": "alter",
   "schema": "public",
   "table": "users",
@@ -830,7 +872,7 @@ when it starts.
 ```console
 $ pg-sprite migrate --alter 'CREATE INDEX events_created_idx ON events (created)' --dry-run --json
 {
-  "format_version": 48,
+  "format_version": 49,
   "source": "alter",
   "schema": "public",
   "table": "events",
@@ -926,7 +968,7 @@ cause is the report-level `reason`.
 ```console
 $ pg-sprite migrate --alter 'ALTER TABLE events ADD CONSTRAINT events_pkey PRIMARY KEY USING INDEX events_id_idx' --dry-run --json
 {
-  "format_version": 48,
+  "format_version": 49,
   "source": "alter",
   "schema": "public",
   "table": "events",
@@ -992,7 +1034,7 @@ table. A mismatched acknowledgement executes nothing and exits 1.
 ```console
 $ pg-sprite migrate --alter 'ALTER TABLE users DROP COLUMN email' --dry-run --allow-destructive public.users --json
 {
-  "format_version": 48,
+  "format_version": 49,
   "source": "alter",
   "schema": "public",
   "table": "users",
@@ -1037,7 +1079,7 @@ object it removes, and the fingerprint covers it.
 ```console
 $ pg-sprite migrate --desired orders.sql --dry-run --json
 {
-  "format_version": 48,
+  "format_version": 49,
   "source": "diff",
   "schema": "public",
   "table": "orders",
@@ -1110,7 +1152,7 @@ ALTER TABLE users ADD CONSTRAINT users_email_key UNIQUE (email);
 ```console
 $ pg-sprite lint /tmp/changes.sql --json
 {
-  "format_version": 13,
+  "format_version": 14,
   "postgres_versions": "14-18",
   "findings": [
     {
@@ -1249,7 +1291,7 @@ CREATE TABLE users (
 ```console
 $ pg-sprite diff --desired /tmp/users.sql --json
 {
-  "format_version": 48,
+  "format_version": 49,
   "source": "diff",
   "schema": "public",
   "table": "users",

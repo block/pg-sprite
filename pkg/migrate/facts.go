@@ -75,6 +75,9 @@ type Facts struct {
 // (column IS NOT NULL) already covers (preflight.ValidatedNotNullColumns),
 // which are already NOT NULL (preflight.NotNullColumns), and which carry the
 // helper CHECK an earlier run of the online sequence left (notNullHelpers).
+// For one that sets the tablespace of a partitioned parent it reads whether
+// the tablespace exists and the role may name it
+// (preflight.ReadTablespaceUse).
 func LiveFacts(ctx context.Context, pool *pgxpool.Pool,
 	st statement.Statement) (Facts, error) {
 	if st.Kind() == statement.KindRenameIndex {
@@ -196,6 +199,11 @@ func LiveFacts(ctx context.Context, pool *pgxpool.Pool,
 			return Facts{}, fmt.Errorf("read the operations of %q: %w", st.SQL(), err)
 		}
 		classifier.ColumnLimitReached, _ = planner.ColumnsPastLimit(ops, classifier.ColumnTypes, numbers.Left)
+	}
+	if classifier.Storage == planner.StoragePartitionedParent {
+		if classifier.Tablespaces, err = parentTablespaces(ctx, pool, st); err != nil {
+			return Facts{}, err
+		}
 	}
 	names, err := addsUnnamedValidatableConstraint(st)
 	if err != nil {
@@ -340,6 +348,34 @@ func retypesOrDropsColumn(st statement.Statement) (bool, error) {
 	return slices.ContainsFunc(ops, func(op statement.Op) bool {
 		return op.Kind == statement.OpAlterColumnType || op.Kind == statement.OpDropColumn
 	}), nil
+}
+
+// parentTablespaces reads, for an ALTER TABLE of a partitioned parent,
+// whether the connected role may name each tablespace a SET TABLESPACE in it
+// names (preflight.ReadTablespaceUse); nil when it sets none.
+func parentTablespaces(ctx context.Context, pool *pgxpool.Pool, st statement.Statement) (map[string]preflight.TablespaceUse, error) {
+	if st.Kind() != statement.KindAlterTable {
+		return nil, nil
+	}
+	ops, err := statement.ParseOps(st.SQL())
+	if err != nil {
+		return nil, fmt.Errorf("read the operations of %q: %w", st.SQL(), err)
+	}
+	var uses map[string]preflight.TablespaceUse
+	for _, op := range ops {
+		if op.Kind != statement.OpSetTablespace {
+			continue
+		}
+		use, err := preflight.ReadTablespaceUse(ctx, pool, op.Name)
+		if err != nil {
+			return nil, err
+		}
+		if uses == nil {
+			uses = make(map[string]preflight.TablespaceUse)
+		}
+		uses[op.Name] = use
+	}
+	return uses, nil
 }
 
 // addsUnnamedValidatableConstraint reports whether st is an ALTER TABLE

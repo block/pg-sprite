@@ -118,7 +118,9 @@ import (
 // Version 48 added the live_type decision field, the column's type before an
 // ALTER COLUMN TYPE, and the column decision field, the column a
 // not-null-without-default refusal adds.
-const FormatVersion = 48
+// Version 49 added the tablespace-not-found and tablespace-create-denied
+// planner reasons, and keys a planner refusal's class on its reasons.
+const FormatVersion = 49
 
 // Source identifies which front door derived the plan.
 type Source string
@@ -897,7 +899,7 @@ func FromRouted(rs router.Statement) (Statement, error) {
 		// own; stamp the same typed reason the run path's refusal verdict
 		// reports, so a dry-run report and a run receipt for the same
 		// statement match on the typed field alone.
-		r := RouteRefusal()
+		r := RoutedRefusal(rs.Decisions)
 		st.Reason, st.Class, st.Owner = r.Reason(), r.Class(), r.Owner()
 		st.BlockingPassthroughEligible = new(verdict.AcceptedBlockingEligible(r))
 	}

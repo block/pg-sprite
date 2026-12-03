@@ -152,6 +152,8 @@ type MigrateCmd struct {
 	JSON              bool          `help:"Emit the verdict (or dry-run plan) as JSON."`
 	Progress          string        `help:"Show the running change's progress on stderr: the step, operation, percent, and ETA. auto shows it only when stderr is a terminal (TERM=dumb disables it), redrawn in place; always shows it on any stderr, as a plain line per change of step, operation, or ten-percent mark when stderr is not a terminal; never hides it. stdout carries only the verdict either way. Cannot be always with --json or --dry-run." enum:"auto,always,never" default:"auto"`
 
+	AcceptDefaultWriteWindow string `help:"Let an ATTACH PARTITION ... FOR VALUES run online on a table that has a DEFAULT partition. To spare the attach a scan of the DEFAULT partition, the run adds a CHECK to it that excludes the new bound, so from then until the attach commits, a write the table routes to the DEFAULT partition inside the new bound fails with SQLSTATE 23514: for as long as that CHECK's validation scans the DEFAULT partition, up to --validate-timeout, and then the attach, or, after a run killed without its cleanup, until the same statement is run again. Without it such an attach is refused (exit 2) before anything runs. The value is the typed acknowledgement: it must name the resolved schema-qualified partitioned table exactly. With --dry-run, the dry run plans the attach as the accepted run takes it. Cannot be combined with --force or --desired." name:"accept-default-write-window" placeholder:"SCHEMA.TABLE"`
+
 	// progressInterval overrides how often progress is polled, in tests.
 	// Kong ignores unexported fields.
 	progressInterval time.Duration
@@ -203,6 +205,9 @@ func (c *MigrateCmd) Validate(kctx *kong.Context) error {
 	}
 	if c.Force != "" && c.AcceptBlocking != "" {
 		return errors.New("--accept-blocking cannot be combined with --force: each acknowledges a different decision, and a statement reaches one")
+	}
+	if c.Force != "" && c.AcceptDefaultWriteWindow != "" {
+		return errors.New("--accept-default-write-window cannot be combined with --force: the forced ATTACH runs as written and opens no write window to accept")
 	}
 	if c.Restart != "" && c.Force != "" {
 		return errors.New("--restart cannot be combined with --force: a forced run bypasses copy-and-swap, so there is no leftover to discard")

@@ -208,7 +208,7 @@ Before you start:
 | `--slot-lag-ceiling SIZE` | Sets the stop threshold, the copy's pace, and the WAL the preflight reserves. Default `1GiB`. | Raise it for a busy cluster, or to resume after a `stream-behind` stop, with free space for about three times the value. |
 | `--free-disk SIZE` | The free space on the source volume; the preflight requires the shadow plus the ceiling. | Every copy-and-swap. Measure it; never pass a made-up value. |
 | Ctrl-C or `SIGTERM`, once | Stops the run cleanly: saves the copy's progress and exits. The slot stays. | Pausing a run. Resume soon. |
-| Run the same command again | Resumes from the saved progress and drains the slot; a slot already holding more unconfirmed WAL than the ceiling is refused first (`resume-slot-backlog`). | After a stop whose detail says the same statement resumes. A divergence stop, or a data fault the run could not abandon, stops again on a rerun; its detail says to use `--restart`. After a `stream-behind` stop, raise `--slot-lag-ceiling` too. |
+| Run the same command again | Resumes from the saved progress and drains the slot; a slot already holding more unconfirmed WAL than the ceiling is refused first (`resume-slot-backlog`). | After a stop whose detail says the same statement resumes. A divergence stop, or a data fault the run could not abandon, stops again on a rerun; its detail says to use `--restart` or `pg-sprite discard`. After a `stream-behind` stop, raise `--slot-lag-ceiling` too. |
 | `--restart SCHEMA.TABLE` | Discards the shadow, the slot, and the saved progress, then runs from the beginning in the same command, with a new copy and a new slot. | Starting over. On a volume that is nearly full, drop the slot by hand or discard the run instead: `--restart` starts filling it again at once. |
 | `pg-sprite discard SCHEMA.TABLE` | Drops the stopped run's shadow, slot and publication, and saved progress, and does not run the change, also after the table was dropped. Refused while a run holds the table and once the swap has committed. | Abandoning the change, or freeing the WAL and the shadow's disk when you will not run it soon. |
 | `pg-sprite reap` | Drops `pgsprite_` slots no in-flight run owns. Never touches a slot a run's row names. | Cleaning up after a run that ended before its row was written, or whose cleanup did not finish. |
@@ -356,7 +356,7 @@ publication of the same name in place; the next run uses it.
 If `active` is true, look at what holds the slot. If a run is still going, stop it with Ctrl-C
 or `SIGTERM` rather than dropping the slot under it. If the process that ran it is gone
 (killed, or its host lost), the server's stream process for it holds the slot until
-`wal_sender_timeout` passes; see [The run was killed or the host died](#the-run-was-killed-or-the-host-died).
+`wal_sender_timeout` passes, or, where that is `0`, until the connection is found dead; see [The run was killed or the host died](#the-run-was-killed-or-the-host-died).
 Once you know that process is gone, `SELECT pg_terminate_backend(<active_pid>)` ends the
 stream process, which holds no data of its own. The stream process lets go of the slot a
 moment after it ends, and `pg_drop_replication_slot` refuses a slot that is still held
@@ -412,7 +412,11 @@ clean save:
   copies again from there. A run killed before its first save copies from the start.
 - **Resume the same way:** run the same command again. If the resume refuses with
   `resume-slot-held`, the old stream's server process has not exited yet. It ends within
-  `wal_sender_timeout` (60 seconds by default); run the command again then.
+  `wal_sender_timeout` (60 seconds by default); run the command again then. A server whose
+  `wal_sender_timeout` is `0` does not end it on a timer: it ends only once the connection is
+  found dead, by a failed send or the operating system's TCP keepalive, which can take hours.
+  Once you know the host that ran it is gone, end it yourself as
+  [Free the WAL](#free-the-wal-resume-drop-the-slot-or-start-over) says.
 
 ### After a failover
 
@@ -462,7 +466,10 @@ decisions as this page, from typed errors rather than the CLI's prose:
 - A lost slot is a `*decode.SlotLostError`, matched with `errors.Is(err, decode.ErrSlotLost)`;
   the next run reconciles.
 - A resume refused because the old stream still holds the slot carries the refusal cause
-  `schemachange.CauseResumeSlotHeld` (`resume-slot-held`); retry after `wal_sender_timeout`.
+  `schemachange.CauseResumeSlotHeld` (`resume-slot-held`); retry after `wal_sender_timeout`,
+  within a bound of your own. A server whose `wal_sender_timeout` is `0` does not end the old
+  stream on a timer, only once the connection is found dead, which can take hours, so a holder
+  still connected at your bound is an operator's to end.
 - A resume refused because the slot already holds more unconfirmed WAL than the run's
   `SlotLagCeiling` carries `schemachange.CauseResumeSlotBacklog` (`resume-slot-backlog`) and
   wraps a `*schemachange.SlotBacklogError` with the slot, its `Unconfirmed` WAL, and the

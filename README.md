@@ -171,6 +171,10 @@ make test-unit   # unit tests only
 make demo        # runnable tour of the CLI against a local PostgreSQL
 ```
 
+golangci-lint runs one lint at a time per machine, so a commit can pause while
+another lint run, such as one in a second worktree or your editor, finishes.
+Ctrl-C aborts the commit.
+
 Integration tests run against real PostgreSQL through testcontainers.
 [testing.md](docs/testing.md) covers the version matrix and the local database
 targets; [demo/README.md](demo/README.md) covers the tour.

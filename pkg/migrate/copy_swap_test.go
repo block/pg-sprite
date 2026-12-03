@@ -212,6 +212,22 @@ func TestCopySwapRunVerdict(t *testing.T) {
 		assert.False(t, v.Abandoned, "a divergence leaves the run standing for --restart")
 	})
 
+	// The divergence's two ways out name the resolved table, the value
+	// --restart and discard each take. Both are offered for a row in any
+	// phase: a divergence stops the run before its swap, and the restart
+	// and the discard each accept a cutover row whose swap did not commit.
+	t.Run("a divergence names the restart and the discard of its table", func(t *testing.T) {
+		orders, err := statement.ParseOne("ALTER TABLE public.orders ALTER COLUMN id TYPE bigint")
+		require.NoError(t, err)
+		divergence := &checksum.DivergenceError{Report: checksum.Report{Chunks: 3, Mismatches: []checksum.Mismatch{{}}}}
+		v, _ := copySwapRunVerdict(orders, holdSlot, fmt.Errorf("run public.orders: %w", divergence))
+		assert.Equal(t, "the copy-and-swap run stopped: run public.orders: "+divergence.Error()+"; "+
+			"the shadow did not match the source, so running the same statement again would verify the same copy and stop here again; "+
+			"either correct the data or the statement and start the run over with the restart acknowledgement (--restart public.orders), "+
+			"which drops the shadow, drops the replication slot, deletes the checkpoint row, and runs the change from the start, "+
+			"or abandon the run without running the change with pg-sprite discard public.orders", v.Detail)
+	})
+
 	t.Run("a quiesced divergence names the fence as the hold to release", func(t *testing.T) {
 		divergence := &checksum.DivergenceError{Report: checksum.Report{Chunks: 1, Mismatches: []checksum.Mismatch{{}}}}
 		v, _ := copySwapRunVerdict(st, holdFence, divergence)
@@ -267,6 +283,8 @@ func TestCopySwapRunVerdict(t *testing.T) {
 		assert.Contains(t, v.Detail, "could not be abandoned")
 		assert.Contains(t, v.Detail, "start the run over")
 		assert.Contains(t, v.Detail, "takes the write fence off the source", "a quiesced run's hold is its fence")
+		assert.Contains(t, v.Detail, "(--restart billing.orders)", "the restart names the table")
+		assert.Contains(t, v.Detail, "pg-sprite discard billing.orders", "the discard finishes what the abandon began")
 		assert.NotContains(t, v.Detail, "resumes")
 		assert.False(t, v.Abandoned, "the same code as an abandoned run, told apart by the typed field")
 	})
@@ -488,18 +506,29 @@ func TestCopySwapRunVerdict(t *testing.T) {
 	// A resume refused for the slot's backlog is a refused verdict, not a
 	// stop. Its detail is built from the slot's figures the refusal
 	// carries and names the flags the CLI operator acts on, each remedy
-	// once, without the library's own remedy text.
-	t.Run("a resume refused for its slot's backlog names the ceiling to raise and the restart", func(t *testing.T) {
+	// once, without the library's own remedy text. The restart and the
+	// discard name the resolved table, the value each command takes; the
+	// refusal never leaves a cutover row, so the discard is always offered.
+	t.Run("a resume refused for its slot's backlog names the ceiling to raise, the restart, and the discard of its table", func(t *testing.T) {
+		orders, err := statement.ParseOne("ALTER TABLE public.orders ALTER COLUMN id TYPE bigint")
+		require.NoError(t, err)
 		refused := &schemachange.RefusalError{Cause: schemachange.CauseResumeSlotBacklog, Detail: "the library's account, with a SlotLagCeiling remedy"}
 		backlog := &schemachange.SlotBacklogError{Slot: "pgsprite_x", Unconfirmed: 200 << 20, Ceiling: 128 << 20}
-		v, err := copySwapRunVerdict(st, holdSlot, fmt.Errorf("run: %w: %w", refused, backlog))
+		v, err := copySwapRunVerdict(orders, holdSlot, fmt.Errorf("run: %w: %w", refused, backlog))
 		require.NoError(t, err)
 		assert.Equal(t, verdict.OutcomeRefused, v.Outcome)
 		assert.Equal(t, verdict.ClassEnvironmental, v.Class)
 		assert.Equal(t, verdict.Cause(schemachange.CauseResumeSlotBacklog), v.Cause)
 		assert.Equal(t, "slot pgsprite_x holds 209715200 bytes of WAL its stream has not confirmed, over the 134217728-byte slot-lag ceiling, "+
 			"so the resume was refused before its stream opened: no shadow row was cleared or copied and the slot confirmed nothing; "+
-			"the checkpoint row remains and its replication slot stays and pins WAL on the server: "+slotBacklogRemedy, v.Detail)
+			"the checkpoint row remains and its replication slot stays and pins WAL on the server: "+
+			"to resume, raise the slot-lag ceiling (--slot-lag-ceiling SIZE) with margin above the slot's unconfirmed WAL as pg_replication_slots reads it then, "+
+			"since the stopped slot keeps adding to it; "+
+			"the resume counts that ceiling against --free-disk beside the shadow, less the shadow already built and the WAL the slot already retains, so pass the free space the volume has now; "+
+			"or drop the slot by hand (pg_drop_replication_slot), which keeps the shadow and the checkpoint row, so the next run reconciles with a fresh slot instead of copying everything again; "+
+			"or start the run over with the restart acknowledgement (--restart public.orders), which drops the shadow, drops the replication slot, "+
+			"deletes the checkpoint row, and runs the change from the start, checked against --free-disk as a fresh run; "+
+			"or abandon the run without running the change with pg-sprite discard public.orders, which drops the shadow, the replication slot, and the checkpoint row", v.Detail)
 	})
 
 	// A later run refused while an earlier run's retained source stands
@@ -582,6 +611,67 @@ func TestCopySwapRunVerdict(t *testing.T) {
 		assert.True(t, strings.HasSuffix(v.Detail, "; the checkpoint row remains and the source stays fenced against writes until the run is started over or discarded"), v.Detail)
 	})
 
+	// A run refused over a catalog changed under its conversions goes on
+	// once the change is undone, so the detail names that resume before
+	// the two commands past the run, beside what the run leaves.
+	t.Run("a run refused on conversion drift names the resume, the leftovers, and the restart and discard commands", func(t *testing.T) {
+		refused := &schemachange.RefusalError{Cause: schemachange.CauseCopyConversionDrift, Detail: "the objects the conversion expressions resolve among have changed"}
+		v, err := copySwapRunVerdict(st, holdSlot, fmt.Errorf("run: %w; %w", refused, liveStanding))
+		require.NoError(t, err)
+		assert.Equal(t, verdict.Cause(schemachange.CauseCopyConversionDrift), v.Cause)
+		assert.Equal(t, refused.Error()+"; the run stopped and leaves shadow table public._pgsprite_c200_new, "+
+			"replication slot pgsprite_c200, which retains WAL on the server until it is dropped, publication pgsprite_c200, "+
+			"and the checkpoint row in phase verifying; "+
+			"to resume, undo the change to the functions, operators, types, or collations the conversion expressions name and run the same pg-sprite migrate command again, or "+
+			"start over by running the same pg-sprite migrate command with --restart public.c200, "+
+			"or abandon the run without running the change with pg-sprite discard public.c200", v.Detail)
+	})
+
+	// A resume refused on a changed shadow or a held slot names what the
+	// run leaves and the commands past it; a row-mismatch that names
+	// nothing, a row that is not this table's run, keeps the refusal's
+	// own account.
+	t.Run("a resume refused on a changed shadow or a held slot names the leftovers and the commands", func(t *testing.T) {
+		for _, cause := range []schemachange.RefusalCause{schemachange.CauseResumeRowMismatch, schemachange.CauseResumeSlotHeld} {
+			refused := &schemachange.RefusalError{Cause: cause, Detail: "the library's account"}
+			v, err := copySwapRunVerdict(st, holdSlot, fmt.Errorf("run: %w; %w", refused, liveStanding))
+			require.NoError(t, err)
+			assert.Equal(t, verdict.Cause(cause), v.Cause)
+			assert.Contains(t, v.Detail, "leaves shadow table public._pgsprite_c200_new, replication slot pgsprite_c200")
+			assert.Contains(t, v.Detail, "--restart public.c200")
+			assert.Contains(t, v.Detail, "pg-sprite discard public.c200")
+			assert.NotContains(t, v.Detail, "RunOptions")
+		}
+		refused := &schemachange.RefusalError{Cause: schemachange.CauseResumeRowMismatch, Detail: "checkpoint row names slot pgsprite_other"}
+		v, err := copySwapRunVerdict(st, holdSlot, fmt.Errorf("run: %w", refused))
+		require.NoError(t, err)
+		assert.Equal(t, "run: "+refused.Error(), v.Detail)
+	})
+
+	// A changed shadow cannot be resumed, so a run that blocked writes says
+	// its fence stands until the run is started over or discarded, not
+	// until a resume that the refusal rules out.
+	t.Run("a blocked-writes resume refused on a changed shadow offers no resume", func(t *testing.T) {
+		refused := &schemachange.RefusalError{Cause: schemachange.CauseResumeRowMismatch, Detail: "the library's account"}
+		fenced := &schemachange.StandingRunError{Schema: "public", Table: "c200", Shadow: "_pgsprite_c200_new", Hold: schemachange.HoldWriteFence, Phase: checkpoint.PhaseVerifying}
+		v, err := copySwapRunVerdict(st, holdFence, fmt.Errorf("run: %w; %w", refused, fenced))
+		require.NoError(t, err)
+		assert.True(t, strings.HasSuffix(v.Detail, "; the checkpoint row remains and the source stays fenced against writes until the run is started over or discarded"), v.Detail)
+	})
+
+	// A copy that meets drift while its checkpoint save also fails joins the
+	// two; the save's failure tells the reader the row may be behind what
+	// ran, so the detail keeps it beside the refusal's account, once, and
+	// leaves out the wrapper that only frames the two.
+	t.Run("a failure joined beside the refusal stays in the detail", func(t *testing.T) {
+		refused := &schemachange.RefusalError{Cause: schemachange.CauseCopyConversionDrift, Detail: "copy refused"}
+		saveErr := fmt.Errorf("save checkpoint row: %w", errors.New("connection reset"))
+		copyErr := fmt.Errorf("copy public.c200: %w", errors.Join(refused, saveErr))
+		v, err := copySwapRunVerdict(st, holdSlot, fmt.Errorf("run: %w; %w", copyErr, liveStanding))
+		require.NoError(t, err)
+		assert.Contains(t, v.Detail, refused.Error()+"; the stop also met: save checkpoint row: connection reset; the run stopped and leaves shadow table")
+	})
+
 	t.Run("a cancelled run is coded as cancelled by the caller", func(t *testing.T) {
 		v, _ := copySwapRunVerdict(st, holdSlot, fmt.Errorf("copy: %w", context.Canceled))
 		assert.Equal(t, string(executor.CodeCancelledByCaller), v.Code)
@@ -626,6 +716,12 @@ func TestCopySwapRunVerdict(t *testing.T) {
 				assert.Equal(t, verdict.CauseNone, v.Cause)
 			})
 		}
+
+		// A stream-behind stop under the cancellation keeps its own remedy,
+		// which names the table in both ways out.
+		v, _ := copySwapRunVerdict(st, holdSlot, errors.Join(lag, context.Canceled))
+		assert.Contains(t, v.Detail, "(--restart billing.orders)")
+		assert.Contains(t, v.Detail, "pg-sprite discard billing.orders, which drops the shadow")
 	})
 
 	t.Run("a breach of the shadow's invariants is coded as an invariant violation", func(t *testing.T) {
@@ -756,7 +852,7 @@ func TestCopySwapStoppedRemedyForAHeldTableLock(t *testing.T) {
 		Holder: dbconn.TableLockHolder{PID: 4242, ApplicationName: "pg-sprite"},
 	}
 
-	remedy := copySwapStoppedRemedy(holdSlot, fmt.Errorf("migrate: %w", held))
+	remedy := copySwapStoppedRemedy("billing.orders", holdSlot, fmt.Errorf("migrate: %w", held))
 	assert.Equal(t, heldTableLockRemedy(held.Holder), remedy)
 	assert.Contains(t, remedy, "nothing was created or changed")
 	assert.Contains(t, remedy, "backend 4242")
@@ -764,11 +860,11 @@ func TestCopySwapStoppedRemedyForAHeldTableLock(t *testing.T) {
 	assert.NotContains(t, remedy, "resumes from the row")
 	assert.NotContains(t, remedy, "replication slot")
 
-	unnamed := copySwapStoppedRemedy(holdNone, &dbconn.TableLockHeldError{Schema: "billing", Table: "orders"})
+	unnamed := copySwapStoppedRemedy("billing.orders", holdNone, &dbconn.TableLockHeldError{Schema: "billing", Table: "orders"})
 	assert.Contains(t, unnamed, "once the holder has ended")
 	assert.NotContains(t, unnamed, "starts from the beginning")
 
-	breach := copySwapStoppedRemedy(holdSlot, fmt.Errorf("%w (LK-1): %w", checkpoint.ErrInvariantViolation, held))
+	breach := copySwapStoppedRemedy("billing.orders", holdSlot, fmt.Errorf("%w (LK-1): %w", checkpoint.ErrInvariantViolation, held))
 	assert.Contains(t, breach, "resumes from the row")
 	assert.NotContains(t, breach, "nothing was created or changed")
 }

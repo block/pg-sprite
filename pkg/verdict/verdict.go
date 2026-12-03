@@ -744,7 +744,9 @@ type Verdict struct {
 	// data-fault verdict that carries FailedStep is a native concurrent
 	// index build that failed on the rows, not a copy-and-swap run: there
 	// is no run to abandon or restart, and the build's invalid index is
-	// the leftover Detail names. It is the field automation branches on;
+	// the leftover Detail names. A data-fault verdict that carries
+	// PartitionedIndexFault is a partitioned table's index build, not a
+	// copy-and-swap run either. It is the field automation branches on;
 	// Detail says the same for a reader.
 	// False for every other verdict, including a refusal: a run whose lock
 	// session is lost after its discard finished comes back as the
@@ -752,6 +754,13 @@ type Verdict struct {
 	// so. On RunDesired it is set on the failed entry of
 	// DesiredResult.Verdicts, not on the aggregate.
 	Abandoned bool `json:"abandoned,omitempty"`
+	// PartitionedIndexFault is set on a failed data-fault verdict of a
+	// partitioned table's index build that stopped on one partition's rows:
+	// the partition and the invalid index the build left there. It is the
+	// field automation branches on to send the verdict to "correct the
+	// rows, then run the same statement again" rather than to a restart;
+	// Detail says the same for a reader. Nil for every other verdict.
+	PartitionedIndexFault *PartitionedIndexFault `json:"partitioned_index_fault,omitempty"`
 	// SaferIdiom is a native alternative to the refused statement, when one
 	// exists (e.g. CREATE INDEX CONCURRENTLY, ADD CONSTRAINT ... NOT VALID).
 	SaferIdiom string `json:"safer_idiom,omitempty"`
