@@ -34,5 +34,10 @@ var (
 	ErrPartitionedForeignKeyViolation = errors.New("rows of the partition violate the foreign key")
 )
 
-// sqlstateForeignKeyViolation is the server's foreign_key_violation.
-const sqlstateForeignKeyViolation = "23503"
+const (
+	// sqlstateForeignKeyViolation is the server's foreign_key_violation.
+	sqlstateForeignKeyViolation = "23503"
+	// sqlstateDeadlockDetected is the server's deadlock_detected, raised in
+	// the transaction it cancels to break a deadlock.
+	sqlstateDeadlockDetected = "40P01"
+)

@@ -1,0 +1,11 @@
+#!/bin/bash
+#
+# Stand-in lsof for scripts/lint-fix_test.sh. Asked with -t for the lock file
+# golangci-lint takes ($TMPDIR/golangci-lint.lock), it prints the pids in
+# $FAKE_DIR/lock-pids, one per line, as lsof does; any other path has no
+# holders.
+
+if [ "$1" = "-t" ] && [ "$2" = "${TMPDIR%/}/golangci-lint.lock" ] && [ -f "$FAKE_DIR/lock-pids" ]; then
+	cat "$FAKE_DIR/lock-pids"
+fi
+exit 0

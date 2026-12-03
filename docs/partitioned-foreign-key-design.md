@@ -15,12 +15,37 @@ instead of creating and validating one. `executor.AddPartitionedForeignKey` buil
    leaf has exactly one validated, unattached foreign key of the definition (the one step 1
    recorded), run the plain `ADD CONSTRAINT <name> FOREIGN KEY ...`, and read back that every
    leaf's foreign key now has `conparentid` set to the parent's under its recorded OID. Any other
-   outcome rolls the transaction back.
+   outcome rolls the transaction back. The proof and the read-back each read every leaf in a
+   fixed number of statements (the leaves' OIDs passed as one array), so the number of
+   statements, and of round trips, under the locks does not grow with the number of partitions;
+   the locks themselves and each read still cover every partition
+   (`TestAddPartitionedForeignKeyParentStepRoundTrips`).
 
 The derived leaf name is the parent constraint's name, `_p`, and the leaf's OID, cut with a digest
 when it would pass the identifier limit (the partitioned index build's derivation). A rerun reads
 each leaf and resumes: a validated matching foreign key under any name is reused, a `NOT VALID`
 one is validated, and nothing is added twice.
+
+## A deadlock in the parent's step
+
+The parent's step takes the tree's `SHARE ROW EXCLUSIVE` first, then the referenced table's
+`SHARE ROW EXCLUSIVE`, and its `ADD FOREIGN KEY` then asks for the referenced table's
+`ACCESS EXCLUSIVE`, the order the server's own statement takes them. A transaction that holds a
+lock on the referenced table and then writes the partitioned table takes them the other way
+round: the step waits for it on the referenced table, it waits behind the tree's lock, and the
+server breaks the cycle. A writer of the referenced table holds `ROW EXCLUSIVE`, which the
+step's `SHARE ROW EXCLUSIVE` already waits for; a reader holds `ACCESS SHARE`, which only the
+`ADD`'s `ACCESS EXCLUSIVE` waits for. When the server cancels the step (SQLSTATE 40P01), the build returns
+`executor.ErrPartitionedForeignKeyDeadlocked`, code `partitioned-foreign-key-deadlocked`, which
+is not permanent: the step's transaction rolled back, so the parent has no foreign key and every
+leaf keeps its validated one, and a rerun finds each leaf done and adopts them all
+(`TestAddPartitionedForeignKeyParentStepDeadlock`). The build does not retry by itself: the
+other transaction is the application's, and only a rerun after it ends gets past it.
+
+Only the parent's step carries this code. A leaf step takes the leaf's `SHARE ROW EXCLUSIVE` and
+then the referenced table's, so a transaction that writes the referenced table and then that leaf
+can deadlock with it too. That stop is `execution-failed`; its transaction also rolled back, and a
+rerun resumes at that leaf, keeping every leaf already done.
 
 ## Resume decision on one leaf
 

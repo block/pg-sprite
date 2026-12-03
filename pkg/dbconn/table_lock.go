@@ -26,8 +26,10 @@ const TableLockClassID int32 = 0x70677370
 // table "schema.t" render differently — and it is the form an operator can
 // paste into a runbook query. hashtext is a property of the server rather
 // than of the string, so the key is reproducible only by asking the same
-// server, which is why it is never derived client-side.
-const tableLockObjIDSQL = "hashtext(quote_ident($1) || '.' || quote_ident($2))"
+// server, which is why it is never derived client-side. LookupTableLockHolder
+// runs it on a caller's connection, whose search_path pg-sprite did not set,
+// so every function and operator is spelled through pg_catalog (CO-9).
+const tableLockObjIDSQL = "pg_catalog.hashtext(pg_catalog.quote_ident($1) OPERATOR(pg_catalog.||) '.' OPERATOR(pg_catalog.||) pg_catalog.quote_ident($2))"
 
 // ErrInvariantViolation is returned when a dbconn proof cannot be constructed safely.
 var ErrInvariantViolation = errors.New("invariant violation")
@@ -258,6 +260,37 @@ func LookupTableLockHolder(ctx context.Context, conn AdvisoryLockHolder, schema,
 	return lookupTableLockHolder(ctx, conn, TableLockKey{ClassID: TableLockClassID, ObjID: objID})
 }
 
+// tableLockHolderSQL reads the session granted the advisory lock ($1
+// objsubid, $2 classid, $3 objid, as advisoryLockRef holds them) in the
+// connection's own database. It runs on whatever connection confirms the
+// lock — Confirm's is a working transaction on the caller's pool, whose
+// search_path pg-sprite did not set — so every relation, function, cast,
+// and operator is spelled through pg_catalog, which it resolves whatever
+// that path lists ahead of pg_catalog (CO-9). The checkpoint store's integration
+// test runs it under a lookalike text =; the other spellings are pinned by
+// TestAdvisoryLockReadsQualifyEveryRelationFunctionCastAndOperator.
+//
+// INV: LK-1 — the database predicate is what makes a confirmation from a
+// working connection mean "held in the database this transaction writes
+// to": without it, a lock session dialled into another database of the
+// same server would confirm the lock it holds there. The granted predicate
+// keeps a session queued in pg_advisory_lock on the key, which pg_locks
+// lists with granted = false, from being read as the holder
+// (TestTableLockConfirmIgnoresASessionWaitingForTheKey).
+// INV: CO-9
+const tableLockHolderSQL = `SELECT l.pid, COALESCE(a.application_name, ''), a.backend_start, COALESCE(a.state, '')
+	  FROM pg_catalog.pg_locks l
+	  LEFT JOIN pg_catalog.pg_stat_activity a ON a.pid OPERATOR(pg_catalog.=) l.pid
+	 WHERE l.locktype OPERATOR(pg_catalog.=) 'advisory'
+	   AND l.granted
+	   AND l.database OPERATOR(pg_catalog.=) (SELECT d.oid FROM pg_catalog.pg_database d
+	                                           WHERE d.datname OPERATOR(pg_catalog.=) pg_catalog.current_database())
+	   AND l.objsubid OPERATOR(pg_catalog.=) $1
+	   AND l.classid::pg_catalog.int8 OPERATOR(pg_catalog.=) $2
+	   AND l.objid::pg_catalog.int8 OPERATOR(pg_catalog.=) $3
+	 ORDER BY l.pid
+	 LIMIT 1`
+
 // lookupTableLockHolder reads the holder of key from pg_locks on conn's
 // connection, scoped to conn's own database. pg_locks is cluster-wide and
 // an advisory lock is per database, so the same key may be granted in
@@ -265,28 +298,9 @@ func LookupTableLockHolder(ctx context.Context, conn AdvisoryLockHolder, schema,
 // conn is connected to is the lock on this table.
 func lookupTableLockHolder(ctx context.Context, conn AdvisoryLockHolder, key TableLockKey) (holder TableLockHolder, found bool, err error) {
 	ref := pairAdvisoryLock(key)
-	// INV: LK-1 — the database predicate is what makes a confirmation from
-	// a working connection mean "held in the database this transaction
-	// writes to": without it, a lock session dialled into another database
-	// of the same server would confirm the lock it holds there. The granted
-	// predicate keeps a session queued in pg_advisory_lock on the key, which
-	// pg_locks lists with granted = false, from being read as the holder
-	// (TestTableLockConfirmIgnoresASessionWaitingForTheKey).
-	const query = `SELECT l.pid, COALESCE(a.application_name, ''), a.backend_start, COALESCE(a.state, '')
-		  FROM pg_catalog.pg_locks l
-		  LEFT JOIN pg_catalog.pg_stat_activity a ON a.pid = l.pid
-		 WHERE l.locktype = 'advisory'
-		   AND l.granted
-		   AND l.database = (SELECT d.oid FROM pg_catalog.pg_database d
-		                      WHERE d.datname = pg_catalog.current_database())
-		   AND l.objsubid = $1
-		   AND l.classid::bigint = $2
-		   AND l.objid::bigint = $3
-		 ORDER BY l.pid
-		 LIMIT 1`
 	var pid int32
 	var backendStart *time.Time
-	err = conn.QueryRow(ctx, query, ref.objsubid, ref.classID, ref.objID).Scan(&pid, &holder.ApplicationName, &backendStart, &holder.State)
+	err = conn.QueryRow(ctx, tableLockHolderSQL, ref.objsubid, ref.classID, ref.objID).Scan(&pid, &holder.ApplicationName, &backendStart, &holder.State)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return TableLockHolder{}, false, nil
 	}

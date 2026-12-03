@@ -19,6 +19,7 @@ points here.
 - [Execution-mode verdicts and direct execution](#execution-mode-verdicts-and-direct-execution)
 - [Stopping, resuming, and starting over](#stopping-resuming-and-starting-over)
 - [The engine's own tables in a host's table listing](#the-engines-own-tables-in-a-hosts-table-listing)
+- [The engine's own CHECK constraints an online attach adds](#the-engines-own-check-constraints-an-online-attach-adds)
 - [Design constraints the integration imposes](#design-constraints-the-integration-imposes)
 
 ## Overview
@@ -80,7 +81,7 @@ the integration phase starts; they drift.)
 | `engine.Engine` method | `pg-sprite` implementation |
 | --- | --- |
 | `Name()` | a stable identifier, e.g. `"pg-sprite"` |
-| `Plan` | run parse → declarative diff when applicable → classify → route — exported as `diffplan.Plan` in [`pkg/diffplan`](../pkg/diffplan/diffplan.go) (parse via `statement.ParseDesired`, connect via `dbconn.NewPool`, inputs named by `diffplan.Request{Schema, Desired}`); return a `PlanResult` whose `SchemaChange.TableChanges` are `engine.TableChange{Table, Operation (statement.StatementType), DDL, IsUnsafe, UnsafeReason, ExecutionMode, ModeReason}`; map a **not native-safe** refusal to `engine.ExecutionModeBlocked` with the refusal reason as `ModeReason` (see [execution-mode verdicts](#execution-mode-verdicts-and-direct-execution)). `diffplan.Plan` routes a foreign key on a partitioned table to `partitioned-foreign-key-build` from its text alone; for the preview to match the apply, call `migrate.AdmitPlanPartitionedForeignKeys` on the report and map a refused result to the blocked mode, as `migrate --desired --dry-run` does. Likewise call `migrate.AdmitPlanCopySwapRoute` with the `Options` the apply will take: a plan that routes a statement to copy-and-swap while `CopySwap.Enabled` is unset is refused whole at apply (`copy-and-swap-not-enabled`), and the preview must say so rather than report `execute` (`migrate.AdmitCopySwapRoute` is the same check for one imperative statement). To preview the apply's admission in full, call `migrate.AdmitPlanCopySwapPreflight` instead: it asks that gate and then runs the route's preflight once against the live table under those `Options`, as the apply's admission does, writing nothing, so a table shape, privilege, server, or free disk the route refuses ends the preview in the apply's whole-plan refusal. Unlike `AdmitPlanCopySwapRoute` it reads the live table, so hand it a pool on the role the apply will run as: the privilege check is about that pool's role, and a read-only plan-time role is refused where the apply's would not be. The checks of `CopySwap.Connection`, of whether the pool's sessions can read when they started, and of the pool's size stay the apply's. A pass is not a promise: the apply reads the preflight again for each copy-and-swap statement when it reaches it. A preflight that cannot finish returns an error beside the apply's failed result, which carries the plan and says nothing was executed; map it to "could not preview", never to admitted. For a table a copy-and-swap run is stopped on, the call reads the leftover shadow table's size, which waits up to the pool's `lock_timeout` for a session altering that shadow. A preview of one imperative statement that should end where the run ends calls the checks in the run's order, each with the `Options` the run will take: `migrate.CheckCopySwapAcknowledgements` (an error, as the run returns one, when `--restart` or `--block-writes` names another table or a restart meets a statement the route would not run), `migrate.AdmitStoppedRun`, `migrate.AdmitDestructive`, `migrate.AdmitCopySwapRoute`, and then `migrate.AdmitCopySwapPreflight`, which runs the route's own read-only preflight (privileges, the table's shape with the environment preview beside a shape refusal, logical decoding for a live run, and the free disk declared in `CopySwap.FreeDiskBytes`) and returns the refusal the run gives |
+| `Plan` | run parse → declarative diff when applicable → classify → route — exported as `diffplan.Plan` in [`pkg/diffplan`](../pkg/diffplan/diffplan.go) (parse via `statement.ParseDesired`, connect via `dbconn.NewPool`, inputs named by `diffplan.Request{Schema, Desired}`); return a `PlanResult` whose `SchemaChange.TableChanges` are `engine.TableChange{Table, Operation (statement.StatementType), DDL, IsUnsafe, UnsafeReason, ExecutionMode, ModeReason}`; map a **not native-safe** refusal to `engine.ExecutionModeBlocked` with the refusal reason as `ModeReason` (see [execution-mode verdicts](#execution-mode-verdicts-and-direct-execution)). `diffplan.Plan` routes a foreign key on a partitioned table to `partitioned-foreign-key-build` from its text alone; for the preview to match the apply, call `migrate.AdmitPlanPartitionedForeignKeys` on the report and map a refused result to the blocked mode, as `migrate --desired --dry-run` does. Likewise call `migrate.AdmitPlanCopySwapRoute` with the `Options` the apply will take: a plan that routes a statement to copy-and-swap while `CopySwap.Enabled` is unset is refused whole at apply (`copy-and-swap-not-enabled`), and the preview must say so rather than report `execute` (`migrate.AdmitCopySwapRoute` is the same check for one imperative statement). To preview the apply's admission in full, call `migrate.AdmitPlanCopySwapPreflight` instead: it asks that gate and then runs the route's preflight once against the live table under those `Options`, as the apply's admission does, writing nothing, so a table shape, privilege, server, or free disk the route refuses ends the preview in the apply's whole-plan refusal. Unlike `AdmitPlanCopySwapRoute` it reads the live table, so hand it a pool on the role the apply will run as: the privilege check is about that pool's role, and a read-only plan-time role is refused where the apply's would not be. The checks of `CopySwap.Connection`, of whether the pool's sessions can read when they started, and of the pool's size stay the apply's. A pass is not a promise: the apply reads the preflight again for each copy-and-swap statement when it reaches it. A preflight that cannot finish returns an error beside the apply's failed result, which carries the plan and says nothing was executed; map it to "could not preview", never to admitted. For a table a copy-and-swap run is stopped on, the call reads the leftover shadow table's size, which waits up to the pool's `lock_timeout` for a session altering that shadow. A preview of one imperative statement that should end where the run ends calls the checks in the run's order, each with the `Options` the run will take: `migrate.CheckCopySwapAcknowledgements` (an error, as the run returns one, when `--restart` or `--block-writes` names another table or a restart meets a statement the route would not run), `migrate.AdmitAllowDestructiveAck` and then `migrate.AdmitAcceptDefaultWriteWindow` when either acknowledgement is set (an error when it names another table; an index rename and an enum statement pass the second), `migrate.AdmitStoppedRun`, `migrate.AdmitDestructive`, `migrate.AdmitCopySwapRoute`, and then `migrate.AdmitCopySwapPreflight`, which runs the route's own read-only preflight (privileges, the table's shape with the environment preview beside a shape refusal, logical decoding for a live run, and the free disk declared in `CopySwap.FreeDiskBytes`) and returns the refusal the run gives |
 | `Apply` | start the native executor asynchronously and return immediately — the synchronous core is exported as `migrate.Run` in [`pkg/migrate`](../pkg/migrate/migrate.go) (parse via `statement.ParseOne`, gate via `migrate.Gate` before dialing unless `migrate.GateReadsCatalog` names the statement — a single-index `DROP INDEX`, whose refusal `Run` or `migrate.GateWithCatalog` completes from the index's kind —; connect via `dbconn.NewPool`, policy via `migrate.DefaultOptions` tuned per table): one statement in, one `verdict.Verdict` out, with a three-shape contract — refusal (verdict, nil error), execution failure (failed verdict carrying the stable code and the committed prefix, plus the operational error), or an error with a zero verdict (stopped before executing). `Run` re-resolves the routing decision at execution time, so the adapter never trusts the stored plan-time verdict (see [execution-mode verdicts](#execution-mode-verdicts-and-direct-execution)). For the declarative flow the adapter does not iterate the plan itself: `migrate.RunDesired` takes the parsed desired schema, re-derives the convergence plan, and runs every planned statement back through `Run` — returning per-statement verdicts with committed-prefix semantics ([execution-model.md](execution-model.md)) — so plan-vs-execute drift and per-statement re-gating stay inside the engine, and the adapter can pin the reviewed plan with `ExpectedFingerprint` |
 | `Progress` | per-table rows-copied / total / percent / ETA / checksum state |
 | `Stop` / `Start` | checkpoint and resume (slot + copy + applier watermark). `Start` reads the row back through `checkpoint.Store.Inspect`, hands a non-terminal row to `schemachange.InspectResume`, and on `ResumeReconcile` runs `schemachange.Reconciler.Reconcile` before any stream reopens; the slot a reconcile returns in `Reconciled.Slot` is open and the adapter closes it. A reconcile that fails leaves the row in `reconciling`, which `InspectResume` answers as reconcile again, so repeating it is safe. How to classify each refusal is in [the resume path's refusals](#routing-the-resume-paths-refusals) |
@@ -156,10 +157,9 @@ implementation time):
   would ask for less than the run will have. The call writes nothing, so it is safe before
   the first write; it may wait under its context on a lock on the shadow while it measures
   it. Measure the free disk right before the call: a target checked at plan time is a
-  forecast, and the apply checks again. The slot headroom check still asks a resume for one
-  free replication slot, though a resume reuses the slot it holds; with
-  `max_replication_slots` fully used, the stopped run's slot included, a resume is refused as
-  `copy-and-swap-slot-headroom`. Do not rebuild that chain by hand. How to classify each
+  forecast, and the apply checks again. A resume whose own slot still stands is asked for no
+  free replication slot, since it reopens the stream on that slot or, in a reconcile, drops it
+  before it creates the replacement. Do not rebuild that chain by hand. How to classify each
   refusal of these checks is in
   [refusal-classes.md](refusal-classes.md#copy-and-swap-refused-keyed-on-copyswaprefusalcause).
   A shape refusal is a `*preflight.UnsupportedCopySwapShapeError`; its `Cause` is the first
@@ -448,7 +448,7 @@ that tests the sentinel first would send an operator-dropped shadow or a held sl
 | `resume-row-cutover` | The row says a swap began and nothing says how it ended; neither a clean resume nor a reconcile may touch the slot or the shadow until that is known. The refusal is answered before the slot is read, so it says nothing about whether the slot survived | Call `InspectSwapped` first; a committed swap continues from `DropOldTable`. A rolled-back swap (`ErrNotSwapped`) is a run still catching up: write the row back to `catching_up` and call `InspectResume` again — it answers clean when the slot is intact, and reconcile when the slot was lost during the cutover window, in which case `Reconcile` repairs the gap before the cutover is retried |
 | `restart-swap-committed` (from `Runner`, with `RunOptions.Restart`, and from `Runner.Discard`) | A run asked to start over, or a discard, met a `cutover` row whose swap the catalog shows committed: the shadow already bears the source's name, so there is nothing to discard and the change is past the point of starting over. Nothing is written | Run the same statement without the restart; `InspectSwapped` answers that the swap committed and the run finishes from `DropOldTable` — drops the slot of a live run, drops or keeps the retained source, writes the row `done` |
 | `finish-admission-stale` (from `Runner`) | The target was admitted only to finish a committed swap, with no disk space asked, and the row the run found under its lock asks for more: none, a `done` row, a row a restart discards, or a row whose swap has not committed. Nothing is written | Call `CheckCopySwap` again, which measures the row as it is now, and run on the new target |
-| `resume-row-mismatch` | The row is for another table, names another slot, or (in `Reconcile` and `Runner`) carries another statement's shadow name, fingerprints, or shadow proof (a row whose shadow fingerprint matches and whose source alone changed, or was dropped and created again, is `resume-source-changed` instead, from `Reconcile` and `Runner` alike); from `Runner` also a row whose recorded statement is not the one `Run` was given, compared as parsed, or a row that records no statement | Configuration or operator action: the target and the row disagree; retrying cannot succeed. A caller that means a second, different change on the same table deletes the row (`Store.Delete`) — and drops the shadow and the fence — first |
+| `resume-row-mismatch` | The row is for another table, names another slot, or (in `Reconcile` and `Runner`) carries another statement's shadow name, fingerprints, or shadow proof (a row whose shadow fingerprint matches and whose source alone changed, or was dropped and created again, is `resume-source-changed` instead, from `Reconcile` and `Runner` alike); from `Runner` also a row whose recorded statement is not the one `Run` was given, compared as parsed, or a row that records no statement | Configuration or operator action: the target and the row disagree; retrying cannot succeed. A caller that means a second, different change on the same table deletes the row (`Store.Delete`) — and drops the shadow and the fence — first. When the row names the shadow under the derived name and that shadow changed since the build, the refusal also wraps a `*schemachange.StandingRunError` naming what the stopped run leaves, which `RunOptions.Restart` or `Runner.Discard` (`--restart SCHEMA.TABLE`, `pg-sprite discard SCHEMA.TABLE`) drops |
 | `resume-source-changed` (from `Runner` and `Reconcile`) | The row still describes the shadow under its name, but the source changed since the build — dropped and created again under its name, or a column, constraint, index, storage parameter, or column-owned sequence, or the owner, grants, policies, comment, or other metadata the swap carries — by something other than the engine, so the run cannot resume. Nothing is written; the refusal wraps a `*schemachange.StandingRunError` (`errors.As`) naming the shadow, its `Hold` (`replication-slot`, with the slot and publication, or `write-fence`), and the row's phase | Operator decision, no retry: start over with `RunOptions.Restart` (`CopySwapOptions.Restart`, `--restart SCHEMA.TABLE`), which builds a fresh shadow from the source as it is now and keeps the change made by hand, or abandon the run with `Runner.Discard` (`pg-sprite discard SCHEMA.TABLE`). A slot retains WAL until one of them runs. A run the cutover gate stopped on `cutover-schema-drift` or `cutover-fidelity-drift` carries the same `StandingRunError` and the same remedy |
 | `shadow-statement-target` (from `Runner`, on resume) | The statement `Run` was given names another table than the proven target, caught before the row's statement is compared with it | Configuration: the statement and the target disagree; retrying cannot succeed |
 | `resume-row-decoding` (from `Runner`) | The row is one neither kind of run writes: it names a slot without a publication or a publication without a slot, or names neither and is in `catching_up` or `reconciling` | Operator action on the row; retrying cannot succeed. A row the other kind of run wrote is `resume-mode-mismatch` |
@@ -456,8 +456,9 @@ that tests the sentinel first would send an operator-dropped shadow or a held sl
 | `shadow-unrecorded` (from `Runner`) | A relation bears the target's derived shadow name and no row records a run for the target | `DropShadow` the leftover and run again, or run again with `RunOptions.Restart`, which drops it under the run's lock first; a relation the engine did not make is an operator's to rename |
 | `resume-shadow-gone` (from `Runner`) | The row's swap has not committed (any phase from `copying` to a `cutover` whose swap rolled back) and it records a shadow under which no relation stands; `ErrShadowNotFound` is reachable through the refusal, and nothing was written | Run the statement again with a restart (`--restart`, `RunOptions.Restart`), which discards the row, its slot or fence, and starts over; or, to end the change without running it, `pg-sprite discard SCHEMA.TABLE` (`Runner.Discard`, [below](#discarding-without-running-the-change)), which drops the same. By hand, a row of a run that blocked writes: `Store.Delete` the row and run again; the next run builds a fresh shadow, and the source stays fenced until `DropWriteFence` or that run's swap. Live row (it names a slot): `decode.DropSlot` the row's slot, then `Store.Delete` the row, and run again; the slot retains WAL until it is dropped, and a run started while it stands fails creating its own. A live source has no fence |
 | `resume-slot-foreign` | The slot of the derived name is physical or another database's; the engine may neither decode from it nor drop it | Operator action on the slot; retrying cannot succeed while it is there |
-| `resume-slot-held` | The engine's own slot is held by another backend — a previous run still draining, a lost host's stream the server has not ended yet, or a tool reading it | Wait and inspect again: match a `refused` verdict whose `Cause` is `verdict.Cause(schemachange.CauseResumeSlotHeld)`, never its text, and call again with a bounded backoff, for longer than the server's `wal_sender_timeout` (60 seconds by default); a holder that never lets go is an operator action |
-| `resume-slot-backlog` (from `Runner`) | The engine's own slot is free but already holds more WAL its stream has not confirmed than the run's `SlotLagCeiling` — what a `stream-behind` stop leaves — so the catch-up's first cycle is expected to stop the resume before the stream reads through it. Read before the stream opens or the copy restarts, so no shadow row was cleared or copied and the slot confirmed nothing (a `cutover` row whose swap rolled back is first written back to `catching_up`); judged on the slot as it stands at the resume, so a resume admitted just under the ceiling can still stop `stream-behind`. The refusal wraps a `*schemachange.SlotBacklogError` (`errors.As`) carrying `Slot`, `Unconfirmed`, and `Ceiling` in bytes | Retry `Run` with a `SlotLagCeiling` above the backlog, `SlotBacklogError.Unconfirmed` as a floor, and room on the volume for it (`migrate.CopySwapOptions.SlotLagCeilingBytes`, `--slot-lag-ceiling SIZE`; the resume's disk check discounts the WAL the slot already holds), or start over with `RunOptions.Restart`, which drops the slot; retrying under the same ceiling cannot succeed |
+| `resume-slot-held` | The engine's own slot is held by another backend — a previous run still draining, a lost host's stream the server has not ended yet, or a tool reading it | Wait and inspect again: match a `refused` verdict whose `Cause` is `verdict.Cause(schemachange.CauseResumeSlotHeld)`, never its text, and call again with a bounded backoff, for longer than the server's `wal_sender_timeout` (60 seconds by default); a holder that never lets go is an operator action. Read `wal_sender_timeout` from the target once (`SHOW wal_sender_timeout`) to set that bound. When it is `0`, the server does not end a lost host's stream on a timer, only once the connection is found dead, which can take hours, so pick a bound of your own: the load proof's cleanup waits as if it were the 60-second default, plus 30 seconds. Only once the host that ran it is known to be gone does an operator end a holder still connected at that bound ([replication-slots.md](replication-slots.md#free-the-wal-resume-drop-the-slot-or-start-over)). From `Runner` the refusal also wraps a `*schemachange.StandingRunError` naming the shadow, slot, and row the stopped run leaves meanwhile |
+| `resume-slot-backlog` (from `Runner`) | The engine's own slot is free but already holds more WAL its stream has not confirmed than the run's `SlotLagCeiling` — what a `stream-behind` stop leaves — so the catch-up's first cycle is expected to stop the resume before the stream reads through it. Read before the stream opens or the copy restarts, so no shadow row was cleared or copied and the slot confirmed nothing (a `cutover` row whose swap rolled back is first written back to `catching_up`); judged on the slot as it stands at the resume, so a resume admitted just under the ceiling can still stop `stream-behind`. The refusal wraps a `*schemachange.SlotBacklogError` (`errors.As`) carrying `Slot`, `Unconfirmed`, and `Ceiling` in bytes, beside a `*schemachange.StandingRunError` naming the shadow, slot, and row the stopped run leaves | Retry `Run` with a `SlotLagCeiling` above the backlog, `SlotBacklogError.Unconfirmed` as a floor, and room on the volume for it (`migrate.CopySwapOptions.SlotLagCeilingBytes`, `--slot-lag-ceiling SIZE`; the resume's disk check discounts the WAL the slot already holds), or start over with `RunOptions.Restart`, which drops the slot; retrying under the same ceiling cannot succeed |
+| `copy-conversion-drift` (from `Runner`) | The functions, operators, types, or collations the shadow's `USING` conversion expressions name are no longer the ones the build digested ([CO-9](invariants.md#co-9--decision-reads-resolve-to-the-real-catalog)), noticed on resume or mid-run by the copy, the verification, or the catch-up. The refusal is not a data fault, so the row stays at its last save, and the refusal also wraps a `*schemachange.StandingRunError` naming the shadow, the slot and publication or the write fence, and the row the stopped run leaves | Undo the catalog change and run the same statement again, which resumes from the row; or start over with `RunOptions.Restart`, which builds the shadow against the catalog as it now is, or abandon the run with `Runner.Discard`; retrying with the catalog unchanged cannot succeed |
 | `cutover-relation-replaced` (from `Reconcile`) | The source or the shadow is no longer the relation the build recorded, read before the reconcile wrote anything | Stop; the table under the names is not the one this run proved — operator action |
 
 `Runner` also ends with errors that are not refusals but still route differently; each leaves
@@ -552,10 +553,9 @@ the pool besides; an importer running many tables from one process sizes for bot
   the engine's reads. `checkpoint.NewStore` accepts any `*pgxpool.Pool`. On a pool built another
   way, these reads spell every relation, function, cast, and operator through `pg_catalog`, so
   they hold whatever its `search_path`: `Store.Ensure`, `Store.Load`, the reaper, the slot
-  lock, `decode.MarkWAL`, `applier.ReadSnapshot`, and the catch-up's position read. `Store.Save`
-  and `Store.Delete` qualify their own statements, but first confirm the table lock through a
-  `pkg/dbconn` read whose comparisons are not qualified yet, so a lookalike `=` on that path makes
-  them refuse rather than write. Such a pool also brings its own timeouts or runs without them.
+  lock, `decode.MarkWAL`, `applier.ReadSnapshot`, the catch-up's position read, `Store.Save` and
+  `Store.Delete` with the table lock confirmation they run first, and
+  `dbconn.LookupTableLockHolder`. Such a pool also brings its own timeouts or runs without them.
 
 ### What `Runner.Run` returns
 
@@ -862,7 +862,7 @@ so "what persists" below is also what the rerun builds on. Route each outcome by
 | `partitioned-index-unsettled` | everything finished | yes, after a wait | Partitions kept appearing faster than the build covered them. Retry the same statement; if it repeats, involve an operator to stop whatever is creating partitions |
 | `invariant-violation` | whatever was finished; nothing on a table that was swapped in | no | The build refused to act on what it could not prove, and an adapter treats every case the same way: stop and surface the error to an operator, who reads its text (the text is for the operator, not for routing). The cases are: a table, partition, or index changed under the build while it ran (ST-7); a concurrent build landed on a replacement table, and its index is left in place and named, because the build cannot prove the index is its own; a partition was detached, renamed, or replaced after its index was built, and the error gives the last-known names of the index and the partition; the `dbconn.Config` and the pool reach different databases or servers, caught before any step (LK-1); the lock session dropped mid-run (LK-1), which also matches `errors.Is(err, dbconn.ErrTableLockLost)`, and the interrupted step can leave an invalid index or a commit whose outcome is unknown, which the rerun removes or reads under its own proof; or the catalog holds what the build does not recognize, such as an invalid attached partition index. The operator inspects the catalog (the parent's index and its partitions), repairs or fixes the wiring, re-plans, and reruns |
 | `invalid-index-*` | the invalid index | per the [invalid-index table](#invalid-index-outcomes-of-a-concurrent-index-build) | A partition's concurrent build left an invalid index. A rerun removes a leftover it proves abandoned and builds again, so there is no separate recovery call; the codes that say no (`invalid-index-build-in-flight`, `invalid-index-other-table`, `invalid-index-not-droppable`, `invalid-index-unproven`) route as in that table |
-| `data-fault` | the parent's invalid index, the partition indexes built before the stop, and the failed partition's invalid index | with `resumable: true`, yes once the rows are corrected; with `resumable: false`, inspect the index first; never `--restart` | A partition's rows broke the index (duplicate values under a unique index, or an index expression raising on a row). `migrate.Run`'s failed verdict carries `partitioned_index_fault`: `index` and `partition` name the invalid index and the partition it sits on, and `resumable: true` says the rerun drops that index itself and resumes. Correct the partition's rows, then run the same statement again. With `resumable: false` the run could not prove the index its own and names no partition: inspect it first ([runbook](invalid-index-recovery.md#a-build-that-failed-on-its-rows-data-fault)) |
+| `data-fault` | a unique build: nothing (`unwound: true`), or the indexes `remaining` names; any other build: the parent's invalid index, the partition indexes built before the stop, and the failed partition's invalid index | with `resumable: true`, yes once the rows are corrected; with `resumable: false`, inspect the index first; never `--restart` | A partition's rows broke the index (duplicate values under a unique index, or an index expression raising on a row). `migrate.Run`'s failed verdict carries `partitioned_index_fault`: `index` and `partition` name the partition's index and the partition it sits on. A unique build removes what it made before it returns, because PostgreSQL would copy the parent's invalid index onto every partition created later as a valid unique index: `unwound: true` says nothing remains and the rerun starts from the beginning; `remaining` lists what it could not remove, and the returned error is an `*executor.PartitionedIndexUnwindError` whose `Unwind` says why (a `*executor.BudgetError`, or `executor.ErrPartitionedIndexUnwindUnproven` for an index it could not prove its own, such as one adopted from a partition). `resumable: true` says the rerun handles what is left itself and resumes. Correct the partition's rows, then run the same statement again. With `resumable: false` the run could not prove the failed build's index its own and names no partition: inspect it first ([runbook](invalid-index-recovery.md#a-build-that-failed-on-its-rows-data-fault)) |
 | `commit-outcome-unknown` | unknown for the last step | no, inspect first | A step's `COMMIT` did not return success. Read the catalog (the parent's index and its partitions) before rerunning |
 | `budget-lock-exceeded`, `budget-statement-exceeded` | whatever was finished | yes | A step's lock or statement bound ran out. Retry the same statement later; the finished partitions are not redone |
 | `execution-failed` | unknown for the last step | no, inspect first | A failure outside the typed set: the statement text holds more than one statement (`statement.ErrNotOneStatement`), a step was cancelled as one side of a deadlock (SQLSTATE 40P01, for example against a concurrent `DETACH PARTITION`), or the server returned another error. Surface to an operator; a deadlock commits nothing of its step, so a rerun resumes |
@@ -944,11 +944,7 @@ partitions' foreign keys. The codes of its own, and `data-fault`, route as follo
 | `data-fault` | the partition's foreign key, `NOT VALID` and enforced for new writes; earlier partitions keep theirs | no, permanent | Rows of the partition break the foreign key (`executor.ErrPartitionedForeignKeyViolation`, naming the partition and the constraint). Correct the rows, then the same statement validates it in place. The server error in the chain carries the offending key value in its detail, so keep it off shared surfaces |
 | `partitioned-foreign-key-leaf-changed` | every partition's foreign key | yes | A partition's foreign key was dropped, replaced, or joined by another of the same definition between its leaf step and the parent's step, which rolled back before the parent's statement. Retry the same statement; it decides each partition again. If it repeats, find what else changes the partition's constraints |
 | `partitioned-foreign-key-unsettled` | every partition's foreign key | yes, after a wait | Partitions kept appearing without the foreign key faster than the build covered them. Retry the same statement; if it repeats, involve an operator to stop whatever is creating partitions |
-
-A deadlock (SQLSTATE 40P01) in the parent's step is `execution-failed`. The step takes
-the tree's locks before the referenced table's, the server's own order, so it meets one only
-against a transaction that read the referenced table and then writes the partitioned table; the
-step rolls back, every partition's foreign key stays, and the rerun adopts them.
+| `partitioned-foreign-key-deadlocked` | every partition's foreign key | yes | The server cancelled the parent's step as one side of a deadlock (SQLSTATE 40P01; `executor.ErrPartitionedForeignKeyDeadlocked`, with the server's error in the chain). The step takes the tree's locks before the referenced table's, the server's own order, so it meets one only against a transaction that takes a lock on the referenced table, by reading it or writing it, and then writes the partitioned table. The step rolled back, so the parent has no foreign key. Retry the same statement; it finds every partition's validated foreign key and adopts them. If it repeats, find the transactions that touch the referenced table before the partitioned table, such as one that inserts a referenced row and then the row that references it. The same cycle in a leaf step is `execution-failed`; a rerun resumes there too |
 
 ### Outcomes of an online `ATTACH PARTITION`
 
@@ -963,16 +959,45 @@ and each `SET NOT NULL` skips its scan), its indexes built concurrently, its for
 `NOT VALID` and validated, and last a validated `CHECK` on the `DEFAULT` partition that excludes
 the bound. The `ATTACH` then changes only the catalog and
 drops both proof `CHECK`s in its own transaction; an `ATTACH` that would still scan or build is
-refused rather than run. `migrate.Run` routes a lone `ATTACH PARTITION ... FOR VALUES` to it
-without `--force`, under `Budget.Brief` for the `ATTACH`, `Budget.Validate` for the proofs,
-and `Budget.Concurrent` for the index builds, and its dry run plans the statement with the
-`online-attach` execution. It does not set `AcceptDefaultWriteWindow`, so a parent with a
-`DEFAULT` partition is refused there (`unsupported-statement`, `capability-boundary`), and a
+refused rather than run. One key shape is the exception: on a key whose column is a domain
+type, PostgreSQL does not take the proofs as implying the bound, so the `ATTACH` scans both
+tables under `ACCESS EXCLUSIVE`, stopped only by `Budget.Brief`. `migrate.Run` routes a lone
+`ATTACH PARTITION ... FOR VALUES` to it without `--force`, under `Budget.Brief` for the
+`ATTACH`, `Budget.Validate` for the proofs, and `Budget.Concurrent` for the index builds, and
+its dry run plans the statement with the `online-attach` execution. It sets `AcceptDefaultWriteWindow` only when
+`Options.AcceptDefaultWriteWindow` names the partitioned table (`--accept-default-write-window
+SCHEMA.TABLE`), a typed acknowledgement checked against the resolved target before anything runs
+and recorded in the audit log; without it a parent with a `DEFAULT` partition is refused there
+(`unsupported-statement`, `by-design`, the detail naming the acknowledgement), and a
 `DEFAULT` bound stays `not-native-safe-rewrite-required`. That refusal adds nothing, but first
 drops an exclusion `CHECK` an earlier run with the window accepted left on the `DEFAULT`
-partition, after waiting for its readers and writers. The dry run reads no catalog for the
-attach, so it plans a parent with a `DEFAULT` partition as executing; only the run refuses it.
+partition, after waiting for its readers and writers. The dry run makes the same catalog
+checks the attach makes before it gives the table anything (`migrate.AdmitOnlineAttachCatalog`)
+and ends in the same refusal, without dropping that `CHECK`; with the acknowledgement it plans the
+attach as executing. So a dry run of an attach ends in a refusal verdict with exit 2, not a plan,
+for every refusal the attach makes there: the window, and also a missing table, one that is not a
+plain table or is already a partition or inheritance child (`attach-partition-table`), and a bound
+the flow cannot prove (`attach-partition-bound-unprovable`). A host that builds its own dry run
+calls `migrate.AdmitAcceptDefaultWriteWindow` in the place the `Plan` row gives it, before the
+stopped-run check, when the operator supplied an acknowledgement; it rejects one that does not
+name the table. It then calls `AdmitOnlineAttachCatalog` with `acceptWindow` set to
+`acknowledgement != ""`, which is true only for a supplied acknowledgement that check accepted:
+the catalog half takes the acceptance as given, and a wrong one would plan an attach whose
+`DEFAULT` partition refuses writes inside the new bound.
 `--force` runs the blocking `ATTACH PARTITION` as written.
+
+`executor.CreatePartitionOnline` (and `CreatePartitionOnlineAsStep`) runs a reviewed bare
+`CREATE TABLE name PARTITION OF schema.parent FOR VALUES ...` through the same flow, under the
+same lock. Before it creates anything it makes the refusals that depend only on the parent: a
+parent that is not partitioned, a `DEFAULT` partition that is not a plain table or whose write
+window is not accepted, and a bound the attach cannot prove, so none of them leaves a table under
+the name. It then creates the table standalone with the parent's columns (`CREATE TABLE name (LIKE
+parent ...)`), recorded as a step of kind `table` with action `created`, or `found` when a rerun
+finds the table, and runs the online attach of it with the `CREATE`'s own bound. A table of that
+name that holds rows, when the run first finds it or under the `ATTACH`'s own lock, is refused with
+`attach-partition-table`: the `CREATE` makes a new, empty partition. A statement with any other
+clause is refused with `attach-partition-unsupported-shape`. A host that switches on a step's
+`kind` should treat a kind it does not know as informational, since new steps may be added.
 
 The `DEFAULT` partition's proof refuses the writes the parent routes there inside the new bound
 from when it is added until the attach commits, so the flow refuses a parent with a `DEFAULT`
@@ -983,6 +1008,15 @@ under a context of its own, bounded by `HolderWait` plus a short cleanup budget,
 the report as a step of kind `default-proof` with action `dropped`; the report is returned with
 the error. If that drop itself fails, the error names the `CHECK` and the `ALTER TABLE ... DROP
 CONSTRAINT` that removes it, and an operator runs it unless the table turns out to be attached.
+
+A key of a domain type is proven through the domain's base type: the proofs cast the bound's
+values to it, while the values are still checked against the domain's own constraints before
+anything is added. A proof's name is derived from its expression, so a proof a release older than
+this one left for a domain-keyed parent, which cast to the domain, is not found by a rerun on this
+release: the rerun adds its own, and the older `CHECK` stays. An older `DEFAULT` partition proof
+left that way goes on refusing writes routed to the `DEFAULT` partition inside the bound, so before
+upgrading, finish or clean up a stopped attach on such a parent, or afterwards drop the older
+`pgsprite_attach_default_...` and `pgsprite_attach_bound_...` `CHECK`s by hand.
 
 Everything else a stop leaves stays on the new table, and **running the same statement again
 resumes from it**: the bound proof (a `CHECK` named `pgsprite_attach_bound_...`, enforced for new
@@ -1000,24 +1034,65 @@ any proof still there and reports each as a `dropped` step.
 
 | Outcome | Persists | Retry | Orchestrator action |
 | --- | --- | --- | --- |
-| `attach-partition-unsupported-shape` | nothing | no, permanent | The statement is not one `ATTACH PARTITION ... FOR VALUES` on a schema-qualified parent (another statement, an unqualified parent, a `DEFAULT` bound; `migrate.Run` never sends it a `DEFAULT` bound, which stays `not-native-safe-rewrite-required` there). Fix the statement |
-| `attach-partition-table` | nothing added; a proof an earlier run left on the `DEFAULT` partition is dropped | no, permanent | The new table is missing, not a plain table, already a partition or inheritance child, or its columns differ from the parent's by name, type, or collation; or the `DEFAULT` partition is not a plain table. An operator fixes the table, then the same statement runs |
+| `attach-partition-unsupported-shape` | nothing | no, permanent | The statement is not one `ATTACH PARTITION ... FOR VALUES` on a schema-qualified parent (another statement, an unqualified parent, a `DEFAULT` bound; `migrate.Run` never sends it a `DEFAULT` bound, which stays `not-native-safe-rewrite-required` there), or, for `CreatePartitionOnline`, not a bare `CREATE TABLE ... PARTITION OF ... FOR VALUES`. Fix the statement |
+| `attach-partition-table` | nothing added; a proof an earlier run left on the `DEFAULT` partition is dropped | no, permanent | The new table is missing, not a plain table, already a partition or inheritance child, or its columns differ from the parent's by name, type, or collation; or the `DEFAULT` partition is not a plain table; or, for `CreatePartitionOnline`, a table of that name holds rows. The dry run reports a missing table, one that is not a plain table, and a child table as the same refusal (`AdmitOnlineAttachCatalog`). An operator fixes the table, then the same statement runs |
 | `attach-partition-default-window` | nothing added; a proof an earlier run left on the `DEFAULT` partition is dropped | no, permanent | The parent has a `DEFAULT` partition and the caller did not accept its write window. Set `AcceptDefaultWriteWindow`, or detach the `DEFAULT` partition first |
 | `pool-too-small` | nothing | no, permanent | The pool holds fewer connections than a concurrent index build needs; refused before the lock is taken. Resize the pool |
 | `data-fault` | the new table's work so far, its bound proof `NOT VALID`; never the `DEFAULT` partition's proof | no, permanent | Rows of the new table fall outside the bound or break a `CHECK` of the parent, or rows of the `DEFAULT` partition fall inside the bound; the error names the table and the `CHECK`, and carries SQLSTATE `23514` (`check_violation`). Move or correct those rows, then rerun |
-| `attach-partition-bound-unprovable` | nothing added; a proof an earlier run left on the `DEFAULT` partition stays | no, permanent | The partition key (an expression, a composite type, an explicit or nondeterministic collation, a non-default operator class) or the statement's bound is one the flow cannot prove ahead of the attach: a `DEFAULT` bound, a bound of another strategy than the key's, values that do not match the key's columns or that its type rejects, an empty range, a `NULL` or an expression where a constant is required, `MINVALUE` or `MAXVALUE` in a list, or a list of more than 100 values the proof cannot match. Fix the statement, or surface to an operator when the key is the cause |
-| `attach-partition-proof-name-taken`, `attach-partition-column-missing`, `attach-partition-not-null-not-valid`, `attach-partition-column-row-type`, `attach-partition-index-unsupported`, `attach-partition-foreign-key-unsupported` | the new table's work so far; the `DEFAULT` partition's proof dropped | no, permanent | Something on the new table or the parent stands in the way of an online attach, and the code names it: a constraint holding a name a `CHECK` needs, a column the parent declares `NOT NULL` that the table lacks, a `NOT VALID` not-null constraint, a nullable composite column, an `EXCLUDE` or `DEFERRABLE` key of the parent, or a parent foreign key the step cannot give the table. An operator resolves it, then the same statement resumes |
+| `attach-partition-bound-unprovable` | nothing added; a proof an earlier run left on the `DEFAULT` partition stays | no, permanent | The partition key (an expression, a composite type or a domain over one, an explicit or nondeterministic collation, a non-default operator class) or the statement's bound is one the flow cannot prove ahead of the attach: a `DEFAULT` bound, a bound of another strategy than the key's, values that do not match the key's columns or that its type, or a constraint of its domain, rejects, an empty range, a `NULL` or an expression where a constant is required, `MINVALUE` or `MAXVALUE` in a list, or a list of more than 100 values the proof cannot match. The dry run reports it as the same refusal (`AdmitOnlineAttachCatalog`). Fix the statement, or surface to an operator when the key is the cause |
+| `attach-partition-proof-name-taken`, `attach-partition-column-missing`, `attach-partition-not-null-not-valid`, `attach-partition-column-row-type`, `attach-partition-index-unsupported` | the new table's work so far; the `DEFAULT` partition's proof dropped | no, permanent | Something on the new table or the parent stands in the way of an online attach, and the code names it: a constraint holding a name a `CHECK` needs, a column the parent declares `NOT NULL` that the table lacks, a `NOT VALID` not-null constraint, a nullable composite column, or an `EXCLUDE` or `DEFERRABLE` key of the parent. An operator resolves it, then the same statement resumes |
 | `attach-partition-under-another-bound` | nothing added; the table and any proof an earlier run left, on it or on the `DEFAULT` partition, stay | no, permanent | The table is already a partition of the parent under another bound. Surface to an operator |
 | `attach-partition-parent-changed` | the new table's work so far; the `DEFAULT` partition's proof dropped | yes | The parent's `CHECK`s or `NOT NULL` columns changed during the run. Rerun the same statement; if it repeats, find what else changes the parent |
 | `attach-partition-not-ready` | the new table's work so far; the `DEFAULT` partition's proof dropped | yes | Something removed what an earlier step gave the new table or the `DEFAULT` partition, or the `DEFAULT` partition changed, before the `ATTACH`, which would then have scanned or built; it ran nothing. Rerun the same statement; if it repeats, find what else changes them |
 | `budget-lock-exceeded`, `budget-statement-exceeded`, `cancelled-by-caller`, `commit-outcome-unknown` | the new table's work so far; the `DEFAULT` partition's proof dropped unless the table is attached | yes | Rerun the same statement; it resumes. After `commit-outcome-unknown` the rerun finds the table attached or attaches it. When dropping the `DEFAULT` partition's proof after another stop runs out of budget, the budget code is reported even when that stop was permanent; the rerun finishes the drop and then reports the permanent code |
-| `invariant-violation`, `table-lock-unconfirmed`, `table-lock-held`, and the index and foreign key steps' own codes | as for the row above | as in [the partitioned index build table](#outcomes-of-a-partitioned-index-build) | Route as there |
+| `invalid-index-own-leftover` with `cancelled-externally` inside | the new table's work so far, and the invalid index the stopped build left; the index step runs before the `DEFAULT` partition's proof is added, so there is none to drop | yes | A host stopped one of the index step's concurrent builds with `Tracker.CancelBuild`, or an operator cancelled its backend. Rerun the same statement when the attach is wanted again: the rerun proves the invalid index abandoned, removes it, and builds it again |
+| `partitioned-key-name-taken`, `partitioned-key-conflict`, `partitioned-key-nullable-column` | the new table's work so far; the index step runs before the `DEFAULT` partition's proof is added, so there is none to drop | no, permanent | The parent's `PRIMARY KEY` or `UNIQUE` constraint reaches the new table through the partitioned key build's leaf step, and the new table stands in its way: a relation or constraint holds the name the key needs, the table already has a key constraint that conflicts with the parent's, or a primary key column allows NULL. Its error names the table to attach. An operator resolves it, then the same statement resumes |
+| `invariant-violation`, `table-lock-unconfirmed`, `table-lock-held`, and the index step's own codes | as for the row above | as in [the partitioned index build table](#outcomes-of-a-partitioned-index-build) | Route as there |
+| the foreign key step's own codes (`partitioned-foreign-key-conflict`, `partitioned-foreign-key-referenced-table`, `partitioned-foreign-key-name-taken`) and its `data-fault` with SQLSTATE `23503` | as for the row above | as in [the partitioned foreign key build table](#outcomes-of-a-partitioned-foreign-key-build) | Route as there. `partitioned-foreign-key-conflict` also covers two foreign keys of the parent that differ only in their `ON DELETE` column list, which the attach does not compare: an operator drops one of the two, or runs the plain blocking `ATTACH PARTITION` |
+
+Rows that break a proof `CHECK` stop the run with an `*executor.AttachProofViolationError`,
+which a host reads with `errors.As` rather than parsing the error text.
+`executor.AttachPartitionOnline` and `AttachPartitionOnlineAsStep` return it, and `migrate.Run` returns it wrapped beside the
+failed verdict, so `errors.As` finds it from either. `Schema` and `Table` name the table the
+`CHECK` is on, `Constraint` its exact name, and `Kind` which proof it is
+(`AttachProofViolationBound`, `AttachProofViolationDefault`, `AttachProofViolationParent`, or
+`AttachProofViolationNotNull`). A host that meets a `Kind` it does not know treats it as rows to
+fix on the table and `CHECK` the error names. For the `DEFAULT` partition's proof, `DropErr` is
+the failure of the step's own drop of the `CHECK`; the run tries the drop once more before it
+returns, and the returned error says whether that drop removed it. The outcome code is
+`data-fault` unless `DropErr` carries a failure `executor.OutcomeCode` ranks higher, such as
+`budget-lock-exceeded` when the drop ran out of its lock budget, so read the code from
+`OutcomeCode`; the type has no `Code` method. The failed verdict's detail, and so the CLI's
+`--json` output, carries none of these as fields: a wrapper of the CLI has only the message.
 
 The index step's `ADD CONSTRAINT ... USING INDEX` and the foreign key step's `ADD ... NOT VALID`
 request their locks without waiting outside the lock queue, so `HolderWait` does not cover them;
 the pool's `lock_timeout` bounds each. A host that drives the flow as a step of its own run
-through `AttachPartitionOnlineAsStep` sees each statement on the tracker, but not live progress
-of the concurrent index builds. The codes are in [execution-model](execution-model.md#outcome-codes).
+through `AttachPartitionOnlineAsStep` sees each statement on the tracker, and, while one of the
+index step's concurrent builds runs, that build as the step's statement with its live progress
+(operation `concurrent-index-build`, the server's phase and counters); `Tracker.CancelBuild` stops it,
+with the outcome in the `invalid-index-own-leftover` row above. A rerun that first removes an
+earlier build's invalid index shows the build only once that removal is done, and a key's
+`ADD CONSTRAINT ... USING INDEX` shows as a brief statement after its build. An attach can run
+several builds in a row, and between two of them no build is running, so `CancelBuild` returns
+`progress.ErrNoActiveBuild` and the next build still starts: to stop the whole attach, retry
+`CancelBuild` while the run is alive, or end the run's context. Only the attach hands its
+tracker to the key builds; `AddPartitionedKeyAsStep` reports each leaf's statement, but its
+builds do not yet report progress or answer `CancelBuild`. The codes are in [execution-model](execution-model.md#outcome-codes).
+
+A host that abandons a stopped attach instead of rerunning it lists what the run left with
+`executor.AttachLeftovers(ctx, pool, pt, sql)`, on the same preflighted parent and statement: one
+`AttachLeftover` per `CHECK` the attach added and left, with its `kind` (`bound-proof`,
+`default-proof`, or `not-null-helper`), table, constraint name, and whether it is still `NOT VALID`.
+Each of them goes on refusing new rows until it is dropped. The list takes no lock and changes
+nothing. `executor.DropAttachLeftovers(ctx, cfg, pool, pt, sql, leftovers, holderWait)` drops the
+ones the host was shown, under the parent's table lock (a run in progress is `table-lock-held`), each
+in a brief transaction under the pool's budgets after a wait outside the lock queue of at most
+`holderWait`, and returns those it dropped. A `CHECK` is taken for the attach's only by the name the
+flow derives from its expression, so a constraint that does not carry it is never listed or dropped,
+and one that took a listed name since the list is refused as `attach-partition-proof-name-taken` and
+left as it is. The copies of the parent's `CHECK`s carry the parent's names and are not listed; drop
+them by hand if the table will not be attached. The CLI has no command for this.
 
 ### Wiring the build through `migrate.Run` and `migrate.RunDesired`
 
@@ -1148,6 +1223,7 @@ refusal row executed nothing and exits 2:
 | `partitioned-foreign-key-name-taken`, `partitioned-foreign-key-conflict`, `foreign-table-partition`, `partition-detach-pending` | failed with the code; for `foreign-table-partition` and `partition-detach-pending`, a desired-state run stops the whole plan before any statement as a failed result with no code, and `migrate --dry-run` returns the same error: match the wrapped error with `errors.Is` against `executor.ErrForeignTablePartition` or `executor.ErrPartitionDetachPending` | Something on a partition stands in the way (another constraint under the derived name, more than one matching foreign key, a foreign key the parent could adopt instead whose `ON DELETE` column list is not the requested one, a foreign table, an unfinished detach); an operator removes it, or recreates that foreign key with the requested column list, then the same statement resumes |
 | `data-fault` with `sqlstate` `23503` | failed | A partition's rows break the foreign key; `server_error` names the partition. Correct the rows, then rerun; the partitions already validated are not redone |
 | `partitioned-foreign-key-unsettled` | failed with the code | Partitions kept appearing; retry the same statement |
+| `partitioned-foreign-key-deadlocked` | failed with the code | The parent's step was cancelled as one side of a deadlock and rolled back; retry the same statement, which adopts every partition's foreign key |
 | `partitioned-foreign-key-not-valid-supported` | failed with the code | The server is PostgreSQL 18 or later, which `migrate.Run` does not route to the build; it appears only if the server changed between the routing and the build. Rerun, and the ordinary route runs |
 | `not-partitioned-table`, `invariant-violation`, `commit-outcome-unknown`, `budget-*`, `table-lock-held` | failed, as for the partitioned index build above | Route as in [the partitioned index build table](#outcomes-of-a-partitioned-index-build) |
 
@@ -1274,7 +1350,7 @@ and PostgreSQL `lock_timeout`). Contract points for the PostgreSQL adapter:
   table the statement locks — and one that names any other table is
   a usage error with a zero verdict and nothing executed, carrying its own sentinel:
   `ErrForceMismatch`, `ErrAcceptBlockingMismatch`, `ErrAllowDestructiveMismatch`,
-  `ErrRestartMismatch`, `ErrBlockWritesMismatch`. Branch on them with `errors.Is`, not on the
+  `ErrRestartMismatch`, `ErrBlockWritesMismatch`, `ErrAcceptDefaultWriteWindowMismatch`. Branch on them with `errors.Is`, not on the
   message; a retry with the same input fails the same way. Each is a
   `*migrate.AcknowledgementMismatchError`, so one `errors.As` answers whether the error is
   any wrong-table acknowledgement, and its fields carry what to show: `Acknowledgement`
@@ -1293,15 +1369,16 @@ and PostgreSQL `lock_timeout`). Contract points for the PostgreSQL adapter:
   `search_path`, a stale plan — so plan again against the live schema, and treat a mismatch
   that survives the new plan as an adapter defect, not as operator input. `Run` reports the
   first mismatch only. It checks `Force`, `CopySwap.Restart`, `CopySwap.BlockWrites`, and
-  `AllowDestructive`, in that order, before anything runs; `AcceptBlocking` is checked later,
+  `AllowDestructive`, and `AcceptDefaultWriteWindow`, in that order, before anything runs; `AcceptBlocking` is checked later,
   once the statement has been refused and the table it locks has been read, and
   `AllowDestructive` again against that table.
 - <a id="rundesired-takes-no-acknowledgement"></a>**`RunDesired` takes no acknowledgement in `Options`.** Each of `Force`, `AcceptBlocking`,
-  `AllowDestructive`, `CopySwap.Restart`, and `CopySwap.BlockWrites` accepts a loss for one
+  `AllowDestructive`, `CopySwap.Restart`, `CopySwap.BlockWrites`, and `AcceptDefaultWriteWindow` accepts a loss for one
   statement the operator wrote, and a desired-state run executes statements the plan derived.
   Setting one returns its own sentinel before any database work, and setting several returns
   the first one's, in this order: `ErrForceNotSupported`, `ErrAcceptBlockingNotSupported`,
-  `ErrAllowDestructiveNotSupported`, `ErrRestartNotSupported`, `ErrBlockWritesNotSupported`.
+  `ErrAllowDestructiveNotSupported`, `ErrRestartNotSupported`, `ErrBlockWritesNotSupported`,
+  `ErrAcceptDefaultWriteWindowNotSupported`.
   A `BlockWrites` value would let the derived plan, not the operator, decide how many fenced
   copies take the table offline. An adapter that reuses one
   `Options` value for both front doors passes `RunDesired` `opts.WithoutAcknowledgements()`:
@@ -1313,7 +1390,7 @@ and PostgreSQL `lock_timeout`). Contract points for the PostgreSQL adapter:
   acknowledgement `opts` carries and so every one the view sets aside, and runs a statement
   the operator approved through `Run`. `migrate.Acknowledgements()` names every
   acknowledgement the engine takes — `force`, `accept-blocking`, `allow-destructive`,
-  `restart`, `block-writes`, each also the `migrate` command's flag for it — so an adapter
+  `restart`, `block-writes`, `accept-default-write-window`, each also the `migrate` command's flag for it — so an adapter
   that maps its own approval switches onto them can assert in its tests that every one is
   reachable, and learns of one added in a later release. The names are the CLI's flag names,
   so renaming a flag changes them; before v1 there is no compatibility promise. Both return a
@@ -1385,7 +1462,14 @@ and PostgreSQL `lock_timeout`). Contract points for the PostgreSQL adapter:
   committed it ends `executed-without-online-safety` as a whole (the CLI exits 3). SchemaBot
   does not set the field: like `Options.AcceptBlocking`, it is an operator's acceptance of
   blocking, which [the passthrough design](lock-budgeted-passthrough.md#orchestrator-exposure)
-  keeps out of an author's reach.
+  keeps out of an author's reach. The exception is an invalid index of a partitioned table, the
+  leftover of a partitioned index build that did not finish: its drop carries
+  `execution: unfinished-partitioned-index-drop` (`format_version` 50 and later) with the
+  `execute` disposition, and `RunDesired` runs it under the pin and `AllowDestructive` alone,
+  needing `Options.Connection` as the partitioned builds do. It stops with `table-lock-held`
+  while another session holds the table's advisory lock and with `invalid-index-build-in-flight`
+  while an index build runs on the tree, dropping nothing, and its verdict is `executed`
+  ([partitioned index build](partitioned-index-build-design.md#rolling-back-an-unfinished-build)).
 - **Plan-time verdicts are advisory; the executor re-resolves.** The stored verdict exists so
   operators learn about engine limitations at plan time, but it is estimate-based and stale by
   apply time. SchemaBot's own engines re-evaluate the refusal/policy predicate per statement
@@ -1487,7 +1571,7 @@ through `Runner.Discard`, and the Runner performs one more on its own; an orches
 | --- | --- | --- |
 | **Start** a change | `pg-sprite migrate --url … --alter 'ALTER TABLE s.t …'` (with `--copy-and-swap` to open the preview route and `--free-disk`, and `--block-writes SCHEMA.TABLE` to take the table offline for writes instead of streaming them) | Routes the statement; on the copy-and-swap backend it takes the table's lock session, writes the checkpoint row, builds and fills the shadow, verifies, swaps, and prints one verdict |
 | **Stop** a running change | Send `SIGINT` (Ctrl-C) or `SIGTERM` once; a library caller cancels the context it handed `migrate.Run`, best with a cause of its own (`context.WithCancelCause`), which the returned error carries beside `context.Canceled` | The run's context is cancelled and the run unwinds through its own stop path: a copy in flight saves the watermark its committed chunks reached, the table lock session is released, the row stays at its last save with the run's hold on the source — the write fence of a run that blocked writes, or the replication slot of a live run, which retains WAL until the run is finished or discarded — and the verdict is `failed` with `code: cancelled-by-caller` (exit 1). A second `SIGINT`/`SIGTERM` ends the process at once with exit 130, before the stop path completes; the row then records whatever the last save landed, and the lock session is released by the server when its connection drops |
-| **Resume** a stopped change | Run the same statement again — with `--copy-and-swap` (`CopySwap.Enabled`), since the resume is a copy-and-swap run too — and the same `--block-writes SCHEMA.TABLE` if the stopped run blocked writes. A library caller whose own call was cancelled makes the same `migrate.Run` call at once: the cancelled call let go of its slot before it returned. A host that starts after the previous one died meets the slot held until the server's `wal_sender_timeout` ends the lost walsender, and is refused as `resume-slot-held` until then, so it retries as the refusal row below says; the [immediate-resume load proof](testing.md#resuming-at-once-while-the-slot-is-held) is a worked example. A caller resumes after a `stream-behind` stop with a higher `CopySwap.SlotLagCeilingBytes`, since a resume whose slot already holds more unconfirmed WAL than the ceiling is refused as `resume-slot-backlog`; a shorter `CopySwap.CheckpointInterval` puts the copy's last save closer to where it stopped. The [library load proof](testing.md#the-library-load-proof) is a worked example of a host that stops and resumes a live run this way, and the [kill load proof](testing.md#the-kill-load-proof) one of the binary killed with SIGKILL mid-copy and mid-verify and run again | The checkpoint row says where to continue: a stopped copy continues from its watermark, a run past its copy verifies again, a `cutover` row is answered by the catalog (a committed swap finishes from the old-table drop; a rolled-back swap goes back through verify and gate). Unless the slot was lost, a stopped run copies nothing twice, since its copy saves where it landed as it stops. A hard kill (SIGKILL, an out-of-memory kill, a lost node) saves nothing more, so the copy resumes from the last periodic save and up to one `CheckpointInterval` of copying is redone; a kill before the copy's first save, made once its first chunk lands, restarts the copy from the first key over the same shadow. A live run whose slot is gone or the server reports lost, or whose row is still in `reconciling` from a reconcile that stopped partway, is reconciled first, with no flag: a new slot, a comparison of every chunk below the watermark against the source, and a recopy of those that differ ([ST-4](invariants.md#st-4--slot-loss-is-a-modeled-state-transition-not-a-crash)); the run then continues as above, and `Result.Reconciled` reports it ([What `Runner.Run` returns](#what-runnerrun-returns)). The same statement resumes through copy-and-swap whatever it would route to against the table's shape by then — a run stopped after its swap committed has already put the statement's shape live, where a drop of the column it dropped would otherwise run natively and fail — and it still needs `--allow-destructive` if it drops something. A different statement on the same table is refused before it runs, whatever it routes to (`copy-and-swap-refused`, cause `copy-and-swap-run-stopped`; the `Runner` called directly refuses it as `resume-row-mismatch`), unless `--restart` names the table ([below](#a-stopped-run-holds-its-table)). A stopped run that blocked writes resumes only with the acknowledgement, and a stopped live run only without it; a run of the other kind is refused (`resume-mode-mismatch`), by `migrate.Run` before the route's preflight, so on a server without logical decoding a stopped blocked-writes run is still answered with its way out, and leaves the stopped run's hold as it is |
+| **Resume** a stopped change | Run the same statement again — with `--copy-and-swap` (`CopySwap.Enabled`), since the resume is a copy-and-swap run too — and the same `--block-writes SCHEMA.TABLE` if the stopped run blocked writes. A library caller whose own call was cancelled makes the same `migrate.Run` call at once: the cancelled call let go of its slot before it returned. A host that starts after the previous one died meets the slot held until the server ends the lost walsender, within `wal_sender_timeout` or, where that is `0`, only once the connection is found dead, and is refused as `resume-slot-held` until then, so it retries as the refusal row below says; the [immediate-resume load proof](testing.md#resuming-at-once-while-the-slot-is-held) is a worked example. A caller resumes after a `stream-behind` stop with a higher `CopySwap.SlotLagCeilingBytes`, since a resume whose slot already holds more unconfirmed WAL than the ceiling is refused as `resume-slot-backlog`; a shorter `CopySwap.CheckpointInterval` puts the copy's last save closer to where it stopped. The [library load proof](testing.md#the-library-load-proof) is a worked example of a host that stops and resumes a live run this way, and the [kill load proof](testing.md#the-kill-load-proof) one of the binary killed with SIGKILL mid-copy and mid-verify and run again | The checkpoint row says where to continue: a stopped copy continues from its watermark, a run past its copy verifies again, a `cutover` row is answered by the catalog (a committed swap finishes from the old-table drop; a rolled-back swap goes back through verify and gate). Unless the slot was lost, a stopped run copies nothing twice, since its copy saves where it landed as it stops. A hard kill (SIGKILL, an out-of-memory kill, a lost node) saves nothing more, so the copy resumes from the last periodic save and up to one `CheckpointInterval` of copying is redone; a kill before the copy's first save, made once its first chunk lands, restarts the copy from the first key over the same shadow. A live run whose slot is gone or the server reports lost, or whose row is still in `reconciling` from a reconcile that stopped partway, is reconciled first, with no flag: a new slot, a comparison of every chunk below the watermark against the source, and a recopy of those that differ ([ST-4](invariants.md#st-4--slot-loss-is-a-modeled-state-transition-not-a-crash)); the run then continues as above, and `Result.Reconciled` reports it ([What `Runner.Run` returns](#what-runnerrun-returns)). The same statement resumes through copy-and-swap whatever it would route to against the table's shape by then — a run stopped after its swap committed has already put the statement's shape live, where a drop of the column it dropped would otherwise run natively and fail — and it still needs `--allow-destructive` if it drops something. A different statement on the same table is refused before it runs, whatever it routes to (`copy-and-swap-refused`, cause `copy-and-swap-run-stopped`; the `Runner` called directly refuses it as `resume-row-mismatch`), unless `--restart` names the table ([below](#a-stopped-run-holds-its-table)). A stopped run that blocked writes resumes only with the acknowledgement, and a stopped live run only without it; a run of the other kind is refused (`resume-mode-mismatch`), by `migrate.Run` before the route's preflight, so on a server without logical decoding a stopped blocked-writes run is still answered with its way out, and leaves the stopped run's hold as it is |
 | **Start over** — discard a stopped change and run it from the beginning | Run the same statement, with `--copy-and-swap` (`CopySwap.Enabled`) and `--restart SCHEMA.TABLE`, where the value names the resolved target exactly | Under the run's own table lock session, discards what the stopped run left in the order a later restart could meet idempotently — the shadow, then the hold on the source (`DropWriteFence` for a blocked-writes row, `decode.DropSlot` for a live row), then the checkpoint row — and runs the change fresh. A leftover shadow that no row records is discarded the same way. The decision is written to the audit log before anything is discarded |
 | **Discard** a stopped change without running it | `pg-sprite discard SCHEMA.TABLE`, naming the table as `--restart` does; a library caller calls `schemachange.Runner.Discard` ([below](#discarding-without-running-the-change)) | Under the table's lock, refused at once while a run holds it, drops what the stopped run left in the restart's order — the shadow, the hold on the source, then the checkpoint row — and runs nothing. A run whose swap committed is refused, since the change is live. The decision is written to the audit log before anything is dropped |
 | **Abandon** a change the data refuses | Nothing — the Runner does it | A run whose fill or swap stops on a data fault (a `*pgconn.PgError` in SQLSTATE class `22` or `23`: a value the new type will not hold, a constraint the copied rows break) would stop the same way on every resume, so the Runner discards it the way `--restart` would — shadow, hold on the source, checkpoint row — under the lock session it still holds, and returns `*schemachange.AbandonedError` wrapping the server's error. The verdict is `failed` with `code: data-fault` and `abandoned: true`, and nothing is left on the source. Correct the data or the statement, then run it again; the run starts from the beginning |
@@ -1510,16 +1594,26 @@ the verdict's `abandoned` field, not by the detail's wording. Other builds also 
 2. `partitioned_index_fault` present — a partitioned table's index build stopped on one
    partition's rows (duplicate values under a unique index, or an index expression raising
    on a row). It is not a copy-and-swap run: there is no run to restart, and `--restart`
-   is never the remedy. The build kept the parent's invalid index and the partition indexes
-   built before the stop. `partitioned_index_fault.index` is the invalid index the failed
-   build left and `partition` the partition it sits on, whose rows broke it, each
-   schema-qualified with every identifier quoted, in the partition's own schema: the index
-   as `DROP INDEX CONCURRENTLY` takes it, and the partition the same way. With `resumable: true` the run proved that index its
-   own: correct the partition's rows, then run the same statement again; the rerun drops
-   that index itself, builds it again, and resumes from the partitions already done, and a
-   later partition whose rows also break the index stops it the same way, with that
-   partition in the field. With `resumable: false` the run could not prove the index its
-   own, so `partition` is absent: inspect the index before any removal
+   is never the remedy. `partitioned_index_fault.index` is the partition's index the rows
+   broke and `partition` the partition it sits on, each schema-qualified with every
+   identifier quoted, in the partition's own schema: the index as `DROP INDEX
+   CONCURRENTLY` takes it, and the partition the same way. A unique build cannot keep what
+   it built, since PostgreSQL copies the parent's index onto every partition created later
+   as a valid unique index that refuses duplicate keys, so it removes the parent's index,
+   the partition indexes attached to it, and the failed build's invalid index before it
+   returns: `unwound: true` says nothing remains, and the rerun once the rows are corrected
+   builds the index from the beginning. With `unwound: false` and `remaining` set, the
+   removal could not finish (a lock not granted within `lock_timeout`, or an index the build
+   adopted from a partition attached under the parent's); `remaining` lists the indexes
+   still in place, each quoted the same way, and while a partitioned one among them stays,
+   every partition created under the table gets a copy of it, so rerun soon. A build that
+   is not unique keeps the parent's invalid index and the partition indexes built before
+   the stop (`unwound: false`, no `remaining`). With `resumable: true` the run proved the
+   failed build's index its own: correct the partition's rows, then run the same statement
+   again; the rerun drops whatever of that index is left, builds it again, and resumes from
+   what remains, and a later partition whose rows also break the index stops it the same
+   way, with that partition in the field. With `resumable: false` the run could not prove
+   the index its own, so `partition` is absent: inspect the index before any removal
    ([runbook](invalid-index-recovery.md#a-build-that-failed-on-its-rows-data-fault)), then
    correct the rows and rerun.
 3. `failed_step` present — a native-path step failed on the rows. It is not a copy-and-swap
@@ -1790,6 +1884,61 @@ The engine's checkpoint table lives in its own schema, `pgsprite`, and the plann
 objects in a `pgsprite_scratch_<random>` schema inside a transaction that is always rolled
 back; a listing scoped to the host's own schemas never sees either, so neither needs a filter
 unless a host manages the `pgsprite` schema itself.
+
+## The engine's own CHECK constraints an online attach adds
+
+The online `ATTACH PARTITION` (see
+[Outcomes of an online `ATTACH PARTITION`](#outcomes-of-an-online-attach-partition)) adds
+`CHECK` constraints of its own that no schema file declares. Each one's name is
+`pgsprite_attach_<kind>_<digest>`, where `<digest>` is the first sixteen lowercase hex digits
+of the SHA-256 of the constraint's expression, so a rerun of the same statement finds the
+`CHECK` an earlier run added, and a `CHECK` derived from another bound or another set of
+columns carries another name and is never taken for the rerun's:
+
+| Kind | On | What it refuses from the moment it is added | When the flow drops it |
+| --- | --- | --- | --- |
+| `bound` | the table being attached | rows whose key lies outside the new bound, which the `ATTACH` would refuse too | in the `ATTACH`'s own transaction; a stopped run leaves it for the rerun |
+| `notnull` | the table being attached | `NULL` in any column the parent declares `NOT NULL` | once, after the last covered column's `SET NOT NULL`; a stopped run leaves it for the rerun, which uses it or drops it |
+| `default` | the parent's `DEFAULT` partition | rows whose key lies inside the new bound, which the parent routes there until the `ATTACH` commits | in the `ATTACH`'s own transaction, and by the run itself when it stops without attaching |
+
+A `CHECK` of the parent the flow gives the table keeps the parent's name, because the `ATTACH`
+matches it by name; it is the parent's constraint, not the engine's, and it stays.
+
+Each `CHECK` is added `NOT VALID` and validated afterwards. PostgreSQL enforces a `NOT VALID`
+`CHECK` for every row inserted or updated from the moment it is added; only the rows already
+there wait for the validation. So a `default` `CHECK` left in place, whether `NOT VALID` or
+validated, makes every write the parent routes to the `DEFAULT` partition inside the new bound
+fail with SQLSTATE `23514` (`check_violation`). That is why the flow refuses a parent with a
+`DEFAULT` partition unless the caller accepts that write window, adds the `default` `CHECK` last,
+and drops it again whenever a run stops without attaching. The `bound` and `notnull` `CHECK`s
+refuse nothing the attach would not refuse anyway, so they are kept for the rerun.
+
+The flow adds them in this order, each step's `CHECK` validated before the next step begins:
+
+1. the `bound` `CHECK` on the table being attached;
+2. the parent's `CHECK`s on that table, then one `notnull` `CHECK` covering every column the
+   parent declares `NOT NULL`, each column's `SET NOT NULL`, and the drop of the `notnull`
+   `CHECK`;
+3. the parent's indexes and key constraints, then its foreign keys, which add no `CHECK`;
+4. last, the `default` `CHECK` on the `DEFAULT` partition, when the parent has one;
+5. the `ATTACH`, which drops the `bound` and `default` `CHECK`s in its own transaction.
+
+So a run that stops at any step leaves at most a `bound` and a `notnull` `CHECK` on the table
+being attached. It leaves a `default` `CHECK` on the `DEFAULT` partition only when its process
+ends before the drop runs, or when the drop itself fails, in which case the error names the
+`CHECK` and the `ALTER TABLE ... DROP CONSTRAINT` that removes it. Rerunning the same statement
+drops it, by attaching or by stopping again, unless the rerun is refused as
+`attach-partition-bound-unprovable` or `attach-partition-under-another-bound`, which leave the
+`CHECK` for an operator. A `CHECK` an earlier run derived from another bound carries another
+digest, so a run of a different statement neither uses nor drops it.
+
+Nothing in pg-sprite filters these `CHECK`s out of a constraint read, its own schema diff
+included, so a host that reads or diffs the table's constraints while an attach is stopped sees
+them. Match the `pgsprite_attach_` prefix and treat them as the attach's state, not drift: rerun
+the statement, or abandon the attach. To abandon it, drop each one with
+`ALTER TABLE <table> DROP CONSTRAINT <name>`, on the table being attached and on the `DEFAULT`
+partition; until then the `bound` `CHECK` keeps refusing rows outside a bound the table will
+never have.
 
 ## Design constraints the integration imposes
 

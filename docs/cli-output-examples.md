@@ -213,7 +213,7 @@ itself.
 ```console
 $ pg-sprite migrate --alter 'ALTER TABLE users ADD COLUMN note text' --dry-run --json
 {
-  "format_version": 49,
+  "format_version": 50,
   "source": "alter",
   "schema": "public",
   "table": "users",
@@ -255,7 +255,7 @@ plans the safer online sequence instead: the decision carries it in
 ```console
 $ pg-sprite migrate --alter 'ALTER TABLE users ADD CONSTRAINT users_email_key UNIQUE (email)' --dry-run --json
 {
-  "format_version": 49,
+  "format_version": 50,
   "source": "alter",
   "schema": "public",
   "table": "users",
@@ -504,9 +504,18 @@ the `events_2026_02` partition holds the same `(id, created_at)` row twice, so
 that partition's concurrent build fails with SQLSTATE `23505` and the build
 stops there. There is no copy-and-swap run, so there is nothing to abandon or
 restart: the verdict carries no `abandoned` and no `failed_step`, and
-`partitioned_index_fault` names the invalid index the failed build left and the
-partition it sits on. With `"resumable": true`, correct that partition's rows
-and run the same statement again; the rerun drops that invalid index, builds it
+`partitioned_index_fault` names the partition's index the rows broke and the
+partition it sits on. A unique build cannot keep what it built, because
+PostgreSQL copies the parent's index onto every partition created later as a
+valid unique index, so it removes the parent's index, the partition indexes
+attached to it, and the failed build's invalid index, and says so with
+`"unwound": true`: nothing remains. Correct that partition's rows and run the
+same statement again; it builds the index from the beginning. When the removal
+could not finish (a lock it waited for past `lock_timeout`, say), `unwound` is
+`false` and `remaining` lists the indexes still in place; with
+`"resumable": true` the rerun resumes from them. A build that is not unique
+keeps what it built (`"unwound": false`, no `remaining`): with
+`"resumable": true` the rerun drops the failed build's invalid index, builds it
 again, and resumes from the partitions already done. With `"resumable": false`
 the field names no partition: inspect the index before removing anything
 ([invalid-index recovery](invalid-index-recovery.md#a-build-that-failed-on-its-rows-data-fault)).
@@ -521,11 +530,12 @@ $ pg-sprite migrate --alter 'CREATE UNIQUE INDEX events_id_uq ON public.events (
   "server_error": "could not create unique index \"events_id_uq_p16397\"",
   "statement": "CREATE UNIQUE INDEX events_id_uq ON public.events (id, created_at)",
   "table": "public.events",
-  "detail": "the rows of partition \"public\".\"events_2026_02\" violate index \"public\".\"events_id_uq_p16397\", so its concurrent build failed and every rerun meets the same rows until they are corrected; the partitioned index build stopped there, leaving the index of public.events invalid, the partition indexes built before the stop in place, and the partitions after it not yet reached by this run, and \"public\".\"events_id_uq_p16397\" invalid on \"public\".\"events_2026_02\" — correct the rows, then run the same statement again: it drops that invalid index, builds it again, and resumes from what it had built, and a later partition whose rows break the index stops it the same way",
+  "detail": "the rows of partition \"public\".\"events_2026_02\" violate index \"public\".\"events_id_uq_p16397\", so its concurrent build failed and every rerun meets the same rows until they are corrected; the partitioned unique index build stopped there and removed every index it had made — the index of public.events, the partition indexes attached to it, and the failed build's invalid index \"public\".\"events_id_uq_p16397\" — so no partition created later inherits it: correct the rows, then run the same statement again; it builds the index from the beginning, and a partition whose rows break the index stops the build and removes what it made the same way",
   "partitioned_index_fault": {
     "index": "\"public\".\"events_id_uq_p16397\"",
     "partition": "\"public\".\"events_2026_02\"",
-    "resumable": true
+    "resumable": true,
+    "unwound": true
   }
 }
 ```
@@ -642,7 +652,7 @@ column first, then build the constraint as a separate, named
 ```console
 $ pg-sprite migrate --alter 'ALTER TABLE users ADD COLUMN nickname text UNIQUE' --dry-run --json
 {
-  "format_version": 49,
+  "format_version": 50,
   "source": "alter",
   "schema": "public",
   "table": "users",
@@ -694,7 +704,7 @@ would not fit the declared free disk.
 ```console
 $ pg-sprite migrate --alter 'ALTER TABLE users ALTER COLUMN id TYPE text' --dry-run --copy-and-swap --free-disk 10GiB --json
 {
-  "format_version": 49,
+  "format_version": 50,
   "source": "alter",
   "schema": "public",
   "table": "users",
@@ -836,7 +846,7 @@ column, a relocation — so the plan is `unavailable` and nothing executes.
 ```console
 $ pg-sprite migrate --alter 'ALTER TABLE users ADD COLUMN joined timestamptz DEFAULT clock_timestamp()' --dry-run --json
 {
-  "format_version": 49,
+  "format_version": 50,
   "source": "alter",
   "schema": "public",
   "table": "users",
@@ -875,7 +885,7 @@ when it starts.
 ```console
 $ pg-sprite migrate --alter 'CREATE INDEX events_created_idx ON events (created)' --dry-run --json
 {
-  "format_version": 49,
+  "format_version": 50,
   "source": "alter",
   "schema": "public",
   "table": "events",
@@ -971,7 +981,7 @@ cause is the report-level `reason`.
 ```console
 $ pg-sprite migrate --alter 'ALTER TABLE events ADD CONSTRAINT events_pkey PRIMARY KEY USING INDEX events_id_idx' --dry-run --json
 {
-  "format_version": 49,
+  "format_version": 50,
   "source": "alter",
   "schema": "public",
   "table": "events",
@@ -1037,7 +1047,7 @@ table. A mismatched acknowledgement executes nothing and exits 1.
 ```console
 $ pg-sprite migrate --alter 'ALTER TABLE users DROP COLUMN email' --dry-run --allow-destructive public.users --json
 {
-  "format_version": 49,
+  "format_version": 50,
   "source": "alter",
   "schema": "public",
   "table": "users",
@@ -1082,7 +1092,7 @@ object it removes, and the fingerprint covers it.
 ```console
 $ pg-sprite migrate --desired orders.sql --dry-run --json
 {
-  "format_version": 49,
+  "format_version": 50,
   "source": "diff",
   "schema": "public",
   "table": "orders",
@@ -1294,7 +1304,7 @@ CREATE TABLE users (
 ```console
 $ pg-sprite diff --desired /tmp/users.sql --json
 {
-  "format_version": 49,
+  "format_version": 50,
   "source": "diff",
   "schema": "public",
   "table": "users",

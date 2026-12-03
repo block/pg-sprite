@@ -464,6 +464,8 @@ func executePlan(ctx context.Context, pool *pgxpool.Pool, report plan.Report, op
 		switch {
 		case ps.Destructive && ps.Kind == schemadiff.ChangeDropIndex && ps.Execution == planner.ExecutionBlockingIndexDrop:
 			v, runErr = dropPlannedPartitionedIndex(ctx, pool, report, ps, st, opts, acceptBlocking, i+1)
+		case ps.Destructive && ps.Kind == schemadiff.ChangeDropIndex && ps.Execution == planner.ExecutionUnfinishedPartitionedIndexDrop:
+			v, runErr = dropPlannedUnfinishedPartitionedIndex(ctx, pool, report, ps, st, opts, i+1)
 		case ps.Destructive && ps.Kind == schemadiff.ChangeDropIndex:
 			v, runErr = dropPlannedIndex(ctx, pool, report, ps, st, opts, i+1)
 		case ps.Destructive:

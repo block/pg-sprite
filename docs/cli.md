@@ -316,6 +316,22 @@ cannot apply here. The other acknowledgements work the same way:
   `--allow-destructive` too, all naming the desired file's table.
 
   See [lock-budgeted-passthrough.md](lock-budgeted-passthrough.md).
+- `--accept-default-write-window SCHEMA.TABLE` lets an
+  `ATTACH PARTITION ... FOR VALUES` run online on a table that has a `DEFAULT`
+  partition. To spare the attach a scan of the `DEFAULT` partition, the run
+  adds a `CHECK` to it that excludes the new bound, so from then until the
+  attach commits, a write the table routes there inside the new bound fails
+  with SQLSTATE `23514`. The window lasts as long as that `CHECK`'s validation
+  scans the `DEFAULT` partition, up to `--validate-timeout`, and then the
+  attach. A plain stop takes the `CHECK` off again; a run killed without that
+  chance (SIGKILL, a lost host) leaves it, and the window, until the same
+  statement is run again. Name the partitioned table, not the partition being
+  attached. With `--dry-run`, the dry run plans the attach as the accepted run
+  takes it; without the flag, it ends in the same refusal as the run, exit 2.
+  The dry run of an attach also ends in the run's refusal for a table the run
+  refuses (missing, not a plain table, or already a child of another table)
+  and for a bound it cannot prove. It cannot be combined with `--force` or
+  `--desired`.
 
 ## Rewrite a table online
 
@@ -1061,8 +1077,11 @@ that is not of the engine's shape (it publishes other tables, say), which
 `discard` never drops: check that nothing uses it, drop it by hand with
 `DROP PUBLICATION`, and run `discard` again. Dropping a live
 run's slot waits for a server process still holding it, such as the stream
-of a run whose host died, which the server ends after `wal_sender_timeout`;
-the whole discard gives up after five minutes.
+of a run whose host died, which the server ends after `wal_sender_timeout`,
+or, where that is `0`, only once the connection is found dead, which can take
+hours; the whole discard gives up after five minutes, and a holder still
+connected then is ended as
+[Free the WAL](replication-slots.md#free-the-wal-resume-drop-the-slot-or-start-over) says.
 
 Dropping the shadow and taking the fence off each take an `ACCESS EXCLUSIVE`
 lock, which waits behind any reader or writer of that table, and the
@@ -1223,7 +1242,7 @@ and row, checksum, and catch-up counters directly; that snapshot is the
 $ pg-sprite migrate --dry-run --json --alter "ALTER TABLE orders ADD COLUMN ref text UNIQUE" > plan.json; echo $?
 2
 $ jq -c '{format_version, table, disposition}' plan.json
-{"format_version": 49,"table":"orders","disposition":"rewrite-required"}
+{"format_version": 50,"table":"orders","disposition":"rewrite-required"}
 ```
 
 The exit code answers the question a pipeline asks first, without parsing

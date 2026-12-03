@@ -759,7 +759,8 @@ type Verdict struct {
 	Abandoned bool `json:"abandoned,omitempty"`
 	// PartitionedIndexFault is set on a failed data-fault verdict of a
 	// partitioned table's index build that stopped on one partition's rows:
-	// the partition and the invalid index the build left there. It is the
+	// the partition and its index the rows broke, and, for a unique build,
+	// whether it removed what it had made or which indexes remain. It is the
 	// field automation branches on to send the verdict to "correct the
 	// rows, then run the same statement again" rather than to a restart;
 	// Detail says the same for a reader. Nil for every other verdict.
