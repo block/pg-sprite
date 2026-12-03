@@ -1151,6 +1151,21 @@ through this invariant's proven removal — `RebuildAbandonedIndex`, or `DropAba
 when the name must be cleared without completing the plan — or through an operator
 following the runbook; a plain `CREATE INDEX` on the occupied name fails as a duplicate
 relation, and the concurrent build path refuses it by proof rather than drop by name.
+One removal of a partitioned table's invalid index is not debris recovery and so is not
+excluded above: a partitioned **unique** index build stopped by a partition's rows drops
+the parent's `ON ONLY` index it created or resumed in that run, with each sub-partitioned
+partition's unattached `ON ONLY` index, because PostgreSQL copies a partitioned table's
+index onto every partition created later as a valid unique index. The same proof standard
+holds: in one transaction, under `ACCESS EXCLUSIVE` on the whole tree bounded by
+`lock_timeout` (LK-2) — the lock the plain drop takes anyway, held before any index so the
+drop cannot hold an index while waiting for its table — each index is re-read by OID and
+must still be the relation the run checked (same name, table, printed definition, a
+partitioned index, invalid, attached to nothing, backing no constraint), and every index
+attached under it must carry the name the build derives for its partition, so an index the
+build adopted from a partition, which the drop would take with it, refuses the unwind; the
+plain `DROP INDEX` names each one, and the transaction commits only once every proven OID is
+gone. The failed partition's own invalid index goes through the recovery above. Whatever it
+cannot prove or lock stays, and is named in `PartitionedIndexUnwindError.Remaining`.
 The one invalid index the diff does drop is a partitioned table's, the leftover of a
 partitioned index build, when the desired file no longer declares it
 (`unfinished-partitioned-index-drop`). The server will not drop it concurrently, so the
@@ -1173,8 +1188,14 @@ invalid index is still never dropped by the diff.
 `RebuildAbandonedIndex` and `DropAbandonedIndex`): locked re-verification and rename,
 pre-/post-drop OID checks, droppability predicate, shared-budget accounting, with
 stale-observation tests that alter the catalog between observation and lock on a real
-database; and `DropUnfinishedPartitionedIndex` for a partitioned table's leftover, with
-held-lock, visible-builder, and turned-valid refusal tests that drop nothing. *Source:*
+database; the unwind in `pkg/executor/partitioned_index_unwind.go` (`proveUnwindRoot`,
+`removeUnwindRoots`), with
+`TestBuildPartitionedIndexRemovesAUniqueBuildStoppedByDuplicateRows`,
+`TestBuildPartitionedIndexRemovesTheUnattachedIndexOfASubPartitionedPartition`,
+`TestBuildPartitionedIndexNamesWhatRemainsWhenItsUnwindIsLockedOut`, and
+`TestBuildPartitionedIndexKeepsTheParentOverAnAdoptedIndex`; and
+`DropUnfinishedPartitionedIndex` for a partitioned table's leftover, with held-lock,
+visible-builder, and turned-valid refusal tests that drop nothing. *Source:*
 PostgreSQL's session-level `ShareUpdateExclusiveLock` on the heap for every `CONCURRENTLY`
 index command; [invalid-index-recovery](invalid-index-recovery.md).
 
