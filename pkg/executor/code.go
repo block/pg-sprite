@@ -954,7 +954,9 @@ func sentinelCode(err error) Code {
 }
 
 // tableLockHeld reports whether err carries dbconn's refusal of a table
-// lock another session holds.
+// lock another session holds. A lock a session took and then saw held by
+// another backend is dbconn's *TableLockHeldElsewhereError, which is not
+// this refusal and matches ErrInvariantViolation.
 func tableLockHeld(err error) bool {
 	_, ok := errors.AsType[*dbconn.TableLockHeldError](err)
 	return ok

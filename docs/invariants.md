@@ -767,7 +767,12 @@ Schema changes serialize per table via a **session-scoped advisory lock** — th
 - A held lock is **never waited for**: contention is reported immediately as a typed
   `TableLockHeldError` naming the holder (backend PID, `application_name`, connect time) and the
   caller refuses. Because contention refuses rather than queues, a caller that needs locks on
-  several tables applies its own ordering policy; the lock does not impose one.
+  several tables applies its own ordering policy; the lock does not impose one. A working
+  transaction's confirmation (`TableLockSession.Confirm`) that finds the lock granted to another
+  backend is a different type, `TableLockHeldElsewhereError`, which matches
+  `ErrInvariantViolation`: the session lost the table it took, a breach, not contention to retry.
+  A confirmation that finds no session holding the lock is `ErrTableLockNotHeld`, which matches
+  `ErrInvariantViolation` for the same reason.
 - A **keepalive** confirms the session still holds the lock on an interval strictly shorter than
   any server/idle timeout that could kill the session (`idle_session_timeout` on the target, the
   pooler's idle limit in front of it); the default is a pg-sprite constant, not derived from any
