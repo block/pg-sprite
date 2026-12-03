@@ -524,7 +524,7 @@ func TestCopierRefusesAnUnconfirmedLock(t *testing.T) {
 	err = c.Run(t.Context(), f.pool)
 	require.ErrorIs(t, err, copier.ErrInvariantViolation, "a lock held by another backend")
 	assert.Equal(t, copier.CauseLockHeldElsewhere, copier.RefusalCauseOf(err))
-	var heldErr *dbconn.TableLockHeldError
+	var heldErr *dbconn.TableLockHeldElsewhereError
 	require.ErrorAs(t, err, &heldErr)
 	assert.Equal(t, rival.BackendPID(), heldErr.Holder.PID)
 	assert.Equal(t, int64(0), f.count(t, shadow.ShadowTable(), "true"))

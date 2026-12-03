@@ -134,7 +134,7 @@ matrix is [capabilities.md](docs/capabilities.md).
 - **Foreign keys** a desired file adds run online (`NOT VALID`, then `VALIDATE`, or partition by partition on a partitioned table before PostgreSQL 18, except the shapes [the build refuses](docs/partitioned-foreign-key-design.md#routing-from-a-desired-file); a referenced table or partition tree it does not take stops the whole plan before anything runs, while a conflict on the parent or a catalog change it finds under its lock stops it after the statements ahead of it commit). One the file no longer declares is dropped as a destructive change, one it moves to a new name is added before the old one is dropped, and one it changes under the same name is dropped and re-added `NOT VALID` in one statement, then validated. A same-name change on a partitioned table is refused; declare the changed key under a new name. A plan that retypes a column, or drops one beside an added column that may rewrite the table, runs its drops first, so while it adds or validates a key it refuses every key drop, whatever the new key's name; apply the column change on its own first. The drop of a key a file cannot declare is refused too.
 - **Renames are refused** unless `--force` names the table, since they break running application instances. An index a desired file declares under a new name is the exception: it is renamed in place and keeps serving.
 - **Destructive changes** need `--allow-destructive SCHEMA.TABLE`, and desired plans also need `--expect-fingerprint`.
-- **Index maintenance** (`DROP INDEX`, `REINDEX`) runs from `migrate --alter` only as an accepted blocking change ([passthrough](docs/lock-budgeted-passthrough.md)); a desired file drops an index concurrently under `--allow-destructive` and `--expect-fingerprint`, and a partitioned table's index only as an accepted blocking drop.
+- **Index maintenance** (`DROP INDEX`, `REINDEX`) runs from `migrate --alter` only as an accepted blocking change ([passthrough](docs/lock-budgeted-passthrough.md)); a desired file drops an index concurrently under `--allow-destructive` and `--expect-fingerprint`, and a partitioned table's index only as an accepted blocking drop, except the invalid leftover of an unfinished partitioned index build, which it drops once no build of it is running.
 - **Non-table objects** such as views, functions, and triggers are outside the declarative model, apart from creating an enum type and adding its labels. A schema listed with `--extension-schema` lends a table only objects an extension installs.
 - **Tables are never dropped**; that stays with the owner of the whole schema.
 
@@ -170,6 +170,10 @@ make test        # full suite; integration tests need Docker
 make test-unit   # unit tests only
 make demo        # runnable tour of the CLI against a local PostgreSQL
 ```
+
+golangci-lint runs one lint at a time per machine, so a commit can pause while
+another lint run, such as one in a second worktree or your editor, finishes.
+Ctrl-C aborts the commit.
 
 Integration tests run against real PostgreSQL through testcontainers.
 [testing.md](docs/testing.md) covers the version matrix and the local database

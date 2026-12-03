@@ -36,17 +36,18 @@ import (
 type ackKind string
 
 const (
-	ackForce            ackKind = "force"
-	ackAcceptBlocking   ackKind = "accept-blocking"
-	ackAllowDestructive ackKind = "allow-destructive"
-	ackRestart          ackKind = "restart"
-	ackBlockWrites      ackKind = "block-writes"
+	ackForce                    ackKind = "force"
+	ackAcceptBlocking           ackKind = "accept-blocking"
+	ackAllowDestructive         ackKind = "allow-destructive"
+	ackRestart                  ackKind = "restart"
+	ackBlockWrites              ackKind = "block-writes"
+	ackAcceptDefaultWriteWindow ackKind = "accept-default-write-window"
 )
 
 // ackKinds is the closed set of acknowledgements, in the order RunDesired
 // rejects them.
 func ackKinds() []ackKind {
-	return []ackKind{ackForce, ackAcceptBlocking, ackAllowDestructive, ackRestart, ackBlockWrites}
+	return []ackKind{ackForce, ackAcceptBlocking, ackAllowDestructive, ackRestart, ackBlockWrites, ackAcceptDefaultWriteWindow}
 }
 
 // field is the Options field that carries the acknowledgement: the one
@@ -65,6 +66,8 @@ func (a ackKind) field(opts *Options) *string {
 		return &opts.CopySwap.Restart
 	case ackBlockWrites:
 		return &opts.CopySwap.BlockWrites
+	case ackAcceptDefaultWriteWindow:
+		return &opts.AcceptDefaultWriteWindow
 	default:
 		return nil
 	}
@@ -82,8 +85,9 @@ func (a ackKind) value(opts Options) (string, bool) {
 
 // Acknowledgements returns the name of every typed acknowledgement the
 // engine takes, in the order [RunDesired] rejects them: "force",
-// "accept-blocking", "allow-destructive", "restart", "block-writes", and
-// any added later. Each name is also the migrate command's flag for it, so
+// "accept-blocking", "allow-destructive", "restart", "block-writes",
+// "accept-default-write-window", and any added later. Each name is also
+// the migrate command's flag for it, so
 // renaming a flag changes this list; before v1 it carries no compatibility
 // promise.
 // An orchestrator that maps its own approval switches onto the engine's
@@ -115,7 +119,8 @@ func (o Options) Acknowledgements() []string {
 
 // WithoutAcknowledgements returns a copy of o with every typed
 // acknowledgement cleared — Force, AcceptBlocking, AllowDestructive,
-// CopySwap.Restart, CopySwap.BlockWrites, and any added later — and every
+// CopySwap.Restart, CopySwap.BlockWrites, AcceptDefaultWriteWindow, and any
+// added later — and every
 // other field unchanged. It is the desired-state front door's view of a
 // policy: an adapter that builds one Options for both front doors passes
 // [RunDesired] o.WithoutAcknowledgements(), which RunDesired never rejects
@@ -147,6 +152,8 @@ func (a ackKind) desiredErr() error {
 		return ErrRestartNotSupported
 	case ackBlockWrites:
 		return ErrBlockWritesNotSupported
+	case ackAcceptDefaultWriteWindow:
+		return ErrAcceptDefaultWriteWindowNotSupported
 	default:
 		return nil
 	}
@@ -270,6 +277,13 @@ func irreversibleOps() []irreversibleOp {
 			loss:    lossAvailability,
 			ack:     ackBlockWrites,
 			refusal: verdict.ReasonCopyAndSwapRefused,
+			desired: desiredRejectsAck,
+		},
+		irreversibleOp{
+			key:     "online attach beside a DEFAULT partition",
+			loss:    lossAvailability,
+			ack:     ackAcceptDefaultWriteWindow,
+			refusal: verdict.ReasonUnsupportedStatement,
 			desired: desiredRejectsAck,
 		},
 	)

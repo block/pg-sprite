@@ -296,13 +296,15 @@ func phaseAfterReconcile(cp checkpoint.Checkpoint) checkpoint.Phase {
 // the one this Reconciler was built for: the recopy pass would then
 // write into a table the row does not describe. A row whose shadow is the
 // built one while the source's fingerprint alone moved is refused as the
-// Runner refuses it, as a source changed under the stopped run.
+// Runner refuses it, as a source changed under the stopped run. As in the
+// Runner, a row whose shadow is the built one names what the run leaves
+// standing, whichever fingerprint moved.
 func (r *Reconciler) checkShadowRow(cp checkpoint.Checkpoint) error {
 	if cp.ShadowTable != r.shadow.ShadowTable() {
 		return refuse(CauseResumeRowMismatch, nil, "checkpoint row for %s.%s names shadow %s, the built shadow is %s", cp.Schema, cp.Table, cp.ShadowTable, r.shadow.ShadowTable())
 	}
 	if cp.TargetFingerprint != r.shadow.TargetFingerprint() {
-		return refuse(CauseResumeRowMismatch, nil, "checkpoint row for %s.%s carries fingerprints of another statement than the built shadow", cp.Schema, cp.Table)
+		return leavesStanding(refuse(CauseResumeRowMismatch, nil, "checkpoint row for %s.%s carries fingerprints of another statement than the built shadow", cp.Schema, cp.Table), cp)
 	}
 	if cp.SourceFingerprint != r.shadow.SourceFingerprint() {
 		// INV: ST-2 — the shadow is the row's; the source moved under it.
