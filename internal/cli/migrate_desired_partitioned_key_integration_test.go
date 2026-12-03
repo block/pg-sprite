@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -144,9 +145,43 @@ CREATE TABLE events (
 	assertKeyOnEveryPartition(t, pool, schema, "events_id_created_at_key", "u")
 }
 
+// partitionKeyIndex is the one index a partition of partitionKeyFixture's
+// events table carries: whether it is valid, and the kind of the constraint
+// it backs, empty when it backs none.
+type partitionKeyIndex struct {
+	valid   bool
+	contype string
+}
+
+// readPartitionKeyIndex reads the one index on schema.partition and returns
+// its name, schema-qualified with every identifier quoted, with its state.
+func readPartitionKeyIndex(t *testing.T, pool *pgxpool.Pool, schema, partition string) (string, partitionKeyIndex) {
+	t.Helper()
+	var indexSchema, indexName string
+	var state partitionKeyIndex
+	var indexes int
+	err := pool.QueryRow(t.Context(), `
+		SELECT n.nspname,
+		       c.relname,
+		       i.indisvalid,
+		       COALESCE(con.contype::text, ''),
+		       count(*) OVER ()
+		  FROM pg_index i
+		  JOIN pg_class c ON c.oid = i.indexrelid
+		  JOIN pg_namespace n ON n.oid = c.relnamespace
+		  LEFT JOIN pg_constraint con ON con.conindid = i.indexrelid AND con.conrelid = i.indrelid
+		 WHERE i.indrelid = to_regclass($1)`,
+		schema+"."+partition).Scan(&indexSchema, &indexName, &state.valid, &state.contype, &indexes)
+	require.NoError(t, err, "partition %s carries an index", partition)
+	require.Equal(t, 1, indexes, "partition %s carries exactly one index", partition)
+	return pgx.Identifier{indexSchema, indexName}.Sanitize(), state
+}
+
 // Duplicate rows in one partition fail its unique build. The desired run
 // fails with the build's failed verdict, data-fault with the server's unique
-// violation, and its error names the partition; the parent gets no key. Once
+// violation, and its error names the partition; the parent gets no key. The
+// verdict's partitioned_index_fault names the partition and the invalid
+// index its failed build left, as the catalog holds them. Once
 // the rows are fixed a rerun resumes: the partition that already has its
 // constraint is reused, the failed build's leftover is replaced, and the
 // table converges.
@@ -168,8 +203,25 @@ func TestMigrateDesiredFailsAPartitionedKeyOnDuplicateRows(t *testing.T) {
 	v := result.Verdicts[0]
 	assert.Equal(t, string(executor.CodeDataFault), v.Code)
 	assert.Equal(t, "23505", v.SQLState, "unique_violation: the rows, not the engine, stopped the run")
+	assert.False(t, v.Abandoned, "no copy-and-swap run was abandoned")
+	assert.Zero(t, v.FailedStep, "the key build is not a lone concurrent index build")
 	_, found := readKeyAdoption(t, pool, schema, "events_pkey")
 	assert.False(t, found, "the parent's key was never added")
+
+	// The verdict names February and the invalid index its failed build left
+	// there, the same leftovers the catalog holds: January kept the key
+	// constraint it got before the stop, and February has its build's
+	// invalid unique index with no constraint. The key build removes nothing
+	// it made, so the fault is not unwound and names nothing remaining.
+	_, january := readPartitionKeyIndex(t, pool, schema, "events_2026_01")
+	assert.Equal(t, partitionKeyIndex{valid: true, contype: "p"}, january, "January kept the key it got before the stop")
+	februaryIndex, february := readPartitionKeyIndex(t, pool, schema, "events_2026_02")
+	assert.Equal(t, partitionKeyIndex{valid: false}, february, "February keeps its build's invalid index, with no constraint")
+	assert.Equal(t, &verdict.PartitionedIndexFault{
+		Index:     februaryIndex,
+		Partition: pgx.Identifier{schema, "events_2026_02"}.Sanitize(),
+		Resumable: true,
+	}, v.PartitionedIndexFault, "the fault names February and its invalid index, and a rerun resumes once the rows are corrected")
 
 	_, err = pool.Exec(t.Context(), fmt.Sprintf(`
 		DELETE FROM %s.events

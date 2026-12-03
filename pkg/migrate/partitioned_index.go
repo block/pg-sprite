@@ -224,8 +224,10 @@ func partitionedIndexFailureVerdict(st statement.Statement, err error) verdict.V
 // could not prove its own is placed on no table and is not resumable: it
 // gets the investigation steps the plain build gives. A unique build that
 // removed what it had made (*executor.PartitionedIndexUnwindError) is unwound
-// when nothing remains, and names what remains otherwise. It reports false for
-// every other failure.
+// when nothing remains, and names what remains otherwise. The partitioned key
+// build reads its duplicate rows the same way; it never unwinds, so its fault
+// is never unwound and names nothing remaining. It reports false for every
+// other failure.
 func partitionedIndexDataFault(err error) (*verdict.PartitionedIndexFault, bool) {
 	invalidErr, ok := errors.AsType[*executor.InvalidIndexError](err)
 	if !ok || invalidErr.Code() != executor.CodeDataFault {

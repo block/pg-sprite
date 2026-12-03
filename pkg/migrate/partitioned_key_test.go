@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -95,4 +96,51 @@ func TestPartitionedKeyFailureVerdictCarriesTheCode(t *testing.T) {
 
 	unknown := partitionedKeyFailureVerdict(st, &executor.CommitOutcomeUnknownError{})
 	assert.Contains(t, unknown.Detail, "outcome unknown: a COMMIT did not return success")
+}
+
+// A partition whose duplicate rows break its unique build stops the key
+// build with a data-fault verdict whose partitioned_index_fault names the
+// partition and the invalid index the failed build left on it, resumable once
+// the rows are corrected. The key build adds nothing to the parent before its
+// last step and removes nothing it made, so the fault is not unwound and
+// names nothing remaining, and the detail says the earlier partitions keep
+// their constraints. An invalid index the run could not prove its own is
+// placed on no table and is not resumable.
+func TestPartitionedKeyFailureVerdictNamesThePartitionOfADataFault(t *testing.T) {
+	st, err := statement.ParseOne("ALTER TABLE billing.orders ADD CONSTRAINT orders_pkey PRIMARY KEY (id, placed_at)")
+	require.NoError(t, err)
+	build := &pgconn.PgError{Code: "23505", Message: `could not create unique index "orders_2026_02_pkey"`}
+	failed := func(cleanup error) error {
+		return fmt.Errorf("build the key index of partition billing.orders_2026_02: %w", &executor.InvalidIndexError{
+			Schema: "billing", Index: "orders_2026_02_pkey", Table: "orders_2026_02", Build: build, Cleanup: cleanup,
+		})
+	}
+
+	t.Run("own leftover", func(t *testing.T) {
+		v := partitionedKeyFailureVerdict(st, failed(executor.ErrBuildLeftInvalidIndex))
+		assert.Equal(t, verdict.OutcomeFailed, v.Outcome)
+		assert.Equal(t, string(executor.CodeDataFault), v.Code)
+		assert.False(t, v.Abandoned, "no copy-and-swap run was abandoned")
+		assert.Zero(t, v.FailedStep, "the key build is not a lone concurrent index build")
+		assert.Equal(t, &verdict.PartitionedIndexFault{
+			Index:     `"billing"."orders_2026_02_pkey"`,
+			Partition: `"billing"."orders_2026_02"`,
+			Resumable: true,
+		}, v.PartitionedIndexFault)
+		assert.Equal(t, `the rows of partition "billing"."orders_2026_02" violate index "billing"."orders_2026_02_pkey", `+
+			"so its concurrent build failed and every rerun meets the same rows until they are corrected; "+
+			"the partitioned key build stopped there, leaving the partitions that got the key before the stop with their constraints, "+
+			"billing.orders without the key, so a partition created later inherits nothing, and the partitions after it not yet reached by this run, "+
+			`and "billing"."orders_2026_02_pkey" invalid on "billing"."orders_2026_02" with no constraint — correct the rows, then run the same statement again: `+
+			"it drops that invalid index, builds it again, and resumes from the partitions that have the key, "+
+			"and a later partition whose rows break the key stops it the same way", v.Detail)
+	})
+	t.Run("a leftover not proven this run's own", func(t *testing.T) {
+		v := partitionedKeyFailureVerdict(st, failed(executor.ErrAbandonmentUnproven))
+		assert.Equal(t, string(executor.CodeDataFault), v.Code)
+		assert.Equal(t, &verdict.PartitionedIndexFault{Index: `"billing"."orders_2026_02_pkey"`}, v.PartitionedIndexFault,
+			"the leftover is placed on no table the run did not prove, and is inspected before a rerun")
+		assert.Contains(t, v.Detail, unprovenInvalidIndexLeftover)
+		assert.NotContains(t, v.Detail, "orders_2026_02\"", "no partition is named for an index the run did not prove its own")
+	})
 }

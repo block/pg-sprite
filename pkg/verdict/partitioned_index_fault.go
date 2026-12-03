@@ -13,6 +13,13 @@ package verdict
 // A unique build cannot keep them, because PostgreSQL copies the parent's
 // index onto every partition created later as a valid unique index, so it
 // removes what it made (Unwound), and Remaining names what it could not.
+// A partitioned table's key build (ADD PRIMARY KEY or ADD UNIQUE) whose
+// partition's duplicate rows broke that partition's unique index carries the
+// same fault. It gives the parent its constraint only in its last step, so a
+// stop leaves nothing on the parent for a partition created later to
+// inherit: it keeps the constraints of the partitions that got the key
+// before the stop and the failed build's invalid index on Partition, with no
+// constraint, and reports Unwound false with no Remaining.
 type PartitionedIndexFault struct {
 	// Index is the partition's index whose build the rows broke,
 	// schema-qualified with every identifier quoted, as DROP INDEX
@@ -39,15 +46,15 @@ type PartitionedIndexFault struct {
 	// before it stopped: the parent's index, with the partition indexes
 	// attached to it, each sub-partitioned partition's index not yet
 	// attached, and Index itself. Nothing is left for a partition created
-	// later to inherit. False for a build that is not unique, which keeps
-	// what it built, and for a unique build that could not remove
-	// everything, which names what is left in Remaining.
+	// later to inherit. False for a build that is not unique and for a key
+	// build, which keep what they built, and for a unique build that could
+	// not remove everything, which names what is left in Remaining.
 	Unwound bool `json:"unwound"`
 	// Remaining lists the indexes a unique build made and could not
 	// remove when it stopped, each schema-qualified with every identifier
 	// quoted: the parent's index, a sub-partitioned partition's index, or
 	// Index. While the parent's index remains, every partition created
 	// later gets a valid copy of it that refuses duplicate keys. Empty when
-	// Unwound, and for a build that is not unique.
+	// Unwound, for a build that is not unique, and for a key build.
 	Remaining []string `json:"remaining,omitempty"`
 }

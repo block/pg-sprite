@@ -745,8 +745,8 @@ type Verdict struct {
 	// index build that failed on the rows, not a copy-and-swap run: there
 	// is no run to abandon or restart, and the build's invalid index is
 	// the leftover Detail names. A data-fault verdict that carries
-	// PartitionedIndexFault is a partitioned table's index build, not a
-	// copy-and-swap run either. It is the field automation branches on;
+	// PartitionedIndexFault is a partitioned table's index or key build, not
+	// a copy-and-swap run either. It is the field automation branches on;
 	// Detail says the same for a reader.
 	// False for every other verdict, including a refusal: a run whose lock
 	// session is lost after its discard finished comes back as the
@@ -755,9 +755,10 @@ type Verdict struct {
 	// DesiredResult.Verdicts, not on the aggregate.
 	Abandoned bool `json:"abandoned,omitempty"`
 	// PartitionedIndexFault is set on a failed data-fault verdict of a
-	// partitioned table's index build that stopped on one partition's rows:
-	// the partition and its index the rows broke, and, for a unique build,
-	// whether it removed what it had made or which indexes remain. It is the
+	// partitioned table's index build, or of its key build (ADD PRIMARY KEY
+	// or ADD UNIQUE), that stopped on one partition's rows: the partition
+	// and its index the rows broke, and, for a unique index build, whether
+	// it removed what it had made or which indexes remain. It is the
 	// field automation branches on to send the verdict to "correct the
 	// rows, then run the same statement again" rather than to a restart;
 	// Detail says the same for a reader. Nil for every other verdict.

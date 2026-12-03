@@ -898,7 +898,7 @@ read of the tree refuses before any partition is touched. The codes of its own r
 | `partitioned-key-name-taken` | the refused partition is untouched; earlier partitions keep their key constraints | no, permanent | The name the key needs on a partition, for its index and constraint, is held by something that is not the requested key. Nothing is renamed or dropped; an operator renames or drops the occupant, then the same statement resumes |
 | `partitioned-key-conflict` | the refused partition is untouched; earlier partitions keep their key constraints | no, permanent | The partition already has a key constraint that conflicts with the requested one: two that match it, one on the same columns of another kind or definition or `DEFERRABLE`, one already attached to a parent's constraint, or another primary key. An operator resolves the partition's constraint, then the same statement resumes |
 | `partitioned-key-nullable-column` | nothing when the parent's column allows NULL; otherwise the refused partition is untouched, or keeps a built index with no constraint when a column lost `NOT NULL` during the step, and earlier partitions keep their key constraints | no, permanent | A primary key column allows NULL on the parent or a partition, or its not-null constraint is `NOT VALID` (PostgreSQL 18), so adding the key would scan the table under `ACCESS EXCLUSIVE`. An operator makes the columns `NOT NULL`, or validates the constraint, then the same statement resumes and reuses any built index |
-| `data-fault` | earlier partitions keep their key constraints; the failed partition keeps the invalid index its unique build left, with no constraint | yes, once the rows are corrected; never `--restart` | A partition's rows break the key (duplicate values). The returned error is an `*executor.InvalidIndexError` naming the partition (`Table`, in `Schema`) and the invalid index (`Index`); the failed verdict carries no `partitioned_index_fault` and its `detail` names no partition yet, so an adapter takes them from the error. Correct the partition's rows, then run the same statement again: when the error's `Cleanup` is `executor.ErrBuildLeftInvalidIndex` the rerun proves that index abandoned, drops it, builds it again, and resumes; otherwise inspect the index first ([runbook](invalid-index-recovery.md#a-build-that-failed-on-its-rows-data-fault)) |
+| `data-fault` | earlier partitions keep their key constraints; the failed partition keeps the invalid index its unique build left, with no constraint | yes, once the rows are corrected; never `--restart` | A partition's rows break the key (duplicate values). The returned error is an `*executor.InvalidIndexError` naming the partition (`Table`, in `Schema`) and the invalid index (`Index`), and `migrate.Run`'s failed verdict carries the same facts in `partitioned_index_fault`, as the partitioned index build's does: `index` and `partition`, each schema-qualified with every identifier quoted, and `resumable`. The build gives the parent its constraint only in its last step and removes nothing it made, so there is no parent index for a partition created later to inherit, and the field always says `unwound: false` with no `remaining`. Correct the partition's rows, then run the same statement again: with `resumable: true` (the error's `Cleanup` is `executor.ErrBuildLeftInvalidIndex`) the rerun proves that index abandoned, drops it, builds it again, and resumes; with `resumable: false` the run could not prove the index its own and the field names no partition: inspect the index first ([runbook](invalid-index-recovery.md#a-build-that-failed-on-its-rows-data-fault)) |
 
 ### Outcomes of a partitioned foreign key build
 
@@ -1195,7 +1195,7 @@ refusal row executed nothing and exits 2:
 | `partitioned-key-name-taken`, `partitioned-key-conflict`, `foreign-table-partition`, `partition-detach-pending` | failed with the code; the dry run does not read these and reports `execute` | Something on a partition stands in the way (an occupant of the derived name, a conflicting or `DEFERRABLE` key, a foreign table, a `DETACH PARTITION ... CONCURRENTLY` left unfinished); an operator removes it or finishes the detach with `FINALIZE`, then the same statement resumes |
 | `partitioned-key-unsettled` | failed with the code | Partitions kept appearing; retry the same statement |
 | `not-partitioned-table`, `invariant-violation`, `invalid-index-*`, `commit-outcome-unknown`, `budget-*`, `table-lock-held` | failed, as for the partitioned index build above | Route as in [the partitioned index build table](#outcomes-of-a-partitioned-index-build) |
-| `data-fault` | failed with the code, with no `abandoned`, `failed_step`, or `partitioned_index_fault`; the `detail` names no partition | Route as the key build's own `data-fault` row above says: correct the rows, then run the same statement again; never `--restart` |
+| `data-fault` | failed with the code and `partitioned_index_fault` (`index`, `partition`, `resumable`, `unwound: false`, no `remaining`), with no `abandoned` or `failed_step`; the `detail` names the invalid index, and the partition when `resumable` is true, and says the partitions that got the key before the stop keep their constraints and the parent has none | Route on `partitioned_index_fault` as the key build's own `data-fault` row above says: correct the rows, then run the same statement again; never `--restart` |
 
 "Before the build changed anything" means before any partition got the key and before any
 partition's concurrent index build began: that build commits before the partition's constraint
@@ -1613,9 +1613,10 @@ the verdict's `abandoned` field, not by the detail's wording. Other builds also 
 
 1. `abandoned: true` — the copy-and-swap run was discarded: correct the data or the
    statement, then rerun as written.
-2. `partitioned_index_fault` present — a partitioned table's index build stopped on one
-   partition's rows (duplicate values under a unique index, or an index expression raising
-   on a row). It is not a copy-and-swap run: there is no run to restart, and `--restart`
+2. `partitioned_index_fault` present — a partitioned table's index build or key build
+   (`ADD PRIMARY KEY` or `ADD UNIQUE`) stopped on one partition's rows (duplicate values
+   under a unique index, or an index expression raising on a row). It is not a
+   copy-and-swap run: there is no run to restart, and `--restart`
    is never the remedy. `partitioned_index_fault.index` is the partition's index the rows
    broke and `partition` the partition it sits on, each schema-qualified with every
    identifier quoted, in the partition's own schema: the index as `DROP INDEX
@@ -1630,7 +1631,12 @@ the verdict's `abandoned` field, not by the detail's wording. Other builds also 
    still in place, each quoted the same way, and while a partitioned one among them stays,
    every partition created under the table gets a copy of it, so rerun soon. A build that
    is not unique keeps the parent's invalid index and the partition indexes built before
-   the stop (`unwound: false`, no `remaining`). With `resumable: true` the run proved the
+   the stop (`unwound: false`, no `remaining`). A key build gives the parent its
+   constraint only in its last step, so it leaves nothing on the parent for a partition
+   created later to inherit and removes nothing: the partitions that got the key before
+   the stop keep their constraints, and the failed build's invalid index stays on
+   `partition` with no constraint (`unwound: false`, no `remaining`). The action is the
+   same for both builds. With `resumable: true` the run proved the
    failed build's index its own: correct the partition's rows, then run the same statement
    again; the rerun drops whatever of that index is left, builds it again, and resumes from
    what remains, and a later partition whose rows also break the index stops it the same
@@ -1644,8 +1650,8 @@ the verdict's `abandoned` field, not by the detail's wording. Other builds also 
 4. None of them — the verdict does not say which route ran, so take it from the statement
    the adapter ran. A copy-and-swap run whose abandon did not finish says so in its `detail`
    (the run "could not be abandoned"): correct the data or the statement, then rerun with
-   `--restart`. A partitioned table's key build, foreign key build, or partition attach
-   routes as its own outcome table above says, and none of them is restarted. Any other
+   `--restart`. A partitioned table's foreign key build or partition attach routes as its
+   own outcome table above says, and neither is restarted. Any other
    unmarked data fault, such as one from an engine older than these fields, goes to an
    operator with its `detail`; do not restart it.
 
@@ -1653,7 +1659,10 @@ On `RunDesired` the fields are on the failed entry of `DesiredResult.Verdicts`, 
 aggregate. An engine from before `abandoned` existed abandons the same way but never writes
 it, and one from before `partitioned_index_fault` existed names the partition and its index
 only in the detail, so an adapter that reads CLI output from binaries of mixed age keeps
-reading the detail for those.
+reading the detail for those. An engine from before the key build carried
+`partitioned_index_fault` writes its data fault with none of these fields and a detail that
+names no partition: route it by the statement the adapter ran, as the key build's outcome
+table says (correct the rows, then run the same statement again, never `--restart`).
 
 **What a restart will not discard.** A `cutover` row whose swap the catalog shows committed
 is refused with `restart-swap-committed` and left as found: the shadow already bears the
