@@ -549,7 +549,7 @@ func (f attachPartitionFlow) prepare(ctx context.Context, parentOID uint32, m at
 		return err
 	}
 	node := standaloneTable(table.oid, table.schema, table.name)
-	indexes, err := ensureAttachIndexes(ctx, f.pool, parentOID, node, f.opts.Index, f.tracker, f.started)
+	indexes, err := ensureAttachIndexes(ctx, f.pool, parentOID, node, f.opts.Index, f.tracker, f.runStep, f.started)
 	for _, ix := range indexes {
 		f.record(AttachPartitionStepIndex, ix.parentIndex, string(ix.action))
 	}

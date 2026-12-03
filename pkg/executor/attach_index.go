@@ -27,7 +27,8 @@ import (
 // cannot give the table: an EXCLUDE constraint's, or a key constraint whose
 // index is not the plain unique btree index on its columns the leaf key step
 // builds, or that is DEFERRABLE. Nothing is built for it. It is also returned
-// for a table to attach that is not a plain table, such as a partitioned one.
+// for a table to attach that is neither a plain nor a partitioned table, and
+// for a parent key constraint a partitioned table to attach lacks.
 var errAttachIndexUnsupported = errors.New("the step cannot give the table this index of the partitioned parent")
 
 // attachIndexAction says what the step did for one index of the parent.
@@ -83,17 +84,23 @@ type parentIndex struct {
 // parent's advisory table lock (LK-1), and the pool needs the concurrent
 // build's two connections.
 //
-// Every concurrent build, and every removal of an earlier build's debris,
-// is told to started first, and each build reports to tracker, which polls
-// the build's progress and stops it with Tracker.CancelBuild (LK-2). Either
-// may be nil.
+// The table may itself be partitioned. A parent index that backs no
+// constraint is then given as a valid partitioned index of the table
+// (ensureAttachPartitionedIndex), and a key constraint only when the
+// pairing already gives it one (pairedPartitionedKey).
+//
+// Every concurrent build on a plain table, and every removal of an earlier
+// build's debris, is told to started first; a partitioned table's build
+// reports each of its statements on runStep instead. Each build reports to
+// tracker, which polls the build's progress and stops it with
+// Tracker.CancelBuild (LK-2). tracker and started may be nil.
 func ensureAttachIndexes(ctx context.Context, pool *pgxpool.Pool, parentOID uint32, table partitionNode, b ConcurrentBudget,
-	tracker *progress.Tracker, started attachProofStatementStarted) ([]attachIndexResult, error) {
+	tracker *progress.Tracker, runStep int, started attachProofStatementStarted) ([]attachIndexResult, error) {
 	if !table.standalone {
 		return nil, fmt.Errorf("%w: the attach index step takes a standalone table, got %s", ErrInvariantViolation, table.qualified())
 	}
-	if table.relkind != "r" {
-		return nil, fmt.Errorf("%w: %s is of kind %q, and the step gives indexes to a plain table only",
+	if table.relkind != "r" && table.relkind != "p" {
+		return nil, fmt.Errorf("%w: %s is of kind %q, and the step gives indexes to a plain or partitioned table only",
 			errAttachIndexUnsupported, table.qualified(), table.relkind)
 	}
 	if err := b.validate(); err != nil {
@@ -121,11 +128,15 @@ func ensureAttachIndexes(ctx context.Context, pool *pgxpool.Pool, parentOID uint
 		switch {
 		case pi.contype == "x":
 			err = fmt.Errorf("%w: index %s backs an exclusion constraint", errAttachIndexUnsupported, pi.facts.name)
+		case pi.contype != "" && table.subPartitioned():
+			res, err = pairedPartitionedKey(pi, table, paired[i], tableIndexName)
 		case pi.contype != "":
 			res, err = ensureAttachKeyIndex(ctx, pool, tx, pi, table, taken, b, tracker, started)
 		case paired[i] != 0:
 			res = attachIndexResult{parentIndex: pi.facts.name, action: attachIndexFound,
 				index: tableIndexName[paired[i]], indexOID: paired[i]}
+		case table.subPartitioned():
+			res, err = ensureAttachPartitionedIndex(ctx, pool, pi, table, b, tracker, runStep)
 		default:
 			res, err = ensureAttachPlainIndex(ctx, pool, tx, pi, table, taken, b, tracker, started)
 		}
