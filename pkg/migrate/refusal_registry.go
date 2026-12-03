@@ -150,6 +150,7 @@ func siteRefusals() []siteRefusal {
 		{"declarative-foreign-key/undeclarable", plan.UndeclarableForeignKeyRefusal()},
 		{"plan-incoherent", planIncoherentRefusal()},
 		{"copy-and-swap-not-enabled", copySwapNotEnabledRefusal()},
+		{"partitioned-index-rebuild", partitionedIndexRebuildRefusal()},
 		{"copy-and-swap-run-stopped", copySwapRunStoppedRefusal()},
 		{"row-security-unsupported", rowSecurityUnsupportedRefusal()},
 		{"row-security-missing-table", plan.RowSecurityMissingTableRefusal()},
