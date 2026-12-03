@@ -119,14 +119,14 @@ func TestListInvalidIndexesNamesABuildStillRunning(t *testing.T) {
 	}()
 
 	var running schemadiff.InvalidIndex
-	require.Eventually(t, func() bool {
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
 		got, err := schemadiff.ListInvalidIndexes(t.Context(), superuser, schema)
-		require.NoError(t, err)
-		if len(got) != 1 || got[0].BuilderPID == 0 {
-			return false
+		if !assert.NoError(c, err) {
+			return
 		}
-		running = got[0]
-		return true
+		if assert.Len(c, got, 1) && assert.NotZero(c, got[0].BuilderPID) {
+			running = got[0]
+		}
 	}, 30*time.Second, 50*time.Millisecond, "the blocked build must show as building its index")
 	assert.Equal(t, "t_c_idx", running.Name)
 	assert.True(t, running.BuilderObservable)
@@ -168,14 +168,14 @@ INSERT INTO %[1]s.pads SELECT g, pg_catalog.repeat('x', 200) FROM pg_catalog.gen
 		done <- err
 	}()
 	var builder uint32
-	require.Eventually(t, func() bool {
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
 		got, err := schemadiff.ListInvalidIndexes(t.Context(), pool, schema)
-		require.NoError(t, err)
-		if len(got) != 1 || !got[0].Ready || got[0].BuilderPID == 0 {
-			return false
+		if !assert.NoError(c, err) {
+			return
 		}
-		builder = got[0].BuilderPID
-		return true
+		if assert.Len(c, got, 1) && assert.True(c, got[0].Ready) && assert.NotZero(c, got[0].BuilderPID) {
+			builder = got[0].BuilderPID
+		}
 	}, 30*time.Second, 50*time.Millisecond, "the held build must reach a ready index")
 	var cancelled bool
 	require.NoError(t, pool.QueryRow(t.Context(), "SELECT pg_catalog.pg_cancel_backend($1)", int32(builder)).Scan(&cancelled))
@@ -241,13 +241,15 @@ INSERT INTO %[1]s.events VALUES (1, 'dup', 'a'), (2, 'dup', 'a');`, schema))
 		got, err := schemadiff.ListInvalidIndexes(t.Context(), pool, schema)
 		done <- listing{got, err}
 	}()
-	require.Eventually(t, func() bool {
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
 		var waiting bool
-		require.NoError(t, pool.QueryRow(t.Context(), `
+		err := pool.QueryRow(t.Context(), `
 			SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_locks l
 			               JOIN pg_catalog.pg_class c ON c.oid = l.relation
-			               WHERE NOT l.granted AND c.relname = 'events_kind_key')`).Scan(&waiting))
-		return waiting
+			               WHERE NOT l.granted AND c.relname = 'events_kind_key')`).Scan(&waiting)
+		if assert.NoError(c, err) {
+			assert.True(c, waiting)
+		}
 	}, 30*time.Second, 20*time.Millisecond, "the listing must wait on the drop's lock")
 	require.NoError(t, dropper.Commit(t.Context()))
 
