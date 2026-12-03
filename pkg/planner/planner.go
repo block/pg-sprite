@@ -420,8 +420,8 @@ type Decision struct {
 	//
 	// The proof is of the operation as submitted, which a forced run
 	// executes. It says nothing of SaferSQL: a SET NOT NULL over a validated
-	// check is proven, yet its sequence adds and validates a helper of its
-	// own, which reads every row. A caller that runs SaferSQL reads which of
+	// check is proven, yet its sequence validates a helper check, adding it
+	// first when it is absent, which reads every row. A caller that runs SaferSQL reads which of
 	// its steps are catalog-only from CatalogOnlySteps alone.
 	ProvenCatalogOnly bool `json:"proven_catalog_only,omitempty"`
 	// CatalogOnlySteps lists the steps of SaferSQL that change only the
@@ -1983,6 +1983,11 @@ func classifyOp(op statement.Op, st statement.Statement, facts Facts, sql string
 		// before the statement runs, and another operation in it can drop
 		// that check: PostgreSQL runs a DROP CONSTRAINT before SET NOT NULL,
 		// which then scans every row.
+		//
+		// The sequence still runs over a validated check. The facts were
+		// read at plan time, and a check dropped before the apply would leave
+		// a bare SET NOT NULL to scan every row under ACCESS EXCLUSIVE, while
+		// the sequence validates its helper under SHARE UPDATE EXCLUSIVE.
 		//
 		// A column already NOT NULL on every table of the tree makes the
 		// statement a no-op PostgreSQL runs on the catalog alone, so there
