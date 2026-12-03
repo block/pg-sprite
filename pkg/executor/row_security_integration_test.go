@@ -19,15 +19,17 @@ import (
 	"github.com/block/pg-sprite/pkg/statement"
 )
 
+// rlsFixture returns a pool on a database of the test's own, and a schema
+// in it holding the documents table with one policy.
+//
+// A row-security run writes catalogs such as pg_depend (its scratch schema,
+// each policy drop) under a short lock budget. On a shared server another
+// session's lock on those catalogs can outlast that budget, and the run would
+// end on it before the change the test exercises. Catalogs are per database,
+// so in a database of its own no other session holds a lock the run waits on.
 func rlsFixture(t *testing.T) (*pgxpool.Pool, string) {
 	t.Helper()
-	return rlsFixtureOn(t, testutil.StartPostgres(t))
-}
-
-// rlsFixtureOn is rlsFixture on the database url connects to.
-func rlsFixtureOn(t *testing.T, url string) (*pgxpool.Pool, string) {
-	t.Helper()
-	pool, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: url})
+	pool, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: testutil.NewDatabase(t, testutil.StartPostgres(t))})
 	require.NoError(t, err)
 	t.Cleanup(pool.Close)
 	schema := testutil.NewSchema(t, pool)
@@ -282,16 +284,11 @@ func TestExecuteRowSecurityUsesOneConnectionAndQuotedNames(t *testing.T) {
 
 // A run that outlives its statement budget after its live DDL has started
 // ends as budget-statement-exceeded and rolls every policy change back.
-//
-// The run gets a database of its own. Before the trigger fires, the run
-// writes catalogs such as pg_depend (the scratch schema, the policy drop),
-// and on a shared server another package's catalog churn, such as an
-// autovacuum truncating that catalog, can hold a lock on them longer than
-// the lock budget: the run would then end on its lock budget before any
-// live DDL. Catalogs are per database, so here no other session holds a
-// lock the run waits on, and only the statement budget can end it.
+// The fixture's database of its own means no other session's catalog lock
+// can end the run on its lock budget first, so only the statement budget
+// can end it.
 func TestExecuteRowSecurityDeadlineRollsBackLiveDDL(t *testing.T) {
-	pool, schema := rlsFixtureOn(t, testutil.NewDatabase(t, testutil.StartPostgres(t)))
+	pool, schema := rlsFixture(t)
 	before, err := schemadiff.Introspect(t.Context(), pool, schema, "documents")
 	require.NoError(t, err)
 	// Stall after live policy creation to exhaust the whole attempt budget.
