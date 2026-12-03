@@ -127,7 +127,10 @@ import (
 // Version 51 added the statement-level rule_kept_by field, which names the
 // check or foreign key constraint that keeps the rule a dropped constraint
 // enforced, and which the fingerprint does not cover.
-const FormatVersion = 51
+// Version 52 added the statement-level drop_and_add field, which shows a
+// refused generated-expression change as the drop and re-add a server older
+// than PostgreSQL 17 needs, and which the fingerprint does not cover.
+const FormatVersion = 52
 
 // Source identifies which front door derived the plan.
 type Source string
@@ -245,6 +248,15 @@ type Statement struct {
 	// (see schemadiff.Change.Renames). Out of the JSON report for the same
 	// reason as Adopts: the SQL already identifies the change.
 	Renames *schemadiff.IndexRename `json:"-"`
+	// DropAndAdd is set on a diff-derived set-generated-expression statement
+	// planned against a server older than PostgreSQL 17, which has no SET
+	// EXPRESSION: the drop and re-add of the column that replaces its
+	// expression there (see schemadiff.Change.DropAndAdd), so a reviewer
+	// sees a statement the server can run. It also drops the column's
+	// indexes and every object that depends on it. It is never executed,
+	// since the statement it stands for is refused. Explanatory: the
+	// fingerprint does not cover it.
+	DropAndAdd string `json:"drop_and_add,omitempty"`
 	// DropsHelper is the helper CHECK that a SET NOT NULL running as the
 	// online helper-constraint sequence adds and then drops in a later
 	// step, with the definition the helper has once validated (see

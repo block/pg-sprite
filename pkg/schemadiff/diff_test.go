@@ -765,8 +765,9 @@ func TestDiffGeneratedColumnExpressionChange(t *testing.T) {
 	changes, err := Diff("public", live, desired)
 	require.NoError(t, err)
 	require.Equal(t, []Change{{
-		SQL:  `ALTER TABLE "public"."events" ALTER COLUMN "name_upper" SET EXPRESSION AS (lower((name)::text))`,
-		Kind: ChangeSetGeneratedExpression,
+		SQL:        `ALTER TABLE "public"."events" ALTER COLUMN "name_upper" SET EXPRESSION AS (lower((name)::text))`,
+		DropAndAdd: `ALTER TABLE "public"."events" DROP COLUMN "name_upper", ADD COLUMN "name_upper" text GENERATED ALWAYS AS (lower((name)::text)) STORED`,
+		Kind:       ChangeSetGeneratedExpression,
 	}}, changes)
 
 	desired.Columns[len(desired.Columns)-1].Type = "character varying"
@@ -800,8 +801,9 @@ func TestDiffVirtualGeneratedColumn(t *testing.T) {
 	changes, err := Diff("public", live, virtual)
 	require.NoError(t, err)
 	require.Equal(t, []Change{{
-		SQL:  `ALTER TABLE "public"."events" ALTER COLUMN "doubled" SET EXPRESSION AS ((id * 3))`,
-		Kind: ChangeSetGeneratedExpression,
+		SQL:        `ALTER TABLE "public"."events" ALTER COLUMN "doubled" SET EXPRESSION AS ((id * 3))`,
+		DropAndAdd: `ALTER TABLE "public"."events" DROP COLUMN "doubled", ADD COLUMN "doubled" integer GENERATED ALWAYS AS ((id * 3)) VIRTUAL`,
+		Kind:       ChangeSetGeneratedExpression,
 	}}, changes)
 }
 

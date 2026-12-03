@@ -220,6 +220,13 @@ type Change struct {
 	// gives the desired name and the definition the plan matched it by.
 	// The rename runs only while the index still has that definition.
 	Renames *IndexRename `json:"-"`
+	// DropAndAdd is set on a ChangeSetGeneratedExpression: the one statement
+	// that replaces the expression on a server older than PostgreSQL 17,
+	// which has no SET EXPRESSION. It drops the column and adds it back
+	// under the desired definition, which also drops the column's indexes
+	// and every object that depends on it. It is shown for review and never
+	// executed: the change it stands for is refused.
+	DropAndAdd string `json:"-"`
 }
 
 // DroppedKind names the kind of object a destructive change removes.
@@ -921,8 +928,9 @@ func alterColumnChanges(table string, live, desired Column) ([]Change, error) {
 	var changes []Change
 	if desired.IsGenerated() && live.Default != desired.Default {
 		changes = append(changes, Change{
-			SQL:  "ALTER TABLE " + table + " ALTER COLUMN " + col + " SET EXPRESSION AS (" + desired.Default + ")",
-			Kind: ChangeSetGeneratedExpression,
+			SQL:        "ALTER TABLE " + table + " ALTER COLUMN " + col + " SET EXPRESSION AS (" + desired.Default + ")",
+			Kind:       ChangeSetGeneratedExpression,
+			DropAndAdd: "ALTER TABLE " + table + " DROP COLUMN " + col + ", ADD COLUMN " + collatedColumnDef(desired),
 		})
 	}
 	if live.Type != desired.Type {

@@ -164,7 +164,13 @@ const (
 // preflight are as writeExecutionNotes takes them.
 func writeStatementDiagnostics(w *stickyWriter, n int, ps plan.Statement, runner, desiredTable string, preflight copySwapPreflightRead) (steps, refused int) {
 	w.entry(fmt.Sprintf("statement %d:", n))
-	w.printf("  %s;\n", ps.SQL)
+	// A server older than PostgreSQL 17 cannot run SET EXPRESSION, so the
+	// plan shows the drop and re-add that state the change there.
+	if ps.DropAndAdd != "" {
+		w.printf("  %s;\n", ps.DropAndAdd)
+	} else {
+		w.printf("  %s;\n", ps.SQL)
+	}
 	codes := writeRefusal(w, ps)
 	refused = len(codes) // at most one refusal code per statement
 	// Every not-null-without-default column of a statement shares one

@@ -1025,7 +1025,7 @@ func TestReportJSONShape(t *testing.T) {
 	raw, err := json.Marshal(r)
 	require.NoError(t, err)
 	assert.JSONEq(t, fmt.Sprintf(`{
-		"format_version": 51,
+		"format_version": 52,
 		"source": "diff",
 		"schema": "public",
 		"table": "t",
@@ -1106,7 +1106,7 @@ func TestReportJSONOmitsUnsetOptionalFields(t *testing.T) {
 	raw, err := json.Marshal(r)
 	require.NoError(t, err)
 	assert.JSONEq(t, `{
-		"format_version": 51,
+		"format_version": 52,
 		"source": "alter",
 		"disposition": "execute",
 		"fingerprint": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
@@ -1152,7 +1152,7 @@ func TestResumeStoppedRunPlansTheResume(t *testing.T) {
 	raw, err := json.Marshal(r)
 	require.NoError(t, err)
 	assert.JSONEq(t, fmt.Sprintf(`{
-		"format_version": 51,
+		"format_version": 52,
 		"source": "alter",
 		"schema": "app",
 		"table": "orders",
@@ -1259,7 +1259,7 @@ func TestReportJSONAdvisoriesShape(t *testing.T) {
 	raw, err := json.Marshal(r)
 	require.NoError(t, err)
 	assert.JSONEq(t, `{
-		"format_version": 51,
+		"format_version": 52,
 		"source": "diff",
 		"schema": "public",
 		"table": "t",

@@ -238,6 +238,9 @@ func Plan(ctx context.Context, pool *pgxpool.Pool, req Request) (plan.Report, er
 	if report.Statements, report.Disposition, err = classifyChanges(changes, facts); err != nil {
 		return plan.Report{}, err
 	}
+	if err := showDropAndAddWithoutSetExpression(ctx, pool, report.Statements, changes); err != nil {
+		return plan.Report{}, err
+	}
 	if err := recordNotNullScaffolds(ctx, pool, report.Statements); err != nil {
 		return plan.Report{}, err
 	}
@@ -704,6 +707,35 @@ func classifyChanges(changes []schemadiff.Change, facts planner.Facts) ([]plan.S
 		planned = append(planned, ps)
 	}
 	return planned, routed.Disposition, nil
+}
+
+// showDropAndAddWithoutSetExpression gives each generated-expression change
+// planned against a server older than PostgreSQL 17 the drop and re-add that
+// replaces the expression there, since that server cannot run SET EXPRESSION.
+// statements and changes are in the same order, one statement per change.
+func showDropAndAddWithoutSetExpression(ctx context.Context, pool *pgxpool.Pool, statements []plan.Statement, changes []schemadiff.Change) error {
+	if !slices.ContainsFunc(changes, func(ch schemadiff.Change) bool { return ch.DropAndAdd != "" }) {
+		return nil
+	}
+	major, err := dbconn.ServerMajor(ctx, pool)
+	if err != nil {
+		return fmt.Errorf("plan a generated expression change: %w", err)
+	}
+	if major >= 17 {
+		return nil
+	}
+	for i, ch := range changes {
+		if ch.DropAndAdd == "" {
+			continue
+		}
+		// Rendered as the statement it stands for is, so the two read alike.
+		canonical, err := statement.Canonical(ch.DropAndAdd)
+		if err != nil {
+			return fmt.Errorf("canonicalize the drop and re-add %q: %w", ch.DropAndAdd, err)
+		}
+		statements[i].DropAndAdd = canonical
+	}
+	return nil
 }
 
 // adoptsInSequence reports whether a step of execSQL takes over the named
