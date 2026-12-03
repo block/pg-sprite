@@ -543,13 +543,22 @@ proxy that hands the server connection to another client keeps the rewritten, st
 which run on whatever pool the caller passes, qualify every function they call — a lookalike
 `pg_terminate_backend`, `pg_blocking_pids`, `unnest`, or `current_setting` planted on a
 shadowing `<schema>, pg_catalog` path is never consulted, one test per lookalike in
-`terminate_integration_test.go`), `pg_catalog.` qualification in `pkg/executor`,
+`terminate_integration_test.go`; the table lock's `pg_locks` reads — the holder read
+`Confirm` runs from a working transaction on the caller's pool, the lock session's own
+hold check, and the key `LookupTableLockHolder` derives on the caller's connection first —
+spell every comparison `OPERATOR(pg_catalog.=)`, every cast
+`::pg_catalog.int8`, and every function through `pg_catalog`, so a lookalike `text = text`
+that answers false cannot hide the holder and refuse a confirmation the session is owed,
+the text held by `TestAdvisoryLockReadsQualifyEveryRelationFunctionCastAndOperator`),
+`pg_catalog.` qualification in `pkg/executor` (the lock holder wait's `pg_locks` read held by
+`TestConflictingLockHoldersSQLQualifiesEveryName`),
 `pkg/progress`, `pkg/schemadiff` (introspection qualifies every relation, function, operator, and
 type; lookalike functions and operators planted in the target schema, each proven to answer the
 unqualified call on introspection's path, do not change the model), `pkg/preflight` (every proof read — the size guard, the
 privilege probes, the absence, owned-name, and schema constraint-name reads, the add-column
 rewrite probe, the copy-and-swap shape and environment facts, and the table usage read
-(`TestReadTableUsageIgnoresTheSessionSearchPath`) — qualifies every function,
+(`TestReadTableUsageIgnoresTheSessionSearchPath`, its `pg_locks` read's text held by
+`TestUsageLockHoldersSQLQualifiesEveryName`) — qualifies every function,
 relation, type, and operator, `IN` and `IS DISTINCT FROM`
 included since both resolve `=` through the path; planted `pg_total_relation_size(oid)`,
 `has_schema_privilege(name, name, text)`, `+`, and `=` overloads on a path that lists the
@@ -571,7 +580,9 @@ operator, the `pg_total_relation_size(oid)` call included — a planted
 query is checked qualified by `TestShadowBytesSQLQualifiesEveryName`; `WriteFenceStands`,
 which a stopped run's verdict and a status reader call on the caller's pool, reads the fence by
 name through `pg_catalog.to_regclass` and qualifies every name, as does the swap's by-OID read
-of the same trigger, both checked by `TestWriteFenceStateReadsQualifyEveryName`), `pkg/migrate`
+of the same trigger, both checked by `TestWriteFenceStateReadsQualifyEveryName`; and
+`InspectSwapped`'s `pg_locks` read for a swap still committing, held by
+`TestSwapInFlightSQLQualifiesEveryName`), `pkg/migrate`
 (`resolveTarget`, the unqualified-target resolve, and `lockedTable`, the accept-blocking
 acknowledgement's locked-table lookup, qualify every function, relation, type, and operator;
 `to_regclass` still resolves the bare name on the session's path, which is the caller's intent;
@@ -590,9 +601,9 @@ by `TestEnsureReadsQualifyEveryRelationFunctionCastAndOperator`; the row stateme
 comparisons through `pg_catalog` too, so a lookalike `text` cannot cut the saved position short
 and a lookalike `=` cannot hide the row (`TestLoadReadsTheSavedPositionUnderALookalikeTextType`,
 `TestLoadFindsTheRowUnderLookalikeTextComparisons`, the text held by
-`TestRowStatementsQualifyEveryCastAndOperator`) — the table lock confirmation `Save` and
-`Delete` run first is `pkg/dbconn`'s, its comparisons still bare, so on such a pool they refuse
-with LK-1 rather than write; the orphan-slot reaper's slot
+`TestRowStatementsQualifyEveryCastAndOperator`) — and the table lock confirmation `Save` and
+`Delete` run first, `pkg/dbconn`'s, is qualified the same way, so on such a pool both confirm
+the lock and write (`TestSaveAndDeleteConfirmTheLockUnderLookalikeTextComparisons`); the orphan-slot reaper's slot
 listing and live-row read, the unfinished-row read `status` and `reap` list runs from (which
 shares the live-row read's non-terminal phase predicate), and the slot lock's database identity read, which run on the same
 caller's pool, qualify every function, relation, cast, and operator too — `=`, `LIKE` as `~~`,
@@ -635,7 +646,8 @@ the write position to `0/1`, below anything the stream has confirmed,
 `TestCatchupPoolReadsQualifyEveryFunctionAndCast`), and `pkg/checksum` (the column-type read, the relation check,
 and every function in the digest statement, under a `LocalSearchPath("pg_catalog")` transaction;
 decoy `sha256`, `convert_to`, `getdatabaseencoding`, `encode`, `format_type`, and bigint `<=` operator test — the operator is what the local
-`search_path` alone can pin); `pkg/copier` runs every statement it issues — the chunk copy,
+`search_path` alone can pin; the carried-key compare's `pg_locks` read of its own
+`ACCESS EXCLUSIVE` locks qualifies every name, held by `TestStilledSQLQualifiesEveryName`); `pkg/copier` runs every statement it issues — the chunk copy,
 the chunk cut, and the progress measurements — under a `LocalSearchPath("pg_catalog")`
 transaction, and the verifier's cut runs inside its guarded transaction under the same pin
 (decoy bigint `>=` operator test in both packages: under the session path every cut returns the
