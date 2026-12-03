@@ -517,7 +517,7 @@ CREATE INDEX t_v_idx ON t (v);`
 		require.Len(t, res.Verdicts, 1)
 		v := res.Verdicts[0]
 		assert.Equal(t, verdict.OutcomeFailed, v.Outcome)
-		assert.Equal(t, string(executor.CodeExecutionFailed), v.Code)
+		assert.Equal(t, string(executor.CodeDataFault), v.Code, "the row the check rejects fails the validation on every rerun")
 		assert.Equal(t, 2, v.FailedStep, "the add committed and the validation failed")
 		assert.Contains(t, v.FailedStepSQL, "VALIDATE CONSTRAINT")
 		assert.Equal(t, "23514", v.SQLState)

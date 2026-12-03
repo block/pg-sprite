@@ -116,7 +116,7 @@ func TestCLIOutputExamplesMatchPipelineOutput(t *testing.T) {
 	// detail is the migrate package's rendering of a mid-sequence failure.
 	failedSequence := verdict.Verdict{
 		Outcome:       verdict.OutcomeFailed,
-		Code:          string(executor.CodeExecutionFailed),
+		Code:          string(executor.CodeDataFault),
 		SQLState:      "23514",
 		ServerError:   `check constraint "users_email_lower" of relation "users" is violated by some row`,
 		FailedStep:    2,
