@@ -569,6 +569,16 @@ type Decision struct {
 	// only for alter-column-type decisions. statement.StepTypeFit reads it to
 	// list the live values the new type cannot hold.
 	LiveType string `json:"live_type,omitempty"`
+	// RebuildsPartitionedIndexes marks an ALTER COLUMN TYPE on a
+	// partitioned parent that PostgreSQL would relabel in place on a plain
+	// table and that the planner routes to the rewrite only because a
+	// partitioned index reads the column, so the change would rebuild every
+	// partition's attached index under ACCESS EXCLUSIVE on the whole tree.
+	// The change runs once no partitioned index reads the column, so a
+	// front door's refusal can name dropping the index first. It is
+	// in-process only and not part of the plan-report contract: a decoded
+	// plan reads false, and its refusal names the route instead.
+	RebuildsPartitionedIndexes bool `json:"-"`
 	// ReplicatingPublications names the publications that send the change
 	// on to logical replication, each rendered "publication" with its
 	// identifier quoted, when the operation adds a column they send or
@@ -1979,6 +1989,7 @@ func classifyOp(op statement.Op, st statement.Statement, facts Facts, sql string
 	case statement.OpAlterColumnType:
 		d.Route, d.Reason, d.Unverified = classifyTypeChange(op, facts)
 		d.LiveType = facts.ColumnTypes[op.Column]
+		d.RebuildsPartitionedIndexes = rebuildsPartitionedIndexes(op, facts)
 		if swapsTimeZone(op, facts) {
 			d.ReadsInTimeZone = facts.SessionTimeZone
 		}
@@ -2286,6 +2297,22 @@ func classifyRelabel(op statement.Op, facts Facts) (Route, Reason, bool) {
 		return RouteCopyAndSwap, ReasonTypeRewrite, false
 	}
 	return RouteNative, ReasonBinaryCoercible, false
+}
+
+// rebuildsPartitionedIndexes reports whether op is a type change on a
+// partitioned parent that a partitioned index reads and that, classified
+// against the same facts as a plain table's, would relabel in place: the
+// partitioned index is then the one thing that routes it to the rewrite
+// (classifyRelabel). A change that rewrites the column on a plain table too,
+// or one a fact was missing to prove, is not one.
+func rebuildsPartitionedIndexes(op statement.Op, facts Facts) bool {
+	if facts.Storage != StoragePartitionedParent || !facts.PartitionedIndexColumns[op.Column] {
+		return false
+	}
+	plain := facts
+	plain.Storage = StorageHeap
+	route, _, unverified := classifyTypeChange(op, plain)
+	return route == RouteNative && !unverified
 }
 
 // classifyTimeZoneSwap classifies a change between timestamp and

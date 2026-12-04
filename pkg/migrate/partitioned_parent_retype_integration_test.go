@@ -9,10 +9,12 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/block/pg-sprite/internal/testutil"
+	"github.com/block/pg-sprite/pkg/copier"
 	"github.com/block/pg-sprite/pkg/dbconn"
 	"github.com/block/pg-sprite/pkg/migrate"
 	"github.com/block/pg-sprite/pkg/plan"
 	"github.com/block/pg-sprite/pkg/planner"
+	"github.com/block/pg-sprite/pkg/preflight"
 	"github.com/block/pg-sprite/pkg/schemadiff"
 	"github.com/block/pg-sprite/pkg/verdict"
 )
@@ -23,7 +25,10 @@ import (
 func retypeOrders(t *testing.T) (*pgxpool.Pool, string) {
 	t.Helper()
 	url := testutil.NewDatabase(t, testutil.StartPostgres(t))
-	pool, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: url})
+	// The pool holds every session copy-and-swap needs, so a run with the
+	// route opened reaches its preflight on a runner with few CPUs, where
+	// the default pool is smaller.
+	pool, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: url, MaxConnsFloor: migrate.CopySwapMinConns(copier.Options{})})
 	require.NoError(t, err)
 	t.Cleanup(pool.Close)
 	schema := testutil.NewSchema(t, pool)
@@ -84,8 +89,11 @@ func TestRunRelabelsAParentColumnNoPartitionedIndexReads(t *testing.T) {
 // Widening a column a partitioned index reads would rebuild every
 // partition's index under ACCESS EXCLUSIVE on the whole tree, so it is not a
 // relabel: the planner routes it to copy-and-swap, which the run does not
-// open, and Run refuses it with nothing executed. The partitions' indexes
-// keep their filenodes and the column keeps its type.
+// open, and Run refuses it with nothing executed. Opening the route would
+// not run it, since copy-and-swap does not take a partitioned parent, so
+// the refusal's cause is partitioned-index-rebuild, not the closed route's
+// copy-and-swap-not-enabled. The partitions' indexes keep their filenodes
+// and the column keeps its type.
 func TestRunRefusesAParentRetypeThatWouldRebuildEveryPartitionIndex(t *testing.T) {
 	pool, schema := retypeOrders(t)
 	before := indexFilenode(t, pool, schema, "orders_2026_note_idx")
@@ -95,9 +103,70 @@ func TestRunRefusesAParentRetypeThatWouldRebuildEveryPartitionIndex(t *testing.T
 	require.NoError(t, err, "a refusal returns no error")
 	assert.Equal(t, verdict.OutcomeRefused, v.Outcome)
 	assert.Equal(t, verdict.ReasonCopyAndSwapRefused, v.Reason)
-	assert.Equal(t, verdict.CauseCopyAndSwapNotEnabled, v.Cause, "a run that has not opened copy-and-swap stops at its gate")
+	assert.Equal(t, verdict.ClassCapabilityBoundary, v.Class)
+	assert.Equal(t, verdict.CausePartitionedIndexRebuild, v.Cause, "the partitioned index, not the closed route, is what stops the change")
 	assert.Equal(t, before, indexFilenode(t, pool, schema, "orders_2026_note_idx"), "no partition index was rebuilt")
 	assert.Equal(t, "character varying(10)", columnTypeOf(t, pool, schema, "orders_2026", "note"))
+}
+
+// With the route opened, the same widening reaches copy-and-swap's
+// preflight, which refuses the partitioned parent before it builds
+// anything: the refusal the narrowed cause above tells the operator not to
+// walk into. Nothing is rebuilt.
+func TestRunRefusesAParentRetypeThatWouldRebuildEveryPartitionIndexWithCopySwapOpened(t *testing.T) {
+	pool, schema := retypeOrders(t)
+	before := indexFilenode(t, pool, schema, "orders_2026_note_idx")
+	st := parseOne(t, fmt.Sprintf(`ALTER TABLE %s.orders ALTER COLUMN note TYPE varchar(20)`, schema))
+
+	v, err := migrate.Run(t.Context(), pool, st, copySwapRunOptions(pool.Config().ConnString(), schema+".orders"))
+	require.NoError(t, err, "a refusal returns no error")
+	assert.Equal(t, verdict.OutcomeRefused, v.Outcome)
+	assert.Equal(t, verdict.ReasonCopyAndSwapRefused, v.Reason)
+	assert.Equal(t, verdict.Cause(preflight.CopySwapCausePartitioned), v.Cause)
+	assert.Equal(t, before, indexFilenode(t, pool, schema, "orders_2026_note_idx"), "no partition index was rebuilt")
+	assert.Equal(t, "character varying(10)", columnTypeOf(t, pool, schema, "orders_2026", "note"))
+}
+
+// A retype that rewrites the column on any table routes to copy-and-swap
+// whether or not an index reads it, and dropping an index would not run it,
+// so the closed route keeps its own cause: integer to bigint on a plain
+// table's indexed column, and bigint to numeric on the partitioned parent's
+// id, which its partitioned primary key reads.
+func TestRunKeepsTheClosedRouteCauseForARetypeThatRewrites(t *testing.T) {
+	t.Run("plain table", func(t *testing.T) {
+		url := testutil.NewDatabase(t, testutil.StartPostgres(t))
+		pool, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: url})
+		require.NoError(t, err)
+		t.Cleanup(pool.Close)
+		schema := testutil.NewSchema(t, pool)
+		_, err = pool.Exec(t.Context(), fmt.Sprintf(`
+			CREATE TABLE %[1]s.items (
+			    id  bigint PRIMARY KEY,
+			    qty integer NOT NULL
+			);
+			CREATE INDEX items_qty_idx ON %[1]s.items (qty)`, schema))
+		require.NoError(t, err)
+		st := parseOne(t, fmt.Sprintf(`ALTER TABLE %s.items ALTER COLUMN qty TYPE bigint`, schema))
+
+		v, err := migrate.Run(t.Context(), pool, st, runOptions())
+		require.NoError(t, err)
+		assert.Equal(t, verdict.OutcomeRefused, v.Outcome)
+		assert.Equal(t, verdict.ReasonCopyAndSwapRefused, v.Reason)
+		assert.Equal(t, verdict.CauseCopyAndSwapNotEnabled, v.Cause)
+		assert.Equal(t, "integer", columnTypeOf(t, pool, schema, "items", "qty"))
+	})
+
+	t.Run("partitioned parent", func(t *testing.T) {
+		pool, schema := retypeOrders(t)
+		st := parseOne(t, fmt.Sprintf(`ALTER TABLE %s.orders ALTER COLUMN id TYPE numeric`, schema))
+
+		v, err := migrate.Run(t.Context(), pool, st, runOptions())
+		require.NoError(t, err)
+		assert.Equal(t, verdict.OutcomeRefused, v.Outcome)
+		assert.Equal(t, verdict.ReasonCopyAndSwapRefused, v.Reason)
+		assert.Equal(t, verdict.CauseCopyAndSwapNotEnabled, v.Cause)
+		assert.Equal(t, "bigint", columnTypeOf(t, pool, schema, "orders_2026", "id"))
+	})
 }
 
 // The desired-state door reads the same fact: a desired file that widens the
@@ -136,6 +205,7 @@ CREATE INDEX orders_note_idx ON orders USING btree (note);`, label, note)
 		}, runOptions())
 		require.NoError(t, err)
 		assert.Equal(t, verdict.OutcomeRefused, res.Outcome)
+		assert.Equal(t, verdict.CausePartitionedIndexRebuild, res.Cause)
 		assert.Equal(t, before, indexFilenode(t, pool, schema, "orders_2027_note_idx"), "no partition index was rebuilt")
 		assert.Equal(t, "character varying(10)", columnTypeOf(t, pool, schema, "orders_2027", "note"))
 	})

@@ -218,7 +218,9 @@ func partitionedForeignKeyCatalogRefusal(err error) (verdict.Refusal, bool) {
 // statement, would run through copy-and-swap under opts — the router sends
 // it there, or st resumes a copy-and-swap run stopped on schema.table — and
 // opts keep the route closed, it returns the verdict [Run] ends in: reason
-// copy-and-swap-refused, cause copy-and-swap-not-enabled. It asks the
+// copy-and-swap-refused, cause copy-and-swap-not-enabled, or
+// partitioned-index-rebuild for a retype the route takes only because a
+// partitioned parent's partitioned index reads the column. It asks the
 // predicate Run asks, so a dry run handed the options the run would take
 // cannot report as executable a statement the run refuses, and one handed
 // the opened route reports the plan as before. Run asks it once the
@@ -237,7 +239,8 @@ func AdmitCopySwapRoute(ctx context.Context, pool *pgxpool.Pool, st statement.St
 	if err != nil {
 		return verdict.Verdict{}, false, err
 	}
-	if !refusesClosedCopySwap(rs, stopped.resumedBy(st), opts) {
+	resumes := stopped.resumedBy(st)
+	if !refusesClosedCopySwap(rs, resumes, opts) {
 		return verdict.Verdict{}, false, nil
 	}
 	target := st
@@ -246,7 +249,7 @@ func AdmitCopySwapRoute(ctx context.Context, pool *pgxpool.Pool, st statement.St
 			return verdict.Verdict{}, false, err
 		}
 	}
-	return copySwapNotEnabledVerdict(target), true, nil
+	return closedCopySwapVerdict(target, rs, resumes, opts), true, nil
 }
 
 // AdmitCopySwapPartitioning is the dry run's reading of the copy-and-swap

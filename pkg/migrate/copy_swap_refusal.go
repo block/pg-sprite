@@ -29,6 +29,20 @@ func copySwapNotEnabledRefusal() verdict.Refusal {
 		WithCause(verdict.CauseCopyAndSwapNotEnabled)
 }
 
+// partitionedIndexRebuildRefusal: the statement routes to a closed
+// copy-and-swap only because it retypes a column of a partitioned parent
+// that a partitioned index reads (planner.Decision.RebuildsPartitionedIndexes).
+// Opening the route would end in its partitioned-parent refusal, so the
+// cause names the change's own boundary instead of the route's flag. The
+// engine has no route that runs the change online, so the class is a
+// capability boundary, as for the closed route it narrows; the change runs
+// once the index is dropped in a run of its own. Minted where
+// copySwapNotEnabledRefusal is, before anything is written.
+func partitionedIndexRebuildRefusal() verdict.Refusal {
+	return verdict.CapabilityBoundary(verdict.ReasonCopyAndSwapRefused).
+		WithCause(verdict.CausePartitionedIndexRebuild)
+}
+
 // copySwapRunStoppedRefusal: the table has a copy-and-swap run stopped
 // short of done, and the statement is not the one it records, or (on the
 // desired-state door) the plan is empty and has none to run. Running
