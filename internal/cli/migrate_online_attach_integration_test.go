@@ -91,12 +91,11 @@ func TestMigrateAlterAttachesAPartitionOnline(t *testing.T) {
 // not pass an attach its run refuses; with the flag it plans the attach the
 // accepted run executes, records the accepted window in the JSON plan and
 // warns of it in the text plan, and neither dry run gives either table
-// anything. A
-// flag naming another table is rejected as the run rejects it. Once the
-// table is attached, rerunning the statement only drops leftover proofs and
-// opens no window, so both admit it without the flag, and with the flag the
-// plan records no window. A statement naming the
-// attached table under another bound is stopped by both with
+// anything. A flag naming another table is rejected as the run rejects it.
+// Once the table is attached, rerunning the statement only drops leftover
+// proofs and opens no window, so both admit it without the flag, and with
+// the flag the plan records no window. A statement naming the attached table
+// under another bound is stopped by both with
 // attach-partition-under-another-bound, which leaves the table as it is.
 func TestMigrateDryRunDecidesTheDefaultWriteWindowLikeApply(t *testing.T) {
 	url := testutil.StartPostgres(t)

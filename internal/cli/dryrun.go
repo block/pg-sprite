@@ -358,8 +358,8 @@ func (c *MigrateCmd) partitionedCatalogAdmission(e planner.Execution, windowAcce
 	case planner.ExecutionOnlineAttach:
 		acceptWindow := c.AcceptDefaultWriteWindow != ""
 		return func(ctx context.Context, pool *pgxpool.Pool, st statement.Statement, schema string, steps []string) (verdict.Verdict, bool, error) {
-			v, refused, accepted, err := migrate.AdmitOnlineAttachCatalog(ctx, pool, st, schema, steps, acceptWindow)
-			*windowAccepted = accepted
+			v, refused, window, err := migrate.AdmitOnlineAttachCatalog(ctx, pool, st, schema, steps, acceptWindow)
+			*windowAccepted = window == migrate.DefaultWriteWindowAccepted
 			return v, refused, err
 		}
 	case planner.ExecutionPartitionedIndexBuild:
