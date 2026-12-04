@@ -416,17 +416,23 @@ func requireAttachProofState(ctx context.Context, q querier, proof attachProof, 
 // lockAndProveAttachProofTable takes SHARE UPDATE EXCLUSIVE on the table,
 // under the transaction's lock_timeout (LK-2), and proves under it that the
 // name still resolves to the table the run resolved, a plain or partitioned
-// table. The lock excludes every other constraint change, a rename, and a
+// table. The server refuses the lock on a foreign table, and the step
+// returns that refusal as errAttachProofTableKind. The lock excludes every other constraint change, a rename, and a
 // detach until the transaction ends, and does not block the table's
 // writers. On a partitioned table it also excludes every ATTACH, DETACH,
-// and CREATE TABLE ... PARTITION OF under it, so its partitions stay the
-// ones the ADD or VALIDATE recurses to.
+// and CREATE TABLE ... PARTITION OF directly under it, and, once the ADD or
+// VALIDATE runs and locks every partition, at every level below it, so its
+// partitions stay the ones the statement recurses to.
 func lockAndProveAttachProofTable(ctx context.Context, tx pgx.Tx, proof attachProof) error {
 	_, err := tx.Exec(ctx, "LOCK TABLE ONLY "+pgx.Identifier{proof.schema, proof.table}.Sanitize()+" IN SHARE UPDATE EXCLUSIVE MODE")
 	if err != nil {
-		if pgErr, ok := errors.AsType[*pgconn.PgError](err); ok && pgErr.Code == sqlstateUndefinedTable {
+		pgErr, ok := errors.AsType[*pgconn.PgError](err)
+		if ok && pgErr.Code == sqlstateUndefinedTable {
 			return fmt.Errorf("%w: ST-7: table %s no longer exists under that name; it was renamed or dropped since the run resolved it",
 				ErrInvariantViolation, proof.qualified())
+		}
+		if ok && pgErr.Code == sqlstateWrongObjectType {
+			return fmt.Errorf("%w: %s: %s", errAttachProofTableKind, proof.qualified(), pgErr.Message)
 		}
 		return err
 	}

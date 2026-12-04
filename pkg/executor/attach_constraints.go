@@ -404,7 +404,10 @@ func readAttachColumn(ctx context.Context, tx briefTx, table attachTable, column
 // setAttachNotNull runs SET NOT NULL in one brief transaction. Under the
 // table's lock it proves the table and that the helper CHECK is still there,
 // with the helper's expression, and validated, so the statement skips its
-// scan; it reads back the column NOT NULL before the commit.
+// scan; it reads back the column NOT NULL before the commit. The readback
+// also refuses a NOT VALID not-null on the table or any partition below it:
+// readAttachColumn checked that before this transaction, and one added since
+// survives the statement, which by then holds every partition's lock.
 func setAttachNotNull(ctx context.Context, tx briefTx, helper attachProof, column, setSQL string) error {
 	return tx.run(ctx, "set column "+column+" of "+helper.qualified()+" NOT NULL", catalogReadPath(), true,
 		func(ctx context.Context, tx pgx.Tx) error {
@@ -433,6 +436,9 @@ func setAttachNotNull(ctx context.Context, tx briefTx, helper attachProof, colum
 			}
 			if !c.notNull {
 				return fmt.Errorf("%w: column %q of %s allows NULL after SET NOT NULL", ErrInvariantViolation, column, helper.qualified())
+			}
+			if c.notValid {
+				return fmt.Errorf("%w: column %q of %s", errAttachNotNullNotValid, column, helper.qualified())
 			}
 			return nil
 		})

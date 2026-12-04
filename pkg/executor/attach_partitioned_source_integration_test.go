@@ -1,11 +1,13 @@
 package executor
 
 import (
+	"context"
 	"fmt"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -146,6 +148,60 @@ func TestEnsureAttachConstraintsRefusesANotValidNotNullOnANestedLeaf(t *testing.
 	})
 }
 
+// The leaf with the NOT VALID not-null declares its columns in another
+// order than the table to attach, so the column is at another position
+// there. The step matches the leaf's constraint to the column by name and
+// refuses the column.
+func TestEnsureAttachConstraintsRefusesANotValidNotNullOnALeafOfAnotherColumnOrder(t *testing.T) {
+	withAttachProofServer(t, func(t *testing.T, newFixture func(t *testing.T) attachProofFixture) {
+		f := newFixture(t)
+		if major := f.serverMajor(t); major < 18 {
+			t.Skipf("a NOT VALID not-null constraint needs PostgreSQL 18, have %d", major)
+		}
+		f.exec(t, paymentsSubPartitioned)
+		f.exec(t, `
+			CREATE TABLE %[1]s.payments_2027_gbp (
+				currency text,
+				paid date,
+				amount integer,
+				id bigint
+			);
+			ALTER TABLE %[1]s.payments_2027
+				ATTACH PARTITION %[1]s.payments_2027_gbp FOR VALUES IN ('GBP');
+			ALTER TABLE %[1]s.payments_2027_gbp
+				ADD CONSTRAINT payments_2027_gbp_id_not_null NOT NULL id NOT VALID`)
+
+		_, err := ensureAttachConstraints(t.Context(), f.pool, f.tableOID(t, "payments"), f.attachTable(t, "payments_2027"),
+			attachProofTestBudget, 0, nil, nil)
+		require.ErrorIs(t, err, errAttachNotNullNotValid)
+		assert.False(t, f.notNull(t, "payments_2027", "id"))
+	})
+}
+
+// A leaf's NOT VALID not-null is added after the step read the column and
+// before SET NOT NULL's transaction. The statement leaves that constraint
+// NOT VALID, so the step reads it back under the statement's locks and
+// rolls the statement back.
+func TestSetAttachNotNullRefusesANotValidNotNullAddedOnALeafBeforeTheStatement(t *testing.T) {
+	withAttachProofServer(t, func(t *testing.T, newFixture func(t *testing.T) attachProofFixture) {
+		f := newFixture(t)
+		if major := f.serverMajor(t); major < 18 {
+			t.Skipf("a NOT VALID not-null constraint needs PostgreSQL 18, have %d", major)
+		}
+		f.exec(t, paymentsSubPartitioned)
+		table := f.attachTable(t, "payments_2027")
+		helper := table.proof(attachProofNotNull, "(id IS NOT NULL)", "")
+		f.prove(t, "payments_2027", helper.name(), helper.expr)
+		f.exec(t, `ALTER TABLE %[1]s.payments_2027_other_h2
+			ADD CONSTRAINT payments_2027_other_h2_id_not_null NOT NULL id NOT VALID`)
+		setSQL := "ALTER TABLE " + pgx.Identifier{f.schema, "payments_2027"}.Sanitize() + ` ALTER COLUMN "id" SET NOT NULL`
+
+		err := setAttachNotNull(t.Context(), briefTx{pool: f.pool}, helper, "id", setSQL)
+		require.ErrorIs(t, err, errAttachNotNullNotValid)
+		assert.False(t, f.notNull(t, "payments_2027", "id"), "the statement is rolled back")
+	})
+}
+
 // The DEFAULT partition is itself partitioned. Its exclusion proof goes on
 // it and reaches its leaf, validated, and the attach that follows scans
 // neither the new table nor that leaf.
@@ -199,6 +255,35 @@ func TestEnsureAttachProofRefusesAView(t *testing.T) {
 		_, err = ensureAttachProof(t.Context(), f.pool, p, attachProofTestBudget, 0, nil, nil)
 		require.ErrorIs(t, err, errAttachProofTableKind)
 		assert.NotErrorIs(t, err, ErrInvariantViolation, "a view is not an engine breach")
+	})
+}
+
+// The server refuses the proof's lock on a foreign table, whose CHECK it
+// does not enforce on the rows. The step returns that refusal typed, not as
+// an engine breach.
+func TestEnsureAttachProofRefusesAForeignTable(t *testing.T) {
+	withAttachProofServer(t, func(t *testing.T, newFixture func(t *testing.T) attachProofFixture) {
+		f := newFixture(t)
+		wrapper := pgx.Identifier{f.schema + "_fdw"}.Sanitize()
+		t.Cleanup(func() {
+			_, err := f.pool.Exec(context.WithoutCancel(t.Context()), "DROP FOREIGN DATA WRAPPER IF EXISTS "+wrapper+" CASCADE")
+			assert.NoError(t, err, "drop the test's foreign-data wrapper")
+		})
+		f.exec(t, eventsWithDefault)
+		f.exec(t, `
+			CREATE FOREIGN DATA WRAPPER `+wrapper+`;
+			CREATE SERVER `+wrapper+` FOREIGN DATA WRAPPER `+wrapper+`;
+			CREATE FOREIGN TABLE %[1]s.events_remote (
+				id bigint NOT NULL,
+				day date
+			) SERVER `+wrapper)
+		check, _, err := f.derive(t, attachJanuary)
+		require.NoError(t, err)
+		p := f.proofOn(t, attachProofBound, "events_remote", check)
+
+		_, err = ensureAttachProof(t.Context(), f.pool, p, attachProofTestBudget, 0, nil, nil)
+		require.ErrorIs(t, err, errAttachProofTableKind)
+		assert.NotErrorIs(t, err, ErrInvariantViolation, "a foreign table is not an engine breach")
 	})
 }
 
