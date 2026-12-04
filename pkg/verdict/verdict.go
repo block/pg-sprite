@@ -748,7 +748,7 @@ type Verdict struct {
 	// step leaves the committed steps before it, as ExecutedSQL lists, for
 	// the sequence's partial-failure contract to resume from. A data-fault
 	// verdict that carries PartitionedIndexFault is a partitioned table's
-	// index build, not a copy-and-swap run either. It is the field
+	// index or key build, not a copy-and-swap run either. It is the field
 	// automation branches on;
 	// Detail says the same for a reader.
 	// False for every other verdict, including a refusal: a run whose lock

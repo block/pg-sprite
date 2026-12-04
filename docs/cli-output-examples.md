@@ -519,6 +519,11 @@ keeps what it built (`"unwound": false`, no `remaining`): with
 again, and resumes from the partitions already done. With `"resumable": false`
 the field names no partition: inspect the index before removing anything
 ([invalid-index recovery](invalid-index-recovery.md#a-build-that-failed-on-its-rows-data-fault)).
+A partitioned key build (`ADD PRIMARY KEY` or `ADD UNIQUE`) whose partition
+holds duplicate rows carries the same field with `"unwound": false` and no
+`remaining`: it adds nothing to the parent before its last step and removes
+nothing, so the partitions that got the key keep their constraints and the
+failed partition keeps its build's invalid index.
 `--restart` is never the remedy here:
 
 ```console
