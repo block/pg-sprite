@@ -38,7 +38,9 @@ const (
 	// attachIndexFound: the table already had a matching index, or key
 	// constraint, that the attach will take.
 	attachIndexFound attachIndexAction = "found"
-	// attachIndexBuilt: the step built the index concurrently.
+	// attachIndexBuilt: the step built the index concurrently; on a
+	// partitioned table, it built or finished the partitioned index, each
+	// leaf's index built concurrently.
 	attachIndexBuilt attachIndexAction = "built"
 	// attachIndexKeyed: the leaf key step gave the table the key
 	// constraint, building its index when the table had none.
@@ -87,7 +89,8 @@ type parentIndex struct {
 // The table may itself be partitioned. A parent index that backs no
 // constraint is then given as a valid partitioned index of the table
 // (ensureAttachPartitionedIndex), and a key constraint only when the
-// pairing already gives it one (pairedPartitionedKey).
+// pairing already gives it one (pairedPartitionedKey); a key it gives none
+// is refused before any index is built (refuseMissingPartitionedKeys).
 //
 // Every concurrent build on a plain table, and every removal of an earlier
 // build's debris, is told to started first; a partitioned table's build
@@ -117,6 +120,13 @@ func ensureAttachIndexes(ctx context.Context, pool *pgxpool.Pool, parentOID uint
 		return nil, err
 	}
 	paired := pairAttachIndexes(first)
+	// INV: ST-6 — a key the step cannot give a partitioned table is known
+	// from the first read, so it is refused before the first build.
+	if table.subPartitioned() {
+		if err := refuseMissingPartitionedKeys(first.parent, paired, table); err != nil {
+			return nil, err
+		}
+	}
 	tableIndexName := map[uint32]string{}
 	for _, c := range first.table {
 		tableIndexName[c.oid] = c.name
@@ -129,7 +139,7 @@ func ensureAttachIndexes(ctx context.Context, pool *pgxpool.Pool, parentOID uint
 		case pi.contype == "x":
 			err = fmt.Errorf("%w: index %s backs an exclusion constraint", errAttachIndexUnsupported, pi.facts.name)
 		case pi.contype != "" && table.subPartitioned():
-			res, err = pairedPartitionedKey(pi, table, paired[i], tableIndexName)
+			res = pairedPartitionedKey(pi, paired[i], tableIndexName)
 		case pi.contype != "":
 			res, err = ensureAttachKeyIndex(ctx, pool, tx, pi, table, taken, b, tracker, started)
 		case paired[i] != 0:

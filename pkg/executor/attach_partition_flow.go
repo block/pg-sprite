@@ -55,7 +55,9 @@ type AttachPartitionOptions struct {
 	// or foreign key.
 	Validate ValidateBudget
 	// Index bounds each concurrent build of one of the parent's indexes on
-	// the table.
+	// the table. On a partitioned table it bounds each leaf's build inside
+	// each parent index's partitioned build, so the step can take up to
+	// leaves times indexes times the budget.
 	Index ConcurrentBudget
 	// HolderWait is the longest each of these waits outside the lock queue,
 	// while a reader or writer holds a table it locks, before it requests

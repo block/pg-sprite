@@ -24,14 +24,41 @@ import (
 // pairedPartitionedKey reports the partitioned table's index the pairing
 // gives a parent's PRIMARY KEY or UNIQUE constraint, one backing a
 // constraint of its own. The step does not build such a key on a
-// partitioned table, so one the pairing gives nothing is refused, typed,
-// before anything is built for it.
-func pairedPartitionedKey(pi parentIndex, table partitionNode, paired uint32, names map[uint32]string) (attachIndexResult, error) {
-	if paired == 0 {
-		return attachIndexResult{}, fmt.Errorf("%w: %s is partitioned, and the step does not give it the key constraint %s",
-			errAttachIndexUnsupported, table.qualified(), pi.constraint)
+// partitioned table; refuseMissingPartitionedKeys refuses one the pairing
+// gives nothing before any index is built.
+func pairedPartitionedKey(pi parentIndex, paired uint32, names map[uint32]string) attachIndexResult {
+	return attachIndexResult{parentIndex: pi.facts.name, action: attachIndexFound, index: names[paired], indexOID: paired}
+}
+
+// refuseMissingPartitionedKeys refuses, typed, a partitioned table to which
+// the pairing gives no index for one of the parent's PRIMARY KEY or UNIQUE
+// constraints. It runs before the first build, so the refusal comes with
+// nothing built whatever order the parent's indexes are in, and it names the
+// key the operator can add to the table by hand.
+func refuseMissingPartitionedKeys(parent []parentIndex, paired []uint32, table partitionNode) error {
+	for i, pi := range parent {
+		if !isPartitionedKeyConstraint(pi) || paired[i] != 0 {
+			continue
+		}
+		return fmt.Errorf("give %s the index of %s: %w: %s is partitioned, and the step does not give it the key constraint %s; add %s (%s) to %s, then run the attach again",
+			table.qualified(), pi.facts.name, errAttachIndexUnsupported, table.qualified(), pi.constraint,
+			keyConstraintKind(pi.contype), quotedColumns(pi.columns), table.qualified())
 	}
-	return attachIndexResult{parentIndex: pi.facts.name, action: attachIndexFound, index: names[paired], indexOID: paired}, nil
+	return nil
+}
+
+// isPartitionedKeyConstraint reports a parent index that backs a PRIMARY KEY
+// or UNIQUE constraint; an exclusion constraint is refused on its own.
+func isPartitionedKeyConstraint(pi parentIndex) bool {
+	return pi.contype == "p" || pi.contype == "u"
+}
+
+// keyConstraintKind is the SQL keyword for a key constraint's contype.
+func keyConstraintKind(contype string) string {
+	if contype == "p" {
+		return "PRIMARY KEY"
+	}
+	return "UNIQUE"
 }
 
 // ensureAttachPartitionedIndex gives the partitioned table the partitioned
@@ -49,17 +76,17 @@ func ensureAttachPartitionedIndex(ctx context.Context, pool *pgxpool.Pool, pi pa
 	if err != nil {
 		return attachIndexResult{}, fmt.Errorf("make the index statement for %s: %w", table.qualified(), err)
 	}
-	req := partitionedIndexRequest{schema: table.schema, table: table.name, index: name, unique: pi.facts.unique}
+	req := partitionedIndexRequest{schema: table.schema, table: table.name, index: name, unique: pi.facts.unique, tableOID: table.oid}
 	if req.unique {
 		if req.keyElements, err = statement.IndexKeyElements(createSQL); err != nil {
 			return attachIndexResult{}, fmt.Errorf("read the key columns of index %s: %w", qualifiedName(table.schema, name), err)
 		}
 	}
-	// INV: ST-7 — the build resolves the table by name and keys every step
-	// on the OID it resolved. The reads before and after it prove the name
-	// is still the table the run resolved, a partitioned table and a
-	// partition of nothing, and the step's last read pairs only that
-	// table's indexes.
+	// INV: ST-7 — the build resolves the table by name, refuses a name that
+	// no longer resolves to table.oid, and keys every step on that OID. The
+	// reads before and after it prove the name is still the table the run
+	// resolved, a partitioned table and a partition of nothing, and the
+	// step's last read pairs only that table's indexes.
 	prove := func() error {
 		return briefTx{pool: pool}.read(ctx, "prove "+table.qualified(), func(ctx context.Context, q querier) error {
 			return proveNodeIn(ctx, q, table)

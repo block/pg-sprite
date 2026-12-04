@@ -109,12 +109,19 @@ func (f *partitionedIndexFlow) run(ctx context.Context) error {
 
 // resolveTarget re-proves, under the lock, what the preflight proved before it:
 // the table the statement names exists, is partitioned, and has the identity
-// every later read is keyed on.
+// every later read is keyed on. A request that carries the table's OID is
+// refused when the name resolves to another table.
 func (f *partitionedIndexFlow) resolveTarget(ctx context.Context) error {
 	return f.tx.read(ctx, "resolve the partitioned table", func(ctx context.Context, q querier) error {
 		target, err := resolveTarget(ctx, q, concurrentIndexBuild{index: f.req.index, tableSchema: f.req.schema, table: f.req.table})
 		if err != nil {
 			return err
+		}
+		// INV: ST-7 — every later step is keyed on this OID, so it must be
+		// the table the caller proved, not one renamed into its place.
+		if f.req.tableOID != 0 && target.tableOID != f.req.tableOID {
+			return fmt.Errorf("%w: ST-7: %s is not the table the run resolved: it was replaced before the build resolved it",
+				ErrInvariantViolation, qualifiedName(target.schema, target.table))
 		}
 		var relkind string
 		if err := q.QueryRow(ctx, relkindSQL, target.tableOID).Scan(&relkind); err != nil {

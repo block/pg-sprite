@@ -228,6 +228,9 @@ type partitionedIndexRequest struct {
 	// among its plain key columns.
 	unique      bool
 	keyElements []statement.IndexKeyElement
+	// tableOID, when set, is the table a caller already resolved and
+	// proved: the build refuses any other table under the name.
+	tableOID uint32
 }
 
 // admitPartitionedIndex is the executor's own admission check: exactly one
