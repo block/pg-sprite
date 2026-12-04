@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -33,6 +34,28 @@ type partitionNode struct {
 	// first. Its proof is that it is still that table, under its name, a
 	// partition of nothing, and parentOID is unset.
 	standalone bool
+	// ancestors are the partitioned partitions between the target and this
+	// partition, from the top down, when the build that listed the tree
+	// recorded them (withAncestors). lockAndProveNode locks and proves each
+	// before the partition itself, so no partition above it can be detached
+	// from the target between the listing and the statement.
+	ancestors []partitionNode
+}
+
+// withAncestors records on every node of a tree listing the partitioned
+// partitions above it, from the top down. A partition directly under the
+// target has none. The listing puts parents before their children.
+func withAncestors(tree []partitionNode) []partitionNode {
+	byOID := make(map[uint32]partitionNode, len(tree))
+	out := make([]partitionNode, len(tree))
+	for i, n := range tree {
+		if parent, ok := byOID[n.parentOID]; ok {
+			n.ancestors = append(slices.Clone(parent.ancestors), parent)
+		}
+		byOID[n.oid] = n
+		out[i] = n
+	}
+	return out
 }
 
 // standaloneTable is the node for a plain table that is not a partition.
@@ -43,6 +66,16 @@ func standaloneTable(oid uint32, schema, name string) partitionNode {
 func (n partitionNode) subPartitioned() bool { return n.relkind == "p" }
 func (n partitionNode) foreign() bool        { return n.relkind == "f" }
 func (n partitionNode) qualified() string    { return qualifiedName(n.schema, n.name) }
+
+// noun is what an error calls the node: a partition, or, for a standalone
+// table an ATTACH PARTITION will attach, a table, since it is not a
+// partition yet.
+func (n partitionNode) noun() string {
+	if n.standalone {
+		return "table"
+	}
+	return "partition"
+}
 
 // listPartitionTree returns every partition under the table with the given
 // OID, at every depth, parents before their children.
@@ -183,14 +216,35 @@ func nodeInTree(ctx context.Context, q querier, node partitionNode) (bool, error
 // so a partition proved here cannot leave the tree before the statement that
 // follows. The lock is the weakest one that excludes a detach, and it does not
 // block the partition's writers. It is taken under the transaction's own
-// lock_timeout (LK-2).
+// lock_timeout (LK-2). The partition's recorded ancestors are locked and
+// proved the same way first, from the top down, so the partition is still
+// under the target, not only under its own parent.
 // INV: ST-7 — the statement runs against the partition that was proven.
 func lockAndProveNode(ctx context.Context, tx pgx.Tx, node partitionNode) error {
+	if err := lockAndProveAncestors(ctx, tx, node); err != nil {
+		return err
+	}
+	return lockAndProveOne(ctx, tx, node)
+}
+
+// lockAndProveAncestors locks and proves each of the partition's recorded
+// ancestors, from the top down, with the lock that excludes its detach.
+func lockAndProveAncestors(ctx context.Context, tx pgx.Tx, node partitionNode) error {
+	for _, a := range node.ancestors {
+		if err := lockAndProveOne(ctx, tx, a); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// lockAndProveOne is lockAndProveNode for the partition alone.
+func lockAndProveOne(ctx context.Context, tx pgx.Tx, node partitionNode) error {
 	_, err := tx.Exec(ctx, "LOCK TABLE ONLY "+pgx.Identifier{node.schema, node.name}.Sanitize()+" IN SHARE UPDATE EXCLUSIVE MODE")
 	if err != nil {
 		if pgErr, ok := errors.AsType[*pgconn.PgError](err); ok && pgErr.Code == sqlstateUndefinedTable {
-			return fmt.Errorf("%w: ST-7: partition %s no longer exists under that name; it was renamed or dropped since the build listed it",
-				ErrInvariantViolation, node.qualified())
+			return fmt.Errorf("%w: ST-7: %s %s no longer exists under that name; it was renamed or dropped since the build listed it",
+				ErrInvariantViolation, node.noun(), node.qualified())
 		}
 		return err
 	}

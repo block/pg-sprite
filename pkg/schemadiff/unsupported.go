@@ -120,7 +120,33 @@ func UnsupportedCauses() []UnsupportedCause {
 // matches ErrUnsupportedChange through errors.Is.
 type UnsupportedChangeError struct {
 	Cause UnsupportedCause
-	err   error
+	// SerialSequence names the sequence and types a CauseSerialSequenceType
+	// refusal compared, so a consumer can word its own way to converge them.
+	// It is nil for every other cause, and for a column whose sequence type
+	// could not be read.
+	SerialSequence *SerialSequenceType
+	err            error
+}
+
+// SerialSequenceType is the difference a CauseSerialSequenceType refusal
+// names: the sequence a serial column owns has one type, and the desired
+// serial implies another.
+type SerialSequenceType struct {
+	// Column is the serial column's name.
+	Column string
+	// Sequence is the owned sequence's schema-qualified, quoted name, as the
+	// refusal's ALTER SEQUENCE names it. It is ready to run as written, so a
+	// consumer does not quote it again.
+	Sequence string
+	// Live is the live sequence's type.
+	Live string
+	// Desired is the sequence type the desired serial implies.
+	Desired string
+	// ColumnRetyped is true when the desired column's type also differs from
+	// the live column's. It says nothing about which side to change: when
+	// the desired sequence type is narrower, the refusal keeps the live
+	// sequence and asks for the file to declare the wider serial instead.
+	ColumnRetyped bool
 }
 
 func (e *UnsupportedChangeError) Error() string {

@@ -405,14 +405,15 @@ func TestDryRunTextRefusalAndDestructive(t *testing.T) {
 	assert.Contains(t, text, "1 refused\n")
 }
 
-// A dropped index or unique constraint names what keeps its uniqueness and
-// its lookups under the destructive warning, so a reviewer reads that the
-// drop lets no duplicate in and leaves queries an index to use.
+// A dropped index or constraint names what keeps its uniqueness, its
+// lookups or its rule under the destructive warning, so a reviewer reads
+// that the drop lets no duplicate in, leaves queries an index to use, and
+// leaves every row checked.
 func TestDryRunTextNamesWhatKeepsADroppedIndex(t *testing.T) {
 	cases := []struct {
-		name            string
-		unique, lookups string
-		want            []string
+		name                  string
+		unique, lookups, rule string
+		want                  []string
 	}{
 		{name: "lookups only", lookups: "posts_user_id_created_at_idx",
 			want: []string{"note:\n  posts_user_id_created_at_idx answers the same lookups, and is in place\n  before this drop runs\n"}},
@@ -422,6 +423,8 @@ func TestDryRunTextNamesWhatKeepsADroppedIndex(t *testing.T) {
 			want: []string{"note:\n  posts_slug_key keeps the same uniqueness and answers the same lookups,\n  and is in place before this drop runs\n"}},
 		{name: "mixed-case name prints quoted", lookups: "Posts_Slug_Idx",
 			want: []string{"note:\n  \"Posts_Slug_Idx\" answers the same lookups, and is in place before this\n  drop runs\n"}},
+		{name: "a renamed rule", rule: "posts_author_fk",
+			want: []string{"note:\n  posts_author_fk checks every row against the same rule, and is in place\n  before this drop runs\n"}},
 		{name: "two objects", unique: "posts_slug_key", lookups: "posts_slug_idx",
 			want: []string{
 				"note:\n  posts_slug_key keeps the same uniqueness, and is in place before this\n  drop runs\n",
@@ -440,6 +443,7 @@ func TestDryRunTextNamesWhatKeepsADroppedIndex(t *testing.T) {
 				Disposition:      router.DispositionExecute,
 				UniquenessKeptBy: tc.unique,
 				LookupsKeptBy:    tc.lookups,
+				RuleKeptBy:       tc.rule,
 			})
 
 			var out strings.Builder
@@ -975,6 +979,29 @@ func TestDryRunTextGeneratedExpressionRefusal(t *testing.T) {
 	assert.NotContains(t, text, "the planner knows no safe path")
 }
 
+// On a server older than PostgreSQL 17 the refused generated-expression
+// change is printed as the drop and re-add that states it there, never as a
+// SET EXPRESSION the server cannot run.
+func TestDryRunTextGeneratedExpressionShowsDropAndAddBeforeSeventeen(t *testing.T) {
+	report := plan.NewReport(plan.SourceDiff)
+	report.Schema, report.Table, report.ServerVersion = "public", "orders", "16.4"
+	report.Disposition = router.DispositionRefuse
+	report.Statements = append(report.Statements, plan.Statement{
+		SQL:         "ALTER TABLE public.orders ALTER COLUMN total SET EXPRESSION AS ((qty * price) + 1)",
+		DropAndAdd:  "ALTER TABLE public.orders DROP total, ADD COLUMN total int GENERATED ALWAYS AS ((qty * price) + 1) STORED",
+		Kind:        schemadiff.ChangeSetGeneratedExpression,
+		Route:       planner.RouteRefuse,
+		Disposition: router.DispositionRefuse,
+		Reason:      verdict.ReasonUnsupportedStatement,
+		Class:       verdict.ClassCapabilityBoundary,
+	})
+
+	var out strings.Builder
+	require.NoError(t, writeDryRunText(&out, palette{}, report))
+	assert.Contains(t, out.String(), "  ALTER TABLE public.orders DROP total, ADD COLUMN total int GENERATED ALWAYS AS ((qty * price) + 1) STORED;\n")
+	assert.NotContains(t, out.String(), "SET EXPRESSION AS")
+}
+
 // A refusal that names an owner renders class and owner on one note, so
 // the human reading the text sees who the work is handed to; a statement
 // the report leaves unclassified renders no class note at all rather than
@@ -1353,4 +1380,31 @@ func TestDryRunTextNamesTheResumeOfAStoppedRun(t *testing.T) {
 	assert.NotContains(t, text, "will run it as a copy-and-swap")
 	assert.NotContains(t, text, "metadata-only")
 	assert.Contains(t, out.String(), "plan:\n  public.orders (PostgreSQL 16.10) — 1 statement, 1 step to run, 0 refused\n")
+}
+
+// A desired-state dry run whose plan starts with the statement of a stopped
+// copy-and-swap run,
+//
+//	ALTER TABLE app.orders ALTER COLUMN qty TYPE bigint
+//
+// names the resume the run makes, as the imperative report does, in place
+// of the copy-and-swap build a fresh run would start.
+func TestDesiredDryRunTextNamesTheResumeOfAStoppedRun(t *testing.T) {
+	r := plan.NewReport(plan.SourceDiff)
+	r.Schema, r.Table = "app", "orders"
+	r.Disposition = router.DispositionExecute
+	r.Statements = []plan.Statement{{
+		SQL:         "ALTER TABLE app.orders ALTER COLUMN qty TYPE bigint",
+		Route:       planner.RouteCopyAndSwap,
+		Backend:     router.BackendCopyAndSwap,
+		Disposition: router.DispositionExecute,
+	}}
+	require.NoError(t, plan.ResumeStoppedRun(&r, plan.Resume{Phase: "catching_up", Mode: plan.ResumeLive}))
+	r.Fingerprint = r.ComputeFingerprint()
+
+	var out strings.Builder
+	require.NoError(t, writeDiffText(&out, palette{}, r, diffFraming{desired: "schema/orders.sql", dryRun: true, preflight: &copySwapRunFlags{}}))
+	text := strings.Join(strings.Fields(out.String()), " ")
+	assert.Contains(t, text, "pg-sprite migrate will resume the copy-and-swap run of this statement stopped in phase catching_up")
+	assert.NotContains(t, text, "will run it as a copy-and-swap")
 }

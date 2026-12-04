@@ -65,3 +65,19 @@ func TestSaferSQLAnnotationDoesNotAddStatements(t *testing.T) {
 		})
 	}
 }
+
+// On a server older than PostgreSQL 17 the SQL script comments out the drop
+// and re-add that replaces a generated column's expression there, never the
+// SET EXPRESSION the server cannot run, and it still carries no statement.
+func TestRefusedGeneratedExpressionScriptShowsDropAndAdd(t *testing.T) {
+	var out strings.Builder
+	require.NoError(t, writeChangeText(&out, plan.Statement{
+		SQL:         "ALTER TABLE public.orders ALTER COLUMN total SET EXPRESSION AS ((qty * price) + 1)",
+		DropAndAdd:  "ALTER TABLE public.orders DROP total, ADD COLUMN total int GENERATED ALWAYS AS ((qty * price) + 1) STORED",
+		Disposition: router.DispositionRefuse,
+	}))
+	assert.Contains(t, out.String(), "-- ALTER TABLE public.orders DROP total, ADD COLUMN total int GENERATED ALWAYS AS ((qty * price) + 1) STORED;\n")
+	assert.NotContains(t, out.String(), "SET EXPRESSION")
+	_, err := statement.ParseDesired(out.String())
+	require.ErrorIs(t, err, statement.ErrEmptyDesired)
+}

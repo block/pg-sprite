@@ -19,13 +19,17 @@ import (
 // attached to the parent under the statement's bound is admitted, as the
 // attach only drops the proofs an earlier run left on it; under another
 // bound it is refused as the attach refuses it
-// (CodeAttachPartitionUnderAnotherBound). What the attach decides while it prepares the
-// table, such as the parent's CHECKs and indexes it must match, is not part
-// of it, so a caller does not claim it.
-func AdmitAttachPartition(ctx context.Context, pool *pgxpool.Pool, sql string, acceptDefaultWindow bool) error {
+// (CodeAttachPartitionUnderAnotherBound). What the attach decides while it
+// prepares the table, such as the parent's CHECKs and indexes it must match,
+// is not part of it, so a caller does not claim it. opensWindow reports that
+// the admitted attach will open the DEFAULT partition's write window, which
+// only an accepted window admits; it is false for a parent with no DEFAULT
+// partition and for a table already attached, which the attach does not
+// prepare.
+func AdmitAttachPartition(ctx context.Context, pool *pgxpool.Pool, sql string, acceptDefaultWindow bool) (opensWindow bool, err error) {
 	attach, err := admitAttachPartitionShape(sql)
 	if err != nil {
-		return err
+		return false, err
 	}
 	f := attachPartitionFlow{
 		pool:       pool,
@@ -35,16 +39,19 @@ func AdmitAttachPartition(ctx context.Context, pool *pgxpool.Pool, sql string, a
 	}
 	table, target, err := f.resolveTarget(ctx)
 	if err != nil {
-		return err
+		return false, err
 	}
 	m, err := f.readMembership(ctx, table, target)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if m.isPartitionOf(target.parentOID) {
-		return f.requireAttachedUnderStatement(ctx, table, target, m)
+		return false, f.requireAttachedUnderStatement(ctx, table, target, m)
 	}
-	return f.refusePrepare(m, table, target)
+	if err := f.refusePrepare(m, table, target); err != nil {
+		return false, err
+	}
+	return target.hasDefault(), nil
 }
 
 // requireAttachedUnderStatement compares the bound a table already attached

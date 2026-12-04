@@ -107,9 +107,21 @@ var ErrForeignKeySchemaNotAllowed = errors.New("a foreign key references a table
 // and the model prints the reference under the referenced schema's name, as
 // the live table's definition does.
 func IntrospectDesiredWith(ctx context.Context, db *pgxpool.Pool, schema string, desired statement.DesiredSchema, opts DesiredOptions) (Model, error) {
+	refs, err := desiredReferences(schema, desired, opts)
+	if err != nil {
+		return Model{}, err
+	}
+	return introspectDesiredStatements(ctx, db, desired.Table(), desired.Statements(), refs, desired.ExtensionSchemas())
+}
+
+// desiredReferences gathers what the scratch build of desired needs before
+// its statements run: the live tables its foreign keys, and those of the new
+// tables it reaches, reference in schema and in the other schemas opts lets
+// them reach, and the new tables and enum types the change creates.
+func desiredReferences(schema string, desired statement.DesiredSchema, opts DesiredOptions) (referencedFrom, error) {
 	newTables, err := statement.ReferencedNewTables(desired, opts.NewTables)
 	if err != nil {
-		return Model{}, fmt.Errorf("order the new tables %q references: %w", desired.Table(), err)
+		return referencedFrom{}, fmt.Errorf("order the new tables %q references: %w", desired.Table(), err)
 	}
 	refs := referencedFrom{schema: schema, enumTypes: opts.NewEnumTypes, newTables: newTables}
 	built := map[string]bool{}
@@ -124,7 +136,7 @@ func IntrospectDesiredWith(ctx context.Context, db *pgxpool.Pool, schema string,
 	for _, ds := range append(slices.Clone(newTables), desired) {
 		foreign := ds.ForeignReferencedTables()
 		if err := refuseUnreachableForeignSchemas(ds.Table(), schema, foreign, opts.ForeignKeySchemas); err != nil {
-			return Model{}, err
+			return referencedFrom{}, err
 		}
 		for _, ref := range foreign {
 			if !foreignSeen[ref] {
@@ -140,7 +152,7 @@ func IntrospectDesiredWith(ctx context.Context, db *pgxpool.Pool, schema string,
 			refs.tables = append(refs.tables, table)
 		}
 	}
-	return introspectDesiredStatements(ctx, db, desired.Table(), desired.Statements(), refs, desired.ExtensionSchemas())
+	return refs, nil
 }
 
 // refuseUnreachableForeignSchemas fails with ErrForeignKeySchemaNotAllowed

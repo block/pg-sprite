@@ -104,8 +104,8 @@ func TestRenderStatusStandingAndNotStandingWriteFence(t *testing.T) {
 		Sessions:        []session{},
 		CheckpointTable: checkpointTablePresent,
 		StoppedRuns: []statusRun{
-			{Table: "public.ledger", Phase: "verifying", UpdatedAt: saved, WriteFence: true, WriteFenceStanding: false},
-			{Table: "public.orders", Phase: "verifying", UpdatedAt: saved, WriteFence: true, WriteFenceStanding: true},
+			{Table: "public.ledger", Phase: "verifying", UpdatedAt: saved, WriteFence: true, WriteFenceStanding: new(false)},
+			{Table: "public.orders", Phase: "verifying", UpdatedAt: saved, WriteFence: true, WriteFenceStanding: new(true)},
 		},
 	})
 	assert.Equal(t, "no active pg-sprite sessions\n"+
@@ -129,7 +129,7 @@ func TestRenderStatusCutoverRunFencedOnTheRetainedSource(t *testing.T) {
 			Table:              "public.orders",
 			Phase:              "cutover",
 			UpdatedAt:          time.Date(2026, 11, 28, 10, 15, 2, 0, time.UTC),
-			WriteFenceStanding: true,
+			WriteFenceStanding: new(true),
 		}},
 	})
 	assert.Equal(t, "no active pg-sprite sessions\n"+
@@ -154,13 +154,59 @@ func TestRenderStatusRunningRunBeforeCutoverFencedOnTheTable(t *testing.T) {
 			UpdatedAt:          time.Date(2026, 11, 28, 10, 15, 2, 0, time.UTC),
 			Running:            true,
 			RunningPID:         4242,
-			WriteFenceStanding: true,
+			WriteFenceStanding: new(true),
 		}},
 	})
 	assert.Equal(t, "no active pg-sprite sessions\n"+
 		"copy-and-swap runs with a checkpoint row: 1\n"+
 		"  public.orders: running (pid 4242) in phase copying, last saved 2026-11-28T10:15:02Z\n"+
 		"    write fence: installed and refusing writes; every write to public.orders is refused until the run finishes or is discarded\n", text)
+}
+
+// A run whose schema the role may not enter has a fence status could not
+// read: the line says it is unknown and why, never that there is none. The
+// trigger itself, read from the catalogs, is on the table, so the resume
+// still carries --block-writes.
+func TestRenderStatusWriteFenceUnknownForASchemaTheRoleMayNotEnter(t *testing.T) {
+	reason := writeFenceUnknownPermissionDenied
+	text := renderStatus(statusReport{
+		Sessions:        []session{},
+		CheckpointTable: checkpointTablePresent,
+		StoppedRuns: []statusRun{{
+			Table:                     "billing.orders",
+			Phase:                     "verifying",
+			UpdatedAt:                 time.Date(2026, 11, 28, 10, 15, 2, 0, time.UTC),
+			WriteFence:                true,
+			WriteFenceStandingUnknown: &reason,
+			schema:                    "billing",
+		}},
+	})
+	assert.Equal(t, "no active pg-sprite sessions\n"+
+		"copy-and-swap runs with a checkpoint row: 1\n"+
+		"  billing.orders: stopped in phase verifying, last saved 2026-11-28T10:15:02Z\n"+
+		"    write fence: unknown (permission denied on schema billing); ask for USAGE on it, or run status as the role that runs schema changes\n"+
+		"    next: re-run the same pg-sprite migrate --copy-and-swap command with --block-writes billing.orders to resume, or abandon the change with: pg-sprite discard billing.orders\n", text)
+}
+
+// After a committed swap the table under the source's name carries no
+// fence trigger, and the fence, if the run blocked writes, stands on the
+// retained copy. When that copy cannot be read the resume line cannot say
+// whether --block-writes is needed, so it names the flag as conditional
+// rather than leaving it out.
+func TestRenderStatusResumeOfACutoverRowWhoseFenceIsUnknown(t *testing.T) {
+	reason := writeFenceUnknownPermissionDenied
+	text := renderStatus(statusReport{
+		Sessions:        []session{},
+		CheckpointTable: checkpointTablePresent,
+		StoppedRuns: []statusRun{{
+			Table:                     "billing.orders",
+			Phase:                     "cutover",
+			UpdatedAt:                 time.Date(2026, 11, 28, 10, 15, 2, 0, time.UTC),
+			WriteFenceStandingUnknown: &reason,
+			schema:                    "billing",
+		}},
+	})
+	assert.Contains(t, text, "    next: re-run the same pg-sprite migrate --copy-and-swap command (with --block-writes billing.orders if the run blocked writes) to resume, or abandon the change with: pg-sprite discard billing.orders\n")
 }
 
 // A lost slot has no restart position, so its retained WAL is unknown for

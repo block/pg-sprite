@@ -26,7 +26,8 @@ import (
 // get_qual_for_hash) so the proof succeeds: an explicit IS NOT NULL per key,
 // a multi-column range expanded into the server's OR arms rather than a row
 // comparison, which the implication proof does not understand, and the key's
-// own operator-class operators with every value cast to the key's type.
+// own operator-class operators with every value cast to the key's type, or
+// for a domain to its base type.
 
 // errAttachBoundUnprovable is returned for a bound or partition key the
 // derivation cannot turn into a CHECK the server would accept as proof. The
@@ -38,9 +39,15 @@ type attachKeyColumn struct {
 	// expr is the key as SQL: a quoted column name, or the key expression
 	// in parentheses, as the server printed it.
 	expr string
-	// typeSQL is the type the bound's values are cast to, as format_type
-	// printed it.
+	// typeSQL is the type the proofs cast the bound's values to, as
+	// format_type printed it: the key's type, or for a domain its base
+	// type. A value cast to a domain is a domain coercion, not a constant,
+	// and the server's implication proof matches only constants.
 	typeSQL string
+	// keyTypeSQL is the key's own type, as format_type printed it, which
+	// the attach coerces the bound's values to. It differs from typeSQL
+	// only for a domain.
+	keyTypeSQL string
 	// collatable is whether the key's type has a collation.
 	collatable bool
 	// relabeled is whether the key's type may differ from its operator
@@ -62,8 +69,8 @@ type attachKey struct {
 }
 
 // boundValue is one value of the bound, resolved against its key column.
-// literal is set only for a statement.BoundValue: the value cast to the key's
-// type, as SQL.
+// literal is set only for a statement.BoundValue: the value cast to its key
+// column's typeSQL, as SQL.
 type boundValue struct {
 	kind    statement.BoundDatumKind
 	literal string

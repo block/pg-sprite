@@ -83,6 +83,51 @@ func TestMigrateDryRunRefusesAClosedCopySwapRetypeLikeApply(t *testing.T) {
 	assert.Equal(t, "integer", qtyType(t, pool, schema), "neither the dry run nor the refused run changed the column")
 }
 
+// Widening a varchar a partitioned index reads, on a partitioned parent,
+// routes to copy-and-swap only because the change would rebuild every
+// partition's index, and the route does not take a partitioned parent, so
+// the closed route's refusal carries cause partitioned-index-rebuild instead
+// of naming --copy-and-swap. The dry run ends in the run's same verdict.
+func TestMigrateDryRunRefusesAPartitionedIndexRebuildLikeApply(t *testing.T) {
+	url := testutil.StartPostgres(t)
+	pool, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: url})
+	require.NoError(t, err)
+	t.Cleanup(pool.Close)
+	schema := testutil.NewSchema(t, pool)
+	_, err = pool.Exec(t.Context(), fmt.Sprintf(`
+		CREATE TABLE %[1]s.events (
+			id      bigint NOT NULL,
+			created date NOT NULL,
+			note    varchar(10),
+			PRIMARY KEY (id, created)
+		) PARTITION BY RANGE (created);
+		CREATE TABLE %[1]s.events_2026 PARTITION OF %[1]s.events
+			FOR VALUES FROM ('2026-01-01') TO ('2027-01-01');
+		CREATE INDEX events_note_idx ON %[1]s.events (note)`, schema))
+	require.NoError(t, err)
+	alter := fmt.Sprintf("ALTER TABLE %s.events ALTER COLUMN note TYPE varchar(20)", schema)
+
+	run := func(cmd *MigrateCmd) verdict.Verdict {
+		cmd.JSON = true
+		var out strings.Builder
+		require.ErrorIs(t, cmd.run(t.Context(), &out), verdict.ErrRefused,
+			"the refusal exit code must not depend on --dry-run")
+		var v verdict.Verdict
+		require.NoError(t, json.Unmarshal([]byte(out.String()), &v))
+		return v
+	}
+	dry := newMigrateCmd(url, alter)
+	dry.DryRun = true
+	dryRun := run(dry)
+	applied := run(newMigrateCmd(url, alter))
+
+	assert.Equal(t, verdict.OutcomeRefused, dryRun.Outcome)
+	assert.Equal(t, verdict.ReasonCopyAndSwapRefused, dryRun.Reason)
+	assert.Equal(t, verdict.ClassCapabilityBoundary, dryRun.Class)
+	assert.Equal(t, verdict.CausePartitionedIndexRebuild, dryRun.Cause)
+	assert.Equal(t, applied, dryRun, "the dry run must report the refusal the run reports")
+}
+
 // The same retype with --copy-and-swap and the flags its run takes: the dry
 // run reports the plan the opened route runs, executable on the
 // copy-and-swap backend with exit 0, and the run with the flags (offline,

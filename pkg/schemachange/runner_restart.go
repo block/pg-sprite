@@ -30,7 +30,7 @@ func (r *Runner) discardRow(ctx context.Context, pool *pgxpool.Pool, lock *dbcon
 	if err := r.checkDiscardable(ctx, pool, lock, target, cp); err != nil {
 		return err
 	}
-	_, err := r.discardRecorded(ctx, pool, lock, target, cp)
+	_, err := r.discardRecorded(ctx, pool, lock, target, cp, r.removeFence)
 	return err
 }
 
@@ -56,15 +56,16 @@ type recordedSteps struct {
 }
 
 // discardRecorded discards what the row cp records, once checkDiscardable
-// has accepted it: the shadow, then the hold, then the row. It reports the
-// steps it finished beside any error.
-func (r *Runner) discardRecorded(ctx context.Context, pool *pgxpool.Pool, lock *dbconn.TableLockSession, target provenTable, cp checkpoint.Checkpoint) (recordedSteps, error) {
+// has accepted it: the shadow, then the hold, then the row. A quiesced
+// row's fence is taken off through removeFence. It reports the steps it
+// finished beside any error.
+func (r *Runner) discardRecorded(ctx context.Context, pool *pgxpool.Pool, lock *dbconn.TableLockSession, target provenTable, cp checkpoint.Checkpoint, removeFence fenceRemoval) (recordedSteps, error) {
 	var done recordedSteps
 	if err := r.discardShadow(ctx, pool, lock, target); err != nil {
 		return done, err
 	}
 	done.shadow = true
-	if err := r.discardHold(ctx, pool, lock, target, cp); err != nil {
+	if err := r.discardHold(ctx, pool, lock, target, cp, removeFence); err != nil {
 		return done, err
 	}
 	done.hold = true
@@ -129,9 +130,10 @@ func (r *Runner) discardShadow(ctx context.Context, pool *pgxpool.Pool, lock *db
 // not from the target's proof: the row records what the stopped run made,
 // and a restart discards that whichever kind of run this one is.
 // checkDiscardable has already refused a row whose slot is not the target's.
-func (r *Runner) discardHold(ctx context.Context, pool *pgxpool.Pool, lock *dbconn.TableLockSession, target provenTable, cp checkpoint.Checkpoint) error {
+// The fence is taken off through removeFence.
+func (r *Runner) discardHold(ctx context.Context, pool *pgxpool.Pool, lock *dbconn.TableLockSession, target provenTable, cp checkpoint.Checkpoint, removeFence fenceRemoval) error {
 	if cp.SlotName != "" {
 		return decode.DropSlot(ctx, r.cfg, pool, cp.SlotName)
 	}
-	return dropWriteFenceOf(ctx, pool, lock, target, r.opts.Shadow)
+	return removeFence(ctx, pool, lock, target)
 }

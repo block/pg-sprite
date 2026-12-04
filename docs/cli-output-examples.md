@@ -68,7 +68,7 @@ ends in the run's own `copy-and-swap-refused` verdict, writing nothing. The JSON
   - [Safer-sequence substitution (`safer-idiom`) — exit 0](#safer-sequence-substitution-safer-idiom--exit-0)
   - [Real execution — exit 0](#real-execution--exit-0)
   - [Accepted blocking refusal (`index-statement`) — exit 3](#accepted-blocking-refusal-index-statement--exit-3)
-  - [Failed mid-sequence (`execution-failed`) — exit 1](#failed-mid-sequence-execution-failed--exit-1)
+  - [Failed mid-sequence (`data-fault`) — exit 1](#failed-mid-sequence-data-fault--exit-1)
   - [Data fault in a copy-and-swap run (`data-fault`) — exit 1](#data-fault-in-a-copy-and-swap-run-data-fault--exit-1)
   - [Refused: the table changed under a stopped copy-and-swap run (`resume-source-changed`) — exit 2](#refused-the-table-changed-under-a-stopped-copy-and-swap-run-resume-source-changed--exit-2)
   - [A reader held the table through the cutover (`budget-lock-exceeded`) — exit 1](#a-reader-held-the-table-through-the-cutover-budget-lock-exceeded--exit-1)
@@ -187,7 +187,7 @@ in `detail`. The set is closed and pinned by test (`verdict.Reasons()`).
 | `destructive-change` | The change discards live data or structure — a dropped column, constraint, index, or `NOT NULL`. `migrate --alter` runs it only when `--allow-destructive` names the table, and a refused statement that drops a column and adds it back carries the `alter-column-type-in-place` guidance; a desired-state plan that drops anything is refused whole until the run pins the reviewed plan with `--expect-fingerprint` and names its table with `--allow-destructive` ([Apply a reviewed drop](cli.md#apply-a-reviewed-drop), [execution model](execution-model.md)). |
 | `plan-fingerprint-mismatch` | The plan recomputed at execution time does not carry the pinned fingerprint: the plan a reviewer approved is not the plan that would execute, so nothing runs ([execution model](execution-model.md)). Cause `pinned-refused-preview`: the pin is a dry run's refused preview of the plan, which no run executes; pin the plan's own fingerprint, which the detail names. |
 | `declarative-foreign-key` | The desired-state plan drops a foreign key it does not run. Cause `changed-foreign-key`: the file changes the key under the same name on a partitioned table, where the new key cannot be added in the same statement; declare it under a new name. Cause `column-first-foreign-key`: the plan also retypes a column, or drops one beside an added column that may rewrite the table, so it drops the key before the new one is added; apply the column change on its own first, then the foreign key change. Cause `undeclarable-foreign-key`: a desired file cannot declare the key (one into a schema `ForeignKeySchemas` does not list, or onto its own table through a standalone unique index); the plan still shows the statement, and `migrate --alter` runs it. |
-| `copy-and-swap-refused` | The change routes to copy-and-swap and the route's own gates declined it: the run did not open the route (the route is in preview; cause `copy-and-swap-not-enabled`, class `capability-boundary`, raised before the route's preflight runs or anything is written — pass `--copy-and-swap`), a copy-and-swap run stopped on the table keeps any other statement from running (cause `copy-and-swap-run-stopped`, class `environmental` — run the stopped statement again to finish it, with `--block-writes` when it blocked writes, whose verdict then carries `writes_blocked: true`, or, before its cutover, start it over with `--restart SCHEMA.TABLE` or abandon it with `pg-sprite discard SCHEMA.TABLE`), the preflight found a table shape or an environment it cannot run against, or a shadow operation refused mid-run to keep an invariant. A run whose table was changed by hand while it ran or stood stopped cannot go on: its cutover is refused with `cutover-schema-drift` or `cutover-fidelity-drift`, its resume with `resume-source-changed` (class `environmental`), and the `detail` names the shadow, the fence or the replication slot and publication, and the checkpoint row the run leaves, and the `--restart` and `discard` commands past them. The verdict's `cause` carries the route's own refusal token (`copy-and-swap-…` from the gate and the preflight, `shadow-…` from the shadow operations) and `class` its routing class; [refusal-classes.md](refusal-classes.md#copy-and-swap-refused-keyed-on-copyswaprefusalcause) lists every cause. A table refused for its shape also carries `causes`: every shape cause it has, the verdict's `cause` first, each an object with `cause`, `class`, `detail` (naming the triggers, foreign keys, views, publications, or other objects behind it), and `next_step`, so one run reports them all ([example](copy-and-swap.md#what-each-run-needs)); a `migrate --desired` result refused whole for the table's shape carries the same `causes`, and so does its `--dry-run`, which runs the route's preflight against the live table as the run's admission does. A table refused with `copy-and-swap-pk-unsupported` because it has no primary key also carries `"guidance": "add-integer-primary-key"`, and its `detail` links the [steps to add one online](primary-keys.md#add-a-primary-key-online). |
+| `copy-and-swap-refused` | The change routes to copy-and-swap and the route's own gates declined it: the run did not open the route (the route is in preview; cause `copy-and-swap-not-enabled`, class `capability-boundary`, raised before the route's preflight runs or anything is written — pass `--copy-and-swap`), the closed route was reached only by retyping a column a partitioned parent's partitioned index reads, which the route would refuse as a partitioned parent once opened (cause `partitioned-index-rebuild`, class `capability-boundary` — drop the index in a run of its own, then retype the column and recreate the index, as the `detail` says; [limitations](limitations.md)), a copy-and-swap run stopped on the table keeps any other statement from running (cause `copy-and-swap-run-stopped`, class `environmental` — run the stopped statement again to finish it, with `--block-writes` when it blocked writes, whose verdict then carries `writes_blocked: true`, or, before its cutover, start it over with `--restart SCHEMA.TABLE` or abandon it with `pg-sprite discard SCHEMA.TABLE`), the preflight found a table shape or an environment it cannot run against, or a shadow operation refused mid-run to keep an invariant. A run whose table was changed by hand while it ran or stood stopped cannot go on: its cutover is refused with `cutover-schema-drift` or `cutover-fidelity-drift`, its resume with `resume-source-changed` (class `environmental`), and the `detail` names the shadow, the fence or the replication slot and publication, and the checkpoint row the run leaves, and the `--restart` and `discard` commands past them. The verdict's `cause` carries the route's own refusal token (`copy-and-swap-…` from the gate and the preflight, `shadow-…` from the shadow operations) and `class` its routing class; [refusal-classes.md](refusal-classes.md#copy-and-swap-refused-keyed-on-copyswaprefusalcause) lists every cause. A table refused for its shape also carries `causes`: every shape cause it has, the verdict's `cause` first, each an object with `cause`, `class`, `detail` (naming the triggers, foreign keys, views, publications, or other objects behind it), and `next_step`, so one run reports them all ([example](copy-and-swap.md#what-each-run-needs)); a `migrate --desired` result refused whole for the table's shape carries the same `causes`, and so does its `--dry-run`, which runs the route's preflight against the live table as the run's admission does. A table refused with `copy-and-swap-pk-unsupported` because it has no primary key also carries `"guidance": "add-integer-primary-key"`, and its `detail` links the [steps to add one online](primary-keys.md#add-a-primary-key-online). |
 | `create-collision` | The greenfield create plan's table name or a claimed index, constraint-index, or sequence name is occupied. Nothing runs; re-derive the plan against the live catalog to see what holds the name, then drop or rename the occupant, name a constraint's index explicitly, or for a sequence use an explicitly named sequence or a non-serial column — re-planning alone reproduces the refusal. Catalog absence checks handle existing occupants. Duplicate-name SQLSTATEs backstop races for explicit names; for server-chosen names, the probe narrows the race to the time-of-check window, and after the `CREATE TABLE` commits the executor reads the constraint-index and sequence names the table actually owns and compares them against the claimed first-choice names — a name taken inside the window makes the server pick a suffixed replacement, which surfaces as a typed `create-name-mismatch` failure at step 1 with the born table left in place for an operator to rename the relation or drop, then re-diff. |
 
 Two codes that look like refusals are not: `create-name-mismatch` and
@@ -213,7 +213,7 @@ itself.
 ```console
 $ pg-sprite migrate --alter 'ALTER TABLE users ADD COLUMN note text' --dry-run --json
 {
-  "format_version": 49,
+  "format_version": 54,
   "source": "alter",
   "schema": "public",
   "table": "users",
@@ -255,7 +255,7 @@ plans the safer online sequence instead: the decision carries it in
 ```console
 $ pg-sprite migrate --alter 'ALTER TABLE users ADD CONSTRAINT users_email_key UNIQUE (email)' --dry-run --json
 {
-  "format_version": 49,
+  "format_version": 54,
   "source": "alter",
   "schema": "public",
   "table": "users",
@@ -351,12 +351,15 @@ $ pg-sprite migrate --alter 'DROP INDEX public.users_email_idx' --accept-blockin
 }
 ```
 
-### Failed mid-sequence (`execution-failed`) — exit 1
+### Failed mid-sequence (`data-fault`) — exit 1
 
 Exit 1 means execution started and PostgreSQL refused a step, or the command
 stopped before anything ran. Here the safer sequence for a `CHECK` constraint
 adds it `NOT VALID`, which commits, and then fails to validate it because a
-row has an upper-case email. The verdict on stdout names the failed step, the
+row has an upper-case email. The server's error names the table whose rows
+it rejected, so the code is `data-fault`, which is permanent: running the
+same step again meets the same row until it is corrected. Otherwise, a failure
+no typed code covers falls back to `execution-failed`. The verdict on stdout names the failed step, the
 committed prefix that remains (`executed_sql`), and the PostgreSQL error that
 stopped it (`sqlstate` and `server_error`, the error's primary message). The
 DETAIL line is left out, but the primary message of a data fault (SQLSTATE
@@ -372,7 +375,7 @@ step (`failed_step_sql`) to finish. Do not rerun the original
 $ pg-sprite migrate --alter 'ALTER TABLE users ADD CONSTRAINT users_email_lower CHECK (email = lower(email))' --json
 {
   "outcome": "failed",
-  "code": "execution-failed",
+  "code": "data-fault",
   "sqlstate": "23514",
   "server_error": "check constraint \"users_email_lower\" of relation \"users\" is violated by some row",
   "failed_step": 2,
@@ -501,12 +504,26 @@ the `events_2026_02` partition holds the same `(id, created_at)` row twice, so
 that partition's concurrent build fails with SQLSTATE `23505` and the build
 stops there. There is no copy-and-swap run, so there is nothing to abandon or
 restart: the verdict carries no `abandoned` and no `failed_step`, and
-`partitioned_index_fault` names the invalid index the failed build left and the
-partition it sits on. With `"resumable": true`, correct that partition's rows
-and run the same statement again; the rerun drops that invalid index, builds it
+`partitioned_index_fault` names the partition's index the rows broke and the
+partition it sits on. A unique build cannot keep what it built, because
+PostgreSQL copies the parent's index onto every partition created later as a
+valid unique index, so it removes the parent's index, the partition indexes
+attached to it, and the failed build's invalid index, and says so with
+`"unwound": true`: nothing remains. Correct that partition's rows and run the
+same statement again; it builds the index from the beginning. When the removal
+could not finish (a lock it waited for past `lock_timeout`, say), `unwound` is
+`false` and `remaining` lists the indexes still in place; with
+`"resumable": true` the rerun resumes from them. A build that is not unique
+keeps what it built (`"unwound": false`, no `remaining`): with
+`"resumable": true` the rerun drops the failed build's invalid index, builds it
 again, and resumes from the partitions already done. With `"resumable": false`
 the field names no partition: inspect the index before removing anything
 ([invalid-index recovery](invalid-index-recovery.md#a-build-that-failed-on-its-rows-data-fault)).
+A partitioned key build (`ADD PRIMARY KEY` or `ADD UNIQUE`) whose partition
+holds duplicate rows carries the same field with `"unwound": false` and no
+`remaining`: it adds nothing to the parent before its last step and removes
+nothing, so the partitions that got the key keep their constraints and the
+failed partition keeps its build's invalid index.
 `--restart` is never the remedy here:
 
 ```console
@@ -518,11 +535,12 @@ $ pg-sprite migrate --alter 'CREATE UNIQUE INDEX events_id_uq ON public.events (
   "server_error": "could not create unique index \"events_id_uq_p16397\"",
   "statement": "CREATE UNIQUE INDEX events_id_uq ON public.events (id, created_at)",
   "table": "public.events",
-  "detail": "the rows of partition \"public\".\"events_2026_02\" violate index \"public\".\"events_id_uq_p16397\", so its concurrent build failed and every rerun meets the same rows until they are corrected; the partitioned index build stopped there, leaving the index of public.events invalid, the partition indexes built before the stop in place, and the partitions after it not yet reached by this run, and \"public\".\"events_id_uq_p16397\" invalid on \"public\".\"events_2026_02\" — correct the rows, then run the same statement again: it drops that invalid index, builds it again, and resumes from what it had built, and a later partition whose rows break the index stops it the same way",
+  "detail": "the rows of partition \"public\".\"events_2026_02\" violate index \"public\".\"events_id_uq_p16397\", so its concurrent build failed and every rerun meets the same rows until they are corrected; the partitioned unique index build stopped there and removed every index it had made — the index of public.events, the partition indexes attached to it, and the failed build's invalid index \"public\".\"events_id_uq_p16397\" — so no partition created later inherits it: correct the rows, then run the same statement again; it builds the index from the beginning, and a partition whose rows break the index stops the build and removes what it made the same way",
   "partitioned_index_fault": {
     "index": "\"public\".\"events_id_uq_p16397\"",
     "partition": "\"public\".\"events_2026_02\"",
-    "resumable": true
+    "resumable": true,
+    "unwound": true
   }
 }
 ```
@@ -640,7 +658,7 @@ column first, then build the constraint as a separate, named
 ```console
 $ pg-sprite migrate --alter 'ALTER TABLE users ADD COLUMN nickname text UNIQUE' --dry-run --json
 {
-  "format_version": 49,
+  "format_version": 54,
   "source": "alter",
   "schema": "public",
   "table": "users",
@@ -692,7 +710,7 @@ would not fit the declared free disk.
 ```console
 $ pg-sprite migrate --alter 'ALTER TABLE users ALTER COLUMN id TYPE text' --dry-run --copy-and-swap --free-disk 10GiB --json
 {
-  "format_version": 49,
+  "format_version": 54,
   "source": "alter",
   "schema": "public",
   "table": "users",
@@ -825,6 +843,34 @@ them through a replication slot, needs no logical decoding, and `detail` says wr
 table were blocked. When to choose it, and an example of its output, are in
 [copy-and-swap.md](copy-and-swap.md#live-or-offline).
 
+### Refused: a retype that would rebuild a partitioned index (`partitioned-index-rebuild`) — exit 2
+
+Widening a column that a partitioned parent's partitioned index reads is a relabel on a
+plain table, but on the parent it would rebuild every partition's attached index under
+`ACCESS EXCLUSIVE` on the whole tree, so it routes to copy-and-swap, which does not take a
+partitioned parent. Without `--copy-and-swap` the run refuses it with cause
+`partitioned-index-rebuild` rather than `copy-and-swap-not-enabled`, since opening the
+route would only end in `copy-and-swap-partitioned`. The first line of `detail` says what
+stopped the run; the lines after it are the steps that run the change from this front door.
+`migrate --desired` gives the same cause with its own steps: three desired-state runs, and
+`migrate --alter --force` for the locked path, since `--desired` takes no `--force`
+([limitations](limitations.md)).
+
+```text
+refused (copy-and-swap-refused)
+  table:     public.orders
+  class:     capability-boundary
+  cause:     partitioned-index-rebuild
+  statement: ALTER TABLE public.orders ALTER COLUMN note TYPE varchar(20)
+  detail:    the change retypes a column a partitioned index reads: PostgreSQL relabels it in place on a plain table, but on a partitioned parent it rebuilds every partition's attached index under ACCESS EXCLUSIVE on the whole tree, so the change routes to copy-and-swap, which does not take a partitioned parent; --copy-and-swap does not run it, and nothing was executed
+             to run it without the tree-wide lock:
+             1. drop the partitioned index with migrate --desired, by removing it from the desired file (migrate --alter refuses the drop); PostgreSQL has no concurrent drop for a partitioned index, so the drop is a brief blocking DROP INDEX that runs only under --accept-blocking and --allow-destructive naming the table, with --expect-fingerprint
+             2. run this statement again: with no partitioned index reading the column, it relabels in place
+             3. recreate the index with CREATE INDEX on the parent, which pg-sprite builds partition by partition
+             these steps are not for a unique index or one that backs a constraint: while it is gone duplicates can be written, and its rebuild then fails on them, and PostgreSQL drops a constraint's index only with its constraint
+             or run this statement under --force SCHEMA.TABLE, which keeps the index and holds the tree-wide lock while the partition indexes rebuild
+```
+
 ### Refused: the engine does not carry the operation yet (`backend-unavailable`) — exit 2
 
 Other rewrite-class operations also route to copy-and-swap, but the engine
@@ -834,7 +880,7 @@ column, a relocation — so the plan is `unavailable` and nothing executes.
 ```console
 $ pg-sprite migrate --alter 'ALTER TABLE users ADD COLUMN joined timestamptz DEFAULT clock_timestamp()' --dry-run --json
 {
-  "format_version": 49,
+  "format_version": 54,
   "source": "alter",
   "schema": "public",
   "table": "users",
@@ -873,7 +919,7 @@ when it starts.
 ```console
 $ pg-sprite migrate --alter 'CREATE INDEX events_created_idx ON events (created)' --dry-run --json
 {
-  "format_version": 49,
+  "format_version": 54,
   "source": "alter",
   "schema": "public",
   "table": "events",
@@ -969,7 +1015,7 @@ cause is the report-level `reason`.
 ```console
 $ pg-sprite migrate --alter 'ALTER TABLE events ADD CONSTRAINT events_pkey PRIMARY KEY USING INDEX events_id_idx' --dry-run --json
 {
-  "format_version": 49,
+  "format_version": 54,
   "source": "alter",
   "schema": "public",
   "table": "events",
@@ -1035,7 +1081,7 @@ table. A mismatched acknowledgement executes nothing and exits 1.
 ```console
 $ pg-sprite migrate --alter 'ALTER TABLE users DROP COLUMN email' --dry-run --allow-destructive public.users --json
 {
-  "format_version": 49,
+  "format_version": 54,
   "source": "alter",
   "schema": "public",
   "table": "users",
@@ -1080,7 +1126,7 @@ object it removes, and the fingerprint covers it.
 ```console
 $ pg-sprite migrate --desired orders.sql --dry-run --json
 {
-  "format_version": 49,
+  "format_version": 54,
   "source": "diff",
   "schema": "public",
   "table": "orders",
@@ -1292,7 +1338,7 @@ CREATE TABLE users (
 ```console
 $ pg-sprite diff --desired /tmp/users.sql --json
 {
-  "format_version": 49,
+  "format_version": 54,
   "source": "diff",
   "schema": "public",
   "table": "users",
