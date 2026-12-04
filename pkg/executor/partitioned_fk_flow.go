@@ -295,7 +295,9 @@ func (f *partitionedFKFlow) decideTree(ctx context.Context, tree []partitionNode
 			case leafFKAddNeeded:
 			default:
 				// A partitioned table's foreign key is never NOT VALID
-				// before PostgreSQL 18, the only servers the build runs on.
+				// before PostgreSQL 18, the only servers the build runs on,
+				// so this cannot be reached and no test reaches it; it
+				// fails closed should that change.
 				return fmt.Errorf("%w: sub-partitioned partition %s has foreign key %s NOT VALID",
 					ErrInvariantViolation, n.qualified(), plan.fk.name)
 			}

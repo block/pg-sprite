@@ -39,11 +39,12 @@ func (f *partitionedFKFlow) addSubPartitionFK(ctx context.Context, n partitionNo
 	var out parentFKOutcome
 	err := f.tx.run(ctx, "add the foreign key of partition "+n.qualified(), catalogReadPath(), true,
 		func(ctx context.Context, tx pgx.Tx) error {
-			if err := lockFKSubPartition(ctx, tx, n); err != nil {
-				return err
+			// The lock of the partitions under it can deadlock as the ADD
+			// can, so both are typed as this build's deadlock.
+			err := lockFKSubPartition(ctx, tx, n)
+			if err == nil {
+				out, err = adoptPartitionFKs(ctx, tx, target, fk, f.leaves)
 			}
-			var err error
-			out, err = adoptPartitionFKs(ctx, tx, target, fk, f.leaves)
 			return deadlockedFK(err, fk.spec.name, n.qualified())
 		})
 	if err != nil {

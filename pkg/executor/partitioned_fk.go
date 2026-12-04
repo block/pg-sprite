@@ -55,24 +55,26 @@ var (
 	// number of passes. Every partition's finished foreign key stays, and a
 	// rerun resumes.
 	ErrPartitionedForeignKeyUnsettled = errors.New("partitions kept appearing without the foreign key until the build ran out of passes")
-	// ErrPartitionedForeignKeyLeafChanged is returned when the parent's step
-	// finds, under the tree's lock, that a partition no longer carries the
-	// foreign key its leaf step left: something dropped, replaced, or added
-	// a foreign key of the definition on that partition while the build
-	// ran. The step rolls back before the parent's statement, every
-	// partition's foreign key stays, and a rerun decides each partition
-	// again from what it finds.
-	ErrPartitionedForeignKeyLeafChanged = errors.New("a partition's foreign key changed after its leaf step, before the parent's foreign key was added")
+	// ErrPartitionedForeignKeyLeafChanged is returned when a step that adds
+	// a partitioned table's foreign key, the parent's or a sub-partitioned
+	// partition's, finds under its lock that a partition directly under it no
+	// longer carries the foreign key its own step left: something dropped,
+	// replaced, or added a foreign key of the definition on that partition
+	// while the build ran. The step rolls back before its ADD FOREIGN KEY,
+	// every partition's foreign key stays, and a rerun decides each
+	// partition again from what it finds.
+	ErrPartitionedForeignKeyLeafChanged = errors.New("a partition's foreign key changed after its own step, before the foreign key of the table above it was added")
 	// ErrPartitionedForeignKeyDeadlocked is returned when the server cancels
-	// the parent's step as one side of a deadlock (SQLSTATE 40P01). The step
-	// takes the tree's locks before the referenced table's, the order the
-	// parent's statement takes them, so it meets one against a transaction
-	// that holds a lock on the referenced table, from a read or a write,
-	// and then writes the partitioned table.
-	// The step's transaction rolls back, so the parent has no foreign key
-	// and every partition's validated foreign key stays; a rerun adopts
-	// them. The server's error stays in the chain.
-	ErrPartitionedForeignKeyDeadlocked = errors.New("the parent's step of the partitioned foreign key build was cancelled as one side of a deadlock")
+	// a step that adds a partitioned table's foreign key, the parent's or a
+	// sub-partitioned partition's, as one side of a deadlock (SQLSTATE
+	// 40P01). The step takes its table's and partitions' locks before the
+	// referenced table's, the order the ADD FOREIGN KEY takes them, so it
+	// meets one against a transaction that holds a lock on the referenced
+	// table or on one of those partitions and then writes another. The
+	// step's transaction rolls back, so its table has no foreign key and
+	// every partition's validated foreign key stays; a rerun adopts them.
+	// The server's error stays in the chain.
+	ErrPartitionedForeignKeyDeadlocked = errors.New("a step that adds a partitioned table's foreign key was cancelled as one side of a deadlock")
 	// ErrPartitionedForeignKeyNotValidSupported is returned on PostgreSQL 18
 	// and later, which accepts ADD FOREIGN KEY ... NOT VALID on a
 	// partitioned table and validates it with VALIDATE CONSTRAINT under
@@ -134,8 +136,11 @@ type PartitionedForeignKeyReport struct {
 	// Partitions is the number of partitions in the tree.
 	Partitions int `json:"partitions"`
 	// Leaves lists every partition the run gave the foreign key, in the
-	// order it first reached them. It is empty when the parent's foreign key
-	// already existed.
+	// order it first reached them: the leaves, then any sub-partitioned
+	// partitions, deepest first, with the action adopted. Despite its name
+	// it lists sub-partitioned partitions too, so a consumer that switches
+	// on the action handles adopted beside found, validated, and added. It
+	// is empty when the parent's foreign key already existed.
 	Leaves []PartitionForeignKeyResult `json:"leaves,omitempty"`
 	// Passes is how many times the build walked the tree.
 	Passes int `json:"passes"`

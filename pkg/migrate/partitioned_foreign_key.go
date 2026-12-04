@@ -94,12 +94,18 @@ func partitionedForeignKeyDetail(rep executor.PartitionedForeignKeyReport) strin
 	for _, l := range rep.Leaves {
 		counts[l.Action]++
 	}
-	return fmt.Sprintf("the table is partitioned, so pg-sprite gave each partition the foreign key online (NOT VALID, then VALIDATE while writes continued) "+
+	detail := fmt.Sprintf("the table is partitioned, so pg-sprite gave each partition the foreign key online (NOT VALID, then VALIDATE while writes continued) "+
 		"and the parent's ADD CONSTRAINT %s adopted them in one brief transaction that also held ACCESS EXCLUSIVE on the referenced table: "+
-		"%d partitions, %d found already validated, %d validated, %d added, %d sub-partitioned given the foreign key by adopting their partitions'",
+		"%d partitions, %d found already validated, %d validated, %d added",
 		rep.Constraint, rep.Partitions,
-		counts[executor.PartitionForeignKeyFound], counts[executor.PartitionForeignKeyValidated], counts[executor.PartitionForeignKeyAdded],
-		counts[executor.PartitionForeignKeyAdopted])
+		counts[executor.PartitionForeignKeyFound], counts[executor.PartitionForeignKeyValidated], counts[executor.PartitionForeignKeyAdded])
+	// The sub-partitioned count is named only when there is one, so the
+	// detail of a tree whose partitions are all leaves names only what its
+	// build did.
+	if adopted := counts[executor.PartitionForeignKeyAdopted]; adopted > 0 {
+		detail += fmt.Sprintf(", %d sub-partitioned given the foreign key by adopting their partitions'", adopted)
+	}
+	return detail
 }
 
 // partitionedForeignKeyFailureVerdict is the failed verdict for a

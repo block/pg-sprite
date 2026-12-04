@@ -37,7 +37,9 @@ partition's derived name, and finally on the parent. Each of those steps proves 
 only the partitions directly under its table; a sub-partitioned partition's foreign key already
 adopted the ones below. Its `LOCK TABLE` takes `SHARE ROW EXCLUSIVE` on the partition and every
 partition under it, and its `ADD FOREIGN KEY` takes the referenced table's `ACCESS EXCLUSIVE` for
-the brief transaction, as the parent's does; a deadlock there is
+the brief transaction, as the parent's does, so the referenced table's brief `ACCESS EXCLUSIVE`
+window, each one queued behind that table's open readers for up to the lock budget, happens once
+per sub-partitioned partition and once more for the parent; a deadlock there is
 `partitioned-foreign-key-deadlocked` too. The report lists such a partition with the action
 `adopted`. On a rerun, a sub-partitioned partition that already has the validated foreign key,
 attached to nothing, is `found`, and the partitions under it need no step. Checked in `psql` on
@@ -61,7 +63,9 @@ leaf keeps its validated one, and a rerun finds each leaf done and adopts them a
 (`TestAddPartitionedForeignKeyParentStepDeadlock`). The build does not retry by itself: the
 other transaction is the application's, and only a rerun after it ends gets past it.
 
-Only the parent's step carries this code. A leaf step takes the leaf's `SHARE ROW EXCLUSIVE` and
+A sub-partitioned partition's step carries this code too: its `LOCK TABLE` takes the partitions
+under it one by one, so a transaction that writes one of them and then another can deadlock with
+it (`TestAddPartitionedForeignKeySubPartitionLockDeadlock`). A leaf step takes the leaf's `SHARE ROW EXCLUSIVE` and
 then the referenced table's, so a transaction that writes the referenced table and then that leaf
 can deadlock with it too. That stop is `execution-failed`; its transaction also rolled back, and a
 rerun resumes at that leaf, keeping every leaf already done.

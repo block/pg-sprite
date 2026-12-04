@@ -2,6 +2,7 @@ package migrate
 
 import (
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -128,7 +129,19 @@ func TestPartitionedForeignKeyDetail(t *testing.T) {
 	})
 	assert.Contains(t, added, "the parent's ADD CONSTRAINT events_account_fk adopted them")
 	assert.Contains(t, added, "ACCESS EXCLUSIVE on the referenced table")
-	assert.Contains(t, added, "3 partitions, 1 found already validated, 1 validated, 1 added")
+	assert.True(t, strings.HasSuffix(added, "3 partitions, 1 found already validated, 1 validated, 1 added"),
+		"a tree whose partitions are all leaves names no sub-partitioned count: %s", added)
+
+	nested := partitionedForeignKeyDetail(executor.PartitionedForeignKeyReport{
+		Constraint: "events_account_fk", ParentAdded: true, Partitions: 3,
+		Leaves: []executor.PartitionForeignKeyResult{
+			{Table: "events_2026_03_a", Action: executor.PartitionForeignKeyAdded},
+			{Table: "events_2026_03_b", Action: executor.PartitionForeignKeyAdded},
+			{Table: "events_2026_03", Action: executor.PartitionForeignKeyAdopted},
+		},
+	})
+	assert.True(t, strings.HasSuffix(nested, "3 partitions, 0 found already validated, 0 validated, 2 added, 1 sub-partitioned given the foreign key by adopting their partitions'"),
+		"a tree with a sub-partitioned partition names it: %s", nested)
 
 	done := partitionedForeignKeyDetail(executor.PartitionedForeignKeyReport{Constraint: "events_account_fk", Partitions: 3})
 	assert.Equal(t, "the table is partitioned and already had foreign key events_account_fk, adopted on all 3 partitions; nothing was changed", done)
