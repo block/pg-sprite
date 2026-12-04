@@ -126,6 +126,10 @@ type attachPartitionTarget struct {
 	// deflt is the proof on the parent's DEFAULT partition, or the zero
 	// value when the parent has none.
 	deflt attachProof
+	// empty is set when the table must still hold no rows when it is
+	// attached: the online create made it for a new, empty partition, and
+	// a writer may have added rows since.
+	empty bool
 }
 
 // hasDefault reports whether the run proved a DEFAULT partition.
@@ -289,6 +293,13 @@ func attachPartitionOnline(ctx context.Context, pool *pgxpool.Pool, t attachPart
 		// them there until the transaction ends.
 		if err := proveAttachNames(ctx, tx, t, parent); err != nil {
 			return err
+		}
+		// The ACCESS EXCLUSIVE lock holds out every writer, so a table
+		// found empty here is attached empty.
+		if t.empty {
+			if err := requireNoRows(ctx, tx, t.bound.schema, t.bound.table); err != nil {
+				return err
+			}
 		}
 		// The index definitions the readiness compares are printed fully
 		// qualified only under pg_catalog alone, so the decision reads

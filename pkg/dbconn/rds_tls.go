@@ -68,8 +68,8 @@ func supplyRDSRoots(cc *pgconn.Config) error {
 }
 
 // withRDSRoots returns the TLS config for one attempt at host: c itself,
-// or, when host is an RDS/Aurora endpoint and c asks for verification
-// without roots, a copy of c verifying against roots.
+// which, when host is an RDS/Aurora endpoint and c asks for verification
+// without roots, now verifies against roots.
 func withRDSRoots(host string, c *tls.Config, roots *x509.CertPool) (*tls.Config, error) {
 	if !IsRDSHost(host) {
 		return c, nil
@@ -80,7 +80,9 @@ func withRDSRoots(host string, c *tls.Config, roots *x509.CertPool) (*tls.Config
 	if !RDSBundleCovers(host) {
 		return nil, uncoveredRDSHostError(host)
 	}
-	c = c.Clone()
+	// Set in place, not on a clone: pgx keys the client certificate it loads
+	// from sslcert / sslkey to the config it parsed, so a clone would
+	// connect without it.
 	c.RootCAs = roots
 	return c, nil
 }

@@ -122,7 +122,7 @@ func TestAttachPartitionOnlineRefusesAForeignTableBelowTheDefaultPartition(t *te
 		assert.Empty(t, f.proofConstraints(t, "events_2027"))
 		assert.Empty(t, f.proofConstraints(t, "events_default"))
 
-		err = AdmitAttachPartition(t.Context(), f.pool, fmt.Sprintf(attachEvents2027Online, f.schema), true)
+		_, err = AdmitAttachPartition(t.Context(), f.pool, fmt.Sprintf(attachEvents2027Online, f.schema), true)
 		require.ErrorIs(t, err, ErrAttachPartitionTable)
 	})
 }

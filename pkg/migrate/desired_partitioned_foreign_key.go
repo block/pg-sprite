@@ -29,7 +29,7 @@ import (
 // [RunDesired] calls it, and so does a desired-state dry run, to report the
 // result the run gives. The shapes are [RunDesired]'s: a refused result with
 // a nil error is the build's refusal — a referenced table the build does not
-// take, or a sub-partitioned partition — classified as the build's refusal
+// take — classified as the build's refusal
 // verdict is; a failed result carrying the plan and no verdict, with its
 // error, is a tree the build fails on (a foreign table partition, a
 // partition whose detach has not finished) or a catalog read that could not
@@ -71,8 +71,6 @@ func partitionedForeignKeyStopReason(err error) string {
 	switch {
 	case errors.Is(err, executor.ErrPartitionedForeignKeyReferencedTable):
 		return err.Error() + "; reference a plain table outside the partition tree"
-	case errors.Is(err, executor.ErrPartitionedForeignKeySubPartitioned):
-		return err.Error()
 	case errors.Is(err, executor.ErrForeignTablePartition):
 		return "the partition tree holds a foreign table, which the build does not take; detach the foreign table, then run the plan again"
 	case errors.Is(err, executor.ErrPartitionDetachPending):

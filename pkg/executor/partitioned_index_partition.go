@@ -87,6 +87,7 @@ func (f *partitionedIndexFlow) processLeaf(ctx context.Context, node partitionNo
 		step.start(progress.OperationConcurrentIndex, buildSQL)
 		built, err := buildIndexConcurrentlyOn(ctx, f.pool, buildSQL, f.budget, f.tracker, node.oid)
 		if err != nil {
+			f.failedLeaf = &failedLeafBuild{node: node, name: name, buildSQL: buildSQL, err: err}
 			return fmt.Errorf("build the index of partition %s: %w", node.qualified(), err)
 		}
 		f.changes++
@@ -229,6 +230,7 @@ func (f *partitionedIndexFlow) processSubPartitioned(ctx context.Context, node p
 		if idx, err = f.ensureSubPartitionIndex(ctx, node, step); err != nil {
 			return err
 		}
+		f.openSubIndexes = append(f.openSubIndexes, idx)
 	}
 	if err := f.processChildren(ctx, node.oid, idx, tree); err != nil {
 		return err
@@ -243,6 +245,8 @@ func (f *partitionedIndexFlow) processSubPartitioned(ctx context.Context, node p
 	if err := f.attach(ctx, node, parentIdx, idx, func(sql string) { f.startStep(progress.OperationBrief, sql, !step.started) }); err != nil {
 		return err
 	}
+	// Attached, the index goes with the parent's index from here on.
+	f.openSubIndexes = f.openSubIndexes[:len(f.openSubIndexes)-1]
 	f.rep.Worked = append(f.rep.Worked, PartitionIndexResult{
 		Schema: node.schema, Table: node.name, Index: idx.name, IndexOID: idx.oid, Action: PartitionIndexOnly,
 	})

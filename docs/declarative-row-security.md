@@ -50,9 +50,8 @@ disabled, and preserves enabled RLS even when there are no policies (default den
 `AS PERMISSIVE` and `FOR ALL`, and spells an omitted role list `TO public`, so the
 first `fmt` of a pulled file rewrites its policy lines. Policies and settings keep
 the order the file wrote them in, and policy comments are printed after the other
-statements. `fmt` admits the file by the same rules as `diff`, so a file with a
-foreign key, or with a policy that [Current boundaries](#current-boundaries)
-refuses, is refused by `fmt` too. `lint` does not accept the format.
+statements. `fmt` admits the file by the same rules as `diff`, so a file with a policy
+that [Current boundaries](#current-boundaries) refuses is refused by `fmt` too. `lint` does not accept the format.
 
 ## Apply the declaration
 
@@ -141,7 +140,8 @@ its row security: all changes committed in one transaction`, and
 also lists those schemas in the verdict's `extension_schemas`, since the create
 ran under them. A second run is already converged, and its verdict leaves
 `table_created` out. The table shapes a new table may take are the
-same as for an ordinary desired file, and a foreign key is still refused. A
+same as for an ordinary desired file, foreign keys included, under the
+schemas `--foreign-key-schema` lists. A
 standalone type at the table's name refuses as `create-collision`. The
 [atomic RLS contract](atomic-row-security.md#create-a-missing-table-with-its-row-security)
 lists the steps.
