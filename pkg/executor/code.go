@@ -162,10 +162,6 @@ const (
 	// has another constraint under the requested name, or the requested
 	// foreign key under another name; nothing was created.
 	CodePartitionedForeignKeyParentConflict Code = "partitioned-foreign-key-parent-conflict"
-	// CodePartitionedForeignKeySubPartitioned: a partition of the target is
-	// itself partitioned, which the partitioned foreign key build does not
-	// take; nothing was created.
-	CodePartitionedForeignKeySubPartitioned Code = "partitioned-foreign-key-sub-partitioned"
 	// CodePartitionedForeignKeyNotValidSupported: the server accepts NOT
 	// VALID on a partitioned table's foreign key, so the ordinary NOT VALID
 	// then VALIDATE route adds it online; nothing was created.
@@ -174,15 +170,17 @@ const (
 	// the foreign key until the build ran out of passes; a rerun resumes.
 	CodePartitionedForeignKeyUnsettled Code = "partitioned-foreign-key-unsettled"
 	// CodePartitionedForeignKeyLeafChanged: a partition's foreign key
-	// changed between its leaf step and the parent's step, which rolled
-	// back before the parent's statement; every partition's foreign key
-	// stays, and a rerun decides each partition again.
+	// changed between its own step and the step of the table above it, the
+	// parent or a sub-partitioned partition, which rolled back before its
+	// ADD FOREIGN KEY; every partition's foreign key stays, and a rerun
+	// decides each partition again.
 	CodePartitionedForeignKeyLeafChanged Code = "partitioned-foreign-key-leaf-changed"
 	// CodePartitionedForeignKeyDeadlocked: the server cancelled the parent's
-	// step as one side of a deadlock (SQLSTATE 40P01), against a
-	// transaction that read or wrote the referenced table and then wrote the
-	// partitioned table; the step rolled back, every partition's foreign key
-	// stays, and a rerun adopts them.
+	// step or a sub-partitioned partition's as one side of a deadlock
+	// (SQLSTATE 40P01), against a transaction that locked the referenced
+	// table or one of the step's partitions and then wrote another; the step
+	// rolled back, every partition's foreign key stays, and a rerun adopts
+	// them.
 	CodePartitionedForeignKeyDeadlocked Code = "partitioned-foreign-key-deadlocked"
 	// CodePartitionDetachPending: the partition tree holds a partition
 	// whose concurrent detach did not finish, so no index can be attached
@@ -520,7 +518,6 @@ func Codes() []Code {
 		CodeNotAddForeignKey,
 		CodePartitionedForeignKeyUnsupportedShape,
 		CodePartitionedForeignKeyParentConflict,
-		CodePartitionedForeignKeySubPartitioned,
 		CodePartitionedForeignKeyNotValidSupported,
 		CodePartitionedForeignKeyUnsettled,
 		CodePartitionedForeignKeyLeafChanged,
@@ -621,7 +618,6 @@ func (c Code) Permanent() bool {
 		CodeNotAddForeignKey,
 		CodePartitionedForeignKeyUnsupportedShape,
 		CodePartitionedForeignKeyParentConflict,
-		CodePartitionedForeignKeySubPartitioned,
 		CodePartitionedForeignKeyNotValidSupported,
 		CodePartitionDetachPending,
 		CodeDetachDefaultPartition,
@@ -796,8 +792,6 @@ func sentinelCode(err error) Code {
 		return CodePartitionedForeignKeyUnsupportedShape
 	case errors.Is(err, ErrPartitionedForeignKeyParentConflict):
 		return CodePartitionedForeignKeyParentConflict
-	case errors.Is(err, ErrPartitionedForeignKeySubPartitioned):
-		return CodePartitionedForeignKeySubPartitioned
 	case errors.Is(err, ErrPartitionedForeignKeyNotValidSupported):
 		return CodePartitionedForeignKeyNotValidSupported
 	case errors.Is(err, ErrPartitionedForeignKeyUnsettled):

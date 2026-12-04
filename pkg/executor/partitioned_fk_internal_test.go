@@ -523,16 +523,6 @@ func TestAddPartitionedForeignKeyRefusals(t *testing.T) {
 			refuse(t, f, addEventsAccountFK, ErrPartitionedForeignKeyParentConflict, CodePartitionedForeignKeyParentConflict)
 		})
 
-		t.Run("a sub-partitioned partition", func(t *testing.T) {
-			f := newFixture(t)
-			f.events(t)
-			f.exec(t, `
-				CREATE TABLE %[1]s.events_2026_04 PARTITION OF %[1]s.events
-				    FOR VALUES FROM ('2026-04-01') TO ('2026-05-01')
-				    PARTITION BY LIST (account_id)`)
-			refuse(t, f, addEventsAccountFK, ErrPartitionedForeignKeySubPartitioned, CodePartitionedForeignKeySubPartitioned)
-		})
-
 		// The parent's statement would clone the foreign key onto every
 		// partition of the referenced table, which the build neither
 		// proves nor reads back.

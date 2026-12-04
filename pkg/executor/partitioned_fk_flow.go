@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -66,12 +67,9 @@ func (f *partitionedFKFlow) run(ctx context.Context) error {
 				return false, err
 			}
 		}
-		if err := f.ensureLeaves(ctx, tree); err != nil {
-			return false, err
-		}
-		added, err := f.addParentFK(ctx)
-		// A pass that could not add the parent's foreign key found a
-		// partition it had not covered, and the next pass covers it.
+		added, err := f.pass(ctx, tree)
+		// A pass that could not add a foreign key found a partition it had
+		// not covered, and the next pass covers it.
 		return !added, err
 	})
 	f.rep.Passes = passes
@@ -191,15 +189,16 @@ func decideParentFK(parent string, fk resolvedFK, attnums []int16, fks []catalog
 	return catalogFK{}, false, nil
 }
 
-// requireAdoptedFKEverywhere proves every partition has a foreign key the
-// parent's existing foreign key adopted, and returns how many partitions
-// the tree holds.
+// requireAdoptedFKEverywhere proves every partition directly under the
+// parent has a foreign key the parent's existing foreign key adopted, and
+// returns how many partitions the tree holds. A sub-partitioned partition's
+// own foreign key adopted the ones below it.
 func requireAdoptedFKEverywhere(ctx context.Context, q querier, target indexTarget, existing catalogFK) (int, error) {
 	tree, err := listPartitionTree(ctx, q, target.tableOID)
 	if err != nil {
 		return 0, err
 	}
-	for _, n := range tree {
+	for _, n := range childrenOf(tree, target.tableOID) {
 		adopted, err := adoptedFKs(ctx, q, n, existing.oid)
 		if err != nil {
 			return 0, err
@@ -212,10 +211,9 @@ func requireAdoptedFKEverywhere(ctx context.Context, q querier, target indexTarg
 	return len(tree), nil
 }
 
-// readTree lists the partition tree, refuses a tree the build does not take,
-// and refuses a leaf whose foreign keys stand in the way. It is read at the
-// start and on every later pass, so a foreign table, a sub-partitioned
-// partition, or a conflicting leaf attached mid-run refuses the run too.
+// readTree lists the partition tree and refuses a tree the build does not
+// take. It is read at the start and on every later pass, so a foreign table
+// attached mid-run, or a detach left pending mid-run, refuses the run too.
 func (f *partitionedFKFlow) readTree(ctx context.Context) ([]partitionNode, error) {
 	var tree []partitionNode
 	err := f.tx.read(ctx, "list the partition tree", func(ctx context.Context, q querier) error {
@@ -229,35 +227,114 @@ func (f *partitionedFKFlow) readTree(ctx context.Context) ([]partitionNode, erro
 	if err := refuseFKTree(f.target, f.fk.ref, tree); err != nil {
 		return nil, err
 	}
-	if err := f.refuseLeafConflicts(ctx, tree); err != nil {
-		return nil, err
-	}
 	f.rep.Partitions = len(tree)
 	return tree, nil
 }
 
-// refuseLeafConflicts decides every leaf from one read-only transaction
-// before the pass's first leaf step, and returns the first refusal a leaf
-// step would meet: two foreign keys of the requested definition, one
-// attached to a parent's, one the parent's statement could adopt that has an
-// ON DELETE column list, or the derived name held by another constraint. So
-// a conflict on a late leaf refuses the pass before any earlier leaf is
-// given the foreign key. Each leaf step still decides again, so a leaf that
-// changes after this read is refused at its own step.
-func (f *partitionedFKFlow) refuseLeafConflicts(ctx context.Context, tree []partitionNode) error {
-	return f.tx.read(ctx, "inspect the foreign keys of every partition", func(ctx context.Context, q querier) error {
+// pass walks the tree once, bottom up: it decides every partition, then
+// gives every leaf that needs it the foreign key, adds the foreign key to
+// every sub-partitioned partition that needs it from the deepest up, and
+// then adds the parent's. It reports whether the parent's foreign key was
+// added; a step that found a partition no earlier step covered ends the pass
+// without it.
+func (f *partitionedFKFlow) pass(ctx context.Context, tree []partitionNode) (bool, error) {
+	done, err := f.decideTree(ctx, tree)
+	if err != nil {
+		return false, err
+	}
+	leaves, subPartitions := pendingFKNodes(tree, done)
+	if err := f.ensureLeaves(ctx, leaves); err != nil {
+		return false, err
+	}
+	for _, n := range slices.Backward(subPartitions) {
+		added, err := f.addSubPartitionFK(ctx, n)
+		if err != nil {
+			return false, err
+		}
+		if !added {
+			return false, nil
+		}
+	}
+	return f.addParentFK(ctx)
+}
+
+// decideTree decides every partition from one read-only transaction before
+// the pass's first step, from the top of the tree down, and returns the
+// first refusal a step would meet: two foreign keys of the requested
+// definition, one attached to a parent's, one the parent's statement could
+// adopt that has an ON DELETE column list, or the derived name held by
+// another constraint. So a conflict on a late partition refuses the pass
+// before any earlier leaf is given the foreign key. A sub-partitioned
+// partition that already has the validated foreign key, adopted by nothing,
+// is recorded as found, and it and every partition under it, whose foreign
+// keys it already adopted, are returned as needing no step this pass. Each
+// step still decides again, so a partition that changes after this read is
+// refused at its own step.
+func (f *partitionedFKFlow) decideTree(ctx context.Context, tree []partitionNode) (map[uint32]bool, error) {
+	var (
+		done  map[uint32]bool
+		found map[uint32]catalogFK
+	)
+	err := f.tx.read(ctx, "inspect the foreign keys of every partition", func(ctx context.Context, q querier) error {
+		done, found = map[uint32]bool{}, map[uint32]catalogFK{}
 		for _, n := range tree {
-			if _, err := readAndDecideLeafFK(ctx, q, f.fk, n, derivedPartitionIndexName(f.fk.spec.name, n.oid)); err != nil {
+			if done[n.parentOID] {
+				done[n.oid] = true
+				continue
+			}
+			plan, err := readAndDecideLeafFK(ctx, q, f.fk, n, derivedPartitionIndexName(f.fk.spec.name, n.oid))
+			if err != nil {
 				return err
+			}
+			if !n.subPartitioned() {
+				continue
+			}
+			switch plan.state {
+			case leafFKDone:
+				done[n.oid], found[n.oid] = true, plan.fk
+			case leafFKAddNeeded:
+			default:
+				// A partitioned table's foreign key is never NOT VALID
+				// before PostgreSQL 18, the only servers the build runs on,
+				// so this cannot be reached and no test reaches it; it
+				// fails closed should that change.
+				return fmt.Errorf("%w: sub-partitioned partition %s has foreign key %s NOT VALID",
+					ErrInvariantViolation, n.qualified(), plan.fk.name)
 			}
 		}
 		return nil
 	})
+	if err != nil {
+		return nil, err
+	}
+	for _, n := range tree {
+		if k, ok := found[n.oid]; ok {
+			if err := f.record(n, leafFKResult{action: leafFKFound, constraint: k.name, constraintOID: k.oid}); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return done, nil
+}
+
+// pendingFKNodes splits the partitions that need a step this pass, in tree
+// order, into the leaves and the sub-partitioned partitions.
+func pendingFKNodes(tree []partitionNode, done map[uint32]bool) (leaves, subPartitions []partitionNode) {
+	for _, n := range tree {
+		switch {
+		case done[n.oid]:
+		case n.subPartitioned():
+			subPartitions = append(subPartitions, n)
+		default:
+			leaves = append(leaves, n)
+		}
+	}
+	return leaves, subPartitions
 }
 
 // refuseFKTree refuses a tree holding a foreign table, which cannot carry a
-// foreign key, a sub-partitioned partition, a partition whose detach did not
-// finish, or the referenced table itself.
+// foreign key, a partition whose detach did not finish, or the referenced
+// table itself.
 func refuseFKTree(target indexTarget, ref fkReference, tree []partitionNode) error {
 	parent := qualifiedName(target.schema, target.table)
 	if foreign := foreignPartitions(tree); len(foreign) > 0 {
@@ -266,43 +343,45 @@ func refuseFKTree(target indexTarget, ref fkReference, tree []partitionNode) err
 	if pending := detachPendingPartitions(tree); len(pending) > 0 {
 		return fmt.Errorf("%w: %s under %s", ErrPartitionDetachPending, strings.Join(pending, ", "), parent)
 	}
-	var nested []string
 	for _, n := range tree {
-		if n.subPartitioned() {
-			nested = append(nested, n.qualified())
-		}
 		if n.oid == ref.oid {
 			return fmt.Errorf("%w: %s is a partition of %s", ErrPartitionedForeignKeyReferencedTable, qualifiedName(ref.schema, ref.table), parent)
 		}
 	}
-	if len(nested) > 0 {
-		return fmt.Errorf("%w: %s under %s", ErrPartitionedForeignKeySubPartitioned, strings.Join(nested, ", "), parent)
-	}
 	return nil
 }
 
-// ensureLeaves gives every leaf in the tree the foreign key, in order, and
-// records what each step left. A leaf's first result is the one the report
-// keeps: a later pass finds what the first one made.
-func (f *partitionedFKFlow) ensureLeaves(ctx context.Context, tree []partitionNode) error {
-	for _, n := range tree {
+// ensureLeaves gives each leaf the foreign key, in order, and records what
+// each step left.
+func (f *partitionedFKFlow) ensureLeaves(ctx context.Context, leaves []partitionNode) error {
+	for _, n := range leaves {
 		res, err := ensureLeafForeignKey(ctx, f.pool, f.fk, n, f.budget, f.startStep)
 		if err != nil {
 			return err
 		}
-		if _, seen := f.leaves[n.oid]; !seen {
-			action, err := res.action.reported()
-			if err != nil {
-				return err
-			}
-			f.rep.Leaves = append(f.rep.Leaves, PartitionForeignKeyResult{
-				Schema: n.schema, Table: n.name,
-				Constraint: res.constraint, ConstraintOID: res.constraintOID,
-				Action: action,
-			})
+		if err := f.record(n, res); err != nil {
+			return err
 		}
-		f.leaves[n.oid] = res
 	}
+	return nil
+}
+
+// record keeps what a partition's step left, for the step above it to prove
+// and adopt. A partition's first result is the one the report keeps: a later
+// pass finds what the first one made.
+func (f *partitionedFKFlow) record(n partitionNode, res leafFKResult) error {
+	if _, seen := f.leaves[n.oid]; !seen {
+		action, err := res.action.reported()
+		if err != nil {
+			return err
+		}
+		f.rep.Leaves = append(f.rep.Leaves, PartitionForeignKeyResult{
+			Schema: n.schema, Table: n.name,
+			Constraint: res.constraint, ConstraintOID: res.constraintOID,
+			Action: action,
+		})
+	}
+	f.leaves[n.oid] = res
 	return nil
 }
 
@@ -315,6 +394,8 @@ func (a leafFKAction) reported() (PartitionForeignKeyAction, error) {
 		return PartitionForeignKeyValidated, nil
 	case leafFKAdded:
 		return PartitionForeignKeyAdded, nil
+	case leafFKAdopted:
+		return PartitionForeignKeyAdopted, nil
 	default:
 		return "", fmt.Errorf("%w: unknown leaf foreign key action %q", ErrInvariantViolation, a)
 	}
