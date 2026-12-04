@@ -419,9 +419,11 @@ A set that creates an enum type can also add columns of that type to tables the 
 already holds, so a change that creates a type and uses it on an existing table commits both
 or neither. Each change is an `executor.CreateSetAlter`: a `preflight.CheckTable` proof for
 the table and the `ALTER TABLE` statement, which must target that table in the set's schema
-(ST-7). The executor admits only an `ALTER TABLE` that adds columns, at least one of them of
-a type the set creates, with no `IF NOT EXISTS`, constraint, generated value, or default
-that is not a constant, and no `NOT NULL` without a default. Before the set runs, the
+(ST-7). The executor admits only an `ALTER TABLE` that adds columns, with no `IF NOT EXISTS`,
+constraint, generated value, or default that is not a constant, and no `NOT NULL` without a
+default. The changes to each table, taken together, must add at least one column of a type
+the set creates, so a plain column in its own `ALTER TABLE`, as the differ writes one per
+column, runs beside the new type's column. Before the set runs, the
 server then proves each column adds on the catalog alone, with the add-column probe the
 planner uses (`preflight.AddColumnRewrites`), so a column whose type rewrites the table,
 such as a domain with a `CHECK`, is refused too. Anything else refuses with

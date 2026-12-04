@@ -90,6 +90,19 @@ func TestExecuteCreateSetAddsAColumnOfItsTypeToALiveTable(t *testing.T) {
 		assert.True(t, columnExists(t, pool, schema, "orders", "note"))
 	})
 
+	t.Run("a plain column in an ALTER TABLE of its own", func(t *testing.T) {
+		pool, schema := newPool(t)
+		alter := liveOrders(t, pool, schema)
+		note := fmt.Sprintf("ALTER TABLE %s.orders ADD COLUMN note text", pgx.Identifier{schema}.Sanitize())
+		set := createSetFor(t, pool, schema, []string{"CREATE TYPE order_kind AS ENUM ('retail')"}, nil)
+		set.Alters = []executor.CreateSetAlter{alterFor(t, pool, schema, "orders", alter), alterFor(t, pool, schema, "orders", note)}
+
+		_, err := executor.ExecuteCreateSet(t.Context(), pool, set, enumCreateBudget, enumCreateRetry)
+		require.NoError(t, err, "the table's changes add a column of the set's type, so its plain column joins them")
+		assert.True(t, columnExists(t, pool, schema, "orders", "kind"))
+		assert.True(t, columnExists(t, pool, schema, "orders", "note"))
+	})
+
 	t.Run("a reviewed set lists the alter last", func(t *testing.T) {
 		pool, schema := newPool(t)
 		alter := liveOrders(t, pool, schema)

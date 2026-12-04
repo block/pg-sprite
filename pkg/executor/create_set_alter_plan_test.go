@@ -51,6 +51,27 @@ func TestPlanCreateSetWithAltersRunsTheAltersLast(t *testing.T) {
 	assert.Equal(t, []string{"returns"}, plan.Tables, "an altered table is not one the set creates")
 }
 
+// A differ writes one ALTER TABLE per added column, so a plain column added
+// beside a column of the new type arrives as a statement of its own. The
+// table's changes are judged together: the table adds a column of the new
+// type, so its plain column runs in the set too. A table whose changes add no
+// column of the new type is still refused, naming the table.
+func TestPlanCreateSetWithAltersJudgesATablesChangesTogether(t *testing.T) {
+	plan, err := planCreateSetWithAlters(t, nil, []string{
+		`ALTER TABLE app.orders ADD COLUMN kind order_kind`,
+		`ALTER TABLE app.orders ADD COLUMN note text`,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"ALTER TABLE app.orders ADD COLUMN note text"}, plan.Statements[len(plan.Statements)-1:])
+
+	_, err = planCreateSetWithAlters(t, nil, []string{
+		`ALTER TABLE app.orders ADD COLUMN kind order_kind`,
+		`ALTER TABLE app.invoices ADD COLUMN note text`,
+	})
+	require.ErrorIs(t, err, executor.ErrCreateSetAlter)
+	assert.ErrorContains(t, err, "the changes to app.invoices add no column of a type the set creates")
+}
+
 // A change to a live table joins the set only when it adds plain columns of a
 // type the set creates. Anything that would scan or rewrite the table, build
 // an index, or reach outside the set's schema while the set holds the table's
