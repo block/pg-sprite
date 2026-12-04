@@ -1057,9 +1057,16 @@ new rows until it is dropped. The list takes no lock and changes nothing.
 `executor.DropAttachLeftovers(ctx, cfg, pool, pt, sql, leftovers, holderWait)` drops the ones the
 host was shown, under the parent's table lock (a run in progress is `table-lock-held`), each in a
 brief transaction under the pool's budgets after a wait outside the lock queue of at most
-`holderWait`. It returns those it dropped, each once; on an error the result still holds those
-dropped before it, and nothing after the refused entry is dropped. Both calls also return the
-admission and table refusals of the attach itself, with the codes in the table above.
+`holderWait`. It returns, once each and in the order asked, the entries it found under the lock and took off;
+one another session dropped between that read and its drop is reported too, and one already gone
+when the call starts is skipped. Pass the entries back as
+listed: they are plain JSON, matched by `kind`, schema, table, and constraint name, and `validated`
+is read again, so a stored copy that has gone stale is still found. The statement must be the one
+that produced the list, since the names are derived from it. On an error, nothing after the
+refused entry is dropped, and the result holds only the drops the call confirmed: a drop whose
+`COMMIT` outcome is unknown is not in it, though the `CHECK` may be gone. So after an error, list
+again rather than record the result as complete. Both calls also return the admission and table
+refusals of the attach itself, with the codes in the table above.
 
 A `CHECK` is taken for the attach's only by the name the flow derives. The bound proof and the
 `DEFAULT` partition's proof are taken by their reserved name alone (`pgsprite_attach_bound_...`,
@@ -1889,9 +1896,9 @@ digest, so a run of a different statement neither uses nor drops it.
 Nothing in pg-sprite filters these `CHECK`s out of a constraint read, its own schema diff
 included, so a host that reads or diffs the table's constraints while an attach is stopped sees
 them. Match the `pgsprite_attach_` prefix and treat them as the attach's state, not drift: rerun
-the statement, or abandon the attach. To abandon it, drop each one with
-`ALTER TABLE <table> DROP CONSTRAINT <name>`, on the table being attached and on the `DEFAULT`
-partition; until then the `bound` `CHECK` keeps refusing rows outside a bound the table will
+the statement, or abandon the attach. To abandon it, list and drop them with
+`AttachLeftovers` and `DropAttachLeftovers` ([Abandoning a stopped attach](#abandoning-a-stopped-attach)),
+which hold the parent's table lock so a run cannot race the drop; until then the `bound` `CHECK` keeps refusing rows outside a bound the table will
 never have.
 
 ## Design constraints the integration imposes

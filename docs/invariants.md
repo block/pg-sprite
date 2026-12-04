@@ -1868,9 +1868,10 @@ step also proves the parent is still a partitioned table before and after it run
 (`pkg/executor/attach_leftovers.go`) drops only a `CHECK` the host was shown by `AttachLeftovers`
 for the same statement that a list read under the parent's advisory lock still takes for the
 attach's, through the same drop, and refuses one whose name a constraint now holds that the list
-does not take: one that is not a `CHECK`, or, for the helper, a `CHECK` of another expression. A
-bound or `DEFAULT` partition proof is taken by its reserved name alone, as the flow takes it
-(`TestDropAttachLeftoversRefusesACheckUnderTheHelpersNameItDidNotAdd`).
+does not take: one that is not a `CHECK`, or, for the helper, a `CHECK` of another expression
+(`TestDropAttachLeftoversRefusesACheckUnderTheHelpersNameItDidNotAdd`). A bound or `DEFAULT`
+partition proof is taken by its reserved name alone, as the flow takes it
+(`TestDropAttachLeftoversTakesACheckUnderTheBoundProofsNameAsTheProof`).
 *Source:* adversarial review of the optimistic front door.
 
 ### ST-8 — A desired schema's statements carry execution order in the proof

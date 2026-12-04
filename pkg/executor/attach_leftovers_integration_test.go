@@ -146,3 +146,54 @@ func TestDropAttachLeftoversRefusesACheckUnderTheHelpersNameItDidNotAdd(t *testi
 		assert.Empty(t, f.leftovers(t), "the list does not name it")
 	})
 }
+
+// A NULL stops the run at the NOT NULL helper: the bound proof is validated
+// and the helper stays NOT VALID, both on orders_2027. Asking for each twice
+// drops and reports each once, since the two differ only in kind and name.
+func TestDropAttachLeftoversReportsEachOfTwoLeftoversOnOneTableOnce(t *testing.T) {
+	withAttachProofServer(t, func(t *testing.T, newFixture func(t *testing.T) attachProofFixture) {
+		f := newFixture(t)
+		f.exec(t, ordersAttachParent)
+		f.exec(t, `INSERT INTO %[1]s.orders_2027 VALUES (4, '2027-06-01', NULL, 1, 10)`)
+		_, err := f.attachOnline(t, f.pool, attachOrders2027Online, attachFlowOptions, RunStep{})
+		require.ErrorIs(t, err, errAttachProofViolation)
+		left := f.leftovers(t)
+		require.Len(t, left, 2, "%+v", left)
+		assert.Equal(t, "orders_2027", left[0].Table)
+		assert.Equal(t, "orders_2027", left[1].Table)
+
+		dropped, err := f.dropLeftovers(t, append(left, left...))
+
+		require.NoError(t, err)
+		assert.Equal(t, left, dropped)
+		assert.Empty(t, f.leftovers(t))
+	})
+}
+
+// The bound proof is taken by its reserved name alone, because the server
+// prints a rendered bound differently from the statement. A CHECK of another
+// expression put under that name is listed as the bound proof and dropped.
+func TestDropAttachLeftoversTakesACheckUnderTheBoundProofsNameAsTheProof(t *testing.T) {
+	withAttachProofServer(t, func(t *testing.T, newFixture func(t *testing.T) attachProofFixture) {
+		f := newFixture(t)
+		f.exec(t, ordersAttachParent)
+		f.exec(t, `INSERT INTO %[1]s.orders_2027 VALUES (4, '2028-06-01', 'eu', 1, 10)`)
+		_, err := f.attachOnline(t, f.pool, attachOrders2027Online, attachFlowOptions, RunStep{})
+		require.ErrorIs(t, err, errAttachProofViolation)
+		bound := f.proofConstraints(t, "orders_2027")
+		require.Len(t, bound, 1)
+		_, err = f.pool.Exec(t.Context(), "ALTER TABLE "+pgx.Identifier{f.schema, "orders_2027"}.Sanitize()+
+			" DROP CONSTRAINT "+pgx.Identifier{bound[0]}.Sanitize()+
+			", ADD CONSTRAINT "+pgx.Identifier{bound[0]}.Sanitize()+" CHECK (id > 0) NOT VALID")
+		require.NoError(t, err)
+
+		left := f.leftovers(t)
+		want := []AttachLeftover{{Kind: AttachLeftoverBoundProof, Schema: f.schema, Table: "orders_2027", Constraint: bound[0], Validated: false}}
+		assert.Equal(t, want, left)
+		dropped, err := f.dropLeftovers(t, left)
+
+		require.NoError(t, err)
+		assert.Equal(t, want, dropped)
+		assert.Empty(t, f.proofConstraints(t, "orders_2027"))
+	})
+}
