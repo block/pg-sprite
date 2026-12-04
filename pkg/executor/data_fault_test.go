@@ -18,9 +18,11 @@ import (
 func TestDataFaultRuleMatchesSchemachange(t *testing.T) {
 	for _, code := range []string{"22001", "22012", "22P02", "23502", "23503", "23505", "23514", "23P01",
 		"40001", "40P01", "42P07", "55006", "57014", "53100", "08006", "XX000", "2", ""} {
-		build := &pgconn.PgError{Code: code}
-		own := &executor.InvalidIndexError{Schema: "s", Index: "i", Table: "t", Build: build, Cleanup: executor.ErrBuildLeftInvalidIndex}
-		assert.Equal(t, schemachange.IsDataFault(build), executor.OutcomeCode(own) == executor.CodeDataFault, "SQLSTATE %q", code)
+		for _, schema := range []string{"s", "pg_catalog"} {
+			build := &pgconn.PgError{Code: code, SchemaName: schema}
+			own := &executor.InvalidIndexError{Schema: "s", Index: "i", Table: "t", Build: build, Cleanup: executor.ErrBuildLeftInvalidIndex}
+			assert.Equal(t, schemachange.IsDataFault(build), executor.OutcomeCode(own) == executor.CodeDataFault, "SQLSTATE %q in schema %q", code, schema)
+		}
 	}
 }
 

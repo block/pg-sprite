@@ -5,9 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -167,6 +169,84 @@ func TestRunnerDoesNotAbandonAStopOutsideTheDataClasses(t *testing.T) {
 	assert.True(t, f.hasFence(t, "orders"), "the fence stands")
 	assert.True(t, f.relationExists(t, stopped.ShadowTable), "the shadow stands")
 }
+
+// A stop on a violation of one of the server's own catalogs is not a data
+// fault, so the run is left to resume rather than abandoned. Two sessions
+// creating the same table name race on pg_type's name index: the second
+// waits for the first's index entry and, once the first commits, fails
+// with 23505 naming pg_catalog.pg_type. The run stops on that error in
+// verifying; the row, the fence, and the shadow stand, and running the same
+// statement again resumes it to done.
+func TestRunnerResumesAStopOnACatalogNameCollision(t *testing.T) {
+	f := newRunnerFixture(t)
+	f.createOrders(t)
+	collision := catalogNameCollision(t, f.pool, f.schema)
+	hook := func(_ context.Context, cp checkpoint.Checkpoint) error {
+		if cp.Phase == checkpoint.PhaseVerifying {
+			return collision
+		}
+		return nil
+	}
+
+	_, err := f.run(t, "orders", restartAlter, schemachange.RunOptions{AfterCheckpoint: hook})
+	require.Error(t, err)
+	var abandoned *schemachange.AbandonedError
+	assert.False(t, errors.As(err, &abandoned), "another session's name clears once it is seen")
+	stopped := f.inspectRow(t, "orders")
+	assert.Equal(t, checkpoint.PhaseVerifying, stopped.Phase, "the row stands where the stop left it")
+	assert.True(t, f.hasFence(t, "orders"), "the fence stands")
+	assert.True(t, f.relationExists(t, stopped.ShadowTable), "the shadow stands")
+
+	result, err := f.run(t, "orders", restartAlter, schemachange.RunOptions{})
+	require.NoError(t, err)
+	assert.Equal(t, checkpoint.PhaseDone, result.Checkpoint.Phase)
+}
+
+// catalogNameCollision returns the error PostgreSQL raises when two
+// sessions create a table of the same name at once: the first holds the
+// name's pg_type entry uncommitted, the second's insert of the same entry
+// waits on it, and the first's commit fails the second with 23505 on
+// pg_type_typname_nsp_index, in schema pg_catalog.
+func catalogNameCollision(t *testing.T, pool *pgxpool.Pool, schema string) error {
+	t.Helper()
+	create := `CREATE TABLE ` + pgx.Identifier{schema, "collision"}.Sanitize() + ` (id bigint)`
+	first, err := pool.Begin(t.Context())
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		// Redundant safety closer: the transaction is committed below.
+		_ = first.Rollback(context.WithoutCancel(t.Context()))
+	})
+	_, err = first.Exec(t.Context(), create)
+	require.NoError(t, err)
+
+	second, err := pool.Acquire(t.Context())
+	require.NoError(t, err)
+	defer second.Release()
+	pid := second.Conn().PgConn().PID()
+	done := make(chan error, 1)
+	go func() {
+		_, err := second.Exec(t.Context(), create)
+		done <- err
+	}()
+	require.Eventually(t, func() bool {
+		var waiting bool
+		err := pool.QueryRow(t.Context(),
+			`SELECT EXISTS (SELECT FROM pg_stat_activity WHERE pid = $1 AND wait_event_type = 'Lock')`, pid).Scan(&waiting)
+		return err == nil && waiting
+	}, collisionWaitDeadline, 20*time.Millisecond, "the second create waits on the first's uncommitted name")
+	require.NoError(t, first.Commit(t.Context()))
+
+	collision := <-done
+	var pgErr *pgconn.PgError
+	require.ErrorAs(t, collision, &pgErr)
+	require.Equal(t, "23505", pgErr.Code)
+	require.Equal(t, "pg_catalog", pgErr.SchemaName)
+	return collision
+}
+
+// collisionWaitDeadline bounds the wait for the second create to queue
+// behind the first.
+const collisionWaitDeadline = 10 * time.Second
 
 // labelType is the declared type of the workload table's label column.
 func (f reconcileFixture) labelType(t *testing.T) string {
