@@ -427,6 +427,11 @@ func writeExecutionNotes(w *stickyWriter, ps plan.Statement, runner, desiredTabl
 		w.diag("note", "", "each step commits on its own, and an interrupted run is resumed by running the same statement again")
 		return 1
 	}
+	if ps.Execution == planner.ExecutionOnlineCreatePartition {
+		w.diag("note", "", runner+" will create the partition online instead of running the statement, so the parent's exclusive lock above is never taken: create the table standalone with the parent's columns, which reads the parent without blocking its reads or writes, then attach it online: give it the parent's indexes built concurrently and validated foreign keys while writes continue, and run the ATTACH, which takes SHARE UPDATE EXCLUSIVE on the parent, leaving its reads and writes running, and scans and builds nothing in one brief transaction")
+		w.diag("note", "", "each step commits on its own, and an interrupted run is resumed by running the same statement again")
+		return 1
+	}
 	if substituted(ps) {
 		w.diag("note", "", runner+" will run a safer online sequence instead:")
 		for n, sql := range ps.ExecSQL {

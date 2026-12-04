@@ -1016,10 +1016,14 @@ schema.parent FOR VALUES ...` to it, with no acknowledgement. What a host sees:
   statement again resumes. A `DEFAULT` bound, an unqualified parent or partition name, and any
   other clause are refused at the gate (`unsupported-statement`, `capability-boundary`) before a
   connection is used.
-- Its dry run (`migrate.CreatePartitionDryRunVerdict`) refuses the statement as a
-  `capability-boundary` without planning it, though the run would execute it. A host that uses the
-  dry run as a gate must not map that verdict to "cannot run"; match it by the statement kind
-  (`CREATE TABLE ... PARTITION OF`) and the gate's admission (`migrate.Gate` passes it), and run it.
+- Its dry run makes the checks the run makes before it reads the parent
+  (`migrate.AdmitCreatePartition`) and plans the statement on the parent with the
+  `online-create-partition` execution, whose `exec_sql` carries the statement. A parent that is not
+  a partitioned table is refused (`unsupported-statement`, `environmental`) by both. The dry run
+  does not read the parent's `DEFAULT` partition or anything else the attach decides under its
+  lock, nor make the run's privilege and connection checks, so only the run refuses those.
+  `migrate.AdmitCreatePartition` replaces `migrate.CreatePartitionDryRunVerdict`, which refused
+  every such statement.
 
 The `DEFAULT` partition's proof refuses the writes the parent routes there inside the new bound
 from when it is added until the attach commits, so the flow refuses a parent with a `DEFAULT`
@@ -1125,7 +1129,7 @@ partitioned table to (`partitioned-key-build`), and the foreign key build, which
 a foreign key on a partitioned table to before PostgreSQL 18 (`partitioned-foreign-key-build`),
 and the online attach, which `migrate.Run` routes a lone `ATTACH PARTITION ... FOR VALUES` to
 (`online-attach`), and the online create of a partition, which `migrate.Run` routes a bare
-`CREATE TABLE ... PARTITION OF ... FOR VALUES` to.
+`CREATE TABLE ... PARTITION OF ... FOR VALUES` to (`online-create-partition`).
 Each build takes
 the parent's table lock on a dedicated session, which the pool cannot supply, so the adapter
 sets `migrate.Options.Connection` to the `dbconn.Config` the pool was dialed with. It must

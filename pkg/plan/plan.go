@@ -130,7 +130,10 @@ import (
 // Version 52 added the statement-level drop_and_add field, which shows a
 // refused generated-expression change as the drop and re-add a server older
 // than PostgreSQL 17 needs, and which the fingerprint does not cover.
-const FormatVersion = 52
+// Version 53 added the online-create-partition execution contract and its
+// part in the fingerprint, which a CREATE TABLE ... PARTITION OF carries in
+// a migrate --dry-run plan.
+const FormatVersion = 53
 
 // Source identifies which front door derived the plan.
 type Source string
@@ -678,6 +681,31 @@ func RouteOnlineAttach(report *Report) error {
 	return nil
 }
 
+// RouteOnlineCreatePartition routes, in an alter-source report on the
+// partitioned parent, the executing CREATE TABLE ... PARTITION OF ... FOR
+// VALUES the router planned to run as written to the online create of a
+// partition: its one step is the statement itself, with the execution
+// online-create-partition. The imperative dry run calls it for a statement
+// migrate.AdmitCreatePartition admitted. A statement that is not such a
+// CREATE, or does not execute, is left alone.
+func RouteOnlineCreatePartition(report *Report) error {
+	for i := range report.Statements {
+		st := &report.Statements[i]
+		if st.Disposition != router.DispositionExecute {
+			continue
+		}
+		_, creates, err := statement.CreatedPartition(st.SQL)
+		if err != nil {
+			return fmt.Errorf("route the online create of a partition: %w", err)
+		}
+		if !creates {
+			continue
+		}
+		routeToPartitionedBuild(st, planner.ExecutionOnlineCreatePartition)
+	}
+	return nil
+}
+
 // ResumeStoppedRun marks the first statement of a report as the statement
 // of the copy-and-swap run stopped on the report's table, which the run
 // resumes in place of the route the router chose against the table's
@@ -1052,16 +1080,16 @@ func (r Report) ComputeFingerprint() string {
 // hashesExecution reports whether the fingerprint covers a statement's
 // execution: one whose exec_sql is the statement as written and whose
 // execution decides how it runs — the partitioned index, key, and foreign
-// key builds, the online attach, the accepted blocking drop of a
-// partitioned table's index, and the proven drop of an unfinished
-// partitioned index build's leftover.
+// key builds, the online attach and create of a partition, the accepted
+// blocking drop of a partitioned table's index, and the proven drop of an
+// unfinished partitioned index build's leftover.
 // Every other execution is derived from exec_sql and keeps the identity it
 // always had.
 func hashesExecution(e planner.Execution) bool {
 	switch e {
 	case planner.ExecutionPartitionedIndexBuild, planner.ExecutionPartitionedKeyBuild,
 		planner.ExecutionPartitionedForeignKeyBuild, planner.ExecutionBlockingIndexDrop,
-		planner.ExecutionOnlineAttach, planner.ExecutionUnfinishedPartitionedIndexDrop:
+		planner.ExecutionOnlineAttach, planner.ExecutionOnlineCreatePartition, planner.ExecutionUnfinishedPartitionedIndexDrop:
 		return true
 	default:
 		return false

@@ -24,6 +24,9 @@ var stoppedRunChecks = []string{
 	"AdmitStoppedRun",
 	"AdmitPlanStoppedRun",
 	"AdmitRowSecurityStoppedRun",
+	// The online create of a partition's admission refuses over a run
+	// stopped on a table of the new partition's name.
+	"admitCreatePartition",
 }
 
 // executingPackages are the packages whose functions this package calls to
