@@ -873,13 +873,15 @@ so "what persists" below is also what the rerun builds on. Route each outcome by
 `executor.AddPartitionedKey` (and `AddPartitionedKeyAsStep`) adds an online `PRIMARY KEY` or
 `UNIQUE` to a partitioned table under the table's advisory lock. It first gives every partition
 its own key constraint (a concurrent unique index build, then `ADD CONSTRAINT ... USING INDEX`),
-then adds the parent's constraint, which adopts them, in one brief transaction. `migrate --alter`
+then adds the constraint of each sub-partitioned partition, deepest first, and finally the
+parent's, each adopting the constraints of the partitions directly under it in one brief
+transaction. `migrate --alter`
 (`migrate.Run`) routes a lone named `ADD PRIMARY KEY` or `ADD UNIQUE` on a partitioned table to
 it ([below](#outcomes-of-a-partitioned-key-build-1)), `migrate.RunDesired` runs a key a desired
 file adds the same way, and a library caller may call it directly. It stops at the first error and keeps every partition's
 finished key constraint, and **running the same statement again resumes from them**. The report
 it returns with an error says what the stop left: `leaves` lists the partitions that got their
-constraint, and `changed` is true once a partition's concurrent index build began, which can
+constraint (a sub-partitioned one with action `adopted`), and `changed` is true once a partition's concurrent index build began, which can
 leave an index without its constraint. The codes it shares with the partitioned index build (`pool-too-small`,
 `not-partitioned-table`, `unique-index-partition-key`, `foreign-table-partition`,
 `partition-detach-pending`, `table-lock-unconfirmed`, `invariant-violation`, `invalid-index-*`,
@@ -893,7 +895,6 @@ read of the tree refuses before any partition is touched. The codes of its own r
 | `not-add-key-constraint` | nothing | no, permanent | The statement is not one `ALTER TABLE` with a single `ADD PRIMARY KEY` or `ADD UNIQUE`; fix the caller, not the database |
 | `partitioned-key-unsupported-shape` | nothing | no, permanent | The constraint has no name, or a clause the build cannot carry to every partition's constraint (`INCLUDE`, `NULLS NOT DISTINCT`, `DEFERRABLE`, `INITIALLY DEFERRED`, `WITH (...)`, `USING INDEX TABLESPACE`, `USING INDEX`, `NOT VALID`, `ONLY`, a repeated column). Fix the statement, then re-plan |
 | `partitioned-key-parent-conflict` | nothing | no, permanent | The parent already has another constraint under the name, a relation in its schema holds the name the parent's index would take, or a primary key is requested and the parent has one. An operator resolves the parent's constraint or the occupant, then the same statement runs |
-| `partitioned-key-sub-partitioned` | nothing when the tree is first read; every finished key constraint when a later pass finds it | no, permanent | A partition is itself partitioned; the build takes only leaf partitions directly under the target. Surface to an operator |
 | `partitioned-key-unsettled` | every finished key constraint | yes, after a wait | Partitions kept appearing without the key constraint faster than the build covered them. Retry the same statement; if it repeats, involve an operator to stop whatever is creating partitions |
 | `partitioned-key-name-taken` | the refused partition is untouched; earlier partitions keep their key constraints | no, permanent | The name the key needs on a partition, for its index and constraint, is held by something that is not the requested key. Nothing is renamed or dropped; an operator renames or drops the occupant, then the same statement resumes |
 | `partitioned-key-conflict` | the refused partition is untouched; earlier partitions keep their key constraints | no, permanent | The partition already has a key constraint that conflicts with the requested one: two that match it, one on the same columns of another kind or definition or `DEFERRABLE`, one already attached to a parent's constraint, or another primary key. An operator resolves the partition's constraint, then the same statement resumes |
@@ -1172,8 +1173,7 @@ is planned after the `SET NOT NULL` the file implies, so `partitioned-key-nullab
 not reached from a desired file unless the column loses `NOT NULL` between the two statements.
 `migrate.RunDesired` also runs the build's catalog admission for every key the plan routes
 before its first statement (`migrate.AdmitPlanPartitionedKeys`, which `migrate --desired
---dry-run` calls too): a key that lacks a partition key column, or a tree with a sub-partitioned
-partition, refuses the whole plan with the verdict the table below gives it, so a statement
+--dry-run` calls too): a key that lacks a partition key column refuses the whole plan with the verdict the table below gives it, so a statement
 planned ahead of the key never commits first. A host that assembles its own report routes a
 desired plan's keys with `plan.RouteDesiredPartitionedKeyBuilds`, which routes only shapes the
 build admits; `plan.RoutePartitionedKeyBuilds` is the imperative dry run's router, which routes
@@ -1191,7 +1191,6 @@ refusal row executed nothing and exits 2:
 | `not-add-key-constraint`, `partitioned-key-unsupported-shape` | refused, `unsupported-statement`, `capability-boundary`; the dry run reports it too | The statement is not a lone named key over plain distinct columns (an unnamed constraint, `INCLUDE`, `NULLS NOT DISTINCT`, `DEFERRABLE`, `WITH (...)`, `USING INDEX TABLESPACE`, `NOT VALID`, `ONLY`, or a repeated column); change the statement |
 | `unique-index-missing-partition-key` | refused, `unsupported-statement`, `by-design`; the dry run reports it too | The key lacks a partition key column, or the partition key is under another collation or operator class than the column's own (`Mismatched`); PostgreSQL rejects it. Add the missing columns to the key. A constraint cannot name a collation or an operator class, so for a mismatch build a unique index that names the key's with `CREATE UNIQUE INDEX` instead, or partition by the column's own collation and default class |
 | `partitioned-key-parent-conflict`, `partitioned-key-nullable-column` | refused, `unsupported-statement`, `environmental`, when returned before the build changed anything; otherwise failed with the code. The dry run does not read these: it reports `execute` with `partitioned-key-build`, and the apply refuses | The parent already has a primary key, another object under the name, or a primary key column allows `NULL`; change the table (drop or rename the occupant, `SET NOT NULL` first), then rerun |
-| `partitioned-key-sub-partitioned` | refused, `unsupported-statement`, `capability-boundary`, when returned before the build changed anything; otherwise failed with the code. The dry run reports the refusal too | A partition is itself partitioned, which the build does not take yet |
 | `partitioned-key-name-taken`, `partitioned-key-conflict`, `foreign-table-partition`, `partition-detach-pending` | failed with the code; the dry run does not read these and reports `execute` | Something on a partition stands in the way (an occupant of the derived name, a conflicting or `DEFERRABLE` key, a foreign table, a `DETACH PARTITION ... CONCURRENTLY` left unfinished); an operator removes it or finishes the detach with `FINALIZE`, then the same statement resumes |
 | `partitioned-key-unsettled` | failed with the code | Partitions kept appearing; retry the same statement |
 | `not-partitioned-table`, `invariant-violation`, `invalid-index-*`, `commit-outcome-unknown`, `budget-*`, `table-lock-held` | failed, as for the partitioned index build above | Route as in [the partitioned index build table](#outcomes-of-a-partitioned-index-build) |

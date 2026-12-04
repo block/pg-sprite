@@ -237,10 +237,6 @@ const (
 	// relation holds the name its index would take, or a primary key is
 	// requested and it has one; nothing was created.
 	CodePartitionedKeyParentConflict Code = "partitioned-key-parent-conflict"
-	// CodePartitionedKeySubPartitioned: a partition of the target is itself
-	// partitioned, which the partitioned key build does not take; nothing
-	// was created.
-	CodePartitionedKeySubPartitioned Code = "partitioned-key-sub-partitioned"
 	// CodePartitionedKeyUnsettled: partitions kept appearing without the key
 	// constraint until the build ran out of passes; a rerun resumes.
 	CodePartitionedKeyUnsettled Code = "partitioned-key-unsettled"
@@ -542,7 +538,6 @@ func Codes() []Code {
 		CodeNotAddKeyConstraint,
 		CodePartitionedKeyUnsupportedShape,
 		CodePartitionedKeyParentConflict,
-		CodePartitionedKeySubPartitioned,
 		CodePartitionedKeyUnsettled,
 		CodeAttachPartitionBoundUnprovable,
 		CodeAttachPartitionProofNameTaken,
@@ -639,7 +634,6 @@ func (c Code) Permanent() bool {
 		CodeNotAddKeyConstraint,
 		CodePartitionedKeyUnsupportedShape,
 		CodePartitionedKeyParentConflict,
-		CodePartitionedKeySubPartitioned,
 		CodeAttachPartitionBoundUnprovable,
 		CodeAttachPartitionProofNameTaken,
 		CodeAttachPartitionColumnMissing,
@@ -843,8 +837,6 @@ func sentinelCode(err error) Code {
 		return CodePartitionedKeyUnsupportedShape
 	case errors.Is(err, ErrPartitionedKeyParentConflict):
 		return CodePartitionedKeyParentConflict
-	case errors.Is(err, ErrPartitionedKeySubPartitioned):
-		return CodePartitionedKeySubPartitioned
 	case errors.Is(err, ErrPartitionedKeyUnsettled):
 		return CodePartitionedKeyUnsettled
 	case errors.Is(err, errAttachBoundUnprovable):

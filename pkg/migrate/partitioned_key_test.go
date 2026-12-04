@@ -14,8 +14,8 @@ import (
 
 // A stopped partitioned key build is a refusal only when nothing was
 // executed. The shape refusals and the partition key check come before the
-// build touches anything, so they always are. The parent, nullable column,
-// and sub-partition checks are refusals while the build has changed nothing,
+// build touches anything, so they always are. The parent and nullable column
+// checks are refusals while the build has changed nothing,
 // and failed verdicts once it has: once a partition has the key, or once a
 // partition's index build began, since that build commits before the
 // partition's constraint does and a column can lose NOT NULL in between.
@@ -39,7 +39,6 @@ func TestPartitionedKeyRefusalVerdictRefusesOnlyWhatRanNothing(t *testing.T) {
 		{"a key missing a partition key column", &executor.UniqueIndexPartitionKeyError{Index: "billing.orders_pkey"}, none, verdict.ClassByDesign},
 		{"a parent conflict before any partition", fmt.Errorf("billing.orders: %w", executor.ErrPartitionedKeyParentConflict), none, verdict.ClassEnvironmental},
 		{"a nullable column before any partition", fmt.Errorf("billing.orders: %w", executor.ErrPartitionedKeyNullableColumn), none, verdict.ClassEnvironmental},
-		{"a sub-partition before any partition", fmt.Errorf("billing.orders: %w", executor.ErrPartitionedKeySubPartitioned), none, verdict.ClassCapabilityBoundary},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			v, refused := partitionedKeyRefusalVerdict(st, tc.err, tc.rep)
@@ -57,7 +56,6 @@ func TestPartitionedKeyRefusalVerdictRefusesOnlyWhatRanNothing(t *testing.T) {
 		err  error
 		rep  executor.PartitionedKeyReport
 	}{
-		{"a sub-partition after a partition got its key", executor.ErrPartitionedKeySubPartitioned, oneLeaf},
 		{"a parent conflict after a partition got its key", executor.ErrPartitionedKeyParentConflict, oneLeaf},
 		{"a nullable column after a partition's index was built", executor.ErrPartitionedKeyNullableColumn, indexBuilt},
 		{"a name taken on a partition", executor.ErrPartitionedKeyNameTaken, none},
@@ -83,7 +81,6 @@ func TestPartitionedKeyFailureVerdictCarriesTheCode(t *testing.T) {
 		fmt.Errorf("billing.orders_2026: %w", executor.ErrPartitionedKeyNameTaken): executor.CodePartitionedKeyNameTaken,
 		fmt.Errorf("billing.orders_2026: %w", executor.ErrPartitionedKeyConflict):  executor.CodePartitionedKeyConflict,
 		fmt.Errorf("billing.orders: %w", executor.ErrPartitionedKeyUnsettled):      executor.CodePartitionedKeyUnsettled,
-		fmt.Errorf("billing.orders: %w", executor.ErrPartitionedKeySubPartitioned): executor.CodePartitionedKeySubPartitioned,
 	} {
 		v := partitionedKeyFailureVerdict(st, err)
 		assert.Equal(t, verdict.OutcomeFailed, v.Outcome)

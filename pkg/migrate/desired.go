@@ -222,10 +222,9 @@ func (r DesiredResult) refused(ref verdict.Refusal, detail string) DesiredResult
 // [ErrConnectionRequired] or a [PartitionedIndexConnectionMismatchError], when
 // Options.Connection is unset or reaches another database than the pool. A
 // plan whose partitioned key build the live catalog already refuses, for a
-// partition key column the key leaves out or a sub-partitioned partition, is
-// refused before anything runs ([AdmitPlanPartitionedKeys]), and a plan whose
-// partitioned foreign key build would refuse the referenced table or the
-// partition tree is refused or stopped whole by the build's own catalog
+// partition key column the key leaves out, is refused before anything runs
+// ([AdmitPlanPartitionedKeys]), and a plan whose partitioned foreign key
+// build would refuse the referenced table or the partition tree is refused or stopped whole by the build's own catalog
 // checks ([AdmitPlanPartitionedForeignKeys]). An empty plan is executed with
 // nothing to run, unless the table has a copy-and-swap run stopped short of
 // done: its shape may match only because that run swapped it in, so it is

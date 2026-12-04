@@ -1011,6 +1011,12 @@ as allowing NULL (`TestAddPartitionedKeyParentStepFailsClosed`, `TestAddPartitio
 `TestAddPartitionedKeyParentStepRoundTrips`, `TestAddPartitionedKeyParentStepLocks`,
 `TestAddPartitionedKeyPrimaryKeyOnline`,
 `TestAddPartitionedKeyRefusals/a_primary_key_over_a_column_the_parent_allows_to_be_NULL`).
+Each sub-partitioned partition, deepest first, takes the same step before the parent's: its own
+plain `ADD CONSTRAINT` adopts the constraints of the partitions directly under it in one brief
+transaction that first takes `ACCESS EXCLUSIVE` on it and every partition under it, under
+`lock_timeout`, and builds nothing, so a run takes one such window for each sub-partitioned
+partition and one for the parent (`TestAddPartitionedKeyThroughSubPartitionedPartitions`,
+`TestAddPartitionedKeyResumesFromAKeyedSubPartition`).
 The leaf step of an online partitioned `FOREIGN KEY` (`ensureLeafForeignKey`, unexported) runs
 the leaf's `ADD FOREIGN KEY ... NOT VALID` in a brief transaction under both bounds: it holds
 `SHARE ROW EXCLUSIVE` on the leaf and then on the referenced table, the order the server's own
@@ -1909,7 +1915,13 @@ under the tree's lock, before that statement, it proves the parent's name still 
 table it resolved and that every leaf has exactly one constraint of the requested key, not
 deferrable and attached to nothing, which is the constraint and index its leaf step recorded
 (`TestAddPartitionedKeyParentStepFailsClosed`,
-`TestAddPartitionedKeyParentStepRefusesChangesSinceTheLeafSteps`). The leaf step of an online partitioned
+`TestAddPartitionedKeyParentStepRefusesChangesSinceTheLeafSteps`). A sub-partitioned partition's
+step proves the same of the partitions directly under it, and proves under its lock that the
+partition is still the one listed, under its name and its parent. Every step below the parent
+first locks and proves each partitioned partition above its own, from the top down, with the
+lock that excludes a detach, so a partition detached from the target since the listing refuses
+the step before it changes anything (`lockSubPartition`, `lockAndProveNode`;
+`TestAddPartitionedKeyRefusesAStepWhoseAncestorWasDetached`). The leaf step of an online partitioned
 `FOREIGN KEY` (`ensureLeafForeignKey`, unexported) locks the leaf `SHARE UPDATE EXCLUSIVE` in the
 transaction of its `ADD` and of its `VALIDATE`, proves the leaf in the tree, and decides again from
 the leaf's foreign keys before each statement and after it: the leaf has exactly one foreign key
@@ -2143,7 +2155,7 @@ Each refusal is a preflight **error with a stated reason** — never a warning, 
   (`plan.RouteDesiredPartitionedKeyBuilds`, gated by `executor.AdmitPartitionedKeyShape`), one it
   does not keeps the planner's steps and is refused, and a key the build's catalog admission
   refuses (a partition key column left out or named under another collation or equality
-  operator than the key's, a sub-partitioned partition) refuses the whole
+  operator than the key's) refuses the whole
   desired plan before its first statement. On PostgreSQL before 18, an unforced lone named
   `ADD FOREIGN KEY` on a partitioned parent through `migrate --alter` is not refused either: it runs as the partitioned foreign key
   build (each partition's foreign key added `NOT VALID` and validated, then the parent's

@@ -293,15 +293,14 @@ func admissionRefusal(err error) (verdict.Refusal, bool) {
 // partitionedKeySentinels is the closed set of the partitioned key build's
 // catalog refusals that the imperative front door maps to a refusal verdict
 // when the build returned them before it changed anything
-// (partitionedKeyBuild checks that): the parent stands in the way, a primary
-// key column allows NULL, or a partition is itself partitioned. The build
-// reads these before it touches a partition, and on a later pass too, so the
-// same error after the build changed a partition is a failed verdict instead.
+// (partitionedKeyBuild checks that): the parent stands in the way, or a
+// primary key column allows NULL. The build reads these before it touches a
+// partition, and on a later pass too, so the same error after the build
+// changed a partition is a failed verdict instead.
 func partitionedKeySentinels() []error {
 	return []error{
 		executor.ErrPartitionedKeyParentConflict,
 		executor.ErrPartitionedKeyNullableColumn,
-		executor.ErrPartitionedKeySubPartitioned,
 	}
 }
 
@@ -310,15 +309,10 @@ func partitionedKeySentinels() []error {
 // name, or a relation holding the index's name is a catalog collision, and a
 // primary key column that allows NULL waits on the operator making it NOT
 // NULL: both are environmental, since the same statement runs once the table
-// changes. A sub-partitioned partition is a tree the build does not take yet,
-// a capability boundary. ok is false for an error outside
-// partitionedKeySentinels().
+// changes. ok is false for an error outside partitionedKeySentinels().
 func partitionedKeyRefusal(err error) (verdict.Refusal, bool) {
 	if !isInSentinelSet(err, partitionedKeySentinels()) {
 		return verdict.Refusal{}, false
-	}
-	if errors.Is(err, executor.ErrPartitionedKeySubPartitioned) {
-		return verdict.CapabilityBoundary(verdict.ReasonUnsupportedStatement), true
 	}
 	return verdict.Environmental(verdict.ReasonUnsupportedStatement), true
 }
