@@ -430,8 +430,13 @@ A pass proves, beyond what the load proof's oracles prove of the result:
 - the interval after the copy's cancel held a write only the kept slot can carry: the host
   updates and deletes keys at or below the watermark the cancelled call saved, and at least
   one of those writes changed a row (`outage_keys_written`,
-  `outage_writes_at_or_below_watermark`). The row oracle below then holds the new table to
-  those keys, and the proof fails if it left every one of them out;
+  `outage_writes_at_or_below_watermark`). The load's own writes there are not counted;
+  `load_writes_at_or_below_watermark` records them as a diagnostic. The row oracle below
+  then holds the new table to those keys, and the proof fails if it left every one of them
+  out, so a pass shows at least one of the update and the delete reached the new table, not
+  both. The host cancels the copy from a save, and an attempt whose row carries no
+  watermark fails, so the first attempt of every passing record carries all three fields;
+  the second, cancelled in verify after the copy finished, carries none;
 - every call, cancelled or not, gives back every connection it took from the host's pool;
 - the third call returns `executed-via-copy-and-swap` with the swap's WAL position, the
   row is `done`, and no replication slot is left under the name the engine derives for the
@@ -447,8 +452,9 @@ started and how long it ran, how long the host waited for the slot before it, th
 in, the row's phase and watermark after it, the shadow's OID, the pool connections still
 counted as acquired when it returned, the writes the load committed before the next call,
 after the copy's cancel the keys the host wrote at or below the save
-(`outage_keys_written`) and how many of them landed there
-(`outage_writes_at_or_below_watermark`), the last tracker counters the host read, and its
+(`outage_keys_written`), how many of them landed there
+(`outage_writes_at_or_below_watermark`) and how many of the load's writes did
+(`load_writes_at_or_below_watermark`), the last tracker counters the host read, and its
 outcome, code, and error. The phase list the checkpoint poll records spans all three
 calls, and `verdict` is the last call's verdict, encoded as the binary prints it, with the
 same `verification` object.

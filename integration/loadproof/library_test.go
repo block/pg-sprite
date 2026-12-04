@@ -168,18 +168,17 @@ const stoppedWritesPerWorker = 3
 // host also updates and deletes keys at or below the save it left
 // (writeAtOrBelow), and holds the interval to at least one of those writes
 // (checkOutageWritesAtOrBelow), since the resumed copy carries a write
-// above the save by itself. Under resumeOnceIdle the host
-// first waits for the server to let go of the slot; under resumeAtOnce a
-// stand-in for a lost host's stream holds the slot and the host resumes at
-// once, retrying while the resume is refused as resume-slot-held. Each
-// resuming call is held to the run the stop left (checkResumed), and every
-// call to returning the host's connections. It records every call in res
-// as it returns and returns the last call made, with an error when a call
-// did not stop where the host cancelled it, did not resume, held
-// connections, no write while no call ran landed at or below the
-// cancelled copy's save, or the host itself failed; the caller records the run
-// before judging it. An operator's interrupt fails the test at once, so
-// its cleanups run.
+// above the save by itself. Under resumeOnceIdle the host first waits for
+// the server to let go of the slot; under resumeAtOnce a stand-in for a lost
+// host's stream holds the slot and the host resumes at once, retrying while
+// the resume is refused as resume-slot-held. Each resuming call is held to
+// the run the stop left (checkResumed), and every call to returning the
+// host's connections. It records every call in res as it returns and
+// returns the last call made, with an error when a call did not stop where
+// the host cancelled it, did not resume, or held connections, when no write
+// while no call ran landed at or below the cancelled copy's save, or when
+// the host itself failed; the caller records the run before judging it. An
+// operator's interrupt fails the test at once, so its cleanups run.
 func runAttempts(t *testing.T, ctx, runCtx context.Context, h host, table testutil.WorkloadTable, load *testutil.LoadGenerator, workers int, started time.Time, policy resumePolicy, res *results) (attempt, error) {
 	t.Helper()
 	var holder *lingeringHolder
@@ -222,7 +221,7 @@ func runAttempts(t *testing.T, ctx, runCtx context.Context, h host, table testut
 		if err != nil {
 			return a, err
 		}
-		committedAtReturn := load.Progress().Committed()
+		atReturn := load.Progress()
 		if err := checkStoppedAt(runCtx, h, table, stop, a, info); err != nil {
 			return a, fmt.Errorf("attempt %d: %w", info.Attempt, err)
 		}
@@ -246,13 +245,18 @@ func runAttempts(t *testing.T, ctx, runCtx context.Context, h host, table testut
 				return a, fmt.Errorf("before attempt %d: %w", info.Attempt+1, err)
 			}
 		}
-		if info.CommittedWhileStopped, err = waitForStoppedWrites(runCtx, load, committedAtReturn, stoppedWritesPerWorker*workers); err != nil {
+		if info.CommittedWhileStopped, err = waitForStoppedWrites(runCtx, load, atReturn.Committed(), stoppedWritesPerWorker*workers); err != nil {
 			return a, fmt.Errorf("before attempt %d: %w", info.Attempt+1, err)
 		}
 		if frontier != nil {
 			if info.OutageWritesAtOrBelowWatermark, err = checkOutageWritesAtOrBelow(*frontier, info.OutageKeysWritten); err != nil {
 				return a, fmt.Errorf("before attempt %d: %w", info.Attempt+1, err)
 			}
+			var loadKeys []int64
+			for _, touch := range load.Snapshot().Touches[atReturn.Touched:] {
+				loadKeys = append(loadKeys, touch.ID)
+			}
+			info.LoadWritesAtOrBelowWatermark = keysAtOrBelow(*frontier, loadKeys)
 		}
 		if policy == resumeAtOnce {
 			if holder, err = holdSlotAsALostHost(t, runCtx, h, table); err != nil {

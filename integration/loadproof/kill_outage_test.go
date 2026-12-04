@@ -33,7 +33,7 @@ var errNoOutageWriteAtOrBelowFrontier = errors.New("no write while the run was s
 func checkOutageWritesAtOrBelow(frontier int64, keys []int64) (int, error) {
 	n := keysAtOrBelow(frontier, keys)
 	if n == 0 {
-		return 0, fmt.Errorf("%w: %d writes, all above key %d", errNoOutageWriteAtOrBelowFrontier, len(keys), frontier)
+		return 0, fmt.Errorf("%w: none of the %d writes that changed a row was at or below key %d", errNoOutageWriteAtOrBelowFrontier, len(keys), frontier)
 	}
 	return n, nil
 }

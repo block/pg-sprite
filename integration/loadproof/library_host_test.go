@@ -124,6 +124,13 @@ type attemptInfo struct {
 	// table, and checkOutageWritesAtOrBelow requires at least one.
 	OutageKeysWritten              []int64 `json:"outage_keys_written,omitempty"`
 	OutageWritesAtOrBelowWatermark int     `json:"outage_writes_at_or_below_watermark,omitempty"`
+	// LoadWritesAtOrBelowWatermark is how many of the load's writes after
+	// a call cancelled mid-copy returned landed at or below
+	// WatermarkAtStop: a diagnostic of how often the random writes alone
+	// would have reached the slot, not counted as evidence, since the
+	// load's progress counter can publish a write that committed before
+	// the cancel after it.
+	LoadWritesAtOrBelowWatermark int `json:"load_writes_at_or_below_watermark,omitempty"`
 	// LastWork is the last of the tracker's counters the host read before
 	// the call returned.
 	LastWork *progress.Work `json:"last_work,omitempty"`
