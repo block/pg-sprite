@@ -44,6 +44,16 @@ func (n partitionNode) subPartitioned() bool { return n.relkind == "p" }
 func (n partitionNode) foreign() bool        { return n.relkind == "f" }
 func (n partitionNode) qualified() string    { return qualifiedName(n.schema, n.name) }
 
+// noun is what an error calls the node: a partition, or, for a standalone
+// table an ATTACH PARTITION will attach, a table, since it is not a
+// partition yet.
+func (n partitionNode) noun() string {
+	if n.standalone {
+		return "table"
+	}
+	return "partition"
+}
+
 // listPartitionTree returns every partition under the table with the given
 // OID, at every depth, parents before their children.
 func listPartitionTree(ctx context.Context, q querier, tableOID uint32) ([]partitionNode, error) {
@@ -189,8 +199,8 @@ func lockAndProveNode(ctx context.Context, tx pgx.Tx, node partitionNode) error 
 	_, err := tx.Exec(ctx, "LOCK TABLE ONLY "+pgx.Identifier{node.schema, node.name}.Sanitize()+" IN SHARE UPDATE EXCLUSIVE MODE")
 	if err != nil {
 		if pgErr, ok := errors.AsType[*pgconn.PgError](err); ok && pgErr.Code == sqlstateUndefinedTable {
-			return fmt.Errorf("%w: ST-7: partition %s no longer exists under that name; it was renamed or dropped since the build listed it",
-				ErrInvariantViolation, node.qualified())
+			return fmt.Errorf("%w: ST-7: %s %s no longer exists under that name; it was renamed or dropped since the build listed it",
+				ErrInvariantViolation, node.noun(), node.qualified())
 		}
 		return err
 	}

@@ -51,7 +51,7 @@ func New(version string) *CLI {
 type DBFlags struct {
 	URL              string        `help:"PostgreSQL connection URL or key=value DSN." env:"PGSPRITE_URL" required:""`
 	CACert           string        `help:"CA bundle path for verify-full TLS. Overrides the URL's sslmode: every network host is verified against the bundle, with no plaintext or unverified fallback; refused with sslmode=disable. RDS/Aurora endpoints verify with the embedded bundle automatically, every host of a multi-host URL included." env:"PGSPRITE_CA_CERT" type:"existingfile"`
-	LockTimeout      time.Duration `help:"Session lock_timeout applied to every statement. At least 1ms; 0 uses the default. Under migrate --copy-and-swap it is also the lock_timeout of every step that locks the table, its shadow, or the old table (the copy-and-swap guide lists them; see --cutover-attempts for the swap), and must then be shorter than 15s, whatever the statement routes to. Under discard it is the lock_timeout of the shadow drop and the write fence removal, and must be shorter than their 30s statement timeout." default:"3s"`
+	LockTimeout      time.Duration `help:"Session lock_timeout applied to every statement. At least 1ms; 0 uses the default. Under migrate --copy-and-swap it is also the lock_timeout of every step that locks the table, its shadow, or the old table (the copy-and-swap guide lists them; see --cutover-attempts for the swap), and must then be shorter than 15s, whatever the statement routes to. Under discard it is the lock_timeout of the shadow drop and the write fence removal, and how long the fence removal first waits outside the lock queue for a reader or writer of the table to leave, and must be shorter than their 30s statement timeout." default:"3s"`
 	StatementTimeout time.Duration `help:"Session statement_timeout applied to every statement. At least 1ms; 0 uses the default." default:"30s"`
 	Debug            bool          `help:"Log statement-level tracing and lifecycle diagnostics to stderr."`
 
@@ -130,7 +130,7 @@ type MigrateCmd struct {
 	Desired           string        `help:"Converge one table from a desired SQL file; mutually exclusive with --alter." type:"existingfile"`
 	Schema            string        `help:"Target schema for --desired." default:"public"`
 	ExtensionSchema   []string      `help:"Schema whose extension types, functions, and operators the desired file names unqualified, such as extensions for a column typed citext; repeat or comma-separate for several, searched in order after --schema and public. Plans still print each such name qualified. Not supported for a file that declares row security. Requires --desired." name:"extension-schema" placeholder:"SCHEMA"`
-	ForeignKeySchema  []string      `help:"Schema other than --schema whose tables the desired file's foreign keys may reference, such as auth for a key into auth.users; repeat or comma-separate for several. Without it the plan refuses every reference into another schema. Not supported for a file that declares row security or an enum type. Requires --desired." name:"foreign-key-schema" placeholder:"SCHEMA"`
+	ForeignKeySchema  []string      `help:"Schema other than --schema whose tables the desired file's foreign keys may reference, such as auth for a key into auth.users; repeat or comma-separate for several. Without it the plan refuses every reference into another schema. Not supported for a file that declares an enum type. Requires --desired." name:"foreign-key-schema" placeholder:"SCHEMA"`
 	MaxTableSize      byteSize      `help:"Size threshold above which the optimistic attempt is skipped, measured as the table's full on-disk footprint: heap, indexes, and TOAST, all partitions (binary units: B, KiB, MiB, GiB, TiB; KB, MB, GB, TB are binary too). Planner-proven online steps (concurrent index builds, constraint validation) are not size-guarded." default:"1GiB"`
 	IndexBuildTimeout time.Duration `help:"Overall bound (statement_timeout) for one concurrent index build step; expect large tables to need a generous value." default:"30m"`
 	ValidateTimeout   time.Duration `help:"Overall bound (statement_timeout) for one VALIDATE CONSTRAINT step; expect large tables to need a generous value." default:"30m"`
@@ -151,6 +151,8 @@ type MigrateCmd struct {
 	DryRun            bool          `help:"Classify and route the statement, print the plan, and execute nothing. Add it to a run's command line to preview that run: with --alter it takes the run's copy-and-swap flags and runs the route's preflight under them."`
 	JSON              bool          `help:"Emit the verdict (or dry-run plan) as JSON."`
 	Progress          string        `help:"Show the running change's progress on stderr: the step, operation, percent, and ETA. auto shows it only when stderr is a terminal (TERM=dumb disables it), redrawn in place; always shows it on any stderr, as a plain line per change of step, operation, or ten-percent mark when stderr is not a terminal; never hides it. stdout carries only the verdict either way. Cannot be always with --json or --dry-run." enum:"auto,always,never" default:"auto"`
+
+	AcceptDefaultWriteWindow string `help:"Let an ATTACH PARTITION ... FOR VALUES run online on a table that has a DEFAULT partition. To spare the attach a scan of the DEFAULT partition, the run adds a CHECK to it that excludes the new bound, so from then until the attach commits, a write the table routes to the DEFAULT partition inside the new bound fails with SQLSTATE 23514: for as long as that CHECK's validation scans the DEFAULT partition, up to --validate-timeout, and then the attach, or, after a run killed without its cleanup, until the same statement is run again. Without it such an attach is refused (exit 2) before anything runs. The value is the typed acknowledgement: it must name the resolved schema-qualified partitioned table exactly. With --dry-run, the dry run plans the attach as the accepted run takes it. Cannot be combined with --force or --desired." name:"accept-default-write-window" placeholder:"SCHEMA.TABLE"`
 
 	// progressInterval overrides how often progress is polled, in tests.
 	// Kong ignores unexported fields.
@@ -203,6 +205,9 @@ func (c *MigrateCmd) Validate(kctx *kong.Context) error {
 	}
 	if c.Force != "" && c.AcceptBlocking != "" {
 		return errors.New("--accept-blocking cannot be combined with --force: each acknowledges a different decision, and a statement reaches one")
+	}
+	if c.Force != "" && c.AcceptDefaultWriteWindow != "" {
+		return errors.New("--accept-default-write-window cannot be combined with --force: the forced ATTACH runs as written and opens no write window to accept")
 	}
 	if c.Restart != "" && c.Force != "" {
 		return errors.New("--restart cannot be combined with --force: a forced run bypasses copy-and-swap, so there is no leftover to discard")
@@ -280,7 +285,7 @@ type DiffCmd struct {
 	Desired          string   `help:"Path to the desired-state CREATE TABLE .sql file." name:"desired" type:"existingfile" required:""`
 	Schema           string   `help:"Schema containing the live table." default:"public"`
 	ExtensionSchema  []string `help:"Schema whose extension types, functions, and operators the desired file names unqualified, such as extensions for a column typed citext; repeat or comma-separate for several, searched in order after --schema and public. Plans still print each such name qualified. Not supported for a file that declares row security." name:"extension-schema" placeholder:"SCHEMA"`
-	ForeignKeySchema []string `help:"Schema other than --schema whose tables the desired file's foreign keys may reference, such as auth for a key into auth.users; repeat or comma-separate for several. Without it the plan refuses every reference into another schema. Not supported for a file that declares row security or an enum type." name:"foreign-key-schema" placeholder:"SCHEMA"`
+	ForeignKeySchema []string `help:"Schema other than --schema whose tables the desired file's foreign keys may reference, such as auth for a key into auth.users; repeat or comma-separate for several. Without it the plan refuses every reference into another schema. Not supported for a file that declares an enum type." name:"foreign-key-schema" placeholder:"SCHEMA"`
 	JSON             bool     `help:"Emit the plan as JSON."`
 	SQL              bool     `help:"Print the plan as an executable SQL script instead of the diagnostic report."`
 

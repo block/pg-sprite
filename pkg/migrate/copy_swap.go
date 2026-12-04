@@ -699,8 +699,9 @@ func copySwapRunVerdict(st statement.Statement, hold sourceHold, err error) (ver
 				return verdict.Verdict{}, fmt.Errorf("%w: %s refusal names nothing the run leaves", executor.ErrInvariantViolation, cause)
 			}
 			v.Detail = sourceChangedDetail(standing)
-		case schemachange.CauseSchemaDrift, schemachange.CauseFidelityDrift:
-			v.Detail = cutoverDriftDetail(err)
+		case schemachange.CauseSchemaDrift, schemachange.CauseFidelityDrift,
+			schemachange.CauseResumeRowMismatch, schemachange.CauseCopyConversionDrift, schemachange.CauseResumeSlotHeld:
+			v.Detail = standingRefusalDetail(cause, err)
 		case schemachange.CauseResumeTerminal:
 			// The CLI operator ends the rollback window with SQL, not the
 			// library's DropOldTable, so a refusal that names the retained
@@ -991,9 +992,9 @@ func copySwapFailureCode(err error) executor.Code {
 		return executor.CodeInvariantViolation
 	case errors.Is(err, checkpoint.ErrInvariantViolation):
 		// The store's own breach, such as a save whose transaction saw the
-		// table lock held by another backend: it outranks the
-		// *dbconn.TableLockHeldError it carries, which names a run that took
-		// its lock and then lost the table, not one refused before it.
+		// table lock held by another backend: it outranks whatever lock
+		// error it carries, which names a run that took its lock and then
+		// lost the table, not one refused before it.
 		return executor.CodeInvariantViolation
 	case schemachange.IsDataFault(err):
 		return executor.CodeDataFault

@@ -14,7 +14,7 @@ import (
 // statusFormatVersion identifies the status report's JSON shape. It is
 // bumped whenever a field is added, removed, or changes meaning; a consumer
 // must reject a version it does not know.
-const statusFormatVersion = 1
+const statusFormatVersion = 2
 
 // statusReport is the status command's output: the engine's live sessions
 // on the connected database, and every copy-and-swap run there with a

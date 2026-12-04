@@ -35,14 +35,22 @@ type parentFKOutcome struct {
 
 // addParentFK runs the parent's step and reports whether it added the
 // parent's foreign key. A COMMIT whose outcome is unknown is reported as
-// such; a rerun finds the foreign key and reports it done.
+// such; a rerun finds the foreign key and reports it done. A statement of the
+// step the server cancels as one side of a deadlock is
+// ErrPartitionedForeignKeyDeadlocked: the transaction it ran in is rolled
+// back, so the parent has no foreign key and a rerun adopts the partitions'.
 func (f *partitionedFKFlow) addParentFK(ctx context.Context) (bool, error) {
 	f.startStep(progress.OperationBrief, parentFKSQL(f.target, f.req.spec))
+	parent := qualifiedName(f.target.schema, f.target.table)
 	var out parentFKOutcome
-	err := f.tx.run(ctx, "add the foreign key of "+qualifiedName(f.target.schema, f.target.table), catalogReadPath(), true,
+	err := f.tx.run(ctx, "add the foreign key of "+parent, catalogReadPath(), true,
 		func(ctx context.Context, tx pgx.Tx) error {
 			var err error
 			out, err = adoptLeafFKs(ctx, tx, f.target, f.fk, f.leaves)
+			if pgErr, ok := errors.AsType[*pgconn.PgError](err); ok && pgErr.Code == sqlstateDeadlockDetected {
+				return fmt.Errorf("%w: foreign key %s on %s; every partition's foreign key stays for a rerun to adopt: %w",
+					ErrPartitionedForeignKeyDeadlocked, f.req.spec.name, parent, err)
+			}
 			return err
 		})
 	if err != nil {
@@ -109,8 +117,23 @@ func adoptLeafFKs(ctx context.Context, tx pgx.Tx, target indexTarget, fk resolve
 			return parentFKOutcome{}, nil
 		}
 	}
+	// The proof reads every partition at once, so the number of statements,
+	// and of round trips, under the locks does not grow with the number of
+	// partitions.
+	columns, err := readKeyColumnsOf(ctx, tx, tree, fk.spec.columns)
+	if err != nil {
+		return parentFKOutcome{}, err
+	}
+	fks, err := readForeignKeysOf(ctx, tx, tree, fk.serverMajor)
+	if err != nil {
+		return parentFKOutcome{}, err
+	}
 	for _, n := range tree {
-		if err := proveLeafFKRecorded(ctx, tx, fk, n, leaves[n.oid]); err != nil {
+		attnums, err := columns[n.oid].fkAttnums(n)
+		if err != nil {
+			return parentFKOutcome{}, err
+		}
+		if err := judgeLeafFKRecorded(fk, n, attnums, fks[n.oid], leaves[n.oid]); err != nil {
 			return parentFKOutcome{}, err
 		}
 	}
@@ -150,8 +173,10 @@ func lockAndProveReference(ctx context.Context, tx pgx.Tx, ref fkReference) erro
 	return nil
 }
 
-// proveLeafFKRecorded proves, under the tree's lock, that the partition has
-// exactly one foreign key the parent's statement could adopt (isAdoptable:
+// judgeLeafFKRecorded proves, from what the parent's step read under the
+// tree's lock (the partition's foreign key columns, attnums, and its foreign
+// keys, fks), that the partition has exactly one foreign key the parent's
+// statement could adopt (isAdoptable:
 // validated, attached to no parent's, and of the requested definition apart
 // from any ON DELETE column list), and that it is the one its leaf step
 // recorded. Anything else means the partition changed after its leaf step:
@@ -162,15 +187,7 @@ func lockAndProveReference(ctx context.Context, tx pgx.Tx, ref fkReference) erro
 // with ErrPartitionedForeignKeyConflict.
 // INV: ST-7 — the parent adopts exactly the foreign keys the leaf steps made
 // or proved.
-func proveLeafFKRecorded(ctx context.Context, q querier, fk resolvedFK, n partitionNode, rec leafFKResult) error {
-	attnums, err := fkColumnAttnums(ctx, q, n.oid, n.qualified(), fk.spec.columns)
-	if err != nil {
-		return err
-	}
-	fks, err := readForeignKeys(ctx, q, n.oid, n.qualified(), fk.serverMajor)
-	if err != nil {
-		return err
-	}
+func judgeLeafFKRecorded(fk resolvedFK, n partitionNode, attnums []int16, fks []catalogFK, rec leafFKResult) error {
 	// Adoptable, not requested: the parent's statement could adopt any of
 	// them, a column-list foreign key included, so the leaf step's must be
 	// the only one.
@@ -234,6 +251,8 @@ func adoptedFKs(ctx context.Context, q querier, n partitionNode, parentOID uint3
 // the leaf step recorded, under its recorded OID. A partition the statement
 // gave a new foreign key instead, which it created and validated under the
 // tree's locks, shows a new OID there. Any other outcome rolls the step back.
+// Every partition is read in the same statement, so the read-back takes a
+// fixed number of statements whatever the size of the tree.
 // INV: LK-2 — every partition's foreign key OID unchanged is the proof the
 // ADD FOREIGN KEY validated nothing under its locks and only changed the
 // catalog.
@@ -263,12 +282,13 @@ func readBackParentFK(ctx context.Context, q querier, target indexTarget, fk res
 	if !added.validated {
 		return 0, fmt.Errorf("%w: after ADD FOREIGN KEY, foreign key %s on %s is not validated", ErrInvariantViolation, fk.spec.name, parent)
 	}
+	adoptedByLeaf, err := readAdoptedLeafFKs(ctx, q, tree, added.oid)
+	if err != nil {
+		return 0, err
+	}
 	for _, n := range tree {
 		rec := leaves[n.oid]
-		adopted, err := adoptedFKs(ctx, q, n, added.oid)
-		if err != nil {
-			return 0, err
-		}
+		adopted := adoptedByLeaf[n.oid]
 		if !adoptedOnlyRecorded(adopted, rec) {
 			return 0, fmt.Errorf("%w: LK-2: after ADD FOREIGN KEY, partition %s's foreign keys adopted by %s are %v, not the validated foreign key %d its leaf step left; the statement created another",
 				ErrInvariantViolation, n.qualified(), fk.spec.name, adopted, rec.constraintOID)

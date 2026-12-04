@@ -28,7 +28,8 @@ const discardFormatVersion = 1
 // discardTimeout bounds one discard. Dropping a stopped live run's slot
 // waits for any server process still holding it, such as the walsender of
 // a run whose host died, which the server ends once wal_sender_timeout
-// passes; the bound leaves room for that wait at the server's default and
+// passes, or, where that is zero, only once the connection is found dead;
+// the bound leaves room for that wait at the server's default and
 // keeps a slot held for longer from holding the command forever.
 const discardTimeout = 5 * time.Minute
 
@@ -232,7 +233,8 @@ func (c *DiscardCmd) run(ctx context.Context, out io.Writer) error {
 // lock_timeout of every step that locks the table or its shadow — the
 // shadow drop and the write fence removal, each taking ACCESS EXCLUSIVE,
 // and the shadow drop of a run whose table is gone —
-// as it is for a copy-and-swap run, rather than each step's own default.
+// as it is for a copy-and-swap run, rather than each step's own default,
+// and the longest the fence removal first waits outside the lock queue.
 // The checkpoint row's delete and the publication drop run on the pool,
 // whose sessions take the same lock_timeout from the flag.
 func (c *DiscardCmd) runOptions() schemachange.RunOptions {

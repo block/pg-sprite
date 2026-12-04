@@ -164,7 +164,9 @@ const (
 // preflight are as writeExecutionNotes takes them.
 func writeStatementDiagnostics(w *stickyWriter, n int, ps plan.Statement, runner, desiredTable string, preflight copySwapPreflightRead) (steps, refused int) {
 	w.entry(fmt.Sprintf("statement %d:", n))
-	w.printf("  %s;\n", ps.SQL)
+	// A server older than PostgreSQL 17 cannot run SET EXPRESSION, so the
+	// plan shows the drop and re-add that state the change there.
+	w.printf("  %s;\n", refusedStatementSQL(ps))
 	codes := writeRefusal(w, ps)
 	refused = len(codes) // at most one refusal code per statement
 	// Every not-null-without-default column of a statement shares one
@@ -247,13 +249,16 @@ func writeStatementDiagnostics(w *stickyWriter, n int, ps plan.Statement, runner
 	return steps, refused
 }
 
-// keeperNotes names the index or key that keeps what a dropped index or
-// unique constraint gave the table: the uniqueness it enforced, the lookups
-// it answered, or both. That object is in place before the drop runs,
+// keeperNotes names the index, key or constraint that keeps what a dropped
+// index or constraint gave the table: the uniqueness it enforced, the
+// lookups it answered, or the rule it checked. That object is in place before the drop runs,
 // either live already or built earlier in the plan. Each name is quoted the
 // way PostgreSQL quotes it, so it can be copied into SQL.
 func keeperNotes(ps plan.Statement) []string {
 	const inPlace = ", and is in place before this drop runs"
+	if ps.RuleKeptBy != "" {
+		return []string{statement.QuoteIdent(ps.RuleKeptBy) + " checks every row against the same rule" + inPlace}
+	}
 	unique, lookups := ps.UniquenessKeptBy, ps.LookupsKeptBy
 	if unique != "" {
 		unique = statement.QuoteIdent(unique)
@@ -385,6 +390,11 @@ func writeExecutionNotes(w *stickyWriter, ps plan.Statement, runner, desiredTabl
 	if ps.Execution == planner.ExecutionPartitionedIndexBuild {
 		w.diag("note", "", runner+" will build the index partition by partition instead of running the statement: create the parent's index with ON ONLY, build each partition's index concurrently and attach it, and the parent's index turns valid with the last attach")
 		w.diag("note", "", "the partitions are listed when the run starts, each step commits on its own, and an interrupted run is resumed by running the same statement again")
+		return 1
+	}
+	if ps.Execution == planner.ExecutionUnfinishedPartitionedIndexDrop {
+		w.diag("note", "", "the index is an unfinished partitioned index build's invalid leftover: "+runner+" will drop it only under the table's advisory lock, which a running partitioned build holds, and once no index build runs on the table or any partition")
+		w.diag("note", "", "the drop is the plain DROP INDEX in one brief transaction under --lock-timeout and --statement-timeout, holding ACCESS EXCLUSIVE on the table and every partition for the catalog change only, and it removes every partition index attached under the leftover")
 		return 1
 	}
 	if ps.Execution == planner.ExecutionPartitionedKeyBuild {

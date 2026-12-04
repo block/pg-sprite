@@ -156,6 +156,24 @@ func readSwappedTable(ctx context.Context, tx pgx.Tx, expected Proof) (SwappedTa
 	}, nil
 }
 
+// swapInFlightSQL counts the backends other than this one granted ACCESS
+// EXCLUSIVE, in this database, on the source ($1) or the shadow ($2).
+// INV: CO-9 — every catalog name, operator, and type is qualified, so a
+// planted overload in a searched schema cannot answer this read.
+const swapInFlightSQL = `
+	SELECT pg_catalog.count(*)
+	FROM pg_catalog.pg_locks l
+	WHERE l.locktype OPERATOR(pg_catalog.=) 'relation'
+	  AND l.granted
+	  AND l.database OPERATOR(pg_catalog.=) (
+	      SELECT d.oid
+	      FROM pg_catalog.pg_database d
+	      WHERE d.datname OPERATOR(pg_catalog.=) pg_catalog.current_database())
+	  AND (l.relation OPERATOR(pg_catalog.=) $1::pg_catalog.oid
+	       OR l.relation OPERATOR(pg_catalog.=) $2::pg_catalog.oid)
+	  AND l.mode OPERATOR(pg_catalog.=) 'AccessExclusiveLock'
+	  AND l.pid OPERATOR(pg_catalog.<>) pg_catalog.pg_backend_pid()`
+
 // refuseSwapInFlight refuses while another backend holds ACCESS EXCLUSIVE
 // on either relation the proof names. A swap whose COMMIT is still
 // deciding — behind a synchronous standby, a deferred trigger, or a slow
@@ -167,21 +185,7 @@ func readSwappedTable(ctx context.Context, tx pgx.Tx, expected Proof) (SwappedTa
 // is retryable: the same call answers once that backend exits.
 func refuseSwapInFlight(ctx context.Context, tx pgx.Tx, expected Proof) error {
 	var holders int
-	// INV: CO-9 — every catalog name, operator, and type is qualified, so a
-	// planted overload in a searched schema cannot answer this read.
-	err := tx.QueryRow(ctx, `
-		SELECT pg_catalog.count(*)
-		FROM pg_catalog.pg_locks l
-		WHERE l.locktype OPERATOR(pg_catalog.=) 'relation'
-		  AND l.granted
-		  AND l.database OPERATOR(pg_catalog.=) (
-		      SELECT d.oid
-		      FROM pg_catalog.pg_database d
-		      WHERE d.datname OPERATOR(pg_catalog.=) pg_catalog.current_database())
-		  AND (l.relation OPERATOR(pg_catalog.=) $1::pg_catalog.oid
-		       OR l.relation OPERATOR(pg_catalog.=) $2::pg_catalog.oid)
-		  AND l.mode OPERATOR(pg_catalog.=) 'AccessExclusiveLock'
-		  AND l.pid OPERATOR(pg_catalog.<>) pg_catalog.pg_backend_pid()`, expected.SourceOID, expected.ShadowOID).Scan(&holders)
+	err := tx.QueryRow(ctx, swapInFlightSQL, expected.SourceOID, expected.ShadowOID).Scan(&holders)
 	if err != nil {
 		return fmt.Errorf("check for a swap in flight on %s.%s: %w", expected.Schema, expected.SourceTable, err)
 	}
