@@ -23,6 +23,12 @@ const (
 	classConnectionException = "08"
 )
 
+// connectionEndedCode reports whether a SQLSTATE says the connection ended
+// rather than answering the statement in flight.
+func connectionEndedCode(code string) bool {
+	return code == codeAdminShutdown || code == codeCrashShutdown || strings.HasPrefix(code, classConnectionException)
+}
+
 // rolledBack marks a failure whose attempt is known to have left the
 // source live.
 func rolledBack(err error) error {
@@ -91,12 +97,16 @@ func readOutcome(ctx context.Context, pool *pgxpool.Pool, expected Proof) (Swapp
 }
 
 // outcomeUnknown reports whether a failed attempt ended without an answer
-// from the server: the connection was lost, or the context ended while a
+// from the server: its COMMIT failed without the server's rollback
+// (commitFailure), the connection was lost, or the context ended while a
 // statement was in flight. pgx answers an ended context by cancelling the
 // statement, but the cancel request travels separately from the statement
 // and may never arrive; either way the server finishes what it was doing
 // on its own, so the outcome has to be read, not inferred.
 func outcomeUnknown(err error) bool {
+	if _, ok := errors.AsType[*commitUnansweredError](err); ok {
+		return true
+	}
 	return connectionLost(err) || contextEnded(err)
 }
 
@@ -116,7 +126,7 @@ func contextEnded(err error) bool {
 // reached the server, so both are checked.
 func connectionLost(err error) bool {
 	if pgErr, ok := errors.AsType[*pgconn.PgError](err); ok {
-		return pgErr.Code == codeAdminShutdown || pgErr.Code == codeCrashShutdown || strings.HasPrefix(pgErr.Code, classConnectionException)
+		return connectionEndedCode(pgErr.Code)
 	}
 	if _, ok := errors.AsType[net.Error](err); ok {
 		return true

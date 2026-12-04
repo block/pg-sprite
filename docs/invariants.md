@@ -1105,7 +1105,10 @@ did or didn't commit. PostgreSQL's transactional DDL makes the swap itself atomi
 *client's knowledge* of the outcome is not. Retries of the cutover must be written against this
 ambiguity. *Enforced:* `pkg/schemachange.Cutover` — a swap attempt that ends in a lost connection
 (the server's `admin_shutdown`/`crash_shutdown`, a connection-exception SQLSTATE, a network
-error, an EOF, or a connection pgx reports as closed) or in the caller's context ending is never
+error, an EOF, or a connection pgx reports as closed), in a `COMMIT` the server did not answer
+with a rollback (anything but `pgx.ErrTxCommitRollback` or a server error outside those
+connection codes, so an error shape the list above does not know is unknown at `COMMIT`), or in
+the caller's context ending is never
 retried or reported until the outcome is known: the attempt's backend, which may still be
 deciding inside `COMMIT`, is first followed to its exit under a context the caller's
 cancellation no longer governs, bounded by the
