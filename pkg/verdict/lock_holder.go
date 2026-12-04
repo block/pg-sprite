@@ -14,10 +14,16 @@ type LockHolder struct {
 	PID uint32 `json:"pid"`
 	// Table is the schema-qualified table it held the lock on.
 	Table string `json:"table"`
-	// Held is how long the wait saw the lock held without a break, by this
-	// session or by transactions that overlapped it: the whole wait. Its own
-	// transaction may have held it for only part of that, or for far longer.
+	// Held is how long the step waited, and every read of the lock table in
+	// that time found the lock held, by this session or by transactions
+	// that overlapped it. Its own transaction may have held it for only part
+	// of that, or for far longer.
 	Held time.Duration `json:"held_ns"`
+	// Overlapped is set when transactions that overlapped without a break
+	// held the table and this session is the one holding it at the wait's
+	// last read, so Held overstates its own share. Absent when this session
+	// held the lock at every read.
+	Overlapped bool `json:"overlapped,omitempty"`
 	// State is the session's pg_stat_activity state, such as "idle in
 	// transaction" or "active". It and the fields after it are absent when
 	// the connected role cannot see that session, the session ended before

@@ -20,6 +20,7 @@ func lockHolder(err error) *verdict.LockHolder {
 		PID:             holderErr.PID,
 		Table:           holderErr.Table,
 		Held:            holderErr.Watched,
+		Overlapped:      holderErr.Overlapped,
 		State:           holderErr.State,
 		ApplicationName: holderErr.ApplicationName,
 		TransactionAge:  holderErr.TransactionAge,

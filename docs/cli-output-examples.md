@@ -609,7 +609,7 @@ $ pg-sprite migrate --alter 'ALTER TABLE orders ALTER COLUMN qty TYPE bigint' --
   "attempts": 5,
   "statement": "ALTER TABLE public.orders ALTER COLUMN qty TYPE bigint",
   "table": "public.orders",
-  "detail": "the copy-and-swap run stopped: run public.orders: cutover rolled back: cutover lock retries exhausted after 5 attempts on public.orders: one transaction, or several overlapping without a break, held a lock on public.orders for the whole 3s the step waited, and backend 4123 (idle in transaction, transaction open for 1m2s, application \"reporting\", query started 1m1s ago) still held it when the wait ran out, so the step did not request its lock and no reader or writer queued behind it; any checkpoint row it saved remains and the source stays fenced against writes until the same statement is run again, which resumes from the row",
+  "detail": "the copy-and-swap run stopped: run public.orders: cutover rolled back: cutover lock retries exhausted after 5 attempts on public.orders: backend 4123 (idle in transaction, transaction open for 1m2s, application \"reporting\", query started 1m1s ago) held a lock on public.orders at every read of the 3s the step waited, the last read included, so the step did not request its lock and no reader or writer queued behind it; any checkpoint row it saved remains and the source stays fenced against writes until the same statement is run again, which resumes from the row",
   "writes_blocked": true,
   "lock_holder": {
     "pid": 4123,
@@ -624,7 +624,7 @@ $ pg-sprite migrate --alter 'ALTER TABLE orders ALTER COLUMN qty TYPE bigint' --
 ```
 
 ```text
-pg-sprite: error: run public.orders: cutover rolled back: cutover lock retries exhausted after 5 attempts on public.orders: one transaction, or several overlapping without a break, held a lock on public.orders for the whole 3s the step waited, and backend 4123 (idle in transaction, transaction open for 1m2s, application "reporting", query started 1m1s ago) still held it when the wait ran out, so the step did not request its lock and no reader or writer queued behind it
+pg-sprite: error: run public.orders: cutover rolled back: cutover lock retries exhausted after 5 attempts on public.orders: backend 4123 (idle in transaction, transaction open for 1m2s, application "reporting", query started 1m1s ago) held a lock on public.orders at every read of the 3s the step waited, the last read included, so the step did not request its lock and no reader or writer queued behind it
 ```
 
 ### Refused: no online rewrite exists (`rewrite-required`) — exit 2

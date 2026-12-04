@@ -343,19 +343,24 @@ func waitOutsideLockQueue(ctx context.Context, pool *pgxpool.Pool, tables []lock
 // attempt queued behind that transaction would hold every later reader and
 // writer of the table behind itself for its lock budget, and a transaction
 // that outlasts the wait is not one the lock budget is there to absorb. The
-// step did not take effect. Once the holder finishes, or is ended, the step
-// runs again unchanged.
+// step did not take effect. Once no transaction holds a conflicting lock on
+// the table, the step runs again unchanged.
 type LingeringHolderError struct {
 	// PID is the backend of the transaction that had held its lock longest
 	// of those still holding one when the wait ran out.
 	PID uint32
 	// Table is the schema-qualified table it holds the lock on.
 	Table string
-	// Watched is how long the wait saw the lock held without a break, by
-	// this transaction or by ones that overlapped it: the whole wait. This
-	// transaction may have held it for only part of that, or for far
-	// longer.
+	// Watched is how long the step waited, and every read of pg_locks in
+	// that time found the lock held, by this transaction or by ones that
+	// overlapped it. This transaction may have held it for only part of
+	// that, or for far longer.
 	Watched time.Duration
+	// Overlapped is set when PID was not seen at the wait's first read:
+	// transactions that overlapped without a break held the table, and PID
+	// is the one holding it at the last read. When it is clear, PID held
+	// the lock at every read.
+	Overlapped bool
 	// State is the backend's pg_stat_activity state, such as "idle in
 	// transaction" or "active", and TransactionAge is how long its
 	// transaction has been open. Both are empty when the role cannot see
@@ -389,12 +394,28 @@ func (e *LingeringHolderError) Error() string {
 	if described := e.describedSession(); len(described) > 0 {
 		backend += " (" + strings.Join(described, ", ") + ")"
 	}
-	msg := fmt.Sprintf("one transaction, or several overlapping without a break, held a lock on %s for the whole %s the step waited, and %s still held it when the wait ran out, so the step did not request its lock and no reader or writer queued behind it",
-		e.Table, e.Watched.Round(time.Second), backend)
+	// Each claim is about the reads that completed: the last one can be cut
+	// off by the deadline, so nothing is known about the table after it.
+	held := fmt.Sprintf("%s held a lock on %s at every read of the %s the step waited, the last read included",
+		backend, e.Table, waitDuration(e.Watched))
+	if e.Overlapped {
+		held = fmt.Sprintf("transactions that overlapped without a break held a lock on %s at every read of the %s the step waited, and %s held it at the last read",
+			e.Table, waitDuration(e.Watched), backend)
+	}
+	msg := held + ", so the step did not request its lock and no reader or writer queued behind it"
 	if e.describeErr != nil {
 		msg += fmt.Sprintf(" (its session could not be described: %v)", e.describeErr)
 	}
 	return msg
+}
+
+// waitDuration prints a wait to the second, or to the millisecond when it
+// is shorter than a second, so a short wait does not print as 0s.
+func waitDuration(d time.Duration) string {
+	if d < time.Second {
+		return d.Round(time.Millisecond).String()
+	}
+	return d.Round(time.Second).String()
 }
 
 // describedSession is what pg_stat_activity showed of the holder's
@@ -454,13 +475,15 @@ func awaitLockQueue(ctx context.Context, pool *pgxpool.Pool, tables []lockedTabl
 	if !outcome.exhausted || outcome.holder.pid == 0 {
 		return nil
 	}
-	// A wait runs out only when every read shared a holder with the read
-	// before it, so the table was held without a break for all of it, though
-	// the holder named may have been there for only the last few reads.
+	// A wait runs out only when every read that completed shared a holder
+	// with the read before it, so the table was held at each of them, though
+	// the holder named may have been there for only the last few. A holder
+	// first seen after the first read is the end of such a chain.
 	lingering := &LingeringHolderError{
-		PID:     uint32(outcome.holder.pid),
-		Table:   outcome.holder.table,
-		Watched: outcome.waited,
+		PID:        uint32(outcome.holder.pid),
+		Table:      outcome.holder.table,
+		Watched:    outcome.waited,
+		Overlapped: outcome.holder.since > 0,
 	}
 	describeHolder(ctx, pool, lingering)
 	return lingering

@@ -154,6 +154,7 @@ func TestAwaitLockQueueReportsTheWholeWaitOnAChainOfOverlappingReaders(t *testin
 	assert.Equal(t, uint32(readers[chainLength-1].pid), lingering.PID, "the holder named is the last reader in the chain")
 	assert.Equal(t, qualifiedName(f.schema, "t"), lingering.Table)
 	assert.Equal(t, limit-lockHolderReadReserve, lingering.Watched, "the table was held without a break for the whole wait")
+	assert.True(t, lingering.Overlapped, "the reader named was not there at the first read")
 	assert.Equal(t, CodeBudgetLockExceeded, lingering.Code())
 }
 

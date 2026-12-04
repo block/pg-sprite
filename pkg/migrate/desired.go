@@ -693,7 +693,7 @@ func createFailureDetail(err error) string {
 	if holderErr, ok := errors.AsType[*executor.LingeringHolderError](err); ok {
 		// The step never requested its lock; the detail names the session
 		// in the way, as lock_holder does.
-		return "the step was not attempted: " + holderErr.Error() + "; it runs unchanged once that transaction ends; Code names the outcome"
+		return "the step was not attempted: " + holderErr.Error() + "; it runs unchanged once no transaction holds a conflicting lock on the table; Code names the outcome"
 	}
 	return "the step's bounded attempt failed and rolled back; Code names the outcome"
 }

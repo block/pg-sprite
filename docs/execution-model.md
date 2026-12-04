@@ -80,13 +80,13 @@ autocommit-each-step has two shapes in the executor:
   backend and table, plus its state (such as `idle in transaction`) and
   transaction age when the role can see that session. No reader or writer
   queues behind it. The verdict names the same session for a machine in
-  `lock_holder` (`pid`, `table`, `held_ns`, and `state`,
+  `lock_holder` (`pid`, `table`, `held_ns`, `overlapped`, and `state`,
   `application_name`, `transaction_age_ns`, `query_age_ns` when the role can
   see it), on a step run as written, a safer sequence's step, a
   desired-state create whose foreign key waited on the table it references
   (there `lock_holder.table` is the referenced table), and a copy-and-swap
   cutover alike; no other verdict carries it. The step
-  runs again unchanged once that transaction ends. It never ends another
+  runs again unchanged once no transaction holds a conflicting lock on the table. It never ends another
   session. A step that
   takes only `SHARE UPDATE EXCLUSIVE` conflicts with no reader or writer,
   so it does not wait. The `CHECK` an online `ATTACH PARTITION` adds and
@@ -396,7 +396,7 @@ concurrently is.
 
 | Code | Permanent | Meaning |
 | --- | --- | --- |
-| `budget-lock-exceeded` | no | The lock was not granted within `lock_timeout`, or a transaction held the table for the whole wait outside the lock queue, so the lock was never requested; nothing executed. A copy-and-swap run whose cutover a reader or writer outlasted stops with it too, its checkpoint row and slot or fence kept for a resume. A copy-and-swap step outside the cutover that waits out the run's `--lock-timeout` (the shadow build, the write fence, a copy, verification, or flush transaction, the old-table drop) is `execution-failed` instead, with the server's `55P03` in the returned error. When a transaction held the table, the verdict's `lock_holder` names it |
+| `budget-lock-exceeded` | no | The lock was not granted within `lock_timeout`, or a transaction, or transactions that overlapped without a break, held the table at every read of the wait outside the lock queue, so the lock was never requested; nothing executed. A copy-and-swap run whose cutover a reader or writer outlasted stops with it too, its checkpoint row and slot or fence kept for a resume. A copy-and-swap step outside the cutover that waits out the run's `--lock-timeout` (the shadow build, the write fence, a copy, verification, or flush transaction, the old-table drop) is `execution-failed` instead, with the server's `55P03` in the returned error. When a transaction held the table, the verdict's `lock_holder` names the one holding it at the last read ([what `held_ns` and `overlapped` measure](schemabot-integration.md#execution-mode-verdicts-and-direct-execution)) |
 | `budget-statement-exceeded` | no | The statement ran past `statement_timeout` and was cancelled |
 | `slot-lag-exceeded` | no | A live copy-and-swap run stopped because its replication slot crossed the slot lag ceiling; the checkpoint row and the slot stay. The failed verdict's `cause` names the measure that crossed: `stream-behind`, `wal-retained`, or `wal-retained-hard-limit` ([replication-slots.md](replication-slots.md#the-slot-lag-ceiling)). Its `slot_lag` object carries `slot`, `retained_bytes`, `unconfirmed_bytes`, `ceiling_bytes`, `suggested_ceiling_bytes`, and `resumable`. Not permanent, but the retry depends on the cause; see below the table |
 | `row-security-plan-changed` | yes | Preview again and review the new ordered SQL before retrying; no target RLS statements ran |
