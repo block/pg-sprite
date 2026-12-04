@@ -378,7 +378,7 @@ func TestReasonAndCauseTokensAreFlat(t *testing.T) {
 		string(CauseParentIndexAdoption), string(CauseParentNotValidForeignKey),
 		string(CauseParentConcurrentIndexDrop),
 		string(CauseCopyAndSwapNotEnabled), string(CauseCopyAndSwapRunStopped),
-		string(CausePartitionedIndexRebuild),
+		string(CausePartitionedIndexRebuild), string(CauseDefaultWriteWindow),
 		string(CauseSlotLagStreamBehind), string(CauseSlotLagWALRetained),
 		string(CauseSlotLagWALRetainedHardLimit),
 		string(CauseChangedForeignKey), string(CauseColumnFirstForeignKey), string(CauseUndeclarableForeignKey),
