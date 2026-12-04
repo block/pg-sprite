@@ -21,6 +21,18 @@ instead of creating and validating one. `executor.AddPartitionedForeignKey` buil
    the locks themselves and each read still cover every partition
    (`TestAddPartitionedForeignKeyParentStepRoundTrips`).
 
+Every statement the build runs is rendered from the requested foreign key. A foreign key with no
+referenced column list (`REFERENCES app.accounts`) references the referenced table's primary key,
+as the server's own statement does, so the build reads the primary key's columns, in key order,
+in the read that resolves the referenced table under its lock, and checks every step against
+them. Its statements still name no referenced columns, so the server takes the primary key's own
+index for every leaf and the parent, as for the statement the operator wrote: a column list would
+let it take any immediate unique index on those columns, an older one first
+(`TestAddPartitionedForeignKeyReferencingThePrimaryKey`). A referenced table with no primary key,
+a deferrable one, or one whose primary key has another number of columns is refused there with
+`partitioned-foreign-key-unsupported-shape`, before any leaf step, as the server refuses each;
+the dry run's catalog admission reads the same.
+
 The derived leaf name is the parent constraint's name, `_p`, and the leaf's OID, cut with a digest
 when it would pass the identifier limit (the partitioned index build's derivation). A rerun reads
 each leaf and resumes: a validated matching foreign key under any name is reused, a `NOT VALID`

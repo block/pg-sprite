@@ -38,9 +38,15 @@ type partitionedFKSpec struct {
 	refSchema  string
 	refTable   string
 	refColumns []string
-	match      string
-	onUpdate   string
-	onDelete   string
+	// refPrimaryKey is set when the statement named no referenced columns
+	// and refColumns were read from the referenced table's primary key.
+	// Every statement is then rendered without a referenced column list, so
+	// the server takes the primary key's index, as it does for the
+	// operator's statement.
+	refPrimaryKey bool
+	match         string
+	onUpdate      string
+	onDelete      string
 	// deleteSetColumns is the column list of an ON DELETE SET NULL or SET
 	// DEFAULT, a subset of columns; empty when there is none.
 	deleteSetColumns  []string
@@ -110,12 +116,27 @@ func fkActionClause(code string) (string, bool) {
 	}
 }
 
-// validate refuses a spec the step cannot act on.
+// validate refuses a spec the step cannot act on: one validateRequested
+// refuses, or one whose referenced columns were never resolved.
 func (s partitionedFKSpec) validate() error {
+	if len(s.refColumns) == 0 {
+		return fmt.Errorf("%w: foreign key %s names no referenced columns, which the build resolves to the primary key's before any step",
+			ErrInvariantViolation, s.name)
+	}
+	return s.validateRequested()
+}
+
+// validateRequested refuses a requested spec the build cannot act on. An
+// empty referenced column list is taken: it references the primary key,
+// whose columns resolveFKTarget reads under the build's lock.
+func (s partitionedFKSpec) validateRequested() error {
 	if s.name == "" {
 		return fmt.Errorf("%w: the foreign key has no name", ErrInvariantViolation)
 	}
-	if len(s.columns) == 0 || len(s.columns) != len(s.refColumns) {
+	if len(s.columns) == 0 {
+		return fmt.Errorf("%w: foreign key %s has no columns", ErrInvariantViolation, s.name)
+	}
+	if len(s.refColumns) > 0 && len(s.columns) != len(s.refColumns) {
 		return fmt.Errorf("%w: foreign key %s has %d columns referencing %d",
 			ErrInvariantViolation, s.name, len(s.columns), len(s.refColumns))
 	}
@@ -194,8 +215,12 @@ func (s partitionedFKSpec) clause() string {
 	if s.initiallyDeferred {
 		initially = "INITIALLY DEFERRED"
 	}
+	refColumns := " (" + quotedColumns(s.refColumns) + ") "
+	if s.refPrimaryKey {
+		refColumns = " "
+	}
 	return "FOREIGN KEY (" + quotedColumns(s.columns) + ") REFERENCES " +
-		pgx.Identifier{s.refSchema, s.refTable}.Sanitize() + " (" + quotedColumns(s.refColumns) + ") " +
+		pgx.Identifier{s.refSchema, s.refTable}.Sanitize() + refColumns +
 		match + " ON UPDATE " + onUpdate + " ON DELETE " + onDelete + " " + deferrable + " " + initially
 }
 

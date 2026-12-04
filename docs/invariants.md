@@ -1938,7 +1938,9 @@ of the requested definition, on the referenced table's OID the build resolved, a
 which is the one the step decided on (`TestEnsureLeafForeignKeyFindsOneThatLandsAfterTheRead`,
 `TestEnsureLeafForeignKeyRefusesASecondThatLandsBeforeTheValidate`). `AddPartitionedForeignKey`
 admits only a named `ADD FOREIGN KEY` on the preflighted partitioned table and renders every
-statement from the admitted columns, referenced table and columns, and rules alone; each leaf
+statement from the admitted columns, referenced table and columns, and rules alone (the
+referenced columns read from the referenced table's primary key under its lock when the statement
+names none, and then left out of every statement as the operator left them out); each leaf
 statement runs under a lock that holds the leaf in the tree, and the `ADD`'s read-back proves the
 referenced table by OID; it refuses a referenced table that is a partition of the target
 (`TestAddPartitionedForeignKeyRefusals/a_referenced_table_that_is_a_partition_of_the_target`);
