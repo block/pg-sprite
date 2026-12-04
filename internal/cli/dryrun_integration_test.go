@@ -728,6 +728,8 @@ func TestMigrateDryRunReportsMissingTableBeforeAdmission(t *testing.T) {
 // alone. The dry run plans it as a metadata-only native statement, and the
 // apply runs it as written: every existing partition keeps its filenode and
 // its tablespace, and a partition created afterwards lands in the new one.
+// The verdict carries the tablespace as partition_default_tablespace, so a
+// caller reading "executed" knows the existing partitions did not move.
 func TestMigrateSetTablespaceOnAPartitionedParentMovesNoPartition(t *testing.T) {
 	testutil.SkipOnSharedServer(t, "creates a tablespace directory on the server's filesystem")
 	url := testutil.StartPostgres(t)
@@ -794,8 +796,12 @@ func TestMigrateSetTablespaceOnAPartitionedParentMovesNoPartition(t *testing.T) 
 	var v verdict.Verdict
 	require.NoError(t, json.Unmarshal([]byte(out.String()), &v))
 	assert.Equal(t, verdict.OutcomeExecuted, v.Outcome, v.Detail)
+	assert.Equal(t, `"`+tablespace+`"`, v.PartitionDefaultTablespace,
+		"the verdict says the tablespace is the default for later partitions, not where the existing ones are")
 
-	assert.Equal(t, before, storage(), "no partition or partition index moved or was rewritten")
+	after := storage()
+	assert.Equal(t, before, after, "no partition or partition index moved or was rewritten")
+	assert.Equal(t, uint32(0), after["events_2024"][1], "an existing partition stays in the database's default tablespace")
 	var parentTablespace, laterTablespace string
 	require.NoError(t, pool.QueryRow(t.Context(), `
 		SELECT t.spcname FROM pg_catalog.pg_class c

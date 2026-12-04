@@ -736,6 +736,16 @@ type Verdict struct {
 	// catalog, so nothing ran. ExecutedSQL is empty, and Detail says the
 	// same for a reader. False for every other verdict.
 	AlreadyNotNull bool `json:"already_not_null,omitempty"`
+	// PartitionDefaultTablespace is set on an executed verdict for a SET
+	// TABLESPACE on a partitioned parent: the tablespace the statement
+	// named, with its identifier quoted, which the parent now records as
+	// the default for partitions created later. The server moved no
+	// existing partition or index, so each stays in the tablespace it was
+	// in; moving one is a SET TABLESPACE on that partition or index.
+	// Detail says the same for a reader. Empty for every other verdict,
+	// including a SET TABLESPACE on a table with a heap of its own, which
+	// moves the table.
+	PartitionDefaultTablespace string `json:"partition_default_tablespace,omitempty"`
 	// ExtensionSchemas is set on a verdict whose run created the table
 	// from a desired file that named extension schemas: the schemas the
 	// create's unqualified names also resolved against, in search order
