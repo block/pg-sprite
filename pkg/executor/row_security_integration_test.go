@@ -19,9 +19,17 @@ import (
 	"github.com/block/pg-sprite/pkg/statement"
 )
 
+// rlsFixture returns a pool on a database of the test's own, and a schema
+// in it holding the documents table with one policy.
+//
+// A row-security run writes catalogs such as pg_depend (its scratch schema,
+// each policy drop) under a short lock budget. On a shared server another
+// session's lock on those catalogs can outlast that budget, and the run would
+// end on it before the change the test exercises. Catalogs are per database,
+// so in a database of its own no other session holds a lock the run waits on.
 func rlsFixture(t *testing.T) (*pgxpool.Pool, string) {
 	t.Helper()
-	pool, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: testutil.StartPostgres(t)})
+	pool, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: testutil.NewDatabase(t, testutil.StartPostgres(t))})
 	require.NoError(t, err)
 	t.Cleanup(pool.Close)
 	schema := testutil.NewSchema(t, pool)
@@ -274,6 +282,11 @@ func TestExecuteRowSecurityUsesOneConnectionAndQuotedNames(t *testing.T) {
 	assert.Zero(t, scratch, "savepoints must not commit scratch objects with the live change")
 }
 
+// A run that outlives its statement budget after its live DDL has started
+// ends as budget-statement-exceeded and rolls every policy change back.
+// The fixture's database of its own means no other session's catalog lock
+// can end the run on its lock budget first, so only the statement budget
+// can end it.
 func TestExecuteRowSecurityDeadlineRollsBackLiveDDL(t *testing.T) {
 	pool, schema := rlsFixture(t)
 	before, err := schemadiff.Introspect(t.Context(), pool, schema, "documents")

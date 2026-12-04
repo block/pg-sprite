@@ -220,6 +220,17 @@ func TestClassifyListsTheCatalogOnlyStepsOfASequence(t *testing.T) {
 			"every step but the VALIDATE")
 	})
 
+	t.Run("SET NOT NULL over a validated check", func(t *testing.T) {
+		f := catalogFacts()
+		f.ValidatedNotNull = map[string]bool{"age": true}
+		d := classifyCatalog(t, "ALTER TABLE s.t ALTER COLUMN age SET NOT NULL", f)
+		assert.True(t, d.ProvenCatalogOnly, "the statement as submitted reads no row")
+		require.Len(t, d.SaferSQL, 4, "the sequence still runs, since the check may be gone by the apply")
+		assert.Contains(t, d.SaferSQL[1], "VALIDATE CONSTRAINT")
+		assert.Equal(t, []string{d.SaferSQL[0], d.SaferSQL[2], d.SaferSQL[3]}, d.CatalogOnlySteps,
+			"every step but the VALIDATE, whatever the proof of the statement as submitted")
+	})
+
 	t.Run("SET NOT NULL with its helper already in place", func(t *testing.T) {
 		f := catalogFacts()
 		f.NotNullHelpers = map[string]bool{"age": true}

@@ -104,7 +104,6 @@ func renderRefusals() []error {
 		ErrUnrenderableUnattachedIndex,
 		ErrUnrenderablePartitionedRowSecurity,
 		ErrUnrenderableRowSecurity,
-		statement.ErrRowSecurityForeignKey,
 	}
 }
 
@@ -152,8 +151,7 @@ type RenderOptions struct {
 	// name (statement.ErrQualifiedName); one from
 	// the table to itself whose referenced columns are unique only through
 	// a standalone index, which the CREATE TABLE would declare before the
-	// index exists (ErrUnrenderableForeignKey); and one on a table rendered
-	// with RowSecurity (statement.ErrRowSecurityForeignKey).
+	// index exists (ErrUnrenderableForeignKey).
 	//
 	// The caller takes on what one table's model cannot show: it renders
 	// every table in Model.IncomingForeignKeys too, so each relationship is

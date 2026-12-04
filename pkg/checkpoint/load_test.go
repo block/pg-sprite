@@ -40,6 +40,7 @@ func TestReadRetryableWidensTheEngineClassifierForServerEndedSessions(t *testing
 		{"admin_shutdown (terminated backend)", &pgconn.PgError{Code: "57P01"}, true},
 		{"crash_shutdown", &pgconn.PgError{Code: "57P02"}, true},
 		{"cannot_connect_now (server in recovery)", &pgconn.PgError{Code: "57P03"}, true},
+		{"connection closed while waiting for the answer", fmt.Errorf("load: %w", pgconn.ErrConnClosed), true},
 		{"database_dropped", &pgconn.PgError{Code: "57P04"}, false},
 		{"query_canceled", &pgconn.PgError{Code: "57014"}, false},
 		{"undefined_table", &pgconn.PgError{Code: "42P01"}, false},

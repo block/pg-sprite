@@ -19,7 +19,7 @@ func TestHostedCLIFailedNotNull(t *testing.T) {
 	before := f.snapshot(t)
 	result := f.cli(t, 1, "migrate", "--alter", "ALTER TABLE "+f.table+" ALTER COLUMN label SET NOT NULL", "--json")
 	assert.Equal(t, "failed", result["outcome"])
-	assert.Equal(t, "execution-failed", result["code"])
+	assert.Equal(t, "data-fault", result["code"])
 	require.Len(t, result["executed_sql"], 1, "the NOT VALID scaffold commits before validation fails")
 	var nulls, scaffolds int
 	require.NoError(t, f.pool.QueryRow(t.Context(), "SELECT count(*) FROM "+f.table+" WHERE label IS NULL").Scan(&nulls))

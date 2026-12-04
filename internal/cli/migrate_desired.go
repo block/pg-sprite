@@ -15,6 +15,7 @@ import (
 
 	"github.com/block/pg-sprite/pkg/dbconn"
 	"github.com/block/pg-sprite/pkg/diffplan"
+	"github.com/block/pg-sprite/pkg/executor"
 	"github.com/block/pg-sprite/pkg/migrate"
 	"github.com/block/pg-sprite/pkg/plan"
 	"github.com/block/pg-sprite/pkg/planner"
@@ -92,7 +93,9 @@ func (c *MigrateCmd) previewDesiredPlan(report plan.Report) (preview plan.Report
 // before anything executes, and then a copy-and-swap run stopped on the
 // table, which the plan's first statement meets; the dry run prints any such
 // refusal or stop as the run's result, and refuses an empty plan over a
-// stopped run as the run does. Every other plan is previewed by
+// stopped run as the run does. A plan whose first statement is the stopped
+// run's own is previewed with that statement marked as the resume the run
+// makes (markDesiredResume). Every other plan is previewed by
 // writeDesiredPreview, which reports plan admission's refusals as the run
 // would.
 func (c *MigrateCmd) previewDesired(ctx context.Context, pool *pgxpool.Pool, out io.Writer, report plan.Report) error {
@@ -147,8 +150,54 @@ func (c *MigrateCmd) previewDesired(ctx context.Context, pool *pgxpool.Pool, out
 		if refused {
 			return c.finishDesired(out, refusal, nil)
 		}
+		// The stopped statement the run resumes is planned as the resume,
+		// as the imperative dry run plans it.
+		if report, err = markDesiredResume(ctx, pool, report); err != nil {
+			return err
+		}
 	}
 	return c.writeDesiredPreview(out, report, preflighted)
+}
+
+// markDesiredResume marks the plan's first statement with the resume the
+// run makes when it is the statement of a copy-and-swap run stopped on the
+// plan's table: the run hands it back to copy-and-swap whatever it routes
+// to against the table's current shape, as the imperative run does, so the
+// statement carries the copy-and-swap route and backend and the stopped
+// phase. Desired-state execution takes no restart acknowledgement, so the
+// resume is never lifted. The fingerprint stays the derived plan's, the
+// one the run recomputes and pins, and the marked plan must still hash to
+// it: a first statement the router did not already route to copy-and-swap
+// would change it, and is an invariant violation. The caller's statements,
+// and the first statement's decisions, are copied before they change.
+func markDesiredResume(ctx context.Context, pool *pgxpool.Pool, report plan.Report) (plan.Report, error) {
+	first, err := statement.ParseOne(report.Statements[0].SQL)
+	if err != nil {
+		return report, fmt.Errorf("parse planned statement 1 for a stopped copy-and-swap run: %w", err)
+	}
+	resume, resumes, err := migrate.ResumesStoppedRun(ctx, pool, first, report.Schema, report.Table, migrate.Options{})
+	if err != nil {
+		return report, err
+	}
+	if !resumes {
+		return report, nil
+	}
+	return resumeDesiredPlan(report, resume)
+}
+
+// resumeDesiredPlan marks report's first statement with resume, as
+// markDesiredResume describes, on copies of what it changes.
+func resumeDesiredPlan(report plan.Report, resume plan.Resume) (plan.Report, error) {
+	report.Statements = slices.Clone(report.Statements)
+	report.Statements[0].Decisions = slices.Clone(report.Statements[0].Decisions)
+	if err := plan.ResumeStoppedRun(&report, resume); err != nil {
+		return report, err
+	}
+	if report.ComputeFingerprint() != report.Fingerprint {
+		return report, fmt.Errorf("%w: the resume of planned statement 1 changed what the plan's fingerprint covers",
+			executor.ErrInvariantViolation)
+	}
+	return report, nil
 }
 
 // writeDesiredPreview prints a desired-state dry run's plan and, for a
@@ -267,12 +316,10 @@ func (c *MigrateCmd) runDesired(ctx context.Context, out io.Writer) error {
 		return c.runDesiredEnumType(ctx, out, enumType)
 	}
 	if rowSecurity, ok := file.RowSecurity(); ok {
-		if err := refuseForeignKeySchemas(c.ForeignKeySchema, "a file that declares row security, which may not declare a foreign key"); err != nil {
-			return err
-		}
 		if rowSecurity, err = rowSecurity.WithExtensionSchemas(c.ExtensionSchema...); err != nil {
 			return fmt.Errorf("--extension-schema: %w", err)
 		}
+		rowSecurity = rowSecurity.WithForeignKeySchemas(c.ForeignKeySchema...)
 		return c.runDesiredRowSecurity(ctx, out, rowSecurity)
 	}
 	desired, ok := file.Schema()

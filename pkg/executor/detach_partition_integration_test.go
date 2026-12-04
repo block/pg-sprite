@@ -123,6 +123,72 @@ func detachFixture(t *testing.T) (*pgxpool.Pool, string) {
 	return pool, schema
 }
 
+// A DETACH PARTITION ... FINALIZE, the step a dry run plans for a partition
+// left detach-pending, is not a step RunSequence runs: it would run as a
+// brief step rather than as the detach. Here a concurrent detach of
+// events_2024, cancelled while another session reads events, leaves the
+// partition detach-pending. A sequence that adds a column and then carries
+// the FINALIZE is refused at admission, before its first step, so the
+// column is never added and the partition stays pending. Running the
+// concurrent detach that started it again, as the refusal says, finishes
+// the detach: TestRunSequenceReportsTheFinalizeThatEndedItsOwnInterruptedDetach
+// pins the same finish within one step's retry.
+func TestRunSequenceRefusesADetachFinalizeBeforeAnythingRuns(t *testing.T) {
+	pool, schema := detachFixture(t)
+	pt := mustPreflight(t, pool, schema, "events")
+	detach := fmt.Sprintf("ALTER TABLE %[1]s.events DETACH PARTITION %[1]s.events_2024 CONCURRENTLY", schema)
+
+	reader, err := pool.Begin(t.Context())
+	require.NoError(t, err)
+	_, err = reader.Exec(t.Context(), fmt.Sprintf("SELECT count(*) FROM %s.events", schema))
+	require.NoError(t, err)
+	conn, err := pool.Acquire(t.Context())
+	require.NoError(t, err)
+	_, err = conn.Exec(t.Context(), "SET statement_timeout = '700ms'")
+	require.NoError(t, err)
+	_, err = conn.Exec(t.Context(), detach)
+	require.Error(t, err, "the detach waits on the reader and is cancelled")
+	_, err = conn.Exec(t.Context(), "RESET statement_timeout")
+	require.NoError(t, err)
+	conn.Release()
+	require.NoError(t, reader.Rollback(t.Context()))
+	require.Equal(t, "pending", partitionState(t, pool, schema), "the cancelled detach left the partition detach-pending")
+
+	rep, err := executor.RunSequence(t.Context(), pool, pt, []string{
+		fmt.Sprintf("ALTER TABLE %s.events ADD COLUMN note text", schema),
+		fmt.Sprintf("ALTER TABLE %[1]s.events DETACH PARTITION %[1]s.events_2024 FINALIZE", schema),
+	}, runBudget, executor.RetryPolicy{MaxAttempts: 1})
+	require.ErrorIs(t, err, executor.ErrUnsupportedSequenceStep)
+	assert.Equal(t, executor.CodeUnsupportedSequenceStep, executor.OutcomeCode(err))
+	assert.Empty(t, rep.Steps, "no step ran")
+	var noteAdded bool
+	require.NoError(t, pool.QueryRow(t.Context(), `
+		SELECT EXISTS (SELECT 1 FROM pg_attribute
+		                WHERE attrelid = (quote_ident($1) || '.events')::regclass
+		                  AND attname = 'note')`, schema).Scan(&noteAdded))
+	assert.False(t, noteAdded, "the step before the FINALIZE did not run")
+	assert.Equal(t, "pending", partitionState(t, pool, schema), "the refusal left the pending detach as it was")
+
+	rep, err = executor.RunSequence(t.Context(), pool, pt, []string{detach}, runBudget, executor.RetryPolicy{MaxAttempts: 1})
+	require.NoError(t, err)
+	require.Len(t, rep.Steps, 1)
+	assert.True(t, rep.Steps[0].FinishedPendingDetach, "the concurrent detach finished the pending one")
+	assert.Equal(t, "detached", partitionState(t, pool, schema))
+}
+
+// partitionState reads events_2024's link to events: attached, pending (a
+// concurrent detach left unfinished), or detached.
+func partitionState(t *testing.T, pool *pgxpool.Pool, schema string) string {
+	t.Helper()
+	var state string
+	require.NoError(t, pool.QueryRow(t.Context(), `
+		SELECT COALESCE((SELECT CASE WHEN inhdetachpending THEN 'pending' ELSE 'attached' END
+		                 FROM pg_inherits
+		                 WHERE inhrelid = (quote_ident($1) || '.events_2024')::regclass), 'detached')`,
+		schema).Scan(&state))
+	return state
+}
+
 // A table that was never a partition of events but carries the name the
 // detach names and exactly the columns of events looks, in the catalog,
 // like a partition an earlier run detached: PostgreSQL keeps no record of a
