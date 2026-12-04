@@ -39,7 +39,9 @@ type RunOptions struct {
 	Checksum checksum.Options
 	// Cutover bounds the swap and its ACCESS EXCLUSIVE acquisition, and,
 	// in a live run, the wait outside the lock queue before the capture
-	// ends, which lasts at most as long as its attempts and backoffs.
+	// ends, which lasts at most as long as its attempts and backoffs. Its
+	// Clock and Sleep also time Discard's wait outside the lock queue
+	// before the write fence removal, which Shadow's lock timeout bounds.
 	Cutover CutoverOptions
 	// Applier bounds each flush of captured changes into the shadow, and
 	// the drain the swap runs under its lock.
@@ -443,7 +445,13 @@ func NewRunner(cfg dbconn.Config, store *checkpoint.Store, opts RunOptions) (*Ru
 // or the shadow changed under it (cutover-schema-drift,
 // cutover-fidelity-drift) cannot go on either, and returns the refusal
 // with a *StandingRunError beside it naming the shadow, the fence or the
-// slot, and the row it leaves for a restart or Runner.Discard. A run that stopped on a data fault (IsDataFault)
+// slot, and the row it leaves for a restart or Runner.Discard. A resume
+// refused because the shadow under its name changed (resume-row-mismatch),
+// or because its slot is held or already over the slot lag ceiling
+// (resume-slot-held, resume-slot-backlog), and a run or a resume refused
+// because the catalog changed under its conversions
+// (copy-conversion-drift), carry the same, though the last three go on
+// once their cause is acted on. A run that stopped on a data fault (IsDataFault)
 // — the server rejecting the rows as the statement would shape them, in
 // the copy, the stream's apply, or the swap's drain — is the one stop the Runner does not leave to resume,
 // since every resume would meet the same rows: it is discarded whole

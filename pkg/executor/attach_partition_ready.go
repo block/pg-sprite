@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 
 	"github.com/jackc/pgx/v5"
@@ -151,13 +152,17 @@ func (f attachTableFacts) requireReady(table string) error {
 // pairAttachForeignKeys returns, for each foreign key of the parent in
 // order, the OID of the table's foreign key the attach adopts for it, or 0
 // when the attach would create and validate one. The attach adopts a foreign
-// key of the same definition (catalogFK.isRequested) attached to no other
-// parent's, one per foreign key of the parent. The table's foreign key must
-// also be validated: before PostgreSQL 18 the attach adopts only a
-// validated one, and from 18 it validates a NOT VALID one under its locks.
+// key of the same definition attached to no other parent's, one per foreign
+// key of the parent; the ON DELETE column list must match too, or the
+// adopted foreign key clears other columns than the parent's. The table's
+// foreign key must also be validated: before PostgreSQL 18 the attach
+// adopts only a validated one, and from 18 it validates a NOT VALID one
+// under its locks.
 // The order the server tries the table's foreign keys in is not the OID
-// order, so a NOT VALID one of the definition among them is 0 even beside a
-// validated one.
+// order, and it does not compare the ON DELETE column list when it picks
+// one, so a candidate of the definition that is NOT VALID or has another
+// list makes the pairing 0 even beside a validated one with the right list.
+// A parent's list that names a column outside its key is 0 as well.
 func pairAttachForeignKeys(parent []catalogFK, keys [][]int16, table []catalogFK) []uint32 {
 	paired := make([]uint32, len(parent))
 	taken := map[uint32]bool{}
@@ -165,12 +170,16 @@ func pairAttachForeignKeys(parent []catalogFK, keys [][]int16, table []catalogFK
 		spec := partitionedFKSpec{match: p.match, onUpdate: p.onUpdate, onDelete: p.onDelete,
 			deferrable: p.deferrable, initiallyDeferred: p.initiallyDeferred}
 		ref := fkReference{oid: p.refOID, attnums: p.refKey}
+		deleteSet, ok := tableDeleteSetColumns(p, keys[i])
+		if !ok {
+			continue
+		}
 		var pick uint32
 		for _, k := range table {
-			if !attachMayAdopt(k, taken, spec, keys[i], ref) {
+			if !attachCandidate(k, taken, spec, keys[i], ref) {
 				continue
 			}
-			if !k.validated {
+			if !k.validated || !sameColumnSet(k.deleteSetColumns, deleteSet) {
 				pick = 0
 				break
 			}
@@ -186,18 +195,36 @@ func pairAttachForeignKeys(parent []catalogFK, keys [][]int16, table []catalogFK
 	return paired
 }
 
-// attachMayAdopt reports whether the attach may adopt the table's foreign
-// key k for a foreign key of the parent: k is not adopted for another of the
-// parent's, is attached to no parent's, and has the same definition, its
-// columns numbered as the table numbers them (key).
-func attachMayAdopt(k catalogFK, taken map[uint32]bool, spec partitionedFKSpec, key []int16, ref fkReference) bool {
+// attachCandidate reports whether the server may pick the table's foreign
+// key k when it attaches a foreign key of the parent: k is not adopted for
+// another of the parent's, is attached to no parent's, and has the same
+// definition, its columns numbered as the table numbers them (key). Like the
+// server, it does not compare the ON DELETE column list or validation.
+func attachCandidate(k catalogFK, taken map[uint32]bool, spec partitionedFKSpec, key []int16, ref fkReference) bool {
 	if taken[k.oid] {
 		return false
 	}
 	if k.parentOID != 0 {
 		return false
 	}
-	return k.isRequested(spec, key, ref)
+	return k.sameDefinition(spec, key, ref)
+}
+
+// tableDeleteSetColumns numbers the parent foreign key p's ON DELETE column
+// list as the table numbers its columns: each listed column is the one at
+// the same position in the table's foreign key columns (key) as in p's. It
+// reports false when the list names a column outside p's key, which the
+// server refuses when it creates the foreign key.
+func tableDeleteSetColumns(p catalogFK, key []int16) ([]int16, bool) {
+	out := make([]int16, 0, len(p.deleteSetColumns))
+	for _, attnum := range p.deleteSetColumns {
+		pos := slices.Index(p.key, attnum)
+		if pos < 0 {
+			return nil, false
+		}
+		out = append(out, key[pos])
+	}
+	return out, true
 }
 
 // attachForeignKeyLockedTables lists the tables the ATTACH takes SHARE ROW

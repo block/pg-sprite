@@ -94,6 +94,20 @@ func TestAdmitDestructive(t *testing.T) {
 	})
 }
 
+// The acknowledgement half alone names the table as AdmitDestructive does:
+// an unqualified statement resolves to the schema its table resolved to,
+// and the check needs that schema.
+func TestAdmitAllowDestructiveAck(t *testing.T) {
+	st, _ := routeOne(t, "ALTER TABLE app.orders DROP COLUMN note")
+	require.NoError(t, AdmitAllowDestructiveAck(st, "", "app.orders"))
+	require.ErrorIs(t, AdmitAllowDestructiveAck(st, "app", "public.orders"), ErrAllowDestructiveMismatch)
+
+	bare, _ := routeOne(t, "ALTER TABLE orders DROP COLUMN note")
+	require.NoError(t, AdmitAllowDestructiveAck(bare, "app", "app.orders"))
+	require.ErrorIs(t, AdmitAllowDestructiveAck(bare, "public", "app.orders"), ErrAllowDestructiveMismatch)
+	require.ErrorIs(t, AdmitAllowDestructiveAck(bare, "", "app.orders"), errAdmissionSchemaUnknown)
+}
+
 // A planner refusal runs nothing and no acknowledgement lifts it, so the
 // destructive gate leaves it alone and it keeps its own reason.
 func TestDestructiveGateLeavesPlannerRefusalsAlone(t *testing.T) {

@@ -1,6 +1,7 @@
 package migrate
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -147,7 +148,9 @@ func TestRunRefusesToResumeAStoppedRunWhoseSourceWasRecreated(t *testing.T) {
 // The source is as the run left it, so nothing outside the engine's own
 // relations explains the difference: the row no longer describes the
 // shadow under its name, and running the retype again is refused as
-// resume-row-mismatch, an invariant violation, with nothing written.
+// resume-row-mismatch, an invariant violation, with nothing written. The
+// shadow under its name is still the run's, so the detail names it, the
+// fence, and the row as what the run leaves, and the two commands past it.
 func TestRunRefusesToResumeAStoppedRunWhoseShadowChangedByHand(t *testing.T) {
 	f := newCopySwapFixture(t)
 	f.createOrders(t)
@@ -162,6 +165,14 @@ func TestRunRefusesToResumeAStoppedRunWhoseShadowChangedByHand(t *testing.T) {
 	assert.Equal(t, verdict.OutcomeRefused, v.Outcome, "%s: %s", v.Reason, v.Detail)
 	assert.Equal(t, verdict.ClassInvariantViolation, v.Class)
 	assert.Equal(t, verdict.Cause(schemachange.CauseResumeRowMismatch), v.Cause)
+	assert.True(t, v.WritesBlocked, "the stopped run's fence still stands")
+	assert.Contains(t, v.Detail, "shadow table "+f.schema+"."+shadow)
+	assert.Contains(t, v.Detail, "the write fence on "+f.schema+".orders")
+	assert.Contains(t, v.Detail, "--restart "+f.schema+".orders")
+	assert.Contains(t, v.Detail, "pg-sprite discard "+f.schema+".orders")
+	assert.NotContains(t, v.Detail, "RunOptions", "the detail names the CLI's commands, not the library's options")
+	assert.True(t, strings.HasSuffix(v.Detail, "the source stays fenced against writes until the run is started over or discarded"),
+		"a changed shadow offers no resume: %s", v.Detail)
 	assert.Equal(t, checkpoint.PhaseVerifying, f.inspectRow(t).Phase, "the refusal wrote nothing")
 	assert.Equal(t, "integer", f.columnType(t, "orders", "qty"), "nothing was executed")
 }

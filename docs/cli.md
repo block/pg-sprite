@@ -316,6 +316,22 @@ cannot apply here. The other acknowledgements work the same way:
   `--allow-destructive` too, all naming the desired file's table.
 
   See [lock-budgeted-passthrough.md](lock-budgeted-passthrough.md).
+- `--accept-default-write-window SCHEMA.TABLE` lets an
+  `ATTACH PARTITION ... FOR VALUES` run online on a table that has a `DEFAULT`
+  partition. To spare the attach a scan of the `DEFAULT` partition, the run
+  adds a `CHECK` to it that excludes the new bound, so from then until the
+  attach commits, a write the table routes there inside the new bound fails
+  with SQLSTATE `23514`. The window lasts as long as that `CHECK`'s validation
+  scans the `DEFAULT` partition, up to `--validate-timeout`, and then the
+  attach. A plain stop takes the `CHECK` off again; a run killed without that
+  chance (SIGKILL, a lost host) leaves it, and the window, until the same
+  statement is run again. Name the partitioned table, not the partition being
+  attached. With `--dry-run`, the dry run plans the attach as the accepted run
+  takes it; without the flag, it ends in the same refusal as the run, exit 2.
+  The dry run of an attach also ends in the run's refusal for a table the run
+  refuses (missing, not a plain table, or already a child of another table)
+  and for a bound it cannot prove. It cannot be combined with `--force` or
+  `--desired`.
 
 ## Rewrite a table online
 
@@ -832,13 +848,16 @@ A database where no copy-and-swap run ever ran has no checkpoint table, and
 `status` reports no runs. A role that may not read
 `pgsprite.pgsprite_checkpoint`, or a table an older pg-sprite created that no
 run of this version has upgraded, makes the runs unknown: `status` says so in
-place of the list, never that there are none.
+place of the list, never that there are none. A role that may read the table
+but has no `USAGE` on one run's schema still gets every run; that run's fence
+line reads `write fence: unknown (permission denied on schema X)`, since
+whether the fence refuses writes is read by the table's name.
 
 `--json` prints the [status report](#status-report).
 
 #### Status report
 
-`status --json` prints one object, `format_version` 1. A consumer must reject a
+`status --json` prints one object, `format_version` 2. A consumer must reject a
 version it does not know; the version is bumped whenever a field is added,
 removed, or changes meaning. Releases before the report was versioned printed
 the session list as a bare top-level array; that list is now the `sessions`
@@ -846,7 +865,7 @@ field, so a consumer that decoded the array decodes this object instead.
 
 | Field | Meaning |
 |---|---|
-| `format_version` | The report's shape, 1 |
+| `format_version` | The report's shape, 2 |
 | `sessions` | The live pg-sprite sessions on the connected database: `pid`, `state`, `wait_event`, `running_for`, and the first 80 characters of `query` |
 | `checkpoint_table` | `present` when the runs were read; `absent` when the database has no checkpoint table, so no run ever saved one; `permission-denied`, `older-engine`, or `standby` (the server is in recovery, so whether a run is going is known only on the primary) when the runs could not be read, and `stopped_runs` is empty without meaning there are none |
 | `stopped_runs` | Every copy-and-swap run with a checkpoint row in a non-terminal phase, in table order, with the fields below; a run in progress is included with `running` true |
@@ -858,9 +877,10 @@ field, so a consumer that decoded the array decodes this object instead.
 | `stopped_runs[].running_pid` | That session's backend pid, `0` when `running` is false |
 | `stopped_runs[].slot` | The replication slot the row names, `null` for a run that decodes no WAL: `name`; `exists`, false when no logical slot of the name is in this database, so a resume makes a new one and reconciles; `active`; `wal_status`; `retained_bytes`, the WAL it keeps, `null` when it does not exist or has no restart position, as a slot with `wal_status` `lost` does |
 | `stopped_runs[].write_fence` | True when the table carries a trigger of the write fence's name, whatever its enablement: what `discard` takes off. It does not say the fence refuses writes; `write_fence_standing` does |
-| `stopped_runs[].write_fence_standing` | The `writes_blocked` of a `migrate` verdict on the same table, under the name that pairs it with `write_fence` (`schemachange.WriteFenceStands`). True when the run's write fence refuses application writes: the fence is on the table, enabled `ALWAYS` as the run installed it or for origin sessions, and of the fence's shape. For a row in phase `cutover` the fence on the retained source counts too, so this can be true while `write_fence` is false; the table under the source's name is then the swapped-in one, which takes writes, and the fence refuses writes to the retained source only |
+| `stopped_runs[].write_fence_standing` | The `writes_blocked` of a `migrate` verdict on the same table, under the name that pairs it with `write_fence` (`schemachange.WriteFenceStands`). True when the run's write fence refuses application writes: the fence is on the table, enabled `ALWAYS` as the run installed it or for origin sessions, and of the fence's shape. For a row in phase `cutover` the fence on the retained source counts too, so this can be true while `write_fence` is false; the table under the source's name is then the swapped-in one, which takes writes, and the fence refuses writes to the retained source only. `null` when it could not be read, and `write_fence_standing_unknown` then says why. Before version 2 the field was always a boolean |
+| `stopped_runs[].write_fence_standing_unknown` | Why `write_fence_standing` is `null`, and `null` when it was read: `permission-denied` when the role has no `USAGE` on the table's schema, which reading the fence by the table's name needs. A later version may add reasons; treat one you do not recognize as unknown too |
 
-A fence state `status` cannot read fails the command with no report, so `false` in `write_fence` or `write_fence_standing` always means the fence was read and found absent or not refusing writes.
+`write_fence` is read from the system catalogs, which every role may read, so it is always known. `write_fence_standing` resolves the table by name, which needs `USAGE` on its schema: a role without it gets that run's `write_fence_standing` as `null` with `write_fence_standing_unknown` `permission-denied`, and the rest of the report as usual. A run with no fence trigger on the table, outside phase `cutover`, is known not to refuse writes from `write_fence` alone, so it reports `false` without that read. Any other fence state `status` cannot read fails the command with no report, so `false` in `write_fence` or `write_fence_standing` always means the fence was read and found absent or not refusing writes. Treat `null` as "writes may or may not be refused", never as `false`; `write_fence` still says whether a fence trigger is on the table. For a `cutover` row with `null` and `write_fence` false, the fence may stand on the retained source, so the text report's resume line names `--block-writes` as needed only if the run blocked writes.
 
 Both lists are always arrays, never `null`.
 
@@ -1068,18 +1088,33 @@ connected then is ended as
 [Free the WAL](replication-slots.md#free-the-wal-resume-drop-the-slot-or-start-over) says.
 
 Dropping the shadow and taking the fence off each take an `ACCESS EXCLUSIVE`
-lock, which waits behind any reader or writer of that table, and the
-application's queries queue behind the wait. `--lock-timeout` (3s) bounds each
-such wait, the shadow drop of a run whose table is gone included, and must be
-shorter than the drops' 30s `statement_timeout`. It is the same flag as a
-copy-and-swap run's ([lock budget](copy-and-swap.md#lock-budget)), but the
-discard does not first wait outside the lock queue for a holder to leave, as the
-run's cutover does: the drop requests its lock at once, so the table's queries
-queue for as long as the budget lasts, and a larger `--lock-timeout` queues them
-longer. Keep it short on a busy table and run `discard` again instead. A drop
-that waits it out stops the discard with the server's lock-timeout error (SQLSTATE `55P03`) in `detail`: `stopped`
-with exit 1 when something was already dropped, a plain error with no report
-when nothing was. Run `discard` again once the long reader has finished.
+lock. `--lock-timeout` (3s) bounds each request, the shadow drop of a run whose table
+is gone included, and must be shorter than the drops' 30s `statement_timeout`.
+It is the same flag as a copy-and-swap run's
+([lock budget](copy-and-swap.md#lock-budget)). Taking the fence off locks the
+table itself, so, as the run's cutover does, the discard first waits outside
+the lock queue, for up to `--lock-timeout`, while a reader or writer holds the
+table, and requests the lock only once it has gone: the application's queries
+do not queue behind a request waiting on a reader the wait saw, and a larger
+`--lock-timeout` only lets the discard wait longer for it. The discard prints
+nothing while it waits, so it can pause for up to `--lock-timeout` before it
+reports. The wait does not cover a session holding a stronger lock, such as a
+`VACUUM` or a concurrent index build, or a reader that arrives after its last
+look: the fence's lock request then waits behind that session for up to
+`--lock-timeout` and the discard stops with the server's lock-timeout error
+(SQLSTATE `55P03`), the fence and the row standing. A reader or writer that
+outlasts the wait stops the discard before the lock is requested, with the
+fence and the row still standing: `stopped` with exit 1, `cause` empty, and
+the session named in `detail`; a library caller reads the same stop as
+`budget-lock-exceeded` through `executor.OutcomeCode`. The first such stop
+drops the shadow before it waits; a second one, while the same reader still
+holds the table, finds no shadow, drops nothing, and leaves the fence and the
+row as they were. Dropping the shadow locks only the
+shadow, which no application reads, so it requests its lock at once; a session
+still reading the shadow past the budget stops the discard with the server's
+lock-timeout error (SQLSTATE `55P03`) in a plain error with no report, since
+nothing was dropped. Either way, run `discard` again once the long reader has
+finished.
 
 It is refused, with exit 2 and nothing dropped, when:
 
@@ -1226,7 +1261,7 @@ and row, checksum, and catch-up counters directly; that snapshot is the
 $ pg-sprite migrate --dry-run --json --alter "ALTER TABLE orders ADD COLUMN ref text UNIQUE" > plan.json; echo $?
 2
 $ jq -c '{format_version, table, disposition}' plan.json
-{"format_version": 49,"table":"orders","disposition":"rewrite-required"}
+{"format_version": 52,"table":"orders","disposition":"rewrite-required"}
 ```
 
 The exit code answers the question a pipeline asks first, without parsing

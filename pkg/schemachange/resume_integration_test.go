@@ -24,14 +24,17 @@ import (
 // and the route's own slot while another backend holds it.
 
 // holdSlot opens a second replication connection and starts streaming from
-// the slot, which is what makes a slot active: the walsender holds it until
-// the connection closes. The returned closer releases it.
-func (f reconcileFixture) holdSlot(t *testing.T, slot *decode.Slot) func() {
+// the slot named name, at from, which is what makes a slot active: the
+// walsender holds it until the connection closes. It reads nothing and
+// confirms nothing, so the slot keeps the position its run left. The
+// publication is the one of the same name, as the route derives both. The
+// returned closer releases it.
+func (f reconcileFixture) holdSlot(t *testing.T, name string, from decode.LSN) func() {
 	t.Helper()
 	holder, err := dbconn.ConnectReplication(t.Context(), f.cfg)
 	require.NoError(t, err)
-	publication := "'" + strings.ReplaceAll(slot.Name(), "'", "''") + "'"
-	err = pglogrepl.StartReplication(t.Context(), holder, slot.Name(), pglogrepl.LSN(slot.ConsistentPoint()),
+	publication := "'" + strings.ReplaceAll(name, "'", "''") + "'"
+	err = pglogrepl.StartReplication(t.Context(), holder, name, pglogrepl.LSN(from),
 		pglogrepl.StartReplicationOptions{
 			Mode:       pglogrepl.LogicalReplication,
 			PluginArgs: []string{"proto_version '1'", "publication_names " + publication},
@@ -39,7 +42,7 @@ func (f reconcileFixture) holdSlot(t *testing.T, slot *decode.Slot) func() {
 	require.NoError(t, err)
 	const slotHeld = 10 * time.Second
 	require.EventuallyWithT(t, func(collect *assert.CollectT) {
-		status, found, err := decode.InspectSlot(t.Context(), f.pool, slot.Name())
+		status, found, err := decode.InspectSlot(t.Context(), f.pool, name)
 		if !assert.NoError(collect, err) || !assert.True(collect, found) {
 			return
 		}
@@ -127,7 +130,7 @@ func TestInspectResumeRefusesTheSlotWhileAnotherBackendHoldsIt(t *testing.T) {
 	})
 	shadow := f.buildShadow(t)
 	cp := f.row(shadow, checkpoint.PhaseCatchingUp, copier.NewWatermark(math.MaxInt64), slot.Name(), slot.ConsistentPoint())
-	release := f.holdSlot(t, slot)
+	release := f.holdSlot(t, slot.Name(), slot.ConsistentPoint())
 
 	_, err = schemachange.InspectResume(t.Context(), f.pool, f.target, cp)
 	assert.Equal(t, schemachange.CauseResumeSlotHeld, schemachange.RefusalCauseOf(err))

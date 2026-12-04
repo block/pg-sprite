@@ -1,0 +1,211 @@
+package migrate
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/block/pg-sprite/pkg/executor"
+	"github.com/block/pg-sprite/pkg/preflight"
+	"github.com/block/pg-sprite/pkg/statement"
+	"github.com/block/pg-sprite/pkg/verdict"
+)
+
+// ErrCreatePartitionAcknowledgement means an acknowledgement was given for
+// a CREATE TABLE ... PARTITION OF, which runs only as the online create of
+// a partition: it never runs through copy-and-swap, discards nothing, and
+// has no blocking form to force. Nothing has executed.
+var ErrCreatePartitionAcknowledgement = errors.New("the acknowledgement does not apply to the online create of a partition")
+
+// gateCreatePartition is the statement-type gate for a CREATE TABLE. A bare
+// CREATE TABLE schema.name PARTITION OF parent FOR VALUES ... proceeds, to
+// run as the online create of a partition. A PARTITION OF in another form
+// is a capability boundary that names the clause the online create does not
+// take, and so is an unqualified partition name: PostgreSQL creates it in
+// the session's first schema on the search_path, which the operator's
+// session and pg-sprite's need not share. Any other CREATE TABLE is not a
+// partition, and handled is false.
+func gateCreatePartition(st statement.Statement) (v verdict.Verdict, refused, handled bool) {
+	created, ok, err := statement.CreatedPartition(st.SQL())
+	if errors.Is(err, statement.ErrCreatePartitionShape) {
+		return verdict.Verdict{
+			Statement: st.SQL(),
+			Detail: fmt.Sprintf("%v; pg-sprite creates a partition online only from that form, so create the table with LIKE the parent "+
+				"and run ALTER TABLE ... ATTACH PARTITION, or run this statement directly against the database", err),
+		}.WithRefusal(verdict.CapabilityBoundary(verdict.ReasonUnsupportedStatement)), true, true
+	}
+	if err != nil {
+		// The statement parsed once already; a CREATE the reader cannot
+		// take keeps the gate's refusal of a CREATE TABLE.
+		return verdict.Verdict{}, false, false
+	}
+	if ok && created.Attach.Schema == "" {
+		return verdict.Verdict{
+			Statement: st.SQL(),
+			Detail: fmt.Sprintf("the partition %s is not schema-qualified, and PostgreSQL would create it in the first schema of the session's "+
+				"search_path, which need not be the one pg-sprite creates it in; qualify the name with the schema it belongs in", created.Attach.Name),
+		}.WithRefusal(verdict.CapabilityBoundary(verdict.ReasonUnsupportedStatement)), true, true
+	}
+	return verdict.Verdict{}, false, ok
+}
+
+// CreatePartitionDryRunVerdict is the dry run's verdict for a CREATE TABLE
+// ... PARTITION OF the gate admitted: the dry run does not plan the online
+// create of a partition, so it refuses rather than report a plan the run
+// would not follow. Nothing is read or run.
+func CreatePartitionDryRunVerdict(st statement.Statement) verdict.Verdict {
+	return verdict.Verdict{
+		Statement: st.SQL(),
+		Detail: "the dry run does not plan the online create of a partition yet; running the statement without --dry-run " +
+			"creates the table standalone and attaches it online",
+	}.WithRefusal(verdict.CapabilityBoundary(verdict.ReasonUnsupportedStatement))
+}
+
+// onlineCreatePartition runs a bare CREATE TABLE name PARTITION OF parent
+// FOR VALUES ... as the online create of a partition and ends in one
+// verdict, whose table is the partitioned parent. As written the statement
+// takes ACCESS EXCLUSIVE on the parent and queues behind every reader of
+// the tree; the online create makes the table standalone and runs the
+// online attach of it with the statement's own bound
+// (executor.CreatePartitionOnline), so the parent is never locked against
+// reads or writes.
+//
+// The parent must be schema-qualified, as the online attach's is, and so
+// must the new table (gateCreatePartition). The connected role needs the
+// index-build tier on the parent, since the attach builds the parent's
+// indexes on the new table, and the right to create in the new table's
+// schema. A
+// copy-and-swap run stopped on a table of the new partition's name refuses
+// it; none can stand on the parent, since copy-and-swap refuses a
+// partitioned table.
+//
+// The refusals are the online attach's (onlineAttachRefusal), each decided
+// before anything is created or given to the table. Every other stop is a
+// failed verdict: what the earlier steps made stays, and running the same
+// statement again resumes.
+func onlineCreatePartition(ctx context.Context, pool *pgxpool.Pool, st statement.Statement, opts Options, step int, logger *slog.Logger) (verdict.Verdict, error) {
+	if err := rejectCreatePartitionAcks(opts); err != nil {
+		return verdict.Verdict{}, err
+	}
+	created, _, err := statement.CreatedPartition(st.SQL())
+	if err != nil {
+		return verdict.Verdict{}, err
+	}
+	// The attach the CREATE describes stands for the change everywhere a
+	// verdict names its table: the partitioned parent.
+	attach, err := statement.ParseOne(created.AttachSQL)
+	if err != nil {
+		return verdict.Verdict{}, err
+	}
+	v, err := runOnlineCreatePartition(ctx, pool, st, attach, created, opts, step, logger)
+	v.Statement = st.SQL()
+	return v, err
+}
+
+func runOnlineCreatePartition(ctx context.Context, pool *pgxpool.Pool, st, attach statement.Statement, created statement.CreatePartition,
+	opts Options, step int, logger *slog.Logger) (verdict.Verdict, error) {
+	if err := executor.AdmitAttachPartitionShape(created.AttachSQL); err != nil {
+		if r, refused := onlineAttachRefusal(err); refused {
+			return admissionRefusalVerdict(attach, err, r, false), nil
+		}
+		return verdict.Verdict{}, err
+	}
+	pt, err := preflight.CheckTable(ctx, pool, attach.Schema(), attach.Table(), preflight.NoSizeLimit)
+	if err != nil {
+		return verdict.Verdict{}, err
+	}
+	priv, err := preflight.CheckPrivileges(ctx, pool, attach.Schema(), attach.Table(),
+		preflight.Requirement{Tier: preflight.TierIndexBuild})
+	if privErr, ok := errors.AsType[*preflight.PrivilegeError](err); ok {
+		return privilegeVerdict(attach, privErr, false), nil
+	}
+	if err != nil {
+		return verdict.Verdict{}, err
+	}
+	schema := created.Attach.Schema
+	if _, err := preflight.CheckCreatePrivileges(ctx, pool, schema); err != nil {
+		if privErr, ok := errors.AsType[*preflight.PrivilegeError](err); ok {
+			return privilegeVerdict(attach, privErr, false), nil
+		}
+		return verdict.Verdict{}, fmt.Errorf("verify creation access for %s.%s: %w", schema, created.Attach.Name, err)
+	}
+	// A copy-and-swap run stopped on a table of the new partition's name
+	// would meet the table the create makes, or attaches, so the create is
+	// refused over it.
+	v, refused, err := refuseOverStoppedRun(ctx, pool, attach, schema, created.Attach.Name)
+	if err != nil {
+		return verdict.Verdict{}, err
+	}
+	if refused {
+		return v, nil
+	}
+	logger.Debug("privilege preflight passed", "role", priv.Role(), "owner", priv.Owner(), "tier", preflight.TierIndexBuild.String())
+	if err := checkPartitionedIndexConnection(ctx, pool, opts); err != nil {
+		return verdict.Verdict{}, fmt.Errorf("migrate: %w", err)
+	}
+	logger.Debug("routing a CREATE TABLE ... PARTITION OF to the online create", "table", qualified(attach), "partition", created.Attach.Name)
+	start := time.Now()
+	rep, err := executor.CreatePartitionOnlineAsStep(ctx, opts.Connection, pool, pt, st.SQL(), executor.AttachPartitionOptions{
+		Attach:     opts.Budget.Brief,
+		Validate:   opts.Budget.Validate,
+		Index:      opts.Budget.Concurrent,
+		HolderWait: opts.retry().HolderWait,
+	}, opts.runStep(step))
+	elapsed := time.Since(start)
+	if err != nil {
+		if r, refused := onlineAttachRefusal(err); refused {
+			v := admissionRefusalVerdict(attach, err, r, false)
+			logger.Debug("online create of a partition refused", "reason", string(v.Reason), "class", string(v.Class), "elapsed", elapsed)
+			return v, nil
+		}
+		v := onlineAttachFailureVerdict(attach, err)
+		logger.Debug("online create of a partition failed", "code", v.Code, "elapsed", elapsed)
+		return v, fmt.Errorf("run schema change on %s: %w", qualified(attach), err)
+	}
+	logger.Debug("online create of a partition committed", "table", qualified(attach), "partition", rep.Table,
+		"attached", rep.Attached, "steps", len(rep.Steps), "elapsed", elapsed)
+	return verdict.Verdict{
+		Outcome: verdict.OutcomeExecuted,
+		Table:   qualified(attach),
+		Detail:  onlineCreatePartitionDetail(rep),
+	}, nil
+}
+
+// onlineCreatePartitionDetail says what a finished online create did, in
+// one sentence.
+func onlineCreatePartitionDetail(rep executor.AttachPartitionReport) string {
+	partition := fmt.Sprintf("%s.%s", rep.Schema, rep.Table)
+	if !rep.Attached {
+		return fmt.Sprintf("%s was already a partition %s; pg-sprite dropped any proof CHECK an earlier run left and changed nothing else", partition, rep.Bound)
+	}
+	return fmt.Sprintf("pg-sprite created %s with the parent's columns without locking the parent against reads or writes, gave it what the "+
+		"partitioned parent requires while writes continued (indexes built concurrently and validated foreign keys: %d steps), then attached it %s "+
+		"in one brief transaction that scanned and built nothing", partition, len(rep.Steps), rep.Bound)
+}
+
+// rejectCreatePartitionAcks refuses every acknowledgement given for the
+// online create of a partition.
+func rejectCreatePartitionAcks(opts Options) error {
+	switch {
+	case opts.Force != "":
+		return fmt.Errorf("%w: a CREATE TABLE ... PARTITION OF runs only online, so there is no blocking form to force; nothing was executed",
+			ErrCreatePartitionAcknowledgement)
+	case opts.CopySwap.Restart != "":
+		return fmt.Errorf("%w: creating a partition never runs through copy-and-swap; nothing was executed",
+			ErrCreatePartitionAcknowledgement)
+	case opts.CopySwap.BlockWrites != "":
+		return fmt.Errorf("%w: block-writes names a table to fence, and creating a partition never runs through copy-and-swap; nothing was executed",
+			ErrCreatePartitionAcknowledgement)
+	case opts.AllowDestructive != "":
+		return fmt.Errorf("%w: creating a partition discards nothing; nothing was executed",
+			ErrCreatePartitionAcknowledgement)
+	case opts.AcceptBlocking != "":
+		return fmt.Errorf("%w: the online create of a partition has no blocking form to accept; nothing was executed",
+			ErrCreatePartitionAcknowledgement)
+	}
+	return nil
+}

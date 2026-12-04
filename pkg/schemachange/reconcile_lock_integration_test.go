@@ -39,7 +39,7 @@ func TestReconcileStopsWhenTheLockIsLostWhileTheDropWaits(t *testing.T) {
 	reconciler, err := schemachange.NewReconciler(f.cfg, f.lock, f.store, f.target, shadow, checksum.Options{})
 	require.NoError(t, err)
 
-	release := f.holdSlot(t, slot)
+	release := f.holdSlot(t, slot.Name(), slot.ConsistentPoint())
 	done := make(chan reconcileOutcome, 1)
 	go func() {
 		reconciled, err := reconciler.Reconcile(t.Context(), f.pool, saved)

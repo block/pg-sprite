@@ -460,7 +460,7 @@ func TestRunDispatch(t *testing.T) {
 		require.Error(t, err, "an execution failure is an operational error")
 		assert.Equal(t, verdict.OutcomeFailed, v.Outcome,
 			"the failed verdict is the error's machine-readable twin — both return together")
-		assert.Equal(t, string(executor.CodeExecutionFailed), v.Code)
+		assert.Equal(t, string(executor.CodeDataFault), v.Code, "the null row fails the validation on every rerun")
 		assert.Len(t, v.ExecutedSQL, 1, "exactly the scaffold step committed before the failure")
 
 		var scaffolds int

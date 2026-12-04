@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -16,46 +17,48 @@ import (
 
 	"github.com/block/pg-sprite/internal/testutil"
 	"github.com/block/pg-sprite/pkg/checkpoint"
+	"github.com/block/pg-sprite/pkg/dbconn"
+	"github.com/block/pg-sprite/pkg/executor"
 	"github.com/block/pg-sprite/pkg/verdict"
 )
 
-// discardReaderReleaseAfter is how long after the fence removal starts
-// waiting the test lets the reader go: past the one-second lock timeout
-// the discard is given, and short of the three-second default the removal
-// would otherwise wait, so the outcome says which of the two bounded it.
+// discardReaderReleaseAfter is how long after the shadow drop starts
+// waiting the test lets the shadow's reader go: past the one-second lock
+// timeout the discard is given, and short of the three-second default the
+// drop would otherwise wait, so the outcome says which of the two bounded
+// it.
 const discardReaderReleaseAfter = 2 * time.Second
 
-// The write fence removal gives way to a reader within the discard's
-// --lock-timeout, not the step's default. A run of
+// The write fence removal waits outside the lock queue for a reader to
+// leave for the discard's --lock-timeout, not the step's default, and
+// stops without requesting its lock when the reader outlasts it. A run of
 //
 //	ALTER TABLE orders ALTER COLUMN qty TYPE bigint
 //
 // with --block-writes stops while it verifies, leaving the shadow, the
 // write fence on orders, and its row. A reader then holds ACCESS SHARE on
 // orders in an open transaction, which the fence removal's ACCESS
-// EXCLUSIVE has to wait for, and discard runs with --lock-timeout 1s. The
+// EXCLUSIVE conflicts with, and discard runs with --lock-timeout 1s. The
 // shadow, which no one reads, is dropped first; the fence removal then
-// waits, and the reader lets go two seconds after that wait starts. Under
-// the discard's one second the removal has already given up with the
-// server's lock_timeout error, so the discard stops partway (exit 1, not a
-// refusal) naming only the shadow, with the fence and the row still
-// standing; under the three-second default it would outlast the reader and
-// drop everything. Once the reader has ended, a second discard finishes.
-func TestDiscardFenceRemovalGivesWayWithinItsLockTimeout(t *testing.T) {
+// waits outside the lock queue, and the reader stays. After the discard's
+// one second, well short of the three-second default, the discard stops
+// partway (exit 1, not a refusal) with the lingering-holder error naming
+// the reader, under the lock budget's code, the fence's lock never
+// requested; the report names only the shadow, and the fence and the row
+// still stand. Once the reader has ended, a second discard finishes.
+func TestDiscardFenceRemovalWaitsOutsideTheQueueForItsLockTimeout(t *testing.T) {
 	f := newDiscardFixture(t, testutil.StartPostgres(t))
 	stopped := f.stopRetypeAt(t, checkpoint.PhaseVerifying, true)
 	release := holdRelation(t, f, "orders")
 
-	out, err := discardWhileHeld(t, f, "orders", release)
+	out, elapsed, err := discardTimed(t, f)
 	var report discardReport
 	require.NoError(t, json.Unmarshal([]byte(out), &report), "stdout: %s", out)
 
-	var pgErr *pgconn.PgError
-	require.ErrorAs(t, err, &pgErr, "the fence removal stopped on the server's refusal: %v", err)
-	assert.Equal(t, "55P03", pgErr.Code, "the fence removal gave up on its lock_timeout while the reader still held orders")
+	assertStoppedByLingeringReader(t, f, err, elapsed)
 	assert.NotErrorIs(t, err, verdict.ErrRefused, "a stop after a drop exits 1, not with the refusal code")
 	assert.Equal(t, discardOutcomeStopped, report.Outcome)
-	assert.Empty(t, report.Cause, "a lock timeout is a stop, not a refusal")
+	assert.Empty(t, report.Cause, "a lingering holder is a stop, not a refusal")
 	assert.Equal(t, stopped.ShadowTable, report.Shadow, "the shadow, which nothing read, was dropped first")
 	assert.False(t, report.WriteFence, "the fence was not taken off")
 	assert.Empty(t, report.RowPhase, "the row was not deleted")
@@ -85,8 +88,11 @@ func TestDiscardFenceRemovalGivesWayWithinItsLockTimeout(t *testing.T) {
 // the discard's --lock-timeout, not the step's default. The same run as
 // above stops while it verifies, and a reader holds ACCESS SHARE on the
 // shadow in an open transaction, as a session the stopped run's host never
-// closed would. The shadow drop is the discard's first step and waits for
-// the reader, who lets go two seconds after that wait starts. Under the
+// closed would. The shadow drop is the discard's first step, and it
+// requests its lock without first waiting outside the lock queue: it locks
+// the shadow alone, so only such a session can hold it up and only readers
+// of the shadow queue behind it. It waits in the queue for the reader, who
+// lets go two seconds after that wait starts. Under the
 // discard's one second the drop has already given up with the server's
 // lock_timeout error, before anything was dropped, so the discard fails
 // with no report (exit 1, not a refusal) and the shadow, the fence, and the
@@ -128,31 +134,30 @@ func TestDiscardShadowDropGivesWayWithinItsLockTimeout(t *testing.T) {
 	f.assertSourceUntouched(t, 1001)
 }
 
-// A fence that no checkpoint row records gives way within the discard's
-// --lock-timeout too: the discard drops it through its path for leftovers,
-// not the recorded run's. The same run as above stops while it verifies and
-// its row is then deleted, as an operator who removed it by hand leaves it,
-// and a reader holds ACCESS SHARE on orders. The shadow is dropped first;
-// the fence removal waits for the reader, who lets go two seconds after
-// that wait starts. Under the discard's one second the removal has already
-// given up, so the discard stops naming only the shadow, with the fence
-// still standing; under the three-second default it would outlast the
-// reader. Once the reader has ended, a second discard drops the fence.
-func TestDiscardOfAnUnrecordedFenceGivesWayWithinItsLockTimeout(t *testing.T) {
+// A fence that no checkpoint row records waits outside the lock queue for
+// the discard's --lock-timeout too: the discard drops it through its path
+// for leftovers, not the recorded run's. The same run as above stops while
+// it verifies and its row is then deleted, as an operator who removed it
+// by hand leaves it, and a reader holds ACCESS SHARE on orders. The shadow
+// is dropped first; the fence removal waits outside the lock queue, and
+// the reader stays. After the discard's one second the discard stops with
+// the lingering-holder error naming the reader, the fence's lock never
+// requested, and the report names only the shadow, with the fence still
+// standing. Once the reader has ended, a second discard drops the fence.
+func TestDiscardOfAnUnrecordedFenceWaitsOutsideTheQueueForItsLockTimeout(t *testing.T) {
 	f := newDiscardFixture(t, testutil.StartPostgres(t))
 	stopped := f.stopRetypeAt(t, checkpoint.PhaseVerifying, true)
 	f.deleteRows(t)
 	release := holdRelation(t, f, "orders")
 
-	out, err := discardWhileHeld(t, f, "orders", release)
+	out, elapsed, err := discardTimed(t, f)
 	var report discardReport
 	require.NoError(t, json.Unmarshal([]byte(out), &report), "stdout: %s", out)
 
-	var pgErr *pgconn.PgError
-	require.ErrorAs(t, err, &pgErr, "the fence removal stopped on the server's refusal: %v", err)
-	assert.Equal(t, "55P03", pgErr.Code, "the fence removal gave up on its lock_timeout while the reader still held orders")
+	assertStoppedByLingeringReader(t, f, err, elapsed)
 	assert.NotErrorIs(t, err, verdict.ErrRefused, "a stop after a drop exits 1, not with the refusal code")
 	assert.Equal(t, discardOutcomeStopped, report.Outcome)
+	assert.Empty(t, report.Cause, "a lingering holder is a stop, not a refusal")
 	assert.Equal(t, stopped.ShadowTable, report.Shadow, "the shadow, which nothing read, was dropped first")
 	assert.False(t, report.WriteFence, "the fence was not taken off")
 	assert.Empty(t, report.RowPhase, "there was no row to delete")
@@ -210,6 +215,33 @@ func oneSecondDiscard(f discardFixture) *DiscardCmd {
 		Table: f.table(),
 		JSON:  true,
 	}
+}
+
+// discardTimed runs oneSecondDiscard and returns its stdout, how long it
+// ran, and its error.
+func discardTimed(t *testing.T, f discardFixture) (string, time.Duration, error) {
+	t.Helper()
+	var out strings.Builder
+	started := time.Now()
+	err := oneSecondDiscard(f).run(t.Context(), &out)
+	return out.String(), time.Since(started), err
+}
+
+// assertStoppedByLingeringReader checks that a discard that ran for
+// elapsed stopped on err because the reader of orders outlasted the fence
+// removal's wait outside the lock queue: the lingering-holder error naming
+// orders, under the lock budget's code, with no answer from the server,
+// since the fence's lock was never requested, and a wait of the
+// one-second --lock-timeout rather than the three-second default.
+func assertStoppedByLingeringReader(t *testing.T, f discardFixture, err error, elapsed time.Duration) {
+	t.Helper()
+	var holder *executor.LingeringHolderError
+	require.ErrorAs(t, err, &holder, "the reader outlasted the fence removal's wait: %v", err)
+	assert.Equal(t, f.schema+".orders", holder.Table)
+	assert.GreaterOrEqual(t, holder.Watched, 500*time.Millisecond, "the wait watched the reader for most of the lock timeout")
+	assert.Less(t, elapsed, dbconn.DefaultLockTimeout, "the wait lasted --lock-timeout, not the default")
+	assert.Equal(t, executor.CodeBudgetLockExceeded, executor.OutcomeCode(err))
+	assert.False(t, errors.As(err, new(*pgconn.PgError)), "the fence's lock was never requested, so the server never refused one")
 }
 
 // discardWhileHeld runs oneSecondDiscard while the reader of the fixture's

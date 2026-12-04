@@ -164,7 +164,9 @@ const (
 // preflight are as writeExecutionNotes takes them.
 func writeStatementDiagnostics(w *stickyWriter, n int, ps plan.Statement, runner, desiredTable string, preflight copySwapPreflightRead) (steps, refused int) {
 	w.entry(fmt.Sprintf("statement %d:", n))
-	w.printf("  %s;\n", ps.SQL)
+	// A server older than PostgreSQL 17 cannot run SET EXPRESSION, so the
+	// plan shows the drop and re-add that state the change there.
+	w.printf("  %s;\n", refusedStatementSQL(ps))
 	codes := writeRefusal(w, ps)
 	refused = len(codes) // at most one refusal code per statement
 	// Every not-null-without-default column of a statement shares one
@@ -247,13 +249,16 @@ func writeStatementDiagnostics(w *stickyWriter, n int, ps plan.Statement, runner
 	return steps, refused
 }
 
-// keeperNotes names the index or key that keeps what a dropped index or
-// unique constraint gave the table: the uniqueness it enforced, the lookups
-// it answered, or both. That object is in place before the drop runs,
+// keeperNotes names the index, key or constraint that keeps what a dropped
+// index or constraint gave the table: the uniqueness it enforced, the
+// lookups it answered, or the rule it checked. That object is in place before the drop runs,
 // either live already or built earlier in the plan. Each name is quoted the
 // way PostgreSQL quotes it, so it can be copied into SQL.
 func keeperNotes(ps plan.Statement) []string {
 	const inPlace = ", and is in place before this drop runs"
+	if ps.RuleKeptBy != "" {
+		return []string{statement.QuoteIdent(ps.RuleKeptBy) + " checks every row against the same rule" + inPlace}
+	}
 	unique, lookups := ps.UniquenessKeptBy, ps.LookupsKeptBy
 	if unique != "" {
 		unique = statement.QuoteIdent(unique)
@@ -335,6 +340,14 @@ func rewriteRequiredRefusalText(ps plan.Statement) string {
 	return "refused — blocks as written and no online replacement could be constructed; rewrite the change as separate online steps and dry-run each one"
 }
 
+// writeResumeNote renders the note of a statement that resumes the
+// copy-and-swap run stopped on its table, in place of the copy-and-swap
+// build the statement would otherwise start.
+func writeResumeNote(w *stickyWriter, runner string, resume plan.Resume) {
+	w.diag("note", "", runner+" will resume the copy-and-swap run of this statement stopped in phase "+resume.Phase+
+		": it carries on from that phase with what the run left standing, whatever the statement routes to against the table's current shape")
+}
+
 // writeExecutionNotes renders how an executable statement will run and
 // returns the execution steps it contributes. The native backend runs the
 // listed SQL — the safer sequence when one was substituted, otherwise the
@@ -359,8 +372,7 @@ func writeExecutionNotes(w *stickyWriter, ps plan.Statement, runner, desiredTabl
 			// The imperative dry run ran the route's preflight under the
 			// run's own flags, which its copy-and-swap entry names.
 			if ps.Resumes != nil {
-				w.diag("note", "", runner+" will resume the copy-and-swap run of this statement stopped in phase "+ps.Resumes.Phase+
-					": it carries on from that phase with what the run left standing, whatever the statement routes to against the table's current shape")
+				writeResumeNote(w, runner, *ps.Resumes)
 			} else {
 				w.diag("note", "", runner+" will run it as a copy-and-swap: build a shadow table with the change applied, copy the rows into it, verify, then swap the two under a brief lock")
 			}
@@ -369,7 +381,11 @@ func writeExecutionNotes(w *stickyWriter, ps plan.Statement, runner, desiredTabl
 		}
 		offline := "offline mode, which blocks the table's writes until the swap, runs one statement at a time with pg-sprite migrate --alter --block-writes " + desiredTable
 		if preflight != copySwapPreflightNotRun {
-			w.diag("note", "", runner+" will run it as a copy-and-swap: build a shadow table with the change applied, copy the rows into it while streaming live writes, verify, then swap the two under a brief lock ("+offline+")")
+			if ps.Resumes != nil {
+				writeResumeNote(w, runner, *ps.Resumes)
+			} else {
+				w.diag("note", "", runner+" will run it as a copy-and-swap: build a shadow table with the change applied, copy the rows into it while streaming live writes, verify, then swap the two under a brief lock ("+offline+")")
+			}
 			ran := "this dry run ran the route's preflight under this command's flags against the live table — privileges, the table's shape, logical decoding, free disk — as the run does before any planned statement executes, and wrote nothing"
 			if preflight == copySwapPreflightAtRunTime {
 				w.diag("note", "", ran+"; the statements planned before this one change the table first, so the run checks this statement's preflight again at execution time, against the table they leave, which this dry run cannot read, and refuses it there with those statements already committed when it fails")
@@ -378,13 +394,22 @@ func writeExecutionNotes(w *stickyWriter, ps plan.Statement, runner, desiredTabl
 			w.diag("note", "", ran+"; the run reads it again before this statement executes")
 			return 1
 		}
-		w.diag("note", "", runner+" will run it as a copy-and-swap: build a shadow table with the change applied, copy the rows into it while streaming live writes, verify, then swap the two under a brief lock (needs --copy-and-swap to open the preview route, --free-disk, and logical decoding on the server; "+offline+")")
+		if ps.Resumes != nil {
+			writeResumeNote(w, runner, *ps.Resumes)
+		} else {
+			w.diag("note", "", runner+" will run it as a copy-and-swap: build a shadow table with the change applied, copy the rows into it while streaming live writes, verify, then swap the two under a brief lock (needs --copy-and-swap to open the preview route, --free-disk, and logical decoding on the server; "+offline+")")
+		}
 		w.diag("note", "", "the route's preflight — free disk, logical decoding, triggers, dependent views, publication membership — is not part of this dry run; the run reads it before anything executes and refuses with nothing run when it fails")
 		return 1
 	}
 	if ps.Execution == planner.ExecutionPartitionedIndexBuild {
 		w.diag("note", "", runner+" will build the index partition by partition instead of running the statement: create the parent's index with ON ONLY, build each partition's index concurrently and attach it, and the parent's index turns valid with the last attach")
 		w.diag("note", "", "the partitions are listed when the run starts, each step commits on its own, and an interrupted run is resumed by running the same statement again")
+		return 1
+	}
+	if ps.Execution == planner.ExecutionUnfinishedPartitionedIndexDrop {
+		w.diag("note", "", "the index is an unfinished partitioned index build's invalid leftover: "+runner+" will drop it only under the table's advisory lock, which a running partitioned build holds, and once no index build runs on the table or any partition")
+		w.diag("note", "", "the drop is the plain DROP INDEX in one brief transaction under --lock-timeout and --statement-timeout, holding ACCESS EXCLUSIVE on the table and every partition for the catalog change only, and it removes every partition index attached under the leftover")
 		return 1
 	}
 	if ps.Execution == planner.ExecutionPartitionedKeyBuild {

@@ -94,10 +94,8 @@ func AdmitPartitionedForeignKeyRequest(st statement.Statement, schema string, st
 // AdmitOnlineAttachRequest is [AdmitRoutedSteps] for a statement routed to
 // the online attach, whose one step is the ATTACH PARTITION itself: it runs
 // the attach's own static admission, so a shape the attach does not take is
-// refused in the dry run as it is in the run. Everything the attach decides
-// from the catalog (the table, the DEFAULT partition, the bound's proof, and
-// what the parent requires of the table) is read under the attach's lock,
-// so a dry run does not claim it.
+// refused in the dry run as it is in the run. What the attach decides from
+// the catalog is [AdmitOnlineAttachCatalog]'s.
 func AdmitOnlineAttachRequest(st statement.Statement, schema string, steps []string) (verdict.Verdict, bool, error) {
 	return admitRouted(st, schema, steps, func(steps []string) error {
 		if len(steps) != 1 {
@@ -105,6 +103,55 @@ func AdmitOnlineAttachRequest(st statement.Statement, schema string, steps []str
 		}
 		return executor.AdmitAttachPartitionShape(steps[0])
 	})
+}
+
+// AdmitOnlineAttachCatalog is the catalog half of the online attach's
+// admission, for a statement [AdmitOnlineAttachRequest] admitted, read from
+// the live catalog on pool: a table the attach does not take, a bound it
+// cannot prove, and a DEFAULT partition whose write window acceptWindow does
+// not accept are refused with the verdicts [Run] ends in, decided from the
+// same checks the attach makes before it gives the table anything. Unlike
+// the run's refusal, it drops no proof an earlier accepted run left on the
+// DEFAULT partition. A table already attached to the parent under another
+// bound is the attach's failed verdict, not a refusal, so it is returned as
+// an error, where [Run] returns one. The checks the attach makes while it
+// prepares the table are not part of it, so a dry run does not claim them.
+// The verdict, the boolean, and the error mean what they mean for
+// [AdmitRoutedSteps].
+//
+// acceptWindow is taken as given: a caller sets it only after
+// [AdmitAcceptDefaultWriteWindow] has checked that the acknowledgement names
+// the table, as [Run] checks it before it runs anything.
+func AdmitOnlineAttachCatalog(ctx context.Context, pool *pgxpool.Pool, st statement.Statement, schema string, steps []string, acceptWindow bool) (verdict.Verdict, bool, error) {
+	var windowErr error
+	v, refused, err := admitRoutedAs(st, schema, steps, func(steps []string) error {
+		if len(steps) != 1 {
+			return fmt.Errorf("%w: the online attach runs one statement, got %d", executor.ErrInvariantViolation, len(steps))
+		}
+		err := executor.AdmitAttachPartition(ctx, pool, steps[0], acceptWindow)
+		if errors.Is(err, executor.ErrAttachPartitionDefaultWindow) {
+			// The window's refusal carries its own verdict, built below.
+			windowErr = err
+			return nil
+		}
+		return err
+	}, onlineAttachRefusal)
+	if err != nil {
+		return verdict.Verdict{}, false, err
+	}
+	if refused {
+		return v, true, nil
+	}
+	if windowErr == nil {
+		return verdict.Verdict{}, false, nil
+	}
+	target := st
+	if st.Schema() == "" {
+		if target, err = resolveForVerdict(st, schema); err != nil {
+			return verdict.Verdict{}, false, err
+		}
+	}
+	return defaultWindowRefusalVerdict(target, windowErr), true, nil
 }
 
 // AdmitPartitionedForeignKeyCatalog is the catalog half of the partitioned
@@ -235,29 +282,19 @@ func AdmitPartitionedKeyRequest(st statement.Statement, schema string, steps []s
 // AdmitPartitionedKeyCatalog is the catalog half of the partitioned key
 // build's admission, for a statement [AdmitPartitionedKeyRequest] admitted,
 // read from the live catalog on pool: a key that does not include every
-// partition key column of every partitioned table under the target, and a
-// tree with a sub-partitioned partition, are refused as the build refuses
-// them under its table lock before it creates anything. The build's checks of
+// partition key column of every partitioned table under the target is
+// refused as the build refuses it under its table lock before it creates
+// anything. The build's checks of
 // the parent (a constraint in the way, a nullable primary key column) are not
 // part of it, so a dry run does not claim them. The verdict, the boolean, and
 // the error mean what they mean for [AdmitRoutedSteps].
 func AdmitPartitionedKeyCatalog(ctx context.Context, pool *pgxpool.Pool, st statement.Statement, schema string, steps []string) (verdict.Verdict, bool, error) {
-	return admitRoutedAs(st, schema, steps, func(steps []string) error {
+	return admitRouted(st, schema, steps, func(steps []string) error {
 		if len(steps) != 1 {
 			return fmt.Errorf("%w: the partitioned key build runs one statement, got %d", executor.ErrInvariantViolation, len(steps))
 		}
 		return executor.AdmitPartitionedKey(ctx, pool, steps[0])
-	}, partitionedKeyCatalogRefusal)
-}
-
-// partitionedKeyCatalogRefusal classifies a refusal of the partitioned key
-// build's catalog admission: the partition key check is an admission
-// refusal, and the sub-partitioned tree is the build's own catalog refusal.
-func partitionedKeyCatalogRefusal(err error) (verdict.Refusal, bool) {
-	if r, ok := admissionRefusal(err); ok {
-		return r, true
-	}
-	return partitionedKeyRefusal(err)
+	})
 }
 
 // admitRouted qualifies the steps of an unqualified st and applies admit to

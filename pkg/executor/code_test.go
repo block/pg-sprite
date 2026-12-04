@@ -216,6 +216,24 @@ func TestOutcomeCodeMapsTypedOutcomes(t *testing.T) {
 			want: executor.CodeTableLockHeld,
 		},
 		{
+			// Confirm's report that another backend holds a lock this
+			// session took, wrapped by no caller sentinel: the session lost
+			// the table mid-run, a breach, never a retry-after-a-wait.
+			name: "table lock held elsewhere after it was taken",
+			err: fmt.Errorf("confirm from the build transaction: %w", &dbconn.TableLockHeldElsewhereError{
+				Schema: "app", Table: "t", Holder: dbconn.TableLockHolder{PID: 4242, ApplicationName: "pg-sprite"},
+			}),
+			want: executor.CodeInvariantViolation,
+		},
+		{
+			// Confirm's report that no session holds a lock this session
+			// took, wrapped by no caller sentinel: the same breach seen
+			// from the other side, never an ordinary failure to resume.
+			name: "table lock held by no session after it was taken",
+			err:  fmt.Errorf("confirm from the build transaction: %w on app.t", dbconn.ErrTableLockNotHeld),
+			want: executor.CodeInvariantViolation,
+		},
+		{
 			name: "synchronous standby missing",
 			err: fmt.Errorf("add column to app.t: %w", &executor.SynchronousStandbyMissingError{
 				StandbyNames: "ghost", Required: 1,
@@ -240,6 +258,11 @@ func TestOutcomeCodeMapsTypedOutcomes(t *testing.T) {
 		{name: "partitioned foreign key not valid supported", err: fmt.Errorf("PostgreSQL 18: %w", executor.ErrPartitionedForeignKeyNotValidSupported), want: executor.CodePartitionedForeignKeyNotValidSupported},
 		{name: "partitioned foreign key unsettled", err: fmt.Errorf("app.t: %w", executor.ErrPartitionedForeignKeyUnsettled), want: executor.CodePartitionedForeignKeyUnsettled},
 		{name: "partitioned foreign key leaf changed", err: fmt.Errorf("app.t_p1: %w", executor.ErrPartitionedForeignKeyLeafChanged), want: executor.CodePartitionedForeignKeyLeafChanged},
+		{
+			name: "partitioned foreign key deadlocked",
+			err:  fmt.Errorf("add the foreign key of app.t: %w: %w", executor.ErrPartitionedForeignKeyDeadlocked, &pgconn.PgError{Code: "40P01"}),
+			want: executor.CodePartitionedForeignKeyDeadlocked,
+		},
 		{name: "partitioned foreign key violation", err: fmt.Errorf("app.t_p1: %w", executor.ErrPartitionedForeignKeyViolation), want: executor.CodeDataFault},
 		{name: "partition detach pending", err: fmt.Errorf("app.t: %w", executor.ErrPartitionDetachPending), want: executor.CodePartitionDetachPending},
 		{name: "partitioned index tablespace", err: fmt.Errorf("app.idx: %w", executor.ErrPartitionedIndexTablespace), want: executor.CodePartitionedIndexTablespace},
@@ -345,6 +368,7 @@ func TestCodePermanentClassifiesEveryCode(t *testing.T) {
 		executor.CodePartitionedForeignKeyNotValidSupported: true,
 		executor.CodePartitionedForeignKeyUnsettled:         false,
 		executor.CodePartitionedForeignKeyLeafChanged:       false,
+		executor.CodePartitionedForeignKeyDeadlocked:        false,
 		executor.CodePartitionDetachPending:                 true,
 		executor.CodePartitionedIndexTablespace:             true,
 		executor.CodePartitionedKeyNameTaken:                true,
@@ -360,7 +384,6 @@ func TestCodePermanentClassifiesEveryCode(t *testing.T) {
 		executor.CodeAttachPartitionNotNullNotValid:         true,
 		executor.CodeAttachPartitionColumnRowType:           true,
 		executor.CodeAttachPartitionIndexUnsupported:        true,
-		executor.CodeAttachPartitionForeignKeyUnsupported:   true,
 		executor.CodeAttachPartitionUnderAnotherBound:       true,
 		executor.CodeAttachPartitionParentChanged:           false,
 		executor.CodeAttachPartitionNotReady:                false,
