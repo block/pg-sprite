@@ -312,7 +312,7 @@ CREATE TABLE events (
 	assert.Equal(t, "converged: all 2 planned statements committed and a fresh plan is empty", result.Detail)
 	require.Len(t, result.Verdicts, 2)
 	assert.Contains(t, result.Verdicts[1].Detail,
-		"2 partitions, 1 built, 0 constrained from an existing index, 0 found already constrained, 1 sub-partitioned given the key by adopting their partitions'")
+		"2 partitions, 1 built, 0 constrained from an existing index, 0 found already constrained, 1 sub-partitioned given the key by adopting the constraints of the partitions under them")
 	k, found := readKeyAdoption(t, pool, schema, "events_pkey")
 	require.True(t, found, "the parent carries events_pkey")
 	assert.Equal(t, []string{schema + ".events_2026"}, slices.Collect(maps.Keys(k.adopted)))

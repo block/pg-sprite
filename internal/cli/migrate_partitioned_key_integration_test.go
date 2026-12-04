@@ -159,6 +159,7 @@ func TestMigrateAlterAddsAPrimaryKeyToAPartitionedTable(t *testing.T) {
 	assert.Empty(t, v.ExecutedSQL, "the build is one engine step, not a sequence of statements")
 	assert.Contains(t, v.Detail, "the parent's ADD CONSTRAINT events_pkey adopted them")
 	assert.Contains(t, v.Detail, "2 partitions, 2 built, 0 constrained from an existing index, 0 found already constrained")
+	assert.NotContains(t, v.Detail, "sub-partitioned", "a tree with no sub-partitioned partition does not count them")
 	assertKeyOnEveryPartition(t, pool, schema, "events_pkey", "p")
 
 	again, err := runKey(t, url, alter)
@@ -294,7 +295,7 @@ func TestMigrateAlterAddsAPrimaryKeyThroughASubPartitionedTable(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, verdict.OutcomeExecuted, v.Outcome)
 	assert.Contains(t, v.Detail,
-		"4 partitions, 3 built, 0 constrained from an existing index, 0 found already constrained, 1 sub-partitioned given the key by adopting their partitions'")
+		"4 partitions, 3 built, 0 constrained from an existing index, 0 found already constrained, 1 sub-partitioned given the key by adopting the constraints of the partitions under them")
 
 	k, found := readKeyAdoption(t, pool, schema, "events_pkey")
 	require.True(t, found, "the parent carries events_pkey")

@@ -93,11 +93,15 @@ func partitionedKeyDetail(rep executor.PartitionedKeyReport) string {
 	for _, l := range rep.Leaves {
 		counts[l.Action]++
 	}
-	return fmt.Sprintf("the table is partitioned, so pg-sprite gave each partition the key constraint online and the parent's ADD CONSTRAINT %s adopted them: "+
-		"%d partitions, %d built, %d constrained from an existing index, %d found already constrained, %d sub-partitioned given the key by adopting their partitions'",
+	detail := fmt.Sprintf("the table is partitioned, so pg-sprite gave each partition the key constraint online and the parent's ADD CONSTRAINT %s adopted them: "+
+		"%d partitions, %d built, %d constrained from an existing index, %d found already constrained",
 		rep.Constraint, rep.Partitions,
-		counts[executor.PartitionKeyBuilt], counts[executor.PartitionKeyConstrained], counts[executor.PartitionKeyFound],
-		counts[executor.PartitionKeyAdopted])
+		counts[executor.PartitionKeyBuilt], counts[executor.PartitionKeyConstrained], counts[executor.PartitionKeyFound])
+	// A tree with no sub-partitioned partition reads as it always has.
+	if adopted := counts[executor.PartitionKeyAdopted]; adopted > 0 {
+		detail += fmt.Sprintf(", %d sub-partitioned given the key by adopting the constraints of the partitions under them", adopted)
+	}
+	return detail
 }
 
 // partitionedKeyFailureVerdict is the failed verdict for a partitioned key

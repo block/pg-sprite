@@ -203,7 +203,9 @@ func (f *partitionedKeyFlow) readTree(ctx context.Context) ([]partitionNode, err
 		return nil, err
 	}
 	f.rep.Partitions = len(tree)
-	return tree, nil
+	// Each step locks the partitions above its own, so a partition detached
+	// from the target since the listing refuses the step (INV: ST-7).
+	return withAncestors(tree), nil
 }
 
 // refuseKeyTree refuses a tree holding a foreign table, which cannot carry

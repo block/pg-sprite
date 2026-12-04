@@ -5,6 +5,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/block/pg-sprite/pkg/progress"
 )
 
 // subPartitionedEvents gives the fixture's events table a March partition
@@ -148,6 +150,102 @@ func TestAddPartitionedKeyResumesFromAKeyedSubPartition(t *testing.T) {
 		assert.Equal(t, before.oid, after.oid, "the partition keeps its constraint")
 		assert.Equal(t, before.indexOID, after.indexOID, "the partition keeps its index")
 		assert.Equal(t, "events_2026_03", f.keyChain(t, "events_2026_03", "events_2026_03_b")["events_2026_03_b"])
+	})
+}
+
+// atWeeksKeyed returns a run step whose tracker runs act once, when both
+// weeks under events_2026_03_b have their key constraint: every leaf step has
+// run, and events_2026_03_b's step is about to start.
+func (f keyFixture) atWeeksKeyed(t *testing.T, act func()) RunStep {
+	t.Helper()
+	tracker, err := progress.NewTracker(&hookClock{hook: func() bool {
+		for _, week := range []string{"events_2026_03_b1", "events_2026_03_b2"} {
+			if len(f.keyConstraints(t, week)) == 0 {
+				return false
+			}
+		}
+		act()
+		return true
+	}})
+	require.NoError(t, err)
+	tracker.Start(1, progress.OperationBrief)
+	return RunStep{Tracker: tracker, Step: 1}
+}
+
+// A partition attached under a partitioned partition after the pass listed
+// the tree has no key constraint, so that partition's ADD CONSTRAINT would
+// build its index under the lock. Its step adds nothing and ends the pass;
+// the next pass lists the new week, gives it the key, and the constraints
+// above adopt it. The new week is a DEFAULT partition, which takes the steps
+// a bounded one does, and a UNIQUE key takes the steps a primary key does.
+func TestAddPartitionedKeySettlesAPartitionCreatedUnderASubPartitionMidRun(t *testing.T) {
+	withPartitionedKeyServer(t, func(t *testing.T, newFixture func(t *testing.T) keyFixture) {
+		f := newFixture(t)
+		f.subPartitionedEvents(t)
+		at := f.atWeeksKeyed(t, func() {
+			f.exec(t, `
+				CREATE TABLE %[1]s.events_2026_03_b3 PARTITION OF %[1]s.events_2026_03_b DEFAULT`)
+		})
+
+		rep, err := f.addAt(t, `ALTER TABLE %[1]s.events ADD CONSTRAINT events_key UNIQUE (id, created_at)`, at)
+
+		require.NoError(t, err)
+		assert.Equal(t, 2, rep.Passes, "the first pass ends at events_2026_03_b's step")
+		assert.Equal(t, 8, rep.Partitions)
+		actions := leafActions(rep)
+		assert.Equal(t, PartitionKeyBuilt, actions["events_2026_03_b3"])
+		assert.Equal(t, PartitionKeyAdopted, actions["events_2026_03_b"])
+		assert.Equal(t, PartitionKeyAdopted, actions["events_2026_03"])
+		chain := f.keyChain(t, "events", "events_2026_03", "events_2026_03_b",
+			"events_2026_03_b1", "events_2026_03_b2", "events_2026_03_b3")
+		assert.Equal(t, "events_2026_03_b", chain["events_2026_03_b3"])
+		assert.Equal(t, "events_2026_03", chain["events_2026_03_b"])
+		assert.Equal(t, "events", chain["events_2026_03"])
+	})
+}
+
+// A partitioned partition's step names the partition, so a rename since the
+// listing would leave the name meaning something else. The step proves the
+// partition under its lock and refuses, adding no constraint.
+func TestAddPartitionedKeyRefusesARenamedSubPartition(t *testing.T) {
+	withPartitionedKeyServer(t, func(t *testing.T, newFixture func(t *testing.T) keyFixture) {
+		f := newFixture(t)
+		f.subPartitionedEvents(t)
+		at := f.atWeeksKeyed(t, func() {
+			f.exec(t, `ALTER TABLE %[1]s.events_2026_03_b RENAME TO events_2026_03_late`)
+		})
+
+		_, err := f.addAt(t, addEventsPrimaryKey, at)
+
+		require.ErrorIs(t, err, ErrInvariantViolation)
+		assert.ErrorContains(t, err, "events_2026_03_b")
+		assert.Empty(t, f.keyConstraints(t, "events_2026_03_late"), "the renamed partition got no constraint")
+		assert.Empty(t, f.keyConstraints(t, "events_2026_03"), "the partition above it got no constraint")
+	})
+}
+
+// A step proves the whole path from its partition up to the target, not only
+// the partition's own parent. Here events_2026_03 is detached from events
+// once the weeks under events_2026_03_b have their key and before
+// events_2026_03_b's step runs. events_2026_03_b is still under
+// events_2026_03, so a proof of its parent alone would pass and give it a
+// constraint on a tree that is no longer the target's. The step locks and
+// proves events_2026_03 first, finds it detached, and refuses before it
+// changes anything.
+func TestAddPartitionedKeyRefusesAStepWhoseAncestorWasDetached(t *testing.T) {
+	withPartitionedKeyServer(t, func(t *testing.T, newFixture func(t *testing.T) keyFixture) {
+		f := newFixture(t)
+		f.subPartitionedEvents(t)
+		at := f.atWeeksKeyed(t, func() {
+			f.exec(t, `ALTER TABLE %[1]s.events DETACH PARTITION %[1]s.events_2026_03`)
+		})
+
+		_, err := f.addAt(t, addEventsPrimaryKey, at)
+
+		require.ErrorIs(t, err, ErrInvariantViolation)
+		assert.ErrorContains(t, err, "events_2026_03")
+		assert.Empty(t, f.keyConstraints(t, "events_2026_03_b"), "the detached tree's partition got no constraint")
+		assert.Empty(t, f.keyConstraints(t, "events_2026_03"), "the detached partition got no constraint")
 	})
 }
 

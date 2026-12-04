@@ -499,7 +499,16 @@ same definition instead of building one. The flow relies on that:
    its `ADD CONSTRAINT` alone would take `ACCESS EXCLUSIVE` on the partition
    and `SHARE` on the partitions under it; the step's `LOCK TABLE` takes
    `ACCESS EXCLUSIVE` on all of them, as the parent's does, so the proof holds
-   until the statement runs, and it reads back only the catalog changes.
+   until the statement runs, and it reads back only the catalog changes. A
+   leaf's or a partitioned partition's step first locks each partitioned
+   partition above it with the lock that excludes a detach and proves it still
+   under its listed parent, so a partition detached from the target since the
+   listing refuses the step before it changes anything. A partitioned
+   partition's existing unique index of the key's columns that backs no
+   constraint is not reused: its leaves' indexes are attached to it, so each
+   leaf gets a second index built and the old partitioned index is left in
+   place, since PostgreSQL cannot turn a partitioned index into a constraint. Drop
+   it first to avoid the duplicate storage.
 6. **The parent's step**, one brief transaction under `lock_timeout` and
    `statement_timeout`:
 

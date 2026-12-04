@@ -83,9 +83,11 @@ type PartitionedKeyReport struct {
 	ParentAdded bool `json:"parent_added"`
 	// Partitions is the number of partitions in the tree.
 	Partitions int `json:"partitions"`
-	// Leaves lists every partition the run gave the key, in the order it
-	// first reached them. It is empty when the parent's constraint already
-	// existed.
+	// Leaves lists every partition the run gave the key, sub-partitioned
+	// ones included, in the order it first reached them: the leaves in tree
+	// order, then the sub-partitioned partitions deepest first, each with
+	// action adopted. Its length is not the tree's leaf count. It is empty
+	// when the parent's constraint already existed.
 	Leaves []PartitionKeyResult `json:"leaves,omitempty"`
 	// Changed is true once the run began a partition's concurrent index
 	// build, or the removal of an earlier build's leftover, both of which

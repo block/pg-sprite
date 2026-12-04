@@ -39,7 +39,7 @@ func AdmitPlanPartitionedKeys(ctx context.Context, pool *pgxpool.Pool, report pl
 		if err == nil {
 			continue
 		}
-		r, ok := partitionedKeyCatalogRefusal(err)
+		r, ok := admissionRefusal(err)
 		if !ok {
 			return DesiredResult{}, false, fmt.Errorf("planned statement %d adds a key constraint to a partitioned table: %w", i+1, err)
 		}

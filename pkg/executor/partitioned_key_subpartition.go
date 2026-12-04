@@ -163,13 +163,19 @@ func (f *partitionedKeyFlow) addSubPartitionKey(ctx context.Context, n partition
 // lockSubPartition locks the sub-partitioned partition and every partition
 // under it ACCESS EXCLUSIVE, the lock its ADD CONSTRAINT takes, and proves it
 // is still the partition the pass listed, under its name and directly under
-// the same table. A detach of the partition needs a lock this one excludes, so
-// the proof holds until the transaction ends.
+// the same table. The partitioned partitions above it are locked and proved
+// first, from the top down, with the lock that excludes their detach, so the
+// partition is still under the target. A detach of the partition or of any of
+// them needs a lock these exclude, so the proof holds until the transaction
+// ends.
 // INV: LK-2 — the lock is taken before anything is proved, its wait bounded
 // by the transaction's lock_timeout.
 // INV: ST-7 — the statement names the partition and the server resolves the
 // name, so the name must still be the partition the pass listed.
 func lockSubPartition(ctx context.Context, tx pgx.Tx, n partitionNode) error {
+	if err := lockAndProveAncestors(ctx, tx, n); err != nil {
+		return err
+	}
 	if _, err := tx.Exec(ctx, "LOCK TABLE "+pgx.Identifier{n.schema, n.name}.Sanitize()+" IN ACCESS EXCLUSIVE MODE"); err != nil {
 		if pgErr, ok := errors.AsType[*pgconn.PgError](err); ok && pgErr.Code == sqlstateUndefinedTable {
 			return fmt.Errorf("%w: ST-7: partition %s no longer exists under that name; it was renamed or dropped since the build listed it",
