@@ -172,8 +172,11 @@ writes anything ([ST-6](invariants.md#st-6--preflight-before-the-first-write),
 `CheckCopySwapEnvironment` raises the cluster and volume causes as a
 `*CopySwapEnvironmentError`; `CopySwapRefusalCauseOf` reads the cause through either. A table
 owner without `USAGE` and `CREATE` on the table's schema, which `CheckCopySwapEnvironment`
-checks before the cluster and volume, is no cause here: it is a `*PrivilegeError`, refused as
-`insufficient-privileges` like every missing grant. A shape
+checks before the cluster and volume (`USAGE` alone for a run that only finishes a committed
+swap), is no cause here: it is a `*PrivilegeError`, refused as `insufficient-privileges` like
+every missing grant. So is an owner without `USAGE` there when a discard would drop a
+shadow (`CheckCopySwapOwnerUsage`, which `schemachange.Runner.Discard` runs before it drops
+anything). A shape
 refusal reports every shape cause the table has in one refusal: its `Cause` is the first the
 check decides, in the order of the table below, and its `Causes` lists all of them, each with
 its detail, naming the objects behind it, and one next step. An
