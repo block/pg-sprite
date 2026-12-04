@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -31,12 +32,14 @@ var (
 	// every other partition's bound, or an unqualified parent.
 	ErrAttachPartitionUnsupportedShape = errors.New("the statement is not an ATTACH PARTITION ... FOR VALUES the online attach takes")
 	// ErrAttachPartitionTable is returned when the table the statement
-	// attaches does not exist, is not a plain table, is already a partition
-	// or inheritance child of another table, or does not have the parent's
-	// columns by name, type, and collation; or when the parent's DEFAULT
-	// partition is not a plain table, which the flow cannot prove online.
-	// Every one of these is read before anything is changed.
-	ErrAttachPartitionTable = errors.New("the table to attach is not a standalone plain table with the parent's columns")
+	// attaches does not exist, is neither a plain nor a partitioned table,
+	// has a foreign table or an unfinished detach below it, is already a
+	// partition or inheritance child of another table, or does not have the
+	// parent's columns by name, type, and collation; or when the parent's
+	// DEFAULT partition, or a partition below it, is neither a plain nor a
+	// partitioned table, which the flow cannot prove online. Every one of
+	// these is read before anything is changed.
+	ErrAttachPartitionTable = errors.New("the table to attach is not a standalone plain or partitioned table with the parent's columns")
 	// ErrAttachPartitionDefaultWindow is returned, before anything is
 	// added, when the parent has a DEFAULT partition and the caller did
 	// not accept the write window its proof opens: from the moment the
@@ -165,9 +168,11 @@ type AttachPartitionReport struct {
 // that lock's session dials. Under the lock it:
 //
 //  1. resolves the parent, the table, and the parent's DEFAULT partition,
-//     and refuses a table that is not a standalone plain table with the
-//     parent's columns, or a DEFAULT partition that is not a plain or
-//     partitioned table, or has a partition below it that is neither
+//     and refuses a table that is not a standalone plain or partitioned
+//     table with the parent's columns, a partitioned one with a foreign
+//     table or an unfinished detach below it, or a DEFAULT partition that
+//     is not a plain or partitioned table, or has a partition below it
+//     that is neither
 //     (ErrAttachPartitionTable), and a DEFAULT partition the caller did not
 //     accept the write window of (ErrAttachPartitionDefaultWindow);
 //  2. gives the table a validated CHECK that implies the bound, which from
@@ -347,12 +352,13 @@ func (f attachPartitionFlow) resolveTarget(ctx context.Context) (attachTable, at
 	if err != nil {
 		return attachTable{}, attachPartitionTarget{}, err
 	}
-	table := attachTable{oid: r.table.oid, schema: r.table.schema, name: r.table.name}
+	table := attachTable{oid: r.table.oid, schema: r.table.schema, name: r.table.name, partitioned: r.table.relkind == "p"}
 	check, exclusion, err := deriveAttachBoundCheck(ctx, briefTx{pool: f.pool}, r.parentOID, f.attach.Bound)
 	if err != nil {
 		return table, attachPartitionTarget{}, err
 	}
-	target := attachPartitionTarget{st: f.st, searchPath: f.searchPath, parentOID: r.parentOID, bound: table.proof(attachProofBound, check, "")}
+	target := attachPartitionTarget{st: f.st, searchPath: f.searchPath, parentOID: r.parentOID,
+		bound: table.proof(attachProofBound, check, ""), partitioned: table.partitioned}
 	if r.deflt.oid != 0 {
 		target.deflt = attachProof{kind: attachProofDefault, tableOID: r.deflt.oid, schema: r.deflt.schema, table: r.deflt.name, expr: exclusion}
 	}
@@ -422,8 +428,9 @@ func attachProofStepKind(p attachProof) AttachPartitionStepKind {
 
 // resolve resolves the parent, the table as the statement spells it under
 // the attempt's search_path, and the parent's DEFAULT partition, and refuses
-// a table that is not a plain table with the parent's columns, and a DEFAULT
-// partition that is not a plain table.
+// a table that is not a plain or partitioned table with the parent's
+// columns, a partitioned one whose tree requireAttachTableTree refuses, and
+// a DEFAULT partition whose tree requireAttachDefaultTree refuses.
 func (f attachPartitionFlow) resolve(ctx context.Context) (attachResolved, error) {
 	var r attachResolved
 	err := briefTx{pool: f.pool}.run(ctx, "resolve the tables of the attach", f.searchPath, false, func(ctx context.Context, tx pgx.Tx) error {
@@ -454,8 +461,13 @@ func (f attachPartitionFlow) resolve(ctx context.Context) (attachResolved, error
 		if r.table, found, err = relationByOID(ctx, tx, tableOID); err != nil {
 			return err
 		}
-		if !found || r.table.relkind != "r" {
-			return fmt.Errorf("%w: %s is of kind %q, and the online attach takes a plain table", ErrAttachPartitionTable, spelled, r.table.relkind)
+		if !found || (r.table.relkind != "r" && r.table.relkind != "p") {
+			return fmt.Errorf("%w: %s is of kind %q, and the online attach takes a plain or partitioned table", ErrAttachPartitionTable, spelled, r.table.relkind)
+		}
+		if r.table.relkind == "p" {
+			if err := requireAttachTableTree(ctx, tx, r.table.oid, spelled); err != nil {
+				return err
+			}
 		}
 		if err := requireAttachColumns(ctx, tx, parentOID, r.table); err != nil {
 			return err
@@ -510,6 +522,27 @@ const attachDefaultTreeKindSQL = `SELECT c.oid::pg_catalog.regclass::pg_catalog.
 	 ORDER BY 1
 	 LIMIT 1`
 
+// requireAttachTableTree refuses a partitioned table to attach whose tree
+// the run cannot prepare: one with a foreign table at any level, whose rows
+// the bound proof's CHECK is marked validated on without reading them, and
+// one with a partition whose detach has not finished, which the attach's
+// index pairing leaves out.
+func requireAttachTableTree(ctx context.Context, q querier, tableOID uint32, spelled string) error {
+	tree, err := listPartitionTree(ctx, q, tableOID)
+	if err != nil {
+		return err
+	}
+	if foreign := foreignPartitions(tree); len(foreign) > 0 {
+		return fmt.Errorf("%w: %s has the foreign table %s below it, and the online attach proves only a plain or partitioned table's rows",
+			ErrAttachPartitionTable, spelled, strings.Join(foreign, ", "))
+	}
+	if pending := detachPendingPartitions(tree); len(pending) > 0 {
+		return fmt.Errorf("%w: %s has the partition %s below it whose detach has not finished; finish it with DETACH PARTITION ... FINALIZE, then rerun",
+			ErrAttachPartitionTable, spelled, strings.Join(pending, ", "))
+	}
+	return nil
+}
+
 // resolveAttachName resolves a name as the statement spells it, 0 for none.
 func resolveAttachName(ctx context.Context, tx pgx.Tx, schema, name string) (uint32, error) {
 	spelled := pgx.Identifier{name}
@@ -548,7 +581,7 @@ func (f attachPartitionFlow) prepare(ctx context.Context, parentOID uint32, m at
 	if err != nil {
 		return err
 	}
-	node := standaloneTable(table.oid, table.schema, table.name)
+	node := table.node()
 	indexes, err := ensureAttachIndexes(ctx, f.pool, parentOID, node, f.opts.Index, f.tracker, f.runStep, f.started)
 	for _, ix := range indexes {
 		f.record(AttachPartitionStepIndex, ix.parentIndex, string(ix.action))
