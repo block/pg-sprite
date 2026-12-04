@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -132,7 +133,9 @@ func checkPartitionedIndexConnection(ctx context.Context, pool *pgxpool.Pool, op
 // for a plain table, a concurrent build, cannot run on a partitioned parent.
 // The partitions are listed when the build runs. A failure leaves the parent's
 // invalid index and the partition indexes built so far; running the same
-// statement again resumes from them, and the failed verdict says so.
+// statement again resumes from them, and the failed verdict says so. A unique
+// build stopped by a partition's rows removes them instead, and its verdict's
+// partitioned_index_fault says whether anything remains.
 func partitionedIndexBuild(ctx context.Context, pool *pgxpool.Pool, pt preflight.PreflightedTable,
 	st statement.Statement, opts Options, step int, logger *slog.Logger) (verdict.Verdict, error) {
 	if err := checkPartitionedIndexConnection(ctx, pool, opts); err != nil {
@@ -219,8 +222,12 @@ func partitionedIndexFailureVerdict(st statement.Statement, err error) verdict.V
 // are corrected proves it abandoned, drops it, and builds it again, so the
 // fault is resumable and names the partition. An invalid index the run
 // could not prove its own is placed on no table and is not resumable: it
-// gets the investigation steps the plain build gives. It reports false for
-// every other failure.
+// gets the investigation steps the plain build gives. A unique build that
+// removed what it had made (*executor.PartitionedIndexUnwindError) is unwound
+// when nothing remains, and names what remains otherwise. The partitioned key
+// build reads its duplicate rows the same way; it never unwinds, so its fault
+// is never unwound and names nothing remaining. It reports false for every
+// other failure.
 func partitionedIndexDataFault(err error) (*verdict.PartitionedIndexFault, bool) {
 	invalidErr, ok := errors.AsType[*executor.InvalidIndexError](err)
 	if !ok || invalidErr.Code() != executor.CodeDataFault {
@@ -231,18 +238,39 @@ func partitionedIndexDataFault(err error) (*verdict.PartitionedIndexFault, bool)
 		fault.Partition = pgx.Identifier{invalidErr.Schema, invalidErr.Table}.Sanitize()
 		fault.Resumable = true
 	}
+	if unwound, ok := errors.AsType[*executor.PartitionedIndexUnwindError](err); ok {
+		fault.Remaining = unwound.Remaining
+		fault.Unwound = len(unwound.Remaining) == 0
+	}
 	return fault, true
 }
 
 // partitionedIndexDataFaultDetail says what a partitioned index build that
 // stopped on one partition's rows left, for the failed verdict's detail: a
 // rerun meets the same rows until they are corrected, so the detail names
-// the partition and its index, and says what remains: the parent's invalid
-// index with the partition indexes built so far, and the failed build's own
+// the partition and its index, and says what remains. A unique build removes
+// what it made, and the detail says it left nothing or names what it could
+// not remove. A build that is not unique leaves the parent's invalid index
+// with the partition indexes built so far, and the failed build's own
 // invalid index on that partition. Partitions are processed one at a time
 // and the build stops at the first fault, so the partitions after this one
 // are not reached and a rerun can stop on one of them in turn.
 func partitionedIndexDataFaultDetail(table string, fault *verdict.PartitionedIndexFault) string {
+	if fault.Unwound {
+		return fmt.Sprintf("%s; the partitioned unique index build stopped there and removed every index it had made — the index of %s, "+
+			"the partition indexes attached to it, and the failed build's invalid index %s — so no partition created later inherits it: "+
+			"correct the rows, then run the same statement again; it builds the index from the beginning, and a partition whose rows break the index stops the build and removes what it made the same way",
+			rowsViolateIndex(partitionRows(fault), fault.Index), table, fault.Index)
+	}
+	if len(fault.Remaining) > 0 {
+		next := "correct the rows, then run the same statement again; it resumes from what remains, and a partition whose rows still break the index stops it and removes what it made"
+		if !fault.Resumable {
+			next = unprovenInvalidIndexLeftover
+		}
+		return fmt.Sprintf("%s; the partitioned unique index build stopped there and could not remove every index it had made, and the returned error says why: %s remain, "+
+			"and a partition created later under %s gets a valid copy of each partitioned index among them, which refuses duplicate keys; %s",
+			rowsViolateIndex(partitionRows(fault), fault.Index), strings.Join(fault.Remaining, ", "), table, next)
+	}
 	if !fault.Resumable {
 		return fmt.Sprintf("%s; the partitioned index build stopped there, %s; %s",
 			rowsViolateIndex("the rows of a partition", fault.Index), partitionedBuildStoppedLeaves(table), unprovenInvalidIndexLeftover)
@@ -250,6 +278,15 @@ func partitionedIndexDataFaultDetail(table string, fault *verdict.PartitionedInd
 	return fmt.Sprintf("%s; the partitioned index build stopped there, %s, and %s invalid on %s — correct the rows, then run the same statement again: "+
 		"it drops that invalid index, builds it again, and resumes from what it had built, and a later partition whose rows break the index stops it the same way",
 		rowsViolateIndex("the rows of partition "+fault.Partition, fault.Index), partitionedBuildStoppedLeaves(table), fault.Index, fault.Partition)
+}
+
+// partitionRows names the rows that broke the index: the partition's, when
+// the run placed its index on it.
+func partitionRows(fault *verdict.PartitionedIndexFault) string {
+	if fault.Partition == "" {
+		return "the rows of a partition"
+	}
+	return "the rows of partition " + fault.Partition
 }
 
 // partitionedBuildStoppedLeaves says what a partitioned index build that

@@ -992,9 +992,9 @@ func copySwapFailureCode(err error) executor.Code {
 		return executor.CodeInvariantViolation
 	case errors.Is(err, checkpoint.ErrInvariantViolation):
 		// The store's own breach, such as a save whose transaction saw the
-		// table lock held by another backend: it outranks the
-		// *dbconn.TableLockHeldError it carries, which names a run that took
-		// its lock and then lost the table, not one refused before it.
+		// table lock held by another backend: it outranks whatever lock
+		// error it carries, which names a run that took its lock and then
+		// lost the table, not one refused before it.
 		return executor.CodeInvariantViolation
 	case schemachange.IsDataFault(err):
 		return executor.CodeDataFault

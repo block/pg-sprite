@@ -15,7 +15,10 @@ import (
 
 // keyColumnsRead is one relation's key columns as one read found them: every
 // key column in key order, or the first key column, in key order, the
-// relation does not have.
+// relation does not have. The partitioned foreign key's parent step reads
+// its columns through it too and keeps only each column's attnum
+// (fkAttnums), so a change here to which columns are found or how one is
+// missing changes that step's proof as well.
 type keyColumnsRead struct {
 	columns []leafKeyColumn
 	// lacksColumn is whether the relation does not have the key column

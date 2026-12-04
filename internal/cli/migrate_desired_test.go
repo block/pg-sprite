@@ -8,7 +8,11 @@ import (
 	"testing"
 
 	"github.com/alecthomas/kong"
+	"github.com/block/pg-sprite/pkg/executor"
 	"github.com/block/pg-sprite/pkg/migrate"
+	"github.com/block/pg-sprite/pkg/plan"
+	"github.com/block/pg-sprite/pkg/planner"
+	"github.com/block/pg-sprite/pkg/router"
 	"github.com/block/pg-sprite/pkg/verdict"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -162,11 +166,6 @@ func TestDesiredFileWithoutForeignKeysRefusesForeignKeySchema(t *testing.T) {
 			sql:  "CREATE TYPE mood AS ENUM ('happy', 'sad');",
 			want: "--foreign-key-schema does not apply to an enum type file, which declares no foreign key",
 		},
-		"row security": {
-			sql: `CREATE TABLE documents (id int PRIMARY KEY);
- ALTER TABLE documents ENABLE ROW LEVEL SECURITY;`,
-			want: "--foreign-key-schema does not apply to a file that declares row security, which may not declare a foreign key",
-		},
 	} {
 		t.Run("migrate "+name, func(t *testing.T) {
 			var out strings.Builder
@@ -187,4 +186,50 @@ func TestDesiredFileWithoutForeignKeysRefusesForeignKeySchema(t *testing.T) {
 			assert.Empty(t, out.String())
 		})
 	}
+}
+
+// The resume a desired-state dry run marks keeps the derived plan's
+// fingerprint, which the run pins, only when the router already routed the
+// statement to copy-and-swap. A first statement planned to run natively
+// would change what the fingerprint covers, so marking it is an invariant
+// violation rather than a plan whose fingerprint disagrees with its own
+// statements. Marking changes copies: the caller's plan, the advice in its
+// decisions included, stays as it was.
+func TestResumeDesiredPlanKeepsTheFingerprintTheRunPins(t *testing.T) {
+	const retype = "ALTER TABLE app.orders ALTER COLUMN qty TYPE bigint"
+	resume := plan.Resume{Phase: "catching_up", Mode: plan.ResumeLive}
+	derived := func(st plan.Statement) plan.Report {
+		r := plan.NewReport(plan.SourceDiff)
+		r.Schema, r.Table = "app", "orders"
+		r.Disposition = router.DispositionExecute
+		r.Statements = []plan.Statement{st}
+		r.Fingerprint = r.ComputeFingerprint()
+		return r
+	}
+
+	copySwap := derived(plan.Statement{
+		SQL:         retype,
+		Route:       planner.RouteCopyAndSwap,
+		Backend:     router.BackendCopyAndSwap,
+		Disposition: router.DispositionExecute,
+		Decisions:   []planner.Decision{{Operation: "alter-column-type", SaferSQL: []string{retype}}},
+	})
+	marked, err := resumeDesiredPlan(copySwap, resume)
+	require.NoError(t, err)
+	assert.Equal(t, &resume, marked.Statements[0].Resumes)
+	assert.Equal(t, copySwap.Fingerprint, marked.Fingerprint)
+	assert.Empty(t, marked.Statements[0].Decisions[0].SaferSQL, "the resume withdraws the safer advice")
+	assert.Equal(t, []string{retype}, copySwap.Statements[0].Decisions[0].SaferSQL, "the caller's decisions are unchanged")
+	assert.Nil(t, copySwap.Statements[0].Resumes, "the caller's statement is unchanged")
+
+	native := derived(plan.Statement{
+		SQL:         retype,
+		Route:       planner.RouteNative,
+		Backend:     router.BackendNative,
+		Disposition: router.DispositionExecute,
+		ExecSQL:     []string{retype},
+		Execution:   planner.ExecutionAutocommit,
+	})
+	_, err = resumeDesiredPlan(native, resume)
+	require.ErrorIs(t, err, executor.ErrInvariantViolation)
 }

@@ -112,7 +112,7 @@ func RunDesiredWithRowSecurity(ctx context.Context, pool *pgxpool.Pool, req RowS
 		}, nil
 	}
 	result, err = runDesired(ctx, pool, DesiredRequest{
-		Schema: req.Schema, Desired: req.Desired.TableDefinition(),
+		Schema: req.Schema, Desired: req.Desired.TableDefinition(), ForeignKeySchemas: req.Desired.ForeignKeySchemas(),
 		ExpectedFingerprint: req.ExpectedFingerprint, AllowDestructive: req.AllowDestructive,
 	}, opts, refuseDroppedTable)
 	if err != nil || result.Outcome != verdict.OutcomeExecuted {
