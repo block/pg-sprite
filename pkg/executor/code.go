@@ -22,8 +22,9 @@ type Code string
 // The codes an executor outcome can carry.
 const (
 	// CodeBudgetLockExceeded: the lock was not granted within
-	// lock_timeout, or a transaction held a lock that reads or writes take
-	// on the table for the whole wait outside the lock queue, so the lock
+	// lock_timeout, or a transaction, or transactions that overlapped
+	// without a break, held a lock that reads or writes take on the table
+	// at every read of the wait outside the lock queue, so the lock
 	// was never requested (*LingeringHolderError); nothing was executed.
 	CodeBudgetLockExceeded Code = "budget-lock-exceeded"
 	// CodeBudgetStatementExceeded: the statement ran past

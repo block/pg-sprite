@@ -196,7 +196,7 @@ func TestCLIOutputExamplesMatchPipelineOutput(t *testing.T) {
 		Table:     "public.orders",
 		Detail: "the copy-and-swap run stopped: run public.orders: cutover rolled back: cutover lock retries exhausted after 5 attempts on public.orders: " +
 			`backend 4123 (idle in transaction, transaction open for 1m2s, application "reporting", query started 1m1s ago) ` +
-			"held a lock on public.orders for the whole 3s the step waited, so the step did not request its lock and no reader or writer queued behind it; " +
+			"held a lock on public.orders at every read of the 3s the step waited, the last read included, so the step did not request its lock and no reader or writer queued behind it; " +
 			"any checkpoint row it saved remains and the source stays fenced against writes until the same statement is run again, which resumes from the row",
 		WritesBlocked: true,
 	}, &executor.LingeringHolderError{
