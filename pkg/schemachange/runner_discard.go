@@ -409,7 +409,7 @@ func requireOwnerUsage(ctx context.Context, pool *pgxpool.Pool, shape preflight.
 		return nil
 	}
 	// INV: ST-6 — the owner's access is proven before the first drop.
-	return preflight.CheckCopySwapOwnerUsage(ctx, pool, shape)
+	return preflight.CheckCopySwapOwnerUsage(ctx, pool, shape.OwnerRole(), shape.Schema(), shape.Table())
 }
 
 // discardTable is what a discard reads from either proof it takes: the

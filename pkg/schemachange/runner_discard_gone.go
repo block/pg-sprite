@@ -66,7 +66,11 @@ import (
 //
 // A discard that would drop a slot refuses a proof that did not verify
 // replication access, before dropping anything, with an error wrapping
-// preflight.ErrCopySwapProofMismatch.
+// preflight.ErrCopySwapProofMismatch. A discard that would drop the shadow
+// refuses, before dropping anything, an owner the row records without
+// USAGE on the schema, with the *preflight.PrivilegeError naming the owner
+// and the grant (preflight.CheckCopySwapOwnerUsage), since the drop runs as
+// that owner.
 //
 // The shadow drop is the one ACCESS EXCLUSIVE request, and it locks the
 // shadow alone, so it requests its lock at once under RunOptions.Shadow's
@@ -140,6 +144,11 @@ func (r *Runner) discardGoneRun(ctx context.Context, pool *pgxpool.Pool, lock *d
 		}
 	}
 	if found.shadow {
+		// INV: ST-6 — the recorded owner's access is proven before the
+		// first drop, which runs as that owner.
+		if err := preflight.CheckCopySwapOwnerUsage(ctx, pool, proof.ShadowFidelity.Owner, cp.Schema, cp.Table); err != nil {
+			return discarded, err
+		}
 		if err := dropRecordedShadow(ctx, pool, lock, proof, r.opts.Shadow); err != nil {
 			return discarded, err
 		}
