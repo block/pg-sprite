@@ -850,9 +850,10 @@ func sentinelCode(err error) Code {
 		return CodeAttachPartitionColumnRowType
 	case errors.Is(err, errAttachIndexUnsupported):
 		return CodeAttachPartitionIndexUnsupported
-	case errors.Is(err, errAttachProofNotPlainTable):
-		// The index step refuses a table that is not plain first, under this
-		// code; the proof step's check is the same refusal reached later.
+	case errors.Is(err, errAttachProofTableKind):
+		// The index step refuses a relation that is not a plain table first,
+		// under this code; the proof step's check is the same refusal
+		// reached later.
 		return CodeAttachPartitionIndexUnsupported
 	case errors.Is(err, errAttachedUnderAnotherBound):
 		return CodeAttachPartitionUnderAnotherBound

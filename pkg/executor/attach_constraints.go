@@ -34,14 +34,20 @@ import (
 //
 // Every step reads the catalog and decides, so a rerun resumes, and a helper
 // left behind by a stop after SET NOT NULL is dropped by the next call.
+//
+// The table may itself be partitioned. Each CHECK, and the helper, then
+// reaches every partition below it (attach_proof.go), SET NOT NULL recurses
+// and skips each partition's scan on its copy of the validated helper, and
+// dropping the helper drops every copy.
 
 var (
 	// errAttachColumnMissing is returned when the table lacks a column the
 	// parent declares NOT NULL, which the attach would refuse anyway.
 	errAttachColumnMissing = errors.New("the table lacks a column of the partitioned parent")
 	// errAttachNotNullNotValid is returned for a column whose not-null
-	// constraint is NOT VALID (PostgreSQL 18). Setting it NOT NULL would
-	// validate it under ACCESS EXCLUSIVE.
+	// constraint is NOT VALID (PostgreSQL 18), on the table or on a
+	// partition below it. Setting it NOT NULL would validate the table's
+	// under ACCESS EXCLUSIVE, and leaves a partition's NOT VALID.
 	errAttachNotNullNotValid = errors.New("the column's not-null constraint is NOT VALID")
 	// errAttachColumnRowType is returned for a nullable column of a
 	// composite type the parent declares NOT NULL. Its IS NOT NULL is the
@@ -385,7 +391,10 @@ func readAttachColumn(ctx context.Context, tx briefTx, table attachTable, column
 // setAttachNotNull runs SET NOT NULL in one brief transaction. Under the
 // table's lock it proves the table and that the helper CHECK is still there,
 // with the helper's expression, and validated, so the statement skips its
-// scan; it reads back the column NOT NULL before the commit.
+// scan; it reads back the column NOT NULL before the commit. The readback
+// also refuses a NOT VALID not-null on the table or any partition below it:
+// readAttachColumn checked that before this transaction, and one added since
+// survives the statement, which by then holds every partition's lock.
 func setAttachNotNull(ctx context.Context, tx briefTx, helper attachProof, column, setSQL string) error {
 	return tx.run(ctx, "set column "+column+" of "+helper.qualified()+" NOT NULL", catalogReadPath(), true,
 		func(ctx context.Context, tx pgx.Tx) error {
@@ -415,6 +424,9 @@ func setAttachNotNull(ctx context.Context, tx briefTx, helper attachProof, colum
 			if !c.notNull {
 				return fmt.Errorf("%w: column %q of %s allows NULL after SET NOT NULL", ErrInvariantViolation, column, helper.qualified())
 			}
+			if c.notValid {
+				return fmt.Errorf("%w: column %q of %s", errAttachNotNullNotValid, column, helper.qualified())
+			}
 			return nil
 		})
 }
@@ -435,17 +447,27 @@ func dropAttachHelper(ctx context.Context, pool *pgxpool.Pool, tx briefTx, helpe
 	return dropAttachProof(ctx, pool, helper, holderWait, tracker)
 }
 
-// attachColumnSQL reads whether a column refuses NULL; whether its not-null
-// constraint is NOT VALID (only PostgreSQL 18 catalogs one); its name as
-// the server prints it; and whether its type is composite, following a
-// domain down to its base type. Every relation, operator, and function is
-// pg_catalog-qualified (CO-9).
+// attachColumnSQL reads whether a column refuses NULL; whether a not-null
+// constraint on it is NOT VALID (only PostgreSQL 18 catalogs one), on the
+// table or, for a partitioned table, on any partition below it, where SET
+// NOT NULL on the table leaves it NOT VALID; its name as the server prints
+// it; and whether its type is composite, following a domain down to its
+// base type. A partition's column is matched by name, because its attnum
+// may differ. pg_partition_tree lists nothing for a table that is not
+// partitioned, so the table itself is listed apart. Every relation,
+// operator, and function is pg_catalog-qualified (CO-9).
 const attachColumnSQL = `SELECT a.attnotnull,
 	       EXISTS (
 	         SELECT 1 FROM pg_catalog.pg_constraint k
-	          WHERE k.conrelid OPERATOR(pg_catalog.=) a.attrelid
+	           JOIN pg_catalog.pg_attribute d
+	             ON d.attrelid OPERATOR(pg_catalog.=) k.conrelid
+	            AND d.attnum OPERATOR(pg_catalog.=) k.conkey[1]
+	          WHERE k.conrelid IN (
+	                  SELECT a.attrelid
+	                  UNION
+	                  SELECT t.relid FROM pg_catalog.pg_partition_tree(a.attrelid::pg_catalog.regclass) t)
+	            AND d.attname OPERATOR(pg_catalog.=) a.attname
 	            AND k.contype::pg_catalog.text OPERATOR(pg_catalog.=) 'n'
-	            AND k.conkey[1] OPERATOR(pg_catalog.=) a.attnum
 	            AND NOT k.convalidated),
 	       pg_catalog.quote_ident(a.attname::pg_catalog.text),
 	       (WITH RECURSIVE chain AS (

@@ -1055,8 +1055,9 @@ first, and its proof and read-back covering the partitions directly under it
 `TestAddPartitionedForeignKeySettlesAPartitionCreatedUnderASubPartition`,
 `TestAddPartitionedForeignKeySubPartitionChangedAfterItsStep`,
 `TestAddPartitionedForeignKeySubPartitionLockDeadlock`).
-The online attach's proof and constraint steps hold `ACCESS EXCLUSIVE` on one table only for three
-catalog-only statements, each in a brief transaction under the pool's `lock_timeout` and
+The online attach's proof and constraint steps hold `ACCESS EXCLUSIVE` on the table, and, for a
+partitioned table, on every partition below it, which the wait outside the lock queue watches too,
+only for three catalog-only statements, each in a brief transaction under the pool's `lock_timeout` and
 `statement_timeout` and each requested only after the wait outside the lock queue above: a proof's
 or the `NOT NULL` helper's `ADD CONSTRAINT ... CHECK ... NOT VALID`, which scans nothing
 (`pkg/executor/attach_proof.go`), each column's `SET NOT NULL`, which runs only once the validated
@@ -1068,7 +1069,9 @@ helper proves the column holds no `NULL`, so it skips its scan
 (`TestEnsureAttachProofAddStopsOnItsLockBudget`, `TestEnsureAttachProofWaitsOutALongReaderBeforeItsAdd`,
 `TestEnsureAttachProofValidateStoppedOnItsLockBudgetResumes`, `TestDropAttachProofWaitsOutALongReader`,
 `TestEnsureAttachConstraintsWaitsOutALongReaderBeforeSetNotNull`,
-`TestEnsureAttachConstraintsValidatesOneHelperForThreeNotNullColumns`).
+`TestEnsureAttachConstraintsValidatesOneHelperForThreeNotNullColumns`,
+`TestEnsureAttachProofWaitsOutALongReaderOfANestedLeaf`). On a partitioned table each of those
+statements locks every partition, so its hold grows with the number of partitions.
 A commit on a server that waits for synchronous standbys holds the step's locks until a standby
 confirms it. PostgreSQL turns `statement_timeout` off before it finishes the transaction, so no
 server timeout ends the wait; a cancel ends it, but only after the commit is durable on the primary,
@@ -1968,16 +1971,21 @@ The online attach's proof and constraint steps (`pkg/executor/attach_proof.go`,
 `pkg/executor/attach_proof_drop.go`, and `pkg/executor/attach_constraints.go`, unexported) name a
 table and a constraint in every `ADD`, `VALIDATE`, `SET NOT NULL`, and `DROP`, and in the
 transaction that runs each one they lock the table `SHARE UPDATE EXCLUSIVE`, ahead of the
-statement's own lock, and prove under it that its name still resolves to the plain table the run resolved
+statement's own lock, and prove under it that its name still resolves to the plain or partitioned table the run resolved,
+refusing any other kind as `attach-partition-index-unsupported`
 (`lockAndProveAttachProofTable`) and decide again from the constraint under the name
 (`readAttachProof`, `decideAttachProof`): a `CHECK` the step decided on must keep its OID and state,
-the `NOT NULL` helper must still be validated before a `SET NOT NULL`, and a name held by a
+the `NOT NULL` helper must still be validated before a `SET NOT NULL`, the readback after it
+refuses a `NOT VALID` not-null on the table or any partition below it, added since the step read the
+column, as `attach-partition-not-null-not-valid`, and a name held by a
 constraint that is not that `CHECK` — for a parent's `CHECK` or the helper, one of another
 expression — is refused as `attach-partition-proof-name-taken` and left as it is; the constraint
 step also proves the parent is still a partitioned table before and after it runs
 (`TestEnsureAttachProofRefusesATableRenamedSinceItWasResolved`,
 `TestEnsureAttachProofRefusesACheckChangedBeforeItsValidate`,
 `TestEnsureAttachProofTakesACheckThatLandedBeforeItsAdd`, `TestSetAttachNotNullRefusesAMissingHelper`,
+`TestEnsureAttachProofRefusesAView`, `TestEnsureAttachProofRefusesAForeignTable`,
+`TestSetAttachNotNullRefusesANotValidNotNullAddedOnALeafBeforeTheStatement`,
 `TestEnsureAttachConstraintsRefusesAnotherCheckUnderTheHelpersName`,
 `TestEnsureAttachConstraintsRefusesAParentThatIsGone`,
 `TestDropAttachProofRefusesANameHeldByAnotherConstraint`). `DropAttachLeftovers`
