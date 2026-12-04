@@ -901,11 +901,15 @@ timeouts and backoffs together, and stops before its row says `cutover` with
 `TestRunnerCutsOverOnceAReaderEndsMidWait`); `pkg/migrate` hands a copy-and-swap run's one
 `CopySwapOptions.LockTimeout` (the CLI's `--lock-timeout`) to every step that locks the source,
 the shadow, or the retained source — the shadow build, the write fence, each copy, verification,
-and flush transaction, the gate, the inspections, each cutover attempt, and the old-table drop —
-and refuses one not shorter than half those steps' `statement_timeout` before anything is read, so a
-lowered budget bounds the old-table drop as it bounds the swap
+and flush transaction, the gate, the inspections, the shadow's `ANALYZE`, each cutover attempt, and
+the old-table drop — and refuses one not shorter than half those steps' `statement_timeout` before
+anything is read, so a lowered budget bounds the old-table drop as it bounds the swap
 (`TestCopySwapLockTimeoutReachesEveryStep`,
-`TestCopyAndSwapOldTableDropGivesWayWithinTheRunsLockTimeout`); `pg-sprite discard` hands its
+`TestCopyAndSwapOldTableDropGivesWayWithinTheRunsLockTimeout`), and each `Runner` step sets that
+budget for its own transactions rather than a default or the pool's
+(`TestRunnerQuiescedStepsTakeTheRunsLockTimeout`, `TestRunnerCommittedSwapStepsTakeTheRunsLockTimeout`,
+`TestRunnerDiscardStepsTakeTheRunsLockTimeout`, `TestRunnerDiscardGoneStepsTakeTheRunsLockTimeout`,
+`TestRunnerLiveStepsTakeTheRunsLockTimeout`); `pg-sprite discard` hands its
 `--lock-timeout` to the `Runner` as `RunOptions.Shadow.LockTimeout`, the bound of each of
 `Discard`'s and `DiscardGone`'s `ACCESS EXCLUSIVE` drops — the shadow drop and the write fence
 removal, recorded or left without a row — and refuses one not shorter than their

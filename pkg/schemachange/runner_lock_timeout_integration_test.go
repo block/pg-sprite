@@ -2,7 +2,9 @@ package schemachange_test
 
 import (
 	"context"
+	"maps"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -97,16 +99,21 @@ func budgetSetter() string {
 	}
 }
 
-// assertEveryBudgetIsTheRuns checks that the runs recorded at least one
-// budget and that every budget recorded is runLockTimeout.
-func (r *lockBudgetRecorder) assertEveryBudgetIsTheRuns(t *testing.T) {
+// assertEveryBudgetIsTheRuns checks that each of steps set a budget, so a
+// step that stops setting its own lock_timeout fails rather than falling
+// back to the pool's, and that every budget recorded is runLockTimeout.
+func (r *lockBudgetRecorder) assertEveryBudgetIsTheRuns(t *testing.T, steps ...string) {
 	t.Helper()
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	require.NotEmpty(t, r.budgets, "the runs set their transactions' budgets on the recorded pool")
+	seen := map[string]bool{}
 	want := strconv.FormatInt(runLockTimeout.Milliseconds(), 10)
 	for _, b := range r.budgets {
+		seen[b.step] = true
 		assert.Equal(t, want, b.millis, "the lock_timeout %s set is the run's", b.step)
+	}
+	for _, step := range steps {
+		assert.True(t, seen[step], "no transaction of %s set a lock_timeout; the steps that did: %v", step, slices.Sorted(maps.Keys(seen)))
 	}
 }
 
@@ -167,20 +174,40 @@ func TestRunnerQuiescedStepsTakeTheRunsLockTimeout(t *testing.T) {
 	require.Error(t, err)
 	require.Equal(t, schemachange.CauseResumeTerminal, schemachange.RefusalCauseOf(err), "the retained source still stands")
 
-	recorder.assertEveryBudgetIsTheRuns(t)
+	recorder.assertEveryBudgetIsTheRuns(t,
+		"schemachange.buildShadow",
+		"schemachange.inspectShadow",
+		"schemachange.installWriteFence",
+		"schemachange.dropShadow",
+		"schemachange.dropWriteFence",
+		"copier.(*Copier).readBounded",
+		"copier.(*Copier).guard",
+		"checksum.(*Verifier).guard",
+		"schemachange.analyzeShadow",
+		"schemachange.gateCutover",
+		"schemachange.swapInTx",
+		"schemachange.relationBearsName",
+	)
 }
 
 // A cutover row whose swap committed takes the run's lock timeout both
 // where a restart reads the catalog to refuse it and where a plain run
-// reads it, finds the swap, and drops the old table.
+// reads it, finds the swap, and drops the old table. The preflight's read
+// of the same row sets no lock_timeout of its own: it runs under the
+// pool's session value, as the preflight's other reads do.
 func TestRunnerCommittedSwapStepsTakeTheRunsLockTimeout(t *testing.T) {
 	f := newRunnerFixture(t)
 	f.createOrders(t)
 	f.committedCutoverRow(t)
+	shape := f.copySwapShape(t)
 	pool, recorder := recordingPool(t, f.cfg)
 	f.pool = pool
 
-	_, err := f.run(t, "orders", restartAlter, lockTimeoutOptions(schemachange.RunOptions{Restart: true}))
+	held, err := schemachange.MeasureResumeHeld(t.Context(), f.pool, f.store, shape, false)
+	require.NoError(t, err)
+	require.True(t, held.SwapCommitted, "the preflight read the committed swap from the catalog")
+
+	_, err = f.run(t, "orders", restartAlter, lockTimeoutOptions(schemachange.RunOptions{Restart: true}))
 	require.Error(t, err)
 	require.Equal(t, schemachange.CauseRestartSwapCommitted, schemachange.RefusalCauseOf(err))
 
@@ -189,7 +216,10 @@ func TestRunnerCommittedSwapStepsTakeTheRunsLockTimeout(t *testing.T) {
 	require.True(t, result.FinishedEarlierSwap)
 	require.True(t, result.OldTableDropped)
 
-	recorder.assertEveryBudgetIsTheRuns(t)
+	recorder.assertEveryBudgetIsTheRuns(t,
+		"schemachange.inspectSwapped",
+		"schemachange.dropOldTable",
+	)
 }
 
 // Runner.Discard takes the run's lock timeout both for leftovers no row
@@ -225,7 +255,11 @@ func TestRunnerDiscardStepsTakeTheRunsLockTimeout(t *testing.T) {
 	require.Equal(t, checkpoint.PhaseVerifying, discarded.RowPhase)
 	require.True(t, discarded.WriteFence, "the recorded fence came off")
 
-	recorder.assertEveryBudgetIsTheRuns(t)
+	recorder.assertEveryBudgetIsTheRuns(t,
+		"schemachange.(*Runner).findRelationLeftovers",
+		"schemachange.dropShadow",
+		"schemachange.dropWriteFence",
+	)
 }
 
 // Runner.DiscardGone takes the run's lock timeout where it reads what a
@@ -246,14 +280,19 @@ func TestRunnerDiscardGoneStepsTakeTheRunsLockTimeout(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, schemachange.ShadowName(f.schema, "orders"), discarded.Shadow)
 
-	recorder.assertEveryBudgetIsTheRuns(t)
+	recorder.assertEveryBudgetIsTheRuns(t,
+		"schemachange.(*Runner).findGoneRelations",
+		"schemachange.dropRecordedShadowTx",
+	)
 }
 
 // A live run takes the run's lock timeout where it builds its shadow,
-// where a first save that fails drops that shadow again, and at its
+// where a first save that fails drops that shadow again, where it flushes
+// the changes a writer makes during the copy and the catch-up, and at its
 // cutover gate.
 func TestRunnerLiveStepsTakeTheRunsLockTimeout(t *testing.T) {
-	f := newDecodingFixture(t, 100)
+	const seeded = 2500
+	f := newDecodingFixture(t, seeded)
 	pool, recorder := recordingPool(t, f.cfg)
 	f.pool = pool
 
@@ -266,9 +305,20 @@ func TestRunnerLiveStepsTakeTheRunsLockTimeout(t *testing.T) {
 	_, err = r.Run(runCtx, f.pool, f.target, f.liveStatement(t))
 	require.ErrorIs(t, err, context.Canceled, "the first save failed, and the slot and shadow were taken back")
 
-	result, err := f.runLive(t, lockTimeoutOptions(schemachange.RunOptions{}))
+	w := f.startWriter(t, seeded, liveWriterInterval)
+	var writes int
+	result, err := f.runLive(t, lockTimeoutOptions(schemachange.RunOptions{AfterCheckpoint: untilVerifying(t, w, &writes, nil)}))
 	require.NoError(t, err)
 	require.Equal(t, checkpoint.PhaseDone, result.Checkpoint.Phase)
+	require.Positive(t, writes, "the source was written while the run was in progress")
 
-	recorder.assertEveryBudgetIsTheRuns(t)
+	recorder.assertEveryBudgetIsTheRuns(t,
+		"schemachange.buildShadow",
+		"schemachange.dropShadow",
+		"copier.(*Copier).guard",
+		"applier.(*Flusher).guard",
+		"checksum.(*Verifier).guard",
+		"schemachange.gateCutover",
+		"schemachange.swapInTx",
+	)
 }

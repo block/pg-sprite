@@ -334,6 +334,7 @@ retry. Every step below runs under it:
 | Write fence removal (`--block-writes` with `--keep-old`; every `--restart`, live runs included; the unwind after a failed first save) | `ACCESS EXCLUSIVE` on the source or the `_old` table, requested even when no fence stands | any reader or writer, and the readers and writers that queue behind the request |
 | Each copy chunk, verification chunk, and flush of captured changes | `ACCESS SHARE` on the source and the shadow | DDL on the table |
 | Cutover gate, the shadow's and the swapped table's inspection on a resume | none of its own: catalog reads | — |
+| Statistics refresh of the shadow (`ANALYZE`, before the swap; see [Run it](#run-it)) | `SHARE UPDATE EXCLUSIVE` on the shadow only | another `ANALYZE`, a `VACUUM`, or DDL on the shadow |
 | Each cutover attempt | `ACCESS EXCLUSIVE` on the source and the shadow | any reader or writer (see below) |
 | Drop of the retained source (without `--keep-old`) | `ACCESS EXCLUSIVE` on the `_old` table | any reader or writer of the old table |
 
