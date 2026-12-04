@@ -90,13 +90,8 @@ func writeStatusRun(b *strings.Builder, run statusRun) {
 		return
 	}
 	resume := "re-run the same pg-sprite migrate --copy-and-swap command"
-	switch {
-	case run.fenced():
+	if run.blockedWrites {
 		resume += " with --block-writes " + run.Table
-	case run.WriteFenceStandingUnknown != nil:
-		// The fence the swap may have carried to the retained copy could
-		// not be read, so whether the run blocked writes is not known.
-		resume += " (with --block-writes " + run.Table + " if the run blocked writes)"
 	}
 	fmt.Fprintf(b, "    next: %s to resume, or abandon the change with: pg-sprite discard %s\n", resume, run.Table)
 	if run.Phase == checkpoint.PhaseCutover.String() {

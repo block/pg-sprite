@@ -104,8 +104,8 @@ func TestRenderStatusStandingAndNotStandingWriteFence(t *testing.T) {
 		Sessions:        []session{},
 		CheckpointTable: checkpointTablePresent,
 		StoppedRuns: []statusRun{
-			{Table: "public.ledger", Phase: "verifying", UpdatedAt: saved, WriteFence: true, WriteFenceStanding: new(false)},
-			{Table: "public.orders", Phase: "verifying", UpdatedAt: saved, WriteFence: true, WriteFenceStanding: new(true)},
+			{Table: "public.ledger", Phase: "verifying", UpdatedAt: saved, WriteFence: true, WriteFenceStanding: new(false), blockedWrites: true},
+			{Table: "public.orders", Phase: "verifying", UpdatedAt: saved, WriteFence: true, WriteFenceStanding: new(true), blockedWrites: true},
 		},
 	})
 	assert.Equal(t, "no active pg-sprite sessions\n"+
@@ -130,6 +130,7 @@ func TestRenderStatusCutoverRunFencedOnTheRetainedSource(t *testing.T) {
 			Phase:              "cutover",
 			UpdatedAt:          time.Date(2026, 11, 28, 10, 15, 2, 0, time.UTC),
 			WriteFenceStanding: new(true),
+			blockedWrites:      true,
 		}},
 	})
 	assert.Equal(t, "no active pg-sprite sessions\n"+
@@ -165,8 +166,8 @@ func TestRenderStatusRunningRunBeforeCutoverFencedOnTheTable(t *testing.T) {
 
 // A run whose schema the role may not enter has a fence status could not
 // read: the line says it is unknown and why, never that there is none. The
-// trigger itself, read from the catalogs, is on the table, so the resume
-// still carries --block-writes.
+// row records a run that blocked writes, so the resume still carries
+// --block-writes.
 func TestRenderStatusWriteFenceUnknownForASchemaTheRoleMayNotEnter(t *testing.T) {
 	reason := writeFenceUnknownPermissionDenied
 	text := renderStatus(statusReport{
@@ -178,6 +179,7 @@ func TestRenderStatusWriteFenceUnknownForASchemaTheRoleMayNotEnter(t *testing.T)
 			UpdatedAt:                 time.Date(2026, 11, 28, 10, 15, 2, 0, time.UTC),
 			WriteFence:                true,
 			WriteFenceStandingUnknown: &reason,
+			blockedWrites:             true,
 			schema:                    "billing",
 		}},
 	})
@@ -189,10 +191,10 @@ func TestRenderStatusWriteFenceUnknownForASchemaTheRoleMayNotEnter(t *testing.T)
 }
 
 // After a committed swap the table under the source's name carries no
-// fence trigger, and the fence, if the run blocked writes, stands on the
-// retained copy. When that copy cannot be read the resume line cannot say
-// whether --block-writes is needed, so it names the flag as conditional
-// rather than leaving it out.
+// fence trigger, and the fence of a run that blocked writes stands on the
+// retained copy. When that copy cannot be read the fence line says so, and
+// the resume line still names --block-writes outright: the row, not the
+// fence, records that the run blocked writes.
 func TestRenderStatusResumeOfACutoverRowWhoseFenceIsUnknown(t *testing.T) {
 	reason := writeFenceUnknownPermissionDenied
 	text := renderStatus(statusReport{
@@ -203,10 +205,36 @@ func TestRenderStatusResumeOfACutoverRowWhoseFenceIsUnknown(t *testing.T) {
 			Phase:                     "cutover",
 			UpdatedAt:                 time.Date(2026, 11, 28, 10, 15, 2, 0, time.UTC),
 			WriteFenceStandingUnknown: &reason,
+			blockedWrites:             true,
 			schema:                    "billing",
 		}},
 	})
-	assert.Contains(t, text, "    next: re-run the same pg-sprite migrate --copy-and-swap command (with --block-writes billing.orders if the run blocked writes) to resume, or abandon the change with: pg-sprite discard billing.orders\n")
+	assert.Contains(t, text, "    write fence: unknown (permission denied on schema billing)")
+	assert.Contains(t, text, "    next: re-run the same pg-sprite migrate --copy-and-swap command with --block-writes billing.orders to resume, or abandon the change with: pg-sprite discard billing.orders\n")
+}
+
+// The resume line follows the mode the row records, as migrate does when
+// it decides whether a resume may continue the run, not the fence trigger
+// on the table: a run that blocked writes whose fence was dropped by hand
+// still resumes only under --block-writes, and a live run's table that
+// carries a trigger of the fence's name resumes without it.
+func TestRenderStatusResumeFollowsTheRowsModeNotTheFence(t *testing.T) {
+	saved := time.Date(2026, 11, 28, 10, 15, 2, 0, time.UTC)
+	text := renderStatus(statusReport{
+		Sessions:        []session{},
+		CheckpointTable: checkpointTablePresent,
+		StoppedRuns: []statusRun{
+			{Table: "public.ledger", Phase: "verifying", UpdatedAt: saved, WriteFenceStanding: new(false), blockedWrites: true},
+			{Table: "public.orders", Phase: "copying", UpdatedAt: saved, WriteFence: true, WriteFenceStanding: new(false)},
+		},
+	})
+	assert.Equal(t, "no active pg-sprite sessions\n"+
+		"copy-and-swap runs with a checkpoint row: 2\n"+
+		"  public.ledger: stopped in phase verifying, last saved 2026-11-28T10:15:02Z\n"+
+		"    next: re-run the same pg-sprite migrate --copy-and-swap command with --block-writes public.ledger to resume, or abandon the change with: pg-sprite discard public.ledger\n"+
+		"  public.orders: stopped in phase copying, last saved 2026-11-28T10:15:02Z\n"+
+		"    write fence: installed but not refusing writes (disabled, enabled for replica sessions only, or not of the fence's shape); public.orders takes writes meanwhile\n"+
+		"    next: re-run the same pg-sprite migrate --copy-and-swap command to resume, or abandon the change with: pg-sprite discard public.orders\n", text)
 }
 
 // A lost slot has no restart position, so its retained WAL is unknown for

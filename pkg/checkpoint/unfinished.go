@@ -22,6 +22,10 @@ type Unfinished struct {
 	// SlotName is the replication slot the row names, empty for a run that
 	// decodes no WAL.
 	SlotName string
+	// PublicationName is the publication the row names, empty for a run
+	// that decodes no WAL. With SlotName it records the run's mode
+	// (BlockedWrites, StreamedWrites).
+	PublicationName string
 	// Statement is the SQL text the run is carrying out, empty in a row an
 	// engine that did not record it wrote.
 	Statement string
@@ -34,7 +38,7 @@ type Unfinished struct {
 // statement column is NULL in a row an engine that did not record it
 // wrote.
 const unfinishedSQL = `
-SELECT schema_name, table_name, phase, slot_name, statement, updated_at
+SELECT schema_name, table_name, phase, slot_name, publication_name, statement, updated_at
 FROM ` + tableIdent + `
 WHERE ` + nonTerminalPhaseSQL + `
 ORDER BY schema_name, table_name`
@@ -53,7 +57,7 @@ func (s *Store) Unfinished(ctx context.Context) ([]Unfinished, error) {
 	unfinished, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (Unfinished, error) {
 		var u Unfinished
 		var statement pgtype.Text
-		err := row.Scan(&u.Schema, &u.Table, &u.Phase, &u.SlotName, &statement, &u.UpdatedAt)
+		err := row.Scan(&u.Schema, &u.Table, &u.Phase, &u.SlotName, &u.PublicationName, &statement, &u.UpdatedAt)
 		u.Statement = statement.String
 		return u, err
 	})
