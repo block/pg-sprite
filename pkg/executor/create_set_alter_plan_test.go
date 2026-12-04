@@ -65,6 +65,7 @@ func TestPlanCreateSetWithAltersRefusesAnAlterTheSetCannotRun(t *testing.T) {
 		{"adds a unique column", `ALTER TABLE app.orders ADD COLUMN kind order_kind UNIQUE`},
 		{"adds a check", `ALTER TABLE app.orders ADD COLUMN kind order_kind CHECK (kind <> 'retail')`},
 		{"computes a default", `ALTER TABLE app.orders ADD COLUMN kind order_kind, ADD COLUMN seen timestamptz DEFAULT now()`},
+		{"adds the column only if it is missing", `ALTER TABLE app.orders ADD COLUMN IF NOT EXISTS kind order_kind`},
 		{"adds NOT NULL with no default", `ALTER TABLE app.orders ADD COLUMN kind order_kind NOT NULL`},
 		{"adds a generated column", `ALTER TABLE app.orders ADD COLUMN kind order_kind, ADD COLUMN doubled bigint GENERATED ALWAYS AS (id * 2) STORED`},
 		{"uses no type of the set", `ALTER TABLE app.orders ADD COLUMN note text`},

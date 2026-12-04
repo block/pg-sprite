@@ -76,6 +76,20 @@ func TestExecuteCreateSetAddsAColumnOfItsTypeToALiveTable(t *testing.T) {
 		assert.False(t, exists, "the type rolled back with the alter")
 	})
 
+	t.Run("a column naming the type with its schema", func(t *testing.T) {
+		pool, schema := newPool(t)
+		liveOrders(t, pool, schema)
+		alter := fmt.Sprintf("ALTER TABLE %[1]s.orders ADD COLUMN kind %[1]s.order_kind DEFAULT 'retail', ADD COLUMN note text",
+			pgx.Identifier{schema}.Sanitize())
+		set := createSetFor(t, pool, schema, []string{"CREATE TYPE order_kind AS ENUM ('retail')"}, nil)
+		set.Alters = []executor.CreateSetAlter{alterFor(t, pool, schema, "orders", alter)}
+
+		_, err := executor.ExecuteCreateSet(t.Context(), pool, set, enumCreateBudget, enumCreateRetry)
+		require.NoError(t, err, "a qualified column of the set's type is proven against the probe's copy")
+		assert.True(t, columnExists(t, pool, schema, "orders", "kind"))
+		assert.True(t, columnExists(t, pool, schema, "orders", "note"))
+	})
+
 	t.Run("a reviewed set lists the alter last", func(t *testing.T) {
 		pool, schema := newPool(t)
 		alter := liveOrders(t, pool, schema)
@@ -147,4 +161,45 @@ func TestExecuteCreateSetRefusesAnAlterItsProofDoesNotCover(t *testing.T) {
 			assert.False(t, exists, "nothing ran")
 		})
 	}
+}
+
+// A create set adds columns to a live table only when the server proves,
+// before the set runs, that each one adds on the catalog alone. A column
+// whose type rewrites the table, here a domain with a CHECK, would rewrite
+// it under the set's lock, and IF NOT EXISTS would leave a column already
+// there in place whatever its type. Both refuse the set with nothing run.
+func TestExecuteCreateSetRefusesAnAlterThatIsNotCatalogOnly(t *testing.T) {
+	t.Run("a column whose type rewrites the table", func(t *testing.T) {
+		pool, schema := newPool(t)
+		liveOrders(t, pool, schema)
+		_, err := pool.Exec(t.Context(), fmt.Sprintf("CREATE DOMAIN %s.positive_quantity AS integer CHECK (VALUE > 0)", pgx.Identifier{schema}.Sanitize()))
+		require.NoError(t, err)
+		alter := fmt.Sprintf("ALTER TABLE %[1]s.orders ADD COLUMN kind order_kind, ADD COLUMN quantity %[1]s.positive_quantity DEFAULT '1'",
+			pgx.Identifier{schema}.Sanitize())
+		set := createSetFor(t, pool, schema, []string{"CREATE TYPE order_kind AS ENUM ('retail')"}, nil)
+		set.Alters = []executor.CreateSetAlter{alterFor(t, pool, schema, "orders", alter)}
+
+		_, err = executor.ExecuteCreateSet(t.Context(), pool, set, enumCreateBudget, enumCreateRetry)
+		require.ErrorIs(t, err, executor.ErrCreateSetAlter)
+		assert.ErrorContains(t, err, `"quantity", which has a type that rewrites`)
+		_, _, exists := enumTypeState(t, pool, schema, "order_kind")
+		assert.False(t, exists, "nothing ran")
+		assert.False(t, columnExists(t, pool, schema, "orders", "kind"))
+	})
+
+	t.Run("a column added only if it is missing", func(t *testing.T) {
+		pool, schema := newPool(t)
+		liveOrders(t, pool, schema)
+		_, err := pool.Exec(t.Context(), fmt.Sprintf("ALTER TABLE %s.orders ADD COLUMN kind text", pgx.Identifier{schema}.Sanitize()))
+		require.NoError(t, err)
+		alter := fmt.Sprintf("ALTER TABLE %s.orders ADD COLUMN IF NOT EXISTS kind order_kind", pgx.Identifier{schema}.Sanitize())
+		set := createSetFor(t, pool, schema, []string{"CREATE TYPE order_kind AS ENUM ('retail')"}, nil)
+		set.Alters = []executor.CreateSetAlter{alterFor(t, pool, schema, "orders", alter)}
+
+		_, err = executor.ExecuteCreateSet(t.Context(), pool, set, enumCreateBudget, enumCreateRetry)
+		require.ErrorIs(t, err, executor.ErrCreateSetAlter)
+		assert.ErrorContains(t, err, "only if it is missing")
+		_, _, exists := enumTypeState(t, pool, schema, "order_kind")
+		assert.False(t, exists, "nothing ran")
+	})
 }

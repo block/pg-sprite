@@ -92,11 +92,13 @@ var ErrCreateSetPlanChanged = errors.New("create set SQL differs from the review
 // ErrCreateSetAlter is returned for a create set whose change to a live table
 // is not one it can run in the set's transaction: a statement other than an
 // ALTER TABLE in the set's schema that only adds columns, at least one of them
-// of a type the set creates, with no constraint, generated value, or default
-// that is not a constant, and no NOT NULL without a default. Anything more
-// would scan or rewrite the table, or build an index, while the set holds its
-// lock, and belongs in a step of its own. A set that creates no type alters
-// nothing.
+// of a type the set creates, with no IF NOT EXISTS, constraint, generated
+// value, or default that is not a constant, and no NOT NULL without a
+// default, each of which the server proves, before the set runs, to add on
+// the catalog alone. Anything more would scan or rewrite the table, or build
+// an index, while the set holds its lock, and belongs in a step of its own.
+// An IF NOT EXISTS would leave a column already there in place, whatever its
+// type. A set that creates no type alters nothing.
 var ErrCreateSetAlter = errors.New("a create set alters a live table only to add plain columns of the types it creates")
 
 // ErrCreateSetRowTypeColumn is returned for a create set where a column is
@@ -307,6 +309,9 @@ func executeCreateSet(ctx context.Context, pool *pgxpool.Pool, set CreateSet, b 
 		if planned := createSetStatements(createSetTypeStatements(set.Types), tables, alters); !slices.Equal(run.reviewed, planned) {
 			return rep, fmt.Errorf("review the create set for %s: %w", createSetName(schema, set.Types, tables), ErrCreateSetPlanChanged)
 		}
+	}
+	if err := proveCreateSetAlters(ctx, pool, set.Types, alters); err != nil {
+		return rep, err
 	}
 	// Every deterministic relation name the set claims is proved free before
 	// the transaction begins, so an occupied name refuses the set with
@@ -591,6 +596,8 @@ func admitCreateSetAlter(schema string, types []string, tables []createSetTableR
 			return fmt.Errorf("%w: %q does more than add columns to %s", ErrCreateSetAlter, st.SQL(), target)
 		}
 		switch {
+		case op.IfNotExists:
+			return fmt.Errorf("%w: %q adds the column %q only if it is missing, which would leave a column of another type in place", ErrCreateSetAlter, st.SQL(), op.Column)
 		case op.GeneratedStored:
 			return fmt.Errorf("%w: %q adds the generated column %q", ErrCreateSetAlter, st.SQL(), op.Column)
 		case len(op.InlineConstraints) > 0:
@@ -608,6 +615,63 @@ func admitCreateSetAlter(schema string, types []string, tables []createSetTableR
 		return fmt.Errorf("%w: %q adds no column of a type the set creates", ErrCreateSetAlter, st.SQL())
 	}
 	return nil
+}
+
+// proveCreateSetAlters asks the server what adding each column of alters
+// costs, before the set runs, and refuses the set unless every column is
+// proven to add on the catalog alone (statement.AddColumnInPlace). The
+// syntax admitCreateSetAlter reads cannot tell: a column's type alone can
+// rewrite the table, as a domain with a constraint does, or run code a
+// user defined. The probes create the set's types beside the probe table,
+// so a column of one of them is proven as the set will add it.
+func proveCreateSetAlters(ctx context.Context, pool *pgxpool.Pool, types []CreateSetType, alters []statement.Statement) error {
+	if len(alters) == 0 {
+		return nil
+	}
+	enums := make([]statement.DesiredEnumType, 0, len(types))
+	for _, typ := range types {
+		enum, ok := statement.EnumTypeOf(typ.Statement)
+		if !ok {
+			return fmt.Errorf("%w: a create set's type runs CREATE TYPE ... AS ENUM, got %s", ErrInvariantViolation, typ.Statement.Kind())
+		}
+		enums = append(enums, enum)
+	}
+	for _, st := range alters {
+		target := qualifiedName(st.Schema(), st.Table())
+		proofs, err := preflight.AddColumnRewrites(ctx, pool, st.Schema(), st.Table(), st.SQL(), enums...)
+		if err != nil {
+			return fmt.Errorf("prove what %q costs %s: %w", st.SQL(), target, err)
+		}
+		ops, err := statement.ParseOps(st.SQL())
+		if err != nil {
+			return fmt.Errorf("read the change %q makes to %s: %w", st.SQL(), target, err)
+		}
+		for _, op := range ops {
+			if proof := proofs[op.Column]; proof != statement.AddColumnInPlace {
+				return fmt.Errorf("%w: %q adds the column %q, which %s", ErrCreateSetAlter, st.SQL(), op.Column, createSetAlterCost(proof, target))
+			}
+		}
+	}
+	return nil
+}
+
+// createSetAlterCost says why a column the server did not prove adds on
+// the catalog alone cannot be added under the set's lock.
+func createSetAlterCost(proof statement.AddColumnProof, target string) string {
+	switch proof {
+	case statement.AddColumnTypeRewrites:
+		return "has a type that rewrites " + target
+	case statement.AddColumnDefaultRewrites:
+		return "has a default that rewrites " + target
+	case statement.AddColumnInPlaceScans:
+		return "makes the server scan " + target + " to check its NOT NULL"
+	case statement.AddColumnInPlaceRunsUserCode:
+		return "runs code a user defined to fill " + target
+	case statement.AddColumnUnproven:
+		return "could not be proven to add on the catalog alone, because another session held a lock the proof needed; run the change again"
+	default:
+		return "was not proven to add on the catalog alone"
+	}
 }
 
 // createSetTypeNames lists the names of a set's types, in order.

@@ -420,10 +420,14 @@ already holds, so a change that creates a type and uses it on an existing table 
 or neither. Each change is an `executor.CreateSetAlter`: a `preflight.CheckTable` proof for
 the table and the `ALTER TABLE` statement, which must target that table in the set's schema
 (ST-7). The executor admits only an `ALTER TABLE` that adds columns, at least one of them of
-a type the set creates, with no constraint, generated value, or default that is not a
-constant, and no `NOT NULL` without a default; anything else refuses with
+a type the set creates, with no `IF NOT EXISTS`, constraint, generated value, or default
+that is not a constant, and no `NOT NULL` without a default. Before the set runs, the
+server then proves each column adds on the catalog alone, with the add-column probe the
+planner uses (`preflight.AddColumnRewrites`), so a column whose type rewrites the table,
+such as a domain with a `CHECK`, is refused too. Anything else refuses with
 `ErrCreateSetAlter` before anything runs, since it would scan or rewrite the table, or build
-an index, while the set holds the table's lock. The changes run after every table, as the
+an index, while the set holds the table's lock. An `IF NOT EXISTS` would leave a column
+already there in place, whatever its type. The changes run after every table, as the
 session's own role rather than the creation role, under the schema then `public` as their
 search path. Adding a column takes `ACCESS EXCLUSIVE`, so each attempt first waits out the
 altered tables' long-lived readers and writers.
@@ -435,7 +439,8 @@ the statements alone: a duplicate type or table, two members that claim one name
 (`ErrDuplicateCreateName`), a type named after a table, a row-type column, a type in
 another schema (`ErrInvariantViolation`), and an empty set.
 `executor.PlanCreateSetWithAlters` does the same for a set with changes to live tables,
-which it lists last and admits as execution does.
+which it lists last and admits as execution does from the statements alone; the server's
+proof runs at execution.
 `executor.PreviewCreateSet` runs the same transaction, readback included, and rolls it
 back. Its report lists the same statements in the same order.
 `executor.ExecuteReviewedCreateSet` takes either list as the reviewed sequence and compares
