@@ -291,7 +291,10 @@ otherwise another package's checkpoint save waits out its lock timeout.
 
 The privilege-ladder tests additionally create throwaway **cluster-level
 roles** (`NewRole`), so the role behind an external `PG_DSN` needs
-`CREATEROLE` — a step up from "a database you can create schemas in".
+`CREATEROLE` — a step up from "a database you can create schemas in" — and
+the tests that take a database of their own (`NewDatabase`), such as every
+row-security executor test, need `CREATEDB`; they fail, rather than skip,
+when the server refuses it.
 The compose database and per-test containers connect as superuser, so
 this only matters when pointing `PG_DSN` at a shared server; tests whose
 requirements go further (replication attributes, extension ownership) skip
