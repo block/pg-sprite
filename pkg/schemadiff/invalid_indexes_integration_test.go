@@ -262,3 +262,86 @@ INSERT INTO %[1]s.events VALUES (1, 'dup', 'a'), (2, 'dup', 'a');`, schema))
 		t.Fatal("the listing did not return after the drop committed")
 	}
 }
+
+// A REINDEX CONCURRENTLY cancelled part-way leaves its copy of the index
+// invalid beside the index it rebuilt, and the listing names that index, so a
+// caller can say the copy is only a duplicate to drop. The server truncates a
+// long index's name to fit the copy's suffix, and the listing still finds the
+// index. An invalid index that only has a copy's suffix, with no valid index
+// of that name on its table, names none.
+func TestListInvalidIndexesNamesTheIndexAReindexCopyBelongsTo(t *testing.T) {
+	pool, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: testutil.StartPostgres(t)})
+	require.NoError(t, err)
+	t.Cleanup(pool.Close)
+	schema := testutil.NewSchema(t, pool)
+
+	const long = "orders_customer_region_created_at_status_and_priority_lookup_ix"
+	require.Len(t, long, 63)
+	_, err = pool.Exec(t.Context(), fmt.Sprintf(`
+CREATE TABLE %[1]s.pads (id bigint PRIMARY KEY, pad text NOT NULL);
+CREATE TABLE %[1]s.orders (id bigint PRIMARY KEY, region text NOT NULL);
+CREATE TABLE %[1]s.tags (id bigint PRIMARY KEY, name text NOT NULL);
+INSERT INTO %[1]s.pads SELECT g, 'x' FROM pg_catalog.generate_series(1, 100) g;
+INSERT INTO %[1]s.orders SELECT g, 'eu' FROM pg_catalog.generate_series(1, 100) g;
+INSERT INTO %[1]s.tags VALUES (1, 'dup'), (2, 'dup');
+CREATE INDEX pads_pad_idx ON %[1]s.pads (pad);
+CREATE INDEX %[2]s ON %[1]s.orders (region);`, schema, long))
+	require.NoError(t, err)
+	_, err = pool.Exec(t.Context(), fmt.Sprintf("CREATE UNIQUE INDEX CONCURRENTLY tags_name_ccnew ON %s.tags (name)", schema))
+	require.Error(t, err, "a unique build over duplicates leaves an invalid index with a copy's suffix")
+
+	// A repeatable-read snapshot holds each reindex in its wait for older
+	// snapshots, after it built its copy.
+	blocker, err := pool.BeginTx(t.Context(), pgx.TxOptions{IsoLevel: pgx.RepeatableRead})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = blocker.Rollback(context.WithoutCancel(t.Context())) })
+	var n int
+	require.NoError(t, blocker.QueryRow(t.Context(), fmt.Sprintf("SELECT count(*) FROM %s.pads", schema)).Scan(&n))
+	done := make(chan error, 2)
+	for _, index := range []string{"pads_pad_idx", long} {
+		go func() {
+			_, err := pool.Exec(t.Context(), fmt.Sprintf("REINDEX INDEX CONCURRENTLY %s.%s", schema, index))
+			done <- err
+		}()
+	}
+	var builders []uint32
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		got, err := schemadiff.ListInvalidIndexes(t.Context(), pool, schema)
+		if !assert.NoError(c, err) {
+			return
+		}
+		builders = builders[:0]
+		for _, ix := range got {
+			if ix.BuilderPID != 0 {
+				builders = append(builders, ix.BuilderPID)
+			}
+		}
+		assert.Len(c, builders, 2, "both reindexes must have built their copies")
+	}, 30*time.Second, 50*time.Millisecond)
+	for _, builder := range builders {
+		var cancelled bool
+		require.NoError(t, pool.QueryRow(t.Context(), "SELECT pg_catalog.pg_cancel_backend($1)", int32(builder)).Scan(&cancelled))
+		require.True(t, cancelled)
+	}
+	for range 2 {
+		select {
+		case err := <-done:
+			require.Error(t, err, "the cancelled reindex must not finish")
+		case <-time.After(30 * time.Second):
+			t.Fatal("a cancelled reindex did not return")
+		}
+	}
+	require.NoError(t, blocker.Rollback(t.Context()))
+
+	got, err := schemadiff.ListInvalidIndexes(t.Context(), pool, schema)
+	require.NoError(t, err)
+	reindexOf := map[string]string{}
+	for _, ix := range got {
+		reindexOf[ix.Table+"."+ix.Name] = ix.ReindexOf
+	}
+	assert.Equal(t, map[string]string{
+		"orders." + long[:57] + "_ccnew": long,
+		"pads.pads_pad_idx_ccnew":        "pads_pad_idx",
+		"tags.tags_name_ccnew":           "",
+	}, reindexOf)
+}

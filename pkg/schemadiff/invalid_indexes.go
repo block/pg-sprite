@@ -38,6 +38,15 @@ type InvalidIndex struct {
 	// index under ACCESS EXCLUSIVE, such as a DROP INDEX or a REINDEX that is
 	// not concurrent, and fails once the session's lock_timeout runs out.
 	Bytes int64
+	// ReindexOf names the valid index on the same table this index is a copy
+	// of, when it is one REINDEX CONCURRENTLY built or retired: the server
+	// names those copies after the index with a _ccnew or _ccold suffix, and
+	// a number when that name is taken, truncating the index's name to fit.
+	// A reindex that was cancelled or failed leaves the copy invalid beside
+	// the index it rebuilt, and dropping the copy is the whole fix. It is
+	// empty for any other invalid index, and when the name fits more than one
+	// valid index, because only the name links the two.
+	ReindexOf string
 	// BuilderPID is the backend building or reindexing this index right now,
 	// as pg_stat_progress_create_index shows it, or zero when none is
 	// visible. Dropping an index a backend is building races that build.
@@ -58,13 +67,26 @@ type InvalidIndex struct {
 // the entry exists, and a progress row in this database whose table the view
 // withholds is a command this role cannot see, which may be building any of
 // these indexes. Progress rows are cluster-wide, so both are scoped to the
-// current database.
+// current database. The reindexed index is the one valid index on the table
+// whose name is the copy's name without its suffix, or, when the copy's name
+// is within one multibyte character of the 63-byte identifier limit, so the
+// server may have truncated the index's name to make it, whose name starts
+// with it.
 //
 // INV: CO-9 — every catalog name in this query is pg_catalog-qualified.
 const listInvalidIndexesSQL = `
 	SELECT t.relname, ic.relname, i.indisunique, t.relispartition,
 	       t.relkind OPERATOR(pg_catalog.=) 'p', i.indisready,
 	       pg_catalog.pg_relation_size(ic.oid),
+	       (SELECT CASE WHEN pg_catalog.count(*) OPERATOR(pg_catalog.=) 1 THEN pg_catalog.min(vc.relname::pg_catalog.text) END
+	          FROM pg_catalog.pg_index vi
+	          JOIN pg_catalog.pg_class vc ON vc.oid OPERATOR(pg_catalog.=) vi.indexrelid
+	         WHERE vi.indrelid OPERATOR(pg_catalog.=) t.oid
+	           AND vi.indisvalid
+	           AND ic.relname OPERATOR(pg_catalog.~) '_cc(new|old)[0-9]*$'
+	           AND (vc.relname::pg_catalog.text OPERATOR(pg_catalog.=) pg_catalog.regexp_replace(ic.relname, '_cc(new|old)[0-9]*$', '')
+	                OR (pg_catalog.octet_length(ic.relname::pg_catalog.text) OPERATOR(pg_catalog.>=) 60
+	                    AND pg_catalog.starts_with(vc.relname::pg_catalog.text, pg_catalog.regexp_replace(ic.relname, '_cc(new|old)[0-9]*$', ''))))),
 	       (SELECT p.pid
 	          FROM pg_catalog.pg_stat_progress_create_index p
 	         WHERE p.datname OPERATOR(pg_catalog.=) pg_catalog.current_database()
@@ -125,9 +147,10 @@ func ListInvalidIndexes(ctx context.Context, q Querier, schema string) ([]Invali
 		var (
 			ix         InvalidIndex
 			bytes      *int64
+			reindexOf  *string
 			builderPID *int32
 		)
-		if err := rows.Scan(&ix.Table, &ix.Name, &ix.Unique, &ix.Partition, &ix.Partitioned, &ix.Ready, &bytes, &builderPID, &ix.BuilderObservable, &ix.Unattached); err != nil {
+		if err := rows.Scan(&ix.Table, &ix.Name, &ix.Unique, &ix.Partition, &ix.Partitioned, &ix.Ready, &bytes, &reindexOf, &builderPID, &ix.BuilderObservable, &ix.Unattached); err != nil {
 			return nil, fmt.Errorf("scan invalid index in schema %q: %w", schema, err)
 		}
 		if bytes == nil {
@@ -137,6 +160,9 @@ func ListInvalidIndexes(ctx context.Context, q Querier, schema string) ([]Invali
 			continue
 		}
 		ix.Bytes = *bytes
+		if reindexOf != nil {
+			ix.ReindexOf = *reindexOf
+		}
 		if builderPID != nil && *builderPID > 0 {
 			ix.BuilderPID = uint32(*builderPID)
 		}
