@@ -218,6 +218,7 @@ func TestMigrateDesiredFailsAPartitionedKeyOnDuplicateRows(t *testing.T) {
 	februaryIndex, february := readPartitionKeyIndex(t, pool, schema, "events_2026_02")
 	assert.Equal(t, partitionKeyIndex{valid: false}, february, "February keeps its build's invalid index, with no constraint")
 	assert.Equal(t, &verdict.PartitionedIndexFault{
+		Build:     verdict.PartitionedBuildKey,
 		Index:     februaryIndex,
 		Partition: pgx.Identifier{schema, "events_2026_02"}.Sanitize(),
 		Resumable: true,

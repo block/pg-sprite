@@ -48,7 +48,7 @@ func partitionedKeyBuild(ctx context.Context, pool *pgxpool.Pool, pt preflight.P
 				"reason", string(v.Reason), "class", string(v.Class), "elapsed", elapsed)
 			return v, nil
 		}
-		v := partitionedKeyFailureVerdict(st, err)
+		v := partitionedKeyFailureVerdict(st, err, len(rep.Leaves))
 		logger.Debug("partitioned key build failed", "code", v.Code, "elapsed", elapsed)
 		return v, fmt.Errorf("run schema change on %s: %w", qualified(st), err)
 	}
@@ -108,8 +108,10 @@ func partitionedKeyDetail(rep executor.PartitionedKeyReport) string {
 // A lock session that cannot read when it started stops the build before
 // its lock is taken, so that detail says the build created nothing.
 // A partition whose duplicate rows broke its unique build is named in the
-// verdict's PartitionedIndexFault, as the partitioned index build names it.
-func partitionedKeyFailureVerdict(st statement.Statement, err error) verdict.Verdict {
+// verdict's PartitionedIndexFault, as the partitioned index build names it,
+// marked as the key build's. keyed is how many partitions the run gave the
+// key before it stopped.
+func partitionedKeyFailureVerdict(st statement.Statement, err error, keyed int) verdict.Verdict {
 	v := verdict.Verdict{
 		Outcome:   verdict.OutcomeFailed,
 		Code:      string(executor.OutcomeCode(err)),
@@ -126,8 +128,9 @@ func partitionedKeyFailureVerdict(st statement.Statement, err error) verdict.Ver
 		return v
 	}
 	if fault, dataFault := partitionedIndexDataFault(err); dataFault {
+		fault.Build = verdict.PartitionedBuildKey
 		v.PartitionedIndexFault = fault
-		v.Detail = partitionedKeyDataFaultDetail(v.Table, fault)
+		v.Detail = partitionedKeyDataFaultDetail(v.Table, fault, keyed)
 		return v
 	}
 	v.Detail = fmt.Sprintf("the partitioned key build stopped before it finished; steps before the stop may have committed, "+
@@ -145,19 +148,24 @@ func partitionedKeyFailureVerdict(st statement.Statement, err error) verdict.Ver
 // the failed build's invalid unique index stays on its partition with no
 // constraint. Partitions are processed one at a time and the build stops at
 // the first fault, so the partitions after this one are not reached.
-func partitionedKeyDataFaultDetail(table string, fault *verdict.PartitionedIndexFault) string {
+func partitionedKeyDataFaultDetail(table string, fault *verdict.PartitionedIndexFault, keyed int) string {
 	if !fault.Resumable {
 		return fmt.Sprintf("%s; the partitioned key build stopped there, %s; %s",
-			rowsViolateIndex("the rows of a partition", fault.Index), partitionedKeyStoppedLeaves(table), unprovenInvalidIndexLeftover)
+			rowsViolateIndex("the rows of a partition", fault.Index), partitionedKeyStoppedLeaves(table, keyed), unprovenInvalidIndexLeftover)
 	}
 	return fmt.Sprintf("%s; the partitioned key build stopped there, %s, and %s invalid on %s with no constraint — correct the rows, then run the same statement again: "+
 		"it drops that invalid index, builds it again, and resumes from the partitions that have the key, and a later partition whose rows break the key stops it the same way",
-		rowsViolateIndex("the rows of partition "+fault.Partition, fault.Index), partitionedKeyStoppedLeaves(table), fault.Index, fault.Partition)
+		rowsViolateIndex("the rows of partition "+fault.Partition, fault.Index), partitionedKeyStoppedLeaves(table, keyed), fault.Index, fault.Partition)
 }
 
 // partitionedKeyStoppedLeaves says what a partitioned key build that stopped
-// on one partition leaves on the rest of the tree.
-func partitionedKeyStoppedLeaves(table string) string {
-	return fmt.Sprintf("leaving the partitions that got the key before the stop with their constraints, %s without the key, so a partition created later inherits nothing, "+
-		"and the partitions after it not yet reached by this run", table)
+// on one partition leaves on the rest of the tree, given how many partitions
+// it gave the key before the stop.
+func partitionedKeyStoppedLeaves(table string, keyed int) string {
+	earlier := "leaving the partitions that got the key before the stop with their constraints"
+	if keyed == 0 {
+		earlier = "leaving no partition with the key, since it stopped on the first partition it reached"
+	}
+	return fmt.Sprintf("%s, %s without the key, so a partition created later inherits nothing, "+
+		"and the partitions after it not yet reached by this run", earlier, table)
 }

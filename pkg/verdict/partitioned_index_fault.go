@@ -1,5 +1,13 @@
 package verdict
 
+// PartitionedBuild names which partitioned build a PartitionedIndexFault
+// comes from.
+type PartitionedBuild string
+
+// PartitionedBuildKey is a partitioned table's key build (ADD PRIMARY KEY or
+// ADD UNIQUE), which gives the parent nothing before its last step.
+const PartitionedBuildKey PartitionedBuild = "key"
+
 // PartitionedIndexFault is what a partitioned table's index build left when
 // one partition's rows broke the index it was building there: duplicate
 // values under a unique index, or an index expression raising on a row. It
@@ -19,8 +27,14 @@ package verdict
 // stop leaves nothing on the parent for a partition created later to
 // inherit: it keeps the constraints of the partitions that got the key
 // before the stop and the failed build's invalid index on Partition, with no
-// constraint, and reports Unwound false with no Remaining.
+// constraint, and reports Unwound false with no Remaining. Build says which
+// of the two builds stopped, since a key build's fault and the fault of an
+// index build that is not unique have the same Unwound and Remaining.
 type PartitionedIndexFault struct {
+	// Build is PartitionedBuildKey for a partitioned key build, which left
+	// nothing on the parent, and empty for a partitioned index build. An
+	// engine from before this field writes neither.
+	Build PartitionedBuild `json:"build,omitempty"`
 	// Index is the partition's index whose build the rows broke,
 	// schema-qualified with every identifier quoted, as DROP INDEX
 	// CONCURRENTLY takes it (for example

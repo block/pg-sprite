@@ -1195,7 +1195,7 @@ refusal row executed nothing and exits 2:
 | `partitioned-key-name-taken`, `partitioned-key-conflict`, `foreign-table-partition`, `partition-detach-pending` | failed with the code; the dry run does not read these and reports `execute` | Something on a partition stands in the way (an occupant of the derived name, a conflicting or `DEFERRABLE` key, a foreign table, a `DETACH PARTITION ... CONCURRENTLY` left unfinished); an operator removes it or finishes the detach with `FINALIZE`, then the same statement resumes |
 | `partitioned-key-unsettled` | failed with the code | Partitions kept appearing; retry the same statement |
 | `not-partitioned-table`, `invariant-violation`, `invalid-index-*`, `commit-outcome-unknown`, `budget-*`, `table-lock-held` | failed, as for the partitioned index build above | Route as in [the partitioned index build table](#outcomes-of-a-partitioned-index-build) |
-| `data-fault` | failed with the code and `partitioned_index_fault` (`index`, `partition`, `resumable`, `unwound: false`, no `remaining`), with no `abandoned` or `failed_step`; the `detail` names the invalid index, and the partition when `resumable` is true, and says the partitions that got the key before the stop keep their constraints and the parent has none | Route on `partitioned_index_fault` as the key build's own `data-fault` row above says: correct the rows, then run the same statement again; never `--restart` |
+| `data-fault` | failed with the code and `partitioned_index_fault` (`build: "key"`, `index`, `partition`, `resumable`, `unwound: false`, no `remaining`), with no `abandoned` or `failed_step`; the `detail` names the invalid index, and the partition when `resumable` is true, and says the partitions that got the key before the stop keep their constraints and the parent has none | Route on `partitioned_index_fault` as the key build's own `data-fault` row above says: correct the rows, then run the same statement again; never `--restart` |
 
 "Before the build changed anything" means before any partition got the key and before any
 partition's concurrent index build began: that build commits before the partition's constraint
@@ -1635,8 +1635,10 @@ the verdict's `abandoned` field, not by the detail's wording. Other builds also 
    constraint only in its last step, so it leaves nothing on the parent for a partition
    created later to inherit and removes nothing: the partitions that got the key before
    the stop keep their constraints, and the failed build's invalid index stays on
-   `partition` with no constraint (`unwound: false`, no `remaining`). The action is the
-   same for both builds. With `resumable: true` the run proved the
+   `partition` with no constraint (`unwound: false`, no `remaining`). Since those two
+   faults look alike otherwise, a key build's says `build: "key"`; an index build's has no
+   `build`, and neither does a key build's from an engine older than the field, so route
+   such a verdict by the statement it ran. The action is the same for both builds. With `resumable: true` the run proved the
    failed build's index its own: correct the partition's rows, then run the same statement
    again; the rerun drops whatever of that index is left, builds it again, and resumes from
    what remains, and a later partition whose rows also break the index stops it the same

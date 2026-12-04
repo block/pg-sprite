@@ -86,7 +86,7 @@ func TestPartitionedKeyFailureVerdictCarriesTheCode(t *testing.T) {
 		fmt.Errorf("billing.orders: %w", executor.ErrPartitionedKeyUnsettled):      executor.CodePartitionedKeyUnsettled,
 		fmt.Errorf("billing.orders: %w", executor.ErrPartitionedKeySubPartitioned): executor.CodePartitionedKeySubPartitioned,
 	} {
-		v := partitionedKeyFailureVerdict(st, err)
+		v := partitionedKeyFailureVerdict(st, err, 1)
 		assert.Equal(t, verdict.OutcomeFailed, v.Outcome)
 		assert.Equal(t, string(code), v.Code)
 		assert.Contains(t, v.Detail, "steps before the stop may have committed")
@@ -94,7 +94,7 @@ func TestPartitionedKeyFailureVerdictCarriesTheCode(t *testing.T) {
 		assert.Contains(t, v.Detail, "run the same statement again")
 	}
 
-	unknown := partitionedKeyFailureVerdict(st, &executor.CommitOutcomeUnknownError{})
+	unknown := partitionedKeyFailureVerdict(st, &executor.CommitOutcomeUnknownError{}, 1)
 	assert.Contains(t, unknown.Detail, "outcome unknown: a COMMIT did not return success")
 }
 
@@ -117,12 +117,13 @@ func TestPartitionedKeyFailureVerdictNamesThePartitionOfADataFault(t *testing.T)
 	}
 
 	t.Run("own leftover", func(t *testing.T) {
-		v := partitionedKeyFailureVerdict(st, failed(executor.ErrBuildLeftInvalidIndex))
+		v := partitionedKeyFailureVerdict(st, failed(executor.ErrBuildLeftInvalidIndex), 1)
 		assert.Equal(t, verdict.OutcomeFailed, v.Outcome)
 		assert.Equal(t, string(executor.CodeDataFault), v.Code)
 		assert.False(t, v.Abandoned, "no copy-and-swap run was abandoned")
 		assert.Zero(t, v.FailedStep, "the key build is not a lone concurrent index build")
 		assert.Equal(t, &verdict.PartitionedIndexFault{
+			Build:     verdict.PartitionedBuildKey,
 			Index:     `"billing"."orders_2026_02_pkey"`,
 			Partition: `"billing"."orders_2026_02"`,
 			Resumable: true,
@@ -136,11 +137,34 @@ func TestPartitionedKeyFailureVerdictNamesThePartitionOfADataFault(t *testing.T)
 			"and a later partition whose rows break the key stops it the same way", v.Detail)
 	})
 	t.Run("a leftover not proven this run's own", func(t *testing.T) {
-		v := partitionedKeyFailureVerdict(st, failed(executor.ErrAbandonmentUnproven))
+		v := partitionedKeyFailureVerdict(st, failed(executor.ErrAbandonmentUnproven), 1)
 		assert.Equal(t, string(executor.CodeDataFault), v.Code)
-		assert.Equal(t, &verdict.PartitionedIndexFault{Index: `"billing"."orders_2026_02_pkey"`}, v.PartitionedIndexFault,
+		assert.Equal(t, &verdict.PartitionedIndexFault{Build: verdict.PartitionedBuildKey, Index: `"billing"."orders_2026_02_pkey"`}, v.PartitionedIndexFault,
 			"the leftover is placed on no table the run did not prove, and is inspected before a rerun")
 		assert.Contains(t, v.Detail, unprovenInvalidIndexLeftover)
 		assert.NotContains(t, v.Detail, "orders_2026_02\"", "no partition is named for an index the run did not prove its own")
 	})
+	// The first partition the build reached held the duplicates, so no
+	// partition got the key, and the detail does not point at constraints
+	// that are not there.
+	t.Run("the first partition stopped it", func(t *testing.T) {
+		v := partitionedKeyFailureVerdict(st, failed(executor.ErrBuildLeftInvalidIndex), 0)
+		assert.Contains(t, v.Detail, "leaving no partition with the key, since it stopped on the first partition it reached, billing.orders without the key")
+		assert.NotContains(t, v.Detail, "the partitions that got the key before the stop")
+	})
+}
+
+// The partition and index a tool acts on are quoted identifiers, so a name
+// that needs quoting reaches the field as DROP INDEX CONCURRENTLY takes it,
+// with its embedded quotes doubled.
+func TestPartitionedKeyFailureVerdictQuotesAPartitionNameThatNeedsIt(t *testing.T) {
+	st, err := statement.ParseOne(`ALTER TABLE "Billing Co"."Orders" ADD CONSTRAINT orders_pkey PRIMARY KEY (id, placed_at)`)
+	require.NoError(t, err)
+	build := &pgconn.PgError{Code: "23505", Message: "could not create unique index"}
+	v := partitionedKeyFailureVerdict(st, fmt.Errorf("build the key index: %w", &executor.InvalidIndexError{
+		Schema: "Billing Co", Index: `Orders "Feb"_pkey`, Table: `Orders "Feb"`, Build: build, Cleanup: executor.ErrBuildLeftInvalidIndex,
+	}), 1)
+	require.NotNil(t, v.PartitionedIndexFault)
+	assert.Equal(t, `"Billing Co"."Orders ""Feb"""`, v.PartitionedIndexFault.Partition)
+	assert.Equal(t, `"Billing Co"."Orders ""Feb""_pkey"`, v.PartitionedIndexFault.Index)
 }
