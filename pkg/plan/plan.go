@@ -124,10 +124,16 @@ import (
 // and its part in the fingerprint, which a desired-state drop of a
 // partitioned table's invalid index carries instead of the refused
 // blocking-index-drop.
-// Version 51 added the online-create-partition execution contract and its
+// Version 51 added the statement-level rule_kept_by field, which names the
+// check or foreign key constraint that keeps the rule a dropped constraint
+// enforced, and which the fingerprint does not cover.
+// Version 52 added the statement-level drop_and_add field, which shows a
+// refused generated-expression change as the drop and re-add a server older
+// than PostgreSQL 17 needs, and which the fingerprint does not cover.
+// Version 53 added the online-create-partition execution contract and its
 // part in the fingerprint, which a CREATE TABLE ... PARTITION OF carries in
 // a migrate --dry-run plan.
-const FormatVersion = 51
+const FormatVersion = 53
 
 // Source identifies which front door derived the plan.
 type Source string
@@ -231,11 +237,32 @@ type Statement struct {
 	// Explanatory: the fingerprint covers the statements that build the
 	// object it names, not this field.
 	LookupsKeptBy string `json:"lookups_kept_by,omitempty"`
+	// RuleKeptBy is set on a diff-derived DROP CONSTRAINT of a CHECK or
+	// foreign key when the desired table has a constraint with the same
+	// definition under another name in place when the drop runs (see
+	// schemadiff.Change.RuleKeptBy). It names that constraint, so a
+	// reviewer reads a rename as one rather than as a rule that stops being
+	// checked. The drop still removes the old name, so it stays
+	// destructive. Explanatory: the fingerprint covers the statements that
+	// add the constraint it names, not this field.
+	RuleKeptBy string `json:"rule_kept_by,omitempty"`
 	// Renames is the index a diff-derived ALTER INDEX ... RENAME TO
 	// renames and the definition it must still have when the rename runs
 	// (see schemadiff.Change.Renames). Out of the JSON report for the same
 	// reason as Adopts: the SQL already identifies the change.
 	Renames *schemadiff.IndexRename `json:"-"`
+	// DropAndAdd is set on a diff-derived set-generated-expression statement
+	// planned against a server older than PostgreSQL 17, which has no SET
+	// EXPRESSION: the drop and re-add of the column that replaces its
+	// expression there (see schemadiff.Change.DropAndAdd), so a reviewer
+	// sees a statement the server can run. It also drops the column's
+	// indexes and constraints, fails while anything outside the table
+	// depends on the column, such as a view, policy, trigger, rule, or
+	// another table's foreign key, and moves the column to the end of the table. It is
+	// never executed,
+	// since the statement it stands for is refused. Explanatory: the
+	// fingerprint does not cover it.
+	DropAndAdd string `json:"drop_and_add,omitempty"`
 	// DropsHelper is the helper CHECK that a SET NOT NULL running as the
 	// online helper-constraint sequence adds and then drops in a later
 	// step, with the definition the helper has once validated (see

@@ -1505,6 +1505,12 @@ and PostgreSQL `lock_timeout`). Contract points for the PostgreSQL adapter:
   pg-sprite's `Apply` must re-resolve the routing decision at execution time and act on that
   fresh decision — never treat the stored plan-time verdict as execution authority. This is
   [OC-4](invariants.md#oc-4--toctou-discipline-on-all-async-state) applied to the verdict.
+- **A failed validation's finder needs the recorded parent schema.** A `VALIDATE CONSTRAINT`
+  names only its constraint, so an adapter that lists the rows a failed validation breaks
+  passes `Validates.Def` to `statement.StepRowCheck`, and `Validates.ParentSchema` as
+  `RowTable.ParentSchema`. The definition names a foreign key's parent unqualified whether it
+  lives in the table's schema or in public, and without the recorded schema the row check
+  names the parent but gives no finder for a table outside public.
 - **A statement that names only an index or a constraint needs the entry point that re-checks
   it.** An adapter that runs planned statements through the executor directly, rather than
   through `migrate.RunDesired`, picks the entry point the way `migrate` does: a plan statement

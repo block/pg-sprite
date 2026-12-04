@@ -60,9 +60,10 @@ var ErrPolicyReadsCatalog = errors.New("a policy cannot read a pg_catalog table"
 // session holding EXCLUSIVE, where a plain read takes only ACCESS SHARE.
 var ErrPolicyLocksRows = errors.New("a policy cannot lock the rows it reads, such as with FOR SHARE or FOR UPDATE")
 
-// ErrRowSecurityForeignKey refuses a foreign key in a row-security desired
-// file. The row-security scratch build creates no stand-in for a referenced
-// table, so a foreign key there would bind to the live table and lock it.
+// ErrRowSecurityForeignKey is kept so code that names it still compiles.
+//
+// Deprecated: a row-security desired file may declare foreign keys, so
+// nothing returns this error.
 var ErrRowSecurityForeignKey = errors.New("foreign keys are not supported in desired row security")
 
 // DesiredWithRowSecurity proves declaration syntax for scratch inspection and
@@ -75,6 +76,10 @@ type DesiredWithRowSecurity struct {
 	definition  DesiredSchema
 	statements  []Statement
 	policyReads []QualifiedName
+	policies    []string
+	// foreignKeySchemas are the schemas, other than the table's own, its
+	// foreign keys may reference a table in.
+	foreignKeySchemas []string
 }
 
 // Table returns the declaration's unqualified table name.
@@ -111,10 +116,36 @@ func (d DesiredWithRowSecurity) WithExtensionSchemas(schemas ...string) (Desired
 	return d, nil
 }
 
+// ForeignKeySchemas returns the schemas, other than the table's own, the
+// table definition's foreign keys may reference a table in, as
+// DesiredOptions.ForeignKeySchemas lists them for a plain desired file. It is
+// empty unless [DesiredWithRowSecurity.WithForeignKeySchemas] set it. The
+// slice is a copy.
+func (d DesiredWithRowSecurity) ForeignKeySchemas() []string {
+	return slices.Clone(d.foreignKeySchemas)
+}
+
+// WithForeignKeySchemas returns a copy of d whose foreign keys may reference
+// a table in schemas, under the rules DesiredOptions.ForeignKeySchemas states
+// for a plain desired file. Every consumer of d honors the list: the scratch
+// build binds such a reference to an empty copy of the live table, the plan of
+// the table definition passes it on, and the create refuses nothing the plan
+// admitted.
+func (d DesiredWithRowSecurity) WithForeignKeySchemas(schemas ...string) DesiredWithRowSecurity {
+	d.foreignKeySchemas = slices.Clone(schemas)
+	return d
+}
+
 // PolicyReads returns the tables the policies' expressions read, each
 // schema-qualified as the file names it, sorted and without duplicates. The
 // slice is a copy.
 func (d DesiredWithRowSecurity) PolicyReads() []QualifiedName { return slices.Clone(d.policyReads) }
+
+// Policies returns the names of the policies the file declares on its table,
+// sorted. A consumer that is told a policy reads a column learns from it
+// whether the file declares that policy or something outside the file does.
+// The slice is a copy.
+func (d DesiredWithRowSecurity) Policies() []string { return slices.Clone(d.policies) }
 
 // ParseDesiredWithRowSecurity admits table/index definitions followed by RLS
 // settings, policies, and policy comments. It requires explicit ENABLE/DISABLE;
@@ -155,9 +186,6 @@ func parseDesiredWithRowSecurityTree(source *desiredSource, tree *pganalyze.Pars
 	if err != nil {
 		return DesiredWithRowSecurity{}, err
 	}
-	if table.HasForeignKeys() {
-		return DesiredWithRowSecurity{}, fmt.Errorf("%w: table %q", ErrRowSecurityForeignKey, table.Table())
-	}
 	d := DesiredWithRowSecurity{table: table.Table(), definition: table, statements: table.Statements()}
 	enabled, forced := 0, 0
 	var comments []Statement
@@ -168,6 +196,9 @@ func parseDesiredWithRowSecurityTree(source *desiredSource, tree *pganalyze.Pars
 			return DesiredWithRowSecurity{}, err
 		}
 		d.policyReads = append(d.policyReads, reads...)
+		if policy := node.GetCreatePolicyStmt(); policy != nil {
+			d.policies = append(d.policies, policy.GetPolicyName())
+		}
 		if target != d.table {
 			return DesiredWithRowSecurity{}, ErrRowSecurityDeclaration
 		}
@@ -188,6 +219,7 @@ func parseDesiredWithRowSecurityTree(source *desiredSource, tree *pganalyze.Pars
 	d.statements = append(d.statements, comments...)
 	slices.SortFunc(d.policyReads, compareQualifiedNames)
 	d.policyReads = slices.Compact(d.policyReads)
+	slices.Sort(d.policies)
 	return d, nil
 }
 

@@ -162,11 +162,6 @@ func TestDesiredFileWithoutForeignKeysRefusesForeignKeySchema(t *testing.T) {
 			sql:  "CREATE TYPE mood AS ENUM ('happy', 'sad');",
 			want: "--foreign-key-schema does not apply to an enum type file, which declares no foreign key",
 		},
-		"row security": {
-			sql: `CREATE TABLE documents (id int PRIMARY KEY);
- ALTER TABLE documents ENABLE ROW LEVEL SECURITY;`,
-			want: "--foreign-key-schema does not apply to a file that declares row security, which may not declare a foreign key",
-		},
 	} {
 		t.Run("migrate "+name, func(t *testing.T) {
 			var out strings.Builder

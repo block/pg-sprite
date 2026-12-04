@@ -61,16 +61,24 @@ func TestParseDesiredWithoutForeignKeys(t *testing.T) {
 	assert.Empty(t, ds.ReferencedTables())
 }
 
-// The row-security scratch build creates no stand-ins, so a foreign key there
-// would bind to the live referenced table; the row-security door refuses it.
-func TestParseDesiredWithRowSecurityRefusesForeignKey(t *testing.T) {
-	_, err := ParseDesiredWithRowSecurity(`
+// A row-security file declares its table's foreign keys like any desired
+// file, and lists the tables they reference for the scratch build's
+// stand-ins.
+func TestParseDesiredWithRowSecurityAdmitsForeignKeys(t *testing.T) {
+	d, err := ParseDesiredWithRowSecurity(`
 		CREATE TABLE documents (
 			id bigint PRIMARY KEY,
-			owner_id bigint REFERENCES users (id)
+			owner_id bigint REFERENCES users (id),
+			user_id uuid REFERENCES auth.users (id) ON DELETE CASCADE
 		);
 		ALTER TABLE documents ENABLE ROW LEVEL SECURITY`)
-	require.ErrorIs(t, err, ErrRowSecurityForeignKey)
+	require.NoError(t, err)
+	definition := d.TableDefinition()
+	assert.True(t, definition.HasForeignKeys())
+	assert.Equal(t, []string{"users"}, definition.ReferencedTables())
+	assert.Equal(t, []TableName{{Schema: "auth", Name: "users"}}, definition.ForeignReferencedTables())
+	assert.Empty(t, d.ForeignKeySchemas())
+	assert.Equal(t, []string{"auth"}, d.WithForeignKeySchemas("auth").ForeignKeySchemas())
 }
 
 // The create path reads Op.ForeignKey to refuse a new table that declares a

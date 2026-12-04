@@ -164,7 +164,9 @@ const (
 // preflight are as writeExecutionNotes takes them.
 func writeStatementDiagnostics(w *stickyWriter, n int, ps plan.Statement, runner, desiredTable string, preflight copySwapPreflightRead) (steps, refused int) {
 	w.entry(fmt.Sprintf("statement %d:", n))
-	w.printf("  %s;\n", ps.SQL)
+	// A server older than PostgreSQL 17 cannot run SET EXPRESSION, so the
+	// plan shows the drop and re-add that state the change there.
+	w.printf("  %s;\n", refusedStatementSQL(ps))
 	codes := writeRefusal(w, ps)
 	refused = len(codes) // at most one refusal code per statement
 	// Every not-null-without-default column of a statement shares one
@@ -247,13 +249,16 @@ func writeStatementDiagnostics(w *stickyWriter, n int, ps plan.Statement, runner
 	return steps, refused
 }
 
-// keeperNotes names the index or key that keeps what a dropped index or
-// unique constraint gave the table: the uniqueness it enforced, the lookups
-// it answered, or both. That object is in place before the drop runs,
+// keeperNotes names the index, key or constraint that keeps what a dropped
+// index or constraint gave the table: the uniqueness it enforced, the
+// lookups it answered, or the rule it checked. That object is in place before the drop runs,
 // either live already or built earlier in the plan. Each name is quoted the
 // way PostgreSQL quotes it, so it can be copied into SQL.
 func keeperNotes(ps plan.Statement) []string {
 	const inPlace = ", and is in place before this drop runs"
+	if ps.RuleKeptBy != "" {
+		return []string{statement.QuoteIdent(ps.RuleKeptBy) + " checks every row against the same rule" + inPlace}
+	}
 	unique, lookups := ps.UniquenessKeptBy, ps.LookupsKeptBy
 	if unique != "" {
 		unique = statement.QuoteIdent(unique)
