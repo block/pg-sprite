@@ -269,25 +269,12 @@ func dropLeftAttachHelpers(ctx context.Context, pool *pgxpool.Pool, tx briefTx, 
 	holderWait time.Duration, tracker *progress.Tracker, started attachProofStatementStarted) error {
 	var left []attachProof
 	err := tx.read(ctx, "list the NOT NULL helpers left on "+table.qualified(), func(ctx context.Context, q querier) error {
-		left = nil
-		rows, err := q.Query(ctx, attachNotNullHelpersSQL, table.oid, attachProofNamePrefix+string(attachProofNotNull)+"_")
-		if err != nil {
-			return err
-		}
-		defer rows.Close()
-		for rows.Next() {
-			var name, expr string
-			if err := rows.Scan(&name, &expr); err != nil {
-				return err
-			}
-			if helper := table.proof(attachProofNotNull, expr, ""); helper.name() == name {
-				left = append(left, helper)
-			}
-		}
-		return rows.Err()
+		var err error
+		left, err = readAttachNotNullHelpers(ctx, q, table)
+		return err
 	})
 	if err != nil {
-		return fmt.Errorf("list the NOT NULL helpers left on %s: %w", table.qualified(), err)
+		return err
 	}
 	for _, helper := range left {
 		if err := dropAttachHelper(ctx, pool, tx, helper, holderWait, tracker, started); err != nil {

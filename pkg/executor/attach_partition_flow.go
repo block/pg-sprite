@@ -357,16 +357,29 @@ func (f attachPartitionFlow) resolveTarget(ctx context.Context) (attachTable, at
 	if err != nil {
 		return attachTable{}, attachPartitionTarget{}, err
 	}
-	table := attachTable{oid: r.table.oid, schema: r.table.schema, name: r.table.name}
-	check, exclusion, err := deriveAttachBoundCheck(ctx, briefTx{pool: f.pool}, r.parentOID, f.attach.Bound)
+	table, bound, deflt, err := deriveAttachBoundProofs(ctx, briefTx{pool: f.pool}, r, f.attach.Bound)
 	if err != nil {
 		return table, attachPartitionTarget{}, err
 	}
-	target := attachPartitionTarget{st: f.st, searchPath: f.searchPath, parentOID: r.parentOID, bound: table.proof(attachProofBound, check, ""), empty: f.create}
-	if r.deflt.oid != 0 {
-		target.deflt = attachProof{kind: attachProofDefault, tableOID: r.deflt.oid, schema: r.deflt.schema, table: r.deflt.name, expr: exclusion}
+	return table, attachPartitionTarget{st: f.st, searchPath: f.searchPath, parentOID: r.parentOID, bound: bound, deflt: deflt, empty: f.create}, nil
+}
+
+// deriveAttachBoundProofs derives the proofs of the bound for the resolved
+// tables: the table's CHECK implying the bound and, when the parent has a
+// DEFAULT partition, that partition's CHECK excluding it (otherwise the zero
+// proof). The flow and the leftovers list both take their proofs from it, so
+// the list names exactly the CHECKs a run adds.
+func deriveAttachBoundProofs(ctx context.Context, tx briefTx, r attachResolved, b statement.PartitionBound) (attachTable, attachProof, attachProof, error) {
+	table := attachTable{oid: r.table.oid, schema: r.table.schema, name: r.table.name}
+	check, exclusion, err := deriveAttachBoundCheck(ctx, tx, r.parentOID, b)
+	if err != nil {
+		return table, attachProof{}, attachProof{}, err
 	}
-	return table, target, nil
+	var deflt attachProof
+	if r.deflt.oid != 0 {
+		deflt = attachProof{kind: attachProofDefault, tableOID: r.deflt.oid, schema: r.deflt.schema, table: r.deflt.name, expr: exclusion}
+	}
+	return table, table.proof(attachProofBound, check, ""), deflt, nil
 }
 
 // readMembership reads the parents of the table the attach resolved.
