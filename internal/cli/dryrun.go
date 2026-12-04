@@ -98,17 +98,16 @@ func (c *MigrateCmd) runDryRun(ctx context.Context, out io.Writer) error {
 	// The apply checks that --restart and --block-writes name the target
 	// table, and that a restart has a copy-and-swap run to start over,
 	// before its stopped-run, destructive, and copy-and-swap gates, and so
-	// does the dry run. A missing target
-	// table keeps its table-not-found report, and an index rename, an
-	// enum value add, and an enum type create run through their own
-	// executors before the apply reads either acknowledgement.
+	// does the dry run. A missing target table keeps its table-not-found
+	// report. An index rename gets the error its own executor gives either
+	// acknowledgement, as the apply does.
 	// A statement that names a type refuses every acknowledgement that
 	// names a table before its executor runs, and so does the dry run.
 	if err := migrate.RejectTypeStatementAcks(st, opts); err != nil {
 		return err
 	}
 	tableFound := facts.TableExists == nil || *facts.TableExists
-	if tableFound && !runsOwnExecutor(st) {
+	if tableFound {
 		if err := migrate.CheckCopySwapAcknowledgements(ctx, pool, st, facts.Schema, facts.Table,
 			routed.Statements[0], opts); err != nil {
 			return err
