@@ -15,6 +15,7 @@ import (
 
 	"github.com/block/pg-sprite/pkg/dbconn"
 	"github.com/block/pg-sprite/pkg/diffplan"
+	"github.com/block/pg-sprite/pkg/executor"
 	"github.com/block/pg-sprite/pkg/migrate"
 	"github.com/block/pg-sprite/pkg/plan"
 	"github.com/block/pg-sprite/pkg/planner"
@@ -162,8 +163,10 @@ func (c *MigrateCmd) previewDesired(ctx context.Context, pool *pgxpool.Pool, out
 // statement carries the copy-and-swap route and backend and the stopped
 // phase. Desired-state execution takes no restart acknowledgement, so the
 // resume is never lifted. The fingerprint stays the derived plan's, the
-// one the run recomputes and pins. The caller's statements are copied
-// before the first changes.
+// one the run recomputes and pins, and the marked plan must still hash to
+// it: a first statement the router did not already route to copy-and-swap
+// would change it, and is an invariant violation. The caller's statements,
+// and the first statement's decisions, are copied before they change.
 func markDesiredResume(ctx context.Context, pool *pgxpool.Pool, report plan.Report) (plan.Report, error) {
 	first, err := statement.ParseOne(report.Statements[0].SQL)
 	if err != nil {
@@ -176,9 +179,20 @@ func markDesiredResume(ctx context.Context, pool *pgxpool.Pool, report plan.Repo
 	if !resumes {
 		return report, nil
 	}
+	return resumeDesiredPlan(report, resume)
+}
+
+// resumeDesiredPlan marks report's first statement with resume, as
+// markDesiredResume describes, on copies of what it changes.
+func resumeDesiredPlan(report plan.Report, resume plan.Resume) (plan.Report, error) {
 	report.Statements = slices.Clone(report.Statements)
-	if err = plan.ResumeStoppedRun(&report, resume); err != nil {
+	report.Statements[0].Decisions = slices.Clone(report.Statements[0].Decisions)
+	if err := plan.ResumeStoppedRun(&report, resume); err != nil {
 		return report, err
+	}
+	if report.ComputeFingerprint() != report.Fingerprint {
+		return report, fmt.Errorf("%w: the resume of planned statement 1 changed what the plan's fingerprint covers",
+			executor.ErrInvariantViolation)
 	}
 	return report, nil
 }

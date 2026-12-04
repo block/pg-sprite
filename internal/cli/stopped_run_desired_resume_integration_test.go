@@ -10,9 +10,12 @@ import (
 
 	"github.com/block/pg-sprite/internal/testutil"
 	"github.com/block/pg-sprite/pkg/checkpoint"
+	"github.com/block/pg-sprite/pkg/migrate"
 	"github.com/block/pg-sprite/pkg/plan"
 	"github.com/block/pg-sprite/pkg/planner"
 	"github.com/block/pg-sprite/pkg/router"
+	"github.com/block/pg-sprite/pkg/schemachange"
+	"github.com/block/pg-sprite/pkg/verdict"
 )
 
 // A live copy-and-swap run of
@@ -73,4 +76,42 @@ func TestMigrateDesiredDryRunPlansTheResumeOfAStoppedCopySwapRun(t *testing.T) {
 			assert.True(t, stopped.UpdatedAt.Equal(row.UpdatedAt), "the dry run saved nothing to the row")
 		})
 	}
+}
+
+// The same retype stopped by a run that blocked the table's writes
+// (migrate --alter --block-writes) is not resumed by that desired-state
+// run: desired-state execution takes no block-writes acknowledgement, so it
+// would resume in live mode, and the run refuses the statement as
+// resume-mode-mismatch before anything executes. The dry run refuses the
+// plan with the run's result rather than planning a resume, and neither
+// touches the stopped run's row.
+func TestMigrateDesiredDryRunRefusesTheResumeOfARunThatBlockedWrites(t *testing.T) {
+	const desired = `
+		CREATE TABLE orders (
+			id  int PRIMARY KEY,
+			qty bigint NOT NULL
+		);`
+	f := newDiscardFixture(t, testutil.StartPostgresWithSettings(t, "wal_level=logical", "wal_sender_timeout=2s"))
+	stopped := f.stopRetypeAt(t, checkpoint.PhaseVerifying, true)
+
+	desiredResult := func(args ...string) migrate.DesiredResult {
+		t.Helper()
+		cmd := desiredCommand(t, f.url, f.schema, desired, append(args, "--copy-and-swap", "--free-disk", "1TiB")...)
+		var out strings.Builder
+		require.ErrorIs(t, cmd.run(t.Context(), &out), verdict.ErrRefused, out.String())
+		var res migrate.DesiredResult
+		require.NoError(t, json.Unmarshal([]byte(out.String()), &res), out.String())
+		return res
+	}
+	forecast := desiredResult("--dry-run")
+	assert.Equal(t, verdict.OutcomeRefused, forecast.Outcome)
+	assert.Equal(t, verdict.Cause(schemachange.CauseResumeModeMismatch), forecast.Cause, "%s: %s", forecast.Reason, forecast.Detail)
+
+	applied := desiredResult()
+	assert.Equal(t, applied, forecast, "the dry run forecasts the run's refusal")
+
+	row, found := f.row(t)
+	require.True(t, found, "neither run touched the stopped run's row")
+	assert.Equal(t, checkpoint.PhaseVerifying, row.Phase)
+	assert.True(t, stopped.UpdatedAt.Equal(row.UpdatedAt), "nothing was saved to the row")
 }
