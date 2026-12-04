@@ -3,6 +3,7 @@ package schemadiff_test
 import (
 	"context"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -263,17 +264,18 @@ INSERT INTO %[1]s.events VALUES (1, 'dup', 'a'), (2, 'dup', 'a');`, schema))
 	}
 }
 
-// A REINDEX CONCURRENTLY cancelled part-way leaves its copy of the index
+// A REINDEX CONCURRENTLY that fails part-way leaves its copy of the index
 // invalid beside the index it rebuilt, and the listing names that index, so a
-// caller can say the copy is only a duplicate to drop. The server truncates a
-// long index's name to fit the copy's suffix, and the listing still finds the
-// index. An invalid index that only has a copy's suffix, with no valid index
-// of that name on its table, names none.
-//
-// Only the names link a copy to its index, so a failed unique build under a
-// copy's name leaves the same catalog state as a cancelled reindex. A held
-// reindex would wait on every older transaction in the database, which on a
-// shared server reads as a lock wait on another test's holder.
+// caller can say the copy is only a duplicate to drop. Each reindex here
+// fails for real, on an expression index whose function now raises, so the
+// server names each copy itself: with a number when the first copy's name is
+// taken, and with the index's name truncated to fit the suffix, on a
+// multibyte boundary when one falls there. An exact name wins over a
+// truncated one. A copy left by a reindex that did not finish, under
+// _ccold, is matched the same way. An invalid index under a copy's name
+// whose definition matches no valid index, such as a failed unique build
+// beside a non-unique index, names none, and neither does one with no valid
+// index of that name on its table.
 func TestListInvalidIndexesNamesTheIndexAReindexCopyBelongsTo(t *testing.T) {
 	pool, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: testutil.StartPostgres(t)})
 	require.NoError(t, err)
@@ -282,26 +284,45 @@ func TestListInvalidIndexesNamesTheIndexAReindexCopyBelongsTo(t *testing.T) {
 
 	const long = "orders_customer_region_created_at_status_and_priority_lookup_ix"
 	require.Len(t, long, 63)
-	// The server makes a copy's name from the index's name truncated so the
-	// suffix fits the 63-byte limit.
-	longCopy := long[:57] + "_ccnew"
+	wide := "idx_" + strings.Repeat("é", 29)
+	require.Len(t, wide, 62)
+	// x is 54 bytes, so its copy's name reaches the length at which the
+	// server may have truncated it, and x_more starts with x.
+	x := strings.Repeat("x", 54)
 	_, err = pool.Exec(t.Context(), fmt.Sprintf(`
+CREATE FUNCTION %[1]s.f(v text) RETURNS text IMMUTABLE LANGUAGE plpgsql AS $$BEGIN RETURN v; END$$;
 CREATE TABLE %[1]s.pads (id bigint PRIMARY KEY, pad text NOT NULL);
 CREATE TABLE %[1]s.orders (id bigint PRIMARY KEY, region text NOT NULL);
+CREATE TABLE %[1]s.events (id bigint PRIMARY KEY, kind text NOT NULL);
+CREATE TABLE %[1]s.labels (id bigint PRIMARY KEY, name text NOT NULL);
+CREATE TABLE %[1]s.notes (id bigint PRIMARY KEY, body text NOT NULL);
 CREATE TABLE %[1]s.tags (id bigint PRIMARY KEY, name text NOT NULL);
 INSERT INTO %[1]s.pads VALUES (1, 'dup'), (2, 'dup');
-INSERT INTO %[1]s.orders VALUES (1, 'eu'), (2, 'eu');
+INSERT INTO %[1]s.orders VALUES (1, 'eu');
+INSERT INTO %[1]s.events VALUES (1, 'click');
+INSERT INTO %[1]s.labels VALUES (1, 'red');
+INSERT INTO %[1]s.notes VALUES (1, 'hi');
 INSERT INTO %[1]s.tags VALUES (1, 'dup'), (2, 'dup');
 CREATE INDEX pads_pad_idx ON %[1]s.pads (pad);
-CREATE INDEX %[2]s ON %[1]s.orders (region);`, schema, long))
+CREATE INDEX %[2]s ON %[1]s.orders (%[1]s.f(region));
+CREATE INDEX events_kind_idx ON %[1]s.events (%[1]s.f(kind));
+CREATE INDEX "%[3]s" ON %[1]s.labels (%[1]s.f(name));
+CREATE INDEX %[4]s ON %[1]s.notes (%[1]s.f(body));
+CREATE INDEX %[4]s_more ON %[1]s.notes (%[1]s.f(body));
+CREATE OR REPLACE FUNCTION %[1]s.f(v text) RETURNS text IMMUTABLE LANGUAGE plpgsql AS $$BEGIN RAISE EXCEPTION 'f fails'; END$$;`,
+		schema, long, wide, x))
 	require.NoError(t, err)
-	for _, build := range []string{
+	for _, failing := range []string{
+		fmt.Sprintf("REINDEX INDEX CONCURRENTLY %s.%s", schema, long),
+		fmt.Sprintf("REINDEX INDEX CONCURRENTLY %s.%s", schema, long),
+		fmt.Sprintf(`REINDEX INDEX CONCURRENTLY %s."%s"`, schema, wide),
+		fmt.Sprintf("REINDEX INDEX CONCURRENTLY %s.%s", schema, x),
+		fmt.Sprintf("CREATE INDEX CONCURRENTLY events_kind_idx_ccold ON %[1]s.events (%[1]s.f(kind))", schema),
 		fmt.Sprintf("CREATE UNIQUE INDEX CONCURRENTLY pads_pad_idx_ccnew ON %s.pads (pad)", schema),
-		fmt.Sprintf("CREATE UNIQUE INDEX CONCURRENTLY %s ON %s.orders (region)", longCopy, schema),
 		fmt.Sprintf("CREATE UNIQUE INDEX CONCURRENTLY tags_name_ccnew ON %s.tags (name)", schema),
 	} {
-		_, err = pool.Exec(t.Context(), build)
-		require.Error(t, err, "a unique build over duplicates leaves an invalid index under a copy's name")
+		_, err = pool.Exec(t.Context(), failing)
+		require.Error(t, err, "%s must fail and leave an invalid index behind", failing)
 	}
 
 	got, err := schemadiff.ListInvalidIndexes(t.Context(), pool, schema)
@@ -310,9 +331,15 @@ CREATE INDEX %[2]s ON %[1]s.orders (region);`, schema, long))
 	for _, ix := range got {
 		reindexOf[ix.Table+"."+ix.Name] = ix.ReindexOf
 	}
+	// The server truncates the index's name to 63 bytes less the suffix, and
+	// a multibyte name one byte further, to the last whole character.
 	assert.Equal(t, map[string]string{
-		"orders." + longCopy:      long,
-		"pads.pads_pad_idx_ccnew": "pads_pad_idx",
-		"tags.tags_name_ccnew":    "",
+		"orders." + long[:57] + "_ccnew":  long,
+		"orders." + long[:56] + "_ccnew1": long,
+		"labels." + wide[:56] + "_ccnew":  wide,
+		"notes." + x + "_ccnew":           x,
+		"events.events_kind_idx_ccold":    "events_kind_idx",
+		"pads.pads_pad_idx_ccnew":         "",
+		"tags.tags_name_ccnew":            "",
 	}, reindexOf)
 }
