@@ -424,6 +424,9 @@ func writeExecutionNotes(w *stickyWriter, ps plan.Statement, runner, desiredTabl
 	}
 	if ps.Execution == planner.ExecutionOnlineAttach {
 		w.diag("note", "", runner+" will attach the table online instead of running the statement: give it a validated CHECK proving the bound, the parent's CHECKs and NOT NULLs, the parent's indexes built concurrently, and validated foreign keys while writes continue, then run the ATTACH, which scans and builds nothing in one brief transaction")
+		if ps.AcceptsDefaultWriteWindow {
+			w.diag("warning", "default-write-window", "--accept-default-write-window accepts the write window on the table's DEFAULT partition: from when "+runner+" adds the CHECK that excludes the new partition's bound until the attach commits, writes the DEFAULT partition receives inside that bound fail with SQLSTATE 23514 (check_violation); a run killed after adding that CHECK left it, so the window may already be open now")
+		}
 		w.diag("note", "", "each step commits on its own, and an interrupted run is resumed by running the same statement again")
 		return 1
 	}

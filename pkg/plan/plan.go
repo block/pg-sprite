@@ -133,7 +133,10 @@ import (
 // Version 53 added the online-create-partition execution contract and its
 // part in the fingerprint, which a CREATE TABLE ... PARTITION OF carries in
 // a migrate --dry-run plan.
-const FormatVersion = 53
+// Version 54 added the statement-level accepts_default_write_window field,
+// which an online attach beside a DEFAULT partition carries when the run
+// accepts the write window it opens there.
+const FormatVersion = 54
 
 // Source identifies which front door derived the plan.
 type Source string
@@ -356,6 +359,16 @@ type Statement struct {
 	// current shape (ResumeStoppedRun). Explanatory, so it is excluded from
 	// the fingerprint; the route and backend it sets are not.
 	Resumes *Resume `json:"resumes,omitempty"`
+	// AcceptsDefaultWriteWindow is true on an online-attach statement whose
+	// parent has a DEFAULT partition when the run's acknowledgement
+	// (--accept-default-write-window, Options.AcceptDefaultWriteWindow)
+	// accepts the write window the attach opens on it: from when the attach
+	// adds the DEFAULT partition's proof CHECK until the ATTACH commits, a
+	// write the parent routes there inside the new bound fails with SQLSTATE
+	// 23514. Without the acknowledgement the run refuses such an attach, and
+	// so does its dry run, which then prints no plan. Explanatory, so it is
+	// excluded from the fingerprint, as every acknowledgement is.
+	AcceptsDefaultWriteWindow bool `json:"accepts_default_write_window,omitempty"`
 }
 
 // Resume is the stopped copy-and-swap run a statement resumes.

@@ -117,18 +117,24 @@ func AdmitOnlineAttachRequest(st statement.Statement, schema string, steps []str
 // an error, where [Run] returns one. The checks the attach makes while it
 // prepares the table are not part of it, so a dry run does not claim them.
 // The verdict, the boolean, and the error mean what they mean for
-// [AdmitRoutedSteps].
+// [AdmitRoutedSteps]. The window is [DefaultWriteWindowAccepted] when the
+// admitted attach opens the DEFAULT partition's write window, which only an
+// accepted window admits, so the plan can say the run will not refuse it.
 //
 // acceptWindow is taken as given: a caller sets it only after
 // [AdmitAcceptDefaultWriteWindow] has checked that the acknowledgement names
 // the table, as [Run] checks it before it runs anything.
-func AdmitOnlineAttachCatalog(ctx context.Context, pool *pgxpool.Pool, st statement.Statement, schema string, steps []string, acceptWindow bool) (verdict.Verdict, bool, error) {
-	var windowErr error
+func AdmitOnlineAttachCatalog(ctx context.Context, pool *pgxpool.Pool, st statement.Statement, schema string, steps []string, acceptWindow bool) (verdict.Verdict, bool, DefaultWriteWindow, error) {
+	var (
+		windowErr   error
+		opensWindow bool
+	)
 	v, refused, err := admitRoutedAs(st, schema, steps, func(steps []string) error {
 		if len(steps) != 1 {
 			return fmt.Errorf("%w: the online attach runs one statement, got %d", executor.ErrInvariantViolation, len(steps))
 		}
-		err := executor.AdmitAttachPartition(ctx, pool, steps[0], acceptWindow)
+		var err error
+		opensWindow, err = executor.AdmitAttachPartition(ctx, pool, steps[0], acceptWindow)
 		if errors.Is(err, executor.ErrAttachPartitionDefaultWindow) {
 			// The window's refusal carries its own verdict, built below.
 			windowErr = err
@@ -137,22 +143,41 @@ func AdmitOnlineAttachCatalog(ctx context.Context, pool *pgxpool.Pool, st statem
 		return err
 	}, onlineAttachRefusal)
 	if err != nil {
-		return verdict.Verdict{}, false, err
+		return verdict.Verdict{}, false, NoDefaultWriteWindow, err
 	}
 	if refused {
-		return v, true, nil
+		return v, true, NoDefaultWriteWindow, nil
 	}
 	if windowErr == nil {
-		return verdict.Verdict{}, false, nil
+		if opensWindow {
+			return verdict.Verdict{}, false, DefaultWriteWindowAccepted, nil
+		}
+		return verdict.Verdict{}, false, NoDefaultWriteWindow, nil
 	}
 	target := st
 	if st.Schema() == "" {
 		if target, err = resolveForVerdict(st, schema); err != nil {
-			return verdict.Verdict{}, false, err
+			return verdict.Verdict{}, false, NoDefaultWriteWindow, err
 		}
 	}
-	return defaultWindowRefusalVerdict(target, windowErr), true, nil
+	return defaultWindowRefusalVerdict(target, windowErr), true, NoDefaultWriteWindow, nil
 }
+
+// DefaultWriteWindow is what an admitted online attach does to the parent's
+// DEFAULT partition, as [AdmitOnlineAttachCatalog] reports it. It is a type
+// of its own, not a second boolean beside the refusal, so a caller cannot
+// read one for the other.
+type DefaultWriteWindow int
+
+const (
+	// NoDefaultWriteWindow is an attach that opens no write window: the
+	// parent has no DEFAULT partition, the table is already attached, or
+	// the attach was refused.
+	NoDefaultWriteWindow DefaultWriteWindow = iota
+	// DefaultWriteWindowAccepted is an attach that opens the DEFAULT
+	// partition's write window, which the acknowledgement accepted.
+	DefaultWriteWindowAccepted
+)
 
 // AdmitPartitionedForeignKeyCatalog is the catalog half of the partitioned
 // foreign key build's admission, for a statement

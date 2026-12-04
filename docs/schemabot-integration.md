@@ -984,7 +984,10 @@ stopped-run check, when the operator supplied an acknowledgement; it rejects one
 name the table. It then calls `AdmitOnlineAttachCatalog` with `acceptWindow` set to
 `acknowledgement != ""`, which is true only for a supplied acknowledgement that check accepted:
 the catalog half takes the acceptance as given, and a wrong one would plan an attach whose
-`DEFAULT` partition refuses writes inside the new bound.
+`DEFAULT` partition refuses writes inside the new bound. When the attach is admitted, the
+function's `DefaultWriteWindow` result is `DefaultWriteWindowAccepted` for an attach that opens
+the window; the host sets the statement's `AcceptsDefaultWriteWindow` from it, so the plan it
+relays shows the window. The fingerprint does not cover that field, which only explains the plan.
 `--force` runs the blocking `ATTACH PARTITION` as written.
 
 `executor.CreatePartitionOnline` (and `CreatePartitionOnlineAsStep`) runs a reviewed bare
