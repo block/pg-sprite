@@ -94,9 +94,21 @@ type attachTable struct {
 	oid    uint32
 	schema string
 	name   string
+	// partitioned is true for a partitioned table, whose partitions the
+	// attach makes sub-partitions of the parent.
+	partitioned bool
 }
 
 func (t attachTable) qualified() string { return qualifiedName(t.schema, t.name) }
+
+// node is the table as the index, key, and foreign key steps take it: a
+// standalone table of its kind.
+func (t attachTable) node() partitionNode {
+	if t.partitioned {
+		return standalonePartitionedTable(t.oid, t.schema, t.name)
+	}
+	return standaloneTable(t.oid, t.schema, t.name)
+}
 
 // proof is an attach proof of kind on the table.
 func (t attachTable) proof(kind attachProofKind, expr, constraint string) attachProof {

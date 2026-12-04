@@ -305,8 +305,8 @@ func resolveAttachLeftoverTables(ctx context.Context, tx briefTx, attach stateme
 		if !found {
 			return fmt.Errorf("%w: %s does not exist", ErrAttachPartitionTable, spelled)
 		}
-		if r.table.relkind != "r" {
-			return fmt.Errorf("%w: %s is of kind %q, and the online attach adds CHECKs only to a plain table", ErrAttachPartitionTable, spelled, r.table.relkind)
+		if r.table.relkind != "r" && r.table.relkind != "p" {
+			return fmt.Errorf("%w: %s is of kind %q, and the online attach adds CHECKs only to a plain or partitioned table", ErrAttachPartitionTable, spelled, r.table.relkind)
 		}
 		var defaultOID uint32
 		if err := tx.QueryRow(ctx, attachDefaultPartitionSQL, parentOID).Scan(&defaultOID); err != nil {

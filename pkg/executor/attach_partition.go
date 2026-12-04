@@ -123,9 +123,17 @@ type attachPartitionTarget struct {
 	// bound is the proof on the table being attached. Its table is that
 	// table.
 	bound attachProof
+	// partitioned is true when the table being attached is a partitioned
+	// table.
+	partitioned bool
 	// deflt is the proof on the parent's DEFAULT partition, or the zero
 	// value when the parent has none.
 	deflt attachProof
+}
+
+// table is the table being attached, as the readiness reads it.
+func (t attachPartitionTarget) table() attachTable {
+	return attachTable{oid: t.bound.tableOID, schema: t.bound.schema, name: t.bound.table, partitioned: t.partitioned}
 }
 
 // hasDefault reports whether the run proved a DEFAULT partition.
@@ -383,7 +391,7 @@ func presentAttachProofs(ctx context.Context, q querier, proofs []attachProof) (
 // locks the ATTACH takes, in its order: SHARE UPDATE EXCLUSIVE on the
 // parent, then ACCESS EXCLUSIVE on its DEFAULT partition and on the table
 // (lockOrder). It then proves each proof's table under its name, a plain or
-// partitioned table, and the DEFAULT partition's tree free of a partition
+// partitioned table, and each partitioned one's tree free of a partition
 // its proof did not read, such as a foreign table created under it since
 // the run resolved it; the ACCESS EXCLUSIVE excludes any further change to
 // that tree until the attach commits.
@@ -398,12 +406,23 @@ func lockAttachTables(ctx context.Context, tx pgx.Tx, parent relationFacts, t at
 		if err := lockAndProveAttachProofTable(ctx, tx, p); err != nil {
 			return err
 		}
-		if p.kind != attachProofDefault {
-			continue
-		}
-		if err := requireAttachDefaultTree(ctx, tx, p.tableOID, p.qualified()); err != nil {
+		if err := requireAttachProofTree(ctx, tx, t, p); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+// requireAttachProofTree refuses, under the ATTACH's locks, a proof's tree
+// grown since the run resolved it into one the run would have refused: the
+// DEFAULT partition's by requireAttachDefaultTree, and a partitioned table
+// being attached by requireAttachTableTree.
+func requireAttachProofTree(ctx context.Context, tx pgx.Tx, t attachPartitionTarget, p attachProof) error {
+	switch {
+	case p.kind == attachProofDefault:
+		return requireAttachDefaultTree(ctx, tx, p.tableOID, p.qualified())
+	case t.partitioned:
+		return requireAttachTableTree(ctx, tx, p.tableOID, p.qualified())
 	}
 	return nil
 }
