@@ -119,6 +119,37 @@ func TestRefuseCopySwapEnvironmentCountsSendersAsSlotHeadroom(t *testing.T) {
 	assert.Equal(t, CopySwapSettingMaxReplicationSlots, refusal.Setting)
 }
 
+// A resume whose own slot still exists creates no slot beyond it: a clean
+// resume reopens the stream on that slot, and a reconcile drops it before
+// creating the replacement under the same name. So with every slot in use,
+// that slot among them, the resume is admitted, while the same cluster
+// refuses a run that holds no slot, since it must create one.
+func TestRefuseCopySwapEnvironmentAsksNoFreeSlotOfAResumeHoldingItsOwn(t *testing.T) {
+	facts, env := sufficientCopySwapEnvironment()
+	facts.usedSlots = facts.maxReplicationSlots
+	env.Held = CopySwapHeld{Slot: true}
+	assert.Nil(t, refuseCopySwapEnvironment(facts, env))
+
+	env.Held = CopySwapHeld{}
+	refusal := refuseCopySwapEnvironment(facts, env)
+	require.NotNil(t, refusal)
+	assert.Equal(t, CopySwapCauseSlotHeadroom, refusal.Cause)
+	assert.Equal(t, CopySwapSettingMaxReplicationSlots, refusal.Setting)
+}
+
+// A held slot asks for no free replication slot, but the WAL senders are
+// still counted: the held slot frees no sender.
+func TestRefuseCopySwapEnvironmentStillCountsSendersForAResumeHoldingItsSlot(t *testing.T) {
+	facts, env := sufficientCopySwapEnvironment()
+	facts.usedSlots = facts.maxReplicationSlots
+	facts.usedWALSenders = facts.maxWALSenders
+	env.Held = CopySwapHeld{Slot: true}
+	refusal := refuseCopySwapEnvironment(facts, env)
+	require.NotNil(t, refusal)
+	assert.Equal(t, CopySwapCauseSlotHeadroom, refusal.Cause)
+	assert.Equal(t, CopySwapSettingMaxWALSenders, refusal.Setting)
+}
+
 // A quiesced run decodes nothing, so a replica-level cluster with no free
 // slot is sufficient for it; disk headroom for the shadow is required
 // either way.

@@ -291,7 +291,10 @@ otherwise another package's checkpoint save waits out its lock timeout.
 
 The privilege-ladder tests additionally create throwaway **cluster-level
 roles** (`NewRole`), so the role behind an external `PG_DSN` needs
-`CREATEROLE` — a step up from "a database you can create schemas in".
+`CREATEROLE` — a step up from "a database you can create schemas in" — and
+the tests that take a database of their own (`NewDatabase`), such as every
+row-security executor test, need `CREATEDB`; they fail, rather than skip,
+when the server refuses it.
 The compose database and per-test containers connect as superuser, so
 this only matters when pointing `PG_DSN` at a shared server; tests whose
 requirements go further (replication attributes, extension ownership) skip
@@ -410,11 +413,13 @@ ends at once; a host that starts after the previous one died meets the slot held
 server ends the lost walsender, and is refused as `resume-slot-held` until then, which
 [the immediate-resume variant](#resuming-at-once-while-the-slot-is-held) proves. The host
 also waits for the load to commit a few writes per worker while no call runs.
-Those writes reach the new table through the kept slot only when they land at or below the
-cancelled call's saved watermark, and the load's random keys can all land above it, so this
-proof does not show the slot carried any; the kill proof below writes at or below the save
-itself. Nothing is timed: the phases are read from the save and the tracker, and each wait is
-a poll with a named deadline.
+Only a write at or below the cancelled copy's saved watermark needs the kept slot, since the
+resumed copy starts above it and copies a write above it by itself, and the load's random
+keys can all land above it. So after the copy's cancel, once it has read the watermark the
+row saved, the host itself updates the highest key at or below it and deletes the next one
+down, beside the load's writes, as [the kill proof](#the-kill-load-proof) does after its
+copy kill. Nothing is timed: the phases are read from the save and the tracker, and each
+wait is a poll with a named deadline.
 
 A pass proves, beyond what the load proof's oracles prove of the result:
 
@@ -426,6 +431,16 @@ A pass proves, beyond what the load proof's oracles prove of the result:
   leaves, and in the end the swapped-in table, is the relation the first call built (by OID);
   the second call's first copying save is at or above the watermark the first stopped at; and
   the third saves no `copying` row;
+- the interval after the copy's cancel held a write only the kept slot can carry: the host
+  updates and deletes keys at or below the watermark the cancelled call saved, and at least
+  one of those writes changed a row (`outage_keys_written`,
+  `outage_writes_at_or_below_watermark`). The load's own writes there are not counted;
+  `load_writes_at_or_below_watermark` records them as a diagnostic. The row oracle below
+  then holds the new table to those keys, and the proof fails if it left every one of them
+  out, so a pass shows at least one of the update and the delete reached the new table, not
+  both. The host cancels the copy from a save, and an attempt whose row carries no
+  watermark fails, so the first attempt of every passing record carries all three fields;
+  the second, cancelled in verify after the copy finished, carries none;
 - every call, cancelled or not, gives back every connection it took from the host's pool;
 - the third call returns `executed-via-copy-and-swap` with the swap's WAL position, the
   row is `done`, and no replication slot is left under the name the engine derives for the
@@ -440,9 +455,13 @@ started and how long it ran, how long the host waited for the slot before it, th
 `OnCheckpoint` was handed with the watermark each first carried, the phase it was cancelled
 in, the row's phase and watermark after it, the shadow's OID, the pool connections still
 counted as acquired when it returned, the writes the load committed before the next call,
-the last tracker counters the host read, and its outcome, code, and error. The phase list
-the checkpoint poll records spans all three calls, and `verdict` is the last call's verdict,
-encoded as the binary prints it, with the same `verification` object.
+after the copy's cancel the keys the host wrote at or below the save
+(`outage_keys_written`), how many of them landed there
+(`outage_writes_at_or_below_watermark`) and how many of the load's writes did
+(`load_writes_at_or_below_watermark`), the last tracker counters the host read, and its
+outcome, code, and error. The phase list the checkpoint poll records spans all three
+calls, and `verdict` is the last call's verdict, encoded as the binary prints it, with the
+same `verification` object.
 
 The library proof has been shown to pass at 20,000 and 50,000 rows on a laptop with
 `fsync=off` under the default load, and not yet at the default table size, which needs the

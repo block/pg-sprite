@@ -47,6 +47,13 @@ type RowTable struct {
 	// on any other table a key or foreign key covers only the table's own
 	// rows, not those of a table that inherits from it.
 	Partitioned bool
+	// ParentSchema is the schema of the table a validated foreign key
+	// references, as the plan records it (schemadiff.ConstraintValidation).
+	// A validated definition that names that table unqualified is read in
+	// this schema; a step's own SQL ignores it. Left empty, an unqualified
+	// parent is known only for a table in public, and any other gets no
+	// finder.
+	ParentSchema string
 }
 
 // RowCheck is the rule a step checks a table's existing rows against, read
@@ -144,6 +151,7 @@ func StepRowCheck(table RowTable, sql, validatedDef string, limit int) (RowCheck
 		if len(cmds) != 1 {
 			return RowCheck{}, false, nil
 		}
+		f.parentSchema = table.ParentSchema
 		return f.constraint(cmds[0].GetAlterTableCmd().GetDef().GetConstraint(), inherited)
 	}
 	return RowCheck{}, false, nil
@@ -152,6 +160,9 @@ func StepRowCheck(table RowTable, sql, validatedDef string, limit int) (RowCheck
 // finder builds the queries that list the rows of one table breaking a rule.
 type finder struct {
 	schema string
+	// parentSchema is the recorded schema of a validated foreign key's
+	// parent, set only while the finder reads a validated definition.
+	parentSchema string
 	// table is the quoted, qualified table the rows live in.
 	table       string
 	partitioned bool
@@ -348,12 +359,16 @@ func (f finder) foreignKey(con *pganalyze.Constraint) RowCheck {
 }
 
 // parentTable renders the table a foreign key references and reports whether
-// its schema is known. A name the definition qualifies is known. An
-// unqualified one resolves on the table's schema and then public, so it is
-// known only when those are the same schema.
+// its schema is known. A name the definition qualifies is known, and so is
+// one the plan recorded the schema of. Otherwise an unqualified name resolves
+// on the table's schema and then public, so it is known only when those are
+// the same schema.
 func (f finder) parentTable(rel *pganalyze.RangeVar) (string, bool) {
 	if rel.GetSchemaname() != "" {
 		return qualifiedTable(rel.GetSchemaname(), rel.GetRelname()), true
+	}
+	if f.parentSchema != "" {
+		return qualifiedTable(f.parentSchema, rel.GetRelname()), true
 	}
 	if f.schema == "public" {
 		return qualifiedTable(f.schema, rel.GetRelname()), true

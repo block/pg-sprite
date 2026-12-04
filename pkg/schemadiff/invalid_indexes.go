@@ -29,6 +29,15 @@ type InvalidIndex struct {
 	// its key while it is invalid. A build that failed before its index
 	// became ready leaves one no write touches.
 	Ready bool
+	// Bytes is the index's own size on disk, as pg_relation_size reports it.
+	// A ready index costs a write to every row change while it serves no
+	// read, and a large one is the size a rebuild has to write again. An index
+	// on a partitioned parent has no storage of its own, so its Bytes is zero;
+	// each partition's index reports its own. Reading it opens the index
+	// under ACCESS SHARE, so the listing waits behind a session holding the
+	// index under ACCESS EXCLUSIVE, such as a DROP INDEX or a REINDEX that is
+	// not concurrent, and fails once the session's lock_timeout runs out.
+	Bytes int64
 	// BuilderPID is the backend building or reindexing this index right now,
 	// as pg_stat_progress_create_index shows it, or zero when none is
 	// visible. Dropping an index a backend is building races that build.
@@ -55,6 +64,7 @@ type InvalidIndex struct {
 const listInvalidIndexesSQL = `
 	SELECT t.relname, ic.relname, i.indisunique, t.relispartition,
 	       t.relkind OPERATOR(pg_catalog.=) 'p', i.indisready,
+	       pg_catalog.pg_relation_size(ic.oid),
 	       (SELECT p.pid
 	          FROM pg_catalog.pg_stat_progress_create_index p
 	         WHERE p.datname OPERATOR(pg_catalog.=) pg_catalog.current_database()
@@ -100,7 +110,10 @@ const listInvalidIndexesSQL = `
 // partitions included, ordered by table and index. A pulled baseline leaves
 // these out or refuses their table, so a caller lists them for the operator
 // with their fix. The copy-and-swap route's own tables are left out, as
-// ListManagedTables leaves them out.
+// ListManagedTables leaves them out. Measuring each index's Bytes takes
+// ACCESS SHARE on it, so the call waits behind a session that holds an
+// invalid index exclusively, up to the session's lock_timeout. An index that
+// session drops while the call waits is gone, so it is not listed.
 func ListInvalidIndexes(ctx context.Context, q Querier, schema string) ([]InvalidIndex, error) {
 	rows, err := q.Query(ctx, listInvalidIndexesSQL, schema)
 	if err != nil {
@@ -111,11 +124,19 @@ func ListInvalidIndexes(ctx context.Context, q Querier, schema string) ([]Invali
 	for rows.Next() {
 		var (
 			ix         InvalidIndex
+			bytes      *int64
 			builderPID *int32
 		)
-		if err := rows.Scan(&ix.Table, &ix.Name, &ix.Unique, &ix.Partition, &ix.Partitioned, &ix.Ready, &builderPID, &ix.BuilderObservable, &ix.Unattached); err != nil {
+		if err := rows.Scan(&ix.Table, &ix.Name, &ix.Unique, &ix.Partition, &ix.Partitioned, &ix.Ready, &bytes, &builderPID, &ix.BuilderObservable, &ix.Unattached); err != nil {
 			return nil, fmt.Errorf("scan invalid index in schema %q: %w", schema, err)
 		}
+		if bytes == nil {
+			// pg_relation_size reads NULL for an index another transaction
+			// dropped after this query's snapshot listed it: it no longer
+			// exists, so there is nothing to report or fix.
+			continue
+		}
+		ix.Bytes = *bytes
 		if builderPID != nil && *builderPID > 0 {
 			ix.BuilderPID = uint32(*builderPID)
 		}

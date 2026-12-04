@@ -105,7 +105,8 @@ func Plan(ctx context.Context, pool *pgxpool.Pool, req Request) (plan.Report, er
 	report := plan.NewReport(plan.SourceDiff)
 	report.Schema = req.Schema
 	report.Table = ds.Table()
-	if report.ServerVersion, err = dbconn.ServerVersion(ctx, pool); err != nil {
+	var serverMajor int
+	if report.ServerVersion, serverMajor, err = dbconn.ServerVersionAndMajor(ctx, pool); err != nil {
 		return plan.Report{}, err
 	}
 
@@ -238,6 +239,9 @@ func Plan(ctx context.Context, pool *pgxpool.Pool, req Request) (plan.Report, er
 	if report.Statements, report.Disposition, err = classifyChanges(changes, facts); err != nil {
 		return plan.Report{}, err
 	}
+	if err := showDropAndAddWithoutSetExpression(serverMajor, report.Statements, changes); err != nil {
+		return plan.Report{}, err
+	}
 	if err := recordNotNullScaffolds(ctx, pool, report.Statements); err != nil {
 		return plan.Report{}, err
 	}
@@ -344,9 +348,11 @@ func referencesUnreachableSchema(con schemadiff.Constraint, foreign []string) bo
 // whose target table is partitioned, on a server of major version
 // serverMajor. The order is the contract: a primary key or unique constraint
 // the file adds is routed to the partitioned key build, and a foreign key to
-// the partitioned foreign key build, before RoutePartitionedParent runs. That
-// refuses the planner's USING INDEX steps, and before PostgreSQL 18 its
-// NOT VALID step, on a partitioned table, and leaves a routed statement alone.
+// the partitioned foreign key build, and the drop of an invalid index, an
+// unfinished partitioned index build's leftover, to its proven drop, before
+// RoutePartitionedParent runs. That refuses the planner's USING INDEX steps,
+// and before PostgreSQL 18 its NOT VALID step, on a partitioned table, and
+// the concurrent drop of a valid index, and leaves a routed statement alone.
 func routePartitionedTarget(report *plan.Report, serverMajor int) error {
 	if err := plan.RouteDesiredPartitionedKeyBuilds(report); err != nil {
 		return err
@@ -354,6 +360,7 @@ func routePartitionedTarget(report *plan.Report, serverMajor int) error {
 	if err := plan.RouteDesiredPartitionedForeignKeyBuilds(report, serverMajor); err != nil {
 		return err
 	}
+	plan.RouteUnfinishedPartitionedIndexDrops(report)
 	return plan.RoutePartitionedParent(report, serverMajor)
 }
 
@@ -696,10 +703,34 @@ func classifyChanges(changes []schemadiff.Change, facts planner.Facts) ([]plan.S
 		ps.Replacement = ch.Replacement
 		ps.UniquenessKeptBy = ch.UniquenessKeptBy
 		ps.LookupsKeptBy = ch.LookupsKeptBy
+		ps.RuleKeptBy = ch.RuleKeptBy
 		ps.Renames = ch.Renames
 		planned = append(planned, ps)
 	}
 	return planned, routed.Disposition, nil
+}
+
+// showDropAndAddWithoutSetExpression gives each generated-expression change
+// planned against a server older than PostgreSQL 17 the drop and re-add that
+// replaces the expression there, since that server cannot run SET EXPRESSION.
+// statements and changes are in the same order, one statement per change.
+// serverMajor is the major version of the server the plan reads.
+func showDropAndAddWithoutSetExpression(serverMajor int, statements []plan.Statement, changes []schemadiff.Change) error {
+	if serverMajor >= 17 {
+		return nil
+	}
+	for i, ch := range changes {
+		if ch.DropAndAdd == "" {
+			continue
+		}
+		// Rendered as the statement it stands for is, so the two read alike.
+		canonical, err := statement.Canonical(ch.DropAndAdd)
+		if err != nil {
+			return fmt.Errorf("canonicalize the drop and re-add %q: %w", ch.DropAndAdd, err)
+		}
+		statements[i].DropAndAdd = canonical
+	}
+	return nil
 }
 
 // adoptsInSequence reports whether a step of execSQL takes over the named

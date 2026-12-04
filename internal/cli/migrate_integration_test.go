@@ -572,7 +572,7 @@ func TestMigrateFailedSequenceEmitsFailedVerdict(t *testing.T) {
 	var v verdict.Verdict
 	require.NoError(t, json.Unmarshal([]byte(out.String()), &v))
 	assert.Equal(t, verdict.OutcomeFailed, v.Outcome)
-	assert.Equal(t, string(executor.CodeExecutionFailed), v.Code)
+	assert.Equal(t, string(executor.CodeDataFault), v.Code, "the null row fails the validation on every rerun")
 	assert.Equal(t, 2, v.FailedStep, "the VALIDATE CONSTRAINT step is the second of the four")
 	assert.Len(t, v.ExecutedSQL, 1, "exactly the scaffold step committed before the failure")
 	assert.False(t, v.Forced)

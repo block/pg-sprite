@@ -95,6 +95,43 @@ func TestAdmitPlanStoppedRunForecastsTheCreateRefusal(t *testing.T) {
 	assert.Equal(t, applied, forecast)
 }
 
+// A CREATE TABLE ... PARTITION OF that would make orders over the stopped
+// run's row is refused with copy-and-swap-run-stopped before anything is
+// created, as a plain create of orders is. The verdict is reported on the
+// partitioned parent, as every verdict of the online create of a partition
+// is, and the dry run's admission gives the same verdict as the run.
+func TestRunRefusesToCreateAPartitionOverAStoppedCopySwapRun(t *testing.T) {
+	f := newCopySwapFixtureOwnStore(t)
+	f.dropOrdersUnderStoppedRetype(t)
+	f.exec(t, `
+		CREATE TABLE {schema}.events (
+		    id bigint NOT NULL,
+		    at date   NOT NULL
+		) PARTITION BY RANGE (at)`)
+	before := f.inspectRow(t)
+	st, err := statement.ParseOne(f.inSchema(`
+		CREATE TABLE {schema}.orders
+		    PARTITION OF {schema}.events
+		    FOR VALUES FROM ('2028-01-01') TO ('2029-01-01')`))
+	require.NoError(t, err)
+	opts := DefaultOptions()
+	opts.Connection = f.cfg
+
+	_, forecast, refused, err := AdmitCreatePartition(t.Context(), f.pool, st, opts)
+	require.NoError(t, err)
+	require.True(t, refused, "the dry run refuses over the stopped run")
+
+	applied, err := Run(t.Context(), f.pool, st, opts)
+	require.NoError(t, err)
+	assert.Equal(t, verdict.OutcomeRefused, applied.Outcome, "%s: %s", applied.Reason, applied.Detail)
+	assert.Equal(t, verdict.CauseCopyAndSwapRunStopped, applied.Cause)
+	assert.Equal(t, f.schema+".events", applied.Table, "the verdict names the partitioned parent")
+	assert.Equal(t, st.SQL(), applied.Statement)
+	assert.Equal(t, applied, forecast)
+	assert.False(t, f.relationExists(t, "orders"), "nothing was created")
+	assert.Equal(t, before, f.inspectRow(t), "the stopped run's row is untouched")
+}
+
 // discardGoneOrders discards the stopped run on orders, a table no longer
 // there, as pg-sprite discard does: by the table's name, with replication
 // access proven when the run holds a slot.
