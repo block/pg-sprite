@@ -119,7 +119,8 @@ func TestSupabaseNotNullValidationFailure(t *testing.T) {
 	require.ErrorAs(t, err, &pgErr)
 	assert.Equal(t, "23514", pgErr.Code)
 	assert.Equal(t, verdict.OutcomeFailed, v.Outcome)
-	assert.Equal(t, string(executor.CodeExecutionFailed), v.Code)
+	assert.Equal(t, string(executor.CodeDataFault), v.Code, "the null row is the fault; every rerun meets it until it is corrected")
+	assert.Equal(t, 2, v.FailedStep, "the VALIDATE CONSTRAINT step failed")
 	require.Len(t, v.ExecutedSQL, 1, "the NOT VALID scaffold committed before validation failed")
 	var notNull bool
 	var nulls, scaffolds int

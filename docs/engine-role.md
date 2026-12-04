@@ -195,7 +195,7 @@ Two cluster-level *facts* — settings, not grants — accompany Tier 3 and are 
 `preflight.CheckCopySwapEnvironment` once the privilege check has passed and the shape check
 has minted its `CopySwapShape`; the environment check is what mints the `CopySwapTarget`
 every writing step requires: `wal_level = logical` (`rds.logical_replication = 1` on Aurora/RDS, a
-static parameter requiring a reboot), one free slot under `max_replication_slots`, and two free
+static parameter requiring a reboot), one free slot under `max_replication_slots` (none for a resume whose own slot still stands), and two free
 senders under `max_wal_senders` (the run holds one at a time;
 [D11](copy-and-swap-design.md#d11--bound-and-reap-logical-decoding-state) says why the second
 is headroom). Both apply only to a run

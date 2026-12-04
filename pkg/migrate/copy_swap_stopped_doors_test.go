@@ -24,6 +24,9 @@ var stoppedRunChecks = []string{
 	"AdmitStoppedRun",
 	"AdmitPlanStoppedRun",
 	"AdmitRowSecurityStoppedRun",
+	// The online create of a partition's admission refuses over a run
+	// stopped on a table of the new partition's name.
+	"admitCreatePartition",
 }
 
 // executingPackages are the packages whose functions this package calls to
@@ -75,6 +78,8 @@ var stoppedRunExempt = map[string]string{
 		"converged, and its statements are CREATE TYPE or ADD VALUE, which createEnumType and addEnumValue run",
 	"dropPlannedPartitionedIndex": "it drops an index of a partitioned table, and copy-and-swap refuses a partitioned " +
 		"table before it builds anything, so no run can be stopped on it",
+	"dropPlannedUnfinishedPartitionedIndex": "it drops an unfinished build's index of a partitioned table, and " +
+		"copy-and-swap refuses a partitioned table before it builds anything, so no run can be stopped on it",
 }
 
 // Every way an exported front door of this package can reach a call that

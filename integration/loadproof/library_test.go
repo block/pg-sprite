@@ -164,17 +164,21 @@ const stoppedWritesPerWorker = 3
 // runAttempts makes the host's calls to migrate.Run: one cancelled at each
 // of hostStops, each followed, once the load has written while no call
 // runs, by a call with the same statement that resumes from the checkpoint
-// row, the last of them run to its verdict. Under resumeOnceIdle the host
-// first waits for the server to let go of the slot; under resumeAtOnce a
-// stand-in for a lost host's stream holds the slot and the host resumes at
-// once, retrying while the resume is refused as resume-slot-held. Each
-// resuming call is held to the run the stop left (checkResumed), and every
-// call to returning the host's connections. It records every call in res
-// as it returns and returns the last call made, with an error when a call
-// did not stop where the host cancelled it, did not resume, held
-// connections, or the host itself failed; the caller records the run
-// before judging it. An operator's interrupt fails the test at once, so
-// its cleanups run.
+// row, the last of them run to its verdict. After the copy's cancel the
+// host also updates and deletes keys at or below the save it left
+// (writeAtOrBelow), and holds the interval to at least one of those writes
+// (checkOutageWritesAtOrBelow), since the resumed copy carries a write
+// above the save by itself. Under resumeOnceIdle the host first waits for
+// the server to let go of the slot; under resumeAtOnce a stand-in for a lost
+// host's stream holds the slot and the host resumes at once, retrying while
+// the resume is refused as resume-slot-held. Each resuming call is held to
+// the run the stop left (checkResumed), and every call to returning the
+// host's connections. It records every call in res as it returns and
+// returns the last call made, with an error when a call did not stop where
+// the host cancelled it, did not resume, or held connections, when no write
+// while no call ran landed at or below the cancelled copy's save, or when
+// the host itself failed; the caller records the run before judging it. An
+// operator's interrupt fails the test at once, so its cleanups run.
 func runAttempts(t *testing.T, ctx, runCtx context.Context, h host, table testutil.WorkloadTable, load *testutil.LoadGenerator, workers int, started time.Time, policy resumePolicy, res *results) (attempt, error) {
 	t.Helper()
 	var holder *lingeringHolder
@@ -217,7 +221,7 @@ func runAttempts(t *testing.T, ctx, runCtx context.Context, h host, table testut
 		if err != nil {
 			return a, err
 		}
-		committedAtReturn := load.Progress().Committed()
+		atReturn := load.Progress()
 		if err := checkStoppedAt(runCtx, h, table, stop, a, info); err != nil {
 			return a, fmt.Errorf("attempt %d: %w", info.Attempt, err)
 		}
@@ -228,13 +232,31 @@ func runAttempts(t *testing.T, ctx, runCtx context.Context, h host, table testut
 		}
 		t.Logf("attempt %d cancelled in %s after %s; the row stands in %s", info.Attempt, info.CancelledIn,
 			time.Duration(info.RunMillis)*time.Millisecond, info.RowPhase)
+		// The frontier is the save a cancelled copy left, which
+		// checkStoppedAt requires it to carry.
+		frontier := info.WatermarkAtStop
+		if frontier != nil {
+			if info.OutageKeysWritten, err = writeAtOrBelow(runCtx, h.pool, table, *frontier); err != nil {
+				return a, fmt.Errorf("before attempt %d: %w", info.Attempt+1, err)
+			}
+		}
 		if policy == resumeOnceIdle {
 			if waited, err = waitForSlotIdle(runCtx, h.pool, h.store, table, slotIdleDeadline); err != nil {
 				return a, fmt.Errorf("before attempt %d: %w", info.Attempt+1, err)
 			}
 		}
-		if info.CommittedWhileStopped, err = waitForStoppedWrites(runCtx, load, committedAtReturn, stoppedWritesPerWorker*workers); err != nil {
+		if info.CommittedWhileStopped, err = waitForStoppedWrites(runCtx, load, atReturn.Committed(), stoppedWritesPerWorker*workers); err != nil {
 			return a, fmt.Errorf("before attempt %d: %w", info.Attempt+1, err)
+		}
+		if frontier != nil {
+			if info.OutageWritesAtOrBelowWatermark, err = checkOutageWritesAtOrBelow(*frontier, info.OutageKeysWritten); err != nil {
+				return a, fmt.Errorf("before attempt %d: %w", info.Attempt+1, err)
+			}
+			var loadKeys []int64
+			for _, touch := range load.Snapshot().Touches[atReturn.Touched:] {
+				loadKeys = append(loadKeys, touch.ID)
+			}
+			info.LoadWritesAtOrBelowWatermark = keysAtOrBelow(*frontier, loadKeys)
 		}
 		if policy == resumeAtOnce {
 			if holder, err = holdSlotAsALostHost(t, runCtx, h, table); err != nil {
@@ -342,6 +364,10 @@ func runLibraryProof(t *testing.T, resultsFile string, policy resumePolicy) {
 	res.recordLoad(summary, atExit)
 
 	assertRowsConverged(t, ctx, pool, table, summary, swap, res)
+	excluded := excludedKeys(summary, swap)
+	for _, a := range res.Attempts {
+		assert.NoError(t, checkOutageKeysJudged(a.OutageKeysWritten, excluded), "attempt %d", a.Attempt)
+	}
 	assertCatalogMatchesNative(t, pool, table, shape)
 	window := swapWindow{opened: w.MarkAt, closed: exited}
 	for _, f := range summary.Failures {

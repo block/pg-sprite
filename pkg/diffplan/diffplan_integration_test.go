@@ -1,11 +1,14 @@
 package diffplan_test
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
 	"testing"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/assert"
@@ -277,6 +280,54 @@ func TestPlanRefusesGeneratedExpressionChange(t *testing.T) {
 	assert.Equal(t, verdict.ReasonUnsupportedStatement, ch.Reason)
 	assert.Equal(t, verdict.ClassCapabilityBoundary, ch.Class)
 	assert.Empty(t, ch.ExecSQL)
+}
+
+// A changed stored generated column expression on a server older than
+// PostgreSQL 17, which has no SET EXPRESSION, is shown as the drop and re-add
+// that changes it there, and that pair, run by hand, leaves the column with
+// the desired expression. A newer server shows SET EXPRESSION alone. Either
+// way the change stays refused and nothing runs it.
+func TestPlanShowsDropAndAddForGeneratedExpressionWithoutSetExpression(t *testing.T) {
+	url := testutil.StartPostgres(t)
+	pool, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: url})
+	require.NoError(t, err)
+	defer pool.Close()
+	schema := testutil.NewSchema(t, pool)
+	_, err = pool.Exec(t.Context(), fmt.Sprintf(
+		"CREATE TABLE %s.orders (id bigint PRIMARY KEY, qty int NOT NULL, price int NOT NULL, "+
+			"total int GENERATED ALWAYS AS (qty * price) STORED); INSERT INTO %s.orders VALUES (1, 2, 3)", schema, schema))
+	require.NoError(t, err)
+
+	ds := parseDesired(t, "CREATE TABLE orders (id bigint PRIMARY KEY, qty int NOT NULL, price int NOT NULL, "+
+		"total int GENERATED ALWAYS AS (qty * price + 1) STORED);")
+	report, err := diffplan.Plan(t.Context(), pool, diffplan.Request{Schema: schema, Desired: ds})
+	require.NoError(t, err)
+	require.Len(t, report.Statements, 1)
+	ch := report.Statements[0]
+	assert.Equal(t, schemadiff.ChangeSetGeneratedExpression, ch.Kind)
+	assert.Equal(t, router.DispositionRefuse, ch.Disposition)
+	assert.Empty(t, ch.ExecSQL)
+
+	major, err := dbconn.ServerMajor(t.Context(), pool)
+	require.NoError(t, err)
+	if major >= 17 {
+		assert.Empty(t, ch.DropAndAdd, "a server with SET EXPRESSION shows it alone")
+		return
+	}
+	assert.Equal(t, fmt.Sprintf("ALTER TABLE %s.orders DROP total, ADD COLUMN total int GENERATED ALWAYS AS ((qty * price) + 1) STORED", schema), ch.DropAndAdd)
+
+	tx, err := pool.Begin(t.Context())
+	require.NoError(t, err)
+	defer func() {
+		if err := tx.Rollback(context.WithoutCancel(t.Context())); err != nil && !errors.Is(err, pgx.ErrTxClosed) {
+			t.Logf("roll back the drop and re-add: %v", err)
+		}
+	}()
+	_, err = tx.Exec(t.Context(), ch.DropAndAdd)
+	require.NoError(t, err, "the server runs the drop and re-add it was shown")
+	var total int
+	require.NoError(t, tx.QueryRow(t.Context(), fmt.Sprintf("SELECT total FROM %s.orders WHERE id = 1", schema)).Scan(&total))
+	assert.Equal(t, 7, total, "the re-added column computes the desired expression")
 }
 
 // A desired state that needs a table rewrite routes to the copy-and-swap

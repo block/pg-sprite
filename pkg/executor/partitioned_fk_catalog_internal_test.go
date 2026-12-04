@@ -229,6 +229,17 @@ func TestLeafFKStatements(t *testing.T) {
 			`FOREIGN KEY ("account_id", "Region") REFERENCES "app"."accounts" ("id", "Region") `+
 			`MATCH FULL ON UPDATE RESTRICT ON DELETE SET DEFAULT ("Region") DEFERRABLE INITIALLY DEFERRED NOT VALID`,
 		leafFKAddSQL(spec, node, derivedPartitionIndexName(spec.name, node.oid)))
+
+	// Columns read from the primary key are not written into the statement,
+	// so the server takes the primary key's index, as for the statement the
+	// operator wrote.
+	spec.refPrimaryKey = true
+	require.NoError(t, spec.validate())
+	assert.Equal(t,
+		`ALTER TABLE "app"."events_2026_01" ADD CONSTRAINT "events_account_fk_p700" `+
+			`FOREIGN KEY ("account_id", "Region") REFERENCES "app"."accounts" `+
+			`MATCH FULL ON UPDATE RESTRICT ON DELETE SET DEFAULT ("Region") DEFERRABLE INITIALLY DEFERRED NOT VALID`,
+		leafFKAddSQL(spec, node, derivedPartitionIndexName(spec.name, node.oid)))
 }
 
 // An ON DELETE column list is compared as the set of columns it names, by
@@ -276,7 +287,10 @@ func TestCatalogFKIsRequestedComparesTheDeleteColumnList(t *testing.T) {
 func TestPartitionedFKSpecValidate(t *testing.T) {
 	tests := map[string]func(s *partitionedFKSpec){
 		"no name":                           func(s *partitionedFKSpec) { s.name = "" },
-		"fewer referenced columns":          func(s *partitionedFKSpec) { s.refColumns = nil },
+		"referenced columns never resolved": func(s *partitionedFKSpec) { s.refColumns = nil },
+		"fewer referenced columns": func(s *partitionedFKSpec) {
+			s.columns, s.refColumns = []string{"account_id", "region"}, []string{"id"}
+		},
 		"an unqualified referenced table":   func(s *partitionedFKSpec) { s.refSchema = "" },
 		"MATCH PARTIAL":                     func(s *partitionedFKSpec) { s.match = "p" },
 		"an unknown action":                 func(s *partitionedFKSpec) { s.onDelete = "x" },

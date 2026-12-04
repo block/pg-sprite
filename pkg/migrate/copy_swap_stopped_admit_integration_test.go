@@ -7,6 +7,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/block/pg-sprite/pkg/plan"
+	"github.com/block/pg-sprite/pkg/schemachange"
 	"github.com/block/pg-sprite/pkg/statement"
 	"github.com/block/pg-sprite/pkg/verdict"
 )
@@ -119,17 +120,20 @@ func TestResumesStoppedRunAnswersOnlyForTheStoppedStatement(t *testing.T) {
 	assert.False(t, resumes, "under --restart the run starts over rather than resume")
 }
 
-// A desired plan whose first statement is the stopped retype,
+// The retype
 //
 //	ALTER TABLE orders ALTER COLUMN qty TYPE bigint
 //
-// resumes the run when it is applied, so its dry run is not refused. A plan
-// whose first statement is any other change,
+// stopped by a run that blocked the table's writes refuses every desired
+// plan, as RunDesired refuses it. A plan whose first statement is the
+// stopped retype would resume the run in live mode, since desired-state
+// execution takes no block-writes acknowledgement, and is refused with
+// resume-mode-mismatch; a plan whose first statement is any other change,
 //
 //	ALTER TABLE orders ADD COLUMN extra text
 //
 // meets the stopped run and is refused with copy-and-swap-run-stopped.
-func TestAdmitPlanStoppedRunAdmitsOnlyAPlanThatResumesTheStoppedRun(t *testing.T) {
+func TestAdmitPlanStoppedRunRefusesEveryDesiredPlanOverARunThatBlockedWrites(t *testing.T) {
 	f := newCopySwapFixture(t)
 	f.createOrders(t)
 	f.stopRetypeAtVerifying(t)
@@ -137,14 +141,16 @@ func TestAdmitPlanStoppedRunAdmitsOnlyAPlanThatResumesTheStoppedRun(t *testing.T
 	resume := plan.Report{Schema: f.schema, Table: "orders", Statements: []plan.Statement{{SQL: f.inSchema(`
 		ALTER TABLE {schema}.orders
 			ALTER COLUMN qty TYPE bigint`)}}}
-	_, refused, err := AdmitPlanStoppedRun(t.Context(), f.pool, resume)
+	res, refused, err := AdmitPlanStoppedRun(t.Context(), f.pool, resume)
 	require.NoError(t, err)
-	assert.False(t, refused, "the plan's first statement is the stopped run's own")
+	require.True(t, refused, "the plan's first statement is the stopped run's own, which only a block-writes run resumes")
+	assert.Equal(t, verdict.OutcomeRefused, res.Outcome, "%s: %s", res.Reason, res.Detail)
+	assert.Equal(t, verdict.Cause(schemachange.CauseResumeModeMismatch), res.Cause)
 
 	other := plan.Report{Schema: f.schema, Table: "orders", Statements: []plan.Statement{{SQL: f.inSchema(`
 		ALTER TABLE {schema}.orders
 			ADD COLUMN extra text`)}}}
-	res, refused, err := AdmitPlanStoppedRun(t.Context(), f.pool, other)
+	res, refused, err = AdmitPlanStoppedRun(t.Context(), f.pool, other)
 	require.NoError(t, err)
 	require.True(t, refused)
 	assert.Equal(t, verdict.OutcomeRefused, res.Outcome, "%s: %s", res.Reason, res.Detail)
