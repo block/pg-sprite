@@ -262,6 +262,11 @@ index were locked; the run's outcome is `executed-without-online-safety` too onc
 converged, and the command exits 3. A partition's attached index never appears in a desired
 plan, since a desired file does not model partitions; the re-read refuses one anyway.
 
+An invalid partitioned index, the leftover of a partitioned index build that did not finish,
+takes none of this: its plan carries `execution: unfinished-partitioned-index-drop`, executes
+without `--accept-blocking`, and drops the index only once it has proven no build of it is
+running ([partitioned index build](partitioned-index-build-design.md#rolling-back-an-unfinished-build)).
+
 ## Typed eligibility
 
 Eligibility is not equal to “class is `by-design`” or “class is

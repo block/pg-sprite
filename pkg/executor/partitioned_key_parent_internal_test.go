@@ -160,7 +160,7 @@ func TestAddPartitionedKeyParentStepJudgesEveryLeaf(t *testing.T) {
 			_, err = tx.Exec(t.Context(), fmt.Sprintf(`ALTER TABLE %[1]s.events DETACH PARTITION %[1]s.events_2026_02`, f.schema))
 			require.NoError(t, err)
 
-			_, err = readBackParentKey(t.Context(), tx, target, eventsPrimaryKey, tree, leaves)
+			_, _, err = readBackParentKey(t.Context(), tx, target, eventsPrimaryKey, tree, leaves)
 
 			require.ErrorIs(t, err, ErrInvariantViolation)
 		})
@@ -179,7 +179,7 @@ func TestAddPartitionedKeyParentStepJudgesEveryLeaf(t *testing.T) {
 			_, err = tx.Exec(t.Context(), parentKeySQL(target, eventsPrimaryKey))
 			require.NoError(t, err)
 
-			_, err = readBackParentKey(t.Context(), tx, target, eventsPrimaryKey, tree, swapped)
+			_, _, err = readBackParentKey(t.Context(), tx, target, eventsPrimaryKey, tree, swapped)
 
 			require.ErrorIs(t, err, ErrInvariantViolation)
 		})

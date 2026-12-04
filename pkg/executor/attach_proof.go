@@ -270,27 +270,23 @@ func (p attachProof) lockedTables() []lockedTable {
 // and what the operator does next. The bound proof's CHECK stays, refusing
 // only rows the attach would refuse, and the rerun validates it. The
 // DEFAULT partition's is dropped, because until the attach it refuses every
-// write the parent routes there for the new bound.
+// write the parent routes there for the new bound. The result is an
+// *AttachProofViolationError.
 func attachProofViolationOutcome(ctx context.Context, pool *pgxpool.Pool, proof attachProof, holderWait time.Duration, tracker *progress.Tracker, violation error) error {
+	outcome := &AttachProofViolationError{
+		Schema:     proof.schema,
+		Table:      proof.table,
+		Constraint: proof.name(),
+		Kind:       AttachProofViolationKind(proof.kind),
+		Err:        violation,
+	}
 	// The proofs on the table being attached stay: each refuses only rows
 	// the attach would refuse too. Only the DEFAULT partition's is dropped.
-	switch proof.kind {
-	case attachProofBound:
-		return fmt.Errorf("rows of %s fall outside the new partition's bound; its CHECK %s stays NOT VALID and refuses new rows outside the bound; fix or move those rows, then rerun: %w",
-			proof.qualified(), proof.name(), violation)
-	case attachProofParent:
-		return fmt.Errorf("rows of %s break the parent's CHECK %s, which stays NOT VALID on it and refuses new rows that break it; fix those rows, then rerun: %w",
-			proof.qualified(), proof.name(), violation)
-	case attachProofNotNull:
-		return fmt.Errorf("rows of %s hold NULL in a column the parent declares NOT NULL; the CHECK %s stays NOT VALID and refuses new NULLs; fix those rows, then rerun: %w",
-			proof.qualified(), proof.name(), violation)
+	if proof.kind != attachProofDefault {
+		return outcome
 	}
-	if err := dropAttachProof(ctx, pool, proof, holderWait, tracker); err != nil {
-		return fmt.Errorf("rows of the DEFAULT partition %s fall inside the new partition's bound, and dropping its CHECK %s failed, so it still refuses new rows for the bound; drop it, move those rows, then rerun: %w (drop: %w)",
-			proof.qualified(), proof.name(), violation, err)
-	}
-	return fmt.Errorf("rows of the DEFAULT partition %s fall inside the new partition's bound; its CHECK %s was dropped, so its writes go on; move those rows into the new table, then rerun: %w",
-		proof.qualified(), proof.name(), violation)
+	outcome.DropErr = dropAttachProof(ctx, pool, proof, holderWait, tracker)
+	return outcome
 }
 
 func reportAttachProofStatement(started attachProofStatementStarted, op progress.Operation, sql string) {

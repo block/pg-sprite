@@ -216,6 +216,24 @@ func TestOutcomeCodeMapsTypedOutcomes(t *testing.T) {
 			want: executor.CodeTableLockHeld,
 		},
 		{
+			// Confirm's report that another backend holds a lock this
+			// session took, wrapped by no caller sentinel: the session lost
+			// the table mid-run, a breach, never a retry-after-a-wait.
+			name: "table lock held elsewhere after it was taken",
+			err: fmt.Errorf("confirm from the build transaction: %w", &dbconn.TableLockHeldElsewhereError{
+				Schema: "app", Table: "t", Holder: dbconn.TableLockHolder{PID: 4242, ApplicationName: "pg-sprite"},
+			}),
+			want: executor.CodeInvariantViolation,
+		},
+		{
+			// Confirm's report that no session holds a lock this session
+			// took, wrapped by no caller sentinel: the same breach seen
+			// from the other side, never an ordinary failure to resume.
+			name: "table lock held by no session after it was taken",
+			err:  fmt.Errorf("confirm from the build transaction: %w on app.t", dbconn.ErrTableLockNotHeld),
+			want: executor.CodeInvariantViolation,
+		},
+		{
 			name: "synchronous standby missing",
 			err: fmt.Errorf("add column to app.t: %w", &executor.SynchronousStandbyMissingError{
 				StandbyNames: "ghost", Required: 1,
@@ -254,7 +272,6 @@ func TestOutcomeCodeMapsTypedOutcomes(t *testing.T) {
 		{name: "not add key constraint", err: fmt.Errorf("%w: got CREATE INDEX", executor.ErrNotAddKeyConstraint), want: executor.CodeNotAddKeyConstraint},
 		{name: "partitioned key unsupported shape", err: fmt.Errorf("%w: INCLUDE", executor.ErrPartitionedKeyUnsupportedShape), want: executor.CodePartitionedKeyUnsupportedShape},
 		{name: "partitioned key parent conflict", err: fmt.Errorf("app.t: %w", executor.ErrPartitionedKeyParentConflict), want: executor.CodePartitionedKeyParentConflict},
-		{name: "partitioned key sub-partitioned", err: fmt.Errorf("app.t: %w", executor.ErrPartitionedKeySubPartitioned), want: executor.CodePartitionedKeySubPartitioned},
 		{name: "partitioned key unsettled", err: fmt.Errorf("app.t: %w", executor.ErrPartitionedKeyUnsettled), want: executor.CodePartitionedKeyUnsettled},
 		{name: "replica identity drop", err: fmt.Errorf("drop: %w", executor.ErrReplicaIdentityDrop), want: executor.CodeReplicaIdentityDrop},
 		{name: "adopted index drift", err: fmt.Errorf("adopt: %w", executor.ErrAdoptedIndexDrift), want: executor.CodeAdoptedIndexDrift},
@@ -358,7 +375,6 @@ func TestCodePermanentClassifiesEveryCode(t *testing.T) {
 		executor.CodeNotAddKeyConstraint:                    true,
 		executor.CodePartitionedKeyUnsupportedShape:         true,
 		executor.CodePartitionedKeyParentConflict:           true,
-		executor.CodePartitionedKeySubPartitioned:           true,
 		executor.CodePartitionedKeyUnsettled:                false,
 		executor.CodeAttachPartitionBoundUnprovable:         true,
 		executor.CodeAttachPartitionProofNameTaken:          true,
