@@ -556,7 +556,7 @@ func (f attachPartitionFlow) prepare(ctx context.Context, parentOID uint32, m at
 	if err != nil {
 		return err
 	}
-	fks, err := ensureAttachForeignKeys(ctx, f.pool, parentOID, node, f.opts.Validate, f.started)
+	fks, err := ensureAttachForeignKeys(ctx, f.pool, parentOID, node, f.opts.Validate, f.tracker, f.runStep, f.started)
 	for _, fk := range fks {
 		f.record(AttachPartitionStepForeignKey, fk.parentFK, string(fk.action))
 	}

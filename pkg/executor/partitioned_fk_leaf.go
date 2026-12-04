@@ -12,6 +12,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/block/pg-sprite/pkg/preflight"
 	"github.com/block/pg-sprite/pkg/progress"
 	"github.com/block/pg-sprite/pkg/statement"
 )
@@ -258,9 +259,9 @@ func ensureLeafForeignKey(ctx context.Context, pool *pgxpool.Pool, fk resolvedFK
 	if err := b.validate(); err != nil {
 		return leafFKResult{}, err
 	}
-	if node.relkind != "r" {
-		return leafFKResult{}, fmt.Errorf("%w: partition %s is of kind %q, and the foreign key step takes a leaf partition",
-			ErrInvariantViolation, node.qualified(), node.relkind)
+	if !leafFKStepTakes(node, fk.serverMajor) {
+		return leafFKResult{}, fmt.Errorf("%w: %s %s is of kind %q, and the foreign key step takes a leaf partition, or a standalone partitioned table from PostgreSQL %d",
+			ErrInvariantViolation, node.noun(), node.qualified(), node.relkind, preflight.PartitionedNotValidForeignKeyMajor)
 	}
 	tx := briefTx{pool: pool}
 	name := derivedPartitionIndexName(fk.spec.name, node.oid)
@@ -298,6 +299,22 @@ func ensureLeafForeignKey(ctx context.Context, pool *pgxpool.Pool, fk resolvedFK
 		return leafFKResult{}, err
 	}
 	return result, nil
+}
+
+// leafFKStepTakes reports whether the step can give the node its foreign
+// key: a plain table, or a partitioned table an ATTACH PARTITION will
+// attach on a server that takes ADD FOREIGN KEY ... NOT VALID on a
+// partitioned table. There the ADD gives every partition below it a copy,
+// NOT VALID, and the VALIDATE validates each of them, so the table's
+// foreign key reads validated only once every copy is.
+func leafFKStepTakes(node partitionNode, serverMajor int) bool {
+	if node.relkind == "r" {
+		return true
+	}
+	if node.relkind != "p" || !node.standalone {
+		return false
+	}
+	return !partitionedFKBuildNeeded(serverMajor)
 }
 
 // reportLeafFKStatement tells started, when set, that a statement is about
