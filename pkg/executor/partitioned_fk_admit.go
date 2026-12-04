@@ -65,7 +65,7 @@ func partitionedFKBuildNeeded(serverMajor int) bool {
 // partition (ErrPartitionedForeignKeySubPartitioned) is refused as well, and
 // so are an ON DELETE column list on PostgreSQL 14, which has none, and a
 // foreign key that names no referenced columns when the referenced table has
-// no primary key or one of another number of columns
+// no primary key, a deferrable one, or one of another number of columns
 // (ErrPartitionedForeignKeyUnsupportedShape).
 // These are the build's own refusals, which the build returns under its
 // table lock before it gives any partition the foreign key. A desired-state

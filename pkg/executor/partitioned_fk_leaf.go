@@ -38,9 +38,15 @@ type partitionedFKSpec struct {
 	refSchema  string
 	refTable   string
 	refColumns []string
-	match      string
-	onUpdate   string
-	onDelete   string
+	// refPrimaryKey is set when the statement named no referenced columns
+	// and refColumns were read from the referenced table's primary key.
+	// Every statement is then rendered without a referenced column list, so
+	// the server takes the primary key's index, as it does for the
+	// operator's statement.
+	refPrimaryKey bool
+	match         string
+	onUpdate      string
+	onDelete      string
 	// deleteSetColumns is the column list of an ON DELETE SET NULL or SET
 	// DEFAULT, a subset of columns; empty when there is none.
 	deleteSetColumns  []string
@@ -209,8 +215,12 @@ func (s partitionedFKSpec) clause() string {
 	if s.initiallyDeferred {
 		initially = "INITIALLY DEFERRED"
 	}
+	refColumns := " (" + quotedColumns(s.refColumns) + ") "
+	if s.refPrimaryKey {
+		refColumns = " "
+	}
 	return "FOREIGN KEY (" + quotedColumns(s.columns) + ") REFERENCES " +
-		pgx.Identifier{s.refSchema, s.refTable}.Sanitize() + " (" + quotedColumns(s.refColumns) + ") " +
+		pgx.Identifier{s.refSchema, s.refTable}.Sanitize() + refColumns +
 		match + " ON UPDATE " + onUpdate + " ON DELETE " + onDelete + " " + deferrable + " " + initially
 }
 

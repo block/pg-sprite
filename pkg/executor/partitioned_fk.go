@@ -43,7 +43,7 @@ var (
 	// the foreign key or one twice, or, on PostgreSQL 14, any ON DELETE
 	// column list. It is also returned, under the build's lock, for a foreign
 	// key that names no referenced columns when the referenced table has no
-	// primary key or one of another number of columns. Each partition's
+	// primary key, a deferrable one, or one of another number of columns. Each partition's
 	// foreign key takes a name derived from the constraint's, and a rerun
 	// finds it by that name, so an unnamed constraint could not be resumed.
 	ErrPartitionedForeignKeyUnsupportedShape = errors.New("the partitioned foreign key build takes a named FOREIGN KEY over distinct columns, referencing a schema-qualified table's columns or its primary key, with no NOT VALID or ONLY")
@@ -162,8 +162,9 @@ const maxPartitionedForeignKeyPasses = 5
 // name FOREIGN KEY (columns) REFERENCES schema.table [(columns)], with any
 // MATCH SIMPLE or FULL, ON UPDATE and ON DELETE action, and deferrability,
 // on the preflighted partitioned table; with no referenced columns, the
-// build reads the referenced table's primary key under its lock and names
-// those columns in every statement it runs. The build holds the parent's
+// build reads the referenced table's primary key under its lock, checks
+// every step against its columns, and leaves the list out of every
+// statement as the operator did. The build holds the parent's
 // advisory table lock (LK-1) for its whole run, so a second run on the same
 // parent is refused with a *dbconn.TableLockHeldError; cfg is the connection
 // target that lock's dedicated session dials, the same Config the pool was
