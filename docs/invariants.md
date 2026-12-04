@@ -1448,7 +1448,10 @@ JSON-encoded proof the row carries (`resume-row-mismatch` otherwise, wrapping a 
 is the derived one, as `copy-conversion-drift` for a proof that differs in its conversion fingerprint alone does, except that a row whose shadow fingerprint matches and
 whose source fingerprint, or source relation or source fidelity snapshot alone, differs is `resume-source-changed`: the source was changed under
 the stopped run, the environment's doing rather than the row's, and the refusal wraps a `StandingRunError` naming the shadow,
-the fence or slot and publication, and the row the run leaves for a restart or `Runner.Discard`;
+the fence or slot and publication, and the row the run leaves for a restart or `Runner.Discard`,
+which `migrate` also carries on the verdict as `standing_run`
+(`TestMigrateJSONNamesTheSlotAStoppedLiveRunLeaves`,
+`TestMigrateJSONNamesTheWriteFenceAStoppedBlockedWritesRunLeaves`);
 `checkRowDescribes`, refuses-to-resume-a-stopped-run-whose-source-changed-by-hand test) — and refuses a relation
 under the shadow's name that no row records (`shadow-unrecorded`), since the row is the only
 record of which statement a shadow embodies, and a row whose swap has not committed and whose
@@ -1767,7 +1770,8 @@ statement retyped, which the server re-derives for the new type; an operator cla
 written in the index still has to agree) and lists the sequences the swap must re-own. A
 `Runner` the gate stops on `cutover-schema-drift` or `cutover-fidelity-drift` cannot go on, so it returns the refusal with a
 `StandingRunError` beside it (`withStandingRun`) naming the shadow, the fence or slot and publication, and the checkpoint row it
-leaves for a restart or `Runner.Discard` (cutover-drift-names-what-the-live-run-leaves test). Before that,
+leaves for a restart or `Runner.Discard`, which `migrate` also carries on the verdict as `standing_run`
+(cutover-drift-names-what-the-live-run-leaves test, `TestRunCopySwapCutoverDriftNamesWhatTheLiveRunLeaves`). Before that,
 `pkg/schemachange` refuses to build a shadow the source's owner does not own, and refuses to inspect or drop anything under the
 shadow's name that is not a plain table the source's owner owns (an inspected shadow must also
 still draw each identity default from the source's sequence). *Source:*
