@@ -126,9 +126,11 @@ func (c *MigrateCmd) acceptsRefusal(v verdict.Verdict) bool {
 
 // cliSaferIdiom attaches this front door's actionable spelling to a gate
 // refusal whose safer path is the declarative front door: the library
-// names the concept, each front door owns its own syntax.
+// names the concept, each front door owns its own syntax. A refused
+// CREATE TABLE ... PARTITION OF is a capability boundary the declarative
+// front door refuses too, so it gets no pointer there.
 func cliSaferIdiom(st statement.Statement, v verdict.Verdict) verdict.Verdict {
-	if st.Kind() == statement.KindCreateTable {
+	if st.Kind() == statement.KindCreateTable && v.Class != verdict.ClassCapabilityBoundary {
 		v.SaferIdiom = "pg-sprite diff --desired schema.sql"
 	}
 	return v

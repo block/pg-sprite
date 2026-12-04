@@ -741,12 +741,15 @@ type Verdict struct {
 	// copy-and-swap data-fault verdict with it false is a run whose abandon
 	// did not finish: the row and the hold stand as far as the discard got,
 	// and the run is started over with the restart acknowledgement. A
-	// data-fault verdict that carries FailedStep is a native concurrent
-	// index build that failed on the rows, not a copy-and-swap run: there
-	// is no run to abandon or restart, and the build's invalid index is
-	// the leftover Detail names. A data-fault verdict that carries
-	// PartitionedIndexFault is a partitioned table's index build, not a
-	// copy-and-swap run either. It is the field automation branches on;
+	// data-fault verdict that carries FailedStep is a native-path step
+	// that failed on the rows, not a copy-and-swap run: there is no run to
+	// abandon or restart; correct the rows, then rerun. A concurrent index
+	// build's invalid index is the leftover Detail names, and any other
+	// step leaves the committed steps before it, as ExecutedSQL lists, for
+	// the sequence's partial-failure contract to resume from. A data-fault
+	// verdict that carries PartitionedIndexFault is a partitioned table's
+	// index or key build, not a copy-and-swap run either. It is the field
+	// automation branches on;
 	// Detail says the same for a reader.
 	// False for every other verdict, including a refusal: a run whose lock
 	// session is lost after its discard finished comes back as the
@@ -756,7 +759,8 @@ type Verdict struct {
 	Abandoned bool `json:"abandoned,omitempty"`
 	// PartitionedIndexFault is set on a failed data-fault verdict of a
 	// partitioned table's index build that stopped on one partition's rows:
-	// the partition and the invalid index the build left there. It is the
+	// the partition and its index the rows broke, and, for a unique build,
+	// whether it removed what it had made or which indexes remain. It is the
 	// field automation branches on to send the verdict to "correct the
 	// rows, then run the same statement again" rather than to a restart;
 	// Detail says the same for a reader. Nil for every other verdict.

@@ -423,21 +423,6 @@ func TestAddPartitionedKeyRefusals(t *testing.T) {
 			f.requireNothingCreated(t, "events", "events_2026_01", "events_2026_02")
 		})
 
-		t.Run("a sub-partitioned partition", func(t *testing.T) {
-			f := newFixture(t)
-			f.events(t)
-			f.exec(t, `
-				CREATE TABLE %[1]s.events_2026_03 PARTITION OF %[1]s.events
-				    FOR VALUES FROM ('2026-03-01') TO ('2026-04-01')
-				    PARTITION BY RANGE (created_at)`)
-
-			_, err := f.add(t, addEventsPrimaryKey)
-
-			require.ErrorIs(t, err, ErrPartitionedKeySubPartitioned)
-			assert.Equal(t, CodePartitionedKeySubPartitioned, OutcomeCode(err))
-			f.requireNothingCreated(t, "events", "events_2026_01", "events_2026_02", "events_2026_03")
-		})
-
 		// A foreign table cannot carry the index a key needs.
 		t.Run("a foreign table partition", func(t *testing.T) {
 			f := newFixture(t)
@@ -656,7 +641,7 @@ func TestAddPartitionedKeyParentStepFailsClosed(t *testing.T) {
 			_, err = tx.Exec(t.Context(), parentKeySQL(target, eventsPrimaryKey))
 			require.NoError(t, err)
 
-			_, err = readBackParentKey(t.Context(), tx, target, eventsPrimaryKey, tree, leaves)
+			_, _, err = readBackParentKey(t.Context(), tx, target, eventsPrimaryKey, tree, leaves)
 
 			require.ErrorIs(t, err, ErrInvariantViolation)
 		})
@@ -671,7 +656,7 @@ func TestAddPartitionedKeyParentStepFailsClosed(t *testing.T) {
 			_, err = tx.Exec(t.Context(), parentKeySQL(target, eventsPrimaryKey))
 			require.NoError(t, err)
 
-			oid, err := readBackParentKey(t.Context(), tx, target, eventsPrimaryKey, tree, leaves)
+			oid, _, err := readBackParentKey(t.Context(), tx, target, eventsPrimaryKey, tree, leaves)
 
 			require.NoError(t, err)
 			assert.NotZero(t, oid)

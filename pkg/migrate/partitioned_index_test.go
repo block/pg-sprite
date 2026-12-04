@@ -99,6 +99,57 @@ func TestPartitionedIndexFailureVerdictNamesThePartitionOfADataFault(t *testing.
 	})
 }
 
+// A unique build stopped by a partition's rows removes what it made. When
+// nothing remains, partitioned_index_fault says unwound, still resumable, and
+// the detail says nothing is left for a later partition to inherit. When the
+// removal was locked out, the fault names what remains and the detail says a
+// later partition gets a copy of it.
+func TestPartitionedIndexFailureVerdictSaysWhatAUniqueBuildRemoved(t *testing.T) {
+	st, err := statement.ParseOne("CREATE UNIQUE INDEX orders_id_uq ON billing.orders (id, placed_on)")
+	require.NoError(t, err)
+	fault := fmt.Errorf("build the index of partition billing.orders_2026_02: %w", &executor.InvalidIndexError{
+		Schema: "billing", Index: "orders_id_uq_p16397", Table: "orders_2026_02",
+		Build:   &pgconn.PgError{Code: "23505", Message: `could not create unique index "orders_id_uq_p16397"`},
+		Cleanup: executor.ErrBuildLeftInvalidIndex,
+	})
+
+	t.Run("nothing remains", func(t *testing.T) {
+		v := partitionedIndexFailureVerdict(st, &executor.PartitionedIndexUnwindError{
+			Fault:   fault,
+			Removed: []string{`"billing"."orders_id_uq"`, `"billing"."orders_id_uq_p16397"`},
+		})
+		assert.Equal(t, string(executor.CodeDataFault), v.Code)
+		assert.Equal(t, &verdict.PartitionedIndexFault{
+			Index:     `"billing"."orders_id_uq_p16397"`,
+			Partition: `"billing"."orders_2026_02"`,
+			Resumable: true,
+			Unwound:   true,
+		}, v.PartitionedIndexFault)
+		assert.Contains(t, v.Detail, "removed every index it had made")
+		assert.Contains(t, v.Detail, "so no partition created later inherits it")
+		assert.Contains(t, v.Detail, "builds the index from the beginning")
+		assert.NotContains(t, v.Detail, "leaving the index of billing.orders invalid")
+	})
+	t.Run("the parent's index remains", func(t *testing.T) {
+		v := partitionedIndexFailureVerdict(st, &executor.PartitionedIndexUnwindError{
+			Fault:     fault,
+			Removed:   []string{`"billing"."orders_id_uq_p16397"`},
+			Remaining: []string{`"billing"."orders_id_uq"`},
+			Unwind:    &executor.BudgetError{Cause: executor.CauseLock},
+		})
+		assert.Equal(t, string(executor.CodeDataFault), v.Code, "the rows, not the lock, name the outcome")
+		assert.Equal(t, &verdict.PartitionedIndexFault{
+			Index:     `"billing"."orders_id_uq_p16397"`,
+			Partition: `"billing"."orders_2026_02"`,
+			Resumable: true,
+			Remaining: []string{`"billing"."orders_id_uq"`},
+		}, v.PartitionedIndexFault)
+		assert.Contains(t, v.Detail, `could not remove every index it had made, and the returned error says why: "billing"."orders_id_uq" remain`)
+		assert.Contains(t, v.Detail, "gets a valid copy of each partitioned index among them")
+		assert.Contains(t, v.Detail, "correct the rows, then run the same statement again")
+	})
+}
+
 // The documented routing rule for a failed data-fault verdict
 // (docs/schemabot-integration.md, "When to start over rather than resume")
 // keys on three fields: abandoned (a copy-and-swap run the engine discarded:

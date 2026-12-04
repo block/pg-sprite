@@ -944,7 +944,7 @@ func TestDiscloseGreenfieldExecutionRequiresAbsentTable(t *testing.T) {
 }
 
 // The JSON shape is the adapter-facing contract: exact keys, exact
-// omissions. A consumer pins format_version 50 against this test.
+// omissions. A consumer pins format_version 54 against this test.
 func TestReportJSONShape(t *testing.T) {
 	exists := true
 	r := plan.Report{
@@ -1025,7 +1025,7 @@ func TestReportJSONShape(t *testing.T) {
 	raw, err := json.Marshal(r)
 	require.NoError(t, err)
 	assert.JSONEq(t, fmt.Sprintf(`{
-		"format_version": 50,
+		"format_version": 54,
 		"source": "diff",
 		"schema": "public",
 		"table": "t",
@@ -1106,7 +1106,7 @@ func TestReportJSONOmitsUnsetOptionalFields(t *testing.T) {
 	raw, err := json.Marshal(r)
 	require.NoError(t, err)
 	assert.JSONEq(t, `{
-		"format_version": 50,
+		"format_version": 54,
 		"source": "alter",
 		"disposition": "execute",
 		"fingerprint": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
@@ -1152,7 +1152,7 @@ func TestResumeStoppedRunPlansTheResume(t *testing.T) {
 	raw, err := json.Marshal(r)
 	require.NoError(t, err)
 	assert.JSONEq(t, fmt.Sprintf(`{
-		"format_version": 50,
+		"format_version": 54,
 		"source": "alter",
 		"schema": "app",
 		"table": "orders",
@@ -1259,15 +1259,57 @@ func TestResumeStoppedRunWithdrawsARefusal(t *testing.T) {
 	assert.Equal(t, &plan.Resume{Phase: "cutover"}, st.Resumes)
 }
 
-// Only the imperative dry run's one-statement plan can carry the
-// statement a stopped run records, so a report of any other length is
+// An empty report has no statement a stopped run can record, so it is
 // refused rather than marked.
-func TestResumeStoppedRunRefusesAnyOtherLength(t *testing.T) {
-	r := plan.NewReport(plan.SourceAlter)
+func TestResumeStoppedRunRefusesAnEmptyReport(t *testing.T) {
+	r := plan.NewReport(plan.SourceDiff)
 	require.Error(t, plan.ResumeStoppedRun(&r, plan.Resume{Phase: "copying"}))
-	r.Statements = make([]plan.Statement, 2)
-	require.Error(t, plan.ResumeStoppedRun(&r, plan.Resume{Phase: "copying"}))
-	assert.Nil(t, r.Statements[0].Resumes)
+}
+
+// A desired-state plan meets the stopped run with its first statement,
+//
+//	ALTER TABLE app.orders ALTER COLUMN qty TYPE bigint
+//
+// so the resume marks that statement alone and leaves the statement after
+// it,
+//
+//	ALTER TABLE app.orders ADD COLUMN sku text
+//
+// as it was planned. The report executes only once every statement does:
+// a later statement's refusal keeps the report's.
+func TestResumeStoppedRunMarksTheFirstStatementOfAPlan(t *testing.T) {
+	r := plan.NewReport(plan.SourceDiff)
+	r.Schema, r.Table = "app", "orders"
+	r.Disposition = router.DispositionRefuse
+	r.Reason, r.Class = verdict.ReasonUnsupportedStatement, verdict.ClassByDesign
+	add := plan.Statement{
+		SQL:         "ALTER TABLE app.orders ADD COLUMN sku text",
+		Route:       planner.RouteRefuse,
+		Disposition: router.DispositionRefuse,
+		Reason:      verdict.ReasonUnsupportedStatement,
+		Class:       verdict.ClassByDesign,
+	}
+	r.Statements = []plan.Statement{{
+		SQL:         "ALTER TABLE app.orders ALTER COLUMN qty TYPE bigint",
+		Route:       planner.RouteNative,
+		Backend:     router.BackendNative,
+		Disposition: router.DispositionExecute,
+		ExecSQL:     []string{"ALTER TABLE app.orders ALTER COLUMN qty TYPE bigint"},
+		Execution:   planner.ExecutionAutocommit,
+	}, add}
+
+	require.NoError(t, plan.ResumeStoppedRun(&r, plan.Resume{Phase: "catching_up", Mode: plan.ResumeLive}))
+	first := r.Statements[0]
+	assert.Equal(t, planner.RouteCopyAndSwap, first.Route)
+	assert.Equal(t, router.BackendCopyAndSwap, first.Backend)
+	assert.Equal(t, router.DispositionExecute, first.Disposition)
+	assert.Empty(t, first.ExecSQL)
+	assert.Empty(t, first.Execution)
+	assert.Equal(t, &plan.Resume{Phase: "catching_up", Mode: plan.ResumeLive}, first.Resumes)
+	assert.Equal(t, add, r.Statements[1], "the statement after the resumed one is left as planned")
+	assert.Equal(t, router.DispositionRefuse, r.Disposition, "the later statement still refuses")
+	assert.Equal(t, verdict.ReasonUnsupportedStatement, r.Reason)
+	assert.Equal(t, verdict.ClassByDesign, r.Class)
 }
 
 // The report-level advisories ride alongside an empty statement list with
@@ -1287,7 +1329,7 @@ func TestReportJSONAdvisoriesShape(t *testing.T) {
 	raw, err := json.Marshal(r)
 	require.NoError(t, err)
 	assert.JSONEq(t, `{
-		"format_version": 50,
+		"format_version": 54,
 		"source": "diff",
 		"schema": "public",
 		"table": "t",
@@ -1484,6 +1526,54 @@ func TestRouteOnlineAttachLiftsOnlyABoundedAttach(t *testing.T) {
 	assert.Equal(t, router.DispositionRewriteRequired, r.Disposition)
 	assert.Equal(t, router.DispositionExecute, r.Statements[0].Disposition)
 	assert.Equal(t, router.DispositionRewriteRequired, r.Statements[1].Disposition)
+}
+
+// The online create of a partition is not the CREATE TABLE ... PARTITION OF
+// as written, which locks the parent ACCESS EXCLUSIVE, so a pin taken on
+// one cannot run the other.
+func TestFingerprintCoversOnlineCreatePartitionExecution(t *testing.T) {
+	const sql = `CREATE TABLE app.events_2026 PARTITION OF app.events FOR VALUES FROM (1) TO (2)`
+	literal := plan.Statement{
+		SQL:         sql,
+		ExecSQL:     []string{sql},
+		Route:       planner.RouteNative,
+		Backend:     router.BackendNative,
+		Disposition: router.DispositionExecute,
+	}
+	online := literal
+	online.Execution = planner.ExecutionOnlineCreatePartition
+
+	assert.NotEqual(t,
+		plan.Fingerprint([]plan.Statement{literal}),
+		plan.Fingerprint([]plan.Statement{online}),
+		"the online create of a partition is not the CREATE as written")
+}
+
+// RouteOnlineCreatePartition routes an executing CREATE TABLE ... PARTITION
+// OF to the online create of a partition, whose one step is the statement,
+// and leaves alone a refused one and a statement that creates no partition.
+func TestRouteOnlineCreatePartitionRoutesOnlyAnExecutingPartitionOf(t *testing.T) {
+	const create = `CREATE TABLE app.events_2026 PARTITION OF app.events FOR VALUES FROM (1) TO (2)`
+	const plain = `CREATE TABLE app.events_archive (id bigint)`
+	executing := func(sql string) plan.Statement {
+		return plan.Statement{SQL: sql, Route: planner.RouteNative, Disposition: router.DispositionExecute}
+	}
+
+	r := plan.Report{Disposition: router.DispositionExecute, Statements: []plan.Statement{executing(create)}}
+	require.NoError(t, plan.RouteOnlineCreatePartition(&r))
+	assert.Equal(t, planner.ExecutionOnlineCreatePartition, r.Statements[0].Execution)
+	assert.Equal(t, []string{create}, r.Statements[0].ExecSQL)
+
+	refused := executing(create)
+	refused.Disposition = router.DispositionRefuse
+	r = plan.Report{Disposition: router.DispositionRefuse, Statements: []plan.Statement{refused}}
+	require.NoError(t, plan.RouteOnlineCreatePartition(&r))
+	assert.Empty(t, r.Statements[0].Execution, "a refused statement is left alone")
+	assert.Empty(t, r.Statements[0].ExecSQL)
+
+	r = plan.Report{Disposition: router.DispositionExecute, Statements: []plan.Statement{executing(plain)}}
+	require.NoError(t, plan.RouteOnlineCreatePartition(&r))
+	assert.Empty(t, r.Statements[0].Execution, "a CREATE TABLE that creates no partition is left alone")
 }
 
 // A reviewed drop of a partitioned table's index pins the blocking form it

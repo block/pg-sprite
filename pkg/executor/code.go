@@ -177,6 +177,12 @@ const (
 	// back before the parent's statement; every partition's foreign key
 	// stays, and a rerun decides each partition again.
 	CodePartitionedForeignKeyLeafChanged Code = "partitioned-foreign-key-leaf-changed"
+	// CodePartitionedForeignKeyDeadlocked: the server cancelled the parent's
+	// step as one side of a deadlock (SQLSTATE 40P01), against a
+	// transaction that read or wrote the referenced table and then wrote the
+	// partitioned table; the step rolled back, every partition's foreign key
+	// stays, and a rerun adopts them.
+	CodePartitionedForeignKeyDeadlocked Code = "partitioned-foreign-key-deadlocked"
 	// CodePartitionDetachPending: the partition tree holds a partition
 	// whose concurrent detach did not finish, so no index can be attached
 	// for it.
@@ -231,10 +237,6 @@ const (
 	// relation holds the name its index would take, or a primary key is
 	// requested and it has one; nothing was created.
 	CodePartitionedKeyParentConflict Code = "partitioned-key-parent-conflict"
-	// CodePartitionedKeySubPartitioned: a partition of the target is itself
-	// partitioned, which the partitioned key build does not take; nothing
-	// was created.
-	CodePartitionedKeySubPartitioned Code = "partitioned-key-sub-partitioned"
 	// CodePartitionedKeyUnsettled: partitions kept appearing without the key
 	// constraint until the build ran out of passes; a rerun resumes.
 	CodePartitionedKeyUnsettled Code = "partitioned-key-unsettled"
@@ -450,7 +452,12 @@ const (
 	// *InvalidIndexError whose Recoverable is false and whose Cleanup
 	// still says what it left: its own invalid index occupies the name,
 	// so correct the rows, drop the leftover concurrently, and run the
-	// change again.
+	// change again. Any other native step reports it when the server's
+	// class 22 or 23 error names the table it stopped on, outside
+	// pg_catalog — SET NOT NULL's or a CHECK's VALIDATE CONSTRAINT over rows
+	// it rejects, a foreign key's over orphan rows. The steps before the
+	// failed one stay committed, as for any failed step, so correct the
+	// rows and resume as the sequence's partial-failure contract says.
 	CodeDataFault Code = "data-fault"
 	// CodeResourceExhausted: a concurrent index build failed because the
 	// server ran out of a resource or hit a configured limit (SQLSTATE class
@@ -516,6 +523,7 @@ func Codes() []Code {
 		CodePartitionedForeignKeyNotValidSupported,
 		CodePartitionedForeignKeyUnsettled,
 		CodePartitionedForeignKeyLeafChanged,
+		CodePartitionedForeignKeyDeadlocked,
 		CodePartitionDetachPending,
 		CodeDetachDefaultPartition,
 		CodeDetachInterrupted,
@@ -530,7 +538,6 @@ func Codes() []Code {
 		CodeNotAddKeyConstraint,
 		CodePartitionedKeyUnsupportedShape,
 		CodePartitionedKeyParentConflict,
-		CodePartitionedKeySubPartitioned,
 		CodePartitionedKeyUnsettled,
 		CodeAttachPartitionBoundUnprovable,
 		CodeAttachPartitionProofNameTaken,
@@ -627,7 +634,6 @@ func (c Code) Permanent() bool {
 		CodeNotAddKeyConstraint,
 		CodePartitionedKeyUnsupportedShape,
 		CodePartitionedKeyParentConflict,
-		CodePartitionedKeySubPartitioned,
 		CodeAttachPartitionBoundUnprovable,
 		CodeAttachPartitionProofNameTaken,
 		CodeAttachPartitionColumnMissing,
@@ -697,6 +703,9 @@ func OutcomeCode(err error) Code {
 		return CodeInvariantViolation
 	}
 	if stepErr, ok := errors.AsType[*SequenceStepError](err); ok {
+		if isValidateRowFault(stepErr) {
+			return CodeDataFault
+		}
 		return OutcomeCode(stepErr.Err)
 	}
 	if invalidErr, ok := errors.AsType[*InvalidIndexError](err); ok {
@@ -794,6 +803,8 @@ func sentinelCode(err error) Code {
 		return CodePartitionedForeignKeyUnsettled
 	case errors.Is(err, ErrPartitionedForeignKeyLeafChanged):
 		return CodePartitionedForeignKeyLeafChanged
+	case errors.Is(err, ErrPartitionedForeignKeyDeadlocked):
+		return CodePartitionedForeignKeyDeadlocked
 	case errors.Is(err, ErrPartitionedForeignKeyViolation):
 		// The rows break the foreign key: the same fault the code names for
 		// any statement, corrected in the data before a rerun.
@@ -826,8 +837,6 @@ func sentinelCode(err error) Code {
 		return CodePartitionedKeyUnsupportedShape
 	case errors.Is(err, ErrPartitionedKeyParentConflict):
 		return CodePartitionedKeyParentConflict
-	case errors.Is(err, ErrPartitionedKeySubPartitioned):
-		return CodePartitionedKeySubPartitioned
 	case errors.Is(err, ErrPartitionedKeyUnsettled):
 		return CodePartitionedKeyUnsettled
 	case errors.Is(err, errAttachBoundUnprovable):
@@ -926,13 +935,20 @@ func sentinelCode(err error) Code {
 		return CodeEnumTypeCreateMismatch
 	case errors.Is(err, ErrTableNotFound):
 		return CodeTableNotFound
+	case isRelationRowFault(err):
+		// A native step the server stopped on the table's rows, such as
+		// SET NOT NULL's validation over null rows: every rerun meets the
+		// same rows, so it is the permanent data-fault, not the fallback.
+		return CodeDataFault
 	default:
 		return CodeExecutionFailed
 	}
 }
 
 // tableLockHeld reports whether err carries dbconn's refusal of a table
-// lock another session holds.
+// lock another session holds. A lock a session took and then saw held by
+// another backend is dbconn's *TableLockHeldElsewhereError, which is not
+// this refusal and matches ErrInvariantViolation.
 func tableLockHeld(err error) bool {
 	_, ok := errors.AsType[*dbconn.TableLockHeldError](err)
 	return ok

@@ -53,6 +53,11 @@ func (c *MigrateCmd) runDryRun(ctx context.Context, out io.Writer) error {
 	if v, refused := migrate.Gate(st); refused && !migrate.GateReadsCatalog(st) {
 		return c.emit(out, v)
 	}
+	if st.Kind() == statement.KindCreateTable {
+		// Past the gate, a CREATE TABLE is a PARTITION OF, which the apply
+		// runs as the online create of a partition.
+		return c.runCreatePartitionDryRun(ctx, out, st)
+	}
 
 	pool, err := dbconn.NewPool(ctx, c.Config())
 	if err != nil {
@@ -273,12 +278,12 @@ func (c *MigrateCmd) runDryRun(ctx context.Context, out io.Writer) error {
 			// and a foreign key's referenced table must be one the build
 			// takes, which only the live catalog knows; the build refuses
 			// one that does not before it creates anything, and so does the
-			// dry run. The key and foreign key builds also refuse a
-			// sub-partitioned tree there, and the online attach refuses a
-			// table it does not take, a bound it cannot prove, and a
-			// DEFAULT partition whose write window is not accepted. An
-			// attach whose window the acknowledgement accepts records it on
-			// the statement, so the plan says the run will not refuse it.
+			// dry run. The foreign key build also refuses a sub-partitioned
+			// tree there, and the online attach refuses a table it does not
+			// take, a bound it cannot prove, and a DEFAULT partition whose
+			// write window is not accepted. An attach whose window the
+			// acknowledgement accepts records it on the statement, so the
+			// plan says the run will not refuse it.
 			if catalogAdmit := c.partitionedCatalogAdmission(ps.Execution, &report.Statements[i].AcceptsDefaultWriteWindow); catalogAdmit != nil {
 				v, refused, admitErr = catalogAdmit(ctx, pool, st, report.Schema, ps.ExecSQL)
 				if admitErr != nil {
