@@ -1770,10 +1770,16 @@ statement itself is not refused: its plan shows the resume the apply makes, the 
 carrying the `copy-and-swap` route and backend and a `resumes` object naming the phase the run
 stopped in, its mode, and when it last saved ([plan report](plan-report.md#statement-fields)),
 whatever it routes to against the table's current shape. A desired-state dry run whose plan
-starts with the stopped statement is admitted as a resume, but its plan shows that statement
-against the table's current shape, with no `resumes`. A host asks the same question with `migrate.ResumesStoppedRun` beside
+starts with the stopped statement is admitted as a resume, and its plan marks that first
+statement the same way; the plan's `fingerprint` stays the derived plan's, the one a run pins,
+and is equal to the marked plan's by construction. Desired-state execution takes no
+`--block-writes`, so it resumes only a run that streamed the table's writes: a run that
+blocked them is refused as `resume-mode-mismatch` by the desired-state run and its dry run
+alike, and is resumed with `migrate --alter --block-writes` on its own statement.
+A host asks the same question with `migrate.ResumesStoppedRun` beside
 `migrate.AdmitStoppedRun`: refused by the one, resumed by the other, routed as usual when
-neither; `plan.ResumeStoppedRun` marks its report. Two paths make no check, deliberately: `ALTER TYPE ... ADD VALUE`
+neither; `plan.ResumeStoppedRun` marks the first statement of its report, the one the host
+asked `migrate.ResumesStoppedRun` about. Two paths make no check, deliberately: `ALTER TYPE ... ADD VALUE`
 names a type and locks no table, and an enum label is not part of a table's shape, so it
 cannot change what a stopped run holds — the label is added and the stopped run still resumes
 and finishes; and a reviewed plan's blocking drop of a partitioned table's index (under

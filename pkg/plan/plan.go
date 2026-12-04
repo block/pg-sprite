@@ -706,21 +706,23 @@ func RouteOnlineCreatePartition(report *Report) error {
 	return nil
 }
 
-// ResumeStoppedRun marks the one statement of an alter-source report as
-// the statement of the copy-and-swap run stopped on the report's table,
-// which the run resumes in place of the route the router chose against the
-// table's current shape: a run stopped after its swap committed has already
-// put the statement's shape live, so the statement may route elsewhere.
-// The statement carries the copy-and-swap route and backend, executes,
-// and carries resume as Resumes; the planner's decisions stay as they
-// classified the current shape, without a safer sequence, since nothing
-// native runs, and every refusal and execution field is cleared.
-// The report executes. A report of any other length is a contract
-// violation: only the imperative dry run plans one statement a stopped run
+// ResumeStoppedRun marks the first statement of a report as the statement
+// of the copy-and-swap run stopped on the report's table, which the run
+// resumes in place of the route the router chose against the table's
+// current shape: a run stopped after its swap committed has already put
+// the statement's shape live, so the statement may route elsewhere. It is
+// the one statement of an imperative dry run's report, and the first of a
+// desired-state dry run's plan, the one statement of the plan the run
+// meets the stopped run with. The statement carries the copy-and-swap route
+// and backend, executes, and carries resume as Resumes; the planner's
+// decisions stay as they classified the current shape, without a safer
+// sequence, since nothing native runs, and every refusal and execution
+// field is cleared. The report executes once every statement does. An
+// empty report is a contract violation: it has no statement a stopped run
 // can record.
 func ResumeStoppedRun(report *Report, resume Resume) error {
-	if len(report.Statements) != 1 {
-		return fmt.Errorf("resume stopped copy-and-swap run: %d planned statements, want 1", len(report.Statements))
+	if len(report.Statements) == 0 {
+		return errors.New("resume stopped copy-and-swap run: no planned statement")
 	}
 	st := &report.Statements[0]
 	st.Route = planner.RouteCopyAndSwap
@@ -735,8 +737,10 @@ func ResumeStoppedRun(report *Report, resume Resume) error {
 	st.Guidance = ""
 	withdrawSaferAdvice(st)
 	st.Resumes = &resume
-	report.Disposition = router.DispositionExecute
-	report.Reason, report.Class, report.Owner = "", "", ""
+	if allExecute(report.Statements) {
+		report.Disposition = router.DispositionExecute
+		report.Reason, report.Class, report.Owner = "", "", ""
+	}
 	return nil
 }
 

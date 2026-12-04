@@ -1381,3 +1381,30 @@ func TestDryRunTextNamesTheResumeOfAStoppedRun(t *testing.T) {
 	assert.NotContains(t, text, "metadata-only")
 	assert.Contains(t, out.String(), "plan:\n  public.orders (PostgreSQL 16.10) — 1 statement, 1 step to run, 0 refused\n")
 }
+
+// A desired-state dry run whose plan starts with the statement of a stopped
+// copy-and-swap run,
+//
+//	ALTER TABLE app.orders ALTER COLUMN qty TYPE bigint
+//
+// names the resume the run makes, as the imperative report does, in place
+// of the copy-and-swap build a fresh run would start.
+func TestDesiredDryRunTextNamesTheResumeOfAStoppedRun(t *testing.T) {
+	r := plan.NewReport(plan.SourceDiff)
+	r.Schema, r.Table = "app", "orders"
+	r.Disposition = router.DispositionExecute
+	r.Statements = []plan.Statement{{
+		SQL:         "ALTER TABLE app.orders ALTER COLUMN qty TYPE bigint",
+		Route:       planner.RouteCopyAndSwap,
+		Backend:     router.BackendCopyAndSwap,
+		Disposition: router.DispositionExecute,
+	}}
+	require.NoError(t, plan.ResumeStoppedRun(&r, plan.Resume{Phase: "catching_up", Mode: plan.ResumeLive}))
+	r.Fingerprint = r.ComputeFingerprint()
+
+	var out strings.Builder
+	require.NoError(t, writeDiffText(&out, palette{}, r, diffFraming{desired: "schema/orders.sql", dryRun: true, preflight: &copySwapRunFlags{}}))
+	text := strings.Join(strings.Fields(out.String()), " ")
+	assert.Contains(t, text, "pg-sprite migrate will resume the copy-and-swap run of this statement stopped in phase catching_up")
+	assert.NotContains(t, text, "will run it as a copy-and-swap")
+}

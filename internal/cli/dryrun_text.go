@@ -340,6 +340,14 @@ func rewriteRequiredRefusalText(ps plan.Statement) string {
 	return "refused — blocks as written and no online replacement could be constructed; rewrite the change as separate online steps and dry-run each one"
 }
 
+// writeResumeNote renders the note of a statement that resumes the
+// copy-and-swap run stopped on its table, in place of the copy-and-swap
+// build the statement would otherwise start.
+func writeResumeNote(w *stickyWriter, runner string, resume plan.Resume) {
+	w.diag("note", "", runner+" will resume the copy-and-swap run of this statement stopped in phase "+resume.Phase+
+		": it carries on from that phase with what the run left standing, whatever the statement routes to against the table's current shape")
+}
+
 // writeExecutionNotes renders how an executable statement will run and
 // returns the execution steps it contributes. The native backend runs the
 // listed SQL — the safer sequence when one was substituted, otherwise the
@@ -364,8 +372,7 @@ func writeExecutionNotes(w *stickyWriter, ps plan.Statement, runner, desiredTabl
 			// The imperative dry run ran the route's preflight under the
 			// run's own flags, which its copy-and-swap entry names.
 			if ps.Resumes != nil {
-				w.diag("note", "", runner+" will resume the copy-and-swap run of this statement stopped in phase "+ps.Resumes.Phase+
-					": it carries on from that phase with what the run left standing, whatever the statement routes to against the table's current shape")
+				writeResumeNote(w, runner, *ps.Resumes)
 			} else {
 				w.diag("note", "", runner+" will run it as a copy-and-swap: build a shadow table with the change applied, copy the rows into it, verify, then swap the two under a brief lock")
 			}
@@ -374,7 +381,11 @@ func writeExecutionNotes(w *stickyWriter, ps plan.Statement, runner, desiredTabl
 		}
 		offline := "offline mode, which blocks the table's writes until the swap, runs one statement at a time with pg-sprite migrate --alter --block-writes " + desiredTable
 		if preflight != copySwapPreflightNotRun {
-			w.diag("note", "", runner+" will run it as a copy-and-swap: build a shadow table with the change applied, copy the rows into it while streaming live writes, verify, then swap the two under a brief lock ("+offline+")")
+			if ps.Resumes != nil {
+				writeResumeNote(w, runner, *ps.Resumes)
+			} else {
+				w.diag("note", "", runner+" will run it as a copy-and-swap: build a shadow table with the change applied, copy the rows into it while streaming live writes, verify, then swap the two under a brief lock ("+offline+")")
+			}
 			ran := "this dry run ran the route's preflight under this command's flags against the live table — privileges, the table's shape, logical decoding, free disk — as the run does before any planned statement executes, and wrote nothing"
 			if preflight == copySwapPreflightAtRunTime {
 				w.diag("note", "", ran+"; the statements planned before this one change the table first, so the run checks this statement's preflight again at execution time, against the table they leave, which this dry run cannot read, and refuses it there with those statements already committed when it fails")
@@ -383,7 +394,11 @@ func writeExecutionNotes(w *stickyWriter, ps plan.Statement, runner, desiredTabl
 			w.diag("note", "", ran+"; the run reads it again before this statement executes")
 			return 1
 		}
-		w.diag("note", "", runner+" will run it as a copy-and-swap: build a shadow table with the change applied, copy the rows into it while streaming live writes, verify, then swap the two under a brief lock (needs --copy-and-swap to open the preview route, --free-disk, and logical decoding on the server; "+offline+")")
+		if ps.Resumes != nil {
+			writeResumeNote(w, runner, *ps.Resumes)
+		} else {
+			w.diag("note", "", runner+" will run it as a copy-and-swap: build a shadow table with the change applied, copy the rows into it while streaming live writes, verify, then swap the two under a brief lock (needs --copy-and-swap to open the preview route, --free-disk, and logical decoding on the server; "+offline+")")
+		}
 		w.diag("note", "", "the route's preflight — free disk, logical decoding, triggers, dependent views, publication membership — is not part of this dry run; the run reads it before anything executes and refuses with nothing run when it fails")
 		return 1
 	}

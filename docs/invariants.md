@@ -1399,7 +1399,8 @@ table since dropped refuses a create at the name
 name (`TestRunRefusesToCreateAPartitionOverAStoppedCopySwapRun`); and `AdmitStoppedRun`,
 `AdmitPlanStoppedRun`, and `AdmitRowSecurityStoppedRun` in the dry runs, which end in the
 refusal the apply gives, beside `ResumesStoppedRun`, which reads the same row to plan the resume
-of the stopped statement and runs nothing. The row security executors read no row themselves: a host reaches them
+of the stopped statement and runs nothing, in the imperative dry run and for the first
+statement of the desired-state dry run's plan. The row security executors read no row themselves: a host reaches them
 through the migrate doors. `ALTER TYPE ... ADD VALUE` is exempt: it locks no table and changes
 nothing in a table's model; and so is a reviewed plan's blocking drop of a partitioned table's
 index, since no copy-and-swap run can stop on a partitioned table.
@@ -1585,7 +1586,11 @@ it missed. A row neither kind writes — a slot or a publication named alone, or
 (refuses-a-row-that-names-a-slot, refuses-a-row-that-names-a-slot-without-a-publication,
 refuses-a-row-in-a-decoding-phase, refuses-the-other-kind-of-runs-row tests, and the front
 door's stopped-mid-copy tests, which hold that a run of the other mode is told the flag and
-`pg-sprite discard` rather than an engine fault).
+`pg-sprite discard` rather than an engine fault). The dry runs forecast the refusal: the
+imperative one in `AdmitCopySwapPreflight`, and the desired-state one in
+`AdmitPlanStoppedRun`, for a plan whose first statement would resume a run that blocked the
+table's writes, which desired-state execution, taking no `--block-writes`, cannot resume
+(`TestMigrateDesiredDryRunRefusesTheResumeOfARunThatBlockedWrites`).
 *Source:* [low-level-design § Postgres-specific risks](low-level-design.md#postgres-specific-risks-to-design-around).
 
 ### ST-4 — Slot loss is a modeled state transition, not a crash
