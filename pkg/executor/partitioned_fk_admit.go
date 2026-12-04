@@ -60,9 +60,8 @@ func partitionedFKBuildNeeded(serverMajor int) bool {
 // admitted: a referenced table that is not a plain table (partitioned,
 // foreign, a view, or the target itself) or that is a partition of the
 // target is refused with ErrPartitionedForeignKeyReferencedTable, and a tree
-// holding a foreign table (ErrForeignTablePartition), a partition whose
-// detach has not finished (ErrPartitionDetachPending), or a sub-partitioned
-// partition (ErrPartitionedForeignKeySubPartitioned) is refused as well, and
+// holding a foreign table (ErrForeignTablePartition) or a partition whose
+// detach has not finished (ErrPartitionDetachPending) is refused as well, and
 // so are an ON DELETE column list on PostgreSQL 14, which has none, and a
 // foreign key that names no referenced columns when the referenced table has
 // no primary key, a deferrable one, or one of another number of columns

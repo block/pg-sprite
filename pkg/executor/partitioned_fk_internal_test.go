@@ -308,6 +308,29 @@ func TestAddPartitionedForeignKeyReferencingThePrimaryKey(t *testing.T) {
 			}
 		})
 
+		// The parent's step is shown as the statement it runs, which leaves
+		// the referenced column list out as the operator did.
+		t.Run("the parent's step is shown as the statement it runs", func(t *testing.T) {
+			f := newFixture(t)
+			f.events(t)
+			tracker, err := progress.NewTracker(progress.WallClock{})
+			require.NoError(t, err)
+			tracker.Start(1, progress.OperationBrief)
+
+			_, err = f.addAt(t, `
+				ALTER TABLE %[1]s.events
+				    ADD CONSTRAINT events_account_fk
+				    FOREIGN KEY (account_id) REFERENCES %[1]s.accounts`, RunStep{Tracker: tracker, Step: 1})
+
+			require.NoError(t, err)
+			snap, err := tracker.Progress(t.Context())
+			require.NoError(t, err)
+			assert.Equal(t, fmt.Sprintf(`ALTER TABLE "%[1]s"."events" ADD CONSTRAINT "events_account_fk" `+
+				`FOREIGN KEY ("account_id") REFERENCES "%[1]s"."accounts" `+
+				`MATCH SIMPLE ON UPDATE NO ACTION ON DELETE NO ACTION NOT DEFERRABLE INITIALLY IMMEDIATE`, f.schema),
+				snap.Detail.Statement)
+		})
+
 		// accounts_id_unique is created before the primary key, so it comes
 		// first among the table's indexes. A statement naming (id) would
 		// let the server take it; with no list the server takes the primary
@@ -646,16 +669,6 @@ func TestAddPartitionedForeignKeyRefusals(t *testing.T) {
 				ALTER TABLE %[1]s.events
 				    ADD CONSTRAINT events_account_other_fk FOREIGN KEY (account_id) REFERENCES %[1]s.accounts (id)`)
 			refuse(t, f, addEventsAccountFK, ErrPartitionedForeignKeyParentConflict, CodePartitionedForeignKeyParentConflict)
-		})
-
-		t.Run("a sub-partitioned partition", func(t *testing.T) {
-			f := newFixture(t)
-			f.events(t)
-			f.exec(t, `
-				CREATE TABLE %[1]s.events_2026_04 PARTITION OF %[1]s.events
-				    FOR VALUES FROM ('2026-04-01') TO ('2026-05-01')
-				    PARTITION BY LIST (account_id)`)
-			refuse(t, f, addEventsAccountFK, ErrPartitionedForeignKeySubPartitioned, CodePartitionedForeignKeySubPartitioned)
 		})
 
 		// A foreign table cannot carry a foreign key, so the tree read

@@ -606,6 +606,15 @@ type Decision struct {
 	// any other operation, or when the zone was not read. Like Kind, it is
 	// not part of the plan-report contract.
 	ReadsInTimeZone string `json:"-"`
+	// PartitionDefaultTablespace is the tablespace a SET TABLESPACE on a
+	// partitioned parent names, as the statement names it, unquoted, when
+	// the planner routes it native. The server records it on the parent as
+	// the default for partitions created later and moves no existing
+	// partition or index, so the engine's verdict can say the existing
+	// partitions stay where they are. Empty for any other operation,
+	// including a SET TABLESPACE on a table with a heap of its own, which
+	// moves it. Like Kind, it is not part of the plan-report contract.
+	PartitionDefaultTablespace string `json:"-"`
 }
 
 // DependentFix is the manual path for a change PostgreSQL refuses while a
@@ -2025,6 +2034,9 @@ func classifyOp(op statement.Op, st statement.Statement, facts Facts, sql string
 
 	case statement.OpSetTablespace:
 		d.Route, d.Reason, d.Unverified = classifySetTablespace(facts.Storage, facts.Tablespaces[op.Name])
+		if facts.Storage == StoragePartitionedParent && d.Route == RouteNative {
+			d.PartitionDefaultTablespace = op.Name
+		}
 
 	case statement.OpAddConstraint:
 		d = classifyAddConstraint(op, st, sql, single)
