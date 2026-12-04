@@ -25,6 +25,20 @@ func TestDescribeParentTablespaceSaysNoExistingPartitionMoved(t *testing.T) {
 
 	assert.Equal(t, `"Archive"`, v.PartitionDefaultTablespace)
 	assert.Equal(t, `committed within budgets; the partitioned table now records "Archive" as the tablespace `+
-		`for partitions created later, and no existing partition or index was moved: `+
-		`each stays in the tablespace it was in until a SET TABLESPACE on it moves it`, v.Detail)
+		`for partitions created later, and no existing partition or index was moved; `+
+		`moving one is a SET TABLESPACE on that partition, a rewrite pg-sprite does not carry online`, v.Detail)
+}
+
+// Every other executed statement passes through the same renderer, so a plan
+// that set no partition default leaves the verdict as it was.
+func TestDescribeParentTablespaceLeavesAnOrdinaryVerdictAlone(t *testing.T) {
+	plan, err := planner.Classify("ALTER TABLE app.events ADD COLUMN note text",
+		planner.Facts{Storage: planner.StorageHeap})
+	require.NoError(t, err)
+	require.NotEmpty(t, plan.Decisions)
+	v := verdict.Verdict{Outcome: verdict.OutcomeExecuted, Detail: "committed within budgets"}
+
+	describeParentTablespace(&v, plan)
+
+	assert.Equal(t, verdict.Verdict{Outcome: verdict.OutcomeExecuted, Detail: "committed within budgets"}, v)
 }

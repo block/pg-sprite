@@ -22,8 +22,8 @@ func describeParentTablespace(v *verdict.Verdict, plan planner.Plan) {
 		}
 		v.PartitionDefaultTablespace = pgx.Identifier{d.PartitionDefaultTablespace}.Sanitize()
 		v.Detail += "; the partitioned table now records " + v.PartitionDefaultTablespace +
-			" as the tablespace for partitions created later, and no existing partition or index was moved: " +
-			"each stays in the tablespace it was in until a SET TABLESPACE on it moves it"
+			" as the tablespace for partitions created later, and no existing partition or index was moved; " +
+			"moving one is a SET TABLESPACE on that partition, a rewrite pg-sprite does not carry online"
 		return
 	}
 }
