@@ -512,6 +512,16 @@ const (
 	// statement again, or discarded by a copy-and-swap run started over
 	// under the restart acknowledgement.
 	CauseCopyAndSwapRunStopped Cause = "copy-and-swap-run-stopped"
+	// CausePartitionedIndexRebuild: under ReasonCopyAndSwapRefused, the
+	// statement retypes a column of a partitioned parent that a
+	// partitioned index reads, a change PostgreSQL relabels in place on a
+	// plain table but that here rebuilds every partition's attached index
+	// under ACCESS EXCLUSIVE on the whole tree, so it routes to
+	// copy-and-swap, which the run has not opened and which does not take
+	// a partitioned parent either; nothing was executed. Opening the route
+	// does not run it: dropping the index in a run of its own, retyping the
+	// column, and recreating the index does.
+	CausePartitionedIndexRebuild Cause = "partitioned-index-rebuild"
 	// CauseSlotLagStreamBehind narrows a failed slot-lag-exceeded verdict:
 	// the WAL the run's stream had yet to confirm was over the ceiling, so
 	// the stream fell behind the source's writes. The slot keeps that WAL,

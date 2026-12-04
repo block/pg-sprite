@@ -944,7 +944,7 @@ func TestDiscloseGreenfieldExecutionRequiresAbsentTable(t *testing.T) {
 }
 
 // The JSON shape is the adapter-facing contract: exact keys, exact
-// omissions. A consumer pins format_version 53 against this test.
+// omissions. A consumer pins format_version 54 against this test.
 func TestReportJSONShape(t *testing.T) {
 	exists := true
 	r := plan.Report{
@@ -1025,7 +1025,7 @@ func TestReportJSONShape(t *testing.T) {
 	raw, err := json.Marshal(r)
 	require.NoError(t, err)
 	assert.JSONEq(t, fmt.Sprintf(`{
-		"format_version": 53,
+		"format_version": 54,
 		"source": "diff",
 		"schema": "public",
 		"table": "t",
@@ -1106,7 +1106,7 @@ func TestReportJSONOmitsUnsetOptionalFields(t *testing.T) {
 	raw, err := json.Marshal(r)
 	require.NoError(t, err)
 	assert.JSONEq(t, `{
-		"format_version": 53,
+		"format_version": 54,
 		"source": "alter",
 		"disposition": "execute",
 		"fingerprint": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
@@ -1152,7 +1152,7 @@ func TestResumeStoppedRunPlansTheResume(t *testing.T) {
 	raw, err := json.Marshal(r)
 	require.NoError(t, err)
 	assert.JSONEq(t, fmt.Sprintf(`{
-		"format_version": 53,
+		"format_version": 54,
 		"source": "alter",
 		"schema": "app",
 		"table": "orders",
@@ -1174,6 +1174,34 @@ func TestResumeStoppedRunPlansTheResume(t *testing.T) {
 			}
 		]
 	}`, r.Fingerprint), string(raw))
+}
+
+// An online attach beside a DEFAULT partition whose write window the run
+// accepts carries accepts_default_write_window, and one that opens no window
+// leaves it out. The acknowledgement is not part of the plan's identity, so
+// the fingerprint is the same either way.
+func TestAcceptsDefaultWriteWindowIsExplanatory(t *testing.T) {
+	st := plan.Statement{
+		SQL:         "ALTER TABLE app.orders ATTACH PARTITION app.orders_2027 FOR VALUES FROM ('2027-01-01') TO ('2028-01-01')",
+		Route:       planner.RouteNative,
+		Backend:     router.BackendNative,
+		Disposition: router.DispositionExecute,
+		Decisions:   []planner.Decision{},
+		ExecSQL:     []string{"ALTER TABLE app.orders ATTACH PARTITION app.orders_2027 FOR VALUES FROM ('2027-01-01') TO ('2028-01-01')"},
+		Execution:   planner.ExecutionOnlineAttach,
+	}
+	noWindow := plan.Fingerprint([]plan.Statement{st})
+	raw, err := json.Marshal(st)
+	require.NoError(t, err)
+	assert.NotContains(t, string(raw), "accepts_default_write_window")
+
+	st.AcceptsDefaultWriteWindow = true
+	assert.Equal(t, noWindow, plan.Fingerprint([]plan.Statement{st}))
+	raw, err = json.Marshal(st)
+	require.NoError(t, err)
+	var fields map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal(raw, &fields))
+	assert.JSONEq(t, "true", string(fields["accepts_default_write_window"]))
 }
 
 // A run stopped after its swap committed has put the statement's shape
@@ -1301,7 +1329,7 @@ func TestReportJSONAdvisoriesShape(t *testing.T) {
 	raw, err := json.Marshal(r)
 	require.NoError(t, err)
 	assert.JSONEq(t, `{
-		"format_version": 53,
+		"format_version": 54,
 		"source": "diff",
 		"schema": "public",
 		"table": "t",
