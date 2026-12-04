@@ -91,14 +91,15 @@ var ErrCreateSetPlanChanged = errors.New("create set SQL differs from the review
 
 // ErrCreateSetAlter is returned for a create set whose change to a live table
 // is not one it can run in the set's transaction: a statement other than an
-// ALTER TABLE in the set's schema that only adds columns, at least one of them
-// of a type the set creates, with no IF NOT EXISTS, constraint, generated
-// value, or default that is not a constant, and no NOT NULL without a
-// default, each of which the server proves, before the set runs, to add on
-// the catalog alone. Anything more would scan or rewrite the table, or build
-// an index, while the set holds its lock, and belongs in a step of its own.
-// An IF NOT EXISTS would leave a column already there in place, whatever its
-// type. A set that creates no type alters nothing.
+// ALTER TABLE in the set's schema that only adds columns, with no IF NOT
+// EXISTS, constraint, generated value, or default that is not a constant, and
+// no NOT NULL without a default, each of which the server proves, before the
+// set runs, to add on the catalog alone. The changes to each table must add
+// at least one column of a type the set creates. Anything more would scan or
+// rewrite the table, or build an index, while the set holds its lock, and
+// belongs in a step of its own. An IF NOT EXISTS would leave a column already
+// there in place, whatever its type. A set that creates no type alters
+// nothing.
 var ErrCreateSetAlter = errors.New("a create set alters a live table only to add plain columns of the types it creates")
 
 // ErrCreateSetRowTypeColumn is returned for a create set where a column is
@@ -219,10 +220,8 @@ func PlanCreateSetWithAlters(schema string, types []statement.Statement, tables 
 	if err := refuseCreateSetRowTypeColumns(schema, runs); err != nil {
 		return CreateSetPlan{}, err
 	}
-	for _, alter := range alters {
-		if err := admitCreateSetAlter(schema, names, runs, alter); err != nil {
-			return CreateSetPlan{}, err
-		}
+	if err := admitCreateSetAlterStatements(schema, names, runs, alters); err != nil {
+		return CreateSetPlan{}, err
 	}
 	plan := CreateSetPlan{Statements: createSetStatements(types, runs, alters)}
 	for _, run := range runs {
@@ -562,59 +561,82 @@ func admitCreateSetAlters(schema string, types []string, tables []createSetTable
 			return nil, fmt.Errorf("%w: ST-7: statement targets %q but preflight verified %q",
 				ErrInvariantViolation, qualifiedName(st.Schema(), st.Table()), qualifiedName(pt.Schema(), pt.Table()))
 		}
-		if err := admitCreateSetAlter(schema, types, tables, st); err != nil {
-			return nil, err
-		}
 		admitted = append(admitted, st)
+	}
+	if err := admitCreateSetAlterStatements(schema, types, tables, admitted); err != nil {
+		return nil, err
 	}
 	return admitted, nil
 }
 
+// admitCreateSetAlterStatements checks each of alters as admitCreateSetAlter
+// does, and that the changes to each live table, taken together, add at
+// least one column of one of types. A table's changes can arrive as one
+// ALTER TABLE per column, so a plain column added beside a column of a new
+// type is judged with the table's other changes rather than alone.
+func admitCreateSetAlterStatements(schema string, types []string, tables []createSetTableRun, alters []statement.Statement) error {
+	var order []string
+	usesSetType := make(map[string]bool)
+	for _, st := range alters {
+		uses, err := admitCreateSetAlter(schema, types, tables, st)
+		if err != nil {
+			return err
+		}
+		if _, seen := usesSetType[st.Table()]; !seen {
+			order = append(order, st.Table())
+		}
+		usesSetType[st.Table()] = usesSetType[st.Table()] || uses
+	}
+	for _, table := range order {
+		if !usesSetType[table] {
+			return fmt.Errorf("%w: the changes to %s add no column of a type the set creates", ErrCreateSetAlter, qualifiedName(schema, table))
+		}
+	}
+	return nil
+}
+
 // admitCreateSetAlter checks that st is a change a create set can make to a
 // live table in schema, as ErrCreateSetAlter describes: an ALTER TABLE that
-// only adds plain columns, at least one of them of one of types.
-func admitCreateSetAlter(schema string, types []string, tables []createSetTableRun, st statement.Statement) error {
+// only adds plain columns. It reports whether one of them is of one of types.
+func admitCreateSetAlter(schema string, types []string, tables []createSetTableRun, st statement.Statement) (bool, error) {
 	target := qualifiedName(st.Schema(), st.Table())
 	if st.Kind() != statement.KindAlterTable || st.Table() == "" {
-		return fmt.Errorf("%w: %q is not an ALTER TABLE", ErrCreateSetAlter, st.SQL())
+		return false, fmt.Errorf("%w: %q is not an ALTER TABLE", ErrCreateSetAlter, st.SQL())
 	}
 	if st.Schema() != schema {
-		return fmt.Errorf("%w: %q alters %s, outside the set's schema %q", ErrCreateSetAlter, st.SQL(), target, schema)
+		return false, fmt.Errorf("%w: %q alters %s, outside the set's schema %q", ErrCreateSetAlter, st.SQL(), target, schema)
 	}
 	for _, table := range tables {
 		if table.desired.Table() == st.Table() {
-			return fmt.Errorf("%w: %q alters %s, which the set creates", ErrCreateSetAlter, st.SQL(), target)
+			return false, fmt.Errorf("%w: %q alters %s, which the set creates", ErrCreateSetAlter, st.SQL(), target)
 		}
 	}
 	ops, err := statement.ParseOps(st.SQL())
 	if err != nil {
-		return fmt.Errorf("read the change %q makes to %s: %w", st.SQL(), target, err)
+		return false, fmt.Errorf("read the change %q makes to %s: %w", st.SQL(), target, err)
 	}
 	usesSetType := false
 	for _, op := range ops {
 		if op.Kind != statement.OpAddColumn {
-			return fmt.Errorf("%w: %q does more than add columns to %s", ErrCreateSetAlter, st.SQL(), target)
+			return false, fmt.Errorf("%w: %q does more than add columns to %s", ErrCreateSetAlter, st.SQL(), target)
 		}
 		switch {
 		case op.IfNotExists:
-			return fmt.Errorf("%w: %q adds the column %q only if it is missing, which would leave a column of another type in place", ErrCreateSetAlter, st.SQL(), op.Column)
+			return false, fmt.Errorf("%w: %q adds the column %q only if it is missing, which would leave a column of another type in place", ErrCreateSetAlter, st.SQL(), op.Column)
 		case op.GeneratedStored:
-			return fmt.Errorf("%w: %q adds the generated column %q", ErrCreateSetAlter, st.SQL(), op.Column)
+			return false, fmt.Errorf("%w: %q adds the generated column %q", ErrCreateSetAlter, st.SQL(), op.Column)
 		case len(op.InlineConstraints) > 0:
-			return fmt.Errorf("%w: %q adds the column %q with a constraint", ErrCreateSetAlter, st.SQL(), op.Column)
+			return false, fmt.Errorf("%w: %q adds the column %q with a constraint", ErrCreateSetAlter, st.SQL(), op.Column)
 		case op.Default == statement.DefaultExpression:
-			return fmt.Errorf("%w: %q adds the column %q with a default that is not a constant", ErrCreateSetAlter, st.SQL(), op.Column)
+			return false, fmt.Errorf("%w: %q adds the column %q with a default that is not a constant", ErrCreateSetAlter, st.SQL(), op.Column)
 		case op.DeclaresNotNull && op.Default == statement.DefaultNone:
-			return fmt.Errorf("%w: %q adds the NOT NULL column %q with no default", ErrCreateSetAlter, st.SQL(), op.Column)
+			return false, fmt.Errorf("%w: %q adds the NOT NULL column %q with no default", ErrCreateSetAlter, st.SQL(), op.Column)
 		}
 		if (op.NewTypeSchema == "" || op.NewTypeSchema == schema) && slices.Contains(types, op.NewType) {
 			usesSetType = true
 		}
 	}
-	if !usesSetType {
-		return fmt.Errorf("%w: %q adds no column of a type the set creates", ErrCreateSetAlter, st.SQL())
-	}
-	return nil
+	return usesSetType, nil
 }
 
 // proveCreateSetAlters asks the server what adding each column of alters
