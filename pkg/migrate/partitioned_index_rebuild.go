@@ -19,17 +19,46 @@ import (
 // partitioned-index-rebuild instead, and its detail names the index rebuild
 // and the path that runs the change (docs/limitations.md).
 
-// partitionedIndexRebuildDetail is the prose behind the narrowed refusal,
-// shared by both front doors and their dry runs.
-const partitionedIndexRebuildDetail = "the change retypes a column a partitioned index reads: PostgreSQL relabels the column in place, " +
-	"but on a partitioned parent it rebuilds every partition's index attached to that partitioned index under ACCESS EXCLUSIVE on the whole partition tree, " +
-	"so the change routes to copy-and-swap, which does not take a partitioned parent, and --copy-and-swap does not run it; " +
-	"run it in two runs instead: first drop the partitioned index in a run of its own " +
-	"(remove it from the desired file; the drop is a brief blocking DROP INDEX, since PostgreSQL has no concurrent drop for it, " +
-	"which runs only under --accept-blocking and --allow-destructive naming the table, with --expect-fingerprint), " +
-	"then retype the column, which relabels in place once no partitioned index reads it, and recreate the index " +
-	"(CREATE INDEX on the parent, which pg-sprite builds partition by partition); " +
-	"or run the statement under --force SCHEMA.TABLE, which holds the tree-wide lock while the indexes rebuild; nothing was executed"
+// The prose behind the narrowed refusal: one line on what stopped the run,
+// then the steps that run the change, each on a line of its own, for the
+// door that refused it. migrate --alter refuses a partitioned index's drop
+// and migrate --desired takes no --force, so each door's steps name only
+// what that door, or the other one by name, accepts. Dropping the index is
+// no way forward for a unique index or a constraint's index, so both say
+// so and name the locked path instead.
+const (
+	partitionedIndexRebuildCause = "the change retypes a column a partitioned index reads: PostgreSQL relabels it in place on a plain table, " +
+		"but on a partitioned parent it rebuilds every partition's attached index under ACCESS EXCLUSIVE on the whole tree, " +
+		"so the change routes to copy-and-swap, which does not take a partitioned parent; --copy-and-swap does not run it, and nothing was executed"
+	partitionedIndexDropNote = "PostgreSQL has no concurrent drop for a partitioned index, so the drop is a brief blocking DROP INDEX " +
+		"that runs only under --accept-blocking and --allow-destructive naming the table, with --expect-fingerprint"
+	partitionedIndexUniqueNote = "these steps are not for a unique index or one that backs a constraint: " +
+		"while it is gone duplicates can be written, and its rebuild then fails on them, " +
+		"and PostgreSQL drops a constraint's index only with its constraint"
+
+	// partitionedIndexRebuildDetail is the imperative door's: Run and the
+	// migrate --alter dry run.
+	partitionedIndexRebuildDetail = partitionedIndexRebuildCause + "\n" +
+		"to run it without the tree-wide lock:\n" +
+		"1. drop the partitioned index with migrate --desired, by removing it from the desired file (migrate --alter refuses the drop); " +
+		partitionedIndexDropNote + "\n" +
+		"2. run this statement again: with no partitioned index reading the column, it relabels in place\n" +
+		"3. recreate the index with CREATE INDEX on the parent, which pg-sprite builds partition by partition\n" +
+		partitionedIndexUniqueNote + "\n" +
+		"or run this statement under --force SCHEMA.TABLE, which keeps the index and holds the tree-wide lock while the partition indexes rebuild"
+
+	// partitionedIndexRebuildPlanDetail is the desired-state door's:
+	// RunDesired and its dry run.
+	partitionedIndexRebuildPlanDetail = partitionedIndexRebuildCause + "\n" +
+		"to run it without the tree-wide lock, in three desired-state runs:\n" +
+		"1. remove the partitioned index from the desired file, keeping the column's old type, and run it; " +
+		partitionedIndexDropNote + "\n" +
+		"2. change the column's type in the file and run it: with no partitioned index reading the column, it relabels in place\n" +
+		"3. add the index back to the file and run it, which builds it partition by partition\n" +
+		partitionedIndexUniqueNote + "\n" +
+		"or run the retype with migrate --alter --force SCHEMA.TABLE (migrate --desired takes no --force), " +
+		"which keeps the index and holds the tree-wide lock while the partition indexes rebuild"
+)
 
 // rebuildsPartitionedIndexesOnly reports whether decisions route to
 // copy-and-swap only through retypes the planner marked
@@ -88,7 +117,7 @@ func closedCopySwapPlanRefusal(report plan.Report, first int) DesiredResult {
 	if planRebuildsPartitionedIndexesOnly(report) {
 		return DesiredResult{Plan: report}.refused(partitionedIndexRebuildRefusal(), fmt.Sprintf(
 			"planned statement %d (%s) routes to copy-and-swap: %s",
-			first+1, report.Statements[first].SQL, partitionedIndexRebuildDetail))
+			first+1, report.Statements[first].SQL, partitionedIndexRebuildPlanDetail))
 	}
 	return DesiredResult{Plan: report}.refused(copySwapNotEnabledRefusal(), fmt.Sprintf(
 		"planned statement %d (%s) routes to copy-and-swap, which is not enabled for this run: %s",

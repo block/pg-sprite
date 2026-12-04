@@ -842,6 +842,34 @@ them through a replication slot, needs no logical decoding, and `detail` says wr
 table were blocked. When to choose it, and an example of its output, are in
 [copy-and-swap.md](copy-and-swap.md#live-or-offline).
 
+### Refused: a retype that would rebuild a partitioned index (`partitioned-index-rebuild`) — exit 2
+
+Widening a column that a partitioned parent's partitioned index reads is a relabel on a
+plain table, but on the parent it would rebuild every partition's attached index under
+`ACCESS EXCLUSIVE` on the whole tree, so it routes to copy-and-swap, which does not take a
+partitioned parent. Without `--copy-and-swap` the run refuses it with cause
+`partitioned-index-rebuild` rather than `copy-and-swap-not-enabled`, since opening the
+route would only end in `copy-and-swap-partitioned`. The first line of `detail` says what
+stopped the run; the lines after it are the steps that run the change from this front door.
+`migrate --desired` gives the same cause with its own steps: three desired-state runs, and
+`migrate --alter --force` for the locked path, since `--desired` takes no `--force`
+([limitations](limitations.md)).
+
+```text
+refused (copy-and-swap-refused)
+  table:     public.orders
+  class:     capability-boundary
+  cause:     partitioned-index-rebuild
+  statement: ALTER TABLE public.orders ALTER COLUMN note TYPE varchar(20)
+  detail:    the change retypes a column a partitioned index reads: PostgreSQL relabels it in place on a plain table, but on a partitioned parent it rebuilds every partition's attached index under ACCESS EXCLUSIVE on the whole tree, so the change routes to copy-and-swap, which does not take a partitioned parent; --copy-and-swap does not run it, and nothing was executed
+             to run it without the tree-wide lock:
+             1. drop the partitioned index with migrate --desired, by removing it from the desired file (migrate --alter refuses the drop); PostgreSQL has no concurrent drop for a partitioned index, so the drop is a brief blocking DROP INDEX that runs only under --accept-blocking and --allow-destructive naming the table, with --expect-fingerprint
+             2. run this statement again: with no partitioned index reading the column, it relabels in place
+             3. recreate the index with CREATE INDEX on the parent, which pg-sprite builds partition by partition
+             these steps are not for a unique index or one that backs a constraint: while it is gone duplicates can be written, and its rebuild then fails on them, and PostgreSQL drops a constraint's index only with its constraint
+             or run this statement under --force SCHEMA.TABLE, which keeps the index and holds the tree-wide lock while the partition indexes rebuild
+```
+
 ### Refused: the engine does not carry the operation yet (`backend-unavailable`) — exit 2
 
 Other rewrite-class operations also route to copy-and-swap, but the engine
