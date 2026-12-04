@@ -1894,7 +1894,8 @@ it). *Enforced:* `pkg/executor` (`ExecuteNative` and its `ExecuteNativeWithProgr
 `ExecuteNativeAdoptingWithProgress`, and `ExecuteNativeValidatingWithProgress` variants;
 `RunSequence` admission re-proves every step's
 target against the preflight proof before the first step executes; `ExecuteCreate` re-proves
-every desired statement's target against the absence proof the same way; `ExecuteIndexRename`
+every desired statement's target against the absence proof the same way; `ExecuteCreateSet`
+re-proves each change it makes to a live table against that table's preflight proof; `ExecuteIndexRename`
 (and `ExecuteIndexRenameWithProgress`)
 and `ExecuteEnumValueAdd`, whose statements name an index or a type rather than a table,
 confirm in the catalog before the commit that the statement reached the object the engine

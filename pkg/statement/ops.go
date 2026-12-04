@@ -181,8 +181,8 @@ type Op struct {
 	Concurrent bool
 	// Unique is true for CREATE UNIQUE INDEX.
 	Unique bool
-	// IfNotExists is true for CREATE TABLE IF NOT EXISTS and
-	// CREATE INDEX IF NOT EXISTS.
+	// IfNotExists is true for the IF NOT EXISTS forms of CREATE TABLE,
+	// CREATE INDEX, ADD COLUMN, and ADD VALUE.
 	IfNotExists bool
 	// GeneratedStored is true for ADD COLUMN ... GENERATED ... STORED.
 	GeneratedStored bool
@@ -488,7 +488,9 @@ func ParseOps(sql string) ([]Op, error) {
 func alterTableOp(cmd *pganalyze.AlterTableCmd) Op {
 	switch cmd.GetSubtype() {
 	case pganalyze.AlterTableType_AT_AddColumn:
-		return addColumnOp(cmd.GetDef().GetColumnDef())
+		op := addColumnOp(cmd.GetDef().GetColumnDef())
+		op.IfNotExists = cmd.GetMissingOk()
+		return op
 	case pganalyze.AlterTableType_AT_DropColumn:
 		return Op{Kind: OpDropColumn, Column: cmd.GetName(), Cascade: cmd.GetBehavior() == pganalyze.DropBehavior_DROP_CASCADE}
 	case pganalyze.AlterTableType_AT_AlterColumnType:
