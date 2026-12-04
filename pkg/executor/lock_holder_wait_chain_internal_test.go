@@ -41,6 +41,32 @@ func openChainReader(ctx context.Context, t *testing.T, pool *pgxpool.Pool, sche
 	return chainReader{tx: tx, pid: pid}
 }
 
+// chainLength is how many readers take turns on the table in the chain.
+const chainLength = 5
+
+// readerChainClock opens reader 0 into readers and returns the wait's clock,
+// which advances only when the wait sleeps. During the wait's n-th sleep it
+// opens reader n, while n is in the chain, and then commits reader n-2.
+func readerChainClock(t *testing.T, f holderWaitFixture, readers *[]chainReader) holderWaitClock {
+	t.Helper()
+	*readers = append(*readers, openChainReader(t.Context(), t, f.admin, f.schema))
+	fake := &fakeHolderWaitClock{at: time.Unix(0, 0)}
+	clock := fake.clock()
+	sleep := clock.sleep
+	clock.sleep = func(ctx context.Context, d time.Duration) error {
+		n := len(fake.sleeps) + 1
+		require.LessOrEqual(t, n, chainLength, "unexpected extra lock-holder sample")
+		if n < chainLength {
+			*readers = append(*readers, openChainReader(ctx, t, f.admin, f.schema))
+		}
+		if n >= 2 {
+			require.NoError(t, (*readers)[n-2].tx.Commit(ctx), "reader %d ends only after reader %d has opened", n-2, n-1)
+		}
+		return sleep(ctx, d)
+	}
+	return clock
+}
+
 // Five readers take turns on the table under a one-second wait. Reader 0 is
 // open when the wait starts. During the wait's n-th sleep, reader n opens
 // and then reader n-2 commits, and the last sleep only commits reader 3, so
@@ -73,22 +99,8 @@ func TestWaitOutsideLockQueueRunsOutOnAChainOfOverlappingReaders(t *testing.T) {
 	tables, err := nativeLockedTables(parseStatement(t, fmt.Sprintf("ALTER TABLE %s.t ADD COLUMN note text", f.schema)), f.schema, "t")
 	require.NoError(t, err)
 
-	readers := []chainReader{openChainReader(t.Context(), t, f.admin, f.schema)}
-	fake := &fakeHolderWaitClock{at: time.Unix(0, 0)}
-	clock := fake.clock()
-	sleep := clock.sleep
-	const chainLength = 5
-	clock.sleep = func(ctx context.Context, d time.Duration) error {
-		n := len(fake.sleeps) + 1
-		require.LessOrEqual(t, n, chainLength, "unexpected extra lock-holder sample")
-		if n < chainLength {
-			readers = append(readers, openChainReader(ctx, t, f.admin, f.schema))
-		}
-		if n >= 2 {
-			require.NoError(t, readers[n-2].tx.Commit(ctx), "reader %d ends only after reader %d has opened", n-2, n-1)
-		}
-		return sleep(ctx, d)
-	}
+	var readers []chainReader
+	clock := readerChainClock(t, f, &readers)
 
 	const limit = time.Second
 	var reports []*progress.LockHolderWait
@@ -115,6 +127,35 @@ func TestWaitOutsideLockQueueRunsOutOnAChainOfOverlappingReaders(t *testing.T) {
 		{PID: uint32(last.pid), Table: table, Waited: limit - lockHolderReadReserve, Limit: limit},
 		nil,
 	}, reports, "each read names the oldest reader still open, which moves along the chain")
+}
+
+// The same chain, seen by the step: the error names reader 4, the one
+// still open when the wait ran out, and Watched is the whole 950 ms the
+// table stayed held without a break, not the 150 ms reader 4 was seen
+// holding it, since every read shared a holder with the read before it.
+func TestAwaitLockQueueReportsTheWholeWaitOnAChainOfOverlappingReaders(t *testing.T) {
+	f := newHolderWaitFixture(t)
+	f.exec(t, `
+		CREATE TABLE %s.t (
+			id int PRIMARY KEY
+		)`)
+	tables, err := nativeLockedTables(parseStatement(t, fmt.Sprintf("ALTER TABLE %s.t ADD COLUMN note text", f.schema)), f.schema, "t")
+	require.NoError(t, err)
+
+	var readers []chainReader
+	clock := readerChainClock(t, f, &readers)
+
+	const limit = time.Second
+	err = awaitLockQueue(t.Context(), f.admin, tables, limit, clock, func(*progress.LockHolderWait) {})
+
+	var lingering *LingeringHolderError
+	require.ErrorAs(t, err, &lingering)
+	require.Len(t, readers, chainLength, "every reader in the chain opened during the wait")
+	assert.Equal(t, uint32(readers[chainLength-1].pid), lingering.PID, "the holder named is the last reader in the chain")
+	assert.Equal(t, qualifiedName(f.schema, "t"), lingering.Table)
+	assert.Equal(t, limit-lockHolderReadReserve, lingering.Watched, "the table was held without a break for the whole wait")
+	assert.True(t, lingering.Overlapped, "the reader named was not there at the first read")
+	assert.Equal(t, CodeBudgetLockExceeded, lingering.Code())
 }
 
 // The other side of the line: a reader that commits before the next one

@@ -67,6 +67,11 @@ import (
 // A discard that would drop a slot refuses a proof that did not verify
 // replication access, before dropping anything, with an error wrapping
 // preflight.ErrCopySwapProofMismatch.
+//
+// The shadow drop is the one ACCESS EXCLUSIVE request, and it locks the
+// shadow alone, so it requests its lock at once under RunOptions.Shadow's
+// lock timeout, as Discard's shadow drop does, without the wait outside the
+// lock queue Discard makes before taking a fence off a table that stands.
 func (r *Runner) DiscardGone(ctx context.Context, pool *pgxpool.Pool, gone preflight.GoneTable) (Discarded, error) {
 	if gone.Database() == "" || gone.Schema() == "" || gone.Table() == "" {
 		// INV: ST-6

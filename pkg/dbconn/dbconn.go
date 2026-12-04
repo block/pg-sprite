@@ -252,6 +252,22 @@ func ServerMajor(ctx context.Context, pool *pgxpool.Pool) (int, error) {
 	return num / 10000, nil
 }
 
+// ServerVersionAndMajor reads the connected server's server_version setting
+// and its numeric major version in one round trip, for a caller that needs
+// both: the version a report names and the major its rules turn on.
+//
+// INV: CO-9 — as ServerVersion and ServerMajor.
+func ServerVersionAndMajor(ctx context.Context, pool *pgxpool.Pool) (string, int, error) {
+	var (
+		v   string
+		num int
+	)
+	if err := pool.QueryRow(ctx, "SELECT pg_catalog.current_setting('server_version'), pg_catalog.current_setting('server_version_num')::int").Scan(&v, &num); err != nil {
+		return "", 0, fmt.Errorf("read server_version and server_version_num: %w", err)
+	}
+	return v, num / 10000, nil
+}
+
 // IndexBuildProgress is one server observation of a concurrent index build.
 type IndexBuildProgress struct {
 	Phase            string

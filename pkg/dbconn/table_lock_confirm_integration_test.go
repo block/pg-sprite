@@ -43,7 +43,7 @@ func TestTableLockConfirmDistinguishesHolderGoneFromHolderElsewhere(t *testing.T
 	stale := goneLock(t, cfg, pool, "app", "orders")
 	err = stale.Confirm(t.Context(), tx)
 	assert.ErrorIs(t, err, dbconn.ErrTableLockNotHeld)
-	assert.NotErrorIs(t, err, dbconn.ErrInvariantViolation, "Confirm reports; the writing caller decides")
+	assert.ErrorIs(t, err, dbconn.ErrInvariantViolation, "no holder of a lock this session took is a breach")
 
 	rival, err := dbconn.AcquireTableLock(t.Context(), cfg, "app", "orders")
 	require.NoError(t, err)
@@ -51,10 +51,13 @@ func TestTableLockConfirmDistinguishesHolderGoneFromHolderElsewhere(t *testing.T
 		assert.NoError(t, rival.Release(context.WithoutCancel(t.Context())))
 	})
 	err = stale.Confirm(t.Context(), tx)
-	var heldErr *dbconn.TableLockHeldError
+	var heldErr *dbconn.TableLockHeldElsewhereError
 	require.ErrorAs(t, err, &heldErr)
 	assert.Equal(t, rival.BackendPID(), heldErr.Holder.PID)
 	assert.NotErrorIs(t, err, dbconn.ErrTableLockNotHeld)
+	assert.ErrorIs(t, err, dbconn.ErrInvariantViolation, "another holder of a lock this session took is a breach")
+	var refused *dbconn.TableLockHeldError
+	assert.NotErrorAs(t, err, &refused, "the breach is not the acquisition's retry-after-a-wait refusal")
 	assert.NoError(t, rival.Confirm(t.Context(), tx), "the rival confirms its own lock on the same connection")
 }
 
@@ -88,7 +91,7 @@ func TestTableLockConfirmIgnoresTheSameKeyHeldInAnotherDatabase(t *testing.T) {
 	})
 	err = held.Confirm(t.Context(), tx)
 	assert.ErrorIs(t, err, dbconn.ErrTableLockNotHeld, "the lock in another database is not this database's table lock")
-	var heldErr *dbconn.TableLockHeldError
+	var heldErr *dbconn.TableLockHeldElsewhereError
 	assert.NotErrorAs(t, err, &heldErr, "the other database's holder is not a rival for this table")
 
 	_, found, err := dbconn.LookupTableLockHolder(t.Context(), workPool, "app", "orders")
@@ -132,7 +135,7 @@ func TestTableLockConfirmWhenTheSameKeyIsHeldInTwoDatabases(t *testing.T) {
 		assert.NoError(t, tx.Rollback(context.WithoutCancel(t.Context())))
 	})
 	assert.NoError(t, own.Confirm(t.Context(), tx), "the own database's session confirms its lock there")
-	var heldErr *dbconn.TableLockHeldError
+	var heldErr *dbconn.TableLockHeldElsewhereError
 	require.ErrorAs(t, other.Confirm(t.Context(), tx), &heldErr, "the other database's session is not the holder here")
 	assert.Equal(t, own.BackendPID(), heldErr.Holder.PID)
 

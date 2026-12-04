@@ -182,11 +182,122 @@ taken), and compares the probe's printed definition with the existing index's.
   and a concurrent build refuses a table that still carries it. The flow lists
   the quarantine entries on each leaf even when the name is free, and sweeps them
   before it builds.
-- A crash between steps leaves a valid prefix: an invalid parent index and some
-  attached partitions. Rerunning the same statement resumes from there.
+- A crash between steps, and every stop but the one below, leaves a valid
+  prefix: an invalid parent index and some attached partitions. Rerunning the
+  same statement resumes from there.
 - A partition whose attached index is invalid is not rebuilt: the parent's index
   could never become valid through it. The flow fails with an invariant
   violation naming the partition and the index.
+
+### A unique build stopped by a partition's rows
+
+A unique build whose partition build fails on that partition's rows (the
+partition's `*InvalidIndexError` coded `data-fault`: duplicate keys, SQLSTATE
+`23505`, or an index expression raising on a row) cannot keep its prefix.
+PostgreSQL clones every index of a partitioned table onto a partition created
+later with `PARTITION OF`, and builds one on a table attached with
+`ATTACH PARTITION`, valid and unique even while the parent's index is invalid.
+The parent's leftover would refuse, on every new partition, writes the schema
+allows, until the rows were corrected and a rerun finished. The failed
+partition's invalid index is the same hazard on that partition: a ready invalid
+unique index is still maintained on every write and rejects duplicates. So the
+flow unwinds before it returns, under the same table lock:
+
+1. **The parent level, in one transaction.** It locks the partitioned table, and
+   with it every partition, `ACCESS EXCLUSIVE`, each wait bounded by the pool's
+   `lock_timeout` (LK-2), then proves each index it will drop under that lock:
+   the parent's index, and the `ON ONLY` index of every sub-partitioned
+   partition the walk was inside and had not yet attached. Each must be the
+   relation the build created or resumed (the same OID, name, table, and printed
+   definition the resume path matched), still a partitioned index, invalid,
+   attached to nothing, and backing no constraint. Every index attached under it,
+   at any depth, must carry the name the build derives for its partition: an
+   index under another name was adopted from its partition, and dropping the
+   parent's index would drop it with it, so the unwind refuses. It then runs a
+   plain `DROP INDEX` for each, PostgreSQL's only drop for a partitioned index,
+   which removes the partition indexes attached under it, and reads back that
+   every proven OID is gone before it commits. A name that resolved to another
+   index leaves its proven OID in place, and the transaction rolls back. Taking
+   the tables' locks first, parent then partitions, means the drop never holds
+   a partition's index while it waits for that partition, the order that would
+   deadlock with every writer's statement. A writer's transaction that holds a
+   partition and then writes through the parent can still deadlock with the
+   step; the server cancels one side (SQLSTATE `40P01`), and when it is the
+   step, nothing of it committed and its indexes are in `Remaining`. The drop
+   builds and scans nothing, so the locks are held for catalog work alone.
+2. **The failed partition's invalid index**, when the partition build proved it
+   its own (`ErrBuildLeftInvalidIndex`): the debris recovery above, under the
+   partition's bounded `SHARE UPDATE EXCLUSIVE` lock and the build's budget,
+   then a read-back that the derived name is free. An invalid index the build
+   could not prove its own is left for an operator.
+
+Both steps run whatever the other's outcome. The build returns
+`*PartitionedIndexUnwindError`: its `Fault` is the partition's failure, so the
+outcome code stays `data-fault`, `Removed` lists what the unwind dropped, and
+`Remaining` lists what is still in place, read back by OID, so a `COMMIT` whose
+outcome is unknown names only what is still there. `Unwind` says why something
+remains: a `*BudgetError` for a lock not granted in time,
+`ErrPartitionedIndexUnwindUnproven` for an index the unwind could not prove its
+own, or the step's own error. With nothing remaining, a rerun once the rows are
+corrected creates the parent's index again and builds every partition from the
+beginning; with something remaining, the rerun resumes from it as from any
+prefix, and stops and unwinds again if the rows still break the index. A build
+that is not unique keeps its prefix on every stop. The verdict carries the
+outcome in `partitioned_index_fault` (`unwound`, `remaining`).
+
+### Rolling back an unfinished build
+
+A run that is killed or crashes leaves the parent's `ON ONLY` index invalid, and
+PostgreSQL clones every index of a partitioned table, valid or not, onto a
+partition created or attached later, as a valid index. A leftover unique index
+therefore rejects, on every new partition, writes that a schema without the
+index allows. An operator who rolls the desired file back to drop the index
+must be able to remove it, so a desired-state plan drops a partitioned parent's
+invalid index the file no longer declares, as the execution
+`unfinished-partitioned-index-drop` (`executor.DropUnfinishedPartitionedIndex`),
+without `--accept-blocking`. It drops nothing until it has proven no build of
+the index is still running:
+
+1. It takes the table's advisory lock without waiting, the same lock the flow
+   holds for its whole run. A flow between two partitions holds no table lock at
+   all, so this is the only proof one is not running; a lock another session
+   holds stops the drop with `table-lock-held` (`*dbconn.TableLockHeldError`)
+   and nothing dropped. The lock session is dialed from the `dbconn.Config` and
+   confirmed in the pool's database as the flow's is.
+2. Under that lock it reads `pg_stat_progress_create_index` for an index build
+   on the table or any partition in its tree, such as one an operator started by
+   hand, and stops with `invalid-index-build-in-flight` and nothing dropped when
+   it finds one. It reads the view before it requests the table's lock so that
+   the drop does not queue behind a build it can see and block the tree's
+   writes for its `lock_timeout`.
+3. In one engine-owned transaction under the run's brief `lock_timeout` and
+   `statement_timeout` it locks the table `ACCESS EXCLUSIVE`, which reaches
+   every partition. Every index build holds its table's `SHARE UPDATE EXCLUSIVE`
+   or stronger until it ends, so once granted the lock also waits out a build the
+   view hid from this role (a build run by hand, statement by statement, holds no
+   lock between two of its statements and is not excluded; see LK-5), and an attach,
+   which takes `ACCESS SHARE` on the
+   parent and the partition, cannot turn the index valid under it. It reads the
+   index again: still the parent's partitioned index, not attached under another,
+   with the plan's definition, and, by that OID, still invalid; anything else is
+   `dropped-index-drift`, nothing dropped. The plain `DROP INDEX` (never
+   `CONCURRENTLY`, which PostgreSQL rejects for a partitioned index) then removes
+   the parent's index and every partition index attached under it, and the
+   transaction reads back that none is left before it commits.
+
+The drop changes only the catalog, so once granted the lock is held only for
+that change and the read-back. That is why it runs as an ordinary step of a reviewed plan rather than
+as an accepted blocking statement: it is the same brief, bounded
+`ACCESS EXCLUSIVE` window the partitioned key build's parent step takes. It is
+still destructive and needs `--expect-fingerprint` and `--allow-destructive`:
+the partition indexes attached under the leftover go with it, including an
+index the flow adopted from a partition, which existed before the build and
+answered that partition's lookups. A partition index the killed run had built
+but not yet attached, and invalid debris under a derived name, are not attached
+to the leftover; they stay on their partitions for the
+[runbook](invalid-index-recovery.md#an-unfinished-partitioned-index-build).
+A valid partitioned index the file removes keeps the `blocking-index-drop`
+path, and so does an invalid one the file redefines under the same name.
 
 ### A tree that changes during a run
 
@@ -326,6 +437,8 @@ predicate.
 - **Diff.** An invalid partitioned index on the live parent whose definition
   matches the desired one plans as an unfinished build (the same `CREATE INDEX`),
   so a desired run that crashed mid-flow resumes instead of re-planning empty.
+  One the desired file no longer declares plans as its proven drop
+  ([Rolling back an unfinished build](#rolling-back-an-unfinished-build)).
 
 ## Primary key and unique constraints
 
@@ -337,7 +450,7 @@ statement (`preflight.RoutesToPartitionedKeyBuild`), before the plain table's
 `USING INDEX` sequence the planner makes for it meets the partitioned-parent
 refusal; a forced run and `ADD CONSTRAINT ... USING INDEX` still meet that
 refusal. The dry run plans it with the execution `partitioned-key-build` and
-reports the shape, partition key, and sub-partitioned tree refusals; the
+reports the shape and partition key refusals; the
 parent's checks are read only under the build's lock, so for those the dry run
 reports the build and the apply refuses. Desired-state plans (`diff`,
 `migrate --desired`) route the key a file adds too
@@ -367,32 +480,53 @@ same definition instead of building one. The flow relies on that:
    `NOT NULL` on the parent. A parent that already has exactly the requested
    constraint, adopted on every partition, is reported done: that is what a run
    that stopped after its last commit leaves.
-3. **The tree** must hold only leaf partitions directly under the parent: a
-   foreign table (`foreign-table-partition`) and a sub-partitioned partition
-   (`partitioned-key-sub-partitioned`) are refused, and so is a partition whose
+3. **The tree** may hold partitioned partitions at any depth, but not a
+   foreign table (`foreign-table-partition`), which cannot carry the key's
+   index, nor a partition whose
    `DETACH PARTITION ... CONCURRENTLY` has not finished
    (`partition-detach-pending`): it is leaving the tree, so a key given to it
    would not stay the parent's.
 4. **Each leaf** gets its unique index built concurrently and then
    `ADD CONSTRAINT ... USING INDEX` in a brief transaction (`ensureLeafKey`),
-   resumed from whatever the leaf holds.
-5. **The parent's step**, one brief transaction under `lock_timeout` and
+   resumed from whatever the leaf holds. A partitioned partition that already
+   has the requested key, attached to nothing, is reported `found`, and the
+   partitions under it need no step: its constraint already adopted theirs.
+   One with a conflicting key constraint, or a relation under the name its
+   constraint would take, is refused before any leaf is touched.
+5. **Each partitioned partition**, deepest first, takes the parent's step
+   below for the partitions directly under it, under its own derived name
+   `<name>_p<partition OID>`, and is reported `adopted`. On PostgreSQL 14 to 17
+   its `ADD CONSTRAINT` alone would take `ACCESS EXCLUSIVE` on the partition
+   and `SHARE` on the partitions under it; the step's `LOCK TABLE` takes
+   `ACCESS EXCLUSIVE` on all of them, as the parent's does, so the proof holds
+   until the statement runs, and it reads back only the catalog changes. A
+   leaf's or a partitioned partition's step first locks each partitioned
+   partition above it with the lock that excludes a detach and proves it still
+   under its listed parent, so a partition detached from the target since the
+   listing refuses the step before it changes anything. A partitioned
+   partition's existing unique index of the key's columns that backs no
+   constraint is not reused: its leaves' indexes are attached to it, so each
+   leaf gets a second index built and the old partitioned index is left in
+   place, since PostgreSQL cannot turn a partitioned index into a constraint. Drop
+   it first to avoid the duplicate storage.
+6. **The parent's step**, one brief transaction under `lock_timeout` and
    `statement_timeout`:
 
    ```sql
    LOCK TABLE schema.parent IN ACCESS EXCLUSIVE MODE;
-   -- prove the name is still the resolved table; list the tree; every leaf must
-   -- have exactly one unattached constraint of the key, the one its leaf step
-   -- recorded on the recorded index
+   -- prove the name is still the resolved table; list the tree; every partition
+   -- directly under it must have exactly one unattached constraint of the key,
+   -- the one its step recorded on the recorded index
    ALTER TABLE schema.parent ADD CONSTRAINT name PRIMARY KEY (columns);
    -- read back: the parent's constraint and its valid partitioned index, and on
-   -- every leaf the adopted constraint (conparentid) is the recorded one, on
+   -- every direct partition the adopted constraint (conparentid) is the
+   -- recorded one, on
    -- the recorded index OID, now attached to the parent's index
    COMMIT;
    ```
 
    The `LOCK TABLE` takes the locks the `ADD CONSTRAINT` takes, so the proof
-   holds until the statement runs. A leaf no leaf step covered (a partition
+   holds until the statement runs. A partition no step covered (a partition
    created meanwhile) would have its index built under the lock, so the step
    adds nothing and the walk goes round again, up to five passes
    (`partitioned-key-unsettled`). Any other mismatch, before or after the
@@ -405,7 +539,8 @@ same definition instead of building one. The flow relies on that:
    (`TestAddPartitionedKeyParentStepRoundTrips`).
 
 The report (`PartitionedKeyReport`) lists each leaf's constraint, index, and
-action (`found`, `constrained`, or `built`, and whether it recovered debris), the
+action (`found`, `constrained`, `built`, or, for a partitioned partition,
+`adopted`, and whether it recovered debris), the
 parent constraint's OID, the passes, and the duration.
 
 ### Routing from a desired file
@@ -453,7 +588,13 @@ the `SET NOT NULL` the file's key implies, so it reaches the build with the
 column already `NOT NULL`. Duplicate rows fail a partition's unique build with
 `data-fault`; the returned error names the partition and its invalid index, but
 the failed verdict does not yet, and once the rows are fixed the next run
-resumes from the partitions already constrained.
+resumes from the partitions already constrained. Unlike the index build, the key
+build has nothing to unwind for partitions created later: it creates nothing on
+the parent until its last step, the parent's `ADD CONSTRAINT`, so a stop on a
+partition's rows leaves no parent index or constraint for PostgreSQL to copy onto
+a new partition. The constraints already on other partitions are their own and
+are not inherited, and the failed partition keeps its invalid unique index, which
+refuses duplicate writes on that partition alone, until the rerun removes it.
 
 ## Out of scope
 
@@ -462,7 +603,6 @@ resumes from the partitions already constrained.
 - Primary key and unique constraints added with `ADD CONSTRAINT ... USING INDEX`
   on a parent. PostgreSQL does not support them (`parent-index-adoption`);
   `AddPartitionedKey` above builds the plain form instead.
-- A primary key or unique constraint on a tree with sub-partitioned partitions.
 
 ## Verified against PostgreSQL
 
@@ -485,8 +625,15 @@ Checked on PostgreSQL 14, 16, and 18, in `psql` and by the integration tests in
 - A foreign table partition leaves the parent's index invalid for good.
 - Another backend's build under the derived name is an invalid index with a
   `pg_stat_progress_create_index` row, and the flow refuses it with that backend's
-  process ID. A failed unique build leaves the index invalid, and the next run
-  removes it.
+  process ID. A concurrent unique build that fails on duplicate rows leaves its
+  index invalid; a pg-sprite run removes it before it returns
+  (`TestBuildPartitionedIndexRemovesAUniqueBuildStoppedByDuplicateRows`), and a
+  run that crashed first leaves it for the next run to remove
+  (`TestBuildPartitionedIndexRecoversDebrisOfAFailedBuild`).
+- The parent's invalid `ON ONLY` unique index is cloned onto a partition created
+  afterwards with `PARTITION OF` as a valid unique index, which then refuses a
+  duplicate key there; with the parent's index dropped, the new partition takes
+  the duplicate.
 - Writers are not blocked during the leaf builds and are held back only briefly
   by each attach: a writer under a one-second `lock_timeout` keeps committing for
   the whole run.

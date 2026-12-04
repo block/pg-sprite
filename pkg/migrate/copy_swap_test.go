@@ -877,6 +877,7 @@ func TestCopySwapRunVerdictForAHeldTableLock(t *testing.T) {
 		Schema: "billing", Table: "orders",
 		Holder: dbconn.TableLockHolder{PID: 4242, ApplicationName: "pg-sprite"},
 	}
+	elsewhere := &dbconn.TableLockHeldElsewhereError{Schema: held.Schema, Table: held.Table, Holder: held.Holder}
 
 	for _, run := range []struct {
 		name string
@@ -909,7 +910,7 @@ func TestCopySwapRunVerdictForAHeldTableLock(t *testing.T) {
 	})
 
 	t.Run("a checkpoint save that sees the lock held elsewhere is an invariant violation", func(t *testing.T) {
-		runErr := fmt.Errorf("run billing.orders: save checkpoint: %w", fmt.Errorf("%w (LK-1): %w", checkpoint.ErrInvariantViolation, held))
+		runErr := fmt.Errorf("run billing.orders: save checkpoint: %w", fmt.Errorf("%w (LK-1): %w", checkpoint.ErrInvariantViolation, elsewhere))
 		v, _ := copySwapRunVerdict(st, holdSlot, runErr)
 		assert.Equal(t, string(executor.CodeInvariantViolation), v.Code)
 		_, refused := refusedForHeldTableLock(runErr)
@@ -917,11 +918,33 @@ func TestCopySwapRunVerdictForAHeldTableLock(t *testing.T) {
 	})
 
 	t.Run("a flush that sees the lock held elsewhere is an invariant violation", func(t *testing.T) {
-		runErr := fmt.Errorf("run billing.orders: catch up: %w", fmt.Errorf("%w (LK-1): %w", dbconn.ErrInvariantViolation, held))
+		runErr := fmt.Errorf("run billing.orders: catch up: %w", fmt.Errorf("%w (LK-1): %w", dbconn.ErrInvariantViolation, elsewhere))
 		v, _ := copySwapRunVerdict(st, holdSlot, runErr)
 		assert.Equal(t, string(executor.CodeInvariantViolation), v.Code)
 		_, refused := refusedForHeldTableLock(runErr)
 		assert.False(t, refused, "the run took its lock before the flush")
+	})
+
+	// An invariant sentinel outranks the acquisition's refusal riding in
+	// the same chain: the breach decides the code, never the retry.
+	t.Run("an invariant violation outranks an acquisition refusal in the same chain", func(t *testing.T) {
+		runErr := fmt.Errorf("run billing.orders: %w", fmt.Errorf("%w (LK-1): %w", dbconn.ErrInvariantViolation, held))
+		v, _ := copySwapRunVerdict(st, holdSlot, runErr)
+		assert.Equal(t, string(executor.CodeInvariantViolation), v.Code)
+		_, refused := refusedForHeldTableLock(runErr)
+		assert.False(t, refused, "the invariant chain is not the acquisition's refusal")
+	})
+
+	// A consumer that wraps Confirm's breach in no invariant sentinel of its
+	// own still reports the lost lock as a breach: the breach is its own
+	// type, not the acquisition's refusal.
+	t.Run("a bare confirmation that sees the lock held elsewhere is an invariant violation", func(t *testing.T) {
+		runErr := fmt.Errorf("run billing.orders: confirm the table lock: %w", elsewhere)
+		v, _ := copySwapRunVerdict(st, holdSlot, runErr)
+		assert.Equal(t, string(executor.CodeInvariantViolation), v.Code)
+		assert.Equal(t, executor.CodeInvariantViolation, copySwapFailureCode(runErr))
+		_, refused := refusedForHeldTableLock(runErr)
+		assert.False(t, refused, "the run took its lock before the confirmation")
 	})
 }
 
@@ -947,7 +970,8 @@ func TestCopySwapStoppedRemedyForAHeldTableLock(t *testing.T) {
 	assert.Contains(t, unnamed, "once the holder has ended")
 	assert.NotContains(t, unnamed, "starts from the beginning")
 
-	breach := copySwapStoppedRemedy("billing.orders", holdSlot, fmt.Errorf("%w (LK-1): %w", checkpoint.ErrInvariantViolation, held))
+	elsewhere := &dbconn.TableLockHeldElsewhereError{Schema: held.Schema, Table: held.Table, Holder: held.Holder}
+	breach := copySwapStoppedRemedy("billing.orders", holdSlot, fmt.Errorf("%w (LK-1): %w", checkpoint.ErrInvariantViolation, elsewhere))
 	assert.Contains(t, breach, "resumes from the row")
 	assert.NotContains(t, breach, "nothing was created or changed")
 }

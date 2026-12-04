@@ -543,13 +543,22 @@ proxy that hands the server connection to another client keeps the rewritten, st
 which run on whatever pool the caller passes, qualify every function they call — a lookalike
 `pg_terminate_backend`, `pg_blocking_pids`, `unnest`, or `current_setting` planted on a
 shadowing `<schema>, pg_catalog` path is never consulted, one test per lookalike in
-`terminate_integration_test.go`), `pg_catalog.` qualification in `pkg/executor`,
+`terminate_integration_test.go`; the table lock's `pg_locks` reads — the holder read
+`Confirm` runs from a working transaction on the caller's pool, the lock session's own
+hold check, and the key `LookupTableLockHolder` derives on the caller's connection first —
+spell every comparison `OPERATOR(pg_catalog.=)`, every cast
+`::pg_catalog.int8`, and every function through `pg_catalog`, so a lookalike `text = text`
+that answers false cannot hide the holder and refuse a confirmation the session is owed,
+the text held by `TestAdvisoryLockReadsQualifyEveryRelationFunctionCastAndOperator`),
+`pg_catalog.` qualification in `pkg/executor` (the lock holder wait's `pg_locks` read held by
+`TestConflictingLockHoldersSQLQualifiesEveryName`),
 `pkg/progress`, `pkg/schemadiff` (introspection qualifies every relation, function, operator, and
 type; lookalike functions and operators planted in the target schema, each proven to answer the
 unqualified call on introspection's path, do not change the model), `pkg/preflight` (every proof read — the size guard, the
 privilege probes, the absence, owned-name, and schema constraint-name reads, the add-column
 rewrite probe, the copy-and-swap shape and environment facts, and the table usage read
-(`TestReadTableUsageIgnoresTheSessionSearchPath`) — qualifies every function,
+(`TestReadTableUsageIgnoresTheSessionSearchPath`, its `pg_locks` read's text held by
+`TestUsageLockHoldersSQLQualifiesEveryName`) — qualifies every function,
 relation, type, and operator, `IN` and `IS DISTINCT FROM`
 included since both resolve `=` through the path; planted `pg_total_relation_size(oid)`,
 `has_schema_privilege(name, name, text)`, `+`, and `=` overloads on a path that lists the
@@ -571,7 +580,9 @@ operator, the `pg_total_relation_size(oid)` call included — a planted
 query is checked qualified by `TestShadowBytesSQLQualifiesEveryName`; `WriteFenceStands`,
 which a stopped run's verdict and a status reader call on the caller's pool, reads the fence by
 name through `pg_catalog.to_regclass` and qualifies every name, as does the swap's by-OID read
-of the same trigger, both checked by `TestWriteFenceStateReadsQualifyEveryName`), `pkg/migrate`
+of the same trigger, both checked by `TestWriteFenceStateReadsQualifyEveryName`; and
+`InspectSwapped`'s `pg_locks` read for a swap still committing, held by
+`TestSwapInFlightSQLQualifiesEveryName`), `pkg/migrate`
 (`resolveTarget`, the unqualified-target resolve, and `lockedTable`, the accept-blocking
 acknowledgement's locked-table lookup, qualify every function, relation, type, and operator;
 `to_regclass` still resolves the bare name on the session's path, which is the caller's intent;
@@ -590,9 +601,9 @@ by `TestEnsureReadsQualifyEveryRelationFunctionCastAndOperator`; the row stateme
 comparisons through `pg_catalog` too, so a lookalike `text` cannot cut the saved position short
 and a lookalike `=` cannot hide the row (`TestLoadReadsTheSavedPositionUnderALookalikeTextType`,
 `TestLoadFindsTheRowUnderLookalikeTextComparisons`, the text held by
-`TestRowStatementsQualifyEveryCastAndOperator`) — the table lock confirmation `Save` and
-`Delete` run first is `pkg/dbconn`'s, its comparisons still bare, so on such a pool they refuse
-with LK-1 rather than write; the orphan-slot reaper's slot
+`TestRowStatementsQualifyEveryCastAndOperator`) — and the table lock confirmation `Save` and
+`Delete` run first, `pkg/dbconn`'s, is qualified the same way, so on such a pool both confirm
+the lock and write (`TestSaveAndDeleteConfirmTheLockUnderLookalikeTextComparisons`); the orphan-slot reaper's slot
 listing and live-row read, the unfinished-row read `status` and `reap` list runs from (which
 shares the live-row read's non-terminal phase predicate), and the slot lock's database identity read, which run on the same
 caller's pool, qualify every function, relation, cast, and operator too — `=`, `LIKE` as `~~`,
@@ -635,7 +646,8 @@ the write position to `0/1`, below anything the stream has confirmed,
 `TestCatchupPoolReadsQualifyEveryFunctionAndCast`), and `pkg/checksum` (the column-type read, the relation check,
 and every function in the digest statement, under a `LocalSearchPath("pg_catalog")` transaction;
 decoy `sha256`, `convert_to`, `getdatabaseencoding`, `encode`, `format_type`, and bigint `<=` operator test — the operator is what the local
-`search_path` alone can pin); `pkg/copier` runs every statement it issues — the chunk copy,
+`search_path` alone can pin; the carried-key compare's `pg_locks` read of its own
+`ACCESS EXCLUSIVE` locks qualifies every name, held by `TestStilledSQLQualifiesEveryName`); `pkg/copier` runs every statement it issues — the chunk copy,
 the chunk cut, and the progress measurements — under a `LocalSearchPath("pg_catalog")`
 transaction, and the verifier's cut runs inside its guarded transaction under the same pin
 (decoy bigint `>=` operator test in both packages: under the session path every cut returns the
@@ -755,7 +767,12 @@ Schema changes serialize per table via a **session-scoped advisory lock** — th
 - A held lock is **never waited for**: contention is reported immediately as a typed
   `TableLockHeldError` naming the holder (backend PID, `application_name`, connect time) and the
   caller refuses. Because contention refuses rather than queues, a caller that needs locks on
-  several tables applies its own ordering policy; the lock does not impose one.
+  several tables applies its own ordering policy; the lock does not impose one. A working
+  transaction's confirmation (`TableLockSession.Confirm`) that finds the lock granted to another
+  backend is a different type, `TableLockHeldElsewhereError`, which matches
+  `ErrInvariantViolation`: the session lost the table it took, a breach, not contention to retry.
+  A confirmation that finds no session holding the lock is `ErrTableLockNotHeld`, which matches
+  `ErrInvariantViolation` for the same reason.
 - A **keepalive** confirms the session still holds the lock on an interval strictly shorter than
   any server/idle timeout that could kill the session (`idle_session_timeout` on the target, the
   pooler's idle limit in front of it); the default is a pg-sprite constant, not derived from any
@@ -833,7 +850,13 @@ code (`TestBuildPartitionedIndexReportsALostTableLockAsAnInvariantViolation`); `
 `AttachPartitionOnline` (`pkg/executor/attach_partition_flow.go`) holds the parent's lock the
 same way, through the same `runUnderParentLock`, for every step from the proofs to the `ATTACH`,
 so a second run on the parent is refused with `TableLockHeldError` before it reads anything
-(`TestAttachPartitionOnlineRefusesASecondRunOnTheSameParent`).
+(`TestAttachPartitionOnlineRefusesASecondRunOnTheSameParent`); `CreatePartitionOnline`
+(`pkg/executor/create_partition_online.go`) runs through the same flow, so the lock also covers
+its create of the table before the attach; `pkg/executor` `DropAttachLeftovers`
+(`pkg/executor/attach_leftovers.go`) holds it through the same `runUnderParentLock` while it
+lists a stopped attach's leftovers again and drops them, so it is refused with
+`TableLockHeldError` while a run holds the parent and drops nothing
+(`TestDropAttachLeftoversRefusesAParentWhoseLockAnotherSessionHolds`).
 *Source:* Spirit `pkg/dbconn/metadatalock.go` (stated pool invariants). This resolves the
 mutual-exclusion gap called out in the validation review.
 
@@ -901,19 +924,33 @@ timeouts and backoffs together, and stops before its row says `cutover` with
 `TestRunnerCutsOverOnceAReaderEndsMidWait`); `pkg/migrate` hands a copy-and-swap run's one
 `CopySwapOptions.LockTimeout` (the CLI's `--lock-timeout`) to every step that locks the source,
 the shadow, or the retained source — the shadow build, the write fence, each copy, verification,
-and flush transaction, the gate, the inspections, each cutover attempt, and the old-table drop —
-and refuses one not shorter than half those steps' `statement_timeout` before anything is read, so a
-lowered budget bounds the old-table drop as it bounds the swap
+and flush transaction, the gate, the inspections, the shadow's `ANALYZE`, each cutover attempt, and
+the old-table drop — and refuses one not shorter than half those steps' `statement_timeout` before
+anything is read, so a lowered budget bounds the old-table drop as it bounds the swap
 (`TestCopySwapLockTimeoutReachesEveryStep`,
-`TestCopyAndSwapOldTableDropGivesWayWithinTheRunsLockTimeout`); `pg-sprite discard` hands its
+`TestCopyAndSwapOldTableDropGivesWayWithinTheRunsLockTimeout`), and each `Runner` step sets that
+budget for its own transactions rather than a default or the pool's
+(`TestRunnerQuiescedStepsTakeTheRunsLockTimeout`, `TestRunnerCommittedSwapStepsTakeTheRunsLockTimeout`,
+`TestRunnerDiscardStepsTakeTheRunsLockTimeout`, `TestRunnerDiscardGoneStepsTakeTheRunsLockTimeout`,
+`TestRunnerLiveStepsTakeTheRunsLockTimeout`); `pg-sprite discard` hands its
 `--lock-timeout` to the `Runner` as `RunOptions.Shadow.LockTimeout`, the bound of each of
 `Discard`'s and `DiscardGone`'s `ACCESS EXCLUSIVE` drops — the shadow drop and the write fence
 removal, recorded or left without a row — and refuses one not shorter than their
 `statement_timeout` before anything dials (`TestDiscardLockTimeoutReachesTheDrops`,
 `TestDiscardRefusesALockTimeoutNoShorterThanTheStatementTimeout`,
-`TestDiscardShadowDropGivesWayWithinItsLockTimeout`,
-`TestDiscardFenceRemovalGivesWayWithinItsLockTimeout`,
-`TestDiscardOfAnUnrecordedFenceGivesWayWithinItsLockTimeout`); in `pkg/copier` and `pkg/checksum`, every statement on the caller's
+`TestDiscardShadowDropGivesWayWithinItsLockTimeout`); `Discard`'s write fence removal requests
+its `ACCESS EXCLUSIVE` on the source only after waiting outside the lock queue, as each cutover
+attempt does, for a reader or writer of the source to leave, and a holder that outlasts the wait
+stops the discard before the lock is requested; a holder of a stronger mode, or a reader arriving
+after the wait's last look, meets the request under the lock timeout alone
+(`pkg/schemachange/runner_discard_holder_wait.go`;
+`TestRunnerDiscardStopsWithoutQueueingWhenAReaderOutlastsTheWait`,
+`TestRunnerDiscardTakesTheFenceOffOnceAReaderLeavesWithinTheWait`,
+`TestRunnerDiscardGivesWayToAHolderTheWaitDoesNotCover`,
+`TestDiscardFenceRemovalWaitsOutsideTheQueueForItsLockTimeout`,
+`TestDiscardOfAnUnrecordedFenceWaitsOutsideTheQueueForItsLockTimeout`); a `--restart`'s fence
+removal and the unwind after a failed first save request that lock at once, bounded by the lock
+timeout alone; the shadow drop does not wait, since it locks nothing of the source's; in `pkg/copier` and `pkg/checksum`, every statement on the caller's
 pool — chunk copy, resume clear, progress measurement, chunk cut, digest, repair — runs inside a
 transaction that sets its own `lock_timeout` and `statement_timeout` before reading, so a pool
 built without `pkg/dbconn`'s session defaults still bounds every lock wait (a cut queued behind
@@ -978,6 +1015,12 @@ as allowing NULL (`TestAddPartitionedKeyParentStepFailsClosed`, `TestAddPartitio
 `TestAddPartitionedKeyParentStepRoundTrips`, `TestAddPartitionedKeyParentStepLocks`,
 `TestAddPartitionedKeyPrimaryKeyOnline`,
 `TestAddPartitionedKeyRefusals/a_primary_key_over_a_column_the_parent_allows_to_be_NULL`).
+Each sub-partitioned partition, deepest first, takes the same step before the parent's: its own
+plain `ADD CONSTRAINT` adopts the constraints of the partitions directly under it in one brief
+transaction that first takes `ACCESS EXCLUSIVE` on it and every partition under it, under
+`lock_timeout`, and builds nothing, so a run takes one such window for each sub-partitioned
+partition and one for the parent (`TestAddPartitionedKeyThroughSubPartitionedPartitions`,
+`TestAddPartitionedKeyResumesFromAKeyedSubPartition`).
 The leaf step of an online partitioned `FOREIGN KEY` (`ensureLeafForeignKey`, unexported) runs
 the leaf's `ADD FOREIGN KEY ... NOT VALID` in a brief transaction under both bounds: it holds
 `SHARE ROW EXCLUSIVE` on the leaf and then on the referenced table, the order the server's own
@@ -1005,7 +1048,13 @@ the proof and the read-back read every leaf in a fixed number of statements, so 
 those locks does not grow in statements with the number of partitions
 (`TestAddPartitionedForeignKeyParentStepRoundTrips`), and a step the server cancels to break a
 deadlock rolls back as `partitioned-foreign-key-deadlocked`, which a rerun gets past
-(`TestAddPartitionedForeignKeyParentStepDeadlock`).
+(`TestAddPartitionedForeignKeyParentStepDeadlock`). A sub-partitioned partition's step is the same
+step applied to that partition, its `LOCK TABLE` taking the partition and every partition under it
+first, and its proof and read-back covering the partitions directly under it
+(`TestAddPartitionedForeignKeyThroughSubPartitionedPartitions`,
+`TestAddPartitionedForeignKeySettlesAPartitionCreatedUnderASubPartition`,
+`TestAddPartitionedForeignKeySubPartitionChangedAfterItsStep`,
+`TestAddPartitionedForeignKeySubPartitionLockDeadlock`).
 The online attach's proof and constraint steps hold `ACCESS EXCLUSIVE` on one table only for three
 catalog-only statements, each in a brief transaction under the pool's `lock_timeout` and
 `statement_timeout` and each requested only after the wait outside the lock queue above: a proof's
@@ -1149,12 +1198,53 @@ through this invariant's proven removal — `RebuildAbandonedIndex`, or `DropAba
 when the name must be cleared without completing the plan — or through an operator
 following the runbook; a plain `CREATE INDEX` on the occupied name fails as a duplicate
 relation, and the concurrent build path refuses it by proof rather than drop by name.
+One removal of a partitioned table's invalid index is not debris recovery and so is not
+excluded above: a partitioned **unique** index build stopped by a partition's rows drops
+the parent's `ON ONLY` index it created or resumed in that run, with each sub-partitioned
+partition's unattached `ON ONLY` index, because PostgreSQL copies a partitioned table's
+index onto every partition created later as a valid unique index. The same proof standard
+holds: in one transaction, under `ACCESS EXCLUSIVE` on the whole tree bounded by
+`lock_timeout` (LK-2) — the lock the plain drop takes anyway, held before any index so the
+drop cannot hold an index while waiting for its table — each index is re-read by OID and
+must still be the relation the run checked (same name, table, printed definition, a
+partitioned index, invalid, attached to nothing, backing no constraint), and every index
+attached under it must carry the name the build derives for its partition, so an index the
+build adopted from a partition, which the drop would take with it, refuses the unwind; the
+plain `DROP INDEX` names each one, and the transaction commits only once every proven OID is
+gone. The failed partition's own invalid index goes through the recovery above. Whatever it
+cannot prove or lock stays, and is named in `PartitionedIndexUnwindError.Remaining`.
+The one invalid index the diff does drop is a partitioned table's, the leftover of a
+partitioned index build, when the desired file no longer declares it
+(`unfinished-partitioned-index-drop`). The server will not drop it concurrently, so the
+proof and the drop share one transaction: the table's advisory lock, which a partitioned
+build holds for its whole run, including between two partitions when it holds no table
+lock, is taken without waiting and refuses the drop while held; a visible
+`pg_stat_progress_create_index` row on the table or any partition refuses it before the
+table lock is requested; then `ACCESS EXCLUSIVE` on the table, which reaches every
+partition and excludes every builder that is running or holds a lock there, including one
+this role cannot observe, and every attach, under bounded budgets, and under it the entry is re-read by OID — still the
+parent's partitioned index with the planned definition, still invalid — immediately before
+the plain `DROP INDEX`, whose effect is read back before the commit. A build someone runs
+by hand, statement by statement, holds no lock and shows no progress between two of its
+statements, so the advisory lock, which every pg-sprite build holds for its whole run, is
+the only guard for a build between steps; the hand-run build's next attach then fails, and
+nothing else is lost. A drop that makes way for an index the desired file redefines under
+the same name is not this drop: it keeps the accepted blocking drop. A plain table's
+invalid index is still never dropped by the diff.
 *Enforced:* `pkg/executor` recovery (`recoverAbandonedIndex`, shared by both entry points
 `RebuildAbandonedIndex` and `DropAbandonedIndex`): locked re-verification and rename,
 pre-/post-drop OID checks, droppability predicate, shared-budget accounting, with
 stale-observation tests that alter the catalog between observation and lock on a real
-database. *Source:* PostgreSQL's session-level `ShareUpdateExclusiveLock` on the heap for
-every `CONCURRENTLY` index command; [invalid-index-recovery](invalid-index-recovery.md).
+database; the unwind in `pkg/executor/partitioned_index_unwind.go` (`proveUnwindRoot`,
+`removeUnwindRoots`), with
+`TestBuildPartitionedIndexRemovesAUniqueBuildStoppedByDuplicateRows`,
+`TestBuildPartitionedIndexRemovesTheUnattachedIndexOfASubPartitionedPartition`,
+`TestBuildPartitionedIndexNamesWhatRemainsWhenItsUnwindIsLockedOut`, and
+`TestBuildPartitionedIndexKeepsTheParentOverAnAdoptedIndex`; and
+`DropUnfinishedPartitionedIndex` for a partitioned table's leftover, with held-lock,
+visible-builder, and turned-valid refusal tests that drop nothing. *Source:*
+PostgreSQL's session-level `ShareUpdateExclusiveLock` on the heap for every `CONCURRENTLY`
+index command; [invalid-index-recovery](invalid-index-recovery.md).
 
 ## Accepted blocking execution (AB)
 
@@ -1233,7 +1323,13 @@ a decision, not a default. *Enforced:* `migrate.AcceptedRefusal`, `MigrateCmd.Va
 A commit through the accepted path is the `executed-without-online-safety` outcome with
 `blocking_passthrough: true`, the accepted refusal's reason, class, and safer idiom, the
 budgets it ran under, and its own exit code (3). Exit 0 and `executed-natively` remain
-exclusive to online-safe execution. A lock-budget exhaustion on this path is a refusal (AB-2)
+exclusive to online-safe execution. Two engine steps that take `ACCESS EXCLUSIVE` are not
+accepted statements and end `executed` with exit 0: the partitioned key build's parent step
+and the proven drop of an unfinished partitioned index build's leftover ([LK-5](#lk-5--an-index-is-dropped-only-by-proven-identity-under-the-lock-that-excludes-its-builder)).
+Each is a catalog change in one transaction bounded by `lock_timeout` and
+`statement_timeout`, proven before it runs; the drop's commit then unlinks the dropped
+partition indexes' files, which on a tree of very many partitions takes time after the
+statement ends. A lock-budget exhaustion on this path is a refusal (AB-2)
 and a statement-budget cancellation is a failure with its outcome code; neither carries the
 passthrough marker. A transaction the client lost at or after submission is a failure whose
 code is `blocking-outcome-unknown` and whose detail says the outcome is unknown and names the
@@ -1317,10 +1413,14 @@ row under the table's lock (LK-1), taken first and never waited for, so no run s
 table between the read and the change's commit
 (`TestRunRowSecurityStopsAtOnceWhileTheTableLockIsHeld`), and a row a stopped run left for a
 table since dropped refuses a create at the name
-(`TestRunReviewedCreateWithRowSecurityRefusesOverAStoppedRunOnADroppedTable`); and `AdmitStoppedRun`,
+(`TestRunReviewedCreateWithRowSecurityRefusesOverAStoppedRunOnADroppedTable`);
+`admitCreatePartition` for a `CREATE TABLE ... PARTITION OF`, in the run and, as
+`AdmitCreatePartition`, in its dry run, over a run stopped on a table of the new partition's
+name (`TestRunRefusesToCreateAPartitionOverAStoppedCopySwapRun`); and `AdmitStoppedRun`,
 `AdmitPlanStoppedRun`, and `AdmitRowSecurityStoppedRun` in the dry runs, which end in the
 refusal the apply gives, beside `ResumesStoppedRun`, which reads the same row to plan the resume
-of the stopped statement and runs nothing. The row security executors read no row themselves: a host reaches them
+of the stopped statement and runs nothing, in the imperative dry run and for the first
+statement of the desired-state dry run's plan. The row security executors read no row themselves: a host reaches them
 through the migrate doors. `ALTER TYPE ... ADD VALUE` is exempt: it locks no table and changes
 nothing in a table's model; and so is a reviewed plan's blocking drop of a partitioned table's
 index, since no copy-and-swap run can stop on a partitioned table.
@@ -1509,7 +1609,11 @@ it missed. A row neither kind writes — a slot or a publication named alone, or
 (refuses-a-row-that-names-a-slot, refuses-a-row-that-names-a-slot-without-a-publication,
 refuses-a-row-in-a-decoding-phase, refuses-the-other-kind-of-runs-row tests, and the front
 door's stopped-mid-copy tests, which hold that a run of the other mode is told the flag and
-`pg-sprite discard` rather than an engine fault).
+`pg-sprite discard` rather than an engine fault). The dry runs forecast the refusal: the
+imperative one in `AdmitCopySwapPreflight`, and the desired-state one in
+`AdmitPlanStoppedRun`, for a plan whose first statement would resume a run that blocked the
+table's writes, which desired-state execution, taking no `--block-writes`, cannot resume
+(`TestMigrateDesiredDryRunRefusesTheResumeOfARunThatBlockedWrites`).
 *Source:* [low-level-design § Postgres-specific risks](low-level-design.md#postgres-specific-risks-to-design-around).
 
 ### ST-4 — Slot loss is a modeled state transition, not a crash
@@ -1696,7 +1800,11 @@ build runs as and an engine role's own grant does not cover, refused as a `Privi
 naming the owner and the `GRANT` and pinned by
 `TestCheckCopySwapRefusesAnOwnerWithoutSchemaAccess` and
 `TestCopyAndSwapRefusesAnOwnerThatCannotCreateInTheSchema`; then `wal_level`, the derived
-slot name's availability, slot and WAL-sender headroom,
+slot name's availability, slot and WAL-sender headroom — no free slot asked of a resume
+whose own slot `MeasureResumeHeld` finds standing (`CopySwapHeld.Slot`), since a clean
+resume reopens its stream on that slot and a reconcile drops it before creating the
+replacement, pinned by `TestRefuseCopySwapEnvironmentAsksNoFreeSlotOfAResumeHoldingItsOwn`
+and `TestRunCopySwapResumeWithEverySlotInUseReusesItsOwnSlot` —
 caller-measured disk headroom against the shadow copy's requirement plus, for a run that
 decodes WAL, the slot lag ceiling, each less what `pkg/schemachange` `MeasureResumeHeld`
 reads from the server that a resumed run already holds of it, and nothing for a run that
@@ -1824,7 +1932,13 @@ under the tree's lock, before that statement, it proves the parent's name still 
 table it resolved and that every leaf has exactly one constraint of the requested key, not
 deferrable and attached to nothing, which is the constraint and index its leaf step recorded
 (`TestAddPartitionedKeyParentStepFailsClosed`,
-`TestAddPartitionedKeyParentStepRefusesChangesSinceTheLeafSteps`). The leaf step of an online partitioned
+`TestAddPartitionedKeyParentStepRefusesChangesSinceTheLeafSteps`). A sub-partitioned partition's
+step proves the same of the partitions directly under it, and proves under its lock that the
+partition is still the one listed, under its name and its parent. Every step below the parent
+first locks and proves each partitioned partition above its own, from the top down, with the
+lock that excludes a detach, so a partition detached from the target since the listing refuses
+the step before it changes anything (`lockSubPartition`, `lockAndProveNode`;
+`TestAddPartitionedKeyRefusesAStepWhoseAncestorWasDetached`). The leaf step of an online partitioned
 `FOREIGN KEY` (`ensureLeafForeignKey`, unexported) locks the leaf `SHARE UPDATE EXCLUSIVE` in the
 transaction of its `ADD` and of its `VALIDATE`, proves the leaf in the tree, and decides again from
 the leaf's foreign keys before each statement and after it: the leaf has exactly one foreign key
@@ -1832,7 +1946,9 @@ of the requested definition, on the referenced table's OID the build resolved, a
 which is the one the step decided on (`TestEnsureLeafForeignKeyFindsOneThatLandsAfterTheRead`,
 `TestEnsureLeafForeignKeyRefusesASecondThatLandsBeforeTheValidate`). `AddPartitionedForeignKey`
 admits only a named `ADD FOREIGN KEY` on the preflighted partitioned table and renders every
-statement from the admitted columns, referenced table and columns, and rules alone; each leaf
+statement from the admitted columns, referenced table and columns, and rules alone (the
+referenced columns read from the referenced table's primary key under its lock when the statement
+names none, and then left out of every statement as the operator left them out); each leaf
 statement runs under a lock that holds the leaf in the tree, and the `ADD`'s read-back proves the
 referenced table by OID; it refuses a referenced table that is a partition of the target
 (`TestAddPartitionedForeignKeyRefusals/a_referenced_table_that_is_a_partition_of_the_target`);
@@ -1844,7 +1960,10 @@ adopt by — which is the one its leaf step recorded, refusing a leaf changed si
 `partitioned-foreign-key-leaf-changed`, which a rerun gets past; when the change is a foreign key the
 parent could adopt whose `ON DELETE` column list is not the requested one, the rerun refuses it as
 `partitioned-foreign-key-conflict` before any leaf step
-(`TestAddPartitionedForeignKeyParentStepFailsClosed`); the proof and the read-back read every leaf
+(`TestAddPartitionedForeignKeyParentStepFailsClosed`); a sub-partitioned partition's step proves the
+same of the partitions directly under it, and proves under its lock that the partition is still the
+one listed, under its name and its parent (`lockFKSubPartition`;
+`TestAddPartitionedForeignKeySubPartitionChangedAfterItsStep`); the proof and the read-back read every leaf
 in a fixed number of statements, so the statements under the tree's lock do not grow with the
 number of partitions (`TestAddPartitionedForeignKeyParentStepRoundTrips`); a rerun reports the parent's foreign key
 done only when every partition carries one it adopted
@@ -1868,8 +1987,11 @@ step also proves the parent is still a partitioned table before and after it run
 `TestDropAttachProofRefusesANameHeldByAnotherConstraint`). `DropAttachLeftovers`
 (`pkg/executor/attach_leftovers.go`) drops only a `CHECK` the host was shown by `AttachLeftovers`
 for the same statement that a list read under the parent's advisory lock still takes for the
-attach's, through the same drop, and refuses one whose name another constraint now holds
-(`TestDropAttachLeftoversRefusesACheckUnderTheHelpersNameItDidNotAdd`).
+attach's, through the same drop, and refuses one whose name a constraint now holds that the list
+does not take: one that is not a `CHECK`, or, for the helper, a `CHECK` of another expression
+(`TestDropAttachLeftoversRefusesACheckUnderTheHelpersNameItDidNotAdd`). A bound or `DEFAULT`
+partition proof is taken by its reserved name alone, as the flow takes it
+(`TestDropAttachLeftoversTakesACheckUnderTheBoundProofsNameAsTheProof`).
 *Source:* adversarial review of the optimistic front door.
 
 ### ST-8 — A desired schema's statements carry execution order in the proof
@@ -2058,7 +2180,7 @@ Each refusal is a preflight **error with a stated reason** — never a warning, 
   (`plan.RouteDesiredPartitionedKeyBuilds`, gated by `executor.AdmitPartitionedKeyShape`), one it
   does not keeps the planner's steps and is refused, and a key the build's catalog admission
   refuses (a partition key column left out or named under another collation or equality
-  operator than the key's, a sub-partitioned partition) refuses the whole
+  operator than the key's) refuses the whole
   desired plan before its first statement. On PostgreSQL before 18, an unforced lone named
   `ADD FOREIGN KEY` on a partitioned parent through `migrate --alter` is not refused either: it runs as the partitioned foreign key
   build (each partition's foreign key added `NOT VALID` and validated, then the parent's
@@ -2069,7 +2191,9 @@ Each refusal is a preflight **error with a stated reason** — never a warning, 
   not admit keeps the `NOT VALID` plan and is refused. `migrate --alter` reads the kind of the index a single-index `DROP INDEX` names and
   refuses a partitioned index's drop, plain or concurrent, with the same cause, never naming the
   concurrent idiom PostgreSQL rejects for it. The plan keeps a desired-state drop of a
-  partitioned index refused; a desired-state run lifts only that refusal, running the plain
+  partitioned index refused, except the drop of an invalid one the desired file no longer
+  declares, an unfinished build's leftover, which runs as the proven drop of
+  [LK-5](#lk-5--an-index-is-dropped-only-by-proven-identity-under-the-lock-that-excludes-its-builder); a desired-state run lifts only that refusal, running the plain
   `DROP INDEX` under the acknowledgements and pin [RF-12](#rf-12) records. *Enforced:* preflight (`RefusesPartitionedParent`,
   with `RoutesToPartitionedIndexBuild`, `RoutesToPartitionedKeyBuild`, and
   `RoutesToPartitionedForeignKeyBuild` naming the three shapes that are routed instead) and
@@ -2339,7 +2463,7 @@ empty plan carries the advisory and the unchanged fingerprint.
 
 `stop` / `start` / `cutover` / `cancel` are stored durably and reconciled to completion or
 explicit failure; they are never dropped on a crash, and never retried unboundedly without fresh
-operator intent. *Source:* SchemaBot `docs/grpc-control-edge-cases.md`.
+operator intent. *Source:* SchemaBot `docs/design/grpc-control-edge-cases.md`.
 
 ### OC-4 — TOCTOU discipline on all async state
 
@@ -2353,7 +2477,7 @@ AGENTS.md ("TOCTOU review").
 
 The engine's schema-change identifier is an **opaque external ID** to any orchestrator; the
 orchestrator's user-facing identifier is never routed to the engine. Every engine API takes
-exactly one of them, by name. *Source:* SchemaBot `docs/grpc-control-edge-cases.md`
+exactly one of them, by name. *Source:* SchemaBot `docs/design/grpc-control-edge-cases.md`
 ("Remote apply ID invariant").
 
 ### OC-6 — Shared interfaces stay engine-agnostic
