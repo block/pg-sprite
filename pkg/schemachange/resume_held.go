@@ -135,9 +135,9 @@ func swapCommitted(ctx context.Context, pool *pgxpool.Pool, cp checkpoint.Checkp
 		// the transaction with its session either way.
 		_ = tx.Rollback(context.WithoutCancel(ctx))
 	}()
-	if err := setBudgets(ctx, tx, Options{}); err != nil {
-		return false, err
-	}
+	// The read runs under the pool's session lock_timeout and
+	// statement_timeout, like the preflight's other reads, so a host that
+	// builds its pool with the run's budget bounds it the same way.
 	if err := setSearchPath(ctx, tx, proof.Schema); err != nil {
 		return false, err
 	}
