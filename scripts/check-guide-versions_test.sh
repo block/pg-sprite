@@ -77,6 +77,10 @@ expect "a pre-release of the pinned version does not stand in for it" 1 \
 	"MISSING      supabase/gotrue:v2.197.0: the guide's tested versions do not name Auth 2.197.0" \
 	"$compose" "$(guide_with 2.197.0-rc1)"
 
+expect "a pre-release written without a hyphen does not stand in for it" 1 \
+	"MISSING      supabase/gotrue:v2.197.0: the guide's tested versions do not name Auth 2.197.0" \
+	"$compose" "$(guide_with 2.197.0rc1)"
+
 expect "a build of the pinned version does not stand in for it" 1 \
 	"MISSING      supabase/gotrue:v2.197.0: the guide's tested versions do not name Auth 2.197.0" \
 	"$compose" "$(guide_with 2.197.0+build5)"
@@ -161,7 +165,7 @@ expect "another image's mention of the same version does not stand in for it" 1 
 A local \`supabase/postgres:17.6.1.136\` database. Auth 2.197.0 and Realtime 2.153.6 were tested."
 
 expect "an image with no short name cannot be checked" 2 \
-	"UNCHECKED    acme/widget:1.2.3: acme/widget has no name in short_name for the guide to write before its version" \
+	"UNCHECKED    acme/widget:1.2.3: acme/widget has no name in short_name in scripts/check-guide-versions.sh for the guide to write before its version" \
 	"$compose  widget:
     image: acme/widget:1.2.3@$D1
 " "$(guide_with 2.197.0)"
@@ -176,6 +180,24 @@ expect "a major-only tag cannot be checked" 2 \
 	"UNCHECKED    postgrest/postgrest:v14: tag v14 is not a dotted numeric version the guide can name" \
 	"$compose  rest:
     image: postgrest/postgrest:v14@$D1
+" "$(guide_with 2.197.0)"
+
+expect "a name that ends another word does not count" 1 \
+	"MISSING      supabase/gotrue:v2.197.0: the guide's tested versions do not name Auth 2.197.0" \
+	"$compose" "# Guide
+
+## What works today
+
+A local \`supabase/postgres:17.6.1.136\` database. OAuth 2.197.0 was tested."
+
+expect "a stale postgres version fails even though Auth is current" 1 \
+	"MISSING      supabase/postgres:17.6.1.137: the guide's tested versions do not name supabase/postgres:17.6.1.137" \
+	"${compose/17.6.1.136/17.6.1.137}" "$(guide_with 2.197.0)"
+
+expect "a missing version wins over an image that cannot be checked" 1 \
+	"MISSING      supabase/gotrue:v2.198.0: the guide's tested versions do not name Auth 2.198.0" \
+	"$compose_bumped  widget:
+    image: acme/widget:1.2.3@$D1
 " "$(guide_with 2.197.0)"
 
 expect "an image line the check cannot read is reported, not skipped" 2 "" \

@@ -22,7 +22,9 @@
 # means the check could not run or is incomplete: a file is missing, the
 # paragraph is not found, there are no pins, an `image:` line is not a pin the
 # check can read, an image has no name in short_name, or a tag is not a dotted
-# numeric version (`latest`, `14`), which no sentence can name unambiguously.
+# numeric version. `latest` and `14` cannot be named unambiguously; a suffixed
+# tag such as `v2.197.0-rc1` is refused too, so pinning one needs this script
+# changed first.
 #
 # Usage: scripts/check-guide-versions.sh [compose-file] [guide]
 #        (defaults compose/supabase.yml and docs/supabase.md)
@@ -90,7 +92,9 @@ tested_paragraph() {
 # nothing for an image the check does not know. A name ending in `:` is
 # followed directly by the version, as in an image reference; any other is
 # followed by whitespace, as in a sentence. An image added to the compose file
-# needs a name here before the check passes.
+# needs a name here before the check passes, and a fork that checks its own
+# compose file and guide adds its images here. A case statement rather than an
+# associative array keeps the script running on macOS's bash 3.2.
 short_name() {
 	case "$1" in
 	supabase/postgres) echo "supabase/postgres:" ;;
@@ -109,9 +113,9 @@ is_version() {
 
 # names_version reports whether the paragraph holds the version right after
 # the image's name: the name not preceded by a letter, digit, `_`, `.`, `/` or
-# `-`, and the version not followed by a digit, a dot and a digit, or a
-# pre-release or build suffix (`2.197.0-rc1` and `2.197.0+build5` are other
-# releases).
+# `-`, and the version not followed by a letter, digit, `_`, a dot and a digit,
+# or a pre-release or build suffix (`2.197.0rc1`, `2.197.0-rc1` and
+# `2.197.0+build5` are other releases).
 names_version() {
 	local name="$1" version="$2" paragraph="$3"
 	local separator='[[:space:]]+'
@@ -120,7 +124,7 @@ names_version() {
 	fi
 	local escaped_name="${name//./[.]}"
 	local escaped="${version//./[.]}"
-	local word="(^|[^[:alnum:]_./-])${escaped_name}${separator}${escaped}([^0-9.+-]|[.]([^0-9]|$)|$)"
+	local word="(^|[^[:alnum:]_./-])${escaped_name}${separator}${escaped}([^[:alnum:]_.+-]|[.]([^0-9]|$)|$)"
 	[[ "$paragraph" =~ $word ]]
 }
 
@@ -159,7 +163,7 @@ while IFS= read -r line || [ -n "$line" ]; do
 	image="${ref%:*}"
 	short=$(short_name "$image")
 	if [ -z "$short" ]; then
-		unchecked+=("$ref: $image has no name in short_name for the guide to write before its version")
+		unchecked+=("$ref: $image has no name in short_name in scripts/check-guide-versions.sh for the guide to write before its version")
 		continue
 	fi
 	if ! is_version "$version"; then

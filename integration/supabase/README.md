@@ -106,10 +106,12 @@ Handle unrelated upgrades in a separate follow-up. When making an upgrade:
    `make check-image-pins`) confirms, offline, that the first paragraph under
    the "What works today" heading names each pinned tag's version (a leading
    `v` dropped) right after the image's name, as in `Realtime 2.153.6`, and
-   fails naming any pin it does not. Keep the versions in that first paragraph
+   fails naming any pin it does not. The database image is the exception: it
+   is written as its image reference, `supabase/postgres:17.6.1.136`. Keep the versions in that first paragraph
    and the heading as written: the check reads nothing else. A new image needs
-   a name in the script's `short_name`, and a tag that is not a dotted numeric
-   version (`latest`) cannot be checked; both exit 2
+   a name in `short_name` in `scripts/check-guide-versions.sh`, and a tag that
+   is not a dotted numeric version (`latest`, or a suffixed tag such as
+   `v2.197.0-rc1`) cannot be checked without changing the script; both exit 2
 
 This check is triggered by agent work, not a scheduled update bot. Fresh CI
 runners pull the pinned images on each run, which also exposes unavailable pins,
