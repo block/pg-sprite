@@ -32,19 +32,29 @@ type CreateSetTable struct {
 	Desired statement.DesiredSchema
 }
 
+// CreateSetAlter is a change a create set makes to a table the target
+// already holds: the proof that the table passed preflight and the
+// ALTER TABLE that adds columns of the set's enum types to it.
+type CreateSetAlter struct {
+	Table     preflight.PreflightedTable
+	Statement statement.Statement
+}
+
 // CreateSet is every new enum type and table one change creates in one
-// schema. Role proves the session can create in that schema; every proof in
-// the set must be minted for the same schema.
+// schema, and the columns of those types the change adds to tables the
+// target already holds. Role proves the session can create in that schema;
+// every proof in the set must be minted for the same schema.
 type CreateSet struct {
 	Role   preflight.CreationRole
 	Types  []CreateSetType
 	Tables []CreateSetTable
+	Alters []CreateSetAlter
 }
 
 // CreateSetReport lists the statements a committed create set ran, in the
 // order it ran them: the enum types, then each table's statements, with the
 // tables ordered so each is created after the tables its foreign keys
-// reference.
+// reference, then the changes to live tables.
 type CreateSetReport struct {
 	Statements []string
 }
@@ -79,14 +89,25 @@ var ErrEmptyCreateSet = errors.New("the create set creates nothing")
 // ones.
 var ErrCreateSetPlanChanged = errors.New("create set SQL differs from the reviewed plan")
 
+// ErrCreateSetAlter is returned for a create set whose change to a live table
+// is not one it can run in the set's transaction: a statement other than an
+// ALTER TABLE in the set's schema that only adds columns, at least one of them
+// of a type the set creates, with no constraint, generated value, or default
+// that is not a constant, and no NOT NULL without a default. Anything more
+// would scan or rewrite the table, or build an index, while the set holds its
+// lock, and belongs in a step of its own. A set that creates no type alters
+// nothing.
+var ErrCreateSetAlter = errors.New("a create set alters a live table only to add plain columns of the types it creates")
+
 // ErrCreateSetRowTypeColumn is returned for a create set where a column is
 // declared with the row type of another table of the set. Which type the
 // column gets would depend on the order the tables run in: before that table
 // exists the name can resolve to another type on the search path.
 var ErrCreateSetRowTypeColumn = errors.New("a column of the create set has the row type of another table of the set")
 
-// ExecuteCreateSet creates every enum type and table in set in one
-// transaction, so the change either creates all of them or none. A failure
+// ExecuteCreateSet creates every enum type and table in set, and adds the
+// set's columns to live tables, in one transaction, so the change either
+// makes all of them or none. A failure
 // anywhere, including a name an occupant took after the probe, rolls the
 // whole set back, and a fresh plan sees the schema as it was.
 //
@@ -100,7 +121,11 @@ var ErrCreateSetRowTypeColumn = errors.New("a column of the create set has the r
 // live table takes SHARE ROW EXCLUSIVE on that table and holds it until the
 // commit, so the tables that reference live tables, and those that depend on
 // them, run after every other table, and each attempt first waits out the
-// live tables' long-lived writers, as a stepwise create does.
+// live tables' long-lived writers, as a stepwise create does. The changes to
+// live tables run last, as the session's own role rather than the creation
+// role, each bound to its table's preflight proof and admitted as
+// ErrCreateSetAlter describes. Adding a column takes ACCESS EXCLUSIVE, so
+// each attempt also waits out those tables' long-lived readers and writers.
 //
 // Once every statement has run, the transaction reads every new object back:
 // each type is an enum with the file's labels, each table owns every
@@ -165,6 +190,13 @@ type CreateSetPlan struct {
 // planner shows this sequence for review and passes it to
 // ExecuteReviewedCreateSet, so the reviewed order is the order the set runs.
 func PlanCreateSet(schema string, types []statement.Statement, tables []statement.DesiredSchema) (CreateSetPlan, error) {
+	return PlanCreateSetWithAlters(schema, types, tables, nil)
+}
+
+// PlanCreateSetWithAlters is PlanCreateSet for a set that also adds columns
+// of its types to live tables: alters run after every table, in the order
+// given, and each is admitted as ErrCreateSetAlter describes.
+func PlanCreateSetWithAlters(schema string, types []statement.Statement, tables []statement.DesiredSchema, alters []statement.Statement) (CreateSetPlan, error) {
 	if schema == "" {
 		return CreateSetPlan{}, errors.New("plan a create set: no schema")
 	}
@@ -185,7 +217,12 @@ func PlanCreateSet(schema string, types []statement.Statement, tables []statemen
 	if err := refuseCreateSetRowTypeColumns(schema, runs); err != nil {
 		return CreateSetPlan{}, err
 	}
-	plan := CreateSetPlan{Statements: createSetStatements(types, runs)}
+	for _, alter := range alters {
+		if err := admitCreateSetAlter(schema, names, runs, alter); err != nil {
+			return CreateSetPlan{}, err
+		}
+	}
+	plan := CreateSetPlan{Statements: createSetStatements(types, runs, alters)}
 	for _, run := range runs {
 		plan.Tables = append(plan.Tables, run.desired.Table())
 	}
@@ -212,7 +249,7 @@ type createSetRun struct {
 // createSetStatementCount is how many statements set runs: one per type and
 // every statement of each table's desired file.
 func createSetStatementCount(set CreateSet) int {
-	total := len(set.Types)
+	total := len(set.Types) + len(set.Alters)
 	for _, table := range set.Tables {
 		total += len(table.Desired.Statements())
 	}
@@ -261,9 +298,13 @@ func executeCreateSet(ctx context.Context, pool *pgxpool.Pool, set CreateSet, b 
 	if err := refuseCreateSetRowTypeColumns(schema, tables); err != nil {
 		return rep, err
 	}
+	alters, err := admitCreateSetAlters(schema, createSetTypeNames(set.Types), tables, set.Alters)
+	if err != nil {
+		return rep, err
+	}
 	// A reviewed set compares the complete ordered sequence before any DDL.
 	if run.bound {
-		if planned := createSetStatements(createSetTypeStatements(set.Types), tables); !slices.Equal(run.reviewed, planned) {
+		if planned := createSetStatements(createSetTypeStatements(set.Types), tables, alters); !slices.Equal(run.reviewed, planned) {
 			return rep, fmt.Errorf("review the create set for %s: %w", createSetName(schema, set.Types, tables), ErrCreateSetPlanChanged)
 		}
 	}
@@ -281,8 +322,8 @@ func executeCreateSet(ctx context.Context, pool *pgxpool.Pool, set CreateSet, b 
 			return rep, fmt.Errorf("verify the names %s claims are absent: %w", qualifiedName(schema, table.absent.Table()), err)
 		}
 	}
-	referenced := createSetLiveReferences(tables)
-	total := len(set.Types)
+	referenced := createSetLiveReferences(tables, alters)
+	total := len(set.Types) + len(alters)
 	for _, table := range tables {
 		total += len(table.steps)
 	}
@@ -295,7 +336,7 @@ func executeCreateSet(ctx context.Context, pool *pgxpool.Pool, set CreateSet, b 
 		if err := awaitLockQueue(ctx, pool, referenced, retry.HolderWait, systemHolderWaitClock(), trackerHolderWaitReport(tracker)); err != nil {
 			return fmt.Errorf("wait for the tables the create set references: %w", err)
 		}
-		statements, err := runCreateSet(ctx, pool, set.Role, set.Types, tables, total, b, tracker, run.preview)
+		statements, err := runCreateSet(ctx, pool, set.Role, set.Types, tables, alters, total, b, tracker, run.preview)
 		if err != nil {
 			return err
 		}
@@ -486,7 +527,7 @@ func createSetName(schema string, types []CreateSetType, tables []createSetTable
 }
 
 // createSetStatements is every statement the set runs, in run order.
-func createSetStatements(types []statement.Statement, tables []createSetTableRun) []string {
+func createSetStatements(types []statement.Statement, tables []createSetTableRun, alters []statement.Statement) []string {
 	var planned []string
 	for _, typ := range types {
 		planned = append(planned, typ.SQL())
@@ -496,7 +537,77 @@ func createSetStatements(types []statement.Statement, tables []createSetTableRun
 			planned = append(planned, step.SQL())
 		}
 	}
+	for _, alter := range alters {
+		planned = append(planned, alter.SQL())
+	}
 	return planned
+}
+
+// admitCreateSetAlters checks each change the set makes to a live table
+// against the table's preflight proof and admits it as ErrCreateSetAlter
+// describes, returning the statements in run order.
+func admitCreateSetAlters(schema string, types []string, tables []createSetTableRun, alters []CreateSetAlter) ([]statement.Statement, error) {
+	admitted := make([]statement.Statement, 0, len(alters))
+	for _, alter := range alters {
+		pt, st := alter.Table, alter.Statement
+		// INV: ST-7 — the statement runs only against the table its
+		// preflight proof verified, in the schema the creation role was
+		// verified in; a zero proof names no schema and is refused.
+		if pt.Schema() != schema || st.Schema() != pt.Schema() || st.Table() != pt.Table() {
+			return nil, fmt.Errorf("%w: ST-7: statement targets %q but preflight verified %q",
+				ErrInvariantViolation, qualifiedName(st.Schema(), st.Table()), qualifiedName(pt.Schema(), pt.Table()))
+		}
+		if err := admitCreateSetAlter(schema, types, tables, st); err != nil {
+			return nil, err
+		}
+		admitted = append(admitted, st)
+	}
+	return admitted, nil
+}
+
+// admitCreateSetAlter checks that st is a change a create set can make to a
+// live table in schema, as ErrCreateSetAlter describes: an ALTER TABLE that
+// only adds plain columns, at least one of them of one of types.
+func admitCreateSetAlter(schema string, types []string, tables []createSetTableRun, st statement.Statement) error {
+	target := qualifiedName(st.Schema(), st.Table())
+	if st.Kind() != statement.KindAlterTable || st.Table() == "" {
+		return fmt.Errorf("%w: %q is not an ALTER TABLE", ErrCreateSetAlter, st.SQL())
+	}
+	if st.Schema() != schema {
+		return fmt.Errorf("%w: %q alters %s, outside the set's schema %q", ErrCreateSetAlter, st.SQL(), target, schema)
+	}
+	for _, table := range tables {
+		if table.desired.Table() == st.Table() {
+			return fmt.Errorf("%w: %q alters %s, which the set creates", ErrCreateSetAlter, st.SQL(), target)
+		}
+	}
+	ops, err := statement.ParseOps(st.SQL())
+	if err != nil {
+		return fmt.Errorf("read the change %q makes to %s: %w", st.SQL(), target, err)
+	}
+	usesSetType := false
+	for _, op := range ops {
+		if op.Kind != statement.OpAddColumn {
+			return fmt.Errorf("%w: %q does more than add columns to %s", ErrCreateSetAlter, st.SQL(), target)
+		}
+		switch {
+		case op.GeneratedStored:
+			return fmt.Errorf("%w: %q adds the generated column %q", ErrCreateSetAlter, st.SQL(), op.Column)
+		case len(op.InlineConstraints) > 0:
+			return fmt.Errorf("%w: %q adds the column %q with a constraint", ErrCreateSetAlter, st.SQL(), op.Column)
+		case op.Default == statement.DefaultExpression:
+			return fmt.Errorf("%w: %q adds the column %q with a default that is not a constant", ErrCreateSetAlter, st.SQL(), op.Column)
+		case op.DeclaresNotNull && op.Default == statement.DefaultNone:
+			return fmt.Errorf("%w: %q adds the NOT NULL column %q with no default", ErrCreateSetAlter, st.SQL(), op.Column)
+		}
+		if (op.NewTypeSchema == "" || op.NewTypeSchema == schema) && slices.Contains(types, op.NewType) {
+			usesSetType = true
+		}
+	}
+	if !usesSetType {
+		return fmt.Errorf("%w: %q adds no column of a type the set creates", ErrCreateSetAlter, st.SQL())
+	}
+	return nil
 }
 
 // createSetTypeNames lists the names of a set's types, in order.
@@ -575,7 +686,7 @@ func refuseCreateSetRowTypeColumns(schema string, tables []createSetTableRun) er
 
 // createSetLiveReferences lists, once each, the tables outside the set that
 // the set's foreign keys reference.
-func createSetLiveReferences(tables []createSetTableRun) []lockedTable {
+func createSetLiveReferences(tables []createSetTableRun, alters []statement.Statement) []lockedTable {
 	var referenced []lockedTable
 	for _, table := range tables {
 		for _, ref := range table.live {
@@ -584,13 +695,25 @@ func createSetLiveReferences(tables []createSetTableRun) []lockedTable {
 			}
 		}
 	}
+	// Adding a column takes ACCESS EXCLUSIVE on the table and its
+	// descendants, which conflicts with every read and write, so an altered
+	// table's entry replaces the writers-only entry a foreign key gave it.
+	for _, alter := range alters {
+		altered := lockedTable{schema: alter.Schema(), table: alter.Table(), descendants: true, modes: readAndWriteLockModes()}
+		i := slices.IndexFunc(referenced, func(t lockedTable) bool { return t.schema == altered.schema && t.table == altered.table })
+		if i < 0 {
+			referenced = append(referenced, altered)
+			continue
+		}
+		referenced[i] = altered
+	}
 	return referenced
 }
 
 // runCreateSet is one attempt: it runs the set in one transaction, verifies
 // every new object, and commits, or rolls back for a preview. It returns the
 // statements it ran in order.
-func runCreateSet(ctx context.Context, pool *pgxpool.Pool, cr preflight.CreationRole, types []CreateSetType, tables []createSetTableRun, total int, b Budget, tracker *progress.Tracker, preview bool) ([]string, error) {
+func runCreateSet(ctx context.Context, pool *pgxpool.Pool, cr preflight.CreationRole, types []CreateSetType, tables []createSetTableRun, alters []statement.Statement, total int, b Budget, tracker *progress.Tracker, preview bool) ([]string, error) {
 	tx, err := pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
 	if err != nil {
 		return nil, fmt.Errorf("begin create set: %w", err)
@@ -658,6 +781,26 @@ func runCreateSet(ctx context.Context, pool *pgxpool.Pool, cr preflight.Creation
 			if err := run(step); err != nil {
 				return nil, err
 			}
+		}
+	}
+	if len(alters) > 0 {
+		// A live table is altered as the session's own role, as a native
+		// step alters it: the creation role owns what the set creates, not
+		// the tables the target already holds.
+		if cr.SetsRole() {
+			if _, err := tx.Exec(ctx, "SET LOCAL ROLE NONE"); err != nil {
+				return nil, fmt.Errorf("reset the role to alter the create set's live tables: %w", err)
+			}
+		}
+		// The statements resolve names as a native attempt does: the
+		// schema, then public.
+		if _, err := tx.Exec(ctx, dbconn.LocalSearchPath(AttemptSearchPath(schema, nil)...)); err != nil {
+			return nil, fmt.Errorf("set the search path to alter the create set's live tables: %w", err)
+		}
+	}
+	for _, alter := range alters {
+		if err := run(alter); err != nil {
+			return nil, err
 		}
 	}
 	// Every object is read back after the set's last statement, so a change
