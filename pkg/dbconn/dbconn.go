@@ -71,6 +71,10 @@ type Config struct {
 	// an sslmode that needs no roots, and a URL with no sslmode that lists an
 	// RDS/Aurora endpoint beside another host refuses with
 	// ErrMixedRDSAndOtherHosts.
+	//
+	// pgx reads the sslcert / sslkey files again for every TLS handshake, so
+	// they must stay readable for as long as the pool opens connections; a
+	// rotated certificate is picked up by the next connection.
 	CACertPath string
 
 	// ApplicationName is the application_name every session reports, and so
@@ -118,7 +122,10 @@ type Config struct {
 	Logger *slog.Logger
 	// BeforeConnect, when set, can mutate each new connection's config just
 	// before dialing — the hook for short-lived credentials such as RDS IAM
-	// authentication tokens.
+	// authentication tokens. A hook that changes TLS edits the TLSConfig it
+	// is given in place: pgx ties the sslcert / sslkey certificate to that
+	// config, so replacing it, even with its own Clone, connects without the
+	// certificate.
 	BeforeConnect func(context.Context, *pgx.ConnConfig) error
 }
 
@@ -243,6 +250,22 @@ func ServerMajor(ctx context.Context, pool *pgxpool.Pool) (int, error) {
 		return 0, fmt.Errorf("read server major version: %w", err)
 	}
 	return num / 10000, nil
+}
+
+// ServerVersionAndMajor reads the connected server's server_version setting
+// and its numeric major version in one round trip, for a caller that needs
+// both: the version a report names and the major its rules turn on.
+//
+// INV: CO-9 — as ServerVersion and ServerMajor.
+func ServerVersionAndMajor(ctx context.Context, pool *pgxpool.Pool) (string, int, error) {
+	var (
+		v   string
+		num int
+	)
+	if err := pool.QueryRow(ctx, "SELECT pg_catalog.current_setting('server_version'), pg_catalog.current_setting('server_version_num')::int").Scan(&v, &num); err != nil {
+		return "", 0, fmt.Errorf("read server_version and server_version_num: %w", err)
+	}
+	return v, num / 10000, nil
 }
 
 // IndexBuildProgress is one server observation of a concurrent index build.

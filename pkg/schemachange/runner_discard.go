@@ -95,10 +95,20 @@ func (d Discarded) Nothing() bool {
 //     and no error.
 //
 // The shadow drop and the write fence removal each take ACCESS EXCLUSIVE
-// on their relation under RunOptions.Shadow's lock timeout, so a reader or
-// writer holding the table past it stops the discard with the server's
-// lock_timeout error (SQLSTATE 55P03) wrapped in the returned error,
-// beside what was dropped before it; a second Discard finishes the job.
+// on their relation under RunOptions.Shadow's lock timeout. The fence
+// removal first waits outside the lock queue, for at most that lock
+// timeout, while a reader or writer holds the source, as each cutover
+// attempt does, so the lock is never requested while a holder the wait
+// saw still holds the table, and the application's queries do not queue
+// behind the request: a holder that outlasts the wait stops the discard,
+// before the fence's lock is requested, with the
+// *executor.LingeringHolderError naming it (executor.OutcomeCode reports
+// budget-lock-exceeded), beside the shadow already dropped, and the fence
+// and the row stand. The shadow drop locks the shadow alone, which no
+// application reads, so it requests its lock at once, and a session
+// holding the shadow past the lock timeout stops the discard with the
+// server's lock_timeout error (SQLSTATE 55P03) and nothing dropped. Either
+// way a second Discard finishes the job once the holder is gone.
 //
 // A slot is dropped over a replication connection, so a discard that
 // finds one refuses a shape whose privilege proof did not verify
@@ -231,7 +241,7 @@ func (r *Runner) discardStoppedRun(ctx context.Context, pool *pgxpool.Pool, lock
 			return discarded, err
 		}
 	}
-	done, err := r.discardRecorded(ctx, pool, lock, shape, cp)
+	done, err := r.discardRecorded(ctx, pool, lock, shape, cp, r.removeFenceOutsideQueue)
 	if done.shadow && found.shadow {
 		discarded.Shadow = ShadowName(shape.Schema(), shape.Table())
 	}
@@ -270,7 +280,7 @@ func (r *Runner) discardLeftovers(ctx context.Context, pool *pgxpool.Pool, lock 
 		discarded.Shadow = ShadowName(shape.Schema(), shape.Table())
 	}
 	if found.fence {
-		if err := dropWriteFenceOf(ctx, pool, lock, shape, r.opts.Shadow); err != nil {
+		if err := r.removeFenceOutsideQueue(ctx, pool, lock, shape); err != nil {
 			return discarded, err
 		}
 		discarded.WriteFence = true

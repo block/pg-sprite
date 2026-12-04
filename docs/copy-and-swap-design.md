@@ -689,6 +689,13 @@ reads of `pg_locks` 200 ms apart, and a transaction seen holding `ACCESS SHARE`,
   `ErrLockRetriesExhausted` (through `*LockRetriesExhaustedError`) wraps the last holder's error. This covers a quiesced run, a caller
   of `Cutover`, and a holder that arrives after a live run's capture ended.
 
+`Runner.Discard` makes the same wait, as one attempt does, before it takes a quiesced run's write
+fence off the source: `DROP TRIGGER` takes `ACCESS EXCLUSIVE` on the source, so the discard waits
+for at most its `lock_timeout`, and a holder that outlasts that stops the discard with
+`executor.LingeringHolderError` before the lock is requested, the shadow already dropped and the
+fence and the row standing for a second discard. The discard's shadow drop does not wait: `DROP
+TABLE` on the shadow locks the shadow, its indexes, and its TOAST table and nothing of the source's.
+
 While a run waits, its tracker carries `detail.lock_holder_wait` naming the holder's backend.
 
 **The budget is the operator's.** `LockAttempts` (1 to `schemachange.MaxLockAttempts`, 10;

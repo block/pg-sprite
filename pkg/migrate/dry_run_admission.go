@@ -282,29 +282,19 @@ func AdmitPartitionedKeyRequest(st statement.Statement, schema string, steps []s
 // AdmitPartitionedKeyCatalog is the catalog half of the partitioned key
 // build's admission, for a statement [AdmitPartitionedKeyRequest] admitted,
 // read from the live catalog on pool: a key that does not include every
-// partition key column of every partitioned table under the target, and a
-// tree with a sub-partitioned partition, are refused as the build refuses
-// them under its table lock before it creates anything. The build's checks of
+// partition key column of every partitioned table under the target is
+// refused as the build refuses it under its table lock before it creates
+// anything. The build's checks of
 // the parent (a constraint in the way, a nullable primary key column) are not
 // part of it, so a dry run does not claim them. The verdict, the boolean, and
 // the error mean what they mean for [AdmitRoutedSteps].
 func AdmitPartitionedKeyCatalog(ctx context.Context, pool *pgxpool.Pool, st statement.Statement, schema string, steps []string) (verdict.Verdict, bool, error) {
-	return admitRoutedAs(st, schema, steps, func(steps []string) error {
+	return admitRouted(st, schema, steps, func(steps []string) error {
 		if len(steps) != 1 {
 			return fmt.Errorf("%w: the partitioned key build runs one statement, got %d", executor.ErrInvariantViolation, len(steps))
 		}
 		return executor.AdmitPartitionedKey(ctx, pool, steps[0])
-	}, partitionedKeyCatalogRefusal)
-}
-
-// partitionedKeyCatalogRefusal classifies a refusal of the partitioned key
-// build's catalog admission: the partition key check is an admission
-// refusal, and the sub-partitioned tree is the build's own catalog refusal.
-func partitionedKeyCatalogRefusal(err error) (verdict.Refusal, bool) {
-	if r, ok := admissionRefusal(err); ok {
-		return r, true
-	}
-	return partitionedKeyRefusal(err)
+	})
 }
 
 // admitRouted qualifies the steps of an unqualified st and applies admit to
