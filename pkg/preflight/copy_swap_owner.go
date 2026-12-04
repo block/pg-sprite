@@ -18,10 +18,14 @@ const (
 	ownerDropHint  = "copy-and-swap drops the shadow table, or the retained source of a committed swap, as the table's owner, so the owner needs USAGE on the schema itself; a grant to the engine role does not cover it"
 )
 
-// CheckCopySwapOwnerUsage verifies that the table's owner holds USAGE on
-// the table's schema, and nothing more: what a discard of a stopped run
+// CheckCopySwapOwnerUsage verifies that owner, the owner of schema.table,
+// holds USAGE on schema, and nothing more: what a discard of a stopped run
 // needs, since it drops the shadow as the owner and creates nothing
-// (package schemachange's Runner.Discard calls it before it drops one).
+// (package schemachange's Runner.Discard calls it with the table's shape
+// proof, and Runner.DiscardGone with the owner and schema a dropped
+// table's checkpoint row records, before either drops a shadow). The
+// arguments are names, not a proof, because a dropped table has no shape
+// to prove; an empty one is an error wrapping ErrCopySwapProofMismatch.
 // DROP TABLE names the shadow through its schema, which needs USAGE there
 // even for the relation's owner. A missing USAGE is a *PrivilegeError
 // naming the owner and the grant that satisfies it, as
@@ -29,11 +33,11 @@ const (
 // catalog no longer has is an error naming which one, fail-closed. The
 // read is pg_catalog-qualified, so it does not depend on the pool's
 // search_path, and it writes nothing.
-func CheckCopySwapOwnerUsage(ctx context.Context, pool *pgxpool.Pool, shape CopySwapShape) error {
-	if shape.zero() {
-		return fmt.Errorf("%w: zero copy-and-swap shape", ErrCopySwapProofMismatch)
+func CheckCopySwapOwnerUsage(ctx context.Context, pool *pgxpool.Pool, owner, schema, table string) error {
+	if owner == "" || schema == "" || table == "" {
+		return fmt.Errorf("%w: the owner, schema, and table to check must all be named", ErrCopySwapProofMismatch)
 	}
-	return checkCopySwapOwnerSchema(ctx, pool, shape, false)
+	return checkCopySwapOwnerSchema(ctx, pool, owner, schema, table, false)
 }
 
 // checkCopySwapOwnerSchema verifies that the table's owner, the role the
@@ -49,7 +53,7 @@ func CheckCopySwapOwnerUsage(ctx context.Context, pool *pgxpool.Pool, shape Copy
 // server. A missing privilege is a *PrivilegeError naming the owner and
 // the grant that satisfies it; an owner or schema the catalog no longer
 // has is an error naming which one, fail-closed.
-func checkCopySwapOwnerSchema(ctx context.Context, pool *pgxpool.Pool, shape CopySwapShape, needCreate bool) error {
+func checkCopySwapOwnerSchema(ctx context.Context, pool *pgxpool.Pool, owner, schema, table string, needCreate bool) error {
 	// INV: CO-9 — pg_catalog-qualified like every privilege probe.
 	const q = `
 		SELECT pg_catalog.has_schema_privilege(r.oid, n.oid, 'USAGE'),
@@ -57,11 +61,10 @@ func checkCopySwapOwnerSchema(ctx context.Context, pool *pgxpool.Pool, shape Cop
 		FROM pg_catalog.pg_roles r, pg_catalog.pg_namespace n
 		WHERE r.rolname OPERATOR(pg_catalog.=) $1
 		  AND n.nspname OPERATOR(pg_catalog.=) $2`
-	owner, schema := shape.OwnerRole(), shape.Schema()
 	var usage, create bool
 	err := pool.QueryRow(ctx, q, owner, schema).Scan(&usage, &create)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return ownerOrSchemaGone(ctx, pool, owner, schema, shape.Table())
+		return ownerOrSchemaGone(ctx, pool, owner, schema, table)
 	}
 	if err != nil {
 		return fmt.Errorf("check owner %s's access to schema %s: %w", owner, schema, err)

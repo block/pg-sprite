@@ -114,7 +114,9 @@ comes from `migrate`, a statement of a desired-state plan, or the library:
 - a discard (`pg-sprite discard`, `Runner.Discard`) that finds a shadow: `USAGE` alone,
   since it drops the shadow as the owner and builds nothing. `Runner.Discard` checks it
   (`preflight.CheckCopySwapOwnerUsage`) before it drops anything, so the shadow, the
-  slot or fence, and the row all stand after the refusal. A discard that finds no shadow
+  slot or fence, and the row all stand after the refusal. `Runner.DiscardGone`, the
+  discard of a run whose table was dropped, makes the same check for the owner its
+  checkpoint row records. A discard that finds no shadow
   asks the owner for nothing.
 
 Copy-and-swap uses the empty shadow plus the transaction-scoped `pkg/schemadiff` scratch schema

@@ -81,3 +81,52 @@ func TestRunnerDiscardRefusesAnOwnerWithoutSchemaUsageBeforeDroppingAnything(t *
 	}, discarded)
 	assert.Equal(t, leftoverState{}, readLeftovers(t, f.pool, shape))
 }
+
+// The discard of a run whose table was dropped after it stopped drops the
+// shadow as the owner its row records, and needs that owner's USAGE on
+// the schema as a discard of a table that stands does. A quiesced run on
+// a table an ordinary role owns stops in verifying; then
+//
+//	DROP TABLE orders CASCADE
+//	REVOKE USAGE ON SCHEMA <schema> FROM <owner>
+//
+// The discard is refused before anything is dropped, granting USAGE
+// alone; the shadow and the row stand. Once the owner holds USAGE again,
+// the discard drops both.
+func TestRunnerDiscardGoneRefusesAnOwnerWithoutSchemaUsageBeforeDroppingAnything(t *testing.T) {
+	sf, role := newShadowFixtureWithRole(t)
+	store, err := checkpoint.NewStore(sf.pool, checkpoint.Options{})
+	require.NoError(t, err)
+	f := runnerFixture{shadowFixture: sf, store: store}
+	f.createOrders(t)
+	owner := pgx.Identifier{role}.Sanitize()
+	f.exec(t, `GRANT USAGE, CREATE ON SCHEMA %s TO `+owner)
+	f.exec(t, `ALTER TABLE %s.orders OWNER TO `+owner)
+	f.exec(t, `ALTER STATISTICS %s.orders_qty_sku_stat OWNER TO `+owner)
+	_, err = f.run(t, "orders", restartAlter, schemachange.RunOptions{AfterCheckpoint: (&stopAfter{phase: checkpoint.PhaseVerifying}).hook})
+	require.ErrorIs(t, err, errStopHere)
+	f.exec(t, `DROP TABLE %s.orders CASCADE`)
+	gone := proveGone(t, f.pool, f.schema, "orders", false)
+	stopped := leftoverState{Shadow: true, Row: true}
+	require.Equal(t, stopped, readLeftovers(t, f.pool, gone))
+
+	f.exec(t, `REVOKE USAGE ON SCHEMA %s FROM `+owner)
+	discarded, err := discardGoneWith(t, f.cfg, f.store, f.pool, gone)
+	privErr, ok := errors.AsType[*preflight.PrivilegeError](err)
+	require.True(t, ok, "the owner's missing USAGE is a privilege refusal: %v", err)
+	assert.Equal(t, role, privErr.Owner)
+	assert.Equal(t, `GRANT USAGE ON SCHEMA `+pgx.Identifier{f.schema}.Sanitize()+` TO `+owner, privErr.Grant)
+	assert.True(t, discarded.Nothing(), "the refusal came before anything was dropped")
+	assert.Equal(t, stopped, readLeftovers(t, f.pool, gone), "the shadow and the row stand")
+
+	f.exec(t, `GRANT USAGE ON SCHEMA %s TO `+owner)
+	discarded, err = discardGoneWith(t, f.cfg, f.store, f.pool, gone)
+	require.NoError(t, err)
+	assert.Equal(t, schemachange.Discarded{
+		Schema:   f.schema,
+		Table:    "orders",
+		RowPhase: checkpoint.PhaseVerifying,
+		Shadow:   schemachange.ShadowName(f.schema, "orders"),
+	}, discarded)
+	assert.Equal(t, leftoverState{}, readLeftovers(t, f.pool, gone))
+}
