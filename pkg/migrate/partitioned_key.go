@@ -28,7 +28,7 @@ import (
 // The build's static admission refusals, and the partition key check it makes
 // before it touches anything, are refusals with nothing executed. Its other
 // catalog refusals (the parent stands in the way, a primary key column allows
-// NULL, a sub-partitioned partition) are refusals only when the build stopped
+// NULL) are refusals only when the build stopped
 // before it began a partition's index build or gave any partition the key;
 // after that they are failed verdicts, because something committed.
 func partitionedKeyBuild(ctx context.Context, pool *pgxpool.Pool, pt preflight.PreflightedTable,
@@ -48,7 +48,7 @@ func partitionedKeyBuild(ctx context.Context, pool *pgxpool.Pool, pt preflight.P
 				"reason", string(v.Reason), "class", string(v.Class), "elapsed", elapsed)
 			return v, nil
 		}
-		v := partitionedKeyFailureVerdict(st, err)
+		v := partitionedKeyFailureVerdict(st, err, len(rep.Leaves))
 		logger.Debug("partitioned key build failed", "code", v.Code, "elapsed", elapsed)
 		return v, fmt.Errorf("run schema change on %s: %w", qualified(st), err)
 	}
@@ -93,10 +93,15 @@ func partitionedKeyDetail(rep executor.PartitionedKeyReport) string {
 	for _, l := range rep.Leaves {
 		counts[l.Action]++
 	}
-	return fmt.Sprintf("the table is partitioned, so pg-sprite gave each partition the key constraint online and the parent's ADD CONSTRAINT %s adopted them: "+
+	detail := fmt.Sprintf("the table is partitioned, so pg-sprite gave each partition the key constraint online and the parent's ADD CONSTRAINT %s adopted them: "+
 		"%d partitions, %d built, %d constrained from an existing index, %d found already constrained",
 		rep.Constraint, rep.Partitions,
 		counts[executor.PartitionKeyBuilt], counts[executor.PartitionKeyConstrained], counts[executor.PartitionKeyFound])
+	// A tree with no sub-partitioned partition reads as it always has.
+	if adopted := counts[executor.PartitionKeyAdopted]; adopted > 0 {
+		detail += fmt.Sprintf(", %d sub-partitioned given the key by adopting the constraints of the partitions under them", adopted)
+	}
+	return detail
 }
 
 // partitionedKeyFailureVerdict is the failed verdict for a partitioned key
@@ -107,7 +112,11 @@ func partitionedKeyDetail(rep executor.PartitionedKeyReport) string {
 // resumes from whatever the build had finished.
 // A lock session that cannot read when it started stops the build before
 // its lock is taken, so that detail says the build created nothing.
-func partitionedKeyFailureVerdict(st statement.Statement, err error) verdict.Verdict {
+// A partition whose duplicate rows broke its unique build is named in the
+// verdict's PartitionedIndexFault, as the partitioned index build names it,
+// marked as the key build's. keyed is how many partitions the run gave the
+// key before it stopped.
+func partitionedKeyFailureVerdict(st statement.Statement, err error, keyed int) verdict.Verdict {
 	v := verdict.Verdict{
 		Outcome:   verdict.OutcomeFailed,
 		Code:      string(executor.OutcomeCode(err)),
@@ -123,7 +132,45 @@ func partitionedKeyFailureVerdict(st statement.Statement, err error) verdict.Ver
 		v.Detail = sessionStartHiddenDetail("partitioned key build")
 		return v
 	}
+	if fault, dataFault := partitionedIndexDataFault(err); dataFault {
+		fault.Build = verdict.PartitionedBuildKey
+		v.PartitionedIndexFault = fault
+		v.Detail = partitionedKeyDataFaultDetail(v.Table, fault, keyed)
+		return v
+	}
 	v.Detail = fmt.Sprintf("the partitioned key build stopped before it finished; steps before the stop may have committed, "+
 		"so inspect the constraints and indexes of %s and its partitions, then run the same statement again to resume from whatever it had finished", v.Table)
 	return v
+}
+
+// partitionedKeyDataFaultDetail says what a partitioned key build that
+// stopped on one partition's duplicate rows left, for the failed verdict's
+// detail: a rerun meets the same rows until they are corrected, so the detail
+// names the partition and its index first. The build gives the parent its
+// constraint only in its last step, so a stop leaves nothing on the parent
+// for a partition created later to inherit, and it removes nothing it made:
+// the partitions given the key before the stop keep their constraints, and
+// the failed build's invalid unique index stays on its partition with no
+// constraint. Partitions are processed one at a time and the build stops at
+// the first fault, so the partitions after this one are not reached.
+func partitionedKeyDataFaultDetail(table string, fault *verdict.PartitionedIndexFault, keyed int) string {
+	if !fault.Resumable {
+		return fmt.Sprintf("%s; the partitioned key build stopped there, %s; %s",
+			rowsViolateIndex("the rows of a partition", fault.Index), partitionedKeyStoppedLeaves(table, keyed), unprovenInvalidIndexLeftover)
+	}
+	return fmt.Sprintf("%s; the partitioned key build stopped there, %s, and %s invalid on %s with no constraint — correct the rows, then run the same statement again: "+
+		"it drops that invalid index, builds it again, and resumes from the partitions that have the key, and a later partition whose rows break the key stops it the same way",
+		rowsViolateIndex("the rows of partition "+fault.Partition, fault.Index), partitionedKeyStoppedLeaves(table, keyed), fault.Index, fault.Partition)
+}
+
+// partitionedKeyStoppedLeaves says what a partitioned key build that stopped
+// on one partition leaves on the rest of the tree, given how many partitions
+// it gave the key before the stop.
+func partitionedKeyStoppedLeaves(table string, keyed int) string {
+	earlier := "leaving the partitions that got the key before the stop with their constraints"
+	if keyed == 0 {
+		earlier = "leaving no partition with the key, since it stopped on the first partition it reached"
+	}
+	return fmt.Sprintf("%s, %s without the key, so a partition created later inherits nothing, "+
+		"and the partitions after it not yet reached by this run", earlier, table)
 }

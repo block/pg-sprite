@@ -224,11 +224,13 @@ func TestRunDetachChecksTheDefaultPartitionOfTheTableItDetachesFrom(t *testing.T
 
 // A foreign key that references the table is checked before the detach's
 // first transaction commits: PostgreSQL refuses to detach a partition
-// holding a referenced row (foreign_key_violation), so the run fails with
-// execution-failed, nothing committed, and the partition is still attached
-// and not pending. Once no row references the partition, the same
-// statement detaches it, and the foreign key still guards the partition
-// that stayed: the row event_notes 2 references cannot be deleted.
+// holding a referenced row (foreign_key_violation, naming the referencing
+// table), so the run fails with the permanent data-fault — every rerun
+// meets the same row until it is gone — nothing committed, and the
+// partition is still attached and not pending. Once no row references the
+// partition, the same statement detaches it, and the foreign key still
+// guards the partition that stayed: the row event_notes 2 references
+// cannot be deleted.
 func TestRunDetachFromAReferencedTableFailsWhileARowReferencesThePartition(t *testing.T) {
 	pool := detachPool(t)
 	schema := seedEvents(t, pool)
@@ -250,7 +252,8 @@ func TestRunDetachFromAReferencedTableFailsWhileARowReferencesThePartition(t *te
 	require.ErrorAs(t, err, &pgErr)
 	assert.Equal(t, "23503", pgErr.Code, "foreign_key_violation: event_notes row 1 references a row in events_2024")
 	assert.Equal(t, verdict.OutcomeFailed, v.Outcome)
-	assert.Equal(t, string(executor.CodeExecutionFailed), v.Code)
+	assert.Equal(t, "event_notes", pgErr.TableName, "the violation names the referencing table")
+	assert.Equal(t, string(executor.CodeDataFault), v.Code)
 	attached, pending := partitionState(t, pool, schema, "events_2024")
 	assert.True(t, attached, "the check failed before the first transaction committed")
 	assert.False(t, pending, "the check failed before the first transaction committed")

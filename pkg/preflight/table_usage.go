@@ -427,32 +427,36 @@ func usageLeaf(r *usageTreeRelation) (bool, error) {
 	}
 }
 
+// usageLockHoldersSQL reads the granted locks in this database on the
+// relations $1 names, held by any session but the reading one, grouped per
+// holder and relation.
+// INV: CO-9 — every function, operator, relation, and type is
+// pg_catalog-qualified, so a lookalike pg_locks cannot hide a holder.
+const usageLockHoldersSQL = `
+	SELECT l.pid, COALESCE(a.application_name, ''), l.relation, pg_catalog.array_agg(l.mode)
+	FROM pg_catalog.pg_locks l
+	LEFT JOIN pg_catalog.pg_stat_activity a ON a.pid OPERATOR(pg_catalog.=) l.pid
+	WHERE l.locktype OPERATOR(pg_catalog.=) 'relation'
+	  AND l.relation OPERATOR(pg_catalog.=) ANY ($1::pg_catalog.oid[])
+	  AND l.database OPERATOR(pg_catalog.=) (SELECT d.oid FROM pg_catalog.pg_database d
+	                                          WHERE d.datname OPERATOR(pg_catalog.=) pg_catalog.current_database())
+	  AND l.granted
+	  AND (l.pid IS NULL OR l.pid OPERATOR(pg_catalog.<>) pg_catalog.pg_backend_pid())
+	GROUP BY l.virtualtransaction, l.pid, a.application_name, l.relation`
+
 // readUsageLockHolders reads every session other than the reading one that
 // holds a granted lock in this database on any relation of the table's
 // tree, one row per holder and relation. A prepared transaction holds its
 // locks with no backend, so the activity join is an outer join and its
 // holder reads with no PID.
 func readUsageLockHolders(ctx context.Context, tx pgx.Tx, u *TableUsage, tree []PartitionUsage) error {
-	// INV: CO-9 — every function, operator, relation, and type is
-	// pg_catalog-qualified, so a lookalike pg_locks cannot hide a holder.
-	const q = `
-		SELECT l.pid, COALESCE(a.application_name, ''), l.relation, pg_catalog.array_agg(l.mode)
-		FROM pg_catalog.pg_locks l
-		LEFT JOIN pg_catalog.pg_stat_activity a ON a.pid OPERATOR(pg_catalog.=) l.pid
-		WHERE l.locktype OPERATOR(pg_catalog.=) 'relation'
-		  AND l.relation OPERATOR(pg_catalog.=) ANY ($1::pg_catalog.oid[])
-		  AND l.database OPERATOR(pg_catalog.=) (SELECT d.oid FROM pg_catalog.pg_database d
-		                                          WHERE d.datname OPERATOR(pg_catalog.=) pg_catalog.current_database())
-		  AND l.granted
-		  AND (l.pid IS NULL OR l.pid OPERATOR(pg_catalog.<>) pg_catalog.pg_backend_pid())
-		GROUP BY l.virtualtransaction, l.pid, a.application_name, l.relation`
 	names := make(map[uint32]PartitionUsage, len(tree))
 	oids := make([]uint32, 0, len(tree))
 	for _, r := range tree {
 		names[r.oid] = r
 		oids = append(oids, r.oid)
 	}
-	rows, err := tx.Query(ctx, q, oids)
+	rows, err := tx.Query(ctx, usageLockHoldersSQL, oids)
 	if err != nil {
 		return fmt.Errorf("read table usage lock holders %s: %w", qualifiedName(u.schema, u.table), err)
 	}

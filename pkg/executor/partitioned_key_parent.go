@@ -13,9 +13,11 @@ import (
 )
 
 // The parent's step of the partitioned key build: one brief transaction that
-// locks the tree, proves every partition carries the constraint its leaf step
-// recorded, adds the parent's constraint, and reads back that the constraint
-// adopted each partition's constraint and index instead of building one.
+// locks the tree, proves every partition directly under the parent carries
+// the constraint its step recorded, adds the parent's constraint, and reads
+// back that the constraint adopted each partition's constraint and index
+// instead of building one. A sub-partitioned partition takes the same step
+// for its own partitions first (partitioned_key_subpartition.go).
 
 // parentKeySQL is the parent's ADD CONSTRAINT, rendered from the admitted
 // spec with every identifier quoted, so it carries nothing the spec does not.
@@ -34,6 +36,7 @@ func parentKeySQL(target indexTarget, spec partitionedKeySpec) string {
 type parentKeyOutcome struct {
 	added         bool
 	constraintOID uint32
+	indexOID      uint32
 	partitions    int
 	serverVersion string
 }
@@ -91,6 +94,17 @@ func adoptLeafKeys(ctx context.Context, tx pgx.Tx, target indexTarget, spec part
 		return parentKeyOutcome{}, fmt.Errorf("%w: ST-7: %s is no longer the partitioned table %d the build resolved",
 			ErrInvariantViolation, parent, target.tableOID)
 	}
+	return adoptPartitionKeys(ctx, tx, target, spec, leaves)
+}
+
+// adoptPartitionKeys adds a partitioned table's key constraint once the
+// caller has locked the table and its partitions ACCESS EXCLUSIVE and proved
+// the table is the one the build resolved. The table is the build's target or
+// a sub-partitioned partition of it; either way its ADD CONSTRAINT adopts the
+// constraint of each partition directly under it, and a sub-partitioned
+// partition's own constraint already adopted the ones below it, so the proof
+// and the read-back cover the direct partitions only.
+func adoptPartitionKeys(ctx context.Context, tx pgx.Tx, target indexTarget, spec partitionedKeySpec, leaves map[uint32]leafKeyResult) (parentKeyOutcome, error) {
 	tree, err := listPartitionTree(ctx, tx, target.tableOID)
 	if err != nil {
 		return parentKeyOutcome{}, err
@@ -98,7 +112,8 @@ func adoptLeafKeys(ctx context.Context, tx pgx.Tx, target indexTarget, spec part
 	if err := refuseKeyTree(target, tree); err != nil {
 		return parentKeyOutcome{}, err
 	}
-	for _, n := range tree {
+	children := childrenOf(tree, target.tableOID)
+	for _, n := range children {
 		if _, covered := leaves[n.oid]; !covered {
 			// A partition appeared since the pass listed the tree. It has no
 			// key constraint for the parent to adopt, so the parent's ADD
@@ -111,15 +126,15 @@ func adoptLeafKeys(ctx context.Context, tx pgx.Tx, target indexTarget, spec part
 	// of statements, and of round trips, under the tree's lock does not grow
 	// with the number of partitions.
 	parentNode := parentNodeOf(target)
-	keyColumns, err := readKeyColumnsOf(ctx, tx, append([]partitionNode{parentNode}, tree...), spec.columns)
+	keyColumns, err := readKeyColumnsOf(ctx, tx, append([]partitionNode{parentNode}, children...), spec.columns)
 	if err != nil {
 		return parentKeyOutcome{}, err
 	}
-	keyConstraints, err := readLeafConstraintsOf(ctx, tx, tree)
+	keyConstraints, err := readLeafConstraintsOf(ctx, tx, children)
 	if err != nil {
 		return parentKeyOutcome{}, err
 	}
-	for _, n := range tree {
+	for _, n := range children {
 		if err := judgeLeafKeyRecorded(spec, n, keyColumns[n.oid], keyConstraints[n.oid], leaves[n.oid]); err != nil {
 			return parentKeyOutcome{}, err
 		}
@@ -136,11 +151,11 @@ func adoptLeafKeys(ctx context.Context, tx pgx.Tx, target indexTarget, spec part
 	if _, err := tx.Exec(ctx, parentKeySQL(target, spec)); err != nil {
 		return parentKeyOutcome{}, err
 	}
-	constraintOID, err := readBackParentKey(ctx, tx, target, spec, tree, leaves)
+	constraintOID, indexOID, err := readBackParentKey(ctx, tx, target, spec, children, leaves)
 	if err != nil {
 		return parentKeyOutcome{}, err
 	}
-	out := parentKeyOutcome{added: true, constraintOID: constraintOID, partitions: len(tree)}
+	out := parentKeyOutcome{added: true, constraintOID: constraintOID, indexOID: indexOID, partitions: len(tree)}
 	if err := tx.QueryRow(ctx, `SELECT pg_catalog.current_setting('server_version')`).Scan(&out.serverVersion); err != nil {
 		return parentKeyOutcome{}, fmt.Errorf("read server_version: %w", err)
 	}
@@ -185,17 +200,18 @@ const parentKeyReadBackSQL = `SELECT k.oid, k.contype::pg_catalog.text, k.conind
 		    AND k.conname OPERATOR(pg_catalog.=) $2`
 
 // readBackParentKey reads, in the transaction that ran the parent's ADD
-// CONSTRAINT, what it did, and returns the parent constraint's OID: a
-// constraint of the requested kind under the requested name, backed by a
-// valid partitioned index, that adopted on every partition exactly the
-// constraint the leaf step recorded, whose index is now attached to the
-// parent's index under its recorded OID. Any other outcome rolls the step
-// back. Every partition is read in the same statement, so the read-back
+// CONSTRAINT, what it did, and returns the OIDs of the parent's constraint
+// and its index: a constraint of the requested kind under the requested name,
+// backed by a valid partitioned index, that adopted on every partition
+// directly under the parent exactly the constraint its step recorded, whose
+// index is now attached to the parent's index under its recorded OID. Any
+// other outcome rolls the step back. Every partition is read in the same
+// statement, so the read-back
 // takes a fixed number of statements whatever the size of the tree.
 // INV: LK-2 — every partition's index OID unchanged is the proof the ADD
 // CONSTRAINT built nothing under its ACCESS EXCLUSIVE lock and only changed
 // the catalog.
-func readBackParentKey(ctx context.Context, q querier, target indexTarget, spec partitionedKeySpec, tree []partitionNode, leaves map[uint32]leafKeyResult) (uint32, error) {
+func readBackParentKey(ctx context.Context, q querier, target indexTarget, spec partitionedKeySpec, children []partitionNode, leaves map[uint32]leafKeyResult) (uint32, uint32, error) {
 	parent := qualifiedName(target.schema, target.table)
 	var (
 		constraintOID uint32
@@ -203,35 +219,35 @@ func readBackParentKey(ctx context.Context, q querier, target indexTarget, spec 
 		indexOID      uint32
 	)
 	if err := q.QueryRow(ctx, parentKeyReadBackSQL, target.tableOID, spec.name).Scan(&constraintOID, &contype, &indexOID); err != nil {
-		return 0, fmt.Errorf("read back the key constraint %s of %s: %w", spec.name, parent, err)
+		return 0, 0, fmt.Errorf("read back the key constraint %s of %s: %w", spec.name, parent, err)
 	}
 	if contype != spec.kind.contype() {
-		return 0, fmt.Errorf("%w: after ADD CONSTRAINT, constraint %s on %s is not a %s",
+		return 0, 0, fmt.Errorf("%w: after ADD CONSTRAINT, constraint %s on %s is not a %s",
 			ErrInvariantViolation, spec.name, parent, spec.kind.clause())
 	}
 	idx, found, err := relationByOID(ctx, q, indexOID)
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
 	if !found || !idx.isPartitionedIndex() || idx.tableOID != target.tableOID || !idx.valid {
-		return 0, fmt.Errorf("%w: after ADD CONSTRAINT, the index %d of constraint %s is not a valid partitioned index on %s",
+		return 0, 0, fmt.Errorf("%w: after ADD CONSTRAINT, the index %d of constraint %s is not a valid partitioned index on %s",
 			ErrInvariantViolation, indexOID, spec.name, parent)
 	}
-	adopted, err := readAdoptedLeafKeys(ctx, q, tree, constraintOID, indexOID)
+	adopted, err := readAdoptedLeafKeys(ctx, q, children, constraintOID, indexOID)
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
-	nodes := make(map[uint32]partitionNode, len(tree))
-	for _, n := range tree {
+	nodes := make(map[uint32]partitionNode, len(children))
+	for _, n := range children {
 		nodes[n.oid] = n
 	}
-	read := make(map[uint32]bool, len(tree))
+	read := make(map[uint32]bool, len(children))
 	for _, a := range adopted {
 		read[a.leaf] = true
 	}
-	for _, n := range tree {
+	for _, n := range children {
 		if !read[n.oid] {
-			return 0, fmt.Errorf("%w: after ADD CONSTRAINT, the read-back returned nothing for partition %s",
+			return 0, 0, fmt.Errorf("%w: after ADD CONSTRAINT, the read-back returned nothing for partition %s",
 				ErrInvariantViolation, n.qualified())
 		}
 	}
@@ -239,19 +255,19 @@ func readBackParentKey(ctx context.Context, q querier, target indexTarget, spec 
 		n := nodes[a.leaf]
 		rec := leaves[a.leaf]
 		if !a.hasConstraint {
-			return 0, fmt.Errorf("%w: after ADD CONSTRAINT, partition %s has no constraint adopted by %s",
+			return 0, 0, fmt.Errorf("%w: after ADD CONSTRAINT, partition %s has no constraint adopted by %s",
 				ErrInvariantViolation, n.qualified(), spec.name)
 		}
 		if a.constraintOID != rec.constraintOID || a.indexOID != rec.indexOID {
-			return 0, fmt.Errorf("%w: LK-2: after ADD CONSTRAINT, partition %s's adopted constraint is %d on index %d, not the constraint %d on index %d its leaf step left; the statement built or chose another",
+			return 0, 0, fmt.Errorf("%w: LK-2: after ADD CONSTRAINT, partition %s's adopted constraint is %d on index %d, not the constraint %d on index %d its leaf step left; the statement built or chose another",
 				ErrInvariantViolation, n.qualified(), a.constraintOID, a.indexOID, rec.constraintOID, rec.indexOID)
 		}
 		if !a.hasAttached || a.attachedOID != rec.indexOID {
-			return 0, fmt.Errorf("%w: LK-2: after ADD CONSTRAINT, the index of partition %s attached to %s is not index %d its leaf step left",
+			return 0, 0, fmt.Errorf("%w: LK-2: after ADD CONSTRAINT, the index of partition %s attached to %s is not index %d its leaf step left",
 				ErrInvariantViolation, n.qualified(), spec.name, rec.indexOID)
 		}
 	}
-	return constraintOID, nil
+	return constraintOID, indexOID, nil
 }
 
 // adoptedLeafKey is what the read-back finds on one partition: the

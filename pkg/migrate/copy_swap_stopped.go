@@ -316,8 +316,11 @@ func (s stoppedRun) resumeMode() plan.ResumeMode {
 // statement is not the stopped run's own is refused as the run refuses it
 // when that statement meets the stopped run, with the statement's verdict.
 // A plan whose first statement is the stopped one resumes the run and is
-// not refused. A plan that creates the table is refused as the run's
-// create path refuses it over a run stopped on a table of that name. Call
+// not refused, unless the run blocked the table's writes: desired-state
+// execution resumes only a live run, so that plan is refused as the run
+// refuses the statement, with resume-mode-mismatch. A plan that creates the
+// table is refused as the run's create path refuses it over a run stopped
+// on a table of that name. Call
 // it once a non-empty plan is admitted, as the run reaches its first
 // statement only then.
 func AdmitPlanStoppedRun(ctx context.Context, pool *pgxpool.Pool, report plan.Report) (DesiredResult, bool, error) {
@@ -339,12 +342,32 @@ func AdmitPlanStoppedRun(ctx context.Context, pool *pgxpool.Pool, report plan.Re
 		return DesiredResult{}, false, fmt.Errorf("%w: planned statement 1 is engine-generated SQL its own parser rejects: %w",
 			executor.ErrInvariantViolation, err)
 	}
-	if !stopped.blocks(first, Options{}) {
+	if stopped.blocks(first, Options{}) {
+		result := DesiredResult{Plan: report, Verdicts: []verdict.Verdict{copySwapRunStoppedVerdict(first, desiredTable(report), stopped, true)}}
+		return result.refused(copySwapRunStoppedRefusal(),
+			committedPrefixDetail(0, len(report.Statements), "was refused at execution time")), true, nil
+	}
+	if !stopped.resumedBy(first) {
 		return DesiredResult{}, false, nil
 	}
-	result := DesiredResult{Plan: report, Verdicts: []verdict.Verdict{copySwapRunStoppedVerdict(first, desiredTable(report), stopped, true)}}
-	return result.refused(copySwapRunStoppedRefusal(),
-		committedPrefixDetail(0, len(report.Statements), "was refused at execution time")), true, nil
+	// Desired-state execution takes no block-writes acknowledgement, so it
+	// resumes only a run that streamed the table's writes; a run that
+	// blocked them is refused as resume-mode-mismatch when the run reaches
+	// the statement.
+	target, err := resolveAdmissionTarget(first, report.Schema, "admit the resume of a stopped copy-and-swap run")
+	if err != nil {
+		return DesiredResult{}, false, err
+	}
+	v, refused, err := refuseOtherModeRun(target, stopped, Options{})
+	if err != nil {
+		return DesiredResult{}, false, err
+	}
+	if !refused {
+		return DesiredResult{}, false, nil
+	}
+	result := DesiredResult{Plan: report, Verdicts: []verdict.Verdict{v}}
+	result, err = result.refusedAtExecution(v, 0, len(report.Statements))
+	return result, true, err
 }
 
 // AdmitRowSecurityStoppedRun is the dry run's forecast of the check
