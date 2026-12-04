@@ -546,7 +546,18 @@ it; `hold`, `slot` here, or `write-fence` for a run that blocked writes, which
 names no `slot` or `publication`; the slot as `pg_replication_slots` names it
 and the publication quoted; and the checkpoint row's `phase`. Every refusal
 that names what a stopped run leaves carries it, the cutover's drift refusals
-included:
+included. At a terminal the refusal reads:
+
+```console
+$ pg-sprite migrate --alter 'ALTER TABLE orders ALTER COLUMN user_id TYPE bigint' --copy-and-swap --free-disk 10GiB
+refused (copy-and-swap-refused)
+  table:     public.orders
+  class:     environmental
+  statement: ALTER TABLE public.orders ALTER COLUMN user_id TYPE bigint
+  detail:    public.orders changed since this run built its shadow (for example a column or index added by hand); the stopped run cannot resume, and it leaves shadow table public._pgsprite_c74da4a21f58f903_new, replication slot pgsprite_a725d037, which retains WAL on the server until it is dropped, publication pgsprite_a725d037, and the checkpoint row in phase verifying; start over by running the same pg-sprite migrate command with --restart public.orders, or abandon the run without running the change with pg-sprite discard public.orders
+```
+
+and with `--json`:
 
 ```console
 $ pg-sprite migrate --alter 'ALTER TABLE orders ALTER COLUMN user_id TYPE bigint' --copy-and-swap --free-disk 10GiB --json

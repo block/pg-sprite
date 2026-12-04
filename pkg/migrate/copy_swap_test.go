@@ -705,6 +705,22 @@ func TestCopySwapRunVerdict(t *testing.T) {
 		}, v.StandingRun)
 	})
 
+	// The field is what the checkpoint row records, not a catalog reading:
+	// a run that blocked writes whose fence is gone from the table still
+	// names its write fence, and writes_blocked says that none stands.
+	t.Run("a refusal of a run whose recorded fence no longer stands carries the fence with writes not blocked", func(t *testing.T) {
+		refused := &schemachange.RefusalError{Cause: schemachange.CauseFidelityDrift, Detail: "source public.c200 metadata changed since the shadow was built: grants"}
+		fenced := &schemachange.StandingRunError{Schema: "public", Table: "c200", Shadow: "_pgsprite_c200_new", Hold: schemachange.HoldWriteFence, Phase: checkpoint.PhaseCopying}
+		v, err := copySwapRunVerdict(st, holdRowOnly, fmt.Errorf("run: %w; %w", refused, fenced))
+		require.NoError(t, err)
+		assert.False(t, v.WritesBlocked)
+		assert.Equal(t, &verdict.StandingRun{
+			Shadow: `"public"."_pgsprite_c200_new"`,
+			Hold:   verdict.StandingHoldWriteFence,
+			Phase:  "copying",
+		}, v.StandingRun)
+	})
+
 	// Every refusal the Runner names a stopped run beside carries the
 	// field, whichever account builds its detail: the changed source's,
 	// the slot backlog's figures, and the shared standing-run account.

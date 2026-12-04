@@ -652,19 +652,26 @@ backend ends in exactly one of four verdicts:
 
 A `copy-and-swap-refused` verdict whose refusal stopped a run, or refused its resume, with
 its checkpoint row standing names what that run leaves in `standing_run`, the typed twin of
-the leftovers `detail` names, so a wrapper of `--json` can warn that a replication slot
-retains WAL, or that the source refuses writes, without parsing prose. Every verdict whose
+the leftovers `detail` names, so a wrapper of `--json` can warn that the run recorded a
+replication slot, which retains WAL until it is dropped, or a write fence, without parsing
+prose. The field is what the checkpoint row records, not a catalog reading: whether the fence
+still stands is `writes_blocked`, and a slot or publication dropped by hand is still named.
+Every verdict whose
 cause is `cutover-schema-drift`, `cutover-fidelity-drift`, `copy-conversion-drift`,
 `resume-source-changed`, `resume-slot-held`, or `resume-slot-backlog` carries it, and so does
 a `resume-row-mismatch` whose row describes the shadow under the derived name: exactly the
-refusals that wrap a `*schemachange.StandingRunError`, from which a Go adapter reads the same
-facts with `errors.As`. Its keys are `shadow`, the shadow table schema-qualified with every
+refusals that wrap a `*schemachange.StandingRunError`. A `migrate.Run` host, whose refused
+verdict comes with a nil error, reads `Verdict.StandingRun`; a `schemachange.Runner` host reads
+the same facts with `errors.As` on the returned error. Its keys are `shadow`, the shadow table schema-qualified with every
 identifier quoted, as `DROP TABLE` takes it; `hold`, `slot` for a live run's replication slot
 and publication or `write-fence` for the fence of a run that blocked writes; `slot`, the
 slot's name as `pg_replication_slots` shows it, and `publication`, quoted as `DROP
 PUBLICATION` takes it, both present only under `hold: slot`; and `phase`, the checkpoint row's
-phase, spelled as `pg-sprite discard --json` spells its `row_phase` (for example `verifying`). Whether the fence is still
-enabled in the catalog is `writes_blocked`, not `hold`. The `cause` says whether the run can
+phase, spelled as `pg-sprite discard --json` spells its `row_phase` (for example `verifying`).
+Matched against the report of the `pg-sprite discard` that follows, `slot` and `phase` read the
+same as its `slot` and `row_phase`; `shadow` and `publication` are quoted here and bare there,
+the shadow schema-qualified here and in the table's schema there, so a wrapper that pairs the
+two unquotes them first. The `cause` says whether the run can
 resume once it is acted on or must be started over (`--restart SCHEMA.TABLE`) or discarded
 (`pg-sprite discard SCHEMA.TABLE`), which drop all of it. `standing_run` is absent on every
 other verdict, including a `resume-row-mismatch` whose row is not this table's run, a
