@@ -206,7 +206,10 @@ func TestDropAttachLeftoversWaitsForAHolderNoLongerThanTheHolderWait(t *testing.
 // the bound proof on it and a DEFAULT proof left on the DEFAULT partition.
 // The list resolves the table first, so it is refused with
 // attach-partition-table, and the drop is refused the same way before it
-// drops anything: the DEFAULT proof stays on the DEFAULT partition.
+// drops anything: the DEFAULT proof stays on the DEFAULT partition. The
+// drop cannot clear it while the table is gone, so the operator drops that
+// CHECK by hand; until then it refuses every row inside the bound that the
+// parent routes to the DEFAULT partition.
 func TestAttachLeftoversRefusesATableDroppedSinceTheStop(t *testing.T) {
 	withAttachProofServer(t, func(t *testing.T, newFixture func(t *testing.T) attachProofFixture) {
 		f := newFixture(t)
