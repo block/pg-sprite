@@ -1027,7 +1027,7 @@ its dry run plans the statement with the `online-attach` execution. It sets `Acc
 `Options.AcceptDefaultWriteWindow` names the partitioned table (`--accept-default-write-window
 SCHEMA.TABLE`), a typed acknowledgement checked against the resolved target before anything runs
 and recorded in the audit log; without it a parent with a `DEFAULT` partition is refused there
-(`unsupported-statement`, `by-design`, the detail naming the acknowledgement), and a
+(`unsupported-statement`, `by-design`, `cause: default-write-window`, the detail naming the acknowledgement; an adapter that offers accepting the window as its own action routes on that cause), and a
 `DEFAULT` bound stays `not-native-safe-rewrite-required`. That refusal adds nothing, but first
 drops an exclusion `CHECK` an earlier run with the window accepted left on the `DEFAULT`
 partition, after waiting for its readers and writers. The dry run makes the same catalog
