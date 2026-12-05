@@ -1,6 +1,7 @@
 package diffplan_test
 
 import (
+	"errors"
 	"fmt"
 	"testing"
 
@@ -220,8 +221,10 @@ func TestPlanRefusesAnEnumTypeListedTwice(t *testing.T) {
 
 // A listed type is a different type from the live one while the table is
 // planned, so a foreign key from a column of the listed type to a live
-// table's column of the live type does not bind. The scratch build refuses
-// it as the desired statement's error, never as a plan.
+// table's column of the live type does not bind. The table fails against
+// the live type only on the label it names, so the plan refuses it with
+// AlteredEnumTypeUnboundError, which carries the server's error, never as a
+// plan.
 func TestPlanRefusesAForeignKeyToALiveColumnOfAListedType(t *testing.T) {
 	pool, schema := liveOrders(t)
 	_, err := pool.Exec(t.Context(), fmt.Sprintf(`
@@ -241,7 +244,63 @@ func TestPlanRefusesAForeignKeyToALiveColumnOfAListedType(t *testing.T) {
 	})
 
 	require.ErrorIs(t, err, schemadiff.ErrDesiredStatementRejected)
+	unbound, ok := errors.AsType[*diffplan.AlteredEnumTypeUnboundError](err)
+	require.True(t, ok, err.Error())
+	assert.Equal(t, []string{"order_status"}, unbound.Types)
 	var serverErr *pgconn.PgError
 	require.ErrorAs(t, err, &serverErr)
 	assert.Equal(t, sqlstateDatatypeMismatch, serverErr.Code, err.Error())
+}
+
+// A CHECK that calls a function declared on the live type does not bind to
+// the listed type either. The table plans against the live type but for the
+// label its default names, so the plan refuses it with
+// AlteredEnumTypeUnboundError.
+func TestPlanRefusesAFunctionOnTheLiveTypeOfAListedType(t *testing.T) {
+	pool, schema := liveOrders(t)
+	_, err := pool.Exec(t.Context(), fmt.Sprintf(`
+		CREATE FUNCTION %[1]s.is_open(s %[1]s.order_status) RETURNS boolean
+			LANGUAGE sql IMMUTABLE AS $$ SELECT s <> 'paid' $$`, schema))
+	require.NoError(t, err)
+	desired := parseDesired(t, fmt.Sprintf(`
+		CREATE TABLE orders (
+			id bigint PRIMARY KEY,
+			status order_status NOT NULL DEFAULT 'pending',
+			CONSTRAINT orders_open CHECK (%s.is_open(status))
+		);`, schema))
+
+	_, err = diffplan.Plan(t.Context(), pool, diffplan.Request{
+		Schema:           schema,
+		Desired:          desired,
+		AlteredEnumTypes: []statement.DesiredEnumType{newEnumType(t, orderStatusWithPending)},
+	})
+
+	unbound, ok := errors.AsType[*diffplan.AlteredEnumTypeUnboundError](err)
+	require.True(t, ok, "%v", err)
+	assert.Equal(t, []string{"order_status"}, unbound.Types)
+}
+
+// A label the file misspells is one neither the live type nor the listed
+// type carries. The plan keeps the server's error for it, not
+// AlteredEnumTypeUnboundError: the file is wrong as written.
+func TestPlanKeepsTheErrorForALabelNoTypeCarries(t *testing.T) {
+	pool, schema := liveOrders(t)
+	desired := parseDesired(t, `
+		CREATE TABLE orders (
+			id bigint PRIMARY KEY,
+			status order_status NOT NULL DEFAULT 'pendng'
+		);`)
+
+	_, err := diffplan.Plan(t.Context(), pool, diffplan.Request{
+		Schema:           schema,
+		Desired:          desired,
+		AlteredEnumTypes: []statement.DesiredEnumType{newEnumType(t, orderStatusWithPending)},
+	})
+
+	require.ErrorIs(t, err, schemadiff.ErrDesiredStatementRejected)
+	_, unbound := errors.AsType[*diffplan.AlteredEnumTypeUnboundError](err)
+	assert.False(t, unbound, err.Error())
+	var serverErr *pgconn.PgError
+	require.ErrorAs(t, err, &serverErr)
+	assert.Equal(t, sqlstateInvalidTextRepresentation, serverErr.Code, err.Error())
 }
