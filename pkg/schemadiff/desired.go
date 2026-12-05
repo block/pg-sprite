@@ -89,7 +89,11 @@ type DesiredOptions struct {
 	// still lacks them. The scratch build creates each listed type first,
 	// with those labels, so a default, index predicate, or CHECK that names
 	// an added label binds as it will when the change runs. A listed type
-	// shadows the live one of the same name, as a NewEnumTypes entry would.
+	// shadows the live one of the same name, as a NewEnumTypes entry would,
+	// and is a different type from it: a foreign key to a live table's
+	// column of the type, or a function, operator, or cast declared on the
+	// live type, does not bind to it. A caller lists a type for a table that
+	// names one of its new labels, and plans any other table without it.
 	AlteredEnumTypes []statement.DesiredEnumType
 	// NewTables are the tables the same change creates in the target
 	// schema, each parsed from its own desired file. A table the desired

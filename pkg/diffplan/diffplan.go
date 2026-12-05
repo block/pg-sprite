@@ -64,8 +64,12 @@ type Request struct {
 	// PlanEnumType plans for it, before Desired's own statements run:
 	// PostgreSQL refuses a label in the transaction that adds it. Plan
 	// refuses a listed type Schema does not hold as an enum type, or whose
-	// file the live type cannot converge onto. Like NewEnumTypes, it is for
-	// a caller that plans several files of one change together.
+	// file the live type cannot converge onto. A listed type is a different
+	// type from the live one while the table is planned, so a table bound to
+	// the live type through a foreign key or a function fails against it:
+	// plan a table against the live type first, and list the type only when
+	// that plan fails. Like NewEnumTypes, it is for a caller that plans
+	// several files of one change together.
 	AlteredEnumTypes []statement.DesiredEnumType
 	// NewTables are the tables the same change creates in Schema, each
 	// parsed from its own desired file, so a foreign key to a table the
