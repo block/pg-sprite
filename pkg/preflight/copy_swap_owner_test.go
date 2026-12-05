@@ -11,9 +11,9 @@ import (
 // lacks, names the owner rather than the engine role, and is nil when the
 // owner holds both.
 func TestOwnerSchemaRefusalGrantsExactlyWhatTheOwnerLacks(t *testing.T) {
-	assert.Nil(t, ownerSchemaRefusal("app_owner", "app", true, true))
+	assert.Nil(t, ownerSchemaRefusal("app_owner", "app", true, true, ownerBuildHint))
 
-	both := ownerSchemaRefusal("app_owner", "app", false, false)
+	both := ownerSchemaRefusal("app_owner", "app", false, false, ownerBuildHint)
 	require.NotNil(t, both)
 	assert.Equal(t, TierCopyAndSwap, both.Tier)
 	assert.Equal(t, "app_owner", both.Owner)
@@ -21,13 +21,14 @@ func TestOwnerSchemaRefusalGrantsExactlyWhatTheOwnerLacks(t *testing.T) {
 	assert.Equal(t, "has_schema_privilege(app_owner, app, 'USAGE') AND has_schema_privilege(app_owner, app, 'CREATE')", both.Check)
 	assert.Contains(t, both.Error(), "table owner app_owner lacks access for")
 
-	createOnly := ownerSchemaRefusal("app_owner", "app", true, false)
+	createOnly := ownerSchemaRefusal("app_owner", "app", true, false, ownerBuildHint)
 	require.NotNil(t, createOnly)
 	assert.Equal(t, `GRANT CREATE ON SCHEMA "app" TO "app_owner"`, createOnly.Grant)
 
-	usageOnly := ownerSchemaRefusal("app_owner", "app", false, true)
+	usageOnly := ownerSchemaRefusal("app_owner", "app", false, true, ownerDropHint)
 	require.NotNil(t, usageOnly)
 	assert.Equal(t, `GRANT USAGE ON SCHEMA "app" TO "app_owner"`, usageOnly.Grant)
+	assert.Equal(t, ownerDropHint, usageOnly.Hint)
 }
 
 // A missing owner or schema is named, since a dropped role and a dropped

@@ -1802,7 +1802,13 @@ IDENTITY`, and the dependents RF-2 names), and `CheckCopySwapEnvironment`
 build runs as and an engine role's own grant does not cover, refused as a `PrivilegeError`
 naming the owner and the `GRANT` and pinned by
 `TestCheckCopySwapRefusesAnOwnerWithoutSchemaAccess` and
-`TestCopyAndSwapRefusesAnOwnerThatCannotCreateInTheSchema`; then `wal_level`, the derived
+`TestCopyAndSwapRefusesAnOwnerThatCannotCreateInTheSchema` — `USAGE` alone for a run that
+only finishes a committed swap (`CopySwapHeld.SwapCommitted`), which creates nothing and
+drops the retained source as the owner, pinned by
+`TestCheckCopySwapAsksFinishingACommittedSwapForTheOwnersUsageAlone`, and the same
+`USAGE` alone checked by `Runner.Discard` before it drops a shadow
+(`CheckCopySwapOwnerUsage`), pinned by
+`TestRunnerDiscardRefusesAnOwnerWithoutSchemaUsageBeforeDroppingAnything`; then `wal_level`, the derived
 slot name's availability, slot and WAL-sender headroom — no free slot asked of a resume
 whose own slot `MeasureResumeHeld` finds standing (`CopySwapHeld.Slot`), since a clean
 resume reopens its stream on that slot and a reconcile drops it before creating the

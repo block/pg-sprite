@@ -83,7 +83,7 @@ GRANT EXECUTE ON FUNCTION pg_catalog.pg_control_system() TO pgsprite_engine;
 | Plan | Every declarative plan (`diff`, `migrate --desired`), for its scratch schema | Tier 0 + **`CREATE` on the database** | `has_database_privilege(..., 'CREATE')` (`preflight.CheckPlanPrivileges`) |
 | 1 | In-place `ALTER TABLE` (the instant and fast native paths), `ALTER INDEX ... RENAME TO`, `ALTER TYPE ... ADD VALUE`, and a reviewed `DROP TABLE` | Inheritable **membership in the owning role** — the table's, or for `ADD VALUE` the enum type's; an `ADD COLUMN` also needs `TEMPORARY` on the database, which PostgreSQL grants to `PUBLIC` by default | `pg_has_role(current_user, <owner>, 'USAGE')` |
 | 2 | Index builds: `CREATE INDEX [CONCURRENTLY]`, and the `ALTER TABLE` shapes that build one — `ADD CONSTRAINT UNIQUE` / `PRIMARY KEY` / `EXCLUDE` without `USING INDEX`, or `ADD COLUMN` with an inline `UNIQUE` / `PRIMARY KEY` | Tier 1 + **`CREATE` on the target schema** — table ownership alone is refused with `permission denied for schema` | `has_schema_privilege(..., 'CREATE')` |
-| 3 | Copy-and-swap | Tier 2 + membership usable with `SET ROLE` (for owner-correct shadow objects) + **`USAGE` and `CREATE` on the target schema for the owning role itself**, since the shadow is built as the owner; for logical-decoding CDC: `rds_replication` membership (Aurora/RDS) or the `REPLICATION` attribute (self-managed); for the swap's statistics renames, the owning role owns every extended-statistics object on the table, and holds `USAGE` and `CREATE` on the schema of each one outside the table's schema | `pg_has_role(..., 'SET')` (16+; on 14–15 the Tier 1 `USAGE` check already proves `SET ROLE` access — membership options arrive in 16); `has_schema_privilege(<owner>, <schema>, 'USAGE')` and `'CREATE'`; `pg_has_role(current_user, 'rds_replication', 'MEMBER')`; `pg_has_role(<owner>, <statistics owner>, 'USAGE')` and `has_schema_privilege(<owner>, <statistics schema>, 'USAGE' / 'CREATE')` (`preflight.CheckCopySwapStatisticsAccess`) |
+| 3 | Copy-and-swap | Tier 2 + membership usable with `SET ROLE` (for owner-correct shadow objects) + **`USAGE` and `CREATE` on the target schema for the owning role itself**, since the shadow is built as the owner (`USAGE` alone for a discard and for a resume that only finishes a committed swap, which drop relations as the owner and create nothing); for logical-decoding CDC: `rds_replication` membership (Aurora/RDS) or the `REPLICATION` attribute (self-managed); for the swap's statistics renames, the owning role owns every extended-statistics object on the table, and holds `USAGE` and `CREATE` on the schema of each one outside the table's schema | `pg_has_role(..., 'SET')` (16+; on 14–15 the Tier 1 `USAGE` check already proves `SET ROLE` access — membership options arrive in 16); `has_schema_privilege(<owner>, <schema>, 'USAGE')` and `'CREATE'`; `pg_has_role(current_user, 'rds_replication', 'MEMBER')`; `pg_has_role(<owner>, <statistics owner>, 'USAGE')` and `has_schema_privilege(<owner>, <statistics schema>, 'USAGE' / 'CREATE')` (`preflight.CheckCopySwapStatisticsAccess`) |
 
 Every check above but the owner's schema access is about the engine role, which runs the
 native paths: a
@@ -101,9 +101,21 @@ alone, such as an onboarding check, also runs `CheckCopySwapEnvironment` or gran
 `USAGE` and `CREATE` up front. The check covers the schema only: the build also needs, as the
 owner, `CREATE` on the source's tablespace when it is not the default, and `USAGE` on the column
 types and collations the shadow copies, and a missing one fails at the build with permission
-denied. A discard proves only the ladder and the table's shape and builds nothing, but drops
-the shadow as the owner, which needs `USAGE` on the schema; the discard does not check it, so
-an owner without it fails the drop with permission denied.
+denied.
+
+Each door asks the owner for what its writing steps need on the schema, whether the run
+comes from `migrate`, a statement of a desired-state plan, or the library:
+
+- a fresh run, a restart (`--restart`), and a resume of a run whose swap has not committed:
+  `USAGE` and `CREATE`, since each may build the shadow;
+- a resume that only finishes a swap that already committed (the catalog shows the shadow
+  under the table's name): `USAGE` alone, since it creates nothing and drops the retained
+  source as the owner;
+- a discard (`pg-sprite discard`, `Runner.Discard`) that finds a shadow: `USAGE` alone,
+  since it drops the shadow as the owner and builds nothing. `Runner.Discard` checks it
+  (`preflight.CheckCopySwapOwnerUsage`) before it drops anything, so the shadow, the
+  slot or fence, and the row all stand after the refusal. A discard that finds no shadow
+  asks the owner for nothing.
 
 Copy-and-swap uses the empty shadow plus the transaction-scoped `pkg/schemadiff` scratch schema
 for execute-and-introspect; it does not add a higher privilege tier or require `CREATEDB`. See
