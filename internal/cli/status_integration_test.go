@@ -24,6 +24,7 @@ import (
 	"github.com/block/pg-sprite/pkg/migrate"
 	"github.com/block/pg-sprite/pkg/schemachange"
 	"github.com/block/pg-sprite/pkg/statement"
+	"github.com/block/pg-sprite/pkg/verdict"
 )
 
 // The tests here stop a copy-and-swap run of
@@ -199,6 +200,84 @@ func TestStatusShowsAWriteFenceDisabledByHandAsNotStanding(t *testing.T) {
 	var text strings.Builder
 	require.NoError(t, cmd.run(t.Context(), &text))
 	assert.Contains(t, text.String(), "--block-writes "+f.table()+" to resume")
+}
+
+// A stopped offline run whose fence trigger was dropped by hand leaves no
+// fence on the table, but its row still names neither a slot nor a
+// publication, and migrate reads the run's mode from the row: the same
+// statement without --block-writes is refused as resume-mode-mismatch. So
+// status reads the mode from the row too, and its resume step carries
+// --block-writes with no fence to show.
+func TestStatusResumesAnOfflineRunWhoseFenceWasDroppedWithBlockWrites(t *testing.T) {
+	f := newDiscardFixture(t, testutil.NewDatabase(t, testutil.StartPostgres(t)))
+	stopped := f.stopRetypeAt(t, checkpoint.PhaseVerifying, true)
+	require.Empty(t, stopped.SlotName, "an offline run names no slot")
+	require.Empty(t, stopped.PublicationName, "an offline run names no publication")
+	f.exec(t, `DROP TRIGGER pgsprite_write_fence ON %s.orders`)
+
+	report := runStatusJSON(t, f.url)
+
+	require.Len(t, report.StoppedRuns, 1)
+	run := report.StoppedRuns[0]
+	assert.Equal(t, "verifying", run.Phase)
+	assert.Nil(t, run.Slot, "an offline run decodes no WAL")
+	assert.False(t, run.WriteFence, "the fence trigger was dropped")
+	assert.Equal(t, new(false), run.WriteFenceStanding, "no fence is left to refuse writes")
+
+	cmd := &StatusCmd{DBFlags: DBFlags{URL: f.url}}
+	var text strings.Builder
+	require.NoError(t, cmd.run(t.Context(), &text))
+	assert.Contains(t, text.String(), "    next: re-run the same pg-sprite migrate --copy-and-swap command with --block-writes "+f.table()+
+		" to resume, or abandon the change with: pg-sprite discard "+f.table()+"\n")
+
+	live := f.migrateCmd(false)
+	live.DryRun = true
+	live.JSON = true
+	var out strings.Builder
+	require.ErrorIs(t, live.run(t.Context(), &out), verdict.ErrRefused, out.String())
+	var res stoppedRunResult
+	require.NoError(t, json.Unmarshal([]byte(out.String()), &res), out.String())
+	assert.Equal(t, verdict.Cause(schemachange.CauseResumeModeMismatch), res.Cause,
+		"migrate refuses to resume the run without --block-writes, fence or no fence")
+}
+
+// A stopped live run's row names its slot and publication, and migrate
+// resumes it only without --block-writes. A trigger of the write fence's
+// name on its table, which the run did not install, is reported as a
+// fence trigger that refuses no write, and the resume step still leaves
+// --block-writes out.
+func TestStatusResumesALiveRunWithoutBlockWritesWhateverTriggerItsTableCarries(t *testing.T) {
+	f, stopped := newStoppedLiveRun(t)
+	require.NotEmpty(t, stopped.PublicationName, "a live run names its publication")
+	schema := pgx.Identifier{f.schema}.Sanitize()
+	_, err := f.pool.Exec(t.Context(), `
+		CREATE FUNCTION `+schema+`.audit_orders()
+		RETURNS trigger
+		LANGUAGE plpgsql
+		AS $$ BEGIN RETURN NULL; END $$`)
+	require.NoError(t, err)
+	_, err = f.pool.Exec(t.Context(), `
+		CREATE TRIGGER pgsprite_write_fence
+			BEFORE INSERT OR UPDATE OR DELETE ON `+schema+`.orders
+			FOR EACH STATEMENT
+			EXECUTE FUNCTION `+schema+`.audit_orders()`)
+	require.NoError(t, err)
+
+	report := runStatusJSON(t, f.url)
+
+	require.Len(t, report.StoppedRuns, 1)
+	run := report.StoppedRuns[0]
+	assert.Equal(t, "copying", run.Phase)
+	require.NotNil(t, run.Slot)
+	assert.Equal(t, stopped.SlotName, run.Slot.Name)
+	assert.True(t, run.WriteFence, "a trigger of the fence's name is on the table")
+	assert.Equal(t, new(false), run.WriteFenceStanding, "the trigger is not of the fence's shape, so it refuses no write")
+
+	cmd := &StatusCmd{DBFlags: DBFlags{URL: f.url}}
+	var text strings.Builder
+	require.NoError(t, cmd.run(t.Context(), &text))
+	assert.Contains(t, text.String(), "    next: re-run the same pg-sprite migrate --copy-and-swap command"+
+		" to resume, or abandon the change with: pg-sprite discard "+f.table()+"\n")
 }
 
 // An offline run's swap renames the fenced source to its _old name, so the
