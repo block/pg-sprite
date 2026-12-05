@@ -987,6 +987,12 @@ on the leaf and `ROW SHARE` on the referenced table under the caller's `Validate
 `TestEnsureLeafForeignKeyTakesTheLeafBeforeTheReferencedTable`,
 `TestEnsureLeafForeignKeyAddGivesUpAtTheLockBudgetBehindAWriter`,
 `TestEnsureLeafForeignKeyValidateGivesUpAtItsLockTimeout`).
+The online attach's foreign key step runs the same leaf step on a table to attach; on a partitioned
+one from PostgreSQL 18 its `ADD` recurses and holds `SHARE ROW EXCLUSIVE` on every partition of the
+table for the brief transaction, and its one `VALIDATE` scans every partition under one
+`ValidateBudget.Overall`. Before 18 it runs the partitioned foreign key build below on the table
+instead, which reports every statement to the run's tracker as the run's step
+(`TestEnsureAttachForeignKeysReportsAPartitionedBuildAsTheRunsStep`).
 The online partitioned `FOREIGN KEY` (`AddPartitionedForeignKey`) takes `SHARE ROW EXCLUSIVE` on
 one leaf and then on the referenced table only for the leaf's `ADD FOREIGN KEY ... NOT VALID`, in a
 brief transaction under both bounds; the leaf's `VALIDATE CONSTRAINT` scans under `SHARE UPDATE
@@ -1807,9 +1813,15 @@ detach pending, before it builds, and in the constraint's transaction locks the 
 identity and names them (`TestEnsureLeafKeyRefusals`'s detach, drop, and detach-pending cases,
 `TestEnsureLeafKeyConstraintStepHoldsTheLeafInTheTree`); the attach index step
 (`pkg/executor/attach_index.go`, unexported) proves, before its builds and again after, that the
-parent is still a partitioned table and the table to attach still that plain table, a partition or
-inheritance child of nothing (`standaloneNodeSQL` through `proveNodeIn`;
-`TestEnsureAttachIndexesRefusesATableOrParentItDoesNotTake`). `AddPartitionedKey` admits only a named
+parent is still a partitioned table and the table to attach still that table, of the kind it was
+resolved as (plain or partitioned), a partition or inheritance child of nothing
+(`standaloneNodeSQL` through `proveNodeIn`;
+`TestEnsureAttachIndexesRefusesATableOrParentItDoesNotTake`); the attach foreign key step
+(`pkg/executor/attach_foreign_key.go` and `attach_foreign_key_partitioned.go`, unexported) proves
+the same before and after each foreign key, and the partitioned foreign key build it runs on a
+partitioned table to attach before PostgreSQL 18 refuses, as an invariant violation, a table or a
+referenced table whose name resolves to any relation but the one the step proved
+(`TestRunPartitionedFKRefusesATableOrReferencedTableRenamedIntoPlace`). `AddPartitionedKey` admits only a named
 `ADD PRIMARY KEY` or `ADD UNIQUE` on the preflighted partitioned table and renders the parent's
 statement from the admitted kind, name, and columns alone; it refuses a tree holding a partition
 with its detach pending before any leaf step, since a key given to a partition leaving the tree
