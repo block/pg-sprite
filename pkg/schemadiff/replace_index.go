@@ -205,8 +205,15 @@ func refuseTakenReplacementName(index, temp string, desiredIdx map[string]Index,
 // On a partitioned parent the statement is the plain DROP INDEX.
 func replacementIndexHeld(partitioned bool, schema, index string, ix Index) error {
 	if ix.Invalid {
-		return unsupported(CauseReplacementIndexName, "%w: index %q is replaced by building its new definition as %q, and an unfinished build of another definition is on the table under that name, likely left by an earlier attempt; once pg_stat_progress_create_index shows no backend building it, run %s and plan again",
-			ErrUnsupportedChange, index, ix.Name, leftoverIndexDrop(partitioned, schema, ix.Name))
+		// On a partitioned parent the entry is an unfinished partitioned index
+		// build the file does not declare, so the file's plan without this
+		// change drops it as its proven drop.
+		proven := ""
+		if partitioned {
+			proven = fmt.Sprintf(", or first run the desired file without this index change, whose plan drops %q as an unfinished partitioned index build's leftover without --accept-blocking", ix.Name)
+		}
+		return unsupported(CauseReplacementIndexName, "%w: index %q is replaced by building its new definition as %q, and an unfinished build of another definition is on the table under that name, likely left by an earlier attempt; once pg_stat_progress_create_index shows no backend building it, run %s and plan again%s",
+			ErrUnsupportedChange, index, ix.Name, leftoverIndexDrop(partitioned, schema, ix.Name), proven)
 	}
 	return unsupported(CauseReplacementIndexName, "%w: index %q is replaced by building its new definition as %q, and a valid index the desired table does not declare already holds that name, likely an earlier attempt's build for another definition; run %s and plan again",
 		ErrUnsupportedChange, index, ix.Name, leftoverIndexDrop(partitioned, schema, ix.Name))

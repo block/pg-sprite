@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"testing"
+	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -147,6 +149,166 @@ func TestRunDesiredStopsTheUnfinishedIndexDropWhileTheTableLockIsHeld(t *testing
 	assert.Equal(t, verdict.OutcomeFailed, res.Outcome)
 	require.Len(t, res.Verdicts, 1)
 	assert.Equal(t, string(executor.CodeTableLockHeld), res.Verdicts[0].Code)
+	assert.Equal(t, 2, kindIndexCount(t, pool, schema), "nothing was dropped")
+}
+
+// An index build on a partition that does not hold the table's advisory
+// lock, such as one an operator runs by hand, shows in
+// pg_stat_progress_create_index: the run stops at the drop with code
+// invalid-index-build-in-flight, naming that build's backend, before the
+// drop queues for the partition's lock, and nothing is dropped.
+func TestRunDesiredStopsTheUnfinishedPartitionedIndexDropWhileAPartitionIndexIsBuilding(t *testing.T) {
+	pool, url, schema := seedEventsWithUnfinishedRefKey(t)
+	table := schema + ".events"
+	report, err := diffplan.Plan(t.Context(), pool, diffplan.Request{Schema: schema, Desired: parseDesired(t, eventsWithoutRefKey)})
+	require.NoError(t, err)
+
+	// A snapshot held open keeps the concurrent build in its wait phase.
+	snapshot, err := pool.BeginTx(t.Context(), pgx.TxOptions{IsoLevel: pgx.RepeatableRead})
+	require.NoError(t, err)
+	var one int
+	require.NoError(t, snapshot.QueryRow(t.Context(), `SELECT 1`).Scan(&one))
+	t.Cleanup(func() { _ = snapshot.Rollback(context.WithoutCancel(t.Context())) })
+	manual, err := pgx.Connect(t.Context(), url)
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, manual.Close(context.WithoutCancel(t.Context()))) })
+	manualDone := make(chan error, 1)
+	go func() {
+		_, buildErr := manual.Exec(t.Context(), fmt.Sprintf(`
+			CREATE UNIQUE INDEX CONCURRENTLY events_us_region_ref_key
+			    ON %s.events_us (region, ref)`, schema))
+		manualDone <- buildErr
+	}()
+	require.Eventually(t, func() bool {
+		blocked, err := testutil.BlockedBy(t.Context(), pool, snapshot.Conn().PgConn().PID())
+		return err == nil && blocked
+	}, 30*time.Second, 20*time.Millisecond, "the manual build must be waiting out the held snapshot")
+
+	res, err := migrate.RunDesired(t.Context(), pool, migrate.DesiredRequest{
+		Schema:              schema,
+		Desired:             parseDesired(t, eventsWithoutRefKey),
+		ExpectedFingerprint: report.Fingerprint,
+		AllowDestructive:    table,
+	}, unfinishedDropOptions(url))
+
+	invalid, ok := errors.AsType[*executor.InvalidIndexError](err)
+	require.True(t, ok, "want an InvalidIndexError, got %v", err)
+	require.ErrorIs(t, err, executor.ErrInvalidIndexBuildInFlight)
+	assert.Equal(t, manual.PgConn().PID(), invalid.BuilderPID)
+	assert.Equal(t, verdict.OutcomeFailed, res.Outcome)
+	require.Len(t, res.Verdicts, 1)
+	assert.Equal(t, string(executor.CodeInvalidIndexBuildInFlight), res.Verdicts[0].Code)
+	assert.Equal(t, 3, kindIndexCount(t, pool, schema),
+		"nothing was dropped: the parent's index and events_eu's stand beside the manual build's own entry")
+	require.NoError(t, snapshot.Rollback(t.Context()))
+	require.NoError(t, <-manualDone)
+}
+
+// holdEventsShared opens a transaction that holds ACCESS SHARE on the events
+// table, so the drop's ACCESS EXCLUSIVE request queues behind it, and returns
+// it. A statement the holder runs in that transaction is granted ahead of the
+// queued request, so the test can change the catalog after the run has
+// derived its plan and before the drop reads the index under its lock.
+func holdEventsShared(t *testing.T, pool *pgxpool.Pool, schema string) pgx.Tx {
+	t.Helper()
+	holder, err := pool.Begin(t.Context())
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = holder.Rollback(context.WithoutCancel(t.Context())) })
+	_, err = holder.Exec(t.Context(), fmt.Sprintf(`LOCK TABLE %s.events IN ACCESS SHARE MODE`, schema))
+	require.NoError(t, err)
+	return holder
+}
+
+// runDropQueuedBehind starts the pinned run of the drop and returns once its
+// ACCESS EXCLUSIVE request on the events table waits on holder. The lock
+// budget is long enough for the test to change the catalog in holder's
+// transaction meanwhile.
+func runDropQueuedBehind(t *testing.T, pool *pgxpool.Pool, url, schema string, holder pgx.Tx) <-chan desiredResult {
+	t.Helper()
+	report, err := diffplan.Plan(t.Context(), pool, diffplan.Request{Schema: schema, Desired: parseDesired(t, eventsWithoutRefKey)})
+	require.NoError(t, err)
+	opts := unfinishedDropOptions(url)
+	opts.Budget.Brief = executor.Budget{LockTimeout: 30 * time.Second, StatementTimeout: time.Minute}
+	done := make(chan desiredResult, 1)
+	go func() {
+		res, err := migrate.RunDesired(t.Context(), pool, migrate.DesiredRequest{
+			Schema:              schema,
+			Desired:             parseDesired(t, eventsWithoutRefKey),
+			ExpectedFingerprint: report.Fingerprint,
+			AllowDestructive:    schema + ".events",
+		}, opts)
+		done <- desiredResult{res, err}
+	}()
+	require.Eventually(t, func() bool {
+		var queued bool
+		err := pool.QueryRow(t.Context(), `
+			SELECT EXISTS (
+			    SELECT 1
+			      FROM pg_locks l
+			     WHERE l.relation = to_regclass($1)
+			       AND l.mode = 'AccessExclusiveLock'
+			       AND NOT l.granted
+			       AND $2::int4 = ANY (pg_blocking_pids(l.pid)))`,
+			schema+".events", int64(holder.Conn().PgConn().PID())).Scan(&queued)
+		return err == nil && queued
+	}, 30*time.Second, 20*time.Millisecond, "the drop's table lock request must be waiting on the holder")
+	return done
+}
+
+// desiredResult is what a RunDesired call run in the background returned.
+type desiredResult struct {
+	res migrate.DesiredResult
+	err error
+}
+
+// A build that attaches the last partition's index after the run derived its
+// plan turns the index valid: it is no longer an unfinished build's leftover.
+// The drop reads it again under the table's lock, so the run stops with code
+// dropped-index-drift and the now complete index stands.
+func TestRunDesiredStopsTheUnfinishedPartitionedIndexDropOfAnIndexThatTurnedValid(t *testing.T) {
+	pool, url, schema := seedEventsWithUnfinishedRefKey(t)
+	holder := holdEventsShared(t, pool, schema)
+	done := runDropQueuedBehind(t, pool, url, schema, holder)
+
+	_, err := holder.Exec(t.Context(), fmt.Sprintf(`
+		CREATE UNIQUE INDEX events_us_region_ref_key ON %[1]s.events_us (region, ref);
+		ALTER INDEX %[1]s.events_region_ref_key ATTACH PARTITION %[1]s.events_us_region_ref_key;`, schema))
+	require.NoError(t, err)
+	require.NoError(t, holder.Commit(t.Context()))
+	got := <-done
+
+	require.ErrorIs(t, got.err, executor.ErrDroppedIndexDrift)
+	assert.Equal(t, verdict.OutcomeFailed, got.res.Outcome)
+	require.Len(t, got.res.Verdicts, 1)
+	assert.Equal(t, string(executor.CodeDroppedIndexDrift), got.res.Verdicts[0].Code)
+	assert.Equal(t, 3, kindIndexCount(t, pool, schema), "nothing was dropped: the parent's index and both partitions' stand")
+}
+
+// A partition's index attached under the leftover that becomes that
+// partition's replica identity after the run derived its plan would go with
+// the leftover, leaving the partition with no identity to key UPDATE and
+// DELETE on. The drop reads the identity again under the table's lock and
+// refuses it as a capability boundary, with nothing dropped.
+func TestRunDesiredRefusesTheUnfinishedPartitionedIndexDropOfAReplicaIdentityIndex(t *testing.T) {
+	pool, url, schema := seedEventsWithUnfinishedRefKey(t)
+	holder := holdEventsShared(t, pool, schema)
+	done := runDropQueuedBehind(t, pool, url, schema, holder)
+
+	_, err := holder.Exec(t.Context(), fmt.Sprintf(`
+		ALTER TABLE %s.events_eu REPLICA IDENTITY USING INDEX events_eu_region_ref_key`, schema))
+	require.NoError(t, err)
+	require.NoError(t, holder.Commit(t.Context()))
+	got := <-done
+
+	require.NoError(t, got.err)
+	assert.Equal(t, verdict.OutcomeRefused, got.res.Outcome)
+	require.Len(t, got.res.Verdicts, 1)
+	v := got.res.Verdicts[0]
+	assert.Equal(t, verdict.OutcomeRefused, v.Outcome)
+	assert.Equal(t, verdict.ReasonUnsupportedStatement, v.Reason)
+	assert.Equal(t, verdict.ClassCapabilityBoundary, v.Class)
+	assert.True(t, v.AllowedDestructive)
+	assert.Empty(t, v.ExecutedSQL)
 	assert.Equal(t, 2, kindIndexCount(t, pool, schema), "nothing was dropped")
 }
 
