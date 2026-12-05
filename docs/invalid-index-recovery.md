@@ -307,7 +307,7 @@ A partitioned index build that is killed or crashes leaves the parent's `ON ONLY
 invalid, with the partitions it finished attached under it. PostgreSQL clones that index,
 valid, onto every partition created or attached afterwards, so a leftover unique index
 rejects writes on each new partition even though nobody asked for the index any more.
-There are two ways forward:
+Finish the build, or roll it back in one of two ways:
 
 - **Finish it.** Run the same `CREATE INDEX` again (`migrate --alter`, or `migrate
   --desired` with a file that still declares the index): the build resumes from the
@@ -328,6 +328,9 @@ There are two ways forward:
   --allow-destructive SCHEMA.TABLE`, naming the partitioned table, runs the same proven
   drop with the same stops, again without `--accept-blocking`, and exits 0 with outcome
   `executed`; the definition it checks under the lock is the one it reads just before.
+  The drop's transaction runs under `--lock-timeout` and `--statement-timeout`, the
+  defaults unless you set them. An `--accept-blocking` that names the table is checked but
+  not needed: the run still takes the proven drop and exits 0, not 3.
   Without `--allow-destructive` it is refused with `destructive-change` (exit 2) and the
   index's usage evidence, and nothing is dropped; a stop on the table's lock or a build in
   flight is a failed verdict (exit 1) carrying `table-lock-held` or

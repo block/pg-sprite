@@ -315,7 +315,8 @@ const (
 	// ExecutionUnfinishedPartitionedIndexDrop: the one step is the plain
 	// DROP INDEX of a partitioned table's invalid index, the leftover of a
 	// partitioned index build that did not finish, which a desired file no
-	// longer declares. It runs as the engine's proven drop, not as the
+	// longer declares or migrate --alter names in a plain DROP INDEX. It
+	// runs as the engine's proven drop, not as the
 	// statement: under the table's advisory lock, which refuses the drop
 	// while a pg-sprite run holds it, after the progress view shows no
 	// index build on the table or any partition, and in one engine-owned

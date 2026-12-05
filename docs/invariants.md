@@ -1247,7 +1247,14 @@ database; the unwind in `pkg/executor/partitioned_index_unwind.go` (`proveUnwind
 `TestBuildPartitionedIndexNamesWhatRemainsWhenItsUnwindIsLockedOut`, and
 `TestBuildPartitionedIndexKeepsTheParentOverAnAdoptedIndex`; and
 `DropUnfinishedPartitionedIndex` for a partitioned table's leftover, with held-lock,
-visible-builder, and turned-valid refusal tests that drop nothing. *Source:*
+visible-builder, and turned-valid refusal tests that drop nothing; its imperative front
+door, `pkg/migrate` (`GateWithCatalog`, `admitUnfinishedPartitionedIndexDrop`), with
+`TestRunDropsAnUnfinishedPartitionedIndexBuildsLeftover`,
+`TestRunStopsTheUnfinishedIndexDropWhileTheTableLockIsHeld`,
+`TestRunStopsTheUnfinishedIndexDropWhileAPartitionIndexIsBuilding`, and
+`TestRunKeepsTheBlockingDropRefusalForAValidPartitionedIndex`, and in `internal/cli`
+`TestMigrateDropsAnUnfinishedPartitionedIndexBuildsLeftover` and
+`TestMigrateStopsTheUnfinishedIndexDropWhileTheTableLockIsHeld`. *Source:*
 PostgreSQL's session-level `ShareUpdateExclusiveLock` on the heap for every `CONCURRENTLY`
 index command; [invalid-index-recovery](invalid-index-recovery.md).
 

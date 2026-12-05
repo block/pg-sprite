@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -43,17 +44,19 @@ func dropPlannedUnfinishedPartitionedIndex(ctx context.Context, pool *pgxpool.Po
 	if err := checkPartitionedIndexConnection(ctx, pool, opts); err != nil {
 		return verdict.Verdict{}, fmt.Errorf("migrate: %w", err)
 	}
-	return executeUnfinishedPartitionedIndexDrop(ctx, pool, st, ps.SQL, report.Schema, report.Table, index, definition, opts, step)
+	return executeUnfinishedPartitionedIndexDrop(ctx, pool, st, ps.SQL, slices.Clone(ps.ExecSQL), report.Schema, report.Table, index, definition, opts, step)
 }
 
 // executeUnfinishedPartitionedIndexDrop runs the proven drop of index, the
 // leftover of an unfinished build on the partitioned table schema.name, for
 // the statement st, which the verdict names as sql, and maps its outcome to
-// the verdict both front doors report. definition is the one the caller read
+// the verdict both front doors report, whose executed SQL is executed: the
+// plan's executable SQL for a desired-state drop, and the statement the
+// executor runs for an imperative one. definition is the one the caller read
 // for the index, which the executor reads again under the table's lock. The
 // caller has admitted the drop against the destructive acknowledgement and
 // checked Options.Connection against the pool.
-func executeUnfinishedPartitionedIndexDrop(ctx context.Context, pool *pgxpool.Pool, st statement.Statement, sql string,
+func executeUnfinishedPartitionedIndexDrop(ctx context.Context, pool *pgxpool.Pool, st statement.Statement, sql string, executed []string,
 	schema, name, index, definition string, opts Options, step int) (verdict.Verdict, error) {
 	table := schema + "." + name
 	auditAllowDestructive(opts.audit(), st, table)
@@ -88,7 +91,7 @@ func executeUnfinishedPartitionedIndexDrop(ctx context.Context, pool *pgxpool.Po
 		Statement:          sql,
 		Table:              table,
 		AllowedDestructive: true,
-		ExecutedSQL:        []string{sql},
+		ExecutedSQL:        executed,
 		Detail: fmt.Sprintf("index %s was an unfinished partitioned index build's invalid leftover, and no build of it was running: "+
 			"the plain DROP INDEX ran in %s under the table's lock with budgets (lock %s, statement %s), which held %s and every "+
 			"partition of it for the catalog change only, and the drop removed %s",

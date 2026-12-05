@@ -36,15 +36,20 @@ func dropsAsProvenDrop(st statement.Statement) bool {
 	return st.Kind() == statement.KindDropIndex && !st.Concurrent() && !st.Cascades()
 }
 
-// RunsUnfinishedPartitionedIndexDrop reports whether st, a statement
-// [GateWithCatalog] did not refuse, is the plain DROP INDEX of an invalid
-// index of a partitioned table, the leftover of an unfinished partitioned
-// index build, which [Run] executes as the proven drop of that leftover
-// rather than through the classify-and-route pipeline: every DROP INDEX the
-// gate lets through is one. A front door's dry run asks it to forecast that
-// drop with [PlanUnfinishedPartitionedIndexDrop].
+// RunsUnfinishedPartitionedIndexDrop reports whether st has the shape of the
+// proven drop of an unfinished partitioned index build's leftover, which
+// [Run] executes rather than sending it through the classify-and-route
+// pipeline: the plain DROP INDEX of one index, without CASCADE. It reads only
+// the statement. Whether the index is such a leftover is what
+// [GateWithCatalog] decides from the catalog, so ask this only of a statement
+// the gate did not refuse; every DROP INDEX the gate lets through has this
+// shape. A front door's dry run asks it to forecast that drop with
+// [PlanUnfinishedPartitionedIndexDrop]. Asked first, it still drops nothing
+// but the leftover: the admission refuses an index of a table that is not
+// partitioned, and the executor refuses a partitioned index that is valid,
+// but the refusal reads as drift rather than as the gate's refusal.
 func RunsUnfinishedPartitionedIndexDrop(st statement.Statement) bool {
-	return st.Kind() == statement.KindDropIndex
+	return GateReadsCatalog(st) && dropsAsProvenDrop(st)
 }
 
 // admitUnfinishedPartitionedIndexDrop is the admission [Run] and
@@ -121,7 +126,8 @@ func runUnfinishedPartitionedIndexDrop(ctx context.Context, pool *pgxpool.Pool, 
 	if err != nil {
 		return verdict.Verdict{}, err
 	}
-	return executeUnfinishedPartitionedIndexDrop(ctx, pool, st, st.SQL(), locked.schema, locked.name, index, definition, opts, step)
+	executed := []string{executor.PartitionedIndexDropSQL(locked.schema, index)}
+	return executeUnfinishedPartitionedIndexDrop(ctx, pool, st, st.SQL(), executed, locked.schema, locked.name, index, definition, opts, step)
 }
 
 // readUnfinishedIndexDefinition reads the definition of index on the table
@@ -162,7 +168,7 @@ func readUnfinishedIndexDefinition(ctx context.Context, pool *pgxpool.Pool, sche
 // invalid — is read when the drop runs, not here. It executes nothing.
 func PlanUnfinishedPartitionedIndexDrop(ctx context.Context, pool *pgxpool.Pool, st statement.Statement, opts Options) (plan.Report, verdict.Verdict, bool, error) {
 	if !RunsUnfinishedPartitionedIndexDrop(st) {
-		return plan.Report{}, verdict.Verdict{}, false, fmt.Errorf("%w: %q is not a DROP INDEX", executor.ErrInvariantViolation, st.SQL())
+		return plan.Report{}, verdict.Verdict{}, false, fmt.Errorf("%w: %q is not the plain DROP INDEX of one index", executor.ErrInvariantViolation, st.SQL())
 	}
 	locked, v, refused, err := admitUnfinishedPartitionedIndexDrop(ctx, pool, st, opts)
 	if err != nil || refused {

@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"testing"
+	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -42,7 +44,8 @@ func TestRunDropsAnUnfinishedPartitionedIndexBuildsLeftover(t *testing.T) {
 	assert.Equal(t, table, v.Table)
 	assert.True(t, v.AllowedDestructive)
 	assert.False(t, v.BlockingPassthrough, "no blocking lock was accepted")
-	assert.Equal(t, []string{drop}, v.ExecutedSQL)
+	assert.Equal(t, []string{fmt.Sprintf(`DROP INDEX "%s"."events_region_ref_key"`, schema)}, v.ExecutedSQL,
+		"the executed SQL is the statement the drop ran, the index named by its resolved schema")
 	assert.Zero(t, kindIndexCount(t, pool, schema), "the parent's index and events_eu's attached index are gone")
 
 	_, err = pool.Exec(t.Context(), fmt.Sprintf(`
@@ -166,4 +169,98 @@ func TestRunRefusesTheConcurrentDropOfAnUnfinishedPartitionedIndex(t *testing.T)
 	assert.Contains(t, v.Detail, "--allow-destructive "+schema+".events")
 	assert.NotContains(t, v.Detail, "--accept-blocking")
 	assert.Equal(t, 2, kindIndexCount(t, pool, schema), "a refusal drops nothing")
+}
+
+// An --accept-blocking the drop does not need is still checked: naming
+// another table is an acknowledgement mismatch that drops nothing, and naming
+// the index's table takes the proven drop, which ends executed (exit 0), not
+// in the blocking passthrough the flag would select for a valid index.
+func TestRunTakesTheProvenDropWhenAcceptBlockingNamesTheTable(t *testing.T) {
+	pool, url, schema := seedEventsWithUnfinishedRefKey(t)
+	table := schema + ".events"
+	drop := fmt.Sprintf("DROP INDEX %s.events_region_ref_key", schema)
+	opts := unfinishedDropOptions(url)
+	opts.AllowDestructive = table
+
+	opts.AcceptBlocking = schema + ".other"
+	_, err := migrate.Run(t.Context(), pool, parseOne(t, drop), opts)
+	var mismatch *migrate.AcknowledgementMismatchError
+	require.ErrorAs(t, err, &mismatch)
+	assert.Equal(t, table, mismatch.Table)
+	assert.Equal(t, 2, kindIndexCount(t, pool, schema), "a mismatched acknowledgement drops nothing")
+
+	opts.AcceptBlocking = table
+	v, err := migrate.Run(t.Context(), pool, parseOne(t, drop), opts)
+	require.NoError(t, err)
+	assert.Equal(t, verdict.OutcomeExecuted, v.Outcome, v.Detail)
+	assert.False(t, v.BlockingPassthrough, "the proven drop runs, not the accepted blocking drop")
+	assert.Zero(t, kindIndexCount(t, pool, schema), "the parent's index and events_eu's attached index are gone")
+}
+
+// DROP INDEX ... CASCADE of the leftover is not the proven drop, which drops
+// the index and nothing else. The gate refuses it before reading the
+// catalog, as it refuses every cascading index drop, with no safer idiom to
+// resubmit, and nothing is dropped.
+func TestRunRefusesTheCascadeDropOfAnUnfinishedPartitionedIndex(t *testing.T) {
+	pool, url, schema := seedEventsWithUnfinishedRefKey(t)
+	opts := unfinishedDropOptions(url)
+	opts.AllowDestructive = schema + ".events"
+
+	v, err := migrate.Run(t.Context(), pool, parseOne(t, fmt.Sprintf("DROP INDEX %s.events_region_ref_key CASCADE", schema)), opts)
+
+	require.NoError(t, err)
+	assert.Equal(t, verdict.OutcomeRefused, v.Outcome)
+	assert.Equal(t, verdict.ReasonIndexStatement, v.Reason)
+	assert.Empty(t, v.SaferIdiom, "the concurrent drop does not accept CASCADE")
+	assert.Equal(t, 2, kindIndexCount(t, pool, schema), "a refusal drops nothing")
+}
+
+// An index build on a partition that does not hold the table's advisory
+// lock, such as one an operator runs by hand, stops the drop with code
+// invalid-index-build-in-flight before it queues for the partition's lock,
+// and nothing is dropped.
+func TestRunStopsTheUnfinishedIndexDropWhileAPartitionIndexIsBuilding(t *testing.T) {
+	pool, url, schema := seedEventsWithUnfinishedRefKey(t)
+	opts := unfinishedDropOptions(url)
+	opts.AllowDestructive = schema + ".events"
+
+	// A snapshot held open keeps the concurrent build in its wait phase.
+	holder, err := pool.BeginTx(t.Context(), pgx.TxOptions{IsoLevel: pgx.RepeatableRead})
+	require.NoError(t, err)
+	var one int
+	require.NoError(t, holder.QueryRow(t.Context(), `SELECT 1`).Scan(&one))
+	released := false
+	release := func() {
+		if !released {
+			released = true
+			require.NoError(t, holder.Rollback(context.WithoutCancel(t.Context())))
+		}
+	}
+	t.Cleanup(release)
+	manual, err := pgx.Connect(t.Context(), url)
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, manual.Close(context.WithoutCancel(t.Context()))) })
+	manualDone := make(chan error, 1)
+	go func() {
+		_, buildErr := manual.Exec(t.Context(), fmt.Sprintf(
+			`CREATE UNIQUE INDEX CONCURRENTLY events_us_region_ref_key ON %s.events_us (region, ref)`, schema))
+		manualDone <- buildErr
+	}()
+	const buildStartDeadline = 30 * time.Second
+	require.Eventually(t, func() bool {
+		var started bool
+		err := pool.QueryRow(t.Context(),
+			`SELECT EXISTS (SELECT 1 FROM pg_indexes WHERE schemaname = $1 AND indexname = 'events_us_region_ref_key')`,
+			schema).Scan(&started)
+		return err == nil && started
+	}, buildStartDeadline, 20*time.Millisecond, "the manual build must reach its catalog entry")
+
+	v, err := migrate.Run(t.Context(), pool, parseOne(t, fmt.Sprintf("DROP INDEX %s.events_region_ref_key", schema)), opts)
+
+	require.ErrorIs(t, err, executor.ErrInvalidIndexBuildInFlight)
+	assert.Equal(t, verdict.OutcomeFailed, v.Outcome)
+	assert.Equal(t, string(executor.CodeInvalidIndexBuildInFlight), v.Code)
+	assert.True(t, indexExists(t, pool, schema, "events_region_ref_key"), "nothing was dropped")
+	release()
+	require.NoError(t, <-manualDone)
 }
