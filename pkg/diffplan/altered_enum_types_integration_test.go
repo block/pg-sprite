@@ -25,6 +25,10 @@ const sqlstateInvalidTextRepresentation = "22P02"
 // key whose column types cannot be compared.
 const sqlstateDatatypeMismatch = "42804"
 
+// sqlstateUndefinedColumn is the SQLSTATE PostgreSQL raises for a column the
+// table does not have.
+const sqlstateUndefinedColumn = "42703"
+
 // orderStatusWithPending is the desired file for order_status after the
 // change adds 'pending' between the live labels 'new' and 'paid'.
 const orderStatusWithPending = `CREATE TYPE order_status AS ENUM ('new', 'pending', 'paid');`
@@ -303,4 +307,60 @@ func TestPlanKeepsTheErrorForALabelNoTypeCarries(t *testing.T) {
 	var serverErr *pgconn.PgError
 	require.ErrorAs(t, err, &serverErr)
 	assert.Equal(t, sqlstateInvalidTextRepresentation, serverErr.Code, err.Error())
+}
+
+// The table names 'pending', a label the change adds, and its index names a
+// column the table does not have. The live build stops at the CREATE TABLE
+// on the label and never reaches the index; the listed build passes the
+// CREATE TABLE and fails on the index. The file is wrong as written, so the
+// plan keeps the server's error for the index, not
+// AlteredEnumTypeUnboundError.
+func TestPlanKeepsTheErrorForALaterStatementTheLiveBuildNeverReached(t *testing.T) {
+	pool, schema := liveOrders(t)
+	desired := parseDesired(t, `
+		CREATE TABLE orders (
+			id bigint PRIMARY KEY,
+			status order_status NOT NULL DEFAULT 'pending'
+		);
+		CREATE INDEX orders_shipped_idx ON orders (shipped_at);`)
+
+	_, err := diffplan.Plan(t.Context(), pool, diffplan.Request{
+		Schema:           schema,
+		Desired:          desired,
+		AlteredEnumTypes: []statement.DesiredEnumType{newEnumType(t, orderStatusWithPending)},
+	})
+
+	require.ErrorIs(t, err, schemadiff.ErrDesiredStatementRejected)
+	_, unbound := errors.AsType[*diffplan.AlteredEnumTypeUnboundError](err)
+	assert.False(t, unbound, err.Error())
+	var serverErr *pgconn.PgError
+	require.ErrorAs(t, err, &serverErr)
+	assert.Equal(t, sqlstateUndefinedColumn, serverErr.Code, err.Error())
+}
+
+// The table names no label the change adds, and its index names a column
+// the table does not have, so the live types reject the index as the listed
+// ones do. The plan keeps the server's error, not
+// AlteredEnumTypeUnboundError.
+func TestPlanKeepsTheErrorTheLiveTypesRejectToo(t *testing.T) {
+	pool, schema := liveOrders(t)
+	desired := parseDesired(t, `
+		CREATE TABLE orders (
+			id bigint PRIMARY KEY,
+			status order_status NOT NULL DEFAULT 'new'
+		);
+		CREATE INDEX orders_shipped_idx ON orders (shipped_at);`)
+
+	_, err := diffplan.Plan(t.Context(), pool, diffplan.Request{
+		Schema:           schema,
+		Desired:          desired,
+		AlteredEnumTypes: []statement.DesiredEnumType{newEnumType(t, orderStatusWithPending)},
+	})
+
+	require.ErrorIs(t, err, schemadiff.ErrDesiredStatementRejected)
+	_, unbound := errors.AsType[*diffplan.AlteredEnumTypeUnboundError](err)
+	assert.False(t, unbound, err.Error())
+	var serverErr *pgconn.PgError
+	require.ErrorAs(t, err, &serverErr)
+	assert.Equal(t, sqlstateUndefinedColumn, serverErr.Code, err.Error())
 }
