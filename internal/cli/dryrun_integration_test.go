@@ -112,6 +112,51 @@ func TestMigrateDryRunPlansAnIndexRenameFromTheConstraintItBacks(t *testing.T) {
 	assert.Equal(t, 2, names, "dry-run must not rename anything")
 }
 
+// An index rename never runs through copy-and-swap, so the apply refuses a
+// restart or block-writes acknowledgement for it, even one naming the
+// index's own table, and nothing is renamed. The dry run ends in the same
+// error rather than planning the rename as executable.
+func TestMigrateDryRunEndsAnAcknowledgedIndexRenameInTheApplysError(t *testing.T) {
+	url := testutil.StartPostgres(t)
+	pool, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: url})
+	require.NoError(t, err)
+	defer pool.Close()
+	schema := testutil.NewSchema(t, pool)
+	_, err = pool.Exec(t.Context(), fmt.Sprintf(`
+		CREATE TABLE %[1]s.users (
+			id    int PRIMARY KEY,
+			email text NOT NULL
+		);
+		CREATE INDEX users_email_idx ON %[1]s.users (email)`, schema))
+	require.NoError(t, err)
+	rename := fmt.Sprintf("ALTER INDEX %s.users_email_idx RENAME TO users_contact_email_idx", schema)
+
+	for name, acknowledge := range map[string]func(*MigrateCmd){
+		"restart":      func(c *MigrateCmd) { c.Restart = schema + ".users" },
+		"block-writes": func(c *MigrateCmd) { c.BlockWrites = schema + ".users" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			apply := newMigrateCmd(url, rename)
+			acknowledge(apply)
+			applyErr := apply.run(t.Context(), &strings.Builder{})
+			require.ErrorIs(t, applyErr, migrate.ErrIndexRenameAcknowledgement)
+
+			dry := newMigrateCmd(url, rename)
+			acknowledge(dry)
+			dry.DryRun = true
+			dryErr := dry.run(t.Context(), &strings.Builder{})
+			require.ErrorIs(t, dryErr, migrate.ErrIndexRenameAcknowledgement)
+			assert.Equal(t, applyErr.Error(), dryErr.Error(), "the dry run must end in the apply's error")
+		})
+	}
+
+	var renamed bool
+	require.NoError(t, pool.QueryRow(t.Context(),
+		`SELECT EXISTS (SELECT 1 FROM pg_class WHERE relnamespace = $1::regnamespace AND relname = 'users_contact_email_idx')`,
+		schema).Scan(&renamed))
+	assert.False(t, renamed, "nothing must have been renamed")
+}
+
 // An enum type create names a type the schema does not hold yet, so its
 // dry run plans the create as executable, as the apply runs it, and creates
 // nothing. An acknowledgement that names a table ends the dry run in the

@@ -23,10 +23,22 @@ import (
 // error, with nothing executed. Call it once st is routed and before its
 // first gate, as Run checks the acknowledgements before any gate refuses.
 // schema.table is the resolved target, as for [AdmitCopySwapRoute].
+//
+// Run sends an index rename, an enum value add, an enum type create, and
+// the CREATE TABLE ... PARTITION OF of an online partition create to their
+// own executors before it resolves a target or reads these
+// acknowledgements, and each executor refuses them as not applying to it.
+// For those statements the error is that executor's, whatever table the
+// acknowledgement names: [ErrIndexRenameAcknowledgement],
+// [ErrEnumValueAcknowledgement], or [ErrCreatePartitionAcknowledgement].
+// It is returned before any database access, as is the mismatch error.
 func CheckCopySwapAcknowledgements(ctx context.Context, pool *pgxpool.Pool, st statement.Statement, schema, table string,
 	rs router.Statement, opts Options) error {
 	if opts.CopySwap.Restart == "" && opts.CopySwap.BlockWrites == "" {
 		return nil
+	}
+	if ownExecutor, err := rejectOwnExecutorAcks(st, opts); ownExecutor {
+		return err
 	}
 	target, err := resolveAdmissionTarget(st, schema, "check copy-and-swap acknowledgements")
 	if err != nil {
@@ -53,6 +65,25 @@ func CheckCopySwapAcknowledgements(ctx context.Context, pool *pgxpool.Pool, st s
 		return nil
 	}
 	return checkRestartRoute(target, rs)
+}
+
+// rejectOwnExecutorAcks reports whether [Run] sends st to its own executor
+// before it reads the table acknowledgements and, when it does, returns the
+// error that executor's acknowledgement check returns for opts.
+func rejectOwnExecutorAcks(st statement.Statement, opts Options) (bool, error) {
+	switch st.Kind() {
+	case statement.KindRenameIndex:
+		return true, rejectIndexRenameAcks(opts)
+	case statement.KindAddEnumValue, statement.KindCreateEnumType:
+		return true, RejectTypeStatementAcks(st, opts)
+	case statement.KindCreateTable:
+		// Only a PARTITION OF the online create takes reaches its executor;
+		// Run's gate refuses any other CREATE TABLE first.
+		if _, partition, err := statement.CreatedPartition(st.SQL()); err == nil && partition {
+			return true, rejectCreatePartitionAcks(opts)
+		}
+	}
+	return false, nil
 }
 
 // AdmitCopySwapPreflight is the dry run's reading of the copy-and-swap
