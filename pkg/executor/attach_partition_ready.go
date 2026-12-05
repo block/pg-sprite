@@ -227,17 +227,26 @@ func tableDeleteSetColumns(p catalogFK, key []int16) ([]int16, bool) {
 	return out, true
 }
 
-// attachForeignKeyLockedTables lists the tables the ATTACH takes SHARE ROW
-// EXCLUSIVE on through foreign keys, with the writes that lock conflicts
-// with: each table a foreign key of the parent references, with its
-// partitions when it is partitioned (CloneFkReferencing), and each table
-// whose own foreign key references the parent (CloneFkReferenced). The
-// ATTACH requests them while it holds ACCESS EXCLUSIVE on the table and the
-// DEFAULT partition, so their writers are waited out before it runs.
+// attachForeignKeyLockedTables lists the tables the ATTACH locks through
+// foreign keys, with the reads and writes its lock there conflicts with.
+// Each table a foreign key of the parent references (CloneFkReferencing)
+// it locks ACCESS EXCLUSIVE, with its partitions when it is partitioned:
+// adopting the table's foreign key drops that key's own action triggers on
+// the referenced table, and the online attach adopts every one, so its
+// readers and writers are both waited out. Each table whose own foreign key
+// references the parent (CloneFkReferenced) it locks at most SHARE ROW
+// EXCLUSIVE, so only its writers are. The ATTACH requests these locks while
+// it holds ACCESS EXCLUSIVE on the table and the DEFAULT partition, so their
+// holders are waited out before it runs. A table both references and is
+// referenced by keeps the wider set.
 func attachForeignKeyLockedTables(ctx context.Context, q querier, parentFKs []catalogFK, parentOID uint32) ([]lockedTable, error) {
-	var oids []uint32
+	type locked struct {
+		oid   uint32
+		modes []string
+	}
+	var want []locked
 	for _, fk := range parentFKs {
-		oids = append(oids, fk.refOID)
+		want = append(want, locked{oid: fk.refOID, modes: readAndWriteLockModes()})
 	}
 	rows, err := q.Query(ctx, attachReferencingTablesSQL, parentOID)
 	if err != nil {
@@ -247,15 +256,17 @@ func attachForeignKeyLockedTables(ctx context.Context, q querier, parentFKs []ca
 	if err != nil {
 		return nil, fmt.Errorf("list the tables referencing table %d: %w", parentOID, err)
 	}
-	oids = append(oids, referencing...)
+	for _, oid := range referencing {
+		want = append(want, locked{oid: oid, modes: writeLockModes()})
+	}
 	seen := map[uint32]bool{}
 	var tables []lockedTable
-	for _, oid := range oids {
-		if seen[oid] {
+	for _, w := range want {
+		if seen[w.oid] {
 			continue
 		}
-		seen[oid] = true
-		rel, found, err := relationByOID(ctx, q, oid)
+		seen[w.oid] = true
+		rel, found, err := relationByOID(ctx, q, w.oid)
 		if err != nil {
 			return nil, err
 		}
@@ -264,7 +275,7 @@ func attachForeignKeyLockedTables(ctx context.Context, q querier, parentFKs []ca
 			// longer locks it.
 			continue
 		}
-		tables = append(tables, lockedTable{schema: rel.schema, table: rel.name, descendants: rel.relkind == "p", modes: writeLockModes()})
+		tables = append(tables, lockedTable{schema: rel.schema, table: rel.name, descendants: rel.relkind == "p", modes: w.modes})
 	}
 	return tables, nil
 }

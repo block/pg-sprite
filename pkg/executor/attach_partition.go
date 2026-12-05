@@ -269,10 +269,11 @@ func attachPartitionOnline(ctx context.Context, pool *pgxpool.Pool, t attachPart
 		return attachPartitionResult{action: attachPartitionFound, bound: membership.bound, dropped: dropped}, nil
 	}
 	// INV: LK-2 — the ATTACH takes ACCESS EXCLUSIVE on the table and the
-	// DEFAULT partition, and then SHARE ROW EXCLUSIVE on the tables it
-	// reaches through foreign keys, so it requests its locks once no
-	// long-lived reader or writer holds the first two, and no long-lived
-	// writer the others, or once holderWait runs out.
+	// DEFAULT partition, then ACCESS EXCLUSIVE on the tables the parent's
+	// foreign keys reference and SHARE ROW EXCLUSIVE on the tables whose
+	// foreign keys reference the parent, so it requests its locks once no
+	// long-lived reader or writer holds the first three, and no long-lived
+	// writer the last, or once holderWait runs out.
 	var locked []lockedTable
 	for _, p := range t.proofs() {
 		locked = append(locked, p.lockedTables()...)
