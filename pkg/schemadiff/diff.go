@@ -915,8 +915,9 @@ func alterColumnChanges(table string, live, desired Column) ([]Change, error) {
 	// live is compared as the type change would leave it.
 	if desired.Identity != IdentityNone {
 		if after := identitySequenceAfterRetype(live, desired.Type); !sameSequence(after, desired.Sequence) {
-			return nil, unsupported(CauseIdentitySequence, "%w: column %q identity sequence differs between live (%s) and desired (%s)",
-				ErrUnsupportedChange, live.Name, formatSequence(after), formatSequence(desired.Sequence))
+			return nil, unsupported(CauseIdentitySequence, "%w: column %q identity sequence differs between live (%s) and desired (%s); declare it %s in the file to keep the live sequence",
+				ErrUnsupportedChange, live.Name, formatSequence(after), formatSequence(desired.Sequence),
+				identityClause(Column{Identity: desired.Identity, Sequence: after}))
 		}
 	}
 	if err := checkSerialSequenceType(live, desired); err != nil {

@@ -182,7 +182,7 @@ func TestRunDesiredRefusesGainingAndLosingAnIdentity(t *testing.T) {
 			live:    "",
 			desired: "GENERATED ALWAYS AS IDENTITY",
 			kind:    "",
-			detail:  "would become an identity column, which the plan cannot add; declare it without GENERATED ALWAYS AS IDENTITY in the file to keep the live column",
+			detail:  "would become an identity column, which the plan cannot add; declare the column as it is live, without GENERATED ALWAYS AS IDENTITY, in the file to keep it",
 		},
 		{
 			name:    "losing an identity",
