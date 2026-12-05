@@ -226,12 +226,14 @@ func refuseKeyTree(target indexTarget, tree []partitionNode) error {
 }
 
 // ensureLeaves gives each leaf the key constraint, in order, and records
-// what each step left.
+// what each step left. Each leaf's concurrent build reports to the run's
+// tracker, which shows its progress and stops it with Tracker.CancelBuild
+// (LK-2); the step's statement is reported once any earlier build's debris
+// is removed, just before the build runs, and the constraint's before it
+// runs.
 func (f *partitionedKeyFlow) ensureLeaves(ctx context.Context, leaves []partitionNode) error {
 	for _, n := range leaves {
-		buildSQL := leafKeyIndexSQL(f.req.spec, n, derivedPartitionIndexName(f.req.spec.name, n.oid))
-		f.startStep(progress.OperationConcurrentIndex, buildSQL)
-		res, err := ensureLeafKey(ctx, f.pool, f.req.spec, n, f.budget)
+		res, err := ensureLeafKeyExcept(ctx, f.pool, f.req.spec, n, nil, f.budget, f.tracker, f.startStep)
 		if res.buildStarted {
 			f.rep.Changed = true
 		}
