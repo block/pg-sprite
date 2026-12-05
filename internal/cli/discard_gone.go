@@ -97,26 +97,3 @@ func leftoversUnder(ctx context.Context, pool *pgxpool.Pool, store *checkpoint.S
 	}
 	return shadow || slot || publication, nil
 }
-
-// proveGoneTable proves the table gone for the discard, with the role's
-// replication access when it has it, as proveDiscardShape does: a role
-// without it can still discard an offline run, and the discard refuses a
-// slot drop under a proof without it before dropping anything.
-func proveGoneTable(ctx context.Context, pool *pgxpool.Pool, schema, table string) (discardProof, error) {
-	gone, err := preflight.CheckTableGone(ctx, pool, schema, table, true)
-	var replicationErr error
-	if _, ok := errors.AsType[*preflight.PrivilegeError](err); ok {
-		replicationErr = err
-		gone, err = preflight.CheckTableGone(ctx, pool, schema, table, false)
-	}
-	if err != nil {
-		return discardProof{}, err
-	}
-	return discardProof{
-		decodingName:   gone.DecodingName(),
-		replicationErr: replicationErr,
-		discard: func(ctx context.Context, runner *schemachange.Runner, pool *pgxpool.Pool) (schemachange.Discarded, error) {
-			return runner.DiscardGone(ctx, pool, gone)
-		},
-	}, nil
-}

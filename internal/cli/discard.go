@@ -124,28 +124,15 @@ func newDiscardReport(table string, outcome discardOutcome, discarded schemachan
 	return report
 }
 
-// discardProof is the proof one discard runs under, with the call that
-// discards under it: schemachange.Runner.Discard under the shape of a
-// table that stands, or schemachange.Runner.DiscardGone under the
-// preflight.GoneTable of one since dropped.
-type discardProof struct {
-	// decodingName is the slot and publication name the table derives.
-	decodingName string
-	// replicationErr is the access check's refusal of the role's
-	// replication access, nil when the proof covers it.
-	replicationErr error
-	discard        func(context.Context, *schemachange.Runner, *pgxpool.Pool) (schemachange.Discarded, error)
-}
-
 // run discards the stopped copy-and-swap run on the named table through
-// schemachange.Runner.Discard, under the shape proof the discard takes, or,
-// when no table bears the name but a stopped run left something under it,
-// through schemachange.Runner.DiscardGone. A refusal before anything was
-// dropped prints a refused report and returns verdict.ErrRefused; a
-// discard that fails after dropping part of what the run left prints a
-// stopped report, whose detail is the error, and returns the error behind
-// a line that points at the report. A failure before any drop that is not
-// a refusal, such as a connection failure, prints nothing.
+// schemachange.Runner.DiscardByName, which proves the table's shape when
+// it stands and its absence when it is gone, and discards under that
+// proof. A refusal before anything was dropped prints a refused report
+// and returns verdict.ErrRefused; a discard that fails after dropping
+// part of what the run left prints a stopped report, whose detail is the
+// error, and returns the error behind a line that points at the report.
+// A failure before any drop that is not a refusal, such as a connection
+// failure, prints nothing.
 func (c *DiscardCmd) run(ctx context.Context, out io.Writer) error {
 	if !strings.Contains(c.Table, ".") {
 		return fmt.Errorf("discard needs the table as SCHEMA.TABLE, as --restart names it; got %q", c.Table)
@@ -164,16 +151,9 @@ func (c *DiscardCmd) run(ctx context.Context, out io.Writer) error {
 	if err != nil {
 		return err
 	}
-
-	proof, err := proveDiscard(ctx, pool, schema, table, exists)
-	if err != nil {
-		cause, ok := discardPreflightRefusal(err)
-		if !ok {
-			return fmt.Errorf("discard %s: %w", c.Table, err)
-		}
-		report := newDiscardReport(c.Table, discardOutcomeRefused, schemachange.Discarded{})
-		report.Cause, report.Detail = cause, err.Error()
-		return c.finish(out, report, verdict.ErrRefused)
+	var database string
+	if err := pool.QueryRow(ctx, `SELECT pg_catalog.current_database()::pg_catalog.text`).Scan(&database); err != nil {
+		return fmt.Errorf("read the database of %s: %w", c.Table, err)
 	}
 	runner, err := schemachange.NewRunner(cfg, store, c.runOptions())
 	if err != nil {
@@ -183,16 +163,9 @@ func (c *DiscardCmd) run(ctx context.Context, out io.Writer) error {
 		"schema", schema, "table", table, "table_exists", exists)
 	discardCtx, cancel := context.WithTimeout(ctx, discardTimeout)
 	defer cancel()
-	discarded, err := proof.discard(discardCtx, runner, pool)
-	replicationErr := proof.replicationErr
+	discarded, err := runner.DiscardByName(discardCtx, pool, schema, table)
 	if err == nil {
 		return c.finish(out, newDiscardReport(c.Table, completedOutcome(discarded), discarded), nil)
-	}
-	if errors.Is(err, preflight.ErrCopySwapProofMismatch) && replicationErr != nil {
-		// The run holds a slot, and dropping it needs the replication
-		// access the role lacks: the access check's own refusal says
-		// which grant gives it.
-		err = fmt.Errorf("%w: %w", err, replicationErr)
 	}
 	outcome, cause := discardFailure(err, discarded)
 	switch outcome {
@@ -210,7 +183,7 @@ func (c *DiscardCmd) run(ctx context.Context, out io.Writer) error {
 		report := newDiscardReport(c.Table, outcome, discarded)
 		report.Cause, report.Detail = cause, err.Error()
 		if errors.Is(err, decode.ErrSlotDroppedPublicationLeft) {
-			report.PublicationLeft = proof.decodingName
+			report.PublicationLeft = preflight.CopySwapDecodingName(database, schema, table)
 		}
 		stopped := fmt.Errorf("discard %s: %w", c.Table, err)
 		if writeErr := c.write(out, report); writeErr != nil {
@@ -330,73 +303,14 @@ func resolveDiscardTable(ctx context.Context, pool *pgxpool.Pool, flat string) (
 	}
 }
 
-// proveDiscard proves the table for the discard: its shape when it
-// exists, its absence when it is gone.
-func proveDiscard(ctx context.Context, pool *pgxpool.Pool, schema, table string, exists bool) (discardProof, error) {
-	if !exists {
-		return proveGoneTable(ctx, pool, schema, table)
-	}
-	shape, replicationErr, err := proveDiscardShape(ctx, pool, schema, table)
-	if err != nil {
-		return discardProof{}, err
-	}
-	return discardProof{
-		decodingName:   shape.DecodingName(),
-		replicationErr: replicationErr,
-		discard: func(ctx context.Context, runner *schemachange.Runner, pool *pgxpool.Pool) (schemachange.Discarded, error) {
-			return runner.Discard(ctx, pool, shape)
-		},
-	}, nil
-}
-
-// proveDiscardShape proves the table for the discard: the copy-and-swap
-// privileges and shape, with no environment check, since a discard grows
-// nothing. Replication access is proven when the role has it, since
-// dropping a live run's slot needs it; a role without it can still discard
-// an offline run, and the discard refuses a slot drop under a proof without
-// it before dropping anything. replicationErr is the access check's
-// refusal of the role's replication access, nil when the proof covers it.
-func proveDiscardShape(ctx context.Context, pool *pgxpool.Pool, schema, table string) (shape preflight.CopySwapShape, replicationErr, err error) {
-	role, err := preflight.CheckPrivileges(ctx, pool, schema, table,
-		preflight.Requirement{Tier: preflight.TierCopyAndSwap, LogicalDecoding: true})
-	if _, ok := errors.AsType[*preflight.PrivilegeError](err); ok {
-		replicationErr = err
-		role, err = preflight.CheckPrivileges(ctx, pool, schema, table,
-			preflight.Requirement{Tier: preflight.TierCopyAndSwap})
-	}
-	if err != nil {
-		return preflight.CopySwapShape{}, nil, err
-	}
-	shape, err = preflight.CheckCopySwapShape(ctx, pool, schema, table, role)
-	if err != nil {
-		return preflight.CopySwapShape{}, nil, err
-	}
-	return shape, replicationErr, nil
-}
-
-// discardPreflightRefusal sorts an error from proving the table into the
-// refusal cause it stands for: a missing privilege, or a table shape the
-// copy-and-swap route does not take, or a relation that is not a table
-// under the name of one since dropped. Anything else is not a refusal.
-func discardPreflightRefusal(err error) (string, bool) {
-	if _, ok := errors.AsType[*preflight.PrivilegeError](err); ok {
-		return string(verdict.ReasonInsufficientPrivileges), true
-	}
-	if errors.Is(err, preflight.ErrRelationExists) {
-		return discardCauseRelationExists, true
-	}
-	if cause := preflight.CopySwapRefusalCauseOf(err); cause != "" {
-		return string(cause), true
-	}
-	return "", false
-}
-
-// discardRefusal sorts an error from the discard into the refusal cause it
-// stands for. A shadow refusal carries its own cause; a lock another
-// session holds, a lock session that cannot read its own start, a held
-// unrecorded slot, a slot the role may not drop, and a relation made under
-// the name of a table since dropped are refusals of their own. Anything
-// else is not a refusal.
+// discardRefusal sorts an error from the discard, its proof of the table
+// included, into the refusal cause it stands for. A shadow refusal
+// carries its own cause; a lock another session holds, a lock session
+// that cannot read its own start, a held unrecorded slot, a slot the role
+// may not drop, a missing privilege, and a relation under the name of a
+// table since dropped are refusals of their own, and a table shape the
+// copy-and-swap route does not take carries the preflight's cause.
+// Anything else is not a refusal.
 func discardRefusal(err error) (string, bool) {
 	if cause := schemachange.RefusalCauseOf(err); cause != "" {
 		return string(cause), true
@@ -413,8 +327,14 @@ func discardRefusal(err error) (string, bool) {
 	if errors.Is(err, preflight.ErrCopySwapProofMismatch) {
 		return string(verdict.ReasonInsufficientPrivileges), true
 	}
+	if _, ok := errors.AsType[*preflight.PrivilegeError](err); ok {
+		return string(verdict.ReasonInsufficientPrivileges), true
+	}
 	if errors.Is(err, preflight.ErrRelationExists) {
 		return discardCauseRelationExists, true
+	}
+	if cause := preflight.CopySwapRefusalCauseOf(err); cause != "" {
+		return string(cause), true
 	}
 	return "", false
 }
