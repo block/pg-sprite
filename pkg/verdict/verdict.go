@@ -920,6 +920,15 @@ type Verdict struct {
 	// is not this table's run, a slot of the derived name that is not the
 	// route's) and resume-shadow-gone, whose shadow is gone.
 	StandingRun *StandingRun `json:"standing_run,omitempty"`
+	// PartitionedIndexes is set on a refusal with cause
+	// partitioned-index-rebuild and names, in name order, the partitioned
+	// indexes that read the retyped column, each with its kind. The change
+	// runs without the tree-wide lock once none reads the column, so Detail
+	// names dropping them first only when every one is plain
+	// (preflight.PartitionedIndex.Droppable); a unique index, or one that
+	// backs a constraint, leaves only the locked --force run. Nil for every
+	// other verdict.
+	PartitionedIndexes []preflight.PartitionedIndex `json:"partitioned_indexes,omitempty"`
 }
 
 // RefusalCause is one of several causes behind a refusal: its typed cause,
