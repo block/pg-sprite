@@ -1048,18 +1048,19 @@ the window; the host sets the statement's `AcceptsDefaultWriteWindow` from it, s
 relays shows the window. The fingerprint does not cover that field, which only explains the plan.
 `--force` runs the blocking `ATTACH PARTITION` as written.
 
-`executor.CreatePartitionOnline` (and `CreatePartitionOnlineAsStep`) runs a reviewed bare
-`CREATE TABLE name PARTITION OF schema.parent FOR VALUES ...` through the same flow, under the
-same lock. Before it creates anything it makes the refusals that depend only on the parent: a
-parent that is not partitioned, a `DEFAULT` partition that is not a plain table or whose write
-window is not accepted, and a bound the attach cannot prove, so none of them leaves a table under
-the name. It then creates the table standalone with the parent's columns (`CREATE TABLE name (LIKE
-parent ...)`), recorded as a step of kind `table` with action `created`, or `found` when a rerun
-finds the table, and runs the online attach of it with the `CREATE`'s own bound. A table of that
-name that holds rows, when the run first finds it or under the `ATTACH`'s own lock, is refused with
-`attach-partition-table`: the `CREATE` makes a new, empty partition. A statement with any other
-clause is refused with `attach-partition-unsupported-shape`. A host that switches on a step's
-`kind` should treat a kind it does not know as informational, since new steps may be added.
+`executor.CreatePartitionOnline` (and `CreatePartitionOnlineAsStep`) runs a reviewed bare `CREATE
+TABLE name PARTITION OF schema.parent FOR VALUES ...` through the same flow, under the same lock.
+Before it creates anything it makes the refusals that depend only on the parent: a parent that is
+not partitioned, a `DEFAULT` partition that is not a plain or partitioned table, or has a partition
+below it that is neither, or whose write window is not accepted, and a bound the attach cannot
+prove, so none of them leaves a table under the name. It then creates the table standalone with the
+parent's columns (`CREATE TABLE name (LIKE parent ...)`), recorded as a step of kind `table` with
+action `created`, or `found` when a rerun finds the table, and runs the online attach of it with
+the `CREATE`'s own bound. A table of that name that holds rows, when the run first finds it or
+under the `ATTACH`'s own lock, is refused with `attach-partition-table`: the `CREATE` makes a new,
+empty partition. A statement with any other clause is refused with
+`attach-partition-unsupported-shape`. A host that switches on a step's `kind` should treat a kind
+it does not know as informational, since new steps may be added.
 
 `migrate.Run` routes a bare, schema-qualified `CREATE TABLE schema.name PARTITION OF
 schema.parent FOR VALUES ...` to it, with no acknowledgement. What a host sees:
@@ -1123,7 +1124,7 @@ rerunning, see [abandoning a stopped attach](#abandoning-a-stopped-attach).
 | Outcome | Persists | Retry | Orchestrator action |
 | --- | --- | --- | --- |
 | `attach-partition-unsupported-shape` | nothing | no, permanent | The statement is not one `ATTACH PARTITION ... FOR VALUES` on a schema-qualified parent (another statement, an unqualified parent, a `DEFAULT` bound; `migrate.Run` never sends it a `DEFAULT` bound, which stays `not-native-safe-rewrite-required` there), or, for `CreatePartitionOnline`, not a bare `CREATE TABLE ... PARTITION OF ... FOR VALUES`. Fix the statement |
-| `attach-partition-table` | nothing added; a proof an earlier run left on the `DEFAULT` partition is dropped | no, permanent | The new table is missing, not a plain table, already a partition or inheritance child, or its columns differ from the parent's by name, type, or collation; or the `DEFAULT` partition is not a plain table; or, for `CreatePartitionOnline`, a table of that name holds rows. The dry run reports a missing table, one that is not a plain table, and a child table as the same refusal (`AdmitOnlineAttachCatalog`). An operator fixes the table, then the same statement runs |
+| `attach-partition-table` | nothing added; a proof an earlier run left on the `DEFAULT` partition is dropped | no, permanent | The new table is missing, not a plain table, already a partition or inheritance child, or its columns differ from the parent's by name, type, or collation; or the `DEFAULT` partition is not a plain or partitioned table, or has a partition below it that is neither, such as a foreign table; or, for `CreatePartitionOnline`, a table of that name holds rows. The dry run reports a missing table, one that is not a plain table, and a child table as the same refusal (`AdmitOnlineAttachCatalog`). An operator fixes the table, then the same statement runs |
 | `attach-partition-default-window` | nothing added; a proof an earlier run left on the `DEFAULT` partition is dropped | no, permanent | The parent has a `DEFAULT` partition and the caller did not accept its write window. Set `AcceptDefaultWriteWindow`, or detach the `DEFAULT` partition first |
 | `pool-too-small` | nothing | no, permanent | The pool holds fewer connections than a concurrent index build needs; refused before the lock is taken. Resize the pool |
 | `data-fault` | the new table's work so far, its bound proof `NOT VALID`; never the `DEFAULT` partition's proof | no, permanent | Rows of the new table fall outside the bound or break a `CHECK` of the parent, or rows of the `DEFAULT` partition fall inside the bound; the error names the table and the `CHECK`, and carries SQLSTATE `23514` (`check_violation`). Move or correct those rows, then rerun |
@@ -1136,7 +1137,7 @@ rerunning, see [abandoning a stopped attach](#abandoning-a-stopped-attach).
 | `invalid-index-own-leftover` with `cancelled-externally` inside | the new table's work so far, and the invalid index the stopped build left; the index step runs before the `DEFAULT` partition's proof is added, so there is none to drop | yes | A host stopped one of the index step's concurrent builds with `Tracker.CancelBuild`, or an operator cancelled its backend. Rerun the same statement when the attach is wanted again: the rerun proves the invalid index abandoned, removes it, and builds it again |
 | `partitioned-key-name-taken`, `partitioned-key-conflict`, `partitioned-key-nullable-column` | the new table's work so far; the index step runs before the `DEFAULT` partition's proof is added, so there is none to drop | no, permanent | The parent's `PRIMARY KEY` or `UNIQUE` constraint reaches the new table through the partitioned key build's leaf step, and the new table stands in its way: a relation or constraint holds the name the key needs, the table already has a key constraint that conflicts with the parent's, or a primary key column allows NULL. Its error names the table to attach. An operator resolves it, then the same statement resumes |
 | `invariant-violation`, `table-lock-unconfirmed`, `table-lock-held`, and the index step's own codes | as for the row above | as in [the partitioned index build table](#outcomes-of-a-partitioned-index-build) | Route as there |
-| the foreign key step's own codes (`partitioned-foreign-key-conflict`, `partitioned-foreign-key-referenced-table`, `partitioned-foreign-key-name-taken`) and its `data-fault` with SQLSTATE `23503` | as for the row above | as in [the partitioned foreign key build table](#outcomes-of-a-partitioned-foreign-key-build) | Route as there. `partitioned-foreign-key-conflict` also covers two foreign keys of the parent that differ only in their `ON DELETE` column list, which the attach does not compare: an operator drops one of the two, or runs the plain blocking `ATTACH PARTITION` |
+| the foreign key step's own codes (`partitioned-foreign-key-conflict`, `partitioned-foreign-key-referenced-table`, `partitioned-foreign-key-name-taken`) and its `data-fault` with SQLSTATE `23503` | as for the row above | as in [the partitioned foreign key build table](#outcomes-of-a-partitioned-foreign-key-build) | Route as there. `partitioned-foreign-key-conflict` also covers two foreign keys of the parent that differ only in their `ON DELETE` column list, which the attach does not compare: an operator drops one of the two, or runs the plain blocking `ATTACH PARTITION`. It also covers a `NOT VALID` foreign key on the table that differs from the parent's only in that list, which the attach adopts and validates under its lock from PostgreSQL 18 and pg-sprite's check before the `ATTACH` counts on 15 to 17: an operator recreates it with the parent's list, which the error names, or drops it, then the same statement resumes. The step decides every parent foreign key before it adds the first, so this refusal adds no foreign key; the proof, `NOT NULL`, and index steps before it keep what they built |
 
 Rows that break a proof `CHECK` stop the run with an `*executor.AttachProofViolationError`,
 which a host reads with `errors.As` rather than parsing the error text.

@@ -144,8 +144,8 @@ const (
 	// key that keeps the parent's from adopting the requested one as the
 	// only one, such as a second one of the requested definition or one the
 	// parent's statement could adopt whose ON DELETE column list is not the
-	// requested one;
-	// nothing was added to it.
+	// requested one, which for an online attach includes one that is NOT
+	// VALID; nothing was added to it.
 	CodePartitionedForeignKeyConflict Code = "partitioned-foreign-key-conflict"
 	// CodePartitionedForeignKeyReferencedTable: the foreign key references a
 	// table that is not a plain table outside the partition tree; nothing
@@ -200,7 +200,8 @@ const (
 	CodeAttachPartitionUnsupportedShape Code = "attach-partition-unsupported-shape"
 	// CodeAttachPartitionTable: the table the online attach attaches is not
 	// a standalone plain table with the parent's columns, or the parent's
-	// DEFAULT partition is not a plain table; nothing was added.
+	// DEFAULT partition is not a plain or partitioned table, or has a
+	// partition below it that is neither; nothing was added.
 	CodeAttachPartitionTable Code = "attach-partition-table"
 	// CodeAttachPartitionDefaultWindow: the parent has a DEFAULT partition
 	// and the caller did not accept the write window its proof opens;

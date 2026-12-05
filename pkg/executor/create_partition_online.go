@@ -68,9 +68,9 @@ const (
 // column order is attached as it is.
 //
 // The refusals that depend only on the parent, a parent that is not a
-// partitioned table, a DEFAULT partition that is not a plain table or whose
-// write window was not accepted, and a bound the attach cannot prove, are
-// made before the table is created, so they leave nothing behind.
+// partitioned table, a DEFAULT partition whose rows the exclusion proof cannot
+// prove or whose write window was not accepted, and a bound the attach cannot
+// prove, are made before the table is created, so they leave nothing behind.
 //
 // The report is the attach's, with the table step first.
 func CreatePartitionOnline(ctx context.Context, cfg dbconn.Config, pool *pgxpool.Pool, pt preflight.PreflightedTable, sql string, o AttachPartitionOptions) (AttachPartitionReport, error) {
@@ -167,12 +167,12 @@ func requireNoRows(ctx context.Context, q querier, schema, name string) error {
 
 // refuseParent returns, before the table is created, the attach's refusals
 // that depend only on the parent: a parent that is not a partitioned table,
-// a DEFAULT partition that is not a plain table or whose write window the
-// caller did not accept, and a bound the attach cannot prove. Each would
-// otherwise stop the run after the create, and leave an empty table under
-// the name for the operator to drop. A table already under the name is
-// left to the attach, which refuses the same way, and finds a table a
-// finished run attached.
+// a DEFAULT partition whose rows the exclusion proof cannot prove or whose
+// write window the caller did not accept, and a bound the attach cannot
+// prove. Each would otherwise stop the run after the create, and leave an
+// empty table under the name for the operator to drop. A table already under
+// the name is left to the attach, which refuses the same way, and finds a
+// table a finished run attached.
 func (f attachPartitionFlow) refuseParent(ctx context.Context, schema string) error {
 	var parentOID uint32
 	err := briefTx{pool: f.pool}.run(ctx, "resolve the parent of the partition", f.searchPath, false, func(ctx context.Context, tx pgx.Tx) error {

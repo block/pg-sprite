@@ -287,8 +287,8 @@ func readAttachNotNullHelpers(ctx context.Context, q querier, table attachTable)
 
 // resolveAttachLeftoverTables resolves the parent, the table as the
 // statement spells it under searchPath, and the parent's DEFAULT partition
-// when it is a plain table, which is the only kind the flow adds a proof to.
-// Unlike the flow's resolve, it does not compare the table's columns with
+// when it is a plain or partitioned table, the kinds the flow adds a proof
+// to. Unlike the flow's resolve, it does not compare the table's columns with
 // the parent's: a table changed since its run stopped still carries what
 // the run left.
 func resolveAttachLeftoverTables(ctx context.Context, tx briefTx, attach statement.AttachPartition, searchPath []string) (attachResolved, error) {
@@ -331,7 +331,7 @@ func resolveAttachLeftoverTables(ctx context.Context, tx briefTx, attach stateme
 		if err != nil {
 			return err
 		}
-		if found && deflt.relkind == "r" {
+		if found && (deflt.relkind == "r" || deflt.relkind == "p") {
 			r.deflt = deflt
 		}
 		return nil
