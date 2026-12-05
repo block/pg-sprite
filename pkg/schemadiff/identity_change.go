@@ -33,7 +33,7 @@ func checkIdentityChange(table string, live, desired Column) error {
 		return unsupported(CauseIdentity, "%w: %s", ErrUnsupportedChange, gainIdentityRefusal(table, live, desired))
 	default:
 		return unsupported(CauseIdentity,
-			"%w: column %q would stop being an identity column, which the plan cannot drop; declare it %s in the file to keep the live column, or run ALTER TABLE %s ALTER COLUMN %s DROP IDENTITY on the target, then plan again",
+			"%w: column %q would stop being an identity column, which the plan cannot drop; declare it `%s` in the file to keep the live column, or run `ALTER TABLE %s ALTER COLUMN %s DROP IDENTITY` on the target, then plan again",
 			ErrUnsupportedChange, live.Name, identityClause(live), table, pgx.Identifier{live.Name}.Sanitize())
 	}
 }
@@ -41,7 +41,7 @@ func checkIdentityChange(table string, live, desired Column) error {
 // gainIdentityRefusal words the refusal of a column that would become an
 // identity column.
 func gainIdentityRefusal(table string, live, desired Column) string {
-	text := fmt.Sprintf("column %q would become an identity column, which the plan cannot add; declare the column as it is live, without %s, in the file to keep it",
+	text := fmt.Sprintf("column %q would become an identity column, which the plan cannot add; declare the column as it is live, without `%s`, in the file to keep it",
 		live.Name, identityClause(Column{Identity: desired.Identity}))
 	if !live.NotNull {
 		return text + "; to add the identity, first declare the column NOT NULL without it and plan that change, since an identity column must be NOT NULL"
@@ -50,7 +50,7 @@ func gainIdentityRefusal(table string, live, desired Column) string {
 	if !ok {
 		return text
 	}
-	text += ", or run " + command + " on the target, then plan again; the sequence is set past every id the table holds when the transaction commits"
+	text += ", or run `" + command + "` on the target, then plan again; the sequence is set past every id the table holds when the transaction commits"
 	if live.SequenceDefault {
 		text += fmt.Sprintf("; the old sequence %s stays, owned by nothing, and can be dropped once nothing else reads it", live.SequenceName)
 	}

@@ -17,10 +17,10 @@ import (
 var (
 	// printedTransaction is the transaction a gain-identity refusal names,
 	// from its BEGIN to its COMMIT.
-	printedTransaction = regexp.MustCompile(`run (BEGIN;.*?COMMIT;) on the target`)
+	printedTransaction = regexp.MustCompile("run `(BEGIN;[^`]*?COMMIT;)` on the target")
 	// printedDeclaration is the identity declaration an identity sequence
 	// refusal names.
-	printedDeclaration = regexp.MustCompile(`declare it (GENERATED .*?) in the file to keep the live sequence`)
+	printedDeclaration = regexp.MustCompile("declare it `(GENERATED [^`]*?)` in the file to keep the live sequence")
 )
 
 func identityPool(t *testing.T) (*pgxpool.Pool, string) {
