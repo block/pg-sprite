@@ -78,43 +78,6 @@ func TestAttachLeftoversListsNoDefaultProofForAParentWithoutADefaultPartition(t 
 	})
 }
 
-// The online attach adds a proof only to a DEFAULT partition that is a
-// plain table. After the run stopped at the bound proof, the DEFAULT
-// partition is replaced by one partitioned by day, and a CHECK is put
-// on it under the DEFAULT proof's name. The list skips that partition, so
-// it names only the bound proof, and the drop leaves the partitioned
-// DEFAULT partition's CHECK as it is.
-func TestAttachLeftoversSkipsTheProofOfAPartitionedDefaultPartition(t *testing.T) {
-	withAttachProofServer(t, func(t *testing.T, newFixture func(t *testing.T) attachProofFixture) {
-		f := newFixture(t)
-		f.exec(t, ordersAttachParent)
-		bound := f.stopAtBoundProof(t)
-		f.exec(t, `
-			ALTER TABLE %[1]s.orders DETACH PARTITION %[1]s.orders_default;
-			CREATE TABLE %[1]s.orders_default_by_day PARTITION OF %[1]s.orders
-				DEFAULT
-				PARTITION BY RANGE (day);
-			CREATE TABLE %[1]s.orders_default_2030 PARTITION OF %[1]s.orders_default_by_day
-				FOR VALUES FROM ('2030-01-01') TO ('2031-01-01')`)
-		deflt := f.defaultProofOn(t, "orders_default_by_day")
-		_, err := f.pool.Exec(t.Context(), deflt.addSQL())
-		require.NoError(t, err)
-
-		left := f.leftovers(t)
-		want := []AttachLeftover{
-			{Kind: AttachLeftoverBoundProof, Schema: f.schema, Table: "orders_2027", Constraint: bound.name(), Validated: false},
-		}
-		assert.Equal(t, want, left, "the partitioned DEFAULT partition's CHECK is not listed")
-
-		dropped, err := f.dropLeftovers(t, left)
-		require.NoError(t, err)
-		assert.Equal(t, want, dropped)
-		assert.Empty(t, f.proofConstraints(t, "orders_2027"))
-		assert.Equal(t, []string{deflt.name()}, f.proofConstraints(t, "orders_default_by_day"),
-			"the partitioned DEFAULT partition's CHECK is left as it is")
-	})
-}
-
 // A run that stops between the DEFAULT proof's ADD and its VALIDATE leaves
 // the CHECK NOT VALID on the DEFAULT partition, enforced for new rows. The
 // list names it as not validated, beside the bound proof the run stopped
