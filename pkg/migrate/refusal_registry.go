@@ -150,6 +150,7 @@ func siteRefusals() []siteRefusal {
 		{"declarative-foreign-key/undeclarable", plan.UndeclarableForeignKeyRefusal()},
 		{"plan-incoherent", planIncoherentRefusal()},
 		{"copy-and-swap-not-enabled", copySwapNotEnabledRefusal()},
+		{"partitioned-index-rebuild", partitionedIndexRebuildRefusal()},
 		{"copy-and-swap-run-stopped", copySwapRunStoppedRefusal()},
 		{"row-security-unsupported", rowSecurityUnsupportedRefusal()},
 		{"row-security-missing-table", plan.RowSecurityMissingTableRefusal()},
@@ -228,8 +229,8 @@ func admissionSentinels() []error {
 // foreign key build's catalog refusals that the imperative front door maps to
 // a refusal verdict when the build returned them before it gave any
 // partition the foreign key (partitionedForeignKeyRefusalVerdict checks
-// that): the parent stands in the way, the referenced table is one the build
-// does not take, or a partition is itself partitioned. The build reads these
+// that): the parent stands in the way, or the referenced table is one the
+// build does not take. The build reads these
 // before it touches a partition, and the tree again on a later pass, so the
 // same error after a partition got its foreign key is a failed verdict
 // instead.
@@ -237,7 +238,6 @@ func partitionedForeignKeySentinels() []error {
 	return []error{
 		executor.ErrPartitionedForeignKeyParentConflict,
 		executor.ErrPartitionedForeignKeyReferencedTable,
-		executor.ErrPartitionedForeignKeySubPartitioned,
 	}
 }
 
@@ -245,9 +245,8 @@ func partitionedForeignKeySentinels() []error {
 // catalog refusal. A parent that already has another constraint under the
 // name, or the same foreign key under another name, is a catalog collision:
 // environmental, since the same statement runs once the table changes. A
-// referenced table that is partitioned, foreign, a view, or inside the tree,
-// and a sub-partitioned partition, are shapes the build does not take yet: a
-// capability boundary. ok is false for an error outside
+// referenced table that is partitioned, foreign, a view, or inside the tree
+// is a shape the build does not take yet: a capability boundary. ok is false for an error outside
 // partitionedForeignKeySentinels().
 func partitionedForeignKeyRefusal(err error) (verdict.Refusal, bool) {
 	if !isInSentinelSet(err, partitionedForeignKeySentinels()) {
@@ -293,15 +292,14 @@ func admissionRefusal(err error) (verdict.Refusal, bool) {
 // partitionedKeySentinels is the closed set of the partitioned key build's
 // catalog refusals that the imperative front door maps to a refusal verdict
 // when the build returned them before it changed anything
-// (partitionedKeyBuild checks that): the parent stands in the way, a primary
-// key column allows NULL, or a partition is itself partitioned. The build
-// reads these before it touches a partition, and on a later pass too, so the
-// same error after the build changed a partition is a failed verdict instead.
+// (partitionedKeyBuild checks that): the parent stands in the way, or a
+// primary key column allows NULL. The build reads these before it touches a
+// partition, and on a later pass too, so the same error after the build
+// changed a partition is a failed verdict instead.
 func partitionedKeySentinels() []error {
 	return []error{
 		executor.ErrPartitionedKeyParentConflict,
 		executor.ErrPartitionedKeyNullableColumn,
-		executor.ErrPartitionedKeySubPartitioned,
 	}
 }
 
@@ -310,15 +308,10 @@ func partitionedKeySentinels() []error {
 // name, or a relation holding the index's name is a catalog collision, and a
 // primary key column that allows NULL waits on the operator making it NOT
 // NULL: both are environmental, since the same statement runs once the table
-// changes. A sub-partitioned partition is a tree the build does not take yet,
-// a capability boundary. ok is false for an error outside
-// partitionedKeySentinels().
+// changes. ok is false for an error outside partitionedKeySentinels().
 func partitionedKeyRefusal(err error) (verdict.Refusal, bool) {
 	if !isInSentinelSet(err, partitionedKeySentinels()) {
 		return verdict.Refusal{}, false
-	}
-	if errors.Is(err, executor.ErrPartitionedKeySubPartitioned) {
-		return verdict.CapabilityBoundary(verdict.ReasonUnsupportedStatement), true
 	}
 	return verdict.Environmental(verdict.ReasonUnsupportedStatement), true
 }

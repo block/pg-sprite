@@ -2,9 +2,11 @@ package schemadiff_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -168,17 +170,63 @@ func TestRenderWithForeignKeysRefusesASelfReferenceThroughAStandaloneIndex(t *te
 	assert.Empty(t, changes)
 }
 
-// A row-security file cannot carry a foreign key, so a table with both is
-// refused rather than rendered without one of them.
-func TestRenderWithForeignKeysAndRowSecurityRefusesAnOutgoingKey(t *testing.T) {
+// A table with row security and foreign keys, one into its own schema and
+// one into another schema the render lists, renders as one row-security file
+// that round-trips to no change. The file's scratch build binds each key to
+// an empty copy of the live table it references, so it completes while a
+// writer holds both live tables, which a key bound to them would wait on.
+func TestRenderWithForeignKeysAndRowSecurityRoundTrips(t *testing.T) {
 	pool, schema := foreignKeyPool(t,
 		"CREATE TABLE %[1]s.users (id bigint PRIMARY KEY)",
-		"CREATE TABLE %[1]s.orders (id bigint PRIMARY KEY, user_id bigint REFERENCES %[1]s.users)",
-		"ALTER TABLE %[1]s.orders ENABLE ROW LEVEL SECURITY",
 	)
+	auth := schema + "_auth"
+	_, err := pool.Exec(t.Context(), fmt.Sprintf(`
+		CREATE SCHEMA %[2]s;
+		CREATE TABLE %[2]s.users (id uuid PRIMARY KEY);
+		CREATE TABLE %[1]s.orders (
+			id bigint PRIMARY KEY,
+			user_id bigint REFERENCES %[1]s.users,
+			owner_id uuid NOT NULL REFERENCES %[2]s.users (id) ON DELETE CASCADE
+		);
+		ALTER TABLE %[1]s.orders ENABLE ROW LEVEL SECURITY;
+		CREATE POLICY own_orders ON %[1]s.orders USING (owner_id IS NOT NULL)`, schema, auth))
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_, err := pool.Exec(context.WithoutCancel(t.Context()), fmt.Sprintf("DROP SCHEMA IF EXISTS %s CASCADE", auth))
+		if err != nil {
+			t.Logf("drop schema %s: %v", auth, err)
+		}
+	})
 
 	live, err := schemadiff.Introspect(t.Context(), pool, schema, "orders")
 	require.NoError(t, err)
-	_, err = schemadiff.RenderWith(live, schemadiff.RenderOptions{ForeignKeys: true, RowSecurity: true})
-	require.ErrorIs(t, err, statement.ErrRowSecurityForeignKey)
+	rendered, err := schemadiff.RenderWith(live, schemadiff.RenderOptions{ForeignKeys: true, RowSecurity: true, ForeignKeySchemas: []string{auth}})
+	require.NoError(t, err)
+	assert.Contains(t, rendered, "REFERENCES users(id)")
+	assert.Contains(t, rendered, fmt.Sprintf("REFERENCES %s.users(id) ON DELETE CASCADE", auth))
+	assert.Contains(t, rendered, `CREATE POLICY "own_orders" ON "orders"`)
+	ds, err := statement.ParseDesiredWithRowSecurity(rendered)
+	require.NoError(t, err, "rendered output must parse as a row-security file:\n%s", rendered)
+	ds = ds.WithForeignKeySchemas(auth)
+
+	writer, err := pool.Begin(t.Context())
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		if err := writer.Rollback(context.WithoutCancel(t.Context())); err != nil && !errors.Is(err, pgx.ErrTxClosed) {
+			t.Logf("roll back writer: %v", err)
+		}
+	})
+	_, err = writer.Exec(t.Context(), fmt.Sprintf("LOCK TABLE %[1]s.users, %[2]s.users IN ROW EXCLUSIVE MODE", schema, auth))
+	require.NoError(t, err)
+
+	build, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	desired, err := schemadiff.IntrospectDesiredWithRowSecurity(build, pool, schema, ds)
+	require.NoError(t, err, "the scratch build must not wait on the writer:\n%s", rendered)
+	changes, err := schemadiff.DiffWithRowSecurity(schema, live, desired)
+	require.NoError(t, err)
+	assert.Empty(t, changes)
+
+	_, err = schemadiff.IntrospectDesiredWithRowSecurity(t.Context(), pool, schema, ds.WithForeignKeySchemas())
+	require.ErrorIs(t, err, schemadiff.ErrForeignKeySchemaNotAllowed, "a schema the file may not reach is refused")
 }

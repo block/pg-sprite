@@ -472,7 +472,7 @@ func runStatement(ctx context.Context, pool *pgxpool.Pool, st statement.Statemen
 	// it, and the closed route acts on nothing. copyAndSwap keeps its own
 	// gate for callers that reach it directly.
 	if refusesClosedCopySwap(rs, resumes, opts) {
-		return copySwapNotEnabledVerdict(st), nil
+		return closedCopySwapVerdict(st, rs, resumes, opts), nil
 	}
 	if resumes {
 		if v, refused, err := refuseOtherModeRun(st, stopped, opts); refused || err != nil {
@@ -831,6 +831,7 @@ func execute(ctx context.Context, pool *pgxpool.Pool, st statement.Statement,
 			opts.Budget.Brief.LockTimeout, opts.Budget.Brief.StatementTimeout)
 	}
 	describeDetach(&v, rep, opts.Budget.Brief)
+	describeParentTablespace(&v, plan)
 	v.StatisticsRefresh = refreshRetypedStatistics(ctx, pool, pt, st, opts.Budget.Brief, logger)
 	v.Detail += statisticsDetail(v.StatisticsRefresh)
 	return v, nil

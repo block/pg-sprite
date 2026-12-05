@@ -221,7 +221,7 @@ can't. The [invariant registry's phase mapping](invariants.md#build-phase-mappin
 
 1. **Unit + integration against real PostgreSQL** — the floor, already policy
    (build-plan, test-first, no mocked-DB core tests).
-2. **Property-based tests** (`pgregory.net/rapid` — already in our module graph via pgx) for the
+2. **Property-based tests** (`pgregory.net/rapid`, added to `go.mod` with the first property test) for the
    TCB's algorithmic hearts: the chunker (*property: chunks exactly partition the PK space — no
    gap, no overlap — for random PK distributions*), the change buffer (*after any event sequence,
    at most one entry per PK holding the latest image* — CO-5), and the applier convergence

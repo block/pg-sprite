@@ -334,6 +334,7 @@ retry. Every step below runs under it:
 | Write fence removal (`--block-writes` with `--keep-old`; every `--restart`, live runs included; the unwind after a failed first save) | `ACCESS EXCLUSIVE` on the source or the `_old` table, requested even when no fence stands | any reader or writer, and the readers and writers that queue behind the request |
 | Each copy chunk, verification chunk, and flush of captured changes | `ACCESS SHARE` on the source and the shadow | DDL on the table |
 | Cutover gate, the shadow's and the swapped table's inspection on a resume | none of its own: catalog reads | — |
+| Statistics refresh of the shadow (`ANALYZE`, before the swap; see [Run it](#run-it)) | `SHARE UPDATE EXCLUSIVE` on the shadow only | another `ANALYZE`, a `VACUUM`, or DDL on the shadow |
 | Each cutover attempt | `ACCESS EXCLUSIVE` on the source and the shadow | any reader or writer (see below) |
 | Drop of the retained source (without `--keep-old`) | `ACCESS EXCLUSIVE` on the `_old` table | any reader or writer of the old table |
 
@@ -349,10 +350,15 @@ keeps that value for the copy chunks.
 each take `ACCESS EXCLUSIVE` (on the shadow, and on the source of a `--block-writes` run)
 under `--lock-timeout` (`RunOptions.Shadow.LockTimeout` for a library caller of
 `Runner.Discard` and `Runner.DiscardGone`; 3s unless set), which must be shorter than their
-30s statement timeout. Unlike the cutover, a drop requests its lock without first waiting
-outside the queue, so the table's queries queue behind it for up to the whole budget. A
-drop that waits it out stops the discard with SQLSTATE `55P03`, beside what it dropped
-before; a second discard finishes the job
+30s statement timeout. Like each cutover attempt, the fence removal first waits outside the
+lock queue, for up to the same budget, while a reader or writer holds the source, so the
+table's queries do not queue behind a request waiting on it; a holder that outlasts the wait
+stops the discard before the lock is requested, with `executor.LingeringHolderError` naming it
+(`budget-lock-exceeded`), beside the shadow already dropped. A `--restart` of the same run
+takes the fence off without this wait, as the table above says. The shadow drop locks the shadow
+alone, which no application reads, so it requests its lock at once, and a session holding the
+shadow past the budget stops the discard with SQLSTATE `55P03` before anything is dropped.
+Either way a second discard finishes the job
 ([Abandon a stopped copy-and-swap run](cli.md#abandon-a-stopped-copy-and-swap-run)).
 
 ### Cutover

@@ -154,11 +154,6 @@ ALTER TABLE t ENABLE ROW LEVEL SECURITY;
 CREATE POLICY p ON t USING (EXISTS (SELECT 1 FROM members));`,
 			want: statement.ErrPolicyRelationDependency,
 		},
-		"foreign key beside row security": {
-			sql: `CREATE TABLE t (id bigint PRIMARY KEY, o bigint REFERENCES o (id));
-ALTER TABLE t ENABLE ROW LEVEL SECURITY;`,
-			want: statement.ErrRowSecurityForeignKey,
-		},
 		"unparseable policy": {
 			sql: `CREATE TABLE t (id bigint PRIMARY KEY);
 ALTER TABLE t ENABLE ROW LEVEL SECURITY;

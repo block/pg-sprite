@@ -79,6 +79,13 @@ func TestRunCopySwapCutoverDriftNamesWhatTheLiveRunLeaves(t *testing.T) {
 	assert.Contains(t, v.Detail, "--restart "+table)
 	assert.Contains(t, v.Detail, "pg-sprite discard "+table)
 	assert.NotContains(t, v.Detail, "RunOptions", "the detail names the CLI's commands, not the library's options")
+	assert.Equal(t, &verdict.StandingRun{
+		Shadow:      pgx.Identifier{f.table.Schema, schemachange.ShadowName(f.table.Schema, f.table.Table)}.Sanitize(),
+		Hold:        verdict.StandingHoldSlot,
+		Slot:        row.SlotName,
+		Publication: pgx.Identifier{row.PublicationName}.Sanitize(),
+		Phase:       "verifying",
+	}, v.StandingRun, "the verdict names what the stopped run leaves, typed")
 	assert.True(t, f.slotExists(t, row.SlotName), "the stopped run's slot stands")
 
 	restart := f.options()

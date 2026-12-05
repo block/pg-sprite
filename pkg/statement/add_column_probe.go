@@ -3,6 +3,7 @@ package statement
 import (
 	"errors"
 	"fmt"
+	"slices"
 
 	pganalyze "github.com/pganalyze/pg_query_go/v6"
 )
@@ -70,7 +71,13 @@ const (
 // returns ErrNotAlterTable, and one that adds a column name twice returns
 // ErrRepeatedAddColumn; an ALTER TABLE that adds no column, or only
 // generated ones, returns an empty map.
-func AddColumnProbes(sql, schema, table string) (map[string]AddColumnProbe, error) {
+//
+// newTypes names types the same change creates, or adds labels to, before
+// sql runs, which the probe creates beside the probe table, its copy hiding
+// a live type of the same name. A column whose type names one of them in
+// the altered table's schema is probed with the bare name, the only one
+// that resolves to the probe's copy.
+func AddColumnProbes(sql, schema, table string, newTypes ...string) (map[string]AddColumnProbe, error) {
 	node, err := parseSingle(sql)
 	if err != nil {
 		return nil, err
@@ -112,6 +119,7 @@ func AddColumnProbes(sql, schema, table string) (map[string]AddColumnProbe, erro
 			kept = append(kept, c)
 		}
 		def.Constraints = kept
+		unqualifyNewType(def.GetTypeName(), alter.GetRelation().GetSchemaname(), newTypes)
 		probe := &pganalyze.Node{Node: &pganalyze.Node_AlterTableStmt{AlterTableStmt: &pganalyze.AlterTableStmt{
 			Relation: &pganalyze.RangeVar{Schemaname: schema, Relname: table, Inh: true, Relpersistence: "p"},
 			Cmds:     []*pganalyze.Node{raw},
@@ -124,6 +132,18 @@ func AddColumnProbes(sql, schema, table string) (map[string]AddColumnProbe, erro
 		probes[def.GetColname()] = AddColumnProbe{SQL: out, IfNotExists: cmd.GetMissingOk()}
 	}
 	return probes, nil
+}
+
+// unqualifyNewType drops the schema from typ when it names one of
+// newTypes in schema, the altered table's schema.
+func unqualifyNewType(typ *pganalyze.TypeName, schema string, newTypes []string) {
+	names := typ.GetNames()
+	if schema == "" || len(names) != 2 {
+		return
+	}
+	if names[0].GetString_().GetSval() == schema && slices.Contains(newTypes, names[1].GetString_().GetSval()) {
+		typ.Names = names[1:]
+	}
 }
 
 // notNullConstraint is an inline NOT NULL column constraint.

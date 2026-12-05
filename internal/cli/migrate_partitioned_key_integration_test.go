@@ -1,10 +1,14 @@
 package cli
 
 import (
+	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 	"testing"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -155,6 +159,7 @@ func TestMigrateAlterAddsAPrimaryKeyToAPartitionedTable(t *testing.T) {
 	assert.Empty(t, v.ExecutedSQL, "the build is one engine step, not a sequence of statements")
 	assert.Contains(t, v.Detail, "the parent's ADD CONSTRAINT events_pkey adopted them")
 	assert.Contains(t, v.Detail, "2 partitions, 2 built, 0 constrained from an existing index, 0 found already constrained")
+	assert.NotContains(t, v.Detail, "sub-partitioned", "a tree with no sub-partitioned partition does not count them")
 	assertKeyOnEveryPartition(t, pool, schema, "events_pkey", "p")
 
 	again, err := runKey(t, url, alter)
@@ -252,12 +257,13 @@ func TestMigrateRefusesAPrimaryKeyOverANullableColumnOfAPartitionedTable(t *test
 	assert.Zero(t, indexCountIn(t, pool, schema), "the refusal built no index")
 }
 
-// The build takes only leaf partitions directly under the parent. The events
-// table's 2026 partition is partitioned again by month, so the key is refused
-// before any partition is touched; supporting it is a capability the engine
-// does not have yet. The dry run reads the same tree and reports the same
-// refusal, so a stored plan never promises a run the apply refuses here.
-func TestMigrateRefusesAKeyOnASubPartitionedTable(t *testing.T) {
+// A key on a tree whose 2026 partition is partitioned again by month runs as
+// the build too, from the bottom up: each leaf's index is built concurrently
+// and given the constraint, the 2026 partition's ADD CONSTRAINT adopts its
+// months' constraints, and the parent's adopts the 2025 leaf's and the 2026
+// partition's. Every ADD CONSTRAINT builds nothing. The dry run plans the
+// build, and the key the run leaves rejects a duplicate in a month partition.
+func TestMigrateAlterAddsAPrimaryKeyThroughASubPartitionedTable(t *testing.T) {
 	url := testutil.StartPostgres(t)
 	pool, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: url})
 	require.NoError(t, err)
@@ -266,23 +272,69 @@ func TestMigrateRefusesAKeyOnASubPartitionedTable(t *testing.T) {
 	_, err = pool.Exec(t.Context(), fmt.Sprintf(`
 		CREATE TABLE %[1]s.events (
 		    id         bigint NOT NULL,
-		    created_at date NOT NULL
+		    created_at date   NOT NULL
 		) PARTITION BY RANGE (created_at);
+		CREATE TABLE %[1]s.events_2025 PARTITION OF %[1]s.events
+		    FOR VALUES FROM ('2025-01-01') TO ('2026-01-01');
 		CREATE TABLE %[1]s.events_2026 PARTITION OF %[1]s.events
 		    FOR VALUES FROM ('2026-01-01') TO ('2027-01-01')
 		    PARTITION BY RANGE (created_at);
 		CREATE TABLE %[1]s.events_2026_01 PARTITION OF %[1]s.events_2026
-		    FOR VALUES FROM ('2026-01-01') TO ('2026-02-01')`, schema))
+		    FOR VALUES FROM ('2026-01-01') TO ('2026-02-01');
+		CREATE TABLE %[1]s.events_2026_02 PARTITION OF %[1]s.events_2026
+		    FOR VALUES FROM ('2026-02-01') TO ('2026-03-01');
+		INSERT INTO %[1]s.events (id, created_at)
+		SELECT g, DATE '2025-12-01' + (g %% 89)
+		  FROM generate_series(1, 2000) g`, schema))
 	require.NoError(t, err)
+	alter := fmt.Sprintf(`ALTER TABLE %s.events ADD CONSTRAINT events_pkey PRIMARY KEY (id, created_at)`, schema)
 
-	dryRun, applied := admissionRefusalVerdicts(t, url,
-		fmt.Sprintf(`ALTER TABLE %s.events ADD CONSTRAINT events_pkey PRIMARY KEY (id, created_at)`, schema))
-	assert.Equal(t, verdict.OutcomeRefused, applied.Outcome)
-	assert.Equal(t, verdict.ReasonUnsupportedStatement, applied.Reason)
-	assert.Equal(t, verdict.ClassCapabilityBoundary, applied.Class)
-	assert.Equal(t, schema+".events", applied.Table)
-	assert.Equal(t, applied, dryRun, "the dry run must report the refusal the apply reports")
-	assert.Zero(t, indexCountIn(t, pool, schema), "neither run built an index")
+	assertKeyDryRunPlansTheBuild(t, url, alter)
+
+	v, err := runKey(t, url, alter)
+	require.NoError(t, err)
+	assert.Equal(t, verdict.OutcomeExecuted, v.Outcome)
+	assert.Contains(t, v.Detail,
+		"4 partitions, 3 built, 0 constrained from an existing index, 0 found already constrained, 1 sub-partitioned given the key by adopting the constraints of the partitions under them")
+
+	k, found := readKeyAdoption(t, pool, schema, "events_pkey")
+	require.True(t, found, "the parent carries events_pkey")
+	assert.Equal(t, "p", k.contype)
+	assert.Equal(t, []string{schema + ".events_2025", schema + ".events_2026"}, slices.Sorted(maps.Keys(k.adopted)),
+		"the parent's constraint adopted its two direct partitions' constraints")
+	var monthParents []string
+	rows, err := pool.Query(t.Context(), `
+		SELECT p.conrelid::regclass::text
+		  FROM pg_constraint c
+		  JOIN pg_constraint p ON p.oid = c.conparentid
+		 WHERE c.conrelid = ANY (ARRAY[to_regclass($1), to_regclass($2)])
+		 ORDER BY c.conrelid::regclass::text`,
+		schema+".events_2026_01", schema+".events_2026_02")
+	require.NoError(t, err)
+	for rows.Next() {
+		var parent string
+		require.NoError(t, rows.Scan(&parent))
+		monthParents = append(monthParents, parent)
+	}
+	require.NoError(t, rows.Err())
+	assert.Equal(t, []string{schema + ".events_2026", schema + ".events_2026"}, monthParents,
+		"each month's constraint is attached to the 2026 partition's")
+
+	_, err = pool.Exec(t.Context(), fmt.Sprintf(`INSERT INTO %s.events (id, created_at) VALUES (1, DATE '2025-12-02')`, schema))
+	requireUniqueViolation(t, err, "row (1, 2025-12-02) is already there, so the key rejects it")
+	_, err = pool.Exec(t.Context(), fmt.Sprintf(`
+		INSERT INTO %[1]s.events (id, created_at) VALUES (5000, DATE '2026-02-10');
+		INSERT INTO %[1]s.events (id, created_at) VALUES (5000, DATE '2026-02-10')`, schema))
+	requireUniqueViolation(t, err, "a duplicate in a month partition breaks the key")
+}
+
+// requireUniqueViolation asserts the server refused a write with
+// unique_violation.
+func requireUniqueViolation(t *testing.T, err error, msg string) {
+	t.Helper()
+	pgErr, ok := errors.AsType[*pgconn.PgError](err)
+	require.True(t, ok, "%s: got %v", msg, err)
+	assert.Equal(t, "23505", pgErr.Code, msg)
 }
 
 // --force runs the submitted form as written, which on a partitioned table

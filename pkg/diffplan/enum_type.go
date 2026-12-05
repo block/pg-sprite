@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
@@ -82,4 +83,48 @@ func enumTypeChanges(ctx context.Context, pool *pgxpool.Pool, schema string, des
 		return nil, nil, err
 	}
 	return changes, schemadiff.EnumAdvisories(live, desired), nil
+}
+
+// ErrEnumTypeListedTwice is returned when a plan request lists one enum
+// type more than once across NewEnumTypes and AlteredEnumTypes. Each type
+// is built once for the plan, so the request is refused before anything is
+// built.
+var ErrEnumTypeListedTwice = errors.New("an enum type is listed more than once in the plan request")
+
+// refuseRepeatedEnumTypes refuses a request that lists an enum type twice,
+// in either list or across both.
+func refuseRepeatedEnumTypes(newTypes, altered []statement.DesiredEnumType) error {
+	seen := make(map[string]bool, len(newTypes)+len(altered))
+	for _, desired := range slices.Concat(newTypes, altered) {
+		if seen[desired.Name()] {
+			return fmt.Errorf("plan desired schema: %w: %s", ErrEnumTypeListedTwice, desired.Name())
+		}
+		seen[desired.Name()] = true
+	}
+	return nil
+}
+
+// enumTypesAfter reads each enum type a change adds labels to from schema
+// and returns it as the change leaves it, so a table that names an added
+// label plans against it (schemadiff.EnumTypeAfter). A listed type must be
+// an enum in schema itself: one in another schema, such as public reached
+// through the search path, is refused as missing, as is a type whose file
+// the live type cannot converge onto.
+func enumTypesAfter(ctx context.Context, pool *pgxpool.Pool, schema string, types []statement.DesiredEnumType) ([]statement.DesiredEnumType, error) {
+	after := make([]statement.DesiredEnumType, 0, len(types))
+	for _, desired := range types {
+		live, err := schemadiff.IntrospectEnumType(ctx, pool, schema, desired.Name())
+		if refused, ok := errors.AsType[*schemadiff.UnsupportedChangeError](err); ok && refused.Cause == schemadiff.CauseEnumTypeMissing {
+			return nil, fmt.Errorf("plan desired schema: AlteredEnumTypes lists enum type %s, which schema %s does not hold; a listed type must be an enum in the target schema, so a type in another schema is not one to list: %w", desired.Name(), schema, err)
+		}
+		if err != nil {
+			return nil, fmt.Errorf("plan desired schema: read enum type %s.%s, which the change adds labels to: %w", schema, desired.Name(), err)
+		}
+		typ, err := schemadiff.EnumTypeAfter(live, desired)
+		if err != nil {
+			return nil, fmt.Errorf("plan desired schema: add the labels of enum type %s.%s: %w", schema, desired.Name(), err)
+		}
+		after = append(after, typ)
+	}
+	return after, nil
 }

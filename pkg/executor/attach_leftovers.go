@@ -3,6 +3,7 @@ package executor
 import (
 	"context"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -13,21 +14,26 @@ import (
 	"github.com/block/pg-sprite/pkg/statement"
 )
 
-// What an online attach that stopped leaves for a host that abandons it
-// rather than reruns it. A stop keeps every CHECK the run added NOT VALID or
-// validated, and each is enforced for new rows: the bound proof refuses rows
-// outside the bound, and the NOT NULL helper refuses a NULL in every column
-// it covers. A rerun uses them; a host that will not rerun the statement
-// lists them here and drops them.
+// The proof CHECKs an online attach that stopped leaves for a host that
+// abandons it rather than reruns it. A stop keeps every CHECK the run added
+// NOT VALID or validated, and each is enforced for new rows: the bound proof
+// refuses rows outside the bound, and the NOT NULL helper refuses a NULL in
+// every column it covers. A rerun uses them; a host that will not rerun the
+// statement lists them here and drops them. The rest of what the run gave
+// the table (the parent's indexes and keys, its foreign keys, its NOT NULL
+// columns, an invalid index of a cancelled build, and the copies of the
+// parent's CHECKs) is not listed: those carry no name the attach derives,
+// so they cannot be told from the table's own.
 //
 // A CHECK is taken for the attach's only by the identity the flow derives
-// its names from: the bound proof and the DEFAULT partition's proof by the
-// name derived from the expression the statement's bound renders, and a NOT
-// NULL helper by a name derived from the expression the server prints for
-// it. A constraint that does not carry that identity is never listed and
-// never dropped. The copies of the parent's CHECKs carry the parent's names,
-// so they cannot be told from the table's own constraints, and are not
-// listed.
+// its names from. The bound proof and the DEFAULT partition's proof are
+// taken by their reserved name alone, derived from the expression this
+// release renders for the statement's bound: the server prints that
+// expression differently, so it is not compared, and a CHECK of another
+// expression created under the reserved name is listed and dropped as the
+// proof, as the flow itself would take it. A NOT NULL helper is taken by a
+// name derived from the expression the server prints for it, so a CHECK of
+// another expression under its name is not.
 
 // AttachLeftoverKind is which CHECK an online attach left.
 type AttachLeftoverKind string
@@ -117,9 +123,11 @@ func AttachLeftovers(ctx context.Context, pool *pgxpool.Pool, pt preflight.Prefl
 
 // DropAttachLeftovers drops the leftovers a host was shown by
 // AttachLeftovers for the same statement, and returns those it dropped, in
-// order. It holds the parent's advisory table lock (LK-1), so a run on the
-// parent is refused with a *dbconn.TableLockHeldError, and none starts
-// while it drops; cfg is the connection target that lock's session dials.
+// order, each once and as the fresh list reads it; on an error the result
+// is still those dropped before it. It holds the parent's advisory table
+// lock (LK-1), so a run on the parent is refused with a
+// *dbconn.TableLockHeldError, and none starts while it drops; cfg is the
+// connection target that lock's session dials.
 // Under the lock it lists the leftovers again and drops each one asked for
 // only when the fresh list still has it. One that is gone is skipped. One
 // whose name a constraint now holds that the fresh list does not take for
@@ -151,32 +159,37 @@ func DropAttachLeftovers(ctx context.Context, cfg dbconn.Config, pool *pgxpool.P
 			return err
 		}
 		for _, want := range leftovers {
-			proof, found := findAttachLeftover(fresh, want)
+			l, found := findAttachLeftover(fresh, want)
 			if !found {
 				if err := requireAttachLeftoverGone(ctx, pool, want); err != nil {
 					return err
 				}
 				continue
 			}
-			if err := dropAttachProof(ctx, pool, proof, holderWait, nil); err != nil {
+			if slices.Contains(dropped, l.report()) {
+				continue
+			}
+			if err := dropAttachProof(ctx, pool, l.proof, holderWait, nil); err != nil {
 				return err
 			}
-			dropped = append(dropped, want)
+			dropped = append(dropped, l.report())
 		}
 		return nil
 	})
 	return dropped, err
 }
 
-// findAttachLeftover finds the leftover the host was shown in a fresh list.
-func findAttachLeftover(fresh []attachLeftover, want AttachLeftover) (attachProof, bool) {
+// findAttachLeftover finds the leftover the host was shown in a fresh list,
+// by its kind, table, and name; whether it is validated is read from the
+// fresh list, not taken from the host's copy.
+func findAttachLeftover(fresh []attachLeftover, want AttachLeftover) (attachLeftover, bool) {
 	for _, l := range fresh {
 		r := l.report()
 		if r.Kind == want.Kind && r.Schema == want.Schema && r.Table == want.Table && r.Constraint == want.Constraint {
-			return l.proof, true
+			return l, true
 		}
 	}
-	return attachProof{}, false
+	return attachLeftover{}, false
 }
 
 // requireAttachLeftoverGone refuses a leftover the fresh list does not have
@@ -218,14 +231,13 @@ func readAttachLeftovers(ctx context.Context, pool *pgxpool.Pool, attach stateme
 	if err != nil {
 		return nil, err
 	}
-	table := attachTable{oid: r.table.oid, schema: r.table.schema, name: r.table.name}
-	check, exclusion, err := deriveAttachBoundCheck(ctx, tx, r.parentOID, attach.Bound)
+	table, bound, deflt, err := deriveAttachBoundProofs(ctx, tx, r, attach.Bound)
 	if err != nil {
 		return nil, err
 	}
-	proofs := []attachProof{table.proof(attachProofBound, check, "")}
-	if r.deflt.oid != 0 {
-		proofs = append(proofs, attachProof{kind: attachProofDefault, tableOID: r.deflt.oid, schema: r.deflt.schema, table: r.deflt.name, expr: exclusion})
+	proofs := []attachProof{bound}
+	if deflt.tableOID != 0 {
+		proofs = append(proofs, deflt)
 	}
 	var left []attachLeftover
 	err = tx.read(ctx, "list the attach's leftovers on "+table.qualified(), func(ctx context.Context, q querier) error {
@@ -275,8 +287,8 @@ func readAttachNotNullHelpers(ctx context.Context, q querier, table attachTable)
 
 // resolveAttachLeftoverTables resolves the parent, the table as the
 // statement spells it under searchPath, and the parent's DEFAULT partition
-// when it is a plain table, which is the only kind the flow adds a proof to.
-// Unlike the flow's resolve, it does not compare the table's columns with
+// when it is a plain or partitioned table, the kinds the flow adds a proof
+// to. Unlike the flow's resolve, it does not compare the table's columns with
 // the parent's: a table changed since its run stopped still carries what
 // the run left.
 func resolveAttachLeftoverTables(ctx context.Context, tx briefTx, attach statement.AttachPartition, searchPath []string) (attachResolved, error) {
@@ -319,7 +331,7 @@ func resolveAttachLeftoverTables(ctx context.Context, tx briefTx, attach stateme
 		if err != nil {
 			return err
 		}
-		if found && deflt.relkind == "r" {
+		if found && (deflt.relkind == "r" || deflt.relkind == "p") {
 			r.deflt = deflt
 		}
 		return nil

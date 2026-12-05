@@ -421,12 +421,6 @@ func isUniqueKey(con Constraint) bool {
 	return isKey(con) && !con.Primary
 }
 
-// isRule reports a CHECK or FOREIGN KEY: a constraint the server can add NOT
-// VALID and validate apart.
-func isRule(con Constraint) bool {
-	return addedNotValid(con) != nil
-}
-
 // sameConstraintFamily reports whether desired can replace live in one
 // statement: both are primary keys, both are unique constraints, both are
 // CHECKs, or both are foreign keys. A live key's IndexDef is not introspected, so
@@ -626,7 +620,7 @@ func replaceRuleChanges(table, schema string, had, con Constraint) ([]Change, er
 		{
 			SQL:       "ALTER TABLE " + table + " VALIDATE CONSTRAINT " + name,
 			Kind:      validateConstraintKind(con),
-			Validates: addedNotValid(con),
+			Validates: addedNotValid(con, schema),
 		},
 	}, nil
 }

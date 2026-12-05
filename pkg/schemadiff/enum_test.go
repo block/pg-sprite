@@ -219,3 +219,53 @@ func TestDiffEnumTypeRefusesAnotherType(t *testing.T) {
 	_, err := DiffEnumType(EnumType{Schema: "app", Name: "a"}, desiredEnum(t, "CREATE TYPE b AS ENUM ('x')"))
 	require.ErrorIs(t, err, ErrDifferentTypes)
 }
+
+// EnumTypeAfter lists every label the type holds once DiffEnumType's
+// statements have run: the live labels where they are, each added label
+// where its ADD VALUE places it, and a live label the file dropped still on
+// the type, since PostgreSQL cannot drop one.
+func TestEnumTypeAfterPlacesEachAddedLabel(t *testing.T) {
+	live := EnumType{Schema: "app", Name: "run_status", Labels: []string{"pending", "running", "failed"}}
+	cases := []struct {
+		name    string
+		desired string
+		want    []string
+	}{
+		{
+			name:    "matching",
+			desired: "CREATE TYPE run_status AS ENUM ('pending', 'running', 'failed')",
+			want:    []string{"pending", "running", "failed"},
+		},
+		{
+			name:    "inserted first, in the middle, and last",
+			desired: "CREATE TYPE run_status AS ENUM ('queued', 'pending', 'running', 'waiting', 'blocked', 'failed', 'done')",
+			want:    []string{"queued", "pending", "running", "waiting", "blocked", "failed", "done"},
+		},
+		{
+			name:    "a live label the file dropped",
+			desired: "CREATE TYPE run_status AS ENUM ('pending', 'failed', 'it''s done')",
+			want:    []string{"pending", "running", "failed", "it's done"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			after, err := EnumTypeAfter(live, desiredEnum(t, tc.desired))
+			require.NoError(t, err)
+			assert.Equal(t, "run_status", after.Name())
+			assert.Equal(t, tc.want, after.Labels())
+		})
+	}
+}
+
+// EnumTypeAfter refuses what DiffEnumType refuses: a file whose type the
+// live one cannot converge onto has no state after the change.
+func TestEnumTypeAfterRefusesWhatDiffEnumTypeRefuses(t *testing.T) {
+	live := EnumType{Schema: "app", Name: "run_status", Labels: []string{"pending", "running"}}
+	_, err := EnumTypeAfter(live, desiredEnum(t, "CREATE TYPE run_status AS ENUM ('running', 'pending')"))
+	var unsupported *UnsupportedChangeError
+	require.ErrorAs(t, err, &unsupported)
+	assert.Equal(t, CauseEnumValueReordered, unsupported.Cause)
+
+	_, err = EnumTypeAfter(live, desiredEnum(t, "CREATE TYPE other AS ENUM ('pending')"))
+	require.ErrorIs(t, err, ErrDifferentTypes)
+}

@@ -29,7 +29,7 @@ func TestOutcomeCodeMapsTheOnlineAttachSteps(t *testing.T) {
 		{name: "not-null NOT VALID", err: fmt.Errorf("make column \"c\" of app.t_2027 NOT NULL: %w", errAttachNotNullNotValid), want: CodeAttachPartitionNotNullNotValid},
 		{name: "composite column", err: fmt.Errorf("make column \"c\" of app.t_2027 NOT NULL: %w", errAttachColumnRowType), want: CodeAttachPartitionColumnRowType},
 		{name: "index unsupported", err: fmt.Errorf("give app.t_2027 the index of t_excl: %w", errAttachIndexUnsupported), want: CodeAttachPartitionIndexUnsupported},
-		{name: "proof on a table that is not plain", err: fmt.Errorf("prove app.t_2027: %w", errAttachProofNotPlainTable), want: CodeAttachPartitionIndexUnsupported},
+		{name: "proof on a relation that is not a table", err: fmt.Errorf("prove app.t_2027: %w", errAttachProofTableKind), want: CodeAttachPartitionIndexUnsupported},
 		{name: "attached under another bound", err: fmt.Errorf("attach app.t_2027: %w", errAttachedUnderAnotherBound), want: CodeAttachPartitionUnderAnotherBound},
 		{name: "parent changed", err: fmt.Errorf("%w: rerun", errAttachParentChanged), want: CodeAttachPartitionParentChanged},
 		{name: "proof not ready", err: fmt.Errorf("attach app.t_2027: %w", errAttachProofNotReady), want: CodeAttachPartitionNotReady},

@@ -350,6 +350,16 @@ const (
 	// earlier steps finished on the new table; running the same statement
 	// again resumes from it.
 	ExecutionOnlineAttach Execution = "online-attach"
+	// ExecutionOnlineCreatePartition: the one step is a CREATE TABLE ...
+	// PARTITION OF ... FOR VALUES, and it runs as the online create of a
+	// partition, not as the statement: the table is created standalone with
+	// the parent's columns, which does not lock the parent against reads or
+	// writes, and then attached by the online attach (ExecutionOnlineAttach)
+	// with the statement's own bound. The statement must not be run as
+	// written, which would take ACCESS EXCLUSIVE on the parent. A failed or
+	// interrupted run leaves the table and what the attach finished on it;
+	// running the same statement again resumes from it.
+	ExecutionOnlineCreatePartition Execution = "online-create-partition"
 )
 
 // Executions returns the closed set of Execution values. It is part of the
@@ -357,7 +367,7 @@ const (
 // format_version bump, and a consumer that meets an unrecognized value must
 // treat the sequence as unknown and refuse to run it.
 func Executions() []Execution {
-	return []Execution{ExecutionAutocommit, ExecutionPartitionedIndexBuild, ExecutionBlockingIndexDrop, ExecutionPartitionedKeyBuild, ExecutionPartitionedForeignKeyBuild, ExecutionOnlineAttach, ExecutionUnfinishedPartitionedIndexDrop}
+	return []Execution{ExecutionAutocommit, ExecutionPartitionedIndexBuild, ExecutionBlockingIndexDrop, ExecutionPartitionedKeyBuild, ExecutionPartitionedForeignKeyBuild, ExecutionOnlineAttach, ExecutionOnlineCreatePartition, ExecutionUnfinishedPartitionedIndexDrop}
 }
 
 // Decision is the classification of one operation.
@@ -417,14 +427,21 @@ type Decision struct {
 	// statement's lock whatever the table's size, bounded by the attempt's
 	// budget like any other statement. The operation still takes its lock,
 	// and runs under the executor's lock_timeout like any other.
+	//
+	// The proof is of the operation as submitted, which a forced run
+	// executes. It says nothing of SaferSQL: a SET NOT NULL over a validated
+	// check is proven, yet its sequence validates a helper check, adding it
+	// first when it is absent, which reads every row. A caller that runs SaferSQL reads which of
+	// its steps are catalog-only from CatalogOnlySteps alone.
 	ProvenCatalogOnly bool `json:"proven_catalog_only,omitempty"`
 	// CatalogOnlySteps lists the steps of SaferSQL that change only the
-	// catalog, by the same rule as ProvenCatalogOnly, for a decision that
-	// is not proven as a whole: the NOT VALID step of an added CHECK or
-	// foreign key, and every step of the SET NOT NULL sequence but its
-	// VALIDATE, since its SET NOT NULL runs once the VALIDATE before it has
-	// proven the column holds no NULL. A step absent from the list is not
-	// proven. Each entry is spelled exactly as it is in SaferSQL.
+	// catalog, by the same rule as ProvenCatalogOnly: the NOT VALID step of
+	// an added CHECK or foreign key, and every step of the SET NOT NULL
+	// sequence but its VALIDATE, since its SET NOT NULL runs once the
+	// VALIDATE before it has proven the column holds no NULL. It is set
+	// whether or not ProvenCatalogOnly proves the operation as submitted. A
+	// step absent from the list is not proven. Each entry is spelled exactly
+	// as it is in SaferSQL.
 	CatalogOnlySteps []string `json:"catalog_only_steps,omitempty"`
 	// SaferSQL is the ordered safer native sequence, present only for
 	// safer-idiom decisions where the planner could construct it. It is a
@@ -552,6 +569,16 @@ type Decision struct {
 	// only for alter-column-type decisions. statement.StepTypeFit reads it to
 	// list the live values the new type cannot hold.
 	LiveType string `json:"live_type,omitempty"`
+	// RebuildsPartitionedIndexes marks an ALTER COLUMN TYPE on a
+	// partitioned parent that PostgreSQL would relabel in place on a plain
+	// table and that the planner routes to the rewrite only because a
+	// partitioned index reads the column, so the change would rebuild every
+	// partition's attached index under ACCESS EXCLUSIVE on the whole tree.
+	// The change runs once no partitioned index reads the column, so a
+	// front door's refusal can name dropping the index first. It is
+	// in-process only and not part of the plan-report contract: a decoded
+	// plan reads false, and its refusal names the route instead.
+	RebuildsPartitionedIndexes bool `json:"-"`
 	// ReplicatingPublications names the publications that send the change
 	// on to logical replication, each rendered "publication" with its
 	// identifier quoted, when the operation adds a column they send or
@@ -579,6 +606,15 @@ type Decision struct {
 	// any other operation, or when the zone was not read. Like Kind, it is
 	// not part of the plan-report contract.
 	ReadsInTimeZone string `json:"-"`
+	// PartitionDefaultTablespace is the tablespace a SET TABLESPACE on a
+	// partitioned parent names, as the statement names it, unquoted, when
+	// the planner routes it native. The server records it on the parent as
+	// the default for partitions created later and moves no existing
+	// partition or index, so the engine's verdict can say the existing
+	// partitions stay where they are. Empty for any other operation,
+	// including a SET TABLESPACE on a table with a heap of its own, which
+	// moves it. Like Kind, it is not part of the plan-report contract.
+	PartitionDefaultTablespace string `json:"-"`
 }
 
 // DependentFix is the manual path for a change PostgreSQL refuses while a
@@ -1962,6 +1998,7 @@ func classifyOp(op statement.Op, st statement.Statement, facts Facts, sql string
 	case statement.OpAlterColumnType:
 		d.Route, d.Reason, d.Unverified = classifyTypeChange(op, facts)
 		d.LiveType = facts.ColumnTypes[op.Column]
+		d.RebuildsPartitionedIndexes = rebuildsPartitionedIndexes(op, facts)
 		if swapsTimeZone(op, facts) {
 			d.ReadsInTimeZone = facts.SessionTimeZone
 		}
@@ -1976,6 +2013,11 @@ func classifyOp(op statement.Op, st statement.Statement, facts Facts, sql string
 		// before the statement runs, and another operation in it can drop
 		// that check: PostgreSQL runs a DROP CONSTRAINT before SET NOT NULL,
 		// which then scans every row.
+		//
+		// The sequence still runs over a validated check. The facts were
+		// read at plan time, and a check dropped before the apply would leave
+		// a bare SET NOT NULL to scan every row under ACCESS EXCLUSIVE, while
+		// the sequence validates its helper under SHARE UPDATE EXCLUSIVE.
 		//
 		// A column already NOT NULL on every table of the tree makes the
 		// statement a no-op PostgreSQL runs on the catalog alone, so there
@@ -1992,6 +2034,9 @@ func classifyOp(op statement.Op, st statement.Statement, facts Facts, sql string
 
 	case statement.OpSetTablespace:
 		d.Route, d.Reason, d.Unverified = classifySetTablespace(facts.Storage, facts.Tablespaces[op.Name])
+		if facts.Storage == StoragePartitionedParent && d.Route == RouteNative {
+			d.PartitionDefaultTablespace = op.Name
+		}
 
 	case statement.OpAddConstraint:
 		d = classifyAddConstraint(op, st, sql, single)
@@ -2264,6 +2309,22 @@ func classifyRelabel(op statement.Op, facts Facts) (Route, Reason, bool) {
 		return RouteCopyAndSwap, ReasonTypeRewrite, false
 	}
 	return RouteNative, ReasonBinaryCoercible, false
+}
+
+// rebuildsPartitionedIndexes reports whether op is a type change on a
+// partitioned parent that a partitioned index reads and that, classified
+// against the same facts as a plain table's, would relabel in place: the
+// partitioned index is then the one thing that routes it to the rewrite
+// (classifyRelabel). A change that rewrites the column on a plain table too,
+// or one a fact was missing to prove, is not one.
+func rebuildsPartitionedIndexes(op statement.Op, facts Facts) bool {
+	if facts.Storage != StoragePartitionedParent || !facts.PartitionedIndexColumns[op.Column] {
+		return false
+	}
+	plain := facts
+	plain.Storage = StorageHeap
+	route, _, unverified := classifyTypeChange(op, plain)
+	return route == RouteNative && !unverified
 }
 
 // classifyTimeZoneSwap classifies a change between timestamp and

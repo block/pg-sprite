@@ -53,16 +53,67 @@ func gateCreatePartition(st statement.Statement) (v verdict.Verdict, refused, ha
 	return verdict.Verdict{}, false, ok
 }
 
-// CreatePartitionDryRunVerdict is the dry run's verdict for a CREATE TABLE
-// ... PARTITION OF the gate admitted: the dry run does not plan the online
-// create of a partition, so it refuses rather than report a plan the run
-// would not follow. Nothing is read or run.
-func CreatePartitionDryRunVerdict(st statement.Statement) verdict.Verdict {
-	return verdict.Verdict{
-		Statement: st.SQL(),
-		Detail: "the dry run does not plan the online create of a partition yet; running the statement without --dry-run " +
-			"creates the table standalone and attaches it online",
-	}.WithRefusal(verdict.CapabilityBoundary(verdict.ReasonUnsupportedStatement))
+// createPartitionRequest is a CREATE TABLE ... PARTITION OF the gate
+// admitted: the partition it creates and the ATTACH that attaches it,
+// which names the partitioned parent every verdict and plan reports on.
+type createPartitionRequest struct {
+	created statement.CreatePartition
+	attach  statement.Statement
+}
+
+// AdmitCreatePartition is the dry run's forecast of the checks [Run] makes
+// of a CREATE TABLE ... PARTITION OF before it reads the parent: every
+// acknowledgement is a usage error (ErrCreatePartitionAcknowledgement), a
+// parent the online attach does not take, such as an unqualified one, is
+// refused, and so is a copy-and-swap run stopped on a table of the new
+// partition's name, each with the verdict Run gives. On admission it
+// returns the ATTACH the statement describes, whose table is the
+// partitioned parent the plan reports on. The parent's preflight, the
+// privilege checks, and every check the online attach makes under its lock
+// stay the run's.
+func AdmitCreatePartition(ctx context.Context, pool *pgxpool.Pool, st statement.Statement, opts Options) (statement.Statement, verdict.Verdict, bool, error) {
+	req, v, refused, err := admitCreatePartition(ctx, pool, st, opts)
+	return req.attach, v, refused, err
+}
+
+// admitCreatePartition makes the checks AdmitCreatePartition names. A
+// refusal's verdict reports the submitted statement on the parent.
+func admitCreatePartition(ctx context.Context, pool *pgxpool.Pool, st statement.Statement, opts Options) (createPartitionRequest, verdict.Verdict, bool, error) {
+	if err := rejectCreatePartitionAcks(opts); err != nil {
+		return createPartitionRequest{}, verdict.Verdict{}, false, err
+	}
+	created, _, err := statement.CreatedPartition(st.SQL())
+	if err != nil {
+		return createPartitionRequest{}, verdict.Verdict{}, false, err
+	}
+	attach, err := statement.ParseOne(created.AttachSQL)
+	if err != nil {
+		return createPartitionRequest{}, verdict.Verdict{}, false, err
+	}
+	req := createPartitionRequest{created: created, attach: attach}
+	if err := executor.AdmitAttachPartitionShape(created.AttachSQL); err != nil {
+		r, refused := onlineAttachRefusal(err)
+		if !refused {
+			return req, verdict.Verdict{}, false, err
+		}
+		v := admissionRefusalVerdict(attach, err, r, false)
+		v.Statement = st.SQL()
+		return req, v, true, nil
+	}
+	// A copy-and-swap run stopped on a table of the new partition's name
+	// would meet the table the create makes, or attaches, so the create is
+	// refused over it. The refusal is reported on the parent, as every other
+	// verdict of the route is; its detail names the table the run stopped on.
+	v, refused, err := refuseOverStoppedRun(ctx, pool, attach, created.Attach.Schema, created.Attach.Name)
+	if err != nil {
+		return req, verdict.Verdict{}, false, err
+	}
+	if !refused {
+		return req, verdict.Verdict{}, false, nil
+	}
+	v.Statement = st.SQL()
+	v.Table = qualified(attach)
+	return req, v, true, nil
 }
 
 // onlineCreatePartition runs a bare CREATE TABLE name PARTITION OF parent
@@ -88,35 +139,29 @@ func CreatePartitionDryRunVerdict(st statement.Statement) verdict.Verdict {
 // failed verdict: what the earlier steps made stays, and running the same
 // statement again resumes.
 func onlineCreatePartition(ctx context.Context, pool *pgxpool.Pool, st statement.Statement, opts Options, step int, logger *slog.Logger) (verdict.Verdict, error) {
-	if err := rejectCreatePartitionAcks(opts); err != nil {
-		return verdict.Verdict{}, err
-	}
-	created, _, err := statement.CreatedPartition(st.SQL())
+	req, v, refused, err := admitCreatePartition(ctx, pool, st, opts)
 	if err != nil {
 		return verdict.Verdict{}, err
 	}
-	// The attach the CREATE describes stands for the change everywhere a
-	// verdict names its table: the partitioned parent.
-	attach, err := statement.ParseOne(created.AttachSQL)
-	if err != nil {
-		return verdict.Verdict{}, err
+	if refused {
+		return v, nil
 	}
-	v, err := runOnlineCreatePartition(ctx, pool, st, attach, created, opts, step, logger)
+	v, err = runOnlineCreatePartition(ctx, pool, st, req, opts, step, logger)
 	v.Statement = st.SQL()
 	return v, err
 }
 
-func runOnlineCreatePartition(ctx context.Context, pool *pgxpool.Pool, st, attach statement.Statement, created statement.CreatePartition,
+// runOnlineCreatePartition preflights the parent and the role and runs the
+// online create of an admitted request.
+func runOnlineCreatePartition(ctx context.Context, pool *pgxpool.Pool, st statement.Statement, req createPartitionRequest,
 	opts Options, step int, logger *slog.Logger) (verdict.Verdict, error) {
-	if err := executor.AdmitAttachPartitionShape(created.AttachSQL); err != nil {
-		if r, refused := onlineAttachRefusal(err); refused {
-			return admissionRefusalVerdict(attach, err, r, false), nil
-		}
-		return verdict.Verdict{}, err
-	}
+	attach := req.attach
 	pt, err := preflight.CheckTable(ctx, pool, attach.Schema(), attach.Table(), preflight.NoSizeLimit)
 	if err != nil {
 		return verdict.Verdict{}, err
+	}
+	if v, refused := RefuseCreatePartitionParent(st, attach, pt.Partitioned()); refused {
+		return v, nil
 	}
 	priv, err := preflight.CheckPrivileges(ctx, pool, attach.Schema(), attach.Table(),
 		preflight.Requirement{Tier: preflight.TierIndexBuild})
@@ -126,28 +171,18 @@ func runOnlineCreatePartition(ctx context.Context, pool *pgxpool.Pool, st, attac
 	if err != nil {
 		return verdict.Verdict{}, err
 	}
-	schema := created.Attach.Schema
+	schema := req.created.Attach.Schema
 	if _, err := preflight.CheckCreatePrivileges(ctx, pool, schema); err != nil {
 		if privErr, ok := errors.AsType[*preflight.PrivilegeError](err); ok {
 			return privilegeVerdict(attach, privErr, false), nil
 		}
-		return verdict.Verdict{}, fmt.Errorf("verify creation access for %s.%s: %w", schema, created.Attach.Name, err)
-	}
-	// A copy-and-swap run stopped on a table of the new partition's name
-	// would meet the table the create makes, or attaches, so the create is
-	// refused over it.
-	v, refused, err := refuseOverStoppedRun(ctx, pool, attach, schema, created.Attach.Name)
-	if err != nil {
-		return verdict.Verdict{}, err
-	}
-	if refused {
-		return v, nil
+		return verdict.Verdict{}, fmt.Errorf("verify creation access for %s.%s: %w", schema, req.created.Attach.Name, err)
 	}
 	logger.Debug("privilege preflight passed", "role", priv.Role(), "owner", priv.Owner(), "tier", preflight.TierIndexBuild.String())
 	if err := checkPartitionedIndexConnection(ctx, pool, opts); err != nil {
 		return verdict.Verdict{}, fmt.Errorf("migrate: %w", err)
 	}
-	logger.Debug("routing a CREATE TABLE ... PARTITION OF to the online create", "table", qualified(attach), "partition", created.Attach.Name)
+	logger.Debug("routing a CREATE TABLE ... PARTITION OF to the online create", "table", qualified(attach), "partition", req.created.Attach.Name)
 	start := time.Now()
 	rep, err := executor.CreatePartitionOnlineAsStep(ctx, opts.Connection, pool, pt, st.SQL(), executor.AttachPartitionOptions{
 		Attach:     opts.Budget.Brief,
@@ -173,6 +208,21 @@ func runOnlineCreatePartition(ctx context.Context, pool *pgxpool.Pool, st, attac
 		Table:   qualified(attach),
 		Detail:  onlineCreatePartitionDetail(rep),
 	}, nil
+}
+
+// RefuseCreatePartitionParent refuses the CREATE TABLE ... PARTITION OF st
+// when the parent its ATTACH names is not a partitioned table, which no
+// partition can be created on, as unsupported-statement, environmental. The
+// run and the dry run both refuse it with this verdict, on the parent,
+// before anything is created.
+func RefuseCreatePartitionParent(st, attach statement.Statement, partitioned bool) (verdict.Verdict, bool) {
+	if partitioned {
+		return verdict.Verdict{}, false
+	}
+	v := refusedVerdict(attach, verdict.Environmental(verdict.ReasonUnsupportedStatement),
+		fmt.Sprintf("%s is not a partitioned table, so no partition of it can be created; nothing was executed", qualified(attach)))
+	v.Statement = st.SQL()
+	return v, true
 }
 
 // onlineCreatePartitionDetail says what a finished online create did, in

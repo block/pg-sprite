@@ -59,7 +59,7 @@ func (c *MigrateCmd) runDryRun(ctx context.Context, out io.Writer) error {
 	if st.Kind() == statement.KindCreateTable {
 		// Past the gate, a CREATE TABLE is a PARTITION OF, which the apply
 		// runs as the online create of a partition.
-		return c.emit(out, migrate.CreatePartitionDryRunVerdict(st))
+		return c.runCreatePartitionDryRun(ctx, out, st)
 	}
 
 	pool, err := dbconn.NewPool(ctx, c.Config())
@@ -295,11 +295,13 @@ func (c *MigrateCmd) runDryRun(ctx context.Context, out io.Writer) error {
 			// and a foreign key's referenced table must be one the build
 			// takes, which only the live catalog knows; the build refuses
 			// one that does not before it creates anything, and so does the
-			// dry run. The key and foreign key builds also refuse a
-			// sub-partitioned tree there, and the online attach refuses a
-			// table it does not take, a bound it cannot prove, and a
-			// DEFAULT partition whose write window is not accepted.
-			if catalogAdmit := c.partitionedCatalogAdmission(ps.Execution); catalogAdmit != nil {
+			// dry run. The foreign key build also refuses a sub-partitioned
+			// tree there, and the online attach refuses a table it does not
+			// take, a bound it cannot prove, and a DEFAULT partition whose
+			// write window is not accepted. An attach whose window the
+			// acknowledgement accepts records it on the statement, so the
+			// plan says the run will not refuse it.
+			if catalogAdmit := c.partitionedCatalogAdmission(ps.Execution, &report.Statements[i].AcceptsDefaultWriteWindow); catalogAdmit != nil {
 				v, refused, admitErr = catalogAdmit(ctx, pool, st, report.Schema, ps.ExecSQL)
 				if admitErr != nil {
 					return admitErr
@@ -371,12 +373,16 @@ func (c *MigrateCmd) writeDryRunReport(out io.Writer, report plan.Report) error 
 // partition keys, a foreign key's referenced table and tree, the online
 // attach's table, bound, and DEFAULT partition under the command's
 // --accept-default-write-window — or nil for an execution that makes none.
-func (c *MigrateCmd) partitionedCatalogAdmission(e planner.Execution) func(context.Context, *pgxpool.Pool, statement.Statement, string, []string) (verdict.Verdict, bool, error) {
+// The online attach's check sets windowAccepted when the attach opens the
+// DEFAULT partition's write window and the acknowledgement accepts it.
+func (c *MigrateCmd) partitionedCatalogAdmission(e planner.Execution, windowAccepted *bool) func(context.Context, *pgxpool.Pool, statement.Statement, string, []string) (verdict.Verdict, bool, error) {
 	switch e {
 	case planner.ExecutionOnlineAttach:
 		acceptWindow := c.AcceptDefaultWriteWindow != ""
 		return func(ctx context.Context, pool *pgxpool.Pool, st statement.Statement, schema string, steps []string) (verdict.Verdict, bool, error) {
-			return migrate.AdmitOnlineAttachCatalog(ctx, pool, st, schema, steps, acceptWindow)
+			v, refused, window, err := migrate.AdmitOnlineAttachCatalog(ctx, pool, st, schema, steps, acceptWindow)
+			*windowAccepted = window == migrate.DefaultWriteWindowAccepted
+			return v, refused, err
 		}
 	case planner.ExecutionPartitionedIndexBuild:
 		return migrate.AdmitPartitionedUniqueIndex

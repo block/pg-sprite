@@ -217,7 +217,12 @@ then run the same statement again: the rerun is not refused, it proves the faile
 index abandoned, drops it, builds it again, and resumes from what remains. Dropping it
 first with `DROP INDEX CONCURRENTLY` also works. Partitions are built one at a time and
 the build stops at the first fault, so a later partition whose rows also break the index
-stops the rerun the same way.
+stops the rerun the same way. A partitioned table's key build (`ADD PRIMARY KEY` or
+`ADD UNIQUE`) whose partition holds duplicate rows reports the same field with
+`unwound: false` and no `remaining`: it gives the parent its constraint only in its last
+step and removes nothing, so the partitions that got the key before the stop keep their
+constraints and the failed build's invalid index stays on the partition, and the rerun
+once the rows are corrected handles it the same way.
 
 ### A build that ran out of a resource (`resource-exhausted`)
 

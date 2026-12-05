@@ -93,7 +93,7 @@ func AdmitCopySwapPreflight(ctx context.Context, pool *pgxpool.Pool, st statemen
 		return verdict.Verdict{}, false, err
 	}
 	if !opts.CopySwap.Enabled {
-		return copySwapNotEnabledVerdict(target), true, nil
+		return closedCopySwapVerdict(target, rs, resumes, opts), true, nil
 	}
 	if resumes {
 		if v, refused, err := refuseOtherModeRun(target, stopped, opts); refused || err != nil {

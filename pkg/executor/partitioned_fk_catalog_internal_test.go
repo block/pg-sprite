@@ -171,6 +171,61 @@ func TestDecideLeafForeignKeyRefusals(t *testing.T) {
 			require.ErrorIs(t, err, ErrPartitionedForeignKeyConflict)
 		})
 	}
+
+	// The online attach's check before the ATTACH counts the same foreign
+	// key NOT VALID as one the attach may pick, so for an attach it is
+	// refused too, naming it, whether or not the requested one is there.
+	// The partitioned build leaves it alone (TestDecideLeafForeignKey).
+	attach := setNull
+	attach.attach = true
+	notValidListed := listed
+	notValidListed.validated = false
+	for name, fks := range map[string][]catalogFK{
+		"alone":                    {notValidListed},
+		"beside the requested one": {exact, notValidListed},
+	} {
+		t.Run("for an attach, a NOT VALID column-list foreign key "+name, func(t *testing.T) {
+			_, err := decideLeafForeignKey(node, derived, attach, leafFKFacts{attnums: []int16{2}, foreignKeys: fks, nameHeld: true})
+			require.ErrorIs(t, err, ErrPartitionedForeignKeyConflict)
+			assert.ErrorContains(t, err, "a_jan_account_fk")
+		})
+	}
+
+	// Only a NOT VALID foreign key that matches the requested definition
+	// apart from its ON DELETE column list is refused. One of another
+	// definition, here ON DELETE CASCADE, is not a candidate the attach
+	// picks, so the step adds its own beside it.
+	t.Run("for an attach, a NOT VALID foreign key of another definition is left alone", func(t *testing.T) {
+		cascade := requestedFK(42, "a_jan_cascade_fk", false)
+		cascade.onDelete = "c"
+		got, err := decideLeafForeignKey(node, derived, attach, leafFKFacts{attnums: []int16{2}, foreignKeys: []catalogFK{cascade}})
+		require.NoError(t, err)
+		assert.Equal(t, leafFKPlan{state: leafFKAddNeeded}, got)
+	})
+}
+
+// The refusal says what stops the attach on the server's major: from
+// PostgreSQL 18 the server could adopt the NOT VALID foreign key, and
+// before 18 only pg-sprite's check before the ATTACH counts it. On both it
+// names the ON DELETE form to recreate the foreign key with.
+func TestRefuseNotValidColumnListFKSaysWhatStopsTheAttach(t *testing.T) {
+	fk, node := fkDecisionInput()
+	fk.attach = true
+	fk.spec.onDelete, fk.spec.deleteSetColumns = "n", []string{"account_id"}
+	listed := requestedFK(41, "a_jan_account_fk", false)
+	listed.onDelete = "n"
+	facts := leafFKFacts{attnums: []int16{2}, foreignKeys: []catalogFK{listed}}
+
+	for major, want := range map[int]string{
+		17: "PostgreSQL 17 adopts only a validated foreign key, but pg-sprite's check before the ATTACH counts this one",
+		18: "it adopts a NOT VALID one and validates it under its lock",
+	} {
+		fk.serverMajor = major
+		err := refuseNotValidColumnListFK(node, fk, facts)
+		require.ErrorIs(t, err, ErrPartitionedForeignKeyConflict, "PostgreSQL %d", major)
+		assert.ErrorContains(t, err, want, "PostgreSQL %d", major)
+		assert.ErrorContains(t, err, `recreate it with ON DELETE SET NULL ("account_id")`, "PostgreSQL %d", major)
+	}
 }
 
 // The parent adopts a partition's foreign key only when every rule matches,
@@ -229,6 +284,17 @@ func TestLeafFKStatements(t *testing.T) {
 			`FOREIGN KEY ("account_id", "Region") REFERENCES "app"."accounts" ("id", "Region") `+
 			`MATCH FULL ON UPDATE RESTRICT ON DELETE SET DEFAULT ("Region") DEFERRABLE INITIALLY DEFERRED NOT VALID`,
 		leafFKAddSQL(spec, node, derivedPartitionIndexName(spec.name, node.oid)))
+
+	// Columns read from the primary key are not written into the statement,
+	// so the server takes the primary key's index, as for the statement the
+	// operator wrote.
+	spec.refPrimaryKey = true
+	require.NoError(t, spec.validate())
+	assert.Equal(t,
+		`ALTER TABLE "app"."events_2026_01" ADD CONSTRAINT "events_account_fk_p700" `+
+			`FOREIGN KEY ("account_id", "Region") REFERENCES "app"."accounts" `+
+			`MATCH FULL ON UPDATE RESTRICT ON DELETE SET DEFAULT ("Region") DEFERRABLE INITIALLY DEFERRED NOT VALID`,
+		leafFKAddSQL(spec, node, derivedPartitionIndexName(spec.name, node.oid)))
 }
 
 // An ON DELETE column list is compared as the set of columns it names, by
@@ -276,7 +342,10 @@ func TestCatalogFKIsRequestedComparesTheDeleteColumnList(t *testing.T) {
 func TestPartitionedFKSpecValidate(t *testing.T) {
 	tests := map[string]func(s *partitionedFKSpec){
 		"no name":                           func(s *partitionedFKSpec) { s.name = "" },
-		"fewer referenced columns":          func(s *partitionedFKSpec) { s.refColumns = nil },
+		"referenced columns never resolved": func(s *partitionedFKSpec) { s.refColumns = nil },
+		"fewer referenced columns": func(s *partitionedFKSpec) {
+			s.columns, s.refColumns = []string{"account_id", "region"}, []string{"id"}
+		},
 		"an unqualified referenced table":   func(s *partitionedFKSpec) { s.refSchema = "" },
 		"MATCH PARTIAL":                     func(s *partitionedFKSpec) { s.match = "p" },
 		"an unknown action":                 func(s *partitionedFKSpec) { s.onDelete = "x" },

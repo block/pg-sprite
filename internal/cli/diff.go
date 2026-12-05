@@ -41,12 +41,10 @@ func (c *DiffCmd) run(ctx context.Context, out io.Writer) error {
 		return c.runEnumTypeDiff(ctx, out, enumType)
 	}
 	if rowSecurity, ok := file.RowSecurity(); ok {
-		if err := refuseForeignKeySchemas(c.ForeignKeySchema, "a file that declares row security, which may not declare a foreign key"); err != nil {
-			return err
-		}
 		if rowSecurity, err = rowSecurity.WithExtensionSchemas(c.ExtensionSchema...); err != nil {
 			return fmt.Errorf("--extension-schema: %w", err)
 		}
+		rowSecurity = rowSecurity.WithForeignKeySchemas(c.ForeignKeySchema...)
 		return c.runRowSecurityDiff(ctx, out, rowSecurity, migrate.DefaultOptions().Budget.Brief)
 	}
 	ds, ok := file.Schema()
@@ -207,6 +205,16 @@ func writeAdvisoryText(out io.Writer, advisories []schemadiff.Advisory) error {
 	return nil
 }
 
+// refusedStatementSQL is the SQL a plan shows for a refused statement: the
+// drop and re-add of a generated column on a server with no SET EXPRESSION,
+// which a reviewer could run there by hand, otherwise the statement itself.
+func refusedStatementSQL(ps plan.Statement) string {
+	if ps.DropAndAdd != "" {
+		return ps.DropAndAdd
+	}
+	return ps.SQL
+}
+
 // writeChangeText emits one annotated statement of the text plan. A
 // refused statement, and one only the engine can run, is emitted as an SQL
 // comment: the script is copy-pasteable, and it must never carry a statement
@@ -227,7 +235,7 @@ func writeChangeText(out io.Writer, ps plan.Statement) error {
 				return fmt.Errorf("write plan: %w", err)
 			}
 		}
-		if _, err := fmt.Fprintln(out, sqlDiagnosticComment(ps.SQL+";")); err != nil {
+		if _, err := fmt.Fprintln(out, sqlDiagnosticComment(refusedStatementSQL(ps)+";")); err != nil {
 			return fmt.Errorf("write plan: %w", err)
 		}
 		return nil
