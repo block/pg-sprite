@@ -87,7 +87,7 @@ func AddColumnFillsNull(ctx context.Context, pool *pgxpool.Pool, schema, table, 
 	if err != nil {
 		return nil, err
 	}
-	probes, err := statement.AddColumnProbes(sql, "pg_temp", probeTable)
+	probes, err := statement.AddColumnProbes(sql, "pg_temp", probeTable, enumTypeNames(newEnumTypes)...)
 	if err != nil {
 		return nil, fmt.Errorf("build add-column probes for %s: %w", qualifiedName(schema, table), err)
 	}

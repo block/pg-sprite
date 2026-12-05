@@ -25,7 +25,11 @@ func IntrospectDesiredWithRowSecurity(ctx context.Context, db *pgxpool.Pool, sch
 	if desired.Table() == "" {
 		return Model{}, statement.ErrRowSecurityDeclaration
 	}
-	return introspectDesiredStatements(ctx, db, desired.Table(), desired.Statements(), referencedFrom{schema: schema}, desired.ExtensionSchemas())
+	refs, err := rowSecurityReferences(schema, desired)
+	if err != nil {
+		return Model{}, err
+	}
+	return introspectDesiredStatements(ctx, db, desired.Table(), desired.Statements(), refs, desired.ExtensionSchemas())
 }
 
 // IntrospectDesiredWithRowSecurityTx materializes the declaration in a nested
@@ -35,11 +39,15 @@ func IntrospectDesiredWithRowSecurityTx(ctx context.Context, tx pgx.Tx, schema s
 	if desired.Table() == "" {
 		return Model{}, statement.ErrRowSecurityDeclaration
 	}
+	refs, err := rowSecurityReferences(schema, desired)
+	if err != nil {
+		return Model{}, err
+	}
 	scratch, err := tx.Begin(ctx)
 	if err != nil {
 		return Model{}, fmt.Errorf("begin desired row security savepoint: %w", err)
 	}
-	return introspectDesiredTransaction(ctx, scratch, desired.Table(), desired.Statements(), referencedFrom{schema: schema}, desired.ExtensionSchemas())
+	return introspectDesiredTransaction(ctx, scratch, desired.Table(), desired.Statements(), refs, desired.ExtensionSchemas())
 }
 
 // RenderWithRowSecurity exports the complete table-local RLS definition,
@@ -236,4 +244,13 @@ func optionalTextEqual(a, b *string) bool {
 		return false
 	}
 	return *a == *b
+}
+
+// rowSecurityReferences is what the scratch build of a row-security file
+// copies before its statements run: an empty stand-in for each live table
+// its foreign keys reference, in schema or in a schema
+// desired.ForeignKeySchemas lists, so each key binds that copy and never
+// takes a lock on the live table.
+func rowSecurityReferences(schema string, desired statement.DesiredWithRowSecurity) (referencedFrom, error) {
+	return desiredReferences(schema, desired.TableDefinition(), DesiredOptions{ForeignKeySchemas: desired.ForeignKeySchemas()})
 }

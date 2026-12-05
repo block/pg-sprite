@@ -51,6 +51,6 @@ func lockDenied(err error) bool {
 	if errors.Is(err, dbconn.ErrTableLockNotHeld) {
 		return true
 	}
-	var heldElsewhere *dbconn.TableLockHeldError
+	var heldElsewhere *dbconn.TableLockHeldElsewhereError
 	return errors.As(err, &heldElsewhere)
 }

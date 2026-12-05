@@ -82,6 +82,16 @@ func declaresEnumType(tree *pganalyze.ParseResult) bool {
 	})
 }
 
+// EnumTypeOf returns the enum type st declares, for a caller holding a
+// CREATE TYPE ... AS ENUM statement rather than the file it came from. It
+// reports false for any other statement.
+func EnumTypeOf(st Statement) (DesiredEnumType, bool) {
+	if st.Kind() != KindCreateEnumType {
+		return DesiredEnumType{}, false
+	}
+	return DesiredEnumType{name: st.EnumType().Name, labels: st.CreatedEnumLabels(), statement: st}, true
+}
+
 // parseDesiredEnumTree admits tree, the parse of a source file that
 // declares an enum type: the file's only statement is one unqualified
 // CREATE TYPE ... AS ENUM with distinct, non-empty labels.

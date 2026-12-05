@@ -83,7 +83,7 @@ func AddColumnRewrites(ctx context.Context, pool *pgxpool.Pool, schema, table, s
 	if err != nil {
 		return nil, err
 	}
-	probes, err := statement.AddColumnProbes(sql, "pg_temp", probeTable)
+	probes, err := statement.AddColumnProbes(sql, "pg_temp", probeTable, enumTypeNames(newEnumTypes)...)
 	if err != nil {
 		return nil, fmt.Errorf("build add-column probes for %s: %w", qualifiedName(schema, table), err)
 	}
@@ -377,6 +377,15 @@ func createProbeTable(ctx context.Context, tx pgx.Tx, probeTable string) error {
 		return fmt.Errorf("roll back the probe savepoint: %w", rollbackErr)
 	}
 	return fmt.Errorf("create the probe table: %w: %w", ErrAddColumnProbeLocked, err)
+}
+
+// enumTypeNames lists the names of types, in order.
+func enumTypeNames(types []statement.DesiredEnumType) []string {
+	names := make([]string, 0, len(types))
+	for _, typ := range types {
+		names = append(names, typ.Name())
+	}
+	return names
 }
 
 // createProbeEnumTypes creates each enum type the change creates in the

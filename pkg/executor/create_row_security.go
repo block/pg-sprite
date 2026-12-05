@@ -246,7 +246,43 @@ func createWithRowSecurity(ctx context.Context, pool *pgxpool.Pool, at preflight
 	if err != nil {
 		return RowSecurityReport{}, fmt.Errorf("verify claimed names are absent in %s: %w", at.Schema(), err)
 	}
+	if err := awaitReferencedWriters(ctx, pool, at.Schema(), admitted); err != nil {
+		return RowSecurityReport{}, err
+	}
 	return executeCreateWithRowSecurity(ctx, pool, at, cr, desired, admitted, ownedClaims, b, run)
+}
+
+// awaitReferencedWriters waits outside the lock queue for the long-lived
+// writers of every live table the admitted steps' foreign keys reference,
+// and returns a *LingeringHolderError when one still holds its lock. The wait
+// takes at most DefaultHolderWait and at most half of what is left of the
+// attempt's deadline, so a writer that outlasts it is named before the
+// deadline ends the attempt and the create keeps time to run. A preview waits
+// too, since it runs the same statements before it rolls back.
+func awaitReferencedWriters(ctx context.Context, pool *pgxpool.Pool, schema string, admitted []createStep) error {
+	// INV: LK-2 — a foreign key to a live table takes SHARE ROW EXCLUSIVE on
+	// it and holds it until the transaction ends, so the create waits out
+	// that table's long-lived writers before it requests the lock, as
+	// ExecuteCreate does, rather than queue new writers behind its request.
+	var referenced []lockedTable
+	for _, step := range admitted {
+		var err error
+		referenced, err = withReferencedTables(step.statement, schema, referenced)
+		if err != nil {
+			return err
+		}
+	}
+	if len(referenced) == 0 {
+		return nil
+	}
+	limit := DefaultHolderWait
+	if deadline, ok := ctx.Deadline(); ok {
+		limit = min(limit, time.Until(deadline)/2)
+	}
+	if err := awaitLockQueue(ctx, pool, referenced, limit, systemHolderWaitClock(), trackerHolderWaitReport(nil)); err != nil {
+		return fmt.Errorf("wait for the tables %s.%s references: %w", schema, admitted[0].statement.Table(), err)
+	}
+	return nil
 }
 
 func executeCreateWithRowSecurity(ctx context.Context, pool *pgxpool.Pool, at preflight.AbsentTarget, cr preflight.CreationRole, desired statement.DesiredWithRowSecurity, admitted []createStep, ownedClaims []string, b Budget, run createRun) (RowSecurityReport, error) {

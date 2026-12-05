@@ -70,6 +70,39 @@ func TestGate(t *testing.T) {
 			"the library names the concept; each front door attaches its own actionable spelling")
 	})
 
+	// A bare CREATE TABLE ... PARTITION OF runs as the online create of a
+	// partition, so it passes; one with a clause the online create does not
+	// carry, such as a DEFAULT bound, is a capability boundary, not a pointer
+	// at the declarative front door, which refuses a PARTITION OF too.
+	t.Run("a bare create of a partition passes", func(t *testing.T) {
+		_, refused := Gate(parse(t, `CREATE TABLE billing.invoices_2027
+			PARTITION OF billing.invoices
+			FOR VALUES FROM ('2027-01-01') TO ('2028-01-01')`))
+		assert.False(t, refused)
+	})
+
+	// PostgreSQL creates an unqualified name in the session's first schema
+	// on the search_path, which need not be the one pg-sprite would create
+	// it in, so the partition name must be qualified.
+	t.Run("a create of an unqualified partition is a capability boundary", func(t *testing.T) {
+		v, refused := Gate(parse(t, `CREATE TABLE invoices_2027
+			PARTITION OF billing.invoices
+			FOR VALUES FROM ('2027-01-01') TO ('2028-01-01')`))
+		require.True(t, refused)
+		assert.Equal(t, verdict.ReasonUnsupportedStatement, v.Reason)
+		assert.Equal(t, verdict.ClassCapabilityBoundary, v.Class)
+	})
+
+	t.Run("a create of a DEFAULT partition is a capability boundary", func(t *testing.T) {
+		v, refused := Gate(parse(t, `CREATE TABLE billing.invoices_default
+			PARTITION OF billing.invoices
+			DEFAULT`))
+		require.True(t, refused)
+		assert.Equal(t, verdict.ReasonUnsupportedStatement, v.Reason)
+		assert.Equal(t, verdict.ClassCapabilityBoundary, v.Class)
+		assert.Empty(t, v.Owner)
+	})
+
 	t.Run("other kinds are unsupported", func(t *testing.T) {
 		v, refused := Gate(parse(t, "DROP TABLE t"))
 		require.True(t, refused)
@@ -307,8 +340,9 @@ func TestExecRefusal(t *testing.T) {
 		require.True(t, refused)
 		assert.Equal(t, verdict.ReasonBudgetExceeded, v.Reason)
 		assert.Equal(t, verdict.CauseLockBudget, v.Cause)
-		assert.Equal(t, "backend 4242 (idle in transaction, transaction open for 5m0s) held a lock on billing.invoices for the whole 30s the step waited, so the step did not request its lock and no reader or writer queued behind it; "+
-			"nothing was executed, and the statement runs unchanged once that transaction ends", v.Detail)
+		assert.Equal(t, "backend 4242 (idle in transaction, transaction open for 5m0s) held a lock on billing.invoices at every read of the 30s the step waited, the last read included, "+
+			"so the step did not request its lock and no reader or writer queued behind it; "+
+			"nothing was executed, and the statement runs unchanged once no transaction holds a conflicting lock on the table", v.Detail)
 	})
 
 	t.Run("a substituted sequence's budget failure is operational", func(t *testing.T) {

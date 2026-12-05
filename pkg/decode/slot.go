@@ -197,6 +197,12 @@ func CreateSlot(ctx context.Context, cfg dbconn.Config, pool *pgxpool.Pool, targ
 // internal error. A caller that replaces a lost slot under live traffic
 // must not take the publication away from that traffic. The caller holds
 // the engine's lock on the slot's name, as for CreateSlot.
+//
+// That lock does not reserve the freed slot on the server. On a server
+// with every slot in use, a slot another client creates between the drop
+// and the create takes it, and the create fails with the server's error
+// for no free slot. The old slot is gone by then, so a later attempt
+// starts with no slot to drop and asks for a free one, as a fresh run does.
 func ReplaceSlot(ctx context.Context, cfg dbconn.Config, pool *pgxpool.Pool, target preflight.CopySwapTarget) (*Slot, error) {
 	name, err := decodingName(target)
 	if err != nil {
