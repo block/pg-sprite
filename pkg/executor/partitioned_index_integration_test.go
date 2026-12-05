@@ -102,7 +102,9 @@ func TestBuildPartitionedIndex(t *testing.T) {
 		// without a pause, under a lock_timeout of its own. It updates
 		// rather than inserts so the partitions it writes do not grow while
 		// they wait for their builds, and it leaves the indexed column
-		// alone so its writes do not evaluate the expression. The expression
+		// alone so that a HOT update, the usual case, does not evaluate the
+		// expression; one that cannot be HOT does, which slows that write
+		// but does not block it. The expression
 		// sleeps a millisecond per row (it is declared IMMUTABLE only so it
 		// can be indexed), so each partition's index takes longer to build
 		// than that lock_timeout however fast the server is. A build that
@@ -150,7 +152,12 @@ func TestBuildPartitionedIndex(t *testing.T) {
 			var writes atomic.Int64
 			var writeErr error
 			started := make(chan struct{})
+			// exited is closed when the writer returns, so a write that fails
+			// before the first commit is reported at once, not after the
+			// first write's deadline.
+			exited := make(chan struct{})
 			writer.Go(func() {
+				defer close(exited)
 				for ctx.Err() == nil {
 					if _, err := writerConn.Exec(ctx, update); err != nil {
 						if ctx.Err() == nil {
@@ -166,6 +173,9 @@ func TestBuildPartitionedIndex(t *testing.T) {
 			firstWriteDeadline := time.After(30 * time.Second)
 			select {
 			case <-started:
+			case <-exited:
+				require.NoError(t, writeErr, "the writer stopped before its first write")
+				t.Fatal("the writer stopped before its first write")
 			case <-firstWriteDeadline:
 				t.Fatal("the writer never wrote")
 			}
