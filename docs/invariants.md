@@ -966,17 +966,21 @@ observer's context and under its own deadline, set above `pkg/dbconn`'s default
 `statement_timeout` so a slow read ends server-side with the session intact, because a context
 that ends mid-query closes the connection; `Tracker.CancelBuild` signals the same way.
 The online attach's index step hands the run's tracker to each concurrent build it starts, the
-plain index builds of `pkg/executor/attach_index.go` and the key builds of the leaf key step it
-reuses (`ensureLeafKeyExcept`), so a host driving `AttachPartitionOnlineAsStep` reads the build's
+plain index builds of `pkg/executor/attach_index.go`, the key builds of the leaf key step it
+reuses (`ensureLeafKeyExcept`), and, on a partitioned table to attach, the partitioned index build,
+which reports every partition's statements as the run's step and adds no steps to its total, so a
+host driving `AttachPartitionOnlineAsStep` reads the build's
 progress and stops it with `Tracker.CancelBuild`; the stopped run fails with the build's invalid
 index, which a rerun removes under proof and builds again
 (`TestAttachPartitionOnlineReportsAndCancelsAPlainIndexBuildOnTheTracker`,
-`TestAttachPartitionOnlineReportsAndCancelsAKeyIndexBuildOnTheTracker`).
+`TestAttachPartitionOnlineReportsAndCancelsAKeyIndexBuildOnTheTracker`,
+`TestEnsureAttachIndexesReportsAPartitionedBuildAsTheRunsStep`).
 *Enforced:* `pkg/progress` (`Tracker.Progress`, `progressReadTimeout`;
 `TestProgressRunsTheBuildReadDetachedFromTheObserver`,
 `TestProgressBuildReadDeadlineOutlastsTheServerStatementTimeout`, and
 `TestProgressReadCancelledMidQueryLeavesTheVerdictSessionUsable` in `pkg/executor`);
-`pkg/executor/attach_index.go` (`ensureAttachPlainIndex`) and `pkg/executor/partitioned_key_leaf.go`
+`pkg/executor/attach_index.go` (`ensureAttachPlainIndex`), `pkg/executor/attach_index_partitioned.go`
+(`ensureAttachPartitionedIndex`), and `pkg/executor/partitioned_key_leaf.go`
 (`buildLeafKeyIndex`) hand the online attach's tracker to its concurrent builds;
 `pkg/executor` `BuildPartitionedIndex` runs every step except a partition's concurrent build in
 its own transaction and refuses the step when the session's `lock_timeout` or `statement_timeout`
@@ -1923,9 +1927,12 @@ detach pending, before it builds, and in the constraint's transaction locks the 
 identity and names them (`TestEnsureLeafKeyRefusals`'s detach, drop, and detach-pending cases,
 `TestEnsureLeafKeyConstraintStepHoldsTheLeafInTheTree`); the attach index step
 (`pkg/executor/attach_index.go`, unexported) proves, before its builds and again after, that the
-parent is still a partitioned table and the table to attach still that plain table, a partition or
-inheritance child of nothing (`standaloneNodeSQL` through `proveNodeIn`;
-`TestEnsureAttachIndexesRefusesATableOrParentItDoesNotTake`). `AddPartitionedKey` admits only a named
+parent is still a partitioned table and the table to attach still that table, of the kind it was
+resolved as (plain or partitioned), a partition or inheritance child of nothing
+(`standaloneNodeSQL` through `proveNodeIn`;
+`TestEnsureAttachIndexesRefusesATableOrParentItDoesNotTake`); the partitioned index build it runs
+on a partitioned table to attach refuses, as an invariant violation, a name that resolves to any
+table but the one the step proved (`TestRunPartitionedIndexRefusesATableRenamedIntoTheResolvedOnesName`). `AddPartitionedKey` admits only a named
 `ADD PRIMARY KEY` or `ADD UNIQUE` on the preflighted partitioned table and renders the parent's
 statement from the admitted kind, name, and columns alone; it refuses a tree holding a partition
 with its detach pending before any leaf step, since a key given to a partition leaving the tree
