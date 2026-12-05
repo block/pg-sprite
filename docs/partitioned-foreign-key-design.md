@@ -102,19 +102,24 @@ enforcement, and deferrability, plus the same `ON DELETE SET NULL` or `SET DEFAU
 server adopts a validated foreign key attached to nothing without comparing that list, and takes
 the first such key by name, so one that differs only in its list could be adopted in place of the
 step's, and with it a delete rule the parent does not have. That key is refused: recreate it with
-the requested list, or drop it, and rerun. A foreign key of another list that is `NOT VALID` or
-already attached to a parent's is not one the server adopts, and is left alone, as are foreign
-keys of another definition. The online attach gives a standalone table its parent's foreign keys
-through the same leaf step, and there a `NOT VALID` one of another list is refused too, on every
-major from 15. From PostgreSQL 18 the attach adopts a `NOT VALID` foreign key and validates it
-under its `ACCESS EXCLUSIVE` lock, so the attach's check before the `ATTACH` counts such a key,
-on every major, as one the attach may pick in place of the step's. A foreign key the step added
-beside it would leave the table never ready, every rerun stopping with the retryable
-`attach-partition-not-ready`; the step refuses it first, permanently, naming it. Recreate it with
-the parent's list, or drop it, and rerun. PostgreSQL 14 has no column list, and the dry run and the build refuse one
-there (`partitioned-foreign-key-unsupported-shape`). The build decides every
+the requested list, or drop it, and rerun. The build leaves alone a foreign key of another list
+that is `NOT VALID` or already attached to a parent's, which is not one the server adopts, as it
+does foreign keys of another definition. PostgreSQL 14 has no column list, and the dry run and
+the build refuse one there (`partitioned-foreign-key-unsupported-shape`). The build decides every
 partition before its first leaf step, so a refusal on a late partition leaves the earlier ones as
 they were.
+
+The online attach gives a standalone table its parent's foreign keys through the same leaf step,
+and there a `NOT VALID` foreign key of another list is refused too, on every major from 15. From
+PostgreSQL 18 the attach adopts a `NOT VALID` foreign key and validates it under its
+`ACCESS EXCLUSIVE` lock; on 15 to 17 it adopts only a validated one, but pg-sprite's check before
+the `ATTACH` counts such a key on every major as one the attach may pick in place of the step's.
+A foreign key the step added beside it would leave the table never ready, every rerun stopping
+with the retryable `attach-partition-not-ready`, so the step refuses it first, permanently,
+naming it and the `ON DELETE` form to recreate it with. Recreate it with the parent's list, or
+drop it, and rerun. The step decides every parent foreign key before it adds the first, so this
+refusal adds no foreign key; the attach's proof, `NOT NULL`, and index steps, which run before
+it, keep what they built.
 
 ## Verified against PostgreSQL
 

@@ -577,6 +577,54 @@ func TestEnsureAttachForeignKeysRefusesAForeignKeyItCannotGive(t *testing.T) {
 			}
 		})
 
+		// The parent has two foreign keys, and only the second meets a NOT
+		// VALID table foreign key with another ON DELETE column list. The
+		// step decides both before it adds either, so the refusal leaves the
+		// first unadded too: the table keeps only its own foreign key.
+		t.Run("the conflict on the parent's second foreign key adds nothing for the first", func(t *testing.T) {
+			f := newFixture(t)
+			if major := f.serverMajor(t); major < 15 {
+				t.Skipf("PostgreSQL %d has no ON DELETE column list", major)
+			}
+			f.exec(t, `
+				CREATE TABLE %[1]s.issuers (
+					id bigint PRIMARY KEY
+				);
+				CREATE TABLE %[1]s.accounts (
+					id bigint NOT NULL,
+					region int NOT NULL,
+					PRIMARY KEY (id, region)
+				);
+				CREATE TABLE %[1]s.cards (
+					id bigint NOT NULL,
+					issued date NOT NULL,
+					issuer_id bigint,
+					account_id bigint,
+					region int,
+					CONSTRAINT cards_issuer_fk FOREIGN KEY (issuer_id)
+						REFERENCES %[1]s.issuers (id)
+				) PARTITION BY RANGE (issued);
+				ALTER TABLE %[1]s.cards
+					ADD CONSTRAINT cards_account_fk FOREIGN KEY (account_id, region)
+					REFERENCES %[1]s.accounts (id, region) ON DELETE SET NULL (account_id);
+				CREATE TABLE %[1]s.cards_2027 (
+					id bigint NOT NULL,
+					issued date NOT NULL,
+					issuer_id bigint,
+					account_id bigint,
+					region int
+				);
+				ALTER TABLE %[1]s.cards_2027
+					ADD CONSTRAINT cards_2027_account_fk FOREIGN KEY (account_id, region)
+					REFERENCES %[1]s.accounts (id, region) ON DELETE SET NULL NOT VALID`)
+			before := f.tableFKs(t, "cards_2027")
+
+			_, err := ensureAttachForeignKeys(t.Context(), f.pool, f.parentOID(t, "cards"), f.standalone(t, "cards_2027"), attachProofTestBudget, nil)
+			require.ErrorIs(t, err, ErrPartitionedForeignKeyConflict)
+			assert.ErrorContains(t, err, "cards_2027_account_fk")
+			assert.Equal(t, before, f.tableFKs(t, "cards_2027"), "the issuer foreign key is not added before the refusal")
+		})
+
 		// A foreign key to a partitioned table puts one more foreign key on
 		// the referencing table per referenced partition. The step reads
 		// past those and refuses the partitioned reference.

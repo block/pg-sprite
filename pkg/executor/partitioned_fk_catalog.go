@@ -387,17 +387,34 @@ func decideLeafForeignKey(node partitionNode, name string, fk resolvedFK, facts 
 // therefore counts such a foreign key, on every major, as one the attach may
 // pick in place of the step's, and a foreign key the step added beside it
 // would never make the table ready: every rerun would stop at that check.
-// The partitioned foreign key build leaves such a foreign key alone, since
-// PostgreSQL 14 to 17 adopt only a validated one.
+// Before 18 it is that check alone that stops the attach, and the message
+// says so. The partitioned foreign key build leaves such a foreign key
+// alone, since PostgreSQL 14 to 17 adopt only a validated one.
 func refuseNotValidColumnListFK(node partitionNode, fk resolvedFK, facts leafFKFacts) error {
 	for _, k := range facts.foreignKeys {
 		if notValidColumnListFK(k, fk, facts.attnums) {
-			return fmt.Errorf("%w: foreign key %s on %s is NOT VALID and has an ON DELETE column list other than the parent's; the attach does not compare the list when it chooses the foreign key to adopt, and from PostgreSQL 18 it adopts a NOT VALID one and validates it under its lock, so it could adopt this one in place of the requested one; drop it, or replace it with one of the parent's column list",
-				ErrPartitionedForeignKeyConflict, k.name, node.qualified())
+			return fmt.Errorf("%w: foreign key %s on %s is NOT VALID and differs from the parent's %s only in its ON DELETE column list. %s Drop it, or recreate it with ON DELETE %s, then run the attach again",
+				ErrPartitionedForeignKeyConflict, k.name, node.qualified(), fk.spec.name,
+				notValidColumnListReason(fk.serverMajor), fk.spec.onDeleteClause())
 		}
 	}
 	return nil
 }
+
+// notValidColumnListReason says why a NOT VALID foreign key whose ON DELETE
+// column list differs stops the attach on the server major: from 18 the
+// server could adopt it, and before 18 pg-sprite's check before the ATTACH
+// counts it.
+func notValidColumnListReason(major int) string {
+	if major >= notValidAdoptMajor {
+		return "The attach does not compare that list when it picks the foreign key to adopt, and it adopts a NOT VALID one and validates it under its lock, so it could adopt this one in place of the parent's."
+	}
+	return fmt.Sprintf("PostgreSQL %d adopts only a validated foreign key, but pg-sprite's check before the ATTACH counts this one as a foreign key the attach might pick and stops the attach while it stands.", major)
+}
+
+// notValidAdoptMajor is the first PostgreSQL major whose ATTACH PARTITION
+// adopts a NOT VALID foreign key of the partition.
+const notValidAdoptMajor = 18
 
 // notValidColumnListFK reports whether k is NOT VALID, attached to no
 // parent's foreign key, and of the requested definition on a table whose
