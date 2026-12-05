@@ -63,8 +63,10 @@ type Request struct {
 	// The change must commit each type's label additions, the statements
 	// PlanEnumType plans for it, before Desired's own statements run:
 	// PostgreSQL refuses a label in the transaction that adds it. Plan
-	// refuses a listed type Schema does not hold as an enum type, or whose
-	// file the live type cannot converge onto. A listed type is a different
+	// refuses a listed type Schema itself does not hold as an enum type,
+	// even one a desired file reaches in public through the search path,
+	// a type listed twice across both lists, and a type whose file the live
+	// type cannot converge onto. A listed type is a different
 	// type from the live one while the table is planned, so a table bound to
 	// the live type through a foreign key or a function fails against it:
 	// plan a table against the live type first, and list the type only when
@@ -110,6 +112,9 @@ func Plan(ctx context.Context, pool *pgxpool.Pool, req Request) (plan.Report, er
 		if _, err := preflight.CheckTypeAbsent(ctx, pool, req.Schema, enumType.Name()); err != nil {
 			return plan.Report{}, fmt.Errorf("plan desired schema: new enum type %s cannot be created: %w", enumType.Name(), err)
 		}
+	}
+	if err := refuseRepeatedEnumTypes(req.NewEnumTypes, req.AlteredEnumTypes); err != nil {
+		return plan.Report{}, err
 	}
 	altered, err := enumTypesAfter(ctx, pool, req.Schema, req.AlteredEnumTypes)
 	if err != nil {

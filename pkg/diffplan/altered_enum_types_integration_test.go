@@ -20,6 +20,10 @@ import (
 // label its enum type does not carry.
 const sqlstateInvalidTextRepresentation = "22P02"
 
+// sqlstateDatatypeMismatch is the SQLSTATE PostgreSQL raises for a foreign
+// key whose column types cannot be compared.
+const sqlstateDatatypeMismatch = "42804"
+
 // orderStatusWithPending is the desired file for order_status after the
 // change adds 'pending' between the live labels 'new' and 'paid'.
 const orderStatusWithPending = `CREATE TYPE order_status AS ENUM ('new', 'pending', 'paid');`
@@ -189,4 +193,55 @@ func TestPlanRefusesAnAlteredEnumTypeTheSchemaLacks(t *testing.T) {
 	var unsupported *schemadiff.UnsupportedChangeError
 	require.ErrorAs(t, err, &unsupported)
 	assert.Equal(t, schemadiff.CauseEnumTypeMissing, unsupported.Cause)
+	assert.Contains(t, err.Error(), "a listed type must be an enum in the target schema", "the refusal names the rule, not only that the type is missing")
+}
+
+// A type listed twice would be built twice. The request is refused with a
+// typed error before anything is built, not with the server's duplicate
+// object error.
+func TestPlanRefusesAnEnumTypeListedTwice(t *testing.T) {
+	pool, schema := liveOrders(t)
+	desired := parseDesired(t, `
+		CREATE TABLE orders (
+			id bigint PRIMARY KEY,
+			status order_status NOT NULL DEFAULT 'pending'
+		);`)
+	withPending := newEnumType(t, orderStatusWithPending)
+
+	_, err := diffplan.Plan(t.Context(), pool, diffplan.Request{
+		Schema:           schema,
+		Desired:          desired,
+		AlteredEnumTypes: []statement.DesiredEnumType{withPending, withPending},
+	})
+
+	require.ErrorIs(t, err, diffplan.ErrEnumTypeListedTwice)
+	assert.Contains(t, err.Error(), "order_status")
+}
+
+// A listed type is a different type from the live one while the table is
+// planned, so a foreign key from a column of the listed type to a live
+// table's column of the live type does not bind. The scratch build refuses
+// it as the desired statement's error, never as a plan.
+func TestPlanRefusesAForeignKeyToALiveColumnOfAListedType(t *testing.T) {
+	pool, schema := liveOrders(t)
+	_, err := pool.Exec(t.Context(), fmt.Sprintf(`
+		CREATE TABLE %[1]s.order_states (status %[1]s.order_status PRIMARY KEY);
+		INSERT INTO %[1]s.order_states VALUES ('new'), ('paid')`, schema))
+	require.NoError(t, err)
+	desired := parseDesired(t, `
+		CREATE TABLE orders (
+			id bigint PRIMARY KEY,
+			status order_status NOT NULL DEFAULT 'pending' REFERENCES order_states (status)
+		);`)
+
+	_, err = diffplan.Plan(t.Context(), pool, diffplan.Request{
+		Schema:           schema,
+		Desired:          desired,
+		AlteredEnumTypes: []statement.DesiredEnumType{newEnumType(t, orderStatusWithPending)},
+	})
+
+	require.ErrorIs(t, err, schemadiff.ErrDesiredStatementRejected)
+	var serverErr *pgconn.PgError
+	require.ErrorAs(t, err, &serverErr)
+	assert.Equal(t, sqlstateDatatypeMismatch, serverErr.Code, err.Error())
 }

@@ -49,8 +49,9 @@ const (
 	CauseGeneratedCheckName UnsupportedCause = "generated-check-name"
 	// CauseEnumTypeMissing is IntrospectEnumType's report that the enum type a
 	// desired enum type file declares does not exist in the schema. A plan
-	// for the file creates the type in its place (CreateEnumType), so a
-	// diffplan plan never refuses with it.
+	// for the file creates the type in its place (CreateEnumType), so the
+	// only diffplan plan that refuses with it is one whose request lists the
+	// type in AlteredEnumTypes.
 	CauseEnumTypeMissing UnsupportedCause = "enum-type-missing"
 	// CauseEnumTypeKind refuses when the name a desired enum type file
 	// declares holds a type that is not an enum.
