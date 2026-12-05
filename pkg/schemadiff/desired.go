@@ -81,6 +81,16 @@ type DesiredOptions struct {
 	// here shadows a live type of the same name. diffplan.Plan refuses such
 	// a listing before it builds anything.
 	NewEnumTypes []statement.DesiredEnumType
+	// AlteredEnumTypes are enum types the target schema holds that the same
+	// change adds labels to, each listing every label the type carries once
+	// they are added (see EnumTypeAfter). PostgreSQL refuses a label in the
+	// transaction that adds it, so the change commits the additions before
+	// this table's statements run, and while it is planned the live type
+	// still lacks them. The scratch build creates each listed type first,
+	// with those labels, so a default, index predicate, or CHECK that names
+	// an added label binds as it will when the change runs. A listed type
+	// shadows the live one of the same name, as a NewEnumTypes entry would.
+	AlteredEnumTypes []statement.DesiredEnumType
 	// NewTables are the tables the same change creates in the target
 	// schema, each parsed from its own desired file. A table the desired
 	// foreign keys reference, directly or through another listed table, is
@@ -123,7 +133,7 @@ func desiredReferences(schema string, desired statement.DesiredSchema, opts Desi
 	if err != nil {
 		return referencedFrom{}, fmt.Errorf("order the new tables %q references: %w", desired.Table(), err)
 	}
-	refs := referencedFrom{schema: schema, enumTypes: opts.NewEnumTypes, newTables: newTables}
+	refs := referencedFrom{schema: schema, enumTypes: slices.Concat(opts.NewEnumTypes, opts.AlteredEnumTypes), newTables: newTables}
 	built := map[string]bool{}
 	for _, nt := range newTables {
 		built[nt.Table()] = true
@@ -181,15 +191,17 @@ func refuseUnreachableForeignSchemas(table, target string, foreign []statement.T
 
 // referencedFrom names the live tables the scratch schema copies before the
 // desired statements run, the schema they are read from, and the enum types
-// the change creates. The zero value copies and creates nothing.
+// the change creates or adds labels to. The zero value copies and creates
+// nothing.
 type referencedFrom struct {
 	schema string
 	tables []string
 	// foreign are the tables in other schemas, each copied into a stand-in
 	// schema created for its schema.
 	foreign []statement.TableName
-	// enumTypes are the enum types the change creates, each created on the
-	// scratch schema before the desired statements run.
+	// enumTypes are the enum types the change creates or adds labels to,
+	// each created on the scratch schema, with the labels it carries once
+	// the change has run, before the desired statements run.
 	enumTypes []statement.DesiredEnumType
 	// newTables are the tables the change creates that the desired table
 	// references, in foreign key order, each built on the scratch schema
@@ -522,8 +534,9 @@ func scratchSchemaName() (string, error) {
 }
 
 // createNewEnumTypes creates on the scratch schema each enum type the change
-// creates, with its declared labels, so the desired statements bind a column
-// of that type exactly as they will once the change has created it. The
+// creates or adds labels to, with the labels it carries once the change has
+// run, so the desired statements bind a column of that type, and any label
+// they name, exactly as they will once the change has run. The
 // scratch schema is first on the path, so an unqualified name resolves there,
 // and the model prints it unqualified, as a live type in the target does.
 func createNewEnumTypes(ctx context.Context, tx pgx.Tx, scratch string, types []statement.DesiredEnumType) error {

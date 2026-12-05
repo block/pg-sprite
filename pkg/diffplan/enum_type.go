@@ -83,3 +83,24 @@ func enumTypeChanges(ctx context.Context, pool *pgxpool.Pool, schema string, des
 	}
 	return changes, schemadiff.EnumAdvisories(live, desired), nil
 }
+
+// enumTypesAfter reads each enum type a change adds labels to from schema
+// and returns it as the change leaves it, so a table that names an added
+// label plans against it (schemadiff.EnumTypeAfter). A listed type schema
+// does not hold as an enum type, or whose file the live type cannot
+// converge onto, is refused.
+func enumTypesAfter(ctx context.Context, pool *pgxpool.Pool, schema string, types []statement.DesiredEnumType) ([]statement.DesiredEnumType, error) {
+	after := make([]statement.DesiredEnumType, 0, len(types))
+	for _, desired := range types {
+		live, err := schemadiff.IntrospectEnumType(ctx, pool, schema, desired.Name())
+		if err != nil {
+			return nil, fmt.Errorf("plan desired schema: read enum type %s.%s, which the change adds labels to: %w", schema, desired.Name(), err)
+		}
+		typ, err := schemadiff.EnumTypeAfter(live, desired)
+		if err != nil {
+			return nil, fmt.Errorf("plan desired schema: add the labels of enum type %s.%s: %w", schema, desired.Name(), err)
+		}
+		after = append(after, typ)
+	}
+	return after, nil
+}
