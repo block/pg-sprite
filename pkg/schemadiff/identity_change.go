@@ -33,7 +33,7 @@ func checkIdentityChange(table string, live, desired Column) error {
 		return unsupported(CauseIdentity, "%w: %s", ErrUnsupportedChange, gainIdentityRefusal(table, live, desired))
 	default:
 		return unsupported(CauseIdentity,
-			"%w: column %q would stop being an identity column, which the plan cannot drop; declare it `%s` in the file to keep the live column, or run `ALTER TABLE %s ALTER COLUMN %s DROP IDENTITY` on the target, then plan again",
+			"%w: column %q would stop being an identity column, which the plan cannot drop; declare it `%s` in the file to keep the live column, or run `ALTER TABLE %s ALTER COLUMN %s DROP IDENTITY` on the target, then plan again; after that, every insert must supply the column's value",
 			ErrUnsupportedChange, live.Name, identityClause(live), table, pgx.Identifier{live.Name}.Sanitize())
 	}
 }
