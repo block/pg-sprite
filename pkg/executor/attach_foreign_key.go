@@ -57,10 +57,14 @@ type parentForeignKey struct {
 //
 // The table may itself be partitioned. From PostgreSQL 18 the leaf step adds
 // each foreign key to it NOT VALID, which reaches every partition below it,
-// and validates it. Before 18, which refuses NOT VALID there, the
+// and validates it: the ADD holds SHARE ROW EXCLUSIVE on every partition of
+// the tree for its brief transaction, and the one VALIDATE scans every
+// partition under one b.Overall, so a cancel rolls back the whole tree's
+// validation and a tree that needs more than b.Overall in all never
+// finishes. Before 18, which refuses NOT VALID there, the
 // partitioned foreign key build runs on the table instead
-// (ensureAttachPartitionedFK), reporting to tracker on runStep, which may be
-// nil and 0.
+// (ensureAttachPartitionedFK), validating each leaf under its own b.Overall
+// and reporting to tracker on runStep, which may be nil and 0.
 func ensureAttachForeignKeys(ctx context.Context, pool *pgxpool.Pool, parentOID uint32, table partitionNode, b ValidateBudget,
 	tracker *progress.Tracker, runStep int, started leafFKStatementStarted) ([]attachForeignKeyResult, error) {
 	if !table.standalone || (table.relkind != "r" && table.relkind != "p") {

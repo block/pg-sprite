@@ -352,7 +352,10 @@ func leafFKValidateSQL(node partitionNode, constraint string) string {
 // name and adopted by nothing; the definition includes the referenced
 // table's OID, so a name that resolves to another table rolls the ADD back.
 // A rerun after an unknown commit outcome finds the foreign key and
-// validates it.
+// validates it. On a partitioned table an ATTACH PARTITION will attach, the
+// server's ADD recurses and takes SHARE ROW EXCLUSIVE on every partition
+// below it too, each wait bounded by lock_timeout, so the transaction holds
+// the whole tree until it commits.
 func addLeafForeignKey(ctx context.Context, tx briefTx, fk resolvedFK, node partitionNode, name, addSQL string) (leafFKPlan, bool, error) {
 	var plan leafFKPlan
 	added := false

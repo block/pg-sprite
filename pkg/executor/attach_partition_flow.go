@@ -52,7 +52,9 @@ type AttachPartitionOptions struct {
 	// Attach bounds the brief transaction that runs the ATTACH.
 	Attach Budget
 	// Validate bounds each validation of a proof, CHECK, NOT NULL helper,
-	// or foreign key.
+	// or foreign key. From PostgreSQL 18 a partitioned table's foreign key
+	// is validated in one statement across its whole tree, so Overall
+	// bounds the tree's validation, not each partition's.
 	Validate ValidateBudget
 	// Index bounds each concurrent build of one of the parent's indexes on
 	// the table.
