@@ -814,6 +814,7 @@ func execute(ctx context.Context, pool *pgxpool.Pool, st statement.Statement,
 			opts.Budget.Brief.LockTimeout, opts.Budget.Brief.StatementTimeout)
 	}
 	describeDetach(&v, rep, opts.Budget.Brief)
+	describeParentTablespace(&v, plan)
 	v.StatisticsRefresh = refreshRetypedStatistics(ctx, pool, pt, st, opts.Budget.Brief, logger)
 	v.Detail += statisticsDetail(v.StatisticsRefresh)
 	return v, nil

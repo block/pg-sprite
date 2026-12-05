@@ -736,6 +736,16 @@ type Verdict struct {
 	// catalog, so nothing ran. ExecutedSQL is empty, and Detail says the
 	// same for a reader. False for every other verdict.
 	AlreadyNotNull bool `json:"already_not_null,omitempty"`
+	// PartitionDefaultTablespace is set on an executed verdict for a SET
+	// TABLESPACE on a partitioned parent: the tablespace the statement
+	// named, with its identifier quoted, which the parent now records as
+	// the default for partitions created later. The server moved no
+	// existing partition or index, so each stays in the tablespace it was
+	// in; moving one is a SET TABLESPACE on that partition or index.
+	// Detail says the same for a reader. Empty for every other verdict,
+	// including a SET TABLESPACE on a table with a heap of its own, which
+	// moves the table.
+	PartitionDefaultTablespace string `json:"partition_default_tablespace,omitempty"`
 	// ExtensionSchemas is set on a verdict whose run created the table
 	// from a desired file that named extension schemas: the schemas the
 	// create's unqualified names also resolved against, in search order
@@ -893,11 +903,23 @@ type Verdict struct {
 	// refusal of an accepted DROP INDEX would have dropped; nil for every
 	// other verdict.
 	IndexUsage *IndexUsage `json:"index_usage,omitempty"`
-	// LockHolder is the session that held the table through a step's or a
-	// copy-and-swap cutover's whole wait outside the lock queue, so the
-	// lock was never requested; nil for every verdict that did not end on
-	// such a holder.
+	// LockHolder is the session holding the table at the last read of a
+	// step's or a copy-and-swap cutover's wait outside the lock queue, the
+	// table having been held at every read of it by that session or by
+	// transactions that overlapped it, so the lock was never requested; nil
+	// for every verdict that did not end on such a holder.
 	LockHolder *LockHolder `json:"lock_holder,omitempty"`
+	// StandingRun is set on a copy-and-swap-refused verdict whose refusal
+	// stopped a run, or refused its resume, with its checkpoint row
+	// standing and names what that run leaves: the cutover's
+	// cutover-schema-drift and cutover-fidelity-drift, copy-conversion-drift,
+	// and the resume's resume-source-changed, resume-row-mismatch,
+	// resume-slot-held, and resume-slot-backlog. Detail names the same
+	// leftovers for a reader. Nil for every other verdict, including a
+	// refusal whose row names nothing this run can account for (a row that
+	// is not this table's run, a slot of the derived name that is not the
+	// route's) and resume-shadow-gone, whose shadow is gone.
+	StandingRun *StandingRun `json:"standing_run,omitempty"`
 }
 
 // RefusalCause is one of several causes behind a refusal: its typed cause,

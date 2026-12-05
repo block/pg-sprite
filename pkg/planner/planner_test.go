@@ -88,6 +88,8 @@ func TestClassifySetTablespaceOnAPartitionedParentIsMetadataOnly(t *testing.T) {
 	assert.Equal(t, planner.ReasonMetadataOnly, parent.Decisions[0].Reason)
 	assert.True(t, parent.Decisions[0].Unverified, "the tablespace was not read")
 	assert.Empty(t, parent.Decisions[0].SaferSQL, "the statement runs as written")
+	assert.Equal(t, "archive", parent.Decisions[0].PartitionDefaultTablespace,
+		"the parent records the default for partitions created later and moves none")
 
 	heap, err := planner.Classify(sql, planner.Facts{Storage: planner.StorageHeap})
 	require.NoError(t, err)
@@ -95,6 +97,7 @@ func TestClassifySetTablespaceOnAPartitionedParentIsMetadataOnly(t *testing.T) {
 	assert.Equal(t, planner.RouteCopyAndSwap, heap.Decisions[0].Route)
 	assert.Equal(t, planner.ReasonRelocation, heap.Decisions[0].Reason)
 	assert.False(t, heap.Decisions[0].Unverified, "a heap read live is a proven move")
+	assert.Empty(t, heap.Decisions[0].PartitionDefaultTablespace, "a heap's move moves the table itself")
 }
 
 // PostgreSQL checks the tablespace a SET TABLESPACE names before it changes
@@ -127,6 +130,11 @@ func TestClassifySetTablespaceOnAPartitionedParentRefusesATablespaceItCannotName
 		assert.Equal(t, want.route, parent.Decisions[0].Route, use)
 		assert.Equal(t, want.reason, parent.Decisions[0].Reason, use)
 		assert.Equal(t, want.unverified, parent.Decisions[0].Unverified, use)
+		if want.route == planner.RouteNative {
+			assert.Equal(t, "archive", parent.Decisions[0].PartitionDefaultTablespace, use)
+		} else {
+			assert.Empty(t, parent.Decisions[0].PartitionDefaultTablespace, "a refused statement sets no default: %v", use)
+		}
 	}
 
 	heap, err := planner.Classify(sql, planner.Facts{

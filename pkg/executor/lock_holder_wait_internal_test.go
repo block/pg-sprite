@@ -285,7 +285,7 @@ func TestDescribeHolderFailureKeepsTheTypedError(t *testing.T) {
 	assert.Empty(t, lingering.State)
 	assert.Zero(t, lingering.TransactionAge)
 	assert.Equal(t, CodeBudgetLockExceeded, OutcomeCode(lingering))
-	assert.Equal(t, "backend 4242 held a lock on billing.invoices for the whole 30s the step waited, "+
+	assert.Equal(t, "backend 4242 held a lock on billing.invoices at every read of the 30s the step waited, the last read included, "+
 		"so the step did not request its lock and no reader or writer queued behind it "+
 		"(its session could not be described: context canceled)", lingering.Error())
 }
@@ -360,17 +360,26 @@ func TestNativeLockedTables(t *testing.T) {
 // shows the session, and only its backend when it does not.
 func TestLingeringHolderErrorNamesWhatTheRoleCouldSee(t *testing.T) {
 	seen := &LingeringHolderError{PID: 4242, Table: "billing.invoices", Watched: 30 * time.Second, State: "active", TransactionAge: 2*time.Hour + 400*time.Millisecond}
-	assert.Equal(t, "backend 4242 (active, transaction open for 2h0m0s) held a lock on billing.invoices for the whole 30s the step waited, "+
+	assert.Equal(t, "backend 4242 (active, transaction open for 2h0m0s) held a lock on billing.invoices at every read of the 30s the step waited, the last read included, "+
 		"so the step did not request its lock and no reader or writer queued behind it", seen.Error())
 
 	client := &LingeringHolderError{PID: 4242, Table: "billing.invoices", Watched: 30 * time.Second, State: "idle in transaction",
 		TransactionAge: 2 * time.Hour, ApplicationName: "nightly-report", QueryAge: 90 * time.Minute}
 	assert.Equal(t, `backend 4242 (idle in transaction, transaction open for 2h0m0s, application "nightly-report", query started 1h30m0s ago) `+
-		"held a lock on billing.invoices for the whole 30s the step waited, "+
+		"held a lock on billing.invoices at every read of the 30s the step waited, the last read included, "+
 		"so the step did not request its lock and no reader or writer queued behind it", client.Error(),
 		"the client and its last query's start are named, never the query text")
 
 	hidden := &LingeringHolderError{PID: 4242, Table: "billing.invoices", Watched: 30 * time.Second}
-	assert.Equal(t, "backend 4242 held a lock on billing.invoices for the whole 30s the step waited, "+
+	assert.Equal(t, "backend 4242 held a lock on billing.invoices at every read of the 30s the step waited, the last read included, "+
 		"so the step did not request its lock and no reader or writer queued behind it", hidden.Error())
+
+	// A holder first seen after the wait's first read ends a chain of
+	// overlapping transactions, so the message claims the chain held the
+	// table and that backend only at the last read. A wait shorter than a
+	// second is printed to the millisecond.
+	chain := &LingeringHolderError{PID: 4242, Table: "billing.invoices", Watched: 950 * time.Millisecond, Overlapped: true}
+	assert.Equal(t, "transactions that overlapped without a break held a lock on billing.invoices at every read of the 950ms the step waited, "+
+		"and backend 4242 held it at the last read, "+
+		"so the step did not request its lock and no reader or writer queued behind it", chain.Error())
 }

@@ -2,6 +2,7 @@ package migrate
 
 import (
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -42,7 +43,6 @@ func TestPartitionedForeignKeyRefusalVerdictRefusesOnlyWhatRanNothing(t *testing
 		{"not a foreign key", executor.ErrNotAddForeignKey, none, verdict.ClassCapabilityBoundary},
 		{"a parent conflict before any partition", fmt.Errorf("app.events: %w", executor.ErrPartitionedForeignKeyParentConflict), none, verdict.ClassEnvironmental},
 		{"a partitioned referenced table before any partition", fmt.Errorf("app.accounts: %w", executor.ErrPartitionedForeignKeyReferencedTable), none, verdict.ClassCapabilityBoundary},
-		{"a sub-partition before any partition", fmt.Errorf("app.events: %w", executor.ErrPartitionedForeignKeySubPartitioned), none, verdict.ClassCapabilityBoundary},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			v, refused := partitionedForeignKeyRefusalVerdict(st, tc.err, tc.rep)
@@ -60,7 +60,6 @@ func TestPartitionedForeignKeyRefusalVerdictRefusesOnlyWhatRanNothing(t *testing
 		err  error
 		rep  executor.PartitionedForeignKeyReport
 	}{
-		{"a sub-partition after a partition got its foreign key", executor.ErrPartitionedForeignKeySubPartitioned, oneLeaf},
 		{"a referenced table after a partition got its foreign key", executor.ErrPartitionedForeignKeyReferencedTable, oneLeaf},
 		{"a parent conflict after a partition got its foreign key", executor.ErrPartitionedForeignKeyParentConflict, oneLeaf},
 		{"a name taken on a partition", executor.ErrPartitionedForeignKeyNameTaken, none},
@@ -90,7 +89,6 @@ func TestPartitionedForeignKeyFailureVerdictCarriesTheCode(t *testing.T) {
 		fmt.Errorf("app.events_2026_01: %w", executor.ErrPartitionedForeignKeyConflict):  executor.CodePartitionedForeignKeyConflict,
 		fmt.Errorf("app.events: %w", executor.ErrPartitionedForeignKeyUnsettled):         executor.CodePartitionedForeignKeyUnsettled,
 		fmt.Errorf("app.events: %w", executor.ErrPartitionedForeignKeyDeadlocked):        executor.CodePartitionedForeignKeyDeadlocked,
-		fmt.Errorf("app.events: %w", executor.ErrPartitionedForeignKeySubPartitioned):    executor.CodePartitionedForeignKeySubPartitioned,
 	} {
 		v := partitionedForeignKeyFailureVerdict(st, err)
 		assert.Equal(t, verdict.OutcomeFailed, v.Outcome)
@@ -131,7 +129,19 @@ func TestPartitionedForeignKeyDetail(t *testing.T) {
 	})
 	assert.Contains(t, added, "the parent's ADD CONSTRAINT events_account_fk adopted them")
 	assert.Contains(t, added, "ACCESS EXCLUSIVE on the referenced table")
-	assert.Contains(t, added, "3 partitions, 1 found already validated, 1 validated, 1 added")
+	assert.True(t, strings.HasSuffix(added, "3 partitions, 1 found already validated, 1 validated, 1 added"),
+		"a tree whose partitions are all leaves names no sub-partitioned count: %s", added)
+
+	nested := partitionedForeignKeyDetail(executor.PartitionedForeignKeyReport{
+		Constraint: "events_account_fk", ParentAdded: true, Partitions: 3,
+		Leaves: []executor.PartitionForeignKeyResult{
+			{Table: "events_2026_03_a", Action: executor.PartitionForeignKeyAdded},
+			{Table: "events_2026_03_b", Action: executor.PartitionForeignKeyAdded},
+			{Table: "events_2026_03", Action: executor.PartitionForeignKeyAdopted},
+		},
+	})
+	assert.True(t, strings.HasSuffix(nested, "3 partitions, 0 found already validated, 0 validated, 2 added, 1 sub-partitioned given the foreign key by adopting their partitions'"),
+		"a tree with a sub-partitioned partition names it: %s", nested)
 
 	done := partitionedForeignKeyDetail(executor.PartitionedForeignKeyReport{Constraint: "events_account_fk", Partitions: 3})
 	assert.Equal(t, "the table is partitioned and already had foreign key events_account_fk, adopted on all 3 partitions; nothing was changed", done)
