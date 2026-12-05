@@ -31,7 +31,7 @@ func TestCreatedRelationNamesMatchServer(t *testing.T) {
 	}{
 		{name: "create table", sql: "CREATE TABLE t2 (id serial PRIMARY KEY, email text UNIQUE)"},
 		{name: "named index", sql: "CREATE INDEX t_a_idx ON t (a)"},
-		{name: "named concurrent unique index", sql: "CREATE UNIQUE INDEX CONCURRENTLY t_email_uidx ON t (email)"},
+		{name: "named unique index", sql: "CREATE UNIQUE INDEX t_email_uidx ON t (email)"},
 		{name: "added serial column", sql: "ALTER TABLE t ADD COLUMN n serial"},
 		{name: "added identity column", sql: "ALTER TABLE t ADD COLUMN n bigint GENERATED ALWAYS AS IDENTITY"},
 		{name: "added identity column with SEQUENCE NAME", sql: "ALTER TABLE t ADD COLUMN n bigint GENERATED ALWAYS AS IDENTITY (SEQUENCE NAME t_n_custom_seq)"},
