@@ -72,10 +72,11 @@ const (
 // ErrRepeatedAddColumn; an ALTER TABLE that adds no column, or only
 // generated ones, returns an empty map.
 //
-// newTypes names types the same change creates before sql runs, which the
-// probe creates beside the probe table. A column whose type names one of
-// them in the altered table's schema is probed with the bare name, the
-// only one that resolves to the probe's copy.
+// newTypes names types the same change creates, or adds labels to, before
+// sql runs, which the probe creates beside the probe table, its copy hiding
+// a live type of the same name. A column whose type names one of them in
+// the altered table's schema is probed with the bare name, the only one
+// that resolves to the probe's copy.
 func AddColumnProbes(sql, schema, table string, newTypes ...string) (map[string]AddColumnProbe, error) {
 	node, err := parseSingle(sql)
 	if err != nil {
