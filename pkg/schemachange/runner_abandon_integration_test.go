@@ -176,7 +176,15 @@ func TestRunnerDoesNotAbandonAStopOutsideTheDataClasses(t *testing.T) {
 // waits for the first's index entry and, once the first commits, fails
 // with 23505 naming pg_catalog.pg_type. The run stops on that error in
 // verifying; the row, the fence, and the shadow stand, and running the same
-// statement again resumes it to done.
+// statement again resumes it to done, with every row carried and the note
+// column dropped.
+//
+// The AfterCheckpoint hook returns the collision once the verifying row is
+// saved, so the run stops with its shadow built and copied but not swapped:
+// the state any stop before the swap leaves, which the resume carries on
+// from through the shadow. The run's classification of the stop does not
+// depend on its phase. A stop after the swap resumes through the swapped
+// table instead, which this test does not cover.
 func TestRunnerResumesAStopOnACatalogNameCollision(t *testing.T) {
 	f := newRunnerFixture(t)
 	f.createOrders(t)
@@ -200,6 +208,9 @@ func TestRunnerResumesAStopOnACatalogNameCollision(t *testing.T) {
 	result, err := f.run(t, "orders", restartAlter, schemachange.RunOptions{})
 	require.NoError(t, err)
 	assert.Equal(t, checkpoint.PhaseDone, result.Checkpoint.Phase)
+	assert.False(t, f.hasColumn(t, "orders", "note"), "the resumed run carried the statement through")
+	assert.True(t, f.hasColumn(t, "orders", "sku"))
+	assert.EqualValues(t, 2500, f.rowCount(t, "orders"), "the resumed run kept every row")
 }
 
 // catalogNameCollision returns the error PostgreSQL raises when two
@@ -221,13 +232,23 @@ func catalogNameCollision(t *testing.T, pool *pgxpool.Pool, schema string) error
 
 	second, err := pool.Acquire(t.Context())
 	require.NoError(t, err)
-	defer second.Release()
 	pid := second.Conn().PgConn().PID()
-	done := make(chan error, 1)
+	// The goroutine owns second: it releases the connection once its create
+	// returns, so the connection is never released under an in-flight query.
+	// If a require below stops the test first, the cleanup cancels the
+	// create and waits for the goroutine to finish.
+	ctx, cancel := context.WithCancel(t.Context())
+	finished := make(chan struct{})
+	var createErr error
 	go func() {
-		_, err := second.Exec(t.Context(), create)
-		done <- err
+		defer close(finished)
+		defer second.Release()
+		_, createErr = second.Exec(ctx, create)
 	}()
+	t.Cleanup(func() {
+		cancel()
+		<-finished
+	})
 	require.Eventually(t, func() bool {
 		var waiting bool
 		err := pool.QueryRow(t.Context(),
@@ -236,7 +257,8 @@ func catalogNameCollision(t *testing.T, pool *pgxpool.Pool, schema string) error
 	}, collisionWaitDeadline, 20*time.Millisecond, "the second create waits on the first's uncommitted name")
 	require.NoError(t, first.Commit(t.Context()))
 
-	collision := <-done
+	<-finished
+	collision := createErr
 	var pgErr *pgconn.PgError
 	require.ErrorAs(t, collision, &pgErr)
 	require.Equal(t, "23505", pgErr.Code)
