@@ -200,7 +200,8 @@ const (
 	CodeAttachPartitionUnsupportedShape Code = "attach-partition-unsupported-shape"
 	// CodeAttachPartitionTable: the table the online attach attaches is not
 	// a standalone plain table with the parent's columns, or the parent's
-	// DEFAULT partition is not a plain table; nothing was added.
+	// DEFAULT partition is not a plain or partitioned table, or has a
+	// partition below it that is neither; nothing was added.
 	CodeAttachPartitionTable Code = "attach-partition-table"
 	// CodeAttachPartitionDefaultWindow: the parent has a DEFAULT partition
 	// and the caller did not accept the write window its proof opens;
