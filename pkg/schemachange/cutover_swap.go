@@ -2,9 +2,11 @@ package schemachange
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/block/pg-sprite/pkg/dbconn"
@@ -54,9 +56,47 @@ func swapOnce(ctx context.Context, pool *pgxpool.Pool, lock *dbconn.TableLockSes
 		// the client never heard the answer, the catalog may yet say the
 		// swap committed, and the compare this attempt ran is then the
 		// committed swap's.
-		return swapped, backend, fmt.Errorf("commit cutover of %s.%s: %w", built.Schema(), built.SourceTable(), err)
+		return swapped, backend, commitFailure(fmt.Errorf("commit cutover of %s.%s: %w", built.Schema(), built.SourceTable(), err))
 	}
 	return swapped, backend, nil
+}
+
+// commitUnansweredError marks a failed COMMIT the server did not answer
+// with a rollback: the swap may have committed, so its outcome is read from
+// the catalog rather than inferred (LK-4).
+type commitUnansweredError struct{ err error }
+
+func (e *commitUnansweredError) Error() string { return e.err.Error() }
+
+func (e *commitUnansweredError) Unwrap() error { return e.err }
+
+// commitFailure classifies a failed COMMIT of the swap. It is a known
+// rollback only when the server answered: pgx reports the ROLLBACK the
+// server sent for an aborted transaction as pgx.ErrTxCommitRollback, and a
+// deferred check that failed at COMMIT comes back as a *pgconn.PgError.
+// Every other failure, a lost connection or a shutdown code among them, and
+// any error shape a driver, pooler, or proxy may produce that is not one of
+// those two, is marked unanswered, so an error this package does not
+// recognise is never reported as a rollback.
+func commitFailure(err error) error {
+	if commitAnswered(err) {
+		return err
+	}
+	return &commitUnansweredError{err: err}
+}
+
+// commitAnswered reports whether the server answered a COMMIT with a
+// rollback: pgx.ErrTxCommitRollback, or a *pgconn.PgError that does not
+// say the connection ended.
+func commitAnswered(err error) bool {
+	if errors.Is(err, pgx.ErrTxCommitRollback) {
+		return true
+	}
+	pgErr, ok := errors.AsType[*pgconn.PgError](err)
+	if !ok {
+		return false
+	}
+	return !connectionEndedCode(pgErr.Code)
 }
 
 // swapInTx runs every statement of the swap inside the open transaction,

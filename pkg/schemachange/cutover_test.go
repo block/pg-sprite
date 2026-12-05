@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -133,6 +134,26 @@ func TestOutcomeUnknownCoversLostConnectionsAndEndedContexts(t *testing.T) {
 	assert.False(t, outcomeUnknown(&pgconn.PgError{Code: "57014"}), "a statement timeout is the server's answer")
 	assert.False(t, outcomeUnknown(errors.New("plain failure")))
 	assert.False(t, outcomeUnknown(nil))
+}
+
+// A failed COMMIT of the swap is a known rollback only when the server
+// answered it: the ROLLBACK pgx reports for an aborted transaction, or a
+// server error such as a deferred unique check. Any other failure leaves
+// the outcome unknown, including an error shape no list here knows, so a
+// driver, pooler, or proxy that reports a lost commit its own way still
+// sends the cutover to read the catalog rather than call the swap rolled
+// back.
+func TestCommitFailureIsUnknownUnlessTheServerAnswered(t *testing.T) {
+	wrap := func(err error) error { return fmt.Errorf("commit cutover of app.orders: %w", err) }
+
+	assert.False(t, outcomeUnknown(commitFailure(wrap(pgx.ErrTxCommitRollback))), "the server sent ROLLBACK")
+	assert.False(t, outcomeUnknown(commitFailure(wrap(&pgconn.PgError{Code: "23505"}))), "a deferred unique check failed at COMMIT")
+
+	assert.True(t, outcomeUnknown(commitFailure(wrap(errors.New("proxy: upstream reset")))), "an unrecognised failure is not a rollback")
+	assert.True(t, outcomeUnknown(commitFailure(wrap(&pgconn.PgError{Code: "08006"}))), "a connection exception is no answer")
+	assert.True(t, outcomeUnknown(commitFailure(wrap(&pgconn.PgError{Code: codeAdminShutdown}))), "a terminated backend is no answer")
+
+	assert.False(t, outcomeUnknown(errors.New("proxy: upstream reset")), "outside COMMIT, a statement the server failed rolled back")
 }
 
 // The identity clause replays every declared option of the source
