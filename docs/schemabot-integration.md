@@ -1586,9 +1586,7 @@ and PostgreSQL `lock_timeout`). Contract points for the PostgreSQL adapter:
   leftover of a partitioned index build that did not finish: its drop carries
   `execution: unfinished-partitioned-index-drop` (`format_version` 50 and later) with the
   `execute` disposition, and `RunDesired` runs it under the pin and `AllowDestructive` alone,
-  needing `Options.Connection` as the partitioned builds do. It stops with `table-lock-held`
-  while another session holds the table's advisory lock and with `invalid-index-build-in-flight`
-  while an index build runs on the tree, dropping nothing, and its verdict is `executed`
+  once it has proven no build of it is running
   ([partitioned index build](partitioned-index-build-design.md#rolling-back-an-unfinished-build)).
   `Run` takes the same drop for the plain `DROP INDEX` of such an index under
   `AllowDestructive` and `Options.Connection`, which `GateWithCatalog` lets through
