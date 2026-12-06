@@ -59,32 +59,6 @@ func TestAttachPartitionOnlineRefusesAColumnOfAnotherType(t *testing.T) {
 	})
 }
 
-// A DEFAULT partition that is itself partitioned cannot carry the proof the
-// flow validates, so the run refuses before it gives the table anything.
-func TestAttachPartitionOnlineRefusesAPartitionedDefaultPartition(t *testing.T) {
-	withAttachProofServer(t, func(t *testing.T, newFixture func(t *testing.T) attachProofFixture) {
-		f := newFixture(t)
-		f.exec(t, `
-			CREATE TABLE %[1]s.orders (
-				id bigint NOT NULL,
-				day date NOT NULL,
-				region text NOT NULL,
-				CONSTRAINT orders_pkey PRIMARY KEY (id, day, region)
-			) PARTITION BY RANGE (day);
-			CREATE TABLE %[1]s.orders_default PARTITION OF %[1]s.orders DEFAULT
-				PARTITION BY LIST (region);
-			CREATE TABLE %[1]s.orders_2027 (
-				id bigint,
-				day date,
-				region text
-			)`)
-
-		_, err := f.attachOnline(t, f.pool, attachOrders2027Online, attachFlowOptions, RunStep{})
-		require.ErrorIs(t, err, ErrAttachPartitionTable)
-		f.requireNothingAdded(t, "orders_2027")
-	})
-}
-
 // A pool that cannot hold a concurrent index build's sessions is refused
 // before the lock is taken, not when the index step reaches its first
 // build.

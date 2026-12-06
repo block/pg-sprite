@@ -269,10 +269,12 @@ func attachPartitionOnline(ctx context.Context, pool *pgxpool.Pool, t attachPart
 		return attachPartitionResult{action: attachPartitionFound, bound: membership.bound, dropped: dropped}, nil
 	}
 	// INV: LK-2 — the ATTACH takes ACCESS EXCLUSIVE on the table and the
-	// DEFAULT partition, and then SHARE ROW EXCLUSIVE on the tables it
-	// reaches through foreign keys, so it requests its locks once no
-	// long-lived reader or writer holds the first two, and no long-lived
-	// writer the others, or once holderWait runs out.
+	// DEFAULT partition, the step takes it on every partition below the
+	// DEFAULT partition before the ATTACH (lockAttachTables), and the ATTACH
+	// then takes SHARE ROW EXCLUSIVE on the tables it reaches through
+	// foreign keys, so it requests its locks once no long-lived reader or
+	// writer holds the first of these, and no long-lived writer the others,
+	// or once holderWait runs out.
 	var locked []lockedTable
 	for _, p := range t.proofs() {
 		locked = append(locked, p.lockedTables()...)
@@ -391,17 +393,33 @@ func presentAttachProofs(ctx context.Context, q querier, proofs []attachProof) (
 // lockAttachTables takes, under the transaction's lock_timeout (LK-2), the
 // locks the ATTACH takes, in its order: SHARE UPDATE EXCLUSIVE on the
 // parent, then ACCESS EXCLUSIVE on its DEFAULT partition and on the table
-// (lockOrder). It then proves each proof's table under its name, a plain
-// table.
+// (lockOrder). The DEFAULT partition is locked with every partition below
+// it, the locks the proof's drop takes later in the transaction, so no
+// partition can be created, attached, or detached anywhere in that tree
+// until the attach commits, and a writer holding a partition below it is
+// waited for here rather than after the ATTACH has run. It then proves each
+// proof's table under its name, a plain or partitioned table, and the
+// DEFAULT partition's tree free of a partition its proof did not read, such
+// as a foreign table created under it since the run resolved it.
 func lockAttachTables(ctx context.Context, tx pgx.Tx, parent relationFacts, t attachPartitionTarget) error {
 	if err := lockOnly(ctx, tx, parent.schema, parent.name, "SHARE UPDATE EXCLUSIVE"); err != nil {
 		return err
 	}
 	for _, p := range t.lockOrder() {
-		if err := lockOnly(ctx, tx, p.schema, p.table, "ACCESS EXCLUSIVE"); err != nil {
+		lock := lockOnly
+		if p.kind == attachProofDefault {
+			lock = lockWithPartitions
+		}
+		if err := lock(ctx, tx, p.schema, p.table, "ACCESS EXCLUSIVE"); err != nil {
 			return err
 		}
 		if err := lockAndProveAttachProofTable(ctx, tx, p); err != nil {
+			return err
+		}
+		if p.kind != attachProofDefault {
+			continue
+		}
+		if err := requireAttachDefaultTree(ctx, tx, p.tableOID, p.qualified()); err != nil {
 			return err
 		}
 	}
@@ -410,7 +428,17 @@ func lockAttachTables(ctx context.Context, tx pgx.Tx, parent relationFacts, t at
 
 // lockOnly locks one table, not its partitions, in mode.
 func lockOnly(ctx context.Context, tx pgx.Tx, schema, table, mode string) error {
-	_, err := tx.Exec(ctx, "LOCK TABLE ONLY "+pgx.Identifier{schema, table}.Sanitize()+" IN "+mode+" MODE")
+	return lockTable(ctx, tx, "LOCK TABLE ONLY ", schema, table, mode)
+}
+
+// lockWithPartitions locks a table and every partition below it, at any
+// level, in mode.
+func lockWithPartitions(ctx context.Context, tx pgx.Tx, schema, table, mode string) error {
+	return lockTable(ctx, tx, "LOCK TABLE ", schema, table, mode)
+}
+
+func lockTable(ctx context.Context, tx pgx.Tx, lockSQL, schema, table, mode string) error {
+	_, err := tx.Exec(ctx, lockSQL+pgx.Identifier{schema, table}.Sanitize()+" IN "+mode+" MODE")
 	if pgErr, ok := errors.AsType[*pgconn.PgError](err); ok && pgErr.Code == sqlstateUndefinedTable {
 		return fmt.Errorf("%w: ST-7: table %s no longer exists under that name; it was renamed or dropped since the run resolved it",
 			ErrInvariantViolation, qualifiedName(schema, table))

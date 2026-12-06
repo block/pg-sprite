@@ -70,8 +70,10 @@ type Request struct {
 	// type from the live one while the table is planned, so a table bound to
 	// the live type through a foreign key or a function fails against it:
 	// plan a table against the live type first, and list the type only when
-	// that plan fails. Like NewEnumTypes, it is for a caller that plans
-	// several files of one change together.
+	// that plan fails. Plan refuses such a table with
+	// AlteredEnumTypeUnboundError, so a caller can tell it from a file the
+	// server rejects as written. Like NewEnumTypes, it is for a caller that
+	// plans several files of one change together.
 	AlteredEnumTypes []statement.DesiredEnumType
 	// NewTables are the tables the same change creates in Schema, each
 	// parsed from its own desired file, so a foreign key to a table the
@@ -171,7 +173,7 @@ func Plan(ctx context.Context, pool *pgxpool.Pool, req Request) (plan.Report, er
 			return plan.Report{}, err
 		}
 		if !shapeRefused {
-			desired, err := schemadiff.IntrospectDesiredWith(ctx, pool, req.Schema, ds, desiredOpts)
+			desired, err := introspectDesired(ctx, pool, req.Schema, ds, desiredOpts)
 			if err != nil {
 				return plan.Report{}, err
 			}
@@ -183,7 +185,7 @@ func Plan(ctx context.Context, pool *pgxpool.Pool, req Request) (plan.Report, er
 		return plan.Report{}, err
 	default:
 		facts = planner.FactsFrom(live)
-		desired, err := schemadiff.IntrospectDesiredWith(ctx, pool, req.Schema, ds, desiredOpts)
+		desired, err := introspectDesired(ctx, pool, req.Schema, ds, desiredOpts)
 		if err != nil {
 			return plan.Report{}, err
 		}
