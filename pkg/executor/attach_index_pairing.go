@@ -170,7 +170,7 @@ func readAttachIndexState(ctx context.Context, q querier, parentOID uint32, tabl
 const attachTableIndexesSQL = `SELECT ` + relationFactColumns + `
 		   ` + relationFactJoins + `
 		  WHERE i.indrelid OPERATOR(pg_catalog.=) $1
-		    AND c.relkind OPERATOR(pg_catalog.=) 'i'
+		    AND c.relkind::pg_catalog.text OPERATOR(pg_catalog.=) ANY (ARRAY['i', 'I']::pg_catalog.text[])
 		  ORDER BY c.oid`
 
 const attachTableConstraintsSQL = `SELECT k.conindid, k.contype::pg_catalog.text
@@ -179,7 +179,11 @@ const attachTableConstraintsSQL = `SELECT k.conindid, k.contype::pg_catalog.text
 		    AND k.contype::pg_catalog.text OPERATOR(pg_catalog.=) ANY (ARRAY['p', 'u', 'x']::pg_catalog.text[])`
 
 // readAttachTableIndexes reads every index of the table, in OID order, with
-// the type of the index-owning constraint each backs.
+// the type of the index-owning constraint each backs. A partitioned table's
+// own indexes are partitioned indexes; one that is invalid, because a
+// partition below it has no index attached, is passed over by the pairing
+// as an invalid plain index is, and the attach builds the parent's index
+// again across the whole tree.
 func readAttachTableIndexes(ctx context.Context, q querier, table partitionNode) ([]attachTableIndex, error) {
 	contypes := map[uint32]string{}
 	rows, err := q.Query(ctx, attachTableConstraintsSQL, table.oid)
