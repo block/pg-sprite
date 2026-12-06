@@ -21,11 +21,11 @@ import (
 // proveLeafFKRecorded reads one partition and judges it as the parent's step
 // judges every partition of the tree.
 func proveLeafFKRecorded(ctx context.Context, q querier, fk resolvedFK, n partitionNode, rec leafFKResult) error {
-	columns, err := readKeyColumnsOf(ctx, q, []partitionNode{n}, fk.spec.columns)
+	columns, err := readFKColumnsOf(ctx, q, []partitionNode{n}, fk.spec.columns)
 	if err != nil {
 		return err
 	}
-	attnums, err := columns[n.oid].fkAttnums(n)
+	attnums, err := columns[n.oid].of(n)
 	if err != nil {
 		return err
 	}
