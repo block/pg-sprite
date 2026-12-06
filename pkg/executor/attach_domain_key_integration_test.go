@@ -3,6 +3,7 @@ package executor
 import (
 	"fmt"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -252,5 +253,165 @@ func TestAttachPartitionOnlineRefusesAKeyOfADomainOverAComposite(t *testing.T) {
 		assert.Empty(t, rep.Steps)
 		f.requireNothingAdded(t, "builds_v1")
 		assert.Empty(t, f.proofConstraints(t, "builds_default"))
+	})
+}
+
+// A hash key of a domain over bigint: the proof is satisfies_hash_partition
+// over the column, which hashes the domain's value with its base type's
+// hash function as the server's partition constraint does, so the ATTACH
+// finds the new table's proof implied its bound and scans nothing. A hash
+// parent has no DEFAULT partition, so there is no exclusion to prove.
+func TestAttachPartitionOnlineProvesAHashKeyOfADomain(t *testing.T) {
+	withAttachProofServer(t, func(t *testing.T, newFixture func(t *testing.T) attachProofFixture) {
+		f := newFixture(t)
+		f.exec(t, `
+			CREATE DOMAIN %[1]s.account_id AS bigint
+				CHECK (VALUE > 0);
+			CREATE TABLE %[1]s.ledger (
+				account %[1]s.account_id,
+				amount bigint
+			) PARTITION BY HASH (account);
+			CREATE TABLE %[1]s.ledger_r1 PARTITION OF %[1]s.ledger
+				FOR VALUES WITH (MODULUS 2, REMAINDER 1);
+			CREATE TABLE %[1]s.ledger_r0 (
+				account %[1]s.account_id,
+				amount bigint
+			)`)
+		// Only the rows that hash to remainder 0 under the parent's own
+		// partitioning can go in the new partition.
+		f.exec(t, `
+			INSERT INTO %[1]s.ledger_r0
+			SELECT g, 1
+			  FROM pg_catalog.generate_series(1, 50) g
+			 WHERE pg_catalog.satisfies_hash_partition('%[1]s.ledger'::pg_catalog.regclass, 2, 0, g::%[1]s.account_id)`)
+		const attachR0 = `ALTER TABLE %[1]s.ledger
+			ATTACH PARTITION ledger_r0
+			FOR VALUES WITH (MODULUS 2, REMAINDER 0)`
+
+		check, exclusion, err := f.derive(t, attachR0)
+		require.NoError(t, err)
+		assert.Equal(t, fmt.Sprintf(`pg_catalog.satisfies_hash_partition(CAST('%s.ledger' AS pg_catalog.regclass), 2, 0, "account")`, f.schema), check)
+		assert.Empty(t, exclusion, "a hash parent has no DEFAULT partition")
+
+		pool, notices := f.debugPool(t)
+		rep, err := f.attachOnlineTo(t, "ledger", pool, attachR0, attachFlowOptions, RunStep{})
+		require.NoError(t, err)
+		assert.True(t, rep.Attached)
+		got := notices()
+		implied := `partition constraint for table "ledger_r0" is implied by existing constraints`
+		start := slices.Index(got, implied)
+		require.GreaterOrEqual(t, start, 0, "the ATTACH did not find the table's proof implied its bound; notices: %q", got)
+		requireNoScan(t, got[start:], "ledger_r0")
+		assert.Equal(t, "FOR VALUES WITH (modulus 2, remainder 0)", f.partitionBound(t, "ledger_r0"))
+		assert.Empty(t, f.proofConstraints(t, "ledger_r0"))
+	})
+}
+
+// A hash key of a domain over a composite type is refused as a range key
+// of one is: the IS NOT NULL the server's hash constraint does not carry is
+// not the issue here, but the key's row value is, and the refusal comes
+// before any proof is added.
+func TestAttachPartitionOnlineRefusesAHashKeyOfADomainOverAComposite(t *testing.T) {
+	withAttachProofServer(t, func(t *testing.T, newFixture func(t *testing.T) attachProofFixture) {
+		f := newFixture(t)
+		f.exec(t, `
+			CREATE TYPE %[1]s.version AS (
+				major integer,
+				minor integer
+			);
+			CREATE DOMAIN %[1]s.release AS %[1]s.version;
+			CREATE TABLE %[1]s.builds (
+				id bigint,
+				release %[1]s.release
+			) PARTITION BY HASH (release);
+			CREATE TABLE %[1]s.builds_r1 PARTITION OF %[1]s.builds
+				FOR VALUES WITH (MODULUS 2, REMAINDER 1);
+			CREATE TABLE %[1]s.builds_r0 (
+				id bigint,
+				release %[1]s.release
+			)`)
+
+		rep, err := f.attachOnlineTo(t, "builds", f.pool, `ALTER TABLE %[1]s.builds
+			ATTACH PARTITION builds_r0
+			FOR VALUES WITH (MODULUS 2, REMAINDER 0)`, attachFlowOptions, RunStep{})
+		require.ErrorIs(t, err, errAttachBoundUnprovable)
+		assert.Equal(t, CodeAttachPartitionBoundUnprovable, OutcomeCode(err))
+		assert.Empty(t, rep.Steps)
+		f.requireNothingAdded(t, "builds_r0")
+	})
+}
+
+// A list key of a domain over integer is relabeled: the key's type, the
+// domain, is not its operator class's input type, integer. With up to 100
+// values the implication proof tests them one by one, but past that it
+// matches the array whole, and the CHECK's array, coerced to integer,
+// never equals the server's array of the domain. So a list of 101 values
+// is refused as unprovable before any proof is added, rather than added
+// and then scanned by the ATTACH.
+func TestAttachPartitionOnlineRefusesAListOfMoreThan100ValuesUnderARelabeledDomainKey(t *testing.T) {
+	withAttachProofServer(t, func(t *testing.T, newFixture func(t *testing.T) attachProofFixture) {
+		f := newFixture(t)
+		f.exec(t, `
+			CREATE DOMAIN %[1]s.store_id AS integer
+				CHECK (VALUE > 0);
+			CREATE TABLE %[1]s.sales (
+				id bigint,
+				store %[1]s.store_id
+			) PARTITION BY LIST (store);
+			CREATE TABLE %[1]s.sales_default PARTITION OF %[1]s.sales DEFAULT;
+			CREATE TABLE %[1]s.sales_first (
+				id bigint,
+				store %[1]s.store_id
+			)`)
+		values := make([]string, 0, 101)
+		for i := 1; i <= 101; i++ {
+			values = append(values, fmt.Sprint(i))
+		}
+
+		rep, err := f.attachOnlineTo(t, "sales", f.pool, `ALTER TABLE %[1]s.sales
+			ATTACH PARTITION sales_first
+			FOR VALUES IN (`+strings.Join(values, ", ")+`)`, attachFlowOptions, RunStep{})
+		require.ErrorIs(t, err, errAttachBoundUnprovable)
+		assert.Equal(t, CodeAttachPartitionBoundUnprovable, OutcomeCode(err))
+		assert.Empty(t, rep.Steps)
+		f.requireNothingAdded(t, "sales_first")
+		assert.Empty(t, f.proofConstraints(t, "sales_default"))
+	})
+}
+
+// A range key of a domain over text that declares COLLATE "C": the key
+// partitions under "C", and the proofs' constants, cast to the base type
+// text, take the key's collation from the column they are compared with,
+// so they compare under "C" too. 'B' sorts before 'a' in "C", so the
+// DEFAULT partition's 'B' lies outside the new range and its exclusion
+// holds, where under a linguistic collation it would fall inside.
+func TestAttachPartitionOnlineProvesARangeKeyOfACollatedDomain(t *testing.T) {
+	withAttachProofServer(t, func(t *testing.T, newFixture func(t *testing.T) attachProofFixture) {
+		f := newFixture(t)
+		f.exec(t, `
+			CREATE DOMAIN %[1]s.word AS text
+				COLLATE "C";
+			CREATE TABLE %[1]s.words (
+				id bigint,
+				word %[1]s.word
+			) PARTITION BY RANGE (word);
+			CREATE TABLE %[1]s.words_default PARTITION OF %[1]s.words DEFAULT;
+			INSERT INTO %[1]s.words VALUES (1, 'B'), (2, 'zebra');
+			CREATE TABLE %[1]s.words_a_to_m (
+				id bigint,
+				word %[1]s.word
+			);
+			INSERT INTO %[1]s.words_a_to_m VALUES (3, 'apple'), (4, 'lemon')`)
+		// The control: under the database's default collation 'B' falls
+		// inside the new range, so constants compared under it would not
+		// prove the DEFAULT partition's exclusion.
+		var inside bool
+		require.NoError(t, f.pool.QueryRow(t.Context(), `SELECT 'B'::text >= 'a' AND 'B'::text < 'm'`).Scan(&inside))
+		require.True(t, inside, "the test needs a default collation other than C")
+
+		f.requireAttachesWithoutScanning(t, "words", "words_a_to_m", "words_default", `ALTER TABLE %[1]s.words
+			ATTACH PARTITION words_a_to_m
+			FOR VALUES FROM ('a') TO ('m')`,
+			"FOR VALUES FROM ('a') TO ('m')")
 	})
 }
