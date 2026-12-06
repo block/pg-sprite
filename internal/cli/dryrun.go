@@ -115,8 +115,10 @@ func (c *MigrateCmd) runDryRun(ctx context.Context, out io.Writer) error {
 	// The apply checks that --restart and --block-writes name the target
 	// table, and that a restart has a copy-and-swap run to start over,
 	// before its stopped-run, destructive, and copy-and-swap gates, and so
-	// does the dry run. A missing target
-	// table keeps its table-not-found report, and an index rename, an
+	// does the dry run. The apply checks a schema-qualified statement's
+	// acknowledgements before it reads the table, so a missing qualified
+	// table is checked too; an unqualified one keeps its table-not-found
+	// report, since the apply cannot resolve it first. An index rename, an
 	// enum value add, and an enum type create run through their own
 	// executors before the apply reads either acknowledgement.
 	// A statement that names a type refuses every acknowledgement that
@@ -134,7 +136,8 @@ func (c *MigrateCmd) runDryRun(ctx context.Context, out io.Writer) error {
 		return err
 	}
 	tableFound := facts.TableExists == nil || *facts.TableExists
-	if tableFound && !runsOwnExecutor(st) {
+	acksChecked := tableFound || st.Schema() != ""
+	if acksChecked && !runsOwnExecutor(st) {
 		if err := migrate.CheckCopySwapAcknowledgements(st, stopped, routed.Statements[0], opts); err != nil {
 			return err
 		}
