@@ -34,6 +34,13 @@ type partitionedIndexFlow struct {
 	// equal to be attached under it.
 	rootKey string
 
+	// openSubIndexes are the indexes of the sub-partitioned partitions the
+	// walk is inside, made or resumed and not yet attached, outermost first;
+	// failedLeaf is the leaf whose concurrent build failed. A unique build
+	// stopped by a leaf's rows removes both (partitioned_index_unwind.go).
+	openSubIndexes []relationFacts
+	failedLeaf     *failedLeafBuild
+
 	// changes counts the catalog changes the run has made; a pass that leaves
 	// it where it found it has nothing left to do.
 	changes int
@@ -102,7 +109,7 @@ func (f *partitionedIndexFlow) run(ctx context.Context) error {
 			err, qualifiedName(f.req.schema, f.req.table), maxPartitionedIndexPasses)
 	}
 	if err != nil {
-		return err
+		return f.unwindUniqueDataFault(ctx, err)
 	}
 	return f.verify(ctx)
 }

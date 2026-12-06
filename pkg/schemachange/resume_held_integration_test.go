@@ -143,6 +143,20 @@ func TestMeasureResumeHeldOverTheRowStates(t *testing.T) {
 			},
 		},
 		{
+			// The row names the route's slot, but no slot of the name
+			// stands: the resume creates one, so it holds none.
+			name:       "a live run's row whose slot is gone holds no slot",
+			decodesWAL: true,
+			leave: func(t *testing.T, f runnerFixture) preflight.CopySwapHeld {
+				slot := f.copySwapShape(t).DecodingName()
+				shadow := f.leaveCopyingRow(t, func(row *checkpoint.Checkpoint) {
+					row.SlotName = slot
+					row.PublicationName = slot
+				})
+				return preflight.CopySwapHeld{ShadowBytes: f.totalRelationSize(t, shadow)}
+			},
+		},
+		{
 			// The swap committed: the shadow already bears the table's
 			// name, and the resume only finishes the swap.
 			name: "a cutover row whose swap committed reports the committed swap and measures nothing",
@@ -201,6 +215,7 @@ func TestMeasureResumeHeldOverTheRowStates(t *testing.T) {
 		held, err := schemachange.MeasureResumeHeld(t.Context(), f.pool, f.store, shape, true)
 		require.NoError(t, err)
 		assert.False(t, held.SwapCommitted)
+		assert.True(t, held.Slot, "the row's slot stands, so the resume creates none")
 		assert.Equal(t, f.totalRelationSize(t, shadow), held.ShadowBytes)
 		assert.GreaterOrEqual(t, held.RetainedWALBytes, retained, "the slot's retained WAL, which only grows")
 	})

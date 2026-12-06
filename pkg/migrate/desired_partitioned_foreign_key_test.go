@@ -26,7 +26,6 @@ func TestPartitionedForeignKeyStopsSplitAndSayWhy(t *testing.T) {
 		detail  string
 	}{
 		"referenced table": {executor.ErrPartitionedForeignKeyReferencedTable, true, "app.events_01 under app.events; reference a plain table outside the partition tree"},
-		"sub-partitioned":  {executor.ErrPartitionedForeignKeySubPartitioned, true, "app.events_01 under app.events"},
 		"foreign table":    {executor.ErrForeignTablePartition, false, "detach the foreign table, then run the plan again"},
 		"detach pending":   {executor.ErrPartitionDetachPending, false, "run that statement again to finish the detach"},
 		"catalog read":     {errors.New("read the partition tree: connection reset by peer"), false, "could not be checked"},

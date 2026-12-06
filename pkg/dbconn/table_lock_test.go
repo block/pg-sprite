@@ -72,3 +72,20 @@ func TestTableLockHeldErrorNamesTheHolder(t *testing.T) {
 		})
 	}
 }
+
+// Confirm's report of another backend holding a lock its session took is a
+// breach, not the acquisition's refusal: it matches ErrInvariantViolation,
+// is no TableLockHeldError, and still names the holder.
+func TestTableLockHeldElsewhereErrorIsABreachNamingTheHolder(t *testing.T) {
+	since := time.Date(2026, time.March, 4, 5, 6, 7, 0, time.UTC)
+	err := error(&TableLockHeldElsewhereError{Schema: "app", Table: "orders", Holder: TableLockHolder{
+		PID: 66, ApplicationName: "pg-sprite", BackendStart: since}})
+	assert.ErrorIs(t, err, ErrInvariantViolation)
+	assert.NotErrorIs(t, err, ErrTableLockNotHeld)
+	var refused *TableLockHeldError
+	assert.NotErrorAs(t, err, &refused)
+	assert.Equal(t, `table lock for app.orders, taken by this session, is held by backend 66 (application_name "pg-sprite", connected since 2026-03-04T05:06:07Z)`, err.Error())
+
+	unnamed := &TableLockHeldElsewhereError{Schema: "app", Table: "orders"}
+	assert.Equal(t, "table lock for app.orders, taken by this session, is held by another backend", unnamed.Error())
+}

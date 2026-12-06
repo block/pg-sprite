@@ -130,6 +130,38 @@ func TestStepRowCheckForeignKeyToAnUnqualifiedParentHasNoFinder(t *testing.T) {
 	assert.Equal(t, RowCheck{Rule: RowRuleForeignKey, Constraint: "orders_user_fkey", Parent: "users"}, check)
 }
 
+// The plan records the schema of a validated foreign key's parent, so an
+// unqualified parent of a table outside public is read in that schema, the
+// table's own or public, and the finder queries that table.
+func TestStepRowCheckForeignKeyToARecordedParentSchema(t *testing.T) {
+	for _, tt := range []struct {
+		name, parentSchema, parent string
+	}{
+		{name: "in the table's own schema", parentSchema: "app", parent: "app.users"},
+		{name: "in public", parentSchema: "public", parent: "public.users"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			check := tableRowCheck(t, RowTable{Schema: "app", Table: "orders", ParentSchema: tt.parentSchema},
+				`ALTER TABLE app.orders VALIDATE CONSTRAINT orders_user_fkey`, "FOREIGN KEY (user_id) REFERENCES users(id) NOT VALID")
+			assert.Equal(t, RowCheck{
+				Rule:       RowRuleForeignKey,
+				Constraint: "orders_user_fkey",
+				Parent:     tt.parent,
+				Finder:     "SELECT c.user_id FROM ONLY app.orders c WHERE c.user_id IS NOT NULL AND NOT EXISTS (SELECT FROM " + tt.parent + " p WHERE p.id = c.user_id) LIMIT 20",
+			}, check)
+		})
+	}
+}
+
+// The recorded parent schema describes the definition a VALIDATE CONSTRAINT
+// validates, so a step that adds a foreign key reads its own SQL alone, and
+// an unqualified parent there still depends on the search path.
+func TestStepRowCheckAddedForeignKeyIgnoresTheRecordedParentSchema(t *testing.T) {
+	check := tableRowCheck(t, RowTable{Schema: "app", Table: "orders", ParentSchema: "public"},
+		`ALTER TABLE app.orders ADD CONSTRAINT orders_user_fkey FOREIGN KEY (user_id) REFERENCES users (id)`, "")
+	assert.Equal(t, RowCheck{Rule: RowRuleForeignKey, Constraint: "orders_user_fkey", Parent: "users"}, check)
+}
+
 // In public the search path is public alone, so an unqualified parent is
 // known. Under MATCH FULL a key that is only partly NULL is refused for
 // that alone, so the finder lists those rows beside the ones whose parent

@@ -131,6 +131,9 @@ func TestDiffRefusalsCarryTheirCause(t *testing.T) {
 			require.True(t, ok, "%v", err)
 			assert.Equal(t, tc.cause, refusal.Cause)
 			assert.True(t, strings.Contains(err.Error(), ErrUnsupportedChange.Error()), err.Error())
+			if tc.name == "serial with more than one owned sequence" {
+				assert.Nil(t, refusal.SerialSequence, "no one sequence's type was compared")
+			}
 		})
 	}
 }
@@ -182,14 +185,23 @@ func TestDiffSerialSequenceTypeNamesTheWayForward(t *testing.T) {
 		m.Columns[0].Type, m.Columns[0].SequenceOwned, m.Columns[0].SequenceName = typ, true, "events_id_seq"
 		return m
 	}
+	detail := func(t *testing.T, err error) *SerialSequenceType {
+		t.Helper()
+		refusal, ok := errors.AsType[*UnsupportedChangeError](err)
+		require.True(t, ok, "%v", err)
+		return refusal.SerialSequence
+	}
 	t.Run("serial becomes bigserial", func(t *testing.T) {
 		_, err := Diff("public", serial("integer"), serial("bigint"))
 		require.ErrorIs(t, err, ErrUnsupportedChange)
 		assert.Equal(t, `unsupported schema change: column "id" owns a sequence of type integer, but the desired column's sequence is bigint, and changing the column's type never retypes its sequence; run ALTER SEQUENCE events_id_seq AS bigint on the target first, and the next plan retypes the column`, err.Error())
+		assert.Equal(t, &SerialSequenceType{Column: "id", Sequence: "events_id_seq", Live: "integer", Desired: "bigint", ColumnRetyped: true}, detail(t, err))
 	})
 	t.Run("bigserial becomes serial", func(t *testing.T) {
 		_, err := Diff("public", serial("bigint"), serial("integer"))
 		require.ErrorIs(t, err, ErrUnsupportedChange)
 		assert.Equal(t, `unsupported schema change: column "id" owns a sequence of type bigint, but the desired column's sequence is integer; declare the column bigserial in the file to keep the live sequence`, err.Error())
+		assert.Equal(t, &SerialSequenceType{Column: "id", Sequence: "events_id_seq", Live: "bigint", Desired: "integer", ColumnRetyped: true}, detail(t, err),
+			"the column's type differs too, though this refusal keeps the live sequence")
 	})
 }

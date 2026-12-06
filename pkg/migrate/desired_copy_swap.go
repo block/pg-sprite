@@ -182,7 +182,10 @@ func preflightCopySwapPlan(ctx context.Context, pool *pgxpool.Pool, report plan.
 // the route closed (CopySwapOptions.Enabled unset), the plan is refused
 // whole, native statements included, with reason copy-and-swap-refused and
 // cause copy-and-swap-not-enabled, naming the first routed statement,
-// before anything is read or runs. [RunDesired] asks it before the route's
+// before anything is read or runs. A plan that routes there only retypes
+// of columns a partitioned parent's partitioned index reads is refused
+// with cause partitioned-index-rebuild instead, since opening the route
+// would not run it. [RunDesired] asks it before the route's
 // preflight; a desired-state dry run asks it with the options the run would
 // take, so its preview cannot report as executable a plan that routes a
 // statement to copy-and-swap and that the run refuses for it. It keys on
@@ -199,9 +202,7 @@ func AdmitPlanCopySwapRoute(report plan.Report, opts Options) (DesiredResult, bo
 	if opts.CopySwap.Enabled {
 		return DesiredResult{}, true
 	}
-	return DesiredResult{Plan: report}.refused(copySwapNotEnabledRefusal(), fmt.Sprintf(
-		"planned statement %d (%s) routes to copy-and-swap, which is not enabled for this run: %s",
-		first+1, report.Statements[first].SQL, copySwapNotEnabledDetail)), false
+	return closedCopySwapPlanRefusal(report, first), false
 }
 
 // refuseCopySwapPlan is the whole-plan refusal for a table the route's

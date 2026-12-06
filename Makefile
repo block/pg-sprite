@@ -75,7 +75,7 @@ test-db-rest:
 # run it beside test-db, and internal/testutil's own-server completeness test
 # holds the list here to the helper's callers.
 test-own-server:
-	PG_DSN= $(GO) test $(RACE) -count=1 -run '^(TestServerMajorMatchesRequestedVersion|TestCheckPrivilegesReplicationAccess|TestCheckPrivilegesTreatsAnRDSReplicationOwnerAsPrivileged|TestBuildShadowDoesNotWidenAGrantToTheRoleNamedPUBLIC|TestBuildShadowKeepsTheSourceTablespace|TestIntrospectReplicaIdentityUnderAPublicationForAllTables|TestMigrateSetTablespaceOnAPartitionedParentMovesNoPartition|TestMigrateSetTablespaceOnAPartitionedParentChecksCreateOnTheTablespace|TestVerifySessionSettingsReadsTheBoundsWhileTheCatalogIsLocked|TestListUnmodeledObjectsNamesOperatorClassesAndFamilies|TestListUnmodeledObjectsListsAForeignPartitionOnce|TestRunAddColumnRefusesAnUnprovenAddAsRetryable)$$' ./internal/cli ./internal/testutil ./pkg/dbconn ./pkg/migrate ./pkg/preflight ./pkg/schemachange ./pkg/schemadiff
+	PG_DSN= $(GO) test $(RACE) -count=1 -run '^(TestServerMajorMatchesRequestedVersion|TestCheckPrivilegesReplicationAccess|TestCheckPrivilegesTreatsAnRDSReplicationOwnerAsPrivileged|TestBuildShadowDoesNotWidenAGrantToTheRoleNamedPUBLIC|TestBuildShadowKeepsTheSourceTablespace|TestIntrospectReplicaIdentityUnderAPublicationForAllTables|TestMigrateSetTablespaceOnAPartitionedParentMovesNoPartition|TestMigrateSetTablespaceOnAPartitionedParentChecksCreateOnTheTablespace|TestMigrateForcedSetTablespaceOnAnOrdinaryTableCarriesNoPartitionDefault|TestVerifySessionSettingsReadsTheBoundsWhileTheCatalogIsLocked|TestListUnmodeledObjectsNamesOperatorClassesAndFamilies|TestListUnmodeledObjectsListsAForeignPartitionOnce|TestRunAddColumnRefusesAnUnprovenAddAsRetryable)$$' ./internal/cli ./internal/testutil ./pkg/dbconn ./pkg/migrate ./pkg/preflight ./pkg/schemachange ./pkg/schemadiff
 
 # Full suite against every supported PostgreSQL major (14 -> 18) via
 # testcontainers — the local mirror of the CI matrix.
@@ -187,7 +187,8 @@ check-capabilities:
 check-vulnerabilities:
 	@scripts/check-vulnerabilities.sh
 
-# Fail if the guide's tested versions do not name each pinned version. Offline:
+# Fail if the guide's tested versions do not name each pinned version after
+# its image's name. Offline:
 # no registry, no Docker. PINS_FILE selects the compose file, GUIDE_FILE the
 # guide.
 check-guide-versions:
