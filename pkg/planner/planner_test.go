@@ -2075,6 +2075,7 @@ func TestReasonsVocabularyPinned(t *testing.T) {
 		planner.ReasonFastDefault,
 		planner.ReasonBinaryCoercible,
 		planner.ReasonSaferIdiom,
+		planner.ReasonNoOnlineForm,
 		planner.ReasonAppBreakingRename,
 		planner.ReasonVolatileDefault,
 		planner.ReasonGeneratedStored,

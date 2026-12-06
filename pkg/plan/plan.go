@@ -136,7 +136,10 @@ import (
 // Version 54 added the statement-level accepts_default_write_window field,
 // which an online attach beside a DEFAULT partition carries when the run
 // accepts the write window it opens there.
-const FormatVersion = 54
+// Version 55 added the no-online-form planner reason, which a refused drop
+// of a partitioned table's index carries in place of safer-idiom or
+// online-idiom, since PostgreSQL has no concurrent drop for that index.
+const FormatVersion = 55
 
 // Source identifies which front door derived the plan.
 type Source string
@@ -515,10 +518,26 @@ func RoutePartitionedParent(report *Report, serverMajor int) error {
 	}
 	for i := range report.Statements {
 		if causes[i] == preflight.PartitionCauseConcurrentIndexDrop {
+			markNoOnlineForm(&report.Statements[i])
 			discloseBlockingIndexDrop(&report.Statements[i])
 		}
 	}
 	return nil
+}
+
+// markNoOnlineForm reports no-online-form on each decision of a refused drop
+// of a partitioned table's index that claims a safe form: safer-idiom, whose
+// concurrent drop refuseStatements already withdrew, and online-idiom, a
+// submitted DROP INDEX CONCURRENTLY. PostgreSQL refuses a concurrent drop of
+// that index, so a host keying on either reason would offer a form that
+// cannot run.
+func markNoOnlineForm(st *Statement) {
+	for j := range st.Decisions {
+		switch st.Decisions[j].Reason {
+		case planner.ReasonSaferIdiom, planner.ReasonOnlineIdiom:
+			st.Decisions[j].Reason = planner.ReasonNoOnlineForm
+		}
+	}
 }
 
 // discloseBlockingIndexDrop gives a refused diff-derived drop of a
