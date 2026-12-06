@@ -315,6 +315,12 @@ cannot apply here. The other acknowledgements work the same way:
   partitioned table's index, and needs `--expect-fingerprint` and
   `--allow-destructive` too, all naming the desired file's table.
 
+  A partitioned table's invalid index, the leftover of a partitioned index
+  build that did not finish, needs no `--accept-blocking`: its plain
+  `DROP INDEX` with `--allow-destructive` alone runs once no build of it is
+  running, and exits 0
+  ([runbook](invalid-index-recovery.md#an-unfinished-partitioned-index-build)).
+
   See [lock-budgeted-passthrough.md](lock-budgeted-passthrough.md).
 - `--accept-default-write-window SCHEMA.TABLE` lets an
   `ATTACH PARTITION ... FOR VALUES` run online on a table that has a `DEFAULT`

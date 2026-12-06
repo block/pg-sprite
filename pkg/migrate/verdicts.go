@@ -631,7 +631,7 @@ func execRefusal(st statement.Statement, err error,
 			Statement:  st.SQL(),
 			Table:      qualified(st),
 			Forced:     forced,
-			Detail:     holderErr.Error() + "; nothing was executed, and the statement runs unchanged once that transaction ends",
+			Detail:     holderErr.Error() + "; nothing was executed, and the statement runs unchanged once no transaction holds a conflicting lock on the table",
 			LockHolder: lockHolder(err),
 		}.WithRefusal(budgetExceededRefusal().WithCause(verdict.CauseLockBudget)), true
 	}

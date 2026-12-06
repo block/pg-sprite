@@ -681,6 +681,13 @@ func copySwapRunVerdict(st statement.Statement, hold sourceHold, err error) (ver
 			return modeMismatchVerdict(st, r, hold, true, 0), nil
 		}
 		v := refusedVerdict(st, r, err.Error())
+		if standing, ok := errors.AsType[*schemachange.StandingRunError](err); ok {
+			field, fieldErr := standingRunField(standing)
+			if fieldErr != nil {
+				return verdict.Verdict{}, fieldErr
+			}
+			v.StandingRun = field
+		}
 		switch cause {
 		case schemachange.CauseResumeSlotBacklog:
 			// The CLI operator acts on the flags, so the detail is built

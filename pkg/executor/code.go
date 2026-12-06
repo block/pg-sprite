@@ -22,8 +22,9 @@ type Code string
 // The codes an executor outcome can carry.
 const (
 	// CodeBudgetLockExceeded: the lock was not granted within
-	// lock_timeout, or a transaction held a lock that reads or writes take
-	// on the table for the whole wait outside the lock queue, so the lock
+	// lock_timeout, or a transaction, or transactions that overlapped
+	// without a break, held a lock that reads or writes take on the table
+	// at every read of the wait outside the lock queue, so the lock
 	// was never requested (*LingeringHolderError); nothing was executed.
 	CodeBudgetLockExceeded Code = "budget-lock-exceeded"
 	// CodeBudgetStatementExceeded: the statement ran past
@@ -143,8 +144,8 @@ const (
 	// key that keeps the parent's from adopting the requested one as the
 	// only one, such as a second one of the requested definition or one the
 	// parent's statement could adopt whose ON DELETE column list is not the
-	// requested one;
-	// nothing was added to it.
+	// requested one, which for an online attach includes one that is NOT
+	// VALID; nothing was added to it.
 	CodePartitionedForeignKeyConflict Code = "partitioned-foreign-key-conflict"
 	// CodePartitionedForeignKeyReferencedTable: the foreign key references a
 	// table that is not a plain table outside the partition tree; nothing
@@ -161,10 +162,6 @@ const (
 	// has another constraint under the requested name, or the requested
 	// foreign key under another name; nothing was created.
 	CodePartitionedForeignKeyParentConflict Code = "partitioned-foreign-key-parent-conflict"
-	// CodePartitionedForeignKeySubPartitioned: a partition of the target is
-	// itself partitioned, which the partitioned foreign key build does not
-	// take; nothing was created.
-	CodePartitionedForeignKeySubPartitioned Code = "partitioned-foreign-key-sub-partitioned"
 	// CodePartitionedForeignKeyNotValidSupported: the server accepts NOT
 	// VALID on a partitioned table's foreign key, so the ordinary NOT VALID
 	// then VALIDATE route adds it online; nothing was created.
@@ -173,15 +170,17 @@ const (
 	// the foreign key until the build ran out of passes; a rerun resumes.
 	CodePartitionedForeignKeyUnsettled Code = "partitioned-foreign-key-unsettled"
 	// CodePartitionedForeignKeyLeafChanged: a partition's foreign key
-	// changed between its leaf step and the parent's step, which rolled
-	// back before the parent's statement; every partition's foreign key
-	// stays, and a rerun decides each partition again.
+	// changed between its own step and the step of the table above it, the
+	// parent or a sub-partitioned partition, which rolled back before its
+	// ADD FOREIGN KEY; every partition's foreign key stays, and a rerun
+	// decides each partition again.
 	CodePartitionedForeignKeyLeafChanged Code = "partitioned-foreign-key-leaf-changed"
 	// CodePartitionedForeignKeyDeadlocked: the server cancelled the parent's
-	// step as one side of a deadlock (SQLSTATE 40P01), against a
-	// transaction that read or wrote the referenced table and then wrote the
-	// partitioned table; the step rolled back, every partition's foreign key
-	// stays, and a rerun adopts them.
+	// step or a sub-partitioned partition's as one side of a deadlock
+	// (SQLSTATE 40P01), against a transaction that locked the referenced
+	// table or one of the step's partitions and then wrote another; the step
+	// rolled back, every partition's foreign key stays, and a rerun adopts
+	// them.
 	CodePartitionedForeignKeyDeadlocked Code = "partitioned-foreign-key-deadlocked"
 	// CodePartitionDetachPending: the partition tree holds a partition
 	// whose concurrent detach did not finish, so no index can be attached
@@ -201,7 +200,8 @@ const (
 	CodeAttachPartitionUnsupportedShape Code = "attach-partition-unsupported-shape"
 	// CodeAttachPartitionTable: the table the online attach attaches is not
 	// a standalone plain table with the parent's columns, or the parent's
-	// DEFAULT partition is not a plain table; nothing was added.
+	// DEFAULT partition is not a plain or partitioned table, or has a
+	// partition below it that is neither; nothing was added.
 	CodeAttachPartitionTable Code = "attach-partition-table"
 	// CodeAttachPartitionDefaultWindow: the parent has a DEFAULT partition
 	// and the caller did not accept the write window its proof opens;
@@ -519,7 +519,6 @@ func Codes() []Code {
 		CodeNotAddForeignKey,
 		CodePartitionedForeignKeyUnsupportedShape,
 		CodePartitionedForeignKeyParentConflict,
-		CodePartitionedForeignKeySubPartitioned,
 		CodePartitionedForeignKeyNotValidSupported,
 		CodePartitionedForeignKeyUnsettled,
 		CodePartitionedForeignKeyLeafChanged,
@@ -620,7 +619,6 @@ func (c Code) Permanent() bool {
 		CodeNotAddForeignKey,
 		CodePartitionedForeignKeyUnsupportedShape,
 		CodePartitionedForeignKeyParentConflict,
-		CodePartitionedForeignKeySubPartitioned,
 		CodePartitionedForeignKeyNotValidSupported,
 		CodePartitionDetachPending,
 		CodeDetachDefaultPartition,
@@ -795,8 +793,6 @@ func sentinelCode(err error) Code {
 		return CodePartitionedForeignKeyUnsupportedShape
 	case errors.Is(err, ErrPartitionedForeignKeyParentConflict):
 		return CodePartitionedForeignKeyParentConflict
-	case errors.Is(err, ErrPartitionedForeignKeySubPartitioned):
-		return CodePartitionedForeignKeySubPartitioned
 	case errors.Is(err, ErrPartitionedForeignKeyNotValidSupported):
 		return CodePartitionedForeignKeyNotValidSupported
 	case errors.Is(err, ErrPartitionedForeignKeyUnsettled):
@@ -855,9 +851,10 @@ func sentinelCode(err error) Code {
 		return CodeAttachPartitionColumnRowType
 	case errors.Is(err, errAttachIndexUnsupported):
 		return CodeAttachPartitionIndexUnsupported
-	case errors.Is(err, errAttachProofNotPlainTable):
-		// The index step refuses a table that is not plain first, under this
-		// code; the proof step's check is the same refusal reached later.
+	case errors.Is(err, errAttachProofTableKind):
+		// The index step refuses a relation that is not a plain table first,
+		// under this code; the proof step's check is the same refusal
+		// reached later.
 		return CodeAttachPartitionIndexUnsupported
 	case errors.Is(err, errAttachedUnderAnotherBound):
 		return CodeAttachPartitionUnderAnotherBound

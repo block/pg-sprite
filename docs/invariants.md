@@ -852,7 +852,11 @@ same way, through the same `runUnderParentLock`, for every step from the proofs 
 so a second run on the parent is refused with `TableLockHeldError` before it reads anything
 (`TestAttachPartitionOnlineRefusesASecondRunOnTheSameParent`); `CreatePartitionOnline`
 (`pkg/executor/create_partition_online.go`) runs through the same flow, so the lock also covers
-its create of the table before the attach.
+its create of the table before the attach; `pkg/executor` `DropAttachLeftovers`
+(`pkg/executor/attach_leftovers.go`) holds it through the same `runUnderParentLock` while it
+lists a stopped attach's leftovers again and drops them, so it is refused with
+`TableLockHeldError` while a run holds the parent and drops nothing
+(`TestDropAttachLeftoversRefusesAParentWhoseLockAnotherSessionHolds`).
 *Source:* Spirit `pkg/dbconn/metadatalock.go` (stated pool invariants). This resolves the
 mutual-exclusion gap called out in the validation review.
 
@@ -962,17 +966,21 @@ observer's context and under its own deadline, set above `pkg/dbconn`'s default
 `statement_timeout` so a slow read ends server-side with the session intact, because a context
 that ends mid-query closes the connection; `Tracker.CancelBuild` signals the same way.
 The online attach's index step hands the run's tracker to each concurrent build it starts, the
-plain index builds of `pkg/executor/attach_index.go` and the key builds of the leaf key step it
-reuses (`ensureLeafKeyExcept`), so a host driving `AttachPartitionOnlineAsStep` reads the build's
+plain index builds of `pkg/executor/attach_index.go`, the key builds of the leaf key step it
+reuses (`ensureLeafKeyExcept`), and, on a partitioned table to attach, the partitioned index build,
+which reports every partition's statements as the run's step and adds no steps to its total, so a
+host driving `AttachPartitionOnlineAsStep` reads the build's
 progress and stops it with `Tracker.CancelBuild`; the stopped run fails with the build's invalid
 index, which a rerun removes under proof and builds again
 (`TestAttachPartitionOnlineReportsAndCancelsAPlainIndexBuildOnTheTracker`,
-`TestAttachPartitionOnlineReportsAndCancelsAKeyIndexBuildOnTheTracker`).
+`TestAttachPartitionOnlineReportsAndCancelsAKeyIndexBuildOnTheTracker`,
+`TestEnsureAttachIndexesReportsAPartitionedBuildAsTheRunsStep`).
 *Enforced:* `pkg/progress` (`Tracker.Progress`, `progressReadTimeout`;
 `TestProgressRunsTheBuildReadDetachedFromTheObserver`,
 `TestProgressBuildReadDeadlineOutlastsTheServerStatementTimeout`, and
 `TestProgressReadCancelledMidQueryLeavesTheVerdictSessionUsable` in `pkg/executor`);
-`pkg/executor/attach_index.go` (`ensureAttachPlainIndex`) and `pkg/executor/partitioned_key_leaf.go`
+`pkg/executor/attach_index.go` (`ensureAttachPlainIndex`), `pkg/executor/attach_index_partitioned.go`
+(`ensureAttachPartitionedIndex`), and `pkg/executor/partitioned_key_leaf.go`
 (`buildLeafKeyIndex`) hand the online attach's tracker to its concurrent builds;
 `pkg/executor` `BuildPartitionedIndex` runs every step except a partition's concurrent build in
 its own transaction and refuses the step when the session's `lock_timeout` or `statement_timeout`
@@ -985,7 +993,10 @@ statements, from the attach through its read-back and commit
 The step first locks the partition `SHARE UPDATE EXCLUSIVE`, which `lock_timeout` bounds the
 same way and which also waits behind `VACUUM`, `ANALYZE`, and index builds on that partition.
 The leaf step of an online partitioned `PRIMARY KEY` or `UNIQUE` (`ensureLeafKey`, unexported,
-also reached through the attach index step in `pkg/executor/attach_index.go` for a table to attach)
+also reached through the attach index step in `pkg/executor/attach_index.go` for a plain table to
+attach, and through the whole partitioned key build for a partitioned one, whose own
+`ADD CONSTRAINT` then holds `ACCESS EXCLUSIVE` on the table and every leaf for one brief transaction
+that builds nothing: `TestEnsureAttachIndexesGivesAPartitionedTableThePrimaryKey`)
 takes `ACCESS EXCLUSIVE` on one leaf only for `ADD CONSTRAINT ... USING INDEX` on an index already
 built concurrently, in a brief transaction under both bounds. A primary key over a column the leaf
 allows to be NULL, or whose not-null constraint is `NOT VALID` on PostgreSQL 18, would make that
@@ -1026,6 +1037,12 @@ on the leaf and `ROW SHARE` on the referenced table under the caller's `Validate
 `TestEnsureLeafForeignKeyTakesTheLeafBeforeTheReferencedTable`,
 `TestEnsureLeafForeignKeyAddGivesUpAtTheLockBudgetBehindAWriter`,
 `TestEnsureLeafForeignKeyValidateGivesUpAtItsLockTimeout`).
+The online attach's foreign key step runs the same leaf step on a table to attach; on a partitioned
+one from PostgreSQL 18 its `ADD` recurses and holds `SHARE ROW EXCLUSIVE` on every partition of the
+table for the brief transaction, and its one `VALIDATE` scans every partition under one
+`ValidateBudget.Overall`. Before 18 it runs the partitioned foreign key build below on the table
+instead, which reports every statement to the run's tracker as the run's step
+(`TestEnsureAttachForeignKeysReportsAPartitionedBuildAsTheRunsStep`).
 The online partitioned `FOREIGN KEY` (`AddPartitionedForeignKey`) takes `SHARE ROW EXCLUSIVE` on
 one leaf and then on the referenced table only for the leaf's `ADD FOREIGN KEY ... NOT VALID`, in a
 brief transaction under both bounds; the leaf's `VALIDATE CONSTRAINT` scans under `SHARE UPDATE
@@ -1044,9 +1061,16 @@ the proof and the read-back read every leaf in a fixed number of statements, so 
 those locks does not grow in statements with the number of partitions
 (`TestAddPartitionedForeignKeyParentStepRoundTrips`), and a step the server cancels to break a
 deadlock rolls back as `partitioned-foreign-key-deadlocked`, which a rerun gets past
-(`TestAddPartitionedForeignKeyParentStepDeadlock`).
-The online attach's proof and constraint steps hold `ACCESS EXCLUSIVE` on one table only for three
-catalog-only statements, each in a brief transaction under the pool's `lock_timeout` and
+(`TestAddPartitionedForeignKeyParentStepDeadlock`). A sub-partitioned partition's step is the same
+step applied to that partition, its `LOCK TABLE` taking the partition and every partition under it
+first, and its proof and read-back covering the partitions directly under it
+(`TestAddPartitionedForeignKeyThroughSubPartitionedPartitions`,
+`TestAddPartitionedForeignKeySettlesAPartitionCreatedUnderASubPartition`,
+`TestAddPartitionedForeignKeySubPartitionChangedAfterItsStep`,
+`TestAddPartitionedForeignKeySubPartitionLockDeadlock`).
+The online attach's proof and constraint steps hold `ACCESS EXCLUSIVE` on the table, and, for a
+partitioned table, on every partition below it, which the wait outside the lock queue watches too,
+only for three catalog-only statements, each in a brief transaction under the pool's `lock_timeout` and
 `statement_timeout` and each requested only after the wait outside the lock queue above: a proof's
 or the `NOT NULL` helper's `ADD CONSTRAINT ... CHECK ... NOT VALID`, which scans nothing
 (`pkg/executor/attach_proof.go`), each column's `SET NOT NULL`, which runs only once the validated
@@ -1058,7 +1082,9 @@ helper proves the column holds no `NULL`, so it skips its scan
 (`TestEnsureAttachProofAddStopsOnItsLockBudget`, `TestEnsureAttachProofWaitsOutALongReaderBeforeItsAdd`,
 `TestEnsureAttachProofValidateStoppedOnItsLockBudgetResumes`, `TestDropAttachProofWaitsOutALongReader`,
 `TestEnsureAttachConstraintsWaitsOutALongReaderBeforeSetNotNull`,
-`TestEnsureAttachConstraintsValidatesOneHelperForThreeNotNullColumns`).
+`TestEnsureAttachConstraintsValidatesOneHelperForThreeNotNullColumns`,
+`TestEnsureAttachProofWaitsOutALongReaderOfANestedLeaf`). On a partitioned table each of those
+statements locks every partition, so its hold grows with the number of partitions.
 A commit on a server that waits for synchronous standbys holds the step's locks until a standby
 confirms it. PostgreSQL turns `statement_timeout` off before it finishes the transaction, so no
 server timeout ends the wait; a cancel ends it, but only after the commit is durable on the primary,
@@ -1222,7 +1248,9 @@ by hand, statement by statement, holds no lock and shows no progress between two
 statements, so the advisory lock, which every pg-sprite build holds for its whole run, is
 the only guard for a build between steps; the hand-run build's next attach then fails, and
 nothing else is lost. A drop that makes way for an index the desired file redefines under
-the same name is not this drop: it keeps the accepted blocking drop. A plain table's
+the same name is not this drop: it keeps the accepted blocking drop. `migrate --alter`
+takes the same drop for the plain `DROP INDEX` of such an index, with the definition read
+from the live catalog just before in place of the planned one. A plain table's
 invalid index is still never dropped by the diff.
 *Enforced:* `pkg/executor` recovery (`recoverAbandonedIndex`, shared by both entry points
 `RebuildAbandonedIndex` and `DropAbandonedIndex`): locked re-verification and rename,
@@ -1235,7 +1263,14 @@ database; the unwind in `pkg/executor/partitioned_index_unwind.go` (`proveUnwind
 `TestBuildPartitionedIndexNamesWhatRemainsWhenItsUnwindIsLockedOut`, and
 `TestBuildPartitionedIndexKeepsTheParentOverAnAdoptedIndex`; and
 `DropUnfinishedPartitionedIndex` for a partitioned table's leftover, with held-lock,
-visible-builder, and turned-valid refusal tests that drop nothing. *Source:*
+visible-builder, and turned-valid refusal tests that drop nothing; its imperative front
+door, `pkg/migrate` (`GateWithCatalog`, `admitUnfinishedPartitionedIndexDrop`), with
+`TestRunDropsAnUnfinishedPartitionedIndexBuildsLeftover`,
+`TestRunStopsTheUnfinishedIndexDropWhileTheTableLockIsHeld`,
+`TestRunStopsTheUnfinishedIndexDropWhileAPartitionIndexIsBuilding`, and
+`TestRunKeepsTheBlockingDropRefusalForAValidPartitionedIndex`, and in `internal/cli`
+`TestMigrateDropsAnUnfinishedPartitionedIndexBuildsLeftover` and
+`TestMigrateStopsTheUnfinishedIndexDropWhileTheTableLockIsHeld`. *Source:*
 PostgreSQL's session-level `ShareUpdateExclusiveLock` on the heap for every `CONCURRENTLY`
 index command; [invalid-index-recovery](invalid-index-recovery.md).
 
@@ -1438,7 +1473,10 @@ JSON-encoded proof the row carries (`resume-row-mismatch` otherwise, wrapping a 
 is the derived one, as `copy-conversion-drift` for a proof that differs in its conversion fingerprint alone does, except that a row whose shadow fingerprint matches and
 whose source fingerprint, or source relation or source fidelity snapshot alone, differs is `resume-source-changed`: the source was changed under
 the stopped run, the environment's doing rather than the row's, and the refusal wraps a `StandingRunError` naming the shadow,
-the fence or slot and publication, and the row the run leaves for a restart or `Runner.Discard`;
+the fence or slot and publication, and the row the run leaves for a restart or `Runner.Discard`,
+which `migrate` also carries on the verdict as `standing_run`
+(`TestMigrateJSONNamesTheSlotAStoppedLiveRunLeaves`,
+`TestMigrateJSONNamesTheWriteFenceAStoppedBlockedWritesRunLeaves`);
 `checkRowDescribes`, refuses-to-resume-a-stopped-run-whose-source-changed-by-hand test) — and refuses a relation
 under the shadow's name that no row records (`shadow-unrecorded`), since the row is the only
 record of which statement a shadow embodies, and a row whose swap has not committed and whose
@@ -1757,7 +1795,8 @@ statement retyped, which the server re-derives for the new type; an operator cla
 written in the index still has to agree) and lists the sequences the swap must re-own. A
 `Runner` the gate stops on `cutover-schema-drift` or `cutover-fidelity-drift` cannot go on, so it returns the refusal with a
 `StandingRunError` beside it (`withStandingRun`) naming the shadow, the fence or slot and publication, and the checkpoint row it
-leaves for a restart or `Runner.Discard` (cutover-drift-names-what-the-live-run-leaves test). Before that,
+leaves for a restart or `Runner.Discard`, which `migrate` also carries on the verdict as `standing_run`
+(cutover-drift-names-what-the-live-run-leaves test, `TestRunCopySwapCutoverDriftNamesWhatTheLiveRunLeaves`). Before that,
 `pkg/schemachange` refuses to build a shadow the source's owner does not own, and refuses to inspect or drop anything under the
 shadow's name that is not a plain table the source's owner owns (an inspected shadow must also
 still draw each identity default from the source's sequence). *Source:*
@@ -1880,7 +1919,8 @@ it). *Enforced:* `pkg/executor` (`ExecuteNative` and its `ExecuteNativeWithProgr
 `ExecuteNativeAdoptingWithProgress`, and `ExecuteNativeValidatingWithProgress` variants;
 `RunSequence` admission re-proves every step's
 target against the preflight proof before the first step executes; `ExecuteCreate` re-proves
-every desired statement's target against the absence proof the same way; `ExecuteIndexRename`
+every desired statement's target against the absence proof the same way; `ExecuteCreateSet`
+re-proves each change it makes to a live table against that table's preflight proof; `ExecuteIndexRename`
 (and `ExecuteIndexRenameWithProgress`)
 and `ExecuteEnumValueAdd`, whose statements name an index or a type rather than a table,
 confirm in the catalog before the commit that the statement reached the object the engine
@@ -1909,9 +1949,19 @@ detach pending, before it builds, and in the constraint's transaction locks the 
 identity and names them (`TestEnsureLeafKeyRefusals`'s detach, drop, and detach-pending cases,
 `TestEnsureLeafKeyConstraintStepHoldsTheLeafInTheTree`); the attach index step
 (`pkg/executor/attach_index.go`, unexported) proves, before its builds and again after, that the
-parent is still a partitioned table and the table to attach still that plain table, a partition or
-inheritance child of nothing (`standaloneNodeSQL` through `proveNodeIn`;
-`TestEnsureAttachIndexesRefusesATableOrParentItDoesNotTake`). `AddPartitionedKey` admits only a named
+parent is still a partitioned table and the table to attach still that table, of the kind it was
+resolved as (plain or partitioned), a partition or inheritance child of nothing
+(`standaloneNodeSQL` through `proveNodeIn`;
+`TestEnsureAttachIndexesRefusesATableOrParentItDoesNotTake`); the partitioned index build and the partitioned key build it runs
+on a partitioned table to attach each refuse, as an invariant violation, a name that resolves to any
+table but the one the step proved (`TestRunPartitionedIndexRefusesATableRenamedIntoTheResolvedOnesName`,
+`TestRunPartitionedKeyRefusesATableRenamedIntoTheResolvedOnesName`);
+the attach foreign key step
+(`pkg/executor/attach_foreign_key.go` and `attach_foreign_key_partitioned.go`, unexported) proves
+the same before and after each foreign key, and the partitioned foreign key build it runs on a
+partitioned table to attach before PostgreSQL 18 refuses, as an invariant violation, a table or a
+referenced table whose name resolves to any relation but the one the step proved
+(`TestRunPartitionedFKRefusesATableOrReferencedTableRenamedIntoPlace`). `AddPartitionedKey` admits only a named
 `ADD PRIMARY KEY` or `ADD UNIQUE` on the preflighted partitioned table and renders the parent's
 statement from the admitted kind, name, and columns alone; it refuses a tree holding a partition
 with its detach pending before any leaf step, since a key given to a partition leaving the tree
@@ -1935,7 +1985,9 @@ of the requested definition, on the referenced table's OID the build resolved, a
 which is the one the step decided on (`TestEnsureLeafForeignKeyFindsOneThatLandsAfterTheRead`,
 `TestEnsureLeafForeignKeyRefusesASecondThatLandsBeforeTheValidate`). `AddPartitionedForeignKey`
 admits only a named `ADD FOREIGN KEY` on the preflighted partitioned table and renders every
-statement from the admitted columns, referenced table and columns, and rules alone; each leaf
+statement from the admitted columns, referenced table and columns, and rules alone (the
+referenced columns read from the referenced table's primary key under its lock when the statement
+names none, and then left out of every statement as the operator left them out); each leaf
 statement runs under a lock that holds the leaf in the tree, and the `ADD`'s read-back proves the
 referenced table by OID; it refuses a referenced table that is a partition of the target
 (`TestAddPartitionedForeignKeyRefusals/a_referenced_table_that_is_a_partition_of_the_target`);
@@ -1947,7 +1999,10 @@ adopt by — which is the one its leaf step recorded, refusing a leaf changed si
 `partitioned-foreign-key-leaf-changed`, which a rerun gets past; when the change is a foreign key the
 parent could adopt whose `ON DELETE` column list is not the requested one, the rerun refuses it as
 `partitioned-foreign-key-conflict` before any leaf step
-(`TestAddPartitionedForeignKeyParentStepFailsClosed`); the proof and the read-back read every leaf
+(`TestAddPartitionedForeignKeyParentStepFailsClosed`); a sub-partitioned partition's step proves the
+same of the partitions directly under it, and proves under its lock that the partition is still the
+one listed, under its name and its parent (`lockFKSubPartition`;
+`TestAddPartitionedForeignKeySubPartitionChangedAfterItsStep`); the proof and the read-back read every leaf
 in a fixed number of statements, so the statements under the tree's lock do not grow with the
 number of partitions (`TestAddPartitionedForeignKeyParentStepRoundTrips`); a rerun reports the parent's foreign key
 done only when every partition carries one it adopted
@@ -1956,23 +2011,31 @@ The online attach's proof and constraint steps (`pkg/executor/attach_proof.go`,
 `pkg/executor/attach_proof_drop.go`, and `pkg/executor/attach_constraints.go`, unexported) name a
 table and a constraint in every `ADD`, `VALIDATE`, `SET NOT NULL`, and `DROP`, and in the
 transaction that runs each one they lock the table `SHARE UPDATE EXCLUSIVE`, ahead of the
-statement's own lock, and prove under it that its name still resolves to the plain table the run resolved
+statement's own lock, and prove under it that its name still resolves to the plain or partitioned table the run resolved,
+refusing any other kind as `attach-partition-index-unsupported`
 (`lockAndProveAttachProofTable`) and decide again from the constraint under the name
 (`readAttachProof`, `decideAttachProof`): a `CHECK` the step decided on must keep its OID and state,
-the `NOT NULL` helper must still be validated before a `SET NOT NULL`, and a name held by a
+the `NOT NULL` helper must still be validated before a `SET NOT NULL`, the readback after it
+refuses a `NOT VALID` not-null on the table or any partition below it, added since the step read the
+column, as `attach-partition-not-null-not-valid`, and a name held by a
 constraint that is not that `CHECK` — for a parent's `CHECK` or the helper, one of another
 expression — is refused as `attach-partition-proof-name-taken` and left as it is; the constraint
 step also proves the parent is still a partitioned table before and after it runs
 (`TestEnsureAttachProofRefusesATableRenamedSinceItWasResolved`,
 `TestEnsureAttachProofRefusesACheckChangedBeforeItsValidate`,
 `TestEnsureAttachProofTakesACheckThatLandedBeforeItsAdd`, `TestSetAttachNotNullRefusesAMissingHelper`,
+`TestEnsureAttachProofRefusesAView`, `TestEnsureAttachProofRefusesAForeignTable`,
+`TestSetAttachNotNullRefusesANotValidNotNullAddedOnALeafBeforeTheStatement`,
 `TestEnsureAttachConstraintsRefusesAnotherCheckUnderTheHelpersName`,
 `TestEnsureAttachConstraintsRefusesAParentThatIsGone`,
 `TestDropAttachProofRefusesANameHeldByAnotherConstraint`). `DropAttachLeftovers`
 (`pkg/executor/attach_leftovers.go`) drops only a `CHECK` the host was shown by `AttachLeftovers`
 for the same statement that a list read under the parent's advisory lock still takes for the
-attach's, through the same drop, and refuses one whose name another constraint now holds
-(`TestDropAttachLeftoversRefusesACheckUnderTheHelpersNameItDidNotAdd`).
+attach's, through the same drop, and refuses one whose name a constraint now holds that the list
+does not take: one that is not a `CHECK`, or, for the helper, a `CHECK` of another expression
+(`TestDropAttachLeftoversRefusesACheckUnderTheHelpersNameItDidNotAdd`). A bound or `DEFAULT`
+partition proof is taken by its reserved name alone, as the flow takes it
+(`TestDropAttachLeftoversTakesACheckUnderTheBoundProofsNameAsTheProof`).
 *Source:* adversarial review of the optimistic front door.
 
 ### ST-8 — A desired schema's statements carry execution order in the proof
@@ -2171,7 +2234,10 @@ Each refusal is a preflight **error with a stated reason** — never a warning, 
   (`migrate.AdmitPlanPartitionedForeignKeys`, see [ST-6](#st-6--preflight-before-the-first-write)), and one whose shape it does
   not admit keeps the `NOT VALID` plan and is refused. `migrate --alter` reads the kind of the index a single-index `DROP INDEX` names and
   refuses a partitioned index's drop, plain or concurrent, with the same cause, never naming the
-  concurrent idiom PostgreSQL rejects for it. The plan keeps a desired-state drop of a
+  concurrent idiom PostgreSQL rejects for it, except the plain drop of an invalid one, an
+  unfinished build's leftover, which it runs as the proven drop of
+  [LK-5](#lk-5--an-index-is-dropped-only-by-proven-identity-under-the-lock-that-excludes-its-builder)
+  under `--allow-destructive` alone. The plan keeps a desired-state drop of a
   partitioned index refused, except the drop of an invalid one the desired file no longer
   declares, an unfinished build's leftover, which runs as the proven drop of
   [LK-5](#lk-5--an-index-is-dropped-only-by-proven-identity-under-the-lock-that-excludes-its-builder); a desired-state run lifts only that refusal, running the plain
