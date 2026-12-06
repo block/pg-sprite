@@ -101,7 +101,8 @@ func attachLeftoverKind(k attachProofKind) AttachLeftoverKind {
 //
 // It reads the catalog in brief read-only transactions, takes no lock, and
 // changes nothing, so a run in progress on the parent may add or drop what
-// it lists. A table to attach that is missing or not a plain table is
+// it lists. A table to attach that is missing or neither a plain nor a
+// partitioned table is
 // refused with ErrAttachPartitionTable, and a constraint that holds the name
 // of a bound proof and is not a CHECK with errAttachProofNameTaken
 // (OutcomeCode attach-partition-proof-name-taken).

@@ -405,12 +405,21 @@ func (f attachPartitionFlow) readMembership(ctx context.Context, table attachTab
 }
 
 // refusePrepare returns the attach's refusal of a table it would prepare: one
-// that is already a partition or inheritance child of another table, and a
-// DEFAULT partition whose write window the caller did not accept. It is the
+// that is already a partition or inheritance child of another table, a
+// partitioned one whose tree requireAttachTableTree refuses, and a DEFAULT
+// partition whose write window the caller did not accept. It is the
 // last refusal before the attach gives the table anything.
-func (f attachPartitionFlow) refusePrepare(m attachMembership, table attachTable, target attachPartitionTarget) error {
+func (f attachPartitionFlow) refusePrepare(ctx context.Context, m attachMembership, table attachTable, target attachPartitionTarget) error {
 	if m.isPartition || len(m.parents) > 0 {
 		return fmt.Errorf("%w: %s is a partition or inheritance child of table %v", ErrAttachPartitionTable, table.qualified(), m.parents)
+	}
+	if table.partitioned {
+		err := briefTx{pool: f.pool}.read(ctx, "inspect the partitions of "+table.qualified(), func(ctx context.Context, q querier) error {
+			return requireAttachTableTree(ctx, q, table.oid, table.qualified())
+		})
+		if err != nil {
+			return err
+		}
 	}
 	if target.hasDefault() {
 		return f.refuseDefaultWindow(target.deflt.qualified())
@@ -466,9 +475,10 @@ func attachProofStepKind(p attachProof) AttachPartitionStepKind {
 // resolve resolves the parent, the table as the statement spells it under
 // the attempt's search_path, and the parent's DEFAULT partition, and refuses
 // a table that is not a plain or partitioned table with the parent's
-// columns, a partitioned one whose tree requireAttachTableTree refuses, and
-// a DEFAULT partition whose rows the exclusion proof cannot prove
-// (requireAttachDefaultTree).
+// columns, and a DEFAULT partition whose rows the exclusion proof cannot
+// prove (requireAttachDefaultTree). A partitioned table's own tree is
+// refused only when an attach is to happen (refusePrepare), so a rerun on
+// a table already attached finds it whatever has been added below it since.
 func (f attachPartitionFlow) resolve(ctx context.Context) (attachResolved, error) {
 	var r attachResolved
 	err := briefTx{pool: f.pool}.run(ctx, "resolve the tables of the attach", f.searchPath, false, func(ctx context.Context, tx pgx.Tx) error {
@@ -491,11 +501,6 @@ func (f attachPartitionFlow) resolve(ctx context.Context) (attachResolved, error
 		}
 		if !found || (r.table.relkind != "r" && r.table.relkind != "p") {
 			return fmt.Errorf("%w: %s is of kind %q, and the online attach takes a plain or partitioned table", ErrAttachPartitionTable, spelled, r.table.relkind)
-		}
-		if r.table.relkind == "p" {
-			if err := requireAttachTableTree(ctx, tx, r.table.oid, spelled); err != nil {
-				return err
-			}
 		}
 		if err := requireAttachColumns(ctx, tx, parent.oid, r.table); err != nil {
 			return err
@@ -628,7 +633,7 @@ func resolveAttachName(ctx context.Context, tx pgx.Tx, schema, name string) (uin
 // prepare gives the standalone table, and the DEFAULT partition, everything
 // the attach needs to change only the catalog.
 func (f attachPartitionFlow) prepare(ctx context.Context, parentOID uint32, m attachMembership, table attachTable, target attachPartitionTarget) error {
-	if err := f.refusePrepare(m, table, target); err != nil {
+	if err := f.refusePrepare(ctx, m, table, target); err != nil {
 		return err
 	}
 	proof, err := ensureAttachProof(ctx, f.pool, target.bound, f.opts.Validate, f.opts.HolderWait, f.tracker, f.started)

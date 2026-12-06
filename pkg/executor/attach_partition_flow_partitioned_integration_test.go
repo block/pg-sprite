@@ -7,12 +7,15 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/block/pg-sprite/pkg/dbconn"
+	"github.com/block/pg-sprite/pkg/preflight"
 )
 
-// orders2028ByRegion is a table to attach to ordersAttachParent's orders
-// for 2028, itself partitioned by id, which the parent's primary key holds, with none of the parent's
-// constraints or indexes anywhere in its tree.
-const orders2028ByRegion = `
+// orders2028ById is a table to attach to ordersAttachParent's orders for
+// 2028, itself partitioned by id, which the parent's primary key holds,
+// with none of the parent's constraints or indexes anywhere in its tree.
+const orders2028ById = `
 	CREATE TABLE %[1]s.orders_2028 (
 		id bigint,
 		day date,
@@ -43,12 +46,25 @@ func TestAttachPartitionOnlineAttachesAPartitionedTableWithoutAScan(t *testing.T
 	withAttachProofServer(t, func(t *testing.T, newFixture func(t *testing.T) attachProofFixture) {
 		f := newFixture(t)
 		f.exec(t, ordersAttachParent)
-		f.exec(t, orders2028ByRegion)
+		f.exec(t, orders2028ById)
 		pool, notices := f.debugPool(t)
 
 		rep, err := f.attachOnline(t, pool, attachOrders2028Online, attachFlowOptions, RunStep{})
 		require.NoError(t, err)
-		require.Len(t, rep.Steps, 9, "%+v", rep.Steps)
+		// The two proofs are named after the run, so they are matched by
+		// kind and action; every other step by its name too.
+		var proofs, steps []AttachPartitionStep
+		for _, s := range rep.Steps {
+			if s.Kind == AttachPartitionStepBoundProof || s.Kind == AttachPartitionStepDefaultProof {
+				proofs = append(proofs, AttachPartitionStep{Kind: s.Kind, Action: s.Action})
+				continue
+			}
+			steps = append(steps, s)
+		}
+		assert.Equal(t, []AttachPartitionStep{
+			{Kind: AttachPartitionStepBoundProof, Action: "added"},
+			{Kind: AttachPartitionStepDefaultProof, Action: "added"},
+		}, proofs)
 		assert.Equal(t, []AttachPartitionStep{
 			{Kind: AttachPartitionStepCheck, Name: "orders_total_check", Action: "added"},
 			{Kind: AttachPartitionStepNotNull, Name: "id", Action: "set-not-null"},
@@ -57,7 +73,7 @@ func TestAttachPartitionOnlineAttachesAPartitionedTableWithoutAScan(t *testing.T
 			{Kind: AttachPartitionStepIndex, Name: "orders_pkey", Action: "keyed"},
 			{Kind: AttachPartitionStepIndex, Name: "orders_region_idx", Action: "built"},
 			{Kind: AttachPartitionStepForeignKey, Name: "orders_customer_fkey", Action: "added"},
-		}, rep.Steps[1:8])
+		}, steps)
 		assert.True(t, rep.Attached)
 		assert.Equal(t, orders2028Bound, rep.Bound)
 
@@ -100,6 +116,64 @@ func TestAttachPartitionOnlineAttachesAPartitionedTableWithoutAScan(t *testing.T
 	})
 }
 
+// A rerun on a partitioned table already attached finds it, and so does
+// the dry run, even after its tree came to hold what a first run refuses,
+// here a partition whose detach has not finished: there is nothing left to
+// attach, so the tree is not judged.
+func TestAttachPartitionOnlineFindsAnAttachedPartitionedTableWhoseTreeChanged(t *testing.T) {
+	withAttachProofServer(t, func(t *testing.T, newFixture func(t *testing.T) attachProofFixture) {
+		f := newFixture(t)
+		f.exec(t, ordersAttachParent)
+		f.exec(t, orders2028ById)
+		_, err := f.attachOnline(t, f.pool, attachOrders2028Online, attachFlowOptions, RunStep{})
+		require.NoError(t, err)
+		f.exec(t, `UPDATE pg_catalog.pg_inherits SET inhdetachpending = true
+			WHERE inhrelid = '%[1]s.orders_2028_high'::regclass`)
+
+		again, err := f.attachOnline(t, f.pool, attachOrders2028Online, attachFlowOptions, RunStep{})
+		require.NoError(t, err)
+		assert.False(t, again.Attached)
+		assert.Equal(t, orders2028Bound, again.Bound)
+		assert.Empty(t, again.Steps)
+
+		opensWindow, err := AdmitAttachPartition(t.Context(), f.pool, fmt.Sprintf(attachOrders2028Online, f.schema), true)
+		require.NoError(t, err)
+		assert.False(t, opensWindow, "nothing is attached, so no write window opens")
+	})
+}
+
+// A partitioned table's attach that stopped on its rows leaves its bound
+// proof NOT VALID on the table, inherited by every partition below it. The
+// leftovers list names it on the table, and the drop takes it off the
+// whole tree.
+func TestDropAttachLeftoversTakesOffAPartitionedTablesBoundProof(t *testing.T) {
+	withAttachProofServer(t, func(t *testing.T, newFixture func(t *testing.T) attachProofFixture) {
+		f := newFixture(t)
+		f.exec(t, ordersAttachParent)
+		f.exec(t, orders2028ById)
+		f.exec(t, `INSERT INTO %[1]s.orders_2028 VALUES (7, '2030-06-01', 'eu', 1, 10)`)
+		_, err := f.attachOnline(t, f.pool, attachOrders2028Online, attachFlowOptions, RunStep{})
+		require.ErrorIs(t, err, errAttachProofViolation)
+		bound := f.proofConstraints(t, "orders_2028")
+		require.Len(t, bound, 1)
+		pt, err := preflight.CheckTable(t.Context(), f.pool, f.schema, "orders", preflight.NoSizeLimit)
+		require.NoError(t, err)
+		sql := fmt.Sprintf(attachOrders2028Online, f.schema)
+
+		left, err := AttachLeftovers(t.Context(), f.pool, pt, sql)
+		require.NoError(t, err)
+		want := []AttachLeftover{{Kind: AttachLeftoverBoundProof, Schema: f.schema, Table: "orders_2028", Constraint: bound[0], Validated: false}}
+		assert.Equal(t, want, left)
+
+		dropped, err := DropAttachLeftovers(t.Context(), dbconn.Config{URL: f.url}, f.pool, pt, sql, left, attachFlowOptions.HolderWait)
+		require.NoError(t, err)
+		assert.Equal(t, want, dropped)
+		for _, rel := range []string{"orders_2028", "orders_2028_low", "orders_2028_high"} {
+			assert.Empty(t, f.proofConstraints(t, rel), rel)
+		}
+	})
+}
+
 // A partitioned table is refused before anything is added when its tree
 // holds what the run cannot prepare: a foreign table, whose rows the bound
 // proof's CHECK is marked validated on without reading them, and a
@@ -110,7 +184,7 @@ func TestAttachPartitionOnlineRefusesAPartitionedTableItCannotPrepare(t *testing
 		t.Run("a foreign table below the table", func(t *testing.T) {
 			f := newFixture(t)
 			f.exec(t, ordersAttachParent)
-			f.exec(t, orders2028ByRegion)
+			f.exec(t, orders2028ById)
 			f.exec(t, `CREATE FOREIGN DATA WRAPPER fdw_%[1]s`)
 			t.Cleanup(func() {
 				_, err := f.pool.Exec(context.WithoutCancel(t.Context()), fmt.Sprintf(`DROP FOREIGN DATA WRAPPER IF EXISTS fdw_%s CASCADE`, f.schema))
@@ -129,7 +203,7 @@ func TestAttachPartitionOnlineRefusesAPartitionedTableItCannotPrepare(t *testing
 		t.Run("a partition whose detach has not finished", func(t *testing.T) {
 			f := newFixture(t)
 			f.exec(t, ordersAttachParent)
-			f.exec(t, orders2028ByRegion)
+			f.exec(t, orders2028ById)
 			// A DETACH PARTITION ... CONCURRENTLY stopped after its first
 			// transaction leaves exactly this mark.
 			f.exec(t, `UPDATE pg_catalog.pg_inherits SET inhdetachpending = true
