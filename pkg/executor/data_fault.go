@@ -22,8 +22,9 @@ const catalogSchema = "pg_catalog"
 
 // isDataFault reports whether err is the server rejecting the table's rows,
 // a fault every rerun of the same statement meets again until the data is
-// corrected. It is the same rule as pkg/schemachange's IsDataFault, copied
-// because that package imports this one.
+// corrected. With violatesCatalog, which every caller here applies beside
+// it, it is pkg/schemachange's IsDataFault, copied because that package
+// imports this one.
 func isDataFault(err error) bool {
 	pgErr, ok := errors.AsType[*pgconn.PgError](err)
 	if !ok || len(pgErr.Code) < 2 {
