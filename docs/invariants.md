@@ -1430,7 +1430,8 @@ table since dropped refuses a create at the name
 `AdmitCreatePartition`, in its dry run, over a run stopped on a table of the new partition's
 name (`TestRunRefusesToCreateAPartitionOverAStoppedCopySwapRun`); and `AdmitStoppedRun`,
 `AdmitPlanStoppedRun`, and `AdmitRowSecurityStoppedRun` in the dry runs, which end in the
-refusal the apply gives, beside `ResumesStoppedRun`, which reads the same row to plan the resume
+refusal the apply gives, beside `ResumesStoppedRun`, which answers from the same read of the row
+(`ReadStoppedRun`) to plan the resume
 of the stopped statement and runs nothing, in the imperative dry run and for the first
 statement of the desired-state dry run's plan. The row security executors read no row themselves: a host reaches them
 through the migrate doors. `ALTER TYPE ... ADD VALUE` is exempt: it locks no table and changes

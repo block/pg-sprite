@@ -22,9 +22,9 @@ import (
 // a refusal, so a dry run that meets one ends where the run ends: in the
 // error, with nothing executed. Call it once st is routed and before its
 // first gate, as Run checks the acknowledgements before any gate refuses.
-// schema.table is the resolved target, as for [AdmitCopySwapRoute].
-func CheckCopySwapAcknowledgements(ctx context.Context, pool *pgxpool.Pool, st statement.Statement, schema, table string,
-	rs router.Statement, opts Options) error {
+// stopped is the [StoppedRun] of the resolved target schema.table.
+func CheckCopySwapAcknowledgements(st statement.Statement, stopped StoppedRun, rs router.Statement, opts Options) error {
+	schema := stopped.schema
 	if opts.CopySwap.Restart == "" && opts.CopySwap.BlockWrites == "" {
 		return nil
 	}
@@ -45,11 +45,7 @@ func CheckCopySwapAcknowledgements(ctx context.Context, pool *pgxpool.Pool, st s
 	if opts.CopySwap.Restart == "" {
 		return nil
 	}
-	stopped, err := findStoppedRun(ctx, pool, schema, table)
-	if err != nil {
-		return err
-	}
-	if stopped.resumedBy(st) {
+	if stopped.run.resumedBy(st) {
 		return nil
 	}
 	return checkRestartRoute(target, rs)
@@ -75,15 +71,13 @@ func CheckCopySwapAcknowledgements(ctx context.Context, pool *pgxpool.Pool, st s
 // sessions can read when they started, and whether the pool is large
 // enough are the run's, and so is everything the run decides under the
 // table's lock. The free disk is the operator's reading, and the run checks
-// it again. Call it once [AdmitCopySwapRoute] admits st. schema, the
+// it again. Call it once [AdmitCopySwapRoute] admits st, with the same
+// [StoppedRun] read of the resolved target schema.table. schema, the
 // verdict, and the error mean what they mean for [AdmitRoutedSteps]; the
 // boolean is true when it refuses.
-func AdmitCopySwapPreflight(ctx context.Context, pool *pgxpool.Pool, st statement.Statement, schema, table string,
+func AdmitCopySwapPreflight(ctx context.Context, pool *pgxpool.Pool, st statement.Statement, read StoppedRun,
 	rs router.Statement, opts Options) (verdict.Verdict, bool, error) {
-	stopped, err := findStoppedRun(ctx, pool, schema, table)
-	if err != nil {
-		return verdict.Verdict{}, false, err
-	}
+	schema, stopped := read.schema, read.run
 	resumes := stopped.resumedBy(st)
 	if !runsCopySwap(rs, resumes, opts) {
 		return verdict.Verdict{}, false, nil
