@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -168,6 +169,76 @@ func TestEnsureLeafForeignKeyTakesTheLeafBeforeTheReferencedTable(t *testing.T) 
 				require.NoError(t, stepErr)
 			})
 		}
+	})
+}
+
+// A transaction that inserts an account and then an event referencing it
+// into events_2026_03 deadlocks with that leaf's step: the step's ADD holds
+// the leaf's SHARE ROW EXCLUSIVE and waits for the referenced table's behind
+// the writer's ROW EXCLUSIVE there, and the writer's insert into the leaf then
+// waits behind the step. The writer runs with a deadlock_timeout far above
+// the server's, so the step's own check finds the cycle and cancels the ADD.
+// The step rolls back with this build's own retryable code, the writer
+// commits, and a rerun keeps the two leaves already done, adds the third's
+// foreign key, and adopts all three.
+func TestAddPartitionedForeignKeyLeafStepDeadlock(t *testing.T) {
+	withPartitionedFKServer(t, func(t *testing.T, newFixture func(t *testing.T) partitionedFKFixture) {
+		f := newFixture(t)
+		f.events(t)
+		writer, err := pgx.ConnectConfig(t.Context(), f.pool.Config().ConnConfig.Copy())
+		require.NoError(t, err)
+		t.Cleanup(func() {
+			if err := writer.Close(context.WithoutCancel(t.Context())); err != nil {
+				t.Logf("close the writer: %v", err)
+			}
+		})
+		var (
+			wg       sync.WaitGroup
+			writeErr error
+		)
+		thirdLeafNext := func() bool {
+			return f.hasValidatedFKs(t, "events_2026_01", "events_2026_02") && len(f.foreignKeys(t, "events_2026_03")) == 0
+		}
+		at := atStepWhen(t, thirdLeafNext, func() {
+			_, err := writer.Exec(t.Context(), `BEGIN`)
+			require.NoError(t, err)
+			_, err = writer.Exec(t.Context(), `SET LOCAL deadlock_timeout = '1min'`)
+			require.NoError(t, err)
+			_, err = writer.Exec(t.Context(), fmt.Sprintf(`INSERT INTO %s.accounts (id) VALUES (101)`, f.schema))
+			require.NoError(t, err)
+			writerPID := writer.PgConn().PID()
+			wg.Go(func() {
+				writeErr = writeOnceBlocked(t.Context(), f.pool, writer, writerPID, fmt.Sprintf(`
+					INSERT INTO %s.events_2026_03 (id, account_id, created_at)
+					VALUES (100000, 101, '2026-03-02')`, f.schema))
+			})
+		})
+
+		_, err = f.addAt(t, addEventsAccountFK, at)
+		wg.Wait()
+
+		require.ErrorIs(t, err, ErrPartitionedForeignKeyDeadlocked)
+		pgErr, ok := errors.AsType[*pgconn.PgError](err)
+		require.True(t, ok, "the server's error stays in the chain: %v", err)
+		assert.Equal(t, sqlstateDeadlockDetected, pgErr.Code)
+		assert.Equal(t, CodePartitionedForeignKeyDeadlocked, OutcomeCode(err))
+		assert.False(t, OutcomeCode(err).Permanent(), "a rerun resumes at the leaf")
+		require.NoError(t, writeErr, "the writer's insert into the leaf goes ahead once the step rolls back")
+		_, err = writer.Exec(t.Context(), `COMMIT`)
+		require.NoError(t, err)
+		assert.Empty(t, f.foreignKeys(t, "events_2026_03"), "the leaf's ADD rolled back")
+		assert.Empty(t, f.foreignKeys(t, "events"), "the parent has no foreign key")
+		assert.True(t, f.hasValidatedFKs(t, "events_2026_01", "events_2026_02"), "the leaves already done keep their foreign keys")
+
+		rep, err := f.add(t, addEventsAccountFK)
+
+		require.NoError(t, err)
+		assert.Equal(t, map[string]PartitionForeignKeyAction{
+			"events_2026_01": PartitionForeignKeyFound,
+			"events_2026_02": PartitionForeignKeyFound,
+			"events_2026_03": PartitionForeignKeyAdded,
+		}, partitionFKActions(rep))
+		f.requireAdopted(t, rep)
 	})
 }
 

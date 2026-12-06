@@ -1029,7 +1029,10 @@ on the leaf and `ROW SHARE` on the referenced table under the caller's `Validate
 (`TestLeafForeignKeyStatementsLockModes`,
 `TestEnsureLeafForeignKeyTakesTheLeafBeforeTheReferencedTable`,
 `TestEnsureLeafForeignKeyAddGivesUpAtTheLockBudgetBehindAWriter`,
-`TestEnsureLeafForeignKeyValidateGivesUpAtItsLockTimeout`).
+`TestEnsureLeafForeignKeyValidateGivesUpAtItsLockTimeout`); a leaf step of the online partitioned
+`FOREIGN KEY` the server cancels to break a deadlock rolls back as
+`partitioned-foreign-key-deadlocked`, and a rerun resumes at that leaf
+(`TestAddPartitionedForeignKeyLeafStepDeadlock`).
 The online partitioned `FOREIGN KEY` (`AddPartitionedForeignKey`) takes `SHARE ROW EXCLUSIVE` on
 one leaf and then on the referenced table only for the leaf's `ADD FOREIGN KEY ... NOT VALID`, in a
 brief transaction under both bounds; the leaf's `VALIDATE CONSTRAINT` scans under `SHARE UPDATE
