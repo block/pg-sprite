@@ -8,6 +8,7 @@ import (
 
 	"github.com/block/pg-sprite/pkg/checkpoint"
 	"github.com/block/pg-sprite/pkg/router"
+	"github.com/block/pg-sprite/pkg/schemachange"
 	"github.com/block/pg-sprite/pkg/statement"
 	"github.com/block/pg-sprite/pkg/verdict"
 )
@@ -62,6 +63,10 @@ func CheckCopySwapAcknowledgements(st statement.Statement, stopped StoppedRun, r
 // run, and disk headroom against opts.CopySwap.FreeDiskBytes beside the
 // slot lag ceiling — run with the environment and start (a resume or, under
 // the restart acknowledgement, a fresh start) the run's options give it.
+// Once the preflight passes, it forecasts the two refusals the run makes
+// from the table's checkpoint row under its lock (see
+// [schemachange.ForecastRowRefusal]): a restart over a swap that committed,
+// and a fresh start over a done row whose retained source still stands.
 // The preflight writes nothing (ST-6); a resume's measure of what the
 // stopped run already holds locks the leftover shadow for its size read
 // and so waits out a concurrent DDL on it.
@@ -99,10 +104,22 @@ func AdmitCopySwapPreflight(ctx context.Context, pool *pgxpool.Pool, st statemen
 		return verdict.Verdict{}, false, err
 	}
 	_, err = checkCopySwap(ctx, pool, store, target.Schema(), target.Table(), opts.CopySwap)
-	if err == nil {
-		return verdict.Verdict{}, false, nil
+	if err != nil {
+		v, err := copySwapRunPreflightVerdict(ctx, pool, target, opts.CopySwap, err)
+		if err != nil {
+			return verdict.Verdict{}, false, err
+		}
+		return v, true, nil
 	}
-	v, err := copySwapRunPreflightVerdict(ctx, pool, target, opts.CopySwap, err)
+	// The run then reads the row under the table's lock and refuses a
+	// restart over a swap that committed and a fresh start over a done
+	// row whose retained source still stands; the dry run forecasts both
+	// from the same reads, unlocked.
+	rowErr := schemachange.ForecastRowRefusal(ctx, pool, store, target.Schema(), target.Table(), opts.CopySwap.runOptions(opts.logger()))
+	if schemachange.RefusalCauseOf(rowErr) == "" {
+		return verdict.Verdict{}, false, rowErr
+	}
+	v, err := copySwapRunVerdict(target, holdNone, rowErr)
 	if err != nil {
 		return verdict.Verdict{}, false, err
 	}
