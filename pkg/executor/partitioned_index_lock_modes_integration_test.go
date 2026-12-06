@@ -3,6 +3,7 @@ package executor_test
 import (
 	"context"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -31,45 +32,60 @@ var writerBlockingModes = map[string]bool{
 	"AccessExclusiveLock":   true,
 }
 
-// partitionTableLock is one granted lock another session holds on a leaf
-// partition of the tree.
-type partitionTableLock struct {
+// treeLock is one granted lock another session holds on a relation of the
+// tree: a leaf partition table or an index of one of the tree's tables.
+type treeLock struct {
 	table string
 	mode  string
 	pid   int
 }
 
+// Relation kinds treeLocks reads the locks of.
+var (
+	partitionTables = []string{"r"}
+	treeIndexes     = []string{"i", "I"}
+)
+
 // lockSample is what pg_locks showed on the tree's partitions at one point
 // of the build.
 type lockSample struct {
 	point string
-	locks []partitionTableLock
+	locks []treeLock
 	err   error
 }
 
-// partitionTableLocks lists the granted locks every other session holds on
-// the plain tables (relkind 'r') of the tree under parent, the observer's
-// own session left out. The locks of indexes and of the partitioned parent
-// are not listed.
-func (f partitionedFixture) partitionTableLocks(ctx context.Context, parent string) ([]partitionTableLock, error) {
+// treeLocks lists the granted locks every other session holds on the
+// relations of the given kinds in the tree under parent, the observer's own
+// session left out: its tables, and the indexes on those tables.
+// partitionTables reads the leaf partition tables (relkind 'r'), not the
+// partitioned parent; treeIndexes reads every index of the tree, the
+// partitioned parent's included.
+func (f partitionedFixture) treeLocks(ctx context.Context, parent string, relkinds []string) ([]treeLock, error) {
 	rows, err := f.pool.Query(ctx, `
+		WITH tree AS (
+			SELECT relid FROM pg_catalog.pg_partition_tree($1::regclass)
+		), relations AS (
+			SELECT relid AS oid FROM tree
+			UNION
+			SELECT i.indexrelid FROM pg_catalog.pg_index i JOIN tree ON tree.relid = i.indrelid
+		)
 		SELECT c.relname, l.mode, l.pid
 		  FROM pg_catalog.pg_locks l
-		  JOIN pg_catalog.pg_partition_tree($1::regclass) tree ON tree.relid = l.relation
+		  JOIN relations r ON r.oid = l.relation
 		  JOIN pg_catalog.pg_class c ON c.oid = l.relation
 		 WHERE l.locktype = 'relation'
 		   AND l.database = (SELECT oid FROM pg_catalog.pg_database WHERE datname = current_database())
 		   AND l.granted
 		   AND l.pid <> pg_backend_pid()
-		   AND c.relkind = 'r'
-		 ORDER BY c.relname, l.mode`, pgx.Identifier{f.schema, parent}.Sanitize())
+		   AND c.relkind::text = ANY($2)
+		 ORDER BY c.relname, l.mode`, pgx.Identifier{f.schema, parent}.Sanitize(), relkinds)
 	if err != nil {
-		return nil, fmt.Errorf("read the locks on the partitions of %s: %w", parent, err)
+		return nil, fmt.Errorf("read the locks on the relations of %s: %w", parent, err)
 	}
 	defer rows.Close()
-	var locks []partitionTableLock
+	var locks []treeLock
 	for rows.Next() {
-		var l partitionTableLock
+		var l treeLock
 		if err := rows.Scan(&l.table, &l.mode, &l.pid); err != nil {
 			return nil, err
 		}
@@ -79,8 +95,8 @@ func (f partitionedFixture) partitionTableLocks(ctx context.Context, parent stri
 }
 
 // writerBlocking keeps the locks whose mode conflicts with ROW EXCLUSIVE.
-func writerBlocking(locks []partitionTableLock) []partitionTableLock {
-	var out []partitionTableLock
+func writerBlocking(locks []treeLock) []treeLock {
+	var out []treeLock
 	for _, l := range locks {
 		if writerBlockingModes[l.mode] {
 			out = append(out, l)
@@ -154,9 +170,9 @@ $$`, f.schema, g.key)
 // reached its table scan and stopped there.
 func (g *scanGate) awaitWaiter(t *testing.T) {
 	t.Helper()
-	require.Eventually(t, func() bool {
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
 		var waiting bool
-		require.NoError(t, g.f.pool.QueryRow(t.Context(), `
+		err := g.f.pool.QueryRow(t.Context(), `
 			SELECT EXISTS (
 				SELECT 1 FROM pg_catalog.pg_locks
 				 WHERE locktype = 'advisory'
@@ -165,8 +181,11 @@ func (g *scanGate) awaitWaiter(t *testing.T) {
 				   AND classid::bigint = $1
 				   AND objid::bigint = $2
 				   AND objsubid = 1)`,
-			g.key>>32, g.key&0xffffffff).Scan(&waiting))
-		return waiting
+			g.key>>32, g.key&0xffffffff).Scan(&waiting)
+		if !assert.NoError(c, err, "read the gate's waiters") {
+			return
+		}
+		assert.True(c, waiting)
 	}, scanStallDeadline, 20*time.Millisecond, "a partition's index build must stop at the scan gate")
 }
 
@@ -199,9 +218,11 @@ func (f partitionedFixture) treeIndexBuilds(t *testing.T, parent string) []index
 	return out
 }
 
-// No step of BuildPartitionedIndex holds a lock on a partition table that
-// blocks the partition's writers. The build's writes reach a partition in
-// three kinds of step: the parent's CREATE INDEX ... ON ONLY, which builds
+// While a partition is scanned, BuildPartitionedIndex holds no lock that
+// blocks a partition's writers, on a partition table or on an index of the
+// tree, and it holds none on a partition table at the step boundaries it
+// reads the progress clock at. The build's writes reach a partition in three
+// kinds of step: the parent's CREATE INDEX ... ON ONLY, which builds
 // nothing; each partition's CREATE INDEX CONCURRENTLY, which scans it under
 // SHARE UPDATE EXCLUSIVE; and each ALTER INDEX ... ATTACH PARTITION, which
 // locks the partition SHARE UPDATE EXCLUSIVE and the partition's index
@@ -209,28 +230,33 @@ func (f partitionedFixture) treeIndexBuilds(t *testing.T, parent string) []index
 // created without ON ONLY, which the server builds into every partition
 // under SHARE, would hold writers back for a whole scan instead.
 //
-// What is asserted: at every point observed, no other session is granted
-// SHARE, SHARE ROW EXCLUSIVE, EXCLUSIVE, or ACCESS EXCLUSIVE, the modes that
-// conflict with a writer's ROW EXCLUSIVE, on any leaf partition table
-// (relkind 'r') of the tree. The points are every step boundary the
-// progress clock is read at (before the parent's ON ONLY index, before each
-// partition's concurrent build, in the build's session just before and just
-// after its statement, and before each attach), and the moment a
-// partition's concurrent build is stopped in its table scan, where
-// pg_stat_progress_create_index shows it scanning and the scan's own lock,
-// SHARE UPDATE EXCLUSIVE, is held.
+// What is asserted: no other session is granted SHARE, SHARE ROW EXCLUSIVE,
+// EXCLUSIVE, or ACCESS EXCLUSIVE, the modes that conflict with a writer's
+// ROW EXCLUSIVE, on any leaf partition table (relkind 'r') of the tree at
+// every step boundary the progress clock is read at (before the parent's ON
+// ONLY index, before each partition's concurrent build, in the build's
+// session just before and just after its statement, and before each
+// attach). At the moment a partition's concurrent build is stopped in its
+// table scan, where pg_stat_progress_create_index shows it scanning and the
+// scan's own lock, SHARE UPDATE EXCLUSIVE, is held, no other session holds
+// one of those modes on a partition table or on any index of the tree, and
+// an INSERT into the partition being scanned and one into another partition
+// each finish within a short lock_timeout.
 //
-// What is not asserted: locks on indexes, and locks on the partitioned
-// parent. docs/invariants.md LK-2 bounds every strong lock rather than
-// forbidding it, and its BuildPartitionedIndex paragraph names the one the
-// build takes: the attach holds ACCESS EXCLUSIVE on the partition's index,
-// which holds back new statements on that partition for the attach's brief
-// transaction under lock_timeout and statement_timeout
-// (TestAttachPartitionLocksThePartitionsIndex pins it). The parent's ON
-// ONLY index takes SHARE on the partitioned parent for its brief
-// transaction, a catalog change that scans nothing. Both are brief steps of
-// their own transactions, so neither is held while a partition is scanned.
-func TestBuildPartitionedIndexNeverHoldsAWriterBlockingLockOnAPartition(t *testing.T) {
+// What is not asserted: locks taken and released inside the brief attach and
+// ON ONLY transactions, which no sample lands in, since the clock is read
+// before each of them begins and next after it commits; locks on the
+// partitioned parent; and index locks outside the scan. docs/invariants.md
+// LK-2 bounds every strong lock rather than forbidding it, and its
+// BuildPartitionedIndex paragraph names the one the build takes: the attach
+// holds ACCESS EXCLUSIVE on the partition's index, which holds back new
+// statements on that partition for the attach's brief transaction under
+// lock_timeout and statement_timeout
+// (TestAttachPartitionLocksThePartitionsIndex pins it). The parent's ON ONLY
+// index takes SHARE on the partitioned parent for its brief transaction, a
+// catalog change that scans nothing. Both are brief steps of their own
+// transactions, so neither is held while a partition is scanned.
+func TestBuildPartitionedIndexHoldsNoWriterBlockingLockWhileAPartitionIsScanned(t *testing.T) {
 	withPartitionedServer(t, func(t *testing.T, newFixture func(t *testing.T) partitionedFixture) {
 		f := newFixture(t)
 		partitions := f.ordersByRegion(t)
@@ -241,7 +267,7 @@ func TestBuildPartitionedIndexNeverHoldsAWriterBlockingLockOnAPartition(t *testi
 		// and the test judges it once the build has returned.
 		var boundaries []lockSample
 		hook := func() bool {
-			locks, err := f.partitionTableLocks(t.Context(), "orders")
+			locks, err := f.treeLocks(t.Context(), "orders", partitionTables)
 			boundaries = append(boundaries, lockSample{point: buildPoint(), locks: locks, err: err})
 			return false
 		}
@@ -253,8 +279,20 @@ func TestBuildPartitionedIndexNeverHoldsAWriterBlockingLockOnAPartition(t *testi
 
 		gate.awaitWaiter(t)
 		builds := f.treeIndexBuilds(t, "orders")
-		stalled, err := f.partitionTableLocks(t.Context(), "orders")
+		stalled, err := f.treeLocks(t.Context(), "orders", partitionTables)
 		require.NoError(t, err)
+		stalledIndexes, err := f.treeLocks(t.Context(), "orders", treeIndexes)
+		require.NoError(t, err)
+		// One INSERT routed to the partition being scanned and one to another
+		// partition, each rolled back. Neither partition has a ready index
+		// yet, so neither evaluates the gated expression.
+		writes := map[string]error{}
+		if len(builds) == 1 {
+			scanned := builds[0].table
+			writes[scanned] = f.insertWithin(t, scanned, writerProbeLockTimeout)
+			other := otherThan(partitions, scanned)
+			writes[other] = f.insertWithin(t, other, writerProbeLockTimeout)
+		}
 		gate.release()
 
 		var got buildOutcome
@@ -271,6 +309,11 @@ func TestBuildPartitionedIndexNeverHoldsAWriterBlockingLockOnAPartition(t *testi
 		assert.Empty(t, writerBlocking(stalled), "no session may hold a writer-blocking lock on a partition while its index is scanned")
 		assert.Contains(t, modesOn(stalled, builds[0].table), "ShareUpdateExclusiveLock",
 			"the scanning build holds SHARE UPDATE EXCLUSIVE on its partition")
+		assert.Empty(t, writerBlocking(stalledIndexes), "no session may hold a writer-blocking lock on an index of the tree while a partition is scanned")
+		assert.Len(t, writes, 2, "an INSERT into the scanned partition and one into another")
+		for table, err := range writes {
+			assert.NoError(t, err, "an INSERT into %s must not wait on the build", table)
+		}
 
 		require.NoError(t, got.err)
 		f.requireCovered(t, "orders", "idx_orders_gated", partitions...)
@@ -281,15 +324,55 @@ func TestBuildPartitionedIndexNeverHoldsAWriterBlockingLockOnAPartition(t *testi
 			assert.Empty(t, writerBlocking(s.locks), "no session may hold a writer-blocking lock on a partition %s", s.point)
 			seen[s.point]++
 		}
-		assert.Equal(t, 1, seen["before the parent's ON ONLY index"])
-		assert.Equal(t, len(partitions), seen["before a partition's concurrent build"])
-		assert.Equal(t, 2*len(partitions), seen["in a partition's build session, before or after its statement"])
-		assert.Equal(t, len(partitions), seen["before a partition's attach"])
+		// The lock sampling must see every step boundary: when the build
+		// reads the progress clock at more or fewer points, update buildPoint
+		// and these counts together.
+		assert.Equal(t, 1, seen["before the parent's ON ONLY index"], samplingCoverage)
+		assert.Equal(t, len(partitions), seen["before a partition's concurrent build"], samplingCoverage)
+		assert.Equal(t, 2*len(partitions), seen["in a partition's build session, before or after its statement"], samplingCoverage)
+		assert.Equal(t, len(partitions), seen["before a partition's attach"], samplingCoverage)
 	})
 }
 
+// samplingCoverage explains a failed count of lock samples at a step
+// boundary.
+const samplingCoverage = "the lock sampling must see every step boundary; update buildPoint if the progress clock reads moved"
+
+// writerProbeLockTimeout is the lock_timeout an INSERT into a partition runs
+// under while a partition's index build is stopped in its scan.
+const writerProbeLockTimeout = 500 * time.Millisecond
+
+// insertWithin inserts one row through orders that the parent routes to the
+// partition table, orders_<region>, under lockTimeout, and rolls it back,
+// returning the INSERT's error.
+func (f partitionedFixture) insertWithin(t *testing.T, table string, lockTimeout time.Duration) error {
+	t.Helper()
+	tx, err := f.pool.Begin(t.Context())
+	require.NoError(t, err)
+	defer func() {
+		assert.NoError(t, tx.Rollback(context.WithoutCancel(t.Context())))
+	}()
+	_, err = tx.Exec(t.Context(), fmt.Sprintf(`SET LOCAL lock_timeout = '%dms'`, lockTimeout.Milliseconds()))
+	require.NoError(t, err)
+	_, err = tx.Exec(t.Context(), `
+		INSERT INTO `+pgx.Identifier{f.schema, "orders"}.Sanitize()+` (id, region, total, note)
+		VALUES (1000, $1, 1, 'probe')`,
+		strings.TrimPrefix(table, "orders_"))
+	return err
+}
+
+// otherThan returns the first of tables that is not table.
+func otherThan(tables []string, table string) string {
+	for _, other := range tables {
+		if other != table {
+			return other
+		}
+	}
+	return ""
+}
+
 // modesOn lists the modes the locks hold on table.
-func modesOn(locks []partitionTableLock, table string) []string {
+func modesOn(locks []treeLock, table string) []string {
 	var modes []string
 	for _, l := range locks {
 		if l.table == table {
