@@ -79,6 +79,7 @@ func Reasons() []Reason {
 		ReasonFastDefault,
 		ReasonBinaryCoercible,
 		ReasonSaferIdiom,
+		ReasonNoOnlineForm,
 		ReasonAppBreakingRename,
 		ReasonVolatileDefault,
 		ReasonGeneratedStored,
@@ -133,6 +134,12 @@ const (
 	// ReasonSaferIdiom: native, but the submitted form blocks; SaferSQL
 	// carries the online rewrite when one can be constructed.
 	ReasonSaferIdiom Reason = "safer-idiom"
+	// ReasonNoOnlineForm: native, the submitted form blocks, and PostgreSQL
+	// has no online form of it on this table: a drop of a partitioned table's
+	// index, which DROP INDEX CONCURRENTLY refuses. The plan reports it in
+	// place of safer-idiom or online-idiom once the partitioned-parent policy
+	// refuses the statement, so no safe form is implied where none exists.
+	ReasonNoOnlineForm Reason = "no-online-form"
 	// ReasonAppBreakingRename: PostgreSQL executes the rename as a brief
 	// metadata-only catalog flip, but it cannot land atomically across
 	// running application instances — code still referencing the old

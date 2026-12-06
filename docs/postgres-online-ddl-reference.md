@@ -572,6 +572,21 @@ live traffic to protect, so the build is reclassified
 [`metadata-only`](#metadata-only) and runs as written — the greenfield create
 path does not substitute `CONCURRENTLY`.
 
+### `no-online-form`
+
+| Verdict | Lock | Scan / rewrite | Dry-run exit |
+|---|---|---|---|
+| refused `unsupported-partitioned-parent` — runs as written only under `--accept-blocking` | brief `ACCESS EXCLUSIVE` on the partitioned parent and every partition | none | 2 |
+
+The statement blocks as written, and PostgreSQL has no online form of it on
+this table, so pg-sprite offers none. Today this is a drop of a partitioned
+table's index: `DROP INDEX CONCURRENTLY` refuses that index, so the plan
+reports `no-online-form` on the decision in place of
+[`safer-idiom`](#safer-idiom) or [`online-idiom`](#online-idiom), with no
+`safer_sql`, and the statement's `refusal_cause` is
+`parent-concurrent-index-drop`. The plain `DROP INDEX` runs only when the run
+accepts the blocking lock ([lock-budgeted passthrough](lock-budgeted-passthrough.md)).
+
 ### `app-breaking-rename`
 
 | Verdict | Lock | Scan / rewrite | Dry-run exit |
