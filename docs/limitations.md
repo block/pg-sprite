@@ -120,8 +120,8 @@ per-operation status.
   sequence type is compared, because changing the column's type never
   retypes its sequence: `diff` refuses a serial whose sequence would keep
   another type than the file's (`serial-sequence-type`). For a wider type it
-  names the schema-qualified `ALTER SEQUENCE ... AS` to run first, after
-  which the next plan retypes the column; for a narrower one it names the
+  says the column's retype follows the sequence's and ends in the
+  schema-qualified `ALTER SEQUENCE ... AS` to run, then plan again; for a narrower one it names the
   serial type that keeps the live sequence, since narrowing fails once the
   sequence has passed the narrower maximum. When only the sequence was
   widened, it also names the `ALTER SEQUENCE ... AS` that narrows it back.
