@@ -37,7 +37,9 @@ const (
 	// attachIndexFound: the table already had a matching index, or key
 	// constraint, that the attach will take.
 	attachIndexFound attachIndexAction = "found"
-	// attachIndexBuilt: the step built the index concurrently.
+	// attachIndexBuilt: the step built the index concurrently; on a
+	// partitioned table, it built or finished the partitioned index, each
+	// leaf's index built concurrently.
 	attachIndexBuilt attachIndexAction = "built"
 	// attachIndexKeyed: the leaf key step gave the table the key
 	// constraint, building its index when the table had none.

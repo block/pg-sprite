@@ -37,8 +37,8 @@ var (
 	// partition or inheritance child of another table, or does not have the
 	// parent's columns by name, type, and collation; or when the parent's
 	// DEFAULT partition, or a partition below it, is neither a plain nor a
-	// partitioned table, which the flow cannot prove online. Every one of
-	// these is read before anything is changed.
+	// partitioned table, whose rows the flow cannot prove online. Every one
+	// of these is read before anything is changed.
 	ErrAttachPartitionTable = errors.New("the table to attach is not a standalone plain or partitioned table with the parent's columns")
 	// ErrAttachPartitionDefaultWindow is returned, before anything is
 	// added, when the parent has a DEFAULT partition and the caller did
@@ -55,10 +55,14 @@ type AttachPartitionOptions struct {
 	// Attach bounds the brief transaction that runs the ATTACH.
 	Attach Budget
 	// Validate bounds each validation of a proof, CHECK, NOT NULL helper,
-	// or foreign key.
+	// or foreign key. From PostgreSQL 18 a partitioned table's foreign key
+	// is validated in one statement across its whole tree, so Overall
+	// bounds the tree's validation, not each partition's.
 	Validate ValidateBudget
 	// Index bounds each concurrent build of one of the parent's indexes on
-	// the table.
+	// the table. On a partitioned table it bounds each leaf's build inside
+	// each parent index's partitioned build, so the step can take up to
+	// leaves times indexes times the budget.
 	Index ConcurrentBudget
 	// HolderWait is the longest each of these waits outside the lock queue,
 	// while a reader or writer holds a table it locks, before it requests
@@ -117,12 +121,13 @@ const (
 // AttachPartitionStep is what the flow did for one thing the attach needs.
 type AttachPartitionStep struct {
 	Kind AttachPartitionStepKind `json:"kind"`
-	// Name is the parent's index, constraint, or column, or the proof
-	// CHECK's name.
+	// Name is the parent's index, constraint, or column, the proof CHECK's
+	// name, or, for the table step, the table's name.
 	Name string `json:"name"`
 	// Action is what the step did: found, added, validated, built, keyed,
-	// or set-not-null; for a proof, dropped when the run took it off
-	// outside the ATTACH's own transaction.
+	// or set-not-null; for the table step, created or found; for a proof,
+	// dropped when the run took it off outside the ATTACH's own
+	// transaction.
 	Action string `json:"action"`
 }
 
@@ -199,7 +204,7 @@ type AttachPartitionReport struct {
 // A pool smaller than a concurrent index build needs is refused with
 // ErrPoolTooSmall before the lock is taken.
 func AttachPartitionOnline(ctx context.Context, cfg dbconn.Config, pool *pgxpool.Pool, pt preflight.PreflightedTable, sql string, o AttachPartitionOptions) (AttachPartitionReport, error) {
-	return attachPartitionAt(ctx, cfg, pool, pt, sql, o, nil, 0)
+	return attachPartitionWith(ctx, cfg, pool, pt, sql, false, o, nil, 0)
 }
 
 // AttachPartitionOnlineAsStep is AttachPartitionOnline reported to the run
@@ -214,10 +219,13 @@ func AttachPartitionOnlineAsStep(ctx context.Context, cfg dbconn.Config, pool *p
 	if err := at.validate(); err != nil {
 		return AttachPartitionReport{}, err
 	}
-	return attachPartitionAt(ctx, cfg, pool, pt, sql, o, at.Tracker, at.Step)
+	return attachPartitionWith(ctx, cfg, pool, pt, sql, false, o, at.Tracker, at.Step)
 }
 
-func attachPartitionAt(ctx context.Context, cfg dbconn.Config, pool *pgxpool.Pool, pt preflight.PreflightedTable, sql string, o AttachPartitionOptions, tracker *progress.Tracker, runStep int) (AttachPartitionReport, error) {
+// attachPartitionWith runs the online attach of the ATTACH sql, first
+// creating the table it attaches when create is set (see
+// CreatePartitionOnline).
+func attachPartitionWith(ctx context.Context, cfg dbconn.Config, pool *pgxpool.Pool, pt preflight.PreflightedTable, sql string, create bool, o AttachPartitionOptions, tracker *progress.Tracker, runStep int) (AttachPartitionReport, error) {
 	rep := AttachPartitionReport{ParentSchema: pt.Schema(), Parent: pt.Table()}
 	if err := o.validate(); err != nil {
 		return rep, err
@@ -237,7 +245,7 @@ func attachPartitionAt(ctx context.Context, cfg dbconn.Config, pool *pgxpool.Poo
 	ran := false
 	err = runUnderParentLock(ctx, cfg, pool, pt.Schema(), pt.Table(), "the online attach", func(lockedCtx context.Context) error {
 		ran = true
-		f := attachPartitionFlow{pool: pool, st: st, attach: attach, searchPath: AttemptSearchPath(pt.Schema(), nil), opts: o, tracker: tracker, runStep: runStep, rep: &rep}
+		f := attachPartitionFlow{pool: pool, st: st, attach: attach, create: create, searchPath: AttemptSearchPath(pt.Schema(), nil), opts: o, tracker: tracker, runStep: runStep, rep: &rep}
 		return f.run(lockedCtx)
 	})
 	if !ran {
@@ -304,9 +312,11 @@ func admitAttachPartition(sql string, pt preflight.PreflightedTable) (statement.
 // attachPartitionFlow is one run of the online attach under the parent's
 // advisory lock.
 type attachPartitionFlow struct {
-	pool       *pgxpool.Pool
-	st         statement.Statement
-	attach     statement.AttachPartition
+	pool   *pgxpool.Pool
+	st     statement.Statement
+	attach statement.AttachPartition
+	// create is set when the run first creates the table it attaches.
+	create     bool
 	searchPath []string
 	opts       AttachPartitionOptions
 	tracker    *progress.Tracker
@@ -322,6 +332,11 @@ type attachResolved struct {
 }
 
 func (f attachPartitionFlow) run(ctx context.Context) error {
+	if f.create {
+		if err := f.createTable(ctx); err != nil {
+			return err
+		}
+	}
 	table, target, err := f.resolveTarget(ctx)
 	// The report takes the table's names before the error is checked: a
 	// bound resolveTarget cannot prove comes back with the table resolved,
@@ -352,17 +367,30 @@ func (f attachPartitionFlow) resolveTarget(ctx context.Context) (attachTable, at
 	if err != nil {
 		return attachTable{}, attachPartitionTarget{}, err
 	}
-	table := attachTable{oid: r.table.oid, schema: r.table.schema, name: r.table.name, partitioned: r.table.relkind == "p"}
-	check, exclusion, err := deriveAttachBoundCheck(ctx, briefTx{pool: f.pool}, r.parentOID, f.attach.Bound)
+	table, bound, deflt, err := deriveAttachBoundProofs(ctx, briefTx{pool: f.pool}, r, f.attach.Bound)
 	if err != nil {
 		return table, attachPartitionTarget{}, err
 	}
-	target := attachPartitionTarget{st: f.st, searchPath: f.searchPath, parentOID: r.parentOID,
-		bound: table.proof(attachProofBound, check, ""), partitioned: table.partitioned}
-	if r.deflt.oid != 0 {
-		target.deflt = attachProof{kind: attachProofDefault, tableOID: r.deflt.oid, schema: r.deflt.schema, table: r.deflt.name, expr: exclusion}
+	return table, attachPartitionTarget{st: f.st, searchPath: f.searchPath, parentOID: r.parentOID,
+		bound: bound, partitioned: table.partitioned, deflt: deflt, empty: f.create}, nil
+}
+
+// deriveAttachBoundProofs derives the proofs of the bound for the resolved
+// tables: the table's CHECK implying the bound and, when the parent has a
+// DEFAULT partition, that partition's CHECK excluding it (otherwise the zero
+// proof). The flow and the leftovers list both take their proofs from it, so
+// the list names exactly the CHECKs a run adds.
+func deriveAttachBoundProofs(ctx context.Context, tx briefTx, r attachResolved, b statement.PartitionBound) (attachTable, attachProof, attachProof, error) {
+	table := attachTable{oid: r.table.oid, schema: r.table.schema, name: r.table.name, partitioned: r.table.relkind == "p"}
+	check, exclusion, err := deriveAttachBoundCheck(ctx, tx, r.parentOID, b)
+	if err != nil {
+		return table, attachProof{}, attachProof{}, err
 	}
-	return table, target, nil
+	var deflt attachProof
+	if r.deflt.oid != 0 {
+		deflt = attachProof{kind: attachProofDefault, tableOID: r.deflt.oid, schema: r.deflt.schema, table: r.deflt.name, expr: exclusion}
+	}
+	return table, table.proof(attachProofBound, check, ""), deflt, nil
 }
 
 // readMembership reads the parents of the table the attach resolved.
@@ -384,11 +412,20 @@ func (f attachPartitionFlow) refusePrepare(m attachMembership, table attachTable
 	if m.isPartition || len(m.parents) > 0 {
 		return fmt.Errorf("%w: %s is a partition or inheritance child of table %v", ErrAttachPartitionTable, table.qualified(), m.parents)
 	}
-	if target.hasDefault() && !f.opts.AcceptDefaultWriteWindow {
-		return fmt.Errorf("%w: %s; until the attach commits, writes it receives inside the new bound would fail",
-			ErrAttachPartitionDefaultWindow, target.deflt.qualified())
+	if target.hasDefault() {
+		return f.refuseDefaultWindow(target.deflt.qualified())
 	}
 	return nil
+}
+
+// refuseDefaultWindow refuses the DEFAULT partition named deflt unless the
+// caller accepted its write window.
+func (f attachPartitionFlow) refuseDefaultWindow(deflt string) error {
+	if f.opts.AcceptDefaultWriteWindow {
+		return nil
+	}
+	return fmt.Errorf("%w: %s; until the attach commits, writes it receives inside the new bound would fail",
+		ErrAttachPartitionDefaultWindow, deflt)
 }
 
 // attachTarget prepares the table and the DEFAULT partition unless the
@@ -430,26 +467,16 @@ func attachProofStepKind(p attachProof) AttachPartitionStepKind {
 // the attempt's search_path, and the parent's DEFAULT partition, and refuses
 // a table that is not a plain or partitioned table with the parent's
 // columns, a partitioned one whose tree requireAttachTableTree refuses, and
-// a DEFAULT partition whose tree requireAttachDefaultTree refuses.
+// a DEFAULT partition whose rows the exclusion proof cannot prove
+// (requireAttachDefaultTree).
 func (f attachPartitionFlow) resolve(ctx context.Context) (attachResolved, error) {
 	var r attachResolved
 	err := briefTx{pool: f.pool}.run(ctx, "resolve the tables of the attach", f.searchPath, false, func(ctx context.Context, tx pgx.Tx) error {
-		parentOID, err := resolveAttachName(ctx, tx, f.attach.ParentSchema, f.attach.Parent)
+		parent, err := f.resolveParent(ctx, tx)
 		if err != nil {
 			return err
 		}
-		if parentOID == 0 {
-			return fmt.Errorf("%w: %s does not exist", ErrNotPartitionedTable, qualifiedName(f.attach.ParentSchema, f.attach.Parent))
-		}
-		parent, found, err := relationByOID(ctx, tx, parentOID)
-		if err != nil {
-			return err
-		}
-		if !found || parent.relkind != "p" {
-			return fmt.Errorf("%w: %s is not a partitioned table when the catalog is read under the table lock",
-				ErrNotPartitionedTable, qualifiedName(f.attach.ParentSchema, f.attach.Parent))
-		}
-		r.parentOID = parentOID
+		r.parentOID = parent.oid
 		tableOID, err := resolveAttachName(ctx, tx, f.attach.Schema, f.attach.Name)
 		if err != nil {
 			return err
@@ -458,6 +485,7 @@ func (f attachPartitionFlow) resolve(ctx context.Context) (attachResolved, error
 		if tableOID == 0 {
 			return fmt.Errorf("%w: %s does not exist", ErrAttachPartitionTable, spelled)
 		}
+		var found bool
 		if r.table, found, err = relationByOID(ctx, tx, tableOID); err != nil {
 			return err
 		}
@@ -469,27 +497,58 @@ func (f attachPartitionFlow) resolve(ctx context.Context) (attachResolved, error
 				return err
 			}
 		}
-		if err := requireAttachColumns(ctx, tx, parentOID, r.table); err != nil {
+		if err := requireAttachColumns(ctx, tx, parent.oid, r.table); err != nil {
 			return err
 		}
-		var defaultOID uint32
-		if err := tx.QueryRow(ctx, attachDefaultPartitionSQL, parentOID).Scan(&defaultOID); err != nil {
-			return fmt.Errorf("read the DEFAULT partition of %s: %w", qualifiedName(parent.schema, parent.name), err)
-		}
-		if defaultOID != 0 {
-			if r.deflt, found, err = relationByOID(ctx, tx, defaultOID); err != nil {
-				return err
-			}
-			if !found {
-				return fmt.Errorf("%w: ST-7: the DEFAULT partition %d of %s vanished", ErrInvariantViolation, defaultOID, qualifiedName(parent.schema, parent.name))
-			}
-			if err := requireAttachDefaultTree(ctx, tx, r.deflt.oid, qualifiedName(r.deflt.schema, r.deflt.name)); err != nil {
-				return err
-			}
-		}
-		return nil
+		r.deflt, err = resolveAttachDefault(ctx, tx, parent)
+		return err
 	})
 	return r, err
+}
+
+// resolveParent resolves the parent as the statement spells it and refuses
+// one that is not a partitioned table.
+func (f attachPartitionFlow) resolveParent(ctx context.Context, tx pgx.Tx) (relationFacts, error) {
+	parentOID, err := resolveAttachName(ctx, tx, f.attach.ParentSchema, f.attach.Parent)
+	if err != nil {
+		return relationFacts{}, err
+	}
+	if parentOID == 0 {
+		return relationFacts{}, fmt.Errorf("%w: %s does not exist", ErrNotPartitionedTable, qualifiedName(f.attach.ParentSchema, f.attach.Parent))
+	}
+	parent, found, err := relationByOID(ctx, tx, parentOID)
+	if err != nil {
+		return relationFacts{}, err
+	}
+	if !found || parent.relkind != "p" {
+		return relationFacts{}, fmt.Errorf("%w: %s is not a partitioned table when the catalog is read under the table lock",
+			ErrNotPartitionedTable, qualifiedName(f.attach.ParentSchema, f.attach.Parent))
+	}
+	return parent, nil
+}
+
+// resolveAttachDefault resolves the parent's DEFAULT partition, the zero
+// value for none, and refuses one whose rows the exclusion proof cannot prove
+// (requireAttachDefaultTree).
+func resolveAttachDefault(ctx context.Context, tx pgx.Tx, parent relationFacts) (relationFacts, error) {
+	var defaultOID uint32
+	if err := tx.QueryRow(ctx, attachDefaultPartitionSQL, parent.oid).Scan(&defaultOID); err != nil {
+		return relationFacts{}, fmt.Errorf("read the DEFAULT partition of %s: %w", qualifiedName(parent.schema, parent.name), err)
+	}
+	if defaultOID == 0 {
+		return relationFacts{}, nil
+	}
+	deflt, found, err := relationByOID(ctx, tx, defaultOID)
+	if err != nil {
+		return relationFacts{}, err
+	}
+	if !found {
+		return relationFacts{}, fmt.Errorf("%w: ST-7: the DEFAULT partition %d of %s vanished", ErrInvariantViolation, defaultOID, qualifiedName(parent.schema, parent.name))
+	}
+	if err := requireAttachDefaultTree(ctx, tx, deflt.oid, qualifiedName(deflt.schema, deflt.name)); err != nil {
+		return relationFacts{}, err
+	}
+	return deflt, nil
 }
 
 // requireAttachDefaultTree refuses a DEFAULT partition whose rows the
@@ -510,13 +569,23 @@ func requireAttachDefaultTree(ctx context.Context, q querier, defaultOID uint32,
 		ErrAttachPartitionTable, rel, spelled, relkind)
 }
 
-// attachDefaultTreeKindSQL finds, in the DEFAULT partition's tree, which
-// lists the DEFAULT partition itself and every partition below it at any
-// level, a relation that is neither a plain nor a partitioned table, in
-// name order. Every relation, operator, and function is
-// pg_catalog-qualified (CO-9).
-const attachDefaultTreeKindSQL = `SELECT c.oid::pg_catalog.regclass::pg_catalog.text, c.relkind::pg_catalog.text
-	  FROM pg_catalog.pg_partition_tree($1::pg_catalog.oid::pg_catalog.regclass) t
+// attachDefaultTreeKindSQL finds, in the DEFAULT partition's tree, the
+// DEFAULT partition itself and every partition below it at any level, a
+// relation that is neither a plain nor a partitioned table, in name order.
+// It walks pg_inherits rather than calling pg_partition_tree, which takes
+// ACCESS SHARE on every partition it lists, so the dry run and the run's
+// first read do not queue behind a session waiting on a leaf; under the
+// ATTACH's locks the tree is already held. Every relation, operator, and
+// function is pg_catalog-qualified (CO-9).
+const attachDefaultTreeKindSQL = `WITH RECURSIVE tree(relid) AS (
+	    SELECT $1::pg_catalog.oid
+	    UNION ALL
+	    SELECT i.inhrelid
+	      FROM pg_catalog.pg_inherits i
+	      JOIN tree ON i.inhparent OPERATOR(pg_catalog.=) tree.relid
+	)
+	SELECT c.oid::pg_catalog.regclass::pg_catalog.text, c.relkind::pg_catalog.text
+	  FROM tree t
 	  JOIN pg_catalog.pg_class c ON c.oid OPERATOR(pg_catalog.=) t.relid
 	 WHERE c.relkind::pg_catalog.text NOT IN ('r', 'p')
 	 ORDER BY 1

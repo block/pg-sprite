@@ -114,7 +114,7 @@ func TestPartitionedFailureVerdictsNameAHiddenLockSession(t *testing.T) {
 		v    verdict.Verdict
 	}{
 		{"index", partitionedIndexFailureVerdict(st, hidden)},
-		{"key", partitionedKeyFailureVerdict(st, hidden)},
+		{"key", partitionedKeyFailureVerdict(st, hidden, 0)},
 		{"foreign key", partitionedForeignKeyFailureVerdict(st, hidden)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

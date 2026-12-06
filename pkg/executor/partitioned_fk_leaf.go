@@ -39,9 +39,15 @@ type partitionedFKSpec struct {
 	refSchema  string
 	refTable   string
 	refColumns []string
-	match      string
-	onUpdate   string
-	onDelete   string
+	// refPrimaryKey is set when the statement named no referenced columns
+	// and refColumns were read from the referenced table's primary key.
+	// Every statement is then rendered without a referenced column list, so
+	// the server takes the primary key's index, as it does for the
+	// operator's statement.
+	refPrimaryKey bool
+	match         string
+	onUpdate      string
+	onDelete      string
 	// deleteSetColumns is the column list of an ON DELETE SET NULL or SET
 	// DEFAULT, a subset of columns; empty when there is none.
 	deleteSetColumns  []string
@@ -111,12 +117,27 @@ func fkActionClause(code string) (string, bool) {
 	}
 }
 
-// validate refuses a spec the step cannot act on.
+// validate refuses a spec the step cannot act on: one validateRequested
+// refuses, or one whose referenced columns were never resolved.
 func (s partitionedFKSpec) validate() error {
+	if len(s.refColumns) == 0 {
+		return fmt.Errorf("%w: foreign key %s names no referenced columns, which the build resolves to the primary key's before any step",
+			ErrInvariantViolation, s.name)
+	}
+	return s.validateRequested()
+}
+
+// validateRequested refuses a requested spec the build cannot act on. An
+// empty referenced column list is taken: it references the primary key,
+// whose columns resolveFKTarget reads under the build's lock.
+func (s partitionedFKSpec) validateRequested() error {
 	if s.name == "" {
 		return fmt.Errorf("%w: the foreign key has no name", ErrInvariantViolation)
 	}
-	if len(s.columns) == 0 || len(s.columns) != len(s.refColumns) {
+	if len(s.columns) == 0 {
+		return fmt.Errorf("%w: foreign key %s has no columns", ErrInvariantViolation, s.name)
+	}
+	if len(s.refColumns) > 0 && len(s.columns) != len(s.refColumns) {
 		return fmt.Errorf("%w: foreign key %s has %d columns referencing %d",
 			ErrInvariantViolation, s.name, len(s.columns), len(s.refColumns))
 	}
@@ -183,10 +204,7 @@ func (s partitionedFKSpec) validateCodes() error {
 func (s partitionedFKSpec) clause() string {
 	match, _ := fkMatchClause(s.match)
 	onUpdate, _ := fkActionClause(s.onUpdate)
-	onDelete, _ := fkActionClause(s.onDelete)
-	if len(s.deleteSetColumns) > 0 {
-		onDelete += " (" + quotedColumns(s.deleteSetColumns) + ")"
-	}
+	onDelete := s.onDeleteClause()
 	deferrable := "NOT DEFERRABLE"
 	if s.deferrable {
 		deferrable = "DEFERRABLE"
@@ -195,9 +213,23 @@ func (s partitionedFKSpec) clause() string {
 	if s.initiallyDeferred {
 		initially = "INITIALLY DEFERRED"
 	}
+	refColumns := " (" + quotedColumns(s.refColumns) + ") "
+	if s.refPrimaryKey {
+		refColumns = " "
+	}
 	return "FOREIGN KEY (" + quotedColumns(s.columns) + ") REFERENCES " +
-		pgx.Identifier{s.refSchema, s.refTable}.Sanitize() + " (" + quotedColumns(s.refColumns) + ") " +
+		pgx.Identifier{s.refSchema, s.refTable}.Sanitize() + refColumns +
 		match + " ON UPDATE " + onUpdate + " ON DELETE " + onDelete + " " + deferrable + " " + initially
+}
+
+// onDeleteClause renders the foreign key's ON DELETE action with its column
+// list, as ALTER TABLE spells it after ON DELETE.
+func (s partitionedFKSpec) onDeleteClause() string {
+	onDelete, _ := fkActionClause(s.onDelete)
+	if len(s.deleteSetColumns) > 0 {
+		onDelete += " (" + quotedColumns(s.deleteSetColumns) + ")"
+	}
+	return onDelete
 }
 
 // quotedColumns joins column names, each quoted.
@@ -221,6 +253,9 @@ const (
 	// leafFKAdded: the step added the foreign key NOT VALID, then validated
 	// it.
 	leafFKAdded leafFKAction = "added"
+	// leafFKAdopted: a sub-partitioned partition's ADD FOREIGN KEY adopted
+	// the foreign keys of the partitions under it.
+	leafFKAdopted leafFKAction = "adopted"
 )
 
 // leafFKResult is the leaf's foreign key once the step is done.
@@ -352,7 +387,10 @@ func leafFKValidateSQL(node partitionNode, constraint string) string {
 // name and adopted by nothing; the definition includes the referenced
 // table's OID, so a name that resolves to another table rolls the ADD back.
 // A rerun after an unknown commit outcome finds the foreign key and
-// validates it.
+// validates it. On a partitioned table an ATTACH PARTITION will attach, the
+// server's ADD recurses and takes SHARE ROW EXCLUSIVE on every partition
+// below it too, each wait bounded by lock_timeout, so the transaction holds
+// the whole tree until it commits.
 func addLeafForeignKey(ctx context.Context, tx briefTx, fk resolvedFK, node partitionNode, name, addSQL string) (leafFKPlan, bool, error) {
 	var plan leafFKPlan
 	added := false

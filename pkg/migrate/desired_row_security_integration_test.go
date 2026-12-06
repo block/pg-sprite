@@ -212,3 +212,48 @@ func TestRunDesiredWithRowSecurityChecksTheAcknowledgedTableOnAConvergedFile(t *
 		})
 	}
 }
+
+// A table with row security has a foreign key into another schema, and the
+// operator lists that schema for the file's foreign keys. A run that adds a
+// column plans the table's change with the key admitted, runs it under the
+// same list, and converges: the key is not refused partway through as a
+// reference into a schema the operator did not list.
+func TestRunDesiredWithRowSecurityKeepsAForeignKeyIntoAnotherSchema(t *testing.T) {
+	pool, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: testutil.StartPostgres(t)})
+	require.NoError(t, err)
+	t.Cleanup(pool.Close)
+	schema := testutil.NewSchema(t, pool)
+	auth := testutil.NewSchema(t, pool)
+	_, err = pool.Exec(t.Context(), fmt.Sprintf(`
+		CREATE TABLE %[2]s.users (id uuid PRIMARY KEY);
+		CREATE TABLE %[1]s.todos (
+			id bigint PRIMARY KEY,
+			user_id uuid NOT NULL REFERENCES %[2]s.users (id) ON DELETE CASCADE
+		);
+		ALTER TABLE %[1]s.todos ENABLE ROW LEVEL SECURITY;
+		CREATE POLICY own_todos ON %[1]s.todos USING (user_id IS NOT NULL)`, schema, auth))
+	require.NoError(t, err)
+	desired := parseRowSecurity(t, fmt.Sprintf(`
+CREATE TABLE todos (
+    id bigint PRIMARY KEY,
+    user_id uuid NOT NULL REFERENCES %s.users (id) ON DELETE CASCADE,
+    task text
+);
+ALTER TABLE todos ENABLE ROW LEVEL SECURITY;
+CREATE POLICY own_todos ON todos USING (user_id IS NOT NULL);`, auth)).WithForeignKeySchemas(auth)
+
+	planned, err := diffplan.PlanWithRowSecurity(t.Context(), pool, schema, desired)
+	require.NoError(t, err)
+	require.Len(t, planned.Statements, 1)
+	assert.Equal(t, fmt.Sprintf("ALTER TABLE %s.todos ADD COLUMN task text", schema), planned.Statements[0].SQL)
+
+	req := migrate.RowSecurityRequest{Schema: schema, Desired: desired, ExpectedFingerprint: planned.Fingerprint}
+	res, err := migrate.RunDesiredWithRowSecurity(t.Context(), pool, req, runOptions())
+	require.NoError(t, err)
+	assert.Equal(t, verdict.OutcomeExecuted, res.Outcome, res.Detail)
+	assert.Equal(t, &migrate.Convergence{Status: migrate.ConvergenceVerified}, res.Convergence)
+	var hasTask bool
+	require.NoError(t, pool.QueryRow(t.Context(), `SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute
+		WHERE attrelid = $1::regclass AND attname = 'task' AND NOT attisdropped)`, schema+".todos").Scan(&hasTask))
+	assert.True(t, hasTask)
+}

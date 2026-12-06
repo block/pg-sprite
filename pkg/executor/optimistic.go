@@ -113,7 +113,8 @@ type RetryPolicy struct {
 	// attempts run as they would without the wait. A holder still there
 	// when the wait runs out ends the step with a *LingeringHolderError
 	// before any attempt, so no reader or writer queues behind it; the
-	// step runs again unchanged once that transaction ends. Native and sequence steps,
+	// step runs again unchanged once no transaction holds a conflicting
+	// lock on the table. Native and sequence steps,
 	// table drops, and create steps that declare a foreign key wait. An
 	// index rename, a concurrent partition detach, and an enum value add
 	// take no lock a reader or writer conflicts with, so they never wait.

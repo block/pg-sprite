@@ -58,8 +58,8 @@ func TestVerdictNamesTheLingeringHolder(t *testing.T) {
 		v := WithServerError(failureVerdict(st, err, executor.SequenceReport{}, false), err)
 		assert.Equal(t, wantLockHolder, v.LockHolder)
 		assert.Equal(t, "sequence step 1 of 4 failed; no earlier steps had committed — Code names the outcome and any state the failed step itself left; "+
-			`backend 4123 (idle in transaction, transaction open for 1m2s, application "reporting", query started 1m1s ago) held a lock on billing.invoices `+
-			"for the whole 20s the step waited, so the step did not request its lock and no reader or writer queued behind it", v.Detail,
+			`backend 4123 (idle in transaction, transaction open for 1m2s, application "reporting", query started 1m1s ago) `+
+			"held a lock on billing.invoices at every read of the 20s the step waited, the last read included, so the step did not request its lock and no reader or writer queued behind it", v.Detail,
 			"the text verdict names the holder too")
 	})
 
@@ -86,8 +86,18 @@ func TestVerdictNamesTheLingeringHolder(t *testing.T) {
 		assert.Equal(t, string(executor.CodeBudgetLockExceeded), v.Code)
 		assert.Equal(t, wantLockHolder, v.LockHolder)
 		assert.Equal(t, "the step was not attempted: "+lingeringReader().Error()+
-			"; it runs unchanged once that transaction ends; Code names the outcome", v.Detail,
+			"; it runs unchanged once no transaction holds a conflicting lock on the table; Code names the outcome", v.Detail,
 			"the text verdict names the session lock_holder names")
+	})
+
+	t.Run("the end of a chain of overlapping readers is marked overlapped", func(t *testing.T) {
+		chain := lingeringReader()
+		chain.Overlapped = true
+		v, refused := execRefusal(st, chain, false, false, false)
+		require.True(t, refused)
+		require.NotNil(t, v.LockHolder)
+		assert.True(t, v.LockHolder.Overlapped)
+		assert.False(t, wantLockHolder.Overlapped, "a single holder carries no overlapped key")
 	})
 
 	t.Run("a failure without a holder names none", func(t *testing.T) {

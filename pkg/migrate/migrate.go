@@ -290,6 +290,16 @@ func (o Options) retry() executor.RetryPolicy {
 // Options.AllowDestructive names its table; an acknowledged run's verdict
 // carries AllowedDestructive.
 //
+// The plain DROP INDEX of an invalid index of a partitioned table, the
+// leftover of an unfinished partitioned index build, runs as the proven
+// drop of that leftover ([RunsUnfinishedPartitionedIndexDrop]): under the
+// destructive acknowledgement and no other, it drops the index only once
+// the table's advisory lock is free, no index build runs on the tree, and
+// the index, read again by OID under the tree's ACCESS EXCLUSIVE lock, is
+// still invalid, and commits as [verdict.OutcomeExecuted]. Another session
+// holding the table's lock, a build in flight, and drift are failed
+// verdicts with their codes, and nothing is dropped.
+//
 // A bare table name resolves on the pool's own search_path, so two pools
 // with different paths can address different tables from the same
 // statement text. Run's own catalog reads — the resolve, the kind of an
@@ -351,6 +361,13 @@ func runStatement(ctx context.Context, pool *pgxpool.Pool, st statement.Statemen
 		}
 		return gated, nil
 	}
+	if RunsUnfinishedPartitionedIndexDrop(st) {
+		if adopts != nil || validates != nil || dropped != nil || renames != nil {
+			return verdict.Verdict{}, fmt.Errorf("%w: the drop of an unfinished partitioned index build's leftover carries no adoption, validation, drop, or rename check",
+				executor.ErrInvariantViolation)
+		}
+		return runUnfinishedPartitionedIndexDrop(ctx, pool, st, opts, step)
+	}
 	if st.Kind() == statement.KindRenameIndex {
 		if adopts != nil || validates != nil || dropped != nil {
 			return verdict.Verdict{}, fmt.Errorf("%w: an index rename carries no adoption, validation, or drop check", executor.ErrInvariantViolation)
@@ -366,6 +383,11 @@ func runStatement(ctx context.Context, pool *pgxpool.Pool, st statement.Statemen
 	}
 	if st.Kind() == statement.KindCreateEnumType {
 		return createEnumType(ctx, pool, st, opts, step, logger)
+	}
+	if st.Kind() == statement.KindCreateTable {
+		// Past the gate, a CREATE TABLE is the PARTITION OF the online
+		// create of a partition takes.
+		return onlineCreatePartition(ctx, pool, st, opts, step, logger)
 	}
 	st, err = resolveTarget(ctx, pool, st, logger)
 	if err != nil {
@@ -450,7 +472,7 @@ func runStatement(ctx context.Context, pool *pgxpool.Pool, st statement.Statemen
 	// it, and the closed route acts on nothing. copyAndSwap keeps its own
 	// gate for callers that reach it directly.
 	if refusesClosedCopySwap(rs, resumes, opts) {
-		return copySwapNotEnabledVerdict(st), nil
+		return closedCopySwapVerdict(st, rs, resumes, opts), nil
 	}
 	if resumes {
 		if v, refused, err := refuseOtherModeRun(st, stopped, opts); refused || err != nil {
@@ -809,6 +831,7 @@ func execute(ctx context.Context, pool *pgxpool.Pool, st statement.Statement,
 			opts.Budget.Brief.LockTimeout, opts.Budget.Brief.StatementTimeout)
 	}
 	describeDetach(&v, rep, opts.Budget.Brief)
+	describeParentTablespace(&v, plan)
 	v.StatisticsRefresh = refreshRetypedStatistics(ctx, pool, pt, st, opts.Budget.Brief, logger)
 	v.Detail += statisticsDetail(v.StatisticsRefresh)
 	return v, nil

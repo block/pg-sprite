@@ -9,6 +9,7 @@ import (
 
 	"github.com/block/pg-sprite/pkg/dbconn"
 	"github.com/block/pg-sprite/pkg/preflight"
+	"github.com/block/pg-sprite/pkg/statement"
 )
 
 // The online attach's admission runs before any connection is used, so
@@ -28,6 +29,20 @@ func TestAttachPartitionOnlineRefusesAStatementThatIsNotAnAttach(t *testing.T) {
 	err := attachAdmissionRefusal(t, `ALTER TABLE app.orders DETACH PARTITION app.orders_2027`)
 	assert.ErrorIs(t, err, ErrAttachPartitionUnsupportedShape)
 	assert.Equal(t, CodeAttachPartitionUnsupportedShape, OutcomeCode(err))
+}
+
+// A CREATE TABLE ... PARTITION OF with a clause the online create does not
+// carry, here a storage parameter, is refused before any connection is used,
+// with the attach's permanent shape code: running it again refuses it again.
+func TestCreatePartitionOnlineRefusesAStorageParameterWithAPermanentCode(t *testing.T) {
+	_, err := CreatePartitionOnline(t.Context(), dbconn.Config{}, nil, preflight.PreflightedTable{}, `CREATE TABLE app.events_2027
+		PARTITION OF app.events
+		FOR VALUES FROM ('2027-01-01') TO ('2028-01-01')
+		WITH (fillfactor = 70)`, attachFlowOptions)
+	require.ErrorIs(t, err, statement.ErrCreatePartitionShape)
+	assert.ErrorIs(t, err, ErrAttachPartitionUnsupportedShape)
+	assert.Equal(t, CodeAttachPartitionUnsupportedShape, OutcomeCode(err))
+	assert.True(t, OutcomeCode(err).Permanent())
 }
 
 // The parent must be schema-qualified: the run's search_path is derived

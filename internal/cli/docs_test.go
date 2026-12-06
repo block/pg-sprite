@@ -77,7 +77,7 @@ func TestCLIOutputExamplesMatchPipelineOutput(t *testing.T) {
 	raw, err := os.ReadFile(cliOutputExamplesDoc)
 	require.NoError(t, err)
 	blocks := regexp.MustCompile("(?s)```console\n\\$ pg-sprite [^\n]*--json\n(.*?)```").FindAllStringSubmatch(string(raw), -1)
-	require.Len(t, blocks, 25, "the doc publishes twenty-five captured --json outputs")
+	require.Len(t, blocks, 26, "the doc publishes twenty-six captured --json outputs")
 
 	// A live plan proves the added column against the server; a nullable
 	// column with no default is added in place, so the plan marks it
@@ -116,7 +116,7 @@ func TestCLIOutputExamplesMatchPipelineOutput(t *testing.T) {
 	// detail is the migrate package's rendering of a mid-sequence failure.
 	failedSequence := verdict.Verdict{
 		Outcome:       verdict.OutcomeFailed,
-		Code:          string(executor.CodeExecutionFailed),
+		Code:          string(executor.CodeDataFault),
 		SQLState:      "23514",
 		ServerError:   `check constraint "users_email_lower" of relation "users" is violated by some row`,
 		FailedStep:    2,
@@ -158,17 +158,39 @@ func TestCLIOutputExamplesMatchPipelineOutput(t *testing.T) {
 		Table:       "public.events",
 		Detail: `the rows of partition "public"."events_2026_02" violate index "public"."events_id_uq_p16397", ` +
 			"so its concurrent build failed and every rerun meets the same rows until they are corrected; " +
-			"the partitioned index build stopped there, leaving the index of public.events invalid, " +
-			"the partition indexes built before the stop in place, and the partitions after it not yet reached by this run, " +
-			`and "public"."events_id_uq_p16397" invalid on "public"."events_2026_02" — correct the rows, then run the same statement again: ` +
-			"it drops that invalid index, builds it again, and resumes from what it had built, " +
-			"and a later partition whose rows break the index stops it the same way",
+			"the partitioned unique index build stopped there and removed every index it had made — the index of public.events, " +
+			`the partition indexes attached to it, and the failed build's invalid index "public"."events_id_uq_p16397" — ` +
+			"so no partition created later inherits it: correct the rows, then run the same statement again; " +
+			"it builds the index from the beginning, and a partition whose rows break the index stops the build and removes what it made the same way",
 		PartitionedIndexFault: &verdict.PartitionedIndexFault{
 			Index:     `"public"."events_id_uq_p16397"`,
 			Partition: `"public"."events_2026_02"`,
 			Resumable: true,
+			Unwound:   true,
 		},
 	}
+	// The changed-source refusal is a live run's, stopped in verifying and
+	// then met by a column added by hand; its detail is the migrate
+	// package's rendering of what the run leaves, and standing_run the
+	// same leftovers typed, which TestMigrateJSONNamesTheSlotAStoppedLiveRunLeaves
+	// reads from a real run.
+	sourceChanged := verdict.Verdict{
+		Statement: "ALTER TABLE public.orders ALTER COLUMN user_id TYPE bigint",
+		Table:     "public.orders",
+		Detail: "public.orders changed since this run built its shadow (for example a column or index added by hand); " +
+			"the stopped run cannot resume, and it leaves shadow table public." + schemachange.ShadowName("public", "orders") + ", " +
+			"replication slot pgsprite_a725d037, which retains WAL on the server until it is dropped, publication pgsprite_a725d037, " +
+			"and the checkpoint row in phase verifying; " +
+			"start over by running the same pg-sprite migrate command with --restart public.orders, " +
+			"or abandon the run without running the change with pg-sprite discard public.orders",
+		StandingRun: &verdict.StandingRun{
+			Shadow:      `"public"."` + schemachange.ShadowName("public", "orders") + `"`,
+			Hold:        verdict.StandingHoldSlot,
+			Slot:        "pgsprite_a725d037",
+			Publication: `"pgsprite_a725d037"`,
+			Phase:       "verifying",
+		},
+	}.WithRefusal(verdict.Environmental(verdict.ReasonCopyAndSwapRefused).WithCause(verdict.Cause(schemachange.CauseResumeSourceChanged)))
 	// The mode-mismatch verdict is captured from a run: a --block-writes
 	// retype of orders stopped mid-copy, then run again without the flag.
 	// Its detail is the migrate package's rendering of the refusal, which
@@ -196,7 +218,7 @@ func TestCLIOutputExamplesMatchPipelineOutput(t *testing.T) {
 		Table:     "public.orders",
 		Detail: "the copy-and-swap run stopped: run public.orders: cutover rolled back: cutover lock retries exhausted after 5 attempts on public.orders: " +
 			`backend 4123 (idle in transaction, transaction open for 1m2s, application "reporting", query started 1m1s ago) ` +
-			"held a lock on public.orders for the whole 3s the step waited, so the step did not request its lock and no reader or writer queued behind it; " +
+			"held a lock on public.orders at every read of the 3s the step waited, the last read included, so the step did not request its lock and no reader or writer queued behind it; " +
 			"any checkpoint row it saved remains and the source stays fenced against writes until the same statement is run again, which resumes from the row",
 		WritesBlocked: true,
 	}, &executor.LingeringHolderError{
@@ -344,7 +366,7 @@ func TestCLIOutputExamplesMatchPipelineOutput(t *testing.T) {
 	tunedRefused, ok := migrate.DesiredFileRefusal(tunedErr, accounts.Statements()[0].SQL())
 	require.True(t, ok, "a storage parameter difference is a desired-file refusal: %v", tunedErr)
 
-	want := []any{metadataOnly, saferIdiom, executed, acceptedBlocking, failedSequence, dataFault, partitionedDataFault, modeMismatch, cutoverHolder, rewriteRequired,
+	want := []any{metadataOnly, saferIdiom, executed, acceptedBlocking, failedSequence, dataFault, partitionedDataFault, sourceChanged, modeMismatch, cutoverHolder, rewriteRequired,
 		copyAndSwapRouted, executedViaCopyAndSwap, executedKeepingOld, backendUnavailable, partitionedBuild, partitionedBuilt, partitioned,
 		destructiveRefused, destructive, dropNote, lintReport, partitionsRefused, diff, typeFileRefused, tunedRefused}
 	for i, w := range want {

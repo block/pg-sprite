@@ -126,9 +126,20 @@ type PartitionedIndexReport struct {
 //  5. re-reads the parent's index and returns only when it is valid.
 //
 // A failure at any point leaves a valid prefix, and rerunning the same
-// statement resumes from it. An index adopted from a partition is attached, not
-// copied: it is removed with the parent's index or by detaching its partition.
-// The build never drops an index it did not prove abandoned.
+// statement resumes from it, with one exception: a unique build stopped
+// because a partition's rows break the index (a data fault) cannot keep its
+// prefix, because PostgreSQL gives every partition created or attached later a
+// valid copy of the parent's invalid unique index. That build removes what it
+// made — the parent's index with the partition indexes attached to it, each
+// sub-partitioned partition's unattached index, and the failed build's invalid
+// index — under the tree's ACCESS EXCLUSIVE lock and the failed build's
+// recovery proof, each bounded, and returns a *PartitionedIndexUnwindError
+// naming what it removed and what remains; a rerun once the rows are corrected
+// starts from the beginning. An index adopted from a partition is attached,
+// not copied: it is removed with the parent's index or by detaching its
+// partition, so the unwind leaves a parent's index with an adopted index under
+// it in place. The build never drops an index it did not make or prove
+// abandoned.
 //
 // Every partition's build is bounded by b, one budget per partition; every
 // other statement runs under the pool's own bounded lock and statement
@@ -228,6 +239,9 @@ type partitionedIndexRequest struct {
 	// among its plain key columns.
 	unique      bool
 	keyElements []statement.IndexKeyElement
+	// tableOID, when set, is the table a caller already resolved and
+	// proved: the build refuses any other table under the name.
+	tableOID uint32
 }
 
 // admitPartitionedIndex is the executor's own admission check: exactly one

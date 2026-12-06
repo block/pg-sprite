@@ -46,7 +46,6 @@ func TestRefuseFKTreeRefusesEachShapeWithItsSentinel(t *testing.T) {
 	}{
 		"foreign table":      {[]partitionNode{fkLeaf(11, "events_01"), foreign}, ErrForeignTablePartition, "app.events_remote"},
 		"detach pending":     {[]partitionNode{fkLeaf(11, "events_01"), detaching}, ErrPartitionDetachPending, "app.events_old"},
-		"sub-partitioned":    {[]partitionNode{nested}, ErrPartitionedForeignKeySubPartitioned, "app.events_2026"},
 		"referenced table":   {[]partitionNode{referenced}, ErrPartitionedForeignKeyReferencedTable, "app.accounts"},
 		"foreign first":      {[]partitionNode{nested, detaching, foreign}, ErrForeignTablePartition, "app.events_remote"},
 		"referenced first":   {[]partitionNode{nested, referenced}, ErrPartitionedForeignKeyReferencedTable, "app.accounts"},

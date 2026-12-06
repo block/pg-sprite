@@ -211,7 +211,8 @@ func fullVerdict(t *testing.T) verdict.Verdict {
 		StatisticsRefresh:         &verdict.StatisticsRefresh{Columns: []string{"c"}, Pending: `ANALYZE "t"`},
 		IndexUsage:                &verdict.IndexUsage{IdxScans: 7, Unique: true, TrackCounts: true},
 		LockHolder:                &verdict.LockHolder{PID: 4123, Table: "public.t", Held: 3 * time.Second},
-		PartitionedIndexFault:     &verdict.PartitionedIndexFault{Index: `"public"."t_uq_p16397"`, Partition: `"public"."t_2026_02"`, Resumable: true},
+		PartitionedIndexFault:     &verdict.PartitionedIndexFault{Build: verdict.PartitionedBuildKey, Index: `"public"."t_uq_p16397"`, Partition: `"public"."t_2026_02"`, Resumable: true},
+		StandingRun:               &verdict.StandingRun{Shadow: `"public"."_pgsprite_0000000000000000_new"`, Hold: verdict.StandingHoldSlot, Slot: "pgsprite_x", Publication: `"pgsprite_x"`, Phase: "verifying"},
 		RefusedStatements: []verdict.RefusedStatement{
 			{Statement: 2, Line: 6, Column: 1, Detail: "statement kind not allowed in a desired schema: COMMENT ON TABLE t IS 'x'"},
 			{Statement: 3, Line: 8, Column: 3, Detail: "statement kind not allowed in a desired schema: CREATE FUNCTION f() ..."},
@@ -219,6 +220,7 @@ func fullVerdict(t *testing.T) verdict.Verdict {
 		Causes: []verdict.RefusalCause{
 			{Cause: "copy-and-swap-triggers", Class: verdict.ClassCapabilityBoundary, Detail: "the table has 1 user trigger (tr)", NextStep: "make this change another way"},
 		},
+		PartitionDefaultTablespace: `"archive"`,
 	}
 	rv := reflect.ValueOf(v)
 	for i := range rv.NumField() {

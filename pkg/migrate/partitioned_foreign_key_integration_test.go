@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -101,6 +102,34 @@ func TestRunRoutesAPartitionedForeignKeyToTheBuild(t *testing.T) {
 	assert.False(t, v.Forced)
 	assert.Contains(t, v.Detail, "2 partitions, 0 found already validated, 0 validated, 2 added")
 	assert.Equal(t, 3, foreignKeysIn(t, pool, schema), "the parent's foreign key and one per partition")
+}
+
+// A foreign key that names no referenced columns references the primary key
+// of accounts, id, and takes the same route: the build reads the primary
+// key's columns under its lock and adds the foreign key online, so the
+// verdict is executed and every foreign key it made references accounts(id).
+func TestRunRoutesAPartitionedForeignKeyReferencingThePrimaryKeyToTheBuild(t *testing.T) {
+	pool, url, schema := partitionedEvents(t)
+	st := parseOne(t, fmt.Sprintf(`
+		ALTER TABLE %[1]s.events
+		    ADD CONSTRAINT events_account_fk
+		    FOREIGN KEY (account_id) REFERENCES %[1]s.accounts`, schema))
+
+	v, err := migrate.Run(t.Context(), pool, st, fkOptions(url))
+	require.NoError(t, err)
+	assert.Equal(t, verdict.OutcomeExecuted, v.Outcome)
+	assert.Contains(t, v.Detail, "2 partitions, 0 found already validated, 0 validated, 2 added")
+	rows, err := pool.Query(t.Context(), `
+		SELECT pg_get_constraintdef(c.oid)
+		  FROM pg_constraint c
+		  JOIN pg_class t ON t.oid = c.conrelid
+		 WHERE t.relnamespace = $1::regnamespace
+		   AND c.contype = 'f'`, schema)
+	require.NoError(t, err)
+	defs, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	require.NoError(t, err)
+	want := fmt.Sprintf("FOREIGN KEY (account_id) REFERENCES %s.accounts(id)", schema)
+	assert.Equal(t, []string{want, want, want}, defs, "the parent's foreign key and one per partition")
 }
 
 // The build takes its table lock on a session of its own, so an unset

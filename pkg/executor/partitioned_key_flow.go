@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -65,12 +66,9 @@ func (f *partitionedKeyFlow) run(ctx context.Context) error {
 				return false, err
 			}
 		}
-		if err := f.ensureLeaves(ctx, tree); err != nil {
-			return false, err
-		}
-		added, err := f.addParentKey(ctx)
-		// A pass that could not add the parent's constraint found a
-		// partition it had not covered, and the next pass covers it.
+		added, err := f.pass(ctx, tree)
+		// A pass that could not add a constraint found a partition it had
+		// not covered, and the next pass covers it.
 		return !added, err
 	})
 	f.rep.Passes = passes
@@ -91,6 +89,12 @@ func (f *partitionedKeyFlow) resolveTarget(ctx context.Context) error {
 		target, err := resolveTarget(ctx, q, concurrentIndexBuild{tableSchema: f.req.schema, table: f.req.table})
 		if err != nil {
 			return err
+		}
+		// INV: ST-7 — every later step is keyed on this OID, so it must be
+		// the table the caller proved, not one renamed into its place.
+		if f.req.tableOID != 0 && target.tableOID != f.req.tableOID {
+			return fmt.Errorf("%w: ST-7: %s is not the table the run resolved: it was replaced before the build resolved it",
+				ErrInvariantViolation, qualifiedName(target.schema, target.table))
 		}
 		var relkind string
 		if err := q.QueryRow(ctx, relkindSQL, target.tableOID).Scan(&relkind); err != nil {
@@ -161,10 +165,36 @@ func (f *partitionedKeyFlow) checkParent(ctx context.Context) (bool, error) {
 	return done, err
 }
 
+// pass walks the tree once, bottom up: it finds each sub-partitioned
+// partition that already has the key, gives every other leaf the key, adds
+// the key to every other sub-partitioned partition from the deepest up, and
+// then adds the parent's constraint. It reports whether the parent's
+// constraint was added; a step that found a partition no earlier step
+// covered ends the pass without it.
+func (f *partitionedKeyFlow) pass(ctx context.Context, tree []partitionNode) (bool, error) {
+	keyed, err := f.findSubPartitionKeys(ctx, tree)
+	if err != nil {
+		return false, err
+	}
+	leaves, subPartitions := pendingKeyNodes(tree, keyed)
+	if err := f.ensureLeaves(ctx, leaves); err != nil {
+		return false, err
+	}
+	for _, n := range slices.Backward(subPartitions) {
+		added, err := f.addSubPartitionKey(ctx, n)
+		if err != nil {
+			return false, err
+		}
+		if !added {
+			return false, nil
+		}
+	}
+	return f.addParentKey(ctx)
+}
+
 // readTree lists the partition tree and refuses a tree the build does not
 // take. It is read at the start and on every later pass, so a foreign table
-// or a sub-partitioned partition attached mid-run, or a detach left pending
-// mid-run, refuses the run too.
+// attached mid-run, or a detach left pending mid-run, refuses the run too.
 func (f *partitionedKeyFlow) readTree(ctx context.Context) ([]partitionNode, error) {
 	var tree []partitionNode
 	err := f.tx.read(ctx, "list the partition tree", func(ctx context.Context, q querier) error {
@@ -179,22 +209,20 @@ func (f *partitionedKeyFlow) readTree(ctx context.Context) ([]partitionNode, err
 		return nil, err
 	}
 	f.rep.Partitions = len(tree)
-	return tree, nil
+	// Each step locks the partitions above its own, so a partition detached
+	// from the target since the listing refuses the step (INV: ST-7).
+	return withAncestors(tree), nil
 }
 
 // refuseKeyTree refuses a tree holding a foreign table, which cannot carry
-// the index a key needs, a sub-partitioned partition, which the build does
-// not take, or a partition whose detach has not finished, which is leaving
-// the tree, so a key given to it would not stay the parent's. Refusing the
-// pending partition here, before any leaf step, leaves every other partition
-// untouched.
+// the index a key needs, or a partition whose detach has not finished, which
+// is leaving the tree, so a key given to it would not stay the parent's.
+// Refusing the pending partition here, before any leaf step, leaves every
+// other partition untouched.
 func refuseKeyTree(target indexTarget, tree []partitionNode) error {
 	parent := qualifiedName(target.schema, target.table)
 	if foreign := foreignPartitions(tree); len(foreign) > 0 {
 		return fmt.Errorf("%w: %s under %s", ErrForeignTablePartition, strings.Join(foreign, ", "), parent)
-	}
-	if err := refuseSubPartitioned(target, tree); err != nil {
-		return err
 	}
 	if pending := detachPendingPartitions(tree); len(pending) > 0 {
 		return fmt.Errorf("%w: %s under %s; finish each detach with ALTER TABLE ... DETACH PARTITION ... FINALIZE, then rerun",
@@ -203,26 +231,10 @@ func refuseKeyTree(target indexTarget, tree []partitionNode) error {
 	return nil
 }
 
-// refuseSubPartitioned refuses a tree with a partition that is itself
-// partitioned, which the build does not take.
-func refuseSubPartitioned(target indexTarget, tree []partitionNode) error {
-	var nested []string
-	for _, n := range tree {
-		if n.subPartitioned() {
-			nested = append(nested, n.qualified())
-		}
-	}
-	if len(nested) > 0 {
-		return fmt.Errorf("%w: %s under %s", ErrPartitionedKeySubPartitioned, strings.Join(nested, ", "), qualifiedName(target.schema, target.table))
-	}
-	return nil
-}
-
-// ensureLeaves gives every leaf in the tree the key constraint, in order,
-// and records what each step left. A leaf's first result is the one the
-// report keeps: a later pass finds what the first one made.
-func (f *partitionedKeyFlow) ensureLeaves(ctx context.Context, tree []partitionNode) error {
-	for _, n := range tree {
+// ensureLeaves gives each leaf the key constraint, in order, and records
+// what each step left.
+func (f *partitionedKeyFlow) ensureLeaves(ctx context.Context, leaves []partitionNode) error {
+	for _, n := range leaves {
 		buildSQL := leafKeyIndexSQL(f.req.spec, n, derivedPartitionIndexName(f.req.spec.name, n.oid))
 		f.startStep(progress.OperationConcurrentIndex, buildSQL)
 		res, err := ensureLeafKey(ctx, f.pool, f.req.spec, n, f.budget)
@@ -232,20 +244,30 @@ func (f *partitionedKeyFlow) ensureLeaves(ctx context.Context, tree []partitionN
 		if err != nil {
 			return err
 		}
-		if _, seen := f.leaves[n.oid]; !seen {
-			action, err := res.action.reported()
-			if err != nil {
-				return err
-			}
-			f.rep.Leaves = append(f.rep.Leaves, PartitionKeyResult{
-				Schema: n.schema, Table: n.name,
-				Constraint: res.constraint, ConstraintOID: res.constraintOID,
-				Index: res.index, IndexOID: res.indexOID,
-				Action: action, RecoveredDebris: res.recoveredDebris,
-			})
+		if err := f.record(n, res); err != nil {
+			return err
 		}
-		f.leaves[n.oid] = res
 	}
+	return nil
+}
+
+// record keeps what a partition's step left, for the step above it to prove
+// and adopt. A partition's first result is the one the report keeps: a later
+// pass finds what the first one made.
+func (f *partitionedKeyFlow) record(n partitionNode, res leafKeyResult) error {
+	if _, seen := f.leaves[n.oid]; !seen {
+		action, err := res.action.reported()
+		if err != nil {
+			return err
+		}
+		f.rep.Leaves = append(f.rep.Leaves, PartitionKeyResult{
+			Schema: n.schema, Table: n.name,
+			Constraint: res.constraint, ConstraintOID: res.constraintOID,
+			Index: res.index, IndexOID: res.indexOID,
+			Action: action, RecoveredDebris: res.recoveredDebris,
+		})
+	}
+	f.leaves[n.oid] = res
 	return nil
 }
 
@@ -258,6 +280,8 @@ func (a leafKeyAction) reported() (PartitionKeyAction, error) {
 		return PartitionKeyConstrained, nil
 	case leafKeyBuilt:
 		return PartitionKeyBuilt, nil
+	case leafKeyAdopted:
+		return PartitionKeyAdopted, nil
 	default:
 		return "", fmt.Errorf("%w: unknown leaf key action %q", ErrInvariantViolation, a)
 	}
