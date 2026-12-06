@@ -87,7 +87,10 @@ autocommit-each-step has two shapes in the executor:
   (there `lock_holder.table` is the referenced table), and a copy-and-swap
   cutover alike; no other verdict carries it. The step
   runs again unchanged once no transaction holds a conflicting lock on the table. It never ends another
-  session. A step that
+  session. A wait that ends on its own error instead, such as the caller stopping the run or a
+  `pg_locks` read failing, returns an `executor.LockWaitError` wrapping that cause: the step never
+  requested its lock, so nothing was attempted, and a desired-state create says so in its verdict
+  `detail` rather than reporting a rolled-back attempt. A step that
   takes only `SHARE UPDATE EXCLUSIVE` conflicts with no reader or writer,
   so it does not wait. The `CHECK` an online `ATTACH PARTITION` adds and
   drops as its proof waits the same way, but when the wait runs out it

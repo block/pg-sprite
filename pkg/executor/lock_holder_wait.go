@@ -462,15 +462,34 @@ func AwaitAccessExclusive(ctx context.Context, pool *pgxpool.Pool, schema string
 	return awaitLockQueue(ctx, pool, locked, limit, holderWaitClock{now: now, sleep: sleep}, report)
 }
 
+// LockWaitError is a wait outside the lock queue that ended before it
+// decided anything: the caller's context ended, or a read of pg_locks
+// failed. The step never requested its lock, so no attempt ran and nothing
+// was executed. Err is the cause, which errors.Is and errors.As reach, so a
+// cancelled wait still answers context.Canceled.
+type LockWaitError struct {
+	Err error
+}
+
+// Error implements the error interface.
+func (e *LockWaitError) Error() string {
+	return fmt.Sprintf("the wait outside the lock queue ended before the lock was requested, so nothing was attempted: %v", e.Err)
+}
+
+// Unwrap exposes the wait's cause to errors.Is and errors.As.
+func (e *LockWaitError) Unwrap() error { return e.Err }
+
 // awaitLockQueue waits outside the lock queue (waitOutsideLockQueue) and
 // returns a *LingeringHolderError when the wait ran out with a holder still
-// holding its lock. A wait that ran out on its catalog reads, with no holder
+// holding its lock, and a *LockWaitError when the wait itself returned an
+// error, such as the caller's context ending: either way the lock was never
+// requested. A wait that ran out on its catalog reads, with no holder
 // seen, returns nil: nothing is known to be in the way, so the step requests
 // its lock under its lock budget.
 func awaitLockQueue(ctx context.Context, pool *pgxpool.Pool, tables []lockedTable, limit time.Duration, clock holderWaitClock, report func(*progress.LockHolderWait)) error {
 	outcome, err := waitOutsideLockQueue(ctx, pool, tables, limit, clock, report)
 	if err != nil {
-		return err
+		return &LockWaitError{Err: err}
 	}
 	if !outcome.exhausted || outcome.holder.pid == 0 {
 		return nil
