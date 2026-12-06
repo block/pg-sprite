@@ -123,6 +123,7 @@ A file the parser cannot read is not a refusal: it is `statement.ErrParseDesired
 | `unsupported-statement` | `planRefusal` in `pkg/migrate/desired.go`: a statement whose disposition this build does not know, or a plan whose aggregate disposition no statement carries | `invariant-violation` | — |
 | `index-statement` | Plain `DROP INDEX` or `REINDEX`, for which the verdict names the concurrent form; also a `DROP INDEX CONCURRENTLY` that PostgreSQL rejects (with `CASCADE`, or naming several indexes) | `by-design` | — |
 | `index-statement` | An already-concurrent maintenance statement that pg-sprite need not wrap and PostgreSQL accepts | `no-online-safety-problem` | `direct-operator` |
+| `index-statement` | Cause `index-not-found`: a single-index `DROP INDEX`, plain or `CONCURRENTLY`, whose name resolves to no index on the session `search_path` (it does not exist, or names a relation that is not an index). The verdict keeps the class of the form submitted, as in the two rows above, and carries no `safer_idiom`, since there is no index to drop concurrently; a drop whose outcome was reported unknown, such as the proven drop of an unfinished partitioned build's leftover, may already have committed | as above | as above |
 | `not-native-safe-table-too-large` | The size policy prevents a blind bounded attempt | `environmental` | — |
 | `insufficient-privileges` | The connected role lacks a required grant | `environmental` | — |
 | `not-native-safe-budget-exceeded` | The lock or statement budget cancels an attempt | `environmental` | — |

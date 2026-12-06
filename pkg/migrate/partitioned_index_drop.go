@@ -36,8 +36,9 @@ func GateReadsCatalog(st statement.Statement) bool {
 // INDEX of an invalid partitioned index, the leftover of an unfinished
 // partitioned index build, is not refused: [Run] takes it as the proven drop
 // of that leftover ([RunsUnfinishedPartitionedIndexDrop]), and its
-// concurrent form is refused naming that plain drop. Every other statement,
-// a plain index, and a name that resolves to no index keep Gate's verdict.
+// concurrent form is refused naming that plain drop. Every other statement
+// and a plain index keep Gate's verdict; a name that resolves to no index
+// keeps its class and site, with cause index-not-found and no safer idiom.
 // It executes nothing.
 func GateWithCatalog(ctx context.Context, pool *pgxpool.Pool, st statement.Statement) (verdict.Verdict, bool, error) {
 	v, refused := Gate(st)
@@ -55,9 +56,13 @@ func GateWithCatalog(ctx context.Context, pool *pgxpool.Pool, st statement.State
 		return verdict.Verdict{}, false, err
 	}
 	if !found {
-		// Nothing to refine: the gate's refusal stands, and an accepted
-		// run reports the missing relation when it resolves the table.
-		return v, true, nil
+		// The gate's class and site stand, so an accepted run still
+		// reports the missing relation when it resolves the table.
+		r, err := v.Refusal()
+		if err != nil {
+			return verdict.Verdict{}, false, err
+		}
+		return missingIndexDropVerdict(st, r), true, nil
 	}
 	if index.constraintBacked() {
 		return constraintIndexDropVerdict(st, index), true, nil
@@ -277,6 +282,21 @@ func constraintIndexDropVerdict(st statement.Statement, index droppedIndex) verd
 			"with the constraint; to remove it, drop the constraint: ALTER TABLE %[2]s DROP CONSTRAINT %[1]s",
 			constraint, index.constraintTable),
 	}.WithRefusal(constraintIndexDropRefusal())
+}
+
+// missingIndexDropVerdict refuses a single-index DROP INDEX whose name
+// resolves to no index, under the gate's refusal r narrowed by
+// CauseIndexNotFound and with no safer idiom: a rerun of a drop that
+// already committed, such as the proven drop after a commit the client
+// could not confirm, must not be pointed at a concurrent drop of an index
+// that is gone, which automation reading the idiom would resubmit.
+func missingIndexDropVerdict(st statement.Statement, r verdict.Refusal) verdict.Verdict {
+	return verdict.Verdict{
+		Statement: st.SQL(),
+		Detail: fmt.Sprintf("no index %s resolves on the session search_path: it does not exist, or the name is a relation "+
+			"that is not an index, so there is nothing to drop, concurrently or not; if an earlier drop of it ended with "+
+			"an unknown outcome, that drop or another session has already removed it", regclassName(st.IndexRelation())),
+	}.WithRefusal(r.WithCause(verdict.CauseIndexNotFound))
 }
 
 // attachedIndexDropVerdict refuses a DROP INDEX of an index attached under
