@@ -5,6 +5,8 @@ import (
 	"strings"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/block/pg-sprite/pkg/statement"
 )
 
 // switchesIdentityKind reports a column that is an identity column on both
@@ -23,14 +25,14 @@ func switchesIdentityKind(live, desired Column) bool {
 //
 // Every refusal names the declaration that keeps the live column. A
 // command follows only where it runs as written on a table that holds
-// rows and leaves the column's next default insert free of the rows it
-// holds.
-func checkIdentityChange(table string, live, desired Column) error {
+// rows. indexed reports that the live table has an index the column leads,
+// which lets the command set the sequence from the column's maximum.
+func checkIdentityChange(table string, live, desired Column, indexed bool) error {
 	switch {
 	case live.Identity == desired.Identity, switchesIdentityKind(live, desired):
 		return nil
 	case live.Identity == IdentityNone:
-		return unsupported(CauseIdentity, "%w: %s", ErrUnsupportedChange, gainIdentityRefusal(table, live, desired))
+		return unsupported(CauseIdentity, "%w: %s", ErrUnsupportedChange, gainIdentityRefusal(table, live, desired, indexed))
 	default:
 		return unsupported(CauseIdentity,
 			"%w: column %q would stop being an identity column, which the plan cannot drop; declare it `%s` in the file to keep the live column, or run `ALTER TABLE %s ALTER COLUMN %s DROP IDENTITY` on the target, then plan again; after that, every insert must supply the column's value",
@@ -40,37 +42,44 @@ func checkIdentityChange(table string, live, desired Column) error {
 
 // gainIdentityRefusal words the refusal of a column that would become an
 // identity column.
-func gainIdentityRefusal(table string, live, desired Column) string {
+func gainIdentityRefusal(table string, live, desired Column, indexed bool) string {
 	text := fmt.Sprintf("column %q would become an identity column, which the plan cannot add; declare the column as it is live, without `%s`, in the file to keep it",
 		live.Name, identityClause(Column{Identity: desired.Identity}))
 	if !live.NotNull {
 		return text + "; to add the identity, first declare the column NOT NULL without it and plan that change, since an identity column must be NOT NULL"
 	}
-	command, ok := addIdentityCommand(table, live, desired)
+	command, ok := addIdentityCommand(table, live, desired, indexed)
 	if !ok {
 		return text
 	}
-	text += ", or run `" + command + "` on the target, then plan again; the sequence is set past every id the table holds when the transaction commits"
+	text += ", or run `" + command + "` on the target, then plan again; "
+	if indexed {
+		text += "the sequence is set past every id the table holds when the transaction commits"
+	} else {
+		text += "the column leads no index, so reading its maximum under the table lock would scan the whole table: set the sequence from the column's maximum value with setval before the next insert"
+	}
 	if live.SequenceDefault {
 		text += fmt.Sprintf("; the old sequence %s stays, owned by nothing, and can be dropped once nothing else reads it", live.SequenceName)
 	}
 	return text
 }
 
-// addIdentityCommand is the transaction that gives a NOT NULL column the
+// addIdentityCommand is the command that gives a NOT NULL column the
 // identity desired declares. The ALTER takes ACCESS EXCLUSIVE until the
-// commit, so the setval that follows reads a maximum no writer can move: the
-// sequence's next value is the greater of the id after the highest one the
-// table holds, the sequence the column's serial default read (its next
-// value), and the start the file declares. A column default goes in the same
-// ALTER, since PostgreSQL refuses to add an identity beside one, and a serial's
-// sequence is released from the column so the column owns one sequence only.
-// The sequence is declared as the file declares it, so the plan that follows
-// finds nothing to change. It returns false for a column the command cannot
-// serve: one that is not a plain integer column, whose default calls a
-// sequence the model cannot name, or whose declared increment is not
+// commit. When an index leads the column (indexed), the setval that follows
+// reads its maximum from that index, which no writer can move: the sequence's
+// next value is the greater of the id after the highest one the table holds,
+// the sequence the column's serial default read (its next value), and the
+// start the file declares. Without such an index the maximum is a table scan,
+// so the command leaves the sequence to the operator. A column default goes in
+// the same ALTER, since PostgreSQL refuses to add an identity beside one, and a
+// serial's sequence is released from the column so the column owns one
+// sequence only. The sequence is declared as the file declares it, so the plan
+// that follows finds nothing to change. It returns false for a column the
+// command cannot serve: one that is not a plain integer column, whose default
+// calls a sequence the model cannot name, or whose declared increment is not
 // ascending.
-func addIdentityCommand(table string, live, desired Column) (string, bool) {
+func addIdentityCommand(table string, live, desired Column, indexed bool) (string, bool) {
 	if _, ok := defaultSequenceOptions(live.Type); !ok || live.Type != desired.Type || live.IsGenerated() {
 		return "", false
 	}
@@ -92,17 +101,44 @@ func addIdentityCommand(table string, live, desired Column) (string, bool) {
 		}
 		next += fmt.Sprintf(", (SELECT last_value FROM %s) + 1", live.SequenceName)
 		alter = "ALTER COLUMN " + column + " DROP DEFAULT, " + alter
-		release = fmt.Sprintf("ALTER SEQUENCE %s OWNED BY NONE; ", live.SequenceName)
+		release = fmt.Sprintf("ALTER SEQUENCE %s OWNED BY NONE;", live.SequenceName)
 	case live.Default != "":
 		alter = "ALTER COLUMN " + column + " DROP DEFAULT, " + alter
 	}
-	return fmt.Sprintf("BEGIN; ALTER TABLE %s %s; %sSELECT setval(pg_get_serial_sequence(%s, %s), greatest(%s), false) FROM %s; COMMIT;",
-		table, alter, release, sqlLiteral(table), sqlLiteral(live.Name), next, table), true
+	steps := []string{"ALTER TABLE " + table + " " + alter + ";"}
+	if release != "" {
+		steps = append(steps, release)
+	}
+	if indexed {
+		steps = append(steps, fmt.Sprintf("SELECT setval(pg_get_serial_sequence(%s, %s), greatest(%s), false) FROM %s;",
+			quoteLiteral(table), quoteLiteral(live.Name), next, table))
+	}
+	if len(steps) == 1 {
+		return steps[0], true
+	}
+	return "BEGIN; " + strings.Join(steps, " ") + " COMMIT;", true
 }
 
-// sqlLiteral quotes s as a SQL string literal.
-func sqlLiteral(s string) string {
-	return "'" + strings.ReplaceAll(s, "'", "''") + "'"
+// columnLeadsIndex reports whether the live table has a valid, whole-table
+// btree whose first key is the named column, whether as its primary key, a
+// unique constraint, or an index. Only such an index gives max(column) without
+// reading the table.
+func columnLeadsIndex(live Model, column string) bool {
+	leads := func(lookup statement.IndexLookup, err error) bool {
+		return err == nil && lookup.Method == "btree" && lookup.Predicate == "" &&
+			len(lookup.Columns) > 0 && lookup.Columns[0].Column == column
+	}
+	for _, con := range live.Constraints {
+		if (strings.HasPrefix(con.Def, "PRIMARY KEY ") || strings.HasPrefix(con.Def, "UNIQUE ")) && leads(statement.ParseConstraintLookup(con.Def)) {
+			return true
+		}
+	}
+	for _, ix := range live.Indexes {
+		if !ix.Invalid && leads(statement.ParseIndexLookup(ix.Def)) {
+			return true
+		}
+	}
+	return false
 }
 
 // identityGenerated spells the identity kind as the GENERATED clause of an

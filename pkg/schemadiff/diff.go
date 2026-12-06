@@ -758,7 +758,8 @@ func Diff(schema string, live, desired Model) ([]Change, error) {
 		if !ok {
 			continue
 		}
-		alter, err := alterColumnChanges(table, liveCol, col)
+		indexed := liveCol.Identity == IdentityNone && col.Identity != IdentityNone && columnLeadsIndex(live, col.Name)
+		alter, err := alterColumnChanges(table, liveCol, col, indexed)
 		if err != nil {
 			return nil, err
 		}
@@ -896,8 +897,8 @@ func Diff(schema string, live, desired Model) ([]Change, error) {
 // one statement that states the change: it keeps the column's indexes,
 // where a drop and re-add would silently take them with it. The planner
 // refuses that statement, so the drift is reviewable and never executes.
-func alterColumnChanges(table string, live, desired Column) ([]Change, error) {
-	if err := checkIdentityChange(table, live, desired); err != nil {
+func alterColumnChanges(table string, live, desired Column, indexed bool) ([]Change, error) {
+	if err := checkIdentityChange(table, live, desired, indexed); err != nil {
 		return nil, err
 	}
 	if live.Generated != desired.Generated {
