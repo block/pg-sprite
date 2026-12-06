@@ -1885,7 +1885,14 @@ blocked them is refused as `resume-mode-mismatch` by the desired-state run and i
 alike, and is resumed with `migrate --alter --block-writes` on its own statement.
 A host asks the same question with `migrate.ResumesStoppedRun` beside
 `migrate.AdmitStoppedRun`: refused by the one, resumed by the other, routed as usual when
-neither; `plan.ResumeStoppedRun` marks the first statement of its report, the one the host
+neither. Both take a `migrate.StoppedRun`, one read of the table's checkpoint row from
+`migrate.ReadStoppedRun`, which the host passes to every forecast of the same statement —
+`migrate.CheckCopySwapAcknowledgements`, `migrate.AdmitCopySwapRoute`,
+`migrate.AdmitCopySwapPreflight`, and, for a desired-state plan, `migrate.AdmitPlanStoppedRun` —
+so a row that finishes or is discarded between two of them cannot give a plan whose admissions
+ran as a resume and whose route shows the current shape. The resume's phase is a
+`plan.ResumePhase`; switch on its constants (`plan.ResumeCopying` through `plan.ResumeCutover`)
+with a default branch. `plan.ResumeStoppedRun` marks the first statement of its report, the one the host
 asked `migrate.ResumesStoppedRun` about. Two paths make no check, deliberately: `ALTER TYPE ... ADD VALUE`
 names a type and locks no table, and an enum label is not part of a table's shape, so it
 cannot change what a stopped run holds — the label is added and the stopped run still resumes
