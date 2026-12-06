@@ -52,6 +52,7 @@ var executingPackages = map[string][]string{
 		"Code",
 		"DefaultRetryPolicy",
 		"OutcomeCode",
+		"PartitionedIndexDropSQL",
 		"PreviewDetachPartition",
 	},
 	"schemachange": {
@@ -78,8 +79,9 @@ var stoppedRunExempt = map[string]string{
 		"converged, and its statements are CREATE TYPE or ADD VALUE, which createEnumType and addEnumValue run",
 	"dropPlannedPartitionedIndex": "it drops an index of a partitioned table, and copy-and-swap refuses a partitioned " +
 		"table before it builds anything, so no run can be stopped on it",
-	"dropPlannedUnfinishedPartitionedIndex": "it drops an unfinished build's index of a partitioned table, and " +
-		"copy-and-swap refuses a partitioned table before it builds anything, so no run can be stopped on it",
+	"executeUnfinishedPartitionedIndexDrop": "it drops an unfinished build's index of a partitioned table, and " +
+		"copy-and-swap refuses a partitioned table before it builds anything, so no run can be stopped on it; " +
+		"the imperative door still checks before it, in admitUnfinishedPartitionedIndexDrop, as a second line",
 }
 
 // Every way an exported front door of this package can reach a call that

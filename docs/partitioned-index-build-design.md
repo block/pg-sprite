@@ -313,8 +313,25 @@ A consumer that runs plan statements itself must hand this one back to
 pg-sprite: the statement as written skips the proof that no build is still
 running. A valid partitioned index the file removes keeps the `blocking-index-drop`
 path, and so do an invalid one the plan replaces and an invalid one the file
-redefines under the same name. `migrate --alter` takes the leftover only as
-that accepted blocking drop.
+redefines under the same name.
+
+The imperative front door takes the same drop for the statement an operator
+reaches for: `migrate --alter "DROP INDEX name"`, plain and without `CASCADE`,
+naming a partitioned table's invalid index. `migrate.GateWithCatalog` reads the
+index's validity with its kind and lets that one statement through, and `Run`
+admits it as it admits an accepted blocking drop — the table resolved from the
+index, a stopped copy-and-swap run on it refusing the drop, and
+`destructive-change` without `--allow-destructive SCHEMA.TABLE` naming it — but
+asks for no `--accept-blocking`. It reads the index's definition from the live
+catalog under the search path a plan's introspection uses and hands it to the
+same `executor.DropUnfinishedPartitionedIndex`, so the proof and every stop
+above are the desired-state drop's, and so is the verdict. `migrate --alter
+--dry-run` asks the same admission (`migrate.PlanUnfinishedPartitionedIndexDrop`)
+and reports its refusal or the alter-source plan with the drop's one step and
+the execution `unfinished-partitioned-index-drop`; what the executor proves
+under the table's lock is read only when the drop runs. `DROP INDEX
+CONCURRENTLY` of the leftover stays refused, naming the plain drop, and a valid
+partitioned index keeps the accepted blocking drop.
 
 ### A tree that changes during a run
 

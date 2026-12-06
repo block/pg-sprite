@@ -23,7 +23,10 @@ import (
 // exactly as it does on apply, so a gated kind dry-runs to the same refusal
 // verdict (and refusal exit code) the apply would end in — for a
 // single-index DROP INDEX after the same catalog read of the index's kind
-// the apply makes; so does the refusal of any statement but the stopped
+// the apply makes, and the plain drop of a partitioned table's invalid
+// index, which the apply runs as the proven drop of an unfinished build's
+// leftover, dry-runs to that drop's plan or to the refusal the apply gives
+// it first; so does the refusal of any statement but the stopped
 // one while a copy-and-swap run on the table is stopped, the
 // destructive-change gate, unless --allow-destructive names the table, the
 // closed copy-and-swap route, unless --copy-and-swap opens it, the opened
@@ -74,6 +77,20 @@ func (c *MigrateCmd) runDryRun(ctx context.Context, out io.Writer) error {
 	}
 	if gateRefused {
 		return c.emit(out, gated)
+	}
+	// The plain drop of a partitioned table's invalid index passes the gate
+	// and runs on apply as the proven drop of an unfinished build's
+	// leftover, behind the same stopped-run and destructive refusals, which
+	// the dry run reports in its place.
+	if migrate.RunsUnfinishedPartitionedIndexDrop(st) {
+		report, v, refused, err := migrate.PlanUnfinishedPartitionedIndexDrop(ctx, pool, st, c.options(logger))
+		if err != nil {
+			return err
+		}
+		if refused {
+			return c.emit(out, v)
+		}
+		return c.writeDryRunReport(out, report)
 	}
 
 	facts, err := migrate.LiveFacts(ctx, pool, st)
@@ -327,7 +344,12 @@ func (c *MigrateCmd) runDryRun(ctx context.Context, out io.Writer) error {
 		}
 	}
 	report.Fingerprint = report.ComputeFingerprint()
+	return c.writeDryRunReport(out, report)
+}
 
+// writeDryRunReport prints the dry run's plan report, as JSON or text, and
+// returns the refusal sentinel for a plan the run would not execute.
+func (c *MigrateCmd) writeDryRunReport(out io.Writer, report plan.Report) error {
 	if c.JSON {
 		if err := writeJSON(out, report); err != nil {
 			return err

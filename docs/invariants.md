@@ -1220,7 +1220,9 @@ The one invalid index the diff does drop is a partitioned table's unfinished bui
 leftover the desired file no longer declares (`unfinished-partitioned-index-drop`), proven
 not building under the table's advisory lock and `ACCESS EXCLUSIVE` and re-read by OID
 immediately before the plain `DROP INDEX`
-([rule](partitioned-index-build-design.md#rolling-back-an-unfinished-build)). A plain
+([rule](partitioned-index-build-design.md#rolling-back-an-unfinished-build)). `migrate
+--alter` takes the same drop for the plain `DROP INDEX` of such an index, with the
+definition read from the live catalog just before in place of the planned one. A plain
 table's invalid index is still never dropped by the diff.
 *Enforced:* `pkg/executor` recovery (`recoverAbandonedIndex`, shared by both entry points
 `RebuildAbandonedIndex` and `DropAbandonedIndex`): locked re-verification and rename,
@@ -1234,7 +1236,14 @@ database; the unwind in `pkg/executor/partitioned_index_unwind.go` (`proveUnwind
 `TestBuildPartitionedIndexKeepsTheParentOverAnAdoptedIndex`; and
 `DropUnfinishedPartitionedIndex` for a partitioned table's leftover, with held-lock,
 visible-builder, and turned-valid refusal tests that drop nothing, and the same stops and
-a replica identity refusal through `migrate.RunDesired`. *Source:*
+a replica identity refusal through `migrate.RunDesired`; its imperative front
+door, `pkg/migrate` (`GateWithCatalog`, `admitUnfinishedPartitionedIndexDrop`), with
+`TestRunDropsAnUnfinishedPartitionedIndexBuildsLeftover`,
+`TestRunStopsTheUnfinishedIndexDropWhileTheTableLockIsHeld`,
+`TestRunStopsTheUnfinishedIndexDropWhileAPartitionIndexIsBuilding`, and
+`TestRunKeepsTheBlockingDropRefusalForAValidPartitionedIndex`, and in `internal/cli`
+`TestMigrateDropsAnUnfinishedPartitionedIndexBuildsLeftover` and
+`TestMigrateStopsTheUnfinishedIndexDropWhileTheTableLockIsHeld`. *Source:*
 PostgreSQL's session-level `ShareUpdateExclusiveLock` on the heap for every `CONCURRENTLY`
 index command; [invalid-index-recovery](invalid-index-recovery.md).
 
@@ -2188,7 +2197,10 @@ Each refusal is a preflight **error with a stated reason** — never a warning, 
   (`migrate.AdmitPlanPartitionedForeignKeys`, see [ST-6](#st-6--preflight-before-the-first-write)), and one whose shape it does
   not admit keeps the `NOT VALID` plan and is refused. `migrate --alter` reads the kind of the index a single-index `DROP INDEX` names and
   refuses a partitioned index's drop, plain or concurrent, with the same cause, never naming the
-  concurrent idiom PostgreSQL rejects for it. The plan keeps a desired-state drop of a
+  concurrent idiom PostgreSQL rejects for it, except the plain drop of an invalid one, an
+  unfinished build's leftover, which it runs as the proven drop of
+  [LK-5](#lk-5--an-index-is-dropped-only-by-proven-identity-under-the-lock-that-excludes-its-builder)
+  under `--allow-destructive` alone. The plan keeps a desired-state drop of a
   partitioned index refused, except the drop of an invalid one the desired file no longer
   declares, an unfinished build's leftover, which runs as the proven drop of
   [LK-5](#lk-5--an-index-is-dropped-only-by-proven-identity-under-the-lock-that-excludes-its-builder); a desired-state run lifts only that refusal, running the plain
