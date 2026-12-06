@@ -1202,13 +1202,16 @@ func checkSerialSequenceType(live, desired Column) error {
 			"%w: column %q owns a sequence of type %s, but the desired column's sequence is %s; declare the column %s in the file to keep the live sequence",
 			ErrUnsupportedChange, live.Name, have, want, serialOf(have)))
 	}
-	next := ""
 	if detail.ColumnRetyped {
-		next = ", and the next plan retypes the column"
+		// The column's retype follows once its sequence is widened, so the
+		// refusal names both steps, ending in what to run.
+		return withSerialSequence(detail, unsupported(CauseSerialSequenceType,
+			"%w: column %q owns a sequence of type %s, and the file declares it %s. Changing a column's type never retypes its sequence, and the next plan changes the column once the sequence is widened. Run ALTER SEQUENCE %s AS %s on the target, then plan again",
+			ErrUnsupportedChange, live.Name, have, serialOf(want), live.SequenceName, want))
 	}
 	return withSerialSequence(detail, unsupported(CauseSerialSequenceType,
-		"%w: column %q owns a sequence of type %s, but the desired column's sequence is %s, and changing the column's type never retypes its sequence; run ALTER SEQUENCE %s AS %s on the target first%s",
-		ErrUnsupportedChange, live.Name, have, want, live.SequenceName, want, next))
+		"%w: column %q owns a sequence of type %s, but the desired column's sequence is %s, and changing the column's type never retypes its sequence; run ALTER SEQUENCE %s AS %s on the target first",
+		ErrUnsupportedChange, live.Name, have, want, live.SequenceName, want))
 }
 
 // withSerialSequence attaches detail to a CauseSerialSequenceType refusal

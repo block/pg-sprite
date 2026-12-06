@@ -1131,7 +1131,11 @@ did or didn't commit. PostgreSQL's transactional DDL makes the swap itself atomi
 *client's knowledge* of the outcome is not. Retries of the cutover must be written against this
 ambiguity. *Enforced:* `pkg/schemachange.Cutover` — a swap attempt that ends in a lost connection
 (the server's `admin_shutdown`/`crash_shutdown`, a connection-exception SQLSTATE, a network
-error, an EOF, or a connection pgx reports as closed) or in the caller's context ending is never
+error, an EOF, or a connection pgx reports as closed), in a `COMMIT` the server did not answer
+with a rollback (anything but `pgx.ErrTxCommitRollback` or a server error of severity `ERROR`
+outside those connection codes and `statement_completion_unknown`, so a session-ending `FATAL`
+and an error shape the list above does not know are unknown at `COMMIT`), or in
+the caller's context ending is never
 retried or reported until the outcome is known: the attempt's backend, which may still be
 deciding inside `COMMIT`, is first followed to its exit under a context the caller's
 cancellation no longer governs, bounded by the
@@ -1147,7 +1151,11 @@ the source name: the shadow's OID is reported as the committed swap it was, its 
 re-derived from what
 the swap left behind, the source's OID as a rollback carrying the connection error, and any
 other state — no relation, or one the build never proved — is refused as
-`cutover-outcome-ambiguous`. The resume path honours the same rule from the other side: a
+`cutover-outcome-ambiguous`. The lost-attempt path's read is bounded by the same
+`lock_timeout` plus `statement_timeout`, and a read that fails or reaches that bound is refused
+as `cutover-outcome-ambiguous` too, never as a rollback
+(`TestResolveUnknownOutcomeRefusesACatalogReadThatFailed`,
+`TestReadOutcomeEndsWhenTheServerStopsAnswering`). The resume path honours the same rule from the other side: a
 checkpoint row in `cutover` is refused by `InspectResume` and `Reconciler.Reconcile` as
 `resume-row-cutover` before any slot is touched, since only `InspectSwapped` can say which
 table bears the source name, and a reconcile that dropped the slot or recopied the shadow
