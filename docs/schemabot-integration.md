@@ -1165,9 +1165,9 @@ earlier build's invalid index shows the build only once that removal is done, an
 `ADD CONSTRAINT ... USING INDEX` shows as a brief statement after its build. An attach can run
 several builds in a row, and between two of them no build is running, so `CancelBuild` returns
 `progress.ErrNoActiveBuild` and the next build still starts: to stop the whole attach, retry
-`CancelBuild` while the run is alive, or end the run's context. Only the attach hands its
-tracker to the key builds; `AddPartitionedKeyAsStep` reports each leaf's statement, but its
-builds do not yet report progress or answer `CancelBuild`. The codes are in [execution-model](execution-model.md#outcome-codes).
+`CancelBuild` while the run is alive, or end the run's context. `AddPartitionedKeyAsStep`
+hands its tracker to each leaf's key build the same way: the build shows with its live progress
+and `CancelBuild` stops it, with the same outcome. The codes are in [execution-model](execution-model.md#outcome-codes).
 
 #### Abandoning a stopped attach
 
