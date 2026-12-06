@@ -124,7 +124,12 @@ func (f attachPartitionFlow) createTable(ctx context.Context) error {
 		if ok {
 			return refuseTableWithRows(ctx, tx, found)
 		}
-		create := createPartitionTableSQL(table, pgx.Identifier{f.attach.ParentSchema, f.attach.Parent}.Sanitize())
+		parent := pgx.Identifier{f.attach.ParentSchema, f.attach.Parent}.Sanitize()
+		var tablespace, accessMethod string
+		if err := tx.QueryRow(ctx, parentPlacementSQL, parent).Scan(&tablespace, &accessMethod); err != nil {
+			return fmt.Errorf("read the tablespace and access method of %s: %w", parent, err)
+		}
+		create := createPartitionTableSQL(table, parent, tablespace, accessMethod)
 		f.started(progress.OperationBrief, create)
 		if _, err := tx.Exec(ctx, create); err != nil {
 			return fmt.Errorf("create the table %s: %w", table, err)
@@ -208,10 +213,31 @@ func (f attachPartitionFlow) refuseParent(ctx context.Context, schema string) er
 	return err
 }
 
+// parentPlacementSQL reads the tablespace and table access method a
+// partitioned parent records for the partitions created under it, each
+// empty when it records none. Only PostgreSQL 17 and later record an access
+// method on a partitioned table.
+const parentPlacementSQL = `
+SELECT COALESCE(t.spcname, ''), COALESCE(a.amname, '')
+  FROM pg_catalog.pg_class c
+  LEFT JOIN pg_catalog.pg_tablespace t ON t.oid = c.reltablespace
+  LEFT JOIN pg_catalog.pg_am a ON a.oid = c.relam
+ WHERE c.oid = $1::pg_catalog.regclass`
+
 // createPartitionTableSQL creates table standalone with parent's columns:
 // what CREATE TABLE ... PARTITION OF gives a partition before it attaches
-// it, less the identity, which the attach gives.
-func createPartitionTableSQL(table, parent string) string {
-	return "CREATE TABLE " + table + " (LIKE " + parent +
+// it, less the identity, which the attach gives. The partition takes the
+// parent's tablespace and access method when the parent records one, as
+// PARTITION OF gives it; otherwise default_tablespace and
+// default_table_access_method choose, for both.
+func createPartitionTableSQL(table, parent, tablespace, accessMethod string) string {
+	sql := "CREATE TABLE " + table + " (LIKE " + parent +
 		" INCLUDING DEFAULTS INCLUDING GENERATED INCLUDING STORAGE INCLUDING COMPRESSION INCLUDING CONSTRAINTS)"
+	if accessMethod != "" {
+		sql += " USING " + pgx.Identifier{accessMethod}.Sanitize()
+	}
+	if tablespace != "" {
+		sql += " TABLESPACE " + pgx.Identifier{tablespace}.Sanitize()
+	}
+	return sql
 }
