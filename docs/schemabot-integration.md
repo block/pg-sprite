@@ -700,6 +700,26 @@ hold still stand, so read that refusal by its cause. The verdict has no format v
 own: a pg-sprite build older than the field never writes it, so an adapter that must tell "no
 run stands" from "not reported" records the binary's version beside the verdict.
 
+A `partitioned-index-rebuild` refusal names, in `partitioned_indexes`, every partitioned index
+that reads the retyped column, in name order, so an adapter can tell the operator which
+index stands in the way, and whether dropping it is a way forward, without parsing `detail`.
+Each entry has `name`, the index schema-qualified with every identifier quoted, as `DROP
+INDEX` takes it; `kind`, `plain` for a standalone index that enforces nothing, `unique` for a
+standalone unique index, or `constraint` for the index a primary key, unique, or exclusion
+constraint is backed by; and `constraint`, that constraint's name, quoted, present only under
+`kind: constraint`. The drop-first path (drop the index in a run of its own, retype, recreate
+it) runs the change without the tree-wide lock only when every entry is `plain`
+(`preflight.PartitionedIndex.Droppable`), and `detail` offers it only then: while a unique
+index is gone duplicates can be written and its rebuild then fails on them, and PostgreSQL
+drops a constraint's index only with its constraint, so with any other kind the `detail`
+offers only the locked `--force` run, or a change that keeps the values unique throughout.
+`migrate.Run` sets `Verdict.PartitionedIndexes`; `migrate.RunDesired` and
+`AdmitPlanCopySwapRoute` set `DesiredResult.PartitionedIndexes` (`partitioned_indexes` in its
+JSON) over every statement the plan routes there. The indexes ride on the planner's
+in-process decisions, as the cause does, so a `plan.Report` decoded from JSON gets neither.
+The field is absent on every other verdict and result, and, like `standing_run`, a build
+older than the field never writes it.
+
 The adapter supplies the route's policy on `migrate.Options.CopySwap`: `Enabled`, which opens
 the route for the run (the route is in preview; the zero value keeps it closed, so an adapter
 that has not decided to run copy-and-swap gets the `copy-and-swap-not-enabled` refusal for
