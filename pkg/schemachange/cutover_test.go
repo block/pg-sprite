@@ -6,11 +6,13 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -138,22 +140,80 @@ func TestOutcomeUnknownCoversLostConnectionsAndEndedContexts(t *testing.T) {
 
 // A failed COMMIT of the swap is a known rollback only when the server
 // answered it: the ROLLBACK pgx reports for an aborted transaction, or a
-// server error such as a deferred unique check. Any other failure leaves
-// the outcome unknown, including an error shape no list here knows, so a
-// driver, pooler, or proxy that reports a lost commit its own way still
-// sends the cutover to read the catalog rather than call the swap rolled
-// back.
+// server error of severity ERROR such as a deferred unique check. Any other
+// failure leaves the outcome unknown, including an error shape no list
+// here knows, so a driver, pooler, or proxy that reports a lost commit its
+// own way still sends the cutover to read the catalog rather than call the
+// swap rolled back.
 func TestCommitFailureIsUnknownUnlessTheServerAnswered(t *testing.T) {
 	wrap := func(err error) error { return fmt.Errorf("commit cutover of app.orders: %w", err) }
+	serverError := func(severity, code string) error {
+		return wrap(&pgconn.PgError{SeverityUnlocalized: severity, Code: code})
+	}
 
 	assert.False(t, outcomeUnknown(commitFailure(wrap(pgx.ErrTxCommitRollback))), "the server sent ROLLBACK")
-	assert.False(t, outcomeUnknown(commitFailure(wrap(&pgconn.PgError{Code: "23505"}))), "a deferred unique check failed at COMMIT")
+	assert.False(t, outcomeUnknown(commitFailure(serverError("ERROR", "23505"))), "a deferred unique check failed at COMMIT")
+	assert.False(t, outcomeUnknown(commitFailure(serverError("ERROR", "40001"))), "a serialization failure at COMMIT is the server's rollback")
 
 	assert.True(t, outcomeUnknown(commitFailure(wrap(errors.New("proxy: upstream reset")))), "an unrecognised failure is not a rollback")
-	assert.True(t, outcomeUnknown(commitFailure(wrap(&pgconn.PgError{Code: "08006"}))), "a connection exception is no answer")
-	assert.True(t, outcomeUnknown(commitFailure(wrap(&pgconn.PgError{Code: codeAdminShutdown}))), "a terminated backend is no answer")
+	assert.True(t, outcomeUnknown(commitFailure(serverError("ERROR", "08006"))), "a connection exception is no answer")
+	assert.True(t, outcomeUnknown(commitFailure(serverError("FATAL", codeAdminShutdown))), "a terminated backend is no answer")
+	assert.True(t, outcomeUnknown(commitFailure(serverError("ERROR", "40003"))), "statement_completion_unknown is no answer, even at severity ERROR")
+	assert.True(t, outcomeUnknown(commitFailure(serverError("FATAL", "25P03"))), "a session that ended is no answer, whatever its code")
+	assert.True(t, outcomeUnknown(commitFailure(wrap(&pgconn.PgError{Code: "23505"}))), "a server error without a severity is not known to be the server's answer")
 
 	assert.False(t, outcomeUnknown(errors.New("proxy: upstream reset")), "outside COMMIT, a statement the server failed rolled back")
+}
+
+// The catalog read that settles an unknown outcome runs under a context the
+// caller's cancellation no longer governs, so its own bound is what ends it
+// when a server accepts the connection and then never answers.
+func TestReadOutcomeEndsWhenTheServerStopsAnswering(t *testing.T) {
+	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	var (
+		mu       sync.Mutex
+		accepted []net.Conn
+		wg       sync.WaitGroup
+	)
+	wg.Go(func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			mu.Lock()
+			accepted = append(accepted, c)
+			mu.Unlock()
+		}
+	})
+	t.Cleanup(func() {
+		assert.NoError(t, ln.Close())
+		wg.Wait()
+		mu.Lock()
+		defer mu.Unlock()
+		for _, c := range accepted {
+			assert.NoError(t, c.Close())
+		}
+	})
+	pc, err := pgxpool.ParseConfig("postgres://stalled@" + ln.Addr().String() + "/stalled?sslmode=disable")
+	require.NoError(t, err)
+	pool, err := pgxpool.NewWithConfig(t.Context(), pc)
+	require.NoError(t, err)
+	t.Cleanup(pool.Close)
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := readOutcome(context.WithoutCancel(t.Context()), pool, Proof{Schema: "app", SourceTable: "orders"}, 200*time.Millisecond)
+		done <- err
+	}()
+	const readDeadline = 10 * time.Second
+	select {
+	case err := <-done:
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+	case <-time.After(readDeadline):
+		t.Fatal("the outcome read did not end while the server stayed silent")
+	}
 }
 
 // The identity clause replays every declared option of the source

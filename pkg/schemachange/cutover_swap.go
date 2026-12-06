@@ -73,11 +73,12 @@ func (e *commitUnansweredError) Unwrap() error { return e.err }
 // commitFailure classifies a failed COMMIT of the swap. It is a known
 // rollback only when the server answered: pgx reports the ROLLBACK the
 // server sent for an aborted transaction as pgx.ErrTxCommitRollback, and a
-// deferred check that failed at COMMIT comes back as a *pgconn.PgError.
-// Every other failure, a lost connection or a shutdown code among them, and
-// any error shape a driver, pooler, or proxy may produce that is not one of
-// those two, is marked unanswered, so an error this package does not
-// recognise is never reported as a rollback.
+// deferred check that failed at COMMIT comes back as a *pgconn.PgError of
+// severity ERROR. Every other failure, a lost connection, a shutdown code,
+// a session-ending FATAL or PANIC, or statement_completion_unknown among
+// them, and any error shape a driver, pooler, or proxy may produce that is
+// not one of those two, is marked unanswered, so an error this package
+// does not recognise is never reported as a rollback.
 func commitFailure(err error) error {
 	if commitAnswered(err) {
 		return err
@@ -85,15 +86,31 @@ func commitFailure(err error) error {
 	return &commitUnansweredError{err: err}
 }
 
+// codeStatementCompletionUnknown is the SQLSTATE PostgreSQL defines for a
+// statement whose completion is unknown, whatever its severity.
+const codeStatementCompletionUnknown = "40003"
+
+// severityError is the unlocalized severity of an error that ended the
+// statement and left the session open. FATAL and PANIC end the session,
+// which says it went away rather than that it answered the COMMIT.
+const severityError = "ERROR"
+
 // commitAnswered reports whether the server answered a COMMIT with a
-// rollback: pgx.ErrTxCommitRollback, or a *pgconn.PgError that does not
-// say the connection ended.
+// rollback: pgx.ErrTxCommitRollback, or a *pgconn.PgError of severity
+// ERROR whose code says neither that the connection ended nor that the
+// statement's completion is unknown.
 func commitAnswered(err error) bool {
 	if errors.Is(err, pgx.ErrTxCommitRollback) {
 		return true
 	}
 	pgErr, ok := errors.AsType[*pgconn.PgError](err)
 	if !ok {
+		return false
+	}
+	if pgErr.SeverityUnlocalized != severityError {
+		return false
+	}
+	if pgErr.Code == codeStatementCompletionUnknown {
 		return false
 	}
 	return !connectionEndedCode(pgErr.Code)

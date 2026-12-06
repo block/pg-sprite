@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -60,7 +61,7 @@ func resolveUnknownOutcome(ctx context.Context, pool *pgxpool.Pool, ready Cutove
 		return SwappedTable{}, refuse(CauseOutcomeAmbiguous, []error{lost, err},
 			"the outcome of the cutover of %s.%s cannot be read while its attempt is still running", schema, source)
 	}
-	swapped, err := readOutcome(ctx, pool, ready.built.Proof())
+	swapped, err := readOutcome(ctx, pool, ready.built.Proof(), opts.lockTimeout()+opts.statementTimeout())
 	switch {
 	case err == nil:
 		// INV: LK-4
@@ -69,14 +70,25 @@ func resolveUnknownOutcome(ctx context.Context, pool *pgxpool.Pool, ready Cutove
 		return swapped, nil
 	case errors.Is(err, ErrNotSwapped):
 		return SwappedTable{}, rolledBack(fmt.Errorf("cutover of %s.%s rolled back when its attempt was cut short: %w", schema, source, lost))
-	default:
+	case RefusalCauseOf(err) != "":
+		// The catalog answered with a refusal of its own cause, such as a
+		// relation the build never proved bearing the source's name.
 		return SwappedTable{}, errors.Join(lost, err)
+	default:
+		// INV: LK-4
+		return SwappedTable{}, refuse(CauseOutcomeAmbiguous, []error{lost, err},
+			"the outcome of the cutover of %s.%s cannot be read from the catalog", schema, source)
 	}
 }
 
 // readOutcome reads the swap's outcome from a fresh connection, in a
-// read-only transaction that is rolled back either way.
-func readOutcome(ctx context.Context, pool *pgxpool.Pool, expected Proof) (SwappedTable, error) {
+// read-only transaction that is rolled back either way. The read runs
+// under the caller's stripped cancellation, so bound bounds it instead: a
+// server that accepts the connection and then stalls ends the read rather
+// than holding the caller.
+func readOutcome(ctx context.Context, pool *pgxpool.Pool, expected Proof, bound time.Duration) (SwappedTable, error) {
+	ctx, cancel := context.WithTimeout(ctx, bound)
+	defer cancel()
 	tx, err := pool.BeginTx(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly})
 	if err != nil {
 		return SwappedTable{}, fmt.Errorf("inspect cutover outcome for %s.%s: %w", expected.Schema, expected.SourceTable, err)
