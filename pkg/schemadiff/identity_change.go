@@ -53,9 +53,12 @@ func gainIdentityRefusal(table string, live, desired Column, indexed bool) strin
 		return text
 	}
 	text += ", or run `" + command + "` on the target, then plan again; "
-	if indexed {
+	switch {
+	case indexed:
 		text += "the sequence is set past every id the table holds when the transaction commits"
-	} else {
+	case live.SequenceDefault:
+		text += "the column leads no index, so the sequence continues from the old sequence's position rather than the column's maximum, which would scan the whole table under the lock"
+	default:
 		text += "the column leads no index, so reading its maximum under the table lock would scan the whole table: set the sequence from the column's maximum value with setval before the next insert"
 	}
 	if live.SequenceDefault {
@@ -65,13 +68,18 @@ func gainIdentityRefusal(table string, live, desired Column, indexed bool) strin
 }
 
 // addIdentityCommand is the command that gives a NOT NULL column the
-// identity desired declares. The ALTER takes ACCESS EXCLUSIVE until the
-// commit. When an index leads the column (indexed), the setval that follows
-// reads its maximum from that index, which no writer can move: the sequence's
-// next value is the greater of the id after the highest one the table holds,
-// the sequence the column's serial default read (its next value), and the
-// start the file declares. Without such an index the maximum is a table scan,
-// so the command leaves the sequence to the operator. A column default goes in
+// identity desired declares. It runs as one transaction that bounds its wait
+// for the table lock, as the engine bounds its own DDL, so a long reader
+// makes it fail rather than queue every read and write behind it. The ALTER
+// takes ACCESS EXCLUSIVE until the commit. When an index leads the column
+// (indexed), the setval that follows reads its maximum from that index, which
+// no writer can move: the sequence's next value is the greater of the id after
+// the highest one the table holds, the sequence the column's serial default
+// read (its next value), and the start the file declares. Without such an
+// index the maximum is a table scan. A serial's inserts relied on its default,
+// so its new sequence continues from the old one's position, which needs no
+// scan; a plain column's inserts supply the id, so the command leaves its
+// sequence to the operator. A column default goes in
 // the same ALTER, since PostgreSQL refuses to add an identity beside one, and a
 // serial's sequence is released from the column so the column owns one
 // sequence only. The sequence is declared as the file declares it, so the plan
@@ -109,15 +117,21 @@ func addIdentityCommand(table string, live, desired Column, indexed bool) (strin
 	if release != "" {
 		steps = append(steps, release)
 	}
-	if indexed {
-		steps = append(steps, fmt.Sprintf("SELECT setval(pg_get_serial_sequence(%s, %s), greatest(%s), false) FROM %s;",
-			quoteLiteral(table), quoteLiteral(live.Name), next, table))
+	sequence := fmt.Sprintf("pg_get_serial_sequence(%s, %s)", quoteLiteral(table), quoteLiteral(live.Name))
+	switch {
+	case indexed:
+		steps = append(steps, fmt.Sprintf("SELECT setval(%s, greatest(%s), false) FROM %s;", sequence, next, table))
+	case live.SequenceDefault:
+		steps = append(steps, fmt.Sprintf("SELECT setval(%s, greatest(%d, (SELECT last_value FROM %s) + 1), false);",
+			sequence, start, live.SequenceName))
 	}
-	if len(steps) == 1 {
-		return steps[0], true
-	}
-	return "BEGIN; " + strings.Join(steps, " ") + " COMMIT;", true
+	return fmt.Sprintf("BEGIN; SET LOCAL lock_timeout = '%s'; %s COMMIT;", identityLockTimeout, strings.Join(steps, " ")), true
 }
+
+// identityLockTimeout bounds how long the printed identity command waits for
+// the table lock. It is the engine's own default for a DDL session
+// (dbconn.DefaultLockTimeout), which a test holds it to.
+const identityLockTimeout = "3s"
 
 // columnLeadsIndex reports whether the live table has a valid, whole-table
 // btree whose first key is the named column, whether as its primary key, a
