@@ -252,6 +252,15 @@ type partitionedFKRequest struct {
 	schema string
 	table  string
 	spec   partitionedFKSpec
+	// tableOID and refOID, when set, are the table and the referenced table
+	// a caller already resolved and proved: the build refuses any other
+	// table under either name.
+	tableOID uint32
+	refOID   uint32
+	// takeAnyName, when set, takes the one validated foreign key of the
+	// requested definition the table already has, under any name, as the
+	// finished work, as an ATTACH PARTITION adopts it.
+	takeAnyName bool
 }
 
 // admitPartitionedFK is the executor's own admission check: the statement's
