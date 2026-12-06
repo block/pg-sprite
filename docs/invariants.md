@@ -993,7 +993,10 @@ statements, from the attach through its read-back and commit
 The step first locks the partition `SHARE UPDATE EXCLUSIVE`, which `lock_timeout` bounds the
 same way and which also waits behind `VACUUM`, `ANALYZE`, and index builds on that partition.
 The leaf step of an online partitioned `PRIMARY KEY` or `UNIQUE` (`ensureLeafKey`, unexported,
-also reached through the attach index step in `pkg/executor/attach_index.go` for a table to attach)
+also reached through the attach index step in `pkg/executor/attach_index.go` for a plain table to
+attach, and through the whole partitioned key build for a partitioned one, whose own
+`ADD CONSTRAINT` then holds `ACCESS EXCLUSIVE` on the table and every leaf for one brief transaction
+that builds nothing: `TestEnsureAttachIndexesGivesAPartitionedTableThePrimaryKey`)
 takes `ACCESS EXCLUSIVE` on one leaf only for `ADD CONSTRAINT ... USING INDEX` on an index already
 built concurrently, in a brief transaction under both bounds. A primary key over a column the leaf
 allows to be NULL, or whose not-null constraint is `NOT VALID` on PostgreSQL 18, would make that
@@ -1946,9 +1949,10 @@ identity and names them (`TestEnsureLeafKeyRefusals`'s detach, drop, and detach-
 parent is still a partitioned table and the table to attach still that table, of the kind it was
 resolved as (plain or partitioned), a partition or inheritance child of nothing
 (`standaloneNodeSQL` through `proveNodeIn`;
-`TestEnsureAttachIndexesRefusesATableOrParentItDoesNotTake`); the partitioned index build it runs
-on a partitioned table to attach refuses, as an invariant violation, a name that resolves to any
-table but the one the step proved (`TestRunPartitionedIndexRefusesATableRenamedIntoTheResolvedOnesName`);
+`TestEnsureAttachIndexesRefusesATableOrParentItDoesNotTake`); the partitioned index build and the partitioned key build it runs
+on a partitioned table to attach each refuse, as an invariant violation, a name that resolves to any
+table but the one the step proved (`TestRunPartitionedIndexRefusesATableRenamedIntoTheResolvedOnesName`,
+`TestRunPartitionedKeyRefusesATableRenamedIntoTheResolvedOnesName`);
 the attach foreign key step
 (`pkg/executor/attach_foreign_key.go` and `attach_foreign_key_partitioned.go`, unexported) proves
 the same before and after each foreign key, and the partitioned foreign key build it runs on a

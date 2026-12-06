@@ -34,7 +34,9 @@ import (
 // transaction that builds nothing. The build's own refusals apply to the
 // table's tree, and a key the build cannot give (attachKeySpec) is refused
 // before anything is built. The build reports to tracker on runStep, which
-// may be nil and 0.
+// may be nil and 0. An attach abandoned after this step leaves the key on
+// the table and on every leaf, each with its unique index, under the
+// derived names; a rerun takes them as they stand.
 func ensureAttachPartitionedKey(ctx context.Context, pool *pgxpool.Pool, tx briefTx, pi parentIndex, table partitionNode,
 	paired uint32, names map[uint32]string, b ConcurrentBudget, tracker *progress.Tracker, runStep int) (attachIndexResult, error) {
 	if paired != 0 {
@@ -45,15 +47,17 @@ func ensureAttachPartitionedKey(ctx context.Context, pool *pgxpool.Pool, tx brie
 		return attachIndexResult{}, err
 	}
 	spec.name = derivedPartitionIndexName(pi.constraint, table.oid)
-	// INV: ST-7 — as for the partitioned index build: the build keys every
-	// step on the OID it resolves by name, and the reads around it prove
-	// the name is still the table the run resolved.
+	// INV: ST-7 — as for the partitioned index build: the build resolves
+	// the table by name, refuses a name that no longer resolves to
+	// table.oid, and keys every step on that OID, and the reads around it
+	// prove the name is still the table the run resolved.
 	if err := proveAttachNode(ctx, tx, table); err != nil {
 		return attachIndexResult{}, err
 	}
-	rep, err := runPartitionedKey(ctx, pool, partitionedKeyRequest{schema: table.schema, table: table.name, spec: spec}, b, tracker, runStep)
+	req := partitionedKeyRequest{schema: table.schema, table: table.name, spec: spec, tableOID: table.oid}
+	rep, err := runPartitionedKey(ctx, pool, req, b, tracker, runStep)
 	if err != nil {
-		return attachIndexResult{}, fmt.Errorf("build the key constraint %s of %s: %w", spec.name, table.qualified(), err)
+		return attachIndexResult{}, fmt.Errorf("build the key of %s for the parent's %s: %w", table.qualified(), pi.constraint, err)
 	}
 	var indexOID uint32
 	err = tx.read(ctx, "read the key constraint of "+table.qualified(), func(ctx context.Context, q querier) error {
