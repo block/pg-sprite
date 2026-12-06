@@ -34,7 +34,8 @@ var (
 	// attaches does not exist, is not a plain table, is already a partition
 	// or inheritance child of another table, or does not have the parent's
 	// columns by name, type, and collation; or when the parent's DEFAULT
-	// partition is not a plain table, which the flow cannot prove online.
+	// partition is not a plain or partitioned table, or has a partition
+	// below it that is neither, whose rows the flow cannot prove online.
 	// Every one of these is read before anything is changed.
 	ErrAttachPartitionTable = errors.New("the table to attach is not a standalone plain table with the parent's columns")
 	// ErrAttachPartitionDefaultWindow is returned, before anything is
@@ -458,7 +459,8 @@ func attachProofStepKind(p attachProof) AttachPartitionStepKind {
 // resolve resolves the parent, the table as the statement spells it under
 // the attempt's search_path, and the parent's DEFAULT partition, and refuses
 // a table that is not a plain table with the parent's columns, and a DEFAULT
-// partition that is not a plain table.
+// partition whose rows the exclusion proof cannot prove
+// (requireAttachDefaultTree).
 func (f attachPartitionFlow) resolve(ctx context.Context) (attachResolved, error) {
 	var r attachResolved
 	err := briefTx{pool: f.pool}.run(ctx, "resolve the tables of the attach", f.searchPath, false, func(ctx context.Context, tx pgx.Tx) error {
@@ -554,13 +556,23 @@ func requireAttachDefaultTree(ctx context.Context, q querier, defaultOID uint32,
 		ErrAttachPartitionTable, rel, spelled, relkind)
 }
 
-// attachDefaultTreeKindSQL finds, in the DEFAULT partition's tree, which
-// lists the DEFAULT partition itself and every partition below it at any
-// level, a relation that is neither a plain nor a partitioned table, in
-// name order. Every relation, operator, and function is
-// pg_catalog-qualified (CO-9).
-const attachDefaultTreeKindSQL = `SELECT c.oid::pg_catalog.regclass::pg_catalog.text, c.relkind::pg_catalog.text
-	  FROM pg_catalog.pg_partition_tree($1::pg_catalog.oid::pg_catalog.regclass) t
+// attachDefaultTreeKindSQL finds, in the DEFAULT partition's tree, the
+// DEFAULT partition itself and every partition below it at any level, a
+// relation that is neither a plain nor a partitioned table, in name order.
+// It walks pg_inherits rather than calling pg_partition_tree, which takes
+// ACCESS SHARE on every partition it lists, so the dry run and the run's
+// first read do not queue behind a session waiting on a leaf; under the
+// ATTACH's locks the tree is already held. Every relation, operator, and
+// function is pg_catalog-qualified (CO-9).
+const attachDefaultTreeKindSQL = `WITH RECURSIVE tree(relid) AS (
+	    SELECT $1::pg_catalog.oid
+	    UNION ALL
+	    SELECT i.inhrelid
+	      FROM pg_catalog.pg_inherits i
+	      JOIN tree ON i.inhparent OPERATOR(pg_catalog.=) tree.relid
+	)
+	SELECT c.oid::pg_catalog.regclass::pg_catalog.text, c.relkind::pg_catalog.text
+	  FROM tree t
 	  JOIN pg_catalog.pg_class c ON c.oid OPERATOR(pg_catalog.=) t.relid
 	 WHERE c.relkind::pg_catalog.text NOT IN ('r', 'p')
 	 ORDER BY 1

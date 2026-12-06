@@ -203,10 +203,7 @@ func (s partitionedFKSpec) validateCodes() error {
 func (s partitionedFKSpec) clause() string {
 	match, _ := fkMatchClause(s.match)
 	onUpdate, _ := fkActionClause(s.onUpdate)
-	onDelete, _ := fkActionClause(s.onDelete)
-	if len(s.deleteSetColumns) > 0 {
-		onDelete += " (" + quotedColumns(s.deleteSetColumns) + ")"
-	}
+	onDelete := s.onDeleteClause()
 	deferrable := "NOT DEFERRABLE"
 	if s.deferrable {
 		deferrable = "DEFERRABLE"
@@ -222,6 +219,16 @@ func (s partitionedFKSpec) clause() string {
 	return "FOREIGN KEY (" + quotedColumns(s.columns) + ") REFERENCES " +
 		pgx.Identifier{s.refSchema, s.refTable}.Sanitize() + refColumns +
 		match + " ON UPDATE " + onUpdate + " ON DELETE " + onDelete + " " + deferrable + " " + initially
+}
+
+// onDeleteClause renders the foreign key's ON DELETE action with its column
+// list, as ALTER TABLE spells it after ON DELETE.
+func (s partitionedFKSpec) onDeleteClause() string {
+	onDelete, _ := fkActionClause(s.onDelete)
+	if len(s.deleteSetColumns) > 0 {
+		onDelete += " (" + quotedColumns(s.deleteSetColumns) + ")"
+	}
+	return onDelete
 }
 
 // quotedColumns joins column names, each quoted.

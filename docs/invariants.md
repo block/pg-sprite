@@ -1236,7 +1236,9 @@ by hand, statement by statement, holds no lock and shows no progress between two
 statements, so the advisory lock, which every pg-sprite build holds for its whole run, is
 the only guard for a build between steps; the hand-run build's next attach then fails, and
 nothing else is lost. A drop that makes way for an index the desired file redefines under
-the same name is not this drop: it keeps the accepted blocking drop. A plain table's
+the same name is not this drop: it keeps the accepted blocking drop. `migrate --alter`
+takes the same drop for the plain `DROP INDEX` of such an index, with the definition read
+from the live catalog just before in place of the planned one. A plain table's
 invalid index is still never dropped by the diff.
 *Enforced:* `pkg/executor` recovery (`recoverAbandonedIndex`, shared by both entry points
 `RebuildAbandonedIndex` and `DropAbandonedIndex`): locked re-verification and rename,
@@ -1249,7 +1251,14 @@ database; the unwind in `pkg/executor/partitioned_index_unwind.go` (`proveUnwind
 `TestBuildPartitionedIndexNamesWhatRemainsWhenItsUnwindIsLockedOut`, and
 `TestBuildPartitionedIndexKeepsTheParentOverAnAdoptedIndex`; and
 `DropUnfinishedPartitionedIndex` for a partitioned table's leftover, with held-lock,
-visible-builder, and turned-valid refusal tests that drop nothing. *Source:*
+visible-builder, and turned-valid refusal tests that drop nothing; its imperative front
+door, `pkg/migrate` (`GateWithCatalog`, `admitUnfinishedPartitionedIndexDrop`), with
+`TestRunDropsAnUnfinishedPartitionedIndexBuildsLeftover`,
+`TestRunStopsTheUnfinishedIndexDropWhileTheTableLockIsHeld`,
+`TestRunStopsTheUnfinishedIndexDropWhileAPartitionIndexIsBuilding`, and
+`TestRunKeepsTheBlockingDropRefusalForAValidPartitionedIndex`, and in `internal/cli`
+`TestMigrateDropsAnUnfinishedPartitionedIndexBuildsLeftover` and
+`TestMigrateStopsTheUnfinishedIndexDropWhileTheTableLockIsHeld`. *Source:*
 PostgreSQL's session-level `ShareUpdateExclusiveLock` on the heap for every `CONCURRENTLY`
 index command; [invalid-index-recovery](invalid-index-recovery.md).
 
@@ -1898,7 +1907,8 @@ it). *Enforced:* `pkg/executor` (`ExecuteNative` and its `ExecuteNativeWithProgr
 `ExecuteNativeAdoptingWithProgress`, and `ExecuteNativeValidatingWithProgress` variants;
 `RunSequence` admission re-proves every step's
 target against the preflight proof before the first step executes; `ExecuteCreate` re-proves
-every desired statement's target against the absence proof the same way; `ExecuteIndexRename`
+every desired statement's target against the absence proof the same way; `ExecuteCreateSet`
+re-proves each change it makes to a live table against that table's preflight proof; `ExecuteIndexRename`
 (and `ExecuteIndexRenameWithProgress`)
 and `ExecuteEnumValueAdd`, whose statements name an index or a type rather than a table,
 confirm in the catalog before the commit that the statement reached the object the engine
@@ -2205,7 +2215,10 @@ Each refusal is a preflight **error with a stated reason** — never a warning, 
   (`migrate.AdmitPlanPartitionedForeignKeys`, see [ST-6](#st-6--preflight-before-the-first-write)), and one whose shape it does
   not admit keeps the `NOT VALID` plan and is refused. `migrate --alter` reads the kind of the index a single-index `DROP INDEX` names and
   refuses a partitioned index's drop, plain or concurrent, with the same cause, never naming the
-  concurrent idiom PostgreSQL rejects for it. The plan keeps a desired-state drop of a
+  concurrent idiom PostgreSQL rejects for it, except the plain drop of an invalid one, an
+  unfinished build's leftover, which it runs as the proven drop of
+  [LK-5](#lk-5--an-index-is-dropped-only-by-proven-identity-under-the-lock-that-excludes-its-builder)
+  under `--allow-destructive` alone. The plan keeps a desired-state drop of a
   partitioned index refused, except the drop of an invalid one the desired file no longer
   declares, an unfinished build's leftover, which runs as the proven drop of
   [LK-5](#lk-5--an-index-is-dropped-only-by-proven-identity-under-the-lock-that-excludes-its-builder); a desired-state run lifts only that refusal, running the plain
