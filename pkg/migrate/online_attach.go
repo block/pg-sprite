@@ -27,8 +27,9 @@ import (
 // its one meaning: the blocking ATTACH as written.
 //
 // Long work on a large table is the attach's purpose, so it is not size
-// guarded. The connected role needs the index-build tier on the parent,
-// since the attach builds the parent's indexes on the new table.
+// guarded. The connected role needs the index-build tier on the parent and
+// on the table it attaches, since the attach builds the parent's indexes on
+// the new table, which only a member of its owner may change.
 //
 // The attach's upfront refusals (onlineAttachRefusal) are refusals with
 // nothing added: each is decided before the attach gives the table
@@ -48,6 +49,13 @@ func onlineAttach(ctx context.Context, pool *pgxpool.Pool, st statement.Statemen
 		return verdict.Verdict{}, err
 	}
 	logger.Debug("privilege preflight passed", "role", priv.Role(), "owner", priv.Owner(), "tier", preflight.TierIndexBuild.String())
+	v, refused, err := attachedTablePrivilegeRefusal(ctx, pool, st)
+	if err != nil {
+		return verdict.Verdict{}, err
+	}
+	if refused {
+		return v, nil
+	}
 	if err := checkPartitionedIndexConnection(ctx, pool, opts); err != nil {
 		return verdict.Verdict{}, fmt.Errorf("migrate: %w", err)
 	}
@@ -88,6 +96,49 @@ func onlineAttach(ctx context.Context, pool *pgxpool.Pool, st statement.Statemen
 		Table:     qualified(st),
 		Detail:    onlineAttachDetail(rep),
 	}, nil
+}
+
+// attachedTablePrivilegeRefusal refuses the online attach when the connected
+// role lacks the index-build tier on the table the ATTACH names: PostgreSQL
+// lets only a member of that table's owner add the attach's proof CHECK,
+// build the parent's indexes on it, and attach it, and an index build needs
+// CREATE on the table's schema too. Without this check the run would stop
+// at its first step on the server's permission error. A table that does
+// not resolve, or is not a table, is left to the attach, which refuses it
+// as the table it cannot take.
+func attachedTablePrivilegeRefusal(ctx context.Context, pool *pgxpool.Pool, st statement.Statement) (verdict.Verdict, bool, error) {
+	attach, ok, err := statement.AttachedPartition(st.SQL())
+	if err != nil {
+		return verdict.Verdict{}, false, fmt.Errorf("parse the attach on %s: %w", qualified(st), err)
+	}
+	if !ok {
+		return verdict.Verdict{}, false, nil
+	}
+	_, err = preflight.CheckPrivileges(ctx, pool, attach.Schema, attach.Name,
+		preflight.Requirement{Tier: preflight.TierIndexBuild})
+	if privErr, ok := errors.AsType[*preflight.PrivilegeError](err); ok {
+		v := privilegeVerdict(st, privErr, false)
+		v.Detail = fmt.Sprintf("on the table to attach, %s: %s", attachedTableName(attach), v.Detail)
+		return v, true, nil
+	}
+	if errors.Is(err, preflight.ErrTableNotFound) {
+		return verdict.Verdict{}, false, nil
+	}
+	if errors.Is(err, preflight.ErrNotTable) {
+		return verdict.Verdict{}, false, nil
+	}
+	if err != nil {
+		return verdict.Verdict{}, false, fmt.Errorf("verify access to the table %s attaches: %w", qualified(st), err)
+	}
+	return verdict.Verdict{}, false, nil
+}
+
+// attachedTableName is the table an ATTACH names, as the statement spells it.
+func attachedTableName(attach statement.AttachPartition) string {
+	if attach.Schema == "" {
+		return attach.Name
+	}
+	return attach.Schema + "." + attach.Name
 }
 
 // onlineAttachRefusal classifies the online attach's upfront refusals, each
