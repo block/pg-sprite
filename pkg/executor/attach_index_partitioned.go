@@ -102,17 +102,17 @@ func ensureAttachPartitionedIndex(ctx context.Context, pool *pgxpool.Pool, pi pa
 	if err != nil {
 		return attachIndexResult{}, fmt.Errorf("make the index statement for %s: %w", table.qualified(), err)
 	}
-	req := partitionedIndexRequest{schema: table.schema, table: table.name, index: name, unique: pi.facts.unique}
+	req := partitionedIndexRequest{schema: table.schema, table: table.name, index: name, unique: pi.facts.unique, tableOID: table.oid}
 	if req.unique {
 		if req.keyElements, err = statement.IndexKeyElements(createSQL); err != nil {
 			return attachIndexResult{}, fmt.Errorf("read the key columns of index %s: %w", qualifiedName(table.schema, name), err)
 		}
 	}
-	// INV: ST-7 — the build resolves the table by name and keys every step
-	// on the OID it resolved. The reads before and after it prove the name
-	// is still the table the run resolved, a partitioned table and a
-	// partition of nothing, and the step's last read pairs only that
-	// table's indexes.
+	// INV: ST-7 — the build resolves the table by name, refuses a name that
+	// no longer resolves to table.oid, and keys every step on that OID. The
+	// reads before and after it prove the name is still the table the run
+	// resolved, a partitioned table and a partition of nothing, and the
+	// step's last read pairs only that table's indexes.
 	if err := proveAttachNode(ctx, briefTx{pool: pool}, table); err != nil {
 		return attachIndexResult{}, err
 	}

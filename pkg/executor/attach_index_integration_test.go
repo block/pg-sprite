@@ -1,6 +1,8 @@
 package executor
 
 import (
+	"context"
+	"fmt"
 	"testing"
 	"time"
 
@@ -642,6 +644,29 @@ func TestEnsureAttachIndexesRefusesATableOrParentItDoesNotTake(t *testing.T) {
 			_, err := ensureAttachIndexes(t.Context(), f.pool, f.parentOID(t, "events"), f.standalone(t, "events_2027"), attachIndexBudget, nil, 0, nil)
 			require.ErrorIs(t, err, ErrInvariantViolation)
 			assert.Empty(t, f.tableIndexes(t, "events_2027"))
+		})
+
+		// A foreign table resolved as one passes the proof, which checks
+		// the kind it was resolved as; the step's kind check refuses it.
+		t.Run("a foreign table", func(t *testing.T) {
+			f := newFixture(t)
+			f.exec(t, `CREATE FOREIGN DATA WRAPPER fdw_%[1]s`)
+			t.Cleanup(func() {
+				_, err := f.pool.Exec(context.WithoutCancel(t.Context()), fmt.Sprintf(`DROP FOREIGN DATA WRAPPER IF EXISTS fdw_%s CASCADE`, f.schema))
+				assert.NoError(t, err)
+			})
+			f.exec(t, events+`
+				CREATE SERVER srv_%[1]s FOREIGN DATA WRAPPER fdw_%[1]s;
+				CREATE FOREIGN TABLE %[1]s.events_2027 (
+					id bigint NOT NULL,
+					day date NOT NULL
+				) SERVER srv_%[1]s`)
+			table := f.standalone(t, "events_2027")
+			table.relkind = "f"
+
+			_, err := ensureAttachIndexes(t.Context(), f.pool, f.parentOID(t, "events"), table, attachIndexBudget, nil, 0, nil)
+			require.ErrorIs(t, err, errAttachIndexUnsupported)
+			assert.NotErrorIs(t, err, ErrInvariantViolation)
 		})
 	})
 }

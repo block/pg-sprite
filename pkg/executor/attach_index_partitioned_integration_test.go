@@ -8,6 +8,8 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/block/pg-sprite/pkg/progress"
 )
 
 // These tests run the index step on a table to attach that is itself
@@ -192,5 +194,98 @@ func TestEnsureAttachIndexesRefusesWhatThePartitionedBuildRefuses(t *testing.T) 
 			require.ErrorIs(t, err, ErrForeignTablePartition)
 			assert.Empty(t, f.tableIndexes(t, "visits_2027"))
 		})
+	})
+}
+
+// A parent unique index that holds every partition key of the parent and
+// of the table to attach, here (id, day, region), is built on the
+// partitioned table as a valid unique partitioned index, and the ATTACH
+// takes it.
+func TestEnsureAttachIndexesGivesAPartitionedTableAUniqueIndexThatHoldsItsPartitionKey(t *testing.T) {
+	withAttachProofServer(t, func(t *testing.T, newFixture func(t *testing.T) attachProofFixture) {
+		f := newFixture(t)
+		f.exec(t, visitsByRegion)
+		f.exec(t, `DROP INDEX %[1]s.visits_id_idx;
+			DROP INDEX %[1]s.visits_page_idx;
+			CREATE UNIQUE INDEX visits_id_day_region_key ON %[1]s.visits (id, day, region)`)
+		table := f.standalonePartitioned(t, "visits_2027")
+
+		results, err := ensureAttachIndexes(t.Context(), f.pool, f.parentOID(t, "visits"), table, attachIndexBudget, nil, 0, nil)
+		require.NoError(t, err)
+		require.Len(t, results, 1)
+		assert.Equal(t, attachIndexBuilt, results[0].action)
+		name := derivedPartitionIndexName("visits_id_day_region_key", table.oid)
+		assert.Equal(t, name, results[0].index)
+		assert.True(t, f.indexValid(t, name))
+		f.attachKeepsTheIndexes(t, "visits_2027", results, attachVisits2027)
+	})
+}
+
+// Two parent indexes of one definition each get their own partitioned
+// index on the table, under each one's derived name, and the ATTACH pairs
+// each with its own.
+func TestEnsureAttachIndexesGivesAPartitionedTableAnIndexForEachOfTwoIdenticalParentIndexes(t *testing.T) {
+	withAttachProofServer(t, func(t *testing.T, newFixture func(t *testing.T) attachProofFixture) {
+		f := newFixture(t)
+		f.exec(t, visitsByRegion)
+		f.exec(t, `DROP INDEX %[1]s.visits_page_idx;
+			CREATE INDEX visits_id_idx_b ON %[1]s.visits (id)`)
+		table := f.standalonePartitioned(t, "visits_2027")
+
+		results, err := ensureAttachIndexes(t.Context(), f.pool, f.parentOID(t, "visits"), table, attachIndexBudget, nil, 0, nil)
+		require.NoError(t, err)
+		require.Len(t, results, 2)
+		assert.Equal(t, []string{derivedPartitionIndexName("visits_id_idx", table.oid), derivedPartitionIndexName("visits_id_idx_b", table.oid)},
+			[]string{results[0].index, results[1].index})
+		f.attachKeepsTheIndexes(t, "visits_2027", results, attachVisits2027)
+	})
+}
+
+// The step hands the run's tracker and step to the partitioned build: each
+// partition's statements report as the run's step, and the partitions add
+// no steps to the run's total.
+func TestEnsureAttachIndexesReportsAPartitionedBuildAsTheRunsStep(t *testing.T) {
+	withAttachProofServer(t, func(t *testing.T, newFixture func(t *testing.T) attachProofFixture) {
+		f := newFixture(t)
+		f.exec(t, visitsByRegion)
+		f.exec(t, `DROP INDEX %[1]s.visits_page_idx`)
+		tracker, err := progress.NewTracker(progress.WallClock{})
+		require.NoError(t, err)
+		tracker.Start(4, progress.OperationAdmitting)
+
+		_, err = ensureAttachIndexes(t.Context(), f.pool, f.parentOID(t, "visits"), f.standalonePartitioned(t, "visits_2027"), attachIndexBudget, tracker, 2, nil)
+		require.NoError(t, err)
+		snapshot, err := tracker.Progress(t.Context())
+		require.NoError(t, err)
+		assert.Equal(t, 2, snapshot.Step, "the build reports as the run's step")
+		assert.Equal(t, 4, snapshot.TotalSteps, "the partitions add no steps to the run")
+	})
+}
+
+// The partitioned build resolves the table by name. When a caller passes
+// the OID it resolved and proved, a different table renamed into that name
+// is refused before anything is created on it.
+func TestRunPartitionedIndexRefusesATableRenamedIntoTheResolvedOnesName(t *testing.T) {
+	withAttachProofServer(t, func(t *testing.T, newFixture func(t *testing.T) attachProofFixture) {
+		f := newFixture(t)
+		f.exec(t, visitsByRegion)
+		resolved := f.standalonePartitioned(t, "visits_2027")
+		f.exec(t, `ALTER TABLE %[1]s.visits_2027 RENAME TO visits_2027_moved;
+			CREATE TABLE %[1]s.visits_2027 (
+				id bigint NOT NULL,
+				day date NOT NULL,
+				region text NOT NULL,
+				page text
+			) PARTITION BY LIST (region);
+			CREATE TABLE %[1]s.visits_2027_eu2 PARTITION OF %[1]s.visits_2027
+				FOR VALUES IN ('eu')`)
+		name := derivedPartitionIndexName("visits_id_idx", resolved.oid)
+		createSQL := fmt.Sprintf(`CREATE INDEX %s ON ONLY %s.visits_2027 (id)`, pgx.Identifier{name}.Sanitize(), pgx.Identifier{f.schema}.Sanitize())
+		req := partitionedIndexRequest{schema: f.schema, table: "visits_2027", index: name, tableOID: resolved.oid}
+
+		_, err := runPartitionedIndex(t.Context(), f.pool, req, createSQL, attachIndexBudget, nil, 0)
+		require.ErrorIs(t, err, ErrInvariantViolation)
+		assert.Empty(t, f.tableIndexes(t, "visits_2027"), "nothing was created on the replacement")
+		assert.Empty(t, f.tableIndexes(t, "visits_2027_eu2"))
 	})
 }

@@ -123,10 +123,11 @@ func TestEnsureAttachIndexesTakesAKeyAPartitionedTableHas(t *testing.T) {
 	})
 }
 
-// The partitioned key build takes only leaves directly under its table, so
-// a table to attach whose partition is itself partitioned is refused by
-// it, typed, before any leaf is given a key.
-func TestEnsureAttachIndexesRefusesAKeyOnATwoLevelPartitionedTable(t *testing.T) {
+// A table to attach whose partition is itself partitioned. The partitioned
+// key build gives every leaf at every level its key, and the
+// sub-partitioned partition's own key adopts the ones below it, so the step
+// gives the table its key as it does a one-level table.
+func TestEnsureAttachIndexesGivesAKeyToATwoLevelPartitionedTable(t *testing.T) {
 	withAttachProofServer(t, func(t *testing.T, newFixture func(t *testing.T) attachProofFixture) {
 		f := newFixture(t)
 		f.exec(t, `
@@ -149,10 +150,19 @@ func TestEnsureAttachIndexesRefusesAKeyOnATwoLevelPartitionedTable(t *testing.T)
 			CREATE TABLE %[1]s.visits_2027_us_low PARTITION OF %[1]s.visits_2027_us
 				FOR VALUES FROM (0) TO (100)`)
 
-		_, err := ensureAttachIndexes(t.Context(), f.pool, f.parentOID(t, "visits"), f.standalonePartitioned(t, "visits_2027"), attachIndexBudget, nil, 0, nil)
-		require.ErrorIs(t, err, ErrPartitionedKeySubPartitioned)
-		for _, rel := range []string{"visits_2027", "visits_2027_eu", "visits_2027_us", "visits_2027_us_low"} {
-			assert.Empty(t, f.tableIndexes(t, rel), rel)
+		table := f.standalonePartitioned(t, "visits_2027")
+		name := derivedPartitionIndexName("visits_pkey", table.oid)
+
+		results, err := ensureAttachIndexes(t.Context(), f.pool, f.parentOID(t, "visits"), table, attachIndexBudget, nil, 0, nil)
+		require.NoError(t, err)
+		require.Len(t, results, 1)
+		assert.Equal(t, attachIndexKeyed, results[0].action)
+		assert.Equal(t, name, results[0].index)
+		assert.Equal(t, []tableKey{{name: name}}, f.tableKeys(t, "visits_2027"))
+		for _, rel := range []string{"visits_2027_eu", "visits_2027_us", "visits_2027_us_low"} {
+			keys := f.tableKeys(t, rel)
+			require.Len(t, keys, 1, rel)
+			assert.True(t, keys[0].adopted, "%s's key is adopted by the table above it", rel)
 		}
 	})
 }

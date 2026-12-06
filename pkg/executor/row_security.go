@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -301,10 +302,32 @@ func rowSecurityTableShape(m schemadiff.Model) (schemadiff.Model, error) {
 	}
 	table := withoutExportOnlyRefusals(m)
 	table.RowSecurity = schemadiff.RowSecurity{}
-	if _, err := schemadiff.Render(table); err != nil {
+	// The table's own foreign keys are part of the shape its row-security
+	// file declares, so they render as the file writes them, a key into
+	// another schema qualified. A key another table holds on it is not, and
+	// stays refused.
+	if len(table.ReferencedBy) != 0 {
+		return schemadiff.Model{}, fmt.Errorf("%w: render table %q: referenced by foreign keys (%s): %w",
+			ErrRowSecurityTableShape, table.Table, strings.Join(table.ReferencedBy, ", "), schemadiff.ErrUnrenderableForeignKey)
+	}
+	opts := schemadiff.RenderOptions{ForeignKeys: true, ForeignKeySchemas: otherReferencedSchemas(table)}
+	if _, err := schemadiff.RenderWith(table, opts); err != nil {
 		return schemadiff.Model{}, fmt.Errorf("%w: %w", ErrRowSecurityTableShape, err)
 	}
 	return table, nil
+}
+
+// otherReferencedSchemas returns the schemas, other than the table's own,
+// that m's foreign keys reference a table in, in model order and without
+// duplicates.
+func otherReferencedSchemas(m schemadiff.Model) []string {
+	var schemas []string
+	for _, con := range m.Constraints {
+		if con.ForeignKey && con.ReferencesOtherSchema && con.References != nil && !slices.Contains(schemas, con.References.Schema) {
+			schemas = append(schemas, con.References.Schema)
+		}
+	}
+	return schemas
 }
 
 // withoutExportOnlyRefusals returns live without the facts that only an

@@ -672,6 +672,89 @@ func TestCopySwapRunVerdict(t *testing.T) {
 		assert.Contains(t, v.Detail, refused.Error()+"; the stop also met: save checkpoint row: connection reset; the run stopped and leaves shadow table")
 	})
 
+	// What the stopped run leaves rides on the verdict typed as well as in
+	// the detail, so a host that reads --json can warn that a slot retains
+	// WAL without parsing prose. A live run's slot is named as
+	// pg_replication_slots names it and its publication quoted, as DROP
+	// PUBLICATION takes it.
+	liveStandingRun := &verdict.StandingRun{
+		Shadow:      `"public"."_pgsprite_c200_new"`,
+		Hold:        verdict.StandingHoldSlot,
+		Slot:        "pgsprite_c200",
+		Publication: `"pgsprite_c200"`,
+		Phase:       "verifying",
+	}
+	t.Run("a resume refused on a held slot carries the slot and publication it leaves", func(t *testing.T) {
+		refused := &schemachange.RefusalError{Cause: schemachange.CauseResumeSlotHeld, Detail: "slot pgsprite_c200 is held by backend 4123"}
+		v, err := copySwapRunVerdict(st, holdSlot, fmt.Errorf("run: %w; %w", refused, liveStanding))
+		require.NoError(t, err)
+		assert.Equal(t, verdict.Cause(schemachange.CauseResumeSlotHeld), v.Cause)
+		assert.Equal(t, liveStandingRun, v.StandingRun)
+	})
+
+	t.Run("a refusal of a run that blocked writes carries its write fence and no slot", func(t *testing.T) {
+		refused := &schemachange.RefusalError{Cause: schemachange.CauseFidelityDrift, Detail: "source public.c200 metadata changed since the shadow was built: grants"}
+		fenced := &schemachange.StandingRunError{Schema: "public", Table: "c200", Shadow: "_pgsprite_c200_new", Hold: schemachange.HoldWriteFence, Phase: checkpoint.PhaseCopying}
+		v, err := copySwapRunVerdict(st, holdFence, fmt.Errorf("run: %w; %w", refused, fenced))
+		require.NoError(t, err)
+		assert.True(t, v.WritesBlocked)
+		assert.Equal(t, &verdict.StandingRun{
+			Shadow: `"public"."_pgsprite_c200_new"`,
+			Hold:   verdict.StandingHoldWriteFence,
+			Phase:  "copying",
+		}, v.StandingRun)
+	})
+
+	// The field is what the checkpoint row records, not a catalog reading:
+	// a run that blocked writes whose fence is gone from the table still
+	// names its write fence, and writes_blocked says that none stands.
+	t.Run("a refusal of a run whose recorded fence no longer stands carries the fence with writes not blocked", func(t *testing.T) {
+		refused := &schemachange.RefusalError{Cause: schemachange.CauseFidelityDrift, Detail: "source public.c200 metadata changed since the shadow was built: grants"}
+		fenced := &schemachange.StandingRunError{Schema: "public", Table: "c200", Shadow: "_pgsprite_c200_new", Hold: schemachange.HoldWriteFence, Phase: checkpoint.PhaseCopying}
+		v, err := copySwapRunVerdict(st, holdRowOnly, fmt.Errorf("run: %w; %w", refused, fenced))
+		require.NoError(t, err)
+		assert.False(t, v.WritesBlocked)
+		assert.Equal(t, &verdict.StandingRun{
+			Shadow: `"public"."_pgsprite_c200_new"`,
+			Hold:   verdict.StandingHoldWriteFence,
+			Phase:  "copying",
+		}, v.StandingRun)
+	})
+
+	// Every refusal the Runner names a stopped run beside carries the
+	// field, whichever account builds its detail: the changed source's,
+	// the slot backlog's figures, and the shared standing-run account.
+	t.Run("every refusal that names what the run leaves carries it typed", func(t *testing.T) {
+		backlog := &schemachange.SlotBacklogError{Slot: "pgsprite_c200", Unconfirmed: 200 << 20, Ceiling: 128 << 20}
+		for _, cause := range []schemachange.RefusalCause{
+			schemachange.CauseResumeSourceChanged, schemachange.CauseSchemaDrift, schemachange.CauseFidelityDrift,
+			schemachange.CauseResumeRowMismatch, schemachange.CauseCopyConversionDrift, schemachange.CauseResumeSlotHeld,
+			schemachange.CauseResumeSlotBacklog,
+		} {
+			t.Run(string(cause), func(t *testing.T) {
+				refused := &schemachange.RefusalError{Cause: cause, Detail: "the library's account"}
+				v, err := copySwapRunVerdict(st, holdSlot, fmt.Errorf("run: %w; %w; %w", refused, backlog, liveStanding))
+				require.NoError(t, err)
+				assert.Equal(t, verdict.Cause(cause), v.Cause)
+				assert.Equal(t, liveStandingRun, v.StandingRun)
+			})
+		}
+	})
+
+	t.Run("a refusal that names nothing the run leaves carries no standing run", func(t *testing.T) {
+		refused := &schemachange.RefusalError{Cause: schemachange.CauseResumeRowMismatch, Detail: "checkpoint row names slot pgsprite_other"}
+		v, err := copySwapRunVerdict(st, holdSlot, fmt.Errorf("run: %w", refused))
+		require.NoError(t, err)
+		assert.Nil(t, v.StandingRun)
+	})
+
+	t.Run("a stopped run naming a hold of unknown kind is an invariant violation", func(t *testing.T) {
+		refused := &schemachange.RefusalError{Cause: schemachange.CauseSchemaDrift, Detail: "source public.c200 changed shape since the shadow was built"}
+		unknown := &schemachange.StandingRunError{Schema: "public", Table: "c200", Shadow: "_pgsprite_c200_new", Hold: "lease", Phase: checkpoint.PhaseVerifying}
+		_, err := copySwapRunVerdict(st, holdSlot, fmt.Errorf("run: %w; %w", refused, unknown))
+		assert.ErrorIs(t, err, executor.ErrInvariantViolation)
+	})
+
 	t.Run("a cancelled run is coded as cancelled by the caller", func(t *testing.T) {
 		v, _ := copySwapRunVerdict(st, holdSlot, fmt.Errorf("copy: %w", context.Canceled))
 		assert.Equal(t, string(executor.CodeCancelledByCaller), v.Code)
@@ -727,6 +810,19 @@ func TestCopySwapRunVerdict(t *testing.T) {
 	t.Run("a breach of the shadow's invariants is coded as an invariant violation", func(t *testing.T) {
 		v, _ := copySwapRunVerdict(st, holdSlot, fmt.Errorf("gate: %w", schemachange.ErrInvariantViolation))
 		assert.Equal(t, string(executor.CodeInvariantViolation), v.Code)
+	})
+
+	// Another session's name colliding in pg_type carries a 23 code, but the
+	// relation it names is the server's own catalog, not the user's data: the
+	// run is left to resume, not coded as a data fault.
+	t.Run("a violation naming a pg_catalog relation is an execution failure", func(t *testing.T) {
+		collision := fmt.Errorf("verify: %w", &pgconn.PgError{
+			Code: "23505", SchemaName: "pg_catalog", TableName: "pg_type",
+			ConstraintName: "pg_type_typname_nsp_index",
+		})
+		assert.Equal(t, executor.CodeExecutionFailed, copySwapFailureCode(collision))
+		v, _ := copySwapRunVerdict(st, holdSlot, collision)
+		assert.Equal(t, string(executor.CodeExecutionFailed), v.Code)
 	})
 
 	t.Run("a rolled-back swap is an execution failure", func(t *testing.T) {
@@ -794,6 +890,7 @@ func TestCopySwapRunVerdictForAHeldTableLock(t *testing.T) {
 		Schema: "billing", Table: "orders",
 		Holder: dbconn.TableLockHolder{PID: 4242, ApplicationName: "pg-sprite"},
 	}
+	elsewhere := &dbconn.TableLockHeldElsewhereError{Schema: held.Schema, Table: held.Table, Holder: held.Holder}
 
 	for _, run := range []struct {
 		name string
@@ -826,7 +923,7 @@ func TestCopySwapRunVerdictForAHeldTableLock(t *testing.T) {
 	})
 
 	t.Run("a checkpoint save that sees the lock held elsewhere is an invariant violation", func(t *testing.T) {
-		runErr := fmt.Errorf("run billing.orders: save checkpoint: %w", fmt.Errorf("%w (LK-1): %w", checkpoint.ErrInvariantViolation, held))
+		runErr := fmt.Errorf("run billing.orders: save checkpoint: %w", fmt.Errorf("%w (LK-1): %w", checkpoint.ErrInvariantViolation, elsewhere))
 		v, _ := copySwapRunVerdict(st, holdSlot, runErr)
 		assert.Equal(t, string(executor.CodeInvariantViolation), v.Code)
 		_, refused := refusedForHeldTableLock(runErr)
@@ -834,11 +931,33 @@ func TestCopySwapRunVerdictForAHeldTableLock(t *testing.T) {
 	})
 
 	t.Run("a flush that sees the lock held elsewhere is an invariant violation", func(t *testing.T) {
-		runErr := fmt.Errorf("run billing.orders: catch up: %w", fmt.Errorf("%w (LK-1): %w", dbconn.ErrInvariantViolation, held))
+		runErr := fmt.Errorf("run billing.orders: catch up: %w", fmt.Errorf("%w (LK-1): %w", dbconn.ErrInvariantViolation, elsewhere))
 		v, _ := copySwapRunVerdict(st, holdSlot, runErr)
 		assert.Equal(t, string(executor.CodeInvariantViolation), v.Code)
 		_, refused := refusedForHeldTableLock(runErr)
 		assert.False(t, refused, "the run took its lock before the flush")
+	})
+
+	// An invariant sentinel outranks the acquisition's refusal riding in
+	// the same chain: the breach decides the code, never the retry.
+	t.Run("an invariant violation outranks an acquisition refusal in the same chain", func(t *testing.T) {
+		runErr := fmt.Errorf("run billing.orders: %w", fmt.Errorf("%w (LK-1): %w", dbconn.ErrInvariantViolation, held))
+		v, _ := copySwapRunVerdict(st, holdSlot, runErr)
+		assert.Equal(t, string(executor.CodeInvariantViolation), v.Code)
+		_, refused := refusedForHeldTableLock(runErr)
+		assert.False(t, refused, "the invariant chain is not the acquisition's refusal")
+	})
+
+	// A consumer that wraps Confirm's breach in no invariant sentinel of its
+	// own still reports the lost lock as a breach: the breach is its own
+	// type, not the acquisition's refusal.
+	t.Run("a bare confirmation that sees the lock held elsewhere is an invariant violation", func(t *testing.T) {
+		runErr := fmt.Errorf("run billing.orders: confirm the table lock: %w", elsewhere)
+		v, _ := copySwapRunVerdict(st, holdSlot, runErr)
+		assert.Equal(t, string(executor.CodeInvariantViolation), v.Code)
+		assert.Equal(t, executor.CodeInvariantViolation, copySwapFailureCode(runErr))
+		_, refused := refusedForHeldTableLock(runErr)
+		assert.False(t, refused, "the run took its lock before the confirmation")
 	})
 }
 
@@ -864,7 +983,8 @@ func TestCopySwapStoppedRemedyForAHeldTableLock(t *testing.T) {
 	assert.Contains(t, unnamed, "once the holder has ended")
 	assert.NotContains(t, unnamed, "starts from the beginning")
 
-	breach := copySwapStoppedRemedy("billing.orders", holdSlot, fmt.Errorf("%w (LK-1): %w", checkpoint.ErrInvariantViolation, held))
+	elsewhere := &dbconn.TableLockHeldElsewhereError{Schema: held.Schema, Table: held.Table, Holder: held.Holder}
+	breach := copySwapStoppedRemedy("billing.orders", holdSlot, fmt.Errorf("%w (LK-1): %w", checkpoint.ErrInvariantViolation, elsewhere))
 	assert.Contains(t, breach, "resumes from the row")
 	assert.NotContains(t, breach, "nothing was created or changed")
 }

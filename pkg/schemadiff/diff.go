@@ -207,10 +207,28 @@ type Change struct {
 	// index, so it stays destructive. Explanatory: the fingerprint covers
 	// the statements that build the object it names.
 	LookupsKeptBy string `json:"-"`
+	// RuleKeptBy is set on the DROP CONSTRAINT of a CHECK or foreign key
+	// when the desired table declares a constraint with the same definition
+	// under another name that is in place when the drop runs: the live
+	// table already has it as declared, or the drop waits for the plan to
+	// add it. It names that constraint, so a rename reads as one: every
+	// row stays checked against the same rule. The drop still removes the
+	// dropped constraint's name, so it stays destructive. Explanatory: the
+	// fingerprint covers the statements that add the constraint it names.
+	RuleKeptBy string `json:"-"`
 	// Renames is set on a ChangeRenameIndex: the live index the rename
 	// gives the desired name and the definition the plan matched it by.
 	// The rename runs only while the index still has that definition.
 	Renames *IndexRename `json:"-"`
+	// DropAndAdd is set on a ChangeSetGeneratedExpression: the one statement
+	// that replaces the expression on a server older than PostgreSQL 17,
+	// which has no SET EXPRESSION. It drops the column and adds it back
+	// under the desired definition, which also drops the column's indexes
+	// and constraints, fails while anything outside the
+	// table depends on the column, such as a view, policy, trigger, rule,
+	// or another table's foreign key, and moves the column to the end of the table. It is shown for
+	// review and never executed: the change it stands for is refused.
+	DropAndAdd string `json:"-"`
 }
 
 // DroppedKind names the kind of object a destructive change removes.
@@ -263,10 +281,22 @@ type DroppedObject struct {
 	// In-process only: the JSON plan carries Dependents, and execution
 	// checks only those.
 	DependentObjects []Dependent `json:"-"`
+	// Redefined, for an index, is set when the desired table declares an
+	// index of the same name with another definition: the drop makes way for
+	// that index rather than removing it. In-process only, as Replacement is.
+	Redefined bool `json:"-"`
 	// Replacement, for a constraint, is the index that replaces it, which
 	// the run attaches from the plan's [Change.Replacement]. The constraint
 	// is dropped only while that index is still in place.
 	Replacement *IndexReplacement `json:"-"`
+	// Invalid, for an index, reports that it was invalid when the diff read
+	// it. Only a partitioned parent's invalid index is ever dropped, and
+	// there it is a partitioned index build that did not finish: a plan
+	// routes its drop to the proof that no build is still running
+	// (plan.RouteUnfinishedPartitionedIndexDrops). In-process only: the
+	// statement's execution carries the route into the JSON plan and the
+	// fingerprint.
+	Invalid bool `json:"-"`
 }
 
 // Dependent is an object that goes with a column when the column is dropped.
@@ -390,6 +420,12 @@ type IndexReplacement struct {
 type ConstraintValidation struct {
 	Constraint string
 	Def        string
+	// ParentSchema is, on a foreign key, the schema of the table it
+	// references, and empty on every other constraint. Def names that table
+	// unqualified whenever the search_path the plan reads under resolves it,
+	// and that path holds both the constraint's own schema and public, so
+	// Def alone does not say which of the two holds the table.
+	ParentSchema string `json:",omitempty"`
 }
 
 // Diff derives the ordered statement list that converges live onto desired.
@@ -545,6 +581,7 @@ func Diff(schema string, live, desired Model) ([]Change, error) {
 		wait := waits(ch)
 		ch.UniquenessKeptBy = held.uniquenessKeeper(ch, wait, partitioned, desired)
 		ch.LookupsKeptBy, _ = held.lookupKeeper(ch, wait)
+		ch.RuleKeptBy = held.ruleKeeper(ch, wait)
 		switch {
 		case !wait:
 			changes = append(changes, ch)
@@ -606,7 +643,7 @@ func Diff(schema string, live, desired Model) ([]Change, error) {
 				SQL:         "DROP INDEX " + pgx.Identifier{schema, ix.Name}.Sanitize(),
 				Kind:        ChangeDropIndex,
 				Destructive: true,
-				Drops:       &DroppedObject{Kind: DroppedIndex, Name: ix.Name, Definition: ix.Def},
+				Drops:       &DroppedObject{Kind: DroppedIndex, Name: ix.Name, Definition: ix.Def, Invalid: ix.Invalid, Redefined: changed},
 			})
 		}
 	}
@@ -759,7 +796,7 @@ func Diff(schema string, live, desired Model) ([]Change, error) {
 			validate := Change{
 				SQL:       "ALTER TABLE " + table + " VALIDATE CONSTRAINT " + pgx.Identifier{con.Name}.Sanitize(),
 				Kind:      validateConstraintKind(con),
-				Validates: &ConstraintValidation{Constraint: con.Name, Def: had.Def},
+				Validates: &ConstraintValidation{Constraint: con.Name, Def: had.Def, ParentSchema: referencedSchema(had, schema)},
 			}
 			if con.ForeignKey {
 				foreignKeys = append(foreignKeys, validate)
@@ -776,7 +813,7 @@ func Diff(schema string, live, desired Model) ([]Change, error) {
 					return nil, fmt.Errorf("qualify foreign key %s: %w", con.Name, err)
 				}
 				sql = qualified
-				foreignKeys = append(foreignKeys, Change{SQL: sql, Kind: addConstraintKind(con), AddsNotValid: addedNotValid(con), References: con.References})
+				foreignKeys = append(foreignKeys, Change{SQL: sql, Kind: addConstraintKind(con), AddsNotValid: addedNotValid(con, schema), References: con.References})
 				continue
 			}
 			if isKey(con) {
@@ -789,7 +826,7 @@ func Diff(schema string, live, desired Model) ([]Change, error) {
 				}
 				sql = withOptions
 			}
-			changes = append(changes, Change{SQL: sql, Kind: addConstraintKind(con), AddsNotValid: addedNotValid(con), AddsKey: addedKey(con)})
+			changes = append(changes, Change{SQL: sql, Kind: addConstraintKind(con), AddsNotValid: addedNotValid(con, schema), AddsKey: addedKey(con)})
 		}
 	}
 
@@ -893,8 +930,9 @@ func alterColumnChanges(table string, live, desired Column) ([]Change, error) {
 	var changes []Change
 	if desired.IsGenerated() && live.Default != desired.Default {
 		changes = append(changes, Change{
-			SQL:  "ALTER TABLE " + table + " ALTER COLUMN " + col + " SET EXPRESSION AS (" + desired.Default + ")",
-			Kind: ChangeSetGeneratedExpression,
+			SQL:        "ALTER TABLE " + table + " ALTER COLUMN " + col + " SET EXPRESSION AS (" + desired.Default + ")",
+			Kind:       ChangeSetGeneratedExpression,
+			DropAndAdd: "ALTER TABLE " + table + " DROP COLUMN " + col + ", ADD COLUMN " + collatedColumnDef(desired),
 		})
 	}
 	if live.Type != desired.Type {
@@ -1149,27 +1187,37 @@ func checkSerialSequenceType(live, desired Column) error {
 	if have == want {
 		return nil
 	}
+	detail := &SerialSequenceType{Column: live.Name, Sequence: live.SequenceName, Live: have, Desired: want, ColumnRetyped: live.Type != desired.Type}
 	if narrows(have, want) {
 		// Narrowing the sequence fails once it has issued a value past the
 		// narrower type's maximum, so the file is what changes. When only
 		// the sequence was widened, ahead of widening the column, narrowing
 		// it back is the other way out.
 		if live.Type == desired.Type {
-			return unsupported(CauseSerialSequenceType,
+			return withSerialSequence(detail, unsupported(CauseSerialSequenceType,
 				"%w: column %q owns a sequence of type %s, but the desired column's sequence is %s; declare the column %s in the file to widen the column to match, or, if the sequence has issued no value past the %s maximum, run ALTER SEQUENCE %s AS %s on the target",
-				ErrUnsupportedChange, live.Name, have, want, serialOf(have), want, live.SequenceName, want)
+				ErrUnsupportedChange, live.Name, have, want, serialOf(have), want, live.SequenceName, want))
 		}
-		return unsupported(CauseSerialSequenceType,
+		return withSerialSequence(detail, unsupported(CauseSerialSequenceType,
 			"%w: column %q owns a sequence of type %s, but the desired column's sequence is %s; declare the column %s in the file to keep the live sequence",
-			ErrUnsupportedChange, live.Name, have, want, serialOf(have))
+			ErrUnsupportedChange, live.Name, have, want, serialOf(have)))
 	}
 	next := ""
-	if live.Type != desired.Type {
+	if detail.ColumnRetyped {
 		next = ", and the next plan retypes the column"
 	}
-	return unsupported(CauseSerialSequenceType,
+	return withSerialSequence(detail, unsupported(CauseSerialSequenceType,
 		"%w: column %q owns a sequence of type %s, but the desired column's sequence is %s, and changing the column's type never retypes its sequence; run ALTER SEQUENCE %s AS %s on the target first%s",
-		ErrUnsupportedChange, live.Name, have, want, live.SequenceName, want, next)
+		ErrUnsupportedChange, live.Name, have, want, live.SequenceName, want, next))
+}
+
+// withSerialSequence attaches detail to a CauseSerialSequenceType refusal
+// from unsupported, so the refusal carries the sequence and types it names.
+func withSerialSequence(detail *SerialSequenceType, err error) error {
+	if refusal, ok := errors.AsType[*UnsupportedChangeError](err); ok {
+		refusal.SerialSequence = detail
+	}
+	return err
 }
 
 // sequenceWidth ranks the types a sequence can have by their range, zero
@@ -1374,12 +1422,33 @@ const notValidSuffix = " NOT VALID"
 // addedNotValid is the record an added CHECK or FOREIGN KEY carries of the
 // definition it has once added NOT VALID: its desired definition with the
 // suffix the server prints for an unvalidated constraint. Nil for every other
-// constraint, which the server cannot add NOT VALID.
-func addedNotValid(con Constraint) *ConstraintValidation {
-	if !con.ForeignKey && !strings.HasPrefix(con.Def, "CHECK ") {
+// constraint, which the server cannot add NOT VALID. schema is the schema of
+// the table that holds the constraint.
+func addedNotValid(con Constraint, schema string) *ConstraintValidation {
+	if !isRule(con) {
 		return nil
 	}
-	return &ConstraintValidation{Constraint: con.Name, Def: con.Def + notValidSuffix}
+	return &ConstraintValidation{Constraint: con.Name, Def: con.Def + notValidSuffix, ParentSchema: referencedSchema(con, schema)}
+}
+
+// isRule reports a CHECK or FOREIGN KEY: a constraint the server can add NOT
+// VALID and validate apart.
+func isRule(con Constraint) bool {
+	return con.ForeignKey || strings.HasPrefix(con.Def, "CHECK ")
+}
+
+// referencedSchema is the schema of the table a foreign key references, as
+// the catalog records it, where schema holds the constraint's own table. It
+// is empty for any other constraint, and for a foreign key with no record of
+// its reference, whose parent's schema is then unknown.
+func referencedSchema(con Constraint, schema string) string {
+	if !con.ForeignKey || con.References == nil {
+		return ""
+	}
+	if con.References.Schema == "" {
+		return schema
+	}
+	return con.References.Schema
 }
 
 // addedKey is the index a new primary key or unique constraint owns, under

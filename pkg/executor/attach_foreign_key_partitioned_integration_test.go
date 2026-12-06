@@ -1,7 +1,6 @@
 package executor
 
 import (
-	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -306,8 +305,9 @@ func TestRunPartitionedFKRefusesATableOrReferencedTableRenamedIntoPlace(t *testi
 
 // A table to attach whose partition is itself partitioned. From PostgreSQL
 // 18 the table's NOT VALID foreign key reaches every level and is
-// validated; before 18 the partitioned foreign key build takes only leaves
-// directly under its table, so the step refuses it typed and adds nothing.
+// validated; before 18 the partitioned foreign key build gives every leaf
+// at every level the foreign key. Either way the leaf two levels down
+// carries it, validated.
 func TestEnsureAttachForeignKeysOnATwoLevelPartitionedTable(t *testing.T) {
 	withAttachProofServer(t, func(t *testing.T, newFixture func(t *testing.T) attachProofFixture) {
 		f := newFixture(t)
@@ -322,12 +322,6 @@ func TestEnsureAttachForeignKeysOnATwoLevelPartitionedTable(t *testing.T) {
 		table := f.standalonePartitioned(t, "payments_2027")
 
 		results, err := ensureAttachForeignKeys(t.Context(), f.pool, f.parentOID(t, "payments"), table, attachProofTestBudget, nil, 0, nil)
-		if major := f.serverMajor(t); major < 18 {
-			require.ErrorIs(t, err, ErrPartitionedForeignKeySubPartitioned, fmt.Sprintf("PostgreSQL %d", major))
-			assert.Empty(t, f.tableFKs(t, "payments_2027"))
-			assert.Empty(t, f.tableFKs(t, "payments_2027_au"))
-			return
-		}
 		require.NoError(t, err)
 		require.Len(t, results, 1)
 		fks := f.tableFKs(t, "payments_2027_au")

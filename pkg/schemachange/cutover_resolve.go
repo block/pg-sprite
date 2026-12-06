@@ -110,6 +110,10 @@ func contextEnded(err error) bool {
 // rather than receiving an answer: the server terminated the backend, a
 // connection-exception SQLSTATE came back, the socket failed, or pgx
 // reports the connection closed. Only then is the outcome unknown.
+//
+// pgx reports a connection that closed while it waited for the answer as
+// ErrConnClosed and not as safe to retry, since the statement may have
+// reached the server, so both are checked.
 func connectionLost(err error) bool {
 	if pgErr, ok := errors.AsType[*pgconn.PgError](err); ok {
 		return pgErr.Code == codeAdminShutdown || pgErr.Code == codeCrashShutdown || strings.HasPrefix(pgErr.Code, classConnectionException)
@@ -117,5 +121,6 @@ func connectionLost(err error) bool {
 	if _, ok := errors.AsType[net.Error](err); ok {
 		return true
 	}
-	return errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || pgconn.SafeToRetry(err)
+	return errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, pgconn.ErrConnClosed) || pgconn.SafeToRetry(err)
 }

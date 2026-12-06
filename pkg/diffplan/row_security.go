@@ -130,7 +130,7 @@ func unchangedReport(ctx context.Context, pool *pgxpool.Pool, schema string, des
 // marked with schemadiff.ErrOnlyTableDiffers so the caller knows the row
 // security matched.
 func planTableDefinition(ctx context.Context, pool *pgxpool.Pool, schema string, desired statement.DesiredWithRowSecurity) (plan.Report, error) {
-	report, err := Plan(ctx, pool, Request{Schema: schema, Desired: desired.TableDefinition()})
+	report, err := Plan(ctx, pool, Request{Schema: schema, Desired: desired.TableDefinition(), ForeignKeySchemas: desired.ForeignKeySchemas()})
 	if errors.Is(err, schemadiff.ErrUnsupportedChange) {
 		return plan.Report{}, fmt.Errorf("%w: %w", schemadiff.ErrOnlyTableDiffers, err)
 	}

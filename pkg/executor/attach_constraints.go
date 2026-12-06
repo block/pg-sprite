@@ -275,25 +275,12 @@ func dropLeftAttachHelpers(ctx context.Context, pool *pgxpool.Pool, tx briefTx, 
 	holderWait time.Duration, tracker *progress.Tracker, started attachProofStatementStarted) error {
 	var left []attachProof
 	err := tx.read(ctx, "list the NOT NULL helpers left on "+table.qualified(), func(ctx context.Context, q querier) error {
-		left = nil
-		rows, err := q.Query(ctx, attachNotNullHelpersSQL, table.oid, attachProofNamePrefix+string(attachProofNotNull)+"_")
-		if err != nil {
-			return err
-		}
-		defer rows.Close()
-		for rows.Next() {
-			var name, expr string
-			if err := rows.Scan(&name, &expr); err != nil {
-				return err
-			}
-			if helper := table.proof(attachProofNotNull, expr, ""); helper.name() == name {
-				left = append(left, helper)
-			}
-		}
-		return rows.Err()
+		var err error
+		left, err = readAttachNotNullHelpers(ctx, q, table)
+		return err
 	})
 	if err != nil {
-		return fmt.Errorf("list the NOT NULL helpers left on %s: %w", table.qualified(), err)
+		return err
 	}
 	for _, helper := range left {
 		if err := dropAttachHelper(ctx, pool, tx, helper, holderWait, tracker, started); err != nil {
@@ -404,7 +391,10 @@ func readAttachColumn(ctx context.Context, tx briefTx, table attachTable, column
 // setAttachNotNull runs SET NOT NULL in one brief transaction. Under the
 // table's lock it proves the table and that the helper CHECK is still there,
 // with the helper's expression, and validated, so the statement skips its
-// scan; it reads back the column NOT NULL before the commit.
+// scan; it reads back the column NOT NULL before the commit. The readback
+// also refuses a NOT VALID not-null on the table or any partition below it:
+// readAttachColumn checked that before this transaction, and one added since
+// survives the statement, which by then holds every partition's lock.
 func setAttachNotNull(ctx context.Context, tx briefTx, helper attachProof, column, setSQL string) error {
 	return tx.run(ctx, "set column "+column+" of "+helper.qualified()+" NOT NULL", catalogReadPath(), true,
 		func(ctx context.Context, tx pgx.Tx) error {
@@ -433,6 +423,9 @@ func setAttachNotNull(ctx context.Context, tx briefTx, helper attachProof, colum
 			}
 			if !c.notNull {
 				return fmt.Errorf("%w: column %q of %s allows NULL after SET NOT NULL", ErrInvariantViolation, column, helper.qualified())
+			}
+			if c.notValid {
+				return fmt.Errorf("%w: column %q of %s", errAttachNotNullNotValid, column, helper.qualified())
 			}
 			return nil
 		})
