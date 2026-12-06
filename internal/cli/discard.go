@@ -394,7 +394,8 @@ func discardPreflightRefusal(err error) (string, bool) {
 // discardRefusal sorts an error from the discard into the refusal cause it
 // stands for. A shadow refusal carries its own cause; a lock another
 // session holds, a lock session that cannot read its own start, a held
-// unrecorded slot, a slot the role may not drop, and a relation made under
+// unrecorded slot, a slot the role may not drop, an owner that cannot
+// reach the shadow it would drop, and a relation made under
 // the name of a table since dropped are refusals of their own. Anything
 // else is not a refusal.
 func discardRefusal(err error) (string, bool) {
@@ -411,6 +412,9 @@ func discardRefusal(err error) (string, bool) {
 		return discardCauseSlotActive, true
 	}
 	if errors.Is(err, preflight.ErrCopySwapProofMismatch) {
+		return string(verdict.ReasonInsufficientPrivileges), true
+	}
+	if _, ok := errors.AsType[*preflight.PrivilegeError](err); ok {
 		return string(verdict.ReasonInsufficientPrivileges), true
 	}
 	if errors.Is(err, preflight.ErrRelationExists) {

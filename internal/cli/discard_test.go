@@ -105,6 +105,12 @@ func TestDiscardRefusalSortsCauses(t *testing.T) {
 	require.True(t, ok)
 	assert.Equal(t, string(verdict.ReasonInsufficientPrivileges), cause)
 
+	ownerUsage := &preflight.PrivilegeError{Tier: preflight.TierCopyAndSwap, Owner: "app_owner",
+		Check: "has_schema_privilege(app_owner, public, 'USAGE')", Grant: `GRANT USAGE ON SCHEMA "public" TO "app_owner"`}
+	cause, ok = discardRefusal(fmt.Errorf("discard public.orders: %w", ownerUsage))
+	require.True(t, ok, "an owner without USAGE to drop the shadow is refused, not a failure with no report")
+	assert.Equal(t, string(verdict.ReasonInsufficientPrivileges), cause)
+
 	cause, ok = discardRefusal(fmt.Errorf("discard public.orders: %w: public.orders is relation 16384 again", preflight.ErrRelationExists))
 	require.True(t, ok, "a table made under the name after the proof is refused, not a failure with no report")
 	assert.Equal(t, discardCauseRelationExists, cause)

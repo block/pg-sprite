@@ -1144,9 +1144,11 @@ It is refused, with exit 2 and nothing dropped, when:
 - the checkpoint row names a slot other than the table's own
   (`resume-row-mismatch`);
 - the role lacks the copy-and-swap grants (`insufficient-privileges`),
-  including replication access when the run holds a slot: the `detail`
-  names the grant that gives it, so grant it, or connect as the role that
-  ran the change, and run `discard` again;
+  including replication access when the run holds a slot, or the table's
+  owner lacks `USAGE` on the table's schema when a shadow stands, since the
+  shadow is dropped as the owner: the `detail` names the grant that gives
+  it, so grant it, or connect as the role that ran the change, and run
+  `discard` again;
 - the table no longer has a shape copy-and-swap takes (the preflight's own
   cause), such as a user trigger, a foreign key, or a dependent view added
   since the run stopped: `discard` proves the table's shape as a run does,
