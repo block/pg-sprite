@@ -135,6 +135,7 @@ func TestRunAttachesAPartitionOnline(t *testing.T) {
 			assert.Equal(t, verdict.OutcomeRefused, v.Outcome)
 			assert.Equal(t, verdict.ReasonUnsupportedStatement, v.Reason)
 			assert.Equal(t, verdict.ClassByDesign, v.Class)
+			assert.Equal(t, verdict.CauseDefaultWriteWindow, v.Cause)
 			assert.Contains(t, v.Detail, "--accept-default-write-window "+schema+".orders")
 			assert.Empty(t, partitionBoundOf(t, pool, schema, "orders_2027"))
 			assert.Zero(t, constraintsOn(t, pool, schema, "orders_2027"))
