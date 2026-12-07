@@ -14,7 +14,8 @@ import (
 // resolve as the attach resolves them (ErrNotPartitionedTable,
 // ErrAttachPartitionTable), the bound must be one the attach can prove
 // (CodeAttachPartitionBoundUnprovable), a table to prepare must be a child of
-// nothing (ErrAttachPartitionTable), and a DEFAULT partition needs
+// nothing and, when plain, have no inheritance children
+// (ErrAttachPartitionTable), and a DEFAULT partition needs
 // acceptDefaultWindow (ErrAttachPartitionDefaultWindow). A table already
 // attached to the parent under the statement's bound is admitted, as the
 // attach only drops the proofs an earlier run left on it; under another

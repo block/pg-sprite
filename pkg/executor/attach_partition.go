@@ -553,6 +553,31 @@ func readAttachMembership(ctx context.Context, q querier, p attachProof) (attach
 	return m, nil
 }
 
+// attachInheritanceChildrenSQL lists the tables that inherit from the table,
+// as qualified names. On a partitioned table these are its partitions; on a
+// plain table they are inheritance children. Every relation, function, and
+// operator is pg_catalog-qualified (CO-9).
+const attachInheritanceChildrenSQL = `SELECT pg_catalog.format('%I.%I', n.nspname, c.relname)
+	FROM pg_catalog.pg_inherits h
+	JOIN pg_catalog.pg_class c ON c.oid OPERATOR(pg_catalog.=) h.inhrelid
+	JOIN pg_catalog.pg_namespace n ON n.oid OPERATOR(pg_catalog.=) c.relnamespace
+	WHERE h.inhparent OPERATOR(pg_catalog.=) $1
+	ORDER BY 1`
+
+// readAttachInheritanceChildren lists the tables that inherit from the
+// table, as qualified names.
+func readAttachInheritanceChildren(ctx context.Context, q querier, table attachTable) ([]string, error) {
+	rows, err := q.Query(ctx, attachInheritanceChildrenSQL, table.oid)
+	if err != nil {
+		return nil, fmt.Errorf("read the inheritance children of %s: %w", table.qualified(), err)
+	}
+	children, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return nil, fmt.Errorf("read the inheritance children of %s: %w", table.qualified(), err)
+	}
+	return children, nil
+}
+
 // isPartitionOf reports whether the table is a partition of the parent, with
 // no detach of it pending.
 func (m attachMembership) isPartitionOf(parentOID uint32) bool {
