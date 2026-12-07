@@ -26,8 +26,9 @@ var buildBudget = executor.ConcurrentBudget{Overall: time.Minute}
 
 // SQLSTATEs the tests assert on: typed outcomes, never message text.
 const (
-	sqlstateUniqueViolation = "23505"
-	sqlstateDuplicateTable  = "42P07"
+	sqlstateUniqueViolation  = "23505"
+	sqlstateDuplicateTable   = "42P07"
+	sqlstateLockNotAvailable = "55P03"
 )
 
 // indexState reports whether the index exists and whether it is valid.

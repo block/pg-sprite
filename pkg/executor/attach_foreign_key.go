@@ -8,6 +8,8 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/block/pg-sprite/pkg/progress"
 )
 
 // The foreign key step of an online ATTACH PARTITION. An ATTACH gives the
@@ -47,15 +49,31 @@ type parentForeignKey struct {
 // key references.
 // Each foreign key is then the leaf step's work, which reads and decides
 // every call, so a rerun resumes, and refuses, typed, a derived name held by
-// another constraint and two foreign keys of the definition on the table. A
-// failure returns the results of the foreign keys before it, which stay on
-// the table. The table is a standalone node, not yet a partition, and every
-// statement proves it still is. Each VALIDATE is bounded by b. The caller
+// another constraint, two foreign keys of the definition on the table, and
+// one on the table, validated or NOT VALID, whose ON DELETE column list is
+// not the parent's, which the attach could adopt in place of the step's.
+// Each of those is decided for every parent foreign key before the first is
+// added (refuseAttachForeignKeysUpFront), so such a refusal adds none. A
+// later failure, such as a row that breaks a foreign key, returns the
+// results of the foreign keys before it, which stay on the table. The
+// table is a standalone node, not yet a partition, and every statement
+// proves it still is. Each VALIDATE is bounded by b. The caller
 // holds the parent's advisory table lock (LK-1).
+//
+// The table may itself be partitioned. From PostgreSQL 18 the leaf step adds
+// each foreign key to it NOT VALID, which reaches every partition below it,
+// and validates it: the ADD holds SHARE ROW EXCLUSIVE on every partition of
+// the tree for its brief transaction, and the one VALIDATE scans every
+// partition under one b.Overall, so a cancel rolls back the whole tree's
+// validation and a tree that needs more than b.Overall in all never
+// finishes. Before 18, which refuses NOT VALID there, the
+// partitioned foreign key build runs on the table instead
+// (ensureAttachPartitionedFK), validating each leaf under its own b.Overall
+// and reporting to tracker on runStep, which may be nil and 0.
 func ensureAttachForeignKeys(ctx context.Context, pool *pgxpool.Pool, parentOID uint32, table partitionNode, b ValidateBudget,
-	started leafFKStatementStarted) ([]attachForeignKeyResult, error) {
-	if !table.standalone || table.relkind != "r" {
-		return nil, fmt.Errorf("%w: the attach foreign key step takes a standalone plain table, got %s of kind %q",
+	tracker *progress.Tracker, runStep int, started leafFKStatementStarted) ([]attachForeignKeyResult, error) {
+	if !table.standalone || (table.relkind != "r" && table.relkind != "p") {
+		return nil, fmt.Errorf("%w: the attach foreign key step takes a standalone plain or partitioned table, got %s of kind %q",
 			ErrInvariantViolation, table.qualified(), table.relkind)
 	}
 	if err := b.validate(); err != nil {
@@ -89,15 +107,49 @@ func ensureAttachForeignKeys(ctx context.Context, pool *pgxpool.Pool, parentOID 
 			return nil, fmt.Errorf("give %s the foreign key %s: %w", table.qualified(), pfk.spec.name, err)
 		}
 	}
+	resolved := make([]resolvedFK, len(enforced))
+	for i, pfk := range enforced {
+		resolved[i] = resolvedFK{spec: pfk.spec, ref: refs[i], serverMajor: major, attach: true}
+	}
+	if err := refuseAttachForeignKeysUpFront(ctx, tx, resolved, table); err != nil {
+		return nil, err
+	}
 	results := make([]attachForeignKeyResult, 0, len(enforced))
 	for i, pfk := range enforced {
-		res, err := ensureLeafForeignKey(ctx, pool, resolvedFK{spec: pfk.spec, ref: refs[i], serverMajor: major}, table, b, started)
+		fk := resolved[i]
+		var res leafFKResult
+		if attachFKNeedsBuild(table, major) {
+			res, err = ensureAttachPartitionedFK(ctx, pool, fk, table, b, tracker, runStep)
+		} else {
+			res, err = ensureLeafForeignKey(ctx, pool, fk, table, b, started)
+		}
 		if err != nil {
 			return results, fmt.Errorf("give %s the foreign key %s: %w", table.qualified(), pfk.spec.name, err)
 		}
 		results = append(results, attachForeignKeyResult{parentFK: pfk.spec.name, leafFKResult: res})
 	}
 	return results, nil
+}
+
+// refuseAttachForeignKeysUpFront decides every parent foreign key against
+// the table from one read before the first is added, and returns the first
+// refusal, so a table the step cannot give some foreign key is refused with
+// none of the parent's foreign keys added. Adding one foreign key cannot
+// change another's decision: the parent has no two of one definition
+// (refuseParentForeignKeys), and each derived name is the parent foreign
+// key's own. The leaf step decides again for each before it adds it.
+func refuseAttachForeignKeysUpFront(ctx context.Context, tx briefTx, fks []resolvedFK, table partitionNode) error {
+	return tx.read(ctx, "inspect the foreign keys of "+table.qualified(), func(ctx context.Context, q querier) error {
+		for _, fk := range fks {
+			if err := fk.spec.validate(); err != nil {
+				return fmt.Errorf("give %s the foreign key %s: %w", table.qualified(), fk.spec.name, err)
+			}
+			if _, err := readAndDecideLeafFK(ctx, q, fk, table, derivedPartitionIndexName(fk.spec.name, table.oid)); err != nil {
+				return fmt.Errorf("give %s the foreign key %s: %w", table.qualified(), fk.spec.name, err)
+			}
+		}
+		return nil
+	})
 }
 
 // refuseParentForeignKeys refuses, from the parent's catalog alone, a second

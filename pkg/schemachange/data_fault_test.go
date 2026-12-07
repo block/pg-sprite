@@ -37,6 +37,15 @@ func TestIsDataFaultMatchesTheTwoDataClassesOnly(t *testing.T) {
 			err:  &pgconn.PgError{Code: "23505"},
 			want: true,
 		},
+		"23505 on pg_type's name index is another session's name, not the data": {
+			err: &pgconn.PgError{Code: "23505", SchemaName: "pg_catalog", TableName: "pg_type",
+				ConstraintName: "pg_type_typname_nsp_index"},
+			want: false,
+		},
+		"23505 on a user table named like a catalog is still the data": {
+			err:  &pgconn.PgError{Code: "23505", SchemaName: "app", TableName: "pg_type"},
+			want: true,
+		},
 		"57P01 admin_shutdown is the server going away, not the data": {
 			err:  &pgconn.PgError{Code: "57P01"},
 			want: false,

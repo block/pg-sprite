@@ -16,6 +16,13 @@ import (
 	"github.com/block/pg-sprite/pkg/statement"
 )
 
+// PartitionedIndexDropSQL is the statement the drop of the partitioned index
+// schema.index runs: the plain DROP INDEX of its quoted, schema-qualified
+// name, never CONCURRENTLY, which PostgreSQL rejects for a partitioned index.
+func PartitionedIndexDropSQL(schema, index string) string {
+	return "DROP INDEX " + pgx.Identifier{schema, index}.Sanitize()
+}
+
 // BlockingIndexDrop records a committed blocking drop of a partitioned
 // table's index: the index, the attached partition indexes PostgreSQL
 // dropped with it, and how long the transaction ran.
@@ -142,8 +149,7 @@ func executeBlockingPartitionedIndexDrop(ctx context.Context, pool *pgxpool.Pool
 		return BlockingIndexDrop{}, err
 	}
 
-	// Never CONCURRENTLY: PostgreSQL rejects it for a partitioned index.
-	if _, err := tx.Exec(ctx, "DROP INDEX "+ref.Sanitize()); err != nil {
+	if _, err := tx.Exec(ctx, PartitionedIndexDropSQL(schema, index)); err != nil {
 		return BlockingIndexDrop{}, acceptedBlockingStatementError(ctx, err, b)
 	}
 	if err := confirmIndexesDropped(ctx, tx, ref, oid, partitionOIDs); err != nil {

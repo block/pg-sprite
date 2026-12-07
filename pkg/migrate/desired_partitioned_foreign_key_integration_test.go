@@ -100,31 +100,6 @@ CREATE TABLE events (
 ) PARTITION BY RANGE (created_at);`, executor.ErrPartitionedForeignKeyReferencedTable)
 }
 
-// The build gives each leaf the foreign key and adopts them under the
-// parent's, so a partition that is itself partitioned is a level it does
-// not walk. With a sub-partitioned March partition under events, the
-// desired file's column and foreign key to the plain accounts table are
-// refused whole before the column is added.
-func TestRunDesiredRefusesAPartitionedForeignKeyOnASubPartitionedTreeBeforeAnyStatement(t *testing.T) {
-	pool, url, schema := partitionedEvents(t)
-	_, err := pool.Exec(t.Context(), fmt.Sprintf(`
-		CREATE TABLE %[1]s.events_2026_03 PARTITION OF %[1]s.events
-		    FOR VALUES FROM ('2026-03-01') TO ('2026-04-01')
-		    PARTITION BY RANGE (id);
-		CREATE TABLE %[1]s.events_2026_03_low PARTITION OF %[1]s.events_2026_03
-		    FOR VALUES FROM (1) TO (1000)`, schema))
-	require.NoError(t, err)
-
-	assertForeignKeyPlanRefusedWhole(t, pool, url, schema, `
-CREATE TABLE events (
-    id         bigint NOT NULL,
-    created_at date NOT NULL,
-    account_id bigint,
-    note       text,
-    CONSTRAINT events_account_fk FOREIGN KEY (account_id) REFERENCES accounts (id)
-) PARTITION BY RANGE (created_at);`, executor.ErrPartitionedForeignKeySubPartitioned)
-}
-
 // A foreign table cannot carry a foreign key, so the build fails on a tree
 // that holds one, as a failed verdict rather than a refusal. Admission reads
 // the tree before any statement runs, so the run stops whole as a failed
@@ -207,4 +182,42 @@ CREATE TABLE events (
 	require.Len(t, res.Verdicts, 2)
 	assert.True(t, eventsHasNote(t, pool, schema))
 	assert.Equal(t, 3, foreignKeysIn(t, pool, schema), "the parent's foreign key and each of the two partitions' it adopted")
+}
+
+// A tree with a sub-partitioned March partition passes admission too, and
+// the run adds the column and the foreign key from the bottom up: the March
+// leaf's foreign key is validated online, the March partition's ADD FOREIGN
+// KEY adopts it, and the parent's adopts the two January and February
+// leaves' and the March partition's. A fresh plan is then empty.
+func TestRunDesiredAddsAPartitionedForeignKeyThroughASubPartitionedTree(t *testing.T) {
+	pool, url, schema := partitionedEvents(t)
+	_, err := pool.Exec(t.Context(), fmt.Sprintf(`
+		CREATE TABLE %[1]s.events_2026_03 PARTITION OF %[1]s.events
+		    FOR VALUES FROM ('2026-03-01') TO ('2026-04-01')
+		    PARTITION BY RANGE (id);
+		CREATE TABLE %[1]s.events_2026_03_low PARTITION OF %[1]s.events_2026_03
+		    FOR VALUES FROM (1) TO (1000);
+		INSERT INTO %[1]s.events (id, created_at, account_id) VALUES (900, DATE '2026-03-10', 7)`, schema))
+	require.NoError(t, err)
+	const desired = `
+CREATE TABLE events (
+    id         bigint NOT NULL,
+    created_at date NOT NULL,
+    account_id bigint,
+    note       text,
+    CONSTRAINT events_account_fk FOREIGN KEY (account_id) REFERENCES accounts (id)
+) PARTITION BY RANGE (created_at);`
+
+	res, err := migrate.RunDesired(t.Context(), pool, migrate.DesiredRequest{Schema: schema, Desired: parseDesired(t, desired)}, fkOptions(url))
+	require.NoError(t, err)
+	assert.Equal(t, verdict.OutcomeExecuted, res.Outcome, res.Detail)
+	require.Len(t, res.Verdicts, 2)
+	assert.Contains(t, res.Verdicts[1].Detail,
+		"4 partitions, 0 found already validated, 0 validated, 3 added, 1 sub-partitioned given the foreign key by adopting their partitions'")
+	assert.True(t, eventsHasNote(t, pool, schema))
+	assert.Equal(t, 5, foreignKeysIn(t, pool, schema), "the parent's, the March partition's, and each leaf's")
+
+	again, err := migrate.RunDesired(t.Context(), pool, migrate.DesiredRequest{Schema: schema, Desired: parseDesired(t, desired)}, fkOptions(url))
+	require.NoError(t, err)
+	assert.Empty(t, again.Plan.Statements, "the table converged")
 }

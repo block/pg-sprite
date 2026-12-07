@@ -30,6 +30,11 @@ func TestParseOpsShapes(t *testing.T) {
 			want: statement.Op{Kind: statement.OpAddColumn, Column: "age", NewType: "int4"},
 		},
 		{
+			name: "add column if not exists",
+			sql:  "ALTER TABLE t ADD COLUMN IF NOT EXISTS age int",
+			want: statement.Op{Kind: statement.OpAddColumn, Column: "age", NewType: "int4", IfNotExists: true},
+		},
+		{
 			name: "add column constant default",
 			sql:  "ALTER TABLE t ADD COLUMN age int DEFAULT 0",
 			want: statement.Op{Kind: statement.OpAddColumn, Column: "age", NewType: "int4", Default: statement.DefaultConstant},

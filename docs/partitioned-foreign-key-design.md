@@ -21,10 +21,43 @@ instead of creating and validating one. `executor.AddPartitionedForeignKey` buil
    the locks themselves and each read still cover every partition
    (`TestAddPartitionedForeignKeyParentStepRoundTrips`).
 
+Every statement the build runs is rendered from the requested foreign key. A foreign key with no
+referenced column list (`REFERENCES app.accounts`) references the referenced table's primary key,
+as the server's own statement does, so the build reads the primary key's columns, in key order,
+in the read that resolves the referenced table under its lock, and checks every step against
+them. Its statements still name no referenced columns, so the server takes the primary key's own
+index for every leaf and the parent, as for the statement the operator wrote: a column list would
+let it take any immediate unique index on those columns, an older one first
+(`TestAddPartitionedForeignKeyReferencingThePrimaryKey`). A referenced table with no primary key,
+a deferrable one, or one whose primary key has another number of columns is refused there with
+`partitioned-foreign-key-unsupported-shape`, before any leaf step, as the server refuses each;
+the dry run's catalog admission reads the same.
+
 The derived leaf name is the parent constraint's name, `_p`, and the leaf's OID, cut with a digest
 when it would pass the identifier limit (the partitioned index build's derivation). A rerun reads
 each leaf and resumes: a validated matching foreign key under any name is reused, a `NOT VALID`
 one is validated, and nothing is added twice.
+
+## Sub-partitioned partitions
+
+A partitioned table's plain `ADD FOREIGN KEY` adopts a matching, validated, unattached foreign key
+on a sub-partitioned partition the same way it adopts a leaf's, and the sub-partitioned
+partition's own `ADD FOREIGN KEY` adopts its partitions'. So a tree with sub-partitioned
+partitions at any depth runs bottom up: step 1 runs on every leaf, then step 2 runs on each
+sub-partitioned partition, deepest first, for the partitions directly under it, under the
+partition's derived name, and finally on the parent. Each of those steps proves and reads back
+only the partitions directly under its table; a sub-partitioned partition's foreign key already
+adopted the ones below. Its `LOCK TABLE` takes `SHARE ROW EXCLUSIVE` on the partition and every
+partition under it, and its `ADD FOREIGN KEY` takes the referenced table's `ACCESS EXCLUSIVE` for
+the brief transaction, as the parent's does, so the referenced table's brief `ACCESS EXCLUSIVE`
+window, each one queued behind that table's open readers for up to the lock budget, happens once
+per sub-partitioned partition and once more for the parent; a deadlock there is
+`partitioned-foreign-key-deadlocked` too. The report lists such a partition with the action
+`adopted`. On a rerun, a sub-partitioned partition that already has the validated foreign key,
+attached to nothing, is `found`, and the partitions under it need no step. Checked in `psql` on
+PostgreSQL 14 and 17: the leaves' foreign key OIDs are unchanged through both adoptions, and the
+chain `conparentid` runs leaf → sub-partitioned partition → parent
+(`TestAddPartitionedForeignKeyThroughSubPartitionedPartitions`).
 
 ## A deadlock in the parent's step
 
@@ -42,7 +75,9 @@ leaf keeps its validated one, and a rerun finds each leaf done and adopts them a
 (`TestAddPartitionedForeignKeyParentStepDeadlock`). The build does not retry by itself: the
 other transaction is the application's, and only a rerun after it ends gets past it.
 
-Only the parent's step carries this code. A leaf step takes the leaf's `SHARE ROW EXCLUSIVE` and
+A sub-partitioned partition's step carries this code too: its `LOCK TABLE` takes the partitions
+under it one by one, so a transaction that writes one of them and then another can deadlock with
+it (`TestAddPartitionedForeignKeySubPartitionLockDeadlock`). A leaf step takes the leaf's `SHARE ROW EXCLUSIVE` and
 then the referenced table's, so a transaction that writes the referenced table and then that leaf
 can deadlock with it too. That stop is `execution-failed`; its transaction also rolled back, and a
 rerun resumes at that leaf, keeping every leaf already done.
@@ -58,6 +93,7 @@ rerun resumes at that leaf, keeping every leaf already done.
 | Two or more matching foreign keys | refused, `partitioned-foreign-key-conflict` |
 | A matching foreign key already attached to a parent's | refused, `partitioned-foreign-key-conflict` |
 | A validated foreign key, attached to nothing, that matches but for its `ON DELETE` column list | refused, `partitioned-foreign-key-conflict` |
+| A `NOT VALID` foreign key, attached to nothing, that matches but for its `ON DELETE` column list | left alone by the build; refused, `partitioned-foreign-key-conflict`, by the online attach's foreign key step |
 
 "Matching" is the comparison the server makes before it adopts: the same referenced table, the
 same referencing and referenced columns in order, the same `MATCH`, `ON UPDATE`, `ON DELETE`,
@@ -66,12 +102,24 @@ enforcement, and deferrability, plus the same `ON DELETE SET NULL` or `SET DEFAU
 server adopts a validated foreign key attached to nothing without comparing that list, and takes
 the first such key by name, so one that differs only in its list could be adopted in place of the
 step's, and with it a delete rule the parent does not have. That key is refused: recreate it with
-the requested list, or drop it, and rerun. A foreign key of another list that is `NOT VALID` or
-already attached to a parent's is not one the server adopts, and is left alone, as are foreign
-keys of another definition. PostgreSQL 14 has no column list, and the dry run and the build refuse one
-there (`partitioned-foreign-key-unsupported-shape`). The build decides every
+the requested list, or drop it, and rerun. The build leaves alone a foreign key of another list
+that is `NOT VALID` or already attached to a parent's, which is not one the server adopts, as it
+does foreign keys of another definition. PostgreSQL 14 has no column list, and the dry run and
+the build refuse one there (`partitioned-foreign-key-unsupported-shape`). The build decides every
 partition before its first leaf step, so a refusal on a late partition leaves the earlier ones as
 they were.
+
+The online attach gives a standalone table its parent's foreign keys through the same leaf step,
+and there a `NOT VALID` foreign key of another list is refused too, on every major from 15. From
+PostgreSQL 18 the attach adopts a `NOT VALID` foreign key and validates it under its
+`ACCESS EXCLUSIVE` lock; on 15 to 17 it adopts only a validated one, but pg-sprite's check before
+the `ATTACH` counts such a key on every major as one the attach may pick in place of the step's.
+A foreign key the step added beside it would leave the table never ready, every rerun stopping
+with the retryable `attach-partition-not-ready`, so the step refuses it first, permanently,
+naming it and the `ON DELETE` form to recreate it with. Recreate it with the parent's list, or
+drop it, and rerun. The step decides every parent foreign key before it adds the first, so this
+refusal adds no foreign key; the attach's proof, `NOT NULL`, and index steps, which run before
+it, keep what they built.
 
 ## Verified against PostgreSQL
 
@@ -112,8 +160,8 @@ by the integration tests in `pkg/executor`, which CI runs on 14 to 18:
 
 ## Out of scope
 
-- A sub-partitioned partition (`partitioned-foreign-key-sub-partitioned`), a foreign table
-  partition (`foreign-table-partition`), and an unfinished detach (`partition-detach-pending`).
+- A foreign table partition (`foreign-table-partition`) and an unfinished detach
+  (`partition-detach-pending`).
 - A partitioned, foreign, or view referenced table, or a referenced table inside the tree
   (`partitioned-foreign-key-referenced-table`): the parent's statement would also clone the
   foreign key onto every referenced partition, which the build neither proves nor reads back.
@@ -140,7 +188,7 @@ catalog checks for every statement routed to it with `executor.AdmitPartitionedF
 resolves the referenced table and lists the tree as the build does (`resolveFKReference`,
 `refuseFKTree`) in one bounded read, without the table lock. A foreign key to a partitioned,
 foreign, or view table, including one that references the partitioned table itself or one of its
-partitions, and a tree with a sub-partitioned partition refuse the whole plan
+partitions, refuses the whole plan
 (`unsupported-statement`, `capability-boundary`); a tree with a foreign-table partition or a
 detach pending stops it as a failed result with no verdict, whose error wraps the build's
 `ErrForeignTablePartition` or `ErrPartitionDetachPending`. Either way nothing has executed, so a desired file that
@@ -163,7 +211,7 @@ refusal of a `NOT VALID` foreign key, and the build's own check. A forced run an
 execution `partitioned-foreign-key-build` and reports the build's shape refusals
 (`not-add-foreign-key`, `partitioned-foreign-key-unsupported-shape`) and, through
 `migrate.AdmitPartitionedForeignKeyCatalog` and `executor.AdmitPartitionedForeignKey`, the
-build's refusals of the referenced table and the sub-partitioned tree, with the verdict the apply
+build's refusal of the referenced table, with the verdict the apply
 gives; a foreign-table partition or a pending detach ends the dry run in the build's error, as
 the apply ends in a failed verdict. The parent's constraints are checked by the apply only, under
 the build's lock. The build's catalog refusals are refusals when the build stopped before any partition got the foreign key,

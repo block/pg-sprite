@@ -1,6 +1,8 @@
 package executor
 
 import (
+	"context"
+	"fmt"
 	"testing"
 	"time"
 
@@ -97,7 +99,7 @@ func TestEnsureAttachIndexesGivesTheTableEveryIndexAndTheAttachBuildsNone(t *tes
 		f.exec(t, ordersParent)
 		parent, table := f.parentOID(t, "orders"), f.standalone(t, "orders_2027")
 
-		results, err := ensureAttachIndexes(t.Context(), f.pool, parent, table, attachIndexBudget, nil, nil)
+		results, err := ensureAttachIndexes(t.Context(), f.pool, parent, table, attachIndexBudget, nil, 0, nil)
 		require.NoError(t, err)
 		actions := map[string]attachIndexAction{}
 		for _, r := range results {
@@ -113,7 +115,7 @@ func TestEnsureAttachIndexesGivesTheTableEveryIndexAndTheAttachBuildsNone(t *tes
 		before := f.tableIndexes(t, "orders_2027")
 		require.Len(t, before, 5)
 
-		again, err := ensureAttachIndexes(t.Context(), f.pool, parent, table, attachIndexBudget, nil, nil)
+		again, err := ensureAttachIndexes(t.Context(), f.pool, parent, table, attachIndexBudget, nil, 0, nil)
 		require.NoError(t, err)
 		for _, r := range again {
 			assert.Equal(t, attachIndexFound, r.action, "a rerun finds %s's index", r.parentIndex)
@@ -152,7 +154,7 @@ func TestEnsureAttachIndexesTakesAMatchingIndexOnceEach(t *testing.T) {
 		parent, table := f.parentOID(t, "events"), f.standalone(t, "events_2027")
 		own := f.tableIndexes(t, "events_2027")["events_2027_own_id"].oid
 
-		results, err := ensureAttachIndexes(t.Context(), f.pool, parent, table, attachIndexBudget, nil, nil)
+		results, err := ensureAttachIndexes(t.Context(), f.pool, parent, table, attachIndexBudget, nil, 0, nil)
 		require.NoError(t, err)
 		require.Len(t, results, 2)
 		assert.Equal(t, attachIndexFound, results[0].action)
@@ -196,7 +198,7 @@ func TestEnsureAttachIndexesRebuildsAnEarlierRunsInvalidIndex(t *testing.T) {
 			ran = append(ran, ranStatement{op: op, sql: sql})
 			debrisLeft[sql] = f.relationExists(t, debris)
 		}
-		results, err := ensureAttachIndexes(t.Context(), f.pool, parent, table, attachIndexBudget, nil, started)
+		results, err := ensureAttachIndexes(t.Context(), f.pool, parent, table, attachIndexBudget, nil, 0, started)
 		require.NoError(t, err)
 		require.Len(t, results, 1)
 		assert.Equal(t, attachIndexBuilt, results[0].action)
@@ -246,7 +248,7 @@ func TestEnsureAttachIndexesRebuildsAnEarlierRunsInvalidKeyIndex(t *testing.T) {
 			ran = append(ran, ranStatement{op: op, sql: sql})
 			debrisLeft[sql] = f.relationExists(t, debris)
 		}
-		results, err := ensureAttachIndexes(t.Context(), f.pool, parent, table, attachIndexBudget, nil, started)
+		results, err := ensureAttachIndexes(t.Context(), f.pool, parent, table, attachIndexBudget, nil, 0, started)
 		require.NoError(t, err)
 		require.Len(t, results, 1)
 		assert.Equal(t, derived, results[0].index)
@@ -296,7 +298,7 @@ func TestEnsureAttachIndexesRefusesAnIndexItCannotGive(t *testing.T) {
 					room integer NOT NULL,
 					day date NOT NULL
 				)`)
-			_, err := ensureAttachIndexes(t.Context(), f.pool, f.parentOID(t, "rooms"), f.standalone(t, "rooms_2027"), attachIndexBudget, nil, nil)
+			_, err := ensureAttachIndexes(t.Context(), f.pool, f.parentOID(t, "rooms"), f.standalone(t, "rooms_2027"), attachIndexBudget, nil, 0, nil)
 			require.ErrorIs(t, err, errAttachIndexUnsupported)
 			assert.Empty(t, f.tableIndexes(t, "rooms_2027"))
 		})
@@ -315,7 +317,7 @@ func TestEnsureAttachIndexesRefusesAnIndexItCannotGive(t *testing.T) {
 					day date NOT NULL,
 					note text
 				)`)
-			_, err := ensureAttachIndexes(t.Context(), f.pool, f.parentOID(t, "events"), f.standalone(t, "events_2027"), attachIndexBudget, nil, nil)
+			_, err := ensureAttachIndexes(t.Context(), f.pool, f.parentOID(t, "events"), f.standalone(t, "events_2027"), attachIndexBudget, nil, 0, nil)
 			require.ErrorIs(t, err, errAttachIndexUnsupported)
 			assert.Empty(t, f.tableIndexes(t, "events_2027"))
 		})
@@ -342,7 +344,7 @@ func TestEnsureAttachIndexesRefusesATakenNameAndAMovedTable(t *testing.T) {
 			f.exec(t, events)
 			table := f.standalone(t, "events_2027")
 			f.exec(t, `CREATE SEQUENCE %[1]s.`+pgx.Identifier{derivedPartitionIndexName("events_id_idx", table.oid)}.Sanitize())
-			_, err := ensureAttachIndexes(t.Context(), f.pool, f.parentOID(t, "events"), table, attachIndexBudget, nil, nil)
+			_, err := ensureAttachIndexes(t.Context(), f.pool, f.parentOID(t, "events"), table, attachIndexBudget, nil, 0, nil)
 			require.ErrorIs(t, err, ErrPartitionedIndexNameTaken)
 			assert.Empty(t, f.tableIndexes(t, "events_2027"))
 		})
@@ -362,7 +364,7 @@ func TestEnsureAttachIndexesRefusesATakenNameAndAMovedTable(t *testing.T) {
 			f.exec(t, `
 				ALTER TABLE %[1]s.events ATTACH PARTITION %[1]s.events_2027 FOR VALUES FROM ('2027-01-01') TO ('2028-01-01');
 				CREATE INDEX events_id_idx ON ONLY %[1]s.events (id)`)
-			_, err := ensureAttachIndexes(t.Context(), f.pool, f.parentOID(t, "events"), table, attachIndexBudget, nil, nil)
+			_, err := ensureAttachIndexes(t.Context(), f.pool, f.parentOID(t, "events"), table, attachIndexBudget, nil, 0, nil)
 			require.ErrorIs(t, err, ErrInvariantViolation)
 			assert.Empty(t, f.tableIndexes(t, "events_2027"))
 		})
@@ -418,7 +420,7 @@ func TestEnsureAttachIndexesBuildsAnIndexForEachOfTwoIdenticalParentIndexes(t *t
 			)`)
 		parent, table := f.parentOID(t, "events"), f.standalone(t, "events_2027")
 
-		results, err := ensureAttachIndexes(t.Context(), f.pool, parent, table, attachIndexBudget, nil, nil)
+		results, err := ensureAttachIndexes(t.Context(), f.pool, parent, table, attachIndexBudget, nil, 0, nil)
 		require.NoError(t, err)
 		require.Len(t, results, 2)
 		assert.Equal(t, attachIndexBuilt, results[0].action)
@@ -450,7 +452,7 @@ func TestEnsureAttachIndexesRefusesTheSecondsNameHeldByTheFirstsIndex(t *testing
 			` ON %[1]s.events_2027 (id)`)
 		before := f.tableIndexes(t, "events_2027")
 
-		_, err := ensureAttachIndexes(t.Context(), f.pool, parent, table, attachIndexBudget, nil, nil)
+		_, err := ensureAttachIndexes(t.Context(), f.pool, parent, table, attachIndexBudget, nil, 0, nil)
 		require.ErrorIs(t, err, ErrPartitionedIndexNameTaken)
 		assert.Equal(t, before, f.tableIndexes(t, "events_2027"), "nothing was built")
 	})
@@ -476,7 +478,7 @@ func TestEnsureAttachIndexesGivesAPlainUniqueIndexAndAUniqueConstraintAnIndexEac
 			)`)
 		parent, table := f.parentOID(t, "events"), f.standalone(t, "events_2027")
 
-		results, err := ensureAttachIndexes(t.Context(), f.pool, parent, table, attachIndexBudget, nil, nil)
+		results, err := ensureAttachIndexes(t.Context(), f.pool, parent, table, attachIndexBudget, nil, 0, nil)
 		require.NoError(t, err)
 		require.Len(t, results, 2)
 		assert.Equal(t, "events_id_day_idx", results[0].parentIndex)
@@ -508,7 +510,7 @@ func TestEnsureAttachIndexesTakesAConstraintsIndexForAPlainParentIndex(t *testin
 		parent, table := f.parentOID(t, "events"), f.standalone(t, "events_2027")
 		own := f.tableIndexes(t, "events_2027")["events_2027_id_day_key"].oid
 
-		results, err := ensureAttachIndexes(t.Context(), f.pool, parent, table, attachIndexBudget, nil, nil)
+		results, err := ensureAttachIndexes(t.Context(), f.pool, parent, table, attachIndexBudget, nil, 0, nil)
 		require.NoError(t, err)
 		require.Len(t, results, 1)
 		assert.Equal(t, attachIndexFound, results[0].action)
@@ -539,7 +541,7 @@ func TestEnsureAttachIndexesGivesAKeyASelfReferenceDoesNotRefuse(t *testing.T) {
 			)`)
 		parent, table := f.parentOID(t, "nodes"), f.standalone(t, "nodes_2027")
 
-		results, err := ensureAttachIndexes(t.Context(), f.pool, parent, table, attachIndexBudget, nil, nil)
+		results, err := ensureAttachIndexes(t.Context(), f.pool, parent, table, attachIndexBudget, nil, 0, nil)
 		require.NoError(t, err)
 		require.Len(t, results, 1)
 		assert.Equal(t, "nodes_pkey", results[0].parentIndex)
@@ -566,17 +568,18 @@ func TestEnsureAttachIndexesRefusesADeferrableKey(t *testing.T) {
 				day date NOT NULL
 			)`)
 
-		_, err := ensureAttachIndexes(t.Context(), f.pool, f.parentOID(t, "events"), f.standalone(t, "events_2027"), attachIndexBudget, nil, nil)
+		_, err := ensureAttachIndexes(t.Context(), f.pool, f.parentOID(t, "events"), f.standalone(t, "events_2027"), attachIndexBudget, nil, 0, nil)
 		require.ErrorIs(t, err, errAttachIndexUnsupported)
 		assert.Empty(t, f.tableIndexes(t, "events_2027"))
 	})
 }
 
-// The step takes a standalone plain table and a partitioned parent and
-// nothing else: a partition already in the tree and a parent that is not
-// partitioned are caller bugs, refused fail-closed; an inheritance child is
-// not a partition of nothing; and a partitioned table to attach is a shape
-// the step does not handle.
+// The step takes a standalone plain or partitioned table and a partitioned
+// parent and nothing else: a partition already in the tree and a parent that
+// is not partitioned are caller bugs, refused fail-closed; an inheritance
+// child is not a partition of nothing; and a table proven as a kind it is
+// not, a partitioned table as a plain one, is no longer the table the run
+// resolved.
 func TestEnsureAttachIndexesRefusesATableOrParentItDoesNotTake(t *testing.T) {
 	const events = `
 		CREATE TABLE %[1]s.events (
@@ -595,7 +598,7 @@ func TestEnsureAttachIndexesRefusesATableOrParentItDoesNotTake(t *testing.T) {
 			leaf.standalone, leaf.parentOID = false, parent
 			before := f.tableIndexes(t, "events_2026")
 
-			_, err := ensureAttachIndexes(t.Context(), f.pool, parent, leaf, attachIndexBudget, nil, nil)
+			_, err := ensureAttachIndexes(t.Context(), f.pool, parent, leaf, attachIndexBudget, nil, 0, nil)
 			require.ErrorIs(t, err, ErrInvariantViolation)
 			assert.Equal(t, before, f.tableIndexes(t, "events_2026"))
 		})
@@ -609,7 +612,7 @@ func TestEnsureAttachIndexesRefusesATableOrParentItDoesNotTake(t *testing.T) {
 				);
 				CREATE TABLE %[1]s.events_2027 () INHERITS (%[1]s.base)`)
 
-			_, err := ensureAttachIndexes(t.Context(), f.pool, f.parentOID(t, "events"), f.standalone(t, "events_2027"), attachIndexBudget, nil, nil)
+			_, err := ensureAttachIndexes(t.Context(), f.pool, f.parentOID(t, "events"), f.standalone(t, "events_2027"), attachIndexBudget, nil, 0, nil)
 			require.ErrorIs(t, err, ErrInvariantViolation)
 			assert.Empty(t, f.tableIndexes(t, "events_2027"))
 		})
@@ -626,23 +629,44 @@ func TestEnsureAttachIndexesRefusesATableOrParentItDoesNotTake(t *testing.T) {
 					day date NOT NULL
 				)`)
 
-			_, err := ensureAttachIndexes(t.Context(), f.pool, f.parentOID(t, "events"), f.standalone(t, "events_2027"), attachIndexBudget, nil, nil)
+			_, err := ensureAttachIndexes(t.Context(), f.pool, f.parentOID(t, "events"), f.standalone(t, "events_2027"), attachIndexBudget, nil, 0, nil)
 			require.ErrorIs(t, err, ErrInvariantViolation)
 		})
 
-		t.Run("a partitioned table to attach", func(t *testing.T) {
+		t.Run("a partitioned table resolved as a plain one", func(t *testing.T) {
 			f := newFixture(t)
 			f.exec(t, events+`
 				CREATE TABLE %[1]s.events_2027 (
 					id bigint NOT NULL,
 					day date NOT NULL
 				) PARTITION BY RANGE (day)`)
-			table := f.standalone(t, "events_2027")
-			table.relkind = "p"
 
-			_, err := ensureAttachIndexes(t.Context(), f.pool, f.parentOID(t, "events"), table, attachIndexBudget, nil, nil)
-			require.ErrorIs(t, err, errAttachIndexUnsupported)
+			_, err := ensureAttachIndexes(t.Context(), f.pool, f.parentOID(t, "events"), f.standalone(t, "events_2027"), attachIndexBudget, nil, 0, nil)
+			require.ErrorIs(t, err, ErrInvariantViolation)
 			assert.Empty(t, f.tableIndexes(t, "events_2027"))
+		})
+
+		// A foreign table resolved as one passes the proof, which checks
+		// the kind it was resolved as; the step's kind check refuses it.
+		t.Run("a foreign table", func(t *testing.T) {
+			f := newFixture(t)
+			f.exec(t, `CREATE FOREIGN DATA WRAPPER fdw_%[1]s`)
+			t.Cleanup(func() {
+				_, err := f.pool.Exec(context.WithoutCancel(t.Context()), fmt.Sprintf(`DROP FOREIGN DATA WRAPPER IF EXISTS fdw_%s CASCADE`, f.schema))
+				assert.NoError(t, err)
+			})
+			f.exec(t, events+`
+				CREATE SERVER srv_%[1]s FOREIGN DATA WRAPPER fdw_%[1]s;
+				CREATE FOREIGN TABLE %[1]s.events_2027 (
+					id bigint NOT NULL,
+					day date NOT NULL
+				) SERVER srv_%[1]s`)
+			table := f.standalone(t, "events_2027")
+			table.relkind = "f"
+
+			_, err := ensureAttachIndexes(t.Context(), f.pool, f.parentOID(t, "events"), table, attachIndexBudget, nil, 0, nil)
+			require.ErrorIs(t, err, errAttachIndexUnsupported)
+			assert.NotErrorIs(t, err, ErrInvariantViolation)
 		})
 	})
 }

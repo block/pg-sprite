@@ -75,7 +75,7 @@ func TestDiffRefusesWideningASerialWhoseSequenceStaysInteger(t *testing.T) {
 	refusal, ok := errors.AsType[*schemadiff.UnsupportedChangeError](err)
 	require.True(t, ok, "%v", err)
 	assert.Equal(t, schemadiff.CauseSerialSequenceType, refusal.Cause)
-	assert.Contains(t, err.Error(), "run ALTER SEQUENCE "+schema+".t_id_seq AS bigint on the target first, and the next plan retypes the column")
+	assert.Contains(t, err.Error(), "Run ALTER SEQUENCE "+schema+".t_id_seq AS bigint on the target, then plan again")
 	assert.Equal(t, &schemadiff.SerialSequenceType{Column: "id", Sequence: schema + ".t_id_seq", Live: "integer", Desired: "bigint", ColumnRetyped: true}, refusal.SerialSequence,
 		"the refusal says the column is retyped next, so a consumer can name that step up front")
 

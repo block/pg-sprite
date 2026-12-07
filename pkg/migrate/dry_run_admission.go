@@ -184,7 +184,9 @@ const (
 // [AdmitPartitionedForeignKeyRequest] admitted, read from the live catalog
 // on pool: a referenced table the build does not take (partitioned, foreign,
 // a view, the table itself, or one of its partitions), a sub-partitioned
-// partition, and an ON DELETE column list on PostgreSQL 14 are refused as
+// partition, an ON DELETE column list on PostgreSQL 14, and a statement
+// with no referenced column list whose referenced table has no primary key,
+// a deferrable one, or one of another number of columns are refused as
 // the build refuses them under its table lock before it gives any partition
 // the foreign key. A partition tree holding a
 // foreign table or a partition whose detach has not finished is the build's

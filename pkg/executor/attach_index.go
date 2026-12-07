@@ -27,7 +27,7 @@ import (
 // cannot give the table: an EXCLUDE constraint's, or a key constraint whose
 // index is not the plain unique btree index on its columns the leaf key step
 // builds, or that is DEFERRABLE. Nothing is built for it. It is also returned
-// for a table to attach that is not a plain table, such as a partitioned one.
+// for a table to attach that is neither a plain nor a partitioned table.
 var errAttachIndexUnsupported = errors.New("the step cannot give the table this index of the partitioned parent")
 
 // attachIndexAction says what the step did for one index of the parent.
@@ -37,7 +37,9 @@ const (
 	// attachIndexFound: the table already had a matching index, or key
 	// constraint, that the attach will take.
 	attachIndexFound attachIndexAction = "found"
-	// attachIndexBuilt: the step built the index concurrently.
+	// attachIndexBuilt: the step built the index concurrently; on a
+	// partitioned table, it built or finished the partitioned index, each
+	// leaf's index built concurrently.
 	attachIndexBuilt attachIndexAction = "built"
 	// attachIndexKeyed: the leaf key step gave the table the key
 	// constraint, building its index when the table had none.
@@ -83,17 +85,23 @@ type parentIndex struct {
 // parent's advisory table lock (LK-1), and the pool needs the concurrent
 // build's two connections.
 //
-// Every concurrent build, and every removal of an earlier build's debris,
-// is told to started first, and each build reports to tracker, which polls
-// the build's progress and stops it with Tracker.CancelBuild (LK-2). Either
-// may be nil.
+// The table may itself be partitioned. A parent index that backs no
+// constraint is then given as a valid partitioned index of the table
+// (ensureAttachPartitionedIndex), and a key constraint as a key of the
+// table built by the partitioned key build (ensureAttachPartitionedKey).
+//
+// Every concurrent build on a plain table, and every removal of an earlier
+// build's debris, is told to started first; a partitioned table's build
+// reports each of its statements on runStep instead. Each build reports to
+// tracker, which polls the build's progress and stops it with
+// Tracker.CancelBuild (LK-2). tracker and started may be nil.
 func ensureAttachIndexes(ctx context.Context, pool *pgxpool.Pool, parentOID uint32, table partitionNode, b ConcurrentBudget,
-	tracker *progress.Tracker, started attachProofStatementStarted) ([]attachIndexResult, error) {
+	tracker *progress.Tracker, runStep int, started attachProofStatementStarted) ([]attachIndexResult, error) {
 	if !table.standalone {
 		return nil, fmt.Errorf("%w: the attach index step takes a standalone table, got %s", ErrInvariantViolation, table.qualified())
 	}
-	if table.relkind != "r" {
-		return nil, fmt.Errorf("%w: %s is of kind %q, and the step gives indexes to a plain table only",
+	if table.relkind != "r" && table.relkind != "p" {
+		return nil, fmt.Errorf("%w: %s is of kind %q, and the step gives indexes to a plain or partitioned table only",
 			errAttachIndexUnsupported, table.qualified(), table.relkind)
 	}
 	if err := b.validate(); err != nil {
@@ -121,11 +129,15 @@ func ensureAttachIndexes(ctx context.Context, pool *pgxpool.Pool, parentOID uint
 		switch {
 		case pi.contype == "x":
 			err = fmt.Errorf("%w: index %s backs an exclusion constraint", errAttachIndexUnsupported, pi.facts.name)
+		case pi.contype != "" && table.subPartitioned():
+			res, err = ensureAttachPartitionedKey(ctx, pool, tx, pi, table, paired[i], tableIndexName, b, tracker, runStep)
 		case pi.contype != "":
 			res, err = ensureAttachKeyIndex(ctx, pool, tx, pi, table, taken, b, tracker, started)
 		case paired[i] != 0:
 			res = attachIndexResult{parentIndex: pi.facts.name, action: attachIndexFound,
 				index: tableIndexName[paired[i]], indexOID: paired[i]}
+		case table.subPartitioned():
+			res, err = ensureAttachPartitionedIndex(ctx, pool, pi, table, b, tracker, runStep)
 		default:
 			res, err = ensureAttachPlainIndex(ctx, pool, tx, pi, table, taken, b, tracker, started)
 		}
@@ -290,8 +302,29 @@ func judgeAttachIndexOccupant(occ relationFacts, pi parentIndex, table partition
 // index. Its build reports to tracker and started, each of which may be nil.
 func ensureAttachKeyIndex(ctx context.Context, pool *pgxpool.Pool, tx briefTx, pi parentIndex, table partitionNode,
 	taken map[uint32]string, b ConcurrentBudget, tracker *progress.Tracker, started attachProofStatementStarted) (attachIndexResult, error) {
+	spec, err := attachKeySpec(ctx, tx, pi, table)
+	if err != nil {
+		return attachIndexResult{}, err
+	}
+	leaf, err := ensureLeafKeyExcept(ctx, pool, spec, table, taken, b, tracker, started)
+	if err != nil {
+		return attachIndexResult{}, err
+	}
+	res := attachIndexResult{parentIndex: pi.facts.name, action: attachIndexKeyed, index: leaf.index, indexOID: leaf.indexOID}
+	if leaf.action == leafKeyFound {
+		res.action = attachIndexFound
+	}
+	return res, nil
+}
+
+// attachKeySpec is the key the partitioned key build gives the table for a
+// parent's PRIMARY KEY or UNIQUE constraint, under the parent's name. The
+// build gives a plain unique btree index on the key columns and nothing
+// else, so a parent constraint whose index is anything more, or a
+// DEFERRABLE one, is refused before anything is built.
+func attachKeySpec(ctx context.Context, tx briefTx, pi parentIndex, table partitionNode) (partitionedKeySpec, error) {
 	if pi.deferrable {
-		return attachIndexResult{}, fmt.Errorf("%w: constraint %s is DEFERRABLE", errAttachIndexUnsupported, pi.constraint)
+		return partitionedKeySpec{}, fmt.Errorf("%w: constraint %s is DEFERRABLE", errAttachIndexUnsupported, pi.constraint)
 	}
 	spec := partitionedKeySpec{kind: partitionedUniqueKey, name: pi.constraint, columns: pi.columns}
 	if pi.contype == "p" {
@@ -307,21 +340,13 @@ func ensureAttachKeyIndex(ctx context.Context, pool *pgxpool.Pool, tx briefTx, p
 		return nil
 	})
 	if err != nil {
-		return attachIndexResult{}, err
+		return partitionedKeySpec{}, err
 	}
 	if pi.key != want {
-		return attachIndexResult{}, fmt.Errorf("%w: the index of constraint %s is not a plain unique btree index on its columns",
+		return partitionedKeySpec{}, fmt.Errorf("%w: the index of constraint %s is not a plain unique btree index on its columns",
 			errAttachIndexUnsupported, pi.constraint)
 	}
-	leaf, err := ensureLeafKeyExcept(ctx, pool, spec, table, taken, b, tracker, started)
-	if err != nil {
-		return attachIndexResult{}, err
-	}
-	res := attachIndexResult{parentIndex: pi.facts.name, action: attachIndexKeyed, index: leaf.index, indexOID: leaf.indexOID}
-	if leaf.action == leafKeyFound {
-		res.action = attachIndexFound
-	}
-	return res, nil
+	return spec, nil
 }
 
 // parentIndexesSQL lists the partitioned indexes of the table, in OID order,
