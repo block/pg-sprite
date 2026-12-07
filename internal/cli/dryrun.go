@@ -23,7 +23,10 @@ import (
 // exactly as it does on apply, so a gated kind dry-runs to the same refusal
 // verdict (and refusal exit code) the apply would end in — for a
 // single-index DROP INDEX after the same catalog read of the index's kind
-// the apply makes; so does the refusal of any statement but the stopped
+// the apply makes, and the plain drop of a partitioned table's invalid
+// index, which the apply runs as the proven drop of an unfinished build's
+// leftover, dry-runs to that drop's plan or to the refusal the apply gives
+// it first; so does the refusal of any statement but the stopped
 // one while a copy-and-swap run on the table is stopped, the
 // destructive-change gate, unless --allow-destructive names the table, the
 // closed copy-and-swap route, unless --copy-and-swap opens it, the opened
@@ -75,7 +78,30 @@ func (c *MigrateCmd) runDryRun(ctx context.Context, out io.Writer) error {
 	if gateRefused {
 		return c.emit(out, gated)
 	}
+	// The plain drop of a partitioned table's invalid index passes the gate
+	// and runs on apply as the proven drop of an unfinished build's
+	// leftover, behind the same stopped-run and destructive refusals, which
+	// the dry run reports in its place.
+	if migrate.RunsUnfinishedPartitionedIndexDrop(st) {
+		report, v, refused, err := migrate.PlanUnfinishedPartitionedIndexDrop(ctx, pool, st, c.options(logger))
+		if err != nil {
+			return err
+		}
+		if refused {
+			return c.emit(out, v)
+		}
+		return c.writeDryRunReport(out, report)
+	}
 
+	opts := c.options(logger)
+	// The apply hands an index rename and a statement that names a type to
+	// its own executor, which rejects every acknowledgement that does not
+	// apply to it before it reads the index or type, so the dry run does
+	// too: an acknowledgement on a rename of a missing index ends in the
+	// acknowledgement error, not the missing index.
+	if err := migrate.RejectOwnExecutorAcks(st, opts); err != nil {
+		return err
+	}
 	facts, err := migrate.LiveFacts(ctx, pool, st)
 	if err != nil {
 		return err
@@ -94,21 +120,13 @@ func (c *MigrateCmd) runDryRun(ctx context.Context, out io.Writer) error {
 	routed := router.Route([]planner.Plan{classified})
 	logger.Debug("statement routed",
 		"route", string(classified.Route), "disposition", string(routed.Disposition))
-	opts := c.options(logger)
 	// The apply checks that --restart and --block-writes name the target
 	// table, and that a restart has a copy-and-swap run to start over,
 	// before its stopped-run, destructive, and copy-and-swap gates, and so
-	// does the dry run. A missing target
-	// table keeps its table-not-found report, and an index rename, an
-	// enum value add, and an enum type create run through their own
-	// executors before the apply reads either acknowledgement.
-	// A statement that names a type refuses every acknowledgement that
-	// names a table before its executor runs, and so does the dry run.
-	if err := migrate.RejectTypeStatementAcks(st, opts); err != nil {
-		return err
-	}
+	// does the dry run. A missing target table keeps its table-not-found
+	// report.
 	tableFound := facts.TableExists == nil || *facts.TableExists
-	if tableFound && !runsOwnExecutor(st) {
+	if tableFound {
 		if err := migrate.CheckCopySwapAcknowledgements(ctx, pool, st, facts.Schema, facts.Table,
 			routed.Statements[0], opts); err != nil {
 			return err
@@ -327,7 +345,12 @@ func (c *MigrateCmd) runDryRun(ctx context.Context, out io.Writer) error {
 		}
 	}
 	report.Fingerprint = report.ComputeFingerprint()
+	return c.writeDryRunReport(out, report)
+}
 
+// writeDryRunReport prints the dry run's plan report, as JSON or text, and
+// returns the refusal sentinel for a plan the run would not execute.
+func (c *MigrateCmd) writeDryRunReport(out io.Writer, report plan.Report) error {
 	if c.JSON {
 		if err := writeJSON(out, report); err != nil {
 			return err

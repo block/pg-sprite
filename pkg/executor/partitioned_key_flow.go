@@ -90,6 +90,12 @@ func (f *partitionedKeyFlow) resolveTarget(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
+		// INV: ST-7 — every later step is keyed on this OID, so it must be
+		// the table the caller proved, not one renamed into its place.
+		if f.req.tableOID != 0 && target.tableOID != f.req.tableOID {
+			return fmt.Errorf("%w: ST-7: %s is not the table the run resolved: it was replaced before the build resolved it",
+				ErrInvariantViolation, qualifiedName(target.schema, target.table))
+		}
 		var relkind string
 		if err := q.QueryRow(ctx, relkindSQL, target.tableOID).Scan(&relkind); err != nil {
 			return fmt.Errorf("read the kind of table %s: %w", qualifiedName(target.schema, target.table), err)

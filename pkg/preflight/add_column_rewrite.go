@@ -71,11 +71,13 @@ var ErrAddColumnProbeLocked = errors.New("the probe could not take a lock at onc
 // such as a column type that does not exist, is returned as an error,
 // never read as an answer.
 //
-// newEnumTypes are the enum types the same change creates before sql runs.
-// Each is created, with its declared labels, in the probe transaction's
-// temporary schema, which the server searches first for a type name, so a
-// column of a type the change also creates resolves as it will once the
-// change has created it. A caller lists only types schema does not hold.
+// newEnumTypes are the enum types the same change creates, or adds labels
+// to, before sql runs, each with the labels it carries once the change has
+// run. Each is created in the probe transaction's temporary schema, which
+// the server searches first for a type name, so a column of such a type
+// resolves as it will once the change has run. A type schema already holds
+// is listed too: the probe's copy hides the live type of the same name for
+// the probe alone, which is how a label the change adds resolves.
 // When one cannot be created because a lock is not granted at once, every
 // column is reported as statement.AddColumnUnproven.
 func AddColumnRewrites(ctx context.Context, pool *pgxpool.Pool, schema, table, sql string, newEnumTypes ...statement.DesiredEnumType) (map[string]statement.AddColumnProof, error) {
@@ -388,9 +390,10 @@ func enumTypeNames(types []statement.DesiredEnumType) []string {
 	return names
 }
 
-// createProbeEnumTypes creates each enum type the change creates in the
-// session's temporary schema, which lives only as long as the probe
-// transaction and which the server searches first for a type name. A
+// createProbeEnumTypes creates each enum type the change creates or adds
+// labels to in the session's temporary schema, which lives only as long as
+// the probe transaction and which the server searches first for a type
+// name, so the copy hides a live type of the same name. A
 // creation that needs a lock it is not granted at once returns
 // ErrAddColumnProbeLocked, and the transaction is then aborted and proves
 // nothing. A server that refuses the temporary schema is probeTableError's.
