@@ -2,12 +2,15 @@ package migrate
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -42,12 +45,50 @@ func TestRunFinishesALiveRunsCommittedSwapWithoutDecoding(t *testing.T) {
 	require.NoError(t, err)
 	live := f.options()
 	live.CopySwap.BlockWrites = ""
-	f.crashAfterSwap(t, st, live)
+	crash := live
+	var crashDials replicationDials
+	crash.CopySwap.Connection.BeforeConnect = crashDials.count
+	f.crashAfterSwap(t, st, crash)
+	require.Positive(t, crashDials.n.Load(),
+		"the control: the run that decoded dialled replication connections, and the count sees them")
 	stopped := f.inspectRow(t)
 	require.NotEmpty(t, stopped.SlotName, "the stopped run decoded through a slot")
 	require.False(t, f.slotExists(t, stopped.SlotName), "the stopped run dropped its slot once the swap committed")
 
-	f.finishLiveSwappedRun(t, st, live, stopped)
+	f.finishLiveSwappedRun(t, st, live, stopped, false)
+}
+
+// The same live run stopped between its swap's commit and the drop of its
+// slot: once the catalog shows the swap committed, every replication
+// connection the run dials is refused, so it cannot reach the server to
+// drop the slot, and fails with the slot and publication standing and the
+// row in cutover. The rerun on a one-byte volume dials one replication
+// connection to drop that slot, and its publication with it, and decodes
+// nothing (finishLiveSwappedRun).
+func TestRunFinishesALiveRunsCommittedSwapWhoseSlotOutlivedIt(t *testing.T) {
+	f := newDecodingCopySwapFixture(t)
+	f.createOrders(t)
+	st, err := statement.ParseOne(f.inSchema(liveRetype))
+	require.NoError(t, err)
+	live := f.options()
+	live.CopySwap.BlockWrites = ""
+
+	first := live
+	refuse := refuseReplicationAfterSwap{pool: f.pool, old: pgx.Identifier{f.schema, schemachange.OldName(f.schema, "orders")}.Sanitize()}
+	first.CopySwap.Connection.BeforeConnect = refuse.dial
+	v, err := Run(t.Context(), f.pool, st, first)
+	require.Error(t, err)
+	require.Equal(t, verdict.OutcomeFailed, v.Outcome)
+	require.Positive(t, refuse.refused.Load(), "the run's drop of its slot dialled a replication connection and was refused")
+	stopped := f.inspectRow(t)
+	require.Equal(t, checkpoint.PhaseCutover, stopped.Phase)
+	require.NotEmpty(t, stopped.SlotName, "the stopped run decoded through a slot")
+	require.True(t, f.slotExists(t, stopped.SlotName), "the slot outlived the committed swap")
+	require.True(t, f.publicationExists(t, stopped.PublicationName), "the publication outlived the committed swap")
+	require.True(t, f.relationExists(t, schemachange.OldName(f.schema, "orders")),
+		"the swap committed and the retained source is on the volume")
+
+	f.finishLiveSwappedRun(t, st, live, stopped, true)
 }
 
 // The same live run stopped one step earlier: its swap committed and its
@@ -85,9 +126,9 @@ func TestRunFinishesALiveRunsCommittedSwapWhosePublicationOutlivedIt(t *testing.
 	require.True(t, f.publicationExists(t, stopped.PublicationName), "the publication's drop was refused")
 	require.True(t, f.relationExists(t, schemachange.OldName(f.schema, "orders")),
 		"the swap committed and the retained source is on the volume")
-	f.exec(t, `ALTER EVENT TRIGGER `+pgx.Identifier{f.schema + "_" + trigger}.Sanitize()+` DISABLE`)
+	testutil.DisableEventTrigger(t, f.pool, f.schema, trigger)
 
-	f.finishLiveSwappedRun(t, st, live, stopped)
+	f.finishLiveSwappedRun(t, st, live, stopped, false)
 }
 
 // finishLiveSwappedRun runs st again live, on a volume with one byte free,
@@ -95,12 +136,15 @@ func TestRunFinishesALiveRunsCommittedSwapWhosePublicationOutlivedIt(t *testing.
 // asserts it finishes that run without decoding: the preflight sees the
 // committed swap and asks for neither the copy's headroom nor the slot
 // lag ceiling's WAL, and the run saves only done — no reconcile, no
-// catch-up, no copy — and dials no replication connection, so it neither
-// makes a slot nor opens a stream. The stopped run's slot and publication
-// are gone and the retained source is dropped.
-func (f copySwapFixture) finishLiveSwappedRun(t *testing.T, st statement.Statement, live Options, stopped checkpoint.Checkpoint) {
+// catch-up, no copy. It makes no slot and opens no stream: with no slot
+// standing it dials no replication connection, and with slotStanding it
+// dials only what dropping that slot takes. The table is the relation the
+// swap put under its name, not one rebuilt, the stopped run's slot and
+// publication are gone, and the retained source is dropped.
+func (f copySwapFixture) finishLiveSwappedRun(t *testing.T, st statement.Statement, live Options, stopped checkpoint.Checkpoint, slotStanding bool) {
 	t.Helper()
 	require.Equal(t, stopped.SlotName, stopped.PublicationName)
+	swappedIn := f.relationOID(t, "orders")
 	again := live
 	again.CopySwap.FreeDiskBytes = 1
 	var dials replicationDials
@@ -113,7 +157,12 @@ func (f copySwapFixture) finishLiveSwappedRun(t *testing.T, st statement.Stateme
 	assert.Equal(t, checkpoint.PhaseDone, f.inspectRow(t).Phase)
 	assert.Equal(t, []checkpoint.Phase{checkpoint.PhaseDone}, saves.phases(),
 		"the resume saved only done: it reconciled no slot, caught nothing up, and copied nothing")
-	assert.Zero(t, dials.n.Load(), "the resume dialled no replication connection: it made no slot and opened no stream")
+	if slotStanding {
+		assert.Positive(t, dials.n.Load(), "dropping the standing slot dialled a replication connection")
+	} else {
+		assert.Zero(t, dials.n.Load(), "the resume dialled no replication connection: it made no slot and opened no stream")
+	}
+	assert.Equal(t, swappedIn, f.relationOID(t, "orders"), "the resume kept the swapped-in table rather than building another")
 	assert.False(t, f.slotExists(t, stopped.SlotName), "the stopped run's slot is gone")
 	assert.False(t, f.publicationExists(t, stopped.PublicationName), "the stopped run's publication is gone")
 	assert.False(t, f.relationExists(t, schemachange.OldName(f.schema, "orders")), "the retained source was dropped")
@@ -135,6 +184,39 @@ func (d *replicationDials) count(_ context.Context, cc *pgx.ConnConfig) error {
 	cc.AfterConnect = func(ctx context.Context, conn *pgconn.PgConn) error {
 		if cc.RuntimeParams["replication"] == "database" {
 			d.n.Add(1)
+		}
+		if next == nil {
+			return nil
+		}
+		return next(ctx, conn)
+	}
+	return nil
+}
+
+// refuseReplicationAfterSwap refuses every replication-mode connection
+// dialled through the dbconn.Config whose BeforeConnect is dial once old,
+// the retained source's qualified name, exists: the swap that renames the
+// source to it has committed. A run stopped so finishes its cutover drain
+// on a stream it dials before the swap, commits the swap, and then cannot
+// dial the connection that drops its slot.
+type refuseReplicationAfterSwap struct {
+	pool    *pgxpool.Pool
+	old     string
+	refused atomic.Int64
+}
+
+func (r *refuseReplicationAfterSwap) dial(_ context.Context, cc *pgx.ConnConfig) error {
+	next := cc.AfterConnect
+	cc.AfterConnect = func(ctx context.Context, conn *pgconn.PgConn) error {
+		if cc.RuntimeParams["replication"] == "database" {
+			var swapped bool
+			if err := r.pool.QueryRow(ctx, `SELECT pg_catalog.to_regclass($1) IS NOT NULL`, r.old).Scan(&swapped); err != nil {
+				return fmt.Errorf("read whether the swap committed: %w", err)
+			}
+			if swapped {
+				r.refused.Add(1)
+				return errors.New("the test refuses replication connections once the swap committed")
+			}
 		}
 		if next == nil {
 			return nil
@@ -187,4 +269,13 @@ func (f copySwapFixture) publicationExists(t *testing.T, name string) bool {
 			FROM pg_publication
 			WHERE pubname = $1)`, name).Scan(&exists))
 	return exists
+}
+
+// relationOID is the OID of the relation table in the fixture's schema.
+func (f copySwapFixture) relationOID(t *testing.T, table string) uint32 {
+	t.Helper()
+	var oid uint32
+	require.NoError(t, f.pool.QueryRow(t.Context(), `SELECT $1::regclass::oid`,
+		pgx.Identifier{f.schema, table}.Sanitize()).Scan(&oid))
+	return oid
 }

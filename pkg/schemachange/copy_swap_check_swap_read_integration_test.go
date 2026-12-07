@@ -6,6 +6,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -24,6 +25,17 @@ import (
 // statement carries: its count of other backends holding either relation
 // ACCESS EXCLUSIVE.
 const swapInFlightSQL = `l.mode OPERATOR(pg_catalog.=) 'AccessExclusiveLock'`
+
+// terminateWait is how long pg_terminate_backend waits for the terminated
+// backend to exit, and the deadline on the query that asks for it, so a
+// backend that does not exit fails the test there rather than at the
+// package timeout.
+const terminateWait = 10 * time.Second
+
+// Both tests here use a run with no replication slot. The swap outcome read
+// does not depend on whether the run decoded WAL, so a run that blocked
+// writes pins it for both modes; finishing a live run's committed swap is
+// covered in pkg/migrate (copy_swap_live_swapped_integration_test.go).
 
 // The resume measure reads a cutover row's swap outcome from the catalog
 // before it decides what the run is asked for. A read that fails there
@@ -137,8 +149,10 @@ func (k *terminateAtStatement) TraceQueryStart(ctx context.Context, conn *pgx.Co
 	}
 	k.once.Do(func() {
 		var terminated bool
-		err := k.killer.QueryRow(context.WithoutCancel(ctx),
-			`SELECT pg_terminate_backend($1, 10000)`, conn.PgConn().PID()).Scan(&terminated)
+		killCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*terminateWait)
+		defer cancel()
+		err := k.killer.QueryRow(killCtx,
+			`SELECT pg_terminate_backend($1, $2)`, conn.PgConn().PID(), terminateWait.Milliseconds()).Scan(&terminated)
 		if err == nil && !terminated {
 			err = errors.New("pg_terminate_backend reported the backend still running")
 		}
