@@ -1040,7 +1040,10 @@ on the leaf and `ROW SHARE` on the referenced table under the caller's `Validate
 (`TestLeafForeignKeyStatementsLockModes`,
 `TestEnsureLeafForeignKeyTakesTheLeafBeforeTheReferencedTable`,
 `TestEnsureLeafForeignKeyAddGivesUpAtTheLockBudgetBehindAWriter`,
-`TestEnsureLeafForeignKeyValidateGivesUpAtItsLockTimeout`).
+`TestEnsureLeafForeignKeyValidateGivesUpAtItsLockTimeout`); a leaf step of the online partitioned
+`FOREIGN KEY` the server cancels to break a deadlock rolls back as
+`partitioned-foreign-key-deadlocked`, and a rerun resumes at that leaf
+(`TestAddPartitionedForeignKeyLeafStepDeadlock`).
 The online attach's foreign key step runs the same leaf step on a table to attach; on a partitioned
 one from PostgreSQL 18 its `ADD` recurses and holds `SHARE ROW EXCLUSIVE` on every partition of the
 table for the brief transaction, and its one `VALIDATE` scans every partition under one
