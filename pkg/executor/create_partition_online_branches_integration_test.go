@@ -3,6 +3,7 @@ package executor
 import (
 	"errors"
 	"fmt"
+	"regexp"
 	"testing"
 	"time"
 
@@ -42,6 +43,20 @@ func (f attachProofFixture) relationKind(t *testing.T, name string) (uint32, str
 		`SELECT oid, relkind::text FROM pg_class WHERE oid = $1::regclass`,
 		pgx.Identifier{f.schema, name}.Sanitize()).Scan(&oid, &relkind))
 	return oid, relkind
+}
+
+// relationName returns the schema and name of the relation with the OID,
+// read from the catalog rather than through regclass, whose text form
+// leaves out a schema on the search_path.
+func (f attachProofFixture) relationName(t *testing.T, oid uint32) (string, string) {
+	t.Helper()
+	var schema, name string
+	require.NoError(t, f.pool.QueryRow(t.Context(), `
+		SELECT n.nspname, c.relname
+		  FROM pg_class c
+		  JOIN pg_namespace n ON n.oid = c.relnamespace
+		 WHERE c.oid = $1`, oid).Scan(&schema, &name))
+	return schema, name
 }
 
 // sameReportAcrossSchemas is rep with what names its fixture's schema, and
@@ -96,8 +111,8 @@ func TestCreatePartitionOnlineAsStepReportsTheTableCreateOnTheRunStep(t *testing
 
 // A tracked run that creates and attaches the partition reports the same
 // steps as the run without a tracker on a second, identical parent: the
-// tracker observes the run and changes nothing it does. Its last statement
-// is still on the run's step.
+// tracker observes the run and changes nothing it does. Its last statement,
+// the drop of the DEFAULT partition's proof CHECK, is still on the run's step.
 func TestCreatePartitionOnlineAsStepReportsWhatTheUntrackedRunReports(t *testing.T) {
 	withAttachProofServer(t, func(t *testing.T, newFixture func(t *testing.T) attachProofFixture) {
 		tracked := newFixture(t)
@@ -125,6 +140,11 @@ func TestCreatePartitionOnlineAsStepReportsWhatTheUntrackedRunReports(t *testing
 		require.NoError(t, err)
 		assert.Equal(t, 1, snap.Step)
 		assert.Equal(t, progress.OperationBrief, snap.Detail.Operation)
+		// The run's last statement drops the DEFAULT partition's proof CHECK
+		// after the attach; its name ends in a hash of its expression.
+		assert.Regexp(t, `^`+regexp.QuoteMeta(fmt.Sprintf(`ALTER TABLE %s.%s DROP CONSTRAINT "pgsprite_attach_default_`,
+			pgx.Identifier{tracked.schema}.Sanitize(), pgx.Identifier{"events_default"}.Sanitize()))+`[0-9a-f]{16}"$`,
+			snap.Detail.Statement)
 	})
 }
 
@@ -153,20 +173,23 @@ func TestCreatePartitionOnlineCreatesAPartitionInAnotherSchemaThanTheParents(t *
 		assert.Equal(t, "FOR VALUES FROM ('2027-01-01') TO ('2028-01-01')", rep.Bound)
 		assert.False(t, f.tableExists(t, "events_2027"))
 
-		var parent, bound string
+		var parent uint32
+		var bound string
 		require.NoError(t, f.pool.QueryRow(t.Context(), `
-			SELECT h.inhparent::regclass::text, pg_get_expr(c.relpartbound, c.oid)
+			SELECT h.inhparent, pg_get_expr(c.relpartbound, c.oid)
 			  FROM pg_class c
 			  JOIN pg_inherits h ON h.inhrelid = c.oid
 			 WHERE c.oid = $1::regclass`,
 			pgx.Identifier{other, "events_2027"}.Sanitize()).Scan(&parent, &bound))
-		assert.Equal(t, f.schema+".events", parent)
+		parentSchema, parentName := f.relationName(t, parent)
+		assert.Equal(t, [2]string{f.schema, "events"}, [2]string{parentSchema, parentName})
 		assert.Equal(t, "FOR VALUES FROM ('2027-01-01') TO ('2028-01-01')", bound)
 
-		var landed string
+		var landed uint32
 		require.NoError(t, f.pool.QueryRow(t.Context(), fmt.Sprintf(`INSERT INTO %s.events (day, total, account_id)
-			VALUES ('2027-05-01', 2, 10) RETURNING tableoid::regclass::text`, pgx.Identifier{f.schema}.Sanitize())).Scan(&landed))
-		assert.Equal(t, other+".events_2027", landed)
+			VALUES ('2027-05-01', 2, 10) RETURNING tableoid`, pgx.Identifier{f.schema}.Sanitize())).Scan(&landed))
+		landedSchema, landedName := f.relationName(t, landed)
+		assert.Equal(t, [2]string{other, "events_2027"}, [2]string{landedSchema, landedName})
 	})
 }
 
@@ -217,9 +240,10 @@ func TestCreatePartitionOnlineLeavesAnIndexUnderTheNameToTheAttachsRefusal(t *te
 		after, relkind := f.relationKind(t, "events_2027")
 		assert.Equal(t, before, after)
 		assert.Equal(t, "i", relkind)
-		var indexed string
-		require.NoError(t, f.pool.QueryRow(t.Context(), `SELECT indrelid::regclass::text FROM pg_index WHERE indexrelid = $1`, after).Scan(&indexed))
-		assert.Equal(t, f.schema+".accounts", indexed)
+		var indexed uint32
+		require.NoError(t, f.pool.QueryRow(t.Context(), `SELECT indrelid FROM pg_index WHERE indexrelid = $1`, after).Scan(&indexed))
+		indexedSchema, indexedName := f.relationName(t, indexed)
+		assert.Equal(t, [2]string{f.schema, "accounts"}, [2]string{indexedSchema, indexedName})
 		assert.Empty(t, f.proofConstraints(t, "events_default"))
 	})
 }
