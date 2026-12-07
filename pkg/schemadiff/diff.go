@@ -1227,10 +1227,16 @@ func checkSerialSequenceType(live, desired Column) error {
 	}
 	if detail.ColumnRetyped {
 		// The column's retype follows once its sequence is widened, so the
-		// refusal names both steps, ending in what to run.
+		// refusal names both steps, ending in what to run. A file that
+		// declares the sequence with a type of its own declares no serial
+		// shorthand, so the refusal then names both types.
+		declared := detail.DesiredSerial
+		if declared == "" {
+			declared = fmt.Sprintf("%s with a sequence of type %s", desired.Type, want)
+		}
 		return withSerialSequence(detail, unsupported(CauseSerialSequenceType,
 			"%w: column %q owns a sequence of type %s, and the file declares it %s. Changing a column's type never retypes its sequence, and the next plan changes the column once the sequence is widened. Run ALTER SEQUENCE %s AS %s on the target, then plan again",
-			ErrUnsupportedChange, live.Name, have, serialOf(want), live.SequenceName, want))
+			ErrUnsupportedChange, live.Name, have, declared, live.SequenceName, want))
 	}
 	return withSerialSequence(detail, unsupported(CauseSerialSequenceType,
 		"%w: column %q owns a sequence of type %s, but the desired column's sequence is %s, and changing the column's type never retypes its sequence; run ALTER SEQUENCE %s AS %s on the target first",

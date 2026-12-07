@@ -227,12 +227,15 @@ func TestDiffSerialSequenceTypeNamesTheWayForward(t *testing.T) {
 	})
 	// A file can declare the sequence with a type of its own, so the detail
 	// carries the column's type apart from the sequence's, and names no
-	// serial shorthand, since none declares that pair.
+	// serial shorthand, since none declares that pair; the refusal names
+	// both types.
 	t.Run("an integer column declared with a bigint sequence", func(t *testing.T) {
 		desired := serial("integer")
 		desired.Columns[0].Sequence = &SequenceOptions{Type: "bigint"}
 		_, err := Diff("public", serial("smallint"), desired)
 		require.ErrorIs(t, err, ErrUnsupportedChange)
+		assert.Contains(t, err.Error(), `column "id" owns a sequence of type smallint, and the file declares it integer with a sequence of type bigint.`)
+		assert.NotContains(t, err.Error(), "bigserial")
 		assert.Equal(t, &SerialSequenceType{Column: "id", Sequence: "events_id_seq", Live: "smallint", Desired: "bigint", DesiredColumn: "integer", Widens: true, ColumnRetyped: true}, detail(t, err))
 	})
 	t.Run("bigserial becomes serial", func(t *testing.T) {
