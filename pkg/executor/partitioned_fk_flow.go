@@ -384,8 +384,10 @@ func refuseFKTree(target indexTarget, ref fkReference, tree []partitionNode) err
 // ensureLeaves gives each leaf the foreign key, in order, and records what
 // each step left. A leaf step's ADD FOREIGN KEY takes the leaf's lock before
 // the referenced table's, so it can deadlock as the steps above it can, and
-// its cancellation is typed as this build's deadlock: its transaction rolled
-// back, and a rerun resumes at that leaf.
+// so can its VALIDATE CONSTRAINT. Either cancellation is typed as this build's
+// deadlock: only the cancelled transaction rolled back, so a cancelled ADD
+// leaves the leaf no foreign key and a cancelled VALIDATE leaves the NOT VALID
+// one, and a rerun resumes at that leaf.
 func (f *partitionedFKFlow) ensureLeaves(ctx context.Context, leaves []partitionNode) error {
 	for _, n := range leaves {
 		res, err := ensureLeafForeignKey(ctx, f.pool, f.fk, n, f.budget, f.startStep)

@@ -242,6 +242,79 @@ func TestAddPartitionedForeignKeyLeafStepDeadlock(t *testing.T) {
 	})
 }
 
+// A leaf that already carries its foreign key NOT VALID goes straight to
+// VALIDATE CONSTRAINT, which holds the leaf's SHARE UPDATE EXCLUSIVE and asks
+// for the referenced table's ROW SHARE. A transaction that holds EXCLUSIVE on
+// accounts and then builds an index on that leaf deadlocks with it: the
+// VALIDATE waits behind the holder on accounts, and the holder's CREATE INDEX
+// waits behind the VALIDATE on the leaf. The holder runs with a
+// deadlock_timeout far above the server's, so the step's own check cancels
+// the VALIDATE. Only the VALIDATE rolls back: the leaf keeps its NOT VALID
+// foreign key, still checking new writes, and a rerun only validates it.
+func TestAddPartitionedForeignKeyLeafValidateDeadlock(t *testing.T) {
+	withPartitionedFKServer(t, func(t *testing.T, newFixture func(t *testing.T) partitionedFKFixture) {
+		f := newFixture(t)
+		f.events(t)
+		f.exec(t, `
+			ALTER TABLE %[1]s.events_2026_03
+			    ADD CONSTRAINT mar_account_fk FOREIGN KEY (account_id) REFERENCES %[1]s.accounts (id)
+			    NOT VALID`)
+		holder, err := pgx.ConnectConfig(t.Context(), f.pool.Config().ConnConfig.Copy())
+		require.NoError(t, err)
+		t.Cleanup(func() {
+			if err := holder.Close(context.WithoutCancel(t.Context())); err != nil {
+				t.Logf("close the holder: %v", err)
+			}
+		})
+		var (
+			wg       sync.WaitGroup
+			indexErr error
+		)
+		thirdLeafNext := func() bool {
+			return f.hasValidatedFKs(t, "events_2026_01", "events_2026_02")
+		}
+		at := atStepWhen(t, thirdLeafNext, func() {
+			_, err := holder.Exec(t.Context(), `BEGIN`)
+			require.NoError(t, err)
+			_, err = holder.Exec(t.Context(), `SET LOCAL deadlock_timeout = '1min'`)
+			require.NoError(t, err)
+			_, err = holder.Exec(t.Context(), fmt.Sprintf(`LOCK TABLE %s.accounts IN EXCLUSIVE MODE`, f.schema))
+			require.NoError(t, err)
+			holderPID := holder.PgConn().PID()
+			wg.Go(func() {
+				indexErr = writeOnceBlocked(t.Context(), f.pool, holder, holderPID, fmt.Sprintf(`
+					CREATE INDEX ON %s.events_2026_03 (id)`, f.schema))
+			})
+		})
+
+		_, err = f.addAt(t, addEventsAccountFK, at)
+		wg.Wait()
+
+		require.ErrorIs(t, err, ErrPartitionedForeignKeyDeadlocked)
+		pgErr, ok := errors.AsType[*pgconn.PgError](err)
+		require.True(t, ok, "the server's error stays in the chain: %v", err)
+		assert.Equal(t, sqlstateDeadlockDetected, pgErr.Code)
+		assert.Equal(t, CodePartitionedForeignKeyDeadlocked, OutcomeCode(err))
+		require.NoError(t, indexErr, "the holder's index build goes ahead once the VALIDATE rolls back")
+		_, err = holder.Exec(t.Context(), `COMMIT`)
+		require.NoError(t, err)
+		marFK, ok := f.foreignKeys(t, "events_2026_03")["mar_account_fk"]
+		require.True(t, ok, "the leaf keeps the foreign key its committed ADD made")
+		assert.False(t, marFK.validated, "the VALIDATE rolled back")
+		assert.Empty(t, f.foreignKeys(t, "events"), "the parent has no foreign key")
+
+		rep, err := f.add(t, addEventsAccountFK)
+
+		require.NoError(t, err)
+		assert.Equal(t, map[string]PartitionForeignKeyAction{
+			"events_2026_01": PartitionForeignKeyFound,
+			"events_2026_02": PartitionForeignKeyFound,
+			"events_2026_03": PartitionForeignKeyValidated,
+		}, partitionFKActions(rep))
+		f.requireAdopted(t, rep)
+	})
+}
+
 // A matching foreign key an operator adds after the step's read, before its
 // ADD, is found under the ADD's lock and taken as the leaf's; the step adds
 // none beside it.
