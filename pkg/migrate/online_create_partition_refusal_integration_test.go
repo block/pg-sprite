@@ -148,8 +148,8 @@ func TestRunRefusesAPartitionCreateInASchemaTheRoleCannotCreateIn(t *testing.T) 
 		pool, opts, schema := newSchema(t)
 		other := testutil.NewSchema(t, pool)
 		engine, role := partitionRole(t, pool, opts, schema)
-		ownParent(t, pool, schema, role)
 		grantOnSchema(t, pool, "CREATE", schema, role)
+		ownParent(t, pool, schema, role)
 		grantOnSchema(t, pool, "USAGE", other, role)
 		opts.Connection = dbconn.Config{}
 
@@ -217,6 +217,8 @@ func grantOnSchema(t *testing.T, pool *pgxpool.Pool, privileges, schema, role st
 // table's new owner, and a role it created without being superuser it
 // holds only with ADMIN. The grantee is named, not written CURRENT_USER:
 // Supabase's utility hook crashes the backend on a GRANT to CURRENT_USER.
+// Such a session can also give a table only to a role with CREATE on its
+// schema, so the caller grants that first.
 func ownParent(t *testing.T, pool *pgxpool.Pool, schema, role string) {
 	t.Helper()
 	var session string
