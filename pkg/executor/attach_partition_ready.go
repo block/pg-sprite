@@ -83,7 +83,7 @@ type attachTableFacts struct {
 // table's numbering, matched by name as the attach matches columns.
 func readAttachTableFacts(ctx context.Context, q querier, t attachPartitionTarget) (attachTableFacts, error) {
 	var f attachTableFacts
-	table := standaloneTable(t.bound.tableOID, t.bound.schema, t.bound.table)
+	table := t.table().node()
 	var err error
 	if f.indexes, err = readAttachIndexState(ctx, q, t.parentOID, table); err != nil {
 		return f, err

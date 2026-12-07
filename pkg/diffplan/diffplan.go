@@ -56,6 +56,25 @@ type Request struct {
 	// change together: pg-sprite's own diff and migrate take one file at a
 	// time, and an enum type file runs before the table file that uses it.
 	NewEnumTypes []statement.DesiredEnumType
+	// AlteredEnumTypes are enum types Schema holds that the same change adds
+	// labels to, each as its desired file declares it, so a default, index
+	// predicate, or CHECK that names an added label plans against the type
+	// as the change leaves it; see schemadiff.DesiredOptions.AlteredEnumTypes.
+	// The change must commit each type's label additions, the statements
+	// PlanEnumType plans for it, before Desired's own statements run:
+	// PostgreSQL refuses a label in the transaction that adds it. Plan
+	// refuses a listed type Schema itself does not hold as an enum type,
+	// even one a desired file reaches in public through the search path,
+	// a type listed twice across both lists, and a type whose file the live
+	// type cannot converge onto. A listed type is a different
+	// type from the live one while the table is planned, so a table bound to
+	// the live type through a foreign key or a function fails against it:
+	// plan a table against the live type first, and list the type only when
+	// that plan fails. Plan refuses such a table with
+	// AlteredEnumTypeUnboundError, so a caller can tell it from a file the
+	// server rejects as written. Like NewEnumTypes, it is for a caller that
+	// plans several files of one change together.
+	AlteredEnumTypes []statement.DesiredEnumType
 	// NewTables are the tables the same change creates in Schema, each
 	// parsed from its own desired file, so a foreign key to a table the
 	// change also creates plans against it; see
@@ -96,11 +115,22 @@ func Plan(ctx context.Context, pool *pgxpool.Pool, req Request) (plan.Report, er
 			return plan.Report{}, fmt.Errorf("plan desired schema: new enum type %s cannot be created: %w", enumType.Name(), err)
 		}
 	}
+	if err := refuseRepeatedEnumTypes(req.NewEnumTypes, req.AlteredEnumTypes); err != nil {
+		return plan.Report{}, err
+	}
+	altered, err := enumTypesAfter(ctx, pool, req.Schema, req.AlteredEnumTypes)
+	if err != nil {
+		return plan.Report{}, err
+	}
+	// enumTypes are every enum type the change creates or adds labels to,
+	// as the change leaves it, which the add-column probes create for
+	// themselves as the scratch build does.
+	enumTypes := slices.Concat(req.NewEnumTypes, altered)
 	newTables, err := reachedNewTables(ctx, pool, req.Schema, ds, req.NewTables)
 	if err != nil {
 		return plan.Report{}, err
 	}
-	desiredOpts := schemadiff.DesiredOptions{ForeignKeySchemas: req.ForeignKeySchemas, NewEnumTypes: req.NewEnumTypes, NewTables: newTables}
+	desiredOpts := schemadiff.DesiredOptions{ForeignKeySchemas: req.ForeignKeySchemas, NewEnumTypes: req.NewEnumTypes, AlteredEnumTypes: altered, NewTables: newTables}
 
 	report := plan.NewReport(plan.SourceDiff)
 	report.Schema = req.Schema
@@ -143,7 +173,7 @@ func Plan(ctx context.Context, pool *pgxpool.Pool, req Request) (plan.Report, er
 			return plan.Report{}, err
 		}
 		if !shapeRefused {
-			desired, err := schemadiff.IntrospectDesiredWith(ctx, pool, req.Schema, ds, desiredOpts)
+			desired, err := introspectDesired(ctx, pool, req.Schema, ds, desiredOpts)
 			if err != nil {
 				return plan.Report{}, err
 			}
@@ -155,7 +185,7 @@ func Plan(ctx context.Context, pool *pgxpool.Pool, req Request) (plan.Report, er
 		return plan.Report{}, err
 	default:
 		facts = planner.FactsFrom(live)
-		desired, err := schemadiff.IntrospectDesiredWith(ctx, pool, req.Schema, ds, desiredOpts)
+		desired, err := introspectDesired(ctx, pool, req.Schema, ds, desiredOpts)
 		if err != nil {
 			return plan.Report{}, err
 		}
@@ -177,7 +207,7 @@ func Plan(ctx context.Context, pool *pgxpool.Pool, req Request) (plan.Report, er
 		// carries each one it saw so an empty or non-destructive plan does
 		// not read as a clean table.
 		report.Advisories = schemadiff.Advisories(live, desired)
-		if facts.AddColumnProofs, err = addColumnProofs(ctx, pool, req.Schema, ds.Table(), changes, req.NewEnumTypes); err != nil {
+		if facts.AddColumnProofs, err = addColumnProofs(ctx, pool, req.Schema, ds.Table(), changes, enumTypes); err != nil {
 			return plan.Report{}, err
 		}
 		if addsAColumn(changes) {
@@ -185,7 +215,7 @@ func Plan(ctx context.Context, pool *pgxpool.Pool, req Request) (plan.Report, er
 				return plan.Report{}, err
 			}
 		}
-		if facts.NullFilledColumns, err = nullFilledColumns(ctx, pool, req.Schema, ds.Table(), changes, facts.ColumnTypes, req.NewEnumTypes); err != nil {
+		if facts.NullFilledColumns, err = nullFilledColumns(ctx, pool, req.Schema, ds.Table(), changes, facts.ColumnTypes, enumTypes); err != nil {
 			return plan.Report{}, err
 		}
 		if facts.ColumnLimitReached, facts.ColumnNumbers, err = columnLimitReached(ctx, pool, req.Schema, ds.Table(), changes, facts.ColumnTypes); err != nil {
@@ -523,15 +553,16 @@ func addsAColumn(changes []schemadiff.Change) bool {
 }
 
 // addColumnProofs has the server prove, for every column the changes add
-// to the live table, whether adding it rewrites the table. newEnumTypes are the enum types
-// the same change creates, which a column may use.
-func addColumnProofs(ctx context.Context, pool *pgxpool.Pool, schema, table string, changes []schemadiff.Change, newEnumTypes []statement.DesiredEnumType) (map[string]statement.AddColumnProof, error) {
+// to the live table, whether adding it rewrites the table. enumTypes are the
+// enum types the same change creates or adds labels to, as it leaves them,
+// which a column may use.
+func addColumnProofs(ctx context.Context, pool *pgxpool.Pool, schema, table string, changes []schemadiff.Change, enumTypes []statement.DesiredEnumType) (map[string]statement.AddColumnProof, error) {
 	var proofs map[string]statement.AddColumnProof
 	for _, ch := range changes {
 		if ch.Kind != schemadiff.ChangeAddColumn {
 			continue
 		}
-		proven, err := preflight.AddColumnRewrites(ctx, pool, schema, table, ch.SQL, newEnumTypes...)
+		proven, err := preflight.AddColumnRewrites(ctx, pool, schema, table, ch.SQL, enumTypes...)
 		if err != nil {
 			return nil, err
 		}
@@ -549,8 +580,9 @@ func addColumnProofs(ctx context.Context, pool *pgxpool.Pool, schema, table stri
 // NULL in (preflight.AddColumnFillsNull, then preflight.TableHasRows once
 // for all of them). columns are the table's live columns; a column an
 // earlier change drops is a new column again when a later change adds it.
-// newEnumTypes are the enum types the same change creates.
-func nullFilledColumns(ctx context.Context, pool *pgxpool.Pool, schema, table string, changes []schemadiff.Change, columns map[string]string, newEnumTypes []statement.DesiredEnumType) (map[string]bool, error) {
+// enumTypes are the enum types the same change creates or adds labels to,
+// as it leaves them.
+func nullFilledColumns(ctx context.Context, pool *pgxpool.Pool, schema, table string, changes []schemadiff.Change, columns map[string]string, enumTypes []statement.DesiredEnumType) (map[string]bool, error) {
 	present := maps.Clone(columns)
 	fills := map[string]bool{}
 	for _, ch := range changes {
@@ -567,7 +599,7 @@ func nullFilledColumns(ctx context.Context, pool *pgxpool.Pool, schema, table st
 		if len(candidates) == 0 {
 			continue
 		}
-		filled, err := preflight.AddColumnFillsNull(ctx, pool, schema, table, ch.SQL, candidates, newEnumTypes...)
+		filled, err := preflight.AddColumnFillsNull(ctx, pool, schema, table, ch.SQL, candidates, enumTypes...)
 		if err != nil {
 			return nil, err
 		}

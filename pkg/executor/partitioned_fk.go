@@ -37,14 +37,16 @@ var (
 	ErrNotAddForeignKey = errors.New("statement is not a single ALTER TABLE ... ADD FOREIGN KEY")
 	// ErrPartitionedForeignKeyUnsupportedShape is returned when the ADD
 	// FOREIGN KEY names no constraint or carries a clause the build cannot
-	// carry to every partition: an unqualified referenced table, no
-	// referenced column list or one of another length, NOT VALID, ONLY, a
+	// carry to every partition: an unqualified referenced table, a
+	// referenced column list of another length, NOT VALID, ONLY, a
 	// repeated column, an ON DELETE column list that names a column outside
 	// the foreign key or one twice, or, on PostgreSQL 14, any ON DELETE
-	// column list. Each partition's foreign key takes a name derived from the
-	// constraint's, and a rerun finds it by that name, so an unnamed
-	// constraint could not be resumed.
-	ErrPartitionedForeignKeyUnsupportedShape = errors.New("the partitioned foreign key build takes a named FOREIGN KEY over distinct columns, referencing a schema-qualified table's listed columns, with no NOT VALID or ONLY")
+	// column list. It is also returned, under the build's lock, for a foreign
+	// key that names no referenced columns when the referenced table has no
+	// primary key, a deferrable one, or one of another number of columns. Each partition's
+	// foreign key takes a name derived from the constraint's, and a rerun
+	// finds it by that name, so an unnamed constraint could not be resumed.
+	ErrPartitionedForeignKeyUnsupportedShape = errors.New("the partitioned foreign key build takes a named FOREIGN KEY over distinct columns, referencing a schema-qualified table's columns or its primary key, with no NOT VALID or ONLY")
 	// ErrPartitionedForeignKeyParentConflict is returned when the
 	// partitioned table already has a constraint under the requested name
 	// that is not the requested validated foreign key, or already has the
@@ -163,9 +165,12 @@ const maxPartitionedForeignKeyPasses = 5
 // foreign key on every partition.
 //
 // The statement is one schema-qualified ALTER TABLE parent ADD CONSTRAINT
-// name FOREIGN KEY (columns) REFERENCES schema.table (columns), with any
+// name FOREIGN KEY (columns) REFERENCES schema.table [(columns)], with any
 // MATCH SIMPLE or FULL, ON UPDATE and ON DELETE action, and deferrability,
-// on the preflighted partitioned table. The build holds the parent's
+// on the preflighted partitioned table; with no referenced columns, the
+// build reads the referenced table's primary key under its lock, checks
+// every step against its columns, and leaves the list out of every
+// statement as the operator did. The build holds the parent's
 // advisory table lock (LK-1) for its whole run, so a second run on the same
 // parent is refused with a *dbconn.TableLockHeldError; cfg is the connection
 // target that lock's dedicated session dials, the same Config the pool was
@@ -247,6 +252,15 @@ type partitionedFKRequest struct {
 	schema string
 	table  string
 	spec   partitionedFKSpec
+	// tableOID and refOID, when set, are the table and the referenced table
+	// a caller already resolved and proved: the build refuses any other
+	// table under either name.
+	tableOID uint32
+	refOID   uint32
+	// takeAnyName, when set, takes the one validated foreign key of the
+	// requested definition the table already has, under any name, as the
+	// finished work, as an ATTACH PARTITION adopts it.
+	takeAnyName bool
 }
 
 // admitPartitionedFK is the executor's own admission check: the statement's
@@ -272,8 +286,8 @@ func admitPartitionedFK(sql string, pt preflight.PreflightedTable) (partitionedF
 // AdmitPartitionedForeignKeyShape is the statement-shape half of the
 // partitioned foreign key build's admission: exactly one schema-qualified
 // ALTER TABLE with one named ADD CONSTRAINT ... FOREIGN KEY over distinct
-// columns, referencing a schema-qualified table's listed columns, with no NOT
-// VALID or ONLY. It needs no
+// columns, referencing a schema-qualified table's listed columns or, with no
+// list, its primary key, with no NOT VALID or ONLY. It needs no
 // connection, so a dry run learns the shape refusals the build would return
 // before it runs anything: ErrNotAddForeignKey and
 // ErrPartitionedForeignKeyUnsupportedShape, typed. A statement the parser
@@ -325,7 +339,7 @@ func admitPartitionedFKShape(sql string) (statement.Statement, partitionedFKSpec
 		match: fk.Match, onUpdate: fk.OnUpdate, onDelete: fk.OnDelete, deleteSetColumns: fk.DeleteSetColumns,
 		deferrable: fk.Deferrable, initiallyDeferred: fk.InitiallyDeferred,
 	}
-	if err := spec.validate(); err != nil {
+	if err := spec.validateRequested(); err != nil {
 		return statement.Statement{}, partitionedFKSpec{}, err
 	}
 	return st, spec, nil
@@ -345,9 +359,8 @@ func unsupportedFKClauses(op statement.Op) []string {
 	if fk.RefSchema == "" {
 		clauses = append(clauses, "an unqualified referenced table "+fk.RefTable)
 	}
-	if len(fk.RefColumns) == 0 {
-		clauses = append(clauses, "no referenced column list")
-	}
+	// No referenced column list references the primary key, whose columns
+	// the build reads under its lock (resolveFKTarget).
 	if len(fk.RefColumns) > 0 && len(fk.RefColumns) != len(fk.Columns) {
 		clauses = append(clauses, fmt.Sprintf("%d columns referencing %d", len(fk.Columns), len(fk.RefColumns)))
 	}

@@ -83,7 +83,8 @@ func (f *partitionedFKFlow) run(ctx context.Context) error {
 // resolve re-proves, under the lock, what the preflight proved before it:
 // the table the statement names exists and is partitioned. In the same read
 // it refuses a server that has the native route, and resolves the
-// referenced table and its columns.
+// referenced table and its columns, the primary key's when the statement
+// names none.
 func (f *partitionedFKFlow) resolve(ctx context.Context) error {
 	return f.tx.read(ctx, "resolve the partitioned table and the referenced table", func(ctx context.Context, q querier) error {
 		var versionNum int
@@ -114,13 +115,33 @@ func (f *partitionedFKFlow) resolve(ctx context.Context) error {
 			return fmt.Errorf("%w: %s is not a partitioned table when the catalog is read under the table lock",
 				ErrNotPartitionedTable, qualifiedName(target.schema, target.table))
 		}
-		ref, err := resolveFKReference(ctx, q, f.req.spec)
+		spec, ref, err := resolveFKTarget(ctx, q, f.req.spec)
 		if err != nil {
 			return err
 		}
-		f.target, f.fk = target, resolvedFK{spec: f.req.spec, ref: ref, serverMajor: major}
+		if err := f.requireResolved(target, ref); err != nil {
+			return err
+		}
+		f.target, f.fk = target, resolvedFK{spec: spec, ref: ref, serverMajor: major}
 		return nil
 	})
+}
+
+// requireResolved refuses, when the request carries the OIDs a caller
+// resolved and proved, a table or a referenced table whose name now
+// resolves to another relation.
+func (f *partitionedFKFlow) requireResolved(target indexTarget, ref fkReference) error {
+	// INV: ST-7 — every later step is keyed on these OIDs, so they must be
+	// the tables the caller proved, not ones renamed into their place.
+	if f.req.tableOID != 0 && target.tableOID != f.req.tableOID {
+		return fmt.Errorf("%w: ST-7: %s is not the table the run resolved: it was replaced before the build resolved it",
+			ErrInvariantViolation, qualifiedName(target.schema, target.table))
+	}
+	if f.req.refOID != 0 && ref.oid != f.req.refOID {
+		return fmt.Errorf("%w: ST-7: %s is not the referenced table the run resolved: it was replaced before the build resolved it",
+			ErrInvariantViolation, qualifiedName(ref.schema, ref.table))
+	}
+	return nil
 }
 
 // checkParent reads what the parent already has and decides whether the
@@ -146,7 +167,7 @@ func (f *partitionedFKFlow) checkParent(ctx context.Context) (bool, error) {
 		if err := q.QueryRow(ctx, fkConstraintNamedSQL, f.target.tableOID, f.req.spec.name).Scan(&nameHeld); err != nil {
 			return fmt.Errorf("look for constraint %s on %s: %w", f.req.spec.name, parent, err)
 		}
-		existing, found, err := decideParentFK(parent, f.fk, attnums, fks, nameHeld)
+		existing, found, err := decideParentFK(parent, f.fk, attnums, fks, nameHeld, f.req.takeAnyName)
 		if err != nil {
 			return err
 		}
@@ -161,7 +182,7 @@ func (f *partitionedFKFlow) checkParent(ctx context.Context) (bool, error) {
 			return fmt.Errorf("read server_version: %w", err)
 		}
 		done = true
-		f.rep.ConstraintOID, f.rep.Partitions = existing.oid, partitions
+		f.rep.Constraint, f.rep.ConstraintOID, f.rep.Partitions = existing.name, existing.oid, partitions
 		return nil
 	})
 	return done, err
@@ -170,9 +191,18 @@ func (f *partitionedFKFlow) checkParent(ctx context.Context) (bool, error) {
 // decideParentFK judges the parent's foreign keys: the requested one,
 // validated, under the requested name is an earlier run's finished work
 // (found); anything else under the name, or the requested foreign key under
-// another name, is refused; otherwise the build starts.
-func decideParentFK(parent string, fk resolvedFK, attnums []int16, fks []catalogFK, nameHeld bool) (catalogFK, bool, error) {
+// another name, is refused; otherwise the build starts. With takeAnyName,
+// the one validated foreign key of the definition is found under any name,
+// and two of the definition are refused, as the leaf step decides.
+func decideParentFK(parent string, fk resolvedFK, attnums []int16, fks []catalogFK, nameHeld, takeAnyName bool) (catalogFK, bool, error) {
 	matches := requestedForeignKeys(fks, fk.spec, attnums, fk.ref)
+	if takeAnyName && len(matches) > 1 {
+		return catalogFK{}, false, fmt.Errorf("%w: %s has %d foreign keys of the requested definition",
+			ErrPartitionedForeignKeyConflict, parent, len(matches))
+	}
+	if takeAnyName && len(matches) == 1 && matches[0].validated {
+		return matches[0], true, nil
+	}
 	for _, k := range matches {
 		if k.name == fk.spec.name && k.validated {
 			return k, true, nil

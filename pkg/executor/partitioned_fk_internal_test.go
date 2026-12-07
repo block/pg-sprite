@@ -269,6 +269,154 @@ func TestAddPartitionedForeignKeyWithAnOnDeleteColumnList(t *testing.T) {
 	})
 }
 
+// A foreign key with no referenced column list references the referenced
+// table's primary key, as PostgreSQL's own ADD FOREIGN KEY does. The build
+// reads the primary key's columns under its lock and checks every step
+// against them, so the foreign key is added online and every partition's
+// carries the same definition. A rerun of the same statement, or of the
+// statement naming the key's columns, finds the parent's foreign key done.
+func TestAddPartitionedForeignKeyReferencingThePrimaryKey(t *testing.T) {
+	withPartitionedFKServer(t, func(t *testing.T, newFixture func(t *testing.T) partitionedFKFixture) {
+		t.Run("a single-column primary key", func(t *testing.T) {
+			f := newFixture(t)
+			f.events(t)
+			const addReferencingKey = `
+				ALTER TABLE %[1]s.events
+				    ADD CONSTRAINT events_account_fk
+				    FOREIGN KEY (account_id) REFERENCES %[1]s.accounts`
+
+			rep, err := f.add(t, addReferencingKey)
+
+			require.NoError(t, err)
+			assert.True(t, rep.ParentAdded)
+			assert.Equal(t, map[string]PartitionForeignKeyAction{
+				"events_2026_01": PartitionForeignKeyAdded,
+				"events_2026_02": PartitionForeignKeyAdded,
+				"events_2026_03": PartitionForeignKeyAdded,
+			}, partitionFKActions(rep))
+			// requireAdopted asserts each leaf's definition is
+			// REFERENCES accounts(id): the primary key's column.
+			f.requireAdopted(t, rep)
+
+			before := f.allFKs(t)
+			for _, sql := range []string{addReferencingKey, addEventsAccountFK} {
+				again, err := f.add(t, sql)
+				require.NoError(t, err)
+				assert.False(t, again.ParentAdded)
+				assert.Equal(t, rep.ConstraintOID, again.ConstraintOID)
+				assert.Equal(t, before, f.allFKs(t))
+			}
+		})
+
+		// The parent's step is shown as the statement it runs, which leaves
+		// the referenced column list out as the operator did.
+		t.Run("the parent's step is shown as the statement it runs", func(t *testing.T) {
+			f := newFixture(t)
+			f.events(t)
+			tracker, err := progress.NewTracker(progress.WallClock{})
+			require.NoError(t, err)
+			tracker.Start(1, progress.OperationBrief)
+
+			_, err = f.addAt(t, `
+				ALTER TABLE %[1]s.events
+				    ADD CONSTRAINT events_account_fk
+				    FOREIGN KEY (account_id) REFERENCES %[1]s.accounts`, RunStep{Tracker: tracker, Step: 1})
+
+			require.NoError(t, err)
+			snap, err := tracker.Progress(t.Context())
+			require.NoError(t, err)
+			assert.Equal(t, fmt.Sprintf(`ALTER TABLE "%[1]s"."events" ADD CONSTRAINT "events_account_fk" `+
+				`FOREIGN KEY ("account_id") REFERENCES "%[1]s"."accounts" `+
+				`MATCH SIMPLE ON UPDATE NO ACTION ON DELETE NO ACTION NOT DEFERRABLE INITIALLY IMMEDIATE`, f.schema),
+				snap.Detail.Statement)
+		})
+
+		// accounts_id_unique is created before the primary key, so it comes
+		// first among the table's indexes. A statement naming (id) would
+		// let the server take it; with no list the server takes the primary
+		// key's index, and so does every statement the build runs.
+		t.Run("a unique index on the key's columns older than the primary key", func(t *testing.T) {
+			f := newFixture(t)
+			f.events(t)
+			f.exec(t, `
+				ALTER TABLE %[1]s.accounts DROP CONSTRAINT accounts_pkey;
+				CREATE UNIQUE INDEX accounts_id_unique ON %[1]s.accounts (id);
+				ALTER TABLE %[1]s.accounts ADD PRIMARY KEY (id)`)
+
+			_, err := f.add(t, `
+				ALTER TABLE %[1]s.events
+				    ADD CONSTRAINT events_account_fk
+				    FOREIGN KEY (account_id) REFERENCES %[1]s.accounts`)
+
+			require.NoError(t, err)
+			var pkIndex uint32
+			require.NoError(t, f.pool.QueryRow(t.Context(), `
+				SELECT conindid FROM pg_constraint
+				 WHERE conrelid = $1 AND contype = 'p'`, f.oid(t, "accounts")).Scan(&pkIndex))
+			rows, err := f.pool.Query(t.Context(), `
+				SELECT conrelid::regclass::text, conindid FROM pg_constraint
+				 WHERE conname LIKE 'events_account_fk%' AND connamespace = $1::text::regnamespace`, f.schema)
+			require.NoError(t, err)
+			got := map[string]uint32{}
+			for rows.Next() {
+				var table string
+				var index uint32
+				require.NoError(t, rows.Scan(&table, &index))
+				got[table] = index
+			}
+			require.NoError(t, rows.Err())
+			require.Len(t, got, 4, "the parent's foreign key and each of the three partitions'")
+			for table, index := range got {
+				assert.Equal(t, pkIndex, index, "%s references the primary key's index", table)
+			}
+		})
+
+		// The primary key is declared (region, id) over columns created
+		// (id, region), so its key order differs from its column order. The
+		// foreign key's columns pair with the key in key order, as the
+		// server pairs them.
+		t.Run("a composite primary key whose key order is not its column order", func(t *testing.T) {
+			f := newFixture(t)
+			f.exec(t, `
+				CREATE TABLE %[1]s.accounts (
+				    id     bigint NOT NULL,
+				    region text   NOT NULL,
+				    PRIMARY KEY (region, id)
+				);
+				INSERT INTO %[1]s.accounts VALUES (1, 'eu'), (2, 'us');
+				CREATE TABLE %[1]s.events (
+				    id         bigint      NOT NULL,
+				    account_id bigint,
+				    region     text,
+				    created_at timestamptz NOT NULL
+				) PARTITION BY RANGE (created_at);
+				CREATE TABLE %[1]s.events_2026_01 PARTITION OF %[1]s.events
+				    FOR VALUES FROM ('2026-01-01') TO ('2026-02-01');
+				CREATE TABLE %[1]s.events_2026_02 PARTITION OF %[1]s.events
+				    FOR VALUES FROM ('2026-02-01') TO ('2026-03-01');
+				INSERT INTO %[1]s.events (id, account_id, region, created_at) VALUES
+				    (1, 1, 'eu', '2026-01-10'),
+				    (2, 2, 'us', '2026-02-10')`)
+
+			rep, err := f.add(t, `
+				ALTER TABLE %[1]s.events
+				    ADD CONSTRAINT events_account_fk
+				    FOREIGN KEY (region, account_id) REFERENCES %[1]s.accounts`)
+
+			require.NoError(t, err)
+			want := fmt.Sprintf("FOREIGN KEY (region, account_id) REFERENCES %s.accounts(region, id)", f.schema)
+			parent := f.foreignKeys(t, "events")["events_account_fk"]
+			assert.Equal(t, rep.ConstraintOID, parent.oid)
+			assert.Equal(t, want, parent.def)
+			require.Len(t, rep.Leaves, 2)
+			for _, leaf := range rep.Leaves {
+				assert.Equal(t, fkRow{oid: leaf.ConstraintOID, def: want, validated: true, parentOID: parent.oid},
+					f.foreignKeys(t, leaf.Table)[leaf.Constraint], "partition %s", leaf.Table)
+			}
+		})
+	})
+}
+
 // A rerun after the parent's foreign key was added, the state a run that
 // stopped after its last COMMIT leaves, finds it and reports it done. It
 // changes nothing and does not mistake the adopted leaf foreign keys for
@@ -521,6 +669,114 @@ func TestAddPartitionedForeignKeyRefusals(t *testing.T) {
 				ALTER TABLE %[1]s.events
 				    ADD CONSTRAINT events_account_other_fk FOREIGN KEY (account_id) REFERENCES %[1]s.accounts (id)`)
 			refuse(t, f, addEventsAccountFK, ErrPartitionedForeignKeyParentConflict, CodePartitionedForeignKeyParentConflict)
+		})
+
+		// A foreign table cannot carry a foreign key, so the tree read
+		// refuses it before any leaf step and no leaf is given one.
+		t.Run("a foreign table partition", func(t *testing.T) {
+			f := newFixture(t)
+			f.events(t)
+			wrapper := pgx.Identifier{f.schema + "_fdw"}.Sanitize()
+			t.Cleanup(func() {
+				_, err := f.pool.Exec(context.WithoutCancel(t.Context()), "DROP FOREIGN DATA WRAPPER IF EXISTS "+wrapper+" CASCADE")
+				assert.NoError(t, err, "drop the test's foreign-data wrapper")
+			})
+			_, err := f.pool.Exec(t.Context(), fmt.Sprintf(`
+				CREATE FOREIGN DATA WRAPPER %[2]s;
+				CREATE SERVER %[2]s FOREIGN DATA WRAPPER %[2]s;
+				CREATE FOREIGN TABLE %[1]s.events_2026_04 PARTITION OF %[1]s.events
+				    FOR VALUES FROM ('2026-04-01') TO ('2026-05-01')
+				    SERVER %[2]s`, f.schema, wrapper))
+			require.NoError(t, err)
+			refuse(t, f, addEventsAccountFK, ErrForeignTablePartition, CodeForeignTablePartition)
+		})
+
+		// refusePrimaryKey checks a statement with no referenced column list
+		// is refused by the build and by the catalog admission a dry run and
+		// a desired plan read, with the same words.
+		refusePrimaryKey := func(t *testing.T, f partitionedFKFixture, sql, message string) {
+			t.Helper()
+			refuse(t, f, sql, ErrPartitionedForeignKeyUnsupportedShape, CodePartitionedForeignKeyUnsupportedShape)
+			_, err := f.add(t, sql)
+			assert.ErrorContains(t, err, message)
+			err = AdmitPartitionedForeignKey(t.Context(), f.pool, fmt.Sprintf(sql, f.schema))
+			require.ErrorIs(t, err, ErrPartitionedForeignKeyUnsupportedShape)
+			assert.ErrorContains(t, err, message)
+		}
+
+		// With no referenced column list the foreign key references the
+		// primary key, and accounts has only a unique constraint, so the
+		// server would refuse the statement too. The build refuses it when
+		// it resolves the referenced table, before any leaf step.
+		t.Run("no referenced columns and no primary key", func(t *testing.T) {
+			f := newFixture(t)
+			f.exec(t, `
+				CREATE TABLE %[1]s.accounts (
+				    id bigint NOT NULL UNIQUE
+				);
+				CREATE TABLE %[1]s.events (
+				    id         bigint      NOT NULL,
+				    account_id bigint,
+				    created_at timestamptz NOT NULL
+				) PARTITION BY RANGE (created_at);
+				CREATE TABLE %[1]s.events_2026_01 PARTITION OF %[1]s.events
+				    FOR VALUES FROM ('2026-01-01') TO ('2026-02-01');
+				CREATE TABLE %[1]s.events_2026_02 PARTITION OF %[1]s.events
+				    FOR VALUES FROM ('2026-02-01') TO ('2026-03-01');
+				CREATE TABLE %[1]s.events_2026_03 PARTITION OF %[1]s.events
+				    FOR VALUES FROM ('2026-03-01') TO ('2026-04-01')`)
+			refusePrimaryKey(t, f, `
+				ALTER TABLE %[1]s.events
+				    ADD CONSTRAINT events_account_fk
+				    FOREIGN KEY (account_id) REFERENCES %[1]s.accounts`,
+				"has no primary key")
+		})
+
+		// The primary key has two columns and the foreign key one, which
+		// the server refuses too.
+		t.Run("no referenced columns and a primary key of another length", func(t *testing.T) {
+			f := newFixture(t)
+			f.exec(t, `
+				CREATE TABLE %[1]s.accounts (
+				    id     bigint NOT NULL,
+				    region text   NOT NULL,
+				    PRIMARY KEY (id, region)
+				);
+				CREATE TABLE %[1]s.events (
+				    id         bigint      NOT NULL,
+				    account_id bigint,
+				    created_at timestamptz NOT NULL
+				) PARTITION BY RANGE (created_at);
+				CREATE TABLE %[1]s.events_2026_01 PARTITION OF %[1]s.events
+				    FOR VALUES FROM ('2026-01-01') TO ('2026-02-01');
+				CREATE TABLE %[1]s.events_2026_02 PARTITION OF %[1]s.events
+				    FOR VALUES FROM ('2026-02-01') TO ('2026-03-01');
+				CREATE TABLE %[1]s.events_2026_03 PARTITION OF %[1]s.events
+				    FOR VALUES FROM ('2026-03-01') TO ('2026-04-01')`)
+			refusePrimaryKey(t, f, `
+				ALTER TABLE %[1]s.events
+				    ADD CONSTRAINT events_account_fk
+				    FOREIGN KEY (account_id) REFERENCES %[1]s.accounts`,
+				"(account_id) does not match the primary key of "+f.schema+".accounts (id, region)")
+		})
+
+		// PostgreSQL refuses a deferrable primary key for a statement with
+		// no referenced column list, even with an immediate unique index on
+		// the same column that a statement naming (id) would take.
+		t.Run("no referenced columns and a deferrable primary key", func(t *testing.T) {
+			f := newFixture(t)
+			f.events(t)
+			f.exec(t, `
+				ALTER TABLE %[1]s.accounts DROP CONSTRAINT accounts_pkey;
+				ALTER TABLE %[1]s.accounts ADD PRIMARY KEY (id) DEFERRABLE;
+				CREATE UNIQUE INDEX accounts_id_unique ON %[1]s.accounts (id)`)
+			const sql = `
+				ALTER TABLE %[1]s.events
+				    ADD CONSTRAINT events_account_fk
+				    FOREIGN KEY (account_id) REFERENCES %[1]s.accounts`
+			_, err := f.pool.Exec(t.Context(), fmt.Sprintf(sql, f.schema))
+			require.ErrorContains(t, err, "cannot use a deferrable primary key", "the server refuses the statement as written")
+			refusePrimaryKey(t, f, sql, "the primary key of "+f.schema+".accounts is deferrable")
 		})
 
 		// The parent's statement would clone the foreign key onto every

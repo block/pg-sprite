@@ -522,6 +522,15 @@ const (
 	// does not run it: dropping the index in a run of its own, retyping the
 	// column, and recreating the index does.
 	CausePartitionedIndexRebuild Cause = "partitioned-index-rebuild"
+	// CauseDefaultWriteWindow: under ReasonUnsupportedStatement, an online
+	// ATTACH PARTITION on a parent with a DEFAULT partition, which the
+	// operator has not accepted the write window for; nothing was added to
+	// either table. The attach's proof on the DEFAULT partition refuses its
+	// writes inside the new bound (SQLSTATE 23514) until the attach commits,
+	// and pg-sprite never accepts that on the operator's behalf. The same
+	// statement runs once the accept-default-write-window acknowledgement
+	// names the partitioned table.
+	CauseDefaultWriteWindow Cause = "default-write-window"
 	// CauseSlotLagStreamBehind narrows a failed slot-lag-exceeded verdict:
 	// the WAL the run's stream had yet to confirm was over the ceiling, so
 	// the stream fell behind the source's writes. The slot keeps that WAL,
@@ -909,6 +918,17 @@ type Verdict struct {
 	// transactions that overlapped it, so the lock was never requested; nil
 	// for every verdict that did not end on such a holder.
 	LockHolder *LockHolder `json:"lock_holder,omitempty"`
+	// StandingRun is set on a copy-and-swap-refused verdict whose refusal
+	// stopped a run, or refused its resume, with its checkpoint row
+	// standing and names what that run leaves: the cutover's
+	// cutover-schema-drift and cutover-fidelity-drift, copy-conversion-drift,
+	// and the resume's resume-source-changed, resume-row-mismatch,
+	// resume-slot-held, and resume-slot-backlog. Detail names the same
+	// leftovers for a reader. Nil for every other verdict, including a
+	// refusal whose row names nothing this run can account for (a row that
+	// is not this table's run, a slot of the derived name that is not the
+	// route's) and resume-shadow-gone, whose shadow is gone.
+	StandingRun *StandingRun `json:"standing_run,omitempty"`
 }
 
 // RefusalCause is one of several causes behind a refusal: its typed cause,

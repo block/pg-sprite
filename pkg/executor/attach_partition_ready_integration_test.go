@@ -258,9 +258,15 @@ func TestAttachPartitionOnlineWaitsOutAWriterOnAReferencingTable(t *testing.T) {
 
 // attachWaitsOutAHolderOn holds a lock of mode on table, runs the step with
 // a holder wait, and requires progress to name the holder while the step
-// waits, then the step to attach once the holder ends.
-func (f attachProofFixture) attachWaitsOutAHolderOn(t *testing.T, target attachPartitionTarget, table, mode string) {
+// waits, then the step to attach once the holder ends. Progress names the
+// table the step waits on, which for a partition below one is reported
+// instead, when given.
+func (f attachProofFixture) attachWaitsOutAHolderOn(t *testing.T, target attachPartitionTarget, table, mode string, reported ...string) {
 	t.Helper()
+	wantTable := table
+	if len(reported) > 0 {
+		wantTable = reported[0]
+	}
 	release, holderPID := f.holdLock(t, table, mode)
 	tracker, err := progress.NewTracker(progress.WallClock{})
 	require.NoError(t, err)
@@ -289,7 +295,7 @@ func (f attachProofFixture) attachWaitsOutAHolderOn(t *testing.T, target attachP
 	}
 	require.NotNil(t, wait, "progress reports the wait")
 	assert.Equal(t, holderPID, wait.PID)
-	assert.Equal(t, qualifiedName(f.schema, table), wait.Table)
+	assert.Equal(t, qualifiedName(f.schema, wantTable), wait.Table)
 
 	release()
 	got := <-done
