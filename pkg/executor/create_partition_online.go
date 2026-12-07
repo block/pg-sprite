@@ -111,7 +111,7 @@ func (f attachPartitionFlow) createTable(ctx context.Context) error {
 	if schema == "" {
 		schema = f.attach.ParentSchema
 	}
-	if err := f.refuseParent(ctx, schema); err != nil {
+	if _, err := f.refuseParent(ctx, schema); err != nil {
 		return err
 	}
 	table := pgx.Identifier{schema, f.attach.Name}.Sanitize()
@@ -172,10 +172,13 @@ func requireNoRows(ctx context.Context, q querier, schema, name string) error {
 // prove. Each would otherwise stop the run after the create, and leave an
 // empty table under the name for the operator to drop. A table already under
 // the name is left to the attach, which refuses the same way, and finds a
-// table a finished run attached.
-func (f attachPartitionFlow) refuseParent(ctx context.Context, schema string) error {
+// table a finished run attached. opensWindow reports a DEFAULT partition
+// whose write window the caller accepted, which the attach will open; it is
+// false when a table already stands under the name, since the attach then
+// decides.
+func (f attachPartitionFlow) refuseParent(ctx context.Context, schema string) (opensWindow bool, err error) {
 	var parentOID uint32
-	err := briefTx{pool: f.pool}.run(ctx, "resolve the parent of the partition", f.searchPath, false, func(ctx context.Context, tx pgx.Tx) error {
+	err = briefTx{pool: f.pool}.run(ctx, "resolve the parent of the partition", f.searchPath, false, func(ctx context.Context, tx pgx.Tx) error {
 		_, exists, err := relationByName(ctx, tx, schema, f.attach.Name)
 		if err != nil {
 			return err
@@ -193,19 +196,65 @@ func (f attachPartitionFlow) refuseParent(ctx context.Context, schema string) er
 			return err
 		}
 		if deflt.oid != 0 {
+			opensWindow = true
 			return f.refuseDefaultWindow(qualifiedName(deflt.schema, deflt.name))
 		}
 		return nil
 	})
 	if err != nil {
-		return err
+		return false, err
 	}
 	// No parent was read: the table already exists.
 	if parentOID == 0 {
-		return nil
+		return false, nil
 	}
-	_, _, err = deriveAttachBoundCheck(ctx, briefTx{pool: f.pool}, parentOID, f.attach.Bound)
-	return err
+	if _, _, err = deriveAttachBoundCheck(ctx, briefTx{pool: f.pool}, parentOID, f.attach.Bound); err != nil {
+		return false, err
+	}
+	return opensWindow, nil
+}
+
+// AdmitCreatePartitionParent is the dry run's reading of the online create
+// of a partition's refusals that depend only on the parent, for a bare
+// CREATE TABLE schema.name PARTITION OF schema.parent FOR VALUES ..., read
+// from the live catalog on pool without the parent's lock: the checks the
+// run makes before it creates the table, in its order. A parent that is not
+// a partitioned table is ErrNotPartitionedTable, a DEFAULT partition whose
+// rows the exclusion proof cannot prove is ErrAttachPartitionTable, one
+// whose write window acceptDefaultWindow does not accept is
+// ErrAttachPartitionDefaultWindow, and a bound the attach cannot prove
+// carries CodeAttachPartitionBoundUnprovable. A table already under the
+// name is admitted, as the run leaves it to the attach. opensWindow reports
+// that the run will open the DEFAULT partition's write window, which only
+// an accepted window admits.
+func AdmitCreatePartitionParent(ctx context.Context, pool *pgxpool.Pool, sql string, acceptDefaultWindow bool) (opensWindow bool, err error) {
+	created, ok, err := statement.CreatedPartition(sql)
+	if errors.Is(err, statement.ErrCreatePartitionShape) {
+		return false, fmt.Errorf("%w: %w", ErrAttachPartitionUnsupportedShape, err)
+	}
+	if err != nil {
+		return false, err
+	}
+	if !ok {
+		return false, fmt.Errorf("%w: %w: not a single CREATE TABLE ... PARTITION OF",
+			ErrAttachPartitionUnsupportedShape, statement.ErrCreatePartitionShape)
+	}
+	attach, err := admitAttachPartitionShape(created.AttachSQL)
+	if err != nil {
+		return false, err
+	}
+	f := attachPartitionFlow{
+		pool:       pool,
+		attach:     attach,
+		create:     true,
+		searchPath: AttemptSearchPath(attach.ParentSchema, nil),
+		opts:       AttachPartitionOptions{AcceptDefaultWriteWindow: acceptDefaultWindow},
+	}
+	schema := attach.Schema
+	if schema == "" {
+		schema = attach.ParentSchema
+	}
+	return f.refuseParent(ctx, schema)
 }
 
 // createPartitionTableSQL creates table standalone with parent's columns:
