@@ -198,8 +198,8 @@ func TestAttachPartitionOnlineAdoptsTheTablesForeignKey(t *testing.T) {
 }
 
 // A writer holds accounts, which the parent's foreign key references. The
-// ATTACH takes SHARE ROW EXCLUSIVE on accounts after ACCESS EXCLUSIVE on the
-// table and the DEFAULT partition, so the step waits outside the lock queue
+// ATTACH takes ACCESS EXCLUSIVE on accounts after it on the table and the
+// DEFAULT partition, so the step waits outside the lock queue
 // while the writer holds it, and progress names the writer, rather than
 // queue the ATTACH behind it holding the other two. Once the writer ends,
 // the step attaches.
@@ -208,7 +208,102 @@ func TestAttachPartitionOnlineWaitsOutAWriterOnTheReferencedTable(t *testing.T) 
 		f := newFixture(t)
 		f.exec(t, eventsWithAccountsParent)
 		f.exec(t, events2027AccountsFK)
-		f.attachWaitsOutAWriterOn(t, f.attachTarget(t), "accounts")
+		f.attachWaitsOutAHolderOn(t, f.attachTarget(t), "accounts", "ROW EXCLUSIVE")
+	})
+}
+
+// A reader holds accounts, which the parent's foreign key references. When
+// the ATTACH adopts the table's foreign key it drops that key's own triggers
+// on accounts, under ACCESS EXCLUSIVE, which conflicts with the reader too:
+// queued behind it, the ATTACH would hold the table and the DEFAULT
+// partition and block every new reader of accounts. So the step waits the
+// reader out outside the lock queue, as it does a writer.
+func TestAttachPartitionOnlineWaitsOutAReaderOnTheReferencedTable(t *testing.T) {
+	withAttachProofServer(t, func(t *testing.T, newFixture func(t *testing.T) attachProofFixture) {
+		f := newFixture(t)
+		f.exec(t, eventsWithAccountsParent)
+		f.exec(t, events2027AccountsFK)
+		f.attachWaitsOutAHolderOn(t, f.attachTarget(t), "accounts", "ACCESS SHARE")
+	})
+}
+
+// A reader holds accounts and the step does not wait for it. The ATTACH
+// adopts the table's foreign key by dropping that key's triggers on
+// accounts, which needs ACCESS EXCLUSIVE there, so it ends on its lock
+// budget and the table stays standalone. This is the server behavior the
+// reader wait above exists for.
+func TestAttachPartitionOnlineAReaderOfTheReferencedTableBlocksTheAttach(t *testing.T) {
+	withAttachProofServer(t, func(t *testing.T, newFixture func(t *testing.T) attachProofFixture) {
+		f := newFixture(t)
+		f.exec(t, eventsWithAccountsParent)
+		f.exec(t, events2027AccountsFK)
+		target := f.attachTarget(t)
+		release, _ := f.holdLock(t, "accounts", "ACCESS SHARE")
+		defer release()
+
+		_, err := attachPartitionOnline(t.Context(), f.pool, target,
+			Budget{LockTimeout: 200 * time.Millisecond, StatementTimeout: 5 * time.Second}, 0, nil, nil)
+		var budgetErr *BudgetError
+		require.ErrorAs(t, err, &budgetErr)
+		assert.Equal(t, CauseLock, budgetErr.Cause)
+		assert.Empty(t, f.partitionBound(t, "events_2027"), "events_2027 stays standalone")
+	})
+}
+
+// A reader holds accounts, which only a NOT ENFORCED foreign key of the
+// parent references. Such a key has no triggers on accounts for the ATTACH
+// to drop, and the ATTACH locks accounts only against writers, so the step
+// does not wait for the reader: it attaches while the reader still holds
+// accounts, well inside the holder wait it was given.
+func TestAttachPartitionOnlineDoesNotWaitOutAReaderOfANotEnforcedReferencedTable(t *testing.T) {
+	withAttachProofServer(t, func(t *testing.T, newFixture func(t *testing.T) attachProofFixture) {
+		f := newFixture(t)
+		if major := f.serverMajor(t); major < 18 {
+			t.Skipf("PostgreSQL %d has no NOT ENFORCED foreign key", major)
+		}
+		f.exec(t, `
+			CREATE TABLE %[1]s.accounts (
+				id bigint PRIMARY KEY
+			);
+			CREATE TABLE %[1]s.events (
+				id bigint NOT NULL,
+				day date NOT NULL,
+				account_id bigint
+			) PARTITION BY RANGE (day);
+			ALTER TABLE %[1]s.events
+				ADD CONSTRAINT events_account_fk FOREIGN KEY (account_id)
+				REFERENCES %[1]s.accounts (id) NOT ENFORCED;
+			CREATE TABLE %[1]s.events_default PARTITION OF %[1]s.events DEFAULT;
+			CREATE TABLE %[1]s.events_2027 (
+				id bigint NOT NULL,
+				day date NOT NULL,
+				account_id bigint
+			);
+			INSERT INTO %[1]s.events_2027 VALUES (1, '2027-03-01', 99)`)
+		target := f.attachTarget(t)
+		release, _ := f.holdLock(t, "accounts", "ACCESS SHARE")
+		defer release()
+
+		type outcome struct {
+			res attachPartitionResult
+			err error
+		}
+		done := make(chan outcome, 1)
+		var wg sync.WaitGroup
+		defer wg.Wait()
+		wg.Go(func() {
+			res, err := attachPartitionOnline(t.Context(), f.pool, target, attachPartitionBudget, time.Minute, nil, nil)
+			done <- outcome{res, err}
+		})
+		attachDeadline := time.After(15 * time.Second)
+		select {
+		case got := <-done:
+			require.NoError(t, got.err)
+			assert.Equal(t, attachPartitionAttached, got.res.action)
+		case <-attachDeadline:
+			release()
+			t.Fatal("the step waited for a reader the ATTACH does not conflict with")
+		}
 	})
 }
 
@@ -237,16 +332,22 @@ func TestAttachPartitionOnlineWaitsOutAWriterOnAReferencingTable(t *testing.T) {
 				note text,
 				FOREIGN KEY (event_id, event_day) REFERENCES %[1]s.events (id, day)
 			)`)
-		f.attachWaitsOutAWriterOn(t, f.attachTarget(t), "event_notes")
+		f.attachWaitsOutAHolderOn(t, f.attachTarget(t), "event_notes", "ROW EXCLUSIVE")
 	})
 }
 
-// attachWaitsOutAWriterOn holds a writer's lock on table, runs the step with
-// a holder wait, and requires progress to name the writer while the step
-// waits, then the step to attach once the writer ends.
-func (f attachProofFixture) attachWaitsOutAWriterOn(t *testing.T, target attachPartitionTarget, table string) {
+// attachWaitsOutAHolderOn holds a lock of mode on table, runs the step with
+// a holder wait, and requires progress to name the holder while the step
+// waits, then the step to attach once the holder ends. Progress names the
+// table the step waits on, which for a partition below one is reported
+// instead, when given.
+func (f attachProofFixture) attachWaitsOutAHolderOn(t *testing.T, target attachPartitionTarget, table, mode string, reported ...string) {
 	t.Helper()
-	release, writerPID := f.holdLock(t, table, "ROW EXCLUSIVE")
+	wantTable := table
+	if len(reported) > 0 {
+		wantTable = reported[0]
+	}
+	release, holderPID := f.holdLock(t, table, mode)
 	tracker, err := progress.NewTracker(progress.WallClock{})
 	require.NoError(t, err)
 
@@ -273,8 +374,8 @@ func (f attachProofFixture) attachWaitsOutAWriterOn(t *testing.T, target attachP
 		}
 	}
 	require.NotNil(t, wait, "progress reports the wait")
-	assert.Equal(t, writerPID, wait.PID)
-	assert.Equal(t, qualifiedName(f.schema, table), wait.Table)
+	assert.Equal(t, holderPID, wait.PID)
+	assert.Equal(t, qualifiedName(f.schema, wantTable), wait.Table)
 
 	release()
 	got := <-done

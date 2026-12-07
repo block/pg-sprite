@@ -2,13 +2,16 @@ package executor_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -95,20 +98,47 @@ func TestBuildPartitionedIndex(t *testing.T) {
 			}
 		})
 
-		// The build runs while a writer inserts into the table without a
-		// pause, under a short lock_timeout of its own. The partitions hold
-		// enough rows that the builds take a while, so the writer is
-		// provably running during them: it must keep writing, with no gap
-		// longer than a brief step and no lock timeout.
+		// The build runs while a writer updates a row in every partition
+		// without a pause, under a lock_timeout of its own. It updates
+		// rather than inserts so the partitions it writes do not grow while
+		// they wait for their builds, and it leaves the indexed column
+		// alone so that a HOT update, the usual case, does not evaluate the
+		// expression; one that cannot be HOT does, which slows that write
+		// but does not block it. The expression
+		// sleeps a millisecond per row (it is declared IMMUTABLE only so it
+		// can be indexed), so each partition's index takes longer to build
+		// than that lock_timeout however fast the server is. A build that
+		// held a lock writers need while it scanned a partition would make a
+		// write wait out its lock_timeout and fail with lock_not_available;
+		// the build's catalog steps lock writers out only for a few
+		// statements, well inside it.
 		t.Run("a concurrent writer is not blocked", func(t *testing.T) {
 			f := newFixture(t)
 			partitions := f.ordersByRegion(t)
-			f.exec(t, `INSERT INTO %s.orders SELECT g, r, g %% 1000, repeat('x', 40) FROM generate_series(1, 150000) g, (VALUES ('eu'), ('us'), ('ap')) v(r)`, f.schema)
+			f.exec(t, `INSERT INTO %s.orders SELECT g, r, g %% 1000, 'x' FROM generate_series(1, 2000) g, (VALUES ('eu'), ('us'), ('ap')) v(r)`, f.schema)
+			f.exec(t, `
+				INSERT INTO %s.orders VALUES
+					(0, 'eu', 7, 'w'),
+					(0, 'us', 7, 'w'),
+					(0, 'ap', 7, 'w')`, f.schema)
+			f.exec(t, `
+				CREATE FUNCTION %s.slow_total(total int) RETURNS int
+				LANGUAGE plpgsql IMMUTABLE
+				AS $$
+				BEGIN
+					PERFORM pg_sleep(0.001);
+					RETURN total;
+				END
+				$$`, f.schema)
 			writerConn, err := pgx.Connect(t.Context(), f.cfg.URL)
 			require.NoError(t, err)
 			t.Cleanup(func() { _ = writerConn.Close(context.WithoutCancel(t.Context())) })
 			_, err = writerConn.Exec(t.Context(), `SET lock_timeout = '1s'`)
 			require.NoError(t, err)
+			update := fmt.Sprintf(`
+				UPDATE %s.orders
+				SET note = 'written'
+				WHERE id = 0`, f.schema)
 
 			ctx, stop := context.WithCancel(t.Context())
 			var writer sync.WaitGroup
@@ -119,48 +149,48 @@ func TestBuildPartitionedIndex(t *testing.T) {
 				stop()
 				writer.Wait()
 			})
-			var writeTimes []time.Time
+			var writes atomic.Int64
 			var writeErr error
 			started := make(chan struct{})
+			// exited is closed when the writer returns, so a write that fails
+			// before the first commit is reported at once, not after the
+			// first write's deadline.
+			exited := make(chan struct{})
 			writer.Go(func() {
+				defer close(exited)
 				for ctx.Err() == nil {
-					if _, err := writerConn.Exec(ctx, fmt.Sprintf(`INSERT INTO %s.orders VALUES (1000000, 'eu', 7, 'w')`, f.schema)); err != nil {
+					if _, err := writerConn.Exec(ctx, update); err != nil {
 						if ctx.Err() == nil {
 							writeErr = err
 						}
 						return
 					}
-					writeTimes = append(writeTimes, time.Now())
-					if len(writeTimes) == 1 {
+					if writes.Add(1) == 1 {
 						close(started)
 					}
 				}
 			})
+			firstWriteDeadline := time.After(30 * time.Second)
 			select {
 			case <-started:
-			case <-time.After(30 * time.Second):
+			case <-exited:
+				require.NoError(t, writeErr, "the writer stopped before its first write")
+				t.Fatal("the writer stopped before its first write")
+			case <-firstWriteDeadline:
 				t.Fatal("the writer never wrote")
 			}
 
-			buildStart := time.Now()
-			f.build(t, "orders", fmt.Sprintf("CREATE INDEX idx_orders_total ON %s.orders (total)", f.schema))
-			buildEnd := time.Now()
+			writesBefore := writes.Load()
+			f.build(t, "orders", fmt.Sprintf("CREATE INDEX idx_orders_total ON %[1]s.orders (%[1]s.slow_total(total))", f.schema))
+			writesDuring := writes.Load() - writesBefore
 			stop()
 			writer.Wait()
 
-			require.NoError(t, writeErr, "a write must never wait out its lock_timeout")
-			var during []time.Time
-			for _, w := range writeTimes {
-				if !w.Before(buildStart) && !w.After(buildEnd) {
-					during = append(during, w)
-				}
+			if pgErr, ok := errors.AsType[*pgconn.PgError](writeErr); ok {
+				assert.NotEqual(t, sqlstateLockNotAvailable, pgErr.Code, "a write waited out its lock_timeout behind the build")
 			}
-			require.GreaterOrEqual(t, len(during), 10, "the writer must have been writing while the build ran")
-			var longest time.Duration
-			for i := 1; i < len(during); i++ {
-				longest = max(longest, during[i].Sub(during[i-1]))
-			}
-			assert.Less(t, longest, 500*time.Millisecond, "no write may wait behind the build")
+			require.NoError(t, writeErr, "every write must commit while the build runs")
+			assert.GreaterOrEqual(t, writesDuring, int64(10), "the writer must have kept committing while the build ran")
 			f.requireCovered(t, "orders", "idx_orders_total", partitions...)
 		})
 

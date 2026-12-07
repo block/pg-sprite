@@ -22,11 +22,18 @@ import (
 // leftovers lists the leftovers of the orders_2027 attach.
 func (f attachProofFixture) leftovers(t *testing.T) []AttachLeftover {
 	t.Helper()
-	pt, err := preflight.CheckTable(t.Context(), f.pool, f.schema, "orders", preflight.NoSizeLimit)
-	require.NoError(t, err)
-	left, err := AttachLeftovers(t.Context(), f.pool, pt, fmt.Sprintf(attachOrders2027Online, f.schema))
+	left, err := f.listLeftovers(t)
 	require.NoError(t, err)
 	return left
+}
+
+// listLeftovers lists the leftovers of the orders_2027 attach and returns
+// the list's refusal too.
+func (f attachProofFixture) listLeftovers(t *testing.T) ([]AttachLeftover, error) {
+	t.Helper()
+	pt, err := preflight.CheckTable(t.Context(), f.pool, f.schema, "orders", preflight.NoSizeLimit)
+	require.NoError(t, err)
+	return AttachLeftovers(t.Context(), f.pool, pt, fmt.Sprintf(attachOrders2027Online, f.schema))
 }
 
 // dropLeftovers drops the leftovers of the orders_2027 attach.
