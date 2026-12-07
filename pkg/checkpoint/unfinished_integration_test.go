@@ -11,9 +11,9 @@ import (
 )
 
 // A run on orders is mid copy and one on ledger is done. Only the copying
-// row is unfinished: it is listed with its slot and the time its save
-// stamped, and the done row is not, by the same terminal rule the reaper
-// keeps a slot by.
+// row is unfinished: it is listed with its slot and publication, which
+// record its mode, and the time its save stamped, and the done row is not,
+// by the same terminal rule the reaper keeps a slot by.
 func TestUnfinishedListsOnlyRowsInANonTerminalPhase(t *testing.T) {
 	d := newReapDatabase(t, testutil.StartPostgres(t))
 	require.NoError(t, d.store.Ensure(t.Context()))
@@ -27,11 +27,12 @@ func TestUnfinishedListsOnlyRowsInANonTerminalPhase(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, unfinished, 1)
 	assert.Equal(t, checkpoint.Unfinished{
-		Schema:    d.schema,
-		Table:     "orders",
-		Phase:     "copying",
-		SlotName:  "pgsprite_0123abcd",
-		UpdatedAt: saved.UpdatedAt,
+		Schema:          d.schema,
+		Table:           "orders",
+		Phase:           "copying",
+		SlotName:        "pgsprite_0123abcd",
+		PublicationName: "pgsprite_0123abcd",
+		UpdatedAt:       saved.UpdatedAt,
 	}, unfinished[0])
 }
 
