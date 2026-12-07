@@ -1244,26 +1244,14 @@ build adopted from a partition, which the drop would take with it, refuses the u
 plain `DROP INDEX` names each one, and the transaction commits only once every proven OID is
 gone. The failed partition's own invalid index goes through the recovery above. Whatever it
 cannot prove or lock stays, and is named in `PartitionedIndexUnwindError.Remaining`.
-The one invalid index the diff does drop is a partitioned table's, the leftover of a
-partitioned index build, when the desired file no longer declares it
-(`unfinished-partitioned-index-drop`). The server will not drop it concurrently, so the
-proof and the drop share one transaction: the table's advisory lock, which a partitioned
-build holds for its whole run, including between two partitions when it holds no table
-lock, is taken without waiting and refuses the drop while held; a visible
-`pg_stat_progress_create_index` row on the table or any partition refuses it before the
-table lock is requested; then `ACCESS EXCLUSIVE` on the table, which reaches every
-partition and excludes every builder that is running or holds a lock there, including one
-this role cannot observe, and every attach, under bounded budgets, and under it the entry is re-read by OID — still the
-parent's partitioned index with the planned definition, still invalid — immediately before
-the plain `DROP INDEX`, whose effect is read back before the commit. A build someone runs
-by hand, statement by statement, holds no lock and shows no progress between two of its
-statements, so the advisory lock, which every pg-sprite build holds for its whole run, is
-the only guard for a build between steps; the hand-run build's next attach then fails, and
-nothing else is lost. A drop that makes way for an index the desired file redefines under
-the same name is not this drop: it keeps the accepted blocking drop. `migrate --alter`
-takes the same drop for the plain `DROP INDEX` of such an index, with the definition read
-from the live catalog just before in place of the planned one. A plain table's
-invalid index is still never dropped by the diff.
+The one invalid index the diff does drop is a partitioned table's unfinished build's
+leftover the desired file no longer declares (`unfinished-partitioned-index-drop`), proven
+not building under the table's advisory lock and `ACCESS EXCLUSIVE` and re-read by OID
+immediately before the plain `DROP INDEX`
+([rule](partitioned-index-build-design.md#rolling-back-an-unfinished-build)). `migrate
+--alter` takes the same drop for the plain `DROP INDEX` of such an index, with the
+definition read from the live catalog just before in place of the planned one. A plain
+table's invalid index is still never dropped by the diff.
 *Enforced:* `pkg/executor` recovery (`recoverAbandonedIndex`, shared by both entry points
 `RebuildAbandonedIndex` and `DropAbandonedIndex`): locked re-verification and rename,
 pre-/post-drop OID checks, droppability predicate, shared-budget accounting, with
@@ -1275,7 +1263,11 @@ database; the unwind in `pkg/executor/partitioned_index_unwind.go` (`proveUnwind
 `TestBuildPartitionedIndexNamesWhatRemainsWhenItsUnwindIsLockedOut`, and
 `TestBuildPartitionedIndexKeepsTheParentOverAnAdoptedIndex`; and
 `DropUnfinishedPartitionedIndex` for a partitioned table's leftover, with held-lock,
-visible-builder, and turned-valid refusal tests that drop nothing; its imperative front
+visible-builder, and turned-valid refusal tests that drop nothing, and the same stops and
+a replica identity refusal through `migrate.RunDesired` (`dropPlannedUnfinishedPartitionedIndex`,
+`plannedUnfinishedPartitionedIndexDrop`), with
+`TestRunDesiredRefusesTheUnfinishedPartitionedIndexDropWhenTheTableLockIsNotGranted` and
+`TestRunDesiredLeavesAnUnattachedPartitionIndexWhenItDropsTheLeftover`; its imperative front
 door, `pkg/migrate` (`GateWithCatalog`, `admitUnfinishedPartitionedIndexDrop`), with
 `TestRunDropsAnUnfinishedPartitionedIndexBuildsLeftover`,
 `TestRunStopsTheUnfinishedIndexDropWhileTheTableLockIsHeld`,
