@@ -307,7 +307,8 @@ func resolveDiscardTable(ctx context.Context, pool *pgxpool.Pool, flat string) (
 // included, into the refusal cause it stands for. A shadow refusal
 // carries its own cause; a lock another session holds, a lock session
 // that cannot read its own start, a held unrecorded slot, a slot the role
-// may not drop, a missing privilege, and a relation under the name of a
+// may not drop, a missing privilege (an owner that cannot reach the
+// shadow it would drop among them), and a relation under the name of a
 // table since dropped are refusals of their own, and a table shape the
 // copy-and-swap route does not take carries the preflight's cause.
 // Anything else is not a refusal.

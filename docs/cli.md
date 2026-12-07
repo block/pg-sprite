@@ -837,7 +837,15 @@ copy-and-swap runs with a checkpoint row: 1
 Each run shows its phase, when it last saved its row, the statement, and what
 it holds: the slot with its `wal_status` and the WAL it retains
 (`pg_current_wal_lsn()` minus its `restart_lsn`), and the write fence when one
-is installed, in which case the resume line adds `--block-writes`. The fence
+is installed. The resume line adds `--block-writes` when the run blocked the
+table's writes, which its checkpoint row records by naming no slot or
+publication: `migrate` reads the mode from the row and resumes such a run only
+under `--block-writes`, even after its fence was dropped by hand. When that
+fence no longer refuses writes, the line says the resume installs it again and
+refuses every write to the table until the run finishes. A row neither kind of
+run leaves, naming a slot and no publication or the reverse, or naming neither
+in phase `catching_up` or `reconciling`, is refused by every resume, so its
+line names only the discard. The fence
 line says whether the fence refuses the table's writes: a fence trigger
 disabled by hand, or enabled for replica sessions only, is still installed (a
 discard takes it off) but lets writes through, as the `writes_blocked` of a
@@ -891,7 +899,7 @@ field, so a consumer that decoded the array decodes this object instead.
 | `stopped_runs[].write_fence_standing` | The `writes_blocked` of a `migrate` verdict on the same table, under the name that pairs it with `write_fence` (`schemachange.WriteFenceStands`). True when the run's write fence refuses application writes: the fence is on the table, enabled `ALWAYS` as the run installed it or for origin sessions, and of the fence's shape. For a row in phase `cutover` the fence on the retained source counts too, so this can be true while `write_fence` is false; the table under the source's name is then the swapped-in one, which takes writes, and the fence refuses writes to the retained source only. `null` when it could not be read, and `write_fence_standing_unknown` then says why. Before version 2 the field was always a boolean |
 | `stopped_runs[].write_fence_standing_unknown` | Why `write_fence_standing` is `null`, and `null` when it was read: `permission-denied` when the role has no `USAGE` on the table's schema, which reading the fence by the table's name needs. A later version may add reasons; treat one you do not recognize as unknown too |
 
-`write_fence` is read from the system catalogs, which every role may read, so it is always known. `write_fence_standing` resolves the table by name, which needs `USAGE` on its schema: a role without it gets that run's `write_fence_standing` as `null` with `write_fence_standing_unknown` `permission-denied`, and the rest of the report as usual. A run with no fence trigger on the table, outside phase `cutover`, is known not to refuse writes from `write_fence` alone, so it reports `false` without that read. Any other fence state `status` cannot read fails the command with no report, so `false` in `write_fence` or `write_fence_standing` always means the fence was read and found absent or not refusing writes. Treat `null` as "writes may or may not be refused", never as `false`; `write_fence` still says whether a fence trigger is on the table. For a `cutover` row with `null` and `write_fence` false, the fence may stand on the retained source, so the text report's resume line names `--block-writes` as needed only if the run blocked writes.
+`write_fence` is read from the system catalogs, which every role may read, so it is always known. `write_fence_standing` resolves the table by name, which needs `USAGE` on its schema: a role without it gets that run's `write_fence_standing` as `null` with `write_fence_standing_unknown` `permission-denied`, and the rest of the report as usual. A run with no fence trigger on the table, outside phase `cutover`, is known not to refuse writes from `write_fence` alone, so it reports `false` without that read. Any other fence state `status` cannot read fails the command with no report, so `false` in `write_fence` or `write_fence_standing` always means the fence was read and found absent or not refusing writes. Treat `null` as "writes may or may not be refused", never as `false`; `write_fence` still says whether a fence trigger is on the table. For a `cutover` row with `null` and `write_fence` false, the fence may stand on the retained source. The text report's resume line does not depend on either field: it names `--block-writes` from the run's checkpoint row, as `migrate` does.
 
 Both lists are always arrays, never `null`.
 
@@ -1146,9 +1154,11 @@ It is refused, with exit 2 and nothing dropped, when:
 - the checkpoint row names a slot other than the table's own
   (`resume-row-mismatch`);
 - the role lacks the copy-and-swap grants (`insufficient-privileges`),
-  including replication access when the run holds a slot: the `detail`
-  names the grant that gives it, so grant it, or connect as the role that
-  ran the change, and run `discard` again;
+  including replication access when the run holds a slot, or the table's
+  owner lacks `USAGE` on the table's schema when a shadow stands, since the
+  shadow is dropped as the owner: the `detail` names the grant that gives
+  it, so grant it, or connect as the role that ran the change, and run
+  `discard` again;
 - the table no longer has a shape copy-and-swap takes (the preflight's own
   cause), such as a user trigger, a foreign key, or a dependent view added
   since the run stopped: `discard` proves the table's shape as a run does,

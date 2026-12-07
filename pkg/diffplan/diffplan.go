@@ -244,7 +244,7 @@ func Plan(ctx context.Context, pool *pgxpool.Pool, req Request) (plan.Report, er
 			if facts.KeyedColumns, err = preflight.KeyedColumns(ctx, pool, req.Schema, ds.Table()); err != nil {
 				return plan.Report{}, err
 			}
-			if facts.PartitionedIndexColumns, err = preflight.PartitionedIndexColumns(ctx, pool, req.Schema, ds.Table()); err != nil {
+			if facts.PartitionedIndexes, err = preflight.PartitionedIndexes(ctx, pool, req.Schema, ds.Table()); err != nil {
 				return plan.Report{}, err
 			}
 			// A CHECK, index, or key the same plan adds is not on the live
