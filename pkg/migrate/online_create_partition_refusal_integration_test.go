@@ -103,7 +103,7 @@ func TestRunRefusesAPartitionOfATableThatIsNotPartitionedBeforeTheRoleAndConnect
 			opts migrate.Options
 		}{
 			"as the owner":                      {pool, opts},
-			"as a role with no access":          {stranger, opts},
+			"as a role that does not own it":    {stranger, opts},
 			"with no connection for the attach": {pool, noConnection},
 		} {
 			t.Run(name, func(t *testing.T) {
@@ -122,7 +122,9 @@ func TestRunRefusesAPartitionOfATableThatIsNotPartitionedBeforeTheRoleAndConnect
 // The online attach builds the parent's indexes on the new table, so the
 // role needs the index-build tier on the parent: membership in its owner.
 // A role with USAGE and CREATE on the schema but no membership is refused
-// insufficient-privileges, before the connection is checked.
+// insufficient-privileges, before the connection is checked. Once the role
+// owns the parent, the same run passes every privilege check and stops at
+// the missing connection, so ownership is what the refusal turned on.
 func TestRunRefusesAPartitionCreateByARoleThatDoesNotOwnTheParent(t *testing.T) {
 	withAttachServer(t, func(t *testing.T, newSchema func(t *testing.T) (*pgxpool.Pool, migrate.Options, string)) {
 		pool, opts, schema := newSchema(t)
@@ -130,11 +132,18 @@ func TestRunRefusesAPartitionCreateByARoleThatDoesNotOwnTheParent(t *testing.T) 
 		grantOnSchema(t, pool, "CREATE", schema, role)
 		opts.Connection = dbconn.Config{}
 
-		v, err := migrate.Run(t.Context(), stranger, parseOne(t, fmt.Sprintf(createOrders2028, schema)), opts)
+		sql := fmt.Sprintf(createOrders2028, schema)
+
+		v, err := migrate.Run(t.Context(), stranger, parseOne(t, sql), opts)
 		require.NoError(t, err)
 		assert.Equal(t, verdict.OutcomeRefused, v.Outcome)
 		assert.Equal(t, verdict.ReasonInsufficientPrivileges, v.Reason)
 		assert.Equal(t, schema+".orders", v.Table)
+		assert.False(t, tableExists(t, pool, schema, "orders_2028"))
+
+		ownParent(t, pool, schema, role)
+		_, err = migrate.Run(t.Context(), stranger, parseOne(t, sql), opts)
+		require.ErrorIs(t, err, migrate.ErrConnectionRequired)
 		assert.False(t, tableExists(t, pool, schema, "orders_2028"))
 	})
 }
@@ -142,7 +151,10 @@ func TestRunRefusesAPartitionCreateByARoleThatDoesNotOwnTheParent(t *testing.T) 
 // A role that owns the parent and may create in its schema has the
 // index-build tier, but the new table goes in another schema, where the role
 // has USAGE and no CREATE: the create is refused insufficient-privileges,
-// before the connection is checked.
+// before the connection is checked. Once the role may create there, the
+// same run passes every privilege check and stops at the missing
+// connection, so the CREATE on the new table's schema is what the refusal
+// turned on.
 func TestRunRefusesAPartitionCreateInASchemaTheRoleCannotCreateIn(t *testing.T) {
 	withAttachServer(t, func(t *testing.T, newSchema func(t *testing.T) (*pgxpool.Pool, migrate.Options, string)) {
 		pool, opts, schema := newSchema(t)
@@ -153,14 +165,21 @@ func TestRunRefusesAPartitionCreateInASchemaTheRoleCannotCreateIn(t *testing.T) 
 		grantOnSchema(t, pool, "USAGE", other, role)
 		opts.Connection = dbconn.Config{}
 
-		v, err := migrate.Run(t.Context(), engine, parseOne(t, fmt.Sprintf(`
+		sql := fmt.Sprintf(`
 			CREATE TABLE %[2]s.orders_2028
 			    PARTITION OF %[1]s.orders
-			    FOR VALUES FROM ('2028-01-01') TO ('2029-01-01')`, schema, other)), opts)
+			    FOR VALUES FROM ('2028-01-01') TO ('2029-01-01')`, schema, other)
+
+		v, err := migrate.Run(t.Context(), engine, parseOne(t, sql), opts)
 		require.NoError(t, err)
 		assert.Equal(t, verdict.OutcomeRefused, v.Outcome)
 		assert.Equal(t, verdict.ReasonInsufficientPrivileges, v.Reason)
 		assert.Equal(t, schema+".orders", v.Table)
+		assert.False(t, tableExists(t, pool, other, "orders_2028"))
+
+		grantOnSchema(t, pool, "CREATE", other, role)
+		_, err = migrate.Run(t.Context(), engine, parseOne(t, sql), opts)
+		require.ErrorIs(t, err, migrate.ErrConnectionRequired)
 		assert.False(t, tableExists(t, pool, other, "orders_2028"))
 	})
 }
