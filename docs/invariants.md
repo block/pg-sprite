@@ -822,7 +822,7 @@ lock itself before it reads the row or drops anything, and a held lock refuses i
 `TableLockHeldError`, touching nothing, so a discard cannot overlap a run on the table
 (`TestRunnerDiscardRefusesWhileARunHoldsTheTableLock`), and `Runner.DiscardGone`, the discard
 of a table dropped after its run stopped, takes the same lock by the table's names through the
-same `underDiscardLock`; `pkg/migrate` `RunRowSecurity`,
+same `underDiscardLock`, as `Runner.DiscardByName` does through whichever of the two it calls; `pkg/migrate` `RunRowSecurity`,
 `RunReviewedRowSecurity`, and `RunReviewedCreateWithRowSecurity` take the table's lock the same
 way, from `Options.Connection` proven to reach the pool's database, before they read the
 checkpoint row, and run the row security change under the session's `Bind` context, so a run in
@@ -974,14 +974,18 @@ progress and stops it with `Tracker.CancelBuild`; the stopped run fails with the
 index, which a rerun removes under proof and builds again
 (`TestAttachPartitionOnlineReportsAndCancelsAPlainIndexBuildOnTheTracker`,
 `TestAttachPartitionOnlineReportsAndCancelsAKeyIndexBuildOnTheTracker`,
-`TestEnsureAttachIndexesReportsAPartitionedBuildAsTheRunsStep`).
+`TestEnsureAttachIndexesReportsAPartitionedBuildAsTheRunsStep`). `AddPartitionedKeyAsStep`
+hands its tracker to each leaf's key build through the same `ensureLeafKeyExcept`, with the same
+outcome (`TestAddPartitionedKeyAsStepReportsAndCancelsALeafBuildOnTheTracker`,
+`TestAddPartitionedKeyAsStepReportsOnlyTheLeafBuildThatRuns`).
 *Enforced:* `pkg/progress` (`Tracker.Progress`, `progressReadTimeout`;
 `TestProgressRunsTheBuildReadDetachedFromTheObserver`,
 `TestProgressBuildReadDeadlineOutlastsTheServerStatementTimeout`, and
 `TestProgressReadCancelledMidQueryLeavesTheVerdictSessionUsable` in `pkg/executor`);
 `pkg/executor/attach_index.go` (`ensureAttachPlainIndex`), `pkg/executor/attach_index_partitioned.go`
 (`ensureAttachPartitionedIndex`), and `pkg/executor/partitioned_key_leaf.go`
-(`buildLeafKeyIndex`) hand the online attach's tracker to its concurrent builds;
+(`buildLeafKeyIndex`) hand the online attach's tracker to its concurrent builds, and
+`pkg/executor/partitioned_key_flow.go` (`ensureLeaves`) hands `AddPartitionedKeyAsStep`'s;
 `pkg/executor` `BuildPartitionedIndex` runs every step except a partition's concurrent build in
 its own transaction and refuses the step when the session's `lock_timeout` or `statement_timeout`
 is 0. Its `ALTER INDEX ... ATTACH PARTITION` holds `ACCESS EXCLUSIVE` on the partition's index
@@ -1838,7 +1842,20 @@ IDENTITY`, and the dependents RF-2 names), and `CheckCopySwapEnvironment`
 build runs as and an engine role's own grant does not cover, refused as a `PrivilegeError`
 naming the owner and the `GRANT` and pinned by
 `TestCheckCopySwapRefusesAnOwnerWithoutSchemaAccess` and
-`TestCopyAndSwapRefusesAnOwnerThatCannotCreateInTheSchema`; then `wal_level`, the derived
+`TestCopyAndSwapRefusesAnOwnerThatCannotCreateInTheSchema` — `USAGE` alone for a run that
+only finishes a committed swap (`CopySwapHeld.SwapCommitted`), which creates nothing and
+drops the retained source as the owner, pinned by
+`TestCheckCopySwapAsksFinishingACommittedSwapForTheOwnersUsageAlone`, and the same
+`USAGE` alone checked by `Runner.Discard` before it drops a shadow
+(`CheckCopySwapOwnerUsage`), pinned by
+`TestRunnerDiscardRefusesAnOwnerWithoutSchemaUsageBeforeDroppingAnything`, and by
+`Runner.DiscardGone` for the shadow's recorded owner (`CheckShadowOwnerUsage`), pinned by
+`TestRunnerDiscardGoneRefusesAShadowOwnerWithoutSchemaUsageBeforeDroppingAnything`;
+a discard's shape proof is checked against the relation under the table's name, by OID, under
+the table lock before anything is dropped (`requireProvenSource`), and `Runner.DiscardByName`
+proves the name once more when it no longer matches
+(`TestRunnerDiscardRefusesAShapeWhoseTableWasDroppedAfterTheProof`,
+`TestRunnerDiscardRefusesAShapeWhoseTableWasReplacedAfterTheProof`); then `wal_level`, the derived
 slot name's availability, slot and WAL-sender headroom — no free slot asked of a resume
 whose own slot `MeasureResumeHeld` finds standing (`CopySwapHeld.Slot`), since a clean
 resume reopens its stream on that slot and a reconcile drops it before creating the

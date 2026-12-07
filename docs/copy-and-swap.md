@@ -108,7 +108,9 @@ Both:
 - the privileges in [engine-role.md](engine-role.md) for tier 3, including those the swap needs
   on the table's extended-statistics objects and `USAGE` and `CREATE` on the table's schema
   for the table's owner itself: the shadow is built as the owner, so a grant to the engine
-  role alone is refused as `insufficient-privileges` with the owner's `GRANT`;
+  role alone is refused as `insufficient-privileges` with the owner's `GRANT`. A resume that
+  only finishes a swap that already committed, and a `discard` that drops a shadow, create
+  nothing and ask the owner for `USAGE` alone;
 - `--free-disk`, described next.
 
 A table with several shapes copy-and-swap doesn't carry is refused once, with all of them.

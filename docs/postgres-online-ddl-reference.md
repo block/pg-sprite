@@ -298,6 +298,18 @@ already proves it is unnecessary:
 | Build each of the parent's indexes on the attached table | The attached table already has an index equivalent to the parent's (see below). For the parent's primary key or unique constraint, the matching index must also back a constraint (`ADD CONSTRAINT … USING INDEX`): a bare unique index is left alone and a new one is built | ACCESS EXCLUSIVE on the attached table |
 | Create each of the parent's foreign keys on the attached table, checking every row against the referenced table | The attached table already has a validated foreign key of the same definition (columns, referenced table and columns, `MATCH`, actions, deferrability), under any name | ACCESS EXCLUSIVE on the attached table |
 
+Skipping the last one is not free on the referenced table: to adopt the attached table's
+foreign key, the attach drops that key's own triggers on the referenced table, which takes
+`ACCESS EXCLUSIVE` on it, and on every partition of it when it is partitioned, for the rest
+of the attach's transaction (PostgreSQL 14 takes it only on the partitions of a partitioned
+referenced table). Creating the foreign key instead
+takes only `SHARE ROW EXCLUSIVE` there, but scans the attached table. pg-sprite's online
+attach therefore waits, outside the lock queue, for readers as well as writers of each
+referenced table to finish before it attaches, as it does for the attached table. A
+PostgreSQL 18 `NOT ENFORCED` foreign key has no triggers to drop, and the attach locks its
+referenced table only against writers, so a table that only such keys reference has only
+its writers waited for.
+
 The attach also refuses, outright, a table that lacks one of the parent's `CHECK` constraints
 under the same name and validated, or that allows NULL in a column the parent declares
 `NOT NULL`. `LIKE` copies `NOT NULL` but copies the `CHECK`s only with `INCLUDING CONSTRAINTS`;
