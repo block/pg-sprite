@@ -312,8 +312,7 @@ to the leftover; they stay on their partitions for the
 A consumer that runs plan statements itself must hand this one back to
 pg-sprite: the statement as written skips the proof that no build is still
 running. A valid partitioned index the file removes keeps the `blocking-index-drop`
-path, and so do an invalid one the plan replaces and an invalid one the file
-redefines under the same name.
+path, and so does an invalid one the file redefines under the same name.
 
 The imperative front door takes the same drop for the statement an operator
 reaches for: `migrate --alter "DROP INDEX name"`, plain and without `CASCADE`,

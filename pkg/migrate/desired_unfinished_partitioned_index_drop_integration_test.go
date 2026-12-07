@@ -182,7 +182,7 @@ func TestRunDesiredStopsTheUnfinishedPartitionedIndexDropWhileAPartitionIndexIsB
 	require.Eventually(t, func() bool {
 		blocked, err := testutil.BlockedBy(t.Context(), pool, snapshot.Conn().PgConn().PID())
 		return err == nil && blocked
-	}, 30*time.Second, 20*time.Millisecond, "the manual build must be waiting out the held snapshot")
+	}, unfinishedDropWaitDeadline, 20*time.Millisecond, "the manual build must be waiting out the held snapshot")
 
 	res, err := migrate.RunDesired(t.Context(), pool, migrate.DesiredRequest{
 		Schema:              schema,
@@ -202,6 +202,24 @@ func TestRunDesiredStopsTheUnfinishedPartitionedIndexDropWhileAPartitionIndexIsB
 		"nothing was dropped: the parent's index and events_eu's stand beside the manual build's own entry")
 	require.NoError(t, snapshot.Rollback(t.Context()))
 	require.NoError(t, <-manualDone)
+
+	// With the build finished, the stop has left the table's advisory lock
+	// free, and a run planned afresh drops the leftover: the parent's index
+	// and events_eu's attached one go, and events_us's own, built by hand
+	// and never attached, stays.
+	requireTableLockReleased(t, url, schema)
+	report, err = diffplan.Plan(t.Context(), pool, diffplan.Request{Schema: schema, Desired: parseDesired(t, eventsWithoutRefKey)})
+	require.NoError(t, err)
+	res, err = migrate.RunDesired(t.Context(), pool, migrate.DesiredRequest{
+		Schema:              schema,
+		Desired:             parseDesired(t, eventsWithoutRefKey),
+		ExpectedFingerprint: report.Fingerprint,
+		AllowDestructive:    table,
+	}, unfinishedDropOptions(url))
+	require.NoError(t, err)
+	assert.Equal(t, verdict.OutcomeExecuted, res.Outcome, res.Detail)
+	assert.False(t, indexExists(t, pool, schema, "events_region_ref_key"))
+	assert.True(t, indexExists(t, pool, schema, "events_us_region_ref_key"))
 }
 
 // holdEventsShared opens a transaction that holds ACCESS SHARE on the events
@@ -228,7 +246,7 @@ func runDropQueuedBehind(t *testing.T, pool *pgxpool.Pool, url, schema string, h
 	report, err := diffplan.Plan(t.Context(), pool, diffplan.Request{Schema: schema, Desired: parseDesired(t, eventsWithoutRefKey)})
 	require.NoError(t, err)
 	opts := unfinishedDropOptions(url)
-	opts.Budget.Brief = executor.Budget{LockTimeout: 30 * time.Second, StatementTimeout: time.Minute}
+	opts.Budget.Brief = executor.Budget{LockTimeout: unfinishedDropWaitDeadline, StatementTimeout: time.Minute}
 	done := make(chan desiredResult, 1)
 	go func() {
 		res, err := migrate.RunDesired(t.Context(), pool, migrate.DesiredRequest{
@@ -240,19 +258,84 @@ func runDropQueuedBehind(t *testing.T, pool *pgxpool.Pool, url, schema string, h
 		done <- desiredResult{res, err}
 	}()
 	require.Eventually(t, func() bool {
-		var queued bool
-		err := pool.QueryRow(t.Context(), `
-			SELECT EXISTS (
-			    SELECT 1
-			      FROM pg_locks l
-			     WHERE l.relation = to_regclass($1)
-			       AND l.mode = 'AccessExclusiveLock'
-			       AND NOT l.granted
-			       AND $2::int4 = ANY (pg_blocking_pids(l.pid)))`,
-			schema+".events", int64(holder.Conn().PgConn().PID())).Scan(&queued)
-		return err == nil && queued
-	}, 30*time.Second, 20*time.Millisecond, "the drop's table lock request must be waiting on the holder")
+		blocked, err := testutil.BlockedBy(t.Context(), pool, holder.Conn().PgConn().PID())
+		return err == nil && blocked
+	}, unfinishedDropWaitDeadline, 20*time.Millisecond, "the drop's table lock request must be waiting on the holder")
 	return done
+}
+
+// unfinishedDropWaitDeadline bounds each wait in these tests for a session
+// to reach a lock wait, and the lock budget of a drop queued behind one.
+const unfinishedDropWaitDeadline = 30 * time.Second
+
+// requireTableLockReleased requires the table's advisory lock to be free,
+// as a stopped run must leave it, so the next run on the table is not
+// refused with table-lock-held.
+func requireTableLockReleased(t *testing.T, url, schema string) {
+	t.Helper()
+	lock, err := dbconn.AcquireTableLock(t.Context(), dbconn.Config{URL: url}, schema, "events")
+	require.NoError(t, err, "the stopped run released the table's advisory lock")
+	require.NoError(t, lock.Release(context.WithoutCancel(t.Context())))
+}
+
+// An ACCESS SHARE holder that never commits keeps the drop's ACCESS
+// EXCLUSIVE request waiting past the brief lock budget (200ms here): the
+// run refuses with the lock-budget cause, nothing is dropped, and the run
+// leaves the table's advisory lock free.
+func TestRunDesiredRefusesTheUnfinishedPartitionedIndexDropWhenTheTableLockIsNotGranted(t *testing.T) {
+	pool, url, schema := seedEventsWithUnfinishedRefKey(t)
+	report, err := diffplan.Plan(t.Context(), pool, diffplan.Request{Schema: schema, Desired: parseDesired(t, eventsWithoutRefKey)})
+	require.NoError(t, err)
+	holdEventsShared(t, pool, schema)
+
+	res, err := migrate.RunDesired(t.Context(), pool, migrate.DesiredRequest{
+		Schema:              schema,
+		Desired:             parseDesired(t, eventsWithoutRefKey),
+		ExpectedFingerprint: report.Fingerprint,
+		AllowDestructive:    schema + ".events",
+	}, unfinishedDropOptions(url))
+
+	require.NoError(t, err, "a refusal returns no error")
+	assert.Equal(t, verdict.OutcomeRefused, res.Outcome)
+	require.Len(t, res.Verdicts, 1)
+	assert.Equal(t, verdict.ReasonBudgetExceeded, res.Verdicts[0].Reason)
+	assert.Equal(t, verdict.CauseLockBudget, res.Verdicts[0].Cause)
+	assert.Empty(t, res.Verdicts[0].ExecutedSQL)
+	assert.Equal(t, 2, kindIndexCount(t, pool, schema), "nothing was dropped")
+	requireTableLockReleased(t, url, schema)
+}
+
+// A build killed after it built both partitions' indexes and attached only
+// events_eu's leaves:
+//
+//	CREATE UNIQUE INDEX events_region_ref_key ON ONLY events (region, ref);
+//	CREATE UNIQUE INDEX events_eu_region_ref_key ON events_eu (region, ref);
+//	CREATE UNIQUE INDEX events_us_region_ref_key ON events_us (region, ref);
+//	ALTER INDEX events_region_ref_key ATTACH PARTITION events_eu_region_ref_key;
+//
+// The drop takes the parent's index and events_eu's, attached under it.
+// events_us's index was built but never attached, so it is that
+// partition's own index and stays, for the runbook to drop or keep.
+func TestRunDesiredLeavesAnUnattachedPartitionIndexWhenItDropsTheLeftover(t *testing.T) {
+	pool, url, schema := seedEventsWithUnfinishedRefKey(t)
+	_, err := pool.Exec(t.Context(), fmt.Sprintf(`
+		CREATE UNIQUE INDEX events_us_region_ref_key ON %s.events_us (region, ref)`, schema))
+	require.NoError(t, err)
+	report, err := diffplan.Plan(t.Context(), pool, diffplan.Request{Schema: schema, Desired: parseDesired(t, eventsWithoutRefKey)})
+	require.NoError(t, err)
+
+	res, err := migrate.RunDesired(t.Context(), pool, migrate.DesiredRequest{
+		Schema:              schema,
+		Desired:             parseDesired(t, eventsWithoutRefKey),
+		ExpectedFingerprint: report.Fingerprint,
+		AllowDestructive:    schema + ".events",
+	}, unfinishedDropOptions(url))
+
+	require.NoError(t, err)
+	assert.Equal(t, verdict.OutcomeExecuted, res.Outcome, res.Detail)
+	assert.False(t, indexExists(t, pool, schema, "events_region_ref_key"))
+	assert.False(t, indexExists(t, pool, schema, "events_eu_region_ref_key"), "attached under the leftover, it goes with it")
+	assert.True(t, indexExists(t, pool, schema, "events_us_region_ref_key"), "built, never attached: it stays")
 }
 
 // desiredResult is what a RunDesired call run in the background returned.
