@@ -193,6 +193,15 @@ func TestWithRefusalCarriesTypedCause(t *testing.T) {
 	assert.NotContains(t, js, `"cause"`)
 }
 
+// A host offers to accept the DEFAULT partition's write window by matching
+// the cause's wire token, so the token is pinned as written, not through the
+// constant.
+func TestDefaultWriteWindowCauseWireToken(t *testing.T) {
+	js, err := Verdict{}.WithRefusal(ByDesign(ReasonUnsupportedStatement).WithCause(CauseDefaultWriteWindow)).JSON()
+	require.NoError(t, err)
+	assert.Contains(t, js, `"cause": "default-write-window"`)
+}
+
 func TestRefusalRoundTripsThroughVerdict(t *testing.T) {
 	want := ByDesign(ReasonIndexStatement).
 		WithCause(CauseStatementBudget).
