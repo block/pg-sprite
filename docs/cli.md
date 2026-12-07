@@ -338,7 +338,9 @@ cannot apply here. The other acknowledgements work the same way:
   `accepts_default_write_window: true`, both only when the table has a
   `DEFAULT` partition; without the flag, it ends in the same refusal as the run, exit 2.
   The dry run of an attach also ends in the run's refusal for a table the run
-  refuses (missing, not a plain table, or already a child of another table)
+  refuses (missing, neither a plain nor a partitioned table, a partitioned one
+  with a foreign table or an unfinished detach below it, or already a child of
+  another table)
   and for a bound it cannot prove. It cannot be combined with `--force` or
   `--desired`.
 
@@ -1270,7 +1272,7 @@ and row, checksum, and catch-up counters directly; that snapshot is the
 $ pg-sprite migrate --dry-run --json --alter "ALTER TABLE orders ADD COLUMN ref text UNIQUE" > plan.json; echo $?
 2
 $ jq -c '{format_version, table, disposition}' plan.json
-{"format_version": 55,"table":"orders","disposition":"rewrite-required"}
+{"format_version": 56,"table":"orders","disposition":"rewrite-required"}
 ```
 
 The exit code answers the question a pipeline asks first, without parsing

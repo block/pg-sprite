@@ -12,7 +12,7 @@ import (
 // works on, and is refused before the step reads anything.
 func TestEnsureAttachForeignKeysRefusesANodeThatIsNotStandalone(t *testing.T) {
 	node := partitionNode{oid: 1, parentOID: 2, schema: "app", name: "payments_2027", relkind: "r"}
-	_, err := ensureAttachForeignKeys(t.Context(), nil, 3, node, ValidateBudget{LockTimeout: time.Second, Overall: time.Minute}, nil)
+	_, err := ensureAttachForeignKeys(t.Context(), nil, 3, node, ValidateBudget{LockTimeout: time.Second, Overall: time.Minute}, nil, 0, nil)
 	require.ErrorIs(t, err, ErrInvariantViolation)
 }
 
@@ -21,7 +21,7 @@ func TestEnsureAttachForeignKeysRefusesANodeThatIsNotStandalone(t *testing.T) {
 // foreign key.
 func TestEnsureAttachForeignKeysRefusesAnUnboundedBudget(t *testing.T) {
 	node := standaloneTable(1, "app", "payments_2027")
-	_, err := ensureAttachForeignKeys(t.Context(), nil, 3, node, ValidateBudget{}, nil)
+	_, err := ensureAttachForeignKeys(t.Context(), nil, 3, node, ValidateBudget{}, nil, 0, nil)
 	require.Error(t, err)
 	assert.Equal(t, ValidateBudget{}.validate(), err)
 }

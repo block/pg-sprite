@@ -1962,6 +1962,14 @@ func classifyOp(op statement.Op, st statement.Statement, facts Facts, sql string
 		d.Route, d.Reason = RouteNative, ReasonMetadataOnly
 		d.ProvenCatalogOnly = true
 
+	case statement.OpSetIdentity:
+		// The identity kind is a flag on the column's catalog row. The
+		// column's sequence and the table's rows are not touched, and no
+		// user code runs. Rows written later are checked against the new
+		// kind: GENERATED ALWAYS refuses an explicit value for the column.
+		d.Route, d.Reason = RouteNative, ReasonMetadataOnly
+		d.ProvenCatalogOnly = true
+
 	case statement.OpSetDefault:
 		// The new default applies to rows written later, so no row is
 		// read. The server coerces the expression to the column's type
