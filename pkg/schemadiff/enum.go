@@ -11,6 +11,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/block/pg-sprite/pkg/dbconn"
 	"github.com/block/pg-sprite/pkg/statement"
 )
 
@@ -83,6 +84,38 @@ func IntrospectEnumType(ctx context.Context, db *pgxpool.Pool, schema, name stri
 // naming the ALTER TYPE ... RENAME VALUE that performs it. An empty result
 // means the type carries every label the file lists.
 func DiffEnumType(live EnumType, desired statement.DesiredEnumType) ([]Change, error) {
+	additions, err := enumLabelAdditions(live, desired)
+	if err != nil {
+		return nil, err
+	}
+	var changes []Change
+	for _, add := range additions {
+		sql := "ALTER TYPE " + pgx.Identifier{live.Schema, live.Name}.Sanitize() + " ADD VALUE " + quoteLiteral(add.label)
+		if add.before != "" {
+			sql += " BEFORE " + quoteLiteral(add.before)
+		}
+		canonical, err := statement.Canonical(sql)
+		if err != nil {
+			return nil, fmt.Errorf("canonicalize derived statement %q: %w", sql, err)
+		}
+		changes = append(changes, Change{SQL: canonical, Kind: ChangeAddEnumValue})
+	}
+	return changes, nil
+}
+
+// enumLabelAddition is one label a live enum type lacks, with the live label
+// it goes BEFORE, or empty when it goes after every label.
+type enumLabelAddition struct {
+	label  string
+	before string
+}
+
+// enumLabelAdditions lists the labels desired adds to live, in declared
+// order, each placed as DiffEnumType places it: BEFORE the next desired
+// label the type already carries, or after every label when none follows.
+// It refuses a file the live type cannot converge onto, as DiffEnumType
+// does.
+func enumLabelAdditions(live EnumType, desired statement.DesiredEnumType) ([]enumLabelAddition, error) {
 	if live.Name != desired.Name() {
 		return nil, fmt.Errorf("%w: live enum type %q, desired %q", ErrDifferentTypes, live.Name, desired.Name())
 	}
@@ -94,22 +127,56 @@ func DiffEnumType(live EnumType, desired statement.DesiredEnumType) ([]Change, e
 	for _, label := range live.Labels {
 		present[label] = true
 	}
-	var changes []Change
+	var additions []enumLabelAddition
 	for i, label := range labels {
 		if present[label] {
 			continue
 		}
-		sql := "ALTER TYPE " + pgx.Identifier{live.Schema, live.Name}.Sanitize() + " ADD VALUE " + quoteLiteral(label)
+		add := enumLabelAddition{label: label}
 		if next := slices.IndexFunc(labels[i+1:], func(l string) bool { return present[l] }); next >= 0 {
-			sql += " BEFORE " + quoteLiteral(labels[i+1+next])
+			add.before = labels[i+1+next]
 		}
-		canonical, err := statement.Canonical(sql)
-		if err != nil {
-			return nil, fmt.Errorf("canonicalize derived statement %q: %w", sql, err)
-		}
-		changes = append(changes, Change{SQL: canonical, Kind: ChangeAddEnumValue})
+		additions = append(additions, add)
 	}
-	return changes, nil
+	return additions, nil
+}
+
+// EnumTypeAfter returns the enum type as live carries it once the statements
+// DiffEnumType derives for desired have run: every live label where it is,
+// and each label the type lacked where its ADD VALUE places it. A live label
+// the file no longer lists stays on the type, so the result lists every
+// label the type will hold, which can be more than the file declares. It
+// refuses a file the live type cannot converge onto, as DiffEnumType does.
+//
+// A caller that plans a table against a type the same change adds labels to
+// uses it, so the plan sees the labels the change commits first.
+func EnumTypeAfter(live EnumType, desired statement.DesiredEnumType) (statement.DesiredEnumType, error) {
+	additions, err := enumLabelAdditions(live, desired)
+	if err != nil {
+		return statement.DesiredEnumType{}, err
+	}
+	labels := slices.Clone(live.Labels)
+	for _, add := range additions {
+		at := len(labels)
+		if add.before != "" {
+			at = slices.Index(labels, add.before)
+		}
+		labels = slices.Insert(labels, at, add.label)
+	}
+	quoted := make([]string, len(labels))
+	for i, label := range labels {
+		quoted[i] = quoteLiteral(label)
+	}
+	sql := "CREATE TYPE " + pgx.Identifier{live.Name}.Sanitize() + " AS ENUM (" + strings.Join(quoted, ", ") + ")"
+	st, err := statement.ParseOne(sql)
+	if err != nil {
+		return statement.DesiredEnumType{}, fmt.Errorf("parse enum type %s.%s with its added labels: %w", live.Schema, live.Name, err)
+	}
+	after, ok := statement.EnumTypeOf(st)
+	if !ok {
+		return statement.DesiredEnumType{}, fmt.Errorf("%w: derived statement %q does not declare an enum type", dbconn.ErrInvariantViolation, sql)
+	}
+	return after, nil
 }
 
 // CreateEnumType derives the statement that creates the desired enum type

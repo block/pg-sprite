@@ -33,6 +33,27 @@ func TestAddColumnProbes(t *testing.T) {
 	}, probes)
 }
 
+// A column of a type the same change creates is probed with the type's
+// bare name, which resolves to the copy the probe creates, when the
+// statement qualifies it with the altered table's schema. A type of the
+// same name in another schema, or a type the change does not create, keeps
+// its qualifier.
+func TestAddColumnProbesNamesANewTypeBare(t *testing.T) {
+	probes, err := AddColumnProbes(
+		"ALTER TABLE app.t ADD COLUMN a app.order_kind DEFAULT 'retail', "+
+			"ADD COLUMN b app.order_kind[], "+
+			"ADD COLUMN c other.order_kind, "+
+			"ADD COLUMN d app.positive_quantity",
+		"pg_temp", "probe", "order_kind")
+	require.NoError(t, err)
+	assert.Equal(t, map[string]AddColumnProbe{
+		"a": {SQL: "ALTER TABLE pg_temp.probe ADD COLUMN a order_kind DEFAULT 'retail'"},
+		"b": {SQL: "ALTER TABLE pg_temp.probe ADD COLUMN b order_kind[]"},
+		"c": {SQL: "ALTER TABLE pg_temp.probe ADD COLUMN c other.order_kind"},
+		"d": {SQL: "ALTER TABLE pg_temp.probe ADD COLUMN d app.positive_quantity"},
+	}, probes)
+}
+
 // A column added twice in one statement has no single answer, generated or
 // not, so the statement is refused rather than proved by whichever probe
 // was built last.
