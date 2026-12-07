@@ -157,6 +157,40 @@ func TestMigrateDryRunEndsAnAcknowledgedIndexRenameInTheApplysError(t *testing.T
 	assert.False(t, renamed, "nothing must have been renamed")
 }
 
+// The apply rejects a restart acknowledgement on an index rename or an enum
+// value add before it looks for the index or type, so a statement naming one
+// that does not exist ends in the acknowledgement error, not in not found.
+// The dry run reads nothing first either and ends in the same error.
+func TestMigrateDryRunRejectsAnAcknowledgementBeforeLookingForTheIndexOrType(t *testing.T) {
+	url := testutil.StartPostgres(t)
+	pool, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: url})
+	require.NoError(t, err)
+	defer pool.Close()
+	schema := testutil.NewSchema(t, pool)
+
+	for name, tc := range map[string]struct {
+		sql  string
+		want error
+	}{
+		"rename of a missing index":   {sql: fmt.Sprintf("ALTER INDEX %s.no_such_idx RENAME TO renamed_idx", schema), want: migrate.ErrIndexRenameAcknowledgement},
+		"value add to a missing type": {sql: fmt.Sprintf("ALTER TYPE %s.no_such_mood ADD VALUE 'ok'", schema), want: migrate.ErrEnumValueAcknowledgement},
+	} {
+		t.Run(name, func(t *testing.T) {
+			apply := newMigrateCmd(url, tc.sql)
+			apply.Restart = schema + ".orders"
+			applyErr := apply.run(t.Context(), &strings.Builder{})
+			require.ErrorIs(t, applyErr, tc.want)
+
+			dry := newMigrateCmd(url, tc.sql)
+			dry.Restart = schema + ".orders"
+			dry.DryRun = true
+			dryErr := dry.run(t.Context(), &strings.Builder{})
+			require.ErrorIs(t, dryErr, tc.want)
+			assert.Equal(t, applyErr.Error(), dryErr.Error(), "the dry run must end in the apply's error")
+		})
+	}
+}
+
 // An enum type create names a type the schema does not hold yet, so its
 // dry run plans the create as executable, as the apply runs it, and creates
 // nothing. An acknowledgement that names a table ends the dry run in the

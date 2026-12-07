@@ -31,7 +31,16 @@ import (
 // For those statements the error is that executor's, whatever table the
 // acknowledgement names: [ErrIndexRenameAcknowledgement],
 // [ErrEnumValueAcknowledgement], or [ErrCreatePartitionAcknowledgement].
-// It is returned before any database access, as is the mismatch error.
+// It is returned before any database access, as is the mismatch error. A
+// CREATE TABLE ... PARTITION OF that Run's gate refuses, such as one whose
+// partition is not schema-qualified, never reaches its executor, so the
+// check returns nil for it and leaves the outcome to that gate's refusal.
+//
+// Only the copy-and-swap acknowledgements are checked here. With neither
+// set, the check returns nil, and a force, allow-destructive, or
+// accept-default-write-window acknowledgement is left to its own check
+// ([RejectOwnExecutorAcks], [AdmitAllowDestructiveAck],
+// [AdmitAcceptDefaultWriteWindow]).
 func CheckCopySwapAcknowledgements(ctx context.Context, pool *pgxpool.Pool, st statement.Statement, schema, table string,
 	rs router.Statement, opts Options) error {
 	if opts.CopySwap.Restart == "" && opts.CopySwap.BlockWrites == "" {
@@ -67,6 +76,20 @@ func CheckCopySwapAcknowledgements(ctx context.Context, pool *pgxpool.Pool, st s
 	return checkRestartRoute(target, rs)
 }
 
+// RejectOwnExecutorAcks returns the error [Run] returns for opts'
+// acknowledgements when it hands st to its own executor before reading any
+// table: [ErrIndexRenameAcknowledgement] for an index rename,
+// [ErrEnumValueAcknowledgement] for an enum value add or enum type create,
+// and [ErrCreatePartitionAcknowledgement] for the CREATE TABLE ... PARTITION
+// OF of an online partition create. It reads nothing, so a dry run calls it
+// before it reads the index or type the statement names, as the apply
+// rejects the acknowledgement before it looks for either. Any other
+// statement, and a partition create Run's gate refuses, passes.
+func RejectOwnExecutorAcks(st statement.Statement, opts Options) error {
+	_, err := rejectOwnExecutorAcks(st, opts)
+	return err
+}
+
 // rejectOwnExecutorAcks reports whether [Run] sends st to its own executor
 // before it reads the table acknowledgements and, when it does, returns the
 // error that executor's acknowledgement check returns for opts.
@@ -77,9 +100,15 @@ func rejectOwnExecutorAcks(st statement.Statement, opts Options) (bool, error) {
 	case statement.KindAddEnumValue, statement.KindCreateEnumType:
 		return true, RejectTypeStatementAcks(st, opts)
 	case statement.KindCreateTable:
-		// Only a PARTITION OF the online create takes reaches its executor;
-		// Run's gate refuses any other CREATE TABLE first.
-		if _, partition, err := statement.CreatedPartition(st.SQL()); err == nil && partition {
+		// Only a PARTITION OF the online create takes reaches its executor.
+		// Run's gate refuses any other CREATE TABLE first, and so does it a
+		// partition create in a form the online create does not take, such
+		// as an unqualified partition: that refusal, not an acknowledgement
+		// error, is where Run ends.
+		if _, refused, handled := gateCreatePartition(st); handled {
+			if refused {
+				return true, nil
+			}
 			return true, rejectCreatePartitionAcks(opts)
 		}
 	}
