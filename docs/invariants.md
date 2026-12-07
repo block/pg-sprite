@@ -974,14 +974,18 @@ progress and stops it with `Tracker.CancelBuild`; the stopped run fails with the
 index, which a rerun removes under proof and builds again
 (`TestAttachPartitionOnlineReportsAndCancelsAPlainIndexBuildOnTheTracker`,
 `TestAttachPartitionOnlineReportsAndCancelsAKeyIndexBuildOnTheTracker`,
-`TestEnsureAttachIndexesReportsAPartitionedBuildAsTheRunsStep`).
+`TestEnsureAttachIndexesReportsAPartitionedBuildAsTheRunsStep`). `AddPartitionedKeyAsStep`
+hands its tracker to each leaf's key build through the same `ensureLeafKeyExcept`, with the same
+outcome (`TestAddPartitionedKeyAsStepReportsAndCancelsALeafBuildOnTheTracker`,
+`TestAddPartitionedKeyAsStepReportsOnlyTheLeafBuildThatRuns`).
 *Enforced:* `pkg/progress` (`Tracker.Progress`, `progressReadTimeout`;
 `TestProgressRunsTheBuildReadDetachedFromTheObserver`,
 `TestProgressBuildReadDeadlineOutlastsTheServerStatementTimeout`, and
 `TestProgressReadCancelledMidQueryLeavesTheVerdictSessionUsable` in `pkg/executor`);
 `pkg/executor/attach_index.go` (`ensureAttachPlainIndex`), `pkg/executor/attach_index_partitioned.go`
 (`ensureAttachPartitionedIndex`), and `pkg/executor/partitioned_key_leaf.go`
-(`buildLeafKeyIndex`) hand the online attach's tracker to its concurrent builds;
+(`buildLeafKeyIndex`) hand the online attach's tracker to its concurrent builds, and
+`pkg/executor/partitioned_key_flow.go` (`ensureLeaves`) hands `AddPartitionedKeyAsStep`'s;
 `pkg/executor` `BuildPartitionedIndex` runs every step except a partition's concurrent build in
 its own transaction and refuses the step when the session's `lock_timeout` or `statement_timeout`
 is 0. Its `ALTER INDEX ... ATTACH PARTITION` holds `ACCESS EXCLUSIVE` on the partition's index
