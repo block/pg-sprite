@@ -307,9 +307,9 @@ func attachPartitionOnline(ctx context.Context, pool *pgxpool.Pool, t attachPart
 			return err
 		}
 		// The ACCESS EXCLUSIVE lock holds out every writer, so a table
-		// found empty here is attached empty.
+		// found empty here is attached empty, and a plain one stays plain.
 		if t.empty {
-			if err := requireNoRows(ctx, tx, t.bound.schema, t.bound.table); err != nil {
+			if err := requireCreatedTableEmpty(ctx, tx, t.bound.tableOID); err != nil {
 				return err
 			}
 		}

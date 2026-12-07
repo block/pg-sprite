@@ -502,6 +502,14 @@ func (f attachPartitionFlow) resolve(ctx context.Context) (attachResolved, error
 		if !found || (r.table.relkind != "r" && r.table.relkind != "p") {
 			return fmt.Errorf("%w: %s is of kind %q, and the online attach takes a plain or partitioned table", ErrAttachPartitionTable, spelled, r.table.relkind)
 		}
+		// The online create's table may have been replaced by a partitioned
+		// one since its create step read it; refuse it here, before any
+		// prepare step adds a proof, key, index, or foreign key to it.
+		if f.create {
+			if err := refusePartitionedTable(r.table); err != nil {
+				return err
+			}
+		}
 		if err := requireAttachColumns(ctx, tx, parent.oid, r.table); err != nil {
 			return err
 		}

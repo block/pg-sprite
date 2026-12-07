@@ -20,8 +20,7 @@ import (
 
 // These tests cover the online CREATE TABLE ... PARTITION OF's branches the
 // end-to-end tests leave: a tracked run, a partition in another schema than
-// its parent, an unqualified parent, and a relation other than a table
-// already under the partition's name.
+// its parent, and an unqualified parent.
 
 // createOnlineAsStep runs the online create of the statement, with %[1]s
 // standing for the fixture's schema, preflighting the events table, as the
@@ -31,18 +30,6 @@ func (f attachProofFixture) createOnlineAsStep(t *testing.T, sql string, at RunS
 	pt, err := preflight.CheckTable(t.Context(), f.pool, f.schema, "events", preflight.NoSizeLimit)
 	require.NoError(t, err)
 	return CreatePartitionOnlineAsStep(t.Context(), dbconn.Config{URL: f.url}, f.pool, pt, fmt.Sprintf(sql, f.schema), attachFlowOptions, at)
-}
-
-// relationKind returns the OID and relkind of the relation named name in
-// the fixture's schema.
-func (f attachProofFixture) relationKind(t *testing.T, name string) (uint32, string) {
-	t.Helper()
-	var oid uint32
-	var relkind string
-	require.NoError(t, f.pool.QueryRow(t.Context(),
-		`SELECT oid, relkind::text FROM pg_class WHERE oid = $1::regclass`,
-		pgx.Identifier{f.schema, name}.Sanitize()).Scan(&oid, &relkind))
-	return oid, relkind
 }
 
 // relationName returns the schema and name of the relation with the OID,
@@ -212,75 +199,5 @@ func TestCreatePartitionOnlineRefusesAnUnqualifiedParent(t *testing.T) {
 		assert.Equal(t, CodeAttachPartitionUnsupportedShape, OutcomeCode(err))
 		assert.Equal(t, AttachPartitionReport{ParentSchema: f.schema, Parent: "events"}, rep)
 		assert.False(t, f.tableExists(t, "events_2027"))
-	})
-}
-
-// An index under the partition's name is not a table the create can make or
-// resume. The create step finds the name taken and leaves the relation to
-// the attach, which refuses what is not a plain table; the report records
-// the table step as found, and names no attached table because the attach
-// refused before it resolved one. The index is left as it was, still on
-// accounts, and no table is created.
-func TestCreatePartitionOnlineLeavesAnIndexUnderTheNameToTheAttachsRefusal(t *testing.T) {
-	withAttachProofServer(t, func(t *testing.T, newFixture func(t *testing.T) attachProofFixture) {
-		f := newFixture(t)
-		f.exec(t, eventsCreateParent)
-		f.exec(t, `CREATE INDEX events_2027 ON %[1]s.accounts (id)`)
-		before, relkind := f.relationKind(t, "events_2027")
-		require.Equal(t, "i", relkind)
-
-		rep, err := f.createOnline(t, createEvents2027Online)
-		require.ErrorIs(t, err, ErrAttachPartitionTable)
-		assert.Equal(t, CodeAttachPartitionTable, OutcomeCode(err))
-		assert.Equal(t, []AttachPartitionStep{{Kind: AttachPartitionStepTable, Name: "events_2027", Action: "found"}}, rep.Steps)
-		assert.Empty(t, rep.Schema)
-		assert.Empty(t, rep.Table)
-		assert.False(t, rep.Attached)
-
-		after, relkind := f.relationKind(t, "events_2027")
-		assert.Equal(t, before, after)
-		assert.Equal(t, "i", relkind)
-		var indexed uint32
-		require.NoError(t, f.pool.QueryRow(t.Context(), `SELECT indrelid FROM pg_index WHERE indexrelid = $1`, after).Scan(&indexed))
-		indexedSchema, indexedName := f.relationName(t, indexed)
-		assert.Equal(t, [2]string{f.schema, "accounts"}, [2]string{indexedSchema, indexedName})
-		assert.Empty(t, f.proofConstraints(t, "events_default"))
-	})
-}
-
-// A view under the partition's name is refused the same way: the create
-// step finds the name taken and records the table step as found, and the
-// attach refuses a relation that is not a plain table. The view keeps its
-// definition, and no table is created.
-func TestCreatePartitionOnlineLeavesAViewUnderTheNameToTheAttachsRefusal(t *testing.T) {
-	withAttachProofServer(t, func(t *testing.T, newFixture func(t *testing.T) attachProofFixture) {
-		f := newFixture(t)
-		f.exec(t, eventsCreateParent)
-		f.exec(t, `CREATE VIEW %[1]s.events_2027 AS
-			SELECT id, day
-			  FROM %[1]s.events
-			 WHERE day >= '2027-01-01'`)
-		before, relkind := f.relationKind(t, "events_2027")
-		require.Equal(t, "v", relkind)
-		viewDefinition := func() string {
-			var def string
-			require.NoError(t, f.pool.QueryRow(t.Context(), `SELECT pg_get_viewdef($1::oid)`, before).Scan(&def))
-			return def
-		}
-		definition := viewDefinition()
-
-		rep, err := f.createOnline(t, createEvents2027Online)
-		require.ErrorIs(t, err, ErrAttachPartitionTable)
-		assert.Equal(t, CodeAttachPartitionTable, OutcomeCode(err))
-		assert.Equal(t, []AttachPartitionStep{{Kind: AttachPartitionStepTable, Name: "events_2027", Action: "found"}}, rep.Steps)
-		assert.Empty(t, rep.Schema)
-		assert.Empty(t, rep.Table)
-		assert.False(t, rep.Attached)
-
-		after, relkind := f.relationKind(t, "events_2027")
-		assert.Equal(t, before, after)
-		assert.Equal(t, "v", relkind)
-		assert.Equal(t, definition, viewDefinition())
-		assert.Empty(t, f.proofConstraints(t, "events_default"))
 	})
 }

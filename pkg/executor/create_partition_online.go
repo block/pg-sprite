@@ -58,14 +58,15 @@ const (
 // A rerun resumes: a table of that name found standalone and empty, as a
 // run that stopped before the attach left it, is attached; one found
 // attached to the parent is reported as found. A table of that name that
-// holds rows is refused with ErrAttachPartitionTable, before anything is
-// changed: the plain statement creates a new, empty partition, and would
-// fail on a name already taken. The table must still be empty when the
-// ATTACH takes its lock, so rows a writer adds before then are refused the
-// same way. A resume takes any empty standalone table of that name whose
-// columns match the parent's by name, type, and collation, not only one a
-// stopped run made: one created by hand with other defaults, storage, or
-// column order is attached as it is.
+// holds rows, and a partitioned table of that name, are refused with
+// ErrAttachPartitionTable, before anything is changed: the plain statement
+// creates a new, empty plain partition, and would fail on a name already
+// taken. The table must still be empty and plain when the ATTACH takes its
+// lock, so rows a writer adds before then are refused the same way. A
+// resume takes any empty standalone plain table of that name whose columns
+// match the parent's by name, type, and collation, not only one a stopped
+// run made: one created by hand with other defaults, storage, or column
+// order is attached as it is.
 //
 // The refusals that depend only on the parent, a parent that is not a
 // partitioned table, a DEFAULT partition whose rows the exclusion proof cannot
@@ -139,13 +140,45 @@ func (f attachPartitionFlow) createTable(ctx context.Context) error {
 	return nil
 }
 
-// refuseTableWithRows refuses a standalone plain table that holds rows. Any
-// other relation found under the name is left to the attach, which refuses
-// what is not a standalone plain table with the parent's columns and finds
-// a table already attached to the parent.
+// refuseTableWithRows refuses a partitioned table and a standalone plain
+// table that holds rows. Any other relation found under the name is left to
+// the attach, which refuses what is not a plain or partitioned table with
+// the parent's columns and finds a table already attached to the parent.
 func refuseTableWithRows(ctx context.Context, tx pgx.Tx, found relationFacts) error {
+	if err := refusePartitionedTable(found); err != nil {
+		return err
+	}
 	if found.relkind != "r" || found.isPartition {
 		return nil
+	}
+	return requireNoRows(ctx, tx, found.schema, found.name)
+}
+
+// refusePartitionedTable refuses a partitioned table under the partition's
+// name. The CREATE makes a new, empty plain table, so a partitioned table is
+// not one it would create, and its partitions may hold rows the emptiness
+// check, which reads the table alone, does not see.
+func refusePartitionedTable(found relationFacts) error {
+	if found.relkind != "p" {
+		return nil
+	}
+	return fmt.Errorf("%w: %s is of kind %q, and the online create makes a new, empty plain table",
+		ErrAttachPartitionTable, pgx.Identifier{found.schema, found.name}.Sanitize(), found.relkind)
+}
+
+// requireCreatedTableEmpty refuses, under the ATTACH's lock, the table the
+// online create attaches when it is partitioned or holds rows: the relation
+// under the name may have changed since the create step read it.
+func requireCreatedTableEmpty(ctx context.Context, tx pgx.Tx, oid uint32) error {
+	found, ok, err := relationByOID(ctx, tx, oid)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return fmt.Errorf("%w: the table %d to attach does not exist under the ATTACH's lock", ErrAttachPartitionTable, oid)
+	}
+	if err := refusePartitionedTable(found); err != nil {
+		return err
 	}
 	return requireNoRows(ctx, tx, found.schema, found.name)
 }
