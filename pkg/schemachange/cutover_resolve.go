@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -22,6 +23,12 @@ const (
 	codeCrashShutdown        = "57P02"
 	classConnectionException = "08"
 )
+
+// connectionEndedCode reports whether a SQLSTATE says the connection ended
+// rather than answering the statement in flight.
+func connectionEndedCode(code string) bool {
+	return code == codeAdminShutdown || code == codeCrashShutdown || strings.HasPrefix(code, classConnectionException)
+}
 
 // rolledBack marks a failure whose attempt is known to have left the
 // source live.
@@ -54,7 +61,7 @@ func resolveUnknownOutcome(ctx context.Context, pool *pgxpool.Pool, ready Cutove
 		return SwappedTable{}, refuse(CauseOutcomeAmbiguous, []error{lost, err},
 			"the outcome of the cutover of %s.%s cannot be read while its attempt is still running", schema, source)
 	}
-	swapped, err := readOutcome(ctx, pool, ready.built.Proof())
+	swapped, err := readOutcome(ctx, pool, ready.built.Proof(), opts.lockTimeout()+opts.statementTimeout())
 	switch {
 	case err == nil:
 		// INV: LK-4
@@ -63,14 +70,25 @@ func resolveUnknownOutcome(ctx context.Context, pool *pgxpool.Pool, ready Cutove
 		return swapped, nil
 	case errors.Is(err, ErrNotSwapped):
 		return SwappedTable{}, rolledBack(fmt.Errorf("cutover of %s.%s rolled back when its attempt was cut short: %w", schema, source, lost))
-	default:
+	case RefusalCauseOf(err) != "":
+		// The catalog answered with a refusal of its own cause, such as a
+		// relation the build never proved bearing the source's name.
 		return SwappedTable{}, errors.Join(lost, err)
+	default:
+		// INV: LK-4
+		return SwappedTable{}, refuse(CauseOutcomeAmbiguous, []error{lost, err},
+			"the outcome of the cutover of %s.%s cannot be read from the catalog", schema, source)
 	}
 }
 
 // readOutcome reads the swap's outcome from a fresh connection, in a
-// read-only transaction that is rolled back either way.
-func readOutcome(ctx context.Context, pool *pgxpool.Pool, expected Proof) (SwappedTable, error) {
+// read-only transaction that is rolled back either way. The read runs
+// under the caller's stripped cancellation, so bound bounds it instead: a
+// server that accepts the connection and then stalls ends the read rather
+// than holding the caller.
+func readOutcome(ctx context.Context, pool *pgxpool.Pool, expected Proof, bound time.Duration) (SwappedTable, error) {
+	ctx, cancel := context.WithTimeout(ctx, bound)
+	defer cancel()
 	tx, err := pool.BeginTx(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly})
 	if err != nil {
 		return SwappedTable{}, fmt.Errorf("inspect cutover outcome for %s.%s: %w", expected.Schema, expected.SourceTable, err)
@@ -91,12 +109,16 @@ func readOutcome(ctx context.Context, pool *pgxpool.Pool, expected Proof) (Swapp
 }
 
 // outcomeUnknown reports whether a failed attempt ended without an answer
-// from the server: the connection was lost, or the context ended while a
+// from the server: its COMMIT failed without the server's rollback
+// (commitFailure), the connection was lost, or the context ended while a
 // statement was in flight. pgx answers an ended context by cancelling the
 // statement, but the cancel request travels separately from the statement
 // and may never arrive; either way the server finishes what it was doing
 // on its own, so the outcome has to be read, not inferred.
 func outcomeUnknown(err error) bool {
+	if _, ok := errors.AsType[*commitUnansweredError](err); ok {
+		return true
+	}
 	return connectionLost(err) || contextEnded(err)
 }
 
@@ -116,7 +138,7 @@ func contextEnded(err error) bool {
 // reached the server, so both are checked.
 func connectionLost(err error) bool {
 	if pgErr, ok := errors.AsType[*pgconn.PgError](err); ok {
-		return pgErr.Code == codeAdminShutdown || pgErr.Code == codeCrashShutdown || strings.HasPrefix(pgErr.Code, classConnectionException)
+		return connectionEndedCode(pgErr.Code)
 	}
 	if _, ok := errors.AsType[net.Error](err); ok {
 		return true

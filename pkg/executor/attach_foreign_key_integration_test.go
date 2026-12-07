@@ -103,7 +103,7 @@ func TestEnsureAttachForeignKeysGivesTheTableEveryForeignKeyAndTheAttachAddsNone
 		parent, table := f.parentOID(t, "payments"), f.standalone(t, "payments_2027")
 
 		var ran []string
-		results, err := ensureAttachForeignKeys(t.Context(), f.pool, parent, table, attachProofTestBudget,
+		results, err := ensureAttachForeignKeys(t.Context(), f.pool, parent, table, attachProofTestBudget, nil, 0,
 			func(_ progress.Operation, sql string) { ran = append(ran, sql) })
 		require.NoError(t, err)
 		require.Len(t, results, 2)
@@ -132,7 +132,7 @@ func TestEnsureAttachForeignKeysGivesTheTableEveryForeignKeyAndTheAttachAddsNone
 			merchantFK: {oid: results[1].constraintOID, validated: true},
 		}, before)
 
-		again, err := ensureAttachForeignKeys(t.Context(), f.pool, parent, table, attachProofTestBudget, nil)
+		again, err := ensureAttachForeignKeys(t.Context(), f.pool, parent, table, attachProofTestBudget, nil, 0, nil)
 		require.NoError(t, err)
 		for _, r := range again {
 			assert.Equal(t, leafFKFound, r.action, "a rerun finds %s's foreign key", r.parentFK)
@@ -165,7 +165,7 @@ func TestEnsureAttachForeignKeysValidatesTheTablesOwnNotValidForeignKey(t *testi
 		mine := f.tableFKs(t, "payments_2027")["my_account_fk"]
 		require.False(t, mine.validated)
 
-		results, err := ensureAttachForeignKeys(t.Context(), f.pool, parent, table, attachProofTestBudget, nil)
+		results, err := ensureAttachForeignKeys(t.Context(), f.pool, parent, table, attachProofTestBudget, nil, 0, nil)
 		require.NoError(t, err)
 		require.Len(t, results, 2)
 		assert.Equal(t, leafFKResult{action: leafFKValidated, constraint: "my_account_fk", constraintOID: mine.oid}, results[0].leafFKResult)
@@ -188,14 +188,14 @@ func TestEnsureAttachForeignKeysStopsOnAnOrphanRowAndResumes(t *testing.T) {
 		parent, table := f.parentOID(t, "payments"), f.standalone(t, "payments_2027")
 		accountFK := derivedPartitionIndexName("payments_account_fk", table.oid)
 
-		_, err := ensureAttachForeignKeys(t.Context(), f.pool, parent, table, attachProofTestBudget, nil)
+		_, err := ensureAttachForeignKeys(t.Context(), f.pool, parent, table, attachProofTestBudget, nil, 0, nil)
 		require.ErrorIs(t, err, ErrPartitionedForeignKeyViolation)
 		fks := f.tableFKs(t, "payments_2027")
 		require.Len(t, fks, 1, "the step stopped before the second foreign key")
 		assert.False(t, fks[accountFK].validated)
 
 		f.exec(t, `DELETE FROM %[1]s.payments_2027 WHERE id = 3`)
-		results, err := ensureAttachForeignKeys(t.Context(), f.pool, parent, table, attachProofTestBudget, nil)
+		results, err := ensureAttachForeignKeys(t.Context(), f.pool, parent, table, attachProofTestBudget, nil, 0, nil)
 		require.NoError(t, err)
 		require.Len(t, results, 2)
 		assert.Equal(t, leafFKValidated, results[0].action)
@@ -215,7 +215,7 @@ func TestEnsureAttachForeignKeysReturnsTheEarlierResultsWithAFailure(t *testing.
 		parent, table := f.parentOID(t, "payments"), f.standalone(t, "payments_2027")
 		accountFK := derivedPartitionIndexName("payments_account_fk", table.oid)
 
-		results, err := ensureAttachForeignKeys(t.Context(), f.pool, parent, table, attachProofTestBudget, nil)
+		results, err := ensureAttachForeignKeys(t.Context(), f.pool, parent, table, attachProofTestBudget, nil, 0, nil)
 		require.ErrorIs(t, err, ErrPartitionedForeignKeyViolation)
 		assert.ErrorContains(t, err, "payments_merchant_fk")
 		fks := f.tableFKs(t, "payments_2027")
@@ -252,7 +252,7 @@ func TestEnsureAttachForeignKeysRefusesTwoParentForeignKeysOfOneDefinition(t *te
 				paid date NOT NULL,
 				account_id bigint
 			)`)
-		_, err := ensureAttachForeignKeys(t.Context(), f.pool, f.parentOID(t, "payments"), f.standalone(t, "payments_2027"), attachProofTestBudget, nil)
+		_, err := ensureAttachForeignKeys(t.Context(), f.pool, f.parentOID(t, "payments"), f.standalone(t, "payments_2027"), attachProofTestBudget, nil, 0, nil)
 		require.ErrorIs(t, err, ErrPartitionedForeignKeyConflict)
 		assert.Empty(t, f.tableFKs(t, "payments_2027"), "nothing is added for a parent the step cannot satisfy")
 	})
@@ -290,7 +290,7 @@ func TestEnsureAttachForeignKeysRefusesBeforeBuildingAnEarlierOne(t *testing.T) 
 				ledger_id bigint,
 				ledger_region int
 			)`)
-		_, err := ensureAttachForeignKeys(t.Context(), f.pool, f.parentOID(t, "cards"), f.standalone(t, "cards_2027"), attachProofTestBudget, nil)
+		_, err := ensureAttachForeignKeys(t.Context(), f.pool, f.parentOID(t, "cards"), f.standalone(t, "cards_2027"), attachProofTestBudget, nil, 0, nil)
 		require.ErrorIs(t, err, ErrPartitionedForeignKeyReferencedTable)
 		assert.Empty(t, f.tableFKs(t, "cards_2027"), "the refused foreign key is refused before the supported one is built and validated")
 	})
@@ -334,7 +334,7 @@ func TestEnsureAttachForeignKeysGivesTheTableAnOnDeleteColumnList(t *testing.T) 
 		parent, table := f.parentOID(t, "cards"), f.standalone(t, "cards_2027")
 
 		var ran []string
-		results, err := ensureAttachForeignKeys(t.Context(), f.pool, parent, table, attachProofTestBudget,
+		results, err := ensureAttachForeignKeys(t.Context(), f.pool, parent, table, attachProofTestBudget, nil, 0,
 			func(_ progress.Operation, sql string) { ran = append(ran, sql) })
 		require.NoError(t, err)
 		require.Len(t, results, 1)
@@ -389,7 +389,7 @@ func TestEnsureAttachForeignKeysOnASubPartitionedParent(t *testing.T) {
 				paid date NOT NULL,
 				account_id bigint
 			)`)
-		results, err := ensureAttachForeignKeys(t.Context(), f.pool, f.parentOID(t, "payments_2027"), f.standalone(t, "payments_2027_low"), attachProofTestBudget, nil)
+		results, err := ensureAttachForeignKeys(t.Context(), f.pool, f.parentOID(t, "payments_2027"), f.standalone(t, "payments_2027_low"), attachProofTestBudget, nil, 0, nil)
 		require.NoError(t, err)
 		require.Len(t, results, 1, "the foreign key payments_2027 inherited from payments is one the attach gives payments_2027_low")
 		assert.Equal(t, "payments_account_fk", results[0].parentFK)
@@ -434,7 +434,7 @@ func TestEnsureAttachForeignKeysOnANotValidAndANotEnforcedParentForeignKey(t *te
 			INSERT INTO %[1]s.transfers_2027 VALUES (1, '2027-03-01', 1, 99)`)
 		parent, table := f.parentOID(t, "transfers"), f.standalone(t, "transfers_2027")
 
-		results, err := ensureAttachForeignKeys(t.Context(), f.pool, parent, table, attachProofTestBudget, nil)
+		results, err := ensureAttachForeignKeys(t.Context(), f.pool, parent, table, attachProofTestBudget, nil, 0, nil)
 		require.NoError(t, err)
 		require.Len(t, results, 1, "the NOT ENFORCED foreign key needs nothing")
 		assert.Equal(t, "transfers_from_fk", results[0].parentFK)
@@ -485,7 +485,7 @@ func TestEnsureAttachForeignKeysRefusesAForeignKeyItCannotGive(t *testing.T) {
 					account_id bigint,
 					region int
 				)`)
-			_, err := ensureAttachForeignKeys(t.Context(), f.pool, f.parentOID(t, "cards"), f.standalone(t, "cards_2027"), attachProofTestBudget, nil)
+			_, err := ensureAttachForeignKeys(t.Context(), f.pool, f.parentOID(t, "cards"), f.standalone(t, "cards_2027"), attachProofTestBudget, nil, 0, nil)
 			require.ErrorIs(t, err, ErrPartitionedForeignKeyConflict)
 			assert.Empty(t, f.tableFKs(t, "cards_2027"))
 		})
@@ -520,7 +520,7 @@ func TestEnsureAttachForeignKeysRefusesAForeignKeyItCannotGive(t *testing.T) {
 					CONSTRAINT cards_2027_account_fk FOREIGN KEY (account_id, region)
 						REFERENCES %[1]s.accounts (id, region) ON DELETE SET NULL
 				)`)
-			_, err := ensureAttachForeignKeys(t.Context(), f.pool, f.parentOID(t, "cards"), f.standalone(t, "cards_2027"), attachProofTestBudget, nil)
+			_, err := ensureAttachForeignKeys(t.Context(), f.pool, f.parentOID(t, "cards"), f.standalone(t, "cards_2027"), attachProofTestBudget, nil, 0, nil)
 			require.ErrorIs(t, err, ErrPartitionedForeignKeyConflict)
 			assert.Equal(t, []string{"cards_2027_account_fk"}, slices.Collect(maps.Keys(f.tableFKs(t, "cards_2027"))))
 		})
@@ -619,7 +619,7 @@ func TestEnsureAttachForeignKeysRefusesAForeignKeyItCannotGive(t *testing.T) {
 					REFERENCES %[1]s.accounts (id, region) ON DELETE SET NULL NOT VALID`)
 			before := f.tableFKs(t, "cards_2027")
 
-			_, err := ensureAttachForeignKeys(t.Context(), f.pool, f.parentOID(t, "cards"), f.standalone(t, "cards_2027"), attachProofTestBudget, nil)
+			_, err := ensureAttachForeignKeys(t.Context(), f.pool, f.parentOID(t, "cards"), f.standalone(t, "cards_2027"), attachProofTestBudget, nil, 0, nil)
 			require.ErrorIs(t, err, ErrPartitionedForeignKeyConflict)
 			assert.ErrorContains(t, err, "cards_2027_account_fk")
 			assert.Equal(t, before, f.tableFKs(t, "cards_2027"), "the issuer foreign key is not added before the refusal")
@@ -660,7 +660,7 @@ func TestEnsureAttachForeignKeysRefusesAForeignKeyItCannotGive(t *testing.T) {
 			require.Len(t, fks, 1, "the foreign key for ledgers_1 is read past")
 			assert.Equal(t, "ledgers", fks[0].spec.refTable)
 
-			_, err := ensureAttachForeignKeys(t.Context(), f.pool, f.parentOID(t, "entries"), f.standalone(t, "entries_2027"), attachProofTestBudget, nil)
+			_, err := ensureAttachForeignKeys(t.Context(), f.pool, f.parentOID(t, "entries"), f.standalone(t, "entries_2027"), attachProofTestBudget, nil, 0, nil)
 			require.ErrorIs(t, err, ErrPartitionedForeignKeyReferencedTable)
 			assert.ErrorContains(t, err, "entries_ledger_fk")
 			assert.Empty(t, f.tableFKs(t, "entries_2027"))
@@ -671,7 +671,7 @@ func TestEnsureAttachForeignKeysRefusesAForeignKeyItCannotGive(t *testing.T) {
 			f.exec(t, paymentsFKParent)
 			table := f.standalone(t, "payments_2027")
 			f.exec(t, attachPaymentsFK2027)
-			_, err := ensureAttachForeignKeys(t.Context(), f.pool, f.parentOID(t, "payments"), table, attachProofTestBudget, nil)
+			_, err := ensureAttachForeignKeys(t.Context(), f.pool, f.parentOID(t, "payments"), table, attachProofTestBudget, nil, 0, nil)
 			require.ErrorIs(t, err, ErrInvariantViolation)
 		})
 	})

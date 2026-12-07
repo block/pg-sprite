@@ -50,10 +50,12 @@ func (e *LockRetriesExhaustedError) Unwrap() []error {
 // live: every attempt rolled back, so the shadow is still in place and the
 // caller may retry Cutover. It wraps the failure itself — a lock exhaustion,
 // a refusal, a drain error, a statement error the server answered, or a
-// lost connection or ended context whose attempt the catalog showed rolled
-// back. A failure that does not carry it says nothing about the source:
-// an option or proof refused before any connection opened, an inspection
-// that itself failed, or an ambiguous outcome. An orchestrator decides
+// lost connection, an ended context, or a COMMIT the server did not answer
+// with a rollback whose attempt the catalog showed rolled back. A failure
+// that does not carry it says nothing about the source: an option or proof
+// refused before any connection opened, an inspection that itself failed,
+// or an outcome the cutover could not read (cutover-outcome-ambiguous). An
+// orchestrator decides
 // whether to retry with errors.Is(err, ErrCutoverRolledBack).
 var ErrCutoverRolledBack = errors.New("cutover rolled back")
 
@@ -239,8 +241,9 @@ func sleepContext(ctx context.Context, d time.Duration) error {
 // commits. The old table is left in place for DropOldTable (D9).
 //
 // A failed attempt is never assumed to have rolled back: an attempt that
-// lost its connection or whose context ended is followed to its backend's
-// exit on the server, and only then is the catalog read from a fresh
+// lost its connection, whose context ended, or whose COMMIT the server did
+// not answer with a rollback is followed to its backend's exit on the
+// server, and only then is the catalog read from a fresh
 // connection to learn which relation now bears the source name (LK-4). A
 // commit the client never heard of is reported as the success it was; a
 // name neither the source nor the shadow bears is refused rather than
@@ -291,9 +294,10 @@ func checkDrain(verified checksum.VerifiedShadow, drain DrainFunc) error {
 // outlasted the attempt's wait outside the lock queue means no lock was
 // requested and nothing ran, and a lock timeout or a deadlock is the server
 // telling this side it rolled back, so on each the loop waits out the
-// backoff and tries again. A lost connection or
-// an ended context is the failure that says nothing about the outcome, so
-// the attempt is followed to its end and the catalog asked (LK-4) before
+// backoff and tries again. A lost connection, an ended context, or a
+// COMMIT the server did not answer with a rollback says nothing about the
+// outcome, so the attempt is followed to its end and the catalog asked
+// (LK-4) before
 // anything is returned. Every other failure is a refusal or a statement
 // error the server answered, which means the transaction rolled back, and
 // the loop returns it marked as such.
