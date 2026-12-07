@@ -150,8 +150,7 @@ func dropUnfinishedPartitionedIndex(ctx context.Context, pool *pgxpool.Pool, sch
 		return BlockingIndexDrop{}, err
 	}
 
-	// Never CONCURRENTLY: PostgreSQL rejects it for a partitioned index.
-	if _, err := tx.Exec(ctx, "DROP INDEX "+ref.Sanitize()); err != nil {
+	if _, err := tx.Exec(ctx, PartitionedIndexDropSQL(schema, index)); err != nil {
 		return BlockingIndexDrop{}, acceptedBlockingStatementError(ctx, err, b)
 	}
 	if err := confirmIndexesDropped(ctx, tx, ref, oid, partitionOIDs); err != nil {

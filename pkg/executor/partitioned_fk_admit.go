@@ -62,7 +62,9 @@ func partitionedFKBuildNeeded(serverMajor int) bool {
 // target is refused with ErrPartitionedForeignKeyReferencedTable, and a tree
 // holding a foreign table (ErrForeignTablePartition) or a partition whose
 // detach has not finished (ErrPartitionDetachPending) is refused as well, and
-// so is an ON DELETE column list on PostgreSQL 14, which has none
+// so are an ON DELETE column list on PostgreSQL 14, which has none, and a
+// foreign key that names no referenced columns when the referenced table has
+// no primary key, a deferrable one, or one of another number of columns
 // (ErrPartitionedForeignKeyUnsupportedShape).
 // These are the build's own refusals, which the build returns under its
 // table lock before it gives any partition the foreign key. A desired-state
@@ -97,7 +99,7 @@ func AdmitPartitionedForeignKey(ctx context.Context, pool *pgxpool.Pool, sql str
 		if target, err = resolveTarget(ctx, q, concurrentIndexBuild{tableSchema: st.Schema(), table: st.Table()}); err != nil {
 			return err
 		}
-		if ref, err = resolveFKReference(ctx, q, spec); err != nil {
+		if _, ref, err = resolveFKTarget(ctx, q, spec); err != nil {
 			return err
 		}
 		tree, err = listPartitionTree(ctx, q, target.tableOID)

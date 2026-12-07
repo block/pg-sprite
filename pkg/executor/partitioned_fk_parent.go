@@ -42,7 +42,7 @@ type parentFKOutcome struct {
 // ErrPartitionedForeignKeyDeadlocked: the transaction it ran in is rolled
 // back, so the parent has no foreign key and a rerun adopts the partitions'.
 func (f *partitionedFKFlow) addParentFK(ctx context.Context) (bool, error) {
-	f.startStep(progress.OperationBrief, parentFKSQL(f.target, f.req.spec))
+	f.startStep(progress.OperationBrief, parentFKSQL(f.target, f.fk.spec))
 	parent := qualifiedName(f.target.schema, f.target.table)
 	var out parentFKOutcome
 	err := f.tx.run(ctx, "add the foreign key of "+parent, catalogReadPath(), true,

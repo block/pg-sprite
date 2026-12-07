@@ -1,6 +1,9 @@
 package plan
 
 import (
+	"fmt"
+
+	"github.com/block/pg-sprite/pkg/executor"
 	"github.com/block/pg-sprite/pkg/planner"
 	"github.com/block/pg-sprite/pkg/router"
 	"github.com/block/pg-sprite/pkg/schemadiff"
@@ -28,6 +31,32 @@ func RouteUnfinishedPartitionedIndexDrops(report *Report) {
 			routeToPartitionedBuild(st, planner.ExecutionUnfinishedPartitionedIndexDrop)
 		}
 	}
+}
+
+// RouteAlterUnfinishedPartitionedIndexDrop routes the one statement of an
+// alter-source report to the proven drop of an unfinished partitioned index
+// build's leftover, as RouteUnfinishedPartitionedIndexDrops routes a
+// desired-state drop: its one step becomes the statement itself with the
+// execution unfinished-partitioned-index-drop, in place of the planner's
+// DROP INDEX CONCURRENTLY, which PostgreSQL rejects for a partitioned index.
+// The caller has read, from the live catalog, that the statement is the
+// plain DROP INDEX of an invalid index of the partitioned table the report
+// targets (migrate.PlanUnfinishedPartitionedIndexDrop); the run reads it
+// again and proves no build of it is still running before it drops it. A
+// report that is not one executable, destructive, native statement of the
+// alter source is a contract violation, and nothing is routed.
+func RouteAlterUnfinishedPartitionedIndexDrop(report *Report) error {
+	if report.Source != SourceAlter || len(report.Statements) != 1 {
+		return fmt.Errorf("%w: the drop of an unfinished partitioned index build's leftover routes one alter-source statement, got %d from source %q",
+			executor.ErrInvariantViolation, len(report.Statements), report.Source)
+	}
+	st := &report.Statements[0]
+	if st.Disposition != router.DispositionExecute || st.Route != planner.RouteNative || !st.Destructive {
+		return fmt.Errorf("%w: %q is not an executable, destructive, native drop (disposition %s, route %s)",
+			executor.ErrInvariantViolation, st.SQL, st.Disposition, st.Route)
+	}
+	routeToPartitionedBuild(st, planner.ExecutionUnfinishedPartitionedIndexDrop)
+	return nil
 }
 
 // dropsUnfinishedPartitionedIndex reports whether st is an executable native
