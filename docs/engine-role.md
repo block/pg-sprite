@@ -296,7 +296,9 @@ ALTER ROLE pgsprite_engine WITH REPLICATION;       -- self-managed
 --                                 (one in use at a time; the second is headroom)
 ```
 
-The contract covers the target table's own access. A `FOREIGN KEY` that references a
+The contract covers the target table's own access. An online `ATTACH PARTITION` has two
+targets: the partitioned table and the table it attaches, and the preflight checks the
+index-build tier (membership in the owner, `CREATE` on the schema) on both. A `FOREIGN KEY` that references a
 table owned by a *different* role additionally needs `REFERENCES` on the referenced
 table (`GRANT REFERENCES ON <referenced> TO <owning role>`), which the preflight does
 not check — where every table shares one owning role, the owner already holds it.

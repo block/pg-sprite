@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/block/pg-sprite/pkg/dbconn"
@@ -49,7 +50,7 @@ func onlineAttach(ctx context.Context, pool *pgxpool.Pool, st statement.Statemen
 		return verdict.Verdict{}, err
 	}
 	logger.Debug("privilege preflight passed", "role", priv.Role(), "owner", priv.Owner(), "tier", preflight.TierIndexBuild.String())
-	v, refused, err := attachedTablePrivilegeRefusal(ctx, pool, st)
+	v, refused, err := attachedTablePrivilegeRefusal(ctx, pool, st, logger)
 	if err != nil {
 		return verdict.Verdict{}, err
 	}
@@ -103,18 +104,31 @@ func onlineAttach(ctx context.Context, pool *pgxpool.Pool, st statement.Statemen
 // lets only a member of that table's owner add the attach's proof CHECK,
 // build the parent's indexes on it, and attach it, and an index build needs
 // CREATE on the table's schema too. Without this check the run would stop
-// at its first step on the server's permission error. A table that does
-// not resolve, or is not a table, is left to the attach, which refuses it
-// as the table it cannot take.
-func attachedTablePrivilegeRefusal(ctx context.Context, pool *pgxpool.Pool, st statement.Statement) (verdict.Verdict, bool, error) {
+// at its first step on the server's permission error. An unqualified table
+// name is resolved as the attach resolves it, on the parent's schema and
+// then public, so the check reads the table the attach will change. A table
+// that does not resolve, or is not a table, is left to the attach, which
+// refuses it as the table it cannot take. The check reads the catalog
+// before the attach takes its locks: an owner or grant that changes in
+// between ends the run on the server's permission error, a failed verdict.
+func attachedTablePrivilegeRefusal(ctx context.Context, pool *pgxpool.Pool, st statement.Statement, logger *slog.Logger) (verdict.Verdict, bool, error) {
 	attach, ok, err := statement.AttachedPartition(st.SQL())
 	if err != nil {
 		return verdict.Verdict{}, false, fmt.Errorf("parse the attach on %s: %w", qualified(st), err)
 	}
 	if !ok {
+		return verdict.Verdict{}, false, fmt.Errorf("%w: the online attach was handed %q, which is not an ATTACH PARTITION",
+			executor.ErrInvariantViolation, st.SQL())
+	}
+	schema, found, err := attachedTableSchema(ctx, pool, st.Schema(), attach)
+	if err != nil {
+		return verdict.Verdict{}, false, err
+	}
+	if !found {
+		logger.Debug("table to attach does not resolve; the attach refuses it", "table", attachedTableName(attach))
 		return verdict.Verdict{}, false, nil
 	}
-	_, err = preflight.CheckPrivileges(ctx, pool, attach.Schema, attach.Name,
+	_, err = preflight.CheckPrivileges(ctx, pool, schema, attach.Name,
 		preflight.Requirement{Tier: preflight.TierIndexBuild})
 	if privErr, ok := errors.AsType[*preflight.PrivilegeError](err); ok {
 		v := privilegeVerdict(st, privErr, false)
@@ -122,15 +136,55 @@ func attachedTablePrivilegeRefusal(ctx context.Context, pool *pgxpool.Pool, st s
 		return v, true, nil
 	}
 	if errors.Is(err, preflight.ErrTableNotFound) {
+		logger.Debug("table to attach does not resolve; the attach refuses it", "schema", schema, "table", attach.Name)
 		return verdict.Verdict{}, false, nil
 	}
 	if errors.Is(err, preflight.ErrNotTable) {
+		logger.Debug("table to attach is not a table; the attach refuses it", "schema", schema, "table", attach.Name)
 		return verdict.Verdict{}, false, nil
 	}
 	if err != nil {
 		return verdict.Verdict{}, false, fmt.Errorf("verify access to the table %s attaches: %w", qualified(st), err)
 	}
+	logger.Debug("privilege preflight passed on the table to attach", "schema", schema, "table", attach.Name,
+		"tier", preflight.TierIndexBuild.String())
 	return verdict.Verdict{}, false, nil
+}
+
+// attachedTableSchema returns the schema of the table the ATTACH names: the
+// schema it spells, or, for an unqualified name, the schema the name
+// resolves to under the search_path the attach resolves it under, the
+// parent's schema then public. found is false when an unqualified name
+// resolves to nothing there.
+func attachedTableSchema(ctx context.Context, pool *pgxpool.Pool, parentSchema string, attach statement.AttachPartition) (string, bool, error) {
+	if attach.Schema != "" {
+		return attach.Schema, true, nil
+	}
+	name := pgx.Identifier{attach.Name}.Sanitize()
+	tx, err := pool.BeginTx(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly})
+	if err != nil {
+		return "", false, fmt.Errorf("begin the read of the table to attach %s: %w", name, err)
+	}
+	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
+	if _, err := tx.Exec(ctx, dbconn.LocalSearchPath(executor.AttemptSearchPath(parentSchema, nil)...)); err != nil {
+		return "", false, fmt.Errorf("set the search_path to resolve the table to attach %s: %w", name, err)
+	}
+	// INV: CO-9 — pg_catalog-qualified, so only to_regclass reads the
+	// scoped search_path, exactly as the attach's own resolution does.
+	const q = `
+		SELECT n.nspname
+		FROM pg_catalog.pg_class c
+		JOIN pg_catalog.pg_namespace n ON n.oid OPERATOR(pg_catalog.=) c.relnamespace
+		WHERE c.oid OPERATOR(pg_catalog.=) pg_catalog.to_regclass($1)`
+	var schema string
+	err = tx.QueryRow(ctx, q, name).Scan(&schema)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, fmt.Errorf("resolve the table to attach %s: %w", name, err)
+	}
+	return schema, true, nil
 }
 
 // attachedTableName is the table an ATTACH names, as the statement spells it.
