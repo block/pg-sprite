@@ -211,10 +211,19 @@ func grantOnSchema(t *testing.T, pool *pgxpool.Pool, privileges, schema, role st
 }
 
 // ownParent gives role the orders table and its partitions, and drops them
-// when the test ends, so the role can be dropped.
+// when the test ends, so the role can be dropped. The session is granted
+// membership in role first: from PostgreSQL 16 a session that is not
+// superuser, such as Supabase's admin role, must be able to SET ROLE to a
+// table's new owner, and a role it created without being superuser it
+// holds only with ADMIN. The grantee is named, not written CURRENT_USER:
+// Supabase's utility hook crashes the backend on a GRANT to CURRENT_USER.
 func ownParent(t *testing.T, pool *pgxpool.Pool, schema, role string) {
 	t.Helper()
-	_, err := pool.Exec(t.Context(), fmt.Sprintf(`
+	var session string
+	require.NoError(t, pool.QueryRow(t.Context(), "SELECT current_user").Scan(&session))
+	_, err := pool.Exec(t.Context(), fmt.Sprintf("GRANT %s TO %s", pgx.Identifier{role}.Sanitize(), pgx.Identifier{session}.Sanitize()))
+	require.NoError(t, err)
+	_, err = pool.Exec(t.Context(), fmt.Sprintf(`
 		ALTER TABLE %[1]s.orders OWNER TO %[2]s;
 		ALTER TABLE %[1]s.orders_2026 OWNER TO %[2]s`, schema, pgx.Identifier{role}.Sanitize()))
 	require.NoError(t, err)
