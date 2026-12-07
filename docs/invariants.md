@@ -966,17 +966,21 @@ observer's context and under its own deadline, set above `pkg/dbconn`'s default
 `statement_timeout` so a slow read ends server-side with the session intact, because a context
 that ends mid-query closes the connection; `Tracker.CancelBuild` signals the same way.
 The online attach's index step hands the run's tracker to each concurrent build it starts, the
-plain index builds of `pkg/executor/attach_index.go` and the key builds of the leaf key step it
-reuses (`ensureLeafKeyExcept`), so a host driving `AttachPartitionOnlineAsStep` reads the build's
+plain index builds of `pkg/executor/attach_index.go`, the key builds of the leaf key step it
+reuses (`ensureLeafKeyExcept`), and, on a partitioned table to attach, the partitioned index build,
+which reports every partition's statements as the run's step and adds no steps to its total, so a
+host driving `AttachPartitionOnlineAsStep` reads the build's
 progress and stops it with `Tracker.CancelBuild`; the stopped run fails with the build's invalid
 index, which a rerun removes under proof and builds again
 (`TestAttachPartitionOnlineReportsAndCancelsAPlainIndexBuildOnTheTracker`,
-`TestAttachPartitionOnlineReportsAndCancelsAKeyIndexBuildOnTheTracker`).
+`TestAttachPartitionOnlineReportsAndCancelsAKeyIndexBuildOnTheTracker`,
+`TestEnsureAttachIndexesReportsAPartitionedBuildAsTheRunsStep`).
 *Enforced:* `pkg/progress` (`Tracker.Progress`, `progressReadTimeout`;
 `TestProgressRunsTheBuildReadDetachedFromTheObserver`,
 `TestProgressBuildReadDeadlineOutlastsTheServerStatementTimeout`, and
 `TestProgressReadCancelledMidQueryLeavesTheVerdictSessionUsable` in `pkg/executor`);
-`pkg/executor/attach_index.go` (`ensureAttachPlainIndex`) and `pkg/executor/partitioned_key_leaf.go`
+`pkg/executor/attach_index.go` (`ensureAttachPlainIndex`), `pkg/executor/attach_index_partitioned.go`
+(`ensureAttachPartitionedIndex`), and `pkg/executor/partitioned_key_leaf.go`
 (`buildLeafKeyIndex`) hand the online attach's tracker to its concurrent builds;
 `pkg/executor` `BuildPartitionedIndex` runs every step except a partition's concurrent build in
 its own transaction and refuses the step when the session's `lock_timeout` or `statement_timeout`
@@ -989,7 +993,10 @@ statements, from the attach through its read-back and commit
 The step first locks the partition `SHARE UPDATE EXCLUSIVE`, which `lock_timeout` bounds the
 same way and which also waits behind `VACUUM`, `ANALYZE`, and index builds on that partition.
 The leaf step of an online partitioned `PRIMARY KEY` or `UNIQUE` (`ensureLeafKey`, unexported,
-also reached through the attach index step in `pkg/executor/attach_index.go` for a table to attach)
+also reached through the attach index step in `pkg/executor/attach_index.go` for a plain table to
+attach, and through the whole partitioned key build for a partitioned one, whose own
+`ADD CONSTRAINT` then holds `ACCESS EXCLUSIVE` on the table and every leaf for one brief transaction
+that builds nothing: `TestEnsureAttachIndexesGivesAPartitionedTableThePrimaryKey`)
 takes `ACCESS EXCLUSIVE` on one leaf only for `ADD CONSTRAINT ... USING INDEX` on an index already
 built concurrently, in a brief transaction under both bounds. A primary key over a column the leaf
 allows to be NULL, or whose not-null constraint is `NOT VALID` on PostgreSQL 18, would make that
@@ -1033,6 +1040,12 @@ on the leaf and `ROW SHARE` on the referenced table under the caller's `Validate
 `FOREIGN KEY` the server cancels to break a deadlock rolls back as
 `partitioned-foreign-key-deadlocked`, and a rerun resumes at that leaf
 (`TestAddPartitionedForeignKeyLeafStepDeadlock`).
+The online attach's foreign key step runs the same leaf step on a table to attach; on a partitioned
+one from PostgreSQL 18 its `ADD` recurses and holds `SHARE ROW EXCLUSIVE` on every partition of the
+table for the brief transaction, and its one `VALIDATE` scans every partition under one
+`ValidateBudget.Overall`. Before 18 it runs the partitioned foreign key build below on the table
+instead, which reports every statement to the run's tracker as the run's step
+(`TestEnsureAttachForeignKeysReportsAPartitionedBuildAsTheRunsStep`).
 The online partitioned `FOREIGN KEY` (`AddPartitionedForeignKey`) takes `SHARE ROW EXCLUSIVE` on
 one leaf and then on the referenced table only for the leaf's `ADD FOREIGN KEY ... NOT VALID`, in a
 brief transaction under both bounds; the leaf's `VALIDATE CONSTRAINT` scans under `SHARE UPDATE
@@ -1121,7 +1134,11 @@ did or didn't commit. PostgreSQL's transactional DDL makes the swap itself atomi
 *client's knowledge* of the outcome is not. Retries of the cutover must be written against this
 ambiguity. *Enforced:* `pkg/schemachange.Cutover` — a swap attempt that ends in a lost connection
 (the server's `admin_shutdown`/`crash_shutdown`, a connection-exception SQLSTATE, a network
-error, an EOF, or a connection pgx reports as closed) or in the caller's context ending is never
+error, an EOF, or a connection pgx reports as closed), in a `COMMIT` the server did not answer
+with a rollback (anything but `pgx.ErrTxCommitRollback` or a server error of severity `ERROR`
+outside those connection codes and `statement_completion_unknown`, so a session-ending `FATAL`
+and an error shape the list above does not know are unknown at `COMMIT`), or in
+the caller's context ending is never
 retried or reported until the outcome is known: the attempt's backend, which may still be
 deciding inside `COMMIT`, is first followed to its exit under a context the caller's
 cancellation no longer governs, bounded by the
@@ -1137,13 +1154,20 @@ the source name: the shadow's OID is reported as the committed swap it was, its 
 re-derived from what
 the swap left behind, the source's OID as a rollback carrying the connection error, and any
 other state — no relation, or one the build never proved — is refused as
-`cutover-outcome-ambiguous`. The resume path honours the same rule from the other side: a
+`cutover-outcome-ambiguous`. The lost-attempt path's read is bounded by the same
+`lock_timeout` plus `statement_timeout`, and a read that fails or reaches that bound is refused
+as `cutover-outcome-ambiguous` too, never as a rollback
+(`TestResolveUnknownOutcomeRefusesACatalogReadThatFailed`,
+`TestReadOutcomeEndsWhenTheServerStopsAnswering`). The resume path honours the same rule from the other side: a
 checkpoint row in `cutover` is refused by `InspectResume` and `Reconciler.Reconcile` as
 `resume-row-cutover` before any slot is touched, since only `InspectSwapped` can say which
 table bears the source name, and a reconcile that dropped the slot or recopied the shadow
 behind a committed swap would be acting on a live table; the `Runner` writes the row
 to `cutover` before it calls `Cutover`, and on resume hands a `cutover` row to `InspectSwapped`
-first, continuing at `DropOldTable` on a committed swap and back through verify and gate on
+first, continuing at `DropOldTable` on a committed swap (a live run's, with its slot gone, its
+publication left, or its slot standing: `TestRunFinishesALiveRunsCommittedSwapWithoutDecoding`,
+`TestRunFinishesALiveRunsCommittedSwapWhosePublicationOutlivedIt`,
+`TestRunFinishesALiveRunsCommittedSwapWhoseSlotOutlivedIt`) and back through verify and gate on
 `ErrNotSwapped` — a live run writes such a row back to `catching_up` before it reads its slot,
 so the resume inspection never meets a `cutover` row whose swap is known to have rolled back.
 A restart (`RunOptions.Restart`) or a discard (`Runner.Discard`) answers a `cutover` row the
@@ -1614,7 +1638,7 @@ to the same rule (`goneRowProof`) and drops it, or one no row names, only throug
 publication `DROP TABLE` left publishing no table as the engine's (`TestRunnerDiscardGone*`,
 `TestReapOrphanSlotsRefusesAPublicationThatPublishesNoTable`); the slot
 is dropped once the swap has committed, before the old table is settled, and a run resumed on
-a swapped row drops the slot it left too). Each runner refuses the other kind's row as
+a swapped row drops the slot it left too, `TestRunFinishesALiveRunsCommittedSwapWhoseSlotOutlivedIt`). Each runner refuses the other kind's row as
 `resume-mode-mismatch`, an `environmental` refusal that writes nothing: a quiesced target's
 run never creates a slot and refuses a row naming a slot and publication, since a run without
 the slot would leave it behind as nobody's; a decoding target's run refuses a row that names
@@ -1828,7 +1852,10 @@ starts over; a resume of a `cutover` row whose swap the catalog shows committed 
 WAL, and `MeasureResumeHeld` reports it as `SwapCommitted`, while a `cutover` row whose swap
 did not commit is measured as any resume, pinned by
 `TestCheckCopySwapAdmitsFinishingACommittedSwapOnATightVolume` and
-`TestCheckCopySwapStillAsksACutoverRowWhoseSwapDidNotCommitForTheCopy`; the target that
+`TestCheckCopySwapStillAsksACutoverRowWhoseSwapDidNotCommitForTheCopy`, a swap outcome read that
+fails returned rather than read as not committed by
+`TestCheckCopySwapReturnsASwapOutcomeReadThatFails`, and a row whose proof does not decode asked
+for the copy by `TestCheckCopySwapDoesNotAdmitARowWhoseProofDoesNotDecodeAsFinishingASwap`; the target that
 admission mints reports `FinishesCommittedSwap`, and a `Runner` that finds a row asking for
 more under its lock refuses it as `finish-admission-stale` before it writes, pinned by
 `TestRunRefusesAFinishOnlyTargetOnceTheRowIsDone` and
@@ -1936,9 +1963,19 @@ detach pending, before it builds, and in the constraint's transaction locks the 
 identity and names them (`TestEnsureLeafKeyRefusals`'s detach, drop, and detach-pending cases,
 `TestEnsureLeafKeyConstraintStepHoldsTheLeafInTheTree`); the attach index step
 (`pkg/executor/attach_index.go`, unexported) proves, before its builds and again after, that the
-parent is still a partitioned table and the table to attach still that plain table, a partition or
-inheritance child of nothing (`standaloneNodeSQL` through `proveNodeIn`;
-`TestEnsureAttachIndexesRefusesATableOrParentItDoesNotTake`). `AddPartitionedKey` admits only a named
+parent is still a partitioned table and the table to attach still that table, of the kind it was
+resolved as (plain or partitioned), a partition or inheritance child of nothing
+(`standaloneNodeSQL` through `proveNodeIn`;
+`TestEnsureAttachIndexesRefusesATableOrParentItDoesNotTake`); the partitioned index build and the partitioned key build it runs
+on a partitioned table to attach each refuse, as an invariant violation, a name that resolves to any
+table but the one the step proved (`TestRunPartitionedIndexRefusesATableRenamedIntoTheResolvedOnesName`,
+`TestRunPartitionedKeyRefusesATableRenamedIntoTheResolvedOnesName`);
+the attach foreign key step
+(`pkg/executor/attach_foreign_key.go` and `attach_foreign_key_partitioned.go`, unexported) proves
+the same before and after each foreign key, and the partitioned foreign key build it runs on a
+partitioned table to attach before PostgreSQL 18 refuses, as an invariant violation, a table or a
+referenced table whose name resolves to any relation but the one the step proved
+(`TestRunPartitionedFKRefusesATableOrReferencedTableRenamedIntoPlace`). `AddPartitionedKey` admits only a named
 `ADD PRIMARY KEY` or `ADD UNIQUE` on the preflighted partitioned table and renders the parent's
 statement from the admitted kind, name, and columns alone; it refuses a tree holding a partition
 with its detach pending before any leaf step, since a key given to a partition leaving the tree
