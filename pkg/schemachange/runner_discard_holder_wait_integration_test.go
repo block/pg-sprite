@@ -220,8 +220,9 @@ func TestRunnerDiscardTakesTheFenceOffOnceAReaderLeavesWithinTheWait(t *testing.
 // concurrent index build does, is neither, so the wait finds orders free
 // and the fence removal requests ACCESS EXCLUSIVE, which that session
 // blocks. The request gives way at the discard's one-second lock timeout
-// with the server's lock-timeout error, not a hang and not the
-// lingering-holder stop, and the fence and the row stand. Once the session
+// with the server's lock-timeout error, typed as the lock budget's stop,
+// not a hang and not the lingering-holder stop, and the fence and the row
+// stand. Once the session
 // has gone, a second discard takes the fence off and deletes the row.
 func TestRunnerDiscardGivesWayToAHolderTheWaitDoesNotCover(t *testing.T) {
 	f := newRunnerFixture(t)
@@ -240,6 +241,11 @@ func TestRunnerDiscardGivesWayToAHolderTheWaitDoesNotCover(t *testing.T) {
 	var pgErr *pgconn.PgError
 	require.ErrorAs(t, err, &pgErr, "the fence's lock request met the maintenance lock: %v", err)
 	assert.Equal(t, "55P03", pgErr.Code)
+	var budget *executor.BudgetError
+	require.ErrorAs(t, err, &budget, "the server's lock timeout carries the lock budget's typed stop")
+	assert.Equal(t, executor.CauseLock, budget.Cause)
+	assert.Equal(t, lockTimeout, budget.Budget, "the budget named is the discard's lock timeout")
+	assert.Equal(t, executor.CodeBudgetLockExceeded, executor.OutcomeCode(err))
 	assert.False(t, errors.As(err, new(*executor.LingeringHolderError)), "the wait does not watch a SHARE UPDATE EXCLUSIVE holder")
 	assert.Less(t, elapsed, dbconn.DefaultLockTimeout, "the request gave way at the discard's lock timeout")
 	assert.Equal(t, leftoverState{Fence: true, Row: true}, readLeftovers(t, f.pool, shape),

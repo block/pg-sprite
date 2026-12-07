@@ -31,7 +31,8 @@ type RunOptions struct {
 	// Shadow bounds the shadow build, inspection, cutover gate, the
 	// shadow's ANALYZE before the swap, swapped table inspection, and old
 	// table drop, and Discard's shadow drop and write fence removal, and
-	// DiscardGone's shadow drop.
+	// DiscardGone's shadow drop. NewRunner refuses a LockTimeout not
+	// shorter than the StatementTimeout it runs beside.
 	Shadow Options
 	// Copier bounds the copy.
 	Copier copier.Options

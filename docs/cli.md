@@ -1120,20 +1120,21 @@ nothing while it waits, so it can pause for up to `--lock-timeout` before it
 reports. The wait does not cover a session holding a stronger lock, such as a
 `VACUUM` or a concurrent index build, or a reader that arrives after its last
 look: the fence's lock request then waits behind that session for up to
-`--lock-timeout` and the discard stops with the server's lock-timeout error
+`--lock-timeout` and the discard stops on the server's lock-timeout error
 (SQLSTATE `55P03`), the fence and the row standing. A reader or writer that
 outlasts the wait stops the discard before the lock is requested, with the
-fence and the row still standing: `stopped` with exit 1, `cause` empty, and
-the session named in `detail`; a library caller reads the same stop as
-`budget-lock-exceeded` through `executor.OutcomeCode`. The first such stop
-drops the shadow before it waits; a second one, while the same reader still
-holds the table, finds no shadow, drops nothing, and leaves the fence and the
-row as they were. Dropping the shadow locks only the
-shadow, which no application reads, so it requests its lock at once; a session
-still reading the shadow past the budget stops the discard with the server's
-lock-timeout error (SQLSTATE `55P03`) in a plain error with no report, since
-nothing was dropped. Either way, run `discard` again once the long reader has
-finished.
+fence and the row still standing, and the session named in `detail`. Every
+such stop has `cause` `budget-lock-exceeded`, the code `migrate` reports for
+a lock wait that ran out, and a library caller reads the same code through
+`executor.OutcomeCode`: `stopped` with exit 1 when the discard dropped the
+shadow before it, and `refused` with exit 2 when it had dropped nothing. The
+first stop at the fence drops the shadow before it waits; a second one,
+while the same reader still holds the table, finds no shadow, drops nothing,
+and is refused. Dropping the shadow locks only the shadow, which no
+application reads, so it requests its lock at once; a session still reading
+the shadow past the budget stops the discard before anything was dropped,
+so it is refused the same way. Either way, run `discard` again once the long
+reader has finished.
 
 It is refused, with exit 2 and nothing dropped, when:
 
@@ -1148,6 +1149,9 @@ It is refused, with exit 2 and nothing dropped, when:
   directly, or grant it `pg_read_all_stats`, which also lets it read every
   session's query text and statistics across the cluster, and run `discard`
   again;
+- a session held the shadow or the table past `--lock-timeout` before
+  anything was dropped (`budget-lock-exceeded`), as above: run `discard`
+  again once it has finished;
 - the run's swap already committed (`restart-swap-committed`): the change is
   live, so run the same `migrate` command again to finish it;
 - the change completed (`resume-row-terminal`);

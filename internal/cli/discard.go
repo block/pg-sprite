@@ -70,6 +70,11 @@ const (
 	// since dropped is borne by a relation, one that is not a table or a
 	// table made after the name was read.
 	discardCauseRelationExists = "relation-exists"
+	// discardCauseLockBudget: a drop waited out --lock-timeout, the shadow
+	// drop for a session reading the shadow, or the fence removal for a
+	// reader or writer of the table. It is the code migrate's verdict
+	// carries for a lock wait that ran out.
+	discardCauseLockBudget = string(executor.CodeBudgetLockExceeded)
 )
 
 // errDiscardTableAmbiguous reports a SCHEMA.TABLE name that names a table
@@ -395,9 +400,9 @@ func discardPreflightRefusal(err error) (string, bool) {
 // stands for. A shadow refusal carries its own cause; a lock another
 // session holds, a lock session that cannot read its own start, a held
 // unrecorded slot, a slot the role may not drop, an owner that cannot
-// reach the shadow it would drop, and a relation made under
-// the name of a table since dropped are refusals of their own. Anything
-// else is not a refusal.
+// reach the shadow it would drop, a relation made under the name of a
+// table since dropped, and a drop that waited out its lock timeout are
+// refusals of their own. Anything else is not a refusal.
 func discardRefusal(err error) (string, bool) {
 	if cause := schemachange.RefusalCauseOf(err); cause != "" {
 		return string(cause), true
@@ -419,6 +424,9 @@ func discardRefusal(err error) (string, bool) {
 	}
 	if errors.Is(err, preflight.ErrRelationExists) {
 		return discardCauseRelationExists, true
+	}
+	if executor.OutcomeCode(err) == executor.CodeBudgetLockExceeded {
+		return discardCauseLockBudget, true
 	}
 	return "", false
 }

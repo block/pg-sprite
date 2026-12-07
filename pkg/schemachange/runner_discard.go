@@ -6,11 +6,13 @@ import (
 	"fmt"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/block/pg-sprite/pkg/checkpoint"
 	"github.com/block/pg-sprite/pkg/dbconn"
 	"github.com/block/pg-sprite/pkg/decode"
+	"github.com/block/pg-sprite/pkg/executor"
 	"github.com/block/pg-sprite/pkg/preflight"
 )
 
@@ -107,8 +109,11 @@ func (d Discarded) Nothing() bool {
 // and the row stand. The shadow drop locks the shadow alone, which no
 // application reads, so it requests its lock at once, and a session
 // holding the shadow past the lock timeout stops the discard with the
-// server's lock_timeout error (SQLSTATE 55P03) and nothing dropped. Either
-// way a second Discard finishes the job once the holder is gone.
+// server's lock_timeout error (SQLSTATE 55P03) and nothing dropped. A drop
+// whose request waits out the lock timeout, the shadow's or the fence's,
+// returns that server error beside an *executor.BudgetError on the lock,
+// whose code is budget-lock-exceeded too. Either way a second Discard
+// finishes the job once the holder is gone.
 //
 // A slot is dropped over a replication connection, so a discard that
 // finds one refuses a shape whose privilege proof did not verify
@@ -171,9 +176,24 @@ func (r *Runner) underDiscardLock(ctx context.Context, schema, table string, dis
 	}()
 	discarded, err = discard(lock)
 	if err != nil {
-		return discarded, lockLossCause(lock, fmt.Errorf("discard %s.%s: %w", schema, table, err))
+		return discarded, lockLossCause(lock, r.lockBudgetStop(fmt.Errorf("discard %s.%s: %w", schema, table, err)))
 	}
 	return discarded, nil
+}
+
+// lockBudgetStop gives a discard whose drop waited out RunOptions.Shadow's
+// lock timeout (the server's lock_timeout error, SQLSTATE 55P03) the typed
+// answer a native step's lock wait gets: an *executor.BudgetError on the
+// lock, whose code (executor.OutcomeCode) is budget-lock-exceeded, the code
+// the fence removal's lingering-holder stop already reports. The server's
+// error stays reachable beside it. Any other error is returned as it is.
+func (r *Runner) lockBudgetStop(err error) error {
+	pgErr, ok := errors.AsType[*pgconn.PgError](err)
+	if !ok || pgErr.Code != codeLockNotAvailable {
+		return err
+	}
+	budget := &executor.BudgetError{Cause: executor.CauseLock, Budget: r.opts.Shadow.lockTimeout(), Attempts: 1}
+	return fmt.Errorf("%w: %w", err, budget)
 }
 
 // ErrLockReleaseFailed reports a Runner.Discard that completed — everything
