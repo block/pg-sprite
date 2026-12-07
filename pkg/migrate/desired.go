@@ -143,6 +143,11 @@ type DesiredResult struct {
 	// causes a preview found, each marked Advisory, as a live run's
 	// verdict lists them. Empty for every other result.
 	Causes []verdict.RefusalCause `json:"causes,omitempty"`
+	// PartitionedIndexes is set on a result refused with cause
+	// partitioned-index-rebuild and names the partitioned indexes the
+	// plan's retypes would rebuild, as the statement verdict's field of the
+	// same name does. Empty for every other result.
+	PartitionedIndexes []preflight.PartitionedIndex `json:"partitioned_indexes,omitempty"`
 	// Detail is the human explanation: why refused, what committed, or
 	// that there was nothing to do.
 	Detail string `json:"detail,omitempty"`
@@ -1046,6 +1051,7 @@ func (r DesiredResult) refusedAtExecution(v verdict.Verdict, i, n int) (DesiredR
 			executor.ErrInvariantViolation, i+1, err)
 	}
 	r.Causes = v.Causes
+	r.PartitionedIndexes = v.PartitionedIndexes
 	return r.refused(ref, committedPrefixDetail(i, n, "was refused at execution time")), nil
 }
 

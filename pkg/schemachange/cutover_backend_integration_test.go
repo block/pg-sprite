@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgproto3"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -22,13 +23,17 @@ import (
 // unreachableConn models a client that stops hearing from the server: once
 // lose is set, a CancelRequest never reaches the server and, with
 // eofOnCommit, the COMMIT it forwards is answered with EOF on the client
-// side. The backend that received the COMMIT keeps running, as it does
-// behind a dropped link.
+// side. With commitReply, the client reads those protocol bytes instead,
+// as a pooler or proxy would send in place of the server's answer, and EOF
+// after them. The backend that received the COMMIT keeps running, as it
+// does behind a dropped link.
 type unreachableConn struct {
 	net.Conn
 	lose        *atomic.Bool
 	eofOnCommit bool
+	commitReply []byte
 	sent        atomic.Bool
+	replied     atomic.Bool
 }
 
 // cancelRequestCode is the protocol code of a CancelRequest message, which
@@ -44,14 +49,25 @@ func (c *unreachableConn) Write(b []byte) (int, error) {
 		return len(b), nil
 	}
 	n, err := c.Conn.Write(b)
-	if c.lose.Load() && c.eofOnCommit && isSimpleQuery(b, "commit") {
+	if c.lose.Load() && c.cutsCommit() && isSimpleQuery(b, "commit") {
 		c.sent.Store(true)
 	}
 	return n, err
 }
 
+// cutsCommit reports whether the server's answer to COMMIT never reaches
+// the client.
+func (c *unreachableConn) cutsCommit() bool {
+	return c.eofOnCommit || c.commitReply != nil
+}
+
 func (c *unreachableConn) Read(b []byte) (int, error) {
 	if c.sent.Load() {
+		// pgx reads into a buffer far larger than one ErrorResponse and
+		// ReadyForQuery, so the reply goes out in one read.
+		if c.commitReply != nil && c.replied.CompareAndSwap(false, true) {
+			return copy(b, c.commitReply), nil
+		}
 		return 0, io.EOF
 	}
 	return c.Conn.Read(b)
@@ -70,6 +86,25 @@ func isSimpleQuery(b []byte, sql string) bool {
 // hearing from it once lose is set.
 func (f shadowFixture) unreachablePool(t *testing.T, lose *atomic.Bool, eofOnCommit bool) *pgxpool.Pool {
 	t.Helper()
+	return f.wrappedPool(t, func(c net.Conn) net.Conn {
+		return &unreachableConn{Conn: c, lose: lose, eofOnCommit: eofOnCommit}
+	})
+}
+
+// commitReplacingPool is a pool on the fixture's server whose connections,
+// once lose is set, forward COMMIT to the server but answer the client
+// with reply in place of the server's answer.
+func (f shadowFixture) commitReplacingPool(t *testing.T, lose *atomic.Bool, reply []byte) *pgxpool.Pool {
+	t.Helper()
+	return f.wrappedPool(t, func(c net.Conn) net.Conn {
+		return &unreachableConn{Conn: c, lose: lose, commitReply: reply}
+	})
+}
+
+// wrappedPool is a pool on the fixture's server, each of whose connections
+// is the one wrap returns around the dialed connection.
+func (f shadowFixture) wrappedPool(t *testing.T, wrap func(net.Conn) net.Conn) *pgxpool.Pool {
+	t.Helper()
 	pc, err := pgxpool.ParseConfig(f.cfg.URL)
 	require.NoError(t, err)
 	dialer := &net.Dialer{}
@@ -78,7 +113,7 @@ func (f shadowFixture) unreachablePool(t *testing.T, lose *atomic.Bool, eofOnCom
 		if err != nil {
 			return nil, err
 		}
-		return &unreachableConn{Conn: c, lose: lose, eofOnCommit: eofOnCommit}, nil
+		return wrap(c), nil
 	}
 	pool, err := pgxpool.NewWithConfig(t.Context(), pc)
 	require.NoError(t, err)
@@ -176,6 +211,62 @@ func TestCutoverReportsACommitTheClientNeverHeardOf(t *testing.T) {
 	assert.Equal(t, 1, swapped.Attempts())
 	assert.Equal(t, s.built.IdentityColumns(), swapped.IdentityColumns(), "the identities were read back from the live table")
 	assert.Equal(t, f.schema+".tickets_id_seq", f.serialSequence(t, "tickets", "id"))
+}
+
+// A pooler or proxy may answer a COMMIT it forwarded with an error of its
+// own, one that names no lost connection: a FATAL that ends the session, or
+// statement_completion_unknown. Neither is the server's rollback. The server
+// committed the swap, so the cutover reads the catalog instead of calling
+// the swap rolled back, and reports it as the success it was (LK-4).
+func TestCutoverReportsACommitAnsweredWithAnErrorThatIsNoRollback(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		severity string
+		code     string
+	}{
+		{name: "a FATAL that ends the session", severity: "FATAL", code: "XX000"},
+		{name: "statement_completion_unknown", severity: "ERROR", code: "40003"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newShadowFixture(t)
+			f.createOrders(t)
+			write := f.slowCommit(t, time.Second)
+			s := f.stage(t, "orders", `ALTER TABLE %s.orders DROP COLUMN note`)
+			ready, err := f.gate(t, s)
+			require.NoError(t, err)
+			var lose atomic.Bool
+			pool := f.commitReplacingPool(t, &lose, proxyCommitError(t, tc.severity, tc.code))
+
+			drain := func(ctx context.Context, tx pgx.Tx) error {
+				lose.Store(true)
+				return write(ctx, tx)
+			}
+			swapped, err := schemachange.Cutover(t.Context(), pool, s.lock, ready, drain, schemachange.CutoverOptions{})
+			f.waitForCommitToFinish(t)
+
+			require.NoError(t, err, "the server committed, so the swap is reported as a success, not a rollback")
+			assert.Equal(t, s.built.ShadowOID(), swapped.LiveOID())
+			assert.Equal(t, s.built.SourceOID(), swapped.OldOID())
+			assert.Equal(t, s.built.ShadowOID(), f.relationOID(t, "orders"), "the shadow bears the source name")
+		})
+	}
+}
+
+// proxyCommitError is the reply a proxy sends in place of the server's
+// answer to COMMIT: an ErrorResponse of the given severity and code, then
+// ReadyForQuery reporting a failed transaction.
+func proxyCommitError(t *testing.T, severity, code string) []byte {
+	t.Helper()
+	reply, err := (&pgproto3.ErrorResponse{
+		Severity:            severity,
+		SeverityUnlocalized: severity,
+		Code:                code,
+		Message:             "proxy: upstream reset",
+	}).Encode(nil)
+	require.NoError(t, err)
+	reply, err = (&pgproto3.ReadyForQuery{TxStatus: 'E'}).Encode(reply)
+	require.NoError(t, err)
+	return reply
 }
 
 // A context that ends while COMMIT is in flight is no more an answer than a
