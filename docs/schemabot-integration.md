@@ -1189,7 +1189,9 @@ several builds in a row, and between two of them no build is running, so `Cancel
 `progress.ErrNoActiveBuild` and the next build still starts: to stop the whole attach, retry
 `CancelBuild` while the run is alive, or end the run's context. `AddPartitionedKeyAsStep`
 hands its tracker to each leaf's key build the same way: the build shows with its live progress
-and `CancelBuild` stops it, with the same outcome. The codes are in [execution-model](execution-model.md#outcome-codes).
+and `CancelBuild` stops it, with the same outcome. The progress shown is the current leaf's
+build, so its counters and percent start again at zero when the next leaf's build starts, while
+the step number stays the same. The codes are in [execution-model](execution-model.md#outcome-codes).
 
 #### Abandoning a stopped attach
 
