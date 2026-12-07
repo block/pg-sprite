@@ -48,7 +48,7 @@ func AdmitAttachPartition(ctx context.Context, pool *pgxpool.Pool, sql string, a
 	if m.isPartitionOf(target.parentOID) {
 		return false, f.requireAttachedUnderStatement(ctx, table, target, m)
 	}
-	if err := f.refusePrepare(m, table, target); err != nil {
+	if err := f.refusePrepare(ctx, m, table, target); err != nil {
 		return false, err
 	}
 	return target.hasDefault(), nil

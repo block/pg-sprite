@@ -101,7 +101,8 @@ func attachLeftoverKind(k attachProofKind) AttachLeftoverKind {
 //
 // It reads the catalog in brief read-only transactions, takes no lock, and
 // changes nothing, so a run in progress on the parent may add or drop what
-// it lists. A table to attach that is missing or not a plain table is
+// it lists. A table to attach that is missing or neither a plain nor a
+// partitioned table is
 // refused with ErrAttachPartitionTable, and a constraint that holds the name
 // of a bound proof and is not a CHECK with errAttachProofNameTaken
 // (OutcomeCode attach-partition-proof-name-taken).
@@ -317,8 +318,8 @@ func resolveAttachLeftoverTables(ctx context.Context, tx briefTx, attach stateme
 		if !found {
 			return fmt.Errorf("%w: %s does not exist", ErrAttachPartitionTable, spelled)
 		}
-		if r.table.relkind != "r" {
-			return fmt.Errorf("%w: %s is of kind %q, and the online attach adds CHECKs only to a plain table", ErrAttachPartitionTable, spelled, r.table.relkind)
+		if r.table.relkind != "r" && r.table.relkind != "p" {
+			return fmt.Errorf("%w: %s is of kind %q, and the online attach adds CHECKs only to a plain or partitioned table", ErrAttachPartitionTable, spelled, r.table.relkind)
 		}
 		var defaultOID uint32
 		if err := tx.QueryRow(ctx, attachDefaultPartitionSQL, parentOID).Scan(&defaultOID); err != nil {

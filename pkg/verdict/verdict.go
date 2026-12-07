@@ -522,6 +522,15 @@ const (
 	// does not run it: dropping the index in a run of its own, retyping the
 	// column, and recreating the index does.
 	CausePartitionedIndexRebuild Cause = "partitioned-index-rebuild"
+	// CauseDefaultWriteWindow: under ReasonUnsupportedStatement, an online
+	// ATTACH PARTITION on a parent with a DEFAULT partition, which the
+	// operator has not accepted the write window for; nothing was added to
+	// either table. The attach's proof on the DEFAULT partition refuses its
+	// writes inside the new bound (SQLSTATE 23514) until the attach commits,
+	// and pg-sprite never accepts that on the operator's behalf. The same
+	// statement runs once the accept-default-write-window acknowledgement
+	// names the partitioned table.
+	CauseDefaultWriteWindow Cause = "default-write-window"
 	// CauseSlotLagStreamBehind narrows a failed slot-lag-exceeded verdict:
 	// the WAL the run's stream had yet to confirm was over the ceiling, so
 	// the stream fell behind the source's writes. The slot keeps that WAL,
@@ -927,6 +936,15 @@ type Verdict struct {
 	// is not this table's run, a slot of the derived name that is not the
 	// route's) and resume-shadow-gone, whose shadow is gone.
 	StandingRun *StandingRun `json:"standing_run,omitempty"`
+	// PartitionedIndexes is set on a refusal with cause
+	// partitioned-index-rebuild and names, in name order, the partitioned
+	// indexes that read the retyped column, each with its kind. The change
+	// runs without the tree-wide lock once none reads the column, so Detail
+	// names dropping them first only when every one is plain
+	// (preflight.PartitionedIndex.Droppable); a unique index, or one that
+	// backs a constraint, leaves only the locked --force run. Nil for every
+	// other verdict.
+	PartitionedIndexes []preflight.PartitionedIndex `json:"partitioned_indexes,omitempty"`
 }
 
 // RefusalCause is one of several causes behind a refusal: its typed cause,
