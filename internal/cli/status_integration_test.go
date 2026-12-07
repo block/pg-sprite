@@ -207,7 +207,9 @@ func TestStatusShowsAWriteFenceDisabledByHandAsNotStanding(t *testing.T) {
 // publication, and migrate reads the run's mode from the row: the same
 // statement without --block-writes is refused as resume-mode-mismatch. So
 // status reads the mode from the row too, and its resume step carries
-// --block-writes with no fence to show.
+// --block-writes with no fence to show, saying the resume refuses the
+// table's writes again. The command it names resumes the run and finishes
+// it.
 func TestStatusResumesAnOfflineRunWhoseFenceWasDroppedWithBlockWrites(t *testing.T) {
 	f := newDiscardFixture(t, testutil.NewDatabase(t, testutil.StartPostgres(t)))
 	stopped := f.stopRetypeAt(t, checkpoint.PhaseVerifying, true)
@@ -228,7 +230,8 @@ func TestStatusResumesAnOfflineRunWhoseFenceWasDroppedWithBlockWrites(t *testing
 	var text strings.Builder
 	require.NoError(t, cmd.run(t.Context(), &text))
 	assert.Contains(t, text.String(), "    next: re-run the same pg-sprite migrate --copy-and-swap command with --block-writes "+f.table()+
-		" to resume, or abandon the change with: pg-sprite discard "+f.table()+"\n")
+		" to resume (the resume installs the write fence again, refusing every write to "+f.table()+
+		" until it finishes), or abandon the change with: pg-sprite discard "+f.table()+"\n")
 
 	live := f.migrateCmd(false)
 	live.DryRun = true
@@ -239,6 +242,11 @@ func TestStatusResumesAnOfflineRunWhoseFenceWasDroppedWithBlockWrites(t *testing
 	require.NoError(t, json.Unmarshal([]byte(out.String()), &res), out.String())
 	assert.Equal(t, verdict.Cause(schemachange.CauseResumeModeMismatch), res.Cause,
 		"migrate refuses to resume the run without --block-writes, fence or no fence")
+
+	resume := f.migrateCmd(true)
+	var resumed strings.Builder
+	require.NoError(t, resume.run(t.Context(), &resumed), "the resume status names finishes the run: %s", resumed.String())
+	assert.Empty(t, runStatusJSON(t, f.url).StoppedRuns, "no row is left once the resume finished")
 }
 
 // A stopped live run's row names its slot and publication, and migrate

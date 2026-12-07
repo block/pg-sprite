@@ -5,6 +5,8 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/assert"
+
+	"github.com/block/pg-sprite/pkg/checkpoint"
 )
 
 // With no session and no unfinished row, the text says there is neither,
@@ -31,6 +33,7 @@ func TestRenderStatusStoppedAndRunningRuns(t *testing.T) {
 				Statement: "ALTER TABLE public.orders ALTER COLUMN qty TYPE bigint",
 				Phase:     "copying",
 				UpdatedAt: saved,
+				mode:      checkpoint.ModeStreamedWrites,
 				Slot: &statusSlot{
 					Name:          "pgsprite_b32f988b",
 					Exists:        true,
@@ -85,6 +88,7 @@ func TestRenderStatusCutoverRunCarriesTheDiscardCaveat(t *testing.T) {
 			Table:     "public.orders",
 			Phase:     "cutover",
 			UpdatedAt: time.Date(2026, 11, 28, 10, 15, 2, 0, time.UTC),
+			mode:      checkpoint.ModeStreamedWrites,
 		}},
 	})
 	assert.Equal(t, "no active pg-sprite sessions\n"+
@@ -97,22 +101,24 @@ func TestRenderStatusCutoverRunCarriesTheDiscardCaveat(t *testing.T) {
 // A stopped offline run's fence line says whether the fence refuses the
 // table's writes: a standing fence refuses them, and a fence trigger that
 // no longer fires, disabled by hand, lets them through. Either way the run
-// blocked writes, so its resume carries --block-writes.
+// blocked writes, so its resume carries --block-writes; where the fence
+// refuses nothing, the line says the resume refuses the table's writes
+// again.
 func TestRenderStatusStandingAndNotStandingWriteFence(t *testing.T) {
 	saved := time.Date(2026, 11, 28, 10, 15, 2, 0, time.UTC)
 	text := renderStatus(statusReport{
 		Sessions:        []session{},
 		CheckpointTable: checkpointTablePresent,
 		StoppedRuns: []statusRun{
-			{Table: "public.ledger", Phase: "verifying", UpdatedAt: saved, WriteFence: true, WriteFenceStanding: new(false), blockedWrites: true},
-			{Table: "public.orders", Phase: "verifying", UpdatedAt: saved, WriteFence: true, WriteFenceStanding: new(true), blockedWrites: true},
+			{Table: "public.ledger", Phase: "verifying", UpdatedAt: saved, WriteFence: true, WriteFenceStanding: new(false), mode: checkpoint.ModeBlockedWrites},
+			{Table: "public.orders", Phase: "verifying", UpdatedAt: saved, WriteFence: true, WriteFenceStanding: new(true), mode: checkpoint.ModeBlockedWrites},
 		},
 	})
 	assert.Equal(t, "no active pg-sprite sessions\n"+
 		"copy-and-swap runs with a checkpoint row: 2\n"+
 		"  public.ledger: stopped in phase verifying, last saved 2026-11-28T10:15:02Z\n"+
 		"    write fence: installed but not refusing writes (disabled, enabled for replica sessions only, or not of the fence's shape); public.ledger takes writes meanwhile\n"+
-		"    next: re-run the same pg-sprite migrate --copy-and-swap command with --block-writes public.ledger to resume, or abandon the change with: pg-sprite discard public.ledger\n"+
+		"    next: re-run the same pg-sprite migrate --copy-and-swap command with --block-writes public.ledger to resume (the resume installs the write fence again, refusing every write to public.ledger until it finishes), or abandon the change with: pg-sprite discard public.ledger\n"+
 		"  public.orders: stopped in phase verifying, last saved 2026-11-28T10:15:02Z\n"+
 		"    write fence: installed and refusing writes; every write to public.orders is refused until the run finishes or is discarded\n"+
 		"    next: re-run the same pg-sprite migrate --copy-and-swap command with --block-writes public.orders to resume, or abandon the change with: pg-sprite discard public.orders\n", text)
@@ -130,7 +136,7 @@ func TestRenderStatusCutoverRunFencedOnTheRetainedSource(t *testing.T) {
 			Phase:              "cutover",
 			UpdatedAt:          time.Date(2026, 11, 28, 10, 15, 2, 0, time.UTC),
 			WriteFenceStanding: new(true),
-			blockedWrites:      true,
+			mode:               checkpoint.ModeBlockedWrites,
 		}},
 	})
 	assert.Equal(t, "no active pg-sprite sessions\n"+
@@ -179,7 +185,7 @@ func TestRenderStatusWriteFenceUnknownForASchemaTheRoleMayNotEnter(t *testing.T)
 			UpdatedAt:                 time.Date(2026, 11, 28, 10, 15, 2, 0, time.UTC),
 			WriteFence:                true,
 			WriteFenceStandingUnknown: &reason,
-			blockedWrites:             true,
+			mode:                      checkpoint.ModeBlockedWrites,
 			schema:                    "billing",
 		}},
 	})
@@ -205,7 +211,7 @@ func TestRenderStatusResumeOfACutoverRowWhoseFenceIsUnknown(t *testing.T) {
 			Phase:                     "cutover",
 			UpdatedAt:                 time.Date(2026, 11, 28, 10, 15, 2, 0, time.UTC),
 			WriteFenceStandingUnknown: &reason,
-			blockedWrites:             true,
+			mode:                      checkpoint.ModeBlockedWrites,
 			schema:                    "billing",
 		}},
 	})
@@ -216,22 +222,23 @@ func TestRenderStatusResumeOfACutoverRowWhoseFenceIsUnknown(t *testing.T) {
 // The resume line follows the mode the row records, as migrate does when
 // it decides whether a resume may continue the run, not the fence trigger
 // on the table: a run that blocked writes whose fence was dropped by hand
-// still resumes only under --block-writes, and a live run's table that
-// carries a trigger of the fence's name resumes without it.
+// still resumes only under --block-writes, which installs the fence again,
+// and a live run's table that carries a trigger of the fence's name
+// resumes without it.
 func TestRenderStatusResumeFollowsTheRowsModeNotTheFence(t *testing.T) {
 	saved := time.Date(2026, 11, 28, 10, 15, 2, 0, time.UTC)
 	text := renderStatus(statusReport{
 		Sessions:        []session{},
 		CheckpointTable: checkpointTablePresent,
 		StoppedRuns: []statusRun{
-			{Table: "public.ledger", Phase: "verifying", UpdatedAt: saved, WriteFenceStanding: new(false), blockedWrites: true},
-			{Table: "public.orders", Phase: "copying", UpdatedAt: saved, WriteFence: true, WriteFenceStanding: new(false)},
+			{Table: "public.ledger", Phase: "verifying", UpdatedAt: saved, WriteFenceStanding: new(false), mode: checkpoint.ModeBlockedWrites},
+			{Table: "public.orders", Phase: "copying", UpdatedAt: saved, WriteFence: true, WriteFenceStanding: new(false), mode: checkpoint.ModeStreamedWrites},
 		},
 	})
 	assert.Equal(t, "no active pg-sprite sessions\n"+
 		"copy-and-swap runs with a checkpoint row: 2\n"+
 		"  public.ledger: stopped in phase verifying, last saved 2026-11-28T10:15:02Z\n"+
-		"    next: re-run the same pg-sprite migrate --copy-and-swap command with --block-writes public.ledger to resume, or abandon the change with: pg-sprite discard public.ledger\n"+
+		"    next: re-run the same pg-sprite migrate --copy-and-swap command with --block-writes public.ledger to resume (the resume installs the write fence again, refusing every write to public.ledger until it finishes), or abandon the change with: pg-sprite discard public.ledger\n"+
 		"  public.orders: stopped in phase copying, last saved 2026-11-28T10:15:02Z\n"+
 		"    write fence: installed but not refusing writes (disabled, enabled for replica sessions only, or not of the fence's shape); public.orders takes writes meanwhile\n"+
 		"    next: re-run the same pg-sprite migrate --copy-and-swap command to resume, or abandon the change with: pg-sprite discard public.orders\n", text)
@@ -248,4 +255,23 @@ func TestSlotSummaryLostSlotAndNegativeRetained(t *testing.T) {
 	ahead := int64(-4096)
 	assert.Equal(t, "active, wal_status reserved, retaining 0 B of WAL",
 		slotSummary(statusSlot{Name: "pgsprite_b32f988b", Exists: true, Active: true, WALStatus: "reserved", RetainedBytes: &ahead}))
+}
+
+// A row neither kind of run leaves, such as one naming a slot and no
+// publication, or one naming neither in a phase only a run that streams
+// writes enters, is refused by every resume, so the next step names only
+// the discard.
+func TestRenderStatusRowNoRunWritesOffersOnlyTheDiscard(t *testing.T) {
+	saved := time.Date(2026, 11, 28, 10, 15, 2, 0, time.UTC)
+	text := renderStatus(statusReport{
+		Sessions:        []session{},
+		CheckpointTable: checkpointTablePresent,
+		StoppedRuns: []statusRun{
+			{Table: "public.orders", Phase: "catching_up", UpdatedAt: saved, mode: checkpoint.ModeNeither},
+		},
+	})
+	assert.Equal(t, "no active pg-sprite sessions\n"+
+		"copy-and-swap runs with a checkpoint row: 1\n"+
+		"  public.orders: stopped in phase catching_up, last saved 2026-11-28T10:15:02Z\n"+
+		"    next: no resume continues this run, since its row is not one a run that blocks or streams writes leaves; abandon the change with: pg-sprite discard public.orders\n", text)
 }

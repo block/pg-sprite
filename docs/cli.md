@@ -840,7 +840,12 @@ it holds: the slot with its `wal_status` and the WAL it retains
 is installed. The resume line adds `--block-writes` when the run blocked the
 table's writes, which its checkpoint row records by naming no slot or
 publication: `migrate` reads the mode from the row and resumes such a run only
-under `--block-writes`, even after its fence was dropped by hand. The fence
+under `--block-writes`, even after its fence was dropped by hand. When that
+fence no longer refuses writes, the line says the resume installs it again and
+refuses every write to the table until the run finishes. A row neither kind of
+run leaves, naming a slot and no publication or the reverse, or naming neither
+in phase `catching_up` or `reconciling`, is refused by every resume, so its
+line names only the discard. The fence
 line says whether the fence refuses the table's writes: a fence trigger
 disabled by hand, or enabled for replica sessions only, is still installed (a
 discard takes it off) but lets writes through, as the `writes_blocked` of a

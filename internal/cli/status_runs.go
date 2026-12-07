@@ -79,10 +79,11 @@ type statusRun struct {
 	// WriteFenceStandingUnknown is why WriteFenceStanding is nil, and nil
 	// when it was read.
 	WriteFenceStandingUnknown *writeFenceUnknownReason `json:"write_fence_standing_unknown"`
-	// blockedWrites is true when the row records a run that blocked the
-	// table's writes (checkpoint.BlockedWrites), which migrate resumes only
-	// under --block-writes, whatever its fence's state.
-	blockedWrites bool
+	// mode is the kind of run the row records (checkpoint.RowMode), which
+	// decides the only resume the Runner admits: a run that blocked writes
+	// resumes only under --block-writes, whatever its fence's state, and a
+	// row neither kind of run writes resumes under no flags.
+	mode checkpoint.Mode
 	// schema is the table's schema, which the text names when the fence
 	// in it could not be read.
 	schema string
@@ -194,8 +195,8 @@ func readStatusRun(ctx context.Context, pool *pgxpool.Pool, row checkpoint.Unfin
 		// The row records the mode, as migrate reads it when it decides
 		// whether a resume may continue the run: a fence trigger dropped or
 		// created by hand changes the table, not the row.
-		blockedWrites: checkpoint.BlockedWrites(row.SlotName, row.PublicationName),
-		schema:        row.Schema,
+		mode:   row.Mode(),
+		schema: row.Schema,
 	}
 	holder, held, err := dbconn.LookupTableLockHolder(ctx, pool, row.Schema, row.Table)
 	if err != nil {

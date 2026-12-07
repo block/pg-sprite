@@ -89,14 +89,32 @@ func writeStatusRun(b *strings.Builder, run statusRun) {
 	if !run.stopped() {
 		return
 	}
-	resume := "re-run the same pg-sprite migrate --copy-and-swap command"
-	if run.blockedWrites {
-		resume += " with --block-writes " + run.Table
+	switch run.mode {
+	case checkpoint.ModeNeither:
+		fmt.Fprintf(b, "    next: no resume continues this run, since its row is not one a run that blocks or streams writes leaves; abandon the change with: pg-sprite discard %s\n", run.Table)
+		return
+	case checkpoint.ModeBlockedWrites:
+		fmt.Fprintf(b, "    next: re-run the same pg-sprite migrate --copy-and-swap command with --block-writes %s to resume%s, or abandon the change with: pg-sprite discard %s\n",
+			run.Table, refenceNote(run), run.Table)
+	case checkpoint.ModeStreamedWrites:
+		fmt.Fprintf(b, "    next: re-run the same pg-sprite migrate --copy-and-swap command to resume, or abandon the change with: pg-sprite discard %s\n", run.Table)
 	}
-	fmt.Fprintf(b, "    next: %s to resume, or abandon the change with: pg-sprite discard %s\n", resume, run.Table)
 	if run.Phase == checkpoint.PhaseCutover.String() {
 		b.WriteString("    (discard is refused once the swap has committed; the same migrate command then finishes the change)\n")
 	}
+}
+
+// refenceNote is what a resume of a run that blocked writes does to a
+// table its fence no longer guards: before the cutover the resume installs
+// the fence again, enabled, and the table takes no write until the run
+// finishes. It is empty when the fence stands or could not be read, and in
+// the cutover phase, where a committed swap left the fence on the retained
+// source.
+func refenceNote(run statusRun) string {
+	if run.WriteFenceStanding == nil || *run.WriteFenceStanding || run.Phase == checkpoint.PhaseCutover.String() {
+		return ""
+	}
+	return " (the resume installs the write fence again, refusing every write to " + run.Table + " until it finishes)"
 }
 
 // writeFenceLine writes what the run's write fence does to the table's
