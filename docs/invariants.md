@@ -822,7 +822,7 @@ lock itself before it reads the row or drops anything, and a held lock refuses i
 `TableLockHeldError`, touching nothing, so a discard cannot overlap a run on the table
 (`TestRunnerDiscardRefusesWhileARunHoldsTheTableLock`), and `Runner.DiscardGone`, the discard
 of a table dropped after its run stopped, takes the same lock by the table's names through the
-same `underDiscardLock`; `pkg/migrate` `RunRowSecurity`,
+same `underDiscardLock`, as `Runner.DiscardByName` does through whichever of the two it calls; `pkg/migrate` `RunRowSecurity`,
 `RunReviewedRowSecurity`, and `RunReviewedCreateWithRowSecurity` take the table's lock the same
 way, from `Options.Connection` proven to reach the pool's database, before they read the
 checkpoint row, and run the row security change under the session's `Bind` context, so a run in
@@ -1847,7 +1847,12 @@ drops the retained source as the owner, pinned by
 (`CheckCopySwapOwnerUsage`), pinned by
 `TestRunnerDiscardRefusesAnOwnerWithoutSchemaUsageBeforeDroppingAnything`, and by
 `Runner.DiscardGone` for the shadow's recorded owner (`CheckShadowOwnerUsage`), pinned by
-`TestRunnerDiscardGoneRefusesAShadowOwnerWithoutSchemaUsageBeforeDroppingAnything`; then `wal_level`, the derived
+`TestRunnerDiscardGoneRefusesAShadowOwnerWithoutSchemaUsageBeforeDroppingAnything`;
+a discard's shape proof is checked against the relation under the table's name, by OID, under
+the table lock before anything is dropped (`requireProvenSource`), and `Runner.DiscardByName`
+proves the name once more when it no longer matches
+(`TestRunnerDiscardRefusesAShapeWhoseTableWasDroppedAfterTheProof`,
+`TestRunnerDiscardRefusesAShapeWhoseTableWasReplacedAfterTheProof`); then `wal_level`, the derived
 slot name's availability, slot and WAL-sender headroom — no free slot asked of a resume
 whose own slot `MeasureResumeHeld` finds standing (`CopySwapHeld.Slot`), since a clean
 resume reopens its stream on that slot and a reconcile drops it before creating the
