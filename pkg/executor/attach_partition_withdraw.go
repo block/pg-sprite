@@ -49,6 +49,15 @@ func (f attachPartitionFlow) withdrawDefaultProof(ctx context.Context, target at
 	proof := target.deflt
 	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), f.opts.HolderWait+sessionCleanupTimeout)
 	defer cancel()
+	// A run stopped before it added the proof, such as by a refusal of the
+	// write window, with no proof an earlier run left, has nothing to take
+	// off: the run's error returns at once, without waiting behind a reader
+	// of the DEFAULT partition or locking it. A read that fails falls
+	// through to the locked withdrawal, which reads the proof again and
+	// reports its own failure with the statement that drops it.
+	if absent, readErr := defaultProofAbsent(cleanupCtx, f, proof); readErr == nil && absent {
+		return cause
+	}
 	withdrawn, err := dropDefaultProofUnlessAttached(cleanupCtx, f, target)
 	if err != nil {
 		return fmt.Errorf("%w; the DEFAULT partition %s may still carry the CHECK %s, which refuses the writes the parent routes there inside the new bound, and taking it off failed: if %s is not a partition of %s, run %s (withdraw: %w)",
@@ -65,6 +74,27 @@ func (f attachPartitionFlow) withdrawDefaultProof(ctx context.Context, target at
 	default:
 		return fmt.Errorf("%w: unknown withdrawal outcome %d of attach proof %s; %w", ErrInvariantViolation, withdrawn, proof.name(), cause)
 	}
+}
+
+// defaultProofAbsent reads, in one brief read-only transaction that takes
+// no lock on the DEFAULT partition, whether nothing holds the proof's name
+// there. A proof this run added is committed and seen, and an ATTACH that
+// committed dropped it in its own transaction, which leaves nothing to
+// withdraw either way.
+func defaultProofAbsent(ctx context.Context, f attachPartitionFlow, proof attachProof) (bool, error) {
+	var absent bool
+	// INV: LK-1 — the run holds the parent's advisory table lock, so no other
+	// run adds the proof after this read; a run that lost the lock leaves any
+	// proof another run adds to that run, which withdraws it or attaches.
+	err := briefTx{pool: f.pool}.read(ctx, "read the attach proof of "+proof.qualified(), func(ctx context.Context, q querier) error {
+		state, _, err := readAttachProof(ctx, q, proof)
+		if err != nil {
+			return err
+		}
+		absent = state == attachProofAddNeeded
+		return nil
+	})
+	return absent, err
 }
 
 // dropDefaultProofUnlessAttached waits outside the lock queue, up to the
