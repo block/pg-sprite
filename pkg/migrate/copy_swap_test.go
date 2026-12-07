@@ -812,6 +812,19 @@ func TestCopySwapRunVerdict(t *testing.T) {
 		assert.Equal(t, string(executor.CodeInvariantViolation), v.Code)
 	})
 
+	// Another session's name colliding in pg_type carries a 23 code, but the
+	// relation it names is the server's own catalog, not the user's data: the
+	// run is left to resume, not coded as a data fault.
+	t.Run("a violation naming a pg_catalog relation is an execution failure", func(t *testing.T) {
+		collision := fmt.Errorf("verify: %w", &pgconn.PgError{
+			Code: "23505", SchemaName: "pg_catalog", TableName: "pg_type",
+			ConstraintName: "pg_type_typname_nsp_index",
+		})
+		assert.Equal(t, executor.CodeExecutionFailed, copySwapFailureCode(collision))
+		v, _ := copySwapRunVerdict(st, holdSlot, collision)
+		assert.Equal(t, string(executor.CodeExecutionFailed), v.Code)
+	})
+
 	t.Run("a rolled-back swap is an execution failure", func(t *testing.T) {
 		v, _ := copySwapRunVerdict(st, holdSlot, schemachange.ErrCutoverRolledBack)
 		assert.Equal(t, string(executor.CodeExecutionFailed), v.Code)

@@ -123,6 +123,9 @@ type attachPartitionTarget struct {
 	// bound is the proof on the table being attached. Its table is that
 	// table.
 	bound attachProof
+	// partitioned is true when the table being attached is a partitioned
+	// table.
+	partitioned bool
 	// deflt is the proof on the parent's DEFAULT partition, or the zero
 	// value when the parent has none.
 	deflt attachProof
@@ -130,6 +133,11 @@ type attachPartitionTarget struct {
 	// attached: the online create made it for a new, empty partition, and
 	// a writer may have added rows since.
 	empty bool
+}
+
+// table is the table being attached, as the readiness reads it.
+func (t attachPartitionTarget) table() attachTable {
+	return attachTable{oid: t.bound.tableOID, schema: t.bound.schema, name: t.bound.table, partitioned: t.partitioned}
 }
 
 // hasDefault reports whether the run proved a DEFAULT partition.
@@ -198,11 +206,13 @@ func (t attachPartitionTarget) validate() error {
 //
 // Before the ATTACH requests its locks, the step waits outside the lock
 // queue, up to holderWait, while a reader or writer holds the table or the
-// DEFAULT partition, or a writer holds a table the ATTACH reaches through a
-// foreign key, and reports the wait to tracker, which may be nil. The
-// transaction then takes the ATTACH's locks in the server's own order,
-// proves under them that the statement's names resolve to the tables the
-// run resolved and decides again as in the first read, runs the ATTACH,
+// DEFAULT partition, or a table the ATTACH reaches through a foreign key:
+// a reader or writer of a table an enforced foreign key of the parent
+// references, a writer of any other such table. It reports the wait to
+// tracker, which may be nil. The transaction then takes the ATTACH's locks
+// in the server's own order, proves under them that the statement's names
+// resolve to the tables the run resolved and decides again as in the first
+// read, runs the ATTACH,
 // proves the table a partition of the parent, and drops the proofs, all
 // under b. The caller holds the parent's advisory table lock (LK-1).
 func attachPartitionOnline(ctx context.Context, pool *pgxpool.Pool, t attachPartitionTarget, b Budget,
@@ -270,11 +280,13 @@ func attachPartitionOnline(ctx context.Context, pool *pgxpool.Pool, t attachPart
 	}
 	// INV: LK-2 — the ATTACH takes ACCESS EXCLUSIVE on the table and the
 	// DEFAULT partition, the step takes it on every partition below the
-	// DEFAULT partition before the ATTACH (lockAttachTables), and the ATTACH
-	// then takes SHARE ROW EXCLUSIVE on the tables it reaches through
-	// foreign keys, so it requests its locks once no long-lived reader or
-	// writer holds the first of these, and no long-lived writer the others,
-	// or once holderWait runs out.
+	// DEFAULT partition and below a partitioned table before the ATTACH
+	// (lockAttachTables), and the ATTACH then takes ACCESS EXCLUSIVE on the
+	// tables the parent's foreign keys reference and SHARE ROW EXCLUSIVE on
+	// the tables whose foreign keys reference the parent, so it requests
+	// its locks once no long-lived reader or writer holds the tables it
+	// takes ACCESS EXCLUSIVE on, and no long-lived writer the others, or
+	// once holderWait runs out.
 	var locked []lockedTable
 	for _, p := range t.proofs() {
 		locked = append(locked, p.lockedTables()...)
@@ -393,21 +405,22 @@ func presentAttachProofs(ctx context.Context, q querier, proofs []attachProof) (
 // lockAttachTables takes, under the transaction's lock_timeout (LK-2), the
 // locks the ATTACH takes, in its order: SHARE UPDATE EXCLUSIVE on the
 // parent, then ACCESS EXCLUSIVE on its DEFAULT partition and on the table
-// (lockOrder). The DEFAULT partition is locked with every partition below
-// it, the locks the proof's drop takes later in the transaction, so no
-// partition can be created, attached, or detached anywhere in that tree
-// until the attach commits, and a writer holding a partition below it is
-// waited for here rather than after the ATTACH has run. It then proves each
-// proof's table under its name, a plain or partitioned table, and the
-// DEFAULT partition's tree free of a partition its proof did not read, such
-// as a foreign table created under it since the run resolved it.
+// (lockOrder). The DEFAULT partition and a partitioned table being attached
+// are each locked with every partition below it (lockedWithPartitions), so
+// no partition can be created, attached, or detached anywhere in either
+// tree until the attach commits, and a writer holding a partition below
+// either is waited for here rather than after the ATTACH has run. It then
+// proves each proof's table under its name, a plain or partitioned table,
+// and each partitioned one's tree free of a partition its proof did not
+// read, such as a foreign table created under it since the run resolved
+// it; the locks keep that tree as read until the attach commits.
 func lockAttachTables(ctx context.Context, tx pgx.Tx, parent relationFacts, t attachPartitionTarget) error {
 	if err := lockOnly(ctx, tx, parent.schema, parent.name, "SHARE UPDATE EXCLUSIVE"); err != nil {
 		return err
 	}
 	for _, p := range t.lockOrder() {
 		lock := lockOnly
-		if p.kind == attachProofDefault {
+		if t.lockedWithPartitions(p) {
 			lock = lockWithPartitions
 		}
 		if err := lock(ctx, tx, p.schema, p.table, "ACCESS EXCLUSIVE"); err != nil {
@@ -416,12 +429,35 @@ func lockAttachTables(ctx context.Context, tx pgx.Tx, parent relationFacts, t at
 		if err := lockAndProveAttachProofTable(ctx, tx, p); err != nil {
 			return err
 		}
-		if p.kind != attachProofDefault {
-			continue
-		}
-		if err := requireAttachDefaultTree(ctx, tx, p.tableOID, p.qualified()); err != nil {
+		if err := requireAttachProofTree(ctx, tx, t, p); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+// lockedWithPartitions reports whether the proof's table is locked with
+// every partition below it. The DEFAULT partition's are the locks its
+// proof's drop takes later in the transaction; a partitioned table's are
+// the locks PostgreSQL's ATTACH takes on every partition of the table it
+// attaches, so taking them first changes when they are taken, not which.
+func (t attachPartitionTarget) lockedWithPartitions(p attachProof) bool {
+	if p.kind == attachProofDefault {
+		return true
+	}
+	return t.partitioned
+}
+
+// requireAttachProofTree refuses, under the ATTACH's locks, a proof's tree
+// grown since the run resolved it into one the run would have refused: the
+// DEFAULT partition's by requireAttachDefaultTree, and a partitioned table
+// being attached by requireAttachTableTree.
+func requireAttachProofTree(ctx context.Context, tx pgx.Tx, t attachPartitionTarget, p attachProof) error {
+	switch {
+	case p.kind == attachProofDefault:
+		return requireAttachDefaultTree(ctx, tx, p.tableOID, p.qualified())
+	case t.partitioned:
+		return requireAttachTableTree(ctx, tx, p.tableOID, p.qualified())
 	}
 	return nil
 }

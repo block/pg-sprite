@@ -493,8 +493,10 @@ predicate, whether the index stands alone or backs a constraint. It reads those 
 the live parent, takes the rewrite route for a column one of them reads, and takes it marked
 unverified when they were not read. The change is refused with `copy-and-swap-refused` and
 nothing executed: cause `partitioned-index-rebuild` while the run has not opened the
-copy-and-swap route, the default, whose detail names the path that runs the change (drop the
-index in a run of its own, then retype the column and recreate the index), and
+copy-and-swap route, the default, whose `partitioned_indexes` names each index that reads the
+column with its kind and whose detail names the path that runs the change (when every one is
+plain, drop them in a run of their own, then retype the column and recreate them; otherwise
+only the locked `--force` run), and
 `copy-and-swap-partitioned` once it has, since that route refuses a partitioned parent. A
 parent whose partitioned indexes were not read keeps `copy-and-swap-not-enabled`. A foreign key on the column does not change the decision: it is
 re-created without a scan, on a parent as on a plain table.
