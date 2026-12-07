@@ -111,9 +111,11 @@ func indexNames(indexes []preflight.PartitionedIndex) string {
 // them is no way forward, for the kinds among them that make it so.
 func keptIndexesLine(indexes []preflight.PartitionedIndex) string {
 	described := make([]string, 0, len(indexes))
-	var unique, constraint bool
+	var unique, constraint, unknown bool
 	for _, x := range indexes {
 		switch x.Kind {
+		case preflight.PartitionedIndexPlain:
+			described = append(described, x.Name+" (plain)")
 		case preflight.PartitionedIndexUnique:
 			unique = true
 			described = append(described, x.Name+" (unique)")
@@ -121,7 +123,8 @@ func keptIndexesLine(indexes []preflight.PartitionedIndex) string {
 			constraint = true
 			described = append(described, x.Name+" (the index of constraint "+x.Constraint+")")
 		default:
-			described = append(described, x.Name+" (plain)")
+			unknown = true
+			described = append(described, x.Name+" (of unknown kind "+string(x.Kind)+")")
 		}
 	}
 	var why []string
@@ -130,6 +133,9 @@ func keptIndexesLine(indexes []preflight.PartitionedIndex) string {
 	}
 	if constraint {
 		why = append(why, "PostgreSQL drops a constraint's index only with its constraint")
+	}
+	if unknown {
+		why = append(why, "pg-sprite cannot tell what dropping an index of unknown kind would give up")
 	}
 	if len(indexes) == 1 {
 		return fmt.Sprintf("the partitioned index that reads the column is %s; dropping it first is no way forward: %s",

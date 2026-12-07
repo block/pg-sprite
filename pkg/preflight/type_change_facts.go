@@ -155,6 +155,9 @@ func (x PartitionedIndex) Droppable() bool {
 // column is kept, and so are a leaf partition's own index and an
 // inheritance child's. A partitioned index attached to one above it is
 // named by that one, which a DROP INDEX takes with it, and not on its own.
+// So for a table that is itself a partition, an index attached to one of
+// its parent's is not named; PostgreSQL refuses a type change on its
+// inherited columns (42P16) before changing anything.
 func PartitionedIndexes(ctx context.Context, pool *pgxpool.Pool, schema, table string) (map[string][]PartitionedIndex, error) {
 	// INV: CO-9 — every function, operator, and relation is
 	// pg_catalog-qualified, and the table is found by name, not through

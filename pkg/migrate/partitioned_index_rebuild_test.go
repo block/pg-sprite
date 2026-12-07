@@ -102,6 +102,15 @@ func TestPartitionedIndexRebuildDetailNamesEachIndex(t *testing.T) {
 			assert.NotContains(t, detail, "DROP INDEX")
 		})
 	}
+
+	// A kind the renderer does not know is not called plain, and gets a
+	// reason of its own, so the line never ends on an empty one.
+	odd := preflight.PartitionedIndex{Name: `"app"."orders_note_gist"`, Kind: "future"}
+	detail := partitionedIndexRebuildDetail([]preflight.PartitionedIndex{odd})
+	assert.Contains(t, detail, `"app"."orders_note_gist" (of unknown kind future); dropping it first is no way forward: `+
+		"pg-sprite cannot tell what dropping an index of unknown kind would give up")
+	assert.NotContains(t, detail, "(plain)")
+	assert.NotContains(t, detail, "1. ", "no drop step is offered")
 }
 
 // A statement that resumes a stopped copy-and-swap run is one only the route
