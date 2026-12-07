@@ -315,6 +315,12 @@ cannot apply here. The other acknowledgements work the same way:
   partitioned table's index, and needs `--expect-fingerprint` and
   `--allow-destructive` too, all naming the desired file's table.
 
+  A partitioned table's invalid index, the leftover of a partitioned index
+  build that did not finish, needs no `--accept-blocking`: its plain
+  `DROP INDEX` with `--allow-destructive` alone runs once no build of it is
+  running, and exits 0
+  ([runbook](invalid-index-recovery.md#an-unfinished-partitioned-index-build)).
+
   See [lock-budgeted-passthrough.md](lock-budgeted-passthrough.md).
 - `--accept-default-write-window SCHEMA.TABLE` lets an
   `ATTACH PARTITION ... FOR VALUES` run online on a table that has a `DEFAULT`
@@ -332,7 +338,9 @@ cannot apply here. The other acknowledgements work the same way:
   `accepts_default_write_window: true`, both only when the table has a
   `DEFAULT` partition; without the flag, it ends in the same refusal as the run, exit 2.
   The dry run of an attach also ends in the run's refusal for a table the run
-  refuses (missing, not a plain table, or already a child of another table)
+  refuses (missing, neither a plain nor a partitioned table, a partitioned one
+  with a foreign table or an unfinished detach below it, or already a child of
+  another table)
   and for a bound it cannot prove. It cannot be combined with `--force` or
   `--desired`.
 
@@ -829,7 +837,15 @@ copy-and-swap runs with a checkpoint row: 1
 Each run shows its phase, when it last saved its row, the statement, and what
 it holds: the slot with its `wal_status` and the WAL it retains
 (`pg_current_wal_lsn()` minus its `restart_lsn`), and the write fence when one
-is installed, in which case the resume line adds `--block-writes`. The fence
+is installed. The resume line adds `--block-writes` when the run blocked the
+table's writes, which its checkpoint row records by naming no slot or
+publication: `migrate` reads the mode from the row and resumes such a run only
+under `--block-writes`, even after its fence was dropped by hand. When that
+fence no longer refuses writes, the line says the resume installs it again and
+refuses every write to the table until the run finishes. A row neither kind of
+run leaves, naming a slot and no publication or the reverse, or naming neither
+in phase `catching_up` or `reconciling`, is refused by every resume, so its
+line names only the discard. The fence
 line says whether the fence refuses the table's writes: a fence trigger
 disabled by hand, or enabled for replica sessions only, is still installed (a
 discard takes it off) but lets writes through, as the `writes_blocked` of a
@@ -883,7 +899,7 @@ field, so a consumer that decoded the array decodes this object instead.
 | `stopped_runs[].write_fence_standing` | The `writes_blocked` of a `migrate` verdict on the same table, under the name that pairs it with `write_fence` (`schemachange.WriteFenceStands`). True when the run's write fence refuses application writes: the fence is on the table, enabled `ALWAYS` as the run installed it or for origin sessions, and of the fence's shape. For a row in phase `cutover` the fence on the retained source counts too, so this can be true while `write_fence` is false; the table under the source's name is then the swapped-in one, which takes writes, and the fence refuses writes to the retained source only. `null` when it could not be read, and `write_fence_standing_unknown` then says why. Before version 2 the field was always a boolean |
 | `stopped_runs[].write_fence_standing_unknown` | Why `write_fence_standing` is `null`, and `null` when it was read: `permission-denied` when the role has no `USAGE` on the table's schema, which reading the fence by the table's name needs. A later version may add reasons; treat one you do not recognize as unknown too |
 
-`write_fence` is read from the system catalogs, which every role may read, so it is always known. `write_fence_standing` resolves the table by name, which needs `USAGE` on its schema: a role without it gets that run's `write_fence_standing` as `null` with `write_fence_standing_unknown` `permission-denied`, and the rest of the report as usual. A run with no fence trigger on the table, outside phase `cutover`, is known not to refuse writes from `write_fence` alone, so it reports `false` without that read. Any other fence state `status` cannot read fails the command with no report, so `false` in `write_fence` or `write_fence_standing` always means the fence was read and found absent or not refusing writes. Treat `null` as "writes may or may not be refused", never as `false`; `write_fence` still says whether a fence trigger is on the table. For a `cutover` row with `null` and `write_fence` false, the fence may stand on the retained source, so the text report's resume line names `--block-writes` as needed only if the run blocked writes.
+`write_fence` is read from the system catalogs, which every role may read, so it is always known. `write_fence_standing` resolves the table by name, which needs `USAGE` on its schema: a role without it gets that run's `write_fence_standing` as `null` with `write_fence_standing_unknown` `permission-denied`, and the rest of the report as usual. A run with no fence trigger on the table, outside phase `cutover`, is known not to refuse writes from `write_fence` alone, so it reports `false` without that read. Any other fence state `status` cannot read fails the command with no report, so `false` in `write_fence` or `write_fence_standing` always means the fence was read and found absent or not refusing writes. Treat `null` as "writes may or may not be refused", never as `false`; `write_fence` still says whether a fence trigger is on the table. For a `cutover` row with `null` and `write_fence` false, the fence may stand on the retained source. The text report's resume line does not depend on either field: it names `--block-writes` from the run's checkpoint row, as `migrate` does.
 
 Both lists are always arrays, never `null`.
 
@@ -1266,7 +1282,7 @@ and row, checksum, and catch-up counters directly; that snapshot is the
 $ pg-sprite migrate --dry-run --json --alter "ALTER TABLE orders ADD COLUMN ref text UNIQUE" > plan.json; echo $?
 2
 $ jq -c '{format_version, table, disposition}' plan.json
-{"format_version": 54,"table":"orders","disposition":"rewrite-required"}
+{"format_version": 55,"table":"orders","disposition":"rewrite-required"}
 ```
 
 The exit code answers the question a pipeline asks first, without parsing

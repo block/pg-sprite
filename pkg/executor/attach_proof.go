@@ -31,6 +31,12 @@ import (
 // would route there for the new bound, so the caller adds the DEFAULT
 // partition's proof as late as it can and attaches as soon as it is
 // validated.
+//
+// The table may itself be partitioned. The ADD then gives every partition
+// below it an inherited copy, NOT VALID, under the same brief ACCESS
+// EXCLUSIVE on each, and the VALIDATE scans every leaf under SHARE UPDATE
+// EXCLUSIVE; the CHECK on the partitioned table reads validated only once
+// every copy is.
 
 // attachProofKind is which proof a CHECK carries.
 type attachProofKind string
@@ -73,10 +79,10 @@ var (
 	// rows of the DEFAULT partition inside it. The bound proof stays NOT
 	// VALID and enforced for new rows; the DEFAULT partition's is dropped.
 	errAttachProofViolation = errors.New("rows break the attach proof")
-	// errAttachProofNotPlainTable is returned when the table the proof goes
-	// on is not a plain table, such as a partitioned one. The schema is
-	// valid, and the step does not prove it online.
-	errAttachProofNotPlainTable = errors.New("the attach proof goes on a plain table")
+	// errAttachProofTableKind is returned when the relation the proof goes
+	// on is neither a plain nor a partitioned table, such as a foreign
+	// table, whose CHECK the server does not enforce on its rows.
+	errAttachProofTableKind = errors.New("the attach proof goes on a plain or partitioned table")
 )
 
 // sqlstateCheckConstraintViolation is check_violation.
@@ -259,11 +265,12 @@ func ensureAttachProof(ctx context.Context, pool *pgxpool.Pool, proof attachProo
 	return result, nil
 }
 
-// lockedTables is the one table the proof's ADD and DROP lock, with the
-// reads and writes their ACCESS EXCLUSIVE conflicts with. ONLY: neither
-// statement locks the table's partitions.
+// lockedTables is the table the proof's ADD and DROP lock, and every table
+// below it, with the reads and writes their ACCESS EXCLUSIVE conflicts with.
+// Both statements recurse: on a partitioned table, to every partition at
+// every level.
 func (p attachProof) lockedTables() []lockedTable {
-	return []lockedTable{{schema: p.schema, table: p.table, modes: readAndWriteLockModes()}}
+	return []lockedTable{{schema: p.schema, table: p.table, descendants: true, modes: readAndWriteLockModes()}}
 }
 
 // attachProofViolationOutcome says what the rows that broke the proof leave
@@ -404,15 +411,25 @@ func requireAttachProofState(ctx context.Context, q querier, proof attachProof, 
 
 // lockAndProveAttachProofTable takes SHARE UPDATE EXCLUSIVE on the table,
 // under the transaction's lock_timeout (LK-2), and proves under it that the
-// name still resolves to the table the run resolved, a plain table. The
-// lock excludes every other constraint change, a rename, and a detach until
-// the transaction ends, and does not block the table's writers.
+// name still resolves to the table the run resolved, a plain or partitioned
+// table. The server refuses the lock on a foreign table, and the step
+// returns that refusal as errAttachProofTableKind. The lock excludes every
+// other constraint change, a rename, and a detach until the transaction
+// ends, and does not block the table's writers. On a partitioned table it
+// also excludes every ATTACH, DETACH, and CREATE TABLE ... PARTITION OF
+// directly under it, and, once the ADD or VALIDATE runs and locks every
+// partition, at every level below it, so its partitions stay the ones the
+// statement recurses to.
 func lockAndProveAttachProofTable(ctx context.Context, tx pgx.Tx, proof attachProof) error {
 	_, err := tx.Exec(ctx, "LOCK TABLE ONLY "+pgx.Identifier{proof.schema, proof.table}.Sanitize()+" IN SHARE UPDATE EXCLUSIVE MODE")
 	if err != nil {
-		if pgErr, ok := errors.AsType[*pgconn.PgError](err); ok && pgErr.Code == sqlstateUndefinedTable {
+		pgErr, ok := errors.AsType[*pgconn.PgError](err)
+		if ok && pgErr.Code == sqlstateUndefinedTable {
 			return fmt.Errorf("%w: ST-7: table %s no longer exists under that name; it was renamed or dropped since the run resolved it",
 				ErrInvariantViolation, proof.qualified())
+		}
+		if ok && pgErr.Code == sqlstateWrongObjectType {
+			return fmt.Errorf("%w: %s: %s", errAttachProofTableKind, proof.qualified(), pgErr.Message)
 		}
 		return err
 	}
@@ -425,8 +442,8 @@ func lockAndProveAttachProofTable(ctx context.Context, tx pgx.Tx, proof attachPr
 	if err != nil {
 		return fmt.Errorf("prove table %s: %w", proof.qualified(), err)
 	}
-	if relkind != "r" {
-		return fmt.Errorf("%w: %s is of kind %q", errAttachProofNotPlainTable, proof.qualified(), relkind)
+	if relkind != "r" && relkind != "p" {
+		return fmt.Errorf("%w: %s is of kind %q", errAttachProofTableKind, proof.qualified(), relkind)
 	}
 	return nil
 }

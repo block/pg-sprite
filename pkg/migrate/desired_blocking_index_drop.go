@@ -93,8 +93,14 @@ func partitionedIndexDropDetail(report plan.Report, i int, ps plan.Statement) st
 			"partition, and every partition's index for as long as it runs",
 		i+1, ps.SQL, table)
 	if ps.Execution != planner.ExecutionBlockingIndexDrop {
-		return detail + "; this plan does not carry the drop as a blocking index drop, so desired-state execution does not run it — " +
-			"drop it deliberately with this plain DROP INDEX through the imperative front door, acknowledging both the blocking lock and the destructive drop for the table"
+		detail += "; this plan does not carry the drop as a blocking index drop, so desired-state execution does not run it — " +
+			"drop it deliberately with this plain DROP INDEX through the imperative front door, "
+		if ps.Drops != nil && ps.Drops.Invalid {
+			// The imperative door runs an invalid partitioned index's plain
+			// drop as the proven drop, which needs no blocking acknowledgement.
+			return detail + "acknowledging the destructive drop for the table; the index is invalid, so it runs as the proven drop of an unfinished build's leftover"
+		}
+		return detail + "acknowledging both the blocking lock and the destructive drop for the table"
 	}
 	return detail + fmt.Sprintf("; to run it under bounded budgets, review the plan, then rerun with ExpectedFingerprint %s, "+
 		"AllowDestructive %s, and AcceptBlocking %s in the request (on the command line, --expect-fingerprint %[1]s "+

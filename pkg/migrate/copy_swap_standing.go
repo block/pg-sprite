@@ -5,7 +5,11 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/jackc/pgx/v5"
+
+	"github.com/block/pg-sprite/pkg/executor"
 	"github.com/block/pg-sprite/pkg/schemachange"
+	"github.com/block/pg-sprite/pkg/verdict"
 )
 
 // This file is the CLI operator's account of a copy-and-swap run a refusal
@@ -14,7 +18,33 @@ import (
 // what stands on a *schemachange.StandingRunError beside its refusal, with
 // its own remedy in the library's option names; the verdict detail names
 // the CLI's commands instead, as copySwapStoppedRemedy's does, and a
-// library host routes on the verdict's cause.
+// library host routes on the verdict's cause. The verdict's StandingRun
+// carries the same leftovers typed, for a host that reads --json.
+
+// standingRunField is the verdict's typed record of what a stopped run
+// leaves, the same leftovers standing.Leftovers names in the detail. A hold
+// of a kind this package does not know is a broken contract with the
+// library, not a verdict.
+func standingRunField(standing *schemachange.StandingRunError) (*verdict.StandingRun, error) {
+	field := &verdict.StandingRun{
+		Shadow: pgx.Identifier{standing.Schema, standing.Shadow}.Sanitize(),
+		Phase:  standing.Phase.String(),
+	}
+	switch standing.Hold {
+	case schemachange.HoldReplicationSlot:
+		field.Hold = verdict.StandingHoldSlot
+		field.Slot = standing.Slot
+		if standing.Publication != "" {
+			field.Publication = pgx.Identifier{standing.Publication}.Sanitize()
+		}
+	case schemachange.HoldWriteFence:
+		field.Hold = verdict.StandingHoldWriteFence
+	default:
+		return nil, fmt.Errorf("%w: stopped run on %s.%s names a hold of unknown kind %q",
+			executor.ErrInvariantViolation, standing.Schema, standing.Table, standing.Hold)
+	}
+	return field, nil
+}
 
 // sourceChangedDetail is the detail of a resume refused as
 // resume-source-changed: the table was changed since the stopped run

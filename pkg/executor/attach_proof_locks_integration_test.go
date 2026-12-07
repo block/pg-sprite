@@ -2,7 +2,6 @@ package executor
 
 import (
 	"context"
-	"errors"
 	"sync"
 	"testing"
 	"time"
@@ -252,38 +251,5 @@ func TestDropAttachProofWaitsOutALongReader(t *testing.T) {
 		require.NoError(t, dropAttachProof(t.Context(), pool, p, 10*time.Second, nil))
 		_, exists := f.proofValidated(t, p)
 		assert.False(t, exists)
-	})
-}
-
-// A DEFAULT partition that is itself partitioned is a valid schema the step
-// does not prove: it is refused typed, not as an engine breach, and nothing
-// is added.
-func TestEnsureAttachProofRefusesAPartitionedTable(t *testing.T) {
-	withAttachProofServer(t, func(t *testing.T, newFixture func(t *testing.T) attachProofFixture) {
-		f := newFixture(t)
-		f.exec(t, `
-			CREATE TABLE %[1]s.events (
-				id bigint NOT NULL,
-				region text,
-				day date
-			) PARTITION BY RANGE (day);
-			CREATE TABLE %[1]s.events_default PARTITION OF %[1]s.events DEFAULT
-				PARTITION BY LIST (region);
-			CREATE TABLE %[1]s.events_default_eu PARTITION OF %[1]s.events_default
-				FOR VALUES IN ('eu');
-			CREATE TABLE %[1]s.events_2027_01 (
-				id bigint NOT NULL,
-				region text,
-				day date
-			)`)
-		_, exclusion, err := f.derive(t, attachJanuary)
-		require.NoError(t, err)
-		p := f.proofOn(t, attachProofDefault, "events_default", exclusion)
-
-		_, err = ensureAttachProof(t.Context(), f.pool, p, attachProofTestBudget, 0, nil, nil)
-		require.ErrorIs(t, err, errAttachProofNotPlainTable)
-		assert.False(t, errors.Is(err, ErrInvariantViolation), "a partitioned table is not an engine breach")
-		_, exists := f.proofValidated(t, p)
-		assert.False(t, exists, "nothing was added")
 	})
 }
