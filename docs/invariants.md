@@ -1161,7 +1161,10 @@ checkpoint row in `cutover` is refused by `InspectResume` and `Reconciler.Reconc
 table bears the source name, and a reconcile that dropped the slot or recopied the shadow
 behind a committed swap would be acting on a live table; the `Runner` writes the row
 to `cutover` before it calls `Cutover`, and on resume hands a `cutover` row to `InspectSwapped`
-first, continuing at `DropOldTable` on a committed swap and back through verify and gate on
+first, continuing at `DropOldTable` on a committed swap (a live run's, with its slot gone, its
+publication left, or its slot standing: `TestRunFinishesALiveRunsCommittedSwapWithoutDecoding`,
+`TestRunFinishesALiveRunsCommittedSwapWhosePublicationOutlivedIt`,
+`TestRunFinishesALiveRunsCommittedSwapWhoseSlotOutlivedIt`) and back through verify and gate on
 `ErrNotSwapped` — a live run writes such a row back to `catching_up` before it reads its slot,
 so the resume inspection never meets a `cutover` row whose swap is known to have rolled back.
 A restart (`RunOptions.Restart`) or a discard (`Runner.Discard`) answers a `cutover` row the
@@ -1632,7 +1635,7 @@ to the same rule (`goneRowProof`) and drops it, or one no row names, only throug
 publication `DROP TABLE` left publishing no table as the engine's (`TestRunnerDiscardGone*`,
 `TestReapOrphanSlotsRefusesAPublicationThatPublishesNoTable`); the slot
 is dropped once the swap has committed, before the old table is settled, and a run resumed on
-a swapped row drops the slot it left too). Each runner refuses the other kind's row as
+a swapped row drops the slot it left too, `TestRunFinishesALiveRunsCommittedSwapWhoseSlotOutlivedIt`). Each runner refuses the other kind's row as
 `resume-mode-mismatch`, an `environmental` refusal that writes nothing: a quiesced target's
 run never creates a slot and refuses a row naming a slot and publication, since a run without
 the slot would leave it behind as nobody's; a decoding target's run refuses a row that names
@@ -1846,7 +1849,10 @@ starts over; a resume of a `cutover` row whose swap the catalog shows committed 
 WAL, and `MeasureResumeHeld` reports it as `SwapCommitted`, while a `cutover` row whose swap
 did not commit is measured as any resume, pinned by
 `TestCheckCopySwapAdmitsFinishingACommittedSwapOnATightVolume` and
-`TestCheckCopySwapStillAsksACutoverRowWhoseSwapDidNotCommitForTheCopy`; the target that
+`TestCheckCopySwapStillAsksACutoverRowWhoseSwapDidNotCommitForTheCopy`, a swap outcome read that
+fails returned rather than read as not committed by
+`TestCheckCopySwapReturnsASwapOutcomeReadThatFails`, and a row whose proof does not decode asked
+for the copy by `TestCheckCopySwapDoesNotAdmitARowWhoseProofDoesNotDecodeAsFinishingASwap`; the target that
 admission mints reports `FinishesCommittedSwap`, and a `Runner` that finds a row asking for
 more under its lock refuses it as `finish-admission-stale` before it writes, pinned by
 `TestRunRefusesAFinishOnlyTargetOnceTheRowIsDone` and
