@@ -116,6 +116,74 @@ func TestCheckCopySwapDoesNotAskFinishingACommittedSwapForStatisticsAccess(t *te
 	require.NoError(t, err, "finishing the committed swap renames nothing")
 }
 
+// Finishing a committed swap creates nothing in the table's schema: it
+// drops the retained source as the table's owner, which needs the owner's
+// USAGE there and not CREATE. After the swap of
+//
+//	ALTER TABLE orders DROP COLUMN note
+//
+// committed on a table an ordinary role owns, the owner's own grants on
+// the schema are revoked:
+//
+//	REVOKE USAGE, CREATE ON SCHEMA <schema> FROM <owner>
+//
+// The resume that only finishes the swap is refused for USAGE alone. Then
+// USAGE is granted to PUBLIC, which the owner holds as every role does:
+//
+//	GRANT USAGE ON SCHEMA <schema> TO PUBLIC
+//
+// A fresh run and a restart, which build a shadow in the schema, are still
+// refused, granting the owner CREATE; the resume that only finishes the
+// swap is admitted and runs to done, dropping the retained source. The
+// table carries no statistics object, so every refusal here is the
+// owner's schema check, not the statistics renames' grants.
+func TestCheckCopySwapAsksFinishingACommittedSwapForTheOwnersUsageAlone(t *testing.T) {
+	sf, role := newShadowFixtureWithRole(t)
+	store, err := checkpoint.NewStore(sf.pool, checkpoint.Options{})
+	require.NoError(t, err)
+	f := runnerFixture{shadowFixture: sf, store: store}
+	f.createOrders(t)
+	f.exec(t, `DROP STATISTICS %s.orders_qty_sku_stat`)
+	owner := pgx.Identifier{role}.Sanitize()
+	schema := pgx.Identifier{f.schema}.Sanitize()
+	f.exec(t, `GRANT USAGE, CREATE ON SCHEMA %s TO `+owner)
+	f.exec(t, `ALTER TABLE %s.orders OWNER TO `+owner)
+	const alter = `ALTER TABLE %s.orders DROP COLUMN note`
+	f.commitSwapByHand(t, alter)
+	f.exec(t, `REVOKE USAGE, CREATE ON SCHEMA %s FROM `+owner)
+	env := preflight.CopySwapEnvironment{FreeDiskBytes: testutil.UnlimitedDisk}
+
+	_, err = schemachange.CheckCopySwap(t.Context(), f.pool, f.store, f.schema, "orders", env, schemachange.CopySwapResume)
+	privErr, ok := errors.AsType[*preflight.PrivilegeError](err)
+	require.True(t, ok, "finishing the swap drops the retained source as the owner, which needs USAGE: %v", err)
+	assert.Equal(t, role, privErr.Owner)
+	assert.Equal(t, `GRANT USAGE ON SCHEMA `+schema+` TO `+owner, privErr.Grant, "finishing the swap is not asked for CREATE")
+
+	f.exec(t, `GRANT USAGE ON SCHEMA %s TO PUBLIC`)
+	wantCreate := `GRANT CREATE ON SCHEMA ` + schema + ` TO ` + owner
+	_, err = preflight.CheckCopySwap(t.Context(), f.pool, f.schema, "orders", env)
+	privErr, ok = errors.AsType[*preflight.PrivilegeError](err)
+	require.True(t, ok, "a fresh run builds a shadow, which needs CREATE: %v", err)
+	assert.Equal(t, role, privErr.Owner)
+	assert.Equal(t, wantCreate, privErr.Grant, "USAGE held through PUBLIC reaches the owner")
+	_, err = schemachange.CheckCopySwap(t.Context(), f.pool, f.store, f.schema, "orders", env, schemachange.CopySwapRestart)
+	privErr, ok = errors.AsType[*preflight.PrivilegeError](err)
+	require.True(t, ok, "a restart is checked as a fresh run: %v", err)
+	assert.Equal(t, role, privErr.Owner)
+	assert.Equal(t, wantCreate, privErr.Grant)
+
+	target, err := schemachange.CheckCopySwap(t.Context(), f.pool, f.store, f.schema, "orders", env, schemachange.CopySwapResume)
+	require.NoError(t, err, "finishing the committed swap creates nothing, so CREATE is not asked")
+	assert.True(t, target.FinishesCommittedSwap())
+	result, err := f.runner(t, schemachange.RunOptions{}).Run(t.Context(), f.pool, target, f.alter(t, alter))
+	require.NoError(t, err)
+	assert.Equal(t, checkpoint.PhaseDone, result.Checkpoint.Phase)
+	assert.True(t, result.FinishedEarlierSwap, "the run only finished the earlier run's swap")
+	assert.True(t, result.OldTableDropped)
+	assert.False(t, f.relationExists(t, schemachange.OldName(f.schema, "orders")), "the owner dropped the retained source on USAGE alone")
+	assert.False(t, f.hasColumn(t, "orders", "note"))
+}
+
 // commitSwapByHand runs alter on orders up to and including the swap, by
 // hand, with the row saved the way the Runner saves it before calling
 // Cutover: a crash right after the swap's commit leaves exactly this, a

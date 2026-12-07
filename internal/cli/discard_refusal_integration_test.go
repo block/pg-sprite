@@ -286,3 +286,37 @@ func TestDiscardRefusesALiveRunForARoleWithoutReplicationAccess(t *testing.T) {
 	require.True(t, found, "the row stands")
 	assert.Equal(t, checkpoint.PhaseCatchingUp, row.Phase)
 }
+
+// A discard drops the shadow as the table's owner, so an owner that has
+// lost USAGE on the schema since the run stopped is refused end to end:
+// the discard command exits 2 with insufficient-privileges before anything
+// is dropped, and the shadow and the row stand. The engine role here is
+// the superuser, so the refusal is the owner's, not the engine role's.
+func TestDiscardRefusesAnOwnerWithoutSchemaUsage(t *testing.T) {
+	f := newDiscardFixture(t, testutil.NewDatabase(t, testutil.StartPostgres(t)))
+	role := testutil.NewRole(t, f.pool, "NOLOGIN")
+	owner := pgx.Identifier{role}.Sanitize()
+	t.Cleanup(func() {
+		// The role owns the table and holds a grant on the schema; hand
+		// them back so the role can be dropped.
+		ctx := context.WithoutCancel(t.Context())
+		_, err := f.pool.Exec(ctx, `REASSIGN OWNED BY `+owner+` TO CURRENT_USER`)
+		assert.NoError(t, err)
+		_, err = f.pool.Exec(ctx, `DROP OWNED BY `+owner)
+		assert.NoError(t, err)
+	})
+	f.exec(t, `GRANT USAGE, CREATE ON SCHEMA %s TO `+owner)
+	f.exec(t, `ALTER TABLE %s.orders OWNER TO `+owner)
+	stopped := f.stopRetypeAt(t, checkpoint.PhaseVerifying, true)
+	f.exec(t, `REVOKE USAGE ON SCHEMA %s FROM `+owner)
+
+	report, err := runDiscard(t, f.url, f.table())
+	require.ErrorIs(t, err, verdict.ErrRefused, "a discard that dropped nothing exits 2")
+	assert.Equal(t, discardOutcomeRefused, report.Outcome)
+	assert.Equal(t, string(verdict.ReasonInsufficientPrivileges), report.Cause)
+	assert.Empty(t, report.Shadow)
+	assert.True(t, f.relationPresent(t, stopped.ShadowTable), "the shadow stands")
+	row, found := f.row(t)
+	require.True(t, found, "the row stands")
+	assert.Equal(t, checkpoint.PhaseVerifying, row.Phase)
+}

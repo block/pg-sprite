@@ -113,7 +113,12 @@ func (d Discarded) Nothing() bool {
 // A slot is dropped over a replication connection, so a discard that
 // finds one refuses a shape whose privilege proof did not verify
 // replication access, before dropping anything, with an error wrapping
-// preflight.ErrCopySwapProofMismatch. Discard writes the checkpoint table
+// preflight.ErrCopySwapProofMismatch. The shadow is dropped as the
+// table's owner, so a discard that finds one refuses an owner without
+// USAGE on the table's schema, before dropping anything, with the
+// *preflight.PrivilegeError naming the owner and the grant
+// (preflight.CheckCopySwapOwnerUsage); it asks the owner for nothing
+// more, since a discard creates nothing. Discard writes the checkpoint table
 // into existence as Run does (checkpoint.Store.Ensure). An error is
 // returned beside what the call dropped before it, with Schema and Table
 // set: each leftover whose drop finished is named, and one whose drop the
@@ -241,6 +246,9 @@ func (r *Runner) discardStoppedRun(ctx context.Context, pool *pgxpool.Pool, lock
 			return discarded, err
 		}
 	}
+	if err := requireOwnerUsage(ctx, pool, shape, found); err != nil {
+		return discarded, err
+	}
 	done, err := r.discardRecorded(ctx, pool, lock, shape, cp, r.removeFenceOutsideQueue)
 	if done.shadow && found.shadow {
 		discarded.Shadow = ShadowName(shape.Schema(), shape.Table())
@@ -268,6 +276,9 @@ func (r *Runner) discardLeftovers(ctx context.Context, pool *pgxpool.Pool, lock 
 		return discarded, err
 	}
 	if err := requireReplication(shape, found); err != nil {
+		return discarded, err
+	}
+	if err := requireOwnerUsage(ctx, pool, shape, found); err != nil {
 		return discarded, err
 	}
 	if err := r.refuseUndroppableOrphan(ctx, shape, found); err != nil {
@@ -385,6 +396,20 @@ func requireReplication(shape discardTable, found leftovers) error {
 		return nil
 	}
 	return fmt.Errorf("%w: discarding %s.%s drops replication slot %s, but the proof the discard was handed did not verify replication access", preflight.ErrCopySwapProofMismatch, shape.Schema(), shape.Table(), shape.DecodingName())
+}
+
+// requireOwnerUsage refuses a discard that would drop a shadow its owner
+// cannot reach: the drop runs as the table's owner and names the shadow
+// through its schema, which needs the owner's USAGE there, and refusing
+// first keeps the drop from failing with permission denied once the
+// discard has started. A discard that finds no shadow drops nothing as
+// the owner and is not asked.
+func requireOwnerUsage(ctx context.Context, pool *pgxpool.Pool, shape preflight.CopySwapShape, found leftovers) error {
+	if !found.shadow {
+		return nil
+	}
+	// INV: ST-6 — the owner's access is proven before the first drop.
+	return preflight.CheckCopySwapOwnerUsage(ctx, pool, shape)
 }
 
 // discardTable is what a discard reads from either proof it takes: the
