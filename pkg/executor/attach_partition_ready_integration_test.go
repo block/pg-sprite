@@ -227,6 +227,86 @@ func TestAttachPartitionOnlineWaitsOutAReaderOnTheReferencedTable(t *testing.T) 
 	})
 }
 
+// A reader holds accounts and the step does not wait for it. The ATTACH
+// adopts the table's foreign key by dropping that key's triggers on
+// accounts, which needs ACCESS EXCLUSIVE there, so it ends on its lock
+// budget and the table stays standalone. This is the server behavior the
+// reader wait above exists for.
+func TestAttachPartitionOnlineAReaderOfTheReferencedTableBlocksTheAttach(t *testing.T) {
+	withAttachProofServer(t, func(t *testing.T, newFixture func(t *testing.T) attachProofFixture) {
+		f := newFixture(t)
+		f.exec(t, eventsWithAccountsParent)
+		f.exec(t, events2027AccountsFK)
+		target := f.attachTarget(t)
+		release, _ := f.holdLock(t, "accounts", "ACCESS SHARE")
+		defer release()
+
+		_, err := attachPartitionOnline(t.Context(), f.pool, target,
+			Budget{LockTimeout: 200 * time.Millisecond, StatementTimeout: 5 * time.Second}, 0, nil, nil)
+		var budgetErr *BudgetError
+		require.ErrorAs(t, err, &budgetErr)
+		assert.Equal(t, CauseLock, budgetErr.Cause)
+		assert.Empty(t, f.partitionBound(t, "events_2027"), "events_2027 stays standalone")
+	})
+}
+
+// A reader holds accounts, which only a NOT ENFORCED foreign key of the
+// parent references. Such a key has no triggers on accounts for the ATTACH
+// to drop, and the ATTACH locks accounts only against writers, so the step
+// does not wait for the reader: it attaches while the reader still holds
+// accounts, well inside the holder wait it was given.
+func TestAttachPartitionOnlineDoesNotWaitOutAReaderOfANotEnforcedReferencedTable(t *testing.T) {
+	withAttachProofServer(t, func(t *testing.T, newFixture func(t *testing.T) attachProofFixture) {
+		f := newFixture(t)
+		if major := f.serverMajor(t); major < 18 {
+			t.Skipf("PostgreSQL %d has no NOT ENFORCED foreign key", major)
+		}
+		f.exec(t, `
+			CREATE TABLE %[1]s.accounts (
+				id bigint PRIMARY KEY
+			);
+			CREATE TABLE %[1]s.events (
+				id bigint NOT NULL,
+				day date NOT NULL,
+				account_id bigint
+			) PARTITION BY RANGE (day);
+			ALTER TABLE %[1]s.events
+				ADD CONSTRAINT events_account_fk FOREIGN KEY (account_id)
+				REFERENCES %[1]s.accounts (id) NOT ENFORCED;
+			CREATE TABLE %[1]s.events_default PARTITION OF %[1]s.events DEFAULT;
+			CREATE TABLE %[1]s.events_2027 (
+				id bigint NOT NULL,
+				day date NOT NULL,
+				account_id bigint
+			);
+			INSERT INTO %[1]s.events_2027 VALUES (1, '2027-03-01', 99)`)
+		target := f.attachTarget(t)
+		release, _ := f.holdLock(t, "accounts", "ACCESS SHARE")
+		defer release()
+
+		type outcome struct {
+			res attachPartitionResult
+			err error
+		}
+		done := make(chan outcome, 1)
+		var wg sync.WaitGroup
+		defer wg.Wait()
+		wg.Go(func() {
+			res, err := attachPartitionOnline(t.Context(), f.pool, target, attachPartitionBudget, time.Minute, nil, nil)
+			done <- outcome{res, err}
+		})
+		attachDeadline := time.After(15 * time.Second)
+		select {
+		case got := <-done:
+			require.NoError(t, got.err)
+			assert.Equal(t, attachPartitionAttached, got.res.action)
+		case <-attachDeadline:
+			release()
+			t.Fatal("the step waited for a reader the ATTACH does not conflict with")
+		}
+	})
+}
+
 // A writer holds event_notes, whose foreign key references the parent. The
 // ATTACH takes SHARE ROW EXCLUSIVE on event_notes to give the new partition
 // the foreign key's triggers, so the step waits the writer out the same way.

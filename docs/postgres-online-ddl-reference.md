@@ -305,7 +305,10 @@ of the attach's transaction (PostgreSQL 14 takes it only on the partitions of a 
 referenced table). Creating the foreign key instead
 takes only `SHARE ROW EXCLUSIVE` there, but scans the attached table. pg-sprite's online
 attach therefore waits, outside the lock queue, for readers as well as writers of each
-referenced table to finish before it attaches, as it does for the attached table.
+referenced table to finish before it attaches, as it does for the attached table. A
+PostgreSQL 18 `NOT ENFORCED` foreign key has no triggers to drop, and the attach locks its
+referenced table only against writers, so a table that only such keys reference has only
+its writers waited for.
 
 The attach also refuses, outright, a table that lacks one of the parent's `CHECK` constraints
 under the same name and validated, or that allows NULL in a column the parent declares

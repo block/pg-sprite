@@ -206,11 +206,13 @@ func (t attachPartitionTarget) validate() error {
 //
 // Before the ATTACH requests its locks, the step waits outside the lock
 // queue, up to holderWait, while a reader or writer holds the table or the
-// DEFAULT partition, or a writer holds a table the ATTACH reaches through a
-// foreign key, and reports the wait to tracker, which may be nil. The
-// transaction then takes the ATTACH's locks in the server's own order,
-// proves under them that the statement's names resolve to the tables the
-// run resolved and decides again as in the first read, runs the ATTACH,
+// DEFAULT partition, or a table the ATTACH reaches through a foreign key:
+// a reader or writer of a table an enforced foreign key of the parent
+// references, a writer of any other such table. It reports the wait to
+// tracker, which may be nil. The transaction then takes the ATTACH's locks
+// in the server's own order, proves under them that the statement's names
+// resolve to the tables the run resolved and decides again as in the first
+// read, runs the ATTACH,
 // proves the table a partition of the parent, and drops the proofs, all
 // under b. The caller holds the parent's advisory table lock (LK-1).
 func attachPartitionOnline(ctx context.Context, pool *pgxpool.Pool, t attachPartitionTarget, b Budget,

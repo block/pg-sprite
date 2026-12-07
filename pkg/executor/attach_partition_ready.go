@@ -233,11 +233,17 @@ func tableDeleteSetColumns(p catalogFK, key []int16) ([]int16, bool) {
 // it locks ACCESS EXCLUSIVE, with its partitions when it is partitioned:
 // adopting the table's foreign key drops that key's own action triggers on
 // the referenced table, and the online attach adopts every one, so its
-// readers and writers are both waited out. Each table whose own foreign key
-// references the parent (CloneFkReferenced) it locks at most SHARE ROW
-// EXCLUSIVE, so only its writers are. The ATTACH requests these locks while
-// it holds ACCESS EXCLUSIVE on the table and the DEFAULT partition, so their
-// holders are waited out before it runs. A table both references and is
+// readers and writers are both waited out. A NOT ENFORCED key has no action
+// triggers to drop, and the ATTACH locks its referenced table only against
+// writers, so a table that only NOT ENFORCED keys reference has only its
+// writers waited out. On PostgreSQL 14 a partitioned referenced table's
+// root is locked only against writers, and only its partitions ACCESS
+// EXCLUSIVE, so a reader of the root alone is waited out though it does not
+// block the ATTACH: the wait is longer than needed, never shorter. Each
+// table whose own foreign key references the parent (CloneFkReferenced) it
+// locks at most SHARE ROW EXCLUSIVE, so only its writers are. The ATTACH
+// requests these locks while it holds ACCESS EXCLUSIVE on the table and the
+// DEFAULT partition, so their holders are waited out before it runs. A table both references and is
 // referenced by keeps the wider set.
 func attachForeignKeyLockedTables(ctx context.Context, q querier, parentFKs []catalogFK, parentOID uint32) ([]lockedTable, error) {
 	type locked struct {
@@ -245,8 +251,16 @@ func attachForeignKeyLockedTables(ctx context.Context, q querier, parentFKs []ca
 		modes []string
 	}
 	var want []locked
+	enforced := map[uint32]bool{}
 	for _, fk := range parentFKs {
-		want = append(want, locked{oid: fk.refOID, modes: readAndWriteLockModes()})
+		enforced[fk.refOID] = enforced[fk.refOID] || !fk.notEnforced
+	}
+	for _, fk := range parentFKs {
+		modes := writeLockModes()
+		if enforced[fk.refOID] {
+			modes = readAndWriteLockModes()
+		}
+		want = append(want, locked{oid: fk.refOID, modes: modes})
 	}
 	rows, err := q.Query(ctx, attachReferencingTablesSQL, parentOID)
 	if err != nil {
