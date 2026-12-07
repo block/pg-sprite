@@ -93,6 +93,15 @@ func (c *MigrateCmd) runDryRun(ctx context.Context, out io.Writer) error {
 		return c.writeDryRunReport(out, report)
 	}
 
+	opts := c.options(logger)
+	// The apply hands an index rename and a statement that names a type to
+	// its own executor, which rejects every acknowledgement that does not
+	// apply to it before it reads the index or type, so the dry run does
+	// too: an acknowledgement on a rename of a missing index ends in the
+	// acknowledgement error, not the missing index.
+	if err := migrate.RejectOwnExecutorAcks(st, opts); err != nil {
+		return err
+	}
 	facts, err := migrate.LiveFacts(ctx, pool, st)
 	if err != nil {
 		return err
@@ -111,19 +120,6 @@ func (c *MigrateCmd) runDryRun(ctx context.Context, out io.Writer) error {
 	routed := router.Route([]planner.Plan{classified})
 	logger.Debug("statement routed",
 		"route", string(classified.Route), "disposition", string(routed.Disposition))
-	opts := c.options(logger)
-	// The apply checks that --restart and --block-writes name the target
-	// table, and that a restart has a copy-and-swap run to start over,
-	// before its stopped-run, destructive, and copy-and-swap gates, and so
-	// does the dry run. A missing target
-	// table keeps its table-not-found report, and an index rename, an
-	// enum value add, and an enum type create run through their own
-	// executors before the apply reads either acknowledgement.
-	// A statement that names a type refuses every acknowledgement that
-	// names a table before its executor runs, and so does the dry run.
-	if err := migrate.RejectTypeStatementAcks(st, opts); err != nil {
-		return err
-	}
 	// Every forecast below of a copy-and-swap run stopped on the table
 	// answers from this one read of its checkpoint row, so a row that
 	// finishes or is discarded while the dry run reads cannot give a plan
@@ -133,8 +129,13 @@ func (c *MigrateCmd) runDryRun(ctx context.Context, out io.Writer) error {
 	if err != nil {
 		return err
 	}
+	// The apply checks that --restart and --block-writes name the target
+	// table, and that a restart has a copy-and-swap run to start over,
+	// before its stopped-run, destructive, and copy-and-swap gates, and so
+	// does the dry run. A missing target table keeps its table-not-found
+	// report.
 	tableFound := facts.TableExists == nil || *facts.TableExists
-	if tableFound && !runsOwnExecutor(st) {
+	if tableFound {
 		if err := migrate.CheckCopySwapAcknowledgements(st, stopped, routed.Statements[0], opts); err != nil {
 			return err
 		}

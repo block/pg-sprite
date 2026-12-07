@@ -23,10 +23,31 @@ import (
 // error, with nothing executed. Call it once st is routed and before its
 // first gate, as Run checks the acknowledgements before any gate refuses.
 // stopped is the [StoppedRun] of the resolved target schema.table.
+//
+// Run sends an index rename, an enum value add, an enum type create, and
+// the CREATE TABLE ... PARTITION OF of an online partition create to their
+// own executors before it resolves a target or reads these
+// acknowledgements, and each executor refuses them as not applying to it.
+// For those statements the error is that executor's, whatever table the
+// acknowledgement names: [ErrIndexRenameAcknowledgement],
+// [ErrEnumValueAcknowledgement], or [ErrCreatePartitionAcknowledgement].
+// It is returned before any database access, as is the mismatch error. A
+// CREATE TABLE ... PARTITION OF that Run's gate refuses, such as one whose
+// partition is not schema-qualified, never reaches its executor, so the
+// check returns nil for it and leaves the outcome to that gate's refusal.
+//
+// Only the copy-and-swap acknowledgements are checked here. With neither
+// set, the check returns nil, and a force, allow-destructive, or
+// accept-default-write-window acknowledgement is left to its own check
+// ([RejectOwnExecutorAcks], [AdmitAllowDestructiveAck],
+// [AdmitAcceptDefaultWriteWindow]).
 func CheckCopySwapAcknowledgements(st statement.Statement, stopped StoppedRun, rs router.Statement, opts Options) error {
 	schema := stopped.schema
 	if opts.CopySwap.Restart == "" && opts.CopySwap.BlockWrites == "" {
 		return nil
+	}
+	if ownExecutor, err := rejectOwnExecutorAcks(st, opts); ownExecutor {
+		return err
 	}
 	target, err := resolveAdmissionTarget(st, schema, "check copy-and-swap acknowledgements")
 	if err != nil {
@@ -49,6 +70,45 @@ func CheckCopySwapAcknowledgements(st statement.Statement, stopped StoppedRun, r
 		return nil
 	}
 	return checkRestartRoute(target, rs)
+}
+
+// RejectOwnExecutorAcks returns the error [Run] returns for opts'
+// acknowledgements when it hands st to its own executor before reading any
+// table: [ErrIndexRenameAcknowledgement] for an index rename,
+// [ErrEnumValueAcknowledgement] for an enum value add or enum type create,
+// and [ErrCreatePartitionAcknowledgement] for the CREATE TABLE ... PARTITION
+// OF of an online partition create. It reads nothing, so a dry run calls it
+// before it reads the index or type the statement names, as the apply
+// rejects the acknowledgement before it looks for either. Any other
+// statement, and a partition create Run's gate refuses, passes.
+func RejectOwnExecutorAcks(st statement.Statement, opts Options) error {
+	_, err := rejectOwnExecutorAcks(st, opts)
+	return err
+}
+
+// rejectOwnExecutorAcks reports whether [Run] sends st to its own executor
+// before it reads the table acknowledgements and, when it does, returns the
+// error that executor's acknowledgement check returns for opts.
+func rejectOwnExecutorAcks(st statement.Statement, opts Options) (bool, error) {
+	switch st.Kind() {
+	case statement.KindRenameIndex:
+		return true, rejectIndexRenameAcks(opts)
+	case statement.KindAddEnumValue, statement.KindCreateEnumType:
+		return true, RejectTypeStatementAcks(st, opts)
+	case statement.KindCreateTable:
+		// Only a PARTITION OF the online create takes reaches its executor.
+		// Run's gate refuses any other CREATE TABLE first, and so does it a
+		// partition create in a form the online create does not take, such
+		// as an unqualified partition: that refusal, not an acknowledgement
+		// error, is where Run ends.
+		if _, refused, handled := gateCreatePartition(st); handled {
+			if refused {
+				return true, nil
+			}
+			return true, rejectCreatePartitionAcks(opts)
+		}
+	}
+	return false, nil
 }
 
 // AdmitCopySwapPreflight is the dry run's reading of the copy-and-swap
