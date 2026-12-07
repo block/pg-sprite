@@ -195,7 +195,7 @@ func TestDiffSerialSequenceTypeNamesTheWayForward(t *testing.T) {
 		_, err := Diff("public", serial("integer"), serial("bigint"))
 		require.ErrorIs(t, err, ErrUnsupportedChange)
 		assert.Equal(t, `unsupported schema change: column "id" owns a sequence of type integer, and the file declares it bigserial. Changing a column's type never retypes its sequence, and the next plan changes the column once the sequence is widened. Run ALTER SEQUENCE events_id_seq AS bigint on the target, then plan again`, err.Error())
-		assert.Equal(t, &SerialSequenceType{Column: "id", Sequence: "events_id_seq", Live: "integer", Desired: "bigint", ColumnRetyped: true}, detail(t, err))
+		assert.Equal(t, &SerialSequenceType{Column: "id", Sequence: "events_id_seq", Live: "integer", Desired: "bigint", DesiredColumn: "bigint", DesiredSerial: "bigserial", Widens: true, ColumnRetyped: true}, detail(t, err))
 	})
 	// The live column's type can differ from its sequence's, so the refusal
 	// names the sequence's type: a bigint column holding a smallint sequence,
@@ -208,7 +208,7 @@ func TestDiffSerialSequenceTypeNamesTheWayForward(t *testing.T) {
 		assert.Contains(t, err.Error(), `column "id" owns a sequence of type smallint, and the file declares it serial.`)
 		assert.True(t, strings.HasSuffix(err.Error(), "Run ALTER SEQUENCE events_id_seq AS integer on the target, then plan again"), err.Error())
 		assert.NotContains(t, err.Error(), "smallserial")
-		assert.Equal(t, &SerialSequenceType{Column: "id", Sequence: "events_id_seq", Live: "smallint", Desired: "integer", ColumnRetyped: true}, detail(t, err))
+		assert.Equal(t, &SerialSequenceType{Column: "id", Sequence: "events_id_seq", Live: "smallint", Desired: "integer", DesiredColumn: "integer", DesiredSerial: "serial", Widens: true, ColumnRetyped: true}, detail(t, err))
 	})
 	t.Run("a sequence widened ahead of its column", func(t *testing.T) {
 		live := serial("integer")
@@ -223,13 +223,23 @@ func TestDiffSerialSequenceTypeNamesTheWayForward(t *testing.T) {
 		_, err := Diff("public", live, serial("bigint"))
 		require.ErrorIs(t, err, ErrUnsupportedChange)
 		assert.Equal(t, `unsupported schema change: column "id" owns a sequence of type integer, but the desired column's sequence is bigint, and changing the column's type never retypes its sequence; run ALTER SEQUENCE events_id_seq AS bigint on the target first`, err.Error())
-		assert.Equal(t, &SerialSequenceType{Column: "id", Sequence: "events_id_seq", Live: "integer", Desired: "bigint"}, detail(t, err))
+		assert.Equal(t, &SerialSequenceType{Column: "id", Sequence: "events_id_seq", Live: "integer", Desired: "bigint", DesiredColumn: "bigint", DesiredSerial: "bigserial", Widens: true}, detail(t, err))
+	})
+	// A file can declare the sequence with a type of its own, so the detail
+	// carries the column's type apart from the sequence's, and names no
+	// serial shorthand, since none declares that pair.
+	t.Run("an integer column declared with a bigint sequence", func(t *testing.T) {
+		desired := serial("integer")
+		desired.Columns[0].Sequence = &SequenceOptions{Type: "bigint"}
+		_, err := Diff("public", serial("smallint"), desired)
+		require.ErrorIs(t, err, ErrUnsupportedChange)
+		assert.Equal(t, &SerialSequenceType{Column: "id", Sequence: "events_id_seq", Live: "smallint", Desired: "bigint", DesiredColumn: "integer", Widens: true, ColumnRetyped: true}, detail(t, err))
 	})
 	t.Run("bigserial becomes serial", func(t *testing.T) {
 		_, err := Diff("public", serial("bigint"), serial("integer"))
 		require.ErrorIs(t, err, ErrUnsupportedChange)
 		assert.Equal(t, `unsupported schema change: column "id" owns a sequence of type bigint, but the desired column's sequence is integer; declare the column bigserial in the file to keep the live sequence`, err.Error())
-		assert.Equal(t, &SerialSequenceType{Column: "id", Sequence: "events_id_seq", Live: "bigint", Desired: "integer", ColumnRetyped: true}, detail(t, err),
+		assert.Equal(t, &SerialSequenceType{Column: "id", Sequence: "events_id_seq", Live: "bigint", Desired: "integer", DesiredColumn: "integer", DesiredSerial: "serial", ColumnRetyped: true}, detail(t, err),
 			"the column's type differs too, though this refusal keeps the live sequence")
 	})
 }

@@ -1201,7 +1201,16 @@ func checkSerialSequenceType(live, desired Column) error {
 	if have == want {
 		return nil
 	}
-	detail := &SerialSequenceType{Column: live.Name, Sequence: live.SequenceName, Live: have, Desired: want, ColumnRetyped: live.Type != desired.Type}
+	detail := &SerialSequenceType{
+		Column:        live.Name,
+		Sequence:      live.SequenceName,
+		Live:          have,
+		Desired:       want,
+		DesiredColumn: desired.Type,
+		DesiredSerial: serialShorthand(desired),
+		Widens:        narrows(want, have),
+		ColumnRetyped: live.Type != desired.Type,
+	}
 	if narrows(have, want) {
 		// Narrowing the sequence fails once it has issued a value past the
 		// narrower type's maximum, so the file is what changes. When only
@@ -1268,6 +1277,16 @@ func serialOf(sequenceType string) string {
 	default:
 		return "bigserial"
 	}
+}
+
+// serialShorthand names the serial type a column with an owned sequence
+// declares, or "" when the sequence's type differs from the column's, or the
+// column's type is one no serial names.
+func serialShorthand(c Column) string {
+	if sequenceWidth(c.Type) == 0 || sequenceType(c) != c.Type {
+		return ""
+	}
+	return serialOf(c.Type)
 }
 
 // sequenceType is the type of the sequence a column owns: the declared
