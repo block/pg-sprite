@@ -25,10 +25,10 @@ func TestOwnerSchemaRefusalGrantsExactlyWhatTheOwnerLacks(t *testing.T) {
 	require.NotNil(t, createOnly)
 	assert.Equal(t, `GRANT CREATE ON SCHEMA "app" TO "app_owner"`, createOnly.Grant)
 
-	usageOnly := ownerSchemaRefusal("app_owner", "app", false, true, ownerDropHint)
+	usageOnly := ownerSchemaRefusal("app_owner", "app", false, true, ownerDiscardHint)
 	require.NotNil(t, usageOnly)
 	assert.Equal(t, `GRANT USAGE ON SCHEMA "app" TO "app_owner"`, usageOnly.Grant)
-	assert.Equal(t, ownerDropHint, usageOnly.Hint)
+	assert.Equal(t, ownerDiscardHint, usageOnly.Hint)
 }
 
 // A missing owner or schema is named, since a dropped role and a dropped

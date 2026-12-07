@@ -1841,7 +1841,9 @@ drops the retained source as the owner, pinned by
 `TestCheckCopySwapAsksFinishingACommittedSwapForTheOwnersUsageAlone`, and the same
 `USAGE` alone checked by `Runner.Discard` before it drops a shadow
 (`CheckCopySwapOwnerUsage`), pinned by
-`TestRunnerDiscardRefusesAnOwnerWithoutSchemaUsageBeforeDroppingAnything`; then `wal_level`, the derived
+`TestRunnerDiscardRefusesAnOwnerWithoutSchemaUsageBeforeDroppingAnything`, and by
+`Runner.DiscardGone` for the shadow's recorded owner (`CheckShadowOwnerUsage`), pinned by
+`TestRunnerDiscardGoneRefusesAShadowOwnerWithoutSchemaUsageBeforeDroppingAnything`; then `wal_level`, the derived
 slot name's availability, slot and WAL-sender headroom — no free slot asked of a resume
 whose own slot `MeasureResumeHeld` finds standing (`CopySwapHeld.Slot`), since a clean
 resume reopens its stream on that slot and a reconcile drops it before creating the

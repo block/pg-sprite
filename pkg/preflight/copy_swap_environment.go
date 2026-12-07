@@ -236,8 +236,15 @@ func CheckCopySwapEnvironment(ctx context.Context, pool *pgxpool.Pool, shape Cop
 	}
 	// A run that only finishes a committed swap creates nothing in the
 	// schema: it drops the retained source as the owner, which needs USAGE
-	// alone.
-	if err := checkCopySwapOwnerSchema(ctx, pool, shape, !env.Held.SwapCommitted); err != nil {
+	// alone. A finish that finds the retained source already gone still
+	// needs it, since the drop locks that name as the owner to learn it is
+	// gone; under KeepOld nothing runs as the owner, but this check runs
+	// before the Runner's options are known, so every finish is asked.
+	hint := ownerBuildHint
+	if env.Held.SwapCommitted {
+		hint = ownerFinishHint
+	}
+	if err := checkOwnerSchema(ctx, pool, shape.OwnerRole(), shape.Schema(), shape.Table(), !env.Held.SwapCommitted, hint); err != nil {
 		return CopySwapTarget{}, err
 	}
 	facts, err := gatherCopySwapEnvironmentFacts(ctx, pool, shape)
