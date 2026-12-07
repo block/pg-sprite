@@ -315,7 +315,8 @@ const (
 	// ExecutionUnfinishedPartitionedIndexDrop: the one step is the plain
 	// DROP INDEX of a partitioned table's invalid index, the leftover of a
 	// partitioned index build that did not finish, which a desired file no
-	// longer declares. It runs as the engine's proven drop, not as the
+	// longer declares or migrate --alter names in a plain DROP INDEX. It
+	// runs as the engine's proven drop, not as the
 	// statement: under the table's advisory lock, which refuses the drop
 	// while a pg-sprite run holds it, after the progress view shows no
 	// index build on the table or any partition, and in one engine-owned
@@ -1951,6 +1952,14 @@ func classifyOp(op statement.Op, st statement.Statement, facts Facts, sql string
 		// default applies to rows written later, and dropping a NOT NULL
 		// or a constraint has nothing to check. An index the drop takes
 		// with it is removed as a file, not read.
+		d.Route, d.Reason = RouteNative, ReasonMetadataOnly
+		d.ProvenCatalogOnly = true
+
+	case statement.OpSetIdentity:
+		// The identity kind is a flag on the column's catalog row. The
+		// column's sequence and the table's rows are not touched, and no
+		// user code runs. Rows written later are checked against the new
+		// kind: GENERATED ALWAYS refuses an explicit value for the column.
 		d.Route, d.Reason = RouteNative, ReasonMetadataOnly
 		d.ProvenCatalogOnly = true
 

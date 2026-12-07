@@ -212,29 +212,6 @@ func TestAttachPartitionOnlineStopsAtARowOutsideTheBound(t *testing.T) {
 	})
 }
 
-// The run takes a plain table only: a partitioned table, which the attach
-// would make a sub-partition, is refused before anything is added.
-func TestAttachPartitionOnlineRefusesAPartitionedTable(t *testing.T) {
-	withAttachProofServer(t, func(t *testing.T, newFixture func(t *testing.T) attachProofFixture) {
-		f := newFixture(t)
-		f.exec(t, ordersAttachParent)
-		f.exec(t, `
-			CREATE TABLE %[1]s.orders_2028 (
-				id bigint,
-				day date,
-				region text,
-				total int,
-				customer_id bigint
-			) PARTITION BY LIST (region)`)
-
-		_, err := f.attachOnline(t, f.pool, `ALTER TABLE %[1]s.orders
-			ATTACH PARTITION orders_2028
-			FOR VALUES FROM ('2028-01-01') TO ('2029-01-01')`, attachFlowOptions, RunStep{})
-		require.ErrorIs(t, err, ErrAttachPartitionTable)
-		assert.Empty(t, f.proofConstraints(t, "orders_2028"))
-	})
-}
-
 // A table that is already a partition of another parent is refused before
 // anything is added to it: it is the caller's table, not a run's state gone
 // wrong.

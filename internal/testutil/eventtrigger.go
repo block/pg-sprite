@@ -46,6 +46,15 @@ const eventTriggerDrainPoll = 20 * time.Millisecond
 // was not dropped.
 var errEventTriggerDrainTimedOut = errors.New("event trigger drain timed out")
 
+// DisableEventTrigger disables the event trigger InstallEventTrigger
+// installed for schema and name, so the rest of the test runs without it.
+// Its drop at the end of the test is unchanged.
+func DisableEventTrigger(t *testing.T, pool *pgxpool.Pool, schema, name string) {
+	t.Helper()
+	_, err := pool.Exec(t.Context(), "ALTER EVENT TRIGGER "+pgx.Identifier{schema + "_" + name}.Sanitize()+" DISABLE")
+	require.NoError(t, err)
+}
+
 // InstallEventTrigger creates the plpgsql event-trigger function
 // schema.name() with the given body and an event trigger on event that
 // calls it, and registers their drop for the end of the test. Event

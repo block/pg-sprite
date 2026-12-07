@@ -12,6 +12,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/block/pg-sprite/pkg/preflight"
 	"github.com/block/pg-sprite/pkg/progress"
 	"github.com/block/pg-sprite/pkg/statement"
 )
@@ -203,10 +204,7 @@ func (s partitionedFKSpec) validateCodes() error {
 func (s partitionedFKSpec) clause() string {
 	match, _ := fkMatchClause(s.match)
 	onUpdate, _ := fkActionClause(s.onUpdate)
-	onDelete, _ := fkActionClause(s.onDelete)
-	if len(s.deleteSetColumns) > 0 {
-		onDelete += " (" + quotedColumns(s.deleteSetColumns) + ")"
-	}
+	onDelete := s.onDeleteClause()
 	deferrable := "NOT DEFERRABLE"
 	if s.deferrable {
 		deferrable = "DEFERRABLE"
@@ -222,6 +220,16 @@ func (s partitionedFKSpec) clause() string {
 	return "FOREIGN KEY (" + quotedColumns(s.columns) + ") REFERENCES " +
 		pgx.Identifier{s.refSchema, s.refTable}.Sanitize() + refColumns +
 		match + " ON UPDATE " + onUpdate + " ON DELETE " + onDelete + " " + deferrable + " " + initially
+}
+
+// onDeleteClause renders the foreign key's ON DELETE action with its column
+// list, as ALTER TABLE spells it after ON DELETE.
+func (s partitionedFKSpec) onDeleteClause() string {
+	onDelete, _ := fkActionClause(s.onDelete)
+	if len(s.deleteSetColumns) > 0 {
+		onDelete += " (" + quotedColumns(s.deleteSetColumns) + ")"
+	}
+	return onDelete
 }
 
 // quotedColumns joins column names, each quoted.
@@ -286,9 +294,9 @@ func ensureLeafForeignKey(ctx context.Context, pool *pgxpool.Pool, fk resolvedFK
 	if err := b.validate(); err != nil {
 		return leafFKResult{}, err
 	}
-	if node.relkind != "r" {
-		return leafFKResult{}, fmt.Errorf("%w: partition %s is of kind %q, and the foreign key step takes a leaf partition",
-			ErrInvariantViolation, node.qualified(), node.relkind)
+	if !leafFKStepTakes(node, fk.serverMajor) {
+		return leafFKResult{}, fmt.Errorf("%w: %s %s is of kind %q, and the foreign key step takes a leaf partition, or a standalone partitioned table from PostgreSQL %d",
+			ErrInvariantViolation, node.noun(), node.qualified(), node.relkind, preflight.PartitionedNotValidForeignKeyMajor)
 	}
 	tx := briefTx{pool: pool}
 	name := derivedPartitionIndexName(fk.spec.name, node.oid)
@@ -328,6 +336,22 @@ func ensureLeafForeignKey(ctx context.Context, pool *pgxpool.Pool, fk resolvedFK
 	return result, nil
 }
 
+// leafFKStepTakes reports whether the step can give the node its foreign
+// key: a plain table, or a partitioned table an ATTACH PARTITION will
+// attach on a server that takes ADD FOREIGN KEY ... NOT VALID on a
+// partitioned table. There the ADD gives every partition below it a copy,
+// NOT VALID, and the VALIDATE validates each of them, so the table's
+// foreign key reads validated only once every copy is.
+func leafFKStepTakes(node partitionNode, serverMajor int) bool {
+	if node.relkind == "r" {
+		return true
+	}
+	if node.relkind != "p" || !node.standalone {
+		return false
+	}
+	return !partitionedFKBuildNeeded(serverMajor)
+}
+
 // reportLeafFKStatement tells started, when set, that a statement is about
 // to run.
 func reportLeafFKStatement(started leafFKStatementStarted, op progress.Operation, sql string) {
@@ -363,7 +387,10 @@ func leafFKValidateSQL(node partitionNode, constraint string) string {
 // name and adopted by nothing; the definition includes the referenced
 // table's OID, so a name that resolves to another table rolls the ADD back.
 // A rerun after an unknown commit outcome finds the foreign key and
-// validates it.
+// validates it. On a partitioned table an ATTACH PARTITION will attach, the
+// server's ADD recurses and takes SHARE ROW EXCLUSIVE on every partition
+// below it too, each wait bounded by lock_timeout, so the transaction holds
+// the whole tree until it commits.
 func addLeafForeignKey(ctx context.Context, tx briefTx, fk resolvedFK, node partitionNode, name, addSQL string) (leafFKPlan, bool, error) {
 	var plan leafFKPlan
 	added := false
