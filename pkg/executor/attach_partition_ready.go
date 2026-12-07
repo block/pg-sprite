@@ -89,9 +89,11 @@ func readAttachTableFacts(ctx context.Context, q querier, t attachPartitionTarge
 		return f, err
 	}
 	parentName := "table " + strconv.FormatUint(uint64(t.parentOID), 10)
-	if f.parentFKs, err = readForeignKeys(ctx, q, t.parentOID, parentName, f.indexes.serverMajor); err != nil {
+	parentFKs, err := readForeignKeys(ctx, q, t.parentOID, parentName, f.indexes.serverMajor)
+	if err != nil {
 		return f, err
 	}
+	f.parentFKs = withoutReferencedPartitionCopies(parentFKs)
 	if f.tableFKs, err = readForeignKeys(ctx, q, table.oid, table.qualified(), f.indexes.serverMajor); err != nil {
 		return f, err
 	}
@@ -236,19 +238,21 @@ func tableDeleteSetColumns(p catalogFK, key []int16) ([]int16, bool) {
 // readers and writers are both waited out. A NOT ENFORCED key has no action
 // triggers to drop, and the ATTACH locks its referenced table only against
 // writers, so a table that only NOT ENFORCED keys reference has only its
-// writers waited out. On PostgreSQL 14 a partitioned referenced table's
-// root is locked only against writers, and only its partitions ACCESS
-// EXCLUSIVE, so a reader of the root alone is waited out though it does not
-// block the ATTACH: the wait is longer than needed, never shorter. Each
+// writers waited out. On PostgreSQL 14 a partitioned table an enforced key
+// references has its root locked only against writers, and only its
+// partitions ACCESS EXCLUSIVE, so there a reader of the root alone is not
+// waited for, and readers of its partitions are. Each
 // table whose own foreign key references the parent (CloneFkReferenced) it
 // locks at most SHARE ROW EXCLUSIVE, so only its writers are. The ATTACH
 // requests these locks while it holds ACCESS EXCLUSIVE on the table and the
 // DEFAULT partition, so their holders are waited out before it runs. A table both references and is
 // referenced by keeps the wider set.
-func attachForeignKeyLockedTables(ctx context.Context, q querier, parentFKs []catalogFK, parentOID uint32) ([]lockedTable, error) {
+func attachForeignKeyLockedTables(ctx context.Context, q querier, parentFKs []catalogFK, parentOID uint32, serverMajor int) ([]lockedTable, error) {
 	type locked struct {
 		oid   uint32
 		modes []string
+		// referencedEnforced is set for a table an enforced key references.
+		referencedEnforced bool
 	}
 	var want []locked
 	enforced := map[uint32]bool{}
@@ -260,7 +264,7 @@ func attachForeignKeyLockedTables(ctx context.Context, q querier, parentFKs []ca
 		if enforced[fk.refOID] {
 			modes = readAndWriteLockModes()
 		}
-		want = append(want, locked{oid: fk.refOID, modes: modes})
+		want = append(want, locked{oid: fk.refOID, modes: modes, referencedEnforced: enforced[fk.refOID]})
 	}
 	rows, err := q.Query(ctx, attachReferencingTablesSQL, parentOID)
 	if err != nil {
@@ -289,7 +293,11 @@ func attachForeignKeyLockedTables(ctx context.Context, q querier, parentFKs []ca
 			// longer locks it.
 			continue
 		}
-		tables = append(tables, lockedTable{schema: rel.schema, table: rel.name, descendants: rel.relkind == "p", modes: w.modes})
+		t := lockedTable{schema: rel.schema, table: rel.name, descendants: rel.relkind == "p", modes: w.modes}
+		if w.referencedEnforced && rel.relkind == "p" && serverMajor == 14 {
+			t.modes, t.partitionModes = writeLockModes(), readAndWriteLockModes()
+		}
+		tables = append(tables, t)
 	}
 	return tables, nil
 }

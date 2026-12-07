@@ -57,6 +57,11 @@ type lockedTable struct {
 	// and inheritance children.
 	descendants bool
 	modes       []string
+	// partitionModes, when set, are the conflicting modes on the table's
+	// partitions and inheritance children, where the step takes a stronger
+	// lock than on the table itself; modes then hold for the table alone.
+	// Nil when the step locks them alike.
+	partitionModes []string
 }
 
 // nativeLockedTables reads, from the statement, the tables a native step
@@ -254,9 +259,9 @@ func waitOutsideLockQueue(ctx context.Context, pool *pgxpool.Pool, tables []lock
 	relations := make(map[uint32]lockedTable)
 	for _, t := range tables {
 		timedOut, err := bounded(func(ctx context.Context) error {
-			oids, err := lockedRelations(ctx, pool, t.schema, t.table, t.descendants)
-			for _, oid := range oids {
-				relations[oid] = t
+			found, err := lockedRelations(ctx, pool, t.schema, t.table, t.descendants)
+			for _, rel := range found {
+				relations[rel.oid] = t.on(rel)
 			}
 			return err
 		})
@@ -543,13 +548,30 @@ func oldestHolder(holders map[string]lockHolder) lockHolder {
 	return oldest
 }
 
-// lockedRelations resolves the OIDs a step locks for one table: the table,
-// resolved the way the attempt's statement resolves its name
+// lockedRelation is one relation a step locks for a lockedTable: the table
+// itself (root) or a partition or inheritance child below it.
+type lockedRelation struct {
+	oid  uint32
+	root bool
+}
+
+// on returns t as it applies to rel: with partitionModes as its modes on a
+// relation below the table.
+func (t lockedTable) on(rel lockedRelation) lockedTable {
+	if rel.root || t.partitionModes == nil {
+		return t
+	}
+	t.modes = t.partitionModes
+	return t
+}
+
+// lockedRelations resolves the relations a step locks for one table: the
+// table, resolved the way the attempt's statement resolves its name
 // (schema-qualified when the proof carries a schema, on the session
 // search_path otherwise), and, when descendants is set, every partition and
 // inheritance child below it. A name that resolves to nothing returns no
-// OIDs.
-func lockedRelations(ctx context.Context, pool *pgxpool.Pool, schema, table string, descendants bool) ([]uint32, error) {
+// relations.
+func lockedRelations(ctx context.Context, pool *pgxpool.Pool, schema, table string, descendants bool) ([]lockedRelation, error) {
 	rows, err := pool.Query(ctx, `
 		WITH RECURSIVE target(relid) AS (
 			SELECT pg_catalog.to_regclass(CASE
@@ -565,15 +587,16 @@ func lockedRelations(ctx context.Context, pool *pgxpool.Pool, schema, table stri
 			JOIN tree t ON i.inhparent OPERATOR(pg_catalog.=) t.relid
 			WHERE $3::pg_catalog.bool
 		)
-		SELECT relid FROM tree`, schema, table, descendants)
+		SELECT tree.relid, tree.relid OPERATOR(pg_catalog.=) target.relid
+		FROM tree CROSS JOIN target`, schema, table, descendants)
 	if err != nil {
 		return nil, fmt.Errorf("resolve %s for its lock holders: %w", qualifiedName(schema, table), err)
 	}
 	defer rows.Close()
-	var relations []uint32
+	var relations []lockedRelation
 	for rows.Next() {
-		var relation uint32
-		if err := rows.Scan(&relation); err != nil {
+		var relation lockedRelation
+		if err := rows.Scan(&relation.oid, &relation.root); err != nil {
 			return nil, fmt.Errorf("resolve %s for its lock holders: %w", qualifiedName(schema, table), err)
 		}
 		relations = append(relations, relation)
