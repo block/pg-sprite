@@ -258,20 +258,6 @@ func (c *DiscardCmd) finish(out io.Writer, report discardReport, result error) e
 	return result
 }
 
-// discardTableSQL reports whether an ordinary table bears the schema and
-// table names given. Copy-and-swap runs only on ordinary tables, so no
-// other relation has a run to discard. Every catalog name is qualified
-// (CO-9).
-const discardTableSQL = `
-SELECT EXISTS (
-	SELECT 1
-	FROM pg_catalog.pg_class c
-	JOIN pg_catalog.pg_namespace n ON n.oid OPERATOR(pg_catalog.=) c.relnamespace
-	WHERE n.nspname OPERATOR(pg_catalog.=) $1
-	  AND c.relname OPERATOR(pg_catalog.=) $2
-	  AND c.relkind OPERATOR(pg_catalog.=) 'r'
-)`
-
 // resolveDiscardTable finds the table named in the engine's flat
 // SCHEMA.TABLE spelling, the one --restart compares against: the schema
 // and table names joined by a dot, with no quoting. A name may itself hold
@@ -284,9 +270,9 @@ func resolveDiscardTable(ctx context.Context, pool *pgxpool.Pool, flat string) (
 			continue
 		}
 		s, t := flat[:i], flat[i+1:]
-		var exists bool
-		if err := pool.QueryRow(ctx, discardTableSQL, s, t).Scan(&exists); err != nil {
-			return "", "", fmt.Errorf("look up table %s: %w", flat, err)
+		exists, err := schemachange.TableStands(ctx, pool, s, t)
+		if err != nil {
+			return "", "", err
 		}
 		if exists {
 			found = append(found, [2]string{s, t})

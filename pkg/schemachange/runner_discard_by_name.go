@@ -10,6 +10,11 @@ import (
 	"github.com/block/pg-sprite/pkg/preflight"
 )
 
+// errShapeOutdated marks a Discard refused, before anything was dropped,
+// because the table under the name is no longer the one its shape was
+// proven on (requireProvenSource).
+var errShapeOutdated = errors.New("the table under the name changed after its shape was proven")
+
 // tableStandsSQL reports whether an ordinary table bears the schema and
 // table names given. Copy-and-swap runs only on ordinary tables, so a
 // relation of any other kind under the name leaves the table gone, and
@@ -24,6 +29,16 @@ SELECT EXISTS (
 	  AND c.relname OPERATOR(pg_catalog.=) $2
 	  AND c.relkind OPERATOR(pg_catalog.=) 'r'
 )`
+
+// TableStands reports whether an ordinary table bears the schema and
+// table names given, the test DiscardByName proves the name by.
+func TableStands(ctx context.Context, pool *pgxpool.Pool, schema, table string) (bool, error) {
+	var stands bool
+	if err := pool.QueryRow(ctx, tableStandsSQL, schema, table).Scan(&stands); err != nil {
+		return false, fmt.Errorf("look up table %s.%s: %w", schema, table, err)
+	}
+	return stands, nil
+}
 
 // DiscardByName ends the stopped copy-and-swap run on schema.table
 // without running the change, whether the table still stands or was
@@ -45,7 +60,11 @@ SELECT EXISTS (
 // name of a table since dropped (DiscardGone's preflight.ErrRelationExists),
 // is met before anything is dropped, and the name is proven and discarded
 // once more under the proof it now takes. A second change of the same
-// kind is returned as it stands. A refusal of the proof itself, such as a
+// kind is returned as it stands. The proof itself is read after the name
+// is looked up, and a change between the two is not retried: a table
+// dropped there fails the shape proof with preflight.ErrTableNotFound,
+// and a table made under the name there is refused by the gone proof as
+// preflight.ErrRelationExists, both before anything is dropped. A refusal of the proof itself, such as a
 // relation that is not a table under the name (preflight.ErrRelationExists)
 // or a shape copy-and-swap does not take, is returned as it stands, with
 // the zero Discarded.
@@ -75,9 +94,9 @@ func (r *Runner) DiscardByName(ctx context.Context, pool *pgxpool.Pool, schema, 
 // that proof. outdated reports a discard that dropped nothing because the
 // table appeared or disappeared after the proof.
 func (r *Runner) proveAndDiscard(ctx context.Context, pool *pgxpool.Pool, schema, table string) (discarded Discarded, outdated bool, err error) {
-	var stands bool
-	if err := pool.QueryRow(ctx, tableStandsSQL, schema, table).Scan(&stands); err != nil {
-		return Discarded{}, false, fmt.Errorf("look up table %s.%s: %w", schema, table, err)
+	stands, err := TableStands(ctx, pool, schema, table)
+	if err != nil {
+		return Discarded{}, false, err
 	}
 	if stands {
 		return r.discardStanding(ctx, pool, schema, table)
@@ -94,7 +113,7 @@ func (r *Runner) discardStanding(ctx context.Context, pool *pgxpool.Pool, schema
 	}
 	r.discardProven()
 	discarded, err := r.Discard(ctx, pool, shape)
-	outdated := discarded.Nothing() && RefusalCauseOf(err) == CauseRelationReplaced
+	outdated := discarded.Nothing() && errors.Is(err, errShapeOutdated)
 	return discarded, outdated, withReplicationRefusal(err, replicationErr)
 }
 

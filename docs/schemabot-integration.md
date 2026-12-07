@@ -1959,8 +1959,11 @@ it on a `*preflight.PrivilegeError`, as the paragraphs below describe. The proof
 the table lock, so the table can be dropped, or a table made under its name, in between; the
 discard reads the name again under the lock, drops nothing, and `DiscardByName` proves the name
 once more and discards under the proof it now takes. A second change of the same kind in the
-same call is returned as it stands. A refusal of the proof itself is returned with the zero
-`Discarded`; every other outcome is `Discard`'s or `DiscardGone`'s, in the table below. On the
+same call is returned as it stands. The retry covers only the window after the proof: a
+table dropped between the name's lookup and its proof fails the proof with
+`preflight.ErrTableNotFound`, and a table made there is refused by the gone proof with
+`preflight.ErrRelationExists`, both before anything is dropped, so call it again. A refusal of
+the proof itself is returned with the zero `Discarded`; every other outcome is `Discard`'s or `DiscardGone`'s, in the table below. On the
 CLI it is `pg-sprite discard SCHEMA.TABLE` ([cli.md](cli.md#abandon-a-stopped-copy-and-swap-run)),
 which calls `DiscardByName`, prints the [discard report](cli.md#discard-report), and exits 2 for
 a refusal before anything was dropped, 1 for a discard that stopped partway, and 0 otherwise.

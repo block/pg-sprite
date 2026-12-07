@@ -1212,7 +1212,9 @@ the schema and table names. With the table gone there is no shape to prove:
     table dropped after it proved the shape as one since dropped; only a
     second such change within the same `discard` is refused this way (or,
     for a table dropped or replaced again, as `cutover-relation-replaced`),
-    so run `discard` again;
+    so run `discard` again. A table made under the name in the moment
+    between `discard` looking the name up and proving it gone is refused
+    this way too, with nothing dropped; run `discard` again;
   - the run's table renamed or moved to another schema rather than dropped
     (`resume-source-changed`): the table, and an offline run's write fence
     on it, still exist, so rename it back and run `discard` again;
