@@ -7,11 +7,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/block/pg-sprite/internal/testutil"
 	"github.com/block/pg-sprite/pkg/dbconn"
 	"github.com/block/pg-sprite/pkg/executor"
 	"github.com/block/pg-sprite/pkg/schemadiff"
@@ -146,43 +146,42 @@ func TestDropUnfinishedPartitionedIndexRefusesWhileAPartitionIndexIsBuilding(t *
 		f := newFixture(t)
 		f.eventsWithUnfinishedUniqueIndex(t)
 
-		// A snapshot held open keeps the concurrent build in its wait phase.
-		holder, err := f.pool.BeginTx(t.Context(), pgx.TxOptions{IsoLevel: pgx.RepeatableRead})
-		require.NoError(t, err)
-		var one int
-		require.NoError(t, holder.QueryRow(t.Context(), `SELECT 1`).Scan(&one))
-		released := false
-		release := func() {
-			if !released {
-				released = true
-				require.NoError(t, holder.Rollback(context.WithoutCancel(t.Context())))
-			}
-		}
-		t.Cleanup(release)
-		manual, err := pgx.Connect(t.Context(), f.cfg.URL)
-		require.NoError(t, err)
-		t.Cleanup(func() { assert.NoError(t, manual.Close(context.WithoutCancel(t.Context()))) })
-		manualDone := make(chan error, 1)
-		go func() {
-			_, buildErr := manual.Exec(t.Context(), fmt.Sprintf(
-				`CREATE UNIQUE INDEX CONCURRENTLY events_us_region_ref_key ON %s.events_us (region, ref)`, f.schema))
-			manualDone <- buildErr
-		}()
-		require.Eventually(t, func() bool {
-			_, ok := f.indexesOn(t, "events_us")["events_us_region_ref_key"]
-			return ok
-		}, 30*time.Second, 20*time.Millisecond, "the manual build must reach its catalog entry")
+		build := testutil.HoldIndexBuild(t, f.pool, f.cfg.URL, fmt.Sprintf(`
+			CREATE UNIQUE INDEX CONCURRENTLY events_us_region_ref_key
+			    ON %s.events_us (region, ref)`, f.schema))
 
-		_, err = f.dropLeftover(t)
+		_, err := f.dropLeftover(t)
 
 		var invalid *executor.InvalidIndexError
 		require.ErrorAs(t, err, &invalid)
 		require.ErrorIs(t, err, executor.ErrInvalidIndexBuildInFlight)
-		assert.NotZero(t, invalid.BuilderPID)
+		assert.Equal(t, build.PID, invalid.BuilderPID)
 		assert.Equal(t, executor.CodeInvalidIndexBuildInFlight, executor.OutcomeCode(err))
 		assert.Contains(t, f.indexesOn(t, "events"), "events_region_ref_key", "nothing was dropped")
-		release()
-		require.NoError(t, <-manualDone)
+		build.Finish(t)
+	})
+}
+
+// events_eu's index, attached under the leftover, is that partition's
+// replica identity:
+//
+//	ALTER TABLE events_eu REPLICA IDENTITY USING INDEX events_eu_region_ref_key;
+//
+// The drop would take it with the leftover and leave events_eu with no
+// identity to key UPDATE and DELETE on, so it is refused with
+// ErrUnsupportedAcceptedBlocking, read under the table's lock, and drops
+// nothing.
+func TestDropUnfinishedPartitionedIndexRefusesAReplicaIdentityIndex(t *testing.T) {
+	withPartitionedServer(t, func(t *testing.T, newFixture func(t *testing.T) partitionedFixture) {
+		f := newFixture(t)
+		f.eventsWithUnfinishedUniqueIndex(t)
+		f.exec(t, `ALTER TABLE %s.events_eu REPLICA IDENTITY USING INDEX events_eu_region_ref_key`, f.schema)
+
+		_, err := f.dropLeftover(t)
+
+		require.ErrorIs(t, err, executor.ErrUnsupportedAcceptedBlocking)
+		assert.Contains(t, f.indexesOn(t, "events"), "events_region_ref_key", "nothing was dropped")
+		assert.Contains(t, f.indexesOn(t, "events_eu"), "events_eu_region_ref_key", "nothing was dropped")
 	})
 }
 
