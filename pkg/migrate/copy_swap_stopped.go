@@ -135,17 +135,17 @@ func (s stoppedRun) standing() bool {
 
 // stoppedBlockingWrites reports whether the stopped run blocked the
 // table's writes: its row names neither a slot nor a publication, as a
-// quiesced run's never does. Whether its write fence still stands is
-// fenced.
+// quiesced run's never does (checkpoint.BlockedWrites). Whether its write
+// fence still stands is fenced.
 func (s stoppedRun) stoppedBlockingWrites() bool {
-	return s.found && s.cp.SlotName == "" && s.cp.PublicationName == ""
+	return s.found && checkpoint.BlockedWrites(s.cp.SlotName, s.cp.PublicationName)
 }
 
 // stoppedLive reports whether the stopped run streamed the table's writes
 // through a replication slot: its row names both the slot and the
-// publication, as a live run's always does.
+// publication, as a live run's always does (checkpoint.StreamedWrites).
 func (s stoppedRun) stoppedLive() bool {
-	return s.found && s.cp.SlotName != "" && s.cp.PublicationName != ""
+	return s.found && checkpoint.StreamedWrites(s.cp.SlotName, s.cp.PublicationName)
 }
 
 // isPermissionDenied reports whether err is the server refusing the read

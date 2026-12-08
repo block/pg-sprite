@@ -385,7 +385,8 @@ database, schema, and table names, so `pg-sprite discard public.orders` still fi
 the slot, its publication (which `DROP TABLE` leaves publishing nothing), the shadow, and the
 row. Only this discard drops a pg-sprite publication that publishes no table, since only it has
 proven the table gone; `reap`, `--restart`, and a discard of a table that stands refuse one, as
-an operator emptying it by hand leaves it the same way. A library caller discards with `Runner.Discard`, which the command calls, or with
+an operator emptying it by hand leaves it the same way. A library caller discards with `Runner.DiscardByName`, which the command calls and which
+proves the name itself and calls `Runner.Discard` for a table that stands or
 `Runner.DiscardGone` for a table that no longer exists.
 
 ### The volume is already full

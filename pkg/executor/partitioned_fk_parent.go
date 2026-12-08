@@ -63,12 +63,13 @@ func (f *partitionedFKFlow) addParentFK(ctx context.Context) (bool, error) {
 }
 
 // deadlockedFK returns err, typed ErrPartitionedForeignKeyDeadlocked when the
-// server cancelled a statement of the step adding foreign key name to table
-// as one side of a deadlock. The step's transaction is rolled back, so the
-// table has no foreign key, and a rerun adopts its partitions'.
+// server cancelled a statement of the step adding foreign key name to table,
+// a leaf or a partitioned table, as one side of a deadlock. The step's
+// transaction is rolled back, so the statement it ran left nothing, and a
+// rerun resumes from every partition's finished foreign key.
 func deadlockedFK(err error, name, table string) error {
 	if pgErr, ok := errors.AsType[*pgconn.PgError](err); ok && pgErr.Code == sqlstateDeadlockDetected {
-		return fmt.Errorf("%w: foreign key %s on %s; every partition's foreign key stays for a rerun to adopt: %w",
+		return fmt.Errorf("%w: foreign key %s on %s; every partition's finished foreign key stays for a rerun to resume from: %w",
 			ErrPartitionedForeignKeyDeadlocked, name, table, err)
 	}
 	return err

@@ -79,6 +79,11 @@ type statusRun struct {
 	// WriteFenceStandingUnknown is why WriteFenceStanding is nil, and nil
 	// when it was read.
 	WriteFenceStandingUnknown *writeFenceUnknownReason `json:"write_fence_standing_unknown"`
+	// mode is the kind of run the row records (checkpoint.RowMode), which
+	// decides the only resume the Runner admits: a run that blocked writes
+	// resumes only under --block-writes, whatever its fence's state, and a
+	// row neither kind of run writes resumes under no flags.
+	mode checkpoint.Mode
 	// schema is the table's schema, which the text names when the fence
 	// in it could not be read.
 	schema string
@@ -100,17 +105,6 @@ func (r statusRun) stopped() bool { return !r.Running }
 // refuse writes; a fence that could not be read is not known to stand.
 func (r statusRun) standing() bool {
 	return r.WriteFenceStanding != nil && *r.WriteFenceStanding
-}
-
-// fenced reports whether the run left a write fence, standing or not, on
-// the table or on its retained copy, so its resume carries --block-writes.
-// A fence dropped by hand leaves neither, and the resume is then printed
-// without the flag.
-func (r statusRun) fenced() bool {
-	if r.WriteFence {
-		return true
-	}
-	return r.standing()
 }
 
 // statusSlot is the replication slot a run's row names, as
@@ -198,7 +192,11 @@ func readStatusRun(ctx context.Context, pool *pgxpool.Pool, row checkpoint.Unfin
 		Statement: row.Statement,
 		Phase:     row.Phase,
 		UpdatedAt: row.UpdatedAt,
-		schema:    row.Schema,
+		// The row records the mode, as migrate reads it when it decides
+		// whether a resume may continue the run: a fence trigger dropped or
+		// created by hand changes the table, not the row.
+		mode:   row.Mode(),
+		schema: row.Schema,
 	}
 	holder, held, err := dbconn.LookupTableLockHolder(ctx, pool, row.Schema, row.Table)
 	if err != nil {
