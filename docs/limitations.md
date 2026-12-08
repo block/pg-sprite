@@ -353,8 +353,10 @@ sending them as startup parameters and setting them again on every connection. A
 that refuses a startup parameter it does not track refuses the login: PgBouncer does so
 for `lock_timeout`, `statement_timeout`, and `extra_float_digits`, and before 1.20 for
 `IntervalStyle`, unless they are listed in its `ignore_startup_parameters`. Each is set
-again after login, so ignoring the startup parameter loses nothing. pg-sprite reports that
-refusal as `ErrStartupParameterRefused`, naming the parameter.
+again after login, so pg-sprite retries the login without the parameter the pooler
+refused, and a session-mode PgBouncer needs no `ignore_startup_parameters` entries for it.
+A refusal of a parameter pg-sprite sends only at login is reported as
+`ErrStartupParameterRefused`, naming the parameter.
 
 These checks guard against session loss they can observe; they cannot prove its absence.
 An idle transaction-mode pooler with spare backends can keep a connection on one backend

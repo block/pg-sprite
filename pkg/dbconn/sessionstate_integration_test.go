@@ -2,6 +2,7 @@ package dbconn_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"testing"
 	"time"
@@ -136,27 +137,48 @@ func TestNewPoolRefusesTheSimpleProtocolOnASQLASCIIDatabase(t *testing.T) {
 }
 
 // A session-mode PgBouncer keeps one server session per client, but it
-// refuses a startup parameter it does not track, and the pool sends its
-// session bounds and output format that way. The refusal is typed and names both halves of the
-// fix, the pool mode and the parameters to ignore, so an operator who already
-// runs session mode is not told only to run session mode.
-func TestNewPoolNamesTheStartupParametersASessionPoolerRefuses(t *testing.T) {
+// refuses a startup parameter it neither tracks nor ignores, and the pool
+// sends its session bounds and output format that way. The pool sets each of
+// them again by statement once connected, so it retries the login without
+// what the pooler refused rather than refuse to connect: an operator does not
+// have to edit the pooler's ignore_startup_parameters before pg-sprite can
+// reach the database, and the session still holds every setting.
+func TestNewPoolConnectsThroughASessionPoolerThatRefusesItsStartupParameters(t *testing.T) {
 	pooledURL := testutil.StartPostgresBehindPgBouncerWith(t, testutil.SessionPooling,
-		map[string]string{"IGNORE_STARTUP_PARAMETERS": "extra_float_digits"})
+		map[string]string{"IGNORE_STARTUP_PARAMETERS": ""})
+
+	pool, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: pooledURL, LockTimeout: 4 * time.Second})
+	require.NoError(t, err)
+	t.Cleanup(pool.Close)
+	assert.Equal(t, "4s", sessionSetting(t, pool, "lock_timeout"), "the bound is set by statement when the pooler refuses it at login")
+	assert.Equal(t, "3", sessionSetting(t, pool, "extra_float_digits"), "the output format is pinned by statement too")
+
+	// A dedicated session sends the same startup parameters, so it retries
+	// the same way.
+	conn, err := dbconn.ConnectSession(t.Context(), dbconn.Config{URL: pooledURL, LockTimeout: 4 * time.Second})
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, conn.Close(context.WithoutCancel(t.Context()))) })
+	var shown string
+	require.NoError(t, conn.QueryRow(t.Context(), "SHOW lock_timeout").Scan(&shown))
+	assert.Equal(t, "4s", shown)
+}
+
+// A transaction-mode PgBouncer that refuses the startup parameters is still
+// refused once the login is retried without them: the retry only reaches the
+// affinity proof, which a pooler with no stable session fails. The operator
+// reads the remedy that applies to them, a session endpoint, rather than a
+// list of parameters to ignore that would only lead to the same refusal.
+func TestNewPoolRefusesATransactionPoolerThatRefusesItsStartupParameters(t *testing.T) {
+	pooledURL := testutil.StartPostgresBehindPgBouncerWith(t, testutil.TransactionPooling,
+		map[string]string{"IGNORE_STARTUP_PARAMETERS": ""})
 
 	_, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: pooledURL})
 
-	require.ErrorIs(t, err, dbconn.ErrStartupParameterRefused)
-	// PgBouncer names the first parameter it does not track, in its own order.
-	assert.Regexp(t, `it refused (lock_timeout|statement_timeout);`, err.Error())
-	assert.Contains(t, err.Error(), "lock_timeout, statement_timeout and extra_float_digits in its ignore_startup_parameters")
-
-	// A dedicated session sends the same startup parameters, so it reports
-	// the same typed refusal.
-	conn, err := dbconn.ConnectSession(t.Context(), dbconn.Config{URL: pooledURL})
-	require.Nil(t, conn)
-	require.ErrorIs(t, err, dbconn.ErrStartupParameterRefused)
-	assert.Regexp(t, `it refused (lock_timeout|statement_timeout);`, err.Error())
+	require.Error(t, err)
+	assert.NotErrorIs(t, err, dbconn.ErrStartupParameterRefused)
+	assert.True(t, errors.Is(err, dbconn.ErrNoSessionAffinity) || errors.Is(err, dbconn.ErrSessionSettingsDiscarded),
+		"a transaction-mode pooler is refused for its pool mode: %v", err)
+	assert.Contains(t, err.Error(), "session-mode endpoint")
 }
 
 // A transaction-mode pooler gives a client no stable server session, so a

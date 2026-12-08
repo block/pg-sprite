@@ -146,16 +146,9 @@ func NewPool(ctx context.Context, cfg Config) (*pgxpool.Pool, error) {
 	if err != nil {
 		return nil, err
 	}
-	pool, err := pgxpool.NewWithConfig(ctx, pc)
+	pool, err := openPinnedPool(ctx, pc)
 	if err != nil {
-		return nil, fmt.Errorf("create pool: %w", err)
-	}
-	if err := pool.Ping(ctx); err != nil {
-		pool.Close()
-		if refusal := startupParameterRefusal(err, pc.ConnConfig.RuntimeParams); refusal != nil {
-			return nil, refusal
-		}
-		return nil, fmt.Errorf("ping after connect: %w", err)
+		return nil, err
 	}
 	if err := verifySessionSettings(ctx, pool, sessionBounds(resolveTimeouts(cfg))); err != nil {
 		pool.Close()
@@ -172,6 +165,32 @@ func NewPool(ctx context.Context, cfg Config) (*pgxpool.Pool, error) {
 		return nil, err
 	}
 	return pool, nil
+}
+
+// openPinnedPool opens a pool from pc and pings it. A pooler that refuses a
+// startup parameter the pool also sets by statement is retried without it
+// (dropRefusedLoginSetting), and the bounds and output format still reach
+// the session through AfterConnect, which verifySessionSettings then reads
+// back. Any other refusal is returned typed as ErrStartupParameterRefused.
+func openPinnedPool(ctx context.Context, pc *pgxpool.Config) (*pgxpool.Pool, error) {
+	for {
+		pool, err := pgxpool.NewWithConfig(ctx, pc)
+		if err != nil {
+			return nil, fmt.Errorf("create pool: %w", err)
+		}
+		err = pool.Ping(ctx)
+		if err == nil {
+			return pool, nil
+		}
+		pool.Close()
+		if _, ok := dropRefusedLoginSetting(err, pc.ConnConfig.RuntimeParams); ok {
+			continue
+		}
+		if refusal := startupParameterRefusal(err, pc.ConnConfig.RuntimeParams); refusal != nil {
+			return nil, refusal
+		}
+		return nil, fmt.Errorf("ping after connect: %w", err)
+	}
 }
 
 // proveSessionAffinity runs the affinity proof on one of the pool's own
@@ -358,7 +377,8 @@ func buildPoolConfig(cfg Config) (*pgxpool.Config, error) {
 	// well as transaction mode, so an operator connecting through a
 	// session-mode endpoint would otherwise silently run unbounded. A SET
 	// is an ordinary statement that no pooler strips, and in session mode
-	// it persists for the connection's life.
+	// it persists for the connection's life. It is also why a login refused
+	// over one of these parameters is retried without it (openPinnedPool).
 	//
 	// The bounds are applied before the search_path repair so that the
 	// repair's own statements run under them too. The output format is

@@ -75,3 +75,31 @@ func TestRefusedStartupParameterNamesOnlyAParameterThePoolSent(t *testing.T) {
 		assert.False(t, ok, err.Error())
 	}
 }
+
+// A login refused over a parameter the pool sets again once connected is
+// retried without it, one parameter per refusal. application_name is sent
+// only at login, and a refusal that names no parameter the pool sent is not
+// one a retry fixes, so both are left for the typed refusal.
+func TestDropRefusedLoginSettingDropsOnlyWhatThePoolSetsAgain(t *testing.T) {
+	refusal := func(name string) error {
+		return fmt.Errorf("ping: %w", &pgconn.PgError{Severity: "FATAL", Code: "08P01", Message: "unsupported startup parameter: " + name})
+	}
+	params := map[string]string{"application_name": "pg-sprite"}
+	requestOutputFormat(params)
+	params["lock_timeout"] = "3000"
+	params["statement_timeout"] = "30000"
+
+	for _, name := range []string{"lock_timeout", "statement_timeout", "extra_float_digits", "IntervalStyle", "DateStyle"} {
+		dropped, ok := dropRefusedLoginSetting(refusal(name), params)
+		assert.True(t, ok, name)
+		assert.Equal(t, name, dropped)
+		assert.NotContains(t, params, name, "a dropped parameter is not sent on the retry")
+	}
+
+	_, ok := dropRefusedLoginSetting(refusal("application_name"), params)
+	assert.False(t, ok, "application_name is set only at login, so dropping it would lose it")
+	assert.Contains(t, params, "application_name")
+
+	_, ok = dropRefusedLoginSetting(refusal("lock_timeout"), params)
+	assert.False(t, ok, "a parameter already dropped is not sent, so its refusal is not retried again")
+}
