@@ -447,9 +447,11 @@ func (e *LingeringHolderError) describedSession() []string {
 // a *LingeringHolderError naming the holder when one still held its lock
 // once limit ran out, in which case the caller must not request the lock:
 // it would queue behind the holder, and every later reader and writer of
-// the table behind itself. now and sleep are the wait's clock. report, when
-// set, receives the lingering holder while the wait lasts and nil when it
-// ends.
+// the table behind itself. A wait that ends on its own error, such as ctx
+// ending or a read of pg_locks failing, returns a *LockWaitError wrapping
+// it, and the lock was not requested either. now and sleep are the wait's
+// clock. report, when set, receives the lingering holder while the wait
+// lasts and nil when it ends.
 func AwaitAccessExclusive(ctx context.Context, pool *pgxpool.Pool, schema string, tables []string, limit time.Duration,
 	now func() time.Time, sleep func(context.Context, time.Duration) error, report func(*progress.LockHolderWait)) error {
 	locked := make([]lockedTable, 0, len(tables))
@@ -461,23 +463,6 @@ func AwaitAccessExclusive(ctx context.Context, pool *pgxpool.Pool, schema string
 	}
 	return awaitLockQueue(ctx, pool, locked, limit, holderWaitClock{now: now, sleep: sleep}, report)
 }
-
-// LockWaitError is a wait outside the lock queue that ended before it
-// decided anything: the caller's context ended, or a read of pg_locks
-// failed. The step never requested its lock, so no attempt ran and nothing
-// was executed. Err is the cause, which errors.Is and errors.As reach, so a
-// cancelled wait still answers context.Canceled.
-type LockWaitError struct {
-	Err error
-}
-
-// Error implements the error interface.
-func (e *LockWaitError) Error() string {
-	return fmt.Sprintf("the wait outside the lock queue ended before the lock was requested, so nothing was attempted: %v", e.Err)
-}
-
-// Unwrap exposes the wait's cause to errors.Is and errors.As.
-func (e *LockWaitError) Unwrap() error { return e.Err }
 
 // awaitLockQueue waits outside the lock queue (waitOutsideLockQueue) and
 // returns a *LingeringHolderError when the wait ran out with a holder still
