@@ -42,6 +42,20 @@ type stoppedRun struct {
 	leftover string
 }
 
+// Inspect hands back the row s was read from, as a
+// schemachange.CheckpointReader, so the copy-and-swap preflight's resume
+// measure counts what that row records rather than reading it again: the
+// row of a stopped run, and checkpoint.ErrNotFound for no stopped run — no
+// row, a terminal one, or one this engine could not judge, which the dry
+// run refuses before its preflight. The caller has already checked that s
+// was read for schema.table.
+func (s stoppedRun) Inspect(context.Context, string, string) (checkpoint.Checkpoint, error) {
+	if !s.found {
+		return checkpoint.Checkpoint{}, checkpoint.ErrNotFound
+	}
+	return s.cp, nil
+}
+
 // findStoppedRun reads the checkpoint row of the resolved table
 // schema.table. It takes no lock itself: read by a front door that does not
 // hold the table's lock, it is a forecast, which a Runner judges again

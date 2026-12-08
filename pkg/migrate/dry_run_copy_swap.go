@@ -6,7 +6,6 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/block/pg-sprite/pkg/checkpoint"
 	"github.com/block/pg-sprite/pkg/router"
 	"github.com/block/pg-sprite/pkg/statement"
 	"github.com/block/pg-sprite/pkg/verdict"
@@ -126,10 +125,12 @@ func rejectOwnExecutorAcks(st statement.Statement, opts Options) (bool, error) {
 // run, and disk headroom against opts.CopySwap.FreeDiskBytes beside the
 // slot lag ceiling — run with the environment and start (a resume or, under
 // the restart acknowledgement, a fresh start) the run's options give it.
-// The resume and mode decisions answer from read; the disk headroom of a
-// resume reads the checkpoint row again to count what the stopped run
-// already holds, so a row that finishes in between makes it ask the full
-// fresh requirement.
+// The resume and mode decisions and the disk headroom of a resume all
+// answer from read: the measure of what the stopped run already holds
+// counts the shadow and slot of the row read records, so a row that
+// finishes or is discarded after that read cannot make the preflight ask
+// a statement it forecasts as a resume for a fresh run's disk. The run
+// reads the row again under the table's lock and decides there.
 // The preflight writes nothing (ST-6); a resume's measure of what the
 // stopped run already holds locks the leftover shadow for its size read
 // and so waits out a concurrent DDL on it.
@@ -166,11 +167,7 @@ func AdmitCopySwapPreflight(ctx context.Context, pool *pgxpool.Pool, st statemen
 			return v, refused, err
 		}
 	}
-	store, err := checkpoint.NewStore(pool, checkpoint.Options{})
-	if err != nil {
-		return verdict.Verdict{}, false, err
-	}
-	_, err = checkCopySwap(ctx, pool, store, target.Schema(), target.Table(), opts.CopySwap)
+	_, err = checkCopySwap(ctx, pool, stopped, target.Schema(), target.Table(), opts.CopySwap)
 	if err == nil {
 		return verdict.Verdict{}, false, nil
 	}

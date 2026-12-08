@@ -1921,10 +1921,12 @@ neither. Both take a `migrate.StoppedRun`, one read of the table's checkpoint ro
 so a row that finishes or is discarded between two of them cannot give a plan whose admissions
 ran as a resume and whose route forecasts a fresh run. The consolidation covers the
 checkpoint row, not the table's facts, which `migrate.LiveFacts` reads separately. The
-copy-and-swap preflight's disk measure is the one exception: to count what a resumed run
-already holds, it reads the row again, so a row that changes in between can make it ask the
-full fresh requirement of a statement the other forecasts plan as a resume; the run decides
-under the table's lock either way. Every forecast that returns an error refuses, as
+copy-and-swap preflight's disk measure counts what a resumed run already holds from the same
+read: the shadow and the slot of the row the read records, measured from the catalog, so it
+never asks the full fresh requirement of a statement the other forecasts plan as a resume. A
+host calling `schemachange.CheckCopySwap` itself can do the same by handing it a
+`schemachange.CheckpointReader` over the row it read in place of the store; the run reads
+the row again under the table's lock and decides there either way. Every forecast that returns an error refuses, as
 `executor.ErrInvariantViolation`, a `migrate.StoppedRun` read for another table, or the zero
 one for a statement that names a table. The resume's phase is a
 `plan.ResumePhase`; switch on its constants (`plan.ResumeCopying` through `plan.ResumeCutover`)

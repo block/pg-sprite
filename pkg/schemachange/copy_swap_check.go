@@ -6,7 +6,6 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/block/pg-sprite/pkg/checkpoint"
 	"github.com/block/pg-sprite/pkg/preflight"
 )
 
@@ -44,14 +43,15 @@ const (
 // first write (ST-6); a refusal or a failed read leaves the database as it
 // was. It takes no lock on the table, but the resume measure's read of the
 // shadow's size locks the shadow, so it waits out a concurrent DDL on it
-// until ctx ends. store is the checkpoint store the run will use, on the
-// same database as pool; it is read only for CopySwapResume, and nil is
+// until ctx ends. rows is the checkpoint store the run will use, on the
+// same database as pool, or the row a caller already read from it
+// (CheckpointReader); it is read only for CopySwapResume, and nil is
 // refused there. The free disk in env is a reading the caller takes, and
 // Held is space that reading already excludes, so measure it right before
 // the call: a target checked at plan time is a forecast, and the apply
 // calls again.
-func CheckCopySwap(ctx context.Context, pool *pgxpool.Pool, store *checkpoint.Store, schema, table string, env preflight.CopySwapEnvironment, start CopySwapStart) (preflight.CopySwapTarget, error) {
-	if err := checkCopySwapStart(store, start); err != nil {
+func CheckCopySwap(ctx context.Context, pool *pgxpool.Pool, rows CheckpointReader, schema, table string, env preflight.CopySwapEnvironment, start CopySwapStart) (preflight.CopySwapTarget, error) {
+	if err := checkCopySwapStart(rows, start); err != nil {
 		return preflight.CopySwapTarget{}, err
 	}
 	role, err := preflight.CheckPrivileges(ctx, pool, schema, table,
@@ -65,7 +65,7 @@ func CheckCopySwap(ctx context.Context, pool *pgxpool.Pool, store *checkpoint.St
 	}
 	env.Held = preflight.CopySwapHeld{}
 	if start == CopySwapResume {
-		if env.Held, err = MeasureResumeHeld(ctx, pool, store, shape, env.LogicalDecoding); err != nil {
+		if env.Held, err = MeasureResumeHeld(ctx, pool, rows, shape, env.LogicalDecoding); err != nil {
 			return preflight.CopySwapTarget{}, err
 		}
 	}
@@ -81,11 +81,11 @@ func CheckCopySwap(ctx context.Context, pool *pgxpool.Pool, store *checkpoint.St
 }
 
 // checkCopySwapStart refuses a start that is neither way, and a resume
-// with no store to read the stopped run's row from.
-func checkCopySwapStart(store *checkpoint.Store, start CopySwapStart) error {
+// with nothing to read the stopped run's row from.
+func checkCopySwapStart(rows CheckpointReader, start CopySwapStart) error {
 	switch start {
 	case CopySwapResume:
-		if store == nil {
+		if rows == nil {
 			return fmt.Errorf("%w: a copy-and-swap preflight for a resume needs the checkpoint store", ErrInvalidOptions)
 		}
 		return nil
