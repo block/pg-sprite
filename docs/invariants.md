@@ -1266,15 +1266,20 @@ database; the unwind in `pkg/executor/partitioned_index_unwind.go` (`proveUnwind
 `TestBuildPartitionedIndexNamesWhatRemainsWhenItsUnwindIsLockedOut`, and
 `TestBuildPartitionedIndexKeepsTheParentOverAnAdoptedIndex`; and
 `DropUnfinishedPartitionedIndex` for a partitioned table's leftover, with held-lock,
-visible-builder, and turned-valid refusal tests that drop nothing, and the same stops and
-a replica identity refusal through `migrate.RunDesired` (`dropPlannedUnfinishedPartitionedIndex`,
+visible-builder, turned-valid, and replica identity refusal tests that drop nothing, and the
+same stops through `migrate.RunDesired` (`dropPlannedUnfinishedPartitionedIndex`,
 `plannedUnfinishedPartitionedIndexDrop`), with
-`TestRunDesiredRefusesTheUnfinishedPartitionedIndexDropWhenTheTableLockIsNotGranted` and
+`TestRunDesiredStopsTheUnfinishedPartitionedIndexDropOfAnIndexThatTurnedValid`,
+`TestRunDesiredRefusesTheUnfinishedPartitionedIndexDropOfAReplicaIdentityIndex`,
+`TestRunDesiredRefusesTheUnfinishedPartitionedIndexDropWhenTheTableLockIsNotGranted`, and
 `TestRunDesiredLeavesAnUnattachedPartitionIndexWhenItDropsTheLeftover`; its imperative front
 door, `pkg/migrate` (`GateWithCatalog`, `admitUnfinishedPartitionedIndexDrop`), with
 `TestRunDropsAnUnfinishedPartitionedIndexBuildsLeftover`,
 `TestRunStopsTheUnfinishedIndexDropWhileTheTableLockIsHeld`,
-`TestRunStopsTheUnfinishedIndexDropWhileAPartitionIndexIsBuilding`, and
+`TestRunStopsTheUnfinishedIndexDropWhileAPartitionIndexIsBuilding`,
+`TestRunStopsTheUnfinishedPartitionedIndexDropOfAnIndexThatTurnedValid`,
+`TestRunRefusesTheUnfinishedPartitionedIndexDropOfAReplicaIdentityIndex`,
+`TestRunRefusesTheUnfinishedPartitionedIndexDropWhenTheTableLockIsNotGranted`, and
 `TestRunKeepsTheBlockingDropRefusalForAValidPartitionedIndex`, and in `internal/cli`
 `TestMigrateDropsAnUnfinishedPartitionedIndexBuildsLeftover` and
 `TestMigrateStopsTheUnfinishedIndexDropWhileTheTableLockIsHeld`. *Source:*
