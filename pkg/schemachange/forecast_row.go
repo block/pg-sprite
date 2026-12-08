@@ -2,7 +2,6 @@ package schemachange
 
 import (
 	"context"
-	"errors"
 	"fmt"
 
 	"github.com/jackc/pgx/v5"
@@ -28,22 +27,20 @@ import (
 // unknown phase — forecast nothing. Any other failed read is returned. The
 // Runner reads the row and the catalog again under its lock and decides
 // from what it finds then.
+//
+// It forecasts only those two. A restart's other refusals from the row are
+// left to the Runner: a row naming a slot that is not the table's own
+// (resume-row-mismatch), and a cutover row whose swap the catalog does not
+// call committed or not swapped — still deciding, or a relation the proof
+// does not describe — which swapCommitted reports as not committed. So a
+// nil result does not promise that a restart over such a row starts.
 func ForecastRowRefusal(ctx context.Context, pool *pgxpool.Pool, store *checkpoint.Store, schema, table string, opts RunOptions) error {
 	if !opts.Restart && !opts.ReplaceDone {
 		return nil
 	}
-	cp, err := store.Inspect(ctx, schema, table)
-	switch {
-	case err == nil:
-	case errors.Is(err, checkpoint.ErrNotFound),
-		errors.Is(err, checkpoint.ErrTableMissing),
-		errors.Is(err, checkpoint.ErrTableBehind):
-		return nil
-	default:
-		if _, ok := errors.AsType[*checkpoint.IncompatibleError](err); ok {
-			return nil
-		}
-		return fmt.Errorf("read checkpoint row for %s.%s: %w", schema, table, err)
+	cp, found, err := inspectRow(ctx, store, schema, table)
+	if err != nil || !found {
+		return err
 	}
 	switch {
 	case opts.Restart && cp.Phase == checkpoint.PhaseCutover:
