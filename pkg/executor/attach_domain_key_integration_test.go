@@ -308,9 +308,12 @@ func TestAttachPartitionOnlineProvesAHashKeyOfADomain(t *testing.T) {
 }
 
 // A hash key of a domain over a composite type is refused as a range key
-// of one is: the IS NOT NULL the server's hash constraint does not carry is
-// not the issue here, but the key's row value is, and the refusal comes
-// before any proof is added.
+// of one is, before any proof is added. The reason a composite key is
+// refused, that the proof's IS NOT NULL on a row value tests every field,
+// does not reach a hash proof, which carries no IS NOT NULL; the refusal
+// still applies because the composite guard runs for every strategy before
+// the hash path. This pins that the guard sits ahead of the strategy split,
+// so relaxing composite keys for hash is a change this test must follow.
 func TestAttachPartitionOnlineRefusesAHashKeyOfADomainOverAComposite(t *testing.T) {
 	withAttachProofServer(t, func(t *testing.T, newFixture func(t *testing.T) attachProofFixture) {
 		f := newFixture(t)
@@ -336,6 +339,7 @@ func TestAttachPartitionOnlineRefusesAHashKeyOfADomainOverAComposite(t *testing.
 			FOR VALUES WITH (MODULUS 2, REMAINDER 0)`, attachFlowOptions, RunStep{})
 		require.ErrorIs(t, err, errAttachBoundUnprovable)
 		assert.Equal(t, CodeAttachPartitionBoundUnprovable, OutcomeCode(err))
+		assert.False(t, rep.Attached)
 		assert.Empty(t, rep.Steps)
 		f.requireNothingAdded(t, "builds_r0")
 	})
@@ -351,32 +355,58 @@ func TestAttachPartitionOnlineRefusesAHashKeyOfADomainOverAComposite(t *testing.
 func TestAttachPartitionOnlineRefusesAListOfMoreThan100ValuesUnderARelabeledDomainKey(t *testing.T) {
 	withAttachProofServer(t, func(t *testing.T, newFixture func(t *testing.T) attachProofFixture) {
 		f := newFixture(t)
-		f.exec(t, `
-			CREATE DOMAIN %[1]s.store_id AS integer
-				CHECK (VALUE > 0);
-			CREATE TABLE %[1]s.sales (
-				id bigint,
-				store %[1]s.store_id
-			) PARTITION BY LIST (store);
-			CREATE TABLE %[1]s.sales_default PARTITION OF %[1]s.sales DEFAULT;
-			CREATE TABLE %[1]s.sales_first (
-				id bigint,
-				store %[1]s.store_id
-			)`)
-		values := make([]string, 0, 101)
-		for i := 1; i <= 101; i++ {
-			values = append(values, fmt.Sprint(i))
-		}
+		f.exec(t, salesByStoreDomain)
 
-		rep, err := f.attachOnlineTo(t, "sales", f.pool, `ALTER TABLE %[1]s.sales
+		f.requireRefusedAsUnprovable(t, "sales", "sales_first", "sales_default", `ALTER TABLE %[1]s.sales
 			ATTACH PARTITION sales_first
-			FOR VALUES IN (`+strings.Join(values, ", ")+`)`, attachFlowOptions, RunStep{})
-		require.ErrorIs(t, err, errAttachBoundUnprovable)
-		assert.Equal(t, CodeAttachPartitionBoundUnprovable, OutcomeCode(err))
-		assert.Empty(t, rep.Steps)
-		f.requireNothingAdded(t, "sales_first")
-		assert.Empty(t, f.proofConstraints(t, "sales_default"))
+			FOR VALUES IN (`+storeList(101, "%d")+`)`)
 	})
+}
+
+// The other side of the boundary: a list of 100 values under the same
+// relabeled domain key is the most the implication proof tests one by one,
+// so the attach proves it and the ATTACH scans neither the new table nor
+// the DEFAULT partition, whose store 500 lies outside the list.
+func TestAttachPartitionOnlineProvesAListOf100ValuesUnderARelabeledDomainKey(t *testing.T) {
+	withAttachProofServer(t, func(t *testing.T, newFixture func(t *testing.T) attachProofFixture) {
+		f := newFixture(t)
+		f.exec(t, salesByStoreDomain)
+		f.exec(t, `
+			INSERT INTO %[1]s.sales VALUES (1, 500);
+			INSERT INTO %[1]s.sales_first VALUES (2, 7), (3, 100)`)
+
+		f.requireAttachesWithoutScanning(t, "sales", "sales_first", "sales_default", `ALTER TABLE %[1]s.sales
+			ATTACH PARTITION sales_first
+			FOR VALUES IN (`+storeList(100, "%d")+`)`,
+			"FOR VALUES IN ("+storeList(100, "'%d'")+")")
+	})
+}
+
+// salesByStoreDomain is a list-partitioned sales table whose key is a
+// domain over integer, with a DEFAULT partition, and sales_first, a table
+// of the same columns to attach.
+const salesByStoreDomain = `
+	CREATE DOMAIN %[1]s.store_id AS integer
+		CHECK (VALUE > 0);
+	CREATE TABLE %[1]s.sales (
+		id bigint,
+		store %[1]s.store_id
+	) PARTITION BY LIST (store);
+	CREATE TABLE %[1]s.sales_default PARTITION OF %[1]s.sales DEFAULT;
+	CREATE TABLE %[1]s.sales_first (
+		id bigint,
+		store %[1]s.store_id
+	)`
+
+// storeList is the stores 1 to n as a list bound's values, each written
+// with format: "%d" for the SQL, "'%d'" for the server's rendering of a
+// domain-typed bound, which quotes every value.
+func storeList(n int, format string) string {
+	values := make([]string, 0, n)
+	for i := 1; i <= n; i++ {
+		values = append(values, fmt.Sprintf(format, i))
+	}
+	return strings.Join(values, ", ")
 }
 
 // A range key of a domain over text that declares COLLATE "C": the key
@@ -404,7 +434,9 @@ func TestAttachPartitionOnlineProvesARangeKeyOfACollatedDomain(t *testing.T) {
 			INSERT INTO %[1]s.words_a_to_m VALUES (3, 'apple'), (4, 'lemon')`)
 		// The control: under the database's default collation 'B' falls
 		// inside the new range, so constants compared under it would not
-		// prove the DEFAULT partition's exclusion.
+		// prove the DEFAULT partition's exclusion. It needs a server whose
+		// default collation is linguistic; one initialized with the C locale
+		// fails here, by name, rather than passing without proving anything.
 		var inside bool
 		require.NoError(t, f.pool.QueryRow(t.Context(), `SELECT 'B'::text >= 'a' AND 'B'::text < 'm'`).Scan(&inside))
 		require.True(t, inside, "the test needs a default collation other than C")
