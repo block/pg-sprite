@@ -56,6 +56,7 @@ func classifyDestructive(kind statement.OpKind) (destructive, classified bool) {
 		statement.OpAlterColumnType,
 		statement.OpSetDefault,
 		statement.OpDropDefault,
+		statement.OpSetIdentity,
 		statement.OpSetNotNull,
 		statement.OpSetColumnOptions,
 		statement.OpRenameColumn,

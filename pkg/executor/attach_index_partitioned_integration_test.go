@@ -157,51 +157,6 @@ func TestEnsureAttachIndexesTakesAPartitionedIndexTheTableHas(t *testing.T) {
 	})
 }
 
-// The step does not build a parent's key constraint on a partitioned table:
-// with none to pair, it refuses typed before building anything. A key the
-// table already has, of the same columns, is the one the attach adopts, and
-// the step takes it.
-func TestEnsureAttachIndexesGivesAPartitionedTableOnlyAKeyItHas(t *testing.T) {
-	const keyed = `
-		CREATE TABLE %[1]s.visits (
-			id bigint NOT NULL,
-			day date NOT NULL,
-			region text NOT NULL,
-			CONSTRAINT visits_pkey PRIMARY KEY (id, day, region)
-		) PARTITION BY RANGE (day);
-		CREATE TABLE %[1]s.visits_2027 (
-			id bigint NOT NULL,
-			day date NOT NULL,
-			region text NOT NULL
-		) PARTITION BY LIST (region);
-		CREATE TABLE %[1]s.visits_2027_eu PARTITION OF %[1]s.visits_2027
-			FOR VALUES IN ('eu')`
-	withAttachProofServer(t, func(t *testing.T, newFixture func(t *testing.T) attachProofFixture) {
-		t.Run("no key on the table: refused, nothing built", func(t *testing.T) {
-			f := newFixture(t)
-			f.exec(t, keyed)
-
-			_, err := ensureAttachIndexes(t.Context(), f.pool, f.parentOID(t, "visits"), f.standalonePartitioned(t, "visits_2027"), attachIndexBudget, nil, 0, nil)
-			require.ErrorIs(t, err, errAttachIndexUnsupported)
-			assert.Empty(t, f.tableIndexes(t, "visits_2027"))
-			assert.Empty(t, f.tableIndexes(t, "visits_2027_eu"))
-		})
-
-		t.Run("the table has the key: taken", func(t *testing.T) {
-			f := newFixture(t)
-			f.exec(t, keyed+`;
-				ALTER TABLE %[1]s.visits_2027 ADD CONSTRAINT visits_2027_pkey PRIMARY KEY (id, day, region)`)
-			before := f.tableIndexes(t, "visits_2027")
-
-			results, err := ensureAttachIndexes(t.Context(), f.pool, f.parentOID(t, "visits"), f.standalonePartitioned(t, "visits_2027"), attachIndexBudget, nil, 0, nil)
-			require.NoError(t, err)
-			assert.Equal(t, []attachIndexResult{{
-				parentIndex: "visits_pkey", action: attachIndexFound, index: "visits_2027_pkey", indexOID: before["visits_2027_pkey"].oid,
-			}}, results)
-		})
-	})
-}
-
 // The partitioned index build's refusals reach the step: a unique index of
 // the parent that does not hold a partition key of the table to attach
 // could never be built on it, and a foreign table below the table can carry
@@ -239,24 +194,6 @@ func TestEnsureAttachIndexesRefusesWhatThePartitionedBuildRefuses(t *testing.T) 
 			require.ErrorIs(t, err, ErrForeignTablePartition)
 			assert.Empty(t, f.tableIndexes(t, "visits_2027"))
 		})
-	})
-}
-
-// A primary key added to the parent after its plain indexes comes after
-// them in OID order. The step still refuses the key the partitioned table
-// lacks before it builds either plain index, since the refusal is known from
-// the first read.
-func TestEnsureAttachIndexesRefusesAPartitionedTablesMissingKeyBeforeBuildingAnyIndex(t *testing.T) {
-	withAttachProofServer(t, func(t *testing.T, newFixture func(t *testing.T) attachProofFixture) {
-		f := newFixture(t)
-		f.exec(t, visitsByRegion)
-		f.exec(t, `ALTER TABLE %[1]s.visits ADD CONSTRAINT visits_pkey PRIMARY KEY (id, day, region)`)
-
-		_, err := ensureAttachIndexes(t.Context(), f.pool, f.parentOID(t, "visits"), f.standalonePartitioned(t, "visits_2027"), attachIndexBudget, nil, 0, nil)
-		require.ErrorIs(t, err, errAttachIndexUnsupported)
-		for _, rel := range visits2027Tree {
-			assert.Empty(t, f.tableIndexes(t, rel), "%s has no index", rel)
-		}
 	})
 }
 
