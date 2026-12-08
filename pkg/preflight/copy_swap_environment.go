@@ -117,8 +117,10 @@ type CopySwapHeld struct {
 	// stream on that slot, and a reconcile drops it before it creates the
 	// replacement under the same name. So the slot headroom check asks
 	// such a run for no free slot; with Slot false it asks for one. It is
-	// counted only for a run that decodes WAL. Only MeasureResumeHeld in
-	// package schemachange should set it.
+	// counted only for a run that decodes WAL. With SwapCommitted it says
+	// the finish has a slot to drop, which takes one WAL sender and no
+	// free slot. Only MeasureResumeHeld in package schemachange should set
+	// it.
 	Slot bool
 	// SwapCommitted reports that the catalog shows the stopped run's swap
 	// committed: the shadow already bears the table's name, so the run
@@ -128,8 +130,10 @@ type CopySwapHeld struct {
 	// the disk check removes the whole requirement: neither the copy's
 	// headroom nor the slot lag ceiling is asked; and the owner is asked
 	// for USAGE on the schema, which dropping the retained source needs,
-	// but not CREATE. Only MeasureResumeHeld
-	// in package schemachange should set it. The target it admits reports
+	// but not CREATE. Nor is a free replication slot asked, and a run that
+	// decodes WAL is asked one free WAL sender while its slot stands
+	// (Slot) and none once it is gone. Only MeasureResumeHeld in package
+	// schemachange should set it. The target it admits reports
 	// FinishesCommittedSwap, and a run on it that would do anything but
 	// finish that swap is refused before it writes.
 	SwapCommitted bool
@@ -214,7 +218,9 @@ type copySwapDecodingFacts struct {
 // logical decoding is enabled, no other database holds the slot name the
 // route derives for the target, and a slot — unless a resumed run already
 // holds its own (env.Held.Slot) — and the WAL senders for the route's two
-// replication connections are free; in every run the
+// replication connections are free (a run that only finishes a committed
+// swap is asked no slot, and one WAL sender only while its slot stands, to
+// drop it); in every run the
 // caller-measured free disk covers the shadow copy, and in a run that
 // decodes WAL it covers the slot lag ceiling beside it. A run
 // that decodes WAL must present a shape whose privilege proof verified
@@ -302,9 +308,14 @@ func refuseSlotCollision(f copySwapDecodingFacts, _ CopySwapHeld) *CopySwapEnvir
 // run that will create one. A resumed run whose own slot already exists
 // (CopySwapHeld.Slot) creates none beyond it, since that slot is counted
 // among those in use: a clean resume reopens the stream on it, and a
-// reconcile drops it before it creates the replacement.
+// reconcile drops it before it creates the replacement. A run that only
+// finishes a committed swap (CopySwapHeld.SwapCommitted) creates no slot
+// at all: at most it drops the one the stopped run left.
 func refuseSlotHeadroom(f copySwapDecodingFacts, held CopySwapHeld) *CopySwapEnvironmentError {
 	if held.Slot {
+		return nil
+	}
+	if held.SwapCommitted {
 		return nil
 	}
 	if free := f.maxReplicationSlots - f.usedSlots; free >= 1 {
@@ -317,16 +328,40 @@ func refuseSlotHeadroom(f copySwapDecodingFacts, held CopySwapHeld) *CopySwapEnv
 	}
 }
 
-func refuseWALSenderHeadroom(f copySwapDecodingFacts, _ CopySwapHeld) *CopySwapEnvironmentError {
-	if free := f.maxWALSenders - f.usedWALSenders; free >= copySwapWALSenders {
+// refuseWALSenderHeadroom refuses a cluster without the free WAL senders
+// the run's replication connections need (walSendersNeeded).
+func refuseWALSenderHeadroom(f copySwapDecodingFacts, held CopySwapHeld) *CopySwapEnvironmentError {
+	need := walSendersNeeded(held)
+	if free := f.maxWALSenders - f.usedWALSenders; free >= need {
 		return nil
+	}
+	detail := fmt.Sprintf("%d of max_wal_senders = %d are in use; %d free WAL senders are required: the run holds one at a time, first to create the slot and later to decode its stream, and the second is headroom",
+		f.usedWALSenders, f.maxWALSenders, need)
+	if held.SwapCommitted {
+		detail = fmt.Sprintf("%d of max_wal_senders = %d are in use; %d free WAL sender is required: the run only finishes a committed swap, and drops the replication slot the stopped run left over one replication connection",
+			f.usedWALSenders, f.maxWALSenders, need)
 	}
 	return &CopySwapEnvironmentError{
 		Cause:   CopySwapCauseSlotHeadroom,
 		Setting: CopySwapSettingMaxWALSenders,
-		Detail: fmt.Sprintf("%d of max_wal_senders = %d are in use; %d free WAL senders are required: the run holds one at a time, first to create the slot and later to decode its stream, and the second is headroom",
-			f.usedWALSenders, f.maxWALSenders, copySwapWALSenders),
+		Detail:  detail,
 	}
+}
+
+// walSendersNeeded is how many free WAL senders a run that decodes WAL
+// needs: copySwapWALSenders for a run that creates or streams a slot, one
+// for a run that only finishes a committed swap and drops the slot the
+// stopped run left, and none for such a run whose slot is already gone,
+// since dropping a slot that does not exist dials no replication
+// connection.
+func walSendersNeeded(held CopySwapHeld) int64 {
+	if !held.SwapCommitted {
+		return copySwapWALSenders
+	}
+	if held.Slot {
+		return 1
+	}
+	return 0
 }
 
 // refuseLogicalDecoding refuses a server whose wal_level is not logical,
