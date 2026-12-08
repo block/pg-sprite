@@ -607,7 +607,7 @@ func TestDryRunTextDependentViewRefusalNamesTheViews(t *testing.T) {
 	require.NoError(t, writeDryRunText(&out, palette{}, report))
 	text := strings.Join(strings.Fields(out.String()), " ")
 	assert.Contains(t, text, `error[unsupported-statement]: refused — DROP COLUMN email changes a column read by views "app"."active_users", "reports"."mail", and PostgreSQL refuses to retype or drop a column while a view reads it`)
-	assert.Contains(t, text, "help: drop or redefine those views first, then re-plan")
+	assert.Contains(t, text, "help: Drop or redefine those views first, then re-plan")
 	assert.Contains(t, text, onlineDDLReferenceURL+"#dependent-view")
 	assert.NotContains(t, text, "knows no safe path")
 }
@@ -631,10 +631,10 @@ func TestDryRunTextDependentViewRefusalNamesMaterializedViews(t *testing.T) {
 			views:   []string{`"app"."mail"`},
 			readers: []string{`"app"."mail_top"`, `"app"."mail"`},
 			refusal: `ALTER COLUMN email TYPE varchar(100) changes a column read by materialized view "app"."mail", and PostgreSQL refuses`,
-			help: "help: this type change runs in place, without rewriting the table, so in one transaction drop those materialized views, run the change, and recreate them; " +
-				"recreating a materialized view runs its query to fill it again while the transaction blocks the table; " +
-				`drop the views in this order: view "app"."mail_top", then materialized view "app"."mail", and recreate them in reverse; ` +
-				"a dropped view loses its grants, comment, owner, options such as security_barrier, rules, INSTEAD OF triggers and column defaults, and a materialized view its indexes too, so recreate those with each view",
+			help: "help: This type change runs in place, without rewriting the table. In one transaction, drop those materialized views, run the change, and recreate them. " +
+				"Recreating a materialized view runs its query to fill it again while the transaction blocks the table. " +
+				`Drop the views in this order: view "app"."mail_top", then materialized view "app"."mail", and recreate them in reverse. ` +
+				"A dropped view loses its grants, comment, owner, options such as security_barrier, rules, INSTEAD OF triggers and column defaults, and a materialized view its indexes too, so recreate those with each view",
 		},
 		"a view and a materialized view on a type change that rewrites the table": {
 			fix:        planner.DependentFixExpandContract,
@@ -705,7 +705,7 @@ func TestDryRunTextDependentPolicyRefusalNamesThePolicies(t *testing.T) {
 	require.NoError(t, writeDryRunText(&out, palette{}, report))
 	text := strings.Join(strings.Fields(out.String()), " ")
 	assert.Contains(t, text, `error[unsupported-statement]: refused — ALTER COLUMN owner_id TYPE text changes a column read by policy "own_rows" ON "app"."documents", and PostgreSQL refuses to retype or drop a column while a policy reads it`)
-	assert.Contains(t, text, "help: this type change runs in place, without rewriting the table, so in one transaction drop those policies, run the change, and recreate them")
+	assert.Contains(t, text, "help: This type change runs in place, without rewriting the table. In one transaction, drop those policies, run the change, and recreate them")
 	assert.Contains(t, text, onlineDDLReferenceURL+"#dependent-policy")
 	assert.NotContains(t, text, "knows no safe path")
 	assert.NotContains(t, text, "those views")
@@ -732,7 +732,7 @@ func TestDryRunTextHiddenDependentRefusalsNameTheObjects(t *testing.T) {
 				DependentFix:      planner.DependentFixRecreateAroundChange,
 			},
 			refusal: `ALTER COLUMN status TYPE varchar(64) changes a column named by trigger "audit_status" ON "app"."orders", and PostgreSQL refuses to retype or drop a column while a trigger's UPDATE OF list or WHEN condition names it`,
-			help:    "help: this type change runs in place, without rewriting the table, so in one transaction drop those triggers, run the change, and recreate them",
+			help:    "help: This type change runs in place, without rewriting the table. In one transaction, drop those triggers, run the change, and recreate them",
 			anchor:  "#dependent-trigger",
 		},
 		{
@@ -745,7 +745,7 @@ func TestDryRunTextHiddenDependentRefusalsNameTheObjects(t *testing.T) {
 				DependentFix:   planner.DependentFixRewriteDependents,
 			},
 			refusal: `DROP COLUMN deleted_at changes a column read by rule "orders_soft_delete" ON "app"."orders", and PostgreSQL refuses to retype or drop a column while a rule reads it`,
-			help:    "help: change those rules so they no longer read the column, then re-plan the drop",
+			help:    "help: Change those rules so they no longer read the column, then re-plan the drop",
 			anchor:  "#dependent-rule",
 		},
 		{
@@ -758,7 +758,7 @@ func TestDryRunTextHiddenDependentRefusalsNameTheObjects(t *testing.T) {
 				DependentFix:              planner.DependentFixRecreateAroundChange,
 			},
 			refusal: `ALTER COLUMN status TYPE varchar(64) changes a column named by trigger "audit_status" ON "app"."orders", and PostgreSQL refuses to retype or drop a column while a trigger's UPDATE OF list or WHEN condition names it`,
-			help:    `help: the change is also blocked by generated column "app"."orders"."status_upper": ` + planner.GeneratedColumnHelp,
+			help:    `help: The change is also blocked by generated column "app"."orders"."status_upper". ` + planner.GeneratedColumnHelp,
 			anchor:  "#dependent-trigger",
 		},
 		{
@@ -947,7 +947,7 @@ func TestDryRunTextRefusalLeadsWithTheFirstRefusedOperation(t *testing.T) {
 	assert.Contains(t, text, "error[unsupported-statement]: refused — the planner knows no safe path for DROP COLUMN ref")
 	assert.NotContains(t, text, "refused — DROP COLUMN email changes a column read by")
 	assert.Contains(t, text, "DROP COLUMN email — changes a column a view reads")
-	assert.Contains(t, text, "help: drop or redefine those views first, then re-plan")
+	assert.Contains(t, text, "help: Drop or redefine those views first, then re-plan")
 }
 
 // A refused generated-expression change says why it cannot run, rather

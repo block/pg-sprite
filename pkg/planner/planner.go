@@ -646,20 +646,20 @@ const (
 )
 
 // GeneratedColumnHelp is the operator-facing manual path for a
-// dependent-generated-column decision, phrased to follow a sentence that
-// names the generated columns.
-const GeneratedColumnHelp = "drop those generated columns first, then re-plan; " +
-	"adding a stored one back afterwards, or changing a stored one's expression instead, rewrites the table"
+// dependent-generated-column decision, phrased as sentences that follow
+// one naming the generated columns.
+const GeneratedColumnHelp = "Drop those generated columns first, then re-plan. " +
+	"Adding a stored one back afterwards, or changing a stored one's expression instead, rewrites the table"
 
 // PublicationHelp is the operator-facing manual path for a
-// dependent-publication decision on an operation of kind, phrased to
-// follow a sentence that names the publications.
+// dependent-publication decision on an operation of kind, phrased as
+// sentences that follow one naming the publications.
 func PublicationHelp(kind statement.OpKind) string {
 	if kind == statement.OpDropColumn {
-		return "remove the column from those publications' column lists and row filters with ALTER PUBLICATION ... SET TABLE, then re-plan the drop"
+		return "Remove the column from those publications' column lists and row filters with ALTER PUBLICATION ... SET TABLE, then re-plan the drop"
 	}
-	return "remove the column from those publications' column lists and row filters with ALTER PUBLICATION ... SET TABLE, run the change, then add it back; " +
-		"until it is back, subscribers do not receive the column, or receive rows the row filter would have held back"
+	return "Remove the column from those publications' column lists and row filters with ALTER PUBLICATION ... SET TABLE, run the change, then add it back. " +
+		"Until it is back, subscribers do not receive the column, or receive rows the row filter would have held back"
 }
 
 // SubscriptionHelp is the operator-facing manual path for an operation of
@@ -748,17 +748,18 @@ func DependentsPhrase(singular, plural string, names []string) string {
 	return noun + " " + strings.Join(names, ", ")
 }
 
-// Help is the operator-facing manual path, phrased to follow a sentence
-// that names the dependents; plural is their noun, such as "policies".
+// Help is the operator-facing manual path, phrased as sentences that
+// follow one naming the dependents. plural is their noun, such as
+// "policies".
 func (f DependentFix) Help(plural string) string {
 	switch f {
 	case DependentFixRewriteDependents:
-		return "change those " + plural + " so they no longer read the column, then re-plan the drop"
+		return "Change those " + plural + " so they no longer read the column, then re-plan the drop"
 	case DependentFixRecreateAroundChange:
-		return "this type change runs in place, without rewriting the table, so in one transaction drop those " + plural + ", run the change, and recreate them"
+		return "This type change runs in place, without rewriting the table. In one transaction, drop those " + plural + ", run the change, and recreate them"
 	case DependentFixExpandContract:
-		return "this type change rewrites the table, so recreating the " + plural + " around it would block the table for the whole rewrite; " +
-			"add a column of the new type instead, have the application write to both and backfill it, point those " + plural +
+		return "This type change rewrites the table, so recreating the " + plural + " around it would block the table for the whole rewrite. " +
+			"Add a column of the new type instead, have the application write to both and backfill it, point those " + plural +
 			" at it and switch reads to it, then drop the old column once nothing uses it"
 	}
 	return string(f)
@@ -806,7 +807,7 @@ func (d Decision) ViewsNoun() string {
 }
 
 // ViewsHelp is the manual path for the views that block the change,
-// phrased to follow a sentence that names them: the dependent fix every
+// phrased as sentences that follow one naming them: the dependent fix every
 // recreatable dependent shares, or, on a decision that carries none,
 // redefining the views before planning again. PostgreSQL changes a view's
 // columns only by dropping and recreating it, so the help says when that
@@ -815,18 +816,18 @@ func (d Decision) ViewsNoun() string {
 // too.
 func (d Decision) ViewsHelp() string {
 	noun := d.ViewsNoun()
-	help := "drop or redefine those " + noun + " first, then re-plan"
+	help := "Drop or redefine those " + noun + " first, then re-plan"
 	if d.DependentFix != "" {
 		help = d.DependentFix.Help(noun)
 	}
 	if d.DependentFix == DependentFixRecreateAroundChange && len(d.DependentMaterializedViews) > 0 {
-		help += "; recreating a materialized view runs its query to fill it again while the transaction blocks the table"
+		help += ". Recreating a materialized view runs its query to fill it again while the transaction blocks the table"
 	}
 	if swap := d.viewSwap(); swap != "" {
-		help += "; " + swap
+		help += ". " + swap
 	}
 	losses := viewLossPhrases(ViewLosses())
-	help += "; a dropped view loses its " + strings.Join(losses[:len(losses)-1], ", ") + " and " + losses[len(losses)-1]
+	help += ". A dropped view loses its " + strings.Join(losses[:len(losses)-1], ", ") + " and " + losses[len(losses)-1]
 	if len(d.DependentMaterializedViews) > 0 {
 		help += ", and a materialized view its " + strings.Join(viewLossPhrases(MaterializedViewLosses()), " and ") + " too"
 	}
@@ -910,14 +911,14 @@ func (d Decision) viewSwap() string {
 	switch d.DependentFix {
 	case DependentFixRecreateAroundChange:
 	case DependentFixExpandContract:
-		parts = append(parts, "pointing a view at the new column means dropping and recreating it, "+inPlace+", so do that in one transaction at that step")
+		parts = append(parts, "Pointing a view at the new column means dropping and recreating it, "+inPlace+", so do that in one transaction at that step")
 	default:
-		parts = append(parts, "changing a view means dropping and recreating it in one transaction, "+inPlace)
+		parts = append(parts, "Changing a view means dropping and recreating it in one transaction, "+inPlace)
 	}
 	if len(d.DependentViewDropOrder) > 0 {
-		parts = append(parts, "drop the views in this order: "+d.viewDropOrderPhrase()+", and recreate them in reverse")
+		parts = append(parts, "Drop the views in this order: "+d.viewDropOrderPhrase()+", and recreate them in reverse")
 	}
-	return strings.Join(parts, "; ")
+	return strings.Join(parts, ". ")
 }
 
 // viewDropOrderPhrase names DependentViewDropOrder in order, each by its

@@ -89,14 +89,14 @@ func writeDependentHelp(w *stickyWriter, d planner.Decision) {
 			return
 		}
 		if d.Reason != reason {
-			text = "the change is also blocked by " + planner.DependentsPhrase(singular, plural, names) + ": " + text
+			text = "The change is also blocked by " + planner.DependentsPhrase(singular, plural, names) + ". " + text
 		}
 		w.diag("help", "", text)
 	}
 	if len(d.DependentViews) > 0 {
 		text := d.ViewsHelp()
 		if d.Reason != planner.ReasonDependentView {
-			text = "the change is also blocked by " + d.ViewsPhrase() + ": " + text
+			text = "The change is also blocked by " + d.ViewsPhrase() + ". " + text
 		}
 		w.diag("help", "", text)
 	}

@@ -63,7 +63,6 @@ func TestRunRefusesChangingAColumnHiddenDependentsNeed(t *testing.T) {
 		named                                      func(schema string) []string
 		field                                      func(v verdict.Verdict) []string
 		detail, help                               string
-		sentence                                   bool
 	}{
 		{
 			name:      "an UPDATE OF trigger blocks a widening",
@@ -111,7 +110,7 @@ func TestRunRefusesChangingAColumnHiddenDependentsNeed(t *testing.T) {
 			table:     "events", column: "region", columnType: "character varying(8)",
 			named:  func(s string) []string { return []string{fmt.Sprintf(`"%s"."events"`, s)} },
 			field:  func(v verdict.Verdict) []string { return v.PartitionKeyTables },
-			detail: "a column in the partition key of ", help: planner.PartitionKeyHelp, sentence: true,
+			detail: "a column in the partition key of ", help: planner.PartitionKeyHelp,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -124,11 +123,7 @@ func TestRunRefusesChangingAColumnHiddenDependentsNeed(t *testing.T) {
 			named := tc.named(schema)
 			assert.Equal(t, named, tc.field(v))
 			assert.Contains(t, v.Detail, tc.detail+named[0]+",")
-			separator := "; "
-			if tc.sentence {
-				separator = ". "
-			}
-			assert.True(t, strings.HasSuffix(v.Detail, separator+tc.help), v.Detail)
+			assert.True(t, strings.HasSuffix(v.Detail, ". "+tc.help), v.Detail)
 			assert.Empty(t, v.ExecutedSQL)
 			assert.Equal(t, tc.columnType, columnType(t, pool, schema, tc.table, tc.column))
 

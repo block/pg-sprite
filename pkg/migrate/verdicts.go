@@ -335,25 +335,25 @@ func refusedDecisionDetail(d planner.Decision) (string, bool) {
 func dependentDetail(d planner.Decision) (string, bool) {
 	switch d.Reason {
 	case planner.ReasonDependentView:
-		return fmt.Sprintf("%s changes a column read by %s, and PostgreSQL refuses to retype or drop a column while a view reads it; %s",
+		return fmt.Sprintf("%s changes a column read by %s, and PostgreSQL refuses to retype or drop a column while a view reads it. %s",
 			d.Operation, d.ViewsPhrase(), d.ViewsHelp()), true
 	case planner.ReasonDependentPolicy:
-		return fmt.Sprintf("%s changes a column read by %s, and PostgreSQL refuses to retype or drop a column while a policy reads it; %s",
+		return fmt.Sprintf("%s changes a column read by %s, and PostgreSQL refuses to retype or drop a column while a policy reads it. %s",
 			d.Operation, planner.DependentsPhrase("policy", "policies", d.DependentPolicies), d.DependentFix.Help("policies")), true
 	case planner.ReasonDependentTrigger:
 		return fmt.Sprintf("%s changes a column named by %s, and PostgreSQL refuses to retype or drop a column "+
-			"while a trigger's UPDATE OF list or WHEN condition names it; %s",
+			"while a trigger's UPDATE OF list or WHEN condition names it. %s",
 			d.Operation, planner.DependentsPhrase("trigger", "triggers", d.DependentTriggers), d.DependentFix.Help("triggers")), true
 	case planner.ReasonDependentRule:
-		return fmt.Sprintf("%s changes a column read by %s, and PostgreSQL refuses to retype or drop a column while a rule reads it; %s",
+		return fmt.Sprintf("%s changes a column read by %s, and PostgreSQL refuses to retype or drop a column while a rule reads it. %s",
 			d.Operation, planner.DependentsPhrase("rule", "rules", d.DependentRules), d.DependentFix.Help("rules")), true
 	case planner.ReasonDependentPublication:
 		return fmt.Sprintf("%s changes a column named by %s, and PostgreSQL refuses to retype or drop a column "+
-			"while a publication's column list or row filter names it; %s",
+			"while a publication's column list or row filter names it. %s",
 			d.Operation, planner.DependentsPhrase("publication", "publications", d.DependentPublications), planner.PublicationHelp(d.Kind)), true
 	case planner.ReasonDependentGeneratedColumn:
 		return fmt.Sprintf("%s changes a column read by %s, and PostgreSQL refuses to retype or drop a column "+
-			"while a generated column reads it, except that PostgreSQL 14 drops the generated column along with a dropped column; %s",
+			"while a generated column reads it, except that PostgreSQL 14 drops the generated column along with a dropped column. %s",
 			d.Operation, planner.DependentsPhrase("generated column", "generated columns", d.DependentGeneratedColumns), planner.GeneratedColumnHelp), true
 	}
 	return "", false
