@@ -88,6 +88,7 @@ func assertAttachRefusedOnPrivileges(t *testing.T, v verdict.Verdict, admin *pgx
 	assert.Equal(t, verdict.OutcomeRefused, v.Outcome)
 	assert.Equal(t, verdict.ReasonInsufficientPrivileges, v.Reason)
 	assert.Equal(t, verdict.ClassEnvironmental, v.Class)
+	assert.Contains(t, v.Detail, "on the table to attach, ", "the detail names which table the grant is for")
 	assert.Contains(t, v.Detail, fix)
 	assert.Empty(t, partitionBoundOf(t, admin, schema, "orders_2027"))
 	assert.Zero(t, constraintsOn(t, admin, schema, "orders_2027"))
