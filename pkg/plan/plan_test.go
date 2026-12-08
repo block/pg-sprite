@@ -493,17 +493,22 @@ func TestRoutePartitionedParentDisclosesTheBlockingIndexDrop(t *testing.T) {
 
 	// A submitted DROP INDEX CONCURRENTLY is classified online-idiom, the
 	// safe form already, but PostgreSQL refuses it on a partitioned table's
-	// index, so the decision is reported no-online-form too.
+	// index, so the decision is reported no-online-form too. A decision that
+	// claims no safe form keeps its reason.
 	t.Run("a submitted concurrent drop no longer claims the online idiom", func(t *testing.T) {
 		const concurrent = "DROP INDEX CONCURRENTLY s.p_c_idx"
 		st := dropStatement()
 		st.SQL, st.Kind, st.Drops = concurrent, "", nil
-		st.Decisions = []planner.Decision{{Route: planner.RouteNative, Reason: planner.ReasonOnlineIdiom, Destructive: true}}
+		st.Decisions = []planner.Decision{
+			{Route: planner.RouteNative, Reason: planner.ReasonOnlineIdiom, Destructive: true},
+			{Route: planner.RouteNative, Reason: planner.ReasonMetadataOnly},
+		}
 		st.ExecSQL = []string{concurrent}
 		r := plan.Report{Disposition: router.DispositionExecute, Statements: []plan.Statement{st}}
 		require.NoError(t, plan.RoutePartitionedParent(&r, 16))
 		assert.Equal(t, router.DispositionRefuse, r.Statements[0].Disposition)
 		assert.Equal(t, planner.ReasonNoOnlineForm, r.Statements[0].Decisions[0].Reason)
+		assert.Equal(t, planner.ReasonMetadataOnly, r.Statements[0].Decisions[1].Reason, "only a reason claiming a safe form is replaced")
 	})
 
 	t.Run("a drop with no reviewed definition stays refused with nothing to run", func(t *testing.T) {

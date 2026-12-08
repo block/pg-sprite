@@ -41,7 +41,9 @@ a copy-and-swap avoids the long exclusive lock. The
 plan report's `decisions[].reason` vocabulary
 ([plan-report.md](plan-report.md#planner-decision-reasons-decisionsreason)) is this table
 made machine-readable: `metadata-only` / `fast-default` / `binary-coercible` are the first
-bucket; `safer-idiom` is the second; `online-idiom` spans the first and second buckets —
+bucket; `safer-idiom` is the second; `no-online-form` is the third, a drop of a partitioned
+table's index, whose only native form blocks ([below](#no-online-form)); `online-idiom`
+spans the first and second buckets —
 `NOT VALID`, `DROP INDEX CONCURRENTLY`, and `DETACH PARTITION CONCURRENTLY` read no rows,
 while `CREATE INDEX CONCURRENTLY` and `VALIDATE CONSTRAINT` read every row; `ADD CONSTRAINT …
 USING INDEX` is catalog-only when adopting an existing unique index as `UNIQUE`, but scans the

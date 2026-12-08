@@ -994,12 +994,14 @@ func (d Decision) OtherDependents() string {
 // must be replaced by a safer sequence, whether or not one was
 // constructed: a safer-idiom decision, whose submitted form blocks the
 // table, and an app-breaking rename, whose submitted form breaks every
-// running application instance that still uses the old name. Routing
-// fails closed on the combination of a false ExecutableAsSubmitted and an
-// empty SaferSQL.
+// running application instance that still uses the old name. It is false
+// too for a no-online-form decision, whose submitted form blocks the table
+// and has no replacement, so it runs only when the run accepts the blocking
+// lock. Routing fails closed on the combination of a false
+// ExecutableAsSubmitted and an empty SaferSQL.
 func (d Decision) ExecutableAsSubmitted() bool {
 	switch d.Reason {
-	case ReasonSaferIdiom, ReasonAppBreakingRename:
+	case ReasonSaferIdiom, ReasonNoOnlineForm, ReasonAppBreakingRename:
 		return false
 	default:
 		return true
