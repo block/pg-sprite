@@ -691,17 +691,16 @@ func SubscriptionHelp(kind statement.OpKind) string {
 const MayStallSubscriptionHelp = "add the same rule on the publisher first, so it never sends a row that breaks it"
 
 // PartitionKeyHelp is the operator-facing manual path for a partition-key
-// decision, phrased to follow a sentence that names the partitioned
-// tables.
-const PartitionKeyHelp = "create a new partitioned table with the new column definition and move the rows into it"
+// decision, phrased as a sentence of its own.
+const PartitionKeyHelp = "Create a new partitioned table with the new column definition and move the rows into it"
 
 // TablespaceNotFoundHelp is the operator-facing manual path for a
 // tablespace-not-found decision.
-const TablespaceNotFoundHelp = "create the tablespace, or name one that exists, then re-plan"
+const TablespaceNotFoundHelp = "Create the tablespace, or name one that exists, then re-plan"
 
 // TablespaceCreateDeniedHelp is the operator-facing manual path for a
 // tablespace-create-denied decision.
-const TablespaceCreateDeniedHelp = "grant CREATE on the tablespace to the role, or name the database's default tablespace, which needs no grant, then re-plan"
+const TablespaceCreateDeniedHelp = "Grant CREATE on the tablespace to the role, or name the database's default tablespace, which needs no grant, then re-plan"
 
 // PublishingHelp is the operator-facing order of work for a change that
 // sends subscribers a column or a table they do not have yet, for the

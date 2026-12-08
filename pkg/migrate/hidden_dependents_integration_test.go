@@ -63,6 +63,7 @@ func TestRunRefusesChangingAColumnHiddenDependentsNeed(t *testing.T) {
 		named                                      func(schema string) []string
 		field                                      func(v verdict.Verdict) []string
 		detail, help                               string
+		sentence                                   bool
 	}{
 		{
 			name:      "an UPDATE OF trigger blocks a widening",
@@ -110,7 +111,7 @@ func TestRunRefusesChangingAColumnHiddenDependentsNeed(t *testing.T) {
 			table:     "events", column: "region", columnType: "character varying(8)",
 			named:  func(s string) []string { return []string{fmt.Sprintf(`"%s"."events"`, s)} },
 			field:  func(v verdict.Verdict) []string { return v.PartitionKeyTables },
-			detail: "a column in the partition key of ", help: planner.PartitionKeyHelp,
+			detail: "a column in the partition key of ", help: planner.PartitionKeyHelp, sentence: true,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -123,7 +124,11 @@ func TestRunRefusesChangingAColumnHiddenDependentsNeed(t *testing.T) {
 			named := tc.named(schema)
 			assert.Equal(t, named, tc.field(v))
 			assert.Contains(t, v.Detail, tc.detail+named[0]+",")
-			assert.True(t, strings.HasSuffix(v.Detail, "; "+tc.help), v.Detail)
+			separator := "; "
+			if tc.sentence {
+				separator = ". "
+			}
+			assert.True(t, strings.HasSuffix(v.Detail, separator+tc.help), v.Detail)
 			assert.Empty(t, v.ExecutedSQL)
 			assert.Equal(t, tc.columnType, columnType(t, pool, schema, tc.table, tc.column))
 
@@ -153,8 +158,8 @@ func TestRunRefusesChangingAColumnHiddenDependentsNeed(t *testing.T) {
 		assert.Equal(t, []string{trigger}, v.DependentTriggers)
 		assert.Equal(t, []string{generated}, v.DependentGeneratedColumns)
 		assert.Contains(t, v.Detail, "a column named by trigger "+trigger+",")
-		assert.True(t, strings.HasSuffix(v.Detail, "; the change is also blocked by generated column "+generated+
-			", so re-plan after dealing with every blocker"), v.Detail)
+		assert.True(t, strings.HasSuffix(v.Detail, ". The change is also blocked by generated column "+generated+
+			". Deal with every blocker, then re-plan"), v.Detail)
 		assert.Equal(t, "numeric(10,2)", columnType(t, pool, schema, "orders", "amount"))
 	})
 
