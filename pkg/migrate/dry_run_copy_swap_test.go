@@ -14,8 +14,7 @@ import (
 // table or compares a restart acknowledgement with one, and that executor
 // refuses every restart acknowledgement as not applying to an index rename.
 // The dry run's check therefore returns that error, not a mismatch with the
-// table the acknowledgement names, and returns it before reading the
-// database: the pool is nil.
+// table the acknowledgement names.
 func TestCheckCopySwapAcknowledgementsGivesAnIndexRenameItsOwnExecutorsError(t *testing.T) {
 	st, err := statement.ParseOne(`ALTER INDEX app.a RENAME TO b`)
 	require.NoError(t, err)
@@ -23,7 +22,7 @@ func TestCheckCopySwapAcknowledgementsGivesAnIndexRenameItsOwnExecutorsError(t *
 	opts.CopySwap.Restart = "app.other"
 	rs := router.Statement{Disposition: router.DispositionExecute, Backend: router.BackendNative}
 
-	err = CheckCopySwapAcknowledgements(t.Context(), nil, st, "app", "a", rs, opts)
+	err = CheckCopySwapAcknowledgements(st, StoppedRun{schema: "app", table: "a"}, rs, opts)
 
 	require.ErrorIs(t, err, ErrIndexRenameAcknowledgement)
 	var mismatch *AcknowledgementMismatchError
@@ -31,11 +30,10 @@ func TestCheckCopySwapAcknowledgementsGivesAnIndexRenameItsOwnExecutorsError(t *
 }
 
 // Every statement Run hands to its own executor before reading a table gets
-// that executor's error for a restart or block-writes acknowledgement,
-// decided before the database is read (the pool is nil). A partition create
-// Run's gate refuses, and a CREATE TABLE that is no partition create, are
-// not answered here: Run's gate refuses them first. Force on an index
-// rename wins over restart, as it does in Run.
+// that executor's error for a restart or block-writes acknowledgement. A
+// partition create Run's gate refuses, and a CREATE TABLE that is no
+// partition create, are not answered here: Run's gate refuses them first.
+// Force on an index rename wins over restart, as it does in Run.
 func TestCheckCopySwapAcknowledgementsGivesOwnExecutorStatementsTheirError(t *testing.T) {
 	rs := router.Statement{Disposition: router.DispositionExecute, Backend: router.BackendNative}
 	cases := map[string]struct {
@@ -67,7 +65,7 @@ func TestCheckCopySwapAcknowledgementsGivesOwnExecutorStatementsTheirError(t *te
 			opts.CopySwap.Restart = tc.restart
 			opts.CopySwap.BlockWrites = tc.blockWrites
 
-			err = CheckCopySwapAcknowledgements(t.Context(), nil, st, "app", "", rs, opts)
+			err = CheckCopySwapAcknowledgements(st, StoppedRun{schema: "app"}, rs, opts)
 
 			require.ErrorIs(t, err, tc.want)
 			assert.ErrorContains(t, err, tc.wantText)
@@ -84,7 +82,7 @@ func TestCheckCopySwapAcknowledgementsGivesOwnExecutorStatementsTheirError(t *te
 		opts := Options{}
 		opts.CopySwap.Restart = "app.parent"
 
-		assert.NoError(t, CheckCopySwapAcknowledgements(t.Context(), nil, st, "app", "", rs, opts))
+		assert.NoError(t, CheckCopySwapAcknowledgements(st, StoppedRun{schema: "app"}, rs, opts))
 	})
 
 	t.Run("a copy-and-swap statement still gets the table check", func(t *testing.T) {
@@ -94,7 +92,7 @@ func TestCheckCopySwapAcknowledgementsGivesOwnExecutorStatementsTheirError(t *te
 		opts.CopySwap.BlockWrites = "app.orders"
 		swap := router.Statement{Disposition: router.DispositionExecute, Backend: router.BackendCopyAndSwap}
 
-		assert.NoError(t, CheckCopySwapAcknowledgements(t.Context(), nil, st, "app", "orders", swap, opts),
+		assert.NoError(t, CheckCopySwapAcknowledgements(st, StoppedRun{schema: "app", table: "orders"}, swap, opts),
 			"block-writes naming the target passes the table check")
 	})
 }
@@ -109,7 +107,7 @@ func TestCheckCopySwapAcknowledgementsRejectsARestartNamingAnotherTable(t *testi
 	opts.CopySwap.Restart = "app.other"
 	rs := router.Statement{Disposition: router.DispositionExecute, Backend: router.BackendCopyAndSwap}
 
-	err = CheckCopySwapAcknowledgements(t.Context(), nil, st, "app", "orders", rs, opts)
+	err = CheckCopySwapAcknowledgements(st, StoppedRun{schema: "app", table: "orders"}, rs, opts)
 
 	var mismatch *AcknowledgementMismatchError
 	require.ErrorAs(t, err, &mismatch)
