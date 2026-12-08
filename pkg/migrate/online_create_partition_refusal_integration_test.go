@@ -184,6 +184,72 @@ func TestRunRefusesAPartitionCreateInASchemaTheRoleCannotCreateIn(t *testing.T) 
 	})
 }
 
+// A role that neither owns the parent nor may create in the new table's
+// schema is refused on the parent's ownership first, so the operator is told
+// the membership to grant before the schema grant.
+func TestRunRefusesAPartitionCreateOnTheParentsOwnershipBeforeTheNewSchema(t *testing.T) {
+	withAttachServer(t, func(t *testing.T, newSchema func(t *testing.T) (*pgxpool.Pool, migrate.Options, string)) {
+		pool, opts, schema := newSchema(t)
+		other := testutil.NewSchema(t, pool)
+		stranger, role := partitionRole(t, pool, opts, schema)
+		grantOnSchema(t, pool, "CREATE", schema, role)
+		grantOnSchema(t, pool, "USAGE", other, role)
+		opts.Connection = dbconn.Config{}
+
+		v, err := migrate.Run(t.Context(), stranger, parseOne(t, fmt.Sprintf(`
+			CREATE TABLE %[2]s.orders_2028
+			    PARTITION OF %[1]s.orders
+			    FOR VALUES FROM ('2028-01-01') TO ('2029-01-01')`, schema, other)), opts)
+		require.NoError(t, err)
+		assert.Equal(t, verdict.OutcomeRefused, v.Outcome)
+		assert.Equal(t, verdict.ReasonInsufficientPrivileges, v.Reason)
+		assert.Contains(t, v.Detail, fmt.Sprintf("pg_has_role(%s, ", role), "the parent's ownership is the check that refused")
+		assert.NotContains(t, v.Detail, fmt.Sprintf("has_schema_privilege(%s, %s, 'CREATE')", role, other))
+		assert.False(t, tableExists(t, pool, other, "orders_2028"))
+	})
+}
+
+// A role that owns the parent but has no USAGE on the new table's schema is
+// refused on that USAGE, the first rung of the create check, and nothing is
+// created.
+func TestRunRefusesAPartitionCreateInASchemaTheRoleCannotUse(t *testing.T) {
+	withAttachServer(t, func(t *testing.T, newSchema func(t *testing.T) (*pgxpool.Pool, migrate.Options, string)) {
+		pool, opts, schema := newSchema(t)
+		other := testutil.NewSchema(t, pool)
+		engine, role := partitionRole(t, pool, opts, schema)
+		grantOnSchema(t, pool, "CREATE", schema, role)
+		ownParent(t, pool, schema, role)
+		opts.Connection = dbconn.Config{}
+
+		v, err := migrate.Run(t.Context(), engine, parseOne(t, fmt.Sprintf(`
+			CREATE TABLE %[2]s.orders_2028
+			    PARTITION OF %[1]s.orders
+			    FOR VALUES FROM ('2028-01-01') TO ('2029-01-01')`, schema, other)), opts)
+		require.NoError(t, err)
+		assert.Equal(t, verdict.OutcomeRefused, v.Outcome)
+		assert.Equal(t, verdict.ReasonInsufficientPrivileges, v.Reason)
+		assert.Contains(t, v.Detail, fmt.Sprintf("has_schema_privilege(%s, %s, 'USAGE')", role, other))
+		assert.False(t, tableExists(t, pool, other, "orders_2028"))
+	})
+}
+
+// A partition named in a schema that does not exist ends the run in the
+// create check's error, not a verdict, once the parent's checks have passed,
+// and nothing is created.
+func TestRunReturnsTheSchemaCheckForAPartitionInAMissingSchema(t *testing.T) {
+	withAttachServer(t, func(t *testing.T, newSchema func(t *testing.T) (*pgxpool.Pool, migrate.Options, string)) {
+		pool, opts, schema := newSchema(t)
+
+		v, err := migrate.Run(t.Context(), pool, parseOne(t, fmt.Sprintf(`
+			CREATE TABLE no_such_schema.orders_2028
+			    PARTITION OF %[1]s.orders
+			    FOR VALUES FROM ('2028-01-01') TO ('2029-01-01')`, schema)), opts)
+		require.ErrorIs(t, err, preflight.ErrSchemaNotFound)
+		assert.Empty(t, v.Outcome)
+		assert.False(t, tableExists(t, pool, schema, "orders_2028"))
+	})
+}
+
 // The online attach opens a session of its own from Options.Connection, so
 // a run with none is an error once every other check has passed, and
 // creates nothing.
@@ -229,15 +295,16 @@ func grantOnSchema(t *testing.T, pool *pgxpool.Pool, privileges, schema, role st
 	})
 }
 
-// ownParent gives role the orders table and its partitions, and drops them
-// when the test ends, so the role can be dropped. The session is granted
-// membership in role first: from PostgreSQL 16 a session that is not
-// superuser, such as Supabase's admin role, must be able to SET ROLE to a
-// table's new owner, and a role it created without being superuser it
-// holds only with ADMIN. The grantee is named, not written CURRENT_USER:
-// Supabase's utility hook crashes the backend on a GRANT to CURRENT_USER.
-// Such a session can also give a table only to a role with CREATE on its
-// schema, so the caller grants that first.
+// ownParent gives role the orders table and its one partition, orders_2026,
+// and drops orders (and with it the partition) when the test ends, so the
+// role can be dropped. A fixture that adds a partition must add it here.
+// The session is granted membership in role first: from PostgreSQL 16 a
+// session that is not superuser, such as Supabase's admin role, must be able
+// to SET ROLE to a table's new owner, and a role it created without being
+// superuser it holds only with ADMIN. The grantee is named, not written
+// CURRENT_USER: Supabase's utility hook crashes the backend on a GRANT to
+// CURRENT_USER. Such a session can also give a table only to a role with
+// CREATE on its schema, so the caller grants that first.
 func ownParent(t *testing.T, pool *pgxpool.Pool, schema, role string) {
 	t.Helper()
 	var session string
