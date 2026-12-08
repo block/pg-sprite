@@ -77,6 +77,20 @@ type Config struct {
 	// rotated certificate is picked up by the next connection.
 	CACertPath string
 
+	// RequirePQTLS, when set, refuses every connection whose TLS handshake
+	// does not negotiate a hybrid post-quantum key exchange
+	// (X25519MLKEM768), so a recorded session cannot be decrypted later by a
+	// quantum computer. Each network attempt offers only post-quantum groups
+	// over TLS 1.3 and checks the group the server chose, refusing anything
+	// else with ErrNoPQTLS. The server must support it: PostgreSQL 18 or
+	// later with the group in ssl_groups; an older server refuses the
+	// handshake. A connection string with an attempt that would connect
+	// without TLS, or without verifying the server certificate, is refused
+	// before dialing with ErrPQTLSNeedsVerifiedTLS. A unix-domain socket
+	// stays without TLS. A BeforeConnect hook that edits TLS keeps the
+	// group check only if it leaves VerifyConnection in place.
+	RequirePQTLS bool
+
 	// ApplicationName is the application_name every session reports, and so
 	// what pg_stat_activity, and a TableLockHeldError naming the session
 	// holding a table lock, show for it. A caller sets it to say which
@@ -377,6 +391,11 @@ func buildPoolConfig(cfg Config) (*pgxpool.Config, error) {
 
 	if err := configureTLS(pc, cfg); err != nil {
 		return nil, err
+	}
+	if cfg.RequirePQTLS {
+		if err := requirePQTLS(&pc.ConnConfig.Config); err != nil {
+			return nil, err
+		}
 	}
 
 	if err := sizePool(pc, cfg); err != nil {
