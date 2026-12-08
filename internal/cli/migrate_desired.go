@@ -102,15 +102,13 @@ func (c *MigrateCmd) previewDesired(ctx context.Context, pool *pgxpool.Pool, out
 	if err := migrate.CheckDesiredAllowDestructiveTable(c.AllowDestructive, report); err != nil {
 		return err
 	}
-	// The stopped-run refusals and the resume below answer from this one
-	// read of the table's checkpoint row.
-	stopped, err := migrate.ReadStoppedRun(ctx, pool, report.Schema, report.Table)
-	if err != nil {
-		return err
-	}
 	if len(report.Statements) == 0 {
 		// The run refuses an empty plan for a table a copy-and-swap run is
 		// stopped on before it checks the pin, and so does the dry run.
+		stopped, err := migrate.ReadStoppedRun(ctx, pool, report.Schema, report.Table)
+		if err != nil {
+			return err
+		}
 		refusal, refused, err := migrate.AdmitPlanStoppedRun(report, stopped)
 		if err != nil {
 			return err
@@ -148,7 +146,13 @@ func (c *MigrateCmd) previewDesired(ctx context.Context, pool *pgxpool.Pool, out
 		}
 		// The admitted plan's first statement meets a copy-and-swap run
 		// stopped on the table, which refuses it unless it is the stopped
-		// statement.
+		// statement. The refusal and the resume below answer from this one
+		// read of the table's checkpoint row, taken once the admissions
+		// above have passed, so it is as fresh as the forecasts that use it.
+		stopped, err := migrate.ReadStoppedRun(ctx, pool, report.Schema, report.Table)
+		if err != nil {
+			return err
+		}
 		refusal, refused, err := migrate.AdmitPlanStoppedRun(report, stopped)
 		if err != nil {
 			return err

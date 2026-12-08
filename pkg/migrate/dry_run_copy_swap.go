@@ -67,7 +67,11 @@ func CheckCopySwapAcknowledgements(st statement.Statement, stopped StoppedRun, r
 	if opts.CopySwap.Restart == "" {
 		return nil
 	}
-	if stopped.run.resumedBy(st) {
+	run, err := stopped.forStatement(st)
+	if err != nil {
+		return err
+	}
+	if run.resumedBy(st) {
 		return nil
 	}
 	return checkRestartRoute(target, rs)
@@ -123,10 +127,14 @@ func rejectOwnExecutorAcks(st statement.Statement, opts Options) (bool, error) {
 // run, and disk headroom against opts.CopySwap.FreeDiskBytes beside the
 // slot lag ceiling — run with the environment and start (a resume or, under
 // the restart acknowledgement, a fresh start) the run's options give it.
-// Once the preflight passes, it forecasts the two refusals the run makes
-// from the table's checkpoint row under its lock (see
-// [schemachange.ForecastRowRefusal]): a restart over a swap that committed,
-// and a fresh start over a done row whose retained source still stands.
+// The resume and mode decisions answer from read; the disk headroom of a
+// resume reads the checkpoint row again to count what the stopped run
+// already holds, so a row that finishes in between makes it ask the full
+// fresh requirement. Once the preflight passes, it forecasts the two
+// refusals the run makes from the table's checkpoint row under its lock
+// (see [schemachange.ForecastRowRefusal]): a restart over a swap that
+// committed, and a fresh start over a done row whose retained source still
+// stands.
 // The preflight writes nothing (ST-6); a resume's measure of what the
 // stopped run already holds locks the leftover shadow for its size read
 // and so waits out a concurrent DDL on it.
@@ -142,7 +150,11 @@ func rejectOwnExecutorAcks(st statement.Statement, opts Options) (bool, error) {
 // boolean is true when it refuses.
 func AdmitCopySwapPreflight(ctx context.Context, pool *pgxpool.Pool, st statement.Statement, read StoppedRun,
 	rs router.Statement, opts Options) (verdict.Verdict, bool, error) {
-	schema, stopped := read.schema, read.run
+	schema := read.schema
+	stopped, err := read.forStatement(st)
+	if err != nil {
+		return verdict.Verdict{}, false, err
+	}
 	resumes := stopped.resumedBy(st)
 	if !runsCopySwap(rs, resumes, opts) {
 		return verdict.Verdict{}, false, nil

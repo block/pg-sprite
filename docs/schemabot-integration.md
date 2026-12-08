@@ -1043,7 +1043,14 @@ type, PostgreSQL does not take the proofs as implying the bound, so the `ATTACH`
 tables under `ACCESS EXCLUSIVE`, stopped only by `Budget.Brief`. `migrate.Run` routes a lone
 `ATTACH PARTITION ... FOR VALUES` to it without `--force`, under `Budget.Brief` for the
 `ATTACH`, `Budget.Validate` for the proofs, and `Budget.Concurrent` for the index builds, and
-its dry run plans the statement with the `online-attach` execution. It sets `AcceptDefaultWriteWindow` only when
+its dry run plans the statement with the `online-attach` execution. Before the attach runs,
+`migrate.Run` checks the index-build tier on the parent and on the table it attaches (an
+unqualified table name resolved as the attach resolves it, on the parent's schema and then
+`public`), so a role that is not a member of either table's owner, or lacks `CREATE` in either
+table's schema, is refused with `insufficient-privileges` and the exact `GRANT` in `detail`,
+nothing given to the table; the dry run does not make that check. The check reads the catalog
+before the attach takes its locks: an owner or grant that changes in between ends the run on
+the server's permission error, a failed verdict whose earlier steps stay for a rerun. It sets `AcceptDefaultWriteWindow` only when
 `Options.AcceptDefaultWriteWindow` names the partitioned table (`--accept-default-write-window
 SCHEMA.TABLE`), a typed acknowledgement checked against the resolved target before anything runs
 and recorded in the audit log; without it a parent with a `DEFAULT` partition is refused there
@@ -1912,7 +1919,14 @@ neither. Both take a `migrate.StoppedRun`, one read of the table's checkpoint ro
 `migrate.CheckCopySwapAcknowledgements`, `migrate.AdmitCopySwapRoute`,
 `migrate.AdmitCopySwapPreflight`, and, for a desired-state plan, `migrate.AdmitPlanStoppedRun` —
 so a row that finishes or is discarded between two of them cannot give a plan whose admissions
-ran as a resume and whose route shows the current shape. The resume's phase is a
+ran as a resume and whose route forecasts a fresh run. The consolidation covers the
+checkpoint row, not the table's facts, which `migrate.LiveFacts` reads separately. The
+copy-and-swap preflight's disk measure is the one exception: to count what a resumed run
+already holds, it reads the row again, so a row that changes in between can make it ask the
+full fresh requirement of a statement the other forecasts plan as a resume; the run decides
+under the table's lock either way. Every forecast that returns an error refuses, as
+`executor.ErrInvariantViolation`, a `migrate.StoppedRun` read for another table, or the zero
+one for a statement that names a table. The resume's phase is a
 `plan.ResumePhase`; switch on its constants (`plan.ResumeCopying` through `plan.ResumeCutover`)
 with a default branch. `plan.ResumeStoppedRun` marks the first statement of its report, the one the host
 asked `migrate.ResumesStoppedRun` about. Two paths make no check, deliberately: `ALTER TYPE ... ADD VALUE`

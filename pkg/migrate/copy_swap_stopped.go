@@ -255,13 +255,16 @@ func stoppedRunDetail(table string, s stoppedRun, restartable bool) string {
 // schema.table. An unqualified st's verdict
 // names the statement the way Run's does, qualified with schema.
 func AdmitStoppedRun(st statement.Statement, read StoppedRun, opts Options) (verdict.Verdict, bool, error) {
-	schema, table, stopped := read.schema, read.table, read.run
+	schema, table := read.schema, read.table
+	stopped, err := read.forStatement(st)
+	if err != nil {
+		return verdict.Verdict{}, false, err
+	}
 	if !stopped.blocks(st, opts) {
 		return verdict.Verdict{}, false, nil
 	}
 	target := st
 	if st.Schema() == "" && st.Table() != "" {
-		var err error
 		if target, err = resolveForVerdict(st, schema); err != nil {
 			return verdict.Verdict{}, false, err
 		}
