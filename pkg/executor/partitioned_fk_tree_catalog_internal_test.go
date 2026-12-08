@@ -46,6 +46,37 @@ func TestFKColumnsReadFindsAttnumsAndRefusesAMissingColumn(t *testing.T) {
 			assert.Nil(t, attnums)
 		})
 
+		// One call reads every table by its own OID, so a table numbered
+		// differently from events, here by a dropped column and another
+		// column order, gets its own attribute numbers, and its dropped
+		// column is read as missing.
+		t.Run("tables numbered differently in one call", func(t *testing.T) {
+			f := newFixture(t)
+			f.events(t)
+			f.exec(t, `
+				CREATE TABLE %[1]s.archive (
+					gone int,
+					payload text,
+					id bigint
+				);
+				ALTER TABLE %[1]s.archive DROP COLUMN gone`)
+			events := parentNodeOf(indexTarget{tableOID: f.oid(t, "events"), schema: f.schema, table: "events"})
+			archive := partitionNode{oid: f.oid(t, "archive"), schema: f.schema, name: "archive"}
+			nodes := []partitionNode{events, archive}
+
+			reads, err := readFKColumnsOf(t.Context(), f.begin(t), nodes, []string{"payload", "id"})
+
+			require.NoError(t, err)
+			assert.Equal(t, fkColumnsRead{attnums: []int16{3, 1}}, reads[events.oid])
+			assert.Equal(t, fkColumnsRead{attnums: []int16{2, 3}}, reads[archive.oid])
+
+			reads, err = readFKColumnsOf(t.Context(), f.begin(t), nodes, []string{"id", "gone"})
+
+			require.NoError(t, err)
+			assert.Equal(t, fkColumnsRead{attnums: []int16{1}, lacksColumn: true, missing: "gone"}, reads[events.oid])
+			assert.Equal(t, fkColumnsRead{attnums: []int16{3}, lacksColumn: true, missing: "gone"}, reads[archive.oid])
+		})
+
 		// A column name is at most 63 bytes, so a 64-byte name matches no
 		// column; the server is never asked to take it as a name, which it
 		// would refuse with SQLSTATE 42622 rather than read it as missing.
