@@ -45,7 +45,7 @@ func TestRunRefusesAColumnAddPastTheColumnLimit(t *testing.T) {
 	assert.Equal(t, verdict.ReasonUnsupportedStatement, v.Reason)
 	assert.Equal(t, verdict.ClassCapabilityBoundary, v.Class)
 	assert.Contains(t, v.Detail, "ADD COLUMN kind adds a column to a table that has used all 1600 of PostgreSQL's column numbers")
-	assert.True(t, strings.HasSuffix(v.Detail, "; copy the table into a new one, which gives back the numbers its dropped columns hold (VACUUM FULL does not); until then no column number is free"), v.Detail)
+	assert.True(t, strings.HasSuffix(v.Detail, ". Copy the table into a new one, which gives back the numbers its dropped columns hold (VACUUM FULL does not). Until then no column number is free"), v.Detail)
 	assert.Equal(t, &preflight.ColumnNumbers{
 		Fullest: []preflight.FullTable{{Name: pgx.Identifier{schema, "events"}.Sanitize(), Root: true}},
 	}, v.ColumnLimit, "the verdict names the table to rebuild")
@@ -96,7 +96,7 @@ func TestRunNamesThePartitionAtTheColumnLimit(t *testing.T) {
 	assert.Equal(t, &preflight.ColumnNumbers{Fullest: []preflight.FullTable{{Name: partition, Partition: true}}}, v.ColumnLimit,
 		"the verdict names the partition to rebuild")
 	assert.Contains(t, v.Detail, "ADD COLUMN kind adds a column to a table whose partition "+partition+" has used all 1600 of PostgreSQL's column numbers")
-	assert.Contains(t, v.Detail, "copy partition "+partition+" into a new table")
-	assert.Contains(t, v.Detail, "then detach the partition and attach the copy in its place; until then no column number is free")
+	assert.Contains(t, v.Detail, "Copy partition "+partition+" into a new table")
+	assert.Contains(t, v.Detail, "then detach the partition and attach the copy in its place. Until then no column number is free")
 	assert.NotContains(t, v.Detail, "add at most", "with no number free, adding fewer columns cannot help")
 }
