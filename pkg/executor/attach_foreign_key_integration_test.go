@@ -259,8 +259,9 @@ func TestEnsureAttachForeignKeysRefusesTwoParentForeignKeysOfOneDefinition(t *te
 }
 
 // Every refusal runs before the first ADD: a parent whose second foreign key
-// references a partitioned table is refused before its first, supported one
-// is added and validated, a scan the attach could not use.
+// references a partitioned table, which the step refuses for a table to
+// attach that is itself partitioned, is refused before its first, supported
+// one is added and validated, a scan the attach could not use.
 func TestEnsureAttachForeignKeysRefusesBeforeBuildingAnEarlierOne(t *testing.T) {
 	withAttachProofServer(t, func(t *testing.T, newFixture func(t *testing.T) attachProofFixture) {
 		f := newFixture(t)
@@ -289,8 +290,10 @@ func TestEnsureAttachForeignKeysRefusesBeforeBuildingAnEarlierOne(t *testing.T) 
 				account_id bigint,
 				ledger_id bigint,
 				ledger_region int
-			)`)
-		_, err := ensureAttachForeignKeys(t.Context(), f.pool, f.parentOID(t, "cards"), f.standalone(t, "cards_2027"), attachProofTestBudget, nil, 0, nil)
+			) PARTITION BY RANGE (id);
+			CREATE TABLE %[1]s.cards_2027_low PARTITION OF %[1]s.cards_2027
+				FOR VALUES FROM (0) TO (1000)`)
+		_, err := ensureAttachForeignKeys(t.Context(), f.pool, f.parentOID(t, "cards"), f.standalonePartitioned(t, "cards_2027"), attachProofTestBudget, nil, 0, nil)
 		require.ErrorIs(t, err, ErrPartitionedForeignKeyReferencedTable)
 		assert.Empty(t, f.tableFKs(t, "cards_2027"), "the refused foreign key is refused before the supported one is built and validated")
 	})
@@ -446,6 +449,61 @@ func TestEnsureAttachForeignKeysOnANotValidAndANotEnforcedParentForeignKey(t *te
 		after := f.tableFKs(t, "transfers_2027")
 		require.Len(t, after, 2, "the attach cloned only the NOT ENFORCED foreign key")
 		assert.Equal(t, tableFK{oid: results[0].constraintOID, validated: true, adopted: true}, after[results[0].constraint])
+	})
+}
+
+// entriesReferencingPartitionedLedgers is a parent whose foreign key
+// references ledgers, partitioned by region. PostgreSQL puts beside
+// entries_ledger_fk one more foreign key per partition of ledgers, which
+// the step reads past. Each test adds the table to attach.
+const entriesReferencingPartitionedLedgers = `
+	CREATE TABLE %[1]s.ledgers (
+		id bigint NOT NULL,
+		region int NOT NULL,
+		PRIMARY KEY (id, region)
+	) PARTITION BY LIST (region);
+	CREATE TABLE %[1]s.ledgers_1 PARTITION OF %[1]s.ledgers FOR VALUES IN (1);
+	CREATE TABLE %[1]s.ledgers_2 PARTITION OF %[1]s.ledgers FOR VALUES IN (2);
+	INSERT INTO %[1]s.ledgers VALUES (10, 1), (20, 2);
+	CREATE TABLE %[1]s.entries (
+		id bigint NOT NULL,
+		posted date NOT NULL,
+		ledger_id bigint,
+		ledger_region int,
+		CONSTRAINT entries_ledger_fk FOREIGN KEY (ledger_id, ledger_region)
+			REFERENCES %[1]s.ledgers (id, region)
+	) PARTITION BY RANGE (posted)`
+
+// A plain table to attach is given a foreign key to the partitioned ledgers
+// like any other: added NOT VALID, then validated against rows in both of
+// ledgers' partitions. Its ADD makes PostgreSQL's own copies of the key for
+// ledgers_1 and ledgers_2, which the step neither adds nor counts; the
+// ATTACH then adopts the table's key and adds none.
+func TestEnsureAttachForeignKeysGivesAPlainTableAForeignKeyToAPartitionedTable(t *testing.T) {
+	withAttachProofServer(t, func(t *testing.T, newFixture func(t *testing.T) attachProofFixture) {
+		f := newFixture(t)
+		f.exec(t, entriesReferencingPartitionedLedgers+`;
+			CREATE TABLE %[1]s.entries_2027 (
+				id bigint NOT NULL,
+				posted date NOT NULL,
+				ledger_id bigint,
+				ledger_region int
+			);
+			INSERT INTO %[1]s.entries_2027 VALUES (1, '2027-03-01', 10, 1), (2, '2027-04-01', 20, 2)`)
+
+		results, err := ensureAttachForeignKeys(t.Context(), f.pool, f.parentOID(t, "entries"), f.standalone(t, "entries_2027"), attachProofTestBudget, nil, 0, nil)
+		require.NoError(t, err)
+		require.Len(t, results, 1)
+		assert.Equal(t, "entries_ledger_fk", results[0].parentFK)
+		assert.Equal(t, leafFKAdded, results[0].action)
+		added := f.tableFKs(t, "entries_2027")[results[0].constraint]
+		assert.Equal(t, tableFK{oid: results[0].constraintOID, validated: true}, added)
+
+		f.exec(t, `ALTER TABLE %[1]s.entries
+			ATTACH PARTITION %[1]s.entries_2027 FOR VALUES FROM ('2027-01-01') TO ('2028-01-01')`)
+		after := f.tableFKs(t, "entries_2027")
+		assert.Equal(t, tableFK{oid: results[0].constraintOID, validated: true, adopted: true}, after[results[0].constraint],
+			"the ATTACH adopts the key the step added")
 	})
 }
 
@@ -627,30 +685,20 @@ func TestEnsureAttachForeignKeysRefusesAForeignKeyItCannotGive(t *testing.T) {
 
 		// A foreign key to a partitioned table puts one more foreign key on
 		// the referencing table per referenced partition. The step reads
-		// past those and refuses the partitioned reference.
-		t.Run("a reference to a partitioned table", func(t *testing.T) {
+		// past those and refuses the partitioned reference for a table to
+		// attach that is itself partitioned, whose step may be the
+		// partitioned foreign key build, which does not take one.
+		t.Run("a partitioned table referencing a partitioned table", func(t *testing.T) {
 			f := newFixture(t)
-			f.exec(t, `
-				CREATE TABLE %[1]s.ledgers (
-					id bigint NOT NULL,
-					region int NOT NULL,
-					PRIMARY KEY (id, region)
-				) PARTITION BY LIST (region);
-				CREATE TABLE %[1]s.ledgers_1 PARTITION OF %[1]s.ledgers FOR VALUES IN (1);
-				CREATE TABLE %[1]s.entries (
-					id bigint NOT NULL,
-					posted date NOT NULL,
-					ledger_id bigint,
-					ledger_region int,
-					CONSTRAINT entries_ledger_fk FOREIGN KEY (ledger_id, ledger_region)
-						REFERENCES %[1]s.ledgers (id, region)
-				) PARTITION BY RANGE (posted);
+			f.exec(t, entriesReferencingPartitionedLedgers+`;
 				CREATE TABLE %[1]s.entries_2027 (
 					id bigint NOT NULL,
 					posted date NOT NULL,
 					ledger_id bigint,
 					ledger_region int
-				)`)
+				) PARTITION BY RANGE (id);
+				CREATE TABLE %[1]s.entries_2027_low PARTITION OF %[1]s.entries_2027
+					FOR VALUES FROM (0) TO (1000)`)
 			var fks []parentForeignKey
 			require.NoError(t, briefTx{pool: f.pool}.read(t.Context(), "read", func(ctx context.Context, q querier) error {
 				var err error
@@ -660,7 +708,7 @@ func TestEnsureAttachForeignKeysRefusesAForeignKeyItCannotGive(t *testing.T) {
 			require.Len(t, fks, 1, "the foreign key for ledgers_1 is read past")
 			assert.Equal(t, "ledgers", fks[0].spec.refTable)
 
-			_, err := ensureAttachForeignKeys(t.Context(), f.pool, f.parentOID(t, "entries"), f.standalone(t, "entries_2027"), attachProofTestBudget, nil, 0, nil)
+			_, err := ensureAttachForeignKeys(t.Context(), f.pool, f.parentOID(t, "entries"), f.standalonePartitioned(t, "entries_2027"), attachProofTestBudget, nil, 0, nil)
 			require.ErrorIs(t, err, ErrPartitionedForeignKeyReferencedTable)
 			assert.ErrorContains(t, err, "entries_ledger_fk")
 			assert.Empty(t, f.tableFKs(t, "entries_2027"))
