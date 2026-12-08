@@ -993,7 +993,10 @@ statements, from the attach through its read-back and commit
 The step first locks the partition `SHARE UPDATE EXCLUSIVE`, which `lock_timeout` bounds the
 same way and which also waits behind `VACUUM`, `ANALYZE`, and index builds on that partition.
 The leaf step of an online partitioned `PRIMARY KEY` or `UNIQUE` (`ensureLeafKey`, unexported,
-also reached through the attach index step in `pkg/executor/attach_index.go` for a table to attach)
+also reached through the attach index step in `pkg/executor/attach_index.go` for a plain table to
+attach, and through the whole partitioned key build for a partitioned one, whose own
+`ADD CONSTRAINT` then holds `ACCESS EXCLUSIVE` on the table and every leaf for one brief transaction
+that builds nothing: `TestEnsureAttachIndexesGivesAPartitionedTableThePrimaryKey`)
 takes `ACCESS EXCLUSIVE` on one leaf only for `ADD CONSTRAINT ... USING INDEX` on an index already
 built concurrently, in a brief transaction under both bounds. A primary key over a column the leaf
 allows to be NULL, or whose not-null constraint is `NOT VALID` on PostgreSQL 18, would make that
@@ -1034,6 +1037,12 @@ on the leaf and `ROW SHARE` on the referenced table under the caller's `Validate
 `TestEnsureLeafForeignKeyTakesTheLeafBeforeTheReferencedTable`,
 `TestEnsureLeafForeignKeyAddGivesUpAtTheLockBudgetBehindAWriter`,
 `TestEnsureLeafForeignKeyValidateGivesUpAtItsLockTimeout`).
+The online attach's foreign key step runs the same leaf step on a table to attach; on a partitioned
+one from PostgreSQL 18 its `ADD` recurses and holds `SHARE ROW EXCLUSIVE` on every partition of the
+table for the brief transaction, and its one `VALIDATE` scans every partition under one
+`ValidateBudget.Overall`. Before 18 it runs the partitioned foreign key build below on the table
+instead, which reports every statement to the run's tracker as the run's step
+(`TestEnsureAttachForeignKeysReportsAPartitionedBuildAsTheRunsStep`).
 The online partitioned `FOREIGN KEY` (`AddPartitionedForeignKey`) takes `SHARE ROW EXCLUSIVE` on
 one leaf and then on the referenced table only for the leaf's `ADD FOREIGN KEY ... NOT VALID`, in a
 brief transaction under both bounds; the leaf's `VALIDATE CONSTRAINT` scans under `SHARE UPDATE
@@ -1122,7 +1131,11 @@ did or didn't commit. PostgreSQL's transactional DDL makes the swap itself atomi
 *client's knowledge* of the outcome is not. Retries of the cutover must be written against this
 ambiguity. *Enforced:* `pkg/schemachange.Cutover` — a swap attempt that ends in a lost connection
 (the server's `admin_shutdown`/`crash_shutdown`, a connection-exception SQLSTATE, a network
-error, an EOF, or a connection pgx reports as closed) or in the caller's context ending is never
+error, an EOF, or a connection pgx reports as closed), in a `COMMIT` the server did not answer
+with a rollback (anything but `pgx.ErrTxCommitRollback` or a server error of severity `ERROR`
+outside those connection codes and `statement_completion_unknown`, so a session-ending `FATAL`
+and an error shape the list above does not know are unknown at `COMMIT`), or in
+the caller's context ending is never
 retried or reported until the outcome is known: the attempt's backend, which may still be
 deciding inside `COMMIT`, is first followed to its exit under a context the caller's
 cancellation no longer governs, bounded by the
@@ -1138,7 +1151,11 @@ the source name: the shadow's OID is reported as the committed swap it was, its 
 re-derived from what
 the swap left behind, the source's OID as a rollback carrying the connection error, and any
 other state — no relation, or one the build never proved — is refused as
-`cutover-outcome-ambiguous`. The resume path honours the same rule from the other side: a
+`cutover-outcome-ambiguous`. The lost-attempt path's read is bounded by the same
+`lock_timeout` plus `statement_timeout`, and a read that fails or reaches that bound is refused
+as `cutover-outcome-ambiguous` too, never as a rollback
+(`TestResolveUnknownOutcomeRefusesACatalogReadThatFailed`,
+`TestReadOutcomeEndsWhenTheServerStopsAnswering`). The resume path honours the same rule from the other side: a
 checkpoint row in `cutover` is refused by `InspectResume` and `Reconciler.Reconcile` as
 `resume-row-cutover` before any slot is touched, since only `InspectSwapped` can say which
 table bears the source name, and a reconcile that dropped the slot or recopied the shadow
@@ -1940,9 +1957,16 @@ identity and names them (`TestEnsureLeafKeyRefusals`'s detach, drop, and detach-
 parent is still a partitioned table and the table to attach still that table, of the kind it was
 resolved as (plain or partitioned), a partition or inheritance child of nothing
 (`standaloneNodeSQL` through `proveNodeIn`;
-`TestEnsureAttachIndexesRefusesATableOrParentItDoesNotTake`); the partitioned index build it runs
-on a partitioned table to attach refuses, as an invariant violation, a name that resolves to any
-table but the one the step proved (`TestRunPartitionedIndexRefusesATableRenamedIntoTheResolvedOnesName`). `AddPartitionedKey` admits only a named
+`TestEnsureAttachIndexesRefusesATableOrParentItDoesNotTake`); the partitioned index build and the partitioned key build it runs
+on a partitioned table to attach each refuse, as an invariant violation, a name that resolves to any
+table but the one the step proved (`TestRunPartitionedIndexRefusesATableRenamedIntoTheResolvedOnesName`,
+`TestRunPartitionedKeyRefusesATableRenamedIntoTheResolvedOnesName`);
+the attach foreign key step
+(`pkg/executor/attach_foreign_key.go` and `attach_foreign_key_partitioned.go`, unexported) proves
+the same before and after each foreign key, and the partitioned foreign key build it runs on a
+partitioned table to attach before PostgreSQL 18 refuses, as an invariant violation, a table or a
+referenced table whose name resolves to any relation but the one the step proved
+(`TestRunPartitionedFKRefusesATableOrReferencedTableRenamedIntoPlace`). `AddPartitionedKey` admits only a named
 `ADD PRIMARY KEY` or `ADD UNIQUE` on the preflighted partitioned table and renders the parent's
 statement from the admitted kind, name, and columns alone; it refuses a tree holding a partition
 with its detach pending before any leaf step, since a key given to a partition leaving the tree
