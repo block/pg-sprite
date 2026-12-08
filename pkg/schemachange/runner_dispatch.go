@@ -130,13 +130,19 @@ func (r *Runner) replaceDoneRow(ctx context.Context, pool *pgxpool.Pool, lock *d
 	}
 	if held {
 		// INV: ST-4
-		return refuse(CauseResumeTerminal, []error{&RetainedSourceError{Schema: schema, Table: old}},
-			"checkpoint row for %s.%s is in phase %s and the retained source still stands; end the rollback window — drop the old table with DropOldTable under the table's lock — before running the table again", schema, table, cp.Phase)
+		return retainedSourceRefusal(cp, old)
 	}
 	if err := r.store.Delete(ctx, lock, schema, table, cp.Identity()); err != nil {
 		return fmt.Errorf("replace done row for %s.%s: %w", schema, table, err)
 	}
 	return nil
+}
+
+// retainedSourceRefusal is the refusal of a run over the done row cp whose
+// retained source still stands under the name old.
+func retainedSourceRefusal(cp checkpoint.Checkpoint, old string) error {
+	return refuse(CauseResumeTerminal, []error{&RetainedSourceError{Schema: cp.Schema, Table: old}},
+		"checkpoint row for %s.%s is in phase %s and the retained source still stands; end the rollback window — drop the old table with DropOldTable under the table's lock — before running the table again", cp.Schema, cp.Table, cp.Phase)
 }
 
 // relationBearsName reports whether any relation in schema bears name, in
@@ -341,11 +347,11 @@ func checkQuiescedRow(target preflight.CopySwapTarget, cp checkpoint.Checkpoint)
 		return refuse(CauseResumeModeMismatch, nil, "checkpoint row for %s.%s records a run that decodes WAL through slot %s, stopped in phase %s, and this run is quiesced; "+
 			"finish the stopped run under a target that decodes WAL, or discard it", cp.Schema, cp.Table, cp.SlotName, cp.Phase)
 	}
-	if cp.SlotName != "" || cp.PublicationName != "" {
+	if !checkpoint.BlockedWrites(cp.SlotName, cp.PublicationName) {
 		return refuse(CauseResumeRowDecoding, nil, "checkpoint row for %s.%s names slot %q and publication %q; a run that decodes WAL names both, a quiesced run neither",
 			cp.Schema, cp.Table, cp.SlotName, cp.PublicationName)
 	}
-	if isDecodingPhase(cp.Phase) {
+	if cp.Phase.Decoding() {
 		return refuse(CauseResumeRowDecoding, nil, "checkpoint row for %s.%s is in phase %s, which only a run that decodes WAL enters, and names no slot", cp.Schema, cp.Table, cp.Phase)
 	}
 	if cp.Schema != target.Schema() || cp.Table != target.Table() {
@@ -357,23 +363,14 @@ func checkQuiescedRow(target preflight.CopySwapTarget, cp checkpoint.Checkpoint)
 // isLiveRow reports whether cp is a row a run that decodes WAL writes: it
 // names both the slot and the publication the run created.
 func isLiveRow(cp checkpoint.Checkpoint) bool {
-	return cp.SlotName != "" && cp.PublicationName != ""
+	return checkpoint.RowMode(cp.SlotName, cp.PublicationName, cp.Phase) == checkpoint.ModeStreamedWrites
 }
 
 // isQuiescedRow reports whether cp is a row a quiesced run writes: it names
 // neither a slot nor a publication, and stands in a phase such a run
 // enters.
 func isQuiescedRow(cp checkpoint.Checkpoint) bool {
-	if cp.SlotName != "" || cp.PublicationName != "" {
-		return false
-	}
-	return !isDecodingPhase(cp.Phase)
-}
-
-// isDecodingPhase reports whether phase is one only a run that decodes WAL
-// enters.
-func isDecodingPhase(phase checkpoint.Phase) bool {
-	return phase == checkpoint.PhaseCatchingUp || phase == checkpoint.PhaseReconciling
+	return checkpoint.RowMode(cp.SlotName, cp.PublicationName, cp.Phase) == checkpoint.ModeBlockedWrites
 }
 
 // checkRowStatement refuses a resume under a statement other than the one

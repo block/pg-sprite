@@ -195,7 +195,7 @@ func TestAttachPartitionOnlineWaitsOutAWriterOfALeafBelowTheDefaultPartition(t *
 	withAttachProofServer(t, func(t *testing.T, newFixture func(t *testing.T) attachProofFixture) {
 		f := newFixture(t)
 		f.exec(t, eventsAttachSubDefault)
-		f.attachWaitsOutAWriterOn(t, f.attachTarget(t), "events_default_high_1", "events_default")
+		f.attachWaitsOutAHolderOn(t, f.attachTarget(t), "events_default_high_1", "ROW EXCLUSIVE", "events_default")
 	})
 }
 

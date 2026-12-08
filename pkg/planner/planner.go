@@ -79,6 +79,7 @@ func Reasons() []Reason {
 		ReasonFastDefault,
 		ReasonBinaryCoercible,
 		ReasonSaferIdiom,
+		ReasonNoOnlineForm,
 		ReasonAppBreakingRename,
 		ReasonVolatileDefault,
 		ReasonGeneratedStored,
@@ -133,6 +134,12 @@ const (
 	// ReasonSaferIdiom: native, but the submitted form blocks; SaferSQL
 	// carries the online rewrite when one can be constructed.
 	ReasonSaferIdiom Reason = "safer-idiom"
+	// ReasonNoOnlineForm: native, the submitted form blocks, and PostgreSQL
+	// has no online form of it on this table: a drop of a partitioned table's
+	// index, which DROP INDEX CONCURRENTLY refuses. The plan reports it in
+	// place of safer-idiom or online-idiom once the partitioned-parent policy
+	// refuses the statement, so no safe form is implied where none exists.
+	ReasonNoOnlineForm Reason = "no-online-form"
 	// ReasonAppBreakingRename: PostgreSQL executes the rename as a brief
 	// metadata-only catalog flip, but it cannot land atomically across
 	// running application instances — code still referencing the old
@@ -570,16 +577,18 @@ type Decision struct {
 	// only for alter-column-type decisions. statement.StepTypeFit reads it to
 	// list the live values the new type cannot hold.
 	LiveType string `json:"live_type,omitempty"`
-	// RebuildsPartitionedIndexes marks an ALTER COLUMN TYPE on a
+	// RebuildsPartitionedIndexes is set on an ALTER COLUMN TYPE on a
 	// partitioned parent that PostgreSQL would relabel in place on a plain
 	// table and that the planner routes to the rewrite only because a
 	// partitioned index reads the column, so the change would rebuild every
-	// partition's attached index under ACCESS EXCLUSIVE on the whole tree.
-	// The change runs once no partitioned index reads the column, so a
-	// front door's refusal can name dropping the index first. It is
-	// in-process only and not part of the plan-report contract: a decoded
-	// plan reads false, and its refusal names the route instead.
-	RebuildsPartitionedIndexes bool `json:"-"`
+	// partition's attached index under ACCESS EXCLUSIVE on the whole tree,
+	// and names those indexes, in name order. The change runs once no
+	// partitioned index reads the column, so a front door's refusal can
+	// name dropping each index first when every one is droppable
+	// (preflight.PartitionedIndex.Droppable). It is in-process only and not
+	// part of the plan-report contract: a decoded plan reads nil, and its
+	// refusal names the route instead.
+	RebuildsPartitionedIndexes []preflight.PartitionedIndex `json:"-"`
 	// ReplicatingPublications names the publications that send the change
 	// on to logical replication, each rendered "publication" with its
 	// identifier quoted, when the operation adds a column they send or
@@ -985,12 +994,14 @@ func (d Decision) OtherDependents() string {
 // must be replaced by a safer sequence, whether or not one was
 // constructed: a safer-idiom decision, whose submitted form blocks the
 // table, and an app-breaking rename, whose submitted form breaks every
-// running application instance that still uses the old name. Routing
-// fails closed on the combination of a false ExecutableAsSubmitted and an
-// empty SaferSQL.
+// running application instance that still uses the old name. It is false
+// too for a no-online-form decision, whose submitted form blocks the table
+// and has no replacement, so it runs only when the run accepts the blocking
+// lock. Routing fails closed on the combination of a false
+// ExecutableAsSubmitted and an empty SaferSQL.
 func (d Decision) ExecutableAsSubmitted() bool {
 	switch d.Reason {
-	case ReasonSaferIdiom, ReasonAppBreakingRename:
+	case ReasonSaferIdiom, ReasonNoOnlineForm, ReasonAppBreakingRename:
 		return false
 	default:
 		return true
@@ -1173,13 +1184,13 @@ type Facts struct {
 	// or on a table below it (preflight.CheckedColumns). Nil when the fact
 	// was not read; a column absent from a non-nil map has no CHECK.
 	CheckedColumns map[string]bool
-	// PartitionedIndexColumns are the columns of a partitioned parent that
-	// one of its partitioned indexes reads (preflight.PartitionedIndexColumns):
-	// a type change on one rebuilds every partition's attached index under
-	// the change's exclusive lock, even a change PostgreSQL relabels. Nil when
-	// the fact was not read; a column absent from a non-nil map has no
-	// partitioned index.
-	PartitionedIndexColumns map[string]bool
+	// PartitionedIndexes maps each column of a partitioned parent that one
+	// of its partitioned indexes reads to those indexes
+	// (preflight.PartitionedIndexes): a type change on one rebuilds every
+	// partition's attached index under the change's exclusive lock, even a
+	// change PostgreSQL relabels. Nil when the fact was not read; a column
+	// absent from a non-nil map has no partitioned index.
+	PartitionedIndexes map[string][]preflight.PartitionedIndex
 	// DefaultsRunNoUserCode names the columns whose SET DEFAULT in the
 	// statement the server proved refers to nothing a user defined
 	// (preflight.ProveExpressions). A column absent from the map is
@@ -1955,6 +1966,14 @@ func classifyOp(op statement.Op, st statement.Statement, facts Facts, sql string
 		d.Route, d.Reason = RouteNative, ReasonMetadataOnly
 		d.ProvenCatalogOnly = true
 
+	case statement.OpSetIdentity:
+		// The identity kind is a flag on the column's catalog row. The
+		// column's sequence and the table's rows are not touched, and no
+		// user code runs. Rows written later are checked against the new
+		// kind: GENERATED ALWAYS refuses an explicit value for the column.
+		d.Route, d.Reason = RouteNative, ReasonMetadataOnly
+		d.ProvenCatalogOnly = true
+
 	case statement.OpSetDefault:
 		// The new default applies to rows written later, so no row is
 		// read. The server coerces the expression to the column's type
@@ -2303,29 +2322,33 @@ func classifyRelabel(op statement.Op, facts Facts) (Route, Reason, bool) {
 	if facts.Storage != StoragePartitionedParent {
 		return RouteNative, ReasonBinaryCoercible, false
 	}
-	if facts.PartitionedIndexColumns == nil {
+	if facts.PartitionedIndexes == nil {
 		return RouteCopyAndSwap, ReasonTypeRewrite, true
 	}
-	if facts.PartitionedIndexColumns[op.Column] {
+	if len(facts.PartitionedIndexes[op.Column]) > 0 {
 		return RouteCopyAndSwap, ReasonTypeRewrite, false
 	}
 	return RouteNative, ReasonBinaryCoercible, false
 }
 
-// rebuildsPartitionedIndexes reports whether op is a type change on a
-// partitioned parent that a partitioned index reads and that, classified
+// rebuildsPartitionedIndexes names the partitioned indexes that read op's
+// column when op is a type change on a partitioned parent that, classified
 // against the same facts as a plain table's, would relabel in place: the
-// partitioned index is then the one thing that routes it to the rewrite
-// (classifyRelabel). A change that rewrites the column on a plain table too,
-// or one a fact was missing to prove, is not one.
-func rebuildsPartitionedIndexes(op statement.Op, facts Facts) bool {
-	if facts.Storage != StoragePartitionedParent || !facts.PartitionedIndexColumns[op.Column] {
-		return false
+// partitioned indexes are then the one thing that routes it to the rewrite
+// (classifyRelabel). It is nil for a change that rewrites the column on a
+// plain table too, or one a fact was missing to prove.
+func rebuildsPartitionedIndexes(op statement.Op, facts Facts) []preflight.PartitionedIndex {
+	indexes := facts.PartitionedIndexes[op.Column]
+	if facts.Storage != StoragePartitionedParent || len(indexes) == 0 {
+		return nil
 	}
 	plain := facts
 	plain.Storage = StorageHeap
 	route, _, unverified := classifyTypeChange(op, plain)
-	return route == RouteNative && !unverified
+	if route != RouteNative || unverified {
+		return nil
+	}
+	return indexes
 }
 
 // classifyTimeZoneSwap classifies a change between timestamp and

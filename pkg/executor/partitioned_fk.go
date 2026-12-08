@@ -67,16 +67,16 @@ var (
 	// partition again from what it finds.
 	ErrPartitionedForeignKeyLeafChanged = errors.New("a partition's foreign key changed after its own step, before the foreign key of the table above it was added")
 	// ErrPartitionedForeignKeyDeadlocked is returned when the server cancels
-	// a step that adds a partitioned table's foreign key, the parent's or a
-	// sub-partitioned partition's, as one side of a deadlock (SQLSTATE
-	// 40P01). The step takes its table's and partitions' locks before the
-	// referenced table's, the order the ADD FOREIGN KEY takes them, so it
-	// meets one against a transaction that holds a lock on the referenced
-	// table or on one of those partitions and then writes another. The
-	// step's transaction rolls back, so its table has no foreign key and
-	// every partition's validated foreign key stays; a rerun adopts them.
-	// The server's error stays in the chain.
-	ErrPartitionedForeignKeyDeadlocked = errors.New("a step that adds a partitioned table's foreign key was cancelled as one side of a deadlock")
+	// a step of the partitioned foreign key build, a leaf's, a
+	// sub-partitioned partition's, or the parent's, as one side of a
+	// deadlock (SQLSTATE 40P01). The step takes its table's and partitions'
+	// locks before the referenced table's, the order the ADD FOREIGN KEY
+	// takes them, so it meets one against a transaction that holds a lock on
+	// the referenced table or on one of those partitions and then writes
+	// another. The step's transaction rolls back, so its statement left
+	// nothing and every partition's finished foreign key stays; a rerun
+	// resumes from them. The server's error stays in the chain.
+	ErrPartitionedForeignKeyDeadlocked = errors.New("a step of the partitioned foreign key build was cancelled as one side of a deadlock")
 	// ErrPartitionedForeignKeyNotValidSupported is returned on PostgreSQL 18
 	// and later, which accepts ADD FOREIGN KEY ... NOT VALID on a
 	// partitioned table and validates it with VALIDATE CONSTRAINT under
@@ -252,6 +252,15 @@ type partitionedFKRequest struct {
 	schema string
 	table  string
 	spec   partitionedFKSpec
+	// tableOID and refOID, when set, are the table and the referenced table
+	// a caller already resolved and proved: the build refuses any other
+	// table under either name.
+	tableOID uint32
+	refOID   uint32
+	// takeAnyName, when set, takes the one validated foreign key of the
+	// requested definition the table already has, under any name, as the
+	// finished work, as an ATTACH PARTITION adopts it.
+	takeAnyName bool
 }
 
 // admitPartitionedFK is the executor's own admission check: the statement's

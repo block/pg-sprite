@@ -14,8 +14,11 @@ import (
 // resolve as the attach resolves them (ErrNotPartitionedTable,
 // ErrAttachPartitionTable), the bound must be one the attach can prove
 // (CodeAttachPartitionBoundUnprovable), a table to prepare must be a child of
-// nothing (ErrAttachPartitionTable), and a DEFAULT partition needs
-// acceptDefaultWindow (ErrAttachPartitionDefaultWindow). A table already
+// nothing (ErrAttachPartitionTable), every unique index and key of the
+// parent must contain the partition key of a partitioned one and of every
+// sub-partitioned partition below it (*UniqueIndexPartitionKeyError), and a
+// DEFAULT partition needs acceptDefaultWindow
+// (ErrAttachPartitionDefaultWindow). A table already
 // attached to the parent under the statement's bound is admitted, as the
 // attach only drops the proofs an earlier run left on it; under another
 // bound it is refused as the attach refuses it
@@ -48,7 +51,7 @@ func AdmitAttachPartition(ctx context.Context, pool *pgxpool.Pool, sql string, a
 	if m.isPartitionOf(target.parentOID) {
 		return false, f.requireAttachedUnderStatement(ctx, table, target, m)
 	}
-	if err := f.refusePrepare(m, table, target); err != nil {
+	if err := f.refusePrepare(ctx, m, table, target); err != nil {
 		return false, err
 	}
 	return target.hasDefault(), nil
