@@ -217,6 +217,9 @@ type partitionedKeyRequest struct {
 	schema string
 	table  string
 	spec   partitionedKeySpec
+	// tableOID, when set, is the table a caller already resolved and
+	// proved: the build refuses any other table under the name.
+	tableOID uint32
 }
 
 // admitPartitionedKey is the executor's own admission check: the statement's

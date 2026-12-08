@@ -108,14 +108,18 @@ func AdmitOnlineAttachRequest(st statement.Statement, schema string, steps []str
 // AdmitOnlineAttachCatalog is the catalog half of the online attach's
 // admission, for a statement [AdmitOnlineAttachRequest] admitted, read from
 // the live catalog on pool: a table the attach does not take, a bound it
-// cannot prove, and a DEFAULT partition whose write window acceptWindow does
-// not accept are refused with the verdicts [Run] ends in, decided from the
-// same checks the attach makes before it gives the table anything. Unlike
+// cannot prove, a unique index or key of the parent that does not contain
+// the partition key of a partitioned table to attach or of a sub-partitioned
+// partition below it, and a DEFAULT partition whose write window
+// acceptWindow does not accept are refused with the verdicts [Run] ends in,
+// decided from the same checks the attach makes before it gives the table
+// anything. Unlike
 // the run's refusal, it drops no proof an earlier accepted run left on the
 // DEFAULT partition. A table already attached to the parent under another
 // bound is the attach's failed verdict, not a refusal, so it is returned as
 // an error, where [Run] returns one. The checks the attach makes while it
-// prepares the table are not part of it, so a dry run does not claim them.
+// gives the table what it needs, such as the parent's CHECKs and indexes it
+// must match, are not part of it, so a dry run does not claim them.
 // The verdict, the boolean, and the error mean what they mean for
 // [AdmitRoutedSteps]. The window is [DefaultWriteWindowAccepted] when the
 // admitted attach opens the DEFAULT partition's write window, which only an
@@ -227,17 +231,16 @@ func partitionedForeignKeyCatalogRefusal(err error) (verdict.Refusal, bool) {
 // cannot report as executable a statement the run refuses, and one handed
 // the opened route reports the plan as before. Run asks it once the
 // stopped-run and destructive gates have passed, and so should the dry
-// run. schema.table is the resolved target, and the stopped run is read
-// from its checkpoint row without the table's lock, as Run reads it.
+// run. read is the [StoppedRun] of the resolved target schema.table.
 // schema, the verdict, and the error mean what they mean for
 // [AdmitRoutedSteps]; the boolean is true when it refuses.
-func AdmitCopySwapRoute(ctx context.Context, pool *pgxpool.Pool, st statement.Statement, schema, table string,
-	rs router.Statement, opts Options) (verdict.Verdict, bool, error) {
+func AdmitCopySwapRoute(st statement.Statement, read StoppedRun, rs router.Statement, opts Options) (verdict.Verdict, bool, error) {
+	schema := read.schema
 	unqualified := st.Schema() == "" && st.Table() != ""
 	if unqualified && schema == "" {
 		return verdict.Verdict{}, false, fmt.Errorf("admit copy-and-swap route for %s: %w", st.Table(), errAdmissionSchemaUnknown)
 	}
-	stopped, err := findStoppedRun(ctx, pool, schema, table)
+	stopped, err := read.forStatement(st)
 	if err != nil {
 		return verdict.Verdict{}, false, err
 	}

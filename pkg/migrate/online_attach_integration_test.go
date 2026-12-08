@@ -135,6 +135,7 @@ func TestRunAttachesAPartitionOnline(t *testing.T) {
 			assert.Equal(t, verdict.OutcomeRefused, v.Outcome)
 			assert.Equal(t, verdict.ReasonUnsupportedStatement, v.Reason)
 			assert.Equal(t, verdict.ClassByDesign, v.Class)
+			assert.Equal(t, verdict.CauseDefaultWriteWindow, v.Cause)
 			assert.Contains(t, v.Detail, "--accept-default-write-window "+schema+".orders")
 			assert.Empty(t, partitionBoundOf(t, pool, schema, "orders_2027"))
 			assert.Zero(t, constraintsOn(t, pool, schema, "orders_2027"))
@@ -189,6 +190,41 @@ func TestRunAttachesAPartitionOnline(t *testing.T) {
 			assert.Equal(t, verdict.OutcomeRefused, v.Outcome)
 			assert.Equal(t, verdict.ReasonUnsupportedStatement, v.Reason)
 			assert.Equal(t, verdict.ClassEnvironmental, v.Class)
+		})
+
+		// A partitioned table to attach that a parent key cannot be given is
+		// refused by design, by the dry run's admission and by the run,
+		// before the table gets anything: orders has PRIMARY KEY (id, day),
+		// and orders_2027 is partitioned by total, which the key does not
+		// contain, so PostgreSQL could never build the key on it.
+		t.Run("refuses a partitioned table a parent key cannot cover", func(t *testing.T) {
+			pool, opts, schema := newSchema(t)
+			_, err := pool.Exec(t.Context(), fmt.Sprintf(`
+				DROP TABLE %[1]s.orders_2027;
+				CREATE TABLE %[1]s.orders_2027 (
+				    id    bigint,
+				    day   date,
+				    total int
+				) PARTITION BY RANGE (total);
+				CREATE TABLE %[1]s.orders_2027_all PARTITION OF %[1]s.orders_2027 DEFAULT`, schema))
+			require.NoError(t, err)
+			attach := fmt.Sprintf(attachOrders2027, schema)
+
+			dry, refused, _, err := migrate.AdmitOnlineAttachCatalog(t.Context(), pool, parseOne(t, attach), schema, []string{attach}, false)
+			require.NoError(t, err)
+			require.True(t, refused)
+			assert.Equal(t, verdict.OutcomeRefused, dry.Outcome)
+			assert.Equal(t, verdict.ReasonUnsupportedStatement, dry.Reason)
+			assert.Equal(t, verdict.ClassByDesign, dry.Class)
+
+			v, err := migrate.Run(t.Context(), pool, parseOne(t, attach), opts)
+			require.NoError(t, err)
+			assert.Equal(t, verdict.OutcomeRefused, v.Outcome, v.Detail)
+			assert.Equal(t, verdict.ReasonUnsupportedStatement, v.Reason)
+			assert.Equal(t, verdict.ClassByDesign, v.Class)
+			assert.Equal(t, dry.Detail, v.Detail, "the dry run and the run refuse alike")
+			assert.Empty(t, partitionBoundOf(t, pool, schema, "orders_2027"))
+			assert.Zero(t, constraintsOn(t, pool, schema, "orders_2027"), "nothing was added")
 		})
 
 		// A row outside the bound fails the table's proof: a failed verdict
