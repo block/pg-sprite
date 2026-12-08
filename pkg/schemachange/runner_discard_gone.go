@@ -36,7 +36,10 @@ import (
 //     relation, by OID, is refused as shadow-foreign-relation, and one
 //     that is not a plain table owned by the role the proof records as
 //     the shadow's owner is refused the same way (ST-5), before anything
-//     is dropped. A row naming a slot other than the table's derived name
+//     is dropped. A shadow whose recorded owner lacks USAGE on the schema,
+//     which the drop as that owner needs, is refused with a
+//     *preflight.PrivilegeError naming the grant, before anything is
+//     dropped. A row naming a slot other than the table's derived name
 //     is refused as resume-row-mismatch before anything is dropped (ST-3).
 //   - A cutover row is refused as cutover-outcome-ambiguous and nothing is
 //     dropped: whether a swap committed is read from the relation bearing
@@ -140,6 +143,11 @@ func (r *Runner) discardGoneRun(ctx context.Context, pool *pgxpool.Pool, lock *d
 		}
 	}
 	if found.shadow {
+		// INV: ST-6 — the drop runs as the shadow's recorded owner, whose
+		// access is proven before the first drop.
+		if err := preflight.CheckShadowOwnerUsage(ctx, pool, proof.ShadowFidelity.Owner, gone.Schema(), gone.Table()); err != nil {
+			return discarded, err
+		}
 		if err := dropRecordedShadow(ctx, pool, lock, proof, r.opts.Shadow); err != nil {
 			return discarded, err
 		}

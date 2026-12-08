@@ -154,46 +154,51 @@ func TestClassifySetTablespaceOnAPartitionedParentRefusesATablespaceItCannotName
 // whose partitioned indexes were not read fails closed, marked unverified,
 // and a heap table never consults the fact. Only the first case, a relabel
 // the partitioned index alone sends to the rewrite, is marked
-// RebuildsPartitionedIndexes; a change that rewrites the column anyway, from
-// text to a bounded varchar, is not.
+// RebuildsPartitionedIndexes, with the indexes that read the column; a
+// change that rewrites the column anyway, from text to a bounded varchar,
+// is not.
 func TestClassifyRelabelOnAPartitionedParent(t *testing.T) {
 	const alter = "ALTER TABLE orders ALTER COLUMN note TYPE varchar(20)"
 	types := map[string]string{"note": "character varying(10)"}
+	noteIndexes := []preflight.PartitionedIndex{
+		{Name: `"app"."orders_note_idx"`, Kind: preflight.PartitionedIndexPlain},
+		{Name: `"app"."orders_note_key"`, Kind: preflight.PartitionedIndexConstraint, Constraint: `"orders_note_key"`},
+	}
 	for name, tc := range map[string]struct {
 		facts      planner.Facts
 		route      planner.Route
 		reason     planner.Reason
 		unverified bool
-		rebuilds   bool
+		rebuilds   []preflight.PartitionedIndex
 	}{
 		"a partitioned index reads the column": {
 			planner.Facts{ColumnTypes: types, Storage: planner.StoragePartitionedParent,
-				PartitionedIndexColumns: map[string]bool{"note": true}},
-			planner.RouteCopyAndSwap, planner.ReasonTypeRewrite, false, true,
+				PartitionedIndexes: map[string][]preflight.PartitionedIndex{"note": noteIndexes}},
+			planner.RouteCopyAndSwap, planner.ReasonTypeRewrite, false, noteIndexes,
 		},
 		"a partitioned index reads a column the change rewrites anyway": {
 			planner.Facts{ColumnTypes: map[string]string{"note": "text"}, Storage: planner.StoragePartitionedParent,
-				PartitionedIndexColumns: map[string]bool{"note": true}},
-			planner.RouteCopyAndSwap, planner.ReasonTypeRewrite, false, false,
+				PartitionedIndexes: map[string][]preflight.PartitionedIndex{"note": noteIndexes}},
+			planner.RouteCopyAndSwap, planner.ReasonTypeRewrite, false, nil,
 		},
 		"a partitioned index reads another column": {
 			planner.Facts{ColumnTypes: types, Storage: planner.StoragePartitionedParent,
-				PartitionedIndexColumns: map[string]bool{"id": true}},
-			planner.RouteNative, planner.ReasonBinaryCoercible, false, false,
+				PartitionedIndexes: map[string][]preflight.PartitionedIndex{"id": noteIndexes}},
+			planner.RouteNative, planner.ReasonBinaryCoercible, false, nil,
 		},
 		"no partitioned index": {
 			planner.Facts{ColumnTypes: types, Storage: planner.StoragePartitionedParent,
-				PartitionedIndexColumns: map[string]bool{}},
-			planner.RouteNative, planner.ReasonBinaryCoercible, false, false,
+				PartitionedIndexes: map[string][]preflight.PartitionedIndex{}},
+			planner.RouteNative, planner.ReasonBinaryCoercible, false, nil,
 		},
 		"the partitioned indexes were not read": {
 			planner.Facts{ColumnTypes: types, Storage: planner.StoragePartitionedParent},
-			planner.RouteCopyAndSwap, planner.ReasonTypeRewrite, true, false,
+			planner.RouteCopyAndSwap, planner.ReasonTypeRewrite, true, nil,
 		},
 		"a heap table ignores the partitioned fact": {
 			planner.Facts{ColumnTypes: types, Storage: planner.StorageHeap,
-				PartitionedIndexColumns: map[string]bool{"note": true}},
-			planner.RouteNative, planner.ReasonBinaryCoercible, false, false,
+				PartitionedIndexes: map[string][]preflight.PartitionedIndex{"note": noteIndexes}},
+			planner.RouteNative, planner.ReasonBinaryCoercible, false, nil,
 		},
 	} {
 		t.Run(name, func(t *testing.T) {

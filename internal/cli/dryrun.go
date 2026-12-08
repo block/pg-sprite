@@ -120,6 +120,15 @@ func (c *MigrateCmd) runDryRun(ctx context.Context, out io.Writer) error {
 	routed := router.Route([]planner.Plan{classified})
 	logger.Debug("statement routed",
 		"route", string(classified.Route), "disposition", string(routed.Disposition))
+	// Every forecast below of a copy-and-swap run stopped on the table
+	// answers from this one read of its checkpoint row, so a row that
+	// finishes or is discarded while the dry run reads cannot give a plan
+	// whose admissions ran as a resume and whose route shows the current
+	// shape.
+	stopped, err := migrate.ReadStoppedRun(ctx, pool, facts.Schema, facts.Table)
+	if err != nil {
+		return err
+	}
 	// The apply checks that --restart and --block-writes name the target
 	// table, and that a restart has a copy-and-swap run to start over,
 	// before its stopped-run, destructive, and copy-and-swap gates, and so
@@ -127,15 +136,17 @@ func (c *MigrateCmd) runDryRun(ctx context.Context, out io.Writer) error {
 	// report.
 	tableFound := facts.TableExists == nil || *facts.TableExists
 	if tableFound {
-		if err := migrate.CheckCopySwapAcknowledgements(ctx, pool, st, facts.Schema, facts.Table,
-			routed.Statements[0], opts); err != nil {
+		if err := migrate.CheckCopySwapAcknowledgements(st, stopped, routed.Statements[0], opts); err != nil {
 			return err
 		}
 	}
 	// The apply rejects a destructive and then an accept-default-write-window
 	// acknowledgement that does not name the table right after the
-	// copy-and-swap ones, before it reads the table or a stopped run, and so
-	// does the dry run.
+	// copy-and-swap ones, and so does the dry run. The dry run has already
+	// read the stopped run above, which the restart check needs, so a read
+	// that fails ends the dry run in that error ahead of any acknowledgement
+	// error the apply would give first; it never admits what the apply
+	// refuses.
 	if c.AllowDestructive != "" {
 		if err := migrate.AdmitAllowDestructiveAck(st, facts.Schema, c.AllowDestructive); err != nil {
 			return err
@@ -151,7 +162,7 @@ func (c *MigrateCmd) runDryRun(ctx context.Context, out io.Writer) error {
 	// statement and before its other gates, and so does the dry run. Under
 	// --restart the apply discards the stopped run instead, so neither
 	// refuses.
-	v, refused, err := migrate.AdmitStoppedRun(ctx, pool, st, facts.Schema, facts.Table, opts)
+	v, refused, err := migrate.AdmitStoppedRun(st, stopped, opts)
 	if err != nil {
 		return err
 	}
@@ -181,8 +192,7 @@ func (c *MigrateCmd) runDryRun(ctx context.Context, out io.Writer) error {
 	// exits with the refusal code too: an unqualified one is where the apply
 	// stops first.
 	if !tableMissing(report) {
-		v, refused, err = migrate.AdmitCopySwapRoute(ctx, pool, st, facts.Schema, facts.Table,
-			routed.Statements[0], opts)
+		v, refused, err = migrate.AdmitCopySwapRoute(st, stopped, routed.Statements[0], opts)
 		if err != nil {
 			return err
 		}
@@ -196,7 +206,7 @@ func (c *MigrateCmd) runDryRun(ctx context.Context, out io.Writer) error {
 		// that would not fit the declared free disk, a table of a shape the
 		// route refuses, and a role without the route's privileges end in
 		// the apply's refusal verdict.
-		v, refused, err = migrate.AdmitCopySwapPreflight(ctx, pool, st, facts.Schema, facts.Table,
+		v, refused, err = migrate.AdmitCopySwapPreflight(ctx, pool, st, stopped,
 			routed.Statements[0], opts)
 		if err != nil {
 			return err
@@ -244,12 +254,8 @@ func (c *MigrateCmd) runDryRun(ctx context.Context, out io.Writer) error {
 	// the table's current shape, and resumes the run, so the dry run plans
 	// that resume. A missing target table keeps its table-not-found report.
 	if !tableMissing(report) {
-		resume, resumes, err := migrate.ResumesStoppedRun(ctx, pool, st, facts.Schema, facts.Table, opts)
-		if err != nil {
-			return err
-		}
-		if resumes {
-			if err = plan.ResumeStoppedRun(&report, resume); err != nil {
+		if resume, resumes := migrate.ResumesStoppedRun(st, stopped, opts); resumes {
+			if err := plan.ResumeStoppedRun(&report, resume); err != nil {
 				return err
 			}
 		}

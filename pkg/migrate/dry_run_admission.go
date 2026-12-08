@@ -227,17 +227,16 @@ func partitionedForeignKeyCatalogRefusal(err error) (verdict.Refusal, bool) {
 // cannot report as executable a statement the run refuses, and one handed
 // the opened route reports the plan as before. Run asks it once the
 // stopped-run and destructive gates have passed, and so should the dry
-// run. schema.table is the resolved target, and the stopped run is read
-// from its checkpoint row without the table's lock, as Run reads it.
+// run. read is the [StoppedRun] of the resolved target schema.table.
 // schema, the verdict, and the error mean what they mean for
 // [AdmitRoutedSteps]; the boolean is true when it refuses.
-func AdmitCopySwapRoute(ctx context.Context, pool *pgxpool.Pool, st statement.Statement, schema, table string,
-	rs router.Statement, opts Options) (verdict.Verdict, bool, error) {
+func AdmitCopySwapRoute(st statement.Statement, read StoppedRun, rs router.Statement, opts Options) (verdict.Verdict, bool, error) {
+	schema := read.schema
 	unqualified := st.Schema() == "" && st.Table() != ""
 	if unqualified && schema == "" {
 		return verdict.Verdict{}, false, fmt.Errorf("admit copy-and-swap route for %s: %w", st.Table(), errAdmissionSchemaUnknown)
 	}
-	stopped, err := findStoppedRun(ctx, pool, schema, table)
+	stopped, err := read.forStatement(st)
 	if err != nil {
 		return verdict.Verdict{}, false, err
 	}

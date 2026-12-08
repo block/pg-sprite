@@ -35,6 +35,7 @@ func TestOnlineAttachRefusalClassifiesTheUpfrontStops(t *testing.T) {
 	assert.Equal(t, verdict.OutcomeRefused, v.Outcome)
 	assert.Equal(t, verdict.ReasonUnsupportedStatement, v.Reason)
 	assert.Equal(t, verdict.ClassByDesign, v.Class)
+	assert.Equal(t, verdict.CauseDefaultWriteWindow, v.Cause, "a host routes the opt-in on the cause, not the detail")
 	assert.Contains(t, v.Detail, "--accept-default-write-window app.events")
 	assert.Contains(t, v.Detail, `Options.AcceptDefaultWriteWindow = "app.events"`)
 	assert.Contains(t, v.Detail, "nothing was added to either table")

@@ -126,7 +126,9 @@ type CopySwapHeld struct {
 	// source or (under KeepOld) takes the write fence off it, and records
 	// the change done. That run builds no shadow and decodes no WAL, so
 	// the disk check removes the whole requirement: neither the copy's
-	// headroom nor the slot lag ceiling is asked. Only MeasureResumeHeld
+	// headroom nor the slot lag ceiling is asked; and the owner is asked
+	// for USAGE on the schema, which dropping the retained source needs,
+	// but not CREATE. Only MeasureResumeHeld
 	// in package schemachange should set it. The target it admits reports
 	// FinishesCommittedSwap, and a run on it that would do anything but
 	// finish that swap is refused before it writes.
@@ -204,7 +206,9 @@ type copySwapDecodingFacts struct {
 
 // CheckCopySwapEnvironment verifies that the table's owner, whom every
 // writing step runs as, holds USAGE and CREATE on the table's schema —
-// a *PrivilegeError naming the owner when it does not — and that the
+// USAGE alone for a run that only finishes a committed swap
+// (env.Held.SwapCommitted), which creates nothing there — a
+// *PrivilegeError naming the owner when it does not — and that the
 // cluster and the volume can carry a copy-and-swap of the proven shape:
 // when the run decodes WAL,
 // logical decoding is enabled, no other database holds the slot name the
@@ -230,7 +234,17 @@ func CheckCopySwapEnvironment(ctx context.Context, pool *pgxpool.Pool, shape Cop
 	if env.LogicalDecoding && !shape.LogicalDecoding() {
 		return CopySwapTarget{}, fmt.Errorf("%w: the run decodes WAL but the shape's privilege proof did not verify replication access", ErrCopySwapProofMismatch)
 	}
-	if err := checkCopySwapOwnerSchema(ctx, pool, shape); err != nil {
+	// A run that only finishes a committed swap creates nothing in the
+	// schema: it drops the retained source as the owner, which needs USAGE
+	// alone. A finish that finds the retained source already gone still
+	// needs it, since the drop locks that name as the owner to learn it is
+	// gone; under KeepOld nothing runs as the owner, but this check runs
+	// before the Runner's options are known, so every finish is asked.
+	hint := ownerBuildHint
+	if env.Held.SwapCommitted {
+		hint = ownerFinishHint
+	}
+	if err := checkOwnerSchema(ctx, pool, shape.OwnerRole(), shape.Schema(), shape.Table(), !env.Held.SwapCommitted, hint); err != nil {
 		return CopySwapTarget{}, err
 	}
 	facts, err := gatherCopySwapEnvironmentFacts(ctx, pool, shape)
