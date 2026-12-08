@@ -62,6 +62,13 @@ func WrapLiveConfirmed(r *Runner, wrap func(*applier.Catchup) checksum.Confirmed
 	r.liveWrap = wrap
 }
 
+// AfterDiscardProof makes r's DiscardByName call hook between each proof
+// of the table and the discard that takes its lock, so a test can drop or
+// make the table in the window a caller's timing alone would open.
+func AfterDiscardProof(r *Runner, hook func()) {
+	r.afterDiscardProof = hook
+}
+
 // JoinDiscardRelease is the fold Runner.Discard makes of its table lock's
 // release error into its own outcome, so a test can drive a release
 // failure that a live lock session cannot be made to produce on demand.

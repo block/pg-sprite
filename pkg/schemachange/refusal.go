@@ -132,7 +132,9 @@ const (
 	CauseCarriedDiverged RefusalCause = "cutover-carried-diverged"
 	// CauseRelationReplaced means the source or the shadow under its name
 	// is no longer the relation the build proved (ST-6): the OID moved, so
-	// the proof describes a table that no longer exists.
+	// the proof describes a table that no longer exists. Runner.Discard
+	// refuses with it too when the table under the shape's name is gone or
+	// is not the relation the shape was proven on.
 	CauseRelationReplaced RefusalCause = "cutover-relation-replaced"
 	// CauseSchemaDrift means the source's or the shadow's introspected model
 	// no longer matches the fingerprint the build recorded (ST-5): a

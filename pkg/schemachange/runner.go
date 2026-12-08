@@ -264,6 +264,11 @@ type Runner struct {
 	// lags the source at a pass's read only as the timing of a run allows,
 	// and a wrapped catch-up can hold its flushes so the shadow lags on cue.
 	liveWrap func(*applier.Catchup) checksum.ConfirmedSource
+	// afterDiscardProof, when set, runs in DiscardByName between each
+	// proof and the discard that takes the table lock. Tests set it: the
+	// table changes between the two only as the timing of a caller allows,
+	// and the hook changes it on cue.
+	afterDiscardProof func()
 }
 
 // Result is what a completed run hands back.

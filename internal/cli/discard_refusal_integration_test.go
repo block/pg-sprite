@@ -19,6 +19,7 @@ import (
 	"github.com/block/pg-sprite/pkg/checkpoint"
 	"github.com/block/pg-sprite/pkg/dbconn"
 	"github.com/block/pg-sprite/pkg/decode"
+	"github.com/block/pg-sprite/pkg/preflight"
 	"github.com/block/pg-sprite/pkg/schemachange"
 	"github.com/block/pg-sprite/pkg/verdict"
 )
@@ -29,12 +30,12 @@ import (
 // discard_integration_test.go.
 
 // discardSlotName is the replication slot and publication name a run on
-// the fixture table derives, read from the shape the discard proves.
+// the fixture table derives from the database, schema, and table names.
 func (f discardFixture) discardSlotName(t *testing.T) string {
 	t.Helper()
-	shape, _, err := proveDiscardShape(t.Context(), f.pool, f.schema, "orders")
-	require.NoError(t, err)
-	return shape.DecodingName()
+	var database string
+	require.NoError(t, f.pool.QueryRow(t.Context(), `SELECT current_database()`).Scan(&database))
+	return preflight.CopySwapDecodingName(database, f.schema, "orders")
 }
 
 // holdDiscardSlot starts streaming from the slot on a replication

@@ -175,12 +175,12 @@ const (
 	// ADD FOREIGN KEY; every partition's foreign key stays, and a rerun
 	// decides each partition again.
 	CodePartitionedForeignKeyLeafChanged Code = "partitioned-foreign-key-leaf-changed"
-	// CodePartitionedForeignKeyDeadlocked: the server cancelled the parent's
-	// step or a sub-partitioned partition's as one side of a deadlock
-	// (SQLSTATE 40P01), against a transaction that locked the referenced
-	// table or one of the step's partitions and then wrote another; the step
-	// rolled back, every partition's foreign key stays, and a rerun adopts
-	// them.
+	// CodePartitionedForeignKeyDeadlocked: the server cancelled a step of the
+	// partitioned foreign key build, a leaf's, a sub-partitioned partition's,
+	// or the parent's, as one side of a deadlock (SQLSTATE 40P01), against a
+	// transaction that locked the referenced table or one of the step's
+	// partitions and then wrote another; the step rolled back, every
+	// partition's finished foreign key stays, and a rerun resumes from them.
 	CodePartitionedForeignKeyDeadlocked Code = "partitioned-foreign-key-deadlocked"
 	// CodePartitionDetachPending: the partition tree holds a partition
 	// whose concurrent detach did not finish, so no index can be attached
