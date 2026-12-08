@@ -46,8 +46,10 @@ const (
 //
 //  1. creates the table, when it does not exist, as CREATE TABLE name (LIKE
 //     parent ...) with the parent's columns, their defaults, generation
-//     expressions, storage, and compression, and its CHECK constraints; the
-//     table holds no rows, so the CHECKs it is given are validated at once.
+//     expressions, storage, and compression, and its CHECK constraints, in
+//     the tablespace and with the table access method the parent records
+//     for its partitions, as PARTITION OF places it; the table holds no
+//     rows, so the CHECKs it is given are validated at once.
 //     Identity is not copied: a table of its own would draw on a sequence of
 //     its own, and the attach gives the column the parent's identity on the
 //     servers whose partitions carry it;
@@ -65,7 +67,8 @@ const (
 // same way. A resume takes any empty standalone table of that name whose
 // columns match the parent's by name, type, and collation, not only one a
 // stopped run made: one created by hand with other defaults, storage, or
-// column order is attached as it is.
+// column order, or in another tablespace or with another access method, is
+// attached as it is, where it is.
 //
 // The refusals that depend only on the parent, a parent that is not a
 // partitioned table, a DEFAULT partition whose rows the exclusion proof cannot

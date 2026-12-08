@@ -198,34 +198,70 @@ func TestCreatePartitionOnlinePutsThePartitionInTheParentsTablespace(t *testing.
 	})
 }
 
+// A standalone table an earlier run left in the default tablespace is
+// attached where it is: only a table the run creates takes the parent's
+// tablespace, and a resume attaches the empty table it finds as it is.
+func TestCreatePartitionOnlineResumeKeepsTheTablespaceOfAStandaloneTable(t *testing.T) {
+	testutil.SkipOnSharedServer(t, "creates a tablespace directory on the server's filesystem")
+	withAttachProofServer(t, func(t *testing.T, newFixture func(t *testing.T) attachProofFixture) {
+		f := newFixture(t)
+		tablespace := testutil.NewTablespace(t, f.pool, f.schema)
+		f.exec(t, `
+			CREATE TABLE %[1]s.events (
+				id bigint NOT NULL,
+				day date NOT NULL,
+				PRIMARY KEY (id, day)
+			) PARTITION BY RANGE (day) TABLESPACE `+tablespace)
+		f.exec(t, `
+			CREATE TABLE %[1]s.events_2027 (
+				LIKE %[1]s.events INCLUDING DEFAULTS INCLUDING CONSTRAINTS
+			)`)
+
+		rep, err := f.createOnline(t, createEvents2027Online)
+		require.NoError(t, err)
+		require.True(t, rep.Attached)
+		assert.Equal(t, AttachPartitionStep{Kind: AttachPartitionStepTable, Name: "events_2027", Action: "found"}, rep.Steps[0])
+		assert.Equal(t, "<default>", f.tablespaceOf(t, "events_2027"))
+	})
+}
+
 // On PostgreSQL 17 and later a partitioned parent may record a table access
 // method, and CREATE TABLE ... PARTITION OF gives each partition it makes
 // that method, not default_table_access_method. The online create gives its
 // table the parent's method too. The method is a copy of heap under its own
-// name, since heap is the only table access method the server ships.
+// name, since heap is the only table access method the server ships. The
+// name has a capital letter, so the USING clause the create builds must
+// quote it. Only a superuser may create an access method.
 func TestCreatePartitionOnlineGivesThePartitionTheParentsAccessMethod(t *testing.T) {
 	withAttachProofServer(t, func(t *testing.T, newFixture func(t *testing.T) attachProofFixture) {
 		f := newFixture(t)
 		var major int
-		require.NoError(t, f.pool.QueryRow(t.Context(), "SELECT current_setting('server_version_num')::int / 10000").Scan(&major))
+		var superuser bool
+		require.NoError(t, f.pool.QueryRow(t.Context(), `
+			SELECT current_setting('server_version_num')::int / 10000,
+			       current_setting('is_superuser') = 'on'`).Scan(&major, &superuser))
 		if major < 17 {
 			t.Skip("a partitioned table records an access method from PostgreSQL 17")
 		}
-		method := f.schema + "_heap"
-		_, err := f.pool.Exec(t.Context(), "CREATE ACCESS METHOD "+method+" TYPE TABLE HANDLER heap_tableam_handler")
+		if !superuser {
+			t.Skip("CREATE ACCESS METHOD needs a superuser")
+		}
+		method := f.schema + "_Heap"
+		quoted := pgx.Identifier{method}.Sanitize()
+		_, err := f.pool.Exec(t.Context(), "CREATE ACCESS METHOD "+quoted+" TYPE TABLE HANDLER heap_tableam_handler")
 		require.NoError(t, err)
 		t.Cleanup(func() {
 			ctx := context.WithoutCancel(t.Context())
 			_, err := f.pool.Exec(ctx, "DROP SCHEMA "+pgx.Identifier{f.schema}.Sanitize()+" CASCADE")
 			assert.NoError(t, err)
-			_, err = f.pool.Exec(ctx, "DROP ACCESS METHOD "+method)
+			_, err = f.pool.Exec(ctx, "DROP ACCESS METHOD "+quoted)
 			assert.NoError(t, err)
 		})
 		f.exec(t, `
 			CREATE TABLE %[1]s.events (
 				id bigint NOT NULL,
 				day date NOT NULL
-			) PARTITION BY RANGE (day) USING `+method)
+			) PARTITION BY RANGE (day) USING `+quoted)
 
 		rep, err := f.createOnline(t, createEvents2027Online)
 		require.NoError(t, err)
