@@ -837,7 +837,15 @@ copy-and-swap runs with a checkpoint row: 1
 Each run shows its phase, when it last saved its row, the statement, and what
 it holds: the slot with its `wal_status` and the WAL it retains
 (`pg_current_wal_lsn()` minus its `restart_lsn`), and the write fence when one
-is installed, in which case the resume line adds `--block-writes`. The fence
+is installed. The resume line adds `--block-writes` when the run blocked the
+table's writes, which its checkpoint row records by naming no slot or
+publication: `migrate` reads the mode from the row and resumes such a run only
+under `--block-writes`, even after its fence was dropped by hand. When that
+fence no longer refuses writes, the line says the resume installs it again and
+refuses every write to the table until the run finishes. A row neither kind of
+run leaves, naming a slot and no publication or the reverse, or naming neither
+in phase `catching_up` or `reconciling`, is refused by every resume, so its
+line names only the discard. The fence
 line says whether the fence refuses the table's writes: a fence trigger
 disabled by hand, or enabled for replica sessions only, is still installed (a
 discard takes it off) but lets writes through, as the `writes_blocked` of a
@@ -891,7 +899,7 @@ field, so a consumer that decoded the array decodes this object instead.
 | `stopped_runs[].write_fence_standing` | The `writes_blocked` of a `migrate` verdict on the same table, under the name that pairs it with `write_fence` (`schemachange.WriteFenceStands`). True when the run's write fence refuses application writes: the fence is on the table, enabled `ALWAYS` as the run installed it or for origin sessions, and of the fence's shape. For a row in phase `cutover` the fence on the retained source counts too, so this can be true while `write_fence` is false; the table under the source's name is then the swapped-in one, which takes writes, and the fence refuses writes to the retained source only. `null` when it could not be read, and `write_fence_standing_unknown` then says why. Before version 2 the field was always a boolean |
 | `stopped_runs[].write_fence_standing_unknown` | Why `write_fence_standing` is `null`, and `null` when it was read: `permission-denied` when the role has no `USAGE` on the table's schema, which reading the fence by the table's name needs. A later version may add reasons; treat one you do not recognize as unknown too |
 
-`write_fence` is read from the system catalogs, which every role may read, so it is always known. `write_fence_standing` resolves the table by name, which needs `USAGE` on its schema: a role without it gets that run's `write_fence_standing` as `null` with `write_fence_standing_unknown` `permission-denied`, and the rest of the report as usual. A run with no fence trigger on the table, outside phase `cutover`, is known not to refuse writes from `write_fence` alone, so it reports `false` without that read. Any other fence state `status` cannot read fails the command with no report, so `false` in `write_fence` or `write_fence_standing` always means the fence was read and found absent or not refusing writes. Treat `null` as "writes may or may not be refused", never as `false`; `write_fence` still says whether a fence trigger is on the table. For a `cutover` row with `null` and `write_fence` false, the fence may stand on the retained source, so the text report's resume line names `--block-writes` as needed only if the run blocked writes.
+`write_fence` is read from the system catalogs, which every role may read, so it is always known. `write_fence_standing` resolves the table by name, which needs `USAGE` on its schema: a role without it gets that run's `write_fence_standing` as `null` with `write_fence_standing_unknown` `permission-denied`, and the rest of the report as usual. A run with no fence trigger on the table, outside phase `cutover`, is known not to refuse writes from `write_fence` alone, so it reports `false` without that read. Any other fence state `status` cannot read fails the command with no report, so `false` in `write_fence` or `write_fence_standing` always means the fence was read and found absent or not refusing writes. Treat `null` as "writes may or may not be refused", never as `false`; `write_fence` still says whether a fence trigger is on the table. For a `cutover` row with `null` and `write_fence` false, the fence may stand on the retained source. The text report's resume line does not depend on either field: it names `--block-writes` from the run's checkpoint row, as `migrate` does.
 
 Both lists are always arrays, never `null`.
 
@@ -1146,9 +1154,11 @@ It is refused, with exit 2 and nothing dropped, when:
 - the checkpoint row names a slot other than the table's own
   (`resume-row-mismatch`);
 - the role lacks the copy-and-swap grants (`insufficient-privileges`),
-  including replication access when the run holds a slot: the `detail`
-  names the grant that gives it, so grant it, or connect as the role that
-  ran the change, and run `discard` again;
+  including replication access when the run holds a slot, or the table's
+  owner lacks `USAGE` on the table's schema when a shadow stands, since the
+  shadow is dropped as the owner: the `detail` names the grant that gives
+  it, so grant it, or connect as the role that ran the change, and run
+  `discard` again;
 - the table no longer has a shape copy-and-swap takes (the preflight's own
   cause), such as a user trigger, a foreign key, or a dependent view added
   since the run stopped: `discard` proves the table's shape as a run does,
@@ -1194,11 +1204,17 @@ the schema and table names. With the table gone there is no shape to prove:
   the table gone, so it also clears one `reap` left. The report never names
   a write fence.
 - **Refused, with exit 2 and nothing dropped:**
-  - a relation of another kind under the table's name, such as a view, or a
-    table made under it after `discard` read the name (`relation-exists`):
-    a table that exists is discarded under its shape proof, so run
-    `discard` again; anything else under the name is yours to rename or
-    drop first;
+  - a relation of another kind under the table's name, such as a view
+    (`relation-exists`): it is yours to rename or drop first. A table made
+    under the name after `discard` proved it gone is met under the table's
+    lock before anything is dropped, and `discard` proves the name once
+    more and discards that table under its shape proof, as it discards a
+    table dropped after it proved the shape as one since dropped; only a
+    second such change within the same `discard` is refused this way (or,
+    for a table dropped or replaced again, as `cutover-relation-replaced`),
+    so run `discard` again. A table made under the name in the moment
+    between `discard` looking the name up and proving it gone is refused
+    this way too, with nothing dropped; run `discard` again;
   - the run's table renamed or moved to another schema rather than dropped
     (`resume-source-changed`): the table, and an offline run's write fence
     on it, still exist, so rename it back and run `discard` again;
@@ -1239,7 +1255,7 @@ removed, or changes meaning.
 | `format_version` | The report's shape, 1 |
 | `table` | The table as given |
 | `outcome` | `discarded`, `nothing-to-discard`, `refused` (exit 2, nothing dropped), or `stopped` (exit 1, the fields below name what was dropped before the failure) |
-| `cause` | The refusal cause of a `refused` or `stopped` discard; `""` otherwise, and for a stop that was not a refusal. It is one of the causes the command names, `table-lock-held`, `table-lock-unconfirmed`, `slot-active`, `relation-exists`, and `insufficient-privileges`; a copy-and-swap shape cause from the preflight ([`CopySwapRefusalCause`](refusal-classes.md#copy-and-swap-refused-keyed-on-copyswaprefusalcause)); or a shadow operation cause from the engine ([`RefusalCause`](refusal-classes.md#shadow-operation-refusals-keyed-on-refusalcause)), of which a discard meets `restart-swap-committed`, `resume-row-terminal`, `resume-row-mismatch`, and `resume-slot-foreign` as above, and, for a table dropped after its run stopped, `cutover-outcome-ambiguous`, `resume-source-changed`, and `shadow-unrecorded`; `shadow-foreign-relation` and `shadow-owner-mismatch` when a relation under the shadow's name, or the table itself, is not the one the engine's run made or proved; and `shadow-lock-lost`, `shadow-lock-held-elsewhere`, and `shadow-lock-unconfirmed` when the table's lock is lost or cannot be confirmed mid-discard. A script that meets a cause it does not know treats it as a refusal to read by hand |
+| `cause` | The refusal cause of a `refused` or `stopped` discard; `""` otherwise, and for a stop that was not a refusal. It is one of the causes the command names, `table-lock-held`, `table-lock-unconfirmed`, `slot-active`, `relation-exists`, and `insufficient-privileges`; a copy-and-swap shape cause from the preflight ([`CopySwapRefusalCause`](refusal-classes.md#copy-and-swap-refused-keyed-on-copyswaprefusalcause)); or a shadow operation cause from the engine ([`RefusalCause`](refusal-classes.md#shadow-operation-refusals-keyed-on-refusalcause)), of which a discard meets `restart-swap-committed`, `resume-row-terminal`, `resume-row-mismatch`, and `resume-slot-foreign` as above, and, for a table dropped after its run stopped, `cutover-outcome-ambiguous`, `resume-source-changed`, and `shadow-unrecorded`; `cutover-relation-replaced` when the table was dropped or replaced after the discard proved it, and again after it proved it once more; `shadow-foreign-relation` and `shadow-owner-mismatch` when a relation under the shadow's name, or the table itself, is not the one the engine's run made or proved; and `shadow-lock-lost`, `shadow-lock-held-elsewhere`, and `shadow-lock-unconfirmed` when the table's lock is lost or cannot be confirmed mid-discard. A script that meets a cause it does not know treats it as a refusal to read by hand |
 | `detail` | The error behind a `refused` or `stopped` discard, or the table lock's release error after a discard that completed; `""` otherwise |
 | `row_phase` | The phase of the checkpoint row deleted, `""` when none was |
 | `shadow` | The shadow table dropped, in the table's schema, `""` when none was |
@@ -1272,7 +1288,7 @@ and row, checksum, and catch-up counters directly; that snapshot is the
 $ pg-sprite migrate --dry-run --json --alter "ALTER TABLE orders ADD COLUMN ref text UNIQUE" > plan.json; echo $?
 2
 $ jq -c '{format_version, table, disposition}' plan.json
-{"format_version": 55,"table":"orders","disposition":"rewrite-required"}
+{"format_version": 56,"table":"orders","disposition":"rewrite-required"}
 ```
 
 The exit code answers the question a pipeline asks first, without parsing

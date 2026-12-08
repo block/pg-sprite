@@ -198,8 +198,10 @@ func TestPlanRefusesConcurrentDropOfPartitionedParentIndex(t *testing.T) {
 	assert.True(t, *ch.BlockingPassthroughEligible, "the plain drop may run under the bounded blocking path")
 	assert.Equal(t, []string{ch.SQL}, ch.ExecSQL, "the plain drop, the only one there is; no DROP INDEX CONCURRENTLY is offered")
 	assert.Equal(t, planner.ExecutionBlockingIndexDrop, ch.Execution)
+	require.NotEmpty(t, ch.Decisions)
 	for _, decision := range ch.Decisions {
 		assert.Empty(t, decision.SaferSQL)
+		assert.Equal(t, planner.ReasonNoOnlineForm, decision.Reason, "no safe form is implied where PostgreSQL has none")
 	}
 	assert.Equal(t, router.DispositionRefuse, report.Disposition)
 	assert.Equal(t, verdict.ReasonUnsupportedPartitionedParent, report.Reason)
