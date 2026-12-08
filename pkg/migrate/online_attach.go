@@ -198,7 +198,9 @@ func attachedTableName(attach statement.AttachPartition) string {
 // onlineAttachRefusal classifies the online attach's upfront refusals, each
 // decided under its lock before it gives the table anything (a proof an
 // earlier run left on the DEFAULT partition may be dropped): the shape, the
-// table to attach, and a bound the attach cannot prove. A DEFAULT
+// table to attach, a bound the attach cannot prove, and a parent unique
+// index or key a partitioned table to attach cannot be given, which
+// admissionRefusal classifies as by design. A DEFAULT
 // partition's window the operator did not accept is refused apart
 // (defaultWindowRefusalVerdict). A table that is missing, not a plain
 // table, or does not match the parent's columns is environmental, since the

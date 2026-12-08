@@ -17,8 +17,8 @@ import (
 // nothing (ErrAttachPartitionTable), every unique index and key of the
 // parent must contain the partition key of a partitioned one and of every
 // sub-partitioned partition below it (*UniqueIndexPartitionKeyError), and a
-// DEFAULT partition needs
-// acceptDefaultWindow (ErrAttachPartitionDefaultWindow). A table already
+// DEFAULT partition needs acceptDefaultWindow
+// (ErrAttachPartitionDefaultWindow). A table already
 // attached to the parent under the statement's bound is admitted, as the
 // attach only drops the proofs an earlier run left on it; under another
 // bound it is refused as the attach refuses it

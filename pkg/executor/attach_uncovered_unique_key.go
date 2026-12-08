@@ -16,12 +16,20 @@ import (
 // over the whole tree, but the refusal depends on the catalog alone, so the
 // attach decides it before it gives the table anything.
 
-// requireAttachUniqueKeys refuses a partitioned table to attach, at tableOID
-// under the table's schema and name, when a unique index or key of the
+// requireAttachUniqueKeys refuses the partitioned table to attach, table,
+// when a unique index or key of the
 // parent does not contain the partition key of the table or of a
 // sub-partitioned partition below it, with the *UniqueIndexPartitionKeyError
 // the index step would return for it, naming the index under the name the
 // step would give the table's.
+//
+// It checks every unique parent index, including one the table already has
+// a matching index for, which the index step takes as found and builds
+// nothing for. Such an index always passes, as PostgreSQL enforced the rule
+// when it built the table's own, so checking it costs a read of the tree's
+// partition keys and a parse of the parent index's definition. Skipping it
+// would need the pairing the index step reads with the table's identity
+// proved, which this check, made before anything else, does not have.
 func requireAttachUniqueKeys(ctx context.Context, q querier, parentOID uint32, table attachTable) error {
 	parent, err := readParentIndexes(ctx, q, parentOID)
 	if err != nil {
@@ -52,7 +60,8 @@ func requireAttachUniqueKeys(ctx context.Context, q querier, parentOID uint32, t
 // against the tree's partition keys, as the partitioned key build takes a
 // PRIMARY KEY or UNIQUE constraint and the partitioned index build a unique
 // index that backs none. unique is false for an index that is not unique,
-// an exclusion constraint's included, which no partition key constrains.
+// such as the index behind an exclusion constraint: the check skips it, as
+// no partition key constrains it.
 func attachUniqueKeyElements(pi parentIndex, table attachTable) (name string, elems []statement.IndexKeyElement, unique bool, err error) {
 	if pi.contype == "p" || pi.contype == "u" {
 		return derivedPartitionIndexName(pi.constraint, table.oid), plainKeyElements(pi.columns), true, nil
