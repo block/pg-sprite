@@ -134,7 +134,8 @@ is a smoke tour of the built binary, not a second test suite.
   node for node. It refuses every other clause of the `CREATE`, and a foreign table's
   `PARTITION OF`, rather than carry it. The `CREATE` itself never runs: in its place the engine
   creates the table as `CREATE TABLE name (LIKE parent INCLUDING ...)` from the parent's catalog
-  entry, then runs that `ATTACH` online.
+  entry, in the tablespace and with the access method the parent records, then runs that `ATTACH`
+  online.
   A separate comparison-only exception permits `RowSecurityChange.CanonicalSQLForNamespace` to erase
   only the validated operation target's schema on a fresh parsed tree. The comparison key
   must already include the canonical namespace and table.
