@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -14,6 +15,7 @@ import (
 	"github.com/block/pg-sprite/pkg/dbconn"
 	"github.com/block/pg-sprite/pkg/migrate"
 	"github.com/block/pg-sprite/pkg/planner"
+	"github.com/block/pg-sprite/pkg/preflight"
 	"github.com/block/pg-sprite/pkg/router"
 	"github.com/block/pg-sprite/pkg/verdict"
 )
@@ -125,6 +127,9 @@ func TestMigrateDryRunRefusesAPartitionedIndexRebuildLikeApply(t *testing.T) {
 	assert.Equal(t, verdict.ReasonCopyAndSwapRefused, dryRun.Reason)
 	assert.Equal(t, verdict.ClassCapabilityBoundary, dryRun.Class)
 	assert.Equal(t, verdict.CausePartitionedIndexRebuild, dryRun.Cause)
+	assert.Equal(t, []preflight.PartitionedIndex{
+		{Name: pgx.Identifier{schema, "events_note_idx"}.Sanitize(), Kind: preflight.PartitionedIndexPlain},
+	}, dryRun.PartitionedIndexes, "the JSON names the partitioned index that reads the column")
 	assert.Equal(t, applied, dryRun, "the dry run must report the refusal the run reports")
 }
 

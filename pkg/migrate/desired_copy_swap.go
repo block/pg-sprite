@@ -9,6 +9,7 @@ import (
 
 	"github.com/block/pg-sprite/pkg/checkpoint"
 	"github.com/block/pg-sprite/pkg/dbconn"
+	"github.com/block/pg-sprite/pkg/executor"
 	"github.com/block/pg-sprite/pkg/plan"
 	"github.com/block/pg-sprite/pkg/preflight"
 	"github.com/block/pg-sprite/pkg/router"
@@ -91,11 +92,13 @@ func admitCopySwap(ctx context.Context, pool *pgxpool.Pool, report plan.Report, 
 // the route's preflight — privileges, the table's shape, logical decoding,
 // and disk headroom against opts.CopySwap.FreeDiskBytes beside the slot lag
 // ceiling — run once against the live table under opts, as the run's
-// admission runs it. A refusal is the whole-plan result the run ends in,
-// every shape cause listed. The preflight writes nothing (ST-6). For a
-// table a copy-and-swap run is stopped on, it reads the size of the
-// leftover shadow table, which takes ACCESS SHARE on it and so waits, up
-// to the pool's lock_timeout, for a session altering that shadow.
+// admission runs it, and then the run's refusal of a done row whose
+// retained source still stands, read from the table's checkpoint row (see
+// [schemachange.ForecastRowRefusal]). A refusal is the whole-plan result
+// the run ends in, every shape cause listed. The preflight writes nothing
+// (ST-6). For a table a copy-and-swap run is stopped on, it reads the size
+// of the leftover shadow table, which takes ACCESS SHARE on it and so
+// waits, up to the pool's lock_timeout, for a session altering that shadow.
 //
 // It claims what the run's admission decides and no more. Every planned
 // statement is on the one table the plan converges, so the run reads the
@@ -152,7 +155,7 @@ func preflightCopySwapPlan(ctx context.Context, pool *pgxpool.Pool, report plan.
 	}
 	_, preflightErr := checkCopySwap(ctx, pool, store, report.Schema, report.Table, opts.CopySwap)
 	if preflightErr == nil {
-		return DesiredResult{}, false, "", nil
+		return forecastCopySwapPlanRow(ctx, pool, store, report, first, opts)
 	}
 	noLogicalDecoding := preflight.CopySwapRefusalCauseOf(preflightErr) == preflight.CopySwapCauseLogicalDecodingUnavailable
 	r, detail, err := classifyCopySwapPreflight(preflightErr)
@@ -173,6 +176,39 @@ func preflightCopySwapPlan(ctx context.Context, pool *pgxpool.Pool, report plan.
 	refusal, err = previewCopySwapRunPlan(ctx, pool, refusal, report, first, detail, opts.CopySwap.environment().LogicalDecoding)
 	if err != nil {
 		return DesiredResult{}, false, "the environment preview beside its shape refusal listed a fact outside the closed set", err
+	}
+	return refusal, true, "", nil
+}
+
+// forecastCopySwapPlanRow is the plan's reading of the refusals the run
+// makes from the table's checkpoint row under its lock (see
+// [schemachange.ForecastRowRefusal]), asked once the route's preflight
+// passes. A done row whose retained source still stands refuses every
+// copy-and-swap statement on the table, so the plan is refused whole
+// before any planned statement runs, by the run as by its dry run, rather
+// than after the native statements ahead of it committed. A read that
+// fails is an error, with what saying why; nothing is refused.
+func forecastCopySwapPlanRow(ctx context.Context, pool *pgxpool.Pool, store *checkpoint.Store, report plan.Report, first int, opts Options) (DesiredResult, bool, string, error) {
+	rowErr := schemachange.ForecastRowRefusal(ctx, pool, store, report.Schema, report.Table, opts.CopySwap.runOptions(opts.logger()))
+	cause := schemachange.RefusalCauseOf(rowErr)
+	if cause == "" {
+		if rowErr != nil {
+			return DesiredResult{}, false, "the table's checkpoint row could not be read", rowErr
+		}
+		return DesiredResult{}, false, "", nil
+	}
+	r, ok := shadowRefusal(cause)
+	if !ok {
+		return DesiredResult{}, false, "the table's checkpoint row was refused with a cause outside the closed set",
+			fmt.Errorf("%w: checkpoint row refusal carries unclassified cause %q", executor.ErrInvariantViolation, cause)
+	}
+	detail := rowErr.Error()
+	if retained, ok := errors.AsType[*schemachange.RetainedSourceError](rowErr); ok {
+		detail = retainedSourceRefusalDetail(retained)
+	}
+	refusal, err := refuseCopySwapPlan(report, first, rowErr, r, detail)
+	if err != nil {
+		return DesiredResult{}, false, "the table's checkpoint row was refused with a cause outside the closed set", err
 	}
 	return refusal, true, "", nil
 }

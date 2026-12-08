@@ -63,7 +63,7 @@ func TestMigrateDesiredDryRunPlansTheResumeOfAStoppedCopySwapRun(t *testing.T) {
 			assert.Equal(t, router.DispositionExecute, ps.Disposition, out.String())
 			assert.Empty(t, ps.ExecSQL, out.String())
 			require.NotNil(t, ps.Resumes, "the dry run plans the resume the run makes: %s", out.String())
-			assert.Equal(t, phase.String(), ps.Resumes.Phase)
+			assert.Equal(t, plan.ResumePhase(phase.String()), ps.Resumes.Phase)
 			assert.Equal(t, plan.ResumeLive, ps.Resumes.Mode, "the stopped run streamed the source's writes")
 			assert.True(t, stopped.UpdatedAt.Equal(ps.Resumes.LastSaved),
 				"the resume names when the row was last saved: %v, row %v", ps.Resumes.LastSaved, stopped.UpdatedAt)

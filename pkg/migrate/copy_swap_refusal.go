@@ -35,8 +35,10 @@ func copySwapNotEnabledRefusal() verdict.Refusal {
 // Opening the route would end in its partitioned-parent refusal, so the
 // cause names the change's own boundary instead of the route's flag. The
 // engine has no route that runs the change online, so the class is a
-// capability boundary, as for the closed route it narrows; the change runs
-// once the index is dropped in a run of its own. Minted where
+// capability boundary, as for the closed route it narrows. When every such
+// index is plain (preflight.PartitionedIndex.Droppable), the change runs
+// once they are dropped in a run of their own; a unique index or a
+// constraint's index leaves only the locked --force run. Minted where
 // copySwapNotEnabledRefusal is, before anything is written.
 func partitionedIndexRebuildRefusal() verdict.Refusal {
 	return verdict.CapabilityBoundary(verdict.ReasonCopyAndSwapRefused).

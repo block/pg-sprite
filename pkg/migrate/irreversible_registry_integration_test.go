@@ -230,6 +230,7 @@ func irreversibleScenarios() map[string]irreversibleScenario {
 				return opts
 			},
 			mismatch:          mismatchIs(ErrAcceptDefaultWriteWindowMismatch),
+			cause:             verdict.CauseDefaultWriteWindow,
 			partitionedOrders: true,
 			setup: `
 				ALTER TABLE {schema}.orders DETACH PARTITION {schema}.orders_high;

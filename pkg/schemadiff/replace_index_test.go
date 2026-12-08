@@ -155,6 +155,7 @@ func TestDiffChangedIndexRefusesATakenReplacementName(t *testing.T) {
 			assert.Equal(t, CauseReplacementIndexName, u.Cause)
 			assert.Contains(t, err.Error(), `index "events_name_idx" is replaced by building its new definition as "events_name_idx_new"`)
 			assert.Contains(t, err.Error(), tt.want)
+			assert.NotContains(t, err.Error(), "without --accept-blocking", "only a partitioned parent's refusal names the proven drop")
 		})
 	}
 }
@@ -297,7 +298,10 @@ func TestDiffDropsAnIndexOnceTheSelfReferencingKeyOnItIsDropped(t *testing.T) {
 
 // On a partitioned parent, whose index has no concurrent drop, a leftover
 // build under the temporary name is cleared with the plain DROP INDEX, and
-// the refusal names that statement and the lock it takes.
+// the refusal names that statement and the lock it takes. The leftover is an
+// unfinished partitioned index build the file does not declare, so the
+// refusal also names the plan without the index change, which drops it as
+// its proven drop.
 func TestDiffPartitionedReplacementNamesThePlainDrop(t *testing.T) {
 	live, desired := base(), desiredUniqueName()
 	live.PartitionKey, desired.PartitionKey = "RANGE (id)", "RANGE (id)"
@@ -307,7 +311,21 @@ func TestDiffPartitionedReplacementNamesThePlainDrop(t *testing.T) {
 	var u *UnsupportedChangeError
 	require.ErrorAs(t, err, &u)
 	assert.Equal(t, CauseReplacementIndexName, u.Cause)
-	assert.Contains(t, err.Error(), `run DROP INDEX "public"."events_name_idx_new" when a lock on the table and every partition is acceptable and plan again`)
+	assert.Contains(t, err.Error(), `run DROP INDEX "public"."events_name_idx_new" when a lock on the table and every partition is acceptable and plan again, `+
+		`or first run the desired file without this index change, whose plan drops "events_name_idx_new" as an unfinished partitioned index build's leftover without --accept-blocking, still with --expect-fingerprint and --allow-destructive`)
+
+	// The plan the refusal names: the file without the index change drops
+	// the leftover as an invalid index it does not redefine.
+	unchanged := base()
+	unchanged.PartitionKey = "RANGE (id)"
+	changes, err := Diff("public", live, unchanged)
+	require.NoError(t, err)
+	require.Equal(t, []string{`DROP INDEX "public"."events_name_idx_new"`}, sqls(changes))
+	require.NotNil(t, changes[0].Drops)
+	assert.Equal(t, DroppedIndex, changes[0].Drops.Kind)
+	assert.True(t, changes[0].Drops.Invalid)
+	assert.False(t, changes[0].Drops.Redefined)
+	assert.Empty(t, changes[0].ReplacedBy)
 }
 
 // A partitioned parent's unique constraint that the file declares as a
