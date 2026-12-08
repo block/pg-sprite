@@ -344,7 +344,7 @@ func rewriteRequiredRefusalText(ps plan.Statement) string {
 // copy-and-swap run stopped on its table, in place of the copy-and-swap
 // build the statement would otherwise start.
 func writeResumeNote(w *stickyWriter, runner string, resume plan.Resume) {
-	w.diag("note", "", runner+" will resume the copy-and-swap run of this statement stopped in phase "+resume.Phase+
+	w.diag("note", "", runner+" will resume the copy-and-swap run of this statement stopped in phase "+string(resume.Phase)+
 		": it carries on from that phase with what the run left standing, whatever the statement routes to against the table's current shape")
 }
 

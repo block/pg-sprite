@@ -198,7 +198,7 @@ func TestMigrateDryRunRefusesAnotherStatementOverAStoppedCopySwapRun(t *testing.
 		assert.Empty(t, ps.ExecSQL, out.String())
 		if restart == "" {
 			require.NotNil(t, ps.Resumes, "the dry run plans the resume the apply makes: %s", out.String())
-			assert.Equal(t, checkpoint.PhaseVerifying.String(), ps.Resumes.Phase)
+			assert.Equal(t, plan.ResumeVerifying, ps.Resumes.Phase)
 			assert.Equal(t, plan.ResumeOffline, ps.Resumes.Mode, "the stopped run blocked writes")
 			resumed = ps.Resumes
 		} else {
@@ -273,7 +273,7 @@ func TestMigrateDryRunPlansTheResumeOfARunWhoseSwapCommitted(t *testing.T) {
 	assert.Equal(t, router.BackendCopyAndSwap, ps.Backend, out.String())
 	assert.Empty(t, ps.ExecSQL, out.String())
 	require.NotNil(t, ps.Resumes, out.String())
-	assert.Equal(t, checkpoint.PhaseCutover.String(), ps.Resumes.Phase)
+	assert.Equal(t, plan.ResumeCutover, ps.Resumes.Phase)
 	assert.Equal(t, plan.ResumeOffline, ps.Resumes.Mode)
 }
 

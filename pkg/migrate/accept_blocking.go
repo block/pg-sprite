@@ -76,6 +76,12 @@ func acceptBlocking(ctx context.Context, pool *pgxpool.Pool, st statement.Statem
 	if err != nil {
 		return verdict.Verdict{}, err
 	}
+	// The gate's read found no index and this one did: another session
+	// created it in between. The cause described the gate's read, not the
+	// index this run drops, so the verdict does not carry it.
+	if proof.Cause() == verdict.CauseIndexNotFound {
+		proof = proof.WithCause("")
+	}
 	table := locked.qualified()
 	if table != opts.AcceptBlocking {
 		return verdict.Verdict{}, acceptBlockingMismatch(table, opts.AcceptBlocking, st.Kind())

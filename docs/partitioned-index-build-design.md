@@ -255,15 +255,17 @@ index allows. An operator who rolls the desired file back to drop the index
 must be able to remove it, so a desired-state plan drops a partitioned parent's
 invalid index the file no longer declares, as the execution
 `unfinished-partitioned-index-drop` (`executor.DropUnfinishedPartitionedIndex`),
-without `--accept-blocking`. It drops nothing until it has proven no build of
-the index is still running:
+without `--accept-blocking`. This section is the full statement of that drop;
+the other documents that mention it link here. It drops nothing until it has
+proven no build of the index is still running:
 
 1. It takes the table's advisory lock without waiting, the same lock the flow
    holds for its whole run. A flow between two partitions holds no table lock at
    all, so this is the only proof one is not running; a lock another session
    holds stops the drop with `table-lock-held` (`*dbconn.TableLockHeldError`)
-   and nothing dropped. The lock session is dialed from the `dbconn.Config` and
-   confirmed in the pool's database as the flow's is.
+   and nothing dropped. The lock session is dialed from the `dbconn.Config`
+   (`Options.Connection` for a library caller of `RunDesired`) and confirmed in
+   the pool's database as the flow's is.
 2. Under that lock it reads `pg_stat_progress_create_index` for an index build
    on the table or any partition in its tree, such as one an operator started by
    hand, and stops with `invalid-index-build-in-flight` and nothing dropped when
@@ -271,16 +273,26 @@ the index is still running:
    the drop does not queue behind a build it can see and block the tree's
    writes for its `lock_timeout`.
 3. In one engine-owned transaction under the run's brief `lock_timeout` and
-   `statement_timeout` it locks the table `ACCESS EXCLUSIVE`, which reaches
-   every partition. Every index build holds its table's `SHARE UPDATE EXCLUSIVE`
+   `statement_timeout` (`--lock-timeout` and `--statement-timeout`) it locks
+   the table `ACCESS EXCLUSIVE`, which reaches every partition; a lock not
+   granted within the budget is a refusal with cause `lock-budget` and nothing
+   dropped. Every index build holds its table's `SHARE UPDATE EXCLUSIVE`
    or stronger until it ends, so once granted the lock also waits out a build the
-   view hid from this role (a build run by hand, statement by statement, holds no
-   lock between two of its statements and is not excluded; see LK-5), and an attach,
+   view hid from this role, and an attach,
    which takes `ACCESS SHARE` on the
-   parent and the partition, cannot turn the index valid under it. It reads the
+   parent and the partition, cannot turn the index valid under it. A build run
+   by hand, statement by statement, holds no lock and shows no progress between
+   two of its statements, so it is not excluded: the advisory lock, which every
+   pg-sprite build holds for its whole run, is the only guard for a build
+   between steps, and a hand-run build's next attach fails once the drop
+   commits, with nothing else lost (LK-5). It reads the
    index again: still the parent's partitioned index, not attached under another,
    with the plan's definition, and, by that OID, still invalid; anything else is
-   `dropped-index-drift`, nothing dropped. The plain `DROP INDEX` (never
+   `dropped-index-drift`, nothing dropped. A replica identity index in the
+   tree, the parent's or a partition's attached under it, is refused as
+   `unsupported-statement` (class `capability-boundary`), nothing dropped: the
+   planner refuses such a drop with `replica-identity` at plan time, and this
+   read catches an identity set after the plan. The plain `DROP INDEX` (never
    `CONCURRENTLY`, which PostgreSQL rejects for a partitioned index) then removes
    the parent's index and every partition index attached under it, and the
    transaction reads back that none is left before it commits.
@@ -288,15 +300,18 @@ the index is still running:
 The drop changes only the catalog, so once granted the lock is held only for
 that change and the read-back. That is why it runs as an ordinary step of a reviewed plan rather than
 as an accepted blocking statement: it is the same brief, bounded
-`ACCESS EXCLUSIVE` window the partitioned key build's parent step takes. It is
+`ACCESS EXCLUSIVE` window the partitioned key build's parent step takes, and
+its commit ends `executed`, exit 0, with `blocking_passthrough` false. It is
 still destructive and needs `--expect-fingerprint` and `--allow-destructive`:
 the partition indexes attached under the leftover go with it, including an
 index the flow adopted from a partition, which existed before the build and
 answered that partition's lookups. A partition index the killed run had built
-but not yet attached, and invalid debris under a derived name, are not attached
+but not yet attached, valid or invalid, and invalid debris under a derived name, are not attached
 to the leftover; they stay on their partitions for the
 [runbook](invalid-index-recovery.md#an-unfinished-partitioned-index-build).
-A valid partitioned index the file removes keeps the `blocking-index-drop`
+A consumer that runs plan statements itself must hand this one back to
+pg-sprite: the statement as written skips the proof that no build is still
+running. A valid partitioned index the file removes keeps the `blocking-index-drop`
 path, and so does an invalid one the file redefines under the same name.
 
 The imperative front door takes the same drop for the statement an operator

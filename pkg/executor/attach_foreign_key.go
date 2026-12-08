@@ -8,6 +8,8 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/block/pg-sprite/pkg/progress"
 )
 
 // The foreign key step of an online ATTACH PARTITION. An ATTACH gives the
@@ -57,10 +59,21 @@ type parentForeignKey struct {
 // table is a standalone node, not yet a partition, and every statement
 // proves it still is. Each VALIDATE is bounded by b. The caller
 // holds the parent's advisory table lock (LK-1).
+//
+// The table may itself be partitioned. From PostgreSQL 18 the leaf step adds
+// each foreign key to it NOT VALID, which reaches every partition below it,
+// and validates it: the ADD holds SHARE ROW EXCLUSIVE on every partition of
+// the tree for its brief transaction, and the one VALIDATE scans every
+// partition under one b.Overall, so a cancel rolls back the whole tree's
+// validation and a tree that needs more than b.Overall in all never
+// finishes. Before 18, which refuses NOT VALID there, the
+// partitioned foreign key build runs on the table instead
+// (ensureAttachPartitionedFK), validating each leaf under its own b.Overall
+// and reporting to tracker on runStep, which may be nil and 0.
 func ensureAttachForeignKeys(ctx context.Context, pool *pgxpool.Pool, parentOID uint32, table partitionNode, b ValidateBudget,
-	started leafFKStatementStarted) ([]attachForeignKeyResult, error) {
-	if !table.standalone || table.relkind != "r" {
-		return nil, fmt.Errorf("%w: the attach foreign key step takes a standalone plain table, got %s of kind %q",
+	tracker *progress.Tracker, runStep int, started leafFKStatementStarted) ([]attachForeignKeyResult, error) {
+	if !table.standalone || (table.relkind != "r" && table.relkind != "p") {
+		return nil, fmt.Errorf("%w: the attach foreign key step takes a standalone plain or partitioned table, got %s of kind %q",
 			ErrInvariantViolation, table.qualified(), table.relkind)
 	}
 	if err := b.validate(); err != nil {
@@ -103,7 +116,13 @@ func ensureAttachForeignKeys(ctx context.Context, pool *pgxpool.Pool, parentOID 
 	}
 	results := make([]attachForeignKeyResult, 0, len(enforced))
 	for i, pfk := range enforced {
-		res, err := ensureLeafForeignKey(ctx, pool, resolved[i], table, b, started)
+		fk := resolved[i]
+		var res leafFKResult
+		if attachFKNeedsBuild(table, major) {
+			res, err = ensureAttachPartitionedFK(ctx, pool, fk, table, b, tracker, runStep)
+		} else {
+			res, err = ensureLeafForeignKey(ctx, pool, fk, table, b, started)
+		}
 		if err != nil {
 			return results, fmt.Errorf("give %s the foreign key %s: %w", table.qualified(), pfk.spec.name, err)
 		}

@@ -8,6 +8,7 @@ import (
 
 	"github.com/block/pg-sprite/pkg/plan"
 	"github.com/block/pg-sprite/pkg/planner"
+	"github.com/block/pg-sprite/pkg/preflight"
 	"github.com/block/pg-sprite/pkg/router"
 	"github.com/block/pg-sprite/pkg/statement"
 	"github.com/block/pg-sprite/pkg/verdict"
@@ -18,7 +19,10 @@ import (
 // index reads the column, a retype that rewrites the column anyway, and an
 // operation that runs natively.
 var (
-	retypeForIndex  = planner.Decision{Route: planner.RouteCopyAndSwap, RebuildsPartitionedIndexes: true}
+	retypeForIndex = planner.Decision{
+		Route:                      planner.RouteCopyAndSwap,
+		RebuildsPartitionedIndexes: []preflight.PartitionedIndex{{Name: `"app"."orders_note_idx"`, Kind: preflight.PartitionedIndexPlain}},
+	}
 	retypeRewrites  = planner.Decision{Route: planner.RouteCopyAndSwap}
 	nativeOperation = planner.Decision{Route: planner.RouteNative}
 )
@@ -69,6 +73,44 @@ func TestPlanRebuildsPartitionedIndexesOnly(t *testing.T) {
 			assert.Equal(t, tt.want, planRebuildsPartitionedIndexesOnly(plan.Report{Statements: tt.statements}))
 		})
 	}
+}
+
+// The detail renderer's own check: each door names a plain index in its
+// drop step, and a set that holds a unique index or a constraint's index
+// names every index with its kind and offers only the locked run, with no
+// drop step, on both doors.
+func TestPartitionedIndexRebuildDetailNamesEachIndex(t *testing.T) {
+	plain := preflight.PartitionedIndex{Name: `"app"."orders_note_idx"`, Kind: preflight.PartitionedIndexPlain}
+	unique := preflight.PartitionedIndex{Name: `"app"."orders_note_key"`, Kind: preflight.PartitionedIndexUnique}
+	key := preflight.PartitionedIndex{Name: `"app"."orders_pkey"`, Kind: preflight.PartitionedIndexConstraint, Constraint: `"orders_pkey"`}
+
+	assert.Contains(t, partitionedIndexRebuildDetail([]preflight.PartitionedIndex{plain}),
+		`1. drop the partitioned index "app"."orders_note_idx" with migrate --desired`)
+	assert.Contains(t, partitionedIndexRebuildPlanDetail([]preflight.PartitionedIndex{plain}),
+		`1. remove the partitioned index "app"."orders_note_idx" from the desired file`)
+
+	kept := []preflight.PartitionedIndex{plain, unique, key}
+	for name, detail := range map[string]string{
+		"imperative":    partitionedIndexRebuildDetail(kept),
+		"desired-state": partitionedIndexRebuildPlanDetail(kept),
+	} {
+		t.Run(name, func(t *testing.T) {
+			assert.Contains(t, detail, `"app"."orders_note_idx" (plain), "app"."orders_note_key" (unique), `+
+				`"app"."orders_pkey" (the index of constraint "orders_pkey")`)
+			assert.Contains(t, detail, "--force SCHEMA.TABLE")
+			assert.NotContains(t, detail, "1. ", "no drop step is offered")
+			assert.NotContains(t, detail, "DROP INDEX")
+		})
+	}
+
+	// A kind the renderer does not know is not called plain, and gets a
+	// reason of its own, so the line never ends on an empty one.
+	odd := preflight.PartitionedIndex{Name: `"app"."orders_note_gist"`, Kind: "future"}
+	detail := partitionedIndexRebuildDetail([]preflight.PartitionedIndex{odd})
+	assert.Contains(t, detail, `"app"."orders_note_gist" (of unknown kind future); dropping it first is no way forward: `+
+		"pg-sprite cannot tell what dropping an index of unknown kind would give up")
+	assert.NotContains(t, detail, "(plain)")
+	assert.NotContains(t, detail, "1. ", "no drop step is offered")
 }
 
 // A statement that resumes a stopped copy-and-swap run is one only the route

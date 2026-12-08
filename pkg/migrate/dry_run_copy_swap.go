@@ -22,11 +22,32 @@ import (
 // a refusal, so a dry run that meets one ends where the run ends: in the
 // error, with nothing executed. Call it once st is routed and before its
 // first gate, as Run checks the acknowledgements before any gate refuses.
-// schema.table is the resolved target, as for [AdmitCopySwapRoute].
-func CheckCopySwapAcknowledgements(ctx context.Context, pool *pgxpool.Pool, st statement.Statement, schema, table string,
-	rs router.Statement, opts Options) error {
+// stopped is the [StoppedRun] of the resolved target schema.table.
+//
+// Run sends an index rename, an enum value add, an enum type create, and
+// the CREATE TABLE ... PARTITION OF of an online partition create to their
+// own executors before it resolves a target or reads these
+// acknowledgements, and each executor refuses them as not applying to it.
+// For those statements the error is that executor's, whatever table the
+// acknowledgement names: [ErrIndexRenameAcknowledgement],
+// [ErrEnumValueAcknowledgement], or [ErrCreatePartitionAcknowledgement].
+// It is returned before any database access, as is the mismatch error. A
+// CREATE TABLE ... PARTITION OF that Run's gate refuses, such as one whose
+// partition is not schema-qualified, never reaches its executor, so the
+// check returns nil for it and leaves the outcome to that gate's refusal.
+//
+// Only the copy-and-swap acknowledgements are checked here. With neither
+// set, the check returns nil, and a force, allow-destructive, or
+// accept-default-write-window acknowledgement is left to its own check
+// ([RejectOwnExecutorAcks], [AdmitAllowDestructiveAck],
+// [AdmitAcceptDefaultWriteWindow]).
+func CheckCopySwapAcknowledgements(st statement.Statement, stopped StoppedRun, rs router.Statement, opts Options) error {
+	schema := stopped.schema
 	if opts.CopySwap.Restart == "" && opts.CopySwap.BlockWrites == "" {
 		return nil
+	}
+	if ownExecutor, err := rejectOwnExecutorAcks(st, opts); ownExecutor {
+		return err
 	}
 	target, err := resolveAdmissionTarget(st, schema, "check copy-and-swap acknowledgements")
 	if err != nil {
@@ -45,14 +66,53 @@ func CheckCopySwapAcknowledgements(ctx context.Context, pool *pgxpool.Pool, st s
 	if opts.CopySwap.Restart == "" {
 		return nil
 	}
-	stopped, err := findStoppedRun(ctx, pool, schema, table)
+	run, err := stopped.forStatement(st)
 	if err != nil {
 		return err
 	}
-	if stopped.resumedBy(st) {
+	if run.resumedBy(st) {
 		return nil
 	}
 	return checkRestartRoute(target, rs)
+}
+
+// RejectOwnExecutorAcks returns the error [Run] returns for opts'
+// acknowledgements when it hands st to its own executor before reading any
+// table: [ErrIndexRenameAcknowledgement] for an index rename,
+// [ErrEnumValueAcknowledgement] for an enum value add or enum type create,
+// and [ErrCreatePartitionAcknowledgement] for the CREATE TABLE ... PARTITION
+// OF of an online partition create. It reads nothing, so a dry run calls it
+// before it reads the index or type the statement names, as the apply
+// rejects the acknowledgement before it looks for either. Any other
+// statement, and a partition create Run's gate refuses, passes.
+func RejectOwnExecutorAcks(st statement.Statement, opts Options) error {
+	_, err := rejectOwnExecutorAcks(st, opts)
+	return err
+}
+
+// rejectOwnExecutorAcks reports whether [Run] sends st to its own executor
+// before it reads the table acknowledgements and, when it does, returns the
+// error that executor's acknowledgement check returns for opts.
+func rejectOwnExecutorAcks(st statement.Statement, opts Options) (bool, error) {
+	switch st.Kind() {
+	case statement.KindRenameIndex:
+		return true, rejectIndexRenameAcks(opts)
+	case statement.KindAddEnumValue, statement.KindCreateEnumType:
+		return true, RejectTypeStatementAcks(st, opts)
+	case statement.KindCreateTable:
+		// Only a PARTITION OF the online create takes reaches its executor.
+		// Run's gate refuses any other CREATE TABLE first, and so does it a
+		// partition create in a form the online create does not take, such
+		// as an unqualified partition: that refusal, not an acknowledgement
+		// error, is where Run ends.
+		if _, refused, handled := gateCreatePartition(st); handled {
+			if refused {
+				return true, nil
+			}
+			return true, rejectCreatePartitionAcks(opts)
+		}
+	}
+	return false, nil
 }
 
 // AdmitCopySwapPreflight is the dry run's reading of the copy-and-swap
@@ -66,6 +126,10 @@ func CheckCopySwapAcknowledgements(ctx context.Context, pool *pgxpool.Pool, st s
 // run, and disk headroom against opts.CopySwap.FreeDiskBytes beside the
 // slot lag ceiling — run with the environment and start (a resume or, under
 // the restart acknowledgement, a fresh start) the run's options give it.
+// The resume and mode decisions answer from read; the disk headroom of a
+// resume reads the checkpoint row again to count what the stopped run
+// already holds, so a row that finishes in between makes it ask the full
+// fresh requirement.
 // The preflight writes nothing (ST-6); a resume's measure of what the
 // stopped run already holds locks the leftover shadow for its size read
 // and so waits out a concurrent DDL on it.
@@ -75,12 +139,14 @@ func CheckCopySwapAcknowledgements(ctx context.Context, pool *pgxpool.Pool, st s
 // sessions can read when they started, and whether the pool is large
 // enough are the run's, and so is everything the run decides under the
 // table's lock. The free disk is the operator's reading, and the run checks
-// it again. Call it once [AdmitCopySwapRoute] admits st. schema, the
+// it again. Call it once [AdmitCopySwapRoute] admits st, with the same
+// [StoppedRun] read of the resolved target schema.table. schema, the
 // verdict, and the error mean what they mean for [AdmitRoutedSteps]; the
 // boolean is true when it refuses.
-func AdmitCopySwapPreflight(ctx context.Context, pool *pgxpool.Pool, st statement.Statement, schema, table string,
+func AdmitCopySwapPreflight(ctx context.Context, pool *pgxpool.Pool, st statement.Statement, read StoppedRun,
 	rs router.Statement, opts Options) (verdict.Verdict, bool, error) {
-	stopped, err := findStoppedRun(ctx, pool, schema, table)
+	schema := read.schema
+	stopped, err := read.forStatement(st)
 	if err != nil {
 		return verdict.Verdict{}, false, err
 	}
