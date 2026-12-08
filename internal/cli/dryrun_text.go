@@ -592,6 +592,8 @@ func impactText(r planner.Reason) string {
 		return "the column's new type forces a full table rewrite, or a rebuild of every index on the column (every partition's, on a partitioned table), under an exclusive lock that blocks reads and writes"
 	case planner.ReasonRelocation:
 		return "physically moves the table's storage: rewrite-scale I/O under an exclusive lock that blocks reads and writes"
+	case planner.ReasonNoOnlineForm:
+		return "blocks as written, and PostgreSQL has no online form of it on this table"
 	case planner.ReasonPartitionParentLock:
 		return "takes a brief exclusive lock on the partitioned parent, briefly blocking access to every partition"
 	case planner.ReasonReplicaIdentity:

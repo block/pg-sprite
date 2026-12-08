@@ -2080,6 +2080,7 @@ func TestReasonsVocabularyPinned(t *testing.T) {
 		planner.ReasonFastDefault,
 		planner.ReasonBinaryCoercible,
 		planner.ReasonSaferIdiom,
+		planner.ReasonNoOnlineForm,
 		planner.ReasonAppBreakingRename,
 		planner.ReasonVolatileDefault,
 		planner.ReasonGeneratedStored,
@@ -2101,6 +2102,22 @@ func TestReasonsVocabularyPinned(t *testing.T) {
 		planner.ReasonCascadingDrop,
 		planner.ReasonUnsupportedOperation,
 	}, planner.Reasons())
+}
+
+// A decision is executable as submitted unless its submitted form must not
+// run as written: safer-idiom and no-online-form block the table, and an
+// app-breaking rename breaks the running application. Routing reads a false
+// value as "do not run the submitted SQL", so a reason that blocks must not
+// read as executable.
+func TestExecutableAsSubmittedIsFalseOnlyForFormsThatMustNotRunAsWritten(t *testing.T) {
+	notExecutable := map[planner.Reason]bool{
+		planner.ReasonSaferIdiom:        true,
+		planner.ReasonNoOnlineForm:      true,
+		planner.ReasonAppBreakingRename: true,
+	}
+	for _, reason := range planner.Reasons() {
+		assert.Equal(t, !notExecutable[reason], planner.Decision{Reason: reason}.ExecutableAsSubmitted(), reason)
+	}
 }
 
 // The manual path for a blocking view names everything a dropped view
