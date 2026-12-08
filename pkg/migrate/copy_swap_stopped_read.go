@@ -7,6 +7,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/block/pg-sprite/pkg/executor"
+	"github.com/block/pg-sprite/pkg/statement"
 )
 
 // StoppedRun is one read of the checkpoint row of a copy-and-swap run
@@ -16,10 +17,13 @@ import (
 // statement, and [AdmitPlanStoppedRun] and [ResumesStoppedRun] for a
 // desired-state plan. Each answers from the same row, so a row that
 // finishes or is discarded between two of them cannot leave a plan whose
-// admissions ran as a resume and whose route shows the current shape. The
-// zero StoppedRun is a table with no stopped run, for a statement that
-// names no table. The row is read without the table's lock, as [Run] reads
-// it, and the run reads it again under the lock.
+// admissions ran as a resume and whose route forecasts a fresh run. The
+// copy-and-swap preflight's measure of what a resumed run holds reads the
+// row again ([AdmitCopySwapPreflight]). The zero StoppedRun is a table with
+// no stopped run, for a statement that names no table; a forecast handed it,
+// or a read for another table, for a statement that names a table refuses
+// it as an invariant violation. The row is read without the table's lock,
+// as [Run] reads it, and the run reads it again under the lock.
 type StoppedRun struct {
 	schema, table string
 	run           stoppedRun
@@ -46,6 +50,24 @@ func (s StoppedRun) on(schema, table string) (stoppedRun, error) {
 	if s.schema != schema || s.table != table {
 		return stoppedRun{}, fmt.Errorf("%w: the stopped run was read for %q.%q, not %q.%q",
 			executor.ErrInvariantViolation, s.schema, s.table, schema, table)
+	}
+	return s.run, nil
+}
+
+// forStatement returns the stopped run read for st's table, refusing as an
+// invariant violation a read taken for another table, or the zero
+// StoppedRun handed for a statement that names one, as [StoppedRun.on]
+// refuses them for a plan: either would forecast "nothing stopped" for a
+// table whose run may be stopped. A statement that names no table takes
+// any read, and an unqualified one is checked by table alone, since the
+// read holds the schema the table resolved to.
+func (s StoppedRun) forStatement(st statement.Statement) (stoppedRun, error) {
+	if st.Table() == "" {
+		return s.run, nil
+	}
+	if s.table != st.Table() || (st.Schema() != "" && s.schema != st.Schema()) {
+		return stoppedRun{}, fmt.Errorf("%w: the stopped run was read for %q.%q, not for the table %s names",
+			executor.ErrInvariantViolation, s.schema, s.table, qualified(st))
 	}
 	return s.run, nil
 }

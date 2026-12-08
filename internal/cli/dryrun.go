@@ -142,8 +142,11 @@ func (c *MigrateCmd) runDryRun(ctx context.Context, out io.Writer) error {
 	}
 	// The apply rejects a destructive and then an accept-default-write-window
 	// acknowledgement that does not name the table right after the
-	// copy-and-swap ones, before it reads the table or a stopped run, and so
-	// does the dry run.
+	// copy-and-swap ones, and so does the dry run. The dry run has already
+	// read the stopped run above, which the restart check needs, so a read
+	// that fails ends the dry run in that error ahead of any acknowledgement
+	// error the apply would give first; it never admits what the apply
+	// refuses.
 	if c.AllowDestructive != "" {
 		if err := migrate.AdmitAllowDestructiveAck(st, facts.Schema, c.AllowDestructive); err != nil {
 			return err

@@ -231,10 +231,14 @@ func partitionedForeignKeyCatalogRefusal(err error) (verdict.Refusal, bool) {
 // schema, the verdict, and the error mean what they mean for
 // [AdmitRoutedSteps]; the boolean is true when it refuses.
 func AdmitCopySwapRoute(st statement.Statement, read StoppedRun, rs router.Statement, opts Options) (verdict.Verdict, bool, error) {
-	schema, stopped := read.schema, read.run
+	schema := read.schema
 	unqualified := st.Schema() == "" && st.Table() != ""
 	if unqualified && schema == "" {
 		return verdict.Verdict{}, false, fmt.Errorf("admit copy-and-swap route for %s: %w", st.Table(), errAdmissionSchemaUnknown)
+	}
+	stopped, err := read.forStatement(st)
+	if err != nil {
+		return verdict.Verdict{}, false, err
 	}
 	resumes := stopped.resumedBy(st)
 	if !refusesClosedCopySwap(rs, resumes, opts) {
@@ -242,7 +246,6 @@ func AdmitCopySwapRoute(st statement.Statement, read StoppedRun, rs router.State
 	}
 	target := st
 	if unqualified {
-		var err error
 		if target, err = resolveForVerdict(st, schema); err != nil {
 			return verdict.Verdict{}, false, err
 		}

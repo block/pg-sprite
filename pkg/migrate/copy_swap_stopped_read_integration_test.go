@@ -61,6 +61,14 @@ func TestStoppedRunForecastsAnswerFromOneRead(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, refused, "another statement is refused over the run the read found")
 	assert.Equal(t, verdict.CauseCopyAndSwapRunStopped, v.Cause)
+	restart := Options{}
+	restart.CopySwap.Restart = f.schema + ".orders"
+	assert.NoError(t, CheckCopySwapAcknowledgements(retype, stopped, router.Statement{}, restart),
+		"--restart of the stopped statement starts its run over, whatever it routes to now")
+	res, refused, err := AdmitPlanStoppedRun(plan.Report{Schema: f.schema, Table: "orders"}, stopped)
+	require.NoError(t, err)
+	require.True(t, refused, "an empty plan is refused over the run the read found")
+	assert.Equal(t, verdict.CauseCopyAndSwapRunStopped, res.Cause)
 
 	_, resumes = ResumesStoppedRun(retype, readStopped(t, f.pool, f.schema, "orders"), Options{})
 	assert.False(t, resumes, "a read after the delete finds no stopped run")

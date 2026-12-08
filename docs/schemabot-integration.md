@@ -1919,7 +1919,14 @@ neither. Both take a `migrate.StoppedRun`, one read of the table's checkpoint ro
 `migrate.CheckCopySwapAcknowledgements`, `migrate.AdmitCopySwapRoute`,
 `migrate.AdmitCopySwapPreflight`, and, for a desired-state plan, `migrate.AdmitPlanStoppedRun` —
 so a row that finishes or is discarded between two of them cannot give a plan whose admissions
-ran as a resume and whose route shows the current shape. The resume's phase is a
+ran as a resume and whose route forecasts a fresh run. The consolidation covers the
+checkpoint row, not the table's facts, which `migrate.LiveFacts` reads separately. The
+copy-and-swap preflight's disk measure is the one exception: to count what a resumed run
+already holds, it reads the row again, so a row that changes in between can make it ask the
+full fresh requirement of a statement the other forecasts plan as a resume; the run decides
+under the table's lock either way. Every forecast that returns an error refuses, as
+`executor.ErrInvariantViolation`, a `migrate.StoppedRun` read for another table, or the zero
+one for a statement that names a table. The resume's phase is a
 `plan.ResumePhase`; switch on its constants (`plan.ResumeCopying` through `plan.ResumeCutover`)
 with a default branch. `plan.ResumeStoppedRun` marks the first statement of its report, the one the host
 asked `migrate.ResumesStoppedRun` about. Two paths make no check, deliberately: `ALTER TYPE ... ADD VALUE`
