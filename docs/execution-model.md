@@ -91,7 +91,14 @@ autocommit-each-step has two shapes in the executor:
   takes only `SHARE UPDATE EXCLUSIVE` conflicts with no reader or writer,
   so it does not wait. The `CHECK` an online `ATTACH PARTITION` adds and
   drops as its proof waits the same way, but when the wait runs out it
-  still requests its lock under its lock budget.
+  still requests its lock under its lock budget. A wait that ends on its own error instead, such
+  as the caller stopping the run or a `pg_locks` read failing, returns an `executor.LockWaitError`
+  wrapping that cause, except the attach proof's, which returns the cause itself: the wait ended
+  before it requested the lock, so the attempt it guarded did not run. A desired-state create
+  waits once per step, before its only attempt, so its verdict `detail` says the step was not
+  attempted rather than reporting a rolled-back attempt; its `code` stays `execution-failed`. A
+  create set and a cutover wait before every attempt, so earlier attempts may have run and rolled
+  back.
 - **`CREATE INDEX CONCURRENTLY` (step kind `concurrent-index-build`)** is
   true autocommit on a dedicated budgeted session: it refuses to run inside
   any transaction block and internally manages multiple transactions of its
