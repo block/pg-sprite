@@ -1628,7 +1628,9 @@ dropped, and again at the slot for a row or holder that arrived in between
 (`TestRunnerDiscardRefusesAHeldUnrecordedSlotBeforeDroppingAnything`) — where
 `Runner.checkDiscardable` drops a slot only when it is the target's derived name and refuses any other
 as `resume-row-mismatch` before discarding anything (refuses-a-row-naming-another-engine-slot
-test), and `Runner.DiscardGone`, for a table dropped after its run stopped, holds a row's slot
+test), and a live row whose publication the slot's drop would refuse once the slot is gone as
+`resume-publication-foreign`, before discarding anything
+(`TestRunnerDiscardRefusesALiveRunWhosePublicationPublishesNoTableBeforeDroppingAnything`), and `Runner.DiscardGone`, for a table dropped after its run stopped, holds a row's slot
 to the same rule (`goneRowProof`) and drops it, or one no row names, only through
 `decode.DropSlotOfGoneTable` or `decode.DropIdleSlotOfGoneTable`, the only drops that take the
 publication `DROP TABLE` left publishing no table as the engine's (`TestRunnerDiscardGone*`,

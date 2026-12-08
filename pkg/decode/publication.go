@@ -96,6 +96,28 @@ func verifyPublication(ctx context.Context, pool *pgxpool.Pool, name string, tar
 // drop, notTheRoutesOfGoneTable only for the drop of a table proven gone.
 type publicationJudge func(publicationShape) string
 
+// CheckPublicationDroppable reads the publication of the derived name and
+// refuses, with the ForeignStateError DropSlot would return once the slot
+// is gone, one DropSlot would not drop, such as one that publishes no
+// table. A publication that is absent, or one DropSlot would drop, is nil.
+// It drops nothing and takes no lock, so a caller reads it before its
+// first drop to refuse without leaving the slot dropped and the
+// publication standing; a publication changed after the read is still
+// judged at the drop.
+func CheckPublicationDroppable(ctx context.Context, pool *pgxpool.Pool, name string) error {
+	shape, found, err := readPublicationShape(ctx, pool, name)
+	if err != nil {
+		return fmt.Errorf("read publication %s: %w", name, err)
+	}
+	if !found {
+		return nil
+	}
+	if detail := shape.notTheRoutes(); detail != "" {
+		return foreignPublication(name, detail)
+	}
+	return nil
+}
+
 // dropOwnPublication drops the publication of the derived name when judge
 // takes it as one this package created, and refuses with a
 // ForeignStateError when it does not. The one fact the drop cannot check
