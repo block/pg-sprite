@@ -111,7 +111,7 @@ func TestAdmitCopySwapRouteNeedsTheResolvedSchemaForAnUnqualifiedTarget(t *testi
 	st := parseStatement(t, "ALTER TABLE orders ALTER COLUMN qty TYPE bigint")
 	rs := router.Statement{Disposition: router.DispositionExecute, Backend: router.BackendCopyAndSwap}
 
-	_, refused, err := AdmitCopySwapRoute(t.Context(), nil, st, "", "orders", rs, Options{})
+	_, refused, err := AdmitCopySwapRoute(st, StoppedRun{table: "orders"}, rs, Options{})
 
 	require.ErrorIs(t, err, errAdmissionSchemaUnknown)
 	assert.False(t, refused)

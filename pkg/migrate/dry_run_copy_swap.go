@@ -22,7 +22,7 @@ import (
 // a refusal, so a dry run that meets one ends where the run ends: in the
 // error, with nothing executed. Call it once st is routed and before its
 // first gate, as Run checks the acknowledgements before any gate refuses.
-// schema.table is the resolved target, as for [AdmitCopySwapRoute].
+// stopped is the [StoppedRun] of the resolved target schema.table.
 //
 // Run sends an index rename, an enum value add, an enum type create, and
 // the CREATE TABLE ... PARTITION OF of an online partition create to their
@@ -41,8 +41,8 @@ import (
 // accept-default-write-window acknowledgement is left to its own check
 // ([RejectOwnExecutorAcks], [AdmitAllowDestructiveAck],
 // [AdmitAcceptDefaultWriteWindow]).
-func CheckCopySwapAcknowledgements(ctx context.Context, pool *pgxpool.Pool, st statement.Statement, schema, table string,
-	rs router.Statement, opts Options) error {
+func CheckCopySwapAcknowledgements(st statement.Statement, stopped StoppedRun, rs router.Statement, opts Options) error {
+	schema := stopped.schema
 	if opts.CopySwap.Restart == "" && opts.CopySwap.BlockWrites == "" {
 		return nil
 	}
@@ -66,11 +66,11 @@ func CheckCopySwapAcknowledgements(ctx context.Context, pool *pgxpool.Pool, st s
 	if opts.CopySwap.Restart == "" {
 		return nil
 	}
-	stopped, err := findStoppedRun(ctx, pool, schema, table)
+	run, err := stopped.forStatement(st)
 	if err != nil {
 		return err
 	}
-	if stopped.resumedBy(st) {
+	if run.resumedBy(st) {
 		return nil
 	}
 	return checkRestartRoute(target, rs)
@@ -126,6 +126,10 @@ func rejectOwnExecutorAcks(st statement.Statement, opts Options) (bool, error) {
 // run, and disk headroom against opts.CopySwap.FreeDiskBytes beside the
 // slot lag ceiling — run with the environment and start (a resume or, under
 // the restart acknowledgement, a fresh start) the run's options give it.
+// The resume and mode decisions answer from read; the disk headroom of a
+// resume reads the checkpoint row again to count what the stopped run
+// already holds, so a row that finishes in between makes it ask the full
+// fresh requirement.
 // The preflight writes nothing (ST-6); a resume's measure of what the
 // stopped run already holds locks the leftover shadow for its size read
 // and so waits out a concurrent DDL on it.
@@ -135,12 +139,14 @@ func rejectOwnExecutorAcks(st statement.Statement, opts Options) (bool, error) {
 // sessions can read when they started, and whether the pool is large
 // enough are the run's, and so is everything the run decides under the
 // table's lock. The free disk is the operator's reading, and the run checks
-// it again. Call it once [AdmitCopySwapRoute] admits st. schema, the
+// it again. Call it once [AdmitCopySwapRoute] admits st, with the same
+// [StoppedRun] read of the resolved target schema.table. schema, the
 // verdict, and the error mean what they mean for [AdmitRoutedSteps]; the
 // boolean is true when it refuses.
-func AdmitCopySwapPreflight(ctx context.Context, pool *pgxpool.Pool, st statement.Statement, schema, table string,
+func AdmitCopySwapPreflight(ctx context.Context, pool *pgxpool.Pool, st statement.Statement, read StoppedRun,
 	rs router.Statement, opts Options) (verdict.Verdict, bool, error) {
-	stopped, err := findStoppedRun(ctx, pool, schema, table)
+	schema := read.schema
+	stopped, err := read.forStatement(st)
 	if err != nil {
 		return verdict.Verdict{}, false, err
 	}

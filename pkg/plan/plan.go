@@ -380,7 +380,7 @@ type Resume struct {
 	// phase name (copying, catching_up, reconciling, verifying, or
 	// cutover). The run reads its row again under the table's lock and
 	// carries on from the phase it finds then.
-	Phase string `json:"phase"`
+	Phase ResumePhase `json:"phase"`
 	// Mode is how the stopped run handled the table's writes, which a
 	// resume must match: offline, blocking them, or live, streaming them
 	// through a replication slot. Absent when the row records neither.
@@ -389,6 +389,26 @@ type Resume struct {
 	// long ago it stopped.
 	LastSaved time.Time `json:"last_saved"`
 }
+
+// ResumePhase is the phase a stopped copy-and-swap run stopped in, by the
+// checkpoint's stable phase name. A host switches on these constants, with
+// a default branch, since a later engine may add a phase.
+type ResumePhase string
+
+const (
+	// ResumeCopying is a run stopped while it copied the source's rows.
+	ResumeCopying ResumePhase = "copying"
+	// ResumeCatchingUp is a run stopped while it applied captured changes.
+	ResumeCatchingUp ResumePhase = "catching_up"
+	// ResumeReconciling is a run stopped while it recovered from a lost
+	// replication slot.
+	ResumeReconciling ResumePhase = "reconciling"
+	// ResumeVerifying is a run stopped while it verified the shadow
+	// against the source.
+	ResumeVerifying ResumePhase = "verifying"
+	// ResumeCutover is a run stopped at the swap, which may have committed.
+	ResumeCutover ResumePhase = "cutover"
+)
 
 // ResumeMode is how a stopped copy-and-swap run handled the table's
 // writes.
