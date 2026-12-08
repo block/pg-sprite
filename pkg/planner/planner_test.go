@@ -1608,28 +1608,28 @@ func TestColumnLimitSubjectAndHelp(t *testing.T) {
 	}{
 		"no read": {
 			subject: "a table that has used all 1600 of PostgreSQL's column numbers",
-			help:    "copy the table into a new one, " + givesBack,
+			help:    "Copy the table into a new one, " + givesBack,
 		},
 		"the table itself, none free": {
 			numbers: &preflight.ColumnNumbers{Fullest: []preflight.FullTable{{Name: `"app"."events"`, Root: true}}},
 			subject: "a table that has used all 1600 of PostgreSQL's column numbers",
-			help:    "copy the table into a new one, " + givesBack + "; until then no column number is free",
+			help:    "Copy the table into a new one, " + givesBack + ". Until then no column number is free",
 		},
 		"the table itself, one free": {
 			numbers: &preflight.ColumnNumbers{Left: 1, Fullest: []preflight.FullTable{{Name: `"app"."events"`, Root: true}}},
 			subject: "a table that has used all but 1 of PostgreSQL's 1600 column numbers",
-			help:    "copy the table into a new one, " + givesBack + ", or add at most 1 column",
+			help:    "Copy the table into a new one, " + givesBack + ", or add at most 1 column",
 		},
 		"a partition, none free": {
 			numbers: &preflight.ColumnNumbers{Fullest: []preflight.FullTable{{Name: `"app"."ledger_1"`, Partition: true}}},
 			subject: `a table whose partition "app"."ledger_1" has used all 1600 of PostgreSQL's column numbers`,
-			help: `copy partition "app"."ledger_1" into a new table, ` + givesBack +
-				", then detach the partition and attach the copy in its place; until then no column number is free",
+			help: `Copy partition "app"."ledger_1" into a new table, ` + givesBack +
+				", then detach the partition and attach the copy in its place. Until then no column number is free",
 		},
 		"an inheritance child, three free": {
 			numbers: &preflight.ColumnNumbers{Left: 3, Fullest: []preflight.FullTable{{Name: `"app"."child"`}}},
 			subject: `a table whose inheritance child "app"."child" has used all but 3 of PostgreSQL's 1600 column numbers`,
-			help: `copy inheritance child "app"."child" into a new table, ` + givesBack +
+			help: `Copy inheritance child "app"."child" into a new table, ` + givesBack +
 				", then make the copy inherit from the same parent in its place, or add at most 3 columns",
 		},
 		"two partitions": {
@@ -1637,21 +1637,23 @@ func TestColumnLimitSubjectAndHelp(t *testing.T) {
 				{Name: `"app"."ledger_1"`, Partition: true}, {Name: `"app"."ledger_2"`, Partition: true},
 			}},
 			subject: `a table whose partitions "app"."ledger_1", "app"."ledger_2" have used all 1600 of PostgreSQL's column numbers`,
-			help: `copy each of the partitions "app"."ledger_1", "app"."ledger_2" into a new table, ` + givesBack +
+			help: `Copy each of the partitions "app"."ledger_1", "app"."ledger_2" into a new table, ` + givesBack +
 				", then put each copy in its table's place: detach a partition and attach its copy, or make a child's copy inherit from the same parent" +
-				"; until then no column number is free",
+				". Until then no column number is free",
 		},
 		"the table and a partition": {
 			numbers: &preflight.ColumnNumbers{Fullest: []preflight.FullTable{
 				{Name: `"app"."ledger"`, Root: true}, {Name: `"app"."ledger_1"`, Partition: true},
 			}},
 			subject: `a table that has used all 1600 of PostgreSQL's column numbers, as have its partition "app"."ledger_1"`,
-			help:    "copy the table into a new one, " + givesBack + `, and copy its partition "app"."ledger_1" the same way; until then no column number is free`,
+			help:    "Copy the table into a new one, " + givesBack + `, and copy its partition "app"."ledger_1" the same way. Until then no column number is free`,
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			assert.Equal(t, tc.subject, planner.ColumnLimitSubject(tc.numbers))
 			assert.Equal(t, tc.help, planner.ColumnLimitHelp(tc.numbers))
+			assert.Equal(t, strings.TrimSuffix(tc.help, ". Until then no column number is free"), planner.ColumnLimitFix(tc.numbers),
+				"the fix is the help without the state it closes on")
 		})
 	}
 }
@@ -1710,11 +1712,11 @@ func TestClassifyNamesTheTypeANotNullColumnTakesItsNotNullFrom(t *testing.T) {
 		assert.Equal(t, planner.ReasonNotNullWithoutDefault, d.Reason, sql)
 		assert.Equal(t, want, d.NotNullFromType, sql)
 	}
-	assert.Equal(t, `the column's type, "billing"."tier_required", is a domain that makes it NOT NULL, so the column needs a default, `+
-		"and with one PostgreSQL rewrites the table to check every row against the domain; "+
-		"add the column with the type the domain is defined over instead (for a domain over another domain, the first type in the chain that is not a domain), "+
-		"with NOT NULL and a constant DEFAULT if a domain in the chain declares NOT NULL, "+
-		"and add each CHECK the chain declares as NOT VALID, then VALIDATE CONSTRAINT",
+	assert.Equal(t, `The column's type, "billing"."tier_required", is a domain that makes it NOT NULL, so the column needs a default. `+
+		"With one, PostgreSQL rewrites the table to check every row against the domain. "+
+		"Add the column with the type the domain is defined over instead (for a domain over another domain, the first type in the chain that is not a domain), "+
+		"with NOT NULL and a constant DEFAULT if a domain in the chain declares NOT NULL. "+
+		"Add each CHECK the chain declares as NOT VALID, then VALIDATE CONSTRAINT",
 		planner.NotNullFromTypeHelp(`"billing"."tier_required"`))
 }
 

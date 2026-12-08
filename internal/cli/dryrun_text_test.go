@@ -1183,7 +1183,7 @@ func TestDryRunTextColumnLimitRefusal(t *testing.T) {
 	assert.Contains(t, text, `error[unsupported-statement]: refused — ADD COLUMN kind adds a column to a table whose partition "app"."events_1" has used all 1600 of PostgreSQL's column numbers, and a dropped column keeps its number until the table is rebuilt`)
 	assert.Contains(t, text, `note[column-limit]: ADD COLUMN note — adds a column to a table whose partition "app"."events_1" has used all 1600 of PostgreSQL's column numbers; a dropped column keeps its number until the table is rebuilt`)
 	assert.Equal(t, 1, strings.Count(text, "help: "+planner.ColumnLimitHelp(numbers)))
-	assert.Contains(t, text, `help: copy partition "app"."events_1" into a new table`)
+	assert.Contains(t, text, `help: Copy partition "app"."events_1" into a new table`)
 	assert.Contains(t, text, onlineDDLReferenceURL+"#column-limit")
 	assert.NotContains(t, text, "knows no safe path")
 }

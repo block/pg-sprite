@@ -192,7 +192,7 @@ func backendUnavailableVerdict(st statement.Statement, rs router.Statement) verd
 	}
 	constrained := firstConstrainedType(rs.Decisions)
 	if constrained != "" {
-		detail = detail + "; " + planner.ConstrainedTypeHelp(constrained)
+		detail = detail + ". " + planner.ConstrainedTypeHelp(constrained)
 	}
 	return verdict.Verdict{
 		Statement:       st.SQL(),
@@ -304,9 +304,9 @@ func refusedDecisionDetail(d planner.Decision) (string, bool) {
 			help = planner.NotNullFromTypeHelp(d.NotNullFromType)
 		}
 		return fmt.Sprintf("%s adds a NOT NULL column with no default to a table that holds rows, "+
-			"and PostgreSQL refuses it because every existing row would hold NULL; %s", d.Operation, help), true
+			"and PostgreSQL refuses it because every existing row would hold NULL. %s", d.Operation, help), true
 	case planner.ReasonColumnLimit:
-		return fmt.Sprintf("%s adds a column to %s, and a dropped column keeps its number until the table is rebuilt; %s",
+		return fmt.Sprintf("%s adds a column to %s, and a dropped column keeps its number until the table is rebuilt. %s",
 			d.Operation, planner.ColumnLimitSubject(d.ColumnLimit), planner.ColumnLimitHelp(d.ColumnLimit)), true
 	case planner.ReasonTablespaceNotFound:
 		return fmt.Sprintf("%s names a tablespace the server does not have, and PostgreSQL refuses it; %s",

@@ -1328,7 +1328,7 @@ func dependentFix(op statement.Op, facts Facts) DependentFix {
 
 // NotNullWithoutDefaultHelp is the operator-facing manual path for a
 // not-null-without-default decision.
-const NotNullWithoutDefaultHelp = "give the column a constant DEFAULT, which PostgreSQL stores without rewriting the table, " +
+const NotNullWithoutDefaultHelp = "Give the column a constant DEFAULT, which PostgreSQL stores without rewriting the table, " +
 	"or add it without NOT NULL, backfill it, then set NOT NULL"
 
 // ColumnLimitSubject names what is at the column limit for a column-limit
@@ -1354,33 +1354,44 @@ func ColumnLimitSubject(numbers *preflight.ColumnNumbers) string {
 }
 
 // ColumnLimitHelp is the operator-facing manual path for a column-limit
-// decision: rebuild the tables at the limit, since copying a table gives back
-// the numbers its dropped columns hold, and add fewer columns only when the
-// table has a number left for some. Without the read it names the table alone.
+// decision: ColumnLimitFix, then, when the table has no number left, the
+// state that holds until the rebuild.
 func ColumnLimitHelp(numbers *preflight.ColumnNumbers) string {
+	fix := ColumnLimitFix(numbers)
+	if numbers != nil && numbers.Left == 0 {
+		return fix + ". Until then no column number is free"
+	}
+	return fix
+}
+
+// ColumnLimitFix is the fix for a column-limit decision as one sentence:
+// rebuild the tables at the limit, since copying a table gives back the
+// numbers its dropped columns hold, or add fewer columns when the table has a
+// number left for some. Without the read it names the table alone. A caller
+// whose own sentence already says every number is used takes it without the
+// state ColumnLimitHelp closes on.
+func ColumnLimitFix(numbers *preflight.ColumnNumbers) string {
 	const givesBack = "which gives back the numbers its dropped columns hold (VACUUM FULL does not)"
 	root, children := columnLimitTables(numbers)
 	var rebuild string
 	switch {
 	case len(children) == 0:
-		rebuild = "copy the table into a new one, " + givesBack
+		rebuild = "Copy the table into a new one, " + givesBack
 	case root:
-		rebuild = "copy the table into a new one, " + givesBack + ", and copy its " + childrenPhrase(children) + " the same way"
+		rebuild = "Copy the table into a new one, " + givesBack + ", and copy its " + childrenPhrase(children) + " the same way"
 	case len(children) == 1 && children[0].Partition:
-		rebuild = "copy partition " + children[0].Name + " into a new table, " + givesBack +
+		rebuild = "Copy partition " + children[0].Name + " into a new table, " + givesBack +
 			", then detach the partition and attach the copy in its place"
 	case len(children) == 1:
-		rebuild = "copy inheritance child " + children[0].Name + " into a new table, " + givesBack +
+		rebuild = "Copy inheritance child " + children[0].Name + " into a new table, " + givesBack +
 			", then make the copy inherit from the same parent in its place"
 	default:
-		rebuild = "copy each of the " + childrenPhrase(children) + " into a new table, " + givesBack +
+		rebuild = "Copy each of the " + childrenPhrase(children) + " into a new table, " + givesBack +
 			", then put each copy in its table's place: detach a partition and attach its copy, or make a child's copy inherit from the same parent"
 	}
 	switch {
-	case numbers == nil:
+	case numbers == nil, numbers.Left == 0:
 		return rebuild
-	case numbers.Left == 0:
-		return rebuild + "; until then no column number is free"
 	case numbers.Left == 1:
 		return rebuild + ", or add at most 1 column"
 	default:
@@ -1463,8 +1474,8 @@ func ColumnsPastLimit(ops []statement.Op, columns map[string]string, left int) (
 // declared by a domain the named one is defined over rather than by the
 // named one itself.
 func NotNullFromTypeHelp(typeName string) string {
-	return "the column's type, " + typeName + ", is a domain that makes it NOT NULL, so the column needs a default, " +
-		"and with one PostgreSQL rewrites the table to check every row against the domain; " + domainBaseTypePath
+	return "The column's type, " + typeName + ", is a domain that makes it NOT NULL, so the column needs a default. " +
+		"With one, PostgreSQL rewrites the table to check every row against the domain. " + domainBaseTypePath
 }
 
 // ConstrainedTypeHelp is the operator-facing manual path for adding a
@@ -1472,8 +1483,8 @@ func NotNullFromTypeHelp(typeName string) string {
 // rewrites the table to check every row against them, whatever default the
 // column is given.
 func ConstrainedTypeHelp(typeName string) string {
-	return "the column's type, " + typeName + ", is a domain with constraints, and PostgreSQL rewrites the table " +
-		"to check every row against them whatever default the column is given; " + domainBaseTypePath
+	return "The column's type, " + typeName + ", is a domain with constraints, and PostgreSQL rewrites the table " +
+		"to check every row against them whatever default the column is given. " + domainBaseTypePath
 }
 
 // domainBaseTypePath is the manual path for adding a column of a domain
@@ -1483,10 +1494,10 @@ func ConstrainedTypeHelp(typeName string) string {
 // constraints it inherits, so the type to use is the first one in the
 // chain that is not a domain, and the constraints are those of every
 // domain in it.
-const domainBaseTypePath = "add the column with the type the domain is defined over instead " +
+const domainBaseTypePath = "Add the column with the type the domain is defined over instead " +
 	"(for a domain over another domain, the first type in the chain that is not a domain), " +
-	"with NOT NULL and a constant DEFAULT if a domain in the chain declares NOT NULL, " +
-	"and add each CHECK the chain declares as NOT VALID, then VALIDATE CONSTRAINT"
+	"with NOT NULL and a constant DEFAULT if a domain in the chain declares NOT NULL. " +
+	"Add each CHECK the chain declares as NOT VALID, then VALIDATE CONSTRAINT"
 
 // notNullFromType returns the type op spells for its column when that type
 // is what makes the added column NOT NULL: the column spells neither NOT
