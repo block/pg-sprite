@@ -59,7 +59,7 @@ PostgreSQL 14 and 17: the leaves' foreign key OIDs are unchanged through both ad
 chain `conparentid` runs leaf → sub-partitioned partition → parent
 (`TestAddPartitionedForeignKeyThroughSubPartitionedPartitions`).
 
-## A deadlock in the parent's step
+## A deadlock in a step
 
 The parent's step takes the tree's `SHARE ROW EXCLUSIVE` first, then the referenced table's
 `SHARE ROW EXCLUSIVE`, and its `ADD FOREIGN KEY` then asks for the referenced table's
@@ -77,10 +77,15 @@ other transaction is the application's, and only a rerun after it ends gets past
 
 A sub-partitioned partition's step carries this code too: its `LOCK TABLE` takes the partitions
 under it one by one, so a transaction that writes one of them and then another can deadlock with
-it (`TestAddPartitionedForeignKeySubPartitionLockDeadlock`). A leaf step takes the leaf's `SHARE ROW EXCLUSIVE` and
-then the referenced table's, so a transaction that writes the referenced table and then that leaf
-can deadlock with it too. That stop is `execution-failed`; its transaction also rolled back, and a
-rerun resumes at that leaf, keeping every leaf already done.
+it (`TestAddPartitionedForeignKeySubPartitionLockDeadlock`). A leaf step carries it as well: its
+`ADD FOREIGN KEY` takes the leaf's `SHARE ROW EXCLUSIVE` and then the referenced table's, so a
+transaction that writes the referenced table and then that leaf can deadlock with it. The leaf's
+`ADD ... NOT VALID` and its `VALIDATE CONSTRAINT` commit separately, and only the cancelled one
+rolls back: a deadlock in the `ADD` leaves the leaf with no foreign key from the step
+(`TestAddPartitionedForeignKeyLeafStepDeadlock`), and one in the `VALIDATE` leaves the leaf's
+`NOT VALID` foreign key in place, still checking new writes
+(`TestAddPartitionedForeignKeyLeafValidateDeadlock`). Either way a rerun resumes at that leaf,
+adding or only validating its foreign key, and keeps every leaf already done.
 
 ## Resume decision on one leaf
 

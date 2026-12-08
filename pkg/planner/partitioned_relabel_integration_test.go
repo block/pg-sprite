@@ -119,7 +119,7 @@ func TestRelabelOnAPartitionedParentMatchesTheServer(t *testing.T) {
 			live, err := schemadiff.Introspect(t.Context(), pool, schema, "orders")
 			require.NoError(t, err)
 			facts := planner.FactsFrom(live)
-			facts.PartitionedIndexColumns, err = preflight.PartitionedIndexColumns(t.Context(), pool, schema, "orders")
+			facts.PartitionedIndexes, err = preflight.PartitionedIndexes(t.Context(), pool, schema, "orders")
 			require.NoError(t, err)
 			alter := fmt.Sprintf("ALTER TABLE %s.orders ALTER COLUMN note TYPE varchar(20)", pgx.Identifier{schema}.Sanitize())
 			plan, err := planner.Classify(alter, facts)

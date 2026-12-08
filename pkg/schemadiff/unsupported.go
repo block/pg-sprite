@@ -143,6 +143,15 @@ type SerialSequenceType struct {
 	Live string
 	// Desired is the sequence type the desired serial implies.
 	Desired string
+	// DesiredColumn is the desired column's type. It differs from Desired
+	// when the file declares the sequence with a type of its own.
+	DesiredColumn string
+	// DesiredSerial is the serial shorthand the desired column declares,
+	// such as bigserial, or "" when its sequence's type differs from the
+	// column's, which no shorthand names.
+	DesiredSerial string
+	// Widens is true when Desired has a wider range than Live.
+	Widens bool
 	// ColumnRetyped is true when the desired column's type also differs from
 	// the live column's. It says nothing about which side to change: when
 	// the desired sequence type is narrower, the refusal keeps the live
