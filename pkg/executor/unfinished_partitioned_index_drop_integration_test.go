@@ -169,8 +169,9 @@ func TestDropUnfinishedPartitionedIndexRefusesWhileAPartitionIndexIsBuilding(t *
 //
 // The drop would take it with the leftover and leave events_eu with no
 // identity to key UPDATE and DELETE on, so it is refused with
-// ErrUnsupportedAcceptedBlocking, read under the table's lock, and drops
-// nothing.
+// ErrUnsupportedAcceptedBlocking and drops nothing. The identity is set
+// before the drop starts; the queued migrate.Run and migrate.RunDesired
+// tests prove it is read again under the table's lock.
 func TestDropUnfinishedPartitionedIndexRefusesAReplicaIdentityIndex(t *testing.T) {
 	withPartitionedServer(t, func(t *testing.T, newFixture func(t *testing.T) partitionedFixture) {
 		f := newFixture(t)

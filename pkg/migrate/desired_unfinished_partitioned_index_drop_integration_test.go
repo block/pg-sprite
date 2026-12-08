@@ -238,7 +238,10 @@ type dropRun struct {
 //
 //	DROP INDEX <schema>.events_region_ref_key
 //
-// as one statement through migrate.Run.
+// as one statement through migrate.Run, the call migrate --alter and
+// library importers make. The tests stop at migrate.Run: the command line's
+// mapping of a verdict to an exit code is tested in internal/cli through
+// other stops.
 func alterDrop(t *testing.T, pool *pgxpool.Pool, schema string) func(migrate.Options) dropRun {
 	t.Helper()
 	st := parseOne(t, fmt.Sprintf("DROP INDEX %s.events_region_ref_key", schema))
@@ -324,6 +327,7 @@ func refusesTheDropWhenTheTableLockIsNotGranted(t *testing.T, door unfinishedDro
 	assert.Equal(t, verdict.CauseLockBudget, v.Cause)
 	assert.True(t, v.AllowedDestructive)
 	assert.Empty(t, v.ExecutedSQL)
+	assert.Contains(t, v.Detail, "nothing was executed", "the operator is told the drop did not run")
 	assert.Equal(t, 2, kindIndexCount(t, pool, schema), "nothing was dropped")
 	requireTableLockReleased(t, url, schema)
 }
@@ -388,6 +392,7 @@ func stopsTheDropOfAnIndexThatTurnedValid(t *testing.T, door unfinishedDropDoor)
 	assert.Equal(t, verdict.OutcomeFailed, got.outcome)
 	require.Len(t, got.verdicts, 1)
 	assert.Equal(t, string(executor.CodeDroppedIndexDrift), got.verdicts[0].Code)
+	assert.Contains(t, got.verdicts[0].Detail, "nothing was dropped on "+schema+".events", "the operator is told which table was left as it was")
 	assert.Equal(t, 3, kindIndexCount(t, pool, schema), "nothing was dropped: the parent's index and both partitions' stand")
 }
 
@@ -423,6 +428,8 @@ func refusesTheDropOfAReplicaIdentityIndex(t *testing.T, door unfinishedDropDoor
 	assert.Equal(t, verdict.ClassCapabilityBoundary, v.Class)
 	assert.True(t, v.AllowedDestructive)
 	assert.Empty(t, v.ExecutedSQL)
+	assert.Contains(t, v.Detail, "events_eu_region_ref_key", "the operator is told which partition's identity the drop would take")
+	assert.Contains(t, v.Detail, "replica identity")
 	assert.Equal(t, 2, kindIndexCount(t, pool, schema), "nothing was dropped")
 }
 

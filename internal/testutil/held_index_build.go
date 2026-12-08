@@ -56,9 +56,14 @@ func HoldIndexBuild(t *testing.T, pool *pgxpool.Pool, url, createIndex string) *
 		}
 		if !b.ended {
 			// The test's context is cancelled by now, which cancels a
-			// build still running; its invalid index goes with the
-			// test's schema.
-			<-b.done
+			// build still running, so its error is the cancellation and is
+			// only logged; its invalid index goes with the test's schema.
+			select {
+			case buildErr := <-b.done:
+				t.Logf("held index build ended: %v", buildErr)
+			case <-time.After(heldIndexBuildDeadline):
+				t.Errorf("the held index build did not end within %s of the test's cleanup", heldIndexBuildDeadline)
+			}
 		}
 	})
 	go func() {
@@ -76,8 +81,10 @@ func HoldIndexBuild(t *testing.T, pool *pgxpool.Pool, url, createIndex string) *
 // without error.
 func (b *HeldIndexBuild) Finish(t *testing.T) {
 	t.Helper()
-	b.released = true
+	// The snapshot counts as released only once its rollback succeeds, so a
+	// failed rollback leaves it to the cleanup, which returns its connection.
 	require.NoError(t, b.snapshot.Rollback(t.Context()))
+	b.released = true
 	select {
 	case err := <-b.done:
 		b.ended = true
