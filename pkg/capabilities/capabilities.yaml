@@ -787,9 +787,22 @@ rows:
       diff: refused
     refusal_reason: unsupported-statement
     reason_notes: "The [atomic RLS executor](atomic-row-security.md) locks an existing supported table, refuses structural changes, replaces policies/settings, and verifies convergence before committing. Go callers can preview the ordered SQL and require it to match under lock before execution. This is a SQL review contract, not a catalog snapshot. Lock waits and the whole transaction are bounded. When the table does not exist, `migrate --desired` creates it with its RLS in one transaction, so it is never visible without its policies. When the live RLS already matches the file and only the table definition differs, `migrate --desired` (Go: `migrate.RunDesiredWithRowSecurity`) runs the ordinary table plan, never writes a policy, and reports executed only when a fresh plan, RLS included, is empty. A file may declare foreign keys (see the foreign key row): planning binds each to an empty copy of the live table it references, and the create that runs one waits out that table's long-lived writers before it takes `SHARE ROW EXCLUSIVE` on it, for at most half of what is left of the attempt's deadline, and ends naming a writer still there. Available through `migrate --desired` without RLS-specific flags; `diff` remains a review-only surface for existing tables and previews the create for a missing one"
+  - id: create-sequence
+    area: "types_and_non_table_objects"
+    operation: "`CREATE SEQUENCE`"
+    tier: "t1"
+    status_mark: "✅"
+    engine_path: "native_as_is"
+    maturity: "ga"
+    online_safety_problem: true
+    front_doors:
+      migrate: supported
+      diff: refused
+    refusal_reason: unsupported-statement
+    reason_notes: "A new sequence is used by nothing, so creating it locks, scans, and rewrites nothing that sessions read or write. `migrate` takes a plain `CREATE SEQUENCE` with `AS`, `START`, `INCREMENT`, `MINVALUE`, `MAXVALUE`, `CACHE`, and `CYCLE`: it resolves the creation schema, checks `USAGE` and `CREATE` on it (else `insufficient-privileges`), and proves the name free of every relation and standalone type (else `create-collision`). The statement runs as one bounded attempt under the brief budgets with lock-timeout retry, with `search_path` pinned to that schema and under the create owner when one is configured, and confirms before the commit that this transaction created exactly that sequence with the declared parameters and the expected owner (else the permanent `sequence-create-mismatch` code, nothing created). `OWNED BY`, `IF NOT EXISTS`, and a temporary or unlogged sequence are catalog work the owner runs, and the refusal names the form or value that kept the statement out. Running the create again on a sequence that already exists is a `create-collision` refusal, and a `CREATE SEQUENCE` inside a desired table file is refused as catalog work. `--force`, `--allow-destructive`, and the copy-and-swap acknowledgements do not apply"
   - id: standalone-sequences
     area: "types_and_non_table_objects"
-    operation: "Standalone sequences"
+    operation: "Changing a standalone sequence (`ALTER SEQUENCE`)"
     tier: "t3"
     status_mark: "⚪"
     engine_path: "none"
