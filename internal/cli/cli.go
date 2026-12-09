@@ -28,7 +28,7 @@ type CLI struct {
 
 	Migrate      MigrateCmd      `cmd:"" help:"Run a schema change safely."`
 	Pull         PullCmd         `cmd:"" help:"Export live tables to new desired-state schema files. Output is create-only: a second run into a populated directory fails per table; delete or move existing files to refresh them."`
-	Diff         DiffCmd         `cmd:"" help:"Diff a desired-state schema file against the live schema."`
+	Diff         DiffCmd         `cmd:"" help:"Diff a desired-state schema file, or every desired file under a directory, against the live schema."`
 	Fmt          FmtCmd          `cmd:"" help:"Canonicalize a schema file."`
 	Lint         LintCmd         `cmd:"" help:"Lint DDL for unsafe patterns."`
 	Suggest      SuggestCmd      `cmd:"" help:"Recommend safer native forms for risky DDL."`
@@ -284,7 +284,8 @@ type DiffCmd struct {
 	DBFlags     `embed:""`
 	OutputFlags `embed:""`
 
-	Desired          string   `help:"Path to the desired-state CREATE TABLE .sql file." name:"desired" type:"existingfile" required:""`
+	Desired          string   `help:"Path to the desired-state .sql file, or to a directory: every *.sql file under it, recursively, is diffed in one run over one connection pool, enum types first and tables next, each file in path order within its kind, with a verdict per file and a closing summary. The run exits 1 when any file failed, else 2 when any file was refused, else 0." name:"desired" type:"path" placeholder:"PATH" required:""`
+	Exclude          []string `help:"Leave out of a --desired directory run each file or directory whose path relative to the directory matches GLOB (path.Match syntax, / separated), such as seeds or schema.sql; a matched directory leaves out everything under it. Repeat or comma-separate for several." name:"exclude" placeholder:"GLOB"`
 	Schema           string   `help:"Schema containing the live table." default:"public"`
 	ExtensionSchema  []string `help:"Schema whose extension types, functions, and operators the desired file names unqualified, such as extensions for a column typed citext; repeat or comma-separate for several, searched in order after --schema and public. Plans still print each such name qualified. Not supported for a file that declares row security." name:"extension-schema" placeholder:"SCHEMA"`
 	ForeignKeySchema []string `help:"Schema other than --schema whose tables the desired file's foreign keys may reference, such as auth for a key into auth.users; repeat or comma-separate for several. Without it the plan refuses every reference into another schema. Not supported for a file that declares an enum type." name:"foreign-key-schema" placeholder:"SCHEMA"`
@@ -295,16 +296,30 @@ type DiffCmd struct {
 	// renders its preview through this command's report writer, so the
 	// report names the command that executed nothing.
 	dryRun bool
+	// changes is not a flag: a --desired directory run sets it for each
+	// file, and the report writer stores in it whether the printed plan has
+	// a statement to run, which tells a file with changes from a converged
+	// one.
+	changes *bool
 }
 
 // Validate rejects flag combinations with no coherent meaning: --json and
 // --sql each replace the default report with a different whole-output
-// format, so combining them names no single output.
+// format, so combining them names no single output. An --exclude pattern
+// that is not a valid glob is rejected before anything is read.
 func (c *DiffCmd) Validate() error {
 	if c.JSON && c.SQL {
 		return errors.New("--sql cannot be combined with --json: each replaces the report with a different format")
 	}
-	return nil
+	return validateExcludes(c.Exclude)
+}
+
+// recordChanges stores whether the printed plan has a statement to run when
+// a directory run asked for it.
+func (c *DiffCmd) recordChanges(changes bool) {
+	if c.changes != nil {
+		*c.changes = changes
+	}
 }
 
 // Run implements the diff subcommand.

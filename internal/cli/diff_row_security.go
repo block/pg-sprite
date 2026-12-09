@@ -21,12 +21,11 @@ import (
 	"github.com/block/pg-sprite/pkg/verdict"
 )
 
-func (c *DiffCmd) runRowSecurityDiff(ctx context.Context, out io.Writer, desired statement.DesiredWithRowSecurity, b executor.Budget) error {
-	pool, err := dbconn.NewPool(ctx, c.Config())
+func (c *DiffCmd) runRowSecurityDiff(ctx context.Context, out io.Writer, pools *runPool, desired statement.DesiredWithRowSecurity, b executor.Budget) error {
+	pool, err := pools.get(ctx)
 	if err != nil {
 		return err
 	}
-	defer pool.Close()
 	report, err := diffplan.PlanWithRowSecurity(ctx, pool, c.Schema, desired)
 	return c.writeRowSecurityDiff(ctx, out, pool, desired, b, report, err)
 }
@@ -249,6 +248,7 @@ func (c *DiffCmd) previewCreateWithRowSecurity(ctx context.Context, out io.Write
 			}
 		}
 	}
+	c.recordChanges(true)
 	return nil
 }
 

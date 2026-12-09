@@ -612,6 +612,56 @@ instead of a command: make the drop alone first, then the other change. A dry
 run that already took `--copy-and-swap` and ran the route's preflight ends in
 `re-run without --dry-run` instead, since its own command line is the run.
 
+### Check a whole schema directory
+
+Point `diff --desired` at a directory to check every desired file in it in
+one run, over one connection pool:
+
+```console
+$ pg-sprite diff --desired schema --exclude seeds,schema.sql
+desired file: /srv/app/schema/types/order_status.sql (enum_type)
+
+plan:
+  enum type public.order_status (PostgreSQL 16.15) — no changes; the live type carries every label the file lists
+
+desired file: /srv/app/schema/tables/public/orders.sql (table)
+
+plan:
+  public.orders (PostgreSQL 16.15) — no changes; the live table matches the desired schema
+
+summary:
+  2 files: 0 with changes, 2 with no changes, 0 refused, 0 errors
+```
+
+- `diff` takes every `*.sql` file under the directory, in subdirectories too,
+  and prints each file's section, headed by its absolute path, in the format
+  a single-file `diff` prints for it (text, `--sql`, or `--json`), then a
+  summary line.
+- Files run in load order: enum type files first, then table files, each kind
+  in path order. A file pg-sprite does not admit as a desired file, such as a
+  seed file of `INSERT`s, has kind `unsupported`, comes last, and has its
+  refusal as its section; the other files are still diffed.
+- `--exclude GLOB` leaves out each file or directory whose path relative to
+  the directory matches the glob (`path.Match` syntax, `/`-separated), so
+  `--exclude seeds` leaves out everything under `schema/seeds`. Repeat it or
+  comma-separate for several. Without it, pass the subdirectory you want
+  checked, such as `--desired schema/tables`.
+- The exit code is the worst file's: 1 when any file failed (a read or
+  database error, or input that is not SQL), else 2 when any file was
+  refused (a refused admission or a plan with a refused statement), else 0,
+  with or without changes. A pool that cannot connect stops the run with
+  exit 1. A directory with no `.sql` file left to check is an error.
+- `--json` prints one document: `format_version` (this document's version,
+  `1`), `directory`, `files` in load order, and `summary` with the counts
+  `files`, `changes`, `no_changes`, `refused`, and `errors`. Each `files`
+  entry has `path`, `kind` (`enum_type`, `table`, or `unsupported`),
+  `outcome` (`changes`, `no_changes`, `refused`, or `error`), and either
+  `result`, the document `diff --json` prints for that file alone (a plan
+  report or a refusal verdict), or `error`, the message of a file that
+  failed.
+
+`migrate --desired` still takes one file.
+
 ### Apply the file
 
 ```console
