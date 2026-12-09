@@ -232,7 +232,7 @@ func findDesiredFiles(root string, exclude []string) ([]string, error) {
 		}
 	}
 	if len(paths) == 0 {
-		return nil, fmt.Errorf("desired directory %s holds no .sql file to diff", root)
+		return nil, fmt.Errorf("desired directory %s holds no .sql file to check", root)
 	}
 	return paths, nil
 }
