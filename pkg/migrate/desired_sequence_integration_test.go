@@ -79,9 +79,13 @@ func TestRunDesiredSequenceCreatesAMissingSequence(t *testing.T) {
 // unlogged, is refused for the direct operator, naming what differs. A live
 // sequence a column owns is refused by design, naming the column whose
 // table's file declares it, and a name a table holds is a capability
-// boundary. No run touches the live relation.
+// boundary. No run touches the live relation. A server older than
+// unlogged sequences refuses to create one, so it has none to refuse.
 func TestRunDesiredSequenceRefusesWhatItCannotConverge(t *testing.T) {
 	pool := enumPool(t)
+	var version int
+	require.NoError(t, pool.QueryRow(t.Context(), "SELECT current_setting('server_version_num')::int").Scan(&version))
+	const unloggedSequencesSince = 150000
 	tests := []struct {
 		name    string
 		fixture string
@@ -89,30 +93,37 @@ func TestRunDesiredSequenceRefusesWhatItCannotConverge(t *testing.T) {
 		detail  string
 		class   verdict.Class
 		owner   verdict.Owner
+		// since is the server_version_num the fixture needs; 0 is any.
+		since int
 	}{
 		{"parameters differ", `CREATE SEQUENCE %s.counter START 5 CACHE 10`,
 			`CREATE SEQUENCE counter START 5;`,
-			"cache 10 (file: 1)", verdict.ClassNoOnlineSafetyProblem, verdict.OwnerDirectOperator},
+			"cache 10 (file: 1)", verdict.ClassNoOnlineSafetyProblem, verdict.OwnerDirectOperator, 0},
 		{"the live sequence is unlogged", `CREATE UNLOGGED SEQUENCE %s.counter`,
 			`CREATE SEQUENCE counter;`,
-			"is unlogged and its file declares a logged sequence", verdict.ClassNoOnlineSafetyProblem, verdict.OwnerDirectOperator},
+			"is unlogged and its file declares a logged sequence", verdict.ClassNoOnlineSafetyProblem, verdict.OwnerDirectOperator,
+			unloggedSequencesSince},
 		{"a serial column owns it", `CREATE TABLE %s.t (id serial)`,
 			`CREATE SEQUENCE t_id_seq AS integer;`,
-			".t.id, so that table's file declares it", verdict.ClassByDesign, ""},
+			".t.id, so that table's file declares it", verdict.ClassByDesign, "", 0},
 		{"an identity column owns it", `CREATE TABLE %s.t (id bigint GENERATED ALWAYS AS IDENTITY)`,
 			`CREATE SEQUENCE t_id_seq;`,
-			".t.id, so that table's file declares it", verdict.ClassByDesign, ""},
+			".t.id, so that table's file declares it", verdict.ClassByDesign, "", 0},
 		{"OWNED BY attaches it", `CREATE TABLE %[1]s.t (id bigint); CREATE SEQUENCE %[1]s.counter OWNED BY %[1]s.t.id`,
 			`CREATE SEQUENCE counter;`,
-			".t.id, so that table's file declares it", verdict.ClassByDesign, ""},
+			".t.id, so that table's file declares it", verdict.ClassByDesign, "", 0},
 		{"a table holds the name", `CREATE TABLE %s.counter (id int)`,
 			`CREATE SEQUENCE counter;`,
-			"is a relation that is not a sequence", verdict.ClassCapabilityBoundary, ""},
+			"is a relation that is not a sequence", verdict.ClassCapabilityBoundary, "", 0},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			schema := testutil.NewSchema(t, pool)
 			_, err := pool.Exec(t.Context(), fmt.Sprintf(tt.fixture, schema))
+			if version < tt.since {
+				require.Error(t, err, "a server older than %d refuses the fixture", tt.since)
+				return
+			}
 			require.NoError(t, err)
 			desired := parseSequence(t, tt.file)
 
