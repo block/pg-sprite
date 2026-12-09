@@ -290,6 +290,12 @@ func (o Options) retry() executor.RetryPolicy {
 // Options.AllowDestructive names its table; an acknowledged run's verdict
 // carries AllowedDestructive.
 //
+// A statement statement.ParseOneRemovingComments removed comments from runs
+// as the statement without them, and every verdict Run returns for it
+// carries CommentsRemoved. A commented statement from statement.ParseOne
+// keeps its comments, and Run returns statement.ErrCommentLoss, with a zero
+// verdict, where it would reprint the statement.
+//
 // The plain DROP INDEX of an invalid index of a partitioned table, the
 // leftover of an unfinished partitioned index build, runs as the proven
 // drop of that leftover ([RunsUnfinishedPartitionedIndexDrop]): under the
@@ -323,7 +329,11 @@ func (o Options) retry() executor.RetryPolicy {
 func Run(ctx context.Context, pool *pgxpool.Pool, st statement.Statement, opts Options) (v verdict.Verdict, err error) {
 	opts.startProgress(1)
 	defer func() { opts.finishProgress(v.Outcome, err) }()
-	return run(ctx, pool, st, opts, 1, nil, nil, nil, nil)
+	v, err = run(ctx, pool, st, opts, 1, nil, nil, nil, nil)
+	if v.Outcome != "" {
+		v.CommentsRemoved = st.CommentsRemoved()
+	}
+	return v, err
 }
 
 // run is Run for a statement that may be a diff-planned index adoption,

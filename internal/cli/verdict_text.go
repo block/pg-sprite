@@ -35,6 +35,9 @@ func writeVerdictText(out io.Writer, pal palette, v verdict.Verdict) error {
 	if v.Statement != "" {
 		fmt.Fprintf(&b, "\n  %s %s", pal.bold("statement:"), v.Statement)
 	}
+	if v.CommentsRemoved {
+		fmt.Fprintf(&b, "\n  %s  the submitted statement's comments were removed before it was planned", pal.bold("comments:"))
+	}
 	if v.Attempts > 0 {
 		fmt.Fprintf(&b, "\n  %s  %d", pal.bold("attempts:"), v.Attempts)
 	}

@@ -38,7 +38,7 @@ func (c *MigrateCmd) runCreatePartitionDryRun(ctx context.Context, out io.Writer
 		return err
 	}
 	if refused {
-		return c.emit(out, v)
+		return c.emitAlter(out, st, v)
 	}
 	facts, err := migrate.LiveFacts(ctx, pool, attach)
 	if err != nil {
@@ -57,6 +57,7 @@ func (c *MigrateCmd) runCreatePartitionDryRun(ctx context.Context, out io.Writer
 		"route", string(classified.Route), "disposition", string(routed.Disposition))
 
 	report := plan.NewReport(plan.SourceAlter)
+	report.CommentsRemoved = st.CommentsRemoved()
 	report.Schema = facts.Schema
 	report.Table = facts.Table
 	report.TableExists = facts.TableExists
@@ -75,7 +76,7 @@ func (c *MigrateCmd) runCreatePartitionDryRun(ctx context.Context, out io.Writer
 		// The planner does not read the parent's kind, so a parent that is
 		// not partitioned is refused here, as the run refuses it.
 		if v, refused := migrate.RefuseCreatePartitionParent(st, attach, facts.Target.Partitioned()); refused {
-			return c.emit(out, v)
+			return c.emitAlter(out, st, v)
 		}
 		if err := plan.RouteOnlineCreatePartition(&report); err != nil {
 			return err

@@ -966,7 +966,7 @@ func TestDiscloseGreenfieldExecutionRequiresAbsentTable(t *testing.T) {
 }
 
 // The JSON shape is the adapter-facing contract: exact keys, exact
-// omissions. A consumer pins format_version 56 against this test.
+// omissions. A consumer pins format_version 57 against this test.
 func TestReportJSONShape(t *testing.T) {
 	exists := true
 	r := plan.Report{
@@ -1047,7 +1047,7 @@ func TestReportJSONShape(t *testing.T) {
 	raw, err := json.Marshal(r)
 	require.NoError(t, err)
 	assert.JSONEq(t, fmt.Sprintf(`{
-		"format_version": 56,
+		"format_version": 57,
 		"source": "diff",
 		"schema": "public",
 		"table": "t",
@@ -1128,7 +1128,7 @@ func TestReportJSONOmitsUnsetOptionalFields(t *testing.T) {
 	raw, err := json.Marshal(r)
 	require.NoError(t, err)
 	assert.JSONEq(t, `{
-		"format_version": 56,
+		"format_version": 57,
 		"source": "alter",
 		"disposition": "execute",
 		"fingerprint": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
@@ -1174,7 +1174,7 @@ func TestResumeStoppedRunPlansTheResume(t *testing.T) {
 	raw, err := json.Marshal(r)
 	require.NoError(t, err)
 	assert.JSONEq(t, fmt.Sprintf(`{
-		"format_version": 56,
+		"format_version": 57,
 		"source": "alter",
 		"schema": "app",
 		"table": "orders",
@@ -1224,6 +1224,34 @@ func TestAcceptsDefaultWriteWindowIsExplanatory(t *testing.T) {
 	var fields map[string]json.RawMessage
 	require.NoError(t, json.Unmarshal(raw, &fields))
 	assert.JSONEq(t, "true", string(fields["accepts_default_write_window"]))
+}
+
+// A plan whose submitted statement's comments were removed carries
+// comments_removed, and one without leaves it out. The plan's statements are
+// the deparser's rendering, which carries no comment either way, so the
+// fingerprint is the uncommented statement's whatever the field says.
+func TestCommentsRemovedIsExplanatory(t *testing.T) {
+	r := plan.NewReport(plan.SourceAlter)
+	r.Disposition = router.DispositionExecute
+	r.Statements = []plan.Statement{{
+		SQL:         "ALTER TABLE public.t ADD COLUMN note text",
+		Route:       planner.RouteNative,
+		Backend:     router.BackendNative,
+		Disposition: router.DispositionExecute,
+		Decisions:   []planner.Decision{},
+	}}
+	uncommented := r.ComputeFingerprint()
+	raw, err := json.Marshal(r)
+	require.NoError(t, err)
+	assert.NotContains(t, string(raw), "comments_removed")
+
+	r.CommentsRemoved = true
+	assert.Equal(t, uncommented, r.ComputeFingerprint())
+	raw, err = json.Marshal(r)
+	require.NoError(t, err)
+	var fields map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal(raw, &fields))
+	assert.JSONEq(t, "true", string(fields["comments_removed"]))
 }
 
 // A run stopped after its swap committed has put the statement's shape
@@ -1351,7 +1379,7 @@ func TestReportJSONAdvisoriesShape(t *testing.T) {
 	raw, err := json.Marshal(r)
 	require.NoError(t, err)
 	assert.JSONEq(t, `{
-		"format_version": 56,
+		"format_version": 57,
 		"source": "diff",
 		"schema": "public",
 		"table": "t",
