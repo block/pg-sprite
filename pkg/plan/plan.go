@@ -142,7 +142,9 @@ import (
 // Version 56 added the no-online-form planner reason, which a refused drop
 // of a partitioned table's index carries in place of safer-idiom or
 // online-idiom, since PostgreSQL has no concurrent drop for that index.
-const FormatVersion = 56
+// Version 57 added the create-sequence kind and the report-level sequence
+// field, which a diff plan for a desired sequence file carries.
+const FormatVersion = 57
 
 // Source identifies which front door derived the plan.
 type Source string
@@ -443,6 +445,10 @@ type Report struct {
 	// TYPE ... ADD VALUE, which name the type themselves, so it is not part
 	// of the fingerprint.
 	Type string `json:"type,omitempty"`
+	// Sequence is the target sequence of a diff-source plan for a desired
+	// sequence file; empty for every other plan. Its one statement names
+	// the sequence itself, so it is not part of the fingerprint.
+	Sequence string `json:"sequence,omitempty"`
 	// ServerVersion is the PostgreSQL server_version the plan was derived
 	// against. Classification is version-sensitive, so a stored or
 	// forwarded report names the server whose rules produced it; empty

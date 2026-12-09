@@ -2,8 +2,9 @@ package schemadiff
 
 import "fmt"
 
-// UnsupportedCause names why [Diff], [IntrospectEnumType], or [DiffEnumType]
-// refused to converge live onto desired. Every ErrUnsupportedChange they
+// UnsupportedCause names why [Diff], [IntrospectEnumType], [DiffEnumType],
+// [IntrospectSequence], or [DiffSequence] refused to converge live onto
+// desired. Every ErrUnsupportedChange they
 // return is an *UnsupportedChangeError carrying one of [UnsupportedCauses],
 // so a caller classifies the refusal by its cause and never by its message.
 type UnsupportedCause string
@@ -86,10 +87,20 @@ const (
 	// dropped before the new one is built, leaving the key without a
 	// unique rule while it builds.
 	CauseMovedUniqueRule UnsupportedCause = "moved-unique-rule"
+	// CauseSequenceMissing is IntrospectSequence's report that the sequence
+	// a desired sequence file declares does not exist in the schema. A plan
+	// for the file creates the sequence in its place (CreateSequence).
+	CauseSequenceMissing UnsupportedCause = "sequence-missing"
+	// CauseSequenceKind refuses when the name a desired sequence file
+	// declares holds a relation that is not a sequence.
+	CauseSequenceKind UnsupportedCause = "sequence-kind"
+	// CauseSequenceChanged refuses when the live sequence holds parameters
+	// other than the ones its desired file declares.
+	CauseSequenceChanged UnsupportedCause = "sequence-changed"
 )
 
 // UnsupportedCauses is the closed set of causes [Diff], [IntrospectEnumType],
-// and [DiffEnumType] refuse with.
+// [DiffEnumType], [IntrospectSequence], and [DiffSequence] refuse with.
 func UnsupportedCauses() []UnsupportedCause {
 	return []UnsupportedCause{
 		CauseRowSecurity,
@@ -114,6 +125,9 @@ func UnsupportedCauses() []UnsupportedCause {
 		CauseReferencedIndex,
 		CauseRenamedIndexName,
 		CauseMovedUniqueRule,
+		CauseSequenceMissing,
+		CauseSequenceKind,
+		CauseSequenceChanged,
 	}
 }
 
