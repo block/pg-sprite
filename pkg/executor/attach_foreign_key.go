@@ -200,6 +200,13 @@ func resolveParentFKReference(ctx context.Context, tx briefTx, pfk parentForeign
 		ref, err = resolveFKReference(ctx, q, pfk.spec, table.relkind == "r")
 		return err
 	})
+	if errors.Is(err, ErrPartitionedForeignKeyReferencedTable) && table.relkind != "r" {
+		// The same key is given to a plain table to attach, so the cause is
+		// the table to attach being partitioned, not the referenced table.
+		return fkReference{}, fmt.Errorf("give %s the foreign key %s: the table to attach is itself partitioned "+
+			"and is given a foreign key only to a plain table; attach a plain table, or run the blocking "+
+			"ATTACH PARTITION as submitted: %w", qualifiedName(table.schema, table.name), pfk.spec.name, err)
+	}
 	if err != nil {
 		return fkReference{}, err
 	}
