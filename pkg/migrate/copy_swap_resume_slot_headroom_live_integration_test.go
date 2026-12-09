@@ -95,7 +95,9 @@ func TestRunCopySwapResumeWithEverySlotInUseReusesItsOwnSlot(t *testing.T) {
 	assert.True(t, target.DecodesWAL())
 
 	resume := f.options()
-	dryRun, refused, err := migrate.AdmitCopySwapPreflight(t.Context(), f.pool, st, schema, table, router.Statement{}, resume)
+	read, err := migrate.ReadStoppedRun(t.Context(), f.pool, schema, table)
+	require.NoError(t, err)
+	dryRun, refused, err := migrate.AdmitCopySwapPreflight(t.Context(), f.pool, st, read, router.Statement{}, resume)
 	require.NoError(t, err)
 	assert.False(t, refused, "the dry run's preflight measures the held slot too: %s: %s", dryRun.Reason, dryRun.Detail)
 

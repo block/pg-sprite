@@ -9,6 +9,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/block/pg-sprite/internal/testutil"
 	"github.com/block/pg-sprite/pkg/dbconn"
 	"github.com/block/pg-sprite/pkg/preflight"
 	"github.com/block/pg-sprite/pkg/statement"
@@ -82,8 +83,8 @@ func (f attachProofFixture) tableExists(t *testing.T, table string) bool {
 func (f attachProofFixture) partitionCatalog(t *testing.T, table string) []string {
 	t.Helper()
 	rows, err := f.pool.Query(t.Context(), `
-		SELECT format('table relkind=%s persistence=%s am=%s options=%s rls=%s partition=%s',
-		              c.relkind, c.relpersistence, c.relam, c.reloptions, c.relrowsecurity, c.relispartition)
+		SELECT format('table relkind=%s persistence=%s am=%s tablespace=%s options=%s rls=%s partition=%s',
+		              c.relkind, c.relpersistence, c.relam, c.reltablespace, c.reloptions, c.relrowsecurity, c.relispartition)
 		  FROM pg_class c WHERE c.oid = $1::regclass
 		UNION ALL
 		SELECT format('column %s %s collation=%s notnull=%s identity=%s generated=%s storage=%s compression=%s local=%s inherited=%s default=%s',
@@ -101,12 +102,13 @@ func (f attachProofFixture) partitionCatalog(t *testing.T, table string) []strin
 		  LEFT JOIN pg_constraint p ON p.oid = k.conparentid
 		 WHERE k.conrelid = $1::regclass
 		UNION ALL
-		SELECT format('index %s unique=%s primary=%s valid=%s method=%s',
-		              pi.relname, x.indisunique, x.indisprimary, x.indisvalid,
+		SELECT format('index %s unique=%s primary=%s valid=%s tablespace=%s method=%s',
+		              pi.relname, x.indisunique, x.indisprimary, x.indisvalid, ci.reltablespace,
 		              split_part(pg_get_indexdef(x.indexrelid), ' USING ', 2))
 		  FROM pg_index x
 		  JOIN pg_inherits h ON h.inhrelid = x.indexrelid
 		  JOIN pg_class pi ON pi.oid = h.inhparent
+		  JOIN pg_class ci ON ci.oid = x.indexrelid
 		 WHERE x.indrelid = $1::regclass
 		UNION ALL
 		SELECT 'unattached index ' || x.indexrelid::regclass
@@ -164,6 +166,139 @@ func TestCreatePartitionOnlineMakesThePartitionThePlainStatementMakes(t *testing
 		assert.False(t, again.Attached)
 		assert.Equal(t, []AttachPartitionStep{{Kind: AttachPartitionStepTable, Name: "events_2027", Action: "found"}}, again.Steps)
 	})
+}
+
+// A partitioned parent that records a tablespace gives every partition
+// CREATE TABLE ... PARTITION OF makes that tablespace, not
+// default_tablespace. The online create puts its table there too, so the
+// partition it makes lands on the parent's volume, its key's index in the
+// default tablespace as the plain statement leaves it.
+func TestCreatePartitionOnlinePutsThePartitionInTheParentsTablespace(t *testing.T) {
+	testutil.SkipOnSharedServer(t, "creates a tablespace directory on the server's filesystem")
+	withAttachProofServer(t, func(t *testing.T, newFixture func(t *testing.T) attachProofFixture) {
+		f := newFixture(t)
+		tablespace := testutil.NewTablespace(t, f.pool, f.schema)
+		f.exec(t, `
+			CREATE TABLE %[1]s.events (
+				id bigint NOT NULL,
+				day date NOT NULL,
+				PRIMARY KEY (id, day)
+			) PARTITION BY RANGE (day) TABLESPACE `+tablespace)
+
+		rep, err := f.createOnline(t, createEvents2027Online)
+		require.NoError(t, err)
+		require.True(t, rep.Attached)
+
+		// The control: the plain statement on a second partition.
+		f.exec(t, `CREATE TABLE %[1]s.events_2028 PARTITION OF %[1]s.events
+			FOR VALUES FROM ('2028-01-01') TO ('2029-01-01')`)
+		assert.Equal(t, tablespace, f.tablespaceOf(t, "events_2028"))
+		assert.Equal(t, tablespace, f.tablespaceOf(t, "events_2027"))
+		assert.Equal(t, f.partitionCatalog(t, "events_2028"), f.partitionCatalog(t, "events_2027"))
+	})
+}
+
+// A standalone table an earlier run left in the default tablespace is
+// attached where it is: only a table the run creates takes the parent's
+// tablespace, and a resume attaches the empty table it finds as it is.
+func TestCreatePartitionOnlineResumeKeepsTheTablespaceOfAStandaloneTable(t *testing.T) {
+	testutil.SkipOnSharedServer(t, "creates a tablespace directory on the server's filesystem")
+	withAttachProofServer(t, func(t *testing.T, newFixture func(t *testing.T) attachProofFixture) {
+		f := newFixture(t)
+		tablespace := testutil.NewTablespace(t, f.pool, f.schema)
+		f.exec(t, `
+			CREATE TABLE %[1]s.events (
+				id bigint NOT NULL,
+				day date NOT NULL,
+				PRIMARY KEY (id, day)
+			) PARTITION BY RANGE (day) TABLESPACE `+tablespace)
+		f.exec(t, `
+			CREATE TABLE %[1]s.events_2027 (
+				LIKE %[1]s.events INCLUDING DEFAULTS INCLUDING CONSTRAINTS
+			)`)
+
+		rep, err := f.createOnline(t, createEvents2027Online)
+		require.NoError(t, err)
+		require.True(t, rep.Attached)
+		assert.Equal(t, AttachPartitionStep{Kind: AttachPartitionStepTable, Name: "events_2027", Action: "found"}, rep.Steps[0])
+		assert.Equal(t, "<default>", f.tablespaceOf(t, "events_2027"))
+	})
+}
+
+// On PostgreSQL 17 and later a partitioned parent may record a table access
+// method, and CREATE TABLE ... PARTITION OF gives each partition it makes
+// that method, not default_table_access_method. The online create gives its
+// table the parent's method too. The method is a copy of heap under its own
+// name, since heap is the only table access method the server ships. The
+// name has a capital letter, so the USING clause the create builds must
+// quote it. Only a superuser may create an access method.
+func TestCreatePartitionOnlineGivesThePartitionTheParentsAccessMethod(t *testing.T) {
+	withAttachProofServer(t, func(t *testing.T, newFixture func(t *testing.T) attachProofFixture) {
+		f := newFixture(t)
+		var major int
+		var superuser bool
+		require.NoError(t, f.pool.QueryRow(t.Context(), `
+			SELECT current_setting('server_version_num')::int / 10000,
+			       current_setting('is_superuser') = 'on'`).Scan(&major, &superuser))
+		if major < 17 {
+			t.Skip("a partitioned table records an access method from PostgreSQL 17")
+		}
+		if !superuser {
+			t.Skip("CREATE ACCESS METHOD needs a superuser")
+		}
+		method := f.schema + "_Heap"
+		quoted := pgx.Identifier{method}.Sanitize()
+		_, err := f.pool.Exec(t.Context(), "CREATE ACCESS METHOD "+quoted+" TYPE TABLE HANDLER heap_tableam_handler")
+		require.NoError(t, err)
+		t.Cleanup(func() {
+			ctx := context.WithoutCancel(t.Context())
+			_, err := f.pool.Exec(ctx, "DROP SCHEMA "+pgx.Identifier{f.schema}.Sanitize()+" CASCADE")
+			assert.NoError(t, err)
+			_, err = f.pool.Exec(ctx, "DROP ACCESS METHOD "+quoted)
+			assert.NoError(t, err)
+		})
+		f.exec(t, `
+			CREATE TABLE %[1]s.events (
+				id bigint NOT NULL,
+				day date NOT NULL
+			) PARTITION BY RANGE (day) USING `+quoted)
+
+		rep, err := f.createOnline(t, createEvents2027Online)
+		require.NoError(t, err)
+		require.True(t, rep.Attached)
+
+		// The control: the plain statement on a second partition.
+		f.exec(t, `CREATE TABLE %[1]s.events_2028 PARTITION OF %[1]s.events
+			FOR VALUES FROM ('2028-01-01') TO ('2029-01-01')`)
+		assert.Equal(t, method, f.accessMethodOf(t, "events_2028"))
+		assert.Equal(t, method, f.accessMethodOf(t, "events_2027"))
+	})
+}
+
+// tablespaceOf names the tablespace the table in the fixture's schema is
+// stored in, or <default>.
+func (f attachProofFixture) tablespaceOf(t *testing.T, table string) string {
+	t.Helper()
+	var tablespace string
+	require.NoError(t, f.pool.QueryRow(t.Context(), `
+		SELECT COALESCE(t.spcname, '<default>')
+		  FROM pg_class c
+		  LEFT JOIN pg_tablespace t ON t.oid = c.reltablespace
+		 WHERE c.oid = $1::regclass`, pgx.Identifier{f.schema, table}.Sanitize()).Scan(&tablespace))
+	return tablespace
+}
+
+// accessMethodOf names the table access method of the table in the
+// fixture's schema.
+func (f attachProofFixture) accessMethodOf(t *testing.T, table string) string {
+	t.Helper()
+	var method string
+	require.NoError(t, f.pool.QueryRow(t.Context(), `
+		SELECT a.amname
+		  FROM pg_class c
+		  JOIN pg_am a ON a.oid = c.relam
+		 WHERE c.oid = $1::regclass`, pgx.Identifier{f.schema, table}.Sanitize()).Scan(&method))
+	return method
 }
 
 // An unqualified name creates the table in the parent's schema, where the
