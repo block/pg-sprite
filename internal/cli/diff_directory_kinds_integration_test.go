@@ -34,7 +34,8 @@ func directoryDiffFixture(t *testing.T) (string, string, *pgxpool.Pool) {
 func runDirectoryDiff(t *testing.T, url, schema, root string, foreignKeySchemas ...string) (directoryReportForTest, int) {
 	t.Helper()
 	diff := &DiffCmd{
-		DBFlags:          DBFlags{URL: url, LockTimeout: 3 * time.Second, StatementTimeout: 30 * time.Second},
+		URL:              url,
+		SessionFlags:     SessionFlags{LockTimeout: 3 * time.Second, StatementTimeout: 30 * time.Second},
 		Desired:          root,
 		Schema:           schema,
 		ForeignKeySchema: foreignKeySchemas,

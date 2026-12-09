@@ -38,6 +38,10 @@ const (
 type Config struct {
 	// URL is a libpq connection string or URL (postgres://...).
 	URL string
+	// Database, when set, names the database every connection opens in place
+	// of the one URL names, with every other setting of URL kept as given.
+	// Empty keeps URL's database.
+	Database string
 	// LockTimeout is applied as the session lock_timeout on every connection.
 	// Zero means DefaultLockTimeout; any other value must be at least one
 	// millisecond and at most 2147483647ms, or the connection is refused with
@@ -391,6 +395,9 @@ func buildPoolConfig(cfg Config) (*pgxpool.Config, error) {
 	pc, err := pgxpool.ParseConfig(cfg.URL)
 	if err != nil {
 		return nil, fmt.Errorf("parse connection config: %w", err)
+	}
+	if cfg.Database != "" {
+		pc.ConnConfig.Database = cfg.Database
 	}
 
 	lockTimeout, stmtTimeout := resolveTimeouts(cfg)

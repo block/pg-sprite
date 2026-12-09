@@ -72,7 +72,7 @@ CREATE TABLE %[1]s.documents () INHERITS (%[1]s.events);`,
 				}
 
 				var out strings.Builder
-				diff := &DiffCmd{DBFlags: DBFlags{URL: url}, Schema: schema, Desired: cmd.Desired, JSON: true}
+				diff := &DiffCmd{URL: url, Schema: schema, Desired: cmd.Desired, JSON: true}
 				err = diff.run(t.Context(), &out)
 				assertRefused(t, out.String(), err)
 

@@ -197,8 +197,23 @@ func refuseDuplicateDeclarations(entries []desiredEntry) error {
 // clean pass, and so is an exclude pattern that matches nothing, which is a
 // typo or a pattern a rename left stale.
 func findDesiredFiles(root string, exclude []string) ([]string, error) {
-	var paths []string
 	matched := make([]bool, len(exclude))
+	paths, err := walkDesiredFiles(root, exclude, matched)
+	if err != nil {
+		return nil, err
+	}
+	if err := refuseUnmatchedExcludes(exclude, matched, root); err != nil {
+		return nil, err
+	}
+	return paths, nil
+}
+
+// walkDesiredFiles is findDesiredFiles without the check that every exclude
+// pattern matched: it marks in matched each pattern that matched a path
+// under root, so a run over two directories can require each pattern to
+// match in either of them.
+func walkDesiredFiles(root string, exclude []string, matched []bool) ([]string, error) {
+	var paths []string
 	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
@@ -225,16 +240,22 @@ func findDesiredFiles(root string, exclude []string) ([]string, error) {
 	if err != nil {
 		return nil, fmt.Errorf("read desired directory %s: %w", root, err)
 	}
-	for i, pattern := range exclude {
-		if !matched[i] {
-			return nil, fmt.Errorf("--exclude %q matched no file or directory under %s; "+
-				"a pattern matches the whole path relative to the directory, and * does not cross /", pattern, root)
-		}
-	}
 	if len(paths) == 0 {
 		return nil, fmt.Errorf("desired directory %s holds no .sql file to check", root)
 	}
 	return paths, nil
+}
+
+// refuseUnmatchedExcludes fails a run with an exclude pattern that matched
+// nothing under any of its directories.
+func refuseUnmatchedExcludes(exclude []string, matched []bool, roots ...string) error {
+	for i, pattern := range exclude {
+		if !matched[i] {
+			return fmt.Errorf("--exclude %q matched no file or directory under %s; "+
+				"a pattern matches the whole path relative to the directory, and * does not cross /", pattern, strings.Join(roots, " or "))
+		}
+	}
+	return nil
 }
 
 // excluded reports whether rel, a slash-separated path relative to the

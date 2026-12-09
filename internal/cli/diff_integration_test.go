@@ -29,8 +29,8 @@ func newDiffCmd(t *testing.T, url, schema, desiredSQL string) *DiffCmd {
 	path := filepath.Join(t.TempDir(), "schema.sql")
 	require.NoError(t, os.WriteFile(path, []byte(desiredSQL), 0o600))
 	return &DiffCmd{
-		DBFlags: DBFlags{
-			URL:              url,
+		URL: url,
+		SessionFlags: SessionFlags{
 			LockTimeout:      3 * time.Second,
 			StatementTimeout: 30 * time.Second,
 		},

@@ -1,0 +1,193 @@
+//go:build integration
+
+package cli
+
+import (
+	"context"
+	"encoding/json"
+	"net/url"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/block/pg-sprite/internal/testutil"
+	"github.com/block/pg-sprite/pkg/dbconn"
+	"github.com/block/pg-sprite/pkg/plan"
+	"github.com/block/pg-sprite/pkg/verdict"
+)
+
+// betweenDirectoriesSource is the schema a --source-dir run loads: an enum
+// type, a table whose foreign key names a table whose path sorts after its
+// own, that table, and an audit table no target file declares.
+var betweenDirectoriesSource = map[string]string{
+	"types/status.sql": "CREATE TYPE status AS ENUM ('new', 'shipped');\n",
+	"tables/accounts.sql": `CREATE TABLE accounts (
+    id bigint PRIMARY KEY,
+    user_id bigint NOT NULL REFERENCES users (id),
+    status status NOT NULL
+);
+`,
+	"tables/users.sql": `CREATE TABLE users (
+    id bigint PRIMARY KEY,
+    email text NOT NULL
+);
+`,
+	"tables/audit.sql": `CREATE TABLE audit (
+    id bigint PRIMARY KEY
+);
+`,
+}
+
+// betweenDirectoriesTarget is what the run plans toward: the type gains the
+// label 'paid', accounts is unchanged, users gains a column, and audit has
+// no file.
+var betweenDirectoriesTarget = map[string]string{
+	"types/status.sql": "CREATE TYPE status AS ENUM ('new', 'paid', 'shipped');\n",
+	"tables/accounts.sql": `CREATE TABLE accounts (
+    id bigint PRIMARY KEY,
+    user_id bigint NOT NULL REFERENCES users (id),
+    status status NOT NULL
+);
+`,
+	"tables/users.sql": `CREATE TABLE users (
+    id bigint PRIMARY KEY,
+    email text NOT NULL,
+    name text
+);
+`,
+}
+
+// scratchDatabases lists the databases on the server whose names a
+// --source-dir run gives its scratch databases.
+func scratchDatabases(t *testing.T, pool *pgxpool.Pool) []string {
+	t.Helper()
+	rows, err := pool.Query(t.Context(), "SELECT datname FROM pg_catalog.pg_database WHERE starts_with(datname, $1) ORDER BY datname", scratchDatabasePrefix)
+	require.NoError(t, err)
+	var names []string
+	for rows.Next() {
+		var name string
+		require.NoError(t, rows.Scan(&name))
+		names = append(names, name)
+	}
+	require.NoError(t, rows.Err())
+	return names
+}
+
+// Two directories of schema files are diffed without a database that holds
+// either: the source schema is loaded into a scratch database on the
+// --scratch-url server, the foreign key to a table loaded later included, and
+// each target file is planned against it as a --desired directory run plans
+// against a live database. The table only the source declares is named,
+// with no drop planned for it, and the scratch database is gone when the
+// run ends, in both the JSON and the text format.
+func TestDiffSourceDirPlansTheTargetAgainstTheSourceOnAScratchDatabase(t *testing.T) {
+	scratchURL := testutil.StartPostgres(t)
+	admin, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: scratchURL})
+	require.NoError(t, err)
+	t.Cleanup(admin.Close)
+	before := scratchDatabases(t, admin)
+
+	source := writeDesiredTree(t, betweenDirectoriesSource)
+	target := writeDesiredTree(t, betweenDirectoriesTarget)
+	diff := &DiffCmd{SourceDir: source, TargetDir: target, ScratchURL: scratchURL, Schema: "public", JSON: true}
+
+	var out strings.Builder
+	err = diff.run(t.Context(), &out)
+	require.NoError(t, err, out.String())
+
+	var report struct {
+		directoryReportForTest
+		SourceDirectory string   `json:"source_directory"`
+		SourceOnly      []string `json:"source_only"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(out.String()), &report), out.String())
+	assert.Equal(t, target, report.Directory)
+	assert.Equal(t, source, report.SourceDirectory)
+	assert.Equal(t, []string{"table audit"}, report.SourceOnly)
+	assert.Equal(t, desiredTally{Files: 3, Changes: 2, NoChanges: 1}, report.Summary)
+	require.Len(t, report.Files, 3)
+	assert.Equal(t, filepath.Join(target, "types", "status.sql"), report.Files[0].Path)
+	assert.Equal(t, filepath.Join(target, "tables", "accounts.sql"), report.Files[1].Path)
+	assert.Equal(t, filepath.Join(target, "tables", "users.sql"), report.Files[2].Path)
+	for _, f := range report.Files {
+		assert.Empty(t, f.Error, f.Path)
+	}
+
+	var typePlan, accountsPlan, usersPlan plan.Report
+	require.NoError(t, json.Unmarshal(report.Files[0].Result, &typePlan))
+	require.Len(t, typePlan.Statements, 1)
+	assert.Equal(t, "ALTER TYPE public.status ADD VALUE 'paid' BEFORE 'shipped'", typePlan.Statements[0].SQL)
+	require.NoError(t, json.Unmarshal(report.Files[1].Result, &accountsPlan))
+	assert.Empty(t, accountsPlan.Statements)
+	require.NoError(t, json.Unmarshal(report.Files[2].Result, &usersPlan))
+	require.Len(t, usersPlan.Statements, 1)
+	assert.Equal(t, "ALTER TABLE public.users ADD COLUMN name text", usersPlan.Statements[0].SQL)
+
+	assert.Equal(t, before, scratchDatabases(t, admin), "the run drops the scratch database it created")
+
+	diff.JSON = false
+	out.Reset()
+	require.NoError(t, diff.run(t.Context(), &out))
+	text := out.String()
+	assert.True(t, strings.HasPrefix(text, "source directory: "+source+"\n  loaded into a scratch database, which each plan below reads as the live schema\n"), text)
+	assert.Contains(t, text, "source only:\n  table audit: no target file declares it, and diff plans no drop.\n")
+	assert.Contains(t, text, "3 files: 2 with changes, 1 with no changes, 0 refused, 0 errors")
+	assert.Less(t, strings.Index(text, "source only:"), strings.Index(text, "summary:"))
+	assert.Equal(t, before, scratchDatabases(t, admin))
+}
+
+// A target file the plan refuses is refused in its own section, as in a
+// --desired directory run, and the run exits 2 and still drops its scratch
+// database.
+func TestDiffSourceDirRefusesATargetFileAndDropsTheScratchDatabase(t *testing.T) {
+	scratchURL := testutil.StartPostgres(t)
+	admin, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: scratchURL})
+	require.NoError(t, err)
+	t.Cleanup(admin.Close)
+	before := scratchDatabases(t, admin)
+
+	source := writeDesiredTree(t, map[string]string{"users.sql": "CREATE TABLE users (id bigint PRIMARY KEY);\n"})
+	target := writeDesiredTree(t, map[string]string{
+		"users.sql":       "CREATE TABLE users (id bigint PRIMARY KEY);\n",
+		"seeds/users.sql": "INSERT INTO users (id) VALUES (1);\n",
+	})
+	diff := &DiffCmd{SourceDir: source, TargetDir: target, ScratchURL: scratchURL, Schema: "public"}
+	var out strings.Builder
+	err = diff.run(t.Context(), &out)
+	code, _ := exitStatus(err)
+	assert.Equal(t, verdict.ExitCodeRefused, code, out.String())
+	assert.Contains(t, out.String(), "2 files: 0 with changes, 1 with no changes, 1 refused, 0 errors")
+	assert.Equal(t, before, scratchDatabases(t, admin))
+}
+
+// A --scratch-url role that cannot create a database is told what to grant,
+// and the run creates nothing.
+func TestDiffSourceDirExplainsAPlanRoleWithoutCreateDB(t *testing.T) {
+	scratchURL := testutil.StartPostgres(t)
+	admin, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: scratchURL})
+	require.NoError(t, err)
+	t.Cleanup(admin.Close)
+	_, err = admin.Exec(t.Context(), "CREATE ROLE planner_without_createdb LOGIN PASSWORD 'planner' NOCREATEDB")
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_, err := admin.Exec(context.WithoutCancel(t.Context()), "DROP ROLE IF EXISTS planner_without_createdb")
+		assert.NoError(t, err)
+	})
+	u, err := url.Parse(scratchURL)
+	require.NoError(t, err)
+	u.User = url.UserPassword("planner_without_createdb", "planner")
+	before := scratchDatabases(t, admin)
+
+	files := map[string]string{"users.sql": "CREATE TABLE users (id bigint PRIMARY KEY);\n"}
+	diff := &DiffCmd{SourceDir: writeDesiredTree(t, files), TargetDir: writeDesiredTree(t, files), ScratchURL: u.String(), Schema: "public"}
+	var out strings.Builder
+	err = diff.run(t.Context(), &out)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "the --scratch-url role cannot create the scratch database. Grant it CREATEDB")
+	assert.Empty(t, out.String())
+	assert.Equal(t, before, scratchDatabases(t, admin))
+}
