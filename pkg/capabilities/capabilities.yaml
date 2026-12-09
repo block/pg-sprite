@@ -59,9 +59,21 @@ rows:
       diff: refused
     refusal_reason: unsupported-statement
     reason_notes: "Planned but not executed. `diff` shows a changed stored generated expression as one `SET EXPRESSION` statement of kind `set-generated-expression`, refused with `unsupported-statement`, rather than a drop and re-add that would also drop the column's indexes. It recomputes every row under `ACCESS EXCLUSIVE`, and the statement needs PostgreSQL 17 or later. On an older server the statement carries `drop_and_add`, the drop and re-add of the column that changes the expression there, which also drops the column's indexes, and `diff` prints it in place of the `SET EXPRESSION`. An expression whose text the file keeps is not a change, even when the file retypes a column it reads: see the retyping row in [limitations.md](limitations.md#current-limitations)"
-  - id: add-column-with-inline-unique-primary-key-references-check
+  - id: add-column-with-inline-check
     area: "column_changes"
-    operation: "`ADD COLUMN` with inline `UNIQUE`/`PRIMARY KEY`/`REFERENCES`/`CHECK`"
+    operation: "`ADD COLUMN` with inline `CHECK`"
+    tier: "t1"
+    status_mark: "✅"
+    engine_path: "native_safer_sequence"
+    maturity: "ga"
+    online_safety_problem: true
+    front_doors:
+      migrate: supported
+      diff: supported
+    reason_notes: "As written, the check is validated against every row under the `ADD COLUMN`'s `ACCESS EXCLUSIVE` lock. A single-operation `ADD COLUMN` whose inline constraints are plain `CHECK`s runs as the column added alone, then each check `ADD CONSTRAINT ... NOT VALID`, then each `VALIDATE CONSTRAINT` online; the steps commit one at a time. The column step must itself be the metadata-only or fast-default add, or the statement is not split. An unnamed check takes the name PostgreSQL would give it (`<table>_<column>_check` when the expression reads only that column, else `<table>_check`, numbered past names the schema already uses). Rows that break the check fail the `VALIDATE` step with `data-fault`, leaving the column and the `NOT VALID` check, which already enforces every new write. A `NO INHERIT` check, `ADD COLUMN IF NOT EXISTS`, and a statement with another operation are refused with `not-native-safe-rewrite-required`"
+  - id: add-column-with-inline-unique-primary-key-references
+    area: "column_changes"
+    operation: "`ADD COLUMN` with inline `UNIQUE`/`PRIMARY KEY`/`REFERENCES`"
     tier: "t2"
     status_mark: "🟡"
     engine_path: "native_planned_flow"

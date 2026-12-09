@@ -136,6 +136,15 @@ is a smoke tour of the built binary, not a second test suite.
   creates the table as `CREATE TABLE name (LIKE parent INCLUDING ...)` from the parent's catalog
   entry, in the tablespace and with the access method the parent records, then runs that `ATTACH`
   online.
+  A fifth executable-SQL edit is permitted for the safer sequence of a single-command
+  `ALTER TABLE ... ADD COLUMN` whose only inline constraints, beside its `DEFAULT`, `NULL`, and
+  `NOT NULL`, are plain `CHECK`s: `SplitInlineChecks` removes those checks from the parsed column,
+  reprints the `ADD COLUMN` through the deparser, and adds each check after it, its expression node
+  unchanged, as `ALTER TABLE ... ADD CONSTRAINT ... NOT VALID` on the statement's own relation node,
+  followed by one `VALIDATE CONSTRAINT` each. An unnamed check is given the name the server would
+  choose (`defaultConstraintName`, as `AddNotValid` does). It refuses an inline `UNIQUE`,
+  `PRIMARY KEY`, or `REFERENCES`, a `NO INHERIT` or `DEFERRABLE` check, `IF NOT EXISTS`, and any
+  other command beside the `ADD COLUMN`, rather than carry them.
   A separate comparison-only exception permits `RowSecurityChange.CanonicalSQLForNamespace` to erase
   only the validated operation target's schema on a fresh parsed tree. The comparison key
   must already include the canonical namespace and table.

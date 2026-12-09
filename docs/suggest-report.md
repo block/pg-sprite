@@ -104,7 +104,11 @@ and advise again.
 
 ### `add-column-then-constraint`
 
-**Emitted for:** `ADD COLUMN` with an inline UNIQUE / PRIMARY KEY / FOREIGN KEY / CHECK.
+**Emitted for:** `ADD COLUMN` with an inline UNIQUE / PRIMARY KEY / FOREIGN KEY, or with an
+inline CHECK the planner does not split (one marked `NO INHERIT`, or `ADD COLUMN IF NOT EXISTS`).
+A single-operation `ADD COLUMN` whose inline constraints are plain CHECKs gets the constructed
+rewrite instead: the column alone, each check `NOT VALID`, then each `VALIDATE CONSTRAINT`, with
+the caveats of the `NOT VALID` pattern.
 
 The inline constraint builds or validates under the ADD COLUMN's ACCESS EXCLUSIVE lock.
 Add the plain column first, then build the constraint as a separate `ADD CONSTRAINT`
@@ -234,6 +238,7 @@ for PostgreSQL online DDL (background in
 | `ALTER TABLE … ALTER COLUMN … SET NOT NULL` | `ADD CONSTRAINT … CHECK (col IS NOT NULL) NOT VALID` → `VALIDATE CONSTRAINT` → `SET NOT NULL` → `DROP CONSTRAINT` (scaffold) | `separate-transactions`, `validation-scan`, `scaffold-constraint-on-failure` |
 | `ALTER TABLE … ADD PRIMARY KEY` / `ADD UNIQUE` | `CREATE UNIQUE INDEX CONCURRENTLY` → `ADD CONSTRAINT … USING INDEX` | `non-transactional`, `separate-transactions`, `invalid-index-on-failure` |
 | `ALTER TABLE … ADD CHECK` / `ADD FOREIGN KEY` | `ADD CONSTRAINT … NOT VALID` → `VALIDATE CONSTRAINT` | `separate-transactions`, `validation-scan`, `scaffold-constraint-on-failure` |
+| `ALTER TABLE … ADD COLUMN … CHECK (…)` (inline `CHECK`s only) | `ADD COLUMN` without the checks → `ADD CONSTRAINT … CHECK (…) NOT VALID` per check → `VALIDATE CONSTRAINT` per check | `separate-transactions`, `validation-scan`, `scaffold-constraint-on-failure` |
 
 An operation with a constructed rewrite that this table does not cover is a contract
 violation: `pkg/suggest` fails closed rather than emitting caveat-less advice, and a test
