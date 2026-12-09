@@ -85,8 +85,7 @@ func ExecuteSequenceCreate(ctx context.Context, pool *pgxpool.Pool, at preflight
 // change which rows the check reads.
 func confirmSequenceCreated(ctx context.Context, tx pgx.Tx, at preflight.AbsentTarget, params statement.SequenceParams, owner string) error {
 	const q = `
-		SELECT c.relkind OPERATOR(pg_catalog.=) 'S',
-		       c.xmin::pg_catalog.text::pg_catalog.int8 OPERATOR(pg_catalog.=)
+		SELECT c.xmin::pg_catalog.text::pg_catalog.int8 OPERATOR(pg_catalog.=)
 		           (pg_catalog.pg_current_xact_id()::pg_catalog.text::pg_catalog.int8 OPERATOR(pg_catalog.%) 4294967296),
 		       pg_catalog.pg_get_userbyid(c.relowner)::pg_catalog.text,
 		       pg_catalog.format_type(s.seqtypid, NULL),
@@ -97,10 +96,10 @@ func confirmSequenceCreated(ctx context.Context, tx pgx.Tx, at preflight.AbsentT
 		WHERE n.nspname OPERATOR(pg_catalog.=) $1
 		  AND c.relname OPERATOR(pg_catalog.=) $2`
 	qualified := pgx.Identifier{at.Schema(), at.Table()}.Sanitize()
-	var isSequence, created bool
+	var created bool
 	var actualOwner string
 	var actual statement.SequenceParams
-	err := tx.QueryRow(ctx, q, at.Schema(), at.Table()).Scan(&isSequence, &created, &actualOwner,
+	err := tx.QueryRow(ctx, q, at.Schema(), at.Table()).Scan(&created, &actualOwner,
 		&actual.DataType, &actual.Start, &actual.Min, &actual.Max, &actual.Increment, &actual.Cache, &actual.Cycle)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return fmt.Errorf("%w: no sequence %s exists after the statement; nothing was created", ErrSequenceCreateMismatch, qualified)
@@ -111,8 +110,6 @@ func confirmSequenceCreated(ctx context.Context, tx pgx.Tx, at preflight.AbsentT
 	switch {
 	case !created:
 		return fmt.Errorf("%w: %s was not created by this statement; nothing was created", ErrSequenceCreateMismatch, qualified)
-	case !isSequence:
-		return fmt.Errorf("%w: %s is not a sequence; nothing was created", ErrSequenceCreateMismatch, qualified)
 	case actual != params:
 		return fmt.Errorf("%w: %s holds %+v, and the statement declares %+v; nothing was created",
 			ErrSequenceCreateMismatch, qualified, actual, params)

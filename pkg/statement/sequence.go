@@ -25,9 +25,10 @@ type SequenceParams struct {
 	Cycle     bool
 }
 
-// ErrSequenceOption means a CREATE SEQUENCE carries an option a desired
-// sequence file does not declare, such as OWNED BY, or a value PostgreSQL
-// would refuse, such as a start value outside the bounds.
+// ErrSequenceOption means a CREATE SEQUENCE is not one the engine runs as a
+// plain sequence create: it carries a form or option the create does not
+// take, such as IF NOT EXISTS or OWNED BY, or a value PostgreSQL would
+// refuse, such as a start value outside the bounds.
 var ErrSequenceOption = errors.New("unsupported sequence option")
 
 // sequenceBounds is a data type a sequence may have, with its bounds.
@@ -60,12 +61,18 @@ func (s Statement) Sequence() TableName { return s.sequence }
 // other statement.
 func (s Statement) CreatedSequence() SequenceParams { return s.sequenceParams }
 
+// SequenceRefusal returns why a CREATE SEQUENCE is catalog work rather than
+// a plain sequence create, such as "IF NOT EXISTS"; empty for every other
+// statement.
+func (s Statement) SequenceRefusal() string { return s.sequenceReason }
+
 // createdSequence reads the sequence and the parameters a CREATE SEQUENCE
-// creates. ok is false for a statement the engine does not run as a plain
-// sequence create: a temporary or unlogged sequence, IF NOT EXISTS, a name
-// that also spells the database, or an option other than AS, START,
-// INCREMENT, MINVALUE, MAXVALUE, CACHE, and CYCLE, such as OWNED BY. Those
-// stay catalog work, and why is in err.
+// creates. It fails with ErrSequenceOption, saying why, for a statement the
+// engine does not run as a plain sequence create: a temporary or unlogged
+// sequence, IF NOT EXISTS, a name that also spells the database, an option
+// other than AS, START, INCREMENT, MINVALUE, MAXVALUE, CACHE, and CYCLE,
+// such as OWNED BY, or a value PostgreSQL would refuse. Those stay catalog
+// work.
 func createdSequence(create *pganalyze.CreateSeqStmt) (TableName, SequenceParams, error) {
 	rel := create.GetSequence()
 	switch {

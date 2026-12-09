@@ -41,3 +41,37 @@ func TestCreatedSequenceFillsInDefaults(t *testing.T) {
 		})
 	}
 }
+
+// A CREATE SEQUENCE the engine does not run as a plain create stays catalog
+// work, and says why: a form the create does not take, an option other than
+// the ones it fills in, or a value PostgreSQL itself would refuse.
+func TestCreatedSequenceRefusesWhatIsNotAPlainCreate(t *testing.T) {
+	cases := []struct {
+		sql    string
+		reason string
+	}{
+		{"CREATE TEMP SEQUENCE s", "a temporary sequence lasts only as long as the session"},
+		{"CREATE UNLOGGED SEQUENCE s", "UNLOGGED"},
+		{"CREATE SEQUENCE IF NOT EXISTS s", "IF NOT EXISTS"},
+		{"CREATE SEQUENCE db.public.s", "the sequence's name also names the database"},
+		{"CREATE SEQUENCE s OWNED BY t.id", "OWNED BY"},
+		{"CREATE SEQUENCE s INCREMENT 2 INCREMENT 3", "increment"},
+		{"CREATE SEQUENCE s INCREMENT 0", "INCREMENT"},
+		{"CREATE SEQUENCE s CACHE 0", "CACHE 0 must be at least 1"},
+		{"CREATE SEQUENCE s AS smallint START 40000", "START 40000 must be between MINVALUE 1 and MAXVALUE 32767"},
+		{"CREATE SEQUENCE s AS smallint MINVALUE -40000", "MINVALUE -40000 is out of range for smallint"},
+		{"CREATE SEQUENCE s AS integer MAXVALUE 3000000000", "MAXVALUE 3000000000 is out of range for integer"},
+		{"CREATE SEQUENCE s MINVALUE 10 MAXVALUE 10", "MINVALUE 10 must be less than MAXVALUE 10"},
+		{"CREATE SEQUENCE s MINVALUE 10 START 1", "START 1 must be between MINVALUE 10"},
+		{"CREATE SEQUENCE s AS text", "AS must name smallint, integer, or bigint"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.sql, func(t *testing.T) {
+			st, err := ParseOne(tc.sql)
+			require.NoError(t, err)
+			assert.Equal(t, KindCatalogWork, st.Kind())
+			assert.Contains(t, st.SequenceRefusal(), tc.reason)
+			assert.Zero(t, st.CreatedSequence(), "a refused create carries no parameters")
+		})
+	}
+}
