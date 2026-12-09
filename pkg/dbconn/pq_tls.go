@@ -1,11 +1,13 @@
 package dbconn
 
 import (
+	"context"
 	"crypto/tls"
 	"errors"
 	"fmt"
 	"slices"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 )
 
@@ -63,6 +65,22 @@ func requirePQTLS(cc *pgconn.Config) error {
 	}
 	for _, c := range network {
 		holdToPQGroups(c)
+	}
+	return nil
+}
+
+// runBeforeConnect runs cfg's BeforeConnect hook on cc, the copy of the
+// connection's config about to be dialed, and, when cfg requires
+// post-quantum TLS, holds what the hook left to it again: a hook that
+// replaced a TLS config, or added a fallback, would otherwise dial it
+// unchecked. A config the hook left as it was is held a second time, which
+// checks the negotiated group twice and changes nothing else.
+func runBeforeConnect(ctx context.Context, cfg Config, cc *pgx.ConnConfig) error {
+	if err := cfg.BeforeConnect(ctx, cc); err != nil {
+		return err
+	}
+	if cfg.RequirePQTLS {
+		return requirePQTLS(&cc.Config)
 	}
 	return nil
 }

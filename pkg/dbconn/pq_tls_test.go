@@ -1,6 +1,7 @@
 package dbconn
 
 import (
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -14,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -102,6 +104,85 @@ func TestRequirePQTLSChecksTheNegotiatedGroup(t *testing.T) {
 
 	require.NoError(t, c.VerifyConnection(tls.ConnectionState{CurveID: tls.X25519MLKEM768}))
 	assert.True(t, ran)
+}
+
+// TestRequirePQTLSHoldsWhatABeforeConnectHookLeaves proves a BeforeConnect
+// hook cannot turn the requirement off. A hook that replaces the TLS config
+// with one that verifies the server has it held to the post-quantum group
+// before the pool dials; one that replaces it with a config that does not
+// verify the server is refused on every path that dials from a Config, the
+// pool, a dedicated session, and replication, before anything is dialed.
+func TestRequirePQTLSHoldsWhatABeforeConnectHookLeaves(t *testing.T) {
+	caPath, _ := selfSignedLocalhost(t)
+	withHook := func(replacement *tls.Config) Config {
+		return Config{
+			URL:          "postgres://user@localhost/app",
+			CACertPath:   caPath,
+			RequirePQTLS: true,
+			BeforeConnect: func(_ context.Context, cc *pgx.ConnConfig) error {
+				cc.TLSConfig = replacement
+				return nil
+			},
+		}
+	}
+
+	t.Run("a replacement that verifies the server is held", func(t *testing.T) {
+		pc, err := buildPoolConfig(withHook(&tls.Config{ServerName: "localhost"}))
+		require.NoError(t, err)
+		cc := pc.ConnConfig.Copy()
+		require.NoError(t, pc.BeforeConnect(t.Context(), cc))
+		assert.Equal(t, []tls.CurveID{tls.X25519MLKEM768}, cc.TLSConfig.CurvePreferences)
+		assert.Equal(t, uint16(tls.VersionTLS13), cc.TLSConfig.MinVersion)
+		require.ErrorIs(t, cc.TLSConfig.VerifyConnection(tls.ConnectionState{CurveID: tls.X25519}), ErrNoPQTLS)
+	})
+
+	unverified := withHook(&tls.Config{ServerName: "localhost", InsecureSkipVerify: true})
+	t.Run("an unverified replacement is refused by the pool", func(t *testing.T) {
+		pc, err := buildPoolConfig(unverified)
+		require.NoError(t, err)
+		require.ErrorIs(t, pc.BeforeConnect(t.Context(), pc.ConnConfig.Copy()), ErrPQTLSNeedsVerifiedTLS)
+	})
+	t.Run("an unverified replacement is refused by a dedicated session", func(t *testing.T) {
+		_, err := ConnectSession(t.Context(), unverified)
+		require.ErrorIs(t, err, ErrPQTLSNeedsVerifiedTLS)
+	})
+	t.Run("an unverified replacement is refused by replication", func(t *testing.T) {
+		_, err := ConnectReplication(t.Context(), unverified)
+		require.ErrorIs(t, err, ErrPQTLSNeedsVerifiedTLS)
+	})
+}
+
+// TestRequirePQTLSLeavesSocketsAndAcceptsVerifyCA proves the attempts the
+// requirement must not refuse: a unix-domain socket, which PostgreSQL never
+// serves over TLS and which never leaves the host, alone or beside a
+// verified network host, and verify-ca, which pgx implements with a peer
+// verifier in place of the default chain check.
+func TestRequirePQTLSLeavesSocketsAndAcceptsVerifyCA(t *testing.T) {
+	caPath, _ := selfSignedLocalhost(t)
+	for name, url := range map[string]string{
+		"a unix socket stays without TLS":      "postgres://user@/app?host=/var/run/postgresql",
+		"a socket beside a verified host":      "postgres://user@/app?host=/var/run/postgresql,db.example.com&sslmode=verify-full",
+		"verify-ca verifies through the chain": "postgres://user@localhost/app?sslmode=verify-ca&sslrootcert=" + caPath,
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := buildPoolConfig(Config{URL: url, RequirePQTLS: true})
+			require.NoError(t, err)
+		})
+	}
+}
+
+// TestRequirePQTLSRefusesAttemptsThatCannotOfferPQ proves an attempt capped
+// below TLS 1.3, or offering only classical groups, is refused with
+// ErrNoPQTLS, and that holding a mixed offer keeps only its post-quantum
+// group.
+func TestRequirePQTLSRefusesAttemptsThatCannotOfferPQ(t *testing.T) {
+	target := hostPort{"db.example.com", 5432}
+	require.ErrorIs(t, checkPQTLSAttempt(target, &tls.Config{MaxVersion: tls.VersionTLS12}), ErrNoPQTLS)
+	require.ErrorIs(t, checkPQTLSAttempt(target, &tls.Config{CurvePreferences: []tls.CurveID{tls.X25519}}), ErrNoPQTLS)
+
+	mixed := &tls.Config{CurvePreferences: []tls.CurveID{tls.X25519, tls.X25519MLKEM768}}
+	holdToPQGroups(mixed)
+	assert.Equal(t, []tls.CurveID{tls.X25519MLKEM768}, mixed.CurvePreferences)
 }
 
 // handshake runs one TLS handshake between client and server over an
