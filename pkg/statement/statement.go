@@ -128,6 +128,7 @@ type Statement struct {
 	enumLabels     []string
 	sequence       TableName
 	sequenceParams SequenceParams
+	sequenceReason string
 	cascades       bool
 	buildsIndex    bool
 	// finalizesDetach is true for an ALTER TABLE with a DETACH
@@ -423,6 +424,7 @@ func ParseOne(sql string) (Statement, error) {
 		name, params, err := createdSequence(node.GetCreateSeqStmt())
 		if err != nil {
 			st.kind = KindCatalogWork
+			st.sequenceReason = err.Error()
 			return st, nil
 		}
 		st.kind = KindCreateSequence
@@ -483,7 +485,7 @@ func ParseOne(sql string) (Statement, error) {
 		// catalog work: no table holds it yet, so there is no concurrent
 		// access for an engine to protect.
 		if node.GetViewStmt() != nil || node.GetCreateFunctionStmt() != nil || node.GetCreateTrigStmt() != nil ||
-			node.GetCreateExtensionStmt() != nil || node.GetCreateSeqStmt() != nil || node.GetCommentStmt() != nil ||
+			node.GetCreateExtensionStmt() != nil || node.GetCommentStmt() != nil ||
 			node.GetCreateEnumStmt() != nil || node.GetCreateDomainStmt() != nil || node.GetCompositeTypeStmt() != nil ||
 			node.GetCreateRangeStmt() != nil {
 			st.kind = KindCatalogWork

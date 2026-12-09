@@ -318,7 +318,7 @@ func TestParseOneKinds(t *testing.T) {
 		{
 			name: "create sequence owned by a column is catalog work",
 			sql:  "CREATE SEQUENCE users_id_seq OWNED BY users.id",
-			want: Statement{kind: KindCatalogWork},
+			want: Statement{kind: KindCatalogWork, sequenceReason: "unsupported sequence option: OWNED BY"},
 		},
 		{
 			name: "create enum type",

@@ -412,8 +412,8 @@ func desiredStatementRefusal(kind statement.Kind) (verdict.Refusal, bool) {
 	case statement.KindDataChange, statement.KindProvisioning, statement.KindCatalogWork, statement.KindOther:
 		return gateRefusal(kind, false, statement.IndexTargetNone)
 	case statement.KindCreateEnumType, statement.KindCreateSequence:
-		// A desired table file does not hold an enum type or a sequence: it
-		// is catalog work that belongs in a file of its own.
+		// A desired table file does not hold an enum type or a sequence:
+		// creating one is catalog work outside the table's file.
 		return gateRefusal(statement.KindCatalogWork, false, statement.IndexTargetNone)
 	default:
 		return verdict.ByDesign(verdict.ReasonUnsupportedStatement), true
