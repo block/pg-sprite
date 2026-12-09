@@ -131,8 +131,9 @@ func parseDesiredSequenceTree(source *desiredSource, tree *pganalyze.ParseResult
 
 // sequenceFileExtraRefusal returns the refusal for raw, a statement of a
 // sequence file other than its one CREATE SEQUENCE. A statement another
-// desired file holds is told it belongs in a file of its own; any other is
-// refused as a table file refuses it.
+// desired file holds is told it belongs in a file of its own; any other,
+// including a CREATE SEQUENCE the sequence file would refuse, is refused as a
+// table file refuses it.
 func sequenceFileExtraRefusal(source *desiredSource, raw *pganalyze.RawStmt) error {
 	if !heldByADesiredFile(raw.GetStmt()) {
 		return disallowedStatement(source, raw)

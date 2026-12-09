@@ -94,6 +94,14 @@ const (
 	// CauseSequenceKind refuses when the name a desired sequence file
 	// declares holds a relation that is not a sequence.
 	CauseSequenceKind UnsupportedCause = "sequence-kind"
+	// CauseSequencePersistence refuses when the live sequence a desired
+	// sequence file declares is unlogged, which a file cannot declare.
+	CauseSequencePersistence UnsupportedCause = "sequence-persistence"
+	// CauseSequenceOwned refuses when a column owns the live sequence a
+	// desired sequence file declares: a serial or identity column's
+	// sequence, or one attached with OWNED BY, which its table's file
+	// declares.
+	CauseSequenceOwned UnsupportedCause = "sequence-owned"
 	// CauseSequenceChanged refuses when the live sequence holds parameters
 	// other than the ones its desired file declares.
 	CauseSequenceChanged UnsupportedCause = "sequence-changed"
@@ -127,6 +135,8 @@ func UnsupportedCauses() []UnsupportedCause {
 		CauseMovedUniqueRule,
 		CauseSequenceMissing,
 		CauseSequenceKind,
+		CauseSequencePersistence,
+		CauseSequenceOwned,
 		CauseSequenceChanged,
 	}
 }

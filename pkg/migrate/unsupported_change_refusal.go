@@ -79,10 +79,10 @@ func unsupportedCauseRefusal(cause schemadiff.UnsupportedCause) (verdict.Refusal
 	switch cause {
 	case schemadiff.CauseStorageParameters, schemadiff.CauseColumnStorage, schemadiff.CauseIdentitySequence, schemadiff.CauseSerialSequenceType,
 		schemadiff.CauseEnumTypeMissing, schemadiff.CauseEnumValueRemoved,
-		schemadiff.CauseSequenceMissing, schemadiff.CauseSequenceChanged:
+		schemadiff.CauseSequenceMissing, schemadiff.CauseSequenceChanged, schemadiff.CauseSequencePersistence:
 		return verdict.NoOnlineSafetyProblem(verdict.ReasonUnsupportedStatement, verdict.OwnerDirectOperator), true
 	case schemadiff.CauseEnumValueReordered, schemadiff.CauseReplacementIndexName, schemadiff.CauseReferencedIndex,
-		schemadiff.CauseRenamedIndexName, schemadiff.CauseMovedUniqueRule:
+		schemadiff.CauseRenamedIndexName, schemadiff.CauseMovedUniqueRule, schemadiff.CauseSequenceOwned:
 		return verdict.ByDesign(verdict.ReasonUnsupportedStatement), true
 	case schemadiff.CausePersistence, schemadiff.CauseCollationChange:
 		return rewriteRequiredRefusal(), true

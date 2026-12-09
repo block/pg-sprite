@@ -152,13 +152,16 @@ func enumFileExtraRefusal(source *desiredSource, raw *pganalyze.RawStmt) error {
 }
 
 // heldByADesiredFile reports whether some desired file admits node: an enum
-// type, a sequence, a table, an index, a policy or its comment, or a change
-// to the table's row security.
+// type, a sequence in a form the sequence file takes, a table, an index, a
+// policy or its comment, or a change to the table's row security.
 func heldByADesiredFile(node *pganalyze.Node) bool {
 	switch {
-	case node.GetCreateEnumStmt() != nil, node.GetCreateSeqStmt() != nil, node.GetCreateStmt() != nil,
+	case node.GetCreateEnumStmt() != nil, node.GetCreateStmt() != nil,
 		node.GetIndexStmt() != nil, node.GetCreatePolicyStmt() != nil:
 		return true
+	case node.GetCreateSeqStmt() != nil:
+		_, _, err := createdSequence(node.GetCreateSeqStmt())
+		return err == nil
 	case node.GetCommentStmt() != nil:
 		return node.GetCommentStmt().GetObjtype() == pganalyze.ObjectType_OBJECT_POLICY
 	case node.GetAlterTableStmt() != nil:

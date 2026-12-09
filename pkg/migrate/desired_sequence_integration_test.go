@@ -75,9 +75,11 @@ func TestRunDesiredSequenceCreatesAMissingSequence(t *testing.T) {
 	assert.Equal(t, int64(10000000000000001), next, "a converged run leaves the sequence where it was")
 }
 
-// A live sequence whose parameters differ from its file is refused for the
-// direct operator, naming each parameter that differs, and a name a table
-// holds is a capability boundary. Neither run touches the live relation.
+// A live sequence whose parameters differ from its file, or that is
+// unlogged, is refused for the direct operator, naming what differs. A live
+// sequence a column owns is refused by design, naming the column whose
+// table's file declares it, and a name a table holds is a capability
+// boundary. No run touches the live relation.
 func TestRunDesiredSequenceRefusesWhatItCannotConverge(t *testing.T) {
 	pool := enumPool(t)
 	tests := []struct {
@@ -91,6 +93,18 @@ func TestRunDesiredSequenceRefusesWhatItCannotConverge(t *testing.T) {
 		{"parameters differ", `CREATE SEQUENCE %s.counter START 5 CACHE 10`,
 			`CREATE SEQUENCE counter START 5;`,
 			"cache 10 (file: 1)", verdict.ClassNoOnlineSafetyProblem, verdict.OwnerDirectOperator},
+		{"the live sequence is unlogged", `CREATE UNLOGGED SEQUENCE %s.counter`,
+			`CREATE SEQUENCE counter;`,
+			"is unlogged and its file declares a logged sequence", verdict.ClassNoOnlineSafetyProblem, verdict.OwnerDirectOperator},
+		{"a serial column owns it", `CREATE TABLE %s.t (id serial)`,
+			`CREATE SEQUENCE t_id_seq AS integer;`,
+			".t.id, so that table's file declares it", verdict.ClassByDesign, ""},
+		{"an identity column owns it", `CREATE TABLE %s.t (id bigint GENERATED ALWAYS AS IDENTITY)`,
+			`CREATE SEQUENCE t_id_seq;`,
+			".t.id, so that table's file declares it", verdict.ClassByDesign, ""},
+		{"OWNED BY attaches it", `CREATE TABLE %[1]s.t (id bigint); CREATE SEQUENCE %[1]s.counter OWNED BY %[1]s.t.id`,
+			`CREATE SEQUENCE counter;`,
+			".t.id, so that table's file declares it", verdict.ClassByDesign, ""},
 		{"a table holds the name", `CREATE TABLE %s.counter (id int)`,
 			`CREATE SEQUENCE counter;`,
 			"is a relation that is not a sequence", verdict.ClassCapabilityBoundary, ""},

@@ -96,6 +96,34 @@ func TestParseDesiredFileRefusesASequenceFileThatHoldsMore(t *testing.T) {
 	assert.False(t, ok)
 }
 
+// A CREATE SEQUENCE the sequence file would refuse is never sent to a file
+// of its own. In a sequence file or an enum type file it is refused as a
+// table file refuses it, so the author is not told to move it into a file
+// that refuses it again.
+func TestParseDesiredFileNeverSendsARefusedSequenceToAFileOfItsOwn(t *testing.T) {
+	cases := []struct {
+		name string
+		sql  string
+		stmt string
+	}{
+		{"a temporary sequence beside a sequence", "CREATE SEQUENCE a; CREATE TEMPORARY SEQUENCE s", "CREATE TEMPORARY SEQUENCE s"},
+		{"an owned sequence beside a sequence", "CREATE SEQUENCE a; CREATE SEQUENCE s OWNED BY t.id", "CREATE SEQUENCE s OWNED BY t.id"},
+		{"a temporary sequence beside an enum type", "CREATE TYPE mood AS ENUM ('a'); CREATE TEMPORARY SEQUENCE s", "CREATE TEMPORARY SEQUENCE s"},
+		{"an owned sequence beside an enum type", "CREATE TYPE mood AS ENUM ('a'); CREATE SEQUENCE s OWNED BY t.id", "CREATE SEQUENCE s OWNED BY t.id"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := ParseDesiredFile(tc.sql)
+			disallowed, ok := errors.AsType[*DisallowedStatementError](err)
+			require.True(t, ok, "%v", err)
+			assert.Equal(t, tc.stmt, disallowed.SQL)
+			assert.Equal(t, DeclaredSequence, disallowed.Object)
+			assert.NotErrorIs(t, err, ErrSequenceAlone)
+			assert.NotErrorIs(t, err, ErrEnumTypeAlone)
+		})
+	}
+}
+
 // SequenceOf reads the sequence a planned CREATE SEQUENCE declares, so a
 // caller holding the statement needs no file.
 func TestSequenceOf(t *testing.T) {

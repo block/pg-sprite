@@ -27,7 +27,10 @@ type Sequence struct {
 // [CauseSequenceMissing], which a plan answers with [CreateSequence]. A
 // relation of that name that is not a sequence (a table, an index, a view)
 // is refused with [CauseSequenceKind], since converging it means replacing a
-// relation, which a plan never derives. Both are [*UnsupportedChangeError]
+// relation, which a plan never derives. A sequence a file cannot declare is
+// refused too: an unlogged one with [CauseSequencePersistence], and one a
+// column owns (a serial or identity column's, or one attached with OWNED BY)
+// with [CauseSequenceOwned]. All of them are [*UnsupportedChangeError]
 // values.
 func IntrospectSequence(ctx context.Context, db *pgxpool.Pool, schema, name string) (Sequence, error) {
 	// INV: CO-9 — every catalog relation, function, operator, and type is
@@ -35,6 +38,21 @@ func IntrospectSequence(ctx context.Context, db *pgxpool.Pool, schema, name stri
 	// search_path cannot change which sequence or values the read describes.
 	const q = `
 		SELECT c.relkind OPERATOR(pg_catalog.=) 'S',
+		       c.relpersistence OPERATOR(pg_catalog.=) 'u',
+		       (SELECT pg_catalog.quote_ident(tn.nspname) OPERATOR(pg_catalog.||) '.'
+		                 OPERATOR(pg_catalog.||) pg_catalog.quote_ident(t.relname) OPERATOR(pg_catalog.||) '.'
+		                 OPERATOR(pg_catalog.||) pg_catalog.quote_ident(a.attname)
+		        FROM pg_catalog.pg_depend d
+		        JOIN pg_catalog.pg_class t ON t.oid OPERATOR(pg_catalog.=) d.refobjid
+		        JOIN pg_catalog.pg_namespace tn ON tn.oid OPERATOR(pg_catalog.=) t.relnamespace
+		        JOIN pg_catalog.pg_attribute a ON a.attrelid OPERATOR(pg_catalog.=) d.refobjid
+		                                      AND a.attnum OPERATOR(pg_catalog.=) d.refobjsubid
+		        WHERE d.classid OPERATOR(pg_catalog.=) 'pg_catalog.pg_class'::pg_catalog.regclass
+		          AND d.objid OPERATOR(pg_catalog.=) c.oid
+		          AND d.refclassid OPERATOR(pg_catalog.=) 'pg_catalog.pg_class'::pg_catalog.regclass
+		          AND d.deptype OPERATOR(pg_catalog.=) ANY (ARRAY['a', 'i']::pg_catalog."char"[])
+		        ORDER BY 1
+		        LIMIT 1),
 		       pg_catalog.format_type(s.seqtypid, NULL),
 		       s.seqstart, s.seqmin, s.seqmax, s.seqincrement, s.seqcache, s.seqcycle
 		FROM pg_catalog.pg_class c
@@ -43,11 +61,11 @@ func IntrospectSequence(ctx context.Context, db *pgxpool.Pool, schema, name stri
 		WHERE n.nspname OPERATOR(pg_catalog.=) $1
 		  AND c.relname OPERATOR(pg_catalog.=) $2`
 	qualified := pgx.Identifier{schema, name}.Sanitize()
-	var isSequence bool
-	var dataType *string
+	var isSequence, unlogged bool
+	var ownedBy, dataType *string
 	var start, minValue, maxValue, increment, cache *int64
 	var cycle *bool
-	err := db.QueryRow(ctx, q, schema, name).Scan(&isSequence, &dataType, &start, &minValue, &maxValue, &increment, &cache, &cycle)
+	err := db.QueryRow(ctx, q, schema, name).Scan(&isSequence, &unlogged, &ownedBy, &dataType, &start, &minValue, &maxValue, &increment, &cache, &cycle)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Sequence{}, unsupported(CauseSequenceMissing,
 			"%w: sequence %s does not exist",
@@ -60,6 +78,16 @@ func IntrospectSequence(ctx context.Context, db *pgxpool.Pool, schema, name stri
 		return Sequence{}, unsupported(CauseSequenceKind,
 			"%w: %s is a relation that is not a sequence, and a plan never replaces a relation",
 			ErrUnsupportedChange, qualified)
+	}
+	if unlogged {
+		return Sequence{}, unsupported(CauseSequencePersistence,
+			"%w: sequence %s is unlogged and its file declares a logged sequence; make it logged with ALTER SEQUENCE %s SET LOGGED",
+			ErrUnsupportedChange, qualified, qualified)
+	}
+	if ownedBy != nil {
+		return Sequence{}, unsupported(CauseSequenceOwned,
+			"%w: sequence %s belongs to column %s, so that table's file declares it, not a sequence file of its own",
+			ErrUnsupportedChange, qualified, *ownedBy)
 	}
 	if dataType == nil || start == nil || minValue == nil || maxValue == nil || increment == nil || cache == nil || cycle == nil {
 		return Sequence{}, fmt.Errorf("introspect sequence %s: pg_sequence holds no row for it", qualified)
