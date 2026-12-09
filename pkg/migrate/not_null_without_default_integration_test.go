@@ -42,7 +42,7 @@ func TestRunRefusesANotNullColumnWithoutDefaultOnATableWithRows(t *testing.T) {
 	assert.Equal(t, verdict.ReasonUnsupportedStatement, v.Reason)
 	assert.Equal(t, verdict.ClassCapabilityBoundary, v.Class)
 	assert.Contains(t, v.Detail, "ADD COLUMN tier adds a NOT NULL column with no default to a table that holds rows")
-	assert.True(t, strings.HasSuffix(v.Detail, "; "+planner.NotNullWithoutDefaultHelp), v.Detail)
+	assert.True(t, strings.HasSuffix(v.Detail, ". "+planner.NotNullWithoutDefaultHelp), v.Detail)
 	assert.Empty(t, v.ExecutedSQL)
 	var exists bool
 	require.NoError(t, pool.QueryRow(t.Context(), `SELECT EXISTS (SELECT FROM pg_catalog.pg_attribute

@@ -27,24 +27,22 @@ var ErrSessionSettingsDiscarded = errors.New("the connection does not keep pg-sp
 var ErrNoSessionAffinity = errors.New("the connection does not keep one PostgreSQL session")
 
 // ErrStartupParameterRefused reports an endpoint that refused to open a
-// session because of a startup parameter the pool sends. The pool sends its
-// session bounds and its output format that way, and PgBouncer refuses any
-// startup parameter it does not track unless its ignore_startup_parameters
-// lists it, in every pool mode.
+// session because of a startup parameter the pool sends only at login.
+// PgBouncer refuses any startup parameter it does not track unless its
+// ignore_startup_parameters lists it, in every pool mode. The pool's session
+// bounds and output format are also set by statement once connected, so a
+// refusal of one of those is retried without it rather than reported
+// (dropRefusedLoginSetting).
 var ErrStartupParameterRefused = errors.New("the endpoint refused a startup parameter pg-sprite sends")
 
 // sessionEndpointRemedy names what an operator does about a connection that
 // cannot hold session state. Transaction pooling is the cause in practice,
 // statement pooling the stricter variant, and every hosted platform that
 // defaults to either also offers a session-mode endpoint — usually the same
-// host on a different port. A session-mode PgBouncer still refuses the
-// startup parameters it does not track unless it is told to ignore them, so
-// the remedy names them too; the pool sets each again on connect, so
-// ignoring them loses nothing.
+// host on a different port. A session-mode PgBouncer needs nothing more: the
+// startup parameters it refuses are ones the pool retries without.
 const sessionEndpointRemedy = "connect directly or through a session-mode endpoint " +
-	"(on hosted PostgreSQL this is usually the same host on a different port), or run the pooler in session pool mode " +
-	"(a PgBouncer also needs lock_timeout, statement_timeout and extra_float_digits in its ignore_startup_parameters, " +
-	"and IntervalStyle too before PgBouncer 1.20); " +
+	"(on hosted PostgreSQL this is usually the same host on a different port), or run the pooler in session pool mode; " +
 	"transaction and statement pooling are not supported"
 
 // sqlstateProtocolViolation is protocol_violation. PgBouncer reports most of
@@ -65,8 +63,11 @@ const pgBouncerUnsupportedParameter = "unsupported startup parameter: "
 // This reads PgBouncer's message text after the SQLSTATE check, which is a
 // deliberate exception to matching on SQLSTATE alone: protocol_violation
 // covers many refusals, and the message is the only place PgBouncer names the
-// parameter. If PgBouncer changes the wording, the refusal only loses its
-// type: the caller still fails with PgBouncer's own error.
+// parameter. The match also decides whether a login is retried
+// (dropRefusedLoginSetting), so if PgBouncer changes the wording the refusal
+// loses both its type and its retry: a session-mode PgBouncer that refuses a
+// parameter the pool sets again then fails the login with PgBouncer's own
+// error, until its ignore_startup_parameters lists the parameter.
 func refusedStartupParameter(err error, sent map[string]string) (string, bool) {
 	var pgErr *pgconn.PgError
 	if !errors.As(err, &pgErr) || pgErr.Code != sqlstateProtocolViolation {
@@ -93,7 +94,53 @@ func startupParameterRefusal(err error, sent map[string]string) error {
 	if !ok {
 		return nil
 	}
-	return fmt.Errorf("%w: it refused %s; %s: %w", ErrStartupParameterRefused, name, sessionEndpointRemedy, err)
+	return fmt.Errorf("%w: it refused %s; %s: %w", ErrStartupParameterRefused, name, refusedParameterRemedy(name), err)
+}
+
+// refusedParameterRemedy names what an operator does about a startup
+// parameter the endpoint refused that the pool cannot retry without: one it
+// sends only at login, which every pool mode refuses alike, so moving to a
+// session-mode endpoint does not help.
+func refusedParameterRemedy(name string) string {
+	if name == "replication" {
+		return "the endpoint does not accept replication connections; " +
+			"connect the replication session directly or through a pooler that accepts them"
+	}
+	return fmt.Sprintf("list %s in the pooler's ignore_startup_parameters, or remove it from the connection URL", name)
+}
+
+// setAgainAfterLogin reports whether the pool applies the startup parameter
+// name again by statement once the session is open: the two session bounds
+// (applySessionBounds) and the output format (pinOutputFormat). Sending such
+// a parameter at login only makes it take effect earlier, so a pooler that
+// refuses it loses nothing when the login is retried without it.
+func setAgainAfterLogin(name string) bool {
+	if name == "lock_timeout" || name == "statement_timeout" {
+		return true
+	}
+	for _, setting := range sessionOutputFormat("") {
+		if setting.name == name {
+			return true
+		}
+	}
+	return false
+}
+
+// dropRefusedLoginSetting removes from params the startup parameter err
+// reports the endpoint refused, when it is one the pool sends and sets again
+// by statement once connected, and returns its name. A session-mode
+// PgBouncer refuses a startup parameter it neither tracks nor ignores, so
+// without the retry an operator would have to list each one in its
+// ignore_startup_parameters before pg-sprite could connect at all. Each call
+// removes one parameter, so a caller that retries on true does so at most
+// once per parameter the pool sends.
+func dropRefusedLoginSetting(err error, params map[string]string) (string, bool) {
+	name, ok := refusedStartupParameter(err, params)
+	if !ok || !setAgainAfterLogin(name) {
+		return "", false
+	}
+	delete(params, name)
+	return name, true
 }
 
 // sessionBound is one execution bound the pool asks a server session to

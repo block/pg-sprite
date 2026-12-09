@@ -447,9 +447,11 @@ func (e *LingeringHolderError) describedSession() []string {
 // a *LingeringHolderError naming the holder when one still held its lock
 // once limit ran out, in which case the caller must not request the lock:
 // it would queue behind the holder, and every later reader and writer of
-// the table behind itself. now and sleep are the wait's clock. report, when
-// set, receives the lingering holder while the wait lasts and nil when it
-// ends.
+// the table behind itself. A wait that ends on its own error, such as ctx
+// ending or a read of pg_locks failing, returns a *LockWaitError wrapping
+// it, and the lock was not requested either. now and sleep are the wait's
+// clock. report, when set, receives the lingering holder while the wait
+// lasts and nil when it ends.
 func AwaitAccessExclusive(ctx context.Context, pool *pgxpool.Pool, schema string, tables []string, limit time.Duration,
 	now func() time.Time, sleep func(context.Context, time.Duration) error, report func(*progress.LockHolderWait)) error {
 	locked := make([]lockedTable, 0, len(tables))
@@ -464,13 +466,15 @@ func AwaitAccessExclusive(ctx context.Context, pool *pgxpool.Pool, schema string
 
 // awaitLockQueue waits outside the lock queue (waitOutsideLockQueue) and
 // returns a *LingeringHolderError when the wait ran out with a holder still
-// holding its lock. A wait that ran out on its catalog reads, with no holder
+// holding its lock, and a *LockWaitError when the wait itself returned an
+// error, such as the caller's context ending: either way the lock was never
+// requested. A wait that ran out on its catalog reads, with no holder
 // seen, returns nil: nothing is known to be in the way, so the step requests
 // its lock under its lock budget.
 func awaitLockQueue(ctx context.Context, pool *pgxpool.Pool, tables []lockedTable, limit time.Duration, clock holderWaitClock, report func(*progress.LockHolderWait)) error {
 	outcome, err := waitOutsideLockQueue(ctx, pool, tables, limit, clock, report)
 	if err != nil {
-		return err
+		return &LockWaitError{Err: err}
 	}
 	if !outcome.exhausted || outcome.holder.pid == 0 {
 		return nil

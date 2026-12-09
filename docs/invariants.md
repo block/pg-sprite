@@ -1266,15 +1266,20 @@ database; the unwind in `pkg/executor/partitioned_index_unwind.go` (`proveUnwind
 `TestBuildPartitionedIndexNamesWhatRemainsWhenItsUnwindIsLockedOut`, and
 `TestBuildPartitionedIndexKeepsTheParentOverAnAdoptedIndex`; and
 `DropUnfinishedPartitionedIndex` for a partitioned table's leftover, with held-lock,
-visible-builder, and turned-valid refusal tests that drop nothing, and the same stops and
-a replica identity refusal through `migrate.RunDesired` (`dropPlannedUnfinishedPartitionedIndex`,
+visible-builder, turned-valid, and replica identity refusal tests that drop nothing, and the
+same stops through `migrate.RunDesired` (`dropPlannedUnfinishedPartitionedIndex`,
 `plannedUnfinishedPartitionedIndexDrop`), with
-`TestRunDesiredRefusesTheUnfinishedPartitionedIndexDropWhenTheTableLockIsNotGranted` and
+`TestRunDesiredStopsTheUnfinishedPartitionedIndexDropOfAnIndexThatTurnedValid`,
+`TestRunDesiredRefusesTheUnfinishedPartitionedIndexDropOfAReplicaIdentityIndex`,
+`TestRunDesiredRefusesTheUnfinishedPartitionedIndexDropWhenTheTableLockIsNotGranted`, and
 `TestRunDesiredLeavesAnUnattachedPartitionIndexWhenItDropsTheLeftover`; its imperative front
 door, `pkg/migrate` (`GateWithCatalog`, `admitUnfinishedPartitionedIndexDrop`), with
 `TestRunDropsAnUnfinishedPartitionedIndexBuildsLeftover`,
 `TestRunStopsTheUnfinishedIndexDropWhileTheTableLockIsHeld`,
-`TestRunStopsTheUnfinishedIndexDropWhileAPartitionIndexIsBuilding`, and
+`TestRunStopsTheUnfinishedIndexDropWhileAPartitionIndexIsBuilding`,
+`TestRunStopsTheUnfinishedPartitionedIndexDropOfAnIndexThatTurnedValid`,
+`TestRunRefusesTheUnfinishedPartitionedIndexDropOfAReplicaIdentityIndex`,
+`TestRunRefusesTheUnfinishedPartitionedIndexDropWhenTheTableLockIsNotGranted`, and
 `TestRunKeepsTheBlockingDropRefusalForAValidPartitionedIndex`, and in `internal/cli`
 `TestMigrateDropsAnUnfinishedPartitionedIndexBuildsLeftover` and
 `TestMigrateStopsTheUnfinishedIndexDropWhileTheTableLockIsHeld`. *Source:*
@@ -1453,7 +1458,8 @@ table since dropped refuses a create at the name
 `AdmitCreatePartition`, in its dry run, over a run stopped on a table of the new partition's
 name (`TestRunRefusesToCreateAPartitionOverAStoppedCopySwapRun`); and `AdmitStoppedRun`,
 `AdmitPlanStoppedRun`, and `AdmitRowSecurityStoppedRun` in the dry runs, which end in the
-refusal the apply gives, beside `ResumesStoppedRun`, which reads the same row to plan the resume
+refusal the apply gives, beside `ResumesStoppedRun`, which answers from the same read of the row
+(`ReadStoppedRun`) to plan the resume
 of the stopped statement and runs nothing, in the imperative dry run and for the first
 statement of the desired-state dry run's plan. The row security executors read no row themselves: a host reaches them
 through the migrate doors. `ALTER TYPE ... ADD VALUE` is exempt: it locks no table and changes

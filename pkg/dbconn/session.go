@@ -39,11 +39,19 @@ func connectDedicated(ctx context.Context, cfg Config) (*pgx.Conn, *pgxpool.Conf
 		}
 	}
 	conn, err := pgx.ConnectConfig(ctx, connConfig)
-	if err != nil {
-		if refusal := startupParameterRefusal(err, connConfig.RuntimeParams); refusal != nil {
-			return nil, nil, refusal
+	for err != nil {
+		// A refused parameter is dropped from both configs, so a caller
+		// that goes on to open more connections from pc, such as the
+		// affinity proof's pinner, does not meet the same refusal.
+		name, ok := dropRefusedLoginSetting(err, connConfig.RuntimeParams)
+		if !ok {
+			if refusal := startupParameterRefusal(err, connConfig.RuntimeParams); refusal != nil {
+				return nil, nil, refusal
+			}
+			return nil, nil, fmt.Errorf("connect dedicated session: %w", err)
 		}
-		return nil, nil, fmt.Errorf("connect dedicated session: %w", err)
+		delete(pc.ConnConfig.RuntimeParams, name)
+		conn, err = pgx.ConnectConfig(ctx, connConfig)
 	}
 	if err := pc.AfterConnect(ctx, conn); err != nil {
 		return nil, nil, errors.Join(fmt.Errorf("prepare dedicated session: %w", err), conn.Close(ctx))
