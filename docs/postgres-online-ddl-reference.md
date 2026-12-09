@@ -303,11 +303,18 @@ already proves it is unnecessary:
 Skipping the last one is not free on the referenced table: to adopt the attached table's
 foreign key, the attach drops that key's own triggers on the referenced table, which takes
 `ACCESS EXCLUSIVE` on it, and on every partition of it when it is partitioned, for the rest
-of the attach's transaction (PostgreSQL 14 takes it only on the partitions of a partitioned
-referenced table). Creating the foreign key instead
+of the attach's transaction (PostgreSQL 14 locks the root of a partitioned referenced table
+only `SHARE ROW EXCLUSIVE`, and from 14.18 takes `ACCESS EXCLUSIVE` on its leaf partitions
+alone). Creating the foreign key instead
 takes only `SHARE ROW EXCLUSIVE` there, but scans the attached table. pg-sprite's online
 attach therefore waits, outside the lock queue, for readers as well as writers of each
-referenced table to finish before it attaches, as it does for the attached table. A
+referenced table to finish before it attaches, as it does for the attached table; on
+PostgreSQL 14, for writers alone on a partitioned referenced table itself, and for readers
+and writers of every partition below it. Before 14.18, and on a partitioned partition in
+between, PostgreSQL 14 locks those partitions only against writers, so there the wait is
+longer than the server needs, never shorter. A `migrate` run does not reach this wait for a
+partitioned referenced table yet: its foreign key step still refuses one, so the wait applies
+to the attach step on its own. A
 PostgreSQL 18 `NOT ENFORCED` foreign key has no triggers to drop, and the attach locks its
 referenced table only against writers, so a table that only such keys reference has only
 its writers waited for.

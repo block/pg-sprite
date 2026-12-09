@@ -258,7 +258,7 @@ func attachPartitionOnline(ctx context.Context, pool *pgxpool.Pool, t attachPart
 		if err != nil {
 			return err
 		}
-		fkTables, err = attachForeignKeyLockedTables(ctx, q, facts.parentFKs, t.parentOID)
+		fkTables, err = attachForeignKeyLockedTables(ctx, q, facts.parentFKs, t.parentOID, facts.indexes.serverMajor)
 		return err
 	})
 	if err != nil {
