@@ -51,6 +51,7 @@ func New(version string) *CLI {
 type DBFlags struct {
 	URL              string        `help:"PostgreSQL connection URL or key=value DSN." env:"PGSPRITE_URL" required:""`
 	CACert           string        `help:"CA bundle path for verify-full TLS. Overrides the URL's sslmode: every network host is verified against the bundle, with no plaintext or unverified fallback; refused with sslmode=disable. RDS/Aurora endpoints verify with the embedded bundle automatically, every host of a multi-host URL included." env:"PGSPRITE_CA_CERT" type:"existingfile"`
+	RequirePQTLS     bool          `name:"require-pq-tls" help:"Refuse every connection whose TLS handshake does not negotiate a post-quantum key exchange (X25519MLKEM768). The URL must verify the server (sslmode=verify-full or verify-ca, or --ca-cert), and the server must support the group: PostgreSQL 18 or later with it in ssl_groups. Behind a pooler it covers the hop to the pooler only." env:"PGSPRITE_REQUIRE_PQ_TLS"`
 	LockTimeout      time.Duration `help:"Session lock_timeout applied to every statement. At least 1ms; 0 uses the default. Under migrate --copy-and-swap it is also the lock_timeout of every step that locks the table, its shadow, or the old table (the copy-and-swap guide lists them; see --cutover-attempts for the swap), and must then be shorter than 15s, whatever the statement routes to. Under discard it is the lock_timeout of the shadow drop and the write fence removal, and how long the fence removal first waits outside the lock queue for a reader or writer of the table to leave, and must be shorter than their 30s statement timeout." default:"3s"`
 	StatementTimeout time.Duration `help:"Session statement_timeout applied to every statement. At least 1ms; 0 uses the default." default:"30s"`
 	Debug            bool          `help:"Log statement-level tracing and lifecycle diagnostics to stderr."`
@@ -70,6 +71,7 @@ func (f DBFlags) Config() dbconn.Config {
 	cfg := dbconn.Config{
 		URL:              f.URL,
 		CACertPath:       f.CACert,
+		RequirePQTLS:     f.RequirePQTLS,
 		LockTimeout:      f.LockTimeout,
 		StatementTimeout: f.StatementTimeout,
 		MaxConnsFloor:    migrate.CopySwapMinConns(copier.Options{}),

@@ -53,7 +53,16 @@ func (d Discarded) Nothing() bool {
 // then discards.
 //
 // With the lock held the row is read and the leftovers found from the
-// catalog, and Discard dispatches on the row:
+// catalog. The reading that finds them reads the table's name again: no
+// relation under it is refused as cutover-relation-replaced wrapping
+// preflight.ErrTableNotFound, since the table was dropped after the proof
+// and is DiscardGone's, and a relation other than the one the shape was
+// proven on, by OID, is refused with the same cause, both before anything
+// is dropped (ST-6). DiscardByName proves the name again for both. The
+// name is read before the row is, so a cutover row whose swap committed,
+// discarded under a shape proven before the swap, is refused this way
+// rather than as restart-swap-committed. Then Discard dispatches on the
+// row:
 //
 //   - A row in a phase before its swap committed, or a row a caller
 //     marked failed, is discarded as RunOptions.Restart discards it — the
@@ -233,11 +242,13 @@ func (r *Runner) discard(ctx context.Context, pool *pgxpool.Pool, lock *dbconn.T
 // discards it, and reports what it dropped.
 func (r *Runner) discardStoppedRun(ctx context.Context, pool *pgxpool.Pool, lock *dbconn.TableLockSession, shape preflight.CopySwapShape, cp checkpoint.Checkpoint) (Discarded, error) {
 	discarded := Discarded{Schema: cp.Schema, Table: cp.Table}
-	if err := r.checkDiscardable(ctx, pool, lock, shape, cp); err != nil {
-		return discarded, err
-	}
+	// The leftovers are read first: that read refuses a shape whose table
+	// is no longer the one proven, before the row is judged against it.
 	found, err := r.findLeftovers(ctx, pool, lock, shape)
 	if err != nil {
+		return discarded, err
+	}
+	if err := r.checkDiscardable(ctx, pool, lock, shape, cp); err != nil {
 		return discarded, err
 	}
 	// The hold is the one the row records, as discardHold releases it.
@@ -539,6 +550,13 @@ func (r *Runner) findRelationLeftovers(ctx context.Context, pool *pgxpool.Pool, 
 	if err := confirmTableLock(ctx, tx, lock); err != nil {
 		return leftovers{}, lockLossCause(lock, err)
 	}
+	sourceOID, sourceFound, err := lookupRelation(ctx, tx, schema, table)
+	if err != nil {
+		return leftovers{}, err
+	}
+	if err := requireProvenSource(shape, sourceOID, sourceFound); err != nil {
+		return leftovers{}, err
+	}
 	var found leftovers
 	if _, found.shadow, err = lookupRelation(ctx, tx, schema, ShadowName(schema, table)); err != nil {
 		return leftovers{}, err
@@ -553,4 +571,26 @@ func (r *Runner) findRelationLeftovers(ctx context.Context, pool *pgxpool.Pool, 
 		return leftovers{}, fmt.Errorf("commit leftover read for %s.%s: %w", schema, table, err)
 	}
 	return found, nil
+}
+
+// requireProvenSource refuses, before anything is dropped, a discard
+// whose shape no longer describes the relation under the table's name:
+// the table was dropped after the proof, which wraps
+// preflight.ErrTableNotFound and is discarded under a GoneTable instead,
+// or it was replaced by another relation, whose shape is proven afresh.
+// Both refusals wrap errShapeOutdated, which DiscardByName keys its one
+// retry on, apart from the cutover-relation-replaced refusals of a swap's
+// own checks, which a second proof cannot change.
+func requireProvenSource(shape preflight.CopySwapShape, oid uint32, found bool) error {
+	schema, table := shape.Schema(), shape.Table()
+	if !found {
+		// INV: ST-6 — a shape proof describes a table that stands; the
+		// shadow and hold of a table since dropped are DiscardGone's.
+		return refuse(CauseRelationReplaced, []error{errShapeOutdated, preflight.ErrTableNotFound}, "%s.%s no longer exists: it was dropped after its shape was proven, so discard it as a table since dropped", schema, table)
+	}
+	if oid != shape.OID() {
+		// INV: ST-6 — the proof is the relation's, by OID, not the name's.
+		return refuse(CauseRelationReplaced, []error{errShapeOutdated}, "%s.%s is relation %d, its shape was proven on relation %d; prove its shape again", schema, table, oid, shape.OID())
+	}
+	return nil
 }
