@@ -70,8 +70,9 @@ type AttachPartitionOptions struct {
 	// the drop of a proof, and the ATTACH. The index step's ADD CONSTRAINT
 	// ... USING INDEX, which takes ACCESS EXCLUSIVE on the table, and the
 	// foreign key step's ADD ... NOT VALID, which takes SHARE ROW EXCLUSIVE
-	// on the table and the referenced table, do not wait outside the queue:
-	// each requests its lock at once, under the pool's lock_timeout.
+	// on the table and the referenced table, and, for a partitioned
+	// referenced table, on every partition of it, do not wait outside the
+	// queue: each requests its lock at once, under the pool's lock_timeout.
 	HolderWait time.Duration
 	// AcceptDefaultWriteWindow accepts the write window the DEFAULT
 	// partition's proof opens (see ErrAttachPartitionDefaultWindow). The
@@ -406,16 +407,20 @@ func (f attachPartitionFlow) readMembership(ctx context.Context, table attachTab
 
 // refusePrepare returns the attach's refusal of a table it would prepare: one
 // that is already a partition or inheritance child of another table, a
-// partitioned one whose tree requireAttachTableTree refuses, and a DEFAULT
-// partition whose write window the caller did not accept. It is the
-// last refusal before the attach gives the table anything.
+// partitioned one whose tree requireAttachTableTree refuses or that a unique
+// index or key of the parent cannot be built on (requireAttachUniqueKeys),
+// and a DEFAULT partition whose write window the caller did not accept. It
+// is the last refusal before the attach gives the table anything.
 func (f attachPartitionFlow) refusePrepare(ctx context.Context, m attachMembership, table attachTable, target attachPartitionTarget) error {
 	if m.isPartition || len(m.parents) > 0 {
 		return fmt.Errorf("%w: %s is a partition or inheritance child of table %v", ErrAttachPartitionTable, table.qualified(), m.parents)
 	}
 	if table.partitioned {
 		err := briefTx{pool: f.pool}.read(ctx, "inspect the partitions of "+table.qualified(), func(ctx context.Context, q querier) error {
-			return requireAttachTableTree(ctx, q, table.oid, table.qualified())
+			if err := requireAttachTableTree(ctx, q, table.oid, table.qualified()); err != nil {
+				return err
+			}
+			return requireAttachUniqueKeys(ctx, q, target.parentOID, table)
 		})
 		if err != nil {
 			return err

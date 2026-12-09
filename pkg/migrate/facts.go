@@ -55,7 +55,7 @@ type Facts struct {
 // and policies depend on each column (preflight.ReadColumnDependents), the
 // session time zone (preflight.SessionTimeZone), and which columns an
 // index or a foreign key reads (preflight.KeyedColumns), a partitioned
-// index reads (preflight.PartitionedIndexColumns), or a CHECK reads
+// index reads (preflight.PartitionedIndexes), or a CHECK reads
 // (preflight.CheckedColumns), and
 // for one that adds columns, has the server prove whether each one
 // rewrites the table (preflight.AddColumnRewrites), and for each of those
@@ -89,6 +89,10 @@ func LiveFacts(ctx context.Context, pool *pgxpool.Pool,
 	if st.Kind() == statement.KindCreateEnumType {
 		// A type that does not exist yet has no live facts to read.
 		return Facts{Schema: st.EnumType().Schema}, nil
+	}
+	if st.Kind() == statement.KindCreateSequence {
+		// Nor does a sequence that does not exist yet.
+		return Facts{Schema: st.Sequence().Schema}, nil
 	}
 	if st.Table() == "" {
 		return Facts{Schema: st.Schema()}, nil
@@ -144,7 +148,7 @@ func LiveFacts(ctx context.Context, pool *pgxpool.Pool,
 		if classifier.KeyedColumns, err = preflight.KeyedColumns(ctx, pool, schema, st.Table()); err != nil {
 			return Facts{}, err
 		}
-		if classifier.PartitionedIndexColumns, err = preflight.PartitionedIndexColumns(ctx, pool, schema, st.Table()); err != nil {
+		if classifier.PartitionedIndexes, err = preflight.PartitionedIndexes(ctx, pool, schema, st.Table()); err != nil {
 			return Facts{}, err
 		}
 		if classifier.CheckedColumns, err = preflight.CheckedColumns(ctx, pool, schema, st.Table()); err != nil {

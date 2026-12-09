@@ -71,7 +71,7 @@ func AdmitAcceptDefaultWriteWindow(st statement.Statement, schema, ack string) e
 // executor before it reads the table acknowledgements.
 func runsOwnExecutorBeforeAcks(st statement.Statement) bool {
 	switch st.Kind() {
-	case statement.KindRenameIndex, statement.KindAddEnumValue, statement.KindCreateEnumType:
+	case statement.KindRenameIndex, statement.KindAddEnumValue, statement.KindCreateEnumType, statement.KindCreateSequence:
 		return true
 	}
 	return false
@@ -104,5 +104,13 @@ func defaultWindowRefusalVerdict(st statement.Statement, err error) verdict.Verd
 			"and from then until the attach commits, for as long as that CHECK's validation scans the DEFAULT partition and then the attach, "+
 			"a write the table routes there inside the bound fails with SQLSTATE 23514. "+
 			"To accept that, rerun with --accept-default-write-window %[2]s (Options.AcceptDefaultWriteWindow = %[2]q); or detach the DEFAULT partition first", err, qualified(st)),
-	}.WithRefusal(verdict.ByDesign(verdict.ReasonUnsupportedStatement))
+	}.WithRefusal(defaultWriteWindowRefusal())
+}
+
+// defaultWriteWindowRefusal: an online attach beside a DEFAULT partition
+// whose write window the operator has not accepted. By design, with its own
+// cause, so a host can offer accepting the window as an action of its own
+// without reading the detail.
+func defaultWriteWindowRefusal() verdict.Refusal {
+	return verdict.ByDesign(verdict.ReasonUnsupportedStatement).WithCause(verdict.CauseDefaultWriteWindow)
 }

@@ -79,6 +79,7 @@ func Reasons() []Reason {
 		ReasonFastDefault,
 		ReasonBinaryCoercible,
 		ReasonSaferIdiom,
+		ReasonNoOnlineForm,
 		ReasonAppBreakingRename,
 		ReasonVolatileDefault,
 		ReasonGeneratedStored,
@@ -133,6 +134,12 @@ const (
 	// ReasonSaferIdiom: native, but the submitted form blocks; SaferSQL
 	// carries the online rewrite when one can be constructed.
 	ReasonSaferIdiom Reason = "safer-idiom"
+	// ReasonNoOnlineForm: native, the submitted form blocks, and PostgreSQL
+	// has no online form of it on this table: a drop of a partitioned table's
+	// index, which DROP INDEX CONCURRENTLY refuses. The plan reports it in
+	// place of safer-idiom or online-idiom once the partitioned-parent policy
+	// refuses the statement, so no safe form is implied where none exists.
+	ReasonNoOnlineForm Reason = "no-online-form"
 	// ReasonAppBreakingRename: PostgreSQL executes the rename as a brief
 	// metadata-only catalog flip, but it cannot land atomically across
 	// running application instances — code still referencing the old
@@ -570,16 +577,18 @@ type Decision struct {
 	// only for alter-column-type decisions. statement.StepTypeFit reads it to
 	// list the live values the new type cannot hold.
 	LiveType string `json:"live_type,omitempty"`
-	// RebuildsPartitionedIndexes marks an ALTER COLUMN TYPE on a
+	// RebuildsPartitionedIndexes is set on an ALTER COLUMN TYPE on a
 	// partitioned parent that PostgreSQL would relabel in place on a plain
 	// table and that the planner routes to the rewrite only because a
 	// partitioned index reads the column, so the change would rebuild every
-	// partition's attached index under ACCESS EXCLUSIVE on the whole tree.
-	// The change runs once no partitioned index reads the column, so a
-	// front door's refusal can name dropping the index first. It is
-	// in-process only and not part of the plan-report contract: a decoded
-	// plan reads false, and its refusal names the route instead.
-	RebuildsPartitionedIndexes bool `json:"-"`
+	// partition's attached index under ACCESS EXCLUSIVE on the whole tree,
+	// and names those indexes, in name order. The change runs once no
+	// partitioned index reads the column, so a front door's refusal can
+	// name dropping each index first when every one is droppable
+	// (preflight.PartitionedIndex.Droppable). It is in-process only and not
+	// part of the plan-report contract: a decoded plan reads nil, and its
+	// refusal names the route instead.
+	RebuildsPartitionedIndexes []preflight.PartitionedIndex `json:"-"`
 	// ReplicatingPublications names the publications that send the change
 	// on to logical replication, each rendered "publication" with its
 	// identifier quoted, when the operation adds a column they send or
@@ -644,20 +653,20 @@ const (
 )
 
 // GeneratedColumnHelp is the operator-facing manual path for a
-// dependent-generated-column decision, phrased to follow a sentence that
-// names the generated columns.
-const GeneratedColumnHelp = "drop those generated columns first, then re-plan; " +
-	"adding a stored one back afterwards, or changing a stored one's expression instead, rewrites the table"
+// dependent-generated-column decision, phrased as sentences that follow
+// one naming the generated columns.
+const GeneratedColumnHelp = "Drop those generated columns first, then re-plan. " +
+	"Adding a stored one back afterwards, or changing a stored one's expression instead, rewrites the table"
 
 // PublicationHelp is the operator-facing manual path for a
-// dependent-publication decision on an operation of kind, phrased to
-// follow a sentence that names the publications.
+// dependent-publication decision on an operation of kind, phrased as
+// sentences that follow one naming the publications.
 func PublicationHelp(kind statement.OpKind) string {
 	if kind == statement.OpDropColumn {
-		return "remove the column from those publications' column lists and row filters with ALTER PUBLICATION ... SET TABLE, then re-plan the drop"
+		return "Remove the column from those publications' column lists and row filters with ALTER PUBLICATION ... SET TABLE, then re-plan the drop"
 	}
-	return "remove the column from those publications' column lists and row filters with ALTER PUBLICATION ... SET TABLE, run the change, then add it back; " +
-		"until it is back, subscribers do not receive the column, or receive rows the row filter would have held back"
+	return "Remove the column from those publications' column lists and row filters with ALTER PUBLICATION ... SET TABLE, run the change, then add it back. " +
+		"Until it is back, subscribers do not receive the column, or receive rows the row filter would have held back"
 }
 
 // SubscriptionHelp is the operator-facing manual path for an operation of
@@ -689,17 +698,16 @@ func SubscriptionHelp(kind statement.OpKind) string {
 const MayStallSubscriptionHelp = "add the same rule on the publisher first, so it never sends a row that breaks it"
 
 // PartitionKeyHelp is the operator-facing manual path for a partition-key
-// decision, phrased to follow a sentence that names the partitioned
-// tables.
-const PartitionKeyHelp = "create a new partitioned table with the new column definition and move the rows into it"
+// decision, phrased as a sentence of its own.
+const PartitionKeyHelp = "Create a new partitioned table with the new column definition and move the rows into it"
 
 // TablespaceNotFoundHelp is the operator-facing manual path for a
 // tablespace-not-found decision.
-const TablespaceNotFoundHelp = "create the tablespace, or name one that exists, then re-plan"
+const TablespaceNotFoundHelp = "Create the tablespace, or name one that exists, then re-plan"
 
 // TablespaceCreateDeniedHelp is the operator-facing manual path for a
 // tablespace-create-denied decision.
-const TablespaceCreateDeniedHelp = "grant CREATE on the tablespace to the role, or name the database's default tablespace, which needs no grant, then re-plan"
+const TablespaceCreateDeniedHelp = "Grant CREATE on the tablespace to the role, or name the database's default tablespace, which needs no grant, then re-plan"
 
 // PublishingHelp is the operator-facing order of work for a change that
 // sends subscribers a column or a table they do not have yet, for the
@@ -747,17 +755,18 @@ func DependentsPhrase(singular, plural string, names []string) string {
 	return noun + " " + strings.Join(names, ", ")
 }
 
-// Help is the operator-facing manual path, phrased to follow a sentence
-// that names the dependents; plural is their noun, such as "policies".
+// Help is the operator-facing manual path, phrased as sentences that
+// follow one naming the dependents. plural is their noun, such as
+// "policies".
 func (f DependentFix) Help(plural string) string {
 	switch f {
 	case DependentFixRewriteDependents:
-		return "change those " + plural + " so they no longer read the column, then re-plan the drop"
+		return "Change those " + plural + " so they no longer read the column, then re-plan the drop"
 	case DependentFixRecreateAroundChange:
-		return "this type change runs in place, without rewriting the table, so in one transaction drop those " + plural + ", run the change, and recreate them"
+		return "This type change runs in place, without rewriting the table. In one transaction, drop those " + plural + ", run the change, and recreate them"
 	case DependentFixExpandContract:
-		return "this type change rewrites the table, so recreating the " + plural + " around it would block the table for the whole rewrite; " +
-			"add a column of the new type instead, have the application write to both and backfill it, point those " + plural +
+		return "This type change rewrites the table, so recreating the " + plural + " around it would block the table for the whole rewrite. " +
+			"Add a column of the new type instead, have the application write to both and backfill it, point those " + plural +
 			" at it and switch reads to it, then drop the old column once nothing uses it"
 	}
 	return string(f)
@@ -805,7 +814,7 @@ func (d Decision) ViewsNoun() string {
 }
 
 // ViewsHelp is the manual path for the views that block the change,
-// phrased to follow a sentence that names them: the dependent fix every
+// phrased as sentences that follow one naming them: the dependent fix every
 // recreatable dependent shares, or, on a decision that carries none,
 // redefining the views before planning again. PostgreSQL changes a view's
 // columns only by dropping and recreating it, so the help says when that
@@ -814,18 +823,18 @@ func (d Decision) ViewsNoun() string {
 // too.
 func (d Decision) ViewsHelp() string {
 	noun := d.ViewsNoun()
-	help := "drop or redefine those " + noun + " first, then re-plan"
+	help := "Drop or redefine those " + noun + " first, then re-plan"
 	if d.DependentFix != "" {
 		help = d.DependentFix.Help(noun)
 	}
 	if d.DependentFix == DependentFixRecreateAroundChange && len(d.DependentMaterializedViews) > 0 {
-		help += "; recreating a materialized view runs its query to fill it again while the transaction blocks the table"
+		help += ". Recreating a materialized view runs its query to fill it again while the transaction blocks the table"
 	}
 	if swap := d.viewSwap(); swap != "" {
-		help += "; " + swap
+		help += ". " + swap
 	}
 	losses := viewLossPhrases(ViewLosses())
-	help += "; a dropped view loses its " + strings.Join(losses[:len(losses)-1], ", ") + " and " + losses[len(losses)-1]
+	help += ". A dropped view loses its " + strings.Join(losses[:len(losses)-1], ", ") + " and " + losses[len(losses)-1]
 	if len(d.DependentMaterializedViews) > 0 {
 		help += ", and a materialized view its " + strings.Join(viewLossPhrases(MaterializedViewLosses()), " and ") + " too"
 	}
@@ -909,14 +918,14 @@ func (d Decision) viewSwap() string {
 	switch d.DependentFix {
 	case DependentFixRecreateAroundChange:
 	case DependentFixExpandContract:
-		parts = append(parts, "pointing a view at the new column means dropping and recreating it, "+inPlace+", so do that in one transaction at that step")
+		parts = append(parts, "Pointing a view at the new column means dropping and recreating it, "+inPlace+", so do that in one transaction at that step")
 	default:
-		parts = append(parts, "changing a view means dropping and recreating it in one transaction, "+inPlace)
+		parts = append(parts, "Changing a view means dropping and recreating it in one transaction, "+inPlace)
 	}
 	if len(d.DependentViewDropOrder) > 0 {
-		parts = append(parts, "drop the views in this order: "+d.viewDropOrderPhrase()+", and recreate them in reverse")
+		parts = append(parts, "Drop the views in this order: "+d.viewDropOrderPhrase()+", and recreate them in reverse")
 	}
-	return strings.Join(parts, "; ")
+	return strings.Join(parts, ". ")
 }
 
 // viewDropOrderPhrase names DependentViewDropOrder in order, each by its
@@ -985,12 +994,14 @@ func (d Decision) OtherDependents() string {
 // must be replaced by a safer sequence, whether or not one was
 // constructed: a safer-idiom decision, whose submitted form blocks the
 // table, and an app-breaking rename, whose submitted form breaks every
-// running application instance that still uses the old name. Routing
-// fails closed on the combination of a false ExecutableAsSubmitted and an
-// empty SaferSQL.
+// running application instance that still uses the old name. It is false
+// too for a no-online-form decision, whose submitted form blocks the table
+// and has no replacement, so it runs only when the run accepts the blocking
+// lock. Routing fails closed on the combination of a false
+// ExecutableAsSubmitted and an empty SaferSQL.
 func (d Decision) ExecutableAsSubmitted() bool {
 	switch d.Reason {
-	case ReasonSaferIdiom, ReasonAppBreakingRename:
+	case ReasonSaferIdiom, ReasonNoOnlineForm, ReasonAppBreakingRename:
 		return false
 	default:
 		return true
@@ -1173,13 +1184,13 @@ type Facts struct {
 	// or on a table below it (preflight.CheckedColumns). Nil when the fact
 	// was not read; a column absent from a non-nil map has no CHECK.
 	CheckedColumns map[string]bool
-	// PartitionedIndexColumns are the columns of a partitioned parent that
-	// one of its partitioned indexes reads (preflight.PartitionedIndexColumns):
-	// a type change on one rebuilds every partition's attached index under
-	// the change's exclusive lock, even a change PostgreSQL relabels. Nil when
-	// the fact was not read; a column absent from a non-nil map has no
-	// partitioned index.
-	PartitionedIndexColumns map[string]bool
+	// PartitionedIndexes maps each column of a partitioned parent that one
+	// of its partitioned indexes reads to those indexes
+	// (preflight.PartitionedIndexes): a type change on one rebuilds every
+	// partition's attached index under the change's exclusive lock, even a
+	// change PostgreSQL relabels. Nil when the fact was not read; a column
+	// absent from a non-nil map has no partitioned index.
+	PartitionedIndexes map[string][]preflight.PartitionedIndex
 	// DefaultsRunNoUserCode names the columns whose SET DEFAULT in the
 	// statement the server proved refers to nothing a user defined
 	// (preflight.ProveExpressions). A column absent from the map is
@@ -1326,7 +1337,7 @@ func dependentFix(op statement.Op, facts Facts) DependentFix {
 
 // NotNullWithoutDefaultHelp is the operator-facing manual path for a
 // not-null-without-default decision.
-const NotNullWithoutDefaultHelp = "give the column a constant DEFAULT, which PostgreSQL stores without rewriting the table, " +
+const NotNullWithoutDefaultHelp = "Give the column a constant DEFAULT, which PostgreSQL stores without rewriting the table, " +
 	"or add it without NOT NULL, backfill it, then set NOT NULL"
 
 // ColumnLimitSubject names what is at the column limit for a column-limit
@@ -1352,33 +1363,44 @@ func ColumnLimitSubject(numbers *preflight.ColumnNumbers) string {
 }
 
 // ColumnLimitHelp is the operator-facing manual path for a column-limit
-// decision: rebuild the tables at the limit, since copying a table gives back
-// the numbers its dropped columns hold, and add fewer columns only when the
-// table has a number left for some. Without the read it names the table alone.
+// decision: ColumnLimitFix, then, when the table has no number left, the
+// state that holds until the rebuild.
 func ColumnLimitHelp(numbers *preflight.ColumnNumbers) string {
+	fix := ColumnLimitFix(numbers)
+	if numbers != nil && numbers.Left == 0 {
+		return fix + ". Until then no column number is free"
+	}
+	return fix
+}
+
+// ColumnLimitFix is the fix for a column-limit decision as one sentence:
+// rebuild the tables at the limit, since copying a table gives back the
+// numbers its dropped columns hold, or add fewer columns when the table has a
+// number left for some. Without the read it names the table alone. A caller
+// whose own sentence already says every number is used takes it without the
+// state ColumnLimitHelp closes on.
+func ColumnLimitFix(numbers *preflight.ColumnNumbers) string {
 	const givesBack = "which gives back the numbers its dropped columns hold (VACUUM FULL does not)"
 	root, children := columnLimitTables(numbers)
 	var rebuild string
 	switch {
 	case len(children) == 0:
-		rebuild = "copy the table into a new one, " + givesBack
+		rebuild = "Copy the table into a new one, " + givesBack
 	case root:
-		rebuild = "copy the table into a new one, " + givesBack + ", and copy its " + childrenPhrase(children) + " the same way"
+		rebuild = "Copy the table into a new one, " + givesBack + ", and copy its " + childrenPhrase(children) + " the same way"
 	case len(children) == 1 && children[0].Partition:
-		rebuild = "copy partition " + children[0].Name + " into a new table, " + givesBack +
+		rebuild = "Copy partition " + children[0].Name + " into a new table, " + givesBack +
 			", then detach the partition and attach the copy in its place"
 	case len(children) == 1:
-		rebuild = "copy inheritance child " + children[0].Name + " into a new table, " + givesBack +
+		rebuild = "Copy inheritance child " + children[0].Name + " into a new table, " + givesBack +
 			", then make the copy inherit from the same parent in its place"
 	default:
-		rebuild = "copy each of the " + childrenPhrase(children) + " into a new table, " + givesBack +
+		rebuild = "Copy each of the " + childrenPhrase(children) + " into a new table, " + givesBack +
 			", then put each copy in its table's place: detach a partition and attach its copy, or make a child's copy inherit from the same parent"
 	}
 	switch {
-	case numbers == nil:
+	case numbers == nil, numbers.Left == 0:
 		return rebuild
-	case numbers.Left == 0:
-		return rebuild + "; until then no column number is free"
 	case numbers.Left == 1:
 		return rebuild + ", or add at most 1 column"
 	default:
@@ -1461,8 +1483,8 @@ func ColumnsPastLimit(ops []statement.Op, columns map[string]string, left int) (
 // declared by a domain the named one is defined over rather than by the
 // named one itself.
 func NotNullFromTypeHelp(typeName string) string {
-	return "the column's type, " + typeName + ", is a domain that makes it NOT NULL, so the column needs a default, " +
-		"and with one PostgreSQL rewrites the table to check every row against the domain; " + domainBaseTypePath
+	return "The column's type, " + typeName + ", is a domain that makes it NOT NULL, so the column needs a default. " +
+		"With one, PostgreSQL rewrites the table to check every row against the domain. " + domainBaseTypePath
 }
 
 // ConstrainedTypeHelp is the operator-facing manual path for adding a
@@ -1470,8 +1492,8 @@ func NotNullFromTypeHelp(typeName string) string {
 // rewrites the table to check every row against them, whatever default the
 // column is given.
 func ConstrainedTypeHelp(typeName string) string {
-	return "the column's type, " + typeName + ", is a domain with constraints, and PostgreSQL rewrites the table " +
-		"to check every row against them whatever default the column is given; " + domainBaseTypePath
+	return "The column's type, " + typeName + ", is a domain with constraints, and PostgreSQL rewrites the table " +
+		"to check every row against them whatever default the column is given. " + domainBaseTypePath
 }
 
 // domainBaseTypePath is the manual path for adding a column of a domain
@@ -1481,10 +1503,10 @@ func ConstrainedTypeHelp(typeName string) string {
 // constraints it inherits, so the type to use is the first one in the
 // chain that is not a domain, and the constraints are those of every
 // domain in it.
-const domainBaseTypePath = "add the column with the type the domain is defined over instead " +
+const domainBaseTypePath = "Add the column with the type the domain is defined over instead " +
 	"(for a domain over another domain, the first type in the chain that is not a domain), " +
-	"with NOT NULL and a constant DEFAULT if a domain in the chain declares NOT NULL, " +
-	"and add each CHECK the chain declares as NOT VALID, then VALIDATE CONSTRAINT"
+	"with NOT NULL and a constant DEFAULT if a domain in the chain declares NOT NULL. " +
+	"Add each CHECK the chain declares as NOT VALID, then VALIDATE CONSTRAINT"
 
 // notNullFromType returns the type op spells for its column when that type
 // is what makes the added column NOT NULL: the column spells neither NOT
@@ -1955,6 +1977,14 @@ func classifyOp(op statement.Op, st statement.Statement, facts Facts, sql string
 		d.Route, d.Reason = RouteNative, ReasonMetadataOnly
 		d.ProvenCatalogOnly = true
 
+	case statement.OpSetIdentity:
+		// The identity kind is a flag on the column's catalog row. The
+		// column's sequence and the table's rows are not touched, and no
+		// user code runs. Rows written later are checked against the new
+		// kind: GENERATED ALWAYS refuses an explicit value for the column.
+		d.Route, d.Reason = RouteNative, ReasonMetadataOnly
+		d.ProvenCatalogOnly = true
+
 	case statement.OpSetDefault:
 		// The new default applies to rows written later, so no row is
 		// read. The server coerces the expression to the column's type
@@ -2077,6 +2107,12 @@ func classifyOp(op statement.Op, st statement.Statement, facts Facts, sql string
 	case statement.OpCreateEnumType:
 		// Creating a type writes its catalog rows and locks nothing a
 		// session already uses: no table can use a type before it exists.
+		d.Route, d.Reason = RouteNative, ReasonMetadataOnly
+
+	case statement.OpCreateSequence:
+		// Creating a sequence writes its catalog rows and its one-row
+		// relation, and locks nothing a session already uses: no table
+		// can draw from a sequence before it exists.
 		d.Route, d.Reason = RouteNative, ReasonMetadataOnly
 
 	default:
@@ -2303,29 +2339,33 @@ func classifyRelabel(op statement.Op, facts Facts) (Route, Reason, bool) {
 	if facts.Storage != StoragePartitionedParent {
 		return RouteNative, ReasonBinaryCoercible, false
 	}
-	if facts.PartitionedIndexColumns == nil {
+	if facts.PartitionedIndexes == nil {
 		return RouteCopyAndSwap, ReasonTypeRewrite, true
 	}
-	if facts.PartitionedIndexColumns[op.Column] {
+	if len(facts.PartitionedIndexes[op.Column]) > 0 {
 		return RouteCopyAndSwap, ReasonTypeRewrite, false
 	}
 	return RouteNative, ReasonBinaryCoercible, false
 }
 
-// rebuildsPartitionedIndexes reports whether op is a type change on a
-// partitioned parent that a partitioned index reads and that, classified
+// rebuildsPartitionedIndexes names the partitioned indexes that read op's
+// column when op is a type change on a partitioned parent that, classified
 // against the same facts as a plain table's, would relabel in place: the
-// partitioned index is then the one thing that routes it to the rewrite
-// (classifyRelabel). A change that rewrites the column on a plain table too,
-// or one a fact was missing to prove, is not one.
-func rebuildsPartitionedIndexes(op statement.Op, facts Facts) bool {
-	if facts.Storage != StoragePartitionedParent || !facts.PartitionedIndexColumns[op.Column] {
-		return false
+// partitioned indexes are then the one thing that routes it to the rewrite
+// (classifyRelabel). It is nil for a change that rewrites the column on a
+// plain table too, or one a fact was missing to prove.
+func rebuildsPartitionedIndexes(op statement.Op, facts Facts) []preflight.PartitionedIndex {
+	indexes := facts.PartitionedIndexes[op.Column]
+	if facts.Storage != StoragePartitionedParent || len(indexes) == 0 {
+		return nil
 	}
 	plain := facts
 	plain.Storage = StorageHeap
 	route, _, unverified := classifyTypeChange(op, plain)
-	return route == RouteNative && !unverified
+	if route != RouteNative || unverified {
+		return nil
+	}
+	return indexes
 }
 
 // classifyTimeZoneSwap classifies a change between timestamp and

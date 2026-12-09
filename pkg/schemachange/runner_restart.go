@@ -90,12 +90,18 @@ func (r *Runner) refuseSwappedRestart(ctx context.Context, pool *pgxpool.Pool, l
 	_, err = InspectSwapped(ctx, pool, lock, proof, r.opts.Shadow)
 	switch {
 	case err == nil, errors.Is(err, ErrOldTableNotFound):
-		return refuse(CauseRestartSwapCommitted, nil, "checkpoint row for %s.%s is in phase %s and the catalog shows its swap committed; run the statement again, neither restarted nor discarded, to finish it", cp.Schema, cp.Table, cp.Phase)
+		return swapCommittedRestartRefusal(cp)
 	case errors.Is(err, ErrNotSwapped):
 		return nil
 	default:
 		return err
 	}
+}
+
+// swapCommittedRestartRefusal is the refusal of a restart or a discard of
+// the cutover row cp, whose swap committed.
+func swapCommittedRestartRefusal(cp checkpoint.Checkpoint) error {
+	return refuse(CauseRestartSwapCommitted, nil, "checkpoint row for %s.%s is in phase %s and the catalog shows its swap committed; run the statement again, neither restarted nor discarded, to finish it", cp.Schema, cp.Table, cp.Phase)
 }
 
 // discardUnrecorded drops a relation under the target's shadow name that

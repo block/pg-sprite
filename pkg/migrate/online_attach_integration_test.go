@@ -135,6 +135,7 @@ func TestRunAttachesAPartitionOnline(t *testing.T) {
 			assert.Equal(t, verdict.OutcomeRefused, v.Outcome)
 			assert.Equal(t, verdict.ReasonUnsupportedStatement, v.Reason)
 			assert.Equal(t, verdict.ClassByDesign, v.Class)
+			assert.Equal(t, verdict.CauseDefaultWriteWindow, v.Cause)
 			assert.Contains(t, v.Detail, "--accept-default-write-window "+schema+".orders")
 			assert.Empty(t, partitionBoundOf(t, pool, schema, "orders_2027"))
 			assert.Zero(t, constraintsOn(t, pool, schema, "orders_2027"))
@@ -191,6 +192,41 @@ func TestRunAttachesAPartitionOnline(t *testing.T) {
 			assert.Equal(t, verdict.ClassEnvironmental, v.Class)
 		})
 
+		// A partitioned table to attach that a parent key cannot be given is
+		// refused by design, by the dry run's admission and by the run,
+		// before the table gets anything: orders has PRIMARY KEY (id, day),
+		// and orders_2027 is partitioned by total, which the key does not
+		// contain, so PostgreSQL could never build the key on it.
+		t.Run("refuses a partitioned table a parent key cannot cover", func(t *testing.T) {
+			pool, opts, schema := newSchema(t)
+			_, err := pool.Exec(t.Context(), fmt.Sprintf(`
+				DROP TABLE %[1]s.orders_2027;
+				CREATE TABLE %[1]s.orders_2027 (
+				    id    bigint,
+				    day   date,
+				    total int
+				) PARTITION BY RANGE (total);
+				CREATE TABLE %[1]s.orders_2027_all PARTITION OF %[1]s.orders_2027 DEFAULT`, schema))
+			require.NoError(t, err)
+			attach := fmt.Sprintf(attachOrders2027, schema)
+
+			dry, refused, _, err := migrate.AdmitOnlineAttachCatalog(t.Context(), pool, parseOne(t, attach), schema, []string{attach}, false)
+			require.NoError(t, err)
+			require.True(t, refused)
+			assert.Equal(t, verdict.OutcomeRefused, dry.Outcome)
+			assert.Equal(t, verdict.ReasonUnsupportedStatement, dry.Reason)
+			assert.Equal(t, verdict.ClassByDesign, dry.Class)
+
+			v, err := migrate.Run(t.Context(), pool, parseOne(t, attach), opts)
+			require.NoError(t, err)
+			assert.Equal(t, verdict.OutcomeRefused, v.Outcome, v.Detail)
+			assert.Equal(t, verdict.ReasonUnsupportedStatement, v.Reason)
+			assert.Equal(t, verdict.ClassByDesign, v.Class)
+			assert.Equal(t, dry.Detail, v.Detail, "the dry run and the run refuse alike")
+			assert.Empty(t, partitionBoundOf(t, pool, schema, "orders_2027"))
+			assert.Zero(t, constraintsOn(t, pool, schema, "orders_2027"), "nothing was added")
+		})
+
 		// A row outside the bound fails the table's proof: a failed verdict
 		// whose code says the rows need correcting, the proof left NOT VALID
 		// on the table, and the table not attached.
@@ -240,6 +276,46 @@ func TestRunAttachesAPartitionOnline(t *testing.T) {
 			assert.Equal(t, verdict.OutcomeRefused, v.Outcome)
 			assert.Equal(t, verdict.ReasonRewriteRequired, v.Reason)
 			assert.Empty(t, partitionBoundOf(t, pool, schema, "orders_2027"))
+		})
+
+		// The parent's foreign key references accounts, partitioned in two.
+		// The online attach gives orders_2027 that key, validated against
+		// rows in both partitions of accounts, and the ATTACH adopts it, so
+		// orders_2027 ends with one foreign key to accounts, attached to the
+		// parent's, beside PostgreSQL's own copies for accounts' partitions.
+		t.Run("runs under a foreign key to a partitioned table", func(t *testing.T) {
+			pool, opts, schema := newSchema(t)
+			_, err := pool.Exec(t.Context(), fmt.Sprintf(`
+				CREATE TABLE %[1]s.accounts (
+				    id bigint PRIMARY KEY
+				) PARTITION BY RANGE (id);
+				CREATE TABLE %[1]s.accounts_low PARTITION OF %[1]s.accounts
+				    FOR VALUES FROM (0) TO (100);
+				CREATE TABLE %[1]s.accounts_high PARTITION OF %[1]s.accounts
+				    FOR VALUES FROM (100) TO (1000);
+				INSERT INTO %[1]s.accounts SELECT g FROM generate_series(1, 999) g;
+				ALTER TABLE %[1]s.orders
+				    ADD COLUMN account_id bigint
+				    CONSTRAINT orders_account_fk REFERENCES %[1]s.accounts (id);
+				ALTER TABLE %[1]s.orders_2027 ADD COLUMN account_id bigint;
+				UPDATE %[1]s.orders_2027 SET account_id = id * 3`, schema))
+			require.NoError(t, err)
+
+			v, err := migrate.Run(t.Context(), pool, parseOne(t, fmt.Sprintf(attachOrders2027, schema)), opts)
+			require.NoError(t, err)
+			assert.Equal(t, verdict.OutcomeExecuted, v.Outcome, v.Detail)
+			assert.Equal(t, "FOR VALUES FROM ('2027-01-01') TO ('2028-01-01')", partitionBoundOf(t, pool, schema, "orders_2027"))
+			var adopted int
+			require.NoError(t, pool.QueryRow(t.Context(), `
+				SELECT count(*)
+				  FROM pg_constraint k
+				  JOIN pg_constraint parent ON parent.oid = k.conparentid
+				 WHERE k.conrelid = $1::regclass
+				   AND k.contype = 'f'
+				   AND k.confrelid = $2::regclass
+				   AND parent.conname = 'orders_account_fk'`,
+				pgx.Identifier{schema, "orders_2027"}.Sanitize(), pgx.Identifier{schema, "accounts"}.Sanitize()).Scan(&adopted))
+			assert.Equal(t, 1, adopted, "orders_2027's one foreign key to accounts is attached to the parent's")
 		})
 	})
 }

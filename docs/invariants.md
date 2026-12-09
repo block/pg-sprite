@@ -822,7 +822,7 @@ lock itself before it reads the row or drops anything, and a held lock refuses i
 `TableLockHeldError`, touching nothing, so a discard cannot overlap a run on the table
 (`TestRunnerDiscardRefusesWhileARunHoldsTheTableLock`), and `Runner.DiscardGone`, the discard
 of a table dropped after its run stopped, takes the same lock by the table's names through the
-same `underDiscardLock`; `pkg/migrate` `RunRowSecurity`,
+same `underDiscardLock`, as `Runner.DiscardByName` does through whichever of the two it calls; `pkg/migrate` `RunRowSecurity`,
 `RunReviewedRowSecurity`, and `RunReviewedCreateWithRowSecurity` take the table's lock the same
 way, from `Options.Connection` proven to reach the pool's database, before they read the
 checkpoint row, and run the row security change under the session's `Bind` context, so a run in
@@ -974,14 +974,18 @@ progress and stops it with `Tracker.CancelBuild`; the stopped run fails with the
 index, which a rerun removes under proof and builds again
 (`TestAttachPartitionOnlineReportsAndCancelsAPlainIndexBuildOnTheTracker`,
 `TestAttachPartitionOnlineReportsAndCancelsAKeyIndexBuildOnTheTracker`,
-`TestEnsureAttachIndexesReportsAPartitionedBuildAsTheRunsStep`).
+`TestEnsureAttachIndexesReportsAPartitionedBuildAsTheRunsStep`). `AddPartitionedKeyAsStep`
+hands its tracker to each leaf's key build through the same `ensureLeafKeyExcept`, with the same
+outcome (`TestAddPartitionedKeyAsStepReportsAndCancelsALeafBuildOnTheTracker`,
+`TestAddPartitionedKeyAsStepReportsOnlyTheLeafBuildThatRuns`).
 *Enforced:* `pkg/progress` (`Tracker.Progress`, `progressReadTimeout`;
 `TestProgressRunsTheBuildReadDetachedFromTheObserver`,
 `TestProgressBuildReadDeadlineOutlastsTheServerStatementTimeout`, and
 `TestProgressReadCancelledMidQueryLeavesTheVerdictSessionUsable` in `pkg/executor`);
 `pkg/executor/attach_index.go` (`ensureAttachPlainIndex`), `pkg/executor/attach_index_partitioned.go`
 (`ensureAttachPartitionedIndex`), and `pkg/executor/partitioned_key_leaf.go`
-(`buildLeafKeyIndex`) hand the online attach's tracker to its concurrent builds;
+(`buildLeafKeyIndex`) hand the online attach's tracker to its concurrent builds, and
+`pkg/executor/partitioned_key_flow.go` (`ensureLeaves`) hands `AddPartitionedKeyAsStep`'s;
 `pkg/executor` `BuildPartitionedIndex` runs every step except a partition's concurrent build in
 its own transaction and refuses the step when the session's `lock_timeout` or `statement_timeout`
 is 0. Its `ALTER INDEX ... ATTACH PARTITION` holds `ACCESS EXCLUSIVE` on the partition's index
@@ -1036,7 +1040,10 @@ on the leaf and `ROW SHARE` on the referenced table under the caller's `Validate
 (`TestLeafForeignKeyStatementsLockModes`,
 `TestEnsureLeafForeignKeyTakesTheLeafBeforeTheReferencedTable`,
 `TestEnsureLeafForeignKeyAddGivesUpAtTheLockBudgetBehindAWriter`,
-`TestEnsureLeafForeignKeyValidateGivesUpAtItsLockTimeout`).
+`TestEnsureLeafForeignKeyValidateGivesUpAtItsLockTimeout`); a leaf step of the online partitioned
+`FOREIGN KEY` the server cancels to break a deadlock rolls back as
+`partitioned-foreign-key-deadlocked`, and a rerun resumes at that leaf
+(`TestAddPartitionedForeignKeyLeafStepDeadlock`).
 The online attach's foreign key step runs the same leaf step on a table to attach; on a partitioned
 one from PostgreSQL 18 its `ADD` recurses and holds `SHARE ROW EXCLUSIVE` on every partition of the
 table for the brief transaction, and its one `VALIDATE` scans every partition under one
@@ -1161,7 +1168,10 @@ checkpoint row in `cutover` is refused by `InspectResume` and `Reconciler.Reconc
 table bears the source name, and a reconcile that dropped the slot or recopied the shadow
 behind a committed swap would be acting on a live table; the `Runner` writes the row
 to `cutover` before it calls `Cutover`, and on resume hands a `cutover` row to `InspectSwapped`
-first, continuing at `DropOldTable` on a committed swap and back through verify and gate on
+first, continuing at `DropOldTable` on a committed swap (a live run's, with its slot gone, its
+publication left, or its slot standing: `TestRunFinishesALiveRunsCommittedSwapWithoutDecoding`,
+`TestRunFinishesALiveRunsCommittedSwapWhosePublicationOutlivedIt`,
+`TestRunFinishesALiveRunsCommittedSwapWhoseSlotOutlivedIt`) and back through verify and gate on
 `ErrNotSwapped` — a live run writes such a row back to `catching_up` before it reads its slot,
 so the resume inspection never meets a `cutover` row whose swap is known to have rolled back.
 A restart (`RunOptions.Restart`) or a discard (`Runner.Discard`) answers a `cutover` row the
@@ -1237,26 +1247,14 @@ build adopted from a partition, which the drop would take with it, refuses the u
 plain `DROP INDEX` names each one, and the transaction commits only once every proven OID is
 gone. The failed partition's own invalid index goes through the recovery above. Whatever it
 cannot prove or lock stays, and is named in `PartitionedIndexUnwindError.Remaining`.
-The one invalid index the diff does drop is a partitioned table's, the leftover of a
-partitioned index build, when the desired file no longer declares it
-(`unfinished-partitioned-index-drop`). The server will not drop it concurrently, so the
-proof and the drop share one transaction: the table's advisory lock, which a partitioned
-build holds for its whole run, including between two partitions when it holds no table
-lock, is taken without waiting and refuses the drop while held; a visible
-`pg_stat_progress_create_index` row on the table or any partition refuses it before the
-table lock is requested; then `ACCESS EXCLUSIVE` on the table, which reaches every
-partition and excludes every builder that is running or holds a lock there, including one
-this role cannot observe, and every attach, under bounded budgets, and under it the entry is re-read by OID — still the
-parent's partitioned index with the planned definition, still invalid — immediately before
-the plain `DROP INDEX`, whose effect is read back before the commit. A build someone runs
-by hand, statement by statement, holds no lock and shows no progress between two of its
-statements, so the advisory lock, which every pg-sprite build holds for its whole run, is
-the only guard for a build between steps; the hand-run build's next attach then fails, and
-nothing else is lost. A drop that makes way for an index the desired file redefines under
-the same name is not this drop: it keeps the accepted blocking drop. `migrate --alter`
-takes the same drop for the plain `DROP INDEX` of such an index, with the definition read
-from the live catalog just before in place of the planned one. A plain table's
-invalid index is still never dropped by the diff.
+The one invalid index the diff does drop is a partitioned table's unfinished build's
+leftover the desired file no longer declares (`unfinished-partitioned-index-drop`), proven
+not building under the table's advisory lock and `ACCESS EXCLUSIVE` and re-read by OID
+immediately before the plain `DROP INDEX`
+([rule](partitioned-index-build-design.md#rolling-back-an-unfinished-build)). `migrate
+--alter` takes the same drop for the plain `DROP INDEX` of such an index, with the
+definition read from the live catalog just before in place of the planned one. A plain
+table's invalid index is still never dropped by the diff.
 *Enforced:* `pkg/executor` recovery (`recoverAbandonedIndex`, shared by both entry points
 `RebuildAbandonedIndex` and `DropAbandonedIndex`): locked re-verification and rename,
 pre-/post-drop OID checks, droppability predicate, shared-budget accounting, with
@@ -1268,11 +1266,20 @@ database; the unwind in `pkg/executor/partitioned_index_unwind.go` (`proveUnwind
 `TestBuildPartitionedIndexNamesWhatRemainsWhenItsUnwindIsLockedOut`, and
 `TestBuildPartitionedIndexKeepsTheParentOverAnAdoptedIndex`; and
 `DropUnfinishedPartitionedIndex` for a partitioned table's leftover, with held-lock,
-visible-builder, and turned-valid refusal tests that drop nothing; its imperative front
+visible-builder, turned-valid, and replica identity refusal tests that drop nothing, and the
+same stops through `migrate.RunDesired` (`dropPlannedUnfinishedPartitionedIndex`,
+`plannedUnfinishedPartitionedIndexDrop`), with
+`TestRunDesiredStopsTheUnfinishedPartitionedIndexDropOfAnIndexThatTurnedValid`,
+`TestRunDesiredRefusesTheUnfinishedPartitionedIndexDropOfAReplicaIdentityIndex`,
+`TestRunDesiredRefusesTheUnfinishedPartitionedIndexDropWhenTheTableLockIsNotGranted`, and
+`TestRunDesiredLeavesAnUnattachedPartitionIndexWhenItDropsTheLeftover`; its imperative front
 door, `pkg/migrate` (`GateWithCatalog`, `admitUnfinishedPartitionedIndexDrop`), with
 `TestRunDropsAnUnfinishedPartitionedIndexBuildsLeftover`,
 `TestRunStopsTheUnfinishedIndexDropWhileTheTableLockIsHeld`,
-`TestRunStopsTheUnfinishedIndexDropWhileAPartitionIndexIsBuilding`, and
+`TestRunStopsTheUnfinishedIndexDropWhileAPartitionIndexIsBuilding`,
+`TestRunStopsTheUnfinishedPartitionedIndexDropOfAnIndexThatTurnedValid`,
+`TestRunRefusesTheUnfinishedPartitionedIndexDropOfAReplicaIdentityIndex`,
+`TestRunRefusesTheUnfinishedPartitionedIndexDropWhenTheTableLockIsNotGranted`, and
 `TestRunKeepsTheBlockingDropRefusalForAValidPartitionedIndex`, and in `internal/cli`
 `TestMigrateDropsAnUnfinishedPartitionedIndexBuildsLeftover` and
 `TestMigrateStopsTheUnfinishedIndexDropWhileTheTableLockIsHeld`. *Source:*
@@ -1451,7 +1458,8 @@ table since dropped refuses a create at the name
 `AdmitCreatePartition`, in its dry run, over a run stopped on a table of the new partition's
 name (`TestRunRefusesToCreateAPartitionOverAStoppedCopySwapRun`); and `AdmitStoppedRun`,
 `AdmitPlanStoppedRun`, and `AdmitRowSecurityStoppedRun` in the dry runs, which end in the
-refusal the apply gives, beside `ResumesStoppedRun`, which reads the same row to plan the resume
+refusal the apply gives, beside `ResumesStoppedRun`, which answers from the same read of the row
+(`ReadStoppedRun`) to plan the resume
 of the stopped statement and runs nothing, in the imperative dry run and for the first
 statement of the desired-state dry run's plan. The row security executors read no row themselves: a host reaches them
 through the migrate doors. `ALTER TYPE ... ADD VALUE` is exempt: it locks no table and changes
@@ -1632,7 +1640,7 @@ to the same rule (`goneRowProof`) and drops it, or one no row names, only throug
 publication `DROP TABLE` left publishing no table as the engine's (`TestRunnerDiscardGone*`,
 `TestReapOrphanSlotsRefusesAPublicationThatPublishesNoTable`); the slot
 is dropped once the swap has committed, before the old table is settled, and a run resumed on
-a swapped row drops the slot it left too). Each runner refuses the other kind's row as
+a swapped row drops the slot it left too, `TestRunFinishesALiveRunsCommittedSwapWhoseSlotOutlivedIt`). Each runner refuses the other kind's row as
 `resume-mode-mismatch`, an `environmental` refusal that writes nothing: a quiesced target's
 run never creates a slot and refuses a row naming a slot and publication, since a run without
 the slot would leave it behind as nobody's; a decoding target's run refuses a row that names
@@ -1832,7 +1840,20 @@ IDENTITY`, and the dependents RF-2 names), and `CheckCopySwapEnvironment`
 build runs as and an engine role's own grant does not cover, refused as a `PrivilegeError`
 naming the owner and the `GRANT` and pinned by
 `TestCheckCopySwapRefusesAnOwnerWithoutSchemaAccess` and
-`TestCopyAndSwapRefusesAnOwnerThatCannotCreateInTheSchema`; then `wal_level`, the derived
+`TestCopyAndSwapRefusesAnOwnerThatCannotCreateInTheSchema` — `USAGE` alone for a run that
+only finishes a committed swap (`CopySwapHeld.SwapCommitted`), which creates nothing and
+drops the retained source as the owner, pinned by
+`TestCheckCopySwapAsksFinishingACommittedSwapForTheOwnersUsageAlone`, and the same
+`USAGE` alone checked by `Runner.Discard` before it drops a shadow
+(`CheckCopySwapOwnerUsage`), pinned by
+`TestRunnerDiscardRefusesAnOwnerWithoutSchemaUsageBeforeDroppingAnything`, and by
+`Runner.DiscardGone` for the shadow's recorded owner (`CheckShadowOwnerUsage`), pinned by
+`TestRunnerDiscardGoneRefusesAShadowOwnerWithoutSchemaUsageBeforeDroppingAnything`;
+a discard's shape proof is checked against the relation under the table's name, by OID, under
+the table lock before anything is dropped (`requireProvenSource`), and `Runner.DiscardByName`
+proves the name once more when it no longer matches
+(`TestRunnerDiscardRefusesAShapeWhoseTableWasDroppedAfterTheProof`,
+`TestRunnerDiscardRefusesAShapeWhoseTableWasReplacedAfterTheProof`); then `wal_level`, the derived
 slot name's availability, slot and WAL-sender headroom — no free slot asked of a resume
 whose own slot `MeasureResumeHeld` finds standing (`CopySwapHeld.Slot`), since a clean
 resume reopens its stream on that slot and a reconcile drops it before creating the
@@ -1846,7 +1867,10 @@ starts over; a resume of a `cutover` row whose swap the catalog shows committed 
 WAL, and `MeasureResumeHeld` reports it as `SwapCommitted`, while a `cutover` row whose swap
 did not commit is measured as any resume, pinned by
 `TestCheckCopySwapAdmitsFinishingACommittedSwapOnATightVolume` and
-`TestCheckCopySwapStillAsksACutoverRowWhoseSwapDidNotCommitForTheCopy`; the target that
+`TestCheckCopySwapStillAsksACutoverRowWhoseSwapDidNotCommitForTheCopy`, a swap outcome read that
+fails returned rather than read as not committed by
+`TestCheckCopySwapReturnsASwapOutcomeReadThatFails`, and a row whose proof does not decode asked
+for the copy by `TestCheckCopySwapDoesNotAdmitARowWhoseProofDoesNotDecodeAsFinishingASwap`; the target that
 admission mints reports `FinishesCommittedSwap`, and a `Runner` that finds a row asking for
 more under its lock refuses it as `finish-admission-stale` before it writes, pinned by
 `TestRunRefusesAFinishOnlyTargetOnceTheRowIsDone` and

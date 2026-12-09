@@ -15,10 +15,7 @@ import (
 
 // keyColumnsRead is one relation's key columns as one read found them: every
 // key column in key order, or the first key column, in key order, the
-// relation does not have. The partitioned foreign key's parent step reads
-// its columns through it too and keeps only each column's attnum
-// (fkAttnums), so a change here to which columns are found or how one is
-// missing changes that step's proof as well.
+// relation does not have.
 type keyColumnsRead struct {
 	columns []leafKeyColumn
 	// lacksColumn is whether the relation does not have the key column
@@ -75,14 +72,7 @@ func readKeyColumnsOf(ctx context.Context, q querier, nodes []partitionNode, nam
 	for _, n := range nodes {
 		oids = append(oids, n.oid)
 	}
-	asked := names
-	var tooLong *string
-	for i, name := range names {
-		if len(name) > maxIdentifierBytes {
-			asked, tooLong = names[:i], &names[i]
-			break
-		}
-	}
+	asked, tooLong := askableColumnNames(names)
 	rows, err := q.Query(ctx, keyColumnsOfSQL, oids, asked)
 	if err != nil {
 		return nil, fmt.Errorf("read the key columns of %d tables: %w", len(nodes), err)
@@ -127,6 +117,21 @@ func readKeyColumnsOf(ctx context.Context, q querier, nodes []partitionNode, nam
 		}
 	}
 	return found, nil
+}
+
+// askableColumnNames splits names at the first name longer than
+// maxIdentifierBytes: the names before it, which a name[] can carry, and
+// that name, or nil when there is none. No column has such a name, and the
+// server refuses it in a name[] (SQLSTATE 42622) rather than read it as
+// missing, so a batched read asks for the names before it and records it
+// as missing from every relation that has all of those.
+func askableColumnNames(names []string) ([]string, *string) {
+	for i, name := range names {
+		if len(name) > maxIdentifierBytes {
+			return names[:i], &names[i]
+		}
+	}
+	return names, nil
 }
 
 // leafConstraintsRead is one leaf's PRIMARY KEY and UNIQUE constraints as one

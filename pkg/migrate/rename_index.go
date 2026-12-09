@@ -83,17 +83,8 @@ func renamedIndexFacts(ctx context.Context, pool *pgxpool.Pool, st statement.Sta
 // rename runs natively; a rename of an index that backs a constraint
 // renames the constraint and is refused as rewrite-required.
 func renameIndex(ctx context.Context, pool *pgxpool.Pool, st statement.Statement, opts Options, step int, renames *schemadiff.IndexRename, logger *slog.Logger) (verdict.Verdict, error) {
-	if opts.Force != "" {
-		return verdict.Verdict{}, fmt.Errorf("%w: force names a table, and this statement names an index; nothing was executed",
-			ErrIndexRenameAcknowledgement)
-	}
-	if opts.CopySwap.Restart != "" {
-		return verdict.Verdict{}, fmt.Errorf("%w: an index rename never runs through copy-and-swap; nothing was executed",
-			ErrIndexRenameAcknowledgement)
-	}
-	if opts.CopySwap.BlockWrites != "" {
-		return verdict.Verdict{}, fmt.Errorf("%w: block-writes names a table to fence, and an index rename never runs through copy-and-swap; nothing was executed",
-			ErrIndexRenameAcknowledgement)
+	if err := rejectIndexRenameAcks(opts); err != nil {
+		return verdict.Verdict{}, err
 	}
 	facts, err := LiveFacts(ctx, pool, st)
 	if err != nil {
@@ -133,6 +124,26 @@ func renameIndex(ctx context.Context, pool *pgxpool.Pool, st statement.Statement
 		return verdict.Verdict{}, fmt.Errorf("%w: index rename routed to disposition %q",
 			executor.ErrInvariantViolation, rs.Disposition)
 	}
+}
+
+// rejectIndexRenameAcks refuses the force, restart, and block-writes
+// acknowledgements for an ALTER INDEX ... RENAME TO, in that order: the
+// statement names an index, not a table, and never runs through
+// copy-and-swap, so none of them has anything to apply to.
+func rejectIndexRenameAcks(opts Options) error {
+	if opts.Force != "" {
+		return fmt.Errorf("%w: force names a table, and this statement names an index; nothing was executed",
+			ErrIndexRenameAcknowledgement)
+	}
+	if opts.CopySwap.Restart != "" {
+		return fmt.Errorf("%w: an index rename never runs through copy-and-swap; nothing was executed",
+			ErrIndexRenameAcknowledgement)
+	}
+	if opts.CopySwap.BlockWrites != "" {
+		return fmt.Errorf("%w: block-writes names a table to fence, and an index rename never runs through copy-and-swap; nothing was executed",
+			ErrIndexRenameAcknowledgement)
+	}
+	return nil
 }
 
 // executeIndexRename preflights the table that owns the renamed index,

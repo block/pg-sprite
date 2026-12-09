@@ -28,7 +28,7 @@ func newKong(t *testing.T, c *cli.CLI) *kong.Kong {
 // depend on the environment.
 func clearFlagEnv(t *testing.T) {
 	t.Helper()
-	for _, key := range []string{"PGSPRITE_URL", "PGSPRITE_CA_CERT"} {
+	for _, key := range []string{"PGSPRITE_URL", "PGSPRITE_CA_CERT", "PGSPRITE_REQUIRE_PQ_TLS"} {
 		t.Setenv(key, "")
 		require.NoError(t, os.Unsetenv(key))
 	}
@@ -54,6 +54,22 @@ func TestMigrateFlagsWireIntoDBConfig(t *testing.T) {
 	assert.Equal(t, 5*time.Second, cfg.LockTimeout)
 	assert.Equal(t, 30*time.Second, cfg.StatementTimeout, "statement_timeout keeps its default")
 	assert.Empty(t, cfg.CACertPath)
+	assert.False(t, cfg.RequirePQTLS)
+}
+
+// --require-pq-tls reaches the dbconn.Config the CLI dials every session
+// from: the pool and both of a run's dedicated connections.
+func TestRequirePQTLSFlagWiresIntoDBConfig(t *testing.T) {
+	c := cli.New("test")
+	k := newKong(t, c)
+	_, err := k.Parse([]string{
+		"migrate",
+		"--url", "postgres://user@localhost:5432/app?sslmode=verify-full",
+		"--alter", "ALTER TABLE t ADD COLUMN c int",
+		"--require-pq-tls",
+	})
+	require.NoError(t, err)
+	assert.True(t, c.Migrate.Config().RequirePQTLS)
 }
 
 // The CLI builds its own pool, so it raises the pool's default size to what

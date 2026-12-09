@@ -105,7 +105,11 @@ func (c *MigrateCmd) previewDesired(ctx context.Context, pool *pgxpool.Pool, out
 	if len(report.Statements) == 0 {
 		// The run refuses an empty plan for a table a copy-and-swap run is
 		// stopped on before it checks the pin, and so does the dry run.
-		refusal, refused, err := migrate.AdmitPlanStoppedRun(ctx, pool, report)
+		stopped, err := migrate.ReadStoppedRun(ctx, pool, report.Schema, report.Table)
+		if err != nil {
+			return err
+		}
+		refusal, refused, err := migrate.AdmitPlanStoppedRun(report, stopped)
 		if err != nil {
 			return err
 		}
@@ -142,8 +146,14 @@ func (c *MigrateCmd) previewDesired(ctx context.Context, pool *pgxpool.Pool, out
 		}
 		// The admitted plan's first statement meets a copy-and-swap run
 		// stopped on the table, which refuses it unless it is the stopped
-		// statement.
-		refusal, refused, err := migrate.AdmitPlanStoppedRun(ctx, pool, report)
+		// statement. The refusal and the resume below answer from this one
+		// read of the table's checkpoint row, taken once the admissions
+		// above have passed, so it is as fresh as the forecasts that use it.
+		stopped, err := migrate.ReadStoppedRun(ctx, pool, report.Schema, report.Table)
+		if err != nil {
+			return err
+		}
+		refusal, refused, err := migrate.AdmitPlanStoppedRun(report, stopped)
 		if err != nil {
 			return err
 		}
@@ -152,7 +162,7 @@ func (c *MigrateCmd) previewDesired(ctx context.Context, pool *pgxpool.Pool, out
 		}
 		// The stopped statement the run resumes is planned as the resume,
 		// as the imperative dry run plans it.
-		if report, err = markDesiredResume(ctx, pool, report); err != nil {
+		if report, err = markDesiredResume(report, stopped); err != nil {
 			return err
 		}
 	}
@@ -170,15 +180,12 @@ func (c *MigrateCmd) previewDesired(ctx context.Context, pool *pgxpool.Pool, out
 // it: a first statement the router did not already route to copy-and-swap
 // would change it, and is an invariant violation. The caller's statements,
 // and the first statement's decisions, are copied before they change.
-func markDesiredResume(ctx context.Context, pool *pgxpool.Pool, report plan.Report) (plan.Report, error) {
+func markDesiredResume(report plan.Report, stopped migrate.StoppedRun) (plan.Report, error) {
 	first, err := statement.ParseOne(report.Statements[0].SQL)
 	if err != nil {
 		return report, fmt.Errorf("parse planned statement 1 for a stopped copy-and-swap run: %w", err)
 	}
-	resume, resumes, err := migrate.ResumesStoppedRun(ctx, pool, first, report.Schema, report.Table, migrate.Options{})
-	if err != nil {
-		return report, err
-	}
+	resume, resumes := migrate.ResumesStoppedRun(first, stopped, migrate.Options{})
 	if !resumes {
 		return report, nil
 	}

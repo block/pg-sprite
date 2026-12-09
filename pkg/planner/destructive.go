@@ -56,6 +56,7 @@ func classifyDestructive(kind statement.OpKind) (destructive, classified bool) {
 		statement.OpAlterColumnType,
 		statement.OpSetDefault,
 		statement.OpDropDefault,
+		statement.OpSetIdentity,
 		statement.OpSetNotNull,
 		statement.OpSetColumnOptions,
 		statement.OpRenameColumn,
@@ -70,7 +71,8 @@ func classifyDestructive(kind statement.OpKind) (destructive, classified bool) {
 		statement.OpCreateIndex,
 		statement.OpReindex,
 		statement.OpAddEnumValue,
-		statement.OpCreateEnumType:
+		statement.OpCreateEnumType,
+		statement.OpCreateSequence:
 		return false, true
 	default:
 		return true, false

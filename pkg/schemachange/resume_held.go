@@ -90,10 +90,23 @@ func MeasureResumeHeld(ctx context.Context, pool *pgxpool.Pool, store *checkpoin
 // unknown phase — are not resumes here; the run decides those itself under
 // its lock. Any other error is returned.
 func resumableRow(ctx context.Context, store *checkpoint.Store, schema, table string) (checkpoint.Checkpoint, bool, error) {
+	cp, found, err := inspectRow(ctx, store, schema, table)
+	if err != nil || !found {
+		return checkpoint.Checkpoint{}, false, err
+	}
+	return cp, !cp.Phase.Terminal(), nil
+}
+
+// inspectRow reads the table's checkpoint row, terminal or not, and reports
+// whether there is one this engine can read. The row-level outcomes Inspect
+// reports — no row, no table, a table an older engine shaped, a row in
+// another format or an unknown phase — are reported as no row, since the
+// run decides those itself under its lock. Any other error is returned.
+func inspectRow(ctx context.Context, store *checkpoint.Store, schema, table string) (checkpoint.Checkpoint, bool, error) {
 	cp, err := store.Inspect(ctx, schema, table)
 	switch {
 	case err == nil:
-		return cp, !cp.Phase.Terminal(), nil
+		return cp, true, nil
 	case errors.Is(err, checkpoint.ErrNotFound),
 		errors.Is(err, checkpoint.ErrTableMissing),
 		errors.Is(err, checkpoint.ErrTableBehind):
