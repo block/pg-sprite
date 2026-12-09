@@ -76,7 +76,7 @@ func TestMigrateRequiresOneInput(t *testing.T) {
 	parser, err := kong.New(root, kong.Vars{"version": "test"})
 	require.NoError(t, err)
 	_, err = parser.Parse([]string{"migrate", "--url", "postgres://localhost/test"})
-	require.EqualError(t, err, "migrate: provide exactly one of --alter or --desired")
+	require.EqualError(t, err, "migrate: provide exactly one of --alter, --desired, or --manifest")
 }
 
 func TestMigrateAlterRejectsSchemaFlag(t *testing.T) {
@@ -84,7 +84,7 @@ func TestMigrateAlterRejectsSchemaFlag(t *testing.T) {
 	parser, err := kong.New(root, kong.Vars{"version": "test"})
 	require.NoError(t, err)
 	_, err = parser.Parse([]string{"migrate", "--url", "postgres://localhost/test", "--alter", "ALTER TABLE documents ADD COLUMN body text", "--schema", "app"})
-	require.EqualError(t, err, "migrate: --schema requires --desired; qualify the table in --alter instead")
+	require.EqualError(t, err, "migrate: --schema requires --desired or --manifest; qualify the table in --alter instead")
 }
 
 func TestMigrateAlterRejectsExtensionSchemaFlag(t *testing.T) {

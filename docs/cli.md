@@ -646,6 +646,58 @@ run ends by planning again to confirm nothing is left.
   `--foreign-key-schema auth`. Without it the file is refused before
   anything is planned.
 
+### Apply a schema directory
+
+A schema directory usually carries a psql manifest that includes its files in
+load order. `migrate --manifest` converges every file it includes in one run,
+on one connection:
+
+```sql
+-- schema/schema.sql
+\i types/order_status.sql
+\i tables/users.sql
+\i tables/orders.sql
+```
+
+```console
+$ pg-sprite migrate --schema shop --manifest schema/schema.sql
+types/order_status.sql
+executed natively
+  statement: CREATE TYPE shop.order_status AS ENUM ('new', 'paid', 'shipped')
+  detail:    committed within budgets (lock 3s, statement 30s): created enum type shop.order_status, and no table was locked
+executed-natively: converged: all 1 planned statements committed and a fresh plan is empty
+tables/users.sql
+executed natively
+  table:     shop.users
+  statement: CREATE TABLE shop.users (id bigint PRIMARY KEY, email text NOT NULL)
+  detail:    committed within budgets (lock 3s, statement 30s): the change was effectively instant
+executed-natively: created: all 1 planned statements committed
+tables/orders.sql
+executed natively
+  table:     shop.orders
+  statement: CREATE TABLE shop.orders (id bigint PRIMARY KEY, user_id bigint NOT NULL REFERENCES shop.users (id), status order_status NOT NULL DEFAULT 'new')
+  detail:    committed within budgets (lock 3s, statement 30s): the change was effectively instant
+executed-natively: created: all 1 planned statements committed
+manifest executed-natively: every one of the 3 files converged, running 3 planned statements
+```
+
+- The manifest holds only blank lines, `--` comments, and `\i`, `\ir`,
+  `\include`, or `\include_relative` lines. Each names a file relative to the
+  manifest's own directory. Any other line, and a file included twice, fail
+  before pg-sprite connects.
+- Every file is parsed before anything runs. A file `migrate --desired` would
+  refuse, or two files that declare the same name, refuse the whole run, and
+  nothing runs.
+- Each file then runs as `migrate --desired` would run it, in manifest order.
+  The run stops at the first file whose run is refused or fails. The files
+  before it stay converged, and the result names the files that did not run.
+- pg-sprite does not work out the order. List a type's or a referenced
+  table's file before the files that use it.
+- Flags that tune one file's plan, such as `--dry-run`,
+  `--expect-fingerprint`, and `--allow-destructive`, are refused with
+  `--manifest`. Review and run that file with `--desired`.
+- `--json` prints every file's result in one `ManifestResult`.
+
 ### Apply a reviewed drop
 
 A plan that drops live structure (a column, a constraint, an index, or a

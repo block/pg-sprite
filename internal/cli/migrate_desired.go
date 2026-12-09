@@ -24,8 +24,11 @@ import (
 )
 
 func (c *MigrateCmd) validateInput() error {
-	if (c.Alter == "") == (c.Desired == "") {
-		return errors.New("provide exactly one of --alter or --desired")
+	if inputCount(c.Alter, c.Desired, c.Manifest) != 1 {
+		return errors.New("provide exactly one of --alter, --desired, or --manifest")
+	}
+	if c.Manifest != "" {
+		return c.validateManifestInput()
 	}
 	if c.Desired == "" && c.ExpectFingerprint != "" {
 		return errors.New("--expect-fingerprint requires --desired: it pins a desired-state plan, and --alter runs one statement with no plan to pin")
@@ -52,6 +55,17 @@ func (c *MigrateCmd) validateInput() error {
 		}
 	}
 	return nil
+}
+
+// inputCount is how many of the inputs are set.
+func inputCount(inputs ...string) int {
+	n := 0
+	for _, in := range inputs {
+		if in != "" {
+			n++
+		}
+	}
+	return n
 }
 
 // desiredOptions is the run policy for a desired-state run. Its destructive

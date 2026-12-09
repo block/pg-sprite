@@ -31,6 +31,9 @@ func (c *MigrateCmd) run(ctx context.Context, out io.Writer) error {
 	if c.Desired != "" {
 		return c.runDesired(ctx, out)
 	}
+	if c.Manifest != "" {
+		return c.runManifest(ctx, out)
+	}
 	if c.DryRun {
 		return c.runDryRun(ctx, out)
 	}
