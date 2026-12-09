@@ -155,6 +155,7 @@ func siteRefusals() []siteRefusal {
 		{"copy-and-swap-run-stopped", copySwapRunStoppedRefusal()},
 		{"row-security-unsupported", rowSecurityUnsupportedRefusal()},
 		{"row-security-missing-table", plan.RowSecurityMissingTableRefusal()},
+		{"run-lock-held", runLockHeldRefusal()},
 	}
 }
 

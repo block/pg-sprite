@@ -9,6 +9,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/block/pg-sprite/pkg/dbconn"
 	"github.com/block/pg-sprite/pkg/diffplan"
 	"github.com/block/pg-sprite/pkg/executor"
 	"github.com/block/pg-sprite/pkg/plan"
@@ -156,6 +157,10 @@ type DesiredResult struct {
 	// table committed, so a failed result carrying it committed everything
 	// and a converged one proved it.
 	Convergence *Convergence `json:"convergence,omitempty"`
+	// RunLockHolders names the sessions that held the caller-named run lock
+	// when the run was refused with reason run-lock-held; empty for every
+	// other result.
+	RunLockHolders []verdict.RunLockHolder `json:"run_lock_holders,omitempty"`
 }
 
 // ConvergenceStatus is what the plan derived again after a desired-state
@@ -288,18 +293,34 @@ func (r DesiredResult) refused(ref verdict.Refusal, detail string) DesiredResult
 // refused or failed one. A create reports each statement of the desired
 // file as its step.
 //
+// With Options.RunLock set, RunDesired holds that lock for the whole call,
+// as the field describes: taken and confirmed from the pool before the plan
+// is derived, confirmed again before each planned statement runs, and
+// released as RunDesired returns. A key other sessions hold for the whole
+// wait is a whole-run refusal with reason run-lock-held whose
+// RunLockHolders names them.
+//
 // RunDesired does not close the pool; one pool serves any number of calls.
 func RunDesired(ctx context.Context, pool *pgxpool.Pool, req DesiredRequest, opts Options) (result DesiredResult, err error) {
 	defer func() { opts.finishProgress(result.Outcome, err) }()
-	return runDesired(ctx, pool, req, opts, nil)
+	// The acknowledgements are rejected before the lock is taken, so a
+	// request that can never run waits for nothing.
+	if err := rejectDesiredAcks(opts); err != nil {
+		return DesiredResult{}, err
+	}
+	return holdRunLock(ctx, pool, opts, runLockHeldResult, DesiredResult.runLockLost,
+		func(ctx context.Context, lock *dbconn.RunLockSession) (DesiredResult, error) {
+			return runDesired(ctx, pool, req, opts, lock, nil)
+		})
 }
 
-// runDesired is RunDesired. When refuseMissing is set, the run only
+// runDesired is RunDesired under lock, the run lock session holdRunLock
+// took, nil when the run holds none. When refuseMissing is set, the run only
 // converges a table that exists: a plan that finds the table missing
 // returns refuseMissing's result instead of taking the create path, and
 // nothing runs. The check is on the plan this run derives and executes, so
 // a table dropped after the caller last looked is still never created.
-func runDesired(ctx context.Context, pool *pgxpool.Pool, req DesiredRequest, opts Options, refuseMissing func(plan.Report) DesiredResult) (DesiredResult, error) {
+func runDesired(ctx context.Context, pool *pgxpool.Pool, req DesiredRequest, opts Options, lock *dbconn.RunLockSession, refuseMissing func(plan.Report) DesiredResult) (DesiredResult, error) {
 	// The acknowledgements are rejected before the policy is validated, so
 	// a caller that left two set gets the first one's sentinel rather than
 	// the validation error for the pair.
@@ -374,7 +395,7 @@ func runDesired(ctx context.Context, pool *pgxpool.Pool, req DesiredRequest, opt
 		// the whole plan through the executor's greenfield sequence — the
 		// per-statement Run pipeline executePlan runs states facts about an existing
 		// table and its gate refuses CREATE TABLE outright.
-		return runCreate(ctx, pool, req, report, opts)
+		return runCreate(ctx, pool, req, report, opts, lock)
 	}
 	stopped, admitted, err := admitCopySwap(ctx, pool, report, opts)
 	if err != nil {
@@ -405,7 +426,7 @@ func runDesired(ctx context.Context, pool *pgxpool.Pool, req DesiredRequest, opt
 		return stopped, nil
 	}
 
-	return executePlan(ctx, pool, report, opts, req.AllowDestructive, req.AcceptBlocking, func(ctx context.Context) (plan.Report, error) {
+	return executePlan(ctx, pool, report, opts, lock, req.AllowDestructive, req.AcceptBlocking, func(ctx context.Context) (plan.Report, error) {
 		return diffplan.Plan(ctx, pool, diffplan.Request{Schema: req.Schema, Desired: req.Desired, ForeignKeySchemas: req.ForeignKeySchemas})
 	})
 }
@@ -422,9 +443,16 @@ func runDesired(ctx context.Context, pool *pgxpool.Pool, req DesiredRequest, opt
 // acceptBlocking names the table. Any other statement is refused by Run's
 // gate as it would be on its own. A converged run that committed a blocking
 // drop ends executed-without-online-safety rather than executed.
-func executePlan(ctx context.Context, pool *pgxpool.Pool, report plan.Report, opts Options, allowDestructive, acceptBlocking string, replan func(context.Context) (plan.Report, error)) (DesiredResult, error) {
+func executePlan(ctx context.Context, pool *pgxpool.Pool, report plan.Report, opts Options, lock *dbconn.RunLockSession, allowDestructive, acceptBlocking string, replan func(context.Context) (plan.Report, error)) (DesiredResult, error) {
 	result := DesiredResult{Plan: report}
 	for i, ps := range report.Statements {
+		// INV: LK-6 — a run holding a run lock confirms it before each
+		// statement, so a lost key stops the run at the next statement.
+		if err := confirmRunLock(ctx, pool, lock); err != nil {
+			result.Outcome = verdict.OutcomeFailed
+			result.Detail = committedPrefixDetail(i, len(report.Statements), stoppedBeforeVerdict)
+			return result, fmt.Errorf("planned statement %d: %w", i+1, err)
+		}
 		st, err := statement.ParseOne(ps.SQL)
 		if err != nil {
 			// The planned SQL is engine-generated: a reparse failure is a
@@ -572,12 +600,16 @@ func (r DesiredResult) unproven(n int, err error) (DesiredResult, error) {
 // disclose exactly how far the create got, and a rerun re-derives the plan
 // against the live catalog — which now sees the table — and converges the
 // remainder through the alter loop.
-func runCreate(ctx context.Context, pool *pgxpool.Pool, req DesiredRequest, report plan.Report, opts Options) (DesiredResult, error) {
+func runCreate(ctx context.Context, pool *pgxpool.Pool, req DesiredRequest, report plan.Report, opts Options, lock *dbconn.RunLockSession) (DesiredResult, error) {
 	result := DesiredResult{Plan: report}
 	stopBefore := func(err error) (DesiredResult, error) {
 		result.Outcome = verdict.OutcomeFailed
 		result.Detail = committedPrefixDetail(0, len(report.Statements), stoppedBeforeVerdict)
 		return result, err
+	}
+	// INV: LK-6 — a run holding a run lock confirms it before the create.
+	if err := confirmRunLock(ctx, pool, lock); err != nil {
+		return stopBefore(err)
 	}
 	// INV: ST-2 — the stopped run's row is read before anything is created,
 	// so the create never builds a table beside a row that describes

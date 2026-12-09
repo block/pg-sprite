@@ -143,6 +143,11 @@ const (
 	// to keep an invariant. Cause carries the route's own refusal token
 	// (see docs/refusal-classes.md), Class its routing class.
 	ReasonCopyAndSwapRefused Reason = "copy-and-swap-refused"
+	// ReasonRunLockHeld: the run was asked to hold a caller-named advisory
+	// lock for its whole length, and other sessions still held that key,
+	// exclusively or shared, when the wait for it ran out. Nothing was
+	// planned or executed; RunLockHolders names the holders.
+	ReasonRunLockHeld Reason = "run-lock-held"
 )
 
 // Reasons returns the closed set of non-zero Reason values. It is part of
@@ -164,6 +169,7 @@ func Reasons() []Reason {
 		ReasonCreateCollision,
 		ReasonDeclarativeForeignKey,
 		ReasonCopyAndSwapRefused,
+		ReasonRunLockHeld,
 	}
 }
 
@@ -929,6 +935,10 @@ type Verdict struct {
 	// transactions that overlapped it, so the lock was never requested; nil
 	// for every verdict that did not end on such a holder.
 	LockHolder *LockHolder `json:"lock_holder,omitempty"`
+	// RunLockHolders names the sessions that held the caller-named run lock
+	// when a verdict was refused with reason run-lock-held; empty for every
+	// other verdict.
+	RunLockHolders []RunLockHolder `json:"run_lock_holders,omitempty"`
 	// StandingRun is set on a copy-and-swap-refused verdict whose refusal
 	// stopped a run, or refused its resume, with its checkpoint row
 	// standing and names what that run leaves: the cutover's

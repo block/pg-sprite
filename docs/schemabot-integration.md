@@ -1723,6 +1723,21 @@ and PostgreSQL `lock_timeout`). Contract points for the PostgreSQL adapter:
   MySQL-only semantics ("revertible via rollback", "reads still work") must never leak into
   the shared fallback.
 
+### Holding the application's own schema lock
+
+An application that serializes its schema changes on one bigint advisory key hands it to
+`migrate.Run` or `migrate.RunDesired` as `Options.RunLock` (`Key`, `Wait`, and an optional
+`Keepalive`), with `Options.Connection` set, rather than holding the key on a connection
+of the adapter's own: if that connection dropped, the run would go on unprotected. The
+engine holds the key exclusively on a dedicated session for the whole call
+([LK-6](invariants.md#lk-6--a-caller-named-run-lock-is-held-for-the-whole-run-or-the-run-stops)).
+Route the outcomes this way:
+
+| Outcome | Adapter action |
+| --- | --- |
+| `run-lock-held` refusal (class `environmental`, exit 2) | **Retry later**: other sessions held the key, exclusively or shared, for the whole `Wait`; `run_lock_holders` (`Verdict.RunLockHolders`, `DesiredResult.RunLockHolders`) names each `pid`, `application_name`, and `mode`. Nothing was planned or executed |
+| An error matching `dbconn.ErrRunLockLost` (and `dbconn.ErrInvariantViolation`) | **Stop and investigate**: the key was lost, or not shown held at release, while the run held it. The statement in flight was cancelled and the run stopped before its next statement; statements that committed before stay, and an executed outcome is reported failed (`code: invariant-violation` on an imperative verdict). Find why the session ended before running again |
+
 ## Stopping, resuming, and starting over
 
 A copy-and-swap run is one process holding one table lock session, and its whole lifecycle
