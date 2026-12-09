@@ -536,6 +536,42 @@ verdict and exits 2. Passing it does not mean planning will succeed: `diff`
 can still refuse a table shape or a difference from the live table that `lint`
 does not inspect.
 
+`pg-sprite lint --source-dir schema` checks a whole schema directory the same
+way, still without a database:
+
+```console
+$ pg-sprite lint --source-dir schema --exclude seeds
+desired file: /srv/app/schema/types/order_status.sql (enum_type)
+
+lint:
+  /srv/app/schema/types/order_status.sql — no findings
+
+desired file: /srv/app/schema/tables/public/orders.sql (table)
+
+lint:
+  /srv/app/schema/tables/public/orders.sql — no findings
+
+summary:
+  2 files: 2 clean, 0 refused, 0 errors
+```
+
+- It takes every `*.sql` file under the directory and checks them in the load
+  order `diff --desired DIR` uses: enum type files first, then table files,
+  then each file pg-sprite does not admit, which has its refusal as its
+  section. `--exclude GLOB` leaves files out as it does for `diff`.
+- Two files that declare the same table or enum type fail the later one,
+  which names the first: the desired state would be ambiguous.
+- The exit code is the worst file's: 1 when any file failed, else 2 when any
+  file was refused, else 0. A directory with no `.sql` file left to check is
+  an error.
+- `--json` prints one document: `format_version` (`1`), `directory`, `files`
+  in load order, and `summary` with the counts `files`, `clean`, `refused`, and
+  `errors`. Each `files` entry has `path`, `kind`, `outcome` (`clean`,
+  `refused`, or `error`), and either `result`, the document `lint --desired
+  --json` prints for that file alone, or `error`.
+- It cannot be combined with a file argument or with `--desired`, since it
+  already checks each file as a desired file.
+
 ### Review the plan for an edited file
 
 Add a column and an index to `schema/orders.sql`:

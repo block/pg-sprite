@@ -58,12 +58,12 @@ func TestFindDesiredFilesRecursesAndExcludes(t *testing.T) {
 	assert.Equal(t, []string{"tables/public/users.sql", "types/status.sql"}, relPaths(t, root, kept))
 }
 
-// A directory with no .sql file left to diff is an error, so a mistyped
+// A directory with no .sql file left to check is an error, so a mistyped
 // path or an over-broad exclude never passes as a clean run.
 func TestFindDesiredFilesRefusesAnEmptyRun(t *testing.T) {
 	root := writeDesiredTree(t, map[string]string{"seeds/users.sql": "INSERT INTO users VALUES (1);"})
 	_, err := findDesiredFiles(root, []string{"seeds"})
-	require.ErrorContains(t, err, "holds no .sql file to diff")
+	require.ErrorContains(t, err, "holds no .sql file to check")
 }
 
 // A malformed glob is rejected when the flags are validated.

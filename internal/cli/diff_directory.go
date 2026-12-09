@@ -55,7 +55,7 @@ func (c *DiffCmd) runDirectory(ctx context.Context, out io.Writer) error {
 		if c.JSON {
 			target = &section
 		} else {
-			c.writeFileHeader(w, entry)
+			writeDesiredFileHeader(w, c.SQL, entry)
 		}
 		changes := false
 		fileErr := c.diffEntry(ctx, target, pools, entry, &changes)
@@ -76,7 +76,7 @@ func (c *DiffCmd) runDirectory(ctx context.Context, out io.Writer) error {
 			continue
 		}
 		if outcome == desiredOutcomeError {
-			c.writeFileError(w, fileErr)
+			writeDesiredFileError(w, c.SQL, fileErr)
 		}
 		if w.err != nil {
 			return w.err
@@ -102,10 +102,11 @@ func (c *DiffCmd) diffEntry(ctx context.Context, out io.Writer, pools *runPool, 
 	return fileCmd.diffFile(ctx, out, pools, entry.file)
 }
 
-// writeFileHeader opens one file's section of the text or --sql output.
-func (c *DiffCmd) writeFileHeader(w *stickyWriter, entry desiredEntry) {
+// writeDesiredFileHeader opens one file's section of a directory run's text
+// output, or of its --sql output when sqlFormat is set.
+func writeDesiredFileHeader(w *stickyWriter, sqlFormat bool, entry desiredEntry) {
 	header := fmt.Sprintf("desired file: %s (%s)", entry.path, entry.kind)
-	if c.SQL {
+	if sqlFormat {
 		w.printf("%s%s\n", blankLineAfterFirst(w), sqlDiagnosticComment(header))
 		return
 	}
@@ -113,11 +114,11 @@ func (c *DiffCmd) writeFileHeader(w *stickyWriter, entry desiredEntry) {
 	w.printf("\n")
 }
 
-// writeFileError reports, in its file's section, the error a file failed
-// with, which a single-file run would have printed on stderr. The header
-// already ended in a blank line, so the entry starts without one.
-func (c *DiffCmd) writeFileError(w *stickyWriter, fileErr error) {
-	if c.SQL {
+// writeDesiredFileError reports, in its file's section, the error a file
+// failed with, which a single-file run would have printed on stderr. The
+// header already ended in a blank line, so the entry starts without one.
+func writeDesiredFileError(w *stickyWriter, sqlFormat bool, fileErr error) {
+	if sqlFormat {
 		w.printf("%s\n", sqlDiagnosticComment("error: "+fileErr.Error()))
 		return
 	}

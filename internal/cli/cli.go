@@ -338,9 +338,32 @@ func (c *FmtCmd) Run() error { return c.runFmt(os.Stdin, os.Stdout) }
 type LintCmd struct {
 	OutputFlags `embed:""`
 
-	Path    string `arg:"" optional:"" help:"DDL file to lint; stdin when omitted." type:"existingfile"`
-	JSON    bool   `help:"Emit the findings report as JSON."`
-	Desired bool   `help:"Check the file as a desired schema file (one CREATE TABLE, its indexes, and its row security) instead of a DDL script. A file the desired-file admission refuses prints its refusal verdict and exits 2; planning can still refuse what admission does not inspect. Unlike diff and migrate, --desired here takes no value: pass the file as the argument."`
+	Path      string   `arg:"" optional:"" help:"DDL file to lint; stdin when omitted." type:"existingfile"`
+	JSON      bool     `help:"Emit the findings report as JSON."`
+	SourceDir string   `help:"Check every *.sql file under DIR, recursively, as a desired schema file, offline and in one run: enum types first and tables next, each file in path order within its kind, with a verdict per file and a closing summary. Two files that declare the same table or enum type fail the later one. The run exits 1 when any file failed, else 2 when any file was refused, else 0. Cannot be combined with a file argument or --desired." name:"source-dir" type:"existingdir" placeholder:"DIR"`
+	Exclude   []string `help:"Leave out of a --source-dir run each file or directory whose path relative to the directory matches GLOB (path.Match syntax, / separated), such as seeds or schema.sql; a matched directory leaves out everything under it. Repeat or comma-separate for several." name:"exclude" placeholder:"GLOB"`
+	Desired   bool     `help:"Check the file as a desired schema file (one CREATE TABLE, its indexes, and its row security) instead of a DDL script. A file the desired-file admission refuses prints its refusal verdict and exits 2; planning can still refuse what admission does not inspect. Unlike diff and migrate, --desired here takes no value: pass the file as the argument."`
+}
+
+// Validate rejects flag combinations with no coherent meaning: --source-dir
+// names its own input, so it takes no file argument, and it already checks
+// each file as a desired file, so --desired would name a second mode for
+// the same run. --exclude only narrows a --source-dir run, and a pattern
+// that is not a valid glob is rejected before anything is read.
+func (c *LintCmd) Validate() error {
+	if c.SourceDir == "" {
+		if len(c.Exclude) > 0 {
+			return errors.New("--exclude applies only with --source-dir")
+		}
+		return nil
+	}
+	if c.Path != "" {
+		return errors.New("--source-dir cannot be combined with a file argument: it checks every .sql file under the directory")
+	}
+	if c.Desired {
+		return errors.New("--source-dir cannot be combined with --desired: it already checks each file as a desired schema file")
+	}
+	return validateExcludes(c.Exclude)
 }
 
 // Run implements the lint subcommand.
