@@ -79,15 +79,18 @@ func IntrospectSequence(ctx context.Context, db *pgxpool.Pool, schema, name stri
 			"%w: %s is a relation that is not a sequence, and a plan never replaces a relation",
 			ErrUnsupportedChange, qualified)
 	}
-	if unlogged {
-		return Sequence{}, unsupported(CauseSequencePersistence,
-			"%w: sequence %s is unlogged and its file declares a logged sequence; make it logged with ALTER SEQUENCE %s SET LOGGED",
-			ErrUnsupportedChange, qualified, qualified)
-	}
+	// Ownership is checked first: an unlogged table's serial or identity
+	// sequence is unlogged too, and making it logged would not let a
+	// sequence file declare it.
 	if ownedBy != nil {
 		return Sequence{}, unsupported(CauseSequenceOwned,
 			"%w: sequence %s belongs to column %s, so that table's file declares it, not a sequence file of its own",
 			ErrUnsupportedChange, qualified, *ownedBy)
+	}
+	if unlogged {
+		return Sequence{}, unsupported(CauseSequencePersistence,
+			"%w: sequence %s is unlogged and its file declares a logged sequence; make it logged with ALTER SEQUENCE %s SET LOGGED",
+			ErrUnsupportedChange, qualified, qualified)
 	}
 	if dataType == nil || start == nil || minValue == nil || maxValue == nil || increment == nil || cache == nil || cycle == nil {
 		return Sequence{}, fmt.Errorf("introspect sequence %s: pg_sequence holds no row for it", qualified)

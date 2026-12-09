@@ -78,7 +78,7 @@ func TestRunDesiredSequenceCreatesAMissingSequence(t *testing.T) {
 // A live sequence whose parameters differ from its file, or that is
 // unlogged, is refused for the direct operator, naming what differs. A live
 // sequence a column owns is refused by design, naming the column whose
-// table's file declares it, and a name a table holds is a capability
+// table's file declares it, even when it is unlogged with its table, and a name a table holds is a capability
 // boundary. No run touches the live relation. A server older than
 // unlogged sequences refuses to create one, so it has none to refuse.
 func TestRunDesiredSequenceRefusesWhatItCannotConverge(t *testing.T) {
@@ -104,6 +104,9 @@ func TestRunDesiredSequenceRefusesWhatItCannotConverge(t *testing.T) {
 			"is unlogged and its file declares a logged sequence", verdict.ClassNoOnlineSafetyProblem, verdict.OwnerDirectOperator,
 			unloggedSequencesSince},
 		{"a serial column owns it", `CREATE TABLE %s.t (id serial)`,
+			`CREATE SEQUENCE t_id_seq AS integer;`,
+			".t.id, so that table's file declares it", verdict.ClassByDesign, "", 0},
+		{"a serial column of an unlogged table owns it", `CREATE UNLOGGED TABLE %s.t (id serial)`,
 			`CREATE SEQUENCE t_id_seq AS integer;`,
 			".t.id, so that table's file declares it", verdict.ClassByDesign, "", 0},
 		{"an identity column owns it", `CREATE TABLE %s.t (id bigint GENERATED ALWAYS AS IDENTITY)`,
