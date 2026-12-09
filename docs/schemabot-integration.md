@@ -214,6 +214,18 @@ implementation time):
   names the holder the drop waits for outside the lock queue, and cancelling the step's
   context during that wait ends it before the drop requests the table's lock, so the
   table stays. `executor.ExecuteDropTable` runs the same drop untracked.
+  To keep the table recoverable for a while instead, as SchemaBot's pending-drops
+  quarantine does for MySQL, call `executor.ExecuteQuarantineTableWithProgress` with a
+  quarantine schema name the adapter chooses and records, at most 63 bytes and borne by
+  no schema. It makes the drop's checks under the same lock and refuses where the drop
+  would, then creates that schema and moves the table into it, keeping the table's own
+  name and the names of the indexes and owned sequences that move with it, so two
+  quarantined tables of one name never collide. Restoring is
+  `ALTER TABLE <quarantine>.<table> SET SCHEMA <schema>`. Removing it after retention is the
+  adapter's: `DROP SCHEMA <quarantine> CASCADE`, after checking that the schema holds
+  only that table. A schema that already exists is refused as
+  `quarantine-schema-exists`, so a replay that finds the table gone checks its own record
+  of the quarantine rather than quarantining again.
   Store the rendered string, not the model: the model's JSON leaves out
   `IncomingForeignKeys` and `TableDependents`, so it does not render back to the same
   definition. Never render it again just before the drop, which would compare the table

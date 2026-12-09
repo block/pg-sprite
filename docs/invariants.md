@@ -2362,7 +2362,10 @@ Each refusal is a preflight **error with a stated reason** — never a warning, 
   `TestRunSequenceDroppingRefusesAColumnAPartitionUsesOnItsOwn`; `ErrDroppedIndexDrift` for a refused index drop and
   `ErrDroppedIndexReplaced` for one that dropped an unreviewed index; `ExecuteDropTable`,
   the Go API for a table drop no front door runs, which takes the reviewed definition and
-  re-reads the table under its lock, `TestExecuteDropTableRefusesATableThatChanged`),
+  re-reads the table under its lock, `TestExecuteDropTableRefusesATableThatChanged`, and
+  `ExecuteQuarantineTable`, which makes the same checks and moves the table into a schema of its
+  own only once the same drop, tried and rolled back, would succeed,
+  `TestExecuteQuarantineTableRefusesATableAViewReads`),
   `pkg/migrate` (`executePlan`, which runs no destructive statement that carries no dropped
   definition), `pkg/schemadiff` (`ReadDroppedObject`, `UnlistedDependents`; `Diff` plans every `NOT NULL`
   drop ahead of any statement that can rebuild the table), `pkg/plan` (`Fingerprint`, which

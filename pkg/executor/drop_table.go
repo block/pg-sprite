@@ -65,7 +65,7 @@ const sqlstateWrongObjectType = "42809"
 // A COMMIT that does not return success reports *CommitOutcomeUnknownError:
 // the table may be gone, so the caller inspects the catalog before retrying.
 func ExecuteDropTable(ctx context.Context, pool *pgxpool.Pool, schema, table, definition string, b Budget, retry RetryPolicy) error {
-	return executeDropTable(ctx, pool, schema, table, definition, b, retry, nil)
+	return executeDropTable(ctx, pool, schema, table, definition, b, retry, nil, dropTableStatement)
 }
 
 // ExecuteDropTableWithProgress runs ExecuteDropTable, with the same checks
@@ -82,12 +82,27 @@ func ExecuteDropTableWithProgress(ctx context.Context, pool *pgxpool.Pool, schem
 	tracker.Start(1, progress.OperationOptimistic)
 	tracker.StartStep(1, progress.OperationOptimistic, "DROP TABLE "+pgx.Identifier{schema, table}.Sanitize())
 	defer func() { tracker.Finish(err) }()
-	return executeDropTable(ctx, pool, schema, table, definition, b, retry, tracker)
+	return executeDropTable(ctx, pool, schema, table, definition, b, retry, tracker, dropTableStatement)
+}
+
+// removeTable is the statement a table drop attempt ends with, run under
+// the table's lock once the table is proven to be the reviewed one:
+// DROP TABLE for ExecuteDropTable, the move into a quarantine schema for
+// ExecuteQuarantineTable. target is the table's sanitized qualified name.
+type removeTable func(ctx context.Context, tx pgx.Tx, target string, b Budget) error
+
+// dropTableStatement drops target without CASCADE.
+func dropTableStatement(ctx context.Context, tx pgx.Tx, target string, b Budget) error {
+	if _, err := tx.Exec(ctx, "DROP TABLE "+target); err != nil {
+		return dropTableError(err, b, "DROP TABLE "+target)
+	}
+	return nil
 }
 
 // executeDropTable is ExecuteDropTable, reporting the wait outside the lock
-// queue and each bounded attempt to tracker when one is set.
-func executeDropTable(ctx context.Context, pool *pgxpool.Pool, schema, table, definition string, b Budget, retry RetryPolicy, tracker *progress.Tracker) error {
+// queue and each bounded attempt to tracker when one is set, and ending
+// each attempt with remove.
+func executeDropTable(ctx context.Context, pool *pgxpool.Pool, schema, table, definition string, b Budget, retry RetryPolicy, tracker *progress.Tracker, remove removeTable) error {
 	if err := b.validate(); err != nil {
 		return fmt.Errorf("drop table: %w", err)
 	}
@@ -109,7 +124,7 @@ func executeDropTable(ctx context.Context, pool *pgxpool.Pool, schema, table, de
 		return fmt.Errorf("drop table: %w", err)
 	}
 	return executeWithLockRetryObserved(ctx, retry, func(ctx context.Context) error {
-		return dropTableAttempt(ctx, pool, schema, table, definition, b)
+		return dropTableAttempt(ctx, pool, schema, table, definition, b, remove)
 	}, sleepContext, func(attempt int) {
 		if tracker != nil {
 			tracker.SetAttempt(attempt)
@@ -117,8 +132,9 @@ func executeDropTable(ctx context.Context, pool *pgxpool.Pool, schema, table, de
 	})
 }
 
-// dropTableAttempt is one bounded attempt of ExecuteDropTable.
-func dropTableAttempt(ctx context.Context, pool *pgxpool.Pool, schema, table, definition string, b Budget) error {
+// dropTableAttempt is one bounded attempt of ExecuteDropTable, or of
+// ExecuteQuarantineTable, ending with remove.
+func dropTableAttempt(ctx context.Context, pool *pgxpool.Pool, schema, table, definition string, b Budget, remove removeTable) error {
 	target := pgx.Identifier{schema, table}.Sanitize()
 	tx, err := pool.Begin(ctx)
 	if err != nil {
@@ -162,13 +178,13 @@ func dropTableAttempt(ctx context.Context, pool *pgxpool.Pool, schema, table, de
 	if err := refuseDroppedTableDrift(ctx, tx, schema, table, definition, target, b); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(ctx, "DROP TABLE "+target); err != nil {
-		return dropTableError(err, b, "DROP TABLE "+target)
+	if err := remove(ctx, tx, target, b); err != nil {
+		return err
 	}
 	if err := tx.Commit(ctx); err != nil {
 		// INV: LK-4 — a COMMIT that did not return success may still have
 		// landed, so the drop is never reported as rolled back.
-		return &CommitOutcomeUnknownError{Err: fmt.Errorf("commit DROP TABLE %s: %w", target, err)}
+		return &CommitOutcomeUnknownError{Err: fmt.Errorf("commit the removal of %s: %w", target, err)}
 	}
 	return nil
 }

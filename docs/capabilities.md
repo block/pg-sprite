@@ -340,7 +340,7 @@ or the only online form is a direct statement the operator runs).
 <!-- capabilities:begin data_and_whole_table_operations -->
 | Operation | Status | Engine path | Online-safety problem? | Behavior and why |
 | --- | --- | --- | --- | --- |
-| `DROP TABLE` | ⚪ | — | No — owner tooling, through a reviewed process | Discards the table and its data in one brief `ACCESS EXCLUSIVE` step: there is nothing online for an engine to make safer, only an irreversible decision an operator must own. Both front doors refuse it: the imperative door as an unsupported statement kind, and the declarative diff is single-table scoped, so a live table with no desired file is not in its view. A whole-schema owner that has reviewed the drop runs it through the Go API, `executor.ExecuteDropTable`, which drops the table only if it still has the reviewed definition; see [Deliberately operator-owned](#deliberately-operator-owned) |
+| `DROP TABLE` | ⚪ | — | No — owner tooling, through a reviewed process | Discards the table and its data in one brief `ACCESS EXCLUSIVE` step: there is nothing online for an engine to make safer, only an irreversible decision an operator must own. Both front doors refuse it: the imperative door as an unsupported statement kind, and the declarative diff is single-table scoped, so a live table with no desired file is not in its view. A whole-schema owner that has reviewed the drop runs it through the Go API, `executor.ExecuteDropTable`, which drops the table only if it still has the reviewed definition, or keeps it recoverable with `executor.ExecuteQuarantineTable`, which makes the same checks and moves the table into a schema of its own; see [Deliberately operator-owned](#deliberately-operator-owned) |
 | Data backfills, `UPDATE`/`DELETE` batches, DML of any kind | 🔵 | — | No — data-change runners, application batch jobs | pg-sprite changes table *shape*, never table *contents*. Versioned-script runners and application jobs own data changes |
 | Column-transform expressions during a copy-and-swap rewrite | ✅ preview | copy-and-swap | Yes | The one principled exception: when a rewrite is already copying every row, deriving the retyped column's value by expression is part of the shape change, not a data job. `ALTER COLUMN TYPE … USING expr` runs the expression per row during the copy and through the stream |
 | Online table rebuild with no shape change (bloat reclamation) | 🟡 | copy-and-swap | Yes | A copy-and-swap with an identical target shape — the pg_repack use case with checksum-gated cutover and crash-resume. Planned; the planner has no statement form that requests it yet |
@@ -489,9 +489,17 @@ Three related jobs stay with humans on purpose:
   | `dropped-object-has-descendants` | The table is partitioned or has inheritance children |
   | `dropped-table-has-parent` | The table is a partition or an inheritance child |
   | `dropped-table-has-dependents` | A view, another table's foreign key, or another object depends on it |
+  | `quarantine-schema-exists` | The quarantine schema already exists (`ExecuteQuarantineTable` only) |
   | `table-not-found` | The table is already gone |
 
-  The drop is not undone: back up the rows first if they may be needed again.
+  The drop is not undone: back up the rows first if they may be needed again. To keep the
+  table recoverable instead, run `executor.ExecuteQuarantineTable` with a schema name no
+  schema bears. It makes the same checks under the same lock, and refuses where the drop
+  would, including where a view or another table's foreign key depends on the table. Then
+  it creates that schema and moves the table into it with `ALTER TABLE ... SET SCHEMA`,
+  keeping its rows, its name, and the indexes, constraints, and owned sequences that move
+  with it. `ALTER TABLE <quarantine>.<table> SET SCHEMA <schema>` restores it, and
+  `DROP SCHEMA <quarantine> CASCADE` drops it for good; deciding when is the caller's.
 - **Deciding to recover an invalid index.** A failed `CREATE INDEX CONCURRENTLY` leaves
   an invalid index; an in-flight healthy build looks identical. The build **never drops
   an index itself** — PostgreSQL drops by name, not identity, so a drop on the way in
