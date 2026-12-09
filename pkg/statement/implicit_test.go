@@ -87,9 +87,98 @@ func TestImplicitRelationNames(t *testing.T) {
 			want: []string{"t_pkey"},
 		},
 		{
-			name: "identical first choices are both returned",
-			sql:  "CREATE TABLE t (a int, UNIQUE (a), CONSTRAINT t_a_key UNIQUE (a))",
+			// The server names the unnamed index first and then fails on
+			// the named one: relation "t_a_key" already exists.
+			name: "a named index after a generated one of its name is returned twice",
+			sql:  "CREATE TABLE t (a int, b int, UNIQUE (a), CONSTRAINT t_a_key UNIQUE (a, b))",
 			want: []string{"t_a_key", "t_a_key"},
+		},
+		{
+			// The server creates the named index first, so the generated
+			// name moves on to the numbered label.
+			name: "a generated name after a named index of its name is numbered",
+			sql:  "CREATE TABLE t (a int, b int, CONSTRAINT t_a_key UNIQUE (a, b), UNIQUE (a))",
+			want: []string{"t_a_key", "t_a_key1"},
+		},
+		{
+			// The two unique indexes' column lists truncate to the same
+			// first choice; the server numbers the second and shortens its
+			// column part by a byte to fit the longer label.
+			name: "generated names that truncate alike are numbered",
+			sql: `CREATE TABLE authorization_operation_receipts_probe (
+				community_id uuid NOT NULL,
+				operation_id uuid NOT NULL,
+				request_fingerprint bytea NOT NULL,
+				operation_kind smallint NOT NULL,
+				outcome_code smallint NOT NULL,
+				PRIMARY KEY (community_id, operation_id),
+				UNIQUE (community_id, operation_id, request_fingerprint),
+				UNIQUE (community_id, operation_id, request_fingerprint, operation_kind, outcome_code)
+			)`,
+			want: []string{
+				"authorization_operation_receipts_probe_pkey",
+				"authorization_operation_recei_community_id_operation_id_req_key",
+				"authorization_operation_recei_community_id_operation_id_re_key1",
+			},
+		},
+		{
+			name: "a third generated name that truncates alike takes the next number",
+			sql: `CREATE TABLE tt (
+				aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa int,
+				b int,
+				c int,
+				UNIQUE (aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa, b),
+				UNIQUE (aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa, c),
+				UNIQUE (aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa, b, c)
+			)`,
+			want: []string{
+				"tt_" + strings.Repeat("a", 56) + "_key",
+				"tt_" + strings.Repeat("a", 55) + "_key1",
+				"tt_" + strings.Repeat("a", 55) + "_key2",
+			},
+		},
+		{
+			// An inline constraint is named in the order the statement
+			// writes it, before a table-level one written after it.
+			name: "an inline unique takes the first choice before a later table unique",
+			sql:  "CREATE TABLE t (a int UNIQUE, UNIQUE (a) DEFERRABLE)",
+			want: []string{"t_a_key", "t_a_key1"},
+		},
+		{
+			name: "the primary key is named first wherever it is written",
+			sql: `CREATE TABLE t (
+				a int,
+				b int,
+				EXCLUDE USING btree (b WITH =),
+				UNIQUE (b),
+				PRIMARY KEY (a)
+			)`,
+			want: []string{"t_pkey", "t_b_excl", "t_b_key"},
+		},
+		{
+			// The server creates CHECK constraints with the table, and a
+			// generated index name moves past any constraint name.
+			name: "a generated name a named check constraint holds is numbered",
+			sql:  "CREATE TABLE t (a int, CONSTRAINT t_a_key CHECK (a > 0), UNIQUE (a))",
+			want: []string{"t_a_key1"},
+		},
+		{
+			name: "a generated name the table itself holds is numbered",
+			sql:  "CREATE TABLE " + strings.Repeat("x", 58) + "_pkey (a int PRIMARY KEY)",
+			want: []string{strings.Repeat("x", 57) + "_pkey1"},
+		},
+		{
+			// The server picks every sequence name before it creates any,
+			// so it fails on the second: relation already exists.
+			name: "sequence names that truncate alike are both returned",
+			sql: `CREATE TABLE tt (
+				cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc1 serial,
+				cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc2 serial
+			)`,
+			want: []string{
+				"tt_" + strings.Repeat("c", 56) + "_seq",
+				"tt_" + strings.Repeat("c", 56) + "_seq",
+			},
 		},
 		{
 			name: "unique with INCLUDE names the index over the included columns too",

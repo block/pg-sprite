@@ -73,8 +73,8 @@ func alterTableRelationNames(alter *pganalyze.AlterTableStmt) []string {
 				names = append(names, name)
 			}
 			for _, c := range col.GetConstraints() {
-				if name, ok := inlineConstraintIndexName(table, col.GetColname(), c.GetConstraint()); ok {
-					names = append(names, name)
+				if choice, ok := inlineConstraintIndexChoice(col.GetColname(), c.GetConstraint()); ok {
+					names = append(names, choice.firstChoice(table))
 				}
 			}
 		case pganalyze.AlterTableType_AT_AddConstraint:
@@ -85,8 +85,8 @@ func alterTableRelationNames(alter *pganalyze.AlterTableStmt) []string {
 				}
 				continue
 			}
-			if name, ok := constraintIndexName(table, con); ok {
-				names = append(names, name)
+			if choice, ok := constraintIndexChoice(con); ok {
+				names = append(names, choice.firstChoice(table))
 			}
 		case pganalyze.AlterTableType_AT_AddIdentity:
 			col := &pganalyze.ColumnDef{Colname: cmd.GetName(), Constraints: []*pganalyze.Node{cmd.GetDef()}}
