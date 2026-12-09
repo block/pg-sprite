@@ -204,6 +204,18 @@ rows:
       migrate: supported
       diff: supported
     reason_notes: "Rewritten to the online sequence: `ADD CONSTRAINT ... NOT VALID` (brief metadata lock) → `VALIDATE CONSTRAINT` (writes keep flowing during the scan). An unnamed constraint is given the name PostgreSQL would choose (`<table>_<column>_check`, `<table>_check`, `<table>_<columns>_fkey`, numbered `check1`, `fkey1`, ... past a name another constraint in the schema already holds), because the `VALIDATE` step has to name it. A foreign key from a plain table that references a partitioned table runs the same way, from `migrate --alter` and from a desired file: the `VALIDATE` checks the rows against the whole partitioned table, and the key is enforced on every partition, a sub-partition's partitions and one created later included. Its `NOT VALID` step locks the referenced table and each of its partitions `SHARE ROW EXCLUSIVE`, so writes to any partition wait behind that brief step, and the locks it takes grow with the partition count. A partitioned referencing table is the two partitioned-parent rows below; when the referenced table is partitioned too, the partitioned foreign key build refuses it on PostgreSQL 14–17 (`partitioned-foreign-key-referenced-table`). PostgreSQL derives a copy of the key for each partition of the referenced table; on PostgreSQL 14–17 those copies stay marked `NOT VALID` in `pg_constraint` after the sequence, though the key itself is validated and enforced (PostgreSQL 18 marks them validated). A copy is a `pg_constraint` row with a non-zero `conparentid`; read the key's state from its own row, whose `conparentid` is zero. Do not `VALIDATE` such a copy by name: PostgreSQL checks every referencing row against that one partition and reports a false violation"
+  - id: replace-check-under-its-name-imperative
+    area: "constraints"
+    operation: "`DROP CONSTRAINT c, ADD CONSTRAINT c CHECK (...)` — a check constraint replaced under its own name in one statement (imperative)"
+    tier: "t1"
+    status_mark: "✅"
+    engine_path: "native_safer_sequence"
+    maturity: "ga"
+    online_safety_problem: true
+    front_doors:
+      migrate: supported
+      diff: supported
+    reason_notes: "Run as written, the `ADD` checks every row under the statement's `ACCESS EXCLUSIVE` lock. `migrate --alter` runs it as two steps instead: the same statement with the `ADD` marked `NOT VALID`, a brief catalog change in which the old rule checks every write until it commits and the new rule every write after, then `VALIDATE CONSTRAINT`, which reads the rows under `SHARE UPDATE EXCLUSIVE` while reads and writes continue. If a row breaks the new rule, the validation fails (`data-fault` on step 2) and the new rule stays `NOT VALID`, still checking every new write; fix the rows and run `VALIDATE CONSTRAINT`. The statement drops the old rule, so it is flagged **destructive** and runs only when `--allow-destructive` names the table. It takes this route only when the statement is exactly a drop, without `CASCADE`, of a check constraint the live table declares, followed by the add of a check under the same name, not already `NOT VALID`. The add written before the drop, a drop of a constraint of another kind under the name, or any third operation keeps the `not-native-safe-rewrite-required` refusal: submit each operation as its own statement. A desired file that changes a check constraint is planned the same way (see a constraint whose definition changes under the same name)"
   - id: add-constraint-not-valid-using-index-validate-constraint
     area: "constraints"
     operation: "`ADD CONSTRAINT ... NOT VALID` / `... USING INDEX` / `VALIDATE CONSTRAINT`"

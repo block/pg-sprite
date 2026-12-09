@@ -219,6 +219,23 @@ var migrateClaims = map[string]migrateClaim{
 			`ALTER TABLE %[1]s.accounts ADD CONSTRAINT accounts_owner_fk FOREIGN KEY (owner_id) REFERENCES %[1]s.owners (id)`,
 		},
 	},
+	// The drop and the add NOT VALID run as one brief statement, then the
+	// VALIDATE; the old rule is dropped, so the run needs the destructive
+	// acknowledgement.
+	"replace-check-under-its-name-imperative": {
+		setup: `
+			CREATE TABLE %[1]s.accounts (
+				id bigint PRIMARY KEY,
+				balance int,
+				CONSTRAINT balance_nonnegative CHECK (balance >= 0)
+			);
+			INSERT INTO %[1]s.accounts VALUES (1, 10), (2, 20)`,
+		statements: []string{`
+			ALTER TABLE %[1]s.accounts
+			    DROP CONSTRAINT balance_nonnegative,
+			    ADD CONSTRAINT balance_nonnegative CHECK (balance >= 0 AND balance < 1000000)`},
+		destructive: true,
+	},
 	"add-constraint-not-valid-using-index-validate-constraint": {
 		setup: `
 			CREATE TABLE %[1]s.accounts (

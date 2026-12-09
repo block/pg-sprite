@@ -218,18 +218,31 @@ func routeStatement(p planner.Plan) Statement {
 
 // nativeExecSQL is the literal SQL the native backend would run for a
 // native-routed statement: the planner's safer sequence when it constructed
-// one (only single-operation statements carry one), otherwise the submitted
-// form — but only when every decision is safe to run as submitted. A
-// safer-idiom decision without a constructed rewrite yields no executable
-// SQL: running the submitted form would falsify the plan's own reason.
+// one, otherwise the submitted form — but only when every decision is safe
+// to run as submitted. A safer-idiom decision without a constructed rewrite
+// yields no executable SQL: running the submitted form would falsify the
+// plan's own reason.
+//
+// A safer sequence stands for the whole statement. The planner constructs
+// one for a single-operation statement, and for one multi-operation shape,
+// a CHECK replaced under its own name, where it rides on the ADD's decision
+// and the drop beside it is safe to run as submitted. A multi-operation
+// statement is executed through a sequence only when exactly one decision
+// carries it and every other decision is safe to run as submitted.
 func nativeExecSQL(p planner.Plan) ([]string, bool) {
-	if len(p.Decisions) == 1 && len(p.Decisions[0].SaferSQL) > 0 {
-		return p.Decisions[0].SaferSQL, true
-	}
+	var safer []string
 	for _, d := range p.Decisions {
-		if !d.ExecutableAsSubmitted() {
+		switch {
+		case len(d.SaferSQL) > 0 && safer != nil:
+			return nil, false
+		case len(d.SaferSQL) > 0:
+			safer = d.SaferSQL
+		case !d.ExecutableAsSubmitted():
 			return nil, false
 		}
+	}
+	if safer != nil {
+		return safer, true
 	}
 	return []string{p.Statement}, true
 }
