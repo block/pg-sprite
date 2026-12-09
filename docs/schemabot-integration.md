@@ -1257,6 +1257,10 @@ sets `migrate.Options.Connection` to the `dbconn.Config` the pool was dialed wit
 reach the pool's database: the lock is an advisory lock, and an advisory lock excludes only
 sessions of the database it was taken in. The CLI sets it; a library caller that builds
 `Options` by hand does it itself. A statement that needs no dedicated session never reads it.
+A caller that sets `dbconn.Config.RequirePQTLS` on its pool sets it on
+`Options.Connection` and `Options.CopySwap.Connection` too: each `Config` holds only the
+connections dialed from it, and the run does not compare their TLS settings, so a session
+dialed from one without it connects over whatever TLS that `Config` allows.
 
 Two wiring errors stop the run with no verdict and nothing executed. Both are mistakes no retry
 corrects, so fix the wiring rather than routing either as an outcome:

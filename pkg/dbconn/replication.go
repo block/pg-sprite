@@ -76,7 +76,7 @@ func ConnectReplication(ctx context.Context, cfg Config, opts ...ReplicationOpti
 	}
 	connConfig := pc.ConnConfig.Copy()
 	if cfg.BeforeConnect != nil {
-		if err := cfg.BeforeConnect(ctx, connConfig); err != nil {
+		if err := runBeforeConnect(ctx, cfg, connConfig); err != nil {
 			return nil, fmt.Errorf("before connect for replication: %w", err)
 		}
 	}
