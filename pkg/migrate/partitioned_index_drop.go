@@ -36,8 +36,10 @@ func GateReadsCatalog(st statement.Statement) bool {
 // INDEX of an invalid partitioned index, the leftover of an unfinished
 // partitioned index build, is not refused: [Run] takes it as the proven drop
 // of that leftover ([RunsUnfinishedPartitionedIndexDrop]), and its
-// concurrent form is refused naming that plain drop. Every other statement,
-// a plain index, and a name that resolves to no index keep Gate's verdict.
+// concurrent form is refused naming that plain drop. Every other statement
+// and a plain index keep Gate's verdict; a name that resolves to no index
+// keeps its class and site, with no safer idiom and cause index-not-found,
+// or relation-not-an-index when it names a relation of another kind.
 // It executes nothing.
 func GateWithCatalog(ctx context.Context, pool *pgxpool.Pool, st statement.Statement) (verdict.Verdict, bool, error) {
 	v, refused := Gate(st)
@@ -55,9 +57,22 @@ func GateWithCatalog(ctx context.Context, pool *pgxpool.Pool, st statement.State
 		return verdict.Verdict{}, false, err
 	}
 	if !found {
-		// Nothing to refine: the gate's refusal stands, and an accepted
-		// run reports the missing relation when it resolves the table.
-		return v, true, nil
+		// The gate's class and site stand, so an accepted run still
+		// reports the missing relation when it resolves the table.
+		r, err := v.Refusal()
+		if err != nil {
+			return verdict.Verdict{}, false, err
+		}
+		relkind, exists, err := readRelationKind(ctx, pool, st.IndexRelation())
+		if err != nil {
+			return verdict.Verdict{}, false, err
+		}
+		if exists && !relationKindMatches(statement.IndexRelationIndex, relkind) {
+			return notAnIndexDropVerdict(st, r, relkind), true, nil
+		}
+		// No relation, or an index another session created since the
+		// first read: the read the verdict answers found none.
+		return missingIndexDropVerdict(st, r), true, nil
 	}
 	if index.constraintBacked() {
 		return constraintIndexDropVerdict(st, index), true, nil
@@ -277,6 +292,60 @@ func constraintIndexDropVerdict(st statement.Statement, index droppedIndex) verd
 			"with the constraint; to remove it, drop the constraint: ALTER TABLE %[2]s DROP CONSTRAINT %[1]s",
 			constraint, index.constraintTable),
 	}.WithRefusal(constraintIndexDropRefusal())
+}
+
+// missingIndexDropVerdict refuses a single-index DROP INDEX whose name
+// resolves to no index, under the gate's refusal r narrowed by
+// CauseIndexNotFound and with no safer idiom: a rerun of a drop that
+// already committed, such as the proven drop after a commit the client
+// could not confirm, must not be pointed at a concurrent drop of an index
+// that is gone, which automation reading the idiom would resubmit.
+func missingIndexDropVerdict(st statement.Statement, r verdict.Refusal) verdict.Verdict {
+	rel := st.IndexRelation()
+	detail := fmt.Sprintf("no relation %s exists, so there is no index to drop, concurrently or not; if an earlier drop of it "+
+		"ended with an unknown outcome, that drop or another session has already removed it", regclassName(rel))
+	if rel.Schema == "" {
+		detail = fmt.Sprintf("no relation %s is visible on the search_path of pg-sprite's connection, so pg-sprite has no index "+
+			"to drop; a session with another search_path may still find one, so name the index with its schema and plan again. "+
+			"If an earlier drop of it ended with an unknown outcome, that drop or another session may have already removed it",
+			regclassName(rel))
+	}
+	return verdict.Verdict{
+		Statement: st.SQL(),
+		Detail:    detail,
+	}.WithRefusal(r.WithCause(verdict.CauseIndexNotFound))
+}
+
+// notAnIndexDropVerdict refuses a single-index DROP INDEX whose name
+// resolves to a relation of another kind, under the gate's refusal r
+// narrowed by CauseRelationNotAnIndex and with no safer idiom: the name is
+// wrong, and no earlier drop is involved.
+func notAnIndexDropVerdict(st statement.Statement, r verdict.Refusal, relkind string) verdict.Verdict {
+	return verdict.Verdict{
+		Statement: st.SQL(),
+		Detail: fmt.Sprintf("%s is %s, not an index, and DROP INDEX drops only an index, concurrently or not; "+
+			"check the name of the index to drop", regclassName(st.IndexRelation()), describeRelkind(relkind)),
+	}.WithRefusal(r.WithCause(verdict.CauseRelationNotAnIndex))
+}
+
+// readRelationKind returns the pg_class.relkind of the relation rel names
+// on the pool's search_path, and false when it names none.
+func readRelationKind(ctx context.Context, pool *pgxpool.Pool, rel statement.IndexRelation) (string, bool, error) {
+	// INV: CO-9 — pg_catalog-qualified, as readDroppedIndex's read is.
+	const q = `
+		SELECT c.relkind::pg_catalog.text
+		FROM pg_catalog.pg_class c
+		WHERE c.oid OPERATOR(pg_catalog.=) pg_catalog.to_regclass($1)`
+	name := regclassName(rel)
+	var relkind string
+	err := pool.QueryRow(ctx, q, name).Scan(&relkind)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, fmt.Errorf("read the kind of relation %s: %w; nothing was executed", name, err)
+	}
+	return relkind, true, nil
 }
 
 // attachedIndexDropVerdict refuses a DROP INDEX of an index attached under

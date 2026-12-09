@@ -41,7 +41,9 @@ a copy-and-swap avoids the long exclusive lock. The
 plan report's `decisions[].reason` vocabulary
 ([plan-report.md](plan-report.md#planner-decision-reasons-decisionsreason)) is this table
 made machine-readable: `metadata-only` / `fast-default` / `binary-coercible` are the first
-bucket; `safer-idiom` is the second; `online-idiom` spans the first and second buckets —
+bucket; `safer-idiom` is the second; `no-online-form` is the third, a drop of a partitioned
+table's index, whose only native form blocks ([below](#no-online-form)); `online-idiom`
+spans the first and second buckets —
 `NOT VALID`, `DROP INDEX CONCURRENTLY`, and `DETACH PARTITION CONCURRENTLY` read no rows,
 while `CREATE INDEX CONCURRENTLY` and `VALIDATE CONSTRAINT` read every row; `ADD CONSTRAINT …
 USING INDEX` is catalog-only when adopting an existing unique index as `UNIQUE`, but scans the
@@ -301,13 +303,19 @@ already proves it is unnecessary:
 Skipping the last one is not free on the referenced table: to adopt the attached table's
 foreign key, the attach drops that key's own triggers on the referenced table, which takes
 `ACCESS EXCLUSIVE` on it, and on every partition of it when it is partitioned, for the rest
-of the attach's transaction (PostgreSQL 14 takes it only on the partitions of a partitioned
-referenced table). Creating the foreign key instead
+of the attach's transaction (PostgreSQL 14 locks the root of a partitioned referenced table
+only `SHARE ROW EXCLUSIVE`, and from 14.18 takes `ACCESS EXCLUSIVE` on its leaf partitions
+alone). Creating the foreign key instead
 takes only `SHARE ROW EXCLUSIVE` there, but scans the attached table. pg-sprite's online
 attach therefore waits, outside the lock queue, for readers as well as writers of each
 referenced table to finish before it attaches, as it does for the attached table; on
 PostgreSQL 14, for writers alone on a partitioned referenced table itself, and for readers
-and writers of its partitions. A
+and writers of every partition below it. Before 14.18, and on a partitioned partition in
+between, PostgreSQL 14 locks those partitions only against writers, so there the wait is
+longer than the server needs, never shorter. A `migrate` run reaches this wait for a plain
+table to attach, which its foreign key step gives the key to a partitioned table; a table to
+attach that is itself partitioned is refused at that step (`partitioned-foreign-key-referenced-table`)
+and never reaches it. A
 PostgreSQL 18 `NOT ENFORCED` foreign key has no triggers to drop, and the attach locks its
 referenced table only against writers, so a table that only such keys reference has only
 its writers waited for.
@@ -585,6 +593,21 @@ On a table that does not exist yet (the `diff` greenfield case) there is no
 live traffic to protect, so the build is reclassified
 [`metadata-only`](#metadata-only) and runs as written — the greenfield create
 path does not substitute `CONCURRENTLY`.
+
+### `no-online-form`
+
+| Verdict | Lock | Scan / rewrite | Dry-run exit |
+|---|---|---|---|
+| refused `unsupported-partitioned-parent` — runs as written only under `--accept-blocking` | brief `ACCESS EXCLUSIVE` on the partitioned parent and every partition | none | 2 |
+
+The statement blocks as written, and PostgreSQL has no online form of it on
+this table, so pg-sprite offers none. Today this is a drop of a partitioned
+table's index: `DROP INDEX CONCURRENTLY` refuses that index, so the plan
+reports `no-online-form` on the decision in place of
+[`safer-idiom`](#safer-idiom) or [`online-idiom`](#online-idiom), with no
+`safer_sql`, and the statement's `refusal_cause` is
+`parent-concurrent-index-drop`. The plain `DROP INDEX` runs only when the run
+accepts the blocking lock ([lock-budgeted passthrough](lock-budgeted-passthrough.md)).
 
 ### `app-breaking-rename`
 

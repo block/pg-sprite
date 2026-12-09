@@ -32,7 +32,7 @@ func TestAdmitStoppedRunNamesAnUnqualifiedStatementQualified(t *testing.T) {
 		ALTER TABLE orders
 			DROP COLUMN note`)
 	require.NoError(t, err)
-	v, refused, err := AdmitStoppedRun(t.Context(), f.pool, drop, f.schema, "orders", Options{})
+	v, refused, err := AdmitStoppedRun(drop, readStopped(t, f.pool, f.schema, "orders"), Options{})
 	require.NoError(t, err)
 	require.True(t, refused)
 	f.requireStoppedRunRefusal(t, v)
@@ -59,13 +59,13 @@ func TestAdmitStoppedRunIsLiftedByTheRestartAcknowledgement(t *testing.T) {
 			ALTER COLUMN qty TYPE numeric`)
 	require.NoError(t, err)
 
-	_, refused, err := AdmitStoppedRun(t.Context(), f.pool, retype, f.schema, "orders", Options{})
+	_, refused, err := AdmitStoppedRun(retype, readStopped(t, f.pool, f.schema, "orders"), Options{})
 	require.NoError(t, err)
 	require.True(t, refused, "without the acknowledgement another statement meets the stopped run")
 
 	restart := Options{}
 	restart.CopySwap.Restart = f.schema + ".orders"
-	_, refused, err = AdmitStoppedRun(t.Context(), f.pool, retype, f.schema, "orders", restart)
+	_, refused, err = AdmitStoppedRun(retype, readStopped(t, f.pool, f.schema, "orders"), restart)
 	require.NoError(t, err)
 	assert.False(t, refused, "the run discards the stopped run under --restart, so the dry run does not refuse")
 }
@@ -91,32 +91,29 @@ func TestResumesStoppedRunAnswersOnlyForTheStoppedStatement(t *testing.T) {
 		ALTER TABLE orders
 			DROP COLUMN note`)
 	require.NoError(t, err)
-	_, refused, err := AdmitStoppedRun(t.Context(), f.pool, drop, f.schema, "orders", Options{})
+	_, refused, err := AdmitStoppedRun(drop, readStopped(t, f.pool, f.schema, "orders"), Options{})
 	require.NoError(t, err)
 	assert.True(t, refused, "another statement meets the stopped run")
-	_, resumes, err := ResumesStoppedRun(t.Context(), f.pool, drop, f.schema, "orders", Options{})
-	require.NoError(t, err)
+	_, resumes := ResumesStoppedRun(drop, readStopped(t, f.pool, f.schema, "orders"), Options{})
 	assert.False(t, resumes, "another statement resumes nothing")
 
 	retype, err := statement.ParseOne(`
 		ALTER TABLE orders
 			ALTER COLUMN qty TYPE bigint`)
 	require.NoError(t, err)
-	_, refused, err = AdmitStoppedRun(t.Context(), f.pool, retype, f.schema, "orders", Options{})
+	_, refused, err = AdmitStoppedRun(retype, readStopped(t, f.pool, f.schema, "orders"), Options{})
 	require.NoError(t, err)
 	assert.False(t, refused, "the stopped statement is not refused over its own run")
-	resume, resumes, err := ResumesStoppedRun(t.Context(), f.pool, retype, f.schema, "orders", Options{})
-	require.NoError(t, err)
+	resume, resumes := ResumesStoppedRun(retype, readStopped(t, f.pool, f.schema, "orders"), Options{})
 	require.True(t, resumes, "the stopped statement resumes its run")
-	assert.Equal(t, "verifying", resume.Phase)
+	assert.Equal(t, plan.ResumeVerifying, resume.Phase)
 	assert.Equal(t, plan.ResumeOffline, resume.Mode, "the stopped run fenced the source's writes")
 	row := f.inspectRow(t)
 	assert.True(t, row.UpdatedAt.Equal(resume.LastSaved), "the resume names the row's last save: %v, row %v", resume.LastSaved, row.UpdatedAt)
 
 	restart := Options{}
 	restart.CopySwap.Restart = f.schema + ".orders"
-	_, resumes, err = ResumesStoppedRun(t.Context(), f.pool, retype, f.schema, "orders", restart)
-	require.NoError(t, err)
+	_, resumes = ResumesStoppedRun(retype, readStopped(t, f.pool, f.schema, "orders"), restart)
 	assert.False(t, resumes, "under --restart the run starts over rather than resume")
 }
 
@@ -141,7 +138,7 @@ func TestAdmitPlanStoppedRunRefusesEveryDesiredPlanOverARunThatBlockedWrites(t *
 	resume := plan.Report{Schema: f.schema, Table: "orders", Statements: []plan.Statement{{SQL: f.inSchema(`
 		ALTER TABLE {schema}.orders
 			ALTER COLUMN qty TYPE bigint`)}}}
-	res, refused, err := AdmitPlanStoppedRun(t.Context(), f.pool, resume)
+	res, refused, err := AdmitPlanStoppedRun(resume, readStopped(t, f.pool, resume.Schema, resume.Table))
 	require.NoError(t, err)
 	require.True(t, refused, "the plan's first statement is the stopped run's own, which only a block-writes run resumes")
 	assert.Equal(t, verdict.OutcomeRefused, res.Outcome, "%s: %s", res.Reason, res.Detail)
@@ -150,7 +147,7 @@ func TestAdmitPlanStoppedRunRefusesEveryDesiredPlanOverARunThatBlockedWrites(t *
 	other := plan.Report{Schema: f.schema, Table: "orders", Statements: []plan.Statement{{SQL: f.inSchema(`
 		ALTER TABLE {schema}.orders
 			ADD COLUMN extra text`)}}}
-	res, refused, err = AdmitPlanStoppedRun(t.Context(), f.pool, other)
+	res, refused, err = AdmitPlanStoppedRun(other, readStopped(t, f.pool, other.Schema, other.Table))
 	require.NoError(t, err)
 	require.True(t, refused)
 	assert.Equal(t, verdict.OutcomeRefused, res.Outcome, "%s: %s", res.Reason, res.Detail)
@@ -172,7 +169,7 @@ func TestStoppedRunChecksRefuseOverARowOfAnotherFormat(t *testing.T) {
 		ALTER TABLE {schema}.orders
 			DROP COLUMN note`))
 	require.NoError(t, err)
-	v, refused, err := AdmitStoppedRun(t.Context(), f.pool, drop, f.schema, "orders", Options{})
+	v, refused, err := AdmitStoppedRun(drop, readStopped(t, f.pool, f.schema, "orders"), Options{})
 	require.NoError(t, err)
 	require.True(t, refused, "alter")
 	f.requireStoppedRunRefusal(t, v)
@@ -183,7 +180,7 @@ func TestStoppedRunChecksRefuseOverARowOfAnotherFormat(t *testing.T) {
 			ALTER TABLE {schema}.orders
 				ALTER COLUMN qty TYPE bigint`)}},
 	} {
-		res, refused, err := AdmitPlanStoppedRun(t.Context(), f.pool, plan.Report{Schema: f.schema, Table: "orders", Statements: statements})
+		res, refused, err := AdmitPlanStoppedRun(plan.Report{Schema: f.schema, Table: "orders", Statements: statements}, readStopped(t, f.pool, f.schema, "orders"))
 		require.NoError(t, err, name)
 		require.True(t, refused, name)
 		assert.Equal(t, verdict.CauseCopyAndSwapRunStopped, res.Cause, name)

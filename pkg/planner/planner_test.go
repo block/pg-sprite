@@ -411,8 +411,8 @@ func TestClassifyRefusesChangingAColumnAViewReads(t *testing.T) {
 // them to a new column when the type change rewrites the table.
 func TestClassifyNamesMaterializedViewsAndTheirManualPath(t *testing.T) {
 	mail := `"reports"."mail"`
-	const grants = "; a dropped view loses its grants, comment, owner, options such as security_barrier, rules, INSTEAD OF triggers and column defaults, and a materialized view its indexes too, so recreate those with each view"
-	const redefine = "; changing a view means dropping and recreating it in one transaction, since CREATE OR REPLACE VIEW cannot remove or retype a column"
+	const grants = ". A dropped view loses its grants, comment, owner, options such as security_barrier, rules, INSTEAD OF triggers and column defaults, and a materialized view its indexes too, so recreate those with each view"
+	const redefine = ". Changing a view means dropping and recreating it in one transaction, since CREATE OR REPLACE VIEW cannot remove or retype a column"
 	facts := planner.Facts{
 		ColumnTypes:        map[string]string{"email": "character varying(50)"},
 		DependentViews:     map[string][]string{"email": {`"app"."active_users"`, mail}},
@@ -427,21 +427,21 @@ func TestClassifyNamesMaterializedViewsAndTheirManualPath(t *testing.T) {
 		{
 			sql:  "ALTER TABLE t DROP COLUMN email",
 			fix:  planner.DependentFixRewriteDependents,
-			help: "change those views and materialized views so they no longer read the column, then re-plan the drop" + redefine + grants,
+			help: "Change those views and materialized views so they no longer read the column, then re-plan the drop" + redefine + grants,
 		},
 		{
 			sql: "ALTER TABLE t ALTER COLUMN email TYPE varchar(100)",
 			fix: planner.DependentFixRecreateAroundChange,
-			help: "this type change runs in place, without rewriting the table, so in one transaction drop those views and materialized views, run the change, and recreate them; " +
-				"recreating a materialized view runs its query to fill it again while the transaction blocks the table" + grants,
+			help: "This type change runs in place, without rewriting the table. In one transaction, drop those views and materialized views, run the change, and recreate them. " +
+				"Recreating a materialized view runs its query to fill it again while the transaction blocks the table" + grants,
 		},
 		{
 			sql: "ALTER TABLE t ALTER COLUMN email TYPE bigint USING email::bigint",
 			fix: planner.DependentFixExpandContract,
-			help: "this type change rewrites the table, so recreating the views and materialized views around it would block the table for the whole rewrite; " +
-				"add a column of the new type instead, have the application write to both and backfill it, " +
-				"point those views and materialized views at it and switch reads to it, then drop the old column once nothing uses it; " +
-				"pointing a view at the new column means dropping and recreating it, since CREATE OR REPLACE VIEW cannot remove or retype a column, " +
+			help: "This type change rewrites the table, so recreating the views and materialized views around it would block the table for the whole rewrite. " +
+				"Add a column of the new type instead, have the application write to both and backfill it, " +
+				"point those views and materialized views at it and switch reads to it, then drop the old column once nothing uses it. " +
+				"Pointing a view at the new column means dropping and recreating it, since CREATE OR REPLACE VIEW cannot remove or retype a column, " +
 				"so do that in one transaction at that step" + grants,
 		},
 	} {
@@ -466,7 +466,7 @@ func TestClassifyNamesMaterializedViewsAndTheirManualPath(t *testing.T) {
 			d:      planner.Decision{DependentViews: []string{`"a"."v"`, `"a"."w"`}},
 			phrase: `views "a"."v", "a"."w"`,
 			noun:   "views",
-			grants: "; a dropped view loses its grants, comment, owner, options such as security_barrier, rules, INSTEAD OF triggers and column defaults, so recreate those with each view",
+			grants: ". A dropped view loses its grants, comment, owner, options such as security_barrier, rules, INSTEAD OF triggers and column defaults, so recreate those with each view",
 		},
 		"one materialized view": {
 			d:      planner.Decision{DependentViews: []string{`"a"."m"`}, DependentMaterializedViews: []string{`"a"."m"`}},
@@ -477,7 +477,7 @@ func TestClassifyNamesMaterializedViewsAndTheirManualPath(t *testing.T) {
 	} {
 		assert.Equal(t, tc.phrase, tc.d.ViewsPhrase(), name)
 		assert.Equal(t, tc.noun, tc.d.ViewsNoun(), name)
-		assert.Equal(t, "drop or redefine those "+tc.noun+" first, then re-plan"+redefine+tc.grants, tc.d.ViewsHelp(), name)
+		assert.Equal(t, "Drop or redefine those "+tc.noun+" first, then re-plan"+redefine+tc.grants, tc.d.ViewsHelp(), name)
 	}
 
 	// A view that reads a blocking view, directly or through another,
@@ -493,9 +493,9 @@ func TestClassifyNamesMaterializedViewsAndTheirManualPath(t *testing.T) {
 	d := plan.Decisions[0]
 	assert.Equal(t, []string{`"reports"."mail_top_n"`, `"reports"."mail_sum"`, `"reports"."mail_top"`, `"app"."active_users"`, mail}, d.DependentViewDropOrder)
 	assert.Equal(t, []string{mail, `"reports"."mail_sum"`}, d.DependentMaterializedViews)
-	assert.Equal(t, "this type change runs in place, without rewriting the table, so in one transaction drop those views and materialized views, run the change, and recreate them; "+
-		"recreating a materialized view runs its query to fill it again while the transaction blocks the table; "+
-		`drop the views in this order: view "reports"."mail_top_n", then materialized view "reports"."mail_sum", then view "reports"."mail_top", `+
+	assert.Equal(t, "This type change runs in place, without rewriting the table. In one transaction, drop those views and materialized views, run the change, and recreate them. "+
+		"Recreating a materialized view runs its query to fill it again while the transaction blocks the table. "+
+		`Drop the views in this order: view "reports"."mail_top_n", then materialized view "reports"."mail_sum", then view "reports"."mail_top", `+
 		`then view "app"."active_users", then materialized view "reports"."mail", and recreate them in reverse`+grants, d.ViewsHelp())
 }
 
@@ -515,7 +515,7 @@ func TestClassifyOrdersBlockingViewsThatReadEachOther(t *testing.T) {
 	require.NoError(t, err)
 	d := plan.Decisions[0]
 	assert.Equal(t, []string{v2, r, v1}, d.DependentViewDropOrder)
-	assert.Contains(t, d.ViewsHelp(), `drop the views in this order: view "app"."v2", then view "app"."r", then view "app"."v1", and recreate them in reverse`)
+	assert.Contains(t, d.ViewsHelp(), `Drop the views in this order: view "app"."v2", then view "app"."r", then view "app"."v1", and recreate them in reverse`)
 }
 
 // A view on a table below counts against a recursive change and not
@@ -704,7 +704,7 @@ func TestClassifyRefusesChangingAColumnAPublicationNames(t *testing.T) {
 		assert.Equal(t, reason, d.Reason, sql)
 		assert.Empty(t, d.DependentPublications, sql)
 	}
-	assert.Equal(t, "remove the column from those publications' column lists and row filters with ALTER PUBLICATION ... SET TABLE, then re-plan the drop",
+	assert.Equal(t, "Remove the column from those publications' column lists and row filters with ALTER PUBLICATION ... SET TABLE, then re-plan the drop",
 		planner.PublicationHelp(statement.OpDropColumn))
 	assert.Contains(t, planner.PublicationHelp(statement.OpAlterColumnType), "run the change, then add it back")
 }
@@ -1608,28 +1608,28 @@ func TestColumnLimitSubjectAndHelp(t *testing.T) {
 	}{
 		"no read": {
 			subject: "a table that has used all 1600 of PostgreSQL's column numbers",
-			help:    "copy the table into a new one, " + givesBack,
+			help:    "Copy the table into a new one, " + givesBack,
 		},
 		"the table itself, none free": {
 			numbers: &preflight.ColumnNumbers{Fullest: []preflight.FullTable{{Name: `"app"."events"`, Root: true}}},
 			subject: "a table that has used all 1600 of PostgreSQL's column numbers",
-			help:    "copy the table into a new one, " + givesBack + "; until then no column number is free",
+			help:    "Copy the table into a new one, " + givesBack + ". Until then no column number is free",
 		},
 		"the table itself, one free": {
 			numbers: &preflight.ColumnNumbers{Left: 1, Fullest: []preflight.FullTable{{Name: `"app"."events"`, Root: true}}},
 			subject: "a table that has used all but 1 of PostgreSQL's 1600 column numbers",
-			help:    "copy the table into a new one, " + givesBack + ", or add at most 1 column",
+			help:    "Copy the table into a new one, " + givesBack + ", or add at most 1 column",
 		},
 		"a partition, none free": {
 			numbers: &preflight.ColumnNumbers{Fullest: []preflight.FullTable{{Name: `"app"."ledger_1"`, Partition: true}}},
 			subject: `a table whose partition "app"."ledger_1" has used all 1600 of PostgreSQL's column numbers`,
-			help: `copy partition "app"."ledger_1" into a new table, ` + givesBack +
-				", then detach the partition and attach the copy in its place; until then no column number is free",
+			help: `Copy partition "app"."ledger_1" into a new table, ` + givesBack +
+				", then detach the partition and attach the copy in its place. Until then no column number is free",
 		},
 		"an inheritance child, three free": {
 			numbers: &preflight.ColumnNumbers{Left: 3, Fullest: []preflight.FullTable{{Name: `"app"."child"`}}},
 			subject: `a table whose inheritance child "app"."child" has used all but 3 of PostgreSQL's 1600 column numbers`,
-			help: `copy inheritance child "app"."child" into a new table, ` + givesBack +
+			help: `Copy inheritance child "app"."child" into a new table, ` + givesBack +
 				", then make the copy inherit from the same parent in its place, or add at most 3 columns",
 		},
 		"two partitions": {
@@ -1637,21 +1637,23 @@ func TestColumnLimitSubjectAndHelp(t *testing.T) {
 				{Name: `"app"."ledger_1"`, Partition: true}, {Name: `"app"."ledger_2"`, Partition: true},
 			}},
 			subject: `a table whose partitions "app"."ledger_1", "app"."ledger_2" have used all 1600 of PostgreSQL's column numbers`,
-			help: `copy each of the partitions "app"."ledger_1", "app"."ledger_2" into a new table, ` + givesBack +
+			help: `Copy each of the partitions "app"."ledger_1", "app"."ledger_2" into a new table, ` + givesBack +
 				", then put each copy in its table's place: detach a partition and attach its copy, or make a child's copy inherit from the same parent" +
-				"; until then no column number is free",
+				". Until then no column number is free",
 		},
 		"the table and a partition": {
 			numbers: &preflight.ColumnNumbers{Fullest: []preflight.FullTable{
 				{Name: `"app"."ledger"`, Root: true}, {Name: `"app"."ledger_1"`, Partition: true},
 			}},
 			subject: `a table that has used all 1600 of PostgreSQL's column numbers, as have its partition "app"."ledger_1"`,
-			help:    "copy the table into a new one, " + givesBack + `, and copy its partition "app"."ledger_1" the same way; until then no column number is free`,
+			help:    "Copy the table into a new one, " + givesBack + `, and copy its partition "app"."ledger_1" the same way. Until then no column number is free`,
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			assert.Equal(t, tc.subject, planner.ColumnLimitSubject(tc.numbers))
 			assert.Equal(t, tc.help, planner.ColumnLimitHelp(tc.numbers))
+			assert.Equal(t, strings.TrimSuffix(tc.help, ". Until then no column number is free"), planner.ColumnLimitFix(tc.numbers),
+				"the fix is the help without the state it closes on")
 		})
 	}
 }
@@ -1710,11 +1712,11 @@ func TestClassifyNamesTheTypeANotNullColumnTakesItsNotNullFrom(t *testing.T) {
 		assert.Equal(t, planner.ReasonNotNullWithoutDefault, d.Reason, sql)
 		assert.Equal(t, want, d.NotNullFromType, sql)
 	}
-	assert.Equal(t, `the column's type, "billing"."tier_required", is a domain that makes it NOT NULL, so the column needs a default, `+
-		"and with one PostgreSQL rewrites the table to check every row against the domain; "+
-		"add the column with the type the domain is defined over instead (for a domain over another domain, the first type in the chain that is not a domain), "+
-		"with NOT NULL and a constant DEFAULT if a domain in the chain declares NOT NULL, "+
-		"and add each CHECK the chain declares as NOT VALID, then VALIDATE CONSTRAINT",
+	assert.Equal(t, `The column's type, "billing"."tier_required", is a domain that makes it NOT NULL, so the column needs a default. `+
+		"With one, PostgreSQL rewrites the table to check every row against the domain. "+
+		"Add the column with the type the domain is defined over instead (for a domain over another domain, the first type in the chain that is not a domain), "+
+		"with NOT NULL and a constant DEFAULT if a domain in the chain declares NOT NULL. "+
+		"Add each CHECK the chain declares as NOT VALID, then VALIDATE CONSTRAINT",
 		planner.NotNullFromTypeHelp(`"billing"."tier_required"`))
 }
 
@@ -2080,6 +2082,7 @@ func TestReasonsVocabularyPinned(t *testing.T) {
 		planner.ReasonFastDefault,
 		planner.ReasonBinaryCoercible,
 		planner.ReasonSaferIdiom,
+		planner.ReasonNoOnlineForm,
 		planner.ReasonAppBreakingRename,
 		planner.ReasonVolatileDefault,
 		planner.ReasonGeneratedStored,
@@ -2101,6 +2104,22 @@ func TestReasonsVocabularyPinned(t *testing.T) {
 		planner.ReasonCascadingDrop,
 		planner.ReasonUnsupportedOperation,
 	}, planner.Reasons())
+}
+
+// A decision is executable as submitted unless its submitted form must not
+// run as written: safer-idiom and no-online-form block the table, and an
+// app-breaking rename breaks the running application. Routing reads a false
+// value as "do not run the submitted SQL", so a reason that blocks must not
+// read as executable.
+func TestExecutableAsSubmittedIsFalseOnlyForFormsThatMustNotRunAsWritten(t *testing.T) {
+	notExecutable := map[planner.Reason]bool{
+		planner.ReasonSaferIdiom:        true,
+		planner.ReasonNoOnlineForm:      true,
+		planner.ReasonAppBreakingRename: true,
+	}
+	for _, reason := range planner.Reasons() {
+		assert.Equal(t, !notExecutable[reason], planner.Decision{Reason: reason}.ExecutableAsSubmitted(), reason)
+	}
 }
 
 // The manual path for a blocking view names everything a dropped view
