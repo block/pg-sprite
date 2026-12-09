@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
+	"strconv"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgconn"
@@ -56,8 +58,9 @@ func WithServerSideCancel(grace time.Duration) ReplicationOption {
 // The connection is a bare pgconn, not a pgx.Conn: a walsender accepts only
 // the simple query protocol, so the session preparation a pooled connection
 // receives (the lock_timeout and statement_timeout SET statements and the
-// search_path repair) is not run on it; only its output format is pinned,
-// as simple-protocol statements. Neither matters here: a replication
+// search_path repair) is not run on it; its bounds arrive as startup
+// parameters, or by SET when a pooler refused them at login, and its output
+// format is pinned as simple-protocol statements. Neither matters here: a replication
 // connection issues replication commands, which PostgreSQL does not bound by
 // statement_timeout at all, and every read pg-sprite itself runs on it
 // spells its names through pg_catalog (CO-9). A statement a caller of its
@@ -81,9 +84,30 @@ func ConnectReplication(ctx context.Context, cfg Config, opts ...ReplicationOpti
 	for _, opt := range opts {
 		opt(&connConfig.Config)
 	}
-	conn, err := pgconn.ConnectConfig(ctx, &connConfig.Config)
+	conn, dropped, err := connectReplicationRetryingRefusedSettings(ctx, &connConfig.Config)
 	if err != nil {
-		return nil, fmt.Errorf("connect replication session: %w", err)
+		return nil, err
+	}
+	// A bound the pooler refused at login reaches the session by SET
+	// instead, so the session runs under the same bounds a direct
+	// connection gives it. The output format is pinned below either way.
+	for _, name := range []string{"lock_timeout", "statement_timeout"} {
+		value, ok := dropped[name]
+		if !ok {
+			continue
+		}
+		ms, err := strconv.ParseInt(value, 10, 64)
+		if err != nil {
+			return nil, errors.Join(
+				fmt.Errorf("%w: replication session %s %q is not a whole number of milliseconds", ErrInvariantViolation, name, value),
+				conn.Close(ctx))
+		}
+		// SET takes no placeholder; the value is the pool's own integer.
+		if _, err := conn.Exec(ctx, fmt.Sprintf("SET %s = %d", name, ms)).ReadAll(); err != nil {
+			return nil, errors.Join(
+				fmt.Errorf("apply replication session %s: %w", name, err),
+				conn.Close(ctx))
+		}
 	}
 	// A walsender reports what it will withhold from the stream as a
 	// warning. SET on the open session is the last word on
@@ -107,4 +131,30 @@ func ConnectReplication(ctx context.Context, cfg Config, opts ...ReplicationOpti
 		}
 	}
 	return conn, nil
+}
+
+// connectReplicationRetryingRefusedSettings opens the replication
+// connection, retrying without each startup parameter a pooler refuses that
+// pg-sprite sets again once connected (dropRefusedLoginSetting), as the pool
+// and the dedicated session do. It returns the parameters it dropped with
+// the values they would have carried, so the caller can set them by
+// statement. Any other refusal of a parameter it sent is typed as
+// ErrStartupParameterRefused.
+func connectReplicationRetryingRefusedSettings(ctx context.Context, config *pgconn.Config) (*pgconn.PgConn, map[string]string, error) {
+	sent := maps.Clone(config.RuntimeParams)
+	dropped := map[string]string{}
+	for {
+		conn, err := pgconn.ConnectConfig(ctx, config)
+		if err == nil {
+			return conn, dropped, nil
+		}
+		if name, ok := dropRefusedLoginSetting(err, config.RuntimeParams); ok {
+			dropped[name] = sent[name]
+			continue
+		}
+		if refusal := startupParameterRefusal(err, config.RuntimeParams); refusal != nil {
+			return nil, nil, refusal
+		}
+		return nil, nil, fmt.Errorf("connect replication session: %w", err)
+	}
 }
