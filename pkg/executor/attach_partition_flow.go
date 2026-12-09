@@ -70,8 +70,9 @@ type AttachPartitionOptions struct {
 	// the drop of a proof, and the ATTACH. The index step's ADD CONSTRAINT
 	// ... USING INDEX, which takes ACCESS EXCLUSIVE on the table, and the
 	// foreign key step's ADD ... NOT VALID, which takes SHARE ROW EXCLUSIVE
-	// on the table and the referenced table, do not wait outside the queue:
-	// each requests its lock at once, under the pool's lock_timeout.
+	// on the table and the referenced table, and, for a partitioned
+	// referenced table, on every partition of it, do not wait outside the
+	// queue: each requests its lock at once, under the pool's lock_timeout.
 	HolderWait time.Duration
 	// AcceptDefaultWriteWindow accepts the write window the DEFAULT
 	// partition's proof opens (see ErrAttachPartitionDefaultWindow). The
