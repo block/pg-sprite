@@ -63,8 +63,11 @@ const pgBouncerUnsupportedParameter = "unsupported startup parameter: "
 // This reads PgBouncer's message text after the SQLSTATE check, which is a
 // deliberate exception to matching on SQLSTATE alone: protocol_violation
 // covers many refusals, and the message is the only place PgBouncer names the
-// parameter. If PgBouncer changes the wording, the refusal only loses its
-// type: the caller still fails with PgBouncer's own error.
+// parameter. The match also decides whether a login is retried
+// (dropRefusedLoginSetting), so if PgBouncer changes the wording the refusal
+// loses both its type and its retry: a session-mode PgBouncer that refuses a
+// parameter the pool sets again then fails the login with PgBouncer's own
+// error, until its ignore_startup_parameters lists the parameter.
 func refusedStartupParameter(err error, sent map[string]string) (string, bool) {
 	var pgErr *pgconn.PgError
 	if !errors.As(err, &pgErr) || pgErr.Code != sqlstateProtocolViolation {
@@ -91,7 +94,19 @@ func startupParameterRefusal(err error, sent map[string]string) error {
 	if !ok {
 		return nil
 	}
-	return fmt.Errorf("%w: it refused %s; %s: %w", ErrStartupParameterRefused, name, sessionEndpointRemedy, err)
+	return fmt.Errorf("%w: it refused %s; %s: %w", ErrStartupParameterRefused, name, refusedParameterRemedy(name), err)
+}
+
+// refusedParameterRemedy names what an operator does about a startup
+// parameter the endpoint refused that the pool cannot retry without: one it
+// sends only at login, which every pool mode refuses alike, so moving to a
+// session-mode endpoint does not help.
+func refusedParameterRemedy(name string) string {
+	if name == "replication" {
+		return "the endpoint does not accept replication connections; " +
+			"connect the replication session directly or through a pooler that accepts them"
+	}
+	return fmt.Sprintf("list %s in the pooler's ignore_startup_parameters, or remove it from the connection URL", name)
 }
 
 // setAgainAfterLogin reports whether the pool applies the startup parameter

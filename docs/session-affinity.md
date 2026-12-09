@@ -182,7 +182,8 @@ direct or session-mode endpoint. A PgBouncer that refuses one of the startup par
 pg-sprite sets again once connected (its timeouts and output format) is retried without
 it, so a session-mode PgBouncer needs no `ignore_startup_parameters` entries, and a
 transaction-mode or statement-mode one still meets the refusals above. A refusal of a
-parameter pg-sprite sends only at login is reported as `ErrStartupParameterRefused`.
+parameter pg-sprite sends only at login is reported as `ErrStartupParameterRefused`, which
+names the parameter to list in `ignore_startup_parameters` or remove from the URL.
 
 ## How to connect
 

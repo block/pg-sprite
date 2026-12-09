@@ -7,6 +7,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // SHOW renders a millisecond setting in the largest unit that divides it
@@ -102,4 +103,26 @@ func TestDropRefusedLoginSettingDropsOnlyWhatThePoolSetsAgain(t *testing.T) {
 
 	_, ok = dropRefusedLoginSetting(refusal("lock_timeout"), params)
 	assert.False(t, ok, "a parameter already dropped is not sent, so its refusal is not retried again")
+}
+
+// A refused parameter the pool sends only at login is refused in every pool
+// mode, so the typed refusal tells the operator to ignore or remove that
+// parameter rather than to move to a session-mode endpoint they may already
+// use. A refused replication parameter means the endpoint does not take
+// replication connections, which ignoring the parameter would not fix.
+func TestStartupParameterRefusalNamesTheRemedyForThatParameter(t *testing.T) {
+	refusal := func(name string) error {
+		return fmt.Errorf("ping: %w", &pgconn.PgError{Severity: "FATAL", Code: "08P01", Message: "unsupported startup parameter: " + name})
+	}
+	sent := map[string]string{"options": "-c geqo=off", "replication": "database"}
+
+	err := startupParameterRefusal(refusal("options"), sent)
+	require.ErrorIs(t, err, ErrStartupParameterRefused)
+	assert.Contains(t, err.Error(), "list options in the pooler's ignore_startup_parameters, or remove it from the connection URL")
+	assert.NotContains(t, err.Error(), "session-mode endpoint")
+
+	err = startupParameterRefusal(refusal("replication"), sent)
+	require.ErrorIs(t, err, ErrStartupParameterRefused)
+	assert.Contains(t, err.Error(), "does not accept replication connections")
+	assert.NotContains(t, err.Error(), "ignore_startup_parameters")
 }

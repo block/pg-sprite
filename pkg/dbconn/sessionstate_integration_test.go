@@ -161,6 +161,20 @@ func TestNewPoolConnectsThroughASessionPoolerThatRefusesItsStartupParameters(t *
 	var shown string
 	require.NoError(t, conn.QueryRow(t.Context(), "SHOW lock_timeout").Scan(&shown))
 	assert.Equal(t, "4s", shown)
+
+	// A replication session sends them too. It never runs the pool's
+	// preparation, so the bounds it dropped at login are set on it by
+	// statement instead.
+	replication, err := dbconn.ConnectReplication(t.Context(), dbconn.Config{URL: pooledURL, LockTimeout: 4 * time.Second})
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, replication.Close(context.WithoutCancel(t.Context()))) })
+	for setting, want := range map[string]string{"lock_timeout": "4s", "extra_float_digits": "3"} {
+		results, err := replication.Exec(t.Context(), "SHOW "+setting).ReadAll()
+		require.NoError(t, err, setting)
+		require.Len(t, results, 1, setting)
+		require.Len(t, results[0].Rows, 1, setting)
+		assert.Equal(t, want, string(results[0].Rows[0][0]), setting)
+	}
 }
 
 // A transaction-mode PgBouncer that refuses the startup parameters is still
