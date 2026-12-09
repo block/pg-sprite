@@ -239,9 +239,15 @@ func tableDeleteSetColumns(p catalogFK, key []int16) ([]int16, bool) {
 // triggers to drop, and the ATTACH locks its referenced table only against
 // writers, so a table that only NOT ENFORCED keys reference has only its
 // writers waited out. On PostgreSQL 14 a partitioned table an enforced key
-// references has its root locked only against writers, and only its
-// partitions ACCESS EXCLUSIVE, so there a reader of the root alone is not
-// waited for, and readers of its partitions are. Each
+// references has its root locked only against writers
+// (partitionedReferencedRootLockedForWritesOnly), so there a reader of the
+// root alone is not waited for, and readers of every relation below it are.
+// That is the server's lock from 14.18 on, ACCESS EXCLUSIVE on the leaf
+// partitions; a partitioned partition in between is locked only SHARE ROW
+// EXCLUSIVE, and before 14.18 the leaves are too. Waiting for readers there
+// as well is a superset of those locks, never less, and narrowing it to
+// match them would stop waiting for the leaf readers 14.18 and later block
+// on. Each
 // table whose own foreign key references the parent (CloneFkReferenced) it
 // locks at most SHARE ROW EXCLUSIVE, so only its writers are. The ATTACH
 // requests these locks while it holds ACCESS EXCLUSIVE on the table and the
@@ -251,7 +257,11 @@ func attachForeignKeyLockedTables(ctx context.Context, q querier, parentFKs []ca
 	type locked struct {
 		oid   uint32
 		modes []string
-		// referencedEnforced is set for a table an enforced key references.
+		// referencedEnforced is set for a table an enforced key of the
+		// parent references, and never for a table whose own key
+		// references the parent, whose partitions the ATTACH does not
+		// lock. Before PostgreSQL 18 every key is enforced, so there it
+		// tells the referenced tables from the referencing ones.
 		referencedEnforced bool
 	}
 	var want []locked
@@ -294,12 +304,23 @@ func attachForeignKeyLockedTables(ctx context.Context, q querier, parentFKs []ca
 			continue
 		}
 		t := lockedTable{schema: rel.schema, table: rel.name, descendants: rel.relkind == "p", modes: w.modes}
-		if w.referencedEnforced && rel.relkind == "p" && serverMajor == 14 {
+		if w.referencedEnforced && rel.relkind == "p" && partitionedReferencedRootLockedForWritesOnly(serverMajor) {
 			t.modes, t.partitionModes = writeLockModes(), readAndWriteLockModes()
 		}
 		tables = append(tables, t)
 	}
 	return tables, nil
+}
+
+// partitionedReferencedRootLockedForWritesOnly reports whether the ATTACH,
+// adopting a foreign key to a partitioned table, locks that table's root
+// only SHARE ROW EXCLUSIVE, against writers, while it locks the partitions
+// below ACCESS EXCLUSIVE. PostgreSQL 14 does; from 15 the root is locked
+// ACCESS EXCLUSIVE like its partitions. Once 14 is no longer supported this
+// is always false, and lockedTable.partitionModes and lockedRelation.root
+// can go with it.
+func partitionedReferencedRootLockedForWritesOnly(serverMajor int) bool {
+	return serverMajor == 14
 }
 
 // attachReferencingTablesSQL lists the tables whose own foreign keys
