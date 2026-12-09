@@ -58,10 +58,11 @@ tool's job; [capabilities.md](docs/capabilities.md) names which.
 
 ## What it looks like
 
-![pg-sprite replacing a blocking ADD CONSTRAINT with the safer online sequence: dry-run, real run, then the catalog proof](docs/demos/improve.gif)
+![pg-sprite taking a blocking ADD CONSTRAINT UNIQUE through five steps: capabilities shows it is GA, lint flags it offline, a dry-run plan shows the safer sequence, the real run executes it, and \d users shows the constraint](docs/demos/safer-constraint.gif)
 
-- **Improve:** a blocking form is replaced with the safer online sequence (above;
-  why it is safer is in [safer-sequences.md](docs/safer-sequences.md)).
+- **Improve:** a blocking form is checked, linted, planned, and replaced with the
+  safer online sequence (above; why it is safer is in
+  [safer-sequences.md](docs/safer-sequences.md)).
 - **Diff:** a desired `CREATE TABLE` file in, a classified plan out
   ([demo](docs/demos/diff-greenfield.gif)).
 - **Refuse:** no safe path exists, so nothing runs and the command exits 2

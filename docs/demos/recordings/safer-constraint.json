@@ -1,0 +1,42 @@
+{
+  "title": "A blocking change, run safely",
+  "subtitle": "pg-sprite · PostgreSQL · disposable demo database",
+  "badge": "1,000-row users table",
+  "steps": [
+    {
+      "label": "Capabilities",
+      "caption": "Check that pg-sprite supports the change, and that it is GA.",
+      "command": "pg-sprite capabilities | grep -A1 'plain key columns'",
+      "output": "  `ADD PRIMARY KEY` / `ADD UNIQUE` (plain key columns)\n    ✅ t1 · ga · native_safer_sequence · migrate: yes · diff: yes",
+      "exitCode": 0
+    },
+    {
+      "label": "Lint",
+      "caption": "Lint the change offline: it blocks writes, and a safer form exists.",
+      "command": "pg-sprite lint change.sql",
+      "output": "\u001b[1m~/app/change.sql:1:1:\u001b[0m\n  ALTER TABLE users ADD CONSTRAINT users_email_key UNIQUE (email);\n\n\u001b[1;33mwarning[blocking-idiom]:\u001b[0m\n  ADD CONSTRAINT users_email_key — holds a blocking lock on the table for\n  the whole operation — writes (and for some forms reads) wait until it\n  finishes\n\n\u001b[1;32mhelp:\u001b[0m\n  a safer online form exists — not a semantic equivalent, and running it\n  by hand forgoes the engine's execution-time guards:\n  1. CREATE UNIQUE INDEX CONCURRENTLY \"users_email_key\" ON \"users\" (\"email\");\n  2. ALTER TABLE \"users\" ADD CONSTRAINT \"users_email_key\" UNIQUE USING INDEX \"users_email_key\";\n\n\u001b[1;36mnote:\u001b[0m\n  run each statement in its own transaction, never one block; after a\n  failed CONCURRENTLY build, check pg_index.indisvalid and rebuild\n\n\u001b[1mdocs:\u001b[0m\n  https://github.com/block/pg-sprite/blob/main/docs/postgres-online-ddl-reference.md#safer-idiom\n\n\u001b[1mlint:\u001b[0m\n  ~/app/change.sql — 1 finding, 0 errors, 1 warning",
+      "exitCode": 0
+    },
+    {
+      "label": "Plan",
+      "caption": "Plan against the live table. A dry run executes nothing.",
+      "command": "pg-sprite migrate --dry-run --alter 'ALTER TABLE users ADD CONSTRAINT users_email_key UNIQUE (email)'",
+      "output": "\u001b[1mstatement 1:\u001b[0m\n  ALTER TABLE users ADD CONSTRAINT users_email_key UNIQUE (email);\n\n\u001b[1;33mwarning[safer-idiom]:\u001b[0m\n  ADD CONSTRAINT users_email_key — holds a blocking lock on the table for\n  the whole operation — writes (and for some forms reads) wait until it\n  finishes\n\n\u001b[1;36mnote:\u001b[0m\n  pg-sprite will run a safer online sequence instead:\n  1. CREATE UNIQUE INDEX CONCURRENTLY \"users_email_key\" ON \"users\" (\"email\");\n  2. ALTER TABLE \"users\" ADD CONSTRAINT \"users_email_key\" UNIQUE USING INDEX \"users_email_key\";\n\n\u001b[1;36mnote:\u001b[0m\n  each step commits on its own — not transactionally equivalent, and the\n  sequence must not run inside a transaction block\n\n\u001b[1mdocs:\u001b[0m\n  https://github.com/block/pg-sprite/blob/main/docs/postgres-online-ddl-reference.md#safer-idiom\n\n\u001b[1mplan:\u001b[0m\n  public.users (PostgreSQL 16.16) — 1 statement, 2 steps to run, 0 refused\n\n\u001b[1mdry-run:\u001b[0m\n  nothing was executed\n\n\u001b[1mapply:\u001b[0m\n  re-run without --dry-run",
+      "exitCode": 0
+    },
+    {
+      "label": "Apply",
+      "caption": "Apply it. pg-sprite runs the safer online sequence instead.",
+      "command": "pg-sprite migrate --alter 'ALTER TABLE users ADD CONSTRAINT users_email_key UNIQUE (email)'",
+      "output": "\u001b[1;32mexecuted natively\u001b[0m\n  \u001b[1mtable:\u001b[0m     public.users\n  \u001b[1mstatement:\u001b[0m ALTER TABLE public.users ADD CONSTRAINT users_email_key UNIQUE (email)\n  \u001b[1mdetail:\u001b[0m    the submitted form blocks; pg-sprite ran the safer native sequence instead — all 2 steps committed\n  \u001b[1mexecuted as:\u001b[0m\n    1. CREATE UNIQUE INDEX CONCURRENTLY \"users_email_key\" ON \"public\".\"users\" (\"email\")\n    2. ALTER TABLE \"public\".\"users\" ADD CONSTRAINT \"users_email_key\" UNIQUE USING INDEX \"users_email_key\"",
+      "exitCode": 0
+    },
+    {
+      "label": "Verify",
+      "caption": "The catalog shows the unique constraint on the concurrently built index.",
+      "command": "psql -c '\\d users'",
+      "output": "               Table \"public.users\"\n Column |  Type  | Collation | Nullable | Default \n--------+--------+-----------+----------+---------\n id     | bigint |           | not null | \n email  | text   |           |          | \nIndexes:\n    \"users_pkey\" PRIMARY KEY, btree (id)\n    \"users_email_key\" UNIQUE CONSTRAINT, btree (email)",
+      "exitCode": 0
+    }
+  ]
+}
