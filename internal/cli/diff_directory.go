@@ -19,7 +19,13 @@ type desiredDirectoryReport struct {
 	FormatVersion int                 `json:"format_version"`
 	Directory     string              `json:"directory"`
 	Files         []desiredFileReport `json:"files"`
-	Summary       desiredTally        `json:"summary"`
+	// SourceDirectory is, for a --source-dir run, the directory loaded into
+	// the scratch database that each result reads as the live schema.
+	SourceDirectory string `json:"source_directory,omitempty"`
+	// SourceOnly is, for a --source-dir run, what only the source files
+	// declare: diff plans no drop for it.
+	SourceOnly []string     `json:"source_only,omitempty"`
+	Summary    desiredTally `json:"summary"`
 }
 
 // desiredFileReport is one file's entry: its kind and outcome, and either
@@ -49,6 +55,12 @@ func (c *DiffCmd) runDirectory(ctx context.Context, out io.Writer) error {
 
 	w := &stickyWriter{out: out, pal: c.palette(out)}
 	report := desiredDirectoryReport{FormatVersion: desiredDirectoryFormatVersion, Directory: c.Desired, Files: []desiredFileReport{}}
+	if c.source != nil {
+		report.SourceDirectory, report.SourceOnly = c.source.dir, c.source.only
+		if !c.JSON {
+			writeLoadedSource(w, c.SQL, c.source)
+		}
+	}
 	for _, entry := range entries {
 		var section bytes.Buffer
 		target := out
@@ -140,8 +152,10 @@ func (c *DiffCmd) writeDirectorySummary(out io.Writer, w *stickyWriter, report d
 		}
 		return nil
 	case c.SQL:
+		writeSourceOnly(w, true, report.SourceOnly)
 		w.printf("\n%s\n", sqlDiagnosticComment("summary: "+report.Summary.String()))
 	default:
+		writeSourceOnly(w, false, report.SourceOnly)
 		w.entry("summary:")
 		w.printf("  %s\n", report.Summary.String())
 	}

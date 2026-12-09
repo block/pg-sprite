@@ -328,7 +328,7 @@ CREATE POLICY readers ON %[1]s.documents FOR SELECT USING (owner_id = 7);`, sche
 	addColumn := "ALTER TABLE " + schema + ".documents ADD COLUMN title text"
 	cmd := desiredCommand(t, url, schema, file)
 
-	diff := &DiffCmd{DBFlags: DBFlags{URL: url}, Schema: schema, Desired: cmd.Desired, JSON: true}
+	diff := &DiffCmd{URL: url, Schema: schema, Desired: cmd.Desired, JSON: true}
 	var out strings.Builder
 	require.NoError(t, diff.run(t.Context(), &out))
 	var report plan.Report
@@ -416,7 +416,7 @@ CREATE POLICY readers ON %[1]s.documents FOR SELECT USING (owner_id = 7);`, sche
 	out.Reset()
 	err = cmd.run(t.Context(), &out)
 	assertTableRefusal(t, out.String(), err)
-	diff := &DiffCmd{DBFlags: DBFlags{URL: url}, Schema: schema, Desired: cmd.Desired, JSON: true}
+	diff := &DiffCmd{URL: url, Schema: schema, Desired: cmd.Desired, JSON: true}
 	out.Reset()
 	err = diff.run(t.Context(), &out)
 	v := assertTableRefusal(t, out.String(), err)

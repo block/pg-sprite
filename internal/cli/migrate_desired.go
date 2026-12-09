@@ -230,7 +230,7 @@ func (c *MigrateCmd) writeDesiredPreview(out io.Writer, report plan.Report, pref
 		}
 	}
 	preview, pinnable := c.previewDesiredPlan(report)
-	diff := DiffCmd{DBFlags: c.DBFlags, OutputFlags: c.OutputFlags, Desired: c.Desired, Schema: c.Schema, ExtensionSchema: c.ExtensionSchema, ForeignKeySchema: c.ForeignKeySchema, JSON: c.JSON, dryRun: true}
+	diff := DiffCmd{URL: c.URL, SessionFlags: c.SessionFlags, OutputFlags: c.OutputFlags, Desired: c.Desired, Schema: c.Schema, ExtensionSchema: c.ExtensionSchema, ForeignKeySchema: c.ForeignKeySchema, JSON: c.JSON, dryRun: true}
 	var flags *copySwapRunFlags
 	if preflighted {
 		f := c.copySwapFlags()
@@ -380,7 +380,7 @@ func (c *MigrateCmd) runDesiredEnumType(ctx context.Context, out io.Writer, desi
 	}
 	defer pool.Close()
 	if c.DryRun {
-		diff := DiffCmd{DBFlags: c.DBFlags, OutputFlags: c.OutputFlags, Desired: c.Desired, Schema: c.Schema, JSON: c.JSON, dryRun: true}
+		diff := DiffCmd{URL: c.URL, SessionFlags: c.SessionFlags, OutputFlags: c.OutputFlags, Desired: c.Desired, Schema: c.Schema, JSON: c.JSON, dryRun: true}
 		report, err := diffplan.PlanEnumType(ctx, pool, c.Schema, desired)
 		if err != nil {
 			return desiredFileRefusal(out, c.palette(out), c.JSON, false, err, desired.Statements()[0].SQL())

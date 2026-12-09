@@ -1,0 +1,299 @@
+package cli
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/block/pg-sprite/pkg/dbconn"
+	"github.com/block/pg-sprite/pkg/verdict"
+)
+
+// scratchDatabasePrefix starts the name of every database a --source-dir run
+// creates, so an operator can tell one left behind by a killed run from the
+// server's own databases.
+const scratchDatabasePrefix = "pg_sprite_scratch_"
+
+// scratchDropTimeout bounds the drop of the scratch database, which runs
+// even when the run was interrupted.
+const scratchDropTimeout = 30 * time.Second
+
+// SQLSTATEs the scratch flow reads.
+const (
+	sqlstateUndefinedTable  = "42P01"
+	sqlstateUndefinedObject = "42704"
+)
+
+// runBetweenDirectories diffs --target-dir against --source-dir without
+// connecting to the database the files describe. It creates a scratch
+// database on the --scratch-url server, loads the schema the source files
+// declare into it, and diffs every target file against it the way a
+// --desired directory run diffs against a live database, printing the same
+// per-file sections and summary. The scratch database is dropped when the
+// run ends, whether it succeeded, failed, or was interrupted.
+func (c *DiffCmd) runBetweenDirectories(ctx context.Context, out io.Writer) (err error) {
+	sources, err := c.sourceEntries()
+	if err != nil {
+		return err
+	}
+	targetPaths, err := findDesiredFiles(c.TargetDir, c.Exclude)
+	if err != nil {
+		return err
+	}
+	sourceOnly := sourceOnlyObjects(sources, classifyDesiredFiles(targetPaths))
+
+	scratch, err := createScratchDatabase(ctx, c.config(c.ScratchURL))
+	if err != nil {
+		return err
+	}
+	c.diag().Debug("created scratch database", "database", scratch.name)
+	defer func() {
+		err = withDropError(err, scratch.drop(ctx))
+	}()
+	if err := scratch.load(ctx, c.Schema, sources); err != nil {
+		return err
+	}
+
+	planCmd := *c
+	planCmd.SourceDir, planCmd.TargetDir, planCmd.ScratchURL = "", "", ""
+	planCmd.URL = c.ScratchURL
+	planCmd.database = scratch.name
+	planCmd.Desired = c.TargetDir
+	planCmd.source = &loadedSource{dir: c.SourceDir, only: sourceOnly}
+	return planCmd.runDirectory(ctx, out)
+}
+
+// withDropError is the run's result once the scratch database's drop has
+// run. A database left behind fails the run and is printed, whatever the
+// plans said: a refusal or an accepted-blocking verdict exits with its own
+// code and prints no error, so keeping its identity would leave the
+// operator no word of the database. Their verdicts are already printed, so
+// the drop error alone replaces them. Any other error is kept beside it.
+func withDropError(runErr, dropErr error) error {
+	switch {
+	case dropErr == nil:
+		return runErr
+	case runErr == nil, isVerdictOutcome(runErr):
+		return dropErr
+	default:
+		return errors.Join(runErr, dropErr)
+	}
+}
+
+// isVerdictOutcome reports whether err is a verdict the command already
+// printed, which the entry point maps to its own exit code without printing
+// it again.
+func isVerdictOutcome(err error) bool {
+	return errors.Is(err, verdict.ErrRefused) || errors.Is(err, verdict.ErrAcceptedBlocking)
+}
+
+// sourceEntries reads and admits every source file. The source schema has
+// to be loaded whole for the plan to mean anything, so a file no kind
+// admits fails the run before any database is created, unlike a target
+// file, which is refused in its own section while the rest are planned.
+func (c *DiffCmd) sourceEntries() ([]desiredEntry, error) {
+	paths, err := findDesiredFiles(c.SourceDir, c.Exclude)
+	if err != nil {
+		return nil, err
+	}
+	entries := classifyDesiredFiles(paths)
+	for _, entry := range entries {
+		if entry.kind == desiredKindUnsupported {
+			return nil, fmt.Errorf("source file %s is not a desired schema file, so its schema cannot be loaded. Leave it out with --exclude, or fix it: %w", entry.path, entry.err)
+		}
+	}
+	return entries, nil
+}
+
+// sourceOnlyObjects lists, in load order, what a source file declares and
+// no target file does. diff plans no drop for them, so the run names them
+// rather than reporting the target as converged.
+func sourceOnlyObjects(sources, targets []desiredEntry) []string {
+	declared := map[string]bool{}
+	for _, entry := range targets {
+		declared[declaredObject(entry)] = true
+	}
+	var only []string
+	for _, entry := range sources {
+		if object := declaredObject(entry); !declared[object] {
+			only = append(only, object)
+		}
+	}
+	return only
+}
+
+// loadedSource is what the directory report of a --source-dir run says about
+// the source: the directory loaded into the scratch database, and what only
+// it declares.
+type loadedSource struct {
+	dir  string
+	only []string
+}
+
+// writeLoadedSource opens a --source-dir run's text or --sql output by
+// naming the directory each plan reads as the live schema, since every plan
+// section says "live" for what is the source loaded into the scratch
+// database.
+func writeLoadedSource(w *stickyWriter, sqlFormat bool, source *loadedSource) {
+	if source == nil {
+		return
+	}
+	const meaning = "loaded into a scratch database, which each plan below reads as the live schema"
+	if sqlFormat {
+		w.printf("%s%s\n", blankLineAfterFirst(w), sqlDiagnosticComment("source directory: "+source.dir+"\n  "+meaning))
+		return
+	}
+	w.entry("source directory: " + source.dir)
+	w.printf("  %s\n", meaning)
+}
+
+// scratchDatabase is the database a --source-dir run plans on: created on
+// the --scratch-url server under a random name, and dropped by the same run.
+type scratchDatabase struct {
+	name string
+	// cfg connects to the database --scratch-url names, from which the scratch
+	// database is created and dropped.
+	cfg dbconn.Config
+}
+
+// createScratchDatabase creates a database with a fresh random name on the
+// server cfg connects to.
+func createScratchDatabase(ctx context.Context, cfg dbconn.Config) (scratchDatabase, error) {
+	suffix := make([]byte, 8)
+	if _, err := rand.Read(suffix); err != nil {
+		return scratchDatabase{}, fmt.Errorf("name the scratch database: %w", err)
+	}
+	scratch := scratchDatabase{name: scratchDatabasePrefix + hex.EncodeToString(suffix), cfg: cfg}
+	admin, err := dbconn.NewPool(ctx, cfg)
+	if err != nil {
+		return scratchDatabase{}, fmt.Errorf("connect to the --scratch-url server: %w", err)
+	}
+	defer admin.Close()
+	if _, err := admin.Exec(ctx, "CREATE DATABASE "+pgx.Identifier{scratch.name}.Sanitize()); err != nil {
+		if hasSQLState(err, sqlstateInsufficientPrivilege) {
+			return scratchDatabase{}, fmt.Errorf("the --scratch-url role cannot create the scratch database. Grant it CREATEDB, or use a server where it has it: %w", err)
+		}
+		return scratchDatabase{}, fmt.Errorf("create scratch database %s on the --scratch-url server: %w", scratch.name, err)
+	}
+	return scratch, nil
+}
+
+// load runs the statements of every source file on the scratch database,
+// each file in its own transaction with schema first on its search_path, so
+// the unqualified names a desired file uses land where --schema says the
+// live tables live. Files load in the directory's load order. A file that
+// names a table or type a later file declares, such as a foreign key to a
+// table whose path sorts after its own, is retried once the others have
+// loaded; a file that still fails when no other file can load fails the
+// run.
+func (s scratchDatabase) load(ctx context.Context, schema string, entries []desiredEntry) error {
+	cfg := s.cfg
+	cfg.Database = s.name
+	pool, err := dbconn.NewPool(ctx, cfg)
+	if err != nil {
+		return fmt.Errorf("connect to scratch database %s: %w", s.name, err)
+	}
+	defer pool.Close()
+	if schema != "public" {
+		if _, err := pool.Exec(ctx, "CREATE SCHEMA "+pgx.Identifier{schema}.Sanitize()); err != nil {
+			return fmt.Errorf("create schema %s in scratch database %s: %w", schema, s.name, err)
+		}
+	}
+	pending := entries
+	for len(pending) > 0 {
+		var waiting []desiredEntry
+		var firstWaitErr error
+		for _, entry := range pending {
+			err := loadSourceFile(ctx, pool, schema, entry)
+			switch {
+			case err == nil:
+			case namesAnObjectNotYetLoaded(err):
+				waiting = append(waiting, entry)
+				if firstWaitErr == nil {
+					firstWaitErr = err
+				}
+			default:
+				return fmt.Errorf("load source file %s into the scratch database: %w", entry.path, err)
+			}
+		}
+		if len(waiting) == len(pending) {
+			return fmt.Errorf("load source file %s into the scratch database: %w", waiting[0].path, firstWaitErr)
+		}
+		pending = waiting
+	}
+	return nil
+}
+
+// loadSourceFile runs one admitted file's statements in one transaction.
+func loadSourceFile(ctx context.Context, pool *pgxpool.Pool, schema string, entry desiredEntry) error {
+	return pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, "SET LOCAL search_path TO "+pgx.Identifier{schema}.Sanitize()); err != nil {
+			return fmt.Errorf("set search_path: %w", err)
+		}
+		for _, st := range entry.file.Statements() {
+			if _, err := tx.Exec(ctx, st.SQL()); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// namesAnObjectNotYetLoaded reports whether a file failed because it names
+// a table or type that no file has created yet.
+func namesAnObjectNotYetLoaded(err error) bool {
+	return hasSQLState(err, sqlstateUndefinedTable) || hasSQLState(err, sqlstateUndefinedObject)
+}
+
+// drop drops the scratch database. It runs on a context of its own, so an
+// interrupted run still removes what it created; the pools on the scratch
+// database are closed before it runs.
+func (s scratchDatabase) drop(ctx context.Context) error {
+	dropCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), scratchDropTimeout)
+	defer cancel()
+	admin, err := dbconn.NewPool(dropCtx, s.cfg)
+	if err != nil {
+		return fmt.Errorf("connect to the --scratch-url server to drop scratch database %s, which is left behind: %w", s.name, err)
+	}
+	defer admin.Close()
+	if _, err := admin.Exec(dropCtx, "DROP DATABASE IF EXISTS "+pgx.Identifier{s.name}.Sanitize()); err != nil {
+		return fmt.Errorf("drop scratch database %s, which is left behind: %w", s.name, err)
+	}
+	return nil
+}
+
+// hasSQLState reports whether err carries a PostgreSQL error with code.
+func hasSQLState(err error, code string) bool {
+	var pgErr *pgconn.PgError
+	return errors.As(err, &pgErr) && pgErr.Code == code
+}
+
+// writeSourceOnly names, before a --source-dir run's summary, what only the
+// source declares, so a target with no file for a table does not read as
+// converged.
+func writeSourceOnly(w *stickyWriter, sqlFormat bool, objects []string) {
+	if len(objects) == 0 {
+		return
+	}
+	lines := make([]string, 0, len(objects))
+	for _, object := range objects {
+		lines = append(lines, fmt.Sprintf("%s: no target file declares it, and diff plans no drop.", object))
+	}
+	if sqlFormat {
+		w.printf("\n%s\n", sqlDiagnosticComment("source only:\n  "+strings.Join(lines, "\n  ")))
+		return
+	}
+	w.entry("source only:")
+	for _, line := range lines {
+		w.printf("  %s\n", line)
+	}
+}

@@ -26,6 +26,9 @@ import (
 // A --desired directory diffs every desired file under it in one run
 // (runDirectory). Nothing is ever executed against the live table.
 func (c *DiffCmd) run(ctx context.Context, out io.Writer) error {
+	if c.betweenDirectories() {
+		return c.runBetweenDirectories(ctx, out)
+	}
 	info, err := os.Stat(c.Desired)
 	if err != nil {
 		return fmt.Errorf("read desired schema: %w", err)

@@ -182,9 +182,11 @@ func runDiscard(t *testing.T, url, table string) (discardReport, error) {
 	t.Helper()
 	return runDiscardCmd(t, &DiscardCmd{
 		DBFlags: DBFlags{
-			URL:              url,
-			LockTimeout:      3 * time.Second,
-			StatementTimeout: 30 * time.Second,
+			URL: url,
+			SessionFlags: SessionFlags{
+				LockTimeout:      3 * time.Second,
+				StatementTimeout: 30 * time.Second,
+			},
 		},
 		Table: table,
 		JSON:  true,

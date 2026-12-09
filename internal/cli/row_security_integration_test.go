@@ -46,7 +46,7 @@ func TestPullAndDiffWithRowSecurityRoundTrip(t *testing.T) {
 	assert.Contains(t, string(raw), `ENABLE ROW LEVEL SECURITY`)
 	assert.Contains(t, string(raw), `CREATE POLICY "readers"`)
 	out.Reset()
-	diff := &DiffCmd{DBFlags: DBFlags{URL: url}, Schema: schema, Desired: file, JSON: true}
+	diff := &DiffCmd{URL: url, Schema: schema, Desired: file, JSON: true}
 	require.NoError(t, diff.run(t.Context(), &out))
 	var report plan.Report
 	require.NoError(t, json.Unmarshal([]byte(out.String()), &report))
@@ -72,7 +72,7 @@ func TestDiffRowSecurityPreviewsCreateOfMissingTable(t *testing.T) {
  ALTER TABLE documents ENABLE ROW LEVEL SECURITY;`), 0600))
 
 	var out strings.Builder
-	cmd := &DiffCmd{DBFlags: DBFlags{URL: url}, Schema: schema, Desired: file, JSON: true}
+	cmd := &DiffCmd{URL: url, Schema: schema, Desired: file, JSON: true}
 	require.NoError(t, cmd.run(t.Context(), &out))
 	var preview struct {
 		Schema      string   `json:"schema"`
@@ -91,7 +91,7 @@ func TestDiffRowSecurityPreviewsCreateOfMissingTable(t *testing.T) {
 	assert.Contains(t, preview.Statements[2], "NO FORCE ROW LEVEL SECURITY")
 
 	out.Reset()
-	cmd = &DiffCmd{DBFlags: DBFlags{URL: url}, Schema: schema, Desired: file, SQL: true}
+	cmd = &DiffCmd{URL: url, Schema: schema, Desired: file, SQL: true}
 	require.NoError(t, cmd.run(t.Context(), &out))
 	script := out.String()
 	assert.Equal(t, []string{
@@ -107,7 +107,7 @@ func TestDiffRowSecurityPreviewsCreateOfMissingTable(t *testing.T) {
 		"the script creates the table and its RLS in one transaction, each under the search_path migrate --desired uses")
 
 	out.Reset()
-	cmd = &DiffCmd{DBFlags: DBFlags{URL: url}, Schema: schema, Desired: file}
+	cmd = &DiffCmd{URL: url, Schema: schema, Desired: file}
 	require.NoError(t, cmd.run(t.Context(), &out))
 	assert.Contains(t, out.String(), schema+".documents does not exist. migrate --desired creates it with its row security in one transaction:")
 	assert.Contains(t, out.String(), "  "+preview.Statements[0]+";")
@@ -142,7 +142,7 @@ func TestDiffRowSecuritySQLScriptResolvesTheTargetSchemasTypes(t *testing.T) {
  ALTER TABLE documents ENABLE ROW LEVEL SECURITY;`), 0600))
 
 	var out strings.Builder
-	cmd := &DiffCmd{DBFlags: DBFlags{URL: url}, Schema: schema, Desired: file, SQL: true}
+	cmd := &DiffCmd{URL: url, Schema: schema, Desired: file, SQL: true}
 	require.NoError(t, cmd.run(t.Context(), &out))
 	_, err = pool.Exec(t.Context(), out.String())
 	require.NoError(t, err, "the script resolves document_owner without the session's search_path")
@@ -179,7 +179,7 @@ func TestDiffRowSecurityPreviewsATableCreatedAfterPlanning(t *testing.T) {
 	require.NoError(t, err)
 
 	var existing strings.Builder
-	cmd := &DiffCmd{DBFlags: DBFlags{URL: url}, Schema: schema, Desired: file, JSON: true}
+	cmd := &DiffCmd{URL: url, Schema: schema, Desired: file, JSON: true}
 	existingErr := cmd.run(t.Context(), &existing)
 	require.ErrorIs(t, existingErr, verdict.ErrRefused)
 
@@ -206,7 +206,7 @@ func TestDiffRowSecurityRefusesDisableWithoutChangingLiveState(t *testing.T) {
      id bigint PRIMARY KEY
  );
  ALTER TABLE documents DISABLE ROW LEVEL SECURITY;`), 0600))
-	cmd := &DiffCmd{DBFlags: DBFlags{URL: url}, Schema: schema, Desired: file, JSON: true}
+	cmd := &DiffCmd{URL: url, Schema: schema, Desired: file, JSON: true}
 	var out strings.Builder
 	require.ErrorIs(t, cmd.run(t.Context(), &out), verdict.ErrRefused)
 	var envelope struct {
@@ -300,7 +300,7 @@ func verifyPulledRowSecurity(t *testing.T, securitySQL string) {
 	require.NoError(t, err)
 	assert.Equal(t, modeltest.Comparable(live), modeltest.Comparable(model))
 	out.Reset()
-	diff := &DiffCmd{DBFlags: DBFlags{URL: url}, Schema: schema, Desired: file, JSON: true}
+	diff := &DiffCmd{URL: url, Schema: schema, Desired: file, JSON: true}
 	require.NoError(t, diff.run(t.Context(), &out))
 	var report plan.Report
 	require.NoError(t, json.Unmarshal([]byte(out.String()), &report))
@@ -328,7 +328,7 @@ func TestDiffRowSecuritySQLCarriageReturnIdentifier(t *testing.T) {
  ALTER TABLE %[1]s DISABLE ROW LEVEL SECURITY;`, identifier)
 	file := filepath.Join(t.TempDir(), "documents.sql")
 	require.NoError(t, os.WriteFile(file, []byte(sql), 0600))
-	cmd := &DiffCmd{DBFlags: DBFlags{URL: url}, Schema: schema, Desired: file, SQL: true}
+	cmd := &DiffCmd{URL: url, Schema: schema, Desired: file, SQL: true}
 	var out strings.Builder
 	require.ErrorIs(t, cmd.run(t.Context(), &out), verdict.ErrRefused)
 	_, err = statement.ParseDesired(out.String())

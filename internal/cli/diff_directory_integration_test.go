@@ -76,10 +76,11 @@ CREATE TABLE %[1]s.orders (
 		"seeds/customers.sql": "INSERT INTO customers (id, email) VALUES (1, 'a@example.com');\n",
 	})
 	diff := &DiffCmd{
-		DBFlags: DBFlags{URL: url, LockTimeout: 3 * time.Second, StatementTimeout: 30 * time.Second},
-		Desired: root,
-		Schema:  schema,
-		JSON:    true,
+		URL:          url,
+		SessionFlags: SessionFlags{LockTimeout: 3 * time.Second, StatementTimeout: 30 * time.Second},
+		Desired:      root,
+		Schema:       schema,
+		JSON:         true,
 	}
 
 	var out strings.Builder

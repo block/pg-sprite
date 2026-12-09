@@ -698,6 +698,63 @@ summary:
 
 `migrate --desired` still takes one file.
 
+### Diff two schema directories without a database
+
+To review what changes between two versions of a schema directory, such as
+the one on `main` and the one in a pull request, without connecting to a
+database that holds either, give `diff` both directories and a PostgreSQL
+server to plan on:
+
+```console
+$ pg-sprite diff --source-dir main/schema --target-dir schema \
+    --scratch-url postgres://postgres@localhost:5432/postgres
+source directory: /srv/app/main/schema
+  loaded into a scratch database, which each plan below reads as the live schema
+
+desired file: /srv/app/schema/types/order_status.sql (enum_type)
+
+statement 1:
+  ALTER TYPE public.order_status ADD VALUE 'paid' BEFORE 'shipped';
+...
+
+desired file: /srv/app/schema/tables/public/orders.sql (table)
+
+plan:
+  public.orders (PostgreSQL 16.15) — no changes; the live table matches the desired schema
+
+source only:
+  table audit: no target file declares it, and diff plans no drop.
+
+summary:
+  2 files: 1 with changes, 1 with no changes, 0 refused, 0 errors
+```
+
+- pg-sprite creates a database named `pg_sprite_scratch_` and a random suffix on
+  the `--scratch-url` server, loads the schema the `--source-dir` files declare
+  into it, diffs every `--target-dir` file against it exactly as
+  `diff --desired DIR` diffs against a live database, and drops it when the
+  run ends, also when the run fails or is interrupted. It creates nothing
+  else on the server and never connects to `--url`, which the run refuses,
+  also from `PGSPRITE_URL`.
+- The `--scratch-url` role needs `CREATEDB`. A local container is enough:
+  `docker run -e POSTGRES_HOST_AUTH_METHOD=trust -p 5432:5432 postgres:16`.
+  Use the PostgreSQL major version, and any extensions in `template1`, of the
+  database the files describe, since the plan depends on both.
+- Every source file must be a desired file: one that is not fails the run
+  before anything is created, since the plan would not describe the source.
+  `--exclude` applies to both directories. A file whose foreign key names a
+  table a later file declares is loaded after it.
+- What only the source declares is listed under `source only:`; `diff` plans
+  no drop for it. `--json` lists it as `source_only` and names the source as
+  `source_directory`; the rest of the document is the one `diff --desired DIR`
+  prints, and the exit code follows the same rule.
+- Each plan's fingerprint and `apply:` command are the ones `migrate` checks
+  against the database it runs on: when that database's schema is not the
+  source's, the plan differs and `migrate --expect-fingerprint` refuses,
+  executing nothing.
+- `--extension-schema` and `--foreign-key-schema` are refused, since the
+  scratch database holds only what the source files declare.
+
 ### Apply the file
 
 ```console

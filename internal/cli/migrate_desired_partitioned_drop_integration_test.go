@@ -82,7 +82,7 @@ func TestMigrateDesiredDropsAColumnOfAPartitionedTable(t *testing.T) {
 			}
 
 			cmd := desiredCommand(t, url, schema, eventsWithoutLegacy)
-			diff := &DiffCmd{DBFlags: DBFlags{URL: url}, Schema: schema, Desired: cmd.Desired, JSON: true}
+			diff := &DiffCmd{URL: url, Schema: schema, Desired: cmd.Desired, JSON: true}
 			var out strings.Builder
 			require.NoError(t, diff.run(t.Context(), &out))
 			var reviewed plan.Report

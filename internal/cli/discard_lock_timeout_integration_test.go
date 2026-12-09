@@ -208,9 +208,11 @@ func holdRelation(t *testing.T, f discardFixture, name string) func() {
 func oneSecondDiscard(f discardFixture) *DiscardCmd {
 	return &DiscardCmd{
 		DBFlags: DBFlags{
-			URL:              f.url,
-			LockTimeout:      time.Second,
-			StatementTimeout: 30 * time.Second,
+			URL: f.url,
+			SessionFlags: SessionFlags{
+				LockTimeout:      time.Second,
+				StatementTimeout: 30 * time.Second,
+			},
 		},
 		Table: f.table(),
 		JSON:  true,

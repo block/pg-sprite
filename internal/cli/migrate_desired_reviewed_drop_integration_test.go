@@ -36,7 +36,7 @@ CREATE INDEX documents_owner_idx ON %[1]s.documents (owner_id)`, schema))
 	require.NoError(t, err)
 
 	cmd := desiredCommand(t, url, schema, reviewedDropDesired)
-	diff := &DiffCmd{DBFlags: DBFlags{URL: url}, Schema: schema, Desired: cmd.Desired}
+	diff := &DiffCmd{URL: url, Schema: schema, Desired: cmd.Desired}
 	var out strings.Builder
 	require.NoError(t, diff.run(t.Context(), &out))
 	diffText := out.String()
@@ -188,7 +188,7 @@ CREATE POLICY readers ON %[1]s.documents FOR SELECT USING (owner_id = 7)`, schem
  CREATE POLICY readers ON documents FOR SELECT USING (owner_id = 7);`
 
 	cmd := desiredCommand(t, url, schema, withPolicy)
-	diff := &DiffCmd{DBFlags: DBFlags{URL: url}, Schema: schema, Desired: cmd.Desired, JSON: true}
+	diff := &DiffCmd{URL: url, Schema: schema, Desired: cmd.Desired, JSON: true}
 	var out strings.Builder
 	require.NoError(t, diff.run(t.Context(), &out))
 	var reviewed plan.Report
