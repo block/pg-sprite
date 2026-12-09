@@ -507,6 +507,77 @@ func TestEnsureAttachForeignKeysGivesAPlainTableAForeignKeyToAPartitionedTable(t
 	})
 }
 
+// A row whose ledger is missing stops the step at the VALIDATE of the
+// table's foreign key to the partitioned ledgers. Once the row is fixed, a
+// rerun validates the key it added, and a third run finds it. Before the
+// ATTACH, PostgreSQL 14 leaves its copies of the key for ledgers_1 and
+// ledgers_2 NOT VALID, so the rerun reads past foreign keys of the same
+// referenced table that are not the table's own.
+func TestEnsureAttachForeignKeysResumesUnderAPartitionedReference(t *testing.T) {
+	withAttachProofServer(t, func(t *testing.T, newFixture func(t *testing.T) attachProofFixture) {
+		f := newFixture(t)
+		f.exec(t, entriesReferencingPartitionedLedgers+`;
+			CREATE TABLE %[1]s.entries_2027 (
+				id bigint NOT NULL,
+				posted date NOT NULL,
+				ledger_id bigint,
+				ledger_region int
+			);
+			INSERT INTO %[1]s.entries_2027 VALUES (1, '2027-03-01', 10, 1), (2, '2027-04-01', 99, 2)`)
+		parent, table := f.parentOID(t, "entries"), f.standalone(t, "entries_2027")
+
+		_, err := ensureAttachForeignKeys(t.Context(), f.pool, parent, table, attachProofTestBudget, nil, 0, nil)
+		require.ErrorIs(t, err, ErrPartitionedForeignKeyViolation)
+
+		f.exec(t, `UPDATE %[1]s.entries_2027 SET ledger_id = 20 WHERE id = 2`)
+		results, err := ensureAttachForeignKeys(t.Context(), f.pool, parent, table, attachProofTestBudget, nil, 0, nil)
+		require.NoError(t, err)
+		require.Len(t, results, 1)
+		assert.Equal(t, leafFKValidated, results[0].action)
+
+		again, err := ensureAttachForeignKeys(t.Context(), f.pool, parent, table, attachProofTestBudget, nil, 0, nil)
+		require.NoError(t, err)
+		require.Len(t, again, 1)
+		assert.Equal(t, leafFKFound, again[0].action)
+		assert.Equal(t, results[0].constraintOID, again[0].constraintOID)
+
+		f.exec(t, `ALTER TABLE %[1]s.entries
+			ATTACH PARTITION %[1]s.entries_2027 FOR VALUES FROM ('2027-01-01') TO ('2028-01-01')`)
+		assert.Equal(t, tableFK{oid: results[0].constraintOID, validated: true, adopted: true},
+			f.tableFKs(t, "entries_2027")[results[0].constraint])
+	})
+}
+
+// After the step, the ATTACH does not check the table's rows against the
+// partitioned ledgers: a row whose ledger is missing, inserted with the
+// table's triggers off so the key does not see it, attaches. Any validation
+// scan in the ATTACH would fail on that row.
+func TestAttachAfterTheStepScansNothingUnderAPartitionedReference(t *testing.T) {
+	withAttachProofServer(t, func(t *testing.T, newFixture func(t *testing.T) attachProofFixture) {
+		f := newFixture(t)
+		f.exec(t, entriesReferencingPartitionedLedgers+`;
+			CREATE TABLE %[1]s.entries_2027 (
+				id bigint NOT NULL,
+				posted date NOT NULL,
+				ledger_id bigint,
+				ledger_region int
+			);
+			INSERT INTO %[1]s.entries_2027 VALUES (1, '2027-03-01', 10, 1)`)
+
+		results, err := ensureAttachForeignKeys(t.Context(), f.pool, f.parentOID(t, "entries"), f.standalone(t, "entries_2027"), attachProofTestBudget, nil, 0, nil)
+		require.NoError(t, err)
+		require.Len(t, results, 1)
+
+		f.exec(t, `ALTER TABLE %[1]s.entries_2027 DISABLE TRIGGER ALL;
+			INSERT INTO %[1]s.entries_2027 VALUES (2, '2027-03-02', 777, 1);
+			ALTER TABLE %[1]s.entries_2027 ENABLE TRIGGER ALL`)
+		f.exec(t, `ALTER TABLE %[1]s.entries
+			ATTACH PARTITION %[1]s.entries_2027 FOR VALUES FROM ('2027-01-01') TO ('2028-01-01')`)
+		assert.Equal(t, tableFK{oid: results[0].constraintOID, validated: true, adopted: true},
+			f.tableFKs(t, "entries_2027")[results[0].constraint])
+	})
+}
+
 // Foreign keys the step cannot give the table are refused, typed, before
 // anything is added for them, and a table that is already a partition is
 // not the standalone table the step works on.

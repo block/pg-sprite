@@ -58,6 +58,15 @@ func resolveFKReference(ctx context.Context, q querier, spec partitionedFKSpec, 
 		return fkReference{}, fmt.Errorf("resolve referenced table %s: %w", name, ErrTableNotFound)
 	}
 	if !takesReferencedKind(rel.relkind, takePartitioned) {
+		if rel.relkind == "p" {
+			// The referenced table alone is not the cause: a plain table to
+			// attach is given the same key. What is refused is giving it to
+			// a partitioned table, directly or through its partitions.
+			return fkReference{}, fmt.Errorf("%w: %s is a partitioned table, and the foreign key is given to a "+
+				"partitioned table or, through it, its partitions; only a plain table to attach is given a "+
+				"foreign key to a partitioned table",
+				ErrPartitionedForeignKeyReferencedTable, name)
+		}
 		return fkReference{}, fmt.Errorf("%w: %s is %s, not a plain table",
 			ErrPartitionedForeignKeyReferencedTable, name, describeRelation(rel))
 	}

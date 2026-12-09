@@ -44,9 +44,10 @@ type parentForeignKey struct {
 // parent, validated, and returns what it did for each, in the parent foreign
 // keys' OID order. Before anything is added it refuses, typed, a parent with
 // any foreign key the step cannot give the table: two of one definition (the
-// attach adopts the table's foreign key for one of them only), and one whose
-// referenced table is partitioned or no longer the one the parent's foreign
-// key references.
+// attach adopts the table's foreign key for one of them only), one whose
+// referenced table is partitioned when the table to attach is itself
+// partitioned, and one whose referenced table is no longer the one the
+// parent's foreign key references.
 // Each foreign key is then the leaf step's work, which reads and decides
 // every call, so a rerun resumes, and refuses, typed, a derived name held by
 // another constraint, two foreign keys of the definition on the table, and

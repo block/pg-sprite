@@ -379,15 +379,16 @@ func leafFKValidateSQL(node partitionNode, constraint string) string {
 // other constraint change on the leaf, it decides again: a foreign key of
 // the definition that landed since the first read is taken as it stands,
 // and nothing is added. The statement then takes SHARE ROW EXCLUSIVE on the
-// leaf and, after it, on the referenced table, and on every partition of a
-// partitioned one, which the online attach takes for a plain table to
-// attach (resolveParentFKReference), the order the server's own
+// leaf and, after it, on the referenced table, the order the server's own
 // ADD FOREIGN KEY takes them, so a writer that holds the leaf and then
-// touches the referenced table waits only for this brief transaction. It
-// scans nothing. It reads back, before the commit, that the leaf has exactly
-// one foreign key of the requested definition, NOT VALID under the derived
-// name and adopted by nothing; the definition includes the referenced
-// table's OID, so a name that resolves to another table rolls the ADD back.
+// touches the referenced table waits only for this brief transaction. A
+// partitioned referenced table is taken here for a plain table to attach
+// (resolveParentFKReference); the ADD then also locks every partition of it
+// SHARE ROW EXCLUSIVE. It scans nothing. It reads back, before the commit,
+// that the leaf has exactly one foreign key of the requested definition,
+// NOT VALID under the derived name and adopted by nothing; the definition
+// includes the referenced table's OID, so a name that resolves to another
+// table rolls the ADD back.
 // A rerun after an unknown commit outcome finds the foreign key and
 // validates it. On a partitioned table an ATTACH PARTITION will attach, the
 // server's ADD recurses and takes SHARE ROW EXCLUSIVE on every partition
