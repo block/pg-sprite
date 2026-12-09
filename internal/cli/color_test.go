@@ -211,6 +211,7 @@ func fullVerdict(t *testing.T) verdict.Verdict {
 		StatisticsRefresh:         &verdict.StatisticsRefresh{Columns: []string{"c"}, Pending: `ANALYZE "t"`},
 		IndexUsage:                &verdict.IndexUsage{IdxScans: 7, Unique: true, TrackCounts: true},
 		LockHolder:                &verdict.LockHolder{PID: 4123, Table: "public.t", Held: 3 * time.Second},
+		RunLockHolders:            []verdict.RunLockHolder{{PID: 4124, ApplicationName: "relay", Mode: verdict.RunLockModeShared}},
 		PartitionedIndexFault:     &verdict.PartitionedIndexFault{Build: verdict.PartitionedBuildKey, Index: `"public"."t_uq_p16397"`, Partition: `"public"."t_2026_02"`, Resumable: true},
 		StandingRun:               &verdict.StandingRun{Shadow: `"public"."_pgsprite_0000000000000000_new"`, Hold: verdict.StandingHoldSlot, Slot: "pgsprite_x", Publication: `"pgsprite_x"`, Phase: "verifying"},
 		PartitionedIndexes:        []preflight.PartitionedIndex{{Name: `"public"."t_pkey"`, Kind: preflight.PartitionedIndexConstraint, Constraint: `"t_pkey"`}},

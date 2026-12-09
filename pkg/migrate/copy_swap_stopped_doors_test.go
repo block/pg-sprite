@@ -76,7 +76,7 @@ var stoppedRunExempt = map[string]string{
 		"table's shape, so a stopped run still resumes and finishes after it",
 	"createEnumType": "CREATE TYPE ... AS ENUM makes a type no table uses yet and locks no table, so no stopped " +
 		"run's table is under it",
-	"RunDesiredEnumType": "an enum type's plan converges a type, not a table: its empty plan reports the type " +
+	"runDesiredEnumType": "an enum type's plan converges a type, not a table: its empty plan reports the type " +
 		"converged, and its statements are CREATE TYPE or ADD VALUE, which createEnumType and addEnumValue run",
 	"createSequence": "CREATE SEQUENCE makes a sequence no table uses yet and locks no table, so no stopped " +
 		"run's table is under it",

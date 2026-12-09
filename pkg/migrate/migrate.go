@@ -176,6 +176,18 @@ type Options struct {
 	// [Run] and [RunDesired] for the steps each reports. It replaces
 	// CopySwap.Copier.Tracker, which must be left nil when it is set.
 	Progress *progress.Tracker
+
+	// RunLock, when set, is a caller-named advisory lock every entry point
+	// that executes holds exclusively for the whole call, on a session of
+	// their own opened from Connection, which it requires (LK-6). The lock
+	// is taken before anything is planned and released as the call returns.
+	// Other sessions holding the key for the whole RunLock.Wait refuse the
+	// call with reason run-lock-held, naming them, and nothing runs. A key
+	// lost while the call runs cancels the statement in flight, stops the
+	// run before its next statement, and returns an error matching
+	// dbconn.ErrRunLockLost; an executed outcome becomes failed. Nil holds
+	// no lock.
+	RunLock *RunLock
 }
 
 // DefaultOptions is the sanctioned starting point for an embedding caller:
@@ -243,7 +255,7 @@ func (o Options) validate() error {
 	if o.Progress != nil && o.CopySwap.Copier.Tracker != nil {
 		return errors.New("migrate: Options.Progress reports the copy along with every other step; leave Options.CopySwap.Copier.Tracker nil")
 	}
-	return nil
+	return o.validateRunLock()
 }
 
 // retry returns the retry policy, preserving the safe defaults for a
@@ -319,11 +331,22 @@ func (o Options) retry() executor.RetryPolicy {
 // the server's build counters, and for a copy-and-swap the copy, a live
 // run's catch-up, and the verification pass, each with its counters.
 //
+// With Options.RunLock set, Run holds that lock for the whole call, as the
+// field describes: taken and confirmed from the pool before the statement
+// is gated against the catalog, and released as Run returns.
+//
 // Run does not close the pool; one pool serves any number of calls.
 func Run(ctx context.Context, pool *pgxpool.Pool, st statement.Statement, opts Options) (v verdict.Verdict, err error) {
 	opts.startProgress(1)
 	defer func() { opts.finishProgress(v.Outcome, err) }()
-	return run(ctx, pool, st, opts, 1, nil, nil, nil, nil)
+	return holdRunLock(ctx, pool, opts,
+		func(e *dbconn.RunLockHeldError) verdict.Verdict {
+			return runLockHeldVerdict(st.SQL(), qualified(st), e)
+		},
+		runLockLostVerdict,
+		func(ctx context.Context, _ *dbconn.RunLockSession) (verdict.Verdict, error) {
+			return run(ctx, pool, st, opts, 1, nil, nil, nil, nil)
+		})
 }
 
 // run is Run for a statement that may be a diff-planned index adoption,

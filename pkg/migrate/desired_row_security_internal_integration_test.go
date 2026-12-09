@@ -28,7 +28,7 @@ ALTER TABLE t ENABLE ROW LEVEL SECURITY;`)
 	require.NoError(t, err)
 
 	opts := DefaultOptions()
-	res, err := runDesired(t.Context(), pool, DesiredRequest{Schema: schema, Desired: desired.TableDefinition()}, opts, refuseDroppedTable)
+	res, err := runDesired(t.Context(), pool, DesiredRequest{Schema: schema, Desired: desired.TableDefinition()}, opts, nil, refuseDroppedTable)
 	require.NoError(t, err)
 	assert.Equal(t, verdict.OutcomeRefused, res.Outcome)
 	assert.Equal(t, verdict.ReasonUnsupportedStatement, res.Reason)

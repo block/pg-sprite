@@ -259,6 +259,43 @@ committed and the verdict names where it stopped;
 and how to retry. A failed concurrent index build is covered by the
 [invalid-index runbook](invalid-index-recovery.md).
 
+### Hold your application's schema lock for the run
+
+An application that serializes its own schema changes on one advisory lock
+key, holding it exclusively to change the schema and shared for work a schema
+change must not meet, can hand that key to the run with `--run-lock`. pg-sprite
+then holds it exclusively on a session of its own for the whole run, so the
+exclusion does not depend on a connection the calling tool keeps open:
+
+```console
+$ pg-sprite migrate --desired schema/orders.sql --run-lock 0x62757a7a64656c31 --run-lock-wait 2m
+```
+
+- The key is one bigint, in decimal or `0x` hexadecimal, taken with the
+  single-bigint form `pg_advisory_lock(bigint)` and `pg_advisory_lock_shared(bigint)`
+  use. The two-argument `(int4, int4)` form is a separate key space in
+  PostgreSQL, so a lock taken that way never conflicts with it.
+- The key is taken before anything is planned and released when the run ends,
+  with `--alter` and with every `--desired` file: a table, an enum type, or a
+  table with row security. Each statement is checked against the key before it
+  runs. The key is held for one invocation; a schema of several files takes it
+  once per file.
+- A held key, exclusive or shared, is retried with backoff for `--run-lock-wait`
+  (one minute unless set; `0` makes one attempt). pg-sprite never waits inside
+  `pg_advisory_lock`: a backend blocked there holds a snapshot, which a
+  `CREATE INDEX CONCURRENTLY` in the same database waits out.
+- A key still held when the wait ends refuses the run (exit 2, reason
+  `run-lock-held`) and nothing is planned or executed; `run_lock_holders`
+  names each holder's `pid`, `application_name`, and `mode` (`exclusive` or
+  `shared`).
+- If the lock's session dies or loses the key while the run holds it, the
+  statement in flight is cancelled and the run stops before its next
+  statement (exit 1, an `invariant-violation` error saying the run lock was
+  lost). Statements that committed before the loss stay committed; run the
+  same command again once you know why the session ended.
+- `--dry-run` changes nothing, so it takes no lock and accepts the flags, so
+  the run's command line with `--dry-run` added still previews it.
+
 ### Understand a refusal
 
 When no online form exists, nothing runs:

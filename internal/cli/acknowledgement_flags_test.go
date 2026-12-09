@@ -115,6 +115,9 @@ func TestEveryAcknowledgementFlagMapsToARegistryEntry(t *testing.T) {
 		// slot lag a live run stops at, the cutover's lock attempts, and
 		// keeping the retained source, which loses less, not more.
 		"copy-and-swap", "free-disk", "slot-lag-ceiling", "cutover-attempts", "keep-old",
+		// The caller-named run lock and its wait: they add an exclusion
+		// the run holds and accept no loss.
+		"run-lock", "run-lock-wait",
 	}
 	require.ElementsMatch(t, migrate.Acknowledgements(), slices.Collect(maps.Keys(sentinels)),
 		"every acknowledgement the engine takes needs a migrate flag, with its sentinel and field in this test")

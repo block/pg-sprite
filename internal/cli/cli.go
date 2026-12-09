@@ -154,6 +154,9 @@ type MigrateCmd struct {
 	JSON              bool          `help:"Emit the verdict (or dry-run plan) as JSON."`
 	Progress          string        `help:"Show the running change's progress on stderr: the step, operation, percent, and ETA. auto shows it only when stderr is a terminal (TERM=dumb disables it), redrawn in place; always shows it on any stderr, as a plain line per change of step, operation, or ten-percent mark when stderr is not a terminal; never hides it. stdout carries only the verdict either way. Cannot be always with --json or --dry-run." enum:"auto,always,never" default:"auto"`
 
+	RunLock     runLockKey    `help:"Hold this caller-named advisory lock exclusively for the whole run, on a session of pg-sprite's own: one bigint key, in decimal or 0x hexadecimal (0x62757a7a64656c31), taken with the single-bigint form pg_advisory_lock(bigint) and pg_advisory_lock_shared(bigint) use, never the two-argument form, which is a separate key space. An application that serializes its own schema changes on that key passes it here instead of holding it on a connection that could drop while the run goes on. The key is taken before anything is planned and released when the run ends; a key other sessions hold, exclusively or shared, is retried with backoff for --run-lock-wait, never waited for inside pg_advisory_lock, and still held at the end refuses the run (exit 2, reason run-lock-held) with the holders named and nothing executed. A key lost while the run holds it cancels the statement in flight and stops the run before its next statement (exit 1). A --dry-run takes no lock." name:"run-lock" placeholder:"KEY"`
+	RunLockWait time.Duration `help:"How long to keep retrying a --run-lock key other sessions hold before the run is refused; 0 makes one attempt. Requires --run-lock." name:"run-lock-wait" default:"1m"`
+
 	AcceptDefaultWriteWindow string `help:"Let an ATTACH PARTITION ... FOR VALUES run online on a table that has a DEFAULT partition. To spare the attach a scan of the DEFAULT partition, the run adds a CHECK to it that excludes the new bound, so from then until the attach commits, a write the table routes to the DEFAULT partition inside the new bound fails with SQLSTATE 23514: for as long as that CHECK's validation scans the DEFAULT partition, up to --validate-timeout, and then the attach, or, after a run killed without its cleanup, until the same statement is run again. Without it such an attach is refused (exit 2) before anything runs. The value is the typed acknowledgement: it must name the resolved schema-qualified partitioned table exactly. With --dry-run, the dry run plans the attach as the accepted run takes it. Cannot be combined with --force or --desired." name:"accept-default-write-window" placeholder:"SCHEMA.TABLE"`
 
 	// progressInterval overrides how often progress is polled, in tests.
@@ -228,6 +231,9 @@ func (c *MigrateCmd) Validate(kctx *kong.Context) error {
 	}
 	if c.BlockWrites != "" && flagSupplied(kctx, "slot-lag-ceiling") {
 		return errors.New("--slot-lag-ceiling cannot be combined with --block-writes: a run that blocks writes holds no replication slot, so there is no slot lag to bound")
+	}
+	if err := c.validateRunLock(kctx); err != nil {
+		return err
 	}
 	return c.validateCutoverBudget(kctx)
 }

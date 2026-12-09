@@ -424,6 +424,7 @@ func TestReasonsPinsWireTokens(t *testing.T) {
 		"create-collision",
 		"declarative-foreign-key",
 		"copy-and-swap-refused",
+		"run-lock-held",
 	}, got)
 }
 

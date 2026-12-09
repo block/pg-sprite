@@ -397,6 +397,36 @@ raised; a stopped live run's slot retains WAL on the source meanwhile. Raise the
 (`pool_max_conns` on the URL) to at least the floor; the CLI's pool holds at least six
 unless the URL sets `pool_max_conns`.
 
+### A caller-named run lock
+
+`migrate --run-lock KEY` (`migrate.Options.RunLock`) holds an application's own bigint
+advisory lock exclusively for the whole run, on a dedicated session of pg-sprite's own
+that passes the same affinity checks as the table lock's, so it needs one more server
+connection, and another beside it while it proves its affinity. Its limits:
+
+- Only the single-bigint key form is held. An application that takes the same bits as
+  two `int4` halves uses a separate key space and is not excluded.
+- Other sessions holding the key, exclusively or shared, refuse the run with reason
+  `run-lock-held` once `--run-lock-wait` runs out.
+- **Shared holders can starve the run.** The wait retries `pg_try_advisory_lock(bigint)`;
+  it never queues in `pg_advisory_lock`, so PostgreSQL does not hold new shared requests
+  back behind it the way it holds them behind a queued exclusive request. Shared holders
+  that overlap back to back, each taking the key before the last one lets it go, leave no
+  moment the key is free, and the run never gets it however long they keep that up.
+  `--run-lock-wait` (`RunLock.Wait`) bounds this: the run is refused with
+  `run-lock-held`, naming the shared holders, when the wait ends, and never waits longer.
+  To get the run through, pause the application's shared work for a moment, or run when
+  it is quiet; a longer wait helps only if the holders leave a gap within it.
+- A lost key stops the run at the next statement, cancelling the one in flight, but what
+  committed before the loss stays: the lock protects the run's start and each step, it
+  does not undo steps. The loss is noticed within two keepalive intervals (ten seconds
+  each), so a statement can run up to that long after the key is gone before it is
+  cancelled.
+- The key is held per invocation: a schema of several desired files run as several
+  `migrate --desired` calls takes and releases it once per call, so the application's
+  shared work can run between two files
+  ([cli.md](cli.md#hold-your-applications-schema-lock-for-the-run)).
+
 ## Declarative model boundaries
 
 The declarative front door (desired-state files, `diff`, and schema export)
