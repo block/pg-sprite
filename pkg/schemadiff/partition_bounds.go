@@ -1,0 +1,137 @@
+package schemadiff
+
+import (
+	"context"
+	"errors"
+	"fmt"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+
+	"github.com/block/pg-sprite/pkg/dbconn"
+	"github.com/block/pg-sprite/pkg/statement"
+)
+
+// sqlstateInvalidObjectDefinition is the server's answer to a partition
+// bound that overlaps another partition's, or that is empty.
+const sqlstateInvalidObjectDefinition = "42P17"
+
+// partitionScratch is an empty copy of a live partitioned table in the
+// session's temporary schema, under the parent's own name, inside a
+// transaction its caller rolls back. Partitions created on it check bounds
+// against each other exactly as the live parent would, and touch nothing
+// any other session sees.
+type partitionScratch struct {
+	tx     pgx.Tx
+	parent string
+}
+
+// newPartitionScratch creates the scratch copy of schema.parent, whose oid
+// is parentOID: its columns (LIKE, which takes ACCESS SHARE on the live
+// parent) and its partition key as the server prints it. The key is read
+// with the catalog alone on the search_path, so a function or operator
+// class outside it is printed schema-qualified and resolves to the same
+// object on the copy.
+func newPartitionScratch(ctx context.Context, tx pgx.Tx, schema, parent string, parentOID uint32) (partitionScratch, error) {
+	if _, err := tx.Exec(ctx, dbconn.LocalSearchPath("pg_catalog")); err != nil {
+		return partitionScratch{}, fmt.Errorf("set partitions scratch search_path: %w", err)
+	}
+	var key string
+	if err := tx.QueryRow(ctx, `SELECT pg_catalog.pg_get_partkeydef($1)`, parentOID).Scan(&key); err != nil {
+		return partitionScratch{}, fmt.Errorf("read the partition key of %s.%s: %w", schema, parent, err)
+	}
+	create := "CREATE TABLE " + pgx.Identifier{"pg_temp", parent}.Sanitize() +
+		" (LIKE " + pgx.Identifier{schema, parent}.Sanitize() + ") PARTITION BY " + key
+	if _, err := tx.Exec(ctx, create); err != nil {
+		return partitionScratch{}, fmt.Errorf("create the scratch copy of %s.%s: %w", schema, parent, err)
+	}
+	return partitionScratch{tx: tx, parent: parent}, nil
+}
+
+// declaredBounds creates each declared partition alone on the empty scratch
+// copy, reads back its bound as the server prints it, and removes it again,
+// so declared bounds compare to live ones in the server's own form. A
+// declared statement the server rejects is a *DesiredStatementError naming
+// it.
+func (s partitionScratch) declaredBounds(ctx context.Context, declared []statement.DesiredPartition) (map[string]string, error) {
+	bounds := make(map[string]string, len(declared))
+	for _, p := range declared {
+		bound, err := s.declaredBound(ctx, p)
+		if err != nil {
+			return nil, err
+		}
+		bounds[p.Name] = bound
+	}
+	return bounds, nil
+}
+
+// declaredBound is one partition's turn of declaredBounds, in a savepoint
+// that is always rolled back.
+func (s partitionScratch) declaredBound(ctx context.Context, p statement.DesiredPartition) (string, error) {
+	sp, err := s.tx.Begin(ctx)
+	if err != nil {
+		return "", fmt.Errorf("begin savepoint for partition %s: %w", p.Name, err)
+	}
+	if err := s.create(ctx, sp, p); err != nil {
+		return "", err
+	}
+	const q = `
+		SELECT pg_catalog.pg_get_expr(c.relpartbound, c.oid)
+		FROM pg_catalog.pg_class c
+		WHERE c.relnamespace OPERATOR(pg_catalog.=) pg_catalog.pg_my_temp_schema()
+		  AND c.relname OPERATOR(pg_catalog.=) $1`
+	var bound string
+	if err := sp.QueryRow(ctx, q, p.Name).Scan(&bound); err != nil {
+		return "", fmt.Errorf("read back the bound of partition %s: %w", p.Name, err)
+	}
+	if err := sp.Rollback(ctx); err != nil {
+		return "", fmt.Errorf("roll back savepoint for partition %s: %w", p.Name, err)
+	}
+	return bound, nil
+}
+
+// create runs the declared CREATE TABLE ... PARTITION OF on the scratch
+// copy, with its table and parent qualified by the temporary schema.
+func (s partitionScratch) create(ctx context.Context, tx pgx.Tx, p statement.DesiredPartition) error {
+	sql, err := statement.Qualify(p.Statement.SQL(), "pg_temp")
+	if err != nil {
+		return fmt.Errorf("qualify partition %s for the scratch copy: %w", p.Name, err)
+	}
+	if _, err := tx.Exec(ctx, sql); err != nil {
+		if rejected := desiredStatementRejection(p.Statement.SQL(), err); rejected != nil {
+			return rejected
+		}
+		return fmt.Errorf("create partition %s on the scratch copy: %w", p.Name, err)
+	}
+	return nil
+}
+
+// checkOverlap creates every live partition on the scratch copy with its
+// live bound, then each partition the plan creates, in order, and refuses
+// the first whose bound the server rejects with
+// [CausePartitionBoundOverlap]. Each declared bound was accepted alone by
+// declaredBounds, so a rejection here is an overlap with a live partition
+// or an earlier one the plan creates. The caller has refused a DEFAULT
+// partition, so none is copied.
+func (s partitionScratch) checkOverlap(ctx context.Context, live []livePartition, missing []statement.DesiredPartition) error {
+	for _, p := range live {
+		create := "CREATE TABLE " + pgx.Identifier{"pg_temp", p.name}.Sanitize() +
+			" PARTITION OF " + pgx.Identifier{"pg_temp", s.parent}.Sanitize() + " " + p.bound
+		if _, err := s.tx.Exec(ctx, create); err != nil {
+			return fmt.Errorf("copy live partition %s.%s onto the scratch copy: %w", p.schema, p.name, err)
+		}
+	}
+	for _, p := range missing {
+		err := s.create(ctx, s.tx, p)
+		pgErr, ok := errors.AsType[*pgconn.PgError](err)
+		if ok && pgErr.Code == sqlstateInvalidObjectDefinition {
+			return unsupported(CausePartitionBoundOverlap,
+				"%w: the bound of partition %s overlaps a partition the parent has or the plan creates first (%s); nothing was created",
+				ErrUnsupportedChange, p.Name, pgErr.Message)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}

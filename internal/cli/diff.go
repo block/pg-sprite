@@ -40,6 +40,12 @@ func (c *DiffCmd) run(ctx context.Context, out io.Writer) error {
 		}
 		return c.runEnumTypeDiff(ctx, out, enumType)
 	}
+	if partitions, ok := file.Partitions(); ok {
+		if err := refuseForeignKeySchemas(c.ForeignKeySchema, "a partitions file, which declares no foreign key"); err != nil {
+			return err
+		}
+		return c.runPartitionsDiff(ctx, out, partitions)
+	}
 	if rowSecurity, ok := file.RowSecurity(); ok {
 		if rowSecurity, err = rowSecurity.WithExtensionSchemas(c.ExtensionSchema...); err != nil {
 			return fmt.Errorf("--extension-schema: %w", err)
@@ -91,6 +97,28 @@ func (c *DiffCmd) runEnumTypeDiff(ctx context.Context, out io.Writer, desired st
 		return desiredFileRefusal(out, c.palette(out), c.JSON, c.SQL, err, desired.Statements()[0].SQL())
 	}
 	logger.Debug("enum type diff derived", "schema", report.Schema, "type", report.Type, "changes", len(report.Statements))
+	return c.writeDiffReport(out, report, nil)
+}
+
+// runPartitionsDiff is the diff flow for a desired partitions file: the
+// plan creates each declared partition the live parent lacks, and reports
+// the live partitions the file does not match as advisories.
+// --extension-schema widens how a table file's names resolve, and a
+// partitions file names nothing to resolve but its tables, so the flag has
+// no effect here.
+func (c *DiffCmd) runPartitionsDiff(ctx context.Context, out io.Writer, desired statement.DesiredPartitions) error {
+	logger := c.diag()
+	logger.Debug("desired partitions parsed", "table", desired.Parent(), "partitions", len(desired.Partitions()))
+	pool, err := dbconn.NewPool(ctx, c.Config())
+	if err != nil {
+		return err
+	}
+	defer pool.Close()
+	report, err := diffplan.PlanPartitions(ctx, pool, c.Schema, desired)
+	if err != nil {
+		return desiredFileRefusal(out, c.palette(out), c.JSON, c.SQL, err, desired.Statements()[0].SQL())
+	}
+	logger.Debug("partitions diff derived", "schema", report.Schema, "table", report.Table, "changes", len(report.Statements))
 	return c.writeDiffReport(out, report, nil)
 }
 
@@ -161,7 +189,11 @@ func writePlanText(out io.Writer, report plan.Report) error {
 			}
 			return nil
 		}
-		if _, err := fmt.Fprintln(out, "-- no changes to run; the live table carries an unfinished index build the plan leaves alone"); err != nil {
+		note := "-- no changes to run; the live table carries an unfinished index build the plan leaves alone"
+		if partitionAdvisories(report.Advisories) {
+			note = "-- no changes to run; the live table has every partition the file declares and partitions the file does not match, which the plan leaves alone"
+		}
+		if _, err := fmt.Fprintln(out, note); err != nil {
 			return fmt.Errorf("write plan: %w", err)
 		}
 		return writeAdvisoryText(out, report.Advisories)

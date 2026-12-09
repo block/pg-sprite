@@ -62,8 +62,9 @@ func TestParseDesiredFileNamesTheDisallowedStatementAndItsKind(t *testing.T) {
 }
 
 // A second CREATE TABLE is refused with its text, and as partitions when
-// either table is one: a file of PARTITION OF tables, or a partitioned
-// parent with a partition beside it.
+// either table is one: a partitioned parent with a partition beside it. A
+// file of PARTITION OF tables alone is a partitions file, admitted by its own
+// front door.
 func TestParseDesiredFileNamesTheSecondTable(t *testing.T) {
 	tests := []struct {
 		name      string
@@ -73,10 +74,6 @@ func TestParseDesiredFileNamesTheSecondTable(t *testing.T) {
 	}{
 		{"two unrelated tables", "CREATE TABLE a (id int); CREATE TABLE b (id int)",
 			"CREATE TABLE b (id int)", false},
-		{"partitions of a table",
-			"CREATE TABLE log_p1 PARTITION OF log FOR VALUES FROM (1) TO (2); " +
-				"CREATE TABLE log_p2 PARTITION OF log FOR VALUES FROM (2) TO (3)",
-			"CREATE TABLE log_p2 PARTITION OF log FOR VALUES FROM (2) TO (3)", true},
 		{"parent and a partition",
 			"CREATE TABLE log (id int) PARTITION BY RANGE (id); CREATE TABLE log_p1 PARTITION OF log DEFAULT",
 			"CREATE TABLE log_p1 PARTITION OF log DEFAULT", true},

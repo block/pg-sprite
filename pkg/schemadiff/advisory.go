@@ -13,7 +13,8 @@ type AdvisoryKind string
 // index on a plain table — an unfinished concurrent build, abandoned or
 // still running — which the diff never drops (see indexNeedsDrop). The third
 // describes an enum label the desired file no longer lists, which
-// PostgreSQL cannot drop.
+// PostgreSQL cannot drop. The last two describe a live partition a desired
+// partitions file does not match, which the plan never drops or re-bounds.
 const (
 	// AdvisoryInvalidIndexRebuild marks an invalid index the desired
 	// schema names, with the same or a different definition: the plan
@@ -34,6 +35,17 @@ const (
 	// PostgreSQL cannot drop an enum label, so the label stays on the type,
 	// no statement touches it, and rows can still hold it.
 	AdvisoryEnumLabelKept AdvisoryKind = "enum-label-kept"
+	// AdvisoryPartitionUndeclared marks a live partition of the parent that
+	// the desired partitions file does not declare, such as one a
+	// partition manager added at runtime. The plan never drops or detaches
+	// a partition, so it stays and no statement touches it.
+	AdvisoryPartitionUndeclared AdvisoryKind = "partition-undeclared"
+	// AdvisoryPartitionBoundDiffers marks a partition the desired file
+	// declares that the parent already has under that name, with another
+	// bound, such as a catch-all a partition manager moved. The plan never
+	// re-bounds a partition, so the live bound stays and no statement
+	// touches it.
+	AdvisoryPartitionBoundDiffers AdvisoryKind = "partition-bound-differs"
 )
 
 // AdvisoryKinds returns the closed set of AdvisoryKind values. It is part
@@ -45,6 +57,8 @@ func AdvisoryKinds() []AdvisoryKind {
 		AdvisoryInvalidIndexRebuild,
 		AdvisoryInvalidIndexUndeclared,
 		AdvisoryEnumLabelKept,
+		AdvisoryPartitionUndeclared,
+		AdvisoryPartitionBoundDiffers,
 	}
 }
 
@@ -58,8 +72,23 @@ func (k AdvisoryKind) Description() string {
 		return "is an unfinished concurrent build (invalid) that the desired schema does not name; the diff never drops it, so no planned statement touches it and an empty plan does not mean the table is clean — clear an abandoned entry per the invalid-index runbook, or wait for a build still running to finish"
 	case AdvisoryEnumLabelKept:
 		return "is on the live enum type, but the desired file no longer lists it; PostgreSQL cannot drop an enum label, so it stays and rows can still hold it — stop writing it from the code that does"
+	case AdvisoryPartitionUndeclared:
+		return "is a live partition the desired partitions file does not declare; the plan never drops or detaches a partition, so it stays — expected when a partition manager adds partitions at runtime"
+	case AdvisoryPartitionBoundDiffers:
+		return "exists with another bound than the desired partitions file declares; the plan never re-bounds a partition, so the live bound stays — expected when a partition manager moves a catch-all partition at runtime"
 	}
 	return string(k)
+}
+
+// IsInvalidIndex reports whether the kind describes an invalid index.
+func (k AdvisoryKind) IsInvalidIndex() bool {
+	return k == AdvisoryInvalidIndexRebuild || k == AdvisoryInvalidIndexUndeclared
+}
+
+// IsPartition reports whether the kind describes a partition of a desired
+// partitions file's parent.
+func (k AdvisoryKind) IsPartition() bool {
+	return k == AdvisoryPartitionUndeclared || k == AdvisoryPartitionBoundDiffers
 }
 
 // Advisory is one typed observation the diff made about the live table or
@@ -74,18 +103,31 @@ type Advisory struct {
 	// Label is the live enum label an enum-label-kept observation is
 	// about.
 	Label string `json:"label,omitempty"`
+	// Partition is the live partition a partition observation is about:
+	// its name, schema-qualified when it lives outside the report's schema.
+	Partition string `json:"partition,omitempty"`
+	// Bound is the live partition's bound as the server prints it
+	// (FOR VALUES ...), on both partition kinds.
+	Bound string `json:"bound,omitempty"`
+	// DesiredBound is the bound the desired file declares, as the server
+	// prints it, on a partition-bound-differs observation.
+	DesiredBound string `json:"desired_bound,omitempty"`
 }
 
 // MarshalJSON writes label on every enum-label-kept advisory, the empty label
 // PostgreSQL accepts included, since the label is what the observation is
-// about, and leaves it off the invalid-index kinds.
+// about, and leaves it off the invalid-index kinds. The partition fields are
+// written only when set, which is on the partition kinds alone.
 func (a Advisory) MarshalJSON() ([]byte, error) {
 	type wire struct {
-		Kind  AdvisoryKind `json:"kind"`
-		Index string       `json:"index,omitempty"`
-		Label *string      `json:"label,omitempty"`
+		Kind         AdvisoryKind `json:"kind"`
+		Index        string       `json:"index,omitempty"`
+		Label        *string      `json:"label,omitempty"`
+		Partition    string       `json:"partition,omitempty"`
+		Bound        string       `json:"bound,omitempty"`
+		DesiredBound string       `json:"desired_bound,omitempty"`
 	}
-	w := wire{Kind: a.Kind, Index: a.Index}
+	w := wire{Kind: a.Kind, Index: a.Index, Partition: a.Partition, Bound: a.Bound, DesiredBound: a.DesiredBound}
 	if a.Kind == AdvisoryEnumLabelKept {
 		w.Label = &a.Label
 	}
@@ -97,10 +139,17 @@ func (a Advisory) MarshalJSON() ([]byte, error) {
 }
 
 // Subject renders what the advisory is about for an operator: the index by
-// name, or the enum label as the SQL literal a file lists it as.
+// name, the enum label as the SQL literal a file lists it as, or the
+// partition by name with its live bound, and the declared bound when it
+// differs.
 func (a Advisory) Subject() string {
-	if a.Kind == AdvisoryEnumLabelKept {
+	switch a.Kind {
+	case AdvisoryEnumLabelKept:
 		return "label " + quoteLiteral(a.Label)
+	case AdvisoryPartitionUndeclared:
+		return fmt.Sprintf("partition %q (%s)", a.Partition, a.Bound)
+	case AdvisoryPartitionBoundDiffers:
+		return fmt.Sprintf("partition %q (live %s; file %s)", a.Partition, a.Bound, a.DesiredBound)
 	}
 	return fmt.Sprintf("index %q", a.Index)
 }

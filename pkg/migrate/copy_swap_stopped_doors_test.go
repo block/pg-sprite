@@ -78,6 +78,9 @@ var stoppedRunExempt = map[string]string{
 		"run's table is under it",
 	"RunDesiredEnumType": "an enum type's plan converges a type, not a table: its empty plan reports the type " +
 		"converged, and its statements are CREATE TYPE or ADD VALUE, which createEnumType and addEnumValue run",
+	"RunDesiredPartitions": "a partitions plan's empty result reports a partitioned table converged, and copy-and-swap " +
+		"refuses a partitioned table before it builds anything, so no run can be stopped on it; each planned partition " +
+		"runs as the online create of a partition, whose admission checks a run stopped on the new partition's name",
 	"dropPlannedPartitionedIndex": "it drops an index of a partitioned table, and copy-and-swap refuses a partitioned " +
 		"table before it builds anything, so no run can be stopped on it",
 	"executeUnfinishedPartitionedIndexDrop": "it drops an unfinished build's index of a partitioned table, and " +
