@@ -63,6 +63,8 @@ func writeDiffText(out io.Writer, pal palette, report plan.Report, framing diffF
 		case report.Type != "":
 			w.printf("  %s — no changes; the live type carries every label the file lists and keeps %s the file no longer lists\n",
 				targetText(report), countNoun(len(report.Advisories), "label"))
+		case report.Extension != "":
+			w.printf("  %s — no changes; the extension is installed with every attribute the file declares\n", targetText(report))
 		case len(report.Advisories) == 0:
 			w.printf("  %s — no changes; the live table matches the desired schema\n", targetText(report))
 		default:

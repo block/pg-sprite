@@ -87,6 +87,17 @@ var migrateClaims = map[string]migrateClaim{
 			)`,
 		statements: []string{`CREATE TYPE %[1]s.account_state AS ENUM ('open', 'frozen', 'closed')`},
 	},
+	// Installing an extension locks no table: nothing uses its objects
+	// before they exist, so migrate checks the server offers it and proves
+	// it absent. Its objects live in the throwaway schema, so dropping the
+	// schema removes the extension with it.
+	"extensions-create-extension": {
+		setup: `
+			CREATE TABLE %[1]s.accounts (
+				id bigint PRIMARY KEY
+			)`,
+		statements: []string{`CREATE EXTENSION tablefunc SCHEMA %[1]s`},
+	},
 	// An enum column is an ordinary column to the native routes: the add
 	// with a constant default, the default change, and the index each run
 	// as they would for a built-in type.

@@ -40,6 +40,12 @@ func (c *DiffCmd) run(ctx context.Context, out io.Writer) error {
 		}
 		return c.runEnumTypeDiff(ctx, out, enumType)
 	}
+	if extension, ok := file.Extension(); ok {
+		if err := refuseForeignKeySchemas(c.ForeignKeySchema, "an extension file, which declares no foreign key"); err != nil {
+			return err
+		}
+		return c.runExtensionDiff(ctx, out, extension)
+	}
 	if rowSecurity, ok := file.RowSecurity(); ok {
 		if rowSecurity, err = rowSecurity.WithExtensionSchemas(c.ExtensionSchema...); err != nil {
 			return fmt.Errorf("--extension-schema: %w", err)
@@ -91,6 +97,26 @@ func (c *DiffCmd) runEnumTypeDiff(ctx context.Context, out io.Writer, desired st
 		return desiredFileRefusal(out, c.palette(out), c.JSON, c.SQL, err, desired.Statements()[0].SQL())
 	}
 	logger.Debug("enum type diff derived", "schema", report.Schema, "type", report.Type, "changes", len(report.Statements))
+	return c.writeDiffReport(out, report, nil)
+}
+
+// runExtensionDiff is the diff flow for a desired extension file: the plan
+// installs the extension when the database lacks it. --extension-schema
+// widens how a table file's names resolve, and an extension file names
+// nothing to resolve, so the flag has no effect here.
+func (c *DiffCmd) runExtensionDiff(ctx context.Context, out io.Writer, desired statement.DesiredExtension) error {
+	logger := c.diag()
+	logger.Debug("desired extension parsed", "extension", desired.Name())
+	pool, err := dbconn.NewPool(ctx, c.Config())
+	if err != nil {
+		return err
+	}
+	defer pool.Close()
+	report, err := diffplan.PlanExtension(ctx, pool, c.Schema, desired)
+	if err != nil {
+		return desiredFileRefusal(out, c.palette(out), c.JSON, c.SQL, err, desired.Statements()[0].SQL())
+	}
+	logger.Debug("extension diff derived", "schema", report.Schema, "extension", report.Extension, "changes", len(report.Statements))
 	return c.writeDiffReport(out, report, nil)
 }
 
@@ -154,6 +180,12 @@ func writePlanText(out io.Writer, report plan.Report) error {
 				return fmt.Errorf("write plan: %w", err)
 			}
 			return writeAdvisoryText(out, report.Advisories)
+		}
+		if report.Extension != "" {
+			if _, err := fmt.Fprintln(out, sqlDiagnosticComment(fmt.Sprintf("no changes: extension %s is installed with every attribute the file declares", report.Extension))); err != nil {
+				return fmt.Errorf("write plan: %w", err)
+			}
+			return nil
 		}
 		if len(report.Advisories) == 0 {
 			if _, err := fmt.Fprintln(out, "-- no changes: live table matches the desired schema"); err != nil {

@@ -71,7 +71,7 @@ func AdmitAcceptDefaultWriteWindow(st statement.Statement, schema, ack string) e
 // executor before it reads the table acknowledgements.
 func runsOwnExecutorBeforeAcks(st statement.Statement) bool {
 	switch st.Kind() {
-	case statement.KindRenameIndex, statement.KindAddEnumValue, statement.KindCreateEnumType:
+	case statement.KindRenameIndex, statement.KindAddEnumValue, statement.KindCreateEnumType, statement.KindCreateExtension:
 		return true
 	}
 	return false

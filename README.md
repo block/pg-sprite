@@ -135,7 +135,7 @@ matrix is [capabilities.md](docs/capabilities.md).
 - **Renames are refused** unless `--force` names the table, since they break running application instances. An index a desired file declares under a new name is the exception: it is renamed in place and keeps serving.
 - **Destructive changes** need `--allow-destructive SCHEMA.TABLE`, and desired plans also need `--expect-fingerprint`.
 - **Index maintenance** (`DROP INDEX`, `REINDEX`) runs from `migrate --alter` only as an accepted blocking change ([passthrough](docs/lock-budgeted-passthrough.md)); a desired file drops an index concurrently under `--allow-destructive` and `--expect-fingerprint`, and a partitioned table's index only as an accepted blocking drop. The exception on both front doors is the invalid leftover of an unfinished partitioned index build: a desired file that no longer declares it, or `migrate --alter "DROP INDEX name"`, drops it with no `--accept-blocking`, once no build of it is running ([how](docs/partitioned-index-build-design.md#rolling-back-an-unfinished-build)).
-- **Non-table objects** such as views, functions, and triggers are outside the declarative model, apart from creating an enum type and adding its labels. A schema listed with `--extension-schema` lends a table only objects an extension installs.
+- **Non-table objects** such as views, functions, and triggers are outside the declarative model, apart from creating an enum type and adding its labels, and installing an extension. A schema listed with `--extension-schema` lends a table only objects an extension installs.
 - **Tables are never dropped**; that stays with the owner of the whole schema.
 
 ## Exit codes

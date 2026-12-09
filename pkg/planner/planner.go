@@ -2109,6 +2109,12 @@ func classifyOp(op statement.Op, st statement.Statement, facts Facts, sql string
 		// session already uses: no table can use a type before it exists.
 		d.Route, d.Reason = RouteNative, ReasonMetadataOnly
 
+	case statement.OpCreateExtension:
+		// Creating an extension runs its script, which creates the
+		// extension's own objects; it locks no table a session already
+		// uses, since nothing can use those objects before they exist.
+		d.Route, d.Reason = RouteNative, ReasonMetadataOnly
+
 	default:
 		d.Route, d.Reason = RouteRefuse, ReasonUnsupportedOperation
 	}

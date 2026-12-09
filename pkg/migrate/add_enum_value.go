@@ -92,7 +92,8 @@ func addEnumValue(ctx context.Context, pool *pgxpool.Pool, st statement.Statemen
 	}, nil
 }
 
-// RejectTypeStatementAcks refuses, for a statement that names a type, every
+// RejectTypeStatementAcks refuses, for a statement that names a type or
+// creates an extension, every
 // acknowledgement that names a table, as the apply does before it runs the
 // statement; a dry run calls it to end in the same error. Any other
 // statement passes.
@@ -102,6 +103,8 @@ func RejectTypeStatementAcks(st statement.Statement, opts Options) error {
 		return rejectTableAcks(opts, "adding an enum value")
 	case statement.KindCreateEnumType:
 		return rejectTableAcks(opts, "creating an enum type")
+	case statement.KindCreateExtension:
+		return rejectTableAcks(opts, "creating an extension")
 	}
 	return nil
 }

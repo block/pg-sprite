@@ -78,6 +78,10 @@ var stoppedRunExempt = map[string]string{
 		"run's table is under it",
 	"RunDesiredEnumType": "an enum type's plan converges a type, not a table: its empty plan reports the type " +
 		"converged, and its statements are CREATE TYPE or ADD VALUE, which createEnumType and addEnumValue run",
+	"createExtension": "CREATE EXTENSION installs objects no table uses yet and locks no table, so no stopped " +
+		"run's table is under it",
+	"RunDesiredExtension": "an extension's plan converges an extension, not a table: its empty plan reports the " +
+		"extension converged, and its one statement is CREATE EXTENSION, which createExtension runs",
 	"dropPlannedPartitionedIndex": "it drops an index of a partitioned table, and copy-and-swap refuses a partitioned " +
 		"table before it builds anything, so no run can be stopped on it",
 	"executeUnfinishedPartitionedIndexDrop": "it drops an unfinished build's index of a partitioned table, and " +

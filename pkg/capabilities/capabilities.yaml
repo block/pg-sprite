@@ -751,6 +751,18 @@ rows:
   - id: extensions-create-extension
     area: "types_and_non_table_objects"
     operation: "Extensions (`CREATE EXTENSION`)"
+    tier: "t1"
+    status_mark: "✅"
+    engine_path: "native_as_is"
+    maturity: "ga"
+    online_safety_problem: true
+    front_doors:
+      migrate: supported
+      diff: supported
+    reason_notes: "A new extension's objects are used by nothing, so installing it locks, scans, and rewrites no table that sessions read or write. `migrate` takes a plain `CREATE EXTENSION` with `SCHEMA` and `VERSION`: before anything runs, the server must offer the extension at that version (`pg_available_extensions`), every extension it requires must already be installed, and the extension must not be installed yet (else `create-collision`). The statement runs as one bounded attempt under the brief budgets with lock-timeout retry, with `search_path` pinned to the schema its objects go in (the declared one, else the one its control file requires, else the creation schema) and under the create owner when one is configured, and confirms before the commit that this transaction installed that extension in that schema, at the declared version, owned by the role it ran as (else the permanent `extension-create-mismatch` code, nothing installed). A role the server does not let create the extension is refused `insufficient-privileges` with nothing installed. `IF NOT EXISTS` and `CASCADE` are catalog work the owner runs. A desired extension file holds one `CREATE EXTENSION`, `IF NOT EXISTS` allowed since it declares the same thing; for an extension the database lacks, `diff` plans one `CREATE EXTENSION ... SCHEMA ...` (kind `create-extension`), in the target schema when neither the file nor the control file names one, and `migrate --desired` runs it through the same checks, then re-plans to confirm nothing is left. An installed extension plans nothing when it holds the schema and version the file declares; one in another schema or at another version is refused `capability-boundary`, since a plan never moves or updates an installed extension. `--force`, `--allow-destructive`, and the copy-and-swap acknowledgements do not apply"
+  - id: extensions-alter-extension
+    area: "types_and_non_table_objects"
+    operation: "Changing an installed extension (`ALTER EXTENSION ... UPDATE`, `SET SCHEMA`)"
     tier: "t3"
     status_mark: "⚪"
     engine_path: "none"
@@ -760,7 +772,7 @@ rows:
       migrate: refused
       diff: refused
     refusal_reason: unsupported-statement
-    reason_notes: "Same: catalog bootstrap, owner tooling"
+    reason_notes: "Runs the extension's own update or relocation scripts, catalog bootstrap the owner runs"
   - id: grants-roles-row-level-security-policies
     area: "types_and_non_table_objects"
     operation: "Grants, roles, and imperative policy DDL"

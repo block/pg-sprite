@@ -303,8 +303,23 @@ func TestParseOneKinds(t *testing.T) {
 			want: Statement{kind: KindCatalogWork},
 		},
 		{
-			name: "create extension is catalog work",
+			name: "create extension",
 			sql:  "CREATE EXTENSION pg_stat_statements",
+			want: Statement{kind: KindCreateExtension, extension: ExtensionSpec{Name: "pg_stat_statements"}},
+		},
+		{
+			name: "create extension with schema and version",
+			sql:  "CREATE EXTENSION pgcrypto SCHEMA extensions VERSION '1.3'",
+			want: Statement{kind: KindCreateExtension, extension: ExtensionSpec{Name: "pgcrypto", Schema: "extensions", Version: "1.3"}},
+		},
+		{
+			name: "create extension if not exists is catalog work",
+			sql:  "CREATE EXTENSION IF NOT EXISTS pgcrypto",
+			want: Statement{kind: KindCatalogWork},
+		},
+		{
+			name: "create extension cascade is catalog work",
+			sql:  "CREATE EXTENSION earthdistance CASCADE",
 			want: Statement{kind: KindCatalogWork},
 		},
 		{

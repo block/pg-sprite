@@ -48,6 +48,11 @@ const (
 	// KindCreateEnumType is CREATE TYPE ... AS ENUM. It names a type, not
 	// a table, so it carries the type as its EnumType and no table target.
 	KindCreateEnumType
+	// KindCreateExtension is a plain CREATE EXTENSION: without IF NOT
+	// EXISTS or CASCADE. An extension is named by the database alone, not
+	// by a schema, so it carries the extension as its Extension and no
+	// table target. Every other CREATE EXTENSION is KindCatalogWork.
+	KindCreateExtension
 )
 
 // Kinds returns the closed set of statement kinds, KindOther first. The
@@ -67,6 +72,7 @@ func Kinds() []Kind {
 		KindRenameIndex,
 		KindAddEnumValue,
 		KindCreateEnumType,
+		KindCreateExtension,
 	}
 }
 
@@ -95,6 +101,8 @@ func (k Kind) String() string {
 		return "ALTER TYPE ADD VALUE"
 	case KindCreateEnumType:
 		return "CREATE TYPE AS ENUM"
+	case KindCreateExtension:
+		return "CREATE EXTENSION"
 	default:
 		return "other"
 	}
@@ -117,6 +125,7 @@ type Statement struct {
 	enumValue     string
 	enumNeighbor  string
 	enumLabels    []string
+	extension     ExtensionSpec
 	cascades      bool
 	buildsIndex   bool
 	// finalizesDetach is true for an ALTER TABLE with a DETACH
@@ -404,6 +413,24 @@ func ParseOne(sql string) (Statement, error) {
 		st.kind = KindCreateEnumType
 		st.enumType = name
 		st.enumLabels = labels
+	case node.GetCreateExtensionStmt() != nil:
+		// A plain CREATE EXTENSION is KindCreateExtension. CASCADE stays
+		// catalog work, which the gate refuses as direct operator work, and
+		// so does IF NOT EXISTS: imperatively it reports success over an
+		// extension of any schema and version, so the engine could confirm
+		// nothing it created. A desired extension file takes IF NOT EXISTS
+		// through its own door.
+		spec, ifNotExists, err := createdExtension(node.GetCreateExtensionStmt())
+		if err != nil {
+			st.kind = KindCatalogWork
+			return st, nil
+		}
+		if ifNotExists {
+			st.kind = KindCatalogWork
+			return st, nil
+		}
+		st.kind = KindCreateExtension
+		st.extension = spec
 	case node.GetAlterObjectSchemaStmt() != nil:
 		// ALTER TABLE ... SET SCHEMA parses as AlterObjectSchemaStmt; only
 		// the table-targeted form is KindAlterTable.

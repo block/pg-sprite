@@ -93,6 +93,9 @@ const (
 	// the schema lacks, the change a desired enum type file plans for a
 	// new type.
 	ChangeCreateEnumType ChangeKind = "create-enum-type"
+	// ChangeCreateExtension installs an extension (CREATE EXTENSION) the
+	// database lacks, the one change a desired extension file plans.
+	ChangeCreateExtension ChangeKind = "create-extension"
 )
 
 // ChangeKinds returns the closed set of ChangeKind values. It is part of
@@ -122,6 +125,7 @@ func ChangeKinds() []ChangeKind {
 		ChangeRenameIndex,
 		ChangeAddEnumValue,
 		ChangeCreateEnumType,
+		ChangeCreateExtension,
 	}
 }
 

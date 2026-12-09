@@ -119,6 +119,13 @@ var noRewriteCases = map[string][]noRewriteCase{
 			statement: "CREATE TYPE %[1]s.mood AS ENUM ('happy', 'sad')",
 		},
 	},
+	"extensions-create-extension": {
+		{
+			name:      "install an extension beside a table",
+			setup:     slices.Clone(noRewriteFixture),
+			statement: "CREATE EXTENSION fuzzystrmatch SCHEMA %[1]s",
+		},
+	},
 	"enum-typed-columns-on-plain-tables": {
 		{
 			name:      "add an enum column with a constant default",

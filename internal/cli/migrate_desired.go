@@ -322,6 +322,12 @@ func (c *MigrateCmd) runDesired(ctx context.Context, out io.Writer) error {
 		}
 		return c.runDesiredEnumType(ctx, out, enumType)
 	}
+	if extension, ok := file.Extension(); ok {
+		if err := refuseForeignKeySchemas(c.ForeignKeySchema, "an extension file, which declares no foreign key"); err != nil {
+			return err
+		}
+		return c.runDesiredExtension(ctx, out, extension)
+	}
 	if rowSecurity, ok := file.RowSecurity(); ok {
 		if rowSecurity, err = rowSecurity.WithExtensionSchemas(c.ExtensionSchema...); err != nil {
 			return fmt.Errorf("--extension-schema: %w", err)
@@ -395,6 +401,40 @@ func (c *MigrateCmd) runDesiredEnumType(ctx context.Context, out io.Writer, desi
 		return err
 	}
 	result, runErr := migrate.RunDesiredEnumType(ctx, pool, migrate.EnumTypeRequest{
+		Schema: c.Schema, Desired: desired, ExpectedFingerprint: c.ExpectFingerprint,
+	}, opts)
+	stopProgress()
+	return c.finishDesired(out, result, runErr)
+}
+
+// runDesiredExtension converges an extension onto its desired file. As for
+// an enum type file, --extension-schema has no effect: the file names
+// nothing to resolve.
+func (c *MigrateCmd) runDesiredExtension(ctx context.Context, out io.Writer, desired statement.DesiredExtension) error {
+	if c.AllowDestructive != "" {
+		return errors.New("--allow-destructive does not apply to an extension file: a run only installs the extension, and no plan drops one")
+	}
+	pool, err := dbconn.NewPool(ctx, c.Config())
+	if err != nil {
+		return err
+	}
+	defer pool.Close()
+	if c.DryRun {
+		diff := DiffCmd{DBFlags: c.DBFlags, OutputFlags: c.OutputFlags, Desired: c.Desired, Schema: c.Schema, JSON: c.JSON, dryRun: true}
+		report, err := diffplan.PlanExtension(ctx, pool, c.Schema, desired)
+		if err != nil {
+			return desiredFileRefusal(out, c.palette(out), c.JSON, false, err, desired.Statements()[0].SQL())
+		}
+		if stale, ok := migrate.CheckPlanPin(c.ExpectFingerprint, report); !ok {
+			return c.finishDesired(out, stale, nil)
+		}
+		return diff.writeDiffReport(out, report, nil)
+	}
+	opts, stopProgress, err := c.startProgress(ctx, c.desiredOptions(c.diag()))
+	if err != nil {
+		return err
+	}
+	result, runErr := migrate.RunDesiredExtension(ctx, pool, migrate.ExtensionRequest{
 		Schema: c.Schema, Desired: desired, ExpectedFingerprint: c.ExpectFingerprint,
 	}, opts)
 	stopProgress()

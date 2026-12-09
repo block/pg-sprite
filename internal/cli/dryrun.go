@@ -409,7 +409,7 @@ func (c *MigrateCmd) partitionedCatalogAdmission(e planner.Execution, windowAcce
 // executor of its own rather than the sequence executor.
 func runsOwnExecutor(st statement.Statement) bool {
 	switch st.Kind() {
-	case statement.KindRenameIndex, statement.KindAddEnumValue, statement.KindCreateEnumType:
+	case statement.KindRenameIndex, statement.KindAddEnumValue, statement.KindCreateEnumType, statement.KindCreateExtension:
 		return true
 	}
 	return false
