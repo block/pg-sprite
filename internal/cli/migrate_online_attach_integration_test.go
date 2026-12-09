@@ -144,6 +144,7 @@ func TestMigrateDryRunDecidesTheDefaultWriteWindowLikeApply(t *testing.T) {
 	assert.Equal(t, verdict.OutcomeRefused, dryRefusal.Outcome)
 	assert.Equal(t, verdict.ReasonUnsupportedStatement, dryRefusal.Reason)
 	assert.Equal(t, verdict.ClassByDesign, dryRefusal.Class)
+	assert.Equal(t, verdict.CauseDefaultWriteWindow, dryRefusal.Cause)
 	assert.Equal(t, parent, dryRefusal.Table)
 	assert.Equal(t, refusal(newMigrateCmd(url, alter)), dryRefusal, "the dry run must report the refusal the run reports")
 	// The refused dry run prints the refusal, not a plan, and records no

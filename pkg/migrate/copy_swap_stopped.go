@@ -135,17 +135,17 @@ func (s stoppedRun) standing() bool {
 
 // stoppedBlockingWrites reports whether the stopped run blocked the
 // table's writes: its row names neither a slot nor a publication, as a
-// quiesced run's never does. Whether its write fence still stands is
-// fenced.
+// quiesced run's never does (checkpoint.BlockedWrites). Whether its write
+// fence still stands is fenced.
 func (s stoppedRun) stoppedBlockingWrites() bool {
-	return s.found && s.cp.SlotName == "" && s.cp.PublicationName == ""
+	return s.found && checkpoint.BlockedWrites(s.cp.SlotName, s.cp.PublicationName)
 }
 
 // stoppedLive reports whether the stopped run streamed the table's writes
 // through a replication slot: its row names both the slot and the
-// publication, as a live run's always does.
+// publication, as a live run's always does (checkpoint.StreamedWrites).
 func (s stoppedRun) stoppedLive() bool {
-	return s.found && s.cp.SlotName != "" && s.cp.PublicationName != ""
+	return s.found && checkpoint.StreamedWrites(s.cp.SlotName, s.cp.PublicationName)
 }
 
 // isPermissionDenied reports whether err is the server refusing the read
@@ -251,11 +251,12 @@ func stoppedRunDetail(table string, s stoppedRun, restartable bool) string {
 // resumes it, which [ResumesStoppedRun] reports. opts are
 // the run's options: under its restart acknowledgement Run discards the
 // stopped run instead, so neither refuses. A statement with no table, such
-// as an ALTER TYPE ... ADD VALUE, meets no stopped run. The row is read
-// without the table's lock, as Run reads it. An unqualified st's verdict
+// as an ALTER TYPE ... ADD VALUE, meets no stopped run. read is the [StoppedRun] of
+// schema.table. An unqualified st's verdict
 // names the statement the way Run's does, qualified with schema.
-func AdmitStoppedRun(ctx context.Context, pool *pgxpool.Pool, st statement.Statement, schema, table string, opts Options) (verdict.Verdict, bool, error) {
-	stopped, err := findStoppedRun(ctx, pool, schema, table)
+func AdmitStoppedRun(st statement.Statement, read StoppedRun, opts Options) (verdict.Verdict, bool, error) {
+	schema, table := read.schema, read.table
+	stopped, err := read.forStatement(st)
 	if err != nil {
 		return verdict.Verdict{}, false, err
 	}
@@ -280,20 +281,17 @@ func AdmitStoppedRun(ctx context.Context, pool *pgxpool.Pool, st statement.State
 // options: under the restart acknowledgement Run discards the stopped run
 // and starts over, so there is no resume. Together with [AdmitStoppedRun]
 // it answers what a stopped run does to st: refused there, resumed here,
-// and routed as usual when neither. The row is read without the table's
-// lock, as Run reads it, and the run reads it again under the lock.
-func ResumesStoppedRun(ctx context.Context, pool *pgxpool.Pool, st statement.Statement, schema, table string, opts Options) (plan.Resume, bool, error) {
-	stopped, err := findStoppedRun(ctx, pool, schema, table)
-	if err != nil {
-		return plan.Resume{}, false, err
-	}
+// and routed as usual when neither. read is the [StoppedRun] of
+// schema.table, the same one [AdmitStoppedRun] was given.
+func ResumesStoppedRun(st statement.Statement, read StoppedRun, opts Options) (plan.Resume, bool) {
+	stopped := read.run
 	if !stopped.resumedBy(st) {
-		return plan.Resume{}, false, nil
+		return plan.Resume{}, false
 	}
 	if opts.CopySwap.Restart != "" {
-		return plan.Resume{}, false, nil
+		return plan.Resume{}, false
 	}
-	return plan.Resume{Phase: stopped.cp.Phase.String(), Mode: stopped.resumeMode(), LastSaved: stopped.cp.UpdatedAt}, true, nil
+	return plan.Resume{Phase: plan.ResumePhase(stopped.cp.Phase.String()), Mode: stopped.resumeMode(), LastSaved: stopped.cp.UpdatedAt}, true
 }
 
 // resumeMode is how the stopped run handled the table's writes, by the
@@ -320,19 +318,22 @@ func (s stoppedRun) resumeMode() plan.ResumeMode {
 // execution resumes only a live run, so that plan is refused as the run
 // refuses the statement, with resume-mode-mismatch. A plan that creates the
 // table is refused as the run's create path refuses it over a run stopped
-// on a table of that name. Call
-// it once a non-empty plan is admitted, as the run reaches its first
+// on a table of that name. read is the [StoppedRun] of the plan's table;
+// one read for another table is an invariant violation. Call it once a
+// non-empty plan is admitted, as the run reaches its first
 // statement only then.
-func AdmitPlanStoppedRun(ctx context.Context, pool *pgxpool.Pool, report plan.Report) (DesiredResult, bool, error) {
-	if report.TableExists != nil && !*report.TableExists {
-		return refuseCreateOverStoppedRun(ctx, pool, report)
-	}
-	if len(report.Statements) == 0 {
-		return refuseEmptyPlanOverStoppedRun(ctx, pool, report)
-	}
-	stopped, err := findStoppedRun(ctx, pool, report.Schema, report.Table)
+func AdmitPlanStoppedRun(report plan.Report, read StoppedRun) (DesiredResult, bool, error) {
+	stopped, err := read.on(report.Schema, report.Table)
 	if err != nil {
 		return DesiredResult{}, false, err
+	}
+	if report.TableExists != nil && !*report.TableExists {
+		result, refused := createOverStoppedRun(report, stopped)
+		return result, refused, nil
+	}
+	if len(report.Statements) == 0 {
+		result, refused := emptyPlanOverStoppedRun(report, stopped)
+		return result, refused, nil
 	}
 	if !stopped.standing() {
 		return DesiredResult{}, false, nil
@@ -406,11 +407,18 @@ func refuseEmptyPlanOverStoppedRun(ctx context.Context, pool *pgxpool.Pool, repo
 	if err != nil {
 		return DesiredResult{}, false, err
 	}
+	result, refused := emptyPlanOverStoppedRun(report, stopped)
+	return result, refused, nil
+}
+
+// emptyPlanOverStoppedRun is refuseEmptyPlanOverStoppedRun on the run
+// already read.
+func emptyPlanOverStoppedRun(report plan.Report, stopped stoppedRun) (DesiredResult, bool) {
 	if !stopped.standing() {
-		return DesiredResult{}, false, nil
+		return DesiredResult{}, false
 	}
 	return DesiredResult{Plan: report}.refused(copySwapRunStoppedRefusal(),
-		desiredRunStoppedDetail("the live table matches the desired schema", report.Schema, report.Table, stopped)), true, nil
+		desiredRunStoppedDetail("the live table matches the desired schema", report.Schema, report.Table, stopped)), true
 }
 
 // refuseCreateOverStoppedRun refuses a desired plan that creates its table
@@ -425,11 +433,18 @@ func refuseCreateOverStoppedRun(ctx context.Context, pool *pgxpool.Pool, report 
 	if err != nil {
 		return DesiredResult{}, false, err
 	}
+	result, refused := createOverStoppedRun(report, stopped)
+	return result, refused, nil
+}
+
+// createOverStoppedRun is refuseCreateOverStoppedRun on the run already
+// read.
+func createOverStoppedRun(report plan.Report, stopped stoppedRun) (DesiredResult, bool) {
 	if !stopped.standing() {
-		return DesiredResult{}, false, nil
+		return DesiredResult{}, false
 	}
 	return DesiredResult{Plan: report}.refused(copySwapRunStoppedRefusal(),
-		createOverStoppedRunDetail(report.Schema, report.Table, stopped)), true, nil
+		createOverStoppedRunDetail(report.Schema, report.Table, stopped)), true
 }
 
 // createOverStoppedRunDetail is the refusal detail for a plan that creates

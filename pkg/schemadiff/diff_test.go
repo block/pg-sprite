@@ -822,6 +822,7 @@ func TestChangeKindsVocabularyPinned(t *testing.T) {
 		ChangeSetGeneratedExpression,
 		ChangeSetDefault,
 		ChangeDropDefault,
+		ChangeSetIdentity,
 		ChangeSetNotNull,
 		ChangeDropNotNull,
 		ChangeAddConstraint,

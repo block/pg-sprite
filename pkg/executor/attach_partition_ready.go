@@ -89,9 +89,11 @@ func readAttachTableFacts(ctx context.Context, q querier, t attachPartitionTarge
 		return f, err
 	}
 	parentName := "table " + strconv.FormatUint(uint64(t.parentOID), 10)
-	if f.parentFKs, err = readForeignKeys(ctx, q, t.parentOID, parentName, f.indexes.serverMajor); err != nil {
+	parentFKs, err := readForeignKeys(ctx, q, t.parentOID, parentName, f.indexes.serverMajor)
+	if err != nil {
 		return f, err
 	}
+	f.parentFKs = withoutReferencedPartitionCopies(parentFKs)
 	if f.tableFKs, err = readForeignKeys(ctx, q, table.oid, table.qualified(), f.indexes.serverMajor); err != nil {
 		return f, err
 	}
@@ -227,17 +229,52 @@ func tableDeleteSetColumns(p catalogFK, key []int16) ([]int16, bool) {
 	return out, true
 }
 
-// attachForeignKeyLockedTables lists the tables the ATTACH takes SHARE ROW
-// EXCLUSIVE on through foreign keys, with the writes that lock conflicts
-// with: each table a foreign key of the parent references, with its
-// partitions when it is partitioned (CloneFkReferencing), and each table
-// whose own foreign key references the parent (CloneFkReferenced). The
-// ATTACH requests them while it holds ACCESS EXCLUSIVE on the table and the
-// DEFAULT partition, so their writers are waited out before it runs.
-func attachForeignKeyLockedTables(ctx context.Context, q querier, parentFKs []catalogFK, parentOID uint32) ([]lockedTable, error) {
-	var oids []uint32
+// attachForeignKeyLockedTables lists the tables the ATTACH locks through
+// foreign keys, with the reads and writes its lock there conflicts with.
+// Each table a foreign key of the parent references (CloneFkReferencing)
+// it locks ACCESS EXCLUSIVE, with its partitions when it is partitioned:
+// adopting the table's foreign key drops that key's own action triggers on
+// the referenced table, and the online attach adopts every one, so its
+// readers and writers are both waited out. A NOT ENFORCED key has no action
+// triggers to drop, and the ATTACH locks its referenced table only against
+// writers, so a table that only NOT ENFORCED keys reference has only its
+// writers waited out. On PostgreSQL 14 a partitioned table an enforced key
+// references has its root locked only against writers
+// (partitionedReferencedRootLockedForWritesOnly), so there a reader of the
+// root alone is not waited for, and readers of every relation below it are.
+// That is the server's lock from 14.18 on, ACCESS EXCLUSIVE on the leaf
+// partitions; a partitioned partition in between is locked only SHARE ROW
+// EXCLUSIVE, and before 14.18 the leaves are too. Waiting for readers there
+// as well is a superset of those locks, never less, and narrowing it to
+// match them would stop waiting for the leaf readers 14.18 and later block
+// on. Each
+// table whose own foreign key references the parent (CloneFkReferenced) it
+// locks at most SHARE ROW EXCLUSIVE, so only its writers are. The ATTACH
+// requests these locks while it holds ACCESS EXCLUSIVE on the table and the
+// DEFAULT partition, so their holders are waited out before it runs. A table both references and is
+// referenced by keeps the wider set.
+func attachForeignKeyLockedTables(ctx context.Context, q querier, parentFKs []catalogFK, parentOID uint32, serverMajor int) ([]lockedTable, error) {
+	type locked struct {
+		oid   uint32
+		modes []string
+		// referencedEnforced is set for a table an enforced key of the
+		// parent references, and never for a table whose own key
+		// references the parent, whose partitions the ATTACH does not
+		// lock. Before PostgreSQL 18 every key is enforced, so there it
+		// tells the referenced tables from the referencing ones.
+		referencedEnforced bool
+	}
+	var want []locked
+	enforced := map[uint32]bool{}
 	for _, fk := range parentFKs {
-		oids = append(oids, fk.refOID)
+		enforced[fk.refOID] = enforced[fk.refOID] || !fk.notEnforced
+	}
+	for _, fk := range parentFKs {
+		modes := writeLockModes()
+		if enforced[fk.refOID] {
+			modes = readAndWriteLockModes()
+		}
+		want = append(want, locked{oid: fk.refOID, modes: modes, referencedEnforced: enforced[fk.refOID]})
 	}
 	rows, err := q.Query(ctx, attachReferencingTablesSQL, parentOID)
 	if err != nil {
@@ -247,15 +284,17 @@ func attachForeignKeyLockedTables(ctx context.Context, q querier, parentFKs []ca
 	if err != nil {
 		return nil, fmt.Errorf("list the tables referencing table %d: %w", parentOID, err)
 	}
-	oids = append(oids, referencing...)
+	for _, oid := range referencing {
+		want = append(want, locked{oid: oid, modes: writeLockModes()})
+	}
 	seen := map[uint32]bool{}
 	var tables []lockedTable
-	for _, oid := range oids {
-		if seen[oid] {
+	for _, w := range want {
+		if seen[w.oid] {
 			continue
 		}
-		seen[oid] = true
-		rel, found, err := relationByOID(ctx, q, oid)
+		seen[w.oid] = true
+		rel, found, err := relationByOID(ctx, q, w.oid)
 		if err != nil {
 			return nil, err
 		}
@@ -264,9 +303,24 @@ func attachForeignKeyLockedTables(ctx context.Context, q querier, parentFKs []ca
 			// longer locks it.
 			continue
 		}
-		tables = append(tables, lockedTable{schema: rel.schema, table: rel.name, descendants: rel.relkind == "p", modes: writeLockModes()})
+		t := lockedTable{schema: rel.schema, table: rel.name, descendants: rel.relkind == "p", modes: w.modes}
+		if w.referencedEnforced && rel.relkind == "p" && partitionedReferencedRootLockedForWritesOnly(serverMajor) {
+			t.modes, t.partitionModes = writeLockModes(), readAndWriteLockModes()
+		}
+		tables = append(tables, t)
 	}
 	return tables, nil
+}
+
+// partitionedReferencedRootLockedForWritesOnly reports whether the ATTACH,
+// adopting a foreign key to a partitioned table, locks that table's root
+// only SHARE ROW EXCLUSIVE, against writers, while it locks the partitions
+// below ACCESS EXCLUSIVE. PostgreSQL 14 does; from 15 the root is locked
+// ACCESS EXCLUSIVE like its partitions. Once 14 is no longer supported this
+// is always false, and lockedTable.partitionModes and lockedRelation.root
+// can go with it.
+func partitionedReferencedRootLockedForWritesOnly(serverMajor int) bool {
+	return serverMajor == 14
 }
 
 // attachReferencingTablesSQL lists the tables whose own foreign keys
