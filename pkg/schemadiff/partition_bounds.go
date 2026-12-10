@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
+	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -113,9 +115,15 @@ func (s partitionScratch) create(ctx context.Context, tx pgx.Tx, p statement.Des
 // declaredBounds, so a rejection here is an overlap with a live partition
 // or an earlier one the plan creates. The caller has refused a DEFAULT
 // partition, so none is copied.
+//
+// The scratch schema is flat, while live partitions may live in several
+// schemas, so a live partition is copied under its own name only when no
+// declared partition, the parent, or an earlier copy holds it, and under a
+// free name otherwise (scratchNames); a refusal names each such stand-in.
 func (s partitionScratch) checkOverlap(ctx context.Context, live []livePartition, missing []statement.DesiredPartition) error {
-	for _, p := range live {
-		create := "CREATE TABLE " + pgx.Identifier{"pg_temp", p.name}.Sanitize() +
+	names, standIns := scratchNames(s.parent, live, missing)
+	for i, p := range live {
+		create := "CREATE TABLE " + pgx.Identifier{"pg_temp", names[i]}.Sanitize() +
 			" PARTITION OF " + pgx.Identifier{"pg_temp", s.parent}.Sanitize() + " " + p.bound
 		if _, err := s.tx.Exec(ctx, create); err != nil {
 			return fmt.Errorf("copy live partition %s.%s onto the scratch copy: %w", p.schema, p.name, err)
@@ -126,12 +134,54 @@ func (s partitionScratch) checkOverlap(ctx context.Context, live []livePartition
 		pgErr, ok := errors.AsType[*pgconn.PgError](err)
 		if ok && pgErr.Code == sqlstateInvalidObjectDefinition {
 			return unsupported(CausePartitionBoundOverlap,
-				"%w: the bound of partition %s overlaps a partition the parent has or the plan creates first (%s); nothing was created",
-				ErrUnsupportedChange, p.Name, pgErr.Message)
+				"%w: the bound of partition %s overlaps a partition the parent has or the plan creates first (%s%s); nothing was created",
+				ErrUnsupportedChange, p.Name, pgErr.Message, standIns)
 		}
 		if err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// scratchNames returns the name each live partition takes on the scratch
+// copy, by index, and, when any takes a stand-in name, the text that says
+// which live partition each stand-in is. A live partition keeps its own
+// name when it is free; otherwise it takes its name with the first free
+// numeric suffix, shortened to fit an identifier.
+func scratchNames(parent string, live []livePartition, missing []statement.DesiredPartition) ([]string, string) {
+	taken := map[string]bool{parent: true}
+	for _, p := range missing {
+		taken[p.Name] = true
+	}
+	names := make([]string, len(live))
+	var standIns []string
+	for i, p := range live {
+		name := p.name
+		for n := 1; taken[name]; n++ {
+			suffix := fmt.Sprintf("_%d", n)
+			name = truncateIdentifier(p.name, maxIdentifierBytes-len(suffix)) + suffix
+		}
+		taken[name] = true
+		names[i] = name
+		if name != p.name {
+			standIns = append(standIns, fmt.Sprintf("%s is %s.%s", name, p.schema, p.name))
+		}
+	}
+	if len(standIns) == 0 {
+		return names, ""
+	}
+	return names, "; on the scratch copy " + strings.Join(standIns, ", ")
+}
+
+// truncateIdentifier shortens name to at most n bytes without splitting a
+// UTF-8 character.
+func truncateIdentifier(name string, n int) string {
+	if len(name) <= n {
+		return name
+	}
+	for n > 0 && !utf8.RuneStart(name[n]) {
+		n--
+	}
+	return name[:n]
 }

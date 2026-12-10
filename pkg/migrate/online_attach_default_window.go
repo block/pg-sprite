@@ -20,12 +20,12 @@ import (
 // the acknowledgement such an attach is refused before it adds anything.
 
 // ErrAcceptDefaultWriteWindowNotSupported is returned by [RunDesired] when
-// Options.AcceptDefaultWriteWindow is set. A desired schema cannot express
-// an attach, so desired-state execution never runs one, and a value left on
-// an embedder's configuration would accept the window for a later attach
-// the operator never reviewed.
+// Options.AcceptDefaultWriteWindow is set. Desired-state execution attaches
+// a partition only for a partitions file, whose planning refuses a parent
+// with a DEFAULT partition, and a value left on an embedder's configuration
+// would accept the window for a later attach the operator never reviewed.
 var ErrAcceptDefaultWriteWindowNotSupported = errors.New(
-	"the accept-default-write-window acknowledgement applies to the imperative front door only; desired-state execution never attaches a partition")
+	"the accept-default-write-window acknowledgement applies to the imperative front door only; desired-state execution never attaches a partition beside a DEFAULT partition")
 
 // ErrAcceptDefaultWriteWindowMismatch means the accept-default-write-window
 // acknowledgement named a table other than the statement's resolved target,

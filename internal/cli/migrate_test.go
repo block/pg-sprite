@@ -322,9 +322,9 @@ func TestRestartFlagGrammarAndWiring(t *testing.T) {
 }
 
 // --accept-default-write-window reaches the engine policy, and is outside the
-// grammar where no online attach runs: --force runs the blocking ATTACH, and
-// a desired file cannot express an attach. A dry run takes it, to plan the
-// attach as the accepted run takes it.
+// grammar where it accepts nothing: --force runs the blocking ATTACH, and a
+// desired partitions file never attaches beside a DEFAULT partition. A dry
+// run takes it, to plan the attach as the accepted run takes it.
 func TestAcceptDefaultWriteWindowFlagGrammarAndWiring(t *testing.T) {
 	t.Run("wires the acknowledgement into the policy", func(t *testing.T) {
 		got := parseMigrate(t, "--accept-default-write-window", "public.t").options(nil)
