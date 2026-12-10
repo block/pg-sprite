@@ -58,9 +58,10 @@ and fails with a line diff when a committed recording no longer matches
 what the CLI prints. CI's demo job runs it after the tour, so a change that
 alters a scene's output fails until the scene is recorded again with
 `make demos` in the same change. It masks what differs between two runs of
-the same scene: timestamps, the server's minor version, and how much WAL a
-stopped run's slot holds. It runs only on PRs that change code, so a PR
-that edits a scene file alone should record that scene again itself.
+the same scene: timestamps, the server's minor version, how much WAL a
+stopped run's slot holds, and how many chunks a copy-and-swap verify used.
+It runs only on PRs that change code, so a PR that edits a scene file alone
+should record that scene again itself.
 
 Each re-render commits whole new binary blobs (no deltas), so re-render
 only the scenes whose recorded output changed.
