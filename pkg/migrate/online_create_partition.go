@@ -23,13 +23,13 @@ import (
 var ErrCreatePartitionAcknowledgement = errors.New("the acknowledgement does not apply to the online create of a partition")
 
 // gateCreatePartition is the statement-type gate for a CREATE TABLE. A bare
-// CREATE TABLE schema.name PARTITION OF parent FOR VALUES ... proceeds, to
-// run as the online create of a partition. A PARTITION OF in another form
-// is a capability boundary that names the clause the online create does not
-// take, and so is an unqualified partition name: PostgreSQL creates it in
-// the session's first schema on the search_path, which the operator's
-// session and pg-sprite's need not share. Any other CREATE TABLE is not a
-// partition, and handled is false.
+// CREATE TABLE schema.name PARTITION OF parent FOR VALUES ... or DEFAULT
+// proceeds, to run as the online create of a partition. A PARTITION OF in
+// another form is a capability boundary that names the clause the online
+// create does not take, and so is an unqualified partition name: PostgreSQL
+// creates it in the session's first schema on the search_path, which the
+// operator's session and pg-sprite's need not share. Any other CREATE TABLE
+// is not a partition, and handled is false.
 func gateCreatePartition(st statement.Statement) (v verdict.Verdict, refused, handled bool) {
 	created, ok, err := statement.CreatedPartition(st.SQL())
 	if errors.Is(err, statement.ErrCreatePartitionShape) {
@@ -127,11 +127,11 @@ func admitCreatePartition(ctx context.Context, pool *pgxpool.Pool, st statement.
 }
 
 // onlineCreatePartition runs a bare CREATE TABLE name PARTITION OF parent
-// FOR VALUES ... as the online create of a partition and ends in one
-// verdict, whose table is the partitioned parent. As written the statement
-// takes ACCESS EXCLUSIVE on the parent and queues behind every reader of
-// the tree; the online create makes the table standalone and runs the
-// online attach of it with the statement's own bound
+// FOR VALUES ... or DEFAULT as the online create of a partition and ends in
+// one verdict, whose table is the partitioned parent. As written the
+// statement takes ACCESS EXCLUSIVE on the parent and queues behind every
+// reader of the tree; the online create makes the table standalone and runs
+// the online attach of it with the statement's own bound
 // (executor.CreatePartitionOnline), so the parent is never locked against
 // reads or writes.
 //
@@ -147,10 +147,11 @@ func admitCreatePartition(ctx context.Context, pool *pgxpool.Pool, st statement.
 // The refusals are the online attach's (onlineAttachRefusal), each decided
 // before anything is created or given to the table. A parent with a
 // DEFAULT partition opens the attach's write window on it, so the create
-// is refused as the attach is (defaultWindowRefusalVerdict) unless the
-// accept-default-write-window acknowledgement names the parent. Every
-// other stop is a failed verdict: what the earlier steps made stays, and
-// running the same statement again resumes.
+// of a bounded partition is refused as the attach is
+// (defaultWindowRefusalVerdict) unless the accept-default-write-window
+// acknowledgement names the parent; a second DEFAULT partition is refused
+// outright. Every other stop is a failed verdict: what the earlier steps
+// made stays, and running the same statement again resumes.
 func onlineCreatePartition(ctx context.Context, pool *pgxpool.Pool, st statement.Statement, opts Options, step int, logger *slog.Logger) (verdict.Verdict, error) {
 	req, v, refused, err := admitCreatePartition(ctx, pool, st, opts)
 	if err != nil {

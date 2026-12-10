@@ -93,10 +93,17 @@ func TestGate(t *testing.T) {
 		assert.Equal(t, verdict.ClassCapabilityBoundary, v.Class)
 	})
 
-	t.Run("a create of a DEFAULT partition is a capability boundary", func(t *testing.T) {
-		v, refused := Gate(parse(t, `CREATE TABLE billing.invoices_default
+	t.Run("a bare create of a DEFAULT partition passes", func(t *testing.T) {
+		_, refused := Gate(parse(t, `CREATE TABLE billing.invoices_default
 			PARTITION OF billing.invoices
 			DEFAULT`))
+		assert.False(t, refused)
+	})
+
+	t.Run("a create with IF NOT EXISTS is a capability boundary", func(t *testing.T) {
+		v, refused := Gate(parse(t, `CREATE TABLE IF NOT EXISTS billing.invoices_2027
+			PARTITION OF billing.invoices
+			FOR VALUES FROM ('2027-01-01') TO ('2028-01-01')`))
 		require.True(t, refused)
 		assert.Equal(t, verdict.ReasonUnsupportedStatement, v.Reason)
 		assert.Equal(t, verdict.ClassCapabilityBoundary, v.Class)
