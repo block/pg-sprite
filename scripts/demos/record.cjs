@@ -3,7 +3,13 @@
 // against the compose database, and write what each command printed to
 // docs/demos/recordings/<scene>.json for render.cjs to play.
 //
-// Usage: node scripts/demos/record.cjs <scene>   (make demos runs it)
+// Usage: node scripts/demos/record.cjs <scene> [--check]   (make demos runs it)
+//
+// With --check it writes nothing: it compares the new recording with the
+// committed one and exits 1 when they differ (make check-demo-recordings,
+// which CI runs). Values that change from run to run, such as timestamps,
+// the server's minor version, and how much WAL a slot holds, are masked
+// before the comparison.
 //
 // Needs PGS (the pg-sprite binary), PG_DSN (the demo database URL), and PSQL
 // (a psql command line for that database; the Makefile runs psql inside the
@@ -23,7 +29,8 @@ const { spawnSync } = require('node:child_process');
 
 const root = path.resolve(__dirname, '../..');
 const name = process.argv[2];
-if (!name) throw new Error('usage: record.cjs <scene>');
+if (!name) throw new Error('usage: record.cjs <scene> [--check]');
+const check = process.argv.includes('--check');
 const scene = JSON.parse(fs.readFileSync(path.join(root, 'docs/demos/scenes', name + '.json'), 'utf8'));
 for (const key of ['PGS', 'PG_DSN', 'PSQL']) {
   if (!process.env[key]) throw new Error(key + ' is required');
@@ -66,6 +73,65 @@ const prelude = [
   scene.offline ? 'unset PGSPRITE_URL' : 'export PGSPRITE_URL="$PG_DSN"',
 ].join('\n');
 
+// mask replaces the parts of a command's output that differ between two
+// runs of the same scene: timestamps (also in the zone the recording ran
+// in), the server's minor version, the WAL a stopped run's slot holds, and
+// how many chunks a copy-and-swap verify used (chunk size adapts to how
+// fast each chunk ran).
+function mask(output) {
+  return output
+    .replace(/\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?(Z|[+-]\d\d:\d\d)/g, '<time>')
+    .replace(/ in \d+ chunks\b/g, ' in <n> chunks')
+    .replace(/PostgreSQL \d+\.\d+/g, 'PostgreSQL <version>')
+    .replace(/retaining \S+ \S+ of WAL/g, 'retaining <size> of WAL');
+}
+
+// compare returns what differs between the committed recording and a new
+// one, step by step, with a line diff of each output that changed.
+function compare(committed, recorded) {
+  const problems = [];
+  const { steps: oldSteps, ...oldScene } = committed;
+  const { steps: newSteps, ...newScene } = recorded;
+  if (JSON.stringify(oldScene) !== JSON.stringify(newScene)) {
+    problems.push('the scene fields (title, captions, ...) differ from the scene file');
+  }
+  if (oldSteps.length !== newSteps.length) {
+    problems.push('the recording has ' + oldSteps.length + ' steps; the scene has ' + newSteps.length);
+    return problems;
+  }
+  newSteps.forEach((step, i) => {
+    const { output: oldOutput, ...oldRest } = oldSteps[i];
+    const { output: newOutput, ...newRest } = step;
+    if (JSON.stringify(oldRest) !== JSON.stringify(newRest)) {
+      problems.push(step.label + ': the step (command, caption, or exit code) differs from the scene file');
+    }
+    if (mask(oldOutput) !== mask(newOutput)) {
+      problems.push(step.label + ': the output changed\n' + lineDiff(mask(oldOutput), mask(newOutput)));
+    }
+  });
+  return problems;
+}
+
+// lineDiff shows two outputs with diff -u, colors removed. When only the
+// colors differ, it says so.
+function lineDiff(before, after) {
+  const plain = (s) => s.replace(/\x1b\[[0-9;]*m/g, '') + '\n';
+  if (plain(before) === plain(after)) return '  (only the colors differ)';
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pg-sprite-demo-diff-'));
+  try {
+    fs.writeFileSync(path.join(dir, 'a'), plain(before));
+    fs.writeFileSync(path.join(dir, 'b'), plain(after));
+    const result = spawnSync('diff', ['-u', '--label', 'committed', '--label', 'recorded now', 'a', 'b'], {
+      cwd: dir,
+      encoding: 'utf8',
+    });
+    if (result.error) throw result.error;
+    return result.stdout.replace(/\n$/, '');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 function run(command) {
   // The braces send every command's stderr to the recording, not only the
   // last one in a pipeline.
@@ -97,9 +163,21 @@ try {
     return { ...step, output: output.replace(/\n+$/, ''), exitCode };
   });
   const out = path.join(root, 'docs/demos/recordings', name + '.json');
-  fs.mkdirSync(path.dirname(out), { recursive: true });
-  fs.writeFileSync(out, JSON.stringify({ ...scene, setup: undefined, steps }, null, 2) + '\n');
-  console.log('recorded', path.relative(root, out));
+  const recording = JSON.stringify({ ...scene, setup: undefined, steps }, null, 2) + '\n';
+  if (check) {
+    const problems = compare(JSON.parse(fs.readFileSync(out, 'utf8')), JSON.parse(recording));
+    if (problems.length) {
+      console.error(path.relative(root, out) + ' no longer matches what the CLI prints:\n\n' + problems.join('\n\n'));
+      console.error('\nRecord the scene again and commit it: make demos');
+      process.exitCode = 1;
+    } else {
+      console.log('up to date', path.relative(root, out));
+    }
+  } else {
+    fs.mkdirSync(path.dirname(out), { recursive: true });
+    fs.writeFileSync(out, recording);
+    console.log('recorded', path.relative(root, out));
+  }
 } finally {
   fs.rmSync(workdir, { recursive: true, force: true });
   fs.rmSync(bindir, { recursive: true, force: true });
