@@ -15,12 +15,13 @@ import (
 // stopped on a table, the read a dry run's forecasts of that run share:
 // [CheckCopySwapAcknowledgements], [AdmitStoppedRun], [AdmitCopySwapRoute],
 // [AdmitCopySwapPreflight], and [ResumesStoppedRun] for an imperative
-// statement, and [AdmitPlanStoppedRun] and [ResumesStoppedRun] for a
-// desired-state plan. Each answers from the same row, so a row that
-// finishes or is discarded between two of them cannot leave a plan whose
-// admissions ran as a resume and whose route forecasts a fresh run. The
-// copy-and-swap preflight's measure of what a resumed run holds counts
-// the same row too ([AdmitCopySwapPreflight]). The zero StoppedRun is a table with
+// statement, and [AdmitPlanCopySwapPreflight], [AdmitPlanStoppedRun], and
+// [ResumesStoppedRun] for a desired-state plan. Each answers from the same
+// row, so a row that finishes or is discarded between two of them cannot
+// leave a plan whose admissions ran as a resume and whose route forecasts
+// a fresh run. The copy-and-swap preflight's measure of what a resumed run
+// holds counts the same row too ([AdmitCopySwapPreflight],
+// [AdmitPlanCopySwapPreflight]). The zero StoppedRun is a table with
 // no stopped run, for a statement that names no table; a forecast handed it,
 // or a read for another table, for a statement that names a table refuses
 // it as an invariant violation. The row is read without the table's lock,

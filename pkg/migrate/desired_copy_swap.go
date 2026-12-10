@@ -75,7 +75,11 @@ func admitCopySwap(ctx context.Context, pool *pgxpool.Pool, report plan.Report, 
 	if err := schemachange.CheckPool(pool, opts.CopySwap.Copier); err != nil {
 		return stopped("the pool is too small for the route", err)
 	}
-	refusal, refused, what, err := preflightCopySwapPlan(ctx, pool, report, first, opts)
+	store, err := checkpoint.NewStore(pool, checkpoint.Options{})
+	if err != nil {
+		return stopped("the route's checkpoint store could not be opened", err)
+	}
+	refusal, refused, what, err := preflightCopySwapPlan(ctx, pool, store, store, report, first, opts)
 	if err != nil {
 		return stopped(what, err)
 	}
@@ -100,6 +104,15 @@ func admitCopySwap(ctx context.Context, pool *pgxpool.Pool, report plan.Report, 
 // of the leftover shadow table, which takes ACCESS SHARE on it and so
 // waits, up to the pool's lock_timeout, for a session altering that shadow.
 //
+// read is the dry run's [StoppedRun] of the plan's table, the read
+// [AdmitPlanStoppedRun] and [ResumesStoppedRun] answer from: the disk
+// headroom of a resume counts the shadow and slot of the row it records,
+// so a row that finishes or is discarded after that read cannot make the
+// preflight ask a plan it previews as a resume for a fresh run's disk. The
+// done-row forecast reads the row again, since it needs a terminal row
+// the read does not keep. A read for another table is refused as an
+// invariant violation, with the failed result.
+//
 // It claims what the run's admission decides and no more. Every planned
 // statement is on the one table the plan converges, so the run reads the
 // preflight again when it reaches each copy-and-swap statement, against
@@ -116,7 +129,7 @@ func admitCopySwap(ctx context.Context, pool *pgxpool.Pool, report plan.Report, 
 // executor.ErrInvariantViolation, and nothing has been decided. It comes
 // with the failed result carrying the plan that the run ends in for the
 // same error, so a caller can show it as the run would.
-func AdmitPlanCopySwapPreflight(ctx context.Context, pool *pgxpool.Pool, report plan.Report, opts Options) (DesiredResult, bool, error) {
+func AdmitPlanCopySwapPreflight(ctx context.Context, pool *pgxpool.Pool, report plan.Report, read StoppedRun, opts Options) (DesiredResult, bool, error) {
 	first, routed := firstCopySwapStatement(report)
 	if !routed {
 		return DesiredResult{}, true, nil
@@ -124,7 +137,15 @@ func AdmitPlanCopySwapPreflight(ctx context.Context, pool *pgxpool.Pool, report 
 	if refusal, admitted := AdmitPlanCopySwapRoute(report, opts); !admitted {
 		return refusal, false, nil
 	}
-	refusal, refused, what, err := preflightCopySwapPlan(ctx, pool, report, first, opts)
+	rows, err := read.CheckpointReader(report.Schema, report.Table)
+	if err != nil {
+		return stoppedCopySwapPlan(report, first, "the stopped run was read for another table", err)
+	}
+	store, err := checkpoint.NewStore(pool, checkpoint.Options{})
+	if err != nil {
+		return stoppedCopySwapPlan(report, first, "the route's checkpoint store could not be opened", err)
+	}
+	refusal, refused, what, err := preflightCopySwapPlan(ctx, pool, store, rows, report, first, opts)
 	if err != nil {
 		return stoppedCopySwapPlan(report, first, what, err)
 	}
@@ -145,15 +166,14 @@ func stoppedCopySwapPlan(report plan.Report, first int, what string, err error) 
 
 // preflightCopySwapPlan runs the route's preflight for the plan's table
 // under opts.CopySwap and, when it refuses, returns the whole-plan refusal
-// naming planned statement first, with refused set. A non-nil error is a
-// preflight that could not decide, and what says why in the words a
-// stopped run's detail takes.
-func preflightCopySwapPlan(ctx context.Context, pool *pgxpool.Pool, report plan.Report, first int, opts Options) (refusal DesiredResult, refused bool, what string, err error) {
-	store, err := checkpoint.NewStore(pool, checkpoint.Options{})
-	if err != nil {
-		return DesiredResult{}, false, "the route's checkpoint store could not be opened", err
-	}
-	_, preflightErr := checkCopySwap(ctx, pool, store, report.Schema, report.Table, opts.CopySwap)
+// naming planned statement first, with refused set. rows is what the
+// resume's disk measure reads the stopped run's row from: the store for
+// the run, the dry run's one read for the dry run. store is read for the
+// done-row forecast. A non-nil error is a preflight that could not decide,
+// and what says why in the words a stopped run's detail takes.
+func preflightCopySwapPlan(ctx context.Context, pool *pgxpool.Pool, store *checkpoint.Store, rows schemachange.CheckpointReader,
+	report plan.Report, first int, opts Options) (refusal DesiredResult, refused bool, what string, err error) {
+	_, preflightErr := checkCopySwap(ctx, pool, rows, report.Schema, report.Table, opts.CopySwap)
 	if preflightErr == nil {
 		return forecastCopySwapPlanRow(ctx, pool, store, report, first, opts)
 	}
