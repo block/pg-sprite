@@ -112,7 +112,9 @@ Both:
   for the table's owner itself: the shadow is built as the owner, so a grant to the engine
   role alone is refused as `insufficient-privileges` with the owner's `GRANT`. A resume that
   only finishes a swap that already committed, and a `discard` that drops a shadow, create
-  nothing and ask the owner for `USAGE` alone;
+  nothing and ask the owner for `USAGE` alone. Every such resume is asked, including one
+  under `--keep-old` and one whose retained source is already gone: the check runs before
+  the run's options are known and asks every finish alike;
 - `--free-disk`, described next.
 
 A table with several shapes copy-and-swap doesn't carry is refused once, with all of them.

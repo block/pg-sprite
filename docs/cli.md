@@ -334,8 +334,9 @@ cannot apply here. The other acknowledgements work the same way:
 
   See [lock-budgeted-passthrough.md](lock-budgeted-passthrough.md).
 - `--accept-default-write-window SCHEMA.TABLE` lets an
-  `ATTACH PARTITION ... FOR VALUES` run online on a table that has a `DEFAULT`
-  partition. To spare the attach a scan of the `DEFAULT` partition, the run
+  `ATTACH PARTITION ... FOR VALUES`, or a bare
+  `CREATE TABLE ... PARTITION OF ... FOR VALUES`, run online on a table that
+  has a `DEFAULT` partition. To spare the attach a scan of the `DEFAULT` partition, the run
   adds a `CHECK` to it that excludes the new bound, so from then until the
   attach commits, a write the table routes there inside the new bound fails
   with SQLSTATE `23514`. The window lasts as long as that `CHECK`'s validation
@@ -343,7 +344,7 @@ cannot apply here. The other acknowledgements work the same way:
   attach. A plain stop takes the `CHECK` off again; a run killed without that
   chance (SIGKILL, a lost host) leaves it, and the window, until the same
   statement is run again. Name the partitioned table, not the partition being
-  attached. With `--dry-run`, the dry run plans the attach as the accepted run
+  attached or created. With `--dry-run`, the dry run plans the attach as the accepted run
   takes it: the text plan warns of the window
   (`warning[default-write-window]`), and the JSON plan's statement carries
   `accepts_default_write_window: true`, both only when the table has a
@@ -795,7 +796,7 @@ percent, and ETA:
 | `--progress` | What stderr shows |
 |---|---|
 | `auto` (default) | The line, redrawn in place, only when stderr is a terminal (`TERM=dumb` turns it off) |
-| `always` | The line on any stderr; when stderr is not a terminal, such as a log file, a plain line per change of step, operation, or ten-percent mark |
+| `always` | The line on any stderr; when stderr is not a terminal, such as a log file, a plain line per change of step, operation, or ten-percent mark, and every tenth poll that moves a line with no percent, such as a copy of a table with no row count or a catch-up |
 | `never` | No progress line |
 
 `--progress=always` cannot be combined with `--json` or `--dry-run`: the
@@ -1299,7 +1300,7 @@ and row, checksum, and catch-up counters directly; that snapshot is the
 $ pg-sprite migrate --dry-run --json --alter "ALTER TABLE orders ADD COLUMN ref text UNIQUE" > plan.json; echo $?
 2
 $ jq -c '{format_version, table, disposition}' plan.json
-{"format_version": 56,"table":"orders","disposition":"rewrite-required"}
+{"format_version": 57,"table":"orders","disposition":"rewrite-required"}
 ```
 
 The exit code answers the question a pipeline asks first, without parsing

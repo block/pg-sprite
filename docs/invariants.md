@@ -1843,7 +1843,12 @@ naming the owner and the `GRANT` and pinned by
 `TestCopyAndSwapRefusesAnOwnerThatCannotCreateInTheSchema` — `USAGE` alone for a run that
 only finishes a committed swap (`CopySwapHeld.SwapCommitted`), which creates nothing and
 drops the retained source as the owner, pinned by
-`TestCheckCopySwapAsksFinishingACommittedSwapForTheOwnersUsageAlone`, and the same
+`TestCheckCopySwapAsksFinishingACommittedSwapForTheOwnersUsageAlone`, asked of every
+finish, one under `KeepOld` and one whose retained source is already gone included, and
+not met by a membership the owner does not inherit, pinned by
+`TestCheckCopySwapAsksAKeepOldFinishOfACommittedSwapForTheOwnersUsage`,
+`TestCheckCopySwapAsksAFinishWhoseRetainedSourceWasDroppedByHandForTheOwnersUsage`, and
+`TestCheckCopySwapRefusesAFinishWhoseOwnerHoldsUsageOnlyThroughARoleItDoesNotInherit`, and the same
 `USAGE` alone checked by `Runner.Discard` before it drops a shadow
 (`CheckCopySwapOwnerUsage`), pinned by
 `TestRunnerDiscardRefusesAnOwnerWithoutSchemaUsageBeforeDroppingAnything`, and by

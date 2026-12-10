@@ -14,6 +14,7 @@ import (
 	"github.com/block/pg-sprite/internal/testutil"
 	"github.com/block/pg-sprite/pkg/checkpoint"
 	"github.com/block/pg-sprite/pkg/copier"
+	"github.com/block/pg-sprite/pkg/dbconn"
 	"github.com/block/pg-sprite/pkg/preflight"
 	"github.com/block/pg-sprite/pkg/schemachange"
 )
@@ -182,6 +183,197 @@ func TestCheckCopySwapAsksFinishingACommittedSwapForTheOwnersUsageAlone(t *testi
 	assert.True(t, result.OldTableDropped)
 	assert.False(t, f.relationExists(t, schemachange.OldName(f.schema, "orders")), "the owner dropped the retained source on USAGE alone")
 	assert.False(t, f.hasColumn(t, "orders", "note"))
+}
+
+// A finish under KeepOld drops nothing as the owner, but the preflight
+// runs before the Runner's options are known, so it asks this finish for
+// the owner's USAGE too. After the swap of
+//
+//	ALTER TABLE orders DROP COLUMN note
+//
+// committed on a table an ordinary role owns, the owner's own grants on
+// the schema are revoked:
+//
+//	REVOKE USAGE, CREATE ON SCHEMA <schema> FROM <owner>
+//
+// The resume is refused for USAGE alone, naming the owner, and leaves the
+// row in cutover, the shadow live, and the retained source under its _old
+// name. Once the owner holds USAGE again,
+//
+//	GRANT USAGE ON SCHEMA <schema> TO <owner>
+//
+// the resume under KeepOld runs to done and keeps the retained source.
+func TestCheckCopySwapAsksAKeepOldFinishOfACommittedSwapForTheOwnersUsage(t *testing.T) {
+	f, role := newOwnedOrdersFixture(t)
+	owner := pgx.Identifier{role}.Sanitize()
+	const alter = `ALTER TABLE %s.orders DROP COLUMN note`
+	sourceOID := f.relationOID(t, "orders")
+	s := f.commitSwapByHand(t, alter)
+	f.exec(t, `REVOKE USAGE, CREATE ON SCHEMA %s FROM `+owner)
+	env := preflight.CopySwapEnvironment{FreeDiskBytes: testutil.UnlimitedDisk}
+
+	_, err := schemachange.CheckCopySwap(t.Context(), f.pool, f.store, f.schema, "orders", env, schemachange.CopySwapResume)
+	f.requireFinishUsageRefusal(t, err, role)
+	// A live finish, which decodes WAL, is asked the same, before any
+	// logical decoding fact is read.
+	live := env
+	live.LogicalDecoding = true
+	_, err = schemachange.CheckCopySwap(t.Context(), f.pool, f.store, f.schema, "orders", live, schemachange.CopySwapResume)
+	f.requireFinishUsageRefusal(t, err, role)
+	assert.Equal(t, s.built.ShadowOID(), f.relationOID(t, "orders"), "the shadow is still the live table")
+	assert.Equal(t, sourceOID, f.relationOID(t, schemachange.OldName(f.schema, "orders")), "the retained source still bears its _old name")
+
+	f.exec(t, `GRANT USAGE ON SCHEMA %s TO `+owner)
+	target, err := schemachange.CheckCopySwap(t.Context(), f.pool, f.store, f.schema, "orders", env, schemachange.CopySwapResume)
+	require.NoError(t, err, "the owner's USAGE admits the finish")
+	assert.True(t, target.FinishesCommittedSwap())
+	result, err := f.runner(t, schemachange.RunOptions{KeepOld: true}).Run(t.Context(), f.pool, target, f.alter(t, alter))
+	require.NoError(t, err)
+	assert.Equal(t, checkpoint.PhaseDone, result.Checkpoint.Phase)
+	assert.Equal(t, checkpoint.PhaseDone, f.inspectRow(t, "orders").Phase)
+	assert.True(t, result.FinishedEarlierSwap, "the run only finished the earlier run's swap")
+	assert.False(t, result.OldTableDropped, "KeepOld keeps the retained source")
+	assert.Equal(t, sourceOID, f.relationOID(t, schemachange.OldName(f.schema, "orders")), "the retained source is kept under its _old name")
+	assert.False(t, f.hasColumn(t, "orders", "note"))
+}
+
+// A finish whose retained source an operator already dropped by hand is
+// still asked for the owner's USAGE: the preflight sees a committed swap,
+// so it asks for USAGE alone, not CREATE, and it asks every finish the
+// same, whatever the retained source's state. After the swap of
+//
+//	ALTER TABLE orders DROP COLUMN note
+//
+// committed on a table an ordinary role owns, the retained source is
+// dropped and the owner's own grants on the schema are revoked:
+//
+//	DROP TABLE <schema>.<old name>
+//	REVOKE USAGE, CREATE ON SCHEMA <schema> FROM <owner>
+//
+// The resume is refused, leaving the row in cutover and the shadow live.
+// Once the owner holds USAGE again the resume runs to done and reports
+// the retained source as dropped, with no swap proof, since the catalog
+// no longer has the old table to prove it from.
+func TestCheckCopySwapAsksAFinishWhoseRetainedSourceWasDroppedByHandForTheOwnersUsage(t *testing.T) {
+	f, role := newOwnedOrdersFixture(t)
+	owner := pgx.Identifier{role}.Sanitize()
+	const alter = `ALTER TABLE %s.orders DROP COLUMN note`
+	s := f.commitSwapByHand(t, alter)
+	oldName := schemachange.OldName(f.schema, "orders")
+	f.exec(t, `DROP TABLE %s.`+pgx.Identifier{oldName}.Sanitize())
+	f.exec(t, `REVOKE USAGE, CREATE ON SCHEMA %s FROM `+owner)
+	env := preflight.CopySwapEnvironment{FreeDiskBytes: testutil.UnlimitedDisk}
+
+	_, err := schemachange.CheckCopySwap(t.Context(), f.pool, f.store, f.schema, "orders", env, schemachange.CopySwapResume)
+	f.requireFinishUsageRefusal(t, err, role)
+	assert.Equal(t, s.built.ShadowOID(), f.relationOID(t, "orders"), "the shadow is still the live table")
+	assert.False(t, f.relationExists(t, oldName), "the retained source stays gone")
+
+	f.exec(t, `GRANT USAGE ON SCHEMA %s TO `+owner)
+	target, err := schemachange.CheckCopySwap(t.Context(), f.pool, f.store, f.schema, "orders", env, schemachange.CopySwapResume)
+	require.NoError(t, err, "the owner's USAGE admits the finish")
+	assert.True(t, target.FinishesCommittedSwap())
+	result, err := f.runner(t, schemachange.RunOptions{}).Run(t.Context(), f.pool, target, f.alter(t, alter))
+	require.NoError(t, err)
+	assert.Equal(t, checkpoint.PhaseDone, result.Checkpoint.Phase)
+	assert.Equal(t, checkpoint.PhaseDone, f.inspectRow(t, "orders").Phase)
+	assert.True(t, result.FinishedEarlierSwap, "the run only finished the earlier run's swap")
+	assert.True(t, result.OldTableDropped, "the retained source is gone")
+	assert.False(t, result.SwapProven, "no old table is left to prove the swap from")
+	assert.Equal(t, s.built.ShadowOID(), f.relationOID(t, "orders"))
+}
+
+// From PostgreSQL 16 a role can be a member of another WITH INHERIT FALSE,
+// and then it does not hold the other role's privileges:
+// has_schema_privilege does not count them, and neither does the server
+// when the owner names the retained source through the schema. After the
+// swap of
+//
+//	ALTER TABLE orders DROP COLUMN note
+//
+// committed on a table an ordinary role owns, the owner's own grants are
+// revoked and it holds USAGE only through a role it does not inherit:
+//
+//	REVOKE USAGE, CREATE ON SCHEMA <schema> FROM <owner>
+//	GRANT USAGE ON SCHEMA <schema> TO <group>
+//	GRANT <group> TO <owner> WITH INHERIT FALSE
+//
+// The resume is refused, naming the owner, and leaves the row in cutover,
+// the shadow live, and the retained source under its _old name. Once the
+// membership inherits,
+//
+//	GRANT <group> TO <owner> WITH INHERIT TRUE
+//
+// the resume runs to done, so the refusal was the membership's option.
+func TestCheckCopySwapRefusesAFinishWhoseOwnerHoldsUsageOnlyThroughARoleItDoesNotInherit(t *testing.T) {
+	f, role := newOwnedOrdersFixture(t)
+	major, err := dbconn.ServerMajor(t.Context(), f.pool)
+	require.NoError(t, err)
+	if major < 16 {
+		t.Skip("GRANT ... WITH INHERIT FALSE arrives in PostgreSQL 16")
+	}
+	owner := pgx.Identifier{role}.Sanitize()
+	const alter = `ALTER TABLE %s.orders DROP COLUMN note`
+	sourceOID := f.relationOID(t, "orders")
+	s := f.commitSwapByHand(t, alter)
+	f.exec(t, `REVOKE USAGE, CREATE ON SCHEMA %s FROM `+owner)
+	group := pgx.Identifier{testutil.NewRole(t, f.pool, "NOLOGIN")}.Sanitize()
+	t.Cleanup(func() {
+		// The group role's grant on the schema would keep the role from
+		// being dropped before the schema is.
+		if _, err := f.pool.Exec(context.WithoutCancel(t.Context()), `REVOKE USAGE ON SCHEMA `+pgx.Identifier{f.schema}.Sanitize()+` FROM `+group); err != nil {
+			t.Logf("revoke the group role's schema grant: %v", err)
+		}
+	})
+	f.exec(t, `GRANT USAGE ON SCHEMA %s TO `+group)
+	f.exec(t, `GRANT `+group+` TO `+owner+` WITH INHERIT FALSE`)
+	env := preflight.CopySwapEnvironment{FreeDiskBytes: testutil.UnlimitedDisk}
+
+	_, err = schemachange.CheckCopySwap(t.Context(), f.pool, f.store, f.schema, "orders", env, schemachange.CopySwapResume)
+	f.requireFinishUsageRefusal(t, err, role)
+	assert.Equal(t, s.built.ShadowOID(), f.relationOID(t, "orders"), "the shadow is still the live table")
+	assert.Equal(t, sourceOID, f.relationOID(t, schemachange.OldName(f.schema, "orders")), "the retained source still bears its _old name")
+
+	f.exec(t, `GRANT `+group+` TO `+owner+` WITH INHERIT TRUE`)
+	target, err := schemachange.CheckCopySwap(t.Context(), f.pool, f.store, f.schema, "orders", env, schemachange.CopySwapResume)
+	require.NoError(t, err, "USAGE held through a role the owner inherits reaches the owner")
+	result, err := f.runner(t, schemachange.RunOptions{}).Run(t.Context(), f.pool, target, f.alter(t, alter))
+	require.NoError(t, err)
+	assert.Equal(t, checkpoint.PhaseDone, result.Checkpoint.Phase)
+	assert.True(t, result.FinishedEarlierSwap, "the run only finished the earlier run's swap")
+	assert.True(t, result.OldTableDropped)
+	assert.False(t, f.relationExists(t, schemachange.OldName(f.schema, "orders")))
+}
+
+// newOwnedOrdersFixture makes the orders table, without its statistics
+// object so no refusal is the statistics renames' grants, owned by an
+// ordinary role holding USAGE and CREATE on the schema, and returns the
+// fixture and the role.
+func newOwnedOrdersFixture(t *testing.T) (runnerFixture, string) {
+	t.Helper()
+	sf, role := newShadowFixtureWithRole(t)
+	store, err := checkpoint.NewStore(sf.pool, checkpoint.Options{})
+	require.NoError(t, err)
+	f := runnerFixture{shadowFixture: sf, store: store}
+	f.createOrders(t)
+	f.exec(t, `DROP STATISTICS %s.orders_qty_sku_stat`)
+	owner := pgx.Identifier{role}.Sanitize()
+	f.exec(t, `GRANT USAGE, CREATE ON SCHEMA %s TO `+owner)
+	f.exec(t, `ALTER TABLE %s.orders OWNER TO `+owner)
+	return f, role
+}
+
+// requireFinishUsageRefusal requires err to be the refusal of a finish
+// for the owner's USAGE on the schema alone, naming role, and requires
+// the refusal to have left the row in cutover.
+func (f runnerFixture) requireFinishUsageRefusal(t *testing.T, err error, role string) {
+	t.Helper()
+	privErr, ok := errors.AsType[*preflight.PrivilegeError](err)
+	require.True(t, ok, "finishing the swap is asked for the owner's USAGE: %v", err)
+	assert.Equal(t, role, privErr.Owner)
+	wantGrant := `GRANT USAGE ON SCHEMA ` + pgx.Identifier{f.schema}.Sanitize() + ` TO ` + pgx.Identifier{role}.Sanitize()
+	assert.Equal(t, wantGrant, privErr.Grant, "a finish is asked for USAGE alone, not CREATE")
+	assert.Equal(t, checkpoint.PhaseCutover, f.inspectRow(t, "orders").Phase, "the refusal wrote nothing")
 }
 
 // commitSwapByHand runs alter on orders up to and including the swap, by
