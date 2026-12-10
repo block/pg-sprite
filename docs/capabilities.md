@@ -499,8 +499,13 @@ Three related jobs stay with humans on purpose:
   would, including where a view or another table's foreign key depends on the table. Then
   it creates that schema and moves the table into it with `ALTER TABLE ... SET SCHEMA`,
   keeping its rows, its name, and the indexes, constraints, and owned sequences that move
-  with it. `ALTER TABLE <quarantine>.<table> SET SCHEMA <schema>` restores it, and
-  `DROP SCHEMA <quarantine> CASCADE` drops it for good; deciding when is the caller's.
+  with it, and moves its extended statistics too. It leaves the live schema as the drop
+  would: the table's foreign keys to other tables are dropped in the same transaction, so
+  the tables they referenced take deletes as if it were gone. `ALTER TABLE
+  <quarantine>.<table> SET SCHEMA <schema>` restores it, after which the caller adds the
+  reviewed foreign keys back (`NOT VALID`, then `VALIDATE CONSTRAINT`). `DROP TABLE
+  <quarantine>.<table>` and then `DROP SCHEMA <quarantine>`, both without `CASCADE`, drop
+  it for good; deciding when is the caller's.
 - **Deciding to recover an invalid index.** A failed `CREATE INDEX CONCURRENTLY` leaves
   an invalid index; an in-flight healthy build looks identical. The build **never drops
   an index itself** — PostgreSQL drops by name, not identity, so a drop on the way in

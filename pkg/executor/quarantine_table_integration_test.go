@@ -4,7 +4,9 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -12,6 +14,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/block/pg-sprite/pkg/executor"
+	"github.com/block/pg-sprite/pkg/progress"
 )
 
 func quarantineTable(t *testing.T, pool *pgxpool.Pool, schema, table, definition, quarantine string) error {
@@ -51,8 +54,9 @@ func dropSchemaAtCleanup(t *testing.T, pool *pgxpool.Pool, name string) {
 //
 // After the quarantine the source schema has no t, t_id_seq, or t_qty_idx;
 // the quarantine schema has all three under the same names, with the row
-// and the foreign key to parent, which stays where it is. Moving the table
-// back with one ALTER TABLE ... SET SCHEMA restores it whole.
+// and the CHECK. The foreign key to parent is dropped, as the drop would
+// drop it. Moving the table back with ALTER TABLE ... SET SCHEMA and adding
+// the reviewed foreign key again restores it whole.
 func TestExecuteQuarantineTableMovesTheTableWithEverythingItOwns(t *testing.T) {
 	pool, schema := newPool(t)
 	_, err := pool.Exec(t.Context(), fmt.Sprintf(`
@@ -80,13 +84,164 @@ func TestExecuteQuarantineTableMovesTheTableWithEverythingItOwns(t *testing.T) {
 	var qty int
 	require.NoError(t, pool.QueryRow(t.Context(), fmt.Sprintf(`SELECT qty FROM %s.t WHERE parent_id = 1`, quarantine)).Scan(&qty))
 	assert.Equal(t, 5, qty, "the row is kept")
+	assert.False(t, constraintExists(t, pool, quarantine, "t", "t_parent_id_fkey"), "the foreign key to parent is dropped")
+	assert.True(t, constraintExists(t, pool, quarantine, "t", "t_qty_check"), "the CHECK moves with the table")
 
-	_, err = pool.Exec(t.Context(), fmt.Sprintf(`ALTER TABLE %s.t SET SCHEMA %s`, quarantine, schema))
+	_, err = pool.Exec(t.Context(), fmt.Sprintf(`
+		ALTER TABLE %[1]s.t SET SCHEMA %[2]s;
+		ALTER TABLE %[2]s.t ADD CONSTRAINT t_parent_id_fkey FOREIGN KEY (parent_id) REFERENCES %[2]s.parent NOT VALID;
+		ALTER TABLE %[2]s.t VALIDATE CONSTRAINT t_parent_id_fkey`, quarantine, schema))
 	require.NoError(t, err)
 	_, err = pool.Exec(t.Context(), fmt.Sprintf(`INSERT INTO %s.t (parent_id, qty) VALUES (1, 6)`, schema))
 	require.NoError(t, err, "the restored table takes writes, its owned sequence back beside it")
 	assert.True(t, relationExists(t, pool, schema, "t_id_seq"))
 	assert.True(t, relationExists(t, pool, schema, "t_qty_idx"))
+}
+
+// A quarantined table leaves the tables it referenced as its drop would:
+// they take deletes as if it were gone, and a cascading delete no longer
+// reaches the quarantined rows, which stay recoverable. Its foreign key to
+// itself only constrains its own rows, so it moves with them.
+//
+//	CREATE TABLE orders (id int PRIMARY KEY);
+//	CREATE TABLE order_notes (
+//	    id        int PRIMARY KEY,
+//	    order_id  int REFERENCES orders,
+//	    parent_id int REFERENCES order_notes
+//	);
+//	CREATE TABLE order_tags (order_id int REFERENCES orders ON DELETE CASCADE);
+func TestExecuteQuarantineTableLeavesTheReferencedTableAsADropWould(t *testing.T) {
+	pool, schema := newPool(t)
+	_, err := pool.Exec(t.Context(), fmt.Sprintf(`
+		CREATE TABLE %[1]s.orders (
+			id int PRIMARY KEY
+		);
+		CREATE TABLE %[1]s.order_notes (
+			id        int PRIMARY KEY,
+			order_id  int REFERENCES %[1]s.orders,
+			parent_id int REFERENCES %[1]s.order_notes
+		);
+		CREATE TABLE %[1]s.order_tags (
+			order_id int REFERENCES %[1]s.orders ON DELETE CASCADE
+		);
+		INSERT INTO %[1]s.orders VALUES (1), (2);
+		INSERT INTO %[1]s.order_notes VALUES (1, 1, NULL);
+		INSERT INTO %[1]s.order_tags VALUES (2)`, schema))
+	require.NoError(t, err)
+	notes, tags := schema+"_q1", schema+"_q2"
+	dropSchemaAtCleanup(t, pool, notes)
+	dropSchemaAtCleanup(t, pool, tags)
+
+	require.NoError(t, quarantineTable(t, pool, schema, "order_notes", plannedTableDefinition(t, pool, schema, "order_notes"), notes))
+	require.NoError(t, quarantineTable(t, pool, schema, "order_tags", plannedTableDefinition(t, pool, schema, "order_tags"), tags))
+
+	_, err = pool.Exec(t.Context(), fmt.Sprintf(`DELETE FROM %s.orders`, schema))
+	require.NoError(t, err, "orders takes deletes, as it would after the drops")
+	var kept int
+	require.NoError(t, pool.QueryRow(t.Context(), fmt.Sprintf(`
+		SELECT (SELECT count(*) FROM %s.order_notes) + (SELECT count(*) FROM %s.order_tags)`, notes, tags)).Scan(&kept))
+	assert.Equal(t, 2, kept, "the cascade no longer reaches the quarantined rows")
+	assert.False(t, constraintExists(t, pool, notes, "order_notes", "order_notes_order_id_fkey"))
+	assert.True(t, constraintExists(t, pool, notes, "order_notes", "order_notes_parent_id_fkey"),
+		"the foreign key to itself moves with the table")
+}
+
+// An extended statistics object on the table is moved into the quarantine,
+// as the drop would remove it, so the table can be made again in the
+// source schema with its statistics under the same name.
+//
+//	CREATE TABLE t (a int, b int);
+//	CREATE STATISTICS t_ab ON a, b FROM t;
+func TestExecuteQuarantineTableMovesTheTablesExtendedStatistics(t *testing.T) {
+	pool, schema := newPool(t)
+	create := fmt.Sprintf(`
+		CREATE TABLE %[1]s.t (
+			a int,
+			b int
+		);
+		CREATE STATISTICS %[1]s.t_ab ON a, b FROM %[1]s.t`, schema)
+	_, err := pool.Exec(t.Context(), create)
+	require.NoError(t, err)
+	quarantine := schema + "_q1"
+	dropSchemaAtCleanup(t, pool, quarantine)
+
+	require.NoError(t, quarantineTable(t, pool, schema, "t", plannedTableDefinition(t, pool, schema, "t"), quarantine))
+	var statSchema string
+	require.NoError(t, pool.QueryRow(t.Context(), `
+		SELECT n.nspname FROM pg_statistic_ext s JOIN pg_namespace n ON n.oid = s.stxnamespace
+		WHERE s.stxname = 't_ab'`).Scan(&statSchema))
+	assert.Equal(t, quarantine, statSchema)
+	_, err = pool.Exec(t.Context(), create)
+	require.NoError(t, err, "the table and its statistics can be made again under the same names")
+}
+
+// The tracked quarantine runs as one optimistic step naming the move, and
+// finishes; without a tracker it is refused before the database is touched.
+func TestExecuteQuarantineTableWithProgressReportsTheMove(t *testing.T) {
+	pool, schema := newPool(t)
+	_, err := pool.Exec(t.Context(), fmt.Sprintf(`CREATE TABLE %s.t (id int PRIMARY KEY)`, schema))
+	require.NoError(t, err)
+	definition := plannedTableDefinition(t, pool, schema, "t")
+	quarantine := schema + "_q1"
+	dropSchemaAtCleanup(t, pool, quarantine)
+
+	err = executor.ExecuteQuarantineTableWithProgress(t.Context(), pool, schema, "t", definition, quarantine,
+		dropTableBudget, executor.DefaultRetryPolicy(), nil)
+	require.ErrorIs(t, err, executor.ErrInvariantViolation)
+	assert.False(t, schemaExists(t, pool, quarantine), "a call without a tracker creates nothing")
+
+	tracker, err := progress.NewTracker(progress.WallClock{})
+	require.NoError(t, err)
+	require.NoError(t, executor.ExecuteQuarantineTableWithProgress(t.Context(), pool, schema, "t", definition, quarantine,
+		dropTableBudget, executor.DefaultRetryPolicy(), tracker))
+	assert.True(t, relationExists(t, pool, quarantine, "t"))
+	snap, err := tracker.Progress(t.Context())
+	require.NoError(t, err)
+	assert.Equal(t, progress.PhaseFinished, snap.Phase)
+	assert.Equal(t, progress.OperationOptimistic, snap.Detail.Operation)
+	assert.Equal(t, pgx.Identifier{schema, "t"}.Sanitize()+" SET SCHEMA "+pgx.Identifier{quarantine}.Sanitize(),
+		strings.TrimPrefix(snap.Detail.Statement, "ALTER TABLE "))
+}
+
+// Two quarantines that pick the same schema name race in CREATE SCHEMA:
+// the one that waits on the other's uncommitted schema sees a unique
+// violation once it commits, not the duplicate-schema refusal. Both mean
+// the name is taken, so the loser is refused as quarantine-schema-exists
+// and moves nothing.
+func TestExecuteQuarantineTableRefusesASchemaAnotherSessionCreatesMeanwhile(t *testing.T) {
+	pool, schema := newPool(t)
+	_, err := pool.Exec(t.Context(), fmt.Sprintf(`CREATE TABLE %s.t (id int PRIMARY KEY)`, schema))
+	require.NoError(t, err)
+	definition := plannedTableDefinition(t, pool, schema, "t")
+	quarantine := schema + "_q1"
+	dropSchemaAtCleanup(t, pool, quarantine)
+
+	other, err := pool.Begin(t.Context())
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = other.Rollback(context.WithoutCancel(t.Context())) })
+	_, err = other.Exec(t.Context(), `CREATE SCHEMA `+pgx.Identifier{quarantine}.Sanitize())
+	require.NoError(t, err)
+
+	wide := executor.Budget{LockTimeout: 10 * time.Second, StatementTimeout: 15 * time.Second}
+	done := make(chan error, 1)
+	var workers sync.WaitGroup
+	workers.Go(func() {
+		done <- executor.ExecuteQuarantineTable(t.Context(), pool, schema, "t", definition, quarantine, wide, executor.DefaultRetryPolicy())
+	})
+	t.Cleanup(workers.Wait)
+	require.Eventually(t, func() bool {
+		var waiting bool
+		err := pool.QueryRow(t.Context(), `
+			SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+				WHERE wait_event_type = 'Lock' AND query LIKE 'CREATE SCHEMA%')`).Scan(&waiting)
+		return err == nil && waiting
+	}, holderWaitDeadline, 20*time.Millisecond, "the quarantine waits on the other session's schema")
+	require.NoError(t, other.Commit(t.Context()))
+
+	err = awaitRun(t, done)
+	require.ErrorIs(t, err, executor.ErrQuarantineSchemaExists)
+	assert.Equal(t, executor.CodeQuarantineSchemaExists, executor.OutcomeCode(err))
+	assert.True(t, relationExists(t, pool, schema, "t"), "the table stays")
 }
 
 // Each quarantine has a schema of its own, so a table of the same name
@@ -115,9 +270,10 @@ func TestExecuteQuarantineTableKeepsTwoTablesOfOneName(t *testing.T) {
 	}
 }
 
-// A view that reads the table makes the server refuse its drop, and the
-// move would carry the view along into the quarantine, where the cleanup's
-// drop would refuse it later. The quarantine tries the drop first, so it
+// A view that reads the table makes the server refuse its drop. The move
+// would leave the view where it is, still reading the quarantined rows, and
+// a cleanup that drops the schema with CASCADE would drop the view with it.
+// The quarantine tries the drop first, so it
 // is refused as the drop is, with the same error, and moves nothing: the
 // table and the view stay, and no quarantine schema is left behind.
 //

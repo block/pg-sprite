@@ -23,6 +23,12 @@ var ErrQuarantineSchemaExists = errors.New("the quarantine schema already exists
 // name a schema already bears.
 const sqlstateDuplicateSchema = "42P06"
 
+// sqlstateUniqueViolation is the server's refusal of a write that would
+// duplicate a unique key. CREATE SCHEMA reports it, in place of
+// sqlstateDuplicateSchema, when another session created the same name and
+// committed while this one was creating it.
+const sqlstateUniqueViolation = "23505"
+
 // ExecuteQuarantineTable keeps one reviewed table recoverable in place of
 // dropping it: in a single transaction it creates the schema quarantine and
 // moves the table into it with ALTER TABLE ... SET SCHEMA, under the budget
@@ -30,29 +36,48 @@ const sqlstateDuplicateSchema = "42P06"
 // table's drop as destructive; definition is the one its plan recorded with
 // schemadiff.DroppedTableDefinition, and quarantine is a schema name no
 // schema bears, of at most 63 bytes, which the caller records so that it can
-// restore the table or drop it later.
+// restore the table or drop it later. The arguments are positional in the
+// same order as ExecuteDropTable's, with quarantine last; schema and
+// quarantine are both schema names, so pass them by name in the caller.
 //
-// The table keeps its name, its rows, its owner, and every object the move
-// carries with it: its indexes, constraints, triggers, policies, and the
-// sequences its columns own. Restoring it is
+// The live schema is left as the drop would leave it. The table moves with
+// its name, its rows, its owner, and what ALTER TABLE ... SET SCHEMA carries
+// with it: its indexes, constraints, triggers, policies, and the sequences
+// its columns own. Its extended statistics objects are moved into the
+// quarantine too, since the drop would remove them from the live schema.
+// Its foreign keys to other tables are dropped in the same transaction, as
+// the drop would drop them, so the tables they referenced take deletes and
+// updates as if the table were gone; a foreign key to itself stays. Dropping
+// a foreign key takes the same lock on the referenced table that the drop
+// takes, under the same budget.
+//
+// Restoring the table is
 //
 //	ALTER TABLE quarantine.table SET SCHEMA schema
 //
-// and dropping it for good is DROP SCHEMA quarantine CASCADE, once nothing
-// else has been put in the schema. Two things the move leaves where they
-// are: an extended statistics object stays in its own schema, still on the
-// table, and a publication that lists the table keeps listing it.
+// then, for each foreign key definition lists, ALTER TABLE ... ADD
+// CONSTRAINT ... NOT VALID and VALIDATE CONSTRAINT, since rows it referenced
+// may have been deleted meanwhile; ALTER STATISTICS ... SET SCHEMA moves the
+// statistics back. Dropping it for good is DROP TABLE quarantine.table and
+// then DROP SCHEMA quarantine, both without CASCADE, so an object someone
+// made on the quarantined table since refuses the cleanup rather than
+// vanishing. A publication that lists the table keeps listing it.
 //
 // Each attempt makes every check ExecuteDropTable makes, under the same
 // lock, and refuses with the same errors, moving nothing. Before the move it
-// also runs the table's DROP TABLE in a savepoint and rolls it back: the
-// move would carry along a view that reads the table, or another table's
-// foreign key to it, where the drop is refused, so the quarantine is refused
-// in exactly the cases the drop would be (ErrDroppedTableHasDependents).
-// A quarantine schema that exists is refused as ErrQuarantineSchemaExists.
-// The role needs CREATE on the database, to create the schema. A COMMIT
-// that does not return success reports *CommitOutcomeUnknownError: the
-// table may have moved, so the caller inspects the catalog before retrying.
+// also runs the table's DROP TABLE in a savepoint and rolls it back, so the
+// server judges dependents exactly as it judges the drop: a view that reads
+// the table, which would keep reading the quarantined rows, or another
+// table's foreign key to it, refuses the quarantine as the drop is refused
+// (ErrDroppedTableHasDependents). That probe fires the database's sql_drop
+// and ddl_command_end event triggers; their writes roll back with it, but a
+// trigger with an effect outside the database runs for a table that is not
+// dropped. A quarantine schema that exists is refused as
+// ErrQuarantineSchemaExists. The role needs CREATE on the database, to
+// create the schema, which it then owns with no grants to other roles. A
+// COMMIT that does not return success reports *CommitOutcomeUnknownError:
+// the table may have moved, so the caller reads whether quarantine.table
+// exists before retrying.
 func ExecuteQuarantineTable(ctx context.Context, pool *pgxpool.Pool, schema, table, definition, quarantine string, b Budget, retry RetryPolicy) error {
 	if err := validateQuarantine(schema, quarantine); err != nil {
 		return err
@@ -94,14 +119,15 @@ func validateQuarantine(schema, quarantine string) error {
 }
 
 // quarantineTableStatement proves that target's DROP TABLE would succeed,
-// then creates the schema quarantine and moves target into it.
+// drops target's foreign keys to other tables, then creates the schema
+// quarantine and moves target and its extended statistics into it.
 func quarantineTableStatement(quarantine string) removeTable {
 	return func(ctx context.Context, tx pgx.Tx, target string, b Budget) error {
 		// INV: RF-10 — nothing the plan did not review is touched: a view
-		// or another table's foreign key would follow the table into the
-		// quarantine, where the drop refuses them, so the drop is tried
-		// first and rolled back, and the server judges the dependents
-		// exactly as it judges a drop.
+		// that reads the table or another table's foreign key to it would
+		// keep depending on the quarantined copy, where the drop refuses
+		// them, so the drop is tried first and rolled back, and the server
+		// judges the dependents exactly as it judges a drop.
 		if _, err := tx.Exec(ctx, "SAVEPOINT pgsprite_quarantine_probe"); err != nil {
 			return dropTableError(err, b, "open the drop probe of "+target)
 		}
@@ -111,16 +137,96 @@ func quarantineTableStatement(quarantine string) removeTable {
 		if _, err := tx.Exec(ctx, "ROLLBACK TO SAVEPOINT pgsprite_quarantine_probe"); err != nil {
 			return dropTableError(err, b, "roll back the drop probe of "+target)
 		}
+		if err := dropOutgoingForeignKeys(ctx, tx, target, b); err != nil {
+			return err
+		}
 		dest := pgx.Identifier{quarantine}.Sanitize()
 		if _, err := tx.Exec(ctx, "CREATE SCHEMA "+dest); err != nil {
-			if pgErr, ok := errors.AsType[*pgconn.PgError](err); ok && pgErr.Code == sqlstateDuplicateSchema {
+			if isSchemaTaken(err) {
 				return fmt.Errorf("%w: %s; nothing was moved: %w", ErrQuarantineSchemaExists, dest, err)
 			}
 			return dropTableError(err, b, "CREATE SCHEMA "+dest)
+		}
+		if err := moveExtendedStatistics(ctx, tx, target, dest, b); err != nil {
+			return err
 		}
 		if _, err := tx.Exec(ctx, "ALTER TABLE "+target+" SET SCHEMA "+dest); err != nil {
 			return dropTableError(err, b, "ALTER TABLE "+target+" SET SCHEMA "+dest)
 		}
 		return nil
 	}
+}
+
+// isSchemaTaken reports whether CREATE SCHEMA failed because the name is
+// taken: by a schema that existed, or by one another session committed
+// while this one was creating it.
+func isSchemaTaken(err error) bool {
+	pgErr, ok := errors.AsType[*pgconn.PgError](err)
+	if !ok {
+		return false
+	}
+	return pgErr.Code == sqlstateDuplicateSchema || pgErr.Code == sqlstateUniqueViolation
+}
+
+// dropOutgoingForeignKeys drops target's foreign keys to other tables, as
+// the drop would, so the quarantined copy no longer constrains the tables
+// they reference. A foreign key from target to itself only constrains the
+// quarantined rows and moves with them.
+func dropOutgoingForeignKeys(ctx context.Context, tx pgx.Tx, target string, b Budget) error {
+	// INV: CO-9 — every catalog name and operator in this query is
+	// pg_catalog-qualified.
+	rows, err := tx.Query(ctx, `
+		SELECT c.conname::pg_catalog.text
+		FROM pg_catalog.pg_constraint c
+		WHERE c.conrelid OPERATOR(pg_catalog.=) $1::pg_catalog.regclass
+		  AND c.contype OPERATOR(pg_catalog.=) 'f'
+		  AND c.confrelid OPERATOR(pg_catalog.<>) c.conrelid
+		ORDER BY c.conname`, target)
+	if err != nil {
+		return dropTableError(err, b, "read the foreign keys of "+target)
+	}
+	names, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return dropTableError(err, b, "read the foreign keys of "+target)
+	}
+	for _, name := range names {
+		statement := "ALTER TABLE " + target + " DROP CONSTRAINT " + pgx.Identifier{name}.Sanitize()
+		if _, err := tx.Exec(ctx, statement); err != nil {
+			return dropTableError(err, b, statement)
+		}
+	}
+	return nil
+}
+
+// moveExtendedStatistics moves target's extended statistics objects into
+// dest. ALTER TABLE ... SET SCHEMA leaves them in their own schema, where
+// the drop would remove them, and where they would keep their names from a
+// table made again under the same statistics names.
+func moveExtendedStatistics(ctx context.Context, tx pgx.Tx, target, dest string, b Budget) error {
+	// INV: CO-9 — every catalog name and operator in this query is
+	// pg_catalog-qualified.
+	rows, err := tx.Query(ctx, `
+		SELECT n.nspname::pg_catalog.text, s.stxname::pg_catalog.text
+		FROM pg_catalog.pg_statistic_ext s
+		JOIN pg_catalog.pg_namespace n ON n.oid OPERATOR(pg_catalog.=) s.stxnamespace
+		WHERE s.stxrelid OPERATOR(pg_catalog.=) $1::pg_catalog.regclass
+		ORDER BY n.nspname, s.stxname`, target)
+	if err != nil {
+		return dropTableError(err, b, "read the extended statistics of "+target)
+	}
+	statistics, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (pgx.Identifier, error) {
+		var schema, name string
+		err := row.Scan(&schema, &name)
+		return pgx.Identifier{schema, name}, err
+	})
+	if err != nil {
+		return dropTableError(err, b, "read the extended statistics of "+target)
+	}
+	for _, stat := range statistics {
+		statement := "ALTER STATISTICS " + stat.Sanitize() + " SET SCHEMA " + dest
+		if _, err := tx.Exec(ctx, statement); err != nil {
+			return dropTableError(err, b, statement)
+		}
+	}
+	return nil
 }

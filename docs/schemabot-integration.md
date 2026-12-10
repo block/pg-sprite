@@ -219,13 +219,24 @@ implementation time):
   quarantine schema name the adapter chooses and records, at most 63 bytes and borne by
   no schema. It makes the drop's checks under the same lock and refuses where the drop
   would, then creates that schema and moves the table into it, keeping the table's own
-  name and the names of the indexes and owned sequences that move with it, so two
-  quarantined tables of one name never collide. Restoring is
-  `ALTER TABLE <quarantine>.<table> SET SCHEMA <schema>`. Removing it after retention is the
-  adapter's: `DROP SCHEMA <quarantine> CASCADE`, after checking that the schema holds
-  only that table. A schema that already exists is refused as
-  `quarantine-schema-exists`, so a replay that finds the table gone checks its own record
-  of the quarantine rather than quarantining again.
+  name and the names of the indexes, owned sequences, and extended statistics that move
+  with it, so two quarantined tables of one name never collide. The live schema is left
+  as the drop would leave it: the table's foreign keys to other tables are dropped in the
+  same transaction, so the tables they referenced take deletes and updates as if it were
+  gone, and a cascading delete no longer reaches the quarantined rows. The role needs
+  `CREATE` on the database; it owns the new schema, which grants nothing to other roles,
+  so they lose sight of the table until it is restored.
+  Restoring is `ALTER TABLE <quarantine>.<table> SET SCHEMA <schema>`, then adding back
+  each foreign key the reviewed definition lists with `ADD CONSTRAINT ... NOT VALID` and
+  `VALIDATE CONSTRAINT`, which reports any rows whose referenced rows were deleted
+  meanwhile. Removing it after retention is the adapter's: `DROP TABLE
+  <quarantine>.<table>`, then `DROP SCHEMA <quarantine>`, both without `CASCADE`, so an
+  object someone made on the quarantined table since refuses the cleanup rather than
+  vanishing. pg-sprite has no guarded call for either yet, so the adapter runs them under
+  its own `lock_timeout`. A schema that already exists is refused as
+  `quarantine-schema-exists`. After a `*CommitOutcomeUnknownError` or on a replay, read
+  whether `<quarantine>.<table>` exists: if it does the move landed, and if the table is
+  in neither schema it was dropped some other way.
   Store the rendered string, not the model: the model's JSON leaves out
   `IncomingForeignKeys` and `TableDependents`, so it does not render back to the same
   definition. Never render it again just before the drop, which would compare the table
