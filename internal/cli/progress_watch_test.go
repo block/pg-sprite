@@ -102,6 +102,31 @@ func TestProgressDisplayPlainPrintsOnlyChanges(t *testing.T) {
 	}, "\n")+"\n", out.String())
 }
 
+// A copy of a table with no catalog row count has no percent, so no
+// ten-percent mark ever passes: the plain form prints its line again every
+// tenth poll whose counters moved, and a poll that repeats the last line
+// does not count toward it.
+func TestProgressDisplayPlainRepeatsALineWithoutPercent(t *testing.T) {
+	var out strings.Builder
+	d := &progressDisplay{out: &out}
+	copied := func(rows uint64) progress.Snapshot {
+		return running(1, 1, progress.Detail{Operation: progress.OperationCopy, Active: true, Work: &progress.Work{RowsCopied: rows}})
+	}
+	require.NoError(t, d.show(copied(0)))
+	for i := uint64(1); i <= 21; i++ {
+		require.NoError(t, d.show(copied(i*100_000)))
+		if i == 5 {
+			require.NoError(t, d.show(copied(i*100_000)), "a repeated line is not a moved counter")
+		}
+	}
+	d.finish()
+	assert.Equal(t, strings.Join([]string{
+		"copy  0 rows",
+		"copy  1.0M rows",
+		"copy  2.0M rows",
+	}, "\n")+"\n", out.String())
+}
+
 // On a terminal every poll replaces the line in place, and finish clears
 // it so the verdict starts on a clean line.
 func TestProgressDisplayRedrawReplacesAndClears(t *testing.T) {

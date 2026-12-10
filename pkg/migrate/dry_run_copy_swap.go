@@ -6,7 +6,9 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/block/pg-sprite/pkg/checkpoint"
 	"github.com/block/pg-sprite/pkg/router"
+	"github.com/block/pg-sprite/pkg/schemachange"
 	"github.com/block/pg-sprite/pkg/statement"
 	"github.com/block/pg-sprite/pkg/verdict"
 )
@@ -96,7 +98,7 @@ func rejectOwnExecutorAcks(st statement.Statement, opts Options) (bool, error) {
 	switch st.Kind() {
 	case statement.KindRenameIndex:
 		return true, rejectIndexRenameAcks(opts)
-	case statement.KindAddEnumValue, statement.KindCreateEnumType:
+	case statement.KindAddEnumValue, statement.KindCreateEnumType, statement.KindCreateSequence:
 		return true, RejectTypeStatementAcks(st, opts)
 	case statement.KindCreateTable:
 		// Only a PARTITION OF the online create takes reaches its executor.
@@ -129,8 +131,15 @@ func rejectOwnExecutorAcks(st statement.Statement, opts Options) (bool, error) {
 // answer from read: the measure of what the stopped run already holds
 // counts the shadow and slot of the row read records, so a row that
 // finishes or is discarded after that read cannot make the preflight ask
-// a statement it forecasts as a resume for a fresh run's disk. The run
-// reads the row again under the table's lock and decides there.
+// a statement it forecasts as a resume for a fresh run's disk. Once the
+// preflight passes, it forecasts the two refusals the run makes from the
+// table's checkpoint row under its lock (see
+// [schemachange.ForecastRowRefusal]): a restart over a swap that
+// committed, and a fresh start over a done row whose retained source still
+// stands. That forecast reads the row again, terminal phases included,
+// and only under the restart or replace-done acknowledgement, where the
+// start is not a resume. The run reads the row again under the table's
+// lock and decides there.
 // The preflight writes nothing (ST-6); a resume's measure of what the
 // stopped run already holds locks the leftover shadow for its size read
 // and so waits out a concurrent DDL on it.
@@ -168,10 +177,26 @@ func AdmitCopySwapPreflight(ctx context.Context, pool *pgxpool.Pool, st statemen
 		}
 	}
 	_, err = checkCopySwap(ctx, pool, stopped, target.Schema(), target.Table(), opts.CopySwap)
-	if err == nil {
-		return verdict.Verdict{}, false, nil
+	if err != nil {
+		v, err := copySwapRunPreflightVerdict(ctx, pool, target, opts.CopySwap, err)
+		if err != nil {
+			return verdict.Verdict{}, false, err
+		}
+		return v, true, nil
 	}
-	v, err := copySwapRunPreflightVerdict(ctx, pool, target, opts.CopySwap, err)
+	store, err := checkpoint.NewStore(pool, checkpoint.Options{})
+	if err != nil {
+		return verdict.Verdict{}, false, err
+	}
+	// The run then reads the row under the table's lock and refuses a
+	// restart over a swap that committed and a fresh start over a done
+	// row whose retained source still stands; the dry run forecasts both
+	// from the same reads, unlocked.
+	rowErr := schemachange.ForecastRowRefusal(ctx, pool, store, target.Schema(), target.Table(), opts.CopySwap.runOptions(opts.logger()))
+	if schemachange.RefusalCauseOf(rowErr) == "" {
+		return verdict.Verdict{}, false, rowErr
+	}
+	v, err := copySwapRunVerdict(target, holdNone, rowErr)
 	if err != nil {
 		return verdict.Verdict{}, false, err
 	}

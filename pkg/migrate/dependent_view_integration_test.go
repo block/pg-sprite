@@ -55,8 +55,8 @@ func TestRunRefusesChangingAColumnAViewReads(t *testing.T) {
 		return schema
 	}
 
-	const recreate = "in one transaction drop those views and materialized views, run the change, and recreate them; " +
-		"recreating a materialized view runs its query to fill it again while the transaction blocks the table"
+	const recreate = "In one transaction, drop those views and materialized views, run the change, and recreate them. " +
+		"Recreating a materialized view runs its query to fill it again while the transaction blocks the table"
 	for _, tc := range []struct {
 		name      string
 		statement string
@@ -66,11 +66,11 @@ func TestRunRefusesChangingAColumnAViewReads(t *testing.T) {
 		{name: "a type change to text", statement: "ALTER TABLE %s.users ALTER COLUMN email TYPE text", help: recreate},
 		{
 			name: "a type change copy-and-swap would run", statement: "ALTER TABLE %s.users ALTER COLUMN email TYPE varchar(20)",
-			help: "add a column of the new type instead, have the application write to both and backfill it, point those views and materialized views at it and switch reads to it, then drop the old column once nothing uses it",
+			help: "Add a column of the new type instead, have the application write to both and backfill it, point those views and materialized views at it and switch reads to it, then drop the old column once nothing uses it",
 		},
 		{
 			name: "a column drop", statement: "ALTER TABLE %s.users DROP COLUMN email",
-			help: "change those views and materialized views so they no longer read the column, then re-plan the drop",
+			help: "Change those views and materialized views so they no longer read the column, then re-plan the drop",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -118,8 +118,8 @@ func TestRunRefusesChangingAColumnAViewReads(t *testing.T) {
 		v, err := migrate.Run(t.Context(), pool, parseOne(t, fmt.Sprintf("ALTER TABLE %s.users ALTER COLUMN email TYPE varchar(100)", schema)), runOptions())
 		require.NoError(t, err)
 		assert.Equal(t, verdict.OutcomeRefused, v.Outcome)
-		assert.Contains(t, v.Detail, fmt.Sprintf(`drop the views in this order: view "%[1]s"."mail_top", then materialized view "%[1]s"."Mail Report", then view "%[1]s"."active_users", and recreate them in reverse`, schema))
-		assert.Contains(t, v.Detail, "a dropped view loses its grants, comment, owner, options such as security_barrier, rules, INSTEAD OF triggers and column defaults, and a materialized view its indexes too")
+		assert.Contains(t, v.Detail, fmt.Sprintf(`Drop the views in this order: view "%[1]s"."mail_top", then materialized view "%[1]s"."Mail Report", then view "%[1]s"."active_users", and recreate them in reverse`, schema))
+		assert.Contains(t, v.Detail, "A dropped view loses its grants, comment, owner, options such as security_barrier, rules, INSTEAD OF triggers and column defaults, and a materialized view its indexes too")
 	})
 
 	for _, tc := range []struct {

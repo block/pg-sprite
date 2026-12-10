@@ -143,7 +143,7 @@ func adoptPartitionFKs(ctx context.Context, tx pgx.Tx, target indexTarget, fk re
 	// The proof reads every partition at once, so the number of statements,
 	// and of round trips, under the locks does not grow with the number of
 	// partitions.
-	columns, err := readKeyColumnsOf(ctx, tx, children, fk.spec.columns)
+	columns, err := readFKColumnsOf(ctx, tx, children, fk.spec.columns)
 	if err != nil {
 		return parentFKOutcome{}, err
 	}
@@ -152,7 +152,7 @@ func adoptPartitionFKs(ctx context.Context, tx pgx.Tx, target indexTarget, fk re
 		return parentFKOutcome{}, err
 	}
 	for _, n := range children {
-		attnums, err := columns[n.oid].fkAttnums(n)
+		attnums, err := columns[n.oid].of(n)
 		if err != nil {
 			return parentFKOutcome{}, err
 		}

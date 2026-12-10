@@ -18,7 +18,8 @@ import (
 // ErrCreatePartitionAcknowledgement means an acknowledgement was given for
 // a CREATE TABLE ... PARTITION OF, which runs only as the online create of
 // a partition: it never runs through copy-and-swap, discards nothing, and
-// has no blocking form to force. Nothing has executed.
+// has no blocking form to force. Accepting a DEFAULT partition's write
+// window is the one acknowledgement it takes. Nothing has executed.
 var ErrCreatePartitionAcknowledgement = errors.New("the acknowledgement does not apply to the online create of a partition")
 
 // gateCreatePartition is the statement-type gate for a CREATE TABLE. A bare
@@ -63,7 +64,9 @@ type createPartitionRequest struct {
 
 // AdmitCreatePartition is the dry run's forecast of the checks [Run] makes
 // of a CREATE TABLE ... PARTITION OF before it reads the parent: every
-// acknowledgement is a usage error (ErrCreatePartitionAcknowledgement), a
+// acknowledgement but accept-default-write-window is a usage error
+// (ErrCreatePartitionAcknowledgement), that one must name the parent
+// ([ErrAcceptDefaultWriteWindowMismatch]), a
 // parent the online attach does not take, such as an unqualified one, is
 // refused, and so is a copy-and-swap run stopped on a table of the new
 // partition's name, each with the verdict Run gives. On admission it
@@ -89,6 +92,13 @@ func admitCreatePartition(ctx context.Context, pool *pgxpool.Pool, st statement.
 	attach, err := statement.ParseOne(created.AttachSQL)
 	if err != nil {
 		return createPartitionRequest{}, verdict.Verdict{}, false, err
+	}
+	// The DEFAULT partition's write window is the parent's, so the
+	// acknowledgement names the parent, as it does for the online attach.
+	if opts.AcceptDefaultWriteWindow != "" {
+		if err := checkAcceptDefaultWriteWindowAck(attach, opts.AcceptDefaultWriteWindow); err != nil {
+			return createPartitionRequest{}, verdict.Verdict{}, false, err
+		}
 	}
 	req := createPartitionRequest{created: created, attach: attach}
 	if err := executor.AdmitAttachPartitionShape(created.AttachSQL); err != nil {
@@ -135,9 +145,12 @@ func admitCreatePartition(ctx context.Context, pool *pgxpool.Pool, st statement.
 // partitioned table.
 //
 // The refusals are the online attach's (onlineAttachRefusal), each decided
-// before anything is created or given to the table. Every other stop is a
-// failed verdict: what the earlier steps made stays, and running the same
-// statement again resumes.
+// before anything is created or given to the table. A parent with a
+// DEFAULT partition opens the attach's write window on it, so the create
+// is refused as the attach is (defaultWindowRefusalVerdict) unless the
+// accept-default-write-window acknowledgement names the parent. Every
+// other stop is a failed verdict: what the earlier steps made stays, and
+// running the same statement again resumes.
 func onlineCreatePartition(ctx context.Context, pool *pgxpool.Pool, st statement.Statement, opts Options, step int, logger *slog.Logger) (verdict.Verdict, error) {
 	req, v, refused, err := admitCreatePartition(ctx, pool, st, opts)
 	if err != nil {
@@ -183,15 +196,25 @@ func runOnlineCreatePartition(ctx context.Context, pool *pgxpool.Pool, st statem
 		return verdict.Verdict{}, fmt.Errorf("migrate: %w", err)
 	}
 	logger.Debug("routing a CREATE TABLE ... PARTITION OF to the online create", "table", qualified(attach), "partition", req.created.Attach.Name)
+	acceptWindow := opts.AcceptDefaultWriteWindow != ""
+	if acceptWindow {
+		auditAcceptDefaultWriteWindow(opts.audit(), attach)
+	}
 	start := time.Now()
 	rep, err := executor.CreatePartitionOnlineAsStep(ctx, opts.Connection, pool, pt, st.SQL(), executor.AttachPartitionOptions{
-		Attach:     opts.Budget.Brief,
-		Validate:   opts.Budget.Validate,
-		Index:      opts.Budget.Concurrent,
-		HolderWait: opts.retry().HolderWait,
+		Attach:                   opts.Budget.Brief,
+		Validate:                 opts.Budget.Validate,
+		Index:                    opts.Budget.Concurrent,
+		HolderWait:               opts.retry().HolderWait,
+		AcceptDefaultWriteWindow: acceptWindow,
 	}, opts.runStep(step))
 	elapsed := time.Since(start)
 	if err != nil {
+		if errors.Is(err, executor.ErrAttachPartitionDefaultWindow) {
+			v := defaultWindowRefusalVerdict(attach, err)
+			logger.Debug("online create of a partition refused", "reason", string(v.Reason), "class", string(v.Class), "elapsed", elapsed)
+			return v, nil
+		}
 		if r, refused := onlineAttachRefusal(err); refused {
 			v := admissionRefusalVerdict(attach, err, r, false)
 			logger.Debug("online create of a partition refused", "reason", string(v.Reason), "class", string(v.Class), "elapsed", elapsed)
@@ -208,6 +231,38 @@ func runOnlineCreatePartition(ctx context.Context, pool *pgxpool.Pool, st statem
 		Table:   qualified(attach),
 		Detail:  onlineCreatePartitionDetail(rep),
 	}, nil
+}
+
+// AdmitCreatePartitionCatalog is the dry run's reading of the online
+// create's refusals that depend only on the parent, for the request
+// [AdmitCreatePartition] admitted, whose ATTACH is attach, read from the
+// live catalog without the run's lock (executor.AdmitCreatePartitionParent):
+// a DEFAULT partition whose write window opts do not accept ends in the
+// run's default-write-window refusal, and a DEFAULT partition it cannot
+// prove or a bound it cannot prove in the online attach's refusal, each on
+// the parent and reporting st. The window is [DefaultWriteWindowAccepted]
+// when the create opens the DEFAULT partition's write window, which only an
+// accepted window admits. Call it once the parent is known to be
+// partitioned ([RefuseCreatePartitionParent]).
+func AdmitCreatePartitionCatalog(ctx context.Context, pool *pgxpool.Pool, st, attach statement.Statement, opts Options) (verdict.Verdict, bool, DefaultWriteWindow, error) {
+	opensWindow, err := executor.AdmitCreatePartitionParent(ctx, pool, st.SQL(), opts.AcceptDefaultWriteWindow != "")
+	if errors.Is(err, executor.ErrAttachPartitionDefaultWindow) {
+		v := defaultWindowRefusalVerdict(attach, err)
+		v.Statement = st.SQL()
+		return v, true, NoDefaultWriteWindow, nil
+	}
+	if r, refused := onlineAttachRefusal(err); refused {
+		v := admissionRefusalVerdict(attach, err, r, false)
+		v.Statement = st.SQL()
+		return v, true, NoDefaultWriteWindow, nil
+	}
+	if err != nil {
+		return verdict.Verdict{}, false, NoDefaultWriteWindow, err
+	}
+	if opensWindow {
+		return verdict.Verdict{}, false, DefaultWriteWindowAccepted, nil
+	}
+	return verdict.Verdict{}, false, NoDefaultWriteWindow, nil
 }
 
 // RefuseCreatePartitionParent refuses the CREATE TABLE ... PARTITION OF st
@@ -238,7 +293,9 @@ func onlineCreatePartitionDetail(rep executor.AttachPartitionReport) string {
 }
 
 // rejectCreatePartitionAcks refuses every acknowledgement given for the
-// online create of a partition.
+// online create of a partition but accept-default-write-window, which
+// accepts the write window the create opens on a DEFAULT partition, as the
+// online attach does.
 func rejectCreatePartitionAcks(opts Options) error {
 	switch {
 	case opts.Force != "":
