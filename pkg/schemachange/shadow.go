@@ -70,7 +70,7 @@ func (o Options) validate() error {
 	}
 	if o.LockTimeout != 0 && o.LockTimeout >= o.statementTimeout() {
 		// INV: LK-2
-		return fmt.Errorf("%w: lock timeout %s must be shorter than the statement timeout %s", ErrInvalidOptions, o.LockTimeout, o.statementTimeout())
+		return fmt.Errorf("%w: lock timeout %s must be shorter than the statement timeout %s (the default when StatementTimeout is zero); raise StatementTimeout or lower LockTimeout", ErrInvalidOptions, o.LockTimeout, o.statementTimeout())
 	}
 	return nil
 }

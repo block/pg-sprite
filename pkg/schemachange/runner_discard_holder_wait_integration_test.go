@@ -222,8 +222,8 @@ func TestRunnerDiscardTakesTheFenceOffOnceAReaderLeavesWithinTheWait(t *testing.
 // blocks. The request gives way at the discard's one-second lock timeout
 // with the server's lock-timeout error, typed as the lock budget's stop,
 // not a hang and not the lingering-holder stop, and the fence and the row
-// stand. Once the session
-// has gone, a second discard takes the fence off and deletes the row.
+// stand. Once the session has gone, a second discard takes the fence off
+// and deletes the row.
 func TestRunnerDiscardGivesWayToAHolderTheWaitDoesNotCover(t *testing.T) {
 	f := newRunnerFixture(t)
 	f.createOrders(t)

@@ -121,8 +121,11 @@ func (d Discarded) Nothing() bool {
 // server's lock_timeout error (SQLSTATE 55P03) and nothing dropped. A drop
 // whose request waits out the lock timeout, the shadow's or the fence's,
 // returns that server error beside an *executor.BudgetError on the lock,
-// whose code is budget-lock-exceeded too. Either way a second Discard
-// finishes the job once the holder is gone.
+// whose code is budget-lock-exceeded too. Any other lock wait inside the
+// discard that runs out, such as a checkpoint table read under the pool's
+// session lock_timeout, is typed the same way, and the BudgetError's
+// Budget is always RunOptions.Shadow's lock timeout. Either way a second
+// Discard finishes the job once the holder is gone.
 //
 // A slot is dropped over a replication connection, so a discard that
 // finds one refuses a shape whose privilege proof did not verify
@@ -195,13 +198,16 @@ func (r *Runner) underDiscardLock(ctx context.Context, schema, table string, dis
 // answer a native step's lock wait gets: an *executor.BudgetError on the
 // lock, whose code (executor.OutcomeCode) is budget-lock-exceeded, the code
 // the fence removal's lingering-holder stop already reports. The server's
-// error stays reachable beside it. Any other error is returned as it is.
+// error stays reachable beside it and through the BudgetError's Unwrap.
+// Any lock wait inside the discard that ran out is typed this way, and
+// Budget is always RunOptions.Shadow's lock timeout. Any other error is
+// returned as it is.
 func (r *Runner) lockBudgetStop(err error) error {
 	pgErr, ok := errors.AsType[*pgconn.PgError](err)
 	if !ok || pgErr.Code != codeLockNotAvailable {
 		return err
 	}
-	budget := &executor.BudgetError{Cause: executor.CauseLock, Budget: r.opts.Shadow.lockTimeout(), Attempts: 1}
+	budget := executor.NewBudgetError(executor.CauseLock, r.opts.Shadow.lockTimeout(), 1, pgErr)
 	return fmt.Errorf("%w: %w", err, budget)
 }
 

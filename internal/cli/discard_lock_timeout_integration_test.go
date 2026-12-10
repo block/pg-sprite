@@ -45,7 +45,8 @@ const discardReaderReleaseAfter = 2 * time.Second
 // partway (exit 1, not a refusal) with the lingering-holder error naming
 // the reader, under the lock budget's code, which the report's cause
 // names, the fence's lock never requested; the report names only the
-// shadow, and the fence and the row still stand. Once the reader has ended, a second discard finishes.
+// shadow, and the fence and the row still stand. Once the reader has
+// ended, a second discard finishes.
 func TestDiscardFenceRemovalWaitsOutsideTheQueueForItsLockTimeout(t *testing.T) {
 	f := newDiscardFixture(t, testutil.StartPostgres(t))
 	stopped := f.stopRetypeAt(t, checkpoint.PhaseVerifying, true)
