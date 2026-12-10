@@ -695,6 +695,9 @@ func (f attachPartitionFlow) prepare(ctx context.Context, parentOID uint32, m at
 		// The DEFAULT partition's proof goes last: it refuses the writes the
 		// parent routes there inside the bound until the attach commits.
 		proof, err := ensureAttachProof(ctx, f.pool, target.deflt, f.opts.Validate, f.opts.HolderWait, f.tracker, f.started)
+		if violation, ok := errors.AsType[*AttachProofViolationError](err); ok {
+			violation.Create = f.create
+		}
 		if err != nil {
 			return err
 		}
