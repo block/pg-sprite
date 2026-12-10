@@ -19,7 +19,7 @@ PINS_FILE ?= compose/supabase.yml
 # Guide whose tested versions must name each of those pins' versions.
 GUIDE_FILE ?= docs/supabase.md
 
-.PHONY: build gen-capabilities check-capabilities check-vulnerabilities check-guide-versions check-image-pins test-image-pins test test-unit test-db test-db-slow test-db-rest test-own-server test-supported-postgres test-aws-boundary load-proof load-proof-library load-proof-library-immediate load-proof-kill slot-release-proof test-slot-release-proof-issue test-lint-fix lint setup db-up db-down demos clean demo demo-seed demo-check replay replay-refresh replay-down
+.PHONY: build gen-capabilities check-capabilities check-vulnerabilities check-guide-versions check-image-pins test-image-pins test test-unit test-db test-db-slow test-db-rest test-own-server test-supported-postgres test-aws-boundary load-proof load-proof-library load-proof-library-immediate load-proof-kill slot-release-proof test-slot-release-proof-issue test-lint-fix lint setup db-up db-down demos check-demo-recordings clean demo demo-seed demo-check replay replay-refresh replay-down
 
 # The first target is make's default goal: keep build here so a bare
 # `make` builds the binary rather than rewriting a checked-in document.
@@ -230,6 +230,16 @@ demos: build db-up
 	    PSQL='$(COMPOSE) -f "$(CURDIR)/compose/compose.yml" exec -T postgres psql -U $(PG_USER) -d $(PG_DATABASE)' \
 	    node scripts/demos/record.cjs $$s && node scripts/demos/render.cjs $$s || exit 1; \
 	done
+
+# Record every scene again and fail when a committed recording no longer
+# matches what the CLI prints (CI's demo job runs it). Needs only node: it
+# renders nothing. Fix a failure with make demos and commit the result.
+check-demo-recordings: build db-up
+	status=0; for s in $(DEMO_SCENES); do \
+	  $(COMPOSE_ENV) PGS="$(CURDIR)/bin/pg-sprite" PG_DSN="$(PG_DSN_LOCAL)" \
+	    PSQL='$(COMPOSE) -f "$(CURDIR)/compose/compose.yml" exec -T postgres psql -U $(PG_USER) -d $(PG_DATABASE)' \
+	    node scripts/demos/record.cjs $$s --check || status=1; \
+	done; exit $$status
 
 clean:
 	rm -rf bin

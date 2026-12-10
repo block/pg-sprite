@@ -275,6 +275,11 @@ jobs:
           go-version-file: go.mod
       - name: Smoke-test the built binary (demo tour, check mode)
         run: make demo-check
+      # The README and docs GIFs play recorded CLI output
+      # (docs/demos/recordings); this fails when the CLI now prints
+      # something else, until the scenes are recorded again.
+      - name: Check the demo recordings match the CLI
+        run: make check-demo-recordings
 
   # AWS-boundary tests against Ministack's RDS/Aurora control plane.
   # Ministack is MIT-licensed and tokenless, so this tier runs on every
