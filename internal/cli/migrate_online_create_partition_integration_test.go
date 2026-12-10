@@ -155,6 +155,45 @@ func TestMigrateAlterDryRunRefusesAPartitionTheOnlineCreateDoesNotTake(t *testin
 	}
 }
 
+// The partition key of names uses a nondeterministic collation, so no CHECK
+// can prove a bound on it ahead of the attach. The dry run reads the parent
+// as the run does and ends in the same refusal, a capability boundary,
+// before anything is created.
+func TestMigrateAlterDryRunRefusesAPartitionWhoseBoundTheAttachCannotProve(t *testing.T) {
+	url := testutil.StartPostgres(t)
+	pool, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: url})
+	require.NoError(t, err)
+	t.Cleanup(pool.Close)
+	schema := testutil.NewSchema(t, pool)
+	_, err = pool.Exec(t.Context(), fmt.Sprintf(`
+		CREATE COLLATION %[1]s.ci (
+		    provider = icu,
+		    locale = 'und-u-ks-level2',
+		    deterministic = false
+		);
+		CREATE TABLE %[1]s.names (
+		    name text COLLATE %[1]s.ci NOT NULL
+		) PARTITION BY RANGE (name)`, schema))
+	require.NoError(t, err)
+	create := fmt.Sprintf(`CREATE TABLE %[1]s.names_a
+	    PARTITION OF %[1]s.names
+	    FOR VALUES FROM ('a') TO ('b')`, schema)
+
+	dry := newMigrateCmd(url, create)
+	dry.DryRun = true
+	forecast, err := runMigrate(t, dry)
+	require.ErrorIs(t, err, verdict.ErrRefused)
+	assert.Equal(t, verdict.ReasonUnsupportedStatement, forecast.Reason)
+	assert.Equal(t, verdict.ClassCapabilityBoundary, forecast.Class)
+
+	applied, err := runMigrate(t, newMigrateCmd(url, create))
+	require.ErrorIs(t, err, verdict.ErrRefused)
+	assert.Equal(t, applied, forecast, "the dry run refuses it as the apply does")
+	var exists bool
+	require.NoError(t, pool.QueryRow(t.Context(), `SELECT to_regclass($1) IS NOT NULL`, schema+".names_a").Scan(&exists))
+	assert.False(t, exists)
+}
+
 // Creating a partition of orders, which has a DEFAULT partition, opens the
 // online attach's write window on orders_default. Without
 // --accept-default-write-window the dry run ends in the refusal the apply
