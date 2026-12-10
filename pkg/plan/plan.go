@@ -367,8 +367,9 @@ type Statement struct {
 	// current shape (ResumeStoppedRun). Explanatory, so it is excluded from
 	// the fingerprint; the route and backend it sets are not.
 	Resumes *Resume `json:"resumes,omitempty"`
-	// AcceptsDefaultWriteWindow is true on an online-attach statement whose
-	// parent has a DEFAULT partition when the run's acknowledgement
+	// AcceptsDefaultWriteWindow is true on an online-attach or
+	// online-create-partition statement whose parent has a DEFAULT
+	// partition when the run's acknowledgement
 	// (--accept-default-write-window, Options.AcceptDefaultWriteWindow)
 	// accepts the write window the attach opens on it: from when the attach
 	// adds the DEFAULT partition's proof CHECK until the ATTACH commits, a
