@@ -175,12 +175,12 @@ const (
 	// ADD FOREIGN KEY; every partition's foreign key stays, and a rerun
 	// decides each partition again.
 	CodePartitionedForeignKeyLeafChanged Code = "partitioned-foreign-key-leaf-changed"
-	// CodePartitionedForeignKeyDeadlocked: the server cancelled the parent's
-	// step or a sub-partitioned partition's as one side of a deadlock
-	// (SQLSTATE 40P01), against a transaction that locked the referenced
-	// table or one of the step's partitions and then wrote another; the step
-	// rolled back, every partition's foreign key stays, and a rerun adopts
-	// them.
+	// CodePartitionedForeignKeyDeadlocked: the server cancelled a step of the
+	// partitioned foreign key build, a leaf's, a sub-partitioned partition's,
+	// or the parent's, as one side of a deadlock (SQLSTATE 40P01), against a
+	// transaction that locked the referenced table or one of the step's
+	// partitions and then wrote another; the step rolled back, every
+	// partition's finished foreign key stays, and a rerun resumes from them.
 	CodePartitionedForeignKeyDeadlocked Code = "partitioned-foreign-key-deadlocked"
 	// CodePartitionDetachPending: the partition tree holds a partition
 	// whose concurrent detach did not finish, so no index can be attached
@@ -200,8 +200,9 @@ const (
 	CodeAttachPartitionUnsupportedShape Code = "attach-partition-unsupported-shape"
 	// CodeAttachPartitionTable: the table the online attach attaches is not
 	// a standalone plain or partitioned table with the parent's columns, or
-	// is a partitioned one with a foreign table or an unfinished detach
-	// below it, or the parent's DEFAULT partition is not a plain or
+	// is a plain one with inheritance children, or a partitioned one with a
+	// foreign table or an unfinished detach below it, or the parent's
+	// DEFAULT partition is not a plain or
 	// partitioned table, or has a partition below it that is neither;
 	// nothing was added.
 	CodeAttachPartitionTable Code = "attach-partition-table"
@@ -438,6 +439,12 @@ const (
 	// back and nothing was created. Plan again against the catalog as it
 	// stands.
 	CodeEnumTypeCreateMismatch Code = "enum-type-create-mismatch"
+	// CodeSequenceCreateMismatch: a CREATE SEQUENCE did not create, in its
+	// own transaction, the sequence the engine proved absent with the
+	// statement's parameters and the expected owner; the attempt rolled
+	// back and nothing was created. Plan again against the catalog as it
+	// stands.
+	CodeSequenceCreateMismatch Code = "sequence-create-mismatch"
 	// CodeTableNotFound: the statement's qualified table does not exist.
 	CodeTableNotFound Code = "table-not-found"
 	// CodeDataFault: the server rejected the table's rows as the statement
@@ -583,6 +590,7 @@ func Codes() []Code {
 		CodeEnumLabelExists,
 		CodeEnumNeighborMissing,
 		CodeEnumTypeCreateMismatch,
+		CodeSequenceCreateMismatch,
 		CodeTableNotFound,
 		CodeDataFault,
 		CodeResourceExhausted,
@@ -673,6 +681,7 @@ func (c Code) Permanent() bool {
 		CodeEnumLabelExists,
 		CodeEnumNeighborMissing,
 		CodeEnumTypeCreateMismatch,
+		CodeSequenceCreateMismatch,
 		CodeTableNotFound,
 		CodeDataFault,
 		CodeResourceExhausted,
@@ -933,6 +942,8 @@ func sentinelCode(err error) Code {
 		return CodeEnumNeighborMissing
 	case errors.Is(err, ErrEnumTypeCreateMismatch):
 		return CodeEnumTypeCreateMismatch
+	case errors.Is(err, ErrSequenceCreateMismatch):
+		return CodeSequenceCreateMismatch
 	case errors.Is(err, ErrTableNotFound):
 		return CodeTableNotFound
 	case isRelationRowFault(err):

@@ -1,0 +1,223 @@
+<!doctype html>
+<!--
+  The page every step-bar demo GIF is drawn on: a heading, a numbered step
+  bar, and a terminal window that plays one recording from
+  docs/demos/recordings. scripts/demos/render.cjs loads it, calls
+  setRecording with a recording, then renderFrame(t) for each frame time.
+  The layout follows SchemaBot's CLI demo GIFs.
+-->
+<html>
+<head>
+<meta charset="utf-8">
+<script src="terminal-theme.js"></script>
+<style>
+  * { box-sizing: border-box; }
+  html, body { margin: 0; }
+  body {
+    width: 1200px; height: 880px; overflow: hidden;
+    background: var(--page); color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
+    padding: 28px 36px;
+    display: flex; flex-direction: column; gap: 18px;
+  }
+  header { display: flex; align-items: flex-end; justify-content: space-between; }
+  h1 { margin: 0; font-size: 28px; font-weight: 650; color: var(--text); }
+  .subtitle { margin-top: 6px; font-size: 15px; color: var(--muted); }
+  .badge {
+    font-size: 13px; color: var(--accent); border: 1px solid var(--border);
+    background: var(--panel); border-radius: 999px; padding: 6px 12px;
+  }
+  .steps { display: flex; gap: 10px; }
+  .step {
+    flex: 1; display: flex; align-items: center; gap: 10px;
+    padding: 10px 12px; border-radius: 10px; border: 1px solid var(--border);
+    background: var(--panel); color: var(--muted); font-size: 15px;
+  }
+  .number {
+    width: 26px; height: 26px; border-radius: 50%; flex: none;
+    display: grid; place-items: center; font-size: 13px; font-weight: 700;
+    border: 1px solid var(--border); color: var(--muted);
+  }
+  .step.active { background: var(--selection); border-color: var(--accent); color: var(--text); }
+  .step.active .number { background: var(--accent); border-color: var(--accent); color: var(--page); }
+  .step.done { color: var(--text); }
+  .step.done .number { background: var(--ok); border-color: var(--ok); color: var(--page); }
+  .window {
+    flex: 1; min-height: 0; display: flex; flex-direction: column;
+    border: 1px solid var(--border); border-radius: 12px; overflow: hidden;
+    background: var(--background);
+  }
+  .bar {
+    height: 40px; flex: none; display: flex; align-items: center; gap: 8px;
+    padding: 0 14px; background: var(--panel); border-bottom: 1px solid var(--border);
+  }
+  .dot { width: 12px; height: 12px; border-radius: 50%; }
+  .bar .title { margin-left: 10px; font-size: 13px; color: var(--muted); }
+  .viewport {
+    flex: 1; min-height: 0; overflow: hidden; padding: 14px 18px;
+    display: flex; flex-direction: column; justify-content: flex-start;
+  }
+  pre {
+    margin: 0; color: var(--foreground); white-space: pre;
+    font: 14px/18px "JetBrains Mono", "SF Mono", Menlo, Consolas, monospace;
+  }
+  .prompt { color: var(--ok); }
+  .cursor { background: var(--foreground); color: var(--background); }
+  footer { display: flex; justify-content: space-between; gap: 24px; font-size: 14px; }
+  .caption { color: var(--text); }
+  .note { color: var(--muted); flex: none; }
+</style>
+</head>
+<body>
+  <header>
+    <div>
+      <h1 id="title"></h1>
+      <div class="subtitle" id="subtitle"></div>
+    </div>
+    <div class="badge" id="badge"></div>
+  </header>
+  <div class="steps" id="steps"></div>
+  <div class="window">
+    <div class="bar">
+      <span class="dot" style="background:#ff5f57"></span>
+      <span class="dot" style="background:#febc2e"></span>
+      <span class="dot" style="background:#28c840"></span>
+      <span class="title">~/app</span>
+    </div>
+    <div class="viewport" id="viewport"><pre id="screen"></pre></div>
+  </div>
+  <footer>
+    <span class="caption" id="caption"></span>
+    <span class="note">Recorded output from a disposable demo database, psql run in its container · pauses shortened</span>
+  </footer>
+<script>
+  const theme = window.terminalTheme;
+  const PROMPT = '~/app $ ';
+  const TYPE_RATE = 40;      // characters per second
+  const TYPE_MAX = 2.5;      // seconds; long commands type faster
+  const ENTER_PAUSE = 0.4;   // seconds between typing and output
+  const LINE_RATE = 60;      // output lines per second
+  const FINAL_HOLD = 3;      // seconds every step shows green at the end
+
+  let recording = null;
+  let timeline = [];
+
+  function escapeHTML(text) {
+    return text.replace(/[&<>]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' })[c]);
+  }
+
+  // The 256-color palette: the sixteen theme colors, a 6x6x6 cube, then grays.
+  function color256(n) {
+    if (n < 8) return theme.ansi[30 + n];
+    if (n < 16) return theme.ansi[90 + n - 8];
+    if (n < 232) {
+      const i = n - 16;
+      const level = (v) => (v === 0 ? 0 : 55 + v * 40);
+      return `rgb(${level(Math.floor(i / 36))},${level(Math.floor(i / 6) % 6)},${level(i % 6)})`;
+    }
+    const gray = 8 + (n - 232) * 10;
+    return `rgb(${gray},${gray},${gray})`;
+  }
+
+  // Turn text with ANSI SGR escapes into HTML spans. Other escapes are dropped.
+  function ansiToHTML(text) {
+    let state = { bold: false, dim: false, italic: false, underline: false, fg: null };
+    let html = '';
+    const parts = text.split(/(\x1b\[[0-9;]*[A-Za-z])/);
+    for (const part of parts) {
+      const m = part.match(/^\x1b\[([0-9;]*)([A-Za-z])$/);
+      if (!m) {
+        if (!part) continue;
+        const style = [];
+        if (state.fg) style.push('color:' + state.fg);
+        if (state.bold) style.push('font-weight:700');
+        if (state.dim) style.push('opacity:0.7');
+        if (state.italic) style.push('font-style:italic');
+        if (state.underline) style.push('text-decoration:underline');
+        html += style.length ? `<span style="${style.join(';')}">${escapeHTML(part)}</span>` : escapeHTML(part);
+        continue;
+      }
+      if (m[2] !== 'm') continue;
+      const codes = m[1] === '' ? [0] : m[1].split(';').map(Number);
+      for (let i = 0; i < codes.length; i++) {
+        const c = codes[i];
+        if (c === 0) state = { bold: false, dim: false, italic: false, underline: false, fg: null };
+        else if (c === 1) state.bold = true;
+        else if (c === 2) state.dim = true;
+        else if (c === 3) state.italic = true;
+        else if (c === 4) state.underline = true;
+        else if (c === 22) { state.bold = false; state.dim = false; }
+        else if (c === 23) state.italic = false;
+        else if (c === 24) state.underline = false;
+        else if (c === 39) state.fg = null;
+        else if (theme.ansi[c]) state.fg = theme.ansi[c];
+        else if (c === 38 && codes[i + 1] === 5) { state.fg = color256(codes[i + 2]); i += 2; }
+        else if (c === 38 && codes[i + 1] === 2) { state.fg = `rgb(${codes[i + 2]},${codes[i + 3]},${codes[i + 4]})`; i += 4; }
+        else if (c === 48 && codes[i + 1] === 5) i += 2;
+        else if (c === 48 && codes[i + 1] === 2) i += 4;
+      }
+    }
+    return html;
+  }
+
+  function clamp(v, lo, hi) { return Math.min(hi, Math.max(lo, v)); }
+
+  window.setRecording = (rec) => {
+    recording = rec;
+    document.getElementById('title').textContent = rec.title;
+    document.getElementById('subtitle').textContent = rec.subtitle || '';
+    const badge = document.getElementById('badge');
+    badge.textContent = rec.badge || '';
+    badge.style.display = rec.badge ? '' : 'none';
+    document.getElementById('steps').innerHTML = rec.steps
+      .map((s, i) => `<div class="step"><span class="number">${i + 1}</span>${escapeHTML(s.label)}</div>`)
+      .join('');
+    let start = 0;
+    timeline = rec.steps.map((step) => {
+      const lines = step.output === '' ? [] : step.output.split('\n');
+      const typing = Math.min(TYPE_MAX, step.command.length / TYPE_RATE);
+      const reveal = lines.length / LINE_RATE;
+      const hold = clamp(1.5 + 0.12 * lines.length, 2.5, 6);
+      const entry = { step, lines, start, typing, reveal, end: start + typing + ENTER_PAUSE + reveal + hold };
+      start = entry.end;
+      return entry;
+    });
+    return start + FINAL_HOLD;
+  };
+
+  window.renderFrame = (t) => {
+    const last = timeline.length - 1;
+    let index = timeline.findIndex((e) => t < e.end);
+    const finished = index === -1;
+    if (finished) index = last;
+    const entry = timeline[index];
+    document.querySelectorAll('.step').forEach((el, i) => {
+      el.classList.toggle('done', finished || i < index);
+      el.classList.toggle('active', !finished && i === index);
+    });
+    document.getElementById('caption').textContent = entry.step.caption;
+
+    const local = finished ? Infinity : t - entry.start;
+    const command = entry.step.command;
+    const typed = Math.min(command.length, Math.floor((local / entry.typing) * command.length));
+    let html = `<span class="prompt">${escapeHTML(PROMPT)}</span>` + escapeHTML(command.slice(0, typed));
+    const outputAt = entry.typing + ENTER_PAUSE;
+    if (local < outputAt) {
+      html += '<span class="cursor"> </span>';
+    } else {
+      const shown = Math.min(entry.lines.length, Math.floor((local - outputAt) * LINE_RATE) + 1);
+      if (shown > 0) html += '\n' + entry.lines.slice(0, shown).map(ansiToHTML).join('\n');
+    }
+    const screen = document.getElementById('screen');
+    screen.innerHTML = html;
+    // Keep the newest lines in view, as a terminal scrolls.
+    const viewport = document.getElementById('viewport');
+    const overflow = screen.offsetHeight - (viewport.clientHeight - 28);
+    screen.style.marginTop = overflow > 0 ? -overflow + 'px' : '0';
+    // What this frame shows: the step, whether every step is done, and the
+    // terminal text. The renderer merges frames whose key is unchanged.
+    return JSON.stringify([index, finished, html]);
+  };
+</script>
+</body>
+</html>

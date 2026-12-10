@@ -179,8 +179,11 @@ The same proof runs on the table lock's dedicated connection before the lock is 
 The session-, transaction- and statement-mode PgBouncer results are tested against a real
 PgBouncer ([testing.md](testing.md)). Both refusals name the same remedy: connect through a
 direct or session-mode endpoint. A PgBouncer that refuses one of the startup parameters
-pg-sprite sends is refused with `ErrStartupParameterRefused`, which names the parameter
-and the `ignore_startup_parameters` entries a session-mode PgBouncer needs.
+pg-sprite sets again once connected (its timeouts and output format) is retried without
+it, so a session-mode PgBouncer needs no `ignore_startup_parameters` entries, and a
+transaction-mode or statement-mode one still meets the refusals above. A refusal of a
+parameter pg-sprite sends only at login is reported as `ErrStartupParameterRefused`, which
+names the parameter to list in `ignore_startup_parameters` or remove from the URL.
 
 ## How to connect
 

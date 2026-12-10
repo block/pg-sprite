@@ -328,23 +328,23 @@ func TestNativeLockedTables(t *testing.T) {
 		sql  string
 		want []lockedTable
 	}{
-		{sql: "ALTER TABLE t ADD COLUMN c int", want: []lockedTable{{"s", "t", true, readWrite}}},
-		{sql: "ALTER TABLE ONLY t ALTER COLUMN c SET DEFAULT 0", want: []lockedTable{{"s", "t", false, readWrite}}},
+		{sql: "ALTER TABLE t ADD COLUMN c int", want: []lockedTable{{"s", "t", true, readWrite, nil}}},
+		{sql: "ALTER TABLE ONLY t ALTER COLUMN c SET DEFAULT 0", want: []lockedTable{{"s", "t", false, readWrite, nil}}},
 		{sql: "ALTER TABLE t VALIDATE CONSTRAINT c"},
-		{sql: "ALTER TABLE t VALIDATE CONSTRAINT c, ADD COLUMN d int", want: []lockedTable{{"s", "t", true, readWrite}}},
+		{sql: "ALTER TABLE t VALIDATE CONSTRAINT c, ADD COLUMN d int", want: []lockedTable{{"s", "t", true, readWrite, nil}}},
 		{
 			sql:  "ALTER TABLE t ADD CONSTRAINT fk FOREIGN KEY (u) REFERENCES app.users (id) NOT VALID",
-			want: []lockedTable{{"s", "t", true, write}, {"app", "users", true, write}},
+			want: []lockedTable{{"s", "t", true, write, nil}, {"app", "users", true, write, nil}},
 		},
 		{
 			sql:  "ALTER TABLE t ADD COLUMN u int REFERENCES users (id)",
-			want: []lockedTable{{"s", "t", true, readWrite}, {"s", "users", true, write}},
+			want: []lockedTable{{"s", "t", true, readWrite, nil}, {"s", "users", true, write, nil}},
 		},
 		{
 			sql:  "ALTER TABLE t ADD CONSTRAINT fk FOREIGN KEY (p) REFERENCES t (id) NOT VALID",
-			want: []lockedTable{{"s", "t", true, write}},
+			want: []lockedTable{{"s", "t", true, write, nil}},
 		},
-		{sql: "DROP TABLE t", want: []lockedTable{{"s", "t", true, readWrite}}},
+		{sql: "DROP TABLE t", want: []lockedTable{{"s", "t", true, readWrite, nil}}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.sql, func(t *testing.T) {

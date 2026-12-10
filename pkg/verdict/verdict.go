@@ -582,6 +582,17 @@ const (
 	// statement again once the lock is released can prove the add runs in
 	// place, so the refusal is environmental rather than a missing backend.
 	CauseAddColumnProbeLocked Cause = "add-column-probe-locked"
+	// CauseIndexNotFound: under ReasonIndexStatement, the one index a DROP
+	// INDEX names resolves to no relation on the session search_path. The
+	// refusal carries no safer idiom, since there is no index to drop
+	// concurrently; a drop whose outcome was unknown may already have
+	// committed.
+	CauseIndexNotFound Cause = "index-not-found"
+	// CauseRelationNotAnIndex: under ReasonIndexStatement, the one index a
+	// DROP INDEX names resolves to a relation that is not an index, such as
+	// a table. The refusal carries no safer idiom: the name is wrong, and no
+	// form of DROP INDEX drops that relation.
+	CauseRelationNotAnIndex Cause = "relation-not-an-index"
 )
 
 // Verdict is the structured outcome of one migrate invocation.

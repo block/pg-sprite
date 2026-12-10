@@ -5,12 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"testing"
-	"time"
 
-	"github.com/jackc/pgx/v5"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/block/pg-sprite/internal/testutil"
 	"github.com/block/pg-sprite/pkg/dbconn"
 	"github.com/block/pg-sprite/pkg/executor"
 	"github.com/block/pg-sprite/pkg/migrate"
@@ -224,43 +223,43 @@ func TestRunStopsTheUnfinishedIndexDropWhileAPartitionIndexIsBuilding(t *testing
 	opts := unfinishedDropOptions(url)
 	opts.AllowDestructive = schema + ".events"
 
-	// A snapshot held open keeps the concurrent build in its wait phase.
-	holder, err := pool.BeginTx(t.Context(), pgx.TxOptions{IsoLevel: pgx.RepeatableRead})
-	require.NoError(t, err)
-	var one int
-	require.NoError(t, holder.QueryRow(t.Context(), `SELECT 1`).Scan(&one))
-	released := false
-	release := func() {
-		if !released {
-			released = true
-			require.NoError(t, holder.Rollback(context.WithoutCancel(t.Context())))
-		}
-	}
-	t.Cleanup(release)
-	manual, err := pgx.Connect(t.Context(), url)
-	require.NoError(t, err)
-	t.Cleanup(func() { assert.NoError(t, manual.Close(context.WithoutCancel(t.Context()))) })
-	manualDone := make(chan error, 1)
-	go func() {
-		_, buildErr := manual.Exec(t.Context(), fmt.Sprintf(
-			`CREATE UNIQUE INDEX CONCURRENTLY events_us_region_ref_key ON %s.events_us (region, ref)`, schema))
-		manualDone <- buildErr
-	}()
-	const buildStartDeadline = 30 * time.Second
-	require.Eventually(t, func() bool {
-		var started bool
-		err := pool.QueryRow(t.Context(),
-			`SELECT EXISTS (SELECT 1 FROM pg_indexes WHERE schemaname = $1 AND indexname = 'events_us_region_ref_key')`,
-			schema).Scan(&started)
-		return err == nil && started
-	}, buildStartDeadline, 20*time.Millisecond, "the manual build must reach its catalog entry")
+	build := testutil.HoldIndexBuild(t, pool, url, fmt.Sprintf(`
+		CREATE UNIQUE INDEX CONCURRENTLY events_us_region_ref_key
+		    ON %s.events_us (region, ref)`, schema))
 
 	v, err := migrate.Run(t.Context(), pool, parseOne(t, fmt.Sprintf("DROP INDEX %s.events_region_ref_key", schema)), opts)
 
+	invalid, ok := errors.AsType[*executor.InvalidIndexError](err)
+	require.True(t, ok, "want an InvalidIndexError, got %v", err)
 	require.ErrorIs(t, err, executor.ErrInvalidIndexBuildInFlight)
+	assert.Equal(t, build.PID, invalid.BuilderPID)
 	assert.Equal(t, verdict.OutcomeFailed, v.Outcome)
 	assert.Equal(t, string(executor.CodeInvalidIndexBuildInFlight), v.Code)
 	assert.True(t, indexExists(t, pool, schema, "events_region_ref_key"), "nothing was dropped")
-	release()
-	require.NoError(t, <-manualDone)
+	build.Finish(t)
+}
+
+// A build that attaches the last partition's index after Run admitted the
+// drop and read the index's definition turns the index valid: it is no
+// longer an unfinished build's leftover. The drop reads it again under the
+// table's lock, so Run stops with code dropped-index-drift and the now
+// complete index stands.
+func TestRunStopsTheUnfinishedPartitionedIndexDropOfAnIndexThatTurnedValid(t *testing.T) {
+	stopsTheDropOfAnIndexThatTurnedValid(t, alterDrop)
+}
+
+// A partition's index attached under the leftover that becomes that
+// partition's replica identity after Run admitted the drop would go with the
+// leftover. The drop reads the identity again under the table's lock, and
+// Run refuses it as a capability boundary, with nothing dropped.
+func TestRunRefusesTheUnfinishedPartitionedIndexDropOfAReplicaIdentityIndex(t *testing.T) {
+	refusesTheDropOfAReplicaIdentityIndex(t, alterDrop)
+}
+
+// An ACCESS SHARE holder that never commits keeps the drop's ACCESS
+// EXCLUSIVE request waiting past the brief lock budget: Run refuses with
+// the lock-budget cause, nothing is dropped, and the table's advisory lock
+// is left free.
+func TestRunRefusesTheUnfinishedPartitionedIndexDropWhenTheTableLockIsNotGranted(t *testing.T) {
+	refusesTheDropWhenTheTableLockIsNotGranted(t, alterDrop)
 }

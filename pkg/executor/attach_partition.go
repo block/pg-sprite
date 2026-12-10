@@ -258,7 +258,7 @@ func attachPartitionOnline(ctx context.Context, pool *pgxpool.Pool, t attachPart
 		if err != nil {
 			return err
 		}
-		fkTables, err = attachForeignKeyLockedTables(ctx, q, facts.parentFKs, t.parentOID)
+		fkTables, err = attachForeignKeyLockedTables(ctx, q, facts.parentFKs, t.parentOID, facts.indexes.serverMajor)
 		return err
 	})
 	if err != nil {
@@ -450,8 +450,11 @@ func (t attachPartitionTarget) lockedWithPartitions(p attachProof) bool {
 
 // requireAttachProofTree refuses, under the ATTACH's locks, a proof's tree
 // grown since the run resolved it into one the run would have refused: the
-// DEFAULT partition's by requireAttachDefaultTree, and a partitioned table
-// being attached by requireAttachTableTree.
+// DEFAULT partition's by requireAttachDefaultTree, a partitioned table being
+// attached by requireAttachTableTree, and a plain one by
+// requireNoInheritanceChildren. The ACCESS EXCLUSIVE lock already held on
+// the table keeps a new inheritance child out, since adding one locks the
+// parent too.
 func requireAttachProofTree(ctx context.Context, tx pgx.Tx, t attachPartitionTarget, p attachProof) error {
 	switch {
 	case p.kind == attachProofDefault:
@@ -459,7 +462,7 @@ func requireAttachProofTree(ctx context.Context, tx pgx.Tx, t attachPartitionTar
 	case t.partitioned:
 		return requireAttachTableTree(ctx, tx, p.tableOID, p.qualified())
 	}
-	return nil
+	return requireNoInheritanceChildren(ctx, tx, p.tableOID, p.qualified())
 }
 
 // lockOnly locks one table, not its partitions, in mode.

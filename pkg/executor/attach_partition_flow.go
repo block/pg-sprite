@@ -34,7 +34,8 @@ var (
 	// ErrAttachPartitionTable is returned when the table the statement
 	// attaches does not exist, is neither a plain nor a partitioned table,
 	// has a foreign table or an unfinished detach below it, is already a
-	// partition or inheritance child of another table, or does not have the
+	// partition or inheritance child of another table, is a plain table
+	// that other tables inherit from, or does not have the
 	// parent's columns by name, type, and collation; or when the parent's
 	// DEFAULT partition, or a partition below it, is neither a plain nor a
 	// partitioned table, whose rows the flow cannot prove online. Every one
@@ -70,8 +71,9 @@ type AttachPartitionOptions struct {
 	// the drop of a proof, and the ATTACH. The index step's ADD CONSTRAINT
 	// ... USING INDEX, which takes ACCESS EXCLUSIVE on the table, and the
 	// foreign key step's ADD ... NOT VALID, which takes SHARE ROW EXCLUSIVE
-	// on the table and the referenced table, do not wait outside the queue:
-	// each requests its lock at once, under the pool's lock_timeout.
+	// on the table and the referenced table, and, for a partitioned
+	// referenced table, on every partition of it, do not wait outside the
+	// queue: each requests its lock at once, under the pool's lock_timeout.
 	HolderWait time.Duration
 	// AcceptDefaultWriteWindow accepts the write window the DEFAULT
 	// partition's proof opens (see ErrAttachPartitionDefaultWindow). The
@@ -174,7 +176,8 @@ type AttachPartitionReport struct {
 //
 //  1. resolves the parent, the table, and the parent's DEFAULT partition,
 //     and refuses a table that is not a standalone plain or partitioned
-//     table with the parent's columns, a partitioned one with a foreign
+//     table with the parent's columns, a plain one with inheritance
+//     children, a partitioned one with a foreign
 //     table or an unfinished detach below it, or a DEFAULT partition that
 //     is not a plain or partitioned table, or has a partition below it
 //     that is neither
@@ -405,26 +408,44 @@ func (f attachPartitionFlow) readMembership(ctx context.Context, table attachTab
 }
 
 // refusePrepare returns the attach's refusal of a table it would prepare: one
-// that is already a partition or inheritance child of another table, a
-// partitioned one whose tree requireAttachTableTree refuses, and a DEFAULT
-// partition whose write window the caller did not accept. It is the
-// last refusal before the attach gives the table anything.
+// that is already a partition or inheritance child of another table, a plain
+// one with inheritance children, a partitioned one whose tree
+// requireAttachTableTree refuses or that a unique
+// index or key of the parent cannot be built on (requireAttachUniqueKeys),
+// and a DEFAULT partition whose write window the caller did not accept. It
+// is the last refusal before the attach gives the table anything.
 func (f attachPartitionFlow) refusePrepare(ctx context.Context, m attachMembership, table attachTable, target attachPartitionTarget) error {
 	if m.isPartition || len(m.parents) > 0 {
 		return fmt.Errorf("%w: %s is a partition or inheritance child of table %v", ErrAttachPartitionTable, table.qualified(), m.parents)
 	}
 	if table.partitioned {
 		err := briefTx{pool: f.pool}.read(ctx, "inspect the partitions of "+table.qualified(), func(ctx context.Context, q querier) error {
-			return requireAttachTableTree(ctx, q, table.oid, table.qualified())
+			if err := requireAttachTableTree(ctx, q, table.oid, table.qualified()); err != nil {
+				return err
+			}
+			return requireAttachUniqueKeys(ctx, q, target.parentOID, table)
 		})
 		if err != nil {
 			return err
 		}
+	} else if err := f.refuseInheritanceParent(ctx, table); err != nil {
+		return err
 	}
 	if target.hasDefault() {
 		return f.refuseDefaultWindow(target.deflt.qualified())
 	}
 	return nil
+}
+
+// refuseInheritanceParent refuses a plain table that other tables inherit
+// from (requireNoInheritanceChildren), before the run gives it anything. A
+// partitioned table's pg_inherits children are its partitions, which the
+// attach takes along, so the caller asks this only of a plain table. The
+// attach asks again under its locks, for a child added since.
+func (f attachPartitionFlow) refuseInheritanceParent(ctx context.Context, table attachTable) error {
+	return briefTx{pool: f.pool}.read(ctx, "read the inheritance children of "+table.qualified(), func(ctx context.Context, q querier) error {
+		return requireNoInheritanceChildren(ctx, q, table.oid, table.qualified())
+	})
 }
 
 // refuseDefaultWindow refuses the DEFAULT partition named deflt unless the
@@ -682,6 +703,9 @@ func (f attachPartitionFlow) prepare(ctx context.Context, parentOID uint32, m at
 		// The DEFAULT partition's proof goes last: it refuses the writes the
 		// parent routes there inside the bound until the attach commits.
 		proof, err := ensureAttachProof(ctx, f.pool, target.deflt, f.opts.Validate, f.opts.HolderWait, f.tracker, f.started)
+		if violation, ok := errors.AsType[*AttachProofViolationError](err); ok {
+			violation.Create = f.create
+		}
 		if err != nil {
 			return err
 		}

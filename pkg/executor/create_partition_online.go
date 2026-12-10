@@ -46,8 +46,10 @@ const (
 //
 //  1. creates the table, when it does not exist, as CREATE TABLE name (LIKE
 //     parent ...) with the parent's columns, their defaults, generation
-//     expressions, storage, and compression, and its CHECK constraints; the
-//     table holds no rows, so the CHECKs it is given are validated at once.
+//     expressions, storage, and compression, and its CHECK constraints, in
+//     the tablespace and with the table access method the parent records
+//     for its partitions, as PARTITION OF places it; the table holds no
+//     rows, so the CHECKs it is given are validated at once.
 //     Identity is not copied: a table of its own would draw on a sequence of
 //     its own, and the attach gives the column the parent's identity on the
 //     servers whose partitions carry it;
@@ -61,12 +63,14 @@ const (
 // holds rows, and a partitioned table of that name, are refused with
 // ErrAttachPartitionTable, before anything is changed: the plain statement
 // creates a new, empty plain partition, and would fail on a name already
-// taken. The table must still be empty and plain when the ATTACH takes its
-// lock, so rows a writer adds before then are refused the same way. A
-// resume takes any empty standalone plain table of that name whose columns
-// match the parent's by name, type, and collation, not only one a stopped
-// run made: one created by hand with other defaults, storage, or column
-// order is attached as it is.
+// taken. So is one that other tables inherit from, whose children's rows
+// the emptiness check of the table alone does not see. The table must still
+// be empty and plain when the ATTACH takes its lock, so rows a writer adds
+// before then are refused the same way. A resume takes any empty standalone
+// plain table of that name whose columns match the parent's by name, type,
+// and collation, not only one a stopped run made: one created by hand with
+// other defaults, storage, or column order, or in another tablespace or with
+// another access method, is attached as it is, where it is.
 //
 // The refusals that depend only on the parent, a parent that is not a
 // partitioned table, a DEFAULT partition whose rows the exclusion proof cannot
@@ -112,7 +116,7 @@ func (f attachPartitionFlow) createTable(ctx context.Context) error {
 	if schema == "" {
 		schema = f.attach.ParentSchema
 	}
-	if err := f.refuseParent(ctx, schema); err != nil {
+	if _, err := f.refuseParent(ctx, schema); err != nil {
 		return err
 	}
 	table := pgx.Identifier{schema, f.attach.Name}.Sanitize()
@@ -125,7 +129,12 @@ func (f attachPartitionFlow) createTable(ctx context.Context) error {
 		if ok {
 			return refuseTableWithRows(ctx, tx, found)
 		}
-		create := createPartitionTableSQL(table, pgx.Identifier{f.attach.ParentSchema, f.attach.Parent}.Sanitize())
+		parent := pgx.Identifier{f.attach.ParentSchema, f.attach.Parent}.Sanitize()
+		var tablespace, accessMethod string
+		if err := tx.QueryRow(ctx, parentPlacementSQL, parent).Scan(&tablespace, &accessMethod); err != nil {
+			return fmt.Errorf("read the tablespace and access method of %s: %w", parent, err)
+		}
+		create := createPartitionTableSQL(table, parent, tablespace, accessMethod)
 		f.started(progress.OperationBrief, create)
 		if _, err := tx.Exec(ctx, create); err != nil {
 			return fmt.Errorf("create the table %s: %w", table, err)
@@ -203,17 +212,22 @@ func requireNoRows(ctx context.Context, q querier, schema, name string) error {
 // a DEFAULT partition whose rows the exclusion proof cannot prove or whose
 // write window the caller did not accept, and a bound the attach cannot
 // prove. Each would otherwise stop the run after the create, and leave an
-// empty table under the name for the operator to drop. A table already under
-// the name is left to the attach, which refuses the same way, and finds a
-// table a finished run attached.
-func (f attachPartitionFlow) refuseParent(ctx context.Context, schema string) error {
+// empty table under the name for the operator to drop. A table under the
+// name that is already a partition is left to the attach, which finds a
+// table a finished run attached, or refuses one of another parent. A
+// standalone table under the name, which a stopped run leaves and its rerun
+// attaches, is read like a table still to create, so the dry run of a resume
+// reports the window the attach opens. opensWindow reports a DEFAULT
+// partition whose write window the caller accepted, which the attach will
+// open; it is false when a partition already stands under the name.
+func (f attachPartitionFlow) refuseParent(ctx context.Context, schema string) (opensWindow bool, err error) {
 	var parentOID uint32
-	err := briefTx{pool: f.pool}.run(ctx, "resolve the parent of the partition", f.searchPath, false, func(ctx context.Context, tx pgx.Tx) error {
-		_, exists, err := relationByName(ctx, tx, schema, f.attach.Name)
+	err = briefTx{pool: f.pool}.run(ctx, "resolve the parent of the partition", f.searchPath, false, func(ctx context.Context, tx pgx.Tx) error {
+		found, exists, err := relationByName(ctx, tx, schema, f.attach.Name)
 		if err != nil {
 			return err
 		}
-		if exists {
+		if exists && found.isPartition {
 			return nil
 		}
 		parent, err := f.resolveParent(ctx, tx)
@@ -226,25 +240,94 @@ func (f attachPartitionFlow) refuseParent(ctx context.Context, schema string) er
 			return err
 		}
 		if deflt.oid != 0 {
+			opensWindow = true
 			return f.refuseDefaultWindow(qualifiedName(deflt.schema, deflt.name))
 		}
 		return nil
 	})
 	if err != nil {
-		return err
+		return false, err
 	}
-	// No parent was read: the table already exists.
+	// No parent was read: a partition already stands under the name.
 	if parentOID == 0 {
-		return nil
+		return false, nil
 	}
-	_, _, err = deriveAttachBoundCheck(ctx, briefTx{pool: f.pool}, parentOID, f.attach.Bound)
-	return err
+	if _, _, err = deriveAttachBoundCheck(ctx, briefTx{pool: f.pool}, parentOID, f.attach.Bound); err != nil {
+		return false, err
+	}
+	return opensWindow, nil
 }
+
+// AdmitCreatePartitionParent is the dry run's reading of the online create
+// of a partition's refusals that depend only on the parent, for a bare
+// CREATE TABLE schema.name PARTITION OF schema.parent FOR VALUES ..., read
+// from the live catalog on pool without the parent's lock: the checks the
+// run makes before it creates the table, in its order. A parent that is not
+// a partitioned table is ErrNotPartitionedTable, a DEFAULT partition whose
+// rows the exclusion proof cannot prove is ErrAttachPartitionTable, one
+// whose write window acceptDefaultWindow does not accept is
+// ErrAttachPartitionDefaultWindow, and a bound the attach cannot prove
+// carries CodeAttachPartitionBoundUnprovable. A partition already under the
+// name is admitted, as the run leaves it to the attach; a standalone table
+// under the name, a stopped run's, is read like a table still to create.
+// opensWindow reports
+// that the run will open the DEFAULT partition's write window, which only
+// an accepted window admits.
+func AdmitCreatePartitionParent(ctx context.Context, pool *pgxpool.Pool, sql string, acceptDefaultWindow bool) (opensWindow bool, err error) {
+	created, ok, err := statement.CreatedPartition(sql)
+	if errors.Is(err, statement.ErrCreatePartitionShape) {
+		return false, fmt.Errorf("%w: %w", ErrAttachPartitionUnsupportedShape, err)
+	}
+	if err != nil {
+		return false, err
+	}
+	if !ok {
+		return false, fmt.Errorf("%w: %w: not a single CREATE TABLE ... PARTITION OF",
+			ErrAttachPartitionUnsupportedShape, statement.ErrCreatePartitionShape)
+	}
+	attach, err := admitAttachPartitionShape(created.AttachSQL)
+	if err != nil {
+		return false, err
+	}
+	f := attachPartitionFlow{
+		pool:       pool,
+		attach:     attach,
+		create:     true,
+		searchPath: AttemptSearchPath(attach.ParentSchema, nil),
+		opts:       AttachPartitionOptions{AcceptDefaultWriteWindow: acceptDefaultWindow},
+	}
+	schema := attach.Schema
+	if schema == "" {
+		schema = attach.ParentSchema
+	}
+	return f.refuseParent(ctx, schema)
+}
+
+// parentPlacementSQL reads the tablespace and table access method a
+// partitioned parent records for the partitions created under it, each
+// empty when it records none. Only PostgreSQL 17 and later record an access
+// method on a partitioned table.
+const parentPlacementSQL = `
+SELECT COALESCE(t.spcname, ''), COALESCE(a.amname, '')
+  FROM pg_catalog.pg_class c
+  LEFT JOIN pg_catalog.pg_tablespace t ON t.oid = c.reltablespace
+  LEFT JOIN pg_catalog.pg_am a ON a.oid = c.relam
+ WHERE c.oid = $1::pg_catalog.regclass`
 
 // createPartitionTableSQL creates table standalone with parent's columns:
 // what CREATE TABLE ... PARTITION OF gives a partition before it attaches
-// it, less the identity, which the attach gives.
-func createPartitionTableSQL(table, parent string) string {
-	return "CREATE TABLE " + table + " (LIKE " + parent +
+// it, less the identity, which the attach gives. The partition takes the
+// parent's tablespace and access method when the parent records one, as
+// PARTITION OF gives it; otherwise default_tablespace and
+// default_table_access_method choose, for both.
+func createPartitionTableSQL(table, parent, tablespace, accessMethod string) string {
+	sql := "CREATE TABLE " + table + " (LIKE " + parent +
 		" INCLUDING DEFAULTS INCLUDING GENERATED INCLUDING STORAGE INCLUDING COMPRESSION INCLUDING CONSTRAINTS)"
+	if accessMethod != "" {
+		sql += " USING " + pgx.Identifier{accessMethod}.Sanitize()
+	}
+	if tablespace != "" {
+		sql += " TABLESPACE " + pgx.Identifier{tablespace}.Sanitize()
+	}
+	return sql
 }

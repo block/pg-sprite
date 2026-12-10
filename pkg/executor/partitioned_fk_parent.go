@@ -63,12 +63,13 @@ func (f *partitionedFKFlow) addParentFK(ctx context.Context) (bool, error) {
 }
 
 // deadlockedFK returns err, typed ErrPartitionedForeignKeyDeadlocked when the
-// server cancelled a statement of the step adding foreign key name to table
-// as one side of a deadlock. The step's transaction is rolled back, so the
-// table has no foreign key, and a rerun adopts its partitions'.
+// server cancelled a statement of the step adding foreign key name to table,
+// a leaf or a partitioned table, as one side of a deadlock. The step's
+// transaction is rolled back, so the statement it ran left nothing, and a
+// rerun resumes from every partition's finished foreign key.
 func deadlockedFK(err error, name, table string) error {
 	if pgErr, ok := errors.AsType[*pgconn.PgError](err); ok && pgErr.Code == sqlstateDeadlockDetected {
-		return fmt.Errorf("%w: foreign key %s on %s; every partition's foreign key stays for a rerun to adopt: %w",
+		return fmt.Errorf("%w: foreign key %s on %s; every partition's finished foreign key stays for a rerun to resume from: %w",
 			ErrPartitionedForeignKeyDeadlocked, name, table, err)
 	}
 	return err
@@ -142,7 +143,7 @@ func adoptPartitionFKs(ctx context.Context, tx pgx.Tx, target indexTarget, fk re
 	// The proof reads every partition at once, so the number of statements,
 	// and of round trips, under the locks does not grow with the number of
 	// partitions.
-	columns, err := readKeyColumnsOf(ctx, tx, children, fk.spec.columns)
+	columns, err := readFKColumnsOf(ctx, tx, children, fk.spec.columns)
 	if err != nil {
 		return parentFKOutcome{}, err
 	}
@@ -151,7 +152,7 @@ func adoptPartitionFKs(ctx context.Context, tx pgx.Tx, target indexTarget, fk re
 		return parentFKOutcome{}, err
 	}
 	for _, n := range children {
-		attnums, err := columns[n.oid].fkAttnums(n)
+		attnums, err := columns[n.oid].of(n)
 		if err != nil {
 			return parentFKOutcome{}, err
 		}

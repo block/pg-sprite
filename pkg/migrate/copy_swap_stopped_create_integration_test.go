@@ -85,7 +85,7 @@ func TestAdmitPlanStoppedRunForecastsTheCreateRefusal(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, report.TableExists)
 	require.False(t, *report.TableExists, "the plan creates orders")
-	forecast, refused, err := AdmitPlanStoppedRun(t.Context(), f.pool, report)
+	forecast, refused, err := AdmitPlanStoppedRun(report, readStopped(t, f.pool, report.Schema, report.Table))
 	require.NoError(t, err)
 	require.True(t, refused)
 	assert.Equal(t, verdict.CauseCopyAndSwapRunStopped, forecast.Cause)

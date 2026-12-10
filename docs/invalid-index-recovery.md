@@ -315,29 +315,21 @@ Finish the build, or roll it back in one of two ways:
 - **Roll it back.** Remove the index from the desired file and run the reviewed plan:
   `diff --desired` plans the `DROP INDEX` with execution
   `unfinished-partitioned-index-drop`, and `migrate --desired --expect-fingerprint …
-  --allow-destructive SCHEMA.TABLE` drops it without `--accept-blocking`. The run takes
-  the table's advisory lock without waiting and stops with `table-lock-held` while another
-  session holds it, as a running build does; stops with `invalid-index-build-in-flight`
-  while `pg_stat_progress_create_index` shows an index build on the table or a partition;
-  and then drops the index in one brief transaction under the run's `--lock-timeout` and
-  `--statement-timeout`, only while it is still invalid with the reviewed definition
-  (`dropped-index-drift` otherwise). Nothing is dropped on any of those stops. The drop
-  also removes every partition index attached under the leftover, an index the build
-  adopted from a partition included, which is why the plan is destructive.
+  --allow-destructive SCHEMA.TABLE` drops it without `--accept-blocking`, with every
+  partition index attached under it, once it has proven no build of it is running
+  ([how, and what each stop means](partitioned-index-build-design.md#rolling-back-an-unfinished-build)).
 - **Roll it back with one statement.** `migrate --alter "DROP INDEX schema.index"
   --allow-destructive SCHEMA.TABLE`, naming the partitioned table, runs the same proven
   drop with the same stops, again without `--accept-blocking`, and exits 0 with outcome
   `executed`; the definition it checks under the lock is the one it reads just before.
-  The drop's transaction runs under `--lock-timeout` and `--statement-timeout`, the
-  defaults unless you set them. An `--accept-blocking` that names the table is checked but
-  not needed: the run still takes the proven drop and exits 0, not 3.
-  Without `--allow-destructive` it is refused with `destructive-change` (exit 2) and the
-  index's usage evidence, and nothing is dropped; a stop on the table's lock or a build in
-  flight is a failed verdict (exit 1) carrying `table-lock-held` or
-  `invalid-index-build-in-flight`. Add `--dry-run` to see the refusal or, acknowledged,
-  the plan with execution `unfinished-partitioned-index-drop` first. Submit the plain
-  form: `DROP INDEX CONCURRENTLY` is refused, since PostgreSQL rejects it for a
-  partitioned index.
+  An `--accept-blocking` that names the table is checked but not needed: the run still
+  takes the proven drop and exits 0, not 3. Without `--allow-destructive` it is refused
+  with `destructive-change` (exit 2) and the index's usage evidence, and nothing is
+  dropped; a stop on the table's lock or a build in flight is a failed verdict (exit 1)
+  carrying `table-lock-held` or `invalid-index-build-in-flight`. Add `--dry-run` to see
+  the refusal or, acknowledged, the plan with execution `unfinished-partitioned-index-drop`
+  first. Submit the plain form: `DROP INDEX CONCURRENTLY` is refused, since PostgreSQL
+  rejects it for a partitioned index.
 
 Rolling back leaves two kinds of partition index behind, since neither is attached to the
 parent's: a partition index the killed build had built under its derived name but not yet

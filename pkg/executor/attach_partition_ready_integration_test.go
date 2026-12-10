@@ -348,6 +348,14 @@ func (f attachProofFixture) attachWaitsOutAHolderOn(t *testing.T, target attachP
 		wantTable = reported[0]
 	}
 	release, holderPID := f.holdLock(t, table, mode)
+	f.attachWaitsOut(t, target, release, holderPID, wantTable)
+}
+
+// attachWaitsOut runs the attach while the holder holds its lock, and checks
+// progress names the holder and wantTable, then releases it and checks the
+// step attaches.
+func (f attachProofFixture) attachWaitsOut(t *testing.T, target attachPartitionTarget, release func(), holderPID uint32, wantTable string) {
+	t.Helper()
 	tracker, err := progress.NewTracker(progress.WallClock{})
 	require.NoError(t, err)
 
