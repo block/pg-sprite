@@ -127,8 +127,8 @@ is a smoke tour of the built binary, not a second test suite.
   written; a file with no `NOT VALID` constraint runs as written (see
   [docs/copy-and-swap-design.md](docs/copy-and-swap-design.md#d1--no-durable-scratch-database)).
   A fourth executable-SQL edit is permitted for the online create of a partition: `CreatedPartition`
-  builds, from a bare `CREATE TABLE name PARTITION OF parent FOR VALUES ...`, the
-  `ALTER TABLE parent ATTACH PARTITION name FOR VALUES ...` that attaches a table of that name,
+  builds, from a bare `CREATE TABLE name PARTITION OF parent FOR VALUES ...` or `... DEFAULT`, the
+  `ALTER TABLE parent ATTACH PARTITION name` with the same bound that attaches a table of that name,
   reusing the `CREATE`'s own relation and bound nodes unchanged, and reads the deparsed statement
   back to confirm it names the same tables and that its bound's parse tree is the `CREATE`'s,
   node for node. It refuses every other clause of the `CREATE`, and a foreign table's

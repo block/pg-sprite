@@ -76,6 +76,19 @@ func TestCreatedPartitionDerivesTheAttach(t *testing.T) {
 			// grammar reads as the same bound.
 			want: `ALTER TABLE app.events ATTACH PARTITION app.events_low FOR VALUES FROM (minvalue, minvalue) TO ('2027-02-01', maxvalue)`,
 		},
+		// A DEFAULT bound carries no values: the attach takes the rows no
+		// other partition does.
+		"a DEFAULT bound": {
+			sql: `
+				CREATE TABLE app.orders_other
+					PARTITION OF app.orders
+					DEFAULT`,
+			attach: statement.AttachPartition{
+				ParentSchema: "app", Parent: "orders", Schema: "app", Name: "orders_other",
+				Bound: statement.PartitionBound{Default: true},
+			},
+			want: `ALTER TABLE app.orders ATTACH PARTITION app.orders_other DEFAULT`,
+		},
 		"a range bound of casts": {
 			sql: `
 				CREATE TABLE app.orders_2027
@@ -119,12 +132,10 @@ func TestCreatedPartitionIgnoresOtherStatements(t *testing.T) {
 }
 
 // A clause the online create would have to carry to the standalone table
-// it builds, or a bound the online attach cannot prove, is refused with
-// ErrCreatePartitionShape: the statement is a PARTITION OF, but not one this
-// route runs.
+// it builds is refused with ErrCreatePartitionShape: the statement is a
+// PARTITION OF, but not one this route runs.
 func TestCreatedPartitionRefusesShapesItDoesNotCarry(t *testing.T) {
 	for clause, sql := range map[string]string{
-		"a DEFAULT bound":       `CREATE TABLE app.orders_other PARTITION OF app.orders DEFAULT`,
 		"a column option":       `CREATE TABLE app.orders_2027 PARTITION OF app.orders (status DEFAULT 'old') FOR VALUES FROM ('2027-01-01') TO ('2028-01-01')`,
 		"a table constraint":    `CREATE TABLE app.orders_2027 PARTITION OF app.orders (CONSTRAINT qty_small CHECK (qty < 10)) FOR VALUES FROM ('2027-01-01') TO ('2028-01-01')`,
 		"IF NOT EXISTS":         `CREATE TABLE IF NOT EXISTS app.orders_2027 PARTITION OF app.orders FOR VALUES FROM ('2027-01-01') TO ('2028-01-01')`,

@@ -1080,10 +1080,11 @@ relays shows the window. The fingerprint does not cover that field, which only e
 `--force` runs the blocking `ATTACH PARTITION` as written.
 
 `executor.CreatePartitionOnline` (and `CreatePartitionOnlineAsStep`) runs a reviewed bare `CREATE
-TABLE name PARTITION OF schema.parent FOR VALUES ...` through the same flow, under the same lock.
-Before it creates anything it makes the refusals that depend only on the parent: a parent that is
-not partitioned, a `DEFAULT` partition that is not a plain or partitioned table, or has a partition
-below it that is neither, or whose write window is not accepted, and a bound the attach cannot
+TABLE name PARTITION OF schema.parent FOR VALUES ...` or `... DEFAULT` through the same flow,
+under the same lock. Before it creates anything it makes the refusals that depend only on the
+parent: a parent that is not partitioned, a `DEFAULT` partition that is not a plain or partitioned
+table, or has a partition below it that is neither, or whose write window is not accepted, any
+`DEFAULT` partition for a `DEFAULT` bound (`attach-partition-table`), and a bound the attach cannot
 prove, so none of them leaves a table under the name. It then creates the table standalone with the
 parent's columns (`CREATE TABLE name (LIKE parent ...)`), recorded as a step of kind `table` with
 action `created`, or `found` when a rerun finds the table, and runs the online attach of it with
@@ -1094,7 +1095,7 @@ empty partition. A statement with any other clause is refused with
 it does not know as informational, since new steps may be added.
 
 `migrate.Run` routes a bare, schema-qualified `CREATE TABLE schema.name PARTITION OF
-schema.parent FOR VALUES ...` to it, with no acknowledgement. What a host sees:
+schema.parent FOR VALUES ...` or `... DEFAULT` to it, with no acknowledgement. What a host sees:
 
 - The verdict's `Table` is the partitioned parent and its `Statement` is the `CREATE`; the new
   partition is named only in the detail. A host that locks or reports by `Table` sees the parent,
@@ -1106,8 +1107,8 @@ schema.parent FOR VALUES ...` to it, with no acknowledgement. What a host sees:
   nothing executed: the route has no blocking form, discards nothing, and never runs through
   copy-and-swap.
 - Its refusals and failures are the online attach's, with the same codes, and running the same
-  statement again resumes. A `DEFAULT` bound, an unqualified parent or partition name, and any
-  other clause are refused at the gate (`unsupported-statement`, `capability-boundary`) before a
+  statement again resumes. An unqualified parent or partition name and any other clause are
+  refused at the gate (`unsupported-statement`, `capability-boundary`) before a
   connection is used.
 - Its dry run makes the checks the run makes before it reads the parent
   (`migrate.AdmitCreatePartition`) and plans the statement on the parent with the
@@ -1154,7 +1155,7 @@ rerunning, see [abandoning a stopped attach](#abandoning-a-stopped-attach).
 
 | Outcome | Persists | Retry | Orchestrator action |
 | --- | --- | --- | --- |
-| `attach-partition-unsupported-shape` | nothing | no, permanent | The statement is not one `ATTACH PARTITION ... FOR VALUES` or `ATTACH PARTITION ... DEFAULT` on a schema-qualified parent (another statement, or an unqualified parent), or, for `CreatePartitionOnline`, not a bare `CREATE TABLE ... PARTITION OF ... FOR VALUES`. Fix the statement |
+| `attach-partition-unsupported-shape` | nothing | no, permanent | The statement is not one `ATTACH PARTITION ... FOR VALUES` or `ATTACH PARTITION ... DEFAULT` on a schema-qualified parent (another statement, or an unqualified parent), or, for `CreatePartitionOnline`, not a bare `CREATE TABLE ... PARTITION OF ... FOR VALUES` or `... DEFAULT`. Fix the statement |
 | `attach-partition-table` | nothing added; a proof an earlier run left on the `DEFAULT` partition is dropped | no, permanent | The new table is missing, neither a plain nor a partitioned table, a partitioned one with a foreign table or a partition whose detach has not finished below it, already a partition or inheritance child, a plain table that has inheritance children, or its columns differ from the parent's by name, type, or collation; or the statement attaches a `DEFAULT` partition to a parent that already has one; or the `DEFAULT` partition is not a plain or partitioned table, or has a partition below it that is neither, such as a foreign table; or, for `CreatePartitionOnline`, a table of that name holds rows. The dry run reports a missing table, one that is neither a plain nor a partitioned table, a partitioned one with a foreign table or an unfinished detach below it, a child table, and a plain table with inheritance children as the same refusal (`AdmitOnlineAttachCatalog`). The inheritance refusal is an `*executor.InheritanceChildrenError`, whose `Count` and `Named` give how many children the table has and the first five by name. An operator fixes the table, then the same statement runs |
 | `attach-partition-default-window` | nothing added; a proof an earlier run left on the `DEFAULT` partition is dropped | no, permanent | The parent has a `DEFAULT` partition and the caller did not accept its write window. On `ATTACH PARTITION` this is the refusal with `cause: default-write-window`: set `AcceptDefaultWriteWindow`, or detach the `DEFAULT` partition first. The online create of a partition (`CREATE TABLE ... PARTITION OF`) takes the same acknowledgement, naming the parent, and without it is refused the same way before the table is created |
 | `pool-too-small` | nothing | no, permanent | The pool holds fewer connections than a concurrent index build needs; refused before the lock is taken. Resize the pool |
@@ -1251,7 +1252,7 @@ partitioned table to (`partitioned-key-build`), and the foreign key build, which
 a foreign key on a partitioned table to before PostgreSQL 18 (`partitioned-foreign-key-build`),
 and the online attach, which `migrate.Run` routes a lone `ATTACH PARTITION ... FOR VALUES` to
 (`online-attach`), and the online create of a partition, which `migrate.Run` routes a bare
-`CREATE TABLE ... PARTITION OF ... FOR VALUES` to (`online-create-partition`).
+`CREATE TABLE ... PARTITION OF ... FOR VALUES` or `... DEFAULT` to (`online-create-partition`).
 Each build takes
 the parent's table lock on a dedicated session, which the pool cannot supply, so the adapter
 sets `migrate.Options.Connection` to the `dbconn.Config` the pool was dialed with. It must
