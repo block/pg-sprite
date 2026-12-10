@@ -1,0 +1,44 @@
+{
+  "title": "Copy-and-swap survives a killed process",
+  "subtitle": "pg-sprite · PostgreSQL · preview route · disposable demo database",
+  "badge": "preview · 2,000,000-row orders table",
+  "database": "pgsprite_demo",
+  "steps": [
+    {
+      "label": "Start",
+      "caption": "Start a column retype on the preview route, then SIGKILL it.",
+      "command": "pg-sprite migrate --copy-and-swap --free-disk 2GiB --alter 'ALTER TABLE orders ALTER COLUMN user_id TYPE bigint' & sleep 2; kill -KILL $!; wait $! 2>/dev/null; echo \"exit code: $?\"",
+      "output": "exit code: 137",
+      "exitCode": 0
+    },
+    {
+      "label": "Status",
+      "caption": "A second later, status shows the stopped run, its slot, and how to resume.",
+      "command": "sleep 1; pg-sprite status",
+      "expect": "stopped in phase",
+      "output": "no active pg-sprite sessions\ncopy-and-swap runs with a checkpoint row: 1\n  public.orders: stopped in phase copying, last saved 2026-12-10T09:29:04+05:30\n    statement: ALTER TABLE public.orders ALTER COLUMN user_id TYPE bigint\n    replication slot pgsprite_ecfba0f3: inactive, wal_status reserved, retaining 100.3 MiB of WAL\n    next: re-run the same pg-sprite migrate --copy-and-swap command to resume, or abandon the change with: pg-sprite discard public.orders",
+      "exitCode": 0
+    },
+    {
+      "label": "Resume",
+      "caption": "The same command resumes from the checkpoint and verifies every row.",
+      "command": "pg-sprite migrate --copy-and-swap --free-disk 2GiB --alter 'ALTER TABLE orders ALTER COLUMN user_id TYPE bigint'",
+      "output": "time=2026-12-10T09:29:07.389+05:30 level=INFO msg=\"attempting to resume a stopped copy-and-swap run\" schema=public table=orders phase=copying last_saved=2026-12-10T09:29:04.981+05:30 route=copy-and-swap\n\u001b[1;32mexecuted via copy-and-swap\u001b[0m\n  \u001b[1mtable:\u001b[0m     public.orders\n  \u001b[1mstatement:\u001b[0m ALTER TABLE public.orders ALTER COLUMN user_id TYPE bigint\n  \u001b[1mdetail:\u001b[0m    verified 2000000 rows in 26 chunks; the retained source is dropped; the new table was analyzed before the swap, so the planner has its statistics",
+      "exitCode": 0
+    },
+    {
+      "label": "Verify",
+      "caption": "The catalog shows user_id as bigint.",
+      "command": "psql -c '\\d orders'",
+      "output": "               Table \"public.orders\"\n Column  |  Type  | Collation | Nullable | Default \n---------+--------+-----------+----------+---------\n id      | bigint |           | not null | \n user_id | bigint |           | not null | \n note    | text   |           |          | \nIndexes:\n    \"orders_pkey\" PRIMARY KEY, btree (id)",
+      "exitCode": 0
+    },
+    {
+      "label": "Reap",
+      "caption": "Nothing is left behind: no orphan slot to drop.",
+      "command": "pg-sprite reap --dry-run",
+      "output": "would drop (orphans, with any publication of the engine's shape): 0\nlive (kept: a checkpoint row in a non-terminal phase names it): 0\nactive (kept: a process holds it): 0\nforeign (kept: wears the pgsprite_ prefix without the engine's name shape or output plugin): 0\ndry run: nothing was dropped",
+      "exitCode": 0
+    }
+  ]
+}
