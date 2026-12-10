@@ -62,7 +62,9 @@ const (
 // attached to the parent is reported as found. A table of that name that
 // holds rows is refused with ErrAttachPartitionTable, before anything is
 // changed: the plain statement creates a new, empty partition, and would
-// fail on a name already taken. The table must still be empty when the
+// fail on a name already taken. So is one that other tables inherit from,
+// whose children's rows the emptiness check of the table alone does not
+// see. The table must still be empty when the
 // ATTACH takes its lock, so rows a writer adds before then are refused the
 // same way. A resume takes any empty standalone table of that name whose
 // columns match the parent's by name, type, and collation, not only one a
