@@ -86,11 +86,12 @@ func TestMigrateRefusesAUniqueIndexMissingThePartitionKey(t *testing.T) {
 // twice, so the unique index cannot be built there. The build gives January
 // its index and stops at February: the failed verdict is coded data-fault,
 // because the rows are what the operator corrects, the process exits 1 and
-// not with the refusal code, and the detail names the partition, its
-// invalid index, and that a rerun meets the same rows until they are
-// corrected. A rerun with the duplicate still there stops the same way. Once
-// the duplicate is deleted, a rerun drops February's invalid index, builds
-// it again, builds March's, and leaves the parent's index valid.
+// not with the refusal code, and the detail names the partition, the
+// invalid index the build dropped there, the parent's index it left because
+// January's is attached to it, and that a rerun meets the same rows until
+// they are corrected. A rerun with the duplicate still there stops the same
+// way. Once the duplicate is deleted, a rerun builds February's and March's
+// indexes and leaves the parent's index valid.
 func TestMigrateReportsDuplicateRowsInAPartitionAsADataFault(t *testing.T) {
 	url := testutil.StartPostgres(t)
 	pool, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: url})
@@ -137,25 +138,30 @@ func TestMigrateReportsDuplicateRowsInAPartitionAsADataFault(t *testing.T) {
 	assert.Equal(t, "23505", first.SQLState, "the server rejected the duplicate key")
 	assert.Equal(t, schema+".events", first.Table)
 
-	// The partition's index takes a name derived from the partition's OID,
-	// so it is read from the catalog: the one invalid index on February.
-	var partitionIndex string
-	require.NoError(t, pool.QueryRow(t.Context(), `
-		SELECT c.relname
-		  FROM pg_index i
-		  JOIN pg_class c ON c.oid = i.indexrelid
-		 WHERE i.indrelid = ($1 || '.events_2026_02')::regclass
-		   AND NOT i.indisvalid`, schema).Scan(&partitionIndex))
+	// The partition's index takes a name derived from the partition's OID.
+	var partitionOID uint32
+	require.NoError(t, pool.QueryRow(t.Context(), `SELECT ($1 || '.events_2026_02')::regclass::oid`, schema).Scan(&partitionOID))
+	partitionIndex := pgx.Identifier{schema, fmt.Sprintf("events_id_uq_p%d", partitionOID)}.Sanitize()
 	partition := pgx.Identifier{schema, "events_2026_02"}.Sanitize()
-	assert.Contains(t, first.Detail, "the rows of partition "+partition+" violate index "+pgx.Identifier{schema, partitionIndex}.Sanitize())
+	parentIndex := pgx.Identifier{schema, "events_id_uq"}.Sanitize()
+	assert.Contains(t, first.Detail, "the rows of partition "+partition+" violate index "+partitionIndex)
 	assert.Contains(t, first.Detail, "every rerun meets the same rows until they are corrected")
+	assert.Contains(t, first.Detail, "it dropped index "+partitionIndex+" that it had created on "+partition)
+	// January's index is attached to the parent's, so dropping the parent's
+	// would drop it too: the build leaves the parent's index and names the
+	// statement that backs it out.
+	assert.Contains(t, first.Detail, "it left index "+parentIndex+" on "+pgx.Identifier{schema, "events"}.Sanitize())
+	assert.Contains(t, first.Detail, "to back out, run DROP INDEX "+parentIndex)
 	assert.Contains(t, first.Detail, "correct the rows, then run the same statement again", "a rerun is advised only once the rows are corrected")
 	assert.NotContains(t, first.Detail, "fix the cause the error names", "the detail names the cause rather than pointing at the error")
-	assert.Equal(t, 3, indexCountIn(t, pool, schema), "the parent's invalid index, January's, and February's invalid one")
+	assert.Equal(t, 2, indexCountIn(t, pool, schema), "the parent's invalid index and January's; February's failed index is dropped")
 
 	again, err := run()
 	require.Error(t, err)
-	assert.Equal(t, first, again, "a rerun over the same rows stops the same way")
+	assert.Equal(t, first.Code, again.Code, "a rerun over the same rows stops the same way")
+	assert.Equal(t, first.SQLState, again.SQLState)
+	assert.Contains(t, again.Detail, "it dropped index "+partitionIndex+" that it had created on "+partition)
+	assert.Equal(t, 2, indexCountIn(t, pool, schema))
 
 	_, err = pool.Exec(t.Context(), fmt.Sprintf(`DELETE FROM %s.events WHERE payload = 'second copy'`, schema))
 	require.NoError(t, err)
@@ -169,7 +175,7 @@ func TestMigrateReportsDuplicateRowsInAPartitionAsADataFault(t *testing.T) {
 		  JOIN pg_class t ON t.oid = i.indrelid
 		 WHERE t.relnamespace = $1::regnamespace
 		   AND NOT i.indisvalid`, schema).Scan(&invalid))
-	assert.Zero(t, invalid, "the rerun replaced February's invalid index and the parent's index is valid")
+	assert.Zero(t, invalid, "every partition's index and the parent's are valid")
 	assert.Equal(t, 4, indexCountIn(t, pool, schema), "the parent's index and one per partition")
 }
 

@@ -184,6 +184,32 @@ taken), and compares the probe's printed definition with the existing index's.
   before it builds.
 - A crash between steps leaves a valid prefix: an invalid parent index and some
   attached partitions. Rerunning the same statement resumes from there.
+- A leaf whose rows break the index (a data fault, SQLSTATE class 22 or 23)
+  stops the run, and no rerun gets past it until the rows are corrected. What
+  the run created would keep acting meanwhile: the parent's `ON ONLY` index is
+  invalid but ready, unique for a unique build, and the server gives every
+  partition created or attached later a valid index cloned from it. So before
+  it returns the flow drops what it created that nothing depends on, and only
+  that:
+  - the failed build's invalid index on the leaf, when the build's verdict
+    proved it its own, through the same recovery as debris above;
+  - each `ON ONLY` index this run created (the parent's, a sub-partitioned
+    partition's), deepest first, in one brief transaction each that locks the
+    table `ACCESS EXCLUSIVE` and proves, by OID, name, and table, that the
+    index is the one it created, still invalid, attached under no other index,
+    and with no partition index attached to it, then runs `DROP INDEX` and
+    reads back that the OID is gone. A partitioned index has no concurrent
+    drop, and `DROP INDEX` takes `ACCESS EXCLUSIVE` on the table and every
+    partition, each wait under the pool's `lock_timeout` (LK-2); with nothing
+    attached it changes only the catalog.
+
+  An index the flow leaves, because a partition index is attached to it, an
+  earlier run created it, or its drop ran out of the lock wait, is listed in
+  `PartitionedIndexDataFaultError.Left` with the `DROP INDEX` that removes it;
+  what it dropped is in `Dropped`. A plain `DROP INDEX` of a parent index with
+  attached partition indexes drops them too, under the same locks.
+- A stop that is not a data fault (a lock or statement budget, a cancellation,
+  a lost lock) drops nothing: a rerun resumes from what remains.
 - A partition whose attached index is invalid is not rebuilt: the parent's index
   could never become valid through it. The flow fails with an invariant
   violation naming the partition and the index.
@@ -486,6 +512,11 @@ Checked on PostgreSQL 14, 16, and 18, in `psql` and by the integration tests in
   `pg_stat_progress_create_index` row, and the flow refuses it with that backend's
   process ID. A failed unique build leaves the index invalid, and the next run
   removes it.
+- An invalid `ON ONLY` unique index on the parent makes every partition created
+  later with `PARTITION OF` carry a valid unique index cloned from it, which
+  refuses duplicate writes. `DROP INDEX` of a partitioned index takes
+  `ACCESS EXCLUSIVE` on the table and on every partition, even with no partition
+  index attached (`pg_locks`, PostgreSQL 14 and 16).
 - Writers are not blocked during the leaf builds and are held back only briefly
   by each attach: a writer under a one-second `lock_timeout` keeps committing for
   the whole run.

@@ -98,8 +98,9 @@ func (f runFixture) invalidate(t *testing.T, index string) {
 
 // A partition's failed build surfaces through the run with the partition
 // named and the build's own verdict kept: unique rows that are not unique
-// are a data fault. The parent's index stays invalid, so it never reports
-// an index that covers only some partitions.
+// are a data fault. The run never reports an index that covers only some
+// partitions; it drops the parent's index it created, which no partition
+// index was attached to.
 func TestRunPartitionedIndexSurfacesALeafBuildFailure(t *testing.T) {
 	f := newRunFixture(t)
 
@@ -108,10 +109,10 @@ func TestRunPartitionedIndexSurfacesALeafBuildFailure(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "build the index of partition "+f.schema+".orders_")
 	assert.Equal(t, CodeDataFault, OutcomeCode(err))
-	var valid bool
+	var parent *string
 	require.NoError(t, f.pool.QueryRow(t.Context(),
-		`SELECT indisvalid FROM pg_index WHERE indexrelid = $1::regclass`, f.schema+".idx_orders_region").Scan(&valid))
-	assert.False(t, valid, "the parent's index stays invalid")
+		`SELECT to_regclass($1)::text`, f.schema+".idx_orders_region").Scan(&parent))
+	assert.Nil(t, parent, "the parent's index is dropped")
 }
 
 // An index attached to the parent's index that the server holds invalid

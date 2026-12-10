@@ -686,6 +686,12 @@ func OutcomeCode(err error) Code {
 	if stepErr, ok := errors.AsType[*SequenceStepError](err); ok {
 		return OutcomeCode(stepErr.Err)
 	}
+	// A partitioned build's data fault can carry an *InvalidIndexError or a
+	// *BudgetError of its cleanup, and the fault is still what an operator
+	// corrects first.
+	if faultErr, ok := errors.AsType[*PartitionedIndexDataFaultError](err); ok {
+		return faultErr.Code()
+	}
 	if invalidErr, ok := errors.AsType[*InvalidIndexError](err); ok {
 		return invalidErr.Code()
 	}

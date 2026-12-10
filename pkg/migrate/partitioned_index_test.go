@@ -63,57 +63,97 @@ func TestPartitionedIndexFailureVerdictClaimsOnlyWhatTheErrorProves(t *testing.T
 	})
 }
 
+// partitionedFault is the error a partitioned unique index build returns when
+// the rows of billing.orders_2026_02 break orders_id_uq: buildErr is the
+// partition build's failure, as the executor leaves it once it has dropped
+// what it could.
+func partitionedFault(buildErr error, dropped, left []executor.PartitionedIndexLeftover) error {
+	return &executor.PartitionedIndexDataFaultError{
+		Schema: "billing", Table: "orders_2026_02", Index: "orders_id_uq_p16397",
+		Err:     fmt.Errorf("build the index of partition billing.orders_2026_02: %w", buildErr),
+		Dropped: dropped, Left: left,
+	}
+}
+
+var duplicateKey = &pgconn.PgError{Code: "23505", Message: `could not create unique index "orders_id_uq_p16397"`}
+
 // A partition whose rows break a unique index stops the build with a
-// data-fault verdict that names the partition and the invalid index the
-// failed build left on it, and that a rerun meets the same rows until they
-// are corrected. An invalid index the run could not prove its own is placed
-// on no table and gets the investigation steps the plain build gives.
-func TestPartitionedIndexFailureVerdictNamesThePartitionOfADataFault(t *testing.T) {
+// data-fault verdict that names the partition, says the run dropped the
+// failed partition index and the parent's index it had created, and that a
+// rerun meets the same rows until they are corrected.
+func TestPartitionedIndexFailureVerdictNamesWhatADataFaultDropped(t *testing.T) {
 	st, err := statement.ParseOne("CREATE UNIQUE INDEX orders_id_uq ON billing.orders (id, placed_on)")
 	require.NoError(t, err)
-	build := &pgconn.PgError{Code: "23505", Message: `could not create unique index "orders_id_uq_p16397"`}
-	failed := func(cleanup error) error {
-		return fmt.Errorf("build the index of partition billing.orders_2026_02: %w", &executor.InvalidIndexError{
-			Schema: "billing", Index: "orders_id_uq_p16397", Table: "orders_2026_02", Build: build, Cleanup: cleanup,
-		})
-	}
 
-	t.Run("own leftover", func(t *testing.T) {
-		v := partitionedIndexFailureVerdict(st, failed(executor.ErrBuildLeftInvalidIndex))
-		assert.Equal(t, verdict.OutcomeFailed, v.Outcome)
-		assert.Equal(t, string(executor.CodeDataFault), v.Code)
-		assert.Contains(t, v.Detail, `the rows of partition "billing"."orders_2026_02" violate index "billing"."orders_id_uq_p16397"`)
-		assert.Contains(t, v.Detail, "every rerun meets the same rows until they are corrected")
-		assert.Contains(t, v.Detail, "correct the rows, then run the same statement again")
-		assert.Contains(t, v.Detail, `"billing"."orders_id_uq_p16397" invalid on "billing"."orders_2026_02"`)
-		assert.Contains(t, v.Detail, "the partitions after it not yet reached by this run")
-		assert.NotContains(t, v.Detail, "fix the cause the error names")
-	})
-	t.Run("a leftover not proven this run's own", func(t *testing.T) {
-		v := partitionedIndexFailureVerdict(st, failed(executor.ErrAbandonmentUnproven))
-		assert.Equal(t, string(executor.CodeDataFault), v.Code)
-		assert.Contains(t, v.Detail, `violate index "billing"."orders_id_uq_p16397"`)
-		assert.Contains(t, v.Detail, "inspect it before any removal")
-		assert.NotContains(t, v.Detail, "orders_2026_02", "the leftover is not placed on a table the run did not prove")
-		assert.NotContains(t, v.Detail, "run the same statement again")
-	})
+	v := partitionedIndexFailureVerdict(st, partitionedFault(duplicateKey, []executor.PartitionedIndexLeftover{
+		{Schema: "billing", Index: "orders_id_uq_p16397", Table: "orders_2026_02", OID: 16400},
+		{Schema: "billing", Index: "orders_id_uq", Table: "orders", OID: 16390, Partitioned: true},
+	}, nil))
+
+	assert.Equal(t, verdict.OutcomeFailed, v.Outcome)
+	assert.Equal(t, string(executor.CodeDataFault), v.Code)
+	assert.Contains(t, v.Detail, `the rows of partition "billing"."orders_2026_02" violate index "billing"."orders_id_uq_p16397"`)
+	assert.Contains(t, v.Detail, "every rerun meets the same rows until they are corrected")
+	assert.Contains(t, v.Detail, `it dropped index "billing"."orders_id_uq_p16397" that it had created on "billing"."orders_2026_02"`)
+	assert.Contains(t, v.Detail, `it dropped index "billing"."orders_id_uq" that it had created on "billing"."orders"`)
+	assert.Contains(t, v.Detail, "correct the rows, then run the same statement again")
+	assert.NotContains(t, v.Detail, "it left index")
+	assert.NotContains(t, v.Detail, "fix the cause the error names")
+}
+
+// An index the build could not drop is named with why and with the
+// statement that removes it, and a partitioned table's index left in place
+// is called out as the one every later partition gets a copy of.
+func TestPartitionedIndexFailureVerdictNamesWhatADataFaultLeft(t *testing.T) {
+	st, err := statement.ParseOne("CREATE UNIQUE INDEX orders_id_uq ON billing.orders (id, placed_on)")
+	require.NoError(t, err)
+	lockWait := &executor.BudgetError{Cause: executor.CauseLock}
+
+	v := partitionedIndexFailureVerdict(st, partitionedFault(duplicateKey, []executor.PartitionedIndexLeftover{
+		{Schema: "billing", Index: "orders_id_uq_p16397", Table: "orders_2026_02", OID: 16400},
+	}, []executor.PartitionedIndexLeftover{
+		{Schema: "billing", Index: "orders_id_uq", Table: "orders", OID: 16390, Partitioned: true,
+			Drop: `DROP INDEX "billing"."orders_id_uq"`, Cause: lockWait},
+	}))
+
+	assert.Equal(t, string(executor.CodeDataFault), v.Code, "the rows are what the operator corrects first, not the cleanup's lock wait")
+	assert.Contains(t, v.Detail, `it left index "billing"."orders_id_uq" on "billing"."orders" (`+lockWait.Error()+`)`)
+	assert.Contains(t, v.Detail, "every partition created or attached later gets a valid copy of it")
+	assert.Contains(t, v.Detail, `to back out, run DROP INDEX "billing"."orders_id_uq"`)
+	assert.Contains(t, v.Detail, "correct the rows, then run the same statement again")
+}
+
+// An invalid index the run could not prove its own is placed on no table
+// and gets the investigation steps the plain build gives.
+func TestPartitionedIndexFailureVerdictLeavesAnUnprovenLeftoverUnplaced(t *testing.T) {
+	st, err := statement.ParseOne("CREATE UNIQUE INDEX orders_id_uq ON billing.orders (id, placed_on)")
+	require.NoError(t, err)
+
+	v := partitionedIndexFailureVerdict(st, partitionedFault(&executor.InvalidIndexError{
+		Schema: "billing", Index: "orders_id_uq_p16397", Table: "orders_2026_02", Build: duplicateKey,
+		Cleanup: executor.ErrAbandonmentUnproven,
+	}, nil, nil))
+
+	assert.Equal(t, string(executor.CodeDataFault), v.Code)
+	assert.Contains(t, v.Detail, `violate index "billing"."orders_id_uq_p16397"`)
+	assert.Contains(t, v.Detail, "inspect it before any removal")
+	assert.NotContains(t, v.Detail, "orders_2026_02", "the leftover is not placed on a table the run did not prove")
+	assert.NotContains(t, v.Detail, "run the same statement again")
 }
 
 // PostgreSQL lets a partition live in another schema than its parent. The
 // detail names the partition and its index by the partition's own schema,
-// which the failed build's error carries, never by the parent's.
+// which the fault carries, never by the parent's.
 func TestPartitionedIndexFailureVerdictNamesAPartitionInAnotherSchema(t *testing.T) {
 	st, err := statement.ParseOne("CREATE UNIQUE INDEX orders_id_uq ON billing.orders (id, placed_on)")
 	require.NoError(t, err)
-	v := partitionedIndexFailureVerdict(st, fmt.Errorf("build the index of partition archive.orders_2026_02: %w", &executor.InvalidIndexError{
-		Schema: "archive", Index: "orders_id_uq_p16397", Table: "orders_2026_02",
-		Build:   &pgconn.PgError{Code: "23505", Message: `could not create unique index "orders_id_uq_p16397"`},
-		Cleanup: executor.ErrBuildLeftInvalidIndex,
-	}))
+	v := partitionedIndexFailureVerdict(st, &executor.PartitionedIndexDataFaultError{
+		Schema: "archive", Table: "orders_2026_02", Index: "orders_id_uq_p16397",
+		Err: fmt.Errorf("build the index of partition archive.orders_2026_02: %w", duplicateKey),
+	})
 	assert.Equal(t, string(executor.CodeDataFault), v.Code)
 	assert.Equal(t, "billing.orders", v.Table, "the verdict's table is the parent the statement named")
 	assert.Contains(t, v.Detail, `the rows of partition "archive"."orders_2026_02" violate index "archive"."orders_id_uq_p16397"`)
-	assert.Contains(t, v.Detail, `"archive"."orders_id_uq_p16397" invalid on "archive"."orders_2026_02"`)
 }
 
 // A rerun whose recovery of a partition's invalid index meets another

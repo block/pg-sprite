@@ -784,7 +784,9 @@ them to catalog inspection before any retry.
 partition, under the table's advisory lock. It stops at the first error and keeps what it
 finished: every partition index already attached stays attached, and the parent's index stays
 invalid until every partition has one. **Running the same statement again resumes from there**,
-so "what persists" below is also what the rerun builds on. Route each outcome by its code
+so "what persists" below is also what the rerun builds on. A `data-fault` stop is the
+exception: no rerun gets past the rows, so the build drops what it created that nothing
+depends on before it returns. Route each outcome by its code
 (`executor.OutcomeCode`), never by error text:
 
 | Outcome | Persists | Retry | Orchestrator action |
@@ -803,6 +805,7 @@ so "what persists" below is also what the rerun builds on. Route each outcome by
 | `partitioned-index-name-taken` | whatever was finished | no, permanent | A relation that is not the requested index holds a name the build needs. The build never renames or drops it; an operator removes or renames the occupant, then the same statement resumes |
 | `partitioned-index-unsettled` | everything finished | yes, after a wait | Partitions kept appearing faster than the build covered them. Retry the same statement; if it repeats, involve an operator to stop whatever is creating partitions |
 | `invariant-violation` | whatever was finished; nothing on a table that was swapped in | no | The build refused to act on what it could not prove, and an adapter treats every case the same way: stop and surface the error to an operator, who reads its text (the text is for the operator, not for routing). The cases are: a table, partition, or index changed under the build while it ran (ST-7); a concurrent build landed on a replacement table, and its index is left in place and named, because the build cannot prove the index is its own; a partition was detached, renamed, or replaced after its index was built, and the error gives the last-known names of the index and the partition; the `dbconn.Config` and the pool reach different databases or servers, caught before any step (LK-1); the lock session dropped mid-run (LK-1), which also matches `errors.Is(err, dbconn.ErrTableLockLost)`, and the interrupted step can leave an invalid index or a commit whose outcome is unknown, which the rerun removes or reads under its own proof; or the catalog holds what the build does not recognize, such as an invalid attached partition index. The operator inspects the catalog (the parent's index and its partitions), repairs or fixes the wiring, re-plans, and reruns |
+| `data-fault` | the partition indexes attached before the stop; the parent's index only when one of them is attached to it, it was created by an earlier run, or its drop failed | no, permanent | A partition's rows break the index (a unique build over duplicate rows), so no rerun finishes until they are corrected. The error is a `*executor.PartitionedIndexDataFaultError` naming the partition. The build drops what it created that nothing depends on: the failed build's invalid index on the partition, once proven its own, and each `ON ONLY` index it created with no partition index attached, the parent's included, which a later partition would otherwise copy as a valid index, unique for a unique build. The drop is catalog-only but takes `ACCESS EXCLUSIVE` on the table and every partition, each wait under the pool's `lock_timeout`. `Dropped` lists what it dropped and `Left` each index it left, with `Cause` and the exact `Drop` statement (a plain `DROP INDEX` on a partitioned table also drops its attached partition indexes under that lock). Correct the rows and rerun to resume, or run each `Drop` to back out |
 | `invalid-index-*` | the invalid index | per the [invalid-index table](#invalid-index-outcomes-of-a-concurrent-index-build) | A partition's concurrent build left an invalid index. A rerun removes a leftover it proves abandoned and builds again, so there is no separate recovery call; the codes that say no (`invalid-index-build-in-flight`, `invalid-index-other-table`, `invalid-index-not-droppable`, `invalid-index-unproven`) route as in that table |
 | `commit-outcome-unknown` | unknown for the last step | no, inspect first | A step's `COMMIT` did not return success. Read the catalog (the parent's index and its partitions) before rerunning |
 | `budget-lock-exceeded`, `budget-statement-exceeded` | whatever was finished | yes | A step's lock or statement bound ran out. Retry the same statement later; the finished partitions are not redone |
@@ -1407,10 +1410,11 @@ to restart, and the build's own invalid index is the leftover to drop once the r
 corrected ([runbook](invalid-index-recovery.md#a-build-that-failed-on-its-rows-data-fault)). A
 `data-fault` verdict from a partitioned table's index build carries neither `abandoned` nor
 `failed_step`, and it is not a copy-and-swap run either: there is no run to restart. When
-the run proved the invalid index the build left its own, the detail names it and the
-partition whose rows broke the index, and once the rows are corrected the same statement
-run again drops that index itself and resumes; otherwise the detail names the index but no
-partition, and says to inspect it before any removal
+the run proved the invalid index the build left its own, the build has dropped it, and the
+detail names it and the partition whose rows broke the index, the parent's index the build
+dropped or left, and the `DROP INDEX` that removes what it left; once the rows are corrected
+the same statement run again resumes. Otherwise the detail names the index but no partition,
+and says to inspect it before any removal
 ([runbook](invalid-index-recovery.md#a-build-that-failed-on-its-rows-data-fault)). On `RunDesired` the
 field is on the failed entry of `DesiredResult.Verdicts`, not on the aggregate. An engine from
 before the field existed abandons the same way but never writes it, so an adapter that reads

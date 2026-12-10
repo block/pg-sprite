@@ -34,6 +34,10 @@ type partitionedIndexFlow struct {
 	// equal to be attached under it.
 	rootKey string
 
+	// created lists the ON ONLY indexes this run created, the parent's
+	// first, in creation order: what the run may drop after a data fault.
+	created []createdOnlyIndex
+
 	// changes counts the catalog changes the run has made; a pass that leaves
 	// it where it found it has nothing left to do.
 	changes int
@@ -97,6 +101,13 @@ func (f *partitionedIndexFlow) run(ctx context.Context) error {
 		return pass == 1 || f.changes != before, nil
 	})
 	f.rep.Passes = passes
+	// A partition's rows break the index, so no rerun finishes the build
+	// until they are corrected, and what the run created would only keep
+	// acting meanwhile.
+	if fault, ok := errors.AsType[*PartitionedIndexDataFaultError](err); ok {
+		f.dropCreatedOnlyIndexes(ctx, fault)
+		return fault
+	}
 	if errors.Is(err, ErrPartitionedIndexUnsettled) {
 		return fmt.Errorf("%w: %s still had partitions without an index after %d passes",
 			err, qualifiedName(f.req.schema, f.req.table), maxPartitionedIndexPasses)
@@ -300,6 +311,7 @@ func (f *partitionedIndexFlow) createParentIndex(ctx context.Context) (relationF
 	}
 	f.changes++
 	f.rep.ParentCreated = true
+	f.created = append(f.created, createdOnlyIndex{index: created, table: f.onlyTable()})
 	return created, nil
 }
 

@@ -204,14 +204,20 @@ rerun is refused before the build as `invalid-index-abandoned`, which is recover
 An entry the run could not prove its own is reported with the same code; follow its
 state's section below before removing anything.
 
-A partitioned table's index build differs once the rows are corrected. Each partition's
-index is built under a name of its own, and when the run proved the failed build's
-invalid index its own, the verdict names it and the partition whose rows broke it. Correct
-the rows, then run the same statement again: the rerun is not refused, it proves that index
-abandoned, drops it, builds it again, and resumes from the partitions already done.
-Dropping it first with `DROP INDEX CONCURRENTLY` also works. Partitions are built one at a
-time and the build stops at the first fault, so a later partition whose rows also break the
-index stops the rerun the same way.
+A partitioned table's index build differs. Each partition's index is built under a name of
+its own, and when the run proved the failed build's invalid index its own, the build drops
+it before it returns, the way a rerun drops debris, and the verdict names it and the
+partition whose rows broke it. The build also drops each `ON ONLY` index it created that no
+partition index is attached to, the parent's included: left in place, the parent's invalid
+index is still unique for a unique build, and PostgreSQL gives every partition created or
+attached later a valid copy of it. That drop changes only the catalog but takes
+`ACCESS EXCLUSIVE` on the table and every partition, each wait under the pool's
+`lock_timeout`. An index the build leaves (one an earlier partition's index is attached to,
+one an earlier run created, or one whose drop ran out of its lock wait) is named in the
+detail with the `DROP INDEX` that removes it. Correct the rows, then run the same statement
+again to resume from the partitions already done. Partitions are built one at a time and the
+build stops at the first fault, so a later partition whose rows also break the index stops
+the rerun the same way.
 
 ### A build that ran out of a resource (`resource-exhausted`)
 

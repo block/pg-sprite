@@ -87,6 +87,9 @@ func (f *partitionedIndexFlow) processLeaf(ctx context.Context, node partitionNo
 		step.start(progress.OperationConcurrentIndex, buildSQL)
 		built, err := buildIndexConcurrentlyOn(ctx, f.pool, buildSQL, f.budget, f.tracker, node.oid)
 		if err != nil {
+			if leafBuildDataFault(err) {
+				return f.leafDataFault(ctx, node, name, buildSQL, err)
+			}
 			return fmt.Errorf("build the index of partition %s: %w", node.qualified(), err)
 		}
 		f.changes++
@@ -304,6 +307,7 @@ func (f *partitionedIndexFlow) ensureSubPartitionIndex(ctx context.Context, node
 		return relationFacts{}, err
 	}
 	f.changes++
+	f.created = append(f.created, createdOnlyIndex{index: created, table: onlyIndexTable{oid: node.oid, schema: node.schema, name: node.name}})
 	return created, nil
 }
 

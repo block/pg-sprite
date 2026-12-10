@@ -16,11 +16,12 @@ import (
 	"github.com/block/pg-sprite/pkg/progress"
 )
 
-// A unique build over duplicates fails after it creates its catalog entry.
-// The run stops with the server's own error and leaves a valid prefix: the
-// parent's index, the partitions built before, and the invalid debris. After
-// the data is fixed the rerun proves the debris abandoned, removes it, and
-// finishes.
+// A concurrent build of a partition's index that fails after it creates its
+// catalog entry leaves invalid debris under the derived name, beside the
+// parent's invalid ON ONLY index: what a run stopped mid-build leaves, here
+// made by hand with a unique build over duplicates. Once the data is fixed
+// the build resumes the parent's index, proves the debris abandoned,
+// removes it, and finishes.
 func TestBuildPartitionedIndexRecoversDebrisOfAFailedBuild(t *testing.T) {
 	withPartitionedServer(t, func(t *testing.T, newFixture func(t *testing.T) partitionedFixture) {
 		f := newFixture(t)
@@ -30,18 +31,16 @@ func TestBuildPartitionedIndexRecoversDebrisOfAFailedBuild(t *testing.T) {
 		f.exec(t, `INSERT INTO %s.orders SELECT g, 'us', g, 'u' FROM generate_series(1, 10) g`, f.schema)
 		f.exec(t, `INSERT INTO %s.orders SELECT g, 'ap', g, 'a' FROM generate_series(1, 10) g`, f.schema)
 		stmt := fmt.Sprintf("CREATE UNIQUE INDEX idx_orders_uq ON %s.orders (region, total)", f.schema)
-
-		_, err := f.buildErr(t, "orders", stmt)
-
-		require.Error(t, err)
+		debrisName := f.derived(t, "idx_orders_uq", "orders_eu")
+		f.exec(t, `CREATE UNIQUE INDEX idx_orders_uq ON ONLY %s.orders (region, total)`, f.schema)
+		_, err := f.pool.Exec(t.Context(), fmt.Sprintf(`CREATE UNIQUE INDEX CONCURRENTLY %s ON %s.orders_eu (region, total)`,
+			pgx.Identifier{debrisName}.Sanitize(), f.schema))
 		var pgErr *pgconn.PgError
 		require.ErrorAs(t, err, &pgErr)
-		assert.Equal(t, sqlstateUniqueViolation, pgErr.Code)
-		debrisName := f.derived(t, "idx_orders_uq", "orders_eu")
+		require.Equal(t, sqlstateUniqueViolation, pgErr.Code)
 		debris, ok := f.indexesOn(t, "orders_eu")[debrisName]
 		require.True(t, ok, "the failed build leaves its invalid index")
-		assert.False(t, debris.valid)
-		assert.False(t, f.indexesOn(t, "orders")["idx_orders_uq"].valid)
+		require.False(t, debris.valid)
 
 		f.exec(t, `DELETE FROM %[1]s.orders_eu WHERE id NOT IN (SELECT min(id) FROM %[1]s.orders_eu GROUP BY total)`, f.schema)
 

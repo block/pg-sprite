@@ -126,9 +126,14 @@ type PartitionedIndexReport struct {
 //  5. re-reads the parent's index and returns only when it is valid.
 //
 // A failure at any point leaves a valid prefix, and rerunning the same
-// statement resumes from it. An index adopted from a partition is attached, not
-// copied: it is removed with the parent's index or by detaching its partition.
-// The build never drops an index it did not prove abandoned.
+// statement resumes from it. A leaf partition whose rows break the index is
+// the exception: no rerun gets past them, so the build drops the failed
+// build's invalid index and each ON ONLY index it created that no partition
+// index is attached to, and returns a *PartitionedIndexDataFaultError that
+// lists what it dropped and names what it left. An index adopted from a
+// partition is attached, not copied: it is removed with the parent's index or
+// by detaching its partition. The build never drops an index it did not
+// create or prove abandoned.
 //
 // Every partition's build is bounded by b, one budget per partition; every
 // other statement runs under the pool's own bounded lock and statement
