@@ -38,8 +38,10 @@ var (
 	// that other tables inherit from, or does not have the
 	// parent's columns by name, type, and collation; or when the parent's
 	// DEFAULT partition, or a partition below it, is neither a plain nor a
-	// partitioned table, whose rows the flow cannot prove online. Every one
-	// of these is read before anything is changed.
+	// partitioned table, whose rows the flow cannot prove online; or, for
+	// the online create of a partition, when a table of the partition's name
+	// holds rows or is a partitioned table. Every one of these is read
+	// before anything is changed.
 	ErrAttachPartitionTable = errors.New("the table to attach is not a standalone plain or partitioned table with the parent's columns")
 	// ErrAttachPartitionDefaultWindow is returned, before anything is
 	// added, when the parent has a DEFAULT partition and the caller did

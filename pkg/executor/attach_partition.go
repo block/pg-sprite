@@ -131,7 +131,8 @@ type attachPartitionTarget struct {
 	deflt attachProof
 	// empty is set when the table must still hold no rows when it is
 	// attached: the online create made it for a new, empty partition, and
-	// a writer may have added rows since.
+	// a writer may have added rows since. The online create's table is
+	// never partitioned; the attach refused one when it resolved the table.
 	empty bool
 }
 

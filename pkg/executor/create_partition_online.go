@@ -171,13 +171,18 @@ func refusePartitionedTable(found relationFacts) error {
 	if found.relkind != "p" {
 		return nil
 	}
-	return fmt.Errorf("%w: %s is of kind %q, and the online create makes a new, empty plain table",
-		ErrAttachPartitionTable, pgx.Identifier{found.schema, found.name}.Sanitize(), found.relkind)
+	return fmt.Errorf("%w: %s is a partitioned table, and the online create makes a new, empty plain table",
+		ErrAttachPartitionTable, pgx.Identifier{found.schema, found.name}.Sanitize())
 }
 
 // requireCreatedTableEmpty refuses, under the ATTACH's lock, the table the
-// online create attaches when it is partitioned or holds rows: the relation
-// under the name may have changed since the create step read it.
+// online create attaches when it holds rows: a writer may have added rows
+// since the create step read it. It reads the table by the OID the attach
+// resolved, under that OID's current name, so a rename is followed. Its
+// kind needs no second read: the attach refused a partitioned table when
+// it resolved this OID, and no statement turns a relation of one kind into
+// another in place, while a relation that replaced the name has another
+// OID, which the ATTACH's own proof of its names refuses.
 func requireCreatedTableEmpty(ctx context.Context, tx pgx.Tx, oid uint32) error {
 	found, ok, err := relationByOID(ctx, tx, oid)
 	if err != nil {
@@ -185,9 +190,6 @@ func requireCreatedTableEmpty(ctx context.Context, tx pgx.Tx, oid uint32) error 
 	}
 	if !ok {
 		return fmt.Errorf("%w: the table %d to attach does not exist under the ATTACH's lock", ErrAttachPartitionTable, oid)
-	}
-	if err := refusePartitionedTable(found); err != nil {
-		return err
 	}
 	return requireNoRows(ctx, tx, found.schema, found.name)
 }

@@ -267,14 +267,13 @@ func TestCreatePartitionOnlineRefusesARelationThatIsNotAPlainTableUnderTheName(t
 	})
 }
 
-// The attach step of the online create reads the table again under the
-// ATTACH's lock and refuses a partitioned one, so a partitioned table that
-// took the name after the create step read it is not attached either. The
-// step runs here on a partitioned table already given its proof, as the
-// run would resolve it, so nothing but that read stands between it and the
-// ATTACH; its partition holds a row. The same step, run as the plain online
-// attach, which takes a partitioned table, attaches it.
-func TestCreatePartitionOnlineRefusesAPartitionedTableUnderTheAttachsLock(t *testing.T) {
+// A partitioned table that took the partition's name after the create step
+// read it, here dropped and created again with PARTITION BY between the two
+// reads, is refused when the attach resolves its tables, before any step
+// adds a proof, key, index, or foreign key to it. The same table, resolved
+// for a plain online attach, which takes a partitioned table, is not
+// refused there.
+func TestCreatePartitionOnlineRefusesAPartitionedTableWhenTheAttachResolvesIt(t *testing.T) {
 	withAttachProofServer(t, func(t *testing.T, newFixture func(t *testing.T) attachProofFixture) {
 		f := newFixture(t)
 		f.exec(t, `
@@ -285,11 +284,46 @@ func TestCreatePartitionOnlineRefusesAPartitionedTableUnderTheAttachsLock(t *tes
 			CREATE TABLE %[1]s.events_2027 (
 				id bigint NOT NULL,
 				day date NOT NULL
+			) PARTITION BY RANGE (day)`)
+		attach, ok, err := statement.AttachedPartition(fmt.Sprintf(`ALTER TABLE %[1]s.events
+			ATTACH PARTITION %[1]s.events_2027
+			FOR VALUES FROM ('2027-01-01') TO ('2028-01-01')`, pgx.Identifier{f.schema}.Sanitize()))
+		require.NoError(t, err)
+		require.True(t, ok)
+		created := attachPartitionFlow{pool: f.pool, attach: attach, create: true, searchPath: AttemptSearchPath(f.schema, nil)}
+
+		_, err = created.resolve(t.Context())
+		require.ErrorIs(t, err, ErrAttachPartitionTable)
+		assert.Equal(t, CodeAttachPartitionTable, OutcomeCode(err))
+		assert.Empty(t, f.proofConstraints(t, "events_2027"))
+		assert.Empty(t, f.partitionsOf(t, "events"))
+
+		plain := created
+		plain.create = false
+		_, err = plain.resolve(t.Context())
+		require.NoError(t, err, "the plain online attach takes a partitioned table")
+	})
+}
+
+// The attach step of the online create reads the table again under the
+// ATTACH's lock and refuses it when it holds rows: a writer may insert into
+// the table between the create step, which found it empty, and the ATTACH.
+// The step runs here on the plain table the create made, already given its
+// proof, with a row inserted after the proof was validated, so nothing but
+// that read stands between the row and the ATTACH. The same step, run as
+// the plain online attach, which takes a table holding rows, attaches it.
+func TestCreatePartitionOnlineRefusesATableThatGainedRowsUnderTheAttachsLock(t *testing.T) {
+	withAttachProofServer(t, func(t *testing.T, newFixture func(t *testing.T) attachProofFixture) {
+		f := newFixture(t)
+		f.exec(t, `
+			CREATE TABLE %[1]s.events (
+				id bigint NOT NULL,
+				day date NOT NULL
 			) PARTITION BY RANGE (day);
-			CREATE TABLE %[1]s.events_2027_h1
-				PARTITION OF %[1]s.events_2027
-				FOR VALUES FROM ('2027-01-01') TO ('2027-07-01');
-			INSERT INTO %[1]s.events_2027 VALUES (5, '2027-02-01')`)
+			CREATE TABLE %[1]s.events_2027 (
+				id bigint NOT NULL,
+				day date NOT NULL
+			)`)
 		// The ATTACH the online create runs in place of
 		// CREATE TABLE events_2027 PARTITION OF events.
 		attachSQL := fmt.Sprintf(`ALTER TABLE %[1]s.events
@@ -306,8 +340,9 @@ func TestCreatePartitionOnlineRefusesAPartitionedTableUnderTheAttachsLock(t *tes
 		bound := f.proofOn(t, attachProofBound, "events_2027", check)
 		_, err = ensureAttachProof(t.Context(), f.pool, bound, attachProofTestBudget, 0, nil, nil)
 		require.NoError(t, err)
+		f.exec(t, `INSERT INTO %[1]s.events_2027 VALUES (5, '2027-02-01')`)
 		created := attachPartitionTarget{st: st, searchPath: AttemptSearchPath(f.schema, nil), parentOID: parentOID,
-			bound: bound, partitioned: true, empty: true}
+			bound: bound, empty: true}
 
 		_, err = attachPartitionOnline(t.Context(), f.pool, created, attachPartitionBudget, 0, nil, nil)
 		require.ErrorIs(t, err, ErrAttachPartitionTable)

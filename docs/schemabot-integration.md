@@ -1087,8 +1087,9 @@ below it that is neither, or whose write window is not accepted, and a bound the
 prove, so none of them leaves a table under the name. It then creates the table standalone with the
 parent's columns (`CREATE TABLE name (LIKE parent ...)`), recorded as a step of kind `table` with
 action `created`, or `found` when a rerun finds the table, and runs the online attach of it with
-the `CREATE`'s own bound. A table of that name that holds rows or is a partitioned table, when the
-run first finds it or under the `ATTACH`'s own lock, is refused with `attach-partition-table`: the
+the `CREATE`'s own bound. A table of that name that holds rows, when the run first finds it or under
+the `ATTACH`'s own lock, or that is a partitioned table, when the run first finds it or when the
+attach resolves its tables, is refused with `attach-partition-table`: the
 `CREATE` makes a new, empty plain partition. A statement with any other clause is refused with
 `attach-partition-unsupported-shape`. A host that switches on a step's `kind` should treat a kind
 it does not know as informational, since new steps may be added.
