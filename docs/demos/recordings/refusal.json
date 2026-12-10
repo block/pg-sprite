@@ -1,0 +1,35 @@
+{
+  "title": "No safe path, so nothing runs",
+  "subtitle": "pg-sprite · PostgreSQL · disposable demo database",
+  "badge": "1,000-row users table",
+  "steps": [
+    {
+      "label": "Plan",
+      "caption": "An inline UNIQUE on a new column has no online form: exit 2.",
+      "command": "pg-sprite migrate --dry-run --alter 'ALTER TABLE users ADD COLUMN code text UNIQUE'; echo \"exit code: $?\"",
+      "output": "\u001b[1mstatement 1:\u001b[0m\n  ALTER TABLE users ADD COLUMN code text UNIQUE;\n\n\u001b[1;31merror[rewrite-required]:\u001b[0m\n  refused — blocks as written and no online replacement could be\n  constructed; rewrite the change as separate online steps and dry-run\n  each one\n\n\u001b[1;36mnote[safer-idiom]:\u001b[0m\n  ADD COLUMN code — holds a blocking lock on the table for the whole\n  operation — writes (and for some forms reads) wait until it finishes\n\n\u001b[1;32mhelp[add-column-then-constraint]:\u001b[0m\n  add the plain column first, then build the constraint as a separate,\n  named ADD CONSTRAINT with its online pattern\n\n\u001b[1mdocs:\u001b[0m\n  https://github.com/block/pg-sprite/blob/main/docs/postgres-online-ddl-reference.md#rewrite-required\n  https://github.com/block/pg-sprite/blob/main/docs/postgres-online-ddl-reference.md#safer-idiom\n  https://github.com/block/pg-sprite/blob/main/docs/suggest-report.md#add-column-then-constraint\n\n\u001b[1mplan:\u001b[0m\n  public.users (PostgreSQL 16.16) — 1 statement, 0 steps to run, 1 refused\n\n\u001b[1mdry-run:\u001b[0m\n  nothing was executed\nexit code: 2",
+      "exitCode": 0
+    },
+    {
+      "label": "JSON",
+      "caption": "Automation reads the refusal as typed fields; still exit 2.",
+      "command": "pg-sprite migrate --dry-run --json --alter 'ALTER TABLE users ADD COLUMN code text UNIQUE' | jq '{disposition, guidance: .statements[0].guidance}'; echo \"exit code: $?\"",
+      "output": "{\n  \"disposition\": \"rewrite-required\",\n  \"guidance\": \"add-column-then-constraint\"\n}\nexit code: 2",
+      "exitCode": 0
+    },
+    {
+      "label": "Add column",
+      "caption": "Follow the guidance: add the plain column first.",
+      "command": "pg-sprite migrate --alter 'ALTER TABLE users ADD COLUMN code text'",
+      "output": "\u001b[1;32mexecuted natively\u001b[0m\n  \u001b[1mtable:\u001b[0m     public.users\n  \u001b[1mstatement:\u001b[0m ALTER TABLE public.users ADD COLUMN code text\n  \u001b[1mdetail:\u001b[0m    committed within budgets (lock 3s, statement 30s): the change was effectively instant",
+      "exitCode": 0
+    },
+    {
+      "label": "Plan constraint",
+      "caption": "Then the named constraint, which has a safer online sequence.",
+      "command": "pg-sprite migrate --dry-run --alter 'ALTER TABLE users ADD CONSTRAINT users_code_key UNIQUE (code)'",
+      "output": "\u001b[1mstatement 1:\u001b[0m\n  ALTER TABLE users ADD CONSTRAINT users_code_key UNIQUE (code);\n\n\u001b[1;33mwarning[safer-idiom]:\u001b[0m\n  ADD CONSTRAINT users_code_key — holds a blocking lock on the table for\n  the whole operation — writes (and for some forms reads) wait until it\n  finishes\n\n\u001b[1;36mnote:\u001b[0m\n  pg-sprite will run a safer online sequence instead:\n  1. CREATE UNIQUE INDEX CONCURRENTLY \"users_code_key\" ON \"users\" (\"code\");\n  2. ALTER TABLE \"users\" ADD CONSTRAINT \"users_code_key\" UNIQUE USING INDEX \"users_code_key\";\n\n\u001b[1;36mnote:\u001b[0m\n  each step commits on its own — not transactionally equivalent, and the\n  sequence must not run inside a transaction block\n\n\u001b[1mdocs:\u001b[0m\n  https://github.com/block/pg-sprite/blob/main/docs/postgres-online-ddl-reference.md#safer-idiom\n\n\u001b[1mplan:\u001b[0m\n  public.users (PostgreSQL 16.16) — 1 statement, 2 steps to run, 0 refused\n\n\u001b[1mdry-run:\u001b[0m\n  nothing was executed\n\n\u001b[1mapply:\u001b[0m\n  re-run without --dry-run",
+      "exitCode": 0
+    }
+  ]
+}

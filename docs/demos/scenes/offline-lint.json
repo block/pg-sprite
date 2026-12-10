@@ -1,0 +1,32 @@
+{
+  "title": "Catch a blocking change before it reaches a database",
+  "subtitle": "pg-sprite · PostgreSQL · no database connected",
+  "badge": "offline",
+  "note": "Recorded pg-sprite output with no database connected · pauses shortened",
+  "offline": true,
+  "setup": [
+    "echo 'CREATE INDEX users_email_idx ON users (email);' > change.sql"
+  ],
+  "steps": [
+    {
+      "label": "Lint",
+      "caption": "Lint the file with no database: CREATE INDEX blocks writes until it finishes.",
+      "command": "pg-sprite lint change.sql"
+    },
+    {
+      "label": "Suggest",
+      "caption": "Ask for the safer online form and its caveats.",
+      "command": "pg-sprite suggest change.sql"
+    },
+    {
+      "label": "Fix",
+      "caption": "Write the recommended statements from the JSON report into a new file.",
+      "command": "pg-sprite suggest change.sql --json | jq -r '.suggestions[].recommended[] + \";\"' > safer.sql && cat safer.sql"
+    },
+    {
+      "label": "Lint clean",
+      "caption": "The safer file lints clean.",
+      "command": "pg-sprite lint safer.sql"
+    }
+  ]
+}

@@ -1,0 +1,30 @@
+{
+  "title": "No safe path, so nothing runs",
+  "subtitle": "pg-sprite · PostgreSQL · disposable demo database",
+  "badge": "1,000-row users table",
+  "setup": [
+    "psql -q -v ON_ERROR_STOP=1 -c 'DROP TABLE IF EXISTS public.users' -c 'CREATE TABLE public.users (id bigint PRIMARY KEY, email text)' -c \"INSERT INTO public.users SELECT g, 'u' || g || '@example.com' FROM generate_series(1, 1000) g\" > /dev/null"
+  ],
+  "steps": [
+    {
+      "label": "Plan",
+      "caption": "An inline UNIQUE on a new column has no online form: exit 2.",
+      "command": "pg-sprite migrate --dry-run --alter 'ALTER TABLE users ADD COLUMN code text UNIQUE'; echo \"exit code: $?\""
+    },
+    {
+      "label": "JSON",
+      "caption": "Automation reads the refusal as typed fields; still exit 2.",
+      "command": "pg-sprite migrate --dry-run --json --alter 'ALTER TABLE users ADD COLUMN code text UNIQUE' | jq '{disposition, guidance: .statements[0].guidance}'; echo \"exit code: $?\""
+    },
+    {
+      "label": "Add column",
+      "caption": "Follow the guidance: add the plain column first.",
+      "command": "pg-sprite migrate --alter 'ALTER TABLE users ADD COLUMN code text'"
+    },
+    {
+      "label": "Plan constraint",
+      "caption": "Then the named constraint, which has a safer online sequence.",
+      "command": "pg-sprite migrate --dry-run --alter 'ALTER TABLE users ADD CONSTRAINT users_code_key UNIQUE (code)'"
+    }
+  ]
+}
