@@ -34,7 +34,8 @@ var (
 	// ErrAttachPartitionTable is returned when the table the statement
 	// attaches does not exist, is neither a plain nor a partitioned table,
 	// has a foreign table or an unfinished detach below it, is already a
-	// partition or inheritance child of another table, or does not have the
+	// partition or inheritance child of another table, is a plain table
+	// that other tables inherit from, or does not have the
 	// parent's columns by name, type, and collation; or when the parent's
 	// DEFAULT partition, or a partition below it, is neither a plain nor a
 	// partitioned table, whose rows the flow cannot prove online. Every one
@@ -175,7 +176,8 @@ type AttachPartitionReport struct {
 //
 //  1. resolves the parent, the table, and the parent's DEFAULT partition,
 //     and refuses a table that is not a standalone plain or partitioned
-//     table with the parent's columns, a partitioned one with a foreign
+//     table with the parent's columns, a plain one with inheritance
+//     children, a partitioned one with a foreign
 //     table or an unfinished detach below it, or a DEFAULT partition that
 //     is not a plain or partitioned table, or has a partition below it
 //     that is neither
@@ -436,27 +438,14 @@ func (f attachPartitionFlow) refusePrepare(ctx context.Context, m attachMembersh
 }
 
 // refuseInheritanceParent refuses a plain table that other tables inherit
-// from. PostgreSQL's ATTACH refuses an inheritance parent as a partition,
-// and every step before it would reach the children too: a CHECK or NOT
-// NULL added to the table is inherited by them. A partitioned table's
-// pg_inherits children are its partitions, which the attach takes along,
-// so the caller asks this only of a plain table.
+// from (requireNoInheritanceChildren), before the run gives it anything. A
+// partitioned table's pg_inherits children are its partitions, which the
+// attach takes along, so the caller asks this only of a plain table. The
+// attach asks again under its locks, for a child added since.
 func (f attachPartitionFlow) refuseInheritanceParent(ctx context.Context, table attachTable) error {
-	var children []string
-	err := briefTx{pool: f.pool}.read(ctx, "read the inheritance children of "+table.qualified(), func(ctx context.Context, q querier) error {
-		var err error
-		children, err = readAttachInheritanceChildren(ctx, q, table)
-		return err
+	return briefTx{pool: f.pool}.read(ctx, "read the inheritance children of "+table.qualified(), func(ctx context.Context, q querier) error {
+		return requireNoInheritanceChildren(ctx, q, table.oid, table.qualified())
 	})
-	if err != nil {
-		return err
-	}
-	if len(children) == 0 {
-		return nil
-	}
-	return fmt.Errorf("%w: %s has inheritance children %s, and PostgreSQL does not attach an inheritance parent as a partition; "+
-		"detach each child (ALTER TABLE <child> NO INHERIT %s) or drop it, then rerun",
-		ErrAttachPartitionTable, table.qualified(), strings.Join(children, ", "), table.qualified())
 }
 
 // refuseDefaultWindow refuses the DEFAULT partition named deflt unless the

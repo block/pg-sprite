@@ -200,8 +200,9 @@ const (
 	CodeAttachPartitionUnsupportedShape Code = "attach-partition-unsupported-shape"
 	// CodeAttachPartitionTable: the table the online attach attaches is not
 	// a standalone plain or partitioned table with the parent's columns, or
-	// is a partitioned one with a foreign table or an unfinished detach
-	// below it, or the parent's DEFAULT partition is not a plain or
+	// is a plain one with inheritance children, or a partitioned one with a
+	// foreign table or an unfinished detach below it, or the parent's
+	// DEFAULT partition is not a plain or
 	// partitioned table, or has a partition below it that is neither;
 	// nothing was added.
 	CodeAttachPartitionTable Code = "attach-partition-table"

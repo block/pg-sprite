@@ -450,8 +450,11 @@ func (t attachPartitionTarget) lockedWithPartitions(p attachProof) bool {
 
 // requireAttachProofTree refuses, under the ATTACH's locks, a proof's tree
 // grown since the run resolved it into one the run would have refused: the
-// DEFAULT partition's by requireAttachDefaultTree, and a partitioned table
-// being attached by requireAttachTableTree.
+// DEFAULT partition's by requireAttachDefaultTree, a partitioned table being
+// attached by requireAttachTableTree, and a plain one by
+// requireNoInheritanceChildren. The ACCESS EXCLUSIVE lock already held on
+// the table keeps a new inheritance child out, since adding one locks the
+// parent too.
 func requireAttachProofTree(ctx context.Context, tx pgx.Tx, t attachPartitionTarget, p attachProof) error {
 	switch {
 	case p.kind == attachProofDefault:
@@ -459,7 +462,7 @@ func requireAttachProofTree(ctx context.Context, tx pgx.Tx, t attachPartitionTar
 	case t.partitioned:
 		return requireAttachTableTree(ctx, tx, p.tableOID, p.qualified())
 	}
-	return nil
+	return requireNoInheritanceChildren(ctx, tx, p.tableOID, p.qualified())
 }
 
 // lockOnly locks one table, not its partitions, in mode.
@@ -554,31 +557,6 @@ func readAttachMembership(ctx context.Context, q querier, p attachProof) (attach
 		return m, fmt.Errorf("read the parents of %s: %w", p.qualified(), err)
 	}
 	return m, nil
-}
-
-// attachInheritanceChildrenSQL lists the tables that inherit from the table,
-// as qualified names. On a partitioned table these are its partitions; on a
-// plain table they are inheritance children. Every relation, function, and
-// operator is pg_catalog-qualified (CO-9).
-const attachInheritanceChildrenSQL = `SELECT pg_catalog.format('%I.%I', n.nspname, c.relname)
-	FROM pg_catalog.pg_inherits h
-	JOIN pg_catalog.pg_class c ON c.oid OPERATOR(pg_catalog.=) h.inhrelid
-	JOIN pg_catalog.pg_namespace n ON n.oid OPERATOR(pg_catalog.=) c.relnamespace
-	WHERE h.inhparent OPERATOR(pg_catalog.=) $1
-	ORDER BY 1`
-
-// readAttachInheritanceChildren lists the tables that inherit from the
-// table, as qualified names.
-func readAttachInheritanceChildren(ctx context.Context, q querier, table attachTable) ([]string, error) {
-	rows, err := q.Query(ctx, attachInheritanceChildrenSQL, table.oid)
-	if err != nil {
-		return nil, fmt.Errorf("read the inheritance children of %s: %w", table.qualified(), err)
-	}
-	children, err := pgx.CollectRows(rows, pgx.RowTo[string])
-	if err != nil {
-		return nil, fmt.Errorf("read the inheritance children of %s: %w", table.qualified(), err)
-	}
-	return children, nil
 }
 
 // isPartitionOf reports whether the table is a partition of the parent, with

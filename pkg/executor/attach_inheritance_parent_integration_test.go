@@ -1,6 +1,7 @@
 package executor
 
 import (
+	"errors"
 	"fmt"
 	"testing"
 
@@ -59,6 +60,73 @@ func TestAttachPartitionOnlineRefusesATableWithInheritanceChildren(t *testing.T)
 
 		_, err = AdmitAttachPartition(t.Context(), f.pool, fmt.Sprintf(attachOrders2027Online, f.schema), true)
 		assert.ErrorIs(t, err, ErrAttachPartitionTable)
+		// With the DEFAULT partition's window not accepted as well, the
+		// dry run names the table's children first: accepting the window
+		// would not make the attach run.
+		_, err = AdmitAttachPartition(t.Context(), f.pool, fmt.Sprintf(attachOrders2027Online, f.schema), false)
+		assert.ErrorIs(t, err, ErrAttachPartitionTable)
+		assert.NotErrorIs(t, err, ErrAttachPartitionDefaultWindow)
+
+		// The refusal left nothing behind: once the child stops inheriting,
+		// as the refusal advises, the same attach runs.
+		f.exec(t, `ALTER TABLE %[1]s.orders_2027_archive NO INHERIT %[1]s.orders_2027`)
+		rep, err = f.attachOnline(t, f.pool, attachOrders2027Online, attachFlowOptions, RunStep{})
+		require.NoError(t, err)
+		assert.True(t, rep.Attached)
+	})
+}
+
+// A table with seven inheritance children is refused with the first five
+// named and the count, not every child: a table that anchors inheritance
+// partitioning can have thousands, and the refusal reaches the verdict and
+// every surface that shows it.
+func TestAttachPartitionOnlineNamesAtMostFiveInheritanceChildren(t *testing.T) {
+	withAttachProofServer(t, func(t *testing.T, newFixture func(t *testing.T) attachProofFixture) {
+		f := newFixture(t)
+		f.exec(t, ordersAttachParent)
+		f.exec(t, `
+			CREATE TABLE %[1]s.orders_2027_c1 () INHERITS (%[1]s.orders_2027);
+			CREATE TABLE %[1]s.orders_2027_c2 () INHERITS (%[1]s.orders_2027);
+			CREATE TABLE %[1]s.orders_2027_c3 () INHERITS (%[1]s.orders_2027);
+			CREATE TABLE %[1]s.orders_2027_c4 () INHERITS (%[1]s.orders_2027);
+			CREATE TABLE %[1]s.orders_2027_c5 () INHERITS (%[1]s.orders_2027);
+			CREATE TABLE %[1]s.orders_2027_c6 () INHERITS (%[1]s.orders_2027);
+			CREATE TABLE %[1]s.orders_2027_c7 () INHERITS (%[1]s.orders_2027)`)
+
+		_, err := f.attachOnline(t, f.pool, attachOrders2027Online, attachFlowOptions, RunStep{})
+		require.ErrorIs(t, err, ErrAttachPartitionTable)
+		refusal, ok := errors.AsType[*InheritanceChildrenError](err)
+		require.True(t, ok)
+		assert.Equal(t, f.schema+".orders_2027", refusal.Table)
+		assert.Equal(t, 7, refusal.Count)
+		// The children are named in name order, so c1 to c5.
+		assert.Equal(t, []string{
+			f.schema + ".orders_2027_c1",
+			f.schema + ".orders_2027_c2",
+			f.schema + ".orders_2027_c3",
+			f.schema + ".orders_2027_c4",
+			f.schema + ".orders_2027_c5",
+		}, refusal.Named)
+	})
+}
+
+// A plain table that gains an inheritance child after its proofs were
+// validated passed the check the run made before it gave the table
+// anything. The attach step reads the children again under the ATTACH's
+// ACCESS EXCLUSIVE on the table, refuses it with the same typed error, not
+// the server's 42809, and attaches nothing.
+func TestAttachPartitionOnlineRefusesAnInheritanceChildCreatedAfterItsProof(t *testing.T) {
+	withAttachProofServer(t, func(t *testing.T, newFixture func(t *testing.T) attachProofFixture) {
+		f := newFixture(t)
+		f.exec(t, eventsAttachParent)
+		target := f.attachTarget(t)
+		f.exec(t, `
+			CREATE TABLE %[1]s.events_2027_archive ()
+				INHERITS (%[1]s.events_2027)`)
+
+		_, err := attachPartitionOnline(t.Context(), f.pool, target, attachPartitionBudget, 0, nil, nil)
+		require.ErrorIs(t, err, ErrAttachPartitionTable)
+		assert.Empty(t, f.partitionBound(t, "events_2027"), "nothing was attached")
 	})
 }
 
