@@ -6,8 +6,8 @@
   "steps": [
     {
       "label": "Start",
-      "caption": "Start a column retype on the preview route, then SIGKILL it.",
-      "command": "pg-sprite migrate --copy-and-swap --free-disk 2GiB --alter 'ALTER TABLE orders ALTER COLUMN user_id TYPE bigint' & sleep 2; kill -KILL $!; wait $! 2>/dev/null; echo \"exit code: $?\"",
+      "caption": "Start a column retype on the preview route; SIGKILL it mid-copy.",
+      "command": "pg-sprite migrate --copy-and-swap --free-disk 2GiB --alter 'ALTER TABLE orders ALTER COLUMN user_id TYPE bigint' & until ! kill -0 $! || pg-sprite status | grep -q 'in phase copying'; do sleep 0.2; done; kill -KILL $!; wait $! 2>/dev/null; echo \"exit code: $?\"",
       "output": "exit code: 137",
       "exitCode": 0
     },
@@ -16,14 +16,14 @@
       "caption": "A second later, status shows the stopped run, its slot, and how to resume.",
       "command": "sleep 1; pg-sprite status",
       "expect": "stopped in phase",
-      "output": "no active pg-sprite sessions\ncopy-and-swap runs with a checkpoint row: 1\n  public.orders: stopped in phase copying, last saved 2026-12-10T09:29:04+05:30\n    statement: ALTER TABLE public.orders ALTER COLUMN user_id TYPE bigint\n    replication slot pgsprite_ecfba0f3: inactive, wal_status reserved, retaining 100.3 MiB of WAL\n    next: re-run the same pg-sprite migrate --copy-and-swap command to resume, or abandon the change with: pg-sprite discard public.orders",
+      "output": "no active pg-sprite sessions\ncopy-and-swap runs with a checkpoint row: 1\n  public.orders: stopped in phase copying, last saved 2026-12-10T10:54:21+05:30\n    statement: ALTER TABLE public.orders ALTER COLUMN user_id TYPE bigint\n    replication slot pgsprite_ecfba0f3: inactive, wal_status reserved, retaining 1.6 KiB of WAL\n    next: re-run the same pg-sprite migrate --copy-and-swap command to resume, or abandon the change with: pg-sprite discard public.orders",
       "exitCode": 0
     },
     {
       "label": "Resume",
       "caption": "The same command resumes from the checkpoint and verifies every row.",
       "command": "pg-sprite migrate --copy-and-swap --free-disk 2GiB --alter 'ALTER TABLE orders ALTER COLUMN user_id TYPE bigint'",
-      "output": "time=2026-12-10T09:29:07.389+05:30 level=INFO msg=\"attempting to resume a stopped copy-and-swap run\" schema=public table=orders phase=copying last_saved=2026-12-10T09:29:04.981+05:30 route=copy-and-swap\n\u001b[1;32mexecuted via copy-and-swap\u001b[0m\n  \u001b[1mtable:\u001b[0m     public.orders\n  \u001b[1mstatement:\u001b[0m ALTER TABLE public.orders ALTER COLUMN user_id TYPE bigint\n  \u001b[1mdetail:\u001b[0m    verified 2000000 rows in 26 chunks; the retained source is dropped; the new table was analyzed before the swap, so the planner has its statistics",
+      "output": "time=2026-12-10T10:54:28.411+05:30 level=INFO msg=\"attempting to resume a stopped copy-and-swap run\" schema=public table=orders phase=copying last_saved=2026-12-10T10:54:21.504+05:30 route=copy-and-swap\n\u001b[1;32mexecuted via copy-and-swap\u001b[0m\n  \u001b[1mtable:\u001b[0m     public.orders\n  \u001b[1mstatement:\u001b[0m ALTER TABLE public.orders ALTER COLUMN user_id TYPE bigint\n  \u001b[1mdetail:\u001b[0m    verified 2000000 rows in 31 chunks; the retained source is dropped; the new table was analyzed before the swap, so the planner has its statistics",
       "exitCode": 0
     },
     {

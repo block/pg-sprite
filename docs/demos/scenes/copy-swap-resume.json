@@ -10,8 +10,8 @@
   "steps": [
     {
       "label": "Start",
-      "caption": "Start a column retype on the preview route, then SIGKILL it.",
-      "command": "pg-sprite migrate --copy-and-swap --free-disk 2GiB --alter 'ALTER TABLE orders ALTER COLUMN user_id TYPE bigint' & sleep 2; kill -KILL $!; wait $! 2>/dev/null; echo \"exit code: $?\""
+      "caption": "Start a column retype on the preview route; SIGKILL it mid-copy.",
+      "command": "pg-sprite migrate --copy-and-swap --free-disk 2GiB --alter 'ALTER TABLE orders ALTER COLUMN user_id TYPE bigint' & until ! kill -0 $! || pg-sprite status | grep -q 'in phase copying'; do sleep 0.2; done; kill -KILL $!; wait $! 2>/dev/null; echo \"exit code: $?\""
     },
     {
       "label": "Status",
