@@ -47,6 +47,17 @@ own, which `--statement-timeout` does not extend: a concurrent index build
 RDS and Aurora endpoints are verified against an embedded CA bundle without
 any flag.
 
+To refuse any connection that does not negotiate a post-quantum key exchange,
+pass `--require-pq-tls` (or `PGSPRITE_REQUIRE_PQ_TLS=true`). Every session
+then offers only `X25519MLKEM768` over TLS 1.3. The URL must verify the server
+(`sslmode=verify-full` or `verify-ca`, or `--ca-cert`), or the command is
+refused before it connects. The server must support the group: PostgreSQL 18
+or later with it in `ssl_groups`, built against a TLS library that implements
+it. A server that cannot negotiate it refuses the handshake, and the command
+fails with that server's TLS alert (`remote error: tls: handshake failure`).
+Behind a connection pooler or proxy the requirement covers the hop to the
+pooler, not the hop from the pooler to PostgreSQL.
+
 The connecting role needs more than `SELECT` for most changes: ownership (or
 membership in the owning role) for `ALTER TABLE`, and replication access for a
 live table rewrite. [engine-role.md](engine-role.md) lists each grant, and a
@@ -323,8 +334,9 @@ cannot apply here. The other acknowledgements work the same way:
 
   See [lock-budgeted-passthrough.md](lock-budgeted-passthrough.md).
 - `--accept-default-write-window SCHEMA.TABLE` lets an
-  `ATTACH PARTITION ... FOR VALUES` run online on a table that has a `DEFAULT`
-  partition. To spare the attach a scan of the `DEFAULT` partition, the run
+  `ATTACH PARTITION ... FOR VALUES`, or a bare
+  `CREATE TABLE ... PARTITION OF ... FOR VALUES`, run online on a table that
+  has a `DEFAULT` partition. To spare the attach a scan of the `DEFAULT` partition, the run
   adds a `CHECK` to it that excludes the new bound, so from then until the
   attach commits, a write the table routes there inside the new bound fails
   with SQLSTATE `23514`. The window lasts as long as that `CHECK`'s validation
@@ -332,7 +344,7 @@ cannot apply here. The other acknowledgements work the same way:
   attach. A plain stop takes the `CHECK` off again; a run killed without that
   chance (SIGKILL, a lost host) leaves it, and the window, until the same
   statement is run again. Name the partitioned table, not the partition being
-  attached. With `--dry-run`, the dry run plans the attach as the accepted run
+  attached or created. With `--dry-run`, the dry run plans the attach as the accepted run
   takes it: the text plan warns of the window
   (`warning[default-write-window]`), and the JSON plan's statement carries
   `accepts_default_write_window: true`, both only when the table has a
@@ -1288,7 +1300,7 @@ and row, checksum, and catch-up counters directly; that snapshot is the
 $ pg-sprite migrate --dry-run --json --alter "ALTER TABLE orders ADD COLUMN ref text UNIQUE" > plan.json; echo $?
 2
 $ jq -c '{format_version, table, disposition}' plan.json
-{"format_version": 56,"table":"orders","disposition":"rewrite-required"}
+{"format_version": 57,"table":"orders","disposition":"rewrite-required"}
 ```
 
 The exit code answers the question a pipeline asks first, without parsing

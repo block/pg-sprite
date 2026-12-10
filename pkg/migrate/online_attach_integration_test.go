@@ -277,5 +277,45 @@ func TestRunAttachesAPartitionOnline(t *testing.T) {
 			assert.Equal(t, verdict.ReasonRewriteRequired, v.Reason)
 			assert.Empty(t, partitionBoundOf(t, pool, schema, "orders_2027"))
 		})
+
+		// The parent's foreign key references accounts, partitioned in two.
+		// The online attach gives orders_2027 that key, validated against
+		// rows in both partitions of accounts, and the ATTACH adopts it, so
+		// orders_2027 ends with one foreign key to accounts, attached to the
+		// parent's, beside PostgreSQL's own copies for accounts' partitions.
+		t.Run("runs under a foreign key to a partitioned table", func(t *testing.T) {
+			pool, opts, schema := newSchema(t)
+			_, err := pool.Exec(t.Context(), fmt.Sprintf(`
+				CREATE TABLE %[1]s.accounts (
+				    id bigint PRIMARY KEY
+				) PARTITION BY RANGE (id);
+				CREATE TABLE %[1]s.accounts_low PARTITION OF %[1]s.accounts
+				    FOR VALUES FROM (0) TO (100);
+				CREATE TABLE %[1]s.accounts_high PARTITION OF %[1]s.accounts
+				    FOR VALUES FROM (100) TO (1000);
+				INSERT INTO %[1]s.accounts SELECT g FROM generate_series(1, 999) g;
+				ALTER TABLE %[1]s.orders
+				    ADD COLUMN account_id bigint
+				    CONSTRAINT orders_account_fk REFERENCES %[1]s.accounts (id);
+				ALTER TABLE %[1]s.orders_2027 ADD COLUMN account_id bigint;
+				UPDATE %[1]s.orders_2027 SET account_id = id * 3`, schema))
+			require.NoError(t, err)
+
+			v, err := migrate.Run(t.Context(), pool, parseOne(t, fmt.Sprintf(attachOrders2027, schema)), opts)
+			require.NoError(t, err)
+			assert.Equal(t, verdict.OutcomeExecuted, v.Outcome, v.Detail)
+			assert.Equal(t, "FOR VALUES FROM ('2027-01-01') TO ('2028-01-01')", partitionBoundOf(t, pool, schema, "orders_2027"))
+			var adopted int
+			require.NoError(t, pool.QueryRow(t.Context(), `
+				SELECT count(*)
+				  FROM pg_constraint k
+				  JOIN pg_constraint parent ON parent.oid = k.conparentid
+				 WHERE k.conrelid = $1::regclass
+				   AND k.contype = 'f'
+				   AND k.confrelid = $2::regclass
+				   AND parent.conname = 'orders_account_fk'`,
+				pgx.Identifier{schema, "orders_2027"}.Sanitize(), pgx.Identifier{schema, "accounts"}.Sanitize()).Scan(&adopted))
+			assert.Equal(t, 1, adopted, "orders_2027's one foreign key to accounts is attached to the parent's")
+		})
 	})
 }

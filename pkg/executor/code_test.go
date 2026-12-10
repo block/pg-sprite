@@ -427,6 +427,7 @@ func TestCodePermanentClassifiesEveryCode(t *testing.T) {
 		executor.CodeEnumLabelExists:                        true,
 		executor.CodeEnumNeighborMissing:                    true,
 		executor.CodeEnumTypeCreateMismatch:                 true,
+		executor.CodeSequenceCreateMismatch:                 true,
 		executor.CodeTableNotFound:                          true,
 		executor.CodeDataFault:                              true,
 		executor.CodeResourceExhausted:                      true,

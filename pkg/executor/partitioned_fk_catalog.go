@@ -40,11 +40,15 @@ type resolvedFK struct {
 }
 
 // resolveFKReference resolves the referenced table by name and its
-// referenced columns by name. Only a plain table is taken: a partitioned
-// referenced table makes the parent's statement clone the foreign key onto
-// every referenced partition, which this build neither proves nor reads
-// back.
-func resolveFKReference(ctx context.Context, q querier, spec partitionedFKSpec) (fkReference, error) {
+// referenced columns by name. A plain table is taken. A partitioned one is
+// taken only when takePartitioned is set: its foreign key puts one more
+// foreign key per referenced partition on the referencing table, and the
+// partitioned foreign key build, whose parent statement would clone those
+// onto every partition, neither proves nor reads them back. A plain table's
+// ADD FOREIGN KEY makes those copies itself, beside the one foreign key the
+// leaf step reads back by its definition, the referenced table's OID
+// included, and the attach clones them from the parent's.
+func resolveFKReference(ctx context.Context, q querier, spec partitionedFKSpec, takePartitioned bool) (fkReference, error) {
 	name := qualifiedName(spec.refSchema, spec.refTable)
 	rel, found, err := relationByName(ctx, q, spec.refSchema, spec.refTable)
 	if err != nil {
@@ -53,7 +57,7 @@ func resolveFKReference(ctx context.Context, q querier, spec partitionedFKSpec) 
 	if !found {
 		return fkReference{}, fmt.Errorf("resolve referenced table %s: %w", name, ErrTableNotFound)
 	}
-	if rel.relkind != "r" {
+	if !takesReferencedKind(rel.relkind, takePartitioned) {
 		return fkReference{}, fmt.Errorf("%w: %s is %s, not a plain table",
 			ErrPartitionedForeignKeyReferencedTable, name, describeRelation(rel))
 	}
@@ -62,6 +66,15 @@ func resolveFKReference(ctx context.Context, q querier, spec partitionedFKSpec) 
 		return fkReference{}, err
 	}
 	return fkReference{oid: rel.oid, schema: rel.schema, table: rel.name, attnums: attnums}, nil
+}
+
+// takesReferencedKind reports whether resolveFKReference takes a referenced
+// relation of kind relkind.
+func takesReferencedKind(relkind string, takePartitioned bool) bool {
+	if relkind == "r" {
+		return true
+	}
+	return relkind == "p" && takePartitioned
 }
 
 const fkColumnSQL = `SELECT a.attnum
