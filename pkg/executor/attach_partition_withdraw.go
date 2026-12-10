@@ -2,6 +2,7 @@ package executor
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/jackc/pgx/v5"
@@ -42,20 +43,25 @@ const (
 // statement runs under the pool's lock_timeout and statement_timeout.
 // Without the table lock it is still safe: the ATTACH holds ACCESS
 // EXCLUSIVE on the DEFAULT partition until it ends and drops the proof in
-// its own transaction, so the withdrawal, which locks the DEFAULT partition
-// before it reads, sees the attach either committed, and keeps out, or
-// rolled back.
+// its own transaction, and so does the proof's ADD until its COMMIT ends, so
+// the withdrawal, which locks the DEFAULT partition before it reads, sees
+// each of them either committed or rolled back.
+//
+// The one stop that reads without that lock is the refusal of the write
+// window, which refusePrepare returns before the run adds anything, so no
+// COMMIT of this run's proof can be deciding: a proof the read does not see
+// is a proof no one added, and the refusal returns at once, without waiting
+// behind a reader of the DEFAULT partition. Every other stop, one whose
+// proof COMMIT has an unknown outcome among them, takes the locked path.
 func (f attachPartitionFlow) withdrawDefaultProof(ctx context.Context, target attachPartitionTarget, cause error) error {
 	proof := target.deflt
 	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), f.opts.HolderWait+sessionCleanupTimeout)
 	defer cancel()
-	// A run stopped before it added the proof, such as by a refusal of the
-	// write window, with no proof an earlier run left, has nothing to take
-	// off: the run's error returns at once, without waiting behind a reader
-	// of the DEFAULT partition or locking it. A read that fails falls
-	// through to the locked withdrawal, which reads the proof again and
-	// reports its own failure with the statement that drops it.
-	if absent, readErr := defaultProofAbsent(cleanupCtx, f, proof); readErr == nil && absent {
+	// A proof an earlier run left is seen, and is dropped under the lock
+	// below; a read that fails also takes the locked path, which reads the
+	// proof again and reports its own failure with the statement that drops
+	// it.
+	if errors.Is(cause, ErrAttachPartitionDefaultWindow) && defaultProofAbsent(cleanupCtx, f, proof) {
 		return cause
 	}
 	withdrawn, err := dropDefaultProofUnlessAttached(cleanupCtx, f, target)
@@ -78,10 +84,9 @@ func (f attachPartitionFlow) withdrawDefaultProof(ctx context.Context, target at
 
 // defaultProofAbsent reads, in one brief read-only transaction that takes
 // no lock on the DEFAULT partition, whether nothing holds the proof's name
-// there. A proof this run added is committed and seen, and an ATTACH that
-// committed dropped it in its own transaction, which leaves nothing to
-// withdraw either way.
-func defaultProofAbsent(ctx context.Context, f attachPartitionFlow, proof attachProof) (bool, error) {
+// there. It is false when the read fails, so the caller takes the locked
+// path.
+func defaultProofAbsent(ctx context.Context, f attachPartitionFlow, proof attachProof) bool {
 	var absent bool
 	// INV: LK-1 — the run holds the parent's advisory table lock, so no other
 	// run adds the proof after this read; a run that lost the lock leaves any
@@ -94,7 +99,10 @@ func defaultProofAbsent(ctx context.Context, f attachPartitionFlow, proof attach
 		absent = state == attachProofAddNeeded
 		return nil
 	})
-	return absent, err
+	if err != nil {
+		return false
+	}
+	return absent
 }
 
 // dropDefaultProofUnlessAttached waits outside the lock queue, up to the

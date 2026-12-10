@@ -2,11 +2,15 @@ package executor
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/block/pg-sprite/pkg/statement"
 )
 
 // A run refused for a write window the caller did not accept has added
@@ -38,6 +42,45 @@ func TestAttachPartitionOnlineRefusesTheWriteWindowAtOnceBesideAReaderOfTheDefau
 		assert.Empty(t, rep.Steps)
 		assert.Empty(t, f.proofConstraints(t, "orders_2027"))
 		assert.Empty(t, f.proofConstraints(t, "orders_default"))
+	})
+}
+
+// A run stopped by a COMMIT of its DEFAULT proof whose outcome is unknown
+// may still be committing it: the ADD holds the DEFAULT partition and is
+// not yet visible to other sessions, so a read without a lock sees no proof
+// a moment before it lands. Only the write window's refusal, which comes
+// before the run adds anything, returns without the lock; this stop takes
+// the locked path, which queues behind the ADD and, when its lock_timeout
+// runs out first, reports the CHECK the DEFAULT partition may still carry.
+// The in-flight COMMIT is modelled by a session that has added the proof
+// and not committed.
+func TestAttachPartitionWithdrawLocksTheDefaultPartitionAfterAnUnknownProofCommit(t *testing.T) {
+	withAttachProofServer(t, func(t *testing.T, newFixture func(t *testing.T) attachProofFixture) {
+		f := newFixture(t)
+		f.exec(t, eventsAttachParent)
+		target := f.attachTarget(t, attachProofDefault)
+		attach, ok, err := statement.AttachedPartition(attachEvents2027Unqualified)
+		require.NoError(t, err)
+		require.True(t, ok)
+		committing, err := f.pool.Begin(t.Context())
+		require.NoError(t, err)
+		t.Cleanup(func() { assert.NoError(t, committing.Rollback(context.WithoutCancel(t.Context()))) })
+		_, err = committing.Exec(t.Context(), target.deflt.addSQL())
+		require.NoError(t, err)
+		flow := attachPartitionFlow{
+			pool:   f.pool,
+			attach: attach,
+			opts:   AttachPartitionOptions{HolderWait: time.Second},
+			rep:    &AttachPartitionReport{},
+		}
+		cause := &CommitOutcomeUnknownError{Err: errors.New("the connection was lost during COMMIT")}
+
+		err = flow.withdrawDefaultProof(t.Context(), target, cause)
+
+		require.ErrorIs(t, err, cause)
+		pgErr, ok := errors.AsType[*pgconn.PgError](err)
+		require.True(t, ok, "the locked path ran and its lock request timed out behind the ADD: %v", err)
+		assert.Equal(t, "55P03", pgErr.Code)
 	})
 }
 
