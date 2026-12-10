@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/url"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -190,4 +191,36 @@ func TestDiffSourceDirExplainsAPlanRoleWithoutCreateDB(t *testing.T) {
 	assert.Contains(t, err.Error(), "the --scratch-url role cannot create the scratch database. Grant it CREATEDB")
 	assert.Empty(t, out.String())
 	assert.Equal(t, before, scratchDatabases(t, admin))
+}
+
+// With no --scratch-url, a --source-dir run starts an embedded PostgreSQL
+// of the --scratch-version major for itself, plans on it as it plans on a
+// server of the operator's own, and stops it when the run ends. Nothing the
+// server wrote is left in the temporary directory.
+func TestDiffSourceDirPlansOnAnEmbeddedServerWhenNoScratchURLIsGiven(t *testing.T) {
+	source := writeDesiredTree(t, betweenDirectoriesSource)
+	target := writeDesiredTree(t, betweenDirectoriesTarget)
+	tmp := t.TempDir()
+	t.Setenv("TMPDIR", tmp)
+	diff := &DiffCmd{SourceDir: source, TargetDir: target, ScratchVersion: 16, Schema: "public", JSON: true}
+
+	var out strings.Builder
+	require.NoError(t, diff.run(t.Context(), &out), out.String())
+
+	var report struct {
+		directoryReportForTest
+		SourceOnly []string `json:"source_only"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(out.String()), &report), "the report is all the run writes: %s", out.String())
+	assert.Equal(t, []string{"table audit"}, report.SourceOnly)
+	assert.Equal(t, desiredTally{Files: 3, Changes: 2, NoChanges: 1}, report.Summary)
+	require.Len(t, report.Files, 3)
+	var usersPlan plan.Report
+	require.NoError(t, json.Unmarshal(report.Files[2].Result, &usersPlan))
+	require.Len(t, usersPlan.Statements, 1)
+	assert.Equal(t, "ALTER TABLE public.users ADD COLUMN name text", usersPlan.Statements[0].SQL)
+
+	left, err := os.ReadDir(tmp)
+	require.NoError(t, err)
+	assert.Empty(t, left, "the run removes the embedded server's files and log")
 }

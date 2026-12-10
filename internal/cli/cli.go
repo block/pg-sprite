@@ -291,17 +291,18 @@ func (c *PullCmd) Run(ctx context.Context) error { return c.run(ctx, os.Stdout) 
 // front-end): introspect the live table, materialize the desired state on a
 // rolled-back scratch schema, and print the ordered plan without executing
 // anything. With --source-dir and --target-dir it reads no live database:
-// the source directory's schema, loaded into a scratch database on the
-// --scratch-url server, stands in for it.
+// the source directory's schema, loaded into a scratch database on an
+// embedded PostgreSQL or the --scratch-url server, stands in for it.
 type DiffCmd struct {
 	URL          string `help:"PostgreSQL connection URL or key=value DSN of the database --desired is diffed against. Required with --desired; refused with --source-dir, which never connects to it." env:"PGSPRITE_URL"`
 	SessionFlags `embed:""`
 	OutputFlags  `embed:""`
 
 	Desired          string   `help:"Path to the desired-state .sql file, or to a directory: every *.sql file under it, recursively, is diffed in one run over one connection pool, enum types first and tables next, each file in path order within its kind, with a verdict per file and a closing summary. The run exits 1 when any file failed, else 2 when any file was refused, else 0. Required unless --source-dir and --target-dir are given." name:"desired" type:"path" placeholder:"PATH"`
-	SourceDir        string   `help:"Diff two directories of schema files without connecting to the database they describe: the schema the *.sql files under DIR declare is loaded into a scratch database that pg-sprite creates on the --scratch-url server and drops when the run ends, and every file under --target-dir is diffed against it as a --desired directory run diffs against a live database. Requires --target-dir and --scratch-url; cannot be combined with --desired or --url." name:"source-dir" type:"existingdir" placeholder:"DIR"`
+	SourceDir        string   `help:"Diff two directories of schema files without connecting to the database they describe: the schema the *.sql files under DIR declare is loaded into a scratch database that pg-sprite creates and drops when the run ends, on an embedded PostgreSQL it starts for the run or on the --scratch-url server, and every file under --target-dir is diffed against it as a --desired directory run diffs against a live database. Requires --target-dir; cannot be combined with --desired or --url." name:"source-dir" type:"existingdir" placeholder:"DIR"`
 	TargetDir        string   `help:"The directory of schema files a --source-dir run plans toward." name:"target-dir" type:"existingdir" placeholder:"DIR"`
-	ScratchURL       string   `help:"PostgreSQL connection URL or key=value DSN of the server a --source-dir run plans on. Its role needs CREATEDB: the run creates one database named pg_sprite_scratch_ and a random suffix, works only inside it, and drops it. Use a server with the PostgreSQL version and extensions of the database the files describe, such as a local container." name:"scratch-url" env:"PGSPRITE_SCRATCH_URL" placeholder:"URL"`
+	ScratchURL       string   `help:"PostgreSQL connection URL or key=value DSN of a server for a --source-dir run to plan on, in place of the embedded PostgreSQL it starts otherwise. Its role needs CREATEDB: the run creates one database named pg_sprite_scratch_ and a random suffix, works only inside it, and drops it. Use a server with the PostgreSQL version and extensions of the database the files describe." name:"scratch-url" env:"PGSPRITE_SCRATCH_URL" placeholder:"URL"`
+	ScratchVersion   int      `help:"PostgreSQL major version (14 to 18) of the embedded server a --source-dir run starts when --scratch-url is not given; match the database the files describe. 0, the default, starts 18. The first run of each version downloads it once, checked against its published checksum, into ~/.embedded-postgres-go." name:"scratch-version" placeholder:"MAJOR"`
 	Exclude          []string `help:"Leave out of a --desired directory run, or out of both directories of a --source-dir run, each file or directory whose path relative to the directory matches GLOB (path.Match syntax, / separated), such as seeds or schema.sql; a matched directory leaves out everything under it. Repeat or comma-separate for several." name:"exclude" placeholder:"GLOB"`
 	Schema           string   `help:"Schema containing the live table." default:"public"`
 	ExtensionSchema  []string `help:"Schema whose extension types, functions, and operators the desired file names unqualified, such as extensions for a column typed citext; repeat or comma-separate for several, searched in order after --schema and public. Plans still print each such name qualified. Not supported for a file that declares row security." name:"extension-schema" placeholder:"SCHEMA"`
@@ -359,7 +360,8 @@ func (c *DiffCmd) betweenDirectories() bool {
 // validateBetweenDirectories holds a --source-dir run to its own flags. It
 // never connects to --url, so a URL given there, or left in PGSPRITE_URL,
 // is refused rather than ignored: the operator learns that the run plans on
-// --scratch-url alone instead of believing it read the database --url names.
+// a scratch database alone instead of believing it read the database --url
+// names.
 func (c *DiffCmd) validateBetweenDirectories() error {
 	switch {
 	case c.SourceDir == "":
@@ -369,9 +371,11 @@ func (c *DiffCmd) validateBetweenDirectories() error {
 	case c.Desired != "":
 		return errors.New("--desired cannot be combined with --source-dir: --target-dir already names the desired files")
 	case c.URL != "":
-		return errors.New("--url cannot be combined with --source-dir, which plans on --scratch-url and never connects to --url: drop --url, or unset PGSPRITE_URL")
-	case c.ScratchURL == "":
-		return errors.New("--source-dir needs --scratch-url: name a PostgreSQL server where pg-sprite can create a scratch database to plan on")
+		return errors.New("--url cannot be combined with --source-dir, which plans on a scratch database and never connects to --url: drop --url, or unset PGSPRITE_URL")
+	case c.ScratchURL != "" && c.ScratchVersion != 0:
+		return errors.New("--scratch-version cannot be combined with --scratch-url: it chooses the embedded server, and --scratch-url plans on a server of your own")
+	case c.ScratchVersion != 0 && !isScratchServerVersion(c.ScratchVersion):
+		return fmt.Errorf("--scratch-version %d is not a PostgreSQL major pg-sprite supports: use 14, 15, 16, 17, or 18", c.ScratchVersion)
 	case len(c.ExtensionSchema) > 0:
 		return errors.New("--extension-schema cannot be combined with --source-dir: the scratch database holds only what the source files declare")
 	case len(c.ForeignKeySchema) > 0:
@@ -391,6 +395,8 @@ func (c *DiffCmd) validateAgainstDatabase() error {
 		return errors.New("missing flags: --url=STRING (or set PGSPRITE_URL)")
 	case c.ScratchURL != "":
 		return errors.New("--scratch-url applies only with --source-dir and --target-dir; --desired runs against --url")
+	case c.ScratchVersion != 0:
+		return errors.New("--scratch-version applies only with --source-dir and --target-dir; --desired runs against --url")
 	}
 	return nil
 }

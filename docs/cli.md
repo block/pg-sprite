@@ -702,12 +702,10 @@ summary:
 
 To review what changes between two versions of a schema directory, such as
 the one on `main` and the one in a pull request, without connecting to a
-database that holds either, give `diff` both directories and a PostgreSQL
-server to plan on:
+database that holds either, give `diff` both directories:
 
 ```console
-$ pg-sprite diff --source-dir main/schema --target-dir schema \
-    --scratch-url postgres://postgres@localhost:5432/postgres
+$ pg-sprite diff --source-dir main/schema --target-dir schema --scratch-version 16
 source directory: /srv/app/main/schema
   loaded into a scratch database, which each plan below reads as the live schema
 
@@ -729,17 +727,22 @@ summary:
   2 files: 1 with changes, 1 with no changes, 0 refused, 0 errors
 ```
 
-- pg-sprite creates a database named `pg_sprite_scratch_` and a random suffix on
-  the `--scratch-url` server, loads the schema the `--source-dir` files declare
-  into it, diffs every `--target-dir` file against it exactly as
-  `diff --desired DIR` diffs against a live database, and drops it when the
-  run ends, also when the run fails or is interrupted. It creates nothing
-  else on the server and never connects to `--url`, which the run refuses,
-  also from `PGSPRITE_URL`.
-- The `--scratch-url` role needs `CREATEDB`. A local container is enough:
-  `docker run -e POSTGRES_HOST_AUTH_METHOD=trust -p 5432:5432 postgres:16`.
-  Use the PostgreSQL major version, and any extensions in `template1`, of the
-  database the files describe, since the plan depends on both.
+- pg-sprite starts a PostgreSQL server of its own on a free port of
+  `127.0.0.1`, plans on it, and stops it when the run ends, removing its
+  files. `--scratch-version` picks the major version, 14 to 18, and defaults
+  to 18; use the one of the database the files describe, since the plan
+  depends on it. The first run of each version downloads that version's
+  server from Maven Central, checks it against its published SHA-256, and
+  keeps it in `~/.embedded-postgres-go` for later runs. Docker is not needed.
+- To plan on a server you run instead, such as one with the extensions the
+  files use, pass `--scratch-url` (or set `PGSPRITE_SCRATCH_URL`); it cannot
+  be combined with `--scratch-version`. Its role needs `CREATEDB`.
+- On that server, pg-sprite creates a database named `pg_sprite_scratch_` and
+  a random suffix, loads the schema the `--source-dir` files declare into it,
+  diffs every `--target-dir` file against it exactly as `diff --desired DIR`
+  diffs against a live database, and drops it when the run ends, also when
+  the run fails or is interrupted. It creates nothing else on the server and
+  never connects to `--url`, which the run refuses, also from `PGSPRITE_URL`.
 - Every source file must be a desired file: one that is not fails the run
   before anything is created, since the plan would not describe the source.
   `--exclude` applies to both directories. A file whose foreign key names a

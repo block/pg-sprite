@@ -51,42 +51,74 @@ func (c *DiffCmd) runBetweenDirectories(ctx context.Context, out io.Writer) (err
 	}
 	sourceOnly := sourceOnlyObjects(sources, classifyDesiredFiles(targetPaths))
 
-	scratch, err := createScratchDatabase(ctx, c.config(c.ScratchURL))
+	serverURL := c.ScratchURL
+	if serverURL == "" {
+		server, err := startScratchServer(ctx, c.scratchVersion(), c.scratchServerLog())
+		if err != nil {
+			return err
+		}
+		c.diag().Debug("started embedded PostgreSQL server", "version", c.scratchVersion(), "directory", server.dir)
+		defer func() {
+			err = withCleanupError(err, server.stop())
+		}()
+		serverURL = server.url
+	}
+	scratch, err := createScratchDatabase(ctx, c.config(serverURL))
 	if err != nil {
 		return err
 	}
 	c.diag().Debug("created scratch database", "database", scratch.name)
 	defer func() {
-		err = withDropError(err, scratch.drop(ctx))
+		err = withCleanupError(err, scratch.drop(ctx))
 	}()
 	if err := scratch.load(ctx, c.Schema, sources); err != nil {
 		return err
 	}
 
 	planCmd := *c
-	planCmd.SourceDir, planCmd.TargetDir, planCmd.ScratchURL = "", "", ""
-	planCmd.URL = c.ScratchURL
+	planCmd.SourceDir, planCmd.TargetDir, planCmd.ScratchURL, planCmd.ScratchVersion = "", "", "", 0
+	planCmd.URL = serverURL
 	planCmd.database = scratch.name
 	planCmd.Desired = c.TargetDir
 	planCmd.source = &loadedSource{dir: c.SourceDir, only: sourceOnly}
 	return planCmd.runDirectory(ctx, out)
 }
 
-// withDropError is the run's result once the scratch database's drop has
-// run. A database left behind fails the run and is printed, whatever the
-// plans said: a refusal or an accepted-blocking verdict exits with its own
-// code and prints no error, so keeping its identity would leave the
-// operator no word of the database. Their verdicts are already printed, so
-// the drop error alone replaces them. Any other error is kept beside it.
-func withDropError(runErr, dropErr error) error {
+// withCleanupError is the run's result once one of its cleanups, the drop
+// of the scratch database or the stop of the embedded server, has run.
+// Something left behind fails the run and is printed, whatever the plans
+// said: a refusal or an accepted-blocking verdict exits with its own code
+// and prints no error, so keeping its identity would leave the operator no
+// word of what was left. Their verdicts are already printed, so the cleanup
+// error alone replaces them. Any other error is kept beside it.
+func withCleanupError(runErr, cleanupErr error) error {
 	switch {
-	case dropErr == nil:
+	case cleanupErr == nil:
 		return runErr
 	case runErr == nil, isVerdictOutcome(runErr):
-		return dropErr
+		return cleanupErr
 	default:
-		return errors.Join(runErr, dropErr)
+		return errors.Join(runErr, cleanupErr)
 	}
+}
+
+// scratchVersion is the PostgreSQL major of the embedded server the run
+// starts.
+func (c *DiffCmd) scratchVersion() int {
+	if c.ScratchVersion == 0 {
+		return defaultScratchServerVersion
+	}
+	return c.ScratchVersion
+}
+
+// scratchServerLog is where the embedded server's own log goes: the
+// diagnostics stream under --debug, nowhere otherwise. It never goes to
+// stdout, which carries the plans and the --json document.
+func (c *DiffCmd) scratchServerLog() io.Writer {
+	if c.Debug {
+		return c.diagWriter()
+	}
+	return io.Discard
 }
 
 // isVerdictOutcome reports whether err is a verdict the command already
