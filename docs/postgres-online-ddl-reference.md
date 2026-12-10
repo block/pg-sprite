@@ -284,8 +284,8 @@ codes are in [capabilities.md](capabilities.md#partitioned-tables), and what `--
 shows is the [`online-attach` execution contract](plan-report.md#execution-contracts-execution-safer_sql_execution).
 It refuses a parent that has a `DEFAULT` partition, a bound it cannot prove with a `CHECK`
 (such as an expression or collated partition key), and a parent index, key, or foreign key
-it cannot give the table (such as an `EXCLUDE` constraint or a `DEFERRABLE` key), and
-`ATTACH PARTITION ... DEFAULT` stays refused; for those the manual steps below remain the
+it cannot give the table (such as an `EXCLUDE` constraint or a `DEFERRABLE` key); for
+those the manual steps below remain the
 online path, where you write the proof yourself
 ([limitations](limitations.md#boundaries-at-a-glance)).
 The rest of this section explains what the attach proves and how to do it by hand.

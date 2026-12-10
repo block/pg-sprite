@@ -237,21 +237,6 @@ func TestAttachPartitionOnlineRefusesAPartitionOfAnotherParent(t *testing.T) {
 	})
 }
 
-// Attaching a DEFAULT partition needs a proof against every other
-// partition's bound, which the run does not derive: it is refused before
-// the run takes the lock.
-func TestAttachPartitionOnlineRefusesADefaultBound(t *testing.T) {
-	withAttachProofServer(t, func(t *testing.T, newFixture func(t *testing.T) attachProofFixture) {
-		f := newFixture(t)
-		f.exec(t, ordersAttachParent)
-		f.exec(t, `ALTER TABLE %[1]s.orders DETACH PARTITION %[1]s.orders_default`)
-
-		_, err := f.attachOnline(t, f.pool, `ALTER TABLE %[1]s.orders
-			ATTACH PARTITION orders_default DEFAULT`, attachFlowOptions, RunStep{})
-		require.ErrorIs(t, err, ErrAttachPartitionUnsupportedShape)
-	})
-}
-
 // lastIndex is the index of the last notice equal to want, -1 for none.
 func lastIndex(notices []string, want string) int {
 	for i, notice := range slices.Backward(notices) {

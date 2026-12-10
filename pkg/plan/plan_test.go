@@ -1517,11 +1517,11 @@ func TestFingerprintCoversOnlineAttachExecution(t *testing.T) {
 		"the online attach is not the ATTACH as written")
 }
 
-// RouteOnlineAttach lifts a rewrite-required ATTACH PARTITION ... FOR
-// VALUES to the online attach and leaves a DEFAULT bound rewrite-required.
-// A report whose other statement still needs a rewrite stays
-// rewrite-required although the attach itself executes.
-func TestRouteOnlineAttachLiftsOnlyABoundedAttach(t *testing.T) {
+// RouteOnlineAttach lifts a rewrite-required ATTACH PARTITION, FOR VALUES
+// or DEFAULT, to the online attach. A report whose other statement still
+// needs a rewrite stays rewrite-required although the attach itself
+// executes.
+func TestRouteOnlineAttachLiftsAnAttach(t *testing.T) {
 	const bounded = `ALTER TABLE app.events ATTACH PARTITION app.events_2026 FOR VALUES FROM (1) TO (2)`
 	const defaultBound = `ALTER TABLE app.events ATTACH PARTITION app.events_other DEFAULT`
 	rewrite := func(sql string) plan.Statement {
@@ -1537,9 +1537,10 @@ func TestRouteOnlineAttachLiftsOnlyABoundedAttach(t *testing.T) {
 
 	r = plan.Report{Disposition: router.DispositionRewriteRequired, Statements: []plan.Statement{rewrite(defaultBound)}}
 	require.NoError(t, plan.RouteOnlineAttach(&r))
-	assert.Equal(t, router.DispositionRewriteRequired, r.Disposition)
-	assert.Equal(t, router.DispositionRewriteRequired, r.Statements[0].Disposition)
-	assert.Empty(t, r.Statements[0].Execution)
+	assert.Equal(t, router.DispositionExecute, r.Disposition)
+	assert.Equal(t, router.DispositionExecute, r.Statements[0].Disposition)
+	assert.Equal(t, planner.ExecutionOnlineAttach, r.Statements[0].Execution)
+	assert.Equal(t, []string{defaultBound}, r.Statements[0].ExecSQL)
 
 	r = plan.Report{Disposition: router.DispositionRewriteRequired, Statements: []plan.Statement{
 		rewrite(bounded), rewrite(`ALTER TABLE app.events ALTER COLUMN id TYPE bigint`),

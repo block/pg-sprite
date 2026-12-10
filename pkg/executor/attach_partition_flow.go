@@ -28,15 +28,15 @@ import (
 var (
 	// ErrAttachPartitionUnsupportedShape is returned when the statement is
 	// not one ALTER TABLE schema.parent ATTACH PARTITION table FOR VALUES
-	// ...: another statement, a DEFAULT bound, which needs a proof against
-	// every other partition's bound, or an unqualified parent.
-	ErrAttachPartitionUnsupportedShape = errors.New("the statement is not an ATTACH PARTITION ... FOR VALUES the online attach takes")
+	// ... or DEFAULT: another statement, or an unqualified parent.
+	ErrAttachPartitionUnsupportedShape = errors.New("the statement is not an ATTACH PARTITION the online attach takes")
 	// ErrAttachPartitionTable is returned when the table the statement
 	// attaches does not exist, is neither a plain nor a partitioned table,
 	// has a foreign table or an unfinished detach below it, is already a
 	// partition or inheritance child of another table, is a plain table
 	// that other tables inherit from, or does not have the
-	// parent's columns by name, type, and collation; or when the parent's
+	// parent's columns by name, type, and collation; when the statement
+	// attaches a DEFAULT partition to a parent that already has one; or when the parent's
 	// DEFAULT partition, or a partition below it, is neither a plain nor a
 	// partitioned table, whose rows the flow cannot prove online. Every one
 	// of these is read before anything is changed.
@@ -164,11 +164,11 @@ type AttachPartitionReport struct {
 }
 
 // AttachPartitionOnline runs a reviewed ALTER TABLE ... ATTACH PARTITION ...
-// FOR VALUES online, and returns once the table is a partition of the
-// parent.
+// FOR VALUES or DEFAULT online, and returns once the table is a partition of
+// the parent.
 //
 // The statement is one ALTER TABLE schema.parent ATTACH PARTITION table FOR
-// VALUES ..., on the preflighted partitioned table; an unqualified table name
+// VALUES ... or DEFAULT, on the preflighted partitioned table; an unqualified table name
 // resolves under AttemptSearchPath of the parent's schema. The run holds the
 // parent's advisory table lock (LK-1), so a second run on the same parent is
 // refused with a *dbconn.TableLockHeldError; cfg is the connection target
@@ -182,9 +182,15 @@ type AttachPartitionReport struct {
 //     is not a plain or partitioned table, or has a partition below it
 //     that is neither
 //     (ErrAttachPartitionTable), and a DEFAULT partition the caller did not
-//     accept the write window of (ErrAttachPartitionDefaultWindow);
+//     accept the write window of (ErrAttachPartitionDefaultWindow); for a
+//     DEFAULT bound, refuses a parent that already has a DEFAULT partition
+//     (ErrAttachPartitionTable);
 //  2. gives the table a validated CHECK that implies the bound, which from
-//     then on refuses writes to the table outside it;
+//     then on refuses writes to the table outside it; for a DEFAULT bound
+//     the CHECK is that the table holds no row of any other partition's
+//     bound, rendered from the parent's partitions, which the ATTACH reads
+//     again under its lock and refuses when they changed, and any such
+//     CHECK an earlier run rendered from other partitions is dropped first;
 //  3. gives the table every CHECK and NOT NULL of the parent, validated;
 //  4. gives the table every index of the parent, built concurrently, and
 //     its primary key and unique constraints;
@@ -260,7 +266,7 @@ func attachPartitionWith(ctx context.Context, cfg dbconn.Config, pool *pgxpool.P
 
 // AdmitAttachPartitionShape is the statement-shape half of the online
 // attach's admission: one ALTER TABLE schema.parent ATTACH PARTITION table
-// FOR VALUES .... It needs no connection, so a dry run learns the shape
+// FOR VALUES ... or DEFAULT. It needs no connection, so a dry run learns the shape
 // refusal the attach would return, ErrAttachPartitionUnsupportedShape,
 // before it runs anything. A statement the parser rejects is returned as
 // the parser's error, untyped.
@@ -278,9 +284,6 @@ func admitAttachPartitionShape(sql string) (statement.AttachPartition, error) {
 	}
 	if !ok {
 		return attach, fmt.Errorf("%w: not a single ALTER TABLE ... ATTACH PARTITION", ErrAttachPartitionUnsupportedShape)
-	}
-	if attach.Bound.Default {
-		return attach, fmt.Errorf("%w: attaching a DEFAULT partition", ErrAttachPartitionUnsupportedShape)
 	}
 	if attach.ParentSchema == "" {
 		return attach, fmt.Errorf("%w: the partitioned table %s is not schema-qualified", ErrAttachPartitionUnsupportedShape, attach.Parent)
@@ -382,15 +385,22 @@ func (f attachPartitionFlow) resolveTarget(ctx context.Context) (attachTable, at
 // tables: the table's CHECK implying the bound and, when the parent has a
 // DEFAULT partition, that partition's CHECK excluding it (otherwise the zero
 // proof). The flow and the leftovers list both take their proofs from it, so
-// the list names exactly the CHECKs a run adds.
+// the list names exactly the CHECKs a run adds. A DEFAULT bound is proved
+// on the table alone: a parent that already has another DEFAULT partition
+// is refused, and the table itself as that partition, attached by an
+// earlier run, needs no exclusion.
 func deriveAttachBoundProofs(ctx context.Context, tx briefTx, r attachResolved, b statement.PartitionBound) (attachTable, attachProof, attachProof, error) {
 	table := attachTable{oid: r.table.oid, schema: r.table.schema, name: r.table.name, partitioned: r.table.relkind == "p"}
+	if b.Default && r.deflt.oid != 0 && r.deflt.oid != r.table.oid {
+		return table, attachProof{}, attachProof{}, fmt.Errorf("%w: the parent already has the DEFAULT partition %s, and a partitioned table has at most one",
+			ErrAttachPartitionTable, qualifiedName(r.deflt.schema, r.deflt.name))
+	}
 	check, exclusion, err := deriveAttachBoundCheck(ctx, tx, r.parentOID, b)
 	if err != nil {
 		return table, attachProof{}, attachProof{}, err
 	}
 	var deflt attachProof
-	if r.deflt.oid != 0 {
+	if r.deflt.oid != 0 && !b.Default {
 		deflt = attachProof{kind: attachProofDefault, tableOID: r.deflt.oid, schema: r.deflt.schema, table: r.deflt.name, expr: exclusion}
 	}
 	return table, table.proof(attachProofBound, check, ""), deflt, nil
@@ -656,6 +666,15 @@ func resolveAttachName(ctx context.Context, tx pgx.Tx, schema, name string) (uin
 func (f attachPartitionFlow) prepare(ctx context.Context, parentOID uint32, m attachMembership, table attachTable, target attachPartitionTarget) error {
 	if err := f.refusePrepare(ctx, m, table, target); err != nil {
 		return err
+	}
+	if f.attach.Bound.Default {
+		stale, err := dropOtherBoundProofs(ctx, f.pool, target.bound, f.opts.HolderWait, f.tracker)
+		for _, name := range stale {
+			f.record(AttachPartitionStepBoundProof, name, attachPartitionStepDropped)
+		}
+		if err != nil {
+			return err
+		}
 	}
 	proof, err := ensureAttachProof(ctx, f.pool, target.bound, f.opts.Validate, f.opts.HolderWait, f.tracker, f.started)
 	if err != nil {

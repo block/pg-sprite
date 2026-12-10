@@ -174,18 +174,18 @@ func addsKeyOverColumns(op statement.Op) bool {
 
 // RoutesToOnlineAttach reports whether a statement is the ATTACH PARTITION
 // the online attach carries: an ALTER TABLE whose only subcommand attaches a
-// table FOR VALUES. A front door asks it of the submitted statement, which
+// table, FOR VALUES or DEFAULT. A front door asks it of the submitted statement, which
 // the planner marks rewrite-required because the submitted form scans the
 // new table under ACCESS EXCLUSIVE, and runs the online attach with the
-// statement itself. An attach of a DEFAULT partition is false: the flow
-// cannot prove a table holds no row of any other partition's bound, so it
-// stays rewrite-required. A statement that does not parse is an error.
+// statement itself. An attach of a DEFAULT partition routes there too: the
+// flow proves the table holds no row of any other partition's bound. A
+// statement that does not parse is an error.
 func RoutesToOnlineAttach(sql string) (bool, error) {
-	attach, ok, err := statement.AttachedPartition(sql)
+	_, ok, err := statement.AttachedPartition(sql)
 	if err != nil {
 		return false, fmt.Errorf("check online attach routing: %w", err)
 	}
-	return ok && !attach.Bound.Default, nil
+	return ok, nil
 }
 
 // PartitionedNotValidForeignKeyMajor is the first PostgreSQL major that

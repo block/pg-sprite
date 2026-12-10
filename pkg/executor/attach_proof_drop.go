@@ -57,6 +57,77 @@ func dropAttachProof(ctx context.Context, pool *pgxpool.Pool, proof attachProof,
 	return nil
 }
 
+// otherBoundProofsSQL lists the bound proof CHECKs on a table, by the name
+// prefix every bound proof carries, other than the one named, in name
+// order. Every relation and function is pg_catalog-qualified (CO-9).
+const otherBoundProofsSQL = `SELECT conname::pg_catalog.text
+	FROM pg_catalog.pg_constraint
+	WHERE conrelid OPERATOR(pg_catalog.=) $1
+	  AND contype OPERATOR(pg_catalog.=) 'c'
+	  AND pg_catalog.starts_with(conname::pg_catalog.text, $2)
+	  AND conname OPERATOR(pg_catalog.<>) $3
+	ORDER BY 1`
+
+// dropOtherBoundProofs drops every bound proof CHECK on the proof's table
+// other than proof, and returns their names. A DEFAULT partition's proof is
+// rendered from the parent's other partitions, so a run that stopped after
+// they changed leaves a proof of another expression under another name,
+// which would refuse rows the DEFAULT partition now takes, and stay after
+// the attach. The names carry the reserved prefix, so the step drops only
+// CHECKs an attach added. Like dropAttachProof, it waits outside the lock
+// queue, then reads the names again under the table's lock and drops them
+// in one brief transaction.
+func dropOtherBoundProofs(ctx context.Context, pool *pgxpool.Pool, proof attachProof, holderWait time.Duration, tracker *progress.Tracker) ([]string, error) {
+	prefix := attachProofNamePrefix + string(attachProofBound) + "_"
+	var names []string
+	err := briefTx{pool: pool}.read(ctx, "read the bound proofs of "+proof.qualified(), func(ctx context.Context, q querier) error {
+		var err error
+		names, err = readOtherBoundProofs(ctx, q, proof, prefix)
+		return err
+	})
+	if err != nil || len(names) == 0 {
+		return nil, err
+	}
+	if _, err := waitOutsideLockQueue(ctx, pool, proof.lockedTables(), holderWait, systemHolderWaitClock(), trackerHolderWaitReport(tracker)); err != nil {
+		return nil, err
+	}
+	err = briefTx{pool: pool}.run(ctx, "drop the stale bound proofs of "+proof.qualified(), catalogReadPath(), true,
+		func(ctx context.Context, tx pgx.Tx) error {
+			if err := lockAndProveAttachProofTable(ctx, tx, proof); err != nil {
+				return err
+			}
+			var err error
+			if names, err = readOtherBoundProofs(ctx, tx, proof, prefix); err != nil {
+				return err
+			}
+			for _, name := range names {
+				// INV: LK-2 — dropping a CHECK changes only the catalog,
+				// under the pool's lock_timeout and statement_timeout.
+				if _, err := tx.Exec(ctx, "ALTER TABLE "+pgx.Identifier{proof.schema, proof.table}.Sanitize()+
+					" DROP CONSTRAINT "+pgx.Identifier{name}.Sanitize()); err != nil {
+					return fmt.Errorf("drop stale bound proof %s on %s: %w", name, proof.qualified(), err)
+				}
+			}
+			return nil
+		})
+	if err != nil {
+		return nil, err
+	}
+	return names, nil
+}
+
+func readOtherBoundProofs(ctx context.Context, q querier, proof attachProof, prefix string) ([]string, error) {
+	rows, err := q.Query(ctx, otherBoundProofsSQL, proof.tableOID, prefix, proof.name())
+	if err != nil {
+		return nil, fmt.Errorf("read the bound proofs of %s: %w", proof.qualified(), err)
+	}
+	names, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return nil, fmt.Errorf("read the bound proofs of %s: %w", proof.qualified(), err)
+	}
+	return names, nil
+}
+
 func (p attachProof) dropSQL() string {
 	return "ALTER TABLE " + pgx.Identifier{p.schema, p.table}.Sanitize() +
 		" DROP CONSTRAINT " + pgx.Identifier{p.name()}.Sanitize()

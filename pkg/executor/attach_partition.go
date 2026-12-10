@@ -184,8 +184,11 @@ func (t attachPartitionTarget) validate() error {
 	if err != nil {
 		return fmt.Errorf("parse the attach: %w", err)
 	}
-	if !ok || attach.Bound.Default {
-		return fmt.Errorf("%w: the attach step takes an ATTACH PARTITION ... FOR VALUES", ErrInvariantViolation)
+	if !ok {
+		return fmt.Errorf("%w: the attach step takes an ATTACH PARTITION", ErrInvariantViolation)
+	}
+	if attach.Bound.Default && t.hasDefault() {
+		return fmt.Errorf("%w: an attach of a DEFAULT partition proves no other DEFAULT partition", ErrInvariantViolation)
 	}
 	return nil
 }
@@ -232,15 +235,17 @@ func attachPartitionOnline(ctx context.Context, pool *pgxpool.Pool, t attachPart
 	var membership attachMembership
 	var present []attachProof
 	var fkTables []lockedTable
+	var rendered attachPartitions
 	err = tx.read(ctx, "inspect the attach of "+t.bound.qualified(), func(ctx context.Context, q querier) error {
 		var err error
 		if parent, err = attachParent(ctx, q, t.parentOID); err != nil {
 			return err
 		}
-		key, reviewed, err := requireProofsOfBound(ctx, q, t, attach.Bound)
+		key, reviewed, parts, err := requireProofsOfBound(ctx, q, t, attach.Bound)
 		if err != nil {
 			return err
 		}
+		rendered = parts
 		if membership, err = readAttachMembership(ctx, q, t.bound); err != nil {
 			return err
 		}
@@ -329,6 +334,14 @@ func attachPartitionOnline(ctx context.Context, pool *pgxpool.Pool, t attachPart
 		}
 		if _, err := requireAttachReady(ctx, tx, t, oids); err != nil {
 			return err
+		}
+		// A DEFAULT partition's proof stands on the parent's other
+		// partitions, which the parent's SHARE UPDATE EXCLUSIVE now holds
+		// as they are until the attach commits.
+		if attach.Bound.Default {
+			if err := requireSamePartitions(ctx, tx, t.parentOID, rendered); err != nil {
+				return err
+			}
 		}
 		if _, err := tx.Exec(ctx, dbconn.LocalSearchPath(t.searchPath...)); err != nil {
 			return fmt.Errorf("restore the attach's search_path: %w", err)

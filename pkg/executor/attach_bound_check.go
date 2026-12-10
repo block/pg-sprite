@@ -78,6 +78,10 @@ type boundValue struct {
 
 // attachBound is the statement's bound with every value resolved.
 type attachBound struct {
+	// isDefault is set for a DEFAULT bound, which has no strategy or
+	// values: its proof is rendered from the parent's other partitions
+	// (deriveDefaultBoundCheck).
+	isDefault    bool
 	strategy     statement.PartitionStrategy
 	lower, upper []boundValue
 	// equalPrefix counts the leading range columns whose lower and upper
@@ -120,19 +124,32 @@ func attachBoundCheck(key attachKey, bound attachBound) (check, defaultExclusion
 // column, key = value for the equal prefix, then the lower and the upper
 // bound each as OR arms over the remaining columns.
 func rangeBoundCheck(key attachKey, bound attachBound) (string, string, error) {
+	terms, err := rangeBoundTerms(key, bound)
+	if err != nil {
+		return "", "", err
+	}
+	all := append(notNullTerms(key.columns), terms...)
+	return strings.Join(all, " AND "), negation(all), nil
+}
+
+// rangeBoundTerms is the range bound without its IS NOT NULL terms: key =
+// value for the equal prefix, then the lower and the upper bound each as OR
+// arms, as get_qual_for_range writes it for one partition of a DEFAULT
+// partition's constraint.
+func rangeBoundTerms(key attachKey, bound attachBound) ([]string, error) {
 	n := len(key.columns)
 	if len(bound.lower) != n || len(bound.upper) != n {
-		return "", "", fmt.Errorf("%w: the range bound has %d and %d values for a %d-column key",
+		return nil, fmt.Errorf("%w: the range bound has %d and %d values for a %d-column key",
 			errAttachBoundUnprovable, len(bound.lower), len(bound.upper), n)
 	}
 	if err := checkRangeSide("FROM", bound.lower); err != nil {
-		return "", "", err
+		return nil, err
 	}
 	if err := checkRangeSide("TO", bound.upper); err != nil {
-		return "", "", err
+		return nil, err
 	}
 	if bound.equalPrefix < 0 || bound.equalPrefix >= n {
-		return "", "", fmt.Errorf("%w: the range bound's lower and upper values are equal on %d of %d columns, an empty range",
+		return nil, fmt.Errorf("%w: the range bound's lower and upper values are equal on %d of %d columns, an empty range",
 			errAttachBoundUnprovable, bound.equalPrefix, n)
 	}
 	var terms []string
@@ -147,11 +164,69 @@ func rangeBoundCheck(key attachKey, bound attachBound) (string, string, error) {
 		terms = append(terms, upper)
 	}
 	if len(terms) == 0 {
-		return "", "", fmt.Errorf("%w: the range bound is unbounded on both sides, so only the IS NOT NULL of its key would describe it",
+		return nil, fmt.Errorf("%w: the range bound is unbounded on both sides, so only the IS NOT NULL of its key would describe it",
 			errAttachBoundUnprovable)
 	}
-	all := append(notNullTerms(key.columns), terms...)
-	return strings.Join(all, " AND "), negation(all), nil
+	return terms, nil
+}
+
+// noOtherPartitionsCheck is the proof of a DEFAULT partition attached to a
+// parent with no other partition. Its partition constraint is empty, so the
+// ATTACH proves nothing and any validated CHECK serves.
+const noOtherPartitionsCheck = "true"
+
+// defaultBoundCheck renders the CHECK on a table attached as the DEFAULT
+// partition: the NOT of every other partition's bound, as the server writes
+// a DEFAULT partition's constraint (get_qual_for_range, get_qual_for_list
+// with is_default). For a range key it is NOT of the key's IS NOT NULL terms
+// ANDed with the OR of each partition's terms (rangeBoundTerms), so a row
+// with a NULL in any key column stays. For a list key it is NOT of one list
+// bound holding every partition's values, which the caller passes in the
+// server's order: the key's own sort order, the array the server builds. A
+// NOT of each partition's own constraint ORed together would hold the same
+// rows, and the server's implication proof would not accept it. A hash
+// key's parent takes no DEFAULT partition.
+func defaultBoundCheck(key attachKey, others []attachBound) (string, error) {
+	if key.strategy == statement.PartitionByHash {
+		return "", fmt.Errorf("%w: a hash-partitioned table cannot have a DEFAULT partition", errAttachBoundUnprovable)
+	}
+	if len(others) == 0 {
+		return noOtherPartitionsCheck, nil
+	}
+	switch key.strategy {
+	case statement.PartitionByRange:
+		return defaultRangeCheck(key, others)
+	case statement.PartitionByList:
+		var all attachBound
+		all.strategy = statement.PartitionByList
+		for _, o := range others {
+			all.list = append(all.list, o.list...)
+		}
+		check, _, err := listBoundCheck(key, all)
+		if err != nil {
+			return "", err
+		}
+		return "NOT (" + check + ")", nil
+	default:
+		return "", fmt.Errorf("%w: unknown partition strategy %q", ErrInvariantViolation, key.strategy)
+	}
+}
+
+// defaultRangeCheck is defaultBoundCheck for a range key.
+func defaultRangeCheck(key attachKey, others []attachBound) (string, error) {
+	parts := make([]string, 0, len(others))
+	for _, o := range others {
+		terms, err := rangeBoundTerms(key, o)
+		if err != nil {
+			return "", err
+		}
+		parts = append(parts, conjunction(terms))
+	}
+	covered := parts[0]
+	if len(parts) > 1 {
+		covered = "(" + strings.Join(parts, " OR ") + ")"
+	}
+	return negation(append(notNullTerms(key.columns), covered)), nil
 }
 
 // checkRangeSide refuses a side the server would not accept as written:

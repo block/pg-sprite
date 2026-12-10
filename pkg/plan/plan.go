@@ -710,7 +710,7 @@ func routedOnStatement(e planner.Execution) bool {
 
 // RouteOnlineAttach routes, in a report whose target is a partitioned
 // table, every statement the router marked rewrite-required that is an
-// ATTACH PARTITION ... FOR VALUES (preflight.RoutesToOnlineAttach) to the
+// ATTACH PARTITION, FOR VALUES or DEFAULT (preflight.RoutesToOnlineAttach), to the
 // online attach: the statement executes, its one step is the statement
 // itself with the execution online-attach, and it carries no manual
 // guidance. The planner cannot construct the attach's proofs from the
