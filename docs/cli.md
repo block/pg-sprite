@@ -796,7 +796,7 @@ percent, and ETA:
 | `--progress` | What stderr shows |
 |---|---|
 | `auto` (default) | The line, redrawn in place, only when stderr is a terminal (`TERM=dumb` turns it off) |
-| `always` | The line on any stderr; when stderr is not a terminal, such as a log file, a plain line per change of step, operation, or ten-percent mark |
+| `always` | The line on any stderr; when stderr is not a terminal, such as a log file, a plain line per change of step, operation, or ten-percent mark, and every tenth poll that moves a line with no percent, such as a copy of a table with no row count or a catch-up |
 | `never` | No progress line |
 
 `--progress=always` cannot be combined with `--json` or `--dry-run`: the
