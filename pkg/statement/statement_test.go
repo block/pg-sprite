@@ -4,6 +4,7 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"math"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -323,9 +324,16 @@ func TestParseOneKinds(t *testing.T) {
 			want: Statement{kind: KindCatalogWork},
 		},
 		{
-			name: "standalone sequence is catalog work",
+			name: "create sequence",
 			sql:  "CREATE SEQUENCE users_id_seq",
-			want: Statement{kind: KindCatalogWork},
+			want: Statement{kind: KindCreateSequence, sequence: TableName{Name: "users_id_seq"}, sequenceParams: SequenceParams{
+				DataType: "bigint", Start: 1, Min: 1, Max: math.MaxInt64, Increment: 1, Cache: 1,
+			}},
+		},
+		{
+			name: "create sequence owned by a column is catalog work",
+			sql:  "CREATE SEQUENCE users_id_seq OWNED BY users.id",
+			want: Statement{kind: KindCatalogWork, sequenceReason: "unsupported sequence option: OWNED BY"},
 		},
 		{
 			name: "create enum type",

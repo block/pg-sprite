@@ -100,6 +100,13 @@ The short version — the full rules live in [docs/tcb-model.md](docs/tcb-model.
   `migrate.RunDesiredExtension` runs that statement back through the imperative create path,
   which proves the extension absent with `preflight.CheckExtensionAbsent` and confirms this
   transaction installed it in the planned schema before commit (ST-7).
+- `statement.DesiredSequence` proves declaration syntax only: one unqualified
+  `CREATE SEQUENCE` whose parameters survive canonicalization. No executor accepts it.
+  `diffplan.PlanSequence` derives a `CREATE SEQUENCE` for a missing sequence from it and
+  refuses any sequence whose parameters differ, and `migrate.RunDesiredSequence` runs that
+  statement back through the imperative create path, which proves the name free with
+  `preflight.CheckTableAbsent` and confirms this transaction created the sequence with the
+  declared parameters before commit (ST-7).
 - **Put a limit on everything.** Every loop bounded, every queue bounded, every retry counted,
   every wait deadlined. An unbounded anything in a core package is a review-blocking defect.
 - **Assert the positive and the negative space; pair assertions across boundaries.** Invariant

@@ -2,8 +2,9 @@ package schemadiff
 
 import "fmt"
 
-// UnsupportedCause names why [Diff], [IntrospectEnumType], or [DiffEnumType]
-// refused to converge live onto desired. Every ErrUnsupportedChange they
+// UnsupportedCause names why [Diff], [IntrospectEnumType], [DiffEnumType],
+// [IntrospectSequence], or [DiffSequence] refused to converge live onto
+// desired. Every ErrUnsupportedChange they
 // return is an *UnsupportedChangeError carrying one of [UnsupportedCauses],
 // so a caller classifies the refusal by its cause and never by its message.
 type UnsupportedCause string
@@ -102,10 +103,28 @@ const (
 	// extension file declares requires another extension the database
 	// lacks (CheckExtensionAvailable).
 	CauseExtensionRequiresMissing UnsupportedCause = "extension-requires-missing"
+	// CauseSequenceMissing is IntrospectSequence's report that the sequence
+	// a desired sequence file declares does not exist in the schema. A plan
+	// for the file creates the sequence in its place (CreateSequence).
+	CauseSequenceMissing UnsupportedCause = "sequence-missing"
+	// CauseSequenceKind refuses when the name a desired sequence file
+	// declares holds a relation that is not a sequence.
+	CauseSequenceKind UnsupportedCause = "sequence-kind"
+	// CauseSequencePersistence refuses when the live sequence a desired
+	// sequence file declares is unlogged, which a file cannot declare.
+	CauseSequencePersistence UnsupportedCause = "sequence-persistence"
+	// CauseSequenceOwned refuses when a column owns the live sequence a
+	// desired sequence file declares: a serial or identity column's
+	// sequence, or one attached with OWNED BY, which its table's file
+	// declares.
+	CauseSequenceOwned UnsupportedCause = "sequence-owned"
+	// CauseSequenceChanged refuses when the live sequence holds parameters
+	// other than the ones its desired file declares.
+	CauseSequenceChanged UnsupportedCause = "sequence-changed"
 )
 
 // UnsupportedCauses is the closed set of causes [Diff], [IntrospectEnumType],
-// and [DiffEnumType] refuse with.
+// [DiffEnumType], [IntrospectSequence], and [DiffSequence] refuse with.
 func UnsupportedCauses() []UnsupportedCause {
 	return []UnsupportedCause{
 		CauseRowSecurity,
@@ -134,6 +153,11 @@ func UnsupportedCauses() []UnsupportedCause {
 		CauseExtensionChanged,
 		CauseExtensionUnavailable,
 		CauseExtensionRequiresMissing,
+		CauseSequenceMissing,
+		CauseSequenceKind,
+		CauseSequencePersistence,
+		CauseSequenceOwned,
+		CauseSequenceChanged,
 	}
 }
 

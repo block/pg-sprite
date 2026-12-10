@@ -161,14 +161,15 @@ func siteRefusals() []siteRefusal {
 // gateRefusal classifies the statement-type gate's refusal of a kind the
 // imperative front door does not admit. ok is false for the admitted kinds
 // (ALTER TABLE, CREATE INDEX, ALTER INDEX ... RENAME TO, ALTER TYPE ...
-// ADD VALUE, CREATE TYPE ... AS ENUM, CREATE EXTENSION). Gate admits a
-// CREATE TABLE ... PARTITION OF before it asks, so a CREATE TABLE that
-// reaches it is any other one. concurrent distinguishes the already-safe
-// maintenance forms — which pg-sprite need not wrap — from the plain forms
-// it refuses in favor of their concurrent idiom.
+// ADD VALUE, CREATE TYPE ... AS ENUM, CREATE SEQUENCE, CREATE EXTENSION).
+// Gate admits a CREATE TABLE ... PARTITION OF before it asks, so a CREATE
+// TABLE that reaches it is any other one. concurrent distinguishes the
+// already-safe maintenance forms — which pg-sprite need not wrap — from the
+// plain forms it refuses in favor of their concurrent idiom.
 func gateRefusal(kind statement.Kind, concurrent bool, target statement.IndexTarget) (verdict.Refusal, bool) {
 	switch kind {
-	case statement.KindAlterTable, statement.KindCreateIndex, statement.KindRenameIndex, statement.KindAddEnumValue, statement.KindCreateEnumType:
+	case statement.KindAlterTable, statement.KindCreateIndex, statement.KindRenameIndex, statement.KindAddEnumValue, statement.KindCreateEnumType,
+		statement.KindCreateSequence:
 		return verdict.Refusal{}, false
 	case statement.KindCreateExtension:
 		return verdict.Refusal{}, false
@@ -373,6 +374,8 @@ func desiredFileSentinels() []error {
 		statement.ErrEnumLabel,
 		statement.ErrExtensionAlone,
 		statement.ErrExtensionOption,
+		statement.ErrSequenceAlone,
+		statement.ErrSequenceOption,
 	}
 }
 
@@ -397,6 +400,8 @@ func desiredFileRefusal(err error) (verdict.Refusal, bool) {
 	case errors.Is(err, statement.ErrMultipleCreateTables),
 		errors.Is(err, statement.ErrEnumTypeAlone),
 		errors.Is(err, statement.ErrEnumLabel),
+		errors.Is(err, statement.ErrSequenceAlone),
+		errors.Is(err, statement.ErrSequenceOption),
 		errors.Is(err, statement.ErrExtensionAlone),
 		errors.Is(err, statement.ErrExtensionOption):
 		return verdict.ByDesign(verdict.ReasonUnsupportedStatement), true
@@ -416,9 +421,9 @@ func desiredStatementRefusal(kind statement.Kind) (verdict.Refusal, bool) {
 		return verdict.Refusal{}, false
 	case statement.KindDataChange, statement.KindProvisioning, statement.KindCatalogWork, statement.KindOther:
 		return gateRefusal(kind, false, statement.IndexTargetNone)
-	case statement.KindCreateEnumType:
-		// A desired table file does not hold an enum type: it is catalog
-		// work that belongs in an enum type file of its own.
+	case statement.KindCreateEnumType, statement.KindCreateSequence:
+		// A desired table file does not hold an enum type or a sequence:
+		// creating one is catalog work outside the table's file.
 		return gateRefusal(statement.KindCatalogWork, false, statement.IndexTargetNone)
 	case statement.KindCreateExtension:
 		// Nor an extension, which belongs in an extension file of its own.
@@ -453,10 +458,11 @@ func DesiredFileRefusal(err error, sql string) (verdict.Verdict, bool) {
 	detail := fmt.Sprintf("%v%s", err, nothingPlanned)
 	if disallowed, isStatement := errors.AsType[*statement.DisallowedStatementError](err); isStatement {
 		sql = disallowed.SQL
-		detail = "a desired file holds one CREATE TABLE, its indexes, and its row security, one enum type, or one extension, " +
+		detail = "a desired file holds one CREATE TABLE, its indexes, and its row security, one enum type, one sequence, or one extension, " +
 			"so this " + disallowed.Object.String() + " is not allowed in it; nothing was planned or executed"
-		if disallowed.Object == statement.DeclaredEnumType || disallowed.Object == statement.DeclaredExtension {
-			detail = "a desired file holds one CREATE TABLE, its indexes, and its row security, one enum type, or one extension, " +
+		if disallowed.Object == statement.DeclaredEnumType || disallowed.Object == statement.DeclaredSequence ||
+			disallowed.Object == statement.DeclaredExtension {
+			detail = "a desired file holds one CREATE TABLE, its indexes, and its row security, one enum type, one sequence, or one extension, " +
 				"so this " + disallowed.Object.String() + " belongs in a file of its own; nothing was planned or executed"
 		}
 	}
@@ -468,6 +474,11 @@ func DesiredFileRefusal(err error, sql string) (verdict.Verdict, bool) {
 	if extra, isExtra := errors.AsType[*statement.ExtensionFileError](err); isExtra {
 		sql = extra.SQL
 		detail = "a desired extension file holds exactly one CREATE EXTENSION, so this " + extra.Object.String() +
+			" belongs in " + enumFileExtraHome(extra.Object) + "; nothing was planned or executed"
+	}
+	if extra, isExtra := errors.AsType[*statement.SequenceFileError](err); isExtra {
+		sql = extra.SQL
+		detail = "a desired sequence file holds exactly one CREATE SEQUENCE, so this " + extra.Object.String() +
 			" belongs in " + enumFileExtraHome(extra.Object) + "; nothing was planned or executed"
 	}
 	if rejected, isRejected := errors.AsType[*schemadiff.DesiredStatementError](err); isRejected {
@@ -553,6 +564,8 @@ func desiredRefusalRank(refusal statement.Refusal) int {
 	case errors.Is(refusal, statement.ErrMultipleCreateTables),
 		errors.Is(refusal, statement.ErrEnumTypeAlone),
 		errors.Is(refusal, statement.ErrEnumLabel),
+		errors.Is(refusal, statement.ErrSequenceAlone),
+		errors.Is(refusal, statement.ErrSequenceOption),
 		errors.Is(refusal, statement.ErrExtensionAlone),
 		errors.Is(refusal, statement.ErrExtensionOption):
 		return 1
@@ -669,7 +682,8 @@ func RowSecurityRefusal(err error) (verdict.Refusal, bool) {
 // an index, a policy, its comment, or a row security change belongs with
 // its table.
 func enumFileExtraHome(object statement.DeclaredObject) string {
-	if object == statement.DeclaredEnumType || object == statement.DeclaredExtension {
+	if object == statement.DeclaredEnumType || object == statement.DeclaredSequence ||
+		object == statement.DeclaredExtension {
 		return "a file of its own"
 	}
 	return "its table's file"

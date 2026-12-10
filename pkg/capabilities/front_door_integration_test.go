@@ -98,6 +98,15 @@ var migrateClaims = map[string]migrateClaim{
 			)`,
 		statements: []string{`CREATE EXTENSION tablefunc SCHEMA %[1]s`},
 	},
+	// Creating a sequence locks no table: nothing uses a sequence before
+	// it exists, so migrate checks the schema and proves the name free.
+	"create-sequence": {
+		setup: `
+			CREATE TABLE %[1]s.search_index (
+				id bigint PRIMARY KEY
+			)`,
+		statements: []string{`CREATE SEQUENCE %[1]s.search_index_version AS bigint START 10000000000000000`},
+	},
 	// An enum column is an ordinary column to the native routes: the add
 	// with a constant default, the default change, and the index each run
 	// as they would for a built-in type.

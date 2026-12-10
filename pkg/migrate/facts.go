@@ -94,6 +94,10 @@ func LiveFacts(ctx context.Context, pool *pgxpool.Pool,
 		// Nor does an extension that is not installed yet.
 		return Facts{Schema: st.Extension().Schema}, nil
 	}
+	if st.Kind() == statement.KindCreateSequence {
+		// Nor does a sequence that does not exist yet.
+		return Facts{Schema: st.Sequence().Schema}, nil
+	}
 	if st.Table() == "" {
 		return Facts{Schema: st.Schema()}, nil
 	}

@@ -82,6 +82,10 @@ var stoppedRunExempt = map[string]string{
 		"run's table is under it",
 	"RunDesiredExtension": "an extension's plan converges an extension, not a table: its empty plan reports the " +
 		"extension converged, and its one statement is CREATE EXTENSION, which createExtension runs",
+	"createSequence": "CREATE SEQUENCE makes a sequence no table uses yet and locks no table, so no stopped " +
+		"run's table is under it",
+	"RunDesiredSequence": "a sequence's plan converges a sequence, not a table: its empty plan reports the " +
+		"sequence converged, and its one statement is CREATE SEQUENCE, which createSequence runs",
 	"dropPlannedPartitionedIndex": "it drops an index of a partitioned table, and copy-and-swap refuses a partitioned " +
 		"table before it builds anything, so no run can be stopped on it",
 	"executeUnfinishedPartitionedIndexDrop": "it drops an unfinished build's index of a partitioned table, and " +

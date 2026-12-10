@@ -35,6 +35,9 @@ the reviewer's distillation.
 - `statement.DesiredExtension` is a declaration, never an execution input: a desired extension
   plan reaches the database only as a `CREATE EXTENSION` run through the imperative pipeline
   (`preflight.CheckExtensionAbsent`, ST-7 confirmation), never as SQL built and executed beside it.
+- `statement.DesiredSequence` is a declaration, never an execution input: a desired sequence
+  plan reaches the database only as a `CREATE SEQUENCE` run through the imperative pipeline
+  (`preflight.CheckTableAbsent`, ST-7 confirmation), never as SQL built and executed beside it.
 - Invariant enforcement points carry a `// INV: <id>` comment matching
   [docs/invariants.md](../../docs/invariants.md); violations use `ErrInvariantViolation`
   naming the ID and abort fail-closed — never a warning, never retried.

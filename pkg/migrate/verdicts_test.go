@@ -187,3 +187,18 @@ func TestManualPathStatesTheStepsItsGuidanceNames(t *testing.T) {
 	other := manualPath(suggest.GuidanceAddColumnThenConstraint)
 	assert.Equal(t, suggest.ManualPath(suggest.GuidanceAddColumnThenConstraint)+" (guidance add-column-then-constraint)", other)
 }
+
+// A CREATE SEQUENCE the engine does not run as a plain create is refused
+// for the direct operator, and the refusal names what kept it out, so the
+// operator can drop the form or fix the value.
+func TestGateNamesWhyACreateSequenceIsNotAPlainCreate(t *testing.T) {
+	st, err := statement.ParseOne("CREATE SEQUENCE s MINVALUE 10 START 1")
+	require.NoError(t, err)
+	v, refused := Gate(st)
+	require.True(t, refused)
+	assert.Equal(t, verdict.OutcomeRefused, v.Outcome)
+	assert.Equal(t, verdict.ReasonUnsupportedStatement, v.Reason)
+	assert.Equal(t, "pg-sprite runs a CREATE SEQUENCE only as a plain create, and this one is not "+
+		"(unsupported sequence option: START 1 must be between MINVALUE 10 and MAXVALUE 9223372036854775807); "+
+		"drop the form or fix the value to run it here, or run it directly against the database", v.Detail)
+}

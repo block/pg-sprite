@@ -444,6 +444,12 @@ const (
 	// attempt ran as; the attempt rolled back and nothing was installed.
 	// Plan again against the catalog as it stands.
 	CodeExtensionCreateMismatch Code = "extension-create-mismatch"
+	// CodeSequenceCreateMismatch: a CREATE SEQUENCE did not create, in its
+	// own transaction, the sequence the engine proved absent with the
+	// statement's parameters and the expected owner; the attempt rolled
+	// back and nothing was created. Plan again against the catalog as it
+	// stands.
+	CodeSequenceCreateMismatch Code = "sequence-create-mismatch"
 	// CodeTableNotFound: the statement's qualified table does not exist.
 	CodeTableNotFound Code = "table-not-found"
 	// CodeDataFault: the server rejected the table's rows as the statement
@@ -590,6 +596,7 @@ func Codes() []Code {
 		CodeEnumNeighborMissing,
 		CodeEnumTypeCreateMismatch,
 		CodeExtensionCreateMismatch,
+		CodeSequenceCreateMismatch,
 		CodeTableNotFound,
 		CodeDataFault,
 		CodeResourceExhausted,
@@ -681,6 +688,7 @@ func (c Code) Permanent() bool {
 		CodeEnumNeighborMissing,
 		CodeEnumTypeCreateMismatch,
 		CodeExtensionCreateMismatch,
+		CodeSequenceCreateMismatch,
 		CodeTableNotFound,
 		CodeDataFault,
 		CodeResourceExhausted,
@@ -943,6 +951,8 @@ func sentinelCode(err error) Code {
 		return CodeEnumTypeCreateMismatch
 	case errors.Is(err, ErrExtensionCreateMismatch):
 		return CodeExtensionCreateMismatch
+	case errors.Is(err, ErrSequenceCreateMismatch):
+		return CodeSequenceCreateMismatch
 	case errors.Is(err, ErrTableNotFound):
 		return CodeTableNotFound
 	case isRelationRowFault(err):

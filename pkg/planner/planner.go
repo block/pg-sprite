@@ -2115,6 +2115,12 @@ func classifyOp(op statement.Op, st statement.Statement, facts Facts, sql string
 		// uses, since nothing can use those objects before they exist.
 		d.Route, d.Reason = RouteNative, ReasonMetadataOnly
 
+	case statement.OpCreateSequence:
+		// Creating a sequence writes its catalog rows and its one-row
+		// relation, and locks nothing a session already uses: no table
+		// can draw from a sequence before it exists.
+		d.Route, d.Reason = RouteNative, ReasonMetadataOnly
+
 	default:
 		d.Route, d.Reason = RouteRefuse, ReasonUnsupportedOperation
 	}

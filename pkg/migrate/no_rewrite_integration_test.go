@@ -126,6 +126,13 @@ var noRewriteCases = map[string][]noRewriteCase{
 			statement: "CREATE EXTENSION fuzzystrmatch SCHEMA %[1]s",
 		},
 	},
+	"create-sequence": {
+		{
+			name:      "create a sequence beside a table",
+			setup:     slices.Clone(noRewriteFixture),
+			statement: "CREATE SEQUENCE %[1]s.ticket AS bigint START 10000000000000000",
+		},
+	},
 	"enum-typed-columns-on-plain-tables": {
 		{
 			name:      "add an enum column with a constant default",

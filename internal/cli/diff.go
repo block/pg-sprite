@@ -46,6 +46,12 @@ func (c *DiffCmd) run(ctx context.Context, out io.Writer) error {
 		}
 		return c.runExtensionDiff(ctx, out, extension)
 	}
+	if sequence, ok := file.Sequence(); ok {
+		if err := refuseForeignKeySchemas(c.ForeignKeySchema, "a sequence file, which declares no foreign key"); err != nil {
+			return err
+		}
+		return c.runSequenceDiff(ctx, out, sequence)
+	}
 	if rowSecurity, ok := file.RowSecurity(); ok {
 		if rowSecurity, err = rowSecurity.WithExtensionSchemas(c.ExtensionSchema...); err != nil {
 			return fmt.Errorf("--extension-schema: %w", err)
@@ -120,6 +126,23 @@ func (c *DiffCmd) runExtensionDiff(ctx context.Context, out io.Writer, desired s
 	return c.writeDiffReport(out, report, nil)
 }
 
+// runSequenceDiff derives and prints the plan for a desired sequence file.
+func (c *DiffCmd) runSequenceDiff(ctx context.Context, out io.Writer, desired statement.DesiredSequence) error {
+	logger := c.diag()
+	logger.Debug("desired sequence parsed", "sequence", desired.Name())
+	pool, err := dbconn.NewPool(ctx, c.Config())
+	if err != nil {
+		return err
+	}
+	defer pool.Close()
+	report, err := diffplan.PlanSequence(ctx, pool, c.Schema, desired)
+	if err != nil {
+		return desiredFileRefusal(out, c.palette(out), c.JSON, c.SQL, err, desired.Statements()[0].SQL())
+	}
+	logger.Debug("sequence diff derived", "schema", report.Schema, "sequence", report.Sequence, "changes", len(report.Statements))
+	return c.writeDiffReport(out, report, nil)
+}
+
 // writeDiffReport prints report in the command's format. preflight is the
 // copy-and-swap policy a desired-state dry run ran the route's preflight
 // under for the plan, which the text names, or nil when no preflight ran,
@@ -183,6 +206,12 @@ func writePlanText(out io.Writer, report plan.Report) error {
 		}
 		if report.Extension != "" {
 			if _, err := fmt.Fprintln(out, sqlDiagnosticComment(fmt.Sprintf("no changes: extension %s is installed with every attribute the file declares", report.Extension))); err != nil {
+				return fmt.Errorf("write plan: %w", err)
+			}
+			return nil
+		}
+		if report.Sequence != "" {
+			if _, err := fmt.Fprintln(out, sqlDiagnosticComment(fmt.Sprintf("no changes: sequence %s.%s holds every parameter the file declares", report.Schema, report.Sequence))); err != nil {
 				return fmt.Errorf("write plan: %w", err)
 			}
 			return nil

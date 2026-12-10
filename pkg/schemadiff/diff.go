@@ -96,6 +96,9 @@ const (
 	// ChangeCreateExtension installs an extension (CREATE EXTENSION) the
 	// database lacks, the one change a desired extension file plans.
 	ChangeCreateExtension ChangeKind = "create-extension"
+	// ChangeCreateSequence creates a sequence (CREATE SEQUENCE) the schema
+	// lacks, the one change a desired sequence file plans.
+	ChangeCreateSequence ChangeKind = "create-sequence"
 )
 
 // ChangeKinds returns the closed set of ChangeKind values. It is part of
@@ -126,6 +129,7 @@ func ChangeKinds() []ChangeKind {
 		ChangeAddEnumValue,
 		ChangeCreateEnumType,
 		ChangeCreateExtension,
+		ChangeCreateSequence,
 	}
 }
 

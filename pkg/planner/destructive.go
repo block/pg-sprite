@@ -72,6 +72,7 @@ func classifyDestructive(kind statement.OpKind) (destructive, classified bool) {
 		statement.OpReindex,
 		statement.OpAddEnumValue,
 		statement.OpCreateEnumType,
+		statement.OpCreateSequence,
 		statement.OpCreateExtension:
 		return false, true
 	default:
