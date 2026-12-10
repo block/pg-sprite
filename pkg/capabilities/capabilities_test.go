@@ -22,7 +22,7 @@ func validRow() Row {
 func TestEmbeddedCapabilitiesValidate(t *testing.T) {
 	rows, err := Rows()
 	require.NoError(t, err)
-	assert.Len(t, rows, 73)
+	assert.Len(t, rows, 74)
 }
 
 // The engine refuses a partitioned parent with its own target-fact reason

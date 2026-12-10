@@ -50,6 +50,11 @@ type AttachProofViolationError struct {
 	// The run tries the drop once more before it returns, and the error it
 	// returns says whether that second drop removed the CHECK.
 	DropErr error
+	// Create is set, for AttachProofViolationDefault, when the attach runs
+	// for the online create of a partition. Its new table must stay empty
+	// for the rerun to take it, so the rows go back in through the parent
+	// once the partition exists, not into the table first.
+	Create bool
 }
 
 // Error implements the error interface.
@@ -69,6 +74,10 @@ func (e *AttachProofViolationError) Error() string {
 		if e.DropErr != nil {
 			return fmt.Sprintf("rows of the DEFAULT partition %s fall inside the new partition's bound, and the first drop of its CHECK %s failed; while it stands it refuses new rows for the bound, so drop it if it is still there, move those rows, then rerun: %v (drop: %v)",
 				table, e.Constraint, e.Err, e.DropErr)
+		}
+		if e.Create {
+			return fmt.Sprintf("rows of the DEFAULT partition %s fall inside the new partition's bound; its CHECK %s was dropped, so its writes go on; move those rows out of it into a table of your own, rerun, then insert them through the parent: the new table must stay empty for the rerun to take it: %v",
+				table, e.Constraint, e.Err)
 		}
 		return fmt.Sprintf("rows of the DEFAULT partition %s fall inside the new partition's bound; its CHECK %s was dropped, so its writes go on; move those rows into the new table, then rerun: %v",
 			table, e.Constraint, e.Err)

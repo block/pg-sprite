@@ -25,6 +25,13 @@ const ansiClearLine = "\r\x1b[K"
 // new line for a step whose other fields have not changed.
 const plainPercentBucket = 10
 
+// plainRepeatPolls is how many polls whose line changed the plain form lets
+// pass before it prints again a line that carries no percent, such as a
+// copy of a table the planner has no row count for or a catch-up's lag.
+// Without a percent there is no mark to wait for, and the first line would
+// otherwise stand for the whole operation.
+const plainRepeatPolls = 10
+
 // progressForm decides whether migrate shows its progress line and in which
 // form. Machine output (--json) and a dry run never show it. always shows
 // it on any stderr, auto only on a terminal that can redraw a line; it is
@@ -105,8 +112,10 @@ func pollProgress(ctx context.Context, tracker *progress.Tracker, ticks <-chan t
 
 // progressDisplay writes progress lines in one of two forms: redrawn in
 // place on a terminal, or one plain line per change of step, operation,
-// server phase, or percent bucket, so a log keeps a readable history. Only
-// the poller goroutine calls show; finish runs after it has returned.
+// server phase, or percent bucket, so a log keeps a readable history; a
+// line with no percent is printed again every plainRepeatPolls polls that
+// changed it. Only the poller goroutine calls show; finish runs after it
+// has returned.
 type progressDisplay struct {
 	out    io.Writer
 	redraw bool
@@ -115,10 +124,16 @@ type progressDisplay struct {
 	// last is the plain form's last printed key; printed says one exists.
 	last    progressKey
 	printed bool
+	// polled is the plain line of the previous poll, printed or not.
+	polled string
+	// changedPolls counts the polls since the last printed line that kept
+	// its key and changed the previous poll's line.
+	changedPolls int
 }
 
 // progressKey is what the plain form compares to decide whether a snapshot
-// is worth a new line: an ETA or counter tick alone is not.
+// is worth a new line: an ETA or counter tick alone is not, apart from the
+// repeat plainRepeatPolls allows a line with no percent.
 type progressKey struct {
 	step          int
 	operation     progress.Operation
@@ -145,12 +160,30 @@ func (p *progressDisplay) show(s progress.Snapshot) error {
 		return err
 	}
 	key := keyOf(s)
+	moved := p.movedWithoutPercent(s, line)
+	p.polled = line
 	if p.printed && key == p.last {
-		return nil
+		if !moved {
+			return nil
+		}
+		p.changedPolls++
+		if p.changedPolls < plainRepeatPolls {
+			return nil
+		}
 	}
-	p.last, p.printed = key, true
+	p.last, p.printed, p.changedPolls = key, true, 0
 	_, err := fmt.Fprintln(p.out, line)
 	return err
+}
+
+// movedWithoutPercent reports whether a plain line carries no percent and
+// differs from the previous poll's, so only its counters say the operation
+// is moving.
+func (p *progressDisplay) movedWithoutPercent(s progress.Snapshot, line string) bool {
+	if s.Detail.Percent != nil {
+		return false
+	}
+	return line != p.polled
 }
 
 // finish clears a redrawn line so the verdict and any later diagnostics

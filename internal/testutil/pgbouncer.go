@@ -135,8 +135,9 @@ func StartPostgresBehindPgBouncerWith(t *testing.T, mode PoolMode, settings map[
 		"MAX_CLIENT_CONN":   "50",
 		// PgBouncer rejects a startup parameter it does not know how
 		// to track, and pg-sprite sends its session timeouts that
-		// way. A deployment behind a pooler configures these for the
-		// same reason, so the fixture does too.
+		// way. pg-sprite retries such a login without them, and the
+		// fixture ignores them so that tests about the pool mode do
+		// not also depend on that retry.
 		"IGNORE_STARTUP_PARAMETERS": "lock_timeout,statement_timeout,extra_float_digits",
 	}
 	maps.Copy(env, settings)

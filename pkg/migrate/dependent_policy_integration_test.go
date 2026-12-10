@@ -77,7 +77,7 @@ func TestRunRefusesChangingAColumnAPolicyReads(t *testing.T) {
 			assert.Equal(t, policies, v.DependentPolicies)
 			assert.Empty(t, v.DependentViews)
 			assert.Contains(t, v.Detail, "a column read by policies "+policies[0]+", "+policies[1]+",")
-			assert.True(t, strings.HasSuffix(v.Detail, "; "+tc.fix.Help("policies")), v.Detail)
+			assert.True(t, strings.HasSuffix(v.Detail, ". "+tc.fix.Help("policies")), v.Detail)
 			assert.Equal(t, "character varying(36)", columnType(t, pool, schema, "documents", "owner_id"))
 		})
 	}

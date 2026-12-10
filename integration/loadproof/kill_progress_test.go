@@ -15,7 +15,8 @@ import (
 // progressFlag replaces --json on the runs the harness kills: a killed run
 // prints no verdict, and with --progress=always on a stderr that is not a
 // terminal the binary prints a plain progress line per change of step,
-// operation, or ten-percent mark, which is how the harness learns the
+// operation, or ten-percent mark (and every tenth poll that moves a line
+// with no percent), which is how the harness learns the
 // verify pass has compared a chunk.
 const progressFlag = "--progress=always"
 

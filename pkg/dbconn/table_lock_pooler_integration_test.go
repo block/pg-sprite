@@ -60,3 +60,21 @@ func TestAcquireTableLockAcceptsSessionPooling(t *testing.T) {
 	assert.Nil(t, second)
 	assert.Equal(t, first.BackendPID(), heldErr.Holder.PID)
 }
+
+// A session-mode pooler that ignores none of the startup parameters the
+// pool sends refuses the lock's first login. The lock's connection retries
+// without them, and so must the pinner the affinity proof opens from the
+// same configuration, or the lock would fail at the proof even though the
+// session underneath is a stable one.
+func TestAcquireTableLockConnectsThroughASessionPoolerThatRefusesItsStartupParameters(t *testing.T) {
+	pooledURL := testutil.StartPostgresBehindPgBouncerWith(t, testutil.SessionPooling,
+		map[string]string{"IGNORE_STARTUP_PARAMETERS": ""})
+	cfg := dbconn.Config{URL: pooledURL}
+
+	session, err := dbconn.AcquireTableLock(t.Context(), cfg, "app", "orders")
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		assert.NoError(t, session.Release(context.WithoutCancel(t.Context())))
+	})
+	assert.NotZero(t, session.BackendPID())
+}
