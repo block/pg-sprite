@@ -129,7 +129,7 @@ type MigrateCmd struct {
 	OutputFlags `embed:""`
 
 	Alter             string        `help:"Imperative ALTER statement to run." name:"alter"`
-	Desired           string        `help:"Converge one table from a desired SQL file; mutually exclusive with --alter." type:"existingfile"`
+	Desired           string        `help:"Converge one table from a desired SQL file (one CREATE TABLE, one enum type, or a partitions file of CREATE TABLE ... PARTITION OF statements for one parent, whose missing partitions run as the online create); mutually exclusive with --alter." type:"existingfile"`
 	Schema            string        `help:"Target schema for --desired." default:"public"`
 	ExtensionSchema   []string      `help:"Schema whose extension types, functions, and operators the desired file names unqualified, such as extensions for a column typed citext; repeat or comma-separate for several, searched in order after --schema and public. Plans still print each such name qualified. Not supported for a file that declares row security. Requires --desired." name:"extension-schema" placeholder:"SCHEMA"`
 	ForeignKeySchema  []string      `help:"Schema other than --schema whose tables the desired file's foreign keys may reference, such as auth for a key into auth.users; repeat or comma-separate for several. Without it the plan refuses every reference into another schema. Not supported for a file that declares an enum type. Requires --desired." name:"foreign-key-schema" placeholder:"SCHEMA"`
@@ -284,7 +284,7 @@ type DiffCmd struct {
 	DBFlags     `embed:""`
 	OutputFlags `embed:""`
 
-	Desired          string   `help:"Path to the desired-state CREATE TABLE .sql file." name:"desired" type:"existingfile" required:""`
+	Desired          string   `help:"Path to the desired-state .sql file: one CREATE TABLE with its indexes and row security, one enum type, or a partitions file of CREATE TABLE ... PARTITION OF statements for one parent, whose missing partitions the plan creates online." name:"desired" type:"existingfile" required:""`
 	Schema           string   `help:"Schema containing the live table." default:"public"`
 	ExtensionSchema  []string `help:"Schema whose extension types, functions, and operators the desired file names unqualified, such as extensions for a column typed citext; repeat or comma-separate for several, searched in order after --schema and public. Plans still print each such name qualified. Not supported for a file that declares row security." name:"extension-schema" placeholder:"SCHEMA"`
 	ForeignKeySchema []string `help:"Schema other than --schema whose tables the desired file's foreign keys may reference, such as auth for a key into auth.users; repeat or comma-separate for several. Without it the plan refuses every reference into another schema. Not supported for a file that declares an enum type." name:"foreign-key-schema" placeholder:"SCHEMA"`
@@ -325,7 +325,7 @@ type LintCmd struct {
 
 	Path    string `arg:"" optional:"" help:"DDL file to lint; stdin when omitted." type:"existingfile"`
 	JSON    bool   `help:"Emit the findings report as JSON."`
-	Desired bool   `help:"Check the file as a desired schema file (one CREATE TABLE, its indexes, and its row security) instead of a DDL script. A file the desired-file admission refuses prints its refusal verdict and exits 2; planning can still refuse what admission does not inspect. Unlike diff and migrate, --desired here takes no value: pass the file as the argument."`
+	Desired bool   `help:"Check the file as a desired schema file (one CREATE TABLE, its indexes, and its row security; one enum type; or the partitions of one table) instead of a DDL script. A file the desired-file admission refuses prints its refusal verdict and exits 2; planning can still refuse what admission does not inspect. Unlike diff and migrate, --desired here takes no value: pass the file as the argument."`
 }
 
 // Run implements the lint subcommand.

@@ -16,7 +16,7 @@ const (
 	domainFile     = "CREATE DOMAIN email AS text;\n"
 	enumTableFile  = "CREATE TYPE mood AS ENUM ('happy', 'sad');\nCREATE TABLE t (id int);\n"
 	partitionsFile = "CREATE TABLE log_p1 PARTITION OF log FOR VALUES FROM (1) TO (2);\n" +
-		"CREATE TABLE log_p2 PARTITION OF log FOR VALUES FROM (2) TO (3);\n"
+		"CREATE TABLE log_rest PARTITION OF log DEFAULT;\n"
 )
 
 func writeDesiredFile(t *testing.T, sql string) string {
@@ -26,8 +26,8 @@ func writeDesiredFile(t *testing.T, sql string) string {
 	return file
 }
 
-// A domain file, a table file with an enum type in it, and a file of
-// partitions are refused before anything is
+// A domain file, a table file with an enum type in it, and a partitions
+// file that declares a DEFAULT partition are refused before anything is
 // planned: diff prints the refusal verdict in each output format and exits
 // with the refusal code, without connecting to the database.
 func TestDiffRefusesADesiredFileBeforePlanning(t *testing.T) {
@@ -39,7 +39,7 @@ func TestDiffRefusesADesiredFileBeforePlanning(t *testing.T) {
 	}{
 		{"domain file", domainFile, "CREATE DOMAIN email AS text", verdict.ClassNoOnlineSafetyProblem},
 		{"table file with an enum type", enumTableFile, "CREATE TYPE mood AS ENUM ('happy', 'sad')", verdict.ClassNoOnlineSafetyProblem},
-		{"partitions file", partitionsFile, "CREATE TABLE log_p2 PARTITION OF log FOR VALUES FROM (2) TO (3)", verdict.ClassCapabilityBoundary},
+		{"partitions file with a DEFAULT partition", partitionsFile, "CREATE TABLE log_rest PARTITION OF log DEFAULT", verdict.ClassCapabilityBoundary},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

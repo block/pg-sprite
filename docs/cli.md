@@ -641,6 +641,20 @@ run ends by planning again to confirm nothing is left.
   inserts it ahead of one, and `migrate --desired` runs them. A file that
   drops, renames, or reorders a live label is refused, since PostgreSQL cannot
   remove or move one.
+- A file can instead declare the partitions of one partitioned table: only
+  `CREATE TABLE name PARTITION OF parent FOR VALUES ...` statements, with
+  unqualified names that resolve in `--schema`, and comments if you like.
+  The parent must already exist, so apply the parent's own file first. `diff`
+  plans a `create-partition` statement for each declared partition the parent
+  lacks, and `migrate --desired` runs each as the online create `--alter`
+  gives that statement, so the parent is never locked against reads or
+  writes. The plan never drops, detaches, or re-bounds a partition, so a
+  partition manager that adds partitions at runtime keeps working: a live
+  partition the file does not declare, and a declared one the parent holds
+  under another bound (such as a catch-all the manager moved), are printed as
+  warnings and change nothing. A missing partition whose bound overlaps a
+  live one, a parent with a `DEFAULT` partition, and a file with a `DEFAULT`
+  or sub-partitioned partition are refused before anything runs.
 - Extension types named without a schema, such as `citext` installed in
   `extensions`, need `--extension-schema extensions`.
 - A foreign key into a table in another schema, such as `auth.users`, needs

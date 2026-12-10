@@ -45,7 +45,7 @@ func (c *MigrateCmd) validateInput() error {
 			return errors.New("--allow-destructive with --desired requires --expect-fingerprint: a destructive plan runs only when the run pins the reviewed plan; review it with diff --desired, then pass its fingerprint")
 		}
 		if c.AcceptDefaultWriteWindow != "" {
-			return errors.New("--accept-default-write-window cannot be combined with --desired: a desired schema cannot express an attach, so no plan opens the window")
+			return errors.New("--accept-default-write-window cannot be combined with --desired: a desired partitions plan refuses to create a partition beside a DEFAULT partition, so no plan opens the window")
 		}
 		if c.BlockWrites != "" {
 			return errors.New("--block-writes cannot be combined with --desired: the plan, not the operator, decides how many copies would block the table's writes; run each statement with migrate --alter --block-writes instead")
@@ -322,6 +322,12 @@ func (c *MigrateCmd) runDesired(ctx context.Context, out io.Writer) error {
 		}
 		return c.runDesiredEnumType(ctx, out, enumType)
 	}
+	if partitions, ok := file.Partitions(); ok {
+		if err := refuseForeignKeySchemas(c.ForeignKeySchema, "a partitions file, which declares no foreign key"); err != nil {
+			return err
+		}
+		return c.runDesiredPartitions(ctx, out, partitions)
+	}
 	if sequence, ok := file.Sequence(); ok {
 		if err := refuseForeignKeySchemas(c.ForeignKeySchema, "a sequence file, which declares no foreign key"); err != nil {
 			return err
@@ -401,6 +407,41 @@ func (c *MigrateCmd) runDesiredEnumType(ctx context.Context, out io.Writer, desi
 		return err
 	}
 	result, runErr := migrate.RunDesiredEnumType(ctx, pool, migrate.EnumTypeRequest{
+		Schema: c.Schema, Desired: desired, ExpectedFingerprint: c.ExpectFingerprint,
+	}, opts)
+	stopProgress()
+	return c.finishDesired(out, result, runErr)
+}
+
+// runDesiredPartitions converges a desired partitions file: a dry run
+// prints the plan diff prints, and a run creates each declared partition
+// the parent lacks with the online create of a partition. As for diff,
+// --extension-schema has no effect on a partitions file.
+func (c *MigrateCmd) runDesiredPartitions(ctx context.Context, out io.Writer, desired statement.DesiredPartitions) error {
+	if c.AllowDestructive != "" {
+		return errors.New("--allow-destructive does not apply to a partitions file: a run only creates partitions, and no plan drops one")
+	}
+	pool, err := dbconn.NewPool(ctx, c.Config())
+	if err != nil {
+		return err
+	}
+	defer pool.Close()
+	if c.DryRun {
+		diff := DiffCmd{DBFlags: c.DBFlags, OutputFlags: c.OutputFlags, Desired: c.Desired, Schema: c.Schema, JSON: c.JSON, dryRun: true}
+		report, err := diffplan.PlanPartitions(ctx, pool, c.Schema, desired)
+		if err != nil {
+			return desiredFileRefusal(out, c.palette(out), c.JSON, false, err, desired.Statements()[0].SQL())
+		}
+		if stale, ok := migrate.CheckPlanPin(c.ExpectFingerprint, report); !ok {
+			return c.finishDesired(out, stale, nil)
+		}
+		return diff.writeDiffReport(out, report, nil)
+	}
+	opts, stopProgress, err := c.startProgress(ctx, c.desiredOptions(c.diag()))
+	if err != nil {
+		return err
+	}
+	result, runErr := migrate.RunDesiredPartitions(ctx, pool, migrate.PartitionsRequest{
 		Schema: c.Schema, Desired: desired, ExpectedFingerprint: c.ExpectFingerprint,
 	}, opts)
 	stopProgress()

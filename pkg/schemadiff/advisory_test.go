@@ -96,6 +96,8 @@ func TestAdvisoryKindsVocabularyPinned(t *testing.T) {
 		AdvisoryInvalidIndexRebuild,
 		AdvisoryInvalidIndexUndeclared,
 		AdvisoryEnumLabelKept,
+		AdvisoryPartitionUndeclared,
+		AdvisoryPartitionBoundDiffers,
 	}, AdvisoryKinds())
 }
 
@@ -119,6 +121,11 @@ func TestAdvisoryJSONCarriesTheEnumLabelEvenWhenEmpty(t *testing.T) {
 		{Advisory{Kind: AdvisoryEnumLabelKept, Label: ""}, `{"kind":"enum-label-kept","label":""}`},
 		{Advisory{Kind: AdvisoryEnumLabelKept, Label: "paid"}, `{"kind":"enum-label-kept","label":"paid"}`},
 		{Advisory{Kind: AdvisoryInvalidIndexRebuild, Index: "orders_email_idx"}, `{"kind":"invalid-index-rebuild","index":"orders_email_idx"}`},
+		{Advisory{Kind: AdvisoryPartitionUndeclared, Partition: "events_p2026_07", Bound: "FOR VALUES FROM ('2026-07-01') TO ('2026-08-01')"},
+			`{"kind":"partition-undeclared","partition":"events_p2026_07","bound":"FOR VALUES FROM ('2026-07-01') TO ('2026-08-01')"}`},
+		{Advisory{Kind: AdvisoryPartitionBoundDiffers, Partition: "events_p_future",
+			Bound: "FOR VALUES FROM ('2026-08-01') TO (MAXVALUE)", DesiredBound: "FOR VALUES FROM ('2026-07-01') TO (MAXVALUE)"},
+			`{"kind":"partition-bound-differs","partition":"events_p_future","bound":"FOR VALUES FROM ('2026-08-01') TO (MAXVALUE)","desired_bound":"FOR VALUES FROM ('2026-07-01') TO (MAXVALUE)"}`},
 	} {
 		raw, err := json.Marshal(tc.advisory)
 		require.NoError(t, err)

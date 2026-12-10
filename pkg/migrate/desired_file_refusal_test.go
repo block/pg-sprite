@@ -16,7 +16,9 @@ import (
 // A desired file refused before anything is planned gets a refusal verdict
 // naming the refused statement, classed as the registry classes its cause:
 // a domain file goes to the operator who runs catalog work, a file of
-// partitions waits on a capability, and a second unrelated table, a table in
+// partitions beside its parent waits on a capability, a partitions file's
+// DEFAULT partition waits on a capability while its second parent or index
+// is refused by design, and a second unrelated table, a table in
 // an enum type file, or a label listed twice is refused by design.
 func TestDesiredFileRefusalVerdicts(t *testing.T) {
 	tests := []struct {
@@ -29,27 +31,34 @@ func TestDesiredFileRefusalVerdicts(t *testing.T) {
 	}{
 		{"domain file", "CREATE DOMAIN email AS text",
 			"CREATE DOMAIN email AS text", verdict.ClassNoOnlineSafetyProblem, verdict.OwnerDirectOperator,
-			"a desired file holds one CREATE TABLE, its indexes, and its row security, one enum type, or one sequence, so this domain is not allowed in it; nothing was planned or executed"},
+			"a desired file holds one CREATE TABLE, its indexes, and its row security, one enum type, one sequence, or the partitions of one table, so this domain is not allowed in it; nothing was planned or executed"},
 		{"enum type in a table file", "CREATE TYPE mood AS ENUM ('happy', 'sad'); CREATE TABLE t (id int)",
 			"CREATE TYPE mood AS ENUM ('happy', 'sad')", verdict.ClassNoOnlineSafetyProblem, verdict.OwnerDirectOperator,
-			"a desired file holds one CREATE TABLE, its indexes, and its row security, one enum type, or one sequence, so this enum type belongs in a file of its own; nothing was planned or executed"},
+			"a desired file holds one CREATE TABLE, its indexes, and its row security, one enum type, one sequence, or the partitions of one table, so this enum type belongs in a file of its own; nothing was planned or executed"},
 		{"enum label listed twice", "CREATE TYPE mood AS ENUM ('happy', 'happy')",
 			"unused", verdict.ClassByDesign, "",
 			"statement 1: a desired enum type's labels must be distinct, non-empty, and at most 63 bytes: \"happy\" is listed twice; nothing was planned or executed"},
 		{"data change", "CREATE TABLE t (id int); INSERT INTO t VALUES (1)",
 			"INSERT INTO t VALUES (1)", verdict.ClassNoOnlineSafetyProblem, verdict.OwnerDataChangeRunner,
-			"a desired file holds one CREATE TABLE, its indexes, and its row security, one enum type, or one sequence, so this statement is not allowed in it; nothing was planned or executed"},
+			"a desired file holds one CREATE TABLE, its indexes, and its row security, one enum type, one sequence, or the partitions of one table, so this statement is not allowed in it; nothing was planned or executed"},
 		{"change statement", "CREATE TABLE t (id int); ALTER TABLE t ADD COLUMN c int",
 			"ALTER TABLE t ADD COLUMN c int", verdict.ClassByDesign, "",
-			"a desired file holds one CREATE TABLE, its indexes, and its row security, one enum type, or one sequence, so this statement is not allowed in it; nothing was planned or executed"},
-		{"partitions file",
-			"CREATE TABLE log_p1 PARTITION OF log FOR VALUES FROM (1) TO (2); " +
-				"CREATE TABLE log_p2 PARTITION OF log FOR VALUES FROM (2) TO (3)",
-			"CREATE TABLE log_p2 PARTITION OF log FOR VALUES FROM (2) TO (3)", verdict.ClassCapabilityBoundary, "",
-			"a desired file holds exactly one CREATE TABLE, and the declarative model does not plan partitions; nothing was planned or executed"},
+			"a desired file holds one CREATE TABLE, its indexes, and its row security, one enum type, one sequence, or the partitions of one table, so this statement is not allowed in it; nothing was planned or executed"},
+		{"DEFAULT partition in a partitions file",
+			"CREATE TABLE log_p1 PARTITION OF log FOR VALUES FROM (1) TO (2); CREATE TABLE log_rest PARTITION OF log DEFAULT",
+			"CREATE TABLE log_rest PARTITION OF log DEFAULT", verdict.ClassCapabilityBoundary, "",
+			"a desired partitions file does not declare a DEFAULT partition; nothing was planned or executed"},
+		{"second parent in a partitions file",
+			"CREATE TABLE log_p1 PARTITION OF log FOR VALUES FROM (1) TO (2); CREATE TABLE audit_p1 PARTITION OF audit FOR VALUES FROM (1) TO (2)",
+			"CREATE TABLE audit_p1 PARTITION OF audit FOR VALUES FROM (1) TO (2)", verdict.ClassByDesign, "",
+			"a desired partitions file declares the partitions of one parent table; nothing was planned or executed"},
+		{"index in a partitions file",
+			"CREATE TABLE log_p1 PARTITION OF log FOR VALUES FROM (1) TO (2); CREATE INDEX log_p1_id ON log_p1 (id)",
+			"CREATE INDEX log_p1_id ON log_p1 USING btree (id)", verdict.ClassByDesign, "",
+			"a desired partitions file holds only CREATE TABLE ... PARTITION OF statements; nothing was planned or executed"},
 		{"renaming the empty enum label", "CREATE TABLE t (id int); ALTER TYPE mood RENAME VALUE '' TO 'blue'",
 			"ALTER TYPE mood RENAME VALUE '' TO 'blue'", verdict.ClassCapabilityBoundary, "",
-			"a desired file holds one CREATE TABLE, its indexes, and its row security, one enum type, or one sequence, so this enum label change is not allowed in it; nothing was planned or executed"},
+			"a desired file holds one CREATE TABLE, its indexes, and its row security, one enum type, one sequence, or the partitions of one table, so this enum label change is not allowed in it; nothing was planned or executed"},
 		{"second enum type in an enum file", "CREATE TYPE mood AS ENUM ('happy'); CREATE TYPE tone AS ENUM ('calm')",
 			"CREATE TYPE tone AS ENUM ('calm')", verdict.ClassByDesign, "",
 			"a desired enum type file holds exactly one CREATE TYPE ... AS ENUM, so this enum type belongs in a file of its own; nothing was planned or executed"},
@@ -58,16 +67,16 @@ func TestDesiredFileRefusalVerdicts(t *testing.T) {
 			"a desired enum type file holds exactly one CREATE TYPE ... AS ENUM, so this row security change belongs in its table's file; nothing was planned or executed"},
 		{"comment in an enum file", "CREATE TYPE mood AS ENUM ('happy'); COMMENT ON TYPE mood IS 'x'",
 			"COMMENT ON TYPE mood IS 'x'", verdict.ClassNoOnlineSafetyProblem, verdict.OwnerDirectOperator,
-			"a desired file holds one CREATE TABLE, its indexes, and its row security, one enum type, or one sequence, so this comment is not allowed in it; nothing was planned or executed"},
+			"a desired file holds one CREATE TABLE, its indexes, and its row security, one enum type, one sequence, or the partitions of one table, so this comment is not allowed in it; nothing was planned or executed"},
 		{"view in an enum file", "CREATE TYPE mood AS ENUM ('happy'); CREATE VIEW v AS SELECT 1",
 			"CREATE VIEW v AS SELECT 1", verdict.ClassNoOnlineSafetyProblem, verdict.OwnerDirectOperator,
-			"a desired file holds one CREATE TABLE, its indexes, and its row security, one enum type, or one sequence, so this view is not allowed in it; nothing was planned or executed"},
+			"a desired file holds one CREATE TABLE, its indexes, and its row security, one enum type, one sequence, or the partitions of one table, so this view is not allowed in it; nothing was planned or executed"},
 		{"label rename in an enum file", "CREATE TYPE mood AS ENUM ('happy'); ALTER TYPE mood RENAME VALUE 'happy' TO 'glad'",
 			"ALTER TYPE mood RENAME VALUE 'happy' TO 'glad'", verdict.ClassCapabilityBoundary, "",
-			"a desired file holds one CREATE TABLE, its indexes, and its row security, one enum type, or one sequence, so this enum label change is not allowed in it; nothing was planned or executed"},
+			"a desired file holds one CREATE TABLE, its indexes, and its row security, one enum type, one sequence, or the partitions of one table, so this enum label change is not allowed in it; nothing was planned or executed"},
 		{"row security under IF EXISTS in an enum file", "CREATE TYPE mood AS ENUM ('happy'); ALTER TABLE IF EXISTS t ENABLE ROW LEVEL SECURITY",
 			"ALTER TABLE IF EXISTS t ENABLE ROW LEVEL SECURITY", verdict.ClassByDesign, "",
-			"a desired file holds one CREATE TABLE, its indexes, and its row security, one enum type, or one sequence, so this statement is not allowed in it; nothing was planned or executed"},
+			"a desired file holds one CREATE TABLE, its indexes, and its row security, one enum type, one sequence, or the partitions of one table, so this statement is not allowed in it; nothing was planned or executed"},
 		{"two unrelated tables", "CREATE TABLE a (id int); CREATE TABLE b (id int)",
 			"CREATE TABLE b (id int)", verdict.ClassByDesign, "",
 			"a desired file holds exactly one CREATE TABLE; nothing was planned or executed"},
@@ -104,7 +113,7 @@ func TestDesiredFileRefusalOfSeveralStatementsDescribesOne(t *testing.T) {
 	require.True(t, ok)
 	assert.Equal(t, verdict.ClassCapabilityBoundary, v.Class)
 	assert.Equal(t, "CREATE TABLE log_p1 PARTITION OF log FOR VALUES FROM ('2026-01-01') TO ('2026-02-01')", v.Statement)
-	assert.Equal(t, "a desired file holds exactly one CREATE TABLE, and the declarative model does not plan partitions; nothing was planned or executed", v.Detail)
+	assert.Equal(t, "a desired file holds exactly one CREATE TABLE, and a table's partitions belong in a partitions file of their own; nothing was planned or executed", v.Detail)
 	require.Len(t, v.RefusedStatements, 2, "the verdict lists both refused statements")
 	assert.Equal(t, []int{2, 3}, []int{v.RefusedStatements[0].Line, v.RefusedStatements[1].Line})
 	assert.Equal(t, []int{2, 3}, []int{v.RefusedStatements[0].Statement, v.RefusedStatements[1].Statement})
@@ -164,7 +173,7 @@ func TestDesiredFileRefusalDescribesThePartitionAfterASecondTable(t *testing.T) 
 	require.True(t, ok)
 	assert.Equal(t, verdict.ClassCapabilityBoundary, v.Class)
 	assert.Equal(t, "CREATE TABLE p PARTITION OF a DEFAULT", v.Statement)
-	assert.Equal(t, "a desired file holds exactly one CREATE TABLE, and the declarative model does not plan partitions; nothing was planned or executed", v.Detail)
+	assert.Equal(t, "a desired file holds exactly one CREATE TABLE, and a table's partitions belong in a partitions file of their own; nothing was planned or executed", v.Detail)
 }
 
 // A planner refusal of the desired table carries no statement of its own, so

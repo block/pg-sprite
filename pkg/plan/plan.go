@@ -142,9 +142,14 @@ import (
 // Version 56 added the no-online-form planner reason, which a refused drop
 // of a partitioned table's index carries in place of safer-idiom or
 // online-idiom, since PostgreSQL has no concurrent drop for that index.
-// Version 57 added the create-sequence kind and the report-level sequence
-// field, which a diff plan for a desired sequence file carries.
-const FormatVersion = 57
+// Version 58 added the create-partition kind, which a diff plan for a
+// desired partitions file carries for each declared partition the parent
+// lacks, with the online-create-partition execution, and the
+// partition-undeclared and partition-bound-differs advisory kinds with the
+// advisory-level partition, bound, and desired_bound fields. Version 57
+// added the create-sequence kind and the report-level sequence field, which
+// a diff plan for a desired sequence file carries.
+const FormatVersion = 58
 
 // Source identifies which front door derived the plan.
 type Source string

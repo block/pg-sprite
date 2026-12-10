@@ -17,18 +17,22 @@ import (
 // A desired file for an existing child table, PARTITION OF or INHERITS a
 // parent, is refused before the scratch build, whether or not it declares
 // row security: diff and migrate --desired --dry-run print the refusal
-// verdict naming the file's CREATE TABLE and exit 2, and nothing changes.
+// verdict naming the file's CREATE TABLE and exit 2, and nothing changes. A
+// plain file of a PARTITION OF alone is a partitions file, which plans the
+// partition's create instead, so that case runs with row security only.
 func TestDesiredFileRefusesALiveParent(t *testing.T) {
 	cases := []struct {
-		name   string
-		setup  string
-		create string
+		name            string
+		setup           string
+		create          string
+		rowSecurityOnly bool
 	}{
 		{
 			name: "partition of",
 			setup: `CREATE TABLE %[1]s.events (id int NOT NULL, at date NOT NULL) PARTITION BY RANGE (at);
 CREATE TABLE %[1]s.documents PARTITION OF %[1]s.events FOR VALUES FROM ('2026-01-01') TO ('2027-01-01');`,
-			create: "CREATE TABLE documents PARTITION OF events FOR VALUES FROM ('2026-01-01') TO ('2027-01-01')",
+			create:          "CREATE TABLE documents PARTITION OF events FOR VALUES FROM ('2026-01-01') TO ('2027-01-01')",
+			rowSecurityOnly: true,
 		},
 		{
 			name: "inherits",
@@ -38,14 +42,18 @@ CREATE TABLE %[1]s.documents () INHERITS (%[1]s.events);`,
 		},
 	}
 	files := []struct {
-		name   string
-		suffix string
+		name        string
+		suffix      string
+		rowSecurity bool
 	}{
 		{name: "plain file", suffix: ";\n"},
-		{name: "row-security file", suffix: ";\nALTER TABLE documents ENABLE ROW LEVEL SECURITY;\n"},
+		{name: "row-security file", suffix: ";\nALTER TABLE documents ENABLE ROW LEVEL SECURITY;\n", rowSecurity: true},
 	}
 	for _, tc := range cases {
 		for _, f := range files {
+			if tc.rowSecurityOnly && !f.rowSecurity {
+				continue
+			}
 			t.Run(tc.name+"/"+f.name, func(t *testing.T) {
 				url := testutil.StartPostgres(t)
 				pool, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: url})
