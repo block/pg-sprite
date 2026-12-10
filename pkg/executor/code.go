@@ -401,6 +401,9 @@ const (
 	// drop because a view, another table's foreign key, or another object
 	// depends on the table; nothing was dropped.
 	CodeDroppedTableHasDependents Code = "dropped-table-has-dependents"
+	// CodeQuarantineSchemaExists: the schema a reviewed table drop was to
+	// move the table into already exists; nothing was moved.
+	CodeQuarantineSchemaExists Code = "quarantine-schema-exists"
 	// CodeValidatedConstraintDrift: the constraint a planned VALIDATE
 	// CONSTRAINT validates was dropped or replaced after planning, read
 	// again under the table's lock; nothing was validated. Re-plan against
@@ -581,6 +584,7 @@ func Codes() []Code {
 		CodeDroppedObjectHasDescendants,
 		CodeDroppedTableHasParent,
 		CodeDroppedTableHasDependents,
+		CodeQuarantineSchemaExists,
 		CodeDroppedColumnPartitionKey,
 		CodeDroppedColumnPartitionDependent,
 		CodeValidatedConstraintDrift,
@@ -672,6 +676,7 @@ func (c Code) Permanent() bool {
 		CodeDroppedObjectHasDescendants,
 		CodeDroppedTableHasParent,
 		CodeDroppedTableHasDependents,
+		CodeQuarantineSchemaExists,
 		CodeDroppedColumnPartitionKey,
 		CodeDroppedColumnPartitionDependent,
 		CodeValidatedConstraintDrift,
@@ -924,6 +929,8 @@ func sentinelCode(err error) Code {
 		return CodeDroppedTableHasParent
 	case errors.Is(err, ErrDroppedTableHasDependents):
 		return CodeDroppedTableHasDependents
+	case errors.Is(err, ErrQuarantineSchemaExists):
+		return CodeQuarantineSchemaExists
 	case errors.Is(err, ErrDroppedColumnPartitionKey):
 		return CodeDroppedColumnPartitionKey
 	case errors.Is(err, ErrDroppedColumnPartitionDependent):
