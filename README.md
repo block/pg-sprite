@@ -58,7 +58,7 @@ tool's job; [capabilities.md](docs/capabilities.md) names which.
 
 ## What it looks like
 
-![pg-sprite taking a blocking ADD CONSTRAINT UNIQUE through five steps: capabilities shows it is GA, lint flags it offline, a dry-run plan shows the safer sequence, the real run executes it, and \d users shows the constraint](docs/demos/safer-constraint.gif)
+![pg-sprite taking a blocking ADD CONSTRAINT UNIQUE through capabilities, lint, plan, apply and verify steps](docs/demos/safer-constraint.gif)
 
 - **Improve:** a blocking form is checked, linted, planned, and replaced with the
   safer online sequence (above; why it is safer is in

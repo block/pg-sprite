@@ -5,9 +5,9 @@
   "steps": [
     {
       "label": "Capabilities",
-      "caption": "Check that pg-sprite supports the change, and that it is GA.",
-      "command": "pg-sprite capabilities | grep -A1 'plain key columns'",
-      "output": "  `ADD PRIMARY KEY` / `ADD UNIQUE` (plain key columns)\n    ✅ t1 · ga · native_safer_sequence · migrate: yes · diff: yes",
+      "caption": "Ask the support matrix about ADD UNIQUE: the plain-column row is GA.",
+      "command": "pg-sprite capabilities | grep -A1 'ADD UNIQUE'",
+      "output": "  `ADD PRIMARY KEY` / `ADD UNIQUE` (plain key columns)\n    ✅ t1 · ga · native_safer_sequence · migrate: yes · diff: yes\n--\n  `ADD PRIMARY KEY` / `ADD UNIQUE` on a **partitioned parent**\n    ✅ t1 · ga · native_planned_flow · migrate: yes · diff: yes",
       "exitCode": 0
     },
     {
@@ -33,7 +33,7 @@
     },
     {
       "label": "Verify",
-      "caption": "The catalog shows the unique constraint on the concurrently built index.",
+      "caption": "The catalog shows users_email_key as a UNIQUE CONSTRAINT.",
       "command": "psql -c '\\d users'",
       "output": "               Table \"public.users\"\n Column |  Type  | Collation | Nullable | Default \n--------+--------+-----------+----------+---------\n id     | bigint |           | not null | \n email  | text   |           |          | \nIndexes:\n    \"users_pkey\" PRIMARY KEY, btree (id)\n    \"users_email_key\" UNIQUE CONSTRAINT, btree (email)",
       "exitCode": 0

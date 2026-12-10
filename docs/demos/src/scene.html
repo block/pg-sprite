@@ -88,7 +88,7 @@
   </div>
   <footer>
     <span class="caption" id="caption"></span>
-    <span class="note">Recorded pg-sprite output from a disposable demo database · pauses shortened</span>
+    <span class="note">Recorded output from a disposable demo database, psql run in its container · pauses shortened</span>
   </footer>
 <script>
   const theme = window.terminalTheme;
@@ -214,6 +214,9 @@
     const viewport = document.getElementById('viewport');
     const overflow = screen.offsetHeight - (viewport.clientHeight - 28);
     screen.style.marginTop = overflow > 0 ? -overflow + 'px' : '0';
+    // What this frame shows: the step, whether every step is done, and the
+    // terminal text. The renderer merges frames whose key is unchanged.
+    return JSON.stringify([index, finished, html]);
   };
 </script>
 </body>

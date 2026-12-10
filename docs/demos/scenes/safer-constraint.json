@@ -9,8 +9,8 @@
   "steps": [
     {
       "label": "Capabilities",
-      "caption": "Check that pg-sprite supports the change, and that it is GA.",
-      "command": "pg-sprite capabilities | grep -A1 'plain key columns'"
+      "caption": "Ask the support matrix about ADD UNIQUE: the plain-column row is GA.",
+      "command": "pg-sprite capabilities | grep -A1 'ADD UNIQUE'"
     },
     {
       "label": "Lint",
@@ -29,7 +29,7 @@
     },
     {
       "label": "Verify",
-      "caption": "The catalog shows the unique constraint on the concurrently built index.",
+      "caption": "The catalog shows users_email_key as a UNIQUE CONSTRAINT.",
       "command": "psql -c '\\d users'"
     }
   ]

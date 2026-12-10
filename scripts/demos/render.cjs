@@ -35,26 +35,33 @@ async function main() {
     await page.goto('file://' + path.join(root, 'docs/demos/src/scene.html'));
     const duration = await page.evaluate((rec) => window.setRecording(rec), recording);
 
-    // Identical frames are merged into one with a longer delay.
+    // A frame that shows what the one before it showed is merged into it
+    // with a longer delay. The page's key decides, not the pixels: two
+    // screenshots of the same page can differ in a pixel of antialiasing.
     const kept = [];
     let previous = null;
     for (let i = 0; i * (1 / FPS) <= duration; i++) {
-      await page.evaluate((t) => window.renderFrame(t), i / FPS);
-      const png = await page.screenshot();
-      if (previous && png.equals(previous)) {
+      const key = await page.evaluate((t) => window.renderFrame(t), i / FPS);
+      if (key === previous) {
         kept[kept.length - 1].ticks++;
         continue;
       }
       const file = path.join(frames, String(kept.length).padStart(5, '0') + '.png');
-      fs.writeFileSync(file, png);
+      fs.writeFileSync(file, await page.screenshot());
       kept.push({ file, ticks: 1 });
-      previous = png;
+      previous = key;
     }
 
-    // One 256-color palette for every frame, taken from a sample of them, so
-    // colors do not shift between frames and ImageMagick quantizes once.
+    // One 256-color palette for every frame, taken from eight evenly spaced
+    // frames, so colors do not shift between frames and ImageMagick quantizes
+    // once. Eight frames stay under the image height limit that Debian's and
+    // Ubuntu's ImageMagick policy sets.
     const palette = path.join(frames, 'palette.png');
-    magick([...kept.filter((_, i) => i % 5 === 0).map((f) => f.file), '-append', '-colors', '256', '-unique-colors', palette]);
+    const count = Math.min(8, kept.length);
+    const step = count > 1 ? (kept.length - 1) / (count - 1) : 0;
+    const sample = [];
+    for (let i = 0; i < count; i++) sample.push(kept[Math.round(i * step)].file);
+    magick([...sample, '-append', '-colors', '256', '-unique-colors', palette]);
     const args = ['-loop', '0'];
     for (const frame of kept) args.push('-delay', String(frame.ticks * (100 / FPS)), frame.file);
     const out = path.join(root, 'docs/demos', name + '.gif');

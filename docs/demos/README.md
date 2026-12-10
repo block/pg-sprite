@@ -26,7 +26,7 @@ inside the compose container, and the scratch directory shows as `~/app`.
 
 Prerequisites: node, ImageMagick (`brew install imagemagick`), and the
 [Playwright](https://playwright.dev) package where node finds it, such as
-`npm install --prefix /tmp/pw playwright && npx --prefix /tmp/pw playwright install chromium`
+`npm install --prefix /tmp/pw playwright@1.59.1 && npx --prefix /tmp/pw playwright install chromium`
 with `NODE_PATH=/tmp/pw/node_modules`. Then:
 
 ```sh

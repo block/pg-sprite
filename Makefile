@@ -234,7 +234,7 @@ DEMO_SCENES = $(basename $(notdir $(wildcard docs/demos/scenes/*.json)))
 demo-gifs: build db-up
 	for s in $(DEMO_SCENES); do \
 	  $(COMPOSE_ENV) PGS="$(CURDIR)/bin/pg-sprite" PG_DSN="$(PG_DSN_LOCAL)" \
-	    PSQL="$(COMPOSE) -f $(CURDIR)/compose/compose.yml exec -T postgres psql -U $(PG_USER) -d $(PG_DATABASE)" \
+	    PSQL='$(COMPOSE) -f "$(CURDIR)/compose/compose.yml" exec -T postgres psql -U $(PG_USER) -d $(PG_DATABASE)' \
 	    node scripts/demos/record.cjs $$s && node scripts/demos/render.cjs $$s || exit 1; \
 	done
 

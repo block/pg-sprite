@@ -28,14 +28,20 @@ for (const key of ['PGS', 'PG_DSN', 'PSQL']) {
 }
 
 const workdir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'pg-sprite-demo-')));
+// pipefail makes a pipeline's exit code its first failing command's, so a
+// step such as `capabilities | grep` fails when capabilities does. PSQL is
+// a shell command line, so paths in it may be quoted.
 const prelude = [
+  'set -o pipefail',
   'pg-sprite() { "$PGS" "$@" --color=always; }',
-  'psql() { $PSQL "$@"; }',
+  'psql() { eval "$PSQL" \'"$@"\'; }',
   'export PGSPRITE_URL="$PG_DSN"',
 ].join('\n');
 
 function run(command) {
-  const result = spawnSync('bash', ['-c', prelude + '\n' + command + ' 2>&1'], {
+  // The braces send every command's stderr to the recording, not only the
+  // last one in a pipeline.
+  const result = spawnSync('bash', ['-c', prelude + '\n{ ' + command + '\n} 2>&1'], {
     cwd: workdir,
     env: { ...process.env, NO_COLOR: '', TERM: 'xterm-256color', COLUMNS: '100' },
     encoding: 'utf8',
