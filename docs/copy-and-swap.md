@@ -363,7 +363,10 @@ stops the discard before the lock is requested, with `executor.LingeringHolderEr
 (`budget-lock-exceeded`), beside the shadow already dropped. A `--restart` of the same run
 takes the fence off without this wait, as the table above says. The shadow drop locks the shadow
 alone, which no application reads, so it requests its lock at once, and a session holding the
-shadow past the budget stops the discard with SQLSTATE `55P03` before anything is dropped.
+shadow past the budget stops the discard with SQLSTATE `55P03` before anything is dropped. A
+drop whose request waits out the budget carries an `executor.BudgetError` on the lock beside
+that server error, so it is `budget-lock-exceeded` too, and the discard report's `cause` names
+that code for every one of these stops.
 Either way a second discard finishes the job
 ([Abandon a stopped copy-and-swap run](cli.md#abandon-a-stopped-copy-and-swap-run)).
 

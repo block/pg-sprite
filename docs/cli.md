@@ -1132,20 +1132,21 @@ nothing while it waits, so it can pause for up to `--lock-timeout` before it
 reports. The wait does not cover a session holding a stronger lock, such as a
 `VACUUM` or a concurrent index build, or a reader that arrives after its last
 look: the fence's lock request then waits behind that session for up to
-`--lock-timeout` and the discard stops with the server's lock-timeout error
+`--lock-timeout` and the discard stops on the server's lock-timeout error
 (SQLSTATE `55P03`), the fence and the row standing. A reader or writer that
 outlasts the wait stops the discard before the lock is requested, with the
-fence and the row still standing: `stopped` with exit 1, `cause` empty, and
-the session named in `detail`; a library caller reads the same stop as
-`budget-lock-exceeded` through `executor.OutcomeCode`. The first such stop
-drops the shadow before it waits; a second one, while the same reader still
-holds the table, finds no shadow, drops nothing, and leaves the fence and the
-row as they were. Dropping the shadow locks only the
-shadow, which no application reads, so it requests its lock at once; a session
-still reading the shadow past the budget stops the discard with the server's
-lock-timeout error (SQLSTATE `55P03`) in a plain error with no report, since
-nothing was dropped. Either way, run `discard` again once the long reader has
-finished.
+fence and the row still standing, and the session named in `detail`. Every
+such stop has `cause` `budget-lock-exceeded`, the code `migrate` reports for
+a lock wait that ran out, and a library caller reads the same code through
+`executor.OutcomeCode`: `stopped` with exit 1 when the discard dropped the
+shadow before it, and `refused` with exit 2 when it had dropped nothing. The
+first stop at the fence drops the shadow before it waits; a second one,
+while the same reader still holds the table, finds no shadow, drops nothing,
+and is refused. Dropping the shadow locks only the shadow, which no
+application reads, so it requests its lock at once; a session still reading
+the shadow past the budget stops the discard before anything was dropped,
+so it is refused the same way. Either way, run `discard` again once the long
+reader has finished.
 
 It is refused, with exit 2 and nothing dropped, when:
 
@@ -1160,6 +1161,9 @@ It is refused, with exit 2 and nothing dropped, when:
   directly, or grant it `pg_read_all_stats`, which also lets it read every
   session's query text and statistics across the cluster, and run `discard`
   again;
+- a session held the shadow or the table past `--lock-timeout` before
+  anything was dropped (`budget-lock-exceeded`), as above: run `discard`
+  again once it has finished;
 - the run's swap already committed (`restart-swap-committed`): the change is
   live, so run the same `migrate` command again to finish it;
 - the change completed (`resume-row-terminal`);
@@ -1267,7 +1271,7 @@ removed, or changes meaning.
 | `format_version` | The report's shape, 1 |
 | `table` | The table as given |
 | `outcome` | `discarded`, `nothing-to-discard`, `refused` (exit 2, nothing dropped), or `stopped` (exit 1, the fields below name what was dropped before the failure) |
-| `cause` | The refusal cause of a `refused` or `stopped` discard; `""` otherwise, and for a stop that was not a refusal. It is one of the causes the command names, `table-lock-held`, `table-lock-unconfirmed`, `slot-active`, `relation-exists`, and `insufficient-privileges`; a copy-and-swap shape cause from the preflight ([`CopySwapRefusalCause`](refusal-classes.md#copy-and-swap-refused-keyed-on-copyswaprefusalcause)); or a shadow operation cause from the engine ([`RefusalCause`](refusal-classes.md#shadow-operation-refusals-keyed-on-refusalcause)), of which a discard meets `restart-swap-committed`, `resume-row-terminal`, `resume-row-mismatch`, and `resume-slot-foreign` as above, and, for a table dropped after its run stopped, `cutover-outcome-ambiguous`, `resume-source-changed`, and `shadow-unrecorded`; `cutover-relation-replaced` when the table was dropped or replaced after the discard proved it, and again after it proved it once more; `shadow-foreign-relation` and `shadow-owner-mismatch` when a relation under the shadow's name, or the table itself, is not the one the engine's run made or proved; and `shadow-lock-lost`, `shadow-lock-held-elsewhere`, and `shadow-lock-unconfirmed` when the table's lock is lost or cannot be confirmed mid-discard. A script that meets a cause it does not know treats it as a refusal to read by hand |
+| `cause` | The refusal cause of a `refused` or `stopped` discard; `""` otherwise, and for a stop that was not a refusal. A stop on a lock wait that ran out carries `budget-lock-exceeded` whether it is `refused` or `stopped`: run `discard` again once the holding session has finished. Otherwise it is one of the causes the command names, `table-lock-held`, `table-lock-unconfirmed`, `slot-active`, `relation-exists`, and `insufficient-privileges`; a copy-and-swap shape cause from the preflight ([`CopySwapRefusalCause`](refusal-classes.md#copy-and-swap-refused-keyed-on-copyswaprefusalcause)); or a shadow operation cause from the engine ([`RefusalCause`](refusal-classes.md#shadow-operation-refusals-keyed-on-refusalcause)), of which a discard meets `restart-swap-committed`, `resume-row-terminal`, `resume-row-mismatch`, and `resume-slot-foreign` as above, and, for a table dropped after its run stopped, `cutover-outcome-ambiguous`, `resume-source-changed`, and `shadow-unrecorded`; `cutover-relation-replaced` when the table was dropped or replaced after the discard proved it, and again after it proved it once more; `shadow-foreign-relation` and `shadow-owner-mismatch` when a relation under the shadow's name, or the table itself, is not the one the engine's run made or proved; and `shadow-lock-lost`, `shadow-lock-held-elsewhere`, and `shadow-lock-unconfirmed` when the table's lock is lost or cannot be confirmed mid-discard. A script that meets a cause it does not know treats it as a refusal to read by hand |
 | `detail` | The error behind a `refused` or `stopped` discard, or the table lock's release error after a discard that completed; `""` otherwise |
 | `row_phase` | The phase of the checkpoint row deleted, `""` when none was |
 | `shadow` | The shadow table dropped, in the table's schema, `""` when none was |
@@ -1316,6 +1320,10 @@ anything:
 The full rules, including the one case where a commit's outcome is unknown,
 are in the README's [exit codes](../README.md#exit-codes). Gate on non-zero.
 Branch on the typed `reason`, `class`, and `code` fields, never on the text.
+Exit 2 is not always final: a `discard` stopped by a lock wait that ran out
+before it dropped anything exits 2 with `cause` `budget-lock-exceeded`, and
+runs again once the holding session has finished, so a wrapper that retries
+reads the `cause` rather than giving up on the exit code.
 Each JSON shape is versioned:
 
 - [plan-report.md](plan-report.md) for `migrate --dry-run` and `diff`

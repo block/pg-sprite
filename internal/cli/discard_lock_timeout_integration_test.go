@@ -43,9 +43,10 @@ const discardReaderReleaseAfter = 2 * time.Second
 // waits outside the lock queue, and the reader stays. After the discard's
 // one second, well short of the three-second default, the discard stops
 // partway (exit 1, not a refusal) with the lingering-holder error naming
-// the reader, under the lock budget's code, the fence's lock never
-// requested; the report names only the shadow, and the fence and the row
-// still stand. Once the reader has ended, a second discard finishes.
+// the reader, under the lock budget's code, which the report's cause
+// names, the fence's lock never requested; the report names only the
+// shadow, and the fence and the row still stand. Once the reader has
+// ended, a second discard finishes.
 func TestDiscardFenceRemovalWaitsOutsideTheQueueForItsLockTimeout(t *testing.T) {
 	f := newDiscardFixture(t, testutil.StartPostgres(t))
 	stopped := f.stopRetypeAt(t, checkpoint.PhaseVerifying, true)
@@ -58,7 +59,7 @@ func TestDiscardFenceRemovalWaitsOutsideTheQueueForItsLockTimeout(t *testing.T) 
 	assertStoppedByLingeringReader(t, f, err, elapsed)
 	assert.NotErrorIs(t, err, verdict.ErrRefused, "a stop after a drop exits 1, not with the refusal code")
 	assert.Equal(t, discardOutcomeStopped, report.Outcome)
-	assert.Empty(t, report.Cause, "a lingering holder is a stop, not a refusal")
+	assert.Equal(t, discardCauseLockBudget, report.Cause, "the stop names the lock budget it ran out of")
 	assert.Equal(t, stopped.ShadowTable, report.Shadow, "the shadow, which nothing read, was dropped first")
 	assert.False(t, report.WriteFence, "the fence was not taken off")
 	assert.Empty(t, report.RowPhase, "the row was not deleted")
@@ -92,12 +93,12 @@ func TestDiscardFenceRemovalWaitsOutsideTheQueueForItsLockTimeout(t *testing.T) 
 // requests its lock without first waiting outside the lock queue: it locks
 // the shadow alone, so only such a session can hold it up and only readers
 // of the shadow queue behind it. It waits in the queue for the reader, who
-// lets go two seconds after that wait starts. Under the
-// discard's one second the drop has already given up with the server's
-// lock_timeout error, before anything was dropped, so the discard fails
-// with no report (exit 1, not a refusal) and the shadow, the fence, and the
-// row all stand; under the three-second default it would outlast the
-// reader and drop everything. Once the reader has ended, a second discard
+// lets go two seconds after that wait starts. Under the discard's one
+// second the drop has already given up with the server's lock_timeout
+// error, before anything was dropped, so the discard is refused (exit 2)
+// under the lock budget's cause, and the shadow, the fence, and the row
+// all stand; under the three-second default it would outlast the reader
+// and drop everything. Once the reader has ended, a second discard
 // drops all three.
 func TestDiscardShadowDropGivesWayWithinItsLockTimeout(t *testing.T) {
 	f := newDiscardFixture(t, testutil.StartPostgres(t))
@@ -106,11 +107,12 @@ func TestDiscardShadowDropGivesWayWithinItsLockTimeout(t *testing.T) {
 
 	out, err := discardWhileHeld(t, f, stopped.ShadowTable, release)
 
-	var pgErr *pgconn.PgError
-	require.ErrorAs(t, err, &pgErr, "the shadow drop stopped on the server's refusal: %v", err)
-	assert.Equal(t, "55P03", pgErr.Code, "the shadow drop gave up on its lock_timeout while the reader still held the shadow")
-	assert.NotErrorIs(t, err, verdict.ErrRefused, "a failure that is not a refusal exits 1")
-	assert.Empty(t, out, "nothing was dropped, so no report is printed")
+	assert.ErrorIs(t, err, verdict.ErrRefused, "a lock wait that ran out before any drop is refused, exit 2")
+	var report discardReport
+	require.NoError(t, json.Unmarshal([]byte(out), &report), "stdout: %s", out)
+	assert.Equal(t, discardOutcomeRefused, report.Outcome)
+	assert.Equal(t, discardCauseLockBudget, report.Cause, "the refusal names the lock budget the drop ran out of")
+	assert.Empty(t, report.Shadow, "nothing was dropped")
 	assert.True(t, f.relationPresent(t, stopped.ShadowTable), "the shadow stands")
 	var fenced *pgconn.PgError
 	require.ErrorAs(t, f.insertOrder(t, 1001), &fenced, "the fence stands")
@@ -120,7 +122,7 @@ func TestDiscardShadowDropGivesWayWithinItsLockTimeout(t *testing.T) {
 	assert.Equal(t, checkpoint.PhaseVerifying, row.Phase)
 
 	release()
-	report, err := runDiscardCmd(t, oneSecondDiscard(f))
+	report, err = runDiscardCmd(t, oneSecondDiscard(f))
 	require.NoError(t, err)
 	assert.Equal(t, discardReport{
 		FormatVersion: discardFormatVersion,
@@ -157,7 +159,7 @@ func TestDiscardOfAnUnrecordedFenceWaitsOutsideTheQueueForItsLockTimeout(t *test
 	assertStoppedByLingeringReader(t, f, err, elapsed)
 	assert.NotErrorIs(t, err, verdict.ErrRefused, "a stop after a drop exits 1, not with the refusal code")
 	assert.Equal(t, discardOutcomeStopped, report.Outcome)
-	assert.Empty(t, report.Cause, "a lingering holder is a stop, not a refusal")
+	assert.Equal(t, discardCauseLockBudget, report.Cause, "the stop names the lock budget it ran out of")
 	assert.Equal(t, stopped.ShadowTable, report.Shadow, "the shadow, which nothing read, was dropped first")
 	assert.False(t, report.WriteFence, "the fence was not taken off")
 	assert.Empty(t, report.RowPhase, "there was no row to delete")
