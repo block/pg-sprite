@@ -262,9 +262,6 @@ func (r *Runner) discardStoppedRun(ctx context.Context, pool *pgxpool.Pool, lock
 		if err := requireReplication(shape, found); err != nil {
 			return discarded, err
 		}
-		if err := requireDroppablePublication(ctx, pool, cp); err != nil {
-			return discarded, err
-		}
 	}
 	if err := requireOwnerUsage(ctx, pool, shape, found); err != nil {
 		return discarded, err
@@ -303,6 +300,11 @@ func (r *Runner) discardLeftovers(ctx context.Context, pool *pgxpool.Pool, lock 
 	}
 	if err := r.refuseUndroppableOrphan(ctx, shape, found); err != nil {
 		return discarded, err
+	}
+	if found.publication {
+		if err := requireDroppablePublication(ctx, pool, shape.Schema(), shape.Table(), shape.DecodingName()); err != nil {
+			return discarded, err
+		}
 	}
 	if found.shadow {
 		if err := r.discardShadow(ctx, pool, lock, shape); err != nil {
@@ -418,21 +420,24 @@ func requireReplication(shape discardTable, found leftovers) error {
 	return fmt.Errorf("%w: discarding %s.%s drops replication slot %s, but the proof the discard was handed did not verify replication access", preflight.ErrCopySwapProofMismatch, shape.Schema(), shape.Table(), shape.DecodingName())
 }
 
-// requireDroppablePublication refuses, as resume-publication-foreign, the
-// discard of a live run whose recorded publication the slot's drop would
-// refuse once the slot is gone, such as one its table's drop left
-// publishing no table under a table since made under the name. Refusing
-// first keeps the discard from dropping the shadow and the slot and then
-// stopping at the publication, which every later discard would meet again.
-func requireDroppablePublication(ctx context.Context, pool *pgxpool.Pool, cp checkpoint.Checkpoint) error {
-	err := decode.CheckPublicationDroppable(ctx, pool, cp.PublicationName)
+// requireDroppablePublication refuses, as resume-publication-foreign, a
+// discard or restart of schema.table that would drop slot name and then
+// meet a publication of the same name the slot's drop refuses, such as one
+// the table's drop left publishing no table under a table since made under
+// the name. The publication is read by the slot's name, the one the drop
+// judges. Refusing first keeps the call from dropping the shadow and the
+// slot and then stopping at the publication, which every later call would
+// meet again. The reading is not under the slot's lock, so a publication
+// altered after it is still judged at the drop.
+func requireDroppablePublication(ctx context.Context, pool *pgxpool.Pool, schema, table, name string) error {
+	err := decode.CheckPublicationDroppable(ctx, pool, name)
 	if _, foreign := errors.AsType[*decode.ForeignStateError](err); foreign {
-		// INV: ST-3 — a publication the route did not make, or no longer
-		// publishes the run's table, is not dropped; nothing else is
-		// dropped before it is resolved.
+		// INV: ST-3 — a publication whose shape is not the route's (one
+		// table, every operation, no filter) is not dropped; nothing else
+		// is dropped before it is resolved.
 		return refuse(CauseResumePublicationForeign, []error{err},
-			"publication %s that the checkpoint row for %s.%s records is not one its slot's drop takes; drop or alter it, then discard again",
-			cp.PublicationName, cp.Schema, cp.Table)
+			"publication %s of %s.%s's run is not one the engine drops, as after the table was dropped and made again; nothing was dropped: drop it with DROP PUBLICATION %s, then retry",
+			name, schema, table, pgx.Identifier{name}.Sanitize())
 	}
 	return err
 }

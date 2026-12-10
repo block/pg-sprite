@@ -103,7 +103,9 @@ type publicationJudge func(publicationShape) string
 // It drops nothing and takes no lock, so a caller reads it before its
 // first drop to refuse without leaving the slot dropped and the
 // publication standing; a publication changed after the read is still
-// judged at the drop.
+// judged at the drop. It judges as DropSlot and DropIdleSlot do, not as
+// DropSlotOfGoneTable and DropIdleSlotOfGoneTable, which also take a
+// publication of no table.
 func CheckPublicationDroppable(ctx context.Context, pool *pgxpool.Pool, name string) error {
 	shape, found, err := readPublicationShape(ctx, pool, name)
 	if err != nil {

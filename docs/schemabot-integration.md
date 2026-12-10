@@ -2016,14 +2016,17 @@ then the row. The slot and its publication, which `DROP TABLE` leaves publishing
 through `decode.DropSlotOfGoneTable` (or `decode.DropIdleSlotOfGoneTable` for a slot no row
 names), the only drops that take such a publication as the engine's; `decode.DropSlot`,
 `decode.DropIdleSlot`, and `Store.ReapOrphanSlots` refuse it, so a host removing such a run by
-hand calls `DiscardGone` rather than `DropSlot`. `WriteFence` is always false: the fence went
-with the table, so there is none to drop, and false does not mean one is left. The shadow is
-dropped as the role the row records as its owner, so the connected role must be a member of
-it, and the publication drop needs its ownership. The outcomes are `Discard`'s, plus the refusals
-the table's absence brings, in the table below; a host's `Cancel` that finds the table gone
-(`preflight.ErrTableNotFound` from `CheckPrivileges`) calls it instead of removing the run by
-hand, and `DiscardByName`, with `pg-sprite discard SCHEMA.TABLE` through it, makes that choice
-itself.
+hand calls `DiscardGone` rather than `DropSlot`. A host that calls `decode.DropSlot` or
+`decode.DropIdleSlot` itself can call `decode.CheckPublicationDroppable` first: it refuses
+the publication those drops would leave standing once the slot is gone, so the host can refuse
+before dropping anything. It judges as those two drops do, not as the gone-table drops.
+`WriteFence` is always false: the fence went with the table, so there is none to drop, and
+false does not mean one is left. The shadow is dropped as the role the row records as its
+owner, so the connected role must be a member of it, and the publication drop needs its
+ownership. The outcomes are `Discard`'s, plus the refusals the table's absence brings, in
+the table below; a host's `Cancel` that finds the table gone (`preflight.ErrTableNotFound`
+from `CheckPrivileges`) calls it instead of removing the run by hand, and `DiscardByName`,
+with `pg-sprite discard SCHEMA.TABLE` through it, makes that choice itself.
 
 A live row's slot is dropped with `decode.DropSlot`, which waits for a walsender holding it,
 bounded only by the context `Discard` is given, so a host's `Cancel` passes a deadline. The
@@ -2056,7 +2059,7 @@ back beside a `Discarded` that names what the call dropped before it.
 | `resume-row-terminal` | The row is `done`: the change completed. Nothing was dropped | Treat the change as applied; a `KeepOld` rollback window is the caller's own to end |
 | `resume-row-mismatch` | The row names a slot other than the table's derived name. Nothing was dropped | Operator: the row is not this table's run's; inspect it before deleting anything |
 | `resume-slot-foreign` | No row records the table's run, and a slot of its derived name is named by a live row of another table: two tables can derive the same name, and the slot is that table's run's. When that row already stands, the call refuses before dropping anything and `Discarded` names nothing; only a row saved between that reading and the slot's drop is met after the shadow and fence are gone, and `Discarded` then names them | Leave the slot; it is the other run's. Once that run ends, `Discard` again drops the slot if it is still there |
-| `resume-publication-foreign` | The row is a live run's and the publication it records is in a shape the slot's drop would refuse, such as one the table's drop left publishing no table under a table made again under the name. Nothing was dropped | Operator: read the publication, drop it (`DROP PUBLICATION`) or alter it back to the run's table, and `Discard` again |
+| `resume-publication-foreign` | The publication of the slot's name, a live row's or one no row records, is in a shape the slot's drop would refuse, such as one the table's drop left publishing no table under a table made again under the name. Nothing was dropped; `RunOptions.Restart` refuses the same row the same way. A publication altered after the check is still met at the drop, after the shadow and the slot are gone, as an error wrapping `decode.ErrSlotDroppedPublicationLeft` | Operator: read the publication, drop it (`DROP PUBLICATION`) or alter it back to the run's table, and `Discard` again |
 | error wrapping `decode.ErrSlotActive` | No row records the table's derived slot and a process holds it, so the discard, which drops such a slot only as the reaper would, left it. When the catalog already shows the slot held, the call refuses before dropping anything and `Discarded` names nothing; only a holder that attaches between that reading and the drop is met after the shadow and fence are gone, and `Discarded` then names them. Match it with `errors.Is(err, decode.ErrSlotActive)`: it carries no refusal cause | Find the holder, end it, and call `Discard` again |
 | error wrapping `schemachange.ErrLockReleaseFailed` | The discard completed: everything `Discarded` names is dropped and nothing it found is left; only the release of the table lock afterwards failed. The server frees the lock when it ends the lock's session. A release that found the lock no longer held is not this error but a `dbconn.ErrInvariantViolation`, since the drops may have run without the lock's exclusion | Treat the discard as done; a `Run` or `Discard` that meets the lock before the server frees it is refused with `*dbconn.TableLockHeldError` and is retried |
 | error wrapping `preflight.ErrCopySwapProofMismatch` | A slot stands to be dropped and the shape, or the `GoneTable`, was proven without replication access. Nothing was dropped | Prove it with replication access and call again |

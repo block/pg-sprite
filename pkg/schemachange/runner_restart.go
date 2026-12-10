@@ -36,15 +36,21 @@ func (r *Runner) discardRow(ctx context.Context, pool *pgxpool.Pool, lock *dbcon
 
 // checkDiscardable refuses, before anything is discarded, a row whose run
 // is not the target's or is past the point of starting over: a row naming
-// a slot other than the target's derived name, and a cutover row whose
-// swap the catalog shows committed.
+// a slot other than the target's derived name, a cutover row whose swap
+// the catalog shows committed, and a live row whose slot's drop would
+// refuse the publication of the slot's name once the slot is gone.
 func (r *Runner) checkDiscardable(ctx context.Context, pool *pgxpool.Pool, lock *dbconn.TableLockSession, target provenTable, cp checkpoint.Checkpoint) error {
 	// INV: ST-3 — a discard drops only the target's own slot.
 	if cp.SlotName != "" && cp.SlotName != target.DecodingName() {
 		return refuse(CauseResumeRowMismatch, nil, "checkpoint row for %s.%s names slot %s, the target's derived name is %s; a discard drops only the target's own slot", cp.Schema, cp.Table, cp.SlotName, target.DecodingName())
 	}
 	if cp.Phase == checkpoint.PhaseCutover {
-		return r.refuseSwappedRestart(ctx, pool, lock, cp)
+		if err := r.refuseSwappedRestart(ctx, pool, lock, cp); err != nil {
+			return err
+		}
+	}
+	if cp.SlotName != "" {
+		return requireDroppablePublication(ctx, pool, cp.Schema, cp.Table, cp.SlotName)
 	}
 	return nil
 }
