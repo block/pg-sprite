@@ -182,7 +182,7 @@ taken), and compares the probe's printed definition with the existing index's.
   and a concurrent build refuses a table that still carries it. The flow lists
   the quarantine entries on each leaf even when the name is free, and sweeps them
   before it builds.
-- A crash between steps, and every stop but the one below, leaves a valid
+- A crash between steps, and every stop but the two below, leaves a valid
   prefix: an invalid parent index and some attached partitions. Rerunning the
   same statement resumes from there.
 - A partition whose attached index is invalid is not rebuilt: the parent's index
@@ -244,6 +244,63 @@ beginning; with something remaining, the rerun resumes from it as from any
 prefix, and stops and unwinds again if the rows still break the index. A build
 that is not unique keeps its prefix on every stop. The verdict carries the
 outcome in `partitioned_index_fault` (`unwound`, `remaining`).
+
+The unwind runs after the flow returns, still under the table lock, on the
+cleanup context described below, so a caller's cancel that lands while it
+drops does not cut it short and leave the parent's unique index in place. The
+data fault outranks that cancel: the outcome is still `data-fault`. Without a
+cancel the unwind keeps the bounds its own statements carry. The online
+attach, which runs the build as one step under its own lock, still unwinds
+on that step's context and has no cancel cleanup.
+
+### A unique build its caller stops
+
+A caller that stops the build mid-build (its context is cancelled or passes
+its deadline) keeps the build resumable, so the leaf partitions' indexes stay
+for the rerun: a leaf whose build the stop interrupted holds an invalid index
+under the derived name, which the rerun recovers as debris. A unique build's
+`ON ONLY` indexes are different. They build nothing a rerun needs, and while
+one stands invalid PostgreSQL still clones it, valid and unique, onto every
+partition created or attached later, the hazard the data-fault unwind exists
+for. So after a caller's stop a unique build removes each `ON ONLY` index **this
+run created** that **no partition index is attached to**: the parent's, and
+each sub-partitioned partition's the walk was inside and had not attached.
+
+- **Proof and drop are the data-fault unwind's.** One transaction locks the
+  tree `ACCESS EXCLUSIVE`, each wait bounded by `lock_timeout` (LK-2), proves
+  each index by OID (name, table, definition, a partitioned index, invalid,
+  attached to nothing, backing no constraint), drops it, and reads back that
+  its OID is gone; what is gone is then read back by OID outside the
+  transaction. A root with any index attached under it is left, since dropping
+  it would drop partition indexes the rerun resumes from, and the other roots
+  are still dropped. An index an earlier run created, a leaf's index, and an
+  index the proof refuses are never dropped.
+- **Bounded.** The cleanup runs on a context detached from the caller's
+  cancellation (`context.WithoutCancel`), ended if the table lock is lost, and
+  capped at `sessionCleanupTimeout` (5 s) for the whole cleanup however many
+  partitions there are, counted from the later of the caller's stop and the
+  cleanup's start. The cap is longer than `dbconn.DefaultLockTimeout`, so
+  under the default budgets one drop can wait out its whole `lock_timeout` and
+  still be reported. A stopped build therefore returns at most
+  2 × `sessionCleanupTimeout` (10 s) later than it did before: the cap, then
+  the detached, bounded rollback of the one transaction the cap can
+  interrupt.
+- **Reported, never masking the cancel.** The build returns
+  `*PartitionedIndexCancelError`, which matches the step's error and the
+  caller's cause (`context.Canceled`, `context.DeadlineExceeded`, or the
+  caller's own), and is coded `cancelled-by-caller` (an invariant violation or
+  an unknown `COMMIT` keeps its own code). `Removed` lists what the cleanup
+  dropped and `Remaining` what this run created that is still there, each
+  named in the error with the `DROP INDEX` that removes it; `Unwind` says why,
+  and it is not unwrapped, so a spent cap never reads as the caller's
+  deadline. Every caller stop of a partitioned build is wrapped this way,
+  unique or not.
+- **Unique only.** A build that is not unique drops nothing after a stop: its
+  invalid parent index enforces nothing on the partitions created later, and
+  the drop would take the tree's `ACCESS EXCLUSIVE` lock for no safety gain.
+- **Resume.** With the parent's index removed, the rerun creates it again,
+  recovers the stopped leaf's debris, and builds every partition; with it left
+  in place, the rerun resumes from it.
 
 ### Rolling back an unfinished build
 

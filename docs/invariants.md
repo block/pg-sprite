@@ -1247,6 +1247,11 @@ build adopted from a partition, which the drop would take with it, refuses the u
 plain `DROP INDEX` names each one, and the transaction commits only once every proven OID is
 gone. The failed partition's own invalid index goes through the recovery above. Whatever it
 cannot prove or lock stays, and is named in `PartitionedIndexUnwindError.Remaining`.
+A unique build its caller stops removes, with the same proof and drop, only the `ON ONLY`
+indexes this run created that no index is attached under, and leaves the leaf debris for
+the rerun's recovery; it runs on a context detached from the caller's cancellation and
+capped at `sessionCleanupTimeout` (LK-2), and whatever it cannot prove, lock, or reach
+within the cap stays, named in `PartitionedIndexCancelError.Remaining` with its `DROP INDEX`.
 The one invalid index the diff does drop is a partitioned table's unfinished build's
 leftover the desired file no longer declares (`unfinished-partitioned-index-drop`), proven
 not building under the table's advisory lock and `ACCESS EXCLUSIVE` and re-read by OID
@@ -1264,7 +1269,13 @@ database; the unwind in `pkg/executor/partitioned_index_unwind.go` (`proveUnwind
 `TestBuildPartitionedIndexRemovesAUniqueBuildStoppedByDuplicateRows`,
 `TestBuildPartitionedIndexRemovesTheUnattachedIndexOfASubPartitionedPartition`,
 `TestBuildPartitionedIndexNamesWhatRemainsWhenItsUnwindIsLockedOut`, and
-`TestBuildPartitionedIndexKeepsTheParentOverAnAdoptedIndex`; and
+`TestBuildPartitionedIndexKeepsTheParentOverAnAdoptedIndex`; the cancel cleanup in
+`pkg/executor/partitioned_index_cancel.go` (`cancelCleanup`, on `cleanupContext` in
+`pkg/executor/partitioned_lock.go`), with
+`TestBuildPartitionedIndexDropsTheParentItCreatedWhenCancelled`,
+`TestBuildPartitionedIndexCancelCleanupGivesWayToAHeldLock`,
+`TestBuildPartitionedIndexBuildsValidOnARerunAfterACancel`, and
+`TestBuildPartitionedIndexFinishesItsDataFaultUnwindWhenCancelled`; and
 `DropUnfinishedPartitionedIndex` for a partitioned table's leftover, with held-lock,
 visible-builder, turned-valid, and replica identity refusal tests that drop nothing, and the
 same stops through `migrate.RunDesired` (`dropPlannedUnfinishedPartitionedIndex`,

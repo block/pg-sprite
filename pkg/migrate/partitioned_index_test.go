@@ -1,6 +1,7 @@
 package migrate
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -147,6 +148,32 @@ func TestPartitionedIndexFailureVerdictSaysWhatAUniqueBuildRemoved(t *testing.T)
 		assert.Contains(t, v.Detail, `could not remove every index it had made, and the returned error says why: "billing"."orders_id_uq" remain`)
 		assert.Contains(t, v.Detail, "gets a valid copy of each partitioned index among them")
 		assert.Contains(t, v.Detail, "correct the rows, then run the same statement again")
+	})
+}
+
+// A build its caller stopped is coded cancelled-by-caller, and the detail
+// names the parent's index the build removed, each index it left with the
+// DROP INDEX that removes it, and that a rerun resumes.
+func TestPartitionedIndexFailureVerdictNamesWhatACancelRemovedAndLeft(t *testing.T) {
+	st, err := statement.ParseOne("CREATE UNIQUE INDEX orders_id_uq ON billing.orders (id, placed_on)")
+	require.NoError(t, err)
+	stopped := fmt.Errorf("build the index of partition billing.orders_2026_02: %w: %w", executor.ErrCancelledByCaller, context.Canceled)
+
+	t.Run("removed", func(t *testing.T) {
+		v := partitionedIndexFailureVerdict(st, &executor.PartitionedIndexCancelError{Err: stopped, Cause: context.Canceled,
+			Removed: []string{`"billing"."orders_id_uq"`}})
+		assert.Equal(t, string(executor.CodeCancelledByCaller), v.Code)
+		assert.Contains(t, v.Detail, "the caller stopped the partitioned index build before it finished")
+		assert.Contains(t, v.Detail, `it removed "billing"."orders_id_uq"`)
+		assert.Contains(t, v.Detail, "run the same statement again to resume")
+		assert.NotContains(t, v.Detail, "it left index")
+	})
+	t.Run("left", func(t *testing.T) {
+		v := partitionedIndexFailureVerdict(st, &executor.PartitionedIndexCancelError{Err: stopped, Cause: context.Canceled,
+			Remaining: []string{`"billing"."orders_id_uq"`}, Unwind: context.DeadlineExceeded})
+		assert.Equal(t, string(executor.CodeCancelledByCaller), v.Code)
+		assert.Contains(t, v.Detail, `it left index "billing"."orders_id_uq"`)
+		assert.Contains(t, v.Detail, `to back out, run DROP INDEX "billing"."orders_id_uq"`)
 	})
 }
 
