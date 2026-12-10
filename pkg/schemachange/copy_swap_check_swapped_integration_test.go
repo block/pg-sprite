@@ -214,6 +214,12 @@ func TestCheckCopySwapAsksAKeepOldFinishOfACommittedSwapForTheOwnersUsage(t *tes
 
 	_, err := schemachange.CheckCopySwap(t.Context(), f.pool, f.store, f.schema, "orders", env, schemachange.CopySwapResume)
 	f.requireFinishUsageRefusal(t, err, role)
+	// A live finish, which decodes WAL, is asked the same, before any
+	// logical decoding fact is read.
+	live := env
+	live.LogicalDecoding = true
+	_, err = schemachange.CheckCopySwap(t.Context(), f.pool, f.store, f.schema, "orders", live, schemachange.CopySwapResume)
+	f.requireFinishUsageRefusal(t, err, role)
 	assert.Equal(t, s.built.ShadowOID(), f.relationOID(t, "orders"), "the shadow is still the live table")
 	assert.Equal(t, sourceOID, f.relationOID(t, schemachange.OldName(f.schema, "orders")), "the retained source still bears its _old name")
 
