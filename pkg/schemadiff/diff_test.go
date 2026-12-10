@@ -834,6 +834,7 @@ func TestChangeKindsVocabularyPinned(t *testing.T) {
 		ChangeAddEnumValue,
 		ChangeCreateEnumType,
 		ChangeCreatePartition,
+		ChangeCreateSequence,
 	}, ChangeKinds())
 }
 

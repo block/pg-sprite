@@ -98,6 +98,9 @@ const (
 	// partitions file plans for each declared partition the parent lacks.
 	// It runs as the online create of a partition, never as written.
 	ChangeCreatePartition ChangeKind = "create-partition"
+	// ChangeCreateSequence creates a sequence (CREATE SEQUENCE) the schema
+	// lacks, the one change a desired sequence file plans.
+	ChangeCreateSequence ChangeKind = "create-sequence"
 )
 
 // ChangeKinds returns the closed set of ChangeKind values. It is part of
@@ -128,6 +131,7 @@ func ChangeKinds() []ChangeKind {
 		ChangeAddEnumValue,
 		ChangeCreateEnumType,
 		ChangeCreatePartition,
+		ChangeCreateSequence,
 	}
 }
 

@@ -2,8 +2,9 @@ package schemadiff
 
 import "fmt"
 
-// UnsupportedCause names why [Diff], [IntrospectEnumType], or [DiffEnumType]
-// refused to converge live onto desired. Every ErrUnsupportedChange they
+// UnsupportedCause names why [Diff], [IntrospectEnumType], [DiffEnumType],
+// [IntrospectSequence], or [DiffSequence] refused to converge live onto
+// desired. Every ErrUnsupportedChange they
 // return is an *UnsupportedChangeError carrying one of [UnsupportedCauses],
 // so a caller classifies the refusal by its cause and never by its message.
 type UnsupportedCause string
@@ -103,10 +104,29 @@ const (
 	// would create a partition whose bound overlaps a live partition's, or
 	// another partition the plan creates: PostgreSQL rejects the attach.
 	CausePartitionBoundOverlap UnsupportedCause = "partition-bound-overlap"
+	// CauseSequenceMissing is IntrospectSequence's report that the sequence
+	// a desired sequence file declares does not exist in the schema. A plan
+	// for the file creates the sequence in its place (CreateSequence).
+	CauseSequenceMissing UnsupportedCause = "sequence-missing"
+	// CauseSequenceKind refuses when the name a desired sequence file
+	// declares holds a relation that is not a sequence.
+	CauseSequenceKind UnsupportedCause = "sequence-kind"
+	// CauseSequencePersistence refuses when the live sequence a desired
+	// sequence file declares is unlogged, which a file cannot declare.
+	CauseSequencePersistence UnsupportedCause = "sequence-persistence"
+	// CauseSequenceOwned refuses when a column owns the live sequence a
+	// desired sequence file declares: a serial or identity column's
+	// sequence, or one attached with OWNED BY, which its table's file
+	// declares.
+	CauseSequenceOwned UnsupportedCause = "sequence-owned"
+	// CauseSequenceChanged refuses when the live sequence holds parameters
+	// other than the ones its desired file declares.
+	CauseSequenceChanged UnsupportedCause = "sequence-changed"
 )
 
 // UnsupportedCauses is the closed set of causes [Diff], [IntrospectEnumType],
-// [DiffEnumType], and [PartitionChanges] refuse with.
+// [DiffEnumType], [IntrospectSequence], [DiffSequence], and [PartitionChanges]
+// refuse with.
 func UnsupportedCauses() []UnsupportedCause {
 	return []UnsupportedCause{
 		CauseRowSecurity,
@@ -135,6 +155,11 @@ func UnsupportedCauses() []UnsupportedCause {
 		CausePartitionParentNotPartitioned,
 		CausePartitionParentDefault,
 		CausePartitionBoundOverlap,
+		CauseSequenceMissing,
+		CauseSequenceKind,
+		CauseSequencePersistence,
+		CauseSequenceOwned,
+		CauseSequenceChanged,
 	}
 }
 

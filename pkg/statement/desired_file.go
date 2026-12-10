@@ -12,21 +12,23 @@ import (
 // the four declarative front doors: [ParseDesired] for a table with its
 // indexes, [ParseDesiredWithRowSecurity] for a table that also declares row
 // security, the enum type door for a file that declares one enum type
-// ([DesiredEnumType]), or the partitions door for a file that declares
-// partitions of one table ([DesiredPartitions]). The choice is made once, by
-// [ParseDesiredFile], so a consumer never re-derives which planner owns a
-// file. Only ParseDesiredFile constructs a non-zero value, and exactly one of
-// Schema, RowSecurity, EnumType, and Partitions reports ok.
+// ([DesiredEnumType]), the sequence door for a file that declares one
+// sequence ([DesiredSequence]), or the partitions door for a file that
+// declares partitions of one table ([DesiredPartitions]). The choice is made
+// once, by [ParseDesiredFile], so a consumer never re-derives which planner
+// owns a file. Only ParseDesiredFile constructs a non-zero value, and exactly
+// one of Schema, RowSecurity, EnumType, Sequence, and Partitions reports ok.
 //
 // DesiredFile is a router over those proof types, not a proof type itself:
 // no planner or executor accepts it. Hand the value Schema, RowSecurity,
-// EnumType, or Partitions returns to the matching planner.
+// EnumType, Sequence, or Partitions returns to the matching planner.
 type DesiredFile struct {
 	door        desiredDoor
 	schema      DesiredSchema
 	rowSecurity DesiredWithRowSecurity
 	enumType    DesiredEnumType
 	partitions  DesiredPartitions
+	sequence    DesiredSequence
 }
 
 // desiredDoor names the front door that admitted a DesiredFile; the zero
@@ -39,12 +41,16 @@ const (
 	doorRowSecurity
 	doorEnumType
 	doorPartitions
+	doorSequence
 )
 
 // ParseDesiredFile parses sql once and admits it through the front door its
 // statements select. A file that declares an enum type (CREATE TYPE ... AS
 // ENUM) must hold that one statement and nothing else ([ErrEnumTypeAlone],
-// [ErrEnumLabel], [ErrQualifiedName]). A file that declares row security (a
+// [ErrEnumLabel], [ErrQualifiedName]). A file that declares a sequence (CREATE
+// SEQUENCE) and no table or enum type must hold that one statement and
+// nothing else ([ErrSequenceAlone], [ErrSequenceOption], [ErrQualifiedName]).
+// A file that declares row security (a
 // policy, a policy comment, or ENABLE, DISABLE, FORCE or NO FORCE ROW LEVEL
 // SECURITY) must pass ParseDesiredWithRowSecurity's rules. Any other file
 // whose every CREATE TABLE is a PARTITION OF declares partitions: it must
@@ -66,6 +72,13 @@ func ParseDesiredFile(sql string) (DesiredFile, error) {
 			return DesiredFile{}, err
 		}
 		return DesiredFile{door: doorEnumType, enumType: enumType}, nil
+	}
+	if declaresSequence(tree) {
+		sequence, err := parseDesiredSequenceTree(source, tree)
+		if err != nil {
+			return DesiredFile{}, err
+		}
+		return DesiredFile{door: doorSequence, sequence: sequence}, nil
 	}
 	if hasRowSecurity(tree) {
 		rowSecurity, err := parseDesiredWithRowSecurityTree(source, tree)
@@ -98,7 +111,8 @@ func ParseDesiredFile(sql string) (DesiredFile, error) {
 // ([ErrMultipleCreateTables] for a second), unqualified names
 // ([ErrQualifiedName]), the table's indexes, and its row-security statements,
 // any other statement kind being [ErrDisallowedStatement]; or exactly one
-// CREATE TYPE ... AS ENUM and nothing else ([ErrEnumTypeAlone]); or the
+// CREATE TYPE ... AS ENUM and nothing else ([ErrEnumTypeAlone]); exactly
+// one CREATE SEQUENCE and nothing else ([ErrSequenceAlone]); or the
 // partitions of one table ([*PartitionsFileError]). Input that is not
 // valid SQL, an unterminated quote or comment included, is [ErrParseDesired].
 //
@@ -132,9 +146,10 @@ func FormatDesired(sql string) (string, error) {
 }
 
 // Table returns the unqualified desired table, the same name the admitted
-// value's Table reports. An enum type file declares no table, so its Table
-// is empty; [DesiredEnumType.Name] names its type. A partitions file's
-// Table is the parent it declares partitions of.
+// value's Table reports. An enum type or sequence file declares no table, so
+// its Table is empty; [DesiredEnumType.Name] and [DesiredSequence.Name] name
+// what it declares. A partitions file's Table is the parent it declares
+// partitions of.
 func (f DesiredFile) Table() string {
 	switch f.door {
 	case doorTable:
@@ -152,7 +167,8 @@ func (f DesiredFile) Table() string {
 // value's Statements reports them. For a row-security file that is the
 // table and its indexes, then the settings and policies in the order the
 // file wrote them, then the policy comments. For an enum type file it is
-// the one CREATE TYPE. The slice is a copy.
+// the one CREATE TYPE, and for a sequence file the one CREATE SEQUENCE. The
+// slice is a copy.
 func (f DesiredFile) Statements() []Statement {
 	switch f.door {
 	case doorTable:
@@ -163,6 +179,8 @@ func (f DesiredFile) Statements() []Statement {
 		return f.enumType.Statements()
 	case doorPartitions:
 		return f.partitions.Statements()
+	case doorSequence:
+		return f.sequence.Statements()
 	default:
 		return nil
 	}
@@ -170,7 +188,7 @@ func (f DesiredFile) Statements() []Statement {
 
 // Schema returns the ordinary planner input when the file declares a table
 // and no row security. The zero DesiredFile admitted nothing, so it reports
-// none of the three.
+// none of the four.
 func (f DesiredFile) Schema() (DesiredSchema, bool) {
 	return f.schema, f.door == doorTable
 }
@@ -191,4 +209,10 @@ func (f DesiredFile) EnumType() (DesiredEnumType, bool) {
 // partitions of one table.
 func (f DesiredFile) Partitions() (DesiredPartitions, bool) {
 	return f.partitions, f.door == doorPartitions
+}
+
+// Sequence returns the sequence planner input when the file declares a
+// sequence.
+func (f DesiredFile) Sequence() (DesiredSequence, bool) {
+	return f.sequence, f.door == doorSequence
 }
