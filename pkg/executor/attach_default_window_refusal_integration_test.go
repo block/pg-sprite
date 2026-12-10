@@ -81,6 +81,7 @@ func TestAttachPartitionWithdrawLocksTheDefaultPartitionAfterAnUnknownProofCommi
 		pgErr, ok := errors.AsType[*pgconn.PgError](err)
 		require.True(t, ok, "the locked path ran and its lock request timed out behind the ADD: %v", err)
 		assert.Equal(t, "55P03", pgErr.Code)
+		assert.Contains(t, err.Error(), target.deflt.dropSQL(), "the operator is handed the statement that drops the CHECK")
 	})
 }
 
