@@ -131,7 +131,8 @@ type attachPartitionTarget struct {
 	deflt attachProof
 	// empty is set when the table must still hold no rows when it is
 	// attached: the online create made it for a new, empty partition, and
-	// a writer may have added rows since.
+	// a writer may have added rows since. The online create's table is
+	// never partitioned; the attach refused one when it resolved the table.
 	empty bool
 }
 
@@ -307,9 +308,9 @@ func attachPartitionOnline(ctx context.Context, pool *pgxpool.Pool, t attachPart
 			return err
 		}
 		// The ACCESS EXCLUSIVE lock holds out every writer, so a table
-		// found empty here is attached empty.
+		// found empty here is attached empty, and a plain one stays plain.
 		if t.empty {
-			if err := requireNoRows(ctx, tx, t.bound.schema, t.bound.table); err != nil {
+			if err := requireCreatedTableEmpty(ctx, tx, t.bound.tableOID); err != nil {
 				return err
 			}
 		}

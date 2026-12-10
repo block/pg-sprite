@@ -38,8 +38,10 @@ var (
 	// that other tables inherit from, or does not have the
 	// parent's columns by name, type, and collation; or when the parent's
 	// DEFAULT partition, or a partition below it, is neither a plain nor a
-	// partitioned table, whose rows the flow cannot prove online. Every one
-	// of these is read before anything is changed.
+	// partitioned table, whose rows the flow cannot prove online; or, for
+	// the online create of a partition, when a table of the partition's name
+	// holds rows or is a partitioned table. Every one of these is read
+	// before anything is changed.
 	ErrAttachPartitionTable = errors.New("the table to attach is not a standalone plain or partitioned table with the parent's columns")
 	// ErrAttachPartitionDefaultWindow is returned, before anything is
 	// added, when the parent has a DEFAULT partition and the caller did
@@ -522,6 +524,14 @@ func (f attachPartitionFlow) resolve(ctx context.Context) (attachResolved, error
 		}
 		if !found || (r.table.relkind != "r" && r.table.relkind != "p") {
 			return fmt.Errorf("%w: %s is of kind %q, and the online attach takes a plain or partitioned table", ErrAttachPartitionTable, spelled, r.table.relkind)
+		}
+		// The online create's table may have been replaced by a partitioned
+		// one since its create step read it; refuse it here, before any
+		// prepare step adds a proof, key, index, or foreign key to it.
+		if f.create {
+			if err := refusePartitionedTable(r.table); err != nil {
+				return err
+			}
 		}
 		if err := requireAttachColumns(ctx, tx, parent.oid, r.table); err != nil {
 			return err

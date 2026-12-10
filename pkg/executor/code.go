@@ -203,8 +203,9 @@ const (
 	// is a plain one with inheritance children, or a partitioned one with a
 	// foreign table or an unfinished detach below it, or the parent's
 	// DEFAULT partition is not a plain or
-	// partitioned table, or has a partition below it that is neither;
-	// nothing was added.
+	// partitioned table, or has a partition below it that is neither; or,
+	// for the online create of a partition, a table of its name holds rows
+	// or is a partitioned table; nothing was added.
 	CodeAttachPartitionTable Code = "attach-partition-table"
 	// CodeAttachPartitionDefaultWindow: the parent has a DEFAULT partition
 	// and the caller did not accept the write window its proof opens;
@@ -401,6 +402,9 @@ const (
 	// drop because a view, another table's foreign key, or another object
 	// depends on the table; nothing was dropped.
 	CodeDroppedTableHasDependents Code = "dropped-table-has-dependents"
+	// CodeQuarantineSchemaExists: the schema a reviewed table drop was to
+	// move the table into already exists; nothing was moved.
+	CodeQuarantineSchemaExists Code = "quarantine-schema-exists"
 	// CodeValidatedConstraintDrift: the constraint a planned VALIDATE
 	// CONSTRAINT validates was dropped or replaced after planning, read
 	// again under the table's lock; nothing was validated. Re-plan against
@@ -581,6 +585,7 @@ func Codes() []Code {
 		CodeDroppedObjectHasDescendants,
 		CodeDroppedTableHasParent,
 		CodeDroppedTableHasDependents,
+		CodeQuarantineSchemaExists,
 		CodeDroppedColumnPartitionKey,
 		CodeDroppedColumnPartitionDependent,
 		CodeValidatedConstraintDrift,
@@ -672,6 +677,7 @@ func (c Code) Permanent() bool {
 		CodeDroppedObjectHasDescendants,
 		CodeDroppedTableHasParent,
 		CodeDroppedTableHasDependents,
+		CodeQuarantineSchemaExists,
 		CodeDroppedColumnPartitionKey,
 		CodeDroppedColumnPartitionDependent,
 		CodeValidatedConstraintDrift,
@@ -924,6 +930,8 @@ func sentinelCode(err error) Code {
 		return CodeDroppedTableHasParent
 	case errors.Is(err, ErrDroppedTableHasDependents):
 		return CodeDroppedTableHasDependents
+	case errors.Is(err, ErrQuarantineSchemaExists):
+		return CodeQuarantineSchemaExists
 	case errors.Is(err, ErrDroppedColumnPartitionKey):
 		return CodeDroppedColumnPartitionKey
 	case errors.Is(err, ErrDroppedColumnPartitionDependent):

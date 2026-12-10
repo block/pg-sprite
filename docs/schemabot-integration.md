@@ -214,6 +214,29 @@ implementation time):
   names the holder the drop waits for outside the lock queue, and cancelling the step's
   context during that wait ends it before the drop requests the table's lock, so the
   table stays. `executor.ExecuteDropTable` runs the same drop untracked.
+  To keep the table recoverable for a while instead, as SchemaBot's pending-drops
+  quarantine does for MySQL, call `executor.ExecuteQuarantineTableWithProgress` with a
+  quarantine schema name the adapter chooses and records, at most 63 bytes and borne by
+  no schema. It makes the drop's checks under the same lock and refuses where the drop
+  would, then creates that schema and moves the table into it, keeping the table's own
+  name and the names of the indexes, owned sequences, and extended statistics that move
+  with it, so two quarantined tables of one name never collide. The live schema is left
+  as the drop would leave it: the table's foreign keys to other tables are dropped in the
+  same transaction, so the tables they referenced take deletes and updates as if it were
+  gone, and a cascading delete no longer reaches the quarantined rows. The role needs
+  `CREATE` on the database; it owns the new schema, which grants nothing to other roles,
+  so they lose sight of the table until it is restored.
+  Restoring is `ALTER TABLE <quarantine>.<table> SET SCHEMA <schema>`, then adding back
+  each foreign key the reviewed definition lists with `ADD CONSTRAINT ... NOT VALID` and
+  `VALIDATE CONSTRAINT`, which reports any rows whose referenced rows were deleted
+  meanwhile. Removing it after retention is the adapter's: `DROP TABLE
+  <quarantine>.<table>`, then `DROP SCHEMA <quarantine>`, both without `CASCADE`, so an
+  object someone made on the quarantined table since refuses the cleanup rather than
+  vanishing. pg-sprite has no guarded call for either yet, so the adapter runs them under
+  its own `lock_timeout`. A schema that already exists is refused as
+  `quarantine-schema-exists`. After a `*CommitOutcomeUnknownError` or on a replay, read
+  whether `<quarantine>.<table>` exists: if it does the move landed, and if the table is
+  in neither schema it was dropped some other way.
   Store the rendered string, not the model: the model's JSON leaves out
   `IncomingForeignKeys` and `TableDependents`, so it does not render back to the same
   definition. Never render it again just before the drop, which would compare the table
@@ -1087,9 +1110,10 @@ below it that is neither, or whose write window is not accepted, and a bound the
 prove, so none of them leaves a table under the name. It then creates the table standalone with the
 parent's columns (`CREATE TABLE name (LIKE parent ...)`), recorded as a step of kind `table` with
 action `created`, or `found` when a rerun finds the table, and runs the online attach of it with
-the `CREATE`'s own bound. A table of that name that holds rows, when the run first finds it or
-under the `ATTACH`'s own lock, is refused with `attach-partition-table`: the `CREATE` makes a new,
-empty partition. A statement with any other clause is refused with
+the `CREATE`'s own bound. A table of that name that holds rows, when the run first finds it or under
+the `ATTACH`'s own lock, or that is a partitioned table, when the run first finds it or when the
+attach resolves its tables, is refused with `attach-partition-table`: the
+`CREATE` makes a new, empty plain partition. A statement with any other clause is refused with
 `attach-partition-unsupported-shape`. A host that switches on a step's `kind` should treat a kind
 it does not know as informational, since new steps may be added.
 
@@ -1155,7 +1179,7 @@ rerunning, see [abandoning a stopped attach](#abandoning-a-stopped-attach).
 | Outcome | Persists | Retry | Orchestrator action |
 | --- | --- | --- | --- |
 | `attach-partition-unsupported-shape` | nothing | no, permanent | The statement is not one `ATTACH PARTITION ... FOR VALUES` on a schema-qualified parent (another statement, an unqualified parent, a `DEFAULT` bound; `migrate.Run` never sends it a `DEFAULT` bound, which stays `not-native-safe-rewrite-required` there), or, for `CreatePartitionOnline`, not a bare `CREATE TABLE ... PARTITION OF ... FOR VALUES`. Fix the statement |
-| `attach-partition-table` | nothing added; a proof an earlier run left on the `DEFAULT` partition is dropped | no, permanent | The new table is missing, neither a plain nor a partitioned table, a partitioned one with a foreign table or a partition whose detach has not finished below it, already a partition or inheritance child, a plain table that has inheritance children, or its columns differ from the parent's by name, type, or collation; or the `DEFAULT` partition is not a plain or partitioned table, or has a partition below it that is neither, such as a foreign table; or, for `CreatePartitionOnline`, a table of that name holds rows. The dry run reports a missing table, one that is neither a plain nor a partitioned table, a partitioned one with a foreign table or an unfinished detach below it, a child table, and a plain table with inheritance children as the same refusal (`AdmitOnlineAttachCatalog`). The inheritance refusal is an `*executor.InheritanceChildrenError`, whose `Count` and `Named` give how many children the table has and the first five by name. An operator fixes the table, then the same statement runs |
+| `attach-partition-table` | nothing added; a proof an earlier run left on the `DEFAULT` partition is dropped | no, permanent | The new table is missing, neither a plain nor a partitioned table, a partitioned one with a foreign table or a partition whose detach has not finished below it, already a partition or inheritance child, a plain table that has inheritance children, or its columns differ from the parent's by name, type, or collation; or the `DEFAULT` partition is not a plain or partitioned table, or has a partition below it that is neither, such as a foreign table; or, for `CreatePartitionOnline`, a table of that name holds rows or is a partitioned table. The dry run reports a missing table, one that is neither a plain nor a partitioned table, a partitioned one with a foreign table or an unfinished detach below it, a child table, and a plain table with inheritance children as the same refusal (`AdmitOnlineAttachCatalog`). The inheritance refusal is an `*executor.InheritanceChildrenError`, whose `Count` and `Named` give how many children the table has and the first five by name. An operator fixes the table, then the same statement runs |
 | `attach-partition-default-window` | nothing added; a proof an earlier run left on the `DEFAULT` partition is dropped | no, permanent | The parent has a `DEFAULT` partition and the caller did not accept its write window. On `ATTACH PARTITION` this is the refusal with `cause: default-write-window`: set `AcceptDefaultWriteWindow`, or detach the `DEFAULT` partition first. The online create of a partition (`CREATE TABLE ... PARTITION OF`) takes the same acknowledgement, naming the parent, and without it is refused the same way before the table is created |
 | `pool-too-small` | nothing | no, permanent | The pool holds fewer connections than a concurrent index build needs; refused before the lock is taken. Resize the pool |
 | `data-fault` | the new table's work so far, its bound proof `NOT VALID`; never the `DEFAULT` partition's proof | no, permanent | Rows of the new table fall outside the bound or break a `CHECK` of the parent, or rows of the `DEFAULT` partition fall inside the bound; the error names the table and the `CHECK`, and carries SQLSTATE `23514` (`check_violation`). Move or correct those rows, then rerun |
