@@ -17,7 +17,10 @@ The output shown is what the commands printed. Three things differ from a
 shell session: pg-sprite runs with a hidden `--color=always` where the
 command takes it, `psql` runs inside the compose container, and the scratch
 directory shows as `~/app`. A scene marked `"offline": true` runs with
-`PGSPRITE_URL` unset. A line wider than the terminal wraps onto the next line, and
+`PGSPRITE_URL` unset, and one with `"database"` runs in that database on
+the compose server, so its `status` lists only its own runs. A step's
+`"expect"` names text its output must contain, for a step whose exit code
+does not prove it did what its caption says. A line wider than the terminal wraps onto the next line, and
 output taller than the window shows its top first, then scrolls to its end.
 
 ## Scenes
@@ -29,6 +32,7 @@ output taller than the window shows its top first, then scrolls to its end.
 | [`offline-lint`](offline-lint.gif) | Lint → Suggest → Fix → Lint clean | A blocking `CREATE INDEX` caught and fixed with no database |
 | [`refusal`](refusal.gif) | Plan → JSON → Add column → Plan constraint | A change with no safe path refused with exit 2, then split as the guidance says |
 | [`greenfield`](greenfield.gif) | Write → Diff → Apply → Verify | A table created from its desired `CREATE TABLE` file |
+| [`copy-swap-resume`](copy-swap-resume.gif) (preview route) | Start → Status → Resume → Verify → Reap | A column retype killed with `SIGKILL` during its copy, then resumed from its checkpoint |
 
 ## Re-rendering
 

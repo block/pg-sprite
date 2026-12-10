@@ -532,6 +532,11 @@ letting the swap roll back after the whole copy; see
 
 ## Stop, resume, and start over
 
+A live run killed with `SIGKILL` partway through its copy, found with `status`, resumed with
+the same command, and checked with `reap --dry-run`:
+
+![pg-sprite copy-and-swap killed during its copy, then status, the resume, the catalog, and reap --dry-run](demos/copy-swap-resume.gif)
+
 | You want to | Do this |
 | --- | --- |
 | Stop a running change | Press Ctrl-C, or send `SIGTERM`, once. The run saves where its copy reached and exits. The table keeps its fence (offline) or its replication slot (live) until you resume or start over. |

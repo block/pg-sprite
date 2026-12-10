@@ -71,6 +71,9 @@ tool's job; [capabilities.md](docs/capabilities.md) names which.
   ([demo](docs/demos/refusal.gif)).
 - **Lint:** a blocking idiom flagged and fixed offline, no database needed
   ([demo](docs/demos/offline-lint.gif)).
+- **Copy-and-swap (preview):** a column retype killed partway through its copy
+  resumes from its checkpoint with the same command
+  ([demo](docs/demos/copy-swap-resume.gif)).
 
 Every output shape, as text and JSON, is in
 [cli-output-examples.md](docs/cli-output-examples.md).
