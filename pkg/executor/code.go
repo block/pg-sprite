@@ -203,8 +203,9 @@ const (
 	// is a plain one with inheritance children, or a partitioned one with a
 	// foreign table or an unfinished detach below it, or the parent's
 	// DEFAULT partition is not a plain or
-	// partitioned table, or has a partition below it that is neither;
-	// nothing was added.
+	// partitioned table, or has a partition below it that is neither; or,
+	// for the online create of a partition, a table of its name holds rows
+	// or is a partitioned table; nothing was added.
 	CodeAttachPartitionTable Code = "attach-partition-table"
 	// CodeAttachPartitionDefaultWindow: the parent has a DEFAULT partition
 	// and the caller did not accept the write window its proof opens;
