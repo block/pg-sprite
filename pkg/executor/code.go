@@ -59,7 +59,8 @@ const (
 	// CodeUnsupportedAcceptedBlocking identifies a statement outside this narrow path.
 	CodeUnsupportedAcceptedBlocking Code = "unsupported-accepted-blocking"
 	// CodeCancelledByCaller: the build's statement was cancelled because
-	// the caller's own context ended while it ran.
+	// the caller's own context ended while it ran, or the caller's context
+	// ended while the step waited for its lock, so nothing was submitted.
 	CodeCancelledByCaller Code = "cancelled-by-caller"
 	// CodeCancelledExternally: the build's statement was cancelled from
 	// outside the executor — not by its caller, not by its budget.
@@ -485,6 +486,12 @@ const (
 	// CodeInvariantViolation: a breach of the invariant registry; never a
 	// retry candidate.
 	CodeInvariantViolation Code = "invariant-violation"
+	// CodeLockWaitFailed: the wait outside the lock queue before a step
+	// ended on its own error, such as a failed read of pg_locks, before the
+	// step requested its lock: the attempt it guarded did not run, so
+	// nothing of it is left. Investigate the cause and run the step again.
+	// A wait the caller's context ended is CodeCancelledByCaller instead.
+	CodeLockWaitFailed Code = "lock-wait-failed"
 	// CodeExecutionFailed: the fallback for a failure outside the typed
 	// set — a server error surfaced as-is, a connection failure, a
 	// context cancellation. Consumers treat it as an operational error to
@@ -511,6 +518,7 @@ func Codes() []Code {
 		CodeUnsupportedAcceptedBlocking,
 		CodeCancelledByCaller,
 		CodeCancelledExternally,
+		CodeLockWaitFailed,
 		CodeInvalidIndexOwnLeftover,
 		CodeInvalidIndexBuildInFlight,
 		CodeInvalidIndexAbandoned,
@@ -731,6 +739,9 @@ func OutcomeCode(err error) Code {
 	}
 	if holderErr, ok := errors.AsType[*LingeringHolderError](err); ok {
 		return holderErr.Code()
+	}
+	if waitErr, ok := errors.AsType[*LockWaitError](err); ok {
+		return waitErr.Code()
 	}
 	if _, ok := errors.AsType[*RowSecurityOutcomeUnknownError](err); ok {
 		return CodeRowSecurityOutcomeUnknown

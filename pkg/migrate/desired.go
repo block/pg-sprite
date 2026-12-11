@@ -704,7 +704,7 @@ func createFailureDetail(err error) string {
 	if waitErr, ok := errors.AsType[*executor.LockWaitError](err); ok {
 		// The wait ended on its own error before the step requested its
 		// lock, so there is no attempt to have rolled back.
-		return fmt.Sprintf("the step was not attempted: it ended while waiting outside the lock queue for its lock, so nothing was executed: %v; Code names the outcome", waitErr.Err)
+		return notAttemptedDetail(waitErr)
 	}
 	return "the step's bounded attempt failed and rolled back; Code names the outcome"
 }

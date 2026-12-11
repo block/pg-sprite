@@ -479,6 +479,12 @@ func AwaitAccessExclusive(ctx context.Context, pool *pgxpool.Pool, schema string
 func awaitLockQueue(ctx context.Context, pool *pgxpool.Pool, tables []lockedTable, limit time.Duration, clock holderWaitClock, report func(*progress.LockHolderWait)) error {
 	outcome, err := waitOutsideLockQueue(ctx, pool, tables, limit, clock, report)
 	if err != nil {
+		if ctx.Err() != nil {
+			// The caller ended the wait, as a caller ends an accepted
+			// blocking path's lock request: its own cancellation, with
+			// nothing submitted.
+			err = fmt.Errorf("%w: the step was still waiting outside the lock queue, so nothing was submitted: %w", ErrCancelledByCaller, err)
+		}
 		return &LockWaitError{Err: err}
 	}
 	if !outcome.exhausted || outcome.holder.pid == 0 {

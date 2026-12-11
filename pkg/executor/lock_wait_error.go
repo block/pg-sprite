@@ -1,6 +1,9 @@
 package executor
 
-import "fmt"
+import (
+	"errors"
+	"fmt"
+)
 
 // LockWaitError is a wait outside the lock queue that ended before it
 // decided anything: the caller's context ended, or a read of pg_locks
@@ -9,7 +12,8 @@ import "fmt"
 // nothing; one that waits inside a retry loop, such as a create set or a
 // cutover, may have run and rolled back earlier attempts. Err is the cause,
 // which errors.Is and errors.As reach, so a cancelled wait still answers
-// context.Canceled.
+// context.Canceled, and ErrCancelledByCaller when the caller's context
+// ended.
 type LockWaitError struct {
 	Err error
 }
@@ -21,3 +25,20 @@ func (e *LockWaitError) Error() string {
 
 // Unwrap exposes the wait's cause to errors.Is and errors.As.
 func (e *LockWaitError) Unwrap() error { return e.Err }
+
+// Code returns the wait's stable code: CodeCancelledByCaller when the
+// caller's context ended it, as a cancel during the attempt would answer,
+// and CodeLockWaitFailed for any other cause, so a consumer tells a step
+// that never ran from one that ran and rolled back (CodeExecutionFailed).
+// A cause that carries an invariant breach reports the breach, as
+// OutcomeCode does.
+func (e *LockWaitError) Code() Code {
+	switch {
+	case errors.Is(e, ErrInvariantViolation):
+		return CodeInvariantViolation
+	case errors.Is(e, ErrCancelledByCaller):
+		return CodeCancelledByCaller
+	default:
+		return CodeLockWaitFailed
+	}
+}

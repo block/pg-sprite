@@ -21,7 +21,8 @@ import (
 //
 // ends the wait before the step requests its lock. The wait returns a
 // *LockWaitError, so a front door can say no attempt ran, and the cause
-// still answers context.Canceled; it is not a *LingeringHolderError, since
+// still answers context.Canceled, and ErrCancelledByCaller, so its code is
+// cancelled-by-caller; it is not a *LingeringHolderError, since
 // the wait did not run out on the reader.
 func TestAwaitLockQueueStoppedByItsCallerReturnsALockWaitError(t *testing.T) {
 	f := newHolderWaitFixture(t)
@@ -42,13 +43,16 @@ func TestAwaitLockQueueStoppedByItsCallerReturnsALockWaitError(t *testing.T) {
 	waitErr, ok := errors.AsType[*LockWaitError](err)
 	require.True(t, ok, "want a *LockWaitError, got %T: %v", err, err)
 	assert.ErrorIs(t, waitErr, context.Canceled)
+	assert.ErrorIs(t, waitErr, ErrCancelledByCaller, "the caller's own cancellation")
+	assert.Equal(t, CodeCancelledByCaller, OutcomeCode(err), "as a cancel during the attempt answers")
 	_, lingering := errors.AsType[*LingeringHolderError](err)
 	assert.False(t, lingering, "the wait did not run out on the reader")
 }
 
 // A wait whose read of pg_locks fails, here on a pool that is already
 // closed, ends before the step requests its lock: it returns a
-// *LockWaitError whose cause is the failed read, not a context error.
+// *LockWaitError whose cause is the failed read, not a context error, and
+// whose code is lock-wait-failed.
 func TestAwaitLockQueueWhoseReadFailsReturnsALockWaitError(t *testing.T) {
 	f := newHolderWaitFixture(t)
 	f.exec(t, "CREATE TABLE %s.t (id int PRIMARY KEY)")
@@ -65,6 +69,7 @@ func TestAwaitLockQueueWhoseReadFailsReturnsALockWaitError(t *testing.T) {
 	require.True(t, ok, "want a *LockWaitError, got %T: %v", err, err)
 	assert.NotErrorIs(t, waitErr, context.Canceled)
 	assert.NotErrorIs(t, waitErr, context.DeadlineExceeded)
+	assert.Equal(t, CodeLockWaitFailed, OutcomeCode(err), "a step that never ran, not execution-failed")
 }
 
 // A wait that runs out on a reader of
