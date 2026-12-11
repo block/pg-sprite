@@ -1123,9 +1123,16 @@ below it that is neither, or whose write window is not accepted, and a bound the
 prove, so none of them leaves a table under the name. It then creates the table standalone with the
 parent's columns (`CREATE TABLE name (LIKE parent ...)`), recorded as a step of kind `table` with
 action `created`, or `found` when a rerun finds the table, and runs the online attach of it with
-the `CREATE`'s own bound. A table of that name that holds rows, when the run first finds it or under
-the `ATTACH`'s own lock, or that is a partitioned table, when the run first finds it or when the
-attach resolves its tables, is refused with `attach-partition-table`: the
+the `CREATE`'s own bound. The create takes `ACCESS SHARE` on the parent, which blocks no reader or
+writer, before it reads the tablespace and access method the parent records for its partitions,
+so a `SET TABLESPACE` or `SET ACCESS METHOD` on the parent either commits before that read or waits
+for the create, and the table lands where the plain statement would place it. A role without
+`CREATE` on that tablespace, other than the database's default, is refused by the server when the
+create runs, as the plain statement is: the error carries the server's `*pgconn.PgError` with
+SQLSTATE `42501` under `execution-failed`, and nothing is created; grant `CREATE` on the
+tablespace, then run the same statement again. A table of that name that holds rows, when the run
+first finds it or under the `ATTACH`'s own lock, or that is a partitioned table, when the run first
+finds it or when the attach resolves its tables, is refused with `attach-partition-table`: the
 `CREATE` makes a new, empty plain partition. A statement with any other clause is refused with
 `attach-partition-unsupported-shape`. A host that switches on a step's `kind` should treat a kind
 it does not know as informational, since new steps may be added.
