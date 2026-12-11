@@ -129,6 +129,44 @@ func TestAdmitCopySwapPreflightDoesNotRefuseTheRerunOfACommittedSwap(t *testing.
 	assert.False(t, refused, "the rerun that finishes the committed swap is not refused")
 }
 
+// The stopped statement
+//
+//	ALTER TABLE orders ALTER COLUMN qty TYPE bigint
+//
+// stopped at its cutover save, before its swap ran, so its row is in
+// cutover while the catalog still shows the source under its own name:
+// the swap reads as not swapped, a run back before its point of no
+// return. Under --restart the dry run plans the restart rather than
+// forecast restart-swap-committed, and the run with the same options
+// discards the stopped run and executes the retype on a shadow of its own.
+func TestAdmitCopySwapPreflightDoesNotRefuseARestartOverACutoverRowWhoseSwapNeverRan(t *testing.T) {
+	f := newCopySwapFixture(t)
+	f.createOrders(t)
+	st, err := statement.ParseOne(f.inSchema(`
+		ALTER TABLE {schema}.orders
+			ALTER COLUMN qty TYPE bigint`))
+	require.NoError(t, err)
+	first := f.options()
+	first.CopySwap.OnCheckpoint = (&progressLog{stopAt: checkpoint.PhaseCutover}).hook
+	_, err = Run(t.Context(), f.pool, st, first)
+	require.ErrorIs(t, err, errHostStopped)
+	require.Equal(t, checkpoint.PhaseCutover, f.inspectRow(t).Phase)
+	require.Equal(t, "integer", f.columnType(t, "orders", "qty"), "the swap never ran")
+
+	opts := f.options()
+	opts.CopySwap.Restart = f.schema + ".orders"
+	rs := router.Statement{Disposition: router.DispositionExecute, Backend: router.BackendCopyAndSwap}
+	forecast, refused, err := AdmitCopySwapPreflight(t.Context(), f.pool, st, readStopped(t, f.pool, f.schema, "orders"), rs, opts)
+	require.NoError(t, err)
+	assert.False(t, refused, "a restart over a swap that never ran is planned, not refused: %s: %s", forecast.Cause, forecast.Detail)
+	assert.Equal(t, checkpoint.PhaseCutover, f.inspectRow(t).Phase, "the dry run discarded nothing")
+
+	applied, err := Run(t.Context(), f.pool, st, opts)
+	require.NoError(t, err)
+	assert.Equal(t, verdict.OutcomeExecutedViaCopyAndSwap, applied.Outcome, "%s: %s", applied.Reason, applied.Detail)
+	assert.Equal(t, "bigint", f.columnType(t, "orders", "qty"))
+}
+
 // A finished run of
 //
 //	ALTER TABLE orders DROP COLUMN note
