@@ -89,6 +89,7 @@ func TestRequirePQTLSHandshake(t *testing.T) {
 	state, err = handshake(t, optional.ConnConfig.TLSConfig, classical)
 	require.NoError(t, err)
 	assert.Equal(t, tls.X25519, state.CurveID)
+	assert.True(t, state.HelloRetryRequest, "the default client sends no X25519 share, so the classical server asks for one")
 }
 
 // TestRequirePQTLSChecksTheNegotiatedGroup proves the post-handshake check
@@ -185,11 +186,14 @@ func TestRequirePQTLSRefusesAttemptsThatCannotOfferPQ(t *testing.T) {
 	assert.Equal(t, []tls.CurveID{tls.X25519MLKEM768}, mixed.CurvePreferences)
 }
 
-// handshake runs one TLS handshake between client and server over an
-// in-memory connection and returns the client's view of it.
+// handshake runs one TLS handshake between client and server over a
+// loopback TCP connection and returns the client's view of it. The
+// connection is buffered, as a real one is: a server that answers the
+// client's key shares with a HelloRetryRequest writes while the client is
+// also writing, which an unbuffered net.Pipe would deadlock on.
 func handshake(t *testing.T, client, server *tls.Config) (tls.ConnectionState, error) {
 	t.Helper()
-	clientConn, serverConn := net.Pipe()
+	clientConn, serverConn := loopbackPair(t)
 	t.Cleanup(func() {
 		_ = clientConn.Close() // redundant safety closer: each side closes its end after the handshake
 		_ = serverConn.Close()
@@ -212,6 +216,34 @@ func handshake(t *testing.T, client, server *tls.Config) (tls.ConnectionState, e
 	_ = clientConn.Close()
 	<-done
 	return state, err
+}
+
+// loopbackPair returns the two ends of one TCP connection on 127.0.0.1.
+func loopbackPair(t *testing.T) (client, server net.Conn) {
+	t.Helper()
+	var lc net.ListenConfig
+	ln, err := lc.Listen(t.Context(), "tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer func() {
+		assert.NoError(t, ln.Close())
+	}()
+	// The accept's outcome is sent back and judged here, so no testing.T
+	// method runs from a goroutine that can outlive the test.
+	type acceptResult struct {
+		conn net.Conn
+		err  error
+	}
+	accepted := make(chan acceptResult, 1)
+	go func() {
+		conn, err := ln.Accept()
+		accepted <- acceptResult{conn, err}
+	}()
+	var d net.Dialer
+	client, err = d.DialContext(t.Context(), "tcp", ln.Addr().String())
+	require.NoError(t, err)
+	a := <-accepted
+	require.NoError(t, a.err)
+	return client, a.conn
 }
 
 // selfSignedLocalhost writes a self-signed CA certificate for localhost to a
