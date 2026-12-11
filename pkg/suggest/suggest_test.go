@@ -227,15 +227,16 @@ func TestAdviseUnnamedChecksInOneScriptGetDistinctNames(t *testing.T) {
 // Following add-column-then-constraint literally must not land on a second
 // refusal: the plain column add is clean, and the separate, named ADD
 // CONSTRAINT the guidance describes gets a constructed rewrite — not
-// guidance again. This chains the two hops for both inline forms whose
-// counterpart takes the NOT VALID → VALIDATE rewrite.
+// guidance again. This chains the two hops for the inline forms whose
+// counterpart takes the NOT VALID → VALIDATE rewrite and that get no
+// rewrite of their own.
 func TestAdviseAddColumnGuidanceChainEndsInConstructedRewrite(t *testing.T) {
 	for _, tc := range []struct {
 		inline string
 		named  string
 	}{
 		{
-			inline: "ALTER TABLE t ADD COLUMN x int CHECK (x > 0)",
+			inline: "ALTER TABLE t ADD COLUMN x int CHECK (x > 0) NO INHERIT",
 			named:  "ALTER TABLE t ADD CONSTRAINT t_x_chk CHECK (x > 0)",
 		},
 		{
@@ -262,6 +263,27 @@ func TestAdviseAddColumnGuidanceChainEndsInConstructedRewrite(t *testing.T) {
 		assert.Empty(t, s.Guidance,
 			"following the guidance must not produce another manual path: %s", tc.named)
 	}
+}
+
+// An inline CHECK on ADD COLUMN gets the split as its rewrite: the column
+// and the check NOT VALID, under the name the server would give it, in one
+// statement, then its validation, with the caveats of the NOT VALID pattern.
+func TestAdviseInlineCheckRecommendsTheSplit(t *testing.T) {
+	report, err := suggest.Advise("ALTER TABLE t ADD COLUMN x int DEFAULT 1 CHECK (x > 0)")
+	require.NoError(t, err)
+	require.Len(t, report.Suggestions, 1)
+	s := report.Suggestions[0]
+	assert.Equal(t, []string{
+		"ALTER TABLE t ADD COLUMN x int DEFAULT 1, ADD CONSTRAINT t_x_check CHECK (x > 0) NOT VALID",
+		"ALTER TABLE t VALIDATE CONSTRAINT t_x_check",
+	}, s.Recommended)
+	assert.Equal(t, planner.ExecutionAutocommit, s.Execution)
+	assert.Equal(t, []suggest.Caveat{
+		suggest.CaveatSeparateTransactions,
+		suggest.CaveatValidationScan,
+		suggest.CaveatScaffoldConstraintOnFailure,
+	}, s.Caveats)
+	assert.Empty(t, s.Guidance)
 }
 
 // ManualGuidance is total over every constraint kind the classifier can
@@ -352,6 +374,8 @@ func TestAdviseEverySaferIdiomPathIsMapped(t *testing.T) {
 		"ALTER TABLE t ADD FOREIGN KEY (o) REFERENCES orders (id)",
 		"ALTER TABLE t ATTACH PARTITION p FOR VALUES FROM (1) TO (10)",
 		"ALTER TABLE t ADD COLUMN email text UNIQUE",
+		"ALTER TABLE t ADD COLUMN age int CHECK (age > 0)",
+		"ALTER TABLE t ADD COLUMN age int CHECK (age > 0) NO INHERIT",
 		"ALTER TABLE t ALTER COLUMN c SET NOT NULL, ADD COLUMN d int",
 		"ALTER TABLE t RENAME COLUMN a TO b",
 		"ALTER TABLE t RENAME TO t2",

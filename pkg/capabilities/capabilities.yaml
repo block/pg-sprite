@@ -59,9 +59,21 @@ rows:
       diff: refused
     refusal_reason: unsupported-statement
     reason_notes: "Planned but not executed. `diff` shows a changed stored generated expression as one `SET EXPRESSION` statement of kind `set-generated-expression`, refused with `unsupported-statement`, rather than a drop and re-add that would also drop the column's indexes. It recomputes every row under `ACCESS EXCLUSIVE`, and the statement needs PostgreSQL 17 or later. On an older server the statement carries `drop_and_add`, the drop and re-add of the column that changes the expression there, which also drops the column's indexes, and `diff` prints it in place of the `SET EXPRESSION`. An expression whose text the file keeps is not a change, even when the file retypes a column it reads: see the retyping row in [limitations.md](limitations.md#current-limitations)"
-  - id: add-column-with-inline-unique-primary-key-references-check
+  - id: add-column-with-inline-check
     area: "column_changes"
-    operation: "`ADD COLUMN` with inline `UNIQUE`/`PRIMARY KEY`/`REFERENCES`/`CHECK`"
+    operation: "`ADD COLUMN` with inline `CHECK`"
+    tier: "t1"
+    status_mark: "✅"
+    engine_path: "native_safer_sequence"
+    maturity: "ga"
+    online_safety_problem: true
+    front_doors:
+      migrate: supported
+      diff: supported
+    reason_notes: "As written, the check is validated against every row under the `ADD COLUMN`'s `ACCESS EXCLUSIVE` lock. A single-operation `ADD COLUMN` whose inline constraints are plain `CHECK`s runs as one statement that adds the column and each check `NOT VALID`, then each `VALIDATE CONSTRAINT` online; see [safer-sequences.md](safer-sequences.md#the-substitutions-the-planner-makes-today) for naming, failure, and the shapes refused with `not-native-safe-rewrite-required`"
+  - id: add-column-with-inline-unique-primary-key-references
+    area: "column_changes"
+    operation: "`ADD COLUMN` with inline `UNIQUE`/`PRIMARY KEY`/`REFERENCES`"
     tier: "t2"
     status_mark: "🟡"
     engine_path: "native_planned_flow"

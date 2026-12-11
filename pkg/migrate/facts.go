@@ -63,7 +63,7 @@ type Facts struct {
 // its domain or an inline PRIMARY KEY, and the table holds a row it would
 // be NULL in (preflight.NullFilledColumns), and which columns it adds once
 // the table has no column number left (preflight.ReadColumnNumbers). For one that adds an unnamed CHECK or
-// FOREIGN KEY it also reads the constraint names the schema already uses,
+// FOREIGN KEY, or a column with an inline CHECK, it also reads the constraint names the schema already uses,
 // so the safer sequence names the constraint as the server would. For
 // every table it reads the logical replication subscriptions that write
 // it (preflight.ReadSubscriptions). For one that adds columns it also
@@ -383,7 +383,10 @@ func parentTablespaces(ctx context.Context, pool *pgxpool.Pool, st statement.Sta
 }
 
 // addsUnnamedValidatableConstraint reports whether st is an ALTER TABLE
-// adding a CHECK or FOREIGN KEY it does not name.
+// adding a CHECK or FOREIGN KEY it does not name, or adding a column with
+// an inline CHECK, which the safer sequence names when the statement does
+// not. The operation does not carry an inline check's name, so a named one
+// reads the names too.
 func addsUnnamedValidatableConstraint(st statement.Statement) (bool, error) {
 	if st.Kind() != statement.KindAlterTable {
 		return false, nil
@@ -393,6 +396,9 @@ func addsUnnamedValidatableConstraint(st statement.Statement) (bool, error) {
 		return false, fmt.Errorf("read the operations of %q: %w", st.SQL(), err)
 	}
 	return slices.ContainsFunc(ops, func(op statement.Op) bool {
+		if op.Kind == statement.OpAddColumn {
+			return slices.Contains(op.InlineConstraints, statement.ConstraintCheck)
+		}
 		validatable := op.Constraint == statement.ConstraintCheck || op.Constraint == statement.ConstraintForeignKey
 		return op.Kind == statement.OpAddConstraint && validatable && op.Name == ""
 	}), nil
