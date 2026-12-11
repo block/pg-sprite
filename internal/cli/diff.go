@@ -23,9 +23,19 @@ import (
 // run is the diff flow: parse and admit the desired file, derive the routed
 // convergence plan through the exported pipeline (pkg/diffplan — the same
 // front door orchestrators call as a library), and print the ordered plan.
-// Nothing is ever executed against the live table.
+// A --desired directory diffs every desired file under it in one run
+// (runDirectory). Nothing is ever executed against the live table.
 func (c *DiffCmd) run(ctx context.Context, out io.Writer) error {
-	logger := c.diag()
+	info, err := os.Stat(c.Desired)
+	if err != nil {
+		return fmt.Errorf("read desired schema: %w", err)
+	}
+	if info.IsDir() {
+		return c.runDirectory(ctx, out)
+	}
+	if len(c.Exclude) > 0 {
+		return fmt.Errorf("--exclude applies only when --desired names a directory, and %s is a file", c.Desired)
+	}
 	raw, err := os.ReadFile(c.Desired)
 	if err != nil {
 		return fmt.Errorf("read desired schema: %w", err)
@@ -34,11 +44,22 @@ func (c *DiffCmd) run(ctx context.Context, out io.Writer) error {
 	if err != nil {
 		return desiredFileRefusal(out, c.palette(out), c.JSON, c.SQL, err, "")
 	}
+	pools := newRunPool(c.Config())
+	defer pools.close()
+	return c.diffFile(ctx, out, pools, file)
+}
+
+// diffFile derives and prints the plan for the admitted desired file
+// c.Desired names, through the planner its front door selects. pools opens
+// the connection on first use, so a run over several files shares one.
+func (c *DiffCmd) diffFile(ctx context.Context, out io.Writer, pools *runPool, file statement.DesiredFile) error {
+	logger := c.diag()
+	var err error
 	if enumType, ok := file.EnumType(); ok {
 		if err := refuseForeignKeySchemas(c.ForeignKeySchema, "an enum type file, which declares no foreign key"); err != nil {
 			return err
 		}
-		return c.runEnumTypeDiff(ctx, out, enumType)
+		return c.runEnumTypeDiff(ctx, out, pools, enumType)
 	}
 	if sequence, ok := file.Sequence(); ok {
 		if err := refuseForeignKeySchemas(c.ForeignKeySchema, "a sequence file, which declares no foreign key"); err != nil {
@@ -51,7 +72,7 @@ func (c *DiffCmd) run(ctx context.Context, out io.Writer) error {
 			return fmt.Errorf("--extension-schema: %w", err)
 		}
 		rowSecurity = rowSecurity.WithForeignKeySchemas(c.ForeignKeySchema...)
-		return c.runRowSecurityDiff(ctx, out, rowSecurity, migrate.DefaultOptions().Budget.Brief)
+		return c.runRowSecurityDiff(ctx, out, pools, rowSecurity, migrate.DefaultOptions().Budget.Brief)
 	}
 	ds, ok := file.Schema()
 	if !ok {
@@ -62,11 +83,10 @@ func (c *DiffCmd) run(ctx context.Context, out io.Writer) error {
 	}
 	logger.Debug("desired schema parsed", "table", ds.Table(), "statements", len(ds.Statements()))
 
-	pool, err := dbconn.NewPool(ctx, c.Config())
+	pool, err := pools.get(ctx)
 	if err != nil {
 		return err
 	}
-	defer pool.Close()
 
 	report, err := diffplan.Plan(ctx, pool, diffplan.Request{Schema: c.Schema, Desired: ds, ForeignKeySchemas: c.ForeignKeySchema})
 	if err != nil {
@@ -84,14 +104,13 @@ func (c *DiffCmd) run(ctx context.Context, out io.Writer) error {
 // adds the labels the live type lacks. --extension-schema widens how a
 // table file's names resolve, and an enum type file names nothing to
 // resolve, so the flag has no effect here.
-func (c *DiffCmd) runEnumTypeDiff(ctx context.Context, out io.Writer, desired statement.DesiredEnumType) error {
+func (c *DiffCmd) runEnumTypeDiff(ctx context.Context, out io.Writer, pools *runPool, desired statement.DesiredEnumType) error {
 	logger := c.diag()
 	logger.Debug("desired enum type parsed", "type", desired.Name(), "labels", len(desired.Labels()))
-	pool, err := dbconn.NewPool(ctx, c.Config())
+	pool, err := pools.get(ctx)
 	if err != nil {
 		return err
 	}
-	defer pool.Close()
 	report, err := diffplan.PlanEnumType(ctx, pool, c.Schema, desired)
 	if err != nil {
 		return desiredFileRefusal(out, c.palette(out), c.JSON, c.SQL, err, desired.Statements()[0].SQL())
@@ -134,6 +153,7 @@ func (c *DiffCmd) writeDiffReport(out io.Writer, report plan.Report, preflight *
 	if err != nil {
 		return err
 	}
+	c.recordChanges(len(report.Statements) > 0)
 	// A plan execution would refuse exits with the refusal code — the same
 	// contract the dry run uses — so CI can gate on the diff without
 	// parsing the report.
