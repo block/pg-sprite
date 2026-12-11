@@ -12,7 +12,7 @@ The classification is `safer-idiom` in the
 [plan report](plan-report.md); `migrate` executes the substitution,
 `migrate --dry-run` and [`suggest`](suggest-report.md) show it, and
 [`lint`](lint-report.md) flags the blocking form offline. Watch the whole
-flow in [demos/improve.gif](demos/improve.gif).
+flow in [demos/safer-constraint.gif](demos/safer-constraint.gif).
 
 ## Table of contents
 

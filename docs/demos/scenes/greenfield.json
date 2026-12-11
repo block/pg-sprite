@@ -1,0 +1,30 @@
+{
+  "title": "Create a table from its desired schema",
+  "subtitle": "pg-sprite · PostgreSQL · disposable demo database",
+  "badge": "new widgets table",
+  "setup": [
+    "psql -q -v ON_ERROR_STOP=1 -c 'DROP TABLE IF EXISTS public.widgets' > /dev/null"
+  ],
+  "steps": [
+    {
+      "label": "Write",
+      "caption": "Write the table you want as one CREATE TABLE file.",
+      "command": "echo 'CREATE TABLE widgets (id bigint PRIMARY KEY, name text NOT NULL, price numeric);' > widgets.sql && cat widgets.sql"
+    },
+    {
+      "label": "Diff",
+      "caption": "No table yet, so the plan is the whole CREATE TABLE.",
+      "command": "pg-sprite diff --desired widgets.sql"
+    },
+    {
+      "label": "Apply",
+      "caption": "Create it.",
+      "command": "pg-sprite migrate --desired widgets.sql"
+    },
+    {
+      "label": "Verify",
+      "caption": "The catalog shows the table as the file declares it.",
+      "command": "psql -c '\\d widgets'"
+    }
+  ]
+}

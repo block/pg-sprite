@@ -63,12 +63,14 @@ tool's job; [capabilities.md](docs/capabilities.md) names which.
 - **Improve:** a blocking form is checked, linted, planned, and replaced with the
   safer online sequence (above; why it is safer is in
   [safer-sequences.md](docs/safer-sequences.md)).
-- **Diff:** a desired `CREATE TABLE` file in, a classified plan out
-  ([demo](docs/demos/diff-greenfield.gif)).
+- **Declare:** pull the live table to a `CREATE TABLE` file, edit it, and
+  converge the table on it ([demo](docs/demos/declarative.gif)); a table that
+  does not exist yet is created from its file
+  ([demo](docs/demos/greenfield.gif)).
 - **Refuse:** no safe path exists, so nothing runs and the command exits 2
-  ([demo](docs/demos/refuse.gif)).
-- **Lint:** blocking idioms flagged offline, no database needed
-  ([demo](docs/demos/lint.gif)).
+  ([demo](docs/demos/refusal.gif)).
+- **Lint:** a blocking idiom flagged and fixed offline, no database needed
+  ([demo](docs/demos/offline-lint.gif)).
 
 Every output shape, as text and JSON, is in
 [cli-output-examples.md](docs/cli-output-examples.md).

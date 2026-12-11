@@ -1,0 +1,35 @@
+{
+  "title": "Create a table from its desired schema",
+  "subtitle": "pg-sprite · PostgreSQL · disposable demo database",
+  "badge": "new widgets table",
+  "steps": [
+    {
+      "label": "Write",
+      "caption": "Write the table you want as one CREATE TABLE file.",
+      "command": "echo 'CREATE TABLE widgets (id bigint PRIMARY KEY, name text NOT NULL, price numeric);' > widgets.sql && cat widgets.sql",
+      "output": "CREATE TABLE widgets (id bigint PRIMARY KEY, name text NOT NULL, price numeric);",
+      "exitCode": 0
+    },
+    {
+      "label": "Diff",
+      "caption": "No table yet, so the plan is the whole CREATE TABLE.",
+      "command": "pg-sprite diff --desired widgets.sql",
+      "output": "\u001b[1;36mnote:\u001b[0m\n  the table public.widgets does not exist — the plan creates it from the\n  full desired schema\n\n\u001b[1mstatement 1:\u001b[0m\n  CREATE TABLE public.widgets (id bigint PRIMARY KEY, name text NOT NULL, price numeric);\n\n\u001b[1;36mnote[metadata-only]:\u001b[0m\n  CREATE TABLE — a brief catalog-only change; takes a short exclusive lock\n  but does not scan or rewrite the table\n\n\u001b[1;36mnote:\u001b[0m\n  runs as written\n\n\u001b[1mdocs:\u001b[0m\n  https://github.com/block/pg-sprite/blob/main/docs/postgres-online-ddl-reference.md#metadata-only\n\n\u001b[1mplan:\u001b[0m\n  public.widgets (PostgreSQL 16.16) — 1 statement, 1 step to run, 0 refused\n\n\u001b[1mfingerprint:\u001b[0m\n  sha256:d89e3e2363a3a9c37c2452556f1d44698b964a1c5ea5840b14ab613aad160361\n\n\u001b[1mdiff:\u001b[0m\n  nothing was executed\n\n\u001b[1msql:\u001b[0m\n  re-run with --sql to print the plan as an executable SQL script\n\n\u001b[1mapply:\u001b[0m\n  pg-sprite migrate --schema public --desired ~/app/widgets.sql --expect-fingerprint sha256:d89e3e2363a3a9c37c2452556f1d44698b964a1c5ea5840b14ab613aad160361\n  runs the plan in order, refusing blocking forms and substituting safer\n  online sequences, then plans again to confirm nothing is left; the pin\n  refuses, executing nothing, a plan that changed since this review",
+      "exitCode": 0
+    },
+    {
+      "label": "Apply",
+      "caption": "Create it.",
+      "command": "pg-sprite migrate --desired widgets.sql",
+      "output": "\u001b[1;32mexecuted natively\u001b[0m\n  \u001b[1mtable:\u001b[0m     public.widgets\n  \u001b[1mstatement:\u001b[0m CREATE TABLE public.widgets (id bigint PRIMARY KEY, name text NOT NULL, price numeric)\n  \u001b[1mdetail:\u001b[0m    committed within budgets (lock 3s, statement 30s): the change was effectively instant\nexecuted-natively: created: all 1 planned statements committed",
+      "exitCode": 0
+    },
+    {
+      "label": "Verify",
+      "caption": "The catalog shows the table as the file declares it.",
+      "command": "psql -c '\\d widgets'",
+      "output": "              Table \"public.widgets\"\n Column |  Type   | Collation | Nullable | Default \n--------+---------+-----------+----------+---------\n id     | bigint  |           | not null | \n name   | text    |           | not null | \n price  | numeric |           |          | \nIndexes:\n    \"widgets_pkey\" PRIMARY KEY, btree (id)",
+      "exitCode": 0
+    }
+  ]
+}

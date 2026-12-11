@@ -9,9 +9,11 @@
 // (a psql command line for that database; the Makefile runs psql inside the
 // compose container, so no local client is needed).
 //
-// Commands run in a scratch directory with bash. pg-sprite is called with
-// --color=always, because its output goes to a pipe here rather than a
-// terminal, and psql is the PSQL command line. The scratch directory's path
+// Commands run in a scratch directory with bash. pg-sprite commands that
+// color their output are called with --color=always, because the output
+// goes to a pipe here rather than a terminal, and psql is the PSQL command
+// line. A scene with "offline": true runs without PGSPRITE_URL, as a user
+// with no database would. The scratch directory's path
 // is shown as ~/app, so the recording does not depend on where it ran.
 // Nothing else in the output is changed.
 const fs = require('node:fs');
@@ -29,13 +31,17 @@ for (const key of ['PGS', 'PG_DSN', 'PSQL']) {
 
 const workdir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'pg-sprite-demo-')));
 // pipefail makes a pipeline's exit code its first failing command's, so a
-// step such as `capabilities | grep` fails when capabilities does. PSQL is
-// a shell command line, so paths in it may be quoted.
+// step such as `capabilities | grep` fails when capabilities does. Only the
+// pg-sprite commands that take --color get it. PSQL is a shell command
+// line, so paths in it may be quoted.
 const prelude = [
   'set -o pipefail',
-  'pg-sprite() { "$PGS" "$@" --color=always; }',
+  'pg-sprite() { case "$1" in',
+  '  migrate|diff|lint|suggest|capabilities) "$PGS" "$@" --color=always ;;',
+  '  *) "$PGS" "$@" ;;',
+  'esac; }',
   'psql() { eval "$PSQL" \'"$@"\'; }',
-  'export PGSPRITE_URL="$PG_DSN"',
+  scene.offline ? 'unset PGSPRITE_URL' : 'export PGSPRITE_URL="$PG_DSN"',
 ].join('\n');
 
 function run(command) {
