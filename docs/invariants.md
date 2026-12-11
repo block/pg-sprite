@@ -1640,7 +1640,18 @@ to the same rule (`goneRowProof`) and drops it, or one no row names, only throug
 publication `DROP TABLE` left publishing no table as the engine's (`TestRunnerDiscardGone*`,
 `TestReapOrphanSlotsRefusesAPublicationThatPublishesNoTable`); the slot
 is dropped once the swap has committed, before the old table is settled, and a run resumed on
-a swapped row drops the slot it left too, `TestRunFinishesALiveRunsCommittedSwapWhoseSlotOutlivedIt`). Each runner refuses the other kind's row as
+a swapped row drops the slot it left too, `TestRunFinishesALiveRunsCommittedSwapWhoseSlotOutlivedIt`).
+A discard or restart of a standing table that would drop a slot first reads the publication of
+the slot's name through `decode.CheckPublicationDroppable`, the judgement the slot's drop makes,
+and refuses one the drop would leave standing as `resume-publication-foreign` before dropping
+anything: a live row's in `Runner.checkDiscardable`
+(`TestRunnerDiscardRefusesALiveRunWhosePublicationPublishesNoTableBeforeDroppingAnything`,
+`TestRunnerRestartRefusesALiveRunWhosePublicationPublishesNoTableBeforeDroppingAnything`,
+`TestRunnerDiscardJudgesThePublicationOfTheSlotsName`), and an orphan's in the discard that
+finds no row (`TestRunnerDiscardRefusesAnOrphanPublicationThatPublishesNoTableBeforeDroppingAnything`).
+The reading is not under the slot's lock, so a publication altered between it and the drop is
+met at the drop, after the shadow and the slot are gone, and the next discard refuses it up
+front. Each runner refuses the other kind's row as
 `resume-mode-mismatch`, an `environmental` refusal that writes nothing: a quiesced target's
 run never creates a slot and refuses a row naming a slot and publication, since a run without
 the slot would leave it behind as nobody's; a decoding target's run refuses a row that names
