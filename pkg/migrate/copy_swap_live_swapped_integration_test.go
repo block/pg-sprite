@@ -229,7 +229,7 @@ func (f copySwapFixture) finishLiveSwappedRun(t *testing.T, st statement.Stateme
 	assert.Equal(t, []checkpoint.Phase{checkpoint.PhaseDone}, saves.phases(),
 		"the resume saved only done: it reconciled no slot, caught nothing up, and copied nothing")
 	if slotStanding {
-		assert.Positive(t, dials.n.Load(), "dropping the standing slot dialled a replication connection")
+		assert.EqualValues(t, 1, dials.n.Load(), "dropping the standing slot dialled one replication connection, the one free WAL sender the finish is asked for")
 	} else {
 		assert.Zero(t, dials.n.Load(), "the resume dialled no replication connection: it made no slot and opened no stream")
 	}

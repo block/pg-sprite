@@ -30,10 +30,10 @@ import (
 // already bears the table's name, and the run that resumes it only
 // finishes the swap. For a run that decodes WAL whose row names a slot it
 // also reports whether that slot stands (CopySwapHeld.Slot), since the
-// finish drops it over a replication connection. The catalog read is the one InspectSwapped makes, so
-// the preflight and the run answer the row alike; a cutover row whose
-// swap did not commit, or whose outcome that read refuses to call, is
-// measured as any other resume.
+// finish drops it over a replication connection. The catalog read is the
+// one InspectSwapped makes, so the preflight and the run answer the row
+// alike; a cutover row whose swap did not commit, or whose outcome that
+// read refuses to call, is measured as any other resume.
 //
 // Every reading that does not prove space held counts nothing, so the
 // disk check falls back to a fresh run's requirement: no row, no

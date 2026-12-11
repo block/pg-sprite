@@ -184,6 +184,18 @@ func TestRefuseCopySwapEnvironmentSizesAFinishOnlyResume(t *testing.T) {
 	assert.Equal(t, CopySwapSettingMaxWALSenders, refusal.Setting)
 }
 
+// A finish-only resume asks no free slot, but a foreign slot under the
+// route's name is still refused as a collision: the finish's drop would
+// refuse that slot as not its own.
+func TestRefuseCopySwapEnvironmentStillRefusesAForeignSlotForAFinishOnlyResume(t *testing.T) {
+	facts, env := sufficientCopySwapEnvironment()
+	facts.foreignSlots = 1
+	env.Held = CopySwapHeld{SwapCommitted: true, Slot: true}
+	refusal := refuseCopySwapEnvironment(facts, env)
+	require.NotNil(t, refusal)
+	assert.Equal(t, CopySwapCauseSlotCollision, refusal.Cause)
+}
+
 // A quiesced run decodes nothing, so a replica-level cluster with no free
 // slot is sufficient for it; disk headroom for the shadow is required
 // either way.
