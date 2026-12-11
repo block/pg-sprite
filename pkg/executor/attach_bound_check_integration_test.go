@@ -621,30 +621,6 @@ func TestAttachBoundCheckRefusesUnprovableKeys(t *testing.T) {
 				FOR VALUES IN (`+strings.Join(values, ", ")+`)`)
 			require.ErrorIs(t, err, errAttachBoundUnprovable)
 		})
-		// The attach proves the bound ANDed with the parent's own
-		// partition constraint (region = 'eu'), which a CHECK of the bound
-		// alone does not imply, so the leaf's attach would scan anyway.
-		t.Run("parent that is itself a partition", func(t *testing.T) {
-			f := newFixture(t)
-			f.exec(t, `
-				CREATE TABLE %[1]s.orders (
-					id bigint NOT NULL,
-					region text,
-					day date
-				) PARTITION BY LIST (region);
-				CREATE TABLE %[1]s.orders_eu PARTITION OF %[1]s.orders
-					FOR VALUES IN ('eu')
-					PARTITION BY RANGE (day);
-				CREATE TABLE %[1]s.orders_eu_2027_01 (
-					id bigint NOT NULL,
-					region text,
-					day date
-				)`)
-			_, _, err := f.derive(t, `ALTER TABLE %[1]s.orders_eu
-				ATTACH PARTITION %[1]s.orders_eu_2027_01
-				FOR VALUES FROM ('2027-01-01') TO ('2027-02-01')`)
-			require.ErrorIs(t, err, errAttachBoundUnprovable)
-		})
 		// The server decides a range's equal prefix under the key's
 		// collation; a nondeterministic one can call 'a' and 'A' equal.
 		t.Run("nondeterministic collation", func(t *testing.T) {
