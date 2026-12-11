@@ -120,13 +120,22 @@ func (c *MigrateCmd) previewDesired(ctx context.Context, pool *pgxpool.Pool, out
 	req := migrate.DesiredRequest{ExpectedFingerprint: c.ExpectFingerprint, AllowDestructive: c.AllowDestructive}
 	preflighted := false
 	if _, admitted := migrate.AdmitPlan(req, report); admitted && len(report.Statements) > 0 {
+		// The copy-and-swap preflight's resume disk measure, the stopped
+		// run's refusal, and the resume mark below all answer from this one
+		// read of the table's checkpoint row, so a row that finishes or is
+		// discarded while the dry run reads cannot preview a resume whose
+		// preflight asked a fresh run's disk.
+		stopped, err := migrate.ReadStoppedRun(ctx, pool, report.Schema, report.Table)
+		if err != nil {
+			return err
+		}
 		// The run refuses a plan that routes a statement to copy-and-swap
 		// unless --copy-and-swap opens the route, first, and then runs the
 		// route's preflight once against the live table under its
 		// --free-disk and --slot-lag-ceiling, before any statement runs; so
 		// does the dry run, with the options the run builds, writing
 		// nothing.
-		refusal, admitted, err := migrate.AdmitPlanCopySwapPreflight(ctx, pool, report, c.desiredOptions(c.diag()))
+		refusal, admitted, err := migrate.AdmitPlanCopySwapPreflight(ctx, pool, report, stopped, c.desiredOptions(c.diag()))
 		if !admitted {
 			// A preflight that could not finish comes with the failed
 			// result the run ends in, which is printed beside the error.
@@ -146,13 +155,7 @@ func (c *MigrateCmd) previewDesired(ctx context.Context, pool *pgxpool.Pool, out
 		}
 		// The admitted plan's first statement meets a copy-and-swap run
 		// stopped on the table, which refuses it unless it is the stopped
-		// statement. The refusal and the resume below answer from this one
-		// read of the table's checkpoint row, taken once the admissions
-		// above have passed, so it is as fresh as the forecasts that use it.
-		stopped, err := migrate.ReadStoppedRun(ctx, pool, report.Schema, report.Table)
-		if err != nil {
-			return err
-		}
+		// statement.
 		refusal, refused, err := migrate.AdmitPlanStoppedRun(report, stopped)
 		if err != nil {
 			return err

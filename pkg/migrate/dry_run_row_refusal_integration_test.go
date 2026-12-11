@@ -197,7 +197,7 @@ func TestAdmitPlanCopySwapPreflightForecastsADoneRowWhoseRetainedSourceStands(t 
 	report, err := diffplan.Plan(t.Context(), f.pool, diffplan.Request{Schema: f.schema, Desired: desired})
 	require.NoError(t, err)
 
-	forecast, admitted, err := AdmitPlanCopySwapPreflight(t.Context(), f.pool, report, opts)
+	forecast, admitted, err := AdmitPlanCopySwapPreflight(t.Context(), f.pool, report, readStopped(t, f.pool, report.Schema, report.Table), opts)
 	require.NoError(t, err)
 	require.False(t, admitted, "the dry run forecasts the run's refusal")
 	assert.Equal(t, verdict.Cause(schemachange.CauseResumeTerminal), forecast.Cause)

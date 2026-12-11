@@ -305,6 +305,8 @@ func TestAdmitPlanCopySwapPreflightForecastsTheRunsAdmission(t *testing.T) {
 	report, err := diffplan.Plan(t.Context(), pool, diffplan.Request{Schema: schema, Desired: desired})
 	require.NoError(t, err)
 	require.Len(t, report.Statements, 2, "the plan retypes owner_id and adds note")
+	read, err := migrate.ReadStoppedRun(t.Context(), pool, report.Schema, report.Table)
+	require.NoError(t, err)
 
 	requireNothingWritten := func(t *testing.T) {
 		t.Helper()
@@ -329,7 +331,7 @@ func TestAdmitPlanCopySwapPreflightForecastsTheRunsAdmission(t *testing.T) {
 	t.Run("no free disk declared: refused with the run's result", func(t *testing.T) {
 		opts := desiredCopySwapOptions(serverURL)
 		opts.CopySwap.FreeDiskBytes = 0
-		forecast, admitted, err := migrate.AdmitPlanCopySwapPreflight(t.Context(), pool, report, opts)
+		forecast, admitted, err := migrate.AdmitPlanCopySwapPreflight(t.Context(), pool, report, read, opts)
 		require.NoError(t, err, "a preflight refusal is a result, not an error")
 		assert.False(t, admitted)
 		assert.Equal(t, verdict.Cause(preflight.CopySwapCauseDiskHeadroom), forecast.Cause)
@@ -341,7 +343,7 @@ func TestAdmitPlanCopySwapPreflightForecastsTheRunsAdmission(t *testing.T) {
 	})
 
 	t.Run("room declared: admitted", func(t *testing.T) {
-		forecast, admitted, err := migrate.AdmitPlanCopySwapPreflight(t.Context(), pool, report, desiredCopySwapOptions(serverURL))
+		forecast, admitted, err := migrate.AdmitPlanCopySwapPreflight(t.Context(), pool, report, read, desiredCopySwapOptions(serverURL))
 		require.NoError(t, err)
 		assert.True(t, admitted)
 		assert.Zero(t, forecast)
@@ -351,7 +353,7 @@ func TestAdmitPlanCopySwapPreflightForecastsTheRunsAdmission(t *testing.T) {
 	t.Run("a preflight that cannot finish: the run's failed result and the error", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		cancel()
-		stopped, admitted, err := migrate.AdmitPlanCopySwapPreflight(ctx, pool, report, desiredCopySwapOptions(serverURL))
+		stopped, admitted, err := migrate.AdmitPlanCopySwapPreflight(ctx, pool, report, read, desiredCopySwapOptions(serverURL))
 		require.ErrorIs(t, err, context.Canceled)
 		assert.False(t, admitted)
 		assert.Equal(t, verdict.OutcomeFailed, stopped.Outcome)
