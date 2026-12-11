@@ -36,12 +36,14 @@ type CheckpointReader interface {
 // from the row.
 //
 // A cutover row whose swap the catalog shows committed is reported as
-// such (CopySwapHeld.SwapCommitted), and nothing else is measured: the
-// shadow already bears the table's name, and the run that resumes it only
-// finishes the swap. The catalog read is the one InspectSwapped makes, so
-// the preflight and the run answer the row alike; a cutover row whose
-// swap did not commit, or whose outcome that read refuses to call, is
-// measured as any other resume.
+// such (CopySwapHeld.SwapCommitted), and no size is measured: the shadow
+// already bears the table's name, and the run that resumes it only
+// finishes the swap. For a run that decodes WAL whose row names a slot it
+// also reports whether that slot stands (CopySwapHeld.Slot), since the
+// finish drops it over a replication connection. The catalog read is the
+// one InspectSwapped makes, so the preflight and the run answer the row
+// alike; a cutover row whose swap did not commit, or whose outcome that
+// read refuses to call, is measured as any other resume.
 //
 // Every reading that does not prove space held counts nothing, so the
 // disk check falls back to a fresh run's requirement: no row, no
@@ -80,7 +82,7 @@ func MeasureResumeHeld(ctx context.Context, pool *pgxpool.Pool, rows CheckpointR
 		return preflight.CopySwapHeld{}, err
 	}
 	if committed {
-		return preflight.CopySwapHeld{SwapCommitted: true}, nil
+		return committedHeld(ctx, pool, shape, cp, decodesWAL)
 	}
 	var held preflight.CopySwapHeld
 	if held.ShadowBytes, err = shadowBytes(ctx, pool, shape); err != nil {
@@ -92,6 +94,24 @@ func MeasureResumeHeld(ctx context.Context, pool *pgxpool.Pool, rows CheckpointR
 	if held.Slot, held.RetainedWALBytes, err = heldSlot(ctx, pool, shape.DecodingName()); err != nil {
 		return preflight.CopySwapHeld{}, err
 	}
+	return held, nil
+}
+
+// committedHeld is the measure of a stopped run whose swap committed: the
+// run only finishes it, so no size is measured, and for a run that decodes
+// WAL it reports whether the slot the finish drops still stands (Slot),
+// since dropping it takes a replication connection and dropping a slot
+// that is gone takes none.
+func committedHeld(ctx context.Context, pool *pgxpool.Pool, shape preflight.CopySwapShape, cp checkpoint.Checkpoint, decodesWAL bool) (preflight.CopySwapHeld, error) {
+	held := preflight.CopySwapHeld{SwapCommitted: true}
+	if !decodesWAL || cp.SlotName == "" {
+		return held, nil
+	}
+	slot, _, err := heldSlot(ctx, pool, shape.DecodingName())
+	if err != nil {
+		return preflight.CopySwapHeld{}, err
+	}
+	held.Slot = slot
 	return held, nil
 }
 

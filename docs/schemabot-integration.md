@@ -49,6 +49,12 @@ surfacing:
                                        PostgreSQL
 ```
 
+pg-sprite's `go.mod` names the newest patch release of Go, and moves to the next one
+whenever a standard library advisory reaches pg-sprite's build, its tests included. A `go`
+directive is a minimum, so a host module that requires a pg-sprite version must declare at
+least the same Go release, and `go mod tidy` raises the host's directive to match. Expect
+the host's `go` line to move with a pg-sprite bump that crosses such a release.
+
 ## Verb mapping (conceptual)
 
 The decoupled [planner → router → executor](high-level-design.md) design exists partly to make
@@ -139,7 +145,10 @@ implementation time):
   headroom nor the slot lag ceiling: the run that finishes it builds nothing and decodes no
   WAL, it only drops the slot, drops the retained source (or under `KeepOld` takes its
   write fence off), and saves `done`, so a volume tight because the retained source is
-  still on it admits the cleanup. The target it returns reports `FinishesCommittedSwap`,
+  still on it admits the cleanup. For the same reason the finish is asked for no free
+  replication slot, and for one free WAL sender while its slot stands (`Held.Slot`), since
+  dropping that slot dials one replication connection; once the slot is gone it is asked
+  for none. The target it returns reports `FinishesCommittedSwap`,
   and a `Runner` handed it refuses with `finish-admission-stale`, writing nothing, when the
   row it finds under its lock asks for more than that cleanup. A `cutover` row whose swap
   did not commit, or whose outcome that read cannot call yet, is measured as any other
@@ -159,8 +168,9 @@ implementation time):
   it. Measure the free disk right before the call: a target checked at plan time is a
   forecast, and the apply checks again. A resume whose own slot still stands is asked for no
   free replication slot, since it reopens the stream on that slot or, in a reconcile, drops it
-  before it creates the replacement. Do not rebuild that chain by hand. How to classify each
-  refusal of these checks is in
+  before it creates the replacement. A resume that only finishes a committed swap is asked
+  for no free slot either, and for one free WAL sender while its slot stands. Do not rebuild
+  that chain by hand. How to classify each refusal of these checks is in
   [refusal-classes.md](refusal-classes.md#copy-and-swap-refused-keyed-on-copyswaprefusalcause).
   A shape refusal is a `*preflight.UnsupportedCopySwapShapeError`; its `Cause` is the first
   shape cause and its `Causes` lists every one the table has, each with `Detail` and
@@ -523,7 +533,8 @@ the slot under the row (decoding target):
 | `*executor.LingeringHolderError` (`budget-lock-exceeded`, decoding target) | Before its capture ended, a live run waited outside the lock queue for the cutover's whole retry window, and a reader or writer held the source or the shadow for all of it. No lock was requested and nothing was swapped; the row is still in `verifying` and the slot stays under it. The error names the holder's backend, table, state, transaction age, and application name | Retry `Run` once the holder has finished: the run catches up, verifies, and cuts over. A table that always has a transaction open across the wait's two reads of `pg_locks`, 200 ms apart, never passes it, so quiesce or shorten those transactions before retrying |
 | `*executor.LockWaitError` (decoding target) | A cutover attempt's wait outside the lock queue ended on its own error, the caller's context ending or a read of `pg_locks` failing, before it requested the lock. That attempt did not run; earlier attempts may have run and rolled back. The error unwraps to the cause, so a cancel still matches `context.Canceled` | Handle the cause: a cancel is the caller's own stop, and a failed read is retried like any connection error, with `Run` resuming from the row |
 | `ErrCutoverRolledBack` / `ErrLockRetriesExhausted` | The swap did not commit; the source is still live and the row is in `cutover`. Exhausted retries come as a `*schemachange.LockRetriesExhaustedError` (`errors.As`) whose `Attempts` is how many the swap made — `CutoverOptions.LockAttempts`, `migrate.CopySwapOptions.CutoverLockAttempts` through `pkg/migrate` — and whose `Last` is the last attempt's failure, a `*executor.LingeringHolderError` when a reader or writer held the table through it | Retry `Run`: the row is answered by `InspectSwapped`, which sends the run back through verify and gate to a fresh swap attempt |
-| `ErrTableLockLost` (`shadow-lock-lost`) | The lock session dropped mid-run; whatever was in flight was cancelled with it | Retry `Run` once the database is reachable; the row says where to continue |
+| `ErrTableLockLost` (`shadow-lock-lost`) | The lock session dropped mid-run; whatever was in flight was cancelled with it | Retry `Run` once the database is reachable; the row says where to continue. A retry that finds another session holding the table is refused `table-lock-held` and changes nothing |
+| Another session holds the table lock mid-run (`shadow-lock-held-elsewhere`, `copy-lock-held-elsewhere`) | Another engine instance took the table while this run held it, so this run yields; whatever was in flight was cancelled, the source is untouched, and the row stays at its last save. The stop takes one of two shapes, depending on which guard notices first: a `refused` verdict with that cause, class `environmental`, and a nil error, when a working transaction notices (the copy, the cutover); or a `failed` verdict coded `invariant-violation` with an error matching `dbconn.ErrInvariantViolation`, when the verifier or the checkpoint store notices. Route both the same way: `refused` with either cause, or `failed` with `errors.Is(err, dbconn.ErrInvariantViolation)` | Do not retry automatically, whatever the class says: surface it to an operator. The operator finds the holder with `dbconn.LookupTableLockHolder` or from the `*dbconn.TableLockHeldError` a rerun returns (its `Holder` names the backend, `application_name`, and connect time), and reads the row with `pg-sprite status`. Then they let the other run finish, end it, or abandon it with `pg-sprite discard`, and run the statement again. A rerun while the holder lives is refused `table-lock-held` and changes nothing. A rerun once it has ended resumes from the row if the row is still this run's; if the other holder discarded it or finished the change (the row is gone or `done`), the rerun starts the change anew, so check `pg-sprite status` first. `TestCopyAndSwapRunThatLostItsLockResumesOnceTheOtherHolderEnds` (`pkg/migrate`) walks each shape |
 | An error wrapped `after the checkpoint in phase …` | The row saved; `AfterCheckpoint` returned an error after it | The row and the run are consistent; retry `Run` when the hook's cause is cleared. A hook that fails at the first save leaves the shadow, since the row records it. A hook that fails at the done save stopped nothing: `Run` returns the completed `Result` beside the error, with `Result.Checkpoint.Phase` in `PhaseDone`, and a retry would start a new change |
 | `context.Canceled` / `DeadlineExceeded` | The caller stopped the run; a cancelled copy saves what its committed chunks landed before returning. A caller that cancelled with a cause of its own (`context.WithCancelCause`) gets both: the error answers `errors.Is` for the cause and for `context.Canceled` | Retry `Run`; the copy continues from the saved watermark |
 | `*schemachange.CatchupWaitError` (decoding target) | The caller stopped the run while it waited for the stream to confirm past a marker — before the verification pass, or again after a resume — and the error carries what the capture was waiting on at that moment: `Marker`, `ShortOfMarker()` (the bytes the confirmed position trailed it, known even before the catch-up's first cycle), and `Status` with the confirmed position and the counts of changes the source had not yet made visible (`Invisible`), deferred behind an in-flight chunk or a batch a constraint refused (`Deferred`), or held until the stream passes a read the flush made (`Held`). `Err` is what ended the wait: the context's error, or whatever an injected `RunOptions.Sleep` returned. It still answers `errors.Is` for `context.Canceled` / `DeadlineExceeded` and for the caller's own cause, so routing is unchanged; the row keeps the phase it waited in, `catching_up`, or `verifying` for a row resumed there | One error is one snapshot: store `Status.Confirmed` from each stopped run and compare it with the next. A confirmed position that moved is a slow copy or a busy source, and `Run` again continues it; one that never moved while `Invisible` stayed above zero is a commit the source will not make visible — a writer waiting on `synchronous_standby_names` with no standby to confirm — and no retry drains it until the source does |
@@ -2067,14 +2078,17 @@ then the row. The slot and its publication, which `DROP TABLE` leaves publishing
 through `decode.DropSlotOfGoneTable` (or `decode.DropIdleSlotOfGoneTable` for a slot no row
 names), the only drops that take such a publication as the engine's; `decode.DropSlot`,
 `decode.DropIdleSlot`, and `Store.ReapOrphanSlots` refuse it, so a host removing such a run by
-hand calls `DiscardGone` rather than `DropSlot`. `WriteFence` is always false: the fence went
-with the table, so there is none to drop, and false does not mean one is left. The shadow is
-dropped as the role the row records as its owner, so the connected role must be a member of
-it, and the publication drop needs its ownership. The outcomes are `Discard`'s, plus the refusals
-the table's absence brings, in the table below; a host's `Cancel` that finds the table gone
-(`preflight.ErrTableNotFound` from `CheckPrivileges`) calls it instead of removing the run by
-hand, and `DiscardByName`, with `pg-sprite discard SCHEMA.TABLE` through it, makes that choice
-itself.
+hand calls `DiscardGone` rather than `DropSlot`. A host that calls `decode.DropSlot` or
+`decode.DropIdleSlot` itself can call `decode.CheckPublicationDroppable` first: it refuses
+the publication those drops would leave standing once the slot is gone, so the host can refuse
+before dropping anything. It judges as those two drops do, not as the gone-table drops.
+`WriteFence` is always false: the fence went with the table, so there is none to drop, and
+false does not mean one is left. The shadow is dropped as the role the row records as its
+owner, so the connected role must be a member of it, and the publication drop needs its
+ownership. The outcomes are `Discard`'s, plus the refusals the table's absence brings, in
+the table below; a host's `Cancel` that finds the table gone (`preflight.ErrTableNotFound`
+from `CheckPrivileges`) calls it instead of removing the run by hand, and `DiscardByName`,
+with `pg-sprite discard SCHEMA.TABLE` through it, makes that choice itself.
 
 A live row's slot is dropped with `decode.DropSlot`, which waits for a walsender holding it,
 bounded only by the context `Discard` is given, so a host's `Cancel` passes a deadline. The
@@ -2107,6 +2121,7 @@ back beside a `Discarded` that names what the call dropped before it.
 | `resume-row-terminal` | The row is `done`: the change completed. Nothing was dropped | Treat the change as applied; a `KeepOld` rollback window is the caller's own to end |
 | `resume-row-mismatch` | The row names a slot other than the table's derived name. Nothing was dropped | Operator: the row is not this table's run's; inspect it before deleting anything |
 | `resume-slot-foreign` | No row records the table's run, and a slot of its derived name is named by a live row of another table: two tables can derive the same name, and the slot is that table's run's. When that row already stands, the call refuses before dropping anything and `Discarded` names nothing; only a row saved between that reading and the slot's drop is met after the shadow and fence are gone, and `Discarded` then names them | Leave the slot; it is the other run's. Once that run ends, `Discard` again drops the slot if it is still there |
+| `resume-publication-foreign` | The publication of the slot's name, a live row's or one no row records, is in a shape the slot's drop would refuse, such as one the table's drop left publishing no table under a table made again under the name. Nothing was dropped; `RunOptions.Restart` refuses the same row the same way. A publication altered after the check is still met at the drop, after the shadow and the slot are gone, as an error wrapping `decode.ErrSlotDroppedPublicationLeft` | Operator: read the publication, drop it (`DROP PUBLICATION`) or alter it back to the run's table, and `Discard` again |
 | error wrapping `decode.ErrSlotActive` | No row records the table's derived slot and a process holds it, so the discard, which drops such a slot only as the reaper would, left it. When the catalog already shows the slot held, the call refuses before dropping anything and `Discarded` names nothing; only a holder that attaches between that reading and the drop is met after the shadow and fence are gone, and `Discarded` then names them. Match it with `errors.Is(err, decode.ErrSlotActive)`: it carries no refusal cause | Find the holder, end it, and call `Discard` again |
 | error wrapping `schemachange.ErrLockReleaseFailed` | The discard completed: everything `Discarded` names is dropped and nothing it found is left; only the release of the table lock afterwards failed. The server frees the lock when it ends the lock's session. A release that found the lock no longer held is not this error but a `dbconn.ErrInvariantViolation`, since the drops may have run without the lock's exclusion | Treat the discard as done; a `Run` or `Discard` that meets the lock before the server frees it is refused with `*dbconn.TableLockHeldError` and is retried |
 | error wrapping `preflight.ErrCopySwapProofMismatch` | A slot stands to be dropped and the shape, or the `GoneTable`, was proven without replication access. Nothing was dropped | Prove it with replication access and call again |
