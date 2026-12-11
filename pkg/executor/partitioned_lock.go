@@ -22,17 +22,22 @@ func runUnderParentLock(ctx context.Context, cfg dbconn.Config, pool *pgxpool.Po
 	return runUnderParentLockThen(ctx, cfg, pool, schema, table, purpose, body, nil)
 }
 
-// stopCleanup is what a run does, still under the table lock, after body
-// stopped with stopErr. callerCause is the cause the caller's context ended
-// with, nil while the caller is still waiting. Its result replaces stopErr.
-type stopCleanup func(cleanupCtx context.Context, stopErr, callerCause error) error
+// stopCleanup is what a run does after body stopped with stopErr, before the
+// table lock is released. callerCause is the cause the caller's context ended
+// with, nil while the caller is still waiting. lock is the run's table lock,
+// which may have been lost: a cleanup that changes the catalog first checks
+// lock.Err and proves the lock held inside its own transaction
+// (confirmLockInPoolDatabase), and changes nothing when it is not. Its result
+// replaces stopErr.
+type stopCleanup func(cleanupCtx context.Context, stopErr, callerCause error, lock *dbconn.TableLockSession) error
 
 // runUnderParentLockThen is runUnderParentLock with a cleanup for a body that
-// failed. When body returns an error and the lock is still held, onStop runs
-// under the lock on the context cleanupContext gives it: detached from the
-// caller's cancellation, ended when the lock is lost, and capped once the
-// caller has stopped. A lost lock voids the exclusion the cleanup would rely
-// on, so onStop never runs then. A nil onStop runs nothing.
+// failed. When body returns an error, onStop runs on the context
+// cleanupContext gives it: detached from the caller's cancellation, ended
+// when the lock is lost, and capped once the run was stopped by its caller
+// or from outside. A lost lock voids the exclusion a cleanup would rely on;
+// the context then has already ended, and onStop is expected to change
+// nothing and only name what it leaves. A nil onStop runs nothing.
 func runUnderParentLockThen(ctx context.Context, cfg dbconn.Config, pool *pgxpool.Pool, schema, table, purpose string,
 	body func(ctx context.Context) error, onStop stopCleanup) error {
 	// INV: LK-1 — the parent's advisory lock excludes a second run on the same
@@ -57,9 +62,10 @@ func runUnderParentLockThen(ctx context.Context, cfg dbconn.Config, pool *pgxpoo
 	lockedCtx, stop := lock.Bind(ctx)
 	err = body(lockedCtx)
 	stop()
-	if onStop != nil && err != nil && lock.Err() == nil {
-		cleanupCtx, release := cleanupContext(ctx, lock)
-		err = onStop(cleanupCtx, err, callerCause(ctx))
+	if onStop != nil && err != nil {
+		cause := callerCause(ctx)
+		cleanupCtx, release := cleanupContext(ctx, lock, cappedFromStart(err, cause))
+		err = onStop(cleanupCtx, err, cause, lock)
 		release()
 	}
 	// INV: LK-1 — a lock lost while the build ran voids what it did under the
@@ -84,22 +90,33 @@ func callerCause(ctx context.Context) error {
 	return context.Cause(ctx)
 }
 
-// errCleanupBudgetSpent ends a cleanup that ran sessionCleanupTimeout past the
-// caller's stop.
-var errCleanupBudgetSpent = errors.New("the cleanup after the caller's stop ran out of its budget")
+// cappedFromStart reports whether a cleanup after stopErr is capped from its
+// start: the caller's context has ended (callerCause), or the run was
+// cancelled from outside (ErrCancelledExternally), by Tracker.CancelBuild or
+// an operator's pg_cancel_backend. Either way someone has asked the run to
+// stop, and the cleanup must not keep it open past the cap.
+func cappedFromStart(stopErr, callerCause error) bool {
+	if callerCause != nil {
+		return true
+	}
+	return errors.Is(stopErr, ErrCancelledExternally)
+}
+
+// errCleanupBudgetSpent ends a cleanup that ran sessionCleanupTimeout past a
+// stop by the caller or from outside.
+var errCleanupBudgetSpent = errors.New("the cleanup after the stop ran out of its budget")
 
 // cleanupContext is the context a run's cleanup after a failed body runs on.
 // The caller's ctx may have ended, or may end while the cleanup runs, and a
 // cleanup cut short by it leaves the very indexes it exists to remove, so the
 // context is detached from the caller's cancellation (context.WithoutCancel)
 // and bound to the table lock instead, ending with it. It is capped at
-// sessionCleanupTimeout, counted from the later of the caller's stop and the
-// cleanup's start: a cleanup that starts after the caller stopped gets the
-// whole cap, and one the caller stops midway gets the cap from then on. A
-// cleanup the caller never stops keeps the bounds its own statements carry,
-// as before. The cap is on the whole cleanup, however many statements it
-// runs, and each statement's lock waits stay under the session's
-// lock_timeout inside it.
+// sessionCleanupTimeout. With capNow, the stop was the caller's or came from
+// outside, and the cap counts from the cleanup's start. Otherwise it counts
+// from the caller's stop, if the caller stops while the cleanup runs; a
+// cleanup nobody stops keeps the bounds its own statements carry, as before.
+// The cap is on the whole cleanup, however many statements it runs, and each
+// statement's lock waits stay under the session's lock_timeout inside it.
 //
 // sessionCleanupTimeout is the budget every other cleanup after a stop
 // already takes (a step's rollback, the lock's release), and it is longer
@@ -110,18 +127,20 @@ var errCleanupBudgetSpent = errors.New("the cleanup after the caller's stop ran 
 // one transaction the cap can interrupt.
 //
 // The release function ends the context and waits for its watcher.
-func cleanupContext(ctx context.Context, lock *dbconn.TableLockSession) (context.Context, func()) {
+func cleanupContext(ctx context.Context, lock *dbconn.TableLockSession, capNow bool) (context.Context, func()) {
 	detached, cancel := context.WithCancelCause(context.WithoutCancel(ctx))
 	var watcher sync.WaitGroup
 	watcher.Go(func() {
-		select {
-		case <-ctx.Done():
-		case <-detached.Done():
-			return
+		if !capNow {
+			select {
+			case <-ctx.Done():
+			case <-detached.Done():
+				return
+			}
 		}
-		// INV: LK-2 — a cleanup after the caller's stop is bounded by its
-		// own cap, in caller-owned mode too, where the caller's context was
-		// the only bound.
+		// INV: LK-2 — a cleanup after a stop by the caller or from outside
+		// is bounded by its own cap, in caller-owned mode too, where the
+		// caller's context was the only bound.
 		timer := time.NewTimer(sessionCleanupTimeout)
 		defer timer.Stop()
 		select {
@@ -157,10 +176,13 @@ func lockLostError(lost, stepErr error) error {
 // holding the build's table lock holds it in the database the pool is
 // connected to. The lock is taken on a session dialed from cfg and every step
 // runs on the pool, so a cfg and a pool that reach different databases would
-// give the build no exclusion while both looked healthy.
-func confirmLockInPoolDatabase(ctx context.Context, pool *pgxpool.Pool, lock *dbconn.TableLockSession, schema, table string) error {
+// give the build no exclusion while both looked healthy. q is the pool, or a
+// transaction on it: a cleanup that drops after a stop runs the same proof in
+// its own transaction, so the lock is proven held by the lock's own session
+// when the drop runs, not only at the last keepalive.
+func confirmLockInPoolDatabase(ctx context.Context, q dbconn.AdvisoryLockHolder, lock *dbconn.TableLockSession, schema, table string) error {
 	name := qualifiedName(schema, table)
-	holder, found, err := dbconn.LookupTableLockHolder(ctx, pool, schema, table)
+	holder, found, err := dbconn.LookupTableLockHolder(ctx, q, schema, table)
 	if err != nil {
 		return fmt.Errorf("confirm the table lock for %s from the pool: %w", name, err)
 	}

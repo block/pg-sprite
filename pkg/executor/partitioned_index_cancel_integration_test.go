@@ -72,6 +72,20 @@ func holdSnapshot(t *testing.T, f partitionedFixture, query string) func() {
 // error.
 func stopWhen(t *testing.T, f partitionedFixture, pool *pgxpool.Pool, stmt string, ready func() bool, afterCancel func()) (time.Duration, error) {
 	t.Helper()
+	return runAndStop(t, func(ctx context.Context) error {
+		_, err := executor.BuildPartitionedIndex(ctx, f.cfg, pool, mustPreflight(t, pool, f.schema, "pt150"), stmt, buildBudget)
+		return err
+	}, ready, func(cancel context.CancelFunc) {
+		cancel()
+		afterCancel()
+	})
+}
+
+// runAndStop runs build until ready reports true, then runs stop, which is
+// handed the cancel of build's context, and returns how long build took to
+// return after stop began, and build's error.
+func runAndStop(t *testing.T, build func(ctx context.Context) error, ready func() bool, stop func(cancel context.CancelFunc)) (time.Duration, error) {
+	t.Helper()
 	ctx, cancel := context.WithCancel(t.Context())
 	t.Cleanup(cancel)
 	var (
@@ -81,7 +95,7 @@ func stopWhen(t *testing.T, f partitionedFixture, pool *pgxpool.Pool, stmt strin
 	)
 	wg.Go(func() {
 		defer close(done)
-		_, buildErr = executor.BuildPartitionedIndex(ctx, f.cfg, pool, mustPreflight(t, pool, f.schema, "pt150"), stmt, buildBudget)
+		buildErr = build(ctx)
 	})
 	require.Eventually(t, func() bool {
 		select {
@@ -97,25 +111,31 @@ func stopWhen(t *testing.T, f partitionedFixture, pool *pgxpool.Pool, stmt strin
 		require.FailNow(t, "the build returned before the test stopped it", "%v", buildErr)
 	default:
 	}
-	cancelled := time.Now()
-	cancel()
-	afterCancel()
+	stopped := time.Now()
+	stop(cancel)
 	wg.Wait()
-	return time.Since(cancelled), buildErr
+	return time.Since(stopped), buildErr
 }
 
 // cancelMidBuild stops the pt150 unique build through pool while the build
 // of partition's index waits for the held snapshot.
 func cancelMidBuild(t *testing.T, f partitionedFixture, pool *pgxpool.Pool, partition string) (time.Duration, error) {
 	t.Helper()
+	return stopWhen(t, f, pool, pt150UniqueIndex(f.schema), f.buildWaitsForSnapshots(t, partition), func() {})
+}
+
+// buildWaitsForSnapshots reports, each time it is called, whether the
+// concurrent build of partition's index is in its wait for older snapshots.
+func (f partitionedFixture) buildWaitsForSnapshots(t *testing.T, partition string) func() bool {
+	t.Helper()
 	partitionOID := f.tableOID(t, partition)
-	return stopWhen(t, f, pool, pt150UniqueIndex(f.schema), func() bool {
+	return func() bool {
 		var waiting bool
 		require.NoError(t, f.pool.QueryRow(t.Context(), `
 			SELECT EXISTS (SELECT 1 FROM pg_stat_progress_create_index
 			                WHERE relid = $1 AND phase = 'waiting for old snapshots')`, partitionOID).Scan(&waiting))
 		return waiting
-	}, func() {})
+	}
 }
 
 // requireCancelled asserts err is a caller's cancel of the partitioned

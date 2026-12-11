@@ -340,6 +340,12 @@ cleanup could not remove (its lock was not granted within the cap, or its proof 
 is named in the error with the plain `DROP INDEX` that removes it
 (`PartitionedIndexCancelError.Remaining`): finish or roll it back as above
 ([design](partitioned-index-build-design.md#a-unique-build-its-caller-stops)).
+A build cancelled from outside (`cancelled-externally`: `Tracker.CancelBuild`, or
+`pg_cancel_backend` on one of its backends) leaves and removes the same, within
+`sessionCleanupTimeout` of the cleanup's start, once it has proven in the drop's own
+transaction that its table lock is still held by its lock session; when it cannot prove
+that, it drops nothing and names each index the same way
+([design](partitioned-index-build-design.md#a-unique-build-cancelled-from-outside)).
 
 Rolling back leaves two kinds of partition index behind, since neither is attached to the
 parent's: a partition index the killed build had built under its derived name but not yet

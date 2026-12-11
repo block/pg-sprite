@@ -20,6 +20,8 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+
+	"github.com/block/pg-sprite/pkg/dbconn"
 )
 
 // ErrPartitionedIndexUnwindUnproven is returned, inside a
@@ -91,7 +93,7 @@ type failedLeafBuild struct {
 // the leaf build the flow recorded. Then it removes what the build made and
 // returns the *PartitionedIndexUnwindError that says what was removed and
 // what remains. Every other stop keeps its prefix for a rerun to resume.
-func (f *partitionedIndexFlow) unwindUniqueDataFault(ctx context.Context, err error) error {
+func (f *partitionedIndexFlow) unwindUniqueDataFault(ctx context.Context, err error, lock *dbconn.TableLockSession) error {
 	fault := f.uniqueDataFault(err)
 	if fault == nil {
 		return err
@@ -101,7 +103,7 @@ func (f *partitionedIndexFlow) unwindUniqueDataFault(ctx context.Context, err er
 
 	roots := append([]relationFacts{f.parent}, f.openSubIndexes...)
 	var rootsErr error
-	out.Removed, out.Remaining, rootsErr = f.unwindRoots(ctx, roots, unwindWithAttached)
+	out.Removed, out.Remaining, rootsErr = f.unwindRoots(ctx, roots, unwindWithAttached, lock)
 	if rootsErr != nil {
 		unwindErrs = append(unwindErrs, rootsErr)
 	}
@@ -151,9 +153,9 @@ const (
 // remaining, with why any remain. What the transaction removed is read back
 // rather than inferred from its error, so a COMMIT whose outcome is unknown
 // names only what is still there.
-func (f *partitionedIndexFlow) unwindRoots(ctx context.Context, roots []relationFacts, scope unwindScope) (removed, remaining []string, err error) {
+func (f *partitionedIndexFlow) unwindRoots(ctx context.Context, roots []relationFacts, scope unwindScope, lock *dbconn.TableLockSession) (removed, remaining []string, err error) {
 	var errs []error
-	if removeErr := f.removeUnwindRoots(ctx, roots, scope); removeErr != nil {
+	if removeErr := f.removeUnwindRoots(ctx, roots, scope, lock); removeErr != nil {
 		errs = append(errs, removeErr)
 	}
 	present, readErr := f.presentRoots(ctx, roots)
@@ -185,7 +187,7 @@ func (f *partitionedIndexFlow) unwindRoots(ctx context.Context, roots []relation
 // Under unwindUnattachedOnly a root with an index attached under it is left
 // in place, and the returned error says so, while the other roots are still
 // dropped in the same transaction.
-func (f *partitionedIndexFlow) removeUnwindRoots(ctx context.Context, roots []relationFacts, scope unwindScope) error {
+func (f *partitionedIndexFlow) removeUnwindRoots(ctx context.Context, roots []relationFacts, scope unwindScope, lock *dbconn.TableLockSession) error {
 	table := qualifiedName(f.target.schema, f.target.table)
 	var kept []error
 	err := f.tx.run(ctx, "remove the indexes of the stopped unique build on "+table, catalogReadPath(), true, func(ctx context.Context, tx pgx.Tx) error {
@@ -206,6 +208,17 @@ func (f *partitionedIndexFlow) removeUnwindRoots(ctx context.Context, roots []re
 		if !found || current.oid != f.target.tableOID || current.relkind != "p" {
 			return fmt.Errorf("%w: %s is no longer the partitioned table %d the build resolved",
 				ErrPartitionedIndexUnwindUnproven, table, f.target.tableOID)
+		}
+		// INV: LK-1 — the lock session's keepalive reports a loss only
+		// some time after it, so a drop that relies on the exclusion proves
+		// it here, in its own transaction, under the tree's lock: the
+		// table's advisory lock is held, in this database, by the lock's
+		// own session. A nil lock is the online attach's index step, which
+		// runs inside the attach's own lock and is not proven here.
+		if lock != nil {
+			if err := confirmLockInPoolDatabase(ctx, tx, lock, f.req.schema, f.req.table); err != nil {
+				return fmt.Errorf("prove the table lock before dropping the indexes of %s: %w", table, err)
+			}
 		}
 		var expectGone []uint32
 		for _, root := range roots {
