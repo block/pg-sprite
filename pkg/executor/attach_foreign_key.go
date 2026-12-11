@@ -44,9 +44,10 @@ type parentForeignKey struct {
 // parent, validated, and returns what it did for each, in the parent foreign
 // keys' OID order. Before anything is added it refuses, typed, a parent with
 // any foreign key the step cannot give the table: two of one definition (the
-// attach adopts the table's foreign key for one of them only), and one whose
-// referenced table is partitioned or no longer the one the parent's foreign
-// key references.
+// attach adopts the table's foreign key for one of them only), one whose
+// referenced table is partitioned when the table to attach is itself
+// partitioned, and one whose referenced table is no longer the one the
+// parent's foreign key references.
 // Each foreign key is then the leaf step's work, which reads and decides
 // every call, so a rerun resumes, and refuses, typed, a derived name held by
 // another constraint, two foreign keys of the definition on the table, and
@@ -103,7 +104,7 @@ func ensureAttachForeignKeys(ctx context.Context, pool *pgxpool.Pool, parentOID 
 	}
 	refs := make([]fkReference, len(enforced))
 	for i, pfk := range enforced {
-		if refs[i], err = resolveParentFKReference(ctx, tx, pfk); err != nil {
+		if refs[i], err = resolveParentFKReference(ctx, tx, pfk, table); err != nil {
 			return nil, fmt.Errorf("give %s the foreign key %s: %w", table.qualified(), pfk.spec.name, err)
 		}
 	}
@@ -188,15 +189,24 @@ func sameParentFKDefinition(a, b catalogFK) bool {
 }
 
 // resolveParentFKReference resolves the referenced table of the parent's
-// foreign key by name, as the leaf step renders and proves it, and refuses
-// a partitioned one.
-func resolveParentFKReference(ctx context.Context, tx briefTx, pfk parentForeignKey) (fkReference, error) {
+// foreign key by name, as the leaf step renders and proves it. A partitioned
+// referenced table is taken for a plain table, which the leaf step gives
+// the foreign key, and refused for a partitioned one, whose step may be the
+// partitioned foreign key build (resolveFKReference).
+func resolveParentFKReference(ctx context.Context, tx briefTx, pfk parentForeignKey, table partitionNode) (fkReference, error) {
 	var ref fkReference
 	err := tx.read(ctx, "resolve the table the foreign key "+pfk.spec.name+" references", func(ctx context.Context, q querier) error {
 		var err error
-		ref, err = resolveFKReference(ctx, q, pfk.spec)
+		ref, err = resolveFKReference(ctx, q, pfk.spec, table.relkind == "r")
 		return err
 	})
+	if errors.Is(err, ErrPartitionedForeignKeyReferencedTable) && table.relkind != "r" {
+		// The same key is given to a plain table to attach, so the cause is
+		// the table to attach being partitioned, not the referenced table.
+		return fkReference{}, fmt.Errorf("give %s the foreign key %s: the table to attach is itself partitioned "+
+			"and is given a foreign key only to a plain table; attach a plain table, or run the blocking "+
+			"ATTACH PARTITION as submitted: %w", qualifiedName(table.schema, table.name), pfk.spec.name, err)
+	}
 	if err != nil {
 		return fkReference{}, err
 	}

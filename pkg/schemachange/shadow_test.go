@@ -6,6 +6,8 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/block/pg-sprite/pkg/checkpoint"
+	"github.com/block/pg-sprite/pkg/dbconn"
 	"github.com/block/pg-sprite/pkg/preflight"
 	"github.com/block/pg-sprite/pkg/statement"
 )
@@ -24,10 +26,32 @@ func TestCheckProofRefusesTheZeroProof(t *testing.T) {
 // one millisecond is the smallest value that encodes.
 func TestOptionsValidateRefusesTimeoutsBelowOneMillisecond(t *testing.T) {
 	require.NoError(t, Options{}.validate())
-	require.NoError(t, Options{LockTimeout: time.Millisecond, StatementTimeout: time.Millisecond}.validate())
+	require.NoError(t, Options{LockTimeout: time.Millisecond, StatementTimeout: 2 * time.Millisecond}.validate())
 	require.ErrorIs(t, Options{LockTimeout: time.Microsecond}.validate(), ErrInvalidOptions)
 	require.ErrorIs(t, Options{StatementTimeout: 999 * time.Microsecond}.validate(), ErrInvalidOptions)
 	require.ErrorIs(t, Options{StatementTimeout: -time.Second}.validate(), ErrInvalidOptions)
+}
+
+// A lock timeout that is not shorter than the statement timeout never
+// ends as a lock wait: the statement timeout cuts the wait off first, so a
+// host that sets one would read a lock wait as a statement that ran too
+// long. It is refused against the statement timeout the options run under,
+// the default included, so a library host gets the guard the CLI's
+// --lock-timeout has. An unset lock timeout takes the default and is not
+// compared.
+func TestOptionsValidateRefusesALockTimeoutNotShorterThanTheStatementTimeout(t *testing.T) {
+	require.NoError(t, Options{LockTimeout: dbconn.DefaultStatementTimeout - time.Millisecond}.validate())
+	require.ErrorIs(t, Options{LockTimeout: dbconn.DefaultStatementTimeout}.validate(), ErrInvalidOptions,
+		"a lock timeout equal to the default statement timeout")
+	require.ErrorIs(t, Options{LockTimeout: 45 * time.Second}.validate(), ErrInvalidOptions,
+		"a lock timeout past the default statement timeout")
+	require.ErrorIs(t, Options{LockTimeout: 2 * time.Second, StatementTimeout: 2 * time.Second}.validate(), ErrInvalidOptions,
+		"a lock timeout equal to the statement timeout set beside it")
+	require.NoError(t, Options{StatementTimeout: time.Second}.validate(),
+		"an unset lock timeout is not compared")
+
+	_, err := NewRunner(dbconn.Config{}, &checkpoint.Store{}, RunOptions{Shadow: Options{LockTimeout: 45 * time.Second}})
+	require.ErrorIs(t, err, ErrInvalidOptions, "NewRunner refuses it before any discard or run")
 }
 
 // The ST-7 re-proof holds the retargeted text to two facts independently of

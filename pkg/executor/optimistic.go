@@ -98,6 +98,13 @@ func (e *BudgetError) Error() string {
 // Unwrap exposes the server error behind the budget verdict.
 func (e *BudgetError) Unwrap() error { return e.cause }
 
+// NewBudgetError builds the BudgetError a step outside this package
+// returns when a budget ran out, with the server's error behind the
+// verdict reachable through Unwrap, as the steps in this package build it.
+func NewBudgetError(c BudgetCause, budget time.Duration, attempts int, cause error) *BudgetError {
+	return &BudgetError{Cause: c, Budget: budget, Attempts: attempts, cause: cause}
+}
+
 // RetryPolicy bounds retries after lock_timeout expires. Backoff doubles
 // after each failed attempt and is capped at MaxBackoff.
 type RetryPolicy struct {
