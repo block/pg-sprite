@@ -27,7 +27,10 @@ import (
 // a multi-column range expanded into the server's OR arms rather than a row
 // comparison, which the implication proof does not understand, and the key's
 // own operator-class operators with every value cast to the key's type, or
-// for a domain to its base type.
+// for a domain to its base type. The server's comparisons carry the key's
+// collation, which is the column's own unless the key names another with
+// an explicit COLLATE; then each comparison names it too, and the IS NOT
+// NULL terms, which take no collation, stay on the bare key.
 
 // errAttachBoundUnprovable is returned for a bound or partition key the
 // derivation cannot turn into a CHECK the server would accept as proof. The
@@ -50,6 +53,10 @@ type attachKeyColumn struct {
 	keyTypeSQL string
 	// collatable is whether the key's type has a collation.
 	collatable bool
+	// collate is the COLLATE clause, with a leading space, that a key with
+	// an explicit COLLATE compares under, such as ` COLLATE "pg_catalog"."C"`,
+	// and empty for a key that compares under its column's own collation.
+	collate string
 	// relabeled is whether the key's type may differ from its operator
 	// class's input type, as varchar's does from text's: true for such a
 	// column, and for every expression, whose own type is not read.
@@ -260,7 +267,7 @@ func listBoundCheck(key attachKey, bound attachBound) (string, string, error) {
 	}
 	var in string
 	if len(literals) > 0 {
-		in = c.expr + " " + c.eq + " ANY (ARRAY[" + strings.Join(literals, ", ") + "])"
+		in = c.expr + c.collate + " " + c.eq + " ANY (ARRAY[" + strings.Join(literals, ", ") + "])"
 	}
 	switch {
 	case hasNull && in == "":
@@ -308,7 +315,7 @@ func notNullTerms(columns []attachKeyColumn) []string {
 }
 
 func comparison(c attachKeyColumn, operator string, v boundValue) string {
-	return c.expr + " " + operator + " " + v.literal
+	return c.expr + c.collate + " " + operator + " " + v.literal
 }
 
 func conjunction(args []string) string {

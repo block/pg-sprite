@@ -146,6 +146,34 @@ func TestAttachBoundCheckList(t *testing.T) {
 	assert.Equal(t, `NOT ("region" IS NULL)`, exclusion)
 }
 
+// A key with an explicit COLLATE "C" compares under it: each comparison
+// names the collation, as the server's partition constraint carries it,
+// and the IS NOT NULL term, which takes none, stays on the bare column.
+func TestAttachBoundCheckNamesTheKeysCollation(t *testing.T) {
+	c := btreeColumn(`"name"`, "text")
+	c.collate = ` COLLATE "pg_catalog"."C"`
+	key := attachKey{strategy: statement.PartitionByRange, columns: []attachKeyColumn{c}}
+	check, exclusion, err := attachBoundCheck(key, attachBound{
+		strategy: statement.PartitionByRange,
+		lower:    []boundValue{value(`CAST('a' AS text)`)},
+		upper:    []boundValue{value(`CAST('m' AS text)`)},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, `"name" IS NOT NULL`+
+		` AND "name" COLLATE "pg_catalog"."C" OPERATOR("pg_catalog".>=) CAST('a' AS text)`+
+		` AND "name" COLLATE "pg_catalog"."C" OPERATOR("pg_catalog".<) CAST('m' AS text)`, check)
+	assert.Equal(t, "NOT ("+check+")", exclusion)
+
+	key.strategy = statement.PartitionByList
+	check, exclusion, err = attachBoundCheck(key, attachBound{
+		strategy: statement.PartitionByList,
+		list:     []boundValue{value(`CAST('a' AS text)`)},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, `"name" IS NOT NULL AND "name" COLLATE "pg_catalog"."C" OPERATOR("pg_catalog".=) ANY (ARRAY[CAST('a' AS text)])`, check)
+	assert.Equal(t, `NOT ("name" COLLATE "pg_catalog"."C" OPERATOR("pg_catalog".=) ANY (ARRAY[CAST('a' AS text)]))`, exclusion)
+}
+
 // FOR VALUES WITH (MODULUS 4, REMAINDER 1): the server's own hash test over
 // the parent and every key column; a hash parent has no DEFAULT partition.
 func TestAttachBoundCheckHash(t *testing.T) {
