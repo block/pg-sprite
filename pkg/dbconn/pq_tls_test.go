@@ -89,6 +89,7 @@ func TestRequirePQTLSHandshake(t *testing.T) {
 	state, err = handshake(t, optional.ConnConfig.TLSConfig, classical)
 	require.NoError(t, err)
 	assert.Equal(t, tls.X25519, state.CurveID)
+	assert.True(t, state.HelloRetryRequest, "the default client sends no X25519 share, so the classical server asks for one")
 }
 
 // TestRequirePQTLSChecksTheNegotiatedGroup proves the post-handshake check
@@ -226,18 +227,23 @@ func loopbackPair(t *testing.T) (client, server net.Conn) {
 	defer func() {
 		assert.NoError(t, ln.Close())
 	}()
-	accepted := make(chan net.Conn, 1)
+	// The accept's outcome is sent back and judged here, so no testing.T
+	// method runs from a goroutine that can outlive the test.
+	type acceptResult struct {
+		conn net.Conn
+		err  error
+	}
+	accepted := make(chan acceptResult, 1)
 	go func() {
 		conn, err := ln.Accept()
-		assert.NoError(t, err)
-		accepted <- conn
+		accepted <- acceptResult{conn, err}
 	}()
 	var d net.Dialer
 	client, err = d.DialContext(t.Context(), "tcp", ln.Addr().String())
 	require.NoError(t, err)
-	server = <-accepted
-	require.NotNil(t, server)
-	return client, server
+	a := <-accepted
+	require.NoError(t, a.err)
+	return client, a.conn
 }
 
 // selfSignedLocalhost writes a self-signed CA certificate for localhost to a
