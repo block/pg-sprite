@@ -130,3 +130,92 @@ func TestMigrateRunsAQualifiedAddColumnWithALineComment(t *testing.T) {
 		 WHERE table_schema = $1 AND table_name = 't' AND column_name = 'note'`, schema).Scan(&typ))
 	assert.Equal(t, "text", typ)
 }
+
+// A refused commented statement says its comments were removed, in the dry
+// run and the apply alike: a plain CREATE INDEX, which the gate refuses
+// before any connection, and a DROP COLUMN without --allow-destructive,
+// which the dry run refuses on admission and the apply inside the run.
+// Automation reading a refusal is the reader that most needs to know the
+// text it shows was not the text submitted.
+func TestMigrateRefusalsOfACommentedStatementSayTheCommentsWereRemoved(t *testing.T) {
+	url := testutil.StartPostgres(t)
+	pool, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: url})
+	require.NoError(t, err)
+	defer pool.Close()
+	schema := testutil.NewSchema(t, pool)
+	_, err = pool.Exec(t.Context(), fmt.Sprintf(`
+		CREATE TABLE %s.t (
+			id bigint PRIMARY KEY,
+			a  int
+		)`, schema))
+	require.NoError(t, err)
+
+	refusals := map[string]string{
+		"a blocking index build the gate refuses": fmt.Sprintf(`CREATE INDEX ON %s.t (a) -- for the report`, schema),
+		"a destructive change without its acknowledgement": fmt.Sprintf(`ALTER TABLE %s.t
+    -- no reader is left
+    DROP COLUMN a`, schema),
+	}
+	for name, alter := range refusals {
+		t.Run(name, func(t *testing.T) {
+			dryRun, applied := admissionRefusalVerdicts(t, url, alter)
+			assert.True(t, dryRun.CommentsRemoved)
+			assert.True(t, applied.CommentsRemoved)
+		})
+	}
+}
+
+// The dry run of the proven drop of an unfinished partitioned index build's
+// leftover, a plan the library builds, says the statement's comments were
+// removed, as the run's verdict does.
+func TestMigrateDryRunOfACommentedUnfinishedPartitionedIndexDropSaysTheCommentsWereRemoved(t *testing.T) {
+	url, _, schema := seedUnfinishedUniqueBuild(t)
+	drop := fmt.Sprintf(`DROP INDEX %s.events_region_ref_key -- the build was killed`, schema)
+
+	dry := newMigrateCmd(url, drop)
+	dry.AllowDestructive = schema + ".events"
+	report := dryRunPlanOf(t, dry)
+	assert.Equal(t, router.DispositionExecute, report.Disposition)
+	assert.True(t, report.CommentsRemoved)
+}
+
+// A commented CREATE TABLE ... PARTITION OF beside a DEFAULT partition says
+// its comments were removed on every outcome of its dry run: the refusal
+// without --accept-default-write-window, which equals the apply's, and the
+// plan with it.
+func TestMigrateCommentedPartitionCreateSaysTheCommentsWereRemoved(t *testing.T) {
+	url := testutil.StartPostgres(t)
+	pool, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: url})
+	require.NoError(t, err)
+	t.Cleanup(pool.Close)
+	schema := testutil.NewSchema(t, pool)
+	_, err = pool.Exec(t.Context(), fmt.Sprintf(`
+		CREATE TABLE %[1]s.orders (
+		    id  bigint NOT NULL,
+		    day date NOT NULL,
+		    PRIMARY KEY (id, day)
+		) PARTITION BY RANGE (day);
+		CREATE TABLE %[1]s.orders_default PARTITION OF %[1]s.orders DEFAULT`, schema))
+	require.NoError(t, err)
+	parent := schema + ".orders"
+	create := fmt.Sprintf(`CREATE TABLE %[1]s.orders_2027
+	    PARTITION OF %[1]s.orders
+	    -- next year's orders
+	    FOR VALUES FROM ('2027-01-01') TO ('2028-01-01')`, schema)
+
+	dry := newMigrateCmd(url, create)
+	dry.DryRun = true
+	forecast, err := runMigrate(t, dry)
+	require.ErrorIs(t, err, verdict.ErrRefused)
+	assert.Equal(t, verdict.CauseDefaultWriteWindow, forecast.Cause)
+	assert.True(t, forecast.CommentsRemoved)
+	applied, err := runMigrate(t, newMigrateCmd(url, create))
+	require.ErrorIs(t, err, verdict.ErrRefused)
+	assert.Equal(t, applied, forecast, "the dry run reports the refusal the apply reports")
+
+	accepting := newMigrateCmd(url, create)
+	accepting.AcceptDefaultWriteWindow = parent
+	report := dryRunPlanOf(t, accepting)
+	assert.Equal(t, router.DispositionExecute, report.Disposition)
+	assert.True(t, report.CommentsRemoved)
+}

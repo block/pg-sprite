@@ -11,7 +11,6 @@ import (
 	"github.com/block/pg-sprite/pkg/planner"
 	"github.com/block/pg-sprite/pkg/router"
 	"github.com/block/pg-sprite/pkg/statement"
-	"github.com/block/pg-sprite/pkg/verdict"
 )
 
 // runCreatePartitionDryRun is the dry run of a CREATE TABLE ... PARTITION
@@ -60,7 +59,6 @@ func (c *MigrateCmd) runCreatePartitionDryRun(ctx context.Context, out io.Writer
 		"route", string(classified.Route), "disposition", string(routed.Disposition))
 
 	report := plan.NewReport(plan.SourceAlter)
-	report.CommentsRemoved = st.CommentsRemoved()
 	report.Schema = facts.Schema
 	report.Table = facts.Table
 	report.TableExists = facts.TableExists
@@ -86,7 +84,7 @@ func (c *MigrateCmd) runCreatePartitionDryRun(ctx context.Context, out io.Writer
 			return err
 		}
 		if refused {
-			return c.emit(out, v)
+			return c.emitAlter(out, st, v)
 		}
 		if err := plan.RouteOnlineCreatePartition(&report); err != nil {
 			return err
@@ -96,16 +94,5 @@ func (c *MigrateCmd) runCreatePartitionDryRun(ctx context.Context, out io.Writer
 		}
 	}
 	report.Fingerprint = report.ComputeFingerprint()
-
-	if c.JSON {
-		if err := writeJSON(out, report); err != nil {
-			return err
-		}
-	} else if err := writeDryRunTextWithCopySwapFlags(out, c.palette(out), report, c.copySwapFlags()); err != nil {
-		return err
-	}
-	if report.Disposition != router.DispositionExecute || tableMissing(report) {
-		return verdict.ErrRefused
-	}
-	return nil
+	return c.writeDryRunReport(out, st, report)
 }

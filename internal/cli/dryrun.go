@@ -90,8 +90,7 @@ func (c *MigrateCmd) runDryRun(ctx context.Context, out io.Writer) error {
 		if refused {
 			return c.emitAlter(out, st, v)
 		}
-		report.CommentsRemoved = st.CommentsRemoved()
-		return c.writeDryRunReport(out, report)
+		return c.writeDryRunReport(out, st, report)
 	}
 
 	opts := c.options(logger)
@@ -186,7 +185,6 @@ func (c *MigrateCmd) runDryRun(ctx context.Context, out io.Writer) error {
 	}
 
 	report := plan.NewReport(plan.SourceAlter)
-	report.CommentsRemoved = st.CommentsRemoved()
 	report.Schema = facts.Schema
 	report.Table = facts.Table
 	report.TableExists = facts.TableExists
@@ -356,12 +354,15 @@ func (c *MigrateCmd) runDryRun(ctx context.Context, out io.Writer) error {
 		}
 	}
 	report.Fingerprint = report.ComputeFingerprint()
-	return c.writeDryRunReport(out, report)
+	return c.writeDryRunReport(out, st, report)
 }
 
-// writeDryRunReport prints the dry run's plan report, as JSON or text, and
-// returns the refusal sentinel for a plan the run would not execute.
-func (c *MigrateCmd) writeDryRunReport(out io.Writer, report plan.Report) error {
+// writeDryRunReport prints the dry run's plan report for st, as JSON or
+// text, and returns the refusal sentinel for a plan the run would not
+// execute. The report says whether st's comments were removed before it was
+// planned, as every --alter verdict does through emitAlter.
+func (c *MigrateCmd) writeDryRunReport(out io.Writer, st statement.Statement, report plan.Report) error {
+	report.CommentsRemoved = st.CommentsRemoved()
 	if c.JSON {
 		if err := writeJSON(out, report); err != nil {
 			return err

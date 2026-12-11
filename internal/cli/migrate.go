@@ -182,11 +182,10 @@ func (c *MigrateCmd) retryPolicy() executor.RetryPolicy {
 }
 
 // emitAlter is emit for a verdict the --alter front door reaches without
-// migrate.Run, which marks its own: the verdict says whether st's comments
-// were removed before it was gated and planned.
+// migrate.Run, which discloses its own: the verdict says whether st's
+// comments were removed before it was gated and planned.
 func (c *MigrateCmd) emitAlter(out io.Writer, st statement.Statement, v verdict.Verdict) error {
-	v.CommentsRemoved = st.CommentsRemoved()
-	return c.emit(out, v)
+	return c.emit(out, migrate.DiscloseCommentsRemoved(st, v))
 }
 
 // emit prints the verdict in the selected format and returns the sentinel

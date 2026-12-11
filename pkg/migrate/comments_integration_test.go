@@ -48,6 +48,8 @@ func TestRunAddsAColumnFromACommentedStatement(t *testing.T) {
 	assert.Equal(t, verdict.OutcomeExecuted, v.Outcome)
 	assert.True(t, v.CommentsRemoved)
 	assert.Equal(t, schema+".t", v.Table)
-	assert.NotContains(t, v.Statement, "why the note exists")
+	// The executed verdict names the statement as submitted, with neither
+	// the comment nor the spaces that took its place.
+	assert.Equal(t, "ALTER TABLE "+schema+".t ADD COLUMN note text", v.Statement)
 	assert.True(t, columnExists(t, pool, schema, "t", "note"))
 }

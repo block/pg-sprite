@@ -910,12 +910,13 @@ type Verdict struct {
 	// CommentsRemoved reports that the submitted statement's comments were
 	// removed before it was planned (statement.ParseOneRemovingComments):
 	// each comment was blanked to spaces, Statement carries the statement
-	// without them, and it was gated, planned, and run exactly as it would
-	// have been had it been submitted without them. It is set on every
-	// verdict migrate --alter (and migrate.Run, for a statement parsed that
-	// way) ends in for a commented statement, so automation can tell that
-	// the text that ran is not the text submitted. False for every other
-	// verdict.
+	// as submitted with each comment closed up to one space (or, where the
+	// engine reprinted it, its deparsed form), and it was gated, planned,
+	// and run exactly as it would have been had it been submitted without
+	// them. It is set on every verdict migrate --alter (and migrate.Run,
+	// for a statement parsed that way) ends in for a commented statement,
+	// so automation can tell that the text that ran is not the text
+	// submitted. False for every other verdict.
 	CommentsRemoved bool `json:"comments_removed,omitempty"`
 	// BlockingPassthrough marks execution of an operator-accepted refusal.
 	BlockingPassthrough bool `json:"blocking_passthrough,omitempty"`

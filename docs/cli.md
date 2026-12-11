@@ -265,8 +265,9 @@ the statement, using the PostgreSQL lexer, and checks that the statement
 without them parses to exactly the same tree. The statement then runs as it
 would have without the comments. The dry run and the verdict say so: the text
 output has a note and a `comments:` line, and the JSON plan and verdict carry
-`"comments_removed": true`. The plan's fingerprint is the one the statement
-without comments gets. A desired file is different: `fmt` refuses a file with
+`"comments_removed": true`, and the verdict's `statement` shows it without
+the comments. The plan's fingerprint is the one the statement without
+comments gets. A desired file is different: `fmt` refuses a file with
 comments, because reformatting it would discard them.
 
 ### Understand a refusal

@@ -331,9 +331,23 @@ func Run(ctx context.Context, pool *pgxpool.Pool, st statement.Statement, opts O
 	defer func() { opts.finishProgress(v.Outcome, err) }()
 	v, err = run(ctx, pool, st, opts, 1, nil, nil, nil, nil)
 	if v.Outcome != "" {
-		v.CommentsRemoved = st.CommentsRemoved()
+		v = DiscloseCommentsRemoved(st, v)
 	}
 	return v, err
+}
+
+// DiscloseCommentsRemoved returns v, a verdict reached for st, saying
+// whether st's comments were removed before it was gated and planned, and
+// naming st by its Shown form where v names it by the blanked text, so a
+// verdict never shows the runs of spaces that replaced the comments. Run
+// applies it to every verdict it returns; a host that reports a verdict it
+// reached without Run, such as Gate's or AdmitDestructive's, applies it too.
+func DiscloseCommentsRemoved(st statement.Statement, v verdict.Verdict) verdict.Verdict {
+	v.CommentsRemoved = st.CommentsRemoved()
+	if v.Statement == st.SQL() {
+		v.Statement = st.Shown()
+	}
+	return v
 }
 
 // run is Run for a statement that may be a diff-planned index adoption,
