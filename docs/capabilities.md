@@ -342,7 +342,7 @@ or the only online form is a direct statement the operator runs).
 <!-- capabilities:begin data_and_whole_table_operations -->
 | Operation | Status | Engine path | Online-safety problem? | Behavior and why |
 | --- | --- | --- | --- | --- |
-| `DROP TABLE` | ⚪ | — | No — owner tooling, through a reviewed process | Discards the table and its data in one brief `ACCESS EXCLUSIVE` step: there is nothing online for an engine to make safer, only an irreversible decision an operator must own. Both front doors refuse it: the imperative door as an unsupported statement kind, and the declarative diff is single-table scoped, so a live table with no desired file is not in its view. A whole-schema owner that has reviewed the drop runs it through the Go API, `executor.ExecuteDropTable`, which drops the table only if it still has the reviewed definition, or keeps it recoverable with `executor.ExecuteQuarantineTable`, which makes the same checks and moves the table into a schema of its own; see [Deliberately operator-owned](#deliberately-operator-owned) |
+| `DROP TABLE` | ⚪ | — | No — owner tooling, through a reviewed process | Discards the table and its data in one brief `ACCESS EXCLUSIVE` step: there is nothing online for an engine to make safer, only an irreversible decision an operator must own. `migrate --alter` refuses the statement as an unsupported kind, and the declarative diff is single-table scoped, so a live table with no desired file is not in its view. A reviewed drop of one table runs through `migrate --drop-table SCHEMA.TABLE`: its dry run prints the table's definition and a fingerprint, and the run needs `--expect-fingerprint` with it and `--allow-destructive` naming the table, and drops the table only if it still has the reviewed definition (Go: `migrate.RunDropTable`, or `executor.ExecuteDropTable` directly). A table to keep recoverable instead is moved into a schema of its own by the Go API `executor.ExecuteQuarantineTable`, which makes the same checks; see [Deliberately operator-owned](#deliberately-operator-owned) |
 | Data backfills, `UPDATE`/`DELETE` batches, DML of any kind | 🔵 | — | No — data-change runners, application batch jobs | pg-sprite changes table *shape*, never table *contents*. Versioned-script runners and application jobs own data changes |
 | Column-transform expressions during a copy-and-swap rewrite | ✅ preview | copy-and-swap | Yes | The one principled exception: when a rewrite is already copying every row, deriving the retyped column's value by expression is part of the shape change, not a data job. `ALTER COLUMN TYPE … USING expr` runs the expression per row during the copy and through the stream |
 | Online table rebuild with no shape change (bloat reclamation) | 🟡 | copy-and-swap | Yes | A copy-and-swap with an identical target shape — the pg_repack use case with checksum-gated cutover and crash-resume. Planned; the planner has no statement form that requests it yet |
@@ -480,7 +480,12 @@ Three related jobs stay with humans on purpose:
   name `schemadiff.IsEngineRelationName` matches; an owner running the query by hand
   applies the same check, or it is asked to declare or drop a rollback copy.
 
-  Once a reviewer has accepted a drop, the owner runs it with `executor.ExecuteDropTable`.
+  From the command line, `migrate --drop-table SCHEMA.TABLE --dry-run` prints the table's
+  definition and its fingerprint, and the reviewed run adds `--expect-fingerprint` with that
+  fingerprint and `--allow-destructive` naming the table
+  ([Drop a table whose file was deleted](cli.md#drop-a-table-whose-file-was-deleted)).
+  From Go, once a reviewer has accepted a drop, the owner runs it with
+  `migrate.RunDropTable`, or with `executor.ExecuteDropTable` directly.
   At plan time, record the table's definition with `schemadiff.DroppedTableDefinition` on
   the model `schemadiff.Introspect` returns. At run time the executor locks the table, reads
   it again, and drops it without `CASCADE` in one transaction. It refuses, dropping nothing:
