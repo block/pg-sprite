@@ -455,7 +455,10 @@ type Decision struct {
 	// safer-idiom decisions where the planner could construct it. It is a
 	// safer form of the submitted statement, not a semantic equivalent: it
 	// converges on the same declared end state with different locking,
-	// transactionality, and failure modes. SaferSQLExecution carries the
+	// transactionality, and failure modes. It stands for the whole
+	// statement: the planner constructs one for a single-operation
+	// statement, and for a CHECK replaced under its own name, on the ADD's
+	// decision (withCheckReplacement). SaferSQLExecution carries the
 	// execution contract: the steps run one at a time, in order, each in
 	// its own implicit transaction — never inside an enclosing transaction
 	// block, which the CONCURRENTLY forms refuse. Each sequence constructor
@@ -1144,6 +1147,14 @@ type Facts struct {
 	// the server's first choice, and if the table already uses that name
 	// its NOT VALID step fails before anything is added.
 	ConstraintNames map[string]bool
+	// CheckConstraints names the CHECK constraints the table declares
+	// itself, read from the live table (FactsFrom). A statement that drops
+	// one and adds a CHECK under its name takes the replacement sequence
+	// (checkReplacementSequence). A name absent from the map is no such
+	// CHECK, or the fact was not read, as in an offline lint; either way
+	// the statement keeps the refusal of any other multi-operation
+	// statement that validates on add.
+	CheckConstraints map[string]bool
 	// RenamedIndexConstraint is the name of the primary-key, unique, or
 	// exclusion constraint the index an ALTER INDEX ... RENAME TO renames
 	// backs, which the rename renames with it; empty when the index backs
@@ -1258,7 +1269,20 @@ func FactsFrom(live schemadiff.Model) Facts {
 		storage = StoragePartitionedParent
 	}
 	return Facts{ColumnTypes: types, ColumnCollations: collations, ReplicaIdentity: live.ReplicaIdentity,
-		Storage: storage}
+		Storage: storage, CheckConstraints: checkConstraints(live.Constraints)}
+}
+
+// checkConstraints names the CHECK constraints among cons: the server
+// decompiles a CHECK, and only a CHECK, to a definition that starts with
+// "CHECK ".
+func checkConstraints(cons []schemadiff.Constraint) map[string]bool {
+	checks := make(map[string]bool)
+	for _, con := range cons {
+		if !con.ForeignKey && strings.HasPrefix(con.Def, "CHECK ") {
+			checks[con.Name] = true
+		}
+	}
+	return checks
 }
 
 // ColumnDependents maps a column to the objects that depend on it, read
@@ -1638,14 +1662,31 @@ func Classify(sql string, facts Facts) (Plan, error) {
 	// operation sees all of them removed.
 	afterDrops := withoutDroppedGeneratedColumns(ops, facts)
 	// Safer rewrites are only constructed for single-operation statements:
-	// a partial rewrite of a multi-operation ALTER would be misleading.
+	// a partial rewrite of a multi-operation ALTER would be misleading. The
+	// one multi-operation exception is a CHECK replaced under its own name,
+	// whose sequence rewrites the whole statement (replacesCheck); every
+	// other multi-operation statement with a blocking operation keeps no
+	// sequence and is refused as rewrite-required.
 	single := len(ops) == 1
+	replacing := replacesCheck(ops, facts)
 	for i, op := range ops {
 		opFacts := afterDrops
 		if op.Kind == statement.OpDropColumn {
 			opFacts = withoutDroppedGeneratedColumns(ops[:i], facts)
 		}
 		d := classifyOp(op, st, opFacts, sql, single)
+		replacement := replacing && op.Kind == statement.OpAddConstraint
+		if replacement {
+			d = withCheckReplacement(d, op, st, sql, opFacts)
+		}
+		if !single && !replacement {
+			// A sequence stands for the whole statement (the router runs
+			// it in the statement's place), so one built for a single
+			// operation of several would drop the others. Whatever a
+			// constructor returned, the decision keeps none and the
+			// statement keeps its refusal.
+			d.SaferSQL, d.CatalogOnlySteps = nil, nil
+		}
 		d.StopsSubscriptions, d.MayStallSubscriptions = subscriptionsReached(op, d.Reason, facts.Subscriptions)
 		if op.Kind == statement.OpValidateConstraint && !allTakeShareUpdateExclusiveOnly(ops) {
 			// One ALTER TABLE holds the strongest lock any of its
@@ -2109,6 +2150,12 @@ func classifyOp(op statement.Op, st statement.Statement, facts Facts, sql string
 		// session already uses: no table can use a type before it exists.
 		d.Route, d.Reason = RouteNative, ReasonMetadataOnly
 
+	case statement.OpCreateSequence:
+		// Creating a sequence writes its catalog rows and its one-row
+		// relation, and locks nothing a session already uses: no table
+		// can draw from a sequence before it exists.
+		d.Route, d.Reason = RouteNative, ReasonMetadataOnly
+
 	default:
 		d.Route, d.Reason = RouteRefuse, ReasonUnsupportedOperation
 	}
@@ -2225,6 +2272,73 @@ func validatedOnAdd(op statement.Op) bool {
 // when the statement cannot take NOT VALID.
 func notValidSequence(st statement.Statement, sql string, facts Facts) []string {
 	notValid, name, err := statement.AddNotValid(sql, constraintNaming(facts))
+	if err != nil {
+		return nil
+	}
+	return []string{
+		notValid,
+		"ALTER TABLE " + tableIdent(st) + " VALIDATE CONSTRAINT " + pgx.Identifier{name}.Sanitize(),
+	}
+}
+
+// replacesCheck reports whether ops replace a CHECK under its own name: a
+// DROP CONSTRAINT, without CASCADE, of a CHECK the live table declares
+// (Facts.CheckConstraints), then an ADD CONSTRAINT of a CHECK under the
+// same name, not already NOT VALID, and nothing else. The add written
+// before the drop is left out: PostgreSQL runs the drop first either way,
+// but the planner rewrites only the order the replacement is written in.
+// A live constraint of the name that is not a CHECK, or one the facts do
+// not show, is left out too, and the statement keeps its refusal.
+func replacesCheck(ops []statement.Op, facts Facts) bool {
+	if len(ops) != 2 {
+		return false
+	}
+	drop, add := ops[0], ops[1]
+	switch {
+	case drop.Kind != statement.OpDropConstraint, add.Kind != statement.OpAddConstraint:
+		return false
+	case drop.Cascade:
+		// Refused on its own (ReasonCascadingDrop).
+		return false
+	case !facts.CheckConstraints[drop.Name]:
+		return false
+	case add.Constraint != statement.ConstraintCheck:
+		return false
+	case add.NotValid:
+		// Already the online idiom: the statement runs as submitted.
+		return false
+	}
+	return add.Name == drop.Name
+}
+
+// withCheckReplacement gives d, the decision on the ADD CONSTRAINT of a
+// CHECK replaced under its own name (replacesCheck), the replacement
+// sequence, which stands for the whole statement: the drop and the add NOT
+// VALID in one statement, then the VALIDATE. The first step's drop changes
+// only the catalog, so the step does when the add's expression runs no
+// user code (addsNotValidOnCatalogAlone).
+//
+// The first step holds ACCESS EXCLUSIVE only for the catalog change: the
+// old rule checks every write until it commits and the new rule every
+// write after, so the table never takes a row neither rule allows. The
+// VALIDATE reads every row under SHARE UPDATE EXCLUSIVE, which lets reads
+// and writes run. A VALIDATE that fails on a row leaves the new rule in
+// place NOT VALID, still checking every new write, and running VALIDATE
+// CONSTRAINT again once the rows are fixed finishes the change.
+func withCheckReplacement(d Decision, op statement.Op, st statement.Statement, sql string, facts Facts) Decision {
+	d.SaferSQL = checkReplacementSequence(st, sql)
+	if len(d.SaferSQL) > 0 && addsNotValidOnCatalogAlone(op, facts) {
+		d.CatalogOnlySteps = d.SaferSQL[:1]
+	}
+	return d
+}
+
+// checkReplacementSequence is the safer sequence for a CHECK replaced under
+// its own name: the statement with its add NOT VALID, then the VALIDATE. It
+// is nil when the statement does not have that shape
+// (statement.ReplaceCheckNotValid).
+func checkReplacementSequence(st statement.Statement, sql string) []string {
+	notValid, name, err := statement.ReplaceCheckNotValid(sql)
 	if err != nil {
 		return nil
 	}

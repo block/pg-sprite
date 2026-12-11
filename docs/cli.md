@@ -259,6 +259,17 @@ committed and the verdict names where it stopped;
 and how to retry. A failed concurrent index build is covered by the
 [invalid-index runbook](invalid-index-recovery.md).
 
+A statement passed to `--alter` may carry `--` and `/* */` comments, such as
+a note above one of its subcommands. pg-sprite removes them before it plans
+the statement, using the PostgreSQL lexer, and checks that the statement
+without them parses to exactly the same tree. The statement then runs as it
+would have without the comments. The dry run and the verdict say so: the text
+output has a note and a `comments:` line, and the JSON plan and verdict carry
+`"comments_removed": true`, and the verdict's `statement` shows it without
+the comments. The plan's fingerprint is the one the statement without
+comments gets. A desired file is different: `fmt` refuses a file with
+comments, because reformatting it would discard them.
+
 ### Understand a refusal
 
 When no online form exists, nothing runs:
@@ -334,8 +345,9 @@ cannot apply here. The other acknowledgements work the same way:
 
   See [lock-budgeted-passthrough.md](lock-budgeted-passthrough.md).
 - `--accept-default-write-window SCHEMA.TABLE` lets an
-  `ATTACH PARTITION ... FOR VALUES` run online on a table that has a `DEFAULT`
-  partition. To spare the attach a scan of the `DEFAULT` partition, the run
+  `ATTACH PARTITION ... FOR VALUES`, or a bare
+  `CREATE TABLE ... PARTITION OF ... FOR VALUES`, run online on a table that
+  has a `DEFAULT` partition. To spare the attach a scan of the `DEFAULT` partition, the run
   adds a `CHECK` to it that excludes the new bound, so from then until the
   attach commits, a write the table routes there inside the new bound fails
   with SQLSTATE `23514`. The window lasts as long as that `CHECK`'s validation
@@ -343,7 +355,7 @@ cannot apply here. The other acknowledgements work the same way:
   attach. A plain stop takes the `CHECK` off again; a run killed without that
   chance (SIGKILL, a lost host) leaves it, and the window, until the same
   statement is run again. Name the partitioned table, not the partition being
-  attached. With `--dry-run`, the dry run plans the attach as the accepted run
+  attached or created. With `--dry-run`, the dry run plans the attach as the accepted run
   takes it: the text plan warns of the window
   (`warning[default-write-window]`), and the JSON plan's statement carries
   `accepts_default_write_window: true`, both only when the table has a
@@ -901,7 +913,7 @@ percent, and ETA:
 | `--progress` | What stderr shows |
 |---|---|
 | `auto` (default) | The line, redrawn in place, only when stderr is a terminal (`TERM=dumb` turns it off) |
-| `always` | The line on any stderr; when stderr is not a terminal, such as a log file, a plain line per change of step, operation, or ten-percent mark |
+| `always` | The line on any stderr; when stderr is not a terminal, such as a log file, a plain line per change of step, operation, or ten-percent mark, and every tenth poll that moves a line with no percent, such as a copy of a table with no row count or a catch-up |
 | `never` | No progress line |
 
 `--progress=always` cannot be combined with `--json` or `--dry-run`: the
@@ -1212,10 +1224,12 @@ dropped, exits 1, and a second `discard` finishes the job. One stop names a
 leftover it could not drop: when no replication slot of the run's name
 remains but the publication of that name was not dropped, the report names
 it under `publication_left`. A second `discard` drops it if the first
-failed for a passing reason; one that leaves it again has met a publication
-that is not of the engine's shape (it publishes other tables, say), which
-`discard` never drops: check that nothing uses it, drop it by hand with
-`DROP PUBLICATION`, and run `discard` again. Dropping a live
+failed for a passing reason. A publication that is not of the engine's shape
+(it publishes other tables, say) is one `discard` never drops: a discard
+that finds one before it drops anything is refused with
+`resume-publication-foreign` and drops nothing, and one altered after that
+reading is the `publication_left` stop. Either way, check that nothing uses
+it, drop it by hand with `DROP PUBLICATION`, and run `discard` again. Dropping a live
 run's slot waits for a server process still holding it, such as the stream
 of a run whose host died, which the server ends after `wal_sender_timeout`,
 or, where that is `0`, only once the connection is found dead, which can take
@@ -1237,20 +1251,21 @@ nothing while it waits, so it can pause for up to `--lock-timeout` before it
 reports. The wait does not cover a session holding a stronger lock, such as a
 `VACUUM` or a concurrent index build, or a reader that arrives after its last
 look: the fence's lock request then waits behind that session for up to
-`--lock-timeout` and the discard stops with the server's lock-timeout error
+`--lock-timeout` and the discard stops on the server's lock-timeout error
 (SQLSTATE `55P03`), the fence and the row standing. A reader or writer that
 outlasts the wait stops the discard before the lock is requested, with the
-fence and the row still standing: `stopped` with exit 1, `cause` empty, and
-the session named in `detail`; a library caller reads the same stop as
-`budget-lock-exceeded` through `executor.OutcomeCode`. The first such stop
-drops the shadow before it waits; a second one, while the same reader still
-holds the table, finds no shadow, drops nothing, and leaves the fence and the
-row as they were. Dropping the shadow locks only the
-shadow, which no application reads, so it requests its lock at once; a session
-still reading the shadow past the budget stops the discard with the server's
-lock-timeout error (SQLSTATE `55P03`) in a plain error with no report, since
-nothing was dropped. Either way, run `discard` again once the long reader has
-finished.
+fence and the row still standing, and the session named in `detail`. Every
+such stop has `cause` `budget-lock-exceeded`, the code `migrate` reports for
+a lock wait that ran out, and a library caller reads the same code through
+`executor.OutcomeCode`: `stopped` with exit 1 when the discard dropped the
+shadow before it, and `refused` with exit 2 when it had dropped nothing. The
+first stop at the fence drops the shadow before it waits; a second one,
+while the same reader still holds the table, finds no shadow, drops nothing,
+and is refused. Dropping the shadow locks only the shadow, which no
+application reads, so it requests its lock at once; a session still reading
+the shadow past the budget stops the discard before anything was dropped,
+so it is refused the same way. Either way, run `discard` again once the long
+reader has finished.
 
 It is refused, with exit 2 and nothing dropped, when:
 
@@ -1265,6 +1280,9 @@ It is refused, with exit 2 and nothing dropped, when:
   directly, or grant it `pg_read_all_stats`, which also lets it read every
   session's query text and statistics across the cluster, and run `discard`
   again;
+- a session held the shadow or the table past `--lock-timeout` before
+  anything was dropped (`budget-lock-exceeded`), as above: run `discard`
+  again once it has finished;
 - the run's swap already committed (`restart-swap-committed`): the change is
   live, so run the same `migrate` command again to finish it;
 - the change completed (`resume-row-terminal`);
@@ -1372,7 +1390,7 @@ removed, or changes meaning.
 | `format_version` | The report's shape, 1 |
 | `table` | The table as given |
 | `outcome` | `discarded`, `nothing-to-discard`, `refused` (exit 2, nothing dropped), or `stopped` (exit 1, the fields below name what was dropped before the failure) |
-| `cause` | The refusal cause of a `refused` or `stopped` discard; `""` otherwise, and for a stop that was not a refusal. It is one of the causes the command names, `table-lock-held`, `table-lock-unconfirmed`, `slot-active`, `relation-exists`, and `insufficient-privileges`; a copy-and-swap shape cause from the preflight ([`CopySwapRefusalCause`](refusal-classes.md#copy-and-swap-refused-keyed-on-copyswaprefusalcause)); or a shadow operation cause from the engine ([`RefusalCause`](refusal-classes.md#shadow-operation-refusals-keyed-on-refusalcause)), of which a discard meets `restart-swap-committed`, `resume-row-terminal`, `resume-row-mismatch`, and `resume-slot-foreign` as above, and, for a table dropped after its run stopped, `cutover-outcome-ambiguous`, `resume-source-changed`, and `shadow-unrecorded`; `cutover-relation-replaced` when the table was dropped or replaced after the discard proved it, and again after it proved it once more; `shadow-foreign-relation` and `shadow-owner-mismatch` when a relation under the shadow's name, or the table itself, is not the one the engine's run made or proved; and `shadow-lock-lost`, `shadow-lock-held-elsewhere`, and `shadow-lock-unconfirmed` when the table's lock is lost or cannot be confirmed mid-discard. A script that meets a cause it does not know treats it as a refusal to read by hand |
+| `cause` | The refusal cause of a `refused` or `stopped` discard; `""` otherwise, and for a stop that was not a refusal. A stop on a lock wait that ran out carries `budget-lock-exceeded` whether it is `refused` or `stopped`: run `discard` again once the holding session has finished. Otherwise it is one of the causes the command names, `table-lock-held`, `table-lock-unconfirmed`, `slot-active`, `relation-exists`, and `insufficient-privileges`; a copy-and-swap shape cause from the preflight ([`CopySwapRefusalCause`](refusal-classes.md#copy-and-swap-refused-keyed-on-copyswaprefusalcause)); or a shadow operation cause from the engine ([`RefusalCause`](refusal-classes.md#shadow-operation-refusals-keyed-on-refusalcause)), of which a discard meets `restart-swap-committed`, `resume-row-terminal`, `resume-row-mismatch`, and `resume-slot-foreign` as above, `resume-publication-foreign` when the publication of the run's slot name is in a shape the slot's drop would refuse (nothing is dropped; drop the publication by hand, then run `discard` again), and, for a table dropped after its run stopped, `cutover-outcome-ambiguous`, `resume-source-changed`, and `shadow-unrecorded`; `cutover-relation-replaced` when the table was dropped or replaced after the discard proved it, and again after it proved it once more; `shadow-foreign-relation` and `shadow-owner-mismatch` when a relation under the shadow's name, or the table itself, is not the one the engine's run made or proved; and `shadow-lock-lost`, `shadow-lock-held-elsewhere`, and `shadow-lock-unconfirmed` when the table's lock is lost or cannot be confirmed mid-discard. A script that meets a cause it does not know treats it as a refusal to read by hand |
 | `detail` | The error behind a `refused` or `stopped` discard, or the table lock's release error after a discard that completed; `""` otherwise |
 | `row_phase` | The phase of the checkpoint row deleted, `""` when none was |
 | `shadow` | The shadow table dropped, in the table's schema, `""` when none was |
@@ -1405,7 +1423,7 @@ and row, checksum, and catch-up counters directly; that snapshot is the
 $ pg-sprite migrate --dry-run --json --alter "ALTER TABLE orders ADD COLUMN ref text UNIQUE" > plan.json; echo $?
 2
 $ jq -c '{format_version, table, disposition}' plan.json
-{"format_version": 56,"table":"orders","disposition":"rewrite-required"}
+{"format_version": 58,"table":"orders","disposition":"rewrite-required"}
 ```
 
 The exit code answers the question a pipeline asks first, without parsing
@@ -1421,6 +1439,10 @@ anything:
 The full rules, including the one case where a commit's outcome is unknown,
 are in the README's [exit codes](../README.md#exit-codes). Gate on non-zero.
 Branch on the typed `reason`, `class`, and `code` fields, never on the text.
+Exit 2 is not always final: a `discard` stopped by a lock wait that ran out
+before it dropped anything exits 2 with `cause` `budget-lock-exceeded`, and
+runs again once the holding session has finished, so a wrapper that retries
+reads the `cause` rather than giving up on the exit code.
 Each JSON shape is versioned:
 
 - [plan-report.md](plan-report.md) for `migrate --dry-run` and `diff`

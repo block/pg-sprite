@@ -195,6 +195,7 @@ func fullVerdict(t *testing.T) verdict.Verdict {
 		ServerError:               `check constraint "c" of relation "t" is violated by some row`,
 		Forced:                    true,
 		AllowedDestructive:        true,
+		CommentsRemoved:           true,
 		BlockingPassthrough:       true,
 		WritesBlocked:             true,
 		SwapLSN:                   "0/1A2B3C8",

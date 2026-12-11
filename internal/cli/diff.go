@@ -40,6 +40,12 @@ func (c *DiffCmd) run(ctx context.Context, out io.Writer) error {
 		}
 		return c.runEnumTypeDiff(ctx, out, enumType)
 	}
+	if sequence, ok := file.Sequence(); ok {
+		if err := refuseForeignKeySchemas(c.ForeignKeySchema, "a sequence file, which declares no foreign key"); err != nil {
+			return err
+		}
+		return c.runSequenceDiff(ctx, out, sequence)
+	}
 	if rowSecurity, ok := file.RowSecurity(); ok {
 		if rowSecurity, err = rowSecurity.WithExtensionSchemas(c.ExtensionSchema...); err != nil {
 			return fmt.Errorf("--extension-schema: %w", err)
@@ -91,6 +97,23 @@ func (c *DiffCmd) runEnumTypeDiff(ctx context.Context, out io.Writer, desired st
 		return desiredFileRefusal(out, c.palette(out), c.JSON, c.SQL, err, desired.Statements()[0].SQL())
 	}
 	logger.Debug("enum type diff derived", "schema", report.Schema, "type", report.Type, "changes", len(report.Statements))
+	return c.writeDiffReport(out, report, nil)
+}
+
+// runSequenceDiff derives and prints the plan for a desired sequence file.
+func (c *DiffCmd) runSequenceDiff(ctx context.Context, out io.Writer, desired statement.DesiredSequence) error {
+	logger := c.diag()
+	logger.Debug("desired sequence parsed", "sequence", desired.Name())
+	pool, err := dbconn.NewPool(ctx, c.Config())
+	if err != nil {
+		return err
+	}
+	defer pool.Close()
+	report, err := diffplan.PlanSequence(ctx, pool, c.Schema, desired)
+	if err != nil {
+		return desiredFileRefusal(out, c.palette(out), c.JSON, c.SQL, err, desired.Statements()[0].SQL())
+	}
+	logger.Debug("sequence diff derived", "schema", report.Schema, "sequence", report.Sequence, "changes", len(report.Statements))
 	return c.writeDiffReport(out, report, nil)
 }
 
@@ -154,6 +177,12 @@ func writePlanText(out io.Writer, report plan.Report) error {
 				return fmt.Errorf("write plan: %w", err)
 			}
 			return writeAdvisoryText(out, report.Advisories)
+		}
+		if report.Sequence != "" {
+			if _, err := fmt.Fprintln(out, sqlDiagnosticComment(fmt.Sprintf("no changes: sequence %s.%s holds every parameter the file declares", report.Schema, report.Sequence))); err != nil {
+				return fmt.Errorf("write plan: %w", err)
+			}
+			return nil
 		}
 		if len(report.Advisories) == 0 {
 			if _, err := fmt.Fprintln(out, "-- no changes: live table matches the desired schema"); err != nil {
