@@ -5,6 +5,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/block/pg-sprite/pkg/checkpoint"
 	"github.com/block/pg-sprite/pkg/preflight"
 )
 
@@ -23,4 +24,11 @@ func TestCheckCopySwapRefusesAnUnchosenStartAndAResumeWithoutAStore(t *testing.T
 
 	_, err = CheckCopySwap(t.Context(), nil, nil, "public", "orders", env, CopySwapResume)
 	require.ErrorIs(t, err, ErrInvalidOptions, "a resume with no store")
+
+	// A nil store pointer is a non-nil CheckpointReader, so a caller that
+	// kept a store it failed to open is refused the same way rather than
+	// reaching the measure with it.
+	var store *checkpoint.Store
+	_, err = CheckCopySwap(t.Context(), nil, store, "public", "orders", env, CopySwapResume)
+	require.ErrorIs(t, err, ErrInvalidOptions, "a resume with a nil store pointer")
 }

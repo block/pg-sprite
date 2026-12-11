@@ -13,6 +13,16 @@ import (
 	"github.com/block/pg-sprite/pkg/preflight"
 )
 
+// CheckpointReader reads a table's checkpoint row with the outcomes
+// checkpoint.Store.Inspect returns: the row, or checkpoint.ErrNotFound,
+// ErrTableMissing, ErrTableBehind, an IncompatibleError, or a read error.
+// *checkpoint.Store reads it from the server; a caller that already read
+// the row hands it back unchanged instead, so every decision it makes
+// answers from that one read.
+type CheckpointReader interface {
+	Inspect(ctx context.Context, schema, table string) (checkpoint.Checkpoint, error)
+}
+
 // MeasureResumeHeld reads from the server what a stopped run on the shape's
 // table already holds on the volume, for the environment check to discount
 // from its disk requirement (preflight.CopySwapEnvironment.Held): the
@@ -48,15 +58,17 @@ import (
 // growth only adds held space. The shadow's size read does lock the
 // shadow, so it waits out a concurrent DDL on it.
 //
-// pool and store must be on the shape's database. A pool on another
+// pool and rows must be on the shape's database. A pool on another
 // database finds no relation under the shadow's name and no slot of its
 // own, so it counts nothing rather than failing, and the disk check asks
-// for a fresh run's whole requirement.
-func MeasureResumeHeld(ctx context.Context, pool *pgxpool.Pool, store *checkpoint.Store, shape preflight.CopySwapShape, decodesWAL bool) (preflight.CopySwapHeld, error) {
+// for a fresh run's whole requirement. rows is the checkpoint store, or a
+// row the caller already read (CheckpointReader), so a caller whose other
+// decisions answer from one read measures the same row.
+func MeasureResumeHeld(ctx context.Context, pool *pgxpool.Pool, rows CheckpointReader, shape preflight.CopySwapShape, decodesWAL bool) (preflight.CopySwapHeld, error) {
 	if shape.Table() == "" {
 		return preflight.CopySwapHeld{}, fmt.Errorf("%w: zero copy-and-swap shape", preflight.ErrCopySwapProofMismatch)
 	}
-	cp, resumable, err := resumableRow(ctx, store, shape.Schema(), shape.Table())
+	cp, resumable, err := resumableRow(ctx, rows, shape.Schema(), shape.Table())
 	if err != nil {
 		return preflight.CopySwapHeld{}, err
 	}
@@ -89,11 +101,24 @@ func MeasureResumeHeld(ctx context.Context, pool *pgxpool.Pool, store *checkpoin
 // no table, a table an older engine shaped, a row in another format or an
 // unknown phase — are not resumes here; the run decides those itself under
 // its lock. Any other error is returned.
-func resumableRow(ctx context.Context, store *checkpoint.Store, schema, table string) (checkpoint.Checkpoint, bool, error) {
-	cp, err := store.Inspect(ctx, schema, table)
+func resumableRow(ctx context.Context, rows CheckpointReader, schema, table string) (checkpoint.Checkpoint, bool, error) {
+	cp, found, err := inspectRow(ctx, rows, schema, table)
+	if err != nil || !found {
+		return checkpoint.Checkpoint{}, false, err
+	}
+	return cp, !cp.Phase.Terminal(), nil
+}
+
+// inspectRow reads the table's checkpoint row, terminal or not, and reports
+// whether there is one this engine can read. The row-level outcomes Inspect
+// reports — no row, no table, a table an older engine shaped, a row in
+// another format or an unknown phase — are reported as no row, since the
+// run decides those itself under its lock. Any other error is returned.
+func inspectRow(ctx context.Context, rows CheckpointReader, schema, table string) (checkpoint.Checkpoint, bool, error) {
+	cp, err := rows.Inspect(ctx, schema, table)
 	switch {
 	case err == nil:
-		return cp, !cp.Phase.Terminal(), nil
+		return cp, true, nil
 	case errors.Is(err, checkpoint.ErrNotFound),
 		errors.Is(err, checkpoint.ErrTableMissing),
 		errors.Is(err, checkpoint.ErrTableBehind):

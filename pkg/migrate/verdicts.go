@@ -62,9 +62,23 @@ func Gate(st statement.Statement) (verdict.Verdict, bool) {
 		v.Detail = "migrate changes an existing table; to converge a table onto a desired-state CREATE TABLE, " +
 			"use the declarative front door — diff the desired schema against the live database"
 	default:
-		v.Detail = "only ALTER TABLE, CREATE INDEX, ALTER INDEX ... RENAME TO, ALTER TYPE ... ADD VALUE, and CREATE TYPE ... AS ENUM statements are supported by the imperative front door"
+		v.Detail = unsupportedStatementDetail(st)
 	}
 	return v, true
+}
+
+// unsupportedStatementDetail explains a statement the imperative front door
+// does not run. A CREATE SEQUENCE the engine does not run as a plain create
+// names the form or value that kept it out, so the operator knows what to
+// change.
+func unsupportedStatementDetail(st statement.Statement) string {
+	const supported = "only ALTER TABLE, CREATE INDEX, ALTER INDEX ... RENAME TO, ALTER TYPE ... ADD VALUE, " +
+		"CREATE TYPE ... AS ENUM, and plain CREATE SEQUENCE statements are supported by the imperative front door"
+	if reason := st.SequenceRefusal(); reason != "" {
+		return "pg-sprite runs a CREATE SEQUENCE only as a plain create, and this one is not (" + reason +
+			"); drop the form or fix the value to run it here, or run it directly against the database"
+	}
+	return supported
 }
 
 // indexAdvice explains an index-statement refusal for the maintenance forms
@@ -192,7 +206,7 @@ func backendUnavailableVerdict(st statement.Statement, rs router.Statement) verd
 	}
 	constrained := firstConstrainedType(rs.Decisions)
 	if constrained != "" {
-		detail = detail + "; " + planner.ConstrainedTypeHelp(constrained)
+		detail = detail + ". " + planner.ConstrainedTypeHelp(constrained)
 	}
 	return verdict.Verdict{
 		Statement:       st.SQL(),
@@ -293,10 +307,10 @@ func refusedDecisionDetail(d planner.Decision) (string, bool) {
 	switch d.Reason {
 	case planner.ReasonReplicaIdentity:
 		return fmt.Sprintf("%s drops what the table's replica identity index keys on, "+
-			"which makes UPDATE and DELETE fail while a publication publishes them; "+
-			"point REPLICA IDENTITY at a unique index the drop leaves in place (USING INDEX), at a primary key it leaves in place (DEFAULT), or at the whole row (FULL) first, then re-plan", d.Operation), true
+			"which makes UPDATE and DELETE fail while a publication publishes them. "+
+			"First point REPLICA IDENTITY at a unique index the drop leaves in place (USING INDEX), at a primary key it leaves in place (DEFAULT), or at the whole row (FULL), then re-plan", d.Operation), true
 	case planner.ReasonPartitionKey:
-		return fmt.Sprintf("%s changes a column in the partition key of %s, and PostgreSQL never retypes or drops a partition key column; %s",
+		return fmt.Sprintf("%s changes a column in the partition key of %s, and PostgreSQL never retypes or drops a partition key column. %s",
 			d.Operation, strings.Join(d.PartitionKeyTables, ", "), planner.PartitionKeyHelp), true
 	case planner.ReasonNotNullWithoutDefault:
 		help := planner.NotNullWithoutDefaultHelp
@@ -304,27 +318,27 @@ func refusedDecisionDetail(d planner.Decision) (string, bool) {
 			help = planner.NotNullFromTypeHelp(d.NotNullFromType)
 		}
 		return fmt.Sprintf("%s adds a NOT NULL column with no default to a table that holds rows, "+
-			"and PostgreSQL refuses it because every existing row would hold NULL; %s", d.Operation, help), true
+			"and PostgreSQL refuses it because every existing row would hold NULL. %s", d.Operation, help), true
 	case planner.ReasonColumnLimit:
-		return fmt.Sprintf("%s adds a column to %s, and a dropped column keeps its number until the table is rebuilt; %s",
+		return fmt.Sprintf("%s adds a column to %s, and a dropped column keeps its number until the table is rebuilt. %s",
 			d.Operation, planner.ColumnLimitSubject(d.ColumnLimit), planner.ColumnLimitHelp(d.ColumnLimit)), true
 	case planner.ReasonTablespaceNotFound:
-		return fmt.Sprintf("%s names a tablespace the server does not have, and PostgreSQL refuses it; %s",
+		return fmt.Sprintf("%s names a tablespace the server does not have, and PostgreSQL refuses it. %s",
 			d.Operation, planner.TablespaceNotFoundHelp), true
 	case planner.ReasonTablespaceCreateDenied:
-		return fmt.Sprintf("%s names a tablespace the connected role holds no CREATE privilege on, and PostgreSQL refuses it; %s",
+		return fmt.Sprintf("%s names a tablespace the connected role holds no CREATE privilege on, and PostgreSQL refuses it. %s",
 			d.Operation, planner.TablespaceCreateDeniedHelp), true
 	case planner.ReasonCascadingDrop:
-		return fmt.Sprintf("%s uses CASCADE, which also drops the objects that depend on it, such as views, row-level security policies, or other tables' foreign keys, "+
-			"outside this statement's table; drop each dependent object explicitly, then resubmit without CASCADE, "+
-			"and PostgreSQL then refuses the drop if anything still depends on it", d.Operation), true
+		return fmt.Sprintf("%s uses CASCADE, which also drops the objects that depend on it outside this statement's table, such as views, row-level security policies, or other tables' foreign keys. "+
+			"Drop each dependent object explicitly, then resubmit without CASCADE. "+
+			"PostgreSQL then refuses the drop if anything still depends on it", d.Operation), true
 	}
 	detail, ok := dependentDetail(d)
 	if !ok {
 		detail = fmt.Sprintf("the planner knows no safe path for %s", d.Operation)
 	}
 	if others := d.OtherDependents(); others != "" {
-		detail += "; the change is also blocked by " + others + ", so re-plan after dealing with every blocker"
+		detail += ". The change is also blocked by " + others + ". Deal with every blocker, then re-plan"
 		ok = true
 	}
 	return detail, ok
@@ -335,25 +349,25 @@ func refusedDecisionDetail(d planner.Decision) (string, bool) {
 func dependentDetail(d planner.Decision) (string, bool) {
 	switch d.Reason {
 	case planner.ReasonDependentView:
-		return fmt.Sprintf("%s changes a column read by %s, and PostgreSQL refuses to retype or drop a column while a view reads it; %s",
+		return fmt.Sprintf("%s changes a column read by %s, and PostgreSQL refuses to retype or drop a column while a view reads it. %s",
 			d.Operation, d.ViewsPhrase(), d.ViewsHelp()), true
 	case planner.ReasonDependentPolicy:
-		return fmt.Sprintf("%s changes a column read by %s, and PostgreSQL refuses to retype or drop a column while a policy reads it; %s",
+		return fmt.Sprintf("%s changes a column read by %s, and PostgreSQL refuses to retype or drop a column while a policy reads it. %s",
 			d.Operation, planner.DependentsPhrase("policy", "policies", d.DependentPolicies), d.DependentFix.Help("policies")), true
 	case planner.ReasonDependentTrigger:
 		return fmt.Sprintf("%s changes a column named by %s, and PostgreSQL refuses to retype or drop a column "+
-			"while a trigger's UPDATE OF list or WHEN condition names it; %s",
+			"while a trigger's UPDATE OF list or WHEN condition names it. %s",
 			d.Operation, planner.DependentsPhrase("trigger", "triggers", d.DependentTriggers), d.DependentFix.Help("triggers")), true
 	case planner.ReasonDependentRule:
-		return fmt.Sprintf("%s changes a column read by %s, and PostgreSQL refuses to retype or drop a column while a rule reads it; %s",
+		return fmt.Sprintf("%s changes a column read by %s, and PostgreSQL refuses to retype or drop a column while a rule reads it. %s",
 			d.Operation, planner.DependentsPhrase("rule", "rules", d.DependentRules), d.DependentFix.Help("rules")), true
 	case planner.ReasonDependentPublication:
 		return fmt.Sprintf("%s changes a column named by %s, and PostgreSQL refuses to retype or drop a column "+
-			"while a publication's column list or row filter names it; %s",
+			"while a publication's column list or row filter names it. %s",
 			d.Operation, planner.DependentsPhrase("publication", "publications", d.DependentPublications), planner.PublicationHelp(d.Kind)), true
 	case planner.ReasonDependentGeneratedColumn:
 		return fmt.Sprintf("%s changes a column read by %s, and PostgreSQL refuses to retype or drop a column "+
-			"while a generated column reads it, except that PostgreSQL 14 drops the generated column along with a dropped column; %s",
+			"while a generated column reads it, except that PostgreSQL 14 drops the generated column along with a dropped column. %s",
 			d.Operation, planner.DependentsPhrase("generated column", "generated columns", d.DependentGeneratedColumns), planner.GeneratedColumnHelp), true
 	}
 	return "", false

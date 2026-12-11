@@ -80,7 +80,7 @@ func TestRunRefusesACascadingDrop(t *testing.T) {
 			assert.Equal(t, verdict.ReasonUnsupportedStatement, v.Reason)
 			assert.Equal(t, verdict.ClassCapabilityBoundary, v.Class)
 			assert.Contains(t, v.Detail, tc.operation+" uses CASCADE, which also drops the objects that depend on it")
-			assert.Contains(t, v.Detail, "drop each dependent object explicitly, then resubmit without CASCADE")
+			assert.Contains(t, v.Detail, "Drop each dependent object explicitly, then resubmit without CASCADE.")
 			dependentsRemain(t, schema)
 		})
 	}

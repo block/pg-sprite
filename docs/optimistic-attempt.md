@@ -380,6 +380,7 @@ against `sizeGuardApplies`):
 | `partition-parent-lock` | **Yes** — same |
 | `online-idiom` | No — the submitted form is already the safe native shape |
 | `safer-idiom` | No — the planner substituted its own sequence (without a constructible rewrite the statement does not execute at all: `rewrite-required`) |
+| `no-online-form` | n/a — only on a plan statement refused `unsupported-partitioned-parent`; the run refuses it the same way unless it accepts the blocking lock |
 | `volatile-default` | n/a — routes to copy-and-swap, which the size guard does not cover |
 | `generated-stored` | n/a — same |
 | `type-rewrite` | n/a — same |

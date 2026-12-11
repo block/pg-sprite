@@ -77,6 +77,36 @@ type Config struct {
 	// rotated certificate is picked up by the next connection.
 	CACertPath string
 
+	// RequirePQTLS, when set, refuses every connection whose TLS handshake
+	// does not negotiate a hybrid post-quantum key exchange
+	// (X25519MLKEM768), so a recorded session cannot be decrypted later by a
+	// quantum computer. Each network attempt offers only post-quantum groups
+	// over TLS 1.3, and checks the group the server chose. A connection
+	// string cannot name a group, so it offers X25519MLKEM768 alone; a
+	// BeforeConnect hook that sets CurvePreferences can offer another
+	// post-quantum group, and any classical group it names is dropped. A
+	// server that cannot negotiate one, such as PostgreSQL before 18, one
+	// without the group in ssl_groups, or one whose TLS library does not
+	// implement it, refuses the handshake itself: the caller sees the
+	// server's TLS alert, a "remote error", not ErrNoPQTLS, which reports
+	// only a server that negotiated a classical group anyway. Behind a
+	// connection pooler or proxy the handshake's peer is the pooler, so the
+	// requirement covers the hop to it and says nothing of the hop from it
+	// to PostgreSQL.
+	//
+	// A connection string with an attempt that would connect without TLS,
+	// or without verifying the server certificate, is refused before
+	// dialing with ErrPQTLSNeedsVerifiedTLS. A unix-domain socket stays
+	// without TLS. What a BeforeConnect hook leaves is held again, so a hook
+	// that replaces the TLS config cannot turn the requirement off.
+	//
+	// The requirement covers the connections dialed from this Config only.
+	// A schema change run dials from migrate.Options.Connection and
+	// migrate.Options.CopySwap.Connection as well as from the pool's
+	// Config, so a caller sets it on all three: a session dialed from one
+	// without it connects over whatever TLS that Config allows.
+	RequirePQTLS bool
+
 	// ApplicationName is the application_name every session reports, and so
 	// what pg_stat_activity, and a TableLockHeldError naming the session
 	// holding a table lock, show for it. A caller sets it to say which
@@ -146,16 +176,9 @@ func NewPool(ctx context.Context, cfg Config) (*pgxpool.Pool, error) {
 	if err != nil {
 		return nil, err
 	}
-	pool, err := pgxpool.NewWithConfig(ctx, pc)
+	pool, err := openPinnedPool(ctx, pc)
 	if err != nil {
-		return nil, fmt.Errorf("create pool: %w", err)
-	}
-	if err := pool.Ping(ctx); err != nil {
-		pool.Close()
-		if refusal := startupParameterRefusal(err, pc.ConnConfig.RuntimeParams); refusal != nil {
-			return nil, refusal
-		}
-		return nil, fmt.Errorf("ping after connect: %w", err)
+		return nil, err
 	}
 	if err := verifySessionSettings(ctx, pool, sessionBounds(resolveTimeouts(cfg))); err != nil {
 		pool.Close()
@@ -172,6 +195,32 @@ func NewPool(ctx context.Context, cfg Config) (*pgxpool.Pool, error) {
 		return nil, err
 	}
 	return pool, nil
+}
+
+// openPinnedPool opens a pool from pc and pings it. A pooler that refuses a
+// startup parameter the pool also sets by statement is retried without it
+// (dropRefusedLoginSetting), and the bounds and output format still reach
+// the session through AfterConnect, which verifySessionSettings then reads
+// back. Any other refusal is returned typed as ErrStartupParameterRefused.
+func openPinnedPool(ctx context.Context, pc *pgxpool.Config) (*pgxpool.Pool, error) {
+	for {
+		pool, err := pgxpool.NewWithConfig(ctx, pc)
+		if err != nil {
+			return nil, fmt.Errorf("create pool: %w", err)
+		}
+		err = pool.Ping(ctx)
+		if err == nil {
+			return pool, nil
+		}
+		pool.Close()
+		if _, ok := dropRefusedLoginSetting(err, pc.ConnConfig.RuntimeParams); ok {
+			continue
+		}
+		if refusal := startupParameterRefusal(err, pc.ConnConfig.RuntimeParams); refusal != nil {
+			return nil, refusal
+		}
+		return nil, fmt.Errorf("ping after connect: %w", err)
+	}
 }
 
 // proveSessionAffinity runs the affinity proof on one of the pool's own
@@ -358,7 +407,8 @@ func buildPoolConfig(cfg Config) (*pgxpool.Config, error) {
 	// well as transaction mode, so an operator connecting through a
 	// session-mode endpoint would otherwise silently run unbounded. A SET
 	// is an ordinary statement that no pooler strips, and in session mode
-	// it persists for the connection's life.
+	// it persists for the connection's life. It is also why a login refused
+	// over one of these parameters is retried without it (openPinnedPool).
 	//
 	// The bounds are applied before the search_path repair so that the
 	// repair's own statements run under them too. The output format is
@@ -377,6 +427,11 @@ func buildPoolConfig(cfg Config) (*pgxpool.Config, error) {
 
 	if err := configureTLS(pc, cfg); err != nil {
 		return nil, err
+	}
+	if cfg.RequirePQTLS {
+		if err := requirePQTLS(&pc.ConnConfig.Config); err != nil {
+			return nil, err
+		}
 	}
 
 	if err := sizePool(pc, cfg); err != nil {
@@ -401,7 +456,9 @@ func buildPoolConfig(cfg Config) (*pgxpool.Config, error) {
 		pc.ConnConfig.DefaultQueryExecMode = cfg.QueryExecMode
 	}
 	if cfg.BeforeConnect != nil {
-		pc.BeforeConnect = cfg.BeforeConnect
+		pc.BeforeConnect = func(ctx context.Context, cc *pgx.ConnConfig) error {
+			return runBeforeConnect(ctx, cfg, cc)
+		}
 	}
 	if cfg.Logger != nil {
 		pc.ConnConfig.Tracer = &tracelog.TraceLog{

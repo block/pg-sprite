@@ -53,10 +53,12 @@ decoding, a shadow that would not fit `--free-disk`, a table shape the route doe
 or a role without the route's privileges ends the dry run in the run's own refusal verdict,
 exit 2, and otherwise it prints the plan the run executes, whose `apply:` line is the same
 command without `--dry-run`. So the run's command line with `--dry-run` added previews that
-run, except for two refusals the run makes under the table's lock from a stopped run's row: `restart-swap-committed`, when `--restart` names a run whose swap already committed (rerun without `--restart` to finish it), and `resume-row-terminal`, when a finished `--keep-old` run's retained source still stands (end the rollback window first); the dry run reports the plan for both. A pipeline keeps one command line for both. `migrate --desired --dry-run` takes
+run, including the two refusals the run makes from the table's checkpoint row: `restart-swap-committed`, when `--restart` names a run whose swap already committed (rerun without `--restart` to finish it), and `resume-row-terminal`, when a finished `--keep-old` run's retained source still stands (end the rollback window first); the dry run reads that row and the catalog without the table's lock, and the run reads them again under it. The other refusals a `--restart` makes from the row, a slot the row names that is not the table's own and a cutover row whose swap the catalog cannot call, are left to the run, so a clean dry run does not promise that a restart over such a row starts. A pipeline keeps one command line for both. `migrate --desired --dry-run` takes
 `--free-disk`, `--slot-lag-ceiling`, `--cutover-attempts`, and `--keep-old` as the run does and makes the run's
-admission check: the route's preflight, once, against the live table, before any planned
-statement runs, writing nothing, ending in the run's own whole-plan refusal when it refuses. A
+admission check: the route's preflight, once, against the live table, and then the `resume-row-terminal`
+reading of the table's checkpoint row, before any planned statement runs, writing nothing, ending in
+the run's own whole-plan refusal when it refuses; the run makes the same check, so it refuses the plan
+before a native statement ahead of the copy-and-swap one commits. A
 copy-and-swap statement planned after another statement is checked again when the run reaches
 it, against the table that statement leaves, and the dry run's plan says so. With
 `--desired`, a derived plan that routes any statement to copy-and-swap is refused whole,
@@ -110,7 +112,9 @@ Both:
   for the table's owner itself: the shadow is built as the owner, so a grant to the engine
   role alone is refused as `insufficient-privileges` with the owner's `GRANT`. A resume that
   only finishes a swap that already committed, and a `discard` that drops a shadow, create
-  nothing and ask the owner for `USAGE` alone;
+  nothing and ask the owner for `USAGE` alone. Every such resume is asked, including one
+  under `--keep-old` and one whose retained source is already gone: the check runs before
+  the run's options are known and asks every finish alike;
 - `--free-disk`, described next.
 
 A table with several shapes copy-and-swap doesn't carry is refused once, with all of them.
@@ -359,7 +363,10 @@ stops the discard before the lock is requested, with `executor.LingeringHolderEr
 (`budget-lock-exceeded`), beside the shadow already dropped. A `--restart` of the same run
 takes the fence off without this wait, as the table above says. The shadow drop locks the shadow
 alone, which no application reads, so it requests its lock at once, and a session holding the
-shadow past the budget stops the discard with SQLSTATE `55P03` before anything is dropped.
+shadow past the budget stops the discard with SQLSTATE `55P03` before anything is dropped. A
+drop whose request waits out the budget carries an `executor.BudgetError` on the lock beside
+that server error, so it is `budget-lock-exceeded` too, and the discard report's `cause` names
+that code for every one of these stops.
 Either way a second discard finishes the job
 ([Abandon a stopped copy-and-swap run](cli.md#abandon-a-stopped-copy-and-swap-run)).
 

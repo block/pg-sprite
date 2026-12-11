@@ -338,6 +338,16 @@ func TestCreateFailureDetailNamesWhatTheStepLeft(t *testing.T) {
 	assert.Contains(t, unverified, "committed and was not rolled back")
 	assert.Contains(t, unverified, "unproven")
 	assert.NotContains(t, unverified, "the step's bounded attempt failed and rolled back")
+
+	// A wait outside the lock queue that the caller stopped ran no attempt,
+	// so the detail says the step was not attempted and the verdict names
+	// no lock holder.
+	stopped := &executor.SequenceStepError{Step: 1, Total: 2, Err: &executor.LockWaitError{Err: context.Canceled}}
+	waited := createFailureDetail(stopped)
+	assert.Contains(t, waited, "the step was not attempted")
+	assert.NotContains(t, waited, "bounded attempt")
+	failed := WithServerError(verdict.Verdict{Outcome: verdict.OutcomeFailed, Detail: waited}, stopped)
+	assert.Nil(t, failed.LockHolder)
 }
 
 // A pin of the fingerprint a dry run gives its refused preview of a

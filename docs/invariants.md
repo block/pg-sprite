@@ -1266,15 +1266,20 @@ database; the unwind in `pkg/executor/partitioned_index_unwind.go` (`proveUnwind
 `TestBuildPartitionedIndexNamesWhatRemainsWhenItsUnwindIsLockedOut`, and
 `TestBuildPartitionedIndexKeepsTheParentOverAnAdoptedIndex`; and
 `DropUnfinishedPartitionedIndex` for a partitioned table's leftover, with held-lock,
-visible-builder, and turned-valid refusal tests that drop nothing, and the same stops and
-a replica identity refusal through `migrate.RunDesired` (`dropPlannedUnfinishedPartitionedIndex`,
+visible-builder, turned-valid, and replica identity refusal tests that drop nothing, and the
+same stops through `migrate.RunDesired` (`dropPlannedUnfinishedPartitionedIndex`,
 `plannedUnfinishedPartitionedIndexDrop`), with
-`TestRunDesiredRefusesTheUnfinishedPartitionedIndexDropWhenTheTableLockIsNotGranted` and
+`TestRunDesiredStopsTheUnfinishedPartitionedIndexDropOfAnIndexThatTurnedValid`,
+`TestRunDesiredRefusesTheUnfinishedPartitionedIndexDropOfAReplicaIdentityIndex`,
+`TestRunDesiredRefusesTheUnfinishedPartitionedIndexDropWhenTheTableLockIsNotGranted`, and
 `TestRunDesiredLeavesAnUnattachedPartitionIndexWhenItDropsTheLeftover`; its imperative front
 door, `pkg/migrate` (`GateWithCatalog`, `admitUnfinishedPartitionedIndexDrop`), with
 `TestRunDropsAnUnfinishedPartitionedIndexBuildsLeftover`,
 `TestRunStopsTheUnfinishedIndexDropWhileTheTableLockIsHeld`,
-`TestRunStopsTheUnfinishedIndexDropWhileAPartitionIndexIsBuilding`, and
+`TestRunStopsTheUnfinishedIndexDropWhileAPartitionIndexIsBuilding`,
+`TestRunStopsTheUnfinishedPartitionedIndexDropOfAnIndexThatTurnedValid`,
+`TestRunRefusesTheUnfinishedPartitionedIndexDropOfAReplicaIdentityIndex`,
+`TestRunRefusesTheUnfinishedPartitionedIndexDropWhenTheTableLockIsNotGranted`, and
 `TestRunKeepsTheBlockingDropRefusalForAValidPartitionedIndex`, and in `internal/cli`
 `TestMigrateDropsAnUnfinishedPartitionedIndexBuildsLeftover` and
 `TestMigrateStopsTheUnfinishedIndexDropWhileTheTableLockIsHeld`. *Source:*
@@ -1453,7 +1458,8 @@ table since dropped refuses a create at the name
 `AdmitCreatePartition`, in its dry run, over a run stopped on a table of the new partition's
 name (`TestRunRefusesToCreateAPartitionOverAStoppedCopySwapRun`); and `AdmitStoppedRun`,
 `AdmitPlanStoppedRun`, and `AdmitRowSecurityStoppedRun` in the dry runs, which end in the
-refusal the apply gives, beside `ResumesStoppedRun`, which reads the same row to plan the resume
+refusal the apply gives, beside `ResumesStoppedRun`, which answers from the same read of the row
+(`ReadStoppedRun`) to plan the resume
 of the stopped statement and runs nothing, in the imperative dry run and for the first
 statement of the desired-state dry run's plan. The row security executors read no row themselves: a host reaches them
 through the migrate doors. `ALTER TYPE ... ADD VALUE` is exempt: it locks no table and changes
@@ -1848,7 +1854,12 @@ naming the owner and the `GRANT` and pinned by
 `TestCopyAndSwapRefusesAnOwnerThatCannotCreateInTheSchema` — `USAGE` alone for a run that
 only finishes a committed swap (`CopySwapHeld.SwapCommitted`), which creates nothing and
 drops the retained source as the owner, pinned by
-`TestCheckCopySwapAsksFinishingACommittedSwapForTheOwnersUsageAlone`, and the same
+`TestCheckCopySwapAsksFinishingACommittedSwapForTheOwnersUsageAlone`, asked of every
+finish, one under `KeepOld` and one whose retained source is already gone included, and
+not met by a membership the owner does not inherit, pinned by
+`TestCheckCopySwapAsksAKeepOldFinishOfACommittedSwapForTheOwnersUsage`,
+`TestCheckCopySwapAsksAFinishWhoseRetainedSourceWasDroppedByHandForTheOwnersUsage`, and
+`TestCheckCopySwapRefusesAFinishWhoseOwnerHoldsUsageOnlyThroughARoleItDoesNotInherit`, and the same
 `USAGE` alone checked by `Runner.Discard` before it drops a shadow
 (`CheckCopySwapOwnerUsage`), pinned by
 `TestRunnerDiscardRefusesAnOwnerWithoutSchemaUsageBeforeDroppingAnything`, and by
@@ -2367,7 +2378,10 @@ Each refusal is a preflight **error with a stated reason** — never a warning, 
   `TestRunSequenceDroppingRefusesAColumnAPartitionUsesOnItsOwn`; `ErrDroppedIndexDrift` for a refused index drop and
   `ErrDroppedIndexReplaced` for one that dropped an unreviewed index; `ExecuteDropTable`,
   the Go API for a table drop no front door runs, which takes the reviewed definition and
-  re-reads the table under its lock, `TestExecuteDropTableRefusesATableThatChanged`),
+  re-reads the table under its lock, `TestExecuteDropTableRefusesATableThatChanged`, and
+  `ExecuteQuarantineTable`, which makes the same checks and moves the table into a schema of its
+  own only once the same drop, tried and rolled back, would succeed,
+  `TestExecuteQuarantineTableRefusesATableAViewReads`),
   `pkg/migrate` (`executePlan`, which runs no destructive statement that carries no dropped
   definition), `pkg/schemadiff` (`ReadDroppedObject`, `UnlistedDependents`; `Diff` plans every `NOT NULL`
   drop ahead of any statement that can rebuild the table), `pkg/plan` (`Fingerprint`, which

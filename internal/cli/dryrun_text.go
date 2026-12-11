@@ -89,14 +89,14 @@ func writeDependentHelp(w *stickyWriter, d planner.Decision) {
 			return
 		}
 		if d.Reason != reason {
-			text = "the change is also blocked by " + planner.DependentsPhrase(singular, plural, names) + ": " + text
+			text = "The change is also blocked by " + planner.DependentsPhrase(singular, plural, names) + ". " + text
 		}
 		w.diag("help", "", text)
 	}
 	if len(d.DependentViews) > 0 {
 		text := d.ViewsHelp()
 		if d.Reason != planner.ReasonDependentView {
-			text = "the change is also blocked by " + d.ViewsPhrase() + ": " + text
+			text = "The change is also blocked by " + d.ViewsPhrase() + ". " + text
 		}
 		w.diag("help", "", text)
 	}
@@ -344,7 +344,7 @@ func rewriteRequiredRefusalText(ps plan.Statement) string {
 // copy-and-swap run stopped on its table, in place of the copy-and-swap
 // build the statement would otherwise start.
 func writeResumeNote(w *stickyWriter, runner string, resume plan.Resume) {
-	w.diag("note", "", runner+" will resume the copy-and-swap run of this statement stopped in phase "+resume.Phase+
+	w.diag("note", "", runner+" will resume the copy-and-swap run of this statement stopped in phase "+string(resume.Phase)+
 		": it carries on from that phase with what the run left standing, whatever the statement routes to against the table's current shape")
 }
 
@@ -531,6 +531,8 @@ func targetText(report plan.Report) string {
 		fmt.Fprintf(&b, "%s.%s", report.Schema, report.Table)
 	case report.Type != "":
 		fmt.Fprintf(&b, "enum type %s.%s", report.Schema, report.Type)
+	case report.Sequence != "":
+		fmt.Fprintf(&b, "sequence %s.%s", report.Schema, report.Sequence)
 	default:
 		b.WriteString("no single table target")
 	}
@@ -592,6 +594,8 @@ func impactText(r planner.Reason) string {
 		return "the column's new type forces a full table rewrite, or a rebuild of every index on the column (every partition's, on a partitioned table), under an exclusive lock that blocks reads and writes"
 	case planner.ReasonRelocation:
 		return "physically moves the table's storage: rewrite-scale I/O under an exclusive lock that blocks reads and writes"
+	case planner.ReasonNoOnlineForm:
+		return "blocks as written, and PostgreSQL has no online form of it on this table"
 	case planner.ReasonPartitionParentLock:
 		return "takes a brief exclusive lock on the partitioned parent, briefly blocking access to every partition"
 	case planner.ReasonReplicaIdentity:

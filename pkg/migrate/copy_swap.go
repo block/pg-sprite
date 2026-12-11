@@ -333,13 +333,14 @@ func (o CopySwapOptions) environment() preflight.CopySwapEnvironment {
 // checkCopySwap is the route's preflight for the table:
 // schemachange.CheckCopySwap under the options' environment, which asks a
 // resume only for the disk left to grow and checks a run that starts over
-// (Restart) as a fresh run.
-func checkCopySwap(ctx context.Context, pool *pgxpool.Pool, store *checkpoint.Store, schema, table string, o CopySwapOptions) (preflight.CopySwapTarget, error) {
+// (Restart) as a fresh run. rows is the store the run reads its row
+// from, or a row the caller already read.
+func checkCopySwap(ctx context.Context, pool *pgxpool.Pool, rows schemachange.CheckpointReader, schema, table string, o CopySwapOptions) (preflight.CopySwapTarget, error) {
 	start := schemachange.CopySwapResume
 	if o.Restart != "" {
 		start = schemachange.CopySwapRestart
 	}
-	return schemachange.CheckCopySwap(ctx, pool, store, schema, table, o.environment(), start)
+	return schemachange.CheckCopySwap(ctx, pool, rows, schema, table, o.environment(), start)
 }
 
 // copyAndSwap runs a statement the router assigned to the copy-and-swap
