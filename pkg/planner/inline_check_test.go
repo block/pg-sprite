@@ -12,13 +12,13 @@ import (
 
 // An ADD COLUMN with a constant default and an unnamed inline CHECK
 // validates the check under the ADD COLUMN's ACCESS EXCLUSIVE lock, so the
-// decision is safer-idiom and its safer sequence adds the column alone, the
-// check NOT VALID, and then validates it online. The check takes the name
-// the server would give it on this table: tickets_status_check is already
-// used in the schema, so the next pass number. The column step is the
-// catalog-only fast default the server proved; the check's NOT VALID step
-// is not proven, because the expression proof does not cover an inline
-// check.
+// decision is safer-idiom and its safer sequence adds the column and the
+// check NOT VALID in one statement, then validates the check online. The
+// check takes the name the server would give it on this table:
+// tickets_status_check is already used in the schema, so the next pass
+// number. No step is catalog-only, though the server proved the column's
+// fast default: the first step parses the check's expression under the
+// lock, which the expression proof does not cover for an inline check.
 func TestClassifyAddColumnWithInlineCheckSplitsIt(t *testing.T) {
 	d := classifyWithFacts(t, `ALTER TABLE public.tickets
     ADD COLUMN status text NOT NULL DEFAULT 'new' CHECK (status IN ('new', 'reviewed'))`,
@@ -31,26 +31,24 @@ func TestClassifyAddColumnWithInlineCheckSplitsIt(t *testing.T) {
 	assert.Equal(t, planner.ReasonSaferIdiom, d.Reason)
 	assert.False(t, d.ProvenCatalogOnly, "the submitted form validates every row")
 	assert.Equal(t, []string{
-		"ALTER TABLE public.tickets ADD COLUMN status text NOT NULL DEFAULT 'new'",
-		"ALTER TABLE public.tickets ADD CONSTRAINT tickets_status_check1 CHECK (status IN ('new', 'reviewed')) NOT VALID",
+		"ALTER TABLE public.tickets ADD COLUMN status text NOT NULL DEFAULT 'new', " +
+			"ADD CONSTRAINT tickets_status_check1 CHECK (status IN ('new', 'reviewed')) NOT VALID",
 		"ALTER TABLE public.tickets VALIDATE CONSTRAINT tickets_status_check1",
 	}, d.SaferSQL)
 	assert.Equal(t, planner.ExecutionAutocommit, d.SaferSQLExecution)
-	assert.Equal(t, []string{"ALTER TABLE public.tickets ADD COLUMN status text NOT NULL DEFAULT 'new'"}, d.CatalogOnlySteps)
+	assert.Empty(t, d.CatalogOnlySteps)
 }
 
-// A named inline check keeps its name in both of its steps. Offline, with
-// no proof run, the column step is not marked catalog-only.
+// A named inline check keeps its name in both of its steps.
 func TestClassifyAddColumnWithNamedInlineCheckKeepsItsName(t *testing.T) {
 	plan, err := planner.Classify("ALTER TABLE tickets ADD COLUMN priority int CONSTRAINT tickets_priority_range CHECK (priority BETWEEN 1 AND 5)", planner.Facts{})
 	require.NoError(t, err)
 	require.Len(t, plan.Decisions, 1)
 	assert.Equal(t, []string{
-		"ALTER TABLE tickets ADD COLUMN priority int",
-		"ALTER TABLE tickets ADD CONSTRAINT tickets_priority_range CHECK (priority BETWEEN 1 AND 5) NOT VALID",
+		"ALTER TABLE tickets ADD COLUMN priority int, " +
+			"ADD CONSTRAINT tickets_priority_range CHECK (priority BETWEEN 1 AND 5) NOT VALID",
 		"ALTER TABLE tickets VALIDATE CONSTRAINT tickets_priority_range",
 	}, plan.Decisions[0].SaferSQL)
-	assert.Empty(t, plan.Decisions[0].CatalogOnlySteps, "no proof was run, so the column step is not proven")
 }
 
 // The shapes the split does not carry stay safer-idiom with no sequence,

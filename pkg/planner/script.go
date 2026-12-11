@@ -21,8 +21,9 @@ type ScriptClassifier struct {
 // Classify parses and routes sql, the script's next statement, as
 // [Classify] does, then records the constraint names it leaves: each
 // constraint an ALTER TABLE adds, by its stated name or the name its NOT
-// VALID sequence states, less each it drops. Any other constraint added
-// unnamed is not recorded, since the planner states no name for it.
+// VALID sequence states, and each inline check an ADD COLUMN's safer
+// sequence names, less each it drops. Any other constraint added unnamed is
+// not recorded, since the planner states no name for it.
 func (c *ScriptClassifier) Classify(sql string) (Plan, error) {
 	st, err := statement.ParseOne(sql)
 	if err != nil {
@@ -52,11 +53,39 @@ func (c *ScriptClassifier) Classify(sql string) (Plan, error) {
 			if name != "" {
 				c.claim(st.Schema(), name)
 			}
+		case statement.OpAddColumn:
+			names, err := inlineCheckNames(plan.Decisions[i])
+			if err != nil {
+				return Plan{}, err
+			}
+			for _, name := range names {
+				c.claim(st.Schema(), name)
+			}
 		case statement.OpDropConstraint:
 			delete(c.names[st.Schema()], op.Name)
 		}
 	}
 	return plan, nil
+}
+
+// inlineCheckNames are the names an ADD COLUMN's safer sequence states for
+// the inline checks it adds in its first step, none when d carries no
+// sequence.
+func inlineCheckNames(d Decision) ([]string, error) {
+	if len(d.SaferSQL) == 0 {
+		return nil, nil
+	}
+	ops, err := statement.ParseOps(d.SaferSQL[0])
+	if err != nil {
+		return nil, fmt.Errorf("read the checks the safer sequence adds: %w", err)
+	}
+	var names []string
+	for _, op := range ops {
+		if op.Kind == statement.OpAddConstraint {
+			names = append(names, op.Name)
+		}
+	}
+	return names, nil
 }
 
 // addedConstraintName is the name op's constraint gets: the one it states,

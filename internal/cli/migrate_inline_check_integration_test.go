@@ -19,8 +19,8 @@ import (
 
 // An ADD COLUMN with an inline CHECK would validate the check against every
 // row under the ADD COLUMN's ACCESS EXCLUSIVE lock. migrate --alter runs it
-// as the column added alone (a fast default), the check added NOT VALID,
-// and an online VALIDATE. The dry run plans those three steps, the apply
+// as one statement that adds the column (a fast default) and the check
+// NOT VALID, then an online VALIDATE. The dry run plans those two steps, the apply
 // runs exactly them, and the table ends with the column, its default on
 // every row, and a validated check under the name PostgreSQL gives an
 // unnamed inline check: the table, the one column it reads, and "check".
@@ -51,8 +51,8 @@ func TestMigrateAddsAColumnWithAnInlineCheckOnline(t *testing.T) {
 	assert.Equal(t, router.DispositionExecute, planned.Disposition)
 	assert.Equal(t, planner.ExecutionAutocommit, planned.Execution)
 	assert.Equal(t, []string{
-		fmt.Sprintf("ALTER TABLE %s.tickets ADD COLUMN status text NOT NULL DEFAULT 'new'", schema),
-		fmt.Sprintf("ALTER TABLE %s.tickets ADD CONSTRAINT tickets_status_check CHECK (status IN ('new', 'reviewed')) NOT VALID", schema),
+		fmt.Sprintf("ALTER TABLE %s.tickets ADD COLUMN status text NOT NULL DEFAULT 'new', "+
+			"ADD CONSTRAINT tickets_status_check CHECK (status IN ('new', 'reviewed')) NOT VALID", schema),
 		fmt.Sprintf("ALTER TABLE %s.tickets VALIDATE CONSTRAINT tickets_status_check", schema),
 	}, planned.ExecSQL)
 

@@ -1963,7 +1963,7 @@ func classifyOp(op statement.Op, st statement.Statement, facts Facts, sql string
 			// rewrite and routing fails closed.
 			d.Route, d.Reason = RouteNative, ReasonSaferIdiom
 			if single {
-				d.SaferSQL, d.CatalogOnlySteps = inlineCheckSequence(op, st, sql, facts)
+				d.SaferSQL = inlineCheckSequence(op, st, sql, facts)
 			}
 		case op.Default != statement.DefaultNone:
 			// A constant, or an expression the server proved it stores

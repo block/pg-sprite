@@ -70,7 +70,7 @@ rows:
     front_doors:
       migrate: supported
       diff: supported
-    reason_notes: "As written, the check is validated against every row under the `ADD COLUMN`'s `ACCESS EXCLUSIVE` lock. A single-operation `ADD COLUMN` whose inline constraints are plain `CHECK`s runs as the column added alone, then each check `ADD CONSTRAINT ... NOT VALID`, then each `VALIDATE CONSTRAINT` online; the steps commit one at a time. The column step must itself be the metadata-only or fast-default add, or the statement is not split. An unnamed check takes the name PostgreSQL would give it (`<table>_<column>_check` when the expression reads only that column, else `<table>_check`, numbered past names the schema already uses). Rows that break the check fail the `VALIDATE` step with `data-fault`, leaving the column and the `NOT VALID` check, which already enforces every new write. A `NO INHERIT` check, `ADD COLUMN IF NOT EXISTS`, and a statement with another operation are refused with `not-native-safe-rewrite-required`"
+    reason_notes: "As written, the check is validated against every row under the `ADD COLUMN`'s `ACCESS EXCLUSIVE` lock. A single-operation `ADD COLUMN` whose inline constraints are plain `CHECK`s runs as one statement that adds the column and each check `NOT VALID`, then each `VALIDATE CONSTRAINT` online; see [safer-sequences.md](safer-sequences.md#the-substitutions-the-planner-makes-today) for naming, failure, and the shapes refused with `not-native-safe-rewrite-required`"
   - id: add-column-with-inline-unique-primary-key-references
     area: "column_changes"
     operation: "`ADD COLUMN` with inline `UNIQUE`/`PRIMARY KEY`/`REFERENCES`"

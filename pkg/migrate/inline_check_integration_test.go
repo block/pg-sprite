@@ -18,9 +18,9 @@ import (
 
 // An inline CHECK that existing rows break runs as far as its online
 // VALIDATE, which fails with the server's check_violation: the column and
-// the check, NOT VALID, were committed by the two steps before it, and the
-// check already rejects every new write that breaks it. The verdict is the
-// permanent data fault on the third step. Here the check compares the new
+// the check, NOT VALID, were committed together by the step before it, and
+// the check already rejects every new write that breaks it. The verdict is
+// the permanent data fault on the second step. Here the check compares the new
 // column's default, 10, with each row's existing qty, and two rows hold
 // more than 10.
 func TestRunAddColumnWithInlineCheckRowsBreakFailsAtValidate(t *testing.T) {
@@ -46,11 +46,11 @@ func TestRunAddColumnWithInlineCheckRowsBreakFailsAtValidate(t *testing.T) {
 	assert.Equal(t, "23514", pgErr.Code)
 	assert.Equal(t, verdict.OutcomeFailed, v.Outcome)
 	assert.Equal(t, string(executor.CodeDataFault), v.Code)
-	assert.Equal(t, 3, v.FailedStep, "the VALIDATE CONSTRAINT step is the third of the three")
+	assert.Equal(t, 2, v.FailedStep, "the VALIDATE CONSTRAINT step is the second of the two")
 	assert.Equal(t, fmt.Sprintf("ALTER TABLE %s.orders VALIDATE CONSTRAINT orders_qty_within_max", schema), v.FailedStepSQL)
 	assert.Equal(t, []string{
-		fmt.Sprintf("ALTER TABLE %s.orders ADD COLUMN max_qty int NOT NULL DEFAULT 10", schema),
-		fmt.Sprintf("ALTER TABLE %s.orders ADD CONSTRAINT orders_qty_within_max CHECK (qty <= max_qty) NOT VALID", schema),
+		fmt.Sprintf("ALTER TABLE %s.orders ADD COLUMN max_qty int NOT NULL DEFAULT 10, "+
+			"ADD CONSTRAINT orders_qty_within_max CHECK (qty <= max_qty) NOT VALID", schema),
 	}, v.ExecutedSQL, "the column and the NOT VALID check committed before the validation failed")
 
 	var validated bool
@@ -93,8 +93,8 @@ func TestRunAddColumnWithInlineCheckNamesItPastATakenName(t *testing.T) {
 	v, err := migrate.Run(t.Context(), pool, parseOne(t, fmt.Sprintf(sql, schema)), runOptions())
 	require.NoError(t, err)
 	assert.Equal(t, verdict.OutcomeExecuted, v.Outcome, v.Detail)
-	require.Len(t, v.ExecutedSQL, 3)
-	assert.Equal(t, fmt.Sprintf("ALTER TABLE %s.orders VALIDATE CONSTRAINT orders_status_check1", schema), v.ExecutedSQL[2])
+	require.Len(t, v.ExecutedSQL, 2)
+	assert.Equal(t, fmt.Sprintf("ALTER TABLE %s.orders VALIDATE CONSTRAINT orders_status_check1", schema), v.ExecutedSQL[1])
 
 	// The same statement, run as written on a twin table, is the oracle
 	// for the name.

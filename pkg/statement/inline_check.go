@@ -15,14 +15,15 @@ import (
 var ErrInlineCheckNotSplittable = errors.New("statement is not a lone ADD COLUMN whose only inline constraints are plain CHECKs")
 
 // InlineCheckSplit is a lone ADD COLUMN with inline CHECKs taken apart into
-// the steps that add the column and then each check online.
+// the steps that add the column with each check unvalidated, then validate
+// each check online.
 type InlineCheckSplit struct {
-	// AddColumn is the ADD COLUMN without its inline CHECKs, every other
-	// clause of the column kept as written.
-	AddColumn string
-	// AddNotValid adds each check as ALTER TABLE ... ADD CONSTRAINT ...
-	// CHECK (...) NOT VALID, in the order the column declares them.
-	AddNotValid []string
+	// AddColumnAndChecks is one ALTER TABLE that adds the column without its
+	// inline CHECKs, every other clause of the column kept as written, and
+	// then adds each check as ADD CONSTRAINT ... CHECK (...) NOT VALID, in
+	// the order the column declares them. As one statement it commits whole
+	// or not at all, so the column never stands without its checks.
+	AddColumnAndChecks string
 	// Validate validates each check, in the same order.
 	Validate []string
 	// Constraints are the checks' names, in the same order: the name the
@@ -33,10 +34,10 @@ type InlineCheckSplit struct {
 
 // SplitInlineChecks takes apart a single-command ALTER TABLE ... ADD COLUMN
 // whose inline constraints, beside its DEFAULT, NULL, and NOT NULL, are
-// CHECKs alone. The column comes back added without them, and each check as
-// its own ADD CONSTRAINT ... NOT VALID and VALIDATE CONSTRAINT, reusing the
-// statement's relation, as written, and each check's expression node
-// unchanged.
+// CHECKs alone. It comes back as one ALTER TABLE that adds the column
+// without them and each check as ADD CONSTRAINT ... NOT VALID, then a
+// VALIDATE CONSTRAINT per check, reusing the statement's relation, as
+// written, and each check's expression node unchanged.
 //
 // PostgreSQL names an unnamed inline CHECK the way it names an unnamed ADD
 // CHECK: after the table, and after the column only when the expression
@@ -45,8 +46,9 @@ type InlineCheckSplit struct {
 // The column itself is not on the live table yet, so it is added to
 // naming.Columns when those are known. Two checks that would end up under
 // one name are refused: PostgreSQL refuses the submitted statement too. A
-// stated name the table already uses fails the check's NOT VALID step with
-// a duplicate-object error, after the column has been added.
+// check the server cannot add — an expression that names no column, a type
+// error, a stated name the table already uses — fails the first statement,
+// which then adds nothing, as the submitted statement would.
 //
 // Refused with ErrInlineCheckNotSplittable: more than one command, an
 // inline UNIQUE, PRIMARY KEY, or REFERENCES, which need an index build or
@@ -77,9 +79,7 @@ func SplitInlineChecks(sql string, naming ConstraintNaming) (InlineCheckSplit, e
 	}
 	column.Constraints = kept
 	split := InlineCheckSplit{}
-	if split.AddColumn, err = deparseOne(node); err != nil {
-		return InlineCheckSplit{}, fmt.Errorf("deparse column %s without its inline checks: %w", column.GetColname(), err)
-	}
+	cmds := []*pganalyze.AlterTableCmd{cmd}
 
 	naming = withAddedColumn(naming, column.GetColname())
 	table := alter.GetRelation().GetRelname()
@@ -94,15 +94,11 @@ func SplitInlineChecks(sql string, naming ConstraintNaming) (InlineCheckSplit, e
 		split.Constraints = append(split.Constraints, con.GetConname())
 		con.SkipValidation = true
 		con.InitiallyValid = false
-		add, err := deparseOne(alterTableCommand(alter, &pganalyze.AlterTableCmd{
+		cmds = append(cmds, &pganalyze.AlterTableCmd{
 			Subtype:  pganalyze.AlterTableType_AT_AddConstraint,
 			Def:      &pganalyze.Node{Node: &pganalyze.Node_Constraint{Constraint: con}},
 			Behavior: pganalyze.DropBehavior_DROP_RESTRICT,
-		}))
-		if err != nil {
-			return InlineCheckSplit{}, fmt.Errorf("deparse inline check %q of column %s: %w", con.GetConname(), column.GetColname(), err)
-		}
-		split.AddNotValid = append(split.AddNotValid, add)
+		})
 		validate, err := deparseOne(alterTableCommand(alter, &pganalyze.AlterTableCmd{
 			Subtype:  pganalyze.AlterTableType_AT_ValidateConstraint,
 			Name:     con.GetConname(),
@@ -112,6 +108,9 @@ func SplitInlineChecks(sql string, naming ConstraintNaming) (InlineCheckSplit, e
 			return InlineCheckSplit{}, fmt.Errorf("deparse validation of inline check %q of column %s: %w", con.GetConname(), column.GetColname(), err)
 		}
 		split.Validate = append(split.Validate, validate)
+	}
+	if split.AddColumnAndChecks, err = deparseOne(alterTableCommand(alter, cmds...)); err != nil {
+		return InlineCheckSplit{}, fmt.Errorf("deparse column %s with its inline checks NOT VALID: %w", column.GetColname(), err)
 	}
 	return split, nil
 }
@@ -154,12 +153,16 @@ func withAddedColumn(naming ConstraintNaming, column string) ConstraintNaming {
 }
 
 // alterTableCommand is an ALTER TABLE on alter's relation, as written, with
-// alter's IF EXISTS, carrying cmd alone.
-func alterTableCommand(alter *pganalyze.AlterTableStmt, cmd *pganalyze.AlterTableCmd) *pganalyze.Node {
+// alter's IF EXISTS, carrying cmds in order.
+func alterTableCommand(alter *pganalyze.AlterTableStmt, cmds ...*pganalyze.AlterTableCmd) *pganalyze.Node {
+	nodes := make([]*pganalyze.Node, 0, len(cmds))
+	for _, cmd := range cmds {
+		nodes = append(nodes, &pganalyze.Node{Node: &pganalyze.Node_AlterTableCmd{AlterTableCmd: cmd}})
+	}
 	return &pganalyze.Node{Node: &pganalyze.Node_AlterTableStmt{AlterTableStmt: &pganalyze.AlterTableStmt{
 		Relation:  alter.GetRelation(),
 		Objtype:   pganalyze.ObjectType_OBJECT_TABLE,
 		MissingOk: alter.GetMissingOk(),
-		Cmds:      []*pganalyze.Node{{Node: &pganalyze.Node_AlterTableCmd{AlterTableCmd: cmd}}},
+		Cmds:      nodes,
 	}}}
 }

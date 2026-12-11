@@ -266,16 +266,15 @@ func TestAdviseAddColumnGuidanceChainEndsInConstructedRewrite(t *testing.T) {
 }
 
 // An inline CHECK on ADD COLUMN gets the split as its rewrite: the column
-// alone, then the check NOT VALID under the name the server would give it,
-// then its validation, with the caveats of the NOT VALID pattern.
+// and the check NOT VALID, under the name the server would give it, in one
+// statement, then its validation, with the caveats of the NOT VALID pattern.
 func TestAdviseInlineCheckRecommendsTheSplit(t *testing.T) {
 	report, err := suggest.Advise("ALTER TABLE t ADD COLUMN x int DEFAULT 1 CHECK (x > 0)")
 	require.NoError(t, err)
 	require.Len(t, report.Suggestions, 1)
 	s := report.Suggestions[0]
 	assert.Equal(t, []string{
-		"ALTER TABLE t ADD COLUMN x int DEFAULT 1",
-		"ALTER TABLE t ADD CONSTRAINT t_x_check CHECK (x > 0) NOT VALID",
+		"ALTER TABLE t ADD COLUMN x int DEFAULT 1, ADD CONSTRAINT t_x_check CHECK (x > 0) NOT VALID",
 		"ALTER TABLE t VALIDATE CONSTRAINT t_x_check",
 	}, s.Recommended)
 	assert.Equal(t, planner.ExecutionAutocommit, s.Execution)
