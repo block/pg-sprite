@@ -65,7 +65,12 @@ type attachKey struct {
 	// parentLiteral is the parent's qualified name as a quoted SQL literal,
 	// which a hash bound's satisfies_hash_partition names it by.
 	parentLiteral string
-	columns       []attachKeyColumn
+	// parentConstraint is the parent's own partition constraint when the
+	// parent is itself a partition, as pg_get_partition_constraintdef prints
+	// it: the AND of its bound and every ancestor's. It is empty for a root,
+	// and for a DEFAULT partition with no sibling to exclude.
+	parentConstraint string
+	columns          []attachKeyColumn
 }
 
 // boundValue is one value of the bound, resolved against its key column.
@@ -98,6 +103,12 @@ type attachBound struct {
 // stays in the DEFAULT partition whatever its other columns hold; for a
 // list, NOT of the listed values, which a NULL key passes unless the new
 // bound lists NULL.
+//
+// Under a parent that is itself a partition, the server proves the new
+// bound ANDed with the parent's own partition constraint, so check is that
+// constraint ANDed with the bound's. The DEFAULT partition is the parent's,
+// whose rows already meet the parent's constraint, and the server proves it
+// against the NOT of the new bound alone, so defaultExclusion stays that.
 func attachBoundCheck(key attachKey, bound attachBound) (check, defaultExclusion string, err error) {
 	if bound.strategy != key.strategy {
 		return "", "", fmt.Errorf("%w: the bound is a %s bound and the table is partitioned by %s",
@@ -105,15 +116,21 @@ func attachBoundCheck(key attachKey, bound attachBound) (check, defaultExclusion
 	}
 	switch key.strategy {
 	case statement.PartitionByRange:
-		return rangeBoundCheck(key, bound)
+		check, defaultExclusion, err = rangeBoundCheck(key, bound)
 	case statement.PartitionByList:
-		return listBoundCheck(key, bound)
+		check, defaultExclusion, err = listBoundCheck(key, bound)
 	case statement.PartitionByHash:
-		check, err := hashBoundCheck(key, bound)
-		return check, "", err
+		check, err = hashBoundCheck(key, bound)
 	default:
 		return "", "", fmt.Errorf("%w: unknown partition strategy %q", ErrInvariantViolation, key.strategy)
 	}
+	if err != nil {
+		return "", "", err
+	}
+	if key.parentConstraint != "" {
+		check = "(" + key.parentConstraint + ") AND " + check
+	}
+	return check, defaultExclusion, nil
 }
 
 // rangeBoundCheck mirrors get_qual_for_range: IS NOT NULL on every key
