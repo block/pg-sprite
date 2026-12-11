@@ -145,7 +145,10 @@ implementation time):
   headroom nor the slot lag ceiling: the run that finishes it builds nothing and decodes no
   WAL, it only drops the slot, drops the retained source (or under `KeepOld` takes its
   write fence off), and saves `done`, so a volume tight because the retained source is
-  still on it admits the cleanup. The target it returns reports `FinishesCommittedSwap`,
+  still on it admits the cleanup. For the same reason the finish is asked for no free
+  replication slot, and for one free WAL sender while its slot stands (`Held.Slot`), since
+  dropping that slot dials one replication connection; once the slot is gone it is asked
+  for none. The target it returns reports `FinishesCommittedSwap`,
   and a `Runner` handed it refuses with `finish-admission-stale`, writing nothing, when the
   row it finds under its lock asks for more than that cleanup. A `cutover` row whose swap
   did not commit, or whose outcome that read cannot call yet, is measured as any other
@@ -165,8 +168,9 @@ implementation time):
   it. Measure the free disk right before the call: a target checked at plan time is a
   forecast, and the apply checks again. A resume whose own slot still stands is asked for no
   free replication slot, since it reopens the stream on that slot or, in a reconcile, drops it
-  before it creates the replacement. Do not rebuild that chain by hand. How to classify each
-  refusal of these checks is in
+  before it creates the replacement. A resume that only finishes a committed swap is asked
+  for no free slot either, and for one free WAL sender while its slot stands. Do not rebuild
+  that chain by hand. How to classify each refusal of these checks is in
   [refusal-classes.md](refusal-classes.md#copy-and-swap-refused-keyed-on-copyswaprefusalcause).
   A shape refusal is a `*preflight.UnsupportedCopySwapShapeError`; its `Cause` is the first
   shape cause and its `Causes` lists every one the table has, each with `Detail` and

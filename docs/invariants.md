@@ -1874,7 +1874,13 @@ slot name's availability, slot and WAL-sender headroom — no free slot asked of
 whose own slot `MeasureResumeHeld` finds standing (`CopySwapHeld.Slot`), since a clean
 resume reopens its stream on that slot and a reconcile drops it before creating the
 replacement, pinned by `TestRefuseCopySwapEnvironmentAsksNoFreeSlotOfAResumeHoldingItsOwn`
-and `TestRunCopySwapResumeWithEverySlotInUseReusesItsOwnSlot` —
+and `TestRunCopySwapResumeWithEverySlotInUseReusesItsOwnSlot`; and, for a resume that only
+finishes a committed swap (`CopySwapHeld.SwapCommitted`), no free slot and one free WAL sender
+while its slot stands, none once it is gone, since the finish's only slot work is the drop,
+on one replication connection, pinned by `TestRefuseCopySwapEnvironmentSizesAFinishOnlyResume`,
+`TestRefuseCopySwapEnvironmentStillRefusesAForeignSlotForAFinishOnlyResume`,
+`TestRunFinishesALiveRunsCommittedSwapWithEverySlotInUse` (which counts that one connection),
+and `TestRunFinishesALiveRunsCommittedSwapWhoseSlotIsGoneWithEverySlotInUse` —
 caller-measured disk headroom against the shadow copy's requirement plus, for a run that
 decodes WAL, the slot lag ceiling, each less what `pkg/schemachange` `MeasureResumeHeld`
 reads from the server that a resumed run already holds of it, and nothing for a run that
