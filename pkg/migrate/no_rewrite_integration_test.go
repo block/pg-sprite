@@ -187,6 +187,14 @@ var noRewriteCases = map[string][]noRewriteCase{
 		{name: "add check", setup: noRewriteFixture, statement: "ALTER TABLE %[1]s.t ADD CONSTRAINT t_qty_check CHECK (qty > 0)"},
 		{name: "add foreign key", setup: noRewriteFixture, statement: "ALTER TABLE %[1]s.t ADD CONSTRAINT t_parent_fk FOREIGN KEY (parent_id) REFERENCES %[1]s.parent (id)"},
 	},
+	"replace-check-under-its-name-imperative": {
+		{
+			name:        "replace check under its name",
+			setup:       append(slices.Clone(noRewriteFixture), "ALTER TABLE %[1]s.t ADD CONSTRAINT t_qty_check CHECK (qty > 0)"),
+			statement:   "ALTER TABLE %[1]s.t DROP CONSTRAINT t_qty_check, ADD CONSTRAINT t_qty_check CHECK (qty >= 0)",
+			destructive: true,
+		},
+	},
 	"add-foreign-key-not-valid-on-a-partitioned-parent": {
 		{
 			name:           "foreign key on a partitioned parent",
