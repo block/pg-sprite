@@ -308,6 +308,10 @@ func (f *partitionedIndexFlow) ensureSubPartitionIndex(ctx context.Context, node
 		return relationFacts{}, err
 	}
 	f.changes++
+	if f.createdSubIndexes == nil {
+		f.createdSubIndexes = map[uint32]struct{}{}
+	}
+	f.createdSubIndexes[created.oid] = struct{}{}
 	return created, nil
 }
 

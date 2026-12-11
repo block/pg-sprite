@@ -40,6 +40,14 @@ type partitionedIndexFlow struct {
 	// stopped by a leaf's rows removes both (partitioned_index_unwind.go).
 	openSubIndexes []relationFacts
 	failedLeaf     *failedLeafBuild
+	// createdParent is the parent's index as this run created it, read in
+	// the transaction that created it; zero when the run resumed one or has
+	// not created it. createdSubIndexes holds the OIDs of the
+	// sub-partitioned partitions' indexes this run created. A unique build
+	// its caller stops removes only what this run created
+	// (partitioned_index_cancel.go).
+	createdParent     relationFacts
+	createdSubIndexes map[uint32]struct{}
 
 	// changes counts the catalog changes the run has made; a pass that leaves
 	// it where it found it has nothing left to do.
@@ -55,15 +63,26 @@ type partitionedIndexFlow struct {
 }
 
 // runPartitionedIndex is the build's body, run under the context the table lock
-// is bound to.
+// is bound to, with a unique build's data-fault unwind on that same context.
+// It is the build as a step of another run that holds the lock (the online
+// attach); BuildPartitionedIndex runs the flow itself and its unwind on the
+// capped cleanup context of runUnderParentLockThen (afterStop).
 func runPartitionedIndex(ctx context.Context, pool *pgxpool.Pool, req partitionedIndexRequest, sql string, b ConcurrentBudget, tracker *progress.Tracker, runStep int) (PartitionedIndexReport, error) {
-	f := &partitionedIndexFlow{
+	f := newPartitionedIndexFlow(pool, req, sql, b, tracker, runStep)
+	err := f.run(ctx)
+	if err != nil {
+		err = f.unwindUniqueDataFault(ctx, err)
+	}
+	return f.rep, err
+}
+
+// newPartitionedIndexFlow is a run of the build that has done nothing yet.
+func newPartitionedIndexFlow(pool *pgxpool.Pool, req partitionedIndexRequest, sql string, b ConcurrentBudget, tracker *progress.Tracker, runStep int) *partitionedIndexFlow {
+	return &partitionedIndexFlow{
 		tx: briefTx{pool: pool}, pool: pool, budget: b, tracker: tracker, sql: sql, req: req, runStep: runStep,
 		seen: map[uint32]struct{}{},
 		rep:  PartitionedIndexReport{Schema: req.schema, Index: req.index},
 	}
-	err := f.run(ctx)
-	return f.rep, err
 }
 
 func (f *partitionedIndexFlow) run(ctx context.Context) error {
@@ -109,7 +128,9 @@ func (f *partitionedIndexFlow) run(ctx context.Context) error {
 			err, qualifiedName(f.req.schema, f.req.table), maxPartitionedIndexPasses)
 	}
 	if err != nil {
-		return f.unwindUniqueDataFault(ctx, err)
+		// What a stop leaves is decided by the caller of run, which may
+		// give the cleanup a context the caller's cancel cannot cut short.
+		return err
 	}
 	return f.verify(ctx)
 }
@@ -314,6 +335,7 @@ func (f *partitionedIndexFlow) createParentIndex(ctx context.Context) (relationF
 	}
 	f.changes++
 	f.rep.ParentCreated = true
+	f.createdParent = created
 	return created, nil
 }
 

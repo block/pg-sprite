@@ -331,6 +331,16 @@ Finish the build, or roll it back in one of two ways:
   first. Submit the plain form: `DROP INDEX CONCURRENTLY` is refused, since PostgreSQL
   rejects it for a partitioned index.
 
+A build its caller stops (`cancelled-by-caller`) is not killed: it leaves the invalid
+index of the partition build it interrupted for the rerun, which proves it abandoned,
+drops it, and builds it again, and a unique build also removes, within
+`sessionCleanupTimeout` of the stop, the parent's `ON ONLY` index and each sub-partitioned
+partition's when this run created it and no partition index is attached to it. One the
+cleanup could not remove (its lock was not granted within the cap, or its proof refused)
+is named in the error with the plain `DROP INDEX` that removes it
+(`PartitionedIndexCancelError.Remaining`): finish or roll it back as above
+([design](partitioned-index-build-design.md#a-unique-build-its-caller-stops)).
+
 Rolling back leaves two kinds of partition index behind, since neither is attached to the
 parent's: a partition index the killed build had built under its derived name but not yet
 attached, valid, and the invalid debris of a partition's concurrent build the kill
