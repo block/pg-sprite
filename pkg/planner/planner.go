@@ -1675,8 +1675,17 @@ func Classify(sql string, facts Facts) (Plan, error) {
 			opFacts = withoutDroppedGeneratedColumns(ops[:i], facts)
 		}
 		d := classifyOp(op, st, opFacts, sql, single)
-		if replacing && op.Kind == statement.OpAddConstraint {
+		replacement := replacing && op.Kind == statement.OpAddConstraint
+		if replacement {
 			d = withCheckReplacement(d, op, st, sql, opFacts)
+		}
+		if !single && !replacement {
+			// A sequence stands for the whole statement (the router runs
+			// it in the statement's place), so one built for a single
+			// operation of several would drop the others. Whatever a
+			// constructor returned, the decision keeps none and the
+			// statement keeps its refusal.
+			d.SaferSQL, d.CatalogOnlySteps = nil, nil
 		}
 		d.StopsSubscriptions, d.MayStallSubscriptions = subscriptionsReached(op, d.Reason, facts.Subscriptions)
 		if op.Kind == statement.OpValidateConstraint && !allTakeShareUpdateExclusiveOnly(ops) {

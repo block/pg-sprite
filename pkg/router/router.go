@@ -223,12 +223,14 @@ func routeStatement(p planner.Plan) Statement {
 // yields no executable SQL: running the submitted form would falsify the
 // plan's own reason.
 //
-// A safer sequence stands for the whole statement. The planner constructs
-// one for a single-operation statement, and for one multi-operation shape,
+// A safer sequence stands for the whole statement. The planner keeps one
+// only for a single-operation statement, and for one multi-operation shape,
 // a CHECK replaced under its own name, where it rides on the ADD's decision
-// and the drop beside it is safe to run as submitted. A multi-operation
-// statement is executed through a sequence only when exactly one decision
-// carries it and every other decision is safe to run as submitted.
+// and the drop beside it is safe to run as submitted; Classify drops a
+// sequence from any other operation of a multi-operation statement. A
+// multi-operation statement is executed through a sequence only when
+// exactly one decision carries it and every other decision is safe to run
+// as submitted.
 func nativeExecSQL(p planner.Plan) ([]string, bool) {
 	var safer []string
 	for _, d := range p.Decisions {

@@ -1615,6 +1615,24 @@ func TestClassifyReplacedCheckSequenceRefusals(t *testing.T) {
 				ADD COLUMN note text`,
 			facts: liveStatusCheck(),
 		},
+		{
+			// CASCADE would also drop what depends on the old rule, which
+			// the sequence does not account for.
+			name: "a cascading drop",
+			sql: `ALTER TABLE app.moderation_reports
+				DROP CONSTRAINT moderation_reports_status_check CASCADE,
+				ADD CONSTRAINT moderation_reports_status_check CHECK (status IN ('open', 'closed'))`,
+			facts: liveStatusCheck(),
+		},
+		{
+			// Already the online idiom: the statement runs as submitted
+			// and the operator validates it when ready.
+			name: "an add already NOT VALID",
+			sql: `ALTER TABLE app.moderation_reports
+				DROP CONSTRAINT moderation_reports_status_check,
+				ADD CONSTRAINT moderation_reports_status_check CHECK (status IN ('open', 'closed')) NOT VALID`,
+			facts: liveStatusCheck(),
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1624,6 +1642,29 @@ func TestClassifyReplacedCheckSequenceRefusals(t *testing.T) {
 				assert.Empty(t, d.SaferSQL, "%s", d.Operation)
 			}
 		})
+	}
+}
+
+// The router runs a decision's safer sequence in place of the whole
+// statement, so no operation of a multi-operation statement carries one,
+// the replaced CHECK aside: each operation here gets a sequence on its own,
+// and beside a second operation the statement keeps none, rather than a
+// sequence that would drop the ADD COLUMN.
+func TestClassifyMultiOperationStatementCarriesNoSequence(t *testing.T) {
+	for _, sql := range []string{
+		"ALTER TABLE t ALTER COLUMN age SET NOT NULL, ADD COLUMN note text",
+		"ALTER TABLE t ADD CONSTRAINT t_pkey PRIMARY KEY (id), ADD COLUMN note text",
+		"ALTER TABLE t ADD CONSTRAINT u UNIQUE (a, b), ADD COLUMN note text",
+		"ALTER TABLE t ADD CONSTRAINT c CHECK (age > 0), ADD COLUMN note text",
+		"ALTER TABLE t ADD CHECK (age > 0), ADD COLUMN note text",
+		"ALTER TABLE t ADD CONSTRAINT fk FOREIGN KEY (pid) REFERENCES p (id), ADD COLUMN note text",
+	} {
+		plan, err := planner.Classify(sql, facts)
+		require.NoError(t, err, sql)
+		for _, d := range plan.Decisions {
+			assert.Empty(t, d.SaferSQL, "%s: %s", sql, d.Operation)
+			assert.Empty(t, d.CatalogOnlySteps, "%s: %s", sql, d.Operation)
+		}
 	}
 }
 
