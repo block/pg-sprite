@@ -106,13 +106,16 @@ func TestDiscardOfAHeldUnrecordedSlotIsRefusedBeforeTheShadow(t *testing.T) {
 	assert.True(t, publicationPresent(t, f.pool, stopped.PublicationName))
 }
 
-// A slot of the table's derived name with a publication of the same name
-// that publishes every table, not the single-table publication the engine
-// makes: with no row, the discard drops the slot, then refuses the
-// publication. Nothing the call names is dropped, but the slot is gone, so
-// the report is stopped with exit 1 and names the publication left.
-func TestDiscardNamesAPublicationItLeavesAfterTheSlot(t *testing.T) {
-	f := newDiscardFixture(t, testutil.StartPostgresWithSettings(t, "wal_level=logical"))
+// createForeignSlotAndPublication makes a slot of the fixture table's
+// derived name and a publication of the same name that publishes every
+// table, not the single-table publication the engine makes:
+//
+//	CREATE PUBLICATION <name> FOR ALL TABLES;
+//	SELECT pg_create_logical_replication_slot('<name>', 'pgoutput');
+//
+// It returns the name.
+func (f discardFixture) createForeignSlotAndPublication(t *testing.T) string {
+	t.Helper()
 	name := f.discardSlotName(t)
 	_, err := f.pool.Exec(t.Context(), fmt.Sprintf(`CREATE PUBLICATION %s FOR ALL TABLES`, pgx.Identifier{name}.Sanitize()))
 	require.NoError(t, err)
@@ -123,6 +126,38 @@ func TestDiscardNamesAPublicationItLeavesAfterTheSlot(t *testing.T) {
 	_, err = f.pool.Exec(t.Context(), `SELECT pg_create_logical_replication_slot($1, 'pgoutput')`, name)
 	require.NoError(t, err)
 	t.Cleanup(func() { dropSlotIfPresent(t, f.pool, name) })
+	return name
+}
+
+// With no row and the table standing, the discard reads the publication of
+// the slot's name before it drops anything. A publication of every table is
+// one the slot's drop would refuse, so the discard is refused, exit 2 with
+// cause resume-publication-foreign, and the slot and the publication both
+// stand.
+func TestDiscardRefusesAPublicationNotOfTheEnginesShapeBeforeTheSlot(t *testing.T) {
+	f := newDiscardFixture(t, testutil.StartPostgresWithSettings(t, "wal_level=logical"))
+	name := f.createForeignSlotAndPublication(t)
+
+	report, err := runDiscard(t, f.url, f.table())
+	require.Error(t, err)
+	assert.ErrorIs(t, err, verdict.ErrRefused, "a discard that dropped nothing exits 2")
+	assert.Equal(t, discardOutcomeRefused, report.Outcome)
+	assert.Equal(t, string(schemachange.CauseResumePublicationForeign), report.Cause)
+	assert.Empty(t, report.Slot)
+	assert.Empty(t, report.PublicationLeft)
+	assert.True(t, slotPresent(t, f.pool, name), "the slot stands: nothing was dropped")
+	assert.True(t, publicationPresent(t, f.pool, name))
+}
+
+// The same slot and publication under a table since dropped: the discard of
+// a dropped table drops the slot, then refuses the publication, since even
+// the drop of a gone table's slot takes only a publication of no table.
+// Nothing the call names is dropped, but the slot is gone, so the report is
+// stopped with exit 1 and names the publication left.
+func TestDiscardOfADroppedTableNamesAPublicationItLeavesAfterTheSlot(t *testing.T) {
+	f := newDiscardFixture(t, testutil.StartPostgresWithSettings(t, "wal_level=logical"))
+	name := f.createForeignSlotAndPublication(t)
+	f.dropOrders(t)
 
 	report, err := runDiscard(t, f.url, f.table())
 	require.Error(t, err)

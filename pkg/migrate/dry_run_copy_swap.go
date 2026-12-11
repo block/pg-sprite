@@ -127,14 +127,19 @@ func rejectOwnExecutorAcks(st statement.Statement, opts Options) (bool, error) {
 // run, and disk headroom against opts.CopySwap.FreeDiskBytes beside the
 // slot lag ceiling — run with the environment and start (a resume or, under
 // the restart acknowledgement, a fresh start) the run's options give it.
-// The resume and mode decisions answer from read; the disk headroom of a
-// resume reads the checkpoint row again to count what the stopped run
-// already holds, so a row that finishes in between makes it ask the full
-// fresh requirement. Once the preflight passes, it forecasts the two
-// refusals the run makes from the table's checkpoint row under its lock
-// (see [schemachange.ForecastRowRefusal]): a restart over a swap that
+// The resume and mode decisions and the disk headroom of a resume all
+// answer from read: the measure of what the stopped run already holds
+// counts the shadow and slot of the row read records, so a row that
+// finishes or is discarded after that read cannot make the preflight ask
+// a statement it forecasts as a resume for a fresh run's disk. Once the
+// preflight passes, it forecasts the two refusals the run makes from the
+// table's checkpoint row under its lock (see
+// [schemachange.ForecastRowRefusal]): a restart over a swap that
 // committed, and a fresh start over a done row whose retained source still
-// stands.
+// stands. That forecast reads the row again, terminal phases included,
+// and only under the restart or replace-done acknowledgement, where the
+// start is not a resume. The run reads the row again under the table's
+// lock and decides there.
 // The preflight writes nothing (ST-6); a resume's measure of what the
 // stopped run already holds locks the leftover shadow for its size read
 // and so waits out a concurrent DDL on it.
@@ -171,17 +176,17 @@ func AdmitCopySwapPreflight(ctx context.Context, pool *pgxpool.Pool, st statemen
 			return v, refused, err
 		}
 	}
-	store, err := checkpoint.NewStore(pool, checkpoint.Options{})
-	if err != nil {
-		return verdict.Verdict{}, false, err
-	}
-	_, err = checkCopySwap(ctx, pool, store, target.Schema(), target.Table(), opts.CopySwap)
+	_, err = checkCopySwap(ctx, pool, stopped, target.Schema(), target.Table(), opts.CopySwap)
 	if err != nil {
 		v, err := copySwapRunPreflightVerdict(ctx, pool, target, opts.CopySwap, err)
 		if err != nil {
 			return verdict.Verdict{}, false, err
 		}
 		return v, true, nil
+	}
+	store, err := checkpoint.NewStore(pool, checkpoint.Options{})
+	if err != nil {
+		return verdict.Verdict{}, false, err
 	}
 	// The run then reads the row under the table's lock and refuses a
 	// restart over a swap that committed and a fresh start over a done

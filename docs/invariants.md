@@ -1640,7 +1640,18 @@ to the same rule (`goneRowProof`) and drops it, or one no row names, only throug
 publication `DROP TABLE` left publishing no table as the engine's (`TestRunnerDiscardGone*`,
 `TestReapOrphanSlotsRefusesAPublicationThatPublishesNoTable`); the slot
 is dropped once the swap has committed, before the old table is settled, and a run resumed on
-a swapped row drops the slot it left too, `TestRunFinishesALiveRunsCommittedSwapWhoseSlotOutlivedIt`). Each runner refuses the other kind's row as
+a swapped row drops the slot it left too, `TestRunFinishesALiveRunsCommittedSwapWhoseSlotOutlivedIt`).
+A discard or restart of a standing table that would drop a slot first reads the publication of
+the slot's name through `decode.CheckPublicationDroppable`, the judgement the slot's drop makes,
+and refuses one the drop would leave standing as `resume-publication-foreign` before dropping
+anything: a live row's in `Runner.checkDiscardable`
+(`TestRunnerDiscardRefusesALiveRunWhosePublicationPublishesNoTableBeforeDroppingAnything`,
+`TestRunnerRestartRefusesALiveRunWhosePublicationPublishesNoTableBeforeDroppingAnything`,
+`TestRunnerDiscardJudgesThePublicationOfTheSlotsName`), and an orphan's in the discard that
+finds no row (`TestRunnerDiscardRefusesAnOrphanPublicationThatPublishesNoTableBeforeDroppingAnything`).
+The reading is not under the slot's lock, so a publication altered between it and the drop is
+met at the drop, after the shadow and the slot are gone, and the next discard refuses it up
+front. Each runner refuses the other kind's row as
 `resume-mode-mismatch`, an `environmental` refusal that writes nothing: a quiesced target's
 run never creates a slot and refuses a row naming a slot and publication, since a run without
 the slot would leave it behind as nobody's; a decoding target's run refuses a row that names
@@ -1863,7 +1874,13 @@ slot name's availability, slot and WAL-sender headroom — no free slot asked of
 whose own slot `MeasureResumeHeld` finds standing (`CopySwapHeld.Slot`), since a clean
 resume reopens its stream on that slot and a reconcile drops it before creating the
 replacement, pinned by `TestRefuseCopySwapEnvironmentAsksNoFreeSlotOfAResumeHoldingItsOwn`
-and `TestRunCopySwapResumeWithEverySlotInUseReusesItsOwnSlot` —
+and `TestRunCopySwapResumeWithEverySlotInUseReusesItsOwnSlot`; and, for a resume that only
+finishes a committed swap (`CopySwapHeld.SwapCommitted`), no free slot and one free WAL sender
+while its slot stands, none once it is gone, since the finish's only slot work is the drop,
+on one replication connection, pinned by `TestRefuseCopySwapEnvironmentSizesAFinishOnlyResume`,
+`TestRefuseCopySwapEnvironmentStillRefusesAForeignSlotForAFinishOnlyResume`,
+`TestRunFinishesALiveRunsCommittedSwapWithEverySlotInUse` (which counts that one connection),
+and `TestRunFinishesALiveRunsCommittedSwapWhoseSlotIsGoneWithEverySlotInUse` —
 caller-measured disk headroom against the shadow copy's requirement plus, for a run that
 decodes WAL, the slot lag ceiling, each less what `pkg/schemachange` `MeasureResumeHeld`
 reads from the server that a resumed run already holds of it, and nothing for a run that

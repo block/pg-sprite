@@ -135,7 +135,13 @@ func (d Discarded) Nothing() bool {
 // USAGE on the table's schema, before dropping anything, with the
 // *preflight.PrivilegeError naming the owner and the grant
 // (preflight.CheckCopySwapOwnerUsage); it asks the owner for nothing
-// more, since a discard creates nothing. Discard writes the checkpoint table
+// more, since a discard creates nothing. A live run's row whose
+// publication is in a shape the slot's drop would refuse once the slot is
+// gone, such as one the table's drop left publishing no table under a
+// table made again under the name, is refused as
+// resume-publication-foreign before anything is dropped, wrapping the
+// *decode.ForeignStateError that names it; the operator drops or alters
+// the publication and discards again. Discard writes the checkpoint table
 // into existence as Run does (checkpoint.Store.Ensure). An error is
 // returned beside what the call dropped before it, with Schema and Table
 // set: each leftover whose drop finished is named, and one whose drop the
@@ -321,6 +327,11 @@ func (r *Runner) discardLeftovers(ctx context.Context, pool *pgxpool.Pool, lock 
 	if err := r.refuseUndroppableOrphan(ctx, shape, found); err != nil {
 		return discarded, err
 	}
+	if found.publication {
+		if err := requireDroppablePublication(ctx, pool, shape.Schema(), shape.Table(), shape.DecodingName()); err != nil {
+			return discarded, err
+		}
+	}
 	if found.shadow {
 		if err := r.discardShadow(ctx, pool, lock, shape); err != nil {
 			return discarded, err
@@ -433,6 +444,28 @@ func requireReplication(shape discardTable, found leftovers) error {
 		return nil
 	}
 	return fmt.Errorf("%w: discarding %s.%s drops replication slot %s, but the proof the discard was handed did not verify replication access", preflight.ErrCopySwapProofMismatch, shape.Schema(), shape.Table(), shape.DecodingName())
+}
+
+// requireDroppablePublication refuses, as resume-publication-foreign, a
+// discard or restart of schema.table that would drop slot name and then
+// meet a publication of the same name the slot's drop refuses, such as one
+// the table's drop left publishing no table under a table since made under
+// the name. The publication is read by the slot's name, the one the drop
+// judges. Refusing first keeps the call from dropping the shadow and the
+// slot and then stopping at the publication, which every later call would
+// meet again. The reading is not under the slot's lock, so a publication
+// altered after it is still judged at the drop.
+func requireDroppablePublication(ctx context.Context, pool *pgxpool.Pool, schema, table, name string) error {
+	err := decode.CheckPublicationDroppable(ctx, pool, name)
+	if _, foreign := errors.AsType[*decode.ForeignStateError](err); foreign {
+		// INV: ST-3 — a publication whose shape is not the route's (one
+		// table, every operation, no filter) is not dropped; nothing else
+		// is dropped before it is resolved.
+		return refuse(CauseResumePublicationForeign, []error{err},
+			"publication %s of %s.%s's run is not one the engine drops, as after the table was dropped and made again; nothing was dropped: drop it with DROP PUBLICATION %s, then retry",
+			name, schema, table, pgx.Identifier{name}.Sanitize())
+	}
+	return err
 }
 
 // requireOwnerUsage refuses a discard that would drop a shadow its owner
