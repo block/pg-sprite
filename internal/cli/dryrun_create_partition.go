@@ -11,7 +11,6 @@ import (
 	"github.com/block/pg-sprite/pkg/planner"
 	"github.com/block/pg-sprite/pkg/router"
 	"github.com/block/pg-sprite/pkg/statement"
-	"github.com/block/pg-sprite/pkg/verdict"
 )
 
 // runCreatePartitionDryRun is the dry run of a CREATE TABLE ... PARTITION
@@ -41,7 +40,7 @@ func (c *MigrateCmd) runCreatePartitionDryRun(ctx context.Context, out io.Writer
 		return err
 	}
 	if refused {
-		return c.emit(out, v)
+		return c.emitAlter(out, st, v)
 	}
 	facts, err := migrate.LiveFacts(ctx, pool, attach)
 	if err != nil {
@@ -78,14 +77,14 @@ func (c *MigrateCmd) runCreatePartitionDryRun(ctx context.Context, out io.Writer
 		// The planner does not read the parent's kind, so a parent that is
 		// not partitioned is refused here, as the run refuses it.
 		if v, refused := migrate.RefuseCreatePartitionParent(st, attach, facts.Target.Partitioned()); refused {
-			return c.emit(out, v)
+			return c.emitAlter(out, st, v)
 		}
 		v, refused, window, err := migrate.AdmitCreatePartitionCatalog(ctx, pool, st, attach, c.options(logger))
 		if err != nil {
 			return err
 		}
 		if refused {
-			return c.emit(out, v)
+			return c.emitAlter(out, st, v)
 		}
 		if err := plan.RouteOnlineCreatePartition(&report); err != nil {
 			return err
@@ -95,16 +94,5 @@ func (c *MigrateCmd) runCreatePartitionDryRun(ctx context.Context, out io.Writer
 		}
 	}
 	report.Fingerprint = report.ComputeFingerprint()
-
-	if c.JSON {
-		if err := writeJSON(out, report); err != nil {
-			return err
-		}
-	} else if err := writeDryRunTextWithCopySwapFlags(out, c.palette(out), report, c.copySwapFlags()); err != nil {
-		return err
-	}
-	if report.Disposition != router.DispositionExecute || tableMissing(report) {
-		return verdict.ErrRefused
-	}
-	return nil
+	return c.writeDryRunReport(out, st, report)
 }

@@ -107,6 +107,36 @@ func TestDryRunTextRunAsWritten(t *testing.T) {
 	assert.NotContains(t, text, "safer online sequence")
 }
 
+// A plan whose submitted statement's comments were removed opens with a note
+// saying so, ahead of the statement it planned.
+func TestDryRunTextSaysCommentsWereRemoved(t *testing.T) {
+	report := plan.NewReport(plan.SourceAlter)
+	report.Schema, report.Table, report.ServerVersion = "public", "t", "16.10"
+	report.Disposition = router.DispositionExecute
+	report.CommentsRemoved = true
+	sql := `ALTER TABLE public.t ADD COLUMN note text`
+	report.Statements = append(report.Statements, plan.Statement{
+		SQL:         sql,
+		Route:       planner.RouteNative,
+		Backend:     router.BackendNative,
+		Disposition: router.DispositionExecute,
+		Decisions: []planner.Decision{{
+			Operation: "add column",
+			Route:     planner.RouteNative,
+			Reason:    planner.ReasonMetadataOnly,
+		}},
+		ExecSQL:   []string{sql},
+		Execution: planner.ExecutionAutocommit,
+	})
+
+	var out strings.Builder
+	require.NoError(t, writeDryRunText(&out, palette{}, report))
+	assert.True(t, strings.HasPrefix(out.String(), "note:\n  the submitted statement's comments were removed before it was planned;\n"+
+		"  this is the plan, and the fingerprint, of the statement without them\n\n"),
+		"got:\n%s", out.String())
+	assert.Contains(t, out.String(), "statement 1:\n  ALTER TABLE public.t ADD COLUMN note text;\n")
+}
+
 // A CREATE INDEX on a partitioned parent renders as one step that names the
 // partition-by-partition build: the statement does not run as written, and
 // the note says how an interrupted run continues.

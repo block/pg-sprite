@@ -259,6 +259,17 @@ committed and the verdict names where it stopped;
 and how to retry. A failed concurrent index build is covered by the
 [invalid-index runbook](invalid-index-recovery.md).
 
+A statement passed to `--alter` may carry `--` and `/* */` comments, such as
+a note above one of its subcommands. pg-sprite removes them before it plans
+the statement, using the PostgreSQL lexer, and checks that the statement
+without them parses to exactly the same tree. The statement then runs as it
+would have without the comments. The dry run and the verdict say so: the text
+output has a note and a `comments:` line, and the JSON plan and verdict carry
+`"comments_removed": true`, and the verdict's `statement` shows it without
+the comments. The plan's fingerprint is the one the statement without
+comments gets. A desired file is different: `fmt` refuses a file with
+comments, because reformatting it would discard them.
+
 ### Understand a refusal
 
 When no online form exists, nothing runs:
@@ -1306,7 +1317,7 @@ and row, checksum, and catch-up counters directly; that snapshot is the
 $ pg-sprite migrate --dry-run --json --alter "ALTER TABLE orders ADD COLUMN ref text UNIQUE" > plan.json; echo $?
 2
 $ jq -c '{format_version, table, disposition}' plan.json
-{"format_version": 57,"table":"orders","disposition":"rewrite-required"}
+{"format_version": 58,"table":"orders","disposition":"rewrite-required"}
 ```
 
 The exit code answers the question a pipeline asks first, without parsing

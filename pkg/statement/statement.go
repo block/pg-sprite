@@ -134,6 +134,13 @@ type Statement struct {
 	// finalizesDetach is true for an ALTER TABLE with a DETACH
 	// PARTITION ... FINALIZE subcommand.
 	finalizesDetach bool
+	// commentsRemoved is true for a statement ParseOneRemovingComments
+	// blanked comments out of.
+	commentsRemoved bool
+	// shown is the submitted text with each comment closed up to one space
+	// when commentsRemoved, which Shown returns in place of the blanked
+	// text.
+	shown string
 }
 
 // IndexTarget identifies whether an index-maintenance statement's scope
@@ -223,6 +230,22 @@ func (s Statement) Table() string { return s.table }
 // Concurrent reports whether an index statement used its CONCURRENTLY form.
 // It is always false for non-index kinds.
 func (s Statement) Concurrent() bool { return s.concurrent }
+
+// CommentsRemoved reports whether ParseOneRemovingComments removed comments
+// from the submitted text, so SQL is not the text as submitted. It is false
+// for every statement ParseOne returns.
+func (s Statement) CommentsRemoved() bool { return s.commentsRemoved }
+
+// Shown returns the statement as a report shows it: SQL, or for a statement
+// whose comments were removed, the submitted text with each comment and the
+// whitespace around it closed up to one space, since SQL then holds a run
+// of spaces where each comment was. It is for showing, not running.
+func (s Statement) Shown() string {
+	if s.commentsRemoved {
+		return s.shown
+	}
+	return s.sql
+}
 
 // IndexTarget returns the typed target shape of an index-maintenance statement.
 func (s Statement) IndexTarget() IndexTarget { return s.indexTarget }

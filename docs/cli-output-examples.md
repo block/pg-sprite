@@ -213,7 +213,7 @@ itself.
 ```console
 $ pg-sprite migrate --alter 'ALTER TABLE users ADD COLUMN note text' --dry-run --json
 {
-  "format_version": 57,
+  "format_version": 58,
   "source": "alter",
   "schema": "public",
   "table": "users",
@@ -255,7 +255,7 @@ plans the safer online sequence instead: the decision carries it in
 ```console
 $ pg-sprite migrate --alter 'ALTER TABLE users ADD CONSTRAINT users_email_key UNIQUE (email)' --dry-run --json
 {
-  "format_version": 57,
+  "format_version": 58,
   "source": "alter",
   "schema": "public",
   "table": "users",
@@ -310,6 +310,25 @@ $ pg-sprite migrate --alter 'ALTER TABLE users ADD CONSTRAINT users_email_key UN
     "CREATE UNIQUE INDEX CONCURRENTLY \"users_email_key\" ON \"public\".\"users\" (\"email\")",
     "ALTER TABLE \"public\".\"users\" ADD CONSTRAINT \"users_email_key\" UNIQUE USING INDEX \"users_email_key\""
   ]
+}
+```
+
+### A statement with comments — exit 0
+
+A `--` or `/* */` comment in the submitted statement is removed before the
+statement is planned, and the statement runs as it would have without it.
+The verdict carries `comments_removed: true`, and so does the `--dry-run`
+plan, whose fingerprint is the one the statement without comments gets
+(exit 0):
+
+```console
+$ pg-sprite migrate --alter $'ALTER TABLE users -- free-form, shown on the profile page\n  ADD COLUMN note text' --json
+{
+  "outcome": "executed-natively",
+  "statement": "ALTER TABLE public.users ADD COLUMN note text",
+  "table": "public.users",
+  "detail": "committed within budgets (lock 3s, statement 30s): the change was effectively instant",
+  "comments_removed": true
 }
 ```
 
@@ -687,7 +706,7 @@ column first, then build the constraint as a separate, named
 ```console
 $ pg-sprite migrate --alter 'ALTER TABLE users ADD COLUMN nickname text UNIQUE' --dry-run --json
 {
-  "format_version": 57,
+  "format_version": 58,
   "source": "alter",
   "schema": "public",
   "table": "users",
@@ -739,7 +758,7 @@ would not fit the declared free disk.
 ```console
 $ pg-sprite migrate --alter 'ALTER TABLE users ALTER COLUMN id TYPE text' --dry-run --copy-and-swap --free-disk 10GiB --json
 {
-  "format_version": 57,
+  "format_version": 58,
   "source": "alter",
   "schema": "public",
   "table": "users",
@@ -919,7 +938,7 @@ column, a relocation — so the plan is `unavailable` and nothing executes.
 ```console
 $ pg-sprite migrate --alter 'ALTER TABLE users ADD COLUMN joined timestamptz DEFAULT clock_timestamp()' --dry-run --json
 {
-  "format_version": 57,
+  "format_version": 58,
   "source": "alter",
   "schema": "public",
   "table": "users",
@@ -958,7 +977,7 @@ when it starts.
 ```console
 $ pg-sprite migrate --alter 'CREATE INDEX events_created_idx ON events (created)' --dry-run --json
 {
-  "format_version": 57,
+  "format_version": 58,
   "source": "alter",
   "schema": "public",
   "table": "events",
@@ -1054,7 +1073,7 @@ cause is the report-level `reason`.
 ```console
 $ pg-sprite migrate --alter 'ALTER TABLE events ADD CONSTRAINT events_pkey PRIMARY KEY USING INDEX events_id_idx' --dry-run --json
 {
-  "format_version": 57,
+  "format_version": 58,
   "source": "alter",
   "schema": "public",
   "table": "events",
@@ -1120,7 +1139,7 @@ table. A mismatched acknowledgement executes nothing and exits 1.
 ```console
 $ pg-sprite migrate --alter 'ALTER TABLE users DROP COLUMN email' --dry-run --allow-destructive public.users --json
 {
-  "format_version": 57,
+  "format_version": 58,
   "source": "alter",
   "schema": "public",
   "table": "users",
@@ -1165,7 +1184,7 @@ object it removes, and the fingerprint covers it.
 ```console
 $ pg-sprite migrate --desired orders.sql --dry-run --json
 {
-  "format_version": 57,
+  "format_version": 58,
   "source": "diff",
   "schema": "public",
   "table": "orders",
@@ -1377,7 +1396,7 @@ CREATE TABLE users (
 ```console
 $ pg-sprite diff --desired /tmp/users.sql --json
 {
-  "format_version": 57,
+  "format_version": 58,
   "source": "diff",
   "schema": "public",
   "table": "users",
