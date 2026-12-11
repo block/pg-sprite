@@ -41,6 +41,16 @@ func TestPartitionedIndexCancelErrorCode(t *testing.T) {
 			assert.NotErrorIs(t, err, context.DeadlineExceeded, "the cleanup's error is not the caller's")
 		})
 	}
+	t.Run("a cancel from outside", func(t *testing.T) {
+		outside := &executor.InvalidIndexError{Schema: "billing", Index: "orders_uq_p1", Table: "orders_eu",
+			Build: executor.ErrCancelledExternally, Cleanup: executor.ErrBuildLeftInvalidIndex}
+		err := fmt.Errorf("run schema change: %w", &executor.PartitionedIndexCancelError{Err: outside,
+			Remaining: []string{`"billing"."orders_uq"`}, Unwind: capRanOut})
+		assert.Equal(t, executor.CodeCancelledExternally, executor.OutcomeCode(err), "not the leaf's invalid-index-own-leftover")
+		assert.ErrorIs(t, err, executor.ErrCancelledExternally)
+		assert.NotErrorIs(t, err, context.Canceled, "the caller's context never ended")
+		assert.NotErrorIs(t, err, context.DeadlineExceeded, "the cleanup's error is not the caller's")
+	})
 	t.Run("names the DROP INDEX of what remains", func(t *testing.T) {
 		err := &executor.PartitionedIndexCancelError{Err: leaf, Cause: context.Canceled, Remaining: []string{`"billing"."orders_uq"`}, Unwind: capRanOut}
 		assert.Contains(t, err.Error(), `DROP INDEX "billing"."orders_uq"`)

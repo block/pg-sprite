@@ -71,7 +71,7 @@ func runPartitionedIndex(ctx context.Context, pool *pgxpool.Pool, req partitione
 	f := newPartitionedIndexFlow(pool, req, sql, b, tracker, runStep)
 	err := f.run(ctx)
 	if err != nil {
-		err = f.unwindUniqueDataFault(ctx, err)
+		err = f.unwindUniqueDataFault(ctx, err, nil)
 	}
 	return f.rep, err
 }

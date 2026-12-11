@@ -175,6 +175,15 @@ func TestPartitionedIndexFailureVerdictNamesWhatACancelRemovedAndLeft(t *testing
 		assert.Contains(t, v.Detail, `it left index "billing"."orders_id_uq"`)
 		assert.Contains(t, v.Detail, `to back out, run DROP INDEX "billing"."orders_id_uq"`)
 	})
+	t.Run("from outside", func(t *testing.T) {
+		outside := fmt.Errorf("build the index of partition billing.orders_2026_02: %w", executor.ErrCancelledExternally)
+		v := partitionedIndexFailureVerdict(st, &executor.PartitionedIndexCancelError{Err: outside,
+			Removed: []string{`"billing"."orders_id_uq"`}})
+		assert.Equal(t, string(executor.CodeCancelledExternally), v.Code)
+		assert.Contains(t, v.Detail, "cancelled from outside it (Tracker.CancelBuild or pg_cancel_backend)")
+		assert.Contains(t, v.Detail, `it removed "billing"."orders_id_uq"`)
+		assert.Contains(t, v.Detail, "run the same statement again to resume")
+	})
 }
 
 // The documented routing rule for a failed data-fault verdict

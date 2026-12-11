@@ -284,9 +284,10 @@ func partitionedIndexDataFaultDetail(table string, fault *verdict.PartitionedInd
 		rowsViolateIndex("the rows of partition "+fault.Partition, fault.Index), partitionedBuildStoppedLeaves(table), fault.Index, fault.Partition)
 }
 
-// partitionedIndexCancelDetail says what a partitioned index build its
-// caller stopped removed and left, for the failed verdict's detail. A stop
-// is resumable: the partition indexes stay, and running the same statement
+// partitionedIndexCancelDetail says what a partitioned index build stopped
+// by its caller, or from outside by Tracker.CancelBuild or an operator's
+// pg_cancel_backend, removed and left, for the failed verdict's detail. A
+// stop is resumable: the partition indexes stay, and running the same statement
 // again recovers a failed partition build's leftover and resumes. A unique
 // build removes the ON ONLY indexes it created that nothing is attached to;
 // the detail names them, and each that remains with the DROP INDEX that
@@ -295,10 +296,18 @@ func partitionedIndexDataFaultDetail(table string, fault *verdict.PartitionedInd
 // own details.
 func partitionedIndexCancelDetail(table string, err error) (string, bool) {
 	cancelled, ok := errors.AsType[*executor.PartitionedIndexCancelError](err)
-	if !ok || cancelled.Code() != executor.CodeCancelledByCaller {
+	if !ok {
 		return "", false
 	}
-	parts := []string{"the caller stopped the partitioned index build before it finished"}
+	var parts []string
+	switch cancelled.Code() {
+	case executor.CodeCancelledByCaller:
+		parts = []string{"the caller stopped the partitioned index build before it finished"}
+	case executor.CodeCancelledExternally:
+		parts = []string{"the partitioned index build was cancelled from outside it (Tracker.CancelBuild or pg_cancel_backend) before it finished"}
+	default:
+		return "", false
+	}
 	if len(cancelled.Removed) > 0 {
 		parts = append(parts, fmt.Sprintf("it removed %s, which it had created and no partition index was attached to, so no partition created later inherits it",
 			strings.Join(cancelled.Removed, ", ")))

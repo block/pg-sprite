@@ -302,6 +302,45 @@ each sub-partitioned partition's the walk was inside and had not attached.
   recovers the stopped leaf's debris, and builds every partition; with it left
   in place, the rerun resumes from it.
 
+### A unique build cancelled from outside
+
+A build can also be stopped from outside while its caller still waits: a host
+calls `Tracker.CancelBuild`, or an operator runs `pg_cancel_backend` on the
+backend running one of its statements. Either ends that statement with SQLSTATE
+`57014` under a live caller context, which the build reports as
+`ErrCancelledExternally`. The cleanup is the one above, with three differences
+that follow from the caller's context still running:
+
+- **The lock is a different session.** The table's advisory lock is held on a
+  dedicated session dialed from the `dbconn.Config`, not on a pool session.
+  `Tracker.CancelBuild` signals only the backend of the concurrent build it is
+  tracking, and `pg_cancel_backend` cancels a statement without ending its
+  connection, so the cancel reaches neither the lock session nor its lock.
+  Still, the keepalive that watches the lock reports a loss only some time
+  after it, so the drop's transaction first proves, under the tree's lock, that
+  the table's advisory lock is held in the pool's database by the lock's own
+  session, matched by PID and backend start (LK-1), the same check the build
+  runs before its first step. A lock the keepalive has already reported lost
+  runs no transaction. Either way nothing is dropped, and the error names each
+  index with the `DROP INDEX` that removes it; a lost lock makes the outcome
+  `invariant-violation` as it always does. The data-fault unwind and a
+  caller's cancel run the same in-transaction check.
+- **The cap counts from the cleanup's start.** Nothing else ends the cleanup,
+  so `sessionCleanupTimeout` starts when the cleanup does, and the build
+  returns at most 2 × `sessionCleanupTimeout` (10 s) after its cancelled
+  statement returned, as for a caller's stop.
+- **The code is `cancelled-externally`.** The build returns the same
+  `*PartitionedIndexCancelError` with no `Cause`, matching
+  `ErrCancelledExternally` and never `context.Canceled`. Every outside cancel
+  of a partitioned build is wrapped this way, unique or not, so it is coded
+  `cancelled-externally` rather than by the interrupted partition build's own
+  invalid index (`invalid-index-own-leftover`).
+
+An outside cancel is a stop, not a discard: a host that cancels, such as an
+orchestrator's cancel verb, loses nothing a rerun needs, since the parent's
+index the build drops is catalog-only and the rerun creates it again before it
+recovers the interrupted partition's index and resumes.
+
 ### Rolling back an unfinished build
 
 A run that is killed or crashes leaves the parent's `ON ONLY` index invalid, and
