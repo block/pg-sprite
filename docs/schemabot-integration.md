@@ -136,8 +136,9 @@ implementation time):
   server, zero for a fresh run), so a resume is asked only for what is left to grow. A
   `cutover` row whose swap the catalog shows committed — the read `InspectSwapped` makes —
   is reported as `Held.SwapCommitted`, and the disk check then asks for neither the copy's
-  headroom nor the slot lag ceiling: the run that finishes it builds nothing and decodes no
-  WAL, it only drops the slot, drops the retained source (or under `KeepOld` takes its
+  headroom nor the slot lag ceiling, nor for a free replication slot, and asks one free WAL
+  sender only while its slot still stands (`Held.Slot`), for the drop: the run that finishes
+  it builds nothing and decodes no WAL, it only drops the slot, drops the retained source (or under `KeepOld` takes its
   write fence off), and saves `done`, so a volume tight because the retained source is
   still on it admits the cleanup. The target it returns reports `FinishesCommittedSwap`,
   and a `Runner` handed it refuses with `finish-admission-stale`, writing nothing, when the

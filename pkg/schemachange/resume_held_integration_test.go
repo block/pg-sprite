@@ -167,9 +167,11 @@ func TestMeasureResumeHeldOverTheRowStates(t *testing.T) {
 		},
 		{
 			// The same committed swap for a live run whose row names the
-			// route's slot, with that slot retaining WAL: nothing is
-			// measured, so the slot's retained WAL is not reported either.
-			name:       "a committed swap of a live run measures no slot, with the row naming the route's slot",
+			// route's slot, with that slot retaining WAL: the slot is
+			// reported as standing, since the finish drops it and the WAL
+			// sender check counts that drop, but its retained WAL is not,
+			// since the finish grows nothing.
+			name:       "a committed swap of a live run reports the standing slot and no retained WAL",
 			decodesWAL: true,
 			leave: func(t *testing.T, f runnerFixture) preflight.CopySwapHeld {
 				f.committedCutoverRow(t)
@@ -182,7 +184,7 @@ func TestMeasureResumeHeldOverTheRowStates(t *testing.T) {
 				require.NoError(t, f.store.Save(t.Context(), lock, row))
 				require.NoError(t, lock.Release(t.Context()))
 				f.plantSlotRetainingWAL(t, slot)
-				return preflight.CopySwapHeld{SwapCommitted: true}
+				return preflight.CopySwapHeld{SwapCommitted: true, Slot: true}
 			},
 		},
 	}

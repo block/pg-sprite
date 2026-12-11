@@ -17,6 +17,7 @@ import (
 	"github.com/block/pg-sprite/internal/testutil"
 	"github.com/block/pg-sprite/pkg/checkpoint"
 	"github.com/block/pg-sprite/pkg/decode"
+	"github.com/block/pg-sprite/pkg/preflight"
 	"github.com/block/pg-sprite/pkg/schemachange"
 	"github.com/block/pg-sprite/pkg/statement"
 	"github.com/block/pg-sprite/pkg/verdict"
@@ -72,7 +73,58 @@ func TestRunFinishesALiveRunsCommittedSwapWhoseSlotOutlivedIt(t *testing.T) {
 	require.NoError(t, err)
 	live := f.options()
 	live.CopySwap.BlockWrites = ""
+	stopped := f.stopLiveRunWithSlotStanding(t, st, live)
+	f.finishLiveSwappedRun(t, st, live, stopped, true)
+}
 
+// The same stop, on a server whose every replication slot is in use, the
+// stopped run's own among them. The rerun only finishes the committed
+// swap: it creates no slot and drops the one that stands, so its
+// preflight asks for no free slot, and it is admitted and finishes on a
+// one-byte volume (finishLiveSwappedRun). A fresh run on the same cluster
+// would have to create a slot and is refused.
+func TestRunFinishesALiveRunsCommittedSwapWithEverySlotInUse(t *testing.T) {
+	const slotLimit = 4
+	f := newCopySwapFixtureOn(t, testutil.StartPostgresWithSettings(t,
+		"wal_level=logical", "wal_sender_timeout=2s", fmt.Sprintf("max_replication_slots=%d", slotLimit)))
+	f.createOrders(t)
+	st, err := statement.ParseOne(f.inSchema(liveRetype))
+	require.NoError(t, err)
+	live := f.options()
+	live.CopySwap.BlockWrites = ""
+	stopped := f.stopLiveRunWithSlotStanding(t, st, live)
+
+	t.Cleanup(func() {
+		_, err := f.pool.Exec(context.WithoutCancel(t.Context()), `
+			SELECT pg_drop_replication_slot(slot_name)
+			FROM pg_replication_slots
+			WHERE slot_name LIKE 'finish\_filler\_%'`)
+		assert.NoError(t, err, "drop the filler slots")
+	})
+	var used int64
+	require.NoError(t, f.pool.QueryRow(t.Context(), `SELECT count(*) FROM pg_replication_slots`).Scan(&used))
+	for i := used; i < slotLimit; i++ {
+		f.exec(t, fmt.Sprintf(`SELECT pg_create_physical_replication_slot('finish_filler_%d')`, i))
+	}
+	require.NoError(t, f.pool.QueryRow(t.Context(), `SELECT count(*) FROM pg_replication_slots`).Scan(&used))
+	require.EqualValues(t, slotLimit, used, "every slot is in use, the stopped run's among them")
+	_, err = preflight.CheckCopySwap(t.Context(), f.pool, f.schema, "orders", preflight.CopySwapEnvironment{
+		LogicalDecoding: true, FreeDiskBytes: testutil.UnlimitedDisk, SlotLagCeilingBytes: preflight.DefaultSlotLagCeiling,
+	})
+	envErr, ok := errors.AsType[*preflight.CopySwapEnvironmentError](err)
+	require.True(t, ok, "the control: a fresh run is an environment refusal: %v", err)
+	require.Equal(t, preflight.CopySwapCauseSlotHeadroom, envErr.Cause, "the control: a fresh run must create a slot, and none is free")
+
+	f.finishLiveSwappedRun(t, st, live, stopped, true)
+}
+
+// stopLiveRunWithSlotStanding runs st live under live and stops it
+// between its swap's commit and the drop of its slot: once the catalog
+// shows the swap committed, every replication connection the run dials is
+// refused, so it fails with the slot and publication standing, the row in
+// cutover, and the retained source on the volume. It returns that row.
+func (f copySwapFixture) stopLiveRunWithSlotStanding(t *testing.T, st statement.Statement, live Options) checkpoint.Checkpoint {
+	t.Helper()
 	first := live
 	refuse := refuseReplicationAfterSwap{pool: f.pool, old: pgx.Identifier{f.schema, schemachange.OldName(f.schema, "orders")}.Sanitize()}
 	first.CopySwap.Connection.BeforeConnect = refuse.dial
@@ -87,8 +139,7 @@ func TestRunFinishesALiveRunsCommittedSwapWhoseSlotOutlivedIt(t *testing.T) {
 	require.True(t, f.publicationExists(t, stopped.PublicationName), "the publication outlived the committed swap")
 	require.True(t, f.relationExists(t, schemachange.OldName(f.schema, "orders")),
 		"the swap committed and the retained source is on the volume")
-
-	f.finishLiveSwappedRun(t, st, live, stopped, true)
+	return stopped
 }
 
 // The same live run stopped one step earlier: its swap committed and its

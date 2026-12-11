@@ -36,9 +36,10 @@ type CheckpointReader interface {
 // from the row.
 //
 // A cutover row whose swap the catalog shows committed is reported as
-// such (CopySwapHeld.SwapCommitted), and nothing else is measured: the
-// shadow already bears the table's name, and the run that resumes it only
-// finishes the swap. The catalog read is the one InspectSwapped makes, so
+// such (CopySwapHeld.SwapCommitted), with, for a run that decodes WAL,
+// whether the route's slot still stands (CopySwapHeld.Slot), and nothing
+// else is measured: the shadow already bears the table's name, and the
+// run that resumes it only finishes the swap. The catalog read is the one InspectSwapped makes, so
 // the preflight and the run answer the row alike; a cutover row whose
 // swap did not commit, or whose outcome that read refuses to call, is
 // measured as any other resume.
@@ -80,7 +81,15 @@ func MeasureResumeHeld(ctx context.Context, pool *pgxpool.Pool, rows CheckpointR
 		return preflight.CopySwapHeld{}, err
 	}
 	if committed {
-		return preflight.CopySwapHeld{SwapCommitted: true}, nil
+		// The finish drops the slot that still stands and creates none,
+		// so whether it stands decides the one WAL sender it dials.
+		held := preflight.CopySwapHeld{SwapCommitted: true}
+		if decodesWAL && cp.SlotName != "" {
+			if held.Slot, _, err = heldSlot(ctx, pool, shape.DecodingName()); err != nil {
+				return preflight.CopySwapHeld{}, err
+			}
+		}
+		return held, nil
 	}
 	var held preflight.CopySwapHeld
 	if held.ShadowBytes, err = shadowBytes(ctx, pool, shape); err != nil {

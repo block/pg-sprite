@@ -1863,7 +1863,11 @@ slot name's availability, slot and WAL-sender headroom — no free slot asked of
 whose own slot `MeasureResumeHeld` finds standing (`CopySwapHeld.Slot`), since a clean
 resume reopens its stream on that slot and a reconcile drops it before creating the
 replacement, pinned by `TestRefuseCopySwapEnvironmentAsksNoFreeSlotOfAResumeHoldingItsOwn`
-and `TestRunCopySwapResumeWithEverySlotInUseReusesItsOwnSlot` —
+and `TestRunCopySwapResumeWithEverySlotInUseReusesItsOwnSlot`, and none asked of a resume that
+only finishes a committed swap, which creates no slot, with one WAL sender asked of it, for the
+drop, while its slot still stands and none once it is gone, pinned by
+`TestRefuseCopySwapEnvironmentSizesAFinishOnlyResumeBySlotItDrops` and
+`TestRunFinishesALiveRunsCommittedSwapWithEverySlotInUse` —
 caller-measured disk headroom against the shadow copy's requirement plus, for a run that
 decodes WAL, the slot lag ceiling, each less what `pkg/schemachange` `MeasureResumeHeld`
 reads from the server that a resumed run already holds of it, and nothing for a run that
@@ -1882,7 +1886,8 @@ more under its lock refuses it as `finish-admission-stale` before it writes, pin
 `TestRunRefusesAFinishOnlyTargetOnARowWhoseSwapDidNotCommit`; the figure for each
 row state — no row, a `done` or incompatible row, a missing shadow, a materialized view under
 the shadow's name, a quiesced run or a row naming no slot beside the route's slot, and a
-committed swap, with or without the row naming the route's slot — is pinned by
+committed swap, with or without the row naming the route's slot (reported standing only when it
+does, its retained WAL never counted) — is pinned by
 `TestMeasureResumeHeldOverTheRowStates`, a zero shape refused before any read by
 `TestMeasureResumeHeldRefusesAZeroShapeWithoutReadingAnything`, another database's
 relation by `TestMeasureResumeHeldCountsNoTableOfAnotherDatabase`, a failed shadow read
