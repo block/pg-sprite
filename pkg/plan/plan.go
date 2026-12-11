@@ -142,11 +142,13 @@ import (
 // Version 56 added the no-online-form planner reason, which a refused drop
 // of a partitioned table's index carries in place of safer-idiom or
 // online-idiom, since PostgreSQL has no concurrent drop for that index.
-// Version 57 added the report-level comments_removed field, which a
+// Version 57 added the create-sequence kind and the report-level sequence
+// field, which a diff plan for a desired sequence file carries.
+// Version 58 added the report-level comments_removed field, which a
 // migrate --dry-run plan carries when the submitted statement's comments
 // were removed before it was planned, and which the fingerprint does not
 // cover.
-const FormatVersion = 57
+const FormatVersion = 58
 
 // Source identifies which front door derived the plan.
 type Source string
@@ -369,8 +371,9 @@ type Statement struct {
 	// current shape (ResumeStoppedRun). Explanatory, so it is excluded from
 	// the fingerprint; the route and backend it sets are not.
 	Resumes *Resume `json:"resumes,omitempty"`
-	// AcceptsDefaultWriteWindow is true on an online-attach statement whose
-	// parent has a DEFAULT partition when the run's acknowledgement
+	// AcceptsDefaultWriteWindow is true on an online-attach or
+	// online-create-partition statement whose parent has a DEFAULT
+	// partition when the run's acknowledgement
 	// (--accept-default-write-window, Options.AcceptDefaultWriteWindow)
 	// accepts the write window the attach opens on it: from when the attach
 	// adds the DEFAULT partition's proof CHECK until the ATTACH commits, a
@@ -447,6 +450,10 @@ type Report struct {
 	// TYPE ... ADD VALUE, which name the type themselves, so it is not part
 	// of the fingerprint.
 	Type string `json:"type,omitempty"`
+	// Sequence is the target sequence of a diff-source plan for a desired
+	// sequence file; empty for every other plan. Its one statement names
+	// the sequence itself, so it is not part of the fingerprint.
+	Sequence string `json:"sequence,omitempty"`
 	// ServerVersion is the PostgreSQL server_version the plan was derived
 	// against. Classification is version-sensitive, so a stored or
 	// forwarded report names the server whose rules produced it; empty

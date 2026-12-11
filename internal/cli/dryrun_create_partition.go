@@ -19,10 +19,13 @@ import (
 // partition. It makes the checks the apply makes before it reads the parent
 // (migrate.AdmitCreatePartition), refuses a parent that is not partitioned
 // as the run does, and plans the statement on the partitioned parent with
-// the online-create-partition execution. Unlike the online attach's dry
-// run, it reads nothing the attach decides under its lock, since the table
-// it would attach does not exist yet: the parent's DEFAULT partition, the
-// bound's proof, and what the parent requires of the table are the run's.
+// the online-create-partition execution. It reads the parent's refusals
+// the run makes before it creates the table (migrate.AdmitCreatePartitionCatalog):
+// a DEFAULT partition whose write window --accept-default-write-window does
+// not accept, one the exclusion proof cannot prove, and a bound the attach
+// cannot prove. Unlike the online attach's dry run, it reads nothing the
+// attach decides under its lock, since the table it would attach does not
+// exist yet: what the parent requires of the table is the run's.
 // A parent that does not exist is reported as a missing table, which exits
 // with the refusal code.
 func (c *MigrateCmd) runCreatePartitionDryRun(ctx context.Context, out io.Writer, st statement.Statement) error {
@@ -78,8 +81,18 @@ func (c *MigrateCmd) runCreatePartitionDryRun(ctx context.Context, out io.Writer
 		if v, refused := migrate.RefuseCreatePartitionParent(st, attach, facts.Target.Partitioned()); refused {
 			return c.emitAlter(out, st, v)
 		}
+		v, refused, window, err := migrate.AdmitCreatePartitionCatalog(ctx, pool, st, attach, c.options(logger))
+		if err != nil {
+			return err
+		}
+		if refused {
+			return c.emit(out, v)
+		}
 		if err := plan.RouteOnlineCreatePartition(&report); err != nil {
 			return err
+		}
+		for i := range report.Statements {
+			report.Statements[i].AcceptsDefaultWriteWindow = window == migrate.DefaultWriteWindowAccepted
 		}
 	}
 	report.Fingerprint = report.ComputeFingerprint()

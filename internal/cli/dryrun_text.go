@@ -534,6 +534,8 @@ func targetText(report plan.Report) string {
 		fmt.Fprintf(&b, "%s.%s", report.Schema, report.Table)
 	case report.Type != "":
 		fmt.Fprintf(&b, "enum type %s.%s", report.Schema, report.Type)
+	case report.Sequence != "":
+		fmt.Fprintf(&b, "sequence %s.%s", report.Schema, report.Sequence)
 	default:
 		b.WriteString("no single table target")
 	}

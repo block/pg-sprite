@@ -7,6 +7,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/block/pg-sprite/pkg/executor"
+	"github.com/block/pg-sprite/pkg/schemachange"
 	"github.com/block/pg-sprite/pkg/statement"
 )
 
@@ -18,8 +19,8 @@ import (
 // desired-state plan. Each answers from the same row, so a row that
 // finishes or is discarded between two of them cannot leave a plan whose
 // admissions ran as a resume and whose route forecasts a fresh run. The
-// copy-and-swap preflight's measure of what a resumed run holds reads the
-// row again ([AdmitCopySwapPreflight]). The zero StoppedRun is a table with
+// copy-and-swap preflight's measure of what a resumed run holds counts
+// the same row too ([AdmitCopySwapPreflight]). The zero StoppedRun is a table with
 // no stopped run, for a statement that names no table; a forecast handed it,
 // or a read for another table, for a statement that names a table refuses
 // it as an invariant violation. The row is read without the table's lock,
@@ -52,6 +53,20 @@ func (s StoppedRun) on(schema, table string) (stoppedRun, error) {
 			executor.ErrInvariantViolation, s.schema, s.table, schema, table)
 	}
 	return s.run, nil
+}
+
+// CheckpointReader returns the row s read, for a host that calls
+// [schemachange.CheckCopySwap] itself, so its resume measure counts what
+// that row records instead of reading it again: the row of a stopped run,
+// and checkpoint.ErrNotFound when s found none. It refuses, as an
+// invariant violation, s read for a table other than the resolved
+// schema.table, or the zero StoppedRun.
+func (s StoppedRun) CheckpointReader(schema, table string) (schemachange.CheckpointReader, error) {
+	run, err := s.on(schema, table)
+	if err != nil {
+		return nil, err
+	}
+	return run, nil
 }
 
 // forStatement returns the stopped run read for st's table, refusing as an

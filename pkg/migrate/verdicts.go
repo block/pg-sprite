@@ -62,9 +62,23 @@ func Gate(st statement.Statement) (verdict.Verdict, bool) {
 		v.Detail = "migrate changes an existing table; to converge a table onto a desired-state CREATE TABLE, " +
 			"use the declarative front door — diff the desired schema against the live database"
 	default:
-		v.Detail = "only ALTER TABLE, CREATE INDEX, ALTER INDEX ... RENAME TO, ALTER TYPE ... ADD VALUE, and CREATE TYPE ... AS ENUM statements are supported by the imperative front door"
+		v.Detail = unsupportedStatementDetail(st)
 	}
 	return v, true
+}
+
+// unsupportedStatementDetail explains a statement the imperative front door
+// does not run. A CREATE SEQUENCE the engine does not run as a plain create
+// names the form or value that kept it out, so the operator knows what to
+// change.
+func unsupportedStatementDetail(st statement.Statement) string {
+	const supported = "only ALTER TABLE, CREATE INDEX, ALTER INDEX ... RENAME TO, ALTER TYPE ... ADD VALUE, " +
+		"CREATE TYPE ... AS ENUM, and plain CREATE SEQUENCE statements are supported by the imperative front door"
+	if reason := st.SequenceRefusal(); reason != "" {
+		return "pg-sprite runs a CREATE SEQUENCE only as a plain create, and this one is not (" + reason +
+			"); drop the form or fix the value to run it here, or run it directly against the database"
+	}
+	return supported
 }
 
 // indexAdvice explains an index-statement refusal for the maintenance forms

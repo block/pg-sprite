@@ -13,6 +13,16 @@ import (
 	"github.com/block/pg-sprite/pkg/preflight"
 )
 
+// CheckpointReader reads a table's checkpoint row with the outcomes
+// checkpoint.Store.Inspect returns: the row, or checkpoint.ErrNotFound,
+// ErrTableMissing, ErrTableBehind, an IncompatibleError, or a read error.
+// *checkpoint.Store reads it from the server; a caller that already read
+// the row hands it back unchanged instead, so every decision it makes
+// answers from that one read.
+type CheckpointReader interface {
+	Inspect(ctx context.Context, schema, table string) (checkpoint.Checkpoint, error)
+}
+
 // MeasureResumeHeld reads from the server what a stopped run on the shape's
 // table already holds on the volume, for the environment check to discount
 // from its disk requirement (preflight.CopySwapEnvironment.Held): the
@@ -26,12 +36,14 @@ import (
 // from the row.
 //
 // A cutover row whose swap the catalog shows committed is reported as
-// such (CopySwapHeld.SwapCommitted), and nothing else is measured: the
-// shadow already bears the table's name, and the run that resumes it only
-// finishes the swap. The catalog read is the one InspectSwapped makes, so
-// the preflight and the run answer the row alike; a cutover row whose
-// swap did not commit, or whose outcome that read refuses to call, is
-// measured as any other resume.
+// such (CopySwapHeld.SwapCommitted), and no size is measured: the shadow
+// already bears the table's name, and the run that resumes it only
+// finishes the swap. For a run that decodes WAL whose row names a slot it
+// also reports whether that slot stands (CopySwapHeld.Slot), since the
+// finish drops it over a replication connection. The catalog read is the
+// one InspectSwapped makes, so the preflight and the run answer the row
+// alike; a cutover row whose swap did not commit, or whose outcome that
+// read refuses to call, is measured as any other resume.
 //
 // Every reading that does not prove space held counts nothing, so the
 // disk check falls back to a fresh run's requirement: no row, no
@@ -48,15 +60,17 @@ import (
 // growth only adds held space. The shadow's size read does lock the
 // shadow, so it waits out a concurrent DDL on it.
 //
-// pool and store must be on the shape's database. A pool on another
+// pool and rows must be on the shape's database. A pool on another
 // database finds no relation under the shadow's name and no slot of its
 // own, so it counts nothing rather than failing, and the disk check asks
-// for a fresh run's whole requirement.
-func MeasureResumeHeld(ctx context.Context, pool *pgxpool.Pool, store *checkpoint.Store, shape preflight.CopySwapShape, decodesWAL bool) (preflight.CopySwapHeld, error) {
+// for a fresh run's whole requirement. rows is the checkpoint store, or a
+// row the caller already read (CheckpointReader), so a caller whose other
+// decisions answer from one read measures the same row.
+func MeasureResumeHeld(ctx context.Context, pool *pgxpool.Pool, rows CheckpointReader, shape preflight.CopySwapShape, decodesWAL bool) (preflight.CopySwapHeld, error) {
 	if shape.Table() == "" {
 		return preflight.CopySwapHeld{}, fmt.Errorf("%w: zero copy-and-swap shape", preflight.ErrCopySwapProofMismatch)
 	}
-	cp, resumable, err := resumableRow(ctx, store, shape.Schema(), shape.Table())
+	cp, resumable, err := resumableRow(ctx, rows, shape.Schema(), shape.Table())
 	if err != nil {
 		return preflight.CopySwapHeld{}, err
 	}
@@ -68,7 +82,7 @@ func MeasureResumeHeld(ctx context.Context, pool *pgxpool.Pool, store *checkpoin
 		return preflight.CopySwapHeld{}, err
 	}
 	if committed {
-		return preflight.CopySwapHeld{SwapCommitted: true}, nil
+		return committedHeld(ctx, pool, shape, cp, decodesWAL)
 	}
 	var held preflight.CopySwapHeld
 	if held.ShadowBytes, err = shadowBytes(ctx, pool, shape); err != nil {
@@ -83,14 +97,32 @@ func MeasureResumeHeld(ctx context.Context, pool *pgxpool.Pool, store *checkpoin
 	return held, nil
 }
 
+// committedHeld is the measure of a stopped run whose swap committed: the
+// run only finishes it, so no size is measured, and for a run that decodes
+// WAL it reports whether the slot the finish drops still stands (Slot),
+// since dropping it takes a replication connection and dropping a slot
+// that is gone takes none.
+func committedHeld(ctx context.Context, pool *pgxpool.Pool, shape preflight.CopySwapShape, cp checkpoint.Checkpoint, decodesWAL bool) (preflight.CopySwapHeld, error) {
+	held := preflight.CopySwapHeld{SwapCommitted: true}
+	if !decodesWAL || cp.SlotName == "" {
+		return held, nil
+	}
+	slot, _, err := heldSlot(ctx, pool, shape.DecodingName())
+	if err != nil {
+		return preflight.CopySwapHeld{}, err
+	}
+	held.Slot = slot
+	return held, nil
+}
+
 // resumableRow reads the table's checkpoint row and reports whether it
 // records a run the next run resumes: a row in a phase this engine knows
 // that is not terminal. The row-level outcomes Inspect reports — no row,
 // no table, a table an older engine shaped, a row in another format or an
 // unknown phase — are not resumes here; the run decides those itself under
 // its lock. Any other error is returned.
-func resumableRow(ctx context.Context, store *checkpoint.Store, schema, table string) (checkpoint.Checkpoint, bool, error) {
-	cp, found, err := inspectRow(ctx, store, schema, table)
+func resumableRow(ctx context.Context, rows CheckpointReader, schema, table string) (checkpoint.Checkpoint, bool, error) {
+	cp, found, err := inspectRow(ctx, rows, schema, table)
 	if err != nil || !found {
 		return checkpoint.Checkpoint{}, false, err
 	}
@@ -102,8 +134,8 @@ func resumableRow(ctx context.Context, store *checkpoint.Store, schema, table st
 // reports — no row, no table, a table an older engine shaped, a row in
 // another format or an unknown phase — are reported as no row, since the
 // run decides those itself under its lock. Any other error is returned.
-func inspectRow(ctx context.Context, store *checkpoint.Store, schema, table string) (checkpoint.Checkpoint, bool, error) {
-	cp, err := store.Inspect(ctx, schema, table)
+func inspectRow(ctx context.Context, rows CheckpointReader, schema, table string) (checkpoint.Checkpoint, bool, error) {
+	cp, err := rows.Inspect(ctx, schema, table)
 	switch {
 	case err == nil:
 		return cp, true, nil

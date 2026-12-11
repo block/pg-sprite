@@ -48,6 +48,12 @@ const (
 	// KindCreateEnumType is CREATE TYPE ... AS ENUM. It names a type, not
 	// a table, so it carries the type as its EnumType and no table target.
 	KindCreateEnumType
+	// KindCreateSequence is a plain CREATE SEQUENCE: permanent, without
+	// IF NOT EXISTS or OWNED BY, named by at most a schema and a name. It
+	// names a sequence, not a table, so it carries the sequence as its
+	// Sequence and no table target. Every other CREATE SEQUENCE is
+	// KindCatalogWork.
+	KindCreateSequence
 )
 
 // Kinds returns the closed set of statement kinds, KindOther first. The
@@ -67,6 +73,7 @@ func Kinds() []Kind {
 		KindRenameIndex,
 		KindAddEnumValue,
 		KindCreateEnumType,
+		KindCreateSequence,
 	}
 }
 
@@ -95,6 +102,8 @@ func (k Kind) String() string {
 		return "ALTER TYPE ADD VALUE"
 	case KindCreateEnumType:
 		return "CREATE TYPE AS ENUM"
+	case KindCreateSequence:
+		return "CREATE SEQUENCE"
 	default:
 		return "other"
 	}
@@ -105,20 +114,23 @@ func (k Kind) String() string {
 // anything (invariant ST-7). It can only be constructed by ParseOne and
 // carries the facts the gate needs about that one statement.
 type Statement struct {
-	sql           string
-	kind          Kind
-	schema        string
-	table         string
-	concurrent    bool
-	indexTarget   IndexTarget
-	indexRelation IndexRelation
-	renamedTo     string
-	enumType      TypeName
-	enumValue     string
-	enumNeighbor  string
-	enumLabels    []string
-	cascades      bool
-	buildsIndex   bool
+	sql            string
+	kind           Kind
+	schema         string
+	table          string
+	concurrent     bool
+	indexTarget    IndexTarget
+	indexRelation  IndexRelation
+	renamedTo      string
+	enumType       TypeName
+	enumValue      string
+	enumNeighbor   string
+	enumLabels     []string
+	sequence       TableName
+	sequenceParams SequenceParams
+	sequenceReason string
+	cascades       bool
+	buildsIndex    bool
 	// finalizesDetach is true for an ALTER TABLE with a DETACH
 	// PARTITION ... FINALIZE subcommand.
 	finalizesDetach bool
@@ -412,6 +424,20 @@ func ParseOne(sql string) (Statement, error) {
 		st.kind = KindCreateEnumType
 		st.enumType = name
 		st.enumLabels = labels
+	case node.GetCreateSeqStmt() != nil:
+		// A plain CREATE SEQUENCE is KindCreateSequence. One the engine does
+		// not run as a plain create, such as OWNED BY or IF NOT EXISTS,
+		// stays catalog work, which the gate refuses as direct operator
+		// work.
+		name, params, err := createdSequence(node.GetCreateSeqStmt())
+		if err != nil {
+			st.kind = KindCatalogWork
+			st.sequenceReason = err.Error()
+			return st, nil
+		}
+		st.kind = KindCreateSequence
+		st.sequence = name
+		st.sequenceParams = params
 	case node.GetAlterObjectSchemaStmt() != nil:
 		// ALTER TABLE ... SET SCHEMA parses as AlterObjectSchemaStmt; only
 		// the table-targeted form is KindAlterTable.
@@ -467,7 +493,7 @@ func ParseOne(sql string) (Statement, error) {
 		// catalog work: no table holds it yet, so there is no concurrent
 		// access for an engine to protect.
 		if node.GetViewStmt() != nil || node.GetCreateFunctionStmt() != nil || node.GetCreateTrigStmt() != nil ||
-			node.GetCreateExtensionStmt() != nil || node.GetCreateSeqStmt() != nil || node.GetCommentStmt() != nil ||
+			node.GetCreateExtensionStmt() != nil || node.GetCommentStmt() != nil ||
 			node.GetCreateEnumStmt() != nil || node.GetCreateDomainStmt() != nil || node.GetCompositeTypeStmt() != nil ||
 			node.GetCreateRangeStmt() != nil {
 			st.kind = KindCatalogWork

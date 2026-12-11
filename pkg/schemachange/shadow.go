@@ -51,7 +51,10 @@ type Options struct {
 	StatementTimeout time.Duration
 }
 
-// validate refuses a timeout the server would read as disabled.
+// validate refuses a timeout the server would read as disabled, and a lock
+// timeout not shorter than the statement timeout, under which a lock wait
+// would end as a statement timeout (SQLSTATE 57014) rather than as the
+// lock wait that ran out (55P03).
 func (o Options) validate() error {
 	for _, timeout := range []struct {
 		name  string
@@ -64,6 +67,10 @@ func (o Options) validate() error {
 			// INV: LK-2
 			return fmt.Errorf("%w: %s %s is below PostgreSQL's one-millisecond resolution; use zero for the default", ErrInvalidOptions, timeout.name, timeout.value)
 		}
+	}
+	if o.LockTimeout != 0 && o.LockTimeout >= o.statementTimeout() {
+		// INV: LK-2
+		return fmt.Errorf("%w: lock timeout %s must be shorter than the statement timeout %s (the default when StatementTimeout is zero); raise StatementTimeout or lower LockTimeout", ErrInvalidOptions, o.LockTimeout, o.statementTimeout())
 	}
 	return nil
 }
