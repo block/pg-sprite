@@ -10,7 +10,7 @@
 // anything executes.
 //
 // Before the first step the executor probes pg_class for every name the
-// desired file states — explicit index names and the first-choice names of
+// desired file states — explicit index names and the predicted names of
 // index-backed constraints and column-owned sequences — so an occupied
 // name refuses the whole set rather than failing after the table committed;
 // the table name itself is the caller's absence proof. The proof is
@@ -81,20 +81,21 @@ var (
 	// build cannot leave an INVALID index behind a failure.
 	ErrUnsupportedCreateStep = errors.New("statement is not a shape the create path can run")
 	// ErrCreateNameMismatch is returned when the CREATE TABLE committed but
-	// the table does not own a first-choice relation name the desired file
+	// the table does not own a predicted relation name the desired file
 	// claimed. PostgreSQL never raises a duplicate-name error for a
-	// constraint index or column-owned sequence whose first choice is taken
-	// — it appends a numeric suffix — so an occupant that took the name
+	// constraint index or column-owned sequence whose chosen name is taken
+	// — it moves on to a numbered one — so an occupant that took the name
 	// between the catalog probe and the step is visible only afterwards,
-	// in the names the table actually owns. The run stops at the CREATE
-	// TABLE with the table left in place: dropping a table this executor
-	// just created is a destructive action the create path never takes.
-	// The error arrives wrapped in a *SequenceStepError at step 1 as a
-	// *CreateNameMismatchError naming the claimed names the table lacks
-	// and the names it owns instead. The remedy is an operator's: free the
-	// first-choice name and rename the owned relation to it, or drop the
-	// table, then re-diff.
-	ErrCreateNameMismatch = errors.New("the CREATE TABLE committed but the table does not own a first-choice relation name the desired file claims")
+	// in the names the table actually owns; a claimed name no relation
+	// holds means the server chose differently than the prediction. The
+	// run stops at the CREATE TABLE with the table left in place: dropping
+	// a table this executor just created is a destructive action the
+	// create path never takes. The error arrives wrapped in a
+	// *SequenceStepError at step 1 as a *CreateNameMismatchError naming the
+	// claimed names the table lacks and the names it owns instead. The
+	// remedy is an operator's: free a name an occupant took and rename the
+	// owned relation to it, or drop the table, then re-diff.
+	ErrCreateNameMismatch = errors.New("the CREATE TABLE committed but the table does not own a predicted relation name the desired file claims")
 	// ErrCreateNamesUnverified is returned when the CREATE TABLE committed
 	// but the read of the relation names the table owns did not complete,
 	// so whether every first-choice claim was honoured is unknown. It wraps
@@ -124,7 +125,7 @@ func (e *CreateOwnerMismatchError) Error() string {
 func (e *CreateOwnerMismatchError) Unwrap() error { return ErrCreateOwnerMismatch }
 
 // CreateNameMismatchError reports the owned relation names that differ
-// from the create path's first-choice claims after the CREATE TABLE
+// from the create path's predicted claims after the CREATE TABLE
 // committed. Missing lists the claimed constraint-index and sequence names
 // the table does not own; Unclaimed lists the names it owns that no claim
 // predicted — the server's suffixed replacements. Both are sorted.
@@ -136,11 +137,14 @@ type CreateNameMismatchError struct {
 }
 
 // Error names the committed table, the claimed names it lacks, and the
-// names it owns instead, so an operator can rename the relation to its
-// first choice once the occupant is gone or drop the table and re-diff.
+// names it owns instead, and the remedy for each cause: an occupant took a
+// claimed name, which the operator frees and renames the relation to, or
+// no relation holds it because the server chose differently than
+// predicted, which only dropping the table and re-diffing resolves.
 func (e *CreateNameMismatchError) Error() string {
 	return fmt.Sprintf("%s: %s claimed %s and owns %s instead; the table remains — "+
-		"free the first-choice name and rename the owned relation to it, or drop the table, then re-diff",
+		"if another relation holds a claimed name, free it and rename the owned relation to it; "+
+		"if none does, the server chose differently than predicted: drop the table, then re-diff",
 		ErrCreateNameMismatch.Error(), qualifiedName(e.Schema, e.Table),
 		quotedList(e.Missing), quotedList(e.Unclaimed))
 }
@@ -528,7 +532,7 @@ func checkCreateSteps(schema string, ds statement.DesiredSchema) ([]createStep, 
 // checkCreateStepShape qualifies one desired statement into the target schema,
 // re-parses it by the real grammar, and checks it by shape and target. It
 // returns the pg_class names the step will claim — for a CREATE TABLE the
-// table name plus the first-choice relation names of its constraints and
+// table name plus the predicted relation names of its constraints and
 // column-owned sequences, for a CREATE INDEX its explicit name, nothing when the
 // server invents one. CREATE TABLE clauses that bind to a secondary
 // relation or type — PARTITION OF, INHERITS, LIKE, OF — are refused:

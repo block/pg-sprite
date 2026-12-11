@@ -5,12 +5,13 @@
 // explicit CREATE INDEX does —
 // a set whose explicit index name collides with a constraint's index
 // would otherwise pass admission and fail mid-run after the table
-// committed. The prediction mirrors the server's first choice
-// (makeObjectName in the PostgreSQL sources): when that first choice is
-// already occupied on the server, PostgreSQL appends a numeric suffix
-// instead, so a predicted name is where the server *starts*, not a
-// guarantee of the final catalog name — exactly the right meaning for a
-// duplicate-claim check inside one desired set.
+// committed. The prediction mirrors the names the server chooses for the
+// statement in a schema that holds none of them (makeObjectName and
+// ChooseRelationName in the PostgreSQL sources): a generated index name
+// the statement itself already occupies moves on to a numbered label, as
+// the server's does, while a name the schema already holds before the
+// statement runs is not seen, so a predicted name is where the server
+// *starts* in a live schema, not a guarantee of the final catalog name.
 
 package statement
 
@@ -33,21 +34,39 @@ var ErrNotCreateTable = errors.New("statement is not a CREATE TABLE")
 // identifier is truncated to.
 const nameDataLen = 63
 
-// ImplicitRelationNames returns the first-choice relation names PostgreSQL
-// will use for one CREATE TABLE statement, in the table's own schema:
-// indexes for PRIMARY KEY, UNIQUE, and EXCLUDE constraints, and sequences
-// for serial and identity columns. A named constraint's index takes the
-// constraint name verbatim; an unnamed one takes the server's generated
-// name (`<table>_pkey`, `<table>_<cols>_key`, `<table>_<cols>_excl`,
-// truncated to the identifier byte budget the way the server truncates),
+// ImplicitRelationNames returns the relation names PostgreSQL will use for
+// one CREATE TABLE statement run into a schema that holds none of them, in
+// the table's own schema: indexes for PRIMARY KEY, UNIQUE, and EXCLUDE
+// constraints, and sequences for serial and identity columns.
+//
+// A sequence takes `<table>_<column>_seq`, truncated to the identifier byte
+// budget the way the server truncates, or the name an identity column's
+// SEQUENCE NAME option states; a SEQUENCE NAME qualified into another
+// schema is born outside the table's schema and is not one of its names.
+// The server picks every sequence name before it creates any of them, so
+// two sequences whose names coincide both appear: the server fails on the
+// second.
+//
+// A named constraint's index takes the constraint name verbatim; an
+// unnamed one takes the server's generated name (`<table>_pkey`,
+// `<table>_<cols>_key`, `<table>_<cols>_excl`, under the same truncation),
 // where `<cols>` covers every index column — the INCLUDE columns too — with
 // a repeated column or expression name numbered the way the server numbers
-// it. A sequence takes `<table>_<column>_seq` under the same truncation
-// rules, or the name an identity column's SEQUENCE NAME option states; a
-// SEQUENCE NAME qualified into another schema is born outside the table's
-// schema and is not one of its names. Names are returned in definition
-// order and are not de-duplicated: two constraints whose first choices
-// coincide both appear, so a claim map sees the conflict.
+// it. The server creates the indexes after the table and its sequences,
+// the PRIMARY KEY first and the rest in the order the statement writes
+// them, inline or table-level, and gives an unnamed one, whose generated
+// name the table, a sequence, a named CHECK constraint, or an earlier index
+// of the statement already holds, the label numbered from 1 (`key1`,
+// `key2`), truncating the rest again so the name fits. A named index whose
+// name an earlier index or a sequence already holds makes the server fail,
+// so both appear and a claim map sees the conflict. Sequence names are
+// returned first, then index names in the order the server creates them,
+// which is not the order the statement writes them.
+//
+// Constraints with the same definition are one index to the server, which
+// keeps the first it would create and drops the rest; the kept one takes
+// the name a dropped one states when it states none itself. Such a pair
+// claims the one name the server gives it.
 func ImplicitRelationNames(sql string) ([]string, error) {
 	tree, err := pgquery.Parse(sql)
 	if err != nil {
@@ -63,10 +82,13 @@ func ImplicitRelationNames(sql string) ([]string, error) {
 	schema := create.GetRelation().GetSchemaname()
 	table := create.GetRelation().GetRelname()
 	var names []string
+	var indexes []indexNameChoice
+	taken := map[string]bool{table: true}
 	for _, elt := range create.GetTableElts() {
 		if con := elt.GetConstraint(); con != nil {
-			if name, ok := constraintIndexName(table, con); ok {
-				names = append(names, name)
+			takeCheckName(taken, con)
+			if choice, ok := constraintIndexChoice(con); ok {
+				indexes = append(indexes, choice)
 			}
 			continue
 		}
@@ -76,18 +98,89 @@ func ImplicitRelationNames(sql string) ([]string, error) {
 		}
 		if name, ok := columnSequenceName(schema, table, col); ok {
 			names = append(names, name)
+			taken[name] = true
 		}
-		for _, c := range col.GetConstraints() {
+		for i, c := range col.GetConstraints() {
 			con := c.GetConstraint()
 			if con == nil {
 				continue
 			}
-			if name, ok := inlineConstraintIndexName(table, col.GetColname(), con); ok {
-				names = append(names, name)
+			takeCheckName(taken, con)
+			if choice, ok := inlineConstraintIndexChoice(col.GetColname(), con, inlineDeferral(col.GetConstraints(), i)); ok {
+				indexes = append(indexes, choice)
 			}
 		}
 	}
+	for _, choice := range collapseRedundant(primaryKeyFirst(indexes)) {
+		name := choice.chooseName(table, taken)
+		taken[name] = true
+		names = append(names, name)
+	}
 	return names, nil
+}
+
+// indexNameChoice is how the server names one constraint's index: the name
+// the statement states, or one generated from the table name, an addition
+// naming the index columns (empty for a PRIMARY KEY), and a label. Its
+// definition is what the server compares to collapse redundant constraints.
+type indexNameChoice struct {
+	stated     string
+	addition   string
+	label      string
+	primary    bool
+	definition *pganalyze.Constraint
+}
+
+// firstChoice returns the stated name, or the generated name the server
+// tries first.
+func (c indexNameChoice) firstChoice(table string) string {
+	if c.stated != "" {
+		return c.stated
+	}
+	return makeObjectName(table, c.addition, c.label)
+}
+
+// chooseName mirrors the server's ChooseRelationName for a constraint's
+// index: the stated name as it is, which the server refuses when taken;
+// otherwise the first generated name taken does not hold, appending 1, 2,
+// ... to the label as the server does.
+func (c indexNameChoice) chooseName(table string, taken map[string]bool) string {
+	name := c.firstChoice(table)
+	if c.stated != "" {
+		return name
+	}
+	for pass := 1; taken[name]; pass++ {
+		name = makeObjectName(table, c.addition, c.label+strconv.Itoa(pass))
+	}
+	return name
+}
+
+// primaryKeyFirst returns the indexes in the order the server creates them:
+// the PRIMARY KEY first, every other index in the order the statement
+// writes it.
+func primaryKeyFirst(indexes []indexNameChoice) []indexNameChoice {
+	ordered := make([]indexNameChoice, 0, len(indexes))
+	for _, choice := range indexes {
+		if choice.primary {
+			ordered = append(ordered, choice)
+		}
+	}
+	for _, choice := range indexes {
+		if !choice.primary {
+			ordered = append(ordered, choice)
+		}
+	}
+	return ordered
+}
+
+// takeCheckName records a named CHECK constraint's name in taken: the
+// server creates CHECK constraints with the table, before any index, and a
+// generated index name that equals a constraint name moves on to the next
+// numbered label.
+func takeCheckName(taken map[string]bool, con *pganalyze.Constraint) {
+	if con.GetContype() == pganalyze.ConstrType_CONSTR_CHECK && con.GetConname() != "" {
+		taken[con.GetConname()] = true
+	}
 }
 
 // DeclaredIndexConstraints are the PRIMARY KEY, UNIQUE, and EXCLUDE
@@ -206,21 +299,23 @@ func identitySequenceName(con *pganalyze.Constraint) (schema, name string, ok bo
 	return "", "", false
 }
 
-// constraintIndexName returns the index name a table-level constraint will
-// claim, or ok=false when the constraint builds no index.
-func constraintIndexName(table string, con *pganalyze.Constraint) (string, bool) {
+// constraintIndexChoice returns how the server names a table-level
+// constraint's index, or ok=false when the constraint builds no index.
+func constraintIndexChoice(con *pganalyze.Constraint) (indexNameChoice, bool) {
+	primary := con.GetContype() == pganalyze.ConstrType_CONSTR_PRIMARY
+	definition := indexDefinition(con, con.GetKeys(), constraintDeferral{deferrable: con.GetDeferrable(), initdeferred: con.GetInitdeferred()})
 	if name := con.GetConname(); name != "" && constraintBuildsIndex(con) {
-		return name, true
+		return indexNameChoice{stated: name, primary: primary, definition: definition}, true
 	}
 	switch con.GetContype() {
 	case pganalyze.ConstrType_CONSTR_PRIMARY:
-		return makeObjectName(table, "", "pkey"), true
+		return indexNameChoice{label: "pkey", primary: true, definition: definition}, true
 	case pganalyze.ConstrType_CONSTR_UNIQUE:
-		return makeObjectName(table, indexNameAddition(constraintKeys(con)), "key"), true
+		return indexNameChoice{addition: indexNameAddition(constraintKeys(con)), label: "key", definition: definition}, true
 	case pganalyze.ConstrType_CONSTR_EXCLUSION:
-		return makeObjectName(table, indexNameAddition(exclusionKeys(con)), "excl"), true
+		return indexNameChoice{addition: indexNameAddition(exclusionKeys(con)), label: "excl", definition: definition}, true
 	default:
-		return "", false
+		return indexNameChoice{}, false
 	}
 }
 
@@ -249,22 +344,25 @@ func indexNameAddition(columns []string) string {
 	return strings.Join(parts, "_")
 }
 
-// inlineConstraintIndexName returns the index name a column-inline
-// constraint will claim, or ok=false when the constraint builds no index.
-// An inline PRIMARY KEY names its index after the table alone, exactly as
-// the table-constraint form does; an inline UNIQUE names it after the one
-// column it covers.
-func inlineConstraintIndexName(table, column string, con *pganalyze.Constraint) (string, bool) {
+// inlineConstraintIndexChoice returns how the server names a column-inline
+// constraint's index, or ok=false when the constraint builds no index. An
+// inline PRIMARY KEY names its index after the table alone, exactly as the
+// table-constraint form does; an inline UNIQUE names it after the one
+// column it covers. deferral is what the attribute clauses written after
+// the constraint give it.
+func inlineConstraintIndexChoice(column string, con *pganalyze.Constraint, deferral constraintDeferral) (indexNameChoice, bool) {
+	primary := con.GetContype() == pganalyze.ConstrType_CONSTR_PRIMARY
+	definition := indexDefinition(con, []*pganalyze.Node{pganalyze.MakeStrNode(column)}, deferral)
 	if name := con.GetConname(); name != "" && constraintBuildsIndex(con) {
-		return name, true
+		return indexNameChoice{stated: name, primary: primary, definition: definition}, true
 	}
 	switch con.GetContype() {
 	case pganalyze.ConstrType_CONSTR_PRIMARY:
-		return makeObjectName(table, "", "pkey"), true
+		return indexNameChoice{label: "pkey", primary: true, definition: definition}, true
 	case pganalyze.ConstrType_CONSTR_UNIQUE:
-		return makeObjectName(table, column, "key"), true
+		return indexNameChoice{addition: column, label: "key", definition: definition}, true
 	default:
-		return "", false
+		return indexNameChoice{}, false
 	}
 }
 

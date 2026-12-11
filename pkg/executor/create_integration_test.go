@@ -470,6 +470,29 @@ func TestExecuteCreateRefusesImplicitIndexNameCollision(t *testing.T) {
 			sql: `CREATE TABLE t (id int, CONSTRAINT my_uni UNIQUE (id));
 			      CREATE INDEX my_uni ON t (id);`,
 		},
+		{
+			// The named constraint takes t_a_key first, so the server gives
+			// the unnamed UNIQUE (a) t_a_key1, the explicit index's name.
+			name: "explicit index named after a numbered constraint index",
+			sql: `CREATE TABLE t (
+			          a int,
+			          b int,
+			          CONSTRAINT t_a_key UNIQUE (a, b),
+			          UNIQUE (a)
+			      );
+			      CREATE INDEX t_a_key1 ON t (b);`,
+		},
+		{
+			// The server names the unnamed UNIQUE (a) first, then fails on
+			// the constraint that states the same name.
+			name: "named constraint after a generated index of its name",
+			sql: `CREATE TABLE t (
+			          a int,
+			          b int,
+			          UNIQUE (a),
+			          CONSTRAINT t_a_key UNIQUE (a, b)
+			      );`,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -702,6 +725,74 @@ func TestExecuteCreateVerifiesOwnedNamesWithoutFalsePositives(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Two unique constraints whose generated index names truncate to the same
+// 63 bytes are not a duplicate: within one CREATE TABLE the server numbers
+// the second, `..._re_key1`, re-truncating the column part so the longer
+// label fits. The create path claims the names the server will choose, so
+// the table is created and owns exactly those indexes.
+func TestExecuteCreateClaimsNumberedGeneratedIndexNames(t *testing.T) {
+	f := newCreateFixture(t, "authorization_operation_receipts_probe")
+	ds := desired(t, `
+		CREATE TABLE authorization_operation_receipts_probe (
+			community_id uuid NOT NULL,
+			operation_id uuid NOT NULL,
+			request_fingerprint bytea NOT NULL,
+			operation_kind smallint NOT NULL,
+			outcome_code smallint NOT NULL,
+			PRIMARY KEY (community_id, operation_id),
+			UNIQUE (community_id, operation_id, request_fingerprint),
+			UNIQUE (community_id, operation_id, request_fingerprint, operation_kind, outcome_code)
+		);
+	`)
+
+	rep, err := executor.ExecuteCreate(t.Context(), f.pool, f.at, f.cr, ds, createBudget, executor.DefaultRetryPolicy())
+	require.NoError(t, err)
+	require.Len(t, rep.Steps, 1)
+
+	rows, err := f.pool.Query(t.Context(),
+		`SELECT c.relname
+		   FROM pg_class c
+		   JOIN pg_namespace n ON n.oid = c.relnamespace
+		  WHERE n.nspname = $1 AND c.relkind = 'i'
+		  ORDER BY c.oid`, f.schema)
+	require.NoError(t, err)
+	indexes, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	require.NoError(t, err)
+	assert.Equal(t, []string{
+		"authorization_operation_receipts_probe_pkey",
+		"authorization_operation_recei_community_id_operation_id_req_key",
+		"authorization_operation_recei_community_id_operation_id_re_key1",
+	}, indexes)
+}
+
+// Two unique constraints over the same column are one index to the server,
+// so the create path claims the one name that index takes: the table is
+// created and passes the owned-name proof rather than committing and then
+// reporting a claimed name it never had a reason to own.
+func TestExecuteCreateClaimsOneNameForRedundantUniqueConstraints(t *testing.T) {
+	f := newCreateFixture(t, "t")
+	ds := desired(t, `
+		CREATE TABLE t (
+			a int UNIQUE,
+			UNIQUE (a)
+		);
+	`)
+
+	rep, err := executor.ExecuteCreate(t.Context(), f.pool, f.at, f.cr, ds, createBudget, executor.DefaultRetryPolicy())
+	require.NoError(t, err)
+	require.Len(t, rep.Steps, 1)
+
+	rows, err := f.pool.Query(t.Context(),
+		`SELECT c.relname
+		   FROM pg_class c
+		   JOIN pg_namespace n ON n.oid = c.relnamespace
+		  WHERE n.nspname = $1 AND c.relkind = 'i'`, f.schema)
+	require.NoError(t, err)
+	indexes, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	require.NoError(t, err)
+	assert.Equal(t, []string{"t_a_key"}, indexes)
 }
 
 // A table that owns more than the desired file claimed is not a mismatch:
