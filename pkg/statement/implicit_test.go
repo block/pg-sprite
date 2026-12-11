@@ -168,6 +168,94 @@ func TestImplicitRelationNames(t *testing.T) {
 			want: []string{strings.Repeat("x", 57) + "_pkey1"},
 		},
 		{
+			// An identity sequence is created before any index, so the
+			// generated index name moves past the name it holds.
+			name: "a generated name a sequence holds is numbered",
+			sql: `CREATE TABLE t (
+				id int GENERATED ALWAYS AS IDENTITY (SEQUENCE NAME t_a_key),
+				a int UNIQUE
+			)`,
+			want: []string{"t_a_key", "t_a_key1"},
+		},
+		{
+			name: "a generated name an inline named check constraint holds is numbered",
+			sql:  "CREATE TABLE t (a int CONSTRAINT t_a_key CHECK (a > 0) UNIQUE)",
+			want: []string{"t_a_key1"},
+		},
+		{
+			// The two exclusion constraints differ in their predicate, so
+			// the server builds both and numbers the second.
+			name: "an exclusion constraint's generated name is numbered",
+			sql: `CREATE TABLE t (
+				b int,
+				EXCLUDE USING btree (b WITH =),
+				EXCLUDE USING btree (b WITH =) WHERE (b > 0)
+			)`,
+			want: []string{"t_b_excl", "t_b_excl1"},
+		},
+		{
+			// The server builds one index for constraints with the same
+			// definition, so the second claims no name of its own.
+			name: "two unique constraints on the same column are one index",
+			sql:  "CREATE TABLE t (a int, UNIQUE (a), UNIQUE (a))",
+			want: []string{"t_a_key"},
+		},
+		{
+			name: "an inline unique and a table unique on the same column are one index",
+			sql:  "CREATE TABLE t (a int UNIQUE, UNIQUE (a))",
+			want: []string{"t_a_key"},
+		},
+		{
+			// The kept index states no name, so it takes the name the
+			// dropped constraint states.
+			name: "an unnamed unique takes the name of a named one it collapses with",
+			sql:  "CREATE TABLE t (a int, UNIQUE (a), CONSTRAINT custom UNIQUE (a))",
+			want: []string{"custom"},
+		},
+		{
+			name: "a named unique keeps its name over a later named one it collapses with",
+			sql:  "CREATE TABLE t (a int, CONSTRAINT first_name UNIQUE (a), CONSTRAINT second_name UNIQUE (a))",
+			want: []string{"first_name"},
+		},
+		{
+			// The primary key is built first wherever it is written, so the
+			// unique on its column collapses into it and lends it its name.
+			name: "a named unique on the primary key's columns names the primary key's index",
+			sql: `CREATE TABLE t (
+				id int,
+				CONSTRAINT custom UNIQUE (id),
+				PRIMARY KEY (id)
+			)`,
+			want: []string{"custom"},
+		},
+		{
+			name: "an unnamed unique on the primary key's column is the primary key's index",
+			sql:  "CREATE TABLE t (id int PRIMARY KEY, UNIQUE (id))",
+			want: []string{"t_pkey"},
+		},
+		{
+			// INITIALLY DEFERRED makes an inline constraint deferrable too,
+			// so it matches the table constraint that states both.
+			name: "an inline initially deferred unique is one index with a deferrable initially deferred one",
+			sql:  "CREATE TABLE t (a int UNIQUE INITIALLY DEFERRED, UNIQUE (a) DEFERRABLE INITIALLY DEFERRED)",
+			want: []string{"t_a_key"},
+		},
+		{
+			name: "unique constraints that differ only in null treatment are two indexes",
+			sql:  "CREATE TABLE t (a int, UNIQUE (a), UNIQUE NULLS NOT DISTINCT (a))",
+			want: []string{"t_a_key", "t_a_key1"},
+		},
+		{
+			// The comparison ignores where in the text each predicate sits.
+			name: "exclusion constraints with the same predicate written apart are one index",
+			sql: `CREATE TABLE t (
+				b int,
+				EXCLUDE USING btree (b WITH =) WHERE (b > 0),
+				EXCLUDE USING btree (b WITH =) WHERE (b>0)
+			)`,
+			want: []string{"t_b_excl"},
+		},
+		{
 			// The server picks every sequence name before it creates any,
 			// so it fails on the second: relation already exists.
 			name: "sequence names that truncate alike are both returned",

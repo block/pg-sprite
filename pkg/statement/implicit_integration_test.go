@@ -63,6 +63,32 @@ func TestImplicitRelationNamesMatchServer(t *testing.T) {
 		{name: "an inline unique and a later table unique on one column are numbered in written order", sql: "CREATE TABLE t (a int UNIQUE, UNIQUE (a) DEFERRABLE)"},
 		{name: "a generated name a named check constraint holds is numbered", sql: "CREATE TABLE t (a int, CONSTRAINT t_a_key CHECK (a > 0), UNIQUE (a))"},
 		{name: "a generated name the table itself holds is numbered", sql: fmt.Sprintf("CREATE TABLE %s_pkey (a int PRIMARY KEY)", strings.Repeat("x", 58))},
+		{name: "a generated name a sequence holds is numbered", sql: `CREATE TABLE t (
+			id int GENERATED ALWAYS AS IDENTITY (SEQUENCE NAME t_a_key),
+			a int UNIQUE
+		)`},
+		{name: "a generated name an inline named check constraint holds is numbered", sql: "CREATE TABLE t (a int CONSTRAINT t_a_key CHECK (a > 0) UNIQUE)"},
+		{name: "an exclusion constraint's generated name is numbered", sql: `CREATE TABLE t (
+			b int,
+			EXCLUDE USING btree (b WITH =),
+			EXCLUDE USING btree (b WITH =) WHERE (b > 0)
+		)`},
+		{name: "two unique constraints on the same column are one index", sql: "CREATE TABLE t (a int, UNIQUE (a), UNIQUE (a))"},
+		{name: "an inline unique and a table unique on the same column are one index", sql: "CREATE TABLE t (a int UNIQUE, UNIQUE (a))"},
+		{name: "an unnamed unique takes the name of a named one it collapses with", sql: "CREATE TABLE t (a int, UNIQUE (a), CONSTRAINT custom UNIQUE (a))"},
+		{name: "a named unique keeps its name over a later named one it collapses with", sql: "CREATE TABLE t (a int, CONSTRAINT first_name UNIQUE (a), CONSTRAINT second_name UNIQUE (a))"},
+		{name: "a named unique on the primary key's columns names the primary key's index", sql: `CREATE TABLE t (
+			id int,
+			CONSTRAINT custom UNIQUE (id),
+			PRIMARY KEY (id)
+		)`},
+		{name: "an unnamed unique on the primary key's column is the primary key's index", sql: "CREATE TABLE t (id int PRIMARY KEY, UNIQUE (id))"},
+		{name: "an inline initially deferred unique is one index with a deferrable initially deferred one", sql: "CREATE TABLE t (a int UNIQUE INITIALLY DEFERRED, UNIQUE (a) DEFERRABLE INITIALLY DEFERRED)"},
+		{name: "exclusion constraints with the same predicate written apart are one index", sql: `CREATE TABLE t (
+			b int,
+			EXCLUDE USING btree (b WITH =) WHERE (b > 0),
+			EXCLUDE USING btree (b WITH =) WHERE (b>0)
+		)`},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -94,7 +120,7 @@ func TestImplicitRelationNamesMatchServer(t *testing.T) {
 			require.NoError(t, rows.Err())
 
 			assert.ElementsMatch(t, predicted, actual,
-				"predicted first-choice names must match the names the server minted")
+				"predicted names must match the names the server minted")
 		})
 	}
 }

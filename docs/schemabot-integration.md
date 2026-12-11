@@ -330,12 +330,12 @@ the re-check, not the first notice:
 
 | Outcome | What it means | Orchestrator action |
 | --- | --- | --- |
-| `ErrDuplicateCreateName` (`duplicate-create-name`) | The desired set claims one relation name twice — including a first-choice implicit constraint-index name; refused in the plan and re-checked at apply, nothing ran | Fix the desired file; retrying unchanged cannot succeed |
+| `ErrDuplicateCreateName` (`duplicate-create-name`) | The desired set claims one relation name twice — including a predicted implicit constraint-index name; refused in the plan and re-checked at apply, nothing ran | Fix the desired file; retrying unchanged cannot succeed |
 | `ErrPartitionOfUnsupported` (`partition-of-unsupported`) | `PARTITION OF` binds to a live parent the absence proof does not cover; refused in the plan and re-checked at apply | Fix the desired file; out of the create path's scope |
 | `ErrIfNotExistsUnsupported` (`if-not-exists-unsupported`) | `CREATE ... IF NOT EXISTS` succeeds as a name-only no-op over a relation it cannot vouch for — the opposite of the absence proof's fail-closed contract; refused in the plan and re-checked at apply, nothing ran | Fix the desired file: state the plain `CREATE`; the absence check owns collision handling |
 | `ErrUnsupportedCreateStep` (`unsupported-create-step`) | A desired statement is not a shape the create path can run; refused in the plan and re-checked at apply | Fix the desired file |
 | `ErrCreateCollision` (`create-collision`) | A claimed index, constraint-index, or sequence name was already occupied, or a concurrent writer took a needed name after the absence checks | Re-diff the live catalog to see what holds the name, then drop or rename the occupant, name a constraint's index explicitly, or for a sequence use an explicitly named sequence or a non-serial column — re-planning alone reproduces the refusal; never blindly retry the create |
-| `ErrCreateNameMismatch` (`create-name-mismatch`) | The `CREATE TABLE` committed, but a first-choice constraint-index or sequence name the desired file claimed went to an occupant inside the probe's window and the server chose a suffixed name; `*CreateNameMismatchError` lists the `Missing` claims and the `Unclaimed` names the table owns instead | **Refuse-and-leave — the table exists**: surface the mismatch to the author as a failed apply. A rerun re-diffs the live table rather than re-entering the create path, and converging the suffixed relation is a destructive drop the planner refuses — so nothing runs until an operator frees the first-choice name and renames the owned relation to it, or drops the born table; then re-diff |
+| `ErrCreateNameMismatch` (`create-name-mismatch`) | The `CREATE TABLE` committed, but a predicted constraint-index or sequence name the desired file claimed went to an occupant inside the probe's window and the server chose a numbered name, or no relation holds it because the server chose differently than predicted; `*CreateNameMismatchError` lists the `Missing` claims and the `Unclaimed` names the table owns instead | **Refuse-and-leave — the table exists**: surface the mismatch to the author as a failed apply. A rerun re-diffs the live table rather than re-entering the create path, and converging the suffixed relation is a destructive drop the planner refuses — so nothing runs until an operator frees a claimed name an occupant took and renames the owned relation to it, or drops the born table (the only remedy when no relation holds the claimed name); then re-diff |
 | `ErrCreateNamesUnverified` (`create-names-unverified`) | The `CREATE TABLE` committed but the read of the names the table owns did not complete, so the claims are unproven; the read's own failure — a cancelled context, a lost connection, a table no longer at its name — is the cause in the chain, never the code | **Refuse-and-leave — the table exists**: an operator compares the table's constraint-index and sequence names against the desired file by hand (`\d` shows them), renames or drops, then re-diffs; a rerun re-diffs the live table exactly as for a mismatch |
 | `ErrCreateOwnerMismatch` (`create-owner-mismatch`) | The `CREATE TABLE` committed under `SET LOCAL ROLE` but its catalog owner is not the `Options.CreateOwner` the proof named; `*CreateOwnerMismatchError` carries `Expected` and `Actual` | **Refuse-and-leave — the table exists**: the executor never repairs ownership. Surface both owners; an operator transfers or drops, then re-diffs. Permanent — do not retry |
 | `ErrCreateOwnerUnverified` (`create-owner-unverified`) | The `CREATE TABLE` committed but the read of its owner did not complete; the read's own failure is the cause in the chain, never the code | **Refuse-and-leave — the table exists**: an operator compares the table's owner against the configured one, then re-diffs |
@@ -343,7 +343,9 @@ the re-check, not the first notice:
 
 Before the first step, `ExecuteCreate` probes `pg_class` in one schema-scoped catalog
 snapshot for every relation name the desired file states — explicit `CREATE INDEX` names
-and the first-choice names of implicit constraint indexes and column-owned sequences. Names
+and the names the server chooses, in a schema that holds none of them, for implicit
+constraint indexes and column-owned sequences: numbered where the statement's own names
+coincide, and one name for constraints that build one index. Names
 the server invents rather than names the desired file states, such as an unnamed `CREATE
 INDEX ON t (v)`, are outside this coverage because the probe has nothing to check.
 `CheckTableAbsent` separately covers the table relation and composite type. Duplicate-name
@@ -356,7 +358,7 @@ names a table actually owns — whether the server invented them or the desired 
 them — so a caller can compare them against the names a create claimed; foreign keys do
 not contribute the indexes they borrow from the referenced table. `ExecuteCreate` runs
 that comparison itself inside step 1, after its `CREATE TABLE` commits: a claimed
-first-choice name the table does not own is a `*CreateNameMismatchError` (sentinel
+predicted name the table does not own is a `*CreateNameMismatchError` (sentinel
 `ErrCreateNameMismatch`, code `create-name-mismatch`) wrapped in a `SequenceStepError`
 at step 1, and the executor leaves the born table in place rather than dropping a relation
 it cannot prove nobody has started to use. A read of the owned names that does not complete
@@ -407,7 +409,7 @@ writer that arrived during the attempt before it.
 
 The transaction runs the types first, then each table's statements. After the last
 statement, and before it commits, it reads every object back: each type is an enum with
-the file's labels, each table owns every first-choice name it claimed and reaches only
+the file's labels, each table owns every predicted name it claimed and reaches only
 extension objects in an extension schema, and every object belongs to the creation role.
 Reading back after the last statement catches a change that an event trigger fired by any
 of the set's statements made to any of its objects. Any failure rolls the set back. A

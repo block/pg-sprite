@@ -767,6 +767,34 @@ func TestExecuteCreateClaimsNumberedGeneratedIndexNames(t *testing.T) {
 	}, indexes)
 }
 
+// Two unique constraints over the same column are one index to the server,
+// so the create path claims the one name that index takes: the table is
+// created and passes the owned-name proof rather than committing and then
+// reporting a claimed name it never had a reason to own.
+func TestExecuteCreateClaimsOneNameForRedundantUniqueConstraints(t *testing.T) {
+	f := newCreateFixture(t, "t")
+	ds := desired(t, `
+		CREATE TABLE t (
+			a int UNIQUE,
+			UNIQUE (a)
+		);
+	`)
+
+	rep, err := executor.ExecuteCreate(t.Context(), f.pool, f.at, f.cr, ds, createBudget, executor.DefaultRetryPolicy())
+	require.NoError(t, err)
+	require.Len(t, rep.Steps, 1)
+
+	rows, err := f.pool.Query(t.Context(),
+		`SELECT c.relname
+		   FROM pg_class c
+		   JOIN pg_namespace n ON n.oid = c.relnamespace
+		  WHERE n.nspname = $1 AND c.relkind = 'i'`, f.schema)
+	require.NoError(t, err)
+	indexes, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	require.NoError(t, err)
+	assert.Equal(t, []string{"t_a_key"}, indexes)
+}
+
 // A table that owns more than the desired file claimed is not a mismatch:
 // only a claim the table failed to honour is. Relations another actor
 // attaches inside the CREATE TABLE's own transaction — a sequence owned by

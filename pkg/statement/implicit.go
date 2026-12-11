@@ -60,11 +60,13 @@ const nameDataLen = 63
 // `key2`), truncating the rest again so the name fits. A named index whose
 // name an earlier index or a sequence already holds makes the server fail,
 // so both appear and a claim map sees the conflict. Sequence names are
-// returned first, then index names in the order the server creates them.
+// returned first, then index names in the order the server creates them,
+// which is not the order the statement writes them.
 //
-// Two constraints with the same definition are one index to the server; a
-// statement that writes such a pair is predicted to claim one more name
-// than it does.
+// Constraints with the same definition are one index to the server, which
+// keeps the first it would create and drops the rest; the kept one takes
+// the name a dropped one states when it states none itself. Such a pair
+// claims the one name the server gives it.
 func ImplicitRelationNames(sql string) ([]string, error) {
 	tree, err := pgquery.Parse(sql)
 	if err != nil {
@@ -98,18 +100,18 @@ func ImplicitRelationNames(sql string) ([]string, error) {
 			names = append(names, name)
 			taken[name] = true
 		}
-		for _, c := range col.GetConstraints() {
+		for i, c := range col.GetConstraints() {
 			con := c.GetConstraint()
 			if con == nil {
 				continue
 			}
 			takeCheckName(taken, con)
-			if choice, ok := inlineConstraintIndexChoice(col.GetColname(), con); ok {
+			if choice, ok := inlineConstraintIndexChoice(col.GetColname(), con, inlineDeferral(col.GetConstraints(), i)); ok {
 				indexes = append(indexes, choice)
 			}
 		}
 	}
-	for _, choice := range primaryKeyFirst(indexes) {
+	for _, choice := range collapseRedundant(primaryKeyFirst(indexes)) {
 		name := choice.chooseName(table, taken)
 		taken[name] = true
 		names = append(names, name)
@@ -119,12 +121,14 @@ func ImplicitRelationNames(sql string) ([]string, error) {
 
 // indexNameChoice is how the server names one constraint's index: the name
 // the statement states, or one generated from the table name, an addition
-// naming the index columns (empty for a PRIMARY KEY), and a label.
+// naming the index columns (empty for a PRIMARY KEY), and a label. Its
+// definition is what the server compares to collapse redundant constraints.
 type indexNameChoice struct {
-	stated   string
-	addition string
-	label    string
-	primary  bool
+	stated     string
+	addition   string
+	label      string
+	primary    bool
+	definition *pganalyze.Constraint
 }
 
 // firstChoice returns the stated name, or the generated name the server
@@ -299,16 +303,17 @@ func identitySequenceName(con *pganalyze.Constraint) (schema, name string, ok bo
 // constraint's index, or ok=false when the constraint builds no index.
 func constraintIndexChoice(con *pganalyze.Constraint) (indexNameChoice, bool) {
 	primary := con.GetContype() == pganalyze.ConstrType_CONSTR_PRIMARY
+	definition := indexDefinition(con, con.GetKeys(), constraintDeferral{deferrable: con.GetDeferrable(), initdeferred: con.GetInitdeferred()})
 	if name := con.GetConname(); name != "" && constraintBuildsIndex(con) {
-		return indexNameChoice{stated: name, primary: primary}, true
+		return indexNameChoice{stated: name, primary: primary, definition: definition}, true
 	}
 	switch con.GetContype() {
 	case pganalyze.ConstrType_CONSTR_PRIMARY:
-		return indexNameChoice{label: "pkey", primary: true}, true
+		return indexNameChoice{label: "pkey", primary: true, definition: definition}, true
 	case pganalyze.ConstrType_CONSTR_UNIQUE:
-		return indexNameChoice{addition: indexNameAddition(constraintKeys(con)), label: "key"}, true
+		return indexNameChoice{addition: indexNameAddition(constraintKeys(con)), label: "key", definition: definition}, true
 	case pganalyze.ConstrType_CONSTR_EXCLUSION:
-		return indexNameChoice{addition: indexNameAddition(exclusionKeys(con)), label: "excl"}, true
+		return indexNameChoice{addition: indexNameAddition(exclusionKeys(con)), label: "excl", definition: definition}, true
 	default:
 		return indexNameChoice{}, false
 	}
@@ -343,17 +348,19 @@ func indexNameAddition(columns []string) string {
 // constraint's index, or ok=false when the constraint builds no index. An
 // inline PRIMARY KEY names its index after the table alone, exactly as the
 // table-constraint form does; an inline UNIQUE names it after the one
-// column it covers.
-func inlineConstraintIndexChoice(column string, con *pganalyze.Constraint) (indexNameChoice, bool) {
+// column it covers. deferral is what the attribute clauses written after
+// the constraint give it.
+func inlineConstraintIndexChoice(column string, con *pganalyze.Constraint, deferral constraintDeferral) (indexNameChoice, bool) {
 	primary := con.GetContype() == pganalyze.ConstrType_CONSTR_PRIMARY
+	definition := indexDefinition(con, []*pganalyze.Node{pganalyze.MakeStrNode(column)}, deferral)
 	if name := con.GetConname(); name != "" && constraintBuildsIndex(con) {
-		return indexNameChoice{stated: name, primary: primary}, true
+		return indexNameChoice{stated: name, primary: primary, definition: definition}, true
 	}
 	switch con.GetContype() {
 	case pganalyze.ConstrType_CONSTR_PRIMARY:
-		return indexNameChoice{label: "pkey", primary: true}, true
+		return indexNameChoice{label: "pkey", primary: true, definition: definition}, true
 	case pganalyze.ConstrType_CONSTR_UNIQUE:
-		return indexNameChoice{addition: column, label: "key"}, true
+		return indexNameChoice{addition: column, label: "key", definition: definition}, true
 	default:
 		return indexNameChoice{}, false
 	}
