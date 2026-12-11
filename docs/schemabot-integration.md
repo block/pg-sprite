@@ -49,6 +49,12 @@ surfacing:
                                        PostgreSQL
 ```
 
+pg-sprite's `go.mod` names the newest patch release of Go, and moves to the next one
+whenever a standard library advisory reaches pg-sprite's build, its tests included. A `go`
+directive is a minimum, so a host module that requires a pg-sprite version must declare at
+least the same Go release, and `go mod tidy` raises the host's directive to match. Expect
+the host's `go` line to move with a pg-sprite bump that crosses such a release.
+
 ## Verb mapping (conceptual)
 
 The decoupled [planner → router → executor](high-level-design.md) design exists partly to make
