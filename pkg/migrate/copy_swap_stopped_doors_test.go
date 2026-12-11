@@ -79,6 +79,10 @@ var stoppedRunExempt = map[string]string{
 		"run's table is under it",
 	"RunDesiredEnumType": "an enum type's plan converges a type, not a table: its empty plan reports the type " +
 		"converged, and its statements are CREATE TYPE or ADD VALUE, which createEnumType and addEnumValue run",
+	"createExtension": "CREATE EXTENSION installs objects no table uses yet and locks no table, so no stopped " +
+		"run's table is under it",
+	"RunDesiredExtension": "an extension's plan converges an extension, not a table: its empty plan reports the " +
+		"extension converged, and its one statement is CREATE EXTENSION, which createExtension runs",
 	"createSequence": "CREATE SEQUENCE makes a sequence no table uses yet and locks no table, so no stopped " +
 		"run's table is under it",
 	"RunDesiredSequence": "a sequence's plan converges a sequence, not a table: its empty plan reports the " +

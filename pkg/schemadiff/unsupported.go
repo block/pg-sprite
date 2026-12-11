@@ -87,6 +87,22 @@ const (
 	// dropped before the new one is built, leaving the key without a
 	// unique rule while it builds.
 	CauseMovedUniqueRule UnsupportedCause = "moved-unique-rule"
+	// CauseExtensionMissing is IntrospectExtension's report that the
+	// extension a desired extension file declares is not installed. A plan
+	// for the file installs it in its place (CreateExtension).
+	CauseExtensionMissing UnsupportedCause = "extension-missing"
+	// CauseExtensionChanged refuses when the installed extension lives in
+	// another schema, or is at another version, than its desired file
+	// declares.
+	CauseExtensionChanged UnsupportedCause = "extension-changed"
+	// CauseExtensionUnavailable refuses when the server does not offer the
+	// extension a desired extension file declares, or not at the declared
+	// version (CheckExtensionAvailable).
+	CauseExtensionUnavailable UnsupportedCause = "extension-unavailable"
+	// CauseExtensionRequiresMissing refuses when the extension a desired
+	// extension file declares requires another extension the database
+	// lacks (CheckExtensionAvailable).
+	CauseExtensionRequiresMissing UnsupportedCause = "extension-requires-missing"
 	// CauseSequenceMissing is IntrospectSequence's report that the sequence
 	// a desired sequence file declares does not exist in the schema. A plan
 	// for the file creates the sequence in its place (CreateSequence).
@@ -133,6 +149,10 @@ func UnsupportedCauses() []UnsupportedCause {
 		CauseReferencedIndex,
 		CauseRenamedIndexName,
 		CauseMovedUniqueRule,
+		CauseExtensionMissing,
+		CauseExtensionChanged,
+		CauseExtensionUnavailable,
+		CauseExtensionRequiresMissing,
 		CauseSequenceMissing,
 		CauseSequenceKind,
 		CauseSequencePersistence,

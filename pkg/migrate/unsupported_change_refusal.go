@@ -97,6 +97,24 @@ func unsupportedCauseRefusal(cause schemadiff.UnsupportedCause) (verdict.Refusal
 		schemadiff.CauseEnumTypeKind,
 		schemadiff.CauseSequenceKind:
 		return verdict.CapabilityBoundary(verdict.ReasonUnsupportedStatement), true
+	case schemadiff.CauseExtensionMissing:
+		// An extension the file declares but the database lacks is
+		// installed by its plan; refused only where nothing plans it.
+		return verdict.NoOnlineSafetyProblem(verdict.ReasonUnsupportedStatement, verdict.OwnerDirectOperator), true
+	case schemadiff.CauseExtensionChanged:
+		// Moving an installed extension or changing its version runs the
+		// extension's own scripts (ALTER EXTENSION ... SET SCHEMA or
+		// UPDATE), which the planner does not construct.
+		return verdict.CapabilityBoundary(verdict.ReasonUnsupportedStatement), true
+	case schemadiff.CauseExtensionUnavailable:
+		// The server must offer the extension's files before anything
+		// can install it.
+		return verdict.Environmental(verdict.ReasonUnsupportedStatement), true
+	case schemadiff.CauseExtensionRequiresMissing:
+		// pg-sprite installs only what a file declares, so it never runs
+		// CASCADE: each required extension is declared and converged
+		// first.
+		return verdict.ByDesign(verdict.ReasonUnsupportedStatement), true
 	}
 	return verdict.Refusal{}, false
 }

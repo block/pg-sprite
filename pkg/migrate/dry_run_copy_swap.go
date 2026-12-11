@@ -98,7 +98,7 @@ func rejectOwnExecutorAcks(st statement.Statement, opts Options) (bool, error) {
 	switch st.Kind() {
 	case statement.KindRenameIndex:
 		return true, rejectIndexRenameAcks(opts)
-	case statement.KindAddEnumValue, statement.KindCreateEnumType, statement.KindCreateSequence:
+	case statement.KindAddEnumValue, statement.KindCreateEnumType, statement.KindCreateSequence, statement.KindCreateExtension:
 		return true, RejectTypeStatementAcks(st, opts)
 	case statement.KindCreateTable:
 		// Only a PARTITION OF the online create takes reaches its executor.

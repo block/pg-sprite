@@ -443,6 +443,12 @@ const (
 	// back and nothing was created. Plan again against the catalog as it
 	// stands.
 	CodeEnumTypeCreateMismatch Code = "enum-type-create-mismatch"
+	// CodeExtensionCreateMismatch: a CREATE EXTENSION did not install, in
+	// its own transaction, the extension the engine proved absent, in the
+	// schema it checked, at the declared version, and owned by the role the
+	// attempt ran as; the attempt rolled back and nothing was installed.
+	// Plan again against the catalog as it stands.
+	CodeExtensionCreateMismatch Code = "extension-create-mismatch"
 	// CodeSequenceCreateMismatch: a CREATE SEQUENCE did not create, in its
 	// own transaction, the sequence the engine proved absent with the
 	// statement's parameters and the expected owner; the attempt rolled
@@ -595,6 +601,7 @@ func Codes() []Code {
 		CodeEnumLabelExists,
 		CodeEnumNeighborMissing,
 		CodeEnumTypeCreateMismatch,
+		CodeExtensionCreateMismatch,
 		CodeSequenceCreateMismatch,
 		CodeTableNotFound,
 		CodeDataFault,
@@ -687,6 +694,7 @@ func (c Code) Permanent() bool {
 		CodeEnumLabelExists,
 		CodeEnumNeighborMissing,
 		CodeEnumTypeCreateMismatch,
+		CodeExtensionCreateMismatch,
 		CodeSequenceCreateMismatch,
 		CodeTableNotFound,
 		CodeDataFault,
@@ -950,6 +958,8 @@ func sentinelCode(err error) Code {
 		return CodeEnumNeighborMissing
 	case errors.Is(err, ErrEnumTypeCreateMismatch):
 		return CodeEnumTypeCreateMismatch
+	case errors.Is(err, ErrExtensionCreateMismatch):
+		return CodeExtensionCreateMismatch
 	case errors.Is(err, ErrSequenceCreateMismatch):
 		return CodeSequenceCreateMismatch
 	case errors.Is(err, ErrTableNotFound):

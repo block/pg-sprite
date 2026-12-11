@@ -93,6 +93,9 @@ const (
 	// the schema lacks, the change a desired enum type file plans for a
 	// new type.
 	ChangeCreateEnumType ChangeKind = "create-enum-type"
+	// ChangeCreateExtension installs an extension (CREATE EXTENSION) the
+	// database lacks, the one change a desired extension file plans.
+	ChangeCreateExtension ChangeKind = "create-extension"
 	// ChangeCreateSequence creates a sequence (CREATE SEQUENCE) the schema
 	// lacks, the one change a desired sequence file plans.
 	ChangeCreateSequence ChangeKind = "create-sequence"
@@ -125,6 +128,7 @@ func ChangeKinds() []ChangeKind {
 		ChangeRenameIndex,
 		ChangeAddEnumValue,
 		ChangeCreateEnumType,
+		ChangeCreateExtension,
 		ChangeCreateSequence,
 	}
 }

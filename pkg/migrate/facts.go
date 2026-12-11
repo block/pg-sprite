@@ -90,6 +90,10 @@ func LiveFacts(ctx context.Context, pool *pgxpool.Pool,
 		// A type that does not exist yet has no live facts to read.
 		return Facts{Schema: st.EnumType().Schema}, nil
 	}
+	if st.Kind() == statement.KindCreateExtension {
+		// Nor does an extension that is not installed yet.
+		return Facts{Schema: st.Extension().Schema}, nil
+	}
 	if st.Kind() == statement.KindCreateSequence {
 		// Nor does a sequence that does not exist yet.
 		return Facts{Schema: st.Sequence().Schema}, nil

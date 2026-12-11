@@ -384,6 +384,9 @@ func runStatement(ctx context.Context, pool *pgxpool.Pool, st statement.Statemen
 	if st.Kind() == statement.KindCreateEnumType {
 		return createEnumType(ctx, pool, st, opts, step, logger)
 	}
+	if st.Kind() == statement.KindCreateExtension {
+		return createExtension(ctx, pool, st, opts, step, logger)
+	}
 	if st.Kind() == statement.KindCreateSequence {
 		return createSequence(ctx, pool, st, opts, step, logger)
 	}

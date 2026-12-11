@@ -45,6 +45,7 @@ const (
 	OpReindex
 	OpAddEnumValue
 	OpCreateEnumType
+	OpCreateExtension
 	OpCreateSequence
 )
 
@@ -80,6 +81,7 @@ func OpKinds() []OpKind {
 		OpReindex,
 		OpAddEnumValue,
 		OpCreateEnumType,
+		OpCreateExtension,
 		OpCreateSequence,
 	}
 }
@@ -328,6 +330,8 @@ func (o Op) Describe() string {
 		return "ADD VALUE " + o.Name
 	case OpCreateEnumType:
 		return "CREATE TYPE " + o.Name
+	case OpCreateExtension:
+		return "CREATE EXTENSION " + o.Name
 	case OpCreateSequence:
 		return "CREATE SEQUENCE " + o.Name
 	default:
@@ -488,6 +492,17 @@ func ParseOps(sql string) ([]Op, error) {
 			return []Op{{Kind: OpUnrecognized}}, nil
 		}
 		return []Op{{Kind: OpCreateEnumType, Name: name.Name}}, nil
+	case node.GetCreateExtensionStmt() != nil:
+		// Only the plain form ParseOne admits as KindCreateExtension is
+		// an operation the planner classifies.
+		spec, ifNotExists, err := createdExtension(node.GetCreateExtensionStmt())
+		if err != nil {
+			return []Op{{Kind: OpUnrecognized}}, nil
+		}
+		if ifNotExists {
+			return []Op{{Kind: OpUnrecognized}}, nil
+		}
+		return []Op{{Kind: OpCreateExtension, Name: spec.Name}}, nil
 	case node.GetCreateSeqStmt() != nil:
 		name, _, err := createdSequence(node.GetCreateSeqStmt())
 		if err != nil {
