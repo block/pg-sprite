@@ -2,6 +2,7 @@ package executor
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"testing"
 
@@ -63,6 +64,16 @@ func (f attachProofFixture) createOnlineWith(t *testing.T, sql string, o AttachP
 	pt, err := preflight.CheckTable(t.Context(), f.pool, f.schema, "events", preflight.NoSizeLimit)
 	require.NoError(t, err)
 	return CreatePartitionOnline(t.Context(), dbconn.Config{URL: f.url}, f.pool, pt, fmt.Sprintf(sql, f.schema), o)
+}
+
+// rowsOnly counts the rows with the given id in table alone, not in any
+// partition below it.
+func (f attachProofFixture) rowsOnly(t *testing.T, table string, id int) int {
+	t.Helper()
+	var rows int
+	require.NoError(t, f.pool.QueryRow(t.Context(), fmt.Sprintf("SELECT count(*) FROM ONLY %s WHERE id = $1",
+		pgx.Identifier{f.schema, table}.Sanitize()), id).Scan(&rows))
+	return rows
 }
 
 // tableExists reports whether the fixture's schema holds a relation named
@@ -401,6 +412,114 @@ func TestCreatePartitionOnlineRefusesADefaultPartitionWithoutTheWriteWindowBefor
 		require.NotEmpty(t, again.Steps)
 		assert.Equal(t, AttachPartitionStep{Kind: AttachPartitionStepTable, Name: "events_2027", Action: "created"}, again.Steps[0])
 		assert.True(t, again.Attached)
+	})
+}
+
+// The DEFAULT partition holds a row inside the new partition's bound, so
+// with the window accepted the create makes events_2027 and then stops on
+// the DEFAULT partition's proof: the row stays where it is, the proof is
+// dropped again so the DEFAULT partition's writes go on, and the error is
+// marked as the create's. Its advice is the create's own, because a rerun
+// takes events_2027 only while it is empty: moving the row out to a table of
+// the operator's, rerunning, then inserting it through the parent lands it
+// in the new partition.
+func TestCreatePartitionOnlineStopsOnADefaultRowInsideTheBoundAndResumesOnceItIsMovedOut(t *testing.T) {
+	withAttachProofServer(t, func(t *testing.T, newFixture func(t *testing.T) attachProofFixture) {
+		f := newFixture(t)
+		f.exec(t, eventsCreateParent)
+		f.exec(t, `INSERT INTO %[1]s.events (id, day, total, account_id) VALUES (500, '2027-06-01', 2, 10)`)
+
+		_, err := f.createOnline(t, createEvents2027Online)
+		violation, ok := errors.AsType[*AttachProofViolationError](err)
+		require.True(t, ok, "want an attach proof violation, got %v", err)
+		assert.Equal(t, AttachProofViolationDefault, violation.Kind)
+		assert.Equal(t, "events_default", violation.Table)
+		assert.True(t, violation.Create)
+		assert.Equal(t, CodeDataFault, OutcomeCode(err))
+		assert.Empty(t, f.proofConstraints(t, "events_default"))
+		assert.Empty(t, f.partitionBound(t, "events_2027"), "the create made the table and did not attach it")
+		assert.Equal(t, 1, f.rowsOnly(t, "events_default", 500))
+
+		f.exec(t, `
+			CREATE TABLE %[1]s.events_held (
+				id bigint,
+				day date,
+				note text,
+				total int,
+				account_id bigint
+			);
+			WITH moved AS (
+				DELETE FROM ONLY %[1]s.events_default
+				WHERE day >= '2027-01-01' AND day < '2028-01-01'
+				RETURNING id, day, note, total, account_id
+			)
+			INSERT INTO %[1]s.events_held SELECT * FROM moved`)
+		rep, err := f.createOnline(t, createEvents2027Online)
+		require.NoError(t, err)
+		assert.True(t, rep.Attached)
+		f.exec(t, `INSERT INTO %[1]s.events (id, day, note, total, account_id)
+			SELECT id, day, note, total, account_id FROM %[1]s.events_held`)
+		assert.Equal(t, 1, f.rowsOnly(t, "events_2027", 500))
+	})
+}
+
+// The attach of a table the operator made, not the create's, keeps the
+// attach's advice: the rows of the DEFAULT partition go into that table.
+func TestAttachPartitionOnlineDoesNotMarkADefaultRowStopAsTheCreates(t *testing.T) {
+	withAttachProofServer(t, func(t *testing.T, newFixture func(t *testing.T) attachProofFixture) {
+		f := newFixture(t)
+		f.exec(t, eventsCreateParent)
+		f.exec(t, `
+			INSERT INTO %[1]s.events (id, day, total, account_id) VALUES (500, '2027-06-01', 2, 10);
+			CREATE TABLE %[1]s.events_2027 (
+				LIKE %[1]s.events
+				INCLUDING DEFAULTS
+				INCLUDING GENERATED
+				INCLUDING CONSTRAINTS
+			)`)
+
+		_, err := f.attachOnlineTo(t, "events", f.pool, `ALTER TABLE %[1]s.events
+			ATTACH PARTITION %[1]s.events_2027
+			FOR VALUES FROM ('2027-01-01') TO ('2028-01-01')`, attachFlowOptions, RunStep{})
+		violation, ok := errors.AsType[*AttachProofViolationError](err)
+		require.True(t, ok, "want an attach proof violation, got %v", err)
+		assert.Equal(t, AttachProofViolationDefault, violation.Kind)
+		assert.False(t, violation.Create)
+	})
+}
+
+// A rerun's dry run reads the DEFAULT partition as the run does. A stopped
+// create leaves events_2027 standalone, and the rerun's attach opens the
+// DEFAULT partition's write window, so its admission refuses the window
+// unless it is accepted and reports it opens when it is. Once events_2027 is
+// attached, a rerun finds it and opens nothing.
+func TestAdmitCreatePartitionParentReadsTheDefaultPartitionOnAResume(t *testing.T) {
+	withAttachProofServer(t, func(t *testing.T, newFixture func(t *testing.T) attachProofFixture) {
+		f := newFixture(t)
+		f.exec(t, eventsCreateParent)
+		f.exec(t, `
+			CREATE TABLE %[1]s.events_2027 (
+				LIKE %[1]s.events
+				INCLUDING DEFAULTS
+				INCLUDING GENERATED
+				INCLUDING STORAGE
+				INCLUDING COMPRESSION
+				INCLUDING CONSTRAINTS
+			)`)
+		create := fmt.Sprintf(createEvents2027Online, f.schema)
+
+		_, err := AdmitCreatePartitionParent(t.Context(), f.pool, create, false)
+		require.ErrorIs(t, err, ErrAttachPartitionDefaultWindow)
+		opens, err := AdmitCreatePartitionParent(t.Context(), f.pool, create, true)
+		require.NoError(t, err)
+		assert.True(t, opens)
+
+		rep, err := f.createOnline(t, createEvents2027Online)
+		require.NoError(t, err)
+		require.True(t, rep.Attached)
+		opens, err = AdmitCreatePartitionParent(t.Context(), f.pool, create, false)
+		require.NoError(t, err)
+		assert.False(t, opens)
 	})
 }
 

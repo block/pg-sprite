@@ -87,6 +87,15 @@ var migrateClaims = map[string]migrateClaim{
 			)`,
 		statements: []string{`CREATE TYPE %[1]s.account_state AS ENUM ('open', 'frozen', 'closed')`},
 	},
+	// Creating a sequence locks no table: nothing uses a sequence before
+	// it exists, so migrate checks the schema and proves the name free.
+	"create-sequence": {
+		setup: `
+			CREATE TABLE %[1]s.search_index (
+				id bigint PRIMARY KEY
+			)`,
+		statements: []string{`CREATE SEQUENCE %[1]s.search_index_version AS bigint START 10000000000000000`},
+	},
 	// An enum column is an ordinary column to the native routes: the add
 	// with a constant default, the default change, and the index each run
 	// as they would for a built-in type.
@@ -218,6 +227,23 @@ var migrateClaims = map[string]migrateClaim{
 			`ALTER TABLE %[1]s.accounts ADD CONSTRAINT balance_nonnegative CHECK (balance >= 0)`,
 			`ALTER TABLE %[1]s.accounts ADD CONSTRAINT accounts_owner_fk FOREIGN KEY (owner_id) REFERENCES %[1]s.owners (id)`,
 		},
+	},
+	// The drop and the add NOT VALID run as one brief statement, then the
+	// VALIDATE; the old rule is dropped, so the run needs the destructive
+	// acknowledgement.
+	"replace-check-under-its-name-imperative": {
+		setup: `
+			CREATE TABLE %[1]s.accounts (
+				id bigint PRIMARY KEY,
+				balance int,
+				CONSTRAINT balance_nonnegative CHECK (balance >= 0)
+			);
+			INSERT INTO %[1]s.accounts VALUES (1, 10), (2, 20)`,
+		statements: []string{`
+			ALTER TABLE %[1]s.accounts
+			    DROP CONSTRAINT balance_nonnegative,
+			    ADD CONSTRAINT balance_nonnegative CHECK (balance >= 0 AND balance < 1000000)`},
+		destructive: true,
 	},
 	"add-constraint-not-valid-using-index-validate-constraint": {
 		setup: `

@@ -119,6 +119,13 @@ var noRewriteCases = map[string][]noRewriteCase{
 			statement: "CREATE TYPE %[1]s.mood AS ENUM ('happy', 'sad')",
 		},
 	},
+	"create-sequence": {
+		{
+			name:      "create a sequence beside a table",
+			setup:     slices.Clone(noRewriteFixture),
+			statement: "CREATE SEQUENCE %[1]s.ticket AS bigint START 10000000000000000",
+		},
+	},
 	"enum-typed-columns-on-plain-tables": {
 		{
 			name:      "add an enum column with a constant default",
@@ -179,6 +186,14 @@ var noRewriteCases = map[string][]noRewriteCase{
 	"add-check-add-foreign-key-imperative": {
 		{name: "add check", setup: noRewriteFixture, statement: "ALTER TABLE %[1]s.t ADD CONSTRAINT t_qty_check CHECK (qty > 0)"},
 		{name: "add foreign key", setup: noRewriteFixture, statement: "ALTER TABLE %[1]s.t ADD CONSTRAINT t_parent_fk FOREIGN KEY (parent_id) REFERENCES %[1]s.parent (id)"},
+	},
+	"replace-check-under-its-name-imperative": {
+		{
+			name:        "replace check under its name",
+			setup:       append(slices.Clone(noRewriteFixture), "ALTER TABLE %[1]s.t ADD CONSTRAINT t_qty_check CHECK (qty > 0)"),
+			statement:   "ALTER TABLE %[1]s.t DROP CONSTRAINT t_qty_check, ADD CONSTRAINT t_qty_check CHECK (qty >= 0)",
+			destructive: true,
+		},
 	},
 	"add-foreign-key-not-valid-on-a-partitioned-parent": {
 		{

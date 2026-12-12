@@ -136,6 +136,11 @@ is a smoke tour of the built binary, not a second test suite.
   creates the table as `CREATE TABLE name (LIKE parent INCLUDING ...)` from the parent's catalog
   entry, in the tablespace and with the access method the parent records, then runs that `ATTACH`
   online.
+  A fifth executable-SQL edit is permitted for a check constraint replaced under its own name:
+  `ReplaceCheckNotValid` takes an `ALTER TABLE` that is exactly `DROP CONSTRAINT c` followed by
+  `ADD CONSTRAINT c CHECK (...)` and sets only the added `CHECK`'s `NOT VALID` flags, as
+  `AddNotValid` does for a lone add, keeping the drop, the name, and the expression as parsed;
+  every other shape is refused.
   A separate comparison-only exception permits `RowSecurityChange.CanonicalSQLForNamespace` to erase
   only the validated operation target's schema on a fresh parsed tree. The comparison key
   must already include the canonical namespace and table.

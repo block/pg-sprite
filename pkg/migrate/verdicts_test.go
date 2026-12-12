@@ -187,3 +187,45 @@ func TestManualPathStatesTheStepsItsGuidanceNames(t *testing.T) {
 	other := manualPath(suggest.GuidanceAddColumnThenConstraint)
 	assert.Equal(t, suggest.ManualPath(suggest.GuidanceAddColumnThenConstraint)+" (guidance add-column-then-constraint)", other)
 }
+
+// A CREATE SEQUENCE the engine does not run as a plain create is refused
+// for the direct operator, and the refusal names what kept it out, so the
+// operator can drop the form or fix the value.
+func TestGateNamesWhyACreateSequenceIsNotAPlainCreate(t *testing.T) {
+	st, err := statement.ParseOne("CREATE SEQUENCE s MINVALUE 10 START 1")
+	require.NoError(t, err)
+	v, refused := Gate(st)
+	require.True(t, refused)
+	assert.Equal(t, verdict.OutcomeRefused, v.Outcome)
+	assert.Equal(t, verdict.ReasonUnsupportedStatement, v.Reason)
+	assert.Equal(t, "pg-sprite runs a CREATE SEQUENCE only as a plain create, and this one is not "+
+		"(unsupported sequence option: START 1 must be between MINVALUE 10 and MAXVALUE 9223372036854775807); "+
+		"drop the form or fix the value to run it here, or run it directly against the database", v.Detail)
+}
+
+// A verdict the gate reaches for a commented statement, which names it by
+// the blanked text, discloses the removal and names the statement as
+// submitted without its comment, so no verdict shows the spaces the comment
+// left. A DETACH ... FINALIZE shows why this is not the deparsed form: the
+// deparser cannot reprint it. A statement without comments is left as it
+// was.
+func TestDiscloseCommentsRemovedNamesTheStatementWithoutTheCommentsSpaces(t *testing.T) {
+	commented, err := statement.ParseOneRemovingComments(`ALTER TABLE public.p
+    -- the detach was interrupted
+    DETACH PARTITION public.p1 FINALIZE`)
+	require.NoError(t, err)
+	gated, refused := Gate(commented)
+	require.True(t, refused)
+	v := DiscloseCommentsRemoved(commented, gated)
+	assert.True(t, v.CommentsRemoved)
+	assert.Equal(t, "ALTER TABLE public.p DETACH PARTITION public.p1 FINALIZE", v.Statement)
+
+	const plainSQL = `ALTER TABLE public.p DETACH PARTITION public.p1 FINALIZE`
+	plain, err := statement.ParseOneRemovingComments(plainSQL)
+	require.NoError(t, err)
+	gated, refused = Gate(plain)
+	require.True(t, refused)
+	v = DiscloseCommentsRemoved(plain, gated)
+	assert.False(t, v.CommentsRemoved)
+	assert.Equal(t, plainSQL, v.Statement)
+}

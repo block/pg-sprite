@@ -15,7 +15,7 @@ import (
 // shadow, a run that finishes a committed swap, and a discard.
 const (
 	ownerBuildHint   = "copy-and-swap builds the shadow table as the table's owner, so the owner needs the access itself; a grant to the engine role does not cover it"
-	ownerFinishHint  = "finishing the committed swap drops the retained old table as the table's owner, so the owner needs USAGE on the schema itself; a grant to the engine role does not cover it"
+	ownerFinishHint  = "finishing the committed swap needs the table's owner to hold USAGE on the schema itself, since a run that does not keep the retained old table drops it as the owner; a grant to the engine role does not cover it"
 	ownerDiscardHint = "the discard drops the shadow table as its owner, so the owner needs USAGE on the schema itself; a grant to the engine role does not cover it"
 )
 

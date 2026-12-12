@@ -269,6 +269,15 @@ const (
 	// row of another table names, since two tables can derive the same
 	// name: the slot is that run's, and is left for it.
 	CauseResumeSlotForeign RefusalCause = "resume-slot-foreign"
+	// CauseResumePublicationForeign means the publication a live run's row
+	// records is not one the slot's drop would take as the route's (ST-3),
+	// such as one the table's drop left publishing no table under a table
+	// since made under the name. Runner.Discard refuses it before it drops
+	// anything, since the slot's drop would refuse the publication only
+	// once the slot is gone. The error wraps the *decode.ForeignStateError
+	// naming the publication and what is foreign about it; an operator
+	// drops or alters the publication, then discards again.
+	CauseResumePublicationForeign RefusalCause = "resume-publication-foreign"
 	// CauseResumeSlotHeld means the row's slot is intact but another
 	// backend holds it (ST-4), so no stream can be opened on it now. The
 	// holder is named; a walsender of this engine's earlier process lets go
@@ -369,6 +378,7 @@ func RefusalCauses() []RefusalCause {
 		CauseShadowUnrecorded,
 		CauseResumeShadowGone,
 		CauseResumeSlotForeign,
+		CauseResumePublicationForeign,
 		CauseResumeSlotHeld,
 		CauseResumeSlotBacklog,
 		CauseCopyShadowMismatch,
@@ -411,7 +421,7 @@ func (c RefusalCause) Invariant() string {
 		return "ST-4"
 	case CauseResumeRowMismatch, CauseResumeSourceChanged, CauseShadowUnrecorded, CauseResumeShadowGone:
 		return "ST-2"
-	case CauseResumeSlotForeign, CauseResumeRowDecoding, CauseResumeModeMismatch, CauseResumeSlotBacklog:
+	case CauseResumeSlotForeign, CauseResumePublicationForeign, CauseResumeRowDecoding, CauseResumeModeMismatch, CauseResumeSlotBacklog:
 		return "ST-3"
 	default:
 		return ""
@@ -442,7 +452,7 @@ func (c RefusalCause) Class() refusal.Class {
 		CauseShadowOwner, CauseForeignRelation, CauseIdentityHandoff, CauseDrainDeferred,
 		CauseRelationReplaced, CauseSchemaDrift, CauseFidelityDrift, CauseIndexInvalid,
 		CauseNameTaken, CauseOutcomeAmbiguous, CauseCutoverUnfenced, CauseShadowUnrecorded,
-		CauseResumeShadowGone, CauseResumeSourceChanged, CauseResumeSlotForeign, CauseResumeSlotHeld, CauseResumeSlotBacklog,
+		CauseResumeShadowGone, CauseResumeSourceChanged, CauseResumeSlotForeign, CauseResumePublicationForeign, CauseResumeSlotHeld, CauseResumeSlotBacklog,
 		CauseRestartSwapCommitted, CauseCopyConversionDrift, CauseFinishAdmissionStale,
 		CauseResumeModeMismatch:
 		return refusal.ClassEnvironmental

@@ -10,7 +10,10 @@ import (
 
 	"github.com/block/pg-sprite/internal/testutil"
 	"github.com/block/pg-sprite/pkg/dbconn"
+	"github.com/block/pg-sprite/pkg/executor"
 	"github.com/block/pg-sprite/pkg/migrate"
+	"github.com/block/pg-sprite/pkg/statement"
+	"github.com/block/pg-sprite/pkg/suggest"
 	"github.com/block/pg-sprite/pkg/verdict"
 )
 
@@ -240,4 +243,117 @@ func TestRunDesiredRefusesReplacingAKeyAForeignKeyReferences(t *testing.T) {
 			assert.NotContains(t, liveIndexes(t, pool, schema), tc.constraint+"_new", "nothing is built")
 		})
 	}
+}
+
+// replaceQtyCheck is the imperative replacement of t_qty_check under its
+// own name, with the new rule qty > minimum.
+func replaceQtyCheck(t *testing.T, schema string, minimum int) statement.Statement {
+	t.Helper()
+	return parseOne(t, fmt.Sprintf(`
+		ALTER TABLE %[1]s.t
+		    DROP CONSTRAINT t_qty_check,
+		    ADD CONSTRAINT t_qty_check CHECK (qty > %[2]d)`, schema, minimum))
+}
+
+// A CHECK replaced under its own name in one submitted statement would
+// validate every row under the statement's ACCESS EXCLUSIVE lock. With the
+// destructive acknowledgement it runs as two steps instead: the drop and the
+// add NOT VALID in one brief statement, so one rule or the other checks
+// every write, then the VALIDATE under SHARE UPDATE EXCLUSIVE. The table
+// ends with one validated constraint of the new definition.
+func TestRunReplacesACheckUnderItsNameAsTheNotValidSequence(t *testing.T) {
+	pool, schema := replaceConstraintTable(t)
+
+	v, err := migrate.Run(t.Context(), pool, replaceQtyCheck(t, schema, 1), destructiveOptions(schema+".t"))
+	require.NoError(t, err)
+	require.Equal(t, verdict.OutcomeExecuted, v.Outcome, "%s", v.Detail)
+	assert.True(t, v.AllowedDestructive)
+	assert.Equal(t, []string{
+		fmt.Sprintf("ALTER TABLE %s.t DROP CONSTRAINT t_qty_check, ADD CONSTRAINT t_qty_check CHECK (qty > 1) NOT VALID", schema),
+		fmt.Sprintf(`ALTER TABLE "%s"."t" VALIDATE CONSTRAINT "t_qty_check"`, schema),
+	}, v.ExecutedSQL)
+
+	def, validated := constraintDef(t, pool, schema, "t_qty_check")
+	assert.Equal(t, "CHECK ((qty > 1))", def)
+	assert.True(t, validated)
+	assert.Equal(t, []bool{true}, constraintValidity(t, pool, schema, "t_qty_check"), "one constraint of the name")
+}
+
+// When a row breaks the new rule, the swap commits and the VALIDATE fails
+// on the row: a data fault on step 2. The new rule stays in place NOT
+// VALID, so it already checks every new write and the table never accepts a
+// row neither rule allows; fixing the row and running VALIDATE CONSTRAINT
+// finishes the change.
+func TestRunLeavesAReplacedCheckNotValidWhenARowBreaksIt(t *testing.T) {
+	pool, schema := replaceConstraintTable(t)
+
+	v, err := migrate.Run(t.Context(), pool, replaceQtyCheck(t, schema, 5), destructiveOptions(schema+".t"))
+	require.Error(t, err, "row 1 has qty 3")
+	assert.Equal(t, verdict.OutcomeFailed, v.Outcome)
+	assert.Equal(t, string(executor.CodeDataFault), v.Code)
+	assert.Equal(t, 2, v.FailedStep, "the swap committed and the validation failed")
+	assert.Contains(t, v.FailedStepSQL, "VALIDATE CONSTRAINT")
+	assert.Equal(t, "23514", v.SQLState)
+	require.Len(t, v.ExecutedSQL, 1, "the swap committed before the validation failed")
+
+	def, validated := constraintDef(t, pool, schema, "t_qty_check")
+	assert.Equal(t, "CHECK ((qty > 5)) NOT VALID", def)
+	assert.False(t, validated)
+	_, err = pool.Exec(t.Context(), fmt.Sprintf(`INSERT INTO %s.t VALUES (4, 'c@example.com', 'c', 4)`, schema))
+	require.Error(t, err, "the new rule checks new writes before it is validated")
+
+	_, err = pool.Exec(t.Context(), fmt.Sprintf(`UPDATE %s.t SET qty = 6 WHERE id = 1`, schema))
+	require.NoError(t, err)
+	_, err = pool.Exec(t.Context(), fmt.Sprintf(`ALTER TABLE %s.t VALIDATE CONSTRAINT t_qty_check`, schema))
+	require.NoError(t, err)
+	_, validated = constraintDef(t, pool, schema, "t_qty_check")
+	assert.True(t, validated)
+}
+
+// The replacement drops the old rule, so without the destructive
+// acknowledgement it is refused like any other drop, and nothing runs.
+func TestRunRefusesAReplacedCheckWithoutTheDestructiveAcknowledgement(t *testing.T) {
+	pool, schema := replaceConstraintTable(t)
+
+	v, err := migrate.Run(t.Context(), pool, replaceQtyCheck(t, schema, 1), runOptions())
+	require.NoError(t, err, "a refusal is a verdict, not an error")
+	assert.Equal(t, verdict.OutcomeRefused, v.Outcome)
+	assert.Equal(t, verdict.ReasonDestructiveChange, v.Reason)
+	assert.False(t, v.AllowedDestructive)
+
+	def, validated := constraintDef(t, pool, schema, "t_qty_check")
+	assert.Equal(t, "CHECK ((qty > 0))", def, "the old rule is untouched")
+	assert.True(t, validated)
+}
+
+// Only a CHECK dropped and then added under its own name takes the
+// sequence. The add written before the drop, which PostgreSQL also runs
+// drop first, and a CHECK added under the name of a live unique constraint
+// both stay refused as rewrite-required even with the destructive
+// acknowledgement: their submitted form validates every row under ACCESS
+// EXCLUSIVE, and pg-sprite substitutes no sequence for them.
+func TestRunKeepsRefusingOtherReplacementShapes(t *testing.T) {
+	pool, schema := replaceConstraintTable(t)
+	for name, sql := range map[string]string{
+		"the add written first": fmt.Sprintf(`
+			ALTER TABLE %s.t
+			    ADD CONSTRAINT t_qty_check CHECK (qty > 1),
+			    DROP CONSTRAINT t_qty_check`, schema),
+		"a CHECK under a unique constraint's name": fmt.Sprintf(`
+			ALTER TABLE %s.t
+			    DROP CONSTRAINT t_email_key,
+			    ADD CONSTRAINT t_email_key CHECK (email <> '')`, schema),
+	} {
+		t.Run(name, func(t *testing.T) {
+			v, err := migrate.Run(t.Context(), pool, parseOne(t, sql), destructiveOptions(schema+".t"))
+			require.NoError(t, err)
+			assert.Equal(t, verdict.OutcomeRefused, v.Outcome)
+			assert.Equal(t, verdict.ReasonRewriteRequired, v.Reason)
+			assert.Equal(t, suggest.GuidanceSplitStatement, v.Guidance)
+		})
+	}
+	def, _ := constraintDef(t, pool, schema, "t_qty_check")
+	assert.Equal(t, "CHECK ((qty > 0))", def)
+	def, _ = constraintDef(t, pool, schema, "t_email_key")
+	assert.Equal(t, "UNIQUE (email, name)", def)
 }
