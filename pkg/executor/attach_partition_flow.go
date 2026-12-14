@@ -51,7 +51,18 @@ var (
 	// check violation. A proof an earlier run left on the DEFAULT partition
 	// is dropped before the refusal returns.
 	ErrAttachPartitionDefaultWindow = errors.New("the parent has a DEFAULT partition, and the attach's write window on it was not accepted")
+	// errSecondDefaultPartition is returned, inside ErrAttachPartitionTable,
+	// when a DEFAULT bound names a table other than the parent's DEFAULT
+	// partition. It is checked before anything is read of the DEFAULT
+	// partition's tree, which a DEFAULT bound never proves.
+	errSecondDefaultPartition = errors.New("the parent already has a DEFAULT partition, and a partitioned table has at most one")
 )
+
+// secondDefaultPartition is the refusal of a DEFAULT bound under a parent
+// whose DEFAULT partition is deflt.
+func secondDefaultPartition(deflt relationFacts) error {
+	return fmt.Errorf("%w: %w: %s", ErrAttachPartitionTable, errSecondDefaultPartition, qualifiedName(deflt.schema, deflt.name))
+}
 
 // AttachPartitionOptions bounds the online attach.
 type AttachPartitionOptions struct {
@@ -351,7 +362,7 @@ func (f attachPartitionFlow) run(ctx context.Context) error {
 			return err
 		}
 	}
-	table, target, err := f.resolveTarget(ctx)
+	table, attached, target, err := f.resolveTarget(ctx)
 	// The report takes the table's names before the error is checked: a
 	// bound resolveTarget cannot prove comes back with the table resolved,
 	// so the report still says which table it was. A table it could not
@@ -359,6 +370,9 @@ func (f attachPartitionFlow) run(ctx context.Context) error {
 	f.rep.Schema, f.rep.Table = table.schema, table.name
 	if err != nil {
 		return err
+	}
+	if attached.found {
+		return f.keepAttachedDefault(ctx, table, attached.bound)
 	}
 	if !target.hasDefault() {
 		return f.attachTarget(ctx, table, target)
@@ -375,18 +389,33 @@ func (f attachPartitionFlow) run(ctx context.Context) error {
 // resolveTarget resolves the tables of the attach and derives the proofs of
 // its bound: the table's CHECK implying the bound and, when the parent has a
 // DEFAULT partition, that partition's CHECK excluding it. It refuses what
-// resolve refuses and a bound the attach cannot prove.
-func (f attachPartitionFlow) resolveTarget(ctx context.Context) (attachTable, attachPartitionTarget, error) {
+// resolve refuses and a bound the attach cannot prove. A DEFAULT bound's
+// table already a partition of the parent is returned as attached, with no
+// target: it needs no proof (findAttachedDefault).
+func (f attachPartitionFlow) resolveTarget(ctx context.Context) (attachTable, attachedDefault, attachPartitionTarget, error) {
 	r, err := f.resolve(ctx)
 	if err != nil {
-		return attachTable{}, attachPartitionTarget{}, err
+		return attachTable{}, attachedDefault{}, attachPartitionTarget{}, err
+	}
+	table := r.attachTable()
+	attached, err := f.findAttachedDefault(ctx, r.parentOID, table)
+	if err != nil {
+		return table, attachedDefault{}, attachPartitionTarget{}, err
+	}
+	if attached.found {
+		return table, attached, attachPartitionTarget{}, nil
 	}
 	table, bound, deflt, err := deriveAttachBoundProofs(ctx, briefTx{pool: f.pool}, r, f.attach.Bound)
 	if err != nil {
-		return table, attachPartitionTarget{}, err
+		return table, attachedDefault{}, attachPartitionTarget{}, err
 	}
-	return table, attachPartitionTarget{st: f.st, searchPath: f.searchPath, parentOID: r.parentOID,
+	return table, attachedDefault{}, attachPartitionTarget{st: f.st, searchPath: f.searchPath, parentOID: r.parentOID,
 		bound: bound, partitioned: table.partitioned, deflt: deflt, empty: f.create}, nil
+}
+
+// attachTable is the table the attach resolved.
+func (r attachResolved) attachTable() attachTable {
+	return attachTable{oid: r.table.oid, schema: r.table.schema, name: r.table.name, partitioned: r.table.relkind == "p"}
 }
 
 // deriveAttachBoundProofs derives the proofs of the bound for the resolved
@@ -398,10 +427,9 @@ func (f attachPartitionFlow) resolveTarget(ctx context.Context) (attachTable, at
 // is refused, and the table itself as that partition, attached by an
 // earlier run, needs no exclusion.
 func deriveAttachBoundProofs(ctx context.Context, tx briefTx, r attachResolved, b statement.PartitionBound) (attachTable, attachProof, attachProof, error) {
-	table := attachTable{oid: r.table.oid, schema: r.table.schema, name: r.table.name, partitioned: r.table.relkind == "p"}
+	table := r.attachTable()
 	if b.Default && r.deflt.oid != 0 && r.deflt.oid != r.table.oid {
-		return table, attachProof{}, attachProof{}, fmt.Errorf("%w: the parent already has the DEFAULT partition %s, and a partitioned table has at most one",
-			ErrAttachPartitionTable, qualifiedName(r.deflt.schema, r.deflt.name))
+		return table, attachProof{}, attachProof{}, secondDefaultPartition(r.deflt)
 	}
 	check, exclusion, err := deriveAttachBoundCheck(ctx, tx, r.parentOID, b)
 	if err != nil {
@@ -514,10 +542,11 @@ func attachProofStepKind(p attachProof) AttachPartitionStepKind {
 // resolve resolves the parent, the table as the statement spells it under
 // the attempt's search_path, and the parent's DEFAULT partition, and refuses
 // a table that is not a plain or partitioned table with the parent's
-// columns, and a DEFAULT partition whose rows the exclusion proof cannot
-// prove (requireAttachDefaultTree). A partitioned table's own tree is
-// refused only when an attach is to happen (refusePrepare), so a rerun on
-// a table already attached finds it whatever has been added below it since.
+// columns, and, for a FOR VALUES bound, a DEFAULT partition whose rows the
+// exclusion proof cannot prove (requireAttachDefaultTree). A partitioned
+// table's own tree is refused only when an attach is to happen
+// (refusePrepare), so a rerun on a table already attached finds it whatever
+// has been added below it since.
 func (f attachPartitionFlow) resolve(ctx context.Context) (attachResolved, error) {
 	var r attachResolved
 	err := briefTx{pool: f.pool}.run(ctx, "resolve the tables of the attach", f.searchPath, false, func(ctx context.Context, tx pgx.Tx) error {
@@ -552,6 +581,12 @@ func (f attachPartitionFlow) resolve(ctx context.Context) (attachResolved, error
 		if err := requireAttachColumns(ctx, tx, parent.oid, r.table); err != nil {
 			return err
 		}
+		// A DEFAULT bound proves nothing on the parent's DEFAULT partition:
+		// it is the table, already attached, or a second one, refused.
+		if f.attach.Bound.Default {
+			r.deflt, err = readAttachDefault(ctx, tx, parent)
+			return err
+		}
 		r.deflt, err = resolveAttachDefault(ctx, tx, parent)
 		return err
 	})
@@ -583,6 +618,22 @@ func (f attachPartitionFlow) resolveParent(ctx context.Context, tx pgx.Tx) (rela
 // value for none, and refuses one whose rows the exclusion proof cannot prove
 // (requireAttachDefaultTree).
 func resolveAttachDefault(ctx context.Context, tx pgx.Tx, parent relationFacts) (relationFacts, error) {
+	deflt, err := readAttachDefault(ctx, tx, parent)
+	if err != nil {
+		return relationFacts{}, err
+	}
+	if deflt.oid == 0 {
+		return deflt, nil
+	}
+	if err := requireAttachDefaultTree(ctx, tx, deflt.oid, qualifiedName(deflt.schema, deflt.name)); err != nil {
+		return relationFacts{}, err
+	}
+	return deflt, nil
+}
+
+// readAttachDefault reads the parent's DEFAULT partition, the zero value
+// for none.
+func readAttachDefault(ctx context.Context, tx pgx.Tx, parent relationFacts) (relationFacts, error) {
 	var defaultOID uint32
 	if err := tx.QueryRow(ctx, attachDefaultPartitionSQL, parent.oid).Scan(&defaultOID); err != nil {
 		return relationFacts{}, fmt.Errorf("read the DEFAULT partition of %s: %w", qualifiedName(parent.schema, parent.name), err)
@@ -596,9 +647,6 @@ func resolveAttachDefault(ctx context.Context, tx pgx.Tx, parent relationFacts) 
 	}
 	if !found {
 		return relationFacts{}, fmt.Errorf("%w: ST-7: the DEFAULT partition %d of %s vanished", ErrInvariantViolation, defaultOID, qualifiedName(parent.schema, parent.name))
-	}
-	if err := requireAttachDefaultTree(ctx, tx, deflt.oid, qualifiedName(deflt.schema, deflt.name)); err != nil {
-		return relationFacts{}, err
 	}
 	return deflt, nil
 }

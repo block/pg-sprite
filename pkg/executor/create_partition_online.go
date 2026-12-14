@@ -245,7 +245,7 @@ func (f attachPartitionFlow) refuseParent(ctx context.Context, schema string) (o
 			return err
 		}
 		parentOID = parent.oid
-		deflt, err := resolveAttachDefault(ctx, tx, parent)
+		deflt, err := readAttachDefault(ctx, tx, parent)
 		if err != nil {
 			return err
 		}
@@ -253,10 +253,14 @@ func (f attachPartitionFlow) refuseParent(ctx context.Context, schema string) (o
 			return nil
 		}
 		// A DEFAULT bound opens no window, and the attach refuses a second
-		// DEFAULT partition; refusing it here keeps the table uncreated.
+		// DEFAULT partition; refusing it here keeps the table uncreated. It
+		// is refused before the existing one's tree is read, which only a
+		// FOR VALUES bound proves.
 		if f.attach.Bound.Default {
-			return fmt.Errorf("%w: the parent already has the DEFAULT partition %s, and a partitioned table has at most one",
-				ErrAttachPartitionTable, qualifiedName(deflt.schema, deflt.name))
+			return secondDefaultPartition(deflt)
+		}
+		if err := requireAttachDefaultTree(ctx, tx, deflt.oid, qualifiedName(deflt.schema, deflt.name)); err != nil {
+			return err
 		}
 		opensWindow = true
 		return f.refuseDefaultWindow(qualifiedName(deflt.schema, deflt.name))

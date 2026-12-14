@@ -1156,7 +1156,10 @@ schema.parent FOR VALUES ...` or `... DEFAULT` to it, with no acknowledgement. W
   partition is named only in the detail. A host that locks or reports by `Table` sees the parent,
   which is also the table whose lock the run holds.
 - It needs `Options.Connection`, as the online attach does, and returns
-  `migrate.ErrConnectionRequired`, with no verdict, when it is unset.
+  `migrate.ErrConnectionRequired`, with no verdict, when it is unset. A `DEFAULT` bound is now
+  created online; earlier the gate refused it as a `capability-boundary` without dialing, so a
+  `CREATE TABLE ... PARTITION OF ... DEFAULT` now plans as `online-create-partition` and needs the
+  connection too.
 - Any acknowledgement (`Force`, `AcceptBlocking`, `AllowDestructive`, `CopySwap.Restart`,
   `CopySwap.BlockWrites`) returns `migrate.ErrCreatePartitionAcknowledgement`, with no verdict and
   nothing executed: the route has no blocking form, discards nothing, and never runs through
@@ -1211,7 +1214,9 @@ the table left under another bound, or before those partitions changed, carries 
 would refuse rows the table now takes and stay after the attach. Every run drops each such
 `pgsprite_attach_bound_...` `CHECK` on the table before it adds its own, whatever the statement's
 bound, and reports each as a `dropped` step. A rerun that finds the table already attached drops
-any proof still there and reports each as a `dropped` step. To give up on the table instead of
+any proof still there and reports each as a `dropped` step. Under a `DEFAULT` bound it renders no
+proof first, so another partition's unfinished detach does not refuse it, and it drops every
+`pgsprite_attach_bound_...` `CHECK` on the table. To give up on the table instead of
 rerunning, see [abandoning a stopped attach](#abandoning-a-stopped-attach).
 
 | Outcome | Persists | Retry | Orchestrator action |
@@ -1307,6 +1312,14 @@ columns set `NOT NULL`, an invalid index a cancelled build left, and the copies 
 `CHECK`s, which carry the parent's names. An empty list therefore does not mean the table is back
 to what it was; drop those by hand if the table will not be attached. The CLI has no command for
 this.
+
+A host that abandons a stopped online create of a partition (`CREATE TABLE ... PARTITION OF`)
+passes both calls the `ATTACH` the create ran, not the `CREATE`, which they refuse as
+`attach-partition-unsupported-shape`: `statement.CreatedPartition(sql)` returns it as the
+`AttachSQL` field of its result, and it names the table and parent as the `CREATE` spells them, so
+it resolves to the table the run created. Neither call lists or drops that table itself: the empty
+standalone table the create made, and whatever the attach gave it before it stopped, is the host's
+to drop.
 
 ### Wiring the build through `migrate.Run` and `migrate.RunDesired`
 
