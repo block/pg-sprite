@@ -22,8 +22,9 @@ import (
 // attaches nothing, and the apply attaches the table, which then carries the
 // bound the statement gave it. With no DEFAULT partition the attach opens no
 // write window, so a dry run under --accept-default-write-window neither
-// records nor warns of one. A DEFAULT bound has no online path and stays
-// rewrite-required.
+// records nor warns of one. A DEFAULT bound takes the online attach too: the
+// table, holding no row of 2026's or 2027's bound, is attached as the
+// DEFAULT partition.
 func TestMigrateAlterAttachesAPartitionOnline(t *testing.T) {
 	url := testutil.StartPostgres(t)
 	pool, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: url})
@@ -78,10 +79,17 @@ func TestMigrateAlterAttachesAPartitionOnline(t *testing.T) {
 	assert.Contains(t, v.Detail, "then attached it FOR VALUES FROM ('2027-01-01') TO ('2028-01-01')")
 	assert.Equal(t, "FOR VALUES FROM ('2027-01-01') TO ('2028-01-01')", boundOf("orders_2027"))
 
-	deflt := dryRunPlan(t, url, fmt.Sprintf(`ALTER TABLE %[1]s.orders ATTACH PARTITION %[1]s.orders_other DEFAULT`, schema))
-	assert.Equal(t, router.DispositionRewriteRequired, deflt.Disposition)
-	require.Len(t, deflt.Statements, 1)
-	assert.NotEqual(t, planner.ExecutionOnlineAttach, deflt.Statements[0].Execution)
+	deflt := fmt.Sprintf(`ALTER TABLE %[1]s.orders ATTACH PARTITION %[1]s.orders_other DEFAULT`, schema)
+	defaultReport := dryRunPlan(t, url, deflt)
+	assert.Equal(t, router.DispositionExecute, defaultReport.Disposition)
+	require.Len(t, defaultReport.Statements, 1)
+	assert.Equal(t, planner.ExecutionOnlineAttach, defaultReport.Statements[0].Execution)
+	assert.Empty(t, boundOf("orders_other"), "the dry run attaches nothing")
+
+	v, err = runMigrate(t, newMigrateCmd(url, deflt))
+	require.NoError(t, err)
+	assert.Equal(t, verdict.OutcomeExecuted, v.Outcome)
+	assert.Equal(t, "DEFAULT", boundOf("orders_other"))
 }
 
 // Beside a DEFAULT partition the online attach opens a write window on it,

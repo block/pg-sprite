@@ -435,7 +435,7 @@ func (c *MigrateCmd) runDesiredExtension(ctx context.Context, out io.Writer, des
 	}
 	defer pool.Close()
 	if c.DryRun {
-		diff := DiffCmd{DBFlags: c.DBFlags, OutputFlags: c.OutputFlags, Desired: c.Desired, Schema: c.Schema, JSON: c.JSON, dryRun: true}
+		diff := DiffCmd{URL: c.URL, SessionFlags: c.SessionFlags, OutputFlags: c.OutputFlags, Desired: c.Desired, Schema: c.Schema, JSON: c.JSON, dryRun: true}
 		report, err := diffplan.PlanExtension(ctx, pool, c.Schema, desired)
 		if err != nil {
 			return desiredFileRefusal(out, c.palette(out), c.JSON, false, err, desired.Statements()[0].SQL())

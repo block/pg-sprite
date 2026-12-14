@@ -55,6 +55,11 @@ type AttachProofViolationError struct {
 	// for the rerun to take it, so the rows go back in through the parent
 	// once the partition exists, not into the table first.
 	Create bool
+	// DefaultBound is set, for AttachProofViolationBound, when the table
+	// is attached as the parent's DEFAULT partition. Its proof is that it
+	// holds no row of another partition's bound, so the rows that broke it
+	// belong to those partitions, and the fix is to move them there.
+	DefaultBound bool
 }
 
 // Error implements the error interface.
@@ -62,6 +67,10 @@ func (e *AttachProofViolationError) Error() string {
 	table := qualifiedName(e.Schema, e.Table)
 	switch e.Kind {
 	case AttachProofViolationBound:
+		if e.DefaultBound {
+			return fmt.Sprintf("rows of %s belong to other partitions of the parent, so it cannot be the DEFAULT partition yet; its CHECK %s stays NOT VALID and refuses new rows of those partitions' bounds; move those rows into the parent's other partitions, then rerun: %v",
+				table, e.Constraint, e.Err)
+		}
 		return fmt.Sprintf("rows of %s fall outside the new partition's bound; its CHECK %s stays NOT VALID and refuses new rows outside the bound; fix or move those rows, then rerun: %v",
 			table, e.Constraint, e.Err)
 	case AttachProofViolationParent:
