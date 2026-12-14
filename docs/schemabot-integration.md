@@ -1125,7 +1125,7 @@ parent's columns (`CREATE TABLE name (LIKE parent ...)`), recorded as a step of 
 action `created`, or `found` when a rerun finds the table, and runs the online attach of it with
 the `CREATE`'s own bound. The create takes `ACCESS SHARE` on the parent, which blocks no reader or
 writer, before it reads the tablespace and access method the parent records for its partitions,
-so a `SET TABLESPACE` or `SET ACCESS METHOD` on the parent either commits before that read or waits
+in a READ COMMITTED transaction whatever the session's default isolation. So a `SET TABLESPACE` or `SET ACCESS METHOD` on the parent either commits before that read or waits
 for the create, and the table lands where the plain statement would place it. A role without
 `CREATE` on that tablespace, other than the database's default, is refused by the server when the
 create runs, as the plain statement is: the error carries the server's `*pgconn.PgError` with
