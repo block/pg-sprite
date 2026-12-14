@@ -7,6 +7,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/block/pg-sprite/pkg/dbconn"
 	"github.com/block/pg-sprite/pkg/diffplan"
 	"github.com/block/pg-sprite/pkg/plan"
 	"github.com/block/pg-sprite/pkg/schemadiff"
@@ -47,8 +48,8 @@ type PartitionsRequest struct {
 // is executed only when it is empty.
 //
 // The result-and-error contract, the rejection of every acknowledgement,
-// and the progress reporting are RunDesired's. RunDesiredPartitions does
-// not close the pool.
+// the holding of Options.RunLock, and the progress reporting are
+// RunDesired's. RunDesiredPartitions does not close the pool.
 func RunDesiredPartitions(ctx context.Context, pool *pgxpool.Pool, req PartitionsRequest, opts Options) (result DesiredResult, err error) {
 	defer func() { opts.finishProgress(result.Outcome, err) }()
 	// INV: RF-12 — desired-state execution takes no acknowledgement in
@@ -56,6 +57,15 @@ func RunDesiredPartitions(ctx context.Context, pool *pgxpool.Pool, req Partition
 	if err := rejectDesiredAcks(opts); err != nil {
 		return DesiredResult{}, err
 	}
+	return holdRunLock(ctx, pool, opts, runLockHeldResult, DesiredResult.runLockLost,
+		func(ctx context.Context, lock *dbconn.RunLockSession) (DesiredResult, error) {
+			return runDesiredPartitions(ctx, pool, req, opts, lock)
+		})
+}
+
+// runDesiredPartitions is RunDesiredPartitions under lock, the run lock session holdRunLock took, nil when
+// the run holds none; executePlan confirms it before each statement.
+func runDesiredPartitions(ctx context.Context, pool *pgxpool.Pool, req PartitionsRequest, opts Options, lock *dbconn.RunLockSession) (DesiredResult, error) {
 	if err := opts.validate(); err != nil {
 		return DesiredResult{}, err
 	}
@@ -83,7 +93,7 @@ func RunDesiredPartitions(ctx context.Context, pool *pgxpool.Pool, req Partition
 	if refused, ok := AdmitPlan(DesiredRequest{ExpectedFingerprint: req.ExpectedFingerprint}, report); !ok {
 		return refused, nil
 	}
-	return executePlan(ctx, pool, report, opts, "", "", replan)
+	return executePlan(ctx, pool, report, opts, lock, "", "", replan)
 }
 
 // convergedPartitionsDetail says why a partitions plan has nothing to run:

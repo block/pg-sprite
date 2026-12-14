@@ -6,6 +6,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/block/pg-sprite/pkg/dbconn"
 	"github.com/block/pg-sprite/pkg/diffplan"
 	"github.com/block/pg-sprite/pkg/plan"
 	"github.com/block/pg-sprite/pkg/statement"
@@ -52,6 +53,16 @@ func RunDesiredExtension(ctx context.Context, pool *pgxpool.Pool, req ExtensionR
 	if err := rejectDesiredAcks(opts); err != nil {
 		return DesiredResult{}, err
 	}
+	return holdRunLock(ctx, pool, opts, runLockHeldResult, DesiredResult.runLockLost,
+		func(ctx context.Context, lock *dbconn.RunLockSession) (DesiredResult, error) {
+			return runDesiredExtension(ctx, pool, req, opts, lock)
+		})
+}
+
+// runDesiredExtension is RunDesiredExtension under lock, the run lock session
+// holdRunLock took, nil when the run holds none; executePlan confirms it
+// before each statement.
+func runDesiredExtension(ctx context.Context, pool *pgxpool.Pool, req ExtensionRequest, opts Options, lock *dbconn.RunLockSession) (DesiredResult, error) {
 	if err := opts.validate(); err != nil {
 		return DesiredResult{}, err
 	}
@@ -79,5 +90,5 @@ func RunDesiredExtension(ctx context.Context, pool *pgxpool.Pool, req ExtensionR
 	if refused, ok := AdmitPlan(DesiredRequest{ExpectedFingerprint: req.ExpectedFingerprint}, report); !ok {
 		return refused, nil
 	}
-	return executePlan(ctx, pool, report, opts, "", "", replan)
+	return executePlan(ctx, pool, report, opts, lock, "", "", replan)
 }

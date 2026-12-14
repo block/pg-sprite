@@ -263,7 +263,7 @@ func findDesiredFiles(root string, exclude []string) ([]string, error) {
 		}
 	}
 	if len(paths) == 0 {
-		return nil, fmt.Errorf("desired directory %s holds no .sql file to diff", root)
+		return nil, fmt.Errorf("desired directory %s holds no .sql file to check", root)
 	}
 	return paths, nil
 }
@@ -345,10 +345,18 @@ func (t desiredTally) String() string {
 // run succeeds (exit 0) whether or not a file has changes, as a single-file
 // diff does.
 func (t desiredTally) exitErr() error {
-	if t.Errors > 0 {
-		return fmt.Errorf("%d of %d desired files failed; each failure is reported with its file", t.Errors, t.Files)
+	return directoryRunExitErr(t.Errors, t.Refused, t.Files)
+}
+
+// directoryRunExitErr is the result of a run over a directory of desired
+// files as its worst file outcome, the same for every command that runs
+// over one: a file with an error fails the run (exit 1), else a refused
+// file refuses it (exit 2), else the run succeeds (exit 0).
+func directoryRunExitErr(errored, refused, files int) error {
+	if errored > 0 {
+		return fmt.Errorf("%d of %d desired files failed; each failure is reported with its file", errored, files)
 	}
-	if t.Refused > 0 {
+	if refused > 0 {
 		return verdict.ErrRefused
 	}
 	return nil

@@ -270,6 +270,45 @@ the comments. The plan's fingerprint is the one the statement without
 comments gets. A desired file is different: `fmt` refuses a file with
 comments, because reformatting it would discard them.
 
+### Hold your application's schema lock for the run
+
+An application that serializes its own schema changes on one advisory lock
+key, holding it exclusively to change the schema and shared for work a schema
+change must not meet, can hand that key to the run with `--run-lock`. pg-sprite
+then holds it exclusively on a session of its own for the whole run, so the
+exclusion does not depend on a connection the calling tool keeps open:
+
+```console
+$ pg-sprite migrate --desired schema/orders.sql --run-lock 0x62757a7a64656c31 --run-lock-wait 2m
+```
+
+- The key is one bigint, in decimal or `0x` hexadecimal, taken with the
+  single-bigint form `pg_advisory_lock(bigint)` and `pg_advisory_lock_shared(bigint)`
+  use. The two-argument `(int4, int4)` form is a separate key space in
+  PostgreSQL, so a lock taken that way never conflicts with it.
+- The key is taken before anything is planned and released when the run ends,
+  with `--alter`, with `--drop-table`, and with every `--desired` file: a
+  table, a table with row security, an enum type, a sequence, or a partitions
+  file. Each statement is checked against the key before it runs. The key is
+  held for one invocation; a schema of several files takes it once per file.
+- A held key, exclusive or shared, is retried with backoff for `--run-lock-wait`
+  (one minute unless set; `0` makes one attempt). pg-sprite never waits inside
+  `pg_advisory_lock`: a backend blocked there holds a snapshot, which a
+  `CREATE INDEX CONCURRENTLY` in the same database waits out.
+- A key still held when the wait ends refuses the run (exit 2, reason
+  `run-lock-held`) and nothing is planned or executed; `run_lock_holders`
+  names each holder's `pid`, `application_name`, and `mode` (`exclusive` or
+  `shared`). An application that calls pg-sprite must release its own hold on
+  the key first: its own session is a holder like any other, so the run waits
+  out `--run-lock-wait` and is refused naming the application.
+- If the lock's session dies or loses the key while the run holds it, the
+  statement in flight is cancelled and the run stops before its next
+  statement (exit 1, an `invariant-violation` error saying the run lock was
+  lost). Statements that committed before the loss stay committed; run the
+  same command again once you know why the session ended.
+- `--dry-run` changes nothing, so it takes no lock and accepts the flags, so
+  the run's command line with `--dry-run` added still previews it.
+
 ### Understand a refusal
 
 When no online form exists, nothing runs:
@@ -547,6 +586,46 @@ file it refuses, such as a domain or partitions file, prints the same refusal
 verdict and exits 2. Passing it does not mean planning will succeed: `diff`
 can still refuse a table shape or a difference from the live table that `lint`
 does not inspect.
+
+`pg-sprite lint --source-dir schema` checks a whole schema directory the same
+way, still without a database:
+
+```console
+$ pg-sprite lint --source-dir schema --exclude seeds
+desired file: /srv/app/schema/types/order_status.sql (enum_type)
+
+lint:
+  /srv/app/schema/types/order_status.sql — no findings
+
+desired file: /srv/app/schema/tables/public/orders.sql (table)
+
+lint:
+  /srv/app/schema/tables/public/orders.sql — no findings
+
+summary:
+  2 files: 2 clean, 0 refused, 0 errors
+```
+
+- It takes every `*.sql` file under the directory and checks them in the load
+  order `diff --desired DIR` uses: enum type files first, then sequence
+  files, then table files, then partitions files, then each file pg-sprite
+  does not admit. A file it refuses has its refusal as its section. A file
+  it cannot read or parse has its error there instead, and counts as an
+  error.
+- `--exclude GLOB` leaves files out as it does for `diff`. A pattern that
+  matches nothing fails the run.
+- Two files that declare one object fail the run before any file is
+  checked, as they fail `diff`, with an error naming every such file.
+- The exit code is the worst file's: 1 when any file failed, else 2 when any
+  file was refused, else 0. A directory with no `.sql` file left to check is
+  an error.
+- `--json` prints one document: `format_version` (`1`), `directory`, `files`
+  in load order, and `summary` with the counts `files`, `clean`, `refused`, and
+  `errors`. Each `files` entry has `path`, `kind`, `outcome` (`clean`,
+  `refused`, or `error`), and either `result`, the document `lint --desired
+  --json` prints for that file alone, or `error`.
+- It cannot be combined with a file argument or with `--desired`, since it
+  already checks each file as a desired file.
 
 ### Review the plan for an edited file
 

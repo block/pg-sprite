@@ -167,7 +167,7 @@ func TestWriteFileErrorKeepsTheMessageOnOneLine(t *testing.T) {
 	var out strings.Builder
 	w := &stickyWriter{out: &out}
 	msg := "read desired schema: open /a/very/long/path/to/a/desired/directory/tables/public/customers.sql: permission denied"
-	(&DiffCmd{}).writeFileError(w, errors.New(msg))
+	writeDesiredFileError(w, false, errors.New(msg))
 	require.NoError(t, w.err)
 	assert.Equal(t, "error:\n  "+msg+"\n", out.String())
 }
@@ -192,12 +192,12 @@ func TestDiffDesiredDirectoryStopsWhenThePoolCannotOpen(t *testing.T) {
 	assert.Empty(t, out.String())
 }
 
-// A directory with no .sql file left to diff is an error, so a mistyped
+// A directory with no .sql file left to check is an error, so a mistyped
 // path or an over-broad exclude never passes as a clean run.
 func TestFindDesiredFilesRefusesAnEmptyRun(t *testing.T) {
 	root := writeDesiredTree(t, map[string]string{"seeds/users.sql": "INSERT INTO users VALUES (1);"})
 	_, err := findDesiredFiles(root, []string{"seeds"})
-	require.ErrorContains(t, err, "holds no .sql file to diff")
+	require.ErrorContains(t, err, "holds no .sql file to check")
 }
 
 // A malformed glob is rejected when the flags are validated.
