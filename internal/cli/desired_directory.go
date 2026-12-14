@@ -26,6 +26,8 @@ import (
 type desiredKind string
 
 const (
+	// desiredKindExtension is a file that declares one extension.
+	desiredKindExtension desiredKind = "extension"
 	// desiredKindEnumType is a file that declares one enum type.
 	desiredKindEnumType desiredKind = "enum_type"
 	// desiredKindSequence is a file that declares one standalone sequence.
@@ -49,17 +51,25 @@ type desiredKindRule struct {
 }
 
 // desiredLoadOrder lists the desired-file kinds in the order a directory
-// run reports them: types, sequences, tables, then partitions, the order an
-// apply would need them in. Each file is still planned against the live schema
+// run reports them: extensions, types, sequences, tables, then partitions,
+// the order an apply would need them in, since a table may use a type an
+// extension installs. Each file is still planned against the live schema
 // alone, so the order does not let a file name what only another file of
 // the run declares. A new kind is one rule here, in its load position.
 func desiredLoadOrder() []desiredKindRule {
 	return []desiredKindRule{
+		{kind: desiredKindExtension, admits: declaresExtension},
 		{kind: desiredKindEnumType, admits: declaresEnumType},
 		{kind: desiredKindSequence, admits: declaresSequence},
 		{kind: desiredKindTable, admits: declaresTable},
 		{kind: desiredKindPartitions, admits: declaresPartitions},
 	}
+}
+
+// declaresExtension reports whether f was admitted as an extension file.
+func declaresExtension(f statement.DesiredFile) bool {
+	_, ok := f.Extension()
+	return ok
 }
 
 // declaresPartitions reports whether f was admitted as a partitions file.
@@ -144,7 +154,8 @@ func classifyDesiredFile(p string, rules []desiredKindRule) desiredEntry {
 
 // declaredObject is an object an admitted desired file declares, keyed as
 // PostgreSQL keys names in --schema: tables, sequences, and partitions
-// share the relation namespace, and an enum type has a name of its own. A
+// share the relation namespace, an enum type has a name of its own, and an
+// extension's name is unique in the database, whatever its schema. A
 // partitions file also claims the set of its parent's partitions, since it
 // reports every live partition it does not declare.
 type declaredObject struct {
@@ -160,6 +171,9 @@ const partitionSetNamespace = "partition-set"
 // no kind admits.
 func (e desiredEntry) declares() []declaredObject {
 	switch e.kind {
+	case desiredKindExtension:
+		extension, _ := e.file.Extension()
+		return []declaredObject{{namespace: "extension", name: extension.Name()}}
 	case desiredKindEnumType:
 		enumType, _ := e.file.EnumType()
 		return []declaredObject{{namespace: "type", name: enumType.Name()}}

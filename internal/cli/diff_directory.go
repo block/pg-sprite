@@ -111,9 +111,10 @@ func (c *DiffCmd) diffEntries(ctx context.Context, out io.Writer, entries []desi
 // diffEntry runs the single-file diff for one classified file, writing its
 // output to out: the refusal of a file no kind admits, or the plan of an
 // admitted one. changes receives whether the plan has a statement to run.
-// --foreign-key-schema applies to the table files only: an enum type or
-// sequence file declares no foreign key, and a single-file run refuses the
-// flag for one, but a directory holds both kinds under one set of flags.
+// --foreign-key-schema applies to the table files only: an extension, enum
+// type, sequence, or partitions file declares no foreign key, and a
+// single-file run refuses the flag for one, but a directory holds every
+// kind under one set of flags.
 func (c *DiffCmd) diffEntry(ctx context.Context, out io.Writer, pools *runPool, entry desiredEntry, changes *bool) error {
 	fileCmd := *c
 	fileCmd.Desired = entry.path

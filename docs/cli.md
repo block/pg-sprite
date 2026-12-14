@@ -739,9 +739,11 @@ summary:
   two folders, fail the run before it connects, with an error naming every
   such file. A table, a sequence, and a partition of one name count as one
   object, as they do in PostgreSQL, and so do two partitions files for one
-  parent, since each reports the live partitions it does not declare.
-- Files run in load order: enum type files first, then sequence files, then
-  table files, then partitions files, each kind in path order. A file
+  parent, since each reports the live partitions it does not declare, and
+  two extension files for one extension.
+- Files run in load order: extension files first, since a table may use a
+  type an extension installs, then enum type files, then sequence files,
+  then table files, then partitions files, each kind in path order. A file
   pg-sprite does not admit as a desired file, such as a seed file of
   `INSERT`s, has kind `unsupported`, comes last, and has its refusal as its
   section; the other files are still diffed.
@@ -757,9 +759,9 @@ summary:
   that matches nothing fails the run before it connects. Repeat it or
   comma-separate for several. Without it, pass the subdirectory you want
   checked, such as `--desired schema/tables`.
-- `--foreign-key-schema` applies to the table files; the enum type,
-  sequence, and partitions files beside them, which declare no foreign key,
-  are diffed without it.
+- `--foreign-key-schema` applies to the table files; the extension, enum
+  type, sequence, and partitions files beside them, which declare no foreign
+  key, are diffed without it.
 - The exit code is the worst file's: 1 when any file failed (a read or
   database error, or input that is not SQL), else 2 when any file was
   refused (a refused admission or a plan with a refused statement), else 0,
@@ -768,8 +770,8 @@ summary:
 - `--json` prints one document: `format_version` (this document's version,
   `1`), `directory`, `files` in load order, and `summary` with the counts
   `files`, `changes`, `no_changes`, `refused`, and `errors`. Each `files`
-  entry has `path`, `kind` (`enum_type`, `sequence`, `table`, `partitions`,
-  or `unsupported`), `outcome` (`changes`, `no_changes`, `refused`, or
+  entry has `path`, `kind` (`extension`, `enum_type`, `sequence`, `table`,
+  `partitions`, or `unsupported`), `outcome` (`changes`, `no_changes`, `refused`, or
   `error`), and either `result`, the document `diff --json` prints for that
   file alone (a plan report or a refusal verdict), or `error`, the message of
   a file that failed.

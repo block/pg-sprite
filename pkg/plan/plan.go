@@ -151,8 +151,10 @@ import (
 // a desired partitions file carries for each declared partition the parent
 // lacks, with the online-create-partition execution, and the
 // partition-undeclared and partition-bound-differs advisory kinds with the
-// advisory-level partition, bound, and desired_bound fields.
-const FormatVersion = 59
+// advisory-level partition, bound, and desired_bound fields. Version 60
+// added the create-extension kind and the report-level extension field,
+// which a diff plan for a desired extension file carries.
+const FormatVersion = 60
 
 // Source identifies which front door derived the plan.
 type Source string
@@ -454,6 +456,11 @@ type Report struct {
 	// TYPE ... ADD VALUE, which name the type themselves, so it is not part
 	// of the fingerprint.
 	Type string `json:"type,omitempty"`
+	// Extension is the target extension of a diff-source plan for a
+	// desired extension file; empty for every other plan. Its one
+	// statement names the extension itself, so it is not part of the
+	// fingerprint.
+	Extension string `json:"extension,omitempty"`
 	// Sequence is the target sequence of a diff-source plan for a desired
 	// sequence file; empty for every other plan. Its one statement names
 	// the sequence itself, so it is not part of the fingerprint.

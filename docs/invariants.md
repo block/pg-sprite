@@ -1322,14 +1322,15 @@ connection the caller keeps open:
 *Enforced today:* `pkg/dbconn` `AcquireRunLock` and `RunLockSession.Confirm`
 (`TestRunLockConflictsOnlyWithTheSingleBigintKey`, `TestRunLockWaitsForAHolderThatLetsGo`,
 `TestRunLockLossIsReported`), and `pkg/migrate` `holdRunLock`, which `Run`, `RunDesired`,
-`RunDesiredEnumType`, `RunDesiredSequence`, `RunDesiredPartitions`, `RunDesiredWithRowSecurity`,
+`RunDesiredEnumType`, `RunDesiredSequence`, `RunDesiredExtension`, `RunDesiredPartitions`, `RunDesiredWithRowSecurity`,
 `RunDropTable`, and the atomic row security entry points
 (`RunRowSecurity`, `RunReviewedRowSecurity`, `RunReviewedCreateWithRowSecurity`) run under
 (`TestRunDesiredRefusedWhileTheRunLockIsHeldExclusively`,
 `TestRunRefusedWhileTheRunLockIsHeldShared`, `TestRunDesiredHoldsTheRunLockAndReleasesIt`,
 `TestRunDesiredStopsWhenTheRunLockIsLost`, `TestRunDesiredEnumTypeRefusedWhileTheRunLockIsHeld`,
 `TestRunDesiredEnumTypeHoldsTheRunLockAndReleasesIt`, `TestRunDesiredSequenceRefusedWhileTheRunLockIsHeld`,
-`TestRunDesiredPartitionsRefusedWhileTheRunLockIsHeld`, `TestRunDropTableRefusedWhileTheRunLockIsHeld`);
+`TestRunDesiredExtensionRefusedWhileTheRunLockIsHeld`, `TestRunDesiredPartitionsRefusedWhileTheRunLockIsHeld`,
+`TestRunDropTableRefusedWhileTheRunLockIsHeld`);
 `TestEveryDoorHoldsTheRunLockBeforeItExecutes` fails when an exported entry point reaches a
 statement without passing through `holdRunLock`. The atomic row security change
 confirms the key once more under the table's lock, before its one transaction.
