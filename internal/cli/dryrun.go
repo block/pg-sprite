@@ -248,6 +248,17 @@ func (c *MigrateCmd) runDryRun(ctx context.Context, out io.Writer) error {
 		if err = plan.RouteOnlineAttach(&report); err != nil {
 			return err
 		}
+		// A retype of columns a plain or unique partitioned index reads
+		// runs as the online partitioned retype on apply, not through
+		// copy-and-swap, which the router sent it to, so the dry run plans
+		// that execution.
+		retypes, err := migrate.RunsPartitionedRetype(st, stopped, routed.Statements[0], opts)
+		if err != nil {
+			return err
+		}
+		if retypes {
+			plan.RoutePartitionedRetype(&report)
+		}
 		if err = plan.RoutePartitionedParent(&report, facts.Target.ServerMajor()); err != nil {
 			return err
 		}
@@ -281,6 +292,12 @@ func (c *MigrateCmd) runDryRun(ctx context.Context, out io.Writer) error {
 			// engine builds its shadow from the statement itself, and the
 			// route's preflight above already admitted it.
 			if ps.Route != planner.RouteNative {
+				continue
+			}
+			// The online partitioned retype runs no sequence executor
+			// either: it builds its index copies and runs its swap itself,
+			// and reads the index shapes it carries only when it runs.
+			if ps.Execution == planner.ExecutionPartitionedRetype {
 				continue
 			}
 			admit := migrate.AdmitRoutedSteps
