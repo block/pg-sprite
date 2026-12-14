@@ -147,8 +147,12 @@ import (
 // Version 58 added the report-level comments_removed field, which a
 // migrate --dry-run plan carries when the submitted statement's comments
 // were removed before it was planned, and which the fingerprint does not
-// cover.
-const FormatVersion = 58
+// cover. Version 59 added the create-partition kind, which a diff plan for
+// a desired partitions file carries for each declared partition the parent
+// lacks, with the online-create-partition execution, and the
+// partition-undeclared and partition-bound-differs advisory kinds with the
+// advisory-level partition, bound, and desired_bound fields.
+const FormatVersion = 59
 
 // Source identifies which front door derived the plan.
 type Source string

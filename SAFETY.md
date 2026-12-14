@@ -100,6 +100,13 @@ The short version — the full rules live in [docs/tcb-model.md](docs/tcb-model.
   statement back through the imperative create path, which proves the name free with
   `preflight.CheckTableAbsent` and confirms this transaction created the sequence with the
   declared parameters before commit (ST-7).
+- `statement.DesiredPartitions` proves declaration syntax only: bare, unqualified
+  `CREATE TABLE ... PARTITION OF ... FOR VALUES` statements of one parent, each partition
+  declared once, none `DEFAULT` and none partitioned itself. No executor accepts it.
+  `diffplan.PlanPartitions` derives a create for each declared partition the parent lacks and
+  never drops, detaches, or re-bounds a live one, and `migrate.RunDesiredPartitions` runs each
+  through the imperative online create of a partition (`executor.CreatePartitionOnline`),
+  then plans again and reports the run executed only when that plan is empty.
 - **Put a limit on everything.** Every loop bounded, every queue bounded, every retry counted,
   every wait deadlined. An unbounded anything in a core package is a review-blocking defect.
 - **Assert the positive and the negative space; pair assertions across boundaries.** Invariant
