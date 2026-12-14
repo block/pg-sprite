@@ -15,6 +15,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/block/pg-sprite/pkg/dbconn"
+	"github.com/block/pg-sprite/pkg/executor"
 	"github.com/block/pg-sprite/pkg/verdict"
 )
 
@@ -29,8 +30,9 @@ const scratchDropTimeout = 30 * time.Second
 
 // SQLSTATEs the scratch flow reads.
 const (
-	sqlstateUndefinedTable  = "42P01"
-	sqlstateUndefinedObject = "42704"
+	sqlstateUndefinedTable    = "42P01"
+	sqlstateUndefinedObject   = "42704"
+	sqlstateDuplicateDatabase = "42P04"
 )
 
 // runBetweenDirectories diffs --target-dir against --source-dir without
@@ -100,9 +102,11 @@ func isVerdictOutcome(err error) bool {
 // kind admits fails the run, unlike a target file, which is refused in its
 // own section while the rest are planned. Two files of one directory that
 // declare one object fail the run, as they fail a --desired directory run.
+// A source directory with no file left to load is an empty schema, so the
+// first schema files of a project can be planned against it.
 func (c *DiffCmd) betweenDirectoriesEntries() (sources, targets []desiredEntry, err error) {
 	matched := make([]bool, len(c.Exclude))
-	sourcePaths, err := walkDesiredFiles(c.SourceDir, c.Exclude, matched)
+	sourcePaths, err := collectDesiredFiles(c.SourceDir, c.Exclude, matched)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -206,7 +210,10 @@ type scratchDatabase struct {
 }
 
 // createScratchDatabase creates a database with a fresh random name on the
-// server cfg connects to.
+// server cfg connects to. A CREATE DATABASE that fails may still have
+// committed, such as when the run is interrupted while it waits for the
+// server's reply, so a failed create drops the name it chose. The one
+// exception is a name that already exists, which belongs to someone else.
 func createScratchDatabase(ctx context.Context, cfg dbconn.Config) (scratchDatabase, error) {
 	suffix := make([]byte, 8)
 	if _, err := rand.Read(suffix); err != nil {
@@ -222,15 +229,21 @@ func createScratchDatabase(ctx context.Context, cfg dbconn.Config) (scratchDatab
 		if hasSQLState(err, sqlstateInsufficientPrivilege) {
 			return scratchDatabase{}, fmt.Errorf("the --scratch-url role cannot create the scratch database. Grant it CREATEDB, or use a server where it has it: %w", err)
 		}
-		return scratchDatabase{}, fmt.Errorf("create scratch database %s on the --scratch-url server: %w", scratch.name, err)
+		createErr := fmt.Errorf("create scratch database %s on the --scratch-url server: %w", scratch.name, err)
+		if hasSQLState(err, sqlstateDuplicateDatabase) {
+			return scratchDatabase{}, createErr
+		}
+		return scratchDatabase{}, errors.Join(createErr, scratch.drop(ctx))
 	}
 	return scratch, nil
 }
 
 // load runs the statements of every source file on the scratch database,
-// each file in its own transaction with schema first on its search_path, so
-// the unqualified names a desired file uses land where --schema says the
-// live tables live. Files load in the directory's load order. A file that
+// each file in its own transaction under the search_path an apply runs it
+// under (executor.AttemptSearchPath), so the unqualified names a desired
+// file uses land where --schema says the live tables live, and a name only
+// public holds resolves as it does on a live database. Files load in the
+// directory's load order. A file that
 // names a table or type a later file declares, such as a foreign key to a
 // table whose path sorts after its own, is retried once the others have
 // loaded; a file that still fails when no other file can load fails the
@@ -276,7 +289,7 @@ func (s scratchDatabase) load(ctx context.Context, schema string, entries []desi
 // loadSourceFile runs one admitted file's statements in one transaction.
 func loadSourceFile(ctx context.Context, pool *pgxpool.Pool, schema string, entry desiredEntry) error {
 	return pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, "SET LOCAL search_path TO "+pgx.Identifier{schema}.Sanitize()); err != nil {
+		if _, err := tx.Exec(ctx, dbconn.LocalSearchPath(executor.AttemptSearchPath(schema, nil)...)); err != nil {
 			return fmt.Errorf("set search_path: %w", err)
 		}
 		for _, st := range entry.file.Statements() {

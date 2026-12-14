@@ -782,11 +782,18 @@ summary:
   `diff --desired DIR` diffs against a live database, and drops it when the
   run ends, also when the run fails or is interrupted. It creates nothing
   else on the server and never connects to `--url`, which the run refuses,
-  also from `PGSPRITE_URL`.
+  also from `PGSPRITE_URL`. `--scratch-url` can also be set with
+  `PGSPRITE_SCRATCH_URL`, which `diff --desired` ignores.
 - The `--scratch-url` role needs `CREATEDB`. A local container is enough:
   `docker run -e POSTGRES_HOST_AUTH_METHOD=trust -p 5432:5432 postgres:16`.
   Use the PostgreSQL major version, and any extensions in `template1`, of the
-  database the files describe, since the plan depends on both.
+  database the files describe, since the plan depends on both. Roles belong
+  to the server, not to a database, so every role a source file's policy
+  names has to exist on the `--scratch-url` server.
+- Source files load with `--schema` first on the search path and `public`
+  after it, as an apply runs them.
+- A source directory with no `.sql` file, or none left after `--exclude`, is
+  an empty schema, so the first schema files of a project are planned as new.
 - Every source file must be a desired file: one that is not fails the run
   before anything is created, since the plan would not describe the source.
   So do two files of one directory that declare one object. A file whose

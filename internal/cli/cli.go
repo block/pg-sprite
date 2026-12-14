@@ -390,10 +390,18 @@ func (c *DiffCmd) validateAgainstDatabase() error {
 		return errors.New("missing flags: --desired=PATH, or --source-dir and --target-dir")
 	case c.URL == "":
 		return errors.New("missing flags: --url=STRING (or set PGSPRITE_URL)")
-	case c.ScratchURL != "":
-		return errors.New("--scratch-url applies only with --source-dir and --target-dir; --desired runs against --url")
+	case c.ScratchURL != "" && !c.scratchURLFromEnvironment():
+		return errors.New("--scratch-url applies only with --source-dir and --target-dir. --desired runs against --url, so drop --scratch-url")
 	}
 	return nil
+}
+
+// scratchURLFromEnvironment reports whether --scratch-url holds the value of
+// PGSPRITE_SCRATCH_URL. A --desired run ignores that value rather than
+// refusing it: an operator who exports it for directory runs still runs
+// diff --desired in the same shell, and the run never connects to it.
+func (c *DiffCmd) scratchURLFromEnvironment() bool {
+	return c.ScratchURL == os.Getenv("PGSPRITE_SCRATCH_URL")
 }
 
 // Config translates the connection flags into the connectivity layer's
