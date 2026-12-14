@@ -48,8 +48,15 @@ const (
 //     parent ...) with the parent's columns, their defaults, generation
 //     expressions, storage, and compression, and its CHECK constraints, in
 //     the tablespace and with the table access method the parent records
-//     for its partitions, as PARTITION OF places it; the table holds no
-//     rows, so the CHECKs it is given are validated at once.
+//     for its partitions, as PARTITION OF places it, read in the create's
+//     transaction under the ACCESS SHARE lock on the parent the LIKE
+//     needs, so a change of the parent's placement either commits before
+//     the read or waits for the create; the table holds no rows, so the
+//     CHECKs it is given are validated at once. A role without CREATE on
+//     that tablespace, other than the database's default, is refused by
+//     the server (SQLSTATE 42501), as the plain statement is, and nothing
+//     is created; the refusal carries no code of its own
+//     (CodeExecutionFailed), and the server's error stays in the chain.
 //     Identity is not copied: a table of its own would draw on a sequence of
 //     its own, and the attach gives the column the parent's identity on the
 //     servers whose partitions carry it;
@@ -112,12 +119,12 @@ func createPartitionAt(ctx context.Context, cfg dbconn.Config, pool *pgxpool.Poo
 // createTable creates the table the attach takes, or finds it, and records
 // which in the report.
 func (f attachPartitionFlow) createTable(ctx context.Context) error {
-	schema := f.attach.Schema
-	if schema == "" {
-		schema = f.attach.ParentSchema
-	}
+	schema := partitionSchema(f.attach)
 	if _, err := f.refuseParent(ctx, schema); err != nil {
 		return err
+	}
+	if f.opts.afterParentChecked != nil {
+		f.opts.afterParentChecked()
 	}
 	table := pgx.Identifier{schema, f.attach.Name}.Sanitize()
 	action := createPartitionTableFound
@@ -130,9 +137,9 @@ func (f attachPartitionFlow) createTable(ctx context.Context) error {
 			return refuseTableWithRows(ctx, tx, found)
 		}
 		parent := pgx.Identifier{f.attach.ParentSchema, f.attach.Parent}.Sanitize()
-		var tablespace, accessMethod string
-		if err := tx.QueryRow(ctx, parentPlacementSQL, parent).Scan(&tablespace, &accessMethod); err != nil {
-			return fmt.Errorf("read the tablespace and access method of %s: %w", parent, err)
+		tablespace, accessMethod, err := lockParentPlacement(ctx, tx, parent)
+		if err != nil {
+			return err
 		}
 		create := createPartitionTableSQL(table, parent, tablespace, accessMethod)
 		f.started(progress.OperationBrief, create)
@@ -298,11 +305,33 @@ func AdmitCreatePartitionParent(ctx context.Context, pool *pgxpool.Pool, sql str
 		searchPath: AttemptSearchPath(attach.ParentSchema, nil),
 		opts:       AttachPartitionOptions{AcceptDefaultWriteWindow: acceptDefaultWindow},
 	}
-	schema := attach.Schema
-	if schema == "" {
-		schema = attach.ParentSchema
+	return f.refuseParent(ctx, partitionSchema(attach))
+}
+
+// partitionSchema is the schema the online create makes its table in: the
+// one the CREATE names, or, for an unqualified name, the parent's.
+func partitionSchema(attach statement.AttachPartition) string {
+	if attach.Schema == "" {
+		return attach.ParentSchema
 	}
-	return f.refuseParent(ctx, schema)
+	return attach.Schema
+}
+
+// lockParentPlacement locks the parent alone ACCESS SHARE in tx, not its
+// partitions, whose placement it does not read, and then reads the
+// tablespace and table access method it records for its partitions.
+// The LIKE that creates the table would take the same lock only when it
+// runs, so read before it, the placement could be one a SET TABLESPACE or
+// SET ACCESS METHOD on the parent replaces before the LIKE runs, which
+// would leave the table where the parent no longer places its partitions.
+func lockParentPlacement(ctx context.Context, tx pgx.Tx, parent string) (tablespace, accessMethod string, err error) {
+	if _, err := tx.Exec(ctx, "LOCK TABLE ONLY "+parent+" IN ACCESS SHARE MODE"); err != nil {
+		return "", "", fmt.Errorf("lock %s to read its tablespace and access method: %w", parent, err)
+	}
+	if err := tx.QueryRow(ctx, parentPlacementSQL, parent).Scan(&tablespace, &accessMethod); err != nil {
+		return "", "", fmt.Errorf("read the tablespace and access method of %s: %w", parent, err)
+	}
+	return tablespace, accessMethod, nil
 }
 
 // parentPlacementSQL reads the tablespace and table access method a

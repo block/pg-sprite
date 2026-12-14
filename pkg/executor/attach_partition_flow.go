@@ -82,6 +82,12 @@ type AttachPartitionOptions struct {
 	// flow adds that proof last, right before the attach, to keep the
 	// window short.
 	AcceptDefaultWriteWindow bool
+
+	// afterParentChecked runs, in the online create of a partition, after
+	// the refusals that depend only on the parent and before the
+	// transaction that creates the table; nil runs nothing. Only tests set
+	// it, to change the parent between the two.
+	afterParentChecked func()
 }
 
 func (o AttachPartitionOptions) validate() error {
