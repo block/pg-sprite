@@ -33,10 +33,21 @@ func (f runnerFixture) committedCutoverRow(t *testing.T) schemachange.BuiltShado
 	t.Helper()
 	lock := f.lock(t, "orders")
 	s := f.stageUnder(t, lock, "orders", restartAlter)
+	f.saveCutoverRow(t, s)
+	_, err := f.cutover(t, s, schemachange.CutoverOptions{})
+	require.NoError(t, err)
+	require.NoError(t, lock.Release(t.Context()))
+	return s.built
+}
+
+// saveCutoverRow writes the row a run saves for orders, staged as s,
+// right before its swap: the row in cutover, the swap not yet attempted.
+func (f runnerFixture) saveCutoverRow(t *testing.T, s staged) {
+	t.Helper()
 	proof, err := json.Marshal(s.built)
 	require.NoError(t, err)
 	require.NoError(t, f.store.Ensure(t.Context()))
-	require.NoError(t, f.store.Save(t.Context(), lock, checkpoint.Checkpoint{
+	require.NoError(t, f.store.Save(t.Context(), s.lock, checkpoint.Checkpoint{
 		Schema:            f.schema,
 		Table:             "orders",
 		ShadowTable:       s.built.ShadowTable(),
@@ -47,10 +58,6 @@ func (f runnerFixture) committedCutoverRow(t *testing.T) schemachange.BuiltShado
 		ShadowProof:       proof,
 		Statement:         f.alter(t, restartAlter).SQL(),
 	}))
-	_, err = f.cutover(t, s, schemachange.CutoverOptions{})
-	require.NoError(t, err)
-	require.NoError(t, lock.Release(t.Context()))
-	return s.built
 }
 
 // A run that stopped in verifying on a shadow whose rows no longer match

@@ -5,7 +5,7 @@
 // ImageMagick. Rendering needs no database, so a layout change re-renders
 // from the committed recording.
 //
-// Usage: node scripts/demos/render.cjs <scene>   (make demo-gifs runs it)
+// Usage: node scripts/demos/render.cjs <scene>   (make demos runs it)
 //
 // Needs the playwright package (NODE_PATH may point at a scratch install)
 // and ImageMagick's magick on PATH.

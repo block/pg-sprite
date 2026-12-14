@@ -48,8 +48,15 @@ const (
 //     parent ...) with the parent's columns, their defaults, generation
 //     expressions, storage, and compression, and its CHECK constraints, in
 //     the tablespace and with the table access method the parent records
-//     for its partitions, as PARTITION OF places it; the table holds no
-//     rows, so the CHECKs it is given are validated at once.
+//     for its partitions, as PARTITION OF places it, read in the create's
+//     transaction under the ACCESS SHARE lock on the parent the LIKE
+//     needs, so a change of the parent's placement either commits before
+//     the read or waits for the create; the table holds no rows, so the
+//     CHECKs it is given are validated at once. A role without CREATE on
+//     that tablespace, other than the database's default, is refused by
+//     the server (SQLSTATE 42501), as the plain statement is, and nothing
+//     is created; the refusal carries no code of its own
+//     (CodeExecutionFailed), and the server's error stays in the chain.
 //     Identity is not copied: a table of its own would draw on a sequence of
 //     its own, and the attach gives the column the parent's identity on the
 //     servers whose partitions carry it;
@@ -60,17 +67,17 @@ const (
 // A rerun resumes: a table of that name found standalone and empty, as a
 // run that stopped before the attach left it, is attached; one found
 // attached to the parent is reported as found. A table of that name that
-// holds rows is refused with ErrAttachPartitionTable, before anything is
-// changed: the plain statement creates a new, empty partition, and would
-// fail on a name already taken. So is one that other tables inherit from,
-// whose children's rows the emptiness check of the table alone does not
-// see. The table must still be empty when the
-// ATTACH takes its lock, so rows a writer adds before then are refused the
-// same way. A resume takes any empty standalone table of that name whose
-// columns match the parent's by name, type, and collation, not only one a
-// stopped run made: one created by hand with other defaults, storage, or
-// column order, or in another tablespace or with another access method, is
-// attached as it is, where it is.
+// holds rows, and a partitioned table of that name, are refused with
+// ErrAttachPartitionTable, before anything is changed: the plain statement
+// creates a new, empty plain partition, and would fail on a name already
+// taken. So is one that other tables inherit from, whose children's rows
+// the emptiness check of the table alone does not see. The table must still
+// be empty and plain when the ATTACH takes its lock, so rows a writer adds
+// before then are refused the same way. A resume takes any empty standalone
+// plain table of that name whose columns match the parent's by name, type,
+// and collation, not only one a stopped run made: one created by hand with
+// other defaults, storage, or column order, or in another tablespace or with
+// another access method, is attached as it is, where it is.
 //
 // The refusals that depend only on the parent, a parent that is not a
 // partitioned table, a DEFAULT partition whose rows the exclusion proof cannot
@@ -112,12 +119,12 @@ func createPartitionAt(ctx context.Context, cfg dbconn.Config, pool *pgxpool.Poo
 // createTable creates the table the attach takes, or finds it, and records
 // which in the report.
 func (f attachPartitionFlow) createTable(ctx context.Context) error {
-	schema := f.attach.Schema
-	if schema == "" {
-		schema = f.attach.ParentSchema
-	}
+	schema := partitionSchema(f.attach)
 	if _, err := f.refuseParent(ctx, schema); err != nil {
 		return err
+	}
+	if f.opts.afterParentChecked != nil {
+		f.opts.afterParentChecked()
 	}
 	table := pgx.Identifier{schema, f.attach.Name}.Sanitize()
 	action := createPartitionTableFound
@@ -130,9 +137,9 @@ func (f attachPartitionFlow) createTable(ctx context.Context) error {
 			return refuseTableWithRows(ctx, tx, found)
 		}
 		parent := pgx.Identifier{f.attach.ParentSchema, f.attach.Parent}.Sanitize()
-		var tablespace, accessMethod string
-		if err := tx.QueryRow(ctx, parentPlacementSQL, parent).Scan(&tablespace, &accessMethod); err != nil {
-			return fmt.Errorf("read the tablespace and access method of %s: %w", parent, err)
+		tablespace, accessMethod, err := lockParentPlacement(ctx, tx, parent)
+		if err != nil {
+			return err
 		}
 		create := createPartitionTableSQL(table, parent, tablespace, accessMethod)
 		f.started(progress.OperationBrief, create)
@@ -149,13 +156,47 @@ func (f attachPartitionFlow) createTable(ctx context.Context) error {
 	return nil
 }
 
-// refuseTableWithRows refuses a standalone plain table that holds rows. Any
-// other relation found under the name is left to the attach, which refuses
-// what is not a standalone plain table with the parent's columns and finds
-// a table already attached to the parent.
+// refuseTableWithRows refuses a partitioned table and a standalone plain
+// table that holds rows. Any other relation found under the name is left to
+// the attach, which refuses what is not a plain or partitioned table with
+// the parent's columns and finds a table already attached to the parent.
 func refuseTableWithRows(ctx context.Context, tx pgx.Tx, found relationFacts) error {
+	if err := refusePartitionedTable(found); err != nil {
+		return err
+	}
 	if found.relkind != "r" || found.isPartition {
 		return nil
+	}
+	return requireNoRows(ctx, tx, found.schema, found.name)
+}
+
+// refusePartitionedTable refuses a partitioned table under the partition's
+// name. The CREATE makes a new, empty plain table, so a partitioned table is
+// not one it would create, and its partitions may hold rows the emptiness
+// check, which reads the table alone, does not see.
+func refusePartitionedTable(found relationFacts) error {
+	if found.relkind != "p" {
+		return nil
+	}
+	return fmt.Errorf("%w: %s is a partitioned table, and the online create makes a new, empty plain table",
+		ErrAttachPartitionTable, pgx.Identifier{found.schema, found.name}.Sanitize())
+}
+
+// requireCreatedTableEmpty refuses, under the ATTACH's lock, the table the
+// online create attaches when it holds rows: a writer may have added rows
+// since the create step read it. It reads the table by the OID the attach
+// resolved, under that OID's current name, so a rename is followed. Its
+// kind needs no second read: the attach refused a partitioned table when
+// it resolved this OID, and no statement turns a relation of one kind into
+// another in place, while a relation that replaced the name has another
+// OID, which the ATTACH's own proof of its names refuses.
+func requireCreatedTableEmpty(ctx context.Context, tx pgx.Tx, oid uint32) error {
+	found, ok, err := relationByOID(ctx, tx, oid)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return fmt.Errorf("%w: the table %d to attach does not exist under the ATTACH's lock", ErrAttachPartitionTable, oid)
 	}
 	return requireNoRows(ctx, tx, found.schema, found.name)
 }
@@ -264,11 +305,33 @@ func AdmitCreatePartitionParent(ctx context.Context, pool *pgxpool.Pool, sql str
 		searchPath: AttemptSearchPath(attach.ParentSchema, nil),
 		opts:       AttachPartitionOptions{AcceptDefaultWriteWindow: acceptDefaultWindow},
 	}
-	schema := attach.Schema
-	if schema == "" {
-		schema = attach.ParentSchema
+	return f.refuseParent(ctx, partitionSchema(attach))
+}
+
+// partitionSchema is the schema the online create makes its table in: the
+// one the CREATE names, or, for an unqualified name, the parent's.
+func partitionSchema(attach statement.AttachPartition) string {
+	if attach.Schema == "" {
+		return attach.ParentSchema
 	}
-	return f.refuseParent(ctx, schema)
+	return attach.Schema
+}
+
+// lockParentPlacement locks the parent alone ACCESS SHARE in tx, not its
+// partitions, whose placement it does not read, and then reads the
+// tablespace and table access method it records for its partitions.
+// The LIKE that creates the table would take the same lock only when it
+// runs, so read before it, the placement could be one a SET TABLESPACE or
+// SET ACCESS METHOD on the parent replaces before the LIKE runs, which
+// would leave the table where the parent no longer places its partitions.
+func lockParentPlacement(ctx context.Context, tx pgx.Tx, parent string) (tablespace, accessMethod string, err error) {
+	if _, err := tx.Exec(ctx, "LOCK TABLE ONLY "+parent+" IN ACCESS SHARE MODE"); err != nil {
+		return "", "", fmt.Errorf("lock %s to read its tablespace and access method: %w", parent, err)
+	}
+	if err := tx.QueryRow(ctx, parentPlacementSQL, parent).Scan(&tablespace, &accessMethod); err != nil {
+		return "", "", fmt.Errorf("read the tablespace and access method of %s: %w", parent, err)
+	}
+	return tablespace, accessMethod, nil
 }
 
 // parentPlacementSQL reads the tablespace and table access method a
