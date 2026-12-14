@@ -798,6 +798,146 @@ refused (plan-fingerprint-mismatch)
   declares an enum type takes `--expect-fingerprint` but not
   `--allow-destructive`, since a label cannot be dropped.
 
+### Drop a table whose file was deleted
+
+`migrate --desired` plans one file's table, so deleting a table's file gives it
+nothing to plan, and `migrate --alter "DROP TABLE ..."` is refused. Deciding
+that a table should go is yours (see
+[Deliberately operator-owned](capabilities.md#deliberately-operator-owned)).
+Once you have, `migrate --drop-table SCHEMA.TABLE` runs the reviewed drop of
+that one table, with the same two acknowledgements as a reviewed desired-state
+drop. Here a change deleted `schema/tables/public/old_widgets.sql`. The dry run
+prints everything the drop removes, the fingerprint of that definition, and
+the command that drops it:
+
+```console
+$ pg-sprite migrate --drop-table public.old_widgets --dry-run
+statement:
+  DROP TABLE public.old_widgets;
+
+warning[destructive]:
+  this change drops the table and every row in it; it cannot be undone
+
+definition:
+  table old_widgets
+  column id: attnum 1: bigint NOT NULL
+    with constraint old_widgets_pkey: PRIMARY KEY (id)
+  column name: attnum 2: text NOT NULL
+    with index old_widgets_name_idx: CREATE INDEX old_widgets_name_idx ON public.old_widgets USING btree (name)
+  constraint old_widgets_pkey: PRIMARY KEY (id)
+  index old_widgets_name_idx: CREATE INDEX old_widgets_name_idx ON old_widgets USING btree (name)
+
+plan:
+  public.old_widgets (PostgreSQL 16.16) — 1 table to drop, refused until the run pins it and names the table
+
+fingerprint:
+  sha256:beda6bab6edffd32d3d12ab195e6b1f24fb3e9436979eb52ddb06d33506ffa4a
+
+dry-run:
+  nothing was executed
+
+apply:
+  pg-sprite migrate --drop-table public.old_widgets --expect-fingerprint sha256:beda6bab6edffd32d3d12ab195e6b1f24fb3e9436979eb52ddb06d33506ffa4a --allow-destructive public.old_widgets
+  drops the table only while it still has the definition above, read again
+  under its lock; review the definition and back up the rows first
+```
+
+The dry run exits 2 until it carries both flags, as a run without them is
+refused with `destructive-change` and drops nothing. Review the definition, then
+run the command it printed:
+
+```console
+$ pg-sprite migrate --drop-table public.old_widgets \
+    --expect-fingerprint sha256:beda6bab6edffd32d3d12ab195e6b1f24fb3e9436979eb52ddb06d33506ffa4a \
+    --allow-destructive public.old_widgets
+executed natively
+  table:     public.old_widgets
+  statement: DROP TABLE public.old_widgets
+  detail:    dropped without CASCADE in one transaction within budgets (lock 3s, statement 30s), after reading the table again under its lock and finding the reviewed definition; its rows are gone
+  allowed:   the statement's data loss was acknowledged (allow-destructive)
+```
+
+A table that something else depends on is never dropped. The dry run names the
+dependents under the code the run fails with:
+
+```console
+$ pg-sprite migrate --drop-table public.legacy_orders --dry-run
+...
+error[dropped-table-has-dependents]:
+  view public.order_totals depends on public.legacy_orders, and the drop
+  never says CASCADE, so PostgreSQL refuses it; drop or change them first;
+  nothing was dropped
+...
+```
+
+- The fingerprint covers the table's name, its `oid`, and its definition: every
+  column, constraint, index, trigger, rule, publication membership, row
+  security setting, and policy, and the foreign keys of other tables that
+  reference it. Rows are not part of it. A table that changed since the
+  review, or was dropped and created again under the name, is refused with
+  `plan-fingerprint-mismatch` (exit 2) before its lock is requested.
+- The run locks the table (`ACCESS EXCLUSIVE`, under `--lock-timeout`), reads
+  it again under the lock, and drops it without `CASCADE` in the same
+  transaction, so it drops nothing if the table's definition changed after the
+  run's first read (`dropped-object-drift`, exit 1). Before it requests the
+  lock, it waits up to 30 seconds outside the lock queue for any session that
+  holds the table. `--lock-timeout` does not shorten that wait, so allow for
+  both in a CI step's timeout. A session still holding the table after the
+  wait, or an exhausted lock budget, is refused
+  (`not-native-safe-budget-exceeded`, exit 2).
+- These tables are never dropped, whatever the flags. The dry run exits 2 and
+  names the code, and the run fails with it (exit 1), dropping nothing:
+  `dropped-object-has-descendants` (a partitioned table or an inheritance
+  parent, whose drop would take the tables below it),
+  `dropped-table-has-parent` (a partition or an inheritance child, whose rows
+  the table above it holds), `dropped-table-has-dependents` (a view, another
+  table's foreign key, or another object depends on it), and `table-not-found`.
+  A role that cannot drop the table is refused with `insufficient-privileges`.
+- A table with a stopped copy-and-swap run is refused with
+  `copy-and-swap-refused`, cause `copy-and-swap-run-stopped` (exit 2), in the
+  dry run and the run: dropping it would strand the run's shadow, write fence,
+  and checkpoint row. Discard the stopped run first. The run's own
+  `_pgsprite_<hash>_new` shadow or `_pgsprite_<hash>_old` retained source is
+  refused the same way while its run's checkpoint row stands; a source
+  retained after a finished run can be dropped.
+- A table in the engine's own `pgsprite` schema, such as the checkpoint table
+  that records every table's copy-and-swap run, is never dropped: it is
+  refused with `unsupported-statement`, class `by-design` (exit 2).
+- A rerun of a command whose drop committed fails with `table-not-found`
+  (exit 1). After a lost response or `commit-outcome-unknown`, check whether
+  the table still exists before treating the rerun's failure as a failed drop.
+- `--allow-destructive` with `--drop-table` needs `--expect-fingerprint`, and
+  one that names another table is a usage error. `--alter`, `--desired`,
+  `--force`, `--accept-blocking`, `--restart`, `--block-writes`,
+  `--accept-default-write-window`, `--copy-and-swap`, and `--keep-old` cannot be
+  combined with it.
+- `--dry-run --json` prints the preview: `definition`, `oid`, `fingerprint`,
+  `disposition` (`execute` or `refuse`), and on a refusal the `reason` a gate
+  refused with or the executor `code` the run fails with, and `dependents`. A
+  run prints one verdict, as every `migrate` route does.
+- The drop is not undone. Back up the rows first if they may be needed again.
+  Before asking for the review, check whether anything still uses the table
+  ([table usage evidence](table-usage.md)), and consider renaming it first and
+  dropping it only once nothing broke.
+
+In a pipeline, a dry run without both flags exits 2 whenever it prints a
+preview, including for a table that can never be dropped, so do not let the
+shell stop on that exit; exit 1 means the dry run itself failed. Then read the
+preview: a `code` names a table that can never be dropped, and a `reason` other
+than `destructive-change` names a refusal the review cannot lift. The preview
+gives `schema` and `table` apart; the flags take them joined with a dot:
+
+```sh
+set +e
+pg-sprite migrate --drop-table public.old_widgets --dry-run --json > preview.json
+status=$?
+set -e
+[ "$status" -eq 2 ] || exit 1
+jq -e '(.code // "") == "" and .reason == "destructive-change"' preview.json > /dev/null ||
+  { jq -r '(.code // .reason) + ": " + .detail' preview.json; exit 1; }
+jq -r '.schema + "." + .table, .fingerprint, .definition' preview.json
+```
+
 ## Follow a running change
 
 `migrate` prints its verdict on stdout when the change finishes. While it runs,

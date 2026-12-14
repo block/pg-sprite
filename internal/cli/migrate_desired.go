@@ -24,11 +24,14 @@ import (
 )
 
 func (c *MigrateCmd) validateInput() error {
+	if c.DropTable != "" {
+		return c.validateDropTableInput()
+	}
 	if (c.Alter == "") == (c.Desired == "") {
-		return errors.New("provide exactly one of --alter or --desired")
+		return errors.New("provide exactly one of --alter, --desired, or --drop-table")
 	}
 	if c.Desired == "" && c.ExpectFingerprint != "" {
-		return errors.New("--expect-fingerprint requires --desired: it pins a desired-state plan, and --alter runs one statement with no plan to pin")
+		return errors.New("--expect-fingerprint requires --desired or --drop-table: it pins a reviewed plan, and --alter runs one statement with no plan to pin")
 	}
 	if c.Desired != "" {
 		if c.Force != "" {
