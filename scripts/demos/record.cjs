@@ -3,7 +3,7 @@
 // against the compose database, and write what each command printed to
 // docs/demos/recordings/<scene>.json for render.cjs to play.
 //
-// Usage: node scripts/demos/record.cjs <scene>   (make demo-gifs runs it)
+// Usage: node scripts/demos/record.cjs <scene>   (make demos runs it)
 //
 // Needs PGS (the pg-sprite binary), PG_DSN (the demo database URL), and PSQL
 // (a psql command line for that database; the Makefile runs psql inside the

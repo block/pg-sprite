@@ -32,7 +32,7 @@ output taller than the window shows its top first, then scrolls to its end.
 
 ## Re-rendering
 
-Prerequisites: node, ImageMagick (`brew install imagemagick`), and the
+Prerequisites: node, `jq`, ImageMagick (`brew install imagemagick`), and the
 [Playwright](https://playwright.dev) package where node finds it, such as
 `npm install --prefix /tmp/pw playwright@1.59.1 && npx --prefix /tmp/pw playwright install chromium`
 with `NODE_PATH=/tmp/pw/node_modules`. Then:
