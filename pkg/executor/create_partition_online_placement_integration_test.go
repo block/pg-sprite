@@ -216,7 +216,8 @@ func TestCreatePartitionOnlineLocksNoPartitionOfTheParent(t *testing.T) {
 
 		require.NoError(t, holder.Rollback(t.Context()))
 		select {
-		case <-done:
+		case err := <-done:
+			require.NoError(t, err)
 		case <-time.After(placementWaitDeadline):
 			t.Fatal("the online create must finish once the partition's lock is released")
 		}
@@ -268,7 +269,8 @@ func TestCreatePartitionOnlineLetsAReaderOfTheParentThroughWhileItHoldsItsLock(t
 
 		require.NoError(t, namer.Rollback(t.Context()))
 		select {
-		case <-done:
+		case err := <-done:
+			require.NoError(t, err)
 		case <-time.After(placementWaitDeadline):
 			t.Fatal("the online create must finish once the other session rolls back")
 		}
