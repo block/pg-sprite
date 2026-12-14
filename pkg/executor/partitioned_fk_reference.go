@@ -33,7 +33,7 @@ const referencedPrimaryKeySQL = `SELECT a.attname, a.attnum, c.condeferrable
 // or with one of another number of columns than the foreign key is refused
 // with ErrPartitionedForeignKeyUnsupportedShape, as PostgreSQL refuses each.
 func resolveFKTarget(ctx context.Context, q querier, spec partitionedFKSpec) (partitionedFKSpec, fkReference, error) {
-	ref, err := resolveFKReference(ctx, q, spec)
+	ref, err := resolveFKReference(ctx, q, spec, false)
 	if err != nil {
 		return partitionedFKSpec{}, fkReference{}, err
 	}

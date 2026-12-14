@@ -14,7 +14,8 @@ import (
 // resolve as the attach resolves them (ErrNotPartitionedTable,
 // ErrAttachPartitionTable), the bound must be one the attach can prove
 // (CodeAttachPartitionBoundUnprovable), a table to prepare must be a child of
-// nothing (ErrAttachPartitionTable), every unique index and key of the
+// nothing and, when plain, have no inheritance children
+// (ErrAttachPartitionTable), every unique index and key of the
 // parent must contain the partition key of a partitioned one and of every
 // sub-partitioned partition below it (*UniqueIndexPartitionKeyError), and a
 // DEFAULT partition needs acceptDefaultWindow

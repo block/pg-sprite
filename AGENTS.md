@@ -136,7 +136,12 @@ is a smoke tour of the built binary, not a second test suite.
   creates the table as `CREATE TABLE name (LIKE parent INCLUDING ...)` from the parent's catalog
   entry, in the tablespace and with the access method the parent records, then runs that `ATTACH`
   online.
-  A fifth executable-SQL edit is permitted for the safer sequence of a single-command
+  A fifth executable-SQL edit is permitted for a check constraint replaced under its own name:
+  `ReplaceCheckNotValid` takes an `ALTER TABLE` that is exactly `DROP CONSTRAINT c` followed by
+  `ADD CONSTRAINT c CHECK (...)` and sets only the added `CHECK`'s `NOT VALID` flags, as
+  `AddNotValid` does for a lone add, keeping the drop, the name, and the expression as parsed;
+  every other shape is refused.
+  A sixth executable-SQL edit is permitted for the safer sequence of a single-command
   `ALTER TABLE ... ADD COLUMN` whose only inline constraints, beside its `DEFAULT`, `NULL`, and
   `NOT NULL`, are plain `CHECK`s: `SplitInlineChecks` removes those checks from the parsed column,
   and reprints, through the deparser, one `ALTER TABLE` on the statement's own relation node that

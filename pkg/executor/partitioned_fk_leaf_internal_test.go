@@ -95,7 +95,7 @@ func (f fkFixture) resolve(t *testing.T, spec partitionedFKSpec) resolvedFK {
 	require.NoError(t, err)
 	fk := resolvedFK{spec: spec, serverMajor: major}
 	err = briefTx{pool: f.pool}.read(t.Context(), "resolve", func(ctx context.Context, q querier) error {
-		fk.ref, err = resolveFKReference(ctx, q, spec)
+		fk.ref, err = resolveFKReference(ctx, q, spec, false)
 		return err
 	})
 	require.NoError(t, err)
@@ -383,7 +383,7 @@ func TestEnsureLeafForeignKeyRefusals(t *testing.T) {
 			spec.refTable = "events"
 
 			err := briefTx{pool: f.pool}.read(t.Context(), "resolve", func(ctx context.Context, q querier) error {
-				_, err := resolveFKReference(ctx, q, spec)
+				_, err := resolveFKReference(ctx, q, spec, false)
 				return err
 			})
 

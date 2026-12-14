@@ -9,7 +9,8 @@ import (
 
 // runOutputTailBytes bounds how much of each of a run's two streams the
 // kill proof's record keeps: a killed run prints a progress line per step,
-// operation, or ten-percent mark, which fits many times over, and a run
+// operation, or ten-percent mark, and every tenth poll that moves a line
+// with no percent, which fits many times over, and a run
 // that logs without bound is cut to its end, where it died.
 const runOutputTailBytes = 16 << 10
 

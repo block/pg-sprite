@@ -34,7 +34,7 @@ func connectDedicated(ctx context.Context, cfg Config) (*pgx.Conn, *pgxpool.Conf
 	}
 	connConfig := pc.ConnConfig.Copy()
 	if cfg.BeforeConnect != nil {
-		if err := cfg.BeforeConnect(ctx, connConfig); err != nil {
+		if err := runBeforeConnect(ctx, cfg, connConfig); err != nil {
 			return nil, nil, fmt.Errorf("before connect for dedicated session: %w", err)
 		}
 	}

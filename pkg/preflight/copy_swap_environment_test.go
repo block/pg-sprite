@@ -150,6 +150,52 @@ func TestRefuseCopySwapEnvironmentStillCountsSendersForAResumeHoldingItsSlot(t *
 	assert.Equal(t, CopySwapSettingMaxWALSenders, refusal.Setting)
 }
 
+// A resume that only finishes a committed swap creates no slot and opens
+// no stream: it drops the stopped run's slot over one replication
+// connection, and drops nothing when that slot is already gone. So with
+// every slot in use it is asked no free slot whether its own slot stands
+// or not; it is asked one free WAL sender while the slot stands and none
+// once it is gone. A run that does more than finish, on the same cluster,
+// is still asked for both of the route's senders.
+func TestRefuseCopySwapEnvironmentSizesAFinishOnlyResume(t *testing.T) {
+	finishWithSlot := CopySwapHeld{SwapCommitted: true, Slot: true}
+	finishSlotGone := CopySwapHeld{SwapCommitted: true}
+
+	facts, env := sufficientCopySwapEnvironment()
+	facts.usedSlots = facts.maxReplicationSlots
+	facts.usedWALSenders = facts.maxWALSenders - 1
+	env.Held = finishWithSlot
+	assert.Nil(t, refuseCopySwapEnvironment(facts, env), "every slot in use and one free sender admit the finish that drops its slot")
+
+	env.Held = finishSlotGone
+	facts.usedWALSenders = facts.maxWALSenders
+	assert.Nil(t, refuseCopySwapEnvironment(facts, env), "a finish whose slot is gone needs no slot and no sender")
+
+	env.Held = finishWithSlot
+	refusal := refuseCopySwapEnvironment(facts, env)
+	require.NotNil(t, refusal, "the slot left to drop needs one free sender")
+	assert.Equal(t, CopySwapCauseSlotHeadroom, refusal.Cause)
+	assert.Equal(t, CopySwapSettingMaxWALSenders, refusal.Setting)
+
+	facts.usedWALSenders = facts.maxWALSenders - 1
+	env.Held = CopySwapHeld{Slot: true}
+	refusal = refuseCopySwapEnvironment(facts, env)
+	require.NotNil(t, refusal, "a resume that streams its slot still needs two free senders")
+	assert.Equal(t, CopySwapSettingMaxWALSenders, refusal.Setting)
+}
+
+// A finish-only resume asks no free slot, but a foreign slot under the
+// route's name is still refused as a collision: the finish's drop would
+// refuse that slot as not its own.
+func TestRefuseCopySwapEnvironmentStillRefusesAForeignSlotForAFinishOnlyResume(t *testing.T) {
+	facts, env := sufficientCopySwapEnvironment()
+	facts.foreignSlots = 1
+	env.Held = CopySwapHeld{SwapCommitted: true, Slot: true}
+	refusal := refuseCopySwapEnvironment(facts, env)
+	require.NotNil(t, refusal)
+	assert.Equal(t, CopySwapCauseSlotCollision, refusal.Cause)
+}
+
 // A quiesced run decodes nothing, so a replica-level cluster with no free
 // slot is sufficient for it; disk headroom for the shadow is required
 // either way.

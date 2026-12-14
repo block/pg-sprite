@@ -312,9 +312,10 @@ referenced table to finish before it attaches, as it does for the attached table
 PostgreSQL 14, for writers alone on a partitioned referenced table itself, and for readers
 and writers of every partition below it. Before 14.18, and on a partitioned partition in
 between, PostgreSQL 14 locks those partitions only against writers, so there the wait is
-longer than the server needs, never shorter. A `migrate` run does not reach this wait for a
-partitioned referenced table yet: its foreign key step still refuses one, so the wait applies
-to the attach step on its own. A
+longer than the server needs, never shorter. A `migrate` run reaches this wait for a plain
+table to attach, which its foreign key step gives the key to a partitioned table; a table to
+attach that is itself partitioned is refused at that step (`partitioned-foreign-key-referenced-table`)
+and never reaches it. A
 PostgreSQL 18 `NOT ENFORCED` foreign key has no triggers to drop, and the attach locks its
 referenced table only against writers, so a table that only such keys reference has only
 its writers waited for.

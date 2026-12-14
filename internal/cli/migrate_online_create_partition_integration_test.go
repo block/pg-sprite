@@ -154,3 +154,104 @@ func TestMigrateAlterDryRunRefusesAPartitionTheOnlineCreateDoesNotTake(t *testin
 		})
 	}
 }
+
+// The partition key of names uses a nondeterministic collation, so no CHECK
+// can prove a bound on it ahead of the attach. The dry run reads the parent
+// as the run does and ends in the same refusal, a capability boundary,
+// before anything is created.
+func TestMigrateAlterDryRunRefusesAPartitionWhoseBoundTheAttachCannotProve(t *testing.T) {
+	url := testutil.StartPostgres(t)
+	pool, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: url})
+	require.NoError(t, err)
+	t.Cleanup(pool.Close)
+	schema := testutil.NewSchema(t, pool)
+	_, err = pool.Exec(t.Context(), fmt.Sprintf(`
+		CREATE COLLATION %[1]s.ci (
+		    provider = icu,
+		    locale = 'und-u-ks-level2',
+		    deterministic = false
+		);
+		CREATE TABLE %[1]s.names (
+		    name text COLLATE %[1]s.ci NOT NULL
+		) PARTITION BY RANGE (name)`, schema))
+	require.NoError(t, err)
+	create := fmt.Sprintf(`CREATE TABLE %[1]s.names_a
+	    PARTITION OF %[1]s.names
+	    FOR VALUES FROM ('a') TO ('b')`, schema)
+
+	dry := newMigrateCmd(url, create)
+	dry.DryRun = true
+	forecast, err := runMigrate(t, dry)
+	require.ErrorIs(t, err, verdict.ErrRefused)
+	assert.Equal(t, verdict.ReasonUnsupportedStatement, forecast.Reason)
+	assert.Equal(t, verdict.ClassCapabilityBoundary, forecast.Class)
+
+	applied, err := runMigrate(t, newMigrateCmd(url, create))
+	require.ErrorIs(t, err, verdict.ErrRefused)
+	assert.Equal(t, applied, forecast, "the dry run refuses it as the apply does")
+	var exists bool
+	require.NoError(t, pool.QueryRow(t.Context(), `SELECT to_regclass($1) IS NOT NULL`, schema+".names_a").Scan(&exists))
+	assert.False(t, exists)
+}
+
+// Creating a partition of orders, which has a DEFAULT partition, opens the
+// online attach's write window on orders_default. Without
+// --accept-default-write-window the dry run ends in the refusal the apply
+// ends in, by design with its own cause, and neither creates the table.
+// With the acknowledgement naming orders, the dry run plans the create as
+// executing and records the accepted window, and the apply creates and
+// attaches orders_2027.
+func TestMigrateAlterCreatesAPartitionBesideADefaultPartitionOnlyOnceTheWindowIsAccepted(t *testing.T) {
+	url := testutil.StartPostgres(t)
+	pool, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: url})
+	require.NoError(t, err)
+	t.Cleanup(pool.Close)
+	schema := testutil.NewSchema(t, pool)
+	_, err = pool.Exec(t.Context(), fmt.Sprintf(`
+		CREATE TABLE %[1]s.orders (
+		    id  bigint NOT NULL,
+		    day date NOT NULL,
+		    PRIMARY KEY (id, day)
+		) PARTITION BY RANGE (day);
+		CREATE TABLE %[1]s.orders_default PARTITION OF %[1]s.orders DEFAULT`, schema))
+	require.NoError(t, err)
+	exists := func(table string) bool {
+		t.Helper()
+		var found bool
+		require.NoError(t, pool.QueryRow(t.Context(), `SELECT to_regclass($1) IS NOT NULL`, schema+"."+table).Scan(&found))
+		return found
+	}
+	parent := schema + ".orders"
+	create := fmt.Sprintf(`CREATE TABLE %[1]s.orders_2027
+	    PARTITION OF %[1]s.orders
+	    FOR VALUES FROM ('2027-01-01') TO ('2028-01-01')`, schema)
+
+	dry := newMigrateCmd(url, create)
+	dry.DryRun = true
+	forecast, err := runMigrate(t, dry)
+	require.ErrorIs(t, err, verdict.ErrRefused)
+	assert.Equal(t, verdict.OutcomeRefused, forecast.Outcome)
+	assert.Equal(t, verdict.ClassByDesign, forecast.Class)
+	assert.Equal(t, verdict.CauseDefaultWriteWindow, forecast.Cause)
+	assert.Equal(t, parent, forecast.Table)
+	applied, err := runMigrate(t, newMigrateCmd(url, create))
+	require.ErrorIs(t, err, verdict.ErrRefused)
+	assert.Equal(t, applied, forecast, "the dry run reports the refusal the apply reports")
+	assert.False(t, exists("orders_2027"), "neither creates the table")
+
+	accepting := newMigrateCmd(url, create)
+	accepting.AcceptDefaultWriteWindow = parent
+	report := dryRunPlanOf(t, accepting)
+	assert.Equal(t, router.DispositionExecute, report.Disposition)
+	require.Len(t, report.Statements, 1)
+	assert.Equal(t, planner.ExecutionOnlineCreatePartition, report.Statements[0].Execution)
+	assert.True(t, report.Statements[0].AcceptsDefaultWriteWindow, "the plan records the accepted window")
+	assert.False(t, exists("orders_2027"), "the dry run creates nothing")
+
+	run := newMigrateCmd(url, create)
+	run.AcceptDefaultWriteWindow = parent
+	v, err := runMigrate(t, run)
+	require.NoError(t, err)
+	assert.Equal(t, verdict.OutcomeExecuted, v.Outcome, v.Detail)
+	assert.True(t, exists("orders_2027"))
+}
