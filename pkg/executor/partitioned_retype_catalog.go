@@ -60,17 +60,21 @@ func (t retypeIndexTree) leaves() map[uint32]retypeIndexNode {
 	return leaves
 }
 
-// requireCarriable refuses, with errRetypeIndexShape, a tree with an index
-// whose role or setting the swap's replacement would not have: a replica
-// identity or clustering index, an index in a tablespace of its own, one
-// with storage parameters other than the partitioned index's, one that
-// backs a constraint, and one with a column statistics target. The root's
-// own shape, a valid partitioned index, the copy step checks.
+// requireCarriable refuses, with errRetypeIndexShape, a tree whose
+// partitioned index is invalid, and a tree with an index whose role or
+// setting the swap's replacement would not have: a replica identity or
+// clustering index, an index in a tablespace of its own, one with storage
+// parameters other than the partitioned index's, one that backs a
+// constraint, and one with a column statistics target. The run checks every
+// tree before it builds the first copy, so this refusal always means
+// nothing was built.
 func (t retypeIndexTree) requireCarriable() error {
 	root := t.root()
 	for _, n := range t {
 		var why string
 		switch {
+		case n.oid == root.oid && !n.valid:
+			why = "is invalid, so a partition has no index attached under it"
 		case n.replicaIdentity:
 			why = "is the replica identity index of " + n.table
 		case n.clustered:

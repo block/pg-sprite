@@ -281,6 +281,16 @@ const (
 	// ATTACH would scan or build; nothing was attached, and a rerun gives
 	// them what is missing.
 	CodeAttachPartitionNotReady Code = "attach-partition-not-ready"
+	// CodePartitionedRetypeIndexShape: a partitioned index the online retype
+	// of a partitioned table's column would carry across is invalid, backs a
+	// constraint, or has an index in its tree with a role or setting the
+	// replacement would not carry; nothing was built or changed.
+	CodePartitionedRetypeIndexShape Code = "partitioned-retype-index-shape"
+	// CodePartitionedRetypeTreeChanged: the partition tree, or the
+	// partitioned indexes that read the retyped columns, changed between the
+	// copies' builds and the swap; the column and the indexes are unchanged,
+	// the copies stay, and a rerun copies what changed.
+	CodePartitionedRetypeTreeChanged Code = "partitioned-retype-tree-changed"
 	// CodeEmptySequence: the sequence had no steps to run.
 	CodeEmptySequence Code = "empty-sequence"
 	// CodeUnsupportedSequenceStep: a step is not a shape the sequence
@@ -560,6 +570,8 @@ func Codes() []Code {
 		CodeAttachPartitionUnderAnotherBound,
 		CodeAttachPartitionParentChanged,
 		CodeAttachPartitionNotReady,
+		CodePartitionedRetypeIndexShape,
+		CodePartitionedRetypeTreeChanged,
 		CodeEmptySequence,
 		CodeUnsupportedSequenceStep,
 		CodeUnsupportedPartitionedParent,
@@ -654,6 +666,7 @@ func (c Code) Permanent() bool {
 		CodeAttachPartitionColumnRowType,
 		CodeAttachPartitionIndexUnsupported,
 		CodeAttachPartitionUnderAnotherBound,
+		CodePartitionedRetypeIndexShape,
 		CodeEmptySequence,
 		CodeUnsupportedSequenceStep,
 		CodeUnsupportedPartitionedParent,
@@ -880,6 +893,10 @@ func sentinelCode(err error) Code {
 		return CodeAttachPartitionParentChanged
 	case attachNotReady(err):
 		return CodeAttachPartitionNotReady
+	case errors.Is(err, errRetypeIndexShape):
+		return CodePartitionedRetypeIndexShape
+	case errors.Is(err, errRetypeTreeChanged):
+		return CodePartitionedRetypeTreeChanged
 	case errors.Is(err, ErrEmptySequence):
 		return CodeEmptySequence
 	case errors.Is(err, ErrUnsupportedSequenceStep):
