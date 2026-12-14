@@ -56,8 +56,8 @@ func TestCreateShapeRefusals(t *testing.T) {
 }
 
 // The mismatch error is the operator's whole brief: the committed table,
-// the first-choice names it lacks, the names it owns instead, and the
-// remedy — and it unwraps to its sentinel, never to the pre-execution
+// the predicted names it lacks, the names it owns instead, and the remedy
+// for each cause — and it unwraps to its sentinel, never to the pre-execution
 // collision, whose consumers assume nothing ran.
 func TestCreateNameMismatchErrorNamesTableAndNames(t *testing.T) {
 	err := &executor.CreateNameMismatchError{
@@ -68,9 +68,10 @@ func TestCreateNameMismatchErrorNamesTableAndNames(t *testing.T) {
 	assert.ErrorIs(t, err, executor.ErrCreateNameMismatch)
 	assert.NotErrorIs(t, err, executor.ErrCreateCollision)
 	assert.Equal(t, executor.CodeCreateNameMismatch, executor.OutcomeCode(err))
-	assert.Equal(t, `the CREATE TABLE committed but the table does not own a first-choice relation name the desired file claims: `+
+	assert.Equal(t, `the CREATE TABLE committed but the table does not own a predicted relation name the desired file claims: `+
 		`app.t claimed "t_id_seq", "t_pkey" and owns "t_id_seq1", "t_pkey1" instead; the table remains — `+
-		`free the first-choice name and rename the owned relation to it, or drop the table, then re-diff`,
+		`if another relation holds a claimed name, free it and rename the owned relation to it; `+
+		`if none does, the server chose differently than predicted: drop the table, then re-diff`,
 		err.Error())
 
 	none := &executor.CreateNameMismatchError{Schema: "app", Table: "t", Missing: []string{"t_pkey"}}

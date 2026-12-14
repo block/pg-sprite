@@ -1286,6 +1286,56 @@ door, `pkg/migrate` (`GateWithCatalog`, `admitUnfinishedPartitionedIndexDrop`), 
 PostgreSQL's session-level `ShareUpdateExclusiveLock` on the heap for every `CONCURRENTLY`
 index command; [invalid-index-recovery](invalid-index-recovery.md).
 
+### LK-6 — A caller-named run lock is held for the whole run, or the run stops
+
+A caller may hand a run an advisory lock key of its own (`migrate.Options.RunLock`,
+`migrate --run-lock`), the key an application holds exclusively to change its schema and
+shared for work a schema change must not meet. pg-sprite then holds it exclusively for the
+whole run itself, with LK-1's connection rules, so the exclusion never rests on a
+connection the caller keeps open:
+
+- The key is **one bigint**, taken with the single-argument form
+  `pg_try_advisory_lock(bigint)`, the key space the application's
+  `pg_advisory_lock(bigint)` and `pg_advisory_lock_shared(bigint)` share; pg_locks shows it
+  with `objsubid` 1 and the key's high and low halves in `classid` and `objid`. The
+  two-argument form LK-1 uses is a separate key space and would exclude nothing.
+- It is held on a **dedicated session** prepared like the table lock's, which passes the
+  same session-affinity proof before the key is tried and identifies itself by PID and
+  backend start (`dbconn.AcquireRunLock`). The pool's own read of `pg_locks`, scoped to its
+  database, must then show the key granted to that session before anything is planned,
+  which proves the session reached the database the run works in.
+- A held key is **retried, never queued for**: acquisition repeats
+  `pg_try_advisory_lock(bigint)` with backoff for the caller's wait, each attempt a short
+  statement, because a backend blocked in `pg_advisory_lock` holds a snapshot that a
+  `CREATE INDEX CONCURRENTLY` in the same database waits out. A key still held, exclusively
+  or shared, when the wait ends is the typed `dbconn.RunLockHeldError` naming every holder
+  (PID, `application_name`, mode), which the front doors refuse as `run-lock-held` with
+  nothing planned or executed.
+- The key is taken **before anything is planned** and released as the run returns.
+  The session's keepalive, `Done`, and `Bind` are the table lock's: a lost key cancels the
+  statement in flight, and `RunLockSession.Confirm`, read from the pool before each
+  planned statement and before a create, stops the run at the next step. A key lost while
+  the run held it, or not shown held at release, is an error matching
+  `dbconn.ErrRunLockLost` and `ErrInvariantViolation`; an executed outcome becomes failed.
+  As under LK-1, the session is never re-established behind the run.
+
+*Enforced today:* `pkg/dbconn` `AcquireRunLock` and `RunLockSession.Confirm`
+(`TestRunLockConflictsOnlyWithTheSingleBigintKey`, `TestRunLockWaitsForAHolderThatLetsGo`,
+`TestRunLockLossIsReported`), and `pkg/migrate` `holdRunLock`, which `Run`, `RunDesired`,
+`RunDesiredEnumType`, `RunDesiredSequence`, `RunDesiredExtension`, `RunDesiredPartitions`, `RunDesiredWithRowSecurity`,
+`RunDropTable`, and the atomic row security entry points
+(`RunRowSecurity`, `RunReviewedRowSecurity`, `RunReviewedCreateWithRowSecurity`) run under
+(`TestRunDesiredRefusedWhileTheRunLockIsHeldExclusively`,
+`TestRunRefusedWhileTheRunLockIsHeldShared`, `TestRunDesiredHoldsTheRunLockAndReleasesIt`,
+`TestRunDesiredStopsWhenTheRunLockIsLost`, `TestRunDesiredEnumTypeRefusedWhileTheRunLockIsHeld`,
+`TestRunDesiredEnumTypeHoldsTheRunLockAndReleasesIt`, `TestRunDesiredSequenceRefusedWhileTheRunLockIsHeld`,
+`TestRunDesiredExtensionRefusedWhileTheRunLockIsHeld`, `TestRunDesiredPartitionsRefusedWhileTheRunLockIsHeld`,
+`TestRunDropTableRefusedWhileTheRunLockIsHeld`);
+`TestEveryDoorHoldsTheRunLockBeforeItExecutes` fails when an exported entry point reaches a
+statement without passing through `holdRunLock`. The atomic row security change
+confirms the key once more under the table's lock, before its one transaction.
+*Source:* LK-1's session rules, applied to a key the caller names.
+
 ## Accepted blocking execution (AB)
 
 ### AB-1 — Every accepted blocking statement runs under both engine-owned bounds
@@ -1640,7 +1690,18 @@ to the same rule (`goneRowProof`) and drops it, or one no row names, only throug
 publication `DROP TABLE` left publishing no table as the engine's (`TestRunnerDiscardGone*`,
 `TestReapOrphanSlotsRefusesAPublicationThatPublishesNoTable`); the slot
 is dropped once the swap has committed, before the old table is settled, and a run resumed on
-a swapped row drops the slot it left too, `TestRunFinishesALiveRunsCommittedSwapWhoseSlotOutlivedIt`). Each runner refuses the other kind's row as
+a swapped row drops the slot it left too, `TestRunFinishesALiveRunsCommittedSwapWhoseSlotOutlivedIt`).
+A discard or restart of a standing table that would drop a slot first reads the publication of
+the slot's name through `decode.CheckPublicationDroppable`, the judgement the slot's drop makes,
+and refuses one the drop would leave standing as `resume-publication-foreign` before dropping
+anything: a live row's in `Runner.checkDiscardable`
+(`TestRunnerDiscardRefusesALiveRunWhosePublicationPublishesNoTableBeforeDroppingAnything`,
+`TestRunnerRestartRefusesALiveRunWhosePublicationPublishesNoTableBeforeDroppingAnything`,
+`TestRunnerDiscardJudgesThePublicationOfTheSlotsName`), and an orphan's in the discard that
+finds no row (`TestRunnerDiscardRefusesAnOrphanPublicationThatPublishesNoTableBeforeDroppingAnything`).
+The reading is not under the slot's lock, so a publication altered between it and the drop is
+met at the drop, after the shadow and the slot are gone, and the next discard refuses it up
+front. Each runner refuses the other kind's row as
 `resume-mode-mismatch`, an `environmental` refusal that writes nothing: a quiesced target's
 run never creates a slot and refuses a row naming a slot and publication, since a run without
 the slot would leave it behind as nobody's; a decoding target's run refuses a row that names
@@ -1863,7 +1924,13 @@ slot name's availability, slot and WAL-sender headroom — no free slot asked of
 whose own slot `MeasureResumeHeld` finds standing (`CopySwapHeld.Slot`), since a clean
 resume reopens its stream on that slot and a reconcile drops it before creating the
 replacement, pinned by `TestRefuseCopySwapEnvironmentAsksNoFreeSlotOfAResumeHoldingItsOwn`
-and `TestRunCopySwapResumeWithEverySlotInUseReusesItsOwnSlot` —
+and `TestRunCopySwapResumeWithEverySlotInUseReusesItsOwnSlot`; and, for a resume that only
+finishes a committed swap (`CopySwapHeld.SwapCommitted`), no free slot and one free WAL sender
+while its slot stands, none once it is gone, since the finish's only slot work is the drop,
+on one replication connection, pinned by `TestRefuseCopySwapEnvironmentSizesAFinishOnlyResume`,
+`TestRefuseCopySwapEnvironmentStillRefusesAForeignSlotForAFinishOnlyResume`,
+`TestRunFinishesALiveRunsCommittedSwapWithEverySlotInUse` (which counts that one connection),
+and `TestRunFinishesALiveRunsCommittedSwapWhoseSlotIsGoneWithEverySlotInUse` —
 caller-measured disk headroom against the shadow copy's requirement plus, for a run that
 decodes WAL, the slot lag ceiling, each less what `pkg/schemachange` `MeasureResumeHeld`
 reads from the server that a resumed run already holds of it, and nothing for a run that
@@ -1945,7 +2012,9 @@ Both front doors run the copy-and-swap checks through `schemachange.CheckCopySwa
 ### ST-7 — The executor runs exactly the statement that was gated
 
 The executor accepts only a parsed `statement.Statement` — constructible solely by `ParseOne`,
-which enforces exactly one statement through the real grammar — and refuses, before anything
+which enforces exactly one statement through the real grammar, or by
+`ParseOneRemovingComments`, which blanks a statement's comments and hands the blanked text to
+`ParseOne`, so the same check makes every `Statement` — and refuses, before anything
 executes, any statement whose target table does not match the preflight proof it was handed.
 A proof for one table can never smuggle SQL against another, and a multi-statement string can
 never reach the database through the executor (pgx's simple protocol would happily run all of
@@ -2367,7 +2436,10 @@ Each refusal is a preflight **error with a stated reason** — never a warning, 
   `TestRunSequenceDroppingRefusesAColumnAPartitionUsesOnItsOwn`; `ErrDroppedIndexDrift` for a refused index drop and
   `ErrDroppedIndexReplaced` for one that dropped an unreviewed index; `ExecuteDropTable`,
   the Go API for a table drop no front door runs, which takes the reviewed definition and
-  re-reads the table under its lock, `TestExecuteDropTableRefusesATableThatChanged`),
+  re-reads the table under its lock, `TestExecuteDropTableRefusesATableThatChanged`, and
+  `ExecuteQuarantineTable`, which makes the same checks and moves the table into a schema of its
+  own only once the same drop, tried and rolled back, would succeed,
+  `TestExecuteQuarantineTableRefusesATableAViewReads`),
   `pkg/migrate` (`executePlan`, which runs no destructive statement that carries no dropped
   definition), `pkg/schemadiff` (`ReadDroppedObject`, `UnlistedDependents`; `Diff` plans every `NOT NULL`
   drop ahead of any statement that can rebuild the table), `pkg/plan` (`Fingerprint`, which
@@ -2448,7 +2520,11 @@ Each refusal is a preflight **error with a stated reason** — never a warning, 
   refusal, a pinned plan's drop of a partitioned table's index carrying the
   `blocking-index-drop` execution, and only beside the pin and the destructive acknowledgement
   naming the same table; without it that plan is refused whole with `destructive-change`, and
-  without the other two it is a usage error before any database work. The other acknowledgements
+  without the other two it is a usage error before any database work. The reviewed drop of a
+  whole table (`RunDropTable`, `migrate --drop-table`) takes the destructive acknowledgement the
+  same way, on its request (`DropTableRequest.AllowDestructive`) and only beside a pin of the
+  table's previewed oid and definition; without both it is refused with `destructive-change`, and
+  `RunDropTable` rejects an acknowledgement in `Options` with its sentinel. The other acknowledgements
   in `Options`, the destructive and accept-blocking ones included, are rejected: `RunDesired` returns each one's
   own sentinel before any database work, and `migrate --desired` rejects each other flag, taking
   `--allow-destructive` only with `--expect-fingerprint` and `--accept-blocking` only beside both. A new
@@ -2589,6 +2665,7 @@ about **how we write and review the code**.
 | CO-9 | 3 onward | shadowing-search_path tests per read site and per pooled session |
 | LK-3 | 4–6 | cancellation/claim race test |
 | LK-5 | 3 (native recovery) | stale-observation fail-closed tests, never-drops-valid, not-droppable skip, shared-budget test |
+| LK-6 | caller-named run lock | exclusive and shared holders refuse with holders named, two-argument key space ignored, wait retries, mid-run loss stops the run, release on return |
 | AB-1, AB-2 | accepted-blocking rollout step 2 | exact session bounds + lock exhaustion leaves catalog unchanged |
 | RF-10 | imperative destructive gate | unacknowledged drop column / constraint / NOT NULL and detach partition refused with durable state intact, acknowledged runs carry the verdict field, mismatch executes nothing, copy-and-swap and forced routes gated, DROP INDEX untouched, dry run ends in the same refusal, desired-state execution rejects every `Options` acknowledgement and takes the destructive one only with a pinned fingerprint, demo refusal smoke |
 | AB-3, AB-4, AB-5, RF-9 | accepted-blocking rollout step 4 | catalog-resolved acknowledgement, mismatch executes nothing, ineligible refusals untouched, grammar rejects `--force`/`--dry-run`/missing budget, accepted verdict identity and exit 3, demo exit-code smoke |

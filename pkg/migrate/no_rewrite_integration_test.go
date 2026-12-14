@@ -80,6 +80,10 @@ var noRewriteCases = map[string][]noRewriteCase{
 		{name: "constant default", setup: noRewriteFixture, statement: "ALTER TABLE %[1]s.t ADD COLUMN c text NOT NULL DEFAULT 'active'"},
 		{name: "stable default", setup: noRewriteFixture, statement: "ALTER TABLE %[1]s.t ADD COLUMN c timestamptz DEFAULT now()"},
 	},
+	"add-column-with-inline-check": {
+		{name: "unnamed check with a constant default", setup: noRewriteFixture, statement: "ALTER TABLE %[1]s.t ADD COLUMN status text NOT NULL DEFAULT 'new' CHECK (status IN ('new', 'reviewed'))"},
+		{name: "named check reading another column", setup: noRewriteFixture, statement: "ALTER TABLE %[1]s.t ADD COLUMN max_qty int DEFAULT 1000 CONSTRAINT t_qty_within_max CHECK (qty <= max_qty)"},
+	},
 	"add-constraint-not-valid-using-index-validate-constraint": {
 		{name: "check not valid", setup: noRewriteFixture, statement: "ALTER TABLE %[1]s.t ADD CONSTRAINT t_qty_check CHECK (qty > 0) NOT VALID"},
 		{
@@ -117,6 +121,13 @@ var noRewriteCases = map[string][]noRewriteCase{
 			name:      "create an enum type beside a table",
 			setup:     slices.Clone(noRewriteFixture),
 			statement: "CREATE TYPE %[1]s.mood AS ENUM ('happy', 'sad')",
+		},
+	},
+	"extensions-create-extension": {
+		{
+			name:      "install an extension beside a table",
+			setup:     slices.Clone(noRewriteFixture),
+			statement: "CREATE EXTENSION fuzzystrmatch SCHEMA %[1]s",
 		},
 	},
 	"create-sequence": {
@@ -186,6 +197,14 @@ var noRewriteCases = map[string][]noRewriteCase{
 	"add-check-add-foreign-key-imperative": {
 		{name: "add check", setup: noRewriteFixture, statement: "ALTER TABLE %[1]s.t ADD CONSTRAINT t_qty_check CHECK (qty > 0)"},
 		{name: "add foreign key", setup: noRewriteFixture, statement: "ALTER TABLE %[1]s.t ADD CONSTRAINT t_parent_fk FOREIGN KEY (parent_id) REFERENCES %[1]s.parent (id)"},
+	},
+	"replace-check-under-its-name-imperative": {
+		{
+			name:        "replace check under its name",
+			setup:       append(slices.Clone(noRewriteFixture), "ALTER TABLE %[1]s.t ADD CONSTRAINT t_qty_check CHECK (qty > 0)"),
+			statement:   "ALTER TABLE %[1]s.t DROP CONSTRAINT t_qty_check, ADD CONSTRAINT t_qty_check CHECK (qty >= 0)",
+			destructive: true,
+		},
 	},
 	"add-foreign-key-not-valid-on-a-partitioned-parent": {
 		{

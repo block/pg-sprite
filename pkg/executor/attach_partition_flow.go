@@ -38,8 +38,10 @@ var (
 	// parent's columns by name, type, and collation; when the statement
 	// attaches a DEFAULT partition to a parent that already has one; or when the parent's
 	// DEFAULT partition, or a partition below it, is neither a plain nor a
-	// partitioned table, whose rows the flow cannot prove online. Every one
-	// of these is read before anything is changed.
+	// partitioned table, whose rows the flow cannot prove online; or, for
+	// the online create of a partition, when a table of the partition's name
+	// holds rows or is a partitioned table. Every one of these is read
+	// before anything is changed.
 	ErrAttachPartitionTable = errors.New("the table to attach is not a standalone plain or partitioned table with the parent's columns")
 	// ErrAttachPartitionDefaultWindow is returned, before anything is
 	// added, when the parent has a DEFAULT partition and the caller did
@@ -80,6 +82,12 @@ type AttachPartitionOptions struct {
 	// flow adds that proof last, right before the attach, to keep the
 	// window short.
 	AcceptDefaultWriteWindow bool
+
+	// afterParentChecked runs, in the online create of a partition, after
+	// the refusals that depend only on the parent and before the
+	// transaction that creates the table; nil runs nothing. Only tests set
+	// it, to change the parent between the two.
+	afterParentChecked func()
 }
 
 func (o AttachPartitionOptions) validate() error {
@@ -533,6 +541,14 @@ func (f attachPartitionFlow) resolve(ctx context.Context) (attachResolved, error
 		if !found || (r.table.relkind != "r" && r.table.relkind != "p") {
 			return fmt.Errorf("%w: %s is of kind %q, and the online attach takes a plain or partitioned table", ErrAttachPartitionTable, spelled, r.table.relkind)
 		}
+		// The online create's table may have been replaced by a partitioned
+		// one since its create step read it; refuse it here, before any
+		// prepare step adds a proof, key, index, or foreign key to it.
+		if f.create {
+			if err := refusePartitionedTable(r.table); err != nil {
+				return err
+			}
+		}
 		if err := requireAttachColumns(ctx, tx, parent.oid, r.table); err != nil {
 			return err
 		}
@@ -667,16 +683,17 @@ func (f attachPartitionFlow) prepare(ctx context.Context, parentOID uint32, m at
 	if err := f.refusePrepare(ctx, m, table, target); err != nil {
 		return err
 	}
-	if f.attach.Bound.Default {
-		stale, err := dropOtherBoundProofs(ctx, f.pool, target.bound, f.opts.HolderWait, f.tracker)
-		for _, name := range stale {
-			f.record(AttachPartitionStepBoundProof, name, attachPartitionStepDropped)
-		}
-		if err != nil {
-			return err
-		}
+	stale, err := dropOtherBoundProofs(ctx, f.pool, target.bound, f.opts.HolderWait, f.tracker, everyBoundProof)
+	for _, name := range stale {
+		f.record(AttachPartitionStepBoundProof, name, attachPartitionStepDropped)
+	}
+	if err != nil {
+		return err
 	}
 	proof, err := ensureAttachProof(ctx, f.pool, target.bound, f.opts.Validate, f.opts.HolderWait, f.tracker, f.started)
+	if violation, ok := errors.AsType[*AttachProofViolationError](err); ok && f.attach.Bound.Default {
+		violation.DefaultBound = true
+	}
 	if err != nil {
 		return err
 	}

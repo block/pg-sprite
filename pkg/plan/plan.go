@@ -144,7 +144,17 @@ import (
 // online-idiom, since PostgreSQL has no concurrent drop for that index.
 // Version 57 added the create-sequence kind and the report-level sequence
 // field, which a diff plan for a desired sequence file carries.
-const FormatVersion = 57
+// Version 58 added the report-level comments_removed field, which a
+// migrate --dry-run plan carries when the submitted statement's comments
+// were removed before it was planned, and which the fingerprint does not
+// cover. Version 59 added the create-partition kind, which a diff plan for
+// a desired partitions file carries for each declared partition the parent
+// lacks, with the online-create-partition execution, and the
+// partition-undeclared and partition-bound-differs advisory kinds with the
+// advisory-level partition, bound, and desired_bound fields. Version 60
+// added the create-extension kind and the report-level extension field,
+// which a diff plan for a desired extension file carries.
+const FormatVersion = 60
 
 // Source identifies which front door derived the plan.
 type Source string
@@ -446,6 +456,11 @@ type Report struct {
 	// TYPE ... ADD VALUE, which name the type themselves, so it is not part
 	// of the fingerprint.
 	Type string `json:"type,omitempty"`
+	// Extension is the target extension of a diff-source plan for a
+	// desired extension file; empty for every other plan. Its one
+	// statement names the extension itself, so it is not part of the
+	// fingerprint.
+	Extension string `json:"extension,omitempty"`
 	// Sequence is the target sequence of a diff-source plan for a desired
 	// sequence file; empty for every other plan. Its one statement names
 	// the sequence itself, so it is not part of the fingerprint.
@@ -492,6 +507,15 @@ type Report struct {
 	// fingerprint covers them: the same SQL resolved against other schemas
 	// can bind other types and functions. Empty when the file named none.
 	ExtensionSchemas []string `json:"extension_schemas,omitempty"`
+	// CommentsRemoved is true on an alter-source plan whose submitted
+	// statement's comments were removed before it was planned
+	// (statement.ParseOneRemovingComments), so the plan is the uncommented
+	// statement's. Statement SQL is the deparser's rendering, which carries
+	// no comment either way, so the fingerprint is the uncommented
+	// statement's too: explanatory, so excluded from the fingerprint. A
+	// diff-source plan never carries it, since a desired file with a
+	// comment is refused (statement.ErrCommentLoss).
+	CommentsRemoved bool `json:"comments_removed,omitempty"`
 	// Statements is the ordered plan; empty means there is nothing to do.
 	Statements []Statement `json:"statements"`
 	// Advisories are the typed observations the diff made about the live
