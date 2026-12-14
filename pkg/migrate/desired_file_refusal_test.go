@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/block/pg-sprite/pkg/executor"
+	"github.com/block/pg-sprite/pkg/preflight"
 	"github.com/block/pg-sprite/pkg/schemadiff"
 	"github.com/block/pg-sprite/pkg/statement"
 	"github.com/block/pg-sprite/pkg/verdict"
@@ -186,6 +188,59 @@ func TestDesiredFileRefusalLeavesInputErrorsAlone(t *testing.T) {
 		require.Error(t, err)
 		_, ok := DesiredFileRefusal(err, "")
 		assert.False(t, ok, "%q is not a refusal: %v", sql, err)
+	}
+}
+
+// executor.IsDesiredFileRefusal, which a consumer that does not import this
+// package calls, answers every desired refusal and every error beside one
+// as the registry classifies it: a sentinel, a statement kind, or a diff
+// cause the registry classifies and the predicate turns down, or the other
+// way round, fails here. The registry is asked without DesiredFileRefusal's
+// own gate on the predicate, so the comparison is not circular.
+func TestIsDesiredFileRefusalAgreesWithTheRegistry(t *testing.T) {
+	var errs []error
+	for _, sentinel := range executor.DesiredFileSentinels() {
+		errs = append(errs, fmt.Errorf("statement 2: %w", sentinel))
+	}
+	for _, kind := range statement.Kinds() {
+		errs = append(errs, fmt.Errorf("statement 2: %w", &statement.DisallowedStatementError{SQL: "-", Kind: kind}))
+	}
+	for _, sentinel := range executor.DesiredShapeSentinels() {
+		errs = append(errs, fmt.Errorf("plan: %w", sentinel))
+	}
+	for _, cause := range append(schemadiff.UnsupportedCauses(), "not-a-cause") {
+		errs = append(errs, fmt.Errorf("plan: %w", &schemadiff.UnsupportedChangeError{Cause: cause}))
+	}
+	errs = append(errs,
+		&statement.SecondTableError{SQL: "-"},
+		&statement.SecondTableError{SQL: "-", Partition: true},
+		&statement.EnumTypeFileError{SQL: "-"},
+		&statement.SequenceFileError{SQL: "-"},
+		fmt.Errorf("plan: %w", preflight.ErrSchemaNotFound),
+		fmt.Errorf("plan: %w", schemadiff.ErrUnsupportedChange),
+		fmt.Errorf("plan: %w", schemadiff.ErrReferencedTableNotFound),
+		fmt.Errorf("statement 1: %w", statement.ErrForeignKeyIntoSystemSchema),
+		fmt.Errorf("statement 1: %w", statement.ErrQualifiedName),
+		fmt.Errorf("%w: %w", executor.ErrRowSecurityRefused, executor.ErrPolicyRecursion),
+		&statement.RefusedStatementsError{},
+		&statement.RefusedStatementsError{Refusals: []statement.Refusal{
+			{Statement: 1, Err: &statement.SecondTableError{SQL: "-"}},
+			{Statement: 2, Err: &statement.DisallowedStatementError{SQL: "-", Kind: statement.KindCatalogWork}},
+		}},
+		&statement.RefusedStatementsError{Refusals: []statement.Refusal{
+			{Statement: 1, Err: statement.ErrQualifiedName},
+			{Statement: 2, Err: &statement.SecondTableError{SQL: "-"}},
+		}},
+	)
+	for _, err := range errs {
+		decisive := decisiveDesiredRefusal(err)
+		_, classified := desiredFileRefusal(decisive)
+		if !classified {
+			_, classified = desiredPlanRefusal(decisive)
+		}
+		assert.Equal(t, classified, executor.IsDesiredFileRefusal(err), "%v", err)
+		_, ok := DesiredFileRefusal(err, "-")
+		assert.Equal(t, classified, ok, "%v", err)
 	}
 }
 

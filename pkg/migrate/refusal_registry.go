@@ -318,38 +318,17 @@ func partitionedKeyRefusal(err error) (verdict.Refusal, bool) {
 	return verdict.Environmental(verdict.ReasonUnsupportedStatement), true
 }
 
-// desiredShapeSentinels is the closed set of desired-file shapes the
-// planner refuses while it builds the desired table on the scratch
-// schema: a CREATE TABLE that names a live parent, refused before the
-// build runs; one that declares a constraint twice, which the build shows
-// the server kept only once; an expression whose printed text never
-// settles; a TABLESPACE on an index the partitioned index build would
-// create, which that build does not honor; a statement of the file the
-// server rejects as written; and a foreign key into a schema the request
-// does not let the plan reach. RunDesired maps them to a refusal, since
-// nothing was planned or executed.
-func desiredShapeSentinels() []error {
-	return []error{
-		schemadiff.ErrDesiredPartitionOf,
-		schemadiff.ErrDesiredInherits,
-		schemadiff.ErrDesiredConstraintMerged,
-		schemadiff.ErrExpressionUnsettled,
-		schemadiff.ErrDesiredStatementRejected,
-		schemadiff.ErrForeignKeySchemaNotAllowed,
-		schemadiff.ErrNonExtensionObject,
-		executor.ErrPartitionedIndexTablespace,
-	}
-}
-
-// desiredShapeRefusal classifies a desired-file shape refusal. A constraint
-// declared twice and a statement the server rejects are mistakes in the
-// file, a foreign key into a schema the request does not allow is the
-// caller's decision, and an application's own object in a schema the request
-// lists as an extension schema is fixed by moving the object or by not
-// listing the schema, so they are by design; a live parent is a capability
-// boundary. ok is false for an error outside desiredShapeSentinels().
+// desiredShapeRefusal classifies a desired-file shape refusal, one of
+// executor.DesiredShapeSentinels(), which RunDesired maps to a refusal since
+// nothing was planned or executed. A constraint declared twice and a
+// statement the server rejects are mistakes in the file, a foreign key into
+// a schema the request does not allow is the caller's decision, and an
+// application's own object in a schema the request lists as an extension
+// schema is fixed by moving the object or by not listing the schema, so they
+// are by design; a live parent is a capability boundary. ok is false for an
+// error outside executor.DesiredShapeSentinels().
 func desiredShapeRefusal(err error) (verdict.Refusal, bool) {
-	if !isInSentinelSet(err, desiredShapeSentinels()) {
+	if !isInSentinelSet(err, executor.DesiredShapeSentinels()) {
 		return verdict.Refusal{}, false
 	}
 	if errors.Is(err, schemadiff.ErrDesiredConstraintMerged) || errors.Is(err, schemadiff.ErrDesiredStatementRejected) ||
@@ -359,35 +338,20 @@ func desiredShapeRefusal(err error) (verdict.Refusal, bool) {
 	return verdict.CapabilityBoundary(verdict.ReasonUnsupportedStatement), true
 }
 
-// desiredFileSentinels is the closed set of whole-file refusals
-// statement.ParseDesiredFile returns for a file the declarative front door
-// does not admit, before anything is planned. desiredFileRefusal walks this
-// set for membership before it classifies.
-func desiredFileSentinels() []error {
-	return []error{
-		statement.ErrMultipleCreateTables,
-		statement.ErrDesiredPartitions,
-		statement.ErrDisallowedStatement,
-		statement.ErrEnumTypeAlone,
-		statement.ErrEnumLabel,
-		statement.ErrSequenceAlone,
-		statement.ErrSequenceOption,
-	}
-}
-
 // desiredFileRefusal classifies a whole-file refusal from the desired-file
-// parser. A statement the file may not hold is classed as the imperative
-// gate classes it when the gate refuses that kind too: a data change, a
+// parser, one of executor.DesiredFileSentinels(). A statement the file may
+// not hold is classed as the imperative gate classes it when the gate
+// refuses that kind too: a data change, a
 // provisioning or catalog statement goes to its owner, and an unnamed
 // statement is a capability boundary. A statement the gate admits (a
 // change such as ALTER TABLE or DROP INDEX) is refused by design here, since
 // a desired file declares state and the imperative door runs changes.
 // Partitions are a capability boundary, as a desired PARTITION OF is; a
 // second unrelated table is refused by design, since the model is one table
-// per file. ok is false for an error outside desiredFileSentinels(), and for
-// a disallowed statement that does not carry its kind.
+// per file. ok is false for an error outside executor.DesiredFileSentinels(),
+// and for a disallowed statement that does not carry its kind.
 func desiredFileRefusal(err error) (verdict.Refusal, bool) {
-	if !isInSentinelSet(err, desiredFileSentinels()) {
+	if !isInSentinelSet(err, executor.DesiredFileSentinels()) {
 		return verdict.Refusal{}, false
 	}
 	switch {
@@ -434,8 +398,12 @@ func desiredStatementRefusal(kind statement.Kind) (verdict.Refusal, bool) {
 // refusal that names its statement, or a statement the server rejected on the
 // scratch schema, reports that one instead. ok is false
 // for every other error, including a syntax error, which is an input error
-// and not a refusal.
+// and not a refusal; ok is never true where [executor.IsDesiredFileRefusal]
+// is false.
 func DesiredFileRefusal(err error, sql string) (verdict.Verdict, bool) {
+	if !executor.IsDesiredFileRefusal(err) {
+		return verdict.Verdict{}, false
+	}
 	original := err
 	refusedStatements := desiredRefusedStatements(err)
 	err = decisiveDesiredRefusal(err)
@@ -538,9 +506,11 @@ func decisiveDesiredRefusal(err error) error {
 
 // desiredRefusalRank orders one statement's refusal by how much of the file's
 // verdict it decides, lowest first, in the order desiredFileRefusal tests
-// the sentinels.
+// the sentinels. A refusal that is not a refusal verdict, such as a
+// qualified table name, is an input error the author must see as one, so it
+// ranks first.
 func desiredRefusalRank(refusal statement.Refusal) int {
-	if !isDesiredRefusal(refusal) {
+	if !executor.IsDesiredFileRefusal(refusal) {
 		return -1
 	}
 	switch {
@@ -557,17 +527,6 @@ func desiredRefusalRank(refusal statement.Refusal) int {
 	default:
 		return 3
 	}
-}
-
-// isDesiredRefusal reports whether one statement's refusal classifies as a
-// refusal verdict. One that does not, such as a qualified table name, is an
-// input error the author must see as one.
-func isDesiredRefusal(refusal statement.Refusal) bool {
-	if _, ok := desiredFileRefusal(refusal); ok {
-		return true
-	}
-	_, ok := desiredPlanRefusal(refusal)
-	return ok
 }
 
 // createAdmissionSentinels is the closed set of the create path's static
