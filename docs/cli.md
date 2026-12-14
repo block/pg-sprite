@@ -645,19 +645,41 @@ summary:
   2 files: 0 with changes, 2 with no changes, 0 refused, 0 errors
 ```
 
-- `diff` takes every `*.sql` file under the directory, in subdirectories too,
-  and prints each file's section, headed by its absolute path, in the format
-  a single-file `diff` prints for it (text, `--sql`, or `--json`), then a
-  summary line.
-- Files run in load order: enum type files first, then table files, each kind
-  in path order. A file pg-sprite does not admit as a desired file, such as a
-  seed file of `INSERT`s, has kind `unsupported`, comes last, and has its
-  refusal as its section; the other files are still diffed.
+- `diff` takes every file under the directory, in subdirectories too, whose
+  name ends in `.sql` (lowercase), and prints each file's section, headed by
+  its absolute path, in the format a single-file `diff` prints for it (text,
+  `--sql`, or `--json`), then a summary line. It leaves out every file and
+  directory whose name starts with a dot, such as `.git`. It follows a
+  symbolic link to a file, wherever the link points, and does not follow one
+  to a directory.
+- Each file is checked against the live schema on its own, exactly as a
+  single-file `diff` of it would be. A file that names a type or table only
+  another file of the directory declares, such as a foreign key into a table
+  the database does not have yet, fails or is refused as it would alone.
+- Two files that declare one object, such as a copied `orders.sql` left in
+  two folders, fail the run before it connects, with an error naming every
+  such file. A table and a sequence of one name count as one object, as they
+  do in PostgreSQL.
+- Files run in load order: enum type files first, then sequence files, then
+  table files, each kind in path order. A file pg-sprite does not admit as a
+  desired file, such as a seed file of `INSERT`s, has kind `unsupported`,
+  comes last, and has its refusal as its section; the other files are still
+  diffed.
+- The run reports the files it finds. A table that is live but declared by
+  no file, such as one whose file was deleted, is not mentioned; which
+  tables a schema keeps is the schema owner's to decide
+  ([Deliberately operator-owned](capabilities.md#deliberately-operator-owned)).
 - `--exclude GLOB` leaves out each file or directory whose path relative to
   the directory matches the glob (`path.Match` syntax, `/`-separated), so
-  `--exclude seeds` leaves out everything under `schema/seeds`. Repeat it or
+  `--exclude seeds` leaves out everything under `schema/seeds`. A pattern
+  matches the whole relative path, and `*` does not cross `/`: `seeds/` and
+  `*/legacy.sql` for `tables/public/legacy.sql` match nothing. A pattern
+  that matches nothing fails the run before it connects. Repeat it or
   comma-separate for several. Without it, pass the subdirectory you want
   checked, such as `--desired schema/tables`.
+- `--foreign-key-schema` applies to the table files; the enum type and
+  sequence files beside them, which declare no foreign key, are diffed
+  without it.
 - The exit code is the worst file's: 1 when any file failed (a read or
   database error, or input that is not SQL), else 2 when any file was
   refused (a refused admission or a plan with a refused statement), else 0,
@@ -666,11 +688,19 @@ summary:
 - `--json` prints one document: `format_version` (this document's version,
   `1`), `directory`, `files` in load order, and `summary` with the counts
   `files`, `changes`, `no_changes`, `refused`, and `errors`. Each `files`
-  entry has `path`, `kind` (`enum_type`, `table`, or `unsupported`),
-  `outcome` (`changes`, `no_changes`, `refused`, or `error`), and either
-  `result`, the document `diff --json` prints for that file alone (a plan
-  report or a refusal verdict), or `error`, the message of a file that
-  failed.
+  entry has `path`, `kind` (`enum_type`, `sequence`, `table`, or
+  `unsupported`), `outcome` (`changes`, `no_changes`, `refused`, or
+  `error`), and either `result`, the document `diff --json` prints for that
+  file alone (a plan report or a refusal verdict), or `error`, the message of
+  a file that failed.
+
+Exit 0 means no file failed or was refused, not that the database matches the
+directory. To fail a CI job on drift, read the summary:
+
+```sh
+pg-sprite diff --desired schema --exclude seeds --json > diff.json
+jq -e '.summary.changes == 0' diff.json > /dev/null
+```
 
 `migrate --desired` still takes one file.
 

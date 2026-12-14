@@ -44,6 +44,9 @@ func (c *DiffCmd) runDirectory(ctx context.Context, out io.Writer) error {
 		return err
 	}
 	entries := classifyDesiredFiles(paths)
+	if err := refuseDuplicateDeclarations(entries); err != nil {
+		return err
+	}
 	pools := newRunPool(c.Config())
 	defer pools.close()
 
@@ -91,11 +94,17 @@ func (c *DiffCmd) runDirectory(ctx context.Context, out io.Writer) error {
 // diffEntry runs the single-file diff for one classified file, writing its
 // output to out: the refusal of a file no kind admits, or the plan of an
 // admitted one. changes receives whether the plan has a statement to run.
+// --foreign-key-schema applies to the table files only: an enum type or
+// sequence file declares no foreign key, and a single-file run refuses the
+// flag for one, but a directory holds both kinds under one set of flags.
 func (c *DiffCmd) diffEntry(ctx context.Context, out io.Writer, pools *runPool, entry desiredEntry, changes *bool) error {
 	fileCmd := *c
 	fileCmd.Desired = entry.path
 	fileCmd.Exclude = nil
 	fileCmd.changes = changes
+	if entry.kind != desiredKindTable {
+		fileCmd.ForeignKeySchema = nil
+	}
 	if entry.kind == desiredKindUnsupported {
 		return desiredFileRefusal(out, c.palette(out), c.JSON, c.SQL, entry.err, "")
 	}
@@ -114,17 +123,17 @@ func (c *DiffCmd) writeFileHeader(w *stickyWriter, entry desiredEntry) {
 }
 
 // writeFileError reports, in its file's section, the error a file failed
-// with, which a single-file run would have printed on stderr. The header
-// already ended in a blank line, so the entry starts without one.
+// with, which a single-file run would have printed on stderr. The message
+// stays on one line, unwrapped, so a path in it is never split from the
+// words around it and a search for the message finds it. The header already
+// ended in a blank line, so the entry starts without one.
 func (c *DiffCmd) writeFileError(w *stickyWriter, fileErr error) {
 	if c.SQL {
 		w.printf("%s\n", sqlDiagnosticComment("error: "+fileErr.Error()))
 		return
 	}
 	w.printf("%s\n", w.pal.severity("error", "error:"))
-	for _, line := range wrapWords(fileErr.Error(), dryRunTextWidth-2) {
-		w.printf("  %s\n", line)
-	}
+	w.printf("  %s\n", fileErr.Error())
 }
 
 // writeDirectorySummary closes the run: the JSON document under --json,

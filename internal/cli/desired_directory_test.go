@@ -1,10 +1,13 @@
 package cli
 
 import (
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -56,6 +59,104 @@ func TestFindDesiredFilesRecursesAndExcludes(t *testing.T) {
 	kept, err := findDesiredFiles(root, []string{"seeds", "schema.sql"})
 	require.NoError(t, err)
 	assert.Equal(t, []string{"tables/public/users.sql", "types/status.sql"}, relPaths(t, root, kept))
+}
+
+// Files and directories whose names start with a dot are left out, so a
+// .git directory or an editor's hidden copy is never diffed.
+func TestFindDesiredFilesSkipsHiddenEntries(t *testing.T) {
+	root := writeDesiredTree(t, map[string]string{
+		".git/hooks/schema.sql": "CREATE TABLE users (id int PRIMARY KEY);",
+		".users.sql":            "CREATE TABLE users (id int PRIMARY KEY);",
+		"tables/users.sql":      "CREATE TABLE users (id int PRIMARY KEY);",
+	})
+	paths, err := findDesiredFiles(root, nil)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"tables/users.sql"}, relPaths(t, root, paths))
+}
+
+// An exclude pattern must match a file or directory: a pattern matches the
+// whole relative path, so "seeds/" with its trailing slash, and "*.sql"
+// for a file below the top level, match nothing and fail the run before it
+// connects, instead of leaving the files in silently.
+func TestFindDesiredFilesRefusesAnExcludeThatMatchesNothing(t *testing.T) {
+	root := writeDesiredTree(t, map[string]string{
+		"seeds/users.sql":  "INSERT INTO users VALUES (1);",
+		"tables/users.sql": "CREATE TABLE users (id int PRIMARY KEY);",
+	})
+	_, err := findDesiredFiles(root, []string{"seeds", "seeds/"})
+	require.ErrorContains(t, err, `--exclude "seeds/" matched no file or directory`)
+	_, err = findDesiredFiles(root, []string{"seeds", "*.sql"})
+	require.ErrorContains(t, err, `--exclude "*.sql" matched no file or directory`)
+}
+
+// Two files that declare one object fail the run before it connects,
+// naming every file: each would be compared with the live schema on its
+// own, and the run would report one answer per file. A table and a
+// sequence share PostgreSQL's relation names, so a table file and a
+// sequence file of one name clash too; an enum type has names of its own,
+// so an enum type named like a table does not.
+func TestDiffRefusesTwoFilesDeclaringOneObject(t *testing.T) {
+	root := writeDesiredTree(t, map[string]string{
+		"a/orders.sql":      "CREATE TABLE orders (id bigint PRIMARY KEY);",
+		"b/orders.sql":      "CREATE TABLE orders (id bigint PRIMARY KEY, note text);",
+		"types/orders.sql":  "CREATE TYPE orders AS ENUM ('new');",
+		"sequences/ids.sql": "CREATE SEQUENCE ids;",
+		"tables/ids.sql":    "CREATE TABLE ids (id bigint PRIMARY KEY);",
+	})
+	c := &DiffCmd{Desired: root}
+	err := c.run(t.Context(), io.Discard)
+	require.ErrorContains(t, err, "ids is declared by "+filepath.Join(root, "sequences", "ids.sql")+", "+filepath.Join(root, "tables", "ids.sql"))
+	require.ErrorContains(t, err, "orders is declared by "+filepath.Join(root, "a", "orders.sql")+", "+filepath.Join(root, "b", "orders.sql"))
+	assert.NotContains(t, err.Error(), filepath.Join(root, "types", "orders.sql"))
+}
+
+// Files of one kind run in full-path order, not the walk's: the walk
+// visits a/ before a.sql, while the path a.sql sorts before a/orders.sql.
+func TestClassifyDesiredFilesOrdersByFullPath(t *testing.T) {
+	root := writeDesiredTree(t, map[string]string{
+		"a/orders.sql": "CREATE TABLE orders (id int PRIMARY KEY);",
+		"a.sql":        "CREATE TABLE users (id int PRIMARY KEY);",
+	})
+	paths, err := findDesiredFiles(root, nil)
+	require.NoError(t, err)
+	require.Equal(t, []string{"a/orders.sql", "a.sql"}, relPaths(t, root, paths), "the walk's own order")
+
+	var order []string
+	for _, e := range classifyDesiredFiles(paths) {
+		order = append(order, e.path)
+	}
+	assert.Equal(t, []string{"a.sql", "a/orders.sql"}, relPaths(t, root, order))
+}
+
+// A file's error is printed on one line, however long the path in it, so
+// the path is never split from the words around it.
+func TestWriteFileErrorKeepsTheMessageOnOneLine(t *testing.T) {
+	var out strings.Builder
+	w := &stickyWriter{out: &out}
+	msg := "read desired schema: open /a/very/long/path/to/a/desired/directory/tables/public/customers.sql: permission denied"
+	(&DiffCmd{}).writeFileError(w, errors.New(msg))
+	require.NoError(t, w.err)
+	assert.Equal(t, "error:\n  "+msg+"\n", out.String())
+}
+
+// A pool that cannot be opened stops the run at the first file that needs
+// it, rather than failing every file the same way, and no summary is
+// printed for a run that did not finish.
+func TestDiffDesiredDirectoryStopsWhenThePoolCannotOpen(t *testing.T) {
+	root := writeDesiredTree(t, map[string]string{
+		"customers.sql": "CREATE TABLE customers (id bigint PRIMARY KEY);",
+		"orders.sql":    "CREATE TABLE orders (id bigint PRIMARY KEY);",
+	})
+	c := &DiffCmd{
+		DBFlags: DBFlags{URL: "postgres://pgsprite@127.0.0.1:1/none?connect_timeout=1", LockTimeout: 3 * time.Second, StatementTimeout: 30 * time.Second},
+		Desired: root,
+		JSON:    true,
+	}
+	var out strings.Builder
+	err := c.run(t.Context(), &out)
+	require.Error(t, err)
+	assert.NotContains(t, err.Error(), "desired files failed", "the run stops before it tallies")
+	assert.Empty(t, out.String())
 }
 
 // A directory with no .sql file left to diff is an error, so a mistyped

@@ -9,6 +9,7 @@ import (
 	"path"
 	"path/filepath"
 	"slices"
+	"strings"
 
 	"github.com/block/pg-sprite/pkg/statement"
 	"github.com/block/pg-sprite/pkg/verdict"
@@ -27,6 +28,8 @@ type desiredKind string
 const (
 	// desiredKindEnumType is a file that declares one enum type.
 	desiredKindEnumType desiredKind = "enum_type"
+	// desiredKindSequence is a file that declares one standalone sequence.
+	desiredKindSequence desiredKind = "sequence"
 	// desiredKindTable is a file that declares one table, its indexes, and
 	// optionally its row security.
 	desiredKindTable desiredKind = "table"
@@ -43,12 +46,14 @@ type desiredKindRule struct {
 }
 
 // desiredLoadOrder lists the desired-file kinds in the order a directory
-// run processes them: types, sequences, tables, partitions, so a file is
-// planned after the files that declare what it names. A new kind is one
-// rule here, in its load position.
+// run reports them: types, sequences, then tables, the order an apply
+// would need them in. Each file is still planned against the live schema
+// alone, so the order does not let a file name what only another file of
+// the run declares. A new kind is one rule here, in its load position.
 func desiredLoadOrder() []desiredKindRule {
 	return []desiredKindRule{
 		{kind: desiredKindEnumType, admits: declaresEnumType},
+		{kind: desiredKindSequence, admits: declaresSequence},
 		{kind: desiredKindTable, admits: declaresTable},
 	}
 }
@@ -56,6 +61,12 @@ func desiredLoadOrder() []desiredKindRule {
 // declaresEnumType reports whether f was admitted as an enum type file.
 func declaresEnumType(f statement.DesiredFile) bool {
 	_, ok := f.EnumType()
+	return ok
+}
+
+// declaresSequence reports whether f was admitted as a sequence file.
+func declaresSequence(f statement.DesiredFile) bool {
+	_, ok := f.Sequence()
 	return ok
 }
 
@@ -116,16 +127,78 @@ func classifyDesiredFile(p string, rules []desiredKindRule) desiredEntry {
 			return desiredEntry{path: p, kind: rule.kind, rank: rank, file: file}
 		}
 	}
-	unsupported.err = fmt.Errorf("desired schema %s was admitted as a kind a directory run has no load position for", p)
+	unsupported.err = fmt.Errorf("desired schema %s was admitted as a %s file, a kind a directory run has no load position for",
+		p, file.Statements()[0].Kind())
 	return unsupported
 }
 
-// findDesiredFiles walks root and returns the path of every *.sql file
-// under it, recursively, leaving out each file or directory whose path
-// relative to root matches an exclude pattern. A directory run with nothing
-// to check is an error, not a clean pass.
+// declaredObject is the object an admitted desired file declares, keyed as
+// PostgreSQL keys names in --schema: tables and sequences share the
+// relation namespace, and an enum type has a name of its own.
+type declaredObject struct {
+	namespace string
+	name      string
+}
+
+// declares returns the object entry's file declares, and false for a file
+// no kind admits.
+func (e desiredEntry) declares() (declaredObject, bool) {
+	switch e.kind {
+	case desiredKindEnumType:
+		enumType, _ := e.file.EnumType()
+		return declaredObject{namespace: "type", name: enumType.Name()}, true
+	case desiredKindSequence:
+		sequence, _ := e.file.Sequence()
+		return declaredObject{namespace: "relation", name: sequence.Name()}, true
+	case desiredKindTable:
+		return declaredObject{namespace: "relation", name: e.file.Table()}, true
+	default:
+		return declaredObject{}, false
+	}
+}
+
+// refuseDuplicateDeclarations fails a directory run in which two files
+// declare one object. Each file is compared with the live schema on its
+// own, so the run would report one answer per file for that object, and
+// which file states the desired state is the author's to settle. The error
+// names every file of every such object.
+func refuseDuplicateDeclarations(entries []desiredEntry) error {
+	paths := map[declaredObject][]string{}
+	var order []declaredObject
+	for _, e := range entries {
+		obj, ok := e.declares()
+		if !ok {
+			continue
+		}
+		if len(paths[obj]) == 0 {
+			order = append(order, obj)
+		}
+		paths[obj] = append(paths[obj], e.path)
+	}
+	var clashes []string
+	for _, obj := range order {
+		if len(paths[obj]) > 1 {
+			clashes = append(clashes, fmt.Sprintf("%s is declared by %s", obj.name, strings.Join(paths[obj], ", ")))
+		}
+	}
+	if len(clashes) == 0 {
+		return nil
+	}
+	return fmt.Errorf("a desired directory declares each object in one file, and %s; keep one file per object, "+
+		"or --exclude the others", strings.Join(clashes, "; "))
+}
+
+// findDesiredFiles walks root and returns the path of every file under it,
+// recursively, whose name ends in .sql, in lowercase. It leaves out each
+// file or directory whose name starts with a dot, such as .git, and each
+// whose path relative to root matches an exclude pattern. The walk follows
+// a symbolic link to a file, wherever it points, and does not follow one to
+// a directory. A directory run with nothing to check is an error, not a
+// clean pass, and so is an exclude pattern that matches nothing, which is a
+// typo or a pattern a rename left stale.
 func findDesiredFiles(root string, exclude []string) ([]string, error) {
 	var paths []string
+	matched := make([]bool, len(exclude))
 	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
@@ -137,7 +210,7 @@ func findDesiredFiles(root string, exclude []string) ([]string, error) {
 		if err != nil {
 			return err
 		}
-		if excluded(exclude, filepath.ToSlash(rel)) {
+		if strings.HasPrefix(d.Name(), ".") || excluded(exclude, filepath.ToSlash(rel), matched) {
 			if d.IsDir() {
 				return filepath.SkipDir
 			}
@@ -152,6 +225,12 @@ func findDesiredFiles(root string, exclude []string) ([]string, error) {
 	if err != nil {
 		return nil, fmt.Errorf("read desired directory %s: %w", root, err)
 	}
+	for i, pattern := range exclude {
+		if !matched[i] {
+			return nil, fmt.Errorf("--exclude %q matched no file or directory under %s; "+
+				"a pattern matches the whole path relative to the directory, and * does not cross /", pattern, root)
+		}
+	}
 	if len(paths) == 0 {
 		return nil, fmt.Errorf("desired directory %s holds no .sql file to diff", root)
 	}
@@ -159,15 +238,18 @@ func findDesiredFiles(root string, exclude []string) ([]string, error) {
 }
 
 // excluded reports whether rel, a slash-separated path relative to the
-// desired directory, matches any exclude pattern. The patterns were
-// validated before the walk, so a match cannot fail.
-func excluded(patterns []string, rel string) bool {
-	for _, pattern := range patterns {
-		if matched, _ := path.Match(pattern, rel); matched {
-			return true
+// desired directory, matches any exclude pattern, and marks in matched each
+// pattern that does. The patterns were validated before the walk, so a
+// match cannot fail.
+func excluded(patterns []string, rel string, matched []bool) bool {
+	hit := false
+	for i, pattern := range patterns {
+		if ok, _ := path.Match(pattern, rel); ok {
+			matched[i] = true
+			hit = true
 		}
 	}
-	return false
+	return hit
 }
 
 // validateExcludes rejects an --exclude pattern that is not valid
