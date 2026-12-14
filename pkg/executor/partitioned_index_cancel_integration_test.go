@@ -66,11 +66,11 @@ func holdSnapshot(t *testing.T, f partitionedFixture, query string) func() {
 	return release
 }
 
-// stopWhen starts the build of stmt on pt150 through pool, waits until
+// stopWhen starts the build of stmt on table through pool, waits until
 // ready reports true, cancels the caller's context, runs afterCancel, and
 // returns how long the build took to return after the cancel, and its
 // error.
-func stopWhen(t *testing.T, f partitionedFixture, pool *pgxpool.Pool, stmt string, ready func() bool, afterCancel func()) (time.Duration, error) {
+func stopWhen(t *testing.T, f partitionedFixture, pool *pgxpool.Pool, table, stmt string, ready func() bool, afterCancel func()) (time.Duration, error) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(t.Context())
 	t.Cleanup(cancel)
@@ -81,7 +81,7 @@ func stopWhen(t *testing.T, f partitionedFixture, pool *pgxpool.Pool, stmt strin
 	)
 	wg.Go(func() {
 		defer close(done)
-		_, buildErr = executor.BuildPartitionedIndex(ctx, f.cfg, pool, mustPreflight(t, pool, f.schema, "pt150"), stmt, buildBudget)
+		_, buildErr = executor.BuildPartitionedIndex(ctx, f.cfg, pool, mustPreflight(t, pool, f.schema, table), stmt, buildBudget)
 	})
 	require.Eventually(t, func() bool {
 		select {
@@ -109,7 +109,7 @@ func stopWhen(t *testing.T, f partitionedFixture, pool *pgxpool.Pool, stmt strin
 func cancelMidBuild(t *testing.T, f partitionedFixture, pool *pgxpool.Pool, partition string) (time.Duration, error) {
 	t.Helper()
 	partitionOID := f.tableOID(t, partition)
-	return stopWhen(t, f, pool, pt150UniqueIndex(f.schema), func() bool {
+	return stopWhen(t, f, pool, "pt150", pt150UniqueIndex(f.schema), func() bool {
 		var waiting bool
 		require.NoError(t, f.pool.QueryRow(t.Context(), `
 			SELECT EXISTS (SELECT 1 FROM pg_stat_progress_create_index
@@ -246,7 +246,7 @@ func TestBuildPartitionedIndexFinishesItsDataFaultUnwindWhenCancelled(t *testing
 		require.NoError(t, err)
 		apOID := f.tableOID(t, "pt150_ap")
 
-		elapsed, err := stopWhen(t, f, slowLocks, pt150UniqueIndex(f.schema), func() bool {
+		elapsed, err := stopWhen(t, f, slowLocks, "pt150", pt150UniqueIndex(f.schema), func() bool {
 			var waiting bool
 			require.NoError(t, f.pool.QueryRow(t.Context(), `
 				SELECT EXISTS (SELECT 1 FROM pg_locks

@@ -717,9 +717,9 @@ func OutcomeCode(err error) Code {
 		}
 		return OutcomeCode(stepErr.Err)
 	}
-	// A partitioned build its caller stopped carries the interrupted step's
-	// error, often a leaf's *InvalidIndexError that a rerun recovers; the
-	// caller's stop is what the code names.
+	// A partitioned build stopped by its caller or from outside carries the
+	// interrupted step's error, often a leaf's *InvalidIndexError that a
+	// rerun recovers; the stop is what the code names.
 	if cancelErr, ok := errors.AsType[*PartitionedIndexCancelError](err); ok {
 		return cancelErr.Code()
 	}

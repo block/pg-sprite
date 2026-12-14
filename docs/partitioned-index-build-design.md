@@ -253,54 +253,77 @@ cancel the unwind keeps the bounds its own statements carry. The online
 attach, which runs the build as one step under its own lock, still unwinds
 on that step's context and has no cancel cleanup.
 
-### A unique build its caller stops
+### A stopped unique build
 
-A caller that stops the build mid-build (its context is cancelled or passes
-its deadline) keeps the build resumable, so the leaf partitions' indexes stay
+A build stopped mid-build stays resumable, so the leaf partitions' indexes stay
 for the rerun: a leaf whose build the stop interrupted holds an invalid index
-under the derived name, which the rerun recovers as debris. A unique build's
-`ON ONLY` indexes are different. They build nothing a rerun needs, and while
-one stands invalid PostgreSQL still clones it, valid and unique, onto every
-partition created or attached later, the hazard the data-fault unwind exists
-for. So after a caller's stop a unique build removes each `ON ONLY` index **this
-run created** that **no partition index is attached to**: the parent's, and
-each sub-partitioned partition's the walk was inside and had not attached.
+under the derived name, which the rerun recovers as debris. Two stops count:
+the caller's, whose context is cancelled or passes its deadline, and a
+partition's concurrent build cancelled from outside while the caller still
+waits (`progress.Tracker.CancelBuild`, or an operator's `pg_cancel_backend`).
+A unique build's `ON ONLY` indexes are different from the leaves'. They build
+nothing a rerun needs, and while one stands invalid PostgreSQL still clones it,
+valid and unique, onto every partition created or attached later, the hazard
+the data-fault unwind exists for. So after either stop a unique build removes
+each of **its own** `ON ONLY` indexes that **no partition index is attached
+to**: the parent's, whether this run created it or resumed one an earlier run
+created, and each sub-partitioned partition's the walk was inside and had not
+attached. This section is the full statement of that cleanup; the other
+documents that mention it link here.
 
 - **Proof and drop are the data-fault unwind's.** One transaction locks the
   tree `ACCESS EXCLUSIVE`, each wait bounded by `lock_timeout` (LK-2), proves
   each index by OID (name, table, definition, a partitioned index, invalid,
   attached to nothing, backing no constraint), drops it, and reads back that
   its OID is gone; what is gone is then read back by OID outside the
-  transaction. A root with any index attached under it is left, since dropping
-  it would drop partition indexes the rerun resumes from, and the other roots
-  are still dropped. An index an earlier run created, a leaf's index, and an
-  index the proof refuses are never dropped.
+  transaction. A root with any index attached under it is **kept**, since
+  dropping it would drop partition indexes the rerun resumes from, and the
+  other roots are still dropped. A leaf's index and an index the proof refuses
+  are never dropped. An index whose creating `COMMIT` returned an unknown
+  outcome is proven like any other; one the catalog no longer holds is left
+  out, since a create that never committed made nothing.
+- **Kept is a trade, and the cost of undoing it is named.** A stop after the
+  first partition's index is attached keeps the parent's index, so on a table
+  with many partitions it usually is kept: hours of built partition indexes are
+  worth more than removing the hazard at once, and the rerun ends it. Until
+  then every partition created under the table gets a valid copy of it. The
+  error and the verdict name the `DROP INDEX` that backs out instead, and say
+  that it drops every partition index attached under the parent's with it.
 - **Bounded.** The cleanup runs on a context detached from the caller's
-  cancellation (`context.WithoutCancel`), ended if the table lock is lost, and
-  capped at `sessionCleanupTimeout` (5 s) for the whole cleanup however many
-  partitions there are, counted from the later of the caller's stop and the
-  cleanup's start. The cap is longer than `dbconn.DefaultLockTimeout`, so
-  under the default budgets one drop can wait out its whole `lock_timeout` and
-  still be reported. A stopped build therefore returns at most
-  2 × `sessionCleanupTimeout` (10 s) later than it did before: the cap, then
-  the detached, bounded rollback of the one transaction the cap can
-  interrupt.
-- **Reported, never masking the cancel.** The build returns
-  `*PartitionedIndexCancelError`, which matches the step's error and the
-  caller's cause (`context.Canceled`, `context.DeadlineExceeded`, or the
-  caller's own), and is coded `cancelled-by-caller` (an invariant violation or
-  an unknown `COMMIT` keeps its own code). `Removed` lists what the cleanup
-  dropped and `Remaining` what this run created that is still there, each
-  named in the error with the `DROP INDEX` that removes it; `Unwind` says why,
+  cancellation (`context.WithoutCancel`) and ended if the table lock is lost.
+  After a caller's stop it is capped at `sessionCleanupTimeout` (5 s) for the
+  whole cleanup however many partitions there are, counted from the later of
+  the stop and the cleanup's start. The cap is longer than
+  `dbconn.DefaultLockTimeout`, so under the default budgets one drop can wait
+  out its whole `lock_timeout` and still be reported. A build its caller stops
+  therefore returns at most 2 × `sessionCleanupTimeout` (10 s) later than it
+  did before: the cap, then the detached, bounded rollback of the one
+  transaction the cap can interrupt. After a stop from outside the caller is
+  still waiting, and the cleanup keeps the bounds its own statements carry.
+  Either way it takes the tree's `ACCESS EXCLUSIVE` lock for its transaction,
+  queued behind the table's readers and holding back new queries for up to
+  `lock_timeout`; there is no stop without it, since a stop without it would
+  leave the hazard in place.
+- **Reported, never masking the stop.** The build returns
+  `*PartitionedIndexCancelError`. It matches the step's error and, after a
+  caller's stop, the caller's cause (`context.Canceled`,
+  `context.DeadlineExceeded`, or the caller's own), coded
+  `cancelled-by-caller`; after a stop from outside its `Cause` is nil and it is
+  coded `cancelled-externally`. An invariant violation or an unknown `COMMIT`
+  keeps its own code. `Removed` lists what the cleanup dropped, `Kept` what it
+  left because partition indexes are attached under it, and `Remaining` what
+  it could not prove, lock, or reach within the cap, each named in the error
+  with the `DROP INDEX` that removes it; `Unwind` says why an index remains,
   and it is not unwrapped, so a spent cap never reads as the caller's
-  deadline. Every caller stop of a partitioned build is wrapped this way,
-  unique or not.
+  deadline. `migrate.Run`'s failed verdict carries the same three lists in
+  `partitioned_index_cancel`. Every such stop of a partitioned build is wrapped
+  this way, unique or not.
 - **Unique only.** A build that is not unique drops nothing after a stop: its
   invalid parent index enforces nothing on the partitions created later, and
   the drop would take the tree's `ACCESS EXCLUSIVE` lock for no safety gain.
 - **Resume.** With the parent's index removed, the rerun creates it again,
-  recovers the stopped leaf's debris, and builds every partition; with it left
-  in place, the rerun resumes from it.
+  recovers the stopped leaf's debris, and builds every partition; with it kept,
+  the rerun resumes from it.
 
 ### Rolling back an unfinished build
 

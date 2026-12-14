@@ -204,8 +204,9 @@ func partitionedIndexFailureVerdict(st statement.Statement, err error) verdict.V
 		v.Detail = partitionedIndexDataFaultDetail(v.Table, fault)
 		return v
 	}
-	if detail, cancelled := partitionedIndexCancelDetail(v.Table, err); cancelled {
-		v.Detail = detail
+	if cancelled, ok := partitionedIndexCancel(err); ok {
+		v.PartitionedIndexCancel = partitionedIndexCancelField(cancelled)
+		v.Detail = partitionedIndexCancelDetail(v.Table, cancelled)
 		return v
 	}
 	if executor.Code(v.Code).Permanent() {
@@ -284,31 +285,61 @@ func partitionedIndexDataFaultDetail(table string, fault *verdict.PartitionedInd
 		rowsViolateIndex("the rows of partition "+fault.Partition, fault.Index), partitionedBuildStoppedLeaves(table), fault.Index, fault.Partition)
 }
 
-// partitionedIndexCancelDetail says what a partitioned index build its
-// caller stopped removed and left, for the failed verdict's detail. A stop
-// is resumable: the partition indexes stay, and running the same statement
-// again recovers a failed partition build's leftover and resumes. A unique
-// build removes the ON ONLY indexes it created that nothing is attached to;
-// the detail names them, and each that remains with the DROP INDEX that
-// removes it. It reports false for every other failure, and for a stop whose
-// code an unknown commit or an invariant violation decides, which keep their
-// own details.
-func partitionedIndexCancelDetail(table string, err error) (string, bool) {
+// partitionedIndexCancel returns the *executor.PartitionedIndexCancelError
+// of a partitioned index build stopped by its caller or from outside. It
+// reports false for every other failure, and for a stop whose code an
+// unknown commit or an invariant violation decides, which keep their own
+// details.
+func partitionedIndexCancel(err error) (*executor.PartitionedIndexCancelError, bool) {
 	cancelled, ok := errors.AsType[*executor.PartitionedIndexCancelError](err)
-	if !ok || cancelled.Code() != executor.CodeCancelledByCaller {
-		return "", false
+	if !ok {
+		return nil, false
 	}
+	switch cancelled.Code() {
+	case executor.CodeCancelledByCaller, executor.CodeCancelledExternally:
+		return cancelled, true
+	default:
+		return nil, false
+	}
+}
+
+// partitionedIndexCancelField is the verdict's typed account of what the
+// stopped build did with its ON ONLY indexes, nil when it has none to
+// report.
+func partitionedIndexCancelField(cancelled *executor.PartitionedIndexCancelError) *verdict.PartitionedIndexCancel {
+	if len(cancelled.Removed)+len(cancelled.Kept)+len(cancelled.Remaining) == 0 {
+		return nil
+	}
+	return &verdict.PartitionedIndexCancel{Removed: cancelled.Removed, Kept: cancelled.Kept, Remaining: cancelled.Remaining}
+}
+
+// partitionedIndexCancelDetail says what a stopped partitioned index build
+// removed and left, for the failed verdict's detail. A stop is resumable:
+// the partition indexes stay, and running the same statement again recovers
+// a failed partition build's leftover and resumes. A unique build removes
+// its ON ONLY indexes that nothing is attached to; the detail names them,
+// each kept with what dropping it costs, and each that remains with the
+// DROP INDEX that removes it.
+func partitionedIndexCancelDetail(table string, cancelled *executor.PartitionedIndexCancelError) string {
 	parts := []string{"the caller stopped the partitioned index build before it finished"}
+	if cancelled.Cause == nil {
+		parts = []string{"a partition's build was cancelled from outside pg-sprite, which stopped the partitioned index build before it finished"}
+	}
 	if len(cancelled.Removed) > 0 {
-		parts = append(parts, fmt.Sprintf("it removed %s, which it had created and no partition index was attached to, so no partition created later inherits it",
+		parts = append(parts, fmt.Sprintf("it removed %s, which no partition index was attached to, so no partition created later inherits it",
 			strings.Join(cancelled.Removed, ", ")))
+	}
+	for _, name := range cancelled.Kept {
+		parts = append(parts, fmt.Sprintf("it kept index %s, because partition indexes are attached under it, and a partition created later under %s gets it as a valid copy "+
+			"until the rerun finishes it; DROP INDEX %s would also drop the partition indexes attached under it, discarding the work built before the stop",
+			name, table, name))
 	}
 	for _, name := range cancelled.Remaining {
 		parts = append(parts, fmt.Sprintf("it left index %s, which a partition created later under %s gets as a valid copy, and the returned error says why; "+
 			"the rerun finishes it, or to back out, run DROP INDEX %s", name, table, name))
 	}
 	parts = append(parts, fmt.Sprintf("the partition indexes of %s built before the stop stay; run the same statement again to resume from them", table))
-	return strings.Join(parts, "; "), true
+	return strings.Join(parts, "; ")
 }
 
 // partitionRows names the rows that broke the index: the partition's, when
