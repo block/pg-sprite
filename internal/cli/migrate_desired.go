@@ -233,7 +233,7 @@ func (c *MigrateCmd) writeDesiredPreview(out io.Writer, report plan.Report, pref
 		}
 	}
 	preview, pinnable := c.previewDesiredPlan(report)
-	diff := DiffCmd{DBFlags: c.DBFlags, OutputFlags: c.OutputFlags, Desired: c.Desired, Schema: c.Schema, ExtensionSchema: c.ExtensionSchema, ForeignKeySchema: c.ForeignKeySchema, JSON: c.JSON, dryRun: true}
+	diff := DiffCmd{URL: c.URL, SessionFlags: c.SessionFlags, OutputFlags: c.OutputFlags, Desired: c.Desired, Schema: c.Schema, ExtensionSchema: c.ExtensionSchema, ForeignKeySchema: c.ForeignKeySchema, JSON: c.JSON, dryRun: true}
 	var flags *copySwapRunFlags
 	if preflighted {
 		f := c.copySwapFlags()
@@ -325,6 +325,12 @@ func (c *MigrateCmd) runDesired(ctx context.Context, out io.Writer) error {
 		}
 		return c.runDesiredEnumType(ctx, out, enumType)
 	}
+	if extension, ok := file.Extension(); ok {
+		if err := refuseForeignKeySchemas(c.ForeignKeySchema, "an extension file, which declares no foreign key"); err != nil {
+			return err
+		}
+		return c.runDesiredExtension(ctx, out, extension)
+	}
 	if partitions, ok := file.Partitions(); ok {
 		if err := refuseForeignKeySchemas(c.ForeignKeySchema, "a partitions file, which declares no foreign key"); err != nil {
 			return err
@@ -395,7 +401,7 @@ func (c *MigrateCmd) runDesiredEnumType(ctx context.Context, out io.Writer, desi
 	}
 	defer pool.Close()
 	if c.DryRun {
-		diff := DiffCmd{DBFlags: c.DBFlags, OutputFlags: c.OutputFlags, Desired: c.Desired, Schema: c.Schema, JSON: c.JSON, dryRun: true}
+		diff := DiffCmd{URL: c.URL, SessionFlags: c.SessionFlags, OutputFlags: c.OutputFlags, Desired: c.Desired, Schema: c.Schema, JSON: c.JSON, dryRun: true}
 		report, err := diffplan.PlanEnumType(ctx, pool, c.Schema, desired)
 		if err != nil {
 			return desiredFileRefusal(out, c.palette(out), c.JSON, false, err, desired.Statements()[0].SQL())
@@ -416,6 +422,40 @@ func (c *MigrateCmd) runDesiredEnumType(ctx context.Context, out io.Writer, desi
 	return c.finishDesired(out, result, runErr)
 }
 
+// runDesiredExtension converges an extension onto its desired file. As for
+// an enum type file, --extension-schema has no effect: the file names
+// nothing to resolve.
+func (c *MigrateCmd) runDesiredExtension(ctx context.Context, out io.Writer, desired statement.DesiredExtension) error {
+	if c.AllowDestructive != "" {
+		return errors.New("--allow-destructive does not apply to an extension file: a run only installs the extension, and no plan drops one")
+	}
+	pool, err := dbconn.NewPool(ctx, c.Config())
+	if err != nil {
+		return err
+	}
+	defer pool.Close()
+	if c.DryRun {
+		diff := DiffCmd{URL: c.URL, SessionFlags: c.SessionFlags, OutputFlags: c.OutputFlags, Desired: c.Desired, Schema: c.Schema, JSON: c.JSON, dryRun: true}
+		report, err := diffplan.PlanExtension(ctx, pool, c.Schema, desired)
+		if err != nil {
+			return desiredFileRefusal(out, c.palette(out), c.JSON, false, err, desired.Statements()[0].SQL())
+		}
+		if stale, ok := migrate.CheckPlanPin(c.ExpectFingerprint, report); !ok {
+			return c.finishDesired(out, stale, nil)
+		}
+		return diff.writeDiffReport(out, report, nil)
+	}
+	opts, stopProgress, err := c.startProgress(ctx, c.desiredOptions(c.diag()))
+	if err != nil {
+		return err
+	}
+	result, runErr := migrate.RunDesiredExtension(ctx, pool, migrate.ExtensionRequest{
+		Schema: c.Schema, Desired: desired, ExpectedFingerprint: c.ExpectFingerprint,
+	}, opts)
+	stopProgress()
+	return c.finishDesired(out, result, runErr)
+}
+
 // runDesiredPartitions converges a desired partitions file: a dry run
 // prints the plan diff prints, and a run creates each declared partition
 // the parent lacks with the online create of a partition. As for diff,
@@ -430,7 +470,7 @@ func (c *MigrateCmd) runDesiredPartitions(ctx context.Context, out io.Writer, de
 	}
 	defer pool.Close()
 	if c.DryRun {
-		diff := DiffCmd{DBFlags: c.DBFlags, OutputFlags: c.OutputFlags, Desired: c.Desired, Schema: c.Schema, JSON: c.JSON, dryRun: true}
+		diff := DiffCmd{URL: c.URL, SessionFlags: c.SessionFlags, OutputFlags: c.OutputFlags, Desired: c.Desired, Schema: c.Schema, JSON: c.JSON, dryRun: true}
 		report, err := diffplan.PlanPartitions(ctx, pool, c.Schema, desired)
 		if err != nil {
 			return desiredFileRefusal(out, c.palette(out), c.JSON, false, err, desired.Statements()[0].SQL())
@@ -461,7 +501,7 @@ func (c *MigrateCmd) runDesiredSequence(ctx context.Context, out io.Writer, desi
 	}
 	defer pool.Close()
 	if c.DryRun {
-		diff := DiffCmd{DBFlags: c.DBFlags, OutputFlags: c.OutputFlags, Desired: c.Desired, Schema: c.Schema, JSON: c.JSON, dryRun: true}
+		diff := DiffCmd{URL: c.URL, SessionFlags: c.SessionFlags, OutputFlags: c.OutputFlags, Desired: c.Desired, Schema: c.Schema, JSON: c.JSON, dryRun: true}
 		report, err := diffplan.PlanSequence(ctx, pool, c.Schema, desired)
 		if err != nil {
 			return desiredFileRefusal(out, c.palette(out), c.JSON, false, err, desired.Statements()[0].SQL())

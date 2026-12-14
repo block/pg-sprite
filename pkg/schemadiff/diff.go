@@ -93,6 +93,9 @@ const (
 	// the schema lacks, the change a desired enum type file plans for a
 	// new type.
 	ChangeCreateEnumType ChangeKind = "create-enum-type"
+	// ChangeCreateExtension installs an extension (CREATE EXTENSION) the
+	// database lacks, the one change a desired extension file plans.
+	ChangeCreateExtension ChangeKind = "create-extension"
 	// ChangeCreatePartition creates a partition of a live partitioned table
 	// (CREATE TABLE ... PARTITION OF ... FOR VALUES), the change a desired
 	// partitions file plans for each declared partition the parent lacks.
@@ -130,6 +133,7 @@ func ChangeKinds() []ChangeKind {
 		ChangeRenameIndex,
 		ChangeAddEnumValue,
 		ChangeCreateEnumType,
+		ChangeCreateExtension,
 		ChangeCreatePartition,
 		ChangeCreateSequence,
 	}

@@ -75,8 +75,8 @@ The short version — the full rules live in [docs/tcb-model.md](docs/tcb-model.
   requester is (CLI, planner, orchestrator). The periphery may request; the core enforces.
 - **Domain types make illegal states unrepresentable.** Validating passages return proof types
   with package-private constructors (`statement.Statement`, `statement.DesiredSchema`,
-  `preflight.PreflightedTable`, `preflight.AbsentTarget`, `preflight.AbsentType`, `preflight.CreationRole`,
-  `preflight.PrivilegedRole`, `preflight.EnumTarget`, `preflight.CopySwapShape`, `preflight.CopySwapTarget`,
+  `preflight.PreflightedTable`, `preflight.AbsentTarget`, `preflight.AbsentType`, `preflight.AbsentExtension`,
+  `preflight.CreationRole`, `preflight.PrivilegedRole`, `preflight.EnumTarget`, `preflight.CopySwapShape`, `preflight.CopySwapTarget`,
   `preflight.GoneTable`,
   `dbconn.TableLock`, `checksum.VerifiedShadow`, and `checksum.CleanWatermark`); dangerous
   APIs accept only proof types —
@@ -93,6 +93,13 @@ The short version — the full rules live in [docs/tcb-model.md](docs/tcb-model.
   `migrate.RunDesiredEnumType` runs each back through the imperative `ADD VALUE` path, which
   resolves the type and checks it with `preflight.CheckEnumTarget` and confirms the label
   reached that type before commit (ST-7).
+- `statement.DesiredExtension` proves declaration syntax only: one `CREATE EXTENSION`, with or
+  without `IF NOT EXISTS`, naming at most `SCHEMA` and `VERSION`. No executor accepts it.
+  `diffplan.PlanExtension` derives a `CREATE EXTENSION` for a missing extension from it and
+  refuses an installed one in another schema or at another version, and
+  `migrate.RunDesiredExtension` runs that statement back through the imperative create path,
+  which proves the extension absent with `preflight.CheckExtensionAbsent` and confirms this
+  transaction installed it in the planned schema before commit (ST-7).
 - `statement.DesiredSequence` proves declaration syntax only: one unqualified
   `CREATE SEQUENCE` whose parameters survive canonicalization. No executor accepts it.
   `diffplan.PlanSequence` derives a `CREATE SEQUENCE` for a missing sequence from it and

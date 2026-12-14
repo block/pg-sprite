@@ -739,9 +739,11 @@ summary:
   two folders, fail the run before it connects, with an error naming every
   such file. A table, a sequence, and a partition of one name count as one
   object, as they do in PostgreSQL, and so do two partitions files for one
-  parent, since each reports the live partitions it does not declare.
-- Files run in load order: enum type files first, then sequence files, then
-  table files, then partitions files, each kind in path order. A file
+  parent, since each reports the live partitions it does not declare, and
+  two extension files for one extension.
+- Files run in load order: extension files first, since a table may use a
+  type an extension installs, then enum type files, then sequence files,
+  then table files, then partitions files, each kind in path order. A file
   pg-sprite does not admit as a desired file, such as a seed file of
   `INSERT`s, has kind `unsupported`, comes last, and has its refusal as its
   section; the other files are still diffed.
@@ -757,9 +759,9 @@ summary:
   that matches nothing fails the run before it connects. Repeat it or
   comma-separate for several. Without it, pass the subdirectory you want
   checked, such as `--desired schema/tables`.
-- `--foreign-key-schema` applies to the table files; the enum type,
-  sequence, and partitions files beside them, which declare no foreign key,
-  are diffed without it.
+- `--foreign-key-schema` applies to the table files; the extension, enum
+  type, sequence, and partitions files beside them, which declare no foreign
+  key, are diffed without it.
 - The exit code is the worst file's: 1 when any file failed (a read or
   database error, or input that is not SQL), else 2 when any file was
   refused (a refused admission or a plan with a refused statement), else 0,
@@ -768,8 +770,8 @@ summary:
 - `--json` prints one document: `format_version` (this document's version,
   `1`), `directory`, `files` in load order, and `summary` with the counts
   `files`, `changes`, `no_changes`, `refused`, and `errors`. Each `files`
-  entry has `path`, `kind` (`enum_type`, `sequence`, `table`, `partitions`,
-  or `unsupported`), `outcome` (`changes`, `no_changes`, `refused`, or
+  entry has `path`, `kind` (`extension`, `enum_type`, `sequence`, `table`,
+  `partitions`, or `unsupported`), `outcome` (`changes`, `no_changes`, `refused`, or
   `error`), and either `result`, the document `diff --json` prints for that
   file alone (a plan report or a refusal verdict), or `error`, the message of
   a file that failed.
@@ -783,6 +785,83 @@ jq -e '.summary.changes == 0' diff.json > /dev/null
 ```
 
 `migrate --desired` still takes one file.
+
+### Diff two schema directories without a database
+
+To review what changes between two versions of a schema directory, such as
+the one on `main` and the one in a pull request, without connecting to a
+database that holds either, give `diff` both directories:
+
+```console
+$ pg-sprite diff --source-dir main/schema --target-dir schema --scratch-version 16
+source directory: /srv/app/main/schema
+  loaded into a scratch database, which each plan below reads as the live schema
+
+desired file: /srv/app/schema/types/order_status.sql (enum_type)
+
+statement 1:
+  ALTER TYPE public.order_status ADD VALUE 'paid' BEFORE 'shipped';
+...
+
+desired file: /srv/app/schema/tables/public/orders.sql (table)
+
+plan:
+  public.orders (PostgreSQL 16.15) — no changes; the live table matches the desired schema
+
+source only:
+  table audit: no target file declares it, and diff plans no drop.
+
+summary:
+  2 files: 1 with changes, 1 with no changes, 0 refused, 0 errors
+```
+
+- pg-sprite starts a PostgreSQL server of its own on a free port of
+  `127.0.0.1`, plans on it, and stops it when the run ends, removing its
+  files. Docker is not needed. `--scratch-version` picks the major version,
+  14 to 18. Use the one of the database the files describe, since the plan
+  depends on it. Without it the run plans on 18 and says so on stderr.
+- The server is a build of the [zonky embedded-postgres-binaries
+  project](https://github.com/zonkyio/embedded-postgres-binaries), run
+  through the `embedded-postgres` Go module. The first run of each version
+  downloads it from Maven Central into `pg-sprite/embedded-postgres` under
+  the user cache directory, such as `~/.cache` on Linux and
+  `~/Library/Caches` on macOS. pg-sprite pins the SHA-256 of every build it
+  runs, for macOS and glibc Linux on amd64 and arm64, and checks the file
+  against it on every run, so a build that changed on Maven Central or in
+  the cache is never run. On any other platform, pass `--scratch-url`.
+- To plan on a server you run instead, such as one with the extensions the
+  files use, pass `--scratch-url`, or set `PGSPRITE_SCRATCH_URL`, which
+  `diff --desired` ignores. It cannot be combined with `--scratch-version`.
+  Its role needs `CREATEDB`.
+- Roles belong to the server, not to a database, so a source file whose
+  policy names a role needs a `--scratch-url` server where that role exists.
+- On that server, pg-sprite creates a database named `pg_sprite_scratch_` and
+  a random suffix, loads the schema the `--source-dir` files declare into it,
+  diffs every `--target-dir` file against it exactly as `diff --desired DIR`
+  diffs against a live database, and drops it when the run ends, also when
+  the run fails or is interrupted. It creates nothing else on the server and
+  never connects to `--url`, which the run refuses, also from `PGSPRITE_URL`.
+- Source files load with `--schema` first on the search path and `public`
+  after it, as an apply runs them.
+- A source directory with no `.sql` file, or none left after `--exclude`, is
+  an empty schema, so the first schema files of a project are planned as new.
+- Every source file must be a desired file: one that is not fails the run
+  before anything is created, since the plan would not describe the source.
+  So do two files of one directory that declare one object. A file whose
+  foreign key names a table a later file declares is loaded after it.
+- `--exclude` applies to both directories, and each pattern has to match in
+  one of them, since a file left out of one version of a schema is often
+  absent from the other.
+- What only the source declares is listed under `source only:`; `diff` plans
+  no drop for it. `--json` lists it as `source_only` and names the source as
+  `source_directory`; the rest of the document is the one `diff --desired DIR`
+  prints, and the exit code follows the same rule.
+- Each plan's fingerprint and `apply:` command are the ones `migrate` checks
+  against the database it runs on: when that database's schema is not the
+  source's, the plan differs and `migrate --expect-fingerprint` refuses,
+  executing nothing.
+- `--extension-schema` and `--foreign-key-schema` are refused, since the
+  scratch database holds only what the source files declare.
 
 ### Apply the file
 

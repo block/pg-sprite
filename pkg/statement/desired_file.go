@@ -22,11 +22,16 @@ import (
 // DesiredFile is a router over those proof types, not a proof type itself:
 // no planner or executor accepts it. Hand the value Schema, RowSecurity,
 // EnumType, Sequence, or Partitions returns to the matching planner.
+//
+// A file that declares one extension is admitted through the extension door
+// ([DesiredExtension]): Extension reports ok for it, and none of the others
+// does.
 type DesiredFile struct {
 	door        desiredDoor
 	schema      DesiredSchema
 	rowSecurity DesiredWithRowSecurity
 	enumType    DesiredEnumType
+	extension   DesiredExtension
 	partitions  DesiredPartitions
 	sequence    DesiredSequence
 }
@@ -40,6 +45,7 @@ const (
 	doorTable
 	doorRowSecurity
 	doorEnumType
+	doorExtension
 	doorPartitions
 	doorSequence
 )
@@ -72,6 +78,15 @@ func ParseDesiredFile(sql string) (DesiredFile, error) {
 			return DesiredFile{}, err
 		}
 		return DesiredFile{door: doorEnumType, enumType: enumType}, nil
+	}
+	if declaresExtension(tree) {
+		// A file that declares an extension must hold that one statement
+		// and nothing else ([ErrExtensionAlone], [ErrExtensionOption]).
+		extension, err := parseDesiredExtensionTree(source, tree)
+		if err != nil {
+			return DesiredFile{}, err
+		}
+		return DesiredFile{door: doorExtension, extension: extension}, nil
 	}
 	if declaresSequence(tree) {
 		sequence, err := parseDesiredSequenceTree(source, tree)
@@ -177,6 +192,8 @@ func (f DesiredFile) Statements() []Statement {
 		return f.rowSecurity.Statements()
 	case doorEnumType:
 		return f.enumType.Statements()
+	case doorExtension:
+		return f.extension.Statements()
 	case doorPartitions:
 		return f.partitions.Statements()
 	case doorSequence:
@@ -203,6 +220,12 @@ func (f DesiredFile) RowSecurity() (DesiredWithRowSecurity, bool) {
 // enum type.
 func (f DesiredFile) EnumType() (DesiredEnumType, bool) {
 	return f.enumType, f.door == doorEnumType
+}
+
+// Extension returns the extension planner input when the file declares an
+// extension. An extension file declares no table, so its Table is empty.
+func (f DesiredFile) Extension() (DesiredExtension, bool) {
+	return f.extension, f.door == doorExtension
 }
 
 // Partitions returns the partitions planner input when the file declares

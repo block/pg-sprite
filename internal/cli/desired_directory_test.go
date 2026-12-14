@@ -130,6 +130,19 @@ func TestDiffRefusesTwoPartitionsFilesForOneParent(t *testing.T) {
 		filepath.Join(root, "tables", "events_2027_01.sql")+", "+filepath.Join(root, "partitions", "events_2027.sql"))
 }
 
+// An extension's name is unique in the database, so two files that install
+// citext fail the run before it connects, even with different schemas.
+func TestDiffRefusesTwoExtensionFilesForOneExtension(t *testing.T) {
+	root := writeDesiredTree(t, map[string]string{
+		"extensions/citext.sql":      "CREATE EXTENSION citext SCHEMA public;",
+		"extensions/citext_copy.sql": "CREATE EXTENSION citext SCHEMA extensions;",
+	})
+	c := &DiffCmd{Desired: root}
+	err := c.run(t.Context(), io.Discard)
+	require.ErrorContains(t, err, "citext is declared by "+
+		filepath.Join(root, "extensions", "citext.sql")+", "+filepath.Join(root, "extensions", "citext_copy.sql"))
+}
+
 // Files of one kind run in full-path order, not the walk's: the walk
 // visits a/ before a.sql, while the path a.sql sorts before a/orders.sql.
 func TestClassifyDesiredFilesOrdersByFullPath(t *testing.T) {
@@ -168,9 +181,10 @@ func TestDiffDesiredDirectoryStopsWhenThePoolCannotOpen(t *testing.T) {
 		"orders.sql":    "CREATE TABLE orders (id bigint PRIMARY KEY);",
 	})
 	c := &DiffCmd{
-		DBFlags: DBFlags{URL: "postgres://pgsprite@127.0.0.1:1/none?connect_timeout=1", LockTimeout: 3 * time.Second, StatementTimeout: 30 * time.Second},
-		Desired: root,
-		JSON:    true,
+		URL:          "postgres://pgsprite@127.0.0.1:1/none?connect_timeout=1",
+		SessionFlags: SessionFlags{LockTimeout: 3 * time.Second, StatementTimeout: 30 * time.Second},
+		Desired:      root,
+		JSON:         true,
 	}
 	var out strings.Builder
 	err := c.run(t.Context(), &out)
@@ -201,14 +215,16 @@ func TestDiffRejectsExcludeWithAFile(t *testing.T) {
 	require.ErrorContains(t, c.run(t.Context(), io.Discard), "--exclude applies only when --desired names a directory")
 }
 
-// Files run in load order: enum types before tables, whatever their paths
-// sort as, path order within a kind, and every file no kind admits last.
+// Files run in load order: extensions, then enum types, then tables,
+// whatever their paths sort as, path order within a kind, and every file
+// no kind admits last.
 func TestClassifyDesiredFilesOrdersByKindThenPath(t *testing.T) {
 	root := writeDesiredTree(t, map[string]string{
 		"a_tables/users.sql":  "CREATE TABLE users (id int PRIMARY KEY);",
 		"a_tables/orders.sql": "CREATE TABLE orders (id int PRIMARY KEY);",
 		"b_seeds/users.sql":   "INSERT INTO users VALUES (1);",
 		"z_types/status.sql":  "CREATE TYPE status AS ENUM ('new');",
+		"zz_ext/citext.sql":   "CREATE EXTENSION citext;",
 	})
 	paths, err := findDesiredFiles(root, nil)
 	require.NoError(t, err)
@@ -220,10 +236,10 @@ func TestClassifyDesiredFilesOrdersByKindThenPath(t *testing.T) {
 		order = append(order, e.path)
 		kinds = append(kinds, e.kind)
 	}
-	assert.Equal(t, []string{"z_types/status.sql", "a_tables/orders.sql", "a_tables/users.sql", "b_seeds/users.sql"}, relPaths(t, root, order))
-	assert.Equal(t, []desiredKind{desiredKindEnumType, desiredKindTable, desiredKindTable, desiredKindUnsupported}, kinds)
-	require.ErrorIs(t, entries[3].err, statement.ErrDisallowedStatement, "the INSERT file keeps its admission's typed refusal")
-	for _, e := range entries[:3] {
+	assert.Equal(t, []string{"zz_ext/citext.sql", "z_types/status.sql", "a_tables/orders.sql", "a_tables/users.sql", "b_seeds/users.sql"}, relPaths(t, root, order))
+	assert.Equal(t, []desiredKind{desiredKindExtension, desiredKindEnumType, desiredKindTable, desiredKindTable, desiredKindUnsupported}, kinds)
+	require.ErrorIs(t, entries[4].err, statement.ErrDisallowedStatement, "the INSERT file keeps its admission's typed refusal")
+	for _, e := range entries[:4] {
 		assert.NoError(t, e.err)
 	}
 }
