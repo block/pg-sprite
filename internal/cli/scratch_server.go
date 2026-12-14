@@ -8,7 +8,9 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"net"
+	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -51,8 +53,14 @@ const defaultScratchServerVersion = 18
 
 // scratchServerStartTimeout bounds the embedded server's start, from
 // initdb to accepting connections. The download of the binaries on a first
-// run comes before it and is not counted.
+// run comes before it and has a bound of its own, scratchDownloadTimeout.
 const scratchServerStartTimeout = 60 * time.Second
+
+// scratchServerStartAttempts bounds the starts of the embedded server. The
+// port it is given is free when it is picked, but another process can take
+// it before the server binds it, so a start that failed on a port taken
+// since is tried again on another.
+const scratchServerStartAttempts = 3
 
 // scratchServerUser is the superuser of the embedded server. Its password is
 // random per run.
@@ -109,66 +117,104 @@ func startedLogFile(before map[string]bool, log io.Writer) (string, error) {
 	return added[0], nil
 }
 
+// scratchServerOptions say which embedded server a --source-dir run starts
+// and where its binaries come from.
+type scratchServerOptions struct {
+	major int
+	// cacheDir keeps the downloaded builds between runs.
+	cacheDir string
+	// repository is the Maven repository builds are downloaded from.
+	repository string
+	client     *http.Client
+	// log receives the server's own output.
+	log io.Writer
+	// notice receives the one-line notices an operator reads on stderr, such
+	// as a first run's download.
+	notice io.Writer
+	// settings are server settings added to pg-sprite's own.
+	settings map[string]string
+}
+
 // startScratchServer starts an embedded PostgreSQL of the given major on a
 // free loopback port, with its binaries, data, and logs in a new temporary
-// directory of its own, so runs side by side never share one. The binaries
-// are downloaded once into the module's cache, under the user's home, and
-// checked against their published checksum. The server takes no disk
-// durability, since nothing on it outlives the run, and logs to log.
-func startScratchServer(ctx context.Context, major int, log io.Writer) (*scratchServer, error) {
-	version, ok := scratchServerVersion(major)
+// directory of its own, so runs side by side never share one. The build is
+// downloaded once into opts.cacheDir and checked against the SHA-256
+// pg-sprite pins for it on every run. The server takes no disk durability,
+// since nothing on it outlives the run.
+func startScratchServer(ctx context.Context, opts scratchServerOptions) (*scratchServer, error) {
+	version, ok := scratchServerVersion(opts.major)
 	if !ok {
-		return nil, fmt.Errorf("--scratch-version %d is not a PostgreSQL major pg-sprite supports: use 14, 15, 16, 17, or 18", major)
+		return nil, fmt.Errorf("--scratch-version %d is not a PostgreSQL major pg-sprite supports: use 14, 15, 16, 17, or 18", opts.major)
+	}
+	binary, err := pinnedScratchBinary(opts.repository, opts.cacheDir, version)
+	if err != nil {
+		return nil, err
+	}
+	if err := binary.ensure(ctx, opts.client, opts.notice); err != nil {
+		return nil, err
 	}
 	dir, err := os.MkdirTemp("", "pg-sprite-scratch-")
 	if err != nil {
 		return nil, fmt.Errorf("create a directory for the embedded PostgreSQL server: %w", err)
-	}
-	port, err := freeLoopbackPort(ctx)
-	if err != nil {
-		return nil, cleanUpScratchDir(dir, err)
 	}
 	secret := make([]byte, 16)
 	if _, err := rand.Read(secret); err != nil {
 		return nil, cleanUpScratchDir(dir, fmt.Errorf("make a password for the embedded PostgreSQL server: %w", err))
 	}
 	password := hex.EncodeToString(secret)
-	process := embeddedpostgres.NewDatabase(embeddedpostgres.DefaultConfig().
-		Version(version).
-		Port(port).
-		Username(scratchServerUser).
-		Password(password).
-		Database("postgres").
-		RuntimePath(dir).
-		BinariesPath(filepath.Join(dir, "bin")).
-		DataPath(filepath.Join(dir, "data")).
-		StartTimeout(scratchServerStartTimeout).
-		StartParameters(map[string]string{
-			"listen_addresses":        "127.0.0.1",
-			"unix_socket_directories": "",
-			"fsync":                   "off",
-		}).
-		Logger(log))
-	logsBefore, err := embeddedLogFiles()
-	if err != nil {
-		return nil, cleanUpScratchDir(dir, err)
+	settings := map[string]string{
+		"listen_addresses":        "127.0.0.1",
+		"unix_socket_directories": "",
+		"fsync":                   "off",
 	}
-	startErr := process.Start()
-	logFile, err := startedLogFile(logsBefore, log)
-	if err != nil {
-		return nil, cleanUpScratchDir(dir, errors.Join(startErr, err))
+	maps.Copy(settings, opts.settings)
+	for attempt := 1; ; attempt++ {
+		port, err := freeLoopbackPort(ctx)
+		if err != nil {
+			return nil, cleanUpScratchDir(dir, err)
+		}
+		process := embeddedpostgres.NewDatabase(embeddedpostgres.DefaultConfig().
+			Version(version).
+			Port(port).
+			Username(scratchServerUser).
+			Password(password).
+			Database("postgres").
+			CachePath(opts.cacheDir).
+			BinaryRepositoryURL(scratchNoRemoteFetch).
+			RuntimePath(dir).
+			BinariesPath(filepath.Join(dir, "bin")).
+			DataPath(filepath.Join(dir, "data")).
+			StartTimeout(scratchServerStartTimeout).
+			StartParameters(settings).
+			Logger(opts.log))
+		logsBefore, err := embeddedLogFiles()
+		if err != nil {
+			return nil, cleanUpScratchDir(dir, err)
+		}
+		startErr := process.Start()
+		logFile, err := startedLogFile(logsBefore, opts.log)
+		if err != nil {
+			return nil, cleanUpScratchDir(dir, errors.Join(startErr, err))
+		}
+		if startErr == nil {
+			serverURL := url.URL{
+				Scheme:   "postgres",
+				User:     url.UserPassword(scratchServerUser, password),
+				Host:     net.JoinHostPort("127.0.0.1", strconv.FormatUint(uint64(port), 10)),
+				Path:     "/postgres",
+				RawQuery: "sslmode=disable",
+			}
+			return &scratchServer{url: serverURL.String(), dir: dir, logFile: logFile, process: process}, nil
+		}
+		if err := removeLogFile(logFile, nil); err != nil {
+			return nil, cleanUpScratchDir(dir, errors.Join(startErr, err))
+		}
+		if attempt < scratchServerStartAttempts && loopbackPortTaken(ctx, port) {
+			_, _ = fmt.Fprintf(opts.log, "port %d was taken before the embedded PostgreSQL server bound it, so it starts again on another\n", port)
+			continue
+		}
+		return nil, cleanUpScratchDir(dir, fmt.Errorf("start an embedded PostgreSQL %d server to plan on (or pass --scratch-url to plan on a server of your own): %w", opts.major, startErr))
 	}
-	if startErr != nil {
-		return nil, cleanUpScratchDir(dir, removeLogFile(logFile, fmt.Errorf("start an embedded PostgreSQL %d server to plan on (or pass --scratch-url to plan on a server of your own): %w", major, startErr)))
-	}
-	serverURL := url.URL{
-		Scheme:   "postgres",
-		User:     url.UserPassword(scratchServerUser, password),
-		Host:     net.JoinHostPort("127.0.0.1", strconv.FormatUint(uint64(port), 10)),
-		Path:     "/postgres",
-		RawQuery: "sslmode=disable",
-	}
-	return &scratchServer{url: serverURL.String(), dir: dir, logFile: logFile, process: process}, nil
 }
 
 // stop stops the server and removes its directory and log file.
@@ -207,6 +253,18 @@ func freeLoopbackPort(ctx context.Context) (uint32, error) {
 		return 0, fmt.Errorf("release the port found for the embedded PostgreSQL server: %w", err)
 	}
 	return uint32(port), nil
+}
+
+// loopbackPortTaken reports whether port of 127.0.0.1 cannot be bound,
+// because something listens on it.
+func loopbackPortTaken(ctx context.Context, port uint32) bool {
+	var config net.ListenConfig
+	listener, err := config.Listen(ctx, "tcp", net.JoinHostPort("127.0.0.1", strconv.FormatUint(uint64(port), 10)))
+	if err != nil {
+		return true
+	}
+	_ = listener.Close()
+	return false
 }
 
 // cleanUpScratchDir removes the directory of a server that never started,

@@ -773,11 +773,18 @@ summary:
 
 - pg-sprite starts a PostgreSQL server of its own on a free port of
   `127.0.0.1`, plans on it, and stops it when the run ends, removing its
-  files. `--scratch-version` picks the major version, 14 to 18, and defaults
-  to 18; use the one of the database the files describe, since the plan
-  depends on it. The first run of each version downloads that version's
-  server from Maven Central, checks it against its published SHA-256, and
-  keeps it in `~/.embedded-postgres-go` for later runs. Docker is not needed.
+  files. Docker is not needed. `--scratch-version` picks the major version,
+  14 to 18. Use the one of the database the files describe, since the plan
+  depends on it. Without it the run plans on 18 and says so on stderr.
+- The server is a build of the [zonky embedded-postgres-binaries
+  project](https://github.com/zonkyio/embedded-postgres-binaries), run
+  through the `embedded-postgres` Go module. The first run of each version
+  downloads it from Maven Central into `pg-sprite/embedded-postgres` under
+  the user cache directory, such as `~/.cache` on Linux and
+  `~/Library/Caches` on macOS. pg-sprite pins the SHA-256 of every build it
+  runs, for macOS and glibc Linux on amd64 and arm64, and checks the file
+  against it on every run, so a build that changed on Maven Central or in
+  the cache is never run. On any other platform, pass `--scratch-url`.
 - To plan on a server you run instead, such as one with the extensions the
   files use, pass `--scratch-url` (or set `PGSPRITE_SCRATCH_URL`); it cannot
   be combined with `--scratch-version`. Its role needs `CREATEDB`.

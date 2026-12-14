@@ -5,9 +5,12 @@ package cli
 import (
 	"context"
 	"encoding/json"
+	"io"
+	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -224,9 +227,19 @@ func TestDiffSourceDirExplainsAPlanRoleWithoutCreateDB(t *testing.T) {
 	var out strings.Builder
 	err = diff.run(t.Context(), &out)
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "the --scratch-url role cannot create the scratch database. Grant it CREATEDB")
+	assert.Contains(t, err.Error(), "the role of the --scratch-url server cannot create the scratch database. Grant it CREATEDB")
 	assert.Empty(t, out.String())
 	assert.Equal(t, before, scratchDatabases(t, admin))
+}
+
+// testScratchVersion is the --scratch-version the embedded-server tests
+// start: the major under test, so the CI matrix runs every pinned build of
+// its platform.
+func testScratchVersion(t *testing.T) int {
+	t.Helper()
+	major, err := strconv.Atoi(testutil.PGVersion())
+	require.NoError(t, err, "PG_VERSION must be a PostgreSQL major number")
+	return major
 }
 
 // With no --scratch-url, a --source-dir run starts an embedded PostgreSQL
@@ -238,7 +251,7 @@ func TestDiffSourceDirPlansOnAnEmbeddedServerWhenNoScratchURLIsGiven(t *testing.
 	target := writeDesiredTree(t, betweenDirectoriesTarget)
 	tmp := t.TempDir()
 	t.Setenv("TMPDIR", tmp)
-	diff := &DiffCmd{SourceDir: source, TargetDir: target, ScratchVersion: 16, Schema: "public", JSON: true}
+	diff := &DiffCmd{SourceDir: source, TargetDir: target, ScratchVersion: testScratchVersion(t), Schema: "public", JSON: true}
 
 	var out strings.Builder
 	require.NoError(t, diff.run(t.Context(), &out), out.String())
@@ -259,4 +272,32 @@ func TestDiffSourceDirPlansOnAnEmbeddedServerWhenNoScratchURLIsGiven(t *testing.
 	left, err := os.ReadDir(tmp)
 	require.NoError(t, err)
 	assert.Empty(t, left, "the run removes the embedded server's files and log")
+}
+
+// An embedded server that fails to start fails the run with the cause and
+// the way around it, and leaves nothing it wrote in the temporary
+// directory: neither its own directory nor the module's log file.
+func TestStartScratchServerCleansUpAFailedStart(t *testing.T) {
+	cacheDir, err := scratchBinaryCacheDir()
+	require.NoError(t, err)
+	tmp := t.TempDir()
+	t.Setenv("TMPDIR", tmp)
+	var log strings.Builder
+	server, err := startScratchServer(t.Context(), scratchServerOptions{
+		major:      testScratchVersion(t),
+		cacheDir:   cacheDir,
+		repository: scratchBinaryRepository,
+		client:     http.DefaultClient,
+		log:        &log,
+		notice:     io.Discard,
+		settings:   map[string]string{"shared_buffers": "not-a-size"},
+	})
+	require.Error(t, err, log.String())
+	assert.Nil(t, server)
+	assert.Contains(t, err.Error(), "start an embedded PostgreSQL")
+	assert.Contains(t, err.Error(), "or pass --scratch-url to plan on a server of your own")
+	assert.NotContains(t, log.String(), "starts again on another", "a failure on a free port is not retried")
+	left, err := os.ReadDir(tmp)
+	require.NoError(t, err)
+	assert.Empty(t, left, "a failed start removes the server's files and log")
 }

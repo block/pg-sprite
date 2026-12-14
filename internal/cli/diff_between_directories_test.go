@@ -70,6 +70,13 @@ func TestDiffValidateHoldsEachModeToItsOwnFlags(t *testing.T) {
 		assert.Contains(t, err.Error(), "unset PGSPRITE_URL")
 	})
 
+	t.Run("scratch url from the environment", func(t *testing.T) {
+		t.Setenv("PGSPRITE_SCRATCH_URL", scratch)
+		_, err := parseDiff(t, "--source-dir", source, "--target-dir", target, "--scratch-version", "16")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "unset PGSPRITE_SCRATCH_URL")
+	})
+
 	t.Run("each mode parses with its own flags", func(t *testing.T) {
 		c, err := parseDiff(t, "--source-dir", source, "--target-dir", target, "--scratch-url", scratch)
 		require.NoError(t, err)
