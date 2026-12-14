@@ -15,6 +15,10 @@ import (
 
 	"github.com/block/pg-sprite/pkg/dbconn"
 	"github.com/block/pg-sprite/pkg/executor"
+	"github.com/block/pg-sprite/pkg/migrate"
+	"github.com/block/pg-sprite/pkg/progress"
+	"github.com/block/pg-sprite/pkg/statement"
+	"github.com/block/pg-sprite/pkg/verdict"
 )
 
 // pt150 creates pt150, partitioned by region, with three leaf partitions
@@ -115,6 +119,25 @@ func runAndStop(t *testing.T, build func(ctx context.Context) error, ready func(
 	stop(cancel)
 	wg.Wait()
 	return time.Since(stopped), buildErr
+}
+
+// migrateBuild is a build for runAndStop that runs the pt150 unique build
+// through migrate.Run, the path the CLI and an embedding host take, so a
+// test reads the failed verdict a host reads; it stores that verdict in v.
+// The build reports to tracker when it is set.
+func migrateBuild(t *testing.T, f partitionedFixture, pool *pgxpool.Pool, tracker *progress.Tracker, v *verdict.Verdict) func(ctx context.Context) error {
+	t.Helper()
+	st, err := statement.ParseOne(pt150UniqueIndex(f.schema))
+	require.NoError(t, err)
+	opts := migrate.DefaultOptions()
+	opts.Connection = f.cfg
+	opts.Budget.Concurrent = buildBudget
+	opts.Progress = tracker
+	return func(ctx context.Context) error {
+		var err error
+		*v, err = migrate.Run(ctx, pool, st, opts)
+		return err
+	}
 }
 
 // cancelMidBuild stops the pt150 unique build through pool while the build
@@ -224,7 +247,9 @@ func TestBuildPartitionedIndexCancelCleanupGivesWayToAHeldLock(t *testing.T) {
 		t.Cleanup(slowLocks.Close)
 		release := holdSnapshot(t, f, fmt.Sprintf(`SELECT count(*) FROM %s.pt150_us`, f.schema))
 
-		elapsed, err := cancelMidBuild(t, f, slowLocks, "pt150_eu")
+		var v verdict.Verdict
+		elapsed, err := runAndStop(t, migrateBuild(t, f, slowLocks, nil, &v), f.buildWaitsForSnapshots(t, "pt150_eu"),
+			func(cancel context.CancelFunc) { cancel() })
 
 		cancelled := requireCancelled(t, err)
 		// The cleanup's cap is five seconds; the rest of the bound is the
@@ -237,11 +262,36 @@ func TestBuildPartitionedIndexCancelCleanupGivesWayToAHeldLock(t *testing.T) {
 		require.Error(t, cancelled.Unwind)
 		assert.Contains(t, cancelled.Unwind.Error(), "ran out of its budget", "the cap, not a lock_timeout, ended the drop's wait")
 		assert.Contains(t, err.Error(), "DROP INDEX "+parent, "the error names the statement that removes the index")
+		requireCleanupField(t, v, executor.CodeCancelledByCaller, f.schema, nil)
 
 		release()
 		f.exec(t, "DROP INDEX %s", parent)
 		assert.Zero(t, f.indexCount(t, "pt150"))
 	})
+}
+
+// requireCleanupField asserts the failed verdict v of a stopped pt150 build
+// carries code and, in partitioned_index_cleanup, the parent's ON ONLY
+// index the stop left, with its table and the DROP INDEX that removes it,
+// and nothing removed: the field a --json reader or a non-Go host reads
+// instead of the detail. Each of extra is one more leftover after the
+// parent's. The detail names the same statements.
+func requireCleanupField(t *testing.T, v verdict.Verdict, code executor.Code, schema string, extra []verdict.PartitionedIndexLeftover) {
+	t.Helper()
+	assert.Equal(t, verdict.OutcomeFailed, v.Outcome)
+	assert.Equal(t, string(code), v.Code)
+	assert.Nil(t, v.PartitionedIndexFault, "a stop is not a data fault")
+	parent := pgx.Identifier{schema, "pt150_b_region_uq"}.Sanitize()
+	want := append([]verdict.PartitionedIndexLeftover{
+		{Index: parent, Table: pgx.Identifier{schema, "pt150"}.Sanitize(), Drop: "DROP INDEX " + parent},
+	}, extra...)
+	require.NotNil(t, v.PartitionedIndexCleanup, "the verdict carries what the stop left: %s", v.Detail)
+	assert.Empty(t, v.PartitionedIndexCleanup.Removed)
+	assert.Equal(t, want, v.PartitionedIndexCleanup.Remaining)
+	assert.False(t, v.PartitionedIndexCleanup.Unverified)
+	for _, l := range want {
+		assert.Contains(t, v.Detail, l.Drop, "the detail and the field name the same statement")
+	}
 }
 
 // A unique build stops on pt150_us's duplicate rows and unwinds, and its

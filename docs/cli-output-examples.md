@@ -545,6 +545,49 @@ $ pg-sprite migrate --alter 'CREATE UNIQUE INDEX events_id_uq ON public.events (
 }
 ```
 
+### A partitioned index build stopped before it finished (`cancelled-by-caller`) — exit 1
+
+The operator pressed Ctrl-C while the unique build of `events_id_uq` was
+building a partition's index. The build had created the parent's index with
+`CREATE INDEX ON ONLY`, invalid but unique, and no partition index was
+attached to it yet. PostgreSQL copies such an index onto every partition
+created later as a valid unique index, so after the stop the build drops it,
+capped at five seconds. Here a reporting session held a lock on one of the
+partitions past that cap, so the parent's index stays, and
+`partitioned_index_cleanup` names it: `remaining` lists each index the build
+created and left, with its `table` and the exact `drop` statement that
+removes it, and `removed` lists what the build dropped (absent here). The
+`detail` names the same statements for a reader. Running the same statement
+again resumes from the index and finishes the build; to back out instead,
+run the `drop` once no build of the index is running. The field has the same
+shape on `cancelled-externally`, when `Tracker.CancelBuild` or an operator's
+`pg_cancel_backend` stopped the build, and on `invariant-violation`, when the
+build's table lock was lost: then the build drops nothing, `remaining` also
+names the interrupted partition's own invalid index with `DROP INDEX
+CONCURRENTLY`, and `"unverified": true` says the build could not read back
+what it left, so an entry may already be gone. A data fault never carries
+the field; it has `partitioned_index_fault`:
+
+```console
+$ pg-sprite migrate --alter 'CREATE UNIQUE INDEX events_id_uq ON public.events (id, created_at)' --json
+{
+  "outcome": "failed",
+  "code": "cancelled-by-caller",
+  "statement": "CREATE UNIQUE INDEX events_id_uq ON public.events (id, created_at)",
+  "table": "public.events",
+  "detail": "the caller stopped the partitioned index build before it finished; it left index \"public\".\"events_id_uq\" on \"public\".\"events\", which a partition created later under public.events gets as a valid copy, and the returned error says why; the rerun finishes it, or to back out, run DROP INDEX \"public\".\"events_id_uq\"; the partition indexes of public.events built before the stop stay; run the same statement again to resume from them",
+  "partitioned_index_cleanup": {
+    "remaining": [
+      {
+        "index": "\"public\".\"events_id_uq\"",
+        "table": "\"public\".\"events\"",
+        "drop": "DROP INDEX \"public\".\"events_id_uq\""
+      }
+    ]
+  }
+}
+```
+
 ### Refused: the table changed under a stopped copy-and-swap run (`resume-source-changed`) — exit 2
 
 A live copy-and-swap run of a retype on `orders` was stopped in `verifying`, and

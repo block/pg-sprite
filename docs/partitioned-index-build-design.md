@@ -291,7 +291,9 @@ each sub-partitioned partition's the walk was inside and had not attached.
   caller's own), and is coded `cancelled-by-caller` (an invariant violation or
   an unknown `COMMIT` keeps its own code). `Removed` lists what the cleanup
   dropped and `Remaining` what this run created that is still there, each
-  named in the error with the `DROP INDEX` that removes it; `Unwind` says why,
+  named in the error with the `DROP INDEX` that removes it, and `Leftovers`
+  types them (`PartitionedIndexLeftover`, with the table and the statement);
+  `Unwind` says why,
   and it is not unwrapped, so a spent cap never reads as the caller's
   deadline. Every caller stop of a partitioned build is wrapped this way,
   unique or not.
@@ -530,7 +532,13 @@ ST-7 when a name moved:
   leaf's). `Step` keeps the interrupted step's error, outside the error
   chain, so its own type and code never route an outcome the lost lock
   voids; `ReadBack` says when the read failed and every candidate is listed
-  instead.
+  instead. `migrate.Run`'s verdict carries the same leftovers in
+  `partitioned_index_cleanup` (`remaining`: `index`, `table`, `drop`, and
+  `unverified` for a failed read-back), as it does after a caller's or an
+  outside cancel (`removed` and `remaining`, from the cancel error's
+  `Removed` and `Leftovers`), so a `--json` reader or a host with no Go
+  error to match reads them without parsing the detail, which is rendered
+  from the same typed error.
 - A step's transaction rolls back under a detached context bounded by
   `sessionCleanupTimeout`, so a cancelled run leaves no transaction open on a
   pooled connection.

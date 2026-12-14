@@ -805,6 +805,13 @@ type Verdict struct {
 	// rows, then run the same statement again" rather than to a restart;
 	// Detail says the same for a reader. Nil for every other verdict.
 	PartitionedIndexFault *PartitionedIndexFault `json:"partitioned_index_fault,omitempty"`
+	// PartitionedIndexCleanup is set on a failed verdict of a partitioned
+	// table's index build stopped by its caller, from outside, or by a lost
+	// table lock, when the build created indexes it removed or left: which
+	// it removed, and each one left with the statement that removes it.
+	// Detail names the same indexes for a reader. Nil for every other
+	// verdict, and for a stop that created nothing it tracks.
+	PartitionedIndexCleanup *PartitionedIndexCleanup `json:"partitioned_index_cleanup,omitempty"`
 	// SaferIdiom is a native alternative to the refused statement, when one
 	// exists (e.g. CREATE INDEX CONCURRENTLY, ADD CONSTRAINT ... NOT VALID).
 	SaferIdiom string `json:"safer_idiom,omitempty"`

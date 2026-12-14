@@ -77,7 +77,7 @@ func TestCLIOutputExamplesMatchPipelineOutput(t *testing.T) {
 	raw, err := os.ReadFile(cliOutputExamplesDoc)
 	require.NoError(t, err)
 	blocks := regexp.MustCompile("(?s)```console\n\\$ pg-sprite [^\n]*--json\n(.*?)```").FindAllStringSubmatch(string(raw), -1)
-	require.Len(t, blocks, 26, "the doc publishes twenty-six captured --json outputs")
+	require.Len(t, blocks, 27, "the doc publishes twenty-seven captured --json outputs")
 
 	// A live plan proves the added column against the server; a nullable
 	// column with no default is added in place, so the plan marks it
@@ -167,6 +167,27 @@ func TestCLIOutputExamplesMatchPipelineOutput(t *testing.T) {
 			Partition: `"public"."events_2026_02"`,
 			Resumable: true,
 			Unwound:   true,
+		},
+	}
+	// The stopped partitioned build's verdict is captured from a run whose
+	// caller cancelled it while a session held a partition past the
+	// cleanup's cap; TestBuildPartitionedIndexCancelCleanupGivesWayToAHeldLock
+	// reads the same field from a real run.
+	partitionedCancelled := verdict.Verdict{
+		Outcome:   verdict.OutcomeFailed,
+		Code:      string(executor.CodeCancelledByCaller),
+		Statement: "CREATE UNIQUE INDEX events_id_uq ON public.events (id, created_at)",
+		Table:     "public.events",
+		Detail: `the caller stopped the partitioned index build before it finished; it left index "public"."events_id_uq" on "public"."events", ` +
+			"which a partition created later under public.events gets as a valid copy, and the returned error says why; " +
+			`the rerun finishes it, or to back out, run DROP INDEX "public"."events_id_uq"; ` +
+			"the partition indexes of public.events built before the stop stay; run the same statement again to resume from them",
+		PartitionedIndexCleanup: &verdict.PartitionedIndexCleanup{
+			Remaining: []verdict.PartitionedIndexLeftover{{
+				Index: `"public"."events_id_uq"`,
+				Table: `"public"."events"`,
+				Drop:  `DROP INDEX "public"."events_id_uq"`,
+			}},
 		},
 	}
 	// The changed-source refusal is a live run's, stopped in verifying and
@@ -366,7 +387,7 @@ func TestCLIOutputExamplesMatchPipelineOutput(t *testing.T) {
 	tunedRefused, ok := migrate.DesiredFileRefusal(tunedErr, accounts.Statements()[0].SQL())
 	require.True(t, ok, "a storage parameter difference is a desired-file refusal: %v", tunedErr)
 
-	want := []any{metadataOnly, saferIdiom, executed, acceptedBlocking, failedSequence, dataFault, partitionedDataFault, sourceChanged, modeMismatch, cutoverHolder, rewriteRequired,
+	want := []any{metadataOnly, saferIdiom, executed, acceptedBlocking, failedSequence, dataFault, partitionedDataFault, partitionedCancelled, sourceChanged, modeMismatch, cutoverHolder, rewriteRequired,
 		copyAndSwapRouted, executedViaCopyAndSwap, executedKeepingOld, backendUnavailable, partitionedBuild, partitionedBuilt, partitioned,
 		destructiveRefused, destructive, dropNote, lintReport, partitionsRefused, diff, typeFileRefused, tunedRefused}
 	for i, w := range want {

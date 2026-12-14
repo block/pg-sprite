@@ -192,6 +192,11 @@ func partitionedIndexFailureVerdict(st statement.Statement, err error) verdict.V
 	}
 	if lost, ok := errors.AsType[*executor.PartitionedIndexLockLostError](err); ok {
 		v.Detail = partitionedIndexLockLostDetail(v.Table, lost)
+		if len(lost.Leftovers) > 0 || lost.ReadBack != nil {
+			v.PartitionedIndexCleanup = &verdict.PartitionedIndexCleanup{
+				Remaining: verdictLeftovers(lost.Leftovers), Unverified: lost.ReadBack != nil,
+			}
+		}
 		return v
 	}
 	if _, commitUnknown := errors.AsType[*executor.CommitOutcomeUnknownError](err); commitUnknown {
@@ -208,8 +213,13 @@ func partitionedIndexFailureVerdict(st statement.Statement, err error) verdict.V
 		v.Detail = partitionedIndexDataFaultDetail(v.Table, fault)
 		return v
 	}
-	if detail, cancelled := partitionedIndexCancelDetail(v.Table, err); cancelled {
-		v.Detail = detail
+	if cancelled, ok := partitionedIndexCancel(err); ok {
+		v.Detail = partitionedIndexCancelDetail(v.Table, cancelled)
+		if len(cancelled.Removed) > 0 || len(cancelled.Leftovers) > 0 {
+			v.PartitionedIndexCleanup = &verdict.PartitionedIndexCleanup{
+				Removed: cancelled.Removed, Remaining: verdictLeftovers(cancelled.Leftovers),
+			}
+		}
 		return v
 	}
 	if executor.Code(v.Code).Permanent() {
@@ -295,33 +305,54 @@ func partitionedIndexDataFaultDetail(table string, fault *verdict.PartitionedInd
 // again recovers a failed partition build's leftover and resumes. A unique
 // build removes the ON ONLY indexes it created that nothing is attached to;
 // the detail names them, and each that remains with the DROP INDEX that
-// removes it. It reports false for every other failure, and for a stop whose
-// code an unknown commit or an invariant violation decides, which keep their
-// own details.
-func partitionedIndexCancelDetail(table string, err error) (string, bool) {
-	cancelled, ok := errors.AsType[*executor.PartitionedIndexCancelError](err)
-	if !ok {
-		return "", false
-	}
-	var parts []string
-	switch cancelled.Code() {
-	case executor.CodeCancelledByCaller:
-		parts = []string{"the caller stopped the partitioned index build before it finished"}
-	case executor.CodeCancelledExternally:
+// removes it, read from the same Leftovers the verdict's
+// partitioned_index_cleanup field carries.
+func partitionedIndexCancelDetail(table string, cancelled *executor.PartitionedIndexCancelError) string {
+	parts := []string{"the caller stopped the partitioned index build before it finished"}
+	if cancelled.Code() == executor.CodeCancelledExternally {
 		parts = []string{"the partitioned index build was cancelled from outside it (Tracker.CancelBuild or pg_cancel_backend) before it finished"}
-	default:
-		return "", false
 	}
 	if len(cancelled.Removed) > 0 {
 		parts = append(parts, fmt.Sprintf("it removed %s, which it had created and no partition index was attached to, so no partition created later inherits it",
 			strings.Join(cancelled.Removed, ", ")))
 	}
-	for _, name := range cancelled.Remaining {
-		parts = append(parts, fmt.Sprintf("it left index %s, which a partition created later under %s gets as a valid copy, and the returned error says why; "+
-			"the rerun finishes it, or to back out, run DROP INDEX %s", name, table, name))
+	for _, l := range cancelled.Leftovers {
+		parts = append(parts, fmt.Sprintf("it left index %s on %s, which a partition created later under %s gets as a valid copy, and the returned error says why; "+
+			"the rerun finishes it, or to back out, run %s", pgx.Identifier{l.Schema, l.Index}.Sanitize(), pgx.Identifier{l.Schema, l.Table}.Sanitize(), table, l.Drop))
 	}
 	parts = append(parts, fmt.Sprintf("the partition indexes of %s built before the stop stay; run the same statement again to resume from them", table))
-	return strings.Join(parts, "; "), true
+	return strings.Join(parts, "; ")
+}
+
+// partitionedIndexCancel reads a partitioned index build stopped by its
+// caller or from outside. It reports false for every other failure, and for
+// a stop whose code an unknown commit or an invariant violation decides,
+// which keep their own details.
+func partitionedIndexCancel(err error) (*executor.PartitionedIndexCancelError, bool) {
+	cancelled, ok := errors.AsType[*executor.PartitionedIndexCancelError](err)
+	if !ok {
+		return nil, false
+	}
+	switch cancelled.Code() {
+	case executor.CodeCancelledByCaller, executor.CodeCancelledExternally:
+		return cancelled, true
+	}
+	return nil, false
+}
+
+// verdictLeftovers is the verdict's form of the indexes a partitioned index
+// build left: each index and its table schema-qualified and quoted, with the
+// statement that removes it.
+func verdictLeftovers(leftovers []executor.PartitionedIndexLeftover) []verdict.PartitionedIndexLeftover {
+	var out []verdict.PartitionedIndexLeftover
+	for _, l := range leftovers {
+		out = append(out, verdict.PartitionedIndexLeftover{
+			Index: pgx.Identifier{l.Schema, l.Index}.Sanitize(),
+			Table: pgx.Identifier{l.Schema, l.Table}.Sanitize(),
+			Drop:  l.Drop,
+		})
+	}
+	return out
 }
 
 // partitionedIndexLockLostDetail says what a partitioned index build whose

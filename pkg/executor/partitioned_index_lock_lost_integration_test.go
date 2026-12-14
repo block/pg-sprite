@@ -11,6 +11,7 @@ import (
 
 	"github.com/block/pg-sprite/pkg/dbconn"
 	"github.com/block/pg-sprite/pkg/executor"
+	"github.com/block/pg-sprite/pkg/verdict"
 )
 
 // While CREATE UNIQUE INDEX pt150_b_region_uq ON pt150 (b, region) builds
@@ -27,10 +28,8 @@ func TestBuildPartitionedIndexNamesWhatItLeftWhenItsLockSessionIsTerminated(t *t
 		release := holdSnapshot(t, f, `SELECT 1`)
 		leaf := f.derived(t, "pt150_b_region_uq", "pt150_eu")
 
-		_, err := runAndStop(t, func(ctx context.Context) error {
-			_, err := executor.BuildPartitionedIndex(ctx, f.cfg, f.pool, mustPreflight(t, f.pool, f.schema, "pt150"), pt150UniqueIndex(f.schema), buildBudget)
-			return err
-		}, f.buildWaitsForSnapshots(t, "pt150_eu"), func(context.CancelFunc) {
+		var v verdict.Verdict
+		_, err := runAndStop(t, migrateBuild(t, f, f.pool, nil, &v), f.buildWaitsForSnapshots(t, "pt150_eu"), func(context.CancelFunc) {
 			holder, found, err := dbconn.LookupTableLockHolder(t.Context(), f.pool, f.schema, "pt150")
 			require.NoError(t, err)
 			require.True(t, found, "the build holds pt150's table lock")
@@ -56,6 +55,9 @@ func TestBuildPartitionedIndexNamesWhatItLeftWhenItsLockSessionIsTerminated(t *t
 		assert.Equal(t, "pt150_eu", eu.Table)
 		assert.False(t, eu.Partitioned)
 		assert.Equal(t, "DROP INDEX CONCURRENTLY "+pgx.Identifier{f.schema, leaf}.Sanitize(), eu.Drop)
+		requireCleanupField(t, v, executor.CodeInvariantViolation, f.schema, []verdict.PartitionedIndexLeftover{
+			{Index: pgx.Identifier{f.schema, leaf}.Sanitize(), Table: pgx.Identifier{f.schema, "pt150_eu"}.Sanitize(), Drop: eu.Drop},
+		})
 
 		// Nothing was dropped without the lock: both are still there, and
 		// the drops the error names remove them.

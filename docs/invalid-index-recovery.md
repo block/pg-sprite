@@ -352,6 +352,10 @@ drops nothing at all, a unique build's data-fault unwind included; its error, a
 and left, the failed partition build's own included, with the exact `DROP INDEX` (or
 `DROP INDEX CONCURRENTLY` for a partition's index) in `Drop`. Find what ended the lock
 session first, then finish the build by rerunning it or back out with those statements.
+Through `pg-sprite migrate --json` or `migrate.Run`, the verdict's
+`partitioned_index_cleanup` lists the same indexes after any of these stops: `removed`, and
+in `remaining` each one left with its `table` and the exact `drop` statement
+([example](cli-output-examples.md#a-partitioned-index-build-stopped-before-it-finished-cancelled-by-caller--exit-1)).
 
 Rolling back leaves two kinds of partition index behind, since neither is attached to the
 parent's: a partition index the killed build had built under its derived name but not yet

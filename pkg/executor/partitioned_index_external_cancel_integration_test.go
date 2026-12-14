@@ -15,6 +15,7 @@ import (
 	"github.com/block/pg-sprite/pkg/dbconn"
 	"github.com/block/pg-sprite/pkg/executor"
 	"github.com/block/pg-sprite/pkg/progress"
+	"github.com/block/pg-sprite/pkg/verdict"
 )
 
 // pgCancelMidBuild runs the pt150 unique build through pool and, while the
@@ -25,17 +26,24 @@ import (
 // the cancel, and the build's error.
 func pgCancelMidBuild(t *testing.T, f partitionedFixture, pool *pgxpool.Pool, partition string) (time.Duration, error) {
 	t.Helper()
-	partitionOID := f.tableOID(t, partition)
 	return runAndStop(t, func(ctx context.Context) error {
 		_, err := executor.BuildPartitionedIndex(ctx, f.cfg, pool, mustPreflight(t, pool, f.schema, "pt150"), pt150UniqueIndex(f.schema), buildBudget)
 		return err
-	}, f.buildWaitsForSnapshots(t, partition), func(context.CancelFunc) {
+	}, f.buildWaitsForSnapshots(t, partition), pgCancelBuildOf(t, f, partition))
+}
+
+// pgCancelBuildOf is a stop for runAndStop that cancels the concurrent
+// build of partition's index with pg_cancel_backend.
+func pgCancelBuildOf(t *testing.T, f partitionedFixture, partition string) func(context.CancelFunc) {
+	t.Helper()
+	partitionOID := f.tableOID(t, partition)
+	return func(context.CancelFunc) {
 		var signalled bool
 		require.NoError(t, f.pool.QueryRow(t.Context(), `
 			SELECT pg_cancel_backend(pid) FROM pg_stat_progress_create_index
 			 WHERE relid = $1`, partitionOID).Scan(&signalled))
 		require.True(t, signalled, "the build's backend accepts the cancel")
-	})
+	}
 }
 
 // trackerCancelMidBuild is pgCancelMidBuild with the cancel sent the way a
@@ -139,7 +147,9 @@ func TestBuildPartitionedIndexExternalCancelCleanupGivesWayToAHeldLock(t *testin
 		t.Cleanup(slowLocks.Close)
 		release := holdSnapshot(t, f, fmt.Sprintf(`SELECT count(*) FROM %s.pt150_us`, f.schema))
 
-		elapsed, err := pgCancelMidBuild(t, f, slowLocks, "pt150_eu")
+		var v verdict.Verdict
+		elapsed, err := runAndStop(t, migrateBuild(t, f, slowLocks, nil, &v), f.buildWaitsForSnapshots(t, "pt150_eu"),
+			pgCancelBuildOf(t, f, "pt150_eu"))
 
 		cancelled := requireCancelledExternally(t, err)
 		// The cleanup's cap is five seconds; the rest of the bound is the
@@ -152,6 +162,7 @@ func TestBuildPartitionedIndexExternalCancelCleanupGivesWayToAHeldLock(t *testin
 		require.Error(t, cancelled.Unwind)
 		assert.Contains(t, cancelled.Unwind.Error(), "ran out of its budget", "the cap, not a lock_timeout, ended the drop's wait")
 		assert.Contains(t, err.Error(), "DROP INDEX "+parent, "the error names the statement that removes the index")
+		requireCleanupField(t, v, executor.CodeCancelledExternally, f.schema, nil)
 
 		release()
 		f.exec(t, "DROP INDEX %s", parent)

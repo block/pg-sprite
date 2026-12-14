@@ -151,6 +151,7 @@ func TestMigrateReportsDuplicateRowsInAPartitionAsADataFault(t *testing.T) {
 		Resumable: true,
 		Unwound:   true,
 	}, first.PartitionedIndexFault, "the fault names February and its index, says the build removed what it made, and a rerun runs once the rows are corrected")
+	assert.Nil(t, first.PartitionedIndexCleanup, "a data fault reports what it removed in partitioned_index_fault, not as a stop's cleanup")
 	assert.False(t, first.Abandoned, "no copy-and-swap run was abandoned")
 	assert.Zero(t, first.FailedStep, "no native sequence step failed, so an adapter has no --restart to send")
 	assert.Zero(t, indexCountIn(t, pool, schema),

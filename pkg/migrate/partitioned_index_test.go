@@ -131,6 +131,7 @@ func TestPartitionedIndexFailureVerdictSaysWhatAUniqueBuildRemoved(t *testing.T)
 		assert.Contains(t, v.Detail, "so no partition created later inherits it")
 		assert.Contains(t, v.Detail, "builds the index from the beginning")
 		assert.NotContains(t, v.Detail, "leaving the index of billing.orders invalid")
+		assert.Nil(t, v.PartitionedIndexCleanup, "the data fault keeps its own field")
 	})
 	t.Run("the parent's index remains", func(t *testing.T) {
 		v := partitionedIndexFailureVerdict(st, &executor.PartitionedIndexUnwindError{
@@ -149,6 +150,7 @@ func TestPartitionedIndexFailureVerdictSaysWhatAUniqueBuildRemoved(t *testing.T)
 		assert.Contains(t, v.Detail, `could not remove every index it had made, and the returned error says why: "billing"."orders_id_uq" remain`)
 		assert.Contains(t, v.Detail, "gets a valid copy of each partitioned index among them")
 		assert.Contains(t, v.Detail, "correct the rows, then run the same statement again")
+		assert.Nil(t, v.PartitionedIndexCleanup, "the data fault names what remains in its own field")
 	})
 }
 
@@ -168,22 +170,47 @@ func TestPartitionedIndexFailureVerdictNamesWhatACancelRemovedAndLeft(t *testing
 		assert.Contains(t, v.Detail, `it removed "billing"."orders_id_uq"`)
 		assert.Contains(t, v.Detail, "run the same statement again to resume")
 		assert.NotContains(t, v.Detail, "it left index")
+		assert.Equal(t, &verdict.PartitionedIndexCleanup{Removed: []string{`"billing"."orders_id_uq"`}}, v.PartitionedIndexCleanup)
+		assert.Nil(t, v.PartitionedIndexFault, "a stop is not a data fault, so the verdict stays off its correct-the-rows route")
 	})
 	t.Run("left", func(t *testing.T) {
 		v := partitionedIndexFailureVerdict(st, &executor.PartitionedIndexCancelError{Err: stopped, Cause: context.Canceled,
-			Remaining: []string{`"billing"."orders_id_uq"`}, Unwind: context.DeadlineExceeded})
+			Remaining: []string{`"billing"."orders_id_uq"`},
+			Leftovers: []executor.PartitionedIndexLeftover{
+				{Schema: "billing", Index: "orders_id_uq", Table: "orders", OID: 16390, Partitioned: true, Drop: `DROP INDEX "billing"."orders_id_uq"`},
+			},
+			Unwind: context.DeadlineExceeded})
 		assert.Equal(t, string(executor.CodeCancelledByCaller), v.Code)
-		assert.Contains(t, v.Detail, `it left index "billing"."orders_id_uq"`)
+		assert.Contains(t, v.Detail, `it left index "billing"."orders_id_uq" on "billing"."orders"`)
 		assert.Contains(t, v.Detail, `to back out, run DROP INDEX "billing"."orders_id_uq"`)
+		assert.Equal(t, &verdict.PartitionedIndexCleanup{Remaining: []verdict.PartitionedIndexLeftover{
+			{Index: `"billing"."orders_id_uq"`, Table: `"billing"."orders"`, Drop: `DROP INDEX "billing"."orders_id_uq"`},
+		}}, v.PartitionedIndexCleanup)
 	})
 	t.Run("from outside", func(t *testing.T) {
 		outside := fmt.Errorf("build the index of partition billing.orders_2026_02: %w", executor.ErrCancelledExternally)
 		v := partitionedIndexFailureVerdict(st, &executor.PartitionedIndexCancelError{Err: outside,
-			Removed: []string{`"billing"."orders_id_uq"`}})
+			Removed:   []string{`"billing"."orders_id_uq"`},
+			Remaining: []string{`"billing"."orders_2026_q1_id_uq"`},
+			Leftovers: []executor.PartitionedIndexLeftover{
+				{Schema: "billing", Index: "orders_2026_q1_id_uq", Table: "orders_2026_q1", OID: 16392, Partitioned: true, Drop: `DROP INDEX "billing"."orders_2026_q1_id_uq"`},
+			}})
 		assert.Equal(t, string(executor.CodeCancelledExternally), v.Code)
 		assert.Contains(t, v.Detail, "cancelled from outside it (Tracker.CancelBuild or pg_cancel_backend)")
 		assert.Contains(t, v.Detail, `it removed "billing"."orders_id_uq"`)
+		assert.Contains(t, v.Detail, `run DROP INDEX "billing"."orders_2026_q1_id_uq"`)
 		assert.Contains(t, v.Detail, "run the same statement again to resume")
+		assert.Equal(t, &verdict.PartitionedIndexCleanup{
+			Removed: []string{`"billing"."orders_id_uq"`},
+			Remaining: []verdict.PartitionedIndexLeftover{
+				{Index: `"billing"."orders_2026_q1_id_uq"`, Table: `"billing"."orders_2026_q1"`, Drop: `DROP INDEX "billing"."orders_2026_q1_id_uq"`},
+			},
+		}, v.PartitionedIndexCleanup)
+	})
+	t.Run("a build that was not unique", func(t *testing.T) {
+		v := partitionedIndexFailureVerdict(st, &executor.PartitionedIndexCancelError{Err: stopped, Cause: context.Canceled})
+		assert.Equal(t, string(executor.CodeCancelledByCaller), v.Code)
+		assert.Nil(t, v.PartitionedIndexCleanup, "nothing removed and nothing tracked left, so no field")
 	})
 }
 
@@ -204,6 +231,21 @@ func TestPartitionedIndexFailureVerdictNamesWhatALostLockLeft(t *testing.T) {
 	assert.Contains(t, v.Detail, `it left index "billing"."orders_id_uq" on "billing"."orders"; to back out, run DROP INDEX "billing"."orders_id_uq"`)
 	assert.Contains(t, v.Detail, `run DROP INDEX CONCURRENTLY "billing"."orders_id_uq_p16397"`)
 	assert.Nil(t, v.PartitionedIndexFault)
+	assert.Equal(t, &verdict.PartitionedIndexCleanup{Remaining: []verdict.PartitionedIndexLeftover{
+		{Index: `"billing"."orders_id_uq"`, Table: `"billing"."orders"`, Drop: `DROP INDEX "billing"."orders_id_uq"`},
+		{Index: `"billing"."orders_id_uq_p16397"`, Table: `"billing"."orders_2026_02"`, Drop: `DROP INDEX CONCURRENTLY "billing"."orders_id_uq_p16397"`},
+	}}, v.PartitionedIndexCleanup, "the lost lock drops nothing, so nothing is removed and every leftover is named")
+
+	t.Run("read-back failed", func(t *testing.T) {
+		v := partitionedIndexFailureVerdict(st, &executor.PartitionedIndexLockLostError{Err: lockLost,
+			Leftovers: []executor.PartitionedIndexLeftover{
+				{Schema: "billing", Index: "orders_id_uq", Table: "orders", OID: 16390, Partitioned: true, Drop: `DROP INDEX "billing"."orders_id_uq"`},
+			},
+			ReadBack: errors.New("conn closed")})
+		require.NotNil(t, v.PartitionedIndexCleanup)
+		assert.True(t, v.PartitionedIndexCleanup.Unverified, "the detail says some may be gone; the field says the same")
+		assert.Contains(t, v.Detail, "may already be gone")
+	})
 }
 
 // The documented routing rule for a failed data-fault verdict

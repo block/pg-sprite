@@ -65,6 +65,9 @@ type PartitionedIndexCancelError struct {
 	// was lost. Each is removed with DROP INDEX and its name, which Error
 	// spells out.
 	Remaining []string
+	// Leftovers is Remaining with each index's table and the DROP INDEX
+	// that removes it, one entry per name, in the same order.
+	Leftovers []PartitionedIndexLeftover
 	// Unwind is why an index remains; nil when Remaining is empty. It is
 	// reached through this field and not through Unwrap, so a cleanup cap
 	// that ran out never reads as the caller's own deadline.
@@ -177,13 +180,31 @@ func (f *partitionedIndexFlow) cancelCleanup(ctx context.Context, stopErr, calle
 		for _, root := range roots {
 			out.Remaining = append(out.Remaining, pgx.Identifier{root.schema, root.name}.Sanitize())
 		}
+		out.Leftovers = remainingLeftovers(roots, out.Remaining)
 		out.Unwind = fmt.Errorf("%w: the table lock was lost, so nothing proves another run is excluded and the build drops nothing: %w",
 			ErrPartitionedIndexUnwindUnproven, lost)
 		return out
 	}
 	out.Removed, out.Remaining, out.Unwind = f.unwindRoots(ctx, roots, unwindUnattachedOnly, lock)
+	out.Leftovers = remainingLeftovers(roots, out.Remaining)
 	if out.Unwind != nil && errors.Is(context.Cause(ctx), errCleanupBudgetSpent) {
 		out.Unwind = fmt.Errorf("%w (%s): %w", errCleanupBudgetSpent, sessionCleanupTimeout, out.Unwind)
+	}
+	return out
+}
+
+// remainingLeftovers is, for each quoted name in remaining, the root of that
+// name as a leftover with its table and DROP INDEX, in remaining's order.
+// unwindRoots names each root by its quoted schema and name, so every name
+// in remaining is one root's.
+func remainingLeftovers(roots []relationFacts, remaining []string) []PartitionedIndexLeftover {
+	byName := make(map[string]relationFacts, len(roots))
+	for _, root := range roots {
+		byName[pgx.Identifier{root.schema, root.name}.Sanitize()] = root
+	}
+	var out []PartitionedIndexLeftover
+	for _, name := range remaining {
+		out = append(out, onlyIndexLeftover(byName[name]))
 	}
 	return out
 }
