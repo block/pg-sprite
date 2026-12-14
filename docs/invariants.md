@@ -846,7 +846,11 @@ whole build, confirms from the pool that the backend holding it is in the pool's
 (`ErrInvariantViolation` otherwise), runs every step under the session's `Bind` context, and
 reports a lost lock as `ErrInvariantViolation` wrapping `dbconn.ErrTableLockLost` whatever the
 cancelled step reported, so a build the loss cancelled never carries a retryable invalid-index
-code (`TestBuildPartitionedIndexReportsALostTableLockAsAnInvariantViolation`); `pkg/executor`
+code (`TestBuildPartitionedIndexReportsALostTableLockAsAnInvariantViolation`), drops nothing,
+and names what it created and left as `PartitionedIndexLockLostError.Leftovers`, each with its
+`DROP` statement, while the step's error stays out of the chain
+(`TestBuildPartitionedIndexNamesWhatItLeftWhenItsLockSessionIsTerminated`,
+`TestALostLockAfterADataFaultNamesWhatTheBuildLeftAndDropsNothing`); `pkg/executor`
 `AttachPartitionOnline` (`pkg/executor/attach_partition_flow.go`) holds the parent's lock the
 same way, through the same `runUnderParentLock`, for every step from the proofs to the `ATTACH`,
 so a second run on the parent is refused with `TableLockHeldError` before it reads anything
@@ -1255,7 +1259,8 @@ capped at `sessionCleanupTimeout` (LK-2), and whatever it cannot prove, lock, or
 within the cap stays, named in `PartitionedIndexCancelError.Remaining` with its `DROP INDEX`.
 Every drop after a stop of `BuildPartitionedIndex` first proves, in its own transaction, that
 the table's advisory lock is held by the run's lock session (LK-1); a lock it cannot prove,
-or one already reported lost, drops nothing.
+or one already reported lost, drops nothing, and a lost lock's error names what the run left
+as `PartitionedIndexLockLostError.Leftovers`.
 The one invalid index the diff does drop is a partitioned table's unfinished build's
 leftover the desired file no longer declares (`unfinished-partitioned-index-drop`), proven
 not building under the table's advisory lock and `ACCESS EXCLUSIVE` and re-read by OID

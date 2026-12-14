@@ -323,8 +323,10 @@ that follow from the caller's context still running:
   runs before its first step. A lock the keepalive has already reported lost
   runs no transaction. Either way nothing is dropped, and the error names each
   index with the `DROP INDEX` that removes it; a lost lock makes the outcome
-  `invariant-violation` as it always does. The data-fault unwind and a
-  caller's cancel run the same in-transaction check.
+  `invariant-violation` as it always does, with the leftovers typed on
+  `*PartitionedIndexLockLostError` ([locks and budgets](#locks-and-budgets)).
+  The data-fault unwind and a caller's cancel run the same in-transaction
+  check.
 - **The cap counts from the cleanup's start.** Nothing else ends the cleanup,
   so `sessionCleanupTimeout` starts when the cleanup does, and the build
   returns at most 2 × `sessionCleanupTimeout` (10 s) after its cancelled
@@ -516,7 +518,19 @@ ST-7 when a name moved:
 - A lock that is lost voids the run: the flow's context ends with it, and the
   error joins `ErrInvariantViolation` and `dbconn.ErrTableLockLost` (LK-1),
   whatever the interrupted step reported, so a lost lock is never a retryable
-  `invalid-index-*` outcome.
+  `invalid-index-*` outcome. Without the lock the build drops nothing: no
+  data-fault unwind, no cleanup after a cancel. The error is a
+  `*PartitionedIndexLockLostError`: its `Leftovers` name each index this run
+  created that is still in place and invalid, read back by identity on a
+  read-only transaction capped at `sessionCleanupTimeout` — the parent's
+  `ON ONLY` index, each unattached sub-partitioned partition's, and the
+  failed partition build's own invalid index — each a
+  `PartitionedIndexLeftover` whose `Drop` is the statement that removes it
+  (`DROP INDEX` for an `ON ONLY` index, `DROP INDEX CONCURRENTLY` for a
+  leaf's). `Step` keeps the interrupted step's error, outside the error
+  chain, so its own type and code never route an outcome the lost lock
+  voids; `ReadBack` says when the read failed and every candidate is listed
+  instead.
 - A step's transaction rolls back under a detached context bounded by
   `sessionCleanupTimeout`, so a cancelled run leaves no transaction open on a
   pooled connection.
