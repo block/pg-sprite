@@ -45,7 +45,8 @@ func eventsFacts() planner.Facts {
 }
 
 // alterReport rebuilds a migrate --dry-run plan report the way runDryRun
-// does: canonicalize, classify with facts, route, convert.
+// does: canonicalize, classify with facts, route, convert, and name each
+// column the statement adds, drops, or retypes.
 func alterReport(t *testing.T, sql, schema, table string, facts planner.Facts) plan.Report {
 	t.Helper()
 	canonical, err := statement.Canonical(sql)
@@ -64,6 +65,9 @@ func alterReport(t *testing.T, sql, schema, table string, facts planner.Facts) p
 		require.NoError(t, err)
 		report.Statements = append(report.Statements, ps)
 	}
+	ops, err := statement.ParseOps(canonical)
+	require.NoError(t, err)
+	report.Advisories = schemadiff.AlterRowTypeAdvisories(ops)
 	report.Fingerprint = plan.Fingerprint(report.Statements)
 	return report
 }
@@ -331,9 +335,6 @@ func TestCLIOutputExamplesMatchPipelineOutput(t *testing.T) {
 		}
 	}
 	dropNote.Fingerprint = plan.Fingerprint(dropNote.Statements)
-	// The dropped column changes the table's row type, which a live diff
-	// reports (schemadiff.RowTypeAdvisories).
-	dropNote.Advisories = []schemadiff.Advisory{{Kind: schemadiff.AdvisoryRowTypeChange, Column: "note"}}
 	plan.RefuseDestructive(&dropNote)
 
 	lintReport, err := lint.Check("CREATE INDEX users_email_idx ON users (email);\n" +

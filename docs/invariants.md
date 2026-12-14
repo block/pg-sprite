@@ -2551,7 +2551,7 @@ invariant forbids. That keeps the cleanup half. It gives up the other half when 
 file no longer names the index at all: no statement is planned, so a desired state that
 removes an index the build never delivered converges to zero statements. The observation is
 not discarded, though — the plan report carries it as an `invalid-index-undeclared`
-advisory (see [plan-report.md](plan-report.md#advisory-kinds-advisorieskind-diff-source-only)), outside the statements and
+advisory (see [plan-report.md](plan-report.md#advisory-kinds-advisorieskind)), outside the statements and
 the fingerprint, so the empty plan says "no changes to run; the table carries an unfinished
 build" rather than "converged". The trade is preferred to the alternatives — a name-based
 drop, or a fabricated change — because the plan stays executable and never destroys a build

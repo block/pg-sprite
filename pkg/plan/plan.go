@@ -151,7 +151,10 @@ import (
 // migrate --dry-run plan carries when the submitted statement's comments
 // were removed before it was planned, and which the fingerprint does not
 // cover.
-const FormatVersion = 59
+// Version 60 carries the advisories field on a migrate --dry-run plan
+// too, with a row-type-change advisory for each column the submitted
+// statement adds, drops, or retypes.
+const FormatVersion = 60
 
 // Source identifies which front door derived the plan.
 type Source string
@@ -516,8 +519,9 @@ type Report struct {
 	// drop, the enum labels the file no longer lists, which PostgreSQL
 	// cannot drop, and the columns the plan adds, drops, or retypes, which
 	// fail the application's prepared statements whose result type they
-	// change. Present only on a diff-source plan whose table or type
-	// exists, and only when there is something to report.
+	// change. Present only on a plan whose table or type exists, and only
+	// when there is something to report: a diff-source plan carries every
+	// kind, and an alter-source plan only row-type-change.
 	// Advisory, not executable — the change list and the destructive gate
 	// are unaffected, and an empty Statements with an advisory present
 	// means the table is not clean even though there is nothing to run.
