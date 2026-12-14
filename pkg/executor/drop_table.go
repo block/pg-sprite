@@ -65,7 +65,7 @@ const sqlstateWrongObjectType = "42809"
 // A COMMIT that does not return success reports *CommitOutcomeUnknownError:
 // the table may be gone, so the caller inspects the catalog before retrying.
 func ExecuteDropTable(ctx context.Context, pool *pgxpool.Pool, schema, table, definition string, b Budget, retry RetryPolicy) error {
-	return executeDropTable(ctx, pool, schema, table, definition, b, retry, nil, dropTableStatement)
+	return executeDropTable(ctx, pool, schema, table, definition, b, retry, nil, dropTableStatement())
 }
 
 // ExecuteDropTableWithProgress runs ExecuteDropTable, with the same checks
@@ -82,21 +82,40 @@ func ExecuteDropTableWithProgress(ctx context.Context, pool *pgxpool.Pool, schem
 	tracker.Start(1, progress.OperationOptimistic)
 	tracker.StartStep(1, progress.OperationOptimistic, "DROP TABLE "+pgx.Identifier{schema, table}.Sanitize())
 	defer func() { tracker.Finish(err) }()
-	return executeDropTable(ctx, pool, schema, table, definition, b, retry, tracker, dropTableStatement)
+	return executeDropTable(ctx, pool, schema, table, definition, b, retry, tracker, dropTableStatement())
 }
 
 // removeTable is the statement a table drop attempt ends with, run under
 // the table's lock once the table is proven to be the reviewed one:
 // DROP TABLE for ExecuteDropTable, the move into a quarantine schema for
-// ExecuteQuarantineTable. target is the table's sanitized qualified name.
-type removeTable func(ctx context.Context, tx pgx.Tx, target string, b Budget) error
+// ExecuteQuarantineTable. run is the statement, given the table's
+// sanitized qualified name; outcome is what it does to the table, which
+// every refusal of the attempt names as not done.
+type removeTable struct {
+	outcome removal
+	run     func(ctx context.Context, tx pgx.Tx, target string, b Budget) error
+}
+
+// removal is what a table drop attempt does to the table, as its
+// refusals word it: "nothing was dropped" or "nothing was moved".
+type removal string
+
+const (
+	tableDropped removal = "dropped"
+	tableMoved   removal = "moved"
+)
+
+// nothing is the clause a refusal of an attempt ends with.
+func (r removal) nothing() string { return "nothing was " + string(r) }
 
 // dropTableStatement drops target without CASCADE.
-func dropTableStatement(ctx context.Context, tx pgx.Tx, target string, b Budget) error {
-	if _, err := tx.Exec(ctx, "DROP TABLE "+target); err != nil {
-		return dropTableError(err, b, "DROP TABLE "+target)
-	}
-	return nil
+func dropTableStatement() removeTable {
+	return removeTable{outcome: tableDropped, run: func(ctx context.Context, tx pgx.Tx, target string, b Budget) error {
+		if _, err := tx.Exec(ctx, "DROP TABLE "+target); err != nil {
+			return dropTableError(err, b, tableDropped, "DROP TABLE "+target)
+		}
+		return nil
+	}}
 }
 
 // executeDropTable is ExecuteDropTable, reporting the wait outside the lock
@@ -164,21 +183,21 @@ func dropTableAttempt(ctx context.Context, pool *pgxpool.Pool, schema, table, de
 	if err := RefuseCommitWaitingOnMissingStandby(ctx, tx); err != nil {
 		return err
 	}
-	if err := refuseNonTableBeforeLock(ctx, tx, schema, table, target, b); err != nil {
+	if err := refuseNonTableBeforeLock(ctx, tx, schema, table, target, b, remove.outcome); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(ctx, "LOCK TABLE ONLY "+target+" IN ACCESS EXCLUSIVE MODE"); err != nil {
 		if pgErr, ok := errors.AsType[*pgconn.PgError](err); ok && pgErr.Code == sqlstateWrongObjectType {
 			// The name now stands for a relation LOCK TABLE refuses, such
 			// as a sequence or a materialized view: not the reviewed table.
-			return fmt.Errorf("%w: %s is no longer a table; re-plan: %w", ErrDroppedObjectDrift, target, err)
+			return fmt.Errorf("%w: %s is no longer a table; %s; re-plan: %w", ErrDroppedObjectDrift, target, remove.outcome.nothing(), err)
 		}
-		return dropTableError(err, b, "lock "+target+" to check it before dropping it")
+		return dropTableError(err, b, remove.outcome, "lock "+target+" to check it before removing it")
 	}
-	if err := refuseDroppedTableDrift(ctx, tx, schema, table, definition, target, b); err != nil {
+	if err := refuseDroppedTableDrift(ctx, tx, schema, table, definition, target, b, remove.outcome); err != nil {
 		return err
 	}
-	if err := remove(ctx, tx, target, b); err != nil {
+	if err := remove.run(ctx, tx, target, b); err != nil {
 		return err
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -196,7 +215,7 @@ func dropTableAttempt(ctx context.Context, pool *pgxpool.Pool, schema, table, de
 // tables under it. A name that is missing is left to the lock, which
 // reports it. The check under the lock still runs: the name can be
 // replaced between this read and the lock.
-func refuseNonTableBeforeLock(ctx context.Context, tx pgx.Tx, schema, table, target string, b Budget) error {
+func refuseNonTableBeforeLock(ctx context.Context, tx pgx.Tx, schema, table, target string, b Budget, outcome removal) error {
 	var kind string
 	// INV: CO-9 — every catalog name in this query is pg_catalog-qualified.
 	err := tx.QueryRow(ctx, `
@@ -208,41 +227,42 @@ func refuseNonTableBeforeLock(ctx context.Context, tx pgx.Tx, schema, table, tar
 	case errors.Is(err, pgx.ErrNoRows):
 		return nil
 	case err != nil:
-		return dropTableError(err, b, "read the kind of "+target+" before locking it")
+		return dropTableError(err, b, outcome, "read the kind of "+target+" before locking it")
 	case kind == "r" || kind == "p":
 		return nil
 	}
-	return fmt.Errorf("%w: %s is no longer a table (relkind %q), read before locking it; re-plan", ErrDroppedObjectDrift, target, kind)
+	return fmt.Errorf("%w: %s is no longer a table (relkind %q), read before locking it; %s; re-plan", ErrDroppedObjectDrift, target, kind, outcome.nothing())
 }
 
 // refuseDroppedTableDrift reads schema.table under the lock the caller
 // holds and refuses unless it still has the reviewed definition and is a
 // table whose drop removes nothing beyond it and changes no table above it.
-func refuseDroppedTableDrift(ctx context.Context, tx pgx.Tx, schema, table, definition, target string, b Budget) error {
+// Each refusal says that outcome, the attempt's removal, did not happen.
+func refuseDroppedTableDrift(ctx context.Context, tx pgx.Tx, schema, table, definition, target string, b Budget, outcome removal) error {
 	m, err := schemadiff.IntrospectTx(ctx, tx, schema, table)
 	switch {
 	case errors.Is(err, schemadiff.ErrTableNotFound):
-		return fmt.Errorf("%w: %s, read under its lock; nothing was dropped", ErrTableNotFound, target)
+		return fmt.Errorf("%w: %s, read under its lock; %s", ErrTableNotFound, target, outcome.nothing())
 	case errors.Is(err, schemadiff.ErrNotTable):
-		return fmt.Errorf("%w: %s is no longer a table; re-plan: %w", ErrDroppedObjectDrift, target, err)
+		return fmt.Errorf("%w: %s is no longer a table; %s; re-plan: %w", ErrDroppedObjectDrift, target, outcome.nothing(), err)
 	case err != nil:
-		return dropTableError(err, b, "read "+target+" before dropping it")
+		return dropTableError(err, b, outcome, "read "+target+" before removing it")
 	}
 	if live := schemadiff.DroppedTableDefinition(m); live != definition {
-		return fmt.Errorf("%w: %s is now\n%s\nnot the\n%s\nthe plan reviewed; re-plan",
-			ErrDroppedObjectDrift, target, live, definition)
+		return fmt.Errorf("%w: %s is now\n%s\nnot the\n%s\nthe plan reviewed; %s; re-plan",
+			ErrDroppedObjectDrift, target, live, definition, outcome.nothing())
 	}
 	if m.PartitionKey != "" {
 		return fmt.Errorf("%w: %s is partitioned, and dropping a partitioned table drops its partitions, "+
-			"which the plan did not review", ErrDroppedObjectHasDescendants, target)
+			"which the plan did not review; %s", ErrDroppedObjectHasDescendants, target, outcome.nothing())
 	}
 	if len(m.InheritanceChildren) != 0 {
 		return fmt.Errorf("%w: %s has inheritance children, and dropping it would drop them too, "+
-			"which the plan did not review", ErrDroppedObjectHasDescendants, target)
+			"which the plan did not review; %s", ErrDroppedObjectHasDescendants, target, outcome.nothing())
 	}
 	if hasParent(m) {
-		return fmt.Errorf("%w: %s; dropping it removes rows the table above it holds, which the plan did not review",
-			ErrDroppedTableHasParent, target)
+		return fmt.Errorf("%w: %s; dropping it removes rows the table above it holds, which the plan did not review; %s",
+			ErrDroppedTableHasParent, target, outcome.nothing())
 	}
 	return nil
 }
@@ -255,17 +275,18 @@ func hasParent(m schemadiff.Model) bool {
 
 // dropTableError types a failed statement of a table drop attempt: a
 // budget, a missing table or schema, or the server's refusal over objects
-// that depend on the table. Anything else names what failed.
-func dropTableError(err error, b Budget, what string) error {
+// that depend on the table, the last two saying outcome did not happen.
+// Anything else names what failed.
+func dropTableError(err error, b Budget, outcome removal, what string) error {
 	if budgetErr := asBudgetError(err, b); budgetErr != nil {
 		return fmt.Errorf("%s: %w", what, budgetErr)
 	}
 	if pgErr, ok := errors.AsType[*pgconn.PgError](err); ok {
 		switch pgErr.Code {
 		case sqlstateUndefinedTable, sqlstateInvalidSchemaName:
-			return fmt.Errorf("%s: %w; nothing was dropped: %w", what, ErrTableNotFound, err)
+			return fmt.Errorf("%s: %w; %s: %w", what, ErrTableNotFound, outcome.nothing(), err)
 		case sqlstateDependentObjectsStillExist:
-			return fmt.Errorf("%s: %w; nothing was dropped: %w", what, ErrDroppedTableHasDependents, err)
+			return fmt.Errorf("%s: %w; %s: %w", what, ErrDroppedTableHasDependents, outcome.nothing(), err)
 		}
 	}
 	return fmt.Errorf("%s: %w", what, err)
