@@ -130,22 +130,26 @@ func TestWithDropErrorReportsALeftoverScratchDatabase(t *testing.T) {
 
 // What a source file declares and no target file does is named after the
 // file sections, in load order, so a target with no file for a table does
-// not read as converged.
+// not read as converged. A partition only the source declares is named on
+// its own, even when a target file declares the parent's other partitions.
 func TestSourceOnlyObjectsListsWhatNoTargetFileDeclares(t *testing.T) {
 	source := writeDesiredTree(t, map[string]string{
 		"types/status.sql":  "CREATE TYPE status AS ENUM ('new');\n",
 		"tables/users.sql":  "CREATE TABLE users (id bigint PRIMARY KEY);\n",
 		"tables/audit.sql":  "CREATE TABLE audit (id bigint PRIMARY KEY);\n",
 		"tables/events.sql": "CREATE TABLE events (id bigint PRIMARY KEY);\n",
+		"partitions/metrics.sql": "CREATE TABLE metrics_2026 PARTITION OF metrics FOR VALUES FROM ('2026-01-01') TO ('2027-01-01');\n" +
+			"CREATE TABLE metrics_2027 PARTITION OF metrics FOR VALUES FROM ('2027-01-01') TO ('2028-01-01');\n",
 	})
 	target := writeDesiredTree(t, map[string]string{
-		"users.sql": "CREATE TABLE users (id bigint PRIMARY KEY, email text);\n",
+		"users.sql":   "CREATE TABLE users (id bigint PRIMARY KEY, email text);\n",
+		"metrics.sql": "CREATE TABLE metrics_2027 PARTITION OF metrics FOR VALUES FROM ('2027-01-01') TO ('2028-01-01');\n",
 	})
 	sourcePaths, err := findDesiredFiles(source, nil)
 	require.NoError(t, err)
 	targetPaths, err := findDesiredFiles(target, nil)
 	require.NoError(t, err)
-	assert.Equal(t, []string{"enum type status", "table audit", "table events"},
+	assert.Equal(t, []string{"enum type status", "table audit", "table events", "partition metrics_2026"},
 		sourceOnlyObjects(classifyDesiredFiles(sourcePaths), classifyDesiredFiles(targetPaths)))
 }
 

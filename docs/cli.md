@@ -569,8 +569,8 @@ summary:
 
 - It takes every `*.sql` file under the directory and checks them in the load
   order `diff --desired DIR` uses: enum type files first, then sequence
-  files, then table files, then each file pg-sprite does not admit, which has
-  its refusal as its section. `--exclude GLOB` leaves files out as it does
+  files, then table files, then partitions files, then each file pg-sprite
+  does not admit, which has its refusal as its section. `--exclude GLOB` leaves files out as it does
   for `diff`.
 - Two files that declare one object fail the run before any file is
   checked, as they fail `diff`, with an error naming every such file.
@@ -695,13 +695,14 @@ summary:
   the database does not have yet, fails or is refused as it would alone.
 - Two files that declare one object, such as a copied `orders.sql` left in
   two folders, fail the run before it connects, with an error naming every
-  such file. A table and a sequence of one name count as one object, as they
-  do in PostgreSQL.
+  such file. A table, a sequence, and a partition of one name count as one
+  object, as they do in PostgreSQL, and so do two partitions files for one
+  parent, since each reports the live partitions it does not declare.
 - Files run in load order: enum type files first, then sequence files, then
-  table files, each kind in path order. A file pg-sprite does not admit as a
-  desired file, such as a seed file of `INSERT`s, has kind `unsupported`,
-  comes last, and has its refusal as its section; the other files are still
-  diffed.
+  table files, then partitions files, each kind in path order. A file
+  pg-sprite does not admit as a desired file, such as a seed file of
+  `INSERT`s, has kind `unsupported`, comes last, and has its refusal as its
+  section; the other files are still diffed.
 - The run reports the files it finds. A table that is live but declared by
   no file, such as one whose file was deleted, is not mentioned; which
   tables a schema keeps is the schema owner's to decide
@@ -714,9 +715,9 @@ summary:
   that matches nothing fails the run before it connects. Repeat it or
   comma-separate for several. Without it, pass the subdirectory you want
   checked, such as `--desired schema/tables`.
-- `--foreign-key-schema` applies to the table files; the enum type and
-  sequence files beside them, which declare no foreign key, are diffed
-  without it.
+- `--foreign-key-schema` applies to the table files; the enum type,
+  sequence, and partitions files beside them, which declare no foreign key,
+  are diffed without it.
 - The exit code is the worst file's: 1 when any file failed (a read or
   database error, or input that is not SQL), else 2 when any file was
   refused (a refused admission or a plan with a refused statement), else 0,
@@ -725,8 +726,8 @@ summary:
 - `--json` prints one document: `format_version` (this document's version,
   `1`), `directory`, `files` in load order, and `summary` with the counts
   `files`, `changes`, `no_changes`, `refused`, and `errors`. Each `files`
-  entry has `path`, `kind` (`enum_type`, `sequence`, `table`, or
-  `unsupported`), `outcome` (`changes`, `no_changes`, `refused`, or
+  entry has `path`, `kind` (`enum_type`, `sequence`, `table`, `partitions`,
+  or `unsupported`), `outcome` (`changes`, `no_changes`, `refused`, or
   `error`), and either `result`, the document `diff --json` prints for that
   file alone (a plan report or a refusal verdict), or `error`, the message of
   a file that failed.
@@ -829,6 +830,20 @@ run ends by planning again to confirm nothing is left.
   inserts it ahead of one, and `migrate --desired` runs them. A file that
   drops, renames, or reorders a live label is refused, since PostgreSQL cannot
   remove or move one.
+- A file can instead declare the partitions of one partitioned table: only
+  `CREATE TABLE name PARTITION OF parent FOR VALUES ...` statements, with
+  unqualified names that resolve in `--schema`, and comments if you like.
+  The parent must already exist, so apply the parent's own file first. `diff`
+  plans a `create-partition` statement for each declared partition the parent
+  lacks, and `migrate --desired` runs each as the online create `--alter`
+  gives that statement, so the parent is never locked against reads or
+  writes. The plan never drops, detaches, or re-bounds a partition, so a
+  partition manager that adds partitions at runtime keeps working: a live
+  partition the file does not declare, and a declared one the parent holds
+  under another bound (such as a catch-all the manager moved), are printed as
+  warnings and change nothing. A missing partition whose bound overlaps a
+  live one, a parent with a `DEFAULT` partition, and a file with a `DEFAULT`
+  or sub-partitioned partition are refused before anything runs.
 - Extension types named without a schema, such as `citext` installed in
   `extensions`, need `--extension-schema extensions`.
 - A foreign key into a table in another schema, such as `auth.users`, needs
@@ -1634,7 +1649,7 @@ and row, checksum, and catch-up counters directly; that snapshot is the
 $ pg-sprite migrate --dry-run --json --alter "ALTER TABLE orders ADD COLUMN ref text UNIQUE" > plan.json; echo $?
 2
 $ jq -c '{format_version, table, disposition}' plan.json
-{"format_version": 58,"table":"orders","disposition":"rewrite-required"}
+{"format_version": 59,"table":"orders","disposition":"rewrite-required"}
 ```
 
 The exit code answers the question a pipeline asks first, without parsing
