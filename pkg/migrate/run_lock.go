@@ -94,7 +94,7 @@ func holdRunLock[R any](ctx context.Context, pool *pgxpool.Pool, opts Options,
 		return zero, err
 	}
 	session, err := dbconn.AcquireRunLock(ctx, opts.Connection, opts.RunLock.Key,
-		dbconn.RunLockOptions{Wait: opts.RunLock.Wait, Keepalive: opts.RunLock.Keepalive})
+		dbconn.RunLockOptions{Wait: opts.RunLock.Wait, Keepalive: opts.RunLock.Keepalive, Logger: opts.audit()})
 	if heldErr, ok := errors.AsType[*dbconn.RunLockHeldError](err); ok {
 		// The key is held: nothing was taken, whatever closing the
 		// attempt's session reported beside it. A holder read that failed
@@ -108,9 +108,8 @@ func holdRunLock[R any](ctx context.Context, pool *pgxpool.Pool, opts Options,
 	// to the lock session before anything is planned: it proves the session
 	// reached the pool's database, where alone the key excludes anything.
 	if err := session.Confirm(ctx, pool); err != nil {
-		releaseErr := releaseRunLock(ctx, session)
-		return zero, errors.Join(fmt.Errorf("the run lock session does not hold %s in the pool's database; Options.Connection must reach the database the pool was dialed with: %w",
-			dbconn.RunLockName(opts.RunLock.Key), err), releaseErr)
+		confirmErr := firstConfirmError(session, err)
+		return zero, errors.Join(confirmErr, releaseRunLock(ctx, session, opts))
 	}
 	opts.logger().Debug("run lock acquired", "key", opts.RunLock.Key, "backend_pid", session.BackendPID())
 
@@ -118,7 +117,7 @@ func holdRunLock[R any](ctx context.Context, pool *pgxpool.Pool, opts Options,
 	result, runErr := body(lockCtx, session)
 	stop()
 	lostErr := session.Err()
-	releaseErr := releaseRunLock(ctx, session)
+	releaseErr := releaseRunLock(ctx, session, opts)
 	if lostErr == nil && releaseErr != nil {
 		lostErr = releaseErr
 	}
@@ -127,19 +126,50 @@ func holdRunLock[R any](ctx context.Context, pool *pgxpool.Pool, opts Options,
 	}
 	// INV: LK-6 — a run whose key was lost, or cannot be shown held at its
 	// end, does not report success: steps may have run unprotected.
-	lostErr = fmt.Errorf("%w (LK-6): %w: %w", dbconn.ErrInvariantViolation, dbconn.ErrRunLockLost, lostErr)
+	if !errors.Is(lostErr, dbconn.ErrRunLockLost) {
+		lostErr = fmt.Errorf("%w (LK-6): %w: %w", dbconn.ErrInvariantViolation, dbconn.ErrRunLockLost, lostErr)
+	}
 	if runErr != nil {
 		return lost(result, lostErr), fmt.Errorf("%w; the run stopped: %w", lostErr, runErr)
 	}
 	return lost(result, lostErr), lostErr
 }
 
+// firstConfirmError names why the pool could not confirm the run lock
+// before the run planned anything, err being Confirm's error. A key the
+// session lost already is that loss. A key the pool sees with no holder, or
+// another, means Options.Connection reached another database or server
+// than the pool: a wiring mistake, not a lost lock, so it does not carry
+// ErrRunLockLost. Any other error, such as a lookup that timed out or a
+// role that cannot read the session's start, is returned as it is.
+func firstConfirmError(session *dbconn.RunLockSession, err error) error {
+	name := dbconn.RunLockName(session.Key())
+	switch {
+	case session.Err() != nil:
+		return err
+	case errors.Is(err, dbconn.ErrRunLockLost):
+		return fmt.Errorf("%w (LK-6): the run lock session does not hold %s as the pool sees it; "+
+			"Options.Connection must reach the server and database the pool was dialed with: %v",
+			dbconn.ErrInvariantViolation, name, err)
+	default:
+		return fmt.Errorf("confirm %s from the pool before the run: %w", name, err)
+	}
+}
+
 // releaseRunLock releases the run lock session under a bound of its own,
-// since the run's context may already have ended.
-func releaseRunLock(ctx context.Context, session *dbconn.RunLockSession) error {
+// since the run's context may already have ended. A release whose unlock
+// succeeded but whose close failed held the key to the end, so it is
+// logged and not returned: it is no lost lock.
+func releaseRunLock(ctx context.Context, session *dbconn.RunLockSession, opts Options) error {
 	releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), dbconn.DefaultConnectTimeout)
 	defer cancel()
-	if err := session.Release(releaseCtx); err != nil {
+	err := session.Release(releaseCtx)
+	if errors.Is(err, dbconn.ErrCloseAfterRelease) {
+		opts.logger().Warn("run lock released, but its session did not close cleanly",
+			"key", session.Key(), "backend_pid", session.BackendPID(), "error", err)
+		return nil
+	}
+	if err != nil {
 		return fmt.Errorf("release %s: %w", dbconn.RunLockName(session.Key()), err)
 	}
 	return nil

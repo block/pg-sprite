@@ -298,7 +298,9 @@ $ pg-sprite migrate --desired schema/orders.sql --run-lock 0x62757a7a64656c31 --
 - A key still held when the wait ends refuses the run (exit 2, reason
   `run-lock-held`) and nothing is planned or executed; `run_lock_holders`
   names each holder's `pid`, `application_name`, and `mode` (`exclusive` or
-  `shared`).
+  `shared`). An application that calls pg-sprite must release its own hold on
+  the key first: its own session is a holder like any other, so the run waits
+  out `--run-lock-wait` and is refused naming the application.
 - If the lock's session dies or loses the key while the run holds it, the
   statement in flight is cancelled and the run stops before its next
   statement (exit 1, an `invariant-violation` error saying the run lock was

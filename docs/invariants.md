@@ -1329,7 +1329,9 @@ connection the caller keeps open:
 `TestRunRefusedWhileTheRunLockIsHeldShared`, `TestRunDesiredHoldsTheRunLockAndReleasesIt`,
 `TestRunDesiredStopsWhenTheRunLockIsLost`, `TestRunDesiredEnumTypeRefusedWhileTheRunLockIsHeld`,
 `TestRunDesiredEnumTypeHoldsTheRunLockAndReleasesIt`, `TestRunDesiredSequenceRefusedWhileTheRunLockIsHeld`,
-`TestRunDesiredPartitionsRefusedWhileTheRunLockIsHeld`, `TestRunDropTableRefusedWhileTheRunLockIsHeld`). The atomic row security change
+`TestRunDesiredPartitionsRefusedWhileTheRunLockIsHeld`, `TestRunDropTableRefusedWhileTheRunLockIsHeld`);
+`TestEveryDoorHoldsTheRunLockBeforeItExecutes` fails when an exported entry point reaches a
+statement without passing through `holdRunLock`. The atomic row security change
 confirms the key once more under the table's lock, before its one transaction.
 *Source:* LK-1's session rules, applied to a key the caller names.
 

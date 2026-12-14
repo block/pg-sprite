@@ -10,6 +10,11 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
+// ErrCloseAfterRelease reports that a lock session's unlock succeeded, so
+// the lock was held until then and is released, but closing the session's
+// connection failed. The server ends the backend when the connection goes.
+var ErrCloseAfterRelease = errors.New("the lock was released, but its session did not close cleanly")
+
 // lockSession is the dedicated PostgreSQL session that carries one
 // session-scoped advisory lock: the keepalive that confirms the lock is
 // still held, the loss signal, and the release. A TableLockSession (LK-1)
@@ -20,6 +25,10 @@ type lockSession struct {
 	what string
 	// invariant is the invariant a lost lock breaches, such as "LK-1".
 	invariant string
+	// lostSentinel, when set, is the sentinel every loss the keepalive
+	// records carries, with ErrInvariantViolation, so a caller that
+	// watches Err or Bind's cause can tell this lock's loss apart.
+	lostSentinel error
 	// ref is the lock as pg_locks reports it.
 	ref advisoryLockRef
 	// unlockSQL releases the lock, with unlockArgs bound; it returns
@@ -68,13 +77,13 @@ func (s *lockSession) monitor(ctx context.Context, keepalive time.Duration) {
 			cancel()
 			if err != nil {
 				// INV: LK-1, LK-6 — an unconfirmable dedicated session is lock loss.
-				s.markLost(fmt.Errorf("%s keepalive: %w", s.what, err))
+				s.markLost(s.lossError(fmt.Errorf("%s keepalive: %w", s.what, err)))
 				s.closeAfterLoss(ctx)
 				return
 			}
 			if !held {
 				// INV: LK-1, LK-6 — a responsive session without its lock is lock loss.
-				s.markLost(fmt.Errorf("%w: %s: %s is no longer held by its session", ErrInvariantViolation, s.invariant, s.what))
+				s.markLost(s.lossError(fmt.Errorf("%w: %s: %s is no longer held by its session", ErrInvariantViolation, s.invariant, s.what)))
 				s.closeAfterLoss(ctx)
 				return
 			}
@@ -93,6 +102,19 @@ func (s *lockSession) closeAfterLoss(parent context.Context) {
 		s.lostErr = errors.Join(s.lostErr, fmt.Errorf("close lost %s session: %w", s.what, err))
 		s.stateMu.Unlock()
 	}
+}
+
+// lossError marks err as this lock's loss: with lostSentinel, when the
+// session has one, and with ErrInvariantViolation, which a lost lock
+// breaches.
+func (s *lockSession) lossError(err error) error {
+	if s.lostSentinel == nil {
+		return err
+	}
+	if errors.Is(err, ErrInvariantViolation) {
+		return fmt.Errorf("%w: %w", s.lostSentinel, err)
+	}
+	return fmt.Errorf("%w (%s): %w: %w", ErrInvariantViolation, s.invariant, s.lostSentinel, err)
 }
 
 func (s *lockSession) markLost(err error) {
@@ -148,7 +170,9 @@ func (s *lockSession) Err() error {
 
 // Release unlocks and closes the dedicated session. Calls after the first
 // return the first call's result. A lock the session no longer held at the
-// unlock is reported as ErrInvariantViolation.
+// unlock is reported as ErrInvariantViolation. A close that fails after the
+// unlock succeeded is reported as ErrCloseAfterRelease: the lock was held
+// to the end and is released.
 func (s *lockSession) Release(ctx context.Context) error {
 	s.releaseMu.Lock()
 	defer s.releaseMu.Unlock()
@@ -174,6 +198,9 @@ func (s *lockSession) Release(ctx context.Context) error {
 	}
 	closeErr := s.conn.Close(ctx)
 	s.opMu.Unlock()
+	if err == nil && closeErr != nil {
+		closeErr = fmt.Errorf("%w: %s session: %w", ErrCloseAfterRelease, s.what, closeErr)
+	}
 	result := errors.Join(err, closeErr)
 	s.stateMu.Lock()
 	s.releaseErr = result

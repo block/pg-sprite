@@ -162,7 +162,8 @@ type Options struct {
 	// Audit receives the operator records; nil discards them. A deliberate
 	// safety override (the force, destructive, blocking, block-writes, and
 	// restart acknowledgements) is recorded at Warn, and a resumed
-	// copy-and-swap run at Info. The verdict's Forced field is the
+	// copy-and-swap run, and a run lock other sessions hold while the run
+	// waits for it, at Info. The verdict's Forced field is the
 	// machine-readable record of an override and is always set, so the
 	// run's outcome never depends on this logger; the CLI wires an
 	// always-on stderr handler here so these records are visible even

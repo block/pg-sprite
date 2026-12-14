@@ -3,6 +3,7 @@ package dbconn_test
 import (
 	"context"
 	"errors"
+	"math"
 	"testing"
 	"time"
 
@@ -55,7 +56,7 @@ func TestRunLockConflictsOnlyWithTheSingleBigintKey(t *testing.T) {
 	assert.GreaterOrEqual(t, heldErr.Waited, wait, "the whole wait is spent retrying before the refusal")
 	assert.Equal(t, []dbconn.RunLockHolder{{
 		PID: exclusive.PgConn().PID(), ApplicationName: "relay-migrator", Mode: dbconn.RunLockModeExclusive,
-	}}, heldErr.Holders)
+	}}, withoutStarts(t, heldErr.Holders))
 	_, err = exclusive.Exec(t.Context(), "SELECT pg_advisory_unlock($1::bigint)", applicationKey)
 	require.NoError(t, err)
 
@@ -72,7 +73,7 @@ func TestRunLockConflictsOnlyWithTheSingleBigintKey(t *testing.T) {
 		{PID: first.PgConn().PID(), ApplicationName: "relay-deletion-a", Mode: dbconn.RunLockModeShared},
 		{PID: second.PgConn().PID(), ApplicationName: "relay-deletion-b", Mode: dbconn.RunLockModeShared},
 	}
-	assert.ElementsMatch(t, want, heldErr.Holders)
+	assert.ElementsMatch(t, want, withoutStarts(t, heldErr.Holders))
 	for _, conn := range []*pgx.Conn{first, second} {
 		_, err := conn.Exec(t.Context(), "SELECT pg_advisory_unlock_shared($1::bigint)", applicationKey)
 		require.NoError(t, err)
@@ -134,7 +135,8 @@ func TestRunLockLossIsReported(t *testing.T) {
 	require.True(t, terminated)
 	select {
 	case <-session.Done():
-		require.Error(t, session.Err())
+		require.ErrorIs(t, session.Err(), dbconn.ErrRunLockLost, "a loss the keepalive records is a lost run lock")
+		require.ErrorIs(t, session.Err(), dbconn.ErrInvariantViolation)
 	case <-time.After(runLockLossDeadline):
 		t.Fatalf("run lock loss was not detected within %s", runLockLossDeadline)
 	}
@@ -142,4 +144,47 @@ func TestRunLockLossIsReported(t *testing.T) {
 	require.ErrorIs(t, err, dbconn.ErrRunLockLost)
 	require.ErrorIs(t, err, dbconn.ErrInvariantViolation)
 	assert.Error(t, session.Release(t.Context()), "a lost session cannot release the key it lost")
+}
+
+// withoutStarts returns holders with BackendStart cleared, after checking
+// that each holder's start was read: every holder in these tests runs as the
+// role reading pg_stat_activity, which sees its own sessions' starts.
+func withoutStarts(t *testing.T, holders []dbconn.RunLockHolder) []dbconn.RunLockHolder {
+	t.Helper()
+	out := make([]dbconn.RunLockHolder, 0, len(holders))
+	for _, h := range holders {
+		assert.False(t, h.BackendStart.IsZero(), "backend %d's start is read", h.PID)
+		h.BackendStart = time.Time{}
+		out = append(out, h)
+	}
+	return out
+}
+
+// A key with its top bit set, in either 32-bit half, is split into the
+// unsigned halves pg_locks reports, so a holder of it is named in the
+// refusal and the run lock session's own grant confirms from a pool. The
+// CLI takes such keys as negative decimals, such as -1.
+func TestRunLockKeysWithHighBitsRoundTrip(t *testing.T) {
+	url := testutil.NewDatabase(t, testutil.StartPostgres(t))
+	cfg := dbconn.Config{URL: url}
+	pool, err := dbconn.NewPool(t.Context(), cfg)
+	require.NoError(t, err)
+	t.Cleanup(pool.Close)
+	for _, key := range []int64{-1, math.MinInt64, 0x80000000, 0x7fffffff80000000} {
+		holder := connectAs(t, url, "app")
+		_, err := holder.Exec(t.Context(), "SELECT pg_advisory_lock($1::bigint)", key)
+		require.NoError(t, err)
+		_, err = dbconn.AcquireRunLock(t.Context(), cfg, key, dbconn.RunLockOptions{})
+		heldErr, ok := errors.AsType[*dbconn.RunLockHeldError](err)
+		require.True(t, ok, "key %d: %v", key, err)
+		require.Len(t, heldErr.Holders, 1, "key %d", key)
+		assert.Equal(t, holder.PgConn().PID(), heldErr.Holders[0].PID, "key %d", key)
+		_, err = holder.Exec(t.Context(), "SELECT pg_advisory_unlock($1::bigint)", key)
+		require.NoError(t, err)
+
+		session, err := dbconn.AcquireRunLock(t.Context(), cfg, key, dbconn.RunLockOptions{})
+		require.NoError(t, err, "key %d", key)
+		require.NoError(t, session.Confirm(t.Context(), pool), "key %d", key)
+		require.NoError(t, session.Release(t.Context()))
+	}
 }

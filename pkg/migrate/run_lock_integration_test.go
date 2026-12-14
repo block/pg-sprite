@@ -323,3 +323,20 @@ func (f runLockFixture) relationExists(t *testing.T, name string) bool {
 		pgx.Identifier{f.schema, name}.Sanitize()).Scan(&exists))
 	return exists
 }
+
+// A run whose Options.Connection reaches another database than its pool
+// takes the key there, where it excludes nothing the run changes. The
+// pool's confirmation sees no holder, and the run fails as the wiring
+// mistake it is, an invariant violation that is not a lost run lock, with
+// nothing executed.
+func TestRunFailsWhenTheRunLockSessionReachesAnotherDatabase(t *testing.T) {
+	f := newRunLockFixture(t)
+	opts := f.options(0, 0)
+	opts.Connection = dbconn.Config{URL: testutil.NewDatabase(t, testutil.StartPostgres(t))}
+
+	st := parseOne(t, fmt.Sprintf("ALTER TABLE %s.orders ADD COLUMN region text", f.schema))
+	_, err := migrate.Run(t.Context(), f.pool, st, opts)
+	require.ErrorIs(t, err, dbconn.ErrInvariantViolation)
+	assert.NotErrorIs(t, err, dbconn.ErrRunLockLost, "a lock taken in the wrong database was never the run's to lose")
+	assert.False(t, f.columnExists(t, "region"), "nothing was executed")
+}
