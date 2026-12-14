@@ -110,6 +110,26 @@ func TestDiffRefusesTwoFilesDeclaringOneObject(t *testing.T) {
 	assert.NotContains(t, err.Error(), filepath.Join(root, "types", "orders.sql"))
 }
 
+// Two partitions files for one parent fail the run before it connects:
+// each reports every live partition it does not declare, so each would
+// flag the other's partitions. A partition named like a table another file
+// declares clashes too, as both are relations.
+func TestDiffRefusesTwoPartitionsFilesForOneParent(t *testing.T) {
+	root := writeDesiredTree(t, map[string]string{
+		"partitions/events_2026.sql": `CREATE TABLE events_2026_01 PARTITION OF events
+    FOR VALUES FROM ('2026-01-01') TO ('2026-02-01');`,
+		"partitions/events_2027.sql": `CREATE TABLE events_2027_01 PARTITION OF events
+    FOR VALUES FROM ('2027-01-01') TO ('2027-02-01');`,
+		"tables/events_2027_01.sql": "CREATE TABLE events_2027_01 (id bigint PRIMARY KEY);",
+	})
+	c := &DiffCmd{Desired: root}
+	err := c.run(t.Context(), io.Discard)
+	require.ErrorContains(t, err, "the partition set of events is declared by "+
+		filepath.Join(root, "partitions", "events_2026.sql")+", "+filepath.Join(root, "partitions", "events_2027.sql"))
+	require.ErrorContains(t, err, "events_2027_01 is declared by "+
+		filepath.Join(root, "tables", "events_2027_01.sql")+", "+filepath.Join(root, "partitions", "events_2027.sql"))
+}
+
 // Files of one kind run in full-path order, not the walk's: the walk
 // visits a/ before a.sql, while the path a.sql sorts before a/orders.sql.
 func TestClassifyDesiredFilesOrdersByFullPath(t *testing.T) {

@@ -35,6 +35,11 @@ the reviewer's distillation.
 - `statement.DesiredSequence` is a declaration, never an execution input: a desired sequence
   plan reaches the database only as a `CREATE SEQUENCE` run through the imperative pipeline
   (`preflight.CheckTableAbsent`, ST-7 confirmation), never as SQL built and executed beside it.
+- `statement.DesiredPartitions` is a declaration, never an execution input: a desired
+  partitions plan reaches the database only as `CREATE TABLE ... PARTITION OF` statements run
+  through the imperative online create of a partition (`executor.CreatePartitionOnline`),
+  never as SQL built and executed beside it, and it never drops, detaches, or re-bounds a
+  live partition.
 - Invariant enforcement points carry a `// INV: <id>` comment matching
   [docs/invariants.md](../../docs/invariants.md); violations use `ErrInvariantViolation`
   naming the ID and abort fail-closed — never a warning, never retried.

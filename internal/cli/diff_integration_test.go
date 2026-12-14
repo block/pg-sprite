@@ -228,8 +228,10 @@ func TestDiffMissingTableEmitsFullDesiredSchema(t *testing.T) {
 // A greenfield desired file the create path refuses by shape exits with the
 // refusal code in every rendering, the JSON report carries the typed
 // refusal, and the text report names the create path's own cause — the
-// same explanation the executor would give — so the author can tell a
-// PARTITION OF refusal apart from any other unsupported shape.
+// same explanation the executor would give — so the author can tell an
+// INHERITS refusal apart from any other unsupported shape. (A file of a
+// PARTITION OF alone is a partitions file, which plans the partition's
+// online create instead.)
 func TestDiffGreenfieldCreateShapeRefusal(t *testing.T) {
 	url := testutil.StartPostgres(t)
 	pool, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: url})
@@ -237,9 +239,9 @@ func TestDiffGreenfieldCreateShapeRefusal(t *testing.T) {
 	defer pool.Close()
 	schema := testutil.NewSchema(t, pool)
 	_, err = pool.Exec(t.Context(), fmt.Sprintf(
-		"CREATE TABLE %s.parent (id int, region text) PARTITION BY LIST (region)", schema))
+		"CREATE TABLE %s.parent (id int, region text)", schema))
 	require.NoError(t, err)
-	desired := "CREATE TABLE child PARTITION OF parent FOR VALUES IN ('eu');"
+	desired := "CREATE TABLE child () INHERITS (parent);"
 
 	cmd := newDiffCmd(t, url, schema, desired)
 	cmd.JSON = true
@@ -253,14 +255,14 @@ func TestDiffGreenfieldCreateShapeRefusal(t *testing.T) {
 	require.Len(t, report.Statements, 1)
 	assert.Equal(t, router.DispositionRefuse, report.Statements[0].Disposition)
 	assert.Equal(t, verdict.ReasonUnsupportedStatement, report.Statements[0].Reason)
-	assert.Equal(t, executor.CreateShapePartitionOf, report.Statements[0].Cause,
+	assert.Equal(t, executor.CreateShapeInherits, report.Statements[0].Cause,
 		"the JSON report names the create path's cause so a consumer renders it without recomputing the check")
 	assert.Empty(t, report.Statements[0].ExecSQL)
 
 	text := newDiffCmd(t, url, schema, desired)
 	var textOut strings.Builder
 	require.ErrorIs(t, text.run(t.Context(), &textOut), verdict.ErrRefused)
-	assert.Contains(t, textOut.String(), "the create path refuses this statement: PARTITION OF")
+	assert.Contains(t, textOut.String(), "the create path refuses this statement: INHERITS")
 	assert.NotContains(t, textOut.String(), "the plan creates it")
 }
 
