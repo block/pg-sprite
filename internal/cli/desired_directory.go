@@ -234,6 +234,19 @@ func findDesiredFiles(root string, exclude []string) ([]string, error) {
 // under root, so a run over two directories can require each pattern to
 // match in either of them.
 func walkDesiredFiles(root string, exclude []string, matched []bool) ([]string, error) {
+	paths, err := collectDesiredFiles(root, exclude, matched)
+	if err != nil {
+		return nil, err
+	}
+	if len(paths) == 0 {
+		return nil, fmt.Errorf("desired directory %s holds no .sql file to check", root)
+	}
+	return paths, nil
+}
+
+// collectDesiredFiles is walkDesiredFiles for a directory that may hold no
+// .sql file, such as the source of the first schema files of a project.
+func collectDesiredFiles(root string, exclude []string, matched []bool) ([]string, error) {
 	var paths []string
 	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
@@ -260,9 +273,6 @@ func walkDesiredFiles(root string, exclude []string, matched []bool) ([]string, 
 	})
 	if err != nil {
 		return nil, fmt.Errorf("read desired directory %s: %w", root, err)
-	}
-	if len(paths) == 0 {
-		return nil, fmt.Errorf("desired directory %s holds no .sql file to check", root)
 	}
 	return paths, nil
 }

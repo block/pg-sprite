@@ -144,6 +144,103 @@ func TestDiffSourceDirPlansTheTargetAgainstTheSourceOnAScratchDatabase(t *testin
 	assert.Equal(t, before, scratchDatabases(t, admin))
 }
 
+// The first schema files of a project are planned against an empty source:
+// a source directory with no .sql file, or none left after --exclude, loads
+// nothing, and every target file is planned as new.
+func TestDiffSourceDirPlansTheTargetAgainstAnEmptySource(t *testing.T) {
+	scratchURL := testutil.StartPostgres(t)
+	target := writeDesiredTree(t, map[string]string{"tables/users.sql": "CREATE TABLE users (id bigint PRIMARY KEY);\n"})
+	excluded := writeDesiredTree(t, map[string]string{"legacy/users.sql": "CREATE TABLE users (id bigint PRIMARY KEY);\n"})
+	for _, tc := range []struct {
+		name    string
+		source  string
+		exclude []string
+	}{
+		{"no sql file", t.TempDir(), nil},
+		{"every file excluded", excluded, []string{"legacy"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			diff := &DiffCmd{SourceDir: tc.source, TargetDir: target, ScratchURL: scratchURL, Schema: "public", Exclude: tc.exclude, JSON: true}
+			var out strings.Builder
+			require.NoError(t, diff.run(t.Context(), &out), out.String())
+			var report struct {
+				directoryReportForTest
+				SourceOnly []string `json:"source_only"`
+			}
+			require.NoError(t, json.Unmarshal([]byte(out.String()), &report), out.String())
+			assert.Empty(t, report.SourceOnly)
+			assert.Equal(t, desiredTally{Files: 1, Changes: 1}, report.Summary)
+			require.Len(t, report.Files, 1)
+			var usersPlan plan.Report
+			require.NoError(t, json.Unmarshal(report.Files[0].Result, &usersPlan))
+			require.Len(t, usersPlan.Statements, 1)
+			assert.Contains(t, usersPlan.Statements[0].SQL, "CREATE TABLE public.users")
+		})
+	}
+}
+
+// Source files load under the search_path an apply runs them under: --schema
+// first, then public. So a source file for a non-public schema can name a
+// type that only public holds, such as one an extension in template1
+// installs, and loads as it would apply on a live database. The server is a
+// dedicated one, since the type is created in its template1.
+func TestDiffSourceDirLoadsASourceFileThatNamesATypeInPublic(t *testing.T) {
+	scratchURL := testutil.StartPostgresWithSettings(t)
+	template, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: scratchURL, Database: "template1"})
+	require.NoError(t, err)
+	_, err = template.Exec(t.Context(), "CREATE DOMAIN public.email_address AS text")
+	template.Close()
+	require.NoError(t, err)
+
+	const users = "CREATE TABLE users (id bigint PRIMARY KEY, email email_address);\n"
+	source := writeDesiredTree(t, map[string]string{"users.sql": users})
+	target := writeDesiredTree(t, map[string]string{"users.sql": users})
+	diff := &DiffCmd{SourceDir: source, TargetDir: target, ScratchURL: scratchURL, Schema: "app", JSON: true}
+	var out strings.Builder
+	require.NoError(t, diff.run(t.Context(), &out), out.String())
+	var report directoryReportForTest
+	require.NoError(t, json.Unmarshal([]byte(out.String()), &report), out.String())
+	assert.Equal(t, desiredTally{Files: 1, NoChanges: 1}, report.Summary)
+}
+
+// A source file that fails to load fails the run, and the scratch database
+// the run created is dropped all the same.
+func TestDiffSourceDirDropsTheScratchDatabaseWhenTheSourceFailsToLoad(t *testing.T) {
+	scratchURL := testutil.StartPostgres(t)
+	admin, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: scratchURL})
+	require.NoError(t, err)
+	t.Cleanup(admin.Close)
+	before := scratchDatabases(t, admin)
+
+	source := writeDesiredTree(t, map[string]string{"orders.sql": "CREATE TABLE orders (id bigint PRIMARY KEY, customer_id bigint REFERENCES customers (id));\n"})
+	target := writeDesiredTree(t, map[string]string{"orders.sql": "CREATE TABLE orders (id bigint PRIMARY KEY);\n"})
+	diff := &DiffCmd{SourceDir: source, TargetDir: target, ScratchURL: scratchURL, Schema: "public"}
+	var out strings.Builder
+	err = diff.run(t.Context(), &out)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "load source file "+filepath.Join(source, "orders.sql")+" into the scratch database")
+	assert.Contains(t, err.Error(), `relation "customers" does not exist`)
+	assert.Equal(t, before, scratchDatabases(t, admin))
+}
+
+// An interrupted run still drops its scratch database: the drop runs on a
+// context of its own, so the cancelled context of the run does not stop it.
+func TestScratchDatabaseDropsAfterTheRunIsInterrupted(t *testing.T) {
+	scratchURL := testutil.StartPostgres(t)
+	admin, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: scratchURL})
+	require.NoError(t, err)
+	t.Cleanup(admin.Close)
+	before := scratchDatabases(t, admin)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	scratch, err := createScratchDatabase(ctx, dbconn.Config{URL: scratchURL}, "the --scratch-url server")
+	require.NoError(t, err)
+	assert.Contains(t, scratchDatabases(t, admin), scratch.name)
+	cancel()
+	require.NoError(t, scratch.drop(ctx))
+	assert.Equal(t, before, scratchDatabases(t, admin))
+}
+
 // A partitions file loads into the scratch database after its parent's
 // table file, and the target's partitions file is planned against the
 // partitions the source declares, as against a live database: only the

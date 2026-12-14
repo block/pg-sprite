@@ -70,11 +70,24 @@ func TestDiffValidateHoldsEachModeToItsOwnFlags(t *testing.T) {
 		assert.Contains(t, err.Error(), "unset PGSPRITE_URL")
 	})
 
-	t.Run("scratch url from the environment", func(t *testing.T) {
+	t.Run("scratch url from the environment with a scratch version", func(t *testing.T) {
 		t.Setenv("PGSPRITE_SCRATCH_URL", scratch)
 		_, err := parseDiff(t, "--source-dir", source, "--target-dir", target, "--scratch-version", "16")
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "unset PGSPRITE_SCRATCH_URL")
+	})
+
+	// PGSPRITE_SCRATCH_URL is exported for directory runs, so a --desired
+	// run in the same shell ignores it rather than refusing it. It never
+	// connects to that server.
+	t.Run("scratch url from the environment with desired", func(t *testing.T) {
+		t.Setenv("PGSPRITE_SCRATCH_URL", scratch)
+		c, err := parseDiff(t, "--desired", desired, "--url", live)
+		require.NoError(t, err)
+		assert.Equal(t, live, c.Diff.URL)
+		_, err = parseDiff(t, "--desired", desired, "--url", live, "--scratch-url", "postgres://postgres@other:5432/postgres")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "so drop --scratch-url")
 	})
 
 	t.Run("each mode parses with its own flags", func(t *testing.T) {

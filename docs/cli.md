@@ -789,14 +789,21 @@ summary:
   against it on every run, so a build that changed on Maven Central or in
   the cache is never run. On any other platform, pass `--scratch-url`.
 - To plan on a server you run instead, such as one with the extensions the
-  files use, pass `--scratch-url` (or set `PGSPRITE_SCRATCH_URL`); it cannot
-  be combined with `--scratch-version`. Its role needs `CREATEDB`.
+  files use, pass `--scratch-url`, or set `PGSPRITE_SCRATCH_URL`, which
+  `diff --desired` ignores. It cannot be combined with `--scratch-version`.
+  Its role needs `CREATEDB`.
+- Roles belong to the server, not to a database, so a source file whose
+  policy names a role needs a `--scratch-url` server where that role exists.
 - On that server, pg-sprite creates a database named `pg_sprite_scratch_` and
   a random suffix, loads the schema the `--source-dir` files declare into it,
   diffs every `--target-dir` file against it exactly as `diff --desired DIR`
   diffs against a live database, and drops it when the run ends, also when
   the run fails or is interrupted. It creates nothing else on the server and
   never connects to `--url`, which the run refuses, also from `PGSPRITE_URL`.
+- Source files load with `--schema` first on the search path and `public`
+  after it, as an apply runs them.
+- A source directory with no `.sql` file, or none left after `--exclude`, is
+  an empty schema, so the first schema files of a project are planned as new.
 - Every source file must be a desired file: one that is not fails the run
   before anything is created, since the plan would not describe the source.
   So do two files of one directory that declare one object. A file whose
