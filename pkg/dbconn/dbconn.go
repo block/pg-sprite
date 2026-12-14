@@ -87,12 +87,16 @@ type Config struct {
 	// post-quantum group, and any classical group it names is dropped. A
 	// server that cannot negotiate one, such as PostgreSQL before 18, one
 	// without the group in ssl_groups, or one whose TLS library does not
-	// implement it, refuses the handshake itself: the caller sees the
-	// server's TLS alert, a "remote error", not ErrNoPQTLS, which reports
-	// only a server that negotiated a classical group anyway. Behind a
-	// connection pooler or proxy the handshake's peer is the pooler, so the
-	// requirement covers the hop to it and says nothing of the hop from it
-	// to PostgreSQL.
+	// implement it, refuses the handshake with a handshake_failure alert,
+	// and a process whose GODEBUG disables the group (tlsmlkem=0) has
+	// nothing to offer; both fail with ErrNoPQTLS, as a server that
+	// negotiates a classical group anyway does, on the pool's connections,
+	// ConnectSession, and ConnectReplication alike. The error still wraps
+	// the server's alert or the client's TLS error. Any other handshake
+	// failure, such as a certificate that does not verify, is not
+	// ErrNoPQTLS. Behind a connection pooler or proxy the handshake's peer
+	// is the pooler, so the requirement covers the hop to it and says
+	// nothing of the hop from it to PostgreSQL.
 	//
 	// A connection string with an attempt that would connect without TLS,
 	// or without verifying the server certificate, is refused before
