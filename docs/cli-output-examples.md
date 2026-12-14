@@ -1430,6 +1430,72 @@ $ pg-sprite diff --desired /tmp/users.sql --json
 }
 ```
 
+### A partitions file the parent has outgrown (`partition-bound-differs`, `partition-undeclared`) — exit 0
+
+A partitions file declares the partitions of one existing parent, and `diff`
+plans a `create-partition` for each one the parent lacks. It never drops,
+detaches, or re-bounds a partition: a live partition the file does not
+declare, and a declared one the parent holds under another bound, are
+advisories each with the bounds as the server prints them, so a partition
+manager that adds months and moves its catch-all leaves the plan empty. Given
+the partitioned `events` table above with these partitions, and:
+
+```sql
+-- live: events_2026_01 FOR VALUES FROM ('2026-01-01') TO ('2026-02-01')
+--       events_2026_02 FOR VALUES FROM ('2026-02-01') TO ('2026-02-15')
+--       events_2026_03 FOR VALUES FROM ('2026-03-01') TO ('2026-04-01')
+-- /tmp/events_partitions.sql
+CREATE TABLE events_2026_01 PARTITION OF events FOR VALUES FROM ('2026-01-01') TO ('2026-02-01');
+CREATE TABLE events_2026_02 PARTITION OF events FOR VALUES FROM ('2026-02-01') TO ('2026-03-01');
+```
+
+```console
+$ pg-sprite diff --desired /tmp/events_partitions.sql
+warning[partition-bound-differs]:
+  partition "events_2026_02" (live FOR VALUES FROM ('2026-02-01') TO
+  ('2026-02-15'); file FOR VALUES FROM ('2026-02-01') TO ('2026-03-01'))
+  exists with another bound than the desired partitions file declares; the
+  plan never re-bounds a partition, so the live bound stays — expected
+  when a partition manager moves a catch-all partition at runtime
+
+warning[partition-undeclared]:
+  partition "events_2026_03" (FOR VALUES FROM ('2026-03-01') TO
+  ('2026-04-01')) is a live partition the desired partitions file does not
+  declare; the plan never drops or detaches a partition, so it stays —
+  expected when a partition manager adds partitions at runtime
+
+plan:
+  public.events (PostgreSQL 16.14) — no changes to run; the live table has every partition the file declares and 2 partition differences the plan leaves alone
+```
+
+```console
+$ pg-sprite diff --desired /tmp/events_partitions.sql --json
+{
+  "format_version": 60,
+  "source": "diff",
+  "schema": "public",
+  "table": "events",
+  "server_version": "16.14 (Debian 16.14-1.pgdg13+1)",
+  "table_exists": true,
+  "disposition": "execute",
+  "fingerprint": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "statements": [],
+  "advisories": [
+    {
+      "kind": "partition-bound-differs",
+      "partition": "events_2026_02",
+      "bound": "FOR VALUES FROM ('2026-02-01') TO ('2026-02-15')",
+      "desired_bound": "FOR VALUES FROM ('2026-02-01') TO ('2026-03-01')"
+    },
+    {
+      "kind": "partition-undeclared",
+      "partition": "events_2026_03",
+      "bound": "FOR VALUES FROM ('2026-03-01') TO ('2026-04-01')"
+    }
+  ]
+}
+```
+
 ### Refused before planning: a file that is not one table or one enum type (`unsupported-statement`) — exit 2
 
 A desired file holds one `CREATE TABLE`, its indexes, and its row security,
