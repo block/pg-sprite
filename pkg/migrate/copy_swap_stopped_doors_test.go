@@ -27,6 +27,9 @@ var stoppedRunChecks = []string{
 	// The online create of a partition's admission refuses over a run
 	// stopped on a table of the new partition's name.
 	"admitCreatePartition",
+	// A reviewed table drop reads the run of the table it names, or of the
+	// table whose shadow or retained source it names.
+	"findDropStoppedRun",
 }
 
 // executingPackages are the packages whose functions this package calls to
@@ -66,6 +69,8 @@ var executingPackages = map[string][]string{
 		"RefusalCauseOf",
 		"RefusalCauses",
 		"ShadowName",
+		"SourceOfDerivedName",
+		"WriteFenceStands",
 	},
 }
 
@@ -77,11 +82,14 @@ var stoppedRunExempt = map[string]string{
 		"table's shape, so a stopped run still resumes and finishes after it",
 	"createEnumType": "CREATE TYPE ... AS ENUM makes a type no table uses yet and locks no table, so no stopped " +
 		"run's table is under it",
-	"RunDesiredEnumType": "an enum type's plan converges a type, not a table: its empty plan reports the type " +
+	"runDesiredEnumType": "an enum type's plan converges a type, not a table: its empty plan reports the type " +
 		"converged, and its statements are CREATE TYPE or ADD VALUE, which createEnumType and addEnumValue run",
+	"runDesiredPartitions": "a partitions plan's empty result reports a partitioned table converged, and copy-and-swap " +
+		"refuses a partitioned table before it builds anything, so no run can be stopped on it; each planned partition " +
+		"runs as the online create of a partition, whose admission checks a run stopped on the new partition's name",
 	"createSequence": "CREATE SEQUENCE makes a sequence no table uses yet and locks no table, so no stopped " +
 		"run's table is under it",
-	"RunDesiredSequence": "a sequence's plan converges a sequence, not a table: its empty plan reports the " +
+	"runDesiredSequence": "a sequence's plan converges a sequence, not a table: its empty plan reports the " +
 		"sequence converged, and its one statement is CREATE SEQUENCE, which createSequence runs",
 	"dropPlannedPartitionedIndex": "it drops an index of a partitioned table, and copy-and-swap refuses a partitioned " +
 		"table before it builds anything, so no run can be stopped on it",
@@ -108,7 +116,7 @@ var stoppedRunExempt = map[string]string{
 // an executing package's function used as a value rather than called is
 // not followed.
 func TestEveryDoorChecksForAStoppedRunBeforeItExecutes(t *testing.T) {
-	w := newDoorWalk(t)
+	w := newDoorWalk(t, stoppedRunChecks, stoppedRunExempt)
 	for _, fn := range w.entries {
 		w.visit(fn, nil)
 	}
@@ -123,22 +131,33 @@ func TestEveryDoorChecksForAStoppedRunBeforeItExecutes(t *testing.T) {
 	}
 }
 
-// doorWalk is the call walk over this package's non-test source.
+// doorWalk is the call walk over this package's non-test source, from each
+// exported function to the work on a table it reaches, recording each path
+// that reaches it without a call to one of checks first.
 type doorWalk struct {
-	fset       *token.FileSet
-	funcs      map[string]*ast.FuncDecl
-	methods    map[string][]*ast.FuncDecl
-	entries    []*ast.FuncDecl
-	visited    map[*ast.FuncDecl]bool
+	checks  []string
+	exempt  map[string]string
+	fset    *token.FileSet
+	funcs   map[string]*ast.FuncDecl
+	methods map[string][]*ast.FuncDecl
+	entries []*ast.FuncDecl
+	visited map[*ast.FuncDecl]bool
+	// locals holds, for each function being walked, the names it declares
+	// itself, which shadow a package function of the same name.
+	locals     []map[string]bool
 	violations []string
 	exemptUsed map[string]bool
 }
 
-func newDoorWalk(t *testing.T) *doorWalk {
+// newDoorWalk prepares a walk that counts a call to any of checks as the
+// guard, and excuses work reached in a function exempt names.
+func newDoorWalk(t *testing.T, checks []string, exempt map[string]string) *doorWalk {
 	t.Helper()
 	entries, err := os.ReadDir(".")
 	require.NoError(t, err)
 	w := &doorWalk{
+		checks:     checks,
+		exempt:     exempt,
 		fset:       token.NewFileSet(),
 		funcs:      map[string]*ast.FuncDecl{},
 		methods:    map[string][]*ast.FuncDecl{},
@@ -162,14 +181,14 @@ func newDoorWalk(t *testing.T) *doorWalk {
 			} else {
 				w.methods[fn.Name.Name] = append(w.methods[fn.Name.Name], fn)
 			}
-			if fn.Name.IsExported() && !slices.Contains(stoppedRunChecks, fn.Name.Name) {
+			if fn.Name.IsExported() && !slices.Contains(checks, fn.Name.Name) {
 				w.entries = append(w.entries, fn)
 			}
 		}
 	}
 	require.NotEmpty(t, w.entries, "no exported function found in the package source")
-	for _, check := range stoppedRunChecks {
-		require.Contains(t, w.funcs, check, "stoppedRunChecks names %s, which the package no longer declares", check)
+	for _, check := range checks {
+		require.Contains(t, w.funcs, check, "the walk's checks name %s, which the package no longer declares", check)
 	}
 	return w
 }
@@ -181,7 +200,62 @@ func (w *doorWalk) visit(fn *ast.FuncDecl, path []string) {
 		return
 	}
 	w.visited[fn] = true
+	w.locals = append(w.locals, localNames(fn))
 	w.block(fn.Body.List, append(slices.Clone(path), fn.Name.Name))
+	w.locals = w.locals[:len(w.locals)-1]
+}
+
+// localNames lists the names fn declares: its receiver, parameters, and
+// results, and every variable or constant declared in its body, function
+// literals included. The walk resolves an identifier by name alone, so
+// without them a local such as run would be followed as the package's run.
+func localNames(fn *ast.FuncDecl) map[string]bool {
+	names := map[string]bool{}
+	addFields := func(fields *ast.FieldList) {
+		if fields == nil {
+			return
+		}
+		for _, f := range fields.List {
+			for _, name := range f.Names {
+				names[name.Name] = true
+			}
+		}
+	}
+	addFields(fn.Recv)
+	ast.Inspect(fn, func(n ast.Node) bool {
+		switch n := n.(type) {
+		case *ast.FuncType:
+			addFields(n.Params)
+			addFields(n.Results)
+		case *ast.AssignStmt:
+			if n.Tok == token.DEFINE {
+				for _, lhs := range n.Lhs {
+					if ident, ok := lhs.(*ast.Ident); ok {
+						names[ident.Name] = true
+					}
+				}
+			}
+		case *ast.RangeStmt:
+			if n.Tok == token.DEFINE {
+				for _, e := range []ast.Expr{n.Key, n.Value} {
+					if ident, ok := e.(*ast.Ident); ok {
+						names[ident.Name] = true
+					}
+				}
+			}
+		case *ast.ValueSpec:
+			for _, name := range n.Names {
+				names[name.Name] = true
+			}
+		}
+		return true
+	})
+	return names
+}
+
+// shadowed reports whether the function being walked declares name itself.
+func (w *doorWalk) shadowed(name string) bool {
+	return len(w.locals) > 0 && w.locals[len(w.locals)-1][name]
 }
 
 // block walks stmts in order until one of them passes a check, which gates
@@ -265,7 +339,8 @@ func (w *doorWalk) clauses(body *ast.BlockStmt, path []string) {
 // node walks an expression or a simple statement, records each executing
 // call in it, follows each package function it names, and reports whether
 // it calls a check. A function literal's body is walked as a block of its
-// own, and a check inside it gates nothing outside it.
+// own, and a check inside it gates nothing outside it; a function literal
+// handed to a check runs under it and is not walked.
 func (w *doorWalk) node(n ast.Node, path []string) bool {
 	if n == nil {
 		return false
@@ -289,6 +364,18 @@ func (w *doorWalk) node(n ast.Node, path []string) bool {
 			if called, ok := executingCall(n); ok {
 				w.sink(n.Pos(), called, path)
 			}
+			if w.isCheck(n.Fun) {
+				// A function literal handed to a check runs under it, as
+				// holdRunLock runs its body, so it is not walked; the
+				// other arguments are evaluated before the check runs.
+				checked = true
+				for _, arg := range n.Args {
+					if _, gated := arg.(*ast.FuncLit); !gated {
+						checked = w.node(arg, path) || checked
+					}
+				}
+				return false
+			}
 			return true
 		case *ast.SelectorExpr:
 			if pkg, ok := n.X.(*ast.Ident); ok {
@@ -304,9 +391,9 @@ func (w *doorWalk) node(n ast.Node, path []string) bool {
 			checked = w.node(n.X, path) || checked
 			return false
 		case *ast.Ident:
-			if slices.Contains(stoppedRunChecks, n.Name) {
+			if slices.Contains(w.checks, n.Name) {
 				checked = true
-			} else if fn, ok := w.funcs[n.Name]; ok {
+			} else if fn, ok := w.funcs[n.Name]; ok && !w.shadowed(n.Name) {
 				w.visit(fn, path)
 			}
 			return false
@@ -362,10 +449,16 @@ func reportsConverged(lit *ast.CompositeLit) bool {
 // is in is exempt.
 func (w *doorWalk) sink(pos token.Pos, what string, path []string) {
 	fn := path[len(path)-1]
-	if _, ok := stoppedRunExempt[fn]; ok {
+	if _, ok := w.exempt[fn]; ok {
 		w.exemptUsed[fn] = true
 		return
 	}
 	w.violations = append(w.violations, fmt.Sprintf("%s at %s, reached by %s",
 		what, w.fset.Position(pos), strings.Join(path, " -> ")))
+}
+
+// isCheck reports whether fun names one of the walk's checks.
+func (w *doorWalk) isCheck(fun ast.Expr) bool {
+	ident, ok := fun.(*ast.Ident)
+	return ok && slices.Contains(w.checks, ident.Name)
 }

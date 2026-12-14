@@ -6,12 +6,14 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/block/pg-sprite/pkg/dbconn"
 	"github.com/block/pg-sprite/pkg/decode"
+	"github.com/block/pg-sprite/pkg/executor"
 	"github.com/block/pg-sprite/pkg/preflight"
 	"github.com/block/pg-sprite/pkg/schemachange"
 	"github.com/block/pg-sprite/pkg/verdict"
@@ -114,6 +116,15 @@ func TestDiscardRefusalSortsCauses(t *testing.T) {
 	cause, ok = discardRefusal(fmt.Errorf("discard public.orders: %w: public.orders is relation 16384 again", preflight.ErrRelationExists))
 	require.True(t, ok, "a table made under the name after the proof is refused, not a failure with no report")
 	assert.Equal(t, discardCauseRelationExists, cause)
+
+	lockWait := &executor.BudgetError{Cause: executor.CauseLock, Budget: time.Second, Attempts: 1}
+	cause, ok = discardRefusal(fmt.Errorf("discard public.orders: drop shadow: %w", lockWait))
+	require.True(t, ok, "a drop that waited out its lock timeout is refused, not a failure with no report")
+	assert.Equal(t, "budget-lock-exceeded", cause, "the code migrate's verdict carries for a lock wait that ran out")
+
+	statementRan := &executor.BudgetError{Cause: executor.CauseStatement, Budget: 30 * time.Second, Attempts: 1}
+	_, ok = discardRefusal(fmt.Errorf("discard public.orders: drop shadow: %w", statementRan))
+	assert.False(t, ok, "a drop that ran past its statement timeout is not the lock budget's refusal")
 
 	_, ok = discardRefusal(errors.New("connection reset by peer"))
 	assert.False(t, ok, "an operational failure is not a refusal")

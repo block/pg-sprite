@@ -92,6 +92,10 @@ binary is pure Go, so `go install` works anywhere with no C toolchain:
 go install github.com/block/pg-sprite/cmd/pg-sprite@latest
 ```
 
+`go.mod` names the newest patch release of Go, which `go install` needs. Go 1.21
+or later downloads that release itself the first time, unless `GOTOOLCHAIN=local`
+is set; an older Go stops with `requires go >= ...` and has to be upgraded.
+
 ## Quick start
 
 ```sh
@@ -142,7 +146,7 @@ matrix is [capabilities.md](docs/capabilities.md).
 - **Destructive changes** need `--allow-destructive SCHEMA.TABLE`, and desired plans also need `--expect-fingerprint`.
 - **Index maintenance** (`DROP INDEX`, `REINDEX`) runs from `migrate --alter` only as an accepted blocking change ([passthrough](docs/lock-budgeted-passthrough.md)); a desired file drops an index concurrently under `--allow-destructive` and `--expect-fingerprint`, and a partitioned table's index only as an accepted blocking drop. The exception on both front doors is the invalid leftover of an unfinished partitioned index build: a desired file that no longer declares it, or `migrate --alter "DROP INDEX name"`, drops it with no `--accept-blocking`, once no build of it is running ([how](docs/partitioned-index-build-design.md#rolling-back-an-unfinished-build)).
 - **Non-table objects** such as views, functions, and triggers are outside the declarative model, apart from creating an enum type and adding its labels, and creating a sequence. A schema listed with `--extension-schema` lends a table only objects an extension installs.
-- **Tables are never dropped**; that stays with the owner of the whole schema.
+- **Tables are never dropped by a plan**; which tables a schema keeps stays with the owner of the whole schema, who runs a reviewed drop of one table with `migrate --drop-table` ([how](docs/cli.md#drop-a-table-whose-file-was-deleted)).
 
 ## Exit codes
 
