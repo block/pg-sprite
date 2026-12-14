@@ -80,6 +80,10 @@ var noRewriteCases = map[string][]noRewriteCase{
 		{name: "constant default", setup: noRewriteFixture, statement: "ALTER TABLE %[1]s.t ADD COLUMN c text NOT NULL DEFAULT 'active'"},
 		{name: "stable default", setup: noRewriteFixture, statement: "ALTER TABLE %[1]s.t ADD COLUMN c timestamptz DEFAULT now()"},
 	},
+	"add-column-with-inline-check": {
+		{name: "unnamed check with a constant default", setup: noRewriteFixture, statement: "ALTER TABLE %[1]s.t ADD COLUMN status text NOT NULL DEFAULT 'new' CHECK (status IN ('new', 'reviewed'))"},
+		{name: "named check reading another column", setup: noRewriteFixture, statement: "ALTER TABLE %[1]s.t ADD COLUMN max_qty int DEFAULT 1000 CONSTRAINT t_qty_within_max CHECK (qty <= max_qty)"},
+	},
 	"add-constraint-not-valid-using-index-validate-constraint": {
 		{name: "check not valid", setup: noRewriteFixture, statement: "ALTER TABLE %[1]s.t ADD CONSTRAINT t_qty_check CHECK (qty > 0) NOT VALID"},
 		{

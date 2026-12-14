@@ -141,6 +141,16 @@ is a smoke tour of the built binary, not a second test suite.
   `ADD CONSTRAINT c CHECK (...)` and sets only the added `CHECK`'s `NOT VALID` flags, as
   `AddNotValid` does for a lone add, keeping the drop, the name, and the expression as parsed;
   every other shape is refused.
+  A sixth executable-SQL edit is permitted for the safer sequence of a single-command
+  `ALTER TABLE ... ADD COLUMN` whose only inline constraints, beside its `DEFAULT`, `NULL`, and
+  `NOT NULL`, are plain `CHECK`s: `SplitInlineChecks` removes those checks from the parsed column,
+  and reprints, through the deparser, one `ALTER TABLE` on the statement's own relation node that
+  carries the `ADD COLUMN` and then each check, its expression node unchanged, as
+  `ADD CONSTRAINT ... NOT VALID`, followed by one `VALIDATE CONSTRAINT` each. An unnamed check is
+  given the name the server would choose (`defaultConstraintName`, as `AddNotValid` does). It
+  refuses an inline `UNIQUE`,
+  `PRIMARY KEY`, or `REFERENCES`, a `NO INHERIT` or `DEFERRABLE` check, `IF NOT EXISTS`, and any
+  other command beside the `ADD COLUMN`, rather than carry them.
   A separate comparison-only exception permits `RowSecurityChange.CanonicalSQLForNamespace` to erase
   only the validated operation target's schema on a fresh parsed tree. The comparison key
   must already include the canonical namespace and table.
