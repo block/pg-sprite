@@ -178,13 +178,24 @@ func renderPolicy(b *strings.Builder, target string, p Policy) error {
 	}
 	b.WriteString(";\n")
 	if p.Comment != nil {
-		// E-string quoting preserves both quotes and backslashes regardless of
-		// standard_conforming_strings. Names use identifier quoting above.
-		comment := strings.ReplaceAll(*p.Comment, `\`, `\\`)
-		comment = strings.ReplaceAll(comment, "'", "''")
-		fmt.Fprintf(b, "COMMENT ON POLICY %s ON %s IS E'%s';\n", name, target, comment)
+		renderPolicyComment(b, target, p)
 	}
 	return nil
+}
+
+// renderPolicyComment renders p's COMMENT ON POLICY, IS NULL when p has no
+// comment, which removes one.
+func renderPolicyComment(b *strings.Builder, target string, p Policy) {
+	name := pgx.Identifier{p.Name}.Sanitize()
+	if p.Comment == nil {
+		fmt.Fprintf(b, "COMMENT ON POLICY %s ON %s IS NULL;\n", name, target)
+		return
+	}
+	// E-string quoting preserves both quotes and backslashes regardless of
+	// standard_conforming_strings. The name uses identifier quoting.
+	comment := strings.ReplaceAll(*p.Comment, `\`, `\\`)
+	comment = strings.ReplaceAll(comment, "'", "''")
+	fmt.Fprintf(b, "COMMENT ON POLICY %s ON %s IS E'%s';\n", name, target, comment)
 }
 
 // ErrOnlyTableDiffers marks the error DiffWithRowSecurity returns when the
@@ -232,7 +243,15 @@ func rowSecurityEqual(a, b RowSecurity) bool {
 	return slices.EqualFunc(a.Policies, b.Policies, policyEqual)
 }
 
+// policyEqual reports whether a and b are the same policy with the same
+// comment, the comparison the convergence check makes.
 func policyEqual(a, b Policy) bool {
+	return policyDefinitionEqual(a, b) && optionalTextEqual(a.Comment, b.Comment)
+}
+
+// policyDefinitionEqual reports whether a and b are the same policy, its
+// comment aside: everything that decides who reads or writes which rows.
+func policyDefinitionEqual(a, b Policy) bool {
 	if a.Name != b.Name || a.Command != b.Command {
 		return false
 	}
@@ -245,10 +264,7 @@ func policyEqual(a, b Policy) bool {
 	if !optionalTextEqual(a.Using, b.Using) {
 		return false
 	}
-	if !optionalTextEqual(a.WithCheck, b.WithCheck) {
-		return false
-	}
-	return optionalTextEqual(a.Comment, b.Comment)
+	return optionalTextEqual(a.WithCheck, b.WithCheck)
 }
 
 func optionalTextEqual(a, b *string) bool {

@@ -103,9 +103,8 @@ func ReviewRowSecurity(schema string, live, desired Model) (RowSecurityReview, e
 			if policyAudienceWidens(old, next) {
 				c.Impact = AccessMayWiden
 			}
-			comparison := old
-			comparison.Comment = next.Comment
-			if policyEqual(comparison, next) {
+			// A comment grants nothing, so a comment-only edit is never may-widen.
+			if policyDefinitionEqual(old, next) {
 				c.Impact = AccessMetadataOnly
 			}
 		}

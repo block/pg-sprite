@@ -56,10 +56,14 @@ Changing an RLS definition can widen access even when no data is deleted.
 4. If RLS already matches, finish without policy DDL. Otherwise change only what differs:
    drop each live policy the file removes or defines differently, apply ENABLE/DISABLE or
    FORCE/NO FORCE only where the setting changes, then create each new or changed policy
-   with its comment. A policy matches when its name, command, permissive or restrictive
-   mode, roles, `USING`, `WITH CHECK`, and comment all match, so a policy the file keeps
-   as it is keeps its catalog row. A renamed policy is a drop and a create, and every drop
-   runs before any create because a policy name is unique per table.
+   with its comment, and last set the comment of each policy whose comment alone changes.
+   A policy is replaced when its name, command, permissive or restrictive mode, roles,
+   `USING`, or `WITH CHECK` differ. When only its comment differs, the run issues
+   `COMMENT ON POLICY ... IS '...'`, or `IS NULL` when the file drops the comment, and the
+   policy keeps its catalog row, as does a policy the file keeps as it is. A renamed
+   policy is a drop and a create, and every drop runs before any create because a policy
+   name is unique per table. Comment statements come after every statement that changes
+   access; they name a policy that exists before and after, so they conflict with none.
    Live SQL is rendered from the inspected desired catalog, not replayed from the input.
 5. Read back the complete definition. Commit only if it matches the desired model.
 
@@ -262,7 +266,8 @@ This binds the SQL to review, not every detail of the earlier database state.
 For example, editing the predicate of a policy the reviewed plan already replaces
 leaves the SQL unchanged, because the plan drops and recreates that policy either
 way. Editing a policy the reviewed plan left alone changes the SQL, since the plan
-now replaces it too, and the run refuses. Changes to roles,
+now replaces it too, or comments on it when only its comment was edited, and the
+run refuses. Changes to roles,
 helper functions, grants, and authentication remain outside the table lock.
 Orchestrators still own replan, consent, and application authorization tests.
 There are no new CLI flags, approval tokens, or fingerprints.
