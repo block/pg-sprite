@@ -85,6 +85,43 @@ func TestLintSourceDirJSONCarriesEachFilesDocument(t *testing.T) {
 	assert.Equal(t, verdict.OutcomeRefused, refusal.Outcome)
 }
 
+// A file that is not valid SQL fails in its own section rather than being
+// refused: the section prints the parse error, the summary counts it as an
+// error, and the run exits 1 after the other files are checked. --json
+// carries the error in the file's entry.
+func TestLintSourceDirFailsAFileThatIsNotValidSQL(t *testing.T) {
+	root := writeDesiredTree(t, map[string]string{
+		"users.sql": "CREATE TABLE users (id bigint PRIMARY KEY);",
+		"bad.sql":   "CREATE TABLE (",
+	})
+	bad := filepath.Join(root, "bad.sql")
+
+	var out strings.Builder
+	err := (&LintCmd{SourceDir: root}).runLint(strings.NewReader(""), &out)
+	require.Error(t, err)
+	require.NotErrorIs(t, err, verdict.ErrRefused, "a parse failure is an error, not a refusal")
+	assert.EqualError(t, err, "1 of 2 desired files failed; each failure is reported with its file")
+	code, _ := exitStatus(err)
+	assert.Equal(t, exitFailed, code)
+	text := out.String()
+	const parseErr = `parse desired schema: line 1, column 14: syntax error at or near "("`
+	assert.Contains(t, text, "desired file: "+bad+" (unsupported)\n\nerror:\n  "+parseErr+"\n")
+	assert.Contains(t, text, filepath.Join(root, "users.sql")+" — no findings")
+	assert.True(t, strings.HasSuffix(text, "summary:\n  2 files: 1 clean, 0 refused, 1 error\n"), text)
+
+	out.Reset()
+	err = (&LintCmd{SourceDir: root, JSON: true}).runLint(strings.NewReader(""), &out)
+	require.Error(t, err)
+	var report lintDirectoryReport
+	require.NoError(t, json.Unmarshal([]byte(out.String()), &report), out.String())
+	assert.Equal(t, lintTally{Files: 2, Clean: 1, Errors: 1}, report.Summary)
+	require.Len(t, report.Files, 2)
+	assert.Equal(t, bad, report.Files[1].Path)
+	assert.Equal(t, lintOutcomeError, report.Files[1].Outcome)
+	assert.Equal(t, parseErr, report.Files[1].Error)
+	assert.Empty(t, report.Files[1].Result)
+}
+
 // --source-dir names its own input and already checks desired files, so it
 // refuses a file argument and --desired, and --exclude needs it.
 func TestLintValidateRefusesIncoherentSourceDirFlags(t *testing.T) {
