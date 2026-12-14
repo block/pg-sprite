@@ -302,6 +302,12 @@ func (o Options) retry() executor.RetryPolicy {
 // Options.AllowDestructive names its table; an acknowledged run's verdict
 // carries AllowedDestructive.
 //
+// A statement statement.ParseOneRemovingComments removed comments from runs
+// as the statement without them, and every verdict Run returns for it
+// carries CommentsRemoved. A commented statement from statement.ParseOne
+// keeps its comments, and Run returns statement.ErrCommentLoss, with a zero
+// verdict, where it would reprint the statement.
+//
 // The plain DROP INDEX of an invalid index of a partitioned table, the
 // leftover of an unfinished partitioned index build, runs as the proven
 // drop of that leftover ([RunsUnfinishedPartitionedIndexDrop]): under the
@@ -339,7 +345,7 @@ func (o Options) retry() executor.RetryPolicy {
 func Run(ctx context.Context, pool *pgxpool.Pool, st statement.Statement, opts Options) (v verdict.Verdict, err error) {
 	opts.startProgress(1)
 	defer func() { opts.finishProgress(v.Outcome, err) }()
-	return holdRunLock(ctx, pool, opts,
+	v, err = holdRunLock(ctx, pool, opts,
 		func(e *dbconn.RunLockHeldError) verdict.Verdict {
 			return runLockHeldVerdict(st.SQL(), qualified(st), e)
 		},
@@ -347,6 +353,24 @@ func Run(ctx context.Context, pool *pgxpool.Pool, st statement.Statement, opts O
 		func(ctx context.Context, _ *dbconn.RunLockSession) (verdict.Verdict, error) {
 			return run(ctx, pool, st, opts, 1, nil, nil, nil, nil)
 		})
+	if v.Outcome != "" {
+		v = DiscloseCommentsRemoved(st, v)
+	}
+	return v, err
+}
+
+// DiscloseCommentsRemoved returns v, a verdict reached for st, saying
+// whether st's comments were removed before it was gated and planned, and
+// naming st by its Shown form where v names it by the blanked text, so a
+// verdict never shows the runs of spaces that replaced the comments. Run
+// applies it to every verdict it returns; a host that reports a verdict it
+// reached without Run, such as Gate's or AdmitDestructive's, applies it too.
+func DiscloseCommentsRemoved(st statement.Statement, v verdict.Verdict) verdict.Verdict {
+	v.CommentsRemoved = st.CommentsRemoved()
+	if v.Statement == st.SQL() {
+		v.Statement = st.Shown()
+	}
+	return v
 }
 
 // run is Run for a statement that may be a diff-planned index adoption,
@@ -406,6 +430,9 @@ func runStatement(ctx context.Context, pool *pgxpool.Pool, st statement.Statemen
 	}
 	if st.Kind() == statement.KindCreateEnumType {
 		return createEnumType(ctx, pool, st, opts, step, logger)
+	}
+	if st.Kind() == statement.KindCreateSequence {
+		return createSequence(ctx, pool, st, opts, step, logger)
 	}
 	if st.Kind() == statement.KindCreateTable {
 		// Past the gate, a CREATE TABLE is the PARTITION OF the online

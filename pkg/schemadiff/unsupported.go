@@ -2,8 +2,9 @@ package schemadiff
 
 import "fmt"
 
-// UnsupportedCause names why [Diff], [IntrospectEnumType], or [DiffEnumType]
-// refused to converge live onto desired. Every ErrUnsupportedChange they
+// UnsupportedCause names why [Diff], [IntrospectEnumType], [DiffEnumType],
+// [IntrospectSequence], or [DiffSequence] refused to converge live onto
+// desired. Every ErrUnsupportedChange they
 // return is an *UnsupportedChangeError carrying one of [UnsupportedCauses],
 // so a caller classifies the refusal by its cause and never by its message.
 type UnsupportedCause string
@@ -86,10 +87,46 @@ const (
 	// dropped before the new one is built, leaving the key without a
 	// unique rule while it builds.
 	CauseMovedUniqueRule UnsupportedCause = "moved-unique-rule"
+	// CausePartitionParentMissing refuses a desired partitions file whose
+	// parent the schema does not hold: the parent's own desired file
+	// creates it first.
+	CausePartitionParentMissing UnsupportedCause = "partition-parent-missing"
+	// CausePartitionParentNotPartitioned refuses a desired partitions file
+	// whose parent is a relation that is not a partitioned table, which no
+	// partition can be created on.
+	CausePartitionParentNotPartitioned UnsupportedCause = "partition-parent-not-partitioned"
+	// CausePartitionParentDefault refuses a desired partitions file that
+	// would create a partition of a parent with a DEFAULT partition: the
+	// online attach opens a write window on the DEFAULT partition, which a
+	// desired-state plan does not accept.
+	CausePartitionParentDefault UnsupportedCause = "partition-parent-default"
+	// CausePartitionBoundOverlap refuses a desired partitions file that
+	// would create a partition whose bound overlaps a live partition's, or
+	// another partition the plan creates: PostgreSQL rejects the attach.
+	CausePartitionBoundOverlap UnsupportedCause = "partition-bound-overlap"
+	// CauseSequenceMissing is IntrospectSequence's report that the sequence
+	// a desired sequence file declares does not exist in the schema. A plan
+	// for the file creates the sequence in its place (CreateSequence).
+	CauseSequenceMissing UnsupportedCause = "sequence-missing"
+	// CauseSequenceKind refuses when the name a desired sequence file
+	// declares holds a relation that is not a sequence.
+	CauseSequenceKind UnsupportedCause = "sequence-kind"
+	// CauseSequencePersistence refuses when the live sequence a desired
+	// sequence file declares is unlogged, which a file cannot declare.
+	CauseSequencePersistence UnsupportedCause = "sequence-persistence"
+	// CauseSequenceOwned refuses when a column owns the live sequence a
+	// desired sequence file declares: a serial or identity column's
+	// sequence, or one attached with OWNED BY, which its table's file
+	// declares.
+	CauseSequenceOwned UnsupportedCause = "sequence-owned"
+	// CauseSequenceChanged refuses when the live sequence holds parameters
+	// other than the ones its desired file declares.
+	CauseSequenceChanged UnsupportedCause = "sequence-changed"
 )
 
 // UnsupportedCauses is the closed set of causes [Diff], [IntrospectEnumType],
-// and [DiffEnumType] refuse with.
+// [DiffEnumType], [IntrospectSequence], [DiffSequence], and [PartitionChanges]
+// refuse with.
 func UnsupportedCauses() []UnsupportedCause {
 	return []UnsupportedCause{
 		CauseRowSecurity,
@@ -114,6 +151,15 @@ func UnsupportedCauses() []UnsupportedCause {
 		CauseReferencedIndex,
 		CauseRenamedIndexName,
 		CauseMovedUniqueRule,
+		CausePartitionParentMissing,
+		CausePartitionParentNotPartitioned,
+		CausePartitionParentDefault,
+		CausePartitionBoundOverlap,
+		CauseSequenceMissing,
+		CauseSequenceKind,
+		CauseSequencePersistence,
+		CauseSequenceOwned,
+		CauseSequenceChanged,
 	}
 }
 

@@ -52,6 +52,20 @@ var migrateClaims = map[string]migrateClaim{
 			`ALTER TABLE %[1]s.accounts ADD COLUMN tier int NOT NULL DEFAULT 0`,
 		},
 	},
+	// The inline check would be validated under the ADD COLUMN's ACCESS
+	// EXCLUSIVE lock, so the column is added alone and the check added NOT
+	// VALID and validated online; the unnamed one takes the server's name.
+	"add-column-with-inline-check": {
+		setup: `
+			CREATE TABLE %[1]s.accounts (
+				id bigint PRIMARY KEY
+			);
+			INSERT INTO %[1]s.accounts SELECT g FROM generate_series(1, 10) g`,
+		statements: []string{
+			`ALTER TABLE %[1]s.accounts ADD COLUMN tier text NOT NULL DEFAULT 'free' CHECK (tier IN ('free', 'paid'))`,
+			`ALTER TABLE %[1]s.accounts ADD COLUMN seats int CONSTRAINT accounts_seats_positive CHECK (seats > 0)`,
+		},
+	},
 	// A plain index renames as a catalog change on the index alone; the
 	// statement names no table, so migrate resolves the index's owner.
 	"alter-index-rename": {
@@ -86,6 +100,15 @@ var migrateClaims = map[string]migrateClaim{
 				id bigint PRIMARY KEY
 			)`,
 		statements: []string{`CREATE TYPE %[1]s.account_state AS ENUM ('open', 'frozen', 'closed')`},
+	},
+	// Creating a sequence locks no table: nothing uses a sequence before
+	// it exists, so migrate checks the schema and proves the name free.
+	"create-sequence": {
+		setup: `
+			CREATE TABLE %[1]s.search_index (
+				id bigint PRIMARY KEY
+			)`,
+		statements: []string{`CREATE SEQUENCE %[1]s.search_index_version AS bigint START 10000000000000000`},
 	},
 	// An enum column is an ordinary column to the native routes: the add
 	// with a constant default, the default change, and the index each run
@@ -218,6 +241,23 @@ var migrateClaims = map[string]migrateClaim{
 			`ALTER TABLE %[1]s.accounts ADD CONSTRAINT balance_nonnegative CHECK (balance >= 0)`,
 			`ALTER TABLE %[1]s.accounts ADD CONSTRAINT accounts_owner_fk FOREIGN KEY (owner_id) REFERENCES %[1]s.owners (id)`,
 		},
+	},
+	// The drop and the add NOT VALID run as one brief statement, then the
+	// VALIDATE; the old rule is dropped, so the run needs the destructive
+	// acknowledgement.
+	"replace-check-under-its-name-imperative": {
+		setup: `
+			CREATE TABLE %[1]s.accounts (
+				id bigint PRIMARY KEY,
+				balance int,
+				CONSTRAINT balance_nonnegative CHECK (balance >= 0)
+			);
+			INSERT INTO %[1]s.accounts VALUES (1, 10), (2, 20)`,
+		statements: []string{`
+			ALTER TABLE %[1]s.accounts
+			    DROP CONSTRAINT balance_nonnegative,
+			    ADD CONSTRAINT balance_nonnegative CHECK (balance >= 0 AND balance < 1000000)`},
+		destructive: true,
 	},
 	"add-constraint-not-valid-using-index-validate-constraint": {
 		setup: `
@@ -366,6 +406,7 @@ var migrateClaims = map[string]migrateClaim{
 var declarativeOnlyClaims = []string{
 	"plain-tables-their-indexes",
 	"partitioned-parents-in-the-declarative-model",
+	"partitions-in-the-declarative-model",
 	"greenfield-create-table-apply-the-table-does-not-exist-yet-a-fresh-database-or-a-new-table-in-a-live-one",
 	"declarative-row-security-library",
 	"declarative-not-valid-constraint",

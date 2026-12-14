@@ -219,12 +219,17 @@ db-up:
 db-down:
 	$(COMPOSE_ENV) $(COMPOSE) -f compose/compose.yml down -v
 
-# Re-render the README/docs demo GIFs from their VHS tapes (docs/demos).
-# Needs vhs (brew install vhs); the binary and compose database are built
-# and started as prerequisites — every tape puts bin/ on PATH, so rendering
-# without a built binary would record "command not found" into the GIFs.
+# Record and render the README/docs demo GIFs (docs/demos/scenes/*.json):
+# record.cjs runs each scene's commands against the compose database, and
+# render.cjs draws the recording in a headless browser. Needs node, the
+# playwright package where node finds it (NODE_PATH), and ImageMagick.
+DEMO_SCENES = $(basename $(notdir $(wildcard docs/demos/scenes/*.json)))
 demos: build db-up
-	cd docs/demos && for t in *.tape; do vhs $$t || exit 1; done
+	for s in $(DEMO_SCENES); do \
+	  $(COMPOSE_ENV) PGS="$(CURDIR)/bin/pg-sprite" PG_DSN="$(PG_DSN_LOCAL)" \
+	    PSQL='$(COMPOSE) -f "$(CURDIR)/compose/compose.yml" exec -T postgres psql -U $(PG_USER) -d $(PG_DATABASE)' \
+	    node scripts/demos/record.cjs $$s && node scripts/demos/render.cjs $$s || exit 1; \
+	done
 
 clean:
 	rm -rf bin

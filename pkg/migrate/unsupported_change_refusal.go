@@ -60,7 +60,9 @@ func unsupportedChangeRefusal(err error) (verdict.Refusal, bool) {
 // An enum type the file declares but the schema lacks is created once with
 // CREATE TYPE, which locks no table, and a label the file replaced with a
 // new one is renamed with ALTER TYPE ... RENAME VALUE: both are catalog
-// changes the owner runs directly. A file that lists the live labels in another order asks for
+// changes the owner runs directly. So is a sequence the file declares but the
+// schema lacks, and a live sequence whose parameters differ from its file,
+// which ALTER SEQUENCE changes. A file that lists the live labels in another order asks for
 // nothing PostgreSQL can do, so the file is corrected (by design). So is a
 // file that names an object after the temporary name a replaced key's new
 // index is built under: the object is renamed so the key can be replaced
@@ -71,16 +73,27 @@ func unsupportedChangeRefusal(err error) (verdict.Refusal, bool) {
 // constraint in the next. So is one that gives a new constraint the name of
 // a unique index whose key another index it builds takes over: that index
 // is built in one change and the constraint added in the next. A
-// name that holds another kind of type would have to be replaced, which the
-// planner does not construct.
+// name that holds another kind of type, or a relation that is not a
+// sequence, would have to be replaced, which the planner does not construct.
+//
+// A desired partitions file whose parent does not exist, or is not a
+// partitioned table, waits on the environment: the parent's own file creates
+// it first. A partition the file would create beside a DEFAULT partition
+// needs the write window only the imperative door accepts, a capability
+// boundary here. A declared bound that overlaps a live partition's is
+// rejected by PostgreSQL itself, so the file or the live layout changes.
 func unsupportedCauseRefusal(cause schemadiff.UnsupportedCause) (verdict.Refusal, bool) {
 	switch cause {
 	case schemadiff.CauseStorageParameters, schemadiff.CauseColumnStorage, schemadiff.CauseIdentitySequence, schemadiff.CauseSerialSequenceType,
-		schemadiff.CauseEnumTypeMissing, schemadiff.CauseEnumValueRemoved:
+		schemadiff.CauseEnumTypeMissing, schemadiff.CauseEnumValueRemoved,
+		schemadiff.CauseSequenceMissing, schemadiff.CauseSequenceChanged, schemadiff.CauseSequencePersistence:
 		return verdict.NoOnlineSafetyProblem(verdict.ReasonUnsupportedStatement, verdict.OwnerDirectOperator), true
 	case schemadiff.CauseEnumValueReordered, schemadiff.CauseReplacementIndexName, schemadiff.CauseReferencedIndex,
-		schemadiff.CauseRenamedIndexName, schemadiff.CauseMovedUniqueRule:
+		schemadiff.CauseRenamedIndexName, schemadiff.CauseMovedUniqueRule, schemadiff.CausePartitionBoundOverlap,
+		schemadiff.CauseSequenceOwned:
 		return verdict.ByDesign(verdict.ReasonUnsupportedStatement), true
+	case schemadiff.CausePartitionParentMissing, schemadiff.CausePartitionParentNotPartitioned:
+		return verdict.Environmental(verdict.ReasonUnsupportedStatement), true
 	case schemadiff.CausePersistence, schemadiff.CauseCollationChange:
 		return rewriteRequiredRefusal(), true
 	case schemadiff.CauseRowSecurity,
@@ -91,7 +104,9 @@ func unsupportedCauseRefusal(cause schemadiff.UnsupportedCause) (verdict.Refusal
 		schemadiff.CauseIdentity,
 		schemadiff.CauseGenerated,
 		schemadiff.CauseGeneratedCheckName,
-		schemadiff.CauseEnumTypeKind:
+		schemadiff.CauseEnumTypeKind,
+		schemadiff.CauseSequenceKind,
+		schemadiff.CausePartitionParentDefault:
 		return verdict.CapabilityBoundary(verdict.ReasonUnsupportedStatement), true
 	}
 	return verdict.Refusal{}, false

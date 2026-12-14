@@ -27,6 +27,9 @@ var stoppedRunChecks = []string{
 	// The online create of a partition's admission refuses over a run
 	// stopped on a table of the new partition's name.
 	"admitCreatePartition",
+	// A reviewed table drop reads the run of the table it names, or of the
+	// table whose shadow or retained source it names.
+	"findDropStoppedRun",
 }
 
 // executingPackages are the packages whose functions this package calls to
@@ -41,6 +44,7 @@ var executingPackages = map[string][]string{
 	"executor": {
 		"AdmitAttachPartition",
 		"AdmitAttachPartitionShape",
+		"AdmitCreatePartitionParent",
 		"AdmitDetachPartition",
 		"AdmitPartitionedForeignKey",
 		"AdmitPartitionedForeignKeyShape",
@@ -78,6 +82,13 @@ var stoppedRunExempt = map[string]string{
 		"run's table is under it",
 	"runDesiredEnumType": "an enum type's plan converges a type, not a table: its empty plan reports the type " +
 		"converged, and its statements are CREATE TYPE or ADD VALUE, which createEnumType and addEnumValue run",
+	"runDesiredPartitions": "a partitions plan's empty result reports a partitioned table converged, and copy-and-swap " +
+		"refuses a partitioned table before it builds anything, so no run can be stopped on it; each planned partition " +
+		"runs as the online create of a partition, whose admission checks a run stopped on the new partition's name",
+	"createSequence": "CREATE SEQUENCE makes a sequence no table uses yet and locks no table, so no stopped " +
+		"run's table is under it",
+	"runDesiredSequence": "a sequence's plan converges a sequence, not a table: its empty plan reports the " +
+		"sequence converged, and its one statement is CREATE SEQUENCE, which createSequence runs",
 	"dropPlannedPartitionedIndex": "it drops an index of a partitioned table, and copy-and-swap refuses a partitioned " +
 		"table before it builds anything, so no run can be stopped on it",
 	"executeUnfinishedPartitionedIndexDrop": "it drops an unfinished build's index of a partitioned table, and " +

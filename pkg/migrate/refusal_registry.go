@@ -107,6 +107,14 @@ func attachedIndexDropRefusal() verdict.Refusal {
 	return verdict.ByDesign(verdict.ReasonUnsupportedStatement)
 }
 
+// engineSchemaDropRefusal: a reviewed table drop names a table in the
+// engine's own schema, such as the checkpoint table that records every
+// table's copy-and-swap run. That state is pg-sprite's, never an owner's
+// table to drop, so no flag lifts the refusal.
+func engineSchemaDropRefusal() verdict.Refusal {
+	return verdict.ByDesign(verdict.ReasonUnsupportedStatement)
+}
+
 // constraintIndexDropRefusal: a DROP INDEX of a partitioned or attached
 // index comes down to an index a primary key, unique, or exclusion
 // constraint owns, which PostgreSQL removes only with the constraint, in
@@ -146,6 +154,7 @@ func siteRefusals() []siteRefusal {
 		{"create-collision", createCollisionRefusal()},
 		{"attached-index-drop", attachedIndexDropRefusal()},
 		{"constraint-index-drop", constraintIndexDropRefusal()},
+		{"engine-schema-drop", engineSchemaDropRefusal()},
 		{"declarative-foreign-key/changed", plan.ChangedForeignKeyRefusal()},
 		{"declarative-foreign-key/undeclarable", plan.UndeclarableForeignKeyRefusal()},
 		{"plan-incoherent", planIncoherentRefusal()},
@@ -162,14 +171,15 @@ func siteRefusals() []siteRefusal {
 // gateRefusal classifies the statement-type gate's refusal of a kind the
 // imperative front door does not admit. ok is false for the admitted kinds
 // (ALTER TABLE, CREATE INDEX, ALTER INDEX ... RENAME TO, ALTER TYPE ...
-// ADD VALUE, CREATE TYPE ... AS ENUM). Gate admits a CREATE TABLE ...
+// ADD VALUE, CREATE TYPE ... AS ENUM, CREATE SEQUENCE). Gate admits a CREATE TABLE ...
 // PARTITION OF before it asks, so a CREATE TABLE that reaches it is any
 // other one. concurrent distinguishes the already-safe maintenance forms —
 // which pg-sprite need not wrap — from the plain forms it refuses in favor
 // of their concurrent idiom.
 func gateRefusal(kind statement.Kind, concurrent bool, target statement.IndexTarget) (verdict.Refusal, bool) {
 	switch kind {
-	case statement.KindAlterTable, statement.KindCreateIndex, statement.KindRenameIndex, statement.KindAddEnumValue, statement.KindCreateEnumType:
+	case statement.KindAlterTable, statement.KindCreateIndex, statement.KindRenameIndex, statement.KindAddEnumValue, statement.KindCreateEnumType,
+		statement.KindCreateSequence:
 		return verdict.Refusal{}, false
 	case statement.KindDropIndex, statement.KindReindex:
 		// A concurrent form is the safe idiom to run directly only when
@@ -370,6 +380,14 @@ func desiredFileSentinels() []error {
 		statement.ErrDisallowedStatement,
 		statement.ErrEnumTypeAlone,
 		statement.ErrEnumLabel,
+		statement.ErrPartitionsFileStatement,
+		statement.ErrPartitionsParent,
+		statement.ErrPartitionListedTwice,
+		statement.ErrDesiredDefaultPartition,
+		statement.ErrDesiredSubpartition,
+		statement.ErrCreatePartitionShape,
+		statement.ErrSequenceAlone,
+		statement.ErrSequenceOption,
 	}
 }
 
@@ -380,20 +398,32 @@ func desiredFileSentinels() []error {
 // statement is a capability boundary. A statement the gate admits (a
 // change such as ALTER TABLE or DROP INDEX) is refused by design here, since
 // a desired file declares state and the imperative door runs changes.
-// Partitions are a capability boundary, as a desired PARTITION OF is; a
-// second unrelated table is refused by design, since the model is one table
-// per file. ok is false for an error outside desiredFileSentinels(), and for
+// Partitions beside a table are a capability boundary, as a desired
+// PARTITION OF is; a second unrelated table is refused by design, since the
+// model is one table per file. In a partitions file, a statement that is not
+// a partition, a second parent, and a name declared twice are refused by
+// design, since the file declares the partitions of one table; a DEFAULT
+// partition, a partition that is itself partitioned, and a clause the online
+// create of a partition does not take are capability boundaries. ok is false for an error outside desiredFileSentinels(), and for
 // a disallowed statement that does not carry its kind.
 func desiredFileRefusal(err error) (verdict.Refusal, bool) {
 	if !isInSentinelSet(err, desiredFileSentinels()) {
 		return verdict.Refusal{}, false
 	}
 	switch {
-	case errors.Is(err, statement.ErrDesiredPartitions):
+	case errors.Is(err, statement.ErrDesiredPartitions),
+		errors.Is(err, statement.ErrDesiredDefaultPartition),
+		errors.Is(err, statement.ErrDesiredSubpartition),
+		errors.Is(err, statement.ErrCreatePartitionShape):
 		return verdict.CapabilityBoundary(verdict.ReasonUnsupportedStatement), true
 	case errors.Is(err, statement.ErrMultipleCreateTables),
 		errors.Is(err, statement.ErrEnumTypeAlone),
-		errors.Is(err, statement.ErrEnumLabel):
+		errors.Is(err, statement.ErrEnumLabel),
+		errors.Is(err, statement.ErrSequenceAlone),
+		errors.Is(err, statement.ErrSequenceOption),
+		errors.Is(err, statement.ErrPartitionsFileStatement),
+		errors.Is(err, statement.ErrPartitionsParent),
+		errors.Is(err, statement.ErrPartitionListedTwice):
 		return verdict.ByDesign(verdict.ReasonUnsupportedStatement), true
 	}
 	disallowed, ok := errors.AsType[*statement.DisallowedStatementError](err)
@@ -411,9 +441,9 @@ func desiredStatementRefusal(kind statement.Kind) (verdict.Refusal, bool) {
 		return verdict.Refusal{}, false
 	case statement.KindDataChange, statement.KindProvisioning, statement.KindCatalogWork, statement.KindOther:
 		return gateRefusal(kind, false, statement.IndexTargetNone)
-	case statement.KindCreateEnumType:
-		// A desired table file does not hold an enum type: it is catalog
-		// work that belongs in an enum type file of its own.
+	case statement.KindCreateEnumType, statement.KindCreateSequence:
+		// A desired table file does not hold an enum type or a sequence:
+		// creating one is catalog work outside the table's file.
 		return gateRefusal(statement.KindCatalogWork, false, statement.IndexTargetNone)
 	default:
 		return verdict.ByDesign(verdict.ReasonUnsupportedStatement), true
@@ -445,16 +475,25 @@ func DesiredFileRefusal(err error, sql string) (verdict.Verdict, bool) {
 	detail := fmt.Sprintf("%v%s", err, nothingPlanned)
 	if disallowed, isStatement := errors.AsType[*statement.DisallowedStatementError](err); isStatement {
 		sql = disallowed.SQL
-		detail = "a desired file holds one CREATE TABLE, its indexes, and its row security, or one enum type, " +
+		detail = "a desired file holds one CREATE TABLE, its indexes, and its row security, one enum type, one sequence, or the partitions of one table, " +
 			"so this " + disallowed.Object.String() + " is not allowed in it; nothing was planned or executed"
-		if disallowed.Object == statement.DeclaredEnumType {
-			detail = "a desired file holds one CREATE TABLE, its indexes, and its row security, or one enum type, " +
-				"so this enum type belongs in a file of its own; nothing was planned or executed"
+		if disallowed.Object == statement.DeclaredEnumType || disallowed.Object == statement.DeclaredSequence {
+			detail = "a desired file holds one CREATE TABLE, its indexes, and its row security, one enum type, one sequence, or the partitions of one table, " +
+				"so this " + disallowed.Object.String() + " belongs in a file of its own; nothing was planned or executed"
 		}
 	}
 	if extra, isExtra := errors.AsType[*statement.EnumTypeFileError](err); isExtra {
 		sql = extra.SQL
 		detail = "a desired enum type file holds exactly one CREATE TYPE ... AS ENUM, so this " + extra.Object.String() +
+			" belongs in " + enumFileExtraHome(extra.Object) + "; nothing was planned or executed"
+	}
+	if partitions, isPartitions := errors.AsType[*statement.PartitionsFileError](err); isPartitions {
+		sql = partitions.SQL
+		detail = fmt.Sprintf("%v%s", partitions.Err, nothingPlanned)
+	}
+	if extra, isExtra := errors.AsType[*statement.SequenceFileError](err); isExtra {
+		sql = extra.SQL
+		detail = "a desired sequence file holds exactly one CREATE SEQUENCE, so this " + extra.Object.String() +
 			" belongs in " + enumFileExtraHome(extra.Object) + "; nothing was planned or executed"
 	}
 	if rejected, isRejected := errors.AsType[*schemadiff.DesiredStatementError](err); isRejected {
@@ -464,8 +503,8 @@ func DesiredFileRefusal(err error, sql string) (verdict.Verdict, bool) {
 		sql = second.SQL
 		detail = "a desired file holds exactly one CREATE TABLE; nothing was planned or executed"
 		if second.Partition {
-			detail = "a desired file holds exactly one CREATE TABLE, and the declarative model does not plan " +
-				"partitions; nothing was planned or executed"
+			detail = "a desired file holds exactly one CREATE TABLE, and a table's partitions belong in a partitions file of " +
+				"their own; nothing was planned or executed"
 		}
 	}
 	if errors.Is(original, statement.ErrNoCreateTable) {
@@ -535,11 +574,19 @@ func desiredRefusalRank(refusal statement.Refusal) int {
 		return -1
 	}
 	switch {
-	case errors.Is(refusal, statement.ErrDesiredPartitions):
+	case errors.Is(refusal, statement.ErrDesiredPartitions),
+		errors.Is(refusal, statement.ErrDesiredDefaultPartition),
+		errors.Is(refusal, statement.ErrDesiredSubpartition),
+		errors.Is(refusal, statement.ErrCreatePartitionShape):
 		return 0
 	case errors.Is(refusal, statement.ErrMultipleCreateTables),
 		errors.Is(refusal, statement.ErrEnumTypeAlone),
-		errors.Is(refusal, statement.ErrEnumLabel):
+		errors.Is(refusal, statement.ErrEnumLabel),
+		errors.Is(refusal, statement.ErrSequenceAlone),
+		errors.Is(refusal, statement.ErrSequenceOption),
+		errors.Is(refusal, statement.ErrPartitionsFileStatement),
+		errors.Is(refusal, statement.ErrPartitionsParent),
+		errors.Is(refusal, statement.ErrPartitionListedTwice):
 		return 1
 	case errors.Is(refusal, statement.ErrDisallowedStatement):
 		return 2
@@ -654,7 +701,7 @@ func RowSecurityRefusal(err error) (verdict.Refusal, bool) {
 // an index, a policy, its comment, or a row security change belongs with
 // its table.
 func enumFileExtraHome(object statement.DeclaredObject) string {
-	if object == statement.DeclaredEnumType {
+	if object == statement.DeclaredEnumType || object == statement.DeclaredSequence {
 		return "a file of its own"
 	}
 	return "its table's file"

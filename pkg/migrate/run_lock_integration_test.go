@@ -247,3 +247,79 @@ func TestRunDesiredEnumTypeHoldsTheRunLockAndReleasesIt(t *testing.T) {
 	assert.Equal(t, []string{"new", "shipped", "delivered"}, liveEnumLabels(t, f.pool, f.schema, "order_status"))
 	assert.Empty(t, f.keyHolders(t), "the run lock is released when the run returns")
 }
+
+// A desired sequence file handed the application's key while the
+// application holds it is refused once the wait runs out, naming the
+// holder, and creates nothing:
+//
+//	CREATE SEQUENCE invoice_number START WITH 1000;
+func TestRunDesiredSequenceRefusedWhileTheRunLockIsHeld(t *testing.T) {
+	f := newRunLockFixture(t)
+	holder := f.holdKey(t, "relay-migrator", "pg_advisory_lock")
+
+	desired := parseSequence(t, `CREATE SEQUENCE invoice_number START WITH 1000;`)
+	res, err := migrate.RunDesiredSequence(t.Context(), f.pool, migrate.SequenceRequest{Schema: f.schema, Desired: desired},
+		f.options(200*time.Millisecond, 0))
+	require.NoError(t, err, "a refusal returns no error")
+	assert.Equal(t, verdict.OutcomeRefused, res.Outcome)
+	assert.Equal(t, verdict.ReasonRunLockHeld, res.Reason)
+	assert.Equal(t, []verdict.RunLockHolder{{PID: holder, ApplicationName: "relay-migrator", Mode: verdict.RunLockModeExclusive}},
+		res.RunLockHolders)
+	assert.False(t, f.relationExists(t, "invoice_number"), "nothing was executed")
+}
+
+// A desired partitions file handed the key while the application holds it
+// is refused the same way, and creates no partition of the live parent:
+//
+//	CREATE TABLE events (
+//	    id bigint NOT NULL,
+//	    day date NOT NULL
+//	) PARTITION BY RANGE (day);
+func TestRunDesiredPartitionsRefusedWhileTheRunLockIsHeld(t *testing.T) {
+	f := newRunLockFixture(t)
+	testutil.ExecInSchema(t, f.pool, f.schema, `CREATE TABLE events (
+		id bigint NOT NULL,
+		day date NOT NULL
+	) PARTITION BY RANGE (day)`)
+	holder := f.holdKey(t, "relay-migrator", "pg_advisory_lock")
+
+	desired := parsePartitions(t, `CREATE TABLE events_2027 PARTITION OF events
+    FOR VALUES FROM ('2027-01-01') TO ('2028-01-01');`)
+	res, err := migrate.RunDesiredPartitions(t.Context(), f.pool, migrate.PartitionsRequest{Schema: f.schema, Desired: desired},
+		f.options(200*time.Millisecond, 0))
+	require.NoError(t, err, "a refusal returns no error")
+	assert.Equal(t, verdict.OutcomeRefused, res.Outcome)
+	assert.Equal(t, verdict.ReasonRunLockHeld, res.Reason)
+	assert.Equal(t, []verdict.RunLockHolder{{PID: holder, ApplicationName: "relay-migrator", Mode: verdict.RunLockModeExclusive}},
+		res.RunLockHolders)
+	assert.False(t, f.relationExists(t, "events_2027"), "nothing was executed")
+}
+
+// A reviewed drop of orders handed the key while the application holds it
+// is refused before it reads the table, naming the holder, and orders stays.
+func TestRunDropTableRefusedWhileTheRunLockIsHeld(t *testing.T) {
+	f := newRunLockFixture(t)
+	req := migrate.DropTableRequest{Schema: f.schema, Table: "orders", AllowDestructive: f.schema + ".orders"}
+	preview, err := migrate.PreviewDropTable(t.Context(), f.pool, req)
+	require.NoError(t, err)
+	req.ExpectedFingerprint = preview.Fingerprint
+	holder := f.holdKey(t, "relay-migrator", "pg_advisory_lock")
+
+	v, err := migrate.RunDropTable(t.Context(), f.pool, req, f.options(200*time.Millisecond, 0))
+	require.NoError(t, err, "a refusal returns no error")
+	assert.Equal(t, verdict.OutcomeRefused, v.Outcome)
+	assert.Equal(t, verdict.ReasonRunLockHeld, v.Reason)
+	assert.Equal(t, []verdict.RunLockHolder{{PID: holder, ApplicationName: "relay-migrator", Mode: verdict.RunLockModeExclusive}},
+		v.RunLockHolders)
+	assert.True(t, f.relationExists(t, "orders"), "nothing was dropped")
+}
+
+// relationExists reports whether the fixture's schema holds a relation of
+// that name.
+func (f runLockFixture) relationExists(t *testing.T, name string) bool {
+	t.Helper()
+	var exists bool
+	require.NoError(t, f.pool.QueryRow(t.Context(), `SELECT to_regclass($1) IS NOT NULL`,
+		pgx.Identifier{f.schema, name}.Sanitize()).Scan(&exists))
+	return exists
+}
