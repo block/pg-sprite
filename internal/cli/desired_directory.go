@@ -152,6 +152,10 @@ type declaredObject struct {
 	name      string
 }
 
+// partitionSetNamespace keys a partitions file's claim on the set of its
+// parent's partitions.
+const partitionSetNamespace = "partition-set"
+
 // declares returns the objects entry's file declares, and none for a file
 // no kind admits.
 func (e desiredEntry) declares() []declaredObject {
@@ -166,7 +170,7 @@ func (e desiredEntry) declares() []declaredObject {
 		return []declaredObject{{namespace: "relation", name: e.file.Table()}}
 	case desiredKindPartitions:
 		partitions, _ := e.file.Partitions()
-		objects := []declaredObject{{namespace: "partition-set", name: "the partition set of " + partitions.Parent()}}
+		objects := []declaredObject{{namespace: partitionSetNamespace, name: "the partition set of " + partitions.Parent()}}
 		for _, p := range partitions.Partitions() {
 			objects = append(objects, declaredObject{namespace: "relation", name: p.Name})
 		}
@@ -214,8 +218,36 @@ func refuseDuplicateDeclarations(entries []desiredEntry) error {
 // clean pass, and so is an exclude pattern that matches nothing, which is a
 // typo or a pattern a rename left stale.
 func findDesiredFiles(root string, exclude []string) ([]string, error) {
-	var paths []string
 	matched := make([]bool, len(exclude))
+	paths, err := walkDesiredFiles(root, exclude, matched)
+	if err != nil {
+		return nil, err
+	}
+	if err := refuseUnmatchedExcludes(exclude, matched, root); err != nil {
+		return nil, err
+	}
+	return paths, nil
+}
+
+// walkDesiredFiles is findDesiredFiles without the check that every exclude
+// pattern matched: it marks in matched each pattern that matched a path
+// under root, so a run over two directories can require each pattern to
+// match in either of them.
+func walkDesiredFiles(root string, exclude []string, matched []bool) ([]string, error) {
+	paths, err := collectDesiredFiles(root, exclude, matched)
+	if err != nil {
+		return nil, err
+	}
+	if len(paths) == 0 {
+		return nil, fmt.Errorf("desired directory %s holds no .sql file to check", root)
+	}
+	return paths, nil
+}
+
+// collectDesiredFiles is walkDesiredFiles for a directory that may hold no
+// .sql file, such as the source of the first schema files of a project.
+func collectDesiredFiles(root string, exclude []string, matched []bool) ([]string, error) {
+	var paths []string
 	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
@@ -242,16 +274,19 @@ func findDesiredFiles(root string, exclude []string) ([]string, error) {
 	if err != nil {
 		return nil, fmt.Errorf("read desired directory %s: %w", root, err)
 	}
+	return paths, nil
+}
+
+// refuseUnmatchedExcludes fails a run with an exclude pattern that matched
+// nothing under any of its directories.
+func refuseUnmatchedExcludes(exclude []string, matched []bool, roots ...string) error {
 	for i, pattern := range exclude {
 		if !matched[i] {
-			return nil, fmt.Errorf("--exclude %q matched no file or directory under %s; "+
-				"a pattern matches the whole path relative to the directory, and * does not cross /", pattern, root)
+			return fmt.Errorf("--exclude %q matched no file or directory under %s; "+
+				"a pattern matches the whole path relative to the directory, and * does not cross /", pattern, strings.Join(roots, " or "))
 		}
 	}
-	if len(paths) == 0 {
-		return nil, fmt.Errorf("desired directory %s holds no .sql file to check", root)
-	}
-	return paths, nil
+	return nil
 }
 
 // excluded reports whether rel, a slash-separated path relative to the

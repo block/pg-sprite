@@ -67,8 +67,8 @@ CREATE INDEX events_community_created_idx ON events USING btree (community_id, c
 `, string(raw))
 
 	diff := &DiffCmd{
-		DBFlags: DBFlags{
-			URL:              url,
+		URL: url,
+		SessionFlags: SessionFlags{
 			LockTimeout:      3 * time.Second,
 			StatementTimeout: 30 * time.Second,
 		},

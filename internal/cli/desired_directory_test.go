@@ -168,9 +168,10 @@ func TestDiffDesiredDirectoryStopsWhenThePoolCannotOpen(t *testing.T) {
 		"orders.sql":    "CREATE TABLE orders (id bigint PRIMARY KEY);",
 	})
 	c := &DiffCmd{
-		DBFlags: DBFlags{URL: "postgres://pgsprite@127.0.0.1:1/none?connect_timeout=1", LockTimeout: 3 * time.Second, StatementTimeout: 30 * time.Second},
-		Desired: root,
-		JSON:    true,
+		URL:          "postgres://pgsprite@127.0.0.1:1/none?connect_timeout=1",
+		SessionFlags: SessionFlags{LockTimeout: 3 * time.Second, StatementTimeout: 30 * time.Second},
+		Desired:      root,
+		JSON:         true,
 	}
 	var out strings.Builder
 	err := c.run(t.Context(), &out)
