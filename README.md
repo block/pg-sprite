@@ -87,6 +87,10 @@ binary is pure Go, so `go install` works anywhere with no C toolchain:
 go install github.com/block/pg-sprite/cmd/pg-sprite@latest
 ```
 
+`go.mod` names the newest patch release of Go, which `go install` needs. Go 1.21
+or later downloads that release itself the first time, unless `GOTOOLCHAIN=local`
+is set; an older Go stops with `requires go >= ...` and has to be upgraded.
+
 ## Quick start
 
 ```sh

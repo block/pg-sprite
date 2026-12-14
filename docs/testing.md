@@ -517,7 +517,8 @@ needs a `-timeout` above the two-hour run budget plus the cleanup, as the target
 The harness polls the checkpoint row, the same read a status command makes, every 50
 milliseconds, and kills the binary from that poll; nothing is timed. The runs it kills print
 no verdict, so they run with `--progress=always` in place of `--json`, and the binary prints
-a plain progress line on stderr per change of step, operation, or ten-percent mark; the run
+a plain progress line on stderr per change of step, operation, or ten-percent mark, and
+every tenth poll that moves a line with no percent, such as the catch-up's; the run
 it lets finish keeps `--json`. The harness seeds the table and runs `ANALYZE` on it, so the
 verify pass's line carries a percent from the source's catalog row count. That line is
 human-facing prose, so the harness reads only two of its fields: the `checksum` operation

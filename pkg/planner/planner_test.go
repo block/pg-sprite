@@ -17,13 +17,23 @@ import (
 // FactsFrom is the one seam between live introspection and classification:
 // every column's canonical type must come through so type-narrowing
 // decisions see the real live types, and a column's own collation must
-// come through so retyping it is never read as a relabel.
+// come through so retyping it is never read as a relabel. The table's own
+// CHECK constraints come through by name, and no other constraint does, so
+// only a CHECK replaced under its own name takes the replacement sequence.
 func TestFactsFromExtractsColumnTypes(t *testing.T) {
-	live := schemadiff.Model{Columns: []schemadiff.Column{
-		{Name: "id", Type: "bigint"},
-		{Name: "name", Type: "character varying(50)"},
-		{Name: "code", Type: "text", Collation: `pg_catalog."C"`},
-	}}
+	live := schemadiff.Model{
+		Columns: []schemadiff.Column{
+			{Name: "id", Type: "bigint"},
+			{Name: "name", Type: "character varying(50)"},
+			{Name: "code", Type: "text", Collation: `pg_catalog."C"`},
+		},
+		Constraints: []schemadiff.Constraint{
+			{Name: "t_pkey", Def: "PRIMARY KEY (id)", Primary: true},
+			{Name: "t_code_check", Def: "CHECK ((code <> ''::text))"},
+			{Name: "t_name_key", Def: "UNIQUE (name)"},
+			{Name: "t_code_fkey", Def: "FOREIGN KEY (code) REFERENCES codes(code)", ForeignKey: true},
+		},
+	}
 	assert.Equal(t, planner.Facts{
 		ColumnTypes: map[string]string{
 			"id":   "bigint",
@@ -32,6 +42,7 @@ func TestFactsFromExtractsColumnTypes(t *testing.T) {
 		},
 		ColumnCollations: map[string]string{"code": `pg_catalog."C"`},
 		Storage:          planner.StorageHeap,
+		CheckConstraints: map[string]bool{"t_code_check": true},
 	}, planner.FactsFrom(live))
 }
 
@@ -1514,6 +1525,147 @@ func TestClassifyAddCheckSequenceValidates(t *testing.T) {
 	// The rewritten first step must parse back as NOT VALID; the second
 	// step is the online validation of the same constraint.
 	assert.Contains(t, d.SaferSQL[1], "VALIDATE CONSTRAINT")
+}
+
+// liveStatusCheck is the facts of a table whose live CHECK constraint
+// moderation_reports_status_check a replacement drops.
+func liveStatusCheck() planner.Facts {
+	return planner.Facts{CheckConstraints: map[string]bool{"moderation_reports_status_check": true}}
+}
+
+// A CHECK replaced under its own name in one statement would validate every
+// row under the statement's ACCESS EXCLUSIVE lock. Its safer sequence keeps
+// the drop and the add in one statement, the add NOT VALID, so some rule
+// checks every write throughout, then validates the new rule on its own
+// under SHARE UPDATE EXCLUSIVE. The sequence rides on the ADD's decision
+// and stands for the whole statement; the drop stays metadata-only and
+// destructive.
+func TestClassifyReplacedCheckTakesTheNotValidSequence(t *testing.T) {
+	sql := `ALTER TABLE app.moderation_reports
+		DROP CONSTRAINT moderation_reports_status_check,
+		ADD CONSTRAINT moderation_reports_status_check CHECK (status IN ('open', 'processing', 'closed'))`
+	checks := liveStatusCheck()
+	checks.ChecksRunNoUserCode = map[string]bool{"moderation_reports_status_check": true}
+
+	plan, err := planner.Classify(sql, checks)
+	require.NoError(t, err)
+	require.Len(t, plan.Decisions, 2)
+	assert.Equal(t, planner.RouteNative, plan.Route)
+
+	drop := plan.Decisions[0]
+	assert.Equal(t, planner.ReasonMetadataOnly, drop.Reason)
+	assert.True(t, drop.Destructive, "the old rule is dropped")
+	assert.Empty(t, drop.SaferSQL)
+
+	add := plan.Decisions[1]
+	assert.Equal(t, planner.ReasonSaferIdiom, add.Reason)
+	want := []string{
+		"ALTER TABLE app.moderation_reports " +
+			"DROP CONSTRAINT moderation_reports_status_check, " +
+			"ADD CONSTRAINT moderation_reports_status_check CHECK (status IN ('open', 'processing', 'closed')) NOT VALID",
+		`ALTER TABLE "app"."moderation_reports" VALIDATE CONSTRAINT "moderation_reports_status_check"`,
+	}
+	assert.Equal(t, want, add.SaferSQL)
+	assert.Equal(t, planner.ExecutionAutocommit, add.SaferSQLExecution)
+	assert.Equal(t, want[:1], add.CatalogOnlySteps,
+		"the swap changes only the catalog when the new expression runs no user code")
+}
+
+// The replacement sequence is built only for the exact shape it is proven
+// for. Each of these statements keeps no sequence, so the router refuses it
+// as rewrite-required, as it does any other multi-operation statement that
+// validates on add.
+func TestClassifyReplacedCheckSequenceRefusals(t *testing.T) {
+	cases := []struct {
+		name  string
+		sql   string
+		facts planner.Facts
+	}{
+		{
+			// The live constraint is not a CHECK (a foreign key or a key
+			// under that name), or the facts were not read: nothing proves
+			// the drop takes a CHECK the new rule replaces.
+			name: "no live CHECK of the name",
+			sql: `ALTER TABLE app.moderation_reports
+				DROP CONSTRAINT moderation_reports_status_check,
+				ADD CONSTRAINT moderation_reports_status_check CHECK (status IN ('open', 'closed'))`,
+			facts: planner.Facts{},
+		},
+		{
+			name: "another name",
+			sql: `ALTER TABLE app.moderation_reports
+				DROP CONSTRAINT moderation_reports_status_check,
+				ADD CONSTRAINT moderation_reports_status_v2_check CHECK (status IN ('open', 'closed'))`,
+			facts: liveStatusCheck(),
+		},
+		{
+			// PostgreSQL runs the drop first either way, but the planner
+			// rewrites only the order the replacement is written in.
+			name: "the add written first",
+			sql: `ALTER TABLE app.moderation_reports
+				ADD CONSTRAINT moderation_reports_status_check CHECK (status IN ('open', 'closed')),
+				DROP CONSTRAINT moderation_reports_status_check`,
+			facts: liveStatusCheck(),
+		},
+		{
+			name: "a third operation",
+			sql: `ALTER TABLE app.moderation_reports
+				DROP CONSTRAINT moderation_reports_status_check,
+				ADD CONSTRAINT moderation_reports_status_check CHECK (status IN ('open', 'closed')),
+				ADD COLUMN note text`,
+			facts: liveStatusCheck(),
+		},
+		{
+			// CASCADE would also drop what depends on the old rule, which
+			// the sequence does not account for.
+			name: "a cascading drop",
+			sql: `ALTER TABLE app.moderation_reports
+				DROP CONSTRAINT moderation_reports_status_check CASCADE,
+				ADD CONSTRAINT moderation_reports_status_check CHECK (status IN ('open', 'closed'))`,
+			facts: liveStatusCheck(),
+		},
+		{
+			// Already the online idiom: the statement runs as submitted
+			// and the operator validates it when ready.
+			name: "an add already NOT VALID",
+			sql: `ALTER TABLE app.moderation_reports
+				DROP CONSTRAINT moderation_reports_status_check,
+				ADD CONSTRAINT moderation_reports_status_check CHECK (status IN ('open', 'closed')) NOT VALID`,
+			facts: liveStatusCheck(),
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			plan, err := planner.Classify(tc.sql, tc.facts)
+			require.NoError(t, err)
+			for _, d := range plan.Decisions {
+				assert.Empty(t, d.SaferSQL, "%s", d.Operation)
+			}
+		})
+	}
+}
+
+// The router runs a decision's safer sequence in place of the whole
+// statement, so no operation of a multi-operation statement carries one,
+// the replaced CHECK aside: each operation here gets a sequence on its own,
+// and beside a second operation the statement keeps none, rather than a
+// sequence that would drop the ADD COLUMN.
+func TestClassifyMultiOperationStatementCarriesNoSequence(t *testing.T) {
+	for _, sql := range []string{
+		"ALTER TABLE t ALTER COLUMN age SET NOT NULL, ADD COLUMN note text",
+		"ALTER TABLE t ADD CONSTRAINT t_pkey PRIMARY KEY (id), ADD COLUMN note text",
+		"ALTER TABLE t ADD CONSTRAINT u UNIQUE (a, b), ADD COLUMN note text",
+		"ALTER TABLE t ADD CONSTRAINT c CHECK (age > 0), ADD COLUMN note text",
+		"ALTER TABLE t ADD CHECK (age > 0), ADD COLUMN note text",
+		"ALTER TABLE t ADD CONSTRAINT fk FOREIGN KEY (pid) REFERENCES p (id), ADD COLUMN note text",
+	} {
+		plan, err := planner.Classify(sql, facts)
+		require.NoError(t, err, sql)
+		for _, d := range plan.Decisions {
+			assert.Empty(t, d.SaferSQL, "%s: %s", sql, d.Operation)
+			assert.Empty(t, d.CatalogOnlySteps, "%s: %s", sql, d.Operation)
+		}
+	}
 }
 
 func TestClassifyAggregatesWorstRoute(t *testing.T) {
