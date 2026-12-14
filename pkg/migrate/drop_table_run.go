@@ -5,8 +5,10 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/block/pg-sprite/pkg/dbconn"
 	"github.com/block/pg-sprite/pkg/executor"
 	"github.com/block/pg-sprite/pkg/router"
 	"github.com/block/pg-sprite/pkg/verdict"
@@ -33,7 +35,8 @@ import (
 // The run takes its acknowledgements on req, never on opts: opts carrying
 // one is rejected with that acknowledgement's sentinel, as [RunDesired]
 // rejects it. The drop runs under opts.Budget.Brief and opts.Retry, and
-// reports its progress to opts.Progress when it is set.
+// reports its progress to opts.Progress when it is set. With
+// Options.RunLock set, it holds that lock for the whole call, as Run does.
 func RunDropTable(ctx context.Context, pool *pgxpool.Pool, req DropTableRequest, opts Options) (verdict.Verdict, error) {
 	if err := rejectDesiredAcks(opts); err != nil {
 		return verdict.Verdict{}, fmt.Errorf("a reviewed table drop takes its acknowledgements on the request: %w", err)
@@ -41,6 +44,19 @@ func RunDropTable(ctx context.Context, pool *pgxpool.Pool, req DropTableRequest,
 	if err := checkDropTableRequest(req); err != nil {
 		return verdict.Verdict{}, err
 	}
+	return holdRunLock(ctx, pool, opts,
+		func(e *dbconn.RunLockHeldError) verdict.Verdict {
+			return runLockHeldVerdict("DROP TABLE "+pgx.Identifier{req.Schema, req.Table}.Sanitize(), req.Schema+"."+req.Table, e)
+		},
+		runLockLostVerdict,
+		func(ctx context.Context, _ *dbconn.RunLockSession) (verdict.Verdict, error) {
+			return runDropTable(ctx, pool, req, opts)
+		})
+}
+
+// runDropTable is RunDropTable once its request is checked, under the run
+// lock when Options.RunLock is set.
+func runDropTable(ctx context.Context, pool *pgxpool.Pool, req DropTableRequest, opts Options) (verdict.Verdict, error) {
 	// INV: ST-2 — a stopped copy-and-swap run on the table, or on the table
 	// whose shadow or retained source it is, refuses the drop, which would
 	// orphan the run's shadow, checkpoint row, and slot or write fence.
