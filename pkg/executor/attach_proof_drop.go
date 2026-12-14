@@ -59,8 +59,9 @@ func dropAttachProof(ctx context.Context, pool *pgxpool.Pool, proof attachProof,
 
 // otherBoundProofsSQL lists the bound proof CHECKs on a table, by the name
 // prefix every bound proof carries, other than the one named, in name
-// order. Every relation and function is pg_catalog-qualified (CO-9).
-const otherBoundProofsSQL = `SELECT conname::pg_catalog.text
+// order, each with whether it is validated. Every relation and function is
+// pg_catalog-qualified (CO-9).
+const otherBoundProofsSQL = `SELECT conname::pg_catalog.text, convalidated
 	FROM pg_catalog.pg_constraint
 	WHERE conrelid OPERATOR(pg_catalog.=) $1
 	  AND contype OPERATOR(pg_catalog.=) 'c'
@@ -68,21 +69,32 @@ const otherBoundProofsSQL = `SELECT conname::pg_catalog.text
 	  AND conname OPERATOR(pg_catalog.<>) $3
 	ORDER BY 1`
 
-// dropOtherBoundProofs drops every bound proof CHECK on the proof's table
-// other than proof, and returns their names. A DEFAULT partition's proof is
-// rendered from the parent's other partitions, so a run that stopped after
-// they changed leaves a proof of another expression under another name,
-// which would refuse rows the DEFAULT partition now takes, and stay after
-// the attach. The names carry the reserved prefix, so the step drops only
-// CHECKs an attach added. Like dropAttachProof, it waits outside the lock
-// queue, then reads the names again under the table's lock and drops them
-// in one brief transaction.
-func dropOtherBoundProofs(ctx context.Context, pool *pgxpool.Pool, proof attachProof, holderWait time.Duration, tracker *progress.Tracker) ([]string, error) {
-	prefix := attachProofNamePrefix + string(attachProofBound) + "_"
+// staleBoundProof is a bound proof CHECK on a table under a name other than
+// the one the current attach derives.
+type staleBoundProof struct {
+	name      string
+	validated bool
+}
+
+// boundProofPrefix is the name prefix every bound proof carries.
+const boundProofPrefix = attachProofNamePrefix + string(attachProofBound) + "_"
+
+// dropOtherBoundProofs drops the bound proof CHECKs on the proof's table
+// other than proof that pick takes, and returns their names. A proof is
+// rendered from the bound, and a DEFAULT partition's from the parent's
+// other partitions, so an earlier attach of the table under another bound,
+// or one that stopped before the partitions changed, leaves a proof of
+// another expression under another name. It would refuse rows the table
+// now takes and stay after the attach. The names carry the reserved prefix,
+// so the step drops only CHECKs an attach added. Like dropAttachProof, it
+// waits outside the lock queue, then reads the names again under the
+// table's lock and drops them in one brief transaction.
+func dropOtherBoundProofs(ctx context.Context, pool *pgxpool.Pool, proof attachProof, holderWait time.Duration, tracker *progress.Tracker,
+	pick func(name string) bool) ([]string, error) {
 	var names []string
 	err := briefTx{pool: pool}.read(ctx, "read the bound proofs of "+proof.qualified(), func(ctx context.Context, q querier) error {
 		var err error
-		names, err = readOtherBoundProofs(ctx, q, proof, prefix)
+		names, err = pickedBoundProofs(ctx, q, proof, pick)
 		return err
 	})
 	if err != nil || len(names) == 0 {
@@ -97,7 +109,7 @@ func dropOtherBoundProofs(ctx context.Context, pool *pgxpool.Pool, proof attachP
 				return err
 			}
 			var err error
-			if names, err = readOtherBoundProofs(ctx, tx, proof, prefix); err != nil {
+			if names, err = pickedBoundProofs(ctx, tx, proof, pick); err != nil {
 				return err
 			}
 			for _, name := range names {
@@ -116,17 +128,41 @@ func dropOtherBoundProofs(ctx context.Context, pool *pgxpool.Pool, proof attachP
 	return names, nil
 }
 
-func readOtherBoundProofs(ctx context.Context, q querier, proof attachProof, prefix string) ([]string, error) {
-	rows, err := q.Query(ctx, otherBoundProofsSQL, proof.tableOID, prefix, proof.name())
+// readOtherBoundProofs reads the bound proof CHECKs on the proof's table
+// other than proof.
+func readOtherBoundProofs(ctx context.Context, q querier, proof attachProof) ([]staleBoundProof, error) {
+	rows, err := q.Query(ctx, otherBoundProofsSQL, proof.tableOID, boundProofPrefix, proof.name())
 	if err != nil {
 		return nil, fmt.Errorf("read the bound proofs of %s: %w", proof.qualified(), err)
 	}
-	names, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	stale, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (staleBoundProof, error) {
+		var s staleBoundProof
+		err := r.Scan(&s.name, &s.validated)
+		return s, err
+	})
 	if err != nil {
 		return nil, fmt.Errorf("read the bound proofs of %s: %w", proof.qualified(), err)
+	}
+	return stale, nil
+}
+
+// pickedBoundProofs is the names of the other bound proofs that pick takes.
+func pickedBoundProofs(ctx context.Context, q querier, proof attachProof, pick func(name string) bool) ([]string, error) {
+	stale, err := readOtherBoundProofs(ctx, q, proof)
+	if err != nil {
+		return nil, err
+	}
+	var names []string
+	for _, s := range stale {
+		if pick(s.name) {
+			names = append(names, s.name)
+		}
 	}
 	return names, nil
 }
+
+// everyBoundProof takes every other bound proof.
+func everyBoundProof(string) bool { return true }
 
 func (p attachProof) dropSQL() string {
 	return "ALTER TABLE " + pgx.Identifier{p.schema, p.table}.Sanitize() +

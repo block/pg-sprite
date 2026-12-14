@@ -1187,10 +1187,11 @@ A key of a domain type is proven through the domain's base type: the proofs cast
 values to it, while the values are still checked against the domain's own constraints before
 anything is added. A proof's name is derived from its expression, so a proof a release older than
 this one left for a domain-keyed parent, which cast to the domain, is not found by a rerun on this
-release: the rerun adds its own, and the older `CHECK` stays. An older `DEFAULT` partition proof
-left that way goes on refusing writes routed to the `DEFAULT` partition inside the bound, so before
-upgrading, finish or clean up a stopped attach on such a parent, or afterwards drop the older
-`pgsprite_attach_default_...` and `pgsprite_attach_bound_...` `CHECK`s by hand.
+release: the rerun adds its own and drops the older bound proof on the new table, as it drops
+every other bound proof there (below). An older `DEFAULT` partition proof left that way stays and
+goes on refusing writes routed to the `DEFAULT` partition inside the bound, so before upgrading,
+finish or clean up a stopped attach on such a parent, or afterwards drop the older
+`pgsprite_attach_default_...` `CHECK` by hand.
 
 Everything else a stop leaves stays on the new table, and **running the same statement again
 resumes from it**: the bound proof (a `CHECK` named `pgsprite_attach_bound_...`, enforced for new
@@ -1203,7 +1204,12 @@ then one `DROP`. The helper's name is derived from the columns it covers, so a h
 the parent's `NOT NULL` columns changed is not the rerun's proof; the rerun drops it once every
 column is `NOT NULL`, with any one-column helpers an older release left. A run stopped on that
 older release validates once more on this one, because its one-column helpers cannot prove the
-combined `CHECK`. A rerun that finds the table already attached drops
+combined `CHECK`. The bound proof's name is derived from its expression, which an `ATTACH
+PARTITION ... DEFAULT` renders from the parent's other partitions, so a proof an earlier attach of
+the table left under another bound, or before those partitions changed, carries another name; it
+would refuse rows the table now takes and stay after the attach. Every run drops each such
+`pgsprite_attach_bound_...` `CHECK` on the table before it adds its own, whatever the statement's
+bound, and reports each as a `dropped` step. A rerun that finds the table already attached drops
 any proof still there and reports each as a `dropped` step. To give up on the table instead of
 rerunning, see [abandoning a stopped attach](#abandoning-a-stopped-attach).
 
@@ -1213,7 +1219,7 @@ rerunning, see [abandoning a stopped attach](#abandoning-a-stopped-attach).
 | `attach-partition-table` | nothing added; a proof an earlier run left on the `DEFAULT` partition is dropped | no, permanent | The new table is missing, neither a plain nor a partitioned table, a partitioned one with a foreign table or a partition whose detach has not finished below it, already a partition or inheritance child, a plain table that has inheritance children, or its columns differ from the parent's by name, type, or collation; or the statement attaches a `DEFAULT` partition to a parent that already has one; or the `DEFAULT` partition is not a plain or partitioned table, or has a partition below it that is neither, such as a foreign table; or, for `CreatePartitionOnline`, a table of that name holds rows or is a partitioned table. The dry run reports a missing table, one that is neither a plain nor a partitioned table, a partitioned one with a foreign table or an unfinished detach below it, a child table, and a plain table with inheritance children as the same refusal (`AdmitOnlineAttachCatalog`). The inheritance refusal is an `*executor.InheritanceChildrenError`, whose `Count` and `Named` give how many children the table has and the first five by name. An operator fixes the table, then the same statement runs |
 | `attach-partition-default-window` | nothing added; a proof an earlier run left on the `DEFAULT` partition is dropped | no, permanent | The parent has a `DEFAULT` partition and the caller did not accept its write window. On `ATTACH PARTITION` this is the refusal with `cause: default-write-window`: set `AcceptDefaultWriteWindow`, or detach the `DEFAULT` partition first. The online create of a partition (`CREATE TABLE ... PARTITION OF`) takes the same acknowledgement, naming the parent, and without it is refused the same way before the table is created |
 | `pool-too-small` | nothing | no, permanent | The pool holds fewer connections than a concurrent index build needs; refused before the lock is taken. Resize the pool |
-| `data-fault` | the new table's work so far, its bound proof `NOT VALID`; never the `DEFAULT` partition's proof | no, permanent | Rows of the new table fall outside the bound or break a `CHECK` of the parent, or rows of the `DEFAULT` partition fall inside the bound; the error names the table and the `CHECK`, and carries SQLSTATE `23514` (`check_violation`). Move or correct those rows, then rerun |
+| `data-fault` | the new table's work so far, its bound proof `NOT VALID`; never the `DEFAULT` partition's proof | no, permanent | Rows of the new table fall outside the bound or break a `CHECK` of the parent, or rows of the `DEFAULT` partition fall inside the bound; for an `ATTACH PARTITION ... DEFAULT`, rows of the new table belong to other partitions of the parent, so move them into those partitions (the `*executor.AttachProofViolationError`'s `DefaultBound` is set); the error names the table and the `CHECK`, and carries SQLSTATE `23514` (`check_violation`). Move or correct those rows, then rerun |
 | `attach-partition-bound-unprovable` | nothing added; a proof an earlier run left on the `DEFAULT` partition stays | no, permanent | The partition key (an expression, a composite type or a domain over one, an explicit or nondeterministic collation, a non-default operator class) or the statement's bound is one the flow cannot prove ahead of the attach: a `DEFAULT` bound beside another partition whose bound is one of these, or under a hash-partitioned parent, a bound of another strategy than the key's, values that do not match the key's columns or that its type, or a constraint of its domain, rejects, an empty range, a `NULL` or an expression where a constant is required, `MINVALUE` or `MAXVALUE` in a list, or a list of more than 100 values the proof cannot match. The dry run reports it as the same refusal (`AdmitOnlineAttachCatalog`). Fix the statement, or surface to an operator when the key is the cause |
 | `attach-partition-proof-name-taken`, `attach-partition-column-missing`, `attach-partition-not-null-not-valid`, `attach-partition-column-row-type`, `attach-partition-index-unsupported` | the new table's work so far; the `DEFAULT` partition's proof dropped | no, permanent | Something on the new table or the parent stands in the way of an online attach, and the code names it: a constraint holding a name a `CHECK` needs, a column the parent declares `NOT NULL` that the table lacks, a `NOT VALID` not-null constraint, a nullable composite column, or an `EXCLUDE` or `DEFERRABLE` key of the parent. An operator resolves it, then the same statement resumes |
 | `attach-partition-under-another-bound` | nothing added; the table and any proof an earlier run left, on it or on the `DEFAULT` partition, stay | no, permanent | The table is already a partition of the parent under another bound. Surface to an operator |
@@ -1282,14 +1288,18 @@ refusals of the attach itself, with the codes in the table above.
 A `CHECK` is taken for the attach's only by the name the flow derives. The bound proof and the
 `DEFAULT` partition's proof are taken by their reserved name alone (`pgsprite_attach_bound_...`,
 `pgsprite_attach_default_...`), as the flow takes them, so a `CHECK` of another expression created
-under that name is listed and dropped as the proof. The `NOT NULL` helper's name is derived from the
+under that name is listed and dropped as the proof. Every other `CHECK` on the new table under the
+`pgsprite_attach_bound_` prefix is listed as a `bound-proof` too, under its own name: an earlier
+attach of the table under another bound, or a `DEFAULT` attach before the parent's partitions
+changed, left it, and the attach would drop it. The `NOT NULL` helper's name is derived from the
 expression the server prints for it, so a `CHECK` of another expression under its name, or a
 constraint that is not a `CHECK` under any listed name, is refused as
 `attach-partition-proof-name-taken` and left as it is.
 
 The names are derived from the statement as this release renders its bound, so keep the statement
 with the run's record and clean up before upgrading pg-sprite: a release that renders the bound
-differently lists no entry for a proof an older release named. The list covers only the proof
+differently lists no entry for a `DEFAULT` partition proof or `NOT NULL` helper an older release
+named, while a bound proof on the new table is listed by its prefix whatever its name. The list covers only the proof
 `CHECK`s. Everything else the run gave the table stays and is not listed: the parent's indexes and
 key constraints, its foreign keys (enforced for new rows from the moment they are added), the
 columns set `NOT NULL`, an invalid index a cancelled build left, and the copies of the parent's

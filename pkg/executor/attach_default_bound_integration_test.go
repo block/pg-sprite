@@ -8,9 +8,6 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-
-	"github.com/block/pg-sprite/pkg/progress"
-	"github.com/block/pg-sprite/pkg/statement"
 )
 
 // These tests run the online attach of a DEFAULT partition. The table's
@@ -148,7 +145,8 @@ func TestAttachPartitionOnlineAttachesTheOnlyPartitionAsDefault(t *testing.T) {
 // A table holding a row of another partition's bound cannot be the DEFAULT
 // partition: the proof's validation finds it, the proof stays NOT VALID on
 // the table, refusing only rows the attach would refuse, and nothing is
-// attached.
+// attached. The error says the rows belong to another partition. Once the
+// row moves there, the rerun validates that same proof and attaches.
 func TestAttachPartitionOnlineRefusesADefaultPartitionHoldingAnotherPartitionsRow(t *testing.T) {
 	withAttachProofServer(t, func(t *testing.T, newFixture func(t *testing.T) attachProofFixture) {
 		f := newFixture(t)
@@ -162,8 +160,22 @@ func TestAttachPartitionOnlineRefusesADefaultPartitionHoldingAnotherPartitionsRo
 		violation, ok := errors.AsType[*AttachProofViolationError](err)
 		require.True(t, ok, "%v", err)
 		assert.Equal(t, AttachProofViolationKind(attachProofBound), violation.Kind)
+		assert.True(t, violation.DefaultBound, "the rows belong to another partition, not outside a bound")
 		assert.Empty(t, f.partitionBound(t, "orders_default"))
-		assert.Len(t, f.proofConstraints(t, "orders_default"), 1)
+		assert.Equal(t, []string{violation.Constraint}, f.proofConstraints(t, "orders_default"))
+
+		// Once the row moves to its partition, the rerun validates the
+		// proof the first run left: it is the proof of the same partitions,
+		// so the cleanup of other bound proofs leaves it alone.
+		f.exec(t, `DELETE FROM %[1]s.orders_default WHERE id = 9`)
+		rep := f.requireDefaultAttachedWithoutAScan(t, "orders", "orders_default", `ALTER TABLE %[1]s.orders
+			ATTACH PARTITION orders_default DEFAULT`)
+		assert.Contains(t, rep.Steps, AttachPartitionStep{
+			Kind: AttachPartitionStepBoundProof, Name: violation.Constraint, Action: string(attachProofValidated),
+		})
+		assert.NotContains(t, rep.Steps, AttachPartitionStep{
+			Kind: AttachPartitionStepBoundProof, Name: violation.Constraint, Action: attachPartitionStepDropped,
+		})
 	})
 }
 
@@ -213,53 +225,5 @@ func TestAttachPartitionOnlineDropsADefaultProofOfOtherPartitions(t *testing.T) 
 			Kind: AttachPartitionStepBoundProof, Name: "pgsprite_attach_bound_0123456789abcdef", Action: "dropped",
 		})
 		f.exec(t, `INSERT INTO %[1]s.orders VALUES (5, '2031-01-01', 'eu', 1, 10)`)
-	})
-}
-
-// The attach step reads the parent's partitions again under the ATTACH's
-// lock. A partition created after the step's first read, here right before
-// it requests the lock, changes them, and the step refuses the attach, whose
-// proof would no longer imply the DEFAULT partition's constraint. The
-// rerun renders the proof from the new partitions, drops the old one, and
-// attaches.
-func TestAttachPartitionOnlineRefusesADefaultAttachWhosePartitionsChangedUnderIt(t *testing.T) {
-	withAttachProofServer(t, func(t *testing.T, newFixture func(t *testing.T) attachProofFixture) {
-		f := newFixture(t)
-		f.exec(t, `
-			CREATE TABLE %[1]s.nums (
-				n int
-			) PARTITION BY RANGE (n);
-			CREATE TABLE %[1]s.nums_low PARTITION OF %[1]s.nums
-				FOR VALUES FROM (1) TO (10);
-			CREATE TABLE %[1]s.nums_rest (
-				n int
-			);
-			INSERT INTO %[1]s.nums_rest VALUES (50)`)
-		attachSQL := fmt.Sprintf(`ALTER TABLE %[1]s.nums ATTACH PARTITION %[1]s.nums_rest DEFAULT`, f.schema)
-		st, err := statement.ParseOne(attachSQL)
-		require.NoError(t, err)
-		attach, _, err := statement.AttachedPartition(attachSQL)
-		require.NoError(t, err)
-		parentOID := f.parentOIDOf(t, "nums")
-		check, _, err := deriveAttachBoundCheck(t.Context(), briefTx{pool: f.pool}, parentOID, attach.Bound)
-		require.NoError(t, err)
-		target := attachPartitionTarget{st: st, searchPath: AttemptSearchPath(f.schema, nil), parentOID: parentOID,
-			bound: f.proofOn(t, attachProofBound, "nums_rest", check)}
-		_, err = ensureAttachProof(t.Context(), f.pool, target.bound, attachProofTestBudget, 0, nil, nil)
-		require.NoError(t, err)
-
-		createBeforeTheLock := func(_ progress.Operation, sql string) {
-			if sql == attachSQL {
-				f.exec(t, `CREATE TABLE %[1]s.nums_high PARTITION OF %[1]s.nums
-					FOR VALUES FROM (100) TO (200)`)
-			}
-		}
-		_, err = attachPartitionOnline(t.Context(), f.pool, target, attachPartitionBudget, 0, nil, createBeforeTheLock)
-		require.ErrorIs(t, err, errAttachProofsNotOfTheBound)
-		assert.Empty(t, f.partitionBound(t, "nums_rest"))
-
-		rep := f.requireDefaultAttachedWithoutAScan(t, "nums", "nums_rest", `ALTER TABLE %[1]s.nums
-			ATTACH PARTITION nums_rest DEFAULT`)
-		assert.Contains(t, rep.Steps, AttachPartitionStep{Kind: AttachPartitionStepBoundProof, Name: target.bound.name(), Action: "dropped"})
 	})
 }

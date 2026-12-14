@@ -683,16 +683,17 @@ func (f attachPartitionFlow) prepare(ctx context.Context, parentOID uint32, m at
 	if err := f.refusePrepare(ctx, m, table, target); err != nil {
 		return err
 	}
-	if f.attach.Bound.Default {
-		stale, err := dropOtherBoundProofs(ctx, f.pool, target.bound, f.opts.HolderWait, f.tracker)
-		for _, name := range stale {
-			f.record(AttachPartitionStepBoundProof, name, attachPartitionStepDropped)
-		}
-		if err != nil {
-			return err
-		}
+	stale, err := dropOtherBoundProofs(ctx, f.pool, target.bound, f.opts.HolderWait, f.tracker, everyBoundProof)
+	for _, name := range stale {
+		f.record(AttachPartitionStepBoundProof, name, attachPartitionStepDropped)
+	}
+	if err != nil {
+		return err
 	}
 	proof, err := ensureAttachProof(ctx, f.pool, target.bound, f.opts.Validate, f.opts.HolderWait, f.tracker, f.started)
+	if violation, ok := errors.AsType[*AttachProofViolationError](err); ok && f.attach.Bound.Default {
+		violation.DefaultBound = true
+	}
 	if err != nil {
 		return err
 	}

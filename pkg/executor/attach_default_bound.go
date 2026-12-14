@@ -60,13 +60,16 @@ func readAttachPartitions(ctx context.Context, q querier, parentOID uint32) (att
 	return parts, nil
 }
 
-// signature is the partitions as one string, OID and printed bound each, so
-// two reads compare equal exactly when they found the same partitions under
-// the same bounds.
+// signature is the partitions as one string, OID, printed bound, and
+// whether a detach is pending, each, so two reads compare equal exactly when
+// they found the same partitions under the same bounds, none of them since
+// put into a detach whose proof the server may no longer count.
 func (ps attachPartitions) signature() string {
 	var b strings.Builder
 	for _, p := range ps {
 		b.WriteString(strconv.FormatUint(uint64(p.oid), 10))
+		b.WriteString(" ")
+		b.WriteString(strconv.FormatBool(p.detachPending))
 		b.WriteString(" ")
 		b.WriteString(p.bound)
 		b.WriteString("\n")
