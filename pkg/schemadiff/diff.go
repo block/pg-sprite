@@ -96,6 +96,11 @@ const (
 	// ChangeCreateExtension installs an extension (CREATE EXTENSION) the
 	// database lacks, the one change a desired extension file plans.
 	ChangeCreateExtension ChangeKind = "create-extension"
+	// ChangeCreatePartition creates a partition of a live partitioned table
+	// (CREATE TABLE ... PARTITION OF ... FOR VALUES), the change a desired
+	// partitions file plans for each declared partition the parent lacks.
+	// It runs as the online create of a partition, never as written.
+	ChangeCreatePartition ChangeKind = "create-partition"
 	// ChangeCreateSequence creates a sequence (CREATE SEQUENCE) the schema
 	// lacks, the one change a desired sequence file plans.
 	ChangeCreateSequence ChangeKind = "create-sequence"
@@ -129,6 +134,7 @@ func ChangeKinds() []ChangeKind {
 		ChangeAddEnumValue,
 		ChangeCreateEnumType,
 		ChangeCreateExtension,
+		ChangeCreatePartition,
 		ChangeCreateSequence,
 	}
 }

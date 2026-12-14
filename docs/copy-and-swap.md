@@ -72,7 +72,7 @@ Every example on this page that runs a copy-and-swap carries the flag.
 | | Live (default) | Offline (`--block-writes SCHEMA.TABLE`) |
 | --- | --- | --- |
 | Application writes during the run | Keep working. pg-sprite reads them from the WAL through a logical replication slot and replays them onto the shadow. | Refused. pg-sprite fences the table with a trigger, and every write fails with SQLSTATE `55006` until the swap commits. If the run stops or is killed first, writes keep failing until you finish or discard it ([below](#stop-resume-and-start-over)). |
-| Server requirements | `wal_level = logical`, a free replication slot (none for a resume whose own slot still stands, even a lost one), and two free WAL senders | None beyond the copy itself |
+| Server requirements | `wal_level = logical`, a free replication slot (none for a resume whose own slot still stands, even a lost one), and two free WAL senders (a resume that only finishes a committed swap needs no free slot, and one free WAL sender while its slot stands, to drop it) | None beyond the copy itself |
 | Holds on the server while it runs | A replication slot, which keeps WAL until pg-sprite consumes it | A trigger on the table |
 | Run time | Copy, then catch up with the writes made meanwhile, verify, swap | Copy, verify, swap |
 
@@ -112,7 +112,9 @@ Both:
   for the table's owner itself: the shadow is built as the owner, so a grant to the engine
   role alone is refused as `insufficient-privileges` with the owner's `GRANT`. A resume that
   only finishes a swap that already committed, and a `discard` that drops a shadow, create
-  nothing and ask the owner for `USAGE` alone;
+  nothing and ask the owner for `USAGE` alone. Every such resume is asked, including one
+  under `--keep-old` and one whose retained source is already gone: the check runs before
+  the run's options are known and asks every finish alike;
 - `--free-disk`, described next.
 
 A table with several shapes copy-and-swap doesn't carry is refused once, with all of them.
@@ -361,7 +363,10 @@ stops the discard before the lock is requested, with `executor.LingeringHolderEr
 (`budget-lock-exceeded`), beside the shadow already dropped. A `--restart` of the same run
 takes the fence off without this wait, as the table above says. The shadow drop locks the shadow
 alone, which no application reads, so it requests its lock at once, and a session holding the
-shadow past the budget stops the discard with SQLSTATE `55P03` before anything is dropped.
+shadow past the budget stops the discard with SQLSTATE `55P03` before anything is dropped. A
+drop whose request waits out the budget carries an `executor.BudgetError` on the lock beside
+that server error, so it is `budget-lock-exceeded` too, and the discard report's `cause` names
+that code for every one of these stops.
 Either way a second discard finishes the job
 ([Abandon a stopped copy-and-swap run](cli.md#abandon-a-stopped-copy-and-swap-run)).
 

@@ -277,11 +277,14 @@ func TestDropShadowAbortsWhenTheLockIsLostMidDrop(t *testing.T) {
 	_, err = blocker.Exec(t.Context(), fmt.Sprintf(`LOCK TABLE %s IN ACCESS EXCLUSIVE MODE`, pgx.Identifier{f.schema, shadow}.Sanitize()))
 	require.NoError(t, err)
 
+	// The lock timeout outlasts the test, so only the lock loss ends the
+	// drop; the statement timeout is above it, as Options requires.
 	const dropLockTimeout = 30 * time.Second
+	dropOpts := schemachange.Options{LockTimeout: dropLockTimeout, StatementTimeout: 2 * dropLockTimeout}
 	results := make(chan error, 1)
 	var wg sync.WaitGroup
 	wg.Go(func() {
-		results <- schemachange.DropShadow(t.Context(), f.pool, lock, target, schemachange.Options{LockTimeout: dropLockTimeout})
+		results <- schemachange.DropShadow(t.Context(), f.pool, lock, target, dropOpts)
 	})
 	t.Cleanup(wg.Wait)
 
@@ -350,11 +353,14 @@ func TestBuildShadowAbortsWhenTheLockIsLostMidBuild(t *testing.T) {
 	_, err = blocker.Exec(t.Context(), fmt.Sprintf(`LOCK TABLE %s IN ACCESS EXCLUSIVE MODE`, pgx.Identifier{f.schema, "widgets"}.Sanitize()))
 	require.NoError(t, err)
 
+	// The lock timeout outlasts the test, so only the lock loss ends the
+	// build; the statement timeout is above it, as Options requires.
 	const buildLockTimeout = 30 * time.Second
+	buildOpts := schemachange.Options{LockTimeout: buildLockTimeout, StatementTimeout: 2 * buildLockTimeout}
 	results := make(chan error, 1)
 	var wg sync.WaitGroup
 	wg.Go(func() {
-		_, err := schemachange.BuildShadow(t.Context(), f.pool, lock, target, alter, schemachange.Options{LockTimeout: buildLockTimeout})
+		_, err := schemachange.BuildShadow(t.Context(), f.pool, lock, target, alter, buildOpts)
 		results <- err
 	})
 	t.Cleanup(wg.Wait)
