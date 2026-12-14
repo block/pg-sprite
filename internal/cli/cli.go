@@ -128,7 +128,7 @@ type MigrateCmd struct {
 	DBFlags     `embed:""`
 	OutputFlags `embed:""`
 
-	Alter             string        `help:"Imperative ALTER statement to run." name:"alter"`
+	Alter             string        `help:"Imperative ALTER statement to run. Its -- and /* */ comments are removed before it is planned, and the plan and verdict say so (comments_removed)." name:"alter"`
 	Desired           string        `help:"Converge one table from a desired SQL file; mutually exclusive with --alter." type:"existingfile"`
 	Schema            string        `help:"Target schema for --desired." default:"public"`
 	ExtensionSchema   []string      `help:"Schema whose extension types, functions, and operators the desired file names unqualified, such as extensions for a column typed citext; repeat or comma-separate for several, searched in order after --schema and public. Plans still print each such name qualified. Not supported for a file that declares row security. Requires --desired." name:"extension-schema" placeholder:"SCHEMA"`

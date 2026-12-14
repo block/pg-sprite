@@ -43,6 +43,9 @@ func writeDryRunText(out io.Writer, pal palette, report plan.Report) error {
 // runs a statement through copy-and-swap names.
 func writeDryRunTextWithCopySwapFlags(out io.Writer, pal palette, report plan.Report, flags copySwapRunFlags) error {
 	w := &stickyWriter{out: out, pal: pal}
+	if report.CommentsRemoved {
+		w.diag("note", "", "the submitted statement's comments were removed before it was planned; this is the plan, and the fingerprint, of the statement without them")
+	}
 	steps, refused := 0, 0
 	for i, ps := range report.Statements {
 		s, r := writeStatementDiagnostics(w, i+1, ps, "pg-sprite", "", copySwapPreflightRan)

@@ -1962,7 +1962,9 @@ Both front doors run the copy-and-swap checks through `schemachange.CheckCopySwa
 ### ST-7 — The executor runs exactly the statement that was gated
 
 The executor accepts only a parsed `statement.Statement` — constructible solely by `ParseOne`,
-which enforces exactly one statement through the real grammar — and refuses, before anything
+which enforces exactly one statement through the real grammar, or by
+`ParseOneRemovingComments`, which blanks a statement's comments and hands the blanked text to
+`ParseOne`, so the same check makes every `Statement` — and refuses, before anything
 executes, any statement whose target table does not match the preflight proof it was handed.
 A proof for one table can never smuggle SQL against another, and a multi-statement string can
 never reach the database through the executor (pgx's simple protocol would happily run all of

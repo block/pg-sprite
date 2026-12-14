@@ -100,7 +100,11 @@ construct or execute them.
 
 Rewrites are constructed only for single-operation statements — a partial rewrite of a
 compound ALTER would be misleading. Split the statement into one operation per statement
-and advise again.
+and advise again. The one compound statement with a rewrite, a live check constraint
+dropped and added again under its own name (`DROP CONSTRAINT c, ADD CONSTRAINT c CHECK
+(…)`), needs the live table to tell its drop is of a check constraint, so offline `suggest`
+still names this guidance for it; `migrate --alter` reads the table and runs its
+[safer sequence](safer-sequences.md#the-substitutions-the-planner-makes-today).
 
 ### `add-column-then-constraint`
 
