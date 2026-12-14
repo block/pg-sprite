@@ -56,17 +56,10 @@ func (t lintTally) String() string {
 		countNoun(t.Files, "file"), t.Clean, t.Refused, countNoun(t.Errors, "error"))
 }
 
-// exitErr is the run's result as the worst file outcome: a file with an
-// error fails the run (exit 1), else a refused file refuses it (exit 2),
-// else the run is clean (exit 0).
+// exitErr is the run's result as the worst file outcome, by the rule diff
+// --desired DIR follows.
 func (t lintTally) exitErr() error {
-	if t.Errors > 0 {
-		return fmt.Errorf("%d of %d desired files failed; each failure is reported with its file", t.Errors, t.Files)
-	}
-	if t.Refused > 0 {
-		return verdict.ErrRefused
-	}
-	return nil
+	return directoryRunExitErr(t.Errors, t.Refused, t.Files)
 }
 
 // lintFileOutcome maps a file's result to its outcome: the refusal sentinel

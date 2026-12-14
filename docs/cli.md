@@ -570,8 +570,11 @@ summary:
 - It takes every `*.sql` file under the directory and checks them in the load
   order `diff --desired DIR` uses: enum type files first, then sequence
   files, then table files, then partitions files, then each file pg-sprite
-  does not admit, which has its refusal as its section. `--exclude GLOB` leaves files out as it does
-  for `diff`.
+  does not admit. A file it refuses has its refusal as its section. A file
+  it cannot read or parse has its error there instead, and counts as an
+  error.
+- `--exclude GLOB` leaves files out as it does for `diff`. A pattern that
+  matches nothing fails the run.
 - Two files that declare one object fail the run before any file is
   checked, as they fail `diff`, with an error naming every such file.
 - The exit code is the worst file's: 1 when any file failed, else 2 when any
