@@ -1780,6 +1780,25 @@ and PostgreSQL `lock_timeout`). Contract points for the PostgreSQL adapter:
   MySQL-only semantics ("revertible via rollback", "reads still work") must never leak into
   the shared fallback.
 
+### Holding the application's own schema lock
+
+An application that serializes its schema changes on one bigint advisory key hands it to
+`migrate.Run` or `migrate.RunDesired` as `Options.RunLock` (`Key`, `Wait`, and an optional
+`Keepalive`), with `Options.Connection` set, rather than holding the key on a connection
+of the adapter's own: if that connection dropped, the run would go on unprotected. The
+engine holds the key exclusively on a dedicated session for the whole call
+([LK-6](invariants.md#lk-6--a-caller-named-run-lock-is-held-for-the-whole-run-or-the-run-stops)).
+Release the application's own hold on the key before the call: that session is a holder
+like any other, so the run waits out `Wait` and is refused as `run-lock-held` naming the
+application itself. Route the outcomes this way:
+
+| Outcome | Adapter action |
+| --- | --- |
+| `run-lock-held` refusal (class `environmental`, exit 2) | **Retry later**: other sessions held the key, exclusively or shared, for the whole `Wait`; `run_lock_holders` (`Verdict.RunLockHolders`, `DesiredResult.RunLockHolders`) names each `pid`, `application_name`, and `mode`. Nothing was planned or executed |
+| An error matching `dbconn.ErrRunLockLost` (and `dbconn.ErrInvariantViolation`) | **Stop and investigate**: the key was lost, or not shown held at release, while the run held it. The statement in flight was cancelled and the run stopped before its next statement; statements that committed before stay, and an executed outcome is reported failed (`code: invariant-violation` on an imperative verdict). Find why the session ended before running again |
+| An error matching `dbconn.ErrRunLockUnconfirmed` | **Fix the role**: the pool's role sees the key granted to the lock session's PID but cannot read when that backend started, so it cannot tell the session from a backend of the same PID on another server, and the run stops rather than assume the hold. Connect the pool and the lock session as the same role, or grant the pool's role `pg_read_all_stats` |
+| An error matching `dbconn.ErrInvariantViolation` but not `dbconn.ErrRunLockLost`, before anything was planned | **Fix the wiring**: the lock session and the pool reached different databases or servers, so the pool never saw the key held by the run's session. Point both at the same database |
+
 ## Stopping, resuming, and starting over
 
 A copy-and-swap run is one process holding one table lock session, and its whole lifecycle
