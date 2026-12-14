@@ -93,6 +93,9 @@ func TestDocExamplesMatchPipelineOutput(t *testing.T) {
 		diff.Statements = append(diff.Statements, ps)
 	}
 	diff.Fingerprint = plan.Fingerprint(diff.Statements)
+	// The added column changes the table's row type, which a live diff
+	// reports (schemadiff.RowTypeAdvisories).
+	diff.Advisories = []schemadiff.Advisory{{Kind: schemadiff.AdvisoryRowTypeChange, Column: "region"}}
 
 	// Greenfield: no live table, so the desired statements are the plan,
 	// qualified onto the target schema, and the create path's shape checks

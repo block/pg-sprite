@@ -96,6 +96,7 @@ func TestAdvisoryKindsVocabularyPinned(t *testing.T) {
 		AdvisoryInvalidIndexRebuild,
 		AdvisoryInvalidIndexUndeclared,
 		AdvisoryEnumLabelKept,
+		AdvisoryRowTypeChange,
 	}, AdvisoryKinds())
 }
 
@@ -110,7 +111,8 @@ func TestAdvisoryKindDescriptions(t *testing.T) {
 
 // An enum-label-kept advisory always carries its label, the empty label
 // PostgreSQL accepts included, so a consumer never reads a label-less
-// observation about a label. An invalid-index advisory carries no label.
+// observation about a label. An invalid-index advisory carries no label, and
+// a row-type-change advisory carries its column instead.
 func TestAdvisoryJSONCarriesTheEnumLabelEvenWhenEmpty(t *testing.T) {
 	for _, tc := range []struct {
 		advisory Advisory
@@ -119,6 +121,7 @@ func TestAdvisoryJSONCarriesTheEnumLabelEvenWhenEmpty(t *testing.T) {
 		{Advisory{Kind: AdvisoryEnumLabelKept, Label: ""}, `{"kind":"enum-label-kept","label":""}`},
 		{Advisory{Kind: AdvisoryEnumLabelKept, Label: "paid"}, `{"kind":"enum-label-kept","label":"paid"}`},
 		{Advisory{Kind: AdvisoryInvalidIndexRebuild, Index: "orders_email_idx"}, `{"kind":"invalid-index-rebuild","index":"orders_email_idx"}`},
+		{Advisory{Kind: AdvisoryRowTypeChange, Column: "note"}, `{"kind":"row-type-change","column":"note"}`},
 	} {
 		raw, err := json.Marshal(tc.advisory)
 		require.NoError(t, err)

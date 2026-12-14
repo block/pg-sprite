@@ -144,7 +144,10 @@ import (
 // online-idiom, since PostgreSQL has no concurrent drop for that index.
 // Version 57 added the create-sequence kind and the report-level sequence
 // field, which a diff plan for a desired sequence file carries.
-const FormatVersion = 57
+// Version 58 added the row-type-change advisory kind and the advisory-level
+// column field, which a diff plan carries for each column it adds, drops, or
+// retypes.
+const FormatVersion = 58
 
 // Source identifies which front door derived the plan.
 type Source string
@@ -495,11 +498,13 @@ type Report struct {
 	// Statements is the ordered plan; empty means there is nothing to do.
 	Statements []Statement `json:"statements"`
 	// Advisories are the typed observations the diff made about the live
-	// table or enum type that produced no statement (schemadiff.Advisory):
-	// the invalid indexes it saw and declined to drop, and the enum labels
-	// the file no longer lists, which PostgreSQL cannot drop. Present only on
-	// a diff-source plan whose table or type exists, and only when there is
-	// something to report.
+	// table or enum type that its statements do not carry
+	// (schemadiff.Advisory): the invalid indexes it saw and declined to
+	// drop, the enum labels the file no longer lists, which PostgreSQL
+	// cannot drop, and the columns the plan adds, drops, or retypes, which
+	// fail the application's prepared statements whose result type they
+	// change. Present only on a diff-source plan whose table or type
+	// exists, and only when there is something to report.
 	// Advisory, not executable — the change list and the destructive gate
 	// are unaffected, and an empty Statements with an advisory present
 	// means the table is not clean even though there is nothing to run.

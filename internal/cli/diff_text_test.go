@@ -683,6 +683,56 @@ func TestDiffTextRebuildAdvisoryFollowsStatements(t *testing.T) {
 	assert.Contains(t, text, "apply:", "the plan is still executable")
 }
 
+// A column change renders its row-type-change warning after the statement,
+// with the docs entry pointing at the guide to what the application sees.
+// Beside an invalid-index advisory, one docs entry lists both pages. The
+// plan stays executable: the counts and the apply pointer are unchanged.
+func TestDiffTextRowTypeChangeAdvisoryPointsAtTheGuide(t *testing.T) {
+	report := plan.NewReport(plan.SourceDiff)
+	report.Schema, report.Table, report.ServerVersion = "public", "users", "16.10"
+	report.Disposition = router.DispositionExecute
+	exists := true
+	report.TableExists = &exists
+	sql := `ALTER TABLE public.users ADD COLUMN note text`
+	report.Statements = append(report.Statements, plan.Statement{
+		SQL:         sql,
+		Kind:        schemadiff.ChangeAddColumn,
+		Route:       planner.RouteNative,
+		Backend:     router.BackendNative,
+		Disposition: router.DispositionExecute,
+		Decisions: []planner.Decision{{
+			Operation: "ADD COLUMN note",
+			Route:     planner.RouteNative,
+			Reason:    planner.ReasonMetadataOnly,
+		}},
+		ExecSQL:   []string{sql},
+		Execution: planner.ExecutionAutocommit,
+	})
+	report.Advisories = []schemadiff.Advisory{{Kind: schemadiff.AdvisoryRowTypeChange, Column: "note"}}
+
+	var out strings.Builder
+	require.NoError(t, writeDiffText(&out, palette{}, report, diffFraming{}))
+	text := out.String()
+	statementAt := strings.Index(text, "statement 1:\n  "+sql+";\n")
+	advisoryAt := strings.Index(text, "warning[row-type-change]:\n  column \"note\" is added, dropped, or retyped by the plan")
+	planAt := strings.Index(text, "plan:\n  public.users (PostgreSQL 16.10) — 1 statement, 1 step to run, 0 refused\n")
+	require.NotEqual(t, -1, statementAt, text)
+	require.NotEqual(t, -1, advisoryAt, text)
+	require.NotEqual(t, -1, planAt, text)
+	assert.Less(t, statementAt, advisoryAt, "the advisory follows the statement that changes the column")
+	assert.Less(t, advisoryAt, planAt, "the advisory precedes the plan summary")
+	assert.Contains(t, text, "docs:\n  "+rowTypeChangeGuideURL+"\n")
+	assert.NotContains(t, text, invalidIndexRunbookURL)
+	assert.Contains(t, text, "apply:", "the plan is still executable")
+
+	report.Advisories = append([]schemadiff.Advisory{
+		{Kind: schemadiff.AdvisoryInvalidIndexUndeclared, Index: "users_email_idx_ccnew"},
+	}, report.Advisories...)
+	out.Reset()
+	require.NoError(t, writeDiffText(&out, palette{}, report, diffFraming{}))
+	assert.Contains(t, out.String(), "docs:\n  "+invalidIndexRunbookURL+"\n  "+rowTypeChangeGuideURL+"\n")
+}
+
 // The --sql script carries advisories as comment lines only, and an empty
 // plan with an advisory does not claim the table matches.
 func TestPlanTextCommentsAdvisories(t *testing.T) {

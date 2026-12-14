@@ -205,8 +205,9 @@ func Plan(ctx context.Context, pool *pgxpool.Pool, req Request) (plan.Report, er
 		}
 		// The diff never drops an unfinished index build; the report
 		// carries each one it saw so an empty or non-destructive plan does
-		// not read as a clean table.
-		report.Advisories = schemadiff.Advisories(live, desired)
+		// not read as a clean table. It also names each column whose change
+		// breaks the application's prepared statements on the table.
+		report.Advisories = slices.Concat(schemadiff.Advisories(live, desired), schemadiff.RowTypeAdvisories(live, desired))
 		if facts.AddColumnProofs, err = addColumnProofs(ctx, pool, req.Schema, ds.Table(), changes, enumTypes); err != nil {
 			return plan.Report{}, err
 		}
