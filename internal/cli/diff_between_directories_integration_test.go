@@ -141,6 +141,42 @@ func TestDiffSourceDirPlansTheTargetAgainstTheSourceOnAScratchDatabase(t *testin
 	assert.Equal(t, before, scratchDatabases(t, admin))
 }
 
+// A partitions file loads into the scratch database after its parent's
+// table file, and the target's partitions file is planned against the
+// partitions the source declares, as against a live database: only the
+// partition the source lacks is created.
+func TestDiffSourceDirPlansAPartitionsFileAgainstTheSourcePartitions(t *testing.T) {
+	scratchURL := testutil.StartPostgres(t)
+	const parent = "CREATE TABLE metrics (id bigint NOT NULL, at date NOT NULL, PRIMARY KEY (id, at)) PARTITION BY RANGE (at);\n"
+	const p2026 = "CREATE TABLE metrics_2026 PARTITION OF metrics FOR VALUES FROM ('2026-01-01') TO ('2027-01-01');\n"
+	const p2027 = "CREATE TABLE metrics_2027 PARTITION OF metrics FOR VALUES FROM ('2027-01-01') TO ('2028-01-01');\n"
+	source := writeDesiredTree(t, map[string]string{"tables/metrics.sql": parent, "partitions/metrics.sql": p2026})
+	target := writeDesiredTree(t, map[string]string{"tables/metrics.sql": parent, "partitions/metrics.sql": p2026 + p2027})
+	diff := &DiffCmd{SourceDir: source, TargetDir: target, ScratchURL: scratchURL, Schema: "public", JSON: true}
+
+	var out strings.Builder
+	require.NoError(t, diff.run(t.Context(), &out), out.String())
+	var report struct {
+		directoryReportForTest
+		SourceOnly []string `json:"source_only"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(out.String()), &report), out.String())
+	assert.Empty(t, report.SourceOnly)
+	assert.Equal(t, desiredTally{Files: 2, Changes: 1, NoChanges: 1}, report.Summary)
+	require.Len(t, report.Files, 2)
+	assert.Equal(t, filepath.Join(target, "tables", "metrics.sql"), report.Files[0].Path)
+	assert.Equal(t, filepath.Join(target, "partitions", "metrics.sql"), report.Files[1].Path)
+	var partitionsPlan plan.Report
+	require.NoError(t, json.Unmarshal(report.Files[1].Result, &partitionsPlan))
+	var created []string
+	for _, st := range partitionsPlan.Statements {
+		created = append(created, st.SQL)
+	}
+	require.NotEmpty(t, created)
+	assert.Contains(t, strings.Join(created, "\n"), "metrics_2027")
+	assert.NotContains(t, strings.Join(created, "\n"), "metrics_2026")
+}
+
 // A target file the plan refuses is refused in its own section, as in a
 // --desired directory run, and the run exits 2 and still drops its scratch
 // database.

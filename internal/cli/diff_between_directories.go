@@ -164,17 +164,22 @@ func (c *DiffCmd) betweenDirectoriesEntries() (sources, targets []desiredEntry, 
 // sourceOnlyObjects lists, in load order, what a source file declares and
 // no target file does, named by kind. diff plans no drop for them, so the
 // run names them rather than reporting the target as converged. Objects
-// are matched as refuseDuplicateDeclarations matches them.
+// are matched as refuseDuplicateDeclarations matches them. A partitions
+// file's claim on its parent's partition set is not an object, so each of
+// its partitions is named instead.
 func sourceOnlyObjects(sources, targets []desiredEntry) []string {
 	declared := map[declaredObject]bool{}
 	for _, entry := range targets {
-		if object, ok := entry.declares(); ok {
+		for _, object := range entry.declares() {
 			declared[object] = true
 		}
 	}
 	var only []string
 	for _, entry := range sources {
-		if object, ok := entry.declares(); ok && !declared[object] {
+		for _, object := range entry.declares() {
+			if object.namespace == partitionSetNamespace || declared[object] {
+				continue
+			}
 			only = append(only, entry.kind.noun()+" "+object.name)
 		}
 	}
@@ -191,6 +196,8 @@ func (k desiredKind) noun() string {
 		return "sequence"
 	case desiredKindTable:
 		return "table"
+	case desiredKindPartitions:
+		return "partition"
 	default:
 		return string(k)
 	}

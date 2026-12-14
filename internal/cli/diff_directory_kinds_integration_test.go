@@ -77,6 +77,54 @@ func TestDiffDesiredDirectoryDiffsASequenceFile(t *testing.T) {
 	assert.Equal(t, desiredKindTable, report.Files[1].Kind)
 }
 
+// A partitions file is a desired-file kind of its own, planned after the
+// tables. The live events parent has no partitions:
+//
+//	CREATE TABLE events (
+//	    id bigint NOT NULL,
+//	    created_at date NOT NULL,
+//	    PRIMARY KEY (id, created_at)
+//	) PARTITION BY RANGE (created_at);
+//
+// so its table file matches it, and the partitions file beside it plans
+// the create of the January partition, as diff of that file alone does.
+func TestDiffDesiredDirectoryDiffsAPartitionsFile(t *testing.T) {
+	url, schema, pool := directoryDiffFixture(t)
+	_, err := pool.Exec(t.Context(), fmt.Sprintf(`
+CREATE TABLE %s.events (
+    id bigint NOT NULL,
+    created_at date NOT NULL,
+    PRIMARY KEY (id, created_at)
+) PARTITION BY RANGE (created_at);`, schema))
+	require.NoError(t, err)
+	root := writeDesiredTree(t, map[string]string{
+		"a_partitions/events.sql": `CREATE TABLE events_2026_01 PARTITION OF events
+    FOR VALUES FROM ('2026-01-01') TO ('2026-02-01');
+`,
+		"tables/events.sql": `CREATE TABLE events (
+    id bigint NOT NULL,
+    created_at date NOT NULL,
+    PRIMARY KEY (id, created_at)
+) PARTITION BY RANGE (created_at);
+`,
+	})
+
+	report, code := runDirectoryDiff(t, url, schema, root)
+	assert.Equal(t, 0, code)
+	assert.Equal(t, desiredTally{Files: 2, Changes: 1, NoChanges: 1}, report.Summary)
+	require.Len(t, report.Files, 2)
+	assert.Equal(t, desiredKindTable, report.Files[0].Kind)
+	assert.Equal(t, desiredOutcomeNoChanges, report.Files[0].Outcome)
+	partitions := report.Files[1]
+	assert.Equal(t, filepath.Join(root, "a_partitions", "events.sql"), partitions.Path)
+	assert.Equal(t, desiredKindPartitions, partitions.Kind)
+	assert.Equal(t, desiredOutcomeChanges, partitions.Outcome)
+	var partitionsPlan plan.Report
+	require.NoError(t, json.Unmarshal(partitions.Result, &partitionsPlan))
+	require.Len(t, partitionsPlan.Statements, 1)
+	assert.Equal(t, schemadiff.ChangeCreatePartition, partitionsPlan.Statements[0].Kind)
+}
+
 // --foreign-key-schema applies to a directory's table files only. With it,
 // the orders file's key into other.users is planned, and the enum type
 // file beside it, which a single-file run refuses the flag for since it

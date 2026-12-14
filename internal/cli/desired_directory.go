@@ -33,6 +33,9 @@ const (
 	// desiredKindTable is a file that declares one table, its indexes, and
 	// optionally its row security.
 	desiredKindTable desiredKind = "table"
+	// desiredKindPartitions is a file that declares partitions of one
+	// partitioned table with CREATE TABLE ... PARTITION OF.
+	desiredKindPartitions desiredKind = "partitions"
 	// desiredKindUnsupported is a file no desired-file kind admits: it
 	// could not be read, or its admission refused it, and its outcome says
 	// why.
@@ -46,8 +49,8 @@ type desiredKindRule struct {
 }
 
 // desiredLoadOrder lists the desired-file kinds in the order a directory
-// run reports them: types, sequences, then tables, the order an apply
-// would need them in. Each file is still planned against the live schema
+// run reports them: types, sequences, tables, then partitions, the order an
+// apply would need them in. Each file is still planned against the live schema
 // alone, so the order does not let a file name what only another file of
 // the run declares. A new kind is one rule here, in its load position.
 func desiredLoadOrder() []desiredKindRule {
@@ -55,7 +58,14 @@ func desiredLoadOrder() []desiredKindRule {
 		{kind: desiredKindEnumType, admits: declaresEnumType},
 		{kind: desiredKindSequence, admits: declaresSequence},
 		{kind: desiredKindTable, admits: declaresTable},
+		{kind: desiredKindPartitions, admits: declaresPartitions},
 	}
+}
+
+// declaresPartitions reports whether f was admitted as a partitions file.
+func declaresPartitions(f statement.DesiredFile) bool {
+	_, ok := f.Partitions()
+	return ok
 }
 
 // declaresEnumType reports whether f was admitted as an enum type file.
@@ -132,28 +142,41 @@ func classifyDesiredFile(p string, rules []desiredKindRule) desiredEntry {
 	return unsupported
 }
 
-// declaredObject is the object an admitted desired file declares, keyed as
-// PostgreSQL keys names in --schema: tables and sequences share the
-// relation namespace, and an enum type has a name of its own.
+// declaredObject is an object an admitted desired file declares, keyed as
+// PostgreSQL keys names in --schema: tables, sequences, and partitions
+// share the relation namespace, and an enum type has a name of its own. A
+// partitions file also claims the set of its parent's partitions, since it
+// reports every live partition it does not declare.
 type declaredObject struct {
 	namespace string
 	name      string
 }
 
-// declares returns the object entry's file declares, and false for a file
+// partitionSetNamespace keys a partitions file's claim on the set of its
+// parent's partitions.
+const partitionSetNamespace = "partition-set"
+
+// declares returns the objects entry's file declares, and none for a file
 // no kind admits.
-func (e desiredEntry) declares() (declaredObject, bool) {
+func (e desiredEntry) declares() []declaredObject {
 	switch e.kind {
 	case desiredKindEnumType:
 		enumType, _ := e.file.EnumType()
-		return declaredObject{namespace: "type", name: enumType.Name()}, true
+		return []declaredObject{{namespace: "type", name: enumType.Name()}}
 	case desiredKindSequence:
 		sequence, _ := e.file.Sequence()
-		return declaredObject{namespace: "relation", name: sequence.Name()}, true
+		return []declaredObject{{namespace: "relation", name: sequence.Name()}}
 	case desiredKindTable:
-		return declaredObject{namespace: "relation", name: e.file.Table()}, true
+		return []declaredObject{{namespace: "relation", name: e.file.Table()}}
+	case desiredKindPartitions:
+		partitions, _ := e.file.Partitions()
+		objects := []declaredObject{{namespace: partitionSetNamespace, name: "the partition set of " + partitions.Parent()}}
+		for _, p := range partitions.Partitions() {
+			objects = append(objects, declaredObject{namespace: "relation", name: p.Name})
+		}
+		return objects
 	default:
-		return declaredObject{}, false
+		return nil
 	}
 }
 
@@ -166,14 +189,12 @@ func refuseDuplicateDeclarations(entries []desiredEntry) error {
 	paths := map[declaredObject][]string{}
 	var order []declaredObject
 	for _, e := range entries {
-		obj, ok := e.declares()
-		if !ok {
-			continue
+		for _, obj := range e.declares() {
+			if len(paths[obj]) == 0 {
+				order = append(order, obj)
+			}
+			paths[obj] = append(paths[obj], e.path)
 		}
-		if len(paths[obj]) == 0 {
-			order = append(order, obj)
-		}
-		paths[obj] = append(paths[obj], e.path)
 	}
 	var clashes []string
 	for _, obj := range order {

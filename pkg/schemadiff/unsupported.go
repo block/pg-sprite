@@ -87,6 +87,23 @@ const (
 	// dropped before the new one is built, leaving the key without a
 	// unique rule while it builds.
 	CauseMovedUniqueRule UnsupportedCause = "moved-unique-rule"
+	// CausePartitionParentMissing refuses a desired partitions file whose
+	// parent the schema does not hold: the parent's own desired file
+	// creates it first.
+	CausePartitionParentMissing UnsupportedCause = "partition-parent-missing"
+	// CausePartitionParentNotPartitioned refuses a desired partitions file
+	// whose parent is a relation that is not a partitioned table, which no
+	// partition can be created on.
+	CausePartitionParentNotPartitioned UnsupportedCause = "partition-parent-not-partitioned"
+	// CausePartitionParentDefault refuses a desired partitions file that
+	// would create a partition of a parent with a DEFAULT partition: the
+	// online attach opens a write window on the DEFAULT partition, which a
+	// desired-state plan does not accept.
+	CausePartitionParentDefault UnsupportedCause = "partition-parent-default"
+	// CausePartitionBoundOverlap refuses a desired partitions file that
+	// would create a partition whose bound overlaps a live partition's, or
+	// another partition the plan creates: PostgreSQL rejects the attach.
+	CausePartitionBoundOverlap UnsupportedCause = "partition-bound-overlap"
 	// CauseSequenceMissing is IntrospectSequence's report that the sequence
 	// a desired sequence file declares does not exist in the schema. A plan
 	// for the file creates the sequence in its place (CreateSequence).
@@ -108,7 +125,8 @@ const (
 )
 
 // UnsupportedCauses is the closed set of causes [Diff], [IntrospectEnumType],
-// [DiffEnumType], [IntrospectSequence], and [DiffSequence] refuse with.
+// [DiffEnumType], [IntrospectSequence], [DiffSequence], and [PartitionChanges]
+// refuse with.
 func UnsupportedCauses() []UnsupportedCause {
 	return []UnsupportedCause{
 		CauseRowSecurity,
@@ -133,6 +151,10 @@ func UnsupportedCauses() []UnsupportedCause {
 		CauseReferencedIndex,
 		CauseRenamedIndexName,
 		CauseMovedUniqueRule,
+		CausePartitionParentMissing,
+		CausePartitionParentNotPartitioned,
+		CausePartitionParentDefault,
+		CausePartitionBoundOverlap,
 		CauseSequenceMissing,
 		CauseSequenceKind,
 		CauseSequencePersistence,
