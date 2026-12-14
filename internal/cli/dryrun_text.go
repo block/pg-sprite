@@ -433,6 +433,11 @@ func writeExecutionNotes(w *stickyWriter, ps plan.Statement, runner, desiredTabl
 		w.diag("note", "", "each step commits on its own, and an interrupted run is resumed by running the same statement again")
 		return 1
 	}
+	if ps.Execution == planner.ExecutionPartitionedRetype {
+		w.diag("note", "", runner+" will retype the column online instead of running the statement, so no partition's index is rebuilt under the tree-wide lock: build a copy of each partition's index that reads the column concurrently while writes continue, then retype the column and attach the copies in place of the partitioned indexes, under their names, in one brief transaction that builds no index")
+		w.diag("note", "", "the indexes are read when the run starts, and the run refuses with nothing built an index whose shape it cannot carry, such as a partition's index with its own storage parameters; an interrupted run keeps the copies it built, and running the same statement again reuses them")
+		return 1
+	}
 	if ps.Execution == planner.ExecutionOnlineCreatePartition {
 		w.diag("note", "", runner+" will create the partition online instead of running the statement, so the parent's exclusive lock above is never taken: create the table standalone with the parent's columns, which reads the parent without blocking its reads or writes, then attach it online: give it the parent's indexes built concurrently and validated foreign keys while writes continue, and run the ATTACH, which takes SHARE UPDATE EXCLUSIVE on the parent, leaving its reads and writes running, and scans and builds nothing in one brief transaction")
 		w.diag("note", "", "each step commits on its own, and an interrupted run is resumed by running the same statement again")

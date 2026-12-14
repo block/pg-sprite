@@ -1290,7 +1290,8 @@ partitioned table to (`partitioned-key-build`), and the foreign key build, which
 a foreign key on a partitioned table to before PostgreSQL 18 (`partitioned-foreign-key-build`),
 and the online attach, which `migrate.Run` routes a lone `ATTACH PARTITION ... FOR VALUES` to
 (`online-attach`), and the online create of a partition, which `migrate.Run` routes a bare
-`CREATE TABLE ... PARTITION OF ... FOR VALUES` to (`online-create-partition`).
+`CREATE TABLE ... PARTITION OF ... FOR VALUES` to (`online-create-partition`), and the online retype of a partitioned table's columns, which `migrate.Run` routes an `ALTER TABLE` of
+`ALTER COLUMN TYPE`s that plain or unique partitioned indexes read to (`partitioned-retype`).
 Each build takes
 the parent's table lock on a dedicated session, which the pool cannot supply, so the adapter
 sets `migrate.Options.Connection` to the `dbconn.Config` the pool was dialed with. It must

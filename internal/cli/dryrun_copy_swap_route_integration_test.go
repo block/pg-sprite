@@ -87,8 +87,8 @@ func TestMigrateDryRunRefusesAClosedCopySwapRetypeLikeApply(t *testing.T) {
 // routes to copy-and-swap only because the change would rebuild every
 // partition's index. The run takes it as the online partitioned retype
 // instead of refusing it, and the dry run, asking the same gate, plans it
-// as executable with exit 0 rather than ending in the closed route's
-// refusal.
+// with exit 0 as that execution on the native backend, whose one step is
+// the statement, rather than as copy-and-swap.
 func TestMigrateDryRunPlansAnOnlinePartitionedRetypeLikeApply(t *testing.T) {
 	url := testutil.StartPostgres(t)
 	pool, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: url})
@@ -118,7 +118,13 @@ func TestMigrateDryRunPlansAnOnlinePartitionedRetypeLikeApply(t *testing.T) {
 	report := dryRunPlanOf(t, dry)
 	assert.Equal(t, router.DispositionExecute, report.Disposition)
 	require.Len(t, report.Statements, 1)
-	assert.Equal(t, router.DispositionExecute, report.Statements[0].Disposition)
+	ps := report.Statements[0]
+	assert.Equal(t, router.DispositionExecute, ps.Disposition)
+	assert.Equal(t, planner.ExecutionPartitionedRetype, ps.Execution,
+		"the plan names the online retype the run executes, not copy-and-swap")
+	assert.Equal(t, planner.RouteNative, ps.Route)
+	assert.Equal(t, router.BackendNative, ps.Backend)
+	assert.Equal(t, []string{alter}, ps.ExecSQL)
 	assert.Equal(t, "character varying(10)", noteType(), "the dry run executes nothing")
 
 	apply := newMigrateCmd(url, alter)
