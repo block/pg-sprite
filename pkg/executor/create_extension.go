@@ -14,8 +14,9 @@ import (
 
 // ErrExtensionCreateMismatch means a CREATE EXTENSION did not install, in its
 // own transaction, the extension the engine proved absent: in the schema the
-// proof names, at the version the statement declares, owned by the expected
-// role. The attempt rolled back, so nothing was installed.
+// proof names, at the version the statement declares, and owned by the
+// named create owner when there is one. The attempt rolled back, so nothing
+// was installed.
 var ErrExtensionCreateMismatch = errors.New("the CREATE EXTENSION did not install the extension the engine checked")
 
 // ExecuteExtensionCreate runs a plain CREATE EXTENSION as bounded attempts
@@ -29,9 +30,10 @@ var ErrExtensionCreateMismatch = errors.New("the CREATE EXTENSION did not instal
 // in no schema lands there, and runs under owner when owner is not empty.
 // Before the commit the attempt confirms that this transaction installed
 // exactly that extension in that schema, at the declared version when the
-// statement declares one, owned by owner or, when owner is empty, by the
-// connected role, and rolls back with ErrExtensionCreateMismatch otherwise
-// (ST-7, ST-9).
+// statement declares one, and owned by owner when owner is not empty, and
+// rolls back with ErrExtensionCreateMismatch otherwise (ST-7, ST-9). With no
+// named owner the extension's owner is the server's choice, such as a
+// platform role that owns every extension it installs, and is not asserted.
 //
 // An extension another session installed after the proof was minted is the
 // server's duplicate_object, returned as ErrCreateCollision: nothing was
@@ -60,7 +62,7 @@ func ExecuteExtensionCreate(ctx context.Context, pool *pgxpool.Pool, ae prefligh
 	}
 	err := executeWithLockRetry(ctx, retry, func(ctx context.Context) error {
 		after := func(ctx context.Context, tx pgx.Tx) error {
-			return confirmExtensionCreated(ctx, tx, ae, spec.Version)
+			return confirmExtensionCreated(ctx, tx, ae, spec.Version, owner)
 		}
 		return executeBoundedAttemptAs(ctx, pool, st, b, []string{ae.Schema()}, owner, nil, after)
 	}, sleepContext)
@@ -70,29 +72,27 @@ func ExecuteExtensionCreate(ctx context.Context, pool *pgxpool.Pool, ae prefligh
 // confirmExtensionCreated runs after the CREATE EXTENSION, in its
 // transaction, and refuses unless this transaction installed extension
 // ae.Name() in ae.Schema(), at version when version is not empty, owned by
-// the role the transaction runs as: the create owner when the attempt set
-// one, the connected role otherwise. A row the transaction wrote carries its
+// owner when owner is not empty. A row the transaction wrote carries its
 // transaction ID as xmin; pg_current_xact_id adds the epoch above the
 // 32-bit ID that xmin stores, so the comparison drops it.
 //
 // INV: CO-9 — every function, operator, relation, and type is
 // pg_catalog-qualified, so a planted overload on the search_path cannot
 // change which rows the check reads.
-func confirmExtensionCreated(ctx context.Context, tx pgx.Tx, ae preflight.AbsentExtension, version string) error {
+func confirmExtensionCreated(ctx context.Context, tx pgx.Tx, ae preflight.AbsentExtension, version, owner string) error {
 	const q = `
 		SELECT e.xmin::pg_catalog.text::pg_catalog.int8 OPERATOR(pg_catalog.=)
 		           (pg_catalog.pg_current_xact_id()::pg_catalog.text::pg_catalog.int8 OPERATOR(pg_catalog.%) 4294967296),
 		       n.nspname::pg_catalog.text,
 		       e.extversion,
-		       pg_catalog.pg_get_userbyid(e.extowner)::pg_catalog.text,
-		       current_user::pg_catalog.text
+		       pg_catalog.pg_get_userbyid(e.extowner)::pg_catalog.text
 		FROM pg_catalog.pg_extension e
 		JOIN pg_catalog.pg_namespace n ON n.oid OPERATOR(pg_catalog.=) e.extnamespace
 		WHERE e.extname OPERATOR(pg_catalog.=) $1`
 	quoted := pgx.Identifier{ae.Name()}.Sanitize()
 	var created bool
-	var schema, actualVersion, actualOwner, runningAs string
-	err := tx.QueryRow(ctx, q, ae.Name()).Scan(&created, &schema, &actualVersion, &actualOwner, &runningAs)
+	var schema, actualVersion, actualOwner string
+	err := tx.QueryRow(ctx, q, ae.Name()).Scan(&created, &schema, &actualVersion, &actualOwner)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return fmt.Errorf("%w: no extension %s is installed after the statement; nothing was installed", ErrExtensionCreateMismatch, quoted)
 	}
@@ -108,11 +108,11 @@ func confirmExtensionCreated(ctx context.Context, tx pgx.Tx, ae preflight.Absent
 	case version != "" && actualVersion != version:
 		return fmt.Errorf("%w: %s was installed at version %s, and the statement declares %s; nothing was installed",
 			ErrExtensionCreateMismatch, quoted, actualVersion, version)
-	case actualOwner != runningAs:
-		// INV: ST-9 — an extension created under a role must be born
+	case owner != "" && actualOwner != owner:
+		// INV: ST-9 — an extension created under a named owner must be born
 		// owned by it; a mismatch fails closed and is never repaired.
 		return fmt.Errorf("%w: %s is owned by %q, not %q; nothing was installed",
-			ErrExtensionCreateMismatch, quoted, actualOwner, runningAs)
+			ErrExtensionCreateMismatch, quoted, actualOwner, owner)
 	}
 	return nil
 }

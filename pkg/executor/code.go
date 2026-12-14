@@ -445,8 +445,9 @@ const (
 	CodeEnumTypeCreateMismatch Code = "enum-type-create-mismatch"
 	// CodeExtensionCreateMismatch: a CREATE EXTENSION did not install, in
 	// its own transaction, the extension the engine proved absent, in the
-	// schema it checked, at the declared version, and owned by the role the
-	// attempt ran as; the attempt rolled back and nothing was installed.
+	// schema it checked, at the declared version, and owned by the named
+	// create owner when there is one; the attempt rolled back and nothing
+	// was installed.
 	// Plan again against the catalog as it stands.
 	CodeExtensionCreateMismatch Code = "extension-create-mismatch"
 	// CodeSequenceCreateMismatch: a CREATE SEQUENCE did not create, in its

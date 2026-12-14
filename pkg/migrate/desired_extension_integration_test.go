@@ -238,9 +238,14 @@ func TestRunDesiredExtensionRefusesAMissingRequiredExtension(t *testing.T) {
 // the database. Without it the server refuses the CREATE EXTENSION, which
 // rolls back, and the run reports an insufficient-privileges refusal with
 // nothing installed. Once the grant is in place the same file installs the
-// extension, owned by the role that ran it.
+// extension, owned by the role that ran it. Supabase installs the extensions
+// it allows for any role, as its own superuser, so there the server refuses
+// no role and the test has nothing to show.
 func TestRunDesiredExtensionRefusesARoleTheServerRefuses(t *testing.T) {
 	pool, dbURL := extensionDatabase(t)
+	if installsExtensionsForAnyRole(t, pool) {
+		t.Skip("the server installs allowed extensions for any role, so it refuses none")
+	}
 	schema := testutil.NewSchema(t, pool)
 	const password = "extension-password"
 	role := testutil.NewRole(t, pool, "LOGIN PASSWORD '"+password+"'")
@@ -316,4 +321,15 @@ func TestRunCreatesAnExtension(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, verdict.OutcomeRefused, v.Outcome)
 	assert.Equal(t, verdict.OwnerDirectOperator, v.Owner)
+}
+
+// installsExtensionsForAnyRole reports whether the server is Supabase, whose
+// supabase_admin role installs the extensions Supabase allows on behalf of
+// any role and owns them.
+func installsExtensionsForAnyRole(t *testing.T, pool *pgxpool.Pool) bool {
+	t.Helper()
+	var found bool
+	require.NoError(t, pool.QueryRow(t.Context(),
+		"SELECT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'supabase_admin')").Scan(&found))
+	return found
 }
