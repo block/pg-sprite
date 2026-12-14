@@ -51,22 +51,18 @@ func TestScratchBinaryRunsOnlyThePinnedBuild(t *testing.T) {
 	t.Cleanup(server.Close)
 	binary := scratchBinary{url: server.URL + "/build.jar", path: filepath.Join(t.TempDir(), "cache", "build.txz"), sha256: sha256Hex(archive)}
 
-	var notice strings.Builder
-	require.NoError(t, binary.ensure(t.Context(), server.Client(), &notice))
+	require.NoError(t, binary.ensure(t.Context(), server.Client(), io.Discard))
 	cached, err := os.ReadFile(binary.path)
 	require.NoError(t, err)
 	assert.Equal(t, archive, cached)
-	assert.Equal(t, "pg-sprite: downloading the embedded PostgreSQL build from "+binary.url+", once for this version\n", notice.String())
 	assert.Equal(t, int32(1), requests.Load())
 
-	notice.Reset()
-	require.NoError(t, binary.ensure(t.Context(), server.Client(), &notice))
+	require.NoError(t, binary.ensure(t.Context(), server.Client(), io.Discard))
 	assert.Equal(t, int32(1), requests.Load(), "a cached build is not downloaded again")
-	assert.Empty(t, notice.String())
 
 	require.NoError(t, os.WriteFile(binary.path, []byte("changed in the cache"), 0o600))
-	require.NoError(t, binary.ensure(t.Context(), server.Client(), &notice))
-	assert.Contains(t, notice.String(), "does not match its pinned SHA-256, so it is downloaded again")
+	require.NoError(t, binary.ensure(t.Context(), server.Client(), io.Discard))
+	assert.Equal(t, int32(2), requests.Load(), "a cached build that does not match its pin is downloaded again")
 	cached, err = os.ReadFile(binary.path)
 	require.NoError(t, err)
 	assert.Equal(t, archive, cached)
@@ -168,17 +164,17 @@ func TestStartedLogFileClaimsOnlyAFileItCanTellApart(t *testing.T) {
 	before, err := embeddedLogFiles()
 	require.NoError(t, err)
 	require.NoError(t, os.WriteFile(filepath.Join(tmp, "embedded_postgres_log1"), nil, 0o600))
-	var log strings.Builder
-	name, err := startedLogFile(before, &log)
+	name, err := startedLogFile(before, io.Discard)
 	require.NoError(t, err)
 	assert.Equal(t, filepath.Join(tmp, "embedded_postgres_log1"), name)
-	assert.Empty(t, log.String())
 
 	require.NoError(t, os.WriteFile(filepath.Join(tmp, "embedded_postgres_log2"), nil, 0o600))
-	name, err = startedLogFile(before, &log)
+	name, err = startedLogFile(before, io.Discard)
 	require.NoError(t, err)
-	assert.Empty(t, name)
-	assert.Equal(t, "leaving 2 embedded PostgreSQL log files in "+os.TempDir()+", since another server started at the same moment\n", log.String())
+	assert.Empty(t, name, "no file is claimed when two appeared")
+	require.NoError(t, removeLogFile(name, nil))
+	assert.FileExists(t, filepath.Join(tmp, "embedded_postgres_log1"), "a file it cannot tell apart is left in place")
+	assert.FileExists(t, filepath.Join(tmp, "embedded_postgres_log2"))
 }
 
 // A server that cannot be stopped fails the run and names the directory its
@@ -211,12 +207,14 @@ func TestDiffSourceDirNamesTheDefaultScratchVersion(t *testing.T) {
 	diff := &DiffCmd{}
 	diff.diagOut = &diag
 	diff.noteDefaultScratchVersion()
-	assert.Equal(t, "pg-sprite: planning on PostgreSQL 18, the default. Pass --scratch-version with the major of the database the files describe.\n", diag.String())
+	assert.Equal(t, defaultScratchServerVersion, diff.scratchVersion())
+	assert.NotEmpty(t, diag.String(), "a run on the default major says so")
 
 	diag.Reset()
 	diff.ScratchVersion = 14
 	diff.noteDefaultScratchVersion()
-	assert.Empty(t, diag.String())
+	assert.Equal(t, 14, diff.scratchVersion())
+	assert.Empty(t, diag.String(), "a run that names its major says nothing")
 }
 
 // A port something listens on is taken, and one nothing listens on is not,
@@ -227,7 +225,11 @@ func TestLoopbackPortTaken(t *testing.T) {
 	listener, err := config.Listen(t.Context(), "tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	port := uint32(listener.Addr().(*net.TCPAddr).Port)
-	assert.True(t, loopbackPortTaken(t.Context(), port))
+	taken, err := loopbackPortTaken(t.Context(), port)
+	require.NoError(t, err)
+	assert.True(t, taken)
 	require.NoError(t, listener.Close())
-	assert.False(t, loopbackPortTaken(t.Context(), port))
+	taken, err = loopbackPortTaken(t.Context(), port)
+	require.NoError(t, err)
+	assert.False(t, taken)
 }

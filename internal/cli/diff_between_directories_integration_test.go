@@ -391,9 +391,10 @@ func TestStartScratchServerCleansUpAFailedStart(t *testing.T) {
 	})
 	require.Error(t, err, log.String())
 	assert.Nil(t, server)
-	assert.Contains(t, err.Error(), "start an embedded PostgreSQL")
+	var startErr *scratchServerStartError
+	require.ErrorAs(t, err, &startErr)
+	assert.Equal(t, 1, startErr.attempts, "a failure on a free port is not retried")
 	assert.Contains(t, err.Error(), "or pass --scratch-url to plan on a server of your own")
-	assert.NotContains(t, log.String(), "starts again on another", "a failure on a free port is not retried")
 	left, err := os.ReadDir(tmp)
 	require.NoError(t, err)
 	assert.Empty(t, left, "a failed start removes the server's files and log")

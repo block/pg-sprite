@@ -209,11 +209,17 @@ func startScratchServer(ctx context.Context, opts scratchServerOptions) (*scratc
 		if err := removeLogFile(logFile, nil); err != nil {
 			return nil, cleanUpScratchDir(dir, errors.Join(startErr, err))
 		}
-		if attempt < scratchServerStartAttempts && loopbackPortTaken(ctx, port) {
-			_, _ = fmt.Fprintf(opts.log, "port %d was taken before the embedded PostgreSQL server bound it, so it starts again on another\n", port)
-			continue
+		if attempt < scratchServerStartAttempts {
+			taken, err := loopbackPortTaken(ctx, port)
+			if err != nil {
+				return nil, cleanUpScratchDir(dir, errors.Join(startErr, err))
+			}
+			if taken {
+				_, _ = fmt.Fprintf(opts.log, "port %d was taken before the embedded PostgreSQL server bound it, so it starts again on another\n", port)
+				continue
+			}
 		}
-		return nil, cleanUpScratchDir(dir, fmt.Errorf("start an embedded PostgreSQL %d server to plan on (or pass --scratch-url to plan on a server of your own): %w", opts.major, startErr))
+		return nil, cleanUpScratchDir(dir, &scratchServerStartError{major: opts.major, attempts: attempt, err: startErr})
 	}
 }
 
@@ -256,16 +262,33 @@ func freeLoopbackPort(ctx context.Context) (uint32, error) {
 }
 
 // loopbackPortTaken reports whether port of 127.0.0.1 cannot be bound,
-// because something listens on it.
-func loopbackPortTaken(ctx context.Context, port uint32) bool {
+// because something listens on it. An error is a failure to release the
+// port after binding it to check.
+func loopbackPortTaken(ctx context.Context, port uint32) (bool, error) {
 	var config net.ListenConfig
 	listener, err := config.Listen(ctx, "tcp", net.JoinHostPort("127.0.0.1", strconv.FormatUint(uint64(port), 10)))
 	if err != nil {
-		return true
+		return true, nil
 	}
-	_ = listener.Close()
-	return false
+	if err := listener.Close(); err != nil {
+		return false, fmt.Errorf("release port %d after checking whether it was taken: %w", port, err)
+	}
+	return false, nil
 }
+
+// scratchServerStartError is a failed start of the embedded server, after
+// attempts tries, each on its own port.
+type scratchServerStartError struct {
+	major    int
+	attempts int
+	err      error
+}
+
+func (e *scratchServerStartError) Error() string {
+	return fmt.Sprintf("start an embedded PostgreSQL %d server to plan on (or pass --scratch-url to plan on a server of your own): %v", e.major, e.err)
+}
+
+func (e *scratchServerStartError) Unwrap() error { return e.err }
 
 // cleanUpScratchDir removes the directory of a server that never started,
 // returning cause with any failure to remove it.
