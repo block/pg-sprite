@@ -223,6 +223,7 @@ db-down:
 # record.cjs runs each scene's commands against the compose database, and
 # render.cjs draws the recording in a headless browser. Needs node, the
 # playwright package where node finds it (NODE_PATH), and ImageMagick.
+# DEMO_SCENES=<scene> on the command line records and renders one scene.
 DEMO_SCENES = $(basename $(notdir $(wildcard docs/demos/scenes/*.json)))
 demos: build db-up
 	for s in $(DEMO_SCENES); do \
@@ -232,10 +233,17 @@ demos: build db-up
 	done
 
 # Record every scene again and fail when a committed recording no longer
-# matches what the CLI prints (CI's demo job runs it). Needs only node: it
-# renders nothing. Fix a failure with make demos and commit the result.
+# matches what the CLI prints, when its GIF was rendered from another
+# recording, or when a recording has no scene (CI's demo job runs it).
+# Needs only node: it renders nothing. Fix a failure with the make demos
+# command it prints and commit the result.
 check-demo-recordings: build db-up
-	status=0; for s in $(DEMO_SCENES); do \
+	node --test scripts/demos/mask.test.cjs
+	status=0; for r in docs/demos/recordings/*.json; do \
+	  s=$$(basename "$$r" .json); \
+	  [ -f "docs/demos/scenes/$$s.json" ] || { echo "$$r has no scene in docs/demos/scenes: delete it with docs/demos/$$s.gif and its .rendered file"; status=1; }; \
+	done; \
+	for s in $(DEMO_SCENES); do \
 	  $(COMPOSE_ENV) PGS="$(CURDIR)/bin/pg-sprite" PG_DSN="$(PG_DSN_LOCAL)" \
 	    PSQL='$(COMPOSE) -f "$(CURDIR)/compose/compose.yml" exec -T postgres psql -U $(PG_USER) -d $(PG_DATABASE)' \
 	    node scripts/demos/record.cjs $$s --check || status=1; \

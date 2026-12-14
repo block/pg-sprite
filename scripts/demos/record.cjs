@@ -9,7 +9,9 @@
 // committed one and exits 1 when they differ (make check-demo-recordings,
 // which CI runs). Values that change from run to run, such as timestamps,
 // the server's minor version, and how much WAL a slot holds, are masked
-// before the comparison.
+// before the comparison (mask.cjs). It also fails when the scene has no
+// recording, and when the scene's GIF was rendered from another recording
+// (rendered.cjs).
 //
 // Needs PGS (the pg-sprite binary), PG_DSN (the demo database URL), and PSQL
 // (a psql command line for that database; the Makefile runs psql inside the
@@ -26,12 +28,20 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
+const { mask } = require('./mask.cjs');
+const { recordingPath, renderedPath, recordingDigest } = require('./rendered.cjs');
 
 const root = path.resolve(__dirname, '../..');
 const name = process.argv[2];
 if (!name) throw new Error('usage: record.cjs <scene> [--check]');
 const check = process.argv.includes('--check');
 const scene = JSON.parse(fs.readFileSync(path.join(root, 'docs/demos/scenes', name + '.json'), 'utf8'));
+const out = recordingPath(root, name);
+const fix = 'make demos DEMO_SCENES=' + name;
+if (check && !fs.existsSync(out)) {
+  console.error('scene ' + name + ' has no recording in ' + path.relative(root, out) + ': record it with ' + fix);
+  process.exit(1);
+}
 for (const key of ['PGS', 'PG_DSN', 'PSQL']) {
   if (!process.env[key]) throw new Error(key + ' is required');
 }
@@ -73,19 +83,6 @@ const prelude = [
   scene.offline ? 'unset PGSPRITE_URL' : 'export PGSPRITE_URL="$PG_DSN"',
 ].join('\n');
 
-// mask replaces the parts of a command's output that differ between two
-// runs of the same scene: timestamps (also in the zone the recording ran
-// in), the server's minor version, the WAL a stopped run's slot holds, and
-// how many chunks a copy-and-swap verify used (chunk size adapts to how
-// fast each chunk ran).
-function mask(output) {
-  return output
-    .replace(/\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?(Z|[+-]\d\d:\d\d)/g, '<time>')
-    .replace(/ in \d+ chunks\b/g, ' in <n> chunks')
-    .replace(/PostgreSQL \d+\.\d+/g, 'PostgreSQL <version>')
-    .replace(/retaining \S+ \S+ of WAL/g, 'retaining <size> of WAL');
-}
-
 // compare returns what differs between the committed recording and a new
 // one, step by step, with a line diff of each output that changed.
 function compare(committed, recorded) {
@@ -110,6 +107,19 @@ function compare(committed, recorded) {
     }
   });
   return problems;
+}
+
+// renderedProblem says why the committed GIF was not rendered from the
+// committed recording, or returns nothing when it was.
+function renderedProblem() {
+  const stamp = renderedPath(root, name);
+  if (!fs.existsSync(stamp)) {
+    return path.relative(root, stamp) + ' is missing, so nothing shows which recording the GIF was rendered from';
+  }
+  if (fs.readFileSync(stamp, 'utf8').trim() !== recordingDigest(root, name)) {
+    return 'docs/demos/' + name + '.gif was rendered from another recording than the committed one';
+  }
+  return '';
 }
 
 // lineDiff shows two outputs with diff -u, colors removed. When only the
@@ -162,13 +172,14 @@ try {
     }
     return { ...step, output: output.replace(/\n+$/, ''), exitCode };
   });
-  const out = path.join(root, 'docs/demos/recordings', name + '.json');
   const recording = JSON.stringify({ ...scene, setup: undefined, steps }, null, 2) + '\n';
   if (check) {
     const problems = compare(JSON.parse(fs.readFileSync(out, 'utf8')), JSON.parse(recording));
+    const rendered = renderedProblem();
+    if (rendered) problems.push(rendered);
     if (problems.length) {
-      console.error(path.relative(root, out) + ' no longer matches what the CLI prints:\n\n' + problems.join('\n\n'));
-      console.error('\nRecord the scene again and commit it: make demos');
+      console.error('scene ' + name + ' is out of date:\n\n' + problems.join('\n\n'));
+      console.error('\nRecord and render the scene again and commit both: ' + fix);
       process.exitCode = 1;
     } else {
       console.log('up to date', path.relative(root, out));
