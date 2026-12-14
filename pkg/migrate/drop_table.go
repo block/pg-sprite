@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/jackc/pgx/v5"
@@ -15,6 +16,7 @@ import (
 	"github.com/block/pg-sprite/pkg/executor"
 	"github.com/block/pg-sprite/pkg/preflight"
 	"github.com/block/pg-sprite/pkg/router"
+	"github.com/block/pg-sprite/pkg/schemachange"
 	"github.com/block/pg-sprite/pkg/schemadiff"
 	"github.com/block/pg-sprite/pkg/statement"
 	"github.com/block/pg-sprite/pkg/verdict"
@@ -66,8 +68,12 @@ type DropTablePreview struct {
 	// schemadiff.DroppedTableDefinition renders it. Rows are not part of
 	// it: their loss is what the reviewer accepts.
 	Definition string `json:"definition,omitempty"`
-	// Fingerprint identifies the table name and Definition. A run pins it
-	// with ExpectedFingerprint.
+	// OID is the table's pg_class oid. It identifies the table itself, so a
+	// table dropped and created again under the name with the same
+	// definition has another one.
+	OID uint32 `json:"oid,omitempty"`
+	// Fingerprint identifies the table's name, OID, and Definition. A run
+	// pins it with ExpectedFingerprint.
 	Fingerprint string `json:"fingerprint,omitempty"`
 	// Destructive is always true: the drop discards the table and its rows.
 	Destructive bool `json:"destructive"`
@@ -75,7 +81,8 @@ type DropTablePreview struct {
 	// the table now, and refuse otherwise.
 	Disposition router.Disposition `json:"disposition"`
 	// Reason, Class, and Owner are the refusal's, when a gate of the front
-	// door refuses: destructive-change without both acknowledgements,
+	// door refuses: unsupported-statement for a table in the engine's own
+	// schema, destructive-change without both acknowledgements,
 	// plan-fingerprint-mismatch for a pin of another definition, or
 	// insufficient-privileges for a role that cannot drop the table. A run
 	// prints the same refusal (exit 2).
@@ -83,7 +90,8 @@ type DropTablePreview struct {
 	Class  verdict.Class  `json:"class,omitempty"`
 	Owner  verdict.Owner  `json:"owner,omitempty"`
 	// Cause narrows Reason: copy-and-swap-run-stopped when a stopped
-	// copy-and-swap run on the table has to be finished or discarded first.
+	// copy-and-swap run on the table, or on the table whose shadow or
+	// retained source it is, has to be finished or discarded first.
 	Cause verdict.Cause `json:"cause,omitempty"`
 	// Code is the executor's outcome code a run ends with when the table
 	// cannot be dropped whatever the flags: table-not-found,
@@ -101,8 +109,16 @@ type DropTablePreview struct {
 	refusal verdict.Refusal
 	// blocked is the executor sentinel behind Code, for the run's error.
 	blocked error
-	// stopped is the copy-and-swap run stopped on the table, if any.
-	stopped stoppedRun
+	// stopped is the copy-and-swap run the drop would orphan, if any.
+	stopped dropStoppedRun
+}
+
+// dropStoppedRun is the stopped copy-and-swap run a drop of a table would
+// orphan, and the table the run is on: the table itself, or, for a
+// relation the copy-and-swap route named, the table it was derived from.
+type dropStoppedRun struct {
+	stoppedRun
+	on string
 }
 
 // Qualified is the table's schema-qualified name in the engine's flat
@@ -113,9 +129,11 @@ func (p DropTablePreview) Qualified() string {
 
 // PreviewDropTable reads the table req names and reports what a run of req
 // would do now, executing nothing. The checks run in the order the run
-// makes them: a missing table is reported first, then a stopped
-// copy-and-swap run on the table, whose shadow, checkpoint row, and slot or
-// write fence the drop would orphan, then a table that cannot be dropped
+// makes them: a missing table is reported first, then a table in the
+// engine's own schema, such as the checkpoint table, then a stopped
+// copy-and-swap run on the table, or on the table whose shadow or retained
+// source it is, whose shadow, checkpoint row, and slot or write fence the
+// drop would orphan, then a table that cannot be dropped
 // whatever the flags (in a partition or inheritance hierarchy, or depended
 // on by a view, another table's foreign key, or another object), then a
 // role that cannot drop it, then the acknowledgements. An AllowDestructive
@@ -126,11 +144,37 @@ func PreviewDropTable(ctx context.Context, pool *pgxpool.Pool, req DropTableRequ
 	if err := checkDropTableRequest(req); err != nil {
 		return DropTablePreview{}, err
 	}
-	stopped, err := findStoppedRun(ctx, pool, req.Schema, req.Table)
+	stopped, err := findDropStoppedRun(ctx, pool, req.Schema, req.Table)
 	if err != nil {
 		return DropTablePreview{}, err
 	}
 	return previewDropTable(ctx, pool, req, stopped)
+}
+
+// findDropStoppedRun reads the stopped copy-and-swap run a drop of
+// schema.table would orphan. For a name the copy-and-swap route derives, a
+// shadow or a retained source, that is the run of the table in the schema
+// the name was derived from: dropping the shadow of a stopped run strands
+// its checkpoint row and write fence on that table. A retained source whose
+// run finished, or a derived name no table in the schema derives, has no
+// run to orphan.
+func findDropStoppedRun(ctx context.Context, pool *pgxpool.Pool, schema, table string) (dropStoppedRun, error) {
+	on := table
+	if schemadiff.IsEngineRelationName(table) {
+		source, _, err := schemachange.SourceOfDerivedName(ctx, pool, schema, table)
+		if errors.Is(err, schemachange.ErrNotDerivedName) {
+			return dropStoppedRun{on: table}, nil
+		}
+		if err != nil {
+			return dropStoppedRun{}, fmt.Errorf("find the table %s.%s was derived from: %w", schema, table, err)
+		}
+		on = source
+	}
+	stopped, err := findStoppedRun(ctx, pool, schema, on)
+	if err != nil {
+		return dropStoppedRun{}, err
+	}
+	return dropStoppedRun{stoppedRun: stopped, on: on}, nil
 }
 
 // checkDropTableRequest refuses a request that names no table, and an
@@ -148,7 +192,7 @@ func checkDropTableRequest(req DropTableRequest) error {
 
 // previewDropTable is PreviewDropTable once the stopped copy-and-swap run
 // on the table, if any, has been read.
-func previewDropTable(ctx context.Context, pool *pgxpool.Pool, req DropTableRequest, stopped stoppedRun) (DropTablePreview, error) {
+func previewDropTable(ctx context.Context, pool *pgxpool.Pool, req DropTableRequest, stopped dropStoppedRun) (DropTablePreview, error) {
 	p := DropTablePreview{
 		FormatVersion: DropTableFormatVersion,
 		Schema:        req.Schema,
@@ -174,13 +218,21 @@ func previewDropTable(ctx context.Context, pool *pgxpool.Pool, req DropTableRequ
 		return DropTablePreview{}, fmt.Errorf("read %s before dropping it: %w", p.Qualified(), err)
 	}
 	p.TableExists = true
+	if err := pool.QueryRow(ctx, dropTableOIDSQL, req.Schema, req.Table).Scan(&p.OID); err != nil {
+		return DropTablePreview{}, fmt.Errorf("read the oid of %s: %w", p.Qualified(), err)
+	}
 	p.Definition = schemadiff.DroppedTableDefinition(m)
-	p.Fingerprint = dropTableFingerprint(req.Schema, req.Table, p.Definition)
+	p.Fingerprint = dropTableFingerprint(req.Schema, req.Table, p.OID, p.Definition)
+	if req.Schema == preflight.EngineSchema {
+		return p.refused(engineSchemaDropRefusal(), fmt.Sprintf(
+			"%s is in %s, the schema pg-sprite keeps its own state in, such as every table's copy-and-swap checkpoint row; "+
+				"pg-sprite never drops it; nothing was dropped", p.Qualified(), preflight.EngineSchema)), nil
+	}
 	// The stopped run comes before the blockers: its shadow's defaults can
 	// depend on the table's sequences, and a dependents refusal naming the
 	// shadow would hide the run whose discard removes it.
 	if stopped.standing() {
-		return p.refused(copySwapRunStoppedRefusal(), stoppedRunDetail(p.Qualified(), stopped, false)+"; nothing was dropped"), nil
+		return p.refused(copySwapRunStoppedRefusal(), dropStoppedRunDetail(p, stopped)), nil
 	}
 	if blocked, err := dropTableBlocker(ctx, pool, &p, m); err != nil || blocked {
 		return p, err
@@ -206,6 +258,27 @@ func previewDropTable(ctx context.Context, pool *pgxpool.Pool, req DropTableRequ
 	}
 	p.Disposition = router.DispositionExecute
 	return p, nil
+}
+
+// dropTableOIDSQL reads the pg_class oid of the table $2 in the schema $1.
+// Every catalog name is qualified (CO-9).
+const dropTableOIDSQL = `
+SELECT c.oid
+FROM pg_catalog.pg_class c
+JOIN pg_catalog.pg_namespace n ON n.oid OPERATOR(pg_catalog.=) c.relnamespace
+WHERE n.nspname OPERATOR(pg_catalog.=) $1
+  AND c.relname OPERATOR(pg_catalog.=) $2`
+
+// dropStoppedRunDetail explains the refusal of a drop that would orphan
+// the stopped copy-and-swap run s, naming the table the run is on when the
+// drop names that run's shadow or retained source instead.
+func dropStoppedRunDetail(p DropTablePreview, s dropStoppedRun) string {
+	detail := stoppedRunDetail(p.Schema+"."+s.on, s.stoppedRun, false) + "; nothing was dropped"
+	if s.on == p.Table {
+		return detail
+	}
+	return fmt.Sprintf("%s is a relation of the copy-and-swap run on %s.%s, and dropping it would strand that run: %s",
+		p.Qualified(), p.Schema, s.on, detail)
 }
 
 // dropTableTier is the access a DROP TABLE needs: PostgreSQL lets only the
@@ -270,13 +343,15 @@ func (p DropTablePreview) refused(r verdict.Refusal, detail string) DropTablePre
 }
 
 // dropTableFingerprint identifies one reviewed table drop: the operation,
-// the table, and the definition the drop would remove. Each field ends with
-// a unit separator, so adjacent fields can never collide by concatenation,
-// and the operation leads, so another operation on the same table, such as
-// moving it aside, can never share a drop's fingerprint.
-func dropTableFingerprint(schema, table, definition string) string {
+// the table's name and oid, and the definition the drop would remove. The
+// oid binds the review to the table itself, so a table created again under
+// the name with the same definition needs a review of its own. Each field
+// ends with a unit separator, so adjacent fields can never collide by
+// concatenation, and the operation leads, so another operation on the same
+// table, such as moving it aside, can never share a drop's fingerprint.
+func dropTableFingerprint(schema, table string, oid uint32, definition string) string {
 	h := sha256.New()
-	for _, field := range []string{"drop-table", schema, table, definition} {
+	for _, field := range []string{"drop-table", schema, table, strconv.FormatUint(uint64(oid), 10), definition} {
 		h.Write([]byte(field))
 		h.Write([]byte{0x1f})
 	}

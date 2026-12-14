@@ -41,10 +41,10 @@ func RunDropTable(ctx context.Context, pool *pgxpool.Pool, req DropTableRequest,
 	if err := checkDropTableRequest(req); err != nil {
 		return verdict.Verdict{}, err
 	}
-	// INV: ST-2 — a stopped copy-and-swap run on the table refuses the
-	// drop, which would orphan its shadow, checkpoint row, and slot or
-	// write fence.
-	stopped, err := findStoppedRun(ctx, pool, req.Schema, req.Table)
+	// INV: ST-2 — a stopped copy-and-swap run on the table, or on the table
+	// whose shadow or retained source it is, refuses the drop, which would
+	// orphan the run's shadow, checkpoint row, and slot or write fence.
+	stopped, err := findDropStoppedRun(ctx, pool, req.Schema, req.Table)
 	if err != nil {
 		return verdict.Verdict{}, err
 	}

@@ -2473,7 +2473,7 @@ Each refusal is a preflight **error with a stated reason** — never a warning, 
   without the other two it is a usage error before any database work. The reviewed drop of a
   whole table (`RunDropTable`, `migrate --drop-table`) takes the destructive acknowledgement the
   same way, on its request (`DropTableRequest.AllowDestructive`) and only beside a pin of the
-  table's previewed definition; without both it is refused with `destructive-change`, and
+  table's previewed oid and definition; without both it is refused with `destructive-change`, and
   `RunDropTable` rejects an acknowledgement in `Options` with its sentinel. The other acknowledgements
   in `Options`, the destructive and accept-blocking ones included, are rejected: `RunDesired` returns each one's
   own sentinel before any database work, and `migrate --desired` rejects each other flag, taking

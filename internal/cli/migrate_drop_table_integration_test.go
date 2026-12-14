@@ -320,3 +320,87 @@ func TestMigrateDropTableRefusesATableUnderAStoppedCopySwapRun(t *testing.T) {
 	requireStoppedRunRefusal(t, cmd.run(t.Context(), &out), out.String())
 	assert.True(t, tableStands(t, pool, schema, "orders"))
 }
+
+// After the review, a deploy drops old_widgets and creates it again from
+// its schema file with the same definition, then loads rows into it:
+//
+//	DROP TABLE old_widgets;
+//	CREATE TABLE old_widgets (
+//	  id bigint PRIMARY KEY,
+//	  name text NOT NULL
+//	);
+//	CREATE INDEX old_widgets_name_idx ON old_widgets (name);
+//
+// The definition reads the same, but the table is another one: the
+// fingerprint covers the table's oid, so the run pinned to the review is
+// refused with plan-fingerprint-mismatch (exit 2) and drops nothing.
+func TestMigrateDropTableRefusesATableRecreatedSinceReview(t *testing.T) {
+	url, schema, pool := dropTableFixture(t)
+	table := schema + ".old_widgets"
+	reviewed, _ := previewDropTable(t, dropTableCommand(t, url, table))
+
+	_, err := pool.Exec(t.Context(), fmt.Sprintf(`
+		DROP TABLE %[1]s.old_widgets;
+		CREATE TABLE %[1]s.old_widgets (
+		  id bigint PRIMARY KEY,
+		  name text NOT NULL
+		);
+		CREATE INDEX old_widgets_name_idx ON %[1]s.old_widgets (name);
+		INSERT INTO %[1]s.old_widgets SELECT g, 'live-' || g FROM generate_series(1, 5000) g;`, schema))
+	require.NoError(t, err)
+
+	again, _ := previewDropTable(t, dropTableCommand(t, url, table))
+	assert.Equal(t, reviewed.Definition, again.Definition, "the recreated table has the reviewed definition")
+	var oid uint32
+	require.NoError(t, pool.QueryRow(t.Context(), `SELECT $1::regclass::oid`, table).Scan(&oid))
+	assert.Equal(t, oid, again.OID)
+	assert.NotEqual(t, reviewed.OID, again.OID)
+
+	v, code, err := runDropTable(t, dropTableCommand(t, url, table,
+		"--expect-fingerprint", reviewed.Fingerprint, "--allow-destructive", table))
+	require.ErrorIs(t, err, verdict.ErrRefused)
+	assert.Equal(t, 2, code)
+	assert.Equal(t, verdict.ReasonPlanFingerprintMismatch, v.Reason)
+	assert.True(t, tableStands(t, pool, schema, "old_widgets"), "a table created after the review is not dropped")
+}
+
+// A run that pins the reviewed fingerprint but does not name the table in
+// --allow-destructive has not accepted the loss of its rows, so it is
+// refused with destructive-change (exit 2) and drops nothing.
+func TestMigrateDropTableFingerprintAloneDropsNothing(t *testing.T) {
+	url, schema, pool := dropTableFixture(t)
+	table := schema + ".old_widgets"
+	p, _ := previewDropTable(t, dropTableCommand(t, url, table))
+
+	v, code, err := runDropTable(t, dropTableCommand(t, url, table, "--expect-fingerprint", p.Fingerprint))
+	require.ErrorIs(t, err, verdict.ErrRefused)
+	assert.Equal(t, 2, code)
+	assert.Equal(t, verdict.ReasonDestructiveChange, v.Reason)
+	assert.True(t, tableStands(t, pool, schema, "old_widgets"))
+}
+
+// Two schemas each hold an old_widgets with the same definition:
+//
+//	CREATE TABLE old_widgets (id bigint);
+//
+// A fingerprint reviewed for one schema's table does not drop the other's:
+// the run is refused with plan-fingerprint-mismatch (exit 2) and drops
+// nothing.
+func TestMigrateDropTableFingerprintBindsTheSchema(t *testing.T) {
+	url, schema, pool := dropTableFixture(t)
+	other := testutil.NewSchema(t, pool)
+	_, err := pool.Exec(t.Context(), fmt.Sprintf(`
+		DROP TABLE %[1]s.old_widgets;
+		CREATE TABLE %[1]s.old_widgets (id bigint);
+		CREATE TABLE %[2]s.old_widgets (id bigint);`, schema, other))
+	require.NoError(t, err)
+	reviewed, _ := previewDropTable(t, dropTableCommand(t, url, schema+".old_widgets"))
+
+	otherTable := other + ".old_widgets"
+	v, code, err := runDropTable(t, dropTableCommand(t, url, otherTable,
+		"--expect-fingerprint", reviewed.Fingerprint, "--allow-destructive", otherTable))
+	require.ErrorIs(t, err, verdict.ErrRefused)
+	assert.Equal(t, 2, code)
+	assert.Equal(t, verdict.ReasonPlanFingerprintMismatch, v.Reason)
+	assert.True(t, tableStands(t, pool, other, "old_widgets"))
+}
