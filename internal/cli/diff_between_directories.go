@@ -233,7 +233,7 @@ func createScratchDatabase(ctx context.Context, cfg dbconn.Config) (scratchDatab
 		if hasSQLState(err, sqlstateDuplicateDatabase) {
 			return scratchDatabase{}, createErr
 		}
-		return scratchDatabase{}, errors.Join(createErr, scratch.drop(ctx))
+		return scratchDatabase{}, errors.Join(createErr, scratch.dropAfterFailedCreate(ctx))
 	}
 	return scratch, nil
 }
@@ -311,15 +311,28 @@ func namesAnObjectNotYetLoaded(err error) bool {
 // interrupted run still removes what it created; the pools on the scratch
 // database are closed before it runs.
 func (s scratchDatabase) drop(ctx context.Context) error {
+	return s.dropWithStatus(ctx, "which is left behind")
+}
+
+// dropAfterFailedCreate drops the scratch database after its CREATE DATABASE
+// failed. The create most likely never committed, so a failed drop says the
+// database may be left behind rather than that it is.
+func (s scratchDatabase) dropAfterFailedCreate(ctx context.Context) error {
+	return s.dropWithStatus(ctx, "which may be left behind if its create went through")
+}
+
+// dropWithStatus drops the scratch database, and a failure names it with
+// leftBehind, which says what the operator may have to clean up.
+func (s scratchDatabase) dropWithStatus(ctx context.Context, leftBehind string) error {
 	dropCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), scratchDropTimeout)
 	defer cancel()
 	admin, err := dbconn.NewPool(dropCtx, s.cfg)
 	if err != nil {
-		return fmt.Errorf("connect to the --scratch-url server to drop scratch database %s, which is left behind: %w", s.name, err)
+		return fmt.Errorf("connect to the --scratch-url server to drop scratch database %s, %s: %w", s.name, leftBehind, err)
 	}
 	defer admin.Close()
 	if _, err := admin.Exec(dropCtx, "DROP DATABASE IF EXISTS "+pgx.Identifier{s.name}.Sanitize()); err != nil {
-		return fmt.Errorf("drop scratch database %s, which is left behind: %w", s.name, err)
+		return fmt.Errorf("drop scratch database %s, %s: %w", s.name, leftBehind, err)
 	}
 	return nil
 }

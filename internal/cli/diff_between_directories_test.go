@@ -10,8 +10,23 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/block/pg-sprite/pkg/dbconn"
 	"github.com/block/pg-sprite/pkg/verdict"
 )
+
+// A drop that follows a failed create says the database may be left behind,
+// since the create most likely never committed. The drop at the end of a run
+// says it is left behind, since the run created it. The URL names a port
+// nothing listens on, so both drops fail.
+func TestScratchDatabaseDropNamesWhatMayBeLeftBehind(t *testing.T) {
+	scratch := scratchDatabase{name: scratchDatabasePrefix + "0123456789abcdef", cfg: dbconn.Config{URL: "postgres://postgres@127.0.0.1:1/postgres?connect_timeout=5"}}
+	err := scratch.dropAfterFailedCreate(t.Context())
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), scratch.name+", which may be left behind if its create went through")
+	err = scratch.drop(t.Context())
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), scratch.name+", which is left behind")
+}
 
 // parseDiff parses a diff command line the way the binary does, with no
 // connection URL taken from the environment.

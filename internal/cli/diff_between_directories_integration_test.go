@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -215,7 +216,9 @@ func TestDiffSourceDirDropsTheScratchDatabaseWhenTheSourceFailsToLoad(t *testing
 	err = diff.run(t.Context(), &out)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "load source file "+filepath.Join(source, "orders.sql")+" into the scratch database")
-	assert.Contains(t, err.Error(), `relation "customers" does not exist`)
+	var pgErr *pgconn.PgError
+	require.ErrorAs(t, err, &pgErr)
+	assert.Equal(t, sqlstateUndefinedTable, pgErr.Code)
 	assert.Equal(t, before, scratchDatabases(t, admin))
 }
 
