@@ -811,6 +811,17 @@ type Verdict struct {
 	// rows, then run the same statement again" rather than to a restart;
 	// Detail says the same for a reader. Nil for every other verdict.
 	PartitionedIndexFault *PartitionedIndexFault `json:"partitioned_index_fault,omitempty"`
+	// PartitionedIndexCancel is set on the failed verdict of a partitioned
+	// unique index build stopped by its caller (cancelled-by-caller) or by
+	// a partition's build cancelled from outside (cancelled-externally): the
+	// ON ONLY indexes it removed after the stop, kept because partition
+	// indexes are attached under them, or could not remove. A non-empty
+	// Kept or Remaining is the field automation reads to say that an
+	// unfinished unique index still acts on partitions created later until
+	// a rerun finishes the build. Nil for every other verdict, and when the
+	// stop left the build no ON ONLY index to report, as for a build that
+	// is not unique, which removes nothing.
+	PartitionedIndexCancel *PartitionedIndexCancel `json:"partitioned_index_cancel,omitempty"`
 	// SaferIdiom is a native alternative to the refused statement, when one
 	// exists (e.g. CREATE INDEX CONCURRENTLY, ADD CONSTRAINT ... NOT VALID).
 	SaferIdiom string `json:"safer_idiom,omitempty"`
