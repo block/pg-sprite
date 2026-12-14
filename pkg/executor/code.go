@@ -489,7 +489,9 @@ const (
 	// CodeLockWaitFailed: the wait outside the lock queue before a step
 	// ended on its own error, such as a failed read of pg_locks, before the
 	// step requested its lock: the attempt it guarded did not run, so
-	// nothing of it is left. Investigate the cause and run the step again.
+	// nothing of that step is left. Earlier steps of the same operation may
+	// have committed, which the operation's result names. Investigate the
+	// cause and run the step again.
 	// A wait the caller's context ended is CodeCancelledByCaller instead.
 	CodeLockWaitFailed Code = "lock-wait-failed"
 	// CodeExecutionFailed: the fallback for a failure outside the typed

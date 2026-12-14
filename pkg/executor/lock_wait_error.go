@@ -27,11 +27,16 @@ func (e *LockWaitError) Error() string {
 func (e *LockWaitError) Unwrap() error { return e.Err }
 
 // Code returns the wait's stable code: CodeCancelledByCaller when the
-// caller's context ended it, as a cancel during the attempt would answer,
-// and CodeLockWaitFailed for any other cause, so a consumer tells a step
-// that never ran from one that ran and rolled back (CodeExecutionFailed).
-// A cause that carries an invariant breach reports the breach, as
-// OutcomeCode does.
+// caller's context ended it, by a cancel or a deadline, and
+// CodeLockWaitFailed for any other cause. A step run as written that the
+// caller stops after its statement was sent reports CodeExecutionFailed
+// instead, so on that route the code tells a step that never ran from one
+// that ran and rolled back; on the brief-transaction route a cancelled
+// statement also reports CodeCancelledByCaller, and the verdict's detail is
+// what says the step was not attempted. A cause that carries an invariant
+// breach reports the breach, as OutcomeCode does. The code describes this
+// step only: what an operation's earlier steps left is read from what the
+// operation returns, not from the code.
 func (e *LockWaitError) Code() Code {
 	switch {
 	case errors.Is(e, ErrInvariantViolation):

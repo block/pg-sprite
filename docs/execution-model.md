@@ -95,10 +95,14 @@ autocommit-each-step has two shapes in the executor:
   as the caller stopping the run or a `pg_locks` read failing, returns an `executor.LockWaitError`
   wrapping that cause, except the attach proof's, which returns the cause itself: the wait ended
   before it requested the lock, so the attempt it guarded did not run. Its verdict `code` is
-  `cancelled-by-caller` when the caller's context ended the wait, as for a cancel during the
-  attempt, and `lock-wait-failed` for any other cause, never `execution-failed`, which a step
-  that ran and rolled back reports; on a step run as written, a safer sequence's step, and a
-  desired-state create alike, the verdict `detail` says the step was not attempted. A create set
+  `cancelled-by-caller` when the caller's context ended the wait, by a cancel or a deadline,
+  and `lock-wait-failed` for any other cause, never `execution-failed`. On a step run as
+  written, a caller stop after the statement was sent is `execution-failed`, so there the code
+  tells the two apart; on the brief-transaction route a cancelled statement that rolled back is
+  `cancelled-by-caller` too, so read the verdict `detail`, which says the step was not attempted
+  on a step run as written, a safer sequence's step, and a desired-state create alike. The code
+  describes the failed step only: what earlier steps left is in `failed_step` and `executed_sql`
+  on a verdict, or in `Discarded` for a discard. A create set
   and a cutover wait before every attempt, so earlier attempts may have run and rolled back.
 - **`CREATE INDEX CONCURRENTLY` (step kind `concurrent-index-build`)** is
   true autocommit on a dedicated budgeted session: it refuses to run inside
@@ -416,7 +420,7 @@ concurrently is.
 | `invalid-blocking-budget` | yes | An accepted blocking bound is disabled, cannot be represented by PostgreSQL, or the statement bound is not longer than the lock bound |
 | `unsupported-accepted-blocking` | yes | The statement is outside the accepted blocking executor's narrow index-maintenance set, or the server will not run it inside the engine-owned transaction (`REINDEX` on a partitioned relation, SQLSTATE `25001`) |
 | `cancelled-by-caller` | no | The caller's own context ended while the statement ran — or, on the accepted blocking path, while the engine's table lock request was still waiting, or while a step waited outside the lock queue before requesting its lock, so nothing was submitted — and the budget had not elapsed; in caller-owned mode this is the build's ordinary exit |
-| `lock-wait-failed` | no | The wait outside the lock queue before a step ended on its own error, such as a failed read of `pg_locks`, before the step requested its lock: the attempt it guarded did not run, so nothing of it is left, and the verdict's `detail` says the step was not attempted. Investigate the cause in the returned error and run the step again; a wait the caller's context ended is `cancelled-by-caller` instead |
+| `lock-wait-failed` | no | The wait outside the lock queue before a step ended on its own error, such as a failed read of `pg_locks`, before the step requested its lock: the attempt it guarded did not run, so nothing of that step is left, and the verdict's `detail` says the step was not attempted. Earlier steps may have committed: read `failed_step` and `executed_sql`, or `Discarded` for a discard. Investigate the cause in the returned error and run the step again; a wait the caller's context ended is `cancelled-by-caller` instead |
 | `cancelled-externally` | no | The statement was cancelled from outside the executor — not by its caller and not by its budget; an operator's `pg_cancel_backend` or `Tracker.CancelBuild` |
 | `invalid-index-own-leftover` | no | The failed build's own INVALID index remains; `RebuildAbandonedIndex` removes it under proof ([recovery runbook](invalid-index-recovery.md)). A build that failed on its rows reports `data-fault` instead, and one that ran out of a resource `resource-exhausted` |
 | `invalid-index-build-in-flight` | no | The INVALID index under the requested name is another backend's concurrent build still running; wait, never drop |
