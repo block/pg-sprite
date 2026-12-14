@@ -25,7 +25,7 @@ func proveLeafFKRecorded(ctx context.Context, q querier, fk resolvedFK, n partit
 	if err != nil {
 		return err
 	}
-	attnums, err := columns[n.oid].of(n)
+	attnums, err := columns[n.oid].of(n, "foreign key")
 	if err != nil {
 		return err
 	}

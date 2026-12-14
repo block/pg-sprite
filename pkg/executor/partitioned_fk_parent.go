@@ -152,7 +152,7 @@ func adoptPartitionFKs(ctx context.Context, tx pgx.Tx, target indexTarget, fk re
 		return parentFKOutcome{}, err
 	}
 	for _, n := range children {
-		attnums, err := columns[n.oid].of(n)
+		attnums, err := columns[n.oid].of(n, "foreign key")
 		if err != nil {
 			return parentFKOutcome{}, err
 		}
