@@ -1144,7 +1144,10 @@ SQLSTATE `42501` under `execution-failed`, and nothing is created; grant `CREATE
 tablespace, then run the same statement again. A table of that name that holds rows, when the run
 first finds it or under the `ATTACH`'s own lock, or that is a partitioned table, when the run first
 finds it or when the attach resolves its tables, is refused with `attach-partition-table`: the
-`CREATE` makes a new, empty plain partition. A statement with any other clause is refused with
+`CREATE` makes a new, empty plain partition. A relation of that name that is not a plain table,
+such as a partitioned table, an index, or a view, is refused this way before the parent is read,
+so the run and the dry run report it rather than the parent's `DEFAULT` write window, which
+accepting would not get past it. A statement with any other clause is refused with
 `attach-partition-unsupported-shape`. A host that switches on a step's `kind` should treat a kind
 it does not know as informational, since new steps may be added.
 

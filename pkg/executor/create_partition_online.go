@@ -170,6 +170,22 @@ func refuseTableWithRows(ctx context.Context, tx pgx.Tx, found relationFacts) er
 	return requireNoRows(ctx, tx, found.schema, found.name)
 }
 
+// refuseNameKind refuses a relation under the partition's name that the
+// online create never takes: a partitioned table (refusePartitionedTable),
+// and any relation that is not a table, such as an index, a view, a
+// materialized view, or a foreign table, which the attach would refuse
+// too. A plain table passes, for the create step to read for rows.
+func refuseNameKind(found relationFacts) error {
+	if err := refusePartitionedTable(found); err != nil {
+		return err
+	}
+	if found.relkind == "r" {
+		return nil
+	}
+	return fmt.Errorf("%w: %s is of kind %q, and the online create makes a new, empty plain table",
+		ErrAttachPartitionTable, pgx.Identifier{found.schema, found.name}.Sanitize(), found.relkind)
+}
+
 // refusePartitionedTable refuses a partitioned table under the partition's
 // name. The CREATE makes a new, empty plain table, so a partitioned table is
 // not one it would create, and its partitions may hold rows the emptiness
@@ -223,7 +239,9 @@ func requireNoRows(ctx context.Context, q querier, schema, name string) error {
 // prove. Each would otherwise stop the run after the create, and leave an
 // empty table under the name for the operator to drop. A table under the
 // name that is already a partition is left to the attach, which finds a
-// table a finished run attached, or refuses one of another parent. A
+// table a finished run attached, or refuses one of another parent. Any other
+// relation under the name that is not a plain table is refused first, as
+// ErrAttachPartitionTable (refuseNameKind), before the parent is read. A
 // standalone table under the name, which a stopped run leaves and its rerun
 // attaches, is read like a table still to create, so the dry run of a resume
 // reports the window the attach opens. opensWindow reports a DEFAULT
@@ -238,6 +256,14 @@ func (f attachPartitionFlow) refuseParent(ctx context.Context, schema string) (o
 		}
 		if exists && found.isPartition {
 			return nil
+		}
+		// A relation the create never takes is refused before the parent is
+		// read, so a refusal that depends on the parent, such as the DEFAULT
+		// partition's write window, is never the one reported for it.
+		if exists {
+			if err := refuseNameKind(found); err != nil {
+				return err
+			}
 		}
 		parent, err := f.resolveParent(ctx, tx)
 		if err != nil {
@@ -271,8 +297,10 @@ func (f attachPartitionFlow) refuseParent(ctx context.Context, schema string) (o
 // of a partition's refusals that depend only on the parent, for a bare
 // CREATE TABLE schema.name PARTITION OF schema.parent FOR VALUES ..., read
 // from the live catalog on pool without the parent's lock: the checks the
-// run makes before it creates the table, in its order. A parent that is not
-// a partitioned table is ErrNotPartitionedTable, a DEFAULT partition whose
+// run makes before it creates the table, in its order. A relation under the
+// partition's name that is not a plain table, and not already a partition,
+// is ErrAttachPartitionTable before anything of the parent is read. A parent
+// that is not a partitioned table is ErrNotPartitionedTable, a DEFAULT partition whose
 // rows the exclusion proof cannot prove is ErrAttachPartitionTable, one
 // whose write window acceptDefaultWindow does not accept is
 // ErrAttachPartitionDefaultWindow, and a bound the attach cannot prove

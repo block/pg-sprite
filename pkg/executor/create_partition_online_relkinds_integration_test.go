@@ -85,21 +85,19 @@ func (f attachProofFixture) eventsIn2027(t *testing.T) int {
 // A relation that is not a plain table under the partition's name is
 // refused, and nothing is done to it.
 //
-// An index, a view, a materialized view, and a foreign table pass the
-// create step, which records the name as found, and the attach refuses a
-// relation that is not a plain or partitioned table before it gives it
-// anything. A partitioned table is refused at the create step itself, so
-// the report records no step: the attach would take it, as a table whose
-// partitions become sub-partitions of the parent, but the create makes a
-// new, empty plain table, and a partitioned table's partitions may hold
-// rows, as the one here does.
+// Each kind is refused before the parent is read, so the report records
+// no step. An index, a view, a materialized view, and a foreign table are
+// not tables the create makes or the attach takes. A partitioned table is
+// one the attach would take, as a table whose partitions become
+// sub-partitions of the parent, but the create makes a new, empty plain
+// table, and a partitioned table's partitions may hold rows, as the one
+// here does.
 //
 // Each relation keeps its OID, kind, and what makes it what it is (an
 // index's table, a view's definition, a partitioned table's partitions, a
 // foreign table's server), the parent keeps its two partitions, and no row
 // inside the bound becomes visible through the parent.
 func TestCreatePartitionOnlineRefusesARelationThatIsNotAPlainTableUnderTheName(t *testing.T) {
-	found := []AttachPartitionStep{{Kind: AttachPartitionStepTable, Name: "events_2027", Action: "found"}}
 	viewDefinition := func(t *testing.T, f attachProofFixture, oid uint32) string {
 		t.Helper()
 		var def string
@@ -114,7 +112,6 @@ func TestCreatePartitionOnlineRefusesARelationThatIsNotAPlainTableUnderTheName(t
 		// setup creates the relation under the partition's name, with
 		// %[1]s standing for the fixture's schema.
 		setup string
-		steps []AttachPartitionStep
 		// describe reads what makes the relation what it is, compared
 		// before and after the run.
 		describe func(t *testing.T, f attachProofFixture, oid uint32) string
@@ -125,7 +122,6 @@ func TestCreatePartitionOnlineRefusesARelationThatIsNotAPlainTableUnderTheName(t
 			name:    "index",
 			relkind: "i",
 			setup:   `CREATE INDEX events_2027 ON %[1]s.accounts (id)`,
-			steps:   found,
 			describe: func(t *testing.T, f attachProofFixture, oid uint32) string {
 				t.Helper()
 				var indexed uint32
@@ -142,7 +138,6 @@ func TestCreatePartitionOnlineRefusesARelationThatIsNotAPlainTableUnderTheName(t
 				SELECT id, day
 				  FROM %[1]s.events
 				 WHERE day >= '2027-01-01'`,
-			steps:    found,
 			describe: viewDefinition,
 		},
 		{
@@ -152,7 +147,6 @@ func TestCreatePartitionOnlineRefusesARelationThatIsNotAPlainTableUnderTheName(t
 				SELECT id, day
 				  FROM %[1]s.events
 				 WHERE day >= '2027-01-01'`,
-			steps:    found,
 			describe: viewDefinition,
 		},
 		{
@@ -212,7 +206,6 @@ func TestCreatePartitionOnlineRefusesARelationThatIsNotAPlainTableUnderTheName(t
 				id bigint,
 				day date
 			) SERVER %[1]s_remote`,
-			steps: found,
 			describe: func(t *testing.T, f attachProofFixture, oid uint32) string {
 				t.Helper()
 				var server string
@@ -250,7 +243,7 @@ func TestCreatePartitionOnlineRefusesARelationThatIsNotAPlainTableUnderTheName(t
 				rep, err := f.createOnline(t, createEvents2027Online)
 				require.ErrorIs(t, err, ErrAttachPartitionTable)
 				assert.Equal(t, CodeAttachPartitionTable, OutcomeCode(err))
-				assert.Equal(t, tc.steps, rep.Steps)
+				assert.Empty(t, rep.Steps, "refused before the create step")
 				assert.Empty(t, rep.Schema)
 				assert.Empty(t, rep.Table)
 				assert.False(t, rep.Attached)
@@ -264,6 +257,54 @@ func TestCreatePartitionOnlineRefusesARelationThatIsNotAPlainTableUnderTheName(t
 				assert.Empty(t, f.proofConstraints(t, "events_default"))
 			})
 		}
+	})
+}
+
+// The parent has a DEFAULT partition and the caller has not accepted its
+// write window, which alone refuses the create with
+// attach-partition-default-window. A partitioned table already stands
+// under the partition's name:
+//
+//	CREATE TABLE events_2027 (LIKE events ...) PARTITION BY RANGE (day)
+//
+// The create never takes it, whatever the window, so the dry run and the
+// run both refuse it with attach-partition-table, rather than ask the
+// operator to accept a window that would not let the create run either.
+// The control: with an empty plain table under the name, the window is
+// what both refuse on.
+func TestCreatePartitionOnlineRefusesTheNamesKindBeforeTheDefaultWindow(t *testing.T) {
+	const like = `
+		LIKE %[1]s.events
+		INCLUDING DEFAULTS
+		INCLUDING GENERATED
+		INCLUDING STORAGE
+		INCLUDING COMPRESSION
+		INCLUDING CONSTRAINTS`
+	withAttachProofServer(t, func(t *testing.T, newFixture func(t *testing.T) attachProofFixture) {
+		f := newFixture(t)
+		f.exec(t, eventsCreateParent)
+		f.exec(t, `CREATE TABLE %[1]s.events_2027 (`+like+`) PARTITION BY RANGE (day)`)
+		create := fmt.Sprintf(createEvents2027Online, f.schema)
+		noWindow := attachFlowOptions
+		noWindow.AcceptDefaultWriteWindow = false
+
+		_, err := AdmitCreatePartitionParent(t.Context(), f.pool, create, false)
+		require.ErrorIs(t, err, ErrAttachPartitionTable)
+		assert.NotErrorIs(t, err, ErrAttachPartitionDefaultWindow)
+		rep, err := f.createOnlineWith(t, createEvents2027Online, noWindow)
+		require.ErrorIs(t, err, ErrAttachPartitionTable)
+		assert.Equal(t, CodeAttachPartitionTable, OutcomeCode(err))
+		assert.Empty(t, rep.Steps)
+		_, relkind := f.relationKind(t, "events_2027")
+		assert.Equal(t, "p", relkind)
+
+		f.exec(t, `DROP TABLE %[1]s.events_2027;
+			CREATE TABLE %[1]s.events_2027 (`+like+`)`)
+		_, err = AdmitCreatePartitionParent(t.Context(), f.pool, create, false)
+		require.ErrorIs(t, err, ErrAttachPartitionDefaultWindow)
+		_, err = f.createOnlineWith(t, createEvents2027Online, noWindow)
+		require.ErrorIs(t, err, ErrAttachPartitionDefaultWindow)
+		assert.Equal(t, []string{"events_2026", "events_default"}, f.partitionsOf(t, "events"))
 	})
 }
 
