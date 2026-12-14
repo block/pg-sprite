@@ -107,6 +107,14 @@ func attachedIndexDropRefusal() verdict.Refusal {
 	return verdict.ByDesign(verdict.ReasonUnsupportedStatement)
 }
 
+// engineSchemaDropRefusal: a reviewed table drop names a table in the
+// engine's own schema, such as the checkpoint table that records every
+// table's copy-and-swap run. That state is pg-sprite's, never an owner's
+// table to drop, so no flag lifts the refusal.
+func engineSchemaDropRefusal() verdict.Refusal {
+	return verdict.ByDesign(verdict.ReasonUnsupportedStatement)
+}
+
 // constraintIndexDropRefusal: a DROP INDEX of a partitioned or attached
 // index comes down to an index a primary key, unique, or exclusion
 // constraint owns, which PostgreSQL removes only with the constraint, in
@@ -146,6 +154,7 @@ func siteRefusals() []siteRefusal {
 		{"create-collision", createCollisionRefusal()},
 		{"attached-index-drop", attachedIndexDropRefusal()},
 		{"constraint-index-drop", constraintIndexDropRefusal()},
+		{"engine-schema-drop", engineSchemaDropRefusal()},
 		{"declarative-foreign-key/changed", plan.ChangedForeignKeyRefusal()},
 		{"declarative-foreign-key/undeclarable", plan.UndeclarableForeignKeyRefusal()},
 		{"plan-incoherent", planIncoherentRefusal()},

@@ -27,6 +27,9 @@ var stoppedRunChecks = []string{
 	// The online create of a partition's admission refuses over a run
 	// stopped on a table of the new partition's name.
 	"admitCreatePartition",
+	// A reviewed table drop reads the run of the table it names, or of the
+	// table whose shadow or retained source it names.
+	"findDropStoppedRun",
 }
 
 // executingPackages are the packages whose functions this package calls to

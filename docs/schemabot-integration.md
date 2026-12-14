@@ -253,6 +253,17 @@ implementation time):
   with itself. `verdict.ReasonDestructiveChange` is not reused for the row: that reason is scoped to a
   plan pg-sprite produced.
 
+  `migrate.PreviewDropTable` and `migrate.RunDropTable` are the other entry point, the
+  one `migrate --drop-table` uses. Pick by what the review stores. An adapter that stores
+  the definition at plan time runs `executor.ExecuteDropTableWithProgress` with it, as
+  above. An adapter that stores only the preview's `Fingerprint` passes it to
+  `RunDropTable` as `DropTableRequest.ExpectedFingerprint`: the run renders the
+  definition again, but it refuses unless the fingerprint of what it read, which covers
+  the table's oid and definition, is the reviewed one, so rendering again compares the
+  table with the review, not with itself. `RunDropTable` also refuses a table with a
+  stopped copy-and-swap run, that run's shadow or retained source, and a table in the
+  engine's own schema, which `ExecuteDropTable` does not check.
+
   Onboarding follows from the rule: an existing database is entirely undeclared tables, so
   the adapter declares them first (`pull` writes one desired file per table) or scopes
   which namespaces it owns.
