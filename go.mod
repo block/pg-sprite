@@ -1,6 +1,6 @@
 module github.com/block/pg-sprite
 
-go 1.26.11
+go 1.26.12
 
 require (
 	github.com/alecthomas/kong v1.17.0

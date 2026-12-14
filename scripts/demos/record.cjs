@@ -58,8 +58,9 @@ fs.writeFileSync(path.join(bindir, 'pg-sprite'), [
 env.PATH = bindir + path.delimiter + env.PATH;
 
 // pipefail makes a pipeline's exit code its first failing command's, so a
-// step such as `capabilities | grep` fails when capabilities does. PSQL is
-// a shell command line, so paths in it may be quoted.
+// step such as `capabilities | grep` fails when capabilities does. Only the
+// pg-sprite commands that take --color get it. PSQL is a shell command
+// line, so paths in it may be quoted.
 const prelude = [
   'set -o pipefail',
   'psql() { eval "$PSQL" \'"$@"\'; }',

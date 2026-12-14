@@ -29,6 +29,39 @@ func TestAdmitPlanStoppedRunRefusesARunReadForAnotherTable(t *testing.T) {
 	}
 }
 
+// A host that calls schemachange.CheckCopySwap itself takes the read's row
+// from CheckpointReader, so its resume measure counts the row the other
+// forecasts answered from: the stopped run's row when there is one, and
+// checkpoint.ErrNotFound when the read found none, which the measure reads
+// as no resume. A read for another table, or the zero read, is refused
+// before it can stand in for this table's row.
+func TestStoppedRunCheckpointReaderHandsBackTheRowItRead(t *testing.T) {
+	row := checkpoint.Checkpoint{Schema: "app", Table: "orders", Phase: checkpoint.PhaseCopying}
+	stopped := StoppedRun{schema: "app", table: "orders", run: stoppedRun{cp: row, found: true}}
+	reader, err := stopped.CheckpointReader("app", "orders")
+	require.NoError(t, err)
+	got, err := reader.Inspect(t.Context(), "app", "orders")
+	require.NoError(t, err)
+	assert.Equal(t, row, got, "the row the read recorded")
+
+	none := StoppedRun{schema: "app", table: "orders"}
+	reader, err = none.CheckpointReader("app", "orders")
+	require.NoError(t, err)
+	_, err = reader.Inspect(t.Context(), "app", "orders")
+	assert.ErrorIs(t, err, checkpoint.ErrNotFound, "no stopped run")
+
+	for name, read := range map[string]StoppedRun{
+		"the zero read":  {},
+		"another table":  {schema: "app", table: "invoices"},
+		"another schema": {schema: "archive", table: "orders"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := read.CheckpointReader("app", "orders")
+			assert.ErrorIs(t, err, executor.ErrInvariantViolation)
+		})
+	}
+}
+
 // The imperative forecasts fail closed on the same mistake: a read taken for
 // another table, in another schema, or the zero StoppedRun, handed for a
 // statement that names a table, is an invariant violation, not "nothing
