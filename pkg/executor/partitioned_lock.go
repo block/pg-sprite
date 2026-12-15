@@ -106,8 +106,11 @@ var errCleanupBudgetSpent = errors.New("the cleanup after the caller's stop ran 
 // than dbconn.DefaultLockTimeout, so under the default budgets one DROP INDEX
 // can wait out its whole lock_timeout and still be reported. A cleanup
 // therefore keeps a stopped run at most 2 × sessionCleanupTimeout longer than
-// it took to stop before: the cap, then the detached, bounded rollback of the
-// one transaction the cap can interrupt.
+// it took to stop before: the cap, then one detached step bounded by
+// sessionCleanupTimeout for what the cap interrupted — the rollback of the
+// transaction it ended, or, when it ended the data-fault unwind's concurrent
+// drop of the failed partition's index, the stop of that drop's backend and
+// the read-back of the index (settleFailedLeftover).
 //
 // The release function ends the context and waits for its watcher.
 func cleanupContext(ctx context.Context, lock *dbconn.TableLockSession) (context.Context, func()) {

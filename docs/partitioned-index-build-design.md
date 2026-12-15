@@ -229,7 +229,15 @@ flow unwinds before it returns, under the same table lock:
    its own (`ErrBuildLeftInvalidIndex`): the debris recovery above, under the
    partition's bounded `SHARE UPDATE EXCLUSIVE` lock and the build's budget,
    then a read-back that the derived name is free. An invalid index the build
-   could not prove its own is left for an operator.
+   could not prove its own is left for an operator. The recovery renames the
+   index to a name derived from its OID before its `DROP INDEX CONCURRENTLY`,
+   so a removal that fails is read back by that OID and `Remaining` names the
+   index as it is now, with the `DROP INDEX CONCURRENTLY` that removes it; a
+   rerun once the rows are corrected recovers it as debris either way. When
+   the cleanup's cap ends that drop, the client returns without waiting for
+   the server, so the build cancels the drop's backend, named by its pid and
+   the statement it still runs, and waits until it provably stopped, before
+   it returns: no drop of the build runs on after it.
 
 Both steps run whatever the other's outcome. The build returns
 `*PartitionedIndexUnwindError`: its `Fault` is the partition's failure, so the
@@ -297,8 +305,15 @@ documents that mention it link here.
   `dbconn.DefaultLockTimeout`, so under the default budgets one drop can wait
   out its whole `lock_timeout` and still be reported. A build its caller stops
   therefore returns at most 2 × `sessionCleanupTimeout` (10 s) later than it
-  did before: the cap, then the detached, bounded rollback of the one
-  transaction the cap can interrupt. After a stop from outside the caller is
+  did before: the cap, then one detached step bounded by
+  `sessionCleanupTimeout` for what the cap interrupted. That step is the
+  rollback of the transaction the cap ended, or, when the cap ended the
+  data-fault unwind's `DROP INDEX CONCURRENTLY` of the failed partition's invalid
+  index, the cancel of that drop's backend, the wait until it stopped, and
+  the read-back of the index by OID, on one session outside any transaction.
+  The second runs only when the cap ended the removal itself; a cap spent
+  before the removal began leaves the index under the name it was built
+  with, and nothing to read back. After a stop from outside the caller is
   still waiting, and the cleanup keeps the bounds its own statements carry.
   Either way it takes the tree's `ACCESS EXCLUSIVE` lock for its transaction,
   queued behind the table's readers and holding back new queries for up to
