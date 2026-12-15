@@ -101,6 +101,17 @@ var migrateClaims = map[string]migrateClaim{
 			)`,
 		statements: []string{`CREATE TYPE %[1]s.account_state AS ENUM ('open', 'frozen', 'closed')`},
 	},
+	// Installing an extension locks no table: nothing uses its objects
+	// before they exist, so migrate checks the server offers it and proves
+	// it absent. Its objects live in the throwaway schema, so dropping the
+	// schema removes the extension with it.
+	"extensions-create-extension": {
+		setup: `
+			CREATE TABLE %[1]s.accounts (
+				id bigint PRIMARY KEY
+			)`,
+		statements: []string{`CREATE EXTENSION tablefunc SCHEMA %[1]s`},
+	},
 	// Creating a sequence locks no table: nothing uses a sequence before
 	// it exists, so migrate checks the schema and proves the name free.
 	"create-sequence": {
@@ -406,6 +417,7 @@ var migrateClaims = map[string]migrateClaim{
 var declarativeOnlyClaims = []string{
 	"plain-tables-their-indexes",
 	"partitioned-parents-in-the-declarative-model",
+	"partitions-in-the-declarative-model",
 	"greenfield-create-table-apply-the-table-does-not-exist-yet-a-fresh-database-or-a-new-table-in-a-live-one",
 	"declarative-row-security-library",
 	"declarative-not-valid-constraint",

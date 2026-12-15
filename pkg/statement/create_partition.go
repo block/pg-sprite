@@ -11,15 +11,14 @@ import (
 
 // ErrCreatePartitionShape is returned for a CREATE TABLE ... PARTITION OF
 // whose form the online create of a partition does not take: anything but
-// a bare CREATE TABLE name PARTITION OF parent FOR VALUES ..., with no
-// column list, constraint, IF NOT EXISTS, persistence, storage parameter,
-// tablespace, access method, or partition key of its own, and a bound that
-// is not DEFAULT.
-var ErrCreatePartitionShape = errors.New("the online create of a partition takes only a bare CREATE TABLE name PARTITION OF parent with a FOR VALUES bound")
+// a bare CREATE TABLE name PARTITION OF parent FOR VALUES ... or DEFAULT,
+// with no column list, constraint, IF NOT EXISTS, persistence, storage
+// parameter, tablespace, access method, or partition key of its own.
+var ErrCreatePartitionShape = errors.New("the online create of a partition takes only a bare CREATE TABLE name PARTITION OF parent with a FOR VALUES or DEFAULT bound")
 
-// CreatePartition is a lone CREATE TABLE ... PARTITION OF ... FOR VALUES:
-// the partition it creates, as the attach of a table of that name to the
-// parent describes it, and that ATTACH statement.
+// CreatePartition is a lone CREATE TABLE ... PARTITION OF ... FOR VALUES or
+// DEFAULT: the partition it creates, as the attach of a table of that name
+// to the parent describes it, and that ATTACH statement.
 type CreatePartition struct {
 	// Attach is the parent, the new table, each as the grammar spelled it
 	// (an empty schema when unqualified), and the bound.
@@ -156,8 +155,6 @@ func refuseCreatePartitionShape(create *pganalyze.CreateStmt) error {
 	switch {
 	case len(create.GetInhRelations()) != 1 || create.GetInhRelations()[0].GetRangeVar() == nil:
 		return refuse("no single partitioned parent")
-	case create.GetPartbound().GetIsDefault():
-		return refuse("a DEFAULT bound")
 	case len(create.GetTableElts()) > 0:
 		return refuse("a column list or table constraint")
 	// The grammar puts a table constraint in tableElts, above; this refuses

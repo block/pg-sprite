@@ -92,7 +92,12 @@ func RenderRowSecurity(schema string, m Model) ([]string, error) {
 	if err := renderRowSecurity(&b, pgx.Identifier{schema, m.Table}.Sanitize(), m.RowSecurity); err != nil {
 		return nil, err
 	}
-	statements, err := statement.Split(b.String())
+	return splitRendered(b.String())
+}
+
+// splitRendered splits rendered row security into its statements' SQL.
+func splitRendered(sql string) ([]string, error) {
+	statements, err := statement.Split(sql)
 	if err != nil {
 		return nil, err
 	}
@@ -104,22 +109,32 @@ func RenderRowSecurity(schema string, m Model) ([]string, error) {
 }
 
 func renderRowSecurity(b *strings.Builder, target string, security RowSecurity) error {
-	state := "DISABLE"
-	if security.Enabled {
-		state = "ENABLE"
-	}
-	fmt.Fprintf(b, "\nALTER TABLE %s %s ROW LEVEL SECURITY;\n", target, state)
-	force := "NO FORCE"
-	if security.Forced {
-		force = "FORCE"
-	}
-	fmt.Fprintf(b, "ALTER TABLE %s %s ROW LEVEL SECURITY;\n", target, force)
+	renderEnabled(b, target, security)
+	renderForced(b, target, security)
 	for _, policy := range security.Policies {
 		if err := renderPolicy(b, target, policy); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// renderEnabled renders security's ENABLE or DISABLE ROW LEVEL SECURITY.
+func renderEnabled(b *strings.Builder, target string, security RowSecurity) {
+	state := "DISABLE"
+	if security.Enabled {
+		state = "ENABLE"
+	}
+	fmt.Fprintf(b, "\nALTER TABLE %s %s ROW LEVEL SECURITY;\n", target, state)
+}
+
+// renderForced renders security's FORCE or NO FORCE ROW LEVEL SECURITY.
+func renderForced(b *strings.Builder, target string, security RowSecurity) {
+	force := "NO FORCE"
+	if security.Forced {
+		force = "FORCE"
+	}
+	fmt.Fprintf(b, "ALTER TABLE %s %s ROW LEVEL SECURITY;\n", target, force)
 }
 
 func renderPolicy(b *strings.Builder, target string, p Policy) error {
@@ -163,13 +178,24 @@ func renderPolicy(b *strings.Builder, target string, p Policy) error {
 	}
 	b.WriteString(";\n")
 	if p.Comment != nil {
-		// E-string quoting preserves both quotes and backslashes regardless of
-		// standard_conforming_strings. Names use identifier quoting above.
-		comment := strings.ReplaceAll(*p.Comment, `\`, `\\`)
-		comment = strings.ReplaceAll(comment, "'", "''")
-		fmt.Fprintf(b, "COMMENT ON POLICY %s ON %s IS E'%s';\n", name, target, comment)
+		renderPolicyComment(b, target, p)
 	}
 	return nil
+}
+
+// renderPolicyComment renders the COMMENT ON POLICY that sets p's comment,
+// or removes it with IS NULL when p has none.
+func renderPolicyComment(b *strings.Builder, target string, p Policy) {
+	name := pgx.Identifier{p.Name}.Sanitize()
+	if p.Comment == nil {
+		fmt.Fprintf(b, "COMMENT ON POLICY %s ON %s IS NULL;\n", name, target)
+		return
+	}
+	// E-string quoting preserves both quotes and backslashes regardless of
+	// standard_conforming_strings. Names use identifier quoting.
+	comment := strings.ReplaceAll(*p.Comment, `\`, `\\`)
+	comment = strings.ReplaceAll(comment, "'", "''")
+	fmt.Fprintf(b, "COMMENT ON POLICY %s ON %s IS E'%s';\n", name, target, comment)
 }
 
 // ErrOnlyTableDiffers marks the error DiffWithRowSecurity returns when the
@@ -218,6 +244,12 @@ func rowSecurityEqual(a, b RowSecurity) bool {
 }
 
 func policyEqual(a, b Policy) bool {
+	return policyDefinitionEqual(a, b) && optionalTextEqual(a.Comment, b.Comment)
+}
+
+// policyDefinitionEqual compares everything of two policies but their
+// comments: the name and what the policy grants.
+func policyDefinitionEqual(a, b Policy) bool {
 	if a.Name != b.Name || a.Command != b.Command {
 		return false
 	}
@@ -230,10 +262,7 @@ func policyEqual(a, b Policy) bool {
 	if !optionalTextEqual(a.Using, b.Using) {
 		return false
 	}
-	if !optionalTextEqual(a.WithCheck, b.WithCheck) {
-		return false
-	}
-	return optionalTextEqual(a.Comment, b.Comment)
+	return optionalTextEqual(a.WithCheck, b.WithCheck)
 }
 
 func optionalTextEqual(a, b *string) bool {

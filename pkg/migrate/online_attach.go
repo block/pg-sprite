@@ -17,8 +17,8 @@ import (
 	"github.com/block/pg-sprite/pkg/verdict"
 )
 
-// onlineAttach runs an ALTER TABLE ... ATTACH PARTITION ... FOR VALUES as
-// the online attach and ends in one verdict. The router marks the statement
+// onlineAttach runs an ALTER TABLE ... ATTACH PARTITION, FOR VALUES or
+// DEFAULT, as the online attach and ends in one verdict. The router marks the statement
 // rewrite-required, because the submitted form scans the new table and the
 // DEFAULT partition and builds the parent's indexes under ACCESS EXCLUSIVE,
 // and the planner cannot construct the proofs that avoid that from the
