@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"strings"
 	"time"
 
@@ -37,11 +38,13 @@ const (
 
 // runBetweenDirectories diffs --target-dir against --source-dir without
 // connecting to the database the files describe. It creates a scratch
-// database on the --scratch-url server, loads the schema the source files
+// database on the --scratch-url server, or on an embedded server it starts
+// when --scratch-url is not given, loads the schema the source files
 // declare into it, and diffs every target file against it the way a
 // --desired directory run diffs against a live database, printing the same
-// per-file sections and summary. The scratch database is dropped when the
-// run ends, whether it succeeded, failed, or was interrupted.
+// per-file sections and summary. The scratch database is dropped, and the
+// embedded server stopped, when the run ends, whether it succeeded, failed,
+// or was interrupted.
 func (c *DiffCmd) runBetweenDirectories(ctx context.Context, out io.Writer) (err error) {
 	sources, targets, err := c.betweenDirectoriesEntries()
 	if err != nil {
@@ -49,42 +52,97 @@ func (c *DiffCmd) runBetweenDirectories(ctx context.Context, out io.Writer) (err
 	}
 	sourceOnly := sourceOnlyObjects(sources, targets)
 
-	scratch, err := createScratchDatabase(ctx, c.config(c.ScratchURL))
+	serverURL, serverName := c.ScratchURL, "the --scratch-url server"
+	if serverURL == "" {
+		cacheDir, err := scratchBinaryCacheDir()
+		if err != nil {
+			return err
+		}
+		c.noteDefaultScratchVersion()
+		server, err := startScratchServer(ctx, scratchServerOptions{
+			major:      c.scratchVersion(),
+			cacheDir:   cacheDir,
+			repository: scratchBinaryRepository,
+			client:     http.DefaultClient,
+			log:        c.scratchServerLog(),
+			notice:     c.diagWriter(),
+		})
+		if err != nil {
+			return err
+		}
+		c.diag().Debug("started embedded PostgreSQL server", "version", c.scratchVersion(), "directory", server.dir)
+		defer func() {
+			err = withCleanupError(err, server.stop())
+		}()
+		serverURL, serverName = server.url, fmt.Sprintf("the embedded PostgreSQL %d server", c.scratchVersion())
+	}
+	scratch, err := createScratchDatabase(ctx, c.config(serverURL), serverName)
 	if err != nil {
 		return err
 	}
 	c.diag().Debug("created scratch database", "database", scratch.name)
 	defer func() {
-		err = withDropError(err, scratch.drop(ctx))
+		err = withCleanupError(err, scratch.drop(ctx))
 	}()
 	if err := scratch.load(ctx, c.Schema, sources); err != nil {
 		return err
 	}
 
 	planCmd := *c
-	planCmd.SourceDir, planCmd.TargetDir, planCmd.ScratchURL = "", "", ""
-	planCmd.URL = c.ScratchURL
+	planCmd.SourceDir, planCmd.TargetDir, planCmd.ScratchURL, planCmd.ScratchVersion = "", "", "", 0
+	planCmd.URL = serverURL
 	planCmd.database = scratch.name
 	planCmd.Desired = c.TargetDir
 	planCmd.source = &loadedSource{dir: c.SourceDir, only: sourceOnly}
 	return planCmd.diffEntries(ctx, out, targets)
 }
 
-// withDropError is the run's result once the scratch database's drop has
-// run. A database left behind fails the run and is printed, whatever the
-// plans said: a refusal or an accepted-blocking verdict exits with its own
-// code and prints no error, so keeping its identity would leave the
-// operator no word of the database. Their verdicts are already printed, so
-// the drop error alone replaces them. Any other error is kept beside it.
-func withDropError(runErr, dropErr error) error {
+// withCleanupError is the run's result once one of its cleanups, the drop
+// of the scratch database or the stop of the embedded server, has run.
+// Something left behind fails the run and is printed, whatever the plans
+// said: a refusal or an accepted-blocking verdict exits with its own code
+// and prints no error, so keeping its identity would leave the operator no
+// word of what was left. Their verdicts are already printed, so the cleanup
+// error alone replaces them. Any other error is kept beside it.
+func withCleanupError(runErr, cleanupErr error) error {
 	switch {
-	case dropErr == nil:
+	case cleanupErr == nil:
 		return runErr
 	case runErr == nil, isVerdictOutcome(runErr):
-		return dropErr
+		return cleanupErr
 	default:
-		return errors.Join(runErr, dropErr)
+		return errors.Join(runErr, cleanupErr)
 	}
+}
+
+// scratchVersion is the PostgreSQL major of the embedded server the run
+// starts.
+func (c *DiffCmd) scratchVersion() int {
+	if c.ScratchVersion == 0 {
+		return defaultScratchServerVersion
+	}
+	return c.ScratchVersion
+}
+
+// noteDefaultScratchVersion tells the operator on stderr which major the
+// embedded server runs when --scratch-version is not given. A plan depends
+// on the major, and the default is the newest, which accepts syntax an
+// older target rejects.
+func (c *DiffCmd) noteDefaultScratchVersion() {
+	if c.ScratchVersion != 0 {
+		return
+	}
+	_, _ = fmt.Fprintf(c.diagWriter(), "pg-sprite: planning on PostgreSQL %d, the default. Pass --scratch-version with the major of the database the files describe.\n", defaultScratchServerVersion)
+}
+
+// scratchServerLog is where the embedded server's own log goes: the
+// diagnostics stream under --debug, nowhere otherwise. It never goes to
+// stdout, which carries the plans and the --json document.
+func (c *DiffCmd) scratchServerLog() io.Writer {
+	if c.Debug {
+		return c.diagWriter()
+	}
+	return io.Discard
 }
 
 // isVerdictOutcome reports whether err is a verdict the command already
@@ -200,36 +258,41 @@ func writeLoadedSource(w *stickyWriter, sqlFormat bool, source *loadedSource) {
 	w.printf("  %s\n", meaning)
 }
 
-// scratchDatabase is the database a --source-dir run plans on: created on
-// the --scratch-url server under a random name, and dropped by the same run.
+// scratchDatabase is the database a --source-dir run plans on: created
+// under a random name on the --scratch-url server or the embedded server,
+// and dropped by the same run.
 type scratchDatabase struct {
 	name string
-	// cfg connects to the database --scratch-url names, from which the scratch
+	// cfg connects to the server's own database, from which the scratch
 	// database is created and dropped.
 	cfg dbconn.Config
+	// server names the server in errors: the --scratch-url server, or the
+	// embedded server the run started.
+	server string
 }
 
 // createScratchDatabase creates a database with a fresh random name on the
-// server cfg connects to. A CREATE DATABASE that fails may still have
-// committed, such as when the run is interrupted while it waits for the
-// server's reply, so a failed create drops the name it chose. The one
-// exception is a name that already exists, which belongs to someone else.
-func createScratchDatabase(ctx context.Context, cfg dbconn.Config) (scratchDatabase, error) {
+// server cfg connects to, which errors call server. A CREATE DATABASE that
+// fails may still have committed, such as when the run is interrupted while
+// it waits for the server's reply, so a failed create drops the name it
+// chose. The one exception is a name that already exists, which belongs to
+// someone else.
+func createScratchDatabase(ctx context.Context, cfg dbconn.Config, server string) (scratchDatabase, error) {
 	suffix := make([]byte, 8)
 	if _, err := rand.Read(suffix); err != nil {
 		return scratchDatabase{}, fmt.Errorf("name the scratch database: %w", err)
 	}
-	scratch := scratchDatabase{name: scratchDatabasePrefix + hex.EncodeToString(suffix), cfg: cfg}
+	scratch := scratchDatabase{name: scratchDatabasePrefix + hex.EncodeToString(suffix), cfg: cfg, server: server}
 	admin, err := dbconn.NewPool(ctx, cfg)
 	if err != nil {
-		return scratchDatabase{}, fmt.Errorf("connect to the --scratch-url server: %w", err)
+		return scratchDatabase{}, fmt.Errorf("connect to %s: %w", server, err)
 	}
 	defer admin.Close()
 	if _, err := admin.Exec(ctx, "CREATE DATABASE "+pgx.Identifier{scratch.name}.Sanitize()); err != nil {
 		if hasSQLState(err, sqlstateInsufficientPrivilege) {
-			return scratchDatabase{}, fmt.Errorf("the --scratch-url role cannot create the scratch database. Grant it CREATEDB, or use a server where it has it: %w", err)
+			return scratchDatabase{}, fmt.Errorf("the role of %s cannot create the scratch database. Grant it CREATEDB, or use a server where it has it: %w", server, err)
 		}
-		createErr := fmt.Errorf("create scratch database %s on the --scratch-url server: %w", scratch.name, err)
+		createErr := fmt.Errorf("create scratch database %s on %s: %w", scratch.name, server, err)
 		if hasSQLState(err, sqlstateDuplicateDatabase) {
 			return scratchDatabase{}, createErr
 		}
@@ -328,7 +391,7 @@ func (s scratchDatabase) dropWithStatus(ctx context.Context, leftBehind string) 
 	defer cancel()
 	admin, err := dbconn.NewPool(dropCtx, s.cfg)
 	if err != nil {
-		return fmt.Errorf("connect to the --scratch-url server to drop scratch database %s, %s: %w", s.name, leftBehind, err)
+		return fmt.Errorf("connect to %s to drop scratch database %s, %s: %w", s.server, s.name, leftBehind, err)
 	}
 	defer admin.Close()
 	if _, err := admin.Exec(dropCtx, "DROP DATABASE IF EXISTS "+pgx.Identifier{s.name}.Sanitize()); err != nil {

@@ -61,7 +61,9 @@ func TestDiffValidateHoldsEachModeToItsOwnFlags(t *testing.T) {
 		{"source without target", []string{"--source-dir", source, "--scratch-url", scratch}, "--source-dir needs --target-dir"},
 		{"source with desired", []string{"--source-dir", source, "--target-dir", target, "--scratch-url", scratch, "--desired", desired}, "--desired cannot be combined with --source-dir"},
 		{"source with url", []string{"--source-dir", source, "--target-dir", target, "--scratch-url", scratch, "--url", live}, "--url cannot be combined with --source-dir"},
-		{"source without plan url", []string{"--source-dir", source, "--target-dir", target}, "--source-dir needs --scratch-url"},
+		{"scratch version with scratch url", []string{"--source-dir", source, "--target-dir", target, "--scratch-url", scratch, "--scratch-version", "16"}, "--scratch-version cannot be combined with --scratch-url"},
+		{"unsupported scratch version", []string{"--source-dir", source, "--target-dir", target, "--scratch-version", "13"}, "--scratch-version 13 is not a PostgreSQL major pg-sprite supports"},
+		{"desired with scratch version", []string{"--desired", desired, "--url", live, "--scratch-version", "16"}, "--scratch-version applies only with --source-dir and --target-dir"},
 		{"source with extension schema", []string{"--source-dir", source, "--target-dir", target, "--scratch-url", scratch, "--extension-schema", "extensions"}, "--extension-schema cannot be combined with --source-dir"},
 		{"source with foreign key schema", []string{"--source-dir", source, "--target-dir", target, "--scratch-url", scratch, "--foreign-key-schema", "auth"}, "--foreign-key-schema cannot be combined with --source-dir"},
 		{"desired with plan url", []string{"--desired", desired, "--url", live, "--scratch-url", scratch}, "--scratch-url applies only with --source-dir and --target-dir"},
@@ -83,10 +85,17 @@ func TestDiffValidateHoldsEachModeToItsOwnFlags(t *testing.T) {
 		assert.Contains(t, err.Error(), "unset PGSPRITE_URL")
 	})
 
+	t.Run("scratch url from the environment with a scratch version", func(t *testing.T) {
+		t.Setenv("PGSPRITE_SCRATCH_URL", scratch)
+		_, err := parseDiff(t, "--source-dir", source, "--target-dir", target, "--scratch-version", "16")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "unset PGSPRITE_SCRATCH_URL")
+	})
+
 	// PGSPRITE_SCRATCH_URL is exported for directory runs, so a --desired
 	// run in the same shell ignores it rather than refusing it. It never
 	// connects to that server.
-	t.Run("scratch url from the environment", func(t *testing.T) {
+	t.Run("scratch url from the environment with desired", func(t *testing.T) {
 		t.Setenv("PGSPRITE_SCRATCH_URL", scratch)
 		c, err := parseDiff(t, "--desired", desired, "--url", live)
 		require.NoError(t, err)
@@ -101,6 +110,9 @@ func TestDiffValidateHoldsEachModeToItsOwnFlags(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, scratch, c.Diff.ScratchURL)
 		assert.Empty(t, c.Diff.URL)
+		c, err = parseDiff(t, "--source-dir", source, "--target-dir", target, "--scratch-version", "16")
+		require.NoError(t, err, "without --scratch-url the run starts an embedded server")
+		assert.Equal(t, 16, c.Diff.ScratchVersion)
 		c, err = parseDiff(t, "--desired", desired, "--url", live)
 		require.NoError(t, err)
 		assert.Equal(t, live, c.Diff.URL)
@@ -130,7 +142,7 @@ func TestDiffSourceDirRefusesAFileNoKindAdmitsBeforeConnecting(t *testing.T) {
 // is printed, even when a plan was refused or accepted as blocking, whose
 // own exit codes print nothing. A failed run keeps its own error beside the
 // drop's.
-func TestWithDropErrorReportsALeftoverScratchDatabase(t *testing.T) {
+func TestWithCleanupErrorReportsWhatTheRunLeftBehind(t *testing.T) {
 	dropErr := errors.New("drop scratch database pg_sprite_scratch_0123, which is left behind: connection refused")
 	runErr := errors.New("connect to scratch database: timeout")
 	for _, tc := range []struct {
@@ -144,7 +156,7 @@ func TestWithDropErrorReportsALeftoverScratchDatabase(t *testing.T) {
 		{"run failed", runErr, []error{runErr, dropErr}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			err := withDropError(tc.runErr, dropErr)
+			err := withCleanupError(tc.runErr, dropErr)
 			code, report := exitStatus(err)
 			assert.Equal(t, exitFailed, code)
 			assert.True(t, report, "the entry point prints the error")
@@ -153,7 +165,7 @@ func TestWithDropErrorReportsALeftoverScratchDatabase(t *testing.T) {
 			}
 		})
 	}
-	assert.Equal(t, verdict.ErrRefused, withDropError(verdict.ErrRefused, nil), "a clean drop keeps the run's own result")
+	assert.Equal(t, verdict.ErrRefused, withCleanupError(verdict.ErrRefused, nil), "a clean drop keeps the run's own result")
 }
 
 // What a source file declares and no target file does is named after the

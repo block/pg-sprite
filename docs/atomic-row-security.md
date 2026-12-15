@@ -53,8 +53,15 @@ Changing an RLS definition can widen access even when no data is deleted.
    on the same connection before blocking the target.
 3. Acquire `ACCESS EXCLUSIVE`, recheck privileges, and read the live definition.
    Refuse unsupported table shapes or any table delta.
-4. If RLS already matches, finish without policy DDL. Otherwise replace the complete
-   policy set (including unchanged policies), apply ENABLE/DISABLE and FORCE/NO FORCE, and preserve policy comments.
+4. If RLS already matches, finish without policy DDL. Otherwise change only what differs:
+   drop each live policy the file removes or defines differently, apply ENABLE/DISABLE or
+   FORCE/NO FORCE only where the setting changes, then create each new or changed policy
+   with its comment. A policy matches when its name, command, permissive or restrictive
+   mode, roles, `USING`, `WITH CHECK`, and comment all match, so a policy the file keeps
+   as it is keeps its catalog row. A policy whose comment alone differs keeps its row
+   too: the plan sets the comment with `COMMENT ON POLICY`, or removes it with `IS NULL`.
+   A renamed policy is a drop and a create, and every drop runs before any create because
+   a policy name is unique per table.
    Live SQL is rendered from the inspected desired catalog, not replayed from the input.
 5. Read back the complete definition. Commit only if it matches the desired model.
 
@@ -254,8 +261,10 @@ preview and the run: the table's owner bypasses its policies unless they are
 forced, so a different owner changes who the reviewed policies exempt.
 
 This binds the SQL to review, not every detail of the earlier database state.
-For example, editing an existing policy predicate can leave the replacement SQL
-unchanged because replacement drops and recreates that policy. Changes to roles,
+For example, editing the predicate of a policy the reviewed plan already replaces
+leaves the SQL unchanged, because the plan drops and recreates that policy either
+way. Editing a policy the reviewed plan left alone changes the SQL, since the plan
+now replaces it too, and the run refuses. Changes to roles,
 helper functions, grants, and authentication remain outside the table lock.
 Orchestrators still own replan, consent, and application authorization tests.
 There are no new CLI flags, approval tokens, or fingerprints.

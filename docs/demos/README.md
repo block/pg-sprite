@@ -43,6 +43,7 @@ with `NODE_PATH=/tmp/pw/node_modules`. Then:
 
 ```sh
 make demos                                            # record and render every scene
+make demos DEMO_SCENES=refusal                        # record and render one scene
 node scripts/demos/render.cjs safer-constraint        # re-render one, no database
 ```
 
@@ -51,9 +52,24 @@ change records again. The colors come from
 [`src/terminal-theme.js`](src/terminal-theme.js), shared with SchemaBot's
 CLI GIFs so the two projects' demos look alike.
 
-Nothing checks the recordings against the CLI yet: renderer tests pin
-`docs/cli-output-examples.md` and the contract docs, and CI's demo smoke
-test asserts on `demo/tour.sh` output, but these GIFs drift when CLI output
-changes. Record again in the same change that alters the output. Each
-re-render commits whole new binary blobs (no deltas), so re-render only the
-scenes whose recorded output changed.
+## Keeping the recordings current
+
+`make check-demo-recordings` records every scene again, writes nothing,
+and fails with a line diff when a committed recording no longer matches
+what the CLI prints. CI's demo job runs it after the tour, so a change that
+alters a scene's output fails until the scene is recorded again in the same
+change; the failure names the command, such as
+`make demos DEMO_SCENES=refusal`. It masks what differs between two runs of
+the same scene: timestamps, the server's minor version, how much WAL a
+stopped run's slot holds, and how many chunks a copy-and-swap verify used
+([`mask.cjs`](../../scripts/demos/mask.cjs), whose test pins each pattern).
+
+It also fails when a GIF was not rendered from its committed recording:
+`render.cjs` writes the recording's SHA-256 to
+`recordings/<scene>.rendered`, and the check compares it, so a recording
+updated without its GIF does not pass. A scene with no recording, and a
+recording with no scene, fail too. The demo job runs on every PR that
+changes code or anything in this directory besides Markdown.
+
+Each re-render commits whole new binary blobs (no deltas), so re-render
+only the scenes whose recorded output changed.

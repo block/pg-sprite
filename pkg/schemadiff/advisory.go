@@ -13,8 +13,10 @@ type AdvisoryKind string
 // index on a plain table — an unfinished concurrent build, abandoned or
 // still running — which the diff never drops (see indexNeedsDrop). The third
 // describes an enum label the desired file no longer lists, which
-// PostgreSQL cannot drop. The last two describe a live partition a desired
+// PostgreSQL cannot drop. The next two describe a live partition a desired
 // partitions file does not match, which the plan never drops or re-bounds.
+// The last describes what a planned column change does to the application's
+// prepared statements.
 const (
 	// AdvisoryInvalidIndexRebuild marks an invalid index the desired
 	// schema names, with the same or a different definition: the plan
@@ -46,7 +48,58 @@ const (
 	// re-bounds a partition, so the live bound stays and no statement
 	// touches it.
 	AdvisoryPartitionBoundDiffers AdvisoryKind = "partition-bound-differs"
+	// AdvisoryRowTypeChange marks a column the plan adds, drops, or
+	// retypes, which changes the table's row type; its ColumnChange says
+	// which. PostgreSQL re-analyzes a prepared statement after the change
+	// and refuses to run one whose result type changed (SQLSTATE 0A000,
+	// "cached plan must not change result type"), and a statement that
+	// names a dropped column no longer analyzes at all. The plan is
+	// unaffected.
+	AdvisoryRowTypeChange AdvisoryKind = "row-type-change"
 )
+
+// ColumnChange says how a row-type-change advisory's column changes.
+type ColumnChange string
+
+// The ways a planned change can change a column's place in the row type.
+const (
+	// ColumnAdded marks a column the plan adds. A statement prepared
+	// before the change that returns the whole row (SELECT *, RETURNING *)
+	// fails with 0A000 until the session prepares it again; no earlier
+	// statement names the column.
+	ColumnAdded ColumnChange = "add"
+	// ColumnDropped marks a column the plan drops. A statement that returns
+	// the whole row fails with 0A000 until prepared again, and one that
+	// names the column anywhere fails with 42703 (undefined column) even
+	// when prepared again, until the application stops naming it.
+	ColumnDropped ColumnChange = "drop"
+	// ColumnRetyped marks a column the plan retypes, in place or by
+	// copy-and-swap. A statement whose result includes the column, by name,
+	// in an expression, or through *, fails with 0A000 until prepared
+	// again; naming the column does not avoid it.
+	ColumnRetyped ColumnChange = "retype"
+)
+
+// ColumnChanges returns the closed set of ColumnChange values, part of the
+// plan-report contract (docs/plan-report.md) as AdvisoryKinds is.
+func ColumnChanges() []ColumnChange {
+	return []ColumnChange{ColumnAdded, ColumnDropped, ColumnRetyped}
+}
+
+// Description renders what the change does to the application's prepared
+// statements and what avoids the failure, for an operator. Display only —
+// consumers branch on the value.
+func (c ColumnChange) Description() string {
+	switch c {
+	case ColumnAdded:
+		return "is added by the plan, which changes the table's row type: a statement a session prepared before the change that returns the whole row, such as SELECT * or RETURNING *, fails with SQLSTATE 0A000 (\"cached plan must not change result type\") until the session prepares it again — list the columns instead of *, or let the driver prepare again"
+	case ColumnDropped:
+		return "is dropped by the plan, which changes the table's row type: a statement a session prepared before the change that returns the whole row fails with SQLSTATE 0A000 (\"cached plan must not change result type\") until the session prepares it again, and one that names the column anywhere fails with SQLSTATE 42703 (undefined column) even when prepared again — deploy application code that stops naming the column before the plan runs"
+	case ColumnRetyped:
+		return "is retyped by the plan, which changes the table's row type: a statement a session prepared before the change whose result includes the column, by name, in an expression, or through *, fails with SQLSTATE 0A000 (\"cached plan must not change result type\") until the session prepares it again — listing the columns does not avoid it, so let the driver prepare again or retry the transaction"
+	}
+	return string(c)
+}
 
 // AdvisoryKinds returns the closed set of AdvisoryKind values. It is part
 // of the plan-report contract (docs/plan-report.md): the set changes only
@@ -59,6 +112,7 @@ func AdvisoryKinds() []AdvisoryKind {
 		AdvisoryEnumLabelKept,
 		AdvisoryPartitionUndeclared,
 		AdvisoryPartitionBoundDiffers,
+		AdvisoryRowTypeChange,
 	}
 }
 
@@ -76,8 +130,20 @@ func (k AdvisoryKind) Description() string {
 		return "is a live partition the desired partitions file does not declare; the plan never drops or detaches a partition, so it stays — expected when a partition manager adds partitions at runtime"
 	case AdvisoryPartitionBoundDiffers:
 		return "exists with another bound than the desired partitions file declares; the plan never re-bounds a partition, so the live bound stays — expected when a partition manager moves a catch-all partition at runtime"
+	case AdvisoryRowTypeChange:
+		return "is added, dropped, or retyped by the plan, which changes the table's row type, so a statement a session prepared on the table before the change can fail after it"
 	}
 	return string(k)
+}
+
+// Description renders the advisory for an operator: its kind's
+// description, or for a row-type-change, the one for how its column
+// changes. Display only — consumers branch on the kind and change.
+func (a Advisory) Description() string {
+	if a.Kind == AdvisoryRowTypeChange && a.Change != "" {
+		return a.Change.Description()
+	}
+	return a.Kind.Description()
 }
 
 // IsInvalidIndex reports whether the kind describes an invalid index.
@@ -92,9 +158,9 @@ func (k AdvisoryKind) IsPartition() bool {
 }
 
 // Advisory is one typed observation the diff made about the live table or
-// enum type that produced no change: reported so a consumer sees what the
-// plan declined to do, never acted on by the engine. The table or type is
-// the report's.
+// enum type that its statements do not carry: what the plan declined to do,
+// or what a planned change does outside the table. Reported so a consumer
+// sees it, never acted on by the engine. The table or type is the report's.
 type Advisory struct {
 	// Kind classifies the observation.
 	Kind AdvisoryKind `json:"kind"`
@@ -112,12 +178,17 @@ type Advisory struct {
 	// DesiredBound is the bound the desired file declares, as the server
 	// prints it, on a partition-bound-differs observation.
 	DesiredBound string `json:"desired_bound,omitempty"`
+	// Column is the column a row-type-change observation is about.
+	Column string `json:"column,omitempty"`
+	// Change is how a row-type-change observation's column changes.
+	Change ColumnChange `json:"change,omitempty"`
 }
 
 // MarshalJSON writes label on every enum-label-kept advisory, the empty label
 // PostgreSQL accepts included, since the label is what the observation is
-// about, and leaves it off the invalid-index kinds. The partition fields are
-// written only when set, which is on the partition kinds alone.
+// about, and leaves it off the other kinds. The partition fields, column,
+// and change are written only when set, which is on the partition kinds and
+// row-type-change alone.
 func (a Advisory) MarshalJSON() ([]byte, error) {
 	type wire struct {
 		Kind         AdvisoryKind `json:"kind"`
@@ -126,8 +197,10 @@ func (a Advisory) MarshalJSON() ([]byte, error) {
 		Partition    string       `json:"partition,omitempty"`
 		Bound        string       `json:"bound,omitempty"`
 		DesiredBound string       `json:"desired_bound,omitempty"`
+		Column       string       `json:"column,omitempty"`
+		Change       ColumnChange `json:"change,omitempty"`
 	}
-	w := wire{Kind: a.Kind, Index: a.Index, Partition: a.Partition, Bound: a.Bound, DesiredBound: a.DesiredBound}
+	w := wire{Kind: a.Kind, Index: a.Index, Partition: a.Partition, Bound: a.Bound, DesiredBound: a.DesiredBound, Column: a.Column, Change: a.Change}
 	if a.Kind == AdvisoryEnumLabelKept {
 		w.Label = &a.Label
 	}
@@ -141,7 +214,7 @@ func (a Advisory) MarshalJSON() ([]byte, error) {
 // Subject renders what the advisory is about for an operator: the index by
 // name, the enum label as the SQL literal a file lists it as, or the
 // partition by name with its live bound, and the declared bound when it
-// differs.
+// differs, or the column by name.
 func (a Advisory) Subject() string {
 	switch a.Kind {
 	case AdvisoryEnumLabelKept:
@@ -150,6 +223,8 @@ func (a Advisory) Subject() string {
 		return fmt.Sprintf("partition %q (%s)", a.Partition, a.Bound)
 	case AdvisoryPartitionBoundDiffers:
 		return fmt.Sprintf("partition %q (live %s; file %s)", a.Partition, a.Bound, a.DesiredBound)
+	case AdvisoryRowTypeChange:
+		return fmt.Sprintf("column %q", a.Column)
 	}
 	return fmt.Sprintf("index %q", a.Index)
 }
