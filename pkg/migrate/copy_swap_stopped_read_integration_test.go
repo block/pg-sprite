@@ -149,6 +149,38 @@ func TestAdmitCopySwapPreflightMeasuresTheResumeFromTheSameRead(t *testing.T) {
 	assert.Equal(t, verdict.Cause(preflight.CopySwapCauseDiskHeadroom), v.Cause)
 }
 
+// The preflight decides whether the statement resumes from the read it is
+// handed too, not from a row it reads again. With the copy-and-swap route
+// closed, a statement the read forecasts as a resume is still handed back
+// to copy-and-swap, so it is refused over the closed route; the row is
+// deleted after the read, so a decision taken from a second read would see
+// no stopped run and pass the statement on unrouted. Handed a read taken
+// after the delete, the same statement, routed nowhere, is not refused.
+func TestAdmitCopySwapPreflightDecidesResumeFromTheSameRead(t *testing.T) {
+	f := newCopySwapFixture(t)
+	f.createOrders(t)
+	retype := f.stopRetypeAtVerifying(t)
+	stopped := readStopped(t, f.pool, f.schema, "orders")
+	_, err := f.pool.Exec(t.Context(), `
+		DELETE FROM pgsprite.pgsprite_checkpoint
+		WHERE schema_name = $1
+		  AND table_name = 'orders'`, f.schema)
+	require.NoError(t, err)
+	opts := f.options()
+	opts.CopySwap.Enabled = false
+
+	_, resumes := ResumesStoppedRun(retype, stopped, opts)
+	require.True(t, resumes, "the read forecasts a resume")
+	v, refused, err := AdmitCopySwapPreflight(t.Context(), f.pool, retype, stopped, router.Statement{}, opts)
+	require.NoError(t, err)
+	require.True(t, refused, "a resume over a closed route is refused: %s: %s", v.Reason, v.Detail)
+
+	fresh := readStopped(t, f.pool, f.schema, "orders")
+	v, refused, err = AdmitCopySwapPreflight(t.Context(), f.pool, retype, fresh, router.Statement{}, opts)
+	require.NoError(t, err)
+	assert.False(t, refused, "a read after the delete forecasts no resume, and the statement is routed nowhere: %s: %s", v.Reason, v.Detail)
+}
+
 // A desired-state dry run's copy-and-swap preflight counts what the
 // stopped run holds from the same read its stopped-run admission and
 // resume mark answer from. A live retype of qty stops in verifying,
