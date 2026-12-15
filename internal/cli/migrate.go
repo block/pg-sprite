@@ -31,6 +31,9 @@ func (c *MigrateCmd) run(ctx context.Context, out io.Writer) error {
 	if c.Desired != "" {
 		return c.runDesired(ctx, out)
 	}
+	if c.DropTable != "" {
+		return c.runDropTable(ctx, out)
+	}
 	if c.DryRun {
 		return c.runDryRun(ctx, out)
 	}
@@ -112,6 +115,7 @@ func (c *MigrateCmd) options(logger *slog.Logger) migrate.Options {
 			Restart:             c.Restart,
 		},
 		AcceptDefaultWriteWindow: c.AcceptDefaultWriteWindow,
+		RunLock:                  c.runLock(),
 	}
 }
 

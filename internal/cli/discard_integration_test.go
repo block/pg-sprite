@@ -182,9 +182,11 @@ func runDiscard(t *testing.T, url, table string) (discardReport, error) {
 	t.Helper()
 	return runDiscardCmd(t, &DiscardCmd{
 		DBFlags: DBFlags{
-			URL:              url,
-			LockTimeout:      3 * time.Second,
-			StatementTimeout: 30 * time.Second,
+			URL: url,
+			SessionFlags: SessionFlags{
+				LockTimeout:      3 * time.Second,
+				StatementTimeout: 30 * time.Second,
+			},
 		},
 		Table: table,
 		JSON:  true,
@@ -311,29 +313,12 @@ func TestDiscardWithNoStoppedRunReportsNothing(t *testing.T) {
 // from the cutover save, so the done save after the swap times out.
 func TestDiscardRefusesARunWhoseSwapCommitted(t *testing.T) {
 	f := newDiscardFixture(t, testutil.StartPostgres(t))
-	var holder pgx.Tx
+	var hold cutoverRowHold
 	err := f.runRetype(t, true, func(ctx context.Context, cp checkpoint.Checkpoint) error {
-		if cp.Phase != checkpoint.PhaseCutover {
-			return nil
-		}
-		tx, err := f.pool.Begin(context.WithoutCancel(ctx))
-		if err != nil {
-			return err
-		}
-		holder = tx
-		// Only this run's row: the checkpoint table is shared with every
-		// other test on the server, whose saves would time out on it too.
-		_, err = tx.Exec(ctx, `
-			SELECT 1
-			FROM pgsprite.pgsprite_checkpoint
-			WHERE schema_name = $1
-				AND table_name = 'orders'
-			FOR UPDATE`, f.schema)
-		return err
+		return hold.hook(ctx, f.pool, f.schema, cp)
 	})
 	require.Error(t, err, "the done save timed out on the locked row")
-	require.NotNil(t, holder)
-	require.NoError(t, holder.Rollback(t.Context()))
+	hold.release(t)
 	require.Equal(t, "bigint", f.qtyType(t), "the swap committed: the table under the source's name has the new type")
 
 	report, err := runDiscard(t, f.url, f.table())

@@ -108,7 +108,8 @@ is a smoke tour of the built binary, not a second test suite.
   execute-and-introspect on the empty shadow and in the transaction-scoped scratch schema,
   never by AST transformation; the executable-SQL AST edit permitted here is retargeting a single statement's
   one relation name (`pkg/statement` `Qualify`), and, for a `CREATE TABLE`, the foreign-key references it
-  carries into the same schema (or stripped back to unqualified form), which changes no semantics (see
+  carries and the parent of a `PARTITION OF` into the same schema (or stripped back to unqualified
+  form), which changes no semantics (see
   [docs/copy-and-swap-design.md](docs/copy-and-swap-design.md#d1--no-durable-scratch-database)).
   The scratch build of a foreign key into another listed schema may also change only the schema
   qualifying that reference: `RetargetForeignKeyReferences` points it at the stand-in schema built
@@ -127,8 +128,8 @@ is a smoke tour of the built binary, not a second test suite.
   written; a file with no `NOT VALID` constraint runs as written (see
   [docs/copy-and-swap-design.md](docs/copy-and-swap-design.md#d1--no-durable-scratch-database)).
   A fourth executable-SQL edit is permitted for the online create of a partition: `CreatedPartition`
-  builds, from a bare `CREATE TABLE name PARTITION OF parent FOR VALUES ...`, the
-  `ALTER TABLE parent ATTACH PARTITION name FOR VALUES ...` that attaches a table of that name,
+  builds, from a bare `CREATE TABLE name PARTITION OF parent FOR VALUES ...` or `... DEFAULT`, the
+  `ALTER TABLE parent ATTACH PARTITION name` with the same bound that attaches a table of that name,
   reusing the `CREATE`'s own relation and bound nodes unchanged, and reads the deparsed statement
   back to confirm it names the same tables and that its bound's parse tree is the `CREATE`'s,
   node for node. It refuses every other clause of the `CREATE`, and a foreign table's
@@ -141,6 +142,16 @@ is a smoke tour of the built binary, not a second test suite.
   `ADD CONSTRAINT c CHECK (...)` and sets only the added `CHECK`'s `NOT VALID` flags, as
   `AddNotValid` does for a lone add, keeping the drop, the name, and the expression as parsed;
   every other shape is refused.
+  A sixth executable-SQL edit is permitted for the safer sequence of a single-command
+  `ALTER TABLE ... ADD COLUMN` whose only inline constraints, beside its `DEFAULT`, `NULL`, and
+  `NOT NULL`, are plain `CHECK`s: `SplitInlineChecks` removes those checks from the parsed column,
+  and reprints, through the deparser, one `ALTER TABLE` on the statement's own relation node that
+  carries the `ADD COLUMN` and then each check, its expression node unchanged, as
+  `ADD CONSTRAINT ... NOT VALID`, followed by one `VALIDATE CONSTRAINT` each. An unnamed check is
+  given the name the server would choose (`defaultConstraintName`, as `AddNotValid` does). It
+  refuses an inline `UNIQUE`,
+  `PRIMARY KEY`, or `REFERENCES`, a `NO INHERIT` or `DEFERRABLE` check, `IF NOT EXISTS`, and any
+  other command beside the `ADD COLUMN`, rather than carry them.
   A separate comparison-only exception permits `RowSecurityChange.CanonicalSQLForNamespace` to erase
   only the validated operation target's schema on a fresh parsed tree. The comparison key
   must already include the canonical namespace and table.

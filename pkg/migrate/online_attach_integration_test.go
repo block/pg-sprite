@@ -265,17 +265,17 @@ func TestRunAttachesAPartitionOnline(t *testing.T) {
 			assert.Equal(t, "FOR VALUES FROM ('2027-01-01') TO ('2028-01-01')", partitionBoundOf(t, pool, schema, "orders_2027"))
 		})
 
-		// The online attach cannot prove a DEFAULT partition holds no row of
-		// any other partition, so attaching one stays rewrite-required.
-		t.Run("a DEFAULT bound stays rewrite-required", func(t *testing.T) {
+		// A DEFAULT bound runs as the online attach too: orders_2027 holds no
+		// row of orders_2026's bound, which its proof shows before the
+		// attach, so it is attached as the DEFAULT partition.
+		t.Run("runs a DEFAULT bound online", func(t *testing.T) {
 			pool, opts, schema := newSchema(t)
 
 			v, err := migrate.Run(t.Context(), pool, parseOne(t, fmt.Sprintf(`
 				ALTER TABLE %[1]s.orders ATTACH PARTITION orders_2027 DEFAULT`, schema)), opts)
 			require.NoError(t, err)
-			assert.Equal(t, verdict.OutcomeRefused, v.Outcome)
-			assert.Equal(t, verdict.ReasonRewriteRequired, v.Reason)
-			assert.Empty(t, partitionBoundOf(t, pool, schema, "orders_2027"))
+			assert.Equal(t, verdict.OutcomeExecuted, v.Outcome, v.Detail)
+			assert.Equal(t, "DEFAULT", partitionBoundOf(t, pool, schema, "orders_2027"))
 		})
 
 		// The parent's foreign key references accounts, partitioned in two.

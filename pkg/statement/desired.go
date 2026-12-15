@@ -26,10 +26,11 @@ var (
 	// [*SecondTableError], which names the refused CREATE TABLE.
 	ErrMultipleCreateTables = errors.New("desired schema must contain exactly one CREATE TABLE")
 	// ErrDesiredPartitions is returned alongside ErrMultipleCreateTables
-	// (both inside a [*SecondTableError]) for a file whose CREATE TABLEs
-	// declare partitions of a table: a partition is a table of its own, and
-	// the declarative model does not plan partitions.
-	ErrDesiredPartitions = errors.New("desired schema declares partitions of a table, which the declarative model does not plan")
+	// (both inside a [*SecondTableError]) for a table file that also
+	// declares partitions of a table: a partition is a table of its own,
+	// and a table's partitions belong in a partitions file of their own
+	// ([DesiredPartitions]).
+	ErrDesiredPartitions = errors.New("desired schema declares partitions beside a table, and partitions belong in a partitions file of their own")
 	// ErrDisallowedStatement is returned for any statement kind other than
 	// CREATE TABLE / CREATE INDEX. The desired file is executed verbatim on
 	// a scratch schema, so only pure schema definition is admitted.
@@ -488,7 +489,9 @@ func declaresPrimaryKey(create *pganalyze.CreateStmt) bool {
 // and could bind a same-named table in another schema. Stripping is the
 // inverse: it also strips a reference qualified by the target's own schema,
 // so a planned CREATE TABLE round-trips back to its desired form, and leaves a
-// reference to any other schema as written. This touches qualification only — no semantics are
+// reference to any other schema as written. A CREATE TABLE ... PARTITION OF's
+// parent is qualified and stripped the same way, since a desired partitions
+// file's parent lives in the target schema too. This touches qualification only — no semantics are
 // ever derived or transformed at the AST level (that is
 // execute-and-introspect's job).
 func Qualify(sql, schema string) (string, error) {
@@ -507,8 +510,16 @@ func Qualify(sql, schema string) (string, error) {
 		// A reference written without a schema lives in the target's schema,
 		// whichever qualification the target ends up with.
 		own := rel.GetSchemaname()
+		refs := make([]*pganalyze.RangeVar, 0, len(node.GetCreateStmt().GetInhRelations()))
+		if isPartition(node.GetCreateStmt()) {
+			for _, inh := range node.GetCreateStmt().GetInhRelations() {
+				refs = append(refs, inh.GetRangeVar())
+			}
+		}
 		for _, con := range foreignKeyConstraints(node.GetCreateStmt()) {
-			ref := con.GetPktable()
+			refs = append(refs, con.GetPktable())
+		}
+		for _, ref := range refs {
 			if ref == nil {
 				continue
 			}
