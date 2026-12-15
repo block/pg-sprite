@@ -15,25 +15,42 @@ import (
 
 // requireProofsOfBound reads the parent's partition key, resolves the
 // statement's bound against it, and requires the target's proofs to be the
-// two CHECKs the bound derives (attachBoundCheck). It returns the key and the
-// resolved bound.
-func requireProofsOfBound(ctx context.Context, q querier, t attachPartitionTarget, bound statement.PartitionBound) (attachKey, attachBound, error) {
+// CHECKs the bound derives (attachBoundProofs). It returns, for a DEFAULT
+// bound, the partitions its proof was rendered from.
+func requireProofsOfBound(ctx context.Context, q querier, t attachPartitionTarget, bound statement.PartitionBound) (attachPartitions, error) {
 	key, err := readAttachKey(ctx, q, t.parentOID)
 	if err != nil {
-		return attachKey{}, attachBound{}, err
+		return nil, err
 	}
 	reviewed, err := resolveAttachBound(ctx, q, key, bound)
 	if err != nil {
-		return attachKey{}, attachBound{}, err
+		return nil, err
 	}
-	check, exclusion, err := attachBoundCheck(key, reviewed)
+	check, exclusion, parts, err := attachBoundProofs(ctx, q, key, t.parentOID, reviewed)
 	if err != nil {
-		return attachKey{}, attachBound{}, err
+		return nil, err
 	}
 	if err := t.requireProofsOf(check, exclusion); err != nil {
-		return attachKey{}, attachBound{}, err
+		return nil, err
 	}
-	return key, reviewed, nil
+	return parts, nil
+}
+
+// requireAttachedUnderBound reads the parent's partition key, resolves the
+// statement's bound against it, and requires the table p names, already a
+// partition of the parent with the printed bound, to be attached under it
+// (requireAttachedUnder). It derives no proof, so a DEFAULT bound is
+// compared whatever the parent's other partitions are.
+func requireAttachedUnderBound(ctx context.Context, q querier, parentOID uint32, bound statement.PartitionBound, p attachProof, printed string) error {
+	key, err := readAttachKey(ctx, q, parentOID)
+	if err != nil {
+		return err
+	}
+	reviewed, err := resolveAttachBound(ctx, q, key, bound)
+	if err != nil {
+		return err
+	}
+	return requireAttachedUnder(ctx, q, key, reviewed, p, printed)
 }
 
 // requireProofsOf requires the table's proof to carry check, and the DEFAULT
@@ -63,9 +80,6 @@ func requireAttachedUnder(ctx context.Context, q querier, key attachKey, reviewe
 	if err != nil {
 		return err
 	}
-	if parsed.Default {
-		return fmt.Errorf("%w: %s is the parent's DEFAULT partition", errAttachedUnderAnotherBound, p.qualified())
-	}
 	catalog, err := resolveAttachBound(ctx, q, key, parsed)
 	if err != nil {
 		return err
@@ -83,8 +97,12 @@ func requireAttachedUnder(ctx context.Context, q querier, key attachKey, reviewe
 
 // sameAttachBound reports whether two bounds resolved against the same key
 // are the same bound: a range's lower and upper values pairwise equal, a
-// list's values equal as sets, a hash bound's modulus and remainder equal.
+// list's values equal as sets, a hash bound's modulus and remainder equal,
+// or both DEFAULT.
 func sameAttachBound(ctx context.Context, q querier, key attachKey, a, b attachBound) (bool, error) {
+	if a.isDefault || b.isDefault {
+		return a.isDefault == b.isDefault, nil
+	}
 	if a.strategy != b.strategy {
 		return false, nil
 	}

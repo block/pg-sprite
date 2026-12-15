@@ -1247,6 +1247,9 @@ build adopted from a partition, which the drop would take with it, refuses the u
 plain `DROP INDEX` names each one, and the transaction commits only once every proven OID is
 gone. The failed partition's own invalid index goes through the recovery above. Whatever it
 cannot prove or lock stays, and is named in `PartitionedIndexUnwindError.Remaining`.
+A stopped unique build removes, with the same proof and drop, only its own `ON ONLY`
+indexes that no index is attached under, bounded as LK-2 requires
+([a stopped unique build](partitioned-index-build-design.md#a-stopped-unique-build)).
 The one invalid index the diff does drop is a partitioned table's unfinished build's
 leftover the desired file no longer declares (`unfinished-partitioned-index-drop`), proven
 not building under the table's advisory lock and `ACCESS EXCLUSIVE` and re-read by OID
@@ -1264,7 +1267,13 @@ database; the unwind in `pkg/executor/partitioned_index_unwind.go` (`proveUnwind
 `TestBuildPartitionedIndexRemovesAUniqueBuildStoppedByDuplicateRows`,
 `TestBuildPartitionedIndexRemovesTheUnattachedIndexOfASubPartitionedPartition`,
 `TestBuildPartitionedIndexNamesWhatRemainsWhenItsUnwindIsLockedOut`, and
-`TestBuildPartitionedIndexKeepsTheParentOverAnAdoptedIndex`; and
+`TestBuildPartitionedIndexKeepsTheParentOverAnAdoptedIndex`; the cancel cleanup in
+`pkg/executor/partitioned_index_cancel.go` (`cancelCleanup`, on `cleanupContext` in
+`pkg/executor/partitioned_lock.go`), with
+`TestBuildPartitionedIndexDropsTheParentItCreatedWhenCancelled`,
+`TestBuildPartitionedIndexCancelCleanupGivesWayToAHeldLock`,
+`TestBuildPartitionedIndexBuildsValidOnARerunAfterACancel`, and
+`TestBuildPartitionedIndexFinishesItsDataFaultUnwindWhenCancelled`; and
 `DropUnfinishedPartitionedIndex` for a partitioned table's leftover, with held-lock,
 visible-builder, turned-valid, and replica identity refusal tests that drop nothing, and the
 same stops through `migrate.RunDesired` (`dropPlannedUnfinishedPartitionedIndex`,
@@ -1285,6 +1294,56 @@ door, `pkg/migrate` (`GateWithCatalog`, `admitUnfinishedPartitionedIndexDrop`), 
 `TestMigrateStopsTheUnfinishedIndexDropWhileTheTableLockIsHeld`. *Source:*
 PostgreSQL's session-level `ShareUpdateExclusiveLock` on the heap for every `CONCURRENTLY`
 index command; [invalid-index-recovery](invalid-index-recovery.md).
+
+### LK-6 — A caller-named run lock is held for the whole run, or the run stops
+
+A caller may hand a run an advisory lock key of its own (`migrate.Options.RunLock`,
+`migrate --run-lock`), the key an application holds exclusively to change its schema and
+shared for work a schema change must not meet. pg-sprite then holds it exclusively for the
+whole run itself, with LK-1's connection rules, so the exclusion never rests on a
+connection the caller keeps open:
+
+- The key is **one bigint**, taken with the single-argument form
+  `pg_try_advisory_lock(bigint)`, the key space the application's
+  `pg_advisory_lock(bigint)` and `pg_advisory_lock_shared(bigint)` share; pg_locks shows it
+  with `objsubid` 1 and the key's high and low halves in `classid` and `objid`. The
+  two-argument form LK-1 uses is a separate key space and would exclude nothing.
+- It is held on a **dedicated session** prepared like the table lock's, which passes the
+  same session-affinity proof before the key is tried and identifies itself by PID and
+  backend start (`dbconn.AcquireRunLock`). The pool's own read of `pg_locks`, scoped to its
+  database, must then show the key granted to that session before anything is planned,
+  which proves the session reached the database the run works in.
+- A held key is **retried, never queued for**: acquisition repeats
+  `pg_try_advisory_lock(bigint)` with backoff for the caller's wait, each attempt a short
+  statement, because a backend blocked in `pg_advisory_lock` holds a snapshot that a
+  `CREATE INDEX CONCURRENTLY` in the same database waits out. A key still held, exclusively
+  or shared, when the wait ends is the typed `dbconn.RunLockHeldError` naming every holder
+  (PID, `application_name`, mode), which the front doors refuse as `run-lock-held` with
+  nothing planned or executed.
+- The key is taken **before anything is planned** and released as the run returns.
+  The session's keepalive, `Done`, and `Bind` are the table lock's: a lost key cancels the
+  statement in flight, and `RunLockSession.Confirm`, read from the pool before each
+  planned statement and before a create, stops the run at the next step. A key lost while
+  the run held it, or not shown held at release, is an error matching
+  `dbconn.ErrRunLockLost` and `ErrInvariantViolation`; an executed outcome becomes failed.
+  As under LK-1, the session is never re-established behind the run.
+
+*Enforced today:* `pkg/dbconn` `AcquireRunLock` and `RunLockSession.Confirm`
+(`TestRunLockConflictsOnlyWithTheSingleBigintKey`, `TestRunLockWaitsForAHolderThatLetsGo`,
+`TestRunLockLossIsReported`), and `pkg/migrate` `holdRunLock`, which `Run`, `RunDesired`,
+`RunDesiredEnumType`, `RunDesiredSequence`, `RunDesiredExtension`, `RunDesiredPartitions`, `RunDesiredWithRowSecurity`,
+`RunDropTable`, and the atomic row security entry points
+(`RunRowSecurity`, `RunReviewedRowSecurity`, `RunReviewedCreateWithRowSecurity`) run under
+(`TestRunDesiredRefusedWhileTheRunLockIsHeldExclusively`,
+`TestRunRefusedWhileTheRunLockIsHeldShared`, `TestRunDesiredHoldsTheRunLockAndReleasesIt`,
+`TestRunDesiredStopsWhenTheRunLockIsLost`, `TestRunDesiredEnumTypeRefusedWhileTheRunLockIsHeld`,
+`TestRunDesiredEnumTypeHoldsTheRunLockAndReleasesIt`, `TestRunDesiredSequenceRefusedWhileTheRunLockIsHeld`,
+`TestRunDesiredExtensionRefusedWhileTheRunLockIsHeld`, `TestRunDesiredPartitionsRefusedWhileTheRunLockIsHeld`,
+`TestRunDropTableRefusedWhileTheRunLockIsHeld`);
+`TestEveryDoorHoldsTheRunLockBeforeItExecutes` fails when an exported entry point reaches a
+statement without passing through `holdRunLock`. The atomic row security change
+confirms the key once more under the table's lock, before its one transaction.
+*Source:* LK-1's session rules, applied to a key the caller names.
 
 ## Accepted blocking execution (AB)
 
@@ -2470,7 +2529,11 @@ Each refusal is a preflight **error with a stated reason** — never a warning, 
   refusal, a pinned plan's drop of a partitioned table's index carrying the
   `blocking-index-drop` execution, and only beside the pin and the destructive acknowledgement
   naming the same table; without it that plan is refused whole with `destructive-change`, and
-  without the other two it is a usage error before any database work. The other acknowledgements
+  without the other two it is a usage error before any database work. The reviewed drop of a
+  whole table (`RunDropTable`, `migrate --drop-table`) takes the destructive acknowledgement the
+  same way, on its request (`DropTableRequest.AllowDestructive`) and only beside a pin of the
+  table's previewed oid and definition; without both it is refused with `destructive-change`, and
+  `RunDropTable` rejects an acknowledgement in `Options` with its sentinel. The other acknowledgements
   in `Options`, the destructive and accept-blocking ones included, are rejected: `RunDesired` returns each one's
   own sentinel before any database work, and `migrate --desired` rejects each other flag, taking
   `--allow-destructive` only with `--expect-fingerprint` and `--accept-blocking` only beside both. A new
@@ -2611,6 +2674,7 @@ about **how we write and review the code**.
 | CO-9 | 3 onward | shadowing-search_path tests per read site and per pooled session |
 | LK-3 | 4–6 | cancellation/claim race test |
 | LK-5 | 3 (native recovery) | stale-observation fail-closed tests, never-drops-valid, not-droppable skip, shared-budget test |
+| LK-6 | caller-named run lock | exclusive and shared holders refuse with holders named, two-argument key space ignored, wait retries, mid-run loss stops the run, release on return |
 | AB-1, AB-2 | accepted-blocking rollout step 2 | exact session bounds + lock exhaustion leaves catalog unchanged |
 | RF-10 | imperative destructive gate | unacknowledged drop column / constraint / NOT NULL and detach partition refused with durable state intact, acknowledged runs carry the verdict field, mismatch executes nothing, copy-and-swap and forced routes gated, DROP INDEX untouched, dry run ends in the same refusal, desired-state execution rejects every `Options` acknowledgement and takes the destructive one only with a pinned fingerprint, demo refusal smoke |
 | AB-3, AB-4, AB-5, RF-9 | accepted-blocking rollout step 4 | catalog-resolved acknowledgement, mismatch executes nothing, ineligible refusals untouched, grammar rejects `--force`/`--dry-run`/missing budget, accepted verdict identity and exit 3, demo exit-code smoke |
