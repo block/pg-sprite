@@ -100,6 +100,9 @@ func ReviewRowSecurity(schema string, live, desired Model) (RowSecurityReview, e
 			if !old.Permissive && next.Permissive {
 				c.Impact = AccessMayWiden
 			}
+			if policyAudienceWidens(old, next) {
+				c.Impact = AccessMayWiden
+			}
 			comparison := old
 			comparison.Comment = next.Comment
 			if policyEqual(comparison, next) {
@@ -118,6 +121,30 @@ func ReviewRowSecurity(schema string, live, desired Model) (RowSecurityReview, e
 		r.TableChanged = len(changes) > 0
 	}
 	return r, nil
+}
+
+// policyAudienceWidens reports whether a policy that stays permissive grants
+// to a role it did not, or one that stays restrictive stops restricting a
+// role it did. A permissive policy already granted to PUBLIC reaches every
+// role, and so does a restrictive one still applied to PUBLIC.
+func policyAudienceWidens(old, next Policy) bool {
+	switch {
+	case old.Permissive && next.Permissive:
+		return gainsRole(old.Roles, next.Roles)
+	case !old.Permissive && !next.Permissive:
+		return gainsRole(next.Roles, old.Roles)
+	default:
+		return false
+	}
+}
+
+// gainsRole reports whether after names a role before does not, when before
+// is not PUBLIC.
+func gainsRole(before, after []string) bool {
+	if slices.Contains(before, "public") {
+		return false
+	}
+	return slices.ContainsFunc(after, func(role string) bool { return !slices.Contains(before, role) })
 }
 
 func settingChange(kind SecurityChangeKind, before, after bool) SecurityChange {

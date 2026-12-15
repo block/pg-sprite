@@ -11,6 +11,7 @@ package suggest
 
 import (
 	"fmt"
+	"slices"
 
 	"github.com/block/pg-sprite/pkg/planner"
 	"github.com/block/pg-sprite/pkg/statement"
@@ -99,10 +100,10 @@ const (
 	// statement and advise again.
 	GuidanceSplitStatement Guidance = "split-statement"
 	// GuidanceAddColumnThenConstraint: an inline UNIQUE / PRIMARY KEY /
-	// FOREIGN KEY / CHECK on ADD COLUMN builds or validates under the ADD
-	// COLUMN's ACCESS EXCLUSIVE lock. Add the plain column first, then
-	// build the constraint with its online pattern as a separate ADD
-	// CONSTRAINT.
+	// FOREIGN KEY on ADD COLUMN, or an inline CHECK the planner does not
+	// split, builds or validates under the ADD COLUMN's ACCESS EXCLUSIVE
+	// lock. Add the plain column first, then build the constraint with its
+	// online pattern as a separate ADD CONSTRAINT.
 	GuidanceAddColumnThenConstraint Guidance = "add-column-then-constraint"
 	// GuidancePrevalidatedCheck: ATTACH PARTITION scans the child unless a
 	// validated CHECK matching the partition bound already exists on it,
@@ -379,6 +380,15 @@ func rewriteCaveats(op statement.Op) ([]Caveat, error) {
 		return []Caveat{CaveatNonTransactional, CaveatDetachFinalizeOnFailure, CaveatNoDefaultPartition}, nil
 	case statement.OpSetNotNull:
 		return []Caveat{CaveatSeparateTransactions, CaveatValidationScan, CaveatScaffoldConstraintOnFailure}, nil
+	case statement.OpAddColumn:
+		// The planner rewrites only an add whose inline constraints are
+		// CHECKs: the column, then each check NOT VALID, then VALIDATE.
+		onlyChecks := !slices.ContainsFunc(op.InlineConstraints, func(k statement.ConstraintKind) bool {
+			return k != statement.ConstraintCheck
+		})
+		if len(op.InlineConstraints) > 0 && onlyChecks {
+			return []Caveat{CaveatSeparateTransactions, CaveatValidationScan, CaveatScaffoldConstraintOnFailure}, nil
+		}
 	case statement.OpAddConstraint:
 		switch op.Constraint {
 		case statement.ConstraintPrimaryKey, statement.ConstraintUnique:

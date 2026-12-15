@@ -120,6 +120,8 @@ type attachPartitionTarget struct {
 	st         statement.Statement
 	searchPath []string
 	parentOID  uint32
+	// parentIsPartition is set when the parent is itself a partition.
+	parentIsPartition bool
 	// bound is the proof on the table being attached. Its table is that
 	// table.
 	bound attachProof
@@ -185,24 +187,27 @@ func (t attachPartitionTarget) validate() error {
 	if err != nil {
 		return fmt.Errorf("parse the attach: %w", err)
 	}
-	if !ok || attach.Bound.Default {
-		return fmt.Errorf("%w: the attach step takes an ATTACH PARTITION ... FOR VALUES", ErrInvariantViolation)
+	if !ok {
+		return fmt.Errorf("%w: the attach step takes an ATTACH PARTITION", ErrInvariantViolation)
+	}
+	if attach.Bound.Default && t.hasDefault() {
+		return fmt.Errorf("%w: an attach of a DEFAULT partition proves no other DEFAULT partition", ErrInvariantViolation)
 	}
 	return nil
 }
 
 // attachPartitionOnline attaches the table to the parent, reading and
-// deciding every call, so a rerun resumes. It first requires the target's
-// proofs to be the CHECKs the statement's bound derives, then:
+// deciding every call, so a rerun resumes:
 //
 //   - a table that is already a partition of the parent under the
 //     statement's bound is found as it stands, and any proof CHECK still on
 //     it, or on the DEFAULT partition, is dropped; under another bound it
 //     is refused, and nothing is dropped;
-//   - a standalone table whose proofs are validated, under a parent whose
-//     DEFAULT partition is the one proved, and that has every index and
-//     foreign key of the parent the ATTACH would otherwise build or
-//     validate, is attached;
+//   - a standalone table is first required to carry the proofs the
+//     statement's bound derives; one whose proofs are validated, under a
+//     parent whose DEFAULT partition is the one proved, and that has every
+//     index and foreign key of the parent the ATTACH would otherwise build
+//     or validate, is attached;
 //   - anything else is refused before any lock is requested.
 //
 // Before the ATTACH requests its locks, the step waits outside the lock
@@ -233,26 +238,29 @@ func attachPartitionOnline(ctx context.Context, pool *pgxpool.Pool, t attachPart
 	var membership attachMembership
 	var present []attachProof
 	var fkTables []lockedTable
+	var rendered attachPartitions
 	err = tx.read(ctx, "inspect the attach of "+t.bound.qualified(), func(ctx context.Context, q querier) error {
 		var err error
 		if parent, err = attachParent(ctx, q, t.parentOID); err != nil {
 			return err
 		}
-		key, reviewed, err := requireProofsOfBound(ctx, q, t, attach.Bound)
-		if err != nil {
-			return err
-		}
 		if membership, err = readAttachMembership(ctx, q, t.bound); err != nil {
 			return err
 		}
+		// A table already attached is compared by its bound alone: it needs
+		// no proof, and a DEFAULT bound's proof cannot be rendered again
+		// while another partition's detach is pending.
 		if membership.isPartitionOf(t.parentOID) {
-			if err := requireAttachedUnder(ctx, q, key, reviewed, t.bound, membership.bound); err != nil {
+			if err := requireAttachedUnderBound(ctx, q, t.parentOID, attach.Bound, t.bound, membership.bound); err != nil {
 				return err
 			}
 			present, err = presentAttachProofs(ctx, q, t.proofs())
 			return err
 		}
 		if err := membership.requireStandalone(t.bound); err != nil {
+			return err
+		}
+		if rendered, err = requireProofsOfBound(ctx, q, t, attach.Bound); err != nil {
 			return err
 		}
 		facts, err := requireAttachReady(ctx, q, t, nil)
@@ -330,6 +338,14 @@ func attachPartitionOnline(ctx context.Context, pool *pgxpool.Pool, t attachPart
 		}
 		if _, err := requireAttachReady(ctx, tx, t, oids); err != nil {
 			return err
+		}
+		// A DEFAULT partition's proof stands on the parent's other
+		// partitions, which the parent's SHARE UPDATE EXCLUSIVE now holds
+		// as they are until the attach commits.
+		if attach.Bound.Default {
+			if err := requireSamePartitions(ctx, tx, t.parentOID, rendered); err != nil {
+				return err
+			}
 		}
 		if _, err := tx.Exec(ctx, dbconn.LocalSearchPath(t.searchPath...)); err != nil {
 			return fmt.Errorf("restore the attach's search_path: %w", err)

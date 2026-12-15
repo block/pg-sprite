@@ -109,7 +109,9 @@ type CopySwapOptions struct {
 	// is built (schemachange.RunOptions.Restart). It must name the
 	// resolved target table as SCHEMA.TABLE, the same way Options.Force
 	// does, so the acknowledgement cannot be left on a script by accident;
-	// a value naming any other table returns [ErrRestartMismatch], an [AcknowledgementMismatchError]. A leftover whose swap already committed is not discarded: the
+	// a value naming any other table returns [ErrRestartMismatch], an [AcknowledgementMismatchError],
+	// and one on a statement that does not route to copy-and-swap returns
+	// [ErrRestartRouteMismatch]. A leftover whose swap already committed is not discarded: the
 	// change is past the point of starting over, and the run is refused
 	// so it can be finished without the acknowledgement. Empty resumes a
 	// leftover, as every run does. Run takes it; RunDesired rejects any

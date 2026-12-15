@@ -147,8 +147,17 @@ import (
 // Version 58 added the report-level comments_removed field, which a
 // migrate --dry-run plan carries when the submitted statement's comments
 // were removed before it was planned, and which the fingerprint does not
-// cover.
-const FormatVersion = 58
+// cover. Version 59 added the create-partition kind, which a diff plan for
+// a desired partitions file carries for each declared partition the parent
+// lacks, with the online-create-partition execution, and the
+// partition-undeclared and partition-bound-differs advisory kinds with the
+// advisory-level partition, bound, and desired_bound fields. Version 60
+// added the create-extension kind and the report-level extension field,
+// which a diff plan for a desired extension file carries. Version 61 added
+// the row-type-change advisory kind and the advisory-level column and change
+// fields, which a diff plan carries for each column it adds, drops, or
+// retypes and does not refuse.
+const FormatVersion = 61
 
 // Source identifies which front door derived the plan.
 type Source string
@@ -450,6 +459,11 @@ type Report struct {
 	// TYPE ... ADD VALUE, which name the type themselves, so it is not part
 	// of the fingerprint.
 	Type string `json:"type,omitempty"`
+	// Extension is the target extension of a diff-source plan for a
+	// desired extension file; empty for every other plan. Its one
+	// statement names the extension itself, so it is not part of the
+	// fingerprint.
+	Extension string `json:"extension,omitempty"`
 	// Sequence is the target sequence of a diff-source plan for a desired
 	// sequence file; empty for every other plan. Its one statement names
 	// the sequence itself, so it is not part of the fingerprint.
@@ -508,11 +522,13 @@ type Report struct {
 	// Statements is the ordered plan; empty means there is nothing to do.
 	Statements []Statement `json:"statements"`
 	// Advisories are the typed observations the diff made about the live
-	// table or enum type that produced no statement (schemadiff.Advisory):
-	// the invalid indexes it saw and declined to drop, and the enum labels
-	// the file no longer lists, which PostgreSQL cannot drop. Present only on
-	// a diff-source plan whose table or type exists, and only when there is
-	// something to report.
+	// table or enum type that its statements do not carry
+	// (schemadiff.Advisory): the invalid indexes it saw and declined to
+	// drop, the enum labels the file no longer lists, which PostgreSQL
+	// cannot drop, and the columns the plan adds, drops, or retypes, which
+	// fail the application's prepared statements whose result type they
+	// change. Present only on a diff-source plan whose table or type
+	// exists, and only when there is something to report.
 	// Advisory, not executable — the change list and the destructive gate
 	// are unaffected, and an empty Statements with an advisory present
 	// means the table is not clean even though there is nothing to run.
@@ -723,7 +739,7 @@ func routedOnStatement(e planner.Execution) bool {
 
 // RouteOnlineAttach routes, in a report whose target is a partitioned
 // table, every statement the router marked rewrite-required that is an
-// ATTACH PARTITION ... FOR VALUES (preflight.RoutesToOnlineAttach) to the
+// ATTACH PARTITION, FOR VALUES or DEFAULT (preflight.RoutesToOnlineAttach), to the
 // online attach: the statement executes, its one step is the statement
 // itself with the execution online-attach, and it carries no manual
 // guidance. The planner cannot construct the attach's proofs from the

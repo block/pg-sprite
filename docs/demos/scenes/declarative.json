@@ -1,0 +1,35 @@
+{
+  "title": "Declare the table, let pg-sprite plan the change",
+  "subtitle": "pg-sprite · PostgreSQL · disposable demo database",
+  "badge": "1,000-row app.users table",
+  "setup": [
+    "psql -q -v ON_ERROR_STOP=1 -c 'DROP SCHEMA IF EXISTS app CASCADE' -c 'CREATE SCHEMA app' -c 'CREATE TABLE app.users (id bigint PRIMARY KEY, email text NOT NULL)' -c \"INSERT INTO app.users SELECT g, 'u' || g || '@example.com' FROM generate_series(1, 1000) g\" > /dev/null"
+  ],
+  "steps": [
+    {
+      "label": "Pull",
+      "caption": "Export each live table to a desired-state CREATE TABLE file.",
+      "command": "pg-sprite pull --schema app && cat schema/users.sql"
+    },
+    {
+      "label": "Edit",
+      "caption": "Edit the file: add a nickname column.",
+      "command": "perl -pi -e 's/(\"email\" text NOT NULL,)/$1\\n    \"nickname\" text,/' schema/users.sql && cat schema/users.sql"
+    },
+    {
+      "label": "Diff",
+      "caption": "Diff the file against the live table: one catalog-only step.",
+      "command": "pg-sprite diff --schema app --desired schema/users.sql"
+    },
+    {
+      "label": "Apply",
+      "caption": "Converge the table on the file, then re-plan to confirm.",
+      "command": "pg-sprite migrate --schema app --desired schema/users.sql"
+    },
+    {
+      "label": "Verify",
+      "caption": "A second diff finds no changes: the live table matches the file.",
+      "command": "pg-sprite diff --schema app --desired schema/users.sql"
+    }
+  ]
+}
