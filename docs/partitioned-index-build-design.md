@@ -318,7 +318,10 @@ documents that mention it link here.
   therefore returns at most 2 × `sessionCleanupTimeout` (10 s) later than it
   did before: the cap, then the detached, bounded rollback of the one
   transaction the cap can interrupt; a build cancelled from outside returns
-  at most as long after its cancelled statement did. Either way it takes the tree's `ACCESS EXCLUSIVE` lock for its transaction,
+  at most as long after its cancelled statement did. A build that lost its
+  table lock adds up to two more `sessionCleanupTimeout` waits after the
+  cleanup: the release of the lost lock's session, then the read-back that
+  names what the build left. Either way it takes the tree's `ACCESS EXCLUSIVE` lock for its transaction,
   queued behind the table's readers and holding back new queries for up to
   `lock_timeout`; there is no stop without it, since a stop without it would
   leave the hazard in place.
@@ -522,7 +525,7 @@ ST-7 when a name moved:
   data-fault unwind, no cleanup after a cancel. The error is a
   `*PartitionedIndexLockLostError`: its `Leftovers` name each of the build's
   indexes that is still in place and invalid, read back by identity on a
-  read-only transaction capped at `sessionCleanupTimeout` — the parent's
+  transaction that always rolls back, capped at `sessionCleanupTimeout` — the parent's
   `ON ONLY` index, created or resumed, each unattached sub-partitioned partition's, and the
   failed partition build's own invalid index — each a
   `PartitionedIndexLeftover` whose `Drop` is the statement that removes it

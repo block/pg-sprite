@@ -348,7 +348,7 @@ func partitionedIndexCancelDetail(table string, cancelled *executor.PartitionedI
 
 // partitionedIndexLockLostDetail says what a partitioned index build whose
 // table lock was lost left, for the failed verdict's detail. Without the
-// lock the build drops nothing, so each index it created and left is named
+// lock the build drops nothing, so each index it left is named
 // with the statement that removes it; the code is invariant-violation, and
 // an operator inspects the catalog before rerunning or backing out.
 func partitionedIndexLockLostDetail(table string, lost *executor.PartitionedIndexLockLostError) string {

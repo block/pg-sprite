@@ -1,8 +1,8 @@
 // This file is what a partitioned index build reports when its table lock
 // was lost while it ran or while it cleaned up after a stop. A lost lock
 // voids the exclusion every drop relies on, so the build drops nothing then:
-// not the data-fault unwind, not the cleanup after a cancel. What it created
-// and left therefore stays, and the build names each such index, read back
+// not the data-fault unwind, not the cleanup after a cancel. What it left
+// therefore stays, and the build names each such index, read back
 // from the catalog by identity, with the statement that removes it, as typed
 // fields an orchestrator reads without parsing the error text.
 
@@ -19,8 +19,8 @@ import (
 	"github.com/block/pg-sprite/pkg/dbconn"
 )
 
-// PartitionedIndexLeftover is one index a partitioned index build created
-// and left in place, with the statement that removes it.
+// PartitionedIndexLeftover is one index a partitioned index build left
+// in place, with the statement that removes it.
 type PartitionedIndexLeftover struct {
 	// Schema, Index, and Table name the index and the table it is on, as
 	// the catalog stores them.
@@ -42,7 +42,7 @@ type PartitionedIndexLeftover struct {
 // PartitionedIndexLockLostError is the partitioned index build's error when
 // its table lock was lost. It matches ErrInvariantViolation and
 // dbconn.ErrTableLockLost through Err, so its code is invariant-violation,
-// and it drops nothing: Leftovers names each index the run created that is
+// and it drops nothing: Leftovers names each of the build's indexes that is
 // still in place and invalid, with its DROP statement.
 type PartitionedIndexLockLostError struct {
 	// Err is the lock-loss error: it matches ErrInvariantViolation,
@@ -74,7 +74,7 @@ func (e *PartitionedIndexLockLostError) Error() string {
 		for _, l := range e.Leftovers {
 			drops = append(drops, l.Drop)
 		}
-		fmt.Fprintf(&b, "; without the lock the build dropped nothing, and it leaves the indexes it created: remove them with %s, or run the same statement again to resume",
+		fmt.Fprintf(&b, "; without the lock the build dropped nothing, and it leaves these indexes in place: remove them with %s, or run the same statement again to resume",
 			strings.Join(drops, "; "))
 	}
 	if e.ReadBack != nil {
@@ -88,7 +88,7 @@ func (e *PartitionedIndexLockLostError) Unwrap() error { return e.Err }
 
 // withLockLostLeftovers wraps err, a lost lock's error from
 // runUnderParentLockThen, in a *PartitionedIndexLockLostError naming what
-// this run created and left; stepErr is the body's error. It only reads the
+// the build left; stepErr is the body's error. It only reads the
 // catalog, on a context detached from the caller's and capped at
 // sessionCleanupTimeout, and never changes it. Any other error is returned
 // as it is.
