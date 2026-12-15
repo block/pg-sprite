@@ -197,6 +197,34 @@ func TestExecuteRowSecurityForceOnlyPlansTheSetting(t *testing.T) {
 	assert.Empty(t, f.preview(t, forced).Statements)
 }
 
+// A comment added to "Read notes" and nothing else plans the bare COMMENT ON
+// POLICY: the policy keeps its catalog row, and the convergence check
+// accepts the result. Taking the comment out again plans IS NULL.
+func TestExecuteRowSecurityCommentOnlyKeepsThePolicy(t *testing.T) {
+	f := supabaseNotesFixture(t)
+	before := f.policyOIDs(t)
+	commented := f.live() + `
+ COMMENT ON POLICY "Read notes" ON notes IS 'signed-in users read every note';`
+
+	plan := f.preview(t, commented)
+	assert.Equal(t, []string{`COMMENT ON POLICY "Read notes" ON ` + f.target() + ` IS E'signed-in users read every note'`}, plan.Statements)
+	report, err := applyRLS(t, f.pool, f.schema, commented)
+	require.NoError(t, err)
+	assert.Equal(t, plan.Statements, report.Statements)
+	assert.Equal(t, before, f.policyOIDs(t))
+	actual, err := schemadiff.Introspect(t.Context(), f.pool, f.schema, "notes")
+	require.NoError(t, err)
+	require.NotNil(t, actual.RowSecurity.Policies[2].Comment)
+	assert.Equal(t, "signed-in users read every note", *actual.RowSecurity.Policies[2].Comment)
+
+	uncommented := f.preview(t, f.live())
+	assert.Equal(t, []string{`COMMENT ON POLICY "Read notes" ON ` + f.target() + ` IS NULL`}, uncommented.Statements)
+	_, err = applyRLS(t, f.pool, f.schema, f.live())
+	require.NoError(t, err)
+	assert.Equal(t, before, f.policyOIDs(t))
+	assert.Empty(t, f.preview(t, f.live()).Statements)
+}
+
 // The reviewed plan leaves "Update own notes" alone. Once another session
 // edits that policy, the plan under the lock replaces it too, so the run
 // refuses the review instead of running SQL nobody read.

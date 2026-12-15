@@ -178,13 +178,24 @@ func renderPolicy(b *strings.Builder, target string, p Policy) error {
 	}
 	b.WriteString(";\n")
 	if p.Comment != nil {
-		// E-string quoting preserves both quotes and backslashes regardless of
-		// standard_conforming_strings. Names use identifier quoting above.
-		comment := strings.ReplaceAll(*p.Comment, `\`, `\\`)
-		comment = strings.ReplaceAll(comment, "'", "''")
-		fmt.Fprintf(b, "COMMENT ON POLICY %s ON %s IS E'%s';\n", name, target, comment)
+		renderPolicyComment(b, target, p)
 	}
 	return nil
+}
+
+// renderPolicyComment renders the COMMENT ON POLICY that sets p's comment,
+// or removes it with IS NULL when p has none.
+func renderPolicyComment(b *strings.Builder, target string, p Policy) {
+	name := pgx.Identifier{p.Name}.Sanitize()
+	if p.Comment == nil {
+		fmt.Fprintf(b, "COMMENT ON POLICY %s ON %s IS NULL;\n", name, target)
+		return
+	}
+	// E-string quoting preserves both quotes and backslashes regardless of
+	// standard_conforming_strings. Names use identifier quoting.
+	comment := strings.ReplaceAll(*p.Comment, `\`, `\\`)
+	comment = strings.ReplaceAll(comment, "'", "''")
+	fmt.Fprintf(b, "COMMENT ON POLICY %s ON %s IS E'%s';\n", name, target, comment)
 }
 
 // ErrOnlyTableDiffers marks the error DiffWithRowSecurity returns when the
@@ -233,6 +244,12 @@ func rowSecurityEqual(a, b RowSecurity) bool {
 }
 
 func policyEqual(a, b Policy) bool {
+	return policyDefinitionEqual(a, b) && optionalTextEqual(a.Comment, b.Comment)
+}
+
+// policyDefinitionEqual compares everything of two policies but their
+// comments: the name and what the policy grants.
+func policyDefinitionEqual(a, b Policy) bool {
 	if a.Name != b.Name || a.Command != b.Command {
 		return false
 	}
@@ -245,10 +262,7 @@ func policyEqual(a, b Policy) bool {
 	if !optionalTextEqual(a.Using, b.Using) {
 		return false
 	}
-	if !optionalTextEqual(a.WithCheck, b.WithCheck) {
-		return false
-	}
-	return optionalTextEqual(a.Comment, b.Comment)
+	return optionalTextEqual(a.WithCheck, b.WithCheck)
 }
 
 func optionalTextEqual(a, b *string) bool {

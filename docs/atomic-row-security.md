@@ -58,8 +58,10 @@ Changing an RLS definition can widen access even when no data is deleted.
    FORCE/NO FORCE only where the setting changes, then create each new or changed policy
    with its comment. A policy matches when its name, command, permissive or restrictive
    mode, roles, `USING`, `WITH CHECK`, and comment all match, so a policy the file keeps
-   as it is keeps its catalog row. A renamed policy is a drop and a create, and every drop
-   runs before any create because a policy name is unique per table.
+   as it is keeps its catalog row. A policy whose comment alone differs keeps its row
+   too: the plan sets the comment with `COMMENT ON POLICY`, or removes it with `IS NULL`.
+   A renamed policy is a drop and a create, and every drop runs before any create because
+   a policy name is unique per table.
    Live SQL is rendered from the inspected desired catalog, not replayed from the input.
 5. Read back the complete definition. Commit only if it matches the desired model.
 
