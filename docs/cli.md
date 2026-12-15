@@ -532,9 +532,12 @@ holds the table through the cutover stops the run
 attempts, 20s by default; `--cutover-attempts 2 --lock-timeout 1s` gives way
 after 2.5s, and the largest budget allowed, 10 attempts with `--lock-timeout`
 just under 15s, waits about 172s, with a `--block-writes` run's writes blocked
-throughout ([cutover](copy-and-swap.md#cutover)). Every other step of the
+throughout ([cutover](copy-and-swap.md#cutover)). A cutover whose lock
+requests time out behind a session it does not wait for, such as a `VACUUM`,
+stops with the same code and `attempts`. Every other step of the
 run that locks the table, the drop of the old table included, gives way after
-`--lock-timeout` too ([lock budget](copy-and-swap.md#lock-budget)).
+`--lock-timeout` too, with the same code and no `attempts`
+([lock budget](copy-and-swap.md#lock-budget)).
 Choosing between live and offline, what a run needs, and how to stop one are
 in [copy-and-swap.md](copy-and-swap.md).
 

@@ -1,13 +1,22 @@
 package migrate
 
 import (
+	"context"
+	"errors"
+	"fmt"
 	"log/slog"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/block/pg-sprite/pkg/copier"
+	"github.com/block/pg-sprite/pkg/decode"
+	"github.com/block/pg-sprite/pkg/executor"
+	"github.com/block/pg-sprite/pkg/schemachange"
+	"github.com/block/pg-sprite/pkg/verdict"
 )
 
 // The run's lock timeout reaches every step that locks the table, its
@@ -54,4 +63,74 @@ func TestCopySwapCopierLockTimeoutKeepsTheCopyChunks(t *testing.T) {
 	assert.Equal(t, time.Second, got.Checksum.LockTimeout)
 	assert.Equal(t, time.Second, got.Applier.LockTimeout)
 	assert.Equal(t, time.Second, got.Cutover.LockTimeout)
+}
+
+// A copy-and-swap step whose lock request waits out lock_timeout returns
+// the server's error (SQLSTATE 55P03) as it stands, where a native step
+// types the same wait as an *executor.BudgetError on the lock. The verdict
+// gives both the lock budget's code, budget-lock-exceeded, so a host routes
+// a run that gave way on its lock budget as it routes a native step that
+// did; the run keeps its row and hold for a resume either way.
+func TestCopySwapRunVerdictForALockTimeout(t *testing.T) {
+	st := parseCopySwapStatement(t)
+
+	// The swap's attempts can also run out on the server's own refusals. A
+	// last attempt whose lock request waited out lock_timeout spent the
+	// lock budget, as a reader outlasting the wait does.
+	t.Run("a cutover whose last attempt waited out its lock timeout spent the lock budget", func(t *testing.T) {
+		exhausted := &schemachange.LockRetriesExhaustedError{Schema: "billing", Table: "orders", Attempts: 3,
+			Last: &pgconn.PgError{Code: "55P03", Message: "canceling statement due to lock timeout"}}
+		v, err := copySwapRunVerdict(st, holdFence, fmt.Errorf("run billing.orders: %w: %w", schemachange.ErrCutoverRolledBack, exhausted))
+		require.Error(t, err)
+		assert.Equal(t, string(executor.CodeBudgetLockExceeded), v.Code)
+		assert.Equal(t, 3, v.Attempts)
+		assert.True(t, v.WritesBlocked, "the fence stands for the resume")
+		assert.Contains(t, v.Detail, "resumes from the row")
+	})
+
+	// A last attempt the server picked as a deadlock victim (40P01) did not
+	// wait out a budget: a native step reports a deadlock as
+	// execution-failed, and so does the cutover, still saying how many
+	// attempts ran.
+	t.Run("a cutover whose last attempt was a deadlock victim is an execution failure", func(t *testing.T) {
+		exhausted := &schemachange.LockRetriesExhaustedError{Schema: "billing", Table: "orders", Attempts: 3,
+			Last: &pgconn.PgError{Code: "40P01", Message: "deadlock detected"}}
+		v, err := copySwapRunVerdict(st, holdFence, fmt.Errorf("run billing.orders: %w: %w", schemachange.ErrCutoverRolledBack, exhausted))
+		require.Error(t, err)
+		assert.Equal(t, string(executor.CodeExecutionFailed), v.Code)
+		assert.Equal(t, 3, v.Attempts)
+	})
+
+	// A step outside the cutover — here a copy chunk — that waited out the
+	// run's lock_timeout spent the same budget, with no cutover attempts to
+	// report.
+	t.Run("a step outside the cutover that waited out its lock timeout spent the lock budget", func(t *testing.T) {
+		lockTimeout := &pgconn.PgError{Code: "55P03", Message: "canceling statement due to lock timeout"}
+		runErr := fmt.Errorf("run billing.orders: copy chunk 4: %w", lockTimeout)
+		v, err := copySwapRunVerdict(st, holdFence, runErr)
+		require.ErrorIs(t, err, runErr)
+		assert.Equal(t, verdict.OutcomeFailed, v.Outcome)
+		assert.Equal(t, string(executor.CodeBudgetLockExceeded), v.Code)
+		assert.Zero(t, v.Attempts, "no cutover attempt ran")
+		assert.True(t, v.WritesBlocked, "the fence stands for the resume")
+		assert.Contains(t, v.Detail, "resumes from the row")
+	})
+
+	// A statement timeout is not the lock budget: it keeps the fallback.
+	t.Run("a step that ran past its statement timeout is an execution failure", func(t *testing.T) {
+		timeout := &pgconn.PgError{Code: "57014", Message: "canceling statement due to statement timeout"}
+		assert.Equal(t, executor.CodeExecutionFailed, copySwapFailureCode(fmt.Errorf("run billing.orders: copy chunk 4: %w", timeout)))
+	})
+
+	// The lock timeout ranks below every code that outranks the fallback: a
+	// cancellation, a breach, or a slot lag stop beside it keeps its own
+	// code.
+	t.Run("a lock timeout beside an outranking stop keeps that stop's code", func(t *testing.T) {
+		lockTimeout := &pgconn.PgError{Code: "55P03"}
+		lag := &decode.SlotLagExceededError{Slot: "pgsprite_x", Cause: decode.SlotLagStreamBehind,
+			Retained: 2 << 30, Unconfirmed: 2 << 30, Ceiling: 1 << 30}
+		assert.Equal(t, executor.CodeCancelledByCaller, copySwapFailureCode(errors.Join(lockTimeout, context.Canceled)))
+		assert.Equal(t, executor.CodeSlotLagExceeded, copySwapFailureCode(errors.Join(lockTimeout, lag)))
+		assert.Equal(t, executor.CodeInvariantViolation, copySwapFailureCode(errors.Join(lockTimeout, schemachange.ErrInvariantViolation)))
+	})
 }
