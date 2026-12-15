@@ -84,9 +84,10 @@ type attachKey struct {
 	// which a hash bound's satisfies_hash_partition names it by.
 	parentLiteral string
 	// parentConstraint is the parent's own partition constraint when the
-	// parent is itself a partition, as pg_get_partition_constraintdef prints
-	// it: the AND of its bound and every ancestor's. It is empty for a root,
-	// and for a DEFAULT partition with no sibling to exclude.
+	// parent is itself a partition, rendered as a bound proof is
+	// (readParentConstraint): the AND of its bound and every ancestor's. It
+	// is empty for a root, and for a DEFAULT partition of a root with no
+	// sibling to exclude.
 	parentConstraint string
 	columns          []attachKeyColumn
 }
