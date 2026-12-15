@@ -269,6 +269,22 @@ func recoverAbandonedIndex(ctx context.Context, pool *pgxpool.Pool, sql string, 
 	return rep, err
 }
 
+// rollbackBounded rolls tx back on a context detached from ctx's
+// cancellation, so a stopped recovery still reaches the server, and capped
+// at sessionCleanupTimeout, so a rollback whose round trip stalls on a live
+// session cannot hold the recovery past its stop. A rollback that fails,
+// the cap running out included, makes pgx close the connection, and the
+// pool destroys a closed connection on release rather than reuse it in an
+// unknown transaction state.
+//
+// INV: LK-2 — the rollback after a stop is bounded like every other
+// cleanup statement.
+func rollbackBounded(ctx context.Context, tx pgx.Tx) error {
+	rollbackCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), sessionCleanupTimeout)
+	defer cancel()
+	return tx.Rollback(rollbackCtx)
+}
+
 // quarantineAbandonedIndex proves the observed invalid index abandoned and
 // renames it to its quarantine name, in one transaction under a bounded
 // SHARE UPDATE EXCLUSIVE lock on the target table. The proof and the
@@ -297,9 +313,10 @@ func quarantineAbandonedIndex(ctx context.Context, conn *pgxpool.Conn, target in
 	defer func() {
 		// Redundant safety closer: after a successful Commit this returns
 		// the guaranteed ErrTxClosed; on a failure path a rollback error
-		// only means the connection died, and the server aborts the
-		// transaction with its session either way.
-		_ = tx.Rollback(context.WithoutCancel(ctx))
+		// means the connection died or the bounded rollback ran out, and
+		// either way the connection is closed and the server aborts the
+		// transaction with its session.
+		_ = rollbackBounded(ctx, tx)
 	}()
 
 	// INV: LK-2 — the proof lock is bounded inside its own transaction
