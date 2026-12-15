@@ -1251,7 +1251,10 @@ which a host reads with `errors.As` rather than parsing the error text.
 failed verdict, so `errors.As` finds it from either. `Schema` and `Table` name the table the
 `CHECK` is on, `Constraint` its exact name, and `Kind` which proof it is
 (`AttachProofViolationBound`, `AttachProofViolationDefault`, `AttachProofViolationParent`, or
-`AttachProofViolationNotNull`). A host that meets a `Kind` it does not know treats it as rows to
+`AttachProofViolationNotNull`). Under a parent that is itself a partition the bound proof also
+carries the parent's own partition constraint, and `ParentIsPartition` is set: the rows may lie
+inside the bound and outside that constraint, under another partition of an ancestor, so a host
+names both. A host that meets a `Kind` it does not know treats it as rows to
 fix on the table and `CHECK` the error names. For the `DEFAULT` partition's proof, `DropErr` is
 the failure of the step's own drop of the `CHECK`; the run tries the drop once more before it
 returns, and the returned error says whether that drop removed it. The outcome code is

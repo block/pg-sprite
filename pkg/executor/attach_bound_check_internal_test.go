@@ -146,6 +146,25 @@ func TestAttachBoundCheckList(t *testing.T) {
 	assert.Equal(t, `NOT ("region" IS NULL)`, exclusion)
 }
 
+// Under a parent that is itself a partition, the table's proof is the
+// parent's own constraint ANDed with the bound's, and the DEFAULT
+// partition's exclusion is the NOT of the bound alone.
+func TestAttachBoundCheckCarriesTheParentsOwnConstraint(t *testing.T) {
+	key := attachKey{
+		strategy:         statement.PartitionByList,
+		parentConstraint: `((day IS NOT NULL) AND (day >= '2027-01-01'::date) AND (day < '2028-01-01'::date))`,
+		columns:          []attachKeyColumn{btreeColumn(`"region"`, "text")},
+	}
+	check, exclusion, err := attachBoundCheck(key, attachBound{
+		strategy: statement.PartitionByList,
+		list:     []boundValue{value(`CAST('eu' AS text)`)},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, `(((day IS NOT NULL) AND (day >= '2027-01-01'::date) AND (day < '2028-01-01'::date)))`+
+		` AND "region" IS NOT NULL AND "region" OPERATOR("pg_catalog".=) ANY (ARRAY[CAST('eu' AS text)])`, check)
+	assert.Equal(t, `NOT ("region" OPERATOR("pg_catalog".=) ANY (ARRAY[CAST('eu' AS text)]))`, exclusion)
+}
+
 // A key with an explicit COLLATE "C" compares under it: each comparison
 // writes the key as the server's partition constraint relabels it, under
 // the collation, and the IS NOT NULL term, which takes none, stays on the
