@@ -1616,6 +1616,12 @@ and PostgreSQL `lock_timeout`). Contract points for the PostgreSQL adapter:
   `RunDesired` rejects it ([below](#rundesired-takes-no-acknowledgement)); a declarative
   drop the operator approves runs through `DesiredRequest.AllowDestructive`, which needs the
   fingerprint of the plan the operator reviewed ([below](#reviewed-desired-drop)).
+- **A restart acknowledgement on a statement that does not route to copy-and-swap is never
+  retried as is.** It names the statement's table, so it is not a wrong-table acknowledgement,
+  but there is nothing to start over: `Run`, and the dry run's
+  `migrate.CheckCopySwapAcknowledgements`, return an error wrapping
+  `migrate.ErrRestartRouteMismatch` with a zero verdict and nothing executed. Branch on it with
+  `errors.Is`; drop the acknowledgement, or submit a statement copy-and-swap executes.
 - **A wrong-table acknowledgement is never retried as is.** Each acknowledgement `Run`
   takes must name a schema-qualified table — the resolved target, or for `AcceptBlocking` the
   table the statement locks — and one that names any other table is
