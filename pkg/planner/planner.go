@@ -359,14 +359,15 @@ const (
 	// again resumes from it.
 	ExecutionOnlineAttach Execution = "online-attach"
 	// ExecutionOnlineCreatePartition: the one step is a CREATE TABLE ...
-	// PARTITION OF ... FOR VALUES, and it runs as the online create of a
-	// partition, not as the statement: the table is created standalone with
-	// the parent's columns, which does not lock the parent against reads or
-	// writes, and then attached by the online attach (ExecutionOnlineAttach)
-	// with the statement's own bound. The statement must not be run as
-	// written, which would take ACCESS EXCLUSIVE on the parent. A failed or
-	// interrupted run leaves the table and what the attach finished on it;
-	// running the same statement again resumes from it.
+	// PARTITION OF ... FOR VALUES or ... DEFAULT, and it runs as the online
+	// create of a partition, not as the statement: the table is created
+	// standalone with the parent's columns, which does not lock the parent
+	// against reads or writes, and then attached by the online attach
+	// (ExecutionOnlineAttach) with the statement's own bound. The statement
+	// must not be run as written, which would take ACCESS EXCLUSIVE on the
+	// parent. A failed or interrupted run leaves the table and what the
+	// attach finished on it; running the same statement again resumes from
+	// it.
 	ExecutionOnlineCreatePartition Execution = "online-create-partition"
 )
 

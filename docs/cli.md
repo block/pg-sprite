@@ -394,7 +394,10 @@ cannot apply here. The other acknowledgements work the same way:
   attach. A plain stop takes the `CHECK` off again; a run killed without that
   chance (SIGKILL, a lost host) leaves it, and the window, until the same
   statement is run again. Name the partitioned table, not the partition being
-  attached or created. With `--dry-run`, the dry run plans the attach as the accepted run
+  attached or created. A `DEFAULT` bound (`ATTACH PARTITION ... DEFAULT`, or
+  `CREATE TABLE ... PARTITION OF ... DEFAULT`) opens no window, so the flag
+  changes nothing for it: it is still checked against the table and recorded in
+  the audit log. With `--dry-run`, the dry run plans the attach as the accepted run
   takes it: the text plan warns of the window
   (`warning[default-write-window]`), and the JSON plan's statement carries
   `accepts_default_write_window: true`, both only when the table has a
