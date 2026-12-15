@@ -1,6 +1,7 @@
 package preflight_test
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"strconv"
@@ -389,6 +390,82 @@ func TestCheckCopySwapShapeNamesAnInheritanceChildOnce(t *testing.T) {
 	require.ErrorAs(t, err, &shapeErr)
 	require.Len(t, shapeErr.Causes, 1, "the child is named by the tree cause only: %v", shapeErr.Causes)
 	assert.Equal(t, preflight.CopySwapCausePartitioned, shapeErr.Causes[0].Cause)
+}
+
+// A partition tree's root is refused as partitioned and, beside that, for
+// each partition the tree copy-and-swap could never rebuild: a foreign
+// table, whose rows live on another server, and a partition in another
+// schema, at any depth. A sub-partitioned partition in the tree is refused
+// as a partition, naming the root to make the change on, and not for the
+// partitions under it. The tree has no primary key, since PostgreSQL
+// refuses a foreign partition under a parent with a unique index. The
+// wrapper has no handler: defining the foreign table needs none, and
+// nothing here reads through it.
+func TestCheckCopySwapShapeNamesTheTreeCausesFromTheRoot(t *testing.T) {
+	f := newCopySwapShapeFixture(t)
+	archive := testutil.NewSchema(t, f.pool)
+	wrapper := f.schema + "_fdw"
+	_, err := f.pool.Exec(t.Context(), fmt.Sprintf(`CREATE FOREIGN DATA WRAPPER %[1]s; CREATE SERVER %[1]s FOREIGN DATA WRAPPER %[1]s`, wrapper))
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_, err := f.pool.Exec(context.WithoutCancel(t.Context()), "DROP FOREIGN DATA WRAPPER IF EXISTS "+wrapper+" CASCADE")
+		if err != nil {
+			t.Logf("drop foreign data wrapper %s: %v", wrapper, err)
+		}
+	})
+
+	f.exec(t, `
+		CREATE TABLE %s.events (
+			id bigint NOT NULL,
+			region text NOT NULL
+		) PARTITION BY RANGE (id)`)
+	f.exec(t, `CREATE TABLE %s.events_recent PARTITION OF %[1]s.events FOR VALUES FROM (1000) TO (2000)`)
+	f.exec(t, `
+		CREATE TABLE %s.events_old PARTITION OF %[1]s.events
+			FOR VALUES FROM (0) TO (1000)
+			PARTITION BY LIST (region)`)
+	_, err = f.pool.Exec(t.Context(), fmt.Sprintf(`
+		CREATE TABLE %s.events_old_eu PARTITION OF %s.events_old
+			FOR VALUES IN ('eu')`, archive, f.schema))
+	require.NoError(t, err)
+	_, err = f.pool.Exec(t.Context(), fmt.Sprintf(`
+		CREATE FOREIGN TABLE %s.events_old_us PARTITION OF %s.events_old
+			FOR VALUES IN ('us')
+			SERVER %s`, f.schema, f.schema, wrapper))
+	require.NoError(t, err)
+
+	_, err = f.check(t, "events")
+	var shapeErr *preflight.UnsupportedCopySwapShapeError
+	require.ErrorAs(t, err, &shapeErr)
+	assert.Equal(t, preflight.CopySwapCausePartitioned, shapeErr.Cause, "the tree cause stays the primary one")
+	treeCauses := map[preflight.CopySwapRefusalCause]string{}
+	for _, c := range shapeErr.Causes {
+		treeCauses[c.Cause] = c.Detail
+	}
+	assert.Equal(t, "1 partition is a foreign table: "+f.schema+".events_old_us",
+		treeCauses[preflight.CopySwapCausePartitionForeign], "found two levels down")
+	assert.Equal(t, "1 partition is in another schema than the table's own: "+archive+".events_old_eu",
+		treeCauses[preflight.CopySwapCausePartitionSchema], "found two levels down")
+	assert.NotContains(t, treeCauses, preflight.CopySwapCausePartitionTarget, "the root is not a partition")
+
+	_, err = f.check(t, "events_old")
+	require.ErrorAs(t, err, &shapeErr)
+	assert.Equal(t, preflight.CopySwapCausePartitioned, shapeErr.Cause)
+	var causes []preflight.CopySwapRefusalCause
+	for _, c := range shapeErr.Causes {
+		causes = append(causes, c.Cause)
+	}
+	assert.Equal(t, []preflight.CopySwapRefusalCause{
+		preflight.CopySwapCausePartitioned,
+		preflight.CopySwapCausePartitionTarget,
+		preflight.CopySwapCausePKUnsupported,
+	}, causes, "a partition is judged as one, and its missing key as any table's")
+	assert.Equal(t, "the table is a partition of the tree rooted at "+f.schema+".events", shapeErr.Causes[1].Detail)
+
+	// The dry run's proof-free check reads the same facts.
+	err = preflight.CheckCopySwapPartitioning(t.Context(), f.pool, f.schema, "events")
+	require.ErrorAs(t, err, &shapeErr)
+	assert.Contains(t, shapeErr.Error(), string(preflight.CopySwapCausePartitionForeign))
 }
 
 // A foreign key from a table to itself is one foreign key: it is named once,

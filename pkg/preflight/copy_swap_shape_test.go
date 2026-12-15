@@ -30,9 +30,21 @@ func supportedCopySwapShape() copySwapShapeFacts {
 // copy_swap_environment_test.go and only accounted for here.
 func TestRefuseCopySwapShapeRaisesEveryEnumeratedCause(t *testing.T) {
 	raisedBy := map[CopySwapRefusalCause]func(f *copySwapShapeFacts){
-		CopySwapCauseUnlogged:           func(f *copySwapShapeFacts) { f.relpersistence = "u" },
-		CopySwapCauseForceRLS:           func(f *copySwapShapeFacts) { f.forceRLS = true },
-		CopySwapCausePartitioned:        func(f *copySwapShapeFacts) { f.relkind = "p" },
+		CopySwapCauseUnlogged:    func(f *copySwapShapeFacts) { f.relpersistence = "u" },
+		CopySwapCauseForceRLS:    func(f *copySwapShapeFacts) { f.forceRLS = true },
+		CopySwapCausePartitioned: func(f *copySwapShapeFacts) { f.relkind = "p" },
+		CopySwapCausePartitionTarget: func(f *copySwapShapeFacts) {
+			f.isPartition = true
+			f.partitionRoot = "public.events"
+		},
+		CopySwapCausePartitionForeign: func(f *copySwapShapeFacts) {
+			f.relkind = "p"
+			f.foreignPartitions = []string{"public.events_archive"}
+		},
+		CopySwapCausePartitionSchema: func(f *copySwapShapeFacts) {
+			f.relkind = "p"
+			f.otherSchemaPartitions = []string{"archive.events_2025"}
+		},
 		CopySwapCausePKUnsupported:      func(f *copySwapShapeFacts) { f.pkType = "uuid" },
 		CopySwapCauseReplicaIdentity:    func(f *copySwapShapeFacts) { f.replicaIdentity = "n" },
 		CopySwapCauseForeignKeys:        func(f *copySwapShapeFacts) { f.foreignKeysIn = []string{"lines_order_fk on public.lines"} },
@@ -56,11 +68,17 @@ func TestRefuseCopySwapShapeRaisesEveryEnumeratedCause(t *testing.T) {
 		require.True(t, ok, "cause %s has no fact that raises it", cause)
 		facts := supportedCopySwapShape()
 		flip(&facts)
+		// A tree's own causes need a tree, so each comes beside the
+		// partitioned cause every tree member has.
+		want := []CopySwapRefusalCause{cause}
+		if cause != CopySwapCausePartitioned && facts.inPartitionOrInheritanceTree() {
+			want = []CopySwapRefusalCause{CopySwapCausePartitioned, cause}
+		}
 		got := refuseCopySwapShape(facts)
-		require.Len(t, got, 1, "cause %s", cause)
-		assert.Equal(t, cause, got[0].Cause)
-		assert.NotEmpty(t, got[0].Detail)
-		assert.NotEmpty(t, got[0].NextStep)
+		require.Equal(t, want, causesOf(facts), "cause %s", cause)
+		last := got[len(got)-1]
+		assert.NotEmpty(t, last.Detail)
+		assert.NotEmpty(t, last.NextStep)
 	}
 	assert.Len(t, raisedBy, len(CopySwapRefusalCauses())-len(environmentCauseRaisedBy),
 		"every case here must be an enumerated cause that is not an environment cause")
@@ -256,6 +274,9 @@ func TestEveryCopySwapRefusalCauseNamesItsClass(t *testing.T) {
 		CopySwapCauseForeignKeys:                refusal.ClassCapabilityBoundary,
 		CopySwapCauseTriggers:                   refusal.ClassCapabilityBoundary,
 		CopySwapCausePartitioned:                refusal.ClassCapabilityBoundary,
+		CopySwapCausePartitionTarget:            refusal.ClassByDesign,
+		CopySwapCausePartitionForeign:           refusal.ClassByDesign,
+		CopySwapCausePartitionSchema:            refusal.ClassCapabilityBoundary,
 		CopySwapCauseUnlogged:                   refusal.ClassCapabilityBoundary,
 		CopySwapCauseForceRLS:                   refusal.ClassCapabilityBoundary,
 		CopySwapCauseDependentViews:             refusal.ClassCapabilityBoundary,

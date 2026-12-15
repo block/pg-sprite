@@ -38,6 +38,9 @@ func refuseCopySwapShape(f copySwapShapeFacts) []CopySwapShapeCause {
 		refuseUnlogged,
 		refuseForceRLS,
 		refusePartitioned,
+		refusePartitionTarget,
+		refuseForeignPartitions,
+		refuseOtherSchemaPartitions,
 		refusePrimaryKey,
 		refuseForeignKeys,
 		refuseTriggers,
@@ -93,6 +96,55 @@ func refusePartitioned(f copySwapShapeFacts) (CopySwapShapeCause, bool) {
 		Cause:    CopySwapCausePartitioned,
 		Detail:   "the table is " + shape,
 		NextStep: "copy-and-swap doesn't carry a table that is " + shape + " yet; " + anotherWay,
+	}, true
+}
+
+// refusePartitionTarget refuses a partition, sub-partitioned or not, named
+// as the target, naming the root to run the change on instead.
+func refusePartitionTarget(f copySwapShapeFacts) (CopySwapShapeCause, bool) {
+	if !f.isPartition {
+		return CopySwapShapeCause{}, false
+	}
+	return CopySwapShapeCause{
+		Cause:    CopySwapCausePartitionTarget,
+		Detail:   "the table is a partition of the tree rooted at " + f.partitionRoot,
+		NextStep: "copy-and-swap rebuilds a partition tree from its root; make the change on " + f.partitionRoot + ", which carries it to every partition",
+	}, true
+}
+
+// refuseForeignPartitions and refuseOtherSchemaPartitions judge a tree
+// from its root only: a partition named as the target is refused as one,
+// and its own subtree is read again when the change names the root.
+func refuseForeignPartitions(f copySwapShapeFacts) (CopySwapShapeCause, bool) {
+	if f.isPartition {
+		return CopySwapShapeCause{}, false
+	}
+	n := len(f.foreignPartitions)
+	if n == 0 {
+		return CopySwapShapeCause{}, false
+	}
+	return CopySwapShapeCause{
+		Cause: CopySwapCausePartitionForeign,
+		Detail: fmt.Sprintf("%s: %s",
+			counted(n, "partition is a foreign table", "partitions are foreign tables"), strings.Join(f.foreignPartitions, ", ")),
+		NextStep: fmt.Sprintf("copy-and-swap can't copy a foreign table's rows, which live on another server, so it won't rebuild a tree that has %s; %s",
+			pick(n, "one", "them"), anotherWay),
+	}, true
+}
+
+func refuseOtherSchemaPartitions(f copySwapShapeFacts) (CopySwapShapeCause, bool) {
+	if f.isPartition {
+		return CopySwapShapeCause{}, false
+	}
+	n := len(f.otherSchemaPartitions)
+	if n == 0 {
+		return CopySwapShapeCause{}, false
+	}
+	return CopySwapShapeCause{
+		Cause: CopySwapCausePartitionSchema,
+		Detail: fmt.Sprintf("%s in another schema than the table's own: %s",
+			counted(n, "partition is", "partitions are"), strings.Join(f.otherSchemaPartitions, ", ")),
+		NextStep: "copy-and-swap builds a tree's shadow in the table's own schema and doesn't place partitions in other schemas yet; " + anotherWay,
 	}, true
 }
 
