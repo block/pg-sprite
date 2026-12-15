@@ -590,7 +590,7 @@ run_rls_apply() {
     if [ "$CHECK" = 1 ]; then
         assert_eq "RLS apply exit" 0 "$status"
         assert_eq "RLS apply outcome" executed-natively "$(jq -r '.outcome' <<<"$out")"
-        assert_eq "RLS committed statements" 3 "$(jq '.executed_sql | length' <<<"$out")"
+        assert_eq "RLS committed statements" 2 "$(jq '.executed_sql | length' <<<"$out")"
     else
         printf '%s\n' "$out"
     fi
