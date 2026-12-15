@@ -20,11 +20,12 @@ import (
 
 // readAttachKey reads the partition key of the partitioned table with the
 // given OID: its strategy, and for each key column the key as SQL, its type,
-// and its operator class's comparison operators. A key column with an
-// explicit COLLATE or a non-default operator class, a nondeterministic
-// collation, or a composite type or a domain over one, or an expression
-// whose operator class takes a pseudo-type, is refused, and so is a parent
-// that is itself a partition.
+// its operator class's comparison operators, and the collation it compares
+// under when the key names one. A key column with a nondeterministic
+// collation, or a composite type or a domain over one, and a key
+// expression with an explicit COLLATE or operator class, or whose operator
+// class takes a pseudo-type, are refused, and so is a parent that is
+// itself a partition.
 func readAttachKey(ctx context.Context, q querier, parentOID uint32) (attachKey, error) {
 	var partstrat, keydef, parentLiteral string
 	var parentIsPartition bool
@@ -86,7 +87,9 @@ func catalogStrategy(partstrat string) statement.PartitionStrategy {
 // pseudo-type, composite, or collatable, whether the key's collation is
 // nondeterministic, whether the key may be relabeled to its operator
 // class's input type (always for an expression, which has no attribute
-// type), and the operator class's family and input type.
+// type), the operator class's family and input type, the schema and name of
+// the key's collation, and the input type as format_type prints it with no
+// length modifier.
 const attachKeyColumnsSQL = `SELECT k.attnum::pg_catalog.int4,
 		       COALESCE(a.attname::pg_catalog.text, ''),
 		       t.oid,
@@ -98,7 +101,10 @@ const attachKeyColumnsSQL = `SELECT k.attnum::pg_catalog.int4,
 		       COALESCE(NOT coll.collisdeterministic, false),
 		       a.atttypid IS DISTINCT FROM opc.opcintype,
 		       opc.opcfamily,
-		       opc.opcintype
+		       opc.opcintype,
+		       COALESCE(cn.nspname::pg_catalog.text, ''),
+		       COALESCE(coll.collname::pg_catalog.text, ''),
+		       pg_catalog.format_type(opc.opcintype, -1)
 		  FROM pg_catalog.pg_partitioned_table pt
 		 CROSS JOIN LATERAL ROWS FROM (
 		         pg_catalog.unnest(pt.partattrs::pg_catalog.int2[]),
@@ -106,6 +112,7 @@ const attachKeyColumnsSQL = `SELECT k.attnum::pg_catalog.int4,
 		         pg_catalog.unnest(pt.partcollation::pg_catalog.oid[])) WITH ORDINALITY AS k(attnum, opclass, collid, n)
 		  JOIN pg_catalog.pg_opclass opc ON opc.oid OPERATOR(pg_catalog.=) k.opclass
 		  LEFT JOIN pg_catalog.pg_collation coll ON coll.oid OPERATOR(pg_catalog.=) k.collid
+		  LEFT JOIN pg_catalog.pg_namespace cn ON cn.oid OPERATOR(pg_catalog.=) coll.collnamespace
 		  LEFT JOIN pg_catalog.pg_attribute a ON a.attrelid OPERATOR(pg_catalog.=) pt.partrelid
 		        AND a.attnum OPERATOR(pg_catalog.=) k.attnum
 		  JOIN pg_catalog.pg_type t ON t.oid OPERATOR(pg_catalog.=) COALESCE(a.atttypid, opc.opcintype)
@@ -128,6 +135,13 @@ type attachKeyColumnRow struct {
 	relabeled        bool
 	opfamily         uint32
 	opcintype        uint32
+	// collationSchema and collation name the key's collation, both empty
+	// for a key of a type with none.
+	collationSchema string
+	collation       string
+	// opcintypeSQL is the operator class's input type, as format_type
+	// prints it with no length modifier.
+	opcintypeSQL string
 }
 
 func readAttachKeyColumns(ctx context.Context, q querier, parentOID uint32, strategy statement.PartitionStrategy, elems []statement.PartitionKeyElem) ([]attachKeyColumn, error) {
@@ -137,7 +151,7 @@ func readAttachKeyColumns(ctx context.Context, q querier, parentOID uint32, stra
 	}
 	collected, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (attachKeyColumnRow, error) {
 		var c attachKeyColumnRow
-		err := r.Scan(&c.attnum, &c.name, &c.typeOID, &c.typeSQL, &c.domain, &c.pseudo, &c.composite, &c.collatable, &c.nondeterministic, &c.relabeled, &c.opfamily, &c.opcintype)
+		err := r.Scan(&c.attnum, &c.name, &c.typeOID, &c.typeSQL, &c.domain, &c.pseudo, &c.composite, &c.collatable, &c.nondeterministic, &c.relabeled, &c.opfamily, &c.opcintype, &c.collationSchema, &c.collation, &c.opcintypeSQL)
 		return c, err
 	})
 	if err != nil {
@@ -174,8 +188,12 @@ func readAttachKeyColumns(ctx context.Context, q querier, parentOID uint32, stra
 
 // attachKeyColumnFrom pairs a catalog key column with its printed element.
 func attachKeyColumnFrom(row attachKeyColumnRow, elem statement.PartitionKeyElem) (attachKeyColumn, error) {
-	if elem.Collated || elem.OpClass {
-		return attachKeyColumn{}, fmt.Errorf("%w: the key has an explicit COLLATE or a non-default operator class", errAttachBoundUnprovable)
+	// The printed key carries an expression's text only when it names no
+	// COLLATE or operator class, so the proof has no expression to compare.
+	if row.attnum == 0 && (elem.Collated || elem.OpClass) {
+		return attachKeyColumn{}, fmt.Errorf("%w: the key expression has an explicit COLLATE or a non-default operator class; "+
+			"a plain column key with the same clause is proven, and --force runs the blocking ATTACH instead",
+			errAttachBoundUnprovable)
 	}
 	// The server decides the range's equal prefix under the key's
 	// collation, which may call values equal that this derivation's
@@ -190,20 +208,46 @@ func attachKeyColumnFrom(row attachKeyColumnRow, elem statement.PartitionKeyElem
 		return attachKeyColumn{}, fmt.Errorf("%w: the key has a composite type, or a domain over one", errAttachBoundUnprovable)
 	}
 	col := attachKeyColumn{typeSQL: row.baseTypeSQL, keyTypeSQL: row.typeSQL, collatable: row.collatable, relabeled: row.relabeled}
+	if row.collation != "" {
+		col.orderCollate = " COLLATE " + pgx.Identifier{row.collationSchema, row.collation}.Sanitize()
+	}
 	switch {
 	case row.attnum > 0 && elem.Column == row.name:
 		col.expr = pgx.Identifier{row.name}.Sanitize()
+		compared, err := keyCompared(row, elem, col.expr)
+		if err != nil {
+			return attachKeyColumn{}, err
+		}
+		col.compared = compared
 	case row.attnum == 0 && elem.Expression != "":
 		if row.pseudo {
 			return attachKeyColumn{}, fmt.Errorf("%w: the key expression %s has an operator class over a pseudo-type, so its values' type is not known",
 				errAttachBoundUnprovable, elem.Expression)
 		}
 		col.expr = "(" + elem.Expression + ")"
+		col.compared = col.expr
 	default:
 		return attachKeyColumn{}, fmt.Errorf("%w: the catalog records attnum %d (%q) and the printed key %+v",
 			ErrInvariantViolation, row.attnum, row.name, elem)
 	}
 	return col, nil
+}
+
+// keyCompared is the key column expr as the comparisons write it. The
+// server prints COLLATE only when the key's collation is not the column's,
+// and then relabels the column to its operator class's input type, with no
+// length modifier, under the key's collation; the comparisons write that
+// relabel as a cast under the COLLATE. A column the printed key names no
+// collation for compares as itself.
+func keyCompared(row attachKeyColumnRow, elem statement.PartitionKeyElem, expr string) (string, error) {
+	if !elem.Collated {
+		return expr, nil
+	}
+	if row.collation == "" {
+		return "", fmt.Errorf("%w: the printed key names a COLLATE and the catalog records no collation for column %q",
+			ErrInvariantViolation, row.name)
+	}
+	return "CAST(" + expr + " AS " + row.opcintypeSQL + ") COLLATE " + pgx.Identifier{row.collationSchema, row.collation}.Sanitize(), nil
 }
 
 // keyOperatorsSQL lists the btree comparison operators of an operator
@@ -294,6 +338,9 @@ func resolveAttachBound(ctx context.Context, q querier, key attachKey, b stateme
 			return attachBound{}, err
 		}
 		if out.equalPrefix, err = equalRangePrefix(ctx, q, key.columns, out.lower, out.upper); err != nil {
+			return attachBound{}, err
+		}
+		if err := checkRangeOrder(ctx, q, key.columns, out.lower, out.upper, out.equalPrefix); err != nil {
 			return attachBound{}, err
 		}
 	case statement.PartitionByList:

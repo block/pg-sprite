@@ -1234,7 +1234,7 @@ rerunning, see [abandoning a stopped attach](#abandoning-a-stopped-attach).
 | `attach-partition-default-window` | nothing added; a proof an earlier run left on the `DEFAULT` partition is dropped | no, permanent | The parent has a `DEFAULT` partition and the caller did not accept its write window. On `ATTACH PARTITION` this is the refusal with `cause: default-write-window`: set `AcceptDefaultWriteWindow`, or detach the `DEFAULT` partition first. The online create of a partition (`CREATE TABLE ... PARTITION OF`) takes the same acknowledgement, naming the parent, and without it is refused the same way before the table is created |
 | `pool-too-small` | nothing | no, permanent | The pool holds fewer connections than a concurrent index build needs; refused before the lock is taken. Resize the pool |
 | `data-fault` | the new table's work so far, its bound proof `NOT VALID`; never the `DEFAULT` partition's proof | no, permanent | Rows of the new table fall outside the bound or break a `CHECK` of the parent, or rows of the `DEFAULT` partition fall inside the bound; for an `ATTACH PARTITION ... DEFAULT`, rows of the new table belong to other partitions of the parent, so move them into those partitions (the `*executor.AttachProofViolationError`'s `DefaultBound` is set); the error names the table and the `CHECK`, and carries SQLSTATE `23514` (`check_violation`). Move or correct those rows, then rerun |
-| `attach-partition-bound-unprovable` | nothing added; a proof an earlier run left on the `DEFAULT` partition stays | no, permanent | The partition key (an expression, a composite type or a domain over one, an explicit or nondeterministic collation, a non-default operator class) or the statement's bound is one the flow cannot prove ahead of the attach: a `DEFAULT` bound beside another partition whose bound is one of these, or under a hash-partitioned parent, a bound of another strategy than the key's, values that do not match the key's columns or that its type, or a constraint of its domain, rejects, an empty range, a `NULL` or an expression where a constant is required, `MINVALUE` or `MAXVALUE` in a list, or a list of more than 100 values the proof cannot match. The dry run reports it as the same refusal (`AdmitOnlineAttachCatalog`). Fix the statement, or surface to an operator when the key is the cause |
+| `attach-partition-bound-unprovable` | nothing added; a proof an earlier run left on the `DEFAULT` partition stays | no, permanent | The partition key (a composite type or a domain over one, a nondeterministic collation, a collatable type under hash partitioning, an expression that names a `COLLATE` or a non-default operator class; see [partition keys the online attach proves](#partition-keys-the-online-attach-proves)) or the statement's bound is one the flow cannot prove ahead of the attach: a `DEFAULT` bound beside another partition whose bound is one of these, or under a hash-partitioned parent, a bound of another strategy than the key's, values that do not match the key's columns or that its type, or a constraint of its domain, rejects, an empty range, a `NULL` or an expression where a constant is required, `MINVALUE` or `MAXVALUE` in a list, or a list of more than 100 values the proof cannot match. The dry run reports it as the same refusal (`AdmitOnlineAttachCatalog`). Fix the statement, or surface to an operator when the key is the cause |
 | `attach-partition-proof-name-taken`, `attach-partition-column-missing`, `attach-partition-not-null-not-valid`, `attach-partition-column-row-type`, `attach-partition-index-unsupported` | the new table's work so far; the `DEFAULT` partition's proof dropped | no, permanent | Something on the new table or the parent stands in the way of an online attach, and the code names it: a constraint holding a name a `CHECK` needs, a column the parent declares `NOT NULL` that the table lacks, a `NOT VALID` not-null constraint, a nullable composite column, or an `EXCLUDE` or `DEFERRABLE` key of the parent. An operator resolves it, then the same statement resumes |
 | `attach-partition-under-another-bound` | nothing added; the table and any proof an earlier run left, on it or on the `DEFAULT` partition, stay | no, permanent | The table is already a partition of the parent under another bound. Surface to an operator |
 | `attach-partition-parent-changed` | the new table's work so far; the `DEFAULT` partition's proof dropped | yes | The parent's `CHECK`s or `NOT NULL` columns changed during the run. Rerun the same statement; if it repeats, find what else changes the parent |
@@ -1276,6 +1276,32 @@ hands its tracker to each leaf's key build the same way: the build shows with it
 and `CancelBuild` stops it, with the same outcome. The progress shown is the current leaf's
 build, so its counters and percent start again at zero when the next leaf's build starts, while
 the step number stays the same. The codes are in [execution-model](execution-model.md#outcome-codes).
+
+#### Partition keys the online attach proves
+
+The online attach and the online create prove the bound ahead of the `ATTACH`, so it scans
+neither table, for a partition key whose every column is one of these:
+
+- a plain column under its own collation, or under one the key names, such as
+  `RANGE (word COLLATE "C")` or a collation created in the application's schema;
+- a plain column that names a non-default operator class, such as `text_pattern_ops`,
+  `varchar_pattern_ops`, or `bpchar_pattern_ops`, with or without a `COLLATE`;
+- a key expression that names neither a `COLLATE` nor an operator class.
+
+The proofs compare under the key's collation, and a range bound whose lower side does not sort
+below its upper side under that collation, such as `FROM ('a') TO ('M')` under `"C"`, is an
+empty range and refused. The flow refuses these keys with `attach-partition-bound-unprovable`
+before it adds anything:
+
+- a column of a composite type, or of a domain over one;
+- a column under a nondeterministic collation;
+- a collatable column under hash partitioning;
+- a key expression that names a `COLLATE` or a non-default operator class. Partition by a plain
+  column with the same clause, or run the blocking `ATTACH` with `--force`.
+
+A plain key column that names a `COLLATE` or a non-default operator class is proven, not
+refused: a host that pre-screens such keys, routes them to a blocking attach, or caches them as
+not attachable online can drop that branch.
 
 #### Abandoning a stopped attach
 
