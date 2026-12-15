@@ -135,10 +135,24 @@ func executeDropTable(ctx context.Context, pool *pgxpool.Pool, schema, table, de
 // dropTableAttempt is one bounded attempt of ExecuteDropTable, or of
 // ExecuteQuarantineTable, ending with remove.
 func dropTableAttempt(ctx context.Context, pool *pgxpool.Pool, schema, table, definition string, b Budget, remove removeTable) error {
+	return exclusiveTableAttempt(ctx, pool, schema, table, b, func(ctx context.Context, tx pgx.Tx, target string) error {
+		if err := refuseDroppedTableDrift(ctx, tx, schema, table, definition, target, b); err != nil {
+			return err
+		}
+		return remove(ctx, tx, target, b)
+	})
+}
+
+// exclusiveTableAttempt is one bounded transaction on the table
+// schema.table: under the budget b it takes the table's ACCESS EXCLUSIVE
+// lock, runs body under it, and commits. body receives the table's
+// sanitized qualified name. The table drop, the quarantine, the restore of
+// a quarantined table, and the purge of a quarantine each run one.
+func exclusiveTableAttempt(ctx context.Context, pool *pgxpool.Pool, schema, table string, b Budget, body func(ctx context.Context, tx pgx.Tx, target string) error) error {
 	target := pgx.Identifier{schema, table}.Sanitize()
 	tx, err := pool.Begin(ctx)
 	if err != nil {
-		return fmt.Errorf("begin drop of %s: %w", target, err)
+		return fmt.Errorf("begin the transaction on %s: %w", target, err)
 	}
 	defer func() {
 		// Redundant safety closer: after a successful Commit this returns
@@ -150,12 +164,12 @@ func dropTableAttempt(ctx context.Context, pool *pgxpool.Pool, schema, table, de
 		defer cancel()
 		_ = tx.Rollback(rollbackCtx)
 	}()
-	// INV: LK-2 — the lock wait, the check, and the drop all run under the
+	// INV: LK-2 — the lock wait, the checks, and body all run under the
 	// caller's transaction-local budgets.
 	setBudgets := "SET LOCAL lock_timeout = " + strconv.FormatInt(b.LockTimeout.Milliseconds(), 10) +
 		"; SET LOCAL statement_timeout = " + strconv.FormatInt(b.StatementTimeout.Milliseconds(), 10)
 	if _, err := tx.Exec(ctx, setBudgets); err != nil {
-		return fmt.Errorf("set the budgets of the drop of %s: %w", target, err)
+		return fmt.Errorf("set the budgets of the transaction on %s: %w", target, err)
 	}
 	// INV: LK-2 — a commit that would wait for a missing synchronous
 	// standby is refused before the lock: no server timeout ends the commit's
@@ -173,18 +187,15 @@ func dropTableAttempt(ctx context.Context, pool *pgxpool.Pool, schema, table, de
 			// as a sequence or a materialized view: not the reviewed table.
 			return fmt.Errorf("%w: %s is no longer a table; re-plan: %w", ErrDroppedObjectDrift, target, err)
 		}
-		return dropTableError(err, b, "lock "+target+" to check it before dropping it")
+		return dropTableError(err, b, "lock "+target+" to check it before changing it")
 	}
-	if err := refuseDroppedTableDrift(ctx, tx, schema, table, definition, target, b); err != nil {
-		return err
-	}
-	if err := remove(ctx, tx, target, b); err != nil {
+	if err := body(ctx, tx, target); err != nil {
 		return err
 	}
 	if err := tx.Commit(ctx); err != nil {
 		// INV: LK-4 — a COMMIT that did not return success may still have
-		// landed, so the drop is never reported as rolled back.
-		return &CommitOutcomeUnknownError{Err: fmt.Errorf("commit the removal of %s: %w", target, err)}
+		// landed, so the change is never reported as rolled back.
+		return &CommitOutcomeUnknownError{Err: fmt.Errorf("commit the change to %s: %w", target, err)}
 	}
 	return nil
 }

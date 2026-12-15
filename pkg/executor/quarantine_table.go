@@ -51,17 +51,14 @@ const sqlstateUniqueViolation = "23505"
 // a foreign key takes the same lock on the referenced table that the drop
 // takes, under the same budget.
 //
-// Restoring the table is
-//
-//	ALTER TABLE quarantine.table SET SCHEMA schema
-//
-// then, for each foreign key definition lists, ALTER TABLE ... ADD
-// CONSTRAINT ... NOT VALID and VALIDATE CONSTRAINT, since rows it referenced
-// may have been deleted meanwhile; ALTER STATISTICS ... SET SCHEMA moves the
-// statistics back. Dropping it for good is DROP TABLE quarantine.table and
-// then DROP SCHEMA quarantine, both without CASCADE, so an object someone
-// made on the quarantined table since refuses the cleanup rather than
-// vanishing. A publication that lists the table keeps listing it.
+// ExecuteRestoreQuarantinedTable moves the table back, with its statistics,
+// and adds back the foreign keys to other tables that definition lists,
+// which the quarantine records nowhere else, so the caller keeps them.
+// ExecutePurgeQuarantine drops the table and the quarantine schema for
+// good, both without CASCADE, so an object someone made on the quarantined
+// table or in the schema since refuses the purge rather than vanishing.
+// Both run under the same bounded lock attempt as this call. A publication
+// that lists the table keeps listing it.
 //
 // Each attempt makes every check ExecuteDropTable makes, under the same
 // lock, and refuses with the same errors, moving nothing. Before the move it
