@@ -27,7 +27,14 @@ import (
 // a multi-column range expanded into the server's OR arms rather than a row
 // comparison, which the implication proof does not understand, and the key's
 // own operator-class operators with every value cast to the key's type, or
-// for a domain to its base type.
+// for a domain to its base type. The server's comparisons carry the key's
+// collation, which is the column's own unless the key names another with
+// an explicit COLLATE. For such a key the server relabels the column to its
+// operator class's input type, with no length modifier, under that
+// collation; each comparison writes the key the same way, as a cast under
+// the COLLATE, and the IS NOT NULL terms, which take no collation, stay on
+// the bare key. A bare COLLATE on a char(n) column would keep its length
+// modifier, and the implication proof would not match it.
 
 // errAttachBoundUnprovable is returned for a bound or partition key the
 // derivation cannot turn into a CHECK the server would accept as proof. The
@@ -50,6 +57,17 @@ type attachKeyColumn struct {
 	keyTypeSQL string
 	// collatable is whether the key's type has a collation.
 	collatable bool
+	// compared is the key as the comparisons write it: expr for a key that
+	// compares under its column's own collation, and for a key with an
+	// explicit COLLATE the column cast to its operator class's input type
+	// under that collation, such as
+	// `CAST("code" AS bpchar) COLLATE "pg_catalog"."C"`.
+	compared string
+	// orderCollate is the COLLATE clause, with a leading space, of the
+	// collation the key sorts its values under, which decides the order of
+	// a range bound's two sides: the key's explicit COLLATE or its column's
+	// own collation. It is empty for a type with no collation.
+	orderCollate string
 	// relabeled is whether the key's type may differ from its operator
 	// class's input type, as varchar's does from text's: true for such a
 	// column, and for every expression, whose own type is not read.
@@ -335,7 +353,7 @@ func listBoundCheck(key attachKey, bound attachBound) (string, string, error) {
 	}
 	var in string
 	if len(literals) > 0 {
-		in = c.expr + " " + c.eq + " ANY (ARRAY[" + strings.Join(literals, ", ") + "])"
+		in = c.compared + " " + c.eq + " ANY (ARRAY[" + strings.Join(literals, ", ") + "])"
 	}
 	switch {
 	case hasNull && in == "":
@@ -383,7 +401,7 @@ func notNullTerms(columns []attachKeyColumn) []string {
 }
 
 func comparison(c attachKeyColumn, operator string, v boundValue) string {
-	return c.expr + " " + operator + " " + v.literal
+	return c.compared + " " + operator + " " + v.literal
 }
 
 func conjunction(args []string) string {
