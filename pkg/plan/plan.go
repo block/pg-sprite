@@ -149,7 +149,7 @@ import (
 // were removed before it was planned, and which the fingerprint does not
 // cover.
 // Version 59 added the partitioned-retype execution contract, which a
-// migrate --dry-run plan on a partitioned table carries, with the native
+// migrate --dry-run or diff plan on a partitioned table carries, with the native
 // route and backend in place of copy-and-swap, for an ALTER COLUMN TYPE the
 // run executes as the online partitioned retype, and which the fingerprint
 // covers.
@@ -784,27 +784,6 @@ func RouteOnlineCreatePartition(report *Report) error {
 		routeToPartitionedBuild(st, planner.ExecutionOnlineCreatePartition)
 	}
 	return nil
-}
-
-// RoutePartitionedRetype routes, in an alter-source report on a partitioned
-// table, every executing statement the router sent to copy-and-swap to the
-// online partitioned retype: the statement carries the native route and
-// backend, since no shadow table is built, and its one step is the statement
-// itself, with the execution partitioned-retype. The planner's decisions
-// keep the copy-and-swap route they classified the change with, which is
-// where PostgreSQL's own rebuild of the partitioned indexes sends it. The
-// imperative dry run calls it for a statement migrate.RunsPartitionedRetype
-// admits, so the report shows the retype the run executes.
-func RoutePartitionedRetype(report *Report) {
-	for i := range report.Statements {
-		st := &report.Statements[i]
-		if st.Disposition != router.DispositionExecute || st.Backend != router.BackendCopyAndSwap {
-			continue
-		}
-		st.Route = planner.RouteNative
-		st.Backend = router.BackendNative
-		routeToPartitionedBuild(st, planner.ExecutionPartitionedRetype)
-	}
 }
 
 // ResumeStoppedRun marks the first statement of a report as the statement

@@ -18,6 +18,7 @@ import (
 	"github.com/block/pg-sprite/pkg/plan"
 	"github.com/block/pg-sprite/pkg/planner"
 	"github.com/block/pg-sprite/pkg/preflight"
+	"github.com/block/pg-sprite/pkg/router"
 	"github.com/block/pg-sprite/pkg/schemadiff"
 	"github.com/block/pg-sprite/pkg/verdict"
 )
@@ -276,8 +277,10 @@ func TestRunKeepsTheClosedRouteCauseForARetypeThatRewrites(t *testing.T) {
 }
 
 // The desired-state door reads the same fact: a desired file that widens the
-// unindexed column converges natively, and one that widens the indexed
-// column is refused with nothing executed.
+// unindexed column converges natively, and one that widens the column a
+// plain partitioned index reads converges through the online partitioned
+// retype, which the plan names. Without Options.Connection, which the retype
+// dials its table lock session from, the run stops before anything runs.
 func TestRunDesiredRetypesAParentColumnByItsPartitionedIndexes(t *testing.T) {
 	desired := func(label, note string) string {
 		return fmt.Sprintf(`CREATE TABLE "orders" (
@@ -302,21 +305,74 @@ CREATE INDEX orders_note_idx ON orders USING btree (note);`, label, note)
 		assert.Equal(t, "character varying(20)", columnTypeOf(t, pool, schema, "orders_2027", "label"))
 	})
 
-	t.Run("an indexed column is refused", func(t *testing.T) {
+	t.Run("an indexed column converges online", func(t *testing.T) {
+		pool, schema := retypeOrders(t)
+		res, err := migrate.RunDesired(t.Context(), pool, migrate.DesiredRequest{
+			Schema:  schema,
+			Desired: parseDesired(t, desired("character varying(10)", "character varying(20)")),
+		}, retypeRunOptions(pool))
+		require.NoError(t, err)
+		assert.Equal(t, verdict.OutcomeExecuted, res.Outcome)
+		require.Len(t, res.Plan.Statements, 1)
+		ps := res.Plan.Statements[0]
+		assert.Equal(t, planner.ExecutionPartitionedRetype, ps.Execution, "the plan names the online retype")
+		assert.Equal(t, router.BackendNative, ps.Backend)
+		for _, table := range []string{"orders", "orders_2026", "orders_2027"} {
+			assert.Equal(t, "character varying(20)", columnTypeOf(t, pool, schema, table, "note"), table)
+		}
+		assert.Equal(t, []string{"orders_2026_note_idx", "orders_2026_pkey", "orders_2027_note_idx", "orders_2027_pkey"},
+			partitionIndexNames(t, pool, schema), "each partition index keeps its name")
+	})
+
+	t.Run("an indexed column stops before anything runs without the connection", func(t *testing.T) {
 		pool, schema := retypeOrders(t)
 		before := indexFilenode(t, pool, schema, "orders_2027_note_idx")
 		res, err := migrate.RunDesired(t.Context(), pool, migrate.DesiredRequest{
 			Schema:  schema,
 			Desired: parseDesired(t, desired("character varying(10)", "character varying(20)")),
 		}, runOptions())
+		require.ErrorIs(t, err, migrate.ErrConnectionRequired)
+		assert.Equal(t, verdict.OutcomeFailed, res.Outcome)
+		assert.Empty(t, res.Verdicts, "no statement was attempted")
+		assert.Equal(t, before, indexFilenode(t, pool, schema, "orders_2027_note_idx"), "no partition index was rebuilt")
+		assert.Equal(t, "character varying(10)", columnTypeOf(t, pool, schema, "orders_2027", "note"))
+	})
+
+	// A primary key's index cannot be replaced by a copy, so the desired
+	// file that widens its column keeps the refusal, naming the index, and
+	// nothing runs.
+	t.Run("a primary key column is refused", func(t *testing.T) {
+		pool, schema := retypePool(t)
+		_, err := pool.Exec(t.Context(), fmt.Sprintf(`
+			CREATE TABLE %[1]s.codes (
+			    code varchar(10) NOT NULL,
+			    day  date NOT NULL,
+			    CONSTRAINT codes_pkey PRIMARY KEY (code, day)
+			) PARTITION BY RANGE (day);
+			CREATE TABLE %[1]s.codes_2026 PARTITION OF %[1]s.codes
+			    FOR VALUES FROM ('2026-01-01') TO ('2027-01-01')`, schema))
+		require.NoError(t, err)
+		res, err := migrate.RunDesired(t.Context(), pool, migrate.DesiredRequest{
+			Schema: schema,
+			Desired: parseDesired(t, `CREATE TABLE "codes" (
+    "code" character varying(20) NOT NULL,
+    "day" date NOT NULL,
+    CONSTRAINT "codes_pkey" PRIMARY KEY (code, day)
+) PARTITION BY RANGE (day);`),
+		}, retypeRunOptions(pool))
 		require.NoError(t, err)
 		assert.Equal(t, verdict.OutcomeRefused, res.Outcome)
 		assert.Equal(t, verdict.CausePartitionedIndexRebuild, res.Cause)
-		assert.Equal(t, []preflight.PartitionedIndex{
-			{Name: pgx.Identifier{schema, "orders_note_idx"}.Sanitize(), Kind: preflight.PartitionedIndexPlain},
-		}, res.PartitionedIndexes, "the desired-state door names the index the imperative one does")
-		assert.Equal(t, before, indexFilenode(t, pool, schema, "orders_2027_note_idx"), "no partition index was rebuilt")
-		assert.Equal(t, "character varying(10)", columnTypeOf(t, pool, schema, "orders_2027", "note"))
+		assert.Equal(t, []preflight.PartitionedIndex{{
+			Name:       pgx.Identifier{schema, "codes_pkey"}.Sanitize(),
+			Kind:       preflight.PartitionedIndexConstraint,
+			Constraint: `"codes_pkey"`,
+		}}, res.PartitionedIndexes, "the desired-state door names the index the imperative one does")
+		require.Len(t, res.Plan.Statements, 1)
+		assert.Equal(t, router.BackendCopyAndSwap, res.Plan.Statements[0].Backend, "the plan does not route the retype online")
+		assert.Empty(t, res.Plan.Statements[0].Execution)
+		assert.Empty(t, res.Verdicts, "admission refused the plan before any statement ran")
+		assert.Equal(t, "character varying(10)", columnTypeOf(t, pool, schema, "codes_2026", "code"))
 	})
 
 	// The planner reads the partitioned index off the live table, so a file

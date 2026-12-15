@@ -1,9 +1,7 @@
 package migrate
 
 import (
-	"cmp"
 	"fmt"
-	"slices"
 	"strings"
 
 	"github.com/block/pg-sprite/pkg/plan"
@@ -44,7 +42,7 @@ const (
 // migrate --alter dry run. A statement whose every index the online retype
 // takes is refused only because it does more than retype columns.
 func partitionedIndexRebuildDetail(indexes []preflight.PartitionedIndex) string {
-	if !allRetypeOnline(indexes) {
+	if !plan.OnlineRetypeCarries(indexes) {
 		return partitionedIndexRebuildCause + "\n" +
 			refusedIndexesLine(indexes) + "\n" +
 			"to run it, run this statement under --force SCHEMA.TABLE, " + partitionedIndexForceNote + ", " +
@@ -60,7 +58,7 @@ func partitionedIndexRebuildDetail(indexes []preflight.PartitionedIndex) string 
 // RunDesired and its dry run.
 func partitionedIndexRebuildPlanDetail(indexes []preflight.PartitionedIndex) string {
 	force := "run the retype with migrate --alter --force SCHEMA.TABLE (migrate --desired takes no --force), " + partitionedIndexForceNote
-	if !allRetypeOnline(indexes) {
+	if !plan.OnlineRetypeCarries(indexes) {
 		return partitionedIndexRebuildCause + "\n" +
 			refusedIndexesLine(indexes) + "\n" +
 			"to run it, " + force + ", " + partitionedIndexKeepUnique
@@ -106,45 +104,14 @@ func refusedIndexesLine(indexes []preflight.PartitionedIndex) string {
 		strings.Join(described, ", "), strings.Join(why, ", and "))
 }
 
-// rebuiltIndexes is every partitioned index the decisions' retypes would
-// rebuild, once each, in name order.
-func rebuiltIndexes(decisions []planner.Decision) []preflight.PartitionedIndex {
-	var indexes []preflight.PartitionedIndex
-	for _, d := range decisions {
-		indexes = append(indexes, d.RebuildsPartitionedIndexes...)
-	}
-	slices.SortFunc(indexes, func(a, b preflight.PartitionedIndex) int { return cmp.Compare(a.Name, b.Name) })
-	return slices.CompactFunc(indexes, func(a, b preflight.PartitionedIndex) bool { return a.Name == b.Name })
-}
-
-// rebuildsPartitionedIndexesOnly reports whether decisions route to
-// copy-and-swap only through retypes the planner marked
-// RebuildsPartitionedIndexes: at least one decision routes there, and every
-// one that does is such a retype. A decision that rewrites the table for
-// another reason keeps the closed route's own refusal, since dropping an
-// index would not run it.
-func rebuildsPartitionedIndexesOnly(decisions []planner.Decision) bool {
-	routed := false
-	for _, d := range decisions {
-		if d.Route != planner.RouteCopyAndSwap {
-			continue
-		}
-		if len(d.RebuildsPartitionedIndexes) == 0 {
-			return false
-		}
-		routed = true
-	}
-	return routed
-}
-
 // closedCopySwapVerdict is the refusal for a statement [refusesClosedCopySwap]
 // refuses: cause partitioned-index-rebuild when the router sends it to
 // copy-and-swap only for retypes that rebuild a partitioned index, and the
 // closed route's own refusal otherwise, including for a statement that
 // resumes a stopped run, which only the route finishes.
 func closedCopySwapVerdict(st statement.Statement, rs router.Statement, resumes bool, opts Options) verdict.Verdict {
-	if !resumes && routesToClosedCopySwap(rs, opts) && rebuildsPartitionedIndexesOnly(rs.Decisions) {
-		indexes := rebuiltIndexes(rs.Decisions)
+	if !resumes && routesToClosedCopySwap(rs, opts) && plan.RebuildsPartitionedIndexesOnly(rs.Decisions) {
+		indexes := plan.RebuiltPartitionedIndexes(rs.Decisions)
 		v := refusedVerdict(st, partitionedIndexRebuildRefusal(), partitionedIndexRebuildDetail(indexes))
 		v.PartitionedIndexes = indexes
 		return v
@@ -161,7 +128,7 @@ func planRebuildsPartitionedIndexesOnly(report plan.Report) bool {
 		if ps.Backend != router.BackendCopyAndSwap {
 			continue
 		}
-		if !rebuildsPartitionedIndexesOnly(ps.Decisions) {
+		if !plan.RebuildsPartitionedIndexesOnly(ps.Decisions) {
 			return false
 		}
 		routed = true
@@ -181,7 +148,7 @@ func closedCopySwapPlanRefusal(report plan.Report, first int) DesiredResult {
 				decisions = append(decisions, ps.Decisions...)
 			}
 		}
-		indexes := rebuiltIndexes(decisions)
+		indexes := plan.RebuiltPartitionedIndexes(decisions)
 		return DesiredResult{Plan: report, PartitionedIndexes: indexes}.refused(partitionedIndexRebuildRefusal(), fmt.Sprintf(
 			"planned statement %d (%s) routes to copy-and-swap: %s",
 			first+1, report.Statements[first].SQL, partitionedIndexRebuildPlanDetail(indexes)))
