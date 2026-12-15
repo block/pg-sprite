@@ -345,7 +345,8 @@ retry. Every step below runs under it:
 | Drop of the retained source (without `--keep-old`) | `ACCESS EXCLUSIVE` on the `_old` table | any reader or writer of the old table |
 
 A step outside the cutover that waits out the lock timeout stops the run with a failed verdict
-(exit 1) carrying the server's lock-timeout error (SQLSTATE `55P03`); the saved progress stays,
+(exit 1) whose `code` is `budget-lock-exceeded`, the code a native step's lock wait reports,
+carrying the server's lock-timeout error (SQLSTATE `55P03`); the saved progress stays,
 so running the same command again resumes the run from the step it stopped at. The checkpoint
 table, the run's advisory table lock, and the replication slot are the engine's own, and the
 publication's `CREATE PUBLICATION` takes a lock that conflicts with no reader or writer, so
@@ -395,8 +396,13 @@ defaults, 2 × 1s + 0.5s = 2.5s with `--cutover-attempts 2 --lock-timeout 1s`. T
 with a failed verdict (exit 1) whose `code` is `budget-lock-exceeded`, whose detail names
 the backend that held the table, and whose `attempts` is how many of the attempts ran; nothing was swapped, and the shadow, the saved progress, and
 the run's slot or fence stay, so running the same command again once that transaction has
-ended resumes the run and finishes the swap. Lower the budget to give way sooner on a hot table
-whose readers cannot tolerate even a short stall; raise it to wait longer on a busy one whose
+ended resumes the run and finishes the swap. A session the wait outside the queue does not
+wait for, such as a `VACUUM` or another schema change, makes each attempt's lock request time
+out instead (SQLSTATE `55P03`); once the attempts are spent the run stops the same way, with
+the same `code` and `attempts`, and the same command resumes it. A last attempt the server
+cancelled as a deadlock victim (SQLSTATE `40P01`) stops the run with `code`
+`execution-failed`, as a native step's deadlock does, and resumes the same way. Lower the
+budget to give way sooner on a hot table whose readers cannot tolerate even a short stall; raise it to wait longer on a busy one whose
 long reports keep outlasting the default. Raising it has a cost at both ends. At the largest
 values allowed, 10 attempts of just under 15s, a reader that never lets go holds the run for
 about 172s before it stops; a `--block-writes` run keeps the table's writes blocked for all of
