@@ -1250,6 +1250,9 @@ cannot prove or lock stays, and is named in `PartitionedIndexUnwindError.Remaini
 A stopped unique build removes, with the same proof and drop, only its own `ON ONLY`
 indexes that no index is attached under, bounded as LK-2 requires
 ([a stopped unique build](partitioned-index-build-design.md#a-stopped-unique-build)).
+Every drop after a stop of `BuildPartitionedIndex` first proves, in its own transaction, that
+the table's advisory lock is held by the run's lock session (LK-1); a lock it cannot prove,
+or one already reported lost, drops nothing.
 The one invalid index the diff does drop is a partitioned table's unfinished build's
 leftover the desired file no longer declares (`unfinished-partitioned-index-drop`), proven
 not building under the table's advisory lock and `ACCESS EXCLUSIVE` and re-read by OID
@@ -1273,7 +1276,14 @@ database; the unwind in `pkg/executor/partitioned_index_unwind.go` (`proveUnwind
 `TestBuildPartitionedIndexDropsTheParentItCreatedWhenCancelled`,
 `TestBuildPartitionedIndexCancelCleanupGivesWayToAHeldLock`,
 `TestBuildPartitionedIndexBuildsValidOnARerunAfterACancel`, and
-`TestBuildPartitionedIndexFinishesItsDataFaultUnwindWhenCancelled`; and
+`TestBuildPartitionedIndexFinishesItsDataFaultUnwindWhenCancelled`; the same cleanup after an
+outside cancel, with
+`TestBuildPartitionedIndexDropsTheParentItCreatedWhenItsBackendIsCancelled`,
+`TestBuildPartitionedIndexExternalCancelCleanupGivesWayToAHeldLock`, and
+`TestBuildPartitionedIndexBuildsValidOnARerunAfterAnExternalCancel`; its in-transaction lock
+proof, with `TestCancelCleanupDropsUnderTheProvenTableLock`,
+`TestCancelCleanupDropsNothingWhenItCannotProveTheTableLock`, and
+`TestCancelCleanupDropsNothingOnceTheTableLockIsLost`; and
 `DropUnfinishedPartitionedIndex` for a partitioned table's leftover, with held-lock,
 visible-builder, turned-valid, and replica identity refusal tests that drop nothing, and the
 same stops through `migrate.RunDesired` (`dropPlannedUnfinishedPartitionedIndex`,

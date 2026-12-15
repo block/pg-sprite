@@ -140,7 +140,11 @@ type PartitionedIndexReport struct {
 // created that no partition index is attached to, with the same proof, within
 // sessionCleanupTimeout of the stop, and returns a
 // *PartitionedIndexCancelError that matches the caller's cause and names what
-// it removed and what remains; the leaf indexes stay for the rerun. The
+// it removed and what remains; the leaf indexes stay for the rerun. A cancel
+// from outside, by Tracker.CancelBuild or an operator's pg_cancel_backend,
+// gets the same cleanup, within sessionCleanupTimeout of its start, and the
+// same error, coded cancelled-externally. Every such drop first proves the
+// table lock held by its own session inside the drop's transaction. The
 // unwind and that cleanup run on a context the caller's cancel does not cut
 // short (runUnderParentLockThen). An index adopted from a partition is attached,
 // not copied: it is removed with the parent's index or by detaching its
