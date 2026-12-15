@@ -225,16 +225,21 @@ func buildPartitionedIndexAt(ctx context.Context, cfg dbconn.Config, pool *pgxpo
 		start = tracker.Now()
 	}
 	ran := false
+	var stepErr error
 	f := newPartitionedIndexFlow(pool, req, sql, b, tracker, runStep)
 	err = runUnderParentLockThen(ctx, cfg, pool, req.schema, req.table, "the partitioned index build", func(lockedCtx context.Context) error {
 		ran = true
-		return f.run(lockedCtx)
+		stepErr = f.run(lockedCtx)
+		return stepErr
 	}, f.afterStop)
 	// A build refused before it held the lock ran nothing and reports no
 	// duration.
 	if !ran {
 		return rep, err
 	}
+	// INV: LK-1 — a lost lock dropped nothing; the error names what the
+	// run created and left, still coded invariant-violation.
+	err = f.withLockLostLeftovers(ctx, err, stepErr)
 	rep = f.rep
 	rep.Duration = elapsedSince(tracker, start)
 	return rep, err

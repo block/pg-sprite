@@ -190,6 +190,10 @@ func partitionedIndexFailureVerdict(st statement.Statement, err error) verdict.V
 		Statement: st.SQL(),
 		Table:     qualified(st),
 	}
+	if lost, ok := errors.AsType[*executor.PartitionedIndexLockLostError](err); ok {
+		v.Detail = partitionedIndexLockLostDetail(v.Table, lost)
+		return v
+	}
 	if _, commitUnknown := errors.AsType[*executor.CommitOutcomeUnknownError](err); commitUnknown {
 		v.Detail = fmt.Sprintf("outcome unknown: a COMMIT did not return success, so whether the last step of the partitioned index build committed "+
 			"cannot be established from the client; inspect the indexes of %s and its partitions, then run the same statement again to resume", v.Table)
@@ -339,6 +343,24 @@ func partitionedIndexCancelDetail(table string, cancelled *executor.PartitionedI
 			"the rerun finishes it, or to back out, run DROP INDEX %s", name, table, name))
 	}
 	parts = append(parts, fmt.Sprintf("the partition indexes of %s built before the stop stay; run the same statement again to resume from them", table))
+	return strings.Join(parts, "; ")
+}
+
+// partitionedIndexLockLostDetail says what a partitioned index build whose
+// table lock was lost left, for the failed verdict's detail. Without the
+// lock the build drops nothing, so each index it left is named
+// with the statement that removes it; the code is invariant-violation, and
+// an operator inspects the catalog before rerunning or backing out.
+func partitionedIndexLockLostDetail(table string, lost *executor.PartitionedIndexLockLostError) string {
+	parts := []string{fmt.Sprintf("the table lock of %s was lost while the partitioned index build ran, so the build stopped and dropped nothing", table)}
+	for _, l := range lost.Leftovers {
+		parts = append(parts, fmt.Sprintf("it left index %s on %s; to back out, run %s",
+			pgx.Identifier{l.Schema, l.Index}.Sanitize(), pgx.Identifier{l.Schema, l.Table}.Sanitize(), l.Drop))
+	}
+	if lost.ReadBack != nil {
+		parts = append(parts, "the build could not read back what it left, so some of these may already be gone")
+	}
+	parts = append(parts, fmt.Sprintf("inspect the indexes of %s and its partitions and find what took the lock session, then run the same statement again to resume, or remove the indexes named", table))
 	return strings.Join(parts, "; ")
 }
 
