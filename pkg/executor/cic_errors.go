@@ -146,7 +146,7 @@ var (
 	// is the caller's only below the budget. An orchestrator reads this
 	// error as its own lease lapsing, not as an operator's intervention
 	// (ErrCancelledExternally).
-	ErrCancelledByCaller = errors.New("the build was cancelled by its caller's context")
+	ErrCancelledByCaller = errors.New("cancelled by its caller's context")
 	// ErrCancelledExternally is returned when the build's statement was
 	// cancelled (SQLSTATE 57014) while the caller's context was still live
 	// and, in bounded mode, before its overall budget elapsed: neither the

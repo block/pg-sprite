@@ -204,18 +204,15 @@ func executeRowSecurity(ctx context.Context, pool *pgxpool.Pool, schema string, 
 	if err := admitRowSecurityTable(schema, live, wanted); err != nil {
 		return RowSecurityReport{}, fmt.Errorf("admit row security target %s: %w: %w", target, ErrRowSecurityRefused, err)
 	}
-	report := RowSecurityReport{Schema: schema, Table: desired.Table(), Statements: []string{}}
-	if _, err := schemadiff.DiffWithRowSecurity(schema, live, wanted); err != nil {
-		for _, policy := range live.RowSecurity.Policies {
-			report.Statements = append(report.Statements, "DROP POLICY "+pgx.Identifier{policy.Name}.Sanitize()+" ON "+target)
-		}
-		security, err := schemadiff.RenderRowSecurity(schema, wanted)
-		if err != nil {
-			return RowSecurityReport{}, fmt.Errorf("render row security for %s: %w: %w", target, ErrRowSecurityRefused, err)
-		}
-		report.Statements = append(report.Statements, security...)
-
+	// Only what differs is dropped and created: a policy the file keeps as
+	// it is stays the same catalog row, and a reviewer reads only the
+	// policies that change. Preview, execution, and reviewed execution all
+	// derive the sequence here, from the live model read under the lock.
+	statements, err := schemadiff.RenderRowSecurityChanges(schema, live, wanted)
+	if err != nil {
+		return RowSecurityReport{}, fmt.Errorf("render row security for %s: %w: %w", target, ErrRowSecurityRefused, err)
 	}
+	report := RowSecurityReport{Schema: schema, Table: desired.Table(), Statements: statements}
 	// Checked under the target lock and before the review comparison, so a
 	// preview refuses the same policies an execution would. Creating a table
 	// needs no such check: no existing policy or view can read a table that

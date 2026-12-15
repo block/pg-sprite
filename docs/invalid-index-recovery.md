@@ -331,6 +331,13 @@ Finish the build, or roll it back in one of two ways:
   first. Submit the plain form: `DROP INDEX CONCURRENTLY` is refused, since PostgreSQL
   rejects it for a partitioned index.
 
+A build that is stopped (`cancelled-by-caller`, or `cancelled-externally` for a partition's
+build cancelled from outside) is not killed: the rerun recovers the interrupted partition's
+invalid index, and a unique build first removes its `ON ONLY` indexes that no partition
+index is attached to. One it kept or could not remove is named in the error with the plain
+`DROP INDEX` that finishes the rollback above
+([a stopped unique build](partitioned-index-build-design.md#a-stopped-unique-build)).
+
 Rolling back leaves two kinds of partition index behind, since neither is attached to the
 parent's: a partition index the killed build had built under its derived name but not yet
 attached, valid, and the invalid debris of a partition's concurrent build the kill

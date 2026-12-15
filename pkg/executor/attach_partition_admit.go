@@ -45,9 +45,12 @@ func AdmitAttachPartition(ctx context.Context, pool *pgxpool.Pool, sql string, a
 		searchPath: AttemptSearchPath(attach.ParentSchema, nil),
 		opts:       AttachPartitionOptions{AcceptDefaultWriteWindow: acceptDefaultWindow},
 	}
-	table, target, err := f.resolveTarget(ctx)
+	table, attached, target, err := f.resolveTarget(ctx)
 	if err != nil {
 		return false, err
+	}
+	if attached.found {
+		return false, nil
 	}
 	m, err := f.readMembership(ctx, table, target)
 	if err != nil {
@@ -67,14 +70,6 @@ func AdmitAttachPartition(ctx context.Context, pool *pgxpool.Pool, sql string, a
 // makes before it drops leftover proofs.
 func (f attachPartitionFlow) requireAttachedUnderStatement(ctx context.Context, table attachTable, target attachPartitionTarget, m attachMembership) error {
 	return briefTx{pool: f.pool}.read(ctx, "compare the bound of "+table.qualified(), func(ctx context.Context, q querier) error {
-		key, err := readAttachKey(ctx, q, target.parentOID)
-		if err != nil {
-			return err
-		}
-		reviewed, err := resolveAttachBound(ctx, q, key, f.attach.Bound)
-		if err != nil {
-			return err
-		}
-		return requireAttachedUnder(ctx, q, key, reviewed, target.bound, m.bound)
+		return requireAttachedUnderBound(ctx, q, target.parentOID, f.attach.Bound, target.bound, m.bound)
 	})
 }
