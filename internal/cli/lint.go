@@ -29,6 +29,9 @@ const onlineDDLReferenceURL = "https://github.com/block/pg-sprite/blob/main/docs
 // Offline — no database. A clean script prints the lint summary alone, or
 // the empty report under --json.
 func (c *LintCmd) runLint(in io.Reader, out io.Writer) error {
+	if c.SourceDir != "" {
+		return c.runSourceDir(out)
+	}
 	var src []byte
 	var err error
 	if c.Path == "" {
@@ -92,8 +95,14 @@ func (c *LintCmd) lintDesired(out io.Writer, src string) error {
 	if _, err := statement.ParseDesiredFile(src); err != nil {
 		return desiredFileRefusal(out, c.palette(out), c.JSON, false, err, "")
 	}
+	return c.writeDesiredClean(out, sourceName(c.Path))
+}
+
+// writeDesiredClean prints the result of a desired file the admission
+// accepted: the clean summary line in text, the empty lint report in JSON.
+func (c *LintCmd) writeDesiredClean(out io.Writer, name string) error {
 	if !c.JSON {
-		return writeLintText(out, c.palette(out), sourceName(c.Path), lint.EmptyReport(), false)
+		return writeLintText(out, c.palette(out), name, lint.EmptyReport(), false)
 	}
 	enc := json.NewEncoder(out)
 	enc.SetIndent("", "  ")

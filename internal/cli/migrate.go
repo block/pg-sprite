@@ -31,11 +31,14 @@ func (c *MigrateCmd) run(ctx context.Context, out io.Writer) error {
 	if c.Desired != "" {
 		return c.runDesired(ctx, out)
 	}
+	if c.DropTable != "" {
+		return c.runDropTable(ctx, out)
+	}
 	if c.DryRun {
 		return c.runDryRun(ctx, out)
 	}
 	logger := c.diag()
-	st, err := statement.ParseOne(c.Alter)
+	st, err := statement.ParseOneRemovingComments(c.Alter)
 	if err != nil {
 		return err
 	}
@@ -47,7 +50,7 @@ func (c *MigrateCmd) run(ctx context.Context, out io.Writer) error {
 	// resolves the locked table and executes. So does a single-index DROP
 	// INDEX, whose refusal depends on whether the index is partitioned.
 	if v, refused := migrate.Gate(st); refused && !c.acceptsRefusal(v) && !migrate.GateReadsCatalog(st) {
-		return c.emit(out, cliSaferIdiom(st, v))
+		return c.emitAlter(out, st, cliSaferIdiom(st, v))
 	}
 
 	pool, err := dbconn.NewPool(ctx, c.Config())
@@ -112,6 +115,7 @@ func (c *MigrateCmd) options(logger *slog.Logger) migrate.Options {
 			Restart:             c.Restart,
 		},
 		AcceptDefaultWriteWindow: c.AcceptDefaultWriteWindow,
+		RunLock:                  c.runLock(),
 	}
 }
 
@@ -179,6 +183,13 @@ func (c *MigrateCmd) retryPolicy() executor.RetryPolicy {
 		MaxBackoff:     c.LockBackoffMax,
 		HolderWait:     executor.DefaultHolderWait,
 	}
+}
+
+// emitAlter is emit for a verdict the --alter front door reaches without
+// migrate.Run, which discloses its own: the verdict says whether st's
+// comments were removed before it was gated and planned.
+func (c *MigrateCmd) emitAlter(out io.Writer, st statement.Statement, v verdict.Verdict) error {
+	return c.emit(out, migrate.DiscloseCommentsRemoved(st, v))
 }
 
 // emit prints the verdict in the selected format and returns the sentinel

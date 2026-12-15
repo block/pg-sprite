@@ -87,6 +87,39 @@ const (
 	// dropped before the new one is built, leaving the key without a
 	// unique rule while it builds.
 	CauseMovedUniqueRule UnsupportedCause = "moved-unique-rule"
+	// CauseExtensionMissing is IntrospectExtension's report that the
+	// extension a desired extension file declares is not installed. A plan
+	// for the file installs it in its place (CreateExtension).
+	CauseExtensionMissing UnsupportedCause = "extension-missing"
+	// CauseExtensionChanged refuses when the installed extension lives in
+	// another schema, or is at another version, than its desired file
+	// declares.
+	CauseExtensionChanged UnsupportedCause = "extension-changed"
+	// CauseExtensionUnavailable refuses when the server does not offer the
+	// extension a desired extension file declares, or not at the declared
+	// version (CheckExtensionAvailable).
+	CauseExtensionUnavailable UnsupportedCause = "extension-unavailable"
+	// CauseExtensionRequiresMissing refuses when the extension a desired
+	// extension file declares requires another extension the database
+	// lacks (CheckExtensionAvailable).
+	CauseExtensionRequiresMissing UnsupportedCause = "extension-requires-missing"
+	// CausePartitionParentMissing refuses a desired partitions file whose
+	// parent the schema does not hold: the parent's own desired file
+	// creates it first.
+	CausePartitionParentMissing UnsupportedCause = "partition-parent-missing"
+	// CausePartitionParentNotPartitioned refuses a desired partitions file
+	// whose parent is a relation that is not a partitioned table, which no
+	// partition can be created on.
+	CausePartitionParentNotPartitioned UnsupportedCause = "partition-parent-not-partitioned"
+	// CausePartitionParentDefault refuses a desired partitions file that
+	// would create a partition of a parent with a DEFAULT partition: the
+	// online attach opens a write window on the DEFAULT partition, which a
+	// desired-state plan does not accept.
+	CausePartitionParentDefault UnsupportedCause = "partition-parent-default"
+	// CausePartitionBoundOverlap refuses a desired partitions file that
+	// would create a partition whose bound overlaps a live partition's, or
+	// another partition the plan creates: PostgreSQL rejects the attach.
+	CausePartitionBoundOverlap UnsupportedCause = "partition-bound-overlap"
 	// CauseSequenceMissing is IntrospectSequence's report that the sequence
 	// a desired sequence file declares does not exist in the schema. A plan
 	// for the file creates the sequence in its place (CreateSequence).
@@ -108,7 +141,8 @@ const (
 )
 
 // UnsupportedCauses is the closed set of causes [Diff], [IntrospectEnumType],
-// [DiffEnumType], [IntrospectSequence], and [DiffSequence] refuse with.
+// [DiffEnumType], [IntrospectSequence], [DiffSequence], and [PartitionChanges]
+// refuse with.
 func UnsupportedCauses() []UnsupportedCause {
 	return []UnsupportedCause{
 		CauseRowSecurity,
@@ -133,6 +167,14 @@ func UnsupportedCauses() []UnsupportedCause {
 		CauseReferencedIndex,
 		CauseRenamedIndexName,
 		CauseMovedUniqueRule,
+		CauseExtensionMissing,
+		CauseExtensionChanged,
+		CauseExtensionUnavailable,
+		CauseExtensionRequiresMissing,
+		CausePartitionParentMissing,
+		CausePartitionParentNotPartitioned,
+		CausePartitionParentDefault,
+		CausePartitionBoundOverlap,
 		CauseSequenceMissing,
 		CauseSequenceKind,
 		CauseSequencePersistence,

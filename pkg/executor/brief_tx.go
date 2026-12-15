@@ -31,8 +31,14 @@ type briefTx struct {
 // always rolls it back when commit is false. A session that runs without a lock
 // or statement budget is refused, because a statement that waits without limit
 // holds the build hostage (LK-2).
+//
+// The transaction is READ COMMITTED whatever the session's default, so each
+// statement reads the catalog as committed when it starts: a step that locks a
+// table and then reads it sees what the lock settled. Under a REPEATABLE READ or
+// SERIALIZABLE default the snapshot would be taken by the first statement, before
+// the lock, and a later read would still see the catalog as it was then.
 func (b briefTx) run(ctx context.Context, what string, path []string, commit bool, fn func(context.Context, pgx.Tx) error) error {
-	tx, err := b.pool.Begin(ctx)
+	tx, err := b.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
 	if err != nil {
 		return fmt.Errorf("begin %s: %w", what, err)
 	}

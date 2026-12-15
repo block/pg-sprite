@@ -48,6 +48,11 @@ const (
 	// KindCreateEnumType is CREATE TYPE ... AS ENUM. It names a type, not
 	// a table, so it carries the type as its EnumType and no table target.
 	KindCreateEnumType
+	// KindCreateExtension is a plain CREATE EXTENSION: without IF NOT
+	// EXISTS or CASCADE. An extension is named by the database alone, not
+	// by a schema, so it carries the extension as its Extension and no
+	// table target. Every other CREATE EXTENSION is KindCatalogWork.
+	KindCreateExtension
 	// KindCreateSequence is a plain CREATE SEQUENCE: permanent, without
 	// IF NOT EXISTS or OWNED BY, named by at most a schema and a name. It
 	// names a sequence, not a table, so it carries the sequence as its
@@ -73,6 +78,7 @@ func Kinds() []Kind {
 		KindRenameIndex,
 		KindAddEnumValue,
 		KindCreateEnumType,
+		KindCreateExtension,
 		KindCreateSequence,
 	}
 }
@@ -102,6 +108,8 @@ func (k Kind) String() string {
 		return "ALTER TYPE ADD VALUE"
 	case KindCreateEnumType:
 		return "CREATE TYPE AS ENUM"
+	case KindCreateExtension:
+		return "CREATE EXTENSION"
 	case KindCreateSequence:
 		return "CREATE SEQUENCE"
 	default:
@@ -129,11 +137,19 @@ type Statement struct {
 	sequence       TableName
 	sequenceParams SequenceParams
 	sequenceReason string
+	extension      ExtensionSpec
 	cascades       bool
 	buildsIndex    bool
 	// finalizesDetach is true for an ALTER TABLE with a DETACH
 	// PARTITION ... FINALIZE subcommand.
 	finalizesDetach bool
+	// commentsRemoved is true for a statement ParseOneRemovingComments
+	// blanked comments out of.
+	commentsRemoved bool
+	// shown is the submitted text with each comment closed up to one space
+	// when commentsRemoved, which Shown returns in place of the blanked
+	// text.
+	shown string
 }
 
 // IndexTarget identifies whether an index-maintenance statement's scope
@@ -223,6 +239,22 @@ func (s Statement) Table() string { return s.table }
 // Concurrent reports whether an index statement used its CONCURRENTLY form.
 // It is always false for non-index kinds.
 func (s Statement) Concurrent() bool { return s.concurrent }
+
+// CommentsRemoved reports whether ParseOneRemovingComments removed comments
+// from the submitted text, so SQL is not the text as submitted. It is false
+// for every statement ParseOne returns.
+func (s Statement) CommentsRemoved() bool { return s.commentsRemoved }
+
+// Shown returns the statement as a report shows it: SQL, or for a statement
+// whose comments were removed, the submitted text with each comment and the
+// whitespace around it closed up to one space, since SQL then holds a run
+// of spaces where each comment was. It is for showing, not running.
+func (s Statement) Shown() string {
+	if s.commentsRemoved {
+		return s.shown
+	}
+	return s.sql
+}
 
 // IndexTarget returns the typed target shape of an index-maintenance statement.
 func (s Statement) IndexTarget() IndexTarget { return s.indexTarget }
@@ -416,6 +448,24 @@ func ParseOne(sql string) (Statement, error) {
 		st.kind = KindCreateEnumType
 		st.enumType = name
 		st.enumLabels = labels
+	case node.GetCreateExtensionStmt() != nil:
+		// A plain CREATE EXTENSION is KindCreateExtension. CASCADE stays
+		// catalog work, which the gate refuses as direct operator work, and
+		// so does IF NOT EXISTS: imperatively it reports success over an
+		// extension of any schema and version, so the engine could confirm
+		// nothing it created. A desired extension file takes IF NOT EXISTS
+		// through its own door.
+		spec, ifNotExists, err := createdExtension(node.GetCreateExtensionStmt())
+		if err != nil {
+			st.kind = KindCatalogWork
+			return st, nil
+		}
+		if ifNotExists {
+			st.kind = KindCatalogWork
+			return st, nil
+		}
+		st.kind = KindCreateExtension
+		st.extension = spec
 	case node.GetCreateSeqStmt() != nil:
 		// A plain CREATE SEQUENCE is KindCreateSequence. One the engine does
 		// not run as a plain create, such as OWNED BY or IF NOT EXISTS,

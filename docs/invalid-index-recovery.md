@@ -331,21 +331,12 @@ Finish the build, or roll it back in one of two ways:
   first. Submit the plain form: `DROP INDEX CONCURRENTLY` is refused, since PostgreSQL
   rejects it for a partitioned index.
 
-A build its caller stops (`cancelled-by-caller`) is not killed: it leaves the invalid
-index of the partition build it interrupted for the rerun, which proves it abandoned,
-drops it, and builds it again, and a unique build also removes, within
-`sessionCleanupTimeout` of the stop, the parent's `ON ONLY` index and each sub-partitioned
-partition's when this run created it and no partition index is attached to it. One the
-cleanup could not remove (its lock was not granted within the cap, or its proof refused)
-is named in the error with the plain `DROP INDEX` that removes it
-(`PartitionedIndexCancelError.Remaining`): finish or roll it back as above
-([design](partitioned-index-build-design.md#a-unique-build-its-caller-stops)).
-A build cancelled from outside (`cancelled-externally`: `Tracker.CancelBuild`, or
-`pg_cancel_backend` on one of its backends) leaves and removes the same, within
-`sessionCleanupTimeout` of the cleanup's start, once it has proven in the drop's own
-transaction that its table lock is still held by its lock session; when it cannot prove
-that, it drops nothing and names each index the same way
-([design](partitioned-index-build-design.md#a-unique-build-cancelled-from-outside)).
+A build that is stopped (`cancelled-by-caller`, or `cancelled-externally` for a partition's
+build cancelled from outside) is not killed: the rerun recovers the interrupted partition's
+invalid index, and a unique build first removes its `ON ONLY` indexes that no partition
+index is attached to. One it kept or could not remove is named in the error with the plain
+`DROP INDEX` that finishes the rollback above
+([a stopped unique build](partitioned-index-build-design.md#a-stopped-unique-build)).
 
 Rolling back leaves two kinds of partition index behind, since neither is attached to the
 parent's: a partition index the killed build had built under its derived name but not yet

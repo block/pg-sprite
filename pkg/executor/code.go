@@ -203,8 +203,9 @@ const (
 	// is a plain one with inheritance children, or a partitioned one with a
 	// foreign table or an unfinished detach below it, or the parent's
 	// DEFAULT partition is not a plain or
-	// partitioned table, or has a partition below it that is neither;
-	// nothing was added.
+	// partitioned table, or has a partition below it that is neither; or,
+	// for the online create of a partition, a table of its name holds rows
+	// or is a partitioned table; nothing was added.
 	CodeAttachPartitionTable Code = "attach-partition-table"
 	// CodeAttachPartitionDefaultWindow: the parent has a DEFAULT partition
 	// and the caller did not accept the write window its proof opens;
@@ -401,6 +402,9 @@ const (
 	// drop because a view, another table's foreign key, or another object
 	// depends on the table; nothing was dropped.
 	CodeDroppedTableHasDependents Code = "dropped-table-has-dependents"
+	// CodeQuarantineSchemaExists: the schema a reviewed table drop was to
+	// move the table into already exists; nothing was moved.
+	CodeQuarantineSchemaExists Code = "quarantine-schema-exists"
 	// CodeValidatedConstraintDrift: the constraint a planned VALIDATE
 	// CONSTRAINT validates was dropped or replaced after planning, read
 	// again under the table's lock; nothing was validated. Re-plan against
@@ -439,6 +443,13 @@ const (
 	// back and nothing was created. Plan again against the catalog as it
 	// stands.
 	CodeEnumTypeCreateMismatch Code = "enum-type-create-mismatch"
+	// CodeExtensionCreateMismatch: a CREATE EXTENSION did not install, in
+	// its own transaction, the extension the engine proved absent, in the
+	// schema it checked, at the declared version, and owned by the named
+	// create owner when there is one; the attempt rolled back and nothing
+	// was installed.
+	// Plan again against the catalog as it stands.
+	CodeExtensionCreateMismatch Code = "extension-create-mismatch"
 	// CodeSequenceCreateMismatch: a CREATE SEQUENCE did not create, in its
 	// own transaction, the sequence the engine proved absent with the
 	// statement's parameters and the expected owner; the attempt rolled
@@ -581,6 +592,7 @@ func Codes() []Code {
 		CodeDroppedObjectHasDescendants,
 		CodeDroppedTableHasParent,
 		CodeDroppedTableHasDependents,
+		CodeQuarantineSchemaExists,
 		CodeDroppedColumnPartitionKey,
 		CodeDroppedColumnPartitionDependent,
 		CodeValidatedConstraintDrift,
@@ -590,6 +602,7 @@ func Codes() []Code {
 		CodeEnumLabelExists,
 		CodeEnumNeighborMissing,
 		CodeEnumTypeCreateMismatch,
+		CodeExtensionCreateMismatch,
 		CodeSequenceCreateMismatch,
 		CodeTableNotFound,
 		CodeDataFault,
@@ -672,6 +685,7 @@ func (c Code) Permanent() bool {
 		CodeDroppedObjectHasDescendants,
 		CodeDroppedTableHasParent,
 		CodeDroppedTableHasDependents,
+		CodeQuarantineSchemaExists,
 		CodeDroppedColumnPartitionKey,
 		CodeDroppedColumnPartitionDependent,
 		CodeValidatedConstraintDrift,
@@ -681,6 +695,7 @@ func (c Code) Permanent() bool {
 		CodeEnumLabelExists,
 		CodeEnumNeighborMissing,
 		CodeEnumTypeCreateMismatch,
+		CodeExtensionCreateMismatch,
 		CodeSequenceCreateMismatch,
 		CodeTableNotFound,
 		CodeDataFault,
@@ -717,9 +732,9 @@ func OutcomeCode(err error) Code {
 		}
 		return OutcomeCode(stepErr.Err)
 	}
-	// A partitioned build its caller stopped carries the interrupted step's
-	// error, often a leaf's *InvalidIndexError that a rerun recovers; the
-	// caller's stop is what the code names.
+	// A partitioned build stopped by its caller or from outside carries the
+	// interrupted step's error, often a leaf's *InvalidIndexError that a
+	// rerun recovers; the stop is what the code names.
 	if cancelErr, ok := errors.AsType[*PartitionedIndexCancelError](err); ok {
 		return cancelErr.Code()
 	}
@@ -930,6 +945,8 @@ func sentinelCode(err error) Code {
 		return CodeDroppedTableHasParent
 	case errors.Is(err, ErrDroppedTableHasDependents):
 		return CodeDroppedTableHasDependents
+	case errors.Is(err, ErrQuarantineSchemaExists):
+		return CodeQuarantineSchemaExists
 	case errors.Is(err, ErrDroppedColumnPartitionKey):
 		return CodeDroppedColumnPartitionKey
 	case errors.Is(err, ErrDroppedColumnPartitionDependent):
@@ -948,6 +965,8 @@ func sentinelCode(err error) Code {
 		return CodeEnumNeighborMissing
 	case errors.Is(err, ErrEnumTypeCreateMismatch):
 		return CodeEnumTypeCreateMismatch
+	case errors.Is(err, ErrExtensionCreateMismatch):
+		return CodeExtensionCreateMismatch
 	case errors.Is(err, ErrSequenceCreateMismatch):
 		return CodeSequenceCreateMismatch
 	case errors.Is(err, ErrTableNotFound):

@@ -16,6 +16,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/jackc/pgx/v5"
@@ -103,7 +104,8 @@ func (f *partitionedIndexFlow) unwindUniqueDataFault(ctx context.Context, err er
 
 	roots := append([]relationFacts{f.parent}, f.openSubIndexes...)
 	var rootsErr error
-	out.Removed, out.Remaining, rootsErr = f.unwindRoots(ctx, roots, unwindWithAttached, lock)
+	// unwindWithAttached keeps no root, so nothing is reported kept.
+	out.Removed, _, out.Remaining, rootsErr = f.unwindRoots(ctx, roots, unwindWithAttached, lock)
 	if rootsErr != nil {
 		unwindErrs = append(unwindErrs, rootsErr)
 	}
@@ -149,13 +151,16 @@ const (
 )
 
 // unwindRoots removes roots under scope and reads back, by identity, which
-// are gone, returning their quoted names as removed and the rest as
-// remaining, with why any remain. What the transaction removed is read back
-// rather than inferred from its error, so a COMMIT whose outcome is unknown
-// names only what is still there.
-func (f *partitionedIndexFlow) unwindRoots(ctx context.Context, roots []relationFacts, scope unwindScope, lock *dbconn.TableLockSession) (removed, remaining []string, err error) {
+// are gone, returning their quoted names as removed, the roots
+// unwindUnattachedOnly left on purpose because partition indexes are
+// attached under them as kept, and the rest as remaining, with why any
+// remain. What the transaction removed is read back rather than inferred
+// from its error, so a COMMIT whose outcome is unknown names only what is
+// still there.
+func (f *partitionedIndexFlow) unwindRoots(ctx context.Context, roots []relationFacts, scope unwindScope, lock *dbconn.TableLockSession) (removed, kept, remaining []string, err error) {
 	var errs []error
-	if removeErr := f.removeUnwindRoots(ctx, roots, scope, lock); removeErr != nil {
+	keptOIDs, removeErr := f.removeUnwindRoots(ctx, roots, scope, lock)
+	if removeErr != nil {
 		errs = append(errs, removeErr)
 	}
 	present, readErr := f.presentRoots(ctx, roots)
@@ -164,13 +169,18 @@ func (f *partitionedIndexFlow) unwindRoots(ctx context.Context, roots []relation
 	}
 	for _, root := range roots {
 		name := pgx.Identifier{root.schema, root.name}.Sanitize()
-		if readErr != nil || present[root.oid] {
+		switch {
+		case readErr != nil:
 			remaining = append(remaining, name)
-			continue
+		case !present[root.oid]:
+			removed = append(removed, name)
+		case slices.Contains(keptOIDs, root.oid):
+			kept = append(kept, name)
+		default:
+			remaining = append(remaining, name)
 		}
-		removed = append(removed, name)
 	}
-	return removed, remaining, errors.Join(errs...)
+	return removed, kept, remaining, errors.Join(errs...)
 }
 
 // removeUnwindRoots drops the parent's index and each sub-partitioned
@@ -185,11 +195,11 @@ func (f *partitionedIndexFlow) unwindRoots(ctx context.Context, roots []relation
 // server cancels one side, and a cancelled step committed nothing. The drop
 // builds and scans nothing, so the locks are held for catalog work alone.
 // Under unwindUnattachedOnly a root with an index attached under it is left
-// in place, and the returned error says so, while the other roots are still
-// dropped in the same transaction.
-func (f *partitionedIndexFlow) removeUnwindRoots(ctx context.Context, roots []relationFacts, scope unwindScope, lock *dbconn.TableLockSession) error {
+// in place and returned as kept, while the other roots are still dropped in
+// the same transaction.
+func (f *partitionedIndexFlow) removeUnwindRoots(ctx context.Context, roots []relationFacts, scope unwindScope, lock *dbconn.TableLockSession) ([]uint32, error) {
 	table := qualifiedName(f.target.schema, f.target.table)
-	var kept []error
+	var kept []uint32
 	err := f.tx.run(ctx, "remove the indexes of the stopped unique build on "+table, catalogReadPath(), true, func(ctx context.Context, tx pgx.Tx) error {
 		kept = nil
 		// INV: LK-2 — the tree's ACCESS EXCLUSIVE locks are each bounded by
@@ -227,7 +237,7 @@ func (f *partitionedIndexFlow) removeUnwindRoots(ctx context.Context, roots []re
 			// resumed, with nothing adopted attached under it.
 			descendants, err := f.proveUnwindRoot(ctx, tx, root, scope)
 			if errors.Is(err, errUnwindRootInUse) {
-				kept = append(kept, err)
+				kept = append(kept, root.oid)
 				continue
 			}
 			if err != nil {
@@ -255,9 +265,9 @@ func (f *partitionedIndexFlow) removeUnwindRoots(ctx context.Context, roots []re
 		return nil
 	})
 	if err != nil {
-		return err
+		return nil, err
 	}
-	return errors.Join(kept...)
+	return kept, nil
 }
 
 // errUnwindRootInUse marks a root the cleanup after a caller's stop leaves
