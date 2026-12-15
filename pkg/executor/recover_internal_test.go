@@ -280,7 +280,7 @@ func TestDropQuarantinedIndexFailsClosedOnStaleEntry(t *testing.T) {
 		name := quarantine(t, f)
 		f.makeValid(t, name)
 
-		_, err := dropQuarantinedIndex(t.Context(), f.pool, f.target, f.existing, budget)
+		_, err := dropQuarantinedIndex(t.Context(), f.pool, f.pool, f.target, f.existing, budget)
 
 		require.ErrorIs(t, err, ErrAbandonmentUnproven)
 		var invalidErr *InvalidIndexError
@@ -295,7 +295,7 @@ func TestDropQuarantinedIndexFailsClosedOnStaleEntry(t *testing.T) {
 		quarantine(t, f)
 		f.exec(t, "ALTER INDEX %s.%s RENAME TO idx_reclaimed", f.schema, quarantineName(f.existing.oid))
 
-		_, err := dropQuarantinedIndex(t.Context(), f.pool, f.target, f.existing, budget)
+		_, err := dropQuarantinedIndex(t.Context(), f.pool, f.pool, f.target, f.existing, budget)
 
 		require.ErrorIs(t, err, ErrAbandonmentUnproven)
 		assert.Equal(t, "idx_reclaimed", f.indexName(t), "the entry keeps the mover's name")
@@ -305,7 +305,7 @@ func TestDropQuarantinedIndexFailsClosedOnStaleEntry(t *testing.T) {
 		f := newStaleProofFixture(t)
 		name := quarantine(t, f)
 
-		dropped, err := dropQuarantinedIndex(t.Context(), f.pool, f.target, f.existing, budget)
+		dropped, err := dropQuarantinedIndex(t.Context(), f.pool, f.pool, f.target, f.existing, budget)
 
 		require.NoError(t, err)
 		assert.Equal(t, DroppedIndex{Schema: f.schema, Index: name, IndexOID: f.existing.oid, Duration: dropped.Duration}, dropped)

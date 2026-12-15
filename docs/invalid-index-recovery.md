@@ -131,6 +131,20 @@ quarantined entries still finishes within the budget the caller gave it — or r
 mode the caller's cancellation bounds the statements, as for the build; the lock waits keep
 their five-second bound in either mode.
 
+When the caller's context ends while a `DROP INDEX CONCURRENTLY` runs, the client gives up at
+once, but the server stops the statement only when a cancel request reaches it. So before
+it returns, the recovery cancels that drop's backend itself — by its pid, and only while
+that backend still runs this drop — waits until `pg_stat_activity` shows it stopped, and
+reads the entry back by OID, on its own session, detached from the ended context and capped
+at five seconds (`sessionCleanupTimeout`). A recovery stopped mid-drop therefore returns at
+most five seconds after the stop, in caller-owned mode too, and leaves no drop running. An
+entry still there is named in the error under its quarantine name with the
+`DROP INDEX CONCURRENTLY` that removes it, and the error still matches the stop
+(`cancelled-by-caller`); an entry the drop removed before the cancel reached it is
+reported dropped. Every caller of the recovery gets this: `RebuildAbandonedIndex`,
+`DropAbandonedIndex`, a concurrent build step's own recovery of its debris (the online
+attach, the partitioned key and index builds), and a partitioned unique build's unwind.
+
 `executor.DropAbandonedIndex` takes the same statement and budget and performs steps 1
 and 2 — the same proof, quarantine, and drops — but stops before step 3. Its report
 therefore leaves `Build` zero, and it needs two pool connections rather than three: its own

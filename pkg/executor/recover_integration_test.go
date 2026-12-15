@@ -25,6 +25,19 @@ func quarantinedName(oid uint32) string {
 	return fmt.Sprintf("pgsprite_abandoned_%d", oid)
 }
 
+// runningConcurrentDrops counts the backends of the pool's database still
+// executing a DROP INDEX CONCURRENTLY.
+func runningConcurrentDrops(t *testing.T, pool *pgxpool.Pool) int {
+	t.Helper()
+	var n int
+	require.NoError(t, pool.QueryRow(context.WithoutCancel(t.Context()), `
+		SELECT count(*) FROM pg_stat_activity
+		 WHERE datname = current_database()
+		   AND state = 'active'
+		   AND query LIKE 'DROP INDEX CONCURRENTLY %'`).Scan(&n))
+	return n
+}
+
 // indexOID returns the catalog identity of the named index.
 func indexOID(t *testing.T, pool *pgxpool.Pool, schema, index string) uint32 {
 	t.Helper()
@@ -716,8 +729,17 @@ func TestRebuildAbandonedIndexReportsItsCallerCancellingTheDrop(t *testing.T) {
 		return err == nil && waiting
 	}, 10*time.Second, 20*time.Millisecond, "the drop must be waiting on the held table lock")
 	cancel()
+	cancelled := time.Now()
 
 	err = <-done
+	elapsed := time.Since(cancelled)
+	running := runningConcurrentDrops(t, pool)
+	t.Logf("the recovery returned %s after the cancel", elapsed)
+	assert.Less(t, elapsed, 6*time.Second, "the recovery returns within one sessionCleanupTimeout of the cancel")
+	assert.Zero(t, running, "no DROP INDEX CONCURRENTLY of the recovery runs on after it returned")
+	quarantined := pgx.Identifier{schema, quarantinedName(debris)}.Sanitize()
+	assert.Contains(t, err.Error(), "DROP INDEX CONCURRENTLY "+quarantined,
+		"the error names the index as it is now in the catalog, with the statement that removes it")
 	require.ErrorIs(t, err, executor.ErrCancelledByCaller)
 	assert.NotErrorIs(t, err, executor.ErrCancelledExternally)
 	var budgetErr *executor.BudgetError
