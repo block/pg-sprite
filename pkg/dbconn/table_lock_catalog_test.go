@@ -18,6 +18,7 @@ func TestAdvisoryLockReadsQualifyEveryRelationFunctionCastAndOperator(t *testing
 		"tableLockObjIDSQL":           "SELECT " + tableLockObjIDSQL,
 		"tableLockHolderSQL":          tableLockHolderSQL,
 		"sessionHoldsAdvisoryLockSQL": sessionHoldsAdvisoryLockSQL,
+		"runLockHoldersSQL":           runLockHoldersSQL,
 	} {
 		t.Run(name, func(t *testing.T) {
 			testutil.AssertCatalogQualified(t, query)

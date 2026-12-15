@@ -569,8 +569,9 @@ func TestAttachBoundCheckRefusesAValueTheKeyTypeRejects(t *testing.T) {
 
 // Keys the server's proof cannot match are refused from the catalog,
 // before anything is added: a hash key of a collatable type, whose
-// partition constraint carries no input collation, and a key with an
-// explicit COLLATE.
+// partition constraint carries no input collation, and a key expression
+// with an explicit COLLATE, whose text the printed key does not give apart
+// from it.
 func TestAttachBoundCheckRefusesUnprovableKeys(t *testing.T) {
 	withAttachProofServer(t, func(t *testing.T, newFixture func(t *testing.T) attachProofFixture) {
 		t.Run("hash on text", func(t *testing.T) {
@@ -587,12 +588,12 @@ func TestAttachBoundCheckRefusesUnprovableKeys(t *testing.T) {
 				FOR VALUES WITH (MODULUS 2, REMAINDER 0)`)
 			require.ErrorIs(t, err, errAttachBoundUnprovable)
 		})
-		t.Run("explicit COLLATE", func(t *testing.T) {
+		t.Run("expression with an explicit COLLATE", func(t *testing.T) {
 			f := newFixture(t)
 			f.exec(t, `
 				CREATE TABLE %[1]s.tags (
 					name text
-				) PARTITION BY LIST (name COLLATE "C");
+				) PARTITION BY LIST (lower(name) COLLATE "C");
 				CREATE TABLE %[1]s.tags_a (
 					name text
 				)`)

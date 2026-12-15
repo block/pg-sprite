@@ -72,7 +72,7 @@ Every example on this page that runs a copy-and-swap carries the flag.
 | | Live (default) | Offline (`--block-writes SCHEMA.TABLE`) |
 | --- | --- | --- |
 | Application writes during the run | Keep working. pg-sprite reads them from the WAL through a logical replication slot and replays them onto the shadow. | Refused. pg-sprite fences the table with a trigger, and every write fails with SQLSTATE `55006` until the swap commits. If the run stops or is killed first, writes keep failing until you finish or discard it ([below](#stop-resume-and-start-over)). |
-| Server requirements | `wal_level = logical`, a free replication slot (none for a resume whose own slot still stands, even a lost one), and two free WAL senders | None beyond the copy itself |
+| Server requirements | `wal_level = logical`, a free replication slot (none for a resume whose own slot still stands, even a lost one), and two free WAL senders (a resume that only finishes a committed swap needs no free slot, and one free WAL sender while its slot stands, to drop it) | None beyond the copy itself |
 | Holds on the server while it runs | A replication slot, which keeps WAL until pg-sprite consumes it | A trigger on the table |
 | Run time | Copy, then catch up with the writes made meanwhile, verify, swap | Copy, verify, swap |
 
@@ -536,6 +536,11 @@ letting the swap roll back after the whole copy; see
 [engine-role.md](engine-role.md#extended-statistics-at-the-swap).
 
 ## Stop, resume, and start over
+
+A live run killed with `SIGKILL` partway through its copy, found with `status`, resumed with
+the same command, and checked with `reap --dry-run`:
+
+![pg-sprite copy-and-swap killed during its copy, then status, the resume, the catalog, and reap --dry-run](demos/copy-swap-resume.gif)
 
 | You want to | Do this |
 | --- | --- |

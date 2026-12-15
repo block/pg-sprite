@@ -630,6 +630,74 @@ func TestAddNotValidRefusals(t *testing.T) {
 	}
 }
 
+// A CHECK replaced under its own name in one statement keeps the drop and
+// gains NOT VALID on the add, so the swap stays one brief statement and the
+// rows are read by the VALIDATE that follows it. Nothing else of the
+// statement changes.
+func TestReplaceCheckNotValidMarksTheAddNotValid(t *testing.T) {
+	sql := `ALTER TABLE app.moderation_reports
+		DROP CONSTRAINT moderation_reports_status_check,
+		ADD CONSTRAINT moderation_reports_status_check CHECK (status IN ('open', 'processing', 'closed'))`
+
+	safer, name, err := statement.ReplaceCheckNotValid(sql)
+	require.NoError(t, err)
+	assert.Equal(t, "moderation_reports_status_check", name)
+	assert.Equal(t, "ALTER TABLE app.moderation_reports "+
+		"DROP CONSTRAINT moderation_reports_status_check, "+
+		"ADD CONSTRAINT moderation_reports_status_check CHECK (status IN ('open', 'processing', 'closed')) NOT VALID", safer)
+}
+
+// NO INHERIT survives the rewrite: the replaced CHECK still stops at the
+// table, as the submitted statement asked.
+func TestReplaceCheckNotValidKeepsNoInherit(t *testing.T) {
+	sql := `ALTER TABLE t
+		DROP CONSTRAINT t_qty_check,
+		ADD CONSTRAINT t_qty_check CHECK (qty > 0) NO INHERIT`
+
+	safer, _, err := statement.ReplaceCheckNotValid(sql)
+	require.NoError(t, err)
+	assert.Equal(t, "ALTER TABLE t DROP CONSTRAINT t_qty_check, ADD CONSTRAINT t_qty_check CHECK (qty > 0) NO INHERIT NOT VALID", safer)
+}
+
+// Only the exact DROP-then-ADD CHECK shape under one name is rewritten;
+// every other statement is refused typed, so the planner keeps its refusal.
+func TestReplaceCheckNotValidRefusals(t *testing.T) {
+	cases := []struct {
+		name string
+		sql  string
+	}{
+		{"a lone add", `ALTER TABLE t ADD CONSTRAINT c CHECK (a > 0)`},
+		{"another name", `ALTER TABLE t
+			DROP CONSTRAINT c,
+			ADD CONSTRAINT d CHECK (a > 0)`},
+		{"an unnamed add", `ALTER TABLE t
+			DROP CONSTRAINT c,
+			ADD CHECK (a > 0)`},
+		{"the add written first", `ALTER TABLE t
+			ADD CONSTRAINT c CHECK (a > 0),
+			DROP CONSTRAINT c`},
+		{"already NOT VALID", `ALTER TABLE t
+			DROP CONSTRAINT c,
+			ADD CONSTRAINT c CHECK (a > 0) NOT VALID`},
+		{"a foreign key", `ALTER TABLE t
+			DROP CONSTRAINT c,
+			ADD CONSTRAINT c FOREIGN KEY (a) REFERENCES u (id)`},
+		{"a CASCADE drop", `ALTER TABLE t
+			DROP CONSTRAINT c CASCADE,
+			ADD CONSTRAINT c CHECK (a > 0)`},
+		{"a third command", `ALTER TABLE t
+			DROP CONSTRAINT c,
+			ADD CONSTRAINT c CHECK (a > 0),
+			DROP COLUMN b`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, _, err := statement.ReplaceCheckNotValid(tc.sql)
+			assert.ErrorIs(t, err, statement.ErrNotValidNotApplicable)
+		})
+	}
+}
+
 // A drop-index operation names what it discards: the label carries the
 // (qualified) index name so a destructive decision is never anonymous.
 func TestParseOpsDropIndexCapturesName(t *testing.T) {
