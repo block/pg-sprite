@@ -58,7 +58,7 @@
     display: flex; flex-direction: column; justify-content: flex-start;
   }
   pre {
-    margin: 0; color: var(--foreground); white-space: pre;
+    margin: 0; color: var(--foreground); white-space: pre-wrap; overflow-wrap: anywhere;
     font: 14px/18px "JetBrains Mono", "SF Mono", Menlo, Consolas, monospace;
   }
   .prompt { color: var(--ok); }
@@ -88,7 +88,7 @@
   </div>
   <footer>
     <span class="caption" id="caption"></span>
-    <span class="note">Recorded output from a disposable demo database, psql run in its container · pauses shortened</span>
+    <span class="note" id="note"></span>
   </footer>
 <script>
   const theme = window.terminalTheme;
@@ -98,6 +98,8 @@
   const ENTER_PAUSE = 0.4;   // seconds between typing and output
   const LINE_RATE = 60;      // output lines per second
   const FINAL_HOLD = 3;      // seconds every step shows green at the end
+  const SCROLL_AFTER = 0.45; // share of a pause shown at the top of tall output
+  const SCROLL_TIME = 0.8;   // seconds tall output takes to scroll to its end
 
   let recording = null;
   let timeline = [];
@@ -166,6 +168,8 @@
     recording = rec;
     document.getElementById('title').textContent = rec.title;
     document.getElementById('subtitle').textContent = rec.subtitle || '';
+    document.getElementById('note').textContent = rec.note ||
+      'Recorded output from a disposable demo database, psql run in its container · pauses shortened';
     const badge = document.getElementById('badge');
     badge.textContent = rec.badge || '';
     badge.style.display = rec.badge ? '' : 'none';
@@ -178,7 +182,7 @@
       const typing = Math.min(TYPE_MAX, step.command.length / TYPE_RATE);
       const reveal = lines.length / LINE_RATE;
       const hold = clamp(1.5 + 0.12 * lines.length, 2.5, 6);
-      const entry = { step, lines, start, typing, reveal, end: start + typing + ENTER_PAUSE + reveal + hold };
+      const entry = { step, lines, start, typing, reveal, hold, end: start + typing + ENTER_PAUSE + reveal + hold };
       start = entry.end;
       return entry;
     });
@@ -210,13 +214,19 @@
     }
     const screen = document.getElementById('screen');
     screen.innerHTML = html;
-    // Keep the newest lines in view, as a terminal scrolls.
+    // Output taller than the window holds at the top, with the command in
+    // view, for the first part of the pause, then scrolls to its last line,
+    // as a reader would scroll back through it.
     const viewport = document.getElementById('viewport');
-    const overflow = screen.offsetHeight - (viewport.clientHeight - 28);
-    screen.style.marginTop = overflow > 0 ? -overflow + 'px' : '0';
-    // What this frame shows: the step, whether every step is done, and the
-    // terminal text. The renderer merges frames whose key is unchanged.
-    return JSON.stringify([index, finished, html]);
+    const overflow = Math.max(0, screen.offsetHeight - (viewport.clientHeight - 28));
+    const scrollAt = outputAt + entry.reveal + entry.hold * SCROLL_AFTER;
+    const scrolled = clamp((local - scrollAt) / SCROLL_TIME, 0, 1);
+    const offset = Math.round(overflow * scrolled);
+    screen.style.marginTop = -offset + 'px';
+    // What this frame shows: the step, whether every step is done, the
+    // terminal text, and how far it is scrolled. The renderer merges
+    // frames whose key is unchanged.
+    return JSON.stringify([index, finished, html, offset]);
   };
 </script>
 </body>

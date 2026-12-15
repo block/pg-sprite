@@ -164,3 +164,69 @@ func TestAttachPartitionOnlineAttachesThreeLevelsDownWithoutAScan(t *testing.T) 
 			"FOR VALUES FROM (0) TO (10)")
 	})
 }
+
+// orders_eu's DEFAULT partition holds what none of orders_eu's own
+// partitions does, and only rows of region 'eu': the server's DEFAULT
+// constraint is orders_eu's constraint ANDed with the NOT of the January
+// bound. The table's proof carries both, so the ATTACH scans nothing.
+func TestAttachPartitionOnlineAttachesADefaultPartitionUnderASubPartitionedParentWithoutAScan(t *testing.T) {
+	withAttachProofServer(t, func(t *testing.T, newFixture func(t *testing.T) attachProofFixture) {
+		f := newFixture(t)
+		f.exec(t, `
+			CREATE TABLE %[1]s.orders (
+				id bigint NOT NULL,
+				region text NOT NULL,
+				day date NOT NULL
+			) PARTITION BY LIST (region);
+			CREATE TABLE %[1]s.orders_eu PARTITION OF %[1]s.orders
+				FOR VALUES IN ('eu')
+				PARTITION BY RANGE (day);
+			CREATE TABLE %[1]s.orders_eu_2027_01 PARTITION OF %[1]s.orders_eu
+				FOR VALUES FROM ('2027-01-01') TO ('2027-02-01');
+			CREATE TABLE %[1]s.orders_eu_rest (
+				id bigint NOT NULL,
+				region text NOT NULL,
+				day date NOT NULL
+			);
+			INSERT INTO %[1]s.orders_eu_rest VALUES (1, 'eu', '2027-03-01')`)
+
+		f.requireDefaultAttachedWithoutAScan(t, "orders_eu", "orders_eu_rest", `ALTER TABLE %[1]s.orders_eu
+			ATTACH PARTITION %[1]s.orders_eu_rest
+			DEFAULT`)
+	})
+}
+
+// A row of region 'us' outside the January bound fits orders_eu's DEFAULT
+// partition by the bound alone, but not orders_eu's own constraint. The
+// table's proof carries that constraint, so its VALIDATE finds the row
+// while writes go on, and nothing is attached.
+func TestAttachPartitionOnlineDefaultUnderASubPartitionedParentStopsOnARowOutsideTheParent(t *testing.T) {
+	withAttachProofServer(t, func(t *testing.T, newFixture func(t *testing.T) attachProofFixture) {
+		f := newFixture(t)
+		f.exec(t, `
+			CREATE TABLE %[1]s.orders (
+				id bigint NOT NULL,
+				region text NOT NULL,
+				day date NOT NULL
+			) PARTITION BY LIST (region);
+			CREATE TABLE %[1]s.orders_eu PARTITION OF %[1]s.orders
+				FOR VALUES IN ('eu')
+				PARTITION BY RANGE (day);
+			CREATE TABLE %[1]s.orders_eu_rest (
+				id bigint NOT NULL,
+				region text NOT NULL,
+				day date NOT NULL
+			);
+			INSERT INTO %[1]s.orders_eu_rest VALUES (1, 'us', '2027-03-01')`)
+
+		_, err := f.attachOnlineTo(t, "orders_eu", f.pool, `ALTER TABLE %[1]s.orders_eu
+			ATTACH PARTITION %[1]s.orders_eu_rest
+			DEFAULT`, attachFlowOptions, RunStep{})
+		violation, ok := errors.AsType[*AttachProofViolationError](err)
+		require.True(t, ok, "want an *AttachProofViolationError, got %v", err)
+		assert.Equal(t, "orders_eu_rest", violation.Table)
+		assert.Equal(t, AttachProofViolationBound, violation.Kind)
+		assert.Equal(t, CodeDataFault, OutcomeCode(err))
+		assert.Empty(t, f.partitionBound(t, "orders_eu_rest"))
+	})
+}
