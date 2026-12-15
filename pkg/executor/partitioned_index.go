@@ -135,7 +135,14 @@ type PartitionedIndexReport struct {
 // index — under the tree's ACCESS EXCLUSIVE lock and the failed build's
 // recovery proof, each bounded, and returns a *PartitionedIndexUnwindError
 // naming what it removed and what remains; a rerun once the rows are corrected
-// starts from the beginning. An index adopted from a partition is attached,
+// starts from the beginning. A caller that stops the build keeps it
+// resumable: a unique build then removes only the ON ONLY indexes this run
+// created that no partition index is attached to, with the same proof, within
+// sessionCleanupTimeout of the stop, and returns a
+// *PartitionedIndexCancelError that matches the caller's cause and names what
+// it removed and what remains; the leaf indexes stay for the rerun. The
+// unwind and that cleanup run on a context the caller's cancel does not cut
+// short (runUnderParentLockThen). An index adopted from a partition is attached,
 // not copied: it is removed with the parent's index or by detaching its
 // partition, so the unwind leaves a parent's index with an adopted index under
 // it in place. The build never drops an index it did not make or prove
@@ -214,17 +221,17 @@ func buildPartitionedIndexAt(ctx context.Context, cfg dbconn.Config, pool *pgxpo
 		start = tracker.Now()
 	}
 	ran := false
-	err = runUnderParentLock(ctx, cfg, pool, req.schema, req.table, "the partitioned index build", func(lockedCtx context.Context) error {
+	f := newPartitionedIndexFlow(pool, req, sql, b, tracker, runStep)
+	err = runUnderParentLockThen(ctx, cfg, pool, req.schema, req.table, "the partitioned index build", func(lockedCtx context.Context) error {
 		ran = true
-		var runErr error
-		rep, runErr = runPartitionedIndex(lockedCtx, pool, req, sql, b, tracker, runStep)
-		return runErr
-	})
+		return f.run(lockedCtx)
+	}, f.afterStop)
 	// A build refused before it held the lock ran nothing and reports no
 	// duration.
 	if !ran {
 		return rep, err
 	}
+	rep = f.rep
 	rep.Duration = elapsedSince(tracker, start)
 	return rep, err
 }

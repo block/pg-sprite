@@ -1,0 +1,42 @@
+{
+  "title": "Declare the table, let pg-sprite plan the change",
+  "subtitle": "pg-sprite · PostgreSQL · disposable demo database",
+  "badge": "1,000-row app.users table",
+  "steps": [
+    {
+      "label": "Pull",
+      "caption": "Export each live table to a desired-state CREATE TABLE file.",
+      "command": "pg-sprite pull --schema app && cat schema/users.sql",
+      "output": "PULLED  users -> ~/app/schema/users.sql\nSummary: 1 pulled, 0 refused, 0 errors\nCREATE TABLE \"users\" (\n    \"id\" bigint NOT NULL,\n    \"email\" text NOT NULL,\n    CONSTRAINT \"users_pkey\" PRIMARY KEY (id)\n);",
+      "exitCode": 0
+    },
+    {
+      "label": "Edit",
+      "caption": "Edit the file: add a nickname column.",
+      "command": "perl -pi -e 's/(\"email\" text NOT NULL,)/$1\\n    \"nickname\" text,/' schema/users.sql && cat schema/users.sql",
+      "output": "CREATE TABLE \"users\" (\n    \"id\" bigint NOT NULL,\n    \"email\" text NOT NULL,\n    \"nickname\" text,\n    CONSTRAINT \"users_pkey\" PRIMARY KEY (id)\n);",
+      "exitCode": 0
+    },
+    {
+      "label": "Diff",
+      "caption": "Diff the file against the live table: one catalog-only step.",
+      "command": "pg-sprite diff --schema app --desired schema/users.sql",
+      "output": "\u001b[1mstatement 1:\u001b[0m\n  ALTER TABLE app.users ADD COLUMN nickname text;\n\n\u001b[1;36mnote[metadata-only]:\u001b[0m\n  ADD COLUMN nickname — a brief catalog-only change; takes a short\n  exclusive lock but does not scan or rewrite the table\n\n\u001b[1;36mnote:\u001b[0m\n  runs as written\n\n\u001b[1mdocs:\u001b[0m\n  https://github.com/block/pg-sprite/blob/main/docs/postgres-online-ddl-reference.md#metadata-only\n\n\u001b[1mplan:\u001b[0m\n  app.users (PostgreSQL 16.16) — 1 statement, 1 step to run, 0 refused\n\n\u001b[1mfingerprint:\u001b[0m\n  sha256:76c03eaec4b23823dce903770be3ed7355fc82778b6f396672287440639c761a\n\n\u001b[1mdiff:\u001b[0m\n  nothing was executed\n\n\u001b[1msql:\u001b[0m\n  re-run with --sql to print the plan as an executable SQL script\n\n\u001b[1mapply:\u001b[0m\n  pg-sprite migrate --schema app --desired ~/app/schema/users.sql --expect-fingerprint sha256:76c03eaec4b23823dce903770be3ed7355fc82778b6f396672287440639c761a\n  runs the plan in order, refusing blocking forms and substituting safer\n  online sequences, then plans again to confirm nothing is left; the pin\n  refuses, executing nothing, a plan that changed since this review",
+      "exitCode": 0
+    },
+    {
+      "label": "Apply",
+      "caption": "Converge the table on the file, then re-plan to confirm.",
+      "command": "pg-sprite migrate --schema app --desired schema/users.sql",
+      "output": "\u001b[1;32mexecuted natively\u001b[0m\n  \u001b[1mtable:\u001b[0m     app.users\n  \u001b[1mstatement:\u001b[0m ALTER TABLE app.users ADD COLUMN nickname text\n  \u001b[1mdetail:\u001b[0m    committed within budgets (lock 3s, statement 30s): the change was effectively instant\nexecuted-natively: converged: all 1 planned statements committed and a fresh plan is empty",
+      "exitCode": 0
+    },
+    {
+      "label": "Verify",
+      "caption": "A second diff finds no changes: the live table matches the file.",
+      "command": "pg-sprite diff --schema app --desired schema/users.sql",
+      "output": "\u001b[1mplan:\u001b[0m\n  app.users (PostgreSQL 16.16) — no changes; the live table matches the desired schema",
+      "exitCode": 0
+    }
+  ]
+}

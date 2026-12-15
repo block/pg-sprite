@@ -274,14 +274,17 @@ func TestIrreversibleOperationRegistryIsComplete(t *testing.T) {
 			"Options.CopySwap.Enabled": true,
 			// Keeps the retained source, so it loses less, not more.
 			"Options.CopySwap.KeepOld": true,
-			// Where the route's own sessions connect, how they verify TLS,
-			// and the name they report to the server.
+			// Where the route's own sessions connect, the database they
+			// open, how they verify TLS, and the name they report to the
+			// server.
 			"Options.CopySwap.Connection.URL":             true,
+			"Options.CopySwap.Connection.Database":        true,
 			"Options.CopySwap.Connection.CACertPath":      true,
 			"Options.CopySwap.Connection.RequirePQTLS":    true,
 			"Options.CopySwap.Connection.ApplicationName": true,
 			// The same, for the partitioned index build's table lock session.
 			"Options.Connection.URL":             true,
+			"Options.Connection.Database":        true,
 			"Options.Connection.CACertPath":      true,
 			"Options.Connection.RequirePQTLS":    true,
 			"Options.Connection.ApplicationName": true,

@@ -270,10 +270,10 @@ func operatorSQL(schema, name string) (string, error) {
 // constant becomes a literal the server quoted, cast to its key column's
 // type, and for a range bound the equal prefix is decided by the key's own
 // equality operator. A value the key's type does not accept fails here, as
-// the attach would.
+// the attach would. A DEFAULT bound resolves to itself.
 func resolveAttachBound(ctx context.Context, q querier, key attachKey, b statement.PartitionBound) (attachBound, error) {
 	if b.Default {
-		return attachBound{}, fmt.Errorf("%w: attaching a DEFAULT partition needs a proof against every other partition's bound", errAttachBoundUnprovable)
+		return attachBound{isDefault: true}, nil
 	}
 	if b.Strategy != key.strategy {
 		return attachBound{}, fmt.Errorf("%w: the bound is a %s bound and the table is partitioned by %s",
@@ -413,7 +413,7 @@ func equalRangePrefix(ctx context.Context, q querier, columns []attachKeyColumn,
 }
 
 // deriveAttachBoundCheck reads the parent's partition key and renders the
-// bound's proofs (attachBoundCheck) in one catalog read.
+// bound's proofs (attachBoundProofs) in one catalog read.
 func deriveAttachBoundCheck(ctx context.Context, tx briefTx, parentOID uint32, bound statement.PartitionBound) (check, defaultExclusion string, err error) {
 	err = tx.read(ctx, "derive the bound proofs of the attach", func(ctx context.Context, q querier) error {
 		key, err := readAttachKey(ctx, q, parentOID)
@@ -424,8 +424,21 @@ func deriveAttachBoundCheck(ctx context.Context, tx briefTx, parentOID uint32, b
 		if err != nil {
 			return err
 		}
-		check, defaultExclusion, err = attachBoundCheck(key, resolved)
+		check, defaultExclusion, _, err = attachBoundProofs(ctx, q, key, parentOID, resolved)
 		return err
 	})
 	return check, defaultExclusion, err
+}
+
+// attachBoundProofs renders the proofs of a resolved bound: for a FOR
+// VALUES bound the two CHECKs it derives (attachBoundCheck); for a DEFAULT
+// bound the table's CHECK rendered from the parent's other partitions, with
+// no exclusion, and the partitions it was rendered from.
+func attachBoundProofs(ctx context.Context, q querier, key attachKey, parentOID uint32, b attachBound) (check, defaultExclusion string, parts attachPartitions, err error) {
+	if b.isDefault {
+		check, parts, err = deriveDefaultBoundCheck(ctx, q, key, parentOID)
+		return check, "", parts, err
+	}
+	check, defaultExclusion, err = attachBoundCheck(key, b)
+	return check, defaultExclusion, nil, err
 }

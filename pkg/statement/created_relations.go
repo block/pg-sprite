@@ -13,12 +13,17 @@ import (
 // for a desired set: a CREATE TABLE claims the table name plus its
 // ImplicitRelationNames, a CREATE INDEX its explicit name, and an ALTER
 // TABLE the first-choice names of the constraint indexes and column-owned
-// sequences it adds. An ALTER TABLE ... ADD CONSTRAINT ... USING INDEX
-// claims the constraint's name only when it renames the index to it, and a
-// RENAME TO of an index, table, or sequence claims the new name. A rename of
-// a constraint is refused with ErrConstraintRenameRelation. A name the
-// server invents outright (an unnamed CREATE INDEX) and a statement that
-// adds no relation claim nothing. Plans for several tables in one schema run
+// sequences it adds. The two differ: a CREATE TABLE's names are numbered
+// and collapsed the way the server chooses them within the statement, so
+// two of its generated names never coincide, while an ALTER TABLE's are
+// each the server's first choice, so two of its constraints whose
+// generated names coincide claim one name twice, which a claim map
+// refuses. An ALTER TABLE ... ADD CONSTRAINT ... USING INDEX claims the
+// constraint's name only when it renames the index to it, and a RENAME TO
+// of an index, table, or sequence claims the new name. A rename of a
+// constraint is refused with ErrConstraintRenameRelation. A name the server
+// invents outright (an unnamed CREATE INDEX) and a statement that adds no
+// relation claim nothing. Plans for several tables in one schema run
 // as separate statements against one pg_class namespace, so a name two of
 // their statements claim is a collision none of their plans can see alone.
 func CreatedRelationNames(sql string) ([]string, error) {
@@ -72,9 +77,9 @@ func alterTableRelationNames(alter *pganalyze.AlterTableStmt) []string {
 			if name, ok := columnSequenceName(schema, table, col); ok {
 				names = append(names, name)
 			}
-			for _, c := range col.GetConstraints() {
-				if name, ok := inlineConstraintIndexName(table, col.GetColname(), c.GetConstraint()); ok {
-					names = append(names, name)
+			for i, c := range col.GetConstraints() {
+				if choice, ok := inlineConstraintIndexChoice(col.GetColname(), c.GetConstraint(), inlineDeferral(col.GetConstraints(), i)); ok {
+					names = append(names, choice.firstChoice(table))
 				}
 			}
 		case pganalyze.AlterTableType_AT_AddConstraint:
@@ -85,8 +90,8 @@ func alterTableRelationNames(alter *pganalyze.AlterTableStmt) []string {
 				}
 				continue
 			}
-			if name, ok := constraintIndexName(table, con); ok {
-				names = append(names, name)
+			if choice, ok := constraintIndexChoice(con); ok {
+				names = append(names, choice.firstChoice(table))
 			}
 		case pganalyze.AlterTableType_AT_AddIdentity:
 			col := &pganalyze.ColumnDef{Colname: cmd.GetName(), Constraints: []*pganalyze.Node{cmd.GetDef()}}
