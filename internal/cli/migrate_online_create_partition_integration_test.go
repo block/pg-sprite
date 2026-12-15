@@ -69,6 +69,61 @@ func TestMigrateAlterCreatesAPartitionOnline(t *testing.T) {
 	assert.Equal(t, "FOR VALUES FROM ('2027-01-01') TO ('2028-01-01')", bound)
 }
 
+// A CREATE TABLE ... PARTITION OF ... DEFAULT plans as the online create of
+// a partition too, and the apply makes the table the parent's DEFAULT
+// partition. A second DEFAULT partition is refused, by the dry run as by
+// the apply, since a partitioned table has at most one; neither creates it.
+func TestMigrateAlterCreatesADefaultPartitionOnline(t *testing.T) {
+	url := testutil.StartPostgres(t)
+	pool, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: url})
+	require.NoError(t, err)
+	t.Cleanup(pool.Close)
+	schema := testutil.NewSchema(t, pool)
+	_, err = pool.Exec(t.Context(), fmt.Sprintf(`
+		CREATE TABLE %[1]s.orders (
+		    id  bigint NOT NULL,
+		    day date NOT NULL,
+		    PRIMARY KEY (id, day)
+		) PARTITION BY RANGE (day);
+		CREATE TABLE %[1]s.orders_2026 PARTITION OF %[1]s.orders
+		    FOR VALUES FROM ('2026-01-01') TO ('2027-01-01')`, schema))
+	require.NoError(t, err)
+	create := fmt.Sprintf(`CREATE TABLE %[1]s.orders_rest
+	    PARTITION OF %[1]s.orders
+	    DEFAULT`, schema)
+
+	report := dryRunPlan(t, url, create)
+	assert.Equal(t, router.DispositionExecute, report.Disposition)
+	require.Len(t, report.Statements, 1)
+	assert.Equal(t, planner.ExecutionOnlineCreatePartition, report.Statements[0].Execution)
+
+	v, err := runMigrate(t, newMigrateCmd(url, create))
+	require.NoError(t, err)
+	assert.Equal(t, verdict.OutcomeExecuted, v.Outcome)
+	assert.Equal(t, schema+".orders", v.Table)
+	var bound string
+	require.NoError(t, pool.QueryRow(t.Context(), `SELECT pg_get_expr(relpartbound, oid) FROM pg_class WHERE oid = $1::regclass`,
+		schema+".orders_rest").Scan(&bound))
+	assert.Equal(t, "DEFAULT", bound)
+
+	second := fmt.Sprintf(`CREATE TABLE %[1]s.orders_other
+	    PARTITION OF %[1]s.orders
+	    DEFAULT`, schema)
+	dry := newMigrateCmd(url, second)
+	dry.DryRun = true
+	forecast, err := runMigrate(t, dry)
+	require.ErrorIs(t, err, verdict.ErrRefused)
+	assert.Equal(t, verdict.ReasonUnsupportedStatement, forecast.Reason)
+	assert.Equal(t, verdict.ClassEnvironmental, forecast.Class)
+	applied, err := runMigrate(t, newMigrateCmd(url, second))
+	require.ErrorIs(t, err, verdict.ErrRefused)
+	assert.Equal(t, forecast.Reason, applied.Reason, "the apply refuses it the same way")
+	assert.Equal(t, forecast.Class, applied.Class)
+	var created bool
+	require.NoError(t, pool.QueryRow(t.Context(), `SELECT to_regclass($1) IS NOT NULL`, schema+".orders_other").Scan(&created))
+	assert.False(t, created, "nothing was created")
+}
+
 // A partition of orders, an ordinary table, cannot be created: the dry run
 // refuses it as the apply does, with the same verdict on orders, and
 // neither creates the table. A parent that does not exist ends the dry run
@@ -115,7 +170,7 @@ func TestMigrateAlterRefusesAPartitionOfATableThatIsNotPartitioned(t *testing.T)
 
 // The dry run refuses what the apply refuses before it reads the parent:
 // an unqualified parent, which the online attach does not take, with the
-// apply's verdict; and a DEFAULT bound, which the gate refuses without a
+// apply's verdict; and IF NOT EXISTS, which the gate refuses without a
 // connection.
 func TestMigrateAlterDryRunRefusesAPartitionTheOnlineCreateDoesNotTake(t *testing.T) {
 	url := testutil.StartPostgres(t)
@@ -134,9 +189,9 @@ func TestMigrateAlterDryRunRefusesAPartitionTheOnlineCreateDoesNotTake(t *testin
 		"unqualified parent": fmt.Sprintf(`CREATE TABLE %[1]s.orders_2027
 		    PARTITION OF orders
 		    FOR VALUES FROM ('2027-01-01') TO ('2028-01-01')`, schema),
-		"DEFAULT bound": fmt.Sprintf(`CREATE TABLE %[1]s.orders_default
+		"IF NOT EXISTS": fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %[1]s.orders_2027
 		    PARTITION OF %[1]s.orders
-		    DEFAULT`, schema),
+		    FOR VALUES FROM ('2027-01-01') TO ('2028-01-01')`, schema),
 	} {
 		t.Run(name, func(t *testing.T) {
 			cmd := newMigrateCmd(url, sql)

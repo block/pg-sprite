@@ -227,10 +227,13 @@ func (f *partitionedIndexFlow) processSubPartitioned(ctx context.Context, node p
 	}
 	step := &partitionStep{flow: f}
 	if !attached {
-		if idx, err = f.ensureSubPartitionIndex(ctx, node, step); err != nil {
+		idx, err = f.ensureSubPartitionIndex(ctx, node, step)
+		if idx.oid != 0 {
+			f.openSubIndexes = append(f.openSubIndexes, idx)
+		}
+		if err != nil {
 			return err
 		}
-		f.openSubIndexes = append(f.openSubIndexes, idx)
 	}
 	if err := f.processChildren(ctx, node.oid, idx, tree); err != nil {
 		return err
@@ -304,6 +307,12 @@ func (f *partitionedIndexFlow) ensureSubPartitionIndex(ctx context.Context, node
 			created, err = createOnlyIndex(ctx, tx, onlyIndexTable{oid: node.oid, schema: node.schema, name: node.name}, node.schema, name, createSQL)
 			return err
 		})
+	if _, unknown := errors.AsType[*CommitOutcomeUnknownError](err); unknown {
+		// The index may have committed; returned with the error, it is one
+		// the walk is inside, which the cleanup after a stop proves by OID
+		// or finds gone.
+		return created, err
+	}
 	if err != nil {
 		return relationFacts{}, err
 	}

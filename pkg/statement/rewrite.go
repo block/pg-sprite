@@ -129,6 +129,54 @@ func AddNotValid(sql string, naming ConstraintNaming) (rewritten, constraint str
 	return rewritten, con.GetConname(), nil
 }
 
+// ReplaceCheckNotValid rewrites an ALTER TABLE whose two commands are DROP
+// CONSTRAINT name followed by ADD CONSTRAINT name CHECK (...), under the
+// same name, to the same statement with the CHECK added NOT VALID, and
+// returns the rewritten statement plus the constraint name for the
+// follow-up VALIDATE CONSTRAINT step. Nothing but the added CHECK's
+// validation flags changes: the drop, the table, the name, and the
+// expression are the statement's own nodes.
+//
+// PostgreSQL runs the drop and the add in one transaction under one ACCESS
+// EXCLUSIVE lock, so every write is checked by the old rule or the new one;
+// NOT VALID only skips the scan of the existing rows, which the VALIDATE
+// step runs under SHARE UPDATE EXCLUSIVE. A statement of any other shape —
+// a CASCADE drop, a CHECK already NOT VALID, another constraint family, the
+// add written before the drop, another command beside them — returns
+// ErrNotValidNotApplicable.
+func ReplaceCheckNotValid(sql string) (rewritten, constraint string, err error) {
+	node, err := parseSingle(sql)
+	if err != nil {
+		return "", "", err
+	}
+	alter := node.GetAlterTableStmt()
+	if alter == nil || alter.GetObjtype() != pganalyze.ObjectType_OBJECT_TABLE || len(alter.GetCmds()) != 2 {
+		return "", "", ErrNotValidNotApplicable
+	}
+	drop := alter.GetCmds()[0].GetAlterTableCmd()
+	add := alter.GetCmds()[1].GetAlterTableCmd()
+	if drop.GetSubtype() != pganalyze.AlterTableType_AT_DropConstraint ||
+		drop.GetBehavior() == pganalyze.DropBehavior_DROP_CASCADE {
+		return "", "", ErrNotValidNotApplicable
+	}
+	if add.GetSubtype() != pganalyze.AlterTableType_AT_AddConstraint {
+		return "", "", ErrNotValidNotApplicable
+	}
+	con := add.GetDef().GetConstraint()
+	if con.GetContype() != pganalyze.ConstrType_CONSTR_CHECK || con.GetSkipValidation() {
+		return "", "", ErrNotValidNotApplicable
+	}
+	if drop.GetName() == "" || con.GetConname() != drop.GetName() {
+		return "", "", ErrNotValidNotApplicable
+	}
+	con.SkipValidation = true
+	con.InitiallyValid = false
+	if rewritten, err = deparseOne(node); err != nil {
+		return "", "", err
+	}
+	return rewritten, con.GetConname(), nil
+}
+
 // defaultConstraintName mirrors PostgreSQL's ChooseConstraintName for an
 // unnamed CHECK or FOREIGN KEY added to table: `<table>_<columns>_fkey`
 // over the referencing columns of a foreign key, and for a check

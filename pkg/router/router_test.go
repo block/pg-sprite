@@ -146,6 +146,46 @@ func TestRouteMultiOpPartialRewriteFailsClosed(t *testing.T) {
 	assert.Empty(t, st.ExecSQL)
 }
 
+// A CHECK replaced under its own name executes through the sequence on its
+// ADD's decision, which stands for the whole statement: the drop and the add
+// NOT VALID together, then the VALIDATE. Without the live fact that the
+// dropped constraint is a CHECK, the same statement is rewrite-required.
+func TestRouteReplacedCheckExecutesItsSequence(t *testing.T) {
+	sql := `ALTER TABLE t
+		DROP CONSTRAINT t_qty_check,
+		ADD CONSTRAINT t_qty_check CHECK (qty > 1)`
+	plan, err := planner.Classify(sql, planner.Facts{CheckConstraints: map[string]bool{"t_qty_check": true}})
+	require.NoError(t, err)
+
+	st := router.Route([]planner.Plan{plan}).Statements[0]
+	assert.Equal(t, router.DispositionExecute, st.Disposition)
+	assert.Equal(t, []string{
+		"ALTER TABLE t DROP CONSTRAINT t_qty_check, ADD CONSTRAINT t_qty_check CHECK (qty > 1) NOT VALID",
+		`ALTER TABLE "t" VALIDATE CONSTRAINT "t_qty_check"`,
+	}, st.ExecSQL)
+
+	unread := router.Route([]planner.Plan{classify(t, sql)}).Statements[0]
+	assert.Equal(t, router.DispositionRewriteRequired, unread.Disposition)
+	assert.Empty(t, unread.ExecSQL)
+}
+
+// Two decisions that each carry a sequence give the statement none: each
+// sequence stands for the whole statement, so neither can run in place of
+// it, and the statement is rewrite-required.
+func TestRouteTwoSequencesFailClosed(t *testing.T) {
+	plan := planner.Plan{
+		Statement: "ALTER TABLE t ALTER COLUMN a SET NOT NULL, ALTER COLUMN b SET NOT NULL",
+		Route:     planner.RouteNative,
+		Decisions: []planner.Decision{
+			{Route: planner.RouteNative, Reason: planner.ReasonSaferIdiom, SaferSQL: []string{"step a"}},
+			{Route: planner.RouteNative, Reason: planner.ReasonSaferIdiom, SaferSQL: []string{"step b"}},
+		},
+	}
+	st := router.Route([]planner.Plan{plan}).Statements[0]
+	assert.Equal(t, router.DispositionRewriteRequired, st.Disposition)
+	assert.Empty(t, st.ExecSQL)
+}
+
 func TestRouteInlineConstraintAddColumnFailsClosed(t *testing.T) {
 	plan := classify(t, "ALTER TABLE t ADD COLUMN c int UNIQUE")
 	require.Equal(t, planner.RouteNative, plan.Route)
