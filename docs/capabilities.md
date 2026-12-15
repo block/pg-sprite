@@ -345,7 +345,7 @@ or the only online form is a direct statement the operator runs).
 <!-- capabilities:begin data_and_whole_table_operations -->
 | Operation | Status | Engine path | Online-safety problem? | Behavior and why |
 | --- | --- | --- | --- | --- |
-| `DROP TABLE` | ⚪ | — | No — owner tooling, through a reviewed process | Discards the table and its data in one brief `ACCESS EXCLUSIVE` step: there is nothing online for an engine to make safer, only an irreversible decision an operator must own. `migrate --alter` refuses the statement as an unsupported kind, and the declarative diff is single-table scoped, so a live table with no desired file is not in its view. A reviewed drop of one table runs through `migrate --drop-table SCHEMA.TABLE`: its dry run prints the table's definition and a fingerprint, and the run needs `--expect-fingerprint` with it and `--allow-destructive` naming the table, and drops the table only if it still has the reviewed definition (Go: `migrate.RunDropTable`, or `executor.ExecuteDropTable` directly). It refuses a table in the engine's own `pgsprite` schema with `unsupported-statement`, and a stopped copy-and-swap run's shadow or retained source with `copy-and-swap-run-stopped`. A table to keep recoverable instead is moved into a schema of its own by the Go API `executor.ExecuteQuarantineTable`, which makes `executor.ExecuteDropTable`'s checks; see [Deliberately operator-owned](#deliberately-operator-owned) |
+| `DROP TABLE` | ⚪ | — | No — owner tooling, through a reviewed process | Discards the table and its data in one brief `ACCESS EXCLUSIVE` step: there is nothing online for an engine to make safer, only an irreversible decision an operator must own. `migrate --alter` refuses the statement as an unsupported kind, and the declarative diff is single-table scoped, so a live table with no desired file is not in its view. A reviewed drop of one table runs through `migrate --drop-table SCHEMA.TABLE`: its dry run prints the table's definition and a fingerprint, and the run needs `--expect-fingerprint` with it and `--allow-destructive` naming the table, and drops the table only if it still has the reviewed definition (Go: `migrate.RunDropTable`, or `executor.ExecuteDropTable` directly). It refuses a table in the engine's own `pgsprite` schema with `unsupported-statement`, and a stopped copy-and-swap run's shadow or retained source with `copy-and-swap-run-stopped`. A table to keep recoverable instead is moved into a schema of its own by the Go API `executor.ExecuteQuarantineTable`, which makes `executor.ExecuteDropTable`'s checks, then moved back with its foreign keys by `executor.ExecuteRestoreQuarantinedTable` or dropped for good with its schema by `executor.ExecutePurgeQuarantine`, both under the same bounded lock attempt; see [Deliberately operator-owned](#deliberately-operator-owned) |
 | Data backfills, `UPDATE`/`DELETE` batches, DML of any kind | 🔵 | — | No — data-change runners, application batch jobs | pg-sprite changes table *shape*, never table *contents*. Versioned-script runners and application jobs own data changes |
 | Column-transform expressions during a copy-and-swap rewrite | ✅ preview | copy-and-swap | Yes | The one principled exception: when a rewrite is already copying every row, deriving the retyped column's value by expression is part of the shape change, not a data job. `ALTER COLUMN TYPE … USING expr` runs the expression per row during the copy and through the stream |
 | Online table rebuild with no shape change (bloat reclamation) | 🟡 | copy-and-swap | Yes | A copy-and-swap with an identical target shape — the pg_repack use case with checksum-gated cutover and crash-resume. Planned; the planner has no statement form that requests it yet |
@@ -497,6 +497,20 @@ Three related jobs stay with humans on purpose:
   | `table-not-found` | The table is already gone |
 
   The drop is not undone: back up the rows first if they may be needed again.
+
+  To keep the table recoverable for a while instead, the owner runs
+  `executor.ExecuteQuarantineTable` with the same definition and a schema name of its own
+  choosing: it makes the drop's checks and refuses where the drop would, then moves the
+  table into that new schema and drops its foreign keys to other tables, leaving the live
+  schema as the drop would. Keep `executor.QuarantinedForeignKeys` of the same model with
+  the definition: the quarantine records them nowhere. `executor.ExecuteRestoreQuarantinedTable`
+  moves the table back with its statistics, adds those keys `NOT VALID`, and validates each
+  in a step of its own; it refuses a name taken in the schema (`quarantine-restore-name-taken`),
+  and a key whose validation fails stays `NOT VALID` on the restored table
+  (`quarantine-restore-foreign-key-not-valid`). `executor.ExecutePurgeQuarantine` drops the
+  table and the schema, both without `CASCADE`, and refuses, dropping nothing, a schema that
+  holds anything else (`quarantine-not-empty`) or a table something depends on
+  (`dropped-table-has-dependents`). All three run under the drop's bounded lock attempt.
 - **Deciding to recover an invalid index.** A failed `CREATE INDEX CONCURRENTLY` leaves
   an invalid index; an in-flight healthy build looks identical. The build **never drops
   an index itself** — PostgreSQL drops by name, not identity, so a drop on the way in
