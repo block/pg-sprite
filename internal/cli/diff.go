@@ -314,7 +314,7 @@ func writePlanText(out io.Writer, report plan.Report) error {
 // advisory is never a statement to run.
 func writeAdvisoryText(out io.Writer, advisories []schemadiff.Advisory) error {
 	for _, a := range advisories {
-		if _, err := fmt.Fprintln(out, sqlDiagnosticComment(fmt.Sprintf("%s: %s %s", a.Kind, a.Subject(), a.Kind.Description()))); err != nil {
+		if _, err := fmt.Fprintln(out, sqlDiagnosticComment(fmt.Sprintf("%s: %s %s", a.Kind, a.Subject(), a.Description()))); err != nil {
 			return fmt.Errorf("write plan: %w", err)
 		}
 	}
