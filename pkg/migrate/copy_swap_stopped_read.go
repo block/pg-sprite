@@ -47,9 +47,14 @@ func ReadStoppedRun(ctx context.Context, pool *pgxpool.Pool, schema, table strin
 
 // on returns the stopped run read for schema.table, refusing as an
 // invariant violation one read for another table, which would forecast
-// that table's run for this one.
+// that table's run for this one, and the zero StoppedRun handed for a
+// table, which no read of it returns.
 func (s StoppedRun) on(schema, table string) (stoppedRun, error) {
 	if s.schema != schema || s.table != table {
+		if s.schema == "" && s.table == "" {
+			return stoppedRun{}, fmt.Errorf("%w: no stopped run was read for %q.%q: the zero StoppedRun was handed in place of ReadStoppedRun's",
+				executor.ErrInvariantViolation, schema, table)
+		}
 		return stoppedRun{}, fmt.Errorf("%w: the stopped run was read for %q.%q, not %q.%q",
 			executor.ErrInvariantViolation, s.schema, s.table, schema, table)
 	}

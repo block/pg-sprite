@@ -106,12 +106,16 @@ func admitCopySwap(ctx context.Context, pool *pgxpool.Pool, report plan.Report, 
 //
 // read is the dry run's [StoppedRun] of the plan's table, the read
 // [AdmitPlanStoppedRun] and [ResumesStoppedRun] answer from: the disk
-// headroom of a resume counts the shadow and slot of the row it records,
-// so a row that finishes or is discarded after that read cannot make the
-// preflight ask a plan it previews as a resume for a fresh run's disk. The
+// headroom of a resume is measured for the row that read records, so the
+// row that finishes or is discarded after that read is still the one
+// measured. The shadow and slot that row names are read from the catalog
+// when the preflight runs, so once a finish or a discard has removed them,
+// nothing is discounted and the preflight asks a fresh run's disk. The
 // done-row forecast reads the row again, since it needs a terminal row
-// the read does not keep. A read for another table is refused as an
-// invariant violation, with the failed result.
+// the read does not keep. For a plan that routes a statement to
+// copy-and-swap, a read for another table, or the zero StoppedRun, is
+// refused as an invariant violation, with the failed result; a plan with
+// no such statement, or one the closed route refuses, never looks at it.
 //
 // It claims what the run's admission decides and no more. Every planned
 // statement is on the one table the plan converges, so the run reads the
@@ -139,7 +143,7 @@ func AdmitPlanCopySwapPreflight(ctx context.Context, pool *pgxpool.Pool, report 
 	}
 	rows, err := read.CheckpointReader(report.Schema, report.Table)
 	if err != nil {
-		return stoppedCopySwapPlan(report, first, "the stopped run was read for another table", err)
+		return stoppedCopySwapPlan(report, first, "the stopped-run read it was handed is not the read of the plan's table", err)
 	}
 	store, err := checkpoint.NewStore(pool, checkpoint.Options{})
 	if err != nil {
