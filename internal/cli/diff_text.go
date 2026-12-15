@@ -240,7 +240,7 @@ func desiredPreflightRead(preflight *copySwapRunFlags, i int) copySwapPreflightR
 func writeAdvisoryDiagnostics(w *stickyWriter, advisories []schemadiff.Advisory) {
 	var docs []string
 	for _, a := range advisories {
-		w.diag("warning", string(a.Kind), a.Subject()+" "+a.Kind.Description())
+		w.diag("warning", string(a.Kind), a.Subject()+" "+a.Description())
 		if url := advisoryDocsURL(a.Kind); url != "" && !slices.Contains(docs, url) {
 			docs = append(docs, url)
 		}

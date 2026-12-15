@@ -154,8 +154,9 @@ import (
 // advisory-level partition, bound, and desired_bound fields. Version 60
 // added the create-extension kind and the report-level extension field,
 // which a diff plan for a desired extension file carries. Version 61 added
-// the row-type-change advisory kind and the advisory-level column field,
-// which a diff plan carries for each column it adds, drops, or retypes.
+// the row-type-change advisory kind and the advisory-level column and change
+// fields, which a diff plan carries for each column it adds, drops, or
+// retypes and does not refuse.
 const FormatVersion = 61
 
 // Source identifies which front door derived the plan.

@@ -459,8 +459,14 @@ PostgreSQL 16:
 | Statement prepared before the change | `ADD COLUMN` | `DROP COLUMN` | `ALTER COLUMN TYPE` |
 |---|---|---|---|
 | `SELECT *`, or `INSERT ... RETURNING *` | fails, `0A000` | fails, `0A000` | fails, `0A000` |
-| Selects the changed column by name | — | fails, `42703` (column does not exist) | fails, `0A000` |
-| Selects only other columns, or returns no rows (`INSERT`, `UPDATE` without `RETURNING`) | runs | runs | runs |
+| Returns the changed column, by name or in an expression (`SELECT amount + 1`) | — | fails, `42703` (column does not exist) | fails, `0A000` |
+| Names the changed column anywhere else (`INSERT INTO t (id, legacy)`, `UPDATE t SET legacy = $1`, a `WHERE`) | — | fails, `42703`, even when prepared again | runs |
+| Names only other columns, or returns no rows without naming the column | runs | runs | runs |
+
+A dropped column is the one change preparing again does not fix: a statement
+that names the column fails with `42703` until the application stops naming
+it, so deploy code that no longer reads or writes the column before the plan
+drops it.
 
 A copy-and-swap retype behaves the same as an in-place one. The swap points
 the table's name at the new table, and a prepared statement does not stay on
@@ -478,18 +484,23 @@ What three common ones do, from their documentation and source:
 | pgx v5 ([source](https://github.com/jackc/pgx/blob/v5.13.0/rows.go#L195-L203)) | On first use, in the default `QueryExecModeCacheStatement` | The first run on each connection returns the error to the caller, and pgx drops the cached statement, so the next run prepares it again. It does not retry the failed query. |
 | Rails Active Record, PostgreSQL adapter ([source](https://github.com/rails/rails/blob/e161052799860af757e4b9f604bc992269187d15/activerecord/lib/active_record/connection_adapters/postgresql/database_statements.rb#L192-L205)) | On first use (`prepared_statements`, on by default) | Outside a transaction it drops the cached statement and retries. Inside one it raises `ActiveRecord::PreparedStatementCacheExpired`, and the application must retry the transaction. |
 
-To avoid the error, list the columns a statement needs instead of
-`SELECT *`, which keeps an added column out of its result, and let the driver
-prepare again: retry the transaction on the error, or for pgJDBC set
-`autosave=conservative`. `prepareThreshold=0` turns off server-side prepared
-statements in pgJDBC altogether, at the cost of parsing every statement.
+To avoid the error for an added column, list the columns a statement needs
+instead of `SELECT *`, which keeps the column out of its result. For a
+retyped column that does not help, since a statement that returns the column
+by name fails too. For both, let the driver prepare again: retry the
+transaction on the error, or for pgJDBC set `autosave=conservative`.
+`prepareThreshold=0` turns off server-side prepared statements in pgJDBC
+altogether, at the cost of parsing every statement. For a dropped column,
+stop naming it in the application first, as above.
 
 A desired-state plan says so: `diff` and `migrate --desired --dry-run` print a
 `warning[row-type-change]` for each column the plan adds, drops, or retypes,
-and the JSON report carries it in `advisories` with the column
+with the advice for that change, and the JSON report carries it in
+`advisories` with the column and `change` (`add`, `drop`, or `retype`)
 ([plan-report.md](plan-report.md#advisory-kinds-advisorieskind-diff-source-only)).
-The warning changes neither the plan nor the exit code. `migrate --alter
---dry-run` does not report it yet.
+A change the plan refuses runs nothing, so it gets no warning. The warning
+changes neither the plan nor the exit code. `migrate --alter --dry-run` does
+not report it yet.
 
 ## Rewrite a table online
 
@@ -748,12 +759,12 @@ note:
   1. CREATE INDEX CONCURRENTLY orders_user_id_idx ON public.orders USING btree (user_id);
 
 warning[row-type-change]:
-  column "status" is added, dropped, or retyped by the plan, which changes
-  the table's row type: a session holding a statement it prepared before
-  the change that selects * from the table, or selects this column, fails
-  until it prepares the statement again (a changed result type fails with
-  SQLSTATE 0A000, "cached plan must not change result type") — list
-  columns instead of SELECT *, or let the driver prepare again
+  column "status" is added by the plan, which changes the table's row
+  type: a statement a session prepared before the change that returns the
+  whole row, such as SELECT * or RETURNING *, fails with SQLSTATE 0A000
+  ("cached plan must not change result type") until the session prepares
+  it again — list the columns instead of *, or let the driver prepare
+  again
 
 docs:
   https://github.com/block/pg-sprite/blob/main/docs/cli.md#what-the-application-sees-after-a-column-change
@@ -1033,12 +1044,13 @@ warning[destructive]:
   this change discards live data or structure
 
 warning[row-type-change]:
-  column "note" is added, dropped, or retyped by the plan, which changes
-  the table's row type: a session holding a statement it prepared before
-  the change that selects * from the table, or selects this column, fails
-  until it prepares the statement again (a changed result type fails with
-  SQLSTATE 0A000, "cached plan must not change result type") — list
-  columns instead of SELECT *, or let the driver prepare again
+  column "note" is dropped by the plan, which changes the table's row
+  type: a statement a session prepared before the change that returns the
+  whole row fails with SQLSTATE 0A000 ("cached plan must not change result
+  type") until the session prepares it again, and one that names the
+  column anywhere fails with SQLSTATE 42703 (undefined column) even when
+  prepared again — deploy application code that stops naming the column
+  before the plan runs
 
 docs:
   https://github.com/block/pg-sprite/blob/main/docs/cli.md#what-the-application-sees-after-a-column-change

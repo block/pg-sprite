@@ -333,7 +333,7 @@ func TestCLIOutputExamplesMatchPipelineOutput(t *testing.T) {
 	dropNote.Fingerprint = plan.Fingerprint(dropNote.Statements)
 	// The dropped column changes the table's row type, which a live diff
 	// reports (schemadiff.RowTypeAdvisories).
-	dropNote.Advisories = []schemadiff.Advisory{{Kind: schemadiff.AdvisoryRowTypeChange, Column: "note"}}
+	dropNote.Advisories = []schemadiff.Advisory{{Kind: schemadiff.AdvisoryRowTypeChange, Column: "note", Change: schemadiff.ColumnDropped}}
 	plan.RefuseDestructive(&dropNote)
 
 	lintReport, err := lint.Check("CREATE INDEX users_email_idx ON users (email);\n" +
@@ -357,7 +357,7 @@ func TestCLIOutputExamplesMatchPipelineOutput(t *testing.T) {
 		diff.Statements = append(diff.Statements, ps)
 	}
 	diff.Fingerprint = plan.Fingerprint(diff.Statements)
-	diff.Advisories = []schemadiff.Advisory{{Kind: schemadiff.AdvisoryRowTypeChange, Column: "nickname"}}
+	diff.Advisories = []schemadiff.Advisory{{Kind: schemadiff.AdvisoryRowTypeChange, Column: "nickname", Change: schemadiff.ColumnAdded}}
 
 	_, typeFileErr := statement.ParseDesiredFile("CREATE DOMAIN account_email AS text;\n")
 	typeFileRefused, ok := migrate.DesiredFileRefusal(typeFileErr, "")

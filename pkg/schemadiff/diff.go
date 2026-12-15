@@ -151,6 +151,10 @@ type Change struct {
 	SQL string `json:"sql"`
 	// Kind classifies the statement for consumers that gate by class.
 	Kind ChangeKind `json:"kind"`
+	// Column is set on an ADD COLUMN, a DROP COLUMN, and an ALTER COLUMN
+	// ... TYPE: the column the statement adds, drops, or retypes. The SQL
+	// already identifies it, so it stays out of the JSON.
+	Column string `json:"-"`
 	// Destructive marks statements that discard data, constraints, or
 	// indexes (column, constraint, and index drops — dropping a unique
 	// index discards the same guarantee as dropping a unique constraint).
@@ -709,6 +713,7 @@ func Diff(schema string, live, desired Model) ([]Change, error) {
 			columnDrops = append(columnDrops, Change{
 				SQL:         "ALTER TABLE " + table + " DROP COLUMN " + pgx.Identifier{col.Name}.Sanitize(),
 				Kind:        ChangeDropColumn,
+				Column:      col.Name,
 				Destructive: true,
 				Drops: &DroppedObject{
 					Kind: DroppedColumn, Name: col.Name, Definition: col.DroppedDefinition(),
@@ -756,8 +761,9 @@ func Diff(schema string, live, desired Model) ([]Change, error) {
 				return nil, unsupported(CauseIdentity, "%w: %w", ErrUnsupportedChange, err)
 			}
 			changes = append(changes, Change{
-				SQL:  "ALTER TABLE " + table + " ADD COLUMN " + columnDef(col),
-				Kind: ChangeAddColumn,
+				SQL:    "ALTER TABLE " + table + " ADD COLUMN " + columnDef(col),
+				Kind:   ChangeAddColumn,
+				Column: col.Name,
 			})
 		}
 	}
@@ -959,8 +965,9 @@ func alterColumnChanges(table string, live, desired Column, indexed bool) ([]Cha
 	}
 	if live.Type != desired.Type {
 		changes = append(changes, Change{
-			SQL:  "ALTER TABLE " + table + " ALTER COLUMN " + col + " TYPE " + collatedType(desired),
-			Kind: ChangeAlterType,
+			SQL:    "ALTER TABLE " + table + " ALTER COLUMN " + col + " TYPE " + collatedType(desired),
+			Kind:   ChangeAlterType,
+			Column: live.Name,
 		})
 	}
 	if switchesIdentityKind(live, desired) {

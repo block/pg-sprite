@@ -1225,7 +1225,8 @@ $ pg-sprite migrate --desired orders.sql --dry-run --json
   "advisories": [
     {
       "kind": "row-type-change",
-      "column": "note"
+      "column": "note",
+      "change": "drop"
     }
   ]
 }
@@ -1436,7 +1437,8 @@ $ pg-sprite diff --desired /tmp/users.sql --json
   "advisories": [
     {
       "kind": "row-type-change",
-      "column": "nickname"
+      "column": "nickname",
+      "change": "add"
     }
   ]
 }
