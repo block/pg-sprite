@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
@@ -28,7 +29,9 @@ func TestMigrateDryRunChecksTheBlockWritesAckBeforeAMissingTable(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(pool.Close)
 	schema := testutil.NewSchema(t, pool)
-	alter := "ALTER TABLE " + schema + ".missing ADD COLUMN note text"
+	alter := fmt.Sprintf(`
+		ALTER TABLE %s.missing
+			ADD COLUMN note text`, schema)
 	withAck := func(cmd *MigrateCmd) *MigrateCmd {
 		cmd.BlockWrites = schema + ".other"
 		return cmd
@@ -58,7 +61,9 @@ func TestMigrateDryRunChecksTheRestartAckBeforeAMissingTable(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(pool.Close)
 	schema := testutil.NewSchema(t, pool)
-	alter := "ALTER TABLE " + schema + ".missing ADD COLUMN note text"
+	alter := fmt.Sprintf(`
+		ALTER TABLE %s.missing
+			ADD COLUMN note text`, schema)
 	withAck := func(cmd *MigrateCmd) *MigrateCmd {
 		cmd.Restart = schema + ".other"
 		return cmd
@@ -83,8 +88,9 @@ func TestMigrateDryRunChecksTheRestartAckBeforeAMissingTable(t *testing.T) {
 //
 // routes against none, to a backend other than copy-and-swap, and with no
 // stopped run on the table to resume the run rejects the acknowledgement
-// before it reports the missing table. The dry run reaches the same check
-// on the same zero facts and fails with the same error, not with the
+// before it reports the missing table, with an error wrapping
+// migrate.ErrRestartRouteMismatch. The dry run reaches the same check on
+// the same zero facts and fails with the same sentinel, not with the
 // table-not-found refusal.
 func TestMigrateDryRunChecksTheRestartRouteOfAMissingTable(t *testing.T) {
 	url := testutil.StartPostgres(t)
@@ -92,7 +98,9 @@ func TestMigrateDryRunChecksTheRestartRouteOfAMissingTable(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(pool.Close)
 	schema := testutil.NewSchema(t, pool)
-	alter := "ALTER TABLE " + schema + ".missing ADD COLUMN note text"
+	alter := fmt.Sprintf(`
+		ALTER TABLE %s.missing
+			ADD COLUMN note text`, schema)
 	withAck := func(cmd *MigrateCmd) *MigrateCmd {
 		cmd.Restart = schema + ".missing"
 		cmd.JSON = true
@@ -101,7 +109,7 @@ func TestMigrateDryRunChecksTheRestartRouteOfAMissingTable(t *testing.T) {
 
 	var runOut strings.Builder
 	runErr := withAck(newMigrateCmd(url, alter)).run(t.Context(), &runOut)
-	require.Error(t, runErr)
+	require.ErrorIs(t, runErr, migrate.ErrRestartRouteMismatch)
 	assert.NotErrorIs(t, runErr, verdict.ErrRefused, "a rejected acknowledgement is not a refusal verdict")
 	assert.NotErrorIs(t, runErr, preflight.ErrTableNotFound, "the acknowledgement is checked before the missing table")
 	assert.NotErrorIs(t, runErr, migrate.ErrRestartMismatch, "the acknowledgement names the statement's table")
@@ -111,7 +119,7 @@ func TestMigrateDryRunChecksTheRestartRouteOfAMissingTable(t *testing.T) {
 	dry.DryRun = true
 	var dryOut strings.Builder
 	dryErr := dry.run(t.Context(), &dryOut)
-	require.Error(t, dryErr, "the dry run must fail where the run fails: %s", dryOut.String())
-	assert.Equal(t, runErr.Error(), dryErr.Error(), "the dry run fails with the run's error")
+	require.ErrorIs(t, dryErr, migrate.ErrRestartRouteMismatch, "the dry run must fail where the run fails: %s", dryOut.String())
+	assert.NotErrorIs(t, dryErr, preflight.ErrTableNotFound, "the dry run checks the acknowledgement before the missing table too")
 	assert.Empty(t, dryOut.String(), "a rejected acknowledgement plans nothing")
 }

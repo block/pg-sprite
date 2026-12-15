@@ -2,10 +2,10 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"testing"
 
-	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -38,36 +38,35 @@ func assertDryRunForecastsTheRunsRefusal(t *testing.T, applied, dryRun verdict.V
 }
 
 // stopOrdersRetypeAfterSwap runs runOrdersRetype's offline retype of qty
-// and stops it right after its swap commits: once the run saves cutover a
-// second session holds the run's checkpoint row FOR UPDATE, so the swap
-// commits and the done save times out, leaving the row in cutover with
-// qty already bigint.
+// and stops it right after its swap commits (cutoverRowHold), leaving the
+// row in cutover with qty already bigint.
 func stopOrdersRetypeAfterSwap(t *testing.T) (string, string, *pgxpool.Pool) {
 	t.Helper()
-	var holder pgx.Tx
-	url, schema, pool, err := runOrdersRetype(t, func(ctx context.Context, pool *pgxpool.Pool, schema string, cp checkpoint.Checkpoint) error {
-		if cp.Phase != checkpoint.PhaseCutover {
-			return nil
-		}
-		tx, err := pool.Begin(context.WithoutCancel(ctx))
-		if err != nil {
-			return err
-		}
-		holder = tx
-		// Only this run's row: the checkpoint table is shared with every
-		// other test on the server, whose saves would time out on it too.
-		_, err = tx.Exec(ctx, `
-			SELECT 1
-			FROM pgsprite.pgsprite_checkpoint
-			WHERE schema_name = $1
-				AND table_name = 'orders'
-			FOR UPDATE`, schema)
-		return err
-	})
+	var hold cutoverRowHold
+	url, schema, pool, err := runOrdersRetype(t, hold.hook)
 	require.Error(t, err, "the done save timed out on the locked row")
-	require.NotNil(t, holder)
-	require.NoError(t, holder.Rollback(t.Context()))
+	hold.release(t)
 	require.Equal(t, "bigint", qtyTypeInSchema(t, pool, schema), "the swap committed")
+	return url, schema, pool
+}
+
+// errStopAtCutover stops a run at its cutover save, before its swap runs.
+var errStopAtCutover = errors.New("stop the run at its cutover save")
+
+// stopOrdersRetypeBeforeSwap runs runOrdersRetype's offline retype of qty
+// and stops it at its cutover save, before the swap runs, leaving the row
+// in cutover with qty still integer.
+func stopOrdersRetypeBeforeSwap(t *testing.T) (string, string, *pgxpool.Pool) {
+	t.Helper()
+	url, schema, pool, err := runOrdersRetype(t, func(_ context.Context, _ *pgxpool.Pool, _ string, cp checkpoint.Checkpoint) error {
+		if cp.Phase == checkpoint.PhaseCutover {
+			return errStopAtCutover
+		}
+		return nil
+	})
+	require.ErrorIs(t, err, errStopAtCutover)
+	require.Equal(t, checkpoint.PhaseCutover, checkpointPhase(t, pool, schema))
+	require.Equal(t, "integer", qtyTypeInSchema(t, pool, schema), "the swap never ran")
 	return url, schema, pool
 }
 
@@ -118,6 +117,37 @@ func TestMigrateDryRunForecastsARestartOverACommittedSwapLikeTheRun(t *testing.T
 	assert.Equal(t, verdict.Cause(schemachange.CauseRestartSwapCommitted), applied.Cause, "%s: %s", applied.Reason, applied.Detail)
 	assertDryRunForecastsTheRunsRefusal(t, applied, dryRun)
 	assert.Equal(t, checkpoint.PhaseCutover, checkpointPhase(t, pool, schema), "the run discarded nothing")
+}
+
+// The same retype stopped at its cutover save instead, before its swap
+// ran, so its row is in cutover while orders still has the source's
+// shape: the run is back before its point of no return. Under the same
+// command line the dry run plans the restart rather than forecast
+// restart-swap-committed, and discards nothing; the run discards the
+// stopped run and executes the retype on a shadow of its own.
+func TestMigrateDryRunPlansARestartOverACutoverRowWhoseSwapNeverRanLikeTheRun(t *testing.T) {
+	url, schema, pool := stopOrdersRetypeBeforeSwap(t)
+	run := []string{
+		"--url", url, "--json",
+		"--copy-and-swap",
+		"--block-writes", schema + ".orders",
+		"--free-disk", "1TiB",
+		"--restart", schema + ".orders",
+		"--alter", fmt.Sprintf(`
+			ALTER TABLE %s.orders
+				ALTER COLUMN qty TYPE bigint`, schema),
+	}
+
+	dryRun, err := runVerdict(t, parseMigrateCommand(t, append(run, "--dry-run")...))
+	require.NoError(t, err, "the dry run plans the restart: %s: %s", dryRun.Reason, dryRun.Detail)
+	assert.Empty(t, dryRun.Cause, "the restart is not refused")
+	assert.Equal(t, checkpoint.PhaseCutover, checkpointPhase(t, pool, schema), "the dry run discarded nothing")
+	assert.Equal(t, "integer", qtyTypeInSchema(t, pool, schema), "the dry run changed nothing")
+
+	applied, err := runVerdict(t, parseMigrateCommand(t, run...))
+	require.NoError(t, err, "%s: %s", applied.Reason, applied.Detail)
+	assert.Equal(t, verdict.OutcomeExecutedViaCopyAndSwap, applied.Outcome)
+	assert.Equal(t, "bigint", qtyTypeInSchema(t, pool, schema))
 }
 
 // A run of
