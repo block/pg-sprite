@@ -303,6 +303,9 @@ documents that mention it link here.
   then every partition created under the table gets a valid copy of it. The
   error and the verdict name the `DROP INDEX` that backs out instead, and say
   that it drops every partition index attached under the parent's with it.
+  A stop that lands after the last attach, in the build's final reads, finds
+  the parent's index valid: the build finished, so it is kept the same way
+  and nothing is named as remaining, and the rerun only confirms it.
 - **Bounded.** The cleanup runs on a context detached from the caller's
   cancellation (`context.WithoutCancel`) and ended if the table lock is lost.
   It is capped at `sessionCleanupTimeout` (5 s) for the whole cleanup however

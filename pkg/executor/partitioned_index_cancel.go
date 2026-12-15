@@ -60,8 +60,9 @@ type PartitionedIndexCancelError struct {
 	// schema-qualified with every identifier quoted.
 	Removed []string
 	// Kept lists, the same way, the ON ONLY indexes the build left on
-	// purpose because partition indexes are attached under them: a rerun
-	// resumes from them. DROP INDEX on one also drops every partition index
+	// purpose because partition indexes are attached under them, or, valid,
+	// because the build finished before the stop: a rerun resumes from them
+	// or only confirms them. DROP INDEX on one also drops every partition index
 	// attached under it, discarding the work built before the stop.
 	Kept []string
 	// Remaining lists, the same way, the ON ONLY indexes of the build that

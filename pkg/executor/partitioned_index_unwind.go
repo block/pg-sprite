@@ -286,7 +286,7 @@ const countRelationsSQL = `SELECT pg_catalog.count(*) FROM pg_catalog.pg_class c
 // name the build derives for its partition: an index under any other name
 // is one the build adopted from a partition, and dropping the parent's index
 // would drop it with it. Under unwindUnattachedOnly a root with any index
-// attached under it is proven the same way and then refused with
+// attached under it, or a valid root, whose build finished, is refused with
 // errUnwindRootInUse, which removeUnwindRoots leaves in place.
 func (f *partitionedIndexFlow) proveUnwindRoot(ctx context.Context, q querier, root relationFacts, scope unwindScope) ([]uint32, error) {
 	name := qualifiedName(root.schema, root.name)
@@ -308,6 +308,11 @@ func (f *partitionedIndexFlow) proveUnwindRoot(ctx context.Context, q querier, r
 		return nil, fmt.Errorf("%w: %s is attached to another partitioned index", ErrPartitionedIndexUnwindUnproven, name)
 	case cur.backsConstraint:
 		return nil, fmt.Errorf("%w: %s backs a constraint", ErrPartitionedIndexUnwindUnproven, name)
+	case cur.valid && scope == unwindUnattachedOnly:
+		// The build finished before the stop reached the cleanup: every
+		// partition has its index attached, so the root is kept as any root
+		// with an index under it is, and nothing is named to drop.
+		return nil, fmt.Errorf("index %s stays: it is valid, so the build finished: %w", name, errUnwindRootInUse)
 	case cur.valid:
 		return nil, fmt.Errorf("%w: %s is valid, so every partition under it has an index attached", ErrPartitionedIndexUnwindUnproven, name)
 	}
