@@ -21,6 +21,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 // ErrPartitionedIndexUnwindUnproven is returned, inside a
@@ -109,9 +110,9 @@ func (f *partitionedIndexFlow) unwindUniqueDataFault(ctx context.Context, err er
 	}
 
 	leftover := pgx.Identifier{f.failedLeaf.node.schema, f.failedLeaf.name}.Sanitize()
-	if leftoverErr := f.removeFailedLeftover(ctx, fault); leftoverErr != nil {
+	if remaining, leftoverErr := f.removeFailedLeftover(ctx, fault); leftoverErr != nil {
 		unwindErrs = append(unwindErrs, leftoverErr)
-		out.Remaining = append(out.Remaining, leftover)
+		out.Remaining = append(out.Remaining, remaining)
 	} else {
 		out.Removed = append(out.Removed, leftover)
 	}
@@ -383,21 +384,36 @@ func (f *partitionedIndexFlow) presentRoots(ctx context.Context, roots []relatio
 // EXCLUSIVE lock, bounded, it is re-verified by identity, renamed to a name
 // derived from its OID, and dropped concurrently under the build's budget. A
 // leftover the build could not prove its own is left for an operator. Either
-// way the name must be free afterwards, which is read back.
-func (f *partitionedIndexFlow) removeFailedLeftover(ctx context.Context, fault *InvalidIndexError) error {
+// way the name must be free afterwards, which is read back. On a failure it
+// also returns the quoted name the index is left under: the recovery renames
+// it before the drop, so one whose drop was cut short is read back by OID
+// (settleFailedLeftover).
+func (f *partitionedIndexFlow) removeFailedLeftover(ctx context.Context, fault *InvalidIndexError) (string, error) {
 	leaf := f.failedLeaf
 	name := qualifiedName(leaf.node.schema, leaf.name)
+	ref := pgx.Identifier{leaf.node.schema, leaf.name}.Sanitize()
 	if !errors.Is(fault.Cleanup, ErrBuildLeftInvalidIndex) {
-		return fmt.Errorf("%w: the failed build's index %s on partition %s could not be proven its own: %w",
+		return ref, fmt.Errorf("%w: the failed build's index %s on partition %s could not be proven its own: %w",
 			ErrPartitionedIndexUnwindUnproven, name, leaf.node.qualified(), fault.Cleanup)
+	}
+	var leafOID uint32
+	if err := f.tx.read(ctx, "read the invalid index "+name, func(ctx context.Context, q querier) error {
+		occupant, found, err := relationByName(ctx, q, leaf.node.schema, leaf.name)
+		if found && occupant.tableOID == leaf.node.oid {
+			leafOID = occupant.oid
+		}
+		return err
+	}); err != nil {
+		return ref, err
 	}
 	if _, err := recoverAbandonedIndex(ctx, f.pool, leaf.buildSQL, f.budget, recoveryPool{
 		minConns: dropRecoveryMinConns,
 		sessions: "recovery session and drop session",
 	}, nil); err != nil {
-		return fmt.Errorf("remove the invalid index %s on partition %s: %w", name, leaf.node.qualified(), err)
+		return f.settleFailedLeftover(ctx, leafOID, ref,
+			fmt.Errorf("remove the invalid index %s on partition %s: %w", name, leaf.node.qualified(), err))
 	}
-	return f.tx.read(ctx, "read back the removal of index "+name, func(ctx context.Context, q querier) error {
+	return ref, f.tx.read(ctx, "read back the removal of index "+name, func(ctx context.Context, q querier) error {
 		occupant, found, err := relationByName(ctx, q, leaf.node.schema, leaf.name)
 		if err != nil {
 			return err
@@ -407,4 +423,76 @@ func (f *partitionedIndexFlow) removeFailedLeftover(ctx context.Context, fault *
 		}
 		return nil
 	})
+}
+
+// settleFailedLeftover says what a removal of the failed build's invalid
+// index that did not finish left, and makes sure nothing of it still runs.
+// When the cleanup's cap ended the removal's DROP INDEX CONCURRENTLY, the
+// client returned without waiting for the server, so the drop's backend is
+// cancelled and awaited here. The recovery renames the index before it
+// drops it, so the index is read back by its OID and named as it is now,
+// with the DROP INDEX CONCURRENTLY that removes it; a rerun once the rows
+// are corrected recovers it as debris. An index that is gone was removed
+// after all, and an index never read by OID keeps the name it was built
+// under, which is still its own: the recovery had not reached it.
+//
+// INV: LK-2 — this is one bounded step after the cap: it runs detached from
+// the ended context, capped at sessionCleanupTimeout, on one pooled session
+// outside any transaction, so no rollback follows it. A cleanup that the
+// cap cut short in this removal therefore returns at most
+// 2 × sessionCleanupTimeout after the stop, as cleanupContext states.
+func (f *partitionedIndexFlow) settleFailedLeftover(ctx context.Context, oid uint32, ref string, removeErr error) (string, error) {
+	settle, cancel := context.WithTimeout(context.WithoutCancel(ctx), sessionCleanupTimeout)
+	defer cancel()
+	errs := []error{removeErr}
+	conn, err := f.pool.Acquire(settle)
+	if err != nil {
+		return ref, leftoverError(ref, append(errs, fmt.Errorf("acquire a session to settle the removal of index %s: %w", ref, err)))
+	}
+	defer conn.Release()
+	if interrupted, ok := errors.AsType[*concurrentDropInterruptedError](removeErr); ok {
+		if err := stopInterruptedDrop(settle, conn, interrupted); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if oid == 0 {
+		return ref, leftoverError(ref, errs)
+	}
+	facts, found, err := relationByOID(settle, conn, oid)
+	if err != nil {
+		return ref, leftoverError(ref, append(errs, err))
+	}
+	if !found {
+		// The drop finished before the cancel reached it.
+		return ref, nil
+	}
+	current := pgx.Identifier{facts.schema, facts.name}.Sanitize()
+	return current, leftoverError(current, errs)
+}
+
+// leftoverError is why the failed build's invalid index ref stays, with the
+// statement that removes it.
+func leftoverError(ref string, errs []error) error {
+	return fmt.Errorf("%w; the invalid index stays as %s: remove it with DROP INDEX CONCURRENTLY %s, or correct the rows and run the same statement again, which recovers it",
+		errors.Join(errs...), ref, ref)
+}
+
+// stopInterruptedDrop cancels the backend of a DROP INDEX CONCURRENTLY whose
+// client gave up, while that backend still runs the drop, and waits until it
+// provably stopped, within ctx. The cancel names the backend by its pid and
+// the statement it runs, so a pid the server has since given to another
+// session is never cancelled.
+func stopInterruptedDrop(ctx context.Context, conn *pgxpool.Conn, drop *concurrentDropInterruptedError) error {
+	if _, err := conn.Exec(ctx, `
+		SELECT pg_catalog.pg_cancel_backend(a.pid)
+		  FROM pg_catalog.pg_stat_activity a
+		 WHERE a.pid OPERATOR(pg_catalog.=) $1
+		   AND a.query OPERATOR(pg_catalog.=) $2
+		   AND a.state OPERATOR(pg_catalog.=) 'active'`, int64(drop.pid), drop.sql); err != nil {
+		return fmt.Errorf("cancel the interrupted drop on backend %d: %w", drop.pid, err)
+	}
+	if err := awaitBackendStopped(ctx, conn, drop.pid); err != nil {
+		return fmt.Errorf("the interrupted drop on backend %d: %w", drop.pid, err)
+	}
+	return nil
 }
