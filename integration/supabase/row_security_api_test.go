@@ -31,11 +31,10 @@ func TestAtomicRLSAPIEnforcesUserBoundaries(t *testing.T) {
      FOR DELETE TO authenticated USING ((SELECT auth.uid()) = owner_id);`
 	report := applyAPIRLS(t, pool, sql)
 	// The API behavior alone cannot distinguish own_rows from these four policies.
-	// Check the complete replacement and its order as well as authorization below.
+	// Check the replacement and its order as well as authorization below.
+	// Row security is already enabled and not forced, so only policies change.
 	assert.Equal(t, []string{
 		`DROP POLICY "own_rows" ON "public"."pgsprite_rls_api_boundaries"`,
-		`ALTER TABLE "public"."pgsprite_rls_api_boundaries" ENABLE ROW LEVEL SECURITY`,
-		`ALTER TABLE "public"."pgsprite_rls_api_boundaries" NO FORCE ROW LEVEL SECURITY`,
 		`CREATE POLICY "editors" ON "public"."pgsprite_rls_api_boundaries"
     AS PERMISSIVE FOR UPDATE TO "authenticated"
     USING ((( SELECT auth.uid() AS uid) = owner_id))

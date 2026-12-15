@@ -27,7 +27,7 @@ func (c *MigrateCmd) runDesiredRowSecurity(ctx context.Context, out io.Writer, d
 	}
 	defer pool.Close()
 	report, planErr := diffplan.PlanWithRowSecurity(ctx, pool, c.Schema, desired)
-	diff := DiffCmd{DBFlags: c.DBFlags, OutputFlags: c.OutputFlags, Desired: c.Desired, Schema: c.Schema, JSON: c.JSON, dryRun: true}
+	diff := DiffCmd{URL: c.URL, SessionFlags: c.SessionFlags, OutputFlags: c.OutputFlags, Desired: c.Desired, Schema: c.Schema, JSON: c.JSON, dryRun: true}
 	if c.DryRun {
 		if changesOnlyTheTable(report, planErr) || c.pinnedAndConverged(report, planErr) {
 			// Preview uses desired-state admission, as for a file without
