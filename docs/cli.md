@@ -293,12 +293,13 @@ help[add-column-then-constraint]:
   named ADD CONSTRAINT with its online pattern
 …
 warning[row-type-change]:
-  column "ref" is added, dropped, or retyped by the plan, which changes
-  the table's row type: a session holding a statement it prepared before
-  the change that selects * from the table, or selects this column, fails
-  until it prepares the statement again (a changed result type fails with
-  SQLSTATE 0A000, "cached plan must not change result type") — list
-  columns instead of SELECT *, or let the driver prepare again
+  column "ref" is added, dropped, retyped, or renamed to this name by the
+  plan, which changes the table's row type: a session holding a statement
+  it prepared before the change that selects * from the table, or selects
+  this column (by its old name, for a rename), fails until it prepares the
+  statement again (a changed result type fails with SQLSTATE 0A000,
+  "cached plan must not change result type") — list columns instead of
+  SELECT *, or let the driver prepare again
 …
 ```
 
@@ -378,9 +379,10 @@ cannot apply here. The other acknowledgements work the same way:
 
 ### What the application sees after a column change
 
-Adding, dropping, or retyping a column changes the table's row type, and an
-application session that prepared a statement on the table before the change
-can fail after it, even when the change was instant. PostgreSQL
+Adding, dropping, retyping, or renaming a column changes the table's row
+type, and an application session that prepared a statement on the table
+before the change can fail after it, even when the change was instant.
+PostgreSQL
 [analyzes a prepared statement again](https://www.postgresql.org/docs/current/sql-prepare.html#SQL-PREPARE-NOTES)
 after a change to a table it uses, and
 [refuses to run it](https://github.com/postgres/postgres/blob/91b0627aeb4ce1af2504c63c09ab9a8b81c0f551/src/backend/utils/cache/plancache.c#L861-L868)
@@ -423,11 +425,11 @@ where it aborts the transaction, until the session prepares the statement
 again. What fails depends on what the statement returns, as observed on
 PostgreSQL 16:
 
-| Statement prepared before the change | `ADD COLUMN` | `DROP COLUMN` | `ALTER COLUMN TYPE` |
-|---|---|---|---|
-| `SELECT *`, or `INSERT ... RETURNING *` | fails, `0A000` | fails, `0A000` | fails, `0A000` |
-| Selects the changed column by name | — | fails, `42703` (column does not exist) | fails, `0A000` |
-| Selects only other columns, or returns no rows (`INSERT`, `UPDATE` without `RETURNING`) | runs | runs | runs |
+| Statement prepared before the change | `ADD COLUMN` | `DROP COLUMN` | `ALTER COLUMN TYPE` | `RENAME COLUMN` |
+|---|---|---|---|---|
+| `SELECT *`, or `INSERT ... RETURNING *` | fails, `0A000` | fails, `0A000` | fails, `0A000` | fails, `0A000` |
+| Selects the changed column by name | — | fails, `42703` (column does not exist) | fails, `0A000` | fails, `42703` (the old name does not exist) |
+| Selects only other columns, or returns no rows (`INSERT`, `UPDATE` without `RETURNING`) | runs | runs | runs | runs |
 
 A copy-and-swap retype behaves the same as an in-place one. The swap points
 the table's name at the new table, and a prepared statement does not stay on
@@ -457,6 +459,11 @@ column the change adds, drops, or retypes, once per column however many of a
 statement's operations name it, and the JSON report carries it in
 `advisories` with the column
 ([plan-report.md](plan-report.md#advisory-kinds-advisorieskind)).
+`migrate --alter --dry-run` warns on a `RENAME COLUMN` too, naming the column
+by its new name, though it refuses the rename itself (`app-breaking-rename`),
+since every statement that names the old column breaks. A desired file cannot
+express a rename: a column under a new name is a drop of the old one and an
+add of the new one, and the plan warns on both.
 The warning changes neither the plan, its fingerprint, nor the exit code. A
 run without `--dry-run` does not repeat it: its verdict reports what ran.
 
@@ -490,12 +497,13 @@ note:
   executes
 …
 warning[row-type-change]:
-  column "user_id" is added, dropped, or retyped by the plan, which
-  changes the table's row type: a session holding a statement it prepared
-  before the change that selects * from the table, or selects this column,
-  fails until it prepares the statement again (a changed result type fails
-  with SQLSTATE 0A000, "cached plan must not change result type") — list
-  columns instead of SELECT *, or let the driver prepare again
+  column "user_id" is added, dropped, retyped, or renamed to this name by
+  the plan, which changes the table's row type: a session holding a
+  statement it prepared before the change that selects * from the table,
+  or selects this column (by its old name, for a rename), fails until it
+  prepares the statement again (a changed result type fails with SQLSTATE
+  0A000, "cached plan must not change result type") — list columns instead
+  of SELECT *, or let the driver prepare again
 
 docs:
   https://github.com/block/pg-sprite/blob/main/docs/cli.md#what-the-application-sees-after-a-column-change
@@ -688,12 +696,13 @@ note:
   1. CREATE INDEX CONCURRENTLY orders_user_id_idx ON public.orders USING btree (user_id);
 
 warning[row-type-change]:
-  column "status" is added, dropped, or retyped by the plan, which changes
-  the table's row type: a session holding a statement it prepared before
-  the change that selects * from the table, or selects this column, fails
-  until it prepares the statement again (a changed result type fails with
-  SQLSTATE 0A000, "cached plan must not change result type") — list
-  columns instead of SELECT *, or let the driver prepare again
+  column "status" is added, dropped, retyped, or renamed to this name by
+  the plan, which changes the table's row type: a session holding a
+  statement it prepared before the change that selects * from the table,
+  or selects this column (by its old name, for a rename), fails until it
+  prepares the statement again (a changed result type fails with SQLSTATE
+  0A000, "cached plan must not change result type") — list columns instead
+  of SELECT *, or let the driver prepare again
 
 docs:
   https://github.com/block/pg-sprite/blob/main/docs/cli.md#what-the-application-sees-after-a-column-change
@@ -799,12 +808,13 @@ warning[destructive]:
   this change discards live data or structure
 
 warning[row-type-change]:
-  column "note" is added, dropped, or retyped by the plan, which changes
-  the table's row type: a session holding a statement it prepared before
-  the change that selects * from the table, or selects this column, fails
-  until it prepares the statement again (a changed result type fails with
-  SQLSTATE 0A000, "cached plan must not change result type") — list
-  columns instead of SELECT *, or let the driver prepare again
+  column "note" is added, dropped, retyped, or renamed to this name by the
+  plan, which changes the table's row type: a session holding a statement
+  it prepared before the change that selects * from the table, or selects
+  this column (by its old name, for a rename), fails until it prepares the
+  statement again (a changed result type fails with SQLSTATE 0A000,
+  "cached plan must not change result type") — list columns instead of
+  SELECT *, or let the driver prepare again
 
 docs:
   https://github.com/block/pg-sprite/blob/main/docs/cli.md#what-the-application-sees-after-a-column-change

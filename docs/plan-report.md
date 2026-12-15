@@ -112,7 +112,7 @@ consumer rendering either into a shared surface must clamp and escape them.
 | `kind` | string | always | What the diff observed and what completes the plan (see Advisory kinds). Automation branches on this, never on prose. |
 | `index` | string | `invalid-index-rebuild`, `invalid-index-undeclared` | The live index the observation is about. A catalog identifier — clamp and escape it before rendering into a shared surface. |
 | `label` | string | `enum-label-kept`, even when the label is empty | The live enum label the observation is about, as stored. A label is any text up to 63 bytes — clamp and escape it before rendering into a shared surface. |
-| `column` | string | `row-type-change` | The column the plan adds, drops, or retypes, once however many of a submitted statement's operations name it. A catalog identifier — clamp and escape it before rendering into a shared surface. |
+| `column` | string | `row-type-change` | The column the plan adds, drops, or retypes, or, for a submitted `RENAME COLUMN`, the column's new name, once however many of a submitted statement's operations name it. A catalog identifier — clamp and escape it before rendering into a shared surface. |
 
 ## Statement fields
 
@@ -382,8 +382,8 @@ parent's invalid index means unattached partition indexes, not an unfinished bui
 never advised. `enum-label-kept` describes an enum label the plan of a desired enum type
 file leaves on the type. `row-type-change` describes what a planned column change does to
 the application's prepared statements on the table, and is the one kind an `alter`-source
-plan carries: one per column the submitted statement adds, drops, or retypes, in statement
-order, including a copy-and-swap retype and a statement whose safer form cannot be built. A consumer that meets a kind it does not
+plan carries: one per column the submitted statement adds, drops, retypes, or renames (by
+its new name), in statement order, including a copy-and-swap retype and a statement whose safer form cannot be built. A consumer that meets a kind it does not
 recognize must surface it, never discard it.
 
 | Value | Meaning |
@@ -391,7 +391,7 @@ recognize must surface it, never discard it.
 | `invalid-index-rebuild` | The desired schema names the index (same or redefined definition), so the plan carries its `create-index`. That create cannot run as-is against the occupied name; the plan completes only through the proven-removal path — `executor.RebuildAbandonedIndex` or the [invalid-index runbook](invalid-index-recovery.md) — which drops the entry after proving it abandoned. |
 | `invalid-index-undeclared` | The desired schema does not name the index. The diff plans no drop for it, so no statement touches it: an empty plan is not evidence the table is clean. Clear an abandoned entry per the [runbook](invalid-index-recovery.md), or wait for a build still running to finish. |
 | `enum-label-kept` | The live enum type carries a label the desired file no longer lists, with no new label in its place. PostgreSQL cannot drop an enum label, so the label stays on the type, no statement touches it, and rows can still hold it: an empty plan with this advisory is a type that carries more than the file lists. A file that reverts a label addition plans this way. Stop writing the label from the code that does. A file that lists a new label in the dropped one's place is refused instead (`enum-value-removed`), since that may be a rename an added label would not perform. |
-| `row-type-change` | The plan adds, drops, or retypes the column, which changes the table's row type. PostgreSQL re-analyzes a prepared statement after the change and refuses to run one whose result type changed, with SQLSTATE `0A000` (`cached plan must not change result type`): a session that prepared a `SELECT *` on the table, or a statement whose result includes the column, before the change fails until it prepares the statement again. A copy-and-swap retype counts too, since the swap points the name at the new table and the statement is analyzed again against it. The plan, its disposition, and the exit code are unchanged; list columns instead of `SELECT *`, or let the driver prepare again ([what the application sees](cli.md#what-the-application-sees-after-a-column-change)). |
+| `row-type-change` | The plan adds, drops, or retypes the column, or, on an `alter`-source plan, renames a column to it, which changes the table's row type. PostgreSQL re-analyzes a prepared statement after the change and refuses to run one whose result type changed, with SQLSTATE `0A000` (`cached plan must not change result type`): a session that prepared a `SELECT *` on the table, or a statement whose result includes the column, before the change fails until it prepares the statement again. A copy-and-swap retype counts too, since the swap points the name at the new table and the statement is analyzed again against it. After a rename, a statement that names the column by its old name fails with `42703` (column does not exist). The plan, its disposition, and the exit code are unchanged; list columns instead of `SELECT *`, or let the driver prepare again ([what the application sees](cli.md#what-the-application-sees-after-a-column-change)). |
 
 ## Fingerprint
 

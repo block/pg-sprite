@@ -82,3 +82,24 @@ func TestRowTypeAdvisoriesOrder(t *testing.T) {
 		{Kind: AdvisoryRowTypeChange, Column: "a"},
 	}, RowTypeAdvisories(live, desired))
 }
+
+// A desired file cannot express a rename: a column under a new name is a
+// drop of the old column and an add of the new one, so the plan reports
+// both, the old name first.
+func TestRowTypeAdvisoriesRenamedColumnIsADropAndAnAdd(t *testing.T) {
+	live := base()
+	live.Columns = append(live.Columns, Column{Name: "note", Type: "text"})
+	desired := base()
+	desired.Columns = append(desired.Columns, Column{Name: "memo", Type: "text"})
+
+	changes, err := Diff("public", live, desired)
+	require.NoError(t, err)
+	assert.Equal(t, []string{
+		`ALTER TABLE "public"."events" DROP COLUMN "note"`,
+		`ALTER TABLE "public"."events" ADD COLUMN "memo" text`,
+	}, sqls(changes))
+	assert.Equal(t, []Advisory{
+		{Kind: AdvisoryRowTypeChange, Column: "note"},
+		{Kind: AdvisoryRowTypeChange, Column: "memo"},
+	}, RowTypeAdvisories(live, desired))
+}

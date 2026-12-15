@@ -35,8 +35,8 @@ const (
 	// PostgreSQL cannot drop an enum label, so the label stays on the type,
 	// no statement touches it, and rows can still hold it.
 	AdvisoryEnumLabelKept AdvisoryKind = "enum-label-kept"
-	// AdvisoryRowTypeChange marks a column the plan adds, drops, or
-	// retypes, which changes the table's row type. PostgreSQL re-analyzes a
+	// AdvisoryRowTypeChange marks a column the plan adds, drops, retypes,
+	// or renames (by its new name), which changes the table's row type. PostgreSQL re-analyzes a
 	// prepared statement after the change and refuses to run one whose
 	// result type changed (SQLSTATE 0A000, "cached plan must not change
 	// result type"), so a session that prepared a SELECT * on the table, or
@@ -69,7 +69,7 @@ func (k AdvisoryKind) Description() string {
 	case AdvisoryEnumLabelKept:
 		return "is on the live enum type, but the desired file no longer lists it; PostgreSQL cannot drop an enum label, so it stays and rows can still hold it — stop writing it from the code that does"
 	case AdvisoryRowTypeChange:
-		return "is added, dropped, or retyped by the plan, which changes the table's row type: a session holding a statement it prepared before the change that selects * from the table, or selects this column, fails until it prepares the statement again (a changed result type fails with SQLSTATE 0A000, \"cached plan must not change result type\") — list columns instead of SELECT *, or let the driver prepare again"
+		return "is added, dropped, retyped, or renamed to this name by the plan, which changes the table's row type: a session holding a statement it prepared before the change that selects * from the table, or selects this column (by its old name, for a rename), fails until it prepares the statement again (a changed result type fails with SQLSTATE 0A000, \"cached plan must not change result type\") — list columns instead of SELECT *, or let the driver prepare again"
 	}
 	return string(k)
 }
@@ -86,7 +86,8 @@ type Advisory struct {
 	// Label is the live enum label an enum-label-kept observation is
 	// about.
 	Label string `json:"label,omitempty"`
-	// Column is the column a row-type-change observation is about.
+	// Column is the column a row-type-change observation is about: its
+	// new name, for a renamed column.
 	Column string `json:"column,omitempty"`
 }
 

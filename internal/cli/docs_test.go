@@ -46,7 +46,7 @@ func eventsFacts() planner.Facts {
 
 // alterReport rebuilds a migrate --dry-run plan report the way runDryRun
 // does: canonicalize, classify with facts, route, convert, and name each
-// column the statement adds, drops, or retypes.
+// column the statement adds, drops, retypes, or renames.
 func alterReport(t *testing.T, sql, schema, table string, facts planner.Facts) plan.Report {
 	t.Helper()
 	canonical, err := statement.Canonical(sql)

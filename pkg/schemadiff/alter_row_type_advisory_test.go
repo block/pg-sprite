@@ -65,6 +65,24 @@ func TestAlterRowTypeAdvisoriesDropAndAddSameColumnReportsItOnce(t *testing.T) {
     ADD COLUMN note varchar(40)`))
 }
 
+// A renamed column keeps its type, but the result of a SELECT * now names
+// it differently, and a statement naming its old name no longer resolves,
+// so the rename reports the column by its new name.
+func TestAlterRowTypeAdvisoriesRenameColumnNamesTheNewName(t *testing.T) {
+	assert.Equal(t, []Advisory{{Kind: AdvisoryRowTypeChange, Column: "memo"}},
+		alterAdvisories(t, `ALTER TABLE orders RENAME COLUMN note TO memo`))
+}
+
+// PostgreSQL's grammar takes RENAME COLUMN only as a statement of its own,
+// so a rename never shares a statement with an add: each is planned, and
+// reported, on its own.
+func TestAlterRowTypeAdvisoriesRenameCannotShareAStatement(t *testing.T) {
+	_, err := statement.ParseOps(`ALTER TABLE orders
+    RENAME COLUMN note TO memo,
+    ADD COLUMN tag text`)
+	require.Error(t, err)
+}
+
 // An index, a constraint, a default, and a NOT NULL keep every column and
 // its type, so they report none.
 func TestAlterRowTypeAdvisoriesNoneWhenColumnsKeepTheirTypes(t *testing.T) {

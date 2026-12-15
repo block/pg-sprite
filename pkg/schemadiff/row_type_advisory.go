@@ -19,32 +19,37 @@ func RowTypeAdvisories(live, desired Model) []Advisory {
 }
 
 // AlterRowTypeAdvisories reports, as an [AdvisoryRowTypeChange], every
-// column one submitted statement adds, drops, or retypes, given its parsed
-// operations: the same three column changes RowTypeAdvisories reports for
-// a desired-state plan, in statement order, once per column however many
-// of its operations name it. A copy-and-swap retype and a statement the
-// planner runs as a safer sequence count the same, since the advisory is
-// about the change the statement makes, not how it runs. Every other
-// operation reports none.
+// column one submitted statement adds, drops, retypes, or renames, given
+// its parsed operations, in statement order, once per column however many
+// of its operations name it. The first three are the column changes
+// RowTypeAdvisories reports for a desired-state plan; a desired file
+// cannot express a rename, which its plan carries as a drop and an add. A
+// renamed column is named by its new name, the one the table has after the
+// change. A copy-and-swap retype and a statement the planner runs as a
+// safer sequence count the same, since the advisory is about the change
+// the statement makes, not how it runs. Every other operation reports
+// none.
 func AlterRowTypeAdvisories(ops []statement.Op) []Advisory {
 	var names []string
 	for _, op := range ops {
-		if changesRowType(op.Kind) {
-			names = append(names, op.Column)
+		if name, changes := rowTypeColumn(op); changes {
+			names = append(names, name)
 		}
 	}
 	return rowTypeAdvisories(names)
 }
 
-// changesRowType reports whether an operation of kind adds, drops, or
-// retypes a column, the operations Diff plans as add-column, drop-column,
-// and alter-type.
-func changesRowType(kind statement.OpKind) bool {
-	switch kind {
+// rowTypeColumn is the column whose change op makes to the table's row
+// type, and whether it makes one: the column an add, drop, or retype names,
+// or the new name of a renamed column.
+func rowTypeColumn(op statement.Op) (string, bool) {
+	switch op.Kind {
 	case statement.OpAddColumn, statement.OpDropColumn, statement.OpAlterColumnType:
-		return true
+		return op.Column, true
+	case statement.OpRenameColumn:
+		return op.Name, true
 	}
-	return false
+	return "", false
 }
 
 // rowTypeAdvisories is one row-type-change advisory for each distinct

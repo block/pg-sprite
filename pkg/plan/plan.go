@@ -517,9 +517,9 @@ type Report struct {
 	// table or enum type that its statements do not carry
 	// (schemadiff.Advisory): the invalid indexes it saw and declined to
 	// drop, the enum labels the file no longer lists, which PostgreSQL
-	// cannot drop, and the columns the plan adds, drops, or retypes, which
-	// fail the application's prepared statements whose result type they
-	// change. Present only on a plan whose table or type exists, and only
+	// cannot drop, and the columns the plan adds, drops, retypes, or
+	// renames, which fail the application's prepared statements whose
+	// result type they change. Present only on a plan whose table or type exists, and only
 	// when there is something to report: a diff-source plan carries every
 	// kind, and an alter-source plan only row-type-change.
 	// Advisory, not executable — the change list and the destructive gate

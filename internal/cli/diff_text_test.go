@@ -714,7 +714,7 @@ func TestDiffTextRowTypeChangeAdvisoryPointsAtTheGuide(t *testing.T) {
 	require.NoError(t, writeDiffText(&out, palette{}, report, diffFraming{}))
 	text := out.String()
 	statementAt := strings.Index(text, "statement 1:\n  "+sql+";\n")
-	advisoryAt := strings.Index(text, "warning[row-type-change]:\n  column \"note\" is added, dropped, or retyped by the plan")
+	advisoryAt := strings.Index(text, "warning[row-type-change]:\n  column \"note\" is added, dropped, retyped, or renamed to this name by the\n  plan")
 	planAt := strings.Index(text, "plan:\n  public.users (PostgreSQL 16.10) — 1 statement, 1 step to run, 0 refused\n")
 	require.NotEqual(t, -1, statementAt, text)
 	require.NotEqual(t, -1, advisoryAt, text)
