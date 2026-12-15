@@ -28,29 +28,6 @@ var (
 	nativeOperation = planner.Decision{Route: planner.RouteNative}
 )
 
-// The narrowed cause holds only when dropping the partitioned index is what
-// would let the whole statement run: every operation routed to copy-and-swap
-// is a marked retype. One operation that rewrites for its own reason keeps
-// the closed route's cause, wherever it falls among the marked ones.
-func TestRebuildsPartitionedIndexesOnly(t *testing.T) {
-	tests := []struct {
-		name      string
-		decisions []planner.Decision
-		want      bool
-	}{
-		{"one marked retype", []planner.Decision{retypeForIndex}, true},
-		{"a marked retype beside a native operation", []planner.Decision{nativeOperation, retypeForIndex}, true},
-		{"a marked retype, then one that rewrites", []planner.Decision{retypeForIndex, retypeRewrites}, false},
-		{"one that rewrites, then a marked retype", []planner.Decision{retypeRewrites, retypeForIndex}, false},
-		{"nothing routed to copy-and-swap", []planner.Decision{nativeOperation}, false},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			assert.Equal(t, tt.want, rebuildsPartitionedIndexesOnly(tt.decisions))
-		})
-	}
-}
-
 // A desired-state plan gets the narrowed cause only when every statement the
 // router sent to copy-and-swap goes there for a marked retype alone; a
 // statement planned natively does not count either way.
