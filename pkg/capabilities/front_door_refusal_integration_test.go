@@ -87,7 +87,7 @@ var migrateRefusals = map[string]migrateClaim{
 	},
 	// The inline constraint would build its index under the ADD COLUMN's
 	// ACCESS EXCLUSIVE lock; the safe form adds the column first.
-	"add-column-with-inline-unique-primary-key-references-check": {
+	"add-column-with-inline-unique-primary-key-references": {
 		setup: `
 			CREATE TABLE %[1]s.accounts (
 				id bigint PRIMARY KEY
