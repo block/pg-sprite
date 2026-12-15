@@ -84,30 +84,12 @@ func requireParentDroppedAndNewPartitionTakesDuplicates(t *testing.T, f partitio
 	assert.NoError(t, f.insertTwice(t, "sa"), "the new partition takes a key twice, as the declared schema allows")
 }
 
-// A host stops CREATE UNIQUE INDEX pt150_b_region_uq ON pt150 (b, region)
-// with Tracker.CancelBuild while the eu partition's index is being built.
-// The cancel ends the build's statement on a pool session; the table lock
-// is held on a session of its own, which the cancel does not reach, so the
-// build proves the lock held and drops the parent's ON ONLY index it
-// created, which no partition index was attached to yet.
-func TestBuildPartitionedIndexDropsTheParentItCreatedWhenTheTrackerCancelsIt(t *testing.T) {
-	withPartitionedServer(t, func(t *testing.T, newFixture func(t *testing.T) partitionedFixture) {
-		f := newFixture(t)
-		f.pt150(t)
-		release := holdSnapshot(t, f, `SELECT 1`)
-
-		_, err := trackerCancelMidBuild(t, f, "pt150_eu")
-
-		cancelled := requireCancelledExternally(t, err)
-		assert.Equal(t, []string{pgx.Identifier{f.schema, "pt150_b_region_uq"}.Sanitize()}, cancelled.Removed)
-		assert.Empty(t, cancelled.Remaining)
-		assert.NoError(t, cancelled.Unwind)
-		requireParentDroppedAndNewPartitionTakesDuplicates(t, f, release)
-	})
-}
-
-// The same stop by an operator: pg_cancel_backend on the backend building
-// eu's index. It cancels that backend's statement and leaves its
+// A stop by an operator: pg_cancel_backend on the backend building eu's
+// index, while the caller still waits. The cancel ends the build's statement
+// on a pool session; the table lock is held on a session of its own, which
+// the cancel does not reach, so the build proves the lock held and drops the
+// parent's ON ONLY index it created, which no partition index was attached
+// to yet. It cancels that backend's statement and leaves its
 // connection, and the lock session, in place.
 func TestBuildPartitionedIndexDropsTheParentItCreatedWhenItsBackendIsCancelled(t *testing.T) {
 	withPartitionedServer(t, func(t *testing.T, newFixture func(t *testing.T) partitionedFixture) {

@@ -433,6 +433,74 @@ func TestMigrateDryRunInlineConstraintIsRewriteRequired(t *testing.T) {
 	assert.Equal(t, 0, columns, "dry-run must not add the column")
 }
 
+// A CHECK replaced under its own name dry-runs to the two steps the apply
+// runs in place of the submitted statement, which would validate every row
+// under ACCESS EXCLUSIVE: the drop and the add NOT VALID in one brief
+// statement, then the VALIDATE under SHARE UPDATE EXCLUSIVE. The dry run
+// changes nothing; the apply runs exactly the planned steps and leaves one
+// validated constraint of the new definition.
+func TestMigrateDryRunPlansAReplacedCheckAsTheNotValidSequence(t *testing.T) {
+	url := testutil.StartPostgres(t)
+	pool, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: url})
+	require.NoError(t, err)
+	defer pool.Close()
+	schema := testutil.NewSchema(t, pool)
+	_, err = pool.Exec(t.Context(), fmt.Sprintf(`
+		CREATE TABLE %[1]s.moderation_reports (
+			id     bigint PRIMARY KEY,
+			status text NOT NULL,
+			CONSTRAINT moderation_reports_status_check CHECK (status IN ('open', 'closed'))
+		);
+		INSERT INTO %[1]s.moderation_reports VALUES (1, 'open'), (2, 'closed')`, schema))
+	require.NoError(t, err)
+	sql := fmt.Sprintf(`
+		ALTER TABLE %s.moderation_reports
+		    DROP CONSTRAINT moderation_reports_status_check,
+		    ADD CONSTRAINT moderation_reports_status_check CHECK (status IN ('open', 'processing', 'closed'))`, schema)
+	want := []string{
+		fmt.Sprintf("ALTER TABLE %s.moderation_reports "+
+			"DROP CONSTRAINT moderation_reports_status_check, "+
+			"ADD CONSTRAINT moderation_reports_status_check CHECK (status IN ('open', 'processing', 'closed')) NOT VALID", schema),
+		fmt.Sprintf(`ALTER TABLE "%s"."moderation_reports" VALIDATE CONSTRAINT "moderation_reports_status_check"`, schema),
+	}
+
+	cmd := newMigrateCmd(url, sql)
+	cmd.AllowDestructive = schema + ".moderation_reports"
+	report := dryRunPlanOf(t, cmd)
+	assert.Equal(t, router.DispositionExecute, report.Disposition)
+	require.Len(t, report.Statements, 1)
+	st := report.Statements[0]
+	assert.True(t, st.Destructive)
+	assert.Equal(t, planner.ExecutionAutocommit, st.Execution)
+	assert.Equal(t, want, st.ExecSQL)
+	require.Len(t, st.Decisions, 2)
+	assert.Equal(t, planner.ReasonMetadataOnly, st.Decisions[0].Reason, "the drop")
+	assert.Equal(t, planner.ReasonSaferIdiom, st.Decisions[1].Reason, "the validating add")
+	assert.Equal(t, want, st.Decisions[1].SaferSQL)
+
+	var before string
+	require.NoError(t, pool.QueryRow(t.Context(), `
+		SELECT pg_get_constraintdef(oid) FROM pg_constraint
+		WHERE conrelid = ($1 || '.moderation_reports')::regclass AND conname = 'moderation_reports_status_check'`,
+		schema).Scan(&before))
+	assert.NotContains(t, before, "processing", "the dry run changed nothing")
+
+	cmd = newMigrateCmd(url, sql)
+	cmd.AllowDestructive = schema + ".moderation_reports"
+	v, err := runMigrate(t, cmd)
+	require.NoError(t, err)
+	assert.Equal(t, verdict.OutcomeExecuted, v.Outcome)
+	assert.Equal(t, want, v.ExecutedSQL)
+	var def string
+	var validated bool
+	require.NoError(t, pool.QueryRow(t.Context(), `
+		SELECT pg_get_constraintdef(oid), convalidated FROM pg_constraint
+		WHERE conrelid = ($1 || '.moderation_reports')::regclass AND conname = 'moderation_reports_status_check'`,
+		schema).Scan(&def, &validated))
+	assert.Equal(t, "CHECK ((status = ANY (ARRAY['open'::text, 'processing'::text, 'closed'::text])))", def)
+	assert.True(t, validated)
+}
+
 // Both front doors must agree on destructiveness: the same DROP COLUMN is
 // destructive whether a human submits it directly (the riskier door) or the
 // diff derives it from a reviewed desired-state file. Destructive is derived

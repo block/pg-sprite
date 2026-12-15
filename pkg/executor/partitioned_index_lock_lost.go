@@ -53,8 +53,8 @@ type PartitionedIndexLockLostError struct {
 	// data fault. It is reached through this field and not through Unwrap,
 	// so its own code and type never route an outcome the lost lock voids.
 	Step error
-	// Leftovers lists the ON ONLY indexes this run created (the parent's,
-	// then each sub-partitioned partition's not yet attached) and the
+	// Leftovers lists the ON ONLY indexes not yet attached (the parent's,
+	// created or resumed, then each sub-partitioned partition's) and the
 	// failed partition build's own invalid index, each one read back as
 	// present and invalid.
 	Leftovers []PartitionedIndexLeftover
@@ -102,13 +102,13 @@ func (f *partitionedIndexFlow) withLockLostLeftovers(ctx context.Context, err, s
 	return &PartitionedIndexLockLostError{Err: err, Step: stepErr, Leftovers: leftovers, ReadBack: readErr}
 }
 
-// lockLostLeftovers reads which of the indexes this run created are still
-// in place and invalid: the ON ONLY indexes by OID, and the failed leaf's
-// index, when the build proved it its own, by its derived name on its
+// lockLostLeftovers reads which of the build's indexes are still in place
+// and invalid: the ON ONLY indexes not yet attached, by OID, and the failed
+// leaf's index, when the build proved it its own, by its derived name on its
 // partition. A valid index finished its build and is not a leftover. When
 // the read fails, every candidate is returned with the error.
 func (f *partitionedIndexFlow) lockLostLeftovers(ctx context.Context) ([]PartitionedIndexLeftover, error) {
-	roots := f.createdOnlyIndexes()
+	roots := f.openOnlyIndexes()
 	leaf := f.ownFailedLeaf()
 	var out []PartitionedIndexLeftover
 	err := f.tx.read(ctx, "read back the indexes the build left when its lock was lost", func(ctx context.Context, q querier) error {

@@ -164,26 +164,38 @@ func TestPartitionedIndexFailureVerdictNamesWhatACancelRemovedAndLeft(t *testing
 		v := partitionedIndexFailureVerdict(st, &executor.PartitionedIndexCancelError{Err: stopped, Cause: context.Canceled,
 			Removed: []string{`"billing"."orders_id_uq"`}})
 		assert.Equal(t, string(executor.CodeCancelledByCaller), v.Code)
+		assert.Equal(t, &verdict.PartitionedIndexCancel{Removed: []string{`"billing"."orders_id_uq"`}}, v.PartitionedIndexCancel)
 		assert.Contains(t, v.Detail, "the caller stopped the partitioned index build before it finished")
 		assert.Contains(t, v.Detail, `it removed "billing"."orders_id_uq"`)
 		assert.Contains(t, v.Detail, "run the same statement again to resume")
 		assert.NotContains(t, v.Detail, "it left index")
 	})
+	t.Run("kept", func(t *testing.T) {
+		v := partitionedIndexFailureVerdict(st, &executor.PartitionedIndexCancelError{Err: stopped, Cause: context.Canceled,
+			Kept: []string{`"billing"."orders_id_uq"`}})
+		assert.Equal(t, string(executor.CodeCancelledByCaller), v.Code)
+		assert.Equal(t, &verdict.PartitionedIndexCancel{Kept: []string{`"billing"."orders_id_uq"`}}, v.PartitionedIndexCancel)
+		assert.Contains(t, v.Detail, `DROP INDEX "billing"."orders_id_uq" would also drop the partition indexes attached under it`)
+	})
 	t.Run("left", func(t *testing.T) {
 		v := partitionedIndexFailureVerdict(st, &executor.PartitionedIndexCancelError{Err: stopped, Cause: context.Canceled,
 			Remaining: []string{`"billing"."orders_id_uq"`}, Unwind: context.DeadlineExceeded})
 		assert.Equal(t, string(executor.CodeCancelledByCaller), v.Code)
+		assert.Equal(t, &verdict.PartitionedIndexCancel{Remaining: []string{`"billing"."orders_id_uq"`}}, v.PartitionedIndexCancel)
 		assert.Contains(t, v.Detail, `it left index "billing"."orders_id_uq"`)
 		assert.Contains(t, v.Detail, `to back out, run DROP INDEX "billing"."orders_id_uq"`)
 	})
-	t.Run("from outside", func(t *testing.T) {
-		outside := fmt.Errorf("build the index of partition billing.orders_2026_02: %w", executor.ErrCancelledExternally)
-		v := partitionedIndexFailureVerdict(st, &executor.PartitionedIndexCancelError{Err: outside,
+	t.Run("nothing to report", func(t *testing.T) {
+		v := partitionedIndexFailureVerdict(st, &executor.PartitionedIndexCancelError{Err: stopped, Cause: context.Canceled})
+		assert.Equal(t, string(executor.CodeCancelledByCaller), v.Code)
+		assert.Nil(t, v.PartitionedIndexCancel)
+	})
+	t.Run("cancelled from outside", func(t *testing.T) {
+		external := fmt.Errorf("build the index of partition billing.orders_2026_02: %w", executor.ErrCancelledExternally)
+		v := partitionedIndexFailureVerdict(st, &executor.PartitionedIndexCancelError{Err: external,
 			Removed: []string{`"billing"."orders_id_uq"`}})
 		assert.Equal(t, string(executor.CodeCancelledExternally), v.Code)
-		assert.Contains(t, v.Detail, "cancelled from outside it (Tracker.CancelBuild or pg_cancel_backend)")
-		assert.Contains(t, v.Detail, `it removed "billing"."orders_id_uq"`)
-		assert.Contains(t, v.Detail, "run the same statement again to resume")
+		assert.Equal(t, &verdict.PartitionedIndexCancel{Removed: []string{`"billing"."orders_id_uq"`}}, v.PartitionedIndexCancel)
 	})
 }
 

@@ -259,6 +259,56 @@ committed and the verdict names where it stopped;
 and how to retry. A failed concurrent index build is covered by the
 [invalid-index runbook](invalid-index-recovery.md).
 
+A statement passed to `--alter` may carry `--` and `/* */` comments, such as
+a note above one of its subcommands. pg-sprite removes them before it plans
+the statement, using the PostgreSQL lexer, and checks that the statement
+without them parses to exactly the same tree. The statement then runs as it
+would have without the comments. The dry run and the verdict say so: the text
+output has a note and a `comments:` line, and the JSON plan and verdict carry
+`"comments_removed": true`, and the verdict's `statement` shows it without
+the comments. The plan's fingerprint is the one the statement without
+comments gets. A desired file is different: `fmt` refuses a file with
+comments, because reformatting it would discard them.
+
+### Hold your application's schema lock for the run
+
+An application that serializes its own schema changes on one advisory lock
+key, holding it exclusively to change the schema and shared for work a schema
+change must not meet, can hand that key to the run with `--run-lock`. pg-sprite
+then holds it exclusively on a session of its own for the whole run, so the
+exclusion does not depend on a connection the calling tool keeps open:
+
+```console
+$ pg-sprite migrate --desired schema/orders.sql --run-lock 0x62757a7a64656c31 --run-lock-wait 2m
+```
+
+- The key is one bigint, in decimal or `0x` hexadecimal, taken with the
+  single-bigint form `pg_advisory_lock(bigint)` and `pg_advisory_lock_shared(bigint)`
+  use. The two-argument `(int4, int4)` form is a separate key space in
+  PostgreSQL, so a lock taken that way never conflicts with it.
+- The key is taken before anything is planned and released when the run ends,
+  with `--alter`, with `--drop-table`, and with every `--desired` file: a
+  table, a table with row security, an enum type, a sequence, or a partitions
+  file. Each statement is checked against the key before it runs. The key is
+  held for one invocation; a schema of several files takes it once per file.
+- A held key, exclusive or shared, is retried with backoff for `--run-lock-wait`
+  (one minute unless set; `0` makes one attempt). pg-sprite never waits inside
+  `pg_advisory_lock`: a backend blocked there holds a snapshot, which a
+  `CREATE INDEX CONCURRENTLY` in the same database waits out.
+- A key still held when the wait ends refuses the run (exit 2, reason
+  `run-lock-held`) and nothing is planned or executed; `run_lock_holders`
+  names each holder's `pid`, `application_name`, and `mode` (`exclusive` or
+  `shared`). An application that calls pg-sprite must release its own hold on
+  the key first: its own session is a holder like any other, so the run waits
+  out `--run-lock-wait` and is refused naming the application.
+- If the lock's session dies or loses the key while the run holds it, the
+  statement in flight is cancelled and the run stops before its next
+  statement (exit 1, an `invariant-violation` error saying the run lock was
+  lost). Statements that committed before the loss stay committed; run the
+  same command again once you know why the session ended.
+- `--dry-run` changes nothing, so it takes no lock and accepts the flags, so
+  the run's command line with `--dry-run` added still previews it.
+
 ### Understand a refusal
 
 When no online form exists, nothing runs:
@@ -344,7 +394,10 @@ cannot apply here. The other acknowledgements work the same way:
   attach. A plain stop takes the `CHECK` off again; a run killed without that
   chance (SIGKILL, a lost host) leaves it, and the window, until the same
   statement is run again. Name the partitioned table, not the partition being
-  attached or created. With `--dry-run`, the dry run plans the attach as the accepted run
+  attached or created. A `DEFAULT` bound (`ATTACH PARTITION ... DEFAULT`, or
+  `CREATE TABLE ... PARTITION OF ... DEFAULT`) opens no window, so the flag
+  changes nothing for it: it is still checked against the table and recorded in
+  the audit log. With `--dry-run`, the dry run plans the attach as the accepted run
   takes it: the text plan warns of the window
   (`warning[default-write-window]`), and the JSON plan's statement carries
   `accepts_default_write_window: true`, both only when the table has a
@@ -537,6 +590,46 @@ verdict and exits 2. Passing it does not mean planning will succeed: `diff`
 can still refuse a table shape or a difference from the live table that `lint`
 does not inspect.
 
+`pg-sprite lint --source-dir schema` checks a whole schema directory the same
+way, still without a database:
+
+```console
+$ pg-sprite lint --source-dir schema --exclude seeds
+desired file: /srv/app/schema/types/order_status.sql (enum_type)
+
+lint:
+  /srv/app/schema/types/order_status.sql — no findings
+
+desired file: /srv/app/schema/tables/public/orders.sql (table)
+
+lint:
+  /srv/app/schema/tables/public/orders.sql — no findings
+
+summary:
+  2 files: 2 clean, 0 refused, 0 errors
+```
+
+- It takes every `*.sql` file under the directory and checks them in the load
+  order `diff --desired DIR` uses: enum type files first, then sequence
+  files, then table files, then partitions files, then each file pg-sprite
+  does not admit. A file it refuses has its refusal as its section. A file
+  it cannot read or parse has its error there instead, and counts as an
+  error.
+- `--exclude GLOB` leaves files out as it does for `diff`. A pattern that
+  matches nothing fails the run.
+- Two files that declare one object fail the run before any file is
+  checked, as they fail `diff`, with an error naming every such file.
+- The exit code is the worst file's: 1 when any file failed, else 2 when any
+  file was refused, else 0. A directory with no `.sql` file left to check is
+  an error.
+- `--json` prints one document: `format_version` (`1`), `directory`, `files`
+  in load order, and `summary` with the counts `files`, `clean`, `refused`, and
+  `errors`. Each `files` entry has `path`, `kind`, `outcome` (`clean`,
+  `refused`, or `error`), and either `result`, the document `lint --desired
+  --json` prints for that file alone, or `error`.
+- It cannot be combined with a file argument or with `--desired`, since it
+  already checks each file as a desired file.
+
 ### Review the plan for an edited file
 
 Add a column and an index to `schema/orders.sql`:
@@ -613,6 +706,166 @@ instead of a command: make the drop alone first, then the other change. A dry
 run that already took `--copy-and-swap` and ran the route's preflight ends in
 `re-run without --dry-run` instead, since its own command line is the run.
 
+### Check a whole schema directory
+
+Point `diff --desired` at a directory to check every desired file in it in
+one run, over one connection pool:
+
+```console
+$ pg-sprite diff --desired schema --exclude seeds,schema.sql
+desired file: /srv/app/schema/types/order_status.sql (enum_type)
+
+plan:
+  enum type public.order_status (PostgreSQL 16.15) — no changes; the live type carries every label the file lists
+
+desired file: /srv/app/schema/tables/public/orders.sql (table)
+
+plan:
+  public.orders (PostgreSQL 16.15) — no changes; the live table matches the desired schema
+
+summary:
+  2 files: 0 with changes, 2 with no changes, 0 refused, 0 errors
+```
+
+- `diff` takes every file under the directory, in subdirectories too, whose
+  name ends in `.sql` (lowercase), and prints each file's section, headed by
+  its absolute path, in the format a single-file `diff` prints for it (text,
+  `--sql`, or `--json`), then a summary line. It leaves out every file and
+  directory whose name starts with a dot, such as `.git`. It follows a
+  symbolic link to a file, wherever the link points, and does not follow one
+  to a directory.
+- Each file is checked against the live schema on its own, exactly as a
+  single-file `diff` of it would be. A file that names a type or table only
+  another file of the directory declares, such as a foreign key into a table
+  the database does not have yet, fails or is refused as it would alone.
+- Two files that declare one object, such as a copied `orders.sql` left in
+  two folders, fail the run before it connects, with an error naming every
+  such file. A table, a sequence, and a partition of one name count as one
+  object, as they do in PostgreSQL, and so do two partitions files for one
+  parent, since each reports the live partitions it does not declare, and
+  two extension files for one extension.
+- Files run in load order: extension files first, since a table may use a
+  type an extension installs, then enum type files, then sequence files,
+  then table files, then partitions files, each kind in path order. A file
+  pg-sprite does not admit as a desired file, such as a seed file of
+  `INSERT`s, has kind `unsupported`, comes last, and has its refusal as its
+  section; the other files are still diffed.
+- The run reports the files it finds. A table that is live but declared by
+  no file, such as one whose file was deleted, is not mentioned; which
+  tables a schema keeps is the schema owner's to decide
+  ([Deliberately operator-owned](capabilities.md#deliberately-operator-owned)).
+- `--exclude GLOB` leaves out each file or directory whose path relative to
+  the directory matches the glob (`path.Match` syntax, `/`-separated), so
+  `--exclude seeds` leaves out everything under `schema/seeds`. A pattern
+  matches the whole relative path, and `*` does not cross `/`: `seeds/` and
+  `*/legacy.sql` for `tables/public/legacy.sql` match nothing. A pattern
+  that matches nothing fails the run before it connects. Repeat it or
+  comma-separate for several. Without it, pass the subdirectory you want
+  checked, such as `--desired schema/tables`.
+- `--foreign-key-schema` applies to the table files; the extension, enum
+  type, sequence, and partitions files beside them, which declare no foreign
+  key, are diffed without it.
+- The exit code is the worst file's: 1 when any file failed (a read or
+  database error, or input that is not SQL), else 2 when any file was
+  refused (a refused admission or a plan with a refused statement), else 0,
+  with or without changes. A pool that cannot connect stops the run with
+  exit 1. A directory with no `.sql` file left to check is an error.
+- `--json` prints one document: `format_version` (this document's version,
+  `1`), `directory`, `files` in load order, and `summary` with the counts
+  `files`, `changes`, `no_changes`, `refused`, and `errors`. Each `files`
+  entry has `path`, `kind` (`extension`, `enum_type`, `sequence`, `table`,
+  `partitions`, or `unsupported`), `outcome` (`changes`, `no_changes`, `refused`, or
+  `error`), and either `result`, the document `diff --json` prints for that
+  file alone (a plan report or a refusal verdict), or `error`, the message of
+  a file that failed.
+
+Exit 0 means no file failed or was refused, not that the database matches the
+directory. To fail a CI job on drift, read the summary:
+
+```sh
+pg-sprite diff --desired schema --exclude seeds --json > diff.json
+jq -e '.summary.changes == 0' diff.json > /dev/null
+```
+
+`migrate --desired` still takes one file.
+
+### Diff two schema directories without a database
+
+To review what changes between two versions of a schema directory, such as
+the one on `main` and the one in a pull request, without connecting to a
+database that holds either, give `diff` both directories:
+
+```console
+$ pg-sprite diff --source-dir main/schema --target-dir schema --scratch-version 16
+source directory: /srv/app/main/schema
+  loaded into a scratch database, which each plan below reads as the live schema
+
+desired file: /srv/app/schema/types/order_status.sql (enum_type)
+
+statement 1:
+  ALTER TYPE public.order_status ADD VALUE 'paid' BEFORE 'shipped';
+...
+
+desired file: /srv/app/schema/tables/public/orders.sql (table)
+
+plan:
+  public.orders (PostgreSQL 16.15) — no changes; the live table matches the desired schema
+
+source only:
+  table audit: no target file declares it, and diff plans no drop.
+
+summary:
+  2 files: 1 with changes, 1 with no changes, 0 refused, 0 errors
+```
+
+- pg-sprite starts a PostgreSQL server of its own on a free port of
+  `127.0.0.1`, plans on it, and stops it when the run ends, removing its
+  files. Docker is not needed. `--scratch-version` picks the major version,
+  14 to 18. Use the one of the database the files describe, since the plan
+  depends on it. Without it the run plans on 18 and says so on stderr.
+- The server is a build of the [zonky embedded-postgres-binaries
+  project](https://github.com/zonkyio/embedded-postgres-binaries), run
+  through the `embedded-postgres` Go module. The first run of each version
+  downloads it from Maven Central into `pg-sprite/embedded-postgres` under
+  the user cache directory, such as `~/.cache` on Linux and
+  `~/Library/Caches` on macOS. pg-sprite pins the SHA-256 of every build it
+  runs, for macOS and glibc Linux on amd64 and arm64, and checks the file
+  against it on every run, so a build that changed on Maven Central or in
+  the cache is never run. On any other platform, pass `--scratch-url`.
+- To plan on a server you run instead, such as one with the extensions the
+  files use, pass `--scratch-url`, or set `PGSPRITE_SCRATCH_URL`, which
+  `diff --desired` ignores. It cannot be combined with `--scratch-version`.
+  Its role needs `CREATEDB`.
+- Roles belong to the server, not to a database, so a source file whose
+  policy names a role needs a `--scratch-url` server where that role exists.
+- On that server, pg-sprite creates a database named `pg_sprite_scratch_` and
+  a random suffix, loads the schema the `--source-dir` files declare into it,
+  diffs every `--target-dir` file against it exactly as `diff --desired DIR`
+  diffs against a live database, and drops it when the run ends, also when
+  the run fails or is interrupted. It creates nothing else on the server and
+  never connects to `--url`, which the run refuses, also from `PGSPRITE_URL`.
+- Source files load with `--schema` first on the search path and `public`
+  after it, as an apply runs them.
+- A source directory with no `.sql` file, or none left after `--exclude`, is
+  an empty schema, so the first schema files of a project are planned as new.
+- Every source file must be a desired file: one that is not fails the run
+  before anything is created, since the plan would not describe the source.
+  So do two files of one directory that declare one object. A file whose
+  foreign key names a table a later file declares is loaded after it.
+- `--exclude` applies to both directories, and each pattern has to match in
+  one of them, since a file left out of one version of a schema is often
+  absent from the other.
+- What only the source declares is listed under `source only:`; `diff` plans
+  no drop for it. `--json` lists it as `source_only` and names the source as
+  `source_directory`; the rest of the document is the one `diff --desired DIR`
+  prints, and the exit code follows the same rule.
+- Each plan's fingerprint and `apply:` command are the ones `migrate` checks
+  against the database it runs on: when that database's schema is not the
+  source's, the plan differs and `migrate --expect-fingerprint` refuses,
+  executing nothing.
+- `--extension-schema` and `--foreign-key-schema` are refused, since the
+  scratch database holds only what the source files declare.
+
 ### Apply the file
 
 ```console
@@ -641,6 +894,20 @@ run ends by planning again to confirm nothing is left.
   inserts it ahead of one, and `migrate --desired` runs them. A file that
   drops, renames, or reorders a live label is refused, since PostgreSQL cannot
   remove or move one.
+- A file can instead declare the partitions of one partitioned table: only
+  `CREATE TABLE name PARTITION OF parent FOR VALUES ...` statements, with
+  unqualified names that resolve in `--schema`, and comments if you like.
+  The parent must already exist, so apply the parent's own file first. `diff`
+  plans a `create-partition` statement for each declared partition the parent
+  lacks, and `migrate --desired` runs each as the online create `--alter`
+  gives that statement, so the parent is never locked against reads or
+  writes. The plan never drops, detaches, or re-bounds a partition, so a
+  partition manager that adds partitions at runtime keeps working: a live
+  partition the file does not declare, and a declared one the parent holds
+  under another bound (such as a catch-all the manager moved), are printed as
+  warnings and change nothing. A missing partition whose bound overlaps a
+  live one, a parent with a `DEFAULT` partition, and a file with a `DEFAULT`
+  or sub-partitioned partition are refused before anything runs.
 - Extension types named without a schema, such as `citext` installed in
   `extensions`, need `--extension-schema extensions`.
 - A foreign key into a table in another schema, such as `auth.users`, needs
@@ -786,6 +1053,146 @@ refused (plan-fingerprint-mismatch)
   ([declarative-row-security.md](declarative-row-security.md)). A file that
   declares an enum type takes `--expect-fingerprint` but not
   `--allow-destructive`, since a label cannot be dropped.
+
+### Drop a table whose file was deleted
+
+`migrate --desired` plans one file's table, so deleting a table's file gives it
+nothing to plan, and `migrate --alter "DROP TABLE ..."` is refused. Deciding
+that a table should go is yours (see
+[Deliberately operator-owned](capabilities.md#deliberately-operator-owned)).
+Once you have, `migrate --drop-table SCHEMA.TABLE` runs the reviewed drop of
+that one table, with the same two acknowledgements as a reviewed desired-state
+drop. Here a change deleted `schema/tables/public/old_widgets.sql`. The dry run
+prints everything the drop removes, the fingerprint of that definition, and
+the command that drops it:
+
+```console
+$ pg-sprite migrate --drop-table public.old_widgets --dry-run
+statement:
+  DROP TABLE public.old_widgets;
+
+warning[destructive]:
+  this change drops the table and every row in it; it cannot be undone
+
+definition:
+  table old_widgets
+  column id: attnum 1: bigint NOT NULL
+    with constraint old_widgets_pkey: PRIMARY KEY (id)
+  column name: attnum 2: text NOT NULL
+    with index old_widgets_name_idx: CREATE INDEX old_widgets_name_idx ON public.old_widgets USING btree (name)
+  constraint old_widgets_pkey: PRIMARY KEY (id)
+  index old_widgets_name_idx: CREATE INDEX old_widgets_name_idx ON old_widgets USING btree (name)
+
+plan:
+  public.old_widgets (PostgreSQL 16.16) — 1 table to drop, refused until the run pins it and names the table
+
+fingerprint:
+  sha256:beda6bab6edffd32d3d12ab195e6b1f24fb3e9436979eb52ddb06d33506ffa4a
+
+dry-run:
+  nothing was executed
+
+apply:
+  pg-sprite migrate --drop-table public.old_widgets --expect-fingerprint sha256:beda6bab6edffd32d3d12ab195e6b1f24fb3e9436979eb52ddb06d33506ffa4a --allow-destructive public.old_widgets
+  drops the table only while it still has the definition above, read again
+  under its lock; review the definition and back up the rows first
+```
+
+The dry run exits 2 until it carries both flags, as a run without them is
+refused with `destructive-change` and drops nothing. Review the definition, then
+run the command it printed:
+
+```console
+$ pg-sprite migrate --drop-table public.old_widgets \
+    --expect-fingerprint sha256:beda6bab6edffd32d3d12ab195e6b1f24fb3e9436979eb52ddb06d33506ffa4a \
+    --allow-destructive public.old_widgets
+executed natively
+  table:     public.old_widgets
+  statement: DROP TABLE public.old_widgets
+  detail:    dropped without CASCADE in one transaction within budgets (lock 3s, statement 30s), after reading the table again under its lock and finding the reviewed definition; its rows are gone
+  allowed:   the statement's data loss was acknowledged (allow-destructive)
+```
+
+A table that something else depends on is never dropped. The dry run names the
+dependents under the code the run fails with:
+
+```console
+$ pg-sprite migrate --drop-table public.legacy_orders --dry-run
+...
+error[dropped-table-has-dependents]:
+  view public.order_totals depends on public.legacy_orders, and the drop
+  never says CASCADE, so PostgreSQL refuses it; drop or change them first;
+  nothing was dropped
+...
+```
+
+- The fingerprint covers the table's name, its `oid`, and its definition: every
+  column, constraint, index, trigger, rule, publication membership, row
+  security setting, and policy, and the foreign keys of other tables that
+  reference it. Rows are not part of it. A table that changed since the
+  review, or was dropped and created again under the name, is refused with
+  `plan-fingerprint-mismatch` (exit 2) before its lock is requested.
+- The run locks the table (`ACCESS EXCLUSIVE`, under `--lock-timeout`), reads
+  it again under the lock, and drops it without `CASCADE` in the same
+  transaction, so it drops nothing if the table's definition changed after the
+  run's first read (`dropped-object-drift`, exit 1). Before it requests the
+  lock, it waits up to 30 seconds outside the lock queue for any session that
+  holds the table. `--lock-timeout` does not shorten that wait, so allow for
+  both in a CI step's timeout. A session still holding the table after the
+  wait, or an exhausted lock budget, is refused
+  (`not-native-safe-budget-exceeded`, exit 2).
+- These tables are never dropped, whatever the flags. The dry run exits 2 and
+  names the code, and the run fails with it (exit 1), dropping nothing:
+  `dropped-object-has-descendants` (a partitioned table or an inheritance
+  parent, whose drop would take the tables below it),
+  `dropped-table-has-parent` (a partition or an inheritance child, whose rows
+  the table above it holds), `dropped-table-has-dependents` (a view, another
+  table's foreign key, or another object depends on it), and `table-not-found`.
+  A role that cannot drop the table is refused with `insufficient-privileges`.
+- A table with a stopped copy-and-swap run is refused with
+  `copy-and-swap-refused`, cause `copy-and-swap-run-stopped` (exit 2), in the
+  dry run and the run: dropping it would strand the run's shadow, write fence,
+  and checkpoint row. Discard the stopped run first. The run's own
+  `_pgsprite_<hash>_new` shadow or `_pgsprite_<hash>_old` retained source is
+  refused the same way while its run's checkpoint row stands; a source
+  retained after a finished run can be dropped.
+- A table in the engine's own `pgsprite` schema, such as the checkpoint table
+  that records every table's copy-and-swap run, is never dropped: it is
+  refused with `unsupported-statement`, class `by-design` (exit 2).
+- A rerun of a command whose drop committed fails with `table-not-found`
+  (exit 1). After a lost response or `commit-outcome-unknown`, check whether
+  the table still exists before treating the rerun's failure as a failed drop.
+- `--allow-destructive` with `--drop-table` needs `--expect-fingerprint`, and
+  one that names another table is a usage error. `--alter`, `--desired`,
+  `--force`, `--accept-blocking`, `--restart`, `--block-writes`,
+  `--accept-default-write-window`, `--copy-and-swap`, and `--keep-old` cannot be
+  combined with it.
+- `--dry-run --json` prints the preview: `definition`, `oid`, `fingerprint`,
+  `disposition` (`execute` or `refuse`), and on a refusal the `reason` a gate
+  refused with or the executor `code` the run fails with, and `dependents`. A
+  run prints one verdict, as every `migrate` route does.
+- The drop is not undone. Back up the rows first if they may be needed again.
+  Before asking for the review, check whether anything still uses the table
+  ([table usage evidence](table-usage.md)), and consider renaming it first and
+  dropping it only once nothing broke.
+
+In a pipeline, a dry run without both flags exits 2 whenever it prints a
+preview, including for a table that can never be dropped, so do not let the
+shell stop on that exit; exit 1 means the dry run itself failed. Then read the
+preview: a `code` names a table that can never be dropped, and a `reason` other
+than `destructive-change` names a refusal the review cannot lift. The preview
+gives `schema` and `table` apart; the flags take them joined with a dot:
+
+```sh
+set +e
+pg-sprite migrate --drop-table public.old_widgets --dry-run --json > preview.json
+status=$?
+set -e
+[ "$status" -eq 2 ] || exit 1
+jq -e '(.code // "") == "" and .reason == "destructive-change"' preview.json > /dev/null ||
+  { jq -r '(.code // .reason) + ": " + .detail' preview.json; exit 1; }
+jq -r '.schema + "." + .table, .fingerprint, .definition' preview.json
+```
 
 ## Follow a running change
 
@@ -1107,10 +1514,12 @@ dropped, exits 1, and a second `discard` finishes the job. One stop names a
 leftover it could not drop: when no replication slot of the run's name
 remains but the publication of that name was not dropped, the report names
 it under `publication_left`. A second `discard` drops it if the first
-failed for a passing reason; one that leaves it again has met a publication
-that is not of the engine's shape (it publishes other tables, say), which
-`discard` never drops: check that nothing uses it, drop it by hand with
-`DROP PUBLICATION`, and run `discard` again. Dropping a live
+failed for a passing reason. A publication that is not of the engine's shape
+(it publishes other tables, say) is one `discard` never drops: a discard
+that finds one before it drops anything is refused with
+`resume-publication-foreign` and drops nothing, and one altered after that
+reading is the `publication_left` stop. Either way, check that nothing uses
+it, drop it by hand with `DROP PUBLICATION`, and run `discard` again. Dropping a live
 run's slot waits for a server process still holding it, such as the stream
 of a run whose host died, which the server ends after `wal_sender_timeout`,
 or, where that is `0`, only once the connection is found dead, which can take
@@ -1132,20 +1541,21 @@ nothing while it waits, so it can pause for up to `--lock-timeout` before it
 reports. The wait does not cover a session holding a stronger lock, such as a
 `VACUUM` or a concurrent index build, or a reader that arrives after its last
 look: the fence's lock request then waits behind that session for up to
-`--lock-timeout` and the discard stops with the server's lock-timeout error
+`--lock-timeout` and the discard stops on the server's lock-timeout error
 (SQLSTATE `55P03`), the fence and the row standing. A reader or writer that
 outlasts the wait stops the discard before the lock is requested, with the
-fence and the row still standing: `stopped` with exit 1, `cause` empty, and
-the session named in `detail`; a library caller reads the same stop as
-`budget-lock-exceeded` through `executor.OutcomeCode`. The first such stop
-drops the shadow before it waits; a second one, while the same reader still
-holds the table, finds no shadow, drops nothing, and leaves the fence and the
-row as they were. Dropping the shadow locks only the
-shadow, which no application reads, so it requests its lock at once; a session
-still reading the shadow past the budget stops the discard with the server's
-lock-timeout error (SQLSTATE `55P03`) in a plain error with no report, since
-nothing was dropped. Either way, run `discard` again once the long reader has
-finished.
+fence and the row still standing, and the session named in `detail`. Every
+such stop has `cause` `budget-lock-exceeded`, the code `migrate` reports for
+a lock wait that ran out, and a library caller reads the same code through
+`executor.OutcomeCode`: `stopped` with exit 1 when the discard dropped the
+shadow before it, and `refused` with exit 2 when it had dropped nothing. The
+first stop at the fence drops the shadow before it waits; a second one,
+while the same reader still holds the table, finds no shadow, drops nothing,
+and is refused. Dropping the shadow locks only the shadow, which no
+application reads, so it requests its lock at once; a session still reading
+the shadow past the budget stops the discard before anything was dropped,
+so it is refused the same way. Either way, run `discard` again once the long
+reader has finished.
 
 It is refused, with exit 2 and nothing dropped, when:
 
@@ -1160,6 +1570,9 @@ It is refused, with exit 2 and nothing dropped, when:
   directly, or grant it `pg_read_all_stats`, which also lets it read every
   session's query text and statistics across the cluster, and run `discard`
   again;
+- a session held the shadow or the table past `--lock-timeout` before
+  anything was dropped (`budget-lock-exceeded`), as above: run `discard`
+  again once it has finished;
 - the run's swap already committed (`restart-swap-committed`): the change is
   live, so run the same `migrate` command again to finish it;
 - the change completed (`resume-row-terminal`);
@@ -1267,7 +1680,7 @@ removed, or changes meaning.
 | `format_version` | The report's shape, 1 |
 | `table` | The table as given |
 | `outcome` | `discarded`, `nothing-to-discard`, `refused` (exit 2, nothing dropped), or `stopped` (exit 1, the fields below name what was dropped before the failure) |
-| `cause` | The refusal cause of a `refused` or `stopped` discard; `""` otherwise, and for a stop that was not a refusal. It is one of the causes the command names, `table-lock-held`, `table-lock-unconfirmed`, `slot-active`, `relation-exists`, and `insufficient-privileges`; a copy-and-swap shape cause from the preflight ([`CopySwapRefusalCause`](refusal-classes.md#copy-and-swap-refused-keyed-on-copyswaprefusalcause)); or a shadow operation cause from the engine ([`RefusalCause`](refusal-classes.md#shadow-operation-refusals-keyed-on-refusalcause)), of which a discard meets `restart-swap-committed`, `resume-row-terminal`, `resume-row-mismatch`, and `resume-slot-foreign` as above, and, for a table dropped after its run stopped, `cutover-outcome-ambiguous`, `resume-source-changed`, and `shadow-unrecorded`; `cutover-relation-replaced` when the table was dropped or replaced after the discard proved it, and again after it proved it once more; `shadow-foreign-relation` and `shadow-owner-mismatch` when a relation under the shadow's name, or the table itself, is not the one the engine's run made or proved; and `shadow-lock-lost`, `shadow-lock-held-elsewhere`, and `shadow-lock-unconfirmed` when the table's lock is lost or cannot be confirmed mid-discard. A script that meets a cause it does not know treats it as a refusal to read by hand |
+| `cause` | The refusal cause of a `refused` or `stopped` discard; `""` otherwise, and for a stop that was not a refusal. A stop on a lock wait that ran out carries `budget-lock-exceeded` whether it is `refused` or `stopped`: run `discard` again once the holding session has finished. Otherwise it is one of the causes the command names, `table-lock-held`, `table-lock-unconfirmed`, `slot-active`, `relation-exists`, and `insufficient-privileges`; a copy-and-swap shape cause from the preflight ([`CopySwapRefusalCause`](refusal-classes.md#copy-and-swap-refused-keyed-on-copyswaprefusalcause)); or a shadow operation cause from the engine ([`RefusalCause`](refusal-classes.md#shadow-operation-refusals-keyed-on-refusalcause)), of which a discard meets `restart-swap-committed`, `resume-row-terminal`, `resume-row-mismatch`, and `resume-slot-foreign` as above, `resume-publication-foreign` when the publication of the run's slot name is in a shape the slot's drop would refuse (nothing is dropped; drop the publication by hand, then run `discard` again), and, for a table dropped after its run stopped, `cutover-outcome-ambiguous`, `resume-source-changed`, and `shadow-unrecorded`; `cutover-relation-replaced` when the table was dropped or replaced after the discard proved it, and again after it proved it once more; `shadow-foreign-relation` and `shadow-owner-mismatch` when a relation under the shadow's name, or the table itself, is not the one the engine's run made or proved; and `shadow-lock-lost`, `shadow-lock-held-elsewhere`, and `shadow-lock-unconfirmed` when the table's lock is lost or cannot be confirmed mid-discard. A script that meets a cause it does not know treats it as a refusal to read by hand |
 | `detail` | The error behind a `refused` or `stopped` discard, or the table lock's release error after a discard that completed; `""` otherwise |
 | `row_phase` | The phase of the checkpoint row deleted, `""` when none was |
 | `shadow` | The shadow table dropped, in the table's schema, `""` when none was |
@@ -1300,7 +1713,7 @@ and row, checksum, and catch-up counters directly; that snapshot is the
 $ pg-sprite migrate --dry-run --json --alter "ALTER TABLE orders ADD COLUMN ref text UNIQUE" > plan.json; echo $?
 2
 $ jq -c '{format_version, table, disposition}' plan.json
-{"format_version": 57,"table":"orders","disposition":"rewrite-required"}
+{"format_version": 59,"table":"orders","disposition":"rewrite-required"}
 ```
 
 The exit code answers the question a pipeline asks first, without parsing
@@ -1316,6 +1729,10 @@ anything:
 The full rules, including the one case where a commit's outcome is unknown,
 are in the README's [exit codes](../README.md#exit-codes). Gate on non-zero.
 Branch on the typed `reason`, `class`, and `code` fields, never on the text.
+Exit 2 is not always final: a `discard` stopped by a lock wait that ran out
+before it dropped anything exits 2 with `cause` `budget-lock-exceeded`, and
+runs again once the holding session has finished, so a wrapper that retries
+reads the `cause` rather than giving up on the exit code.
 Each JSON shape is versioned:
 
 - [plan-report.md](plan-report.md) for `migrate --dry-run` and `diff`
