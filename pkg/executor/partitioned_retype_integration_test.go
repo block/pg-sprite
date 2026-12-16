@@ -3,15 +3,18 @@ package executor
 import (
 	"errors"
 	"fmt"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/block/pg-sprite/internal/testutil"
 	"github.com/block/pg-sprite/pkg/dbconn"
 	"github.com/block/pg-sprite/pkg/preflight"
 	"github.com/block/pg-sprite/pkg/statement"
@@ -183,19 +186,232 @@ func TestRetypePartitionedColumnRefusesAnInvalidPartitionedIndexBeforeAnyCopy(t 
 // Shortening the varchar rewrites the table, which rebuilds the copies
 // under the swap's lock. The caller routes only a relabel here, so the swap
 // treats a rebuilt copy as a broken invariant and rolls back: the column
-// keeps its type and the partitioned index stays as it was.
+// keeps its type and the partitioned index stays as it was. The report is
+// the zero report, although the run built three copies that stay.
 func TestRetypePartitionedColumnRollsBackARetypeThatRebuildsTheCopies(t *testing.T) {
 	withAttachProofServer(t, func(t *testing.T, newFixture func(t *testing.T) attachProofFixture) {
 		f := newFixture(t)
 		f.exec(t, eventsRetypeTree)
 		root := f.retypeIndexes(t, "events")["events_code_day_key"]
 
-		_, err := f.retype(t, `ALTER TABLE %[1]s.events ALTER COLUMN code TYPE varchar(5)`)
+		rep, err := f.retype(t, `ALTER TABLE %[1]s.events ALTER COLUMN code TYPE varchar(5)`)
 
 		require.ErrorIs(t, err, ErrInvariantViolation)
+		assert.Zero(t, rep, "a failed retype reports nothing")
+		assert.Equal(t, 3, f.retypeCopyCount(t), "the copies the run built stay")
 		assert.Equal(t, "character varying(10)", f.columnTypeOf(t, "events", "code"))
 		assert.Equal(t, root.oid, f.retypeIndexes(t, "events")["events_code_day_key"].oid, "the partitioned index was not dropped")
 	})
+}
+
+// An index with an expression or a predicate is rebuilt by ALTER COLUMN
+// TYPE even where the statement relabels a plain key index, so the swap
+// could only roll back after every copy was built. The retype refuses
+// before it builds anything and leaves the column as it was.
+func TestRetypePartitionedColumnRefusesAnExpressionIndex(t *testing.T) {
+	withAttachProofServer(t, func(t *testing.T, newFixture func(t *testing.T) attachProofFixture) {
+		f := newFixture(t)
+		f.exec(t, eventsRetypeTree)
+		f.exec(t, `
+			DROP INDEX %[1]s.events_code_day_key;
+			CREATE INDEX events_lower_code_idx ON %[1]s.events (lower(code), day)`)
+
+		_, err := f.retype(t, `ALTER TABLE %[1]s.events ALTER COLUMN code TYPE varchar(20)`)
+
+		require.ErrorIs(t, err, errRetypeIndexShape)
+		assert.Equal(t, "character varying(10)", f.columnTypeOf(t, "events", "code"))
+		assert.Zero(t, f.retypeCopyCount(t), "no copy was built")
+	})
+}
+
+// A partial index whose predicate reads another column is rebuilt too, so
+// it is refused the same way: the key reads code, and the predicate makes
+// the server rebuild it.
+func TestRetypePartitionedColumnRefusesAPartialIndex(t *testing.T) {
+	withAttachProofServer(t, func(t *testing.T, newFixture func(t *testing.T) attachProofFixture) {
+		f := newFixture(t)
+		f.exec(t, eventsRetypeTree)
+		f.exec(t, `
+			DROP INDEX %[1]s.events_code_day_key;
+			CREATE INDEX events_code_day_idx ON %[1]s.events (code, day)
+				WHERE region <> 'test'`)
+
+		_, err := f.retype(t, `ALTER TABLE %[1]s.events ALTER COLUMN code TYPE varchar(20)`)
+
+		require.ErrorIs(t, err, errRetypeIndexShape)
+		assert.Equal(t, "character varying(10)", f.columnTypeOf(t, "events", "code"))
+		assert.Zero(t, f.retypeCopyCount(t), "no copy was built")
+	})
+}
+
+// A leaf index that is its partition's replica identity would hand that
+// role to nothing, since the copy that replaces it is a new index, so the
+// retype refuses before it builds anything.
+func TestRetypePartitionedColumnRefusesAReplicaIdentityIndex(t *testing.T) {
+	withAttachProofServer(t, func(t *testing.T, newFixture func(t *testing.T) attachProofFixture) {
+		f := newFixture(t)
+		f.exec(t, eventsRetypeTree)
+		f.exec(t, `ALTER TABLE %[1]s.events_2026 REPLICA IDENTITY USING INDEX events_2026_code_region_day_idx`)
+
+		_, err := f.retype(t, `ALTER TABLE %[1]s.events ALTER COLUMN code TYPE varchar(20)`)
+
+		require.ErrorIs(t, err, errRetypeIndexShape)
+		assert.Equal(t, "character varying(10)", f.columnTypeOf(t, "events", "code"))
+		assert.Zero(t, f.retypeCopyCount(t), "no copy was built")
+	})
+}
+
+// A leaf index its partition is clustered on would lose that mark to the
+// copy that replaces it, so the retype refuses before it builds anything.
+func TestRetypePartitionedColumnRefusesAClusteringIndex(t *testing.T) {
+	withAttachProofServer(t, func(t *testing.T, newFixture func(t *testing.T) attachProofFixture) {
+		f := newFixture(t)
+		f.exec(t, eventsRetypeTree)
+		f.exec(t, `ALTER TABLE %[1]s.events_2026 CLUSTER ON events_2026_code_region_day_idx`)
+
+		_, err := f.retype(t, `ALTER TABLE %[1]s.events ALTER COLUMN code TYPE varchar(20)`)
+
+		require.ErrorIs(t, err, errRetypeIndexShape)
+		assert.Equal(t, "character varying(10)", f.columnTypeOf(t, "events", "code"))
+		assert.Zero(t, f.retypeCopyCount(t), "no copy was built")
+	})
+}
+
+// A copy dropped after it was built leaves its leaf with nothing to attach,
+// so the swap refuses before it drops anything. A rerun builds that copy
+// again and keeps the other two.
+func TestRetypeSwapRefusesACopyThatIsGone(t *testing.T) {
+	withAttachProofServer(t, func(t *testing.T, newFixture func(t *testing.T) attachProofFixture) {
+		f := newFixture(t)
+		f.exec(t, eventsRetypeTree)
+		copies, err := buildRetypeIndexCopies(t.Context(), f.pool, f.schema, "events_code_day_key", attachIndexBudget, nil)
+		require.NoError(t, err)
+		root := f.retypeIndexes(t, "events")["events_code_day_key"]
+		f.exec(t, `DROP INDEX %[1]s.`+pgx.Identifier{copies[0].index.name}.Sanitize())
+
+		err = f.swapAttempt(t, f.pool, root.oid, copies)
+
+		require.ErrorIs(t, err, errRetypeTreeChanged)
+		assert.Equal(t, CodePartitionedRetypeTreeChanged, OutcomeCode(err))
+		assert.Equal(t, "character varying(10)", f.columnTypeOf(t, "events", "code"))
+		assert.Equal(t, root.oid, f.retypeIndexes(t, "events")["events_code_day_key"].oid, "the partitioned index was not dropped")
+
+		rep, err := f.retype(t, `ALTER TABLE %[1]s.events ALTER COLUMN code TYPE varchar(20)`)
+		require.NoError(t, err)
+		assert.Equal(t, []RetypedPartitionedIndex{{Schema: f.schema, Index: "events_code_day_key", Copies: 3, CopiesBuilt: 1}}, rep.Indexes)
+	})
+}
+
+// A fault inside the swap's last step: an event trigger raises on the first
+// ALTER INDEX that attaches an index under the recreated partitioned index,
+// after the partitioned index was dropped, the column retyped, and the
+// partitioned index created again. The transaction rolls back whole: the
+// column keeps its type, the partitioned index keeps its OID, each leaf
+// keeps its attached, valid index, and the copies stay. With the trigger
+// off, a rerun attaches those copies and builds none.
+func TestRetypeSwapRollsBackAFaultAfterTheStatement(t *testing.T) {
+	withAttachProofServer(t, func(t *testing.T, newFixture func(t *testing.T) attachProofFixture) {
+		f := newFixture(t)
+		f.exec(t, eventsRetypeTree)
+		root := f.retypeIndexes(t, "events")["events_code_day_key"]
+		leafIndexes := map[string]retypeIndex{}
+		for _, leaf := range []string{"events_2026", "events_2027_eu", "events_2027_rest"} {
+			leafIndexes[leaf] = attachedOne(t, f.retypeIndexes(t, leaf))
+		}
+		testutil.InstallEventTrigger(t, f.pool, testutil.DDLCommandEnd, f.schema, "fail_alter_index", fmt.Sprintf(`
+			IF EXISTS (
+				SELECT FROM pg_catalog.pg_event_trigger_ddl_commands() c
+				 WHERE c.command_tag = 'ALTER INDEX'
+				   AND c.schema_name = %s
+			) THEN
+				RAISE EXCEPTION 'injected fault inside the swap';
+			END IF;`, quoteLiteral(f.schema)))
+
+		_, err := f.retype(t, `ALTER TABLE %[1]s.events ALTER COLUMN code TYPE varchar(20)`)
+
+		pgErr, ok := errors.AsType[*pgconn.PgError](err)
+		require.True(t, ok, "the injected fault stopped the swap: %v", err)
+		assert.Equal(t, "P0001", pgErr.Code)
+		assert.Equal(t, "character varying(10)", f.columnTypeOf(t, "events", "code"))
+		assert.Equal(t, root.oid, f.retypeIndexes(t, "events")["events_code_day_key"].oid)
+		for leaf, before := range leafIndexes {
+			after := attachedOne(t, f.retypeIndexes(t, leaf))
+			assert.Equal(t, before.oid, after.oid, "%s keeps its index", leaf)
+			assert.True(t, after.valid, leaf)
+		}
+		assert.Equal(t, 3, f.retypeCopyCount(t), "the copies stay")
+
+		testutil.DisableEventTrigger(t, f.pool, f.schema, "fail_alter_index")
+		rep, err := f.retype(t, `ALTER TABLE %[1]s.events ALTER COLUMN code TYPE varchar(20)`)
+		require.NoError(t, err)
+		assert.Equal(t, []RetypedPartitionedIndex{{Schema: f.schema, Index: "events_code_day_key", Copies: 3, CopiesBuilt: 0}}, rep.Indexes)
+		assert.Equal(t, "character varying(20)", f.columnTypeOf(t, "events", "code"))
+	})
+}
+
+// The swap runs on a session whose default_tablespace names another
+// tablespace, which the copies were not built under. The partitioned index
+// and events_2027's index it creates again still land in the database's
+// default tablespace, where the indexes they replace were.
+func TestRetypeSwapCreatesThePartitionedIndexesInTheDefaultTablespace(t *testing.T) {
+	testutil.SkipOnSharedServer(t, "creates a tablespace directory on the server's filesystem")
+	withAttachProofServer(t, func(t *testing.T, newFixture func(t *testing.T) attachProofFixture) {
+		f := newFixture(t)
+		tablespace := testutil.NewTablespace(t, f.pool, f.schema)
+		f.exec(t, eventsRetypeTree)
+		copies, err := buildRetypeIndexCopies(t.Context(), f.pool, f.schema, "events_code_day_key", attachIndexBudget, nil)
+		require.NoError(t, err)
+		root := f.retypeIndexes(t, "events")["events_code_day_key"]
+		u, err := url.Parse(f.url)
+		require.NoError(t, err)
+		q := u.Query()
+		q.Set("options", "-cdefault_tablespace="+tablespace)
+		u.RawQuery = q.Encode()
+		pool, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: u.String()})
+		require.NoError(t, err)
+		t.Cleanup(pool.Close)
+
+		require.NoError(t, f.swapAttempt(t, pool, root.oid, copies))
+
+		assert.Equal(t, "character varying(20)", f.columnTypeOf(t, "events", "code"))
+		for _, index := range []string{"events_code_day_key", "events_2027_code_region_day_idx"} {
+			var spc uint32
+			require.NoError(t, f.pool.QueryRow(t.Context(), `SELECT reltablespace FROM pg_class WHERE oid = $1::regclass`,
+				pgx.Identifier{f.schema, index}.Sanitize()).Scan(&spc))
+			assert.Zero(t, spc, "%s is in the database's default tablespace", index)
+		}
+	})
+}
+
+// swapAttempt runs the swap once on pool, with copies standing for the
+// partitioned index rootOID's leaves.
+func (f attachProofFixture) swapAttempt(t *testing.T, pool *pgxpool.Pool, rootOID uint32, copies []retypeIndexCopy) error {
+	t.Helper()
+	st, err := statement.ParseOne(fmt.Sprintf(`ALTER TABLE %s.events ALTER COLUMN code TYPE varchar(20)`, f.schema))
+	require.NoError(t, err)
+	swap := retypeSwap{tableOID: f.tableOID(t, "events"), schema: f.schema, table: "events", columns: []string{"code"},
+		copies: map[uint32][]retypeIndexCopy{rootOID: copies}, searchPath: AttemptSearchPath(f.schema, nil)}
+	return executeBoundedAttemptAs(t.Context(), pool, st, retypeBudget, swap.searchPath, "", swap.before, swap.after)
+}
+
+// retypeCopyCount is the number of copies under the copy prefix on the
+// fixture's leaves.
+func (f attachProofFixture) retypeCopyCount(t *testing.T) int {
+	t.Helper()
+	n := 0
+	for _, leaf := range []string{"events_2026", "events_2027_eu", "events_2027_rest"} {
+		for name := range f.retypeIndexes(t, leaf) {
+			if strings.HasPrefix(name, retypeCopyNamePrefix) {
+				n++
+			}
+		}
+	}
+	return n
+}
+
+// quoteLiteral quotes s as a SQL string literal.
+func quoteLiteral(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", "''") + "'"
 }
 
 // A partition created after the copies were built has none, so the swap
@@ -218,6 +434,7 @@ func TestRetypeSwapRefusesAPartitionTheCopiesDoNotCover(t *testing.T) {
 		err = executeBoundedAttemptAs(t.Context(), f.pool, st, retypeBudget, swap.searchPath, "", swap.before, swap.after)
 
 		require.ErrorIs(t, err, errRetypeTreeChanged)
+		assert.Equal(t, CodePartitionedRetypeTreeChanged, OutcomeCode(err))
 		assert.Equal(t, "character varying(10)", f.columnTypeOf(t, "events", "code"))
 		assert.Equal(t, root.oid, f.retypeIndexes(t, "events")["events_code_day_key"].oid, "the partitioned index was not dropped")
 

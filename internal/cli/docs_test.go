@@ -45,7 +45,8 @@ func eventsFacts() planner.Facts {
 }
 
 // alterReport rebuilds a migrate --dry-run plan report the way runDryRun
-// does: canonicalize, classify with facts, route, convert.
+// does: canonicalize, classify with facts, route, convert, and name each
+// column the statement adds, drops, or retypes.
 func alterReport(t *testing.T, sql, schema, table string, facts planner.Facts) plan.Report {
 	t.Helper()
 	canonical, err := statement.Canonical(sql)
@@ -64,6 +65,9 @@ func alterReport(t *testing.T, sql, schema, table string, facts planner.Facts) p
 		require.NoError(t, err)
 		report.Statements = append(report.Statements, ps)
 	}
+	ops, err := statement.ParseOps(canonical)
+	require.NoError(t, err)
+	report.Advisories = schemadiff.AlterRowTypeAdvisories(planner.RowTypeOps(ops, facts))
 	report.Fingerprint = plan.Fingerprint(report.Statements)
 	return report
 }
@@ -354,6 +358,7 @@ func TestCLIOutputExamplesMatchPipelineOutput(t *testing.T) {
 		diff.Statements = append(diff.Statements, ps)
 	}
 	diff.Fingerprint = plan.Fingerprint(diff.Statements)
+	diff.Advisories = []schemadiff.Advisory{{Kind: schemadiff.AdvisoryRowTypeChange, Column: "nickname", Change: schemadiff.ColumnAdded}}
 
 	_, typeFileErr := statement.ParseDesiredFile("CREATE DOMAIN account_email AS text;\n")
 	typeFileRefused, ok := migrate.DesiredFileRefusal(typeFileErr, "")

@@ -33,8 +33,9 @@ import (
 var errRetypeTreeChanged = errors.New("the partition tree or its partitioned indexes changed since the copies were built")
 
 // PartitionedRetypeReport says what an online retype of a partitioned
-// table's column did. It is returned only after the swap committed, so it
-// means "retyped, with every partitioned index valid again".
+// table's column did. It is set only after the swap committed, so it means
+// "retyped, with every partitioned index valid again"; with an error it is
+// the zero report, whatever copies the run built.
 type PartitionedRetypeReport struct {
 	// Indexes lists the partitioned indexes the retype carried across, in
 	// name order.
@@ -124,7 +125,7 @@ func RetypePartitionedColumn(ctx context.Context, cfg dbconn.Config, pool *pgxpo
 		return runErr
 	})
 	if err != nil {
-		return rep, err
+		return PartitionedRetypeReport{}, err
 	}
 	rep.Duration = elapsedSince(at.Tracker, start)
 	return rep, nil

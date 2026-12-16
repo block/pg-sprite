@@ -377,15 +377,15 @@ func TestCreatePartitionOnlineRefusesAnotherShape(t *testing.T) {
 		f := newFixture(t)
 		f.exec(t, eventsCreateParent)
 
-		_, err := f.createOnline(t, `CREATE TABLE %[1]s.events_default2
+		_, err := f.createOnline(t, `CREATE TABLE IF NOT EXISTS %[1]s.events_2027
 			PARTITION OF %[1]s.events
-			DEFAULT`)
+			FOR VALUES FROM ('2027-01-01') TO ('2028-01-01')`)
 		require.ErrorIs(t, err, statement.ErrCreatePartitionShape)
 		_, err = f.createOnline(t, `ALTER TABLE %[1]s.events
 			ATTACH PARTITION %[1]s.events_2026
 			FOR VALUES FROM ('2026-01-01') TO ('2027-01-01')`)
 		require.ErrorIs(t, err, statement.ErrCreatePartitionShape)
-		assert.False(t, f.tableExists(t, "events_default2"))
+		assert.False(t, f.tableExists(t, "events_2027"))
 	})
 }
 
