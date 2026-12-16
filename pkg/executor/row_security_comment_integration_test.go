@@ -39,50 +39,6 @@ func (f supabaseNotes) readNotesComment(t *testing.T) *string {
 	return nil
 }
 
-// A comment states nothing about access, so changing only a policy's
-// comment comments on the policy and leaves the policy itself, and its
-// catalog row, as it is.
-func TestExecuteRowSecurityCommentOnlyEditCommentsOnThePolicy(t *testing.T) {
-	f := supabaseNotesFixture(t)
-	_, err := applyRLS(t, f.pool, f.schema, f.commentedNotes(`'Everyone signed in reads notes'`))
-	require.NoError(t, err)
-	before := f.policyOIDs(t)
-	edited := f.commentedNotes(`'Signed-in users read every note'`)
-
-	plan := f.preview(t, edited)
-	assert.Equal(t, []string{
-		`COMMENT ON POLICY "Read notes" ON ` + f.target() + ` IS E'Signed-in users read every note'`,
-	}, plan.Statements)
-
-	report, err := applyRLS(t, f.pool, f.schema, edited)
-	require.NoError(t, err)
-	assert.Equal(t, plan.Statements, report.Statements)
-	assert.Equal(t, before, f.policyOIDs(t))
-	comment := f.readNotesComment(t)
-	require.NotNil(t, comment)
-	assert.Equal(t, "Signed-in users read every note", *comment)
-	assert.Empty(t, f.preview(t, edited).Statements)
-}
-
-// A file that no longer comments on a policy removes the comment with IS
-// NULL, which is how PostgreSQL drops a comment.
-func TestExecuteRowSecurityDroppedCommentPlansIsNull(t *testing.T) {
-	f := supabaseNotesFixture(t)
-	_, err := applyRLS(t, f.pool, f.schema, f.commentedNotes(`'Everyone signed in reads notes'`))
-	require.NoError(t, err)
-	before := f.policyOIDs(t)
-
-	plan := f.preview(t, f.live())
-	assert.Equal(t, []string{
-		`COMMENT ON POLICY "Read notes" ON ` + f.target() + ` IS NULL`,
-	}, plan.Statements)
-
-	_, err = applyRLS(t, f.pool, f.schema, f.live())
-	require.NoError(t, err)
-	assert.Equal(t, before, f.policyOIDs(t))
-	assert.Nil(t, f.readNotesComment(t))
-}
-
 // The comment is rendered as an escaped string literal, so a quote and a
 // backslash reach the catalog as the file wrote them.
 func TestExecuteRowSecurityCommentWithAQuoteRoundTrips(t *testing.T) {

@@ -35,6 +35,19 @@ func TestScriptClassifierNumbersPastNamesTheScriptClaims(t *testing.T) {
 			want:   "t_qty_check1",
 		},
 		{
+			name:   "a name an earlier column's inline check takes",
+			script: []string{"ALTER TABLE t ADD COLUMN qty int CHECK (qty > 0)", "ALTER TABLE t ADD CHECK (qty < 100)"},
+			want:   "t_qty_check1",
+		},
+		{
+			name: "a name an earlier column's inline check states",
+			script: []string{
+				"ALTER TABLE t ADD COLUMN qty int CONSTRAINT t_qty_check CHECK (qty > 0)",
+				"ALTER TABLE t ADD CHECK (qty < 100)",
+			},
+			want: "t_qty_check1",
+		},
+		{
 			name: "a name an earlier statement dropped",
 			script: []string{
 				"ALTER TABLE t ADD CHECK (qty > 0)",

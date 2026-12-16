@@ -3,9 +3,11 @@
 // docs/demos/recordings/<scene>.json on docs/demos/src/scene.html in a
 // headless browser at 10 frames a second, then join the frames with
 // ImageMagick. Rendering needs no database, so a layout change re-renders
-// from the committed recording.
+// from the committed recording. It writes the recording's SHA-256 to
+// docs/demos/recordings/<scene>.rendered, which record.cjs --check compares
+// with the committed recording.
 //
-// Usage: node scripts/demos/render.cjs <scene>   (make demo-gifs runs it)
+// Usage: node scripts/demos/render.cjs <scene>   (make demos runs it)
 //
 // Needs the playwright package (NODE_PATH may point at a scratch install)
 // and ImageMagick's magick on PATH.
@@ -14,12 +16,14 @@ const os = require('node:os');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const { chromium } = require('playwright');
+const { recordingPath, renderedPath, recordingDigest } = require('./rendered.cjs');
 
 const FPS = 10;
 const root = path.resolve(__dirname, '../..');
 const name = process.argv[2];
 if (!name) throw new Error('usage: render.cjs <scene>');
-const recording = JSON.parse(fs.readFileSync(path.join(root, 'docs/demos/recordings', name + '.json'), 'utf8'));
+const recording = JSON.parse(fs.readFileSync(recordingPath(root, name), 'utf8'));
+const digest = recordingDigest(root, name);
 
 function magick(args) {
   const result = spawnSync('magick', args, { stdio: 'inherit' });
@@ -67,6 +71,7 @@ async function main() {
     const out = path.join(root, 'docs/demos', name + '.gif');
     args.push('+dither', '-remap', palette, '-layers', 'OptimizePlus', out);
     magick(args);
+    fs.writeFileSync(renderedPath(root, name), digest + '\n');
     console.log('rendered', path.relative(root, out), kept.length, 'frames,', duration.toFixed(1) + 's');
   } finally {
     await browser.close();

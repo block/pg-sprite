@@ -13,16 +13,13 @@ import (
 // for each live policy desired lacks or defines differently, then each
 // ENABLE/DISABLE or FORCE/NO FORCE setting that differs, then a CREATE POLICY,
 // with its comment, for each desired policy live lacks or defines
-// differently, then a COMMENT ON POLICY for each policy whose comment alone
-// differs. A changed or renamed policy is a drop and a create, and every
-// drop comes first because a policy name is unique per table. A comment
-// changes no access, so a policy whose comment alone differs keeps its
-// catalog row; its comment statement names a policy that stands before and
-// after, so it comes last, after every statement that changes access.
-// Policies match as the convergence check compares them, comment included,
-// so a policy left alone is one that check already accepts. Like
-// RenderRowSecurity, it does not authorize execution, and the statements run
-// with pg_catalog as the search path.
+// differently, and a COMMENT ON POLICY alone for one whose definition matches
+// and only its comment differs, so the policy's catalog row stays. A changed
+// or renamed policy is a drop and a create, and every drop comes first
+// because a policy name is unique per table. Policies match
+// as the convergence check compares them, so a policy left alone is one that
+// check already accepts. Like RenderRowSecurity, it does not authorize
+// execution, and the statements run with pg_catalog as the search path.
 func RenderRowSecurityChanges(schema string, live, desired Model) ([]string, error) {
 	if schema == "" || desired.Table == "" {
 		return nil, ErrUnrenderableRowSecurity
@@ -34,16 +31,20 @@ func RenderRowSecurityChanges(schema string, live, desired Model) ([]string, err
 	before, after := live.RowSecurity, desired.RowSecurity
 	var b strings.Builder
 	for _, policy := range policiesNotIn(before.Policies, after.Policies) {
+		if hasDefinition(after.Policies, policy) {
+			continue
+		}
 		fmt.Fprintf(&b, "DROP POLICY %s ON %s;\n", pgx.Identifier{policy.Name}.Sanitize(), target)
 	}
 	renderSettingChanges(&b, target, before, after)
 	for _, policy := range policiesNotIn(after.Policies, before.Policies) {
+		if hasDefinition(before.Policies, policy) {
+			renderPolicyComment(&b, target, policy)
+			continue
+		}
 		if err := renderPolicy(&b, target, policy); err != nil {
 			return nil, err
 		}
-	}
-	for _, policy := range commentOnlyChanges(before.Policies, after.Policies) {
-		renderPolicyComment(&b, target, policy)
 	}
 	return splitRendered(b.String())
 }
@@ -59,27 +60,20 @@ func renderSettingChanges(b *strings.Builder, target string, before, after RowSe
 	}
 }
 
-// policiesNotIn returns the policies of from that others holds no policy
-// of the same definition for, their names included and comments aside, in
-// from's order.
+// hasDefinition reports whether policies holds one defined as p is, its
+// name included, whatever its comment.
+func hasDefinition(policies []Policy, p Policy) bool {
+	return slices.ContainsFunc(policies, func(q Policy) bool { return policyDefinitionEqual(p, q) })
+}
+
+// policiesNotIn returns the policies of from that others holds no equal
+// of, their names included, in from's order.
 func policiesNotIn(from, others []Policy) []Policy {
 	var missing []Policy
 	for _, p := range from {
-		if !slices.ContainsFunc(others, func(q Policy) bool { return policyDefinitionEqual(p, q) }) {
+		if !slices.ContainsFunc(others, func(q Policy) bool { return policyEqual(p, q) }) {
 			missing = append(missing, p)
 		}
 	}
 	return missing
-}
-
-// commentOnlyChanges returns the policies of after that before holds with
-// the same definition but another comment, in after's order.
-func commentOnlyChanges(before, after []Policy) []Policy {
-	var changed []Policy
-	for _, p := range after {
-		if slices.ContainsFunc(before, func(q Policy) bool { return policyDefinitionEqual(p, q) && !policyEqual(p, q) }) {
-			changed = append(changed, p)
-		}
-	}
-	return changed
 }

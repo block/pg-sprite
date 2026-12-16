@@ -8,6 +8,7 @@ import (
 
 	"github.com/block/pg-sprite/pkg/checkpoint"
 	"github.com/block/pg-sprite/pkg/diffplan"
+	"github.com/block/pg-sprite/pkg/preflight"
 	"github.com/block/pg-sprite/pkg/router"
 	"github.com/block/pg-sprite/pkg/schemachange"
 	"github.com/block/pg-sprite/pkg/statement"
@@ -129,6 +130,44 @@ func TestAdmitCopySwapPreflightDoesNotRefuseTheRerunOfACommittedSwap(t *testing.
 	assert.False(t, refused, "the rerun that finishes the committed swap is not refused")
 }
 
+// The stopped statement
+//
+//	ALTER TABLE orders ALTER COLUMN qty TYPE bigint
+//
+// stopped at its cutover save, before its swap ran, so its row is in
+// cutover while the catalog still shows the source under its own name:
+// the swap reads as not swapped, a run back before its point of no
+// return. Under --restart the dry run plans the restart rather than
+// forecast restart-swap-committed, and the run with the same options
+// discards the stopped run and executes the retype on a shadow of its own.
+func TestAdmitCopySwapPreflightDoesNotRefuseARestartOverACutoverRowWhoseSwapNeverRan(t *testing.T) {
+	f := newCopySwapFixture(t)
+	f.createOrders(t)
+	st, err := statement.ParseOne(f.inSchema(`
+		ALTER TABLE {schema}.orders
+			ALTER COLUMN qty TYPE bigint`))
+	require.NoError(t, err)
+	first := f.options()
+	first.CopySwap.OnCheckpoint = (&progressLog{stopAt: checkpoint.PhaseCutover}).hook
+	_, err = Run(t.Context(), f.pool, st, first)
+	require.ErrorIs(t, err, errHostStopped)
+	require.Equal(t, checkpoint.PhaseCutover, f.inspectRow(t).Phase)
+	require.Equal(t, "integer", f.columnType(t, "orders", "qty"), "the swap never ran")
+
+	opts := f.options()
+	opts.CopySwap.Restart = f.schema + ".orders"
+	rs := router.Statement{Disposition: router.DispositionExecute, Backend: router.BackendCopyAndSwap}
+	forecast, refused, err := AdmitCopySwapPreflight(t.Context(), f.pool, st, readStopped(t, f.pool, f.schema, "orders"), rs, opts)
+	require.NoError(t, err)
+	assert.False(t, refused, "a restart over a swap that never ran is planned, not refused: %s: %s", forecast.Cause, forecast.Detail)
+	assert.Equal(t, checkpoint.PhaseCutover, f.inspectRow(t).Phase, "the dry run discarded nothing")
+
+	applied, err := Run(t.Context(), f.pool, st, opts)
+	require.NoError(t, err)
+	assert.Equal(t, verdict.OutcomeExecutedViaCopyAndSwap, applied.Outcome, "%s: %s", applied.Reason, applied.Detail)
+	assert.Equal(t, "bigint", f.columnType(t, "orders", "qty"))
+}
+
 // A finished run of
 //
 //	ALTER TABLE orders DROP COLUMN note
@@ -197,7 +236,7 @@ func TestAdmitPlanCopySwapPreflightForecastsADoneRowWhoseRetainedSourceStands(t 
 	report, err := diffplan.Plan(t.Context(), f.pool, diffplan.Request{Schema: f.schema, Desired: desired})
 	require.NoError(t, err)
 
-	forecast, admitted, err := AdmitPlanCopySwapPreflight(t.Context(), f.pool, report, opts)
+	forecast, admitted, err := AdmitPlanCopySwapPreflight(t.Context(), f.pool, report, readStopped(t, f.pool, report.Schema, report.Table), opts)
 	require.NoError(t, err)
 	require.False(t, admitted, "the dry run forecasts the run's refusal")
 	assert.Equal(t, verdict.Cause(schemachange.CauseResumeTerminal), forecast.Cause)
@@ -211,4 +250,56 @@ func TestAdmitPlanCopySwapPreflightForecastsADoneRowWhoseRetainedSourceStands(t 
 		WHERE table_schema = $1 AND table_name = 'orders' AND column_name = 'label'`, f.schema).Scan(&labels))
 	assert.Zero(t, labels, "the native ADD COLUMN did not run ahead of the refused retype")
 	assert.Equal(t, "integer", f.columnType(t, "orders", "qty"))
+}
+
+// A run of
+//
+//	ALTER TABLE orders
+//		DROP COLUMN note,
+//		ALTER COLUMN sku TYPE varchar(10)
+//
+// stopped in cutover with its swap committed, so the rerun only finishes
+// the swap and asks for no disk. The dry run reads the stopped run, and
+// the row is then deleted, as a run that finishes or is discarded in
+// between deletes it. The preflight handed the earlier read still reads
+// the swap's outcome for the cutover row that read records and asks the
+// rerun for nothing, so one byte of free disk admits it. Handed a read
+// taken after the delete, which forecasts a fresh run, it asks the whole
+// requirement and refuses copy-and-swap-disk-headroom.
+func TestAdmitCopySwapPreflightFinishesACommittedSwapFromTheSameRead(t *testing.T) {
+	f := newCopySwapFixture(t)
+	f.createOrders(t)
+	st, err := statement.ParseOne(f.inSchema(`
+		ALTER TABLE {schema}.orders
+			DROP COLUMN note,
+			ALTER COLUMN sku TYPE varchar(10)`))
+	require.NoError(t, err)
+	first := f.options()
+	first.AllowDestructive = f.schema + ".orders"
+	f.crashAfterSwap(t, st, first)
+
+	stopped := readStopped(t, f.pool, f.schema, "orders")
+	_, err = f.pool.Exec(t.Context(), `
+		DELETE FROM pgsprite.pgsprite_checkpoint
+		WHERE schema_name = $1
+		  AND table_name = 'orders'`, f.schema)
+	require.NoError(t, err)
+
+	opts := f.options()
+	opts.AllowDestructive = f.schema + ".orders"
+	opts.CopySwap.FreeDiskBytes = 1
+	_, resumes := ResumesStoppedRun(st, stopped, opts)
+	require.True(t, resumes, "the read forecasts the rerun that finishes the swap")
+	v, refused, err := AdmitCopySwapPreflight(t.Context(), f.pool, st, stopped, router.Statement{}, opts)
+	require.NoError(t, err)
+	assert.False(t, refused, "the committed swap its read records is finished with no disk: %s: %s", v.Reason, v.Detail)
+
+	fresh := readStopped(t, f.pool, f.schema, "orders")
+	_, resumes = ResumesStoppedRun(st, fresh, opts)
+	require.False(t, resumes, "a read after the delete forecasts a fresh run")
+	routed := router.Statement{Disposition: router.DispositionExecute, Backend: router.BackendCopyAndSwap}
+	v, refused, err = AdmitCopySwapPreflight(t.Context(), f.pool, st, fresh, routed, opts)
+	require.NoError(t, err)
+	require.True(t, refused, "a fresh run is asked the whole requirement")
+	assert.Equal(t, verdict.Cause(preflight.CopySwapCauseDiskHeadroom), v.Cause)
 }

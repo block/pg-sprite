@@ -305,6 +305,14 @@ func Plan(ctx context.Context, pool *pgxpool.Pool, req Request) (plan.Report, er
 				return plan.Report{}, err
 			}
 		}
+		// Once every refusal is stamped, the report names each column whose
+		// change the plan runs, after the invalid indexes, since that change
+		// breaks the application's prepared statements on the table.
+		running, err := runningChanges(changes, report.Statements)
+		if err != nil {
+			return plan.Report{}, err
+		}
+		report.Advisories = append(report.Advisories, schemadiff.RowTypeAdvisories(running)...)
 	}
 	report.ExtensionSchemas = ds.ExtensionSchemas()
 	report.Fingerprint = report.ComputeFingerprint()

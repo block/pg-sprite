@@ -12,7 +12,10 @@ import (
 )
 
 // ErrNoPQTLS reports a connection that Config.RequirePQTLS refused: its TLS
-// handshake did not negotiate a hybrid post-quantum key exchange.
+// handshake did not negotiate a hybrid post-quantum key exchange, because the
+// server negotiated a classical group, the server refused the post-quantum
+// offer with a handshake_failure alert, or this process could not offer a
+// post-quantum group at all.
 var ErrNoPQTLS = errors.New("post-quantum TLS required but the connection did not negotiate a post-quantum key exchange")
 
 // ErrPQTLSNeedsVerifiedTLS reports a connection string that Config.RequirePQTLS
@@ -38,6 +41,9 @@ func isPQGroup(id tls.CurveID) bool {
 // since pgx ties the sslcert / sslkey certificate to it: TLS 1.3 at least,
 // only post-quantum groups offered, and the negotiated group checked once
 // the handshake has chosen it, refusing the connection with ErrNoPQTLS.
+// cc's AfterNetConnect hook is wrapped to run the handshake itself, so a
+// server's refusal of the offer is reported as ErrNoPQTLS too
+// (classifyPQRefusalAfterConnect).
 //
 // It runs after configureTLS, so it judges the attempts that will actually be
 // dialed. An attempt that could connect in plaintext or without verifying
@@ -66,6 +72,7 @@ func requirePQTLS(cc *pgconn.Config) error {
 	for _, c := range network {
 		holdToPQGroups(c)
 	}
+	cc.AfterNetConnect = classifyPQRefusalAfterConnect(cc.AfterNetConnect)
 	return nil
 }
 
@@ -74,7 +81,8 @@ func requirePQTLS(cc *pgconn.Config) error {
 // post-quantum TLS, holds what the hook left to it again: a hook that
 // replaced a TLS config, or added a fallback, would otherwise dial it
 // unchecked. A config the hook left as it was is held a second time, which
-// checks the negotiated group twice and changes nothing else.
+// checks the negotiated group twice and wraps the handshake hook twice, the
+// inner one finding the handshake done, and changes nothing else.
 func runBeforeConnect(ctx context.Context, cfg Config, cc *pgx.ConnConfig) error {
 	if err := cfg.BeforeConnect(ctx, cc); err != nil {
 		return err

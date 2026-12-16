@@ -183,8 +183,8 @@ func renderPolicy(b *strings.Builder, target string, p Policy) error {
 	return nil
 }
 
-// renderPolicyComment renders p's COMMENT ON POLICY, IS NULL when p has no
-// comment, which removes one.
+// renderPolicyComment renders the COMMENT ON POLICY that sets p's comment,
+// or removes it with IS NULL when p has none.
 func renderPolicyComment(b *strings.Builder, target string, p Policy) {
 	name := pgx.Identifier{p.Name}.Sanitize()
 	if p.Comment == nil {
@@ -192,7 +192,7 @@ func renderPolicyComment(b *strings.Builder, target string, p Policy) {
 		return
 	}
 	// E-string quoting preserves both quotes and backslashes regardless of
-	// standard_conforming_strings. The name uses identifier quoting.
+	// standard_conforming_strings. Names use identifier quoting.
 	comment := strings.ReplaceAll(*p.Comment, `\`, `\\`)
 	comment = strings.ReplaceAll(comment, "'", "''")
 	fmt.Fprintf(b, "COMMENT ON POLICY %s ON %s IS E'%s';\n", name, target, comment)
@@ -243,14 +243,12 @@ func rowSecurityEqual(a, b RowSecurity) bool {
 	return slices.EqualFunc(a.Policies, b.Policies, policyEqual)
 }
 
-// policyEqual reports whether a and b are the same policy with the same
-// comment, the comparison the convergence check makes.
 func policyEqual(a, b Policy) bool {
 	return policyDefinitionEqual(a, b) && optionalTextEqual(a.Comment, b.Comment)
 }
 
-// policyDefinitionEqual reports whether a and b are the same policy, its
-// comment aside: everything that decides who reads or writes which rows.
+// policyDefinitionEqual compares everything of two policies but their
+// comments: the name and what the policy grants.
 func policyDefinitionEqual(a, b Policy) bool {
 	if a.Name != b.Name || a.Command != b.Command {
 		return false
