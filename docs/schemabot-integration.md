@@ -116,6 +116,10 @@ implementation time):
   a schema that does not exist), so an adapter that does not import `pkg/migrate` need not
   list the sentinels itself, and a refusal pg-sprite adds later is answered without an
   adapter change. A syntax error or a qualified name is an input error, not a refusal.
+  `false` is not "retry": it also covers declines outside the set that the author fixes by
+  editing the file (a foreign key to a table that does not exist or into a system schema, a
+  policy that reads its table back, an untyped `schemadiff.ErrUnsupportedChange`), so an
+  adapter that refuses those keeps its own check for them.
 - **Plan needs a write-capable connection.** SchemaBot's plan path is generally understood as
   read-only against the target, but `diffplan.Plan` executes the desired DDL in an
   always-rolled-back scratch schema on the target database, so the engine role needs `CREATE`

@@ -366,7 +366,11 @@ func desiredShapeRefusal(err error) (verdict.Refusal, bool) {
 // partition, a partition that is itself partitioned, and a clause the online
 // create of a partition does not take are capability boundaries. ok is
 // false for an error outside executor.DesiredFileSentinels(), and for a
-// disallowed statement that does not carry its kind.
+// disallowed statement that does not carry its kind. A new refusal belongs
+// in that sentinel list, which executor.IsDesiredFileRefusal reads too; a
+// branch for an error outside it must be added to that predicate and to
+// TestIsDesiredFileRefusalAgreesWithTheRegistry's inputs, or
+// DesiredFileRefusal never prints its verdict.
 func desiredFileRefusal(err error) (verdict.Refusal, bool) {
 	if !isInSentinelSet(err, executor.DesiredFileSentinels()) {
 		return verdict.Refusal{}, false

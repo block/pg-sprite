@@ -70,8 +70,14 @@ func DesiredShapeSentinels() []error {
 // [schemadiff.UnsupportedCauses]), or a schema that does not exist
 // ([preflight.ErrSchemaNotFound]). A file that refuses several statements is
 // a refusal only when every one of them is; one input error among them, such
-// as a qualified name, makes the file an input error. Every other error,
-// including a syntax error, is false.
+// as a qualified name, makes the file an input error. Every other error is
+// false: an input error such as a syntax error, a decline outside this set
+// that the author also fixes by editing the file (a foreign key to a table
+// that does not exist or into a system schema, a policy that reads its
+// table back, an untyped [schemadiff.ErrUnsupportedChange]), and an
+// operational failure alike. So false does not mean the error is worth
+// retrying; a caller that refuses those declines keeps its own check for
+// them.
 func IsDesiredFileRefusal(err error) bool {
 	refused, ok := errors.AsType[*statement.RefusedStatementsError](err)
 	if !ok {
