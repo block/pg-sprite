@@ -52,3 +52,34 @@ func refuseForeignKeyDrops(report *Report, keys map[string]bool, refusal verdict
 		return refusal, ""
 	})
 }
+
+// ForeignKeyRefusal classifies a statement that adds a foreign key in a run
+// asked to refuse them. pg-sprite would plan the key online; the project
+// chose to keep foreign keys out of its schema, so the class is
+// project-rule, and removing the key from the file is the fix. The plan
+// keeps the statement, so the diff still shows it.
+func ForeignKeyRefusal() verdict.Refusal {
+	return verdict.ProjectRule(verdict.ReasonForeignKeyRefused)
+}
+
+// RefuseForeignKeyAdds marks as refused every statement that adds a foreign
+// key: each ADD FOREIGN KEY, and, when createDeclaresForeignKey is set, the
+// CREATE TABLE of a new table whose desired file declares one, since that
+// statement creates the key with the table. A foreign key the live table
+// already has plans no statement, so it is never refused, and neither is
+// the validation or the drop of one. The rest of the plan keeps its
+// routing; admission is all-or-nothing, so one refused statement keeps the
+// whole plan from running.
+func RefuseForeignKeyAdds(report *Report, createDeclaresForeignKey bool) {
+	refuseStatements(report, func(i int) (verdict.Refusal, executor.CreateShapeCause) {
+		switch report.Statements[i].Kind {
+		case schemadiff.ChangeAddForeignKey:
+			return ForeignKeyRefusal(), ""
+		case schemadiff.ChangeCreateTable:
+			if createDeclaresForeignKey {
+				return ForeignKeyRefusal(), ""
+			}
+		}
+		return verdict.Refusal{}, ""
+	})
+}

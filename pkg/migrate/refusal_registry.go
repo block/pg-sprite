@@ -165,6 +165,7 @@ func siteRefusals() []siteRefusal {
 		{"row-security-unsupported", rowSecurityUnsupportedRefusal()},
 		{"row-security-missing-table", plan.RowSecurityMissingTableRefusal()},
 		{"run-lock-held", runLockHeldRefusal()},
+		{"foreign-key-refused", plan.ForeignKeyRefusal()},
 	}
 }
 

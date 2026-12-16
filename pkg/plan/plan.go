@@ -159,8 +159,10 @@ import (
 // retypes and does not refuse. Version 62 carries the advisories field on a
 // migrate --dry-run plan too, with a row-type-change advisory for each
 // operation of the submitted statement that adds, drops, or retypes a
-// column.
-const FormatVersion = 62
+// column. Version 63 added the foreign-key-refused reason and the
+// project-rule class, which a plan carries on a statement that adds a
+// foreign key when the run refuses foreign keys.
+const FormatVersion = 63
 
 // Source identifies which front door derived the plan.
 type Source string

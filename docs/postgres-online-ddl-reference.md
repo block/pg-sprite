@@ -1225,6 +1225,21 @@ destructive `DROP CONSTRAINT`; a key it adds runs as
 `ADD CONSTRAINT ... NOT VALID` followed by `VALIDATE CONSTRAINT`; and a
 changed key runs as the drop and the add.
 
+### `foreign-key-refused`
+
+| Verdict | Lock | Scan / rewrite | Dry-run exit |
+|---|---|---|---|
+| refused — never executed | — | — | 2 |
+
+The run was given `--refuse-foreign-keys` (`PGSPRITE_REFUSE_FOREIGN_KEYS`), a
+rule a project turns on to keep foreign keys out of its schema, and the plan
+adds one: an `ALTER TABLE ... ADD FOREIGN KEY`, or the `CREATE TABLE` of a new
+table that declares one. The class is `project-rule`. A key the live table
+already has is not refused, and neither is its drop. A file with row security
+is refused whole when it declares a foreign key, even one the live table
+already has. Remove the key from the desired file, or drop the flag for this
+run. The flag is off by default.
+
 ### `table-not-found`
 
 | Verdict | Lock | Scan / rewrite | Dry-run exit |

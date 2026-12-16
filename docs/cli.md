@@ -1000,6 +1000,41 @@ summary:
 - `--extension-schema` and `--foreign-key-schema` are refused, since the
   scratch database holds only what the source files declare.
 
+### Keep foreign keys out of the schema
+
+A project that does not use foreign keys can have pg-sprite refuse any plan
+that adds one. Pass `--refuse-foreign-keys` to `diff` or `migrate`, or set
+`PGSPRITE_REFUSE_FOREIGN_KEYS=1`. It is off by default.
+
+```sh
+pg-sprite diff --source-dir main --target-dir pr --refuse-foreign-keys
+```
+
+```text
+desired file: pr/kids.sql (table)
+
+statement 1:
+  CREATE TABLE public.kids (id bigint PRIMARY KEY, parent_id bigint REFERENCES public.parents (id));
+
+error[foreign-key-refused]:
+  refused — this run refuses foreign keys (--refuse-foreign-keys), and
+  this statement adds one. Remove the foreign key from the desired file
+
+note:
+  refusal class: project-rule
+```
+
+- An `ALTER TABLE ... ADD FOREIGN KEY`, and the `CREATE TABLE` of a new table
+  that declares one, are refused with reason `foreign-key-refused` and class
+  `project-rule`. The run exits 2 and executes nothing.
+- A key the live table already has is left alone. Keeping it plans nothing,
+  and removing it from the file plans its drop as usual.
+- A file with row security is refused whole when it declares a foreign key,
+  even one the live table already has.
+- In a `--source-dir` run the rule applies to the `--target-dir` files only.
+- `migrate --alter` runs the reviewed statement as written, so it cannot be
+  combined with the flag.
+
 ### Apply the file
 
 ```console
@@ -1859,7 +1894,7 @@ and row, checksum, and catch-up counters directly; that snapshot is the
 $ pg-sprite migrate --dry-run --json --alter "ALTER TABLE orders ADD COLUMN ref text UNIQUE" > plan.json; echo $?
 2
 $ jq -c '{format_version, table, disposition}' plan.json
-{"format_version": 62,"table":"orders","disposition":"rewrite-required"}
+{"format_version": 63,"table":"orders","disposition":"rewrite-required"}
 ```
 
 The exit code answers the question a pipeline asks first, without parsing

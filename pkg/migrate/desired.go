@@ -53,6 +53,10 @@ type DesiredRequest struct {
 	// desired foreign key may reference a table in; see
 	// diffplan.Request.ForeignKeySchemas. Empty admits none.
 	ForeignKeySchemas []string
+	// RefuseForeignKeys refuses a plan that adds a foreign key, with reason
+	// foreign-key-refused, before anything runs; see
+	// diffplan.Request.RefuseForeignKeys. Off, foreign keys plan as usual.
+	RefuseForeignKeys bool
 	// ExpectedFingerprint optionally pins the plan: when set, the plan
 	// derived at execution time must carry exactly this fingerprint
 	// (plan.Report.Fingerprint) or nothing runs. It is how a caller that
@@ -340,7 +344,7 @@ func runDesired(ctx context.Context, pool *pgxpool.Pool, req DesiredRequest, opt
 	if err := checkDesiredAcceptBlocking(req, opts); err != nil {
 		return DesiredResult{}, err
 	}
-	report, err := diffplan.Plan(ctx, pool, diffplan.Request{Schema: req.Schema, Desired: req.Desired, ForeignKeySchemas: req.ForeignKeySchemas})
+	report, err := diffplan.Plan(ctx, pool, diffplan.Request{Schema: req.Schema, Desired: req.Desired, ForeignKeySchemas: req.ForeignKeySchemas, RefuseForeignKeys: req.RefuseForeignKeys})
 	if ref, ok := desiredRunRefusal(err); ok {
 		return DesiredResult{}.refused(ref, fmt.Sprintf("%v; nothing was planned or executed", err)), nil
 	}
@@ -427,7 +431,7 @@ func runDesired(ctx context.Context, pool *pgxpool.Pool, req DesiredRequest, opt
 	}
 
 	return executePlan(ctx, pool, report, opts, lock, req.AllowDestructive, req.AcceptBlocking, func(ctx context.Context) (plan.Report, error) {
-		return diffplan.Plan(ctx, pool, diffplan.Request{Schema: req.Schema, Desired: req.Desired, ForeignKeySchemas: req.ForeignKeySchemas})
+		return diffplan.Plan(ctx, pool, diffplan.Request{Schema: req.Schema, Desired: req.Desired, ForeignKeySchemas: req.ForeignKeySchemas, RefuseForeignKeys: req.RefuseForeignKeys})
 	})
 }
 

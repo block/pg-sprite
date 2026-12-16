@@ -14,7 +14,7 @@ the same kind of answer.
 
 ## The decided vocabulary
 
-The refusal verdict carries `class`, with exactly five values:
+The refusal verdict carries `class`, with exactly six values:
 
 | Class | Meaning | Consumer action |
 | --- | --- | --- |
@@ -23,6 +23,7 @@ The refusal verdict carries `class`, with exactly five values:
 | `by-design` | pg-sprite permanently refuses this form — because PostgreSQL offers no online mechanism in any supported version, or because a safer idiom exists; the verdict names the idiom or the deliberate path. This is [RF-5](invariants.md#refusals-and-preflight-rf) seen from the consumer's side. | Use the safer idiom. For a single-relation plain `DROP INDEX` (not `CASCADE`), `REINDEX INDEX`, or `REINDEX TABLE`, `migrate --accept-blocking SCHEMA.TABLE` runs the blocking form under bounded budgets and exits 3 ([lock-budgeted-passthrough.md](lock-budgeted-passthrough.md)); otherwise run it outside pg-sprite in a maintenance window. |
 | `environmental` | The change is supportable, but not here, now, or as this role: a size policy, exhausted budget, privilege, server version, stale plan, or catalog collision stopped it. | Retry, provision, upgrade, re-plan, or escalate. |
 | `invariant-violation` | pg-sprite refused because its own input or state is incoherent — a report this build cannot have produced. This is a bug in pg-sprite, not a boundary of it; it is the refusal-verdict face of the fail-closed `ErrInvariantViolation` rule in [SAFETY.md](../SAFETY.md#rules-inside-the-core). | Report it with the verdict; do not retry, wait, or route elsewhere. |
+| `project-rule` | A rule the caller turned on for its project refused the work, such as `--refuse-foreign-keys`. pg-sprite would run the change otherwise. | Change the schema to follow the rule, or turn the rule off for this run. |
 
 `environmental` and `invariant-violation` have no capabilities-matrix tier. They describe the
 run, not the operation. A supported operation can produce either without changing tier.
@@ -150,6 +151,7 @@ A file the parser cannot read is not a refusal: it is `statement.ErrParseDesired
 | `plan-fingerprint-mismatch` | The recomputed plan is not the reviewed plan. Cause `pinned-refused-preview`: the pin is a dry run's refused preview of the plan, so nothing changed and the plan's own fingerprint is the one to pin | `environmental` | — |
 | `create-collision` | A target or claimed name is occupied at apply time by a relation or a standalone type | `environmental` | — |
 | `run-lock-held` | The run was given a caller-named run lock (`--run-lock`, `Options.RunLock`) and other sessions still held its key, exclusively or shared, when the wait (`--run-lock-wait`, `RunLock.Wait`) ran out; `run_lock_holders` names them, and nothing was planned or executed (`runLockHeldRefusal`) | `environmental` | — |
+| `foreign-key-refused` | The run was asked to refuse foreign keys (`--refuse-foreign-keys`, `DesiredRequest.RefuseForeignKeys`, `diffplan.Request.RefuseForeignKeys`), and the plan adds one: an `ALTER TABLE ... ADD FOREIGN KEY`, or the `CREATE TABLE` of a new table that declares one. A key the live table already has, and its drop, are left alone. A file with row security is refused whole when it declares a foreign key (`RowSecurityForeignKeyVerdict`) | `project-rule` | — |
 | `declarative-foreign-key` | A desired-state plan drops a foreign key it changes under the same name on a partitioned table (cause `changed-foreign-key`), drops a foreign key ahead of the one it adds or validates because it also retypes a column or drops one beside an added column that may rewrite the table (cause `column-first-foreign-key`), or drops one a desired file cannot declare: one into a schema `ForeignKeySchemas` does not list, or a key from a table to itself whose referenced columns are unique only through a standalone unique index (cause `undeclarable-foreign-key`). The run verdict carries the cause; a planned statement carries it in-process as `plan.Statement.RefusalCause` | `capability-boundary` | — |
 
 ### `unsupported-partitioned-parent`, keyed on `PartitionRefusalCause`
