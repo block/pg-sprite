@@ -42,12 +42,14 @@ const retypeCopyNamePrefix = "pgsprite_retype_"
 // index name's digest a copy's name carries.
 const retypeCopyDigestHexLen = 16
 
-// errRetypeIndexShape is returned for an index the retype cannot copy
+// ErrRetypeIndexShape is returned for an index the retype cannot copy
 // partition by partition: one that is not a partitioned index, an invalid
 // one, whose partitions do not all have an index attached, or one that
 // backs a constraint, whose partitions' indexes back constraints of their
-// own that a copy would not.
-var errRetypeIndexShape = errors.New("the index is not a partitioned index the retype can copy partition by partition")
+// own that a copy would not. It is also returned for a tree with an index
+// whose role or setting the copy that replaces it would not carry. The
+// column keeps its type.
+var ErrRetypeIndexShape = errors.New("the index is not a partitioned index the retype can copy partition by partition")
 
 // retypeIndexCopy is the standalone copy of one leaf partition's index.
 type retypeIndexCopy struct {
@@ -86,7 +88,7 @@ type retypeIndexCopier struct {
 // attached to it, building each one concurrently under budget, and returns
 // them in tree order. A copy an earlier run built is found and kept. The
 // caller holds the partitioned table's lock, so the tree it lists is the
-// tree the retype changes. It refuses an index errRetypeIndexShape
+// tree the retype changes. It refuses an index ErrRetypeIndexShape
 // describes, and a tree holding a foreign table or a partition whose detach
 // has not finished, before it builds anything. A stop after the first build
 // returns the copies finished so far.
@@ -120,7 +122,7 @@ func (c *retypeIndexCopier) readParent(ctx context.Context, schema, index string
 			return err
 		}
 		if !found {
-			return fmt.Errorf("%w: there is no relation %s", errRetypeIndexShape, qualifiedName(schema, index))
+			return fmt.Errorf("%w: there is no relation %s", ErrRetypeIndexShape, qualifiedName(schema, index))
 		}
 		if err := requireRetypeCopyable(parent); err != nil {
 			return err
@@ -149,16 +151,16 @@ func (c *retypeIndexCopier) readParent(ctx context.Context, schema, index string
 	return tree, nil
 }
 
-// requireRetypeCopyable refuses an index errRetypeIndexShape describes.
+// requireRetypeCopyable refuses an index ErrRetypeIndexShape describes.
 func requireRetypeCopyable(r relationFacts) error {
 	name := qualifiedName(r.schema, r.name)
 	switch {
 	case !r.isPartitionedIndex():
-		return fmt.Errorf("%w: %s is %s", errRetypeIndexShape, name, describeRelation(r))
+		return fmt.Errorf("%w: %s is %s", ErrRetypeIndexShape, name, describeRelation(r))
 	case !r.valid:
-		return fmt.Errorf("%w: %s is invalid, so a partition has no index attached under it", errRetypeIndexShape, name)
+		return fmt.Errorf("%w: %s is invalid, so a partition has no index attached under it", ErrRetypeIndexShape, name)
 	case r.backsConstraint:
-		return fmt.Errorf("%w: %s backs a constraint", errRetypeIndexShape, name)
+		return fmt.Errorf("%w: %s backs a constraint", ErrRetypeIndexShape, name)
 	default:
 		return nil
 	}

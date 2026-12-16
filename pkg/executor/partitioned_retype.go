@@ -25,12 +25,14 @@ import (
 // and, after it, creates them again with ON ONLY and attaches the copies,
 // which the statement relabeled in place (partitioned_retype_swap.go).
 
-// errRetypeTreeChanged is returned when the partition tree, or the
+// ErrRetypeTreeChanged is returned when the partition tree, or the
 // partitioned indexes that read the retyped columns, changed between the
 // copies' builds and the swap: a partition with no copy, a copy whose
-// partition left the tree, or a partitioned index gained or lost. The swap
-// changes nothing, and a rerun copies what changed.
-var errRetypeTreeChanged = errors.New("the partition tree or its partitioned indexes changed since the copies were built")
+// partition left the tree, or a partitioned index gained or lost. It is
+// also returned when no partitioned index reads a retyped column when the
+// run begins. The swap changes nothing, and a rerun reuses the copies
+// already built and copies what changed.
+var ErrRetypeTreeChanged = errors.New("the partition tree or its partitioned indexes changed since the copies were built")
 
 // PartitionedRetypeReport says what an online retype of a partitioned
 // table's column did. It is returned only after the swap committed, so it
@@ -70,11 +72,11 @@ type RetypedPartitionedIndex struct {
 //
 //  1. finds the partitioned indexes, on the table or on a partitioned table
 //     below it, that read a retyped column, and refuses, with
-//     errRetypeIndexShape, one whose shape the swap cannot carry across;
+//     ErrRetypeIndexShape, one whose shape the swap cannot carry across;
 //  2. builds each one's copies concurrently, each under budget cb, reusing
 //     those an earlier run built;
 //  3. runs st as bounded native attempts under b and retry. Each attempt
-//     takes ACCESS EXCLUSIVE on the tree, refuses with errRetypeTreeChanged a
+//     takes ACCESS EXCLUSIVE on the tree, refuses with ErrRetypeTreeChanged a
 //     tree the copies no longer cover, drops the partitioned indexes, runs
 //     st, proves that no index on the tree was rebuilt, creates each
 //     partitioned index again with ON ONLY under its own name and comment,
@@ -182,7 +184,7 @@ func runPartitionedRetype(ctx context.Context, pool *pgxpool.Pool, pt preflight.
 		return rep, err
 	}
 	if len(indexes) == 0 {
-		return rep, fmt.Errorf("%w: no partitioned index under %s reads a retyped column", errRetypeTreeChanged, qualifiedName(pt.Schema(), pt.Table()))
+		return rep, fmt.Errorf("%w: no partitioned index under %s reads a retyped column", ErrRetypeTreeChanged, qualifiedName(pt.Schema(), pt.Table()))
 	}
 	for _, idx := range indexes {
 		if err := idx.requireCarriable(); err != nil {
@@ -191,6 +193,7 @@ func runPartitionedRetype(ctx context.Context, pool *pgxpool.Pool, pt preflight.
 	}
 
 	copies := make(map[uint32][]retypeIndexCopy, len(indexes))
+	builtFor := make(map[uint32]string, len(indexes))
 	for _, idx := range indexes {
 		root := idx.root()
 		built, err := buildRetypeIndexCopies(ctx, pool, root.schema, root.name, cb, at.Tracker)
@@ -198,6 +201,7 @@ func runPartitionedRetype(ctx context.Context, pool *pgxpool.Pool, pt preflight.
 			return rep, err
 		}
 		copies[root.oid] = built
+		builtFor[root.oid] = root.qualified()
 		rep.Indexes = append(rep.Indexes, retypedIndex(root, built))
 	}
 
@@ -205,7 +209,7 @@ func runPartitionedRetype(ctx context.Context, pool *pgxpool.Pool, pt preflight.
 		at.Tracker.StartStep(at.Step, progress.OperationBrief, st.SQL())
 	}
 	swap := retypeSwap{tableOID: tableOID, schema: pt.Schema(), table: pt.Table(), columns: columns, copies: copies,
-		searchPath: AttemptSearchPath(pt.Schema(), nil)}
+		builtFor: builtFor, searchPath: AttemptSearchPath(pt.Schema(), nil)}
 	locked, err := nativeLockedTables(st, pt.Schema(), pt.Table())
 	if err != nil {
 		return rep, err

@@ -250,7 +250,7 @@ func TestBuildRetypeIndexCopiesRefusesIndexesItCannotCopy(t *testing.T) {
 
 		for _, index := range []string{"events_pkey", "events_id_idx", "notes_body_idx"} {
 			_, err := buildRetypeIndexCopies(t.Context(), f.pool, f.schema, index, attachIndexBudget, nil)
-			require.ErrorIs(t, err, errRetypeIndexShape, index)
+			require.ErrorIs(t, err, ErrRetypeIndexShape, index)
 		}
 		for idx := range f.retypeIndexes(t, "events_2026") {
 			assert.False(t, strings.HasPrefix(idx, retypeCopyNamePrefix), "no copy was built")
