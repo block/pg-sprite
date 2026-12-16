@@ -94,7 +94,9 @@ type Config struct {
 	// ConnectSession, and ConnectReplication alike. The error still wraps
 	// the server's alert or the client's TLS error. Any other handshake
 	// failure, such as a certificate that does not verify, is not
-	// ErrNoPQTLS. Behind a connection pooler or proxy the handshake's peer
+	// ErrNoPQTLS, and one such as a connection dropped mid-handshake stays
+	// Retryable, as it is without the requirement; ErrNoPQTLS is not
+	// Retryable. Behind a connection pooler or proxy the handshake's peer
 	// is the pooler, so the requirement covers the hop to it and says
 	// nothing of the hop from it to PostgreSQL.
 	//

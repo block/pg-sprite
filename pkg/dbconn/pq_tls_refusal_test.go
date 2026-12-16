@@ -8,9 +8,12 @@ import (
 	"io"
 	"net"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -146,6 +149,7 @@ func TestRequirePQTLSClassifiesRefusalOnEveryDialPath(t *testing.T) {
 			var alert *net.OpError
 			require.ErrorAs(t, err, &alert)
 			assert.Equal(t, "remote error", alert.Op, "the server's alert is still carried")
+			assert.False(t, Retryable(err), "no retry makes the server negotiate the group")
 		})
 		t.Run(path+" reports an unverifiable certificate as itself", func(t *testing.T) {
 			err := dial(configFor(untrustedAddr))
@@ -155,6 +159,80 @@ func TestRequirePQTLSClassifiesRefusalOnEveryDialPath(t *testing.T) {
 	}
 }
 
+// TestRequirePQTLSKeepsAHandshakeDropRetryable dials a server that accepts
+// the SSLRequest and closes the connection, as a restarting server or a
+// failover does mid-handshake. The connect fails before the startup message
+// is sent, so it is as safe to retry as it is without the requirement, and
+// it is not ErrNoPQTLS.
+func TestRequirePQTLSKeepsAHandshakeDropRetryable(t *testing.T) {
+	caPath, _ := selfSignedLocalhost(t)
+	addr := startSSLServer(t, func(context.Context, net.Conn) {})
+	_, err := ConnectSession(t.Context(), Config{
+		URL:          "postgres://user@" + addr + "/app?sslmode=verify-ca&sslrootcert=" + caPath,
+		RequirePQTLS: true,
+	})
+	require.Error(t, err)
+	assert.NotErrorIs(t, err, ErrNoPQTLS)
+	assert.True(t, Retryable(err), "a connection dropped during the handshake is transient")
+}
+
+// TestRequirePQTLSBoundsAStalledHandshakeByConnectTimeout dials a server
+// that accepts the SSLRequest and then never answers the handshake. pgx
+// stops watching the connect's context before the handshake hook runs, so
+// the hook's own use of it is what returns the connect at ConnectTimeout.
+func TestRequirePQTLSBoundsAStalledHandshakeByConnectTimeout(t *testing.T) {
+	caPath, _ := selfSignedLocalhost(t)
+	addr := startSSLServer(t, func(_ context.Context, conn net.Conn) {
+		_, _ = io.Copy(io.Discard, conn) // read until the client gives up and closes
+	})
+	cfg := Config{
+		URL:            "postgres://user@" + addr + "/app?sslmode=verify-ca&sslrootcert=" + caPath,
+		RequirePQTLS:   true,
+		ConnectTimeout: 500 * time.Millisecond,
+	}
+	done := make(chan error, 1)
+	go func() {
+		conn, err := ConnectSession(t.Context(), cfg)
+		if err == nil {
+			assert.NoError(t, conn.Close(t.Context()))
+		}
+		done <- err
+	}()
+	const unbounded = 5 * time.Second
+	select {
+	case err := <-done:
+		require.Error(t, err)
+		assert.NotErrorIs(t, err, ErrNoPQTLS)
+	case <-time.After(unbounded):
+		t.Fatal("the handshake is not bounded by ConnectTimeout")
+	}
+}
+
+// TestRequirePQTLSRunsTheAfterNetConnectHookABeforeConnectInstalls dials a
+// server that completes the post-quantum handshake and then closes, with a
+// BeforeConnect that installs its own AfterNetConnect hook. The handshake
+// hook runs that hook once the handshake succeeds, so it still runs under
+// the requirement.
+func TestRequirePQTLSRunsTheAfterNetConnectHookABeforeConnectInstalls(t *testing.T) {
+	caPath, serverCert := selfSignedLocalhost(t)
+	addr := startTLSOnlyServer(t, &tls.Config{Certificates: []tls.Certificate{serverCert}})
+	var calls atomic.Int32
+	_, err := ConnectSession(t.Context(), Config{
+		URL:          "postgres://user@" + addr + "/app?sslmode=verify-ca&sslrootcert=" + caPath,
+		RequirePQTLS: true,
+		BeforeConnect: func(_ context.Context, cc *pgx.ConnConfig) error {
+			cc.AfterNetConnect = func(_ context.Context, _ *pgconn.Config, conn net.Conn) (net.Conn, error) {
+				calls.Add(1)
+				return conn, nil
+			}
+			return nil
+		},
+	})
+	require.Error(t, err, "the server closes after the handshake, so the connect fails after the hook ran")
+	assert.NotErrorIs(t, err, ErrNoPQTLS, "the handshake negotiated the group")
+	assert.Equal(t, int32(1), calls.Load(), "the hook BeforeConnect installed must run")
+}
+
 // receivedAlert stands in for the unexported alert value crypto/tls puts in
 // the *net.OpError of an alert it received over TCP: an error that is not a
 // tls.AlertError and renders as the alert does.
@@ -162,14 +240,22 @@ func receivedAlert(code tls.AlertError) error {
 	return errors.New(code.Error())
 }
 
-// assertPQRefusal asserts got is ErrNoPQTLS wrapping cause, with the hint
-// that names the group and the server setting.
+// assertPQRefusal asserts got is ErrNoPQTLS wrapping cause and names the
+// group. A refusal the server sent names the server setting too, and one
+// the client's GODEBUG caused names that setting instead, since no server
+// change helps it.
 func assertPQRefusal(t *testing.T, got, cause error) {
 	t.Helper()
 	require.ErrorIs(t, got, ErrNoPQTLS)
 	require.ErrorIs(t, got, cause)
 	assert.ErrorContains(t, got, "X25519MLKEM768")
+	if cause.Error() == noGroupOfferedText {
+		assert.ErrorContains(t, got, "remove tlsmlkem=0 from GODEBUG")
+		assert.NotContains(t, got.Error(), "ssl_groups")
+		return
+	}
 	assert.ErrorContains(t, got, "ssl_groups")
+	assert.ErrorContains(t, got, "no certificate signature scheme", "the alert has another cause than the group")
 }
 
 // startTLSOnlyServer listens on 127.0.0.1 and answers each connection as a
@@ -177,6 +263,17 @@ func assertPQRefusal(t *testing.T, got, cause error) {
 // SSLRequest, runs the handshake with config, and closes the connection.
 // It returns the address it listens on.
 func startTLSOnlyServer(t *testing.T, config *tls.Config) string {
+	t.Helper()
+	return startSSLServer(t, func(ctx context.Context, conn net.Conn) {
+		_ = tls.Server(conn, config).HandshakeContext(ctx) // the client's error is the one under test
+	})
+}
+
+// startSSLServer listens on 127.0.0.1, accepts each connection's
+// SSLRequest as a PostgreSQL server does, and then hands the connection to
+// afterSSL, closing it once afterSSL returns. It returns the address it
+// listens on.
+func startSSLServer(t *testing.T, afterSSL func(context.Context, net.Conn)) string {
 	t.Helper()
 	var lc net.ListenConfig
 	ln, err := lc.Listen(t.Context(), "tcp", "127.0.0.1:0")
@@ -189,7 +286,7 @@ func startTLSOnlyServer(t *testing.T, config *tls.Config) string {
 			if err != nil {
 				return // the listener is closed at cleanup
 			}
-			wg.Go(func() { serveTLSHandshake(ctx, conn, config) })
+			wg.Go(func() { serveSSLRequest(ctx, conn, afterSSL) })
 		}
 	})
 	t.Cleanup(func() {
@@ -199,9 +296,9 @@ func startTLSOnlyServer(t *testing.T, config *tls.Config) string {
 	return ln.Addr().String()
 }
 
-// serveTLSHandshake accepts conn's SSLRequest and runs the server side of
-// the TLS handshake, within a deadline and for as long as ctx lasts.
-func serveTLSHandshake(ctx context.Context, conn net.Conn, config *tls.Config) {
+// serveSSLRequest accepts conn's SSLRequest and hands conn to afterSSL,
+// within a deadline and for as long as ctx lasts.
+func serveSSLRequest(ctx context.Context, conn net.Conn, afterSSL func(context.Context, net.Conn)) {
 	defer func() {
 		_ = conn.Close() // the client's error is the one under test
 	}()
@@ -215,5 +312,5 @@ func serveTLSHandshake(ctx context.Context, conn net.Conn, config *tls.Config) {
 	if _, err := conn.Write([]byte{'S'}); err != nil {
 		return
 	}
-	_ = tls.Server(conn, config).HandshakeContext(ctx) // the client's error is the one under test
+	afterSSL(ctx, conn)
 }

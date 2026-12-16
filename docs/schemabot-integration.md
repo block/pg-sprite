@@ -1316,7 +1316,11 @@ sessions of the database it was taken in. The CLI sets it; a library caller that
 A caller that sets `dbconn.Config.RequirePQTLS` on its pool sets it on
 `Options.Connection` and `Options.CopySwap.Connection` too: each `Config` holds only the
 connections dialed from it, and the run does not compare their TLS settings, so a session
-dialed from one without it connects over whatever TLS that `Config` allows.
+dialed from one without it connects over whatever TLS that `Config` allows. A connection the
+requirement refuses fails with an error that matches `errors.Is(err, dbconn.ErrNoPQTLS)`: it
+is permanent, `dbconn.Retryable` reports it as not transient, and the fix is the server's TLS
+configuration or, when the message says so, this process's `GODEBUG`, so route it as a
+wiring failure, not as an outcome to retry.
 
 Two wiring errors stop the run with no verdict and nothing executed. Both are mistakes no retry
 corrects, so fix the wiring rather than routing either as an outcome:
