@@ -31,7 +31,10 @@ import (
 // release renders for the statement's bound: the server prints that
 // expression differently, so it is not compared, and a CHECK of another
 // expression created under the reserved name is listed and dropped as the
-// proof, as the flow itself would take it. A NOT NULL helper is taken by a
+// proof, as the flow itself would take it. Any other CHECK on the table
+// under the bound proof's reserved prefix is taken as a bound proof an
+// earlier attach of the table left, as the flow drops it before it adds its
+// own. A NOT NULL helper is taken by a
 // name derived from the expression the server prints for it, so a CHECK of
 // another expression under its name is not.
 
@@ -63,20 +66,39 @@ type AttachLeftover struct {
 	Validated bool `json:"validated"`
 }
 
-// attachLeftover is a leftover with the proof that identifies it.
+// attachLeftover is a leftover with the proof that identifies it. stale,
+// when set, is the name of a bound proof an earlier attach of the table
+// left under another bound or another set of partitions, and proof is the
+// bound proof the statement derives on the same table.
 type attachLeftover struct {
 	proof     attachProof
+	stale     string
 	validated bool
 }
 
 func (l attachLeftover) report() AttachLeftover {
+	name := l.proof.name()
+	if l.stale != "" {
+		name = l.stale
+	}
 	return AttachLeftover{
 		Kind:       attachLeftoverKind(l.proof.kind),
 		Schema:     l.proof.schema,
 		Table:      l.proof.table,
-		Constraint: l.proof.name(),
+		Constraint: name,
 		Validated:  l.validated,
 	}
+}
+
+// drop drops the leftover: a proof the statement derives by the flow's own
+// drop, a stale bound proof by the flow's drop of other bound proofs, taking
+// only its name.
+func (l attachLeftover) drop(ctx context.Context, pool *pgxpool.Pool, holderWait time.Duration) error {
+	if l.stale == "" {
+		return dropAttachProof(ctx, pool, l.proof, holderWait, nil)
+	}
+	_, err := dropOtherBoundProofs(ctx, pool, l.proof, holderWait, nil, func(name string) bool { return name == l.stale })
+	return err
 }
 
 // attachLeftoverKind is the report's kind for a proof the flow derives a
@@ -96,8 +118,11 @@ func attachLeftoverKind(k attachProofKind) AttachLeftoverKind {
 // and left: the bound proof on the table it attaches, the proof on the
 // parent's DEFAULT partition, and every NOT NULL helper on the table. The
 // statement and pt are what AttachPartitionOnline takes; the bound proofs'
-// names are derived from the statement's bound, so the list is of that
-// attach's leftovers only.
+// names are derived from the statement's bound and, for a DEFAULT bound,
+// from the parent's partitions as they are now. Every other bound proof on
+// the table is listed too, by the reserved prefix: an earlier attach of the
+// table under another bound, or before the partitions changed, left it, and
+// the attach would drop it.
 //
 // It reads the catalog in brief read-only transactions, takes no lock, and
 // changes nothing, so a run in progress on the parent may add or drop what
@@ -170,7 +195,7 @@ func DropAttachLeftovers(ctx context.Context, cfg dbconn.Config, pool *pgxpool.P
 			if slices.Contains(dropped, l.report()) {
 				continue
 			}
-			if err := dropAttachProof(ctx, pool, l.proof, holderWait, nil); err != nil {
+			if err := l.drop(ctx, pool, holderWait); err != nil {
 				return err
 			}
 			dropped = append(dropped, l.report())
@@ -255,6 +280,13 @@ func readAttachLeftovers(ctx context.Context, pool *pgxpool.Pool, attach stateme
 			if state != attachProofAddNeeded {
 				left = append(left, attachLeftover{proof: p, validated: state == attachProofDone})
 			}
+		}
+		stale, err := readOtherBoundProofs(ctx, q, bound)
+		if err != nil {
+			return err
+		}
+		for _, s := range stale {
+			left = append(left, attachLeftover{proof: bound, stale: s.name, validated: s.validated})
 		}
 		return nil
 	})

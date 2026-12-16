@@ -72,7 +72,7 @@ Every example on this page that runs a copy-and-swap carries the flag.
 | | Live (default) | Offline (`--block-writes SCHEMA.TABLE`) |
 | --- | --- | --- |
 | Application writes during the run | Keep working. pg-sprite reads them from the WAL through a logical replication slot and replays them onto the shadow. | Refused. pg-sprite fences the table with a trigger, and every write fails with SQLSTATE `55006` until the swap commits. If the run stops or is killed first, writes keep failing until you finish or discard it ([below](#stop-resume-and-start-over)). |
-| Server requirements | `wal_level = logical`, a free replication slot (none for a resume whose own slot still stands, even a lost one), and two free WAL senders | None beyond the copy itself |
+| Server requirements | `wal_level = logical`, a free replication slot (none for a resume whose own slot still stands, even a lost one), and two free WAL senders (a resume that only finishes a committed swap needs no free slot, and one free WAL sender while its slot stands, to drop it) | None beyond the copy itself |
 | Holds on the server while it runs | A replication slot, which keeps WAL until pg-sprite consumes it | A trigger on the table |
 | Run time | Copy, then catch up with the writes made meanwhile, verify, swap | Copy, verify, swap |
 
@@ -363,7 +363,10 @@ stops the discard before the lock is requested, with `executor.LingeringHolderEr
 (`budget-lock-exceeded`), beside the shadow already dropped. A `--restart` of the same run
 takes the fence off without this wait, as the table above says. The shadow drop locks the shadow
 alone, which no application reads, so it requests its lock at once, and a session holding the
-shadow past the budget stops the discard with SQLSTATE `55P03` before anything is dropped.
+shadow past the budget stops the discard with SQLSTATE `55P03` before anything is dropped. A
+drop whose request waits out the budget carries an `executor.BudgetError` on the lock beside
+that server error, so it is `budget-lock-exceeded` too, and the discard report's `cause` names
+that code for every one of these stops.
 Either way a second discard finishes the job
 ([Abandon a stopped copy-and-swap run](cli.md#abandon-a-stopped-copy-and-swap-run)).
 
@@ -400,6 +403,12 @@ about 172s before it stops; a `--block-writes` run keeps the table's writes bloc
 that and after the stop, until the same command runs again; and on a live run each lock
 request that does queue stalls the application behind it for up to `--lock-timeout`. The
 budget is a property of each run, not of the saved progress: a resume may pass a different one.
+
+After the swap, the table's name points at the new table. An application session's prepared
+statements follow the name to it, and one whose result includes the retyped column, or
+`SELECT *` on the table, fails with `cached plan must not change result type` until the
+session prepares it again, as after an in-place retype
+([what the application sees](cli.md#what-the-application-sees-after-a-column-change)).
 
 ## Run it
 
@@ -533,6 +542,11 @@ letting the swap roll back after the whole copy; see
 [engine-role.md](engine-role.md#extended-statistics-at-the-swap).
 
 ## Stop, resume, and start over
+
+A live run killed with `SIGKILL` partway through its copy, found with `status`, resumed with
+the same command, and checked with `reap --dry-run`:
+
+![pg-sprite copy-and-swap killed during its copy, then status, the resume, the catalog, and reap --dry-run](demos/copy-swap-resume.gif)
 
 | You want to | Do this |
 | --- | --- |

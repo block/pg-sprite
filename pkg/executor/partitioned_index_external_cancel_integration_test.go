@@ -15,7 +15,6 @@ import (
 	"github.com/block/pg-sprite/pkg/dbconn"
 	"github.com/block/pg-sprite/pkg/executor"
 	"github.com/block/pg-sprite/pkg/progress"
-	"github.com/block/pg-sprite/pkg/verdict"
 )
 
 // pgCancelMidBuild runs the pt150 unique build through pool and, while the
@@ -26,24 +25,17 @@ import (
 // the cancel, and the build's error.
 func pgCancelMidBuild(t *testing.T, f partitionedFixture, pool *pgxpool.Pool, partition string) (time.Duration, error) {
 	t.Helper()
+	partitionOID := f.tableOID(t, partition)
 	return runAndStop(t, func(ctx context.Context) error {
 		_, err := executor.BuildPartitionedIndex(ctx, f.cfg, pool, mustPreflight(t, pool, f.schema, "pt150"), pt150UniqueIndex(f.schema), buildBudget)
 		return err
-	}, f.buildWaitsForSnapshots(t, partition), pgCancelBuildOf(t, f, partition))
-}
-
-// pgCancelBuildOf is a stop for runAndStop that cancels the concurrent
-// build of partition's index with pg_cancel_backend.
-func pgCancelBuildOf(t *testing.T, f partitionedFixture, partition string) func(context.CancelFunc) {
-	t.Helper()
-	partitionOID := f.tableOID(t, partition)
-	return func(context.CancelFunc) {
+	}, f.buildWaitsForSnapshots(t, partition), func(context.CancelFunc) {
 		var signalled bool
 		require.NoError(t, f.pool.QueryRow(t.Context(), `
 			SELECT pg_cancel_backend(pid) FROM pg_stat_progress_create_index
 			 WHERE relid = $1`, partitionOID).Scan(&signalled))
 		require.True(t, signalled, "the build's backend accepts the cancel")
-	}
+	})
 }
 
 // trackerCancelMidBuild is pgCancelMidBuild with the cancel sent the way a
@@ -92,30 +84,12 @@ func requireParentDroppedAndNewPartitionTakesDuplicates(t *testing.T, f partitio
 	assert.NoError(t, f.insertTwice(t, "sa"), "the new partition takes a key twice, as the declared schema allows")
 }
 
-// A host stops CREATE UNIQUE INDEX pt150_b_region_uq ON pt150 (b, region)
-// with Tracker.CancelBuild while the eu partition's index is being built.
-// The cancel ends the build's statement on a pool session; the table lock
-// is held on a session of its own, which the cancel does not reach, so the
-// build proves the lock held and drops the parent's ON ONLY index it
-// created, which no partition index was attached to yet.
-func TestBuildPartitionedIndexDropsTheParentItCreatedWhenTheTrackerCancelsIt(t *testing.T) {
-	withPartitionedServer(t, func(t *testing.T, newFixture func(t *testing.T) partitionedFixture) {
-		f := newFixture(t)
-		f.pt150(t)
-		release := holdSnapshot(t, f, `SELECT 1`)
-
-		_, err := trackerCancelMidBuild(t, f, "pt150_eu")
-
-		cancelled := requireCancelledExternally(t, err)
-		assert.Equal(t, []string{pgx.Identifier{f.schema, "pt150_b_region_uq"}.Sanitize()}, cancelled.Removed)
-		assert.Empty(t, cancelled.Remaining)
-		assert.NoError(t, cancelled.Unwind)
-		requireParentDroppedAndNewPartitionTakesDuplicates(t, f, release)
-	})
-}
-
-// The same stop by an operator: pg_cancel_backend on the backend building
-// eu's index. It cancels that backend's statement and leaves its
+// A stop by an operator: pg_cancel_backend on the backend building eu's
+// index, while the caller still waits. The cancel ends the build's statement
+// on a pool session; the table lock is held on a session of its own, which
+// the cancel does not reach, so the build proves the lock held and drops the
+// parent's ON ONLY index it created, which no partition index was attached
+// to yet. It cancels that backend's statement and leaves its
 // connection, and the lock session, in place.
 func TestBuildPartitionedIndexDropsTheParentItCreatedWhenItsBackendIsCancelled(t *testing.T) {
 	withPartitionedServer(t, func(t *testing.T, newFixture func(t *testing.T) partitionedFixture) {
@@ -147,9 +121,7 @@ func TestBuildPartitionedIndexExternalCancelCleanupGivesWayToAHeldLock(t *testin
 		t.Cleanup(slowLocks.Close)
 		release := holdSnapshot(t, f, fmt.Sprintf(`SELECT count(*) FROM %s.pt150_us`, f.schema))
 
-		var v verdict.Verdict
-		elapsed, err := runAndStop(t, migrateBuild(t, f, slowLocks, nil, &v), f.buildWaitsForSnapshots(t, "pt150_eu"),
-			pgCancelBuildOf(t, f, "pt150_eu"))
+		elapsed, err := pgCancelMidBuild(t, f, slowLocks, "pt150_eu")
 
 		cancelled := requireCancelledExternally(t, err)
 		// The cleanup's cap is five seconds; the rest of the bound is the
@@ -162,7 +134,6 @@ func TestBuildPartitionedIndexExternalCancelCleanupGivesWayToAHeldLock(t *testin
 		require.Error(t, cancelled.Unwind)
 		assert.Contains(t, cancelled.Unwind.Error(), "ran out of its budget", "the cap, not a lock_timeout, ended the drop's wait")
 		assert.Contains(t, err.Error(), "DROP INDEX "+parent, "the error names the statement that removes the index")
-		requireCleanupField(t, v, executor.CodeCancelledExternally, f.schema, nil)
 
 		release()
 		f.exec(t, "DROP INDEX %s", parent)

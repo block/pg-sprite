@@ -67,7 +67,7 @@ func deriveRefusalKeys() (keys []classifiedKey, admitted []string) {
 		r, ok := partitionedForeignKeyRefusal(fmt.Errorf("wrapped: %w", err))
 		keys = append(keys, classifiedKey{"partitioned-foreign-key:" + err.Error(), r, ok})
 	}
-	for _, err := range desiredShapeSentinels() {
+	for _, err := range executor.DesiredShapeSentinels() {
 		r, ok := desiredShapeRefusal(fmt.Errorf("wrapped: %w", err))
 		keys = append(keys, classifiedKey{"desired-shape:" + err.Error(), r, ok})
 	}
@@ -146,8 +146,8 @@ func TestRefusalRegistryIsComplete(t *testing.T) {
 	require.NotEmpty(t, schemachange.RefusalCauses())
 	require.NotEmpty(t, admissionSentinels())
 	require.NotEmpty(t, createAdmissionSentinels())
-	require.NotEmpty(t, desiredShapeSentinels())
-	require.NotEmpty(t, desiredFileSentinels())
+	require.NotEmpty(t, executor.DesiredShapeSentinels())
+	require.NotEmpty(t, executor.DesiredFileSentinels())
 	require.NotEmpty(t, schemadiff.UnsupportedCauses())
 	require.NotEmpty(t, siteRefusals())
 	require.Greater(t, len(keys), 20, "the walk covers causes, sentinels, kinds, and sites")
@@ -157,6 +157,7 @@ func TestRefusalRegistryIsComplete(t *testing.T) {
 		"gate:ALTER INDEX RENAME/concurrent=false", "gate:ALTER INDEX RENAME/concurrent=true",
 		"gate:ALTER TYPE ADD VALUE/concurrent=false", "gate:ALTER TYPE ADD VALUE/concurrent=true",
 		"gate:CREATE TYPE AS ENUM/concurrent=false", "gate:CREATE TYPE AS ENUM/concurrent=true",
+		"gate:CREATE EXTENSION/concurrent=false", "gate:CREATE EXTENSION/concurrent=true",
 		"gate:CREATE SEQUENCE/concurrent=false", "gate:CREATE SEQUENCE/concurrent=true",
 		"desired-file:disallowed CREATE TABLE", "desired-file:disallowed CREATE INDEX",
 	}, admitted, "only the admitted kinds may leave the gate and the desired file unclassified")

@@ -38,6 +38,10 @@ const (
 type Config struct {
 	// URL is a libpq connection string or URL (postgres://...).
 	URL string
+	// Database, when set, names the database every connection opens in place
+	// of the one URL names, with every other setting of URL kept as given.
+	// Empty keeps URL's database.
+	Database string
 	// LockTimeout is applied as the session lock_timeout on every connection.
 	// Zero means DefaultLockTimeout; any other value must be at least one
 	// millisecond and at most 2147483647ms, or the connection is refused with
@@ -87,12 +91,18 @@ type Config struct {
 	// post-quantum group, and any classical group it names is dropped. A
 	// server that cannot negotiate one, such as PostgreSQL before 18, one
 	// without the group in ssl_groups, or one whose TLS library does not
-	// implement it, refuses the handshake itself: the caller sees the
-	// server's TLS alert, a "remote error", not ErrNoPQTLS, which reports
-	// only a server that negotiated a classical group anyway. Behind a
-	// connection pooler or proxy the handshake's peer is the pooler, so the
-	// requirement covers the hop to it and says nothing of the hop from it
-	// to PostgreSQL.
+	// implement it, refuses the handshake with a handshake_failure alert,
+	// and a process whose GODEBUG disables the group (tlsmlkem=0) has
+	// nothing to offer; both fail with ErrNoPQTLS, as a server that
+	// negotiates a classical group anyway does, on the pool's connections,
+	// ConnectSession, and ConnectReplication alike. The error still wraps
+	// the server's alert or the client's TLS error. Any other handshake
+	// failure, such as a certificate that does not verify, is not
+	// ErrNoPQTLS, and one such as a connection dropped mid-handshake stays
+	// Retryable, as it is without the requirement; ErrNoPQTLS is not
+	// Retryable. Behind a connection pooler or proxy the handshake's peer
+	// is the pooler, so the requirement covers the hop to it and says
+	// nothing of the hop from it to PostgreSQL.
 	//
 	// A connection string with an attempt that would connect without TLS,
 	// or without verifying the server certificate, is refused before
@@ -391,6 +401,9 @@ func buildPoolConfig(cfg Config) (*pgxpool.Config, error) {
 	pc, err := pgxpool.ParseConfig(cfg.URL)
 	if err != nil {
 		return nil, fmt.Errorf("parse connection config: %w", err)
+	}
+	if cfg.Database != "" {
+		pc.ConnConfig.Database = cfg.Database
 	}
 
 	lockTimeout, stmtTimeout := resolveTimeouts(cfg)

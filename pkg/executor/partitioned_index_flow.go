@@ -41,13 +41,11 @@ type partitionedIndexFlow struct {
 	openSubIndexes []relationFacts
 	failedLeaf     *failedLeafBuild
 	// createdParent is the parent's index as this run created it, read in
-	// the transaction that created it; zero when the run resumed one or has
-	// not created it. createdSubIndexes holds the OIDs of the
-	// sub-partitioned partitions' indexes this run created. A unique build
-	// its caller stops removes only what this run created
-	// (partitioned_index_cancel.go).
-	createdParent     relationFacts
-	createdSubIndexes map[uint32]struct{}
+	// the transaction that created it, kept even when that transaction's
+	// COMMIT returned an unknown outcome; zero when the run resumed one or
+	// has not created it. A unique build stopped before it read the parent
+	// back removes it (partitioned_index_cancel.go).
+	createdParent relationFacts
 
 	// changes counts the catalog changes the run has made; a pass that leaves
 	// it where it found it has nothing left to do.
@@ -330,6 +328,11 @@ func (f *partitionedIndexFlow) createParentIndex(ctx context.Context) (relationF
 		created, err = createOnlyIndex(ctx, tx, f.onlyTable(), f.target.schema, f.req.index, onlySQL)
 		return err
 	})
+	if _, unknown := errors.AsType[*CommitOutcomeUnknownError](err); unknown {
+		// The index may have committed; the cleanup after a stop proves it
+		// by OID or finds it gone.
+		f.createdParent = created
+	}
 	if err != nil {
 		return relationFacts{}, err
 	}

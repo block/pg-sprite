@@ -91,6 +91,77 @@ func TestRunFinishesALiveRunsCommittedSwapWhoseSlotOutlivedIt(t *testing.T) {
 	f.finishLiveSwappedRun(t, st, live, stopped, true)
 }
 
+// The finish of a live run's committed swap creates no replication slot,
+// so a cluster with every slot in use admits it. The same live run stops
+// between its swap's commit and its slot's drop, as above, on a server
+// allowed four slots; physical slots then take every slot the run's own
+// left free. The rerun on a one-byte volume is admitted with no slot free
+// and finishes, dropping the run's own slot, which frees one.
+func TestRunFinishesALiveRunsCommittedSwapWithEverySlotInUse(t *testing.T) {
+	f := newCopySwapFixtureOn(t, testutil.StartPostgresWithSettings(t,
+		"wal_level=logical", "wal_sender_timeout=2s", "max_replication_slots=4"))
+	f.createOrders(t)
+	st, err := statement.ParseOne(f.inSchema(liveRetype))
+	require.NoError(t, err)
+	live := f.options()
+	live.CopySwap.BlockWrites = ""
+
+	first := live
+	refuse := refuseReplicationAfterSwap{pool: f.pool, old: pgx.Identifier{f.schema, schemachange.OldName(f.schema, "orders")}.Sanitize()}
+	first.CopySwap.Connection.BeforeConnect = refuse.dial
+	_, err = Run(t.Context(), f.pool, st, first)
+	require.Error(t, err)
+	stopped := f.inspectRow(t)
+	require.Equal(t, checkpoint.PhaseCutover, stopped.Phase)
+	require.True(t, f.slotExists(t, stopped.SlotName), "the slot outlived the committed swap")
+	f.fillReplicationSlots(t)
+
+	f.finishLiveSwappedRun(t, st, live, stopped, true)
+}
+
+// A finish whose slot is already gone asks for no free slot either. The
+// same live run dies right after its swap commits, having dropped its
+// slot, on a server allowed four slots, and physical slots then take every
+// one. The rerun on a one-byte volume is admitted and finishes without
+// dialling a replication connection.
+func TestRunFinishesALiveRunsCommittedSwapWhoseSlotIsGoneWithEverySlotInUse(t *testing.T) {
+	f := newCopySwapFixtureOn(t, testutil.StartPostgresWithSettings(t,
+		"wal_level=logical", "wal_sender_timeout=2s", "max_replication_slots=4"))
+	f.createOrders(t)
+	st, err := statement.ParseOne(f.inSchema(liveRetype))
+	require.NoError(t, err)
+	live := f.options()
+	live.CopySwap.BlockWrites = ""
+	f.crashAfterSwap(t, st, live)
+	stopped := f.inspectRow(t)
+	require.False(t, f.slotExists(t, stopped.SlotName), "the stopped run dropped its slot once the swap committed")
+	f.fillReplicationSlots(t)
+
+	f.finishLiveSwappedRun(t, st, live, stopped, false)
+}
+
+// fillReplicationSlots creates physical slots until every slot the server
+// allows is in use, and drops them when the test ends.
+func (f copySwapFixture) fillReplicationSlots(t *testing.T) {
+	t.Helper()
+	t.Cleanup(func() {
+		_, err := f.pool.Exec(context.WithoutCancel(t.Context()), `
+			SELECT pg_drop_replication_slot(slot_name)
+			FROM pg_replication_slots
+			WHERE slot_name LIKE 'filler\_%'`)
+		assert.NoError(t, err, "drop the filler slots")
+	})
+	var free int64
+	require.NoError(t, f.pool.QueryRow(t.Context(), `
+		SELECT current_setting('max_replication_slots')::bigint - count(*)
+		FROM pg_replication_slots`).Scan(&free))
+	require.Positive(t, free, "the stopped run left room for the fillers")
+	for i := range free {
+		_, err := f.pool.Exec(t.Context(), fmt.Sprintf(`SELECT pg_create_physical_replication_slot('filler_physical_%d')`, i))
+		require.NoError(t, err)
+	}
+}
+
 // The same live run stopped one step earlier: its swap committed and its
 // slot was dropped, but the drop of its publication was refused — an
 // event trigger in the test's database raises on DROP PUBLICATION — so the
@@ -158,7 +229,7 @@ func (f copySwapFixture) finishLiveSwappedRun(t *testing.T, st statement.Stateme
 	assert.Equal(t, []checkpoint.Phase{checkpoint.PhaseDone}, saves.phases(),
 		"the resume saved only done: it reconciled no slot, caught nothing up, and copied nothing")
 	if slotStanding {
-		assert.Positive(t, dials.n.Load(), "dropping the standing slot dialled a replication connection")
+		assert.EqualValues(t, 1, dials.n.Load(), "dropping the standing slot dialled one replication connection, the one free WAL sender the finish is asked for")
 	} else {
 		assert.Zero(t, dials.n.Load(), "the resume dialled no replication connection: it made no slot and opened no stream")
 	}

@@ -45,7 +45,8 @@ func eventsFacts() planner.Facts {
 }
 
 // alterReport rebuilds a migrate --dry-run plan report the way runDryRun
-// does: canonicalize, classify with facts, route, convert.
+// does: canonicalize, classify with facts, route, convert, and name each
+// column the statement adds, drops, or retypes.
 func alterReport(t *testing.T, sql, schema, table string, facts planner.Facts) plan.Report {
 	t.Helper()
 	canonical, err := statement.Canonical(sql)
@@ -64,6 +65,9 @@ func alterReport(t *testing.T, sql, schema, table string, facts planner.Facts) p
 		require.NoError(t, err)
 		report.Statements = append(report.Statements, ps)
 	}
+	ops, err := statement.ParseOps(canonical)
+	require.NoError(t, err)
+	report.Advisories = schemadiff.AlterRowTypeAdvisories(planner.RowTypeOps(ops, facts))
 	report.Fingerprint = plan.Fingerprint(report.Statements)
 	return report
 }
@@ -97,6 +101,15 @@ func TestCLIOutputExamplesMatchPipelineOutput(t *testing.T) {
 			`CREATE UNIQUE INDEX CONCURRENTLY "users_email_key" ON "public"."users" ("email")`,
 			`ALTER TABLE "public"."users" ADD CONSTRAINT "users_email_key" UNIQUE USING INDEX "users_email_key"`,
 		},
+	}
+	// The commented statement's verdict is captured from a run of the
+	// statement the doc shows; the comment is gone from its statement.
+	commentsRemoved := verdict.Verdict{
+		Outcome:         verdict.OutcomeExecuted,
+		Statement:       "ALTER TABLE public.users ADD COLUMN note text",
+		Table:           "public.users",
+		Detail:          "committed within budgets (lock 3s, statement 30s): the change was effectively instant",
+		CommentsRemoved: true,
 	}
 	acceptedBlocking, err := (verdict.Verdict{
 		Statement:  "DROP INDEX public.users_email_idx",
@@ -167,27 +180,6 @@ func TestCLIOutputExamplesMatchPipelineOutput(t *testing.T) {
 			Partition: `"public"."events_2026_02"`,
 			Resumable: true,
 			Unwound:   true,
-		},
-	}
-	// The stopped partitioned build's verdict is captured from a run whose
-	// caller cancelled it while a session held a partition past the
-	// cleanup's cap; TestBuildPartitionedIndexCancelCleanupGivesWayToAHeldLock
-	// reads the same field from a real run.
-	partitionedCancelled := verdict.Verdict{
-		Outcome:   verdict.OutcomeFailed,
-		Code:      string(executor.CodeCancelledByCaller),
-		Statement: "CREATE UNIQUE INDEX events_id_uq ON public.events (id, created_at)",
-		Table:     "public.events",
-		Detail: `the caller stopped the partitioned index build before it finished; it left index "public"."events_id_uq" on "public"."events", ` +
-			"which a partition created later under public.events gets as a valid copy, and the returned error says why; " +
-			`the rerun finishes it, or to back out, run DROP INDEX "public"."events_id_uq"; ` +
-			"the partition indexes of public.events built before the stop stay; run the same statement again to resume from them",
-		PartitionedIndexCleanup: &verdict.PartitionedIndexCleanup{
-			Remaining: []verdict.PartitionedIndexLeftover{{
-				Index: `"public"."events_id_uq"`,
-				Table: `"public"."events"`,
-				Drop:  `DROP INDEX "public"."events_id_uq"`,
-			}},
 		},
 	}
 	// The changed-source refusal is a live run's, stopped in verifying and
@@ -366,6 +358,7 @@ func TestCLIOutputExamplesMatchPipelineOutput(t *testing.T) {
 		diff.Statements = append(diff.Statements, ps)
 	}
 	diff.Fingerprint = plan.Fingerprint(diff.Statements)
+	diff.Advisories = []schemadiff.Advisory{{Kind: schemadiff.AdvisoryRowTypeChange, Column: "nickname", Change: schemadiff.ColumnAdded}}
 
 	_, typeFileErr := statement.ParseDesiredFile("CREATE DOMAIN account_email AS text;\n")
 	typeFileRefused, ok := migrate.DesiredFileRefusal(typeFileErr, "")
@@ -387,7 +380,7 @@ func TestCLIOutputExamplesMatchPipelineOutput(t *testing.T) {
 	tunedRefused, ok := migrate.DesiredFileRefusal(tunedErr, accounts.Statements()[0].SQL())
 	require.True(t, ok, "a storage parameter difference is a desired-file refusal: %v", tunedErr)
 
-	want := []any{metadataOnly, saferIdiom, executed, acceptedBlocking, failedSequence, dataFault, partitionedDataFault, partitionedCancelled, sourceChanged, modeMismatch, cutoverHolder, rewriteRequired,
+	want := []any{metadataOnly, saferIdiom, executed, commentsRemoved, acceptedBlocking, failedSequence, dataFault, partitionedDataFault, sourceChanged, modeMismatch, cutoverHolder, rewriteRequired,
 		copyAndSwapRouted, executedViaCopyAndSwap, executedKeepingOld, backendUnavailable, partitionedBuild, partitionedBuilt, partitioned,
 		destructiveRefused, destructive, dropNote, lintReport, partitionsRefused, diff, typeFileRefused, tunedRefused}
 	for i, w := range want {
