@@ -91,7 +91,8 @@ func TestRefuseForeignKeysRefusesOnlyNewKeys(t *testing.T) {
 }
 
 // dropOrders drops the orders table a subtest created, so the next subtest
-// starts from the users table alone.
+// starts from the users table alone. It runs as a cleanup, after the test
+// context is cancelled, so it uses a background context.
 func dropOrders(t *testing.T, pool *pgxpool.Pool, schema string) {
 	t.Helper()
 	_, err := pool.Exec(t.Context(), fmt.Sprintf(`DROP TABLE %s.orders`, schema))
