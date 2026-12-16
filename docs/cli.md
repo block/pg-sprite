@@ -1027,8 +1027,15 @@ note:
 - An `ALTER TABLE ... ADD FOREIGN KEY`, and the `CREATE TABLE` of a new table
   that declares one, are refused with reason `foreign-key-refused` and class
   `project-rule`. The run exits 2 and executes nothing.
-- A key the live table already has is left alone. Keeping it plans nothing,
-  and removing it from the file plans its drop as usual.
+- A key the live table already has is left alone. Keeping it as it is plans
+  nothing, and removing it from the file plans its drop as usual.
+- Changing a key, or moving it to a new name, plans an added key, so it is
+  refused too. A changed key's statement also drops the old one, so a
+  `migrate` run without the destructive acknowledgement reports
+  `destructive-change` first.
+- A new table that the create path refuses for its shape reports that
+  refusal, not `foreign-key-refused`, since removing the key would not let it
+  run.
 - A file with row security is refused whole when it declares a foreign key,
   even one the live table already has.
 - In a `--source-dir` run the rule applies to the `--target-dir` files only.

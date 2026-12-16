@@ -1036,6 +1036,9 @@ func statementRefusal(i int, ps plan.Statement) (verdict.Refusal, string) {
 		if err == nil && r.Reason() == verdict.ReasonDeclarativeForeignKey {
 			return r.WithCause(ps.RefusalCause), detail(foreignKeyDropRefusalDetail(ps.RefusalCause))
 		}
+		if err == nil && r.Reason() == verdict.ReasonForeignKeyRefused {
+			return r, detail(foreignKeyRefusedDetail)
+		}
 		if err == nil {
 			if d, ok := firstRefusedDecision(ps.Decisions); ok {
 				if why, specific := refusedDecisionDetail(d); specific {
@@ -1054,6 +1057,12 @@ func statementRefusal(i int, ps plan.Statement) (verdict.Refusal, string) {
 		return planIncoherentRefusal(), detail("carries a disposition this build does not know")
 	}
 }
+
+// foreignKeyRefusedDetail says why desired-state apply does not run a
+// statement that adds a foreign key in a run asked to refuse them, and what
+// to do instead. pg-sprite would run the statement otherwise, so the detail
+// names the project's rule rather than a missing safe path.
+const foreignKeyRefusedDetail = "adds a foreign key, and this run refuses foreign keys. Remove the foreign key from the desired file"
 
 // foreignKeyDropRefusalDetail says why desired-state apply does not run a
 // planned foreign-key drop, and what to do instead, by the kind of drop

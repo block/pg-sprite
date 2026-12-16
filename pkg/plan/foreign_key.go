@@ -66,8 +66,11 @@ func ForeignKeyRefusal() verdict.Refusal {
 // key: each ADD FOREIGN KEY, and, when createDeclaresForeignKey is set, the
 // CREATE TABLE of a new table whose desired file declares one, since that
 // statement creates the key with the table. A foreign key the live table
-// already has plans no statement, so it is never refused, and neither is
-// the validation or the drop of one. The rest of the plan keeps its
+// already has, kept as it is, plans no statement, so it is never refused,
+// and neither is the validation or the drop of one. A key changed under its
+// name, or moved to a new one, plans an ADD FOREIGN KEY and is refused. A
+// statement already refused keeps its reason, so the caller stamps this
+// rule after the refusals pg-sprite makes on its own. The rest of the plan keeps its
 // routing; admission is all-or-nothing, so one refused statement keeps the
 // whole plan from running.
 func RefuseForeignKeyAdds(report *Report, createDeclaresForeignKey bool) {

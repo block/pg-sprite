@@ -10,6 +10,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/block/pg-sprite/pkg/diffplan"
+	"github.com/block/pg-sprite/pkg/executor"
 	"github.com/block/pg-sprite/pkg/plan"
 	"github.com/block/pg-sprite/pkg/router"
 	"github.com/block/pg-sprite/pkg/schemadiff"
@@ -19,9 +20,11 @@ import (
 // A project that keeps foreign keys out of its schema plans with
 // RefuseForeignKeys. A plan that would add a key is refused before anything
 // runs, whether the key comes with a new table or is added to an existing
-// one. A key the live table already has is left alone: keeping it plans
-// nothing, and removing it from the file plans its drop as usual.
-func TestRefuseForeignKeysRefusesOnlyNewKeys(t *testing.T) {
+// one, changed under its name, or moved to a new name. A key the live table
+// already has is left alone: keeping it as it is plans nothing, and removing
+// it from the file plans its drop as usual. A statement pg-sprite refuses on
+// its own keeps that refusal.
+func TestRefuseForeignKeysRefusesEveryKeyAPlanAdds(t *testing.T) {
 	ctx := t.Context()
 	pool, schema := foreignKeyPool(t)
 	planWith := func(t *testing.T, desired string) plan.Report {
@@ -88,6 +91,54 @@ func TestRefuseForeignKeysRefusesOnlyNewKeys(t *testing.T) {
 		assert.Equal(t, router.DispositionExecute, dropped.Disposition)
 		require.Len(t, dropped.Statements, 1)
 		requireForeignKeyDrop(t, schema, dropped.Statements[0])
+	})
+
+	// A key changed under its name, or moved to a new one, is planned as an
+	// added key, so the run refuses it like any other.
+	t.Run("key changed under the same name", func(t *testing.T) {
+		_, err := pool.Exec(ctx, fmt.Sprintf(`CREATE TABLE %s.orders (id bigint PRIMARY KEY, user_id bigint NOT NULL REFERENCES %s.users (id))`, schema, schema))
+		require.NoError(t, err)
+		t.Cleanup(func() { dropOrders(t, pool, schema) })
+
+		report := planWith(t, `
+CREATE TABLE orders (
+    id bigint PRIMARY KEY,
+    user_id bigint NOT NULL,
+    CONSTRAINT orders_user_id_fkey FOREIGN KEY (user_id) REFERENCES users (id) ON DELETE CASCADE
+);`)
+		requireRefusedKey(t, report, schemadiff.ChangeAddForeignKey)
+	})
+
+	t.Run("key moved to a new name", func(t *testing.T) {
+		_, err := pool.Exec(ctx, fmt.Sprintf(`CREATE TABLE %s.orders (id bigint PRIMARY KEY, user_id bigint NOT NULL REFERENCES %s.users (id))`, schema, schema))
+		require.NoError(t, err)
+		t.Cleanup(func() { dropOrders(t, pool, schema) })
+
+		report := planWith(t, `
+CREATE TABLE orders (
+    id bigint PRIMARY KEY,
+    user_id bigint NOT NULL,
+    CONSTRAINT orders_user_fk FOREIGN KEY (user_id) REFERENCES users (id)
+);`)
+		requireRefusedKey(t, report, schemadiff.ChangeAddForeignKey)
+	})
+
+	// A new table the create path refuses for its shape reports that
+	// refusal, not the project's rule: removing the key would not let it
+	// run.
+	t.Run("new table refused for its shape that also declares a key", func(t *testing.T) {
+		report := planWith(t, `
+CREATE TABLE IF NOT EXISTS orders (
+    id bigint PRIMARY KEY,
+    user_id bigint NOT NULL REFERENCES users (id)
+);`)
+		require.Len(t, report.Statements, 1)
+		assert.Equal(t, router.DispositionRefuse, report.Disposition)
+		assert.Equal(t, verdict.ReasonUnsupportedStatement, report.Reason)
+		st := report.Statements[0]
+		assert.Equal(t, router.DispositionRefuse, st.Disposition)
+		assert.Equal(t, verdict.ReasonUnsupportedStatement, st.Reason)
+		assert.Equal(t, executor.CreateShapeIfNotExists, st.Cause)
 	})
 }
 

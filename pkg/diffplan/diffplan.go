@@ -283,9 +283,6 @@ func Plan(ctx context.Context, pool *pgxpool.Pool, req Request) (plan.Report, er
 	plan.RefuseUndeclarableForeignKeyDrops(&report, undeclarableForeignKeys(live, req.ForeignKeySchemas))
 	plan.RefuseColumnFirstForeignKeyDrops(&report, columnFirstForeignKeys)
 	plan.RefuseChangedForeignKeyDrops(&report, changedForeignKeys)
-	if req.RefuseForeignKeys {
-		plan.RefuseForeignKeyAdds(&report, !tableExists && ds.HasForeignKeys())
-	}
 	if !tableExists {
 		// Shape refusals are stamped first so the disclosure below only
 		// describes the statements that remain executable.
@@ -298,6 +295,12 @@ func Plan(ctx context.Context, pool *pgxpool.Pool, req Request) (plan.Report, er
 		}
 		if err := plan.RefuseUnsupportedCreateShape(&report, refused); err != nil {
 			return plan.Report{}, err
+		}
+		// The project's rule against foreign keys is stamped after every
+		// refusal pg-sprite makes on its own, so a statement refused for
+		// both reports the boundary removing the key would not lift.
+		if req.RefuseForeignKeys {
+			plan.RefuseForeignKeyAdds(&report, ds.HasForeignKeys())
 		}
 		plan.DiscloseGreenfieldExecution(&report)
 	} else {
@@ -312,6 +315,9 @@ func Plan(ctx context.Context, pool *pgxpool.Pool, req Request) (plan.Report, er
 			if err := refuseDesiredPartitionedIndexTablespace(ds, report); err != nil {
 				return plan.Report{}, err
 			}
+		}
+		if req.RefuseForeignKeys {
+			plan.RefuseForeignKeyAdds(&report, false)
 		}
 		// Once every refusal is stamped, the report names each column whose
 		// change the plan runs, after the invalid indexes, since that change
