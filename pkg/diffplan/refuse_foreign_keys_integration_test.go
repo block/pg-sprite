@@ -1,6 +1,7 @@
 package diffplan_test
 
 import (
+	"context"
 	"fmt"
 	"testing"
 
@@ -92,9 +93,9 @@ func TestRefuseForeignKeysRefusesOnlyNewKeys(t *testing.T) {
 
 // dropOrders drops the orders table a subtest created, so the next subtest
 // starts from the users table alone. It runs as a cleanup, after the test
-// context is cancelled, so it uses a background context.
+// context is cancelled, so it detaches from that cancellation.
 func dropOrders(t *testing.T, pool *pgxpool.Pool, schema string) {
 	t.Helper()
-	_, err := pool.Exec(t.Context(), fmt.Sprintf(`DROP TABLE %s.orders`, schema))
+	_, err := pool.Exec(context.WithoutCancel(t.Context()), fmt.Sprintf(`DROP TABLE %s.orders`, schema))
 	assert.NoError(t, err)
 }
