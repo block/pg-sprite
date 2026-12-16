@@ -209,6 +209,51 @@ func TestTreePartitionCausesAgreeInNumber(t *testing.T) {
 	assert.Equal(t, "2 partitions are in another schema than the table's own: archive.events_2024, archive.events_2025", treeCause(t, f).Detail)
 }
 
+// A tree root's whole-table causes name the partitions their setting is on,
+// beside the table when it has the setting too, in the right number. The
+// storage and security causes are decided before the tree cause, so they
+// lead.
+func TestTreeSettingCausesNameThePartitions(t *testing.T) {
+	f := supportedCopySwapShape()
+	f.relkind = "p"
+	f.unloggedPartitions = []string{"public.events_a"}
+	causes := refuseCopySwapShape(f)
+	require.Equal(t, []CopySwapRefusalCause{CopySwapCauseUnlogged, CopySwapCausePartitioned}, causesOf(f))
+	assert.Equal(t, "partition public.events_a is UNLOGGED; the copy-and-swap shadow must be permanent", causes[0].Detail)
+
+	f = supportedCopySwapShape()
+	f.relkind = "p"
+	f.forceRLS = true
+	f.forceRLSPartitions = []string{"public.events_a", "public.events_b"}
+	causes = refuseCopySwapShape(f)
+	require.Equal(t, []CopySwapRefusalCause{CopySwapCauseForceRLS, CopySwapCausePartitioned}, causesOf(f))
+	assert.Equal(t, "the table and partitions public.events_a and public.events_b have FORCE ROW LEVEL SECURITY; "+
+		"the owner-run copier would be subject to their policies", causes[0].Detail)
+
+	f = supportedCopySwapShape()
+	f.relkind = "p"
+	f.partitionsIdentityNothing = []string{"public.events_a"}
+	c := treeCause(t, f)
+	assert.Equal(t, CopySwapCauseReplicaIdentity, c.Cause)
+	assert.Equal(t, "replica identity is NOTHING on partition public.events_a; DEFAULT or FULL is required", c.Detail)
+}
+
+// A tree whose leaves carry both a NOTHING identity and an index identity
+// is refused for both, the index first, so NOTHING, the one environmental
+// cause, still leads only when it stands alone.
+func TestTreeLeavesRefuseBothReplicaIdentities(t *testing.T) {
+	f := supportedCopySwapShape()
+	f.relkind = "p"
+	f.partitionsIdentityNothing = []string{"public.events_a"}
+	f.partitionsIdentityIndexes = []string{"events_b_code_idx on partition public.events_b", "events_c_code_idx on partition public.events_c"}
+	causes := refuseCopySwapShape(f)
+	require.Equal(t, []CopySwapRefusalCause{CopySwapCausePartitioned, CopySwapCauseReplicaIdentityIndex, CopySwapCauseReplicaIdentity}, causesOf(f))
+	assert.Equal(t, "replica identities are indexes events_b_code_idx on partition public.events_b and "+
+		"events_c_code_idx on partition public.events_c; DEFAULT or FULL is required", causes[1].Detail)
+	assert.Contains(t, causes[1].NextStep, "are this table's; switch them to REPLICA IDENTITY DEFAULT only if no logical replication consumer "+
+		"of the table relies on the keys those indexes give its changes")
+}
+
 // No next step asks the operator to drop, disable, or detach what the
 // application relies on while the copy runs, other than to say not to.
 func TestNoNextStepSuggestsDroppingADependent(t *testing.T) {

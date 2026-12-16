@@ -193,7 +193,13 @@ shadow (`CheckCopySwapOwnerUsage`, which `schemachange.Runner.Discard` runs befo
 anything). A shape
 refusal reports every shape cause the table has in one refusal: its `Cause` is the first the
 check decides, in the order of the table below, and its `Causes` lists all of them, each with
-its detail, naming the objects behind it, and one next step. An
+its detail, naming the objects behind it, and one next step. For a partition tree's root, the
+causes also cover its partitions at every depth: an object defined on a partition itself (a
+trigger, rule, foreign key, view, publication, subscription, or dependent) is named with the
+partition it is on, and a leaf's replica identity, `UNLOGGED`, or `FORCE ROW LEVEL SECURITY` is
+judged as the root's is, naming the leaf. What PostgreSQL clones onto every partition from the
+root, such as a row trigger or a foreign key, is named once, as the root's; so is a foreign key
+from a partitioned table, which its partitions' clones do not repeat. An
 environment refusal also carries the typed `CopySwapSetting` the operator must change
 (`wal_level`, or `rds.logical_replication` where the server defines that parameter;
 `max_replication_slots` or `max_wal_senders`; none for disk), so an adapter never parses
