@@ -69,7 +69,9 @@ func (t retypeIndexTree) leaves() map[uint32]retypeIndexNode {
 // TYPE rebuilds even where it relabels a plain key index. Only an
 // expression column can carry an index statistics target, so this also
 // refuses one. The run checks every tree before it builds the first copy,
-// so this refusal always means nothing was built.
+// and the swap checks again after the copies are built, so a setting that
+// appears during the build is refused with the copies in place; either
+// way the column and the indexes are unchanged.
 func (t retypeIndexTree) requireCarriable() error {
 	root := t.root()
 	for _, n := range t {

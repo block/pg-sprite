@@ -292,6 +292,7 @@ func TestRetypeSwapRefusesACopyThatIsGone(t *testing.T) {
 		err = f.swapAttempt(t, f.pool, root.oid, copies)
 
 		require.ErrorIs(t, err, errRetypeTreeChanged)
+		assert.Equal(t, CodePartitionedRetypeTreeChanged, OutcomeCode(err))
 		assert.Equal(t, "character varying(10)", f.columnTypeOf(t, "events", "code"))
 		assert.Equal(t, root.oid, f.retypeIndexes(t, "events")["events_code_day_key"].oid, "the partitioned index was not dropped")
 
@@ -433,6 +434,7 @@ func TestRetypeSwapRefusesAPartitionTheCopiesDoNotCover(t *testing.T) {
 		err = executeBoundedAttemptAs(t.Context(), f.pool, st, retypeBudget, swap.searchPath, "", swap.before, swap.after)
 
 		require.ErrorIs(t, err, errRetypeTreeChanged)
+		assert.Equal(t, CodePartitionedRetypeTreeChanged, OutcomeCode(err))
 		assert.Equal(t, "character varying(10)", f.columnTypeOf(t, "events", "code"))
 		assert.Equal(t, root.oid, f.retypeIndexes(t, "events")["events_code_day_key"].oid, "the partitioned index was not dropped")
 
