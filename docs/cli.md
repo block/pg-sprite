@@ -330,6 +330,15 @@ note[safer-idiom]:
 help[add-column-then-constraint]:
   add the plain column first, then build the constraint as a separate,
   named ADD CONSTRAINT with its online pattern
+…
+warning[row-type-change]:
+  column "ref" is added, dropped, or retyped by the plan, which changes
+  the table's row type: a session holding a statement it prepared before
+  the change that selects * from the table, or selects this column, fails
+  until it prepares the statement again (a changed result type fails with
+  SQLSTATE 0A000, "cached plan must not change result type") — list
+  columns instead of SELECT *, or let the driver prepare again
+…
 ```
 
 The `help` line is the fix: here, add the column, then add the constraint as
@@ -493,14 +502,20 @@ transaction on the error, or for pgJDBC set `autosave=conservative`.
 altogether, at the cost of parsing every statement. For a dropped column,
 stop naming it in the application first, as above.
 
-A desired-state plan says so: `diff` and `migrate --desired --dry-run` print a
-`warning[row-type-change]` for each column the plan adds, drops, or retypes,
-with the advice for that change, and the JSON report carries it in
-`advisories` with the column and `change` (`add`, `drop`, or `retype`)
-([plan-report.md](plan-report.md#advisory-kinds-advisorieskind-diff-source-only)).
-A change the plan refuses runs nothing, so it gets no warning. The warning
-changes neither the plan nor the exit code. `migrate --alter --dry-run` does
-not report it yet.
+The plan says so before the change runs: `migrate --alter --dry-run`, `diff`,
+and `migrate --desired --dry-run` print a `warning[row-type-change]` for each
+column the change adds, drops, or retypes, with the advice for that change, and
+the JSON report carries it in `advisories` with the column and `change`
+(`add`, `drop`, or `retype`)
+([plan-report.md](plan-report.md#advisory-kinds-advisorieskind)).
+An alter dry run warns once per operation that names the column, so a
+statement that drops and re-adds a column gets both warnings, and does not
+warn about an operation that leaves the live table as it is: an
+`ADD COLUMN IF NOT EXISTS` of a column the table has, a `DROP COLUMN IF EXISTS`
+of one it lacks, or a retype to the column's own type. A desired-state
+plan does not warn about a change it refuses, since that change runs nothing.
+The warning changes neither the plan, its fingerprint, nor the exit code. A
+run without `--dry-run` does not repeat it: its verdict reports what ran.
 
 ## Rewrite a table online
 
@@ -531,6 +546,17 @@ note:
   disk — and wrote nothing; the run reads it again before anything
   executes
 …
+warning[row-type-change]:
+  column "user_id" is added, dropped, or retyped by the plan, which
+  changes the table's row type: a session holding a statement it prepared
+  before the change that selects * from the table, or selects this column,
+  fails until it prepares the statement again (a changed result type fails
+  with SQLSTATE 0A000, "cached plan must not change result type") — list
+  columns instead of SELECT *, or let the driver prepare again
+
+docs:
+  https://github.com/block/pg-sprite/blob/main/docs/cli.md#what-the-application-sees-after-a-column-change
+
 copy-and-swap:
   - live: writes to public.orders keep flowing and stream through a
     replication slot, and a run that streams stops once the slot holds
@@ -1829,7 +1855,7 @@ and row, checksum, and catch-up counters directly; that snapshot is the
 $ pg-sprite migrate --dry-run --json --alter "ALTER TABLE orders ADD COLUMN ref text UNIQUE" > plan.json; echo $?
 2
 $ jq -c '{format_version, table, disposition}' plan.json
-{"format_version": 61,"table":"orders","disposition":"rewrite-required"}
+{"format_version": 62,"table":"orders","disposition":"rewrite-required"}
 ```
 
 The exit code answers the question a pipeline asks first, without parsing

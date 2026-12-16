@@ -52,6 +52,7 @@ func writeDryRunTextWithCopySwapFlags(out io.Writer, pal palette, report plan.Re
 		steps += s
 		refused += r
 	}
+	writeAdvisoryDiagnostics(w, report.Advisories)
 	if tableMissing(report) {
 		w.diag("error", "table-not-found",
 			fmt.Sprintf("the target table %s.%s does not exist — classification fell back to zero facts (the conservative worst case), and running without --dry-run would fail", report.Schema, report.Table))
