@@ -148,6 +148,13 @@ const (
 	// exclusively or shared, when the wait for it ran out. Nothing was
 	// planned or executed; RunLockHolders names the holders.
 	ReasonRunLockHeld Reason = "run-lock-held"
+	// ReasonForeignKeyRefused: the run was asked to refuse foreign keys
+	// (--refuse-foreign-keys), and the plan adds one: an ALTER TABLE ... ADD
+	// FOREIGN KEY, or the CREATE TABLE of a new table that declares one. A
+	// foreign key the live table already has is not refused. The project
+	// chose to keep foreign keys out of its schema, so the class is
+	// project-rule; the fix is to remove the key from the file.
+	ReasonForeignKeyRefused Reason = "foreign-key-refused"
 )
 
 // Reasons returns the closed set of non-zero Reason values. It is part of
@@ -170,6 +177,7 @@ func Reasons() []Reason {
 		ReasonDeclarativeForeignKey,
 		ReasonCopyAndSwapRefused,
 		ReasonRunLockHeld,
+		ReasonForeignKeyRefused,
 	}
 }
 
@@ -192,11 +200,15 @@ const (
 	ClassEnvironmental = Class(refusal.ClassEnvironmental)
 	// ClassInvariantViolation reports incoherent engine state.
 	ClassInvariantViolation = Class(refusal.ClassInvariantViolation)
+	// ClassProjectRule means a rule the caller turned on for its project
+	// refused the work, such as --refuse-foreign-keys. pg-sprite would run
+	// it otherwise; the fix is to change the schema or turn the rule off.
+	ClassProjectRule Class = "project-rule"
 )
 
 // Classes returns the closed set of refusal classes.
 func Classes() []Class {
-	return []Class{ClassCapabilityBoundary, ClassNoOnlineSafetyProblem, ClassByDesign, ClassEnvironmental, ClassInvariantViolation}
+	return []Class{ClassCapabilityBoundary, ClassNoOnlineSafetyProblem, ClassByDesign, ClassEnvironmental, ClassInvariantViolation, ClassProjectRule}
 }
 
 // ParseClass validates a refusal class token.
@@ -322,6 +334,12 @@ func Environmental(reason Reason) Refusal {
 // have produced.
 func InvariantViolation(reason Reason) Refusal {
 	return Refusal{class: ClassInvariantViolation, reason: reason}
+}
+
+// ProjectRule classifies a refusal of work pg-sprite would run, made by a
+// rule the caller turned on for its project.
+func ProjectRule(reason Reason) Refusal {
+	return Refusal{class: ClassProjectRule, reason: reason}
 }
 
 // Class returns the refusal's validated class.
