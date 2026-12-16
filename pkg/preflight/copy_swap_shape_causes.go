@@ -48,6 +48,7 @@ func refuseCopySwapShape(f copySwapShapeFacts) []CopySwapShapeCause {
 		refusePublications,
 		refuseSubscriptions,
 		refuseDependents,
+		refuseReplicaIdentityIndex,
 		refuseReplicaIdentity,
 	} {
 		if cause, refused := decide(f); refused {
@@ -58,23 +59,26 @@ func refuseCopySwapShape(f copySwapShapeFacts) []CopySwapShapeCause {
 }
 
 func refuseUnlogged(f copySwapShapeFacts) (CopySwapShapeCause, bool) {
-	if f.relpersistence != "u" {
+	subject, n := subjects(f.relpersistence == "u", f.unloggedPartitions)
+	if n == 0 {
 		return CopySwapShapeCause{}, false
 	}
 	return CopySwapShapeCause{
 		Cause:    CopySwapCauseUnlogged,
-		Detail:   "the table is UNLOGGED; the copy-and-swap shadow must be permanent",
+		Detail:   fmt.Sprintf("%s %s UNLOGGED; the copy-and-swap shadow must be permanent", subject, pick(n, "is", "are")),
 		NextStep: "copy-and-swap doesn't carry an UNLOGGED table yet; " + anotherWay,
 	}, true
 }
 
 func refuseForceRLS(f copySwapShapeFacts) (CopySwapShapeCause, bool) {
-	if !f.forceRLS {
+	subject, n := subjects(f.forceRLS, f.forceRLSPartitions)
+	if n == 0 {
 		return CopySwapShapeCause{}, false
 	}
 	return CopySwapShapeCause{
-		Cause:  CopySwapCauseForceRLS,
-		Detail: "the table has FORCE ROW LEVEL SECURITY; the owner-run copier would be subject to its policies",
+		Cause: CopySwapCauseForceRLS,
+		Detail: fmt.Sprintf("%s %s FORCE ROW LEVEL SECURITY; the owner-run copier would be subject to %s policies",
+			subject, pick(n, "has", "have"), pick(n, "its", "their")),
 		NextStep: "copy-and-swap doesn't copy a table with FORCE ROW LEVEL SECURITY yet; " + anotherWay +
 			", and keep FORCE ROW LEVEL SECURITY on, since without it the table's owner bypasses its policies",
 	}, true
@@ -173,31 +177,68 @@ func refusePrimaryKey(f copySwapShapeFacts) (CopySwapShapeCause, bool) {
 	return CopySwapShapeCause{}, false
 }
 
-// refuseReplicaIdentity reads pg_class.relreplident: d = DEFAULT (the
-// primary key), f = FULL, n = NOTHING, i = a named index. NOTHING logs no
-// old key at all, so DEFAULT only adds the key to what UPDATE and DELETE
-// write; an index identity is what other decoders of the table receive as
-// the old row's key, so changing it is safe only when none relies on it.
+// refuseReplicaIdentity and refuseReplicaIdentityIndex read
+// pg_class.relreplident of the table and of a tree root's leaves: d =
+// DEFAULT (the primary key), f = FULL, n = NOTHING, i = a named index.
+// NOTHING logs no old key at all, so DEFAULT only adds the key to what
+// UPDATE and DELETE write; an index identity is what other decoders of the
+// table receive as the old row's key, so changing it is safe only when none
+// relies on it. A tree's leaves can carry both, so each is a decider of its
+// own; a table alone carries one.
 func refuseReplicaIdentity(f copySwapShapeFacts) (CopySwapShapeCause, bool) {
-	switch f.replicaIdentity {
-	case "d", "f":
+	subject, n := subjects(f.replicaIdentity == "n", f.partitionsIdentityNothing)
+	if n == 0 {
 		return CopySwapShapeCause{}, false
-	case "n":
-		return CopySwapShapeCause{
-			Cause:  CopySwapCauseReplicaIdentity,
-			Detail: "replica identity is NOTHING; DEFAULT or FULL is required",
-			NextStep: "run ALTER TABLE ... REPLICA IDENTITY DEFAULT with a short lock_timeout: " +
-				"it changes only the catalog, under a brief ACCESS EXCLUSIVE lock",
-		}, true
-	default:
-		return CopySwapShapeCause{
-			Cause:  CopySwapCauseReplicaIdentityIndex,
-			Detail: fmt.Sprintf("replica identity is index %s; DEFAULT or FULL is required", f.replicaIdentityIndex),
-			NextStep: fmt.Sprintf("copy-and-swap doesn't decode a table whose replica identity is an index yet, and index %s is this table's; "+
-				"switch it to REPLICA IDENTITY DEFAULT only if no logical replication consumer of the table relies on the keys that index gives its changes, "+
-				"otherwise %s", f.replicaIdentityIndex, anotherWay),
-		}, true
 	}
+	detail := "replica identity is NOTHING; DEFAULT or FULL is required"
+	if len(f.partitionsIdentityNothing) > 0 {
+		detail = "replica identity is NOTHING on " + subject + "; DEFAULT or FULL is required"
+	}
+	return CopySwapShapeCause{
+		Cause:  CopySwapCauseReplicaIdentity,
+		Detail: detail,
+		NextStep: "run ALTER TABLE ... REPLICA IDENTITY DEFAULT with a short lock_timeout: " +
+			"it changes only the catalog, under a brief ACCESS EXCLUSIVE lock",
+	}, true
+}
+
+func refuseReplicaIdentityIndex(f copySwapShapeFacts) (CopySwapShapeCause, bool) {
+	var indexes []string
+	if f.replicaIdentity == "i" {
+		indexes = append(indexes, f.replicaIdentityIndex)
+	}
+	indexes = append(indexes, f.partitionsIdentityIndexes...)
+	n := len(indexes)
+	if n == 0 {
+		return CopySwapShapeCause{}, false
+	}
+	return CopySwapShapeCause{
+		Cause: CopySwapCauseReplicaIdentityIndex,
+		Detail: fmt.Sprintf("%s %s; DEFAULT or FULL is required",
+			pick(n, "replica identity is index", "replica identities are indexes"), nameList(indexes)),
+		NextStep: fmt.Sprintf("copy-and-swap doesn't decode a table whose replica identity is an index yet, and %s%s %s this table's; "+
+			"switch %s to REPLICA IDENTITY DEFAULT only if no logical replication consumer of the table relies on the keys %s its changes, "+
+			"otherwise %s", pick(n, "index ", "indexes "), nameList(indexes), pick(n, "is", "are"), pick(n, "it", "them"),
+			pick(n, "that index gives", "those indexes give"), anotherWay),
+	}, true
+}
+
+// subjects names what a whole-table setting is found on, "the table" and
+// the partitions it lists, and counts them: "partition public.a",
+// "the table and partitions public.a and public.b".
+func subjects(table bool, partitions []string) (string, int) {
+	var parts []string
+	if table {
+		parts = append(parts, "the table")
+	}
+	if len(partitions) > 0 {
+		parts = append(parts, pick(len(partitions), "partition ", "partitions ")+nameList(partitions))
+	}
+	n := len(partitions)
+	if table {
+		n++
+	}
+	return strings.Join(parts, " and "), n
 }
 
 func refuseForeignKeys(f copySwapShapeFacts) (CopySwapShapeCause, bool) {

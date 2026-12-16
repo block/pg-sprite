@@ -267,7 +267,15 @@ type copySwapShapeFacts struct {
 	// than its own.
 	foreignPartitions     []string
 	otherSchemaPartitions []string
-	replicaIdentity       string
+	// partitionsIdentityNothing, partitionsIdentityIndexes,
+	// unloggedPartitions, and forceRLSPartitions are a tree root's leaves
+	// whose own settings fail the checks the root's settings get (see
+	// copySwapPartitionFacts); empty for every other table.
+	partitionsIdentityNothing []string
+	partitionsIdentityIndexes []string
+	unloggedPartitions        []string
+	forceRLSPartitions        []string
+	replicaIdentity           string
 	// replicaIdentityIndex names the index a replica identity of USING
 	// INDEX selects, and is empty for every other identity.
 	replicaIdentityIndex string
@@ -391,7 +399,11 @@ func RecheckCopySwapShape(ctx context.Context, tx pgx.Tx, target CopySwapTarget)
 // without one reports zero key columns. Objects the refusal names are read
 // by name: the replica identity index, each foreign key with the table at
 // its other end, each trigger and rule, each dependent view, and each
-// subscription. Internal triggers (the ones a
+// subscription. A foreign key referencing the table is named once: the
+// clones a partitioned referencing table gives each of its partitions
+// (conparentid set) are its own, not keys of their own. A tree root's
+// partitions are read in a statement of their own and folded in (see
+// gatherCopySwapPartitionFacts). Internal triggers (the ones a
 // foreign key installs) are excluded from the trigger names because the
 // foreign-key cause already accounts for them, and so is a trigger whose
 // function lives in EngineSchema: that is the engine's own, installed for a
@@ -469,6 +481,7 @@ func gatherCopySwapShapeFacts(ctx context.Context, db rowQuerier, schema, table 
 		                  JOIN pg_catalog.pg_class r ON r.oid OPERATOR(pg_catalog.=) k.conrelid
 		                  JOIN pg_catalog.pg_namespace rn ON rn.oid OPERATOR(pg_catalog.=) r.relnamespace
 		                 WHERE k.confrelid OPERATOR(pg_catalog.=) c.oid AND k.contype OPERATOR(pg_catalog.=) 'f'
+		                   AND k.conparentid OPERATOR(pg_catalog.=) 0
 		                   AND k.conrelid OPERATOR(pg_catalog.<>) c.oid) fk),
 		       (SELECT COALESCE(pg_catalog.array_agg(t.tgname::pg_catalog.text ORDER BY t.tgname), '{}')
 		          FROM pg_catalog.pg_trigger t
@@ -556,6 +569,13 @@ func gatherCopySwapShapeFacts(ctx context.Context, db rowQuerier, schema, table 
 		return copySwapShapeFacts{}, fmt.Errorf("gather copy-and-swap shape facts for %s: %w", qualifiedName(schema, table), err)
 	}
 	f.publications = publicationsOtherThanEngine(publications, CopySwapDecodingName(f.database, f.schema, table))
+	if f.isTreeRoot() {
+		partitions, err := gatherCopySwapPartitionFacts(ctx, db, f.oid)
+		if err != nil {
+			return copySwapShapeFacts{}, fmt.Errorf("gather copy-and-swap shape facts for %s: %w", qualifiedName(schema, table), err)
+		}
+		f.addPartitionFacts(partitions)
+	}
 	return f, nil
 }
 

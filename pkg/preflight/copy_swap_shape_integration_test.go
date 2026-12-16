@@ -468,6 +468,102 @@ func TestCheckCopySwapShapeNamesTheTreeCausesFromTheRoot(t *testing.T) {
 	assert.Contains(t, shapeErr.Error(), string(preflight.CopySwapCausePartitionForeign))
 }
 
+// A tree root is refused for what is defined on its partitions themselves,
+// at any depth, each object named with the partition it is on: a trigger, a
+// rule, a foreign key in either direction, a view, a publication, and a
+// leaf's replica identity and forced row security. What PostgreSQL clones
+// onto every partition from the root is named once, as the root's: the
+// row trigger, the outgoing foreign key, and the clones of an incoming
+// one, which are neither foreign keys of their own nor generic dependents.
+func TestCheckCopySwapShapeNamesWhatIsOnTheTreesPartitions(t *testing.T) {
+	f := newCopySwapShapeFixture(t)
+	publication := f.schema + "_leaf_pub"
+	f.exec(t, `
+		CREATE TABLE %s.ref (
+			id bigint PRIMARY KEY
+		)`)
+	f.exec(t, `
+		CREATE TABLE %s.ev (
+			id bigint PRIMARY KEY,
+			r bigint REFERENCES %[1]s.ref (id),
+			body text
+		) PARTITION BY RANGE (id)`)
+	f.exec(t, `CREATE TABLE %s.ev_a PARTITION OF %[1]s.ev FOR VALUES FROM (0) TO (100)`)
+	f.exec(t, `
+		CREATE TABLE %s.ev_b PARTITION OF %[1]s.ev
+			FOR VALUES FROM (100) TO (200)
+			PARTITION BY RANGE (id)`)
+	f.exec(t, `CREATE TABLE %s.ev_b1 PARTITION OF %[1]s.ev_b FOR VALUES FROM (100) TO (150)`)
+	f.exec(t, `
+		CREATE FUNCTION %s.touch() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN
+			RETURN NEW;
+		END $$`)
+	f.exec(t, `CREATE TRIGGER parent_trg BEFORE INSERT ON %s.ev FOR EACH ROW EXECUTE FUNCTION %[1]s.touch()`)
+	f.exec(t, `CREATE TRIGGER leaf_trg BEFORE INSERT ON %s.ev_a FOR EACH ROW EXECUTE FUNCTION %[1]s.touch()`)
+	f.exec(t, `CREATE RULE leaf_rule AS ON DELETE TO %s.ev_b1 DO INSTEAD NOTHING`)
+	f.exec(t, `ALTER TABLE %s.ev_b1 ADD CONSTRAINT leaf_fk FOREIGN KEY (r) REFERENCES %[1]s.ref (id)`)
+	f.exec(t, `
+		CREATE TABLE %s.child (
+			id bigint PRIMARY KEY,
+			ev_id bigint REFERENCES %[1]s.ev (id)
+		)`)
+	f.exec(t, `
+		CREATE TABLE %s.direct (
+			id bigint PRIMARY KEY,
+			ev_a_id bigint CONSTRAINT direct_fk REFERENCES %[1]s.ev_a (id)
+		)`)
+	f.exec(t, `CREATE VIEW %s.v_leaf AS SELECT id FROM %[1]s.ev_a`)
+	f.exec(t, `ALTER TABLE %s.ev_a REPLICA IDENTITY NOTHING`)
+	f.exec(t, `ALTER TABLE %s.ev_a FORCE ROW LEVEL SECURITY`)
+	f.exec(t, `CREATE PUBLICATION `+publication+` FOR TABLE %s.ev_a`)
+	t.Cleanup(func() {
+		_, err := f.pool.Exec(context.WithoutCancel(t.Context()), "DROP PUBLICATION IF EXISTS "+publication)
+		if err != nil {
+			t.Logf("drop publication %s: %v", publication, err)
+		}
+	})
+
+	_, err := f.check(t, "ev")
+	var shapeErr *preflight.UnsupportedCopySwapShapeError
+	require.ErrorAs(t, err, &shapeErr)
+	details := map[preflight.CopySwapRefusalCause]string{}
+	var causes []preflight.CopySwapRefusalCause
+	for _, c := range shapeErr.Causes {
+		causes = append(causes, c.Cause)
+		details[c.Cause] = c.Detail
+	}
+	s := f.schema
+	assert.Equal(t, []preflight.CopySwapRefusalCause{
+		preflight.CopySwapCauseForceRLS,
+		preflight.CopySwapCausePartitioned,
+		preflight.CopySwapCauseForeignKeys,
+		preflight.CopySwapCauseTriggers,
+		preflight.CopySwapCauseDependentViews,
+		preflight.CopySwapCausePublicationMember,
+		preflight.CopySwapCauseReplicaIdentity,
+	}, causes, "no generic dependent: the clones, the view, and the rule are each named by their own cause")
+	assert.Equal(t, "partition "+s+".ev_a has FORCE ROW LEVEL SECURITY; the owner-run copier would be subject to its policies",
+		details[preflight.CopySwapCauseForceRLS])
+	assert.Equal(t, "2 foreign keys reference the table: child_ev_id_fkey on "+s+".child, direct_fk on "+s+".direct into partition "+s+".ev_a; "+
+		"2 foreign keys leave it: ev_r_fkey to "+s+".ref, leaf_fk on partition "+s+".ev_b1 to "+s+".ref",
+		details[preflight.CopySwapCauseForeignKeys])
+	assert.Equal(t, "the table has 2 user triggers (parent_trg, leaf_trg on partition "+s+".ev_a) and 1 rule (leaf_rule on partition "+s+".ev_b1)",
+		details[preflight.CopySwapCauseTriggers])
+	assert.Equal(t, "view "+s+".v_leaf over partition "+s+".ev_a selects from the table", details[preflight.CopySwapCauseDependentViews])
+	assert.Equal(t, "1 publication other than the engine's own publishes the table: "+publication+" for partition "+s+".ev_a",
+		details[preflight.CopySwapCausePublicationMember])
+	assert.Equal(t, "replica identity is NOTHING on partition "+s+".ev_a; DEFAULT or FULL is required",
+		details[preflight.CopySwapCauseReplicaIdentity])
+
+	// The plain table the tree references names each referencing key once:
+	// the root's and the one defined on a partition, not the root's clones.
+	_, err = f.check(t, "ref")
+	require.ErrorAs(t, err, &shapeErr)
+	require.Len(t, shapeErr.Causes, 1)
+	assert.Equal(t, "2 foreign keys reference the table: ev_r_fkey on "+s+".ev, leaf_fk on "+s+".ev_b1", shapeErr.Causes[0].Detail)
+}
+
 // A foreign key from a table to itself is one foreign key: it is named once,
 // as one that leaves the table, and counted in the singular.
 func TestCheckCopySwapShapeNamesASelfReferencingForeignKeyOnce(t *testing.T) {
