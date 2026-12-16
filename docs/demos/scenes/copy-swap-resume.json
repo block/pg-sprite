@@ -1,0 +1,38 @@
+{
+  "title": "Copy-and-swap survives a killed process",
+  "subtitle": "pg-sprite · PostgreSQL · preview route · disposable demo database",
+  "badge": "preview · 2,000,000-row orders table",
+  "database": "pgsprite_demo",
+  "setup": [
+    "psql -d postgres -q -v ON_ERROR_STOP=1 -c \"SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE database = 'pgsprite_demo'\" -c 'DROP DATABASE IF EXISTS pgsprite_demo WITH (FORCE)' -c 'CREATE DATABASE pgsprite_demo' > /dev/null",
+    "psql -q -v ON_ERROR_STOP=1 -c 'CREATE TABLE orders (id bigint PRIMARY KEY, user_id int NOT NULL, note text)' -c \"INSERT INTO orders SELECT g, g % 50000, 'order ' || g FROM generate_series(1, 2000000) g\" > /dev/null"
+  ],
+  "steps": [
+    {
+      "label": "Start",
+      "caption": "Start a column retype on the preview route; SIGKILL it mid-copy.",
+      "command": "pg-sprite migrate --copy-and-swap --free-disk 2GiB --alter 'ALTER TABLE orders ALTER COLUMN user_id TYPE bigint' & until ! kill -0 $! || pg-sprite status | grep -q 'in phase copying'; do sleep 0.2; done; kill -KILL $!; wait $! 2>/dev/null; echo \"exit code: $?\""
+    },
+    {
+      "label": "Status",
+      "caption": "A second later, status shows the stopped run, its slot, and how to resume.",
+      "command": "sleep 1; pg-sprite status",
+      "expect": "stopped in phase"
+    },
+    {
+      "label": "Resume",
+      "caption": "The same command resumes from the checkpoint and verifies every row.",
+      "command": "pg-sprite migrate --copy-and-swap --free-disk 2GiB --alter 'ALTER TABLE orders ALTER COLUMN user_id TYPE bigint'"
+    },
+    {
+      "label": "Verify",
+      "caption": "The catalog shows user_id as bigint.",
+      "command": "psql -c '\\d orders'"
+    },
+    {
+      "label": "Reap",
+      "caption": "Nothing is left behind: no orphan slot to drop.",
+      "command": "pg-sprite reap --dry-run"
+    }
+  ]
+}

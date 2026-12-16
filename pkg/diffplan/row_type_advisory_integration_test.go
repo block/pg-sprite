@@ -15,6 +15,7 @@ import (
 	"github.com/block/pg-sprite/pkg/diffplan"
 	"github.com/block/pg-sprite/pkg/plan"
 	"github.com/block/pg-sprite/pkg/planner"
+	"github.com/block/pg-sprite/pkg/router"
 	"github.com/block/pg-sprite/pkg/schemadiff"
 )
 
@@ -127,7 +128,7 @@ CREATE TABLE events (
 	require.Len(t, report.Statements, 1)
 	assert.Equal(t, schemadiff.ChangeAddColumn, report.Statements[0].Kind)
 	assert.Equal(t, planner.RouteNative, report.Statements[0].Route)
-	assert.Equal(t, []schemadiff.Advisory{{Kind: schemadiff.AdvisoryRowTypeChange, Column: "note"}}, report.Advisories)
+	assert.Equal(t, []schemadiff.Advisory{{Kind: schemadiff.AdvisoryRowTypeChange, Column: "note", Change: schemadiff.ColumnAdded}}, report.Advisories)
 	assert.Equal(t, plan.Fingerprint(report.Statements), report.Fingerprint, "an advisory is not part of the plan's identity")
 }
 
@@ -148,7 +149,7 @@ CREATE TABLE events (
 `)
 	require.Len(t, report.Statements, 1)
 	assert.Equal(t, schemadiff.ChangeDropColumn, report.Statements[0].Kind)
-	assert.Equal(t, []schemadiff.Advisory{{Kind: schemadiff.AdvisoryRowTypeChange, Column: "legacy"}}, report.Advisories)
+	assert.Equal(t, []schemadiff.Advisory{{Kind: schemadiff.AdvisoryRowTypeChange, Column: "legacy", Change: schemadiff.ColumnDropped}}, report.Advisories)
 }
 
 // Widening a varchar retypes the column in place, without a rewrite, but
@@ -168,7 +169,65 @@ CREATE TABLE events (
 	require.Len(t, report.Statements, 1)
 	assert.Equal(t, schemadiff.ChangeAlterType, report.Statements[0].Kind)
 	assert.Equal(t, planner.RouteNative, report.Statements[0].Route)
-	assert.Equal(t, []schemadiff.Advisory{{Kind: schemadiff.AdvisoryRowTypeChange, Column: "name"}}, report.Advisories)
+	assert.Equal(t, []schemadiff.Advisory{{Kind: schemadiff.AdvisoryRowTypeChange, Column: "name", Change: schemadiff.ColumnRetyped}}, report.Advisories)
+}
+
+// A drop the plan refuses, because a view reads the column, leaves the
+// table as it is, so the plan names no column whose row type it changes.
+func TestPlanRefusedDropColumnReportsNoRowTypeChange(t *testing.T) {
+	report := planEvents(t, `
+CREATE TABLE %[1]s.events (
+    id     bigint PRIMARY KEY,
+    name   text,
+    legacy text
+);
+CREATE VIEW %[1]s.events_v AS SELECT id, legacy FROM %[1]s.events;
+`, `
+CREATE TABLE events (
+    id   bigint PRIMARY KEY,
+    name text
+);
+`)
+	require.Len(t, report.Statements, 1)
+	assert.Equal(t, schemadiff.ChangeDropColumn, report.Statements[0].Kind)
+	assert.Equal(t, router.DispositionRefuse, report.Statements[0].Disposition, "a view reads the column")
+	assert.Empty(t, report.Advisories, "the refused drop leaves the row type alone")
+}
+
+// A plan on a table with an unfinished build that also adds and drops a
+// column reports the invalid index first, then one row-type-change per
+// column in plan order: the add, then the drop, which goes last.
+func TestPlanReportsTheInvalidIndexBeforeTheColumnChanges(t *testing.T) {
+	url := testutil.StartPostgres(t)
+	pool, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: url})
+	require.NoError(t, err)
+	t.Cleanup(pool.Close)
+	schema := testutil.NewSchema(t, pool)
+	seedAbandonedUniqueBuild(t, pool, schema)
+	_, err = pool.Exec(t.Context(), fmt.Sprintf("ALTER TABLE %s.events ADD COLUMN legacy text", schema))
+	require.NoError(t, err)
+
+	report, err := diffplan.Plan(t.Context(), pool, diffplan.Request{
+		Schema: schema,
+		Desired: parseDesired(t, `
+CREATE TABLE events (
+    id   bigint PRIMARY KEY,
+    name text NOT NULL,
+    note text
+);
+`),
+	})
+	require.NoError(t, err)
+	kinds := make([]schemadiff.ChangeKind, len(report.Statements))
+	for i, st := range report.Statements {
+		kinds[i] = st.Kind
+	}
+	assert.Equal(t, []schemadiff.ChangeKind{schemadiff.ChangeAddColumn, schemadiff.ChangeDropColumn}, kinds)
+	assert.Equal(t, []schemadiff.Advisory{
+		{Kind: schemadiff.AdvisoryInvalidIndexUndeclared, Index: "events_name_key"},
+		{Kind: schemadiff.AdvisoryRowTypeChange, Column: "note", Change: schemadiff.ColumnAdded},
+		{Kind: schemadiff.AdvisoryRowTypeChange, Column: "legacy", Change: schemadiff.ColumnDropped},
+	}, report.Advisories)
 }
 
 // An integer to bigint retype rewrites the table, so it routes to
@@ -190,7 +249,7 @@ CREATE TABLE events (
 	require.Len(t, report.Statements, 1)
 	assert.Equal(t, schemadiff.ChangeAlterType, report.Statements[0].Kind)
 	assert.Equal(t, planner.RouteCopyAndSwap, report.Statements[0].Route)
-	assert.Equal(t, []schemadiff.Advisory{{Kind: schemadiff.AdvisoryRowTypeChange, Column: "amount"}}, report.Advisories)
+	assert.Equal(t, []schemadiff.Advisory{{Kind: schemadiff.AdvisoryRowTypeChange, Column: "amount", Change: schemadiff.ColumnRetyped}}, report.Advisories)
 }
 
 // An index and a constraint keep every column and its type, so no prepared

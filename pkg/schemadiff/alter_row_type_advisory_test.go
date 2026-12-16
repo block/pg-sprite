@@ -20,33 +20,34 @@ func alterAdvisories(t *testing.T, sql string) []Advisory {
 
 // An added column changes the row type a SELECT * returns.
 func TestAlterRowTypeAdvisoriesAddColumn(t *testing.T) {
-	assert.Equal(t, []Advisory{{Kind: AdvisoryRowTypeChange, Column: "note"}},
+	assert.Equal(t, []Advisory{{Kind: AdvisoryRowTypeChange, Column: "note", Change: ColumnAdded}},
 		alterAdvisories(t, `ALTER TABLE orders ADD COLUMN note text`))
 }
 
 // A dropped column leaves every result that included it.
 func TestAlterRowTypeAdvisoriesDropColumn(t *testing.T) {
-	assert.Equal(t, []Advisory{{Kind: AdvisoryRowTypeChange, Column: "note"}},
+	assert.Equal(t, []Advisory{{Kind: AdvisoryRowTypeChange, Column: "note", Change: ColumnDropped}},
 		alterAdvisories(t, `ALTER TABLE orders DROP COLUMN note`))
 }
 
 // A retype changes the column's field type, whether it relabels in place or
 // rewrites through copy-and-swap: the statement alone decides the advisory.
 func TestAlterRowTypeAdvisoriesAlterColumnType(t *testing.T) {
-	assert.Equal(t, []Advisory{{Kind: AdvisoryRowTypeChange, Column: "name"}},
+	assert.Equal(t, []Advisory{{Kind: AdvisoryRowTypeChange, Column: "name", Change: ColumnRetyped}},
 		alterAdvisories(t, `ALTER TABLE orders ALTER COLUMN name TYPE varchar(100)`))
-	assert.Equal(t, []Advisory{{Kind: AdvisoryRowTypeChange, Column: "user_id"}},
+	assert.Equal(t, []Advisory{{Kind: AdvisoryRowTypeChange, Column: "user_id", Change: ColumnRetyped}},
 		alterAdvisories(t, `ALTER TABLE orders ALTER COLUMN user_id TYPE bigint`))
 }
 
-// A statement with several operations reports each column it adds, drops,
-// or retypes once, in statement order, and nothing for its other
-// operations; a column two operations name is reported once.
+// A statement with several operations reports each operation that adds,
+// drops, or retypes a column, in statement order, and nothing for its other
+// operations, such as the SET DEFAULT and SET NOT NULL on columns it also
+// adds or retypes.
 func TestAlterRowTypeAdvisoriesMultipleOperations(t *testing.T) {
 	assert.Equal(t, []Advisory{
-		{Kind: AdvisoryRowTypeChange, Column: "legacy"},
-		{Kind: AdvisoryRowTypeChange, Column: "note"},
-		{Kind: AdvisoryRowTypeChange, Column: "qty"},
+		{Kind: AdvisoryRowTypeChange, Column: "legacy", Change: ColumnDropped},
+		{Kind: AdvisoryRowTypeChange, Column: "note", Change: ColumnAdded},
+		{Kind: AdvisoryRowTypeChange, Column: "qty", Change: ColumnRetyped},
 	}, alterAdvisories(t, `ALTER TABLE orders
     DROP COLUMN legacy,
     ADD COLUMN note text,
@@ -56,10 +57,14 @@ func TestAlterRowTypeAdvisoriesMultipleOperations(t *testing.T) {
     ADD CONSTRAINT orders_qty_check CHECK (qty > 0)`))
 }
 
-// Dropping a column and adding one back under its name changes the row
-// type once for that column, so it is reported once.
-func TestAlterRowTypeAdvisoriesDropAndAddSameColumnReportsItOnce(t *testing.T) {
-	assert.Equal(t, []Advisory{{Kind: AdvisoryRowTypeChange, Column: "note"}},
+// Dropping a column and adding one back under its name reports both
+// changes, in order: the column leaves the row type and comes back with
+// the new type.
+func TestAlterRowTypeAdvisoriesDropAndAddSameColumnReportsBoth(t *testing.T) {
+	assert.Equal(t, []Advisory{
+		{Kind: AdvisoryRowTypeChange, Column: "note", Change: ColumnDropped},
+		{Kind: AdvisoryRowTypeChange, Column: "note", Change: ColumnAdded},
+	},
 		alterAdvisories(t, `ALTER TABLE orders
     DROP COLUMN note,
     ADD COLUMN note varchar(40)`))

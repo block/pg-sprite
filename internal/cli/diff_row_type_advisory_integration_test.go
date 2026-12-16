@@ -25,7 +25,7 @@ func TestDiffAndDesiredDryRunReportRowTypeChangeForAnAddedColumn(t *testing.T) {
     owner_id int NOT NULL,
     note     text
 );`
-	want := []schemadiff.Advisory{{Kind: schemadiff.AdvisoryRowTypeChange, Column: "note"}}
+	want := []schemadiff.Advisory{{Kind: schemadiff.AdvisoryRowTypeChange, Column: "note", Change: schemadiff.ColumnAdded}}
 
 	diff := newDiffCmd(t, url, schema, desired)
 	diff.JSON = true

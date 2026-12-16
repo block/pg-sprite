@@ -64,7 +64,7 @@ Aurora-only. Why that combination is the product is [vision.md](vision.md); star
 | [invalid-index-recovery.md](invalid-index-recovery.md) | The **operator runbook** for the native path's invalid-index outcomes — an invalid index the executor found or left. How the typed states are told apart, which ones `RebuildAbandonedIndex` recovers on its own (and the lock-and-identity proof that makes its drop safe), when the entry may be another actor's healthy in-flight build, and what to check when the executor could prove nothing. |
 | [testing.md](testing.md) | The **test-suite guide** — how to run the suite (unit, per-major, all supported majors, compose database), current coverage, the remaining executor-phase test obligations, and the vanilla-PostgreSQL-matrix vs real-Aurora validation boundary. |
 | [schemabot-integration.md](schemabot-integration.md) | The **single home for orchestrator integration** — how SchemaBot (the reference orchestrator) drives the engine: the pluggable-engine overview, the verb mappings, the concrete adapter contract, and the design constraints (OC-* invariants) the integration imposes on the core. |
-| [demos/README.md](demos/README.md) | The **terminal demos** — the VHS tapes behind the README's animated GIFs, what each records, and how to re-render them. |
+| [demos/README.md](demos/README.md) | The **terminal demos** — the step-bar scenes behind the README's animated GIFs, what each shows, and how to re-record them. |
 
 ## The decided shape
 

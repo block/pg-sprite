@@ -351,7 +351,9 @@ func TestExecuteRowSecurityPreservesHelperResolution(t *testing.T) {
 	require.Len(t, actual.RowSecurity.Policies, 1)
 	assert.Equal(t, "(abs(owner_id) = "+helpers+".allowed_owner())", *actual.RowSecurity.Policies[0].Using)
 	// SQL in the committed report comes from PostgreSQL's canonical catalog form.
-	assert.Contains(t, report.Statements[3], "USING ((abs(owner_id) = "+helpers+".allowed_owner()))")
+	// RLS is already enabled, so the report drops and recreates readers alone.
+	require.Len(t, report.Statements, 2)
+	assert.Contains(t, report.Statements[1], "USING ((abs(owner_id) = "+helpers+".allowed_owner()))")
 	role := pgx.Identifier{schema + "_reader"}.Sanitize()
 	_, err = pool.Exec(t.Context(), fmt.Sprintf(`CREATE ROLE %s;
  GRANT USAGE ON SCHEMA %s, %s TO %s;
