@@ -53,8 +53,12 @@ then offers only `X25519MLKEM768` over TLS 1.3. The URL must verify the server
 (`sslmode=verify-full` or `verify-ca`, or `--ca-cert`), or the command is
 refused before it connects. The server must support the group: PostgreSQL 18
 or later with it in `ssl_groups`, built against a TLS library that implements
-it. A server that cannot negotiate it refuses the handshake, and the command
-fails with that server's TLS alert (`remote error: tls: handshake failure`).
+it. A server that cannot negotiate it refuses the handshake with a TLS alert
+(`remote error: tls: handshake failure`), and the command fails with an error
+that says post-quantum TLS was required, names `X25519MLKEM768` and
+`ssl_groups`, and carries that alert; a library caller matches it with
+`errors.Is(err, dbconn.ErrNoPQTLS)`. A certificate that does not verify fails
+as a certificate error, not as this one.
 Behind a connection pooler or proxy the requirement covers the hop to the
 pooler, not the hop from the pooler to PostgreSQL.
 
