@@ -27,7 +27,9 @@ func RowTypeAdvisories(changes []Change) []Advisory {
 // desired-state plan. A copy-and-swap retype and a statement the planner
 // runs as a safer sequence count the same, since the advisory is about the
 // change the statement makes, not how it runs. Every other operation
-// reports none.
+// reports none. It judges each operation by its kind alone; the dry run
+// passes only the operations planner.RowTypeOps finds change the live
+// table.
 func AlterRowTypeAdvisories(ops []statement.Op) []Advisory {
 	var advisories []Advisory
 	for _, op := range ops {

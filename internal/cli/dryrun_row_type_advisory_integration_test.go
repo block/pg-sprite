@@ -169,6 +169,36 @@ func TestMigrateDryRunDropAndAddSameColumnReportsBoth(t *testing.T) {
 	})
 }
 
+// A statement that leaves the live table as it is changes no row type, so
+// the plan carries no advisory: the server skips ADD COLUMN IF NOT EXISTS of
+// a column the table has and DROP COLUMN IF EXISTS of one it lacks, and a
+// retype to the column's own type changes nothing.
+func TestMigrateDryRunNoOpStatementsReportNoRowTypeChange(t *testing.T) {
+	url, schema := rowTypeOrdersFixture(t)
+	for _, sql := range []string{
+		fmt.Sprintf(`ALTER TABLE %s.orders ADD COLUMN IF NOT EXISTS name text`, schema),
+		fmt.Sprintf(`ALTER TABLE %s.orders DROP COLUMN IF EXISTS nonexistent`, schema),
+		fmt.Sprintf(`ALTER TABLE %s.orders ALTER COLUMN name TYPE varchar(50)`, schema),
+	} {
+		t.Run(sql, func(t *testing.T) {
+			cmd := newMigrateCmd(url, sql)
+			cmd.AllowDestructive = schema + ".orders"
+			assert.Empty(t, dryRunPlanOf(t, cmd).Advisories)
+		})
+	}
+}
+
+// A table that does not exist has no prepared statements to break, and the
+// plan is refused, so it carries no advisory for the column it would add.
+func TestMigrateDryRunMissingTableReportsNoRowTypeChange(t *testing.T) {
+	url, schema := rowTypeOrdersFixture(t)
+	cmd := newMigrateCmd(url, fmt.Sprintf(`ALTER TABLE %s.nope ADD COLUMN note text`, schema))
+	report := dryRunPlanOf(t, cmd)
+	require.NotNil(t, report.TableExists)
+	assert.False(t, *report.TableExists)
+	assert.Empty(t, report.Advisories)
+}
+
 // An index and a constraint keep every column and its type, so the plan
 // carries no advisory.
 func TestMigrateDryRunIndexAndConstraintReportNoRowTypeChange(t *testing.T) {

@@ -509,7 +509,10 @@ the JSON report carries it in `advisories` with the column and `change`
 (`add`, `drop`, or `retype`)
 ([plan-report.md](plan-report.md#advisory-kinds-advisorieskind)).
 An alter dry run warns once per operation that names the column, so a
-statement that drops and re-adds a column gets both warnings. A desired-state
+statement that drops and re-adds a column gets both warnings, and does not
+warn about an operation that leaves the live table as it is: an
+`ADD COLUMN IF NOT EXISTS` of a column the table has, a `DROP COLUMN IF EXISTS`
+of one it lacks, or a retype to the column's own type. A desired-state
 plan does not warn about a change it refuses, since that change runs nothing.
 The warning changes neither the plan, its fingerprint, nor the exit code. A
 run without `--dry-run` does not repeat it: its verdict reports what ran.
