@@ -159,6 +159,30 @@ func TestRetypePartitionedColumnRefusesALeafIndexWithItsOwnStorageParameters(t *
 	})
 }
 
+// A second partitioned index on code, created ON ONLY and never filled, is
+// invalid, so the retype cannot carry it across. It sorts after
+// events_code_day_key, and the retype checks every index before it builds
+// the first copy, so it refuses with the shape code having built no copy
+// of events_code_day_key either.
+func TestRetypePartitionedColumnRefusesAnInvalidPartitionedIndexBeforeAnyCopy(t *testing.T) {
+	withAttachProofServer(t, func(t *testing.T, newFixture func(t *testing.T) attachProofFixture) {
+		f := newFixture(t)
+		f.exec(t, eventsRetypeTree)
+		f.exec(t, `CREATE INDEX events_code_only ON ONLY %[1]s.events (code)`)
+
+		_, err := f.retype(t, `ALTER TABLE %[1]s.events ALTER COLUMN code TYPE varchar(20)`)
+
+		require.ErrorIs(t, err, errRetypeIndexShape)
+		assert.Equal(t, CodePartitionedRetypeIndexShape, OutcomeCode(err))
+		assert.Equal(t, "character varying(10)", f.columnTypeOf(t, "events", "code"))
+		for _, leaf := range []string{"events_2026", "events_2027_eu", "events_2027_rest"} {
+			for name := range f.retypeIndexes(t, leaf) {
+				assert.False(t, strings.HasPrefix(name, retypeCopyNamePrefix), "no copy was built on %s", leaf)
+			}
+		}
+	})
+}
+
 // Shortening the varchar rewrites the table, which rebuilds the copies
 // under the swap's lock. The caller routes only a relabel here, so the swap
 // treats a rebuilt copy as a broken invariant and rolls back: the column
@@ -268,6 +292,7 @@ func TestRetypeSwapRefusesACopyThatIsGone(t *testing.T) {
 		err = f.swapAttempt(t, f.pool, root.oid, copies)
 
 		require.ErrorIs(t, err, errRetypeTreeChanged)
+		assert.Equal(t, CodePartitionedRetypeTreeChanged, OutcomeCode(err))
 		assert.Equal(t, "character varying(10)", f.columnTypeOf(t, "events", "code"))
 		assert.Equal(t, root.oid, f.retypeIndexes(t, "events")["events_code_day_key"].oid, "the partitioned index was not dropped")
 
@@ -409,6 +434,7 @@ func TestRetypeSwapRefusesAPartitionTheCopiesDoNotCover(t *testing.T) {
 		err = executeBoundedAttemptAs(t.Context(), f.pool, st, retypeBudget, swap.searchPath, "", swap.before, swap.after)
 
 		require.ErrorIs(t, err, errRetypeTreeChanged)
+		assert.Equal(t, CodePartitionedRetypeTreeChanged, OutcomeCode(err))
 		assert.Equal(t, "character varying(10)", f.columnTypeOf(t, "events", "code"))
 		assert.Equal(t, root.oid, f.retypeIndexes(t, "events")["events_code_day_key"].oid, "the partitioned index was not dropped")
 
