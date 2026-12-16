@@ -32,9 +32,11 @@ import (
 func newMigrateCmd(url, alter string) *MigrateCmd {
 	return &MigrateCmd{
 		DBFlags: DBFlags{
-			URL:              url,
-			LockTimeout:      3 * time.Second,
-			StatementTimeout: 30 * time.Second,
+			URL: url,
+			SessionFlags: SessionFlags{
+				LockTimeout:      3 * time.Second,
+				StatementTimeout: 30 * time.Second,
+			},
 		},
 		Alter:             alter,
 		MaxTableSize:      1 << 30,

@@ -6,9 +6,11 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/block/pg-sprite/pkg/progress"
@@ -59,12 +61,13 @@ type retypeIndexCopy struct {
 }
 
 // retypeCopyName is the name of the copy of the partitioned index
-// parentIndex on the partition with the given OID: the prefix, a digest of
-// the partitioned index's name, and the partition's OID. It always fits the
-// identifier limit, and two partitioned indexes on one table copy to
-// different names on the same partition.
-func retypeCopyName(parentIndex string, partitionOID uint32) string {
-	digest := sha256.Sum256([]byte(parentIndex))
+// schema.parentIndex on the partition with the given OID: the prefix, a
+// digest of the partitioned index's quoted, schema-qualified name, and the
+// partition's OID. It always fits the identifier limit, and two partitioned
+// indexes over one partition copy to different names on it, also when they
+// share a name in two schemas.
+func retypeCopyName(schema, parentIndex string, partitionOID uint32) string {
+	digest := sha256.Sum256([]byte(pgx.Identifier{schema, parentIndex}.Sanitize()))
 	return retypeCopyNamePrefix + hex.EncodeToString(digest[:])[:retypeCopyDigestHexLen] +
 		"_p" + strconv.FormatUint(uint64(partitionOID), 10)
 }
@@ -86,9 +89,10 @@ type retypeIndexCopier struct {
 // attached to it, building each one concurrently under budget, and returns
 // them in tree order. A copy an earlier run built is found and kept. The
 // caller holds the partitioned table's lock, so the tree it lists is the
-// tree the retype changes. It refuses an index errRetypeIndexShape
-// describes, and a tree holding a foreign table or a partition whose detach
-// has not finished, before it builds anything. A stop after the first build
+// tree the retype changes. Before it builds anything, it refuses an index
+// errRetypeIndexShape describes, a tree holding a foreign table or a
+// partition whose detach has not finished, and a copy's name held on any
+// leaf by something that is not a copy. A stop after the first build
 // returns the copies finished so far.
 func buildRetypeIndexCopies(ctx context.Context, pool *pgxpool.Pool, schema, index string, b ConcurrentBudget, tracker *progress.Tracker) ([]retypeIndexCopy, error) {
 	c := retypeIndexCopier{tx: briefTx{pool: pool}, pool: pool, budget: b, tracker: tracker}
@@ -96,11 +100,16 @@ func buildRetypeIndexCopies(ctx context.Context, pool *pgxpool.Pool, schema, ind
 	if err != nil {
 		return nil, err
 	}
-	var copies []retypeIndexCopy
-	for _, node := range tree {
-		if node.subPartitioned() {
-			continue
+	leaves := slices.DeleteFunc(slices.Clone(tree), partitionNode.subPartitioned)
+	// Every leaf's name is judged before the first build, so a name taken
+	// on a late leaf does not leave the early leaves built for nothing.
+	for _, node := range leaves {
+		if _, _, err := c.findCopy(ctx, node, c.copyName(node)); err != nil {
+			return nil, err
 		}
+	}
+	var copies []retypeIndexCopy
+	for _, node := range leaves {
 		cp, err := c.copyLeaf(ctx, node)
 		if err != nil {
 			return copies, err
@@ -123,6 +132,9 @@ func (c *retypeIndexCopier) readParent(ctx context.Context, schema, index string
 			return fmt.Errorf("%w: there is no relation %s", errRetypeIndexShape, qualifiedName(schema, index))
 		}
 		if err := requireRetypeCopyable(parent); err != nil {
+			return err
+		}
+		if err := requireDefaultTablespace(ctx, q, parent); err != nil {
 			return err
 		}
 		key, err := parent.definitionKey()
@@ -149,12 +161,62 @@ func (c *retypeIndexCopier) readParent(ctx context.Context, schema, index string
 	return tree, nil
 }
 
+// retypeIndexTablespacesQuery reads the session's default_tablespace and
+// the database's default tablespace, and names each index in the
+// partitioned index's tree, itself and every index attached under it at any
+// depth, that is not in the database's default tablespace.
+const retypeIndexTablespacesQuery = `
+	WITH RECURSIVE tree(oid) AS (
+	    SELECT $1::pg_catalog.oid
+	    UNION ALL
+	    SELECT h.inhrelid
+	      FROM pg_catalog.pg_inherits h
+	      JOIN tree ON h.inhparent OPERATOR(pg_catalog.=) tree.oid
+	)
+	SELECT pg_catalog.current_setting('default_tablespace'),
+	       (SELECT t.spcname
+	          FROM pg_catalog.pg_database d
+	          JOIN pg_catalog.pg_tablespace t ON t.oid OPERATOR(pg_catalog.=) d.dattablespace
+	         WHERE d.datname OPERATOR(pg_catalog.=) pg_catalog.current_database()),
+	       COALESCE(pg_catalog.array_agg(c.oid::pg_catalog.regclass::pg_catalog.text ORDER BY c.oid)
+	                FILTER (WHERE c.reltablespace OPERATOR(pg_catalog.<>) 0), '{}')
+	  FROM tree
+	  JOIN pg_catalog.pg_class c ON c.oid OPERATOR(pg_catalog.=) tree.oid`
+
+// requireDefaultTablespace refuses a partitioned index that a copy would
+// move between tablespaces. The definition a copy is built from never names
+// a tablespace, so a copy lands in the session's default_tablespace, and
+// after the swap it stands where the attached index it replaces stood. That
+// is the same place only when the attached indexes are in the database's
+// default tablespace and default_tablespace is unset or names that
+// tablespace.
+func requireDefaultTablespace(ctx context.Context, q querier, parent relationFacts) error {
+	var (
+		sessionDefault, databaseDefault string
+		elsewhere                       []string
+	)
+	if err := q.QueryRow(ctx, retypeIndexTablespacesQuery, parent.oid).Scan(&sessionDefault, &databaseDefault, &elsewhere); err != nil {
+		return fmt.Errorf("read the tablespaces of the indexes under %s: %w", qualifiedName(parent.schema, parent.name), err)
+	}
+	if len(elsewhere) > 0 {
+		return fmt.Errorf("%w: %s are not in the database's default tablespace, and a copy would be built in another",
+			errRetypeIndexShape, strings.Join(elsewhere, ", "))
+	}
+	if sessionDefault != "" && sessionDefault != databaseDefault {
+		return fmt.Errorf("%w: default_tablespace is %q, so every copy of %s would be built there instead of where the index it replaces is",
+			errRetypeIndexShape, sessionDefault, qualifiedName(parent.schema, parent.name))
+	}
+	return nil
+}
+
 // requireRetypeCopyable refuses an index errRetypeIndexShape describes.
 func requireRetypeCopyable(r relationFacts) error {
 	name := qualifiedName(r.schema, r.name)
 	switch {
 	case !r.isPartitionedIndex():
 		return fmt.Errorf("%w: %s is %s", errRetypeIndexShape, name, describeRelation(r))
+	case r.isPartition:
+		return fmt.Errorf("%w: %s is attached to another partitioned index; copy the index of the partitioned table at the root", errRetypeIndexShape, name)
 	case !r.valid:
 		return fmt.Errorf("%w: %s is invalid, so a partition has no index attached under it", errRetypeIndexShape, name)
 	case r.backsConstraint:
@@ -164,11 +226,17 @@ func requireRetypeCopyable(r relationFacts) error {
 	}
 }
 
+// copyName is the name of the leaf partition's copy of the partitioned
+// index.
+func (c *retypeIndexCopier) copyName(node partitionNode) string {
+	return retypeCopyName(c.parent.schema, c.parent.name, node.oid)
+}
+
 // copyLeaf gives the leaf partition its copy: the one under the derived name
 // when an earlier run built it, or a new concurrent build, after any debris
 // of an earlier build is proven abandoned and dropped.
 func (c *retypeIndexCopier) copyLeaf(ctx context.Context, node partitionNode) (retypeIndexCopy, error) {
-	name := retypeCopyName(c.parent.name, node.oid)
+	name := c.copyName(node)
 	found, debris, err := c.findCopy(ctx, node, name)
 	if err != nil {
 		return retypeIndexCopy{}, err

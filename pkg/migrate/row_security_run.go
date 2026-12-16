@@ -69,7 +69,10 @@ var (
 // Options carrying one is rejected as [RunDesired] rejects it, and so are
 // RowSecurityRequest.ExpectedFingerprint and AllowDestructive, which bind a
 // table definition's plan. Of the rest of Options the change reads only
-// Connection, CreateOwner, and Budget.Brief; Options must still pass the
+// Connection, CreateOwner, Budget.Brief, and RunLock, which it holds as
+// [RunDesired] does: taken before the table's lock, confirmed from the pool
+// again before the change, and released as the call returns, on one more
+// server connection of its own. Options must still pass the
 // validation [Run] applies, so start from [DefaultOptions]. Progress,
 // Logger, Audit, Retry, and the other budgets are not used.
 //
@@ -152,10 +155,27 @@ const (
 // the table's advisory lock once the checkpoint row, read under that lock,
 // shows no copy-and-swap run stopped on the table. run picks the executor;
 // reviewed binds the reviewed ones and is ignored by the desired one.
-func runRowSecurityLocked(ctx context.Context, pool *pgxpool.Pool, req RowSecurityRequest, run rowSecurityRun, reviewed []string, opts Options) (v verdict.Verdict, err error) {
+//
+// With Options.RunLock set, the whole change runs under that lock, taken
+// before the table's lock and confirmed again before the executor runs.
+func runRowSecurityLocked(ctx context.Context, pool *pgxpool.Pool, req RowSecurityRequest, run rowSecurityRun, reviewed []string, opts Options) (verdict.Verdict, error) {
+	// Checked before the run lock is taken, so a request that can never
+	// run waits for nothing.
 	if err := checkAtomicRowSecurity(req, opts); err != nil {
 		return verdict.Verdict{}, err
 	}
+	target := req.Schema + "." + req.Desired.Table()
+	return holdRunLock(ctx, pool, opts,
+		func(e *dbconn.RunLockHeldError) verdict.Verdict { return runLockHeldVerdict("", target, e) },
+		runLockLostVerdict,
+		func(ctx context.Context, runLock *dbconn.RunLockSession) (verdict.Verdict, error) {
+			return runRowSecurityChange(ctx, pool, req, run, reviewed, opts, runLock)
+		})
+}
+
+// runRowSecurityChange is runRowSecurityLocked under runLock, the run lock
+// session holdRunLock took, nil when the run holds none.
+func runRowSecurityChange(ctx context.Context, pool *pgxpool.Pool, req RowSecurityRequest, run rowSecurityRun, reviewed []string, opts Options, runLock *dbconn.RunLockSession) (v verdict.Verdict, err error) {
 	schema, table := req.Schema, req.Desired.Table()
 	target := schema + "." + table
 	if schema == "" || table == "" {
@@ -191,6 +211,10 @@ func runRowSecurityLocked(ctx context.Context, pool *pgxpool.Pool, req RowSecuri
 	}
 	if stopped.standing() {
 		return rowSecurityStoppedRunVerdict(schema, table, stopped), nil
+	}
+	// INV: LK-6 — a run holding a run lock confirms it before the change.
+	if err := confirmRunLock(locked, pool, runLock); err != nil {
+		return verdict.Verdict{}, err
 	}
 	// The executor is called here, after the stopped-run read under the
 	// lock, so the door walk sees the check ahead of the change.
