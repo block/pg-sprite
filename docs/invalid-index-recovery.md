@@ -137,7 +137,7 @@ it returns, the recovery cancels that drop's backend itself — by its pid, and 
 that backend still runs this drop — waits until `pg_stat_activity` shows it stopped, and
 reads the entry back by OID, on its own session, detached from the ended context and capped
 at five seconds (`sessionCleanupTimeout`). A recovery stopped mid-drop therefore returns at
-most five seconds after the stop, in caller-owned mode too, and leaves no drop running. An
+most five seconds after the stop, in caller-owned mode too, and leaves no drop running. The drop's own session, cut off mid-statement, is closed at once rather than reset and returned to the pool, so its cleanup waits on no network round trip and adds nothing to that bound. An
 entry still there is named in the error under its quarantine name with the
 `DROP INDEX CONCURRENTLY` that removes it, and the error still matches the stop
 (`cancelled-by-caller`); an entry the drop removed before the cancel reached it is

@@ -46,7 +46,9 @@ func (e *concurrentDropInterruptedError) Unwrap() error { return e.err }
 // recovery's own idle session, detached from the ended context and capped
 // at sessionCleanupTimeout, so a recovery whose drop its caller stops
 // returns at most sessionCleanupTimeout after the stop, in caller-owned mode
-// too, and leaves no drop of its own running.
+// too, and leaves no drop of its own running. The drop's own session adds
+// nothing to that: its context has ended, so its release closes it without
+// a reset round trip (acquireSessionWithBudgets).
 func settleInterruptedDrop(ctx context.Context, q querier, target indexTarget, entry invalidIndex, pid uint32, stopped error, elapsed time.Duration) (DroppedIndex, error) {
 	settle, cancel := context.WithTimeout(context.WithoutCancel(ctx), sessionCleanupTimeout)
 	defer cancel()

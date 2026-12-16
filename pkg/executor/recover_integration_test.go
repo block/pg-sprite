@@ -699,7 +699,26 @@ func TestRebuildAbandonedIndexReportsLockBudgetWhenDropIsBlocked(t *testing.T) {
 // lapses while a drop waits on the table lock. The sweep must report the
 // caller's own cancellation as itself — not as a verdict on the entry,
 // which a cancelled drop leaves exactly as quarantined for the next sweep.
+// It returns within one sessionCleanupTimeout of the cancel with its drop
+// stopped on the server, and names the entry under its quarantine name.
 func TestRebuildAbandonedIndexReportsItsCallerCancellingTheDrop(t *testing.T) {
+	cancelRecoveryMidDrop(t, buildBudget)
+}
+
+// The same stop in caller-owned mode: the drop's session runs with
+// statement_timeout off and the caller's context as its only stop trigger,
+// so nothing on the server would end the drop's wait if the recovery left
+// it running. The recovery stops it all the same, within the same bound.
+func TestRebuildAbandonedIndexStopsItsDropWhenItsCallerOwnedContextEnds(t *testing.T) {
+	cancelRecoveryMidDrop(t, executor.ConcurrentBudget{CallerOwned: true})
+}
+
+// cancelRecoveryMidDrop runs RebuildAbandonedIndex under b over a
+// quarantined entry whose DROP INDEX CONCURRENTLY waits on a held table
+// lock, cancels the caller's context during that wait, and asserts what
+// the stop returns and leaves.
+func cancelRecoveryMidDrop(t *testing.T, b executor.ConcurrentBudget) {
+	t.Helper()
 	pool, schema := newPool(t)
 	createTableWithDuplicates(t, pool, schema, "t")
 	leaveInvalidIndex(t, pool, schema, "t", "idx_left")
@@ -721,7 +740,7 @@ func TestRebuildAbandonedIndexReportsItsCallerCancellingTheDrop(t *testing.T) {
 	go func() {
 		var sweepErr error
 		rep, sweepErr = executor.RebuildAbandonedIndex(ctx, pool,
-			fmt.Sprintf("CREATE INDEX CONCURRENTLY idx_left ON %s.t (c)", schema), buildBudget)
+			fmt.Sprintf("CREATE INDEX CONCURRENTLY idx_left ON %s.t (c)", schema), b)
 		done <- sweepErr
 	}()
 	require.Eventually(t, func() bool {
