@@ -110,6 +110,16 @@ implementation time):
   `blocked`. `DispositionUnavailable` — the change needs a path its backend does not carry in
   this build — is *not* "this change is fine" and must also surface as `blocked`, never as a
   green plan a merge gate can pass. Pin this with a test at the adapter boundary, not just a mapping table.
+- **Tell a refused desired file from a failure with `executor.IsDesiredFileRefusal`.** It
+  answers from the closed set `migrate.DesiredFileRefusal` classifies (the parser's
+  whole-file refusals, the planner's shape refusals, a change the diff does not derive, and
+  a schema that does not exist), so an adapter that does not import `pkg/migrate` need not
+  list the sentinels itself, and a refusal pg-sprite adds later is answered without an
+  adapter change. A syntax error or a qualified name is an input error, not a refusal.
+  `false` is not "retry": it also covers declines outside the set that the author fixes by
+  editing the file (a foreign key to a table that does not exist or into a system schema, a
+  policy that reads its table back, an untyped `schemadiff.ErrUnsupportedChange`), so an
+  adapter that refuses those keeps its own check for them.
 - **Plan needs a write-capable connection.** SchemaBot's plan path is generally understood as
   read-only against the target, but `diffplan.Plan` executes the desired DDL in an
   always-rolled-back scratch schema on the target database, so the engine role needs `CREATE`
