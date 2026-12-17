@@ -295,7 +295,7 @@ on the exported sentinels with `errors.Is`.
 
 | Outcome code | Sentinel | What it means for the operator |
 | --- | --- | --- |
-| `partitioned-retype-index-shape` | `executor.ErrRetypeIndexShape` | Refused: an index the retype would carry across has a shape or setting the copy that replaces it cannot have. The column keeps its type and the indexes are unchanged. Every index is checked before the first copy is built, so the refusal leaves no copy behind unless an index it checked was dropped or renamed while earlier copies were built. `migrate` reports it as `copy-and-swap-refused`, cause `partitioned-index-rebuild`, with the reason in the detail. Rerunning gives the same refusal until the index changes. |
+| `partitioned-retype-index-shape` | `executor.ErrRetypeIndexShape` | Refused: an index the retype would carry across has a shape or setting the copy that replaces it cannot have. The column keeps its type and the indexes are unchanged. Every index is checked before the first copy is built, and again at the swap, so the refusal leaves no copy behind unless an index changed while the copies were built. `migrate` reports it as `copy-and-swap-refused`, cause `partitioned-index-rebuild`, with the reason in the detail, and names any copy that stands in `retype_index_copies` (see [Leftover index copies](#leftover-index-copies)). Rerunning gives the same refusal until the index changes. |
 | `partitioned-retype-tree-changed` | `executor.ErrRetypeTreeChanged` | The partition tree or the partitioned indexes reading the column changed between the copies' builds and the swap, such as a new partition or a new partitioned index, or no partitioned index read the column when the run began. The message names the table, indexes, or partitions involved. The swap rolls back before it drops anything, so the column and the indexes are unchanged. Rerun the same statement: it keeps the copies already built, builds what changed, and swaps. `migrate` reports it as a failed verdict with this code. |
 
 ### Leftover index copies
@@ -305,13 +305,32 @@ named `pgsprite_retype_<digest>_p<oid>`: `<digest>` is 16 hex characters derived
 partitioned index's name and `<oid>` is the partition's OID. Each copy is a full index on its
 partition. It uses disk, and every write to the partition maintains it, until a rerun of the
 same statement swaps the copies in under the replaced indexes' names, or until an operator
-drops them.
+drops them. pg-sprite never drops them itself: a rerun reuses them, even after a cause the
+operator has to fix first, and pg-sprite cannot tell a run that will be rerun from one that is
+abandoned.
+
+The verdict of a run that stopped or was refused with copies standing names them. Its detail
+lists each copy, schema-qualified, and the `DROP INDEX CONCURRENTLY` that removes it, and the
+`retype_index_copies` field of the `--json` verdict lists the same names
+(`Verdict.RetypeIndexCopies`; a library caller of `executor.RetypePartitionedColumn` reads
+`Copies` on the `*executor.PartitionedRetypeStoppedError` it returns, each with its `Drop`):
+
+```json
+"retype_index_copies": [
+  "\"app\".\"pgsprite_retype_0123456789abcdef_p16423\"",
+  "\"app\".\"pgsprite_retype_0123456789abcdef_p16428\""
+]
+```
+
+The names are read back from the catalog when the run stops. A verdict whose swap `COMMIT` has
+an unknown outcome names none and advises no drop, since the copies may have been attached:
+inspect the indexes first.
 
 To drop them, first make sure no pg-sprite run on that table is in progress: a run holds the
 table's advisory lock until it ends, and dropping a copy under a running retype stops its swap
 with `partitioned-retype-tree-changed`, which changes nothing but makes the rerun build that
-copy again. Then list the copies on the table's partitions, at every depth (here for
-`app.events`):
+copy again. Then drop each copy the verdict names. Without the verdict, list the copies on the
+table's partitions, at every depth (here for `app.events`):
 
 ```sql
 SELECT pg_catalog.format('%I.%I', n.nspname, c.relname) AS copy,
