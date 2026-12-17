@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -92,11 +93,39 @@ func onlineAttach(ctx context.Context, pool *pgxpool.Pool, st statement.Statemen
 	logger.Debug("online attach committed", "table", qualified(st), "partition", rep.Table,
 		"attached", rep.Attached, "steps", len(rep.Steps), "elapsed", elapsed)
 	return verdict.Verdict{
-		Outcome:   verdict.OutcomeExecuted,
-		Statement: st.SQL(),
-		Table:     qualified(st),
-		Detail:    onlineAttachDetail(rep),
+		Outcome:     verdict.OutcomeExecuted,
+		Statement:   st.SQL(),
+		Table:       qualified(st),
+		Detail:      onlineAttachDetail(rep),
+		AttachScans: attachScans(rep),
 	}, nil
+}
+
+// attachScans is the verdict's account of the scans of the ATTACH the run
+// ran, nil when it found the table attached and ran none.
+func attachScans(rep executor.AttachPartitionReport) *verdict.AttachScans {
+	if !rep.Attached {
+		return nil
+	}
+	return &verdict.AttachScans{Table: string(rep.TableScan), DefaultPartition: string(rep.DefaultScan)}
+}
+
+// attachTransactionDetail says what the ATTACH's brief transaction read:
+// nothing, or the tables PostgreSQL scanned because it did not take their
+// proof CHECK as implying the bound.
+func attachTransactionDetail(rep executor.AttachPartitionReport) string {
+	var scanned []string
+	if rep.TableScan == executor.AttachScanNotSkipped {
+		scanned = append(scanned, fmt.Sprintf("%s.%s", rep.Schema, rep.Table))
+	}
+	if rep.DefaultScan == executor.AttachScanNotSkipped {
+		scanned = append(scanned, "the DEFAULT partition")
+	}
+	if len(scanned) == 0 {
+		return "in one brief transaction that scanned and built nothing"
+	}
+	return fmt.Sprintf("in one brief transaction that built nothing but scanned %s under ACCESS EXCLUSIVE, "+
+		"because PostgreSQL did not take the proof CHECK as implying the bound", strings.Join(scanned, " and "))
 }
 
 // attachedTablePrivilegeRefusal refuses the online attach when the connected
@@ -228,8 +257,8 @@ func onlineAttachDetail(rep executor.AttachPartitionReport) string {
 		return fmt.Sprintf("%s was already a partition %s; pg-sprite dropped any proof CHECK an earlier run left and changed nothing else", partition, rep.Bound)
 	}
 	return fmt.Sprintf("pg-sprite gave %s what the partitioned parent requires while writes continued (a validated CHECK proving the bound, "+
-		"the parent's CHECKs and NOT NULLs, indexes built concurrently, and validated foreign keys: %d steps), then attached it %s in one brief "+
-		"transaction that scanned and built nothing", partition, len(rep.Steps), rep.Bound)
+		"the parent's CHECKs and NOT NULLs, indexes built concurrently, and validated foreign keys: %d steps), then attached it %s %s",
+		partition, len(rep.Steps), rep.Bound, attachTransactionDetail(rep))
 }
 
 // onlineAttachFailureVerdict is the failed verdict for an online attach

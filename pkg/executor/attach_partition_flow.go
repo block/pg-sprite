@@ -171,6 +171,17 @@ type AttachPartitionReport struct {
 	// Attached is true when this run attached the table, and false when it
 	// found it already attached.
 	Attached bool `json:"attached"`
+	// TableScan says whether the ATTACH this run ran read the table's rows
+	// under ACCESS EXCLUSIVE: AttachScanSkipped when it did not, and
+	// AttachScanNotSkipped when the server did not take the table's proof
+	// CHECK as implying the bound and checked the rows, or its partitions'
+	// rows. The attach goes on either way. Set only when Attached.
+	TableScan AttachScan `json:"table_scan,omitempty"`
+	// DefaultScan says the same of the parent's DEFAULT partition and its
+	// proof, or is AttachScanNoDefaultPartition when there is no DEFAULT
+	// partition to check: the parent has none, or the table is attached as
+	// that partition. Set only when Attached.
+	DefaultScan AttachScan `json:"default_scan,omitempty"`
 	// Steps lists what the run gave the table and the DEFAULT partition, in
 	// order, including what it found already in place, and each proof it
 	// dropped outside the ATTACH's own transaction: a proof an earlier run
@@ -217,7 +228,10 @@ type AttachPartitionReport struct {
 //  6. gives the DEFAULT partition, when there is one, a validated CHECK that
 //     excludes the bound;
 //  7. runs the reviewed ATTACH, which scans and builds nothing, and drops
-//     both proof CHECKs in its transaction.
+//     both proof CHECKs in its transaction; were the server not to take a
+//     proof as implying the bound, the ATTACH scans that table within its
+//     budget and still attaches, and TableScan and DefaultScan report the
+//     scan.
 //
 // Every step reads the catalog and decides, so a failure keeps what earlier
 // steps finished on the table, and rerunning the same statement resumes; a
@@ -530,6 +544,7 @@ func (f attachPartitionFlow) attachTarget(ctx context.Context, table attachTable
 		return err
 	}
 	f.rep.Bound, f.rep.Attached = res.bound, res.action == attachPartitionAttached
+	f.rep.TableScan, f.rep.DefaultScan = res.tableScan, res.defaultScan
 	return nil
 }
 

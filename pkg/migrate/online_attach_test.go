@@ -1,6 +1,7 @@
 package migrate
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"testing"
@@ -42,6 +43,31 @@ func TestOnlineAttachRefusalClassifiesTheUpfrontStops(t *testing.T) {
 
 	_, ok = onlineAttachRefusal(fmt.Errorf("attach: %w", dbconn.ErrTableLockLost))
 	assert.False(t, ok, "a stop after the attach began is a failed verdict, not a refusal")
+}
+
+// An ATTACH that PostgreSQL scanned, because it did not take a proof as
+// implying the bound, still attached the table: the executed verdict
+// carries which scan ran, in the executor's tokens, under attach_scans. A
+// run that found the table attached ran no ATTACH and carries none.
+func TestOnlineAttachVerdictCarriesTheScansOfTheAttach(t *testing.T) {
+	rep := executor.AttachPartitionReport{
+		ParentSchema: "app", Parent: "events", Schema: "app", Table: "events_2026",
+		Bound:       "FOR VALUES FROM ('2026-01-01') TO ('2027-01-01')",
+		Attached:    true,
+		TableScan:   executor.AttachScanNotSkipped,
+		DefaultScan: executor.AttachScanSkipped,
+	}
+	v := verdict.Verdict{Outcome: verdict.OutcomeExecuted, Statement: eventsAttach2026, AttachScans: attachScans(rep)}
+	out, err := v.JSON()
+	require.NoError(t, err)
+	var decoded struct {
+		AttachScans map[string]string `json:"attach_scans"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(out), &decoded))
+	assert.Equal(t, map[string]string{"table": "not-skipped", "default_partition": "skipped"}, decoded.AttachScans)
+
+	rep.Attached, rep.TableScan, rep.DefaultScan = false, "", ""
+	assert.Nil(t, attachScans(rep))
 }
 
 // A table lock the session cannot confirm was never taken, so the failed
