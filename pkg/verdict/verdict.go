@@ -843,6 +843,12 @@ type Verdict struct {
 	// stop left the build no ON ONLY index to report, as for a build that
 	// is not unique, which removes nothing.
 	PartitionedIndexCancel *PartitionedIndexCancel `json:"partitioned_index_cancel,omitempty"`
+	// PartitionedIndexLockLost is set on the failed invariant-violation
+	// verdict of a partitioned index build whose table lock was lost: each
+	// index it left, with its table and the statement that removes it.
+	// Detail names the same indexes for a reader. Nil for every other
+	// verdict, and when the build read the catalog back and it held nothing.
+	PartitionedIndexLockLost *PartitionedIndexLockLost `json:"partitioned_index_lock_lost,omitempty"`
 	// SaferIdiom is a native alternative to the refused statement, when one
 	// exists (e.g. CREATE INDEX CONCURRENTLY, ADD CONSTRAINT ... NOT VALID).
 	SaferIdiom string `json:"safer_idiom,omitempty"`
