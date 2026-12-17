@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/block/pg-sprite/pkg/executor"
+	"github.com/block/pg-sprite/pkg/preflight"
 	"github.com/block/pg-sprite/pkg/schemadiff"
 	"github.com/block/pg-sprite/pkg/statement"
 	"github.com/block/pg-sprite/pkg/verdict"
@@ -31,19 +33,19 @@ func TestDesiredFileRefusalVerdicts(t *testing.T) {
 	}{
 		{"domain file", "CREATE DOMAIN email AS text",
 			"CREATE DOMAIN email AS text", verdict.ClassNoOnlineSafetyProblem, verdict.OwnerDirectOperator,
-			"a desired file holds one CREATE TABLE, its indexes, and its row security, one enum type, one sequence, or the partitions of one table, so this domain is not allowed in it; nothing was planned or executed"},
+			"a desired file holds one CREATE TABLE, its indexes, and its row security, one enum type, one sequence, one extension, or the partitions of one table, so this domain is not allowed in it; nothing was planned or executed"},
 		{"enum type in a table file", "CREATE TYPE mood AS ENUM ('happy', 'sad'); CREATE TABLE t (id int)",
 			"CREATE TYPE mood AS ENUM ('happy', 'sad')", verdict.ClassNoOnlineSafetyProblem, verdict.OwnerDirectOperator,
-			"a desired file holds one CREATE TABLE, its indexes, and its row security, one enum type, one sequence, or the partitions of one table, so this enum type belongs in a file of its own; nothing was planned or executed"},
+			"a desired file holds one CREATE TABLE, its indexes, and its row security, one enum type, one sequence, one extension, or the partitions of one table, so this enum type belongs in a file of its own; nothing was planned or executed"},
 		{"enum label listed twice", "CREATE TYPE mood AS ENUM ('happy', 'happy')",
 			"unused", verdict.ClassByDesign, "",
 			"statement 1: a desired enum type's labels must be distinct, non-empty, and at most 63 bytes: \"happy\" is listed twice; nothing was planned or executed"},
 		{"data change", "CREATE TABLE t (id int); INSERT INTO t VALUES (1)",
 			"INSERT INTO t VALUES (1)", verdict.ClassNoOnlineSafetyProblem, verdict.OwnerDataChangeRunner,
-			"a desired file holds one CREATE TABLE, its indexes, and its row security, one enum type, one sequence, or the partitions of one table, so this statement is not allowed in it; nothing was planned or executed"},
+			"a desired file holds one CREATE TABLE, its indexes, and its row security, one enum type, one sequence, one extension, or the partitions of one table, so this statement is not allowed in it; nothing was planned or executed"},
 		{"change statement", "CREATE TABLE t (id int); ALTER TABLE t ADD COLUMN c int",
 			"ALTER TABLE t ADD COLUMN c int", verdict.ClassByDesign, "",
-			"a desired file holds one CREATE TABLE, its indexes, and its row security, one enum type, one sequence, or the partitions of one table, so this statement is not allowed in it; nothing was planned or executed"},
+			"a desired file holds one CREATE TABLE, its indexes, and its row security, one enum type, one sequence, one extension, or the partitions of one table, so this statement is not allowed in it; nothing was planned or executed"},
 		{"DEFAULT partition in a partitions file",
 			"CREATE TABLE log_p1 PARTITION OF log FOR VALUES FROM (1) TO (2); CREATE TABLE log_rest PARTITION OF log DEFAULT",
 			"CREATE TABLE log_rest PARTITION OF log DEFAULT", verdict.ClassCapabilityBoundary, "",
@@ -58,7 +60,7 @@ func TestDesiredFileRefusalVerdicts(t *testing.T) {
 			"a desired partitions file holds only CREATE TABLE ... PARTITION OF statements; nothing was planned or executed"},
 		{"renaming the empty enum label", "CREATE TABLE t (id int); ALTER TYPE mood RENAME VALUE '' TO 'blue'",
 			"ALTER TYPE mood RENAME VALUE '' TO 'blue'", verdict.ClassCapabilityBoundary, "",
-			"a desired file holds one CREATE TABLE, its indexes, and its row security, one enum type, one sequence, or the partitions of one table, so this enum label change is not allowed in it; nothing was planned or executed"},
+			"a desired file holds one CREATE TABLE, its indexes, and its row security, one enum type, one sequence, one extension, or the partitions of one table, so this enum label change is not allowed in it; nothing was planned or executed"},
 		{"second enum type in an enum file", "CREATE TYPE mood AS ENUM ('happy'); CREATE TYPE tone AS ENUM ('calm')",
 			"CREATE TYPE tone AS ENUM ('calm')", verdict.ClassByDesign, "",
 			"a desired enum type file holds exactly one CREATE TYPE ... AS ENUM, so this enum type belongs in a file of its own; nothing was planned or executed"},
@@ -67,16 +69,16 @@ func TestDesiredFileRefusalVerdicts(t *testing.T) {
 			"a desired enum type file holds exactly one CREATE TYPE ... AS ENUM, so this row security change belongs in its table's file; nothing was planned or executed"},
 		{"comment in an enum file", "CREATE TYPE mood AS ENUM ('happy'); COMMENT ON TYPE mood IS 'x'",
 			"COMMENT ON TYPE mood IS 'x'", verdict.ClassNoOnlineSafetyProblem, verdict.OwnerDirectOperator,
-			"a desired file holds one CREATE TABLE, its indexes, and its row security, one enum type, one sequence, or the partitions of one table, so this comment is not allowed in it; nothing was planned or executed"},
+			"a desired file holds one CREATE TABLE, its indexes, and its row security, one enum type, one sequence, one extension, or the partitions of one table, so this comment is not allowed in it; nothing was planned or executed"},
 		{"view in an enum file", "CREATE TYPE mood AS ENUM ('happy'); CREATE VIEW v AS SELECT 1",
 			"CREATE VIEW v AS SELECT 1", verdict.ClassNoOnlineSafetyProblem, verdict.OwnerDirectOperator,
-			"a desired file holds one CREATE TABLE, its indexes, and its row security, one enum type, one sequence, or the partitions of one table, so this view is not allowed in it; nothing was planned or executed"},
+			"a desired file holds one CREATE TABLE, its indexes, and its row security, one enum type, one sequence, one extension, or the partitions of one table, so this view is not allowed in it; nothing was planned or executed"},
 		{"label rename in an enum file", "CREATE TYPE mood AS ENUM ('happy'); ALTER TYPE mood RENAME VALUE 'happy' TO 'glad'",
 			"ALTER TYPE mood RENAME VALUE 'happy' TO 'glad'", verdict.ClassCapabilityBoundary, "",
-			"a desired file holds one CREATE TABLE, its indexes, and its row security, one enum type, one sequence, or the partitions of one table, so this enum label change is not allowed in it; nothing was planned or executed"},
+			"a desired file holds one CREATE TABLE, its indexes, and its row security, one enum type, one sequence, one extension, or the partitions of one table, so this enum label change is not allowed in it; nothing was planned or executed"},
 		{"row security under IF EXISTS in an enum file", "CREATE TYPE mood AS ENUM ('happy'); ALTER TABLE IF EXISTS t ENABLE ROW LEVEL SECURITY",
 			"ALTER TABLE IF EXISTS t ENABLE ROW LEVEL SECURITY", verdict.ClassByDesign, "",
-			"a desired file holds one CREATE TABLE, its indexes, and its row security, one enum type, one sequence, or the partitions of one table, so this statement is not allowed in it; nothing was planned or executed"},
+			"a desired file holds one CREATE TABLE, its indexes, and its row security, one enum type, one sequence, one extension, or the partitions of one table, so this statement is not allowed in it; nothing was planned or executed"},
 		{"two unrelated tables", "CREATE TABLE a (id int); CREATE TABLE b (id int)",
 			"CREATE TABLE b (id int)", verdict.ClassByDesign, "",
 			"a desired file holds exactly one CREATE TABLE; nothing was planned or executed"},
@@ -195,6 +197,59 @@ func TestDesiredFileRefusalLeavesInputErrorsAlone(t *testing.T) {
 		require.Error(t, err)
 		_, ok := DesiredFileRefusal(err, "")
 		assert.False(t, ok, "%q is not a refusal: %v", sql, err)
+	}
+}
+
+// executor.IsDesiredFileRefusal, which a consumer that does not import this
+// package calls, answers every desired refusal and every error beside one
+// as the registry classifies it: a sentinel, a statement kind, or a diff
+// cause the registry classifies and the predicate turns down, or the other
+// way round, fails here. The registry is asked without DesiredFileRefusal's
+// own gate on the predicate, so the comparison is not circular.
+func TestIsDesiredFileRefusalAgreesWithTheRegistry(t *testing.T) {
+	var errs []error
+	for _, sentinel := range executor.DesiredFileSentinels() {
+		errs = append(errs, fmt.Errorf("statement 2: %w", sentinel))
+	}
+	for _, kind := range statement.Kinds() {
+		errs = append(errs, fmt.Errorf("statement 2: %w", &statement.DisallowedStatementError{SQL: "-", Kind: kind}))
+	}
+	for _, sentinel := range executor.DesiredShapeSentinels() {
+		errs = append(errs, fmt.Errorf("plan: %w", sentinel))
+	}
+	for _, cause := range append(schemadiff.UnsupportedCauses(), "not-a-cause") {
+		errs = append(errs, fmt.Errorf("plan: %w", &schemadiff.UnsupportedChangeError{Cause: cause}))
+	}
+	errs = append(errs,
+		&statement.SecondTableError{SQL: "-"},
+		&statement.SecondTableError{SQL: "-", Partition: true},
+		&statement.EnumTypeFileError{SQL: "-"},
+		&statement.SequenceFileError{SQL: "-"},
+		fmt.Errorf("plan: %w", preflight.ErrSchemaNotFound),
+		fmt.Errorf("plan: %w", schemadiff.ErrUnsupportedChange),
+		fmt.Errorf("plan: %w", schemadiff.ErrReferencedTableNotFound),
+		fmt.Errorf("statement 1: %w", statement.ErrForeignKeyIntoSystemSchema),
+		fmt.Errorf("statement 1: %w", statement.ErrQualifiedName),
+		fmt.Errorf("%w: %w", executor.ErrRowSecurityRefused, executor.ErrPolicyRecursion),
+		&statement.RefusedStatementsError{},
+		&statement.RefusedStatementsError{Refusals: []statement.Refusal{
+			{Statement: 1, Err: &statement.SecondTableError{SQL: "-"}},
+			{Statement: 2, Err: &statement.DisallowedStatementError{SQL: "-", Kind: statement.KindCatalogWork}},
+		}},
+		&statement.RefusedStatementsError{Refusals: []statement.Refusal{
+			{Statement: 1, Err: statement.ErrQualifiedName},
+			{Statement: 2, Err: &statement.SecondTableError{SQL: "-"}},
+		}},
+	)
+	for _, err := range errs {
+		decisive := decisiveDesiredRefusal(err)
+		_, classified := desiredFileRefusal(decisive)
+		if !classified {
+			_, classified = desiredPlanRefusal(decisive)
+		}
+		assert.Equal(t, classified, executor.IsDesiredFileRefusal(err), "%v", err)
+		_, ok := DesiredFileRefusal(err, "-")
+		assert.Equal(t, classified, ok, "%v", err)
 	}
 }
 

@@ -35,7 +35,8 @@ var stoppedRunChecks = []string{
 // executingPackages are the packages whose functions this package calls to
 // run work on a table, each with the functions it calls from them that run
 // nothing: admission checks that only parse or read the catalog, error
-// codes, retry policy, and the names and preflight reads of copy-and-swap.
+// codes, the desired file's refusal set, retry policy, and the names and
+// preflight reads of copy-and-swap.
 // Every other call into them counts as executing, so a new one is gated
 // until it is listed here. A schemachange.Runner, whose Run and Discard
 // change the table, is reached only through NewRunner, which counts as
@@ -55,6 +56,9 @@ var executingPackages = map[string][]string{
 		"AdmitSequenceShape",
 		"Code",
 		"DefaultRetryPolicy",
+		"DesiredFileSentinels",
+		"DesiredShapeSentinels",
+		"IsDesiredFileRefusal",
 		"OutcomeCode",
 		"PartitionedIndexDropSQL",
 		"PreviewDetachPartition",
@@ -84,6 +88,10 @@ var stoppedRunExempt = map[string]string{
 		"run's table is under it",
 	"runDesiredEnumType": "an enum type's plan converges a type, not a table: its empty plan reports the type " +
 		"converged, and its statements are CREATE TYPE or ADD VALUE, which createEnumType and addEnumValue run",
+	"createExtension": "CREATE EXTENSION installs objects no table uses yet and locks no table, so no stopped " +
+		"run's table is under it",
+	"runDesiredExtension": "an extension's plan converges an extension, not a table: its empty plan reports the " +
+		"extension converged, and its one statement is CREATE EXTENSION, which createExtension runs",
 	"runDesiredPartitions": "a partitions plan's empty result reports a partitioned table converged, and copy-and-swap " +
 		"refuses a partitioned table before it builds anything, so no run can be stopped on it; each planned partition " +
 		"runs as the online create of a partition, whose admission checks a run stopped on the new partition's name",

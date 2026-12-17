@@ -53,8 +53,12 @@ then offers only `X25519MLKEM768` over TLS 1.3. The URL must verify the server
 (`sslmode=verify-full` or `verify-ca`, or `--ca-cert`), or the command is
 refused before it connects. The server must support the group: PostgreSQL 18
 or later with it in `ssl_groups`, built against a TLS library that implements
-it. A server that cannot negotiate it refuses the handshake, and the command
-fails with that server's TLS alert (`remote error: tls: handshake failure`).
+it. A server that cannot negotiate it refuses the handshake with a TLS alert
+(`remote error: tls: handshake failure`), and the command fails with an error
+that says post-quantum TLS was required, names `X25519MLKEM768` and
+`ssl_groups`, and carries that alert; a library caller matches it with
+`errors.Is(err, dbconn.ErrNoPQTLS)`. A certificate that does not verify fails
+as a certificate error, not as this one.
 Behind a connection pooler or proxy the requirement covers the hop to the
 pooler, not the hop from the pooler to PostgreSQL.
 
@@ -330,6 +334,15 @@ note[safer-idiom]:
 help[add-column-then-constraint]:
   add the plain column first, then build the constraint as a separate,
   named ADD CONSTRAINT with its online pattern
+…
+warning[row-type-change]:
+  column "ref" is added, dropped, or retyped by the plan, which changes
+  the table's row type: a session holding a statement it prepared before
+  the change that selects * from the table, or selects this column, fails
+  until it prepares the statement again (a changed result type fails with
+  SQLSTATE 0A000, "cached plan must not change result type") — list
+  columns instead of SELECT *, or let the driver prepare again
+…
 ```
 
 The `help` line is the fix: here, add the column, then add the constraint as
@@ -394,7 +407,10 @@ cannot apply here. The other acknowledgements work the same way:
   attach. A plain stop takes the `CHECK` off again; a run killed without that
   chance (SIGKILL, a lost host) leaves it, and the window, until the same
   statement is run again. Name the partitioned table, not the partition being
-  attached or created. With `--dry-run`, the dry run plans the attach as the accepted run
+  attached or created. A `DEFAULT` bound (`ATTACH PARTITION ... DEFAULT`, or
+  `CREATE TABLE ... PARTITION OF ... DEFAULT`) opens no window, so the flag
+  changes nothing for it: it is still checked against the table and recorded in
+  the audit log. With `--dry-run`, the dry run plans the attach as the accepted run
   takes it: the text plan warns of the window
   (`warning[default-write-window]`), and the JSON plan's statement carries
   `accepts_default_write_window: true`, both only when the table has a
@@ -405,6 +421,105 @@ cannot apply here. The other acknowledgements work the same way:
   another table)
   and for a bound it cannot prove. It cannot be combined with `--force` or
   `--desired`.
+
+### What the application sees after a column change
+
+Adding, dropping, or retyping a column changes the table's row type, and an
+application session that prepared a statement on the table before the change
+can fail after it, even when the change was instant. PostgreSQL
+[analyzes a prepared statement again](https://www.postgresql.org/docs/current/sql-prepare.html#SQL-PREPARE-NOTES)
+after a change to a table it uses, and
+[refuses to run it](https://github.com/postgres/postgres/blob/91b0627aeb4ce1af2504c63c09ab9a8b81c0f551/src/backend/utils/cache/plancache.c#L861-L868)
+when the result type that analysis gives differs from the one it had, with
+SQLSTATE `0A000`. MySQL has no equivalent, so a team coming from
+[Spirit](https://github.com/block/spirit) will not expect it. Here a psql
+session holds a prepared `SELECT *` while pg-sprite adds a column from another
+session:
+
+```console
+=> PREPARE by_id AS SELECT * FROM users WHERE id = $1;
+PREPARE
+=> EXECUTE by_id(1);
+ id |     email      |  name  | status
+----+----------------+--------+--------
+  1 | u1@example.com | user 1 | active
+(1 row)
+
+$ pg-sprite migrate --alter 'ALTER TABLE users ADD COLUMN note text'
+executed natively
+  table:     public.users
+  statement: ALTER TABLE public.users ADD COLUMN note text
+  detail:    committed within budgets (lock 3s, statement 30s): the change was effectively instant
+
+=> EXECUTE by_id(1);
+ERROR:  cached plan must not change result type
+=> DEALLOCATE by_id;
+DEALLOCATE
+=> PREPARE by_id AS SELECT * FROM users WHERE id = $1;
+PREPARE
+=> EXECUTE by_id(1);
+ id |     email      |  name  | status | note
+----+----------------+--------+--------+------
+  1 | u1@example.com | user 1 | active |
+(1 row)
+```
+
+The error comes back on every run of the statement, inside a transaction too,
+where it aborts the transaction, until the session prepares the statement
+again. What fails depends on what the statement returns, as observed on
+PostgreSQL 16:
+
+| Statement prepared before the change | `ADD COLUMN` | `DROP COLUMN` | `ALTER COLUMN TYPE` |
+|---|---|---|---|
+| `SELECT *`, or `INSERT ... RETURNING *` | fails, `0A000` | fails, `0A000` | fails, `0A000` |
+| Returns the changed column, by name or in an expression (`SELECT amount + 1`) | — | fails, `42703` (column does not exist) | fails, `0A000` |
+| Names the changed column anywhere else (`INSERT INTO t (id, legacy)`, `UPDATE t SET legacy = $1`, a `WHERE`) | — | fails, `42703`, even when prepared again | runs |
+| Names only other columns, or returns no rows without naming the column | runs | runs | runs |
+
+A dropped column is the one change preparing again does not fix: a statement
+that names the column fails with `42703` until the application stops naming
+it, so deploy code that no longer reads or writes the column before the plan
+drops it.
+
+A copy-and-swap retype behaves the same as an in-place one. The swap points
+the table's name at the new table, and a prepared statement does not stay on
+the old one: PostgreSQL analyzes it again by name, so a statement whose result
+type did not change runs against the new table, and one that selects `*` or
+the retyped column fails with `0A000`. This holds with `--keep-old` too,
+while the old table is still there under its `_pgsprite_<hash>_old` name.
+
+Drivers that prepare statements for you meet this on their own schedule.
+What three common ones do, from their documentation and source:
+
+| Driver | When it prepares | What happens after the change |
+|---|---|---|
+| pgJDBC ([docs](https://jdbc.postgresql.org/documentation/server-prepare/#re-execution-of-failed-statements), [source](https://github.com/pgjdbc/pgjdbc/blob/e1119fd5455ee0c59686f9a88afcfdbb43990fb8/pgjdbc/src/main/java/org/postgresql/jdbc/PgStatement.java#L453)) | From a statement's fifth run on a connection (`prepareThreshold`, default 5) | Outside a transaction it prepares the statement again and reruns it. Inside one, the error has aborted the transaction: with the default `autosave=never` the application gets the error; with `autosave=conservative` the driver sets a savepoint before each statement, rolls back to it, and reruns the statement. `flushCacheOnDdl` does not help, since it reacts only to DDL on the same connection. |
+| pgx v5 ([source](https://github.com/jackc/pgx/blob/v5.13.0/rows.go#L195-L203)) | On first use, in the default `QueryExecModeCacheStatement` | The first run on each connection returns the error to the caller, and pgx drops the cached statement, so the next run prepares it again. It does not retry the failed query. |
+| Rails Active Record, PostgreSQL adapter ([source](https://github.com/rails/rails/blob/e161052799860af757e4b9f604bc992269187d15/activerecord/lib/active_record/connection_adapters/postgresql/database_statements.rb#L192-L205)) | On first use (`prepared_statements`, on by default) | Outside a transaction it drops the cached statement and retries. Inside one it raises `ActiveRecord::PreparedStatementCacheExpired`, and the application must retry the transaction. |
+
+To avoid the error for an added column, list the columns a statement needs
+instead of `SELECT *`, which keeps the column out of its result. For a
+retyped column that does not help, since a statement that returns the column
+by name fails too. For both, let the driver prepare again: retry the
+transaction on the error, or for pgJDBC set `autosave=conservative`.
+`prepareThreshold=0` turns off server-side prepared statements in pgJDBC
+altogether, at the cost of parsing every statement. For a dropped column,
+stop naming it in the application first, as above.
+
+The plan says so before the change runs: `migrate --alter --dry-run`, `diff`,
+and `migrate --desired --dry-run` print a `warning[row-type-change]` for each
+column the change adds, drops, or retypes, with the advice for that change, and
+the JSON report carries it in `advisories` with the column and `change`
+(`add`, `drop`, or `retype`)
+([plan-report.md](plan-report.md#advisory-kinds-advisorieskind)).
+An alter dry run warns once per operation that names the column, so a
+statement that drops and re-adds a column gets both warnings, and does not
+warn about an operation that leaves the live table as it is: an
+`ADD COLUMN IF NOT EXISTS` of a column the table has, a `DROP COLUMN IF EXISTS`
+of one it lacks, or a retype to the column's own type. A desired-state
+plan does not warn about a change it refuses, since that change runs nothing.
+The warning changes neither the plan, its fingerprint, nor the exit code. A
+run without `--dry-run` does not repeat it: its verdict reports what ran.
 
 ## Rewrite a table online
 
@@ -435,6 +550,17 @@ note:
   disk — and wrote nothing; the run reads it again before anything
   executes
 …
+warning[row-type-change]:
+  column "user_id" is added, dropped, or retyped by the plan, which
+  changes the table's row type: a session holding a statement it prepared
+  before the change that selects * from the table, or selects this column,
+  fails until it prepares the statement again (a changed result type fails
+  with SQLSTATE 0A000, "cached plan must not change result type") — list
+  columns instead of SELECT *, or let the driver prepare again
+
+docs:
+  https://github.com/block/pg-sprite/blob/main/docs/cli.md#what-the-application-sees-after-a-column-change
+
 copy-and-swap:
   - live: writes to public.orders keep flowing and stream through a
     replication slot, and a run that streams stops once the slot holds
@@ -662,6 +788,17 @@ note:
   pg-sprite migrate will run a safer online sequence instead:
   1. CREATE INDEX CONCURRENTLY orders_user_id_idx ON public.orders USING btree (user_id);
 
+warning[row-type-change]:
+  column "status" is added by the plan, which changes the table's row
+  type: a statement a session prepared before the change that returns the
+  whole row, such as SELECT * or RETURNING *, fails with SQLSTATE 0A000
+  ("cached plan must not change result type") until the session prepares
+  it again — list the columns instead of *, or let the driver prepare
+  again
+
+docs:
+  https://github.com/block/pg-sprite/blob/main/docs/cli.md#what-the-application-sees-after-a-column-change
+
 plan:
   public.orders (PostgreSQL 16.15) — 2 statements, 2 steps to run, 0 refused
 
@@ -739,9 +876,11 @@ summary:
   two folders, fail the run before it connects, with an error naming every
   such file. A table, a sequence, and a partition of one name count as one
   object, as they do in PostgreSQL, and so do two partitions files for one
-  parent, since each reports the live partitions it does not declare.
-- Files run in load order: enum type files first, then sequence files, then
-  table files, then partitions files, each kind in path order. A file
+  parent, since each reports the live partitions it does not declare, and
+  two extension files for one extension.
+- Files run in load order: extension files first, since a table may use a
+  type an extension installs, then enum type files, then sequence files,
+  then table files, then partitions files, each kind in path order. A file
   pg-sprite does not admit as a desired file, such as a seed file of
   `INSERT`s, has kind `unsupported`, comes last, and has its refusal as its
   section; the other files are still diffed.
@@ -757,9 +896,9 @@ summary:
   that matches nothing fails the run before it connects. Repeat it or
   comma-separate for several. Without it, pass the subdirectory you want
   checked, such as `--desired schema/tables`.
-- `--foreign-key-schema` applies to the table files; the enum type,
-  sequence, and partitions files beside them, which declare no foreign key,
-  are diffed without it.
+- `--foreign-key-schema` applies to the table files; the extension, enum
+  type, sequence, and partitions files beside them, which declare no foreign
+  key, are diffed without it.
 - The exit code is the worst file's: 1 when any file failed (a read or
   database error, or input that is not SQL), else 2 when any file was
   refused (a refused admission or a plan with a refused statement), else 0,
@@ -768,8 +907,8 @@ summary:
 - `--json` prints one document: `format_version` (this document's version,
   `1`), `directory`, `files` in load order, and `summary` with the counts
   `files`, `changes`, `no_changes`, `refused`, and `errors`. Each `files`
-  entry has `path`, `kind` (`enum_type`, `sequence`, `table`, `partitions`,
-  or `unsupported`), `outcome` (`changes`, `no_changes`, `refused`, or
+  entry has `path`, `kind` (`extension`, `enum_type`, `sequence`, `table`,
+  `partitions`, or `unsupported`), `outcome` (`changes`, `no_changes`, `refused`, or
   `error`), and either `result`, the document `diff --json` prints for that
   file alone (a plan report or a refusal verdict), or `error`, the message of
   a file that failed.
@@ -783,6 +922,125 @@ jq -e '.summary.changes == 0' diff.json > /dev/null
 ```
 
 `migrate --desired` still takes one file.
+
+### Diff two schema directories without a database
+
+To review what changes between two versions of a schema directory, such as
+the one on `main` and the one in a pull request, without connecting to a
+database that holds either, give `diff` both directories:
+
+```console
+$ pg-sprite diff --source-dir main/schema --target-dir schema --scratch-version 16
+source directory: /srv/app/main/schema
+  loaded into a scratch database, which each plan below reads as the live schema
+
+desired file: /srv/app/schema/types/order_status.sql (enum_type)
+
+statement 1:
+  ALTER TYPE public.order_status ADD VALUE 'paid' BEFORE 'shipped';
+...
+
+desired file: /srv/app/schema/tables/public/orders.sql (table)
+
+plan:
+  public.orders (PostgreSQL 16.15) — no changes; the live table matches the desired schema
+
+source only:
+  table audit: no target file declares it, and diff plans no drop.
+
+summary:
+  2 files: 1 with changes, 1 with no changes, 0 refused, 0 errors
+```
+
+- pg-sprite starts a PostgreSQL server of its own on a free port of
+  `127.0.0.1`, plans on it, and stops it when the run ends, removing its
+  files. Docker is not needed. `--scratch-version` picks the major version,
+  14 to 18. Use the one of the database the files describe, since the plan
+  depends on it. Without it the run plans on 18 and says so on stderr.
+- The server is a build of the [zonky embedded-postgres-binaries
+  project](https://github.com/zonkyio/embedded-postgres-binaries), run
+  through the `embedded-postgres` Go module. The first run of each version
+  downloads it from Maven Central into `pg-sprite/embedded-postgres` under
+  the user cache directory, such as `~/.cache` on Linux and
+  `~/Library/Caches` on macOS. pg-sprite pins the SHA-256 of every build it
+  runs, for macOS and glibc Linux on amd64 and arm64, and checks the file
+  against it on every run, so a build that changed on Maven Central or in
+  the cache is never run. On any other platform, pass `--scratch-url`.
+- To plan on a server you run instead, such as one with the extensions the
+  files use, pass `--scratch-url`, or set `PGSPRITE_SCRATCH_URL`, which
+  `diff --desired` ignores. It cannot be combined with `--scratch-version`.
+  Its role needs `CREATEDB`.
+- Roles belong to the server, not to a database, so a source file whose
+  policy names a role needs a `--scratch-url` server where that role exists.
+- On that server, pg-sprite creates a database named `pg_sprite_scratch_` and
+  a random suffix, loads the schema the `--source-dir` files declare into it,
+  diffs every `--target-dir` file against it exactly as `diff --desired DIR`
+  diffs against a live database, and drops it when the run ends, also when
+  the run fails or is interrupted. It creates nothing else on the server and
+  never connects to `--url`, which the run refuses, also from `PGSPRITE_URL`.
+- Source files load with `--schema` first on the search path and `public`
+  after it, as an apply runs them.
+- A source directory with no `.sql` file, or none left after `--exclude`, is
+  an empty schema, so the first schema files of a project are planned as new.
+- Every source file must be a desired file: one that is not fails the run
+  before anything is created, since the plan would not describe the source.
+  So do two files of one directory that declare one object. A file whose
+  foreign key names a table a later file declares is loaded after it.
+- `--exclude` applies to both directories, and each pattern has to match in
+  one of them, since a file left out of one version of a schema is often
+  absent from the other.
+- What only the source declares is listed under `source only:`; `diff` plans
+  no drop for it. `--json` lists it as `source_only` and names the source as
+  `source_directory`; the rest of the document is the one `diff --desired DIR`
+  prints, and the exit code follows the same rule.
+- Each plan's fingerprint and `apply:` command are the ones `migrate` checks
+  against the database it runs on: when that database's schema is not the
+  source's, the plan differs and `migrate --expect-fingerprint` refuses,
+  executing nothing.
+- `--extension-schema` and `--foreign-key-schema` are refused, since the
+  scratch database holds only what the source files declare.
+
+### Keep foreign keys out of the schema
+
+A project that does not use foreign keys can have pg-sprite refuse any plan
+that adds one. Pass `--refuse-foreign-keys` to `diff` or `migrate`, or set
+`PGSPRITE_REFUSE_FOREIGN_KEYS=1`. It is off by default.
+
+```sh
+pg-sprite diff --source-dir main --target-dir pr --refuse-foreign-keys
+```
+
+```text
+desired file: pr/kids.sql (table)
+
+statement 1:
+  CREATE TABLE public.kids (id bigint PRIMARY KEY, parent_id bigint REFERENCES public.parents (id));
+
+error[foreign-key-refused]:
+  refused — this run refuses foreign keys (--refuse-foreign-keys), and
+  this statement adds one. Remove the foreign key from the desired file
+
+note:
+  refusal class: project-rule
+```
+
+- An `ALTER TABLE ... ADD FOREIGN KEY`, and the `CREATE TABLE` of a new table
+  that declares one, are refused with reason `foreign-key-refused` and class
+  `project-rule`. The run exits 2 and executes nothing.
+- A key the live table already has is left alone. Keeping it as it is plans
+  nothing, and removing it from the file plans its drop as usual.
+- Changing a key, or moving it to a new name, plans an added key, so it is
+  refused too. A changed key's statement also drops the old one, so a
+  `migrate` run without the destructive acknowledgement reports
+  `destructive-change` first.
+- A new table that the create path refuses for its shape reports that
+  refusal, not `foreign-key-refused`, since removing the key would not let it
+  run.
+- A file with row security is refused whole when it declares a foreign key,
+  even one the live table already has.
+- In a `--source-dir` run the rule applies to the `--target-dir` files only.
+- `migrate --alter` runs the reviewed statement as written, so it cannot be
+  combined with the flag.
 
 ### Apply the file
 
@@ -856,6 +1114,18 @@ statement 2:
 
 warning[destructive]:
   this change discards live data or structure
+
+warning[row-type-change]:
+  column "note" is dropped by the plan, which changes the table's row
+  type: a statement a session prepared before the change that returns the
+  whole row fails with SQLSTATE 0A000 ("cached plan must not change result
+  type") until the session prepares it again, and one that names the
+  column anywhere fails with SQLSTATE 42703 (undefined column) even when
+  prepared again — deploy application code that stops naming the column
+  before the plan runs
+
+docs:
+  https://github.com/block/pg-sprite/blob/main/docs/cli.md#what-the-application-sees-after-a-column-change
 
 plan:
   public.orders (PostgreSQL 16.15) — 2 statements, 2 steps to run, 0 refused
@@ -1631,7 +1901,7 @@ and row, checksum, and catch-up counters directly; that snapshot is the
 $ pg-sprite migrate --dry-run --json --alter "ALTER TABLE orders ADD COLUMN ref text UNIQUE" > plan.json; echo $?
 2
 $ jq -c '{format_version, table, disposition}' plan.json
-{"format_version": 59,"table":"orders","disposition":"rewrite-required"}
+{"format_version": 63,"table":"orders","disposition":"rewrite-required"}
 ```
 
 The exit code answers the question a pipeline asks first, without parsing

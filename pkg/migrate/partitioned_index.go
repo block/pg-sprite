@@ -190,6 +190,10 @@ func partitionedIndexFailureVerdict(st statement.Statement, err error) verdict.V
 		Statement: st.SQL(),
 		Table:     qualified(st),
 	}
+	if lost, ok := errors.AsType[*executor.PartitionedIndexLockLostError](err); ok {
+		v.Detail = partitionedIndexLockLostDetail(v.Table, lost)
+		return v
+	}
 	if _, commitUnknown := errors.AsType[*executor.CommitOutcomeUnknownError](err); commitUnknown {
 		v.Detail = fmt.Sprintf("outcome unknown: a COMMIT did not return success, so whether the last step of the partitioned index build committed "+
 			"cannot be established from the client; inspect the indexes of %s and its partitions, then run the same statement again to resume", v.Table)
@@ -202,6 +206,11 @@ func partitionedIndexFailureVerdict(st statement.Statement, err error) verdict.V
 	if fault, dataFault := partitionedIndexDataFault(err); dataFault {
 		v.PartitionedIndexFault = fault
 		v.Detail = partitionedIndexDataFaultDetail(v.Table, fault)
+		return v
+	}
+	if cancelled, ok := partitionedIndexCancel(err); ok {
+		v.PartitionedIndexCancel = partitionedIndexCancelField(cancelled)
+		v.Detail = partitionedIndexCancelDetail(v.Table, cancelled)
 		return v
 	}
 	if executor.Code(v.Code).Permanent() {
@@ -278,6 +287,81 @@ func partitionedIndexDataFaultDetail(table string, fault *verdict.PartitionedInd
 	return fmt.Sprintf("%s; the partitioned index build stopped there, %s, and %s invalid on %s — correct the rows, then run the same statement again: "+
 		"it drops that invalid index, builds it again, and resumes from what it had built, and a later partition whose rows break the index stops it the same way",
 		rowsViolateIndex("the rows of partition "+fault.Partition, fault.Index), partitionedBuildStoppedLeaves(table), fault.Index, fault.Partition)
+}
+
+// partitionedIndexCancel returns the *executor.PartitionedIndexCancelError
+// of a partitioned index build stopped by its caller or from outside. It
+// reports false for every other failure, and for a stop whose code an
+// unknown commit or an invariant violation decides, which keep their own
+// details.
+func partitionedIndexCancel(err error) (*executor.PartitionedIndexCancelError, bool) {
+	cancelled, ok := errors.AsType[*executor.PartitionedIndexCancelError](err)
+	if !ok {
+		return nil, false
+	}
+	switch cancelled.Code() {
+	case executor.CodeCancelledByCaller, executor.CodeCancelledExternally:
+		return cancelled, true
+	default:
+		return nil, false
+	}
+}
+
+// partitionedIndexCancelField is the verdict's typed account of what the
+// stopped build did with its ON ONLY indexes, nil when it has none to
+// report.
+func partitionedIndexCancelField(cancelled *executor.PartitionedIndexCancelError) *verdict.PartitionedIndexCancel {
+	if len(cancelled.Removed)+len(cancelled.Kept)+len(cancelled.Remaining) == 0 {
+		return nil
+	}
+	return &verdict.PartitionedIndexCancel{Removed: cancelled.Removed, Kept: cancelled.Kept, Remaining: cancelled.Remaining}
+}
+
+// partitionedIndexCancelDetail says what a stopped partitioned index build
+// removed and left, for the failed verdict's detail. A stop is resumable:
+// the partition indexes stay, and running the same statement again recovers
+// a failed partition build's leftover and resumes. A unique build removes
+// its ON ONLY indexes that nothing is attached to; the detail names them,
+// each kept with what dropping it costs, and each that remains with the
+// DROP INDEX that removes it.
+func partitionedIndexCancelDetail(table string, cancelled *executor.PartitionedIndexCancelError) string {
+	parts := []string{"the caller stopped the partitioned index build before it finished"}
+	if cancelled.Cause == nil {
+		parts = []string{"a partition's build was cancelled from outside pg-sprite, which stopped the partitioned index build before it finished"}
+	}
+	if len(cancelled.Removed) > 0 {
+		parts = append(parts, fmt.Sprintf("it removed %s, which no partition index was attached to, so no partition created later inherits it",
+			strings.Join(cancelled.Removed, ", ")))
+	}
+	for _, name := range cancelled.Kept {
+		parts = append(parts, fmt.Sprintf("it kept index %s, because partition indexes are attached under it, and a partition created later under %s gets it as a valid copy "+
+			"until the rerun finishes it; DROP INDEX %s would also drop the partition indexes attached under it, discarding the work built before the stop",
+			name, table, name))
+	}
+	for _, name := range cancelled.Remaining {
+		parts = append(parts, fmt.Sprintf("it left index %s, which a partition created later under %s gets as a valid copy, and the returned error says why; "+
+			"the rerun finishes it, or to back out, run DROP INDEX %s", name, table, name))
+	}
+	parts = append(parts, fmt.Sprintf("the partition indexes of %s built before the stop stay; run the same statement again to resume from them", table))
+	return strings.Join(parts, "; ")
+}
+
+// partitionedIndexLockLostDetail says what a partitioned index build whose
+// table lock was lost left, for the failed verdict's detail. Without the
+// lock the build drops nothing, so each index it left is named
+// with the statement that removes it; the code is invariant-violation, and
+// an operator inspects the catalog before rerunning or backing out.
+func partitionedIndexLockLostDetail(table string, lost *executor.PartitionedIndexLockLostError) string {
+	parts := []string{fmt.Sprintf("the table lock of %s was lost while the partitioned index build ran, so the build stopped and dropped nothing", table)}
+	for _, l := range lost.Leftovers {
+		parts = append(parts, fmt.Sprintf("it left index %s on %s; to back out, run %s",
+			pgx.Identifier{l.Schema, l.Index}.Sanitize(), pgx.Identifier{l.Schema, l.Table}.Sanitize(), l.Drop))
+	}
+	if lost.ReadBack != nil {
+		parts = append(parts, "the build could not read back what it left, so some of these may already be gone")
+	}
+	parts = append(parts, fmt.Sprintf("inspect the indexes of %s and its partitions and find what took the lock session, then run the same statement again to resume, or remove the indexes named", table))
+	return strings.Join(parts, "; ")
 }
 
 // partitionRows names the rows that broke the index: the partition's, when

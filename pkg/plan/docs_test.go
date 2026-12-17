@@ -72,6 +72,9 @@ func TestDocExamplesMatchPipelineOutput(t *testing.T) {
 		alter.Statements = append(alter.Statements, ps)
 	}
 	alter.Fingerprint = plan.Fingerprint(alter.Statements)
+	// The dropped column changes the table's row type, which the alter dry
+	// run reports (schemadiff.AlterRowTypeAdvisories).
+	alter.Advisories = []schemadiff.Advisory{{Kind: schemadiff.AdvisoryRowTypeChange, Column: "legacy_status", Change: schemadiff.ColumnDropped}}
 
 	diff := plan.NewReport(plan.SourceDiff)
 	diff.Schema, diff.Table, diff.ServerVersion = "app", "orders", "16.4"
@@ -93,6 +96,9 @@ func TestDocExamplesMatchPipelineOutput(t *testing.T) {
 		diff.Statements = append(diff.Statements, ps)
 	}
 	diff.Fingerprint = plan.Fingerprint(diff.Statements)
+	// The added column changes the table's row type, which a live diff
+	// reports (schemadiff.RowTypeAdvisories).
+	diff.Advisories = []schemadiff.Advisory{{Kind: schemadiff.AdvisoryRowTypeChange, Column: "region", Change: schemadiff.ColumnAdded}}
 
 	// Greenfield: no live table, so the desired statements are the plan,
 	// qualified onto the target schema, and the create path's shape checks
@@ -168,6 +174,9 @@ func TestDocListsEveryVocabularyValue(t *testing.T) {
 	}
 	for _, k := range schemadiff.AdvisoryKinds() {
 		values = append(values, string(k))
+	}
+	for _, c := range schemadiff.ColumnChanges() {
+		values = append(values, string(c))
 	}
 	for _, g := range suggest.Guidances() {
 		values = append(values, string(g))
