@@ -19,8 +19,8 @@ import (
 	"github.com/block/pg-sprite/pkg/statement"
 )
 
-// eventsPartitions is the desired partitions file both tests below plan:
-// one partition the live events parent lacks.
+// eventsPartitions is the desired partitions file the tests below plan:
+// one partition, which the events parent lacks until a test creates it.
 const eventsPartitions = `CREATE TABLE events_2026_01 PARTITION OF events
 	FOR VALUES FROM ('2026-01-01') TO ('2026-02-01');`
 
@@ -68,12 +68,9 @@ func TestPartitionChangesWithoutTemporaryPrivilege(t *testing.T) {
 	database := pgx.Identifier{strings.TrimPrefix(mustParseURL(t, databaseURL).Path, "/")}.Sanitize()
 	role := testutil.NewRole(t, admin, "LOGIN PASSWORD 'no-temporary'")
 	quotedRole := pgx.Identifier{role}.Sanitize()
-	t.Cleanup(func() {
-		// The role's grants live in this database; dropping them lets the
-		// role's own cleanup, which runs after this one, drop the role.
-		_, err := admin.Exec(context.WithoutCancel(t.Context()), "DROP OWNED BY "+quotedRole)
-		assert.NoError(t, err)
-	})
+	revokeOnCleanup(t, admin, fmt.Sprintf(`
+		REVOKE SELECT ON %[1]s.events FROM %[2]s;
+		REVOKE USAGE ON SCHEMA %[1]s FROM %[2]s`, schema, quotedRole))
 	_, err := admin.Exec(t.Context(), fmt.Sprintf(`
 		REVOKE TEMPORARY ON DATABASE %[1]s FROM PUBLIC;
 		REVOKE TEMPORARY ON DATABASE %[1]s FROM %[2]s;
@@ -90,17 +87,88 @@ func TestPartitionChangesWithoutTemporaryPrivilege(t *testing.T) {
 		t.Skip("this session cannot revoke TEMPORARY on the database")
 	}
 
-	roleURL := mustParseURL(t, databaseURL)
-	roleURL.User = url.UserPassword(role, "no-temporary")
-	rolePool, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: roleURL.String()})
-	require.NoError(t, err)
-	t.Cleanup(rolePool.Close)
-
-	err = planEventsPartitions(t, rolePool, schema)
+	err = planEventsPartitions(t, poolAs(t, databaseURL, role, "no-temporary"), schema)
 	require.ErrorIs(t, err, schemadiff.ErrPartitionScratchUnavailable)
 	var pgErr *pgconn.PgError
 	require.ErrorAs(t, err, &pgErr, "the server's error stays reachable")
 	assert.Equal(t, "42501", pgErr.Code, "insufficient_privilege")
+}
+
+// The temporary copy is built with LIKE, which reads the parent, so a role
+// that can create temporary tables but has no SELECT on the parent cannot
+// plan a partitions file either, and gets the same typed error.
+func TestPartitionChangesWithoutSelectOnTheParent(t *testing.T) {
+	databaseURL, admin, schema := newEventsParent(t)
+	role := testutil.NewRole(t, admin, "LOGIN PASSWORD 'no-select'")
+	quotedRole := pgx.Identifier{role}.Sanitize()
+	revokeOnCleanup(t, admin, fmt.Sprintf(`REVOKE USAGE ON SCHEMA %s FROM %s`, schema, quotedRole))
+	_, err := admin.Exec(t.Context(), fmt.Sprintf(`GRANT USAGE ON SCHEMA %s TO %s`, schema, quotedRole))
+	require.NoError(t, err)
+
+	err = planEventsPartitions(t, poolAs(t, databaseURL, role, "no-select"), schema)
+	require.ErrorIs(t, err, schemadiff.ErrPartitionScratchUnavailable)
+	var pgErr *pgconn.PgError
+	require.ErrorAs(t, err, &pgErr, "the server's error stays reachable")
+	assert.Equal(t, "42501", pgErr.Code, "insufficient_privilege")
+}
+
+// The temporary copy is built before the plan knows whether any partition
+// is missing, so a rerun of a file the parent already satisfies needs a
+// server that accepts writes too. The administrator plans nothing for the
+// file; a read-only session cannot plan it at all.
+func TestPartitionChangesWithNothingToPlanStillNeedsTheTemporaryCopy(t *testing.T) {
+	databaseURL, admin, schema := newEventsParent(t)
+	_, err := admin.Exec(t.Context(), fmt.Sprintf(`
+		CREATE TABLE %[1]s.events_2026_01 PARTITION OF %[1]s.events
+			FOR VALUES FROM ('2026-01-01') TO ('2026-02-01')`, schema))
+	require.NoError(t, err)
+	file, err := statement.ParseDesiredFile(eventsPartitions)
+	require.NoError(t, err)
+	desired, ok := file.Partitions()
+	require.True(t, ok, "the file is a partitions file")
+	changes, _, err := schemadiff.PartitionChanges(t.Context(), admin, schema, desired)
+	require.NoError(t, err)
+	require.Empty(t, changes, "the parent already holds every declared partition")
+
+	err = planEventsPartitions(t, readOnlyPool(t, databaseURL), schema)
+	require.ErrorIs(t, err, schemadiff.ErrPartitionScratchUnavailable)
+}
+
+// readOnlyPool connects to databaseURL with every transaction read-only,
+// which refuses the temporary copy's CREATE the way a hot standby does.
+func readOnlyPool(t *testing.T, databaseURL string) *pgxpool.Pool {
+	t.Helper()
+	readOnlyURL := mustParseURL(t, databaseURL)
+	query := readOnlyURL.Query()
+	query.Set("default_transaction_read_only", "on")
+	readOnlyURL.RawQuery = query.Encode()
+	pool, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: readOnlyURL.String()})
+	require.NoError(t, err)
+	t.Cleanup(pool.Close)
+	return pool
+}
+
+// revokeOnCleanup runs revokes, the statements that undo the grants a test
+// made to its throwaway role, when the test ends, so the role's own cleanup,
+// which runs after this one, can drop the role. Revoking by name works for
+// the grantor without superuser, which DROP OWNED BY does not.
+func revokeOnCleanup(t *testing.T, admin *pgxpool.Pool, revokes string) {
+	t.Helper()
+	t.Cleanup(func() {
+		_, err := admin.Exec(context.WithoutCancel(t.Context()), revokes)
+		assert.NoError(t, err)
+	})
+}
+
+// poolAs connects to databaseURL as role with password.
+func poolAs(t *testing.T, databaseURL, role, password string) *pgxpool.Pool {
+	t.Helper()
+	roleURL := mustParseURL(t, databaseURL)
+	roleURL.User = url.UserPassword(role, password)
+	pool, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: roleURL.String()})
+	require.NoError(t, err)
+	t.Cleanup(pool.Close)
+	return pool
 }
 
 // A server that accepts no writes, as a hot standby does, cannot create the
@@ -109,15 +177,8 @@ func TestPartitionChangesWithoutTemporaryPrivilege(t *testing.T) {
 // read_only_sql_transaction.
 func TestPartitionChangesOnAServerThatAcceptsNoWrites(t *testing.T) {
 	databaseURL, _, schema := newEventsParent(t)
-	readOnlyURL := mustParseURL(t, databaseURL)
-	query := readOnlyURL.Query()
-	query.Set("default_transaction_read_only", "on")
-	readOnlyURL.RawQuery = query.Encode()
-	readOnly, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: readOnlyURL.String()})
-	require.NoError(t, err)
-	t.Cleanup(readOnly.Close)
 
-	err = planEventsPartitions(t, readOnly, schema)
+	err := planEventsPartitions(t, readOnlyPool(t, databaseURL), schema)
 	require.ErrorIs(t, err, schemadiff.ErrPartitionScratchUnavailable)
 	var pgErr *pgconn.PgError
 	require.ErrorAs(t, err, &pgErr, "the server's error stays reachable")
