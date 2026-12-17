@@ -261,10 +261,13 @@ func TestAttachPartitionOnlineProvesAKeyNamingACollationOutsidePgCatalog(t *test
 	})
 }
 
-// A key expression that names an operator class has no expression text in
-// the printed key, so the proof has nothing to compare, and the attach is
-// refused before anything is added.
-func TestAttachPartitionOnlineRefusesAKeyExpressionWithAnOperatorClass(t *testing.T) {
+// A key expression that names the text_pattern_ops operator class
+// partitions by that class's operators (~>=~, ~<~), which compare byte by
+// byte, and the proofs compare the expression with them too, so the attach
+// scans neither table. Byte by byte 'éclair' sorts after 'm', so the
+// DEFAULT partition's row lies outside the new range and its exclusion
+// holds, where the database's linguistic collation would put it inside.
+func TestAttachPartitionOnlineProvesAKeyExpressionWithAnOperatorClass(t *testing.T) {
 	withAttachProofServer(t, func(t *testing.T, newFixture func(t *testing.T) attachProofFixture) {
 		f := newFixture(t)
 		f.exec(t, `
@@ -273,14 +276,45 @@ func TestAttachPartitionOnlineRefusesAKeyExpressionWithAnOperatorClass(t *testin
 				word text
 			) PARTITION BY RANGE (lower(word) text_pattern_ops);
 			CREATE TABLE %[1]s.words_default PARTITION OF %[1]s.words DEFAULT;
+			INSERT INTO %[1]s.words VALUES (1, 'Éclair'), (2, 'zebra');
 			CREATE TABLE %[1]s.words_a_to_m (
 				id bigint,
 				word text
-			)`)
+			);
+			INSERT INTO %[1]s.words_a_to_m VALUES (3, 'Apple'), (4, 'lemon')`)
 
-		f.requireRefusedAsUnprovable(t, "words", "words_a_to_m", "words_default", `ALTER TABLE %[1]s.words
+		f.requireAttachesWithoutAScan(t, "words", "words_a_to_m", "words_default", `ALTER TABLE %[1]s.words
 			ATTACH PARTITION words_a_to_m
-			FOR VALUES FROM ('a') TO ('m')`)
+			FOR VALUES FROM ('a') TO ('m')`,
+			"FOR VALUES FROM ('a') TO ('m')")
+	})
+}
+
+// A key expression that names COLLATE "C" partitions under "C", and the
+// proofs compare the expression under it the way the server relabels it,
+// so the attach scans neither table. In "C" 'éclair' sorts after 'm', so
+// the DEFAULT partition's row lies outside the new range and its exclusion
+// holds, where the database's linguistic collation would put it inside.
+func TestAttachPartitionOnlineProvesAKeyExpressionWithAnExplicitCollation(t *testing.T) {
+	withAttachProofServer(t, func(t *testing.T, newFixture func(t *testing.T) attachProofFixture) {
+		f := newFixture(t)
+		f.exec(t, `
+			CREATE TABLE %[1]s.words (
+				id bigint,
+				word text
+			) PARTITION BY RANGE (lower(word) COLLATE "C");
+			CREATE TABLE %[1]s.words_default PARTITION OF %[1]s.words DEFAULT;
+			INSERT INTO %[1]s.words VALUES (1, 'Éclair'), (2, 'zebra');
+			CREATE TABLE %[1]s.words_a_to_m (
+				id bigint,
+				word text
+			);
+			INSERT INTO %[1]s.words_a_to_m VALUES (3, 'Apple'), (4, 'lemon')`)
+
+		f.requireAttachesWithoutAScan(t, "words", "words_a_to_m", "words_default", `ALTER TABLE %[1]s.words
+			ATTACH PARTITION words_a_to_m
+			FOR VALUES FROM ('a') TO ('m')`,
+			"FOR VALUES FROM ('a') TO ('m')")
 	})
 }
 

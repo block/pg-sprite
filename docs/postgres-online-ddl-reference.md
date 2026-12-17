@@ -285,7 +285,7 @@ shows is the [`online-attach` execution contract](plan-report.md#execution-contr
 It takes `ATTACH PARTITION table DEFAULT` the same way, proving instead that the table holds
 no row of another partition's bound ([by hand](#attaching-a-table-as-the-default-partition)).
 It refuses a parent that has a `DEFAULT` partition unless the caller accepts its write window, a bound it cannot prove with a `CHECK`
-(such as an expression or collated partition key), and a parent index, key, or foreign key
+(such as a partition key of a composite type or under a nondeterministic collation), and a parent index, key, or foreign key
 it cannot give the table (such as an `EXCLUDE` constraint or a `DEFERRABLE` key); for
 those the manual steps below remain the
 online path, where you write the proof yourself

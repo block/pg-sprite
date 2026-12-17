@@ -28,13 +28,14 @@ import (
 // comparison, which the implication proof does not understand, and the key's
 // own operator-class operators with every value cast to the key's type, or
 // for a domain to its base type. The server's comparisons carry the key's
-// collation, which is the column's own unless the key names another with
-// an explicit COLLATE. For such a key the server relabels the column to its
-// operator class's input type, with no length modifier, under that
-// collation; each comparison writes the key the same way, as a cast under
-// the COLLATE, and the IS NOT NULL terms, which take no collation, stay on
-// the bare key. A bare COLLATE on a char(n) column would keep its length
-// modifier, and the implication proof would not match it.
+// collation, which is the column's or the expression's own unless the key
+// names another with an explicit COLLATE. For such a key the server
+// relabels the column or expression to its operator class's input type,
+// with no length modifier, under that collation; each comparison writes the
+// key the same way, as a cast under the COLLATE, and the IS NOT NULL terms,
+// which take no collation, stay on the bare key. A bare COLLATE on a
+// char(n) column would keep its length modifier, and the implication proof
+// would not match it.
 
 // errAttachBoundUnprovable is returned for a bound or partition key the
 // derivation cannot turn into a CHECK the server would accept as proof. The
@@ -58,9 +59,9 @@ type attachKeyColumn struct {
 	// collatable is whether the key's type has a collation.
 	collatable bool
 	// compared is the key as the comparisons write it: expr for a key that
-	// compares under its column's own collation, and for a key with an
-	// explicit COLLATE the column cast to its operator class's input type
-	// under that collation, such as
+	// compares under its column's or expression's own collation, and for a
+	// key with an explicit COLLATE expr cast to its operator class's input
+	// type under that collation, such as
 	// `CAST("code" AS bpchar) COLLATE "pg_catalog"."C"`.
 	compared string
 	// orderCollate is the COLLATE clause, with a leading space, of the
