@@ -22,6 +22,7 @@ import (
 	"github.com/block/pg-sprite/internal/testutil"
 	"github.com/block/pg-sprite/pkg/dbconn"
 	"github.com/block/pg-sprite/pkg/plan"
+	"github.com/block/pg-sprite/pkg/planner"
 	"github.com/block/pg-sprite/pkg/verdict"
 )
 
@@ -302,6 +303,39 @@ func TestDiffSourceDirRefusesATargetFileAndDropsTheScratchDatabase(t *testing.T)
 	assert.Equal(t, verdict.ExitCodeRefused, code, out.String())
 	assert.Contains(t, out.String(), "2 files: 0 with changes, 1 with no changes, 1 refused, 0 errors")
 	assert.Equal(t, before, scratchDatabases(t, admin))
+}
+
+// The scratch database's tables are empty, while the database the source
+// files describe holds rows, so a target file that adds a NOT NULL column
+// with no default is refused with not-null-without-default, as a plan
+// against that database refuses it.
+func TestDiffSourceDirRefusesANotNullColumnWithoutDefault(t *testing.T) {
+	scratchURL := testutil.StartPostgres(t)
+	source := writeDesiredTree(t, map[string]string{"users.sql": `CREATE TABLE users (
+    id bigint PRIMARY KEY
+);
+`})
+	target := writeDesiredTree(t, map[string]string{"users.sql": `CREATE TABLE users (
+    id bigint PRIMARY KEY,
+    tier text NOT NULL
+);
+`})
+	diff := &DiffCmd{SourceDir: source, TargetDir: target, ScratchURL: scratchURL, Schema: "public", JSON: true}
+
+	var out strings.Builder
+	err := diff.run(t.Context(), &out)
+	code, _ := exitStatus(err)
+	assert.Equal(t, verdict.ExitCodeRefused, code, out.String())
+
+	var report directoryReportForTest
+	require.NoError(t, json.Unmarshal([]byte(out.String()), &report), out.String())
+	require.Len(t, report.Files, 1)
+	var usersPlan plan.Report
+	require.NoError(t, json.Unmarshal(report.Files[0].Result, &usersPlan))
+	require.Len(t, usersPlan.Statements, 1)
+	assert.Equal(t, "ALTER TABLE public.users ADD COLUMN tier text NOT NULL", usersPlan.Statements[0].SQL)
+	require.Len(t, usersPlan.Statements[0].Decisions, 1)
+	assert.Equal(t, planner.ReasonNotNullWithoutDefault, usersPlan.Statements[0].Decisions[0].Reason)
 }
 
 // A --scratch-url role that cannot create a database is told what to grant,

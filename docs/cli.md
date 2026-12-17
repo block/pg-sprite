@@ -980,6 +980,11 @@ summary:
   never connects to `--url`, which the run refuses, also from `PGSPRITE_URL`.
 - Source files load with `--schema` first on the search path and `public`
   after it, as an apply runs them.
+- The scratch tables hold no rows, and the database the files describe
+  usually does, so every plan treats each source table as one that holds
+  rows. A target file that adds a `NOT NULL` column with no default is
+  refused with `not-null-without-default`, as a plan against that database
+  refuses it.
 - A source directory with no `.sql` file, or none left after `--exclude`, is
   an empty schema, so the first schema files of a project are planned as new.
 - Every source file must be a desired file: one that is not fails the run
