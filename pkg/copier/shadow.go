@@ -39,6 +39,30 @@ type Shadow interface {
 	ConversionFingerprint() string
 }
 
+// checkSource refuses a shadow whose source is not what the target
+// copies: a plain table's shadow is the table's own, in its schema. A
+// partition tree's root holds no rows, so its copy runs one partition at
+// a time, each with a shadow that pairs a partition of the tree, in the
+// root's schema, with its shadow partition; a shadow that pairs the root
+// itself is refused. That the source is a partition of this tree, and the
+// shadow a partition of another, is a catalog fact, which every guarded
+// write confirms (confirmPartitionPair).
+func checkSource(target preflight.CopySwapTarget, shadow Shadow) error {
+	if shadow.Schema() != target.Schema() {
+		return refuse(CauseShadowMismatch, nil, "shadow is for %s.%s, proof is for %s.%s", shadow.Schema(), shadow.SourceTable(), target.Schema(), target.Table())
+	}
+	if !target.Tree() {
+		if shadow.SourceTable() != target.Table() {
+			return refuse(CauseShadowMismatch, nil, "shadow is for %s.%s, proof is for %s.%s", shadow.Schema(), shadow.SourceTable(), target.Schema(), target.Table())
+		}
+		return nil
+	}
+	if shadow.SourceTable() == target.Table() {
+		return refuse(CauseShadowMismatch, nil, "shadow of %s.%s pairs the partition tree's root, which holds no rows; a tree is copied one partition at a time", target.Schema(), target.Table())
+	}
+	return nil
+}
+
 // checkShadow refuses a shadow proof that does not describe a copy into the
 // proven target's shadow: a nil or empty value, a shadow built for another
 // table, a shadow that is the source itself by name or by relation, a proof
@@ -56,8 +80,8 @@ func checkShadow(target preflight.CopySwapTarget, shadow Shadow) error {
 	if shadow.ShadowTable() == "" {
 		return refuse(CauseShadowMismatch, nil, "shadow proof is empty")
 	}
-	if shadow.Schema() != target.Schema() || shadow.SourceTable() != target.Table() {
-		return refuse(CauseShadowMismatch, nil, "shadow is for %s.%s, proof is for %s.%s", shadow.Schema(), shadow.SourceTable(), target.Schema(), target.Table())
+	if err := checkSource(target, shadow); err != nil {
+		return err
 	}
 	if shadow.ShadowTable() == shadow.SourceTable() {
 		return refuse(CauseShadowMismatch, nil, "shadow of %s.%s is the source table itself", target.Schema(), target.Table())
