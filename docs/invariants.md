@@ -895,7 +895,12 @@ native and copy-and-swap executors; before a native step, a create step that add
 an attach proof's `ADD` or `DROP` of its CHECK, or the online `ATTACH PARTITION` itself
 (`pkg/executor/attach_proof.go`, `pkg/executor/attach_partition.go`, and the flow that composes
 them, `pkg/executor/attach_partition_flow.go`, whose index step's `USING INDEX` and foreign key
-step's `ADD ... NOT VALID` request their locks under `lock_timeout` without this wait) first requests its lock, it waits outside the lock queue while a reader or writer that has held a conflicting
+step's `ADD ... NOT VALID` request their locks under `lock_timeout` without this wait), or the online
+partitioned retype's swap (`pkg/executor/partitioned_retype_swap.go`: its one `ACCESS EXCLUSIVE`
+window on the tree is a bounded native attempt whose transaction drops the partitioned indexes,
+runs the `ALTER`, and attaches the copies, and rolls back when the statement rebuilt or dropped an
+index it must keep, so the window holds only catalog changes;
+`TestRetypePartitionedColumnRollsBackARetypeThatRebuildsTheCopies`) first requests its lock, it waits outside the lock queue while a reader or writer that has held a conflicting
 lock on a table the step locks, across two reads of `pg_locks`, keeps holding it, for at most
 `RetryPolicy.HolderWait` (30 s in `DefaultRetryPolicy`), one deadline bounding the wait and its reads, then
 requests its lock under its lock budget once the holder is gone, and ends without requesting it, with

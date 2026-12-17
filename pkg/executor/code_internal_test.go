@@ -38,8 +38,8 @@ func TestOutcomeCodeMapsTheOnlineAttachSteps(t *testing.T) {
 		{name: "index not ready", err: fmt.Errorf("attach app.t_2027: %w", errAttachIndexNotReady), want: CodeAttachPartitionNotReady},
 		{name: "foreign key not ready", err: fmt.Errorf("attach app.t_2027: %w", errAttachForeignKeyNotReady), want: CodeAttachPartitionNotReady},
 		{name: "index incomplete", err: fmt.Errorf("%w: the parent's indexes changed", errAttachIndexIncomplete), want: CodeAttachPartitionNotReady},
-		{name: "retype index shape", err: fmt.Errorf("%w: app.t_k backs a constraint", errRetypeIndexShape), want: CodePartitionedRetypeIndexShape},
-		{name: "retype tree changed", err: fmt.Errorf("%w: partition app.t_2028 is no longer under app.t_k", errRetypeTreeChanged), want: CodePartitionedRetypeTreeChanged},
+		{name: "retype index shape", err: fmt.Errorf("%w: app.t_k backs a constraint", ErrRetypeIndexShape), want: CodePartitionedRetypeIndexShape},
+		{name: "retype tree changed", err: fmt.Errorf("%w: partition app.t_2028 is no longer under app.t_k", ErrRetypeTreeChanged), want: CodePartitionedRetypeTreeChanged},
 		// The foreign key step runs the partitioned foreign key build's leaf
 		// step, whose refusals keep their own codes under the step's wrap.
 		{name: "leaf foreign key name taken", err: fmt.Errorf("give app.t_2027 the foreign key t_fk: %w", ErrPartitionedForeignKeyNameTaken), want: CodePartitionedForeignKeyNameTaken},

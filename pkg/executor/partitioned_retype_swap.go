@@ -39,8 +39,11 @@ type retypeSwap struct {
 	tableOID      uint32
 	schema, table string
 	columns       []string
-	// copies maps each partitioned index's OID to its copies.
+	// copies maps each partitioned index's OID to its copies, and builtFor
+	// to its qualified name as the run read it when it built them, which
+	// names an index the swap no longer finds.
 	copies     map[uint32][]retypeIndexCopy
+	builtFor   map[uint32]string
 	searchPath []string
 
 	// Read by before, under the tree's lock, for after.
@@ -69,8 +72,8 @@ func (s *retypeSwap) before(ctx context.Context, tx pgx.Tx) error {
 		return err
 	}
 	if oid != s.tableOID {
-		return fmt.Errorf("%w: ST-7: %s is table %d, not the table %d the run read",
-			ErrInvariantViolation, qualifiedName(s.schema, s.table), oid, s.tableOID)
+		return fmt.Errorf("%w: ST-7: %s is no longer the table the run read; another table took its name",
+			ErrInvariantViolation, qualifiedName(s.schema, s.table))
 	}
 	trees, err := readRetypeIndexTrees(ctx, tx, s.tableOID, s.columns)
 	if err != nil {
@@ -101,18 +104,20 @@ func (s *retypeSwap) before(ctx context.Context, tx pgx.Tx) error {
 // definition.
 func (s *retypeSwap) requireCovered(ctx context.Context, q querier, trees []retypeIndexTree) error {
 	roots := make([]uint32, 0, len(trees))
+	names := make([]string, 0, len(trees))
 	for _, tree := range trees {
 		roots = append(roots, tree.root().oid)
+		names = append(names, tree.root().qualified())
 	}
 	built := slices.Sorted(maps.Keys(s.copies))
 	if !slices.Equal(slices.Sorted(slices.Values(roots)), built) {
-		return fmt.Errorf("%w: the partitioned indexes reading %s are %v, the copies were built for %v",
-			errRetypeTreeChanged, strings.Join(s.columns, ", "), roots, built)
+		return fmt.Errorf("%w: the partitioned indexes reading %s are %q; the copies were built for %q",
+			ErrRetypeTreeChanged, strings.Join(s.columns, ", "), names, slices.Sorted(maps.Values(s.builtFor)))
 	}
 	for _, tree := range trees {
 		root := tree.root()
 		if !root.valid {
-			return fmt.Errorf("%w: %s is no longer valid", errRetypeTreeChanged, root.qualified())
+			return fmt.Errorf("%w: %s is no longer valid", ErrRetypeTreeChanged, root.qualified())
 		}
 		if err := tree.requireCarriable(); err != nil {
 			return err
@@ -122,7 +127,7 @@ func (s *retypeSwap) requireCovered(ctx context.Context, q querier, trees []rety
 			return err
 		}
 		if !found {
-			return fmt.Errorf("%w: %s is gone", errRetypeTreeChanged, root.qualified())
+			return fmt.Errorf("%w: %s is gone", ErrRetypeTreeChanged, root.qualified())
 		}
 		rootKey, err := rootFacts.definitionKey()
 		if err != nil {
@@ -132,11 +137,11 @@ func (s *retypeSwap) requireCovered(ctx context.Context, q querier, trees []rety
 		copies := s.copies[root.oid]
 		if len(leaves) != len(copies) {
 			return fmt.Errorf("%w: %s has %d leaf partitions, and %d copies were built",
-				errRetypeTreeChanged, root.qualified(), len(leaves), len(copies))
+				ErrRetypeTreeChanged, root.qualified(), len(leaves), len(copies))
 		}
 		for _, cp := range copies {
 			if _, ok := leaves[cp.partition.oid]; !ok {
-				return fmt.Errorf("%w: partition %s is no longer under %s", errRetypeTreeChanged, cp.partition.qualified(), root.qualified())
+				return fmt.Errorf("%w: partition %s is no longer under %s", ErrRetypeTreeChanged, cp.partition.qualified(), root.qualified())
 			}
 			if err := requireCopyStands(ctx, q, cp, rootKey); err != nil {
 				return err
@@ -155,14 +160,14 @@ func requireCopyStands(ctx context.Context, q querier, cp retypeIndexCopy, rootK
 	}
 	if !found || idx.name != cp.index.name {
 		return fmt.Errorf("%w: the copy %s on partition %s is gone",
-			errRetypeTreeChanged, qualifiedName(cp.index.schema, cp.index.name), cp.partition.qualified())
+			ErrRetypeTreeChanged, qualifiedName(cp.index.schema, cp.index.name), cp.partition.qualified())
 	}
 	if _, err := judgeIndexOccupant(idx, cp.partition, "i", rootKey); err != nil {
 		return err
 	}
 	if !idx.valid {
 		return fmt.Errorf("%w: the copy %s on partition %s is no longer valid",
-			errRetypeTreeChanged, qualifiedName(idx.schema, idx.name), cp.partition.qualified())
+			ErrRetypeTreeChanged, qualifiedName(idx.schema, idx.name), cp.partition.qualified())
 	}
 	return nil
 }

@@ -60,7 +60,7 @@ func (t retypeIndexTree) leaves() map[uint32]retypeIndexNode {
 	return leaves
 }
 
-// requireCarriable refuses, with errRetypeIndexShape, a tree whose
+// requireCarriable refuses, with ErrRetypeIndexShape, a tree whose
 // partitioned index is invalid, and a tree with an index whose role or
 // setting the swap's replacement would not have: a replica identity or
 // clustering index, an index in a tablespace of its own, one with storage
@@ -94,7 +94,7 @@ func (t retypeIndexTree) requireCarriable() error {
 		default:
 			continue
 		}
-		return fmt.Errorf("%w: %s %s, which the index that replaces it would not carry", errRetypeIndexShape, n.qualified(), why)
+		return fmt.Errorf("%w: %s %s, which the index that replaces it would not carry", ErrRetypeIndexShape, n.qualified(), why)
 	}
 	return nil
 }
@@ -130,10 +130,11 @@ const retypeIndexRootsSQL = `
 			JOIN pg_catalog.pg_class c ON c.oid OPERATOR(pg_catalog.=) i.inhrelid
 			WHERE c.relkind OPERATOR(pg_catalog.=) 'p'
 		)
-		SELECT DISTINCT x.indexrelid, ic.relname
+		SELECT DISTINCT x.indexrelid, ns.nspname, ic.relname
 		FROM tree t
 		JOIN pg_catalog.pg_index x ON x.indrelid OPERATOR(pg_catalog.=) t.relid
 		JOIN pg_catalog.pg_class ic ON ic.oid OPERATOR(pg_catalog.=) x.indexrelid
+		JOIN pg_catalog.pg_namespace ns ON ns.oid OPERATOR(pg_catalog.=) ic.relnamespace
 		JOIN pg_catalog.pg_attribute a
 		  ON a.attrelid OPERATOR(pg_catalog.=) t.relid
 		 AND a.attnum OPERATOR(pg_catalog.>) 0
@@ -191,18 +192,17 @@ func readRetypeIndexTrees(ctx context.Context, q querier, tableOID uint32, colum
 	if err != nil {
 		return nil, fmt.Errorf("list the partitioned indexes reading %s: %w", strings.Join(columns, ", "), err)
 	}
-	var name string
-	var root uint32
-	var roots []uint32
-	if _, err := pgx.ForEachRow(rows, []any{&root, &name}, func() error {
+	var root retypeIndexNode
+	var roots []retypeIndexNode
+	if _, err := pgx.ForEachRow(rows, []any{&root.oid, &root.schema, &root.name}, func() error {
 		roots = append(roots, root)
 		return nil
 	}); err != nil {
 		return nil, fmt.Errorf("list the partitioned indexes reading %s: %w", strings.Join(columns, ", "), err)
 	}
 	trees := make([]retypeIndexTree, 0, len(roots))
-	for _, oid := range roots {
-		tree, err := readRetypeIndexTree(ctx, q, oid)
+	for _, root := range roots {
+		tree, err := readRetypeIndexTree(ctx, q, root)
 		if err != nil {
 			return nil, err
 		}
@@ -211,11 +211,12 @@ func readRetypeIndexTrees(ctx context.Context, q querier, tableOID uint32, colum
 	return trees, nil
 }
 
-// readRetypeIndexTree reads the tree of the partitioned index oid.
-func readRetypeIndexTree(ctx context.Context, q querier, oid uint32) (retypeIndexTree, error) {
-	rows, err := q.Query(ctx, retypeIndexTreeSQL, oid)
+// readRetypeIndexTree reads the tree of the partitioned index root, which
+// names it by its OID, schema, and name as the run listed it.
+func readRetypeIndexTree(ctx context.Context, q querier, root retypeIndexNode) (retypeIndexTree, error) {
+	rows, err := q.Query(ctx, retypeIndexTreeSQL, root.oid)
 	if err != nil {
-		return nil, fmt.Errorf("read the tree of index %d: %w", oid, err)
+		return nil, fmt.Errorf("read the tree of index %s: %w", root.qualified(), err)
 	}
 	var tree retypeIndexTree
 	var n retypeIndexNode
@@ -224,10 +225,10 @@ func readRetypeIndexTree(ctx context.Context, q querier, oid uint32) (retypeInde
 		tree = append(tree, n)
 		return nil
 	}); err != nil {
-		return nil, fmt.Errorf("read the tree of index %d: %w", oid, err)
+		return nil, fmt.Errorf("read the tree of index %s: %w", root.qualified(), err)
 	}
 	if len(tree) == 0 {
-		return nil, fmt.Errorf("%w: index %d is gone", errRetypeTreeChanged, oid)
+		return nil, fmt.Errorf("%w: index %s is gone", ErrRetypeTreeChanged, root.qualified())
 	}
 	return tree, nil
 }

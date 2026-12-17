@@ -926,9 +926,9 @@ func sentinelCode(err error) Code {
 		return CodeAttachPartitionParentChanged
 	case attachNotReady(err):
 		return CodeAttachPartitionNotReady
-	case errors.Is(err, errRetypeIndexShape):
+	case errors.Is(err, ErrRetypeIndexShape):
 		return CodePartitionedRetypeIndexShape
-	case errors.Is(err, errRetypeTreeChanged):
+	case errors.Is(err, ErrRetypeTreeChanged):
 		return CodePartitionedRetypeTreeChanged
 	case errors.Is(err, ErrEmptySequence):
 		return CodeEmptySequence
