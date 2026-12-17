@@ -222,13 +222,14 @@ func (f *partitionedIndexFlow) removeUnwindRoots(ctx context.Context, roots []re
 		// INV: LK-1 — the lock session's keepalive reports a loss only
 		// some time after it, so a drop that relies on the exclusion proves
 		// it here, in its own transaction, under the tree's lock: the
-		// table's advisory lock is held, in this database, by the lock's
-		// own session. A nil lock is the online attach's index step, which
-		// runs inside the attach's own lock and is not proven here.
-		if lock != nil {
-			if err := confirmLockInPoolDatabase(ctx, tx, lock, f.req.schema, f.req.table); err != nil {
-				return fmt.Errorf("prove the table lock before dropping the indexes of %s: %w", table, err)
-			}
+		// advisory lock of the table the run locked (the build's own, or the
+		// online attach's parent) is held, in this database, by the lock's
+		// own session.
+		if lock == nil {
+			return fmt.Errorf("%w: LK-1: no table lock to prove before dropping the indexes of %s", ErrInvariantViolation, table)
+		}
+		if err := confirmLockInPoolDatabase(ctx, tx, lock, f.lockSchema, f.lockTable); err != nil {
+			return fmt.Errorf("prove the table lock before dropping the indexes of %s: %w", table, err)
 		}
 		var expectGone []uint32
 		for _, root := range roots {

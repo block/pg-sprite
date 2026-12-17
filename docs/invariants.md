@@ -852,9 +852,11 @@ and names what it left as `PartitionedIndexLockLostError.Leftovers`, each with i
 (`TestBuildPartitionedIndexNamesWhatItLeftWhenItsLockSessionIsTerminated`,
 `TestALostLockAfterADataFaultNamesWhatTheBuildLeftAndDropsNothing`); `pkg/executor`
 `AttachPartitionOnline` (`pkg/executor/attach_partition_flow.go`) holds the parent's lock the
-same way, through the same `runUnderParentLock`, for every step from the proofs to the `ATTACH`,
+same way, through the same `runUnderParentLockThen`, for every step from the proofs to the `ATTACH`,
 so a second run on the parent is refused with `TableLockHeldError` before it reads anything
-(`TestAttachPartitionOnlineRefusesASecondRunOnTheSameParent`); `CreatePartitionOnline`
+(`TestAttachPartitionOnlineRefusesASecondRunOnTheSameParent`), and a lost lock while its index
+step builds a partitioned table's index drops nothing and names that build's leftovers the same
+way (`TestAttachPartitionOnlineNamesWhatItsIndexStepLeftWhenItsLockSessionIsTerminated`); `CreatePartitionOnline`
 (`pkg/executor/create_partition_online.go`) runs through the same flow, so the lock also covers
 its create of the table before the attach; `pkg/executor` `DropAttachLeftovers`
 (`pkg/executor/attach_leftovers.go`) holds it through the same `runUnderParentLock` while it
@@ -1255,7 +1257,9 @@ A stopped unique build removes, with the same proof and drop, only its own `ON O
 indexes that no index is attached under, bounded as LK-2 requires
 ([a stopped unique build](partitioned-index-build-design.md#a-stopped-unique-build)).
 Every drop after a stop of `BuildPartitionedIndex` first proves, in its own transaction, that
-the table's advisory lock is held by the run's lock session (LK-1); a lock it cannot prove,
+the table's advisory lock is held by the run's lock session (LK-1), and so does the online
+attach's, after its index step's partitioned build stops, for the attach's lock on the parent
+(`TestAttachPartitionOnlineDropsTheTablesUniqueIndexWhenItsBuildIsStopped`); a lock it cannot prove,
 or one already reported lost, drops nothing, and a lost lock's error names what the run left
 as `PartitionedIndexLockLostError.Leftovers`.
 The one invalid index the diff does drop is a partitioned table's unfinished build's

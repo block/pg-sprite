@@ -337,6 +337,8 @@ invalid index, and a unique build first removes its `ON ONLY` indexes that no pa
 index is attached to. One it kept or could not remove is named in the error with the plain
 `DROP INDEX` that finishes the rollback above
 ([a stopped unique build](partitioned-index-build-design.md#a-stopped-unique-build)).
+The online attach does the same for the index it builds on a table to attach that is itself
+partitioned ([in an online attach](partitioned-index-build-design.md#in-an-online-attach)).
 A build whose table lock was lost (`invariant-violation`, matching `dbconn.ErrTableLockLost`)
 drops nothing at all, a unique build's data-fault unwind included; its error, a
 `*PartitionedIndexLockLostError`, lists in `Leftovers` each invalid index the build left,
