@@ -39,6 +39,7 @@ func tableColumns() []column {
 		{"updated_at", "timestamptz NOT NULL"},
 		{"shadow_proof", "jsonb"},
 		{"statement", "text"},
+		{"partition_progress", "jsonb"},
 	}
 }
 
