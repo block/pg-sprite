@@ -518,6 +518,13 @@ concurrently is.
 | `invariant-violation` | yes | A breach of the invariant registry; never a retry candidate. It outranks every other code: an error that carries the breach maps here whichever typed failure wraps it, and the typed errors' own `Code()` methods agree. A partitioned index build whose table lock was lost drops nothing and returns `*executor.PartitionedIndexLockLostError`, whose `Leftovers` name each invalid index the build left with the `DROP` statement that removes it ([design](partitioned-index-build-design.md#locks-and-budgets)) |
 | `execution-failed` | no | Fallback for a failure outside the typed set — an operational error to investigate, not a refusal to branch on. It also carries a copy-and-swap step outside the cutover that waited out the run's lock timeout: match `*pgconn.PgError` with SQLSTATE `55P03` in the returned error to tell a reader in the way from another failure, and run the same command again to resume |
 
+A reviewed table quarantine (`executor.ExecuteQuarantineTable`) stands in for the
+`DROP TABLE` its plan reviewed, so it makes every check that drop makes and returns the same
+codes: `table-not-found`, `dropped-object-drift`, `dropped-object-has-descendants`,
+`dropped-table-has-parent`, and `dropped-table-has-dependents`. Where the rows above say
+"nothing was dropped", a quarantine's error says "nothing was moved", and the table is
+still where it was.
+
 `slot-lag-exceeded` is not permanent, but whether a resume goes on depends on its `cause`.
 A `wal-retained` or `wal-retained-hard-limit` stop can resume under the same ceiling once
 the transaction holding the WAL ends or the write rate drops. A `stream-behind` stop is

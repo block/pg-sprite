@@ -213,6 +213,7 @@ func TestExecuteDropTableRefusesTablesInAHierarchy(t *testing.T) {
 			err := dropTable(t, pool, schema, tc.table, plannedTableDefinition(t, pool, schema, tc.table))
 			require.ErrorIs(t, err, tc.want)
 			assert.Equal(t, tc.code, executor.OutcomeCode(err))
+			assert.ErrorContains(t, err, "nothing was dropped")
 			assert.True(t, relationExists(t, pool, schema, tc.table), "a refused drop drops nothing")
 		})
 	}
@@ -230,6 +231,7 @@ func TestExecuteDropTableRefusesATableAViewReads(t *testing.T) {
 	err = dropTable(t, pool, schema, "t", plannedTableDefinition(t, pool, schema, "t"))
 	require.ErrorIs(t, err, executor.ErrDroppedTableHasDependents)
 	assert.Equal(t, executor.CodeDroppedTableHasDependents, executor.OutcomeCode(err))
+	assert.ErrorContains(t, err, "nothing was dropped")
 	assert.True(t, relationExists(t, pool, schema, "t"))
 	assert.True(t, relationExists(t, pool, schema, "t_notes"))
 }
