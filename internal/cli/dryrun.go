@@ -12,6 +12,7 @@ import (
 	"github.com/block/pg-sprite/pkg/plan"
 	"github.com/block/pg-sprite/pkg/planner"
 	"github.com/block/pg-sprite/pkg/router"
+	"github.com/block/pg-sprite/pkg/schemadiff"
 	"github.com/block/pg-sprite/pkg/statement"
 	"github.com/block/pg-sprite/pkg/verdict"
 )
@@ -353,8 +354,30 @@ func (c *MigrateCmd) runDryRun(ctx context.Context, out io.Writer) error {
 			report.Statements[i].ExecSQL = execSQL
 		}
 	}
+	if report.Advisories, err = alterAdvisories(report, canonical, facts.Classifier); err != nil {
+		return err
+	}
 	report.Fingerprint = report.ComputeFingerprint()
 	return c.writeDryRunReport(out, st, report)
+}
+
+// alterAdvisories names each column the canonical statement adds, drops,
+// or retypes on the live table described by facts, which changes the
+// table's row type and fails the application's prepared statements on it,
+// as a desired-state plan does. An operation that leaves the live table as
+// it is, such as ADD COLUMN IF NOT EXISTS of a column the table has, names
+// nothing. Explanatory: the fingerprint does not cover it. A report on a
+// missing table carries none: it has no prepared statements to break, and
+// the plan is refused.
+func alterAdvisories(report plan.Report, canonical string, facts planner.Facts) ([]schemadiff.Advisory, error) {
+	if tableMissing(report) {
+		return nil, nil
+	}
+	ops, err := statement.ParseOps(canonical)
+	if err != nil {
+		return nil, fmt.Errorf("parse operations of %q: %w", canonical, err)
+	}
+	return schemadiff.AlterRowTypeAdvisories(planner.RowTypeOps(ops, facts)), nil
 }
 
 // writeDryRunReport prints the dry run's plan report for st, as JSON or

@@ -473,9 +473,12 @@ func failureVerdict(st statement.Statement, err error,
 	unknown := errors.As(err, new(*executor.CommitOutcomeUnknownError))
 	leftover, indexFault := indexBuildFaultDetail(err)
 	published, _ := errors.AsType[*executor.PublishedColumnError](err)
+	waited, _ := errors.AsType[*executor.LockWaitError](err)
 	var stepErr *executor.SequenceStepError
 	if !errors.As(err, &stepErr) {
 		switch {
+		case waited != nil:
+			v.Detail = "execution failed; nothing committed — " + notAttemptedDetail(waited)
 		case unknown:
 			v.Detail = fmt.Sprintf("outcome unknown: the COMMIT did not return success, "+
 				"so whether the change committed cannot be established from the client — inspect the catalog for %s before retrying",
@@ -504,6 +507,14 @@ func failureVerdict(st statement.Statement, err error,
 		return v
 	}
 	switch {
+	case waited != nil && len(v.ExecutedSQL) > 0:
+		v.Detail = fmt.Sprintf("sequence step %d of %d failed; the %d committed steps' state remains — %s",
+			stepErr.Step, stepErr.Total, len(v.ExecutedSQL), notAttemptedDetail(waited))
+		return v
+	case waited != nil:
+		v.Detail = fmt.Sprintf("sequence step %d of %d failed; no earlier steps had committed — %s",
+			stepErr.Step, stepErr.Total, notAttemptedDetail(waited))
+		return v
 	case len(v.ExecutedSQL) > 0:
 		v.Detail = fmt.Sprintf("sequence step %d of %d failed; the %d committed steps' state remains — the planner sequence's partial-failure contract says how a retry resumes",
 			stepErr.Step, stepErr.Total, len(v.ExecutedSQL))
@@ -532,6 +543,13 @@ func failureVerdict(st statement.Statement, err error,
 		v.Detail = fmt.Sprintf("sequence step %d of %d: %v", stepErr.Step, stepErr.Total, stepErr.Err)
 	}
 	return v
+}
+
+// notAttemptedDetail says that a step whose wait outside the lock queue
+// ended on its own error never requested its lock, so no attempt of it ran
+// to roll back. A desired-state create says the same (createFailureDetail).
+func notAttemptedDetail(waited *executor.LockWaitError) string {
+	return fmt.Sprintf("the step was not attempted: it ended while waiting outside the lock queue for its lock, so nothing was executed: %v; Code names the outcome", waited.Err)
 }
 
 // indexBuildFaultDetail says what a concurrent index build that failed on

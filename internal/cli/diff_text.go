@@ -3,6 +3,7 @@ package cli
 import (
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -16,6 +17,11 @@ import (
 // build sends the operator: the runbook that proves an entry abandoned
 // before removing it.
 const invalidIndexRunbookURL = "https://github.com/block/pg-sprite/blob/main/docs/invalid-index-recovery.md"
+
+// rowTypeChangeGuideURL is where an advisory about a column change sends the
+// operator: what the application's prepared statements see after it, which
+// drivers prepare again on their own, and how to avoid the error.
+const rowTypeChangeGuideURL = "https://github.com/block/pg-sprite/blob/main/docs/cli.md#what-the-application-sees-after-a-column-change"
 
 // writeDiffText renders the derived convergence plan in the same
 // compiler-diagnostic grammar as the dry-run report: one labeled entry per
@@ -34,9 +40,10 @@ const invalidIndexRunbookURL = "https://github.com/block/pg-sprite/blob/main/doc
 // cause on the plan, and the renderer prints its description as a trailing
 // note on the refused statement — the executor's explanation, which the
 // typed reason alone does not carry. The plan's advisories — the invalid
-// indexes the diff observed and declined to drop — render as warnings after
-// the statements, with the typed kind as the rule code, so an empty plan
-// over a table carrying debris never reads as converged. framing.preflight
+// indexes the diff observed and declined to drop, and the columns whose
+// change fails the application's prepared statements — render as warnings
+// after the statements, with the typed kind as the rule code, so an empty
+// plan over a table carrying debris never reads as converged. framing.preflight
 // is the copy-and-swap policy a desired-state dry run ran the route's
 // preflight under, once against the live table as the run's admission
 // does, or nil when none ran, as for diff; with it, each copy-and-swap
@@ -224,23 +231,39 @@ func desiredPreflightRead(preflight *copySwapRunFlags, i int) copySwapPreflightR
 }
 
 // writeAdvisoryDiagnostics renders each plan advisory as a warning whose
-// rule code is the typed kind, followed by one docs pointer at the
-// invalid-index runbook when an advisory is about an invalid index.
+// rule code is the typed kind, followed by one docs entry pointing at the
+// invalid-index runbook when an advisory is about an invalid index, and at
+// the guide to what the application sees when one is about a column change.
 // A warning, not an error: the plan stays executable and the diff's exit
-// code is unchanged — the operator is being told what the plan will not do.
+// code is unchanged — the operator is being told what the plan will not do,
+// or what it does outside the table.
 func writeAdvisoryDiagnostics(w *stickyWriter, advisories []schemadiff.Advisory) {
-	if len(advisories) == 0 {
+	var docs []string
+	for _, a := range advisories {
+		w.diag("warning", string(a.Kind), a.Subject()+" "+a.Description())
+		if url := advisoryDocsURL(a.Kind); url != "" && !slices.Contains(docs, url) {
+			docs = append(docs, url)
+		}
+	}
+	if len(docs) == 0 {
 		return
 	}
-	invalidIndex := false
-	for _, a := range advisories {
-		w.diag("warning", string(a.Kind), a.Subject()+" "+a.Kind.Description())
-		invalidIndex = invalidIndex || a.Kind.IsInvalidIndex()
+	w.entry("docs:")
+	for _, url := range docs {
+		w.printf("  %s\n", url)
 	}
-	if invalidIndex {
-		w.entry("docs:")
-		w.printf("  %s\n", invalidIndexRunbookURL)
+}
+
+// advisoryDocsURL is the page an advisory of kind sends the operator to, or
+// "" for a kind whose description is the whole answer.
+func advisoryDocsURL(kind schemadiff.AdvisoryKind) string {
+	switch {
+	case kind.IsInvalidIndex():
+		return invalidIndexRunbookURL
+	case kind == schemadiff.AdvisoryRowTypeChange:
+		return rowTypeChangeGuideURL
 	}
+	return ""
 }
 
 // partitionAdvisories reports whether every advisory is about a partition
