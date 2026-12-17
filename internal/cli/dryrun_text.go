@@ -43,12 +43,16 @@ func writeDryRunText(out io.Writer, pal palette, report plan.Report) error {
 // runs a statement through copy-and-swap names.
 func writeDryRunTextWithCopySwapFlags(out io.Writer, pal palette, report plan.Report, flags copySwapRunFlags) error {
 	w := &stickyWriter{out: out, pal: pal}
+	if report.CommentsRemoved {
+		w.diag("note", "", "the submitted statement's comments were removed before it was planned; this is the plan, and the fingerprint, of the statement without them")
+	}
 	steps, refused := 0, 0
 	for i, ps := range report.Statements {
 		s, r := writeStatementDiagnostics(w, i+1, ps, "pg-sprite", "", copySwapPreflightRan)
 		steps += s
 		refused += r
 	}
+	writeAdvisoryDiagnostics(w, report.Advisories)
 	if tableMissing(report) {
 		w.diag("error", "table-not-found",
 			fmt.Sprintf("the target table %s.%s does not exist — classification fell back to zero facts (the conservative worst case), and running without --dry-run would fail", report.Schema, report.Table))
@@ -531,6 +535,8 @@ func targetText(report plan.Report) string {
 		fmt.Fprintf(&b, "%s.%s", report.Schema, report.Table)
 	case report.Type != "":
 		fmt.Fprintf(&b, "enum type %s.%s", report.Schema, report.Type)
+	case report.Extension != "":
+		fmt.Fprintf(&b, "extension %s", report.Extension)
 	case report.Sequence != "":
 		fmt.Fprintf(&b, "sequence %s.%s", report.Schema, report.Sequence)
 	default:
@@ -642,6 +648,8 @@ func verdictText(r verdict.Reason) string {
 			"If the file changes it under the same name on a partitioned table, the drop would leave writes checked against no key until the new one is added, so declare the changed key under a new name; " +
 			"if the plan also retypes a column, or drops one beside an added column that may rewrite the table, it would drop this key before adding the new one, so apply the column change on its own first, then the foreign key change; " +
 			"if a desired file cannot declare it, since it references another schema or its own table through a standalone unique index, run the statement with pg-sprite migrate --alter to remove it"
+	case verdict.ReasonForeignKeyRefused:
+		return "this run refuses foreign keys (--refuse-foreign-keys), and this statement adds one. Remove the foreign key from the desired file"
 	default:
 		return string(r)
 	}

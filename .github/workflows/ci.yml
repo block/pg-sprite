@@ -26,6 +26,7 @@ jobs:
       pull-requests: read
     outputs:
       code: ${{ steps.out.outputs.code }}
+      demos: ${{ steps.out.outputs.demos }}
     steps:
       - name: Detect non-docs changes
         if: github.event_name == 'pull_request'
@@ -43,6 +44,12 @@ jobs:
               - '**'
               - '!**/*.md'
               - '!docs/**'
+            # The demo scenes, recordings, and GIFs live under docs/ but
+            # are checked against the CLI, so a change to them alone still
+            # runs the demo job.
+            demos:
+              - 'docs/demos/**'
+              - '!**/*.md'
       - name: Resolve code-change flag
         id: out
         shell: bash
@@ -50,18 +57,23 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           FILTER_OUTCOME: ${{ steps.filter.outcome }}
           FILTER_CODE: ${{ steps.filter.outputs.code }}
+          FILTER_DEMOS: ${{ steps.filter.outputs.demos }}
         run: |
           set -euo pipefail
           if [ "$EVENT_NAME" != "pull_request" ]; then
             code=true
+            demos=true
           elif [ "$FILTER_OUTCOME" != "success" ]; then
             echo "::warning::paths-filter failed; running CI instead of skipping"
             code=true
+            demos=true
           else
             code="$FILTER_CODE"
+            demos="$FILTER_DEMOS"
           fi
           echo "code=$code" >> "$GITHUB_OUTPUT"
-          echo "event=$EVENT_NAME code=$code"
+          echo "demos=$demos" >> "$GITHUB_OUTPUT"
+          echo "event=$EVENT_NAME code=$code demos=$demos"
 
   # Unit tests (SKIP_INTEGRATION=1, no Docker) run on every PR and push,
   # deliberately outside the docs-only skip: the guards that pin prose to
@@ -117,7 +129,7 @@ jobs:
       # the action's default binary lags and cannot load a v2 config.
       - uses: golangci/golangci-lint-action@v9.3.0
         with:
-          version: v2.15.0
+          version: v2.16.0
 
   build:
     needs: changes
@@ -260,11 +272,12 @@ jobs:
   # offline commands, and real executions against the compose database,
   # asserting on --json fields and exit codes (demo/tour.sh; see
   # demo/README.md). Go tests cover the code, not the artifact — this is
-  # the one job that exercises the shipped CLI binary end-to-end.
+  # the one job that exercises the shipped CLI binary end-to-end. It also
+  # runs on a PR that changes only the demo scenes, recordings, or GIFs.
   demo:
     name: smoke test (built pg-sprite artifact)
     needs: changes
-    if: needs.changes.outputs.code == 'true'
+    if: needs.changes.outputs.code == 'true' || needs.changes.outputs.demos == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7.0.1
@@ -273,8 +286,18 @@ jobs:
       - uses: actions/setup-go@v7.1.0
         with:
           go-version-file: go.mod
+      # record.cjs needs a modern node; pinned so a runner image change
+      # cannot change it.
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '26'
       - name: Smoke-test the built binary (demo tour, check mode)
         run: make demo-check
+      # The README and docs GIFs play recorded CLI output
+      # (docs/demos/recordings); this fails when the CLI now prints
+      # something else, until the scenes are recorded again.
+      - name: Check the demo recordings match the CLI
+        run: make check-demo-recordings
 
   # AWS-boundary tests against Ministack's RDS/Aurora control plane.
   # Ministack is MIT-licensed and tokenless, so this tier runs on every

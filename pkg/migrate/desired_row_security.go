@@ -8,6 +8,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/block/pg-sprite/pkg/dbconn"
 	"github.com/block/pg-sprite/pkg/diffplan"
 	"github.com/block/pg-sprite/pkg/plan"
 	"github.com/block/pg-sprite/pkg/schemadiff"
@@ -33,6 +34,10 @@ type RowSecurityRequest struct {
 	// ExpectedFingerprint, and applying to the table definition's plan alone.
 	// It never reaches the row security, which this path does not change.
 	AllowDestructive string
+	// RefuseForeignKeys refuses the file whole, before anything is planned,
+	// when its table declares a foreign key; see
+	// RowSecurityForeignKeyVerdict. Off, foreign keys plan as usual.
+	RefuseForeignKeys bool
 }
 
 // RunDesiredWithRowSecurity converges an existing table onto a desired file
@@ -64,7 +69,8 @@ type RowSecurityRequest struct {
 // copy-and-swap-run-stopped rather than reported converged, and a plan
 // meets the stopped run in the delegated run.
 //
-// The result-and-error contract is RunDesired's, and so is the progress
+// The result-and-error contract is RunDesired's, and so are the holding of
+// Options.RunLock, across both row security comparisons, and the progress
 // Options.Progress receives; the tracker finishes once the row security
 // has been compared again.
 func RunDesiredWithRowSecurity(ctx context.Context, pool *pgxpool.Pool, req RowSecurityRequest, opts Options) (result DesiredResult, err error) {
@@ -82,6 +88,21 @@ func RunDesiredWithRowSecurity(ctx context.Context, pool *pgxpool.Pool, req RowS
 	if err := checkDesiredAllowDestructive(req.AllowDestructive, req.ExpectedFingerprint); err != nil {
 		return DesiredResult{}, err
 	}
+	if req.RefuseForeignKeys {
+		if v, refused := RowSecurityForeignKeyVerdict(req.Desired); refused {
+			return DesiredResult{}.refused(plan.ForeignKeyRefusal(), v.Detail), nil
+		}
+	}
+	return holdRunLock(ctx, pool, opts, runLockHeldResult, DesiredResult.runLockLost,
+		func(ctx context.Context, lock *dbconn.RunLockSession) (DesiredResult, error) {
+			return runDesiredWithRowSecurity(ctx, pool, req, opts, lock)
+		})
+}
+
+// runDesiredWithRowSecurity is RunDesiredWithRowSecurity under lock, the
+// run lock session holdRunLock took, nil when the run holds none; the
+// delegated run confirms it before each statement.
+func runDesiredWithRowSecurity(ctx context.Context, pool *pgxpool.Pool, req RowSecurityRequest, opts Options, lock *dbconn.RunLockSession) (result DesiredResult, err error) {
 	report, err := diffplan.PlanWithRowSecurity(ctx, pool, req.Schema, req.Desired)
 	if refused, ok := rowSecurityPlanRefusal(err); ok {
 		return refused, nil
@@ -114,7 +135,7 @@ func RunDesiredWithRowSecurity(ctx context.Context, pool *pgxpool.Pool, req RowS
 	result, err = runDesired(ctx, pool, DesiredRequest{
 		Schema: req.Schema, Desired: req.Desired.TableDefinition(), ForeignKeySchemas: req.Desired.ForeignKeySchemas(),
 		ExpectedFingerprint: req.ExpectedFingerprint, AllowDestructive: req.AllowDestructive,
-	}, opts, refuseDroppedTable)
+	}, opts, lock, refuseDroppedTable)
 	if err != nil || result.Outcome != verdict.OutcomeExecuted {
 		return result, err
 	}

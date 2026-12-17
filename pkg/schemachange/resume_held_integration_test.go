@@ -167,21 +167,29 @@ func TestMeasureResumeHeldOverTheRowStates(t *testing.T) {
 		},
 		{
 			// The same committed swap for a live run whose row names the
-			// route's slot, with that slot retaining WAL: nothing is
-			// measured, so the slot's retained WAL is not reported either.
-			name:       "a committed swap of a live run measures no slot, with the row naming the route's slot",
+			// route's slot, with that slot retaining WAL: no size is
+			// measured, so the slot's retained WAL is not reported, but
+			// the slot the finish will drop is, since dropping it takes a
+			// replication connection.
+			name:       "a committed swap of a live run reports the slot it drops and measures no size",
 			decodesWAL: true,
 			leave: func(t *testing.T, f runnerFixture) preflight.CopySwapHeld {
 				f.committedCutoverRow(t)
 				slot := f.copySwapShape(t).DecodingName()
-				lock := f.lock(t, "orders")
-				row, err := f.store.Inspect(t.Context(), f.schema, "orders")
-				require.NoError(t, err)
-				row.SlotName = slot
-				row.PublicationName = slot
-				require.NoError(t, f.store.Save(t.Context(), lock, row))
-				require.NoError(t, lock.Release(t.Context()))
+				f.nameSlotOnRow(t, slot)
 				f.plantSlotRetainingWAL(t, slot)
+				return preflight.CopySwapHeld{SwapCommitted: true, Slot: true}
+			},
+		},
+		{
+			// The same row after the stopped run dropped its slot: the
+			// finish drops nothing over a replication connection, so no
+			// slot is reported.
+			name:       "a committed swap of a live run whose slot is gone reports no slot",
+			decodesWAL: true,
+			leave: func(t *testing.T, f runnerFixture) preflight.CopySwapHeld {
+				f.committedCutoverRow(t)
+				f.nameSlotOnRow(t, f.copySwapShape(t).DecodingName())
 				return preflight.CopySwapHeld{SwapCommitted: true}
 			},
 		},
@@ -197,9 +205,10 @@ func TestMeasureResumeHeldOverTheRowStates(t *testing.T) {
 		})
 	}
 
-	// The control for the two slot cases above: the same planted slot,
-	// named by a live run's row, is counted, so their zero is the
-	// measure declining to count it, not a slot it could not see.
+	// The control for the slot cases above: the same planted slot, named
+	// by a live run's row, has its retained WAL counted, so their zero
+	// retained WAL is the measure declining to count it, not a slot it
+	// could not see.
 	t.Run("a live run's row that names the route's slot counts its retained WAL", func(t *testing.T) {
 		f := newRunnerFixtureOn(t, serverURL)
 		f.createOrders(t)
@@ -219,6 +228,19 @@ func TestMeasureResumeHeldOverTheRowStates(t *testing.T) {
 		assert.Equal(t, f.totalRelationSize(t, shadow), held.ShadowBytes)
 		assert.GreaterOrEqual(t, held.RetainedWALBytes, retained, "the slot's retained WAL, which only grows")
 	})
+}
+
+// nameSlotOnRow makes the orders row name slot and its publication, as a
+// live run's row does.
+func (f runnerFixture) nameSlotOnRow(t *testing.T, slot string) {
+	t.Helper()
+	lock := f.lock(t, "orders")
+	row, err := f.store.Inspect(t.Context(), f.schema, "orders")
+	require.NoError(t, err)
+	row.SlotName = slot
+	row.PublicationName = slot
+	require.NoError(t, f.store.Save(t.Context(), lock, row))
+	require.NoError(t, lock.Release(t.Context()))
 }
 
 // The shadow is looked for on the shape's own database. A pool on another

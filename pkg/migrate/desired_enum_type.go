@@ -8,6 +8,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/block/pg-sprite/pkg/dbconn"
 	"github.com/block/pg-sprite/pkg/diffplan"
 	"github.com/block/pg-sprite/pkg/plan"
 	"github.com/block/pg-sprite/pkg/schemadiff"
@@ -50,7 +51,8 @@ type EnumTypeRequest struct {
 // plan did not.
 //
 // The result-and-error contract, the rejection of every acknowledgement,
-// and the progress reporting are RunDesired's. RunDesiredEnumType does not
+// the holding of Options.RunLock, and the progress reporting are
+// RunDesired's. RunDesiredEnumType does not
 // close the pool.
 func RunDesiredEnumType(ctx context.Context, pool *pgxpool.Pool, req EnumTypeRequest, opts Options) (result DesiredResult, err error) {
 	defer func() { opts.finishProgress(result.Outcome, err) }()
@@ -59,6 +61,16 @@ func RunDesiredEnumType(ctx context.Context, pool *pgxpool.Pool, req EnumTypeReq
 	if err := rejectDesiredAcks(opts); err != nil {
 		return DesiredResult{}, err
 	}
+	return holdRunLock(ctx, pool, opts, runLockHeldResult, DesiredResult.runLockLost,
+		func(ctx context.Context, lock *dbconn.RunLockSession) (DesiredResult, error) {
+			return runDesiredEnumType(ctx, pool, req, opts, lock)
+		})
+}
+
+// runDesiredEnumType is RunDesiredEnumType under lock, the run lock session
+// holdRunLock took, nil when the run holds none; executePlan confirms it
+// before each statement.
+func runDesiredEnumType(ctx context.Context, pool *pgxpool.Pool, req EnumTypeRequest, opts Options, lock *dbconn.RunLockSession) (DesiredResult, error) {
 	if err := opts.validate(); err != nil {
 		return DesiredResult{}, err
 	}
@@ -99,7 +111,7 @@ func RunDesiredEnumType(ctx context.Context, pool *pgxpool.Pool, req EnumTypeReq
 		}
 		return again, nil
 	}
-	return executePlan(ctx, pool, report, opts, "", "", verify)
+	return executePlan(ctx, pool, report, opts, lock, "", "", verify)
 }
 
 // labelsKeptSince returns the subjects of the enum-label-kept advisories in

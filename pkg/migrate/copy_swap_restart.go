@@ -26,6 +26,14 @@ var ErrRestartNotSupported = errors.New(
 // than the statement's resolved target. Nothing has executed. The error is an [AcknowledgementMismatchError] carrying both tables.
 var ErrRestartMismatch = errors.New("the restart acknowledgement must name the resolved target table")
 
+// ErrRestartRouteMismatch means the restart acknowledgement named the
+// statement's table but the statement routes to a backend other than
+// copy-and-swap, which leaves nothing to start over. Nothing has executed,
+// and a retry with the same statement and acknowledgement fails the same
+// way: drop the acknowledgement, or submit a statement the copy-and-swap
+// backend executes.
+var ErrRestartRouteMismatch = errors.New("the restart acknowledgement applies to a statement the copy-and-swap backend executes")
+
 // checkRestartAck confirms that the restart acknowledgement names the
 // resolved target table, exactly as the force acknowledgement must: a
 // typed table name is what stops the flag from being left on a script and
@@ -47,8 +55,8 @@ func checkRestartRoute(st statement.Statement, rs router.Statement) error {
 	if rs.Disposition == router.DispositionExecute && rs.Backend == router.BackendCopyAndSwap {
 		return nil
 	}
-	return fmt.Errorf("the restart acknowledgement applies to a statement the copy-and-swap backend executes; the statement on %s routes to backend %q with disposition %q; nothing was executed",
-		qualified(st), string(rs.Backend), string(rs.Disposition))
+	return fmt.Errorf("%w; the statement on %s routes to backend %q with disposition %q; nothing was executed",
+		ErrRestartRouteMismatch, qualified(st), string(rs.Backend), string(rs.Disposition))
 }
 
 // auditRestart records the operator's decision to discard an earlier run

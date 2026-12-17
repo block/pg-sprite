@@ -63,12 +63,17 @@ tool's job; [capabilities.md](docs/capabilities.md) names which.
 - **Improve:** a blocking form is checked, linted, planned, and replaced with the
   safer online sequence (above; why it is safer is in
   [safer-sequences.md](docs/safer-sequences.md)).
-- **Diff:** a desired `CREATE TABLE` file in, a classified plan out
-  ([demo](docs/demos/diff-greenfield.gif)).
+- **Declare:** pull the live table to a `CREATE TABLE` file, edit it, and
+  converge the table on it ([demo](docs/demos/declarative.gif)); a table that
+  does not exist yet is created from its file
+  ([demo](docs/demos/greenfield.gif)).
 - **Refuse:** no safe path exists, so nothing runs and the command exits 2
-  ([demo](docs/demos/refuse.gif)).
-- **Lint:** blocking idioms flagged offline, no database needed
-  ([demo](docs/demos/lint.gif)).
+  ([demo](docs/demos/refusal.gif)).
+- **Lint:** a blocking idiom flagged and fixed offline, no database needed
+  ([demo](docs/demos/offline-lint.gif)).
+- **Copy-and-swap (preview):** a column retype killed partway through its copy
+  resumes from its checkpoint with the same command
+  ([demo](docs/demos/copy-swap-resume.gif)).
 
 Every output shape, as text and JSON, is in
 [cli-output-examples.md](docs/cli-output-examples.md).
@@ -86,6 +91,10 @@ binary is pure Go, so `go install` works anywhere with no C toolchain:
 ```sh
 go install github.com/block/pg-sprite/cmd/pg-sprite@latest
 ```
+
+`go.mod` names the newest patch release of Go, which `go install` needs. Go 1.21
+or later downloads that release itself the first time, unless `GOTOOLCHAIN=local`
+is set; an older Go stops with `requires go >= ...` and has to be upgraded.
 
 ## Quick start
 
@@ -132,12 +141,12 @@ matrix is [capabilities.md](docs/capabilities.md).
 
 - **Copy-and-swap is in preview** and carries only `ALTER COLUMN TYPE`; other rewrites refuse ([running it](docs/copy-and-swap.md)).
 - **No connection poolers** on pg-sprite's own connection, except Supabase's session endpoint ([poolers](docs/limitations.md#connections-and-poolers)).
-- **Foreign keys** a desired file adds run online (`NOT VALID`, then `VALIDATE`, or partition by partition on a partitioned table before PostgreSQL 18, except the shapes [the build refuses](docs/partitioned-foreign-key-design.md#routing-from-a-desired-file); a referenced table or partition tree it does not take stops the whole plan before anything runs, while a conflict on the parent or a catalog change it finds under its lock stops it after the statements ahead of it commit). One the file no longer declares is dropped as a destructive change, one it moves to a new name is added before the old one is dropped, and one it changes under the same name is dropped and re-added `NOT VALID` in one statement, then validated. A same-name change on a partitioned table is refused; declare the changed key under a new name. A plan that retypes a column, or drops one beside an added column that may rewrite the table, runs its drops first, so while it adds or validates a key it refuses every key drop, whatever the new key's name; apply the column change on its own first. The drop of a key a file cannot declare is refused too.
+- **Foreign keys** a desired file adds run online (`NOT VALID`, then `VALIDATE`, or partition by partition on a partitioned table before PostgreSQL 18, except the shapes [the build refuses](docs/partitioned-foreign-key-design.md#routing-from-a-desired-file); a referenced table or partition tree it does not take stops the whole plan before anything runs, while a conflict on the parent or a catalog change it finds under its lock stops it after the statements ahead of it commit). One the file no longer declares is dropped as a destructive change, one it moves to a new name is added before the old one is dropped, and one it changes under the same name is dropped and re-added `NOT VALID` in one statement, then validated. A same-name change on a partitioned table is refused; declare the changed key under a new name. A plan that retypes a column, or drops one beside an added column that may rewrite the table, runs its drops first, so while it adds or validates a key it refuses every key drop, whatever the new key's name; apply the column change on its own first. The drop of a key a file cannot declare is refused too. A run with `--refuse-foreign-keys`, off by default, refuses every key a plan adds instead, a changed or renamed one included.
 - **Renames are refused** unless `--force` names the table, since they break running application instances. An index a desired file declares under a new name is the exception: it is renamed in place and keeps serving.
 - **Destructive changes** need `--allow-destructive SCHEMA.TABLE`, and desired plans also need `--expect-fingerprint`.
 - **Index maintenance** (`DROP INDEX`, `REINDEX`) runs from `migrate --alter` only as an accepted blocking change ([passthrough](docs/lock-budgeted-passthrough.md)); a desired file drops an index concurrently under `--allow-destructive` and `--expect-fingerprint`, and a partitioned table's index only as an accepted blocking drop. The exception on both front doors is the invalid leftover of an unfinished partitioned index build: a desired file that no longer declares it, or `migrate --alter "DROP INDEX name"`, drops it with no `--accept-blocking`, once no build of it is running ([how](docs/partitioned-index-build-design.md#rolling-back-an-unfinished-build)).
-- **Non-table objects** such as views, functions, and triggers are outside the declarative model, apart from creating an enum type and adding its labels, and creating a sequence. A schema listed with `--extension-schema` lends a table only objects an extension installs.
-- **Tables are never dropped**; that stays with the owner of the whole schema.
+- **Non-table objects** such as views, functions, and triggers are outside the declarative model, apart from creating an enum type and adding its labels, creating a sequence, and installing an extension. A schema listed with `--extension-schema` lends a table only objects an extension installs.
+- **Tables are never dropped by a plan**; which tables a schema keeps stays with the owner of the whole schema, who runs a reviewed drop of one table with `migrate --drop-table` ([how](docs/cli.md#drop-a-table-whose-file-was-deleted)).
 
 ## Exit codes
 

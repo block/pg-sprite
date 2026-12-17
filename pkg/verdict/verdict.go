@@ -143,6 +143,18 @@ const (
 	// to keep an invariant. Cause carries the route's own refusal token
 	// (see docs/refusal-classes.md), Class its routing class.
 	ReasonCopyAndSwapRefused Reason = "copy-and-swap-refused"
+	// ReasonRunLockHeld: the run was asked to hold a caller-named advisory
+	// lock for its whole length, and other sessions still held that key,
+	// exclusively or shared, when the wait for it ran out. Nothing was
+	// planned or executed; RunLockHolders names the holders.
+	ReasonRunLockHeld Reason = "run-lock-held"
+	// ReasonForeignKeyRefused: the run was asked to refuse foreign keys
+	// (--refuse-foreign-keys), and the plan adds one: an ALTER TABLE ... ADD
+	// FOREIGN KEY, or the CREATE TABLE of a new table that declares one. A
+	// foreign key the live table already has is not refused. The project
+	// chose to keep foreign keys out of its schema, so the class is
+	// project-rule; the fix is to remove the key from the file.
+	ReasonForeignKeyRefused Reason = "foreign-key-refused"
 )
 
 // Reasons returns the closed set of non-zero Reason values. It is part of
@@ -164,6 +176,8 @@ func Reasons() []Reason {
 		ReasonCreateCollision,
 		ReasonDeclarativeForeignKey,
 		ReasonCopyAndSwapRefused,
+		ReasonRunLockHeld,
+		ReasonForeignKeyRefused,
 	}
 }
 
@@ -186,11 +200,15 @@ const (
 	ClassEnvironmental = Class(refusal.ClassEnvironmental)
 	// ClassInvariantViolation reports incoherent engine state.
 	ClassInvariantViolation = Class(refusal.ClassInvariantViolation)
+	// ClassProjectRule means a rule the caller turned on for its project
+	// refused the work, such as --refuse-foreign-keys. pg-sprite would run
+	// it otherwise; the fix is to change the schema or turn the rule off.
+	ClassProjectRule Class = "project-rule"
 )
 
 // Classes returns the closed set of refusal classes.
 func Classes() []Class {
-	return []Class{ClassCapabilityBoundary, ClassNoOnlineSafetyProblem, ClassByDesign, ClassEnvironmental, ClassInvariantViolation}
+	return []Class{ClassCapabilityBoundary, ClassNoOnlineSafetyProblem, ClassByDesign, ClassEnvironmental, ClassInvariantViolation, ClassProjectRule}
 }
 
 // ParseClass validates a refusal class token.
@@ -316,6 +334,12 @@ func Environmental(reason Reason) Refusal {
 // have produced.
 func InvariantViolation(reason Reason) Refusal {
 	return Refusal{class: ClassInvariantViolation, reason: reason}
+}
+
+// ProjectRule classifies a refusal of work pg-sprite would run, made by a
+// rule the caller turned on for its project.
+func ProjectRule(reason Reason) Refusal {
+	return Refusal{class: ClassProjectRule, reason: reason}
 }
 
 // Class returns the refusal's validated class.
@@ -805,6 +829,17 @@ type Verdict struct {
 	// rows, then run the same statement again" rather than to a restart;
 	// Detail says the same for a reader. Nil for every other verdict.
 	PartitionedIndexFault *PartitionedIndexFault `json:"partitioned_index_fault,omitempty"`
+	// PartitionedIndexCancel is set on the failed verdict of a partitioned
+	// unique index build stopped by its caller (cancelled-by-caller) or by
+	// a partition's build cancelled from outside (cancelled-externally): the
+	// ON ONLY indexes it removed after the stop, kept because partition
+	// indexes are attached under them, or could not remove. A non-empty
+	// Kept or Remaining is the field automation reads to say that an
+	// unfinished unique index still acts on partitions created later until
+	// a rerun finishes the build. Nil for every other verdict, and when the
+	// stop left the build no ON ONLY index to report, as for a build that
+	// is not unique, which removes nothing.
+	PartitionedIndexCancel *PartitionedIndexCancel `json:"partitioned_index_cancel,omitempty"`
 	// SaferIdiom is a native alternative to the refused statement, when one
 	// exists (e.g. CREATE INDEX CONCURRENTLY, ADD CONSTRAINT ... NOT VALID).
 	SaferIdiom string `json:"safer_idiom,omitempty"`
@@ -907,6 +942,17 @@ type Verdict struct {
 	// the machine-readable audit record of the acknowledgement, set on
 	// every verdict the acknowledged statement ends in.
 	AllowedDestructive bool `json:"allowed_destructive,omitempty"`
+	// CommentsRemoved reports that the submitted statement's comments were
+	// removed before it was planned (statement.ParseOneRemovingComments):
+	// each comment was blanked to spaces, Statement carries the statement
+	// as submitted with each comment closed up to one space (or, where the
+	// engine reprinted it, its deparsed form), and it was gated, planned,
+	// and run exactly as it would have been had it been submitted without
+	// them. It is set on every verdict migrate --alter (and migrate.Run,
+	// for a statement parsed that way) ends in for a commented statement,
+	// so automation can tell that the text that ran is not the text
+	// submitted. False for every other verdict.
+	CommentsRemoved bool `json:"comments_removed,omitempty"`
 	// BlockingPassthrough marks execution of an operator-accepted refusal.
 	BlockingPassthrough bool `json:"blocking_passthrough,omitempty"`
 	// LockTimeout is the explicit lock-acquisition budget.
@@ -929,6 +975,10 @@ type Verdict struct {
 	// transactions that overlapped it, so the lock was never requested; nil
 	// for every verdict that did not end on such a holder.
 	LockHolder *LockHolder `json:"lock_holder,omitempty"`
+	// RunLockHolders names the sessions that held the caller-named run lock
+	// when a verdict was refused with reason run-lock-held; empty for every
+	// other verdict.
+	RunLockHolders []RunLockHolder `json:"run_lock_holders,omitempty"`
 	// StandingRun is set on a copy-and-swap-refused verdict whose refusal
 	// stopped a run, or refused its resume, with its checkpoint row
 	// standing and names what that run leaves: the cutover's
@@ -1163,6 +1213,9 @@ func (v Verdict) String() string {
 	}
 	if v.Statement != "" {
 		fmt.Fprintf(&b, "\n  statement: %s", v.Statement)
+	}
+	if v.CommentsRemoved {
+		b.WriteString("\n  comments:  the submitted statement's comments were removed before it was planned")
 	}
 	if v.Attempts > 0 {
 		fmt.Fprintf(&b, "\n  attempts:  %d", v.Attempts)

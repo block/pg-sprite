@@ -47,6 +47,11 @@ type Request struct {
 	// schemadiff.DesiredOptions). Empty refuses every such reference with
 	// schemadiff.ErrForeignKeySchemaNotAllowed.
 	ForeignKeySchemas []string
+	// RefuseForeignKeys refuses every statement that adds a foreign key
+	// (plan.RefuseForeignKeyAdds) with reason foreign-key-refused, for a
+	// project that keeps foreign keys out of its schema. A key the live
+	// table already has is left alone. Off, foreign keys plan as usual.
+	RefuseForeignKeys bool
 	// NewEnumTypes are the enum types the same change creates in Schema
 	// before this table's statements run, so a column of a type the change
 	// also creates plans against it; see schemadiff.DesiredOptions.NewEnumTypes.
@@ -291,6 +296,12 @@ func Plan(ctx context.Context, pool *pgxpool.Pool, req Request) (plan.Report, er
 		if err := plan.RefuseUnsupportedCreateShape(&report, refused); err != nil {
 			return plan.Report{}, err
 		}
+		// The project's rule against foreign keys is stamped after every
+		// refusal pg-sprite makes on its own, so a statement refused for
+		// both reports the boundary removing the key would not lift.
+		if req.RefuseForeignKeys {
+			plan.RefuseForeignKeyAdds(&report, ds.HasForeignKeys())
+		}
 		plan.DiscloseGreenfieldExecution(&report)
 	} else {
 		targetFacts, checkErr := preflight.LookupTargetFacts(ctx, pool, req.Schema, ds.Table())
@@ -305,6 +316,17 @@ func Plan(ctx context.Context, pool *pgxpool.Pool, req Request) (plan.Report, er
 				return plan.Report{}, err
 			}
 		}
+		if req.RefuseForeignKeys {
+			plan.RefuseForeignKeyAdds(&report, false)
+		}
+		// Once every refusal is stamped, the report names each column whose
+		// change the plan runs, after the invalid indexes, since that change
+		// breaks the application's prepared statements on the table.
+		running, err := runningChanges(changes, report.Statements)
+		if err != nil {
+			return plan.Report{}, err
+		}
+		report.Advisories = append(report.Advisories, schemadiff.RowTypeAdvisories(running)...)
 	}
 	report.ExtensionSchemas = ds.ExtensionSchemas()
 	report.Fingerprint = report.ComputeFingerprint()

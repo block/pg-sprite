@@ -188,6 +188,8 @@ in `detail`. The set is closed and pinned by test (`verdict.Reasons()`).
 | `plan-fingerprint-mismatch` | The plan recomputed at execution time does not carry the pinned fingerprint: the plan a reviewer approved is not the plan that would execute, so nothing runs ([execution model](execution-model.md)). Cause `pinned-refused-preview`: the pin is a dry run's refused preview of the plan, which no run executes; pin the plan's own fingerprint, which the detail names. |
 | `declarative-foreign-key` | The desired-state plan drops a foreign key it does not run. Cause `changed-foreign-key`: the file changes the key under the same name on a partitioned table, where the new key cannot be added in the same statement; declare it under a new name. Cause `column-first-foreign-key`: the plan also retypes a column, or drops one beside an added column that may rewrite the table, so it drops the key before the new one is added; apply the column change on its own first, then the foreign key change. Cause `undeclarable-foreign-key`: a desired file cannot declare the key (one into a schema `ForeignKeySchemas` does not list, or onto its own table through a standalone unique index); the plan still shows the statement, and `migrate --alter` runs it. |
 | `copy-and-swap-refused` | The change routes to copy-and-swap and the route's own gates declined it: the run did not open the route (the route is in preview; cause `copy-and-swap-not-enabled`, class `capability-boundary`, raised before the route's preflight runs or anything is written — pass `--copy-and-swap`), the closed route was reached only by retyping a column a partitioned parent's partitioned index reads, which the route would refuse as a partitioned parent once opened (cause `partitioned-index-rebuild`, class `capability-boundary`, with `partitioned_indexes` naming each index that reads the column and its `kind` — when every one is `plain`, drop them in a run of their own, then retype the column and recreate them, as the `detail` says; a `unique` or `constraint` index leaves only the locked `--force` run; [limitations](limitations.md)), a copy-and-swap run stopped on the table keeps any other statement from running (cause `copy-and-swap-run-stopped`, class `environmental` — run the stopped statement again to finish it, with `--block-writes` when it blocked writes, whose verdict then carries `writes_blocked: true`, or, before its cutover, start it over with `--restart SCHEMA.TABLE` or abandon it with `pg-sprite discard SCHEMA.TABLE`), the preflight found a table shape or an environment it cannot run against, or a shadow operation refused mid-run to keep an invariant. A run whose table was changed by hand while it ran or stood stopped cannot go on: its cutover is refused with `cutover-schema-drift` or `cutover-fidelity-drift`, its resume with `resume-source-changed` (class `environmental`), and the `detail` names the shadow, the fence or the replication slot and publication, and the checkpoint row the run leaves, and the `--restart` and `discard` commands past them; the verdict's `standing_run` names the same leftovers typed ([example](#refused-the-table-changed-under-a-stopped-copy-and-swap-run-resume-source-changed--exit-2)). The verdict's `cause` carries the route's own refusal token (`copy-and-swap-…` from the gate and the preflight, `shadow-…` from the shadow operations) and `class` its routing class; [refusal-classes.md](refusal-classes.md#copy-and-swap-refused-keyed-on-copyswaprefusalcause) lists every cause. A table refused for its shape also carries `causes`: every shape cause it has, the verdict's `cause` first, each an object with `cause`, `class`, `detail` (naming the triggers, foreign keys, views, publications, or other objects behind it), and `next_step`, so one run reports them all ([example](copy-and-swap.md#what-each-run-needs)); a `migrate --desired` result refused whole for the table's shape carries the same `causes`, and so does its `--dry-run`, which runs the route's preflight against the live table as the run's admission does. A table refused with `copy-and-swap-pk-unsupported` because it has no primary key also carries `"guidance": "add-integer-primary-key"`, and its `detail` links the [steps to add one online](primary-keys.md#add-a-primary-key-online). |
+| `run-lock-held` | The run was given `--run-lock KEY` and other sessions still held that advisory key, exclusively or shared, when `--run-lock-wait` ran out. Nothing was planned or executed; `run_lock_holders` names each holder's `pid`, `application_name` (when set and visible), and `mode` (`exclusive` or `shared`). Run again once they let go, or wait longer. |
+| `foreign-key-refused` | The run was given `--refuse-foreign-keys`, and the plan adds a foreign key: an `ALTER TABLE ... ADD FOREIGN KEY`, or the `CREATE TABLE` of a new table that declares one. Nothing was executed. Remove the key from the desired file, or drop the flag. |
 | `create-collision` | The greenfield create plan's table name or a claimed index, constraint-index, or sequence name is occupied. Nothing runs; re-derive the plan against the live catalog to see what holds the name, then drop or rename the occupant, name a constraint's index explicitly, or for a sequence use an explicitly named sequence or a non-serial column — re-planning alone reproduces the refusal. Catalog absence checks handle existing occupants. Duplicate-name SQLSTATEs backstop races for explicit names; for server-chosen names, the probe narrows the race to the time-of-check window, and after the `CREATE TABLE` commits the executor reads the constraint-index and sequence names the table actually owns and compares them against the claimed first-choice names — a name taken inside the window makes the server pick a suffixed replacement, which surfaces as a typed `create-name-mismatch` failure at step 1 with the born table left in place for an operator to rename the relation or drop, then re-diff. |
 
 Two codes that look like refusals are not: `create-name-mismatch` and
@@ -213,7 +215,7 @@ itself.
 ```console
 $ pg-sprite migrate --alter 'ALTER TABLE users ADD COLUMN note text' --dry-run --json
 {
-  "format_version": 57,
+  "format_version": 63,
   "source": "alter",
   "schema": "public",
   "table": "users",
@@ -242,6 +244,13 @@ $ pg-sprite migrate --alter 'ALTER TABLE users ADD COLUMN note text' --dry-run -
       ],
       "execution": "autocommit-each-step"
     }
+  ],
+  "advisories": [
+    {
+      "kind": "row-type-change",
+      "column": "note",
+      "change": "add"
+    }
   ]
 }
 ```
@@ -255,7 +264,7 @@ plans the safer online sequence instead: the decision carries it in
 ```console
 $ pg-sprite migrate --alter 'ALTER TABLE users ADD CONSTRAINT users_email_key UNIQUE (email)' --dry-run --json
 {
-  "format_version": 57,
+  "format_version": 63,
   "source": "alter",
   "schema": "public",
   "table": "users",
@@ -310,6 +319,25 @@ $ pg-sprite migrate --alter 'ALTER TABLE users ADD CONSTRAINT users_email_key UN
     "CREATE UNIQUE INDEX CONCURRENTLY \"users_email_key\" ON \"public\".\"users\" (\"email\")",
     "ALTER TABLE \"public\".\"users\" ADD CONSTRAINT \"users_email_key\" UNIQUE USING INDEX \"users_email_key\""
   ]
+}
+```
+
+### A statement with comments — exit 0
+
+A `--` or `/* */` comment in the submitted statement is removed before the
+statement is planned, and the statement runs as it would have without it.
+The verdict carries `comments_removed: true`, and so does the `--dry-run`
+plan, whose fingerprint is the one the statement without comments gets
+(exit 0):
+
+```console
+$ pg-sprite migrate --alter $'ALTER TABLE users -- free-form, shown on the profile page\n  ADD COLUMN note text' --json
+{
+  "outcome": "executed-natively",
+  "statement": "ALTER TABLE public.users ADD COLUMN note text",
+  "table": "public.users",
+  "detail": "committed within budgets (lock 3s, statement 30s): the change was effectively instant",
+  "comments_removed": true
 }
 ```
 
@@ -687,7 +715,7 @@ column first, then build the constraint as a separate, named
 ```console
 $ pg-sprite migrate --alter 'ALTER TABLE users ADD COLUMN nickname text UNIQUE' --dry-run --json
 {
-  "format_version": 57,
+  "format_version": 63,
   "source": "alter",
   "schema": "public",
   "table": "users",
@@ -711,6 +739,13 @@ $ pg-sprite migrate --alter 'ALTER TABLE users ADD COLUMN nickname text UNIQUE' 
         }
       ],
       "guidance": "add-column-then-constraint"
+    }
+  ],
+  "advisories": [
+    {
+      "kind": "row-type-change",
+      "column": "nickname",
+      "change": "add"
     }
   ]
 }
@@ -739,7 +774,7 @@ would not fit the declared free disk.
 ```console
 $ pg-sprite migrate --alter 'ALTER TABLE users ALTER COLUMN id TYPE text' --dry-run --copy-and-swap --free-disk 10GiB --json
 {
-  "format_version": 57,
+  "format_version": 63,
   "source": "alter",
   "schema": "public",
   "table": "users",
@@ -763,6 +798,13 @@ $ pg-sprite migrate --alter 'ALTER TABLE users ALTER COLUMN id TYPE text' --dry-
           "live_type": "bigint"
         }
       ]
+    }
+  ],
+  "advisories": [
+    {
+      "kind": "row-type-change",
+      "column": "id",
+      "change": "retype"
     }
   ]
 }
@@ -919,7 +961,7 @@ column, a relocation — so the plan is `unavailable` and nothing executes.
 ```console
 $ pg-sprite migrate --alter 'ALTER TABLE users ADD COLUMN joined timestamptz DEFAULT clock_timestamp()' --dry-run --json
 {
-  "format_version": 57,
+  "format_version": 63,
   "source": "alter",
   "schema": "public",
   "table": "users",
@@ -943,6 +985,13 @@ $ pg-sprite migrate --alter 'ALTER TABLE users ADD COLUMN joined timestamptz DEF
         }
       ]
     }
+  ],
+  "advisories": [
+    {
+      "kind": "row-type-change",
+      "column": "joined",
+      "change": "add"
+    }
   ]
 }
 ```
@@ -958,7 +1007,7 @@ when it starts.
 ```console
 $ pg-sprite migrate --alter 'CREATE INDEX events_created_idx ON events (created)' --dry-run --json
 {
-  "format_version": 57,
+  "format_version": 63,
   "source": "alter",
   "schema": "public",
   "table": "events",
@@ -1054,7 +1103,7 @@ cause is the report-level `reason`.
 ```console
 $ pg-sprite migrate --alter 'ALTER TABLE events ADD CONSTRAINT events_pkey PRIMARY KEY USING INDEX events_id_idx' --dry-run --json
 {
-  "format_version": 57,
+  "format_version": 63,
   "source": "alter",
   "schema": "public",
   "table": "events",
@@ -1120,7 +1169,7 @@ table. A mismatched acknowledgement executes nothing and exits 1.
 ```console
 $ pg-sprite migrate --alter 'ALTER TABLE users DROP COLUMN email' --dry-run --allow-destructive public.users --json
 {
-  "format_version": 57,
+  "format_version": 63,
   "source": "alter",
   "schema": "public",
   "table": "users",
@@ -1149,6 +1198,13 @@ $ pg-sprite migrate --alter 'ALTER TABLE users DROP COLUMN email' --dry-run --al
       ],
       "execution": "autocommit-each-step"
     }
+  ],
+  "advisories": [
+    {
+      "kind": "row-type-change",
+      "column": "email",
+      "change": "drop"
+    }
   ]
 }
 ```
@@ -1165,7 +1221,7 @@ object it removes, and the fingerprint covers it.
 ```console
 $ pg-sprite migrate --desired orders.sql --dry-run --json
 {
-  "format_version": 57,
+  "format_version": 63,
   "source": "diff",
   "schema": "public",
   "table": "orders",
@@ -1200,6 +1256,13 @@ $ pg-sprite migrate --desired orders.sql --dry-run --json
           "proven_catalog_only": true
         }
       ]
+    }
+  ],
+  "advisories": [
+    {
+      "kind": "row-type-change",
+      "column": "note",
+      "change": "drop"
     }
   ]
 }
@@ -1332,7 +1395,7 @@ $ pg-sprite lint --desired /tmp/events.sql --json
   "reason": "unsupported-statement",
   "class": "capability-boundary",
   "statement": "CREATE TABLE events_2026 PARTITION OF events FOR VALUES FROM ('2026-01-01') TO ('2027-01-01')",
-  "detail": "a desired file holds exactly one CREATE TABLE, and the declarative model does not plan partitions; nothing was planned or executed"
+  "detail": "a desired file holds exactly one CREATE TABLE, and a table's partitions belong in a partitions file of their own; nothing was planned or executed"
 }
 ```
 
@@ -1377,7 +1440,7 @@ CREATE TABLE users (
 ```console
 $ pg-sprite diff --desired /tmp/users.sql --json
 {
-  "format_version": 57,
+  "format_version": 63,
   "source": "diff",
   "schema": "public",
   "table": "users",
@@ -1405,6 +1468,13 @@ $ pg-sprite diff --desired /tmp/users.sql --json
         "ALTER TABLE public.users ADD COLUMN nickname text"
       ],
       "execution": "autocommit-each-step"
+    }
+  ],
+  "advisories": [
+    {
+      "kind": "row-type-change",
+      "column": "nickname",
+      "change": "add"
     }
   ]
 }
@@ -1434,7 +1504,7 @@ $ pg-sprite diff --desired /tmp/account_email.sql --json
   "class": "no-online-safety-problem",
   "owner": "direct-operator",
   "statement": "CREATE DOMAIN account_email AS text",
-  "detail": "a desired file holds one CREATE TABLE, its indexes, and its row security, one enum type, or one sequence, so this domain is not allowed in it; nothing was planned or executed"
+  "detail": "a desired file holds one CREATE TABLE, its indexes, and its row security, one enum type, one sequence, one extension, or the partitions of one table, so this domain is not allowed in it; nothing was planned or executed"
 }
 ```
 

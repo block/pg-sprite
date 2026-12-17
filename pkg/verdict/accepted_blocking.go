@@ -38,7 +38,8 @@ func AcceptedBlockingDecision(r Refusal) (eligible, decided bool) {
 	case ReasonUnsupportedStatement, ReasonTableTooLarge, ReasonInsufficientPrivileges,
 		ReasonBudgetExceeded, ReasonRewriteRequired, ReasonBackendUnavailable,
 		ReasonDestructiveChange, ReasonPlanFingerprintMismatch, ReasonCreateCollision,
-		ReasonDeclarativeForeignKey, ReasonCopyAndSwapRefused:
+		ReasonDeclarativeForeignKey, ReasonCopyAndSwapRefused, ReasonRunLockHeld,
+		ReasonForeignKeyRefused:
 		return false, true
 	default:
 		return false, false

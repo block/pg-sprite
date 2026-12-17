@@ -12,6 +12,7 @@ import (
 	"github.com/block/pg-sprite/pkg/plan"
 	"github.com/block/pg-sprite/pkg/planner"
 	"github.com/block/pg-sprite/pkg/router"
+	"github.com/block/pg-sprite/pkg/schemadiff"
 	"github.com/block/pg-sprite/pkg/statement"
 	"github.com/block/pg-sprite/pkg/verdict"
 )
@@ -48,13 +49,13 @@ import (
 // zero facts and a strictly more conservative plan.
 func (c *MigrateCmd) runDryRun(ctx context.Context, out io.Writer) error {
 	logger := c.diag()
-	st, err := statement.ParseOne(c.Alter)
+	st, err := statement.ParseOneRemovingComments(c.Alter)
 	if err != nil {
 		return err
 	}
 	logger.Debug("statement parsed", "kind", st.Kind(), "schema", st.Schema(), "table", st.Table())
 	if v, refused := migrate.Gate(st); refused && !migrate.GateReadsCatalog(st) {
-		return c.emit(out, v)
+		return c.emitAlter(out, st, v)
 	}
 	if st.Kind() == statement.KindCreateTable {
 		// Past the gate, a CREATE TABLE is a PARTITION OF, which the apply
@@ -76,7 +77,7 @@ func (c *MigrateCmd) runDryRun(ctx context.Context, out io.Writer) error {
 		return err
 	}
 	if gateRefused {
-		return c.emit(out, gated)
+		return c.emitAlter(out, st, gated)
 	}
 	// The plain drop of a partitioned table's invalid index passes the gate
 	// and runs on apply as the proven drop of an unfinished build's
@@ -88,9 +89,9 @@ func (c *MigrateCmd) runDryRun(ctx context.Context, out io.Writer) error {
 			return err
 		}
 		if refused {
-			return c.emit(out, v)
+			return c.emitAlter(out, st, v)
 		}
-		return c.writeDryRunReport(out, report)
+		return c.writeDryRunReport(out, st, report)
 	}
 
 	opts := c.options(logger)
@@ -170,7 +171,7 @@ func (c *MigrateCmd) runDryRun(ctx context.Context, out io.Writer) error {
 		return err
 	}
 	if refused {
-		return c.emit(out, v)
+		return c.emitAlter(out, st, v)
 	}
 	// The apply refuses a destructive statement before any route runs it,
 	// so without the acknowledgement the dry run ends in that same refusal
@@ -181,7 +182,7 @@ func (c *MigrateCmd) runDryRun(ctx context.Context, out io.Writer) error {
 		return err
 	}
 	if refused {
-		return c.emit(out, v)
+		return c.emitAlter(out, st, v)
 	}
 
 	report := plan.NewReport(plan.SourceAlter)
@@ -200,7 +201,7 @@ func (c *MigrateCmd) runDryRun(ctx context.Context, out io.Writer) error {
 			return err
 		}
 		if refused {
-			return c.emit(out, v)
+			return c.emitAlter(out, st, v)
 		}
 		// The opened route then runs its preflight under the run's
 		// --block-writes, --free-disk, --slot-lag-ceiling, and --restart
@@ -215,7 +216,7 @@ func (c *MigrateCmd) runDryRun(ctx context.Context, out io.Writer) error {
 			return err
 		}
 		if refused {
-			return c.emit(out, c.cliDiskHeadroomIdiom(v))
+			return c.emitAlter(out, st, c.cliDiskHeadroomIdiom(v))
 		}
 	}
 	if report.ServerVersion, err = dbconn.ServerVersion(ctx, pool); err != nil {
@@ -299,7 +300,7 @@ func (c *MigrateCmd) runDryRun(ctx context.Context, out io.Writer) error {
 				return admitErr
 			}
 			if refused {
-				return c.emit(out, v)
+				return c.emitAlter(out, st, v)
 			}
 			// A unique index or key must contain the tree's partition keys,
 			// and a foreign key's referenced table must be one the build
@@ -317,7 +318,7 @@ func (c *MigrateCmd) runDryRun(ctx context.Context, out io.Writer) error {
 					return admitErr
 				}
 				if refused {
-					return c.emit(out, v)
+					return c.emitAlter(out, st, v)
 				}
 			}
 			// A concurrent detach is refused when the table has a DEFAULT
@@ -330,7 +331,7 @@ func (c *MigrateCmd) runDryRun(ctx context.Context, out io.Writer) error {
 			}
 			if refused {
 				v.AllowedDestructive = ps.Destructive
-				return c.emit(out, v)
+				return c.emitAlter(out, st, v)
 			}
 			// The detach then reads the partition's state before it runs:
 			// a partition left detach-pending is finished with FINALIZE,
@@ -345,7 +346,7 @@ func (c *MigrateCmd) runDryRun(ctx context.Context, out io.Writer) error {
 					return previewErr
 				}
 				v.AllowedDestructive = ps.Destructive
-				if emitErr := c.emit(out, v); emitErr != nil {
+				if emitErr := c.emitAlter(out, st, v); emitErr != nil {
 					return emitErr
 				}
 				return printedVerdictError(v, previewErr)
@@ -353,13 +354,38 @@ func (c *MigrateCmd) runDryRun(ctx context.Context, out io.Writer) error {
 			report.Statements[i].ExecSQL = execSQL
 		}
 	}
+	if report.Advisories, err = alterAdvisories(report, canonical, facts.Classifier); err != nil {
+		return err
+	}
 	report.Fingerprint = report.ComputeFingerprint()
-	return c.writeDryRunReport(out, report)
+	return c.writeDryRunReport(out, st, report)
 }
 
-// writeDryRunReport prints the dry run's plan report, as JSON or text, and
-// returns the refusal sentinel for a plan the run would not execute.
-func (c *MigrateCmd) writeDryRunReport(out io.Writer, report plan.Report) error {
+// alterAdvisories names each column the canonical statement adds, drops,
+// or retypes on the live table described by facts, which changes the
+// table's row type and fails the application's prepared statements on it,
+// as a desired-state plan does. An operation that leaves the live table as
+// it is, such as ADD COLUMN IF NOT EXISTS of a column the table has, names
+// nothing. Explanatory: the fingerprint does not cover it. A report on a
+// missing table carries none: it has no prepared statements to break, and
+// the plan is refused.
+func alterAdvisories(report plan.Report, canonical string, facts planner.Facts) ([]schemadiff.Advisory, error) {
+	if tableMissing(report) {
+		return nil, nil
+	}
+	ops, err := statement.ParseOps(canonical)
+	if err != nil {
+		return nil, fmt.Errorf("parse operations of %q: %w", canonical, err)
+	}
+	return schemadiff.AlterRowTypeAdvisories(planner.RowTypeOps(ops, facts)), nil
+}
+
+// writeDryRunReport prints the dry run's plan report for st, as JSON or
+// text, and returns the refusal sentinel for a plan the run would not
+// execute. The report says whether st's comments were removed before it was
+// planned, as every --alter verdict does through emitAlter.
+func (c *MigrateCmd) writeDryRunReport(out io.Writer, st statement.Statement, report plan.Report) error {
+	report.CommentsRemoved = st.CommentsRemoved()
 	if c.JSON {
 		if err := writeJSON(out, report); err != nil {
 			return err
@@ -409,7 +435,7 @@ func (c *MigrateCmd) partitionedCatalogAdmission(e planner.Execution, windowAcce
 // executor of its own rather than the sequence executor.
 func runsOwnExecutor(st statement.Statement) bool {
 	switch st.Kind() {
-	case statement.KindRenameIndex, statement.KindAddEnumValue, statement.KindCreateEnumType, statement.KindCreateSequence:
+	case statement.KindRenameIndex, statement.KindAddEnumValue, statement.KindCreateEnumType, statement.KindCreateSequence, statement.KindCreateExtension:
 		return true
 	}
 	return false
