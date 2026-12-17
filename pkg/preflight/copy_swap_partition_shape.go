@@ -30,6 +30,10 @@ type copySwapPartitionFacts struct {
 	// FORCE ROW LEVEL SECURITY: the copier reads the leaves themselves.
 	unlogged []string
 	forceRLS []string
+	// otherOwner names each partition, at any depth, owned by another role
+	// than the root as "schema.partition owned by role": the copy reads the
+	// partitions as the root's owner.
+	otherOwner []string
 }
 
 // gatherCopySwapPartitionFacts reads the partition facts of the tree rooted
@@ -42,7 +46,7 @@ func gatherCopySwapPartitionFacts(ctx context.Context, db rowQuerier, rootOID ui
 	// INV: CO-9 — pg_catalog-qualified like the shape facts it completes.
 	const q = `
 		WITH parts AS (
-			SELECT p.oid, p.relkind, p.relpersistence, p.relforcerowsecurity, p.relreplident, p.reltype,
+			SELECT p.oid, p.relkind, p.relpersistence, p.relforcerowsecurity, p.relreplident, p.reltype, p.relowner,
 			       pg_catalog.concat(pn.nspname, '.', p.relname) AS name
 			  FROM pg_catalog.pg_partition_tree($1::pg_catalog.oid::pg_catalog.regclass) t
 			  JOIN pg_catalog.pg_class p ON p.oid OPERATOR(pg_catalog.=) t.relid
@@ -126,11 +130,14 @@ func gatherCopySwapPartitionFacts(ctx context.Context, db rowQuerier, rootOID ui
 		       (SELECT COALESCE(pg_catalog.array_agg(parts.name ORDER BY parts.name), '{}')
 		          FROM parts WHERE parts.relkind OPERATOR(pg_catalog.=) 'r' AND parts.relpersistence OPERATOR(pg_catalog.=) 'u'),
 		       (SELECT COALESCE(pg_catalog.array_agg(parts.name ORDER BY parts.name), '{}')
-		          FROM parts WHERE parts.relkind OPERATOR(pg_catalog.=) 'r' AND parts.relforcerowsecurity)`
+		          FROM parts WHERE parts.relkind OPERATOR(pg_catalog.=) 'r' AND parts.relforcerowsecurity),
+		       (SELECT COALESCE(pg_catalog.array_agg(pg_catalog.concat(parts.name, ' owned by ', pg_catalog.pg_get_userbyid(parts.relowner)) ORDER BY parts.name), '{}')
+		          FROM parts
+		         WHERE parts.relowner OPERATOR(pg_catalog.<>) (SELECT root.relowner FROM pg_catalog.pg_class root WHERE root.oid OPERATOR(pg_catalog.=) $1::pg_catalog.oid))`
 	var p copySwapPartitionFacts
 	err := db.QueryRow(ctx, q, rootOID, EngineSchema).Scan(
 		&p.triggers, &p.rules, &p.foreignKeysOut, &p.foreignKeysIn, &p.dependentViews, &p.publications, &p.subscriptions, &p.dependents,
-		&p.identityNothing, &p.identityIndexes, &p.unlogged, &p.forceRLS)
+		&p.identityNothing, &p.identityIndexes, &p.unlogged, &p.forceRLS, &p.otherOwner)
 	if err != nil {
 		return copySwapPartitionFacts{}, fmt.Errorf("read partition facts: %w", err)
 	}
@@ -154,6 +161,7 @@ func (f *copySwapShapeFacts) addPartitionFacts(p copySwapPartitionFacts) {
 	f.partitionsIdentityIndexes = p.identityIndexes
 	f.unloggedPartitions = p.unlogged
 	f.forceRLSPartitions = p.forceRLS
+	f.otherOwnerPartitions = p.otherOwner
 }
 
 // isTreeRoot reports whether the table is a partitioned table that is not

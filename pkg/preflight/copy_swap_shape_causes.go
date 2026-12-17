@@ -41,6 +41,7 @@ func refuseCopySwapShape(f copySwapShapeFacts) []CopySwapShapeCause {
 		refusePartitionTarget,
 		refuseForeignPartitions,
 		refuseOtherSchemaPartitions,
+		refusePartitionOwners,
 		refusePrimaryKey,
 		refuseForeignKeys,
 		refuseTriggers,
@@ -149,6 +150,25 @@ func refuseOtherSchemaPartitions(f copySwapShapeFacts) (CopySwapShapeCause, bool
 		Detail: fmt.Sprintf("%s in another schema than the table's own: %s",
 			counted(n, "partition is", "partitions are"), strings.Join(f.otherSchemaPartitions, ", ")),
 		NextStep: "copy-and-swap builds a tree's shadow in the table's own schema and doesn't place partitions in other schemas yet; " + anotherWay,
+	}, true
+}
+
+// refusePartitionOwners refuses a tree any partition of which another role
+// than the root owns. The copy reads each partition as the root's owner,
+// and the shadow partitions the swap puts in their place are all owned by
+// that role, so a partition's own owner would neither let the copy read it
+// nor survive the swap.
+func refusePartitionOwners(f copySwapShapeFacts) (CopySwapShapeCause, bool) {
+	n := len(f.otherOwnerPartitions)
+	if n == 0 {
+		return CopySwapShapeCause{}, false
+	}
+	return CopySwapShapeCause{
+		Cause: CopySwapCausePartitionOwner,
+		Detail: fmt.Sprintf("%s by another role than the table's owner: %s",
+			counted(n, "partition is owned", "partitions are owned"), strings.Join(f.otherOwnerPartitions, ", ")),
+		NextStep: "copy-and-swap copies a tree as the table's owner, and the tree it swaps in has that one owner; " +
+			"make the table's owner the owner of " + pick(n, "that partition", "those partitions") + " with ALTER TABLE ... OWNER TO, or " + anotherWay,
 	}, true
 }
 
