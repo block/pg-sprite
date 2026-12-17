@@ -23,7 +23,7 @@ import (
 // discardFormatVersion identifies the discard report's JSON shape. It is
 // bumped whenever a field is added, removed, or changes meaning; a consumer
 // must reject a version it does not know.
-const discardFormatVersion = 1
+const discardFormatVersion = 2
 
 // discardTimeout bounds one discard. Dropping a stopped live run's slot
 // waits for any server process still holding it, such as the walsender of
@@ -105,6 +105,10 @@ type discardReport struct {
 	// this discard dropped it or it was gone already, and the publication
 	// was not dropped.
 	PublicationLeft string `json:"publication_left"`
+	// PublicationRefused names the publication a refused discard would not
+	// drop (cause resume-publication-foreign), for the operator to drop by
+	// hand before discarding again.
+	PublicationRefused string `json:"publication_refused"`
 
 	// schema is the table's schema, for the text's shadow name.
 	schema string
@@ -183,6 +187,7 @@ func (c *DiscardCmd) run(ctx context.Context, out io.Writer) error {
 	case discardOutcomeRefused:
 		report := newDiscardReport(c.Table, outcome, discarded)
 		report.Cause, report.Detail = cause, err.Error()
+		report.PublicationRefused = refusedPublication(err)
 		return c.finish(out, report, verdict.ErrRefused)
 	case discardOutcomeStopped:
 		report := newDiscardReport(c.Table, outcome, discarded)
@@ -243,6 +248,16 @@ func discardFailure(err error, discarded schemachange.Discarded) (discardOutcome
 		return discardOutcomeRefused, cause
 	}
 	return "", ""
+}
+
+// refusedPublication is the publication err names as one the discard would
+// not drop, or "" when err names none.
+func refusedPublication(err error) string {
+	foreign, ok := errors.AsType[*decode.ForeignStateError](err)
+	if !ok || foreign.Object != decode.ForeignObjectPublication {
+		return ""
+	}
+	return foreign.Name
 }
 
 // completedOutcome is the outcome of a discard that completed: discarded

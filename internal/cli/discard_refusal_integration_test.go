@@ -132,8 +132,8 @@ func (f discardFixture) createForeignSlotAndPublication(t *testing.T) string {
 // With no row and the table standing, the discard reads the publication of
 // the slot's name before it drops anything. A publication of every table is
 // one the slot's drop would refuse, so the discard is refused, exit 2 with
-// cause resume-publication-foreign, and the slot and the publication both
-// stand.
+// cause resume-publication-foreign naming the publication under
+// publication_refused, and the slot and the publication both stand.
 func TestDiscardRefusesAPublicationNotOfTheEnginesShapeBeforeTheSlot(t *testing.T) {
 	f := newDiscardFixture(t, testutil.StartPostgresWithSettings(t, "wal_level=logical"))
 	name := f.createForeignSlotAndPublication(t)
@@ -145,6 +145,7 @@ func TestDiscardRefusesAPublicationNotOfTheEnginesShapeBeforeTheSlot(t *testing.
 	assert.Equal(t, string(schemachange.CauseResumePublicationForeign), report.Cause)
 	assert.Empty(t, report.Slot)
 	assert.Empty(t, report.PublicationLeft)
+	assert.Equal(t, name, report.PublicationRefused, "the report names the publication to drop by hand")
 	assert.True(t, slotPresent(t, f.pool, name), "the slot stands: nothing was dropped")
 	assert.True(t, publicationPresent(t, f.pool, name))
 }

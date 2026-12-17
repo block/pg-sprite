@@ -1517,7 +1517,8 @@ it under `publication_left`. A second `discard` drops it if the first
 failed for a passing reason. A publication that is not of the engine's shape
 (it publishes other tables, say) is one `discard` never drops: a discard
 that finds one before it drops anything is refused with
-`resume-publication-foreign` and drops nothing, and one altered after that
+`resume-publication-foreign`, names it under `publication_refused`, and drops
+nothing, and one altered after that
 reading is the `publication_left` stop. Either way, check that nothing uses
 it, drop it by hand with `DROP PUBLICATION`, and run `discard` again. Dropping a live
 run's slot waits for a server process still holding it, such as the stream
@@ -1671,13 +1672,13 @@ report names everything it dropped. `--json` prints the
 
 #### Discard report
 
-`discard --json` prints one object, `format_version` 1. A consumer must reject
+`discard --json` prints one object, `format_version` 2. A consumer must reject
 a version it does not know; the version is bumped whenever a field is added,
 removed, or changes meaning.
 
 | Field | Meaning |
 |---|---|
-| `format_version` | The report's shape, 1 |
+| `format_version` | The report's shape, 2 |
 | `table` | The table as given |
 | `outcome` | `discarded`, `nothing-to-discard`, `refused` (exit 2, nothing dropped), or `stopped` (exit 1, the fields below name what was dropped before the failure) |
 | `cause` | The refusal cause of a `refused` or `stopped` discard; `""` otherwise, and for a stop that was not a refusal. A stop on a lock wait that ran out carries `budget-lock-exceeded` whether it is `refused` or `stopped`: run `discard` again once the holding session has finished. Otherwise it is one of the causes the command names, `table-lock-held`, `table-lock-unconfirmed`, `slot-active`, `relation-exists`, and `insufficient-privileges`; a copy-and-swap shape cause from the preflight ([`CopySwapRefusalCause`](refusal-classes.md#copy-and-swap-refused-keyed-on-copyswaprefusalcause)); or a shadow operation cause from the engine ([`RefusalCause`](refusal-classes.md#shadow-operation-refusals-keyed-on-refusalcause)), of which a discard meets `restart-swap-committed`, `resume-row-terminal`, `resume-row-mismatch`, and `resume-slot-foreign` as above, `resume-publication-foreign` when the publication of the run's slot name is in a shape the slot's drop would refuse (nothing is dropped; drop the publication by hand, then run `discard` again), and, for a table dropped after its run stopped, `cutover-outcome-ambiguous`, `resume-source-changed`, and `shadow-unrecorded`; `cutover-relation-replaced` when the table was dropped or replaced after the discard proved it, and again after it proved it once more; `shadow-foreign-relation` and `shadow-owner-mismatch` when a relation under the shadow's name, or the table itself, is not the one the engine's run made or proved; and `shadow-lock-lost`, `shadow-lock-held-elsewhere`, and `shadow-lock-unconfirmed` when the table's lock is lost or cannot be confirmed mid-discard. A script that meets a cause it does not know treats it as a refusal to read by hand |
@@ -1688,6 +1689,7 @@ removed, or changes meaning.
 | `publication` | The publication dropped, `""` when none was |
 | `write_fence` | True when the write fence was taken off the table |
 | `publication_left` | On a `stopped` discard, the publication left in place after no replication slot of its name remained (the slot is gone, whether this discard dropped it or it was gone already); `""` otherwise |
+| `publication_refused` | On a `refused` discard whose cause is `resume-publication-foreign`, the publication it would not drop, for `DROP PUBLICATION` by hand before running `discard` again; `""` otherwise |
 
 stdout is empty, with exit 1, when the command failed before it dropped
 anything and was not refused:

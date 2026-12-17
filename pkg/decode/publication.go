@@ -120,6 +120,24 @@ func CheckPublicationDroppable(ctx context.Context, pool *pgxpool.Pool, name str
 	return nil
 }
 
+// CheckPublicationDroppableOfDroppedSource is CheckPublicationDroppable as
+// DropSlotOfDroppedSource judges: a publication of the route's settings that
+// publishes no table is one the drop takes. It is for a caller that has
+// proven the run's recorded source relation no longer exists.
+func CheckPublicationDroppableOfDroppedSource(ctx context.Context, pool *pgxpool.Pool, name string) error {
+	shape, found, err := readPublicationShape(ctx, pool, name)
+	if err != nil {
+		return fmt.Errorf("read publication %s: %w", name, err)
+	}
+	if !found {
+		return nil
+	}
+	if detail := shape.notTheRoutesOfGoneTable(); detail != "" {
+		return foreignPublication(name, detail)
+	}
+	return nil
+}
+
 // dropOwnPublication drops the publication of the derived name when judge
 // takes it as one this package created, and refuses with a
 // ForeignStateError when it does not. The one fact the drop cannot check
@@ -310,7 +328,8 @@ func (s publicationShape) notTheRoutesFlags() string {
 }
 
 // notTheRoutesOfGoneTable is notTheRoutes for the drop of a slot whose
-// table is proven gone (DropSlotOfGoneTable, DropIdleSlotOfGoneTable),
+// table is proven gone (DropSlotOfGoneTable, DropIdleSlotOfGoneTable), or
+// whose run's recorded source is proven dropped (DropSlotOfDroppedSource),
 // which also takes a publication of the route's flags that publishes no
 // table: DROP TABLE takes the table out of every publication, so the
 // route's publication of a table since dropped publishes nothing. Every

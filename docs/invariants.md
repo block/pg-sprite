@@ -1704,9 +1704,14 @@ A discard or restart of a standing table that would drop a slot first reads the 
 the slot's name through `decode.CheckPublicationDroppable`, the judgement the slot's drop makes,
 and refuses one the drop would leave standing as `resume-publication-foreign` before dropping
 anything: a live row's in `Runner.checkDiscardable`
-(`TestRunnerDiscardRefusesALiveRunWhosePublicationPublishesNoTableBeforeDroppingAnything`,
-`TestRunnerRestartRefusesALiveRunWhosePublicationPublishesNoTableBeforeDroppingAnything`,
-`TestRunnerDiscardJudgesThePublicationOfTheSlotsName`), and an orphan's in the discard that
+(`TestRunnerDiscardRefusesAPublicationEmptiedByHandBeforeDroppingAnything`,
+`TestRunnerRestartRefusesAPublicationEmptiedByHandBeforeDroppingAnything`,
+`TestRunnerDiscardJudgesThePublicationOfTheSlotsName`). A live row's publication of the route's
+settings that publishes no table is taken with the slot, through
+`decode.DropSlotOfDroppedSource`, only when no relation bears the source OID the row's shadow
+proof records, so the run's own source was dropped, which is what emptied it
+(`TestRunnerDiscardTakesThePublicationALiveRunsDroppedSourceEmptied`); while the source stands,
+a publication emptied by hand is refused as above. An orphan's is refused in the discard that
 finds no row (`TestRunnerDiscardRefusesAnOrphanPublicationThatPublishesNoTableBeforeDroppingAnything`).
 The reading is not under the slot's lock, so a publication altered between it and the drop is
 met at the drop, after the shadow and the slot are gone, and the next discard refuses it up
