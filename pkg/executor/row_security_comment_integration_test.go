@@ -20,11 +20,6 @@ func (f supabaseNotes) commentedNotes(comment string) string {
  COMMENT ON POLICY "Read notes" ON notes IS %s;`, comment)
 }
 
-// quoted returns a role name as an identifier the SQL under test can name.
-func quoted(role string) string {
-	return pgx.Identifier{role}.Sanitize()
-}
-
 // readNotesComment returns the comment on "Read notes", nil when it has none.
 func (f supabaseNotes) readNotesComment(t *testing.T) *string {
 	t.Helper()
@@ -67,6 +62,7 @@ func TestExecuteRowSecurityCommentAndUsingEditReplacesThePolicy(t *testing.T) {
 	_, err := applyRLS(t, f.pool, f.schema, f.commentedNotes(`'Everyone signed in reads notes'`))
 	require.NoError(t, err)
 	before := f.policyOIDs(t)
+	authenticated := pgx.Identifier{f.authenticated}.Sanitize()
 	edited := fmt.Sprintf(`CREATE TABLE notes (
      id bigint PRIMARY KEY,
      owner_id bigint NOT NULL
@@ -89,20 +85,25 @@ func TestExecuteRowSecurityCommentAndUsingEditReplacesThePolicy(t *testing.T) {
      AS RESTRICTIVE
      FOR ALL
      TO %[1]s
-     USING (false);`, quoted(f.anon), quoted(f.authenticated))
+     USING (false);`, pgx.Identifier{f.anon}.Sanitize(), authenticated)
 
 	plan := f.preview(t, edited)
 	assert.Equal(t, []string{
 		`DROP POLICY "Read notes" ON ` + f.target(),
 		`CREATE POLICY "Read notes" ON ` + f.target() + `
-    AS PERMISSIVE FOR SELECT TO ` + quoted(f.authenticated) + `
+    AS PERMISSIVE FOR SELECT TO ` + authenticated + `
     USING ((owner_id = 7))`,
 		`COMMENT ON POLICY "Read notes" ON ` + f.target() + ` IS E'Signed-in users read their own notes'`,
 	}, plan.Statements)
 
-	_, err = applyRLS(t, f.pool, f.schema, edited)
+	report, err := applyRLS(t, f.pool, f.schema, edited)
 	require.NoError(t, err)
-	assert.NotEqual(t, before["Read notes"], f.policyOIDs(t)["Read notes"])
+	assert.Equal(t, plan.Statements, report.Statements)
+	after := f.policyOIDs(t)
+	assert.NotEqual(t, before["Read notes"], after["Read notes"])
+	for _, name := range []string{"Insert own notes", "Update own notes", "No anon"} {
+		assert.Equal(t, before[name], after[name], "%s is left alone", name)
+	}
 	comment := f.readNotesComment(t)
 	require.NotNil(t, comment)
 	assert.Equal(t, "Signed-in users read their own notes", *comment)
