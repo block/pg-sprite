@@ -760,17 +760,19 @@ run stands" from "not reported" records the binary's version beside the verdict.
 
 A `partitioned-index-rebuild` refusal names, in `partitioned_indexes`, every partitioned index
 that reads the retyped column, in name order, so an adapter can tell the operator which
-index stands in the way, and whether dropping it is a way forward, without parsing `detail`.
-Each entry has `name`, the index schema-qualified with every identifier quoted, as `DROP
-INDEX` takes it; `kind`, `plain` for a standalone index that enforces nothing, `unique` for a
-standalone unique index, or `constraint` for the index a primary key, unique, or exclusion
-constraint is backed by; and `constraint`, that constraint's name, quoted, present only under
-`kind: constraint`. The drop-first path (drop the index in a run of its own, retype, recreate
-it) runs the change without the tree-wide lock only when every entry is `plain`
-(`preflight.PartitionedIndex.Droppable`), and `detail` offers it only then: while a unique
-index is gone duplicates can be written and its rebuild then fails on them, and PostgreSQL
-drops a constraint's index only with its constraint, so with any other kind the `detail`
-offers only the locked `--force` run, or a change that keeps the values unique throughout.
+index stands in the way, without parsing `detail`. Each entry has `name`, the index
+schema-qualified with every identifier quoted; `kind`, `plain` for a standalone index that
+enforces nothing, `unique` for a standalone unique index, or `constraint` for the index a
+primary key, unique, or exclusion constraint is backed by; and `constraint`, that
+constraint's name, quoted, present only under `kind: constraint`. `migrate.Run` runs a
+statement that only retypes columns online when every entry would be `plain` or `unique`: it
+builds a copy of each partition's index concurrently, then retypes the column and attaches
+the copies in one brief transaction, and needs `Options.Connection` to open the build
+sessions. So a refusal whose entries are all `plain` or `unique` came from a statement that
+does more than retype, a resumed or forced run, the desired-state door, or a partition's
+index whose shape the copy cannot carry; one with a `constraint` entry offers only the
+locked `--force` run, or a change that keeps the values unique throughout, since PostgreSQL
+ties a constraint's index to its constraint.
 `migrate.Run` sets `Verdict.PartitionedIndexes`; `migrate.RunDesired` and
 `AdmitPlanCopySwapRoute` set `DesiredResult.PartitionedIndexes` (`partitioned_indexes` in its
 JSON) over every statement the plan routes there. The indexes ride on the planner's
