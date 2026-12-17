@@ -96,7 +96,9 @@ func (c *Copier) chunkTx(ctx context.Context, pool *pgxpool.Pool, chunk Chunk, w
 // bounds it, sets the search_path the copy statement needs, puts it under
 // the source owner's role, and confirms from this connection that the lock
 // session's backend still holds the table and that the source and shadow
-// are still the relations the proofs describe. Both relations are locked by
+// are still the relations the proofs describe. For a partition tree's copy it then
+// confirms the two are still a leaf of the tree and a leaf of another
+// (confirmPartitionPair). Both relations are locked by
 // name before their identity is checked, so nothing can replace either one
 // between the check and the statements that follow it in the same
 // transaction. The shadow is locked in shadowMode — the mode the write that
@@ -117,6 +119,11 @@ func (c *Copier) guard(ctx context.Context, tx pgx.Tx, shadowMode lockMode) erro
 	}
 	if err := c.confirmRelations(ctx, tx); err != nil {
 		return err
+	}
+	if c.target.Tree() {
+		if err := c.confirmPartitionPair(ctx, tx); err != nil {
+			return err
+		}
 	}
 	return c.confirmResolution(ctx, tx)
 }
