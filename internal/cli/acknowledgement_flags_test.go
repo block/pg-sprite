@@ -104,7 +104,9 @@ func TestEveryAcknowledgementFlagMapsToARegistryEntry(t *testing.T) {
 		// Connection and session bounds.
 		"url", "ca-cert", "require-pq-tls", "lock-timeout", "statement-timeout", "debug",
 		// Output, and what to run.
-		"color", "alter", "desired", "schema", "extension-schema", "foreign-key-schema", "dry-run", "json", "progress",
+		"color", "alter", "desired", "drop-table", "schema", "extension-schema", "foreign-key-schema", "dry-run", "json", "progress",
+		// Refuses a plan that adds a foreign key: it admits less, never more.
+		"refuse-foreign-keys",
 		// The pin on a desired-state plan: it narrows what a run executes
 		// to the reviewed plan and accepts no loss.
 		"expect-fingerprint",
@@ -115,6 +117,9 @@ func TestEveryAcknowledgementFlagMapsToARegistryEntry(t *testing.T) {
 		// slot lag a live run stops at, the cutover's lock attempts, and
 		// keeping the retained source, which loses less, not more.
 		"copy-and-swap", "free-disk", "slot-lag-ceiling", "cutover-attempts", "keep-old",
+		// The caller-named run lock and its wait: they add an exclusion
+		// the run holds and accept no loss.
+		"run-lock", "run-lock-wait",
 	}
 	require.ElementsMatch(t, migrate.Acknowledgements(), slices.Collect(maps.Keys(sentinels)),
 		"every acknowledgement the engine takes needs a migrate flag, with its sentinel and field in this test")

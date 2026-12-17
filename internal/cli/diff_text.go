@@ -70,10 +70,15 @@ func writeDiffText(out io.Writer, pal palette, report plan.Report, framing diffF
 		case report.Type != "":
 			w.printf("  %s — no changes; the live type carries every label the file lists and keeps %s the file no longer lists\n",
 				targetText(report), countNoun(len(report.Advisories), "label"))
+		case report.Extension != "":
+			w.printf("  %s — no changes; the extension is installed with every attribute the file declares\n", targetText(report))
 		case report.Sequence != "":
 			w.printf("  %s — no changes; the live sequence holds every parameter the file declares\n", targetText(report))
 		case len(report.Advisories) == 0:
 			w.printf("  %s — no changes; the live table matches the desired schema\n", targetText(report))
+		case partitionAdvisories(report.Advisories):
+			w.printf("  %s — no changes to run; the live table has every partition the file declares and %s the plan leaves alone\n",
+				targetText(report), countNoun(len(report.Advisories), "partition difference"))
 		default:
 			w.printf("  %s — no changes to run; the live table carries %s the plan leaves alone\n",
 				targetText(report), countNoun(len(report.Advisories), "unfinished index build"))
@@ -235,7 +240,7 @@ func desiredPreflightRead(preflight *copySwapRunFlags, i int) copySwapPreflightR
 func writeAdvisoryDiagnostics(w *stickyWriter, advisories []schemadiff.Advisory) {
 	var docs []string
 	for _, a := range advisories {
-		w.diag("warning", string(a.Kind), a.Subject()+" "+a.Kind.Description())
+		w.diag("warning", string(a.Kind), a.Subject()+" "+a.Description())
 		if url := advisoryDocsURL(a.Kind); url != "" && !slices.Contains(docs, url) {
 			docs = append(docs, url)
 		}
@@ -252,13 +257,24 @@ func writeAdvisoryDiagnostics(w *stickyWriter, advisories []schemadiff.Advisory)
 // advisoryDocsURL is the page an advisory of kind sends the operator to, or
 // "" for a kind whose description is the whole answer.
 func advisoryDocsURL(kind schemadiff.AdvisoryKind) string {
-	switch kind {
-	case schemadiff.AdvisoryInvalidIndexRebuild, schemadiff.AdvisoryInvalidIndexUndeclared:
+	switch {
+	case kind.IsInvalidIndex():
 		return invalidIndexRunbookURL
-	case schemadiff.AdvisoryRowTypeChange:
+	case kind == schemadiff.AdvisoryRowTypeChange:
 		return rowTypeChangeGuideURL
 	}
 	return ""
+}
+
+// partitionAdvisories reports whether every advisory is about a partition
+// of a desired partitions file's parent.
+func partitionAdvisories(advisories []schemadiff.Advisory) bool {
+	for _, a := range advisories {
+		if !a.Kind.IsPartition() {
+			return false
+		}
+	}
+	return len(advisories) > 0
 }
 
 // diffRefused reports whether the derived plan contains any statement

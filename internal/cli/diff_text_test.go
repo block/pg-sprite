@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"os"
 	"strings"
 	"testing"
 
@@ -708,13 +709,13 @@ func TestDiffTextRowTypeChangeAdvisoryPointsAtTheGuide(t *testing.T) {
 		ExecSQL:   []string{sql},
 		Execution: planner.ExecutionAutocommit,
 	})
-	report.Advisories = []schemadiff.Advisory{{Kind: schemadiff.AdvisoryRowTypeChange, Column: "note"}}
+	report.Advisories = []schemadiff.Advisory{{Kind: schemadiff.AdvisoryRowTypeChange, Column: "note", Change: schemadiff.ColumnAdded}}
 
 	var out strings.Builder
 	require.NoError(t, writeDiffText(&out, palette{}, report, diffFraming{}))
 	text := out.String()
 	statementAt := strings.Index(text, "statement 1:\n  "+sql+";\n")
-	advisoryAt := strings.Index(text, "warning[row-type-change]:\n  column \"note\" is added, dropped, retyped, or renamed to this name by the\n  plan")
+	advisoryAt := strings.Index(text, "warning[row-type-change]:\n  column \"note\" is added by the plan")
 	planAt := strings.Index(text, "plan:\n  public.users (PostgreSQL 16.10) — 1 statement, 1 step to run, 0 refused\n")
 	require.NotEqual(t, -1, statementAt, text)
 	require.NotEqual(t, -1, advisoryAt, text)
@@ -731,6 +732,31 @@ func TestDiffTextRowTypeChangeAdvisoryPointsAtTheGuide(t *testing.T) {
 	out.Reset()
 	require.NoError(t, writeDiffText(&out, palette{}, report, diffFraming{}))
 	assert.Contains(t, out.String(), "docs:\n  "+invalidIndexRunbookURL+"\n  "+rowTypeChangeGuideURL+"\n")
+
+	report.Advisories = append(report.Advisories,
+		schemadiff.Advisory{Kind: schemadiff.AdvisoryRowTypeChange, Column: "legacy", Change: schemadiff.ColumnDropped})
+	out.Reset()
+	require.NoError(t, writeDiffText(&out, palette{}, report, diffFraming{}))
+	assert.Equal(t, 2, strings.Count(out.String(), "warning[row-type-change]:"), "one warning per column")
+	assert.Equal(t, 1, strings.Count(out.String(), rowTypeChangeGuideURL), "the guide is linked once however many columns change")
+}
+
+// The guide's row-type-change warnings in docs/cli.md are what diff prints
+// for an added and a dropped column.
+func TestCLIGuideRowTypeChangeWarningsMatchTheRenderer(t *testing.T) {
+	raw, err := os.ReadFile("../../docs/cli.md")
+	require.NoError(t, err)
+	for _, a := range []schemadiff.Advisory{
+		{Kind: schemadiff.AdvisoryRowTypeChange, Column: "status", Change: schemadiff.ColumnAdded},
+		{Kind: schemadiff.AdvisoryRowTypeChange, Column: "note", Change: schemadiff.ColumnDropped},
+	} {
+		var out strings.Builder
+		w := &stickyWriter{out: &out}
+		writeAdvisoryDiagnostics(w, []schemadiff.Advisory{a})
+		require.NoError(t, w.err)
+		assert.True(t, strings.Contains(string(raw), out.String()),
+			"docs/cli.md shows the %s warning for column %q as diff prints it:\n%s", a.Change, a.Column, out.String())
+	}
 }
 
 // The --sql script carries advisories as comment lines only, and an empty

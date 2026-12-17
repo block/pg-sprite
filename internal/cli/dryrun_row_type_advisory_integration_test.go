@@ -39,13 +39,10 @@ INSERT INTO %[1]s.orders VALUES (1, 'a', 1, 'x');
 	return url, schema
 }
 
-// rowTypeChanges is one row-type-change advisory per column, in order.
-func rowTypeChanges(columns ...string) []schemadiff.Advisory {
-	advisories := make([]schemadiff.Advisory, len(columns))
-	for i, column := range columns {
-		advisories[i] = schemadiff.Advisory{Kind: schemadiff.AdvisoryRowTypeChange, Column: column}
-	}
-	return advisories
+// rowTypeChange is the row-type-change advisory for a column the statement
+// changes by change.
+func rowTypeChange(column string, change schemadiff.ColumnChange) schemadiff.Advisory {
+	return schemadiff.Advisory{Kind: schemadiff.AdvisoryRowTypeChange, Column: column, Change: change}
 }
 
 // requireExecutablePlanWithAdvisories requires the dry run's plan to be
@@ -89,7 +86,7 @@ func requirePlanWithAdvisories(t *testing.T, cmd *MigrateCmd, disposition router
 func TestMigrateDryRunAddColumnReportsRowTypeChange(t *testing.T) {
 	url, schema := rowTypeOrdersFixture(t)
 	cmd := newMigrateCmd(url, fmt.Sprintf(`ALTER TABLE %s.orders ADD COLUMN note text`, schema))
-	report := requireExecutablePlanWithAdvisories(t, cmd, rowTypeChanges("note"))
+	report := requireExecutablePlanWithAdvisories(t, cmd, []schemadiff.Advisory{rowTypeChange("note", schemadiff.ColumnAdded)})
 	require.Len(t, report.Statements, 1)
 	assert.Equal(t, planner.RouteNative, report.Statements[0].Route)
 }
@@ -101,7 +98,7 @@ func TestMigrateDryRunDropColumnReportsRowTypeChange(t *testing.T) {
 	url, schema := rowTypeOrdersFixture(t)
 	cmd := newMigrateCmd(url, fmt.Sprintf(`ALTER TABLE %s.orders DROP COLUMN legacy`, schema))
 	cmd.AllowDestructive = schema + ".orders"
-	requireExecutablePlanWithAdvisories(t, cmd, rowTypeChanges("legacy"))
+	requireExecutablePlanWithAdvisories(t, cmd, []schemadiff.Advisory{rowTypeChange("legacy", schemadiff.ColumnDropped)})
 }
 
 // Widening a varchar relabels the column without a rewrite, and still
@@ -109,7 +106,7 @@ func TestMigrateDryRunDropColumnReportsRowTypeChange(t *testing.T) {
 func TestMigrateDryRunRelabelRetypeReportsRowTypeChange(t *testing.T) {
 	url, schema := rowTypeOrdersFixture(t)
 	cmd := newMigrateCmd(url, fmt.Sprintf(`ALTER TABLE %s.orders ALTER COLUMN name TYPE varchar(100)`, schema))
-	report := requireExecutablePlanWithAdvisories(t, cmd, rowTypeChanges("name"))
+	report := requireExecutablePlanWithAdvisories(t, cmd, []schemadiff.Advisory{rowTypeChange("name", schemadiff.ColumnRetyped)})
 	require.Len(t, report.Statements, 1)
 	assert.Equal(t, planner.RouteNative, report.Statements[0].Route)
 }
@@ -123,7 +120,7 @@ func TestMigrateDryRunCopySwapRetypeReportsRowTypeChange(t *testing.T) {
 	cmd.CopyAndSwap = true
 	cmd.FreeDisk = byteSize(testutil.UnlimitedDisk)
 	cmd.BlockWrites = schema + ".orders"
-	report := requireExecutablePlanWithAdvisories(t, cmd, rowTypeChanges("qty"))
+	report := requireExecutablePlanWithAdvisories(t, cmd, []schemadiff.Advisory{rowTypeChange("qty", schemadiff.ColumnRetyped)})
 	require.Len(t, report.Statements, 1)
 	assert.Equal(t, router.BackendCopyAndSwap, report.Statements[0].Backend)
 }
@@ -136,7 +133,7 @@ func TestMigrateDryRunCopySwapRetypeReportsRowTypeChange(t *testing.T) {
 func TestMigrateDryRunSaferIdiomAddColumnReportsRowTypeChange(t *testing.T) {
 	url, schema := rowTypeOrdersFixture(t)
 	cmd := newMigrateCmd(url, fmt.Sprintf(`ALTER TABLE %s.orders ADD COLUMN code text UNIQUE`, schema))
-	report := requirePlanWithAdvisories(t, cmd, router.DispositionRewriteRequired, rowTypeChanges("code"))
+	report := requirePlanWithAdvisories(t, cmd, router.DispositionRewriteRequired, []schemadiff.Advisory{rowTypeChange("code", schemadiff.ColumnAdded)})
 	require.Len(t, report.Statements, 1)
 	require.Len(t, report.Statements[0].Decisions, 1)
 	assert.Equal(t, planner.ReasonSaferIdiom, report.Statements[0].Decisions[0].Reason)
@@ -150,33 +147,70 @@ func TestMigrateDryRunSaferIdiomAddColumnReportsRowTypeChange(t *testing.T) {
 func TestMigrateDryRunRenameColumnReportsRowTypeChange(t *testing.T) {
 	url, schema := rowTypeOrdersFixture(t)
 	cmd := newMigrateCmd(url, fmt.Sprintf(`ALTER TABLE %s.orders RENAME COLUMN legacy TO memo`, schema))
-	report := requirePlanWithAdvisories(t, cmd, router.DispositionRewriteRequired, rowTypeChanges("memo"))
+	report := requirePlanWithAdvisories(t, cmd, router.DispositionRewriteRequired, []schemadiff.Advisory{rowTypeChange("memo", schemadiff.ColumnRenamed)})
 	require.Len(t, report.Statements, 1)
 	require.Len(t, report.Statements[0].Decisions, 1)
 	assert.Equal(t, planner.ReasonAppBreakingRename, report.Statements[0].Decisions[0].Reason)
 }
 
 // One statement that adds a column, retypes another, and sets that one's
-// default reports each changed column once, in statement order.
-func TestMigrateDryRunMultipleOperationsReportEachColumnOnce(t *testing.T) {
+// default reports the add and the retype, in statement order, and nothing
+// for the default.
+func TestMigrateDryRunMultipleOperationsReportEachRowTypeChange(t *testing.T) {
 	url, schema := rowTypeOrdersFixture(t)
 	cmd := newMigrateCmd(url, fmt.Sprintf(`ALTER TABLE %s.orders
     ADD COLUMN note text,
     ALTER COLUMN name TYPE varchar(100),
     ALTER COLUMN name SET DEFAULT 'unnamed'`, schema))
-	requireExecutablePlanWithAdvisories(t, cmd, rowTypeChanges("note", "name"))
+	requireExecutablePlanWithAdvisories(t, cmd, []schemadiff.Advisory{
+		rowTypeChange("note", schemadiff.ColumnAdded),
+		rowTypeChange("name", schemadiff.ColumnRetyped),
+	})
 }
 
 // Dropping a column and adding it back under its name in one statement,
-// which PostgreSQL runs as the drop and then the add, changes the row type
-// once for that column, so the plan names it once.
-func TestMigrateDryRunDropAndAddSameColumnReportsItOnce(t *testing.T) {
+// which PostgreSQL runs as the drop and then the add, reports both, in that
+// order, since each says what happens to the column's field.
+func TestMigrateDryRunDropAndAddSameColumnReportsBoth(t *testing.T) {
 	url, schema := rowTypeOrdersFixture(t)
 	cmd := newMigrateCmd(url, fmt.Sprintf(`ALTER TABLE %s.orders
     DROP COLUMN legacy,
     ADD COLUMN legacy varchar(40)`, schema))
 	cmd.AllowDestructive = schema + ".orders"
-	requireExecutablePlanWithAdvisories(t, cmd, rowTypeChanges("legacy"))
+	requireExecutablePlanWithAdvisories(t, cmd, []schemadiff.Advisory{
+		rowTypeChange("legacy", schemadiff.ColumnDropped),
+		rowTypeChange("legacy", schemadiff.ColumnAdded),
+	})
+}
+
+// A statement that leaves the live table as it is changes no row type, so
+// the plan carries no advisory: the server skips ADD COLUMN IF NOT EXISTS of
+// a column the table has and DROP COLUMN IF EXISTS of one it lacks, and a
+// retype to the column's own type changes nothing.
+func TestMigrateDryRunNoOpStatementsReportNoRowTypeChange(t *testing.T) {
+	url, schema := rowTypeOrdersFixture(t)
+	for _, sql := range []string{
+		fmt.Sprintf(`ALTER TABLE %s.orders ADD COLUMN IF NOT EXISTS name text`, schema),
+		fmt.Sprintf(`ALTER TABLE %s.orders DROP COLUMN IF EXISTS nonexistent`, schema),
+		fmt.Sprintf(`ALTER TABLE %s.orders ALTER COLUMN name TYPE varchar(50)`, schema),
+	} {
+		t.Run(sql, func(t *testing.T) {
+			cmd := newMigrateCmd(url, sql)
+			cmd.AllowDestructive = schema + ".orders"
+			assert.Empty(t, dryRunPlanOf(t, cmd).Advisories)
+		})
+	}
+}
+
+// A table that does not exist has no prepared statements to break, and the
+// plan is refused, so it carries no advisory for the column it would add.
+func TestMigrateDryRunMissingTableReportsNoRowTypeChange(t *testing.T) {
+	url, schema := rowTypeOrdersFixture(t)
+	cmd := newMigrateCmd(url, fmt.Sprintf(`ALTER TABLE %s.nope ADD COLUMN note text`, schema))
+	report := dryRunPlanOf(t, cmd)
+	require.NotNil(t, report.TableExists)
+	assert.False(t, *report.TableExists)
+	assert.Empty(t, report.Advisories)
 }
 
 // An index and a constraint keep every column and its type, so the plan

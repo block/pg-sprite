@@ -57,7 +57,8 @@ func TestMigrateDesiredRLSAppliesAndConverges(t *testing.T) {
 	var v verdict.Verdict
 	require.NoError(t, json.Unmarshal([]byte(out.String()), &v))
 	assert.Equal(t, verdict.OutcomeExecuted, v.Outcome)
-	require.Len(t, v.ExecutedSQL, 3)
+	// ENABLE and the new policy; FORCE is already off, so it is left alone.
+	require.Len(t, v.ExecutedSQL, 2)
 	after, err := schemadiff.Introspect(t.Context(), pool, schema, "documents")
 	require.NoError(t, err)
 	assert.True(t, after.RowSecurity.Enabled)

@@ -144,17 +144,27 @@ import (
 // online-idiom, since PostgreSQL has no concurrent drop for that index.
 // Version 57 added the create-sequence kind and the report-level sequence
 // field, which a diff plan for a desired sequence file carries.
-// Version 59 added the row-type-change advisory kind and the advisory-level
-// column field, which a diff plan carries for each column it adds, drops, or
-// retypes.
 // Version 58 added the report-level comments_removed field, which a
 // migrate --dry-run plan carries when the submitted statement's comments
 // were removed before it was planned, and which the fingerprint does not
-// cover.
-// Version 60 carries the advisories field on a migrate --dry-run plan
-// too, with a row-type-change advisory for each column the submitted
-// statement adds, drops, or retypes.
-const FormatVersion = 60
+// cover. Version 59 added the create-partition kind, which a diff plan for
+// a desired partitions file carries for each declared partition the parent
+// lacks, with the online-create-partition execution, and the
+// partition-undeclared and partition-bound-differs advisory kinds with the
+// advisory-level partition, bound, and desired_bound fields. Version 60
+// added the create-extension kind and the report-level extension field,
+// which a diff plan for a desired extension file carries. Version 61 added
+// the row-type-change advisory kind and the advisory-level column and change
+// fields, which a diff plan carries for each column it adds, drops, or
+// retypes and does not refuse. Version 62 carries the advisories field on a
+// migrate --dry-run plan too, with a row-type-change advisory for each
+// operation of the submitted statement that adds, drops, or retypes a
+// column. Version 63 added the foreign-key-refused reason and the
+// project-rule class, which a plan carries on a statement that adds a
+// foreign key when the run refuses foreign keys. Version 64 added the
+// rename column change, which a migrate --dry-run plan's row-type-change
+// advisory carries for a RENAME COLUMN, naming the column by its new name.
+const FormatVersion = 64
 
 // Source identifies which front door derived the plan.
 type Source string
@@ -456,6 +466,11 @@ type Report struct {
 	// TYPE ... ADD VALUE, which name the type themselves, so it is not part
 	// of the fingerprint.
 	Type string `json:"type,omitempty"`
+	// Extension is the target extension of a diff-source plan for a
+	// desired extension file; empty for every other plan. Its one
+	// statement names the extension itself, so it is not part of the
+	// fingerprint.
+	Extension string `json:"extension,omitempty"`
 	// Sequence is the target sequence of a diff-source plan for a desired
 	// sequence file; empty for every other plan. Its one statement names
 	// the sequence itself, so it is not part of the fingerprint.
@@ -519,7 +534,8 @@ type Report struct {
 	// drop, the enum labels the file no longer lists, which PostgreSQL
 	// cannot drop, and the columns the plan adds, drops, retypes, or
 	// renames, which fail the application's prepared statements whose
-	// result type they change. Present only on a plan whose table or type exists, and only
+	// result type they change. Present only on a plan whose table or type
+	// exists, and only
 	// when there is something to report: a diff-source plan carries every
 	// kind, and an alter-source plan only row-type-change.
 	// Advisory, not executable — the change list and the destructive gate
@@ -732,7 +748,7 @@ func routedOnStatement(e planner.Execution) bool {
 
 // RouteOnlineAttach routes, in a report whose target is a partitioned
 // table, every statement the router marked rewrite-required that is an
-// ATTACH PARTITION ... FOR VALUES (preflight.RoutesToOnlineAttach) to the
+// ATTACH PARTITION, FOR VALUES or DEFAULT (preflight.RoutesToOnlineAttach), to the
 // online attach: the statement executes, its one step is the statement
 // itself with the execution online-attach, and it carries no manual
 // guidance. The planner cannot construct the attach's proofs from the

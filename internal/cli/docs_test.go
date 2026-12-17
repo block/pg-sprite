@@ -67,7 +67,7 @@ func alterReport(t *testing.T, sql, schema, table string, facts planner.Facts) p
 	}
 	ops, err := statement.ParseOps(canonical)
 	require.NoError(t, err)
-	report.Advisories = schemadiff.AlterRowTypeAdvisories(ops)
+	report.Advisories = schemadiff.AlterRowTypeAdvisories(planner.RowTypeOps(ops, facts))
 	report.Fingerprint = plan.Fingerprint(report.Statements)
 	return report
 }
@@ -358,7 +358,7 @@ func TestCLIOutputExamplesMatchPipelineOutput(t *testing.T) {
 		diff.Statements = append(diff.Statements, ps)
 	}
 	diff.Fingerprint = plan.Fingerprint(diff.Statements)
-	diff.Advisories = []schemadiff.Advisory{{Kind: schemadiff.AdvisoryRowTypeChange, Column: "nickname"}}
+	diff.Advisories = []schemadiff.Advisory{{Kind: schemadiff.AdvisoryRowTypeChange, Column: "nickname", Change: schemadiff.ColumnAdded}}
 
 	_, typeFileErr := statement.ParseDesiredFile("CREATE DOMAIN account_email AS text;\n")
 	typeFileRefused, ok := migrate.DesiredFileRefusal(typeFileErr, "")

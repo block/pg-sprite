@@ -8,7 +8,7 @@ import (
 )
 
 // An added column changes the row type a SELECT * returns, so the plan
-// that adds it names it.
+// that adds it names it as added.
 func TestRowTypeAdvisoriesAddColumn(t *testing.T) {
 	desired := base()
 	desired.Columns = append(desired.Columns, Column{Name: "note", Type: "text"})
@@ -16,11 +16,11 @@ func TestRowTypeAdvisoriesAddColumn(t *testing.T) {
 	changes, err := Diff("public", base(), desired)
 	require.NoError(t, err)
 	assert.Equal(t, []string{`ALTER TABLE "public"."events" ADD COLUMN "note" text`}, sqls(changes))
-	assert.Equal(t, []Advisory{{Kind: AdvisoryRowTypeChange, Column: "note"}}, RowTypeAdvisories(base(), desired))
+	assert.Equal(t, []Advisory{{Kind: AdvisoryRowTypeChange, Column: "note", Change: ColumnAdded}}, RowTypeAdvisories(changes))
 }
 
 // A dropped column leaves the row type of every statement whose result
-// included it.
+// included it, and fails every statement that names it.
 func TestRowTypeAdvisoriesDropColumn(t *testing.T) {
 	live := base()
 	live.Columns = append(live.Columns, Column{Name: "legacy", Type: "text"})
@@ -28,7 +28,7 @@ func TestRowTypeAdvisoriesDropColumn(t *testing.T) {
 	changes, err := Diff("public", live, base())
 	require.NoError(t, err)
 	assert.Equal(t, []string{`ALTER TABLE "public"."events" DROP COLUMN "legacy"`}, sqls(changes))
-	assert.Equal(t, []Advisory{{Kind: AdvisoryRowTypeChange, Column: "legacy"}}, RowTypeAdvisories(live, base()))
+	assert.Equal(t, []Advisory{{Kind: AdvisoryRowTypeChange, Column: "legacy", Change: ColumnDropped}}, RowTypeAdvisories(changes))
 }
 
 // A retyped column changes the type of its field in every result that
@@ -41,7 +41,7 @@ func TestRowTypeAdvisoriesAlterColumnType(t *testing.T) {
 	changes, err := Diff("public", base(), desired)
 	require.NoError(t, err)
 	assert.Equal(t, []string{`ALTER TABLE "public"."events" ALTER COLUMN "name" TYPE text`}, sqls(changes))
-	assert.Equal(t, []Advisory{{Kind: AdvisoryRowTypeChange, Column: "name"}}, RowTypeAdvisories(base(), desired))
+	assert.Equal(t, []Advisory{{Kind: AdvisoryRowTypeChange, Column: "name", Change: ColumnRetyped}}, RowTypeAdvisories(changes))
 }
 
 // An index, a constraint, a default, and a NOT NULL keep every column and
@@ -63,24 +63,32 @@ func TestRowTypeAdvisoriesNoneWhenColumnsKeepTheirTypes(t *testing.T) {
 		`ALTER TABLE "public"."events" ADD CONSTRAINT "events_name_check" CHECK (((name)::text <> ''::text))`,
 		`CREATE INDEX events_status_idx ON public.events USING btree (status)`,
 	}, sqls(changes))
-	assert.Empty(t, RowTypeAdvisories(live, desired))
+	assert.Empty(t, RowTypeAdvisories(changes))
 }
 
-// Drops and retypes follow live column order, then adds follow desired
-// order, one advisory per column.
-func TestRowTypeAdvisoriesOrder(t *testing.T) {
+// The advisories follow the plan's statements, one per column: the drop,
+// then the adds in desired order, then the retype.
+func TestRowTypeAdvisoriesFollowThePlan(t *testing.T) {
 	live := base()
 	live.Columns = append(live.Columns, Column{Name: "legacy", Type: "text"})
 	desired := base()
 	desired.Columns[1].Type = "text"
 	desired.Columns = append(desired.Columns, Column{Name: "b", Type: "text"}, Column{Name: "a", Type: "text"})
 
+	changes, err := Diff("public", live, desired)
+	require.NoError(t, err)
+	assert.Equal(t, []string{
+		`ALTER TABLE "public"."events" DROP COLUMN "legacy"`,
+		`ALTER TABLE "public"."events" ADD COLUMN "b" text`,
+		`ALTER TABLE "public"."events" ADD COLUMN "a" text`,
+		`ALTER TABLE "public"."events" ALTER COLUMN "name" TYPE text`,
+	}, sqls(changes))
 	assert.Equal(t, []Advisory{
-		{Kind: AdvisoryRowTypeChange, Column: "name"},
-		{Kind: AdvisoryRowTypeChange, Column: "legacy"},
-		{Kind: AdvisoryRowTypeChange, Column: "b"},
-		{Kind: AdvisoryRowTypeChange, Column: "a"},
-	}, RowTypeAdvisories(live, desired))
+		{Kind: AdvisoryRowTypeChange, Column: "legacy", Change: ColumnDropped},
+		{Kind: AdvisoryRowTypeChange, Column: "b", Change: ColumnAdded},
+		{Kind: AdvisoryRowTypeChange, Column: "a", Change: ColumnAdded},
+		{Kind: AdvisoryRowTypeChange, Column: "name", Change: ColumnRetyped},
+	}, RowTypeAdvisories(changes))
 }
 
 // A desired file cannot express a rename: a column under a new name is a
@@ -99,7 +107,7 @@ func TestRowTypeAdvisoriesRenamedColumnIsADropAndAnAdd(t *testing.T) {
 		`ALTER TABLE "public"."events" ADD COLUMN "memo" text`,
 	}, sqls(changes))
 	assert.Equal(t, []Advisory{
-		{Kind: AdvisoryRowTypeChange, Column: "note"},
-		{Kind: AdvisoryRowTypeChange, Column: "memo"},
-	}, RowTypeAdvisories(live, desired))
+		{Kind: AdvisoryRowTypeChange, Column: "note", Change: ColumnDropped},
+		{Kind: AdvisoryRowTypeChange, Column: "memo", Change: ColumnAdded},
+	}, RowTypeAdvisories(changes))
 }
