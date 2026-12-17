@@ -67,7 +67,7 @@ func deriveRefusalKeys() (keys []classifiedKey, admitted []string) {
 		r, ok := partitionedForeignKeyRefusal(fmt.Errorf("wrapped: %w", err))
 		keys = append(keys, classifiedKey{"partitioned-foreign-key:" + err.Error(), r, ok})
 	}
-	for _, err := range desiredShapeSentinels() {
+	for _, err := range executor.DesiredShapeSentinels() {
 		r, ok := desiredShapeRefusal(fmt.Errorf("wrapped: %w", err))
 		keys = append(keys, classifiedKey{"desired-shape:" + err.Error(), r, ok})
 	}
@@ -146,8 +146,8 @@ func TestRefusalRegistryIsComplete(t *testing.T) {
 	require.NotEmpty(t, schemachange.RefusalCauses())
 	require.NotEmpty(t, admissionSentinels())
 	require.NotEmpty(t, createAdmissionSentinels())
-	require.NotEmpty(t, desiredShapeSentinels())
-	require.NotEmpty(t, desiredFileSentinels())
+	require.NotEmpty(t, executor.DesiredShapeSentinels())
+	require.NotEmpty(t, executor.DesiredFileSentinels())
 	require.NotEmpty(t, schemadiff.UnsupportedCauses())
 	require.NotEmpty(t, siteRefusals())
 	require.Greater(t, len(keys), 20, "the walk covers causes, sentinels, kinds, and sites")

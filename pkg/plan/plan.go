@@ -156,8 +156,13 @@ import (
 // which a diff plan for a desired extension file carries. Version 61 added
 // the row-type-change advisory kind and the advisory-level column and change
 // fields, which a diff plan carries for each column it adds, drops, or
-// retypes and does not refuse.
-const FormatVersion = 61
+// retypes and does not refuse. Version 62 carries the advisories field on a
+// migrate --dry-run plan too, with a row-type-change advisory for each
+// operation of the submitted statement that adds, drops, or retypes a
+// column. Version 63 added the foreign-key-refused reason and the
+// project-rule class, which a plan carries on a statement that adds a
+// foreign key when the run refuses foreign keys.
+const FormatVersion = 63
 
 // Source identifies which front door derived the plan.
 type Source string
@@ -527,8 +532,9 @@ type Report struct {
 	// drop, the enum labels the file no longer lists, which PostgreSQL
 	// cannot drop, and the columns the plan adds, drops, or retypes, which
 	// fail the application's prepared statements whose result type they
-	// change. Present only on a diff-source plan whose table or type
-	// exists, and only when there is something to report.
+	// change. Present only on a plan whose table or type exists, and only
+	// when there is something to report: a diff-source plan carries every
+	// kind, and an alter-source plan only row-type-change.
 	// Advisory, not executable — the change list and the destructive gate
 	// are unaffected, and an empty Statements with an advisory present
 	// means the table is not clean even though there is nothing to run.

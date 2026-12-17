@@ -35,7 +35,8 @@ var stoppedRunChecks = []string{
 // executingPackages are the packages whose functions this package calls to
 // run work on a table, each with the functions it calls from them that run
 // nothing: admission checks that only parse or read the catalog, error
-// codes, retry policy, and the names and preflight reads of copy-and-swap.
+// codes, the desired file's refusal set, retry policy, and the names and
+// preflight reads of copy-and-swap.
 // Every other call into them counts as executing, so a new one is gated
 // until it is listed here. A schemachange.Runner, whose Run and Discard
 // change the table, is reached only through NewRunner, which counts as
@@ -55,6 +56,9 @@ var executingPackages = map[string][]string{
 		"AdmitSequenceShape",
 		"Code",
 		"DefaultRetryPolicy",
+		"DesiredFileSentinels",
+		"DesiredShapeSentinels",
+		"IsDesiredFileRefusal",
 		"OutcomeCode",
 		"PartitionedIndexDropSQL",
 		"PreviewDetachPartition",

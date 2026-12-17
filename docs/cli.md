@@ -53,8 +53,12 @@ then offers only `X25519MLKEM768` over TLS 1.3. The URL must verify the server
 (`sslmode=verify-full` or `verify-ca`, or `--ca-cert`), or the command is
 refused before it connects. The server must support the group: PostgreSQL 18
 or later with it in `ssl_groups`, built against a TLS library that implements
-it. A server that cannot negotiate it refuses the handshake, and the command
-fails with that server's TLS alert (`remote error: tls: handshake failure`).
+it. A server that cannot negotiate it refuses the handshake with a TLS alert
+(`remote error: tls: handshake failure`), and the command fails with an error
+that says post-quantum TLS was required, names `X25519MLKEM768` and
+`ssl_groups`, and carries that alert; a library caller matches it with
+`errors.Is(err, dbconn.ErrNoPQTLS)`. A certificate that does not verify fails
+as a certificate error, not as this one.
 Behind a connection pooler or proxy the requirement covers the hop to the
 pooler, not the hop from the pooler to PostgreSQL.
 
@@ -330,6 +334,15 @@ note[safer-idiom]:
 help[add-column-then-constraint]:
   add the plain column first, then build the constraint as a separate,
   named ADD CONSTRAINT with its online pattern
+…
+warning[row-type-change]:
+  column "ref" is added, dropped, or retyped by the plan, which changes
+  the table's row type: a session holding a statement it prepared before
+  the change that selects * from the table, or selects this column, fails
+  until it prepares the statement again (a changed result type fails with
+  SQLSTATE 0A000, "cached plan must not change result type") — list
+  columns instead of SELECT *, or let the driver prepare again
+…
 ```
 
 The `help` line is the fix: here, add the column, then add the constraint as
@@ -493,14 +506,20 @@ transaction on the error, or for pgJDBC set `autosave=conservative`.
 altogether, at the cost of parsing every statement. For a dropped column,
 stop naming it in the application first, as above.
 
-A desired-state plan says so: `diff` and `migrate --desired --dry-run` print a
-`warning[row-type-change]` for each column the plan adds, drops, or retypes,
-with the advice for that change, and the JSON report carries it in
-`advisories` with the column and `change` (`add`, `drop`, or `retype`)
-([plan-report.md](plan-report.md#advisory-kinds-advisorieskind-diff-source-only)).
-A change the plan refuses runs nothing, so it gets no warning. The warning
-changes neither the plan nor the exit code. `migrate --alter --dry-run` does
-not report it yet.
+The plan says so before the change runs: `migrate --alter --dry-run`, `diff`,
+and `migrate --desired --dry-run` print a `warning[row-type-change]` for each
+column the change adds, drops, or retypes, with the advice for that change, and
+the JSON report carries it in `advisories` with the column and `change`
+(`add`, `drop`, or `retype`)
+([plan-report.md](plan-report.md#advisory-kinds-advisorieskind)).
+An alter dry run warns once per operation that names the column, so a
+statement that drops and re-adds a column gets both warnings, and does not
+warn about an operation that leaves the live table as it is: an
+`ADD COLUMN IF NOT EXISTS` of a column the table has, a `DROP COLUMN IF EXISTS`
+of one it lacks, or a retype to the column's own type. A desired-state
+plan does not warn about a change it refuses, since that change runs nothing.
+The warning changes neither the plan, its fingerprint, nor the exit code. A
+run without `--dry-run` does not repeat it: its verdict reports what ran.
 
 ## Rewrite a table online
 
@@ -531,6 +550,17 @@ note:
   disk — and wrote nothing; the run reads it again before anything
   executes
 …
+warning[row-type-change]:
+  column "user_id" is added, dropped, or retyped by the plan, which
+  changes the table's row type: a session holding a statement it prepared
+  before the change that selects * from the table, or selects this column,
+  fails until it prepares the statement again (a changed result type fails
+  with SQLSTATE 0A000, "cached plan must not change result type") — list
+  columns instead of SELECT *, or let the driver prepare again
+
+docs:
+  https://github.com/block/pg-sprite/blob/main/docs/cli.md#what-the-application-sees-after-a-column-change
+
 copy-and-swap:
   - live: writes to public.orders keep flowing and stream through a
     replication slot, and a run that streams stops once the slot holds
@@ -969,6 +999,48 @@ summary:
   executing nothing.
 - `--extension-schema` and `--foreign-key-schema` are refused, since the
   scratch database holds only what the source files declare.
+
+### Keep foreign keys out of the schema
+
+A project that does not use foreign keys can have pg-sprite refuse any plan
+that adds one. Pass `--refuse-foreign-keys` to `diff` or `migrate`, or set
+`PGSPRITE_REFUSE_FOREIGN_KEYS=1`. It is off by default.
+
+```sh
+pg-sprite diff --source-dir main --target-dir pr --refuse-foreign-keys
+```
+
+```text
+desired file: pr/kids.sql (table)
+
+statement 1:
+  CREATE TABLE public.kids (id bigint PRIMARY KEY, parent_id bigint REFERENCES public.parents (id));
+
+error[foreign-key-refused]:
+  refused — this run refuses foreign keys (--refuse-foreign-keys), and
+  this statement adds one. Remove the foreign key from the desired file
+
+note:
+  refusal class: project-rule
+```
+
+- An `ALTER TABLE ... ADD FOREIGN KEY`, and the `CREATE TABLE` of a new table
+  that declares one, are refused with reason `foreign-key-refused` and class
+  `project-rule`. The run exits 2 and executes nothing.
+- A key the live table already has is left alone. Keeping it as it is plans
+  nothing, and removing it from the file plans its drop as usual.
+- Changing a key, or moving it to a new name, plans an added key, so it is
+  refused too. A changed key's statement also drops the old one, so a
+  `migrate` run without the destructive acknowledgement reports
+  `destructive-change` first.
+- A new table that the create path refuses for its shape reports that
+  refusal, not `foreign-key-refused`, since removing the key would not let it
+  run.
+- A file with row security is refused whole when it declares a foreign key,
+  even one the live table already has.
+- In a `--source-dir` run the rule applies to the `--target-dir` files only.
+- `migrate --alter` runs the reviewed statement as written, so it cannot be
+  combined with the flag.
 
 ### Apply the file
 
@@ -1829,7 +1901,7 @@ and row, checksum, and catch-up counters directly; that snapshot is the
 $ pg-sprite migrate --dry-run --json --alter "ALTER TABLE orders ADD COLUMN ref text UNIQUE" > plan.json; echo $?
 2
 $ jq -c '{format_version, table, disposition}' plan.json
-{"format_version": 61,"table":"orders","disposition":"rewrite-required"}
+{"format_version": 63,"table":"orders","disposition":"rewrite-required"}
 ```
 
 The exit code answers the question a pipeline asks first, without parsing

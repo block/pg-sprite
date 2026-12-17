@@ -105,6 +105,8 @@ func TestEveryAcknowledgementFlagMapsToARegistryEntry(t *testing.T) {
 		"url", "ca-cert", "require-pq-tls", "lock-timeout", "statement-timeout", "debug",
 		// Output, and what to run.
 		"color", "alter", "desired", "drop-table", "schema", "extension-schema", "foreign-key-schema", "dry-run", "json", "progress",
+		// Refuses a plan that adds a foreign key: it admits less, never more.
+		"refuse-foreign-keys",
 		// The pin on a desired-state plan: it narrows what a run executes
 		// to the reviewed plan and accepts no loss.
 		"expect-fingerprint",
