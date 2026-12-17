@@ -124,7 +124,7 @@ the same dynamic via metadata locks. Read it first if any of that is unfamiliar.
 | `ADD COLUMN ... DEFAULT <volatile>` (e.g. `random()`, `gen_random_uuid()`, `clock_timestamp()`), identity, `serial` | ACCESS EXCLUSIVE | **Yes** (full rewrite) | No | ✅ **Yes** | The expensive case |
 | `ADD COLUMN` of a domain type with a `CHECK` or `NOT NULL`, with or without a default | ACCESS EXCLUSIVE | **Yes** (full rewrite) | No | ✅ **Yes** | Every row is checked against the domain, even when the default is a constant |
 | `ADD COLUMN ... GENERATED ALWAYS AS (...) STORED` | ACCESS EXCLUSIVE | Yes | No | ✅ **Yes** | Values must be computed |
-| `ADD COLUMN ... UNIQUE` / `PRIMARY KEY` / `REFERENCES` / `CHECK` (inline constraint) | ACCESS EXCLUSIVE + index build or validation | No | No | ➖ Native pattern | Same work as the `ADD CONSTRAINT` form, under the `ADD COLUMN` lock — split: add the column first, then build the constraint online (`CONCURRENTLY` + `USING INDEX`, or `NOT VALID` + `VALIDATE`) |
+| `ADD COLUMN ... UNIQUE` / `PRIMARY KEY` / `REFERENCES` / `CHECK` (inline constraint) | ACCESS EXCLUSIVE + index build or validation | No | No | ➖ Native pattern | Same work as the `ADD CONSTRAINT` form, under the `ADD COLUMN` lock — split: add the column first, then build the constraint online (`CONCURRENTLY` + `USING INDEX`, or `NOT VALID` + `VALIDATE`). pg-sprite constructs the split for inline `CHECK`s, adding the column and each check `NOT VALID` in one statement ([safer-sequences.md](safer-sequences.md#the-substitutions-the-planner-makes-today)); inline `UNIQUE` / `PRIMARY KEY` / `REFERENCES` are left to the operator |
 | `DROP COLUMN` | ACCESS EXCLUSIVE (brief) | No | Yes | ❌ No | Metadata only; disk space reclaimed lazily by VACUUM |
 | `ALTER COLUMN TYPE` — binary-coercible (`varchar(50)→varchar(100)`, `varchar→text`, `numeric(10,2)→numeric(12,2)`, `timestamp(3)→timestamp(6)`, `varbit(8)→varbit(16)`, `cidr→inet`, `timestamp→timestamptz` in a UTC session on a column no index or foreign key reads) | ACCESS EXCLUSIVE (brief) | **No** | No (brief) | ❌ No | No scan when binary-coercible and no length restriction is added |
 | `ALTER COLUMN TYPE` — general (`int→bigint`, `text→jsonb`, `timestamp→timestamptz` outside UTC, or on a column an index or foreign key reads) | ACCESS EXCLUSIVE | **Yes** (rewrite + reindex + revalidate FKs) | No | ✅ **Yes** | The classic "needs a tool" case |
@@ -282,10 +282,12 @@ brief transaction that scans and builds nothing, and drops its proof `CHECK`. Ea
 commits on its own, and running the same statement again resumes. The refusals and failure
 codes are in [capabilities.md](capabilities.md#partitioned-tables), and what `--dry-run`
 shows is the [`online-attach` execution contract](plan-report.md#execution-contracts-execution-safer_sql_execution).
-It refuses a parent that has a `DEFAULT` partition, a bound it cannot prove with a `CHECK`
+It takes `ATTACH PARTITION table DEFAULT` the same way, proving instead that the table holds
+no row of another partition's bound ([by hand](#attaching-a-table-as-the-default-partition)).
+It refuses a parent that has a `DEFAULT` partition unless the caller accepts its write window, a bound it cannot prove with a `CHECK`
 (such as an expression or collated partition key), and a parent index, key, or foreign key
-it cannot give the table (such as an `EXCLUDE` constraint or a `DEFERRABLE` key), and
-`ATTACH PARTITION ... DEFAULT` stays refused; for those the manual steps below remain the
+it cannot give the table (such as an `EXCLUDE` constraint or a `DEFERRABLE` key); for
+those the manual steps below remain the
 online path, where you write the proof yourself
 ([limitations](limitations.md#boundaries-at-a-glance)).
 The rest of this section explains what the attach proves and how to do it by hand.
@@ -359,6 +361,14 @@ ALTER TABLE events_2027_01 DROP CONSTRAINT events_2027_01_bound;
 ALTER TABLE events_default DROP CONSTRAINT events_default_not_2027_01;
 ```
 
+- Under a parent that is itself a partition, the server proves the new partition's bound
+  ANDed with the parent's own partition constraint, its bound and every ancestor's, so
+  step 3's `CHECK` must imply both, or the attach scans the table. AND in each ancestor's
+  bound written as a `CHECK` the way step 3 writes the new one, comparing under the
+  ancestor key's collation where it names one: the text `pg_get_partition_constraintdef`
+  prints for the parent drops an ancestor key's collation, so a `CHECK` copied from it
+  compares under the column's own and proves nothing. Step 4's `CHECK` on the parent's
+  `DEFAULT` partition stays the `NOT` of the new bound alone.
 - Each statement commits on its own. Step 4's `ADD … NOT VALID` takes a brief ACCESS
   EXCLUSIVE on the `DEFAULT` partition; its `VALIDATE` scans it under SHARE UPDATE
   EXCLUSIVE, so reads and writes continue.
@@ -415,6 +425,44 @@ constraints`), with the new table's indexes adopted unchanged. Leaving out step 
 log `verifying table "events_default"`; leaving out the `USING INDEX` constraint in step 2
 made it build a second unique index on the new table under its ACCESS EXCLUSIVE lock (50 to
 100 ms here, growing with the table).
+
+#### Attaching a table as the `DEFAULT` partition
+
+`ALTER TABLE events ATTACH PARTITION events_default DEFAULT` scans `events_default` under
+ACCESS EXCLUSIVE to prove it holds no row that belongs to another partition, unless a
+validated `CHECK` excludes every other partition's bound. `migrate --alter` runs it online
+the same way it runs a `FOR VALUES` attach. By hand, with `events` holding `events_2026`
+and `events_2027`, give the table the parent's indexes, keys, and foreign keys as in steps 1
+and 2 and the notes above, then:
+
+```sql
+-- Prove the table holds no row of another partition's bound. A row whose key is NULL
+-- belongs in the DEFAULT partition, so the IS NOT NULL keeps it allowed.
+ALTER TABLE events_default ADD CONSTRAINT events_default_not_partitioned
+    CHECK (NOT (created_at IS NOT NULL AND (
+        (created_at >= '2026-01-01 00:00:00+00' AND created_at < '2027-01-01 00:00:00+00')
+     OR (created_at >= '2027-01-01 00:00:00+00' AND created_at < '2028-01-01 00:00:00+00'))))
+    NOT VALID;
+ALTER TABLE events_default VALIDATE CONSTRAINT events_default_not_partitioned;
+
+-- Attach: catalog only.
+ALTER TABLE events ATTACH PARTITION events_default DEFAULT;
+
+-- Optional: drop the proof, which the partition's own bound now enforces.
+ALTER TABLE events_default DROP CONSTRAINT events_default_not_partitioned;
+```
+
+- The `VALIDATE` fails if a row of `events_default` belongs to `events_2026` or
+  `events_2027`; move those rows into their partitions first. No other partition is scanned
+  or locked beyond the parent's SHARE UPDATE EXCLUSIVE, and nothing refuses writes to the
+  parent meanwhile.
+- The `CHECK` must list every partition of the parent when the attach runs. A partition
+  created or attached after the `VALIDATE` leaves the `CHECK` short of the new bound, and the
+  attach falls back to the scan under ACCESS EXCLUSIVE; `migrate --alter` reads the parent's
+  partitions again under its lock and stops instead, and the rerun proves them again.
+- On PostgreSQL 16, with 1,000 rows and one `NULL` key in `events_default`, the attach
+  reported `partition constraint for table "events_default" is implied by existing
+  constraints` at `client_min_messages = debug1`.
 
 ## The headline takeaway (what the engine must cover)
 
@@ -1176,6 +1224,23 @@ Every other foreign-key change runs. A key the desired file drops runs as a
 destructive `DROP CONSTRAINT`; a key it adds runs as
 `ADD CONSTRAINT ... NOT VALID` followed by `VALIDATE CONSTRAINT`; and a
 changed key runs as the drop and the add.
+
+### `foreign-key-refused`
+
+| Verdict | Lock | Scan / rewrite | Dry-run exit |
+|---|---|---|---|
+| refused — never executed | — | — | 2 |
+
+The run was given `--refuse-foreign-keys` (`PGSPRITE_REFUSE_FOREIGN_KEYS`), a
+rule a project turns on to keep foreign keys out of its schema, and the plan
+adds one: an `ALTER TABLE ... ADD FOREIGN KEY`, or the `CREATE TABLE` of a new
+table that declares one. The class is `project-rule`. A key the live table
+already has, kept as it is, is not refused, and neither is its drop. Changing
+a key, or moving it to a new name, plans an added key, so it is refused. A
+statement pg-sprite refuses for its own reasons keeps that reason. A file with row security
+is refused whole when it declares a foreign key, even one the live table
+already has. Remove the key from the desired file, or drop the flag for this
+run. The flag is off by default.
 
 ### `table-not-found`
 

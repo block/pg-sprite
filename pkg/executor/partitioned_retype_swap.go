@@ -22,9 +22,16 @@ import (
 // under the same name, with ON ONLY, gives each sub-partitioned partition
 // its ON ONLY index under the name it had, and attaches each leaf's copy,
 // renamed to the name of the index it replaces. Every drop, create, and
-// attach is metadata only, so the transaction holds the tree's ACCESS
-// EXCLUSIVE lock for no longer than the statement alone would on a plain
-// table.
+// attach is metadata only, so nothing in the transaction scans or builds,
+// but each costs round trips while the tree's ACCESS EXCLUSIVE lock is
+// held: a catalog read, a rename, and an attach for every leaf of every
+// partitioned index, so the window grows linearly with leaves times
+// indexes.
+//
+// The partitioned indexes are created again from definitions that name no
+// tablespace, so the transaction pins default_tablespace to the database's
+// default: each lands where the index it replaces was, which the copy step
+// requires to be that default tablespace.
 
 // retypeSwap is the swap's state: what the run read and built before it,
 // and what the transaction reads ahead of the statement for after it.
@@ -50,6 +57,9 @@ type retypeSwap struct {
 func (s *retypeSwap) before(ctx context.Context, tx pgx.Tx) error {
 	if _, err := tx.Exec(ctx, dbconn.LocalSearchPath(catalogReadPath()...)); err != nil {
 		return fmt.Errorf("scope the swap's catalog reads: %w", err)
+	}
+	if _, err := tx.Exec(ctx, "SET LOCAL default_tablespace = ''"); err != nil {
+		return fmt.Errorf("pin the swap's indexes to the database's default tablespace: %w", err)
 	}
 	table := pgx.Identifier{s.schema, s.table}.Sanitize()
 	if _, err := tx.Exec(ctx, "LOCK TABLE "+table+" IN ACCESS EXCLUSIVE MODE"); err != nil {

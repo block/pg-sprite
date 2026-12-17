@@ -1,13 +1,18 @@
 package executor
 
 import (
+	"context"
+	"net/url"
 	"strings"
 	"testing"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/block/pg-sprite/internal/testutil"
+	"github.com/block/pg-sprite/pkg/dbconn"
 	"github.com/block/pg-sprite/pkg/progress"
 )
 
@@ -118,7 +123,7 @@ func TestBuildRetypeIndexCopiesCopiesEveryLeafsIndex(t *testing.T) {
 			leaves = append(leaves, cp.partition.name)
 			assert.True(t, cp.built, cp.partition.name)
 			indexes := f.retypeIndexes(t, cp.partition.name)
-			name := retypeCopyName("events_code_day_key", f.tableOID(t, cp.partition.name))
+			name := retypeCopyName(f.schema, "events_code_day_key", f.tableOID(t, cp.partition.name))
 			assert.Equal(t, name, cp.index.name)
 			copied, ok := indexes[name]
 			require.True(t, ok, "the copy is on %s", cp.partition.name)
@@ -193,7 +198,7 @@ func TestBuildRetypeIndexCopiesRecoversTheDebrisOfAStoppedBuild(t *testing.T) {
 	withAttachProofServer(t, func(t *testing.T, newFixture func(t *testing.T) attachProofFixture) {
 		f := newFixture(t)
 		f.exec(t, eventsRetypeTree)
-		name := retypeCopyName("events_code_day_key", f.tableOID(t, "events_2026"))
+		name := retypeCopyName(f.schema, "events_code_day_key", f.tableOID(t, "events_2026"))
 		f.exec(t, `CREATE UNIQUE INDEX `+name+` ON %[1]s.events_2026 (code, region, day);
 			UPDATE pg_catalog.pg_index SET indisvalid = false WHERE indexrelid = '%[1]s.`+name+`'::regclass`)
 		debris := f.retypeIndexes(t, "events_2026")[name]
@@ -211,13 +216,14 @@ func TestBuildRetypeIndexCopiesRecoversTheDebrisOfAStoppedBuild(t *testing.T) {
 }
 
 // A relation that is not the copy holding a copy's name is left to its
-// owner: the run is refused with the name-taken error and builds nothing,
-// not even on the leaves before it.
+// owner: the run is refused with the name-taken error and builds nothing.
+// The name is held on the last leaf, so the two leaves before it would
+// have been built had the names not all been judged first.
 func TestBuildRetypeIndexCopiesRefusesANameHeldByAnotherRelation(t *testing.T) {
 	withAttachProofServer(t, func(t *testing.T, newFixture func(t *testing.T) attachProofFixture) {
 		f := newFixture(t)
 		f.exec(t, eventsRetypeTree)
-		name := retypeCopyName("events_code_day_key", f.tableOID(t, "events_2026"))
+		name := retypeCopyName(f.schema, "events_code_day_key", f.tableOID(t, "events_2027_rest"))
 		f.exec(t, `CREATE TABLE %[1]s.`+name+` (id bigint)`)
 
 		_, err := buildRetypeIndexCopies(t.Context(), f.pool, f.schema, "events_code_day_key", attachIndexBudget, nil)
@@ -255,5 +261,189 @@ func TestBuildRetypeIndexCopiesRefusesIndexesItCannotCopy(t *testing.T) {
 		for idx := range f.retypeIndexes(t, "events_2026") {
 			assert.False(t, strings.HasPrefix(idx, retypeCopyNamePrefix), "no copy was built")
 		}
+	})
+}
+
+// events_2027's own partitioned index, attached under the root's, is
+// refused: copies of it would cover only events_2027's leaves, under names
+// a run on the root's index does not look for.
+func TestBuildRetypeIndexCopiesRefusesAPartitionedIndexAttachedToAnother(t *testing.T) {
+	withAttachProofServer(t, func(t *testing.T, newFixture func(t *testing.T) attachProofFixture) {
+		f := newFixture(t)
+		f.exec(t, eventsRetypeTree)
+		sub := attachedOne(t, f.retypeIndexes(t, "events_2027"))
+		var subName string
+		require.NoError(t, f.pool.QueryRow(t.Context(),
+			`SELECT relname FROM pg_catalog.pg_class WHERE oid = $1`, sub.oid).Scan(&subName))
+
+		_, err := buildRetypeIndexCopies(t.Context(), f.pool, f.schema, subName, attachIndexBudget, nil)
+		require.ErrorIs(t, err, ErrRetypeIndexShape)
+		for _, leaf := range []string{"events_2027_eu", "events_2027_rest"} {
+			for idx := range f.retypeIndexes(t, leaf) {
+				assert.False(t, strings.HasPrefix(idx, retypeCopyNamePrefix), "no copy on %s", leaf)
+			}
+		}
+	})
+}
+
+// Two partitioned indexes on one table copy to different names on every
+// partition, so the second index's run builds copies of its own instead of
+// finding the first's.
+func TestBuildRetypeIndexCopiesNamesTwoIndexesOnOnePartitionApart(t *testing.T) {
+	withAttachProofServer(t, func(t *testing.T, newFixture func(t *testing.T) attachProofFixture) {
+		f := newFixture(t)
+		f.exec(t, eventsRetypeTree)
+		f.exec(t, `CREATE INDEX events_code_idx ON %[1]s.events (code)`)
+
+		first, err := buildRetypeIndexCopies(t.Context(), f.pool, f.schema, "events_code_day_key", attachIndexBudget, nil)
+		require.NoError(t, err)
+		second, err := buildRetypeIndexCopies(t.Context(), f.pool, f.schema, "events_code_idx", attachIndexBudget, nil)
+		require.NoError(t, err)
+
+		require.Len(t, second, len(first))
+		for i := range first {
+			assert.NotEqual(t, first[i].index.name, second[i].index.name, first[i].partition.name)
+			assert.True(t, second[i].built, "the second index's copy on %s is its own", first[i].partition.name)
+		}
+	})
+}
+
+// Two partitioned indexes named idx, one on the root and one created
+// directly on events_2027 in another schema, both cover the leaf
+// events_2027_eu there. The schema is part of the copy's name, so each
+// index's run builds its own copy on that leaf.
+func TestBuildRetypeIndexCopiesNamesSameNamedIndexesInTwoSchemasApart(t *testing.T) {
+	withAttachProofServer(t, func(t *testing.T, newFixture func(t *testing.T) attachProofFixture) {
+		f := newFixture(t)
+		other := testutil.NewSchema(t, f.pool)
+		f.exec(t, `
+			CREATE TABLE %[1]s.events (
+				id bigint NOT NULL,
+				code varchar(10) NOT NULL,
+				region text NOT NULL,
+				day date NOT NULL
+			) PARTITION BY RANGE (day);
+			CREATE TABLE `+other+`.events_2027 PARTITION OF %[1]s.events
+				FOR VALUES FROM ('2027-01-01') TO ('2028-01-01')
+				PARTITION BY LIST (region);
+			CREATE TABLE `+other+`.events_2027_eu PARTITION OF `+other+`.events_2027
+				FOR VALUES IN ('eu');
+			CREATE INDEX idx ON %[1]s.events (code, day);
+			CREATE INDEX idx ON `+other+`.events_2027 (code, day)`)
+
+		root, err := buildRetypeIndexCopies(t.Context(), f.pool, f.schema, "idx", attachIndexBudget, nil)
+		require.NoError(t, err)
+		sub, err := buildRetypeIndexCopies(t.Context(), f.pool, other, "idx", attachIndexBudget, nil)
+		require.NoError(t, err)
+
+		require.Len(t, root, 1)
+		require.Len(t, sub, 1)
+		assert.Equal(t, root[0].partition.oid, sub[0].partition.oid, "both copy events_2027_eu")
+		assert.NotEqual(t, root[0].index.name, sub[0].index.name)
+		assert.True(t, sub[0].built, "the second index's copy is its own")
+	})
+}
+
+// A foreign table in the tree refuses the run before any copy is built. The
+// index is not unique because a unique one stops the server from creating
+// the foreign partition at all.
+func TestBuildRetypeIndexCopiesRefusesAForeignTablePartition(t *testing.T) {
+	withAttachProofServer(t, func(t *testing.T, newFixture func(t *testing.T) attachProofFixture) {
+		f := newFixture(t)
+		f.exec(t, eventsRetypeTree)
+		f.exec(t, `
+			DROP INDEX %[1]s.events_code_day_key;
+			CREATE INDEX events_code_idx ON %[1]s.events (code)`)
+		wrapper := "fdw_" + f.schema
+		f.exec(t, `CREATE FOREIGN DATA WRAPPER fdw_%[1]s`)
+		t.Cleanup(func() {
+			_, err := f.pool.Exec(context.WithoutCancel(t.Context()), `DROP FOREIGN DATA WRAPPER IF EXISTS `+wrapper+` CASCADE`)
+			assert.NoError(t, err)
+		})
+		f.exec(t, `CREATE SERVER srv_%[1]s FOREIGN DATA WRAPPER fdw_%[1]s`)
+		f.exec(t, `
+			CREATE FOREIGN TABLE %[1]s.events_2028 PARTITION OF %[1]s.events
+				FOR VALUES FROM ('2028-01-01') TO ('2029-01-01')
+				SERVER srv_%[1]s`)
+
+		_, err := buildRetypeIndexCopies(t.Context(), f.pool, f.schema, "events_code_idx", attachIndexBudget, nil)
+		require.ErrorIs(t, err, ErrForeignTablePartition)
+		for idx := range f.retypeIndexes(t, "events_2026") {
+			assert.False(t, strings.HasPrefix(idx, retypeCopyNamePrefix), "no copy was built")
+		}
+	})
+}
+
+// A partition whose detach did not finish refuses the run before any copy
+// is built.
+func TestBuildRetypeIndexCopiesRefusesAPartitionWhoseDetachDidNotFinish(t *testing.T) {
+	withAttachProofServer(t, func(t *testing.T, newFixture func(t *testing.T) attachProofFixture) {
+		f := newFixture(t)
+		f.exec(t, eventsRetypeTree)
+		f.exec(t, `
+			UPDATE pg_catalog.pg_inherits
+			   SET inhdetachpending = true
+			 WHERE inhrelid = '%[1]s.events_2027_eu'::regclass`)
+
+		_, err := buildRetypeIndexCopies(t.Context(), f.pool, f.schema, "events_code_day_key", attachIndexBudget, nil)
+		require.ErrorIs(t, err, ErrPartitionDetachPending)
+		for idx := range f.retypeIndexes(t, "events_2026") {
+			assert.False(t, strings.HasPrefix(idx, retypeCopyNamePrefix), "no copy was built")
+		}
+	})
+}
+
+// An index whose leaf indexes are in a tablespace is refused: a copy is
+// built from a definition that names no tablespace, so after the swap the
+// leaf's index would stand in the default one.
+func TestBuildRetypeIndexCopiesRefusesAnIndexInATablespace(t *testing.T) {
+	testutil.SkipOnSharedServer(t, "creates a tablespace directory on the server's filesystem")
+	withAttachProofServer(t, func(t *testing.T, newFixture func(t *testing.T) attachProofFixture) {
+		f := newFixture(t)
+		tablespace := testutil.NewTablespace(t, f.pool, f.schema)
+		f.exec(t, eventsRetypeTree)
+		f.exec(t, `
+			CREATE INDEX events_code_idx ON %[1]s.events (code, day)
+				TABLESPACE `+tablespace)
+
+		_, err := buildRetypeIndexCopies(t.Context(), f.pool, f.schema, "events_code_idx", attachIndexBudget, nil)
+		require.ErrorIs(t, err, ErrRetypeIndexShape)
+		for idx := range f.retypeIndexes(t, "events_2026") {
+			assert.False(t, strings.HasPrefix(idx, retypeCopyNamePrefix), "no copy was built")
+		}
+	})
+}
+
+// A session whose default_tablespace names a tablespace other than the
+// database's is refused: every copy would be built there while the leaf
+// indexes it replaces are in the database's default tablespace. Set to the
+// database's own default tablespace, the same session builds every copy.
+func TestBuildRetypeIndexCopiesRefusesASessionDefaultTablespace(t *testing.T) {
+	testutil.SkipOnSharedServer(t, "creates a tablespace directory on the server's filesystem")
+	withAttachProofServer(t, func(t *testing.T, newFixture func(t *testing.T) attachProofFixture) {
+		f := newFixture(t)
+		tablespace := testutil.NewTablespace(t, f.pool, f.schema)
+		f.exec(t, eventsRetypeTree)
+		poolWithDefault := func(defaultTablespace string) *pgxpool.Pool {
+			u, err := url.Parse(f.url)
+			require.NoError(t, err)
+			q := u.Query()
+			q.Set("options", "-cdefault_tablespace="+defaultTablespace)
+			u.RawQuery = q.Encode()
+			pool, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: u.String()})
+			require.NoError(t, err)
+			t.Cleanup(pool.Close)
+			return pool
+		}
+
+		_, err := buildRetypeIndexCopies(t.Context(), poolWithDefault(tablespace), f.schema, "events_code_day_key", attachIndexBudget, nil)
+		require.ErrorIs(t, err, ErrRetypeIndexShape)
+		for idx := range f.retypeIndexes(t, "events_2026") {
+			assert.False(t, strings.HasPrefix(idx, retypeCopyNamePrefix), "no copy was built")
+		}
+
+		copies, err := buildRetypeIndexCopies(t.Context(), poolWithDefault("pg_default"), f.schema, "events_code_day_key", attachIndexBudget, nil)
+		require.NoError(t, err)
+		assert.Len(t, copies, 3)
 	})
 }

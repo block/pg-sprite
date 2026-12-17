@@ -35,7 +35,7 @@ type retypeIndexNode struct {
 	replicaIdentity bool
 	clustered       bool
 	backsConstraint bool
-	statsTarget     bool
+	expression      bool
 	valid           bool
 }
 
@@ -65,9 +65,13 @@ func (t retypeIndexTree) leaves() map[uint32]retypeIndexNode {
 // setting the swap's replacement would not have: a replica identity or
 // clustering index, an index in a tablespace of its own, one with storage
 // parameters other than the partitioned index's, one that backs a
-// constraint, and one with a column statistics target. The run checks every
-// tree before it builds the first copy, so this refusal always means
-// nothing was built.
+// constraint, and one with an expression or a predicate, which ALTER COLUMN
+// TYPE rebuilds even where it relabels a plain key index. Only an
+// expression column can carry an index statistics target, so this also
+// refuses one. The run checks every tree before it builds the first copy,
+// and the swap checks again after the copies are built, so a setting that
+// appears during the build is refused with the copies in place; either
+// way the column and the indexes are unchanged.
 func (t retypeIndexTree) requireCarriable() error {
 	root := t.root()
 	for _, n := range t {
@@ -85,8 +89,8 @@ func (t retypeIndexTree) requireCarriable() error {
 			why = "has storage parameters other than " + root.qualified() + "'s"
 		case n.backsConstraint:
 			why = "backs a constraint"
-		case n.statsTarget:
-			why = "has a column statistics target"
+		case n.expression:
+			why = "has an expression or a predicate, so the retype rebuilds it on every table"
 		default:
 			continue
 		}
@@ -156,7 +160,6 @@ const retypeIndexRootsSQL = `
 
 // retypeIndexTreeSQL selects the tree of the partitioned index $1, parents
 // before the indexes attached under them, with what the swap reads of each.
-// attstattarget is NULL by default from PostgreSQL 17 and -1 before it.
 const retypeIndexTreeSQL = `
 		WITH RECURSIVE tree(oid, parent, depth) AS (
 			SELECT $1::pg_catalog.oid, 0::pg_catalog.oid, 0
@@ -171,10 +174,7 @@ const retypeIndexTreeSQL = `
 		       c.reltablespace, COALESCE(c.reloptions, '{}'::pg_catalog.text[]),
 		       x.indisreplident, x.indisclustered,
 		       EXISTS (SELECT FROM pg_catalog.pg_constraint k WHERE k.conindid OPERATOR(pg_catalog.=) c.oid),
-		       EXISTS (SELECT FROM pg_catalog.pg_attribute a
-		                WHERE a.attrelid OPERATOR(pg_catalog.=) c.oid
-		                  AND a.attstattarget IS NOT NULL
-		                  AND a.attstattarget OPERATOR(pg_catalog.<>) -1),
+		       (x.indexprs IS NOT NULL OR x.indpred IS NOT NULL),
 		       x.indisvalid
 		FROM tree t
 		JOIN pg_catalog.pg_class c ON c.oid OPERATOR(pg_catalog.=) t.oid
@@ -221,7 +221,7 @@ func readRetypeIndexTree(ctx context.Context, q querier, root retypeIndexNode) (
 	var tree retypeIndexTree
 	var n retypeIndexNode
 	if _, err := pgx.ForEachRow(rows, []any{&n.oid, &n.schema, &n.name, &n.relkind, &n.def, &n.parentOID, &n.tableOID, &n.table,
-		&n.comment, &n.tablespace, &n.reloptions, &n.replicaIdentity, &n.clustered, &n.backsConstraint, &n.statsTarget, &n.valid}, func() error {
+		&n.comment, &n.tablespace, &n.reloptions, &n.replicaIdentity, &n.clustered, &n.backsConstraint, &n.expression, &n.valid}, func() error {
 		tree = append(tree, n)
 		return nil
 	}); err != nil {

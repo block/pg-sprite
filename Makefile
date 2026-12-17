@@ -19,7 +19,7 @@ PINS_FILE ?= compose/supabase.yml
 # Guide whose tested versions must name each of those pins' versions.
 GUIDE_FILE ?= docs/supabase.md
 
-.PHONY: build gen-capabilities check-capabilities check-vulnerabilities check-guide-versions check-image-pins test-image-pins test test-unit test-db test-db-slow test-db-rest test-own-server test-supported-postgres test-aws-boundary load-proof load-proof-library load-proof-library-immediate load-proof-kill slot-release-proof test-slot-release-proof-issue test-lint-fix lint setup db-up db-down demos demo-gifs clean demo demo-seed demo-check replay replay-refresh replay-down
+.PHONY: build gen-capabilities check-capabilities check-vulnerabilities check-guide-versions check-image-pins test-image-pins test test-unit test-db test-db-slow test-db-rest test-own-server test-supported-postgres test-aws-boundary load-proof load-proof-library load-proof-library-immediate load-proof-kill slot-release-proof test-slot-release-proof-issue test-lint-fix lint setup db-up db-down demos check-demo-recordings clean demo demo-seed demo-check replay replay-refresh replay-down
 
 # The first target is make's default goal: keep build here so a bare
 # `make` builds the binary rather than rewriting a checked-in document.
@@ -75,7 +75,7 @@ test-db-rest:
 # run it beside test-db, and internal/testutil's own-server completeness test
 # holds the list here to the helper's callers.
 test-own-server:
-	PG_DSN= $(GO) test $(RACE) -count=1 -run '^(TestServerMajorMatchesRequestedVersion|TestCheckPrivilegesReplicationAccess|TestCheckPrivilegesTreatsAnRDSReplicationOwnerAsPrivileged|TestBuildShadowDoesNotWidenAGrantToTheRoleNamedPUBLIC|TestBuildShadowKeepsTheSourceTablespace|TestIntrospectReplicaIdentityUnderAPublicationForAllTables|TestMigrateSetTablespaceOnAPartitionedParentMovesNoPartition|TestMigrateSetTablespaceOnAPartitionedParentChecksCreateOnTheTablespace|TestMigrateForcedSetTablespaceOnAnOrdinaryTableCarriesNoPartitionDefault|TestVerifySessionSettingsReadsTheBoundsWhileTheCatalogIsLocked|TestListUnmodeledObjectsNamesOperatorClassesAndFamilies|TestListUnmodeledObjectsListsAForeignPartitionOnce|TestRunAddColumnRefusesAnUnprovenAddAsRetryable|TestCreatePartitionOnlinePutsThePartitionInTheParentsTablespace|TestCreatePartitionOnlineResumeKeepsTheTablespaceOfAStandaloneTable)$$' ./internal/cli ./internal/testutil ./pkg/dbconn ./pkg/executor ./pkg/migrate ./pkg/preflight ./pkg/schemachange ./pkg/schemadiff
+	PG_DSN= $(GO) test $(RACE) -count=1 -run '^(TestServerMajorMatchesRequestedVersion|TestCheckPrivilegesReplicationAccess|TestCheckPrivilegesTreatsAnRDSReplicationOwnerAsPrivileged|TestBuildShadowDoesNotWidenAGrantToTheRoleNamedPUBLIC|TestBuildShadowKeepsTheSourceTablespace|TestIntrospectReplicaIdentityUnderAPublicationForAllTables|TestMigrateSetTablespaceOnAPartitionedParentMovesNoPartition|TestMigrateSetTablespaceOnAPartitionedParentChecksCreateOnTheTablespace|TestMigrateForcedSetTablespaceOnAnOrdinaryTableCarriesNoPartitionDefault|TestVerifySessionSettingsReadsTheBoundsWhileTheCatalogIsLocked|TestListUnmodeledObjectsNamesOperatorClassesAndFamilies|TestListUnmodeledObjectsListsAForeignPartitionOnce|TestRunAddColumnRefusesAnUnprovenAddAsRetryable|TestCreatePartitionOnlinePutsThePartitionInTheParentsTablespace|TestCreatePartitionOnlineResumeKeepsTheTablespaceOfAStandaloneTable|TestCreatePartitionOnlineReadsTheParentsTablespaceUnderItsLock|TestCreatePartitionOnlineIsRefusedWithoutCreateOnTheParentsTablespace|TestBuildRetypeIndexCopiesRefusesAnIndexInATablespace|TestBuildRetypeIndexCopiesRefusesASessionDefaultTablespace|TestRetypeSwapCreatesThePartitionedIndexesInTheDefaultTablespace)$$' ./internal/cli ./internal/testutil ./pkg/dbconn ./pkg/executor ./pkg/migrate ./pkg/preflight ./pkg/schemachange ./pkg/schemadiff
 
 # Full suite against every supported PostgreSQL major (14 -> 18) via
 # testcontainers — the local mirror of the CI matrix.
@@ -219,24 +219,35 @@ db-up:
 db-down:
 	$(COMPOSE_ENV) $(COMPOSE) -f compose/compose.yml down -v
 
-# Re-render the README/docs demo GIFs from their VHS tapes (docs/demos).
-# Needs vhs (brew install vhs); the binary and compose database are built
-# and started as prerequisites — every tape puts bin/ on PATH, so rendering
-# without a built binary would record "command not found" into the GIFs.
-demos: build db-up
-	cd docs/demos && for t in *.tape; do vhs $$t || exit 1; done
-
-# Record and render the step-bar demo GIFs (docs/demos/scenes/*.json):
+# Record and render the README/docs demo GIFs (docs/demos/scenes/*.json):
 # record.cjs runs each scene's commands against the compose database, and
 # render.cjs draws the recording in a headless browser. Needs node, the
 # playwright package where node finds it (NODE_PATH), and ImageMagick.
+# DEMO_SCENES=<scene> on the command line records and renders one scene.
 DEMO_SCENES = $(basename $(notdir $(wildcard docs/demos/scenes/*.json)))
-demo-gifs: build db-up
+demos: build db-up
 	for s in $(DEMO_SCENES); do \
 	  $(COMPOSE_ENV) PGS="$(CURDIR)/bin/pg-sprite" PG_DSN="$(PG_DSN_LOCAL)" \
 	    PSQL='$(COMPOSE) -f "$(CURDIR)/compose/compose.yml" exec -T postgres psql -U $(PG_USER) -d $(PG_DATABASE)' \
 	    node scripts/demos/record.cjs $$s && node scripts/demos/render.cjs $$s || exit 1; \
 	done
+
+# Record every scene again and fail when a committed recording no longer
+# matches what the CLI prints, when its GIF was rendered from another
+# recording, or when a recording has no scene (CI's demo job runs it).
+# Needs only node: it renders nothing. Fix a failure with the make demos
+# command it prints and commit the result.
+check-demo-recordings: build db-up
+	node --test scripts/demos/mask.test.cjs
+	status=0; for r in docs/demos/recordings/*.json; do \
+	  s=$$(basename "$$r" .json); \
+	  [ -f "docs/demos/scenes/$$s.json" ] || { echo "$$r has no scene in docs/demos/scenes: delete it with docs/demos/$$s.gif and its .rendered file"; status=1; }; \
+	done; \
+	for s in $(DEMO_SCENES); do \
+	  $(COMPOSE_ENV) PGS="$(CURDIR)/bin/pg-sprite" PG_DSN="$(PG_DSN_LOCAL)" \
+	    PSQL='$(COMPOSE) -f "$(CURDIR)/compose/compose.yml" exec -T postgres psql -U $(PG_USER) -d $(PG_DATABASE)' \
+	    node scripts/demos/record.cjs $$s --check || status=1; \
+	done; exit $$status
 
 clean:
 	rm -rf bin

@@ -329,7 +329,11 @@ Policy additions, removals, and edits show complete before/after definitions,
 including roles, commands, predicates, and comments. Arbitrary predicate changes
 are `review-required`; pg-sprite does not attempt to prove SQL equivalence.
 `may-widen` flags disabling RLS, removing FORCE, adding a permissive policy,
-removing a restrictive policy, or changing restrictive to permissive. These are
+removing a restrictive policy, changing restrictive to permissive, granting a
+permissive policy to a role it did not name, and taking a role off a restrictive
+policy. A permissive policy that already names `PUBLIC` reaches every role, so
+naming another beside it is not flagged, and neither is a restrictive policy that
+still names `PUBLIC`. These are
 warnings about individual changes, not conclusions about combined effective access.
 Comment-only edits are `metadata-only`. Every difference still exits 2.
 

@@ -21,14 +21,23 @@ import (
 	"github.com/block/pg-sprite/pkg/verdict"
 )
 
-func (c *DiffCmd) runRowSecurityDiff(ctx context.Context, out io.Writer, desired statement.DesiredWithRowSecurity, b executor.Budget) error {
-	pool, err := dbconn.NewPool(ctx, c.Config())
+func (c *DiffCmd) runRowSecurityDiff(ctx context.Context, out io.Writer, pools *runPool, desired statement.DesiredWithRowSecurity, b executor.Budget) error {
+	pool, err := pools.get(ctx)
 	if err != nil {
 		return err
 	}
-	defer pool.Close()
-	report, err := diffplan.PlanWithRowSecurity(ctx, pool, c.Schema, desired)
+	report, err := c.planWithRowSecurity(ctx, pool, desired)
 	return c.writeRowSecurityDiff(ctx, out, pool, desired, b, report, err)
+}
+
+// planWithRowSecurity plans a row-security file's table in c.Schema. Under
+// --assume-tables-hold-rows it plans the table as one that holds rows, as a
+// file without row security is planned.
+func (c *DiffCmd) planWithRowSecurity(ctx context.Context, pool *pgxpool.Pool, desired statement.DesiredWithRowSecurity) (plan.Report, error) {
+	if c.AssumeTablesHoldRows {
+		return diffplan.PlanWithRowSecurityAssumingRows(ctx, pool, c.Schema, desired)
+	}
+	return diffplan.PlanWithRowSecurity(ctx, pool, c.Schema, desired)
 }
 
 // writeRowSecurityDiff emits what diffplan.PlanWithRowSecurity planned: the
@@ -188,7 +197,7 @@ func (c *DiffCmd) previewCreateWithRowSecurity(ctx context.Context, out io.Write
 	if errors.Is(err, preflight.ErrRelationExists) {
 		// The table was created after planning found it missing, so it is
 		// previewed as the existing table it now is.
-		report, err := diffplan.PlanWithRowSecurity(ctx, pool, c.Schema, desired)
+		report, err := c.planWithRowSecurity(ctx, pool, desired)
 		return c.writeRowSecurityPlan(out, desired, report, err)
 	}
 	if err != nil {
@@ -249,6 +258,7 @@ func (c *DiffCmd) previewCreateWithRowSecurity(ctx context.Context, out io.Write
 			}
 		}
 	}
+	c.recordChanges(true)
 	return nil
 }
 

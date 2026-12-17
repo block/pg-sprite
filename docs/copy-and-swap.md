@@ -404,6 +404,12 @@ that and after the stop, until the same command runs again; and on a live run ea
 request that does queue stalls the application behind it for up to `--lock-timeout`. The
 budget is a property of each run, not of the saved progress: a resume may pass a different one.
 
+After the swap, the table's name points at the new table. An application session's prepared
+statements follow the name to it, and one whose result includes the retyped column, or
+`SELECT *` on the table, fails with `cached plan must not change result type` until the
+session prepares it again, as after an in-place retype
+([what the application sees](cli.md#what-the-application-sees-after-a-column-change)).
+
 ## Run it
 
 ```sh
@@ -536,6 +542,11 @@ letting the swap roll back after the whole copy; see
 [engine-role.md](engine-role.md#extended-statistics-at-the-swap).
 
 ## Stop, resume, and start over
+
+A live run killed with `SIGKILL` partway through its copy, found with `status`, resumed with
+the same command, and checked with `reap --dry-run`:
+
+![pg-sprite copy-and-swap killed during its copy, then status, the resume, the catalog, and reap --dry-run](demos/copy-swap-resume.gif)
 
 | You want to | Do this |
 | --- | --- |
