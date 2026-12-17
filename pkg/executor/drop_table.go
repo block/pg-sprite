@@ -108,6 +108,17 @@ const (
 // nothing is the clause a refusal of an attempt ends with.
 func (r removal) nothing() string { return "nothing was " + string(r) }
 
+// likeTheDrop is the clause a refusal of a table in a hierarchy ends with.
+// Its cause names what dropping the table would do, which is what the plan
+// reviewed; a quarantine stands in for that drop, so it says it refuses
+// what the drop refuses before saying the table was not moved.
+func (r removal) likeTheDrop() string {
+	if r == tableMoved {
+		return "the quarantine stands in for that drop, so it refuses it too; " + r.nothing()
+	}
+	return r.nothing()
+}
+
 // dropTableStatement drops target without CASCADE.
 func dropTableStatement() removeTable {
 	return removeTable{outcome: tableDropped, run: func(ctx context.Context, tx pgx.Tx, target string, b Budget) error {
@@ -254,15 +265,15 @@ func refuseDroppedTableDrift(ctx context.Context, tx pgx.Tx, schema, table, defi
 	}
 	if m.PartitionKey != "" {
 		return fmt.Errorf("%w: %s is partitioned, and dropping a partitioned table drops its partitions, "+
-			"which the plan did not review; %s", ErrDroppedObjectHasDescendants, target, outcome.nothing())
+			"which the plan did not review; %s", ErrDroppedObjectHasDescendants, target, outcome.likeTheDrop())
 	}
 	if len(m.InheritanceChildren) != 0 {
 		return fmt.Errorf("%w: %s has inheritance children, and dropping it would drop them too, "+
-			"which the plan did not review; %s", ErrDroppedObjectHasDescendants, target, outcome.nothing())
+			"which the plan did not review; %s", ErrDroppedObjectHasDescendants, target, outcome.likeTheDrop())
 	}
 	if hasParent(m) {
 		return fmt.Errorf("%w: %s; dropping it removes rows the table above it holds, which the plan did not review; %s",
-			ErrDroppedTableHasParent, target, outcome.nothing())
+			ErrDroppedTableHasParent, target, outcome.likeTheDrop())
 	}
 	return nil
 }
