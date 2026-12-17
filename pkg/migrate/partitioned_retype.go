@@ -30,8 +30,9 @@ import (
 // online partitioned retype: it does not resume a stopped copy-and-swap run,
 // no acknowledged override (Options.Force) runs the submitted form instead,
 // the router sends it to copy-and-swap only for retypes that rebuild
-// partitioned indexes, every operation retypes a column, and every such
-// index is one the retype carries across. It holds whether or not the policy
+// partitioned indexes, every operation retypes a column, the statement does
+// not name its table with ONLY, and every such index is one the retype
+// carries across. It holds whether or not the policy
 // opens copy-and-swap, which refuses a partitioned parent either way. Run and
 // the dry run's copy-and-swap gates ask it, so the two agree on the
 // statements the route runs.
@@ -45,7 +46,28 @@ func runsPartitionedRetype(rs router.Statement, resumes bool, opts Options) bool
 	if !rebuildsPartitionedIndexesOnly(rs.Decisions) || !onlyColumnRetypes(rs.Decisions) {
 		return false
 	}
+	ops, err := statement.ParseOps(rs.Statement)
+	if err != nil {
+		// A statement the gate cannot read back is left to the refusal.
+		return false
+	}
+	if namesTableWithOnly(ops) {
+		return false
+	}
 	return allRetypeOnline(rebuiltIndexes(rs.Decisions))
+}
+
+// namesTableWithOnly reports whether an ALTER TABLE's operations name its
+// table with ONLY. PostgreSQL refuses a column retype on ONLY a table that
+// has partitions, since each partition's column must change with it, so the
+// online retype never runs one.
+func namesTableWithOnly(ops []statement.Op) bool {
+	for _, op := range ops {
+		if op.Only {
+			return true
+		}
+	}
+	return false
 }
 
 // onlyColumnRetypes reports whether every operation retypes a column, the
@@ -120,6 +142,10 @@ func partitionedRetype(ctx context.Context, pool *pgxpool.Pool, st statement.Sta
 		Statement: st.SQL(),
 		Table:     qualified(st),
 		Detail:    partitionedRetypeDetail(rep),
+		// The retype deletes the column's statistics, and autovacuum never
+		// analyzes a partitioned parent, so the run refreshes them as the
+		// native retype does.
+		StatisticsRefresh: refreshRetypedStatistics(ctx, pool, pt, st, opts.Budget.Brief, logger),
 	}, nil
 }
 
@@ -149,8 +175,11 @@ func partitionedRetypeDetail(rep executor.PartitionedRetypeReport) string {
 // partitionedRetypeFailureVerdict is the failed verdict for an online
 // partitioned retype that stopped. The column and the partitioned indexes
 // change only in the swap's one transaction, so short of a COMMIT whose
-// outcome is unknown they are as they were; the copies built so far stay,
-// and running the same statement again keeps them.
+// outcome is unknown, or a table lock lost while the retype ran, they are
+// as they were; the copies built so far stay, and running the same
+// statement again keeps them. A lost lock replaces whatever the swap
+// returned, its success included, so it says nothing about whether the
+// swap committed.
 func partitionedRetypeFailureVerdict(st statement.Statement, err error) verdict.Verdict {
 	v := verdict.Verdict{
 		Outcome:   verdict.OutcomeFailed,
@@ -161,6 +190,11 @@ func partitionedRetypeFailureVerdict(st statement.Statement, err error) verdict.
 	if _, commitUnknown := errors.AsType[*executor.CommitOutcomeUnknownError](err); commitUnknown {
 		v.Detail = fmt.Sprintf("outcome unknown: the COMMIT of the retype's swap did not return success, so whether the column was retyped "+
 			"cannot be established from the client; inspect the column's type and the indexes of %s and its partitions before running the same statement again", v.Table)
+		return v
+	}
+	if errors.Is(err, dbconn.ErrTableLockLost) {
+		v.Detail = fmt.Sprintf("outcome unknown: the table lock of %s was lost while the online partitioned retype ran, so whether its swap committed "+
+			"cannot be established from the client; inspect the column's type and the indexes of %s and its partitions before running the same statement again", v.Table, v.Table)
 		return v
 	}
 	if errors.Is(err, dbconn.ErrSessionStartHidden) {

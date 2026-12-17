@@ -945,7 +945,8 @@ type Verdict struct {
 	// StatementTimeout is the explicit statement execution budget.
 	StatementTimeout string `json:"statement_timeout,omitempty"`
 	// StatisticsRefresh reports the ANALYZE a committed type change owes
-	// the planner, and on a copy-and-swap verdict the ANALYZE of the new
+	// the planner, an online partitioned retype's included, and on a
+	// copy-and-swap verdict the ANALYZE of the new
 	// table the run made before its swap; nil when a native statement
 	// retyped no column, and when a copy-and-swap run only finished a swap
 	// an earlier run made.
