@@ -11,6 +11,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/block/pg-sprite/pkg/dbconn"
 	"github.com/block/pg-sprite/pkg/executor"
 	"github.com/block/pg-sprite/pkg/statement"
 	"github.com/block/pg-sprite/pkg/verdict"
@@ -196,6 +197,25 @@ func TestPartitionedIndexFailureVerdictNamesWhatACancelRemovedAndLeft(t *testing
 		assert.Equal(t, string(executor.CodeCancelledExternally), v.Code)
 		assert.Equal(t, &verdict.PartitionedIndexCancel{Removed: []string{`"billing"."orders_id_uq"`}}, v.PartitionedIndexCancel)
 	})
+}
+
+// A build whose table lock was lost is coded invariant-violation, and the
+// detail names each index it left with the statement that removes it, and
+// says it dropped nothing.
+func TestPartitionedIndexFailureVerdictNamesWhatALostLockLeft(t *testing.T) {
+	st, err := statement.ParseOne("CREATE UNIQUE INDEX orders_id_uq ON billing.orders (id, placed_on)")
+	require.NoError(t, err)
+	lockLost := fmt.Errorf("%w (LK-1): %w: keepalive failed", executor.ErrInvariantViolation, dbconn.ErrTableLockLost)
+	v := partitionedIndexFailureVerdict(st, &executor.PartitionedIndexLockLostError{Err: lockLost,
+		Leftovers: []executor.PartitionedIndexLeftover{
+			{Schema: "billing", Index: "orders_id_uq", Table: "orders", OID: 16390, Partitioned: true, Drop: `DROP INDEX "billing"."orders_id_uq"`},
+			{Schema: "billing", Index: "orders_id_uq_p16397", Table: "orders_2026_02", OID: 16401, Drop: `DROP INDEX CONCURRENTLY "billing"."orders_id_uq_p16397"`},
+		}})
+	assert.Equal(t, string(executor.CodeInvariantViolation), v.Code)
+	assert.Contains(t, v.Detail, "dropped nothing")
+	assert.Contains(t, v.Detail, `it left index "billing"."orders_id_uq" on "billing"."orders"; to back out, run DROP INDEX "billing"."orders_id_uq"`)
+	assert.Contains(t, v.Detail, `run DROP INDEX CONCURRENTLY "billing"."orders_id_uq_p16397"`)
+	assert.Nil(t, v.PartitionedIndexFault)
 }
 
 // The documented routing rule for a failed data-fault verdict

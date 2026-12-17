@@ -294,8 +294,9 @@ documents that mention it link here.
   runs before its first step. A lock the keepalive has already reported lost
   runs no transaction. Either way nothing is dropped, every root is named in
   `Remaining` with its `DROP INDEX`, and a lost lock makes the outcome
-  `invariant-violation` as it always does. The data-fault unwind runs the
-  same check.
+  `invariant-violation` as it always does, with the leftovers typed on
+  `*PartitionedIndexLockLostError` ([locks and budgets](#locks-and-budgets)).
+  The data-fault unwind runs the same check.
 - **Kept is a trade, and the cost of undoing it is named.** A stop after the
   first partition's index is attached keeps the parent's index, so on a table
   with many partitions it usually is kept: hours of built partition indexes are
@@ -317,7 +318,10 @@ documents that mention it link here.
   therefore returns at most 2 × `sessionCleanupTimeout` (10 s) later than it
   did before: the cap, then the detached, bounded rollback of the one
   transaction the cap can interrupt; a build cancelled from outside returns
-  at most as long after its cancelled statement did. Either way it takes the tree's `ACCESS EXCLUSIVE` lock for its transaction,
+  at most as long after its cancelled statement did. A build that lost its
+  table lock adds up to two more `sessionCleanupTimeout` waits after the
+  cleanup: the release of the lost lock's session, then the read-back that
+  names what the build left. Either way it takes the tree's `ACCESS EXCLUSIVE` lock for its transaction,
   queued behind the table's readers and holding back new queries for up to
   `lock_timeout`; there is no stop without it, since a stop without it would
   leave the hazard in place.
@@ -517,7 +521,19 @@ ST-7 when a name moved:
 - A lock that is lost voids the run: the flow's context ends with it, and the
   error joins `ErrInvariantViolation` and `dbconn.ErrTableLockLost` (LK-1),
   whatever the interrupted step reported, so a lost lock is never a retryable
-  `invalid-index-*` outcome.
+  `invalid-index-*` outcome. Without the lock the build drops nothing: no
+  data-fault unwind, no cleanup after a cancel. The error is a
+  `*PartitionedIndexLockLostError`: its `Leftovers` name each of the build's
+  indexes that is still in place and invalid, read back by identity on a
+  transaction that always rolls back, capped at `sessionCleanupTimeout` — the parent's
+  `ON ONLY` index, created or resumed, each unattached sub-partitioned partition's, and the
+  failed partition build's own invalid index — each a
+  `PartitionedIndexLeftover` whose `Drop` is the statement that removes it
+  (`DROP INDEX` for an `ON ONLY` index, `DROP INDEX CONCURRENTLY` for a
+  leaf's). `Step` keeps the interrupted step's error, outside the error
+  chain, so its own type and code never route an outcome the lost lock
+  voids; `ReadBack` says when the read failed and every candidate is listed
+  instead.
 - A step's transaction rolls back under a detached context bounded by
   `sessionCleanupTimeout`, so a cancelled run leaves no transaction open on a
   pooled connection.

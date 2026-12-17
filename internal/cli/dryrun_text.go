@@ -52,6 +52,7 @@ func writeDryRunTextWithCopySwapFlags(out io.Writer, pal palette, report plan.Re
 		steps += s
 		refused += r
 	}
+	writeAdvisoryDiagnostics(w, report.Advisories)
 	if tableMissing(report) {
 		w.diag("error", "table-not-found",
 			fmt.Sprintf("the target table %s.%s does not exist — classification fell back to zero facts (the conservative worst case), and running without --dry-run would fail", report.Schema, report.Table))
@@ -647,6 +648,8 @@ func verdictText(r verdict.Reason) string {
 			"If the file changes it under the same name on a partitioned table, the drop would leave writes checked against no key until the new one is added, so declare the changed key under a new name; " +
 			"if the plan also retypes a column, or drops one beside an added column that may rewrite the table, it would drop this key before adding the new one, so apply the column change on its own first, then the foreign key change; " +
 			"if a desired file cannot declare it, since it references another schema or its own table through a standalone unique index, run the statement with pg-sprite migrate --alter to remove it"
+	case verdict.ReasonForeignKeyRefused:
+		return "this run refuses foreign keys (--refuse-foreign-keys), and this statement adds one. Remove the foreign key from the desired file"
 	default:
 		return string(r)
 	}
