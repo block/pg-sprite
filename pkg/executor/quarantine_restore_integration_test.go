@@ -97,7 +97,7 @@ func TestExecuteRestoreQuarantinedTableBringsTheTableBackWhole(t *testing.T) {
 	var statSchema string
 	require.NoError(t, pool.QueryRow(t.Context(), `
 		SELECT n.nspname FROM pg_statistic_ext s JOIN pg_namespace n ON n.oid = s.stxnamespace
-		WHERE s.stxname = 't_stats'`).Scan(&statSchema))
+		WHERE s.stxrelid = $1 AND s.stxname = 't_stats'`, oid).Scan(&statSchema))
 	assert.Equal(t, schema, statSchema, "the statistics object is back beside the table")
 	var qty int
 	require.NoError(t, pool.QueryRow(t.Context(), fmt.Sprintf(`SELECT qty FROM %s.t WHERE parent_id = 1`, schema)).Scan(&qty))

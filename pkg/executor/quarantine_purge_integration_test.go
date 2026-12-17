@@ -51,7 +51,11 @@ func TestExecutePurgeQuarantineDropsTheTableAndTheSchema(t *testing.T) {
 	require.NoError(t, purgeQuarantine(t, pool, schema, "t", quarantine))
 	assert.False(t, schemaExists(t, pool, quarantine), "the quarantine schema is gone")
 	var statistics int
-	require.NoError(t, pool.QueryRow(t.Context(), `SELECT count(*) FROM pg_statistic_ext WHERE stxname = 't_ab'`).Scan(&statistics))
+	// Other tests on a shared server have their own t_ab, so only this
+	// test's two schemas are counted.
+	require.NoError(t, pool.QueryRow(t.Context(), `
+		SELECT count(*) FROM pg_statistic_ext s JOIN pg_namespace n ON n.oid = s.stxnamespace
+		WHERE n.nspname IN ($1, $2) AND s.stxname = 't_ab'`, schema, quarantine).Scan(&statistics))
 	assert.Equal(t, 0, statistics, "the statistics object went with the table")
 }
 
