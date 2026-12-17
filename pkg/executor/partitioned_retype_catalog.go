@@ -114,7 +114,9 @@ func retypeTableOID(ctx context.Context, q querier, schema, table string) (uint3
 // table $1 or a partitioned table below it, attached to no index above it,
 // that reads one of the columns named in $2 as a key or in an expression or
 // predicate: the indexes a retype of those columns rebuilds. An index
-// attached under one of them is that one's to carry.
+// attached under one of them is that one's to carry. A dropped column needs
+// no filter: dropping a column drops every index that reads it, so no
+// index's key or dependency names a dropped column.
 const retypeIndexRootsSQL = `
 		WITH RECURSIVE tree(relid) AS (
 			SELECT $1::pg_catalog.oid
@@ -132,7 +134,6 @@ const retypeIndexRootsSQL = `
 		JOIN pg_catalog.pg_attribute a
 		  ON a.attrelid OPERATOR(pg_catalog.=) t.relid
 		 AND a.attnum OPERATOR(pg_catalog.>) 0
-		 AND NOT a.attisdropped
 		 AND a.attname OPERATOR(pg_catalog.=) ANY ($2::pg_catalog.text[])
 		WHERE ic.relkind OPERATOR(pg_catalog.=) 'I'
 		  AND NOT EXISTS (
