@@ -109,14 +109,12 @@ func (c *DiffCmd) diffFile(ctx context.Context, out io.Writer, pools *runPool, f
 		return err
 	}
 
-	// A --source-dir run plans against a scratch database whose tables are
-	// empty, while the database the files describe holds rows.
 	report, err := diffplan.Plan(ctx, pool, diffplan.Request{
 		Schema:               c.Schema,
 		Desired:              ds,
 		ForeignKeySchemas:    c.ForeignKeySchema,
 		RefuseForeignKeys:    c.RefuseForeignKeys,
-		AssumeTablesHoldRows: c.source != nil,
+		AssumeTablesHoldRows: c.AssumeTablesHoldRows,
 	})
 	if err != nil {
 		return desiredFileRefusal(out, c.palette(out), c.JSON, c.SQL, err, ds.Statements()[0].SQL())

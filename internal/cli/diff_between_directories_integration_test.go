@@ -305,11 +305,12 @@ func TestDiffSourceDirRefusesATargetFileAndDropsTheScratchDatabase(t *testing.T)
 	assert.Equal(t, before, scratchDatabases(t, admin))
 }
 
-// The scratch database's tables are empty, while the database the source
-// files describe holds rows, so a target file that adds a NOT NULL column
-// with no default is refused with not-null-without-default, as a plan
-// against that database refuses it.
-func TestDiffSourceDirRefusesANotNullColumnWithoutDefault(t *testing.T) {
+// The scratch database's tables are empty, so a target file that adds a
+// NOT NULL column with no default plans as metadata-only by default. A
+// project whose tables hold rows passes --assume-tables-hold-rows, and the
+// add is refused with not-null-without-default, as a plan against its
+// populated database refuses it.
+func TestDiffSourceDirAssumingRowsRefusesANotNullColumnWithoutDefault(t *testing.T) {
 	scratchURL := testutil.StartPostgres(t)
 	source := writeDesiredTree(t, map[string]string{"users.sql": `CREATE TABLE users (
     id bigint PRIMARY KEY
@@ -323,19 +324,30 @@ func TestDiffSourceDirRefusesANotNullColumnWithoutDefault(t *testing.T) {
 	diff := &DiffCmd{SourceDir: source, TargetDir: target, ScratchURL: scratchURL, Schema: "public", JSON: true}
 
 	var out strings.Builder
+	require.NoError(t, diff.run(t.Context(), &out), out.String())
+	assert.Equal(t, planner.ReasonMetadataOnly, onlyDecision(t, out.String()).Reason, "the scratch table is empty")
+
+	diff.AssumeTablesHoldRows = true
+	out.Reset()
 	err := diff.run(t.Context(), &out)
 	code, _ := exitStatus(err)
 	assert.Equal(t, verdict.ExitCodeRefused, code, out.String())
+	assert.Equal(t, planner.ReasonNotNullWithoutDefault, onlyDecision(t, out.String()).Reason)
+}
 
+// onlyDecision is the one decision of the one statement in the one file of
+// a --source-dir run's JSON report, which adds tier to public.users.
+func onlyDecision(t *testing.T, out string) planner.Decision {
+	t.Helper()
 	var report directoryReportForTest
-	require.NoError(t, json.Unmarshal([]byte(out.String()), &report), out.String())
+	require.NoError(t, json.Unmarshal([]byte(out), &report), out)
 	require.Len(t, report.Files, 1)
 	var usersPlan plan.Report
 	require.NoError(t, json.Unmarshal(report.Files[0].Result, &usersPlan))
 	require.Len(t, usersPlan.Statements, 1)
 	assert.Equal(t, "ALTER TABLE public.users ADD COLUMN tier text NOT NULL", usersPlan.Statements[0].SQL)
 	require.Len(t, usersPlan.Statements[0].Decisions, 1)
-	assert.Equal(t, planner.ReasonNotNullWithoutDefault, usersPlan.Statements[0].Decisions[0].Reason)
+	return usersPlan.Statements[0].Decisions[0]
 }
 
 // A --scratch-url role that cannot create a database is told what to grant,
