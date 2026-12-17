@@ -81,8 +81,9 @@ const (
 //
 // The refusals that depend only on the parent, a parent that is not a
 // partitioned table, a DEFAULT partition whose rows the exclusion proof cannot
-// prove or whose write window was not accepted, and a bound the attach cannot
-// prove, are made before the table is created, so they leave nothing behind.
+// prove or whose write window was not accepted, a bound the attach cannot
+// prove, and a parent index or key the attach cannot give the table, are made
+// before the table is created, so they leave nothing behind.
 //
 // The report is the attach's, with the table step first.
 func CreatePartitionOnline(ctx context.Context, cfg dbconn.Config, pool *pgxpool.Pool, pt preflight.PreflightedTable, sql string, o AttachPartitionOptions) (AttachPartitionReport, error) {
@@ -220,7 +221,9 @@ func requireNoRows(ctx context.Context, q querier, schema, name string) error {
 // that depend only on the parent: a parent that is not a partitioned table,
 // a DEFAULT partition whose rows the exclusion proof cannot prove or whose
 // write window the caller did not accept, a DEFAULT partition at all for a
-// DEFAULT bound, and a bound the attach cannot prove. Each would otherwise
+// DEFAULT bound, a bound the attach cannot prove, and a parent index or key
+// the attach cannot give the table (requireCreatedPartitionIndexesSupported).
+// Each would otherwise
 // stop the run after the create, and leave an empty table under the name
 // for the operator to drop. A table under the name that is already a
 // partition is left to the attach, which finds a table a finished run
@@ -231,7 +234,7 @@ func requireNoRows(ctx context.Context, q querier, schema, name string) error {
 // the caller accepted, which the attach will open; it is false when a
 // partition already stands under the name.
 func (f attachPartitionFlow) refuseParent(ctx context.Context, schema string) (opensWindow bool, err error) {
-	var parentOID uint32
+	var parentNode partitionNode
 	err = briefTx{pool: f.pool}.run(ctx, "resolve the parent of the partition", f.searchPath, false, func(ctx context.Context, tx pgx.Tx) error {
 		found, exists, err := relationByName(ctx, tx, schema, f.attach.Name)
 		if err != nil {
@@ -244,7 +247,7 @@ func (f attachPartitionFlow) refuseParent(ctx context.Context, schema string) (o
 		if err != nil {
 			return err
 		}
-		parentOID = parent.oid
+		parentNode = partitionNode{oid: parent.oid, schema: parent.schema, name: parent.name, relkind: parent.relkind}
 		deflt, err := readAttachDefault(ctx, tx, parent)
 		if err != nil {
 			return err
@@ -269,10 +272,16 @@ func (f attachPartitionFlow) refuseParent(ctx context.Context, schema string) (o
 		return false, err
 	}
 	// No parent was read: a partition already stands under the name.
-	if parentOID == 0 {
+	if parentNode.oid == 0 {
 		return false, nil
 	}
-	if _, _, err = deriveAttachBoundCheck(ctx, briefTx{pool: f.pool}, parentOID, f.attach.Bound); err != nil {
+	if _, _, err = deriveAttachBoundCheck(ctx, briefTx{pool: f.pool}, parentNode.oid, f.attach.Bound); err != nil {
+		return false, err
+	}
+	err = briefTx{pool: f.pool}.run(ctx, "read the parent's indexes", f.searchPath, false, func(ctx context.Context, tx pgx.Tx) error {
+		return requireCreatedPartitionIndexesSupported(ctx, tx, parentNode)
+	})
+	if err != nil {
 		return false, err
 	}
 	return opensWindow, nil
@@ -287,8 +296,10 @@ func (f attachPartitionFlow) refuseParent(ctx context.Context, schema string) (o
 // partition whose rows the exclusion proof cannot prove, or any DEFAULT
 // partition for a DEFAULT bound, is ErrAttachPartitionTable, one whose
 // write window acceptDefaultWindow does not accept is
-// ErrAttachPartitionDefaultWindow, and a bound the attach cannot prove
-// carries CodeAttachPartitionBoundUnprovable. A partition already under the
+// ErrAttachPartitionDefaultWindow, a bound the attach cannot prove
+// carries CodeAttachPartitionBoundUnprovable, and a parent index or key the
+// attach cannot give the table carries CodeAttachPartitionIndexUnsupported.
+// A partition already under the
 // name is admitted, as the run leaves it to the attach; a standalone table
 // under the name, a stopped run's, is read like a table still to create.
 // opensWindow reports

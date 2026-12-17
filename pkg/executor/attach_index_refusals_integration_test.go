@@ -109,6 +109,60 @@ func TestAttachPartitionOnlineRefusesAParentIndexItCannotGiveBeforeAnyStep(t *te
 	})
 }
 
+// The index step gives a table no EXCLUDE constraint, even one a partitioned
+// table to attach already has: unlike a key, the step never takes it as
+// found. So the check before any step refuses it too, whatever the pairing.
+func TestAttachPartitionOnlineRefusesAPartitionedTablesOwnExclusionConstraint(t *testing.T) {
+	withAttachProofServer(t, func(t *testing.T, newFixture func(t *testing.T) attachProofFixture) {
+		f := newFixture(t)
+		if major := f.serverMajor(t); major < 17 {
+			t.Skipf("PostgreSQL %d refuses an EXCLUDE constraint on a partitioned table", major)
+		}
+		f.exec(t, `
+			CREATE TABLE %[1]s.rooms (
+				room integer NOT NULL,
+				day date NOT NULL,
+				CONSTRAINT rooms_no_double EXCLUDE USING btree (room WITH =, day WITH =)
+			) PARTITION BY RANGE (day);
+			CREATE TABLE %[1]s.rooms_2026 PARTITION OF %[1]s.rooms
+				FOR VALUES FROM ('2026-01-01') TO ('2027-01-01');
+			CREATE TABLE %[1]s.rooms_2027 (
+				room integer NOT NULL,
+				day date NOT NULL,
+				CONSTRAINT rooms_2027_no_double EXCLUDE USING btree (room WITH =, day WITH =)
+			) PARTITION BY RANGE (day);
+			CREATE TABLE %[1]s.rooms_2027_h1 PARTITION OF %[1]s.rooms_2027
+				FOR VALUES FROM ('2027-01-01') TO ('2027-07-01')`)
+		f.requireIndexUnsupportedRefused(t, "rooms", "rooms_2027", attachRooms2027Online)
+	})
+}
+
+// The online create makes its table LIKE the parent, so a parent key the
+// attach cannot give that table is known before the table exists. The
+// create refuses it then, and so does its dry run, so the refusal leaves no
+// empty table under the name and adds nothing to the DEFAULT partition.
+func TestCreatePartitionOnlineRefusesAParentKeyItCannotGiveBeforeCreatingTheTable(t *testing.T) {
+	withAttachProofServer(t, func(t *testing.T, newFixture func(t *testing.T) attachProofFixture) {
+		f := newFixture(t)
+		f.exec(t, eventsCreateParent)
+		// A DEFERRABLE key checks uniqueness only at commit, and the key
+		// the attach builds is checked at once.
+		f.exec(t, `ALTER TABLE %[1]s.events
+			ADD CONSTRAINT events_note_day_key UNIQUE (note, day, id) DEFERRABLE`)
+		before := f.catalogOf(t, []string{"events_default"})
+
+		_, err := AdmitCreatePartitionParent(t.Context(), f.pool, fmt.Sprintf(createEvents2027Online, f.schema), true)
+		require.ErrorIs(t, err, errAttachIndexUnsupported)
+
+		rep, err := f.createOnline(t, createEvents2027Online)
+		require.ErrorIs(t, err, errAttachIndexUnsupported)
+		assert.Equal(t, CodeAttachPartitionIndexUnsupported, OutcomeCode(err))
+		assert.Empty(t, rep.Steps, "nothing was created or added")
+		assert.False(t, f.tableExists(t, "events_2027"))
+		assert.Equal(t, before, f.catalogOf(t, []string{"events_default"}))
+	})
+}
+
 // A table to attach that is itself partitioned and already has the parent's
 // DEFERRABLE key is not refused: the index step takes that key as found,
 // without building one, and the attach adopts it. The check made before any
