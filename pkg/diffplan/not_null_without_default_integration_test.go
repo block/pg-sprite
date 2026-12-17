@@ -14,6 +14,7 @@ import (
 	"github.com/block/pg-sprite/pkg/plan"
 	"github.com/block/pg-sprite/pkg/planner"
 	"github.com/block/pg-sprite/pkg/router"
+	"github.com/block/pg-sprite/pkg/statement"
 )
 
 // A desired file that adds a NOT NULL column with no default plans the add
@@ -57,7 +58,28 @@ func TestPlanAssumingRowsRefusesANotNullColumnWithoutDefaultOnAnEmptyTable(t *te
     tier text NOT NULL
 );`
 
-	report := planAssumingRows(t, pool, schema, desired)
+	assertRefusesTierWithoutDefault(t, planAssumingRows(t, pool, schema, desired), schema)
+}
+
+// A file that declares row security is planned the same way: assuming its
+// table holds rows, the NOT NULL column with no default is refused.
+func TestPlanWithRowSecurityAssumingRowsRefusesANotNullColumnWithoutDefault(t *testing.T) {
+	pool, schema := emptyCustomers(t)
+	_, err := pool.Exec(t.Context(), fmt.Sprintf(`ALTER TABLE %s.customers ENABLE ROW LEVEL SECURITY`, schema))
+	require.NoError(t, err)
+	desired, err := statement.ParseDesiredWithRowSecurity(`CREATE TABLE customers (id bigint PRIMARY KEY, tier text NOT NULL);
+ALTER TABLE customers ENABLE ROW LEVEL SECURITY;`)
+	require.NoError(t, err)
+
+	report, err := diffplan.PlanWithRowSecurityAssumingRows(t.Context(), pool, schema, desired)
+	require.NoError(t, err)
+	assertRefusesTierWithoutDefault(t, report, schema)
+}
+
+// assertRefusesTierWithoutDefault checks that report refuses the one
+// statement that adds tier to customers as a NOT NULL column with no default.
+func assertRefusesTierWithoutDefault(t *testing.T, report plan.Report, schema string) {
+	t.Helper()
 	require.Len(t, report.Statements, 1)
 	assert.Equal(t, fmt.Sprintf("ALTER TABLE %s.customers ADD COLUMN tier text NOT NULL", schema), report.Statements[0].SQL)
 	require.Len(t, report.Statements[0].Decisions, 1)

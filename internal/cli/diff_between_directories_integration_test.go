@@ -309,30 +309,38 @@ func TestDiffSourceDirRefusesATargetFileAndDropsTheScratchDatabase(t *testing.T)
 // NOT NULL column with no default plans as metadata-only by default. A
 // project whose tables hold rows passes --assume-tables-hold-rows, and the
 // add is refused with not-null-without-default, as a plan against its
-// populated database refuses it.
+// populated database refuses it. A file that declares row security is
+// planned the same way.
 func TestDiffSourceDirAssumingRowsRefusesANotNullColumnWithoutDefault(t *testing.T) {
 	scratchURL := testutil.StartPostgres(t)
-	source := writeDesiredTree(t, map[string]string{"users.sql": `CREATE TABLE users (
+	for name, rowSecurity := range map[string]string{
+		"plain file":        "",
+		"row-security file": "ALTER TABLE users ENABLE ROW LEVEL SECURITY;\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			source := writeDesiredTree(t, map[string]string{"users.sql": `CREATE TABLE users (
     id bigint PRIMARY KEY
 );
-`})
-	target := writeDesiredTree(t, map[string]string{"users.sql": `CREATE TABLE users (
+` + rowSecurity})
+			target := writeDesiredTree(t, map[string]string{"users.sql": `CREATE TABLE users (
     id bigint PRIMARY KEY,
     tier text NOT NULL
 );
-`})
-	diff := &DiffCmd{SourceDir: source, TargetDir: target, ScratchURL: scratchURL, Schema: "public", JSON: true}
+` + rowSecurity})
+			diff := &DiffCmd{SourceDir: source, TargetDir: target, ScratchURL: scratchURL, Schema: "public", JSON: true}
 
-	var out strings.Builder
-	require.NoError(t, diff.run(t.Context(), &out), out.String())
-	assert.Equal(t, planner.ReasonMetadataOnly, onlyDecision(t, out.String()).Reason, "the scratch table is empty")
+			var out strings.Builder
+			require.NoError(t, diff.run(t.Context(), &out), out.String())
+			assert.Equal(t, planner.ReasonMetadataOnly, onlyDecision(t, out.String()).Reason, "the scratch table is empty")
 
-	diff.AssumeTablesHoldRows = true
-	out.Reset()
-	err := diff.run(t.Context(), &out)
-	code, _ := exitStatus(err)
-	assert.Equal(t, verdict.ExitCodeRefused, code, out.String())
-	assert.Equal(t, planner.ReasonNotNullWithoutDefault, onlyDecision(t, out.String()).Reason)
+			diff.AssumeTablesHoldRows = true
+			out.Reset()
+			err := diff.run(t.Context(), &out)
+			code, _ := exitStatus(err)
+			assert.Equal(t, verdict.ExitCodeRefused, code, out.String())
+			assert.Equal(t, planner.ReasonNotNullWithoutDefault, onlyDecision(t, out.String()).Reason)
+		})
+	}
 }
 
 // onlyDecision is the one decision of the one statement in the one file of
