@@ -759,6 +759,16 @@ in-process decisions, as the cause does, so a `plan.Report` decoded from JSON ge
 The field is absent on every other verdict and result, and, like `standing_run`, a build
 older than the field never writes it.
 
+When the online partitioned retype stops, or its swap refuses an index that changed while the
+copies were built, with index copies standing on the partitions, its failed or refused verdict
+names them in `retype_index_copies` (`Verdict.RetypeIndexCopies`), each schema-qualified with
+every identifier quoted, read back from the catalog, and the detail gives each one's
+`DROP INDEX CONCURRENTLY`. The engine never drops them: a rerun of the same statement reuses
+them, so an adapter that abandons the change, with no run on the table in progress, drops each
+named copy to stop paying its disk and write cost ([leftover index
+copies](limitations.md#leftover-index-copies)). The field is absent when no copy stands and on
+a failed verdict whose swap `COMMIT` has an unknown outcome, which may have attached them.
+
 The adapter supplies the route's policy on `migrate.Options.CopySwap`: `Enabled`, which opens
 the route for the run (the route is in preview; the zero value keeps it closed, so an adapter
 that has not decided to run copy-and-swap gets the `copy-and-swap-not-enabled` refusal for

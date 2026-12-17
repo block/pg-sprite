@@ -961,6 +961,15 @@ type Verdict struct {
 	// names the ones it cannot (a constraint index, or one of unknown kind),
 	// which leave only the locked --force run. Nil for every other verdict.
 	PartitionedIndexes []preflight.PartitionedIndex `json:"partitioned_indexes,omitempty"`
+	// RetypeIndexCopies is set on a failed verdict of the online partitioned
+	// retype, and on its partitioned-index-rebuild refusal, when index
+	// copies stand on the partitions: each copy, schema-qualified with every
+	// identifier quoted, as DROP INDEX CONCURRENTLY takes it, in tree order.
+	// A rerun of the same statement reuses them; with no run on the table in
+	// progress, DROP INDEX CONCURRENTLY removes each. Detail names the same
+	// copies. Nil for every other verdict, including a failed retype whose
+	// swap COMMIT has an unknown outcome.
+	RetypeIndexCopies []string `json:"retype_index_copies,omitempty"`
 }
 
 // RefusalCause is one of several causes behind a refusal: its typed cause,
