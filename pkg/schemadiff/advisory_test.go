@@ -114,7 +114,7 @@ func TestAdvisoryKindDescriptions(t *testing.T) {
 // The column change set is a closed vocabulary a consumer branches on, like
 // the kinds.
 func TestColumnChangesVocabularyPinned(t *testing.T) {
-	assert.Equal(t, []ColumnChange{ColumnAdded, ColumnDropped, ColumnRetyped}, ColumnChanges())
+	assert.Equal(t, []ColumnChange{ColumnAdded, ColumnDropped, ColumnRetyped, ColumnRenamed}, ColumnChanges())
 }
 
 // A row-type-change advisory renders the description of how its column

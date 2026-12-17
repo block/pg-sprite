@@ -48,8 +48,8 @@ const (
 	// re-bounds a partition, so the live bound stays and no statement
 	// touches it.
 	AdvisoryPartitionBoundDiffers AdvisoryKind = "partition-bound-differs"
-	// AdvisoryRowTypeChange marks a column the plan adds, drops, or
-	// retypes, which changes the table's row type; its ColumnChange says
+	// AdvisoryRowTypeChange marks a column the plan adds, drops, retypes,
+	// or renames, which changes the table's row type; its ColumnChange says
 	// which. PostgreSQL re-analyzes a prepared statement after the change
 	// and refuses to run one whose result type changed (SQLSTATE 0A000,
 	// "cached plan must not change result type"), and a statement that
@@ -78,12 +78,20 @@ const (
 	// in an expression, or through *, fails with 0A000 until prepared
 	// again; naming the column does not avoid it.
 	ColumnRetyped ColumnChange = "retype"
+	// ColumnRenamed marks a column a submitted RENAME COLUMN gives a new
+	// name; the advisory names it by that new name. A statement that
+	// returns the whole row fails with 0A000 until prepared again, since
+	// the row's field name changed, and one that names the old name fails
+	// with 42703 even when prepared again. A desired-state plan never
+	// carries it: a desired file cannot express a rename, so its plan
+	// drops the old column and adds the new one.
+	ColumnRenamed ColumnChange = "rename"
 )
 
 // ColumnChanges returns the closed set of ColumnChange values, part of the
 // plan-report contract (docs/plan-report.md) as AdvisoryKinds is.
 func ColumnChanges() []ColumnChange {
-	return []ColumnChange{ColumnAdded, ColumnDropped, ColumnRetyped}
+	return []ColumnChange{ColumnAdded, ColumnDropped, ColumnRetyped, ColumnRenamed}
 }
 
 // Description renders what the change does to the application's prepared
@@ -97,6 +105,8 @@ func (c ColumnChange) Description() string {
 		return "is dropped by the plan, which changes the table's row type: a statement a session prepared before the change that returns the whole row fails with SQLSTATE 0A000 (\"cached plan must not change result type\") until the session prepares it again, and one that names the column anywhere fails with SQLSTATE 42703 (undefined column) even when prepared again — deploy application code that stops naming the column before the plan runs"
 	case ColumnRetyped:
 		return "is retyped by the plan, which changes the table's row type: a statement a session prepared before the change whose result includes the column, by name, in an expression, or through *, fails with SQLSTATE 0A000 (\"cached plan must not change result type\") until the session prepares it again — listing the columns does not avoid it, so let the driver prepare again or retry the transaction"
+	case ColumnRenamed:
+		return "is the new name the plan gives a column, which changes the table's row type: a statement a session prepared before the change that returns the whole row fails with SQLSTATE 0A000 (\"cached plan must not change result type\") until the session prepares it again, and one that names the column by its old name fails with SQLSTATE 42703 (undefined column) even when prepared again — deploy application code that names the column by its new name together with the rename"
 	}
 	return string(c)
 }
@@ -178,7 +188,8 @@ type Advisory struct {
 	// DesiredBound is the bound the desired file declares, as the server
 	// prints it, on a partition-bound-differs observation.
 	DesiredBound string `json:"desired_bound,omitempty"`
-	// Column is the column a row-type-change observation is about.
+	// Column is the column a row-type-change observation is about: its
+	// new name, for a renamed column.
 	Column string `json:"column,omitempty"`
 	// Change is how a row-type-change observation's column changes.
 	Change ColumnChange `json:"change,omitempty"`

@@ -139,6 +139,20 @@ func TestMigrateDryRunSaferIdiomAddColumnReportsRowTypeChange(t *testing.T) {
 	assert.Equal(t, planner.ReasonSaferIdiom, report.Statements[0].Decisions[0].Reason)
 }
 
+// A column rename breaks the application's queries that name the old
+// column, so the planner refuses it as rewrite-required and exits 2. It
+// also changes the row type a prepared SELECT * returns, so the refused plan
+// names the column by its new name, and its disposition and exit stay the
+// same.
+func TestMigrateDryRunRenameColumnReportsRowTypeChange(t *testing.T) {
+	url, schema := rowTypeOrdersFixture(t)
+	cmd := newMigrateCmd(url, fmt.Sprintf(`ALTER TABLE %s.orders RENAME COLUMN legacy TO memo`, schema))
+	report := requirePlanWithAdvisories(t, cmd, router.DispositionRewriteRequired, []schemadiff.Advisory{rowTypeChange("memo", schemadiff.ColumnRenamed)})
+	require.Len(t, report.Statements, 1)
+	require.Len(t, report.Statements[0].Decisions, 1)
+	assert.Equal(t, planner.ReasonAppBreakingRename, report.Statements[0].Decisions[0].Reason)
+}
+
 // One statement that adds a column, retypes another, and sets that one's
 // default reports the add and the retype, in statement order, and nothing
 // for the default.
