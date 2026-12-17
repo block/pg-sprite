@@ -139,6 +139,19 @@ func DropIdleSlotOfGoneTable(ctx context.Context, cfg dbconn.Config, pool *pgxpo
 	return dropSlotAndPublication(ctx, cfg, pool, name, false, publicationShape.notTheRoutesOfGoneTable)
 }
 
+// DropSlotOfDroppedSource is DropSlot for the slot and publication of name
+// that a live copy-and-swap run left on a table since dropped and made again
+// under the same name. It makes DropSlotOfGoneTable's one judgement: a
+// publication of the name with the route's settings that publishes no table
+// is taken as the route's and dropped. The table under the name is not the
+// run's, so no GoneTable proof exists; the caller proves instead that the
+// relation the run's checkpoint records as its source no longer exists, which
+// is what emptied the publication. It is for discarding or restarting such a
+// run (schemachange Runner.Discard and a restart) and nothing else.
+func DropSlotOfDroppedSource(ctx context.Context, cfg dbconn.Config, pool *pgxpool.Pool, name string) error {
+	return dropSlotAndPublication(ctx, cfg, pool, name, true, publicationShape.notTheRoutesOfGoneTable)
+}
+
 // goneTableSlotName is the slot name a gone-table proof derives, refusing
 // the zero proof, which names no table.
 func goneTableSlotName(gone preflight.GoneTable) (string, error) {

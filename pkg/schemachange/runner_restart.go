@@ -27,10 +27,11 @@ import (
 // is discarded, as a resume refuses it: it is not this target's run, and
 // its slot is not the restart's to drop (ST-3).
 func (r *Runner) discardRow(ctx context.Context, pool *pgxpool.Pool, lock *dbconn.TableLockSession, target preflight.CopySwapTarget, cp checkpoint.Checkpoint) error {
-	if err := r.checkDiscardable(ctx, pool, lock, target, cp); err != nil {
+	drop, err := r.checkDiscardable(ctx, pool, lock, target, cp)
+	if err != nil {
 		return err
 	}
-	_, err := r.discardRecorded(ctx, pool, lock, target, cp, r.removeFence)
+	_, err = r.discardRecorded(ctx, pool, lock, target, cp, drop, r.removeFence)
 	return err
 }
 
@@ -38,21 +39,22 @@ func (r *Runner) discardRow(ctx context.Context, pool *pgxpool.Pool, lock *dbcon
 // is not the target's or is past the point of starting over: a row naming
 // a slot other than the target's derived name, a cutover row whose swap
 // the catalog shows committed, and a live row whose slot's drop would
-// refuse the publication of the slot's name once the slot is gone.
-func (r *Runner) checkDiscardable(ctx context.Context, pool *pgxpool.Pool, lock *dbconn.TableLockSession, target provenTable, cp checkpoint.Checkpoint) error {
+// refuse the publication of the slot's name once the slot is gone
+// (judgeLivePublication). It returns how a live row's slot is dropped.
+func (r *Runner) checkDiscardable(ctx context.Context, pool *pgxpool.Pool, lock *dbconn.TableLockSession, target provenTable, cp checkpoint.Checkpoint) (slotDrop, error) {
 	// INV: ST-3 — a discard drops only the target's own slot.
 	if cp.SlotName != "" && cp.SlotName != target.DecodingName() {
-		return refuse(CauseResumeRowMismatch, nil, "checkpoint row for %s.%s names slot %s, the target's derived name is %s; a discard drops only the target's own slot", cp.Schema, cp.Table, cp.SlotName, target.DecodingName())
+		return slotDropRoutes, refuse(CauseResumeRowMismatch, nil, "checkpoint row for %s.%s names slot %s, the target's derived name is %s; a discard drops only the target's own slot", cp.Schema, cp.Table, cp.SlotName, target.DecodingName())
 	}
 	if cp.Phase == checkpoint.PhaseCutover {
 		if err := r.refuseSwappedRestart(ctx, pool, lock, cp); err != nil {
-			return err
+			return slotDropRoutes, err
 		}
 	}
 	if cp.SlotName != "" {
-		return requireDroppablePublication(ctx, pool, cp.Schema, cp.Table, cp.SlotName)
+		return r.judgeLivePublication(ctx, pool, lock, cp)
 	}
-	return nil
+	return slotDropRoutes, nil
 }
 
 // recordedSteps is how far a discardRecorded got: each step it finished.
@@ -62,16 +64,16 @@ type recordedSteps struct {
 }
 
 // discardRecorded discards what the row cp records, once checkDiscardable
-// has accepted it: the shadow, then the hold, then the row. A quiesced
-// row's fence is taken off through removeFence. It reports the steps it
-// finished beside any error.
-func (r *Runner) discardRecorded(ctx context.Context, pool *pgxpool.Pool, lock *dbconn.TableLockSession, target provenTable, cp checkpoint.Checkpoint, removeFence fenceRemoval) (recordedSteps, error) {
+// has accepted it: the shadow, then the hold, then the row. A live row's
+// slot is dropped as drop says, and a quiesced row's fence is taken off
+// through removeFence. It reports the steps it finished beside any error.
+func (r *Runner) discardRecorded(ctx context.Context, pool *pgxpool.Pool, lock *dbconn.TableLockSession, target provenTable, cp checkpoint.Checkpoint, drop slotDrop, removeFence fenceRemoval) (recordedSteps, error) {
 	var done recordedSteps
 	if err := r.discardShadow(ctx, pool, lock, target); err != nil {
 		return done, err
 	}
 	done.shadow = true
-	if err := r.discardHold(ctx, pool, lock, target, cp, removeFence); err != nil {
+	if err := r.discardHold(ctx, pool, lock, target, cp, drop, removeFence); err != nil {
 		return done, err
 	}
 	done.hold = true
@@ -143,7 +145,10 @@ func (r *Runner) discardShadow(ctx context.Context, pool *pgxpool.Pool, lock *db
 // and a restart discards that whichever kind of run this one is.
 // checkDiscardable has already refused a row whose slot is not the target's.
 // The fence is taken off through removeFence.
-func (r *Runner) discardHold(ctx context.Context, pool *pgxpool.Pool, lock *dbconn.TableLockSession, target provenTable, cp checkpoint.Checkpoint, removeFence fenceRemoval) error {
+func (r *Runner) discardHold(ctx context.Context, pool *pgxpool.Pool, lock *dbconn.TableLockSession, target provenTable, cp checkpoint.Checkpoint, drop slotDrop, removeFence fenceRemoval) error {
+	if cp.SlotName != "" && drop == slotDropOfDroppedSource {
+		return decode.DropSlotOfDroppedSource(ctx, r.cfg, pool, cp.SlotName)
+	}
 	if cp.SlotName != "" {
 		return decode.DropSlot(ctx, r.cfg, pool, cp.SlotName)
 	}

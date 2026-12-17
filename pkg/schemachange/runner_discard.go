@@ -280,7 +280,8 @@ func (r *Runner) discardStoppedRun(ctx context.Context, pool *pgxpool.Pool, lock
 	if err != nil {
 		return discarded, err
 	}
-	if err := r.checkDiscardable(ctx, pool, lock, shape, cp); err != nil {
+	drop, err := r.checkDiscardable(ctx, pool, lock, shape, cp)
+	if err != nil {
 		return discarded, err
 	}
 	// The hold is the one the row records, as discardHold releases it.
@@ -292,7 +293,7 @@ func (r *Runner) discardStoppedRun(ctx context.Context, pool *pgxpool.Pool, lock
 	if err := requireOwnerUsage(ctx, pool, shape, found); err != nil {
 		return discarded, err
 	}
-	done, err := r.discardRecorded(ctx, pool, lock, shape, cp, r.removeFenceOutsideQueue)
+	done, err := r.discardRecorded(ctx, pool, lock, shape, cp, drop, r.removeFenceOutsideQueue)
 	if done.shadow && found.shadow {
 		discarded.Shadow = ShadowName(shape.Schema(), shape.Table())
 	}
@@ -328,7 +329,7 @@ func (r *Runner) discardLeftovers(ctx context.Context, pool *pgxpool.Pool, lock 
 		return discarded, err
 	}
 	if found.publication {
-		if err := requireDroppablePublication(ctx, pool, shape.Schema(), shape.Table(), shape.DecodingName()); err != nil {
+		if err := requireDroppablePublication(ctx, pool, shape.Schema(), shape.Table(), shape.DecodingName(), decode.CheckPublicationDroppable); err != nil {
 			return discarded, err
 		}
 	}
@@ -448,21 +449,23 @@ func requireReplication(shape discardTable, found leftovers) error {
 
 // requireDroppablePublication refuses, as resume-publication-foreign, a
 // discard or restart of schema.table that would drop slot name and then
-// meet a publication of the same name the slot's drop refuses, such as one
-// the table's drop left publishing no table under a table since made under
-// the name. The publication is read by the slot's name, the one the drop
-// judges. Refusing first keeps the call from dropping the shadow and the
-// slot and then stopping at the publication, which every later call would
-// meet again. The reading is not under the slot's lock, so a publication
-// altered after it is still judged at the drop.
-func requireDroppablePublication(ctx context.Context, pool *pgxpool.Pool, schema, table, name string) error {
-	err := decode.CheckPublicationDroppable(ctx, pool, name)
+// meet a publication of the same name the slot's drop refuses, judged by
+// check as that drop judges it: one that publishes no table is refused by
+// decode.CheckPublicationDroppable and taken by
+// decode.CheckPublicationDroppableOfDroppedSource. The publication is read
+// by the slot's name, the one the drop judges. Refusing first keeps the
+// call from dropping the shadow and the slot and then stopping at the
+// publication, which every later call would meet again. The reading is not
+// under the slot's lock, so a publication altered after it is still judged
+// at the drop.
+func requireDroppablePublication(ctx context.Context, pool *pgxpool.Pool, schema, table, name string, check func(context.Context, *pgxpool.Pool, string) error) error {
+	err := check(ctx, pool, name)
 	if _, foreign := errors.AsType[*decode.ForeignStateError](err); foreign {
 		// INV: ST-3 — a publication whose shape is not the route's (one
 		// table, every operation, no filter) is not dropped; nothing else
 		// is dropped before it is resolved.
 		return refuse(CauseResumePublicationForeign, []error{err},
-			"publication %s of %s.%s's run is not one the engine drops, as after the table was dropped and made again; nothing was dropped: drop it with DROP PUBLICATION %s, then retry",
+			"publication %s of %s.%s's run is not one the engine drops; nothing was dropped: drop it with DROP PUBLICATION %s, then retry",
 			name, schema, table, pgx.Identifier{name}.Sanitize())
 	}
 	return err
