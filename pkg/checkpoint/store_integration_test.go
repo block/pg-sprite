@@ -376,6 +376,56 @@ func TestSaveKeepsTheStatementOnceWritten(t *testing.T) {
 	assert.Equal(t, int64(1), f.rowCount(t))
 }
 
+// A partition tree's run keeps its frontiers per partition: a Save carrying
+// partition progress reads back the same partitions in the same order, a
+// later Save replaces the row's progress with its own, as it does the
+// watermark, and a Save without progress reads back none.
+func TestSaveReplacesThePartitionProgress(t *testing.T) {
+	f := newStoreFixture(t)
+	f.ensure(t)
+	lock := f.ordersLock(t)
+	cp := ordersCheckpoint()
+	cp.Watermark = copier.Watermark{}
+	cp.PartitionProgress = []checkpoint.PartitionProgress{
+		{Partition: "orders_low", Watermark: copier.NewWatermark(1000)},
+		{Partition: "orders_high"},
+	}
+	require.NoError(t, f.store.Save(t.Context(), lock, cp))
+	got, err := f.store.Load(t.Context(), "app", "orders", cp.Fingerprints())
+	require.NoError(t, err)
+	assert.Equal(t, cp.PartitionProgress, got.PartitionProgress)
+	assert.False(t, got.Watermark.Valid(), "the tree's run keeps no table-wide watermark")
+
+	cp.PartitionProgress = []checkpoint.PartitionProgress{
+		{Partition: "orders_low", Watermark: copier.NewWatermark(4000), Verified: true},
+		{Partition: "orders_high", Watermark: copier.NewWatermark(250)},
+	}
+	require.NoError(t, f.store.Save(t.Context(), lock, cp))
+	got, err = f.store.Load(t.Context(), "app", "orders", cp.Fingerprints())
+	require.NoError(t, err)
+	assert.Equal(t, cp.PartitionProgress, got.PartitionProgress, "the later Save's progress replaces the row's")
+
+	cp.PartitionProgress = nil
+	require.NoError(t, f.store.Save(t.Context(), lock, cp))
+	got, err = f.store.Load(t.Context(), "app", "orders", cp.Fingerprints())
+	require.NoError(t, err)
+	assert.Nil(t, got.PartitionProgress, "a Save without progress leaves none")
+	assert.Equal(t, int64(1), f.rowCount(t))
+}
+
+// A checkpoint with two frontiers for one run — partition progress beside a
+// table-wide watermark — is refused before the database, so a resume never
+// has to choose between them.
+func TestSaveRefusesPartitionProgressBesideAWatermark(t *testing.T) {
+	f := newStoreFixture(t)
+	f.ensure(t)
+	cp := ordersCheckpoint()
+	cp.PartitionProgress = []checkpoint.PartitionProgress{{Partition: "orders_low"}}
+	err := f.store.Save(t.Context(), f.ordersLock(t), cp)
+	assert.ErrorIs(t, err, checkpoint.ErrInvalidCheckpoint)
+	assert.Equal(t, int64(0), f.rowCount(t), "nothing was written")
+}
+
 // A second Save for the same target replaces the one row rather than adding
 // another (ST-1): the table still holds one row and Load returns the later
 // watermark, phase, and clock reading.

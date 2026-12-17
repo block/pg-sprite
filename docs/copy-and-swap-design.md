@@ -124,7 +124,11 @@ format is refused, typed, and a fresh start deletes the row explicitly first. A 
 row carries the proof of the shadow the run built (`shadow_proof`), since after the swap the
 catalog can no longer re-mint it from the shadow's name, and the text of the statement the
 run was given (`statement`), written once with the row and never replaced, so a resume can
-refuse a statement other than the one the shadow embodies before it writes anything; a resume
+refuse a statement other than the one the shadow embodies before it writes anything. A run
+that copies a partition tree keeps its frontiers per partition (`partition_progress`, each
+partition's landed key and whether its checksum passed, `NULL` for a plain table) and leaves
+the table-wide `watermark` `NULL`; each write replaces that progress, as it does the
+watermark. A resume
 reads the row's proof, statement, and phase (`Store.Inspect`, guarded on the row format and the phase alone)
 before it knows which statement it is resuming. The table's shape is derived from its columns, not recorded beside them: an
 engine that finds a table an older engine created adds the columns it lacks, additively and
