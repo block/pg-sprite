@@ -826,7 +826,7 @@ type Verdict struct {
 	// verdict of a partitioned index build whose table lock was lost: each
 	// index it left, with its table and the statement that removes it.
 	// Detail names the same indexes for a reader. Nil for every other
-	// verdict, and when the build left nothing.
+	// verdict, and when the build read the catalog back and it held nothing.
 	PartitionedIndexLockLost *PartitionedIndexLockLost `json:"partitioned_index_lock_lost,omitempty"`
 	// SaferIdiom is a native alternative to the refused statement, when one
 	// exists (e.g. CREATE INDEX CONCURRENTLY, ADD CONSTRAINT ... NOT VALID).

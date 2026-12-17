@@ -341,7 +341,11 @@ A build whose table lock was lost (`invariant-violation`, matching `dbconn.ErrTa
 drops nothing at all, a unique build's data-fault unwind included; its error, a
 `*PartitionedIndexLockLostError`, lists in `Leftovers` each invalid index the build left,
 its unattached `ON ONLY` indexes and the failed partition build's own, with the exact
-`DROP INDEX` (or `DROP INDEX CONCURRENTLY` for a partition's index) in `Drop`. Find what
+`DROP INDEX` (or `DROP INDEX CONCURRENTLY` for a partition's index) in `Drop`. The
+`--json` verdict carries the same list in `partitioned_index_lock_lost.remaining`, each
+entry with `index`, `table`, `drop`, and `partitioned: true` for an `ON ONLY` index. A
+`DROP INDEX` on an `ON ONLY` index also drops the partition indexes attached under it, so
+backing out discards the partitions already built, and a rerun keeps them. Find what
 ended the lock session first, then finish the build by rerunning it or back out with those
 statements.
 

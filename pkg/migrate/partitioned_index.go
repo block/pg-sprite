@@ -349,7 +349,8 @@ func partitionedIndexCancelDetail(table string, cancelled *executor.PartitionedI
 
 // partitionedIndexLockLostField is the verdict's typed account of the
 // indexes a build whose lock was lost left, each index and its table
-// schema-qualified and quoted; nil when it left nothing it could name.
+// schema-qualified and quoted; nil when the build read the catalog back
+// and it held nothing.
 func partitionedIndexLockLostField(lost *executor.PartitionedIndexLockLostError) *verdict.PartitionedIndexLockLost {
 	if len(lost.Leftovers) == 0 && lost.ReadBack == nil {
 		return nil
@@ -357,9 +358,10 @@ func partitionedIndexLockLostField(lost *executor.PartitionedIndexLockLostError)
 	field := &verdict.PartitionedIndexLockLost{Unverified: lost.ReadBack != nil}
 	for _, l := range lost.Leftovers {
 		field.Remaining = append(field.Remaining, verdict.PartitionedIndexLeftover{
-			Index: pgx.Identifier{l.Schema, l.Index}.Sanitize(),
-			Table: pgx.Identifier{l.Schema, l.Table}.Sanitize(),
-			Drop:  l.Drop,
+			Index:       pgx.Identifier{l.Schema, l.Index}.Sanitize(),
+			Table:       pgx.Identifier{l.Schema, l.Table}.Sanitize(),
+			Partitioned: l.Partitioned,
+			Drop:        l.Drop,
 		})
 	}
 	return field

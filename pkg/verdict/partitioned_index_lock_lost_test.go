@@ -11,7 +11,8 @@ import (
 // partitioned_index_lock_lost is part of the verdict contract a host reads to
 // find the indexes a partitioned build left when its table lock was lost:
 // its keys are pinned here, each leftover carries its index, table, and
-// drop, and unverified is absent unless the read-back failed.
+// drop, partitioned marks an ON ONLY index, and unverified is absent unless
+// the read-back failed.
 func TestPartitionedIndexLockLostJSONKeys(t *testing.T) {
 	v := Verdict{
 		Outcome:   OutcomeFailed,
@@ -20,6 +21,11 @@ func TestPartitionedIndexLockLostJSONKeys(t *testing.T) {
 		Table:     "billing.orders",
 		PartitionedIndexLockLost: &PartitionedIndexLockLost{
 			Remaining: []PartitionedIndexLeftover{{
+				Index:       `"billing"."orders_id_uq"`,
+				Table:       `"billing"."orders"`,
+				Partitioned: true,
+				Drop:        `DROP INDEX "billing"."orders_id_uq"`,
+			}, {
 				Index: `"billing"."orders_id_uq_p16397"`,
 				Table: `"billing"."orders_2026_02"`,
 				Drop:  `DROP INDEX CONCURRENTLY "billing"."orders_id_uq_p16397"`,
@@ -32,6 +38,11 @@ func TestPartitionedIndexLockLostJSONKeys(t *testing.T) {
 	require.NoError(t, json.Unmarshal([]byte(js), &got))
 	assert.Equal(t, map[string]any{
 		"remaining": []any{map[string]any{
+			"index":       `"billing"."orders_id_uq"`,
+			"table":       `"billing"."orders"`,
+			"partitioned": true,
+			"drop":        `DROP INDEX "billing"."orders_id_uq"`,
+		}, map[string]any{
 			"index": `"billing"."orders_id_uq_p16397"`,
 			"table": `"billing"."orders_2026_02"`,
 			"drop":  `DROP INDEX CONCURRENTLY "billing"."orders_id_uq_p16397"`,
