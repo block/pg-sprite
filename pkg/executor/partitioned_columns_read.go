@@ -15,11 +15,20 @@ type columnsRead[T any] struct {
 	missing     string
 }
 
+// columnsConstraint is the constraint a columns read is for, as its errors
+// name it.
+type columnsConstraint string
+
+const (
+	columnsForKey        columnsConstraint = "key"
+	columnsForForeignKey columnsConstraint = "foreign key"
+)
+
 // of returns the columns, or the error the single-relation read returns for
 // a relation without one of them (readLeafKeyColumns for the key,
 // fkColumnAttnums for the foreign key); constraint names which. A relation
 // the read did not cover has neither, and fails closed.
-func (r columnsRead[T]) of(node partitionNode, constraint string) ([]T, error) {
+func (r columnsRead[T]) of(node partitionNode, constraint columnsConstraint) ([]T, error) {
 	if r.lacksColumn {
 		return nil, fmt.Errorf("table %s has no column %q for the %s", node.qualified(), r.missing, constraint)
 	}

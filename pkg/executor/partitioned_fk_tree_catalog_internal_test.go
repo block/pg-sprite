@@ -11,7 +11,7 @@ import (
 // A read that covered nothing of a table has no foreign key columns and no
 // missing one; it fails closed rather than return an empty column list.
 func TestFKColumnsReadFailsClosedWhenNothingWasRead(t *testing.T) {
-	_, err := columnsRead[int16]{}.of(partitionNode{oid: 1, schema: "app", name: "events"}, "foreign key")
+	_, err := columnsRead[int16]{}.of(partitionNode{oid: 1, schema: "app", name: "events"}, columnsForForeignKey)
 
 	require.ErrorIs(t, err, ErrInvariantViolation)
 }
@@ -114,6 +114,6 @@ func (f keyFixture) readParentFKColumns(t *testing.T, names []string) (columnsRe
 	parent := parentNodeOf(indexTarget{tableOID: f.oid(t, "events"), schema: f.schema, table: "events"})
 	reads, err := readFKColumnsOf(t.Context(), f.begin(t), []partitionNode{parent}, names)
 	require.NoError(t, err)
-	attnums, err := reads[parent.oid].of(parent, "foreign key")
+	attnums, err := reads[parent.oid].of(parent, columnsForForeignKey)
 	return reads[parent.oid], attnums, err
 }

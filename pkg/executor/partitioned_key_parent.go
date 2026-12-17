@@ -141,7 +141,7 @@ func adoptPartitionKeys(ctx context.Context, tx pgx.Tx, target indexTarget, spec
 	}
 	// The parent's columns are proved NOT NULL again under the lock, for the
 	// same reason a partition's are (INV: LK-2).
-	columns, err := keyColumns[parentNode.oid].of(parentNode, "key")
+	columns, err := keyColumns[parentNode.oid].of(parentNode, columnsForKey)
 	if err != nil {
 		return parentKeyOutcome{}, err
 	}
@@ -171,7 +171,7 @@ func adoptPartitionKeys(ctx context.Context, tx pgx.Tx, target indexTarget, spec
 // INV: ST-7 — the parent adopts exactly the constraints the leaf steps made
 // or proved.
 func judgeLeafKeyRecorded(spec partitionedKeySpec, n partitionNode, keyColumns columnsRead[leafKeyColumn], keyConstraints leafConstraintsRead, rec leafKeyResult) error {
-	columns, err := keyColumns.of(n, "key")
+	columns, err := keyColumns.of(n, columnsForKey)
 	if err != nil {
 		return err
 	}

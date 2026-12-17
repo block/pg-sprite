@@ -11,7 +11,7 @@ import (
 // A read that covered nothing of a relation has no key columns and no
 // missing one; it fails closed rather than return an empty key.
 func TestKeyColumnsReadFailsClosedWhenNothingWasRead(t *testing.T) {
-	_, err := columnsRead[leafKeyColumn]{}.of(partitionNode{oid: 1, schema: "app", name: "events"}, "key")
+	_, err := columnsRead[leafKeyColumn]{}.of(partitionNode{oid: 1, schema: "app", name: "events"}, columnsForKey)
 
 	require.ErrorIs(t, err, ErrInvariantViolation)
 }
@@ -88,6 +88,6 @@ func (f keyFixture) readParentKeyColumns(t *testing.T, names []string) (columnsR
 	parent := parentNodeOf(indexTarget{tableOID: f.oid(t, "events"), schema: f.schema, table: "events"})
 	reads, err := readKeyColumnsOf(t.Context(), f.begin(t), []partitionNode{parent}, names)
 	require.NoError(t, err)
-	columns, err := reads[parent.oid].of(parent, "key")
+	columns, err := reads[parent.oid].of(parent, columnsForKey)
 	return reads[parent.oid], columns, err
 }
