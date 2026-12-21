@@ -22,6 +22,14 @@ func quarantineTable(t *testing.T, pool *pgxpool.Pool, schema, table, definition
 	return executor.ExecuteQuarantineTable(t.Context(), pool, schema, table, definition, quarantine, dropTableBudget, executor.DefaultRetryPolicy())
 }
 
+// assertNothingMoved checks that a refused quarantine says the table was
+// not moved, not that it was not dropped: the caller asked for a move.
+func assertNothingMoved(t *testing.T, err error) {
+	t.Helper()
+	assert.ErrorContains(t, err, "nothing was moved")
+	assert.NotContains(t, err.Error(), "nothing was dropped")
+}
+
 // schemaExists reports whether a schema named name exists.
 func schemaExists(t *testing.T, pool *pgxpool.Pool, name string) bool {
 	t.Helper()
@@ -293,6 +301,7 @@ func TestExecuteQuarantineTableRefusesATableAViewReads(t *testing.T) {
 	err = quarantineTable(t, pool, schema, "t", plannedTableDefinition(t, pool, schema, "t"), quarantine)
 	require.ErrorIs(t, err, executor.ErrDroppedTableHasDependents)
 	assert.Equal(t, executor.CodeDroppedTableHasDependents, executor.OutcomeCode(err))
+	assertNothingMoved(t, err)
 	assert.True(t, relationExists(t, pool, schema, "t"))
 	assert.True(t, relationExists(t, pool, schema, "t_notes"))
 	assert.False(t, schemaExists(t, pool, quarantine), "a refused quarantine creates no schema")
@@ -318,6 +327,7 @@ func TestExecuteQuarantineTableRefusesATableAnotherTableReferences(t *testing.T)
 
 	err = quarantineTable(t, pool, schema, "t", plannedTableDefinition(t, pool, schema, "t"), quarantine)
 	require.ErrorIs(t, err, executor.ErrDroppedTableHasDependents)
+	assertNothingMoved(t, err)
 	assert.True(t, relationExists(t, pool, schema, "t"))
 	assert.False(t, schemaExists(t, pool, quarantine))
 }
@@ -338,8 +348,101 @@ func TestExecuteQuarantineTableRefusesATableThatChanged(t *testing.T) {
 
 	err = quarantineTable(t, pool, schema, "t", definition, quarantine)
 	require.ErrorIs(t, err, executor.ErrDroppedObjectDrift)
+	assertNothingMoved(t, err)
 	assert.True(t, relationExists(t, pool, schema, "t"))
 	assert.False(t, schemaExists(t, pool, quarantine))
+}
+
+// A table that is already gone, or whose schema is, is refused as the drop
+// refuses it, with table-not-found, and the refusal says nothing was moved.
+func TestExecuteQuarantineTableReportsAMissingTable(t *testing.T) {
+	pool, schema := newPool(t)
+	_, err := pool.Exec(t.Context(), fmt.Sprintf(`CREATE TABLE %s.t (id int PRIMARY KEY)`, schema))
+	require.NoError(t, err)
+	definition := plannedTableDefinition(t, pool, schema, "t")
+	_, err = pool.Exec(t.Context(), fmt.Sprintf(`DROP TABLE %s.t`, schema))
+	require.NoError(t, err)
+	quarantine := schema + "_q1"
+
+	err = quarantineTable(t, pool, schema, "t", definition, quarantine)
+	require.ErrorIs(t, err, executor.ErrTableNotFound)
+	assert.Equal(t, executor.CodeTableNotFound, executor.OutcomeCode(err))
+	assertNothingMoved(t, err)
+	assert.False(t, schemaExists(t, pool, quarantine))
+
+	err = quarantineTable(t, pool, schema+"_missing", "t", definition, quarantine)
+	require.ErrorIs(t, err, executor.ErrTableNotFound)
+	assertNothingMoved(t, err)
+}
+
+// A view that replaced the reviewed table is refused as drift before the
+// quarantine locks the name, as the drop refuses it, and the error says
+// the view was not moved.
+//
+//	CREATE TABLE orders (id int PRIMARY KEY);
+//	CREATE TABLE t (id int PRIMARY KEY);  -- reviewed, then:
+//	DROP TABLE t;
+//	CREATE VIEW t AS SELECT id FROM orders;
+func TestExecuteQuarantineTableRefusesAReplacementView(t *testing.T) {
+	pool, schema := newPool(t)
+	_, err := pool.Exec(t.Context(), fmt.Sprintf(`
+		CREATE TABLE %[1]s.orders (id int PRIMARY KEY);
+		CREATE TABLE %[1]s.t (id int PRIMARY KEY)`, schema))
+	require.NoError(t, err)
+	definition := plannedTableDefinition(t, pool, schema, "t")
+	_, err = pool.Exec(t.Context(), fmt.Sprintf(`
+		DROP TABLE %[1]s.t;
+		CREATE VIEW %[1]s.t AS SELECT id FROM %[1]s.orders`, schema))
+	require.NoError(t, err)
+	quarantine := schema + "_q1"
+
+	err = quarantineTable(t, pool, schema, "t", definition, quarantine)
+	require.ErrorIs(t, err, executor.ErrDroppedObjectDrift)
+	assertNothingMoved(t, err)
+	assert.True(t, relationExists(t, pool, schema, "t"))
+	assert.False(t, schemaExists(t, pool, quarantine))
+}
+
+// A table in a hierarchy is refused as the drop refuses it. Moving the
+// table alone would leave its partitions or children behind, but the plan
+// reviewed a drop, which would take a partitioned table's partitions or an
+// inheritance parent's children with it, and from a partition or an
+// inheritance child would remove rows of the table above it. The
+// quarantine stands in for that drop, and its error says so.
+//
+//	CREATE TABLE events (id int, at date) PARTITION BY RANGE (at);
+//	CREATE TABLE events_2026 PARTITION OF events FOR VALUES FROM ('2026-01-01') TO ('2027-01-01');
+//	CREATE TABLE base (id int);
+//	CREATE TABLE derived (extra int) INHERITS (base);
+func TestExecuteQuarantineTableRefusesTablesInAHierarchy(t *testing.T) {
+	pool, schema := newPool(t)
+	_, err := pool.Exec(t.Context(), fmt.Sprintf(`
+		CREATE TABLE %[1]s.events (id int, at date) PARTITION BY RANGE (at);
+		CREATE TABLE %[1]s.events_2026 PARTITION OF %[1]s.events FOR VALUES FROM ('2026-01-01') TO ('2027-01-01');
+		CREATE TABLE %[1]s.base (id int);
+		CREATE TABLE %[1]s.derived (extra int) INHERITS (%[1]s.base)`, schema))
+	require.NoError(t, err)
+	quarantine := schema + "_q1"
+
+	cases := []struct {
+		table string
+		want  error
+	}{
+		{"events", executor.ErrDroppedObjectHasDescendants},
+		{"base", executor.ErrDroppedObjectHasDescendants},
+		{"events_2026", executor.ErrDroppedTableHasParent},
+		{"derived", executor.ErrDroppedTableHasParent},
+	}
+	for _, tc := range cases {
+		t.Run(tc.table, func(t *testing.T) {
+			err := quarantineTable(t, pool, schema, tc.table, plannedTableDefinition(t, pool, schema, tc.table), quarantine)
+			require.ErrorIs(t, err, tc.want)
+			assertNothingMoved(t, err)
+			assert.ErrorContains(t, err, "the quarantine stands in for that drop, so it refuses it too")
+			assert.True(t, relationExists(t, pool, schema, tc.table))
+			assert.False(t, schemaExists(t, pool, quarantine))
+		})
+	}
 }
 
 // A quarantine schema that already exists is another quarantine's, or
@@ -357,6 +460,7 @@ func TestExecuteQuarantineTableRefusesASchemaThatExists(t *testing.T) {
 
 	err = quarantineTable(t, pool, schema, "t", plannedTableDefinition(t, pool, schema, "t"), quarantine)
 	require.ErrorIs(t, err, executor.ErrQuarantineSchemaExists)
+	assertNothingMoved(t, err)
 	assert.True(t, relationExists(t, pool, schema, "t"))
 	assert.False(t, relationExists(t, pool, quarantine, "t"))
 }

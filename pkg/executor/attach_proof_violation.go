@@ -8,7 +8,9 @@ type AttachProofViolationKind string
 
 const (
 	// AttachProofViolationBound is when rows of the table being attached
-	// fall outside the new partition's bound.
+	// fall outside the new partition's bound, or, under a parent that is
+	// itself a partition, outside the parent's own partition constraint.
+	// AttachProofViolationError.ParentIsPartition tells the two apart.
 	AttachProofViolationBound = AttachProofViolationKind(attachProofBound)
 	// AttachProofViolationDefault is when rows of the parent's DEFAULT
 	// partition fall inside the new partition's bound.
@@ -60,6 +62,12 @@ type AttachProofViolationError struct {
 	// holds no row of another partition's bound, so the rows that broke it
 	// belong to those partitions, and the fix is to move them there.
 	DefaultBound bool
+	// ParentIsPartition is set, for AttachProofViolationBound, when the
+	// parent is itself a partition. The table's proof then also carries the
+	// parent's own partition constraint, and the rows that broke it may lie
+	// outside that constraint rather than the bound: such rows belong under
+	// another partition of an ancestor.
+	ParentIsPartition bool
 }
 
 // Error implements the error interface.
@@ -67,8 +75,16 @@ func (e *AttachProofViolationError) Error() string {
 	table := qualifiedName(e.Schema, e.Table)
 	switch e.Kind {
 	case AttachProofViolationBound:
+		if e.DefaultBound && e.ParentIsPartition {
+			return fmt.Sprintf("rows of %s belong to other partitions of the parent, or lie outside the parent's own partition constraint, so it cannot be the DEFAULT partition yet; its CHECK %s stays NOT VALID and refuses new rows of either kind; move those rows into the parent's other partitions or under the partition of an ancestor they belong to, then rerun: %v",
+				table, e.Constraint, e.Err)
+		}
 		if e.DefaultBound {
 			return fmt.Sprintf("rows of %s belong to other partitions of the parent, so it cannot be the DEFAULT partition yet; its CHECK %s stays NOT VALID and refuses new rows of those partitions' bounds; move those rows into the parent's other partitions, then rerun: %v",
+				table, e.Constraint, e.Err)
+		}
+		if e.ParentIsPartition {
+			return fmt.Sprintf("rows of %s fall outside the new partition's bound or the parent's own partition constraint; its CHECK %s stays NOT VALID and refuses new rows outside either; fix or move those rows, then rerun: %v",
 				table, e.Constraint, e.Err)
 		}
 		return fmt.Sprintf("rows of %s fall outside the new partition's bound; its CHECK %s stays NOT VALID and refuses new rows outside the bound; fix or move those rows, then rerun: %v",

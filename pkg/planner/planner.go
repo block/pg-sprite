@@ -369,6 +369,21 @@ const (
 	// attach finished on it; running the same statement again resumes from
 	// it.
 	ExecutionOnlineCreatePartition Execution = "online-create-partition"
+	// ExecutionPartitionedRetype: the one step is an ALTER TABLE whose every
+	// subcommand is an ALTER COLUMN TYPE on a partitioned table, retyping
+	// columns a plain or unique partitioned index reads, and it runs as the
+	// online partitioned retype, not as the statement: a copy of each
+	// partition's index is built concurrently while writes continue, then
+	// one brief transaction that builds no index retypes the columns and
+	// attaches the copies in place of the partitioned indexes, under their
+	// names. The statement must not be run as written, which would rebuild
+	// every partition's index under ACCESS EXCLUSIVE on the whole tree. A
+	// run that stops before its swap commits leaves the column and the
+	// indexes as they were, and the copies it built; running the same
+	// statement again reuses them. A swap whose COMMIT or table lock was
+	// lost has an unknown outcome, which the caller establishes from the
+	// catalog before running the statement again.
+	ExecutionPartitionedRetype Execution = "partitioned-retype"
 )
 
 // Executions returns the closed set of Execution values. It is part of the
@@ -376,7 +391,7 @@ const (
 // format_version bump, and a consumer that meets an unrecognized value must
 // treat the sequence as unknown and refuse to run it.
 func Executions() []Execution {
-	return []Execution{ExecutionAutocommit, ExecutionPartitionedIndexBuild, ExecutionBlockingIndexDrop, ExecutionPartitionedKeyBuild, ExecutionPartitionedForeignKeyBuild, ExecutionOnlineAttach, ExecutionOnlineCreatePartition, ExecutionUnfinishedPartitionedIndexDrop}
+	return []Execution{ExecutionAutocommit, ExecutionPartitionedIndexBuild, ExecutionBlockingIndexDrop, ExecutionPartitionedKeyBuild, ExecutionPartitionedForeignKeyBuild, ExecutionOnlineAttach, ExecutionOnlineCreatePartition, ExecutionUnfinishedPartitionedIndexDrop, ExecutionPartitionedRetype}
 }
 
 // Decision is the classification of one operation.

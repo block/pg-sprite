@@ -2,6 +2,7 @@ package executor
 
 import (
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -106,10 +107,13 @@ func TestAttachPartitionOnlineProvesANumericKeyWithATypmod(t *testing.T) {
 	})
 }
 
-// A key that names an operator class is refused rather than proven: the flow
-// does not prove a key whose printed form names a collation or an operator
-// class, so the run refuses it before it adds anything.
-func TestAttachPartitionOnlineRefusesAKeyWithANonDefaultOperatorClass(t *testing.T) {
+// A key that names the text_pattern_ops operator class partitions by its
+// operators (~>=~, ~<~), which compare byte by byte; the proofs use those
+// operators too, so the attach scans neither table. Byte by byte 'B' sorts
+// before 'a', so the DEFAULT partition's 'B' lies outside the new range
+// and its exclusion holds, where a linguistic comparison would put it
+// inside.
+func TestAttachPartitionOnlineProvesAKeyWithANonDefaultOperatorClass(t *testing.T) {
 	withAttachProofServer(t, func(t *testing.T, newFixture func(t *testing.T) attachProofFixture) {
 		f := newFixture(t)
 		f.exec(t, `
@@ -118,16 +122,96 @@ func TestAttachPartitionOnlineRefusesAKeyWithANonDefaultOperatorClass(t *testing
 				path text
 			) PARTITION BY RANGE (path text_pattern_ops);
 			CREATE TABLE %[1]s.paths_default PARTITION OF %[1]s.paths DEFAULT;
-			INSERT INTO %[1]s.paths VALUES (1, 'zz');
+			INSERT INTO %[1]s.paths VALUES (1, 'zz'), (3, 'B');
 			CREATE TABLE %[1]s.paths_a (
 				id bigint,
 				path text
 			);
 			INSERT INTO %[1]s.paths_a VALUES (2, 'apple')`)
 
-		f.requireRefusedAsUnprovable(t, "paths", "paths_a", "paths_default", `ALTER TABLE %[1]s.paths
+		f.requireAttachesWithoutAScan(t, "paths", "paths_a", "paths_default", `ALTER TABLE %[1]s.paths
 			ATTACH PARTITION paths_a
-			FOR VALUES FROM ('a') TO ('b')`)
+			FOR VALUES FROM ('a') TO ('b')`,
+			"FOR VALUES FROM ('a') TO ('b')")
+	})
+}
+
+// A range key that names COLLATE "C" on a column of the database's own
+// collation partitions under "C". The proofs compare under "C" too: 'B'
+// sorts before 'a' in "C", so the DEFAULT partition's 'B' lies outside the
+// new range and its exclusion holds, and the server takes both proofs.
+func TestAttachPartitionOnlineProvesARangeKeyWithAnExplicitCollation(t *testing.T) {
+	withAttachProofServer(t, func(t *testing.T, newFixture func(t *testing.T) attachProofFixture) {
+		f := newFixture(t)
+		f.exec(t, `
+			CREATE TABLE %[1]s.words (
+				id bigint,
+				word text
+			) PARTITION BY RANGE (word COLLATE "C");
+			CREATE TABLE %[1]s.words_default PARTITION OF %[1]s.words DEFAULT;
+			INSERT INTO %[1]s.words VALUES (1, 'B'), (2, 'zebra');
+			CREATE TABLE %[1]s.words_a_to_m (
+				id bigint,
+				word text
+			);
+			INSERT INTO %[1]s.words_a_to_m VALUES (3, 'apple'), (4, 'lemon')`)
+
+		f.requireAttachesWithoutAScan(t, "words", "words_a_to_m", "words_default", `ALTER TABLE %[1]s.words
+			ATTACH PARTITION words_a_to_m
+			FOR VALUES FROM ('a') TO ('m')`,
+			"FOR VALUES FROM ('a') TO ('m')")
+	})
+}
+
+// A list key that names COLLATE "C" partitions under it, and the proofs
+// compare under it too, for a short list and for one past the 100 values
+// the server proves one by one, which it matches as a whole array instead.
+func TestAttachPartitionOnlineProvesAListKeyWithAnExplicitCollation(t *testing.T) {
+	withAttachProofServer(t, func(t *testing.T, newFixture func(t *testing.T) attachProofFixture) {
+		t.Run("two values", func(t *testing.T) {
+			f := newFixture(t)
+			f.exec(t, `
+				CREATE TABLE %[1]s.tags (
+					id bigint,
+					name text
+				) PARTITION BY LIST (name COLLATE "C");
+				CREATE TABLE %[1]s.tags_default PARTITION OF %[1]s.tags DEFAULT;
+				INSERT INTO %[1]s.tags VALUES (1, 'other');
+				CREATE TABLE %[1]s.tags_ab (
+					id bigint,
+					name text
+				);
+				INSERT INTO %[1]s.tags_ab VALUES (2, 'a'), (3, 'b')`)
+
+			f.requireAttachesWithoutAScan(t, "tags", "tags_ab", "tags_default", `ALTER TABLE %[1]s.tags
+				ATTACH PARTITION tags_ab
+				FOR VALUES IN ('a', 'b')`,
+				"FOR VALUES IN ('a', 'b')")
+		})
+		t.Run("101 values", func(t *testing.T) {
+			f := newFixture(t)
+			values := make([]string, 0, 101)
+			for i := range 101 {
+				values = append(values, fmt.Sprintf("'customer_%d'", i))
+			}
+			f.exec(t, `
+				CREATE TABLE %[1]s.accounts (
+					id bigint,
+					owner text
+				) PARTITION BY LIST (owner COLLATE "C");
+				CREATE TABLE %[1]s.accounts_default PARTITION OF %[1]s.accounts DEFAULT;
+				INSERT INTO %[1]s.accounts VALUES (1, 'nobody');
+				CREATE TABLE %[1]s.accounts_named (
+					id bigint,
+					owner text
+				);
+				INSERT INTO %[1]s.accounts_named VALUES (2, 'customer_7')`)
+
+			f.requireAttachesWithoutAScan(t, "accounts", "accounts_named", "accounts_default", `ALTER TABLE %[1]s.accounts
+				ATTACH PARTITION accounts_named
+				FOR VALUES IN (`+strings.Join(values, ", ")+`)`,
+				"FOR VALUES IN ("+strings.Join(values, ", ")+")")
+		})
 	})
 }
 

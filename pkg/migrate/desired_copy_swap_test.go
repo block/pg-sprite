@@ -76,7 +76,7 @@ func TestAdmitPlanCopySwapPreflightReadsNothingTheRunDoesNotRead(t *testing.T) {
 		report := plan.Report{Schema: "billing", Table: "orders", Statements: []plan.Statement{
 			{SQL: "ALTER TABLE billing.orders ADD COLUMN note text", Backend: router.BackendNative},
 		}}
-		refused, admitted, err := AdmitPlanCopySwapPreflight(t.Context(), nil, report, Options{})
+		refused, admitted, err := AdmitPlanCopySwapPreflight(t.Context(), nil, report, StoppedRun{}, Options{})
 		require.NoError(t, err)
 		assert.True(t, admitted)
 		assert.Zero(t, refused)
@@ -87,7 +87,7 @@ func TestAdmitPlanCopySwapPreflightReadsNothingTheRunDoesNotRead(t *testing.T) {
 			{SQL: "ALTER TABLE billing.orders ADD COLUMN note text", Backend: router.BackendNative},
 			{SQL: "ALTER TABLE billing.orders ALTER COLUMN id TYPE bigint", Backend: router.BackendCopyAndSwap},
 		}}
-		dryRun, admitted, err := AdmitPlanCopySwapPreflight(t.Context(), nil, report, Options{})
+		dryRun, admitted, err := AdmitPlanCopySwapPreflight(t.Context(), nil, report, StoppedRun{}, Options{})
 		require.NoError(t, err)
 		assert.False(t, admitted)
 		run, _, err := admitCopySwap(t.Context(), nil, report, Options{})
