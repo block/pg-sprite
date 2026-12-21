@@ -190,7 +190,6 @@ func TestRunReviewedRowSecurityRunsOnlyTheReviewedChange(t *testing.T) {
 	target := pgx.Identifier{f.schema, "orders"}.Sanitize()
 	enable := []string{
 		"ALTER TABLE " + target + " ENABLE ROW LEVEL SECURITY",
-		"ALTER TABLE " + target + " NO FORCE ROW LEVEL SECURITY",
 	}
 	policy := `CREATE POLICY "readers" ON ` + target + `
     AS PERMISSIVE FOR SELECT TO PUBLIC
@@ -232,12 +231,12 @@ func TestRunRowSecurityAddsThePolicyOnAPoolOfOneConnection(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, verdict.OutcomeExecuted, v.Outcome, "%s: %s", v.Reason, v.Detail)
 	assert.Equal(t, f.schema+".orders", v.Table)
-	// The executor renders the whole row security from the desired
-	// catalog: the setting, its FORCE counterpart, and each policy in full.
+	// The executor renders, from the desired catalog, only what differs
+	// from the live table: the setting that changes and the new policy in
+	// full. FORCE is already off, so it is left alone.
 	target := pgx.Identifier{f.schema, "orders"}.Sanitize()
 	assert.Equal(t, []string{
 		"ALTER TABLE " + target + " ENABLE ROW LEVEL SECURITY",
-		"ALTER TABLE " + target + " NO FORCE ROW LEVEL SECURITY",
 		`CREATE POLICY "readers" ON ` + target + `
     AS PERMISSIVE FOR SELECT TO PUBLIC
     USING (true)`,

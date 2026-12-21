@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -87,6 +88,11 @@ func (c *DiffCmd) diffFile(ctx context.Context, out io.Writer, pools *runPool, f
 			return fmt.Errorf("--extension-schema: %w", err)
 		}
 		rowSecurity = rowSecurity.WithForeignKeySchemas(c.ForeignKeySchema...)
+		if c.RefuseForeignKeys {
+			if v, refused := migrate.RowSecurityForeignKeyVerdict(rowSecurity); refused {
+				return c.writeVerdictRefusal(out, v, errors.New(v.Detail))
+			}
+		}
 		return c.runRowSecurityDiff(ctx, out, pools, rowSecurity, migrate.DefaultOptions().Budget.Brief)
 	}
 	ds, ok := file.Schema()
@@ -103,7 +109,13 @@ func (c *DiffCmd) diffFile(ctx context.Context, out io.Writer, pools *runPool, f
 		return err
 	}
 
-	report, err := diffplan.Plan(ctx, pool, diffplan.Request{Schema: c.Schema, Desired: ds, ForeignKeySchemas: c.ForeignKeySchema})
+	report, err := diffplan.Plan(ctx, pool, diffplan.Request{
+		Schema:               c.Schema,
+		Desired:              ds,
+		ForeignKeySchemas:    c.ForeignKeySchema,
+		RefuseForeignKeys:    c.RefuseForeignKeys,
+		AssumeTablesHoldRows: c.AssumeTablesHoldRows,
+	})
 	if err != nil {
 		return desiredFileRefusal(out, c.palette(out), c.JSON, c.SQL, err, ds.Statements()[0].SQL())
 	}
@@ -314,7 +326,7 @@ func writePlanText(out io.Writer, report plan.Report) error {
 // advisory is never a statement to run.
 func writeAdvisoryText(out io.Writer, advisories []schemadiff.Advisory) error {
 	for _, a := range advisories {
-		if _, err := fmt.Fprintln(out, sqlDiagnosticComment(fmt.Sprintf("%s: %s %s", a.Kind, a.Subject(), a.Kind.Description()))); err != nil {
+		if _, err := fmt.Fprintln(out, sqlDiagnosticComment(fmt.Sprintf("%s: %s %s", a.Kind, a.Subject(), a.Description()))); err != nil {
 			return fmt.Errorf("write plan: %w", err)
 		}
 	}

@@ -59,7 +59,8 @@ const (
 	// CodeUnsupportedAcceptedBlocking identifies a statement outside this narrow path.
 	CodeUnsupportedAcceptedBlocking Code = "unsupported-accepted-blocking"
 	// CodeCancelledByCaller: the build's statement was cancelled because
-	// the caller's own context ended while it ran.
+	// the caller's own context ended while it ran, or the caller's context
+	// ended while the step waited for its lock, so nothing was submitted.
 	CodeCancelledByCaller Code = "cancelled-by-caller"
 	// CodeCancelledExternally: the build's statement was cancelled from
 	// outside the executor — not by its caller, not by its budget.
@@ -281,6 +282,21 @@ const (
 	// ATTACH would scan or build; nothing was attached, and a rerun gives
 	// them what is missing.
 	CodeAttachPartitionNotReady Code = "attach-partition-not-ready"
+	// CodePartitionedRetypeIndexShape: a partitioned index the online retype
+	// of a partitioned table's column would carry across is invalid, backs a
+	// constraint, or has an index in its tree with a role or setting the
+	// replacement would not carry. The column and the indexes are unchanged.
+	// The refusal normally comes before any copy is built; when such a
+	// setting appears while the copies build, the swap refuses with it and
+	// the copies stay.
+	CodePartitionedRetypeIndexShape Code = "partitioned-retype-index-shape"
+	// CodePartitionedRetypeTreeChanged: the partition tree, or the
+	// partitioned indexes that read the retyped columns, changed between the
+	// copies' builds and the swap; the column and the indexes are unchanged,
+	// the copies stay, and a rerun copies what changed. Or, at the start, no
+	// partitioned index reads the retyped columns any more, and nothing was
+	// built: the caller plans the statement again.
+	CodePartitionedRetypeTreeChanged Code = "partitioned-retype-tree-changed"
 	// CodeEmptySequence: the sequence had no steps to run.
 	CodeEmptySequence Code = "empty-sequence"
 	// CodeUnsupportedSequenceStep: a step is not a shape the sequence
@@ -405,6 +421,21 @@ const (
 	// CodeQuarantineSchemaExists: the schema a reviewed table drop was to
 	// move the table into already exists; nothing was moved.
 	CodeQuarantineSchemaExists Code = "quarantine-schema-exists"
+	// CodeQuarantineRestoreNameTaken: a name a quarantined table needs back
+	// in its schema, its own or that of one of its indexes, owned
+	// sequences, row type, or statistics objects, is taken there; nothing
+	// was moved.
+	CodeQuarantineRestoreNameTaken Code = "quarantine-restore-name-taken"
+	// CodeQuarantineRestoreForeignKeyNotValid: a quarantined table was
+	// restored, but the validation of a foreign key it got back failed,
+	// on a row whose referenced row was deleted meanwhile or on its
+	// budget; the table stays restored and the key NOT VALID. Correct the
+	// rows, then validate the key.
+	CodeQuarantineRestoreForeignKeyNotValid Code = "quarantine-restore-foreign-key-not-valid"
+	// CodeQuarantineNotEmpty: the quarantine schema a purge drops holds an
+	// object beside the quarantined table and what goes with it; nothing
+	// was dropped.
+	CodeQuarantineNotEmpty Code = "quarantine-not-empty"
 	// CodeValidatedConstraintDrift: the constraint a planned VALIDATE
 	// CONSTRAINT validates was dropped or replaced after planning, read
 	// again under the table's lock; nothing was validated. Re-plan against
@@ -492,6 +523,14 @@ const (
 	// CodeInvariantViolation: a breach of the invariant registry; never a
 	// retry candidate.
 	CodeInvariantViolation Code = "invariant-violation"
+	// CodeLockWaitFailed: the wait outside the lock queue before a step
+	// ended on its own error, such as a failed read of pg_locks, before the
+	// step requested its lock: the attempt it guarded did not run, so
+	// nothing of that step is left. Earlier steps of the same operation may
+	// have committed, which the operation's result names. Investigate the
+	// cause and run the step again.
+	// A wait the caller's context ended is CodeCancelledByCaller instead.
+	CodeLockWaitFailed Code = "lock-wait-failed"
 	// CodeExecutionFailed: the fallback for a failure outside the typed
 	// set — a server error surfaced as-is, a connection failure, a
 	// context cancellation. Consumers treat it as an operational error to
@@ -518,6 +557,7 @@ func Codes() []Code {
 		CodeUnsupportedAcceptedBlocking,
 		CodeCancelledByCaller,
 		CodeCancelledExternally,
+		CodeLockWaitFailed,
 		CodeInvalidIndexOwnLeftover,
 		CodeInvalidIndexBuildInFlight,
 		CodeInvalidIndexAbandoned,
@@ -567,6 +607,8 @@ func Codes() []Code {
 		CodeAttachPartitionUnderAnotherBound,
 		CodeAttachPartitionParentChanged,
 		CodeAttachPartitionNotReady,
+		CodePartitionedRetypeIndexShape,
+		CodePartitionedRetypeTreeChanged,
 		CodeEmptySequence,
 		CodeUnsupportedSequenceStep,
 		CodeUnsupportedPartitionedParent,
@@ -593,6 +635,9 @@ func Codes() []Code {
 		CodeDroppedTableHasParent,
 		CodeDroppedTableHasDependents,
 		CodeQuarantineSchemaExists,
+		CodeQuarantineRestoreNameTaken,
+		CodeQuarantineRestoreForeignKeyNotValid,
+		CodeQuarantineNotEmpty,
 		CodeDroppedColumnPartitionKey,
 		CodeDroppedColumnPartitionDependent,
 		CodeValidatedConstraintDrift,
@@ -662,6 +707,7 @@ func (c Code) Permanent() bool {
 		CodeAttachPartitionColumnRowType,
 		CodeAttachPartitionIndexUnsupported,
 		CodeAttachPartitionUnderAnotherBound,
+		CodePartitionedRetypeIndexShape,
 		CodeEmptySequence,
 		CodeUnsupportedSequenceStep,
 		CodeUnsupportedPartitionedParent,
@@ -686,6 +732,9 @@ func (c Code) Permanent() bool {
 		CodeDroppedTableHasParent,
 		CodeDroppedTableHasDependents,
 		CodeQuarantineSchemaExists,
+		CodeQuarantineRestoreNameTaken,
+		CodeQuarantineRestoreForeignKeyNotValid,
+		CodeQuarantineNotEmpty,
 		CodeDroppedColumnPartitionKey,
 		CodeDroppedColumnPartitionDependent,
 		CodeValidatedConstraintDrift,
@@ -732,6 +781,12 @@ func OutcomeCode(err error) Code {
 		}
 		return OutcomeCode(stepErr.Err)
 	}
+	// A restored table's foreign key left NOT VALID carries the row fault
+	// or budget that stopped its validation; the code names the state the
+	// restore left, a table back in place with a key to validate.
+	if _, ok := errors.AsType[*RestoredForeignKeyNotValidatedError](err); ok {
+		return CodeQuarantineRestoreForeignKeyNotValid
+	}
 	// A partitioned build stopped by its caller or from outside carries the
 	// interrupted step's error, often a leaf's *InvalidIndexError that a
 	// rerun recovers; the stop is what the code names.
@@ -746,6 +801,9 @@ func OutcomeCode(err error) Code {
 	}
 	if holderErr, ok := errors.AsType[*LingeringHolderError](err); ok {
 		return holderErr.Code()
+	}
+	if waitErr, ok := errors.AsType[*LockWaitError](err); ok {
+		return waitErr.Code()
 	}
 	if _, ok := errors.AsType[*RowSecurityOutcomeUnknownError](err); ok {
 		return CodeRowSecurityOutcomeUnknown
@@ -895,6 +953,10 @@ func sentinelCode(err error) Code {
 		return CodeAttachPartitionParentChanged
 	case attachNotReady(err):
 		return CodeAttachPartitionNotReady
+	case errors.Is(err, errRetypeIndexShape):
+		return CodePartitionedRetypeIndexShape
+	case errors.Is(err, errRetypeTreeChanged):
+		return CodePartitionedRetypeTreeChanged
 	case errors.Is(err, ErrEmptySequence):
 		return CodeEmptySequence
 	case errors.Is(err, ErrUnsupportedSequenceStep):
@@ -947,6 +1009,10 @@ func sentinelCode(err error) Code {
 		return CodeDroppedTableHasDependents
 	case errors.Is(err, ErrQuarantineSchemaExists):
 		return CodeQuarantineSchemaExists
+	case errors.Is(err, ErrRestoreNameTaken):
+		return CodeQuarantineRestoreNameTaken
+	case errors.Is(err, ErrQuarantineNotEmpty):
+		return CodeQuarantineNotEmpty
 	case errors.Is(err, ErrDroppedColumnPartitionKey):
 		return CodeDroppedColumnPartitionKey
 	case errors.Is(err, ErrDroppedColumnPartitionDependent):

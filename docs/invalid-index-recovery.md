@@ -337,6 +337,17 @@ invalid index, and a unique build first removes its `ON ONLY` indexes that no pa
 index is attached to. One it kept or could not remove is named in the error with the plain
 `DROP INDEX` that finishes the rollback above
 ([a stopped unique build](partitioned-index-build-design.md#a-stopped-unique-build)).
+A build whose table lock was lost (`invariant-violation`, matching `dbconn.ErrTableLockLost`)
+drops nothing at all, a unique build's data-fault unwind included; its error, a
+`*PartitionedIndexLockLostError`, lists in `Leftovers` each invalid index the build left,
+its unattached `ON ONLY` indexes and the failed partition build's own, with the exact
+`DROP INDEX` (or `DROP INDEX CONCURRENTLY` for a partition's index) in `Drop`. The
+`--json` verdict carries the same list in `partitioned_index_lock_lost.remaining`, each
+entry with `index`, `table`, `drop`, and `partitioned: true` for an `ON ONLY` index. A
+`DROP INDEX` on an `ON ONLY` index also drops the partition indexes attached under it, so
+backing out discards the partitions already built, and a rerun keeps them. Find what
+ended the lock session first, then finish the build by rerunning it or back out with those
+statements.
 
 Rolling back leaves two kinds of partition index behind, since neither is attached to the
 parent's: a partition index the killed build had built under its derived name but not yet
