@@ -44,6 +44,13 @@ type storedDefault struct {
 //     timestamps takes. Every other STABLE built-in, such as table_to_xml,
 //     current_setting, or a statistics reader, can read data.
 //
+// A cast through text, such as (now()::text)::regclass, calls the target
+// type's input function, which appears nowhere in the default either. For a
+// built-in type, the input functions that are not IMMUTABLE, such as
+// regclassin, read only the system catalogs, which the engine's role can
+// read anyway, so evaluating them reads no data. The input function of any
+// other type is not built-in, and the column's own type is counted below.
+//
 // Built-ins that compare or hash values of any type, such as array or row
 // equality, call the equality or hash function of the element's default
 // operator class, which appears nowhere in the default itself. Those are
@@ -53,8 +60,10 @@ type storedDefault struct {
 //
 // When the column has a default of its own, $3, the column's type counts
 // as one the default uses: evaluating the default converts it to that
-// type, and for an array, row, or range of a domain, converting a literal
-// runs the domain's checks. The stored copy spells every string literal as
+// type. Converting a literal to a type defined outside the built-in
+// catalog, such as an extension's citext, runs that type's input function,
+// and for an array, row, or range of a domain it runs the domain's checks.
+// The stored copy spells every string literal as
 // NULL, so a default that is a bare literal leaves no stored default to
 // read the type from.
 //

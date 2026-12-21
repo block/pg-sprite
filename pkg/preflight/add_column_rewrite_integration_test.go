@@ -406,6 +406,23 @@ func TestAddColumnRewritesNeverEvaluatesADomainDefaultTheColumnReplaces(t *testi
 // itself never names. Once a user defines a default btree or hash operator
 // class for an enum or a built-in type, the probe evaluates no default, even
 // one it proves in place without it.
+// A default on a column of an extension's type, such as citext, converts the
+// default to that type through the extension's input function, code the
+// built-in catalog does not hold, so planning never evaluates it. A column of
+// that type with no default of its own evaluates nothing and is still proven
+// to run in place.
+func TestAddColumnRewritesNeverEvaluatesADefaultOfAnExtensionType(t *testing.T) {
+	f := newRewriteFixture(t)
+	f.exec(t, `CREATE EXTENSION citext SCHEMA %[1]s`)
+
+	proofs := f.prove(t, `ALTER TABLE %[1]s.t ADD COLUMN email %[1]s.citext NOT NULL DEFAULT '', ADD COLUMN alias %[1]s.citext`)
+
+	assert.Equal(t, map[string]statement.AddColumnProof{
+		"email": statement.AddColumnDefaultNotProbed,
+		"alias": statement.AddColumnInPlaceRunsUserCode,
+	}, proofs)
+}
+
 func TestAddColumnRewritesEvaluatesNoDefaultUnderAUserDefaultOperatorClass(t *testing.T) {
 	f := newRewriteFixture(t)
 	statementSQL := `ALTER TABLE %[1]s.t ADD COLUMN same boolean DEFAULT ARRAY['free'::%[1]s.tier] = ARRAY['paid'::%[1]s.tier]`

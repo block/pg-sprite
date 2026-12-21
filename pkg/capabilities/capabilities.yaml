@@ -25,7 +25,7 @@ rows:
     reason_notes: "Table rewrite; routes to copy-and-swap, which does not carry a volatile default yet (the shadow fill would have to evaluate the default per row and the stream would have to agree). An identity or `serial` column is further refused at the shadow build itself with `shadow-statement-new-sequence`, as a sequence the swap cannot carry to the live table — the engine's guard for library callers that reach the build without this route check — see [limitations.md](limitations.md)"
   - id: add-column-with-a-default-that-can-read-data
     area: "column_changes"
-    operation: "`ADD COLUMN` with a default that calls a user function, or a `STABLE` built-in other than date and time arithmetic (`current_setting()`, `table_to_xml()`, …), or a constant default through a user domain"
+    operation: "`ADD COLUMN` with a default that calls a user function, or a `STABLE` built-in other than date and time arithmetic (`current_setting()`, `table_to_xml()`, …), or a constant default through a user domain or an extension type such as `citext`"
     tier: "t2"
     status_mark: "🟡"
     engine_path: "copy_and_swap"

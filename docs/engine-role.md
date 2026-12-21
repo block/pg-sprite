@@ -53,7 +53,7 @@ function of any string literal in it, which for an array of a domain would run t
 checks. It adds the column as
 written, which evaluates the default and its domain's checks once as the real `ALTER TABLE`
 would, only when the default calls nothing able to read data: nothing user-defined other than an
-enum, and no `STABLE` built-in other than date and time arithmetic such as `now()`. A user-defined
+enum, no type an extension defines (converting to one runs the extension's input function), and no `STABLE` built-in other than date and time arithmetic such as `now()`. A user-defined
 default btree or hash operator class for an enum or a built-in type, whose functions array and
 row comparisons call without naming them, keeps the probe from evaluating any default. A default
 that calls something else, such as a user function or a function that reads a table, is never
