@@ -378,9 +378,11 @@ const (
 	// attaches the copies in place of the partitioned indexes, under their
 	// names. The statement must not be run as written, which would rebuild
 	// every partition's index under ACCESS EXCLUSIVE on the whole tree. A
-	// failed or interrupted run leaves the column and the indexes as they
-	// were, and the copies it built; running the same statement again
-	// reuses them.
+	// run that stops before its swap commits leaves the column and the
+	// indexes as they were, and the copies it built; running the same
+	// statement again reuses them. A swap whose COMMIT or table lock was
+	// lost has an unknown outcome, which the caller establishes from the
+	// catalog before running the statement again.
 	ExecutionPartitionedRetype Execution = "partitioned-retype"
 )
 
