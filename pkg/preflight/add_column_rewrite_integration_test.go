@@ -401,11 +401,6 @@ func TestAddColumnRewritesNeverEvaluatesADomainDefaultTheColumnReplaces(t *testi
 	}, proofs)
 }
 
-// Array and row comparisons, and hashes, call the equality or hash
-// function of the element type's default operator class, which the default
-// itself never names. Once a user defines a default btree or hash operator
-// class for an enum or a built-in type, the probe evaluates no default, even
-// one it proves in place without it.
 // A default on a column of an extension's type, such as citext, converts the
 // default to that type through the extension's input function, code the
 // built-in catalog does not hold, so planning never evaluates it. A column of
@@ -423,6 +418,11 @@ func TestAddColumnRewritesNeverEvaluatesADefaultOfAnExtensionType(t *testing.T) 
 	}, proofs)
 }
 
+// Array and row comparisons, and hashes, call the equality or hash
+// function of the element type's default operator class, which the default
+// itself never names. Once a user defines a default btree or hash operator
+// class for an enum or a built-in type, the probe evaluates no default, even
+// one it proves in place without it.
 func TestAddColumnRewritesEvaluatesNoDefaultUnderAUserDefaultOperatorClass(t *testing.T) {
 	f := newRewriteFixture(t)
 	statementSQL := `ALTER TABLE %[1]s.t ADD COLUMN same boolean DEFAULT ARRAY['free'::%[1]s.tier] = ARRAY['paid'::%[1]s.tier]`
