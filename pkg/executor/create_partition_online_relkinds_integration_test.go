@@ -308,6 +308,64 @@ func TestCreatePartitionOnlineRefusesTheNamesKindBeforeTheDefaultWindow(t *testi
 	})
 }
 
+// The name is free when the run reads it before the parent's checks, and a
+// relation the create never takes appears under it before the create step,
+// which reads the name again in the transaction that would create the
+// table. The create step refuses it as the first read would have, with
+// attach-partition-table, before it records a step or creates anything:
+// the relation keeps its kind and the parent gains no partition.
+func TestCreatePartitionOnlineRefusesARelationThatTakesTheNameAfterTheParentWasChecked(t *testing.T) {
+	cases := []struct {
+		name    string
+		relkind string
+		// takeName runs between the two reads, with %[1]s standing for the
+		// fixture's schema.
+		takeName string
+	}{
+		{
+			name:    "partitioned table",
+			relkind: "p",
+			takeName: `CREATE TABLE %[1]s.events_2027 (
+				id bigint,
+				day date
+			) PARTITION BY RANGE (day)`,
+		},
+		{
+			name:    "view",
+			relkind: "v",
+			takeName: `CREATE VIEW %[1]s.events_2027 AS
+				SELECT id, day
+				  FROM %[1]s.events`,
+		},
+		{
+			name:     "index",
+			relkind:  "i",
+			takeName: `CREATE INDEX events_2027 ON %[1]s.accounts (id)`,
+		},
+	}
+	withAttachProofServer(t, func(t *testing.T, newFixture func(t *testing.T) attachProofFixture) {
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				f := newFixture(t)
+				f.exec(t, eventsCreateParent)
+				o := attachFlowOptions
+				o.AcceptDefaultWriteWindow = true
+				o.afterParentChecked = func() { f.exec(t, tc.takeName) }
+
+				rep, err := f.createOnlineWith(t, createEvents2027Online, o)
+				require.ErrorIs(t, err, ErrAttachPartitionTable)
+				assert.Equal(t, CodeAttachPartitionTable, OutcomeCode(err))
+				assert.Empty(t, rep.Steps, "refused at the create step, before it records a step")
+				assert.False(t, rep.Attached)
+
+				_, relkind := f.relationKind(t, "events_2027")
+				assert.Equal(t, tc.relkind, relkind)
+				assert.Equal(t, []string{"events_2026", "events_default"}, f.partitionsOf(t, "events"))
+			})
+		}
+	})
+}
+
 // A partitioned table that took the partition's name after the create step
 // read it, here dropped and created again with PARTITION BY between the two
 // reads, is refused when the attach resolves its tables, before any step
