@@ -92,7 +92,7 @@ func TestKeepalivePositionIsDeliveredOnlyBetweenTransactions(t *testing.T) {
 // the server is: only a keepalive moves ServerWALEnd, it is kept inside a
 // transaction where Delivered holds, and it never reads below Delivered.
 func TestServerWALEndIsNotMovedByAChange(t *testing.T) {
-	s := &Stream{delivered: 100, relation: keyOnlyRelation(7)}
+	s := &Stream{delivered: 100, relations: map[uint32]*relation{7: keyOnlyRelation(7)}}
 	assert.Equal(t, LSN(100), s.ServerWALEnd(), "Delivered until the server reports")
 
 	_, _, err := s.handleKeepalive(t.Context(), pglogrepl.PrimaryKeepaliveMessage{ServerWALEnd: 200})
@@ -120,7 +120,7 @@ func TestServerWALEndIsNotMovedByAChange(t *testing.T) {
 // may confirm while the change is unapplied; the change's own LSN is where
 // it was written and may lie anywhere against that position.
 func TestStreamStampsAChangeWithTheDeliveredPositionItArrivedWith(t *testing.T) {
-	s := &Stream{delivered: 180, relation: keyOnlyRelation(7)}
+	s := &Stream{delivered: 180, relations: map[uint32]*relation{7: keyOnlyRelation(7)}}
 	_, _, err := s.handleWALData(walData(160, beginMessage(190)))
 	require.NoError(t, err)
 
@@ -137,7 +137,7 @@ func TestStreamStampsAChangeWithTheDeliveredPositionItArrivedWith(t *testing.T) 
 // A change is stamped with the transaction its BEGIN announced, so a
 // consumer can ask a later snapshot whether that transaction is visible yet.
 func TestStreamStampsAChangeWithItsTransaction(t *testing.T) {
-	s := &Stream{delivered: 180, relation: keyOnlyRelation(7)}
+	s := &Stream{delivered: 180, relations: map[uint32]*relation{7: keyOnlyRelation(7)}}
 	_, _, err := s.handleWALData(walData(160, beginMessageOf(190, 4242)))
 	require.NoError(t, err)
 
@@ -151,7 +151,7 @@ func TestStreamStampsAChangeWithItsTransaction(t *testing.T) {
 // A row change the server sent outside BEGIN … COMMIT is refused rather
 // than yielded: no commit would ever deliver a position covering it.
 func TestStreamRefusesAChangeOutsideATransaction(t *testing.T) {
-	s := &Stream{delivered: 100, relation: keyOnlyRelation(7)}
+	s := &Stream{delivered: 100, relations: map[uint32]*relation{7: keyOnlyRelation(7)}}
 
 	d, yielded, err := s.handleWALData(walData(110, insertMessage(7, "101")))
 
@@ -163,7 +163,7 @@ func TestStreamRefusesAChangeOutsideATransaction(t *testing.T) {
 // A row change naming a relation other than the one the stream described
 // is refused rather than decoded against the target's columns (ST-3).
 func TestStreamRefusesAChangeToAnotherRelation(t *testing.T) {
-	s := &Stream{delivered: 100, relation: keyOnlyRelation(7)}
+	s := &Stream{delivered: 100, relations: map[uint32]*relation{7: keyOnlyRelation(7)}}
 	_, _, err := s.handleWALData(walData(105, beginMessage(140)))
 	require.NoError(t, err)
 
@@ -222,7 +222,7 @@ func TestStreamStopsOnAWarningFromTheServer(t *testing.T) {
 // follows the keepalive leaves ServerWALEnd where the keepalive put it,
 // even while that position is still above Delivered.
 func TestServerWALEndKeepsAKeepaliveAboveALaterChange(t *testing.T) {
-	s := &Stream{delivered: 100, relation: keyOnlyRelation(7)}
+	s := &Stream{delivered: 100, relations: map[uint32]*relation{7: keyOnlyRelation(7)}}
 	_, _, err := s.handleWALData(walData(160, beginMessage(240)))
 	require.NoError(t, err)
 	_, _, err = s.handleKeepalive(t.Context(), pglogrepl.PrimaryKeepaliveMessage{ServerWALEnd: 230})

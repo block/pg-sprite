@@ -24,6 +24,9 @@ type relation struct {
 	replicaIdentity uint8
 	columns         []pglogrepl.RelationMessageColumn
 	keyIndex        int
+	// partition is the leaf partition's name for a partition tree's
+	// stream, and empty for a plain table's.
+	partition string
 }
 
 // relationTarget is what a relation message is checked against: the names
