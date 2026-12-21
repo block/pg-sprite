@@ -177,7 +177,7 @@ func TestExecuteQuarantineTableMovesTheTablesExtendedStatistics(t *testing.T) {
 	var statSchema string
 	require.NoError(t, pool.QueryRow(t.Context(), `
 		SELECT n.nspname FROM pg_statistic_ext s JOIN pg_namespace n ON n.oid = s.stxnamespace
-		WHERE s.stxname = 't_ab'`).Scan(&statSchema))
+		WHERE s.stxname = 't_ab' AND s.stxrelid = $1::regclass`, quarantine+".t").Scan(&statSchema))
 	assert.Equal(t, quarantine, statSchema)
 	_, err = pool.Exec(t.Context(), create)
 	require.NoError(t, err, "the table and its statistics can be made again under the same names")

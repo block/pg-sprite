@@ -9,6 +9,8 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/block/pg-sprite/pkg/schemadiff"
 )
 
 // ErrQuarantineNotEmpty means the quarantine schema a purge drops holds an
@@ -29,8 +31,11 @@ var ErrQuarantineNotEmpty = errors.New("the quarantine schema holds more than th
 // the table's ACCESS EXCLUSIVE lock and reads what the quarantine schema
 // holds: the table, the sequences it owns, and its extended statistics
 // objects are the quarantine's, as are its indexes, its TOAST table, and
-// its row type, which the server keeps beside it. Any other object in the
-// schema refuses the purge with ErrQuarantineNotEmpty, naming it. It then
+// its row type, which the server keeps beside it. A table that has become a
+// partition or an inheritance child of another table since the quarantine
+// refuses the purge with ErrDroppedTableHasParent, as it refuses a reviewed
+// table drop, since its rows are that table's rows too. Any other object in
+// the schema refuses the purge with ErrQuarantineNotEmpty, naming it. It then
 // runs DROP TABLE and DROP SCHEMA, both without CASCADE, so the server
 // refuses rather than remove anything else: a view in another schema that
 // reads the table, another table's foreign key to it, or any other object
@@ -55,7 +60,7 @@ func ExecutePurgeQuarantine(ctx context.Context, pool *pgxpool.Pool, schema, tab
 	}
 	return executeWithLockRetry(ctx, retry, func(ctx context.Context) error {
 		return exclusiveTableAttempt(ctx, pool, quarantine, table, b, tableDropped, func(ctx context.Context, tx pgx.Tx, target string) error {
-			return purge(ctx, tx, target, quarantine, b)
+			return purge(ctx, tx, target, quarantine, table, b)
 		})
 	}, sleepContext)
 }
@@ -63,9 +68,15 @@ func ExecutePurgeQuarantine(ctx context.Context, pool *pgxpool.Pool, schema, tab
 // purge refuses a quarantine schema that holds anything beyond the table
 // target, then drops target and the schema, without CASCADE, under the
 // lock the caller holds on target.
-func purge(ctx context.Context, tx pgx.Tx, target, quarantine string, b Budget) error {
-	// INV: RF-10 — the purge removes only what the quarantine moved: any
-	// other object in the schema refuses it before anything is dropped.
+func purge(ctx context.Context, tx pgx.Tx, target, quarantine, table string, b Budget) error {
+	// INV: RF-10 — the purge removes only what the quarantine moved: a
+	// table that is now a partition or an inheritance child of another
+	// table, whose rows a plain DROP TABLE would take out of that table,
+	// and any other object in the schema refuse it before anything is
+	// dropped.
+	if err := refusePurgedTableWithParent(ctx, tx, quarantine, table, target, b); err != nil {
+		return err
+	}
 	others, err := quarantineStrangers(ctx, tx, target, quarantine, b)
 	if err != nil {
 		return err
@@ -86,6 +97,23 @@ func purge(ctx context.Context, tx pgx.Tx, target, quarantine string, b Budget) 
 			return fmt.Errorf("DROP SCHEMA %s: %w; nothing was dropped: %w", dest, ErrQuarantineNotEmpty, err)
 		}
 		return dropTableError(err, b, tableDropped, "DROP SCHEMA "+dest)
+	}
+	return nil
+}
+
+// refusePurgedTableWithParent reads the quarantined table quarantine.table
+// under the lock the caller holds and refuses it when it has become a
+// partition or an inheritance child of another table since the quarantine,
+// as a reviewed table drop refuses one: the server drops such a table
+// without CASCADE, and its rows with it from the table above.
+func refusePurgedTableWithParent(ctx context.Context, tx pgx.Tx, quarantine, table, target string, b Budget) error {
+	m, err := schemadiff.IntrospectTx(ctx, tx, quarantine, table)
+	if err != nil {
+		return dropTableError(err, b, tableDropped, "read "+target+" before dropping it")
+	}
+	if hasParent(m) {
+		return fmt.Errorf("%w: %s; dropping it removes rows the table above it holds; %s",
+			ErrDroppedTableHasParent, target, tableDropped.nothing())
 	}
 	return nil
 }

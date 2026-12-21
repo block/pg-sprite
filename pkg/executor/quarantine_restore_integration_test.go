@@ -1,6 +1,7 @@
 package executor_test
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"testing"
@@ -144,6 +145,141 @@ func TestExecuteRestoreQuarantinedTableLeavesAKeyOverADeletedParentNotValid(t *t
 	assert.False(t, constraintValidated(t, pool, schema, "t", "t_parent_id_fkey"), "the key stays NOT VALID")
 	_, err = pool.Exec(t.Context(), fmt.Sprintf(`INSERT INTO %s.t VALUES (3)`, schema))
 	require.Error(t, err, "the NOT VALID key holds for new writes")
+}
+
+// A foreign key reviewed NOT VALID, over a row its parent does not have,
+// comes back NOT VALID: the restore adds it without checking the rows and
+// never validates it, so the orphan row restores with it.
+//
+//	CREATE TABLE parent (id int PRIMARY KEY);
+//	CREATE TABLE t (parent_id int);
+//	INSERT INTO t VALUES (99);
+//	ALTER TABLE t ADD CONSTRAINT t_fk FOREIGN KEY (parent_id) REFERENCES parent (id) NOT VALID;
+func TestExecuteRestoreQuarantinedTableKeepsAKeyReviewedNotValid(t *testing.T) {
+	pool, schema := newPool(t)
+	_, err := pool.Exec(t.Context(), fmt.Sprintf(`
+		CREATE TABLE %[1]s.parent (
+			id int PRIMARY KEY
+		);
+		CREATE TABLE %[1]s.t (
+			parent_id int
+		);
+		INSERT INTO %[1]s.t VALUES (99);
+		ALTER TABLE %[1]s.t
+			ADD CONSTRAINT t_fk FOREIGN KEY (parent_id) REFERENCES %[1]s.parent (id) NOT VALID`, schema))
+	require.NoError(t, err)
+	quarantine := schema + "_q1"
+	keys := quarantineForRestore(t, pool, schema, "t", quarantine)
+
+	require.NoError(t, restoreTable(t, pool, schema, "t", quarantine, keys))
+	assert.True(t, constraintExists(t, pool, schema, "t", "t_fk"), "the key is added back")
+	assert.False(t, constraintValidated(t, pool, schema, "t", "t_fk"), "a key reviewed NOT VALID stays NOT VALID")
+}
+
+// referencedTable reads the table the foreign key name on schema.table
+// references, schema-qualified.
+func referencedTable(t *testing.T, pool *pgxpool.Pool, schema, table, name string) string {
+	t.Helper()
+	var referenced string
+	require.NoError(t, pool.QueryRow(t.Context(), `
+		SELECT n.nspname || '.' || c.relname
+		FROM pg_constraint con
+		JOIN pg_class c ON c.oid = con.confrelid
+		JOIN pg_namespace n ON n.oid = c.relnamespace
+		WHERE con.conrelid = $1::regclass AND con.conname = $2`,
+		schema+"."+table, name).Scan(&referenced))
+	return referenced
+}
+
+// createPublicTable creates public.name with one row, id 7, and drops it at
+// cleanup; the name carries the test's schema so parallel tests never share
+// it.
+func createPublicTable(t *testing.T, pool *pgxpool.Pool, name string) {
+	t.Helper()
+	_, err := pool.Exec(t.Context(), fmt.Sprintf(`
+		CREATE TABLE public.%[1]s (
+			id int PRIMARY KEY
+		);
+		INSERT INTO public.%[1]s VALUES (7)`, name))
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_, err := pool.Exec(context.WithoutCancel(t.Context()), `DROP TABLE IF EXISTS public.`+name+` CASCADE`)
+		assert.NoError(t, err)
+	})
+}
+
+// A foreign key to a table in public is reviewed without the schema, as
+// the server prints a table it finds on the search_path the plan reads
+// under, the table's schema then public. A table of the same name made in
+// the table's own schema during retention comes first on that path; the
+// restore still adds the key to the public table it referenced, and
+// validates it there.
+//
+//	CREATE TABLE public.customers (id int PRIMARY KEY);
+//	CREATE TABLE orders (id int, customer_id int REFERENCES public.customers (id));
+//	-- quarantine orders, then:
+//	CREATE TABLE customers (id int PRIMARY KEY);
+func TestExecuteRestoreQuarantinedTableKeepsAKeyOnThePublicTableItReferenced(t *testing.T) {
+	pool, schema := newPool(t)
+	customers := "customers_" + schema
+	createPublicTable(t, pool, customers)
+	_, err := pool.Exec(t.Context(), fmt.Sprintf(`
+		CREATE TABLE %[1]s.orders (
+			id          int,
+			customer_id int REFERENCES public.%[2]s (id)
+		);
+		INSERT INTO %[1]s.orders VALUES (1, 7)`, schema, customers))
+	require.NoError(t, err)
+	quarantine := schema + "_q1"
+	keys := quarantineForRestore(t, pool, schema, "orders", quarantine)
+	require.Len(t, keys, 1)
+	assert.Equal(t, "public", keys[0].ReferencedSchema)
+	_, err = pool.Exec(t.Context(), fmt.Sprintf(`
+		CREATE TABLE %[1]s.%[2]s (
+			id int PRIMARY KEY
+		)`, schema, customers))
+	require.NoError(t, err)
+
+	require.NoError(t, restoreTable(t, pool, schema, "orders", quarantine, keys))
+	assert.Equal(t, "public."+customers, referencedTable(t, pool, schema, "orders", keys[0].Name))
+	assert.True(t, constraintValidated(t, pool, schema, "orders", keys[0].Name))
+}
+
+// A foreign key to a table in public that a table of the same name in the
+// table's own schema hid when the plan read it is reviewed with the
+// schema. That table is gone by the restore; the key still names the
+// public table, and its definition read back under the validation's lock
+// still matches the reviewed one, so it validates.
+//
+//	CREATE TABLE public.customers (id int PRIMARY KEY);
+//	CREATE TABLE customers (id int PRIMARY KEY);
+//	CREATE TABLE orders (id int, customer_id int REFERENCES public.customers (id));
+//	-- quarantine orders, then:
+//	DROP TABLE customers;
+func TestExecuteRestoreQuarantinedTableValidatesAKeyReviewedWithItsSchema(t *testing.T) {
+	pool, schema := newPool(t)
+	customers := "customers_" + schema
+	createPublicTable(t, pool, customers)
+	_, err := pool.Exec(t.Context(), fmt.Sprintf(`
+		CREATE TABLE %[1]s.%[2]s (
+			id int PRIMARY KEY
+		);
+		CREATE TABLE %[1]s.orders (
+			id          int,
+			customer_id int REFERENCES public.%[2]s (id)
+		);
+		INSERT INTO %[1]s.orders VALUES (1, 7)`, schema, customers))
+	require.NoError(t, err)
+	quarantine := schema + "_q1"
+	keys := quarantineForRestore(t, pool, schema, "orders", quarantine)
+	require.Len(t, keys, 1)
+	require.Contains(t, keys[0].Definition, "public."+customers, "the hidden table is reviewed with its schema")
+	_, err = pool.Exec(t.Context(), fmt.Sprintf(`DROP TABLE %s.%s`, schema, customers))
+	require.NoError(t, err)
+
+	require.NoError(t, restoreTable(t, pool, schema, "orders", quarantine, keys))
+	assert.Equal(t, "public."+customers, referencedTable(t, pool, schema, "orders", keys[0].Name))
+	assert.True(t, constraintValidated(t, pool, schema, "orders", keys[0].Name))
 }
 
 // A table made under the quarantined table's name since the quarantine

@@ -16,6 +16,16 @@ func purgeQuarantine(t *testing.T, pool *pgxpool.Pool, schema, table, quarantine
 	return executor.ExecutePurgeQuarantine(t.Context(), pool, schema, table, quarantine, dropTableBudget, executor.DefaultRetryPolicy())
 }
 
+// rowCount counts the rows a scan of schema.table reads, its partitions'
+// and inheritance children's included.
+func rowCount(t *testing.T, pool *pgxpool.Pool, schema, table string) int {
+	t.Helper()
+	var rows int
+	require.NoError(t, pool.QueryRow(t.Context(),
+		fmt.Sprintf(`SELECT count(*) FROM %s.%s`, schema, table)).Scan(&rows))
+	return rows
+}
+
 // A purge drops the quarantined table with everything that went into the
 // quarantine with it, and then the quarantine schema:
 //
@@ -117,4 +127,74 @@ func TestExecutePurgeQuarantineRefusesATableAViewReads(t *testing.T) {
 	assert.True(t, relationExists(t, pool, quarantine, "t"), "the quarantined table stays")
 	assert.True(t, relationExists(t, pool, schema, "t_ids"), "the view stays")
 	assert.True(t, schemaExists(t, pool, quarantine), "the quarantine schema stays")
+}
+
+// A quarantined table attached as a partition of a live table during
+// retention holds rows that table reads, and DROP TABLE drops a partition
+// without CASCADE. The purge refuses it, as a reviewed table drop refuses a
+// partition, and the live table keeps its rows.
+//
+//	CREATE TABLE events (id int, day int) PARTITION BY RANGE (day);
+//	CREATE TABLE t (id int, day int);
+//	INSERT INTO t VALUES (1, 5), (2, 6);
+//	-- quarantine t, then:
+//	ALTER TABLE events ATTACH PARTITION quarantine.t FOR VALUES FROM (0) TO (10);
+func TestExecutePurgeQuarantineRefusesATablePartitionedIntoALiveTable(t *testing.T) {
+	pool, schema := newPool(t)
+	_, err := pool.Exec(t.Context(), fmt.Sprintf(`
+		CREATE TABLE %[1]s.events (
+			id  int,
+			day int
+		) PARTITION BY RANGE (day);
+		CREATE TABLE %[1]s.t (
+			id  int,
+			day int
+		);
+		INSERT INTO %[1]s.t VALUES (1, 5), (2, 6)`, schema))
+	require.NoError(t, err)
+	quarantine := schema + "_q1"
+	dropSchemaAtCleanup(t, pool, quarantine)
+	require.NoError(t, quarantineTable(t, pool, schema, "t", plannedTableDefinition(t, pool, schema, "t"), quarantine))
+	_, err = pool.Exec(t.Context(), fmt.Sprintf(`
+		ALTER TABLE %s.events ATTACH PARTITION %s.t FOR VALUES FROM (0) TO (10)`, schema, quarantine))
+	require.NoError(t, err)
+
+	err = purgeQuarantine(t, pool, schema, "t", quarantine)
+	require.ErrorIs(t, err, executor.ErrDroppedTableHasParent)
+	assert.Equal(t, executor.CodeDroppedTableHasParent, executor.OutcomeCode(err))
+	assert.Equal(t, 2, rowCount(t, pool, schema, "events"), "the live table keeps its rows")
+	assert.True(t, schemaExists(t, pool, quarantine), "the quarantine schema stays")
+}
+
+// A quarantined table made an inheritance child of a live table during
+// retention holds rows a scan of that table reads, and DROP TABLE drops an
+// inheritance child without CASCADE. The purge refuses it, and the live
+// table keeps reading the rows.
+//
+//	CREATE TABLE base (id int);
+//	CREATE TABLE t (id int);
+//	INSERT INTO t VALUES (1), (2);
+//	-- quarantine t, then:
+//	ALTER TABLE quarantine.t INHERIT base;
+func TestExecutePurgeQuarantineRefusesAnInheritanceChildOfALiveTable(t *testing.T) {
+	pool, schema := newPool(t)
+	_, err := pool.Exec(t.Context(), fmt.Sprintf(`
+		CREATE TABLE %[1]s.base (
+			id int
+		);
+		CREATE TABLE %[1]s.t (
+			id int
+		);
+		INSERT INTO %[1]s.t VALUES (1), (2)`, schema))
+	require.NoError(t, err)
+	quarantine := schema + "_q1"
+	dropSchemaAtCleanup(t, pool, quarantine)
+	require.NoError(t, quarantineTable(t, pool, schema, "t", plannedTableDefinition(t, pool, schema, "t"), quarantine))
+	_, err = pool.Exec(t.Context(), fmt.Sprintf(`ALTER TABLE %s.t INHERIT %s.base`, quarantine, schema))
+	require.NoError(t, err)
+
+	err = purgeQuarantine(t, pool, schema, "t", quarantine)
+	require.ErrorIs(t, err, executor.ErrDroppedTableHasParent)
+	assert.Equal(t, 2, rowCount(t, pool, schema, "base"), "the live table keeps reading the rows")
+	assert.True(t, relationExists(t, pool, quarantine, "t"), "the quarantined table stays")
 }

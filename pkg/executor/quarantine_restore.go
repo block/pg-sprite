@@ -26,11 +26,17 @@ var ErrRestoreNameTaken = errors.New("a name the restored table needs is taken i
 // key from the table to another table. Name is the constraint's name and
 // Definition its definition as the reviewed definition lists it, the
 // server's pg_get_constraintdef read under the search_path a plan reads
-// under, the table's schema then public. QuarantinedForeignKeys reads them
-// from the table's model.
+// under, the table's schema then public. That definition names the
+// referenced table without its schema when the table was found on that
+// path, so ReferencedSchema records the schema the referenced table is in,
+// empty when it is the quarantined table's own schema; the restore adds the
+// key to the table in that schema, whatever table of the same name another
+// schema on the path holds by then. QuarantinedForeignKeys reads them from
+// the table's model.
 type QuarantinedForeignKey struct {
-	Name       string
-	Definition string
+	Name             string
+	Definition       string
+	ReferencedSchema string
 }
 
 // QuarantinedForeignKeys returns the foreign keys ExecuteQuarantineTable
@@ -48,7 +54,7 @@ func QuarantinedForeignKeys(m schemadiff.Model) []QuarantinedForeignKey {
 		if selfReference {
 			continue
 		}
-		keys = append(keys, QuarantinedForeignKey{Name: con.Name, Definition: con.Def})
+		keys = append(keys, QuarantinedForeignKey{Name: con.Name, Definition: con.Def, ReferencedSchema: con.References.Schema})
 	}
 	return keys
 }
@@ -103,9 +109,11 @@ func (e *RestoredForeignKeyNotValidatedError) Unwrap() error { return e.Err }
 // A name the table, one of its indexes or owned sequences, its row type, or
 // a statistics object needs that is taken in schema refuses the restore
 // with ErrRestoreNameTaken, and a quarantined table that no longer exists
-// with ErrTableNotFound; neither moves anything. A validation that fails
-// returns *RestoredForeignKeyNotValidatedError naming the key, joined with
-// one for each other key that failed; the table stays restored. A foreign
+// with ErrTableNotFound; neither moves anything. Each foreign key whose
+// validation fails returns a *RestoredForeignKeyNotValidatedError naming
+// it, joined with errors.Join: errors.As reaches only the first, so a
+// caller that records every key to revisit walks the join's
+// Unwrap() []error. The table stays restored. A foreign
 // key whose definition is not one FOREIGN KEY constraint is refused as
 // ErrInvariantViolation before the database is touched. A COMMIT that does
 // not return success reports *CommitOutcomeUnknownError: read whether
@@ -125,7 +133,9 @@ func ExecuteRestoreQuarantinedTable(ctx context.Context, pool *pgxpool.Pool, sch
 	// still there after HolderWait.
 	held := []lockedTable{{schema: quarantine, table: table, descendants: true, modes: readAndWriteLockModes()}}
 	for _, key := range keys {
-		if held, err = withReferencedTables(key.add, schema, held); err != nil {
+		// An unqualified reference names a table in the one schema the
+		// key's search_path lists.
+		if held, err = withReferencedTables(key.add, key.searchPath[0], held); err != nil {
 			return err
 		}
 	}
@@ -161,12 +171,15 @@ func validateQuarantineCall(schema, table, quarantine string, b Budget, retry Re
 
 // restoredForeignKey is one foreign key a restore adds back: the statement
 // that adds it NOT VALID, and the statement that validates it, nil when
-// the reviewed key was NOT VALID and stays so.
+// the reviewed key was NOT VALID and stays so. Both run under searchPath,
+// on which the server resolves the referenced table to the one the key
+// referenced and prints the key's definition back as it was reviewed.
 type restoredForeignKey struct {
 	name       string
 	definition string
 	add        statement.Statement
 	validate   *statement.Statement
+	searchPath []string
 }
 
 // restoredForeignKeys builds, for each reviewed foreign key, the
@@ -175,10 +188,9 @@ type restoredForeignKey struct {
 // exactly one ADD CONSTRAINT of a FOREIGN KEY under the key's own name, so
 // a definition cannot carry another command or another constraint.
 func restoredForeignKeys(schema, table string, foreignKeys []QuarantinedForeignKey) ([]restoredForeignKey, error) {
-	target := pgx.Identifier{schema, table}.Sanitize()
 	keys := make([]restoredForeignKey, 0, len(foreignKeys))
 	for _, fk := range foreignKeys {
-		key, err := restoreForeignKey(target, fk)
+		key, err := restoreForeignKey(schema, table, fk)
 		if err != nil {
 			return nil, err
 		}
@@ -188,8 +200,9 @@ func restoredForeignKeys(schema, table string, foreignKeys []QuarantinedForeignK
 }
 
 // restoreForeignKey builds the statements that add fk back to the table
-// target names.
-func restoreForeignKey(target string, fk QuarantinedForeignKey) (restoredForeignKey, error) {
+// schema.table.
+func restoreForeignKey(schema, table string, fk QuarantinedForeignKey) (restoredForeignKey, error) {
+	target := pgx.Identifier{schema, table}.Sanitize()
 	if fk.Name == "" || fk.Definition == "" {
 		return restoredForeignKey{}, fmt.Errorf("%w: a restored foreign key needs its name and its definition, got %q: %q",
 			ErrInvariantViolation, fk.Name, fk.Definition)
@@ -215,7 +228,15 @@ func restoreForeignKey(target string, fk QuarantinedForeignKey) (restoredForeign
 	if err != nil {
 		return restoredForeignKey{}, fmt.Errorf("%w: add foreign key %s NOT VALID: %w", ErrInvariantViolation, fk.Name, err)
 	}
-	key := restoredForeignKey{name: fk.Name, definition: fk.Definition, add: add}
+	refs, err := statement.ForeignKeyReferencedTables(sql)
+	if err != nil {
+		return restoredForeignKey{}, fmt.Errorf("%w: read the table foreign key %s references: %w", ErrInvariantViolation, fk.Name, err)
+	}
+	if len(refs) != 1 {
+		return restoredForeignKey{}, fmt.Errorf("%w: foreign key %s references %d tables, not one: %q",
+			ErrInvariantViolation, fk.Name, len(refs), fk.Definition)
+	}
+	key := restoredForeignKey{name: fk.Name, definition: fk.Definition, add: add, searchPath: foreignKeySearchPath(schema, fk, refs[0])}
 	if ops[0].NotValid {
 		return key, nil
 	}
@@ -225,6 +246,23 @@ func restoreForeignKey(target string, fk QuarantinedForeignKey) (restoredForeign
 	}
 	key.validate = &validate
 	return key, nil
+}
+
+// foreignKeySearchPath is the search_path the foreign key fk of a table in
+// schema is added back and validated under. A definition that names the
+// referenced table with its schema runs under pg_catalog alone, on which
+// the server prints every table with its schema, as the definition does. A
+// definition that names it without one runs under the referenced table's
+// schema alone, which resolves the name to the table the key referenced,
+// and prints it back without the schema, as the definition does.
+func foreignKeySearchPath(schema string, fk QuarantinedForeignKey, ref statement.TableName) []string {
+	if ref.Schema != "" {
+		return []string{"pg_catalog"}
+	}
+	if fk.ReferencedSchema != "" {
+		return []string{fk.ReferencedSchema}
+	}
+	return []string{schema}
 }
 
 // addsOneForeignKey reports whether ops is exactly one ADD CONSTRAINT of a
@@ -256,18 +294,17 @@ func moveBack(ctx context.Context, tx pgx.Tx, target, schema string, keys []rest
 			return restoreMoveError(err, b, statement)
 		}
 	}
-	return addForeignKeysNotValid(ctx, tx, schema, keys, b)
+	return addForeignKeysNotValid(ctx, tx, keys, b)
 }
 
-// addForeignKeysNotValid adds keys NOT VALID to the table moved back into
-// schema, under the search_path the reviewed definitions were read under,
-// the table's schema then public, so a table a definition names
-// unqualified resolves as it did when it was read.
-func addForeignKeysNotValid(ctx context.Context, tx pgx.Tx, schema string, keys []restoredForeignKey, b Budget) error {
-	if _, err := tx.Exec(ctx, dbconn.LocalSearchPath(AttemptSearchPath(schema, nil)...)); err != nil {
-		return fmt.Errorf("set the search_path the foreign keys are added under: %w", err)
-	}
+// addForeignKeysNotValid adds keys NOT VALID to the table moved back, each
+// under its own search_path, so a table a definition names unqualified
+// resolves to the table the key referenced.
+func addForeignKeysNotValid(ctx context.Context, tx pgx.Tx, keys []restoredForeignKey, b Budget) error {
 	for _, key := range keys {
+		if _, err := tx.Exec(ctx, dbconn.LocalSearchPath(key.searchPath...)); err != nil {
+			return fmt.Errorf("set the search_path foreign key %s is added under: %w", key.name, err)
+		}
 		if _, err := tx.Exec(ctx, key.add.SQL()); err != nil {
 			if budgetErr := asBudgetError(err, b); budgetErr != nil {
 				return fmt.Errorf("%s: %w", key.add.SQL(), budgetErr)
@@ -342,7 +379,7 @@ func validateRestoredForeignKeys(ctx context.Context, pool *pgxpool.Pool, schema
 			return refuseValidatedConstraintDrift(ctx, tx, validate, added)
 		}
 		err := executeWithLockRetry(ctx, retry, func(ctx context.Context) error {
-			return executeBoundedAttemptAs(ctx, pool, validate, b, AttemptSearchPath(schema, nil), "", check, nil)
+			return executeBoundedAttemptAs(ctx, pool, validate, b, key.searchPath, "", check, nil)
 		}, sleepContext)
 		if err == nil {
 			continue

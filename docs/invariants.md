@@ -2465,8 +2465,11 @@ Each refusal is a preflight **error with a stated reason** — never a warning, 
   own only once the same drop, tried and rolled back, would succeed,
   `TestExecuteQuarantineTableRefusesATableAViewReads`, and `ExecutePurgeQuarantine`, which
   drops the quarantined table and its schema without `CASCADE` only once the schema holds
-  nothing else (`ErrQuarantineNotEmpty`),
+  nothing else (`ErrQuarantineNotEmpty`) and the table is no partition or inheritance child
+  of another table (`ErrDroppedTableHasParent`),
   `TestExecutePurgeQuarantineRefusesASchemaHoldingAnotherObject`,
+  `TestExecutePurgeQuarantineRefusesATablePartitionedIntoALiveTable`,
+  `TestExecutePurgeQuarantineRefusesAnInheritanceChildOfALiveTable`,
   `TestExecutePurgeQuarantineRefusesATableAViewReads`),
   `pkg/migrate` (`executePlan`, which runs no destructive statement that carries no dropped
   definition), `pkg/schemadiff` (`ReadDroppedObject`, `UnlistedDependents`; `Diff` plans every `NOT NULL`

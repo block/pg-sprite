@@ -249,27 +249,34 @@ implementation time):
   refused as `quarantine-schema-exists`.
   The quarantine records nowhere which foreign keys it dropped, so at plan time the adapter
   also stores `executor.QuarantinedForeignKeys` of the model it rendered the definition
-  from, each key's name and definition, beside the definition and the quarantine schema.
+  from, each key's name, definition, and referenced schema, beside the definition and the
+  quarantine schema. The restore adds each key to the table in that schema, even when a
+  table of the same name appears earlier on the search path while the table is quarantined.
   Restoring is `executor.ExecuteRestoreQuarantinedTable` with those keys: under the same
   holder wait, lock budget, and retries as the drop, it moves the table and its statistics
   objects back, adds each key `NOT VALID` in the same transaction, then validates each in a
   bounded step of its own. A name taken in the schema meanwhile is refused as
   `quarantine-restore-name-taken`, moving nothing. A validation that fails, on a row whose
   referenced row was deleted meanwhile or on its budget, leaves the table restored and the
-  key `NOT VALID`, as `quarantine-restore-foreign-key-not-valid`; the
-  `*executor.RestoredForeignKeyNotValidatedError` names the key and carries the server's
-  error, and the operator corrects the rows and validates the key. The empty quarantine
+  key `NOT VALID`, as `quarantine-restore-foreign-key-not-valid`; each
+  `*executor.RestoredForeignKeyNotValidatedError` names one key and carries the server's
+  error, and the operator corrects the rows and validates the key. When several keys fail
+  the error joins one per key: `errors.As` reaches only the first, so an adapter that
+  records every key to revisit walks the join's `Unwrap() []error`. The empty quarantine
   schema stays. Removing the table after retention is `executor.ExecutePurgeQuarantine`:
-  under the same bounded lock attempt it refuses, dropping nothing, a quarantine schema that
-  holds anything beside the table and what goes with it (`quarantine-not-empty`), and a
-  table something depends on, such as a view in another schema that reads it
+  under the same bounded lock attempt it refuses, dropping nothing, a table that has become
+  a partition or an inheritance child of another table, whose rows that table holds
+  (`dropped-table-has-parent`, as for the drop), a quarantine schema that holds anything
+  beside the table and what goes with it (`quarantine-not-empty`), and a table something
+  depends on, such as a view in another schema that reads it
   (`dropped-table-has-dependents`, as for the drop), then runs `DROP TABLE` and
   `DROP SCHEMA`, both without `CASCADE`, in one transaction. After a
   `*CommitOutcomeUnknownError` or on a replay, read where the table is: after a quarantine,
   if `<quarantine>.<table>` exists the move landed; after a restore, if `<schema>.<table>`
   exists the move back landed, with its keys `NOT VALID` until validated; after a purge, if
   the schema `<quarantine>` is gone the purge landed. A table in neither schema was dropped
-  some other way.
+  some other way. What to do after each of these codes is in its row of the
+  [outcome codes](execution-model.md#outcome-codes).
   Store the rendered string, not the model: the model's JSON leaves out
   `IncomingForeignKeys` and `TableDependents`, so it does not render back to the same
   definition. Never render it again just before the drop, which would compare the table

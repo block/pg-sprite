@@ -17,8 +17,9 @@ import (
 // ErrDroppedTableHasParent means a reviewed table drop names a partition or
 // an inheritance child, read under the table's lock. Its rows are also
 // rows of the table above it, so dropping it changes what that table holds,
-// which the plan did not review. Nothing was dropped. The outcome is
-// permanent.
+// which the plan did not review. Nothing was dropped. ExecutePurgeQuarantine
+// refuses with it a quarantined table attached to another table since the
+// quarantine. The outcome is permanent.
 var ErrDroppedTableHasParent = errors.New("the table the plan drops is a partition or an inheritance child")
 
 // ErrDroppedTableHasDependents means PostgreSQL refused the reviewed table
