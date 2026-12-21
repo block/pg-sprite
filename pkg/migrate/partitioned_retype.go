@@ -70,6 +70,19 @@ func namesTableWithOnly(ops []statement.Op) bool {
 	return false
 }
 
+// RunsPartitionedRetype reports whether [Run] runs st, routed as rs, as the
+// online partitioned retype, given the stopped-run state read for its table
+// and the run's options. The imperative dry run asks it to plan the
+// statement as the partitioned-retype execution
+// (plan.RoutePartitionedRetype), so the plan and the run agree.
+func RunsPartitionedRetype(st statement.Statement, read StoppedRun, rs router.Statement, opts Options) (bool, error) {
+	stopped, err := read.forStatement(st)
+	if err != nil {
+		return false, err
+	}
+	return runsPartitionedRetype(rs, stopped.resumedBy(st), opts), nil
+}
+
 // onlyColumnRetypes reports whether every operation retypes a column, the
 // one statement shape the online retype runs.
 func onlyColumnRetypes(decisions []planner.Decision) bool {
