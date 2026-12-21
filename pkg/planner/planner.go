@@ -156,7 +156,8 @@ const (
 	// ReasonVolatileDefault: ADD COLUMN whose default PostgreSQL computes
 	// for every row, rewriting the table — proven by the server, or assumed
 	// (Unverified) when the default is not a constant and nothing proved
-	// it.
+	// it, or when the proof would not evaluate the default because it can
+	// read data (statement.AddColumnDefaultNotProbed).
 	ReasonVolatileDefault Reason = "volatile-default"
 	// ReasonGeneratedStored: adding a stored generated column computes
 	// every row — a full rewrite.
@@ -2004,6 +2005,12 @@ func classifyOp(op statement.Op, st statement.Statement, facts Facts, sql string
 			d.Route, d.Reason, d.ConstrainedType = RouteCopyAndSwap, ReasonTypeRewrite, spelledType(op)
 		case addColumnProof(op, facts) == statement.AddColumnUnproven:
 			d.Route, d.Reason, d.Unverified, d.ProbeLocked = RouteCopyAndSwap, unprovenRewriteReason(op), true, true
+		case addColumnProof(op, facts) == statement.AddColumnDefaultNotProbed:
+			// The type alone adds in place, and the default, which can read
+			// data, was never evaluated, so whether it is computed for every
+			// row is unknown, however it is written. Planning again proves
+			// nothing more.
+			d.Route, d.Reason, d.Unverified = RouteCopyAndSwap, ReasonVolatileDefault, true
 		case op.Default == statement.DefaultExpression && !addsInPlace(addColumnProof(op, facts)):
 			// No proof was run, as in an offline lint: the default may be
 			// computed for every row.

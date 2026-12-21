@@ -168,10 +168,28 @@ func TestAddColumnRewritesAsTheServerDecides(t *testing.T) {
 			why:   "an inline CHECK scans the table but never rewrites it, so the probe leaves it out",
 		},
 		{
+			name:  "stable date arithmetic default",
+			alter: `ALTER TABLE %[1]s.t ADD COLUMN due timestamptz DEFAULT now() + interval '1 day'`,
+			want:  statement.AddColumnInPlace,
+			why:   "date and time arithmetic reads only the clock and the session's time zone, so it is evaluated once and stored",
+		},
+		{
+			name:  "stable truncated clock default",
+			alter: `ALTER TABLE %[1]s.t ADD COLUMN day timestamptz DEFAULT date_trunc('day', now())`,
+			want:  statement.AddColumnInPlace,
+			why:   "date_trunc on the clock is date and time arithmetic",
+		},
+		{
+			name:  "stable default that reads a setting",
+			alter: `ALTER TABLE %[1]s.t ADD COLUMN path text DEFAULT current_setting('search_path')`,
+			want:  statement.AddColumnDefaultNotProbed,
+			why:   "a STABLE built-in other than date and time arithmetic can read data, so the default is never evaluated",
+		},
+		{
 			name:  "domain without constraints",
 			alter: `ALTER TABLE %[1]s.t ADD COLUMN plain_domain %[1]s.plain_text DEFAULT 'x'`,
-			want:  statement.AddColumnInPlaceRunsUserCode,
-			why:   "a domain with nothing to check adds in place, but any user-defined domain counts as code a user wrote",
+			want:  statement.AddColumnDefaultNotProbed,
+			why:   "the default is coerced to a domain a user defined, whose checks would run on it, so it is never evaluated; the type alone adds in place",
 		},
 		{
 			name:  "domain with a default of its own",
@@ -194,8 +212,8 @@ func TestAddColumnRewritesAsTheServerDecides(t *testing.T) {
 		{
 			name:  "user function default",
 			alter: `ALTER TABLE %[1]s.t ADD COLUMN once int DEFAULT %[1]s.one()`,
-			want:  statement.AddColumnInPlaceRunsUserCode,
-			why:   "a user's function is evaluated once under the table's lock and can read any table",
+			want:  statement.AddColumnDefaultNotProbed,
+			why:   "a user's function can read any table, so the default is never evaluated",
 		},
 		{
 			name:  "check domain without a default",
@@ -213,7 +231,7 @@ func TestAddColumnRewritesAsTheServerDecides(t *testing.T) {
 			name:  "check domain with a stable default",
 			alter: `ALTER TABLE %[1]s.t ADD COLUMN domain_stable %[1]s.positive_int DEFAULT length(current_user)`,
 			want:  statement.AddColumnTypeRewrites,
-			why:   "the default alone would be stored; the domain is what rewrites",
+			why:   "the default is never evaluated, since its domain is user code, but the domain alone rewrites",
 		},
 		{
 			name:  "NOT NULL domain with a constant default",
@@ -263,13 +281,12 @@ func TestAddColumnRewritesAsTheServerDecides(t *testing.T) {
 	}
 }
 
-// A default that reads the target table's rows is evaluated once, so the
-// probe sees no rewrite, but that one evaluation reads the whole table
-// under the statement's ACCESS EXCLUSIVE lock. The proof marks it as
-// running user code, so the column is never taken as catalog-only, whether
-// a user's function reads the table or a built-in such as table_to_xml,
-// which is STABLE and so stored rather than computed per row.
-func TestAddColumnRewritesMarksADefaultThatReadsTheTable(t *testing.T) {
+// A default that can read data is never evaluated by the proof, so it
+// cannot read the target table under the statement's lock, nor any other
+// table the engine's role can read, while the change is only planned. A
+// user's function and a STABLE built-in such as table_to_xml are both such
+// defaults, and the column is reported as not probed.
+func TestAddColumnRewritesNeverEvaluatesADefaultThatCanReadData(t *testing.T) {
 	f := newRewriteFixture(t)
 
 	for column, alter := range map[string]string{
@@ -277,9 +294,66 @@ func TestAddColumnRewritesMarksADefaultThatReadsTheTable(t *testing.T) {
 		"snapshot": `ALTER TABLE %[1]s.t ADD COLUMN snapshot xml DEFAULT table_to_xml('%[1]s.t'::regclass, true, false, '')`,
 	} {
 		assert.Equal(t, map[string]statement.AddColumnProof{
-			column: statement.AddColumnInPlaceRunsUserCode,
+			column: statement.AddColumnDefaultNotProbed,
 		}, f.prove(t, alter))
 	}
+}
+
+// A default can be written to fail only when another table holds a value,
+// which would turn the plan's answer, or its error, into a test of a guess
+// against data the engine's role can read. The proof gives the same
+// answer, and no error, whichever guess the default makes: a default that
+// calls a STABLE reader is never evaluated, and one that calls a VOLATILE
+// reader rewrites the table, which the server never evaluates on the
+// empty probe table.
+func TestAddColumnRewritesAnswerDoesNotDependOnDataADefaultReads(t *testing.T) {
+	f := newRewriteFixture(t)
+	f.exec(t, `
+		CREATE TABLE %[1]s.secrets (
+			name  text PRIMARY KEY,
+			value text NOT NULL
+		)`)
+	f.exec(t, `INSERT INTO %[1]s.secrets VALUES ('api_key', 'hunter2')`)
+
+	readers := map[string]struct {
+		read string
+		want statement.AddColumnProof
+	}{
+		"stable reader": {
+			read: `table_to_xml('%[1]s.secrets'::regclass, true, false, '')`,
+			want: statement.AddColumnDefaultNotProbed,
+		},
+		"volatile reader": {
+			read: `query_to_xml('SELECT value FROM %[1]s.secrets', true, false, '')`,
+			want: statement.AddColumnDefaultRewrites,
+		},
+	}
+	for name, reader := range readers {
+		t.Run(name, func(t *testing.T) {
+			for _, guess := range []string{"hunter2", "letmein"} {
+				alter := `
+					ALTER TABLE %[1]s.t
+						ADD COLUMN guessed int
+						DEFAULT (1 / (CASE WHEN position('` + guess + `' in ` + reader.read + `::text) > 0 THEN 0 ELSE 1 END))`
+				assert.Equal(t, map[string]statement.AddColumnProof{"guessed": reader.want}, f.prove(t, alter), "guess %q", guess)
+			}
+		})
+	}
+}
+
+// A VOLATILE default is never evaluated to prove the column rewrites the
+// table: a sequence, which a rollback does not reset, is left as it was by
+// a proof whose default draws from it.
+func TestAddColumnRewritesNeverEvaluatesAVolatileDefault(t *testing.T) {
+	f := newRewriteFixture(t)
+	f.exec(t, `CREATE SEQUENCE %[1]s.counter`)
+
+	proofs := f.prove(t, `ALTER TABLE %[1]s.t ADD COLUMN drawn bigint DEFAULT nextval('%[1]s.counter')`)
+
+	assert.Equal(t, map[string]statement.AddColumnProof{"drawn": statement.AddColumnDefaultRewrites}, proofs)
+	var called bool
+	require.NoError(t, f.pool.QueryRow(t.Context(), fmt.Sprintf("SELECT is_called FROM %s.counter", f.schema)).Scan(&called))
+	assert.False(t, called, "the proof drew a value from the sequence")
 }
 
 // A statement adding several columns is proved one column at a time, and
@@ -348,11 +422,13 @@ func TestAddColumnRewritesOnAServerThatAcceptsNoWrites(t *testing.T) {
 	assert.Contains(t, err.Error(), "plan the change against the primary")
 }
 
-// A default, or a domain check, that calls a function reading the live
-// table is evaluated by the probe the way the real ALTER evaluates it, so
-// it needs a lock another session may hold. The probe never waits for it:
-// the column is unproven, which the planner keeps off the native path, and
-// the proof returns at once.
+// A domain check that calls a function reading the live table is
+// evaluated by the probe the way the real ALTER evaluates it, so it needs
+// a lock another session may hold. The probe never waits for it: the
+// column is unproven, which the planner keeps off the native path, and
+// the proof returns at once. A default that calls such a function is never
+// evaluated at all, so it needs no lock, and the column is reported as not
+// probed.
 func TestAddColumnRewritesNeverWaitsOnALock(t *testing.T) {
 	f := newRewriteFixture(t)
 	f.exec(t, `
@@ -368,7 +444,7 @@ func TestAddColumnRewritesNeverWaitsOnALock(t *testing.T) {
 
 	t.Run("default reading the locked table", func(t *testing.T) {
 		proofs := f.prove(t, `ALTER TABLE %[1]s.t ADD COLUMN high bigint DEFAULT %[1]s.max_id()`)
-		assert.Equal(t, map[string]statement.AddColumnProof{"high": statement.AddColumnUnproven}, proofs)
+		assert.Equal(t, map[string]statement.AddColumnProof{"high": statement.AddColumnDefaultNotProbed}, proofs)
 	})
 	t.Run("domain check reading the locked table", func(t *testing.T) {
 		proofs := f.prove(t, `ALTER TABLE %[1]s.t ADD COLUMN capped %[1]s.bounded DEFAULT 5`)

@@ -15,9 +15,14 @@ var ErrRepeatedAddColumn = errors.New("the statement adds the same column more t
 
 // AddColumnProbe is the probe for one ADD COLUMN: SQL adds the same column
 // to the probe table, and IfNotExists records that the subcommand is
-// skipped when the column already exists.
+// skipped when the column already exists. StoreSQL adds the column to the
+// probe table with its type alone and then sets its DEFAULT, if it has
+// one, in the same statement. PostgreSQL stores a default set that way
+// without evaluating it, so the probe can read what the default calls
+// before SQL evaluates it.
 type AddColumnProbe struct {
 	SQL         string
+	StoreSQL    string
 	IfNotExists bool
 }
 
@@ -52,6 +57,15 @@ const (
 	// AddColumnUnproven means the proof needed a lock another session held, so
 	// the server answered neither way.
 	AddColumnUnproven AddColumnProof = "unproven"
+	// AddColumnDefaultNotProbed means the column's default calls something
+	// that can read data: anything a user defined other than an enum, or a
+	// built-in that is STABLE for any reason but date and time arithmetic,
+	// such as table_to_xml or current_setting. The proof never evaluates
+	// such a default, since it would run on the live database under the
+	// engine's role while the change is only being planned, so whether it
+	// rewrites the table is not proven. The column's type alone was proven
+	// to add in place; a type that rewrites is AddColumnTypeRewrites.
+	AddColumnDefaultNotProbed AddColumnProof = "default-not-probed"
 )
 
 // AddColumnProbes returns, for each ADD COLUMN of an ALTER TABLE, a
@@ -67,7 +81,9 @@ const (
 // created beside the probe table rather than in the named schema. A
 // generated column gets no probe: the planner routes it by its generation
 // alone, and its expression may name a column the same change adds, which
-// the probe table does not have. A statement other than ALTER TABLE
+// the probe table does not have. Each probe also carries the statement
+// that stores the column's default on the probe table without evaluating
+// it (AddColumnProbe.StoreSQL). A statement other than ALTER TABLE
 // returns ErrNotAlterTable, and one that adds a column name twice returns
 // ErrRepeatedAddColumn; an ALTER TABLE that adds no column, or only
 // generated ones, returns an empty map.
@@ -120,6 +136,10 @@ func AddColumnProbes(sql, schema, table string, newTypes ...string) (map[string]
 		}
 		def.Constraints = kept
 		unqualifyNewType(def.GetTypeName(), alter.GetRelation().GetSchemaname(), newTypes)
+		store, err := storeDefaultProbe(def, alter, schema, table)
+		if err != nil {
+			return nil, err
+		}
 		probe := &pganalyze.Node{Node: &pganalyze.Node_AlterTableStmt{AlterTableStmt: &pganalyze.AlterTableStmt{
 			Relation: &pganalyze.RangeVar{Schemaname: schema, Relname: table, Inh: true, Relpersistence: "p"},
 			Cmds:     []*pganalyze.Node{raw},
@@ -129,9 +149,47 @@ func AddColumnProbes(sql, schema, table string, newTypes ...string) (map[string]
 		if err != nil {
 			return nil, fmt.Errorf("deparse the probe for column %q: %w", def.GetColname(), err)
 		}
-		probes[def.GetColname()] = AddColumnProbe{SQL: out, IfNotExists: cmd.GetMissingOk()}
+		probes[def.GetColname()] = AddColumnProbe{SQL: out, StoreSQL: store, IfNotExists: cmd.GetMissingOk()}
 	}
 	return probes, nil
+}
+
+// storeDefaultProbe returns the ALTER TABLE that adds def's column to
+// schema.table with its type and collation alone, followed, when def has
+// a DEFAULT, by an ALTER COLUMN ... SET DEFAULT carrying the default's
+// expression node unchanged. Setting a default stores it without
+// evaluating it, unlike adding a column with it.
+func storeDefaultProbe(def *pganalyze.ColumnDef, alter *pganalyze.AlterTableStmt, schema, table string) (string, error) {
+	cmds := []*pganalyze.Node{{Node: &pganalyze.Node_AlterTableCmd{AlterTableCmd: &pganalyze.AlterTableCmd{
+		Subtype: pganalyze.AlterTableType_AT_AddColumn,
+		Def: &pganalyze.Node{Node: &pganalyze.Node_ColumnDef{ColumnDef: &pganalyze.ColumnDef{
+			Colname:    def.GetColname(),
+			TypeName:   def.GetTypeName(),
+			CollClause: def.GetCollClause(),
+			IsLocal:    true,
+		}}},
+		Behavior: pganalyze.DropBehavior_DROP_RESTRICT,
+	}}}}
+	for _, c := range def.GetConstraints() {
+		if c.GetConstraint().GetContype() != pganalyze.ConstrType_CONSTR_DEFAULT {
+			continue
+		}
+		cmds = append(cmds, &pganalyze.Node{Node: &pganalyze.Node_AlterTableCmd{AlterTableCmd: &pganalyze.AlterTableCmd{
+			Subtype:  pganalyze.AlterTableType_AT_ColumnDefault,
+			Name:     def.GetColname(),
+			Def:      c.GetConstraint().GetRawExpr(),
+			Behavior: pganalyze.DropBehavior_DROP_RESTRICT,
+		}}})
+	}
+	out, err := deparseOne(&pganalyze.Node{Node: &pganalyze.Node_AlterTableStmt{AlterTableStmt: &pganalyze.AlterTableStmt{
+		Relation: &pganalyze.RangeVar{Schemaname: schema, Relname: table, Inh: true, Relpersistence: "p"},
+		Cmds:     cmds,
+		Objtype:  alter.GetObjtype(),
+	}}})
+	if err != nil {
+		return "", fmt.Errorf("deparse the default store probe for column %q: %w", def.GetColname(), err)
+	}
+	return out, nil
 }
 
 // unqualifyNewType drops the schema from typ when it names one of

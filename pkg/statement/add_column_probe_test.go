@@ -12,7 +12,9 @@ import (
 // scan or build an index, and an identity's SEQUENCE NAME. A PRIMARY KEY
 // keeps only the NOT NULL it implies. Commands other than ADD COLUMN,
 // and generated columns, are left out, and an IF NOT EXISTS is recorded on
-// its probe.
+// its probe. Each probe's StoreSQL adds the column with its type and
+// collation alone and sets its default, if any, in the same statement,
+// which stores the default without evaluating it.
 func TestAddColumnProbes(t *testing.T) {
 	probes, err := AddColumnProbes(
 		"ALTER TABLE app.t ADD COLUMN a timestamptz NOT NULL DEFAULT now(), "+
@@ -20,16 +22,37 @@ func TestAddColumnProbes(t *testing.T) {
 			"ADD COLUMN c bigint GENERATED ALWAYS AS IDENTITY (SEQUENCE NAME app.c_seq START WITH 10), "+
 			"ADD COLUMN IF NOT EXISTS f text DEFAULT 'x', "+
 			"ADD COLUMN g bigint PRIMARY KEY, "+
+			"ADD COLUMN h text COLLATE \"C\" DEFAULT table_to_xml('app.secrets'::regclass, true, false, '')::text, "+
 			"ADD COLUMN e int GENERATED ALWAYS AS (b * 2) STORED, "+
 			"ALTER COLUMN d TYPE text",
 		"pg_temp", "probe")
 	require.NoError(t, err)
 	assert.Equal(t, map[string]AddColumnProbe{
-		"a": {SQL: "ALTER TABLE pg_temp.probe ADD COLUMN a timestamptz NOT NULL DEFAULT now()"},
-		"b": {SQL: "ALTER TABLE pg_temp.probe ADD COLUMN b int"},
-		"c": {SQL: "ALTER TABLE pg_temp.probe ADD COLUMN c bigint GENERATED ALWAYS AS IDENTITY (START 10 )"},
-		"f": {SQL: "ALTER TABLE pg_temp.probe ADD COLUMN IF NOT EXISTS f text DEFAULT 'x'", IfNotExists: true},
-		"g": {SQL: "ALTER TABLE pg_temp.probe ADD COLUMN g bigint NOT NULL"},
+		"a": {
+			SQL:      "ALTER TABLE pg_temp.probe ADD COLUMN a timestamptz NOT NULL DEFAULT now()",
+			StoreSQL: "ALTER TABLE pg_temp.probe ADD COLUMN a timestamptz, ALTER COLUMN a SET DEFAULT now()",
+		},
+		"b": {
+			SQL:      "ALTER TABLE pg_temp.probe ADD COLUMN b int",
+			StoreSQL: "ALTER TABLE pg_temp.probe ADD COLUMN b int",
+		},
+		"c": {
+			SQL:      "ALTER TABLE pg_temp.probe ADD COLUMN c bigint GENERATED ALWAYS AS IDENTITY (START 10 )",
+			StoreSQL: "ALTER TABLE pg_temp.probe ADD COLUMN c bigint",
+		},
+		"f": {
+			SQL:         "ALTER TABLE pg_temp.probe ADD COLUMN IF NOT EXISTS f text DEFAULT 'x'",
+			StoreSQL:    "ALTER TABLE pg_temp.probe ADD COLUMN f text, ALTER COLUMN f SET DEFAULT 'x'",
+			IfNotExists: true,
+		},
+		"g": {
+			SQL:      "ALTER TABLE pg_temp.probe ADD COLUMN g bigint NOT NULL",
+			StoreSQL: "ALTER TABLE pg_temp.probe ADD COLUMN g bigint",
+		},
+		"h": {
+			SQL:      `ALTER TABLE pg_temp.probe ADD COLUMN h text DEFAULT (table_to_xml('app.secrets'::regclass, true, false, '')::text) COLLATE "C"`,
+			StoreSQL: `ALTER TABLE pg_temp.probe ADD COLUMN h text COLLATE "C", ALTER COLUMN h SET DEFAULT table_to_xml('app.secrets'::regclass, true, false, '')::text`,
+		},
 	}, probes)
 }
 
@@ -47,10 +70,22 @@ func TestAddColumnProbesNamesANewTypeBare(t *testing.T) {
 		"pg_temp", "probe", "order_kind")
 	require.NoError(t, err)
 	assert.Equal(t, map[string]AddColumnProbe{
-		"a": {SQL: "ALTER TABLE pg_temp.probe ADD COLUMN a order_kind DEFAULT 'retail'"},
-		"b": {SQL: "ALTER TABLE pg_temp.probe ADD COLUMN b order_kind[]"},
-		"c": {SQL: "ALTER TABLE pg_temp.probe ADD COLUMN c other.order_kind"},
-		"d": {SQL: "ALTER TABLE pg_temp.probe ADD COLUMN d app.positive_quantity"},
+		"a": {
+			SQL:      "ALTER TABLE pg_temp.probe ADD COLUMN a order_kind DEFAULT 'retail'",
+			StoreSQL: "ALTER TABLE pg_temp.probe ADD COLUMN a order_kind, ALTER COLUMN a SET DEFAULT 'retail'",
+		},
+		"b": {
+			SQL:      "ALTER TABLE pg_temp.probe ADD COLUMN b order_kind[]",
+			StoreSQL: "ALTER TABLE pg_temp.probe ADD COLUMN b order_kind[]",
+		},
+		"c": {
+			SQL:      "ALTER TABLE pg_temp.probe ADD COLUMN c other.order_kind",
+			StoreSQL: "ALTER TABLE pg_temp.probe ADD COLUMN c other.order_kind",
+		},
+		"d": {
+			SQL:      "ALTER TABLE pg_temp.probe ADD COLUMN d app.positive_quantity",
+			StoreSQL: "ALTER TABLE pg_temp.probe ADD COLUMN d app.positive_quantity",
+		},
 	}, probes)
 }
 

@@ -1,7 +1,7 @@
 rows:
   - id: add-column-no-default-or-constant-default
     area: "column_changes"
-    operation: "`ADD COLUMN` (no default, a constant default, or a non-volatile default such as `now()`)"
+    operation: "`ADD COLUMN` (no default, a constant default, or a non-volatile built-in default such as `now()`)"
     tier: "t1"
     status_mark: "✅"
     engine_path: "native_as_is"
@@ -23,6 +23,18 @@ rows:
       diff: refused
     refusal_reason: backend-unavailable
     reason_notes: "Table rewrite; routes to copy-and-swap, which does not carry a volatile default yet (the shadow fill would have to evaluate the default per row and the stream would have to agree). An identity or `serial` column is further refused at the shadow build itself with `shadow-statement-new-sequence`, as a sequence the swap cannot carry to the live table — the engine's guard for library callers that reach the build without this route check — see [limitations.md](limitations.md)"
+  - id: add-column-with-a-default-that-can-read-data
+    area: "column_changes"
+    operation: "`ADD COLUMN` with a default that calls a user function, or a `STABLE` built-in other than date and time arithmetic (`current_setting()`, `table_to_xml()`, …), or a constant default through a user domain"
+    tier: "t2"
+    status_mark: "🟡"
+    engine_path: "copy_and_swap"
+    online_safety_problem: true
+    front_doors:
+      migrate: refused
+      diff: refused
+    refusal_reason: backend-unavailable
+    reason_notes: "Planning never evaluates such a default on the target database, since a function it calls could read data. The probe stores the default without evaluating it and proves only the type, so whether the default rewrites the table is not proven. Routes to copy-and-swap as `unverified`, which does not carry the default yet, like a volatile default"
   - id: add-column-of-a-domain-with-constraints
     area: "column_changes"
     operation: "`ADD COLUMN` of a domain type with a `CHECK` or `NOT NULL`, with or without a default"
