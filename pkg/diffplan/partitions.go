@@ -34,8 +34,9 @@ import (
 // the *schemadiff.UnsupportedChangeError for the cause, and a declared
 // bound the server rejects the *schemadiff.DesiredStatementError, before
 // anything runs. Planning creates temporary tables in a transaction it
-// rolls back, so a read-only connection does not serve it. It does not
-// close the pool.
+// rolls back, so a read-only connection does not serve it: a server that
+// accepts no writes, or a role without TEMPORARY on the database, returns
+// schemadiff.ErrPartitionScratchUnavailable. It does not close the pool.
 func PlanPartitions(ctx context.Context, pool *pgxpool.Pool, schema string, desired statement.DesiredPartitions) (plan.Report, error) {
 	if schema == "" {
 		return plan.Report{}, errors.New("plan desired partitions: schema name is required")

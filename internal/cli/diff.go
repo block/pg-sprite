@@ -109,7 +109,13 @@ func (c *DiffCmd) diffFile(ctx context.Context, out io.Writer, pools *runPool, f
 		return err
 	}
 
-	report, err := diffplan.Plan(ctx, pool, diffplan.Request{Schema: c.Schema, Desired: ds, ForeignKeySchemas: c.ForeignKeySchema, RefuseForeignKeys: c.RefuseForeignKeys})
+	report, err := diffplan.Plan(ctx, pool, diffplan.Request{
+		Schema:               c.Schema,
+		Desired:              ds,
+		ForeignKeySchemas:    c.ForeignKeySchema,
+		RefuseForeignKeys:    c.RefuseForeignKeys,
+		AssumeTablesHoldRows: c.AssumeTablesHoldRows,
+	})
 	if err != nil {
 		return desiredFileRefusal(out, c.palette(out), c.JSON, c.SQL, err, ds.Statements()[0].SQL())
 	}

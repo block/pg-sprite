@@ -95,9 +95,10 @@ type AttachPartitionOptions struct {
 	AcceptDefaultWriteWindow bool
 
 	// afterParentChecked runs, in the online create of a partition, after
-	// the refusals that depend only on the parent and before the
+	// the refusals it makes before the create and before the
 	// transaction that creates the table; nil runs nothing. Only tests set
-	// it, to change the parent between the two.
+	// it, to change the parent or the relation under the name between the
+	// two.
 	afterParentChecked func()
 }
 

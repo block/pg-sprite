@@ -240,6 +240,65 @@ func copySwapRetypeReport() plan.Report {
 	return report
 }
 
+// partitionedRetypeReport is the plan of an ALTER COLUMN TYPE on a
+// partitioned table that the run executes as the online partitioned retype:
+// the decision keeps its copy-and-swap classification, and the statement
+// carries the native route and backend with the partitioned-retype
+// execution.
+func partitionedRetypeReport() plan.Report {
+	report := plan.NewReport(plan.SourceAlter)
+	report.Schema, report.Table, report.ServerVersion = "public", "events", "16.10"
+	report.Disposition = router.DispositionExecute
+	sql := `ALTER TABLE "public"."events" ALTER COLUMN "note" TYPE varchar(25)`
+	report.Statements = append(report.Statements, plan.Statement{
+		SQL:         sql,
+		Route:       planner.RouteNative,
+		Backend:     router.BackendNative,
+		Disposition: router.DispositionExecute,
+		ExecSQL:     []string{sql},
+		Execution:   planner.ExecutionPartitionedRetype,
+		Decisions: []planner.Decision{{
+			Operation: "alter column type",
+			Route:     planner.RouteCopyAndSwap,
+			Reason:    planner.ReasonTypeRewrite,
+		}},
+	})
+	return report
+}
+
+// A retype the run executes online renders as one step whose note names the
+// online retype. The type-rewrite decision says what the statement as
+// written would do and that pg-sprite does not run it, rather than state the
+// blocking rebuild as what will happen, and there is no copy-and-swap entry.
+func TestDryRunTextPartitionedRetype(t *testing.T) {
+	var out strings.Builder
+	require.NoError(t, writeDryRunText(&out, palette{}, partitionedRetypeReport()))
+	text := out.String()
+	flat := strings.Join(strings.Fields(text), " ")
+	assert.Contains(t, flat, "note[type-rewrite]: alter column type — run as written, the column's new type rebuilds every partition's index on the column under an exclusive lock that blocks reads and writes; pg-sprite retypes it online instead")
+	assert.NotContains(t, flat, "forces a full table rewrite")
+	assert.Contains(t, flat, "will retype the column online instead of running the statement")
+	assert.Contains(t, flat, "this dry run read none of the run's own checks: the table and privilege preflight, the connection the index builds dial, and the shape of each partition's index")
+	assert.Contains(t, flat, "when the swap's COMMIT or the table's lock is lost, its outcome is unknown, so inspect the column's type and the indexes before running it again")
+	assert.Contains(t, text, "plan:\n  public.events (PostgreSQL 16.10) — 1 statement, 1 step to run, 0 refused\n")
+	assert.NotContains(t, text, "copy-and-swap:")
+	assert.NotContains(t, flat, "does not use")
+}
+
+// Copy-and-swap's run flags on a retype the run executes online are named as
+// unused: the retype fences no writes and builds no shadow table, so an
+// operator who passed --block-writes learns that writes continue.
+func TestDryRunTextPartitionedRetypeNamesTheCopySwapFlagsItIgnores(t *testing.T) {
+	var out strings.Builder
+	require.NoError(t, writeDryRunTextWithCopySwapFlags(&out, palette{}, partitionedRetypeReport(), copySwapRunFlags{
+		blockWrites: "public.events",
+		freeDisk:    5 << 30,
+	}))
+	flat := strings.Join(strings.Fields(out.String()), " ")
+	assert.Contains(t, flat, "note: the online partitioned retype does not use --block-writes, --free-disk, which apply to a copy-and-swap: it builds no shadow table, and writes to the table continue while it builds the index copies")
+	assert.NotContains(t, flat, "--keep-old")
+}
+
 // A copy-and-swap route the engine carries renders as one step: no literal
 // SQL is listed, the notes say what the run does and that this dry run ran
 // the route's preflight under its flags, the copy-and-swap entry names how

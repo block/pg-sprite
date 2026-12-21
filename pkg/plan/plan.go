@@ -162,9 +162,14 @@ import (
 // column. Version 63 added the foreign-key-refused reason and the
 // project-rule class, which a plan carries on a statement that adds a
 // foreign key when the run refuses foreign keys. Version 64 added the
-// rename column change, which a migrate --dry-run plan's row-type-change
-// advisory carries for a RENAME COLUMN, naming the column by its new name.
-const FormatVersion = 64
+// partitioned-retype execution contract, which a migrate --dry-run plan on
+// a partitioned table carries, with the native route and backend in place
+// of copy-and-swap, for an ALTER COLUMN TYPE the run executes as the online
+// partitioned retype, and which the fingerprint covers. Version 65 added
+// the rename column change, which a migrate --dry-run plan's
+// row-type-change advisory carries for a RENAME COLUMN, naming the column
+// by its new name.
+const FormatVersion = 65
 
 // Source identifies which front door derived the plan.
 type Source string
@@ -532,10 +537,9 @@ type Report struct {
 	// table or enum type that its statements do not carry
 	// (schemadiff.Advisory): the invalid indexes it saw and declined to
 	// drop, the enum labels the file no longer lists, which PostgreSQL
-	// cannot drop, and the columns the plan adds, drops, retypes, or
-	// renames, which fail the application's prepared statements whose
-	// result type they change. Present only on a plan whose table or type
-	// exists, and only
+	// cannot drop, and the columns the plan adds, drops, or retypes, which
+	// fail the application's prepared statements whose result type they
+	// change. Present only on a plan whose table or type exists, and only
 	// when there is something to report: a diff-source plan carries every
 	// kind, and an alter-source plan only row-type-change.
 	// Advisory, not executable — the change list and the destructive gate
@@ -739,7 +743,7 @@ func routePartitionedForeignKeyBuilds(report *Report, serverMajor int, admittedS
 func routedOnStatement(e planner.Execution) bool {
 	switch e {
 	case planner.ExecutionPartitionedKeyBuild, planner.ExecutionPartitionedForeignKeyBuild, planner.ExecutionOnlineAttach,
-		planner.ExecutionUnfinishedPartitionedIndexDrop:
+		planner.ExecutionUnfinishedPartitionedIndexDrop, planner.ExecutionPartitionedRetype:
 		return true
 	default:
 		return false
@@ -804,6 +808,27 @@ func RouteOnlineCreatePartition(report *Report) error {
 		routeToPartitionedBuild(st, planner.ExecutionOnlineCreatePartition)
 	}
 	return nil
+}
+
+// RoutePartitionedRetype routes, in an alter-source report on a partitioned
+// table, every executing statement the router sent to copy-and-swap to the
+// online partitioned retype: the statement carries the native route and
+// backend, since no shadow table is built, and its one step is the statement
+// itself, with the execution partitioned-retype. The planner's decisions
+// keep the copy-and-swap route they classified the change with, which is
+// where PostgreSQL's own rebuild of the partitioned indexes sends it. The
+// imperative dry run calls it for a statement migrate.RunsPartitionedRetype
+// admits, so the report shows the retype the run executes.
+func RoutePartitionedRetype(report *Report) {
+	for i := range report.Statements {
+		st := &report.Statements[i]
+		if st.Disposition != router.DispositionExecute || st.Backend != router.BackendCopyAndSwap {
+			continue
+		}
+		st.Route = planner.RouteNative
+		st.Backend = router.BackendNative
+		routeToPartitionedBuild(st, planner.ExecutionPartitionedRetype)
+	}
 }
 
 // ResumeStoppedRun marks the first statement of a report as the statement
@@ -1181,15 +1206,17 @@ func (r Report) ComputeFingerprint() string {
 // execution: one whose exec_sql is the statement as written and whose
 // execution decides how it runs — the partitioned index, key, and foreign
 // key builds, the online attach and create of a partition, the accepted
-// blocking drop of a partitioned table's index, and the proven drop of an
-// unfinished partitioned index build's leftover.
+// blocking drop of a partitioned table's index, the proven drop of an
+// unfinished partitioned index build's leftover, and the online retype of
+// a partitioned table's columns.
 // Every other execution is derived from exec_sql and keeps the identity it
 // always had.
 func hashesExecution(e planner.Execution) bool {
 	switch e {
 	case planner.ExecutionPartitionedIndexBuild, planner.ExecutionPartitionedKeyBuild,
 		planner.ExecutionPartitionedForeignKeyBuild, planner.ExecutionBlockingIndexDrop,
-		planner.ExecutionOnlineAttach, planner.ExecutionOnlineCreatePartition, planner.ExecutionUnfinishedPartitionedIndexDrop:
+		planner.ExecutionOnlineAttach, planner.ExecutionOnlineCreatePartition, planner.ExecutionUnfinishedPartitionedIndexDrop,
+		planner.ExecutionPartitionedRetype:
 		return true
 	default:
 		return false

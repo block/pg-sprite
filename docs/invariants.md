@@ -1466,7 +1466,7 @@ The [atomic RLS contract](atomic-row-security.md) defines these executor obligat
 | RS-2 | Policy changes and convergence verification commit together or roll back | `ExecuteRowSecurity`; real DDL fault injection restores original policies |
 | RS-3 | Bound lock waits, statements, and the whole attempt | `ExecuteRowSecurity`; lock contention and deadline cancellation |
 | RS-4 | Run only admitted, qualified RLS DDL; keep scratch disposable | `RenderRowSecurityChanges` (an existing table) and `RenderRowSecurity` (a created one) from the scratch catalog, and executor readback; qualified-helper, quoted-name, and scratch-cleanup tests |
-| RS-5 | Reviewed RLS execution compares the full ordered generated SQL before target DDL, under the target lock for an existing table; a mismatch refuses without target changes | `ExecuteReviewedRowSecurity`, `ExecuteReviewedCreateWithRowSecurity`; `TestReviewedRowSecurityRechecksAfterLockWait`, `TestReviewedRowSecurityRefusesDifferentSequences`, `TestReviewedRowSecurityRefusesAnEditToAPolicyThePlanKept`, `TestExecuteReviewedCreateWithRowSecurityRefusesADifferentSequence`, `TestExecuteReviewedCreateWithRowSecurityRefusesATableThatNowExists` |
+| RS-5 | Reviewed RLS execution compares the full ordered generated SQL before target DDL, under the target lock for an existing table; a mismatch refuses without target changes | `ExecuteReviewedRowSecurity`, `ExecuteReviewedCreateWithRowSecurity`; `TestReviewedRowSecurityRechecksAfterLockWait`, `TestReviewedRowSecurityRefusesDifferentSequences`, `TestReviewedRowSecurityRefusesAnEditToAPolicyThePlanKept`, `TestReviewedRowSecurityRefusesAfterAConcurrentCommentEdit`, `TestExecuteReviewedCreateWithRowSecurityRefusesADifferentSequence`, `TestExecuteReviewedCreateWithRowSecurityRefusesATableThatNowExists` |
 | RS-6 | A table created with row security commits together with its RLS or not at all | `ExecuteCreateWithRowSecurity`; `TestExecuteCreateWithRowSecurityNeverExposesTheTableWithoutItsPolicies`, `TestExecuteCreateWithRowSecurityRollsBackTheTableWhenAPolicyFails`, `TestExecuteCreateWithRowSecurityRollsBackANameTakenAfterTheProbe` |
 
 ## State, checkpoint, and resume (ST)
@@ -2463,7 +2463,14 @@ Each refusal is a preflight **error with a stated reason** — never a warning, 
   re-reads the table under its lock, `TestExecuteDropTableRefusesATableThatChanged`, and
   `ExecuteQuarantineTable`, which makes the same checks and moves the table into a schema of its
   own only once the same drop, tried and rolled back, would succeed,
-  `TestExecuteQuarantineTableRefusesATableAViewReads`),
+  `TestExecuteQuarantineTableRefusesATableAViewReads`, and `ExecutePurgeQuarantine`, which
+  drops the quarantined table and its schema without `CASCADE` only once the schema holds
+  nothing else (`ErrQuarantineNotEmpty`) and the table is no partition or inheritance child
+  of another table (`ErrDroppedTableHasParent`),
+  `TestExecutePurgeQuarantineRefusesASchemaHoldingAnotherObject`,
+  `TestExecutePurgeQuarantineRefusesATablePartitionedIntoALiveTable`,
+  `TestExecutePurgeQuarantineRefusesAnInheritanceChildOfALiveTable`,
+  `TestExecutePurgeQuarantineRefusesATableAViewReads`),
   `pkg/migrate` (`executePlan`, which runs no destructive statement that carries no dropped
   definition), `pkg/schemadiff` (`ReadDroppedObject`, `UnlistedDependents`; `Diff` plans every `NOT NULL`
   drop ahead of any statement that can rebuild the table), `pkg/plan` (`Fingerprint`, which
