@@ -1148,9 +1148,11 @@ relays shows the window. The fingerprint does not cover that field, which only e
 
 `executor.CreatePartitionOnline` (and `CreatePartitionOnlineAsStep`) runs a reviewed bare `CREATE
 TABLE name PARTITION OF schema.parent FOR VALUES ...` or `... DEFAULT` through the same flow,
-under the same lock. Before it creates anything it makes the refusals that depend only on the
-parent: a parent that is not partitioned, a `DEFAULT` partition that is not a plain or partitioned
-table, or has a partition below it that is neither, or whose write window is not accepted, any
+under the same lock. Before it creates anything it makes, in this order, the refusals the run can
+make without creating the table: a relation under the name that is not a plain table (described
+below), then the refusals that depend only on the parent: a parent that is not partitioned, a
+`DEFAULT` partition that is not a plain or partitioned table, or has a partition below it that is
+neither, or whose write window is not accepted, any
 `DEFAULT` partition for a `DEFAULT` bound (`attach-partition-table`), and a bound the attach cannot
 prove, so none of them leaves a table under the name. It then creates the table standalone with the
 parent's columns (`CREATE TABLE name (LIKE parent ...)`), recorded as a step of kind `table` with
@@ -1165,7 +1167,13 @@ SQLSTATE `42501` under `execution-failed`, and nothing is created; grant `CREATE
 tablespace, then run the same statement again. A table of that name that holds rows, when the run
 first finds it or under the `ATTACH`'s own lock, or that is a partitioned table, when the run first
 finds it or when the attach resolves its tables, is refused with `attach-partition-table`: the
-`CREATE` makes a new, empty plain partition. A statement with any other clause is refused with
+`CREATE` makes a new, empty plain partition. A relation of that name that is not a plain table,
+such as a partitioned table, an index, or a view, is refused this way before the parent is read,
+so the run and the dry run report it rather than the parent's `DEFAULT` write window, which
+accepting would not let the create get past. The report records no step for it, and none when
+such a relation takes the name after the parent was read, which the create step refuses the same
+way. The remedy is to rename or drop that relation, or to give the partition another name. A
+statement with any other clause is refused with
 `attach-partition-unsupported-shape`. A host that switches on a step's `kind` should treat a kind
 it does not know as informational, since new steps may be added.
 
