@@ -75,10 +75,14 @@ func (b *Buffer) OldestPending() (decode.LSN, bool) {
 // Add merges one decoded change into the buffer in stream order. An event the
 // source could not have produced given what is already buffered — an UPDATE
 // or INSERT over a deleted row, an INSERT over a live one, an INSERT missing a
-// value, a move onto a live key or from a deleted one — returns
+// value, a move onto a live key or from a deleted one, a change to a key in a
+// partition other than the one its buffered entry was written to — returns
 // ErrInvariantViolation, and the buffer is left as it was.
 func (b *Buffer) Add(ev decode.ChangeEvent) error {
 	// INV: CO-5, CO-8
+	if err := b.checkPartition(ev); err != nil {
+		return err
+	}
 	switch ev.Kind {
 	case decode.Insert:
 		return b.addInsert(ev)
@@ -93,6 +97,28 @@ func (b *Buffer) Add(ev decode.ChangeEvent) error {
 	default:
 		return fmt.Errorf("%w (CO-5): buffer key %d: unknown change kind %s", ErrInvariantViolation, ev.Key, ev.Kind)
 	}
+}
+
+// checkPartition refuses an event whose key, or whose moving row's old key,
+// is buffered from another partition. A phase-1 tree is partitioned by its
+// primary key, so the server routes a key to one leaf while the tree is
+// unchanged: a row that changes leaves changes key, and arrives as a delete
+// and an insert under different keys. The same key in two leaves means the
+// tree's bounds moved under the stream, and DrainTree would judge the entry
+// against the wrong leaf's copy.
+func (b *Buffer) checkPartition(ev decode.ChangeEvent) error {
+	if cur := b.entries[ev.Key]; cur != nil && cur.Partition != ev.Partition {
+		return fmt.Errorf("%w (CO-5): buffer key %d: change in partition %q over an entry buffered from partition %q",
+			ErrInvariantViolation, ev.Key, ev.Partition, cur.Partition)
+	}
+	if ev.OldKey == nil {
+		return nil
+	}
+	if from := b.entries[*ev.OldKey]; from != nil && from.Partition != ev.Partition {
+		return fmt.Errorf("%w (CO-5): buffer key %d: key move in partition %q from %d, which is buffered from partition %q",
+			ErrInvariantViolation, ev.Key, ev.Partition, *ev.OldKey, from.Partition)
+	}
+	return nil
 }
 
 // addInsert creates a complete image; an INSERT carries every column's value
@@ -110,7 +136,7 @@ func (b *Buffer) addInsert(ev decode.ChangeEvent) error {
 		}
 	}
 	b.markOldKeyReused(ev.Key, nil)
-	b.put(&Entry{Key: ev.Key, Kind: Image, Columns: cloneColumns(ev.Columns), FirstLSN: firstLSN(ev.Delivered, cur), Xid: ev.Xid})
+	b.put(&Entry{Key: ev.Key, Kind: Image, Partition: ev.Partition, Columns: cloneColumns(ev.Columns), FirstLSN: firstLSN(ev.Delivered, cur), Xid: ev.Xid})
 	return nil
 }
 
@@ -124,7 +150,7 @@ func (b *Buffer) addUpdate(ev decode.ChangeEvent) error {
 	cur, ok := b.entries[ev.Key]
 	if !ok {
 		b.markOldKeyReused(ev.Key, nil)
-		b.put(&Entry{Key: ev.Key, Kind: Image, Columns: cloneColumns(ev.Columns), FirstLSN: ev.Delivered, Xid: ev.Xid})
+		b.put(&Entry{Key: ev.Key, Kind: Image, Partition: ev.Partition, Columns: cloneColumns(ev.Columns), FirstLSN: ev.Delivered, Xid: ev.Xid})
 		return nil
 	}
 	if cur.Kind == DeleteMarker {
@@ -160,7 +186,7 @@ func (b *Buffer) addKeyMove(ev decode.ChangeEvent) error {
 		return fmt.Errorf("%w (CO-5): buffer key %d: key move from %d, which is buffered deleted", ErrInvariantViolation, ev.Key, oldKey)
 	}
 	b.markOldKeyReused(ev.Key, from)
-	moved := &Entry{Key: ev.Key, Kind: Image, OldKey: &oldKey, FirstLSN: firstLSN(ev.Delivered, cur, from), Xid: ev.Xid}
+	moved := &Entry{Key: ev.Key, Kind: Image, Partition: ev.Partition, OldKey: &oldKey, FirstLSN: firstLSN(ev.Delivered, cur, from), Xid: ev.Xid}
 	if from != nil {
 		moved.Columns = cloneColumns(from.Columns)
 		moved.overlay(ev.Columns)
@@ -173,14 +199,14 @@ func (b *Buffer) addKeyMove(ev decode.ChangeEvent) error {
 		moved.Columns = cloneColumns(ev.Columns)
 	}
 	b.put(moved)
-	b.put(&Entry{Key: oldKey, Kind: DeleteMarker, FirstLSN: firstLSN(ev.Delivered, from), Xid: ev.Xid})
+	b.put(&Entry{Key: oldKey, Kind: DeleteMarker, Partition: ev.Partition, FirstLSN: firstLSN(ev.Delivered, from), Xid: ev.Xid})
 	return nil
 }
 
 // addDelete replaces whatever the key held with a delete marker: the newest
 // fact about the key is that its row is gone (CO-5).
 func (b *Buffer) addDelete(ev decode.ChangeEvent) {
-	b.put(&Entry{Key: ev.Key, Kind: DeleteMarker, FirstLSN: firstLSN(ev.Delivered, b.entries[ev.Key]), Xid: ev.Xid})
+	b.put(&Entry{Key: ev.Key, Kind: DeleteMarker, Partition: ev.Partition, FirstLSN: firstLSN(ev.Delivered, b.entries[ev.Key]), Xid: ev.Xid})
 }
 
 // markOldKeyReused records that key now holds a row other than the one each

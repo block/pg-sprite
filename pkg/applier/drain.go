@@ -119,11 +119,18 @@ func (b Batch) CompleteFirst() []Entry {
 // completion is pending (Buffer.Hold) stays buffered whatever its key's
 // state, until Release lets the completion in or an event drops it.
 func (b *Buffer) Drain(pos copier.Position, snap Snapshot) Batch {
+	return b.drain(func(e *Entry) copier.KeyState { return pos.Classify(e.Key) }, snap)
+}
+
+// drain is Drain with each entry's key state read by classify: from one
+// table's position, or from the position of the leaf the entry was written
+// to (DrainTree).
+func (b *Buffer) drain(classify func(*Entry) copier.KeyState, snap Snapshot) Batch {
 	// INV: CO-4
 	state := make(map[int64]copier.KeyState, len(b.entries))
 	invisible := make(map[int64]struct{})
 	for key, e := range b.entries {
-		state[key] = pos.Classify(key)
+		state[key] = classify(e)
 		if !snap.Visible(e.Xid) {
 			// An invisible entry waits as an in-flight one does, and so
 			// does anything that travels with it.
