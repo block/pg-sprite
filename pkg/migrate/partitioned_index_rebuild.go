@@ -54,6 +54,24 @@ func partitionedIndexRebuildDetail(indexes []preflight.PartitionedIndex) string 
 		"or run this statement under --force SCHEMA.TABLE, " + partitionedIndexForceNote
 }
 
+// partitionedRetypeOnlyDetail is the imperative door's detail for a retype
+// that names its table with ONLY, which PostgreSQL refuses on a table with
+// partitions, even under --force: the way forward starts with removing ONLY.
+func partitionedRetypeOnlyDetail(indexes []preflight.PartitionedIndex) string {
+	onlyLine := "the statement names the table with ONLY, and PostgreSQL refuses a column retype on ONLY a table with partitions, " +
+		"since each partition's column must change with it"
+	if !plan.OnlineRetypeCarries(indexes) {
+		return partitionedIndexRebuildCause + "\n" +
+			refusedIndexesLine(indexes) + "\n" +
+			onlyLine + "\n" +
+			"to run it, remove ONLY and run the statement under --force SCHEMA.TABLE, " + partitionedIndexForceNote + ", " +
+			partitionedIndexKeepUnique
+	}
+	return partitionedIndexRebuildCause + "\n" +
+		onlyLine + "\n" +
+		"to run it without the tree-wide lock, remove ONLY, and pg-sprite runs the retype online: it " + partitionedRetypeOnline
+}
+
 // partitionedIndexRebuildPlanDetail is the desired-state door's:
 // RunDesired and its dry run.
 func partitionedIndexRebuildPlanDetail(indexes []preflight.PartitionedIndex) string {
@@ -112,7 +130,11 @@ func refusedIndexesLine(indexes []preflight.PartitionedIndex) string {
 func closedCopySwapVerdict(st statement.Statement, rs router.Statement, resumes bool, opts Options) verdict.Verdict {
 	if !resumes && routesToClosedCopySwap(rs, opts) && plan.RebuildsPartitionedIndexesOnly(rs.Decisions) {
 		indexes := plan.RebuiltPartitionedIndexes(rs.Decisions)
-		v := refusedVerdict(st, partitionedIndexRebuildRefusal(), partitionedIndexRebuildDetail(indexes))
+		detail := partitionedIndexRebuildDetail(indexes)
+		if ops, err := statement.ParseOps(st.SQL()); err == nil && namesTableWithOnly(ops) {
+			detail = partitionedRetypeOnlyDetail(indexes)
+		}
+		v := refusedVerdict(st, partitionedIndexRebuildRefusal(), detail)
 		v.PartitionedIndexes = indexes
 		return v
 	}

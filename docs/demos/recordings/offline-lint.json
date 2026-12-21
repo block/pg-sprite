@@ -1,0 +1,37 @@
+{
+  "title": "Catch a blocking change before it reaches a database",
+  "subtitle": "pg-sprite · PostgreSQL · no database connected",
+  "badge": "offline",
+  "note": "Recorded pg-sprite output with no database connected · pauses shortened",
+  "offline": true,
+  "steps": [
+    {
+      "label": "Lint",
+      "caption": "Lint the file with no database: CREATE INDEX blocks writes until it finishes.",
+      "command": "pg-sprite lint change.sql",
+      "output": "\u001b[1m~/app/change.sql:1:1:\u001b[0m\n  CREATE INDEX users_email_idx ON users (email);\n\n\u001b[1;33mwarning[blocking-idiom]:\u001b[0m\n  CREATE INDEX users_email_idx — holds a blocking lock on the table for\n  the whole operation — writes (and for some forms reads) wait until it\n  finishes\n\n\u001b[1;32mhelp:\u001b[0m\n  a safer online form exists — not a semantic equivalent, and running it\n  by hand forgoes the engine's execution-time guards:\n  1. CREATE INDEX CONCURRENTLY users_email_idx ON users USING btree (email);\n\n\u001b[1;36mnote:\u001b[0m\n  run each statement in its own transaction, never one block; after a\n  failed CONCURRENTLY build, check pg_index.indisvalid and rebuild\n\n\u001b[1mdocs:\u001b[0m\n  https://github.com/block/pg-sprite/blob/main/docs/postgres-online-ddl-reference.md#safer-idiom\n\n\u001b[1mlint:\u001b[0m\n  ~/app/change.sql — 1 finding, 0 errors, 1 warning",
+      "exitCode": 0
+    },
+    {
+      "label": "Suggest",
+      "caption": "Ask for the safer online form and its caveats.",
+      "command": "pg-sprite suggest change.sql",
+      "output": "\u001b[1m~/app/change.sql:1:1:\u001b[0m\n  CREATE INDEX users_email_idx ON users (email);\n\n\u001b[1;33mwarning[safer-idiom]:\u001b[0m\n  CREATE INDEX users_email_idx — holds a blocking lock on the table for\n  the whole operation — writes (and for some forms reads) wait until it\n  finishes\n\n\u001b[1;32mhelp:\u001b[0m\n  a safer online form exists — not a semantic equivalent, and running it\n  by hand forgoes the engine's execution-time guards:\n  1. CREATE INDEX CONCURRENTLY users_email_idx ON users USING btree (email);\n\n\u001b[1;36mnote:\u001b[0m\n  caveats: non-transactional, invalid-index-on-failure\n\n\u001b[1mdocs:\u001b[0m\n  https://github.com/block/pg-sprite/blob/main/docs/postgres-online-ddl-reference.md#safer-idiom\n  https://github.com/block/pg-sprite/blob/main/docs/suggest-report.md#caveats-caveats\n\n\u001b[1msuggest:\u001b[0m\n  ~/app/change.sql — 1 suggestion; advisory only, nothing was executed",
+      "exitCode": 0
+    },
+    {
+      "label": "Fix",
+      "caption": "Write the recommended statements from the JSON report into a new file.",
+      "command": "pg-sprite suggest change.sql --json | jq -r '.suggestions[].recommended[] + \";\"' > safer.sql && cat safer.sql",
+      "output": "CREATE INDEX CONCURRENTLY users_email_idx ON users USING btree (email);",
+      "exitCode": 0
+    },
+    {
+      "label": "Lint clean",
+      "caption": "The safer file lints clean.",
+      "command": "pg-sprite lint safer.sql",
+      "output": "\u001b[1mlint:\u001b[0m\n  ~/app/safer.sql — no findings",
+      "exitCode": 0
+    }
+  ]
+}

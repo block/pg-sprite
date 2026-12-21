@@ -154,8 +154,9 @@ func TestCoreRefusalClassesAreVerdictClasses(t *testing.T) {
 		require.NoError(t, err, "core refusal class %q is not a verdict class", class)
 		assert.Equal(t, Class(class), parsed)
 	}
-	assert.Len(t, Classes(), len(refusal.Classes())+1, "the verdict adds only no-online-safety-problem to the core classes")
+	assert.Len(t, Classes(), len(refusal.Classes())+2, "the verdict adds only no-online-safety-problem and project-rule to the core classes")
 	assert.Contains(t, Classes(), ClassNoOnlineSafetyProblem)
+	assert.Contains(t, Classes(), ClassProjectRule)
 }
 
 func TestWithRefusalStampsOutcomeReasonClassOwner(t *testing.T) {
@@ -424,6 +425,8 @@ func TestReasonsPinsWireTokens(t *testing.T) {
 		"create-collision",
 		"declarative-foreign-key",
 		"copy-and-swap-refused",
+		"run-lock-held",
+		"foreign-key-refused",
 	}, got)
 }
 

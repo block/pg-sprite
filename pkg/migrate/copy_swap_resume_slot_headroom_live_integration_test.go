@@ -108,6 +108,65 @@ func TestRunCopySwapResumeWithEverySlotInUseReusesItsOwnSlot(t *testing.T) {
 	assert.Equal(t, int64(resumeSlotLimit-1), f.usedReplicationSlots(t), "the finished run dropped its slot and left only the fillers")
 }
 
+// The dry run's preflight takes the slot discount from the same read its
+// resume forecast answers from. A live run of the scale change below stops
+// in catching-up, holding its slot, and every other slot on the cluster is
+// in use. The dry run reads the stopped run, and the row is then deleted,
+// as a run that finishes or is discarded in between deletes it:
+//
+//	DELETE FROM pgsprite.pgsprite_checkpoint
+//	WHERE schema_name = '<schema>' AND table_name = 'workload'
+//
+// The preflight handed the earlier read still counts the slot the row
+// names as the resume's own and asks for no free one. Handed a read taken
+// after the delete, which forecasts a fresh run, it asks for a free slot
+// and refuses copy-and-swap-slot-headroom. The statement is
+//
+//	ALTER TABLE workload ALTER COLUMN amount TYPE numeric(14,4)
+func TestAdmitCopySwapPreflightCountsTheResumesSlotFromTheSameRead(t *testing.T) {
+	shape := testutil.WorkloadShape{}
+	f := newLiveFixtureOn(t, shape, "wal_sender_timeout=2s", fmt.Sprintf("max_replication_slots=%d", resumeSlotLimit))
+	st := parseOne(t, fmt.Sprintf(`ALTER TABLE %s ALTER COLUMN amount TYPE numeric(14,4)`, f.table.Qualified()))
+	schema, table := f.table.Schema, f.table.Table
+
+	stopped := f.options()
+	stopped.CopySwap.OnCheckpoint = func(_ context.Context, cp checkpoint.Checkpoint) error {
+		if cp.Phase == checkpoint.PhaseCatchingUp {
+			return errStopAtCatchUp
+		}
+		return nil
+	}
+	_, err := migrate.Run(t.Context(), f.pool, st, stopped)
+	require.ErrorIs(t, err, errStopAtCatchUp)
+	require.NotEmpty(t, f.inspectRow(t).SlotName, "the stopped run holds its slot")
+	f.fillReplicationSlots(t)
+
+	read, err := migrate.ReadStoppedRun(t.Context(), f.pool, schema, table)
+	require.NoError(t, err)
+	_, err = f.pool.Exec(t.Context(), `
+		DELETE FROM pgsprite.pgsprite_checkpoint
+		WHERE schema_name = $1
+		  AND table_name = $2`, schema, table)
+	require.NoError(t, err)
+
+	opts := f.options()
+	_, resumes := migrate.ResumesStoppedRun(st, read, opts)
+	require.True(t, resumes, "the read forecasts a resume")
+	v, refused, err := migrate.AdmitCopySwapPreflight(t.Context(), f.pool, st, read, router.Statement{}, opts)
+	require.NoError(t, err)
+	assert.False(t, refused, "the resume holds the slot its read names: %s: %s", v.Reason, v.Detail)
+
+	fresh, err := migrate.ReadStoppedRun(t.Context(), f.pool, schema, table)
+	require.NoError(t, err)
+	_, resumes = migrate.ResumesStoppedRun(st, fresh, opts)
+	require.False(t, resumes, "a read after the delete forecasts a fresh run")
+	routed := router.Statement{Disposition: router.DispositionExecute, Backend: router.BackendCopyAndSwap}
+	v, refused, err = migrate.AdmitCopySwapPreflight(t.Context(), f.pool, st, fresh, routed, opts)
+	require.NoError(t, err)
+	require.True(t, refused, "a fresh run must create a slot, and none is free")
+	assert.Equal(t, verdict.Cause(preflight.CopySwapCauseSlotHeadroom), v.Cause)
+}
+
 // A stopped run whose slot the server has given up on still holds that
 // slot: the resume reconciles, dropping the lost slot before it creates
 // the replacement under the same name, so on a cluster with every slot in

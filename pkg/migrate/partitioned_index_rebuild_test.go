@@ -98,12 +98,15 @@ func TestPartitionedIndexRebuildDetailNamesEachIndex(t *testing.T) {
 // takes it elsewhere. Whether copy-and-swap is opened does not matter: the
 // route refuses a partitioned parent either way.
 func TestRunsPartitionedRetype(t *testing.T) {
-	routed := func(decisions ...planner.Decision) router.Statement {
+	routedSQL := func(sql string, decisions ...planner.Decision) router.Statement {
 		return router.Statement{
-			Plan:        planner.Plan{Decisions: decisions},
+			Plan:        planner.Plan{Statement: sql, Decisions: decisions},
 			Backend:     router.BackendCopyAndSwap,
 			Disposition: router.DispositionExecute,
 		}
+	}
+	routed := func(decisions ...planner.Decision) router.Statement {
+		return routedSQL(`ALTER TABLE app.orders ALTER COLUMN note TYPE varchar(20)`, decisions...)
 	}
 	retypeOf := func(kinds ...preflight.PartitionedIndexKind) planner.Decision {
 		d := planner.Decision{Kind: statement.OpAlterColumnType, Route: planner.RouteCopyAndSwap}
@@ -133,6 +136,10 @@ func TestRunsPartitionedRetype(t *testing.T) {
 		{"a retype that rewrites anyway", routed(retypeOf(preflight.PartitionedIndexPlain), retypeRewrites), false, Options{}, false},
 		{"resuming a stopped run", routed(retypeOf(preflight.PartitionedIndexPlain)), true, Options{}, false},
 		{"under --force", routed(retypeOf(preflight.PartitionedIndexPlain)), false, Options{Force: "app.orders"}, false},
+		// PostgreSQL refuses a column retype on ONLY a table with
+		// partitions, so the route never takes one.
+		{"naming the table with ONLY", routedSQL(`ALTER TABLE ONLY app.orders ALTER COLUMN note TYPE varchar(20)`,
+			retypeOf(preflight.PartitionedIndexPlain)), false, Options{}, false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -158,4 +165,24 @@ func TestClosedCopySwapVerdictKeepsTheRouteCauseForAResume(t *testing.T) {
 
 	resumed := closedCopySwapVerdict(st, rs, true, Options{})
 	assert.Equal(t, verdict.CauseCopyAndSwapNotEnabled, resumed.Cause)
+}
+
+// A retype that names its table with ONLY keeps the partitioned-index-rebuild
+// refusal it had before the online retype existed, and its way forward
+// starts with removing ONLY, since PostgreSQL refuses the ONLY form on a
+// table with partitions, under --force too.
+func TestClosedCopySwapVerdictTellsAnOnlyRetypeToRemoveOnly(t *testing.T) {
+	st, err := statement.ParseOne(`ALTER TABLE ONLY app.orders ALTER COLUMN note TYPE varchar(20)`)
+	require.NoError(t, err)
+	rs := router.Statement{
+		Plan:        planner.Plan{Statement: st.SQL(), Decisions: []planner.Decision{retypeForIndex}},
+		Backend:     router.BackendCopyAndSwap,
+		Disposition: router.DispositionExecute,
+	}
+	require.False(t, runsPartitionedRetype(rs, false, Options{}), "the online retype does not take ONLY")
+
+	v := closedCopySwapVerdict(st, rs, false, Options{})
+	assert.Equal(t, verdict.CausePartitionedIndexRebuild, v.Cause)
+	assert.Contains(t, v.Detail, "remove ONLY, and pg-sprite runs the retype online")
+	assert.NotContains(t, v.Detail, "run the column retypes as an ALTER TABLE of their own")
 }

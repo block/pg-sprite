@@ -130,6 +130,10 @@ func TestRunRetypesAParentColumnAPartitionedIndexReadsOnline(t *testing.T) {
 	assert.True(t, valid, "the partitioned index is valid")
 	assert.Equal(t, []string{"orders_2026_note_idx", "orders_2026_pkey", "orders_2027_note_idx", "orders_2027_pkey"},
 		partitionIndexNames(t, pool, schema), "each partition index keeps its name")
+	// The retype deleted the column's statistics, and autovacuum never
+	// analyzes a partitioned parent, so the run analyzes it itself.
+	require.NotNil(t, v.StatisticsRefresh)
+	assert.Equal(t, verdict.StatisticsRefresh{Columns: []string{"note"}, Refreshed: true}, *v.StatisticsRefresh)
 }
 
 // A leaf index with storage parameters of its own would lose them to the

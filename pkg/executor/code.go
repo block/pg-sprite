@@ -59,7 +59,8 @@ const (
 	// CodeUnsupportedAcceptedBlocking identifies a statement outside this narrow path.
 	CodeUnsupportedAcceptedBlocking Code = "unsupported-accepted-blocking"
 	// CodeCancelledByCaller: the build's statement was cancelled because
-	// the caller's own context ended while it ran.
+	// the caller's own context ended while it ran, or the caller's context
+	// ended while the step waited for its lock, so nothing was submitted.
 	CodeCancelledByCaller Code = "cancelled-by-caller"
 	// CodeCancelledExternally: the build's statement was cancelled from
 	// outside the executor — not by its caller, not by its budget.
@@ -284,12 +285,17 @@ const (
 	// CodePartitionedRetypeIndexShape: a partitioned index the online retype
 	// of a partitioned table's column would carry across is invalid, backs a
 	// constraint, or has an index in its tree with a role or setting the
-	// replacement would not carry; nothing was built or changed.
+	// replacement would not carry. The column and the indexes are unchanged.
+	// The refusal normally comes before any copy is built; when such a
+	// setting appears while the copies build, the swap refuses with it and
+	// the copies stay.
 	CodePartitionedRetypeIndexShape Code = "partitioned-retype-index-shape"
 	// CodePartitionedRetypeTreeChanged: the partition tree, or the
 	// partitioned indexes that read the retyped columns, changed between the
 	// copies' builds and the swap; the column and the indexes are unchanged,
-	// the copies stay, and a rerun copies what changed.
+	// the copies stay, and a rerun copies what changed. Or, at the start, no
+	// partitioned index reads the retyped columns any more, and nothing was
+	// built: the caller plans the statement again.
 	CodePartitionedRetypeTreeChanged Code = "partitioned-retype-tree-changed"
 	// CodeEmptySequence: the sequence had no steps to run.
 	CodeEmptySequence Code = "empty-sequence"
@@ -453,6 +459,13 @@ const (
 	// back and nothing was created. Plan again against the catalog as it
 	// stands.
 	CodeEnumTypeCreateMismatch Code = "enum-type-create-mismatch"
+	// CodeExtensionCreateMismatch: a CREATE EXTENSION did not install, in
+	// its own transaction, the extension the engine proved absent, in the
+	// schema it checked, at the declared version, and owned by the named
+	// create owner when there is one; the attempt rolled back and nothing
+	// was installed.
+	// Plan again against the catalog as it stands.
+	CodeExtensionCreateMismatch Code = "extension-create-mismatch"
 	// CodeSequenceCreateMismatch: a CREATE SEQUENCE did not create, in its
 	// own transaction, the sequence the engine proved absent with the
 	// statement's parameters and the expected owner; the attempt rolled
@@ -495,6 +508,14 @@ const (
 	// CodeInvariantViolation: a breach of the invariant registry; never a
 	// retry candidate.
 	CodeInvariantViolation Code = "invariant-violation"
+	// CodeLockWaitFailed: the wait outside the lock queue before a step
+	// ended on its own error, such as a failed read of pg_locks, before the
+	// step requested its lock: the attempt it guarded did not run, so
+	// nothing of that step is left. Earlier steps of the same operation may
+	// have committed, which the operation's result names. Investigate the
+	// cause and run the step again.
+	// A wait the caller's context ended is CodeCancelledByCaller instead.
+	CodeLockWaitFailed Code = "lock-wait-failed"
 	// CodeExecutionFailed: the fallback for a failure outside the typed
 	// set — a server error surfaced as-is, a connection failure, a
 	// context cancellation. Consumers treat it as an operational error to
@@ -521,6 +542,7 @@ func Codes() []Code {
 		CodeUnsupportedAcceptedBlocking,
 		CodeCancelledByCaller,
 		CodeCancelledExternally,
+		CodeLockWaitFailed,
 		CodeInvalidIndexOwnLeftover,
 		CodeInvalidIndexBuildInFlight,
 		CodeInvalidIndexAbandoned,
@@ -607,6 +629,7 @@ func Codes() []Code {
 		CodeEnumLabelExists,
 		CodeEnumNeighborMissing,
 		CodeEnumTypeCreateMismatch,
+		CodeExtensionCreateMismatch,
 		CodeSequenceCreateMismatch,
 		CodeTableNotFound,
 		CodeDataFault,
@@ -700,6 +723,7 @@ func (c Code) Permanent() bool {
 		CodeEnumLabelExists,
 		CodeEnumNeighborMissing,
 		CodeEnumTypeCreateMismatch,
+		CodeExtensionCreateMismatch,
 		CodeSequenceCreateMismatch,
 		CodeTableNotFound,
 		CodeDataFault,
@@ -736,6 +760,12 @@ func OutcomeCode(err error) Code {
 		}
 		return OutcomeCode(stepErr.Err)
 	}
+	// A partitioned build stopped by its caller or from outside carries the
+	// interrupted step's error, often a leaf's *InvalidIndexError that a
+	// rerun recovers; the stop is what the code names.
+	if cancelErr, ok := errors.AsType[*PartitionedIndexCancelError](err); ok {
+		return cancelErr.Code()
+	}
 	if invalidErr, ok := errors.AsType[*InvalidIndexError](err); ok {
 		return invalidErr.Code()
 	}
@@ -744,6 +774,9 @@ func OutcomeCode(err error) Code {
 	}
 	if holderErr, ok := errors.AsType[*LingeringHolderError](err); ok {
 		return holderErr.Code()
+	}
+	if waitErr, ok := errors.AsType[*LockWaitError](err); ok {
+		return waitErr.Code()
 	}
 	if _, ok := errors.AsType[*RowSecurityOutcomeUnknownError](err); ok {
 		return CodeRowSecurityOutcomeUnknown
@@ -967,6 +1000,8 @@ func sentinelCode(err error) Code {
 		return CodeEnumNeighborMissing
 	case errors.Is(err, ErrEnumTypeCreateMismatch):
 		return CodeEnumTypeCreateMismatch
+	case errors.Is(err, ErrExtensionCreateMismatch):
+		return CodeExtensionCreateMismatch
 	case errors.Is(err, ErrSequenceCreateMismatch):
 		return CodeSequenceCreateMismatch
 	case errors.Is(err, ErrTableNotFound):
