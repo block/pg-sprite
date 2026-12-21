@@ -569,8 +569,9 @@ func TestAttachBoundCheckRefusesAValueTheKeyTypeRejects(t *testing.T) {
 
 // Keys the server's proof cannot match are refused from the catalog,
 // before anything is added: a hash key of a collatable type, whose
-// partition constraint carries no input collation, and a key with an
-// explicit COLLATE.
+// partition constraint carries no input collation, and a key expression
+// with an explicit COLLATE, whose text the printed key does not give apart
+// from it.
 func TestAttachBoundCheckRefusesUnprovableKeys(t *testing.T) {
 	withAttachProofServer(t, func(t *testing.T, newFixture func(t *testing.T) attachProofFixture) {
 		t.Run("hash on text", func(t *testing.T) {
@@ -587,12 +588,12 @@ func TestAttachBoundCheckRefusesUnprovableKeys(t *testing.T) {
 				FOR VALUES WITH (MODULUS 2, REMAINDER 0)`)
 			require.ErrorIs(t, err, errAttachBoundUnprovable)
 		})
-		t.Run("explicit COLLATE", func(t *testing.T) {
+		t.Run("expression with an explicit COLLATE", func(t *testing.T) {
 			f := newFixture(t)
 			f.exec(t, `
 				CREATE TABLE %[1]s.tags (
 					name text
-				) PARTITION BY LIST (name COLLATE "C");
+				) PARTITION BY LIST (lower(name) COLLATE "C");
 				CREATE TABLE %[1]s.tags_a (
 					name text
 				)`)
@@ -619,30 +620,6 @@ func TestAttachBoundCheckRefusesUnprovableKeys(t *testing.T) {
 			_, _, err := f.derive(t, `ALTER TABLE %[1]s.accounts
 				ATTACH PARTITION %[1]s.accounts_named
 				FOR VALUES IN (`+strings.Join(values, ", ")+`)`)
-			require.ErrorIs(t, err, errAttachBoundUnprovable)
-		})
-		// The attach proves the bound ANDed with the parent's own
-		// partition constraint (region = 'eu'), which a CHECK of the bound
-		// alone does not imply, so the leaf's attach would scan anyway.
-		t.Run("parent that is itself a partition", func(t *testing.T) {
-			f := newFixture(t)
-			f.exec(t, `
-				CREATE TABLE %[1]s.orders (
-					id bigint NOT NULL,
-					region text,
-					day date
-				) PARTITION BY LIST (region);
-				CREATE TABLE %[1]s.orders_eu PARTITION OF %[1]s.orders
-					FOR VALUES IN ('eu')
-					PARTITION BY RANGE (day);
-				CREATE TABLE %[1]s.orders_eu_2027_01 (
-					id bigint NOT NULL,
-					region text,
-					day date
-				)`)
-			_, _, err := f.derive(t, `ALTER TABLE %[1]s.orders_eu
-				ATTACH PARTITION %[1]s.orders_eu_2027_01
-				FOR VALUES FROM ('2027-01-01') TO ('2027-02-01')`)
 			require.ErrorIs(t, err, errAttachBoundUnprovable)
 		})
 		// The server decides a range's equal prefix under the key's

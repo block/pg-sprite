@@ -359,14 +359,15 @@ const (
 	// again resumes from it.
 	ExecutionOnlineAttach Execution = "online-attach"
 	// ExecutionOnlineCreatePartition: the one step is a CREATE TABLE ...
-	// PARTITION OF ... FOR VALUES, and it runs as the online create of a
-	// partition, not as the statement: the table is created standalone with
-	// the parent's columns, which does not lock the parent against reads or
-	// writes, and then attached by the online attach (ExecutionOnlineAttach)
-	// with the statement's own bound. The statement must not be run as
-	// written, which would take ACCESS EXCLUSIVE on the parent. A failed or
-	// interrupted run leaves the table and what the attach finished on it;
-	// running the same statement again resumes from it.
+	// PARTITION OF ... FOR VALUES or ... DEFAULT, and it runs as the online
+	// create of a partition, not as the statement: the table is created
+	// standalone with the parent's columns, which does not lock the parent
+	// against reads or writes, and then attached by the online attach
+	// (ExecutionOnlineAttach) with the statement's own bound. The statement
+	// must not be run as written, which would take ACCESS EXCLUSIVE on the
+	// parent. A failed or interrupted run leaves the table and what the
+	// attach finished on it; running the same statement again resumes from
+	// it.
 	ExecutionOnlineCreatePartition Execution = "online-create-partition"
 	// ExecutionPartitionedRetype: the one step is an ALTER TABLE whose every
 	// subcommand is an ALTER COLUMN TYPE on a partitioned table, retyping
@@ -459,7 +460,9 @@ type Decision struct {
 	// catalog, by the same rule as ProvenCatalogOnly: the NOT VALID step of
 	// an added CHECK or foreign key, and every step of the SET NOT NULL
 	// sequence but its VALIDATE, since its SET NOT NULL runs once the
-	// VALIDATE before it has proven the column holds no NULL. It is set
+	// VALIDATE before it has proven the column holds no NULL, and the
+	// column step of an ADD COLUMN split from its inline CHECKs when the
+	// column is proven to add on the catalog alone. It is set
 	// whether or not ProvenCatalogOnly proves the operation as submitted. A
 	// step absent from the list is not proven. Each entry is spelled exactly
 	// as it is in SaferSQL.
@@ -2007,10 +2010,16 @@ func classifyOp(op statement.Op, st statement.Statement, facts Facts, sql string
 			// An inline UNIQUE / PRIMARY KEY / FOREIGN KEY / CHECK does the
 			// same index build or validation as its ADD CONSTRAINT form,
 			// under the ADD COLUMN's ACCESS EXCLUSIVE lock. The safer path
-			// splits the column addition from an online constraint build;
-			// the planner does not construct multi-statement splits, so the
-			// decision carries no rewrite and routing fails closed.
+			// splits the column addition from an online constraint build.
+			// The planner constructs that split for a single-operation add
+			// whose inline constraints are plain CHECKs (inlineCheckSequence);
+			// for an inline UNIQUE, PRIMARY KEY, or FOREIGN KEY, a NO INHERIT
+			// CHECK, or a multi-operation statement the decision carries no
+			// rewrite and routing fails closed.
 			d.Route, d.Reason = RouteNative, ReasonSaferIdiom
+			if single {
+				d.SaferSQL = inlineCheckSequence(op, st, sql, facts)
+			}
 		case op.Default != statement.DefaultNone:
 			// A constant, or an expression the server proved it stores
 			// in the catalog.
@@ -2161,6 +2170,12 @@ func classifyOp(op statement.Op, st statement.Statement, facts Facts, sql string
 	case statement.OpCreateEnumType:
 		// Creating a type writes its catalog rows and locks nothing a
 		// session already uses: no table can use a type before it exists.
+		d.Route, d.Reason = RouteNative, ReasonMetadataOnly
+
+	case statement.OpCreateExtension:
+		// Creating an extension runs its script, which creates the
+		// extension's own objects; it locks no table a session already
+		// uses, since nothing can use those objects before they exist.
 		d.Route, d.Reason = RouteNative, ReasonMetadataOnly
 
 	case statement.OpCreateSequence:

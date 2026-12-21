@@ -33,8 +33,8 @@ const (
 )
 
 // CreatePartitionOnline runs a reviewed CREATE TABLE name PARTITION OF
-// schema.parent FOR VALUES ... online, and returns once the table is a
-// partition of the parent.
+// schema.parent FOR VALUES ... or DEFAULT online, and returns once the table
+// is a partition of the parent.
 //
 // The statement is a bare CREATE TABLE ... PARTITION OF the
 // statement.CreatedPartition reads, on the preflighted partitioned table; a
@@ -48,8 +48,15 @@ const (
 //     parent ...) with the parent's columns, their defaults, generation
 //     expressions, storage, and compression, and its CHECK constraints, in
 //     the tablespace and with the table access method the parent records
-//     for its partitions, as PARTITION OF places it; the table holds no
-//     rows, so the CHECKs it is given are validated at once.
+//     for its partitions, as PARTITION OF places it, read in the create's
+//     transaction under the ACCESS SHARE lock on the parent the LIKE
+//     needs, so a change of the parent's placement either commits before
+//     the read or waits for the create; the table holds no rows, so the
+//     CHECKs it is given are validated at once. A role without CREATE on
+//     that tablespace, other than the database's default, is refused by
+//     the server (SQLSTATE 42501), as the plain statement is, and nothing
+//     is created; the refusal carries no code of its own
+//     (CodeExecutionFailed), and the server's error stays in the chain.
 //     Identity is not copied: a table of its own would draw on a sequence of
 //     its own, and the attach gives the column the parent's identity on the
 //     servers whose partitions carry it;
@@ -112,12 +119,12 @@ func createPartitionAt(ctx context.Context, cfg dbconn.Config, pool *pgxpool.Poo
 // createTable creates the table the attach takes, or finds it, and records
 // which in the report.
 func (f attachPartitionFlow) createTable(ctx context.Context) error {
-	schema := f.attach.Schema
-	if schema == "" {
-		schema = f.attach.ParentSchema
-	}
+	schema := partitionSchema(f.attach)
 	if _, err := f.refuseParent(ctx, schema); err != nil {
 		return err
+	}
+	if f.opts.afterParentChecked != nil {
+		f.opts.afterParentChecked()
 	}
 	table := pgx.Identifier{schema, f.attach.Name}.Sanitize()
 	action := createPartitionTableFound
@@ -130,9 +137,9 @@ func (f attachPartitionFlow) createTable(ctx context.Context) error {
 			return refuseTableWithRows(ctx, tx, found)
 		}
 		parent := pgx.Identifier{f.attach.ParentSchema, f.attach.Parent}.Sanitize()
-		var tablespace, accessMethod string
-		if err := tx.QueryRow(ctx, parentPlacementSQL, parent).Scan(&tablespace, &accessMethod); err != nil {
-			return fmt.Errorf("read the tablespace and access method of %s: %w", parent, err)
+		tablespace, accessMethod, err := lockParentPlacement(ctx, tx, parent)
+		if err != nil {
+			return err
 		}
 		create := createPartitionTableSQL(table, parent, tablespace, accessMethod)
 		f.started(progress.OperationBrief, create)
@@ -212,16 +219,17 @@ func requireNoRows(ctx context.Context, q querier, schema, name string) error {
 // refuseParent returns, before the table is created, the attach's refusals
 // that depend only on the parent: a parent that is not a partitioned table,
 // a DEFAULT partition whose rows the exclusion proof cannot prove or whose
-// write window the caller did not accept, and a bound the attach cannot
-// prove. Each would otherwise stop the run after the create, and leave an
-// empty table under the name for the operator to drop. A table under the
-// name that is already a partition is left to the attach, which finds a
-// table a finished run attached, or refuses one of another parent. A
-// standalone table under the name, which a stopped run leaves and its rerun
-// attaches, is read like a table still to create, so the dry run of a resume
-// reports the window the attach opens. opensWindow reports a DEFAULT
-// partition whose write window the caller accepted, which the attach will
-// open; it is false when a partition already stands under the name.
+// write window the caller did not accept, a DEFAULT partition at all for a
+// DEFAULT bound, and a bound the attach cannot prove. Each would otherwise
+// stop the run after the create, and leave an empty table under the name
+// for the operator to drop. A table under the name that is already a
+// partition is left to the attach, which finds a table a finished run
+// attached, or refuses one of another parent. A standalone table under the
+// name, which a stopped run leaves and its rerun attaches, is read like a
+// table still to create, so the dry run of a resume reports the window the
+// attach opens. opensWindow reports a DEFAULT partition whose write window
+// the caller accepted, which the attach will open; it is false when a
+// partition already stands under the name.
 func (f attachPartitionFlow) refuseParent(ctx context.Context, schema string) (opensWindow bool, err error) {
 	var parentOID uint32
 	err = briefTx{pool: f.pool}.run(ctx, "resolve the parent of the partition", f.searchPath, false, func(ctx context.Context, tx pgx.Tx) error {
@@ -237,15 +245,25 @@ func (f attachPartitionFlow) refuseParent(ctx context.Context, schema string) (o
 			return err
 		}
 		parentOID = parent.oid
-		deflt, err := resolveAttachDefault(ctx, tx, parent)
+		deflt, err := readAttachDefault(ctx, tx, parent)
 		if err != nil {
 			return err
 		}
-		if deflt.oid != 0 {
-			opensWindow = true
-			return f.refuseDefaultWindow(qualifiedName(deflt.schema, deflt.name))
+		if deflt.oid == 0 {
+			return nil
 		}
-		return nil
+		// A DEFAULT bound opens no window, and the attach refuses a second
+		// DEFAULT partition; refusing it here keeps the table uncreated. It
+		// is refused before the existing one's tree is read, which only a
+		// FOR VALUES bound proves.
+		if f.attach.Bound.Default {
+			return secondDefaultPartition(deflt)
+		}
+		if err := requireAttachDefaultTree(ctx, tx, deflt.oid, qualifiedName(deflt.schema, deflt.name)); err != nil {
+			return err
+		}
+		opensWindow = true
+		return f.refuseDefaultWindow(qualifiedName(deflt.schema, deflt.name))
 	})
 	if err != nil {
 		return false, err
@@ -262,12 +280,13 @@ func (f attachPartitionFlow) refuseParent(ctx context.Context, schema string) (o
 
 // AdmitCreatePartitionParent is the dry run's reading of the online create
 // of a partition's refusals that depend only on the parent, for a bare
-// CREATE TABLE schema.name PARTITION OF schema.parent FOR VALUES ..., read
-// from the live catalog on pool without the parent's lock: the checks the
-// run makes before it creates the table, in its order. A parent that is not
-// a partitioned table is ErrNotPartitionedTable, a DEFAULT partition whose
-// rows the exclusion proof cannot prove is ErrAttachPartitionTable, one
-// whose write window acceptDefaultWindow does not accept is
+// CREATE TABLE schema.name PARTITION OF schema.parent FOR VALUES ... or
+// DEFAULT, read from the live catalog on pool without the parent's lock: the
+// checks the run makes before it creates the table, in its order. A parent
+// that is not a partitioned table is ErrNotPartitionedTable, a DEFAULT
+// partition whose rows the exclusion proof cannot prove, or any DEFAULT
+// partition for a DEFAULT bound, is ErrAttachPartitionTable, one whose
+// write window acceptDefaultWindow does not accept is
 // ErrAttachPartitionDefaultWindow, and a bound the attach cannot prove
 // carries CodeAttachPartitionBoundUnprovable. A partition already under the
 // name is admitted, as the run leaves it to the attach; a standalone table
@@ -298,11 +317,33 @@ func AdmitCreatePartitionParent(ctx context.Context, pool *pgxpool.Pool, sql str
 		searchPath: AttemptSearchPath(attach.ParentSchema, nil),
 		opts:       AttachPartitionOptions{AcceptDefaultWriteWindow: acceptDefaultWindow},
 	}
-	schema := attach.Schema
-	if schema == "" {
-		schema = attach.ParentSchema
+	return f.refuseParent(ctx, partitionSchema(attach))
+}
+
+// partitionSchema is the schema the online create makes its table in: the
+// one the CREATE names, or, for an unqualified name, the parent's.
+func partitionSchema(attach statement.AttachPartition) string {
+	if attach.Schema == "" {
+		return attach.ParentSchema
 	}
-	return f.refuseParent(ctx, schema)
+	return attach.Schema
+}
+
+// lockParentPlacement locks the parent alone ACCESS SHARE in tx, not its
+// partitions, whose placement it does not read, and then reads the
+// tablespace and table access method it records for its partitions.
+// The LIKE that creates the table would take the same lock only when it
+// runs, so read before it, the placement could be one a SET TABLESPACE or
+// SET ACCESS METHOD on the parent replaces before the LIKE runs, which
+// would leave the table where the parent no longer places its partitions.
+func lockParentPlacement(ctx context.Context, tx pgx.Tx, parent string) (tablespace, accessMethod string, err error) {
+	if _, err := tx.Exec(ctx, "LOCK TABLE ONLY "+parent+" IN ACCESS SHARE MODE"); err != nil {
+		return "", "", fmt.Errorf("lock %s to read its tablespace and access method: %w", parent, err)
+	}
+	if err := tx.QueryRow(ctx, parentPlacementSQL, parent).Scan(&tablespace, &accessMethod); err != nil {
+		return "", "", fmt.Errorf("read the tablespace and access method of %s: %w", parent, err)
+	}
+	return tablespace, accessMethod, nil
 }
 
 // parentPlacementSQL reads the tablespace and table access method a

@@ -74,7 +74,7 @@ func TestMigrateDesiredDropsPartitionedIndexUnderAcceptedBlocking(t *testing.T) 
 	drop := fmt.Sprintf("DROP INDEX %s.events_kind_idx", schema)
 
 	cmd := desiredCommand(t, url, schema, eventsDesiredWithoutKindIndex)
-	diff := &DiffCmd{DBFlags: DBFlags{URL: url}, Schema: schema, Desired: cmd.Desired, JSON: true}
+	diff := &DiffCmd{URL: url, Schema: schema, Desired: cmd.Desired, JSON: true}
 	var out strings.Builder
 	require.ErrorIs(t, diff.run(t.Context(), &out), verdict.ErrRefused, "the plan stays refused")
 	var reviewed plan.Report
