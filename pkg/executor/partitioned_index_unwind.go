@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -450,12 +451,14 @@ func (f *partitionedIndexFlow) removeFailedLeftover(ctx context.Context, fault *
 // cancelled and awaited here. The recovery renames the index before it
 // drops it, so the index is read back by its OID and named as it is now,
 // with the DROP INDEX CONCURRENTLY that removes it; a rerun once the rows
-// are corrected recovers it as debris. An index that is gone was removed
-// after all, and an index never read by OID keeps the name it was built
-// under, which is still its own: the recovery had not reached it.
+// are corrected recovers it as debris. The read-back keeps
+// settleReadBackReserve of the step for itself, so it names the index
+// whether or not the stop finished in time. An index that is gone was
+// removed after all, and an index never read by OID keeps the name it was
+// built under, which is still its own: the recovery had not reached it.
 //
 // INV: LK-2 — this is one bounded step after the cap: it runs detached from
-// the ended context, capped at sessionCleanupTimeout, on one pooled session
+// the ended context, capped at sessionCleanupTimeout, on pooled sessions
 // outside any transaction, so no rollback follows it. A cleanup that the
 // cap cut short in this removal therefore returns at most
 // 2 × sessionCleanupTimeout after the stop, as cleanupContext states.
@@ -463,36 +466,53 @@ func (f *partitionedIndexFlow) settleFailedLeftover(ctx context.Context, oid uin
 	settle, cancel := context.WithTimeout(context.WithoutCancel(ctx), sessionCleanupTimeout)
 	defer cancel()
 	errs := []error{removeErr}
-	conn, err := f.pool.Acquire(settle)
-	if err != nil {
-		return ref, leftoverError(ref, append(errs, fmt.Errorf("acquire a session to settle the removal of index %s: %w", ref, err)))
-	}
-	defer conn.Release()
 	if interrupted, ok := errors.AsType[*concurrentDropInterruptedError](removeErr); ok {
-		if err := stopInterruptedDrop(settle, conn, interrupted); err != nil {
+		if err := f.stopInterruptedDropWithin(settle, interrupted); err != nil {
 			errs = append(errs, err)
 		}
 	}
 	if oid == 0 {
-		return ref, leftoverError(ref, errs)
+		return ref, leftoverError(ref, ref, errs)
 	}
-	facts, found, err := relationByOID(settle, conn, oid)
+	facts, found, err := relationByOID(settle, f.pool, oid)
 	if err != nil {
-		return ref, leftoverError(ref, append(errs, err))
+		stays := ref + ", or in the same schema as " + quarantineName(oid) + " if the recovery renamed it"
+		return ref, leftoverError(stays, ref, append(errs, err))
 	}
 	if !found {
 		// The drop finished before the cancel reached it.
 		return ref, nil
 	}
 	current := pgx.Identifier{facts.schema, facts.name}.Sanitize()
-	return current, leftoverError(current, errs)
+	stays := current
+	if current != ref {
+		stays = current + " (the recovery renamed it, so " + ref + " no longer exists)"
+	}
+	return current, leftoverError(stays, current, errs)
 }
 
-// leftoverError is why the failed build's invalid index ref stays, with the
-// statement that removes it.
-func leftoverError(ref string, errs []error) error {
+// settleReadBackReserve is the part of settleFailedLeftover's step kept for
+// reading the index back by OID after the interrupted drop's stop.
+const settleReadBackReserve = time.Second
+
+// stopInterruptedDropWithin stops drop's backend on a pooled session,
+// leaving settleReadBackReserve of ctx for the read-back that follows.
+func (f *partitionedIndexFlow) stopInterruptedDropWithin(ctx context.Context, drop *concurrentDropInterruptedError) error {
+	stop, cancel := context.WithTimeout(ctx, sessionCleanupTimeout-settleReadBackReserve)
+	defer cancel()
+	conn, err := f.pool.Acquire(stop)
+	if err != nil {
+		return fmt.Errorf("acquire a session to stop the interrupted drop on backend %d: %w", drop.pid, err)
+	}
+	defer conn.Release()
+	return stopInterruptedDrop(stop, conn, drop)
+}
+
+// leftoverError is why the failed build's invalid index stays, as stays
+// describes it, with the statement that removes it under drop.
+func leftoverError(stays, drop string, errs []error) error {
 	return fmt.Errorf("%w; the invalid index stays as %s: remove it with DROP INDEX CONCURRENTLY %s, or correct the rows and run the same statement again, which recovers it",
-		errors.Join(errs...), ref, ref)
+		errors.Join(errs...), stays, drop)
 }
 
 // stopInterruptedDrop cancels the backend of a DROP INDEX CONCURRENTLY whose

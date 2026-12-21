@@ -329,7 +329,9 @@ documents that mention it link here.
   rollback of the transaction the cap ended, or, when the cap ended the
   data-fault unwind's `DROP INDEX CONCURRENTLY` of the failed partition's invalid
   index, the cancel of that drop's backend, the wait until it stopped, and
-  the read-back of the index by OID, on one session outside any transaction.
+  the read-back of the index by OID, on pooled sessions outside any
+  transaction. The read-back keeps the last second of the step for itself,
+  so the index is named as it is now even when the wait runs out.
   The second runs only when the cap ended the removal itself; a cap spent
   before the removal began leaves the index under the name it was built
   with, and nothing to read back. A build cancelled from outside returns at
