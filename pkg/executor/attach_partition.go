@@ -120,6 +120,8 @@ type attachPartitionTarget struct {
 	st         statement.Statement
 	searchPath []string
 	parentOID  uint32
+	// parentIsPartition is set when the parent is itself a partition.
+	parentIsPartition bool
 	// bound is the proof on the table being attached. Its table is that
 	// table.
 	bound attachProof

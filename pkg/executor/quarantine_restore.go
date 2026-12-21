@@ -133,7 +133,7 @@ func ExecuteRestoreQuarantinedTable(ctx context.Context, pool *pgxpool.Pool, sch
 		return fmt.Errorf("restore quarantined table: %w", err)
 	}
 	err = executeWithLockRetry(ctx, retry, func(ctx context.Context) error {
-		return exclusiveTableAttempt(ctx, pool, quarantine, table, b, func(ctx context.Context, tx pgx.Tx, target string) error {
+		return exclusiveTableAttempt(ctx, pool, quarantine, table, b, tableMoved, func(ctx context.Context, tx pgx.Tx, target string) error {
 			return moveBack(ctx, tx, target, schema, keys, b)
 		})
 	}, sleepContext)
@@ -293,7 +293,7 @@ func quarantinedStatistics(ctx context.Context, tx pgx.Tx, target string, b Budg
 		  AND s.stxnamespace OPERATOR(pg_catalog.=) c.relnamespace
 		ORDER BY s.stxname`, target)
 	if err != nil {
-		return nil, dropTableError(err, b, "read the extended statistics of "+target)
+		return nil, dropTableError(err, b, tableMoved, "read the extended statistics of "+target)
 	}
 	statistics, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (pgx.Identifier, error) {
 		var schema, name string
@@ -301,7 +301,7 @@ func quarantinedStatistics(ctx context.Context, tx pgx.Tx, target string, b Budg
 		return pgx.Identifier{schema, name}, err
 	})
 	if err != nil {
-		return nil, dropTableError(err, b, "read the extended statistics of "+target)
+		return nil, dropTableError(err, b, tableMoved, "read the extended statistics of "+target)
 	}
 	return statistics, nil
 }
@@ -317,7 +317,7 @@ func restoreMoveError(err error, b Budget, what string) error {
 			return fmt.Errorf("%s: %w; nothing was moved: %w", what, ErrRestoreNameTaken, err)
 		}
 	}
-	return dropTableError(err, b, what)
+	return dropTableError(err, b, tableMoved, what)
 }
 
 // validateRestoredForeignKeys validates each key that was valid when it was

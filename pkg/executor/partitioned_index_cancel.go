@@ -12,6 +12,13 @@
 // attached to, with the data-fault unwind's proof and drop
 // (partitioned_index_unwind.go), on the cleanup context
 // runUnderParentLockThen gives it, and names what it leaves.
+//
+// An outside cancel ends a statement on one of the pool's sessions, never
+// the table lock's: the lock is held on a dedicated session of its own,
+// which Tracker.CancelBuild never signals and pg_cancel_backend on a build
+// session does not reach. The drop still proves the lock held by that
+// session inside its own transaction, and a lock already reported lost
+// drops nothing.
 
 package executor
 
@@ -21,6 +28,10 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+
+	"github.com/jackc/pgx/v5"
+
+	"github.com/block/pg-sprite/pkg/dbconn"
 )
 
 // PartitionedIndexCancelError is the partitioned index build's error when it
@@ -49,13 +60,14 @@ type PartitionedIndexCancelError struct {
 	// schema-qualified with every identifier quoted.
 	Removed []string
 	// Kept lists, the same way, the ON ONLY indexes the build left on
-	// purpose because partition indexes are attached under them: a rerun
-	// resumes from them. DROP INDEX on one also drops every partition index
+	// purpose because partition indexes are attached under them, or, valid,
+	// because the build finished before the stop: a rerun resumes from them
+	// or only confirms them. DROP INDEX on one also drops every partition index
 	// attached under it, discarding the work built before the stop.
 	Kept []string
 	// Remaining lists, the same way, the ON ONLY indexes of the build that
-	// the cleanup could not prove, lock, or reach within its cap, which are
-	// still in place. Each is removed with DROP INDEX and its name, which
+	// the cleanup could not prove, lock, or reach within its cap, or left
+	// because the table lock was lost, which are still in place. Each is removed with DROP INDEX and its name, which
 	// Error spells out.
 	Remaining []string
 	// Unwind is why an index remains; nil when Remaining is empty. It is
@@ -125,24 +137,28 @@ func (e *PartitionedIndexCancelError) Code() Code {
 	return CodeCancelledByCaller
 }
 
-// afterStop is the build's stopCleanup: it runs under the table lock after
-// the flow stopped with stopErr, on the cleanup context
+// afterStop is the build's stopCleanup: it runs after the flow stopped with
+// stopErr, before the table lock is released, on the cleanup context
 // runUnderParentLockThen gives it. A unique build stopped by a partition's
-// rows unwinds as it always did, now on a context a caller's cancel landing
+// rows unwinds as it always did, now on a context a cancel landing
 // mid-unwind cannot cut short; the data fault outranks a stop that came with
-// it. A stop by the caller, or a partition's build cancelled from outside,
+// it, and with the lock lost it changes nothing and the lost lock decides the
+// outcome. A stop by the caller, or a partition's build cancelled from outside,
 // gets cancelCleanup: who ended the build changes nothing about which
 // indexes are the build's own. Every other stop keeps its prefix for a rerun
 // and is returned as it is.
-func (f *partitionedIndexFlow) afterStop(ctx context.Context, stopErr, callerCause error) error {
+func (f *partitionedIndexFlow) afterStop(ctx context.Context, stopErr, callerCause error, lock *dbconn.TableLockSession) error {
 	if f.uniqueDataFault(stopErr) != nil {
-		return f.unwindUniqueDataFault(ctx, stopErr)
+		if lock.Err() != nil {
+			return stopErr
+		}
+		return f.unwindUniqueDataFault(ctx, stopErr, lock)
 	}
 	if callerCause != nil {
-		return f.cancelCleanup(ctx, stopErr, callerCause)
+		return f.cancelCleanup(ctx, stopErr, callerCause, lock)
 	}
 	if errors.Is(stopErr, ErrCancelledExternally) {
-		return f.cancelCleanup(ctx, stopErr, nil)
+		return f.cancelCleanup(ctx, stopErr, nil, lock)
 	}
 	return stopErr
 }
@@ -152,9 +168,11 @@ func (f *partitionedIndexFlow) afterStop(ctx context.Context, stopErr, callerCau
 // attached to: the parent's, which this run created or resumed, and each
 // sub-partitioned partition's the walk was inside. The proof and the drop
 // are the data-fault unwind's (removeUnwindRoots), scoped to unattached
-// roots, in one transaction whose lock waits each stay under the session's
-// lock_timeout, all within ctx's cap.
-func (f *partitionedIndexFlow) cancelCleanup(ctx context.Context, stopErr, callerCause error) error {
+// roots, in one transaction that first proves the table lock held by its own
+// session, and whose lock waits each stay under the session's lock_timeout,
+// all within ctx's cap. With the lock already reported lost it drops nothing
+// and names every root as remaining.
+func (f *partitionedIndexFlow) cancelCleanup(ctx context.Context, stopErr, callerCause error, lock *dbconn.TableLockSession) error {
 	out := &PartitionedIndexCancelError{Err: stopErr, Cause: callerCause}
 	if !f.req.unique {
 		return out
@@ -163,7 +181,15 @@ func (f *partitionedIndexFlow) cancelCleanup(ctx context.Context, stopErr, calle
 	if len(roots) == 0 {
 		return out
 	}
-	out.Removed, out.Kept, out.Remaining, out.Unwind = f.unwindRoots(ctx, roots, unwindUnattachedOnly)
+	if lost := lock.Err(); lost != nil {
+		for _, root := range roots {
+			out.Remaining = append(out.Remaining, pgx.Identifier{root.schema, root.name}.Sanitize())
+		}
+		out.Unwind = fmt.Errorf("%w: the table lock was lost, so nothing proves another run is excluded and the build drops nothing: %w",
+			ErrPartitionedIndexUnwindUnproven, lost)
+		return out
+	}
+	out.Removed, out.Kept, out.Remaining, out.Unwind = f.unwindRoots(ctx, roots, unwindUnattachedOnly, lock)
 	if out.Unwind != nil && errors.Is(context.Cause(ctx), errCleanupBudgetSpent) {
 		out.Unwind = fmt.Errorf("%w (%s): %w", errCleanupBudgetSpent, sessionCleanupTimeout, out.Unwind)
 	}
@@ -179,6 +205,20 @@ func (f *partitionedIndexFlow) cancelCleanup(ctx context.Context, stopErr, calle
 // nothing to remove or report. A failed read of the catalog leaves every
 // index to the proof, which reports each it cannot find.
 func (f *partitionedIndexFlow) presentCancelRoots(ctx context.Context) []relationFacts {
+	roots := f.openOnlyIndexes()
+	present, err := f.presentRoots(ctx, roots)
+	if err != nil {
+		return roots
+	}
+	return slices.DeleteFunc(roots, func(r relationFacts) bool { return !present[r.oid] })
+}
+
+// openOnlyIndexes is the build's ON ONLY indexes not yet attached, as far as
+// the run knows them: the parent's once the build created or resumed it,
+// falling back to the one it created when it stopped before reading it
+// back, then every sub-partitioned partition's index the walk is inside,
+// outermost first.
+func (f *partitionedIndexFlow) openOnlyIndexes() []relationFacts {
 	parent := f.parent
 	if parent.oid == 0 {
 		parent = f.createdParent
@@ -187,10 +227,5 @@ func (f *partitionedIndexFlow) presentCancelRoots(ctx context.Context) []relatio
 	if parent.oid != 0 {
 		roots = append(roots, parent)
 	}
-	roots = append(roots, f.openSubIndexes...)
-	present, err := f.presentRoots(ctx, roots)
-	if err != nil {
-		return roots
-	}
-	return slices.DeleteFunc(roots, func(r relationFacts) bool { return !present[r.oid] })
+	return append(roots, f.openSubIndexes...)
 }

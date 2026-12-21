@@ -119,20 +119,20 @@ func validateQuarantine(schema, quarantine string) error {
 // drops target's foreign keys to other tables, then creates the schema
 // quarantine and moves target and its extended statistics into it.
 func quarantineTableStatement(quarantine string) removeTable {
-	return func(ctx context.Context, tx pgx.Tx, target string, b Budget) error {
+	return removeTable{outcome: tableMoved, run: func(ctx context.Context, tx pgx.Tx, target string, b Budget) error {
 		// INV: RF-10 — nothing the plan did not review is touched: a view
 		// that reads the table or another table's foreign key to it would
 		// keep depending on the quarantined copy, where the drop refuses
 		// them, so the drop is tried first and rolled back, and the server
 		// judges the dependents exactly as it judges a drop.
 		if _, err := tx.Exec(ctx, "SAVEPOINT pgsprite_quarantine_probe"); err != nil {
-			return dropTableError(err, b, "open the drop probe of "+target)
+			return dropTableError(err, b, tableMoved, "open the drop probe of "+target)
 		}
 		if _, err := tx.Exec(ctx, "DROP TABLE "+target); err != nil {
-			return dropTableError(err, b, "DROP TABLE "+target+" (rolled back, to prove the table can be dropped)")
+			return dropTableError(err, b, tableMoved, "DROP TABLE "+target+" (rolled back, to prove the table can be dropped)")
 		}
 		if _, err := tx.Exec(ctx, "ROLLBACK TO SAVEPOINT pgsprite_quarantine_probe"); err != nil {
-			return dropTableError(err, b, "roll back the drop probe of "+target)
+			return dropTableError(err, b, tableMoved, "roll back the drop probe of "+target)
 		}
 		if err := dropOutgoingForeignKeys(ctx, tx, target, b); err != nil {
 			return err
@@ -140,18 +140,18 @@ func quarantineTableStatement(quarantine string) removeTable {
 		dest := pgx.Identifier{quarantine}.Sanitize()
 		if _, err := tx.Exec(ctx, "CREATE SCHEMA "+dest); err != nil {
 			if isSchemaTaken(err) {
-				return fmt.Errorf("%w: %s; nothing was moved: %w", ErrQuarantineSchemaExists, dest, err)
+				return fmt.Errorf("%w: %s; %s: %w", ErrQuarantineSchemaExists, dest, tableMoved.nothing(), err)
 			}
-			return dropTableError(err, b, "CREATE SCHEMA "+dest)
+			return dropTableError(err, b, tableMoved, "CREATE SCHEMA "+dest)
 		}
 		if err := moveExtendedStatistics(ctx, tx, target, dest, b); err != nil {
 			return err
 		}
 		if _, err := tx.Exec(ctx, "ALTER TABLE "+target+" SET SCHEMA "+dest); err != nil {
-			return dropTableError(err, b, "ALTER TABLE "+target+" SET SCHEMA "+dest)
+			return dropTableError(err, b, tableMoved, "ALTER TABLE "+target+" SET SCHEMA "+dest)
 		}
 		return nil
-	}
+	}}
 }
 
 // isSchemaTaken reports whether CREATE SCHEMA failed because the name is
@@ -180,16 +180,16 @@ func dropOutgoingForeignKeys(ctx context.Context, tx pgx.Tx, target string, b Bu
 		  AND c.confrelid OPERATOR(pg_catalog.<>) c.conrelid
 		ORDER BY c.conname`, target)
 	if err != nil {
-		return dropTableError(err, b, "read the foreign keys of "+target)
+		return dropTableError(err, b, tableMoved, "read the foreign keys of "+target)
 	}
 	names, err := pgx.CollectRows(rows, pgx.RowTo[string])
 	if err != nil {
-		return dropTableError(err, b, "read the foreign keys of "+target)
+		return dropTableError(err, b, tableMoved, "read the foreign keys of "+target)
 	}
 	for _, name := range names {
 		statement := "ALTER TABLE " + target + " DROP CONSTRAINT " + pgx.Identifier{name}.Sanitize()
 		if _, err := tx.Exec(ctx, statement); err != nil {
-			return dropTableError(err, b, statement)
+			return dropTableError(err, b, tableMoved, statement)
 		}
 	}
 	return nil
@@ -209,7 +209,7 @@ func moveExtendedStatistics(ctx context.Context, tx pgx.Tx, target, dest string,
 		WHERE s.stxrelid OPERATOR(pg_catalog.=) $1::pg_catalog.regclass
 		ORDER BY n.nspname, s.stxname`, target)
 	if err != nil {
-		return dropTableError(err, b, "read the extended statistics of "+target)
+		return dropTableError(err, b, tableMoved, "read the extended statistics of "+target)
 	}
 	statistics, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (pgx.Identifier, error) {
 		var schema, name string
@@ -217,12 +217,12 @@ func moveExtendedStatistics(ctx context.Context, tx pgx.Tx, target, dest string,
 		return pgx.Identifier{schema, name}, err
 	})
 	if err != nil {
-		return dropTableError(err, b, "read the extended statistics of "+target)
+		return dropTableError(err, b, tableMoved, "read the extended statistics of "+target)
 	}
 	for _, stat := range statistics {
 		statement := "ALTER STATISTICS " + stat.Sanitize() + " SET SCHEMA " + dest
 		if _, err := tx.Exec(ctx, statement); err != nil {
-			return dropTableError(err, b, statement)
+			return dropTableError(err, b, tableMoved, statement)
 		}
 	}
 	return nil

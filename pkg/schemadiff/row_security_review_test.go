@@ -54,6 +54,61 @@ func TestReviewRestrictiveToPermissiveMayWidenAccess(t *testing.T) {
 	assert.Equal(t, schemadiff.AccessMayWiden, r.Changes[0].Impact)
 }
 
+// Opening a table to anon, Supabase-style: the SELECT policy now grants to
+// anon too, and the restrictive policy that denied anon every row is gone.
+// Each change lets anon read rows it could not, so both may widen access.
+func TestReviewGrantingAnonMayWidenAccess(t *testing.T) {
+	yes, no := "true", "false"
+	live := schemadiff.Model{Table: "notes", RowSecurity: schemadiff.RowSecurity{Enabled: true, Policies: []schemadiff.Policy{
+		{Name: "No anon", Command: schemadiff.PolicyAll, Roles: []string{"anon"}, Using: &no},
+		{Name: "Read notes", Command: schemadiff.PolicySelect, Permissive: true, Roles: []string{"authenticated"}, Using: &yes},
+	}}}
+	desired := schemadiff.Model{Table: "notes", RowSecurity: schemadiff.RowSecurity{Enabled: true, Policies: []schemadiff.Policy{
+		{Name: "Read notes", Command: schemadiff.PolicySelect, Permissive: true, Roles: []string{"anon", "authenticated"}, Using: &yes},
+	}}}
+	r, err := schemadiff.ReviewRowSecurity("public", live, desired)
+	require.NoError(t, err)
+	require.Len(t, r.Changes, 2)
+	assert.Equal(t, schemadiff.SecurityPolicyRemoved, r.Changes[0].Kind)
+	assert.Equal(t, schemadiff.AccessMayWiden, r.Changes[0].Impact)
+	assert.Equal(t, schemadiff.SecurityPolicyChanged, r.Changes[1].Kind)
+	assert.Equal(t, "Read notes", r.Changes[1].Policy)
+	assert.Equal(t, schemadiff.AccessMayWiden, r.Changes[1].Impact)
+}
+
+// A restrictive policy that stops applying to a role lets that role past it.
+func TestReviewRestrictiveDroppingARoleMayWidenAccess(t *testing.T) {
+	no := "false"
+	live := schemadiff.Model{Table: "notes", RowSecurity: schemadiff.RowSecurity{Policies: []schemadiff.Policy{
+		{Name: "No guests", Command: schemadiff.PolicyAll, Roles: []string{"anon", "guest"}, Using: &no},
+	}}}
+	desired := live
+	desired.RowSecurity.Policies = []schemadiff.Policy{
+		{Name: "No guests", Command: schemadiff.PolicyAll, Roles: []string{"guest"}, Using: &no},
+	}
+	r, err := schemadiff.ReviewRowSecurity("public", live, desired)
+	require.NoError(t, err)
+	require.Len(t, r.Changes, 1)
+	assert.Equal(t, schemadiff.AccessMayWiden, r.Changes[0].Impact)
+}
+
+// A permissive policy granted to PUBLIC already reaches every role, so
+// naming one beside it grants nothing new and stays review-required.
+func TestReviewNamingARoleBesidePublicNeedsReview(t *testing.T) {
+	yes := "true"
+	live := schemadiff.Model{Table: "notes", RowSecurity: schemadiff.RowSecurity{Policies: []schemadiff.Policy{
+		{Name: "Read notes", Command: schemadiff.PolicySelect, Permissive: true, Roles: []string{"public"}, Using: &yes},
+	}}}
+	desired := live
+	desired.RowSecurity.Policies = []schemadiff.Policy{
+		{Name: "Read notes", Command: schemadiff.PolicySelect, Permissive: true, Roles: []string{"anon", "public"}, Using: &yes},
+	}
+	r, err := schemadiff.ReviewRowSecurity("public", live, desired)
+	require.NoError(t, err)
+	require.Len(t, r.Changes, 1)
+	assert.Equal(t, schemadiff.AccessReviewRequired, r.Changes[0].Impact)
+}
+
 func TestReviewUnsupportedTableComparisonIsExplicit(t *testing.T) {
 	live := schemadiff.Model{Table: "documents"}
 	desired := live

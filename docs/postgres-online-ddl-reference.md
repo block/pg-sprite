@@ -361,6 +361,14 @@ ALTER TABLE events_2027_01 DROP CONSTRAINT events_2027_01_bound;
 ALTER TABLE events_default DROP CONSTRAINT events_default_not_2027_01;
 ```
 
+- Under a parent that is itself a partition, the server proves the new partition's bound
+  ANDed with the parent's own partition constraint, its bound and every ancestor's, so
+  step 3's `CHECK` must imply both, or the attach scans the table. AND in each ancestor's
+  bound written as a `CHECK` the way step 3 writes the new one, comparing under the
+  ancestor key's collation where it names one: the text `pg_get_partition_constraintdef`
+  prints for the parent drops an ancestor key's collation, so a `CHECK` copied from it
+  compares under the column's own and proves nothing. Step 4's `CHECK` on the parent's
+  `DEFAULT` partition stays the `NOT` of the new bound alone.
 - Each statement commits on its own. Step 4's `ADD … NOT VALID` takes a brief ACCESS
   EXCLUSIVE on the `DEFAULT` partition; its `VALIDATE` scans it under SHARE UPDATE
   EXCLUSIVE, so reads and writes continue.
@@ -1216,6 +1224,23 @@ Every other foreign-key change runs. A key the desired file drops runs as a
 destructive `DROP CONSTRAINT`; a key it adds runs as
 `ADD CONSTRAINT ... NOT VALID` followed by `VALIDATE CONSTRAINT`; and a
 changed key runs as the drop and the add.
+
+### `foreign-key-refused`
+
+| Verdict | Lock | Scan / rewrite | Dry-run exit |
+|---|---|---|---|
+| refused — never executed | — | — | 2 |
+
+The run was given `--refuse-foreign-keys` (`PGSPRITE_REFUSE_FOREIGN_KEYS`), a
+rule a project turns on to keep foreign keys out of its schema, and the plan
+adds one: an `ALTER TABLE ... ADD FOREIGN KEY`, or the `CREATE TABLE` of a new
+table that declares one. The class is `project-rule`. A key the live table
+already has, kept as it is, is not refused, and neither is its drop. Changing
+a key, or moving it to a new name, plans an added key, so it is refused. A
+statement pg-sprite refuses for its own reasons keeps that reason. A file with row security
+is refused whole when it declares a foreign key, even one the live table
+already has. Remove the key from the desired file, or drop the flag for this
+run. The flag is off by default.
 
 ### `table-not-found`
 

@@ -413,6 +413,8 @@ func TestCodePermanentClassifiesEveryCode(t *testing.T) {
 		executor.CodeAttachPartitionUnderAnotherBound:       true,
 		executor.CodeAttachPartitionParentChanged:           false,
 		executor.CodeAttachPartitionNotReady:                false,
+		executor.CodePartitionedRetypeIndexShape:            true,
+		executor.CodePartitionedRetypeTreeChanged:           false,
 		executor.CodePartitionedIndexUnsettled:              false,
 		executor.CodeEmptySequence:                          true,
 		executor.CodeUnsupportedSequenceStep:                true,

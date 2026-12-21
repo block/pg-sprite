@@ -352,8 +352,11 @@ type attachPartitionFlow struct {
 // attachResolved is what the flow resolved under the lock.
 type attachResolved struct {
 	parentOID uint32
-	table     relationFacts
-	deflt     relationFacts
+	// parentIsPartition is set when the parent is itself a partition, so
+	// the table's proof carries the parent's own partition constraint.
+	parentIsPartition bool
+	table             relationFacts
+	deflt             relationFacts
 }
 
 func (f attachPartitionFlow) run(ctx context.Context) error {
@@ -410,7 +413,7 @@ func (f attachPartitionFlow) resolveTarget(ctx context.Context) (attachTable, at
 		return table, attachedDefault{}, attachPartitionTarget{}, err
 	}
 	return table, attachedDefault{}, attachPartitionTarget{st: f.st, searchPath: f.searchPath, parentOID: r.parentOID,
-		bound: bound, partitioned: table.partitioned, deflt: deflt, empty: f.create}, nil
+		parentIsPartition: r.parentIsPartition, bound: bound, partitioned: table.partitioned, deflt: deflt, empty: f.create}, nil
 }
 
 // attachTable is the table the attach resolved.
@@ -555,6 +558,7 @@ func (f attachPartitionFlow) resolve(ctx context.Context) (attachResolved, error
 			return err
 		}
 		r.parentOID = parent.oid
+		r.parentIsPartition = parent.isPartition
 		tableOID, err := resolveAttachName(ctx, tx, f.attach.Schema, f.attach.Name)
 		if err != nil {
 			return err
@@ -739,8 +743,9 @@ func (f attachPartitionFlow) prepare(ctx context.Context, parentOID uint32, m at
 		return err
 	}
 	proof, err := ensureAttachProof(ctx, f.pool, target.bound, f.opts.Validate, f.opts.HolderWait, f.tracker, f.started)
-	if violation, ok := errors.AsType[*AttachProofViolationError](err); ok && f.attach.Bound.Default {
-		violation.DefaultBound = true
+	if violation, ok := errors.AsType[*AttachProofViolationError](err); ok {
+		violation.DefaultBound = f.attach.Bound.Default
+		violation.ParentIsPartition = target.parentIsPartition
 	}
 	if err != nil {
 		return err

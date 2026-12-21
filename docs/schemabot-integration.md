@@ -110,6 +110,16 @@ implementation time):
   `blocked`. `DispositionUnavailable` — the change needs a path its backend does not carry in
   this build — is *not* "this change is fine" and must also surface as `blocked`, never as a
   green plan a merge gate can pass. Pin this with a test at the adapter boundary, not just a mapping table.
+- **Tell a refused desired file from a failure with `executor.IsDesiredFileRefusal`.** It
+  answers from the closed set `migrate.DesiredFileRefusal` classifies (the parser's
+  whole-file refusals, the planner's shape refusals, a change the diff does not derive, and
+  a schema that does not exist), so an adapter that does not import `pkg/migrate` need not
+  list the sentinels itself, and a refusal pg-sprite adds later is answered without an
+  adapter change. A syntax error or a qualified name is an input error, not a refusal.
+  `false` is not "retry": it also covers declines outside the set that the author fixes by
+  editing the file (a foreign key to a table that does not exist or into a system schema, a
+  policy that reads its table back, an untyped `schemadiff.ErrUnsupportedChange`), so an
+  adapter that refuses those keeps its own check for them.
 - **Plan needs a write-capable connection.** SchemaBot's plan path is generally understood as
   read-only against the target, but `diffplan.Plan` executes the desired DDL in an
   always-rolled-back scratch schema on the target database, so the engine role needs `CREATE`
@@ -763,17 +773,19 @@ run stands" from "not reported" records the binary's version beside the verdict.
 
 A `partitioned-index-rebuild` refusal names, in `partitioned_indexes`, every partitioned index
 that reads the retyped column, in name order, so an adapter can tell the operator which
-index stands in the way, and whether dropping it is a way forward, without parsing `detail`.
-Each entry has `name`, the index schema-qualified with every identifier quoted, as `DROP
-INDEX` takes it; `kind`, `plain` for a standalone index that enforces nothing, `unique` for a
-standalone unique index, or `constraint` for the index a primary key, unique, or exclusion
-constraint is backed by; and `constraint`, that constraint's name, quoted, present only under
-`kind: constraint`. The drop-first path (drop the index in a run of its own, retype, recreate
-it) runs the change without the tree-wide lock only when every entry is `plain`
-(`preflight.PartitionedIndex.Droppable`), and `detail` offers it only then: while a unique
-index is gone duplicates can be written and its rebuild then fails on them, and PostgreSQL
-drops a constraint's index only with its constraint, so with any other kind the `detail`
-offers only the locked `--force` run, or a change that keeps the values unique throughout.
+index stands in the way, without parsing `detail`. Each entry has `name`, the index
+schema-qualified with every identifier quoted; `kind`, `plain` for a standalone index that
+enforces nothing, `unique` for a standalone unique index, or `constraint` for the index a
+primary key, unique, or exclusion constraint is backed by; and `constraint`, that
+constraint's name, quoted, present only under `kind: constraint`. `migrate.Run` runs a
+statement that only retypes columns online when every entry would be `plain` or `unique`: it
+builds a copy of each partition's index concurrently, then retypes the column and attaches
+the copies in one brief transaction, and needs `Options.Connection` to open the build
+sessions. So a refusal whose entries are all `plain` or `unique` came from a statement that
+does more than retype, a resumed or forced run, the desired-state door, or a partition's
+index whose shape the copy cannot carry; one with a `constraint` entry offers only the
+locked `--force` run, or a change that keeps the values unique throughout, since PostgreSQL
+ties a constraint's index to its constraint.
 `migrate.Run` sets `Verdict.PartitionedIndexes`; `migrate.RunDesired` and
 `AdmitPlanCopySwapRoute` set `DesiredResult.PartitionedIndexes` (`partitioned_indexes` in its
 JSON) over every statement the plan routes there. The indexes ride on the planner's
@@ -1000,7 +1012,7 @@ Route each outcome by its code (`executor.OutcomeCode`), never by error text:
 | `table-lock-unconfirmed` | nothing | no, permanent | A role cannot see when the session holding the table lock started, so the build cannot confirm the lock is its own. When it is the lock session's own role, because the `dbconn.Config` logs in as one role and runs as another (`dbconn.ErrSessionStartHidden`, refused before the lock is taken), connect as that role directly, or grant it `pg_read_all_stats`, which also lets it read every session's query text and statistics across the cluster. When it is the pool's role (`executor.ErrTableLockUnconfirmed`), connect the pool as the role the `dbconn.Config` uses, or grant the pool's role `pg_read_all_stats`. Then rerun |
 | `partitioned-index-name-taken` | whatever was finished | no, permanent | A relation that is not the requested index holds a name the build needs. The build never renames or drops it; an operator removes or renames the occupant, then the same statement resumes |
 | `partitioned-index-unsettled` | everything finished | yes, after a wait | Partitions kept appearing faster than the build covered them. Retry the same statement; if it repeats, involve an operator to stop whatever is creating partitions |
-| `invariant-violation` | whatever was finished; nothing on a table that was swapped in | no | The build refused to act on what it could not prove, and an adapter treats every case the same way: stop and surface the error to an operator, who reads its text (the text is for the operator, not for routing). The cases are: a table, partition, or index changed under the build while it ran (ST-7); a concurrent build landed on a replacement table, and its index is left in place and named, because the build cannot prove the index is its own; a partition was detached, renamed, or replaced after its index was built, and the error gives the last-known names of the index and the partition; the `dbconn.Config` and the pool reach different databases or servers, caught before any step (LK-1); the lock session dropped mid-run (LK-1), which also matches `errors.Is(err, dbconn.ErrTableLockLost)`, and the interrupted step can leave an invalid index or a commit whose outcome is unknown, which the rerun removes or reads under its own proof; or the catalog holds what the build does not recognize, such as an invalid attached partition index. The operator inspects the catalog (the parent's index and its partitions), repairs or fixes the wiring, re-plans, and reruns |
+| `invariant-violation` | whatever was finished; nothing on a table that was swapped in | no | The build refused to act on what it could not prove, and an adapter treats every case the same way: stop and surface the error to an operator, who reads its text (the error text is for the operator, not for routing; typed fields such as `partitioned_index_lock_lost` are for a host to read). The cases are: a table, partition, or index changed under the build while it ran (ST-7); a concurrent build landed on a replacement table, and its index is left in place and named, because the build cannot prove the index is its own; a partition was detached, renamed, or replaced after its index was built, and the error gives the last-known names of the index and the partition; the `dbconn.Config` and the pool reach different databases or servers, caught before any step (LK-1); the lock session dropped mid-run (LK-1), which also matches `errors.Is(err, dbconn.ErrTableLockLost)`, and the interrupted step can leave an invalid index or a commit whose outcome is unknown, which the rerun removes or reads under its own proof — the build drops nothing without the lock, and `errors.AsType[*executor.PartitionedIndexLockLostError]` yields `Leftovers`, each of the build's indexes that is still in place and invalid (the parent's, created or resumed, and an unattached sub-partitioned partition's `ON ONLY` index, the failed partition build's own invalid index) with `Drop`, the exact `DROP INDEX` or `DROP INDEX CONCURRENTLY` that removes it, and `Step`, the interrupted step's error, kept out of the error chain so it never routes the outcome, and `migrate.Run`'s verdict carries the same leftovers in `partitioned_index_lock_lost` (`verdict.PartitionedIndexLockLost`), whose `remaining` gives each one's `index` and `table`, schema-qualified with every identifier quoted, its `drop`, and `partitioned: true` for an `ON ONLY` index, whose `DROP INDEX` also drops the partition indexes attached under it (unlike the cancel and fault fields, whose `remaining` is a list of names, each entry here is an object), with `unverified: true` when the build could not read back what it left (`ReadBack`), so an entry may already be gone; or the catalog holds what the build does not recognize, such as an invalid attached partition index. The operator inspects the catalog (the parent's index and its partitions), repairs or fixes the wiring, re-plans, and reruns |
 | `invalid-index-*` | the invalid index | per the [invalid-index table](#invalid-index-outcomes-of-a-concurrent-index-build) | A partition's concurrent build left an invalid index. A rerun removes a leftover it proves abandoned and builds again, so there is no separate recovery call; the codes that say no (`invalid-index-build-in-flight`, `invalid-index-other-table`, `invalid-index-not-droppable`, `invalid-index-unproven`) route as in that table |
 | `data-fault` | a unique build: nothing (`unwound: true`), or the indexes `remaining` names; any other build: the parent's invalid index, the partition indexes built before the stop, and the failed partition's invalid index | with `resumable: true`, yes once the rows are corrected; with `resumable: false`, inspect the index first; never `--restart` | A partition's rows broke the index (duplicate values under a unique index, or an index expression raising on a row). `migrate.Run`'s failed verdict carries `partitioned_index_fault`: `index` and `partition` name the partition's index and the partition it sits on. A unique build removes what it made before it returns, because PostgreSQL would copy the parent's invalid index onto every partition created later as a valid unique index: `unwound: true` says nothing remains and the rerun starts from the beginning; `remaining` lists what it could not remove, and the returned error is an `*executor.PartitionedIndexUnwindError` whose `Unwind` says why (a `*executor.BudgetError`, or `executor.ErrPartitionedIndexUnwindUnproven` for an index it could not prove its own, such as one adopted from a partition). `resumable: true` says the rerun handles what is left itself and resumes. Correct the partition's rows, then run the same statement again. With `resumable: false` the run could not prove the failed build's index its own and names no partition: inspect it first ([runbook](invalid-index-recovery.md#a-build-that-failed-on-its-rows-data-fault)) |
 | `cancelled-by-caller`, `cancelled-externally` | the partition indexes built before the stop, and the invalid index of the partition build the stop interrupted; for a unique build, the `ON ONLY` indexes `partitioned_index_cancel` lists as `kept` or `remaining` | yes | Run the same statement again. If `kept` or `remaining` is set, that unfinished unique index is copied onto every partition created meanwhile, so resume promptly, or back out with the named `DROP INDEX`, which for a `kept` index also drops the partition indexes attached under it ([a stopped unique build](partitioned-index-build-design.md#a-stopped-unique-build)) |
@@ -1264,7 +1276,10 @@ which a host reads with `errors.As` rather than parsing the error text.
 failed verdict, so `errors.As` finds it from either. `Schema` and `Table` name the table the
 `CHECK` is on, `Constraint` its exact name, and `Kind` which proof it is
 (`AttachProofViolationBound`, `AttachProofViolationDefault`, `AttachProofViolationParent`, or
-`AttachProofViolationNotNull`). A host that meets a `Kind` it does not know treats it as rows to
+`AttachProofViolationNotNull`). Under a parent that is itself a partition the bound proof also
+carries the parent's own partition constraint, and `ParentIsPartition` is set: the rows may lie
+inside the bound and outside that constraint, under another partition of an ancestor, so a host
+names both. A host that meets a `Kind` it does not know treats it as rows to
 fix on the table and `CHECK` the error names. For the `DEFAULT` partition's proof, `DropErr` is
 the failure of the step's own drop of the `CHECK`; the run tries the drop once more before it
 returns, and the returned error says whether that drop removed it. The outcome code is
@@ -1377,7 +1392,8 @@ partitioned table to (`partitioned-key-build`), and the foreign key build, which
 a foreign key on a partitioned table to before PostgreSQL 18 (`partitioned-foreign-key-build`),
 and the online attach, which `migrate.Run` routes a lone `ATTACH PARTITION ... FOR VALUES` to
 (`online-attach`), and the online create of a partition, which `migrate.Run` routes a bare
-`CREATE TABLE ... PARTITION OF ... FOR VALUES` or `... DEFAULT` to (`online-create-partition`).
+`CREATE TABLE ... PARTITION OF ... FOR VALUES` or `... DEFAULT` to (`online-create-partition`), and the online retype of a partitioned table's columns, which `migrate.Run` routes an `ALTER TABLE` of
+`ALTER COLUMN TYPE`s that plain or unique partitioned indexes read to (`partitioned-retype`).
 Each build takes
 the parent's table lock on a dedicated session, which the pool cannot supply, so the adapter
 sets `migrate.Options.Connection` to the `dbconn.Config` the pool was dialed with. It must
@@ -1387,7 +1403,11 @@ sessions of the database it was taken in. The CLI sets it; a library caller that
 A caller that sets `dbconn.Config.RequirePQTLS` on its pool sets it on
 `Options.Connection` and `Options.CopySwap.Connection` too: each `Config` holds only the
 connections dialed from it, and the run does not compare their TLS settings, so a session
-dialed from one without it connects over whatever TLS that `Config` allows.
+dialed from one without it connects over whatever TLS that `Config` allows. A connection the
+requirement refuses fails with an error that matches `errors.Is(err, dbconn.ErrNoPQTLS)`: it
+is permanent, `dbconn.Retryable` reports it as not transient, and the fix is the server's TLS
+configuration or, when the message says so, this process's `GODEBUG`, so route it as a
+wiring failure, not as an outcome to retry.
 
 Two wiring errors stop the run with no verdict and nothing executed. Both are mistakes no retry
 corrects, so fix the wiring rather than routing either as an outcome:

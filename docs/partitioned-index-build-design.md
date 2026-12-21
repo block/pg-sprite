@@ -282,6 +282,21 @@ documents that mention it link here.
   are never dropped. An index whose creating `COMMIT` returned an unknown
   outcome is proven like any other; one the catalog no longer holds is left
   out, since a create that never committed made nothing.
+- **The table lock is proven inside the drop's transaction.** The table's
+  advisory lock is held on a dedicated session dialed from the
+  `dbconn.Config`, not on a pool session, so neither stop reaches it:
+  `Tracker.CancelBuild` signals only the backend of the concurrent build it is
+  tracking, and `pg_cancel_backend` cancels a statement without ending its
+  connection. The keepalive that watches the lock reports a loss only some
+  time after it, though, so the transaction first proves, under the tree's
+  lock, that the advisory lock is held in the pool's database by the lock's
+  own session, matched by PID and backend start (LK-1), the check the build
+  runs before its first step. A lock the keepalive has already reported lost
+  runs no transaction. Either way nothing is dropped, every root is named in
+  `Remaining` with its `DROP INDEX`, and a lost lock makes the outcome
+  `invariant-violation` as it always does, with the leftovers typed on
+  `*PartitionedIndexLockLostError` ([locks and budgets](#locks-and-budgets)).
+  The data-fault unwind runs the same check.
 - **Kept is a trade, and the cost of undoing it is named.** A stop after the
   first partition's index is attached keeps the parent's index, so on a table
   with many partitions it usually is kept: hours of built partition indexes are
@@ -289,18 +304,24 @@ documents that mention it link here.
   then every partition created under the table gets a valid copy of it. The
   error and the verdict name the `DROP INDEX` that backs out instead, and say
   that it drops every partition index attached under the parent's with it.
+  A stop that lands after the last attach, in the build's final reads, finds
+  the parent's index valid: the build finished, so it is kept the same way
+  and nothing is named as remaining, and the rerun only confirms it.
 - **Bounded.** The cleanup runs on a context detached from the caller's
   cancellation (`context.WithoutCancel`) and ended if the table lock is lost.
-  After a caller's stop it is capped at `sessionCleanupTimeout` (5 s) for the
-  whole cleanup however many partitions there are, counted from the later of
-  the stop and the cleanup's start. The cap is longer than
+  It is capped at `sessionCleanupTimeout` (5 s) for the whole cleanup however
+  many partitions there are: after a caller's stop, counted from the later of
+  the stop and the cleanup's start, and after a stop from outside, from the
+  cleanup's start, since nothing else would end it while the caller waits. The cap is longer than
   `dbconn.DefaultLockTimeout`, so under the default budgets one drop can wait
   out its whole `lock_timeout` and still be reported. A build its caller stops
   therefore returns at most 2 × `sessionCleanupTimeout` (10 s) later than it
   did before: the cap, then the detached, bounded rollback of the one
-  transaction the cap can interrupt. After a stop from outside the caller is
-  still waiting, and the cleanup keeps the bounds its own statements carry.
-  Either way it takes the tree's `ACCESS EXCLUSIVE` lock for its transaction,
+  transaction the cap can interrupt; a build cancelled from outside returns
+  at most as long after its cancelled statement did. A build that lost its
+  table lock adds up to two more `sessionCleanupTimeout` waits after the
+  cleanup: the release of the lost lock's session, then the read-back that
+  names what the build left. Either way it takes the tree's `ACCESS EXCLUSIVE` lock for its transaction,
   queued behind the table's readers and holding back new queries for up to
   `lock_timeout`; there is no stop without it, since a stop without it would
   leave the hazard in place.
@@ -500,7 +521,19 @@ ST-7 when a name moved:
 - A lock that is lost voids the run: the flow's context ends with it, and the
   error joins `ErrInvariantViolation` and `dbconn.ErrTableLockLost` (LK-1),
   whatever the interrupted step reported, so a lost lock is never a retryable
-  `invalid-index-*` outcome.
+  `invalid-index-*` outcome. Without the lock the build drops nothing: no
+  data-fault unwind, no cleanup after a cancel. The error is a
+  `*PartitionedIndexLockLostError`: its `Leftovers` name each of the build's
+  indexes that is still in place and invalid, read back by identity on a
+  transaction that always rolls back, capped at `sessionCleanupTimeout` — the parent's
+  `ON ONLY` index, created or resumed, each unattached sub-partitioned partition's, and the
+  failed partition build's own invalid index — each a
+  `PartitionedIndexLeftover` whose `Drop` is the statement that removes it
+  (`DROP INDEX` for an `ON ONLY` index, `DROP INDEX CONCURRENTLY` for a
+  leaf's). `Step` keeps the interrupted step's error, outside the error
+  chain, so its own type and code never route an outcome the lost lock
+  voids; `ReadBack` says when the read failed and every candidate is listed
+  instead.
 - A step's transaction rolls back under a detached context bounded by
   `sessionCleanupTimeout`, so a cancelled run leaves no transaction open on a
   pooled connection.

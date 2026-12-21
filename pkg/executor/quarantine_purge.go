@@ -54,7 +54,7 @@ func ExecutePurgeQuarantine(ctx context.Context, pool *pgxpool.Pool, schema, tab
 		return fmt.Errorf("purge quarantine: %w", err)
 	}
 	return executeWithLockRetry(ctx, retry, func(ctx context.Context) error {
-		return exclusiveTableAttempt(ctx, pool, quarantine, table, b, func(ctx context.Context, tx pgx.Tx, target string) error {
+		return exclusiveTableAttempt(ctx, pool, quarantine, table, b, tableDropped, func(ctx context.Context, tx pgx.Tx, target string) error {
 			return purge(ctx, tx, target, quarantine, b)
 		})
 	}, sleepContext)
@@ -75,7 +75,7 @@ func purge(ctx context.Context, tx pgx.Tx, target, quarantine string, b Budget) 
 			ErrQuarantineNotEmpty, pgx.Identifier{quarantine}.Sanitize(), strings.Join(others, ", "), target)
 	}
 	if _, err := tx.Exec(ctx, "DROP TABLE "+target); err != nil {
-		return dropTableError(err, b, "DROP TABLE "+target)
+		return dropTableError(err, b, tableDropped, "DROP TABLE "+target)
 	}
 	dest := pgx.Identifier{quarantine}.Sanitize()
 	if _, err := tx.Exec(ctx, "DROP SCHEMA "+dest); err != nil {
@@ -85,7 +85,7 @@ func purge(ctx context.Context, tx pgx.Tx, target, quarantine string, b Budget) 
 		if pgErr, ok := errors.AsType[*pgconn.PgError](err); ok && pgErr.Code == sqlstateDependentObjectsStillExist {
 			return fmt.Errorf("DROP SCHEMA %s: %w; nothing was dropped: %w", dest, ErrQuarantineNotEmpty, err)
 		}
-		return dropTableError(err, b, "DROP SCHEMA "+dest)
+		return dropTableError(err, b, tableDropped, "DROP SCHEMA "+dest)
 	}
 	return nil
 }
@@ -121,11 +121,11 @@ func quarantineStrangers(ctx context.Context, tx pgx.Tx, target, quarantine stri
 		                         AND s.stxrelid OPERATOR(pg_catalog.=) $1::pg_catalog.regclass))
 		ORDER BY 1`, target, quarantine)
 	if err != nil {
-		return nil, dropTableError(err, b, "read what "+pgx.Identifier{quarantine}.Sanitize()+" holds")
+		return nil, dropTableError(err, b, tableDropped, "read what "+pgx.Identifier{quarantine}.Sanitize()+" holds")
 	}
 	others, err := pgx.CollectRows(rows, pgx.RowTo[string])
 	if err != nil {
-		return nil, dropTableError(err, b, "read what "+pgx.Identifier{quarantine}.Sanitize()+" holds")
+		return nil, dropTableError(err, b, tableDropped, "read what "+pgx.Identifier{quarantine}.Sanitize()+" holds")
 	}
 	return others, nil
 }

@@ -1,6 +1,7 @@
 package migrate
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -75,19 +76,20 @@ func TestPlanRebuildsPartitionedIndexesOnly(t *testing.T) {
 	}
 }
 
-// The detail renderer's own check: each door names a plain index in its
-// drop step, and a set that holds a unique index or a constraint's index
-// names every index with its kind and offers only the locked run, with no
-// drop step, on both doors.
+// The detail renderer's own check. When the online retype takes every
+// index, each door points at it: the imperative one at running the retypes
+// as an ALTER TABLE of their own, the desired-state one at migrate --alter.
+// A set that holds a constraint's index names every index with its kind,
+// says why the online retype does not take it, and offers only the locked
+// run, on both doors.
 func TestPartitionedIndexRebuildDetailNamesEachIndex(t *testing.T) {
 	plain := preflight.PartitionedIndex{Name: `"app"."orders_note_idx"`, Kind: preflight.PartitionedIndexPlain}
 	unique := preflight.PartitionedIndex{Name: `"app"."orders_note_key"`, Kind: preflight.PartitionedIndexUnique}
 	key := preflight.PartitionedIndex{Name: `"app"."orders_pkey"`, Kind: preflight.PartitionedIndexConstraint, Constraint: `"orders_pkey"`}
 
-	assert.Contains(t, partitionedIndexRebuildDetail([]preflight.PartitionedIndex{plain}),
-		`1. drop the partitioned index "app"."orders_note_idx" with migrate --desired`)
-	assert.Contains(t, partitionedIndexRebuildPlanDetail([]preflight.PartitionedIndex{plain}),
-		`1. remove the partitioned index "app"."orders_note_idx" from the desired file`)
+	online := []preflight.PartitionedIndex{plain, unique}
+	assert.Contains(t, partitionedIndexRebuildDetail(online), "run the column retypes as an ALTER TABLE of their own, which pg-sprite runs online")
+	assert.Contains(t, partitionedIndexRebuildPlanDetail(online), "run the retype as ALTER TABLE ... ALTER COLUMN ... TYPE with migrate --alter, which builds a copy")
 
 	kept := []preflight.PartitionedIndex{plain, unique, key}
 	for name, detail := range map[string]string{
@@ -96,10 +98,10 @@ func TestPartitionedIndexRebuildDetailNamesEachIndex(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			assert.Contains(t, detail, `"app"."orders_note_idx" (plain), "app"."orders_note_key" (unique), `+
-				`"app"."orders_pkey" (the index of constraint "orders_pkey")`)
+				`"app"."orders_pkey" (the index of constraint "orders_pkey"); the online retype does not take them: `+
+				"it replaces each partition's index with a copy, and PostgreSQL ties a constraint's index to its constraint")
 			assert.Contains(t, detail, "--force SCHEMA.TABLE")
-			assert.NotContains(t, detail, "1. ", "no drop step is offered")
-			assert.NotContains(t, detail, "DROP INDEX")
+			assert.NotContains(t, detail, "builds a copy of each partition's index", "the online retype is not offered")
 		})
 	}
 
@@ -107,10 +109,66 @@ func TestPartitionedIndexRebuildDetailNamesEachIndex(t *testing.T) {
 	// reason of its own, so the line never ends on an empty one.
 	odd := preflight.PartitionedIndex{Name: `"app"."orders_note_gist"`, Kind: "future"}
 	detail := partitionedIndexRebuildDetail([]preflight.PartitionedIndex{odd})
-	assert.Contains(t, detail, `"app"."orders_note_gist" (of unknown kind future); dropping it first is no way forward: `+
-		"pg-sprite cannot tell what dropping an index of unknown kind would give up")
+	assert.Contains(t, detail, `"app"."orders_note_gist" (of unknown kind future); the online retype does not take it: `+
+		"pg-sprite cannot tell what replacing an index of unknown kind would give up")
 	assert.NotContains(t, detail, "(plain)")
-	assert.NotContains(t, detail, "1. ", "no drop step is offered")
+	assert.NotContains(t, detail, "builds a copy of each partition's index", "the online retype is not offered")
+}
+
+// The online retype runs a statement only when dropping the partitioned
+// indexes is what keeps it off copy-and-swap, every operation retypes a
+// column, every index is plain or unique, and neither a resume nor --force
+// takes it elsewhere. Whether copy-and-swap is opened does not matter: the
+// route refuses a partitioned parent either way.
+func TestRunsPartitionedRetype(t *testing.T) {
+	routedSQL := func(sql string, decisions ...planner.Decision) router.Statement {
+		return router.Statement{
+			Plan:        planner.Plan{Statement: sql, Decisions: decisions},
+			Backend:     router.BackendCopyAndSwap,
+			Disposition: router.DispositionExecute,
+		}
+	}
+	routed := func(decisions ...planner.Decision) router.Statement {
+		return routedSQL(`ALTER TABLE app.orders ALTER COLUMN note TYPE varchar(20)`, decisions...)
+	}
+	retypeOf := func(kinds ...preflight.PartitionedIndexKind) planner.Decision {
+		d := planner.Decision{Kind: statement.OpAlterColumnType, Route: planner.RouteCopyAndSwap}
+		for i, k := range kinds {
+			d.RebuildsPartitionedIndexes = append(d.RebuildsPartitionedIndexes,
+				preflight.PartitionedIndex{Name: fmt.Sprintf(`"app"."orders_note_%d"`, i), Kind: k})
+		}
+		return d
+	}
+	relabel := planner.Decision{Kind: statement.OpAlterColumnType, Route: planner.RouteNative}
+	addColumn := planner.Decision{Kind: statement.OpAddColumn, Route: planner.RouteNative}
+	opened := Options{CopySwap: CopySwapOptions{Enabled: true}}
+	tests := []struct {
+		name    string
+		rs      router.Statement
+		resumes bool
+		opts    Options
+		want    bool
+	}{
+		{"a retype over a plain index", routed(retypeOf(preflight.PartitionedIndexPlain)), false, Options{}, true},
+		{"a retype over a unique index", routed(retypeOf(preflight.PartitionedIndexUnique)), false, Options{}, true},
+		{"beside a relabel of a column no index reads", routed(relabel, retypeOf(preflight.PartitionedIndexPlain)), false, Options{}, true},
+		{"with copy-and-swap opened", routed(retypeOf(preflight.PartitionedIndexPlain)), false, opened, true},
+		{"a constraint's index among them", routed(retypeOf(preflight.PartitionedIndexPlain, preflight.PartitionedIndexConstraint)), false, Options{}, false},
+		{"an index of unknown kind", routed(retypeOf("future")), false, Options{}, false},
+		{"beside an added column", routed(addColumn, retypeOf(preflight.PartitionedIndexPlain)), false, Options{}, false},
+		{"a retype that rewrites anyway", routed(retypeOf(preflight.PartitionedIndexPlain), retypeRewrites), false, Options{}, false},
+		{"resuming a stopped run", routed(retypeOf(preflight.PartitionedIndexPlain)), true, Options{}, false},
+		{"under --force", routed(retypeOf(preflight.PartitionedIndexPlain)), false, Options{Force: "app.orders"}, false},
+		// PostgreSQL refuses a column retype on ONLY a table with
+		// partitions, so the route never takes one.
+		{"naming the table with ONLY", routedSQL(`ALTER TABLE ONLY app.orders ALTER COLUMN note TYPE varchar(20)`,
+			retypeOf(preflight.PartitionedIndexPlain)), false, Options{}, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, runsPartitionedRetype(tt.rs, tt.resumes, tt.opts))
+		})
+	}
 }
 
 // A statement that resumes a stopped copy-and-swap run is one only the route
@@ -130,4 +188,24 @@ func TestClosedCopySwapVerdictKeepsTheRouteCauseForAResume(t *testing.T) {
 
 	resumed := closedCopySwapVerdict(st, rs, true, Options{})
 	assert.Equal(t, verdict.CauseCopyAndSwapNotEnabled, resumed.Cause)
+}
+
+// A retype that names its table with ONLY keeps the partitioned-index-rebuild
+// refusal it had before the online retype existed, and its way forward
+// starts with removing ONLY, since PostgreSQL refuses the ONLY form on a
+// table with partitions, under --force too.
+func TestClosedCopySwapVerdictTellsAnOnlyRetypeToRemoveOnly(t *testing.T) {
+	st, err := statement.ParseOne(`ALTER TABLE ONLY app.orders ALTER COLUMN note TYPE varchar(20)`)
+	require.NoError(t, err)
+	rs := router.Statement{
+		Plan:        planner.Plan{Statement: st.SQL(), Decisions: []planner.Decision{retypeForIndex}},
+		Backend:     router.BackendCopyAndSwap,
+		Disposition: router.DispositionExecute,
+	}
+	require.False(t, runsPartitionedRetype(rs, false, Options{}), "the online retype does not take ONLY")
+
+	v := closedCopySwapVerdict(st, rs, false, Options{})
+	assert.Equal(t, verdict.CausePartitionedIndexRebuild, v.Cause)
+	assert.Contains(t, v.Detail, "remove ONLY, and pg-sprite runs the retype online")
+	assert.NotContains(t, v.Detail, "run the column retypes as an ALTER TABLE of their own")
 }
