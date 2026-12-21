@@ -85,7 +85,7 @@ dry_run() {
         else
             assert_eq "dry-run refusal exit of [$sql]" 2 "$status"
         fi
-        assert_eq "plan format_version of [$sql]" 59 "$(jq -r '.format_version' <<<"$out")"
+        assert_eq "plan format_version of [$sql]" 63 "$(jq -r '.format_version' <<<"$out")"
         assert_eq "disposition of [$sql]" "$disposition" "$(jq -r '.disposition' <<<"$out")"
         assert_eq "route of [$sql]" "$route" "$(jq -r '.statements[0].route' <<<"$out")"
         assert_eq "reason of [$sql]" "$reason" "$(jq -r '.statements[0].decisions[0].reason' <<<"$out")"
@@ -344,7 +344,7 @@ diff_plan() {
     if [ "$CHECK" = 1 ]; then
         out=$("$PGS" diff --url "$PG_DSN" --desired "$desired" --schema public --json) || status=$?
         assert_eq "diff exit of [$desired]" 0 "$status"
-        assert_eq "diff format_version of [$desired]" 59 "$(jq -r '.format_version' <<<"$out")"
+        assert_eq "diff format_version of [$desired]" 63 "$(jq -r '.format_version' <<<"$out")"
         assert_eq "statement count of [$desired]" "$count" "$(jq -r '.statements | length' <<<"$out")"
         case "$(jq -r '.statements[0].sql' <<<"$out")" in
         *"$fragment"*) ;;
@@ -371,7 +371,7 @@ diff_advisory() {
     if [ "$CHECK" = 1 ]; then
         out=$("$PGS" diff --url "$PG_DSN" --desired "$desired" --schema public --json) || status=$?
         assert_eq "diff exit of [$desired]" 0 "$status"
-        assert_eq "diff format_version of [$desired]" 59 "$(jq -r '.format_version' <<<"$out")"
+        assert_eq "diff format_version of [$desired]" 63 "$(jq -r '.format_version' <<<"$out")"
         assert_eq "diff disposition of [$desired]" execute "$(jq -r '.disposition' <<<"$out")"
         assert_eq "statement count of [$desired]" "$count" "$(jq -r '.statements | length' <<<"$out")"
         assert_eq "advisory count of [$desired]" 1 "$(jq -r '.advisories | length' <<<"$out")"
@@ -399,7 +399,7 @@ diff_refused() {
     if [ "$CHECK" = 1 ]; then
         out=$("$PGS" diff --url "$PG_DSN" --desired "$desired" --schema public --json) || status=$?
         assert_eq "diff refusal exit of [$desired]" 2 "$status"
-        assert_eq "diff format_version of [$desired]" 59 "$(jq -r '.format_version' <<<"$out")"
+        assert_eq "diff format_version of [$desired]" 63 "$(jq -r '.format_version' <<<"$out")"
         assert_eq "diff disposition of [$desired]" refuse "$(jq -r '.disposition' <<<"$out")"
         assert_eq "diff reason of [$desired]" unsupported-statement "$(jq -r '.statements[0].reason' <<<"$out")"
         assert_eq "diff class of [$desired]" "$class" "$(jq -r '.statements[0].class' <<<"$out")"
@@ -439,7 +439,7 @@ run_pull() {
             out=$("$PGS" diff --url "$PG_DSN" --schema public --desired "$desired" --json) || status=$?
             assert_eq "diff exit of [$desired]" 0 "$status"
             # Plan report contract version (plan.FormatVersion), same pin as diff_plan.
-            assert_eq "diff format_version of [$desired]" 59 "$(jq -r '.format_version' <<<"$out")"
+            assert_eq "diff format_version of [$desired]" 63 "$(jq -r '.format_version' <<<"$out")"
             assert_eq "diff disposition of [$desired]" execute "$(jq -r '.disposition' <<<"$out")"
             case "$(basename "$desired")" in
             contacts.sql)
@@ -506,6 +506,26 @@ run_diff() {
     diff_advisory desired/contacts_rebuild.sql 1 invalid-index-rebuild
     diff_advisory desired/contacts_no_index.sql 0 invalid-index-undeclared
     diff_refused desired/gadgets_if_not_exists.sql if-not-exists
+    diff_refused_foreign_key desired/widget_owners_fk.sql
+}
+
+# A project that keeps foreign keys out of its schema plans with
+# --refuse-foreign-keys: a new table that declares one is refused (exit 2,
+# reason foreign-key-refused, class project-rule) before anything runs.
+diff_refused_foreign_key() {
+    local desired="$1" out status=0
+    step "diff --desired $desired --refuse-foreign-keys (expect refusal)"
+    if [ "$CHECK" = 1 ]; then
+        out=$("$PGS" diff --url "$PG_DSN" --desired "$desired" --schema public --refuse-foreign-keys --json) || status=$?
+        assert_eq "foreign-key refusal exit of [$desired]" 2 "$status"
+        assert_eq "diff format_version of [$desired]" 63 "$(jq -r '.format_version' <<<"$out")"
+        assert_eq "foreign-key disposition of [$desired]" refuse "$(jq -r '.disposition' <<<"$out")"
+        assert_eq "foreign-key reason of [$desired]" foreign-key-refused "$(jq -r '.statements[0].reason' <<<"$out")"
+        assert_eq "foreign-key class of [$desired]" project-rule "$(jq -r '.statements[0].class' <<<"$out")"
+    else
+        "$PGS" diff --url "$PG_DSN" --desired "$desired" --schema public --refuse-foreign-keys \
+            || echo "(refused, exit $? — expected: this run refuses foreign keys)"
+    fi
 }
 
 run_offline() {
@@ -590,7 +610,7 @@ run_rls_apply() {
     if [ "$CHECK" = 1 ]; then
         assert_eq "RLS apply exit" 0 "$status"
         assert_eq "RLS apply outcome" executed-natively "$(jq -r '.outcome' <<<"$out")"
-        assert_eq "RLS committed statements" 3 "$(jq '.executed_sql | length' <<<"$out")"
+        assert_eq "RLS committed statements" 2 "$(jq '.executed_sql | length' <<<"$out")"
     else
         printf '%s\n' "$out"
     fi

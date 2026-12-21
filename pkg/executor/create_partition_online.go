@@ -33,8 +33,8 @@ const (
 )
 
 // CreatePartitionOnline runs a reviewed CREATE TABLE name PARTITION OF
-// schema.parent FOR VALUES ... online, and returns once the table is a
-// partition of the parent.
+// schema.parent FOR VALUES ... or DEFAULT online, and returns once the table
+// is a partition of the parent.
 //
 // The statement is a bare CREATE TABLE ... PARTITION OF the
 // statement.CreatedPartition reads, on the preflighted partitioned table; a
@@ -235,16 +235,17 @@ func requireNoRows(ctx context.Context, q querier, schema, name string) error {
 // refuseParent returns, before the table is created, the attach's refusals
 // that depend only on the parent: a parent that is not a partitioned table,
 // a DEFAULT partition whose rows the exclusion proof cannot prove or whose
-// write window the caller did not accept, and a bound the attach cannot
-// prove. Each would otherwise stop the run after the create, and leave an
-// empty table under the name for the operator to drop. A table under the
-// name that is already a partition is left to the attach, which finds a
-// table a finished run attached, or refuses one of another parent. Any other
-// relation under the name that is not a plain table is refused first, as
+// write window the caller did not accept, a DEFAULT partition at all for a
+// DEFAULT bound, and a bound the attach cannot prove. Each would otherwise
+// stop the run after the create, and leave an empty table under the name
+// for the operator to drop. A table under the name that is already a
+// partition is left to the attach, which finds a table a finished run
+// attached, or refuses one of another parent. Any other relation under the
+// name that is not a plain table is refused first, as
 // ErrAttachPartitionTable (refuseNameKind), before the parent is read. A
 // standalone table under the name, which a stopped run leaves and its rerun
-// attaches, is read like a table still to create, so the dry run of a resume
-// reports the window the attach opens. opensWindow reports a DEFAULT
+// attaches, is read like a table still to create, so the dry run of a
+// resume reports the window the attach opens. opensWindow reports a DEFAULT
 // partition whose write window the caller accepted, which the attach will
 // open; it is false when a partition already stands under the name.
 func (f attachPartitionFlow) refuseParent(ctx context.Context, schema string) (opensWindow bool, err error) {
@@ -270,15 +271,25 @@ func (f attachPartitionFlow) refuseParent(ctx context.Context, schema string) (o
 			return err
 		}
 		parentOID = parent.oid
-		deflt, err := resolveAttachDefault(ctx, tx, parent)
+		deflt, err := readAttachDefault(ctx, tx, parent)
 		if err != nil {
 			return err
 		}
-		if deflt.oid != 0 {
-			opensWindow = true
-			return f.refuseDefaultWindow(qualifiedName(deflt.schema, deflt.name))
+		if deflt.oid == 0 {
+			return nil
 		}
-		return nil
+		// A DEFAULT bound opens no window, and the attach refuses a second
+		// DEFAULT partition; refusing it here keeps the table uncreated. It
+		// is refused before the existing one's tree is read, which only a
+		// FOR VALUES bound proves.
+		if f.attach.Bound.Default {
+			return secondDefaultPartition(deflt)
+		}
+		if err := requireAttachDefaultTree(ctx, tx, deflt.oid, qualifiedName(deflt.schema, deflt.name)); err != nil {
+			return err
+		}
+		opensWindow = true
+		return f.refuseDefaultWindow(qualifiedName(deflt.schema, deflt.name))
 	})
 	if err != nil {
 		return false, err
@@ -295,14 +306,16 @@ func (f attachPartitionFlow) refuseParent(ctx context.Context, schema string) (o
 
 // AdmitCreatePartitionParent is the dry run's reading of the online create
 // of a partition's refusals that depend only on the parent, for a bare
-// CREATE TABLE schema.name PARTITION OF schema.parent FOR VALUES ..., read
-// from the live catalog on pool without the parent's lock: the checks the
-// run makes before it creates the table, in its order. A relation under the
-// partition's name that is not a plain table, and not already a partition,
-// is ErrAttachPartitionTable before anything of the parent is read. A parent
-// that is not a partitioned table is ErrNotPartitionedTable, a DEFAULT partition whose
-// rows the exclusion proof cannot prove is ErrAttachPartitionTable, one
-// whose write window acceptDefaultWindow does not accept is
+// CREATE TABLE schema.name PARTITION OF schema.parent FOR VALUES ... or
+// DEFAULT, read from the live catalog on pool without the parent's lock: the
+// checks the run makes before it creates the table, in its order. A
+// relation under the partition's name that is not a plain table, and not
+// already a partition, is ErrAttachPartitionTable before anything of the
+// parent is read. A parent that is not a partitioned table is
+// ErrNotPartitionedTable, a DEFAULT partition whose rows the exclusion proof
+// cannot prove, or any DEFAULT partition for a DEFAULT bound, is
+// ErrAttachPartitionTable, one whose write window acceptDefaultWindow does
+// not accept is
 // ErrAttachPartitionDefaultWindow, and a bound the attach cannot prove
 // carries CodeAttachPartitionBoundUnprovable. A partition already under the
 // name is admitted, as the run leaves it to the attach; a standalone table

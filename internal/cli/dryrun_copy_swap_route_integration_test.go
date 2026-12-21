@@ -6,7 +6,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -15,7 +14,6 @@ import (
 	"github.com/block/pg-sprite/pkg/dbconn"
 	"github.com/block/pg-sprite/pkg/migrate"
 	"github.com/block/pg-sprite/pkg/planner"
-	"github.com/block/pg-sprite/pkg/preflight"
 	"github.com/block/pg-sprite/pkg/router"
 	"github.com/block/pg-sprite/pkg/verdict"
 )
@@ -87,10 +85,11 @@ func TestMigrateDryRunRefusesAClosedCopySwapRetypeLikeApply(t *testing.T) {
 
 // Widening a varchar a partitioned index reads, on a partitioned parent,
 // routes to copy-and-swap only because the change would rebuild every
-// partition's index, and the route does not take a partitioned parent, so
-// the closed route's refusal carries cause partitioned-index-rebuild instead
-// of naming --copy-and-swap. The dry run ends in the run's same verdict.
-func TestMigrateDryRunRefusesAPartitionedIndexRebuildLikeApply(t *testing.T) {
+// partition's index. The run takes it as the online partitioned retype
+// instead of refusing it, and the dry run, asking the same gate, plans it
+// as executable with exit 0 rather than ending in the closed route's
+// refusal.
+func TestMigrateDryRunPlansAnOnlinePartitionedRetypeLikeApply(t *testing.T) {
 	url := testutil.StartPostgres(t)
 	pool, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: url})
 	require.NoError(t, err)
@@ -108,29 +107,28 @@ func TestMigrateDryRunRefusesAPartitionedIndexRebuildLikeApply(t *testing.T) {
 		CREATE INDEX events_note_idx ON %[1]s.events (note)`, schema))
 	require.NoError(t, err)
 	alter := fmt.Sprintf("ALTER TABLE %s.events ALTER COLUMN note TYPE varchar(20)", schema)
-
-	run := func(cmd *MigrateCmd) verdict.Verdict {
-		cmd.JSON = true
-		var out strings.Builder
-		require.ErrorIs(t, cmd.run(t.Context(), &out), verdict.ErrRefused,
-			"the refusal exit code must not depend on --dry-run")
-		var v verdict.Verdict
-		require.NoError(t, json.Unmarshal([]byte(out.String()), &v))
-		return v
+	noteType := func() string {
+		var typ string
+		require.NoError(t, pool.QueryRow(t.Context(), `SELECT format_type(atttypid, atttypmod) FROM pg_attribute
+			WHERE attrelid = format('%I.events_2026', $1::text)::regclass AND attname = 'note'`, schema).Scan(&typ))
+		return typ
 	}
-	dry := newMigrateCmd(url, alter)
-	dry.DryRun = true
-	dryRun := run(dry)
-	applied := run(newMigrateCmd(url, alter))
 
-	assert.Equal(t, verdict.OutcomeRefused, dryRun.Outcome)
-	assert.Equal(t, verdict.ReasonCopyAndSwapRefused, dryRun.Reason)
-	assert.Equal(t, verdict.ClassCapabilityBoundary, dryRun.Class)
-	assert.Equal(t, verdict.CausePartitionedIndexRebuild, dryRun.Cause)
-	assert.Equal(t, []preflight.PartitionedIndex{
-		{Name: pgx.Identifier{schema, "events_note_idx"}.Sanitize(), Kind: preflight.PartitionedIndexPlain},
-	}, dryRun.PartitionedIndexes, "the JSON names the partitioned index that reads the column")
-	assert.Equal(t, applied, dryRun, "the dry run must report the refusal the run reports")
+	dry := newMigrateCmd(url, alter)
+	report := dryRunPlanOf(t, dry)
+	assert.Equal(t, router.DispositionExecute, report.Disposition)
+	require.Len(t, report.Statements, 1)
+	assert.Equal(t, router.DispositionExecute, report.Statements[0].Disposition)
+	assert.Equal(t, "character varying(10)", noteType(), "the dry run executes nothing")
+
+	apply := newMigrateCmd(url, alter)
+	apply.JSON = true
+	var out strings.Builder
+	require.NoError(t, apply.run(t.Context(), &out))
+	var v verdict.Verdict
+	require.NoError(t, json.Unmarshal([]byte(out.String()), &v))
+	assert.Equal(t, verdict.OutcomeExecuted, v.Outcome)
+	assert.Equal(t, "character varying(20)", noteType())
 }
 
 // The same retype with --copy-and-swap and the flags its run takes: the dry

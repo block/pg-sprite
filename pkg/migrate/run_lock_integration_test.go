@@ -268,6 +268,28 @@ func TestRunDesiredSequenceRefusedWhileTheRunLockIsHeld(t *testing.T) {
 	assert.False(t, f.relationExists(t, "invoice_number"), "nothing was executed")
 }
 
+// A desired extension file handed the key while the application holds it is
+// refused the same way, and installs nothing:
+//
+//	CREATE EXTENSION pgcrypto;
+func TestRunDesiredExtensionRefusedWhileTheRunLockIsHeld(t *testing.T) {
+	f := newRunLockFixture(t)
+	holder := f.holdKey(t, "relay-migrator", "pg_advisory_lock")
+
+	desired := parseExtension(t, `CREATE EXTENSION pgcrypto;`)
+	res, err := migrate.RunDesiredExtension(t.Context(), f.pool, migrate.ExtensionRequest{Schema: f.schema, Desired: desired},
+		f.options(200*time.Millisecond, 0))
+	require.NoError(t, err, "a refusal returns no error")
+	assert.Equal(t, verdict.OutcomeRefused, res.Outcome)
+	assert.Equal(t, verdict.ReasonRunLockHeld, res.Reason)
+	assert.Equal(t, []verdict.RunLockHolder{{PID: holder, ApplicationName: "relay-migrator", Mode: verdict.RunLockModeExclusive}},
+		res.RunLockHolders)
+	var installed bool
+	require.NoError(t, f.pool.QueryRow(t.Context(),
+		`SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_extension WHERE extname = 'pgcrypto')`).Scan(&installed))
+	assert.False(t, installed, "nothing was executed")
+}
+
 // A desired partitions file handed the key while the application holds it
 // is refused the same way, and creates no partition of the live parent:
 //

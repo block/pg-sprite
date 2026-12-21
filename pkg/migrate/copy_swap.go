@@ -109,7 +109,9 @@ type CopySwapOptions struct {
 	// is built (schemachange.RunOptions.Restart). It must name the
 	// resolved target table as SCHEMA.TABLE, the same way Options.Force
 	// does, so the acknowledgement cannot be left on a script by accident;
-	// a value naming any other table returns [ErrRestartMismatch], an [AcknowledgementMismatchError]. A leftover whose swap already committed is not discarded: the
+	// a value naming any other table returns [ErrRestartMismatch], an [AcknowledgementMismatchError],
+	// and one on a statement that does not route to copy-and-swap returns
+	// [ErrRestartRouteMismatch]. A leftover whose swap already committed is not discarded: the
 	// change is past the point of starting over, and the run is refused
 	// so it can be finished without the acknowledgement. Empty resumes a
 	// leftover, as every run does. Run takes it; RunDesired rejects any
@@ -1072,8 +1074,12 @@ func routesToClosedCopySwap(rs router.Statement, opts Options) bool {
 // resumes a copy-and-swap run stopped on its table, which goes back to the
 // route however it routes now, and the route is not enabled. It is the
 // one gate Run and the dry run's [AdmitCopySwapRoute] both ask, so the two
-// cannot disagree on whether a statement runs.
+// cannot disagree on whether a statement runs. A statement the online
+// partitioned retype runs (runsPartitionedRetype) never reaches the route.
 func refusesClosedCopySwap(rs router.Statement, resumes bool, opts Options) bool {
+	if runsPartitionedRetype(rs, resumes, opts) {
+		return false
+	}
 	if routesToClosedCopySwap(rs, opts) {
 		return true
 	}

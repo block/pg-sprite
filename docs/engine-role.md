@@ -57,6 +57,14 @@ accepts writes, so an `ADD COLUMN` cannot be planned on a hot standby or by a ro
 `TEMPORARY` was revoked from `PUBLIC` and not granted back. The plan fails with
 `preflight.ErrAddColumnProbeUnavailable` rather than guessing, naming which of the two to fix.
 
+Planning a desired partitions file reads each declared bound by creating the partition on an
+empty temporary copy of the parent (`CREATE TABLE pg_temp.<parent> (LIKE <parent>) PARTITION BY
+...`) inside a transaction it always rolls back. That copy needs the same `TEMPORARY` on the
+database and a server that accepts writes, and `SELECT` on the parent, which `LIKE` reads, so a
+partitions file cannot be planned on a hot standby or by a role without them, a rerun that plans
+nothing included. The plan fails with `schemadiff.ErrPartitionScratchUnavailable`, naming which
+to fix.
+
 The per-table session lock uses `pg_try_advisory_lock`, which is available to every role and
 requires no additional grant in any tier. Naming the holder of a contended lock reads
 `pg_stat_activity`; a role that cannot see other sessions still gets the holder's backend PID.

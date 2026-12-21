@@ -98,7 +98,7 @@ func rejectOwnExecutorAcks(st statement.Statement, opts Options) (bool, error) {
 	switch st.Kind() {
 	case statement.KindRenameIndex:
 		return true, rejectIndexRenameAcks(opts)
-	case statement.KindAddEnumValue, statement.KindCreateEnumType, statement.KindCreateSequence:
+	case statement.KindAddEnumValue, statement.KindCreateEnumType, statement.KindCreateSequence, statement.KindCreateExtension:
 		return true, RejectTypeStatementAcks(st, opts)
 	case statement.KindCreateTable:
 		// Only a PARTITION OF the online create takes reaches its executor.
@@ -205,10 +205,14 @@ func AdmitCopySwapPreflight(ctx context.Context, pool *pgxpool.Pool, st statemen
 
 // runsCopySwap reports whether [Run] hands st to the copy-and-swap route:
 // it resumes a stopped run, or rs routes it to the copy-and-swap backend
-// and no force acknowledgement sends it down the native attempt instead.
+// and no force acknowledgement sends it down the native attempt instead,
+// nor does the online partitioned retype run it (runsPartitionedRetype).
 func runsCopySwap(rs router.Statement, resumes bool, opts Options) bool {
 	if resumes {
 		return true
+	}
+	if runsPartitionedRetype(rs, resumes, opts) {
+		return false
 	}
 	if opts.Force != "" {
 		return false

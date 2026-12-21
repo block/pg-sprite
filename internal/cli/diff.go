@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -26,6 +27,9 @@ import (
 // A --desired directory diffs every desired file under it in one run
 // (runDirectory). Nothing is ever executed against the live table.
 func (c *DiffCmd) run(ctx context.Context, out io.Writer) error {
+	if c.betweenDirectories() {
+		return c.runBetweenDirectories(ctx, out)
+	}
 	info, err := os.Stat(c.Desired)
 	if err != nil {
 		return fmt.Errorf("read desired schema: %w", err)
@@ -67,6 +71,12 @@ func (c *DiffCmd) diffFile(ctx context.Context, out io.Writer, pools *runPool, f
 		}
 		return c.runPartitionsDiff(ctx, out, partitions)
 	}
+	if extension, ok := file.Extension(); ok {
+		if err := refuseForeignKeySchemas(c.ForeignKeySchema, "an extension file, which declares no foreign key"); err != nil {
+			return err
+		}
+		return c.runExtensionDiff(ctx, out, extension)
+	}
 	if sequence, ok := file.Sequence(); ok {
 		if err := refuseForeignKeySchemas(c.ForeignKeySchema, "a sequence file, which declares no foreign key"); err != nil {
 			return err
@@ -78,6 +88,11 @@ func (c *DiffCmd) diffFile(ctx context.Context, out io.Writer, pools *runPool, f
 			return fmt.Errorf("--extension-schema: %w", err)
 		}
 		rowSecurity = rowSecurity.WithForeignKeySchemas(c.ForeignKeySchema...)
+		if c.RefuseForeignKeys {
+			if v, refused := migrate.RowSecurityForeignKeyVerdict(rowSecurity); refused {
+				return c.writeVerdictRefusal(out, v, errors.New(v.Detail))
+			}
+		}
 		return c.runRowSecurityDiff(ctx, out, pools, rowSecurity, migrate.DefaultOptions().Budget.Brief)
 	}
 	ds, ok := file.Schema()
@@ -94,7 +109,13 @@ func (c *DiffCmd) diffFile(ctx context.Context, out io.Writer, pools *runPool, f
 		return err
 	}
 
-	report, err := diffplan.Plan(ctx, pool, diffplan.Request{Schema: c.Schema, Desired: ds, ForeignKeySchemas: c.ForeignKeySchema})
+	report, err := diffplan.Plan(ctx, pool, diffplan.Request{
+		Schema:               c.Schema,
+		Desired:              ds,
+		ForeignKeySchemas:    c.ForeignKeySchema,
+		RefuseForeignKeys:    c.RefuseForeignKeys,
+		AssumeTablesHoldRows: c.AssumeTablesHoldRows,
+	})
 	if err != nil {
 		return desiredFileRefusal(out, c.palette(out), c.JSON, c.SQL, err, ds.Statements()[0].SQL())
 	}
@@ -122,6 +143,26 @@ func (c *DiffCmd) runEnumTypeDiff(ctx context.Context, out io.Writer, pools *run
 		return desiredFileRefusal(out, c.palette(out), c.JSON, c.SQL, err, desired.Statements()[0].SQL())
 	}
 	logger.Debug("enum type diff derived", "schema", report.Schema, "type", report.Type, "changes", len(report.Statements))
+	return c.writeDiffReport(out, report, nil)
+}
+
+// runExtensionDiff is the diff flow for a desired extension file: the plan
+// installs the extension when the database lacks it. --extension-schema
+// widens how a table file's names resolve, and an extension file names
+// nothing to resolve, so the flag has no effect here.
+func (c *DiffCmd) runExtensionDiff(ctx context.Context, out io.Writer, desired statement.DesiredExtension) error {
+	logger := c.diag()
+	logger.Debug("desired extension parsed", "extension", desired.Name())
+	pool, err := dbconn.NewPool(ctx, c.Config())
+	if err != nil {
+		return err
+	}
+	defer pool.Close()
+	report, err := diffplan.PlanExtension(ctx, pool, c.Schema, desired)
+	if err != nil {
+		return desiredFileRefusal(out, c.palette(out), c.JSON, c.SQL, err, desired.Statements()[0].SQL())
+	}
+	logger.Debug("extension diff derived", "schema", report.Schema, "extension", report.Extension, "changes", len(report.Statements))
 	return c.writeDiffReport(out, report, nil)
 }
 
@@ -226,6 +267,12 @@ func writePlanText(out io.Writer, report plan.Report) error {
 			}
 			return writeAdvisoryText(out, report.Advisories)
 		}
+		if report.Extension != "" {
+			if _, err := fmt.Fprintln(out, sqlDiagnosticComment(fmt.Sprintf("no changes: extension %s is installed with every attribute the file declares", report.Extension))); err != nil {
+				return fmt.Errorf("write plan: %w", err)
+			}
+			return nil
+		}
 		if report.Sequence != "" {
 			if _, err := fmt.Fprintln(out, sqlDiagnosticComment(fmt.Sprintf("no changes: sequence %s.%s holds every parameter the file declares", report.Schema, report.Sequence))); err != nil {
 				return fmt.Errorf("write plan: %w", err)
@@ -279,7 +326,7 @@ func writePlanText(out io.Writer, report plan.Report) error {
 // advisory is never a statement to run.
 func writeAdvisoryText(out io.Writer, advisories []schemadiff.Advisory) error {
 	for _, a := range advisories {
-		if _, err := fmt.Fprintln(out, sqlDiagnosticComment(fmt.Sprintf("%s: %s %s", a.Kind, a.Subject(), a.Kind.Description()))); err != nil {
+		if _, err := fmt.Fprintln(out, sqlDiagnosticComment(fmt.Sprintf("%s: %s %s", a.Kind, a.Subject(), a.Description()))); err != nil {
 			return fmt.Errorf("write plan: %w", err)
 		}
 	}

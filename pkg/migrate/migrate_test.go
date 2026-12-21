@@ -93,10 +93,17 @@ func TestGate(t *testing.T) {
 		assert.Equal(t, verdict.ClassCapabilityBoundary, v.Class)
 	})
 
-	t.Run("a create of a DEFAULT partition is a capability boundary", func(t *testing.T) {
-		v, refused := Gate(parse(t, `CREATE TABLE billing.invoices_default
+	t.Run("a bare create of a DEFAULT partition passes", func(t *testing.T) {
+		_, refused := Gate(parse(t, `CREATE TABLE billing.invoices_default
 			PARTITION OF billing.invoices
 			DEFAULT`))
+		assert.False(t, refused)
+	})
+
+	t.Run("a create with IF NOT EXISTS is a capability boundary", func(t *testing.T) {
+		v, refused := Gate(parse(t, `CREATE TABLE IF NOT EXISTS billing.invoices_2027
+			PARTITION OF billing.invoices
+			FOR VALUES FROM ('2027-01-01') TO ('2028-01-01')`))
 		require.True(t, refused)
 		assert.Equal(t, verdict.ReasonUnsupportedStatement, v.Reason)
 		assert.Equal(t, verdict.ClassCapabilityBoundary, v.Class)
@@ -303,6 +310,33 @@ func TestFailureVerdict(t *testing.T) {
 		assert.Empty(t, v.ExecutedSQL)
 		assert.Contains(t, v.Detail, "outcome unknown")
 		assert.NotContains(t, v.Detail, "no earlier steps had committed — Code names the outcome and any state the failed step itself left")
+	})
+
+	t.Run("a step whose lock wait failed was not attempted, after a committed prefix", func(t *testing.T) {
+		stepErr := &executor.SequenceStepError{
+			Step: 3, Total: 4, Kind: executor.StepBrief,
+			SQL: "ALTER TABLE billing.invoices ALTER COLUMN status SET NOT NULL",
+			Err: &executor.LockWaitError{Err: errors.New("read lock holders on billing.invoices: connection reset")},
+		}
+		rep := executor.SequenceReport{Steps: []executor.StepReport{
+			{SQL: "ALTER TABLE billing.invoices ADD CONSTRAINT c CHECK (status IS NOT NULL) NOT VALID", Kind: executor.StepBrief},
+			{SQL: "ALTER TABLE billing.invoices VALIDATE CONSTRAINT c", Kind: executor.StepValidateConstraint},
+		}}
+		v := failureVerdict(st, stepErr, rep, false)
+		assert.Equal(t, string(executor.CodeLockWaitFailed), v.Code, "not execution-failed, which a step that ran reports")
+		assert.Equal(t, 3, v.FailedStep)
+		assert.Len(t, v.ExecutedSQL, 2, "the earlier steps stay committed")
+		assert.Contains(t, v.Detail, "the step was not attempted")
+		assert.Contains(t, v.Detail, "the 2 committed steps' state remains")
+	})
+
+	t.Run("a single attempt whose lock wait failed was not attempted", func(t *testing.T) {
+		err := &executor.LockWaitError{Err: errors.New("read lock holders on billing.invoices: connection reset")}
+		v := failureVerdict(st, err, executor.SequenceReport{}, false)
+		assert.Equal(t, string(executor.CodeLockWaitFailed), v.Code)
+		assert.Zero(t, v.FailedStep)
+		assert.Contains(t, v.Detail, "the step was not attempted")
+		assert.NotContains(t, v.Detail, "rolls back")
 	})
 
 	t.Run("a non-sequence failure carries no step and an empty prefix", func(t *testing.T) {

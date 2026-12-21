@@ -846,7 +846,11 @@ whole build, confirms from the pool that the backend holding it is in the pool's
 (`ErrInvariantViolation` otherwise), runs every step under the session's `Bind` context, and
 reports a lost lock as `ErrInvariantViolation` wrapping `dbconn.ErrTableLockLost` whatever the
 cancelled step reported, so a build the loss cancelled never carries a retryable invalid-index
-code (`TestBuildPartitionedIndexReportsALostTableLockAsAnInvariantViolation`); `pkg/executor`
+code (`TestBuildPartitionedIndexReportsALostTableLockAsAnInvariantViolation`), drops nothing,
+and names what it left as `PartitionedIndexLockLostError.Leftovers`, each with its
+`DROP` statement, while the step's error stays out of the chain
+(`TestBuildPartitionedIndexNamesWhatItLeftWhenItsLockSessionIsTerminated`,
+`TestALostLockAfterADataFaultNamesWhatTheBuildLeftAndDropsNothing`); `pkg/executor`
 `AttachPartitionOnline` (`pkg/executor/attach_partition_flow.go`) holds the parent's lock the
 same way, through the same `runUnderParentLock`, for every step from the proofs to the `ATTACH`,
 so a second run on the parent is refused with `TableLockHeldError` before it reads anything
@@ -1247,6 +1251,13 @@ build adopted from a partition, which the drop would take with it, refuses the u
 plain `DROP INDEX` names each one, and the transaction commits only once every proven OID is
 gone. The failed partition's own invalid index goes through the recovery above. Whatever it
 cannot prove or lock stays, and is named in `PartitionedIndexUnwindError.Remaining`.
+A stopped unique build removes, with the same proof and drop, only its own `ON ONLY`
+indexes that no index is attached under, bounded as LK-2 requires
+([a stopped unique build](partitioned-index-build-design.md#a-stopped-unique-build)).
+Every drop after a stop of `BuildPartitionedIndex` first proves, in its own transaction, that
+the table's advisory lock is held by the run's lock session (LK-1); a lock it cannot prove,
+or one already reported lost, drops nothing, and a lost lock's error names what the run left
+as `PartitionedIndexLockLostError.Leftovers`.
 The one invalid index the diff does drop is a partitioned table's unfinished build's
 leftover the desired file no longer declares (`unfinished-partitioned-index-drop`), proven
 not building under the table's advisory lock and `ACCESS EXCLUSIVE` and re-read by OID
@@ -1264,7 +1275,20 @@ database; the unwind in `pkg/executor/partitioned_index_unwind.go` (`proveUnwind
 `TestBuildPartitionedIndexRemovesAUniqueBuildStoppedByDuplicateRows`,
 `TestBuildPartitionedIndexRemovesTheUnattachedIndexOfASubPartitionedPartition`,
 `TestBuildPartitionedIndexNamesWhatRemainsWhenItsUnwindIsLockedOut`, and
-`TestBuildPartitionedIndexKeepsTheParentOverAnAdoptedIndex`; and
+`TestBuildPartitionedIndexKeepsTheParentOverAnAdoptedIndex`; the cancel cleanup in
+`pkg/executor/partitioned_index_cancel.go` (`cancelCleanup`, on `cleanupContext` in
+`pkg/executor/partitioned_lock.go`), with
+`TestBuildPartitionedIndexDropsTheParentItCreatedWhenCancelled`,
+`TestBuildPartitionedIndexCancelCleanupGivesWayToAHeldLock`,
+`TestBuildPartitionedIndexBuildsValidOnARerunAfterACancel`, and
+`TestBuildPartitionedIndexFinishesItsDataFaultUnwindWhenCancelled`; the same cleanup after an
+outside cancel, with
+`TestBuildPartitionedIndexDropsTheParentItCreatedWhenItsBackendIsCancelled`,
+`TestBuildPartitionedIndexExternalCancelCleanupGivesWayToAHeldLock`, and
+`TestBuildPartitionedIndexBuildsValidOnARerunAfterAnExternalCancel`; its in-transaction lock
+proof, with `TestCancelCleanupDropsUnderTheProvenTableLock`,
+`TestCancelCleanupDropsNothingWhenItCannotProveTheTableLock`, and
+`TestCancelCleanupDropsNothingOnceTheTableLockIsLost`; and
 `DropUnfinishedPartitionedIndex` for a partitioned table's leftover, with held-lock,
 visible-builder, turned-valid, and replica identity refusal tests that drop nothing, and the
 same stops through `migrate.RunDesired` (`dropPlannedUnfinishedPartitionedIndex`,
@@ -1322,14 +1346,15 @@ connection the caller keeps open:
 *Enforced today:* `pkg/dbconn` `AcquireRunLock` and `RunLockSession.Confirm`
 (`TestRunLockConflictsOnlyWithTheSingleBigintKey`, `TestRunLockWaitsForAHolderThatLetsGo`,
 `TestRunLockLossIsReported`), and `pkg/migrate` `holdRunLock`, which `Run`, `RunDesired`,
-`RunDesiredEnumType`, `RunDesiredSequence`, `RunDesiredPartitions`, `RunDesiredWithRowSecurity`,
+`RunDesiredEnumType`, `RunDesiredSequence`, `RunDesiredExtension`, `RunDesiredPartitions`, `RunDesiredWithRowSecurity`,
 `RunDropTable`, and the atomic row security entry points
 (`RunRowSecurity`, `RunReviewedRowSecurity`, `RunReviewedCreateWithRowSecurity`) run under
 (`TestRunDesiredRefusedWhileTheRunLockIsHeldExclusively`,
 `TestRunRefusedWhileTheRunLockIsHeldShared`, `TestRunDesiredHoldsTheRunLockAndReleasesIt`,
 `TestRunDesiredStopsWhenTheRunLockIsLost`, `TestRunDesiredEnumTypeRefusedWhileTheRunLockIsHeld`,
 `TestRunDesiredEnumTypeHoldsTheRunLockAndReleasesIt`, `TestRunDesiredSequenceRefusedWhileTheRunLockIsHeld`,
-`TestRunDesiredPartitionsRefusedWhileTheRunLockIsHeld`, `TestRunDropTableRefusedWhileTheRunLockIsHeld`);
+`TestRunDesiredExtensionRefusedWhileTheRunLockIsHeld`, `TestRunDesiredPartitionsRefusedWhileTheRunLockIsHeld`,
+`TestRunDropTableRefusedWhileTheRunLockIsHeld`);
 `TestEveryDoorHoldsTheRunLockBeforeItExecutes` fails when an exported entry point reaches a
 statement without passing through `holdRunLock`. The atomic row security change
 confirms the key once more under the table's lock, before its one transaction.
@@ -1440,8 +1465,8 @@ The [atomic RLS contract](atomic-row-security.md) defines these executor obligat
 | RS-1 | Lock the live target before deriving the change; refuse mixed table changes | `ExecuteRowSecurity`; contention and mixed-change tests |
 | RS-2 | Policy changes and convergence verification commit together or roll back | `ExecuteRowSecurity`; real DDL fault injection restores original policies |
 | RS-3 | Bound lock waits, statements, and the whole attempt | `ExecuteRowSecurity`; lock contention and deadline cancellation |
-| RS-4 | Run only admitted, qualified RLS DDL; keep scratch disposable | `RenderRowSecurity` from the scratch catalog and executor readback; qualified-helper, quoted-name, and scratch-cleanup tests |
-| RS-5 | Reviewed RLS execution compares the full ordered generated SQL before target DDL, under the target lock for an existing table; a mismatch refuses without target changes | `ExecuteReviewedRowSecurity`, `ExecuteReviewedCreateWithRowSecurity`; `TestReviewedRowSecurityRechecksAfterLockWait`, `TestReviewedRowSecurityRefusesDifferentSequences`, `TestExecuteReviewedCreateWithRowSecurityRefusesADifferentSequence`, `TestExecuteReviewedCreateWithRowSecurityRefusesATableThatNowExists` |
+| RS-4 | Run only admitted, qualified RLS DDL; keep scratch disposable | `RenderRowSecurityChanges` (an existing table) and `RenderRowSecurity` (a created one) from the scratch catalog, and executor readback; qualified-helper, quoted-name, and scratch-cleanup tests |
+| RS-5 | Reviewed RLS execution compares the full ordered generated SQL before target DDL, under the target lock for an existing table; a mismatch refuses without target changes | `ExecuteReviewedRowSecurity`, `ExecuteReviewedCreateWithRowSecurity`; `TestReviewedRowSecurityRechecksAfterLockWait`, `TestReviewedRowSecurityRefusesDifferentSequences`, `TestReviewedRowSecurityRefusesAnEditToAPolicyThePlanKept`, `TestReviewedRowSecurityRefusesAfterAConcurrentCommentEdit`, `TestExecuteReviewedCreateWithRowSecurityRefusesADifferentSequence`, `TestExecuteReviewedCreateWithRowSecurityRefusesATableThatNowExists` |
 | RS-6 | A table created with row security commits together with its RLS or not at all | `ExecuteCreateWithRowSecurity`; `TestExecuteCreateWithRowSecurityNeverExposesTheTableWithoutItsPolicies`, `TestExecuteCreateWithRowSecurityRollsBackTheTableWhenAPolicyFails`, `TestExecuteCreateWithRowSecurityRollsBackANameTakenAfterTheProbe` |
 
 ## State, checkpoint, and resume (ST)
@@ -2604,7 +2629,7 @@ invariant forbids. That keeps the cleanup half. It gives up the other half when 
 file no longer names the index at all: no statement is planned, so a desired state that
 removes an index the build never delivered converges to zero statements. The observation is
 not discarded, though — the plan report carries it as an `invalid-index-undeclared`
-advisory (see [plan-report.md](plan-report.md#advisory-kinds-advisorieskind-diff-source-only)), outside the statements and
+advisory (see [plan-report.md](plan-report.md#advisory-kinds-advisorieskind)), outside the statements and
 the fingerprint, so the empty plan says "no changes to run; the table carries an unfinished
 build" rather than "converged". The trade is preferred to the alternatives — a name-based
 drop, or a fabricated change — because the plan stays executable and never destroys a build
