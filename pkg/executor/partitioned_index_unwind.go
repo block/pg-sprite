@@ -21,6 +21,8 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+
+	"github.com/block/pg-sprite/pkg/dbconn"
 )
 
 // ErrPartitionedIndexUnwindUnproven is returned, inside a
@@ -92,7 +94,7 @@ type failedLeafBuild struct {
 // the leaf build the flow recorded. Then it removes what the build made and
 // returns the *PartitionedIndexUnwindError that says what was removed and
 // what remains. Every other stop keeps its prefix for a rerun to resume.
-func (f *partitionedIndexFlow) unwindUniqueDataFault(ctx context.Context, err error) error {
+func (f *partitionedIndexFlow) unwindUniqueDataFault(ctx context.Context, err error, lock *dbconn.TableLockSession) error {
 	fault := f.uniqueDataFault(err)
 	if fault == nil {
 		return err
@@ -103,7 +105,7 @@ func (f *partitionedIndexFlow) unwindUniqueDataFault(ctx context.Context, err er
 	roots := append([]relationFacts{f.parent}, f.openSubIndexes...)
 	var rootsErr error
 	// unwindWithAttached keeps no root, so nothing is reported kept.
-	out.Removed, _, out.Remaining, rootsErr = f.unwindRoots(ctx, roots, unwindWithAttached)
+	out.Removed, _, out.Remaining, rootsErr = f.unwindRoots(ctx, roots, unwindWithAttached, lock)
 	if rootsErr != nil {
 		unwindErrs = append(unwindErrs, rootsErr)
 	}
@@ -155,9 +157,9 @@ const (
 // remain. What the transaction removed is read back rather than inferred
 // from its error, so a COMMIT whose outcome is unknown names only what is
 // still there.
-func (f *partitionedIndexFlow) unwindRoots(ctx context.Context, roots []relationFacts, scope unwindScope) (removed, kept, remaining []string, err error) {
+func (f *partitionedIndexFlow) unwindRoots(ctx context.Context, roots []relationFacts, scope unwindScope, lock *dbconn.TableLockSession) (removed, kept, remaining []string, err error) {
 	var errs []error
-	keptOIDs, removeErr := f.removeUnwindRoots(ctx, roots, scope)
+	keptOIDs, removeErr := f.removeUnwindRoots(ctx, roots, scope, lock)
 	if removeErr != nil {
 		errs = append(errs, removeErr)
 	}
@@ -195,7 +197,7 @@ func (f *partitionedIndexFlow) unwindRoots(ctx context.Context, roots []relation
 // Under unwindUnattachedOnly a root with an index attached under it is left
 // in place and returned as kept, while the other roots are still dropped in
 // the same transaction.
-func (f *partitionedIndexFlow) removeUnwindRoots(ctx context.Context, roots []relationFacts, scope unwindScope) ([]uint32, error) {
+func (f *partitionedIndexFlow) removeUnwindRoots(ctx context.Context, roots []relationFacts, scope unwindScope, lock *dbconn.TableLockSession) ([]uint32, error) {
 	table := qualifiedName(f.target.schema, f.target.table)
 	var kept []uint32
 	err := f.tx.run(ctx, "remove the indexes of the stopped unique build on "+table, catalogReadPath(), true, func(ctx context.Context, tx pgx.Tx) error {
@@ -216,6 +218,17 @@ func (f *partitionedIndexFlow) removeUnwindRoots(ctx context.Context, roots []re
 		if !found || current.oid != f.target.tableOID || current.relkind != "p" {
 			return fmt.Errorf("%w: %s is no longer the partitioned table %d the build resolved",
 				ErrPartitionedIndexUnwindUnproven, table, f.target.tableOID)
+		}
+		// INV: LK-1 — the lock session's keepalive reports a loss only
+		// some time after it, so a drop that relies on the exclusion proves
+		// it here, in its own transaction, under the tree's lock: the
+		// table's advisory lock is held, in this database, by the lock's
+		// own session. A nil lock is the online attach's index step, which
+		// runs inside the attach's own lock and is not proven here.
+		if lock != nil {
+			if err := confirmLockInPoolDatabase(ctx, tx, lock, f.req.schema, f.req.table); err != nil {
+				return fmt.Errorf("prove the table lock before dropping the indexes of %s: %w", table, err)
+			}
 		}
 		var expectGone []uint32
 		for _, root := range roots {
@@ -273,7 +286,7 @@ const countRelationsSQL = `SELECT pg_catalog.count(*) FROM pg_catalog.pg_class c
 // name the build derives for its partition: an index under any other name
 // is one the build adopted from a partition, and dropping the parent's index
 // would drop it with it. Under unwindUnattachedOnly a root with any index
-// attached under it is proven the same way and then refused with
+// attached under it, or a valid root, whose build finished, is refused with
 // errUnwindRootInUse, which removeUnwindRoots leaves in place.
 func (f *partitionedIndexFlow) proveUnwindRoot(ctx context.Context, q querier, root relationFacts, scope unwindScope) ([]uint32, error) {
 	name := qualifiedName(root.schema, root.name)
@@ -295,6 +308,11 @@ func (f *partitionedIndexFlow) proveUnwindRoot(ctx context.Context, q querier, r
 		return nil, fmt.Errorf("%w: %s is attached to another partitioned index", ErrPartitionedIndexUnwindUnproven, name)
 	case cur.backsConstraint:
 		return nil, fmt.Errorf("%w: %s backs a constraint", ErrPartitionedIndexUnwindUnproven, name)
+	case cur.valid && scope == unwindUnattachedOnly:
+		// The build finished before the stop reached the cleanup: every
+		// partition has its index attached, so the root is kept as any root
+		// with an index under it is, and nothing is named to drop.
+		return nil, fmt.Errorf("index %s stays: it is valid, so the build finished: %w", name, errUnwindRootInUse)
 	case cur.valid:
 		return nil, fmt.Errorf("%w: %s is valid, so every partition under it has an index attached", ErrPartitionedIndexUnwindUnproven, name)
 	}
@@ -443,33 +461,36 @@ func (f *partitionedIndexFlow) removeFailedLeftover(ctx context.Context, fault *
 // cleanupContext states.
 func (f *partitionedIndexFlow) settleFailedLeftover(ctx context.Context, oid uint32, ref string, removeErr error) (string, error) {
 	if interrupted, ok := errors.AsType[*concurrentDropInterruptedError](removeErr); ok {
-		return interrupted.Index, removeErr
+		if interrupted.Index == ref {
+			return ref, removeErr
+		}
+		return interrupted.Index, fmt.Errorf("%w (the recovery renamed it, so %s no longer exists)", removeErr, ref)
 	}
 	if oid == 0 {
-		return ref, leftoverError(ref, removeErr)
+		return ref, leftoverError(ref, ref, removeErr)
 	}
 	settle, cancel := context.WithTimeout(context.WithoutCancel(ctx), sessionCleanupTimeout)
 	defer cancel()
-	conn, err := f.pool.Acquire(settle)
+	facts, found, err := relationByOID(settle, f.pool, oid)
 	if err != nil {
-		return ref, leftoverError(ref, errors.Join(removeErr, fmt.Errorf("acquire a session to read back index %s: %w", ref, err)))
-	}
-	defer conn.Release()
-	facts, found, err := relationByOID(settle, conn, oid)
-	if err != nil {
-		return ref, leftoverError(ref, errors.Join(removeErr, err))
+		stays := ref + ", or in the same schema as " + quarantineName(oid) + " if the recovery renamed it"
+		return ref, leftoverError(stays, ref, errors.Join(removeErr, err))
 	}
 	if !found {
 		// The recovery removed it before it failed.
 		return ref, nil
 	}
 	current := pgx.Identifier{facts.schema, facts.name}.Sanitize()
-	return current, leftoverError(current, removeErr)
+	stays := current
+	if current != ref {
+		stays = current + " (the recovery renamed it, so " + ref + " no longer exists)"
+	}
+	return current, leftoverError(stays, current, removeErr)
 }
 
-// leftoverError is why the failed build's invalid index ref stays, with the
-// statement that removes it.
-func leftoverError(ref string, err error) error {
+// leftoverError is why the failed build's invalid index stays, as stays
+// describes it, with the statement that removes it under drop.
+func leftoverError(stays, drop string, err error) error {
 	return fmt.Errorf("%w; the invalid index stays as %s: remove it with DROP INDEX CONCURRENTLY %s, or correct the rows and run the same statement again, which recovers it",
-		err, ref, ref)
+		err, stays, drop)
 }

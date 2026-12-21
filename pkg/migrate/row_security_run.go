@@ -164,6 +164,11 @@ func runRowSecurityLocked(ctx context.Context, pool *pgxpool.Pool, req RowSecuri
 	if err := checkAtomicRowSecurity(req, opts); err != nil {
 		return verdict.Verdict{}, err
 	}
+	if req.RefuseForeignKeys {
+		if v, refused := RowSecurityForeignKeyVerdict(req.Desired); refused {
+			return v, nil
+		}
+	}
 	target := req.Schema + "." + req.Desired.Table()
 	return holdRunLock(ctx, pool, opts,
 		func(e *dbconn.RunLockHeldError) verdict.Verdict { return runLockHeldVerdict("", target, e) },

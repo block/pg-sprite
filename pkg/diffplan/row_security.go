@@ -31,14 +31,23 @@ import (
 // type cannot be passed to RunDesired or ExecuteCreate. Inspection still needs
 // CREATE privilege for its rolled-back scratch schema, just like Plan.
 func PlanWithRowSecurity(ctx context.Context, pool *pgxpool.Pool, schema string, desired statement.DesiredWithRowSecurity) (plan.Report, error) {
-	return planWithRowSecurity(ctx, pool, schema, desired, nil)
+	return planWithRowSecurity(ctx, pool, Request{Schema: schema}, desired, nil)
 }
 
-// planWithRowSecurity is PlanWithRowSecurity. beforeTablePlan, when set,
-// runs after the comparison finds only the table definition differing and
-// before that definition is planned, the window in which another session
-// can change the table.
-func planWithRowSecurity(ctx context.Context, pool *pgxpool.Pool, schema string, desired statement.DesiredWithRowSecurity, beforeTablePlan func(context.Context) error) (plan.Report, error) {
+// PlanWithRowSecurityAssumingRows is PlanWithRowSecurity for a schema loaded
+// only to be planned against: it plans the table definition as one that
+// holds rows, as Request.AssumeTablesHoldRows does for Plan.
+func PlanWithRowSecurityAssumingRows(ctx context.Context, pool *pgxpool.Pool, schema string, desired statement.DesiredWithRowSecurity) (plan.Report, error) {
+	return planWithRowSecurity(ctx, pool, Request{Schema: schema, AssumeTablesHoldRows: true}, desired, nil)
+}
+
+// planWithRowSecurity is PlanWithRowSecurity. It plans in base.Schema, and
+// plans the table definition with base's options. beforeTablePlan, when
+// set, runs after the comparison finds only the table definition differing
+// and before that definition is planned, the window in which another
+// session can change the table.
+func planWithRowSecurity(ctx context.Context, pool *pgxpool.Pool, base Request, desired statement.DesiredWithRowSecurity, beforeTablePlan func(context.Context) error) (plan.Report, error) {
+	schema := base.Schema
 	if schema == "" {
 		return plan.Report{}, errors.New("plan desired row security: schema name is required")
 	}
@@ -52,7 +61,7 @@ func planWithRowSecurity(ctx context.Context, pool *pgxpool.Pool, schema string,
 				return plan.Report{}, err
 			}
 		}
-		report, err := planTableDefinition(ctx, pool, schema, desired)
+		report, err := planTableDefinition(ctx, pool, base, desired)
 		if err != nil || len(report.Statements) > 0 {
 			return report, err
 		}
@@ -129,8 +138,11 @@ func unchangedReport(ctx context.Context, pool *pgxpool.Pool, schema string, des
 // security instead. A table change the plan refuses keeps its own error,
 // marked with schemadiff.ErrOnlyTableDiffers so the caller knows the row
 // security matched.
-func planTableDefinition(ctx context.Context, pool *pgxpool.Pool, schema string, desired statement.DesiredWithRowSecurity) (plan.Report, error) {
-	report, err := Plan(ctx, pool, Request{Schema: schema, Desired: desired.TableDefinition(), ForeignKeySchemas: desired.ForeignKeySchemas()})
+func planTableDefinition(ctx context.Context, pool *pgxpool.Pool, base Request, desired statement.DesiredWithRowSecurity) (plan.Report, error) {
+	schema := base.Schema
+	req := base
+	req.Desired, req.ForeignKeySchemas = desired.TableDefinition(), desired.ForeignKeySchemas()
+	report, err := Plan(ctx, pool, req)
 	if errors.Is(err, schemadiff.ErrUnsupportedChange) {
 		return plan.Report{}, fmt.Errorf("%w: %w", schemadiff.ErrOnlyTableDiffers, err)
 	}

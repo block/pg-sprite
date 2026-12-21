@@ -140,7 +140,11 @@ type PartitionedIndexReport struct {
 // created that no partition index is attached to, with the same proof, within
 // sessionCleanupTimeout of the stop, and returns a
 // *PartitionedIndexCancelError that matches the caller's cause and names what
-// it removed and what remains; the leaf indexes stay for the rerun. The
+// it removed and what remains; the leaf indexes stay for the rerun. A cancel
+// from outside, by Tracker.CancelBuild or an operator's pg_cancel_backend,
+// gets the same cleanup, within sessionCleanupTimeout of its start, and the
+// same error, coded cancelled-externally. Every such drop first proves the
+// table lock held by its own session inside the drop's transaction. The
 // unwind and that cleanup run on a context the caller's cancel does not cut
 // short (runUnderParentLockThen). An index adopted from a partition is attached,
 // not copied: it is removed with the parent's index or by detaching its
@@ -221,16 +225,21 @@ func buildPartitionedIndexAt(ctx context.Context, cfg dbconn.Config, pool *pgxpo
 		start = tracker.Now()
 	}
 	ran := false
+	var stepErr error
 	f := newPartitionedIndexFlow(pool, req, sql, b, tracker, runStep)
 	err = runUnderParentLockThen(ctx, cfg, pool, req.schema, req.table, "the partitioned index build", func(lockedCtx context.Context) error {
 		ran = true
-		return f.run(lockedCtx)
+		stepErr = f.run(lockedCtx)
+		return stepErr
 	}, f.afterStop)
 	// A build refused before it held the lock ran nothing and reports no
 	// duration.
 	if !ran {
 		return rep, err
 	}
+	// INV: LK-1 — a lost lock dropped nothing; the error names what the
+	// run created and left, still coded invariant-violation.
+	err = f.withLockLostLeftovers(ctx, err, stepErr)
 	rep = f.rep
 	rep.Duration = elapsedSince(tracker, start)
 	return rep, err

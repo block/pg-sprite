@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"os"
 	"strings"
 	"testing"
 
@@ -639,6 +640,76 @@ func TestDiffTextEmptyPlanWithAdvisoryIsNotConverged(t *testing.T) {
 	assert.NotContains(t, text, "apply:", "nothing to run, so no apply pointer")
 }
 
+// partitionsFileAdvisories are what a partitions file's diff reports when
+// the parent holds February under another bound than the file's and holds
+// March, which the file does not declare.
+func partitionsFileAdvisories() []schemadiff.Advisory {
+	return []schemadiff.Advisory{
+		{
+			Kind:         schemadiff.AdvisoryPartitionBoundDiffers,
+			Partition:    "events_2026_02",
+			Bound:        "FOR VALUES FROM ('2026-02-01') TO ('2026-02-15')",
+			DesiredBound: "FOR VALUES FROM ('2026-02-01') TO ('2026-03-01')",
+		},
+		{
+			Kind:      schemadiff.AdvisoryPartitionUndeclared,
+			Partition: "events_2026_03",
+			Bound:     "FOR VALUES FROM ('2026-03-01') TO ('2026-04-01')",
+		},
+	}
+}
+
+// partitionsFileReport is the empty plan a partitions file's diff reports
+// for the events parent with partitionsFileAdvisories.
+func partitionsFileReport() plan.Report {
+	report := plan.NewReport(plan.SourceDiff)
+	report.Schema, report.Table, report.ServerVersion = "public", "events", "16.10"
+	report.Disposition = router.DispositionExecute
+	exists := true
+	report.TableExists = &exists
+	report.Advisories = partitionsFileAdvisories()
+	return report
+}
+
+// An empty plan for a partitions file whose parent holds partitions the
+// file does not match is not converged either: each advisory renders as a
+// warning coded with its kind, the plan line counts partition differences
+// rather than unfinished index builds, and no invalid-index runbook is
+// pointed at.
+func TestDiffTextEmptyPlanWithPartitionAdvisories(t *testing.T) {
+	var out strings.Builder
+	require.NoError(t, writeDiffText(&out, palette{}, partitionsFileReport(), diffFraming{}))
+	text := out.String()
+	assert.True(t, strings.HasPrefix(text, "warning[partition-bound-differs]:\n  partition \"events_2026_02\" (live FOR VALUES FROM"), text)
+	assert.Contains(t, text, "warning[partition-undeclared]:\n  partition \"events_2026_03\" (FOR VALUES FROM")
+	assert.Contains(t, text, "plan:\n  public.events (PostgreSQL 16.10) — no changes to run; the live table has every partition the file declares and 2 partition differences the plan leaves alone\n")
+	assert.NotContains(t, text, "unfinished index build")
+	assert.NotContains(t, text, invalidIndexRunbookURL)
+}
+
+// The --sql script of that empty plan says the same in comment lines: a
+// note that the table has every declared partition and partitions the file
+// does not match, then one comment per advisory.
+func TestPlanTextCommentsPartitionAdvisories(t *testing.T) {
+	var out strings.Builder
+	require.NoError(t, writePlanText(&out, partitionsFileReport()))
+	assert.Equal(t, "-- no changes to run; the live table has every partition the file declares and partitions the file does not match, which the plan leaves alone\n"+
+		`-- partition-bound-differs: partition "events_2026_02" (live FOR VALUES FROM ('2026-02-01') TO ('2026-02-15'); file FOR VALUES FROM ('2026-02-01') TO ('2026-03-01')) `+
+		schemadiff.AdvisoryPartitionBoundDiffers.Description()+"\n"+
+		`-- partition-undeclared: partition "events_2026_03" (FOR VALUES FROM ('2026-03-01') TO ('2026-04-01')) `+
+		schemadiff.AdvisoryPartitionUndeclared.Description()+"\n", out.String())
+}
+
+// Only a list made entirely of partition advisories takes the partitions
+// wording: an empty list, or one with an invalid-index advisory in it,
+// keeps the table wording.
+func TestPartitionAdvisories(t *testing.T) {
+	assert.True(t, partitionAdvisories(partitionsFileAdvisories()))
+	assert.False(t, partitionAdvisories(nil))
+	mixed := append(partitionsFileAdvisories(), schemadiff.Advisory{Kind: schemadiff.AdvisoryInvalidIndexUndeclared, Index: "events_created_idx_ccnew"})
+	assert.False(t, partitionAdvisories(mixed))
+}
+
 // A rebuild advisory rides alongside the create it explains: the statement
 // renders as usual, and the warning after it says the create completes
 // only through the proven-removal path. The plan stays executable — the
@@ -681,6 +752,81 @@ func TestDiffTextRebuildAdvisoryFollowsStatements(t *testing.T) {
 	assert.Less(t, advisoryAt, planAt, "the advisory precedes the plan summary")
 	assert.Contains(t, text, "docs:\n  "+invalidIndexRunbookURL+"\n")
 	assert.Contains(t, text, "apply:", "the plan is still executable")
+}
+
+// A column change renders its row-type-change warning after the statement,
+// with the docs entry pointing at the guide to what the application sees.
+// Beside an invalid-index advisory, one docs entry lists both pages. The
+// plan stays executable: the counts and the apply pointer are unchanged.
+func TestDiffTextRowTypeChangeAdvisoryPointsAtTheGuide(t *testing.T) {
+	report := plan.NewReport(plan.SourceDiff)
+	report.Schema, report.Table, report.ServerVersion = "public", "users", "16.10"
+	report.Disposition = router.DispositionExecute
+	exists := true
+	report.TableExists = &exists
+	sql := `ALTER TABLE public.users ADD COLUMN note text`
+	report.Statements = append(report.Statements, plan.Statement{
+		SQL:         sql,
+		Kind:        schemadiff.ChangeAddColumn,
+		Route:       planner.RouteNative,
+		Backend:     router.BackendNative,
+		Disposition: router.DispositionExecute,
+		Decisions: []planner.Decision{{
+			Operation: "ADD COLUMN note",
+			Route:     planner.RouteNative,
+			Reason:    planner.ReasonMetadataOnly,
+		}},
+		ExecSQL:   []string{sql},
+		Execution: planner.ExecutionAutocommit,
+	})
+	report.Advisories = []schemadiff.Advisory{{Kind: schemadiff.AdvisoryRowTypeChange, Column: "note", Change: schemadiff.ColumnAdded}}
+
+	var out strings.Builder
+	require.NoError(t, writeDiffText(&out, palette{}, report, diffFraming{}))
+	text := out.String()
+	statementAt := strings.Index(text, "statement 1:\n  "+sql+";\n")
+	advisoryAt := strings.Index(text, "warning[row-type-change]:\n  column \"note\" is added by the plan")
+	planAt := strings.Index(text, "plan:\n  public.users (PostgreSQL 16.10) — 1 statement, 1 step to run, 0 refused\n")
+	require.NotEqual(t, -1, statementAt, text)
+	require.NotEqual(t, -1, advisoryAt, text)
+	require.NotEqual(t, -1, planAt, text)
+	assert.Less(t, statementAt, advisoryAt, "the advisory follows the statement that changes the column")
+	assert.Less(t, advisoryAt, planAt, "the advisory precedes the plan summary")
+	assert.Contains(t, text, "docs:\n  "+rowTypeChangeGuideURL+"\n")
+	assert.NotContains(t, text, invalidIndexRunbookURL)
+	assert.Contains(t, text, "apply:", "the plan is still executable")
+
+	report.Advisories = append([]schemadiff.Advisory{
+		{Kind: schemadiff.AdvisoryInvalidIndexUndeclared, Index: "users_email_idx_ccnew"},
+	}, report.Advisories...)
+	out.Reset()
+	require.NoError(t, writeDiffText(&out, palette{}, report, diffFraming{}))
+	assert.Contains(t, out.String(), "docs:\n  "+invalidIndexRunbookURL+"\n  "+rowTypeChangeGuideURL+"\n")
+
+	report.Advisories = append(report.Advisories,
+		schemadiff.Advisory{Kind: schemadiff.AdvisoryRowTypeChange, Column: "legacy", Change: schemadiff.ColumnDropped})
+	out.Reset()
+	require.NoError(t, writeDiffText(&out, palette{}, report, diffFraming{}))
+	assert.Equal(t, 2, strings.Count(out.String(), "warning[row-type-change]:"), "one warning per column")
+	assert.Equal(t, 1, strings.Count(out.String(), rowTypeChangeGuideURL), "the guide is linked once however many columns change")
+}
+
+// The guide's row-type-change warnings in docs/cli.md are what diff prints
+// for an added and a dropped column.
+func TestCLIGuideRowTypeChangeWarningsMatchTheRenderer(t *testing.T) {
+	raw, err := os.ReadFile("../../docs/cli.md")
+	require.NoError(t, err)
+	for _, a := range []schemadiff.Advisory{
+		{Kind: schemadiff.AdvisoryRowTypeChange, Column: "status", Change: schemadiff.ColumnAdded},
+		{Kind: schemadiff.AdvisoryRowTypeChange, Column: "note", Change: schemadiff.ColumnDropped},
+	} {
+		var out strings.Builder
+		w := &stickyWriter{out: &out}
+		writeAdvisoryDiagnostics(w, []schemadiff.Advisory{a})
+		require.NoError(t, w.err)
+		assert.True(t, strings.Contains(string(raw), out.String()),
+			"docs/cli.md shows the %s warning for column %q as diff prints it:\n%s", a.Change, a.Column, out.String())
+	}
 }
 
 // The --sql script carries advisories as comment lines only, and an empty
