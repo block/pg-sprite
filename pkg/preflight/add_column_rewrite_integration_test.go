@@ -356,6 +356,67 @@ func TestAddColumnRewritesNeverEvaluatesAVolatileDefault(t *testing.T) {
 	assert.False(t, called, "the proof drew a value from the sequence")
 }
 
+// A string literal of an array of a domain is converted while the
+// statement is analyzed, which runs the domain's CHECK on what the literal
+// spells, before the probe could read what the default calls. The probe
+// stores the default with every string literal spelled as NULL, so the
+// CHECK never runs, and a default that uses the domain is never evaluated.
+// The same holds for a column whose own type is such an array. The CHECK
+// draws from a sequence, which a rollback does not undo, to show it never
+// ran.
+func TestAddColumnRewritesNeverRunsADomainCheckOnADefaultsLiteral(t *testing.T) {
+	f := newRewriteFixture(t)
+	f.exec(t, `CREATE SEQUENCE %[1]s.checked`)
+	f.exec(t, `CREATE DOMAIN %[1]s.checked_text AS text CHECK (nextval('%[1]s.checked') > 0)`)
+
+	proofs := f.prove(t, `
+		ALTER TABLE %[1]s.t
+			ADD COLUMN first text DEFAULT ('{x}'::%[1]s.checked_text[])[1]::text,
+			ADD COLUMN cast_away text[] DEFAULT '{x}'::%[1]s.checked_text[],
+			ADD COLUMN typed %[1]s.checked_text[] DEFAULT '{x}'`)
+
+	assert.Equal(t, map[string]statement.AddColumnProof{
+		"first":     statement.AddColumnDefaultNotProbed,
+		"cast_away": statement.AddColumnDefaultNotProbed,
+		"typed":     statement.AddColumnDefaultNotProbed,
+	}, proofs)
+	var called bool
+	require.NoError(t, f.pool.QueryRow(t.Context(), fmt.Sprintf("SELECT is_called FROM %s.checked", f.schema)).Scan(&called))
+	assert.False(t, called, "the proof ran the domain's check")
+}
+
+// A column of a domain that declares a default, added with a default of
+// its own, never takes the domain's: proving it never evaluates the
+// domain's default, which here would fail on a setting the server does not
+// have.
+func TestAddColumnRewritesNeverEvaluatesADomainDefaultTheColumnReplaces(t *testing.T) {
+	f := newRewriteFixture(t)
+	f.exec(t, `CREATE DOMAIN %[1]s.from_setting AS text DEFAULT current_setting('pgsprite.absent')`)
+
+	proofs := f.prove(t, `ALTER TABLE %[1]s.t ADD COLUMN kind %[1]s.from_setting DEFAULT 'ok', ADD COLUMN stamp %[1]s.from_setting DEFAULT now()::text`)
+
+	assert.Equal(t, map[string]statement.AddColumnProof{
+		"kind":  statement.AddColumnDefaultNotProbed,
+		"stamp": statement.AddColumnDefaultNotProbed,
+	}, proofs)
+}
+
+// Array and row comparisons, and hashes, call the equality or hash
+// function of the element type's default operator class, which the default
+// itself never names. Once a user defines a default btree or hash operator
+// class for an enum or a built-in type, the probe evaluates no default, even
+// one it proves in place without it.
+func TestAddColumnRewritesEvaluatesNoDefaultUnderAUserDefaultOperatorClass(t *testing.T) {
+	f := newRewriteFixture(t)
+	statementSQL := `ALTER TABLE %[1]s.t ADD COLUMN same boolean DEFAULT ARRAY['free'::%[1]s.tier] = ARRAY['paid'::%[1]s.tier]`
+	require.Equal(t, map[string]statement.AddColumnProof{"same": statement.AddColumnInPlace}, f.prove(t, statementSQL))
+
+	f.exec(t, `CREATE FUNCTION %[1]s.tier_hash(%[1]s.tier) RETURNS int IMMUTABLE LANGUAGE sql AS 'SELECT 0'`)
+	f.exec(t, `CREATE OPERATOR CLASS %[1]s.tier_hash_ops DEFAULT FOR TYPE %[1]s.tier USING hash AS OPERATOR 1 = (anyenum, anyenum), FUNCTION 1 %[1]s.tier_hash(%[1]s.tier)`)
+
+	assert.Equal(t, map[string]statement.AddColumnProof{"same": statement.AddColumnDefaultNotProbed}, f.prove(t, statementSQL))
+}
+
 // A statement adding several columns is proved one column at a time, and
 // a stored generated column gets no proof: the planner routes it by its
 // generation alone. The live table is left exactly as it was.

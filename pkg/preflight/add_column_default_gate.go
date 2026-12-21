@@ -44,6 +44,20 @@ type storedDefault struct {
 //     timestamps takes. Every other STABLE built-in, such as table_to_xml,
 //     current_setting, or a statistics reader, can read data.
 //
+// Built-ins that compare or hash values of any type, such as array or row
+// equality, call the equality or hash function of the element's default
+// operator class, which appears nowhere in the default itself. Those are
+// built-in for every built-in type and enum unless a user defined one, so
+// a database with a user-defined default btree or hash operator class for
+// a built-in type or an enum evaluates no default.
+//
+// When the column has a default of its own, $3, the column's type counts
+// as one the default uses: evaluating the default converts it to that
+// type, and for an array, row, or range of a domain, converting a literal
+// runs the domain's checks. The stored copy spells every string literal as
+// NULL, so a default that is a bare literal leaves no stored default to
+// read the type from.
+//
 // A default with no function call, a literal or CURRENT_TIMESTAMP, is
 // safe. A column with no default is safe too: whatever its domain
 // supplies is the schema's own, not the statement's.
@@ -66,9 +80,12 @@ const defaultSafeToEvaluateQuery = `WITH col AS (
 	UNION ALL
 	SELECT 'pg_catalog.pg_proc'::pg_catalog.regclass, f.id[1]::pg_catalog.oid FROM def
 	CROSS JOIN LATERAL pg_catalog.regexp_matches(def.adbin::pg_catalog.text, ` + calledOrOperatorFunctionPattern + `, 'g') AS f(id)
+	UNION ALL
+	SELECT 'pg_catalog.pg_type'::pg_catalog.regclass, col.atttypid FROM col WHERE $3::pg_catalog.bool
 )
 SELECT pg_catalog.format_type(col.atttypid, col.atttypmod),
 	NOT (` + refsRunUserCode + `) AND NOT EXISTS (` + stableBuiltinReadsData + `)
+	AND NOT EXISTS (` + userDefaultOperatorClassForBuiltinCode + `)
 FROM col`
 
 // calledOrOperatorFunctionPattern matches each function a stored
@@ -97,19 +114,32 @@ const stableBuiltinReadsData = `SELECT 1 FROM refs r
 			WHERE t.typcategory OPERATOR(pg_catalog.<>) 'D' AND t.typcategory OPERATOR(pg_catalog.<>) 'T'
 			  AND t.typcategory OPERATOR(pg_catalog.<>) 'S'))`
 
+// userDefaultOperatorClassForBuiltinCode selects each user-defined default
+// btree or hash operator class whose input type is a built-in type or an
+// enum, whose functions built-in comparisons and hashes of that type call.
+// A user-defined type other than an enum is never evaluated anyway.
+const userDefaultOperatorClassForBuiltinCode = `SELECT 1 FROM pg_catalog.pg_opclass oc
+	JOIN pg_catalog.pg_am am ON am.oid OPERATOR(pg_catalog.=) oc.opcmethod
+	JOIN pg_catalog.pg_type t ON t.oid OPERATOR(pg_catalog.=) oc.opcintype
+	WHERE oc.oid OPERATOR(pg_catalog.>=) ` + firstNormalObjectIDLiteral + `::pg_catalog.oid
+	  AND oc.opcdefault
+	  AND am.amname OPERATOR(pg_catalog.=) ANY ('{btree,hash}'::pg_catalog.name[])
+	  AND (t.oid OPERATOR(pg_catalog.<) ` + firstNormalObjectIDLiteral + `::pg_catalog.oid
+	       OR t.typtype OPERATOR(pg_catalog.=) 'e')`
+
 // storeDefault runs store, which adds column to a fresh probe table with
 // its type alone and sets its default without evaluating it, inside a
 // savepoint, and reads what the server stored. Nothing the statement
 // wrote is evaluated. A lock the probe cannot take at once is
 // ErrAddColumnProbeLocked. The savepoint is rolled back either way.
-func storeDefault(ctx context.Context, tx pgx.Tx, probeTable, column, store string) (storedDefault, error) {
+func storeDefault(ctx context.Context, tx pgx.Tx, probeTable, column, store string, hasDefault bool) (storedDefault, error) {
 	if _, err := tx.Exec(ctx, "SAVEPOINT pgsprite_probe"); err != nil {
 		return storedDefault{}, fmt.Errorf("open the probe savepoint: %w", err)
 	}
 	if err := createProbeTable(ctx, tx, probeTable); err != nil {
 		return storedDefault{}, err
 	}
-	stored, err := readStoredDefault(ctx, tx, pgx.Identifier{"pg_temp", probeTable}.Sanitize(), column, store)
+	stored, err := readStoredDefault(ctx, tx, pgx.Identifier{"pg_temp", probeTable}.Sanitize(), column, store, hasDefault)
 	if err != nil {
 		if pgErr, ok := errors.AsType[*pgconn.PgError](err); !ok || pgErr.Code != sqlstateLockNotAvailable {
 			return storedDefault{}, err
@@ -124,12 +154,12 @@ func storeDefault(ctx context.Context, tx pgx.Tx, probeTable, column, store stri
 
 // readStoredDefault runs store on the probe table and reads the column's
 // type and whether its default is safe to evaluate.
-func readStoredDefault(ctx context.Context, tx pgx.Tx, probeIdent, column, store string) (storedDefault, error) {
+func readStoredDefault(ctx context.Context, tx pgx.Tx, probeIdent, column, store string, hasDefault bool) (storedDefault, error) {
 	if _, err := tx.Exec(ctx, store); err != nil {
 		return storedDefault{}, err
 	}
 	var stored storedDefault
-	if err := tx.QueryRow(ctx, defaultSafeToEvaluateQuery, probeIdent, column).Scan(&stored.typeName, &stored.safeToEvaluate); err != nil {
+	if err := tx.QueryRow(ctx, defaultSafeToEvaluateQuery, probeIdent, column, hasDefault).Scan(&stored.typeName, &stored.safeToEvaluate); err != nil {
 		return storedDefault{}, fmt.Errorf("read what the default of column %q calls: %w", column, err)
 	}
 	return stored, nil

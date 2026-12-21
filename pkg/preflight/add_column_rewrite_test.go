@@ -179,18 +179,22 @@ const (
 // ALTER: only its store and the type-alone probe run, and with a type
 // that adds in place the column is reported as not probed.
 func TestProveAddColumnNeverEvaluatesAnUnsafeDefault(t *testing.T) {
-	probe := statement.AddColumnProbe{
-		SQL:      "ALTER TABLE pg_temp.probe ADD COLUMN note text DEFAULT current_setting('app.secret')",
-		StoreSQL: "ALTER TABLE pg_temp.probe ADD COLUMN note text, ALTER COLUMN note SET DEFAULT current_setting('app.secret')",
-	}
 	tx := &fakeProbeTx{}
 
-	proof, err := proveAddColumn(t.Context(), tx, "probe", "note", probe)
+	proof, err := proveAddColumn(t.Context(), tx, "probe", "note", secretProbe)
 
 	require.NoError(t, err)
 	assert.Equal(t, statement.AddColumnDefaultNotProbed, proof)
-	assert.Contains(t, tx.ran, probe.StoreSQL)
-	assert.NotContains(t, tx.ran, probe.SQL)
+	assert.Contains(t, tx.ran, secretProbe.StoreSQL)
+	assert.NotContains(t, tx.ran, secretProbe.SQL)
+}
+
+// secretProbe is the probe for a text column whose default reads a
+// setting.
+var secretProbe = statement.AddColumnProbe{
+	SQL:        "ALTER TABLE pg_temp.probe ADD COLUMN note text DEFAULT current_setting('app.secret')",
+	StoreSQL:   "ALTER TABLE pg_temp.probe ADD COLUMN note text DEFAULT CASE WHEN pg_catalog.random() >= 0 THEN NULL::text END, ALTER COLUMN note SET DEFAULT current_setting('app.secret')",
+	HasDefault: true,
 }
 
 // A catalog lock the read of the stored default cannot take at once
