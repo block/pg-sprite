@@ -245,18 +245,38 @@ implementation time):
   same transaction, so the tables they referenced take deletes and updates as if it were
   gone, and a cascading delete no longer reaches the quarantined rows. The role needs
   `CREATE` on the database; it owns the new schema, which grants nothing to other roles,
-  so they lose sight of the table until it is restored.
-  Restoring is `ALTER TABLE <quarantine>.<table> SET SCHEMA <schema>`, then adding back
-  each foreign key the reviewed definition lists with `ADD CONSTRAINT ... NOT VALID` and
-  `VALIDATE CONSTRAINT`, which reports any rows whose referenced rows were deleted
-  meanwhile. Removing it after retention is the adapter's: `DROP TABLE
-  <quarantine>.<table>`, then `DROP SCHEMA <quarantine>`, both without `CASCADE`, so an
-  object someone made on the quarantined table since refuses the cleanup rather than
-  vanishing. pg-sprite has no guarded call for either yet, so the adapter runs them under
-  its own `lock_timeout`. A schema that already exists is refused as
-  `quarantine-schema-exists`. After a `*CommitOutcomeUnknownError` or on a replay, read
-  whether `<quarantine>.<table>` exists: if it does the move landed, and if the table is
-  in neither schema it was dropped some other way.
+  so they lose sight of the table until it is restored. A schema that already exists is
+  refused as `quarantine-schema-exists`.
+  The quarantine records nowhere which foreign keys it dropped, so at plan time the adapter
+  also stores `executor.QuarantinedForeignKeys` of the model it rendered the definition
+  from, each key's name, definition, and referenced schema, beside the definition and the
+  quarantine schema. The restore adds each key to the table in that schema, even when a
+  table of the same name appears earlier on the search path while the table is quarantined.
+  Restoring is `executor.ExecuteRestoreQuarantinedTable` with those keys: under the same
+  holder wait, lock budget, and retries as the drop, it moves the table and its statistics
+  objects back, adds each key `NOT VALID` in the same transaction, then validates each in a
+  bounded step of its own. A name taken in the schema meanwhile is refused as
+  `quarantine-restore-name-taken`, moving nothing. A validation that fails, on a row whose
+  referenced row was deleted meanwhile or on its budget, leaves the table restored and the
+  key `NOT VALID`, as `quarantine-restore-foreign-key-not-valid`; each
+  `*executor.RestoredForeignKeyNotValidatedError` names one key and carries the server's
+  error, and the operator corrects the rows and validates the key. When several keys fail
+  the error joins one per key: `errors.As` reaches only the first, so an adapter that
+  records every key to revisit walks the join's `Unwrap() []error`. The empty quarantine
+  schema stays. Removing the table after retention is `executor.ExecutePurgeQuarantine`:
+  under the same bounded lock attempt it refuses, dropping nothing, a table that has become
+  a partition or an inheritance child of another table, whose rows that table holds
+  (`dropped-table-has-parent`, as for the drop), a quarantine schema that holds anything
+  beside the table and what goes with it (`quarantine-not-empty`), and a table something
+  depends on, such as a view in another schema that reads it
+  (`dropped-table-has-dependents`, as for the drop), then runs `DROP TABLE` and
+  `DROP SCHEMA`, both without `CASCADE`, in one transaction. After a
+  `*CommitOutcomeUnknownError` or on a replay, read where the table is: after a quarantine,
+  if `<quarantine>.<table>` exists the move landed; after a restore, if `<schema>.<table>`
+  exists the move back landed, with its keys `NOT VALID` until validated; after a purge, if
+  the schema `<quarantine>` is gone the purge landed. A table in neither schema was dropped
+  some other way. What to do after each of these codes is in its row of the
+  [outcome codes](execution-model.md#outcome-codes).
   Store the rendered string, not the model: the model's JSON leaves out
   `IncomingForeignKeys` and `TableDependents`, so it does not render back to the same
   definition. Never render it again just before the drop, which would compare the table
