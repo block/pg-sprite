@@ -1,10 +1,10 @@
 # Copy-and-swap of a partitioned table
 
-_Status: proposed, not built. The copy-and-swap preflight still refuses every partitioned
-parent, partition, and inheritance member with `copy-and-swap-partitioned`. This page records
-the shape a tree copy-and-swap would take and the order of the PRs that would build it. Where it
-says nothing, the plain-table decisions in [copy-and-swap-design.md](copy-and-swap-design.md)
-hold unchanged._
+_Status: phase 1 is being built as a stack of PRs ([PR plan](#pr-plan-for-phase-1)). Until the
+last one opens the route, the copy-and-swap preflight still refuses every partitioned parent,
+partition, and inheritance member with `copy-and-swap-partitioned`. This page records the shape a
+tree copy-and-swap takes and the order of the PRs that build it. Where it says nothing, the
+plain-table decisions in [copy-and-swap-design.md](copy-and-swap-design.md) hold unchanged._
 
 ## Problem
 
@@ -21,9 +21,14 @@ way to run it online on a partitioned table:
 | `ADD COLUMN ... GENERATED ... STORED`, `SET EXPRESSION` | 🟡 route refuses | refused |
 | `ADD COLUMN` with a volatile default, identity, or `serial` | 🟡 route refuses | refused |
 | `ADD COLUMN` of a domain with a `CHECK` or `NOT NULL` | 🟡 route refuses | refused |
+| A relabel-able retype of a column a constraint's partitioned index reads | ✅ native | refused, `partitioned-index-rebuild` |
 
-A retype of an indexed column that PostgreSQL could relabel without a rewrite already has a
-partitioned route of its own (the online partitioned retype). It does not need this design.
+A relabel-able retype of a column that only plain or unique partitioned indexes read already runs
+online on a partitioned table, as the partitioned retype (see
+[limitations.md](limitations.md), "Retyping a column a partitioned parent's index reads"). It
+builds a copy of each partition's index concurrently and swaps the copies in, so it does not need
+this design. An index that backs a primary key, unique, or exclusion constraint cannot be swapped
+that way, and the last row of the table is the change this design runs online for it.
 
 The 🟡 rows are not a partitioning problem. The plain executor does not carry them yet, and a tree
 copy-and-swap inherits whatever the plain executor carries. Buzz's `events.search_tsv` change is
@@ -53,8 +58,12 @@ These were checked on PostgreSQL 16 for this page:
   never copies the partition key. The same statement with
   `PARTITION BY <pg_get_partkeydef(p)>` builds a partitioned parent whose primary key and indexes
   are partitioned indexes.
-- `CREATE TABLE ... PARTITION OF s FOR VALUES <pg_get_expr(relpartbound)>` clones those indexes
-  onto each new leaf. `DEFAULT` round-trips the same way.
+- `CREATE TABLE ... PARTITION OF s <pg_get_expr(relpartbound)>` clones those indexes onto each
+  new leaf. `pg_get_expr` returns the whole clause (`FOR VALUES FROM ('0') TO ('100')`, or
+  `DEFAULT`), so the build appends it as it is.
+- A partition left behind by a cancelled `DETACH PARTITION ... CONCURRENTLY` stays in
+  `pg_inherits` with `inhdetachpending = true`, its bound unchanged, and the tree no longer reads or
+  writes it. `DROP TABLE` of the root drops it too.
 - An index created on one leaf alone is not copied by `LIKE`.
 - `ALTER TABLE s ADD COLUMN ... GENERATED ALWAYS AS (...) STORED` on the shadow parent adds the
   column to every leaf.
@@ -78,7 +87,16 @@ The route takes the root partitioned parent. It refuses:
 - a tree with a foreign-table partition, since the copy cannot write into it and the swap cannot
   rename it locally (`copy-and-swap-partition-foreign`);
 - a tree with a leaf outside the root's schema, so the shadow needs `CREATE` on one schema only
-  (`copy-and-swap-partition-schema`).
+  (`copy-and-swap-partition-schema`);
+- a tree with a partition owned by another role than the root, since the copy reads every leaf
+  as the root's owner (`copy-and-swap-partition-owner`);
+- a tree with a partition whose `DETACH PARTITION ... CONCURRENTLY` did not finish
+  (`copy-and-swap-partition-detach-pending`, naming the partition and the
+  `DETACH PARTITION ... FINALIZE` that clears it). The tree no longer reads that partition's rows,
+  so copying it would bring them back into the live tree, and dropping the old tree after the swap
+  would drop the table the operator was detaching. The shipped partition executors refuse the same
+  state (`partition-detach-pending`);
+- a tree with more leaves than the run's ceiling (`copy-and-swap-partition-count`, P8).
 
 Every other v1 shape rule applies to the root and to every leaf: replica identity `DEFAULT` or
 `FULL` on each leaf, and no triggers, rules, dependent views, foreign publications, subscriptions,
@@ -91,40 +109,54 @@ Under `SET LOCAL ROLE <owner>`, in one transaction:
 1. `CREATE TABLE <shadow> (LIKE <root> INCLUDING ALL EXCLUDING IDENTITY) PARTITION BY
    <pg_get_partkeydef(root)>`.
 2. For each partition, parents before children: `CREATE TABLE <shadow leaf> PARTITION OF
-   <shadow parent> FOR VALUES <pg_get_expr(relpartbound)>` (or `DEFAULT`). A sub-partitioned
-   partition takes `PARTITION BY <its own partkeydef>`.
-3. For each leaf-only index (an index of a leaf attached to no parent index), its
-   `pg_get_indexdef`, retargeted to the shadow leaf through `pkg/statement`.
-4. The gated user statement, retargeted to the shadow parent (D1's single-field edit).
+   <shadow parent> <pg_get_expr(relpartbound)>`. A sub-partitioned partition takes
+   `PARTITION BY <its own partkeydef>`.
+3. The gated user statement, retargeted to the shadow parent (D1's single-field edit).
 
-A leaf whose own columns, constraints, or storage parameters differ from what step 2 gives it is
-refused (`copy-and-swap-partition-local`), naming the difference. Mirroring each kind of
-leaf-local object is a later extension.
+A partition that carries anything of its own that step 2 does not give it is refused
+(`shadow-partition-local`), naming the partition and what it carries: an index attached to no
+parent index, a `CHECK` constraint, a column default or `NOT NULL` its parent lacks, storage
+parameters, another tablespace than its parent's, explicit grants, or row-level security and
+policies. Mirroring leaf-local objects is a later extension.
 
-The proof (`VerifiedShadow`) grows a tree section: for each source leaf, its shadow leaf, its
-bound text, and its parent. The build and a resume both recompute it from the catalog, and the
-cutover compares it again under the lock.
+Each leaf also gets what D2 replicates by hand for a plain table and what `PARTITION OF` does not
+give it: the source leaf's replica identity (`FULL` as well as `DEFAULT`), its comment, and its
+grants, reset to the source leaf's so the owner's default privileges grant no role the source
+leaf did not. ST-5 compares these per leaf before the swap, as it does for a plain table's shadow.
 
-Leaves and their indexes get D8's deterministic bounded names, with the leaf's ordinal in the
-proof as the varying part, so no source name can be refused for length.
+The proof grows a tree section: for each source partition, its shadow partition, its parent, its
+bound text, and its own partition key if it is sub-partitioned, each paired by OID. The build and a
+resume both recompute it from the catalog (a resume through `InspectShadowTree`, which reports a
+pairing that no longer holds as `partition-tree-drift`), and the cutover compares it again under
+the lock. `DropShadow` drops a shadow tree's root, and with it every shadow partition, once the
+name is a shadow name and the root is owned by the run's owner.
+
+Every shadow partition gets D8's deterministic bounded name, `ShadowName` of the source
+partition's name, so no source name can be refused for length.
 
 ### P3 — Copy one leaf at a time, chunked by the leaf's primary key
 
 Every unique index on a partitioned table includes the partition key, so a partitioned table's
 single-column primary key is its partition key. Phase 1 therefore accepts the D4 key unchanged:
 one `smallint`, `integer`, or `bigint` primary-key column. That is a tree partitioned by that
-column (`RANGE (id)` or `HASH (id)`).
+column (`RANGE (id)`, `LIST (id)`, or `HASH (id)`).
 
-The copier walks the leaves in proof order and each leaf in key order, reading the source leaf
-and writing through the shadow parent. The shadow's own bounds route each row to the mirror leaf.
-A row that has no partition fails the chunk with the server's error, which also catches a bound
-mismatch the proof missed. The checkpoint records a watermark per leaf (P6).
+PostgreSQL never retypes a partition key column (`cannot alter column "id" because it is part of
+the partition key`), and the planner refuses that change as `partition-key`. Phase 1 therefore
+retypes only the columns of such a tree that are not its key. D4's headline case, `integer` to
+`bigint` on the primary key, is not a phase 1 change on a tree: it needs a new tree partitioned
+by the new column, which this design does not build.
+
+The copier walks the leaves in proof order and each leaf in key order. It copies one leaf pair at
+a time, reading the source leaf and writing straight into its shadow leaf, and every chunk
+confirms in its own transaction that the two are still a partition of the source root and of the
+shadow root. The checkpoint records a frontier per leaf (P6).
 
 ### P4 — Publish the leaves and judge each change against its leaf's watermark
 
 The route creates its publication `FOR TABLE <root>` without `publish_via_partition_root`. Each
-change then arrives under the leaf's OID. The decoder maps it to the leaf's proof ordinal and
-judges it against that leaf's watermark under CO-4:
+change then arrives under the leaf's OID. The decoder names the leaf on the change, and the
+applier judges it against that leaf's frontier under CO-4:
 
 - a change in a leaf already copied is applied;
 - one in a leaf not reached yet is discarded, since the copy will read it;
@@ -135,8 +167,7 @@ is judged against its own leaf, the same per-key rule D4 already applies to a ke
 The applier writes through the shadow parent, so the server routes each image.
 
 `publish_via_partition_root = true` was rejected: it reports the root's OID, so the decoder would
-have to evaluate the partition bounds itself to find the leaf, and it lists only the root, which
-hides a partition attached later.
+have to evaluate the partition bounds itself to find the leaf each change belongs to.
 
 ### P5 — Detect a tree change and stop
 
@@ -147,21 +178,31 @@ detached, or dropped during a run changes which rows exist without a single deco
 | --- | --- | --- |
 | `ATTACH PARTITION` / `CREATE ... PARTITION OF` | inserts into a range the shadow has no leaf for, or into the shadow's `DEFAULT` | the tree check, then the applier's "no partition" error |
 | `DETACH PARTITION` / `DROP TABLE` of a leaf | nothing: the rows leave the source silently | the tree check, then the checksum |
-| `SPLIT` / `MERGE PARTITIONS` (PostgreSQL 17+) | both of the above | the tree check |
+| `DETACH PARTITION ... CONCURRENTLY` begun during the run, finished or not | nothing: the leaf keeps its OID and bound while it is pending, and the tree stops reading it | the tree check, which reads `inhdetachpending` |
+| a partition renamed, moved to another schema, or attached again under another bound or parent | rows the shadow's bounds route differently, or a leaf the swap cannot name | the tree check |
 
-The tree check reads the leaf OIDs, parents, and bound texts, compares them with the proof, and
-runs at each checkpoint write and again under the cutover lock. On a difference it stops the run
-with the typed `copy-and-swap-partition-drift`, naming the leaves added or gone. The run keeps the
-shadow for a `--restart`, which rebuilds the tree. pg-sprite's advisory lock already keeps a
-second pg-sprite run off the table. An operator's own partition maintenance needs to be paused for
-the run, and [copy-and-swap.md](copy-and-swap.md) would say so.
+No released PostgreSQL, through 18, has `SPLIT PARTITION` or `MERGE PARTITIONS`: the grammar
+pg-sprite parses with rejects both. A server that adds them changes the tree's partitions, which
+the tree check sees as partitions added and gone.
+
+The tree check reads every partition's OID, name, schema, parent, bound text, partition key, and
+whether its detach is pending, compares them with the proof, and runs at each checkpoint write and
+again under the cutover lock. On a difference it stops the run with the typed
+`partition-tree-drift`, naming every partition added, gone, or changed. The run keeps the shadow
+for a `--restart`, which rebuilds the tree.
+
+pg-sprite's advisory lock keeps a second pg-sprite run that names the root off the tree. A run
+that names a partition takes that partition's key instead, so pg-sprite runs on the partitions
+need to be paused for the run as much as an operator's own partition maintenance, and
+[copy-and-swap.md](copy-and-swap.md) would say so.
 
 ### P6 — Keep the checkpoint per leaf
 
-The `pgsprite_checkpoint` row gains a `leaf_progress` column: per leaf ordinal, the copied
-watermark and whether its checksum passed. This is an additive column under ST-10, which an older
-engine refuses. A resume rebuilds nothing it can verify: it re-mints the tree proof, refuses on
-drift (P5), and continues from each leaf's watermark.
+The `pgsprite_checkpoint` row gains a `partition_progress` column: per source leaf, by name, the
+landed frontier and whether its checksum passed. A run that keeps it leaves the table-wide
+watermark empty, so a resume never has two frontiers to choose between. This is an additive
+column under ST-10, which an older engine refuses. A resume rebuilds nothing it can verify: it
+re-mints the tree proof, refuses on drift (P5), and continues from each leaf's frontier.
 
 ### P7 — Verify each leaf
 
@@ -172,24 +213,35 @@ transaction) are kept per leaf too.
 
 ### P8 — Swap the root, then restore every leaf's name
 
-Under the D16 wait and one `ACCESS EXCLUSIVE` lock statement on the source root and the shadow
-root (each recurses to its partitions), one transaction:
+Before the swap, under the capture, the route runs `ANALYZE` on the shadow root, which fills the
+root's statistics and every shadow leaf's in one statement, as the plain route analyzes its
+shadow. Without it every shadow leaf starts with `reltuples = -1` and the root with no
+`pg_stats` rows, and the planner plans the first queries after the swap blind.
 
-1. Drains the stream, re-runs the shape check and the tree check (P5), and re-verifies the proofs.
+The D16 wait judges holders on every partition of both trees as well as on the two roots. A
+session that reads a leaf by name holds `ACCESS SHARE` on that leaf and nothing on the root, so a
+wait that looked only at the roots would let the swap's lock queue behind it and stall every
+reader of the tree behind the swap.
+
+Then, under one `ACCESS EXCLUSIVE` lock statement on the source root and the shadow root (each
+recurses to its partitions), one transaction:
+
+1. Drains the stream, re-runs the shape check and the tree check (P5), re-verifies the proofs,
+   and compares each leaf's fidelity facts (P2) with its shadow leaf's.
 2. Renames the source root and its indexes to `_old` names, and the shadow root to the source's
    name, as D8 does for a plain table.
-3. Renames each source leaf and its indexes to deterministic `_old` names, then each shadow leaf
-   and its indexes to the names the source leaf held, paired by proof ordinal. Without this step
-   the live tree's partitions would carry shadow names, which breaks every operator, tool, and
-   query that names a partition.
+3. Renames every source partition, sub-partitioned ones included, and its indexes to
+   deterministic `_old` names, then each shadow partition and its indexes to the names the source
+   partition held, paired by OID through the proof. Without this step the live tree's partitions
+   would carry shadow names, which breaks every operator, tool, and query that names a partition.
 4. Hands off the root's identity or shared sequence (D5). A partitioned table's identity sequence
    belongs to the root.
-5. Rechecks the catalog identities, the leaf names included, and commits.
+5. Rechecks the catalog identities, the partition names included, and commits.
 
-Step 3 is two catalog renames per leaf, plus two per index. A tree of a few hundred leaves stays
-a catalog-only transaction, but it grows with the tree while every reader waits. The route
-therefore takes a ceiling on the leaf count (`--max-partitions`, default to be measured) and
-refuses a larger tree up front (`copy-and-swap-partition-count`).
+Step 3 is two catalog renames per partition, plus two per index. A tree of a few hundred leaves
+stays a catalog-only transaction, but it grows with the tree while every reader waits. The route
+therefore takes a ceiling on the leaf count (`--max-partitions`, default 256 until it is measured)
+and refuses a larger tree up front (`copy-and-swap-partition-count`).
 
 After the commit, D9 drops the old root, which drops its partitions with it, in a separate
 bounded statement.
@@ -210,7 +262,7 @@ the shipped build takes.
 | Phase | Delivers | Needed for |
 | --- | --- | --- |
 | 0 — plain executor | generated `STORED` columns, `SET EXPRESSION`, volatile defaults, domain columns, on plain tables | every 🟡 row above, partitioned or not |
-| 1 — tree copy-and-swap | P1–P8 for a tree keyed by one integer column | a general or `USING` retype on such a tree; phase 0's changes on such a tree |
+| 1 — tree copy-and-swap | P1–P8 for a tree keyed by one integer column | a general or `USING` retype, or a relabel-able retype a constraint's index reads, of any column of such a tree but its key; phase 0's changes on such a tree |
 | 2 — composite and non-integer keys | keyset chunking on the full primary key in row-comparison order, for plain tables and trees | the usual time-partitioned table, whose key is `(..., created_at, id)` |
 | 3 — outgoing foreign keys | P9's shadow foreign key build | a tree that references another table |
 
@@ -220,26 +272,40 @@ it references `communities`.
 
 ## PR plan for phase 1
 
-Each PR leaves the route refusing partitioned tables until the last one opens it.
+Each PR leaves the route refusing partitioned tables until the last one opens it. Each is stacked
+on the one before it.
 
-1. Preflight: read the tree's shape (leaves, parents, bounds, depth, per-leaf replica identity,
-   leaf-only indexes, leaf-local objects) and add P1's typed causes. The route still refuses
-   every tree with `copy-and-swap-partitioned`. The new causes are reported beside it.
-2. Shadow tree build and its proof (P2), tested on its own against a real server.
-3. Checkpoint `leaf_progress` (P6), additive.
-4. Per-leaf copier (P3).
-5. Decoder and applier leaf mapping (P4).
-6. Per-leaf checksum (P7).
-7. Tree drift check at checkpoints (P5).
-8. Cutover with leaf renames, the leaf-count ceiling, and the tree check under the lock (P8).
-9. Open the route for phase 1's shape, with dry-run and capabilities rows, and live verification
-   on PostgreSQL 14, 16, and 18.
+| # | Delivers | Decision | PR |
+| --- | --- | --- | --- |
+| 1 | Preflight causes for the tree shapes the route refuses | P1 | [#853](https://github.com/block/pg-sprite/pull/853) |
+| 2 | Per-partition shape check: every v1 rule judged across the partitions | P1 | [#855](https://github.com/block/pg-sprite/pull/855) |
+| 3 | Shadow tree build, the leaf-local refusal, and the tree proof | P2 | [#858](https://github.com/block/pg-sprite/pull/858) |
+| 4 | Checkpoint `partition_progress`, additive | P6 | [#861](https://github.com/block/pg-sprite/pull/861) |
+| 5 | The tree's root proven as a copy-and-swap target, disk headroom summed over its leaves | P1 | [#864](https://github.com/block/pg-sprite/pull/864) |
+| 6 | Per-leaf copier | P3 | [#865](https://github.com/block/pg-sprite/pull/865) |
+| 7 | Decoder names each change's leaf | P4 | [#870](https://github.com/block/pg-sprite/pull/870) |
+| 8 | Applier judges each change against its own leaf's frontier | P4 | [#871](https://github.com/block/pg-sprite/pull/871) |
+| 9 | Catch-up over every leaf | P4 | [#872](https://github.com/block/pg-sprite/pull/872) |
+| 10 | Per-leaf checksum | P7 | [#873](https://github.com/block/pg-sprite/pull/873) |
+| 11 | Tree drift check | P5 | [#875](https://github.com/block/pg-sprite/pull/875) |
+| 12 | Partition and index renames across the swap | P8 | [#876](https://github.com/block/pg-sprite/pull/876) |
+| 13 | The leaf-count ceiling | P8 | [#877](https://github.com/block/pg-sprite/pull/877) |
+| 14 | Shadow tree build with the user's statement applied, and the leaf pairs it yields | P2 | [#878](https://github.com/block/pg-sprite/pull/878) |
+| 15 | Inspect and drop a shadow tree, for a resume, `--restart`, and `Runner.Discard` | P2 | [#880](https://github.com/block/pg-sprite/pull/880) |
+| 16 | Tree cutover gate and swap: holders on every partition, `ANALYZE`, renames, the old tree dropped | P8 | to come |
+| 17 | Refuse a detach-pending partition up front, and in the tree check | P1, P5 | to come |
+| 18 | Leaf fidelity: each leaf's replica identity, comment, and grants mirrored and compared | P2, P8 | to come |
+| 19 | Quiesced tree runner: per-leaf copy, progress, and checksum, then the swap | P3, P6, P7 | to come |
+| 20 | Live tree runner: the tree catch-up and per-leaf live verify | P4, P7 | to come |
+| 21 | Open the route for phase 1's shape: front doors, `--max-partitions`, dry-run and capabilities rows, live verification on PostgreSQL 14, 16, and 18 | all | to come |
 
 ## Still refused after phase 1
 
-- A partition as the target, inheritance trees, foreign-table partitions, and leaves in another
-  schema (P1).
-- Leaf-local columns, constraints, and storage parameters (P2).
+- A partition as the target, inheritance trees, foreign-table partitions, leaves in another
+  schema or owned by another role, and partitions whose detach did not finish (P1).
+- A retype of the partition key column (P3).
+- Partitions with indexes, constraints, defaults, storage, grants, or row-level security of their
+  own (P2).
 - Composite and non-integer keys (phase 2), and outgoing foreign keys (phase 3).
 - Incoming foreign keys, by design (P9).
 - Trees above the leaf-count ceiling (P8).
