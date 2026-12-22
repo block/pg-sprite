@@ -195,16 +195,16 @@ func TestReproveShadowTreeRefusesAShadowTreeThatChanged(t *testing.T) {
 	f := newShadowTreeFixture(t)
 	f.exec(t, ordersTree)
 	tx := f.begin(t)
-	tree, err := buildShadowTree(t.Context(), tx, f.schema, "orders", "postgres")
+	tree, err := buildShadowTree(t.Context(), tx, f.schema, "orders", f.owner)
 	require.NoError(t, err)
 
-	again, err := reproveShadowTree(t.Context(), tx, tree, "postgres")
+	again, err := reproveShadowTree(t.Context(), tx, tree, f.owner)
 	require.NoError(t, err)
 	assert.Equal(t, tree, again)
 
 	_, err = tx.Exec(t.Context(), `ALTER TABLE `+pgx.Identifier{f.schema, tree.shadowRoot}.Sanitize()+
 		` DETACH PARTITION `+pgx.Identifier{f.schema, ShadowName(f.schema, "orders_low")}.Sanitize())
 	require.NoError(t, err)
-	_, err = reproveShadowTree(t.Context(), tx, tree, "postgres")
+	_, err = reproveShadowTree(t.Context(), tx, tree, f.owner)
 	require.ErrorIs(t, err, ErrInvariantViolation)
 }
