@@ -25,16 +25,17 @@ func quarantinedName(oid uint32) string {
 	return fmt.Sprintf("pgsprite_abandoned_%d", oid)
 }
 
-// runningConcurrentDrops counts the backends of the pool's database still
-// executing a DROP INDEX CONCURRENTLY.
-func runningConcurrentDrops(t *testing.T, pool *pgxpool.Pool) int {
+// runningConcurrentDrops counts the backends still executing exactly
+// DROP INDEX CONCURRENTLY ref. The pool's database can be shared with other
+// packages' tests, so a test that must see its own drop stopped counts that
+// drop alone.
+func runningConcurrentDrops(t *testing.T, pool *pgxpool.Pool, ref string) int {
 	t.Helper()
 	var n int
 	require.NoError(t, pool.QueryRow(context.WithoutCancel(t.Context()), `
 		SELECT count(*) FROM pg_stat_activity
-		 WHERE datname = current_database()
-		   AND state = 'active'
-		   AND query LIKE 'DROP INDEX CONCURRENTLY %'`).Scan(&n))
+		 WHERE state = 'active'
+		   AND query = 'DROP INDEX CONCURRENTLY ' || $1`, ref).Scan(&n))
 	return n
 }
 
@@ -750,13 +751,13 @@ func cancelRecoveryMidDrop(t *testing.T, b executor.ConcurrentBudget) {
 	cancel()
 	cancelled := time.Now()
 
+	quarantined := pgx.Identifier{schema, quarantinedName(debris)}.Sanitize()
 	err = <-done
 	elapsed := time.Since(cancelled)
-	running := runningConcurrentDrops(t, pool)
+	running := runningConcurrentDrops(t, pool, quarantined)
 	t.Logf("the recovery returned %s after the cancel", elapsed)
 	assert.Less(t, elapsed, 6*time.Second, "the recovery returns within one sessionCleanupTimeout of the cancel")
-	assert.Zero(t, running, "no DROP INDEX CONCURRENTLY of the recovery runs on after it returned")
-	quarantined := pgx.Identifier{schema, quarantinedName(debris)}.Sanitize()
+	assert.Zero(t, running, "the recovery's DROP INDEX CONCURRENTLY does not run on after it returned")
 	assert.Contains(t, err.Error(), "DROP INDEX CONCURRENTLY "+quarantined,
 		"the error names the index as it is now in the catalog, with the statement that removes it")
 	require.ErrorIs(t, err, executor.ErrCancelledByCaller)

@@ -137,11 +137,18 @@ it returns, the recovery cancels that drop's backend itself — by its pid, and 
 that backend still runs this drop — waits until `pg_stat_activity` shows it stopped, and
 reads the entry back by OID, on its own session, detached from the ended context and capped
 at five seconds (`sessionCleanupTimeout`). A recovery stopped mid-drop therefore returns at
-most five seconds after the stop, in caller-owned mode too, and leaves no drop running. The drop's own session, cut off mid-statement, is closed at once rather than reset and returned to the pool, so its cleanup waits on no network round trip and adds nothing to that bound. An
-entry still there is named in the error under its quarantine name with the
+most five seconds after the stop, in caller-owned mode too, and leaves no drop running.
+The drop's own session, cut off mid-statement, is closed at once rather than reset and
+returned to the pool, so its cleanup waits on no network round trip and adds nothing to
+that bound.
+
+An entry still there is named in the error as the catalog names it, with the
 `DROP INDEX CONCURRENTLY` that removes it, and the error still matches the stop
-(`cancelled-by-caller`); an entry the drop removed before the cancel reached it is
-reported dropped. Every caller of the recovery gets this: `RebuildAbandonedIndex`,
+(`cancelled-by-caller`). An entry the drop removed before the cancel reached it is
+reported dropped, and the recovery still returns the stop, without starting its next step.
+When the drop's backend cannot be shown stopped, or the entry read back, within the five
+seconds, the error says the entry was not shown removed and that its drop may still be
+running. Every caller of the recovery gets this: `RebuildAbandonedIndex`,
 `DropAbandonedIndex`, a concurrent build step's own recovery of its debris (the online
 attach, the partitioned key and index builds), and a partitioned unique build's unwind.
 

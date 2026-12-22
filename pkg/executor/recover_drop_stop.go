@@ -9,26 +9,28 @@ import (
 )
 
 // concurrentDropInterruptedError is a recovery's DROP INDEX CONCURRENTLY
-// that its context ended. The drop's backend was stopped, or could not be
-// shown stopped (Stop says why), and the quarantined index stays, invalid,
-// under Index. It matches the cancellation it wraps, so the outcome code is
-// the stop's own, and it names the statement that removes the index.
+// that its context ended. Either the drop's backend was stopped and the
+// index read back, invalid, under Index, or the stop or the read-back could
+// not be shown (Stop says why), and Index is the name the drop ran against.
+// It matches the cancellation it wraps, so the outcome code is the stop's
+// own, and it names the statement that removes the index.
 type concurrentDropInterruptedError struct {
 	// Index is the quarantined index, schema-qualified and quoted.
 	Index string
-	// Stop is why the drop's backend could not be shown stopped; nil when
-	// it was. It is not unwrapped, so it never routes the outcome.
+	// Stop is why the drop's backend could not be shown stopped, or the
+	// index read back; nil when both were. It is not unwrapped, so it never
+	// routes the outcome.
 	Stop error
 	err  error
 }
 
 func (e *concurrentDropInterruptedError) Error() string {
-	msg := fmt.Sprintf("%v; the invalid index stays as %s: remove it with DROP INDEX CONCURRENTLY %s, or run the recovery again, which drops it",
-		e.err, e.Index, e.Index)
 	if e.Stop != nil {
-		msg += fmt.Sprintf("; the drop's backend could not be shown stopped: %v", e.Stop)
+		return fmt.Sprintf("%v; the invalid index %s was not shown removed, and its drop may still be running: %v; once no DROP INDEX CONCURRENTLY of it runs, remove it with DROP INDEX CONCURRENTLY %s if it is still there, or run the recovery again, which drops it",
+			e.err, e.Index, e.Stop, e.Index)
 	}
-	return msg
+	return fmt.Sprintf("%v; the invalid index stays as %s: remove it with DROP INDEX CONCURRENTLY %s, or run the recovery again, which drops it",
+		e.err, e.Index, e.Index)
 }
 
 func (e *concurrentDropInterruptedError) Unwrap() error { return e.err }
@@ -39,8 +41,10 @@ func (e *concurrentDropInterruptedError) Unwrap() error { return e.err }
 // backend can still be running here. The drop is cancelled by its backend's
 // pid, only while that backend still runs this drop, and awaited until it
 // provably stopped; the entry is then read back by OID. One that is gone was
-// dropped before the cancel reached it, and is reported dropped; one that
-// remains is named under its quarantine name.
+// dropped before the cancel reached it: it is reported dropped, and the
+// stop is still returned, so the caller's cancellation keeps its own code
+// and no later step runs on the ended context. One that remains is named as
+// the catalog names it now.
 //
 // INV: LK-2 — this is one bounded step after the stop: it runs on q, the
 // recovery's own idle session, detached from the ended context and capped
@@ -59,16 +63,15 @@ func settleInterruptedDrop(ctx context.Context, q querier, target indexTarget, e
 		out.Stop = err
 		return DroppedIndex{}, out
 	}
-	var remaining int
-	if err := q.QueryRow(settle,
-		`SELECT pg_catalog.count(*) FROM pg_catalog.pg_class c WHERE c.oid OPERATOR(pg_catalog.=) $1`,
-		entry.oid).Scan(&remaining); err != nil {
+	facts, found, err := relationByOID(settle, q, entry.oid)
+	if err != nil {
 		out.Stop = fmt.Errorf("read back %s after the stop: %w", ref, err)
 		return DroppedIndex{}, out
 	}
-	if remaining == 0 {
-		return DroppedIndex{Schema: target.schema, Index: name, IndexOID: entry.oid, Duration: elapsed}, nil
+	if !found {
+		return DroppedIndex{Schema: target.schema, Index: name, IndexOID: entry.oid, Duration: elapsed}, stopped
 	}
+	out.Index = pgx.Identifier{facts.schema, facts.name}.Sanitize()
 	return DroppedIndex{}, out
 }
 

@@ -187,8 +187,10 @@ func RebuildAbandonedIndex(ctx context.Context, pool *pgxpool.Pool, sql string, 
 // DropAbandonedIndex proves that the invalid index occupying the name in a
 // CREATE INDEX ... CONCURRENTLY statement is abandoned, quarantines it by
 // OID, and drops it concurrently without running the requested build. It has
-// the same admission rules, fail-closed invalid-index verdicts, and proof and
-// drop budgets as RebuildAbandonedIndex. It needs two pool connections: the
+// the same admission rules, fail-closed invalid-index verdicts, proof and
+// drop budgets, and cancel bound as RebuildAbandonedIndex: a cancel that
+// ends a drop mid-statement returns at most sessionCleanupTimeout later,
+// with that drop stopped on the server. It needs two pool connections: the
 // recovery session and a drop session. Build in the returned report is always
 // zero.
 func DropAbandonedIndex(ctx context.Context, pool *pgxpool.Pool, sql string, b ConcurrentBudget) (IndexRecoveryReport, error) {
@@ -458,10 +460,14 @@ func dropQuarantinedIndexes(ctx context.Context, pool *pgxpool.Pool, q querier, 
 			return dropped, skipped, err
 		}
 		d, err := dropQuarantinedIndex(ctx, pool, q, target, entry, remaining)
+		if d.IndexOID != 0 {
+			// A drop that finished before its caller's cancel reached it
+			// is recorded, and the cancel still ends the sweep below.
+			dropped = append(dropped, d)
+		}
 		if err != nil {
 			return dropped, skipped, err
 		}
-		dropped = append(dropped, d)
 	}
 	return dropped, skipped, nil
 }

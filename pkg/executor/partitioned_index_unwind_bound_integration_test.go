@@ -88,7 +88,10 @@ func TestBuildPartitionedIndexBoundsAnUnwindWhoseLeftoverDropIsCutShort(t *testi
 		time.Sleep(time.Second)
 		require.NoError(t, apHolder.Rollback(context.WithoutCancel(t.Context())))
 	})
-	running := runningConcurrentDrops(t, f.pool)
+	running := 0
+	for name := range f.indexesOn(t, "pt150_us") {
+		running += runningConcurrentDrops(t, f.pool, pgx.Identifier{f.schema, name}.Sanitize())
+	}
 	holders.Wait()
 	require.NoError(t, usErr)
 
