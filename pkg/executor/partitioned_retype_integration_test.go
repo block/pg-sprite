@@ -277,6 +277,51 @@ func TestRetypeSwapRefusesACopyThatIsGone(t *testing.T) {
 	})
 }
 
+// A copy renamed after it was built is not the copy the swap built under
+// that name, so the swap refuses before it drops anything, as for a copy
+// that is gone.
+func TestRetypeSwapRefusesARenamedCopy(t *testing.T) {
+	withAttachProofServer(t, func(t *testing.T, newFixture func(t *testing.T) attachProofFixture) {
+		f := newFixture(t)
+		f.exec(t, eventsRetypeTree)
+		copies, err := buildRetypeIndexCopies(t.Context(), f.pool, f.schema, "events_code_day_key", attachIndexBudget, nil)
+		require.NoError(t, err)
+		root := f.retypeIndexes(t, "events")["events_code_day_key"]
+		f.exec(t, `ALTER INDEX %[1]s.`+pgx.Identifier{copies[0].index.name}.Sanitize()+` RENAME TO renamed_copy_idx`)
+
+		err = f.swapAttempt(t, f.pool, root.oid, copies)
+
+		require.ErrorIs(t, err, errRetypeTreeChanged)
+		assert.Contains(t, err.Error(), "is gone")
+		assert.Equal(t, "character varying(10)", f.columnTypeOf(t, "events", "code"))
+	})
+}
+
+// A copy that is no longer valid cannot stand for its leaf's index, so the
+// swap refuses before it drops anything. The test marks the copy invalid in
+// pg_index, as an interrupted rebuild would leave it, which needs a
+// superuser.
+func TestRetypeSwapRefusesAnInvalidCopy(t *testing.T) {
+	withAttachProofServer(t, func(t *testing.T, newFixture func(t *testing.T) attachProofFixture) {
+		f := newFixture(t)
+		f.exec(t, eventsRetypeTree)
+		copies, err := buildRetypeIndexCopies(t.Context(), f.pool, f.schema, "events_code_day_key", attachIndexBudget, nil)
+		require.NoError(t, err)
+		root := f.retypeIndexes(t, "events")["events_code_day_key"]
+		_, err = f.pool.Exec(t.Context(), `
+			UPDATE pg_catalog.pg_index
+			   SET indisvalid = false
+			 WHERE indexrelid = $1::pg_catalog.oid`, copies[0].index.oid)
+		require.NoError(t, err)
+
+		err = f.swapAttempt(t, f.pool, root.oid, copies)
+
+		require.ErrorIs(t, err, errRetypeTreeChanged)
+		assert.Contains(t, err.Error(), "no longer valid")
+		assert.Equal(t, "character varying(10)", f.columnTypeOf(t, "events", "code"))
+	})
+}
+
 // A fault inside the swap's last step: an event trigger raises on the first
 // ALTER INDEX that attaches an index under the recreated partitioned index,
 // after the partitioned index was dropped, the column retyped, and the

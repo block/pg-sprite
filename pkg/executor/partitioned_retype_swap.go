@@ -265,8 +265,10 @@ type swapStatement struct {
 }
 
 // execSwapBatch sends the statements to the server together and reads
-// their results in order, so an error names the first statement that
-// failed; the server runs none after it.
+// their results in order, so an error the server raises while running a
+// statement names that statement; the server runs none after it. An error
+// raised while the driver prepares the batch, before any statement runs,
+// is read with the first statement's result and named as it.
 func execSwapBatch(ctx context.Context, tx pgx.Tx, statements []swapStatement) (err error) {
 	batch := &pgx.Batch{}
 	for _, st := range statements {

@@ -13,15 +13,18 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// lockedRoundTrips is a pgx tracer that counts what its pool's connections
-// send from the first LOCK TABLE through the COMMIT: one for each statement
-// sent alone and one for each batch, which pgx sends together.
-type lockedRoundTrips struct {
+// lockedDriverCalls is a pgx tracer that counts the driver calls its pool's
+// connections make from the first LOCK TABLE through the COMMIT: one for
+// each statement sent alone and one for each batch, which pgx sends
+// together. It counts calls, not wire messages: under the statement cache
+// pgx prepares a batch's statements in a pipeline of its own first, and
+// closes the statements the cache evicts, which no tracer event reports.
+type lockedDriverCalls struct {
 	locked atomic.Bool
 	n      atomic.Int64
 }
 
-func (c *lockedRoundTrips) TraceQueryStart(ctx context.Context, _ *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
+func (c *lockedDriverCalls) TraceQueryStart(ctx context.Context, _ *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
 	if strings.HasPrefix(data.SQL, "LOCK TABLE ") {
 		c.locked.Store(true)
 	}
@@ -34,18 +37,18 @@ func (c *lockedRoundTrips) TraceQueryStart(ctx context.Context, _ *pgx.Conn, dat
 	return ctx
 }
 
-func (c *lockedRoundTrips) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
+func (c *lockedDriverCalls) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
 
-func (c *lockedRoundTrips) TraceBatchStart(ctx context.Context, _ *pgx.Conn, _ pgx.TraceBatchStartData) context.Context {
+func (c *lockedDriverCalls) TraceBatchStart(ctx context.Context, _ *pgx.Conn, _ pgx.TraceBatchStartData) context.Context {
 	if c.locked.Load() {
 		c.n.Add(1)
 	}
 	return ctx
 }
 
-func (c *lockedRoundTrips) TraceBatchQuery(context.Context, *pgx.Conn, pgx.TraceBatchQueryData) {}
+func (c *lockedDriverCalls) TraceBatchQuery(context.Context, *pgx.Conn, pgx.TraceBatchQueryData) {}
 
-func (c *lockedRoundTrips) TraceBatchEnd(context.Context, *pgx.Conn, pgx.TraceBatchEndData) {}
+func (c *lockedDriverCalls) TraceBatchEnd(context.Context, *pgx.Conn, pgx.TraceBatchEndData) {}
 
 // dailyCodes creates events with one leaf per day and the partitioned
 // index events_code_day_idx over the varchar(10) column a retype widens,
@@ -75,15 +78,15 @@ func (f attachProofFixture) dailyCodes(t *testing.T, leaves int) []string {
 	return names
 }
 
-// lockedSwapRoundTrips builds the copies of events_code_day_idx, runs the
-// swap that widens code to varchar(20) on a pool that counts round trips,
+// lockedSwapDriverCalls builds the copies of events_code_day_idx, runs the
+// swap that widens code to varchar(20) on a pool that counts driver calls,
 // and returns how many the swap made while it held the tree's lock.
-func (f attachProofFixture) lockedSwapRoundTrips(t *testing.T) int64 {
+func (f attachProofFixture) lockedSwapDriverCalls(t *testing.T) int64 {
 	t.Helper()
 	copies, err := buildRetypeIndexCopies(t.Context(), f.pool, f.schema, "events_code_day_idx", attachIndexBudget, nil)
 	require.NoError(t, err)
 	root := f.retypeIndexes(t, "events")["events_code_day_idx"]
-	counter := &lockedRoundTrips{}
+	counter := &lockedDriverCalls{}
 	cfg := f.pool.Config().Copy()
 	cfg.MaxConns = 1
 	cfg.ConnConfig.Tracer = counter
@@ -97,20 +100,20 @@ func (f attachProofFixture) lockedSwapRoundTrips(t *testing.T) int64 {
 	return counter.n.Load()
 }
 
-// The swap's round trips under the tree's ACCESS EXCLUSIVE lock do not
+// The swap's driver calls under the tree's ACCESS EXCLUSIVE lock do not
 // grow with the leaves: it reads every copy in one statement and sends each
 // tree's creates, renames, attaches, and comments as one batch, so a tree
-// of thirty leaves holds the lock for as many round trips as one of three.
+// of thirty leaves holds the lock for as many calls as one of three.
 // Every leaf still ends with its own name and comment, and the root's
 // comment, with a quote and a backslash, comes back as it was.
-func TestRetypeSwapRoundTripsUnderTheLockDoNotGrowWithLeaves(t *testing.T) {
+func TestRetypeSwapDriverCallsUnderTheLockDoNotGrowWithLeaves(t *testing.T) {
 	withAttachProofServer(t, func(t *testing.T, newFixture func(t *testing.T) attachProofFixture) {
 		counts := map[int]int64{}
 		for _, leaves := range []int{3, 30} {
 			f := newFixture(t)
 			names := f.dailyCodes(t, leaves)
 
-			counts[leaves] = f.lockedSwapRoundTrips(t)
+			counts[leaves] = f.lockedSwapDriverCalls(t)
 
 			assert.Equal(t, "character varying(20)", f.columnTypeOf(t, "events", "code"))
 			root := f.retypeIndexes(t, "events")["events_code_day_idx"]
@@ -123,6 +126,26 @@ func TestRetypeSwapRoundTripsUnderTheLockDoNotGrowWithLeaves(t *testing.T) {
 				assert.Equal(t, fmt.Sprintf("day %d's codes", day), f.indexComment(t, name))
 			}
 		}
-		assert.Equal(t, counts[3], counts[30], "round trips under the lock with 3 leaves and with 30")
+		assert.Equal(t, counts[3], counts[30], "driver calls under the lock with 3 leaves and with 30")
+	})
+}
+
+// A statement the server refuses while the batch runs is named in the
+// error, not the statements before it, which ran.
+func TestExecSwapBatchNamesTheStatementThatFailed(t *testing.T) {
+	withAttachProofServer(t, func(t *testing.T, newFixture func(t *testing.T) attachProofFixture) {
+		f := newFixture(t)
+		tx, err := f.pool.Begin(t.Context())
+		require.NoError(t, err)
+		t.Cleanup(func() { assert.NoError(t, tx.Rollback(context.WithoutCancel(t.Context()))) })
+
+		err = execSwapBatch(t.Context(), tx, []swapStatement{
+			{sql: "CREATE TEMP TABLE swap_batch_probe_a (id int)", what: "create a"},
+			{sql: "CREATE TEMP TABLE swap_batch_probe_a (id int)", what: "create a again"},
+			{sql: "CREATE TEMP TABLE swap_batch_probe_b (id int)", what: "create b"},
+		})
+
+		require.Error(t, err)
+		assert.True(t, strings.HasPrefix(err.Error(), "create a again: "), err.Error())
 	})
 }
