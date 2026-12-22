@@ -2187,12 +2187,20 @@ shadow's name, the slot's name, and the row are keyed on. The call drops the sha
 it is the relation, by OID and owner, the row's proof records; then the slot the row names;
 then the row. The slot and its publication, which `DROP TABLE` leaves publishing no table, go
 through `decode.DropSlotOfGoneTable` (or `decode.DropIdleSlotOfGoneTable` for a slot no row
-names), the only drops that take such a publication as the engine's; `decode.DropSlot`,
-`decode.DropIdleSlot`, and `Store.ReapOrphanSlots` refuse it, so a host removing such a run by
-hand calls `DiscardGone` rather than `DropSlot`. A host that calls `decode.DropSlot` or
+names), which with `decode.DropSlotOfDroppedSource` are the drops that take such a
+publication as the engine's, each under a proof that the run's table is gone;
+`decode.DropSlot`, `decode.DropIdleSlot`, and `Store.ReapOrphanSlots` refuse it, so a host
+removing such a run by hand calls `DiscardGone` rather than `DropSlot`. A table dropped and
+made again under its name is not gone, so `preflight.CheckTableGone` refuses it with
+`preflight.ErrRelationExists` and `DiscardGone` does not take the run; `Discard`, on the new
+table's shape proof, takes it instead: when no relation bears the source OID the row's shadow proof
+records, it mints a `preflight.DroppedSource` under the table's lock and drops the slot with
+the publication the source's drop emptied through `decode.DropSlotOfDroppedSource`, and sets
+`Discarded.SourceReplaced`. A host that calls `decode.DropSlot` or
 `decode.DropIdleSlot` itself can call `decode.CheckPublicationDroppable` first: it refuses
 the publication those drops would leave standing once the slot is gone, so the host can refuse
-before dropping anything. It judges as those two drops do, not as the gone-table drops.
+before dropping anything. It judges as those two drops do, not as the drops that take a
+publication of no table.
 `WriteFence` is always false: the fence went with the table, so there is none to drop, and
 false does not mean one is left. The shadow is dropped as the role the row records as its
 owner, so the connected role must be a member of it, and the publication drop needs its
@@ -2224,7 +2232,7 @@ back beside a `Discarded` that names what the call dropped before it.
 
 | Outcome | What it means | What the adapter does |
 | --- | --- | --- |
-| `Discarded` with `Nothing()` false | The call held the table lock, and dropped what the stopped run left in the restart's order — the shadow (`Shadow`), the hold on the source (`Slot` and `Publication` for a live row, `WriteFence` for a blocked-writes row), then the row (`RowPhase` is the phase it was in, any phase but `done`, a `failed` row included). With no row, a shadow or fence under the table's names and a slot and publication of its derived name are dropped the same way, the slot as the orphan reaper drops one | Done: the table is as if no run had started, and the next `Run` of any statement starts from the beginning |
+| `Discarded` with `Nothing()` false | The call held the table lock, and dropped what the stopped run left in the restart's order — the shadow (`Shadow`), the hold on the source (`Slot` and `Publication` for a live row, `WriteFence` for a blocked-writes row), then the row (`RowPhase` is the phase it was in, any phase but `done`, a `failed` row included). With no row, a shadow or fence under the table's names and a slot and publication of its derived name are dropped the same way, the slot as the orphan reaper drops one. `SourceReplaced` is true when no relation bears the source OID a live row's shadow proof records: the table under the name was made after the run stopped, the publication the source's drop emptied went with the slot, and the shadow dropped may have held the only copy of the old table's rows | Done: the table is as if no run had started, and the next `Run` of any statement starts from the beginning |
 | `Discarded` with `Nothing()` true, nil error | Nothing of a run stands on the table | Done. This is the answer to a discard called again after one that completed, so a `Cancel` retried after a crash is safe to repeat |
 | `*dbconn.TableLockHeldError` | A run, or another discard, holds the table lock; the call waited for nothing and touched nothing; `executor.OutcomeCode` maps it to `table-lock-held`, and the CLI reports that cause | Stop the run first (cancel its context and wait for `Run` to return), then call `Discard` again |
 | error wrapping `dbconn.ErrSessionStartHidden` | The `dbconn.Config` logs in as one role and runs as another that cannot read when its own session started, so the table lock was never taken and nothing was dropped; `executor.OutcomeCode` maps it to `table-lock-unconfirmed`, and the CLI reports that cause | Connect as the role directly, or grant it `pg_read_all_stats`, which also lets it read every session's query text and statistics across the cluster, then call `Discard` again |

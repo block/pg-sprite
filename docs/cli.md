@@ -1520,7 +1520,13 @@ that finds one before it drops anything is refused with
 `resume-publication-foreign`, names it under `publication_refused`, and drops
 nothing, and one altered after that
 reading is the `publication_left` stop. Either way, check that nothing uses
-it, drop it by hand with `DROP PUBLICATION`, and run `discard` again. Dropping a live
+it, drop it by hand with `DROP PUBLICATION`, and run `discard` again. A
+table dropped and made again under its name after a live run stopped leaves
+the run's publication publishing no table; `discard` takes it with the slot
+when the run's own source, by the OID its checkpoint row records, no longer
+exists, and says so with `source_replaced`. A run whose source was dropped
+and made again has its shadow dropped like any other, and it may hold the
+only copy of the old table's rows, so rename it first to keep them. Dropping a live
 run's slot waits for a server process still holding it, such as the stream
 of a run whose host died, which the server ends after `wal_sender_timeout`,
 or, where that is `0`, only once the connection is found dead, which can take
@@ -1625,10 +1631,11 @@ the schema and table names. With the table gone there is no shape to prove:
   the discard then finds no shadow to drop.
 - **What is dropped.** The shadow, when it is the table the run built as the
   checkpoint row records it; then the slot and the publication, which
-  `DROP TABLE` leaves publishing no table. This discard is the only drop
-  that takes such a publication as pg-sprite's, since only it has proven
-  the table gone, so it also clears one `reap` left. The report never names
-  a write fence.
+  `DROP TABLE` leaves publishing no table. This discard and the discard of
+  a table dropped and made again under its name (`source_replaced` above)
+  are the drops that take such a publication as pg-sprite's, since only
+  they have proven the run's table gone; this one also clears one `reap`
+  left. The report never names a write fence.
 - **Refused, with exit 2 and nothing dropped:**
   - a relation of another kind under the table's name, such as a view
     (`relation-exists`): it is yours to rename or drop first. A table made
@@ -1690,6 +1697,7 @@ removed, or changes meaning.
 | `write_fence` | True when the write fence was taken off the table |
 | `publication_left` | On a `stopped` discard, the publication left in place after no replication slot of its name remained (the slot is gone, whether this discard dropped it or it was gone already); `""` otherwise |
 | `publication_refused` | On a `refused` discard whose cause is `resume-publication-foreign`, the publication it would not drop, for `DROP PUBLICATION` by hand before running `discard` again; `""` otherwise |
+| `source_replaced` | True when the stopped live run's source had been dropped and a table made under its name: no relation bears the source OID its checkpoint row records, so the publication the source's drop emptied is taken with the slot. The shadow this discard drops may have held the only copy of the old table's rows; false otherwise |
 
 stdout is empty, with exit 1, when the command failed before it dropped
 anything and was not refused:

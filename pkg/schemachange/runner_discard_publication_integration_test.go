@@ -14,6 +14,17 @@ import (
 	"github.com/block/pg-sprite/pkg/schemachange"
 )
 
+// stopLiveRun stops a live run while it catches up, leaving its shadow,
+// its slot and publication, and its row, and returns the row.
+func stopLiveRun(t *testing.T, f reconcileFixture) checkpoint.Checkpoint {
+	t.Helper()
+	_, err := f.runLive(t, schemachange.RunOptions{AfterCheckpoint: (&stopAfter{phase: checkpoint.PhaseCatchingUp}).hook})
+	require.ErrorIs(t, err, errStopHere)
+	stopped, err := f.store.Inspect(t.Context(), f.table.Schema, f.table.Table)
+	require.NoError(t, err)
+	return stopped
+}
+
 // stopLiveRunAndRemakeTable stops a live run while it catches up, then
 // drops its table and makes one under the name, which leaves the run's
 // publication publishing no table:
@@ -24,10 +35,7 @@ import (
 // It returns the stopped run's row and the new table's proven shape.
 func stopLiveRunAndRemakeTable(t *testing.T, f reconcileFixture) (checkpoint.Checkpoint, preflight.CopySwapShape) {
 	t.Helper()
-	_, err := f.runLive(t, schemachange.RunOptions{AfterCheckpoint: (&stopAfter{phase: checkpoint.PhaseCatchingUp}).hook})
-	require.ErrorIs(t, err, errStopHere)
-	stopped, err := f.store.Inspect(t.Context(), f.table.Schema, f.table.Table)
-	require.NoError(t, err)
+	stopped := stopLiveRun(t, f)
 	f.exec(t, `DROP TABLE %s CASCADE`)
 	f.exec(t, `
 		CREATE TABLE %s (
@@ -45,10 +53,7 @@ func stopLiveRunAndRemakeTable(t *testing.T, f reconcileFixture) (checkpoint.Che
 // It returns the stopped run's row and the table's proven shape.
 func stopLiveRunAndEmptyPublication(t *testing.T, f reconcileFixture) (checkpoint.Checkpoint, preflight.CopySwapShape) {
 	t.Helper()
-	_, err := f.runLive(t, schemachange.RunOptions{AfterCheckpoint: (&stopAfter{phase: checkpoint.PhaseCatchingUp}).hook})
-	require.ErrorIs(t, err, errStopHere)
-	stopped, err := f.store.Inspect(t.Context(), f.table.Schema, f.table.Table)
-	require.NoError(t, err)
+	stopped := stopLiveRun(t, f)
 	f.exec(t, `ALTER PUBLICATION `+pgx.Identifier{stopped.PublicationName}.Sanitize()+` DROP TABLE %s`)
 	return stopped, proveShape(t, f.pool, f.table.Schema, f.table.Table, true)
 }
@@ -59,7 +64,8 @@ func stopLiveRunAndEmptyPublication(t *testing.T, f reconcileFixture) (checkpoin
 // (stopLiveRunAndRemakeTable). The run's row records its source by OID, and
 // no relation bears that OID any more, so the source was dropped and the
 // empty publication is the run's own: the discard takes it with the slot,
-// in one call, with no publication to drop by hand.
+// in one call, with no publication to drop by hand, and reports the source
+// replaced.
 func TestRunnerDiscardTakesThePublicationALiveRunsDroppedSourceEmptied(t *testing.T) {
 	f := newDecodingFixture(t, 100)
 	stopped, shape := stopLiveRunAndRemakeTable(t, f)
@@ -68,14 +74,111 @@ func TestRunnerDiscardTakesThePublicationALiveRunsDroppedSourceEmptied(t *testin
 	discarded, err := discardWith(t, f.cfg, f.store, f.pool, shape)
 	require.NoError(t, err)
 	assert.Equal(t, schemachange.Discarded{
-		Schema:      f.table.Schema,
-		Table:       f.table.Table,
-		RowPhase:    checkpoint.PhaseCatchingUp,
-		Shadow:      stopped.ShadowTable,
-		Slot:        stopped.SlotName,
-		Publication: stopped.PublicationName,
+		Schema:         f.table.Schema,
+		Table:          f.table.Table,
+		RowPhase:       checkpoint.PhaseCatchingUp,
+		Shadow:         stopped.ShadowTable,
+		Slot:           stopped.SlotName,
+		Publication:    stopped.PublicationName,
+		SourceReplaced: true,
 	}, discarded)
 	assert.Equal(t, leftoverState{}, readLeftovers(t, f.pool, shape), "nothing of the run remains")
+}
+
+// A restart over the same row takes the same path as the discard: the
+// run's recorded source was dropped, so the restart drops the old run's
+// shadow, its slot, the publication the source's drop emptied, and its
+// row, then runs the change fresh on the table made under the name. That
+// table carries the column the change retypes, so the run completes:
+//
+//	DROP TABLE workload CASCADE;
+//	CREATE TABLE workload (
+//		id     bigint PRIMARY KEY,
+//		amount numeric(12,2) NOT NULL
+//	);
+//
+// The restart is quiesced, so the slot it drops is only the old run's, and
+// nothing of the old run remains; the new run leaves only its done row.
+func TestRunnerRestartTakesThePublicationALiveRunsDroppedSourceEmptied(t *testing.T) {
+	f := newDecodingFixture(t, 100)
+	stopLiveRun(t, f)
+	f.exec(t, `DROP TABLE %s CASCADE`)
+	f.exec(t, `
+		CREATE TABLE %s (
+			id     bigint PRIMARY KEY,
+			amount numeric(12,2) NOT NULL
+		)`)
+	shape := proveShape(t, f.pool, f.table.Schema, f.table.Table, true)
+	require.Equal(t, leftoverState{Shadow: true, Slot: true, Publication: true, Row: true}, readLeftovers(t, f.pool, shape))
+
+	result, err := f.runOn(t, f.quiescedTarget(t), schemachange.RunOptions{Restart: true})
+	assert.NotErrorIs(t, err, decode.ErrSlotDroppedPublicationLeft, "the publication went with the slot")
+	assert.NotEqual(t, schemachange.CauseResumePublicationForeign, schemachange.RefusalCauseOf(err))
+	require.NoError(t, err)
+	assert.Equal(t, checkpoint.PhaseDone, result.Checkpoint.Phase)
+	assert.Equal(t, leftoverState{Row: true}, readLeftovers(t, f.pool, shape),
+		"the old run's shadow, slot, and publication are gone; the row is the new run's, done")
+}
+
+// The run's recorded source was dropped, but the publication of the
+// slot's name was then altered to publish inserts alone:
+//
+//	ALTER PUBLICATION pgsprite_... SET (publish = 'insert');
+//
+// A dropped source empties the route's publication but does not change
+// its settings, so the publication is not one the drop takes even under
+// the proof. The discard refuses it as resume-publication-foreign before
+// it drops anything: the shadow, the slot, the publication, and the row
+// all stand.
+func TestRunnerDiscardRefusesAForeignPublicationOfADroppedSourceBeforeDroppingAnything(t *testing.T) {
+	f := newDecodingFixture(t, 100)
+	stopped, shape := stopLiveRunAndRemakeTable(t, f)
+	_, err := f.pool.Exec(t.Context(), `ALTER PUBLICATION `+pgx.Identifier{stopped.PublicationName}.Sanitize()+` SET (publish = 'insert')`)
+	require.NoError(t, err)
+	want := leftoverState{Shadow: true, Slot: true, Publication: true, Row: true}
+
+	discarded, err := discardWith(t, f.cfg, f.store, f.pool, shape)
+	assert.Equal(t, schemachange.CauseResumePublicationForeign, schemachange.RefusalCauseOf(err))
+	assert.NotErrorIs(t, err, decode.ErrSlotDroppedPublicationLeft, "the slot was not dropped first")
+	assert.True(t, discarded.Nothing(), "nothing is dropped")
+	assert.Equal(t, want, readLeftovers(t, f.pool, shape))
+}
+
+// The run's source was renamed, not dropped, and its table taken out of
+// the run's publication by hand; a table was then made under the old
+// name:
+//
+//	ALTER TABLE workload RENAME TO workload_renamed;
+//	ALTER PUBLICATION pgsprite_... DROP TABLE workload_renamed;
+//	CREATE TABLE workload (id bigint PRIMARY KEY);
+//
+// The table under the name is another, but the relation the row records
+// by OID still stands, so nothing proves the empty publication the
+// source's drop emptied. The discard refuses it as
+// resume-publication-foreign and drops nothing.
+func TestRunnerDiscardRefusesAnEmptiedPublicationOfARenamedSource(t *testing.T) {
+	f := newDecodingFixture(t, 100)
+	stopped := stopLiveRun(t, f)
+	renamed := pgx.Identifier{f.table.Schema, "workload_renamed"}.Sanitize()
+	f.exec(t, `ALTER TABLE %s RENAME TO workload_renamed`)
+	_, err := f.pool.Exec(t.Context(), `ALTER PUBLICATION `+pgx.Identifier{stopped.PublicationName}.Sanitize()+` DROP TABLE `+renamed)
+	require.NoError(t, err)
+	f.exec(t, `
+		CREATE TABLE %s (
+			id bigint PRIMARY KEY
+		)`)
+	shape := proveShape(t, f.pool, f.table.Schema, f.table.Table, true)
+	want := leftoverState{Shadow: true, Slot: true, Publication: true, Row: true}
+	require.Equal(t, want, readLeftovers(t, f.pool, shape))
+
+	discarded, err := discardWith(t, f.cfg, f.store, f.pool, shape)
+	assert.Equal(t, schemachange.CauseResumePublicationForeign, schemachange.RefusalCauseOf(err))
+	var foreign *decode.ForeignStateError
+	require.ErrorAs(t, err, &foreign)
+	assert.Equal(t, stopped.PublicationName, foreign.Name)
+	assert.True(t, discarded.Nothing(), "nothing is dropped")
+	assert.False(t, discarded.SourceReplaced, "the recorded source stands under another name")
+	assert.Equal(t, want, readLeftovers(t, f.pool, shape))
 }
 
 // The run's source still stands, so a publication that publishes no table

@@ -11,6 +11,7 @@ import (
 	"github.com/block/pg-sprite/pkg/checkpoint"
 	"github.com/block/pg-sprite/pkg/dbconn"
 	"github.com/block/pg-sprite/pkg/decode"
+	"github.com/block/pg-sprite/pkg/preflight"
 )
 
 // A live run's table dropped and made again under its name leaves the run's
@@ -23,18 +24,13 @@ import (
 // publication with the slot, as a discard of a table since dropped does.
 
 // slotDrop is how a discard or restart of a live row drops the row's slot
-// and the publication of its name.
-type slotDrop int
-
-const (
-	// slotDropRoutes takes only a publication of the route's shape
-	// (decode.DropSlot).
-	slotDropRoutes slotDrop = iota
-	// slotDropOfDroppedSource also takes the route's publication that
-	// publishes no table, once the run's recorded source is proven dropped
-	// (decode.DropSlotOfDroppedSource).
-	slotDropOfDroppedSource
-)
+// and the publication of its name: with decode.DropSlot, which takes only a
+// publication of the route's shape, when droppedSource is nil, and with
+// decode.DropSlotOfDroppedSource, which also takes the route's publication
+// that publishes no table, under the proof droppedSource holds otherwise.
+type slotDrop struct {
+	droppedSource *preflight.DroppedSource
+}
 
 // judgeLivePublication refuses, as resume-publication-foreign, a live row
 // whose slot's drop would refuse the publication of the slot's name, and
@@ -42,65 +38,75 @@ const (
 // drop refuses is taken when the row's recorded source relation no longer
 // exists and the publication is the route's but for publishing no table.
 func (r *Runner) judgeLivePublication(ctx context.Context, pool *pgxpool.Pool, lock *dbconn.TableLockSession, cp checkpoint.Checkpoint) (slotDrop, error) {
-	refusal := requireDroppablePublication(ctx, pool, cp.Schema, cp.Table, cp.SlotName, decode.CheckPublicationDroppable)
+	refusal := requireDroppablePublication(cp.Schema, cp.Table, cp.SlotName, decode.CheckPublicationDroppable(ctx, pool, cp.SlotName))
 	if _, foreign := errors.AsType[*decode.ForeignStateError](refusal); !foreign {
-		return slotDropRoutes, refusal
+		return slotDrop{}, refusal
 	}
-	dropped, err := r.recordedSourceDropped(ctx, pool, lock, cp)
+	source, dropped, err := r.recordedSourceDropped(ctx, pool, lock, cp)
 	if err != nil {
-		return slotDropRoutes, err
+		return slotDrop{}, err
 	}
 	if !dropped {
-		return slotDropRoutes, refusal
+		return slotDrop{}, refusal
+	}
+	if source.DecodingName() != cp.SlotName {
+		// INV: ST-3 — the drop takes the slot the proof names, which must
+		// be the one the row records.
+		return slotDrop{}, fmt.Errorf("%w (ST-3): the dropped-source proof of %s.%s names slot %s, the row records %s", ErrInvariantViolation, cp.Schema, cp.Table, source.DecodingName(), cp.SlotName)
 	}
 	// INV: ST-3 — a publication that publishes no table is taken as the
 	// route's only because the run's own source, by the OID its row
 	// records, is proven dropped, which is what empties the route's
 	// publication.
-	if err := requireDroppablePublication(ctx, pool, cp.Schema, cp.Table, cp.SlotName, decode.CheckPublicationDroppableOfDroppedSource); err != nil {
-		return slotDropRoutes, err
+	if err := requireDroppablePublication(cp.Schema, cp.Table, cp.SlotName, decode.CheckPublicationDroppableOfDroppedSource(ctx, pool, source)); err != nil {
+		return slotDrop{}, err
 	}
-	return slotDropOfDroppedSource, nil
+	return slotDrop{droppedSource: &source}, nil
 }
 
-// recordedSourceDropped reports whether no relation bears the source OID the
-// row's shadow proof records, read under the table's lock. A proof that
-// records no source OID proves nothing, and reads as not dropped.
-func (r *Runner) recordedSourceDropped(ctx context.Context, pool *pgxpool.Pool, lock *dbconn.TableLockSession, cp checkpoint.Checkpoint) (bool, error) {
+// recordedSourceDropped proves, under the table's lock, that no relation
+// bears the source OID the row's shadow proof records, and reports false
+// when one does. A proof that records no source OID proves nothing, and
+// reads as not dropped.
+func (r *Runner) recordedSourceDropped(ctx context.Context, pool *pgxpool.Pool, lock *dbconn.TableLockSession, cp checkpoint.Checkpoint) (preflight.DroppedSource, bool, error) {
 	proof, err := rowProof(cp)
 	if err != nil {
-		return false, err
+		return preflight.DroppedSource{}, false, err
 	}
 	if proof.SourceOID == 0 {
-		return false, nil
+		return preflight.DroppedSource{}, false, nil
 	}
 	ctx, stop := lock.Bind(ctx)
 	defer stop()
 	tx, err := pool.BeginTx(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly})
 	if err != nil {
-		return false, fmt.Errorf("begin the source read for %s.%s: %w", cp.Schema, cp.Table, err)
+		return preflight.DroppedSource{}, false, fmt.Errorf("begin the source read for %s.%s: %w", cp.Schema, cp.Table, err)
 	}
 	defer func() {
 		// Redundant safety closer: after a successful Commit this returns
-		// the guaranteed ErrTxClosed; on a failure path the server aborts
-		// the transaction with its session either way.
+		// the guaranteed ErrTxClosed; on any other path it ends the
+		// read-only transaction, which the server also aborts with its
+		// session.
 		_ = tx.Rollback(context.WithoutCancel(ctx))
 	}()
 	if err := setBudgets(ctx, tx, r.opts.Shadow); err != nil {
-		return false, err
+		return preflight.DroppedSource{}, false, err
 	}
 	if err := pinCatalogSearchPath(ctx, tx); err != nil {
-		return false, err
+		return preflight.DroppedSource{}, false, err
 	}
 	if err := confirmTableLock(ctx, tx, lock); err != nil {
-		return false, lockLossCause(lock, err)
+		return preflight.DroppedSource{}, false, lockLossCause(lock, err)
 	}
-	_, _, exists, err := lookupRelationName(ctx, tx, proof.SourceOID)
+	source, err := preflight.CheckSourceDropped(ctx, tx, cp.Schema, cp.Table, proof.SourceOID)
+	if errors.Is(err, preflight.ErrSourceStands) {
+		return preflight.DroppedSource{}, false, nil
+	}
 	if err != nil {
-		return false, err
+		return preflight.DroppedSource{}, false, err
 	}
 	if err := tx.Commit(ctx); err != nil {
-		return false, fmt.Errorf("commit the source read for %s.%s: %w", cp.Schema, cp.Table, err)
+		return preflight.DroppedSource{}, false, fmt.Errorf("commit the source read for %s.%s: %w", cp.Schema, cp.Table, err)
 	}
-	return !exists, nil
+	return source, true, nil
 }

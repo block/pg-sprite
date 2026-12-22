@@ -34,6 +34,13 @@ type Discarded struct {
 	// WriteFence reports that the write fence was taken off the source:
 	// the hold a quiesced run keeps on it.
 	WriteFence bool
+	// SourceReplaced reports that the run's source had been dropped and a
+	// table made under its name: no relation bears the source OID the
+	// row's shadow proof records, so the run's slot and the publication
+	// the source's drop emptied are dropped together. It is set once the
+	// discard has judged the row, before it drops anything, and is not a
+	// leftover (Nothing ignores it).
+	SourceReplaced bool
 }
 
 // Nothing reports that the call found nothing to discard: no checkpoint
@@ -137,16 +144,22 @@ func (d Discarded) Nothing() bool {
 // (preflight.CheckCopySwapOwnerUsage); it asks the owner for nothing
 // more, since a discard creates nothing. A live run's row whose
 // publication is in a shape the slot's drop would refuse once the slot is
-// gone, such as one the table's drop left publishing no table under a
-// table made again under the name, is refused as
-// resume-publication-foreign before anything is dropped, wrapping the
-// *decode.ForeignStateError that names it; the operator drops or alters
-// the publication and discards again. Discard writes the checkpoint table
-// into existence as Run does (checkpoint.Store.Ensure). An error is
-// returned beside what the call dropped before it, with Schema and Table
-// set: each leftover whose drop finished is named, and one whose drop the
-// error interrupted is not, though part of it may be gone (a slot dropped
-// before its publication). RowPhase is set only once the row is deleted.
+// gone, such as one emptied by hand while the run's source stands, is
+// refused as resume-publication-foreign before anything is dropped,
+// wrapping the *decode.ForeignStateError that names it; the operator drops
+// or alters the publication and discards again. A publication of the
+// route's settings that the source's own drop emptied is taken with the
+// slot instead: when no relation bears the source OID the row's shadow
+// proof records, the table under the name was made again after the run
+// stopped, and Discarded.SourceReplaced is set. Such a run's shadow is
+// dropped like any other, and it may hold the only copy of the old
+// table's rows, so rename it first to keep them. Discard writes the
+// checkpoint table into existence as Run does (checkpoint.Store.Ensure).
+// An error is returned beside what the call dropped before it, with
+// Schema and Table set: each leftover whose drop finished is named, and
+// one whose drop the error interrupted is not, though part of it may be
+// gone (a slot dropped before its publication). RowPhase is set only once
+// the row is deleted.
 // A lost table lock is reported as shadow-lock-lost, and a nil pool as
 // ErrInvariantViolation before the lock is taken.
 //
@@ -284,6 +297,7 @@ func (r *Runner) discardStoppedRun(ctx context.Context, pool *pgxpool.Pool, lock
 	if err != nil {
 		return discarded, err
 	}
+	discarded.SourceReplaced = drop.droppedSource != nil
 	// The hold is the one the row records, as discardHold releases it.
 	if cp.SlotName != "" {
 		if err := requireReplication(shape, found); err != nil {
@@ -329,7 +343,8 @@ func (r *Runner) discardLeftovers(ctx context.Context, pool *pgxpool.Pool, lock 
 		return discarded, err
 	}
 	if found.publication {
-		if err := requireDroppablePublication(ctx, pool, shape.Schema(), shape.Table(), shape.DecodingName(), decode.CheckPublicationDroppable); err != nil {
+		checked := decode.CheckPublicationDroppable(ctx, pool, shape.DecodingName())
+		if err := requireDroppablePublication(shape.Schema(), shape.Table(), shape.DecodingName(), checked); err != nil {
 			return discarded, err
 		}
 	}
@@ -449,26 +464,25 @@ func requireReplication(shape discardTable, found leftovers) error {
 
 // requireDroppablePublication refuses, as resume-publication-foreign, a
 // discard or restart of schema.table that would drop slot name and then
-// meet a publication of the same name the slot's drop refuses, judged by
-// check as that drop judges it: one that publishes no table is refused by
-// decode.CheckPublicationDroppable and taken by
-// decode.CheckPublicationDroppableOfDroppedSource. The publication is read
-// by the slot's name, the one the drop judges. Refusing first keeps the
-// call from dropping the shadow and the slot and then stopping at the
-// publication, which every later call would meet again. The reading is not
-// under the slot's lock, so a publication altered after it is still judged
-// at the drop.
-func requireDroppablePublication(ctx context.Context, pool *pgxpool.Pool, schema, table, name string, check func(context.Context, *pgxpool.Pool, string) error) error {
-	err := check(ctx, pool, name)
-	if _, foreign := errors.AsType[*decode.ForeignStateError](err); foreign {
+// meet a publication of the same name the slot's drop refuses. checked is
+// the publication's reading, made as that drop judges it: one that
+// publishes no table is refused by decode.CheckPublicationDroppable and
+// taken by decode.CheckPublicationDroppableOfDroppedSource. The
+// publication is read by the slot's name, the one the drop judges.
+// Refusing first keeps the call from dropping the shadow and the slot and
+// then stopping at the publication, which every later call would meet
+// again. The reading is not under the slot's lock, so a publication
+// altered after it is still judged at the drop.
+func requireDroppablePublication(schema, table, name string, checked error) error {
+	if _, foreign := errors.AsType[*decode.ForeignStateError](checked); foreign {
 		// INV: ST-3 — a publication whose shape is not the route's (one
 		// table, every operation, no filter) is not dropped; nothing else
 		// is dropped before it is resolved.
-		return refuse(CauseResumePublicationForeign, []error{err},
+		return refuse(CauseResumePublicationForeign, []error{checked},
 			"publication %s of %s.%s's run is not one the engine drops; nothing was dropped: drop it with DROP PUBLICATION %s, then retry",
 			name, schema, table, pgx.Identifier{name}.Sanitize())
 	}
-	return err
+	return checked
 }
 
 // requireOwnerUsage refuses a discard that would drop a shadow its owner

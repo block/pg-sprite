@@ -150,6 +150,39 @@ func TestDiscardRefusesAPublicationNotOfTheEnginesShapeBeforeTheSlot(t *testing.
 	assert.True(t, publicationPresent(t, f.pool, name))
 }
 
+// A stopped live run's row moved to another table by hand, so the slot of
+// orders' derived name is one another table's live row names:
+//
+//	UPDATE pgsprite.pgsprite_checkpoint
+//	SET table_name = 'orders_elsewhere'
+//	WHERE table_name = 'orders';
+//
+// With no row of its own, the discard of orders finds the slot as an
+// orphan that another run owns, and refuses it as resume-slot-foreign
+// before it drops anything. The refusal names a slot, not a publication,
+// so publication_refused stays empty; the shadow, the slot, and the
+// publication all stand.
+func TestDiscardRefusesASlotAnotherTablesRowNamesWithoutNamingAPublication(t *testing.T) {
+	f := newDiscardFixture(t, testutil.StartPostgresWithSettings(t, "wal_level=logical", "wal_sender_timeout=2s"))
+	stopped := f.stopRetypeAt(t, checkpoint.PhaseCatchingUp, false)
+	_, err := f.pool.Exec(t.Context(), `
+		UPDATE pgsprite.pgsprite_checkpoint
+		SET table_name = 'orders_elsewhere'
+		WHERE schema_name = $1
+			AND table_name = 'orders'`, f.schema)
+	require.NoError(t, err)
+
+	report, err := runDiscard(t, f.url, f.table())
+	require.Error(t, err)
+	assert.ErrorIs(t, err, verdict.ErrRefused, "a discard that dropped nothing exits 2")
+	assert.Equal(t, discardOutcomeRefused, report.Outcome)
+	assert.Equal(t, string(schemachange.CauseResumeSlotForeign), report.Cause)
+	assert.Empty(t, report.PublicationRefused, "the refusal names a slot, not a publication to drop by hand")
+	assert.True(t, f.relationPresent(t, stopped.ShadowTable), "the shadow stands: nothing was dropped")
+	assert.True(t, slotPresent(t, f.pool, stopped.SlotName), "the slot is the other row's")
+	assert.True(t, publicationPresent(t, f.pool, stopped.PublicationName))
+}
+
 // The same slot and publication under a table since dropped: the discard of
 // a dropped table drops the slot, then refuses the publication, since even
 // the drop of a gone table's slot takes only a publication of no table.

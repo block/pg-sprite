@@ -93,7 +93,9 @@ func verifyPublication(ctx context.Context, pool *pgxpool.Pool, name string, tar
 
 // publicationJudge says, in words, why a publication is not one the drop
 // may take as the route's, and is empty when it is: notTheRoutes for every
-// drop, notTheRoutesOfGoneTable only for the drop of a table proven gone.
+// drop, notTheRoutesOfGoneTable for the drops that take a publication of no
+// table, under a proof that the table is gone or that the run's recorded
+// source was dropped.
 type publicationJudge func(publicationShape) string
 
 // CheckPublicationDroppable reads the publication of the derived name and
@@ -104,8 +106,8 @@ type publicationJudge func(publicationShape) string
 // first drop to refuse without leaving the slot dropped and the
 // publication standing; a publication changed after the read is still
 // judged at the drop. It judges as DropSlot and DropIdleSlot do, not as
-// DropSlotOfGoneTable and DropIdleSlotOfGoneTable, which also take a
-// publication of no table.
+// the drops that take a publication of no table, DropSlotOfGoneTable,
+// DropIdleSlotOfGoneTable, and DropSlotOfDroppedSource.
 func CheckPublicationDroppable(ctx context.Context, pool *pgxpool.Pool, name string) error {
 	shape, found, err := readPublicationShape(ctx, pool, name)
 	if err != nil {
@@ -120,11 +122,16 @@ func CheckPublicationDroppable(ctx context.Context, pool *pgxpool.Pool, name str
 	return nil
 }
 
-// CheckPublicationDroppableOfDroppedSource is CheckPublicationDroppable as
-// DropSlotOfDroppedSource judges: a publication of the route's settings that
-// publishes no table is one the drop takes. It is for a caller that has
-// proven the run's recorded source relation no longer exists.
-func CheckPublicationDroppableOfDroppedSource(ctx context.Context, pool *pgxpool.Pool, name string) error {
+// CheckPublicationDroppableOfDroppedSource is CheckPublicationDroppable for
+// the publication of source's name (source.DecodingName), judged as
+// DropSlotOfDroppedSource judges it: a publication of the route's settings
+// that publishes no table is one the drop takes, since source proves the
+// run's recorded source dropped.
+func CheckPublicationDroppableOfDroppedSource(ctx context.Context, pool *pgxpool.Pool, source preflight.DroppedSource) error {
+	name, err := droppedSourceSlotName(source)
+	if err != nil {
+		return err
+	}
 	shape, found, err := readPublicationShape(ctx, pool, name)
 	if err != nil {
 		return fmt.Errorf("read publication %s: %w", name, err)

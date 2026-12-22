@@ -1695,8 +1695,10 @@ dropped, and again at the slot for a row or holder that arrived in between
 as `resume-row-mismatch` before discarding anything (refuses-a-row-naming-another-engine-slot
 test), and `Runner.DiscardGone`, for a table dropped after its run stopped, holds a row's slot
 to the same rule (`goneRowProof`) and drops it, or one no row names, only through
-`decode.DropSlotOfGoneTable` or `decode.DropIdleSlotOfGoneTable`, the only drops that take the
-publication `DROP TABLE` left publishing no table as the engine's (`TestRunnerDiscardGone*`,
+`decode.DropSlotOfGoneTable` or `decode.DropIdleSlotOfGoneTable`, which with
+`decode.DropSlotOfDroppedSource` below are the drops that take the publication `DROP TABLE`
+left publishing no table as the engine's, each under a proof (`preflight.GoneTable`,
+`preflight.DroppedSource`) that the run's table is gone (`TestRunnerDiscardGone*`,
 `TestReapOrphanSlotsRefusesAPublicationThatPublishesNoTable`); the slot
 is dropped once the swap has committed, before the old table is settled, and a run resumed on
 a swapped row drops the slot it left too, `TestRunFinishesALiveRunsCommittedSwapWhoseSlotOutlivedIt`).
@@ -1708,10 +1710,15 @@ anything: a live row's in `Runner.checkDiscardable`
 `TestRunnerRestartRefusesAPublicationEmptiedByHandBeforeDroppingAnything`,
 `TestRunnerDiscardJudgesThePublicationOfTheSlotsName`). A live row's publication of the route's
 settings that publishes no table is taken with the slot, through
-`decode.DropSlotOfDroppedSource`, only when no relation bears the source OID the row's shadow
-proof records, so the run's own source was dropped, which is what emptied it
-(`TestRunnerDiscardTakesThePublicationALiveRunsDroppedSourceEmptied`); while the source stands,
-a publication emptied by hand is refused as above. An orphan's is refused in the discard that
+`decode.DropSlotOfDroppedSource`, only under a `preflight.DroppedSource` that
+`preflight.CheckSourceDropped` mints under the table's lock when no relation bears the source
+OID the row's shadow proof records, so the run's own source was dropped, which is what emptied
+it (`TestRunnerDiscardTakesThePublicationALiveRunsDroppedSourceEmptied`,
+`TestRunnerRestartTakesThePublicationALiveRunsDroppedSourceEmptied`); a publication of other
+settings is refused even then
+(`TestRunnerDiscardRefusesAForeignPublicationOfADroppedSourceBeforeDroppingAnything`), and
+while the source stands, renamed or not, a publication emptied by hand is refused as above
+(`TestRunnerDiscardRefusesAnEmptiedPublicationOfARenamedSource`). An orphan's is refused in the discard that
 finds no row (`TestRunnerDiscardRefusesAnOrphanPublicationThatPublishesNoTableBeforeDroppingAnything`).
 The reading is not under the slot's lock, so a publication altered between it and the drop is
 met at the drop, after the shadow and the slot are gone, and the next discard refuses it up

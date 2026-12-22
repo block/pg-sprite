@@ -109,6 +109,11 @@ type discardReport struct {
 	// drop (cause resume-publication-foreign), for the operator to drop by
 	// hand before discarding again.
 	PublicationRefused string `json:"publication_refused"`
+	// SourceReplaced reports that the run's source had been dropped and a
+	// table made under its name: the discard took the publication the
+	// source's drop emptied with the slot, and the shadow it dropped may
+	// have held the only copy of the old table's rows.
+	SourceReplaced bool `json:"source_replaced"`
 
 	// schema is the table's schema, for the text's shadow name.
 	schema string
@@ -118,14 +123,15 @@ type discardReport struct {
 // dropped.
 func newDiscardReport(table string, outcome discardOutcome, discarded schemachange.Discarded) discardReport {
 	report := discardReport{
-		FormatVersion: discardFormatVersion,
-		Table:         table,
-		Outcome:       outcome,
-		Shadow:        discarded.Shadow,
-		Slot:          discarded.Slot,
-		Publication:   discarded.Publication,
-		WriteFence:    discarded.WriteFence,
-		schema:        discarded.Schema,
+		FormatVersion:  discardFormatVersion,
+		Table:          table,
+		Outcome:        outcome,
+		Shadow:         discarded.Shadow,
+		Slot:           discarded.Slot,
+		Publication:    discarded.Publication,
+		WriteFence:     discarded.WriteFence,
+		SourceReplaced: discarded.SourceReplaced,
+		schema:         discarded.Schema,
 	}
 	if discarded.RowPhase != 0 {
 		report.RowPhase = discarded.RowPhase.String()
@@ -407,8 +413,12 @@ func writeReleaseFailure(b *strings.Builder, report discardReport) {
 	}
 }
 
-// writeDiscarded writes one line for each leftover the report names.
+// writeDiscarded writes one line for each leftover the report names, after
+// a line saying the run's source had been replaced when it had.
 func writeDiscarded(b *strings.Builder, report discardReport) {
+	if report.SourceReplaced {
+		fmt.Fprintf(b, "  the run's source had been replaced: %s was dropped and made again after the run stopped\n", report.Table)
+	}
 	if report.Shadow != "" {
 		fmt.Fprintf(b, "  dropped shadow table %s.%s\n", report.schema, report.Shadow)
 	}

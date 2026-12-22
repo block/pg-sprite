@@ -44,17 +44,17 @@ func (r *Runner) discardRow(ctx context.Context, pool *pgxpool.Pool, lock *dbcon
 func (r *Runner) checkDiscardable(ctx context.Context, pool *pgxpool.Pool, lock *dbconn.TableLockSession, target provenTable, cp checkpoint.Checkpoint) (slotDrop, error) {
 	// INV: ST-3 — a discard drops only the target's own slot.
 	if cp.SlotName != "" && cp.SlotName != target.DecodingName() {
-		return slotDropRoutes, refuse(CauseResumeRowMismatch, nil, "checkpoint row for %s.%s names slot %s, the target's derived name is %s; a discard drops only the target's own slot", cp.Schema, cp.Table, cp.SlotName, target.DecodingName())
+		return slotDrop{}, refuse(CauseResumeRowMismatch, nil, "checkpoint row for %s.%s names slot %s, the target's derived name is %s; a discard drops only the target's own slot", cp.Schema, cp.Table, cp.SlotName, target.DecodingName())
 	}
 	if cp.Phase == checkpoint.PhaseCutover {
 		if err := r.refuseSwappedRestart(ctx, pool, lock, cp); err != nil {
-			return slotDropRoutes, err
+			return slotDrop{}, err
 		}
 	}
 	if cp.SlotName != "" {
 		return r.judgeLivePublication(ctx, pool, lock, cp)
 	}
-	return slotDropRoutes, nil
+	return slotDrop{}, nil
 }
 
 // recordedSteps is how far a discardRecorded got: each step it finished.
@@ -146,8 +146,8 @@ func (r *Runner) discardShadow(ctx context.Context, pool *pgxpool.Pool, lock *db
 // checkDiscardable has already refused a row whose slot is not the target's.
 // The fence is taken off through removeFence.
 func (r *Runner) discardHold(ctx context.Context, pool *pgxpool.Pool, lock *dbconn.TableLockSession, target provenTable, cp checkpoint.Checkpoint, drop slotDrop, removeFence fenceRemoval) error {
-	if cp.SlotName != "" && drop == slotDropOfDroppedSource {
-		return decode.DropSlotOfDroppedSource(ctx, r.cfg, pool, cp.SlotName)
+	if cp.SlotName != "" && drop.droppedSource != nil {
+		return decode.DropSlotOfDroppedSource(ctx, r.cfg, pool, *drop.droppedSource)
 	}
 	if cp.SlotName != "" {
 		return decode.DropSlot(ctx, r.cfg, pool, cp.SlotName)
