@@ -184,9 +184,12 @@ func refusePrimaryKey(f copySwapShapeFacts) (CopySwapShapeCause, bool) {
 // UPDATE and DELETE write; an index identity is what other decoders of the
 // table receive as the old row's key, so changing it is safe only when none
 // relies on it. A tree's leaves can carry both, so each is a decider of its
-// own; a table alone carries one.
+// own; a table alone carries one. The NOTHING next step names one statement
+// per table that carries it: a partitioned table's REPLICA IDENTITY does
+// not reach its partitions, so one statement on the root fixes none of them.
 func refuseReplicaIdentity(f copySwapShapeFacts) (CopySwapShapeCause, bool) {
-	subject, n := subjects(f.replicaIdentity == "n", f.partitionsIdentityNothing)
+	isNothing := f.replicaIdentity == "n"
+	subject, n := subjects(isNothing, f.partitionsIdentityNothing)
 	if n == 0 {
 		return CopySwapShapeCause{}, false
 	}
@@ -194,11 +197,20 @@ func refuseReplicaIdentity(f copySwapShapeFacts) (CopySwapShapeCause, bool) {
 	if len(f.partitionsIdentityNothing) > 0 {
 		detail = "replica identity is NOTHING on " + subject + "; DEFAULT or FULL is required"
 	}
+	var tables []string
+	if isNothing {
+		tables = append(tables, qualifiedName(f.schema, f.table))
+	}
+	tables = append(tables, f.partitionsIdentityNothing...)
+	statements := make([]string, len(tables))
+	for i, table := range tables {
+		statements[i] = "ALTER TABLE " + table + " REPLICA IDENTITY DEFAULT"
+	}
 	return CopySwapShapeCause{
 		Cause:  CopySwapCauseReplicaIdentity,
 		Detail: detail,
-		NextStep: "run ALTER TABLE ... REPLICA IDENTITY DEFAULT with a short lock_timeout: " +
-			"it changes only the catalog, under a brief ACCESS EXCLUSIVE lock",
+		NextStep: fmt.Sprintf("run %s with a short lock_timeout: %s only the catalog, under a brief ACCESS EXCLUSIVE lock",
+			nameList(statements), pick(n, "it changes", "each changes")),
 	}, true
 }
 
@@ -216,10 +228,10 @@ func refuseReplicaIdentityIndex(f copySwapShapeFacts) (CopySwapShapeCause, bool)
 		Cause: CopySwapCauseReplicaIdentityIndex,
 		Detail: fmt.Sprintf("%s %s; DEFAULT or FULL is required",
 			pick(n, "replica identity is index", "replica identities are indexes"), nameList(indexes)),
-		NextStep: fmt.Sprintf("copy-and-swap doesn't decode a table whose replica identity is an index yet, and %s%s %s this table's; "+
+		NextStep: fmt.Sprintf("copy-and-swap doesn't decode a table whose replica identity is an index yet, and %s%s %s; "+
 			"switch %s to REPLICA IDENTITY DEFAULT only if no logical replication consumer of the table relies on the keys %s its changes, "+
-			"otherwise %s", pick(n, "index ", "indexes "), nameList(indexes), pick(n, "is", "are"), pick(n, "it", "them"),
-			pick(n, "that index gives", "those indexes give"), anotherWay),
+			"otherwise %s", pick(n, "index ", "indexes "), nameList(indexes), pick(n, "is the replica identity", "are the replica identities"),
+			pick(n, "it", "them"), pick(n, "that index gives", "those indexes give"), anotherWay),
 	}, true
 }
 
@@ -263,33 +275,60 @@ func refuseForeignKeys(f copySwapShapeFacts) (CopySwapShapeCause, bool) {
 	}, true
 }
 
+// refuseTriggers names a table's own triggers and rules bare. A tree root
+// whose partitions carry their own says where each is, the root's together
+// "on the table" and each partition's with its partition, and speaks of the
+// tree, so no partition's object is said to be on the table.
 func refuseTriggers(f copySwapShapeFacts) (CopySwapShapeCause, bool) {
-	total := len(f.triggers) + len(f.rules)
+	nTriggers := len(f.triggers) + len(f.partitionTriggers)
+	nRules := len(f.rules) + len(f.partitionRules)
+	total := nTriggers + nRules
 	if total == 0 {
 		return CopySwapShapeCause{}, false
 	}
-	var counts, names []string
-	if len(f.triggers) > 0 {
-		counts = append(counts, fmt.Sprintf("%s (%s)", counted(len(f.triggers), "user trigger", "user triggers"), strings.Join(f.triggers, ", ")))
-		names = append(names, pick(len(f.triggers), "trigger ", "triggers ")+nameList(f.triggers))
+	holder, triggers, rules := "the table", f.triggers, f.rules
+	onPartitions := len(f.partitionTriggers)+len(f.partitionRules) > 0
+	if onPartitions {
+		holder = "the tree"
+		triggers = located(f.triggers, f.partitionTriggers)
+		rules = located(f.rules, f.partitionRules)
 	}
-	if len(f.rules) > 0 {
-		counts = append(counts, fmt.Sprintf("%s (%s)", counted(len(f.rules), "rule", "rules"), strings.Join(f.rules, ", ")))
-		names = append(names, pick(len(f.rules), "rule ", "rules ")+nameList(f.rules))
+	var counts, names []string
+	if nTriggers > 0 {
+		counts = append(counts, fmt.Sprintf("%s (%s)", counted(nTriggers, "user trigger", "user triggers"), strings.Join(triggers, ", ")))
+		names = append(names, pick(nTriggers, "trigger ", "triggers ")+nameList(triggers))
+	}
+	if nRules > 0 {
+		counts = append(counts, fmt.Sprintf("%s (%s)", counted(nRules, "rule", "rules"), strings.Join(rules, ", ")))
+		names = append(names, pick(nRules, "rule ", "rules ")+nameList(rules))
 	}
 	kinds := "triggers or rules"
 	switch {
-	case len(f.rules) == 0:
+	case nRules == 0:
 		kinds = "triggers"
-	case len(f.triggers) == 0:
+	case nTriggers == 0:
 		kinds = "rules"
+	}
+	where := fmt.Sprintf("%s %s on this table", strings.Join(names, " and "), pick(total, "is", "are"))
+	if onPartitions {
+		where = "the tree has " + strings.Join(names, ", and ")
 	}
 	return CopySwapShapeCause{
 		Cause:  CopySwapCauseTriggers,
-		Detail: "the table has " + strings.Join(counts, " and "),
-		NextStep: fmt.Sprintf("copy-and-swap doesn't carry %s yet, and %s %s on this table; %s rather than drop %s for the run, which would stop what %s while the copy runs",
-			kinds, strings.Join(names, " and "), pick(total, "is", "are"), anotherWay, pick(total, "it", "them"), pick(total, "it does", "they do")),
+		Detail: holder + " has " + strings.Join(counts, " and "),
+		NextStep: fmt.Sprintf("copy-and-swap doesn't carry %s yet, and %s; %s rather than drop %s for the run, which would stop what %s while the copy runs",
+			kinds, where, anotherWay, pick(total, "it", "them"), pick(total, "it does", "they do")),
 	}, true
+}
+
+// located lists a tree's objects of one kind by where they are: the root's
+// own together, "a and b on the table", then each partition's, which names
+// its partition already.
+func located(own, onPartitions []string) []string {
+	if len(own) == 0 {
+		return onPartitions
+	}
+	return append([]string{nameList(own) + " on the table"}, onPartitions...)
 }
 
 func refuseDependentViews(f copySwapShapeFacts) (CopySwapShapeCause, bool) {

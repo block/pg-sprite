@@ -108,10 +108,12 @@ func TestViewAndSubscriptionCausesAgreeInNumber(t *testing.T) {
 // other consumer relies on it.
 func TestReplicaIdentityNextStepsNameTheSafeChange(t *testing.T) {
 	f := supportedCopySwapShape()
+	f.schema = "public"
+	f.table = "orders"
 	f.replicaIdentity = "n"
 	c := onlyCause(t, f)
 	assert.Equal(t, CopySwapCauseReplicaIdentity, c.Cause)
-	assert.Equal(t, "run ALTER TABLE ... REPLICA IDENTITY DEFAULT with a short lock_timeout: "+
+	assert.Equal(t, "run ALTER TABLE public.orders REPLICA IDENTITY DEFAULT with a short lock_timeout: "+
 		"it changes only the catalog, under a brief ACCESS EXCLUSIVE lock", c.NextStep)
 
 	f.replicaIdentity = "f"
@@ -122,7 +124,7 @@ func TestReplicaIdentityNextStepsNameTheSafeChange(t *testing.T) {
 	c = onlyCause(t, f)
 	assert.Equal(t, CopySwapCauseReplicaIdentityIndex, c.Cause)
 	assert.Equal(t, "replica identity is index orders_code_idx; DEFAULT or FULL is required", c.Detail)
-	assert.Contains(t, c.NextStep, "index orders_code_idx is this table's")
+	assert.Contains(t, c.NextStep, "index orders_code_idx is the replica identity; switch it to REPLICA IDENTITY DEFAULT")
 	assert.Contains(t, c.NextStep, "only if no logical replication consumer of the table relies on the keys that index gives its changes")
 }
 
@@ -250,8 +252,55 @@ func TestTreeLeavesRefuseBothReplicaIdentities(t *testing.T) {
 	require.Equal(t, []CopySwapRefusalCause{CopySwapCausePartitioned, CopySwapCauseReplicaIdentityIndex, CopySwapCauseReplicaIdentity}, causesOf(f))
 	assert.Equal(t, "replica identities are indexes events_b_code_idx on partition public.events_b and "+
 		"events_c_code_idx on partition public.events_c; DEFAULT or FULL is required", causes[1].Detail)
-	assert.Contains(t, causes[1].NextStep, "are this table's; switch them to REPLICA IDENTITY DEFAULT only if no logical replication consumer "+
-		"of the table relies on the keys those indexes give its changes")
+	assert.Contains(t, causes[1].NextStep, "events_c_code_idx on partition public.events_c are the replica identities; "+
+		"switch them to REPLICA IDENTITY DEFAULT only if no logical replication consumer of the table relies on the keys those indexes give its changes")
+}
+
+// The NOTHING next step names one ALTER TABLE for each table that carries
+// it, the root and each partition apart: a partitioned table's REPLICA
+// IDENTITY does not reach its partitions, so a statement on the root alone
+// would leave the partition refused.
+func TestTreeReplicaIdentityNextStepNamesEachTable(t *testing.T) {
+	f := supportedCopySwapShape()
+	f.schema = "public"
+	f.table = "events"
+	f.relkind = "p"
+	f.partitionsIdentityNothing = []string{"public.events_a"}
+	assert.Equal(t, "run ALTER TABLE public.events_a REPLICA IDENTITY DEFAULT with a short lock_timeout: "+
+		"it changes only the catalog, under a brief ACCESS EXCLUSIVE lock", treeCause(t, f).NextStep)
+
+	f.replicaIdentity = "n"
+	f.partitionsIdentityNothing = []string{"public.events_a", "public.events_b"}
+	c := treeCause(t, f)
+	assert.Equal(t, "replica identity is NOTHING on the table and partitions public.events_a and public.events_b; DEFAULT or FULL is required", c.Detail)
+	assert.Equal(t, "run ALTER TABLE public.events REPLICA IDENTITY DEFAULT, ALTER TABLE public.events_a REPLICA IDENTITY DEFAULT, "+
+		"and ALTER TABLE public.events_b REPLICA IDENTITY DEFAULT with a short lock_timeout: "+
+		"each changes only the catalog, under a brief ACCESS EXCLUSIVE lock", c.NextStep)
+}
+
+// A tree whose partitions carry triggers or rules of their own says where
+// each is: the root's together on the table, each partition's on its
+// partition, and the tree, not the table, as what has them.
+func TestTriggerCauseSaysWhereATreesTriggersAre(t *testing.T) {
+	f := supportedCopySwapShape()
+	f.relkind = "p"
+	f.triggers = []string{"audit_row", "touch_row"}
+	f.partitionTriggers = []string{"fix_a on partition public.events_a"}
+	f.partitionRules = []string{"no_delete on partition public.events_b1"}
+	c := treeCause(t, f)
+	assert.Equal(t, "the tree has 3 user triggers (audit_row and touch_row on the table, fix_a on partition public.events_a) "+
+		"and 1 rule (no_delete on partition public.events_b1)", c.Detail)
+	assert.Equal(t, "copy-and-swap doesn't carry triggers or rules yet, and the tree has triggers audit_row and touch_row on the table "+
+		"and fix_a on partition public.events_a, and rule no_delete on partition public.events_b1; "+
+		"make this change another way rather than drop them for the run, which would stop what they do while the copy runs", c.NextStep)
+
+	f = supportedCopySwapShape()
+	f.relkind = "p"
+	f.rules = []string{"no_update"}
+	f.partitionTriggers = []string{"fix_a on partition public.events_a"}
+	c = treeCause(t, f)
+	assert.Equal(t, "the tree has 1 user trigger (fix_a on partition public.events_a) and 1 rule (no_update on the table)", c.Detail,
+		"the root's rule says it is on the table, though no partition has a rule")
 }
 
 // No next step asks the operator to drop, disable, or detach what the

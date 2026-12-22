@@ -262,8 +262,9 @@ func AdmitCopySwapRoute(st statement.Statement, read StoppedRun, rs router.State
 // backend: a target that is a partitioned parent, a partition, or part of
 // an inheritance tree is refused with the verdict [Run] ends in when the
 // route's preflight refuses it — reason copy-and-swap-refused, cause
-// copy-and-swap-partitioned, or the unlogged or forced row security cause
-// the preflight decides first — read from the live catalog on pool through
+// copy-and-swap-partitioned, or the unlogged or forced row security cause,
+// of the table or a partition of it, the preflight decides first — read
+// from the live catalog on pool through
 // preflight.CheckCopySwapPartitioning. It claims nothing else the route's
 // preflight decides: the privileges, every other table's shape, and the
 // cluster and volume are read when the route runs, as is whether the run

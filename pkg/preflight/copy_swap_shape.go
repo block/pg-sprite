@@ -248,8 +248,10 @@ var ErrCopySwapProofMismatch = errors.New("privilege proof was not verified at t
 // copy-and-swap route decides on, gathered in a single round trip so the
 // checks cannot disagree about when they looked.
 type copySwapShapeFacts struct {
-	database        string
-	schema          string
+	database string
+	schema   string
+	// table is the table's own name, as the catalog spells it.
+	table           string
 	oid             uint32
 	relkind         string
 	relpersistence  string
@@ -268,9 +270,9 @@ type copySwapShapeFacts struct {
 	foreignPartitions     []string
 	otherSchemaPartitions []string
 	// partitionsIdentityNothing, partitionsIdentityIndexes,
-	// unloggedPartitions, and forceRLSPartitions are a tree root's leaves
-	// whose own settings fail the checks the root's settings get (see
-	// copySwapPartitionFacts); empty for every other table.
+	// unloggedPartitions, and forceRLSPartitions are a tree root's
+	// partitions whose own settings fail the checks the root's settings get
+	// (see copySwapPartitionFacts); empty for every other table.
 	partitionsIdentityNothing []string
 	partitionsIdentityIndexes []string
 	unloggedPartitions        []string
@@ -288,9 +290,13 @@ type copySwapShapeFacts struct {
 	// "name on schema.table".
 	foreignKeysOut []string
 	foreignKeysIn  []string
-	// triggers and rules name the table's user triggers and rewrite rules.
-	triggers []string
-	rules    []string
+	// triggers and rules name the table's user triggers and rewrite rules,
+	// and partitionTriggers and partitionRules a tree root's partitions'
+	// own, each as "name on partition schema.table".
+	triggers          []string
+	rules             []string
+	partitionTriggers []string
+	partitionRules    []string
 	// dependentViews describes each view or materialized view selecting
 	// from the table as "view schema.name" or "materialized view
 	// schema.name".
@@ -353,9 +359,10 @@ func CheckCopySwapShape(ctx context.Context, pool *pgxpool.Pool, schema, table s
 // schema.table when the table is a partitioned parent, a partition, or part
 // of an inheritance tree: an *UnsupportedCopySwapShapeError carrying
 // CopySwapCausePartitioned, or CopySwapCauseUnlogged or
-// CopySwapCauseForceRLS when the table is also UNLOGGED or forces row
-// security, which the shape check decides first, with every other shape
-// cause the table has listed after it. It returns nil for a table
+// CopySwapCauseForceRLS when the table or a partition of it is also
+// UNLOGGED or forces row security, which the shape check decides first,
+// with every other shape cause the table has listed after it. It returns
+// nil for a table
 // outside such a tree, supported or not, and mints no proof. It is for a
 // caller that previews the route without running it — a dry run, which
 // proves no privilege and reads no environment — so the preview gives every
@@ -399,9 +406,11 @@ func RecheckCopySwapShape(ctx context.Context, tx pgx.Tx, target CopySwapTarget)
 // without one reports zero key columns. Objects the refusal names are read
 // by name: the replica identity index, each foreign key with the table at
 // its other end, each trigger and rule, each dependent view, and each
-// subscription. A foreign key referencing the table is named once: the
-// clones a partitioned referencing table gives each of its partitions
-// (conparentid set) are its own, not keys of their own. A tree root's
+// subscription. A foreign key is named once, in either direction: the
+// clones PostgreSQL gives each partition of a partitioned referencing or
+// referenced table (conparentid set) are the key's own, not keys of their
+// own, and a key from the table itself or one of its partitions is named
+// only as one that leaves it. A tree root's
 // partitions are read in a statement of their own and folded in (see
 // gatherCopySwapPartitionFacts). Internal triggers (the ones a
 // foreign key installs) are excluded from the trigger names because the
@@ -474,7 +483,8 @@ func gatherCopySwapShapeFacts(ctx context.Context, db rowQuerier, schema, table 
 		                  FROM pg_catalog.pg_constraint k
 		                  JOIN pg_catalog.pg_class r ON r.oid OPERATOR(pg_catalog.=) k.confrelid
 		                  JOIN pg_catalog.pg_namespace rn ON rn.oid OPERATOR(pg_catalog.=) r.relnamespace
-		                 WHERE k.conrelid OPERATOR(pg_catalog.=) c.oid AND k.contype OPERATOR(pg_catalog.=) 'f') fk),
+		                 WHERE k.conrelid OPERATOR(pg_catalog.=) c.oid AND k.contype OPERATOR(pg_catalog.=) 'f'
+		                   AND k.conparentid OPERATOR(pg_catalog.=) 0) fk),
 		       (SELECT COALESCE(pg_catalog.array_agg(fk.description ORDER BY fk.description), '{}')
 		          FROM (SELECT pg_catalog.concat(k.conname, ' on ', rn.nspname, '.', r.relname) AS description
 		                  FROM pg_catalog.pg_constraint k
@@ -482,7 +492,9 @@ func gatherCopySwapShapeFacts(ctx context.Context, db rowQuerier, schema, table 
 		                  JOIN pg_catalog.pg_namespace rn ON rn.oid OPERATOR(pg_catalog.=) r.relnamespace
 		                 WHERE k.confrelid OPERATOR(pg_catalog.=) c.oid AND k.contype OPERATOR(pg_catalog.=) 'f'
 		                   AND k.conparentid OPERATOR(pg_catalog.=) 0
-		                   AND k.conrelid OPERATOR(pg_catalog.<>) c.oid) fk),
+		                   AND k.conrelid OPERATOR(pg_catalog.<>) c.oid
+		                   AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_partition_tree(c.oid::pg_catalog.regclass) pt
+		                                    WHERE pt.relid OPERATOR(pg_catalog.=) k.conrelid)) fk),
 		       (SELECT COALESCE(pg_catalog.array_agg(t.tgname::pg_catalog.text ORDER BY t.tgname), '{}')
 		          FROM pg_catalog.pg_trigger t
 		         WHERE t.tgrelid OPERATOR(pg_catalog.=) c.oid
@@ -561,6 +573,9 @@ func gatherCopySwapShapeFacts(ctx context.Context, db rowQuerier, schema, table 
 	if err != nil {
 		return copySwapShapeFacts{}, fmt.Errorf("gather copy-and-swap shape facts for %s: %w", qualifiedName(schema, table), err)
 	}
+	// The query resolves the table by quote_ident(table), so the caller's
+	// name is the catalog's spelling.
+	f.table = table
 	if f.relkind != "r" && f.relkind != "p" {
 		return copySwapShapeFacts{}, fmt.Errorf("%w: %s has relkind %q", ErrNotTable, qualifiedName(schema, table), f.relkind)
 	}

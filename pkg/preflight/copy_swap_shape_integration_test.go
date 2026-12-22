@@ -548,7 +548,7 @@ func TestCheckCopySwapShapeNamesWhatIsOnTheTreesPartitions(t *testing.T) {
 	assert.Equal(t, "2 foreign keys reference the table: child_ev_id_fkey on "+s+".child, direct_fk on "+s+".direct into partition "+s+".ev_a; "+
 		"2 foreign keys leave it: ev_r_fkey to "+s+".ref, leaf_fk on partition "+s+".ev_b1 to "+s+".ref",
 		details[preflight.CopySwapCauseForeignKeys])
-	assert.Equal(t, "the table has 2 user triggers (parent_trg, leaf_trg on partition "+s+".ev_a) and 1 rule (leaf_rule on partition "+s+".ev_b1)",
+	assert.Equal(t, "the tree has 2 user triggers (parent_trg on the table, leaf_trg on partition "+s+".ev_a) and 1 rule (leaf_rule on partition "+s+".ev_b1)",
 		details[preflight.CopySwapCauseTriggers])
 	assert.Equal(t, "view "+s+".v_leaf over partition "+s+".ev_a selects from the table", details[preflight.CopySwapCauseDependentViews])
 	assert.Equal(t, "1 publication other than the engine's own publishes the table: "+publication+" for partition "+s+".ev_a",
@@ -562,6 +562,152 @@ func TestCheckCopySwapShapeNamesWhatIsOnTheTreesPartitions(t *testing.T) {
 	require.ErrorAs(t, err, &shapeErr)
 	require.Len(t, shapeErr.Causes, 1)
 	assert.Equal(t, "2 foreign keys reference the table: ev_r_fkey on "+s+".ev, leaf_fk on "+s+".ev_b1", shapeErr.Causes[0].Detail)
+}
+
+// shapeCauses requires a shape refusal and returns each of its causes by
+// cause.
+func shapeCauses(t *testing.T, err error) map[preflight.CopySwapRefusalCause]preflight.CopySwapShapeCause {
+	t.Helper()
+	var shapeErr *preflight.UnsupportedCopySwapShapeError
+	require.ErrorAs(t, err, &shapeErr)
+	causes := map[preflight.CopySwapRefusalCause]preflight.CopySwapShapeCause{}
+	for _, c := range shapeErr.Causes {
+		causes[c.Cause] = c
+	}
+	return causes
+}
+
+// A tree's own foreign keys are named once, as keys that leave it. A
+// self-referencing key on the root is one key, though PostgreSQL clones it
+// onto the referencing side once for each partition it can point at, and a
+// key from a leaf to its own root is named as the leaf's, not again as a
+// key referencing the table.
+func TestCheckCopySwapShapeNamesATreesOwnForeignKeysOnce(t *testing.T) {
+	f := newCopySwapShapeFixture(t)
+	f.exec(t, `
+		CREATE TABLE %s.ev (
+			id bigint PRIMARY KEY,
+			parent_id bigint REFERENCES %[1]s.ev (id)
+		) PARTITION BY RANGE (id)`)
+	f.exec(t, `CREATE TABLE %s.ev_a PARTITION OF %[1]s.ev FOR VALUES FROM (0) TO (100)`)
+	f.exec(t, `CREATE TABLE %s.ev_b PARTITION OF %[1]s.ev FOR VALUES FROM (100) TO (200)`)
+	f.exec(t, `CREATE TABLE %s.ev_c PARTITION OF %[1]s.ev FOR VALUES FROM (200) TO (300)`)
+	f.exec(t, `
+		CREATE TABLE %s.up (
+			id bigint PRIMARY KEY,
+			up bigint
+		) PARTITION BY RANGE (id)`)
+	f.exec(t, `CREATE TABLE %s.up_a PARTITION OF %[1]s.up FOR VALUES FROM (0) TO (100)`)
+	f.exec(t, `ALTER TABLE %s.up_a ADD CONSTRAINT leaf_to_root FOREIGN KEY (up) REFERENCES %[1]s.up (id)`)
+	s := f.schema
+
+	_, err := f.check(t, "ev")
+	assert.Equal(t, "1 foreign key leaves it: ev_parent_id_fkey to "+s+".ev",
+		shapeCauses(t, err)[preflight.CopySwapCauseForeignKeys].Detail)
+
+	_, err = f.check(t, "up")
+	assert.Equal(t, "1 foreign key leaves it: leaf_to_root on partition "+s+".up_a to "+s+".up",
+		shapeCauses(t, err)[preflight.CopySwapCauseForeignKeys].Detail)
+}
+
+// The settings and objects a tree's leaves carry are each read from the
+// leaf and named with it: an UNLOGGED leaf, a leaf whose replica identity
+// is an index, a key from one leaf to another (named once, as one that
+// leaves the tree), a materialized view over a leaf, and a column of a
+// leaf's row type in another table.
+func TestCheckCopySwapShapeNamesTheLeafFactsOfATree(t *testing.T) {
+	f := newCopySwapShapeFixture(t)
+	f.exec(t, `
+		CREATE TABLE %s.ev (
+			id bigint PRIMARY KEY,
+			body text NOT NULL,
+			peer bigint
+		) PARTITION BY RANGE (id)`)
+	f.exec(t, `CREATE TABLE %s.ev_a PARTITION OF %[1]s.ev FOR VALUES FROM (0) TO (100)`)
+	f.exec(t, `CREATE TABLE %s.ev_b PARTITION OF %[1]s.ev FOR VALUES FROM (100) TO (200)`)
+	f.exec(t, `CREATE UNIQUE INDEX ev_b_body ON %s.ev_b (body)`)
+	f.exec(t, `ALTER TABLE %s.ev_b REPLICA IDENTITY USING INDEX ev_b_body`)
+	f.exec(t, `ALTER TABLE %s.ev_a SET UNLOGGED`)
+	f.exec(t, `ALTER TABLE %s.ev_a ADD CONSTRAINT leaf_to_leaf FOREIGN KEY (peer) REFERENCES %[1]s.ev_b (id)`)
+	f.exec(t, `CREATE MATERIALIZED VIEW %s.mv AS SELECT id FROM %[1]s.ev_a`)
+	f.exec(t, `
+		CREATE TABLE %s.holder (
+			r %[1]s.ev_a
+		)`)
+	s := f.schema
+
+	_, err := f.check(t, "ev")
+	causes := shapeCauses(t, err)
+	assert.Equal(t, "partition "+s+".ev_a is UNLOGGED; the copy-and-swap shadow must be permanent",
+		causes[preflight.CopySwapCauseUnlogged].Detail)
+	assert.Equal(t, "replica identity is index ev_b_body on partition "+s+".ev_b; DEFAULT or FULL is required",
+		causes[preflight.CopySwapCauseReplicaIdentityIndex].Detail)
+	assert.Equal(t, "1 foreign key leaves it: leaf_to_leaf on partition "+s+".ev_a to "+s+".ev_b",
+		causes[preflight.CopySwapCauseForeignKeys].Detail)
+	assert.Equal(t, "materialized view "+s+".mv over partition "+s+".ev_a selects from the table",
+		causes[preflight.CopySwapCauseDependentViews].Detail)
+	assert.Equal(t, "1 object depends on the table or its row type and would follow the retained old table: column r of table "+s+".holder via partition "+s+".ev_a",
+		causes[preflight.CopySwapCauseDependents].Detail)
+}
+
+// A partitioned partition's REPLICA IDENTITY NOTHING and FORCE ROW LEVEL
+// SECURITY are its own: PostgreSQL carries neither to the leaves under it,
+// so the tree check reads them on the middle node, as it does on the root,
+// and names that node, which is the table to run ALTER TABLE on.
+func TestCheckCopySwapShapeReadsTheSettingsOfAPartitionedPartition(t *testing.T) {
+	f := newCopySwapShapeFixture(t)
+	f.exec(t, `
+		CREATE TABLE %s.ev (
+			id bigint PRIMARY KEY
+		) PARTITION BY RANGE (id)`)
+	f.exec(t, `CREATE TABLE %s.ev_a PARTITION OF %[1]s.ev FOR VALUES FROM (0) TO (100)`)
+	f.exec(t, `
+		CREATE TABLE %s.ev_b PARTITION OF %[1]s.ev
+			FOR VALUES FROM (100) TO (200)
+			PARTITION BY RANGE (id)`)
+	f.exec(t, `CREATE TABLE %s.ev_b1 PARTITION OF %[1]s.ev_b FOR VALUES FROM (100) TO (150)`)
+	f.exec(t, `ALTER TABLE %s.ev_b REPLICA IDENTITY NOTHING`)
+	f.exec(t, `ALTER TABLE %s.ev_b FORCE ROW LEVEL SECURITY`)
+	s := f.schema
+
+	_, err := f.check(t, "ev")
+	var shapeErr *preflight.UnsupportedCopySwapShapeError
+	require.ErrorAs(t, err, &shapeErr)
+	assert.Equal(t, preflight.CopySwapCauseForceRLS, shapeErr.Cause, "the security cause is decided first")
+	causes := shapeCauses(t, err)
+	require.Len(t, causes, 3, "causes: %+v", shapeErr.Causes)
+	assert.Equal(t, "partition "+s+".ev_b has FORCE ROW LEVEL SECURITY; the owner-run copier would be subject to its policies",
+		causes[preflight.CopySwapCauseForceRLS].Detail)
+	assert.Equal(t, "the table is a partitioned parent", causes[preflight.CopySwapCausePartitioned].Detail)
+	identity := causes[preflight.CopySwapCauseReplicaIdentity]
+	assert.Equal(t, "replica identity is NOTHING on partition "+s+".ev_b; DEFAULT or FULL is required", identity.Detail,
+		"the leaf ev_b1 under it keeps DEFAULT and is not named")
+	assert.Equal(t, "run ALTER TABLE "+s+".ev_b REPLICA IDENTITY DEFAULT with a short lock_timeout: "+
+		"it changes only the catalog, under a brief ACCESS EXCLUSIVE lock", identity.NextStep)
+}
+
+// The engine's own trigger on a partition, whose function lives in the
+// engine's schema, is set aside as it is on a plain table: the tree is
+// refused as partitioned and for nothing else.
+func TestCheckCopySwapShapeSetsAsideTheEnginesOwnTriggerOnAPartition(t *testing.T) {
+	f := newCopySwapShapeFixtureInOwnDatabase(t)
+	_, err := f.pool.Exec(t.Context(), `CREATE SCHEMA `+preflight.EngineSchema)
+	require.NoError(t, err)
+	_, err = f.pool.Exec(t.Context(), `
+		CREATE FUNCTION `+preflight.EngineSchema+`.fence() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN
+			RETURN NULL;
+		END $$`)
+	require.NoError(t, err)
+	f.exec(t, `
+		CREATE TABLE %s.ev (
+			id bigint PRIMARY KEY
+		) PARTITION BY RANGE (id)`)
+	f.exec(t, `CREATE TABLE %s.ev_a PARTITION OF %[1]s.ev FOR VALUES FROM (0) TO (100)`)
+	f.exec(t, `CREATE TRIGGER engine_fence BEFORE INSERT ON %s.ev_a FOR EACH STATEMENT EXECUTE FUNCTION `+preflight.EngineSchema+`.fence()`)
+
+	_, err = f.check(t, "ev")
+	requireOnlyCopySwapCause(t, err, preflight.CopySwapCausePartitioned, "the table is a partitioned parent")
 }
 
 // A foreign key from a table to itself is one foreign key: it is named once,

@@ -21,13 +21,17 @@ type copySwapPartitionFacts struct {
 	publications   []string
 	subscriptions  []string
 	dependents     []string
-	// identityNothing names each leaf whose replica identity is NOTHING,
-	// and identityIndexes each leaf's replica identity index as "index on
-	// partition schema.leaf".
+	// identityNothing names each partition, leaf or partitioned, whose
+	// replica identity is NOTHING, and identityIndexes each leaf's replica
+	// identity index as "index on partition schema.leaf".
 	identityNothing []string
 	identityIndexes []string
-	// unlogged and forceRLS name each UNLOGGED leaf and each leaf with
-	// FORCE ROW LEVEL SECURITY: the copier reads the leaves themselves.
+	// unlogged names each UNLOGGED leaf, whose storage the copier reads,
+	// and forceRLS each partition, leaf or partitioned, with FORCE ROW
+	// LEVEL SECURITY. A partitioned partition's replica identity and
+	// forced row security are its own: PostgreSQL does not carry either
+	// to the partitions under it, so each is read where it is set, as the
+	// root's is.
 	unlogged []string
 	forceRLS []string
 }
@@ -117,7 +121,9 @@ func gatherCopySwapPartitionFacts(ctx context.Context, db rowQuerier, rootOID ui
 		                                      AND vr.oid OPERATOR(pg_catalog.=) d.objid
 		                                      AND (v.relkind OPERATOR(pg_catalog.=) 'v' OR v.relkind OPERATOR(pg_catalog.=) 'm'))) dep),
 		       (SELECT COALESCE(pg_catalog.array_agg(parts.name ORDER BY parts.name), '{}')
-		          FROM parts WHERE parts.relkind OPERATOR(pg_catalog.=) 'r' AND parts.relreplident OPERATOR(pg_catalog.=) 'n'),
+		          FROM parts
+		         WHERE (parts.relkind OPERATOR(pg_catalog.=) 'r' OR parts.relkind OPERATOR(pg_catalog.=) 'p')
+		           AND parts.relreplident OPERATOR(pg_catalog.=) 'n'),
 		       (SELECT COALESCE(pg_catalog.array_agg(pg_catalog.concat(ic.relname, ' on partition ', parts.name) ORDER BY parts.name), '{}')
 		          FROM parts
 		          JOIN pg_catalog.pg_index ix ON ix.indrelid OPERATOR(pg_catalog.=) parts.oid AND ix.indisreplident
@@ -126,7 +132,9 @@ func gatherCopySwapPartitionFacts(ctx context.Context, db rowQuerier, rootOID ui
 		       (SELECT COALESCE(pg_catalog.array_agg(parts.name ORDER BY parts.name), '{}')
 		          FROM parts WHERE parts.relkind OPERATOR(pg_catalog.=) 'r' AND parts.relpersistence OPERATOR(pg_catalog.=) 'u'),
 		       (SELECT COALESCE(pg_catalog.array_agg(parts.name ORDER BY parts.name), '{}')
-		          FROM parts WHERE parts.relkind OPERATOR(pg_catalog.=) 'r' AND parts.relforcerowsecurity)`
+		          FROM parts
+		         WHERE (parts.relkind OPERATOR(pg_catalog.=) 'r' OR parts.relkind OPERATOR(pg_catalog.=) 'p')
+		           AND parts.relforcerowsecurity)`
 	var p copySwapPartitionFacts
 	err := db.QueryRow(ctx, q, rootOID, EngineSchema).Scan(
 		&p.triggers, &p.rules, &p.foreignKeysOut, &p.foreignKeysIn, &p.dependentViews, &p.publications, &p.subscriptions, &p.dependents,
@@ -140,10 +148,12 @@ func gatherCopySwapPartitionFacts(ctx context.Context, db rowQuerier, rootOID ui
 // addPartitionFacts folds the partition facts into the root's: each object
 // on a partition joins the list of its kind after the root's own, so the
 // cause that names the root's objects names the partitions' too, each with
-// the partition it is on.
+// the partition it is on. Triggers and rules, which the root names bare,
+// and the partitions' settings are kept apart, so the cause can say which
+// is where.
 func (f *copySwapShapeFacts) addPartitionFacts(p copySwapPartitionFacts) {
-	f.triggers = append(f.triggers, p.triggers...)
-	f.rules = append(f.rules, p.rules...)
+	f.partitionTriggers = p.triggers
+	f.partitionRules = p.rules
 	f.foreignKeysOut = append(f.foreignKeysOut, p.foreignKeysOut...)
 	f.foreignKeysIn = append(f.foreignKeysIn, p.foreignKeysIn...)
 	f.dependentViews = append(f.dependentViews, p.dependentViews...)

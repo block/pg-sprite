@@ -196,8 +196,11 @@ check decides, in the order of the table below, and its `Causes` lists all of th
 its detail, naming the objects behind it, and one next step. For a partition tree's root, the
 causes also cover its partitions at every depth: an object defined on a partition itself (a
 trigger, rule, foreign key, view, publication, subscription, or dependent) is named with the
-partition it is on, and a leaf's replica identity, `UNLOGGED`, or `FORCE ROW LEVEL SECURITY` is
-judged as the root's is, naming the leaf. What PostgreSQL clones onto every partition from the
+partition it is on, and a leaf's `UNLOGGED`, and the replica identity or `FORCE ROW LEVEL
+SECURITY` of a partition at any level, leaf or partitioned, is judged as the root's is, naming
+the partition: PostgreSQL does not carry either setting from a partitioned table to its
+partitions, so the replica identity next step names an `ALTER TABLE` for each table it is on.
+What PostgreSQL clones onto every partition from the
 root, such as a row trigger or a foreign key, is named once, as the root's; so is a foreign key
 from a partitioned table, which its partitions' clones do not repeat. An
 environment refusal also carries the typed `CopySwapSetting` the operator must change
