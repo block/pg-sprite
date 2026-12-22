@@ -289,36 +289,65 @@ func proveShadowTree(ctx context.Context, tx pgx.Tx, schema, root string, rootOI
 	if err != nil {
 		return shadowTree{}, err
 	}
-	if len(shadows) != len(source) {
-		return shadowTree{}, fmt.Errorf("%w: shadow tree of %s.%s has %d partitions, the source %d", ErrInvariantViolation, schema, root, len(shadows), len(source))
-	}
-	byName := make(map[string]treePartition, len(shadows))
-	for _, s := range shadows {
-		byName[s.name] = s
-	}
 	tree := shadowTree{schema: schema, root: root, shadowRoot: shadowRoot, rootOID: rootOID, shadowRootOID: shadowRootOID}
-	for _, p := range source {
-		s, ok := byName[ShadowName(schema, p.name)]
-		switch {
-		case !ok:
-			return shadowTree{}, fmt.Errorf("%w: partition %s.%s has no shadow partition", ErrInvariantViolation, schema, p.name)
-		case s.parent != ShadowName(schema, p.parent):
-			return shadowTree{}, fmt.Errorf("%w: shadow partition %s.%s is under %s, not the shadow of %s", ErrInvariantViolation, schema, s.name, s.parent, p.parent)
-		case s.bound != p.bound:
-			return shadowTree{}, fmt.Errorf("%w: shadow partition %s.%s has bound %q, the source %q", ErrInvariantViolation, schema, s.name, s.bound, p.bound)
-		case s.partitionKey != p.partitionKey:
-			return shadowTree{}, fmt.Errorf("%w: shadow partition %s.%s has partition key %q, the source %q", ErrInvariantViolation, schema, s.name, s.partitionKey, p.partitionKey)
-		}
-		tree.partitions = append(tree.partitions, shadowTreePartition{
-			source: p.name, shadow: s.name, parent: p.parent,
-			bound: p.bound, partitionKey: p.partitionKey,
-			sourceOID: p.oid, shadowOID: s.oid,
-		})
+	if unpaired := tree.pair(source, shadows); len(unpaired) > 0 {
+		return shadowTree{}, fmt.Errorf("%w: the shadow tree of %s.%s does not pair with the source: %s", ErrInvariantViolation, schema, root, strings.Join(unpaired, "; "))
 	}
 	if err := requireTreeOwner(ctx, tx, schema, shadowRootOID, owner); err != nil {
 		return shadowTree{}, err
 	}
 	return tree, nil
+}
+
+// pair fills the tree's partitions from the source partitions and the
+// shadow partitions as read, pairing each source partition with the shadow
+// partition wearing its derived name, and describes everything that does
+// not pair: a source partition with no shadow partition, a shadow partition
+// no source partition derives, and a pair whose shadow is under another
+// parent's shadow or has another bound or partition key.
+func (t *shadowTree) pair(source, shadows []treePartition) []string {
+	byName := make(map[string]treePartition, len(shadows))
+	for _, s := range shadows {
+		byName[s.name] = s
+	}
+	var unpaired []string
+	for _, p := range source {
+		s, ok := byName[ShadowName(t.schema, p.name)]
+		if !ok {
+			unpaired = append(unpaired, fmt.Sprintf("partition %s.%s has no shadow partition", t.schema, p.name))
+			continue
+		}
+		delete(byName, s.name)
+		if mismatch := pairMismatch(t.schema, p, s); mismatch != "" {
+			unpaired = append(unpaired, mismatch)
+			continue
+		}
+		t.partitions = append(t.partitions, shadowTreePartition{
+			source: p.name, shadow: s.name, parent: p.parent,
+			bound: p.bound, partitionKey: p.partitionKey,
+			sourceOID: p.oid, shadowOID: s.oid,
+		})
+	}
+	for _, s := range shadows {
+		if _, left := byName[s.name]; left {
+			unpaired = append(unpaired, fmt.Sprintf("shadow partition %s.%s pairs no partition of the tree", t.schema, s.name))
+		}
+	}
+	return unpaired
+}
+
+// pairMismatch describes how shadow partition s fails to mirror source
+// partition p, or returns "" when it mirrors it.
+func pairMismatch(schema string, p, s treePartition) string {
+	switch {
+	case s.parent != ShadowName(schema, p.parent):
+		return fmt.Sprintf("shadow partition %s.%s of %s is under %s, not the shadow of %s", schema, s.name, p.name, s.parent, p.parent)
+	case s.bound != p.bound:
+		return fmt.Sprintf("shadow partition %s.%s has bound %q, %s has %q", schema, s.name, s.bound, p.name, p.bound)
+	case s.partitionKey != p.partitionKey:
+		return fmt.Sprintf("shadow partition %s.%s has partition key %q, %s has %q", schema, s.name, s.partitionKey, p.name, p.partitionKey)
+	}
+	return ""
 }
 
 // requireTreeOwner refuses, CauseShadowOwner, a shadow tree any relation of
