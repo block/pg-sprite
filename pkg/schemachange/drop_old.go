@@ -20,6 +20,12 @@ import (
 // identity sequences, which go with it, and nothing the live table depends
 // on. A caller that wants the old table kept for a rollback window simply
 // does not call this.
+//
+// A swapped partition tree's retained root is dropped the same way, and
+// its partitions, at every depth, go with it. The lock on the root locks
+// them too, and the drop is refused unless the partitions under it are
+// exactly the ones the swap retained, none of them with a detach pending
+// (confirmOldTree).
 func DropOldTable(ctx context.Context, pool *pgxpool.Pool, lock *dbconn.TableLockSession, swapped SwappedTable, opts Options) error {
 	if err := opts.validate(); err != nil {
 		return err
@@ -66,6 +72,9 @@ func dropOldTable(ctx context.Context, pool *pgxpool.Pool, lock *dbconn.TableLoc
 	// INV: ST-6
 	if oid != swapped.OldOID() {
 		return refuse(CauseRelationReplaced, nil, "old table %s.%s is relation %d, the swap retained %d", schema, old, oid, swapped.OldOID())
+	}
+	if err := confirmOldTree(ctx, tx, swapped); err != nil {
+		return err
 	}
 	if _, err := tx.Exec(ctx, "DROP TABLE "+pgx.Identifier{schema, old}.Sanitize()); err != nil {
 		return fmt.Errorf("drop old table %s.%s: %w", schema, old, err)
