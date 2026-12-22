@@ -1137,9 +1137,23 @@ and each `SET NOT NULL` skips its scan), its indexes built concurrently, its for
 `NOT VALID` and validated, and last a validated `CHECK` on the `DEFAULT` partition that excludes
 the bound. The `ATTACH` then changes only the catalog and
 drops both proof `CHECK`s in its own transaction; an `ATTACH` that would still scan or build is
-refused rather than run. One key shape is the exception: on a key whose column is a domain
-type, PostgreSQL does not take the proofs as implying the bound, so the `ATTACH` scans both
-tables under `ACCESS EXCLUSIVE`, stopped only by `Budget.Brief`. `migrate.Run` routes a lone
+refused rather than run. Were PostgreSQL not to take a proof as implying the bound, the `ATTACH`
+would scan that table under `ACCESS EXCLUSIVE`, stopped only by `Budget.Brief`, and still attach
+it. The report says whether it did: `AttachPartitionReport.TableScan` is `skipped` when the
+`ATTACH` read none of the new table's rows and `not-skipped` when it may have read them, and `DefaultScan`
+is the same for the `DEFAULT` partition, or `no-default-partition` when the parent has none or
+the table is attached as it. Both are empty on a run that found the table already attached and
+ran no `ATTACH`. PostgreSQL reports a skipped scan only in a `DEBUG1` notice, so the attach runs
+the `ATTACH` on a session of its own, opened as the pool opens its sessions, with
+`client_min_messages = debug1` in that transaction alone, and reads the notices there; the
+pool's own settings play no part, and the session is one connection beyond the pool's for the
+length of that transaction. The report errs toward `not-skipped`: for a partitioned table the
+server names each partition it skipped rather than the table, unqualified, so a partitioned
+table whose partitions were skipped one by one, or that shares its name with a partition below
+it, reads as scanned. The executed verdict carries the same under `attach_scans`:
+`{"table": "skipped", "default_partition": "no-default-partition"}`, both fields always present,
+absent when no `ATTACH` ran. A host that records whether an attach blocked reads it there; a
+`not-skipped` is not a failure, since the table is attached. `migrate.Run` routes a lone
 `ATTACH PARTITION ... FOR VALUES` to it without `--force`, under `Budget.Brief` for the
 `ATTACH`, `Budget.Validate` for the proofs, and `Budget.Concurrent` for the index builds, and
 its dry run plans the statement with the `online-attach` execution. Before the attach runs,
@@ -1227,6 +1241,8 @@ schema.parent FOR VALUES ...` or `... DEFAULT` to it, with no acknowledgement. W
   statement again resumes. An unqualified parent or partition name and any other clause are
   refused at the gate (`unsupported-statement`, `capability-boundary`) before a
   connection is used.
+- Its executed verdict carries `attach_scans` as the online attach's does, for the `ATTACH` of
+  the table it created, and none when a rerun found that table already attached.
 - Its dry run makes the checks the run makes before it reads the parent
   (`migrate.AdmitCreatePartition`) and plans the statement on the parent with the
   `online-create-partition` execution, whose `exec_sql` carries the statement. A parent that is not

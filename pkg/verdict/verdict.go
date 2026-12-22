@@ -777,6 +777,12 @@ type Verdict struct {
 	// same. ExecutedSQL is empty, and Detail says the same for a reader.
 	// False for every other verdict.
 	AlreadyDetached bool `json:"already_detached,omitempty"`
+	// AttachScans is set on an executed verdict for an online ATTACH
+	// PARTITION or an online CREATE TABLE ... PARTITION OF whose run ran the
+	// ATTACH, and says whether that ATTACH read the attached table's rows,
+	// and the parent's DEFAULT partition's, under ACCESS EXCLUSIVE. Absent
+	// when the run found the table already attached and ran no ATTACH.
+	AttachScans *AttachScans `json:"attach_scans,omitempty"`
 	// AlreadyNotNull is true on an executed verdict for a lone SET NOT NULL
 	// whose column was already NOT NULL on the table and every table below
 	// it, with no helper CHECK of an earlier run left, when the run read the
@@ -1070,6 +1076,20 @@ type Verification struct {
 	// held still; the swap compared each and found it equal, or it would
 	// have refused. The count only: the keys themselves are row data.
 	Carried int `json:"carried"`
+}
+
+// AttachScans is whether an online attach's ATTACH skipped its scans, in
+// executor.AttachScan's tokens. Both fields are always present.
+type AttachScans struct {
+	// Table is "skipped" when the ATTACH read none of the attached table's
+	// rows, and "not-skipped" when PostgreSQL did not report taking the
+	// table's proof CHECK as implying the bound, so it may have read its
+	// rows to check them.
+	Table string `json:"table"`
+	// DefaultPartition is the same for the parent's DEFAULT partition, or
+	// "no-default-partition" when there was none to check: the parent has
+	// none, or the attached table is that partition.
+	DefaultPartition string `json:"default_partition"`
 }
 
 // SlotLag is the reading of a live copy-and-swap run's replication slot
