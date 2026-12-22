@@ -149,6 +149,78 @@ func TestDependentsCauseAgreesInNumber(t *testing.T) {
 	assert.Equal(t, "copy-and-swap doesn't carry this dependent yet; make this change another way rather than drop it for the run", c.NextStep)
 }
 
+// treeCause decides the facts of a tree member and requires the partitioned
+// cause followed by exactly one more, which it returns.
+func treeCause(t *testing.T, f copySwapShapeFacts) CopySwapShapeCause {
+	t.Helper()
+	causes := refuseCopySwapShape(f)
+	require.Len(t, causes, 2)
+	require.Equal(t, CopySwapCausePartitioned, causes[0].Cause)
+	return causes[1]
+}
+
+// A partition named as the target names its tree's root, as the table to
+// make the change on.
+func TestPartitionTargetCauseNamesTheRoot(t *testing.T) {
+	f := supportedCopySwapShape()
+	f.isPartition = true
+	f.partitionRoot = "public.events"
+	c := treeCause(t, f)
+	assert.Equal(t, CopySwapCausePartitionTarget, c.Cause)
+	assert.Equal(t, "the table is a partition of the tree rooted at public.events", c.Detail)
+	assert.Equal(t, "copy-and-swap rebuilds a partition tree from its root; make the change on public.events, which carries it to every partition", c.NextStep)
+}
+
+// A partition named as the target is refused as one, and then for every
+// partition of its root's tree that the root would be refused for, so the
+// refusal says up front that the root its next step names is refused too.
+// The tree causes follow in decision order: foreign before other-schema.
+func TestTreeCausesAreListedInDecisionOrder(t *testing.T) {
+	f := supportedCopySwapShape()
+	f.relkind = "p"
+	f.foreignPartitions = []string{"public.events_old_us"}
+	f.otherSchemaPartitions = []string{"archive.events_old_eu"}
+	assert.Equal(t, []CopySwapRefusalCause{
+		CopySwapCausePartitioned,
+		CopySwapCausePartitionForeign,
+		CopySwapCausePartitionSchema,
+	}, causesOf(f), "the root")
+
+	f.isPartition = true
+	f.partitionRoot = "public.events"
+	assert.Equal(t, []CopySwapRefusalCause{
+		CopySwapCausePartitioned,
+		CopySwapCausePartitionTarget,
+		CopySwapCausePartitionForeign,
+		CopySwapCausePartitionSchema,
+	}, causesOf(f), "a partition of the same tree")
+}
+
+// Foreign partitions and partitions in another schema are counted in the
+// right number and named.
+func TestTreePartitionCausesAgreeInNumber(t *testing.T) {
+	f := supportedCopySwapShape()
+	f.relkind = "p"
+	f.foreignPartitions = []string{"public.events_archive"}
+	c := treeCause(t, f)
+	assert.Equal(t, CopySwapCausePartitionForeign, c.Cause)
+	assert.Equal(t, "1 partition is a foreign table: public.events_archive", c.Detail)
+	assert.Equal(t, "copy-and-swap can't copy a foreign table's rows, which live on another server, so it won't rebuild a tree that has one; make this change another way", c.NextStep)
+
+	f.foreignPartitions = []string{"public.events_a", "public.events_b"}
+	assert.Equal(t, "2 partitions are foreign tables: public.events_a, public.events_b", treeCause(t, f).Detail)
+
+	f = supportedCopySwapShape()
+	f.relkind = "p"
+	f.otherSchemaPartitions = []string{"archive.events_2025"}
+	c = treeCause(t, f)
+	assert.Equal(t, CopySwapCausePartitionSchema, c.Cause)
+	assert.Equal(t, "1 partition is in another schema than the tree's root: archive.events_2025", c.Detail)
+
+	f.otherSchemaPartitions = []string{"archive.events_2024", "archive.events_2025"}
+	assert.Equal(t, "2 partitions are in another schema than the tree's root: archive.events_2024, archive.events_2025", treeCause(t, f).Detail)
+}
+
 // No next step asks the operator to drop, disable, or detach what the
 // application relies on while the copy runs, other than to say not to.
 func TestNoNextStepSuggestsDroppingADependent(t *testing.T) {
@@ -165,9 +237,16 @@ func TestNoNextStepSuggestsDroppingADependent(t *testing.T) {
 	f.publications = []string{"analytics"}
 	f.subscriptions = []string{"sub_orders"}
 	f.dependents = []string{"function public.count_rows()"}
+	f.foreignPartitions = []string{"public.orders_archive"}
+	f.otherSchemaPartitions = []string{"archive.orders_2025"}
 	causes := refuseCopySwapShape(f)
-	require.Len(t, causes, len(CopySwapRefusalCauses())-len(environmentCauseRaisedBy)-1,
-		"every shape cause but NOTHING, which an index identity excludes")
+	require.Len(t, causes, len(CopySwapRefusalCauses())-len(environmentCauseRaisedBy)-2,
+		"every shape cause but NOTHING, which an index identity excludes, and the partition target, which a root is not")
+
+	partition := supportedCopySwapShape()
+	partition.isPartition = true
+	partition.partitionRoot = "public.orders"
+	causes = append(causes, refuseCopySwapShape(partition)...)
 	for _, c := range causes {
 		// The "rather than ..." clause names the drop only to rule it out.
 		advice, _, _ := strings.Cut(c.NextStep, "rather than")
