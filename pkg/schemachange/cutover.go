@@ -10,7 +10,6 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/block/pg-sprite/pkg/checksum"
 	"github.com/block/pg-sprite/pkg/dbconn"
 	"github.com/block/pg-sprite/pkg/progress"
 )
@@ -251,16 +250,23 @@ func sleepContext(ctx context.Context, d time.Duration) error {
 // ErrCutoverRolledBack, so a caller can tell "retry later" from "do not
 // assume" without reading the message.
 //
+// A partition tree's CutoverReady, which GateCutoverTree minted, swaps the
+// same way, with the tree's own checks: the wait outside the lock queue
+// and the lock cover every partition under both roots, the shape recheck
+// is the tree's, the re-gate re-reads the partitions (partition-tree-drift),
+// the keys each leaf's pass left are compared on that leaf pair, and after
+// the roots every partition and its indexes are renamed and confirmed (P8).
+//
 // The caller holds the per-table lock (LK-1) and passes the CutoverReady
 // the gate minted; a zero proof is refused before any connection opens.
 func Cutover(ctx context.Context, pool *pgxpool.Pool, lock *dbconn.TableLockSession, ready CutoverReady, drain DrainFunc, opts CutoverOptions) (SwappedTable, error) {
 	if err := opts.validate(); err != nil {
 		return SwappedTable{}, err
 	}
-	if err := checkCutoverProofs(ready.built, ready.verified); err != nil {
+	if err := checkReadyProofs(ready); err != nil {
 		return SwappedTable{}, err
 	}
-	if err := checkDrain(ready.verified, drain); err != nil {
+	if err := checkDrain(ready, drain); err != nil {
 		return SwappedTable{}, err
 	}
 	if err := requireTableLock(lock, ready.built.Schema(), ready.built.SourceTable()); err != nil {
@@ -280,12 +286,13 @@ func Cutover(ctx context.Context, pool *pgxpool.Pool, lock *dbconn.TableLockSess
 // source only as of the position it settled against, and the changes since
 // are applied by the drain under the swap's ACCESS EXCLUSIVE lock, after
 // which no row can change before the rename. A quiesced proof needs no
-// drain, and a drain with a quiesced proof applies nothing.
-func checkDrain(verified checksum.VerifiedShadow, drain DrainFunc) error {
+// drain, and a drain with a quiesced proof applies nothing. A tree needs a
+// drain when any of its leaves' proofs is live.
+func checkDrain(ready CutoverReady, drain DrainFunc) error {
 	// INV: CO-1
-	if verified.Live() && drain == nil {
+	if ready.live() && drain == nil {
 		return refuse(CauseCutoverUndrained, nil, "verified shadow proof for %s.%s was minted by a live pass, and no drain was supplied to apply the stream's changes since under the swap lock",
-			verified.Schema(), verified.Table())
+			ready.built.Schema(), ready.built.SourceTable())
 	}
 	return nil
 }

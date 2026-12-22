@@ -11,7 +11,6 @@ import (
 
 	"github.com/block/pg-sprite/pkg/dbconn"
 	"github.com/block/pg-sprite/pkg/executor"
-	"github.com/block/pg-sprite/pkg/preflight"
 )
 
 // swapOnce is one attempt at the swap transaction: lock, confirm the write
@@ -139,7 +138,7 @@ func swapInTx(ctx context.Context, tx pgx.Tx, lock *dbconn.TableLockSession, rea
 	// A quiesced proof is only as good as the fence that kept the source
 	// quiet; a live proof is finished by the drain instead.
 	// INV: CO-1
-	if opts.requireWriteFence && !ready.verified.Live() {
+	if opts.requireWriteFence && !ready.live() {
 		if err := confirmWriteFence(ctx, tx, built); err != nil {
 			return SwappedTable{}, err
 		}
@@ -153,17 +152,18 @@ func swapInTx(ctx context.Context, tx pgx.Tx, lock *dbconn.TableLockSession, rea
 	// from attaching to the source, so only a check under it can promise
 	// the rename strands nothing. Any check run earlier is advisory.
 	// INV: RF-2
-	if err := preflight.RecheckCopySwapShape(ctx, tx, built.target); err != nil {
+	if err := recheckSwapShape(ctx, tx, built); err != nil {
 		return SwappedTable{}, fmt.Errorf("re-check copy-and-swap shape under the swap lock: %w", err)
 	}
 	// The pairing the swap renames by is the one read under this lock, not
 	// the gate's earlier read: the checklist refuses any drift in between,
 	// so when it passes the two agree, and the lock makes this one final.
-	fresh, err := gateCutoverTx(ctx, tx, built)
+	// For a tree it re-reads the partitions too, so a partition maintenance
+	// that ran since the gate stops the swap here, under the lock (P5).
+	fresh, err := regate(ctx, tx, ready)
 	if err != nil {
 		return SwappedTable{}, err
 	}
-	fresh.verified = ready.verified
 	// The keys a live pass could not judge are compared here, where
 	// nothing can change them: after the drain, on the relations the
 	// checklist just confirmed, before any name moves.
@@ -175,11 +175,20 @@ func swapInTx(ctx context.Context, tx pgx.Tx, lock *dbconn.TableLockSession, rea
 	if err := renameForSwap(ctx, tx, fresh); err != nil {
 		return SwappedTable{}, err
 	}
+	// A tree's partitions and their indexes are renamed after the roots,
+	// so the live tree's partitions wear the names the source's wore; a
+	// plain table has none to rename (P8).
+	if err := fresh.partitions.apply(ctx, tx); err != nil {
+		return SwappedTable{}, err
+	}
 	identities, err := handOffSequences(ctx, tx, fresh)
 	if err != nil {
 		return SwappedTable{}, err
 	}
 	if err := confirmSwap(ctx, tx, fresh, identities); err != nil {
+		return SwappedTable{}, err
+	}
+	if err := fresh.partitions.confirm(ctx, tx); err != nil {
 		return SwappedTable{}, err
 	}
 	position, err := readSwapPosition(ctx, tx)
