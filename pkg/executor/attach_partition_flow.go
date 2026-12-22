@@ -95,9 +95,10 @@ type AttachPartitionOptions struct {
 	AcceptDefaultWriteWindow bool
 
 	// afterParentChecked runs, in the online create of a partition, after
-	// the refusals that depend only on the parent and before the
+	// the refusals it makes before the create and before the
 	// transaction that creates the table; nil runs nothing. Only tests set
-	// it, to change the parent between the two.
+	// it, to change the parent or the relation under the name between the
+	// two.
 	afterParentChecked func()
 }
 
@@ -461,8 +462,10 @@ func (f attachPartitionFlow) readMembership(ctx context.Context, table attachTab
 // one with inheritance children, a partitioned one whose tree
 // requireAttachTableTree refuses or that a unique
 // index or key of the parent cannot be built on (requireAttachUniqueKeys),
-// and a DEFAULT partition whose write window the caller did not accept. It
-// is the last refusal before the attach gives the table anything.
+// one the index step could not give a parent index or key
+// (requireAttachIndexesSupported), and a DEFAULT partition whose write
+// window the caller did not accept. It is the last refusal before the
+// attach gives the table anything.
 func (f attachPartitionFlow) refusePrepare(ctx context.Context, m attachMembership, table attachTable, target attachPartitionTarget) error {
 	if m.isPartition || len(m.parents) > 0 {
 		return fmt.Errorf("%w: %s is a partition or inheritance child of table %v", ErrAttachPartitionTable, table.qualified(), m.parents)
@@ -478,6 +481,12 @@ func (f attachPartitionFlow) refusePrepare(ctx context.Context, m attachMembersh
 			return err
 		}
 	} else if err := f.refuseInheritanceParent(ctx, table); err != nil {
+		return err
+	}
+	err := briefTx{pool: f.pool}.read(ctx, "read the indexes of "+table.qualified()+" and of its partitioned parent", func(ctx context.Context, q querier) error {
+		return requireAttachIndexesSupported(ctx, q, target.parentOID, table.node())
+	})
+	if err != nil {
 		return err
 	}
 	if target.hasDefault() {

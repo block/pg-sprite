@@ -164,8 +164,12 @@ type IndexRecoveryReport struct {
 // (each drop gets what the earlier ones left), and the build gets Overall
 // once more, so the recovery takes at most the lock bound plus twice the
 // budget plus the build's own bounded verdict. In caller-owned mode the
-// caller's cancellation bounds the drops and the build alike. The report's
-// Duration says what was actually spent.
+// caller's cancellation bounds the drops and the build alike. A cancel that
+// ends a drop mid-statement adds at most sessionCleanupTimeout, spent
+// stopping that drop's backend on the server and reading the entry back
+// (settleInterruptedDrop), so the recovery returns at most that long after
+// the cancel and leaves no drop running. The report's Duration says what
+// was actually spent.
 func RebuildAbandonedIndex(ctx context.Context, pool *pgxpool.Pool, sql string, b ConcurrentBudget) (IndexRecoveryReport, error) {
 	start := time.Now()
 	rep, err := recoverAbandonedIndex(ctx, pool, sql, b, recoveryPool{
@@ -183,8 +187,10 @@ func RebuildAbandonedIndex(ctx context.Context, pool *pgxpool.Pool, sql string, 
 // DropAbandonedIndex proves that the invalid index occupying the name in a
 // CREATE INDEX ... CONCURRENTLY statement is abandoned, quarantines it by
 // OID, and drops it concurrently without running the requested build. It has
-// the same admission rules, fail-closed invalid-index verdicts, and proof and
-// drop budgets as RebuildAbandonedIndex. It needs two pool connections: the
+// the same admission rules, fail-closed invalid-index verdicts, proof and
+// drop budgets, and cancel bound as RebuildAbandonedIndex: a cancel that
+// ends a drop mid-statement returns at most sessionCleanupTimeout later,
+// with that drop stopped on the server. It needs two pool connections: the
 // recovery session and a drop session. Build in the returned report is always
 // zero.
 func DropAbandonedIndex(ctx context.Context, pool *pgxpool.Pool, sql string, b ConcurrentBudget) (IndexRecoveryReport, error) {
@@ -269,6 +275,45 @@ func recoverAbandonedIndex(ctx context.Context, pool *pgxpool.Pool, sql string, 
 	return rep, err
 }
 
+// rollbackBounded rolls tx back on a context detached from ctx's
+// cancellation, so a stopped recovery still reaches the server, and capped
+// at sessionCleanupTimeout, so a rollback whose round trip stalls on a live
+// session cannot hold the recovery past its stop. A rollback that fails,
+// the cap running out included, makes pgx close the connection, and the
+// pool destroys a closed connection on release rather than reuse it in an
+// unknown transaction state. The cap bounds the client's wait only; the
+// server keeps the transaction's locks until it learns the session ended,
+// so a transaction that must not outlive its client also sets
+// idle_in_transaction_session_timeout.
+//
+// INV: LK-2 — the rollback after a stop is bounded, as the brief step
+// transactions' and the table drop's rollbacks are.
+func rollbackBounded(ctx context.Context, tx pgx.Tx) error {
+	rollbackCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), sessionCleanupTimeout)
+	defer cancel()
+	return tx.Rollback(rollbackCtx)
+}
+
+// boundAbandonmentProof bounds the abandonment proof's transaction tx,
+// regardless of the pool's defaults: how long it waits for the table lock,
+// and how long the server lets it sit idle. A bare integer is milliseconds
+// to PostgreSQL.
+func boundAbandonmentProof(ctx context.Context, tx pgx.Tx) error {
+	// INV: LK-2 — the server ends this session once it sits idle in the
+	// transaction past the rollback's cap, so a client that can no longer
+	// reach it does not leave the proof's lock held until TCP notices. The
+	// proof's statements follow one another, so only a stalled client idles
+	// that long.
+	if _, err := tx.Exec(ctx, "SET LOCAL idle_in_transaction_session_timeout = "+strconv.FormatInt(sessionCleanupTimeout.Milliseconds(), 10)); err != nil {
+		return fmt.Errorf("set abandonment proof idle bound: %w", err)
+	}
+	// INV: LK-2 — the proof lock is bounded inside its own transaction.
+	if _, err := tx.Exec(ctx, "SET LOCAL lock_timeout = "+strconv.FormatInt(recoveryLockTimeout.Milliseconds(), 10)); err != nil {
+		return fmt.Errorf("set abandonment proof lock budget: %w", err)
+	}
+	return nil
+}
+
 // quarantineAbandonedIndex proves the observed invalid index abandoned and
 // renames it to its quarantine name, in one transaction under a bounded
 // SHARE UPDATE EXCLUSIVE lock on the target table. The proof and the
@@ -297,16 +342,14 @@ func quarantineAbandonedIndex(ctx context.Context, conn *pgxpool.Conn, target in
 	defer func() {
 		// Redundant safety closer: after a successful Commit this returns
 		// the guaranteed ErrTxClosed; on a failure path a rollback error
-		// only means the connection died, and the server aborts the
-		// transaction with its session either way.
-		_ = tx.Rollback(context.WithoutCancel(ctx))
+		// means the connection died or the bounded rollback ran out, and
+		// either way the connection is closed and the server aborts the
+		// transaction with its session.
+		_ = rollbackBounded(ctx, tx)
 	}()
 
-	// INV: LK-2 — the proof lock is bounded inside its own transaction
-	// regardless of the pool's defaults. A bare integer is milliseconds to
-	// PostgreSQL.
-	if _, err := tx.Exec(ctx, "SET LOCAL lock_timeout = "+strconv.FormatInt(recoveryLockTimeout.Milliseconds(), 10)); err != nil {
-		return fmt.Errorf("set abandonment proof lock budget: %w", err)
+	if err := boundAbandonmentProof(ctx, tx); err != nil {
+		return err
 	}
 	// LOCK TABLE takes a name, not an identity: a table renamed or dropped
 	// since the inspection is no longer the table the statement names and
@@ -453,11 +496,15 @@ func dropQuarantinedIndexes(ctx context.Context, pool *pgxpool.Pool, q querier, 
 		if err != nil {
 			return dropped, skipped, err
 		}
-		d, err := dropQuarantinedIndex(ctx, pool, target, entry, remaining)
+		d, err := dropQuarantinedIndex(ctx, pool, q, target, entry, remaining)
+		if d.IndexOID != 0 {
+			// A drop that finished before its caller's cancel reached it
+			// is recorded, and the cancel still ends the sweep below.
+			dropped = append(dropped, d)
+		}
 		if err != nil {
 			return dropped, skipped, err
 		}
-		dropped = append(dropped, d)
 	}
 	return dropped, skipped, nil
 }
@@ -543,8 +590,10 @@ func listDroppableQuarantinedIndexes(ctx context.Context, q querier, target inde
 // CONCURRENTLY waits for the transactions that can still see the entry the
 // way the build does, so it runs under the same overall budget — but with a
 // per-lock bound the build cannot afford, because a drop cancelled
-// mid-wait leaves the entry exactly as it was for the next sweep.
-func dropQuarantinedIndex(ctx context.Context, pool *pgxpool.Pool, target indexTarget, entry invalidIndex, b ConcurrentBudget) (DroppedIndex, error) {
+// mid-wait leaves the entry exactly as it was for the next sweep. A drop
+// its context ends is stopped on the server before this returns, through q,
+// the recovery's own session (settleInterruptedDrop).
+func dropQuarantinedIndex(ctx context.Context, pool *pgxpool.Pool, q querier, target indexTarget, entry invalidIndex, b ConcurrentBudget) (DroppedIndex, error) {
 	name := quarantineName(entry.oid)
 	ref := pgx.Identifier{target.schema, name}
 	fail := func(cleanup error) error {
@@ -586,6 +635,7 @@ func dropQuarantinedIndex(ctx context.Context, pool *pgxpool.Pool, target indexT
 		return DroppedIndex{}, fail(ErrAbandonmentUnproven)
 	}
 
+	pid := conn.Conn().PgConn().PID()
 	start := time.Now()
 	_, dropErr := conn.Exec(ctx, "DROP INDEX CONCURRENTLY "+ref.Sanitize())
 	elapsed := time.Since(start)
@@ -596,6 +646,9 @@ func dropQuarantinedIndex(ctx context.Context, pool *pgxpool.Pool, target indexT
 		}
 		outcome := asConcurrentBudgetError(ctx, dropErr, b, elapsed, "drop quarantined index "+ref.Sanitize())
 		if isBoundedOutcome(outcome) {
+			if ctx.Err() != nil {
+				return settleInterruptedDrop(ctx, q, target, entry, pid, outcome, elapsed)
+			}
 			return DroppedIndex{}, outcome
 		}
 		return DroppedIndex{}, fail(outcome)

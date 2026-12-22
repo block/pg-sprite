@@ -102,7 +102,7 @@ A table carrying an invalid index still round-trips to zero, because `pull`
 leaves the entry out. `diff` then names the live entry in an
 `invalid-index-undeclared` advisory (`advisories[]` in `diff --json`, a
 `warning[invalid-index-undeclared]` line in the text output; see
-[plan-report.md](plan-report.md#advisory-kinds-advisorieskind-diff-source-only)),
+[plan-report.md](plan-report.md#advisory-kinds-advisorieskind)),
 so the unfinished build stays visible after the baseline is recorded. Clear an
 abandoned entry per the [invalid-index runbook](invalid-index-recovery.md), or
 wait for a build still running to finish. Declaring the index in the file

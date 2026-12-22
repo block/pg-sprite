@@ -91,7 +91,7 @@ func (f *partitionedIndexFlow) processLeaf(ctx context.Context, node partitionNo
 			return fmt.Errorf("build the index of partition %s: %w", node.qualified(), err)
 		}
 		f.changes++
-		if idx, err = f.readBuiltIndex(ctx, node, name, built.IndexOID); err != nil {
+		if idx, err = readBuiltIndex(ctx, f.tx, node, name, built.IndexOID); err != nil {
 			return err
 		}
 	}
@@ -139,7 +139,7 @@ func (f *partitionedIndexFlow) findLeafIndex(ctx context.Context, node partition
 		return relationFacts{}, false, err
 	}
 	if occupied {
-		state, err := f.judgeOccupant(occupant, node, "i")
+		state, err := judgeIndexOccupant(occupant, node, "i", f.rootKey)
 		if err != nil {
 			return relationFacts{}, false, err
 		}
@@ -166,9 +166,9 @@ func (f *partitionedIndexFlow) findLeafIndex(ctx context.Context, node partition
 // and refuses it unless it is on the partition the tree listed. The build
 // names its table, so a partition dropped and created again under the same
 // name while the build ran leaves the index on a table the walk never read.
-func (f *partitionedIndexFlow) readBuiltIndex(ctx context.Context, node partitionNode, name string, oid uint32) (relationFacts, error) {
+func readBuiltIndex(ctx context.Context, tx briefTx, node partitionNode, name string, oid uint32) (relationFacts, error) {
 	var idx relationFacts
-	err := f.tx.read(ctx, "read the index built on partition "+node.qualified(), func(ctx context.Context, q querier) error {
+	err := tx.read(ctx, "read the index built on partition "+node.qualified(), func(ctx context.Context, q querier) error {
 		var found bool
 		var err error
 		idx, found, err = relationByOID(ctx, q, oid)
@@ -277,7 +277,7 @@ func (f *partitionedIndexFlow) ensureSubPartitionIndex(ctx context.Context, node
 		// A partitioned index is invalid until its own partitions have
 		// theirs, so a valid-or-invalid one of the requested definition is a
 		// prefix to resume, never debris.
-		if _, err := f.judgeOccupant(occupant, node, "I"); err != nil {
+		if _, err := judgeIndexOccupant(occupant, node, "I", f.rootKey); err != nil {
 			return relationFacts{}, err
 		}
 		return occupant, nil
@@ -331,15 +331,16 @@ const (
 	occupantDebris
 )
 
-// judgeOccupant decides whether the relation holding a derived index name
-// is the index the build would create there. wantKind is the relkind that
-// index has: 'i' for a leaf partition's, 'I' for a sub-partitioned one's.
+// judgeIndexOccupant decides whether the relation holding a derived index
+// name is the index a build would create there, with the definition key
+// rootKey. wantKind is the relkind that index has: 'i' for a leaf
+// partition's, 'I' for a sub-partitioned one's.
 // Anything that is not that index, on that partition, with the requested
 // definition and attached to nothing, is a name the build cannot use and
 // will not take from its owner. An invalid leaf index of the right
 // definition is debris, and an invalid partitioned one is a prefix to
 // resume: it is invalid until its own partitions have theirs.
-func (f *partitionedIndexFlow) judgeOccupant(occ relationFacts, node partitionNode, wantKind string) (occupantState, error) {
+func judgeIndexOccupant(occ relationFacts, node partitionNode, wantKind, rootKey string) (occupantState, error) {
 	name := qualifiedName(occ.schema, occ.name)
 	if occ.relkind != wantKind || occ.tableOID != node.oid {
 		return 0, fmt.Errorf("%w: %s is %s, not the index %s needs",
@@ -359,7 +360,7 @@ func (f *partitionedIndexFlow) judgeOccupant(occ relationFacts, node partitionNo
 	if err != nil {
 		return 0, err
 	}
-	if key != f.rootKey {
+	if key != rootKey {
 		return 0, fmt.Errorf("%w: %s on partition %s does not have the requested definition",
 			ErrPartitionedIndexNameTaken, name, node.qualified())
 	}

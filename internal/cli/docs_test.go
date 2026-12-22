@@ -45,7 +45,8 @@ func eventsFacts() planner.Facts {
 }
 
 // alterReport rebuilds a migrate --dry-run plan report the way runDryRun
-// does: canonicalize, classify with facts, route, convert.
+// does: canonicalize, classify with facts, route, convert, and name each
+// column the statement adds, drops, retypes, or renames.
 func alterReport(t *testing.T, sql, schema, table string, facts planner.Facts) plan.Report {
 	t.Helper()
 	canonical, err := statement.Canonical(sql)
@@ -64,6 +65,9 @@ func alterReport(t *testing.T, sql, schema, table string, facts planner.Facts) p
 		require.NoError(t, err)
 		report.Statements = append(report.Statements, ps)
 	}
+	ops, err := statement.ParseOps(canonical)
+	require.NoError(t, err)
+	report.Advisories = schemadiff.AlterRowTypeAdvisories(planner.RowTypeOps(ops, facts))
 	report.Fingerprint = plan.Fingerprint(report.Statements)
 	return report
 }
@@ -77,7 +81,7 @@ func TestCLIOutputExamplesMatchPipelineOutput(t *testing.T) {
 	raw, err := os.ReadFile(cliOutputExamplesDoc)
 	require.NoError(t, err)
 	blocks := regexp.MustCompile("(?s)```console\n\\$ pg-sprite [^\n]*--json\n(.*?)```").FindAllStringSubmatch(string(raw), -1)
-	require.Len(t, blocks, 27, "the doc publishes twenty-seven captured --json outputs")
+	require.Len(t, blocks, 28, "the doc publishes twenty-eight captured --json outputs")
 
 	// A live plan proves the added column against the server; a nullable
 	// column with no default is added in place, so the plan marks it
@@ -354,6 +358,32 @@ func TestCLIOutputExamplesMatchPipelineOutput(t *testing.T) {
 		diff.Statements = append(diff.Statements, ps)
 	}
 	diff.Fingerprint = plan.Fingerprint(diff.Statements)
+	diff.Advisories = []schemadiff.Advisory{{Kind: schemadiff.AdvisoryRowTypeChange, Column: "nickname", Change: schemadiff.ColumnAdded}}
+
+	// A partitions file whose parent holds February under another bound and
+	// an undeclared March plans nothing, as PlanPartitions reports it: the
+	// parent is the report's table, and the advisories carry the bounds as
+	// the server prints them.
+	partitionsDiff := plan.NewReport(plan.SourceDiff)
+	partitionsDiff.Schema, partitionsDiff.Table, partitionsDiff.ServerVersion = "public", "events", docServerVersion
+	partitionsDiff.TableExists = &exists
+	partitionsDiff.Disposition = router.DispositionExecute
+	partitionsDiff.Advisories = []schemadiff.Advisory{
+		{
+			Kind:         schemadiff.AdvisoryPartitionBoundDiffers,
+			Partition:    "events_2026_02",
+			Bound:        "FOR VALUES FROM ('2026-02-01') TO ('2026-02-15')",
+			DesiredBound: "FOR VALUES FROM ('2026-02-01') TO ('2026-03-01')",
+		},
+		{
+			Kind:      schemadiff.AdvisoryPartitionUndeclared,
+			Partition: "events_2026_03",
+			Bound:     "FOR VALUES FROM ('2026-03-01') TO ('2026-04-01')",
+		},
+	}
+	partitionsDiff.Fingerprint = partitionsDiff.ComputeFingerprint()
+	// writeJSON prints an empty plan's statements as [], not null.
+	partitionsDiff.Statements = []plan.Statement{}
 
 	_, typeFileErr := statement.ParseDesiredFile("CREATE DOMAIN account_email AS text;\n")
 	typeFileRefused, ok := migrate.DesiredFileRefusal(typeFileErr, "")
@@ -377,7 +407,7 @@ func TestCLIOutputExamplesMatchPipelineOutput(t *testing.T) {
 
 	want := []any{metadataOnly, saferIdiom, executed, commentsRemoved, acceptedBlocking, failedSequence, dataFault, partitionedDataFault, sourceChanged, modeMismatch, cutoverHolder, rewriteRequired,
 		copyAndSwapRouted, executedViaCopyAndSwap, executedKeepingOld, backendUnavailable, partitionedBuild, partitionedBuilt, partitioned,
-		destructiveRefused, destructive, dropNote, lintReport, partitionsRefused, diff, typeFileRefused, tunedRefused}
+		destructiveRefused, destructive, dropNote, lintReport, partitionsRefused, diff, partitionsDiff, typeFileRefused, tunedRefused}
 	for i, w := range want {
 		marshaled, err := json.Marshal(w)
 		require.NoError(t, err)

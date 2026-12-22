@@ -47,6 +47,11 @@ type Request struct {
 	// schemadiff.DesiredOptions). Empty refuses every such reference with
 	// schemadiff.ErrForeignKeySchemaNotAllowed.
 	ForeignKeySchemas []string
+	// RefuseForeignKeys refuses every statement that adds a foreign key
+	// (plan.RefuseForeignKeyAdds) with reason foreign-key-refused, for a
+	// project that keeps foreign keys out of its schema. A key the live
+	// table already has is left alone. Off, foreign keys plan as usual.
+	RefuseForeignKeys bool
 	// NewEnumTypes are the enum types the same change creates in Schema
 	// before this table's statements run, so a column of a type the change
 	// also creates plans against it; see schemadiff.DesiredOptions.NewEnumTypes.
@@ -86,6 +91,15 @@ type Request struct {
 	// among them. Like NewEnumTypes, it is for a caller that plans several
 	// files of one change together.
 	NewTables []statement.DesiredSchema
+	// AssumeTablesHoldRows plans every live table as one that holds rows,
+	// without reading it. It is for a schema loaded only to be planned
+	// against, such as the scratch database of a diff between two schema
+	// directories, whose tables are empty while the database the plan
+	// describes holds rows. An added NOT NULL column that PostgreSQL would
+	// leave NULL in an existing row is then refused with
+	// not-null-without-default, as it is on a table with rows, instead of
+	// planned because the stand-in table is empty.
+	AssumeTablesHoldRows bool
 }
 
 // Plan derives the ordered, classified, and routed convergence plan for the
@@ -215,7 +229,7 @@ func Plan(ctx context.Context, pool *pgxpool.Pool, req Request) (plan.Report, er
 				return plan.Report{}, err
 			}
 		}
-		if facts.NullFilledColumns, err = nullFilledColumns(ctx, pool, req.Schema, ds.Table(), changes, facts.ColumnTypes, enumTypes); err != nil {
+		if facts.NullFilledColumns, err = nullFilledColumns(ctx, pool, req, ds.Table(), changes, facts.ColumnTypes, enumTypes); err != nil {
 			return plan.Report{}, err
 		}
 		if facts.ColumnLimitReached, facts.ColumnNumbers, err = columnLimitReached(ctx, pool, req.Schema, ds.Table(), changes, facts.ColumnTypes); err != nil {
@@ -291,6 +305,12 @@ func Plan(ctx context.Context, pool *pgxpool.Pool, req Request) (plan.Report, er
 		if err := plan.RefuseUnsupportedCreateShape(&report, refused); err != nil {
 			return plan.Report{}, err
 		}
+		// The project's rule against foreign keys is stamped after every
+		// refusal pg-sprite makes on its own, so a statement refused for
+		// both reports the boundary removing the key would not lift.
+		if req.RefuseForeignKeys {
+			plan.RefuseForeignKeyAdds(&report, ds.HasForeignKeys())
+		}
 		plan.DiscloseGreenfieldExecution(&report)
 	} else {
 		targetFacts, checkErr := preflight.LookupTargetFacts(ctx, pool, req.Schema, ds.Table())
@@ -305,6 +325,17 @@ func Plan(ctx context.Context, pool *pgxpool.Pool, req Request) (plan.Report, er
 				return plan.Report{}, err
 			}
 		}
+		if req.RefuseForeignKeys {
+			plan.RefuseForeignKeyAdds(&report, false)
+		}
+		// Once every refusal is stamped, the report names each column whose
+		// change the plan runs, after the invalid indexes, since that change
+		// breaks the application's prepared statements on the table.
+		running, err := runningChanges(changes, report.Statements)
+		if err != nil {
+			return plan.Report{}, err
+		}
+		report.Advisories = append(report.Advisories, schemadiff.RowTypeAdvisories(running)...)
 	}
 	report.ExtensionSchemas = ds.ExtensionSchemas()
 	report.Fingerprint = report.ComputeFingerprint()
@@ -383,6 +414,9 @@ func referencesUnreachableSchema(con schemadiff.Constraint, foreign []string) bo
 // RoutePartitionedParent runs. That refuses the planner's USING INDEX steps,
 // and before PostgreSQL 18 its NOT VALID step, on a partitioned table, and
 // the concurrent drop of a valid index, and leaves a routed statement alone.
+// A retype of columns plain or unique partitioned indexes read is routed to
+// the online partitioned retype on either side of it, since
+// RoutePartitionedParent refuses no column retype.
 func routePartitionedTarget(report *plan.Report, serverMajor int) error {
 	if err := plan.RouteDesiredPartitionedKeyBuilds(report); err != nil {
 		return err
@@ -391,6 +425,7 @@ func routePartitionedTarget(report *plan.Report, serverMajor int) error {
 		return err
 	}
 	plan.RouteUnfinishedPartitionedIndexDrops(report)
+	plan.RoutePartitionedRetype(report)
 	return plan.RoutePartitionedParent(report, serverMajor)
 }
 
@@ -577,12 +612,12 @@ func addColumnProofs(ctx context.Context, pool *pgxpool.Pool, schema, table stri
 // nullFilledColumns reads the columns the changes add NOT NULL, as spelled
 // or through a domain or an inline PRIMARY KEY, that the server would
 // refuse because the table holds a row the column would be
-// NULL in (preflight.AddColumnFillsNull, then preflight.TableHasRows once
+// NULL in (preflight.AddColumnFillsNull, then tableHoldsRows once
 // for all of them). columns are the table's live columns; a column an
 // earlier change drops is a new column again when a later change adds it.
 // enumTypes are the enum types the same change creates or adds labels to,
 // as it leaves them.
-func nullFilledColumns(ctx context.Context, pool *pgxpool.Pool, schema, table string, changes []schemadiff.Change, columns map[string]string, enumTypes []statement.DesiredEnumType) (map[string]bool, error) {
+func nullFilledColumns(ctx context.Context, pool *pgxpool.Pool, req Request, table string, changes []schemadiff.Change, columns map[string]string, enumTypes []statement.DesiredEnumType) (map[string]bool, error) {
 	present := maps.Clone(columns)
 	fills := map[string]bool{}
 	for _, ch := range changes {
@@ -599,7 +634,7 @@ func nullFilledColumns(ctx context.Context, pool *pgxpool.Pool, schema, table st
 		if len(candidates) == 0 {
 			continue
 		}
-		filled, err := preflight.AddColumnFillsNull(ctx, pool, schema, table, ch.SQL, candidates, enumTypes...)
+		filled, err := preflight.AddColumnFillsNull(ctx, pool, req.Schema, table, ch.SQL, candidates, enumTypes...)
 		if err != nil {
 			return nil, err
 		}
@@ -608,7 +643,7 @@ func nullFilledColumns(ctx context.Context, pool *pgxpool.Pool, schema, table st
 	if len(fills) == 0 {
 		return nil, nil
 	}
-	rows, err := preflight.TableHasRows(ctx, pool, schema, table)
+	rows, err := tableHoldsRows(ctx, pool, req, table)
 	if err != nil {
 		return nil, err
 	}
@@ -616,6 +651,16 @@ func nullFilledColumns(ctx context.Context, pool *pgxpool.Pool, schema, table st
 		return nil, nil
 	}
 	return fills, nil
+}
+
+// tableHoldsRows reports whether the plan treats table as one that holds
+// rows: every table when the request assumes they do, and otherwise a
+// table that holds at least one (preflight.TableHasRows).
+func tableHoldsRows(ctx context.Context, pool *pgxpool.Pool, req Request, table string) (bool, error) {
+	if req.AssumeTablesHoldRows {
+		return true, nil
+	}
+	return preflight.TableHasRows(ctx, pool, req.Schema, table)
 }
 
 // columnLimitReached reads the columns the changes add once the table, or a

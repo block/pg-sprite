@@ -32,7 +32,7 @@ import (
 // on the table it attaches, since the attach builds the parent's indexes on
 // the new table, which only a member of its owner may change.
 //
-// The attach's upfront refusals (onlineAttachRefusal) are refusals with
+// The attach's upfront refusals (onlineAttachRunRefusal) are refusals with
 // nothing added: each is decided before the attach gives the table
 // anything. Every other stop is a failed verdict: what the earlier steps
 // gave the table stays, and running the same statement again resumes.
@@ -80,7 +80,7 @@ func onlineAttach(ctx context.Context, pool *pgxpool.Pool, st statement.Statemen
 			logger.Debug("online attach refused", "reason", string(v.Reason), "class", string(v.Class), "elapsed", elapsed)
 			return v, nil
 		}
-		if r, refused := onlineAttachRefusal(err); refused {
+		if r, refused := onlineAttachRunRefusal(err, rep.Steps); refused {
 			v := admissionRefusalVerdict(st, err, r, false)
 			logger.Debug("online attach refused", "reason", string(v.Reason), "class", string(v.Class), "elapsed", elapsed)
 			return v, nil
@@ -219,6 +219,24 @@ func onlineAttachRefusal(err error) (verdict.Refusal, bool) {
 	default:
 		return verdict.Refusal{}, false
 	}
+}
+
+// onlineAttachRunRefusal is onlineAttachRefusal for the online attach's run,
+// given the steps it recorded, and for its dry run, which records none. It
+// also refuses a parent index or key the attach cannot give the table, such
+// as an EXCLUDE constraint or a DEFERRABLE key, when the attach refused it
+// before any step gave the table anything: a capability boundary, since the
+// route does not build these yet. The index step refuses the same again for
+// a parent index added since, after earlier steps gave the table their
+// work, and that stop stays a failed verdict.
+func onlineAttachRunRefusal(err error, steps []executor.AttachPartitionStep) (verdict.Refusal, bool) {
+	if r, ok := onlineAttachRefusal(err); ok {
+		return r, true
+	}
+	if len(steps) == 0 && executor.OutcomeCode(err) == executor.CodeAttachPartitionIndexUnsupported {
+		return verdict.CapabilityBoundary(verdict.ReasonUnsupportedStatement), true
+	}
+	return verdict.Refusal{}, false
 }
 
 // onlineAttachDetail says what a finished attach did, in one sentence.

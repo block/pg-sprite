@@ -111,9 +111,9 @@ func (f *partitionedIndexFlow) unwindUniqueDataFault(ctx context.Context, err er
 	}
 
 	leftover := pgx.Identifier{f.failedLeaf.node.schema, f.failedLeaf.name}.Sanitize()
-	if leftoverErr := f.removeFailedLeftover(ctx, fault); leftoverErr != nil {
+	if remaining, leftoverErr := f.removeFailedLeftover(ctx, fault); leftoverErr != nil {
 		unwindErrs = append(unwindErrs, leftoverErr)
-		out.Remaining = append(out.Remaining, leftover)
+		out.Remaining = append(out.Remaining, remaining)
 	} else {
 		out.Removed = append(out.Removed, leftover)
 	}
@@ -401,21 +401,36 @@ func (f *partitionedIndexFlow) presentRoots(ctx context.Context, roots []relatio
 // EXCLUSIVE lock, bounded, it is re-verified by identity, renamed to a name
 // derived from its OID, and dropped concurrently under the build's budget. A
 // leftover the build could not prove its own is left for an operator. Either
-// way the name must be free afterwards, which is read back.
-func (f *partitionedIndexFlow) removeFailedLeftover(ctx context.Context, fault *InvalidIndexError) error {
+// way the name must be free afterwards, which is read back. On a failure it
+// also returns the quoted name the index is left under: the recovery renames
+// it before the drop, so one whose drop was cut short is read back by OID
+// (settleFailedLeftover).
+func (f *partitionedIndexFlow) removeFailedLeftover(ctx context.Context, fault *InvalidIndexError) (string, error) {
 	leaf := f.failedLeaf
 	name := qualifiedName(leaf.node.schema, leaf.name)
+	ref := pgx.Identifier{leaf.node.schema, leaf.name}.Sanitize()
 	if !errors.Is(fault.Cleanup, ErrBuildLeftInvalidIndex) {
-		return fmt.Errorf("%w: the failed build's index %s on partition %s could not be proven its own: %w",
+		return ref, fmt.Errorf("%w: the failed build's index %s on partition %s could not be proven its own: %w",
 			ErrPartitionedIndexUnwindUnproven, name, leaf.node.qualified(), fault.Cleanup)
+	}
+	var leafOID uint32
+	if err := f.tx.read(ctx, "read the invalid index "+name, func(ctx context.Context, q querier) error {
+		occupant, found, err := relationByName(ctx, q, leaf.node.schema, leaf.name)
+		if found && occupant.tableOID == leaf.node.oid {
+			leafOID = occupant.oid
+		}
+		return err
+	}); err != nil {
+		return ref, err
 	}
 	if _, err := recoverAbandonedIndex(ctx, f.pool, leaf.buildSQL, f.budget, recoveryPool{
 		minConns: dropRecoveryMinConns,
 		sessions: "recovery session and drop session",
 	}, nil); err != nil {
-		return fmt.Errorf("remove the invalid index %s on partition %s: %w", name, leaf.node.qualified(), err)
+		return f.settleFailedLeftover(ctx, leafOID, ref,
+			fmt.Errorf("remove the invalid index %s on partition %s: %w", name, leaf.node.qualified(), err))
 	}
-	return f.tx.read(ctx, "read back the removal of index "+name, func(ctx context.Context, q querier) error {
+	return ref, f.tx.read(ctx, "read back the removal of index "+name, func(ctx context.Context, q querier) error {
 		occupant, found, err := relationByName(ctx, q, leaf.node.schema, leaf.name)
 		if err != nil {
 			return err
@@ -425,4 +440,57 @@ func (f *partitionedIndexFlow) removeFailedLeftover(ctx context.Context, fault *
 		}
 		return nil
 	})
+}
+
+// settleFailedLeftover says what a removal of the failed build's invalid
+// index that did not finish left. The recovery renames the index before it
+// drops it, so the index is named as it is now, with the DROP INDEX
+// CONCURRENTLY that removes it; a rerun once the rows are corrected
+// recovers it as debris. A drop the cleanup's cap ended was already stopped
+// on the server and named by the recovery (settleInterruptedDrop), so its
+// name is taken from the error. Any other failure is read back by OID: an
+// index that is gone was removed after all, and an index never read by OID
+// keeps the name it was built under, which is still its own, since the
+// recovery had not reached it.
+//
+// INV: LK-2 — either way this adds one bounded step after the cap: the
+// recovery's stop of its drop, or this read-back, detached from the ended
+// context and capped at sessionCleanupTimeout on one pooled session outside
+// any transaction. A cleanup the cap cut short in this removal therefore
+// returns at most 2 × sessionCleanupTimeout after the stop, as
+// cleanupContext states.
+func (f *partitionedIndexFlow) settleFailedLeftover(ctx context.Context, oid uint32, ref string, removeErr error) (string, error) {
+	if interrupted, ok := errors.AsType[*concurrentDropInterruptedError](removeErr); ok {
+		if interrupted.Index == ref {
+			return ref, removeErr
+		}
+		return interrupted.Index, fmt.Errorf("%w (the recovery renamed it, so %s no longer exists)", removeErr, ref)
+	}
+	if oid == 0 {
+		return ref, leftoverError(ref, ref, removeErr)
+	}
+	settle, cancel := context.WithTimeout(context.WithoutCancel(ctx), sessionCleanupTimeout)
+	defer cancel()
+	facts, found, err := relationByOID(settle, f.pool, oid)
+	if err != nil {
+		stays := ref + ", or in the same schema as " + quarantineName(oid) + " if the recovery renamed it"
+		return ref, leftoverError(stays, ref, errors.Join(removeErr, err))
+	}
+	if !found {
+		// The recovery removed it before it failed.
+		return ref, nil
+	}
+	current := pgx.Identifier{facts.schema, facts.name}.Sanitize()
+	stays := current
+	if current != ref {
+		stays = current + " (the recovery renamed it, so " + ref + " no longer exists)"
+	}
+	return current, leftoverError(stays, current, removeErr)
+}
+
+// leftoverError is why the failed build's invalid index stays, as stays
+// describes it, with the statement that removes it under drop.
+func leftoverError(stays, drop string, err error) error {
+	return fmt.Errorf("%w; the invalid index stays as %s: remove it with DROP INDEX CONCURRENTLY %s, or correct the rows and run the same statement again, which recovers it",
+		err, stays, drop)
 }
