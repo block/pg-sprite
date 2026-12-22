@@ -26,6 +26,10 @@ const (
 	// without a break, held a lock that reads or writes take on the table
 	// at every read of the wait outside the lock queue, so the lock
 	// was never requested (*LingeringHolderError); nothing was executed.
+	// A copy-and-swap run that stops with it is the exception: it keeps
+	// what it already did for a resume, and a stop in its old-table drop
+	// follows a committed swap, so the only retry is the same statement
+	// again, never a new plan.
 	CodeBudgetLockExceeded Code = "budget-lock-exceeded"
 	// CodeBudgetStatementExceeded: the statement ran past
 	// statement_timeout and was cancelled; the change does real work.
@@ -421,6 +425,21 @@ const (
 	// CodeQuarantineSchemaExists: the schema a reviewed table drop was to
 	// move the table into already exists; nothing was moved.
 	CodeQuarantineSchemaExists Code = "quarantine-schema-exists"
+	// CodeQuarantineRestoreNameTaken: a name a quarantined table needs back
+	// in its schema, its own or that of one of its indexes, owned
+	// sequences, row type, or statistics objects, is taken there; nothing
+	// was moved.
+	CodeQuarantineRestoreNameTaken Code = "quarantine-restore-name-taken"
+	// CodeQuarantineRestoreForeignKeyNotValid: a quarantined table was
+	// restored, but the validation of a foreign key it got back failed,
+	// on a row whose referenced row was deleted meanwhile or on its
+	// budget; the table stays restored and the key NOT VALID. Correct the
+	// rows, then validate the key.
+	CodeQuarantineRestoreForeignKeyNotValid Code = "quarantine-restore-foreign-key-not-valid"
+	// CodeQuarantineNotEmpty: the quarantine schema a purge drops holds an
+	// object beside the quarantined table and what goes with it; nothing
+	// was dropped.
+	CodeQuarantineNotEmpty Code = "quarantine-not-empty"
 	// CodeValidatedConstraintDrift: the constraint a planned VALIDATE
 	// CONSTRAINT validates was dropped or replaced after planning, read
 	// again under the table's lock; nothing was validated. Re-plan against
@@ -620,6 +639,9 @@ func Codes() []Code {
 		CodeDroppedTableHasParent,
 		CodeDroppedTableHasDependents,
 		CodeQuarantineSchemaExists,
+		CodeQuarantineRestoreNameTaken,
+		CodeQuarantineRestoreForeignKeyNotValid,
+		CodeQuarantineNotEmpty,
 		CodeDroppedColumnPartitionKey,
 		CodeDroppedColumnPartitionDependent,
 		CodeValidatedConstraintDrift,
@@ -714,6 +736,9 @@ func (c Code) Permanent() bool {
 		CodeDroppedTableHasParent,
 		CodeDroppedTableHasDependents,
 		CodeQuarantineSchemaExists,
+		CodeQuarantineRestoreNameTaken,
+		CodeQuarantineRestoreForeignKeyNotValid,
+		CodeQuarantineNotEmpty,
 		CodeDroppedColumnPartitionKey,
 		CodeDroppedColumnPartitionDependent,
 		CodeValidatedConstraintDrift,
@@ -759,6 +784,12 @@ func OutcomeCode(err error) Code {
 			return CodeDataFault
 		}
 		return OutcomeCode(stepErr.Err)
+	}
+	// A restored table's foreign key left NOT VALID carries the row fault
+	// or budget that stopped its validation; the code names the state the
+	// restore left, a table back in place with a key to validate.
+	if _, ok := errors.AsType[*RestoredForeignKeyNotValidatedError](err); ok {
+		return CodeQuarantineRestoreForeignKeyNotValid
 	}
 	// A partitioned build stopped by its caller or from outside carries the
 	// interrupted step's error, often a leaf's *InvalidIndexError that a
@@ -982,6 +1013,10 @@ func sentinelCode(err error) Code {
 		return CodeDroppedTableHasDependents
 	case errors.Is(err, ErrQuarantineSchemaExists):
 		return CodeQuarantineSchemaExists
+	case errors.Is(err, ErrRestoreNameTaken):
+		return CodeQuarantineRestoreNameTaken
+	case errors.Is(err, ErrQuarantineNotEmpty):
+		return CodeQuarantineNotEmpty
 	case errors.Is(err, ErrDroppedColumnPartitionKey):
 		return CodeDroppedColumnPartitionKey
 	case errors.Is(err, ErrDroppedColumnPartitionDependent):
