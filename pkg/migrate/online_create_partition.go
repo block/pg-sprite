@@ -235,7 +235,7 @@ func runOnlineCreatePartition(ctx context.Context, pool *pgxpool.Pool, st statem
 }
 
 // AdmitCreatePartitionCatalog is the dry run's reading of the online
-// create's refusals that depend only on the parent, for the request
+// create's refusals before it creates the table, for the request
 // [AdmitCreatePartition] admitted, whose ATTACH is attach, read from the
 // live catalog without the run's lock (executor.AdmitCreatePartitionParent):
 // a DEFAULT partition whose write window opts do not accept ends in the

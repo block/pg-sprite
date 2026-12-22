@@ -542,9 +542,12 @@ const (
 	// plain table but that here rebuilds every partition's attached index
 	// under ACCESS EXCLUSIVE on the whole tree, so it routes to
 	// copy-and-swap, which the run has not opened and which does not take
-	// a partitioned parent either; nothing was executed. Opening the route
-	// does not run it: dropping the index in a run of its own, retyping the
-	// column, and recreating the index does.
+	// a partitioned parent either, and the online partitioned retype
+	// cannot take it: an index backs a constraint or is of an unknown kind,
+	// the statement carries other subcommands, the run resumes or is
+	// forced, or a leaf index has a shape the retype cannot copy; nothing
+	// was executed. The online retype runs the same statement once its
+	// indexes are plain or unique.
 	CausePartitionedIndexRebuild Cause = "partitioned-index-rebuild"
 	// CauseDefaultWriteWindow: under ReasonUnsupportedStatement, an online
 	// ATTACH PARTITION on a parent with a DEFAULT partition, which the
@@ -840,6 +843,12 @@ type Verdict struct {
 	// stop left the build no ON ONLY index to report, as for a build that
 	// is not unique, which removes nothing.
 	PartitionedIndexCancel *PartitionedIndexCancel `json:"partitioned_index_cancel,omitempty"`
+	// PartitionedIndexLockLost is set on the failed invariant-violation
+	// verdict of a partitioned index build whose table lock was lost: each
+	// index it left, with its table and the statement that removes it.
+	// Detail names the same indexes for a reader. Nil for every other
+	// verdict, and when the build read the catalog back and it held nothing.
+	PartitionedIndexLockLost *PartitionedIndexLockLost `json:"partitioned_index_lock_lost,omitempty"`
 	// SaferIdiom is a native alternative to the refused statement, when one
 	// exists (e.g. CREATE INDEX CONCURRENTLY, ADD CONSTRAINT ... NOT VALID).
 	SaferIdiom string `json:"safer_idiom,omitempty"`
@@ -960,7 +969,8 @@ type Verdict struct {
 	// StatementTimeout is the explicit statement execution budget.
 	StatementTimeout string `json:"statement_timeout,omitempty"`
 	// StatisticsRefresh reports the ANALYZE a committed type change owes
-	// the planner, and on a copy-and-swap verdict the ANALYZE of the new
+	// the planner, an online partitioned retype's included, and on a
+	// copy-and-swap verdict the ANALYZE of the new
 	// table the run made before its swap; nil when a native statement
 	// retyped no column, and when a copy-and-swap run only finished a swap
 	// an earlier run made.
@@ -992,12 +1002,10 @@ type Verdict struct {
 	StandingRun *StandingRun `json:"standing_run,omitempty"`
 	// PartitionedIndexes is set on a refusal with cause
 	// partitioned-index-rebuild and names, in name order, the partitioned
-	// indexes that read the retyped column, each with its kind. The change
-	// runs without the tree-wide lock once none reads the column, so Detail
-	// names dropping them first only when every one is plain
-	// (preflight.PartitionedIndex.Droppable); a unique index, or one that
-	// backs a constraint, leaves only the locked --force run. Nil for every
-	// other verdict.
+	// indexes that read the retyped column, each with its kind. The online
+	// partitioned retype carries a plain or unique index across; Detail
+	// names the ones it cannot (a constraint index, or one of unknown kind),
+	// which leave only the locked --force run. Nil for every other verdict.
 	PartitionedIndexes []preflight.PartitionedIndex `json:"partitioned_indexes,omitempty"`
 }
 

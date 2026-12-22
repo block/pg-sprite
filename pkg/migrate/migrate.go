@@ -579,6 +579,11 @@ func dispatch(ctx context.Context, pool *pgxpool.Pool, st statement.Statement, c
 	switch rs.Disposition {
 	case router.DispositionExecute:
 		if rs.Backend == router.BackendCopyAndSwap {
+			// dispatch never runs a resume, which goes back to
+			// copy-and-swap before it.
+			if runsPartitionedRetype(rs, false, opts) {
+				return partitionedRetype(ctx, pool, st, rs, opts, step, logger)
+			}
 			if opts.Force == "" {
 				return copyAndSwap(ctx, pool, st, opts, step, logger)
 			}

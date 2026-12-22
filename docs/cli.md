@@ -980,6 +980,12 @@ summary:
   never connects to `--url`, which the run refuses, also from `PGSPRITE_URL`.
 - Source files load with `--schema` first on the search path and `public`
   after it, as an apply runs them.
+- The scratch tables hold no rows, so an add that PostgreSQL refuses only on
+  a table with rows, a `NOT NULL` column with no default, plans as
+  metadata-only. When the database the files describe holds rows, pass
+  `--assume-tables-hold-rows`, or set `PGSPRITE_ASSUME_TABLES_HOLD_ROWS=1`,
+  and the plan treats every table as one that holds rows and refuses the add
+  with `not-null-without-default`. It is off by default.
 - A source directory with no `.sql` file, or none left after `--exclude`, is
   an empty schema, so the first schema files of a project are planned as new.
 - Every source file must be a desired file: one that is not fails the run
@@ -1901,7 +1907,7 @@ and row, checksum, and catch-up counters directly; that snapshot is the
 $ pg-sprite migrate --dry-run --json --alter "ALTER TABLE orders ADD COLUMN ref text UNIQUE" > plan.json; echo $?
 2
 $ jq -c '{format_version, table, disposition}' plan.json
-{"format_version": 63,"table":"orders","disposition":"rewrite-required"}
+{"format_version": 64,"table":"orders","disposition":"rewrite-required"}
 ```
 
 The exit code answers the question a pipeline asks first, without parsing
