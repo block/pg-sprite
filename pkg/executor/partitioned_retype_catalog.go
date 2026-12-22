@@ -28,8 +28,9 @@ type retypeIndexNode struct {
 	parentOID uint32
 	tableOID  uint32
 	table     string
-	// comment is the index's comment, or empty when it has none.
-	comment string
+	// quotedComment is the index's comment as a literal the server quoted,
+	// or empty when it has none.
+	quotedComment string
 	// The properties the swap cannot carry from an index to the one that
 	// replaces it.
 	tablespace      uint32
@@ -201,7 +202,7 @@ const retypeIndexTreeSQL = `
 		)
 		SELECT c.oid, n.nspname, c.relname, c.relkind::pg_catalog.text,
 		       pg_catalog.pg_get_indexdef(c.oid), t.parent, x.indrelid, tc.relname,
-		       COALESCE(pg_catalog.obj_description(c.oid, 'pg_class'), ''),
+		       COALESCE(pg_catalog.quote_literal(pg_catalog.obj_description(c.oid, 'pg_class')), ''),
 		       c.reltablespace, COALESCE(c.reloptions, '{}'::pg_catalog.text[]),
 		       x.indisreplident, x.indisclustered,
 		       EXISTS (SELECT FROM pg_catalog.pg_constraint k WHERE k.conindid OPERATOR(pg_catalog.=) c.oid),
@@ -252,7 +253,7 @@ func readRetypeIndexTree(ctx context.Context, q querier, oid uint32) (retypeInde
 	var tree retypeIndexTree
 	var n retypeIndexNode
 	if _, err := pgx.ForEachRow(rows, []any{&n.oid, &n.schema, &n.name, &n.relkind, &n.def, &n.parentOID, &n.tableOID, &n.table,
-		&n.comment, &n.tablespace, &n.reloptions, &n.replicaIdentity, &n.clustered, &n.backsConstraint, &n.expression, &n.valid}, func() error {
+		&n.quotedComment, &n.tablespace, &n.reloptions, &n.replicaIdentity, &n.clustered, &n.backsConstraint, &n.expression, &n.valid}, func() error {
 		tree = append(tree, n)
 		return nil
 	}); err != nil {
