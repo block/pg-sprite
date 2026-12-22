@@ -216,7 +216,7 @@ func runOnlineCreatePartition(ctx context.Context, pool *pgxpool.Pool, st statem
 			logger.Debug("online create of a partition refused", "reason", string(v.Reason), "class", string(v.Class), "elapsed", elapsed)
 			return v, nil
 		}
-		if r, refused := onlineAttachRefusal(err); refused {
+		if r, refused := onlineAttachRunRefusal(err, rep.Steps); refused {
 			v := admissionRefusalVerdict(attach, err, r, false)
 			logger.Debug("online create of a partition refused", "reason", string(v.Reason), "class", string(v.Class), "elapsed", elapsed)
 			return v, nil
@@ -240,7 +240,8 @@ func runOnlineCreatePartition(ctx context.Context, pool *pgxpool.Pool, st statem
 // live catalog without the run's lock (executor.AdmitCreatePartitionParent):
 // a DEFAULT partition whose write window opts do not accept ends in the
 // run's default-write-window refusal, and a DEFAULT partition it cannot
-// prove or a bound it cannot prove in the online attach's refusal, each on
+// prove, a bound it cannot prove, or a parent index or key the attach cannot
+// give the table in the online attach's refusal, each on
 // the parent and reporting st. The window is [DefaultWriteWindowAccepted]
 // when the create opens the DEFAULT partition's write window, which only an
 // accepted window admits. Call it once the parent is known to be
@@ -252,7 +253,7 @@ func AdmitCreatePartitionCatalog(ctx context.Context, pool *pgxpool.Pool, st, at
 		v.Statement = st.SQL()
 		return v, true, NoDefaultWriteWindow, nil
 	}
-	if r, refused := onlineAttachRefusal(err); refused {
+	if r, refused := onlineAttachRunRefusal(err, nil); refused {
 		v := admissionRefusalVerdict(attach, err, r, false)
 		v.Statement = st.SQL()
 		return v, true, NoDefaultWriteWindow, nil

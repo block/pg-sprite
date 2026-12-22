@@ -286,7 +286,8 @@ It takes `ATTACH PARTITION table DEFAULT` the same way, proving instead that the
 no row of another partition's bound ([by hand](#attaching-a-table-as-the-default-partition)).
 It refuses a parent that has a `DEFAULT` partition unless the caller accepts its write window, a bound it cannot prove with a `CHECK`
 (such as an expression or collated partition key), and a parent index, key, or foreign key
-it cannot give the table (such as an `EXCLUDE` constraint or a `DEFERRABLE` key); for
+it cannot give the table (such as an `EXCLUDE` constraint or a `DEFERRABLE` key, refused
+before the table is given anything); for
 those the manual steps below remain the
 online path, where you write the proof yourself
 ([limitations](limitations.md#boundaries-at-a-glance)).
