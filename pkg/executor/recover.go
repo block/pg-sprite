@@ -269,6 +269,45 @@ func recoverAbandonedIndex(ctx context.Context, pool *pgxpool.Pool, sql string, 
 	return rep, err
 }
 
+// rollbackBounded rolls tx back on a context detached from ctx's
+// cancellation, so a stopped recovery still reaches the server, and capped
+// at sessionCleanupTimeout, so a rollback whose round trip stalls on a live
+// session cannot hold the recovery past its stop. A rollback that fails,
+// the cap running out included, makes pgx close the connection, and the
+// pool destroys a closed connection on release rather than reuse it in an
+// unknown transaction state. The cap bounds the client's wait only; the
+// server keeps the transaction's locks until it learns the session ended,
+// so a transaction that must not outlive its client also sets
+// idle_in_transaction_session_timeout.
+//
+// INV: LK-2 — the rollback after a stop is bounded, as the brief step
+// transactions' and the table drop's rollbacks are.
+func rollbackBounded(ctx context.Context, tx pgx.Tx) error {
+	rollbackCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), sessionCleanupTimeout)
+	defer cancel()
+	return tx.Rollback(rollbackCtx)
+}
+
+// boundAbandonmentProof bounds the abandonment proof's transaction tx,
+// regardless of the pool's defaults: how long it waits for the table lock,
+// and how long the server lets it sit idle. A bare integer is milliseconds
+// to PostgreSQL.
+func boundAbandonmentProof(ctx context.Context, tx pgx.Tx) error {
+	// INV: LK-2 — the server ends this session once it sits idle in the
+	// transaction past the rollback's cap, so a client that can no longer
+	// reach it does not leave the proof's lock held until TCP notices. The
+	// proof's statements follow one another, so only a stalled client idles
+	// that long.
+	if _, err := tx.Exec(ctx, "SET LOCAL idle_in_transaction_session_timeout = "+strconv.FormatInt(sessionCleanupTimeout.Milliseconds(), 10)); err != nil {
+		return fmt.Errorf("set abandonment proof idle bound: %w", err)
+	}
+	// INV: LK-2 — the proof lock is bounded inside its own transaction.
+	if _, err := tx.Exec(ctx, "SET LOCAL lock_timeout = "+strconv.FormatInt(recoveryLockTimeout.Milliseconds(), 10)); err != nil {
+		return fmt.Errorf("set abandonment proof lock budget: %w", err)
+	}
+	return nil
+}
+
 // quarantineAbandonedIndex proves the observed invalid index abandoned and
 // renames it to its quarantine name, in one transaction under a bounded
 // SHARE UPDATE EXCLUSIVE lock on the target table. The proof and the
@@ -297,16 +336,14 @@ func quarantineAbandonedIndex(ctx context.Context, conn *pgxpool.Conn, target in
 	defer func() {
 		// Redundant safety closer: after a successful Commit this returns
 		// the guaranteed ErrTxClosed; on a failure path a rollback error
-		// only means the connection died, and the server aborts the
-		// transaction with its session either way.
-		_ = tx.Rollback(context.WithoutCancel(ctx))
+		// means the connection died or the bounded rollback ran out, and
+		// either way the connection is closed and the server aborts the
+		// transaction with its session.
+		_ = rollbackBounded(ctx, tx)
 	}()
 
-	// INV: LK-2 — the proof lock is bounded inside its own transaction
-	// regardless of the pool's defaults. A bare integer is milliseconds to
-	// PostgreSQL.
-	if _, err := tx.Exec(ctx, "SET LOCAL lock_timeout = "+strconv.FormatInt(recoveryLockTimeout.Milliseconds(), 10)); err != nil {
-		return fmt.Errorf("set abandonment proof lock budget: %w", err)
+	if err := boundAbandonmentProof(ctx, tx); err != nil {
+		return err
 	}
 	// LOCK TABLE takes a name, not an identity: a table renamed or dropped
 	// since the inspection is no longer the table the statement names and
