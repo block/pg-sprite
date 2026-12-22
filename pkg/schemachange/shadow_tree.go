@@ -47,6 +47,10 @@ type treePartition struct {
 	name, parent string
 	bound        string
 	partitionKey string
+	// namespace and relkind are the partition's schema and pg_class.relkind
+	// as read: in the tree's schema and a plain or partitioned table for
+	// every tree the preflight admitted.
+	namespace, relkind string
 }
 
 // buildShadowTree creates, inside the caller's transaction, the shadow of
@@ -137,6 +141,25 @@ func shadowNames(schema string, partitions []treePartition) []string {
 // swap preflight refuses a foreign partition and one in another schema, so
 // another answer means the tree changed since, and the build fails closed.
 func readTreePartitions(ctx context.Context, tx pgx.Tx, schema string, rootOID uint32) ([]treePartition, error) {
+	partitions, err := listTreePartitions(ctx, tx, schema, rootOID)
+	if err != nil {
+		return nil, err
+	}
+	for _, p := range partitions {
+		if p.namespace != schema {
+			return nil, fmt.Errorf("%w: partition %s.%s is outside the tree's schema %s", ErrInvariantViolation, p.namespace, p.name, schema)
+		}
+		if p.relkind != "r" && p.relkind != "p" {
+			return nil, fmt.Errorf("%w: partition %s.%s has relkind %q", ErrInvariantViolation, p.namespace, p.name, p.relkind)
+		}
+	}
+	return partitions, nil
+}
+
+// listTreePartitions is readTreePartitions without its refusals: every
+// partition under rootOID as the catalog lists it, wherever it lives and
+// whatever its kind, for a reader that judges the answer itself.
+func listTreePartitions(ctx context.Context, tx pgx.Tx, schema string, rootOID uint32) ([]treePartition, error) {
 	// INV: CO-9 — every catalog name is qualified, so a planted overload in a
 	// searched schema cannot answer this read.
 	rows, err := tx.Query(ctx, `
@@ -156,15 +179,8 @@ func readTreePartitions(ctx context.Context, tx pgx.Tx, schema string, rootOID u
 	var partitions []treePartition
 	for rows.Next() {
 		var p treePartition
-		var namespace, relkind string
-		if err := rows.Scan(&p.oid, &p.name, &p.parent, &namespace, &relkind, &p.bound, &p.partitionKey); err != nil {
+		if err := rows.Scan(&p.oid, &p.name, &p.parent, &p.namespace, &p.relkind, &p.bound, &p.partitionKey); err != nil {
 			return nil, fmt.Errorf("read the partitions of %s: %w", schema, err)
-		}
-		if namespace != schema {
-			return nil, fmt.Errorf("%w: partition %s.%s is outside the tree's schema %s", ErrInvariantViolation, namespace, p.name, schema)
-		}
-		if relkind != "r" && relkind != "p" {
-			return nil, fmt.Errorf("%w: partition %s.%s has relkind %q", ErrInvariantViolation, namespace, p.name, relkind)
 		}
 		partitions = append(partitions, p)
 	}
