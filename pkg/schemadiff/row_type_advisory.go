@@ -21,37 +21,47 @@ func RowTypeAdvisories(changes []Change) []Advisory {
 }
 
 // AlterRowTypeAdvisories reports, as an [AdvisoryRowTypeChange], each
-// operation of one submitted statement that adds, drops, or retypes a
-// column, given its parsed operations, in statement order, with how the
-// column changes: the three changes RowTypeAdvisories reports for a
-// desired-state plan. A copy-and-swap retype and a statement the planner
-// runs as a safer sequence count the same, since the advisory is about the
-// change the statement makes, not how it runs. Every other operation
-// reports none. It judges each operation by its kind alone; the dry run
-// passes only the operations planner.RowTypeOps finds change the live
-// table.
+// operation of one submitted statement that adds, drops, retypes, or
+// renames a column, given its parsed operations, in statement order, with
+// how the column changes: the three changes RowTypeAdvisories reports for a
+// desired-state plan, and a rename, which a desired file cannot express and
+// which names the column by its new name and carries its old one. A
+// copy-and-swap retype and a statement the planner runs as a safer sequence
+// count the same, since the advisory is about the change the statement
+// makes, not how it runs. Every other operation reports none. It judges
+// each operation by its kind alone; the dry run passes only the operations
+// planner.RowTypeOps finds change the live table.
 func AlterRowTypeAdvisories(ops []statement.Op) []Advisory {
 	var advisories []Advisory
 	for _, op := range ops {
-		if change := opColumnChangeOf(op.Kind); change != "" {
-			advisories = append(advisories, Advisory{Kind: AdvisoryRowTypeChange, Column: op.Column, Change: change})
+		column, change := opColumnChangeOf(op)
+		if change == "" {
+			continue
 		}
+		advisory := Advisory{Kind: AdvisoryRowTypeChange, Column: column, Change: change}
+		if change == ColumnRenamed {
+			advisory.PreviousColumn = op.Column
+		}
+		advisories = append(advisories, advisory)
 	}
 	return advisories
 }
 
-// opColumnChangeOf says how an operation of kind changes its column, or ""
-// for a kind that keeps the table's row type.
-func opColumnChangeOf(kind statement.OpKind) ColumnChange {
-	switch kind {
+// opColumnChangeOf says which column op changes in the row type and how:
+// the column an add, drop, or retype names, or the new name of a renamed
+// column. The change is "" for an operation that keeps the row type.
+func opColumnChangeOf(op statement.Op) (string, ColumnChange) {
+	switch op.Kind {
 	case statement.OpAddColumn:
-		return ColumnAdded
+		return op.Column, ColumnAdded
 	case statement.OpDropColumn:
-		return ColumnDropped
+		return op.Column, ColumnDropped
 	case statement.OpAlterColumnType:
-		return ColumnRetyped
+		return op.Column, ColumnRetyped
+	case statement.OpRenameColumn:
+		return op.Name, ColumnRenamed
 	}
-	return ""
+	return "", ""
 }
 
 // columnChangeOf says how a change of kind changes its column, or "" for a

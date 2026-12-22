@@ -424,9 +424,10 @@ cannot apply here. The other acknowledgements work the same way:
 
 ### What the application sees after a column change
 
-Adding, dropping, or retyping a column changes the table's row type, and an
-application session that prepared a statement on the table before the change
-can fail after it, even when the change was instant. PostgreSQL
+Adding, dropping, retyping, or renaming a column changes the table's row
+type, and an application session that prepared a statement on the table
+before the change can fail after it, even when the change was instant.
+PostgreSQL
 [analyzes a prepared statement again](https://www.postgresql.org/docs/current/sql-prepare.html#SQL-PREPARE-NOTES)
 after a change to a table it uses, and
 [refuses to run it](https://github.com/postgres/postgres/blob/91b0627aeb4ce1af2504c63c09ab9a8b81c0f551/src/backend/utils/cache/plancache.c#L861-L868)
@@ -469,17 +470,21 @@ where it aborts the transaction, until the session prepares the statement
 again. What fails depends on what the statement returns, as observed on
 PostgreSQL 16:
 
-| Statement prepared before the change | `ADD COLUMN` | `DROP COLUMN` | `ALTER COLUMN TYPE` |
-|---|---|---|---|
-| `SELECT *`, or `INSERT ... RETURNING *` | fails, `0A000` | fails, `0A000` | fails, `0A000` |
-| Returns the changed column, by name or in an expression (`SELECT amount + 1`) | — | fails, `42703` (column does not exist) | fails, `0A000` |
-| Names the changed column anywhere else (`INSERT INTO t (id, legacy)`, `UPDATE t SET legacy = $1`, a `WHERE`) | — | fails, `42703`, even when prepared again | runs |
-| Names only other columns, or returns no rows without naming the column | runs | runs | runs |
+| Statement prepared before the change | `ADD COLUMN` | `DROP COLUMN` | `ALTER COLUMN TYPE` | `RENAME COLUMN` |
+|---|---|---|---|---|
+| `SELECT *`, or `INSERT ... RETURNING *` | fails, `0A000` | fails, `0A000` | fails, `0A000` | fails, `0A000` |
+| Returns the changed column, by name or in an expression (`SELECT amount + 1`) | — | fails, `42703` (column does not exist) | fails, `0A000` | fails, `42703` (the old name does not exist) |
+| Names the changed column anywhere else (`INSERT INTO t (id, legacy)`, `UPDATE t SET legacy = $1`, a `WHERE`) | — | fails, `42703`, even when prepared again | runs | fails, `42703`, even when prepared again |
+| Names only other columns, or returns no rows without naming the column | runs | runs | runs | runs |
 
-A dropped column is the one change preparing again does not fix: a statement
-that names the column fails with `42703` until the application stops naming
-it, so deploy code that no longer reads or writes the column before the plan
-drops it.
+A dropped column is a change preparing again does not fix: a statement that
+names the column fails with `42703` until the application stops naming it,
+so deploy code that no longer reads or writes the column before the plan
+drops it. A renamed column fails the same way under its old name, which the
+advisory carries as `previous_column`: no rolling deploy can switch every
+instance to the new name the moment the rename commits, so prefer adding the
+new column and dropping the old one as separate steps, as the rename's
+refusal says.
 
 A copy-and-swap retype behaves the same as an in-place one. The swap points
 the table's name at the new table, and a prepared statement does not stay on
@@ -510,7 +515,7 @@ The plan says so before the change runs: `migrate --alter --dry-run`, `diff`,
 and `migrate --desired --dry-run` print a `warning[row-type-change]` for each
 column the change adds, drops, or retypes, with the advice for that change, and
 the JSON report carries it in `advisories` with the column and `change`
-(`add`, `drop`, or `retype`)
+(`add`, `drop`, `retype`, or `rename`)
 ([plan-report.md](plan-report.md#advisory-kinds-advisorieskind)).
 An alter dry run warns once per operation that names the column, so a
 statement that drops and re-adds a column gets both warnings, and does not
@@ -518,6 +523,12 @@ warn about an operation that leaves the live table as it is: an
 `ADD COLUMN IF NOT EXISTS` of a column the table has, a `DROP COLUMN IF EXISTS`
 of one it lacks, or a retype to the column's own type. A desired-state
 plan does not warn about a change it refuses, since that change runs nothing.
+`migrate --alter --dry-run` also warns on a `RENAME COLUMN` (`change`
+`rename`), naming the column by its new name, though it refuses the rename
+itself (`app-breaking-rename`), since every statement that names the old
+column breaks. A desired file cannot express a rename: a column under a new
+name is a drop of the old one and an add of the new one, and the plan warns
+on both.
 The warning changes neither the plan, its fingerprint, nor the exit code. A
 run without `--dry-run` does not repeat it: its verdict reports what ran.
 
@@ -1917,7 +1928,7 @@ and row, checksum, and catch-up counters directly; that snapshot is the
 $ pg-sprite migrate --dry-run --json --alter "ALTER TABLE orders ADD COLUMN ref text UNIQUE" > plan.json; echo $?
 2
 $ jq -c '{format_version, table, disposition}' plan.json
-{"format_version": 64,"table":"orders","disposition":"rewrite-required"}
+{"format_version": 65,"table":"orders","disposition":"rewrite-required"}
 ```
 
 The exit code answers the question a pipeline asks first, without parsing

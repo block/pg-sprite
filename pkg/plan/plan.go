@@ -165,8 +165,11 @@ import (
 // partitioned-retype execution contract, which a migrate --dry-run or diff
 // plan on a partitioned table carries, with the native route and backend
 // in place of copy-and-swap, for an ALTER COLUMN TYPE the run executes as
-// the online partitioned retype, and which the fingerprint covers.
-const FormatVersion = 64
+// the online partitioned retype, and which the fingerprint covers. Version
+// 65 added the rename column change, which a migrate --dry-run plan's
+// row-type-change advisory carries for a RENAME COLUMN, naming the column
+// by its new name.
+const FormatVersion = 65
 
 // Source identifies which front door derived the plan.
 type Source string
