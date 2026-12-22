@@ -416,8 +416,11 @@ func RecheckCopySwapShape(ctx context.Context, tx pgx.Tx, target CopySwapTarget)
 // table's inheritance children, which their own causes name, so a refusal
 // that reports every cause names each object once. A partition's tree root
 // is read with pg_partition_root, and the partitions under the tree's root,
-// the table itself when it is not a partition, at every depth, with
-// pg_partition_tree, which lists no member of an inheritance tree. A
+// the table itself when it is not a partition, at every depth, by walking
+// pg_inherits through children that are partitions, so no member of an
+// inheritance tree is listed. The walk is a catalog read and takes no lock
+// on the partitions it describes, where pg_partition_tree would take
+// ACCESS SHARE on each and queue behind a sibling's ACCESS EXCLUSIVE. A
 // foreign key from the table to itself is named once, as one that leaves
 // it. Each is described the way pg_describe_object renders it. Every
 // catalog name is pg_catalog-qualified so the facts resolve to the real
@@ -439,18 +442,8 @@ func gatherCopySwapShapeFacts(ctx context.Context, db rowQuerier, schema, table 
 		                   JOIN pg_catalog.pg_namespace rn ON rn.oid OPERATOR(pg_catalog.=) r.relnamespace
 		                  WHERE c.relispartition
 		                    AND r.oid OPERATOR(pg_catalog.=) pg_catalog.pg_partition_root(c.oid::pg_catalog.regclass)), ''),
-		       (SELECT COALESCE(pg_catalog.array_agg(fp.name ORDER BY fp.name), '{}')
-		          FROM (SELECT pg_catalog.concat(pn.nspname, '.', p.relname) AS name
-		                  FROM pg_catalog.pg_partition_tree(tr.oid::pg_catalog.regclass) t
-		                  JOIN pg_catalog.pg_class p ON p.oid OPERATOR(pg_catalog.=) t.relid
-		                  JOIN pg_catalog.pg_namespace pn ON pn.oid OPERATOR(pg_catalog.=) p.relnamespace
-		                 WHERE t.level OPERATOR(pg_catalog.>) 0 AND p.relkind OPERATOR(pg_catalog.=) 'f') fp),
-		       (SELECT COALESCE(pg_catalog.array_agg(sp.name ORDER BY sp.name), '{}')
-		          FROM (SELECT pg_catalog.concat(pn.nspname, '.', p.relname) AS name
-		                  FROM pg_catalog.pg_partition_tree(tr.oid::pg_catalog.regclass) t
-		                  JOIN pg_catalog.pg_class p ON p.oid OPERATOR(pg_catalog.=) t.relid
-		                  JOIN pg_catalog.pg_namespace pn ON pn.oid OPERATOR(pg_catalog.=) p.relnamespace
-		                 WHERE t.level OPERATOR(pg_catalog.>) 0 AND p.relnamespace OPERATOR(pg_catalog.<>) tr.relnamespace) sp),
+		       tp.foreign_partitions,
+		       tp.other_schema_partitions,
 		       c.relreplident::pg_catalog.text,
 		       COALESCE((SELECT ic.relname::pg_catalog.text FROM pg_catalog.pg_index ix JOIN pg_catalog.pg_class ic ON ic.oid OPERATOR(pg_catalog.=) ix.indexrelid
 		                 WHERE ix.indrelid OPERATOR(pg_catalog.=) c.oid AND ix.indisreplident), ''),
@@ -535,6 +528,26 @@ func gatherCopySwapShapeFacts(ctx context.Context, db rowQuerier, schema, table 
 		                     WHERE r.oid OPERATOR(pg_catalog.=) CASE WHEN c.relispartition
 		                                                             THEN pg_catalog.pg_partition_root(c.oid::pg_catalog.regclass)::pg_catalog.oid
 		                                                             ELSE c.oid END) tr
+		CROSS JOIN LATERAL (
+			WITH RECURSIVE tree(relid) AS (
+				SELECT i.inhrelid
+				  FROM pg_catalog.pg_inherits i
+				  JOIN pg_catalog.pg_class child ON child.oid OPERATOR(pg_catalog.=) i.inhrelid
+				 WHERE i.inhparent OPERATOR(pg_catalog.=) tr.oid AND child.relispartition
+				UNION ALL
+				SELECT i.inhrelid
+				  FROM tree t
+				  JOIN pg_catalog.pg_inherits i ON i.inhparent OPERATOR(pg_catalog.=) t.relid
+				  JOIN pg_catalog.pg_class child ON child.oid OPERATOR(pg_catalog.=) i.inhrelid
+				 WHERE child.relispartition
+			)
+			SELECT COALESCE(pg_catalog.array_agg(pg_catalog.concat(pn.nspname, '.', p.relname) ORDER BY pg_catalog.concat(pn.nspname, '.', p.relname))
+			                  FILTER (WHERE p.relkind OPERATOR(pg_catalog.=) 'f'), '{}') AS foreign_partitions,
+			       COALESCE(pg_catalog.array_agg(pg_catalog.concat(pn.nspname, '.', p.relname) ORDER BY pg_catalog.concat(pn.nspname, '.', p.relname))
+			                  FILTER (WHERE p.relnamespace OPERATOR(pg_catalog.<>) tr.relnamespace), '{}') AS other_schema_partitions
+			  FROM tree t
+			  JOIN pg_catalog.pg_class p ON p.oid OPERATOR(pg_catalog.=) t.relid
+			  JOIN pg_catalog.pg_namespace pn ON pn.oid OPERATOR(pg_catalog.=) p.relnamespace) tp
 		WHERE c.oid OPERATOR(pg_catalog.=) pg_catalog.to_regclass(
 			CASE WHEN $1 OPERATOR(pg_catalog.=) '' THEN pg_catalog.quote_ident($2)
 			     ELSE pg_catalog.quote_ident($1) OPERATOR(pg_catalog.||) '.' OPERATOR(pg_catalog.||) pg_catalog.quote_ident($2) END)`

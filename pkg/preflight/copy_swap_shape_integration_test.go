@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strconv"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/assert"
@@ -483,6 +484,42 @@ func TestCheckCopySwapShapeNamesTheTreeCausesFromTheRoot(t *testing.T) {
 	err = preflight.CheckCopySwapPartitioning(t.Context(), f.pool, f.schema, "events")
 	require.ErrorAs(t, err, &shapeErr)
 	assert.Contains(t, shapeErr.Error(), string(preflight.CopySwapCausePartitionForeign))
+}
+
+// The tree causes are read from the catalog alone, taking no lock on the
+// partitions they describe: with another session holding ACCESS EXCLUSIVE
+// on a sibling, as a DETACH or a rewrite does, a leaf's dry-run check and
+// its full shape check still return the typed refusal at once rather than
+// queue behind that lock.
+func TestCheckCopySwapShapeReadsTheTreeWithoutLockingItsPartitions(t *testing.T) {
+	f := newCopySwapShapeFixture(t)
+	f.exec(t, `
+		CREATE TABLE %s.events (
+			id bigint NOT NULL
+		) PARTITION BY RANGE (id)`)
+	f.exec(t, `CREATE TABLE %s.events_a PARTITION OF %[1]s.events FOR VALUES FROM (0) TO (1000)`)
+	f.exec(t, `CREATE TABLE %s.events_b PARTITION OF %[1]s.events FOR VALUES FROM (1000) TO (2000)`)
+
+	holder, err := f.pool.Begin(t.Context())
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		if err := holder.Rollback(context.WithoutCancel(t.Context())); err != nil {
+			t.Logf("release the sibling's lock: %v", err)
+		}
+	})
+	_, err = holder.Exec(t.Context(), fmt.Sprintf(`LOCK TABLE %s.events_b IN ACCESS EXCLUSIVE MODE`, f.schema))
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	err = preflight.CheckCopySwapPartitioning(ctx, f.pool, f.schema, "events_a")
+	var shapeErr *preflight.UnsupportedCopySwapShapeError
+	require.ErrorAs(t, err, &shapeErr, "the dry run's check waited on the sibling's lock")
+	assert.Equal(t, preflight.CopySwapCausePartitioned, shapeErr.Cause)
+
+	_, err = f.check(t, "events_a")
+	require.ErrorAs(t, err, &shapeErr, "the shape check waited on the sibling's lock")
+	assert.Contains(t, shapeErr.Error(), string(preflight.CopySwapCausePartitionTarget))
 }
 
 // A foreign key from a table to itself is one foreign key: it is named once,
