@@ -1056,8 +1056,9 @@ type Verification struct {
 // executor.AttachScan's tokens. Both fields are always present.
 type AttachScans struct {
 	// Table is "skipped" when the ATTACH read none of the attached table's
-	// rows, and "not-skipped" when PostgreSQL did not take the table's proof
-	// CHECK as implying the bound and read its rows to check them.
+	// rows, and "not-skipped" when PostgreSQL did not report taking the
+	// table's proof CHECK as implying the bound, so it may have read its
+	// rows to check them.
 	Table string `json:"table"`
 	// DefaultPartition is the same for the parent's DEFAULT partition, or
 	// "no-default-partition" when there was none to check: the parent has

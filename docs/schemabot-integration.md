@@ -1097,14 +1097,17 @@ drops both proof `CHECK`s in its own transaction; an `ATTACH` that would still s
 refused rather than run. Were PostgreSQL not to take a proof as implying the bound, the `ATTACH`
 would scan that table under `ACCESS EXCLUSIVE`, stopped only by `Budget.Brief`, and still attach
 it. The report says whether it did: `AttachPartitionReport.TableScan` is `skipped` when the
-`ATTACH` read none of the new table's rows and `not-skipped` when it read them, and `DefaultScan`
+`ATTACH` read none of the new table's rows and `not-skipped` when it may have read them, and `DefaultScan`
 is the same for the `DEFAULT` partition, or `no-default-partition` when the parent has none or
 the table is attached as it. Both are empty on a run that found the table already attached and
 ran no `ATTACH`. PostgreSQL reports a skipped scan only in a `DEBUG1` notice, so the attach runs
 the `ATTACH` on a session of its own, opened as the pool opens its sessions, with
 `client_min_messages = debug1` in that transaction alone, and reads the notices there; the
 pool's own settings play no part, and the session is one connection beyond the pool's for the
-length of that transaction. The executed verdict carries the same under `attach_scans`:
+length of that transaction. The report errs toward `not-skipped`: for a partitioned table the
+server names each partition it skipped rather than the table, unqualified, so a partitioned
+table whose partitions were skipped one by one, or that shares its name with a partition below
+it, reads as scanned. The executed verdict carries the same under `attach_scans`:
 `{"table": "skipped", "default_partition": "no-default-partition"}`, both fields always present,
 absent when no `ATTACH` ran. A host that records whether an attach blocked reads it there; a
 `not-skipped` is not a failure, since the table is attached. `migrate.Run` routes a lone

@@ -70,6 +70,29 @@ func TestOnlineAttachVerdictCarriesTheScansOfTheAttach(t *testing.T) {
 	assert.Nil(t, attachScans(rep))
 }
 
+// The executed verdict's detail names each table the ATTACH scanned under
+// ACCESS EXCLUSIVE, and says nothing was scanned when the server skipped
+// both scans.
+func TestOnlineAttachDetailNamesTheTablesTheAttachScanned(t *testing.T) {
+	rep := executor.AttachPartitionReport{
+		Schema: "app", Table: "events_2026", Attached: true,
+		TableScan: executor.AttachScanSkipped, DefaultScan: executor.AttachScanSkipped,
+	}
+	assert.Equal(t, "in one brief transaction that scanned and built nothing", attachTransactionDetail(rep))
+
+	rep.TableScan = executor.AttachScanNotSkipped
+	assert.Equal(t, "in one brief transaction that built nothing but scanned app.events_2026 under ACCESS EXCLUSIVE, "+
+		"because PostgreSQL did not take the proof CHECK as implying the bound", attachTransactionDetail(rep))
+
+	rep.TableScan, rep.DefaultScan = executor.AttachScanSkipped, executor.AttachScanNotSkipped
+	assert.Equal(t, "in one brief transaction that built nothing but scanned the DEFAULT partition under ACCESS EXCLUSIVE, "+
+		"because PostgreSQL did not take the proof CHECK as implying the bound", attachTransactionDetail(rep))
+
+	rep.TableScan = executor.AttachScanNotSkipped
+	assert.Equal(t, "in one brief transaction that built nothing but scanned app.events_2026 and the DEFAULT partition under ACCESS EXCLUSIVE, "+
+		"because PostgreSQL did not take the proof CHECK as implying the bound", attachTransactionDetail(rep))
+}
+
 // A table lock the session cannot confirm was never taken, so the failed
 // verdict says nothing was created and that a rerun stops the same way,
 // rather than the resume detail of a stop after earlier steps committed.

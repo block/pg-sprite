@@ -3,6 +3,7 @@ package dbconn_test
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -22,6 +23,9 @@ func TestConnectPoolSessionPreparesTheSessionAsThePoolDoes(t *testing.T) {
 	cfg, err := pgxpool.ParseConfig(testutil.StartPostgres(t))
 	require.NoError(t, err)
 	cfg.ConnConfig.RuntimeParams["lock_timeout"] = "4000"
+	// A config that names no connect timeout gets the pool's own two
+	// minutes, so a dial to an unreachable server ends.
+	cfg.ConnConfig.ConnectTimeout = 0
 	var poolNotices, sessionNotices []string
 	cfg.ConnConfig.OnNotice = func(_ *pgconn.PgConn, n *pgconn.Notice) { poolNotices = append(poolNotices, n.Message) }
 	cfg.BeforeConnect = func(_ context.Context, cc *pgx.ConnConfig) error {
@@ -41,6 +45,7 @@ func TestConnectPoolSessionPreparesTheSessionAsThePoolDoes(t *testing.T) {
 	})
 	require.NoError(t, err)
 	t.Cleanup(func() { assert.NoError(t, conn.Close(context.WithoutCancel(t.Context()))) })
+	assert.Equal(t, 2*time.Minute, conn.Config().ConnectTimeout)
 
 	for setting, want := range map[string]string{
 		"lock_timeout":      "4s",

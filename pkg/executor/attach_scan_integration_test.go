@@ -95,6 +95,146 @@ func TestAttachPartitionOnlineReportsADefaultPartitionWithNothingToCheckAsSkippe
 	})
 }
 
+// A DEFAULT partition attached to a parent that is itself the only
+// partition, and the DEFAULT, of its own parent has no partition constraint
+// either: neither level bounds it, so the server checks nothing, and the
+// attach reports the table's scan skipped although the parent is a
+// partition.
+func TestAttachPartitionOnlineReportsADefaultUnderASoleDefaultParentAsSkipped(t *testing.T) {
+	withAttachProofServer(t, func(t *testing.T, newFixture func(t *testing.T) attachProofFixture) {
+		f := newFixture(t)
+		f.exec(t, `
+			CREATE TABLE %[1]s.accounts (
+				id bigint NOT NULL,
+				region bigint NOT NULL
+			) PARTITION BY LIST (region);
+			CREATE TABLE %[1]s.accounts_rest (
+				id bigint NOT NULL,
+				region bigint NOT NULL
+			) PARTITION BY LIST (id);
+			ALTER TABLE %[1]s.accounts ATTACH PARTITION %[1]s.accounts_rest DEFAULT;
+			CREATE TABLE %[1]s.accounts_rest_any (
+				id bigint NOT NULL,
+				region bigint NOT NULL
+			);
+			INSERT INTO %[1]s.accounts_rest_any VALUES (1, 1)`)
+
+		rep, err := f.attachOnlineTo(t, "accounts_rest", f.pool, `ALTER TABLE %[1]s.accounts_rest
+			ATTACH PARTITION %[1]s.accounts_rest_any DEFAULT`, attachFlowOptions, RunStep{})
+		require.NoError(t, err)
+		assert.True(t, rep.Attached)
+		assert.Equal(t, AttachScanSkipped, rep.TableScan)
+		assert.Equal(t, AttachScanNoDefaultPartition, rep.DefaultScan)
+	})
+}
+
+// A DEFAULT partition attached to a parent that is a partition bounded by
+// its own parent inherits that bound as its partition constraint, so there
+// is a constraint to check although the parent has no other partition. The
+// table's proof carries the parent's bound, which the server takes as
+// implying it: the scan is skipped because the server said so.
+func TestAttachPartitionOnlineReportsADefaultUnderABoundedParentAsSkipped(t *testing.T) {
+	withAttachProofServer(t, func(t *testing.T, newFixture func(t *testing.T) attachProofFixture) {
+		f := newFixture(t)
+		f.exec(t, `
+			CREATE TABLE %[1]s.accounts (
+				id bigint NOT NULL,
+				region bigint NOT NULL
+			) PARTITION BY LIST (region);
+			CREATE TABLE %[1]s.accounts_east PARTITION OF %[1]s.accounts
+				FOR VALUES IN (1)
+				PARTITION BY LIST (id);
+			CREATE TABLE %[1]s.accounts_west PARTITION OF %[1]s.accounts
+				FOR VALUES IN (2);
+			CREATE TABLE %[1]s.accounts_east_any (
+				id bigint NOT NULL,
+				region bigint NOT NULL
+			);
+			INSERT INTO %[1]s.accounts_east_any VALUES (1, 1)`)
+
+		rep, err := f.attachOnlineTo(t, "accounts_east", f.pool, `ALTER TABLE %[1]s.accounts_east
+			ATTACH PARTITION %[1]s.accounts_east_any DEFAULT`, attachFlowOptions, RunStep{})
+		require.NoError(t, err)
+		assert.True(t, rep.Attached)
+		assert.Equal(t, AttachScanSkipped, rep.TableScan)
+		assert.Equal(t, AttachScanNoDefaultPartition, rep.DefaultScan)
+	})
+}
+
+// The server names the partitions of a partitioned table it skipped
+// unqualified, so a partition in another schema with the table's own name
+// sends a notice that reads as the table's. The scan facts the attach reads
+// under the ATTACH's locks see that partition, and a plain table with no
+// such partition.
+func TestReadAttachScanFactsSeesAPartitionNamedAsTheTable(t *testing.T) {
+	withAttachProofServer(t, func(t *testing.T, newFixture func(t *testing.T) attachProofFixture) {
+		f := newFixture(t)
+		other := newFixture(t)
+		_, err := f.pool.Exec(t.Context(), fmt.Sprintf(`
+			CREATE TABLE %[1]s.metrics (
+				id bigint NOT NULL,
+				k bigint NOT NULL
+			) PARTITION BY LIST (k);
+			CREATE TABLE %[1]s.metrics_5 (
+				id bigint NOT NULL,
+				k bigint NOT NULL
+			) PARTITION BY LIST (id);
+			CREATE TABLE %[2]s.metrics_5 PARTITION OF %[1]s.metrics_5
+				FOR VALUES IN (1);
+			CREATE TABLE %[1]s.metrics_5_rest PARTITION OF %[1]s.metrics_5
+				DEFAULT;
+			ALTER TABLE %[1]s.metrics ATTACH PARTITION %[1]s.metrics_5 FOR VALUES IN (5);
+			CREATE TABLE %[1]s.metrics_rest PARTITION OF %[1]s.metrics DEFAULT`, f.schema, other.schema))
+		require.NoError(t, err)
+
+		target := attachPartitionTarget{
+			bound: attachProof{tableOID: f.tableOID(t, "metrics_5"), schema: f.schema, table: "metrics_5"},
+			deflt: attachProof{tableOID: f.tableOID(t, "metrics_rest"), schema: f.schema, table: "metrics_rest"},
+		}
+		facts, err := readAttachScanFacts(t.Context(), f.pool, target)
+		require.NoError(t, err)
+		assert.Equal(t, attachScanFacts{partitionConstraint: true, tableNameBelow: true}, facts)
+
+		target.bound = target.deflt
+		target.deflt = attachProof{}
+		facts, err = readAttachScanFacts(t.Context(), f.pool, target)
+		require.NoError(t, err)
+		assert.Equal(t, attachScanFacts{partitionConstraint: true}, facts, "a plain DEFAULT beside another partition is bounded and has no partition below it")
+	})
+}
+
+// A partitioned table whose partition in another schema has its own name:
+// the server's notice that it skipped the table cannot be told from that
+// partition's, so the attach reports the table's scan not skipped,
+// although the table's proof let the server skip it.
+func TestAttachPartitionOnlineReportsATableNamedAsItsPartitionAsScanned(t *testing.T) {
+	withAttachProofServer(t, func(t *testing.T, newFixture func(t *testing.T) attachProofFixture) {
+		f := newFixture(t)
+		other := newFixture(t)
+		_, err := f.pool.Exec(t.Context(), fmt.Sprintf(`
+			CREATE TABLE %[1]s.metrics (
+				id bigint NOT NULL,
+				k bigint NOT NULL
+			) PARTITION BY LIST (k);
+			CREATE TABLE %[1]s.metrics_rest PARTITION OF %[1]s.metrics DEFAULT;
+			CREATE TABLE %[1]s.metrics_5 (
+				id bigint NOT NULL,
+				k bigint NOT NULL
+			) PARTITION BY LIST (id);
+			CREATE TABLE %[2]s.metrics_5 PARTITION OF %[1]s.metrics_5
+				FOR VALUES IN (1);
+			INSERT INTO %[1]s.metrics_5 VALUES (1, 5)`, f.schema, other.schema))
+		require.NoError(t, err)
+
+		rep, err := f.attachOnlineTo(t, "metrics", f.pool, `ALTER TABLE %[1]s.metrics
+			ATTACH PARTITION %[1]s.metrics_5 FOR VALUES IN (5)`, attachFlowOptions, RunStep{})
+		require.NoError(t, err)
+		assert.True(t, rep.Attached)
+		assert.Equal(t, AttachScanNotSkipped, rep.TableScan)
+		assert.Equal(t, AttachScanSkipped, rep.DefaultScan)
+	})
+}
+
 // The online create attaches the table it created through the same step,
 // so it reports the same scans: both skipped beside the DEFAULT partition.
 func TestCreatePartitionOnlineReportsBothScansSkipped(t *testing.T) {

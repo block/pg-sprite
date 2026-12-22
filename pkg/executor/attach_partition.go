@@ -314,6 +314,7 @@ func attachPartitionOnline(ctx context.Context, pool *pgxpool.Pool, t attachPart
 		return attachPartitionResult{}, err
 	}
 	oids := map[uint32]uint32{}
+	var scanFacts attachScanFacts
 	before := func(ctx context.Context, tx pgx.Tx) error {
 		if err := lockAttachTables(ctx, tx, parent, t); err != nil {
 			return err
@@ -370,6 +371,9 @@ func attachPartitionOnline(ctx context.Context, pool *pgxpool.Pool, t attachPart
 			return fmt.Errorf("%w: ST-7: %s is not a partition of %s after the attach",
 				ErrInvariantViolation, t.bound.qualified(), qualifiedName(parent.schema, parent.name))
 		}
+		if scanFacts, err = readAttachScanFacts(ctx, tx, t); err != nil {
+			return err
+		}
 		for _, p := range t.proofs() {
 			if err := requireAttachProofState(ctx, tx, p, oids[p.tableOID], attachProofDone); err != nil {
 				return err
@@ -390,11 +394,7 @@ func attachPartitionOnline(ctx context.Context, pool *pgxpool.Pool, t attachPart
 	if err != nil {
 		return attachPartitionResult{}, fmt.Errorf("attach %s to %s: %w", t.bound.qualified(), qualifiedName(parent.schema, parent.name), err)
 	}
-	// A DEFAULT partition of a parent with no other partition, the parent
-	// not itself a partition, has no partition constraint, which the
-	// requireSamePartitions read under the ATTACH's locks held so.
-	noPartitionConstraint := attach.Bound.Default && len(rendered) == 0 && !t.parentIsPartition
-	tableScan, defaultScan := t.scans(notices, noPartitionConstraint)
+	tableScan, defaultScan := t.scans(notices, scanFacts)
 	var bound string
 	err = tx.read(ctx, "read the bound of "+t.bound.qualified(), func(ctx context.Context, q querier) error {
 		m, err := readAttachMembership(ctx, q, t.bound)
