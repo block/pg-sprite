@@ -10,7 +10,9 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/block/pg-sprite/pkg/checksum"
+	"github.com/block/pg-sprite/pkg/copier"
 	"github.com/block/pg-sprite/pkg/dbconn"
+	"github.com/block/pg-sprite/pkg/preflight"
 	"github.com/block/pg-sprite/pkg/schemadiff"
 )
 
@@ -30,6 +32,11 @@ type CutoverReady struct {
 	// to its derived name in that schema.
 	sourceStatistics []dependent
 	sequences        []OwnedSequence
+	// leaves and partitions are a partition tree's, and empty for a plain
+	// table: the verified proof of every leaf pair, which stands in for
+	// verified, and the renames of every partition and its indexes.
+	leaves     []checksum.VerifiedShadow
+	partitions treeRenames
 }
 
 // Built is the shadow proof the gate held against the catalog.
@@ -66,8 +73,13 @@ func (r CutoverReady) OwnedSequences() []OwnedSequence {
 //
 // The caller holds the per-table lock (LK-1): the gate runs under the lock
 // session's Bind context, and its transaction confirms from its own
-// connection that the lock session's backend holds the table.
+// connection that the lock session's backend holds the table. A partition
+// tree's proof is preflight.ErrCopySwapProofMismatch: GateCutoverTree
+// gates it, one verified proof per leaf.
 func GateCutover(ctx context.Context, pool *pgxpool.Pool, lock *dbconn.TableLockSession, built BuiltShadow, verified checksum.VerifiedShadow, opts Options) (CutoverReady, error) {
+	if built.target.Tree() {
+		return CutoverReady{}, fmt.Errorf("%w: %s.%s is the root of a partition tree, whose cutover GateCutoverTree gates", preflight.ErrCopySwapProofMismatch, built.Schema(), built.SourceTable())
+	}
 	if err := opts.validate(); err != nil {
 		return CutoverReady{}, err
 	}
@@ -79,17 +91,21 @@ func GateCutover(ctx context.Context, pool *pgxpool.Pool, lock *dbconn.TableLock
 	}
 	ctx, stop := lock.Bind(ctx)
 	defer stop()
-	ready, err := gateCutover(ctx, pool, lock, built, verified, opts)
+	ready, err := gateCutover(ctx, pool, lock, built, opts, func(tx pgx.Tx) (CutoverReady, error) {
+		ready, err := gateCutoverTx(ctx, tx, built)
+		ready.verified = verified
+		return ready, err
+	})
 	if err != nil {
 		return CutoverReady{}, lockLossCause(lock, err)
 	}
 	return ready, nil
 }
 
-// gateCutover runs the checklist in a read-only REPEATABLE READ transaction:
+// gateCutover runs checklist in a read-only REPEATABLE READ transaction:
 // every catalog read sees one snapshot, so the pairing and the names the
 // proof carries describe the same instant as the fingerprints it checked.
-func gateCutover(ctx context.Context, pool *pgxpool.Pool, lock *dbconn.TableLockSession, built BuiltShadow, verified checksum.VerifiedShadow, opts Options) (CutoverReady, error) {
+func gateCutover(ctx context.Context, pool *pgxpool.Pool, lock *dbconn.TableLockSession, built BuiltShadow, opts Options, checklist func(pgx.Tx) (CutoverReady, error)) (CutoverReady, error) {
 	tx, err := pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
 	if err != nil {
 		return CutoverReady{}, fmt.Errorf("begin cutover gate: %w", err)
@@ -106,7 +122,7 @@ func gateCutover(ctx context.Context, pool *pgxpool.Pool, lock *dbconn.TableLock
 	if err := confirmTableLock(ctx, tx, lock); err != nil {
 		return CutoverReady{}, err
 	}
-	ready, err := gateCutoverTx(ctx, tx, built, verified)
+	ready, err := checklist(tx)
 	if err != nil {
 		return CutoverReady{}, err
 	}
@@ -119,8 +135,10 @@ func gateCutover(ctx context.Context, pool *pgxpool.Pool, lock *dbconn.TableLock
 // gateCutoverTx is the checklist proper, run inside a transaction the caller
 // has bounded and whose lock it has confirmed: the standalone gate runs it
 // in its own read-only transaction, and the cutover runs it again inside
-// the swap transaction so the proof it acts on is as fresh as the lock.
-func gateCutoverTx(ctx context.Context, tx pgx.Tx, built BuiltShadow, verified checksum.VerifiedShadow) (CutoverReady, error) {
+// the swap transaction so the proof it acts on is as fresh as the lock. It
+// reads the roots' catalog alone, and the caller adds the data proof it
+// already checked to what it returns.
+func gateCutoverTx(ctx context.Context, tx pgx.Tx, built BuiltShadow) (CutoverReady, error) {
 	schema, source, shadow := built.Schema(), built.SourceTable(), built.ShadowTable()
 	if err := confirmRelations(ctx, tx, built); err != nil {
 		return CutoverReady{}, err
@@ -171,7 +189,6 @@ func gateCutoverTx(ctx context.Context, tx pgx.Tx, built BuiltShadow, verified c
 	}
 	return CutoverReady{
 		built:            built,
-		verified:         verified,
 		indexes:          indexes,
 		statistics:       statistics,
 		sourceStatistics: sourceStatistics,
@@ -194,16 +211,26 @@ func checkCutoverProofs(built BuiltShadow, verified checksum.VerifiedShadow) err
 	if built.ShadowTable() == "" {
 		return refuse(CauseCutoverUnverified, nil, "built shadow proof is empty")
 	}
+	return checkVerifiedPair(built, verified)
+}
+
+// checkVerifiedPair refuses a verified proof that is empty, names other
+// relations than the pair by name or by OID, stops short of the whole key
+// space, or leaves more keys for the swap than a pass may leave: the checks
+// checkCutoverProofs makes of a plain table's proof, and the tree gate of
+// each leaf's.
+func checkVerifiedPair(pair copier.Shadow, verified checksum.VerifiedShadow) error {
+	// INV: CO-1
 	if verified.Table() == "" {
 		return refuse(CauseCutoverUnverified, nil, "verified shadow proof is empty")
 	}
-	if verified.Schema() != built.Schema() || verified.Table() != built.SourceTable() || verified.Shadow() != built.ShadowTable() {
+	if verified.Schema() != pair.Schema() || verified.Table() != pair.SourceTable() || verified.Shadow() != pair.ShadowTable() {
 		return refuse(CauseCutoverUnverified, nil, "verified shadow proof is for %s.%s into %s, built shadow is %s.%s into %s",
-			verified.Schema(), verified.Table(), verified.Shadow(), built.Schema(), built.SourceTable(), built.ShadowTable())
+			verified.Schema(), verified.Table(), verified.Shadow(), pair.Schema(), pair.SourceTable(), pair.ShadowTable())
 	}
-	if verified.SourceOID() != built.SourceOID() || verified.ShadowOID() != built.ShadowOID() {
+	if verified.SourceOID() != pair.SourceOID() || verified.ShadowOID() != pair.ShadowOID() {
 		return refuse(CauseCutoverUnverified, nil, "verified shadow proof compared relations %d and %d, built shadow is relations %d and %d",
-			verified.SourceOID(), verified.ShadowOID(), built.SourceOID(), built.ShadowOID())
+			verified.SourceOID(), verified.ShadowOID(), pair.SourceOID(), pair.ShadowOID())
 	}
 	if !verified.Watermark().Complete() {
 		return refuse(CauseCutoverUnverified, nil, "verified shadow proof covers the key space only through %d", verified.Watermark().Value())
