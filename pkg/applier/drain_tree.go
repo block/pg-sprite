@@ -12,8 +12,7 @@ import (
 // zero Position, so every key in it is uncut; a leaf it has finished has a
 // complete cut and nothing in flight, so every key in it is landed; the leaf
 // being copied is judged by key, as a plain table is. Every leaf's Position
-// is read together, after the drain's snapshot, as Drain requires of one
-// table's.
+// is read after the drain's snapshot, as Drain requires of one table's.
 type LeafPositions map[string]copier.Position
 
 // DrainTree is Drain for a partition tree's buffer: each entry is judged
