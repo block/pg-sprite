@@ -17,8 +17,9 @@ import (
 // ErrDroppedTableHasParent means a reviewed table drop names a partition or
 // an inheritance child, read under the table's lock. Its rows are also
 // rows of the table above it, so dropping it changes what that table holds,
-// which the plan did not review. Nothing was dropped. The outcome is
-// permanent.
+// which the plan did not review. Nothing was dropped. ExecutePurgeQuarantine
+// refuses with it a quarantined table attached to another table since the
+// quarantine. The outcome is permanent.
 var ErrDroppedTableHasParent = errors.New("the table the plan drops is a partition or an inheritance child")
 
 // ErrDroppedTableHasDependents means PostgreSQL refused the reviewed table
@@ -165,10 +166,26 @@ func executeDropTable(ctx context.Context, pool *pgxpool.Pool, schema, table, de
 // dropTableAttempt is one bounded attempt of ExecuteDropTable, or of
 // ExecuteQuarantineTable, ending with remove.
 func dropTableAttempt(ctx context.Context, pool *pgxpool.Pool, schema, table, definition string, b Budget, remove removeTable) error {
+	return exclusiveTableAttempt(ctx, pool, schema, table, b, remove.outcome, func(ctx context.Context, tx pgx.Tx, target string) error {
+		if err := refuseDroppedTableDrift(ctx, tx, schema, table, definition, target, b, remove.outcome); err != nil {
+			return err
+		}
+		return remove.run(ctx, tx, target, b)
+	})
+}
+
+// exclusiveTableAttempt is one bounded transaction on the table
+// schema.table: under the budget b it takes the table's ACCESS EXCLUSIVE
+// lock, runs body under it, and commits. body receives the table's
+// sanitized qualified name. outcome is what body does to the table, which
+// every refusal before body names as not done. The table drop, the
+// quarantine, the restore of a quarantined table, and the purge of a
+// quarantine each run one.
+func exclusiveTableAttempt(ctx context.Context, pool *pgxpool.Pool, schema, table string, b Budget, outcome removal, body func(ctx context.Context, tx pgx.Tx, target string) error) error {
 	target := pgx.Identifier{schema, table}.Sanitize()
 	tx, err := pool.Begin(ctx)
 	if err != nil {
-		return fmt.Errorf("begin drop of %s: %w", target, err)
+		return fmt.Errorf("begin the transaction on %s: %w", target, err)
 	}
 	defer func() {
 		// Redundant safety closer: after a successful Commit this returns
@@ -180,12 +197,12 @@ func dropTableAttempt(ctx context.Context, pool *pgxpool.Pool, schema, table, de
 		defer cancel()
 		_ = tx.Rollback(rollbackCtx)
 	}()
-	// INV: LK-2 — the lock wait, the check, and the drop all run under the
+	// INV: LK-2 — the lock wait, the checks, and body all run under the
 	// caller's transaction-local budgets.
 	setBudgets := "SET LOCAL lock_timeout = " + strconv.FormatInt(b.LockTimeout.Milliseconds(), 10) +
 		"; SET LOCAL statement_timeout = " + strconv.FormatInt(b.StatementTimeout.Milliseconds(), 10)
 	if _, err := tx.Exec(ctx, setBudgets); err != nil {
-		return fmt.Errorf("set the budgets of the drop of %s: %w", target, err)
+		return fmt.Errorf("set the budgets of the transaction on %s: %w", target, err)
 	}
 	// INV: LK-2 — a commit that would wait for a missing synchronous
 	// standby is refused before the lock: no server timeout ends the commit's
@@ -194,27 +211,24 @@ func dropTableAttempt(ctx context.Context, pool *pgxpool.Pool, schema, table, de
 	if err := RefuseCommitWaitingOnMissingStandby(ctx, tx); err != nil {
 		return err
 	}
-	if err := refuseNonTableBeforeLock(ctx, tx, schema, table, target, b, remove.outcome); err != nil {
+	if err := refuseNonTableBeforeLock(ctx, tx, schema, table, target, b, outcome); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(ctx, "LOCK TABLE ONLY "+target+" IN ACCESS EXCLUSIVE MODE"); err != nil {
 		if pgErr, ok := errors.AsType[*pgconn.PgError](err); ok && pgErr.Code == sqlstateWrongObjectType {
 			// The name now stands for a relation LOCK TABLE refuses, such
 			// as a sequence or a materialized view: not the reviewed table.
-			return fmt.Errorf("%w: %s is no longer a table; %s; re-plan: %w", ErrDroppedObjectDrift, target, remove.outcome.nothing(), err)
+			return fmt.Errorf("%w: %s is no longer a table; %s; re-plan: %w", ErrDroppedObjectDrift, target, outcome.nothing(), err)
 		}
-		return dropTableError(err, b, remove.outcome, "lock "+target+" to check it before removing it")
+		return dropTableError(err, b, outcome, "lock "+target+" to check it before changing it")
 	}
-	if err := refuseDroppedTableDrift(ctx, tx, schema, table, definition, target, b, remove.outcome); err != nil {
-		return err
-	}
-	if err := remove.run(ctx, tx, target, b); err != nil {
+	if err := body(ctx, tx, target); err != nil {
 		return err
 	}
 	if err := tx.Commit(ctx); err != nil {
 		// INV: LK-4 — a COMMIT that did not return success may still have
-		// landed, so the drop is never reported as rolled back.
-		return &CommitOutcomeUnknownError{Err: fmt.Errorf("commit the removal of %s: %w", target, err)}
+		// landed, so the change is never reported as rolled back.
+		return &CommitOutcomeUnknownError{Err: fmt.Errorf("commit the change to %s: %w", target, err)}
 	}
 	return nil
 }

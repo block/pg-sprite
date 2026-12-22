@@ -147,50 +147,16 @@ func admitPartitionedRetype(st statement.Statement, pt preflight.PreflightedTabl
 	if !pt.Partitioned() {
 		return nil, fmt.Errorf("%w: %s is not a partitioned table", ErrInvariantViolation, qualifiedName(pt.Schema(), pt.Table()))
 	}
-	ops, err := statement.ParseOps(st.SQL())
-	if err != nil {
-		return nil, fmt.Errorf("read the retype %q: %w", st.SQL(), err)
-	}
-	if len(ops) == 0 {
-		return nil, fmt.Errorf("%w: %q has no subcommand", ErrInvariantViolation, st.SQL())
-	}
-	columns := make([]string, 0, len(ops))
-	for _, op := range ops {
-		if op.Kind != statement.OpAlterColumnType || op.HasUsing || op.Only {
-			return nil, fmt.Errorf("%w: %q is not only column retypes without USING or ONLY", ErrInvariantViolation, st.SQL())
-		}
-		columns = append(columns, op.Column)
-	}
-	return columns, nil
+	return retypedColumns(st)
 }
 
 // runPartitionedRetype is the retype under the parent's lock.
 func runPartitionedRetype(ctx context.Context, pool *pgxpool.Pool, pt preflight.PreflightedTable, st statement.Statement, columns []string,
 	b Budget, retry RetryPolicy, cb ConcurrentBudget, at RunStep) (PartitionedRetypeReport, error) {
 	var rep PartitionedRetypeReport
-	tx := briefTx{pool: pool}
-	var (
-		tableOID uint32
-		indexes  []retypeIndexTree
-	)
-	err := tx.read(ctx, "read the partitioned indexes "+st.SQL()+" rebuilds", func(ctx context.Context, q querier) error {
-		var err error
-		if tableOID, err = retypeTableOID(ctx, q, pt.Schema(), pt.Table()); err != nil {
-			return err
-		}
-		indexes, err = readRetypeIndexTrees(ctx, q, tableOID, columns)
-		return err
-	})
+	tableOID, indexes, err := carriableRetypeTrees(ctx, pool, st, columns)
 	if err != nil {
 		return rep, err
-	}
-	if len(indexes) == 0 {
-		return rep, fmt.Errorf("%w: no partitioned index under %s reads a retyped column", ErrRetypeTreeChanged, qualifiedName(pt.Schema(), pt.Table()))
-	}
-	for _, idx := range indexes {
-		if err := idx.requireCarriable(); err != nil {
-			return rep, err
-		}
 	}
 
 	copies := make(map[uint32][]retypeIndexCopy, len(indexes))

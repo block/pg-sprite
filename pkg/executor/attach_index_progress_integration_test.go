@@ -48,9 +48,14 @@ const waitingForOldSnapshots = "waiting for old snapshots"
 // parked in its wait for older snapshots.
 type stalledAttach struct {
 	tracker *progress.Tracker
+	// blocker is the transaction the build waits for; a test that reads a
+	// table in it holds that table's ACCESS SHARE lock too, until release.
+	blocker pgx.Tx
 	// release ends the transaction the build waits for.
 	release func()
-	done    <-chan attachOutcome
+	// cancel ends the run's context, as its caller does.
+	cancel context.CancelFunc
+	done   <-chan attachOutcome
 }
 
 type attachOutcome struct {
@@ -85,9 +90,11 @@ func (f attachProofFixture) stallAttachIndexBuild(t *testing.T, parent, sql, tab
 	tracker, err := progress.NewTracker(progress.WallClock{})
 	require.NoError(t, err)
 	tracker.Start(1, progress.OperationBrief)
+	ctx, cancel := context.WithCancel(t.Context())
+	t.Cleanup(cancel)
 	done := make(chan attachOutcome, 1)
 	go func() {
-		rep, err := AttachPartitionOnlineAsStep(t.Context(), dbconn.Config{URL: f.url}, f.pool, pt, fmt.Sprintf(sql, f.schema),
+		rep, err := AttachPartitionOnlineAsStep(ctx, dbconn.Config{URL: f.url}, f.pool, pt, fmt.Sprintf(sql, f.schema),
 			attachFlowOptions, RunStep{Tracker: tracker, Step: 1})
 		done <- attachOutcome{rep: rep, err: err}
 	}()
@@ -99,7 +106,7 @@ func (f attachProofFixture) stallAttachIndexBuild(t *testing.T, parent, sql, tab
 		_, built := f.tableIndexes(t, table)[index]
 		return built
 	}, time.Minute, 20*time.Millisecond, "the attach's index build must reach its wait for older snapshots")
-	return stalledAttach{tracker: tracker, release: release, done: done}
+	return stalledAttach{tracker: tracker, blocker: blocker, release: release, cancel: cancel, done: done}
 }
 
 // indexValid reads whether the index on the fixture's schema is valid.

@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"fmt"
 	"os"
 	"strings"
 	"testing"
@@ -13,6 +14,7 @@ import (
 	"github.com/block/pg-sprite/pkg/planner"
 	"github.com/block/pg-sprite/pkg/router"
 	"github.com/block/pg-sprite/pkg/schemadiff"
+	"github.com/block/pg-sprite/pkg/statement"
 	"github.com/block/pg-sprite/pkg/verdict"
 )
 
@@ -522,6 +524,53 @@ func TestPlanTextCommentsOutAPartitionedForeignKeyBuild(t *testing.T) {
 		"-- "+sql+";\n")
 	for line := range strings.SplitSeq(strings.TrimSpace(text), "\n") {
 		assert.True(t, line == "" || strings.HasPrefix(line, "--"), "no build is runnable as written: %q", line)
+	}
+}
+
+// diff --sql never prints the online partitioned retype as runnable SQL:
+// run by hand, the ALTER COLUMN TYPE rebuilds every partition's index under
+// ACCESS EXCLUSIVE on the whole tree. It is commented out and points the
+// reader at migrate.
+func TestPlanTextCommentsOutAPartitionedRetype(t *testing.T) {
+	const sql = `ALTER TABLE app.events ALTER COLUMN note TYPE character varying(20)`
+	report := plan.NewReport(plan.SourceDiff)
+	report.Schema, report.Table, report.ServerVersion = "app", "events", "16.10"
+	report.Disposition = router.DispositionExecute
+	exists := true
+	report.TableExists = &exists
+	report.Statements = []plan.Statement{{
+		SQL:         sql,
+		Route:       planner.RouteNative,
+		Backend:     router.BackendNative,
+		Disposition: router.DispositionExecute,
+		ExecSQL:     []string{sql},
+		Execution:   planner.ExecutionPartitionedRetype,
+		Decisions: []planner.Decision{{
+			Operation: "alter column note type",
+			Route:     planner.RouteCopyAndSwap,
+			Reason:    planner.ReasonTypeRewrite,
+		}},
+	}}
+
+	var out strings.Builder
+	require.NoError(t, writePlanText(&out, report))
+	text := out.String()
+	assert.Contains(t, text, "-- "+sql+";\n")
+	for line := range strings.SplitSeq(strings.TrimSpace(text), "\n") {
+		assert.True(t, line == "" || strings.HasPrefix(line, "--"), "the retype is not runnable as written: %q", line)
+	}
+	// A line break inside the statement does not end the comment.
+	for _, ending := range []string{"\r", "\n", "\r\n"} {
+		t.Run(fmt.Sprintf("%q", ending), func(t *testing.T) {
+			var out strings.Builder
+			require.NoError(t, writeChangeText(&out, plan.Statement{
+				SQL:         `ALTER TABLE app.events` + ending + `ALTER COLUMN note TYPE character varying(20)`,
+				Disposition: router.DispositionExecute,
+				Execution:   planner.ExecutionPartitionedRetype,
+			}))
+			_, err := statement.ParseDesired(out.String())
+			require.ErrorIs(t, err, statement.ErrEmptyDesired)
+		})
 	}
 }
 

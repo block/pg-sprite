@@ -689,6 +689,8 @@ func createSetAlterCost(proof statement.AddColumnProof, target string) string {
 		return "makes the server scan " + target + " to check its NOT NULL"
 	case statement.AddColumnInPlaceRunsUserCode:
 		return "runs code a user defined to fill " + target
+	case statement.AddColumnDefaultNotProbed:
+		return "has a default that calls something able to read data, which the proof does not evaluate, so whether it rewrites " + target + " is not proven"
 	case statement.AddColumnUnproven:
 		return "could not be proven to add on the catalog alone, because another session held a lock the proof needed; run the change again"
 	default:
