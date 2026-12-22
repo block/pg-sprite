@@ -24,24 +24,18 @@ import (
 // under when the key names one. A key column with a nondeterministic
 // collation, or a composite type or a domain over one, and a key
 // expression with an explicit COLLATE or operator class, or whose operator
-// class takes a pseudo-type, are refused, and so is a parent that is
-// itself a partition.
+// class takes a pseudo-type, are refused. A parent that is itself a
+// partition carries its own partition constraint, which the table's proof
+// must imply too (readParentConstraint).
 func readAttachKey(ctx context.Context, q querier, parentOID uint32) (attachKey, error) {
-	var partstrat, keydef, parentLiteral string
-	var parentIsPartition bool
-	err := q.QueryRow(ctx, attachKeyParentSQL, parentOID).Scan(&partstrat, &keydef, &parentLiteral, &parentIsPartition)
+	var partstrat, keydef, parentLiteral, parentBound string
+	var grandparentOID uint32
+	err := q.QueryRow(ctx, attachKeyParentSQL, parentOID).Scan(&partstrat, &keydef, &parentLiteral, &grandparentOID, &parentBound)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return attachKey{}, fmt.Errorf("%w: table %d is not a partitioned table", ErrNotPartitionedTable, parentOID)
 	}
 	if err != nil {
 		return attachKey{}, fmt.Errorf("read the partition key of table %d: %w", parentOID, err)
-	}
-	// The server proves the new bound ANDed with the parent's own partition
-	// constraint, which a CHECK of the bound alone does not imply, so the
-	// attach under a parent that is itself a partition would scan anyway.
-	if parentIsPartition {
-		return attachKey{}, fmt.Errorf("%w: table %d is itself a partition, and its own partition constraint is part of what the attach proves",
-			errAttachBoundUnprovable, parentOID)
 	}
 	strategy, elems, err := statement.PartitionKey(keydef)
 	if err != nil {
@@ -55,16 +49,59 @@ func readAttachKey(ctx context.Context, q querier, parentOID uint32) (attachKey,
 	if err != nil {
 		return attachKey{}, err
 	}
-	return attachKey{strategy: strategy, parentLiteral: parentLiteral, columns: columns}, nil
+	parentConstraint, err := readParentConstraint(ctx, q, parentOID, grandparentOID, parentBound)
+	if err != nil {
+		return attachKey{}, err
+	}
+	return attachKey{strategy: strategy, parentLiteral: parentLiteral, parentConstraint: parentConstraint, columns: columns}, nil
+}
+
+// readParentConstraint renders the partition constraint of a parent that is
+// itself a partition of grandparentOID under the printed bound: the bound
+// proof of that bound under the grandparent's key, or the DEFAULT proof
+// rendered from the grandparent's partitions, which carries the
+// grandparent's own constraint in turn, up to the root. It is rendered as
+// the bound proof is, not taken from pg_get_partition_constraintdef, whose
+// text drops an ancestor key's collation and domain: a CHECK copied from it
+// compares under the wrong collation and does not imply the server's
+// constraint. An ancestor key the attach cannot prove is refused as the
+// parent's own would be. A parent that is no partition has none, and
+// returns "".
+func readParentConstraint(ctx context.Context, q querier, parentOID, grandparentOID uint32, printedBound string) (string, error) {
+	if grandparentOID == 0 {
+		return "", nil
+	}
+	key, err := readAttachKey(ctx, q, grandparentOID)
+	if err != nil {
+		return "", fmt.Errorf("the partition key of table %d, an ancestor of table %d: %w", grandparentOID, parentOID, err)
+	}
+	parsed, err := statement.PrintedPartitionBound(printedBound)
+	if err != nil {
+		return "", err
+	}
+	bound, err := resolveAttachBound(ctx, q, key, parsed)
+	if err != nil {
+		return "", fmt.Errorf("the bound of table %d under table %d: %w", parentOID, grandparentOID, err)
+	}
+	check, _, _, err := attachBoundProofs(ctx, q, key, grandparentOID, bound)
+	if err != nil {
+		return "", fmt.Errorf("the bound of table %d under table %d: %w", parentOID, grandparentOID, err)
+	}
+	if check == noOtherPartitionsCheck {
+		return "", nil
+	}
+	return check, nil
 }
 
 const attachKeyParentSQL = `SELECT pt.partstrat::pg_catalog.text,
 		       pg_catalog.pg_get_partkeydef(pt.partrelid),
 		       pg_catalog.quote_literal(pg_catalog.format('%I.%I', n.nspname, c.relname)),
-		       c.relispartition
+		       COALESCE(i.inhparent, 0::pg_catalog.oid),
+		       COALESCE(pg_catalog.pg_get_expr(c.relpartbound, c.oid), '')
 		  FROM pg_catalog.pg_partitioned_table pt
 		  JOIN pg_catalog.pg_class c ON c.oid OPERATOR(pg_catalog.=) pt.partrelid
 		  JOIN pg_catalog.pg_namespace n ON n.oid OPERATOR(pg_catalog.=) c.relnamespace
+		  LEFT JOIN pg_catalog.pg_inherits i ON i.inhrelid OPERATOR(pg_catalog.=) c.oid AND c.relispartition
 		 WHERE pt.partrelid OPERATOR(pg_catalog.=) $1`
 
 func catalogStrategy(partstrat string) statement.PartitionStrategy {

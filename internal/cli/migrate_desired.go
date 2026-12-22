@@ -240,7 +240,7 @@ func (c *MigrateCmd) writeDesiredPreview(out io.Writer, report plan.Report, pref
 		}
 	}
 	preview, pinnable := c.previewDesiredPlan(report)
-	diff := DiffCmd{URL: c.URL, SessionFlags: c.SessionFlags, OutputFlags: c.OutputFlags, Desired: c.Desired, Schema: c.Schema, ExtensionSchema: c.ExtensionSchema, ForeignKeySchema: c.ForeignKeySchema, JSON: c.JSON, dryRun: true}
+	diff := DiffCmd{URL: c.URL, SessionFlags: c.SessionFlags, OutputFlags: c.OutputFlags, Desired: c.Desired, Schema: c.Schema, ExtensionSchema: c.ExtensionSchema, ForeignKeySchema: c.ForeignKeySchema, RefuseForeignKeys: c.RefuseForeignKeys, JSON: c.JSON, dryRun: true}
 	var flags *copySwapRunFlags
 	if preflighted {
 		f := c.copySwapFlags()
@@ -370,7 +370,7 @@ func (c *MigrateCmd) runDesired(ctx context.Context, out io.Writer) error {
 	}
 	defer pool.Close()
 	if c.DryRun {
-		report, err := diffplan.Plan(ctx, pool, diffplan.Request{Schema: c.Schema, Desired: desired, ForeignKeySchemas: c.ForeignKeySchema})
+		report, err := diffplan.Plan(ctx, pool, diffplan.Request{Schema: c.Schema, Desired: desired, ForeignKeySchemas: c.ForeignKeySchema, RefuseForeignKeys: c.RefuseForeignKeys})
 		if err != nil {
 			return desiredFileRefusal(out, c.palette(out), c.JSON, false, err, desired.Statements()[0].SQL())
 		}
@@ -387,6 +387,7 @@ func (c *MigrateCmd) runDesired(ctx context.Context, out io.Writer) error {
 		Schema:              c.Schema,
 		Desired:             desired,
 		ForeignKeySchemas:   c.ForeignKeySchema,
+		RefuseForeignKeys:   c.RefuseForeignKeys,
 		ExpectedFingerprint: c.ExpectFingerprint,
 		AllowDestructive:    c.AllowDestructive,
 		AcceptBlocking:      c.AcceptBlocking,

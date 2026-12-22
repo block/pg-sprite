@@ -98,6 +98,7 @@ func TestAdvisoryKindsVocabularyPinned(t *testing.T) {
 		AdvisoryEnumLabelKept,
 		AdvisoryPartitionUndeclared,
 		AdvisoryPartitionBoundDiffers,
+		AdvisoryRowTypeChange,
 	}, AdvisoryKinds())
 }
 
@@ -110,9 +111,31 @@ func TestAdvisoryKindDescriptions(t *testing.T) {
 	assert.Equal(t, "no-such-kind", AdvisoryKind("no-such-kind").Description())
 }
 
+// The column change set is a closed vocabulary a consumer branches on, like
+// the kinds.
+func TestColumnChangesVocabularyPinned(t *testing.T) {
+	assert.Equal(t, []ColumnChange{ColumnAdded, ColumnDropped, ColumnRetyped}, ColumnChanges())
+}
+
+// A row-type-change advisory renders the description of how its column
+// changes, each its own, and every other advisory its kind's.
+func TestAdvisoryDescriptionFollowsTheColumnChange(t *testing.T) {
+	seen := map[string]ColumnChange{}
+	for _, c := range ColumnChanges() {
+		got := Advisory{Kind: AdvisoryRowTypeChange, Column: "note", Change: c}.Description()
+		assert.Equal(t, c.Description(), got)
+		assert.NotEqual(t, string(c), got, "change %q has no description", c)
+		assert.NotContains(t, seen, got, "change %q repeats another change's description", c)
+		seen[got] = c
+	}
+	index := Advisory{Kind: AdvisoryInvalidIndexUndeclared, Index: "orders_email_idx"}
+	assert.Equal(t, AdvisoryInvalidIndexUndeclared.Description(), index.Description())
+}
+
 // An enum-label-kept advisory always carries its label, the empty label
 // PostgreSQL accepts included, so a consumer never reads a label-less
-// observation about a label. An invalid-index advisory carries no label.
+// observation about a label. An invalid-index advisory carries no label, and
+// a row-type-change advisory carries its column instead.
 func TestAdvisoryJSONCarriesTheEnumLabelEvenWhenEmpty(t *testing.T) {
 	for _, tc := range []struct {
 		advisory Advisory
@@ -126,6 +149,7 @@ func TestAdvisoryJSONCarriesTheEnumLabelEvenWhenEmpty(t *testing.T) {
 		{Advisory{Kind: AdvisoryPartitionBoundDiffers, Partition: "events_p_future",
 			Bound: "FOR VALUES FROM ('2026-08-01') TO (MAXVALUE)", DesiredBound: "FOR VALUES FROM ('2026-07-01') TO (MAXVALUE)"},
 			`{"kind":"partition-bound-differs","partition":"events_p_future","bound":"FOR VALUES FROM ('2026-08-01') TO (MAXVALUE)","desired_bound":"FOR VALUES FROM ('2026-07-01') TO (MAXVALUE)"}`},
+		{Advisory{Kind: AdvisoryRowTypeChange, Column: "note", Change: ColumnDropped}, `{"kind":"row-type-change","column":"note","change":"drop"}`},
 	} {
 		raw, err := json.Marshal(tc.advisory)
 		require.NoError(t, err)

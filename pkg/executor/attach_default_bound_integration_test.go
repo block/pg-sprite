@@ -161,6 +161,7 @@ func TestAttachPartitionOnlineRefusesADefaultPartitionHoldingAnotherPartitionsRo
 		require.True(t, ok, "%v", err)
 		assert.Equal(t, AttachProofViolationKind(attachProofBound), violation.Kind)
 		assert.True(t, violation.DefaultBound, "the rows belong to another partition, not outside a bound")
+		assert.False(t, violation.ParentIsPartition, "orders is a root")
 		assert.Empty(t, f.partitionBound(t, "orders_default"))
 		assert.Equal(t, []string{violation.Constraint}, f.proofConstraints(t, "orders_default"))
 

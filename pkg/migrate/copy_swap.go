@@ -1074,8 +1074,12 @@ func routesToClosedCopySwap(rs router.Statement, opts Options) bool {
 // resumes a copy-and-swap run stopped on its table, which goes back to the
 // route however it routes now, and the route is not enabled. It is the
 // one gate Run and the dry run's [AdmitCopySwapRoute] both ask, so the two
-// cannot disagree on whether a statement runs.
+// cannot disagree on whether a statement runs. A statement the online
+// partitioned retype runs (runsPartitionedRetype) never reaches the route.
 func refusesClosedCopySwap(rs router.Statement, resumes bool, opts Options) bool {
+	if runsPartitionedRetype(rs, resumes, opts) {
+		return false
+	}
 	if routesToClosedCopySwap(rs, opts) {
 		return true
 	}

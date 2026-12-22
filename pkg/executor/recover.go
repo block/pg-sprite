@@ -603,6 +603,7 @@ func dropQuarantinedIndex(ctx context.Context, pool *pgxpool.Pool, target indexT
 		return DroppedIndex{}, fail(ErrAbandonmentUnproven)
 	}
 
+	pid := conn.Conn().PgConn().PID()
 	start := time.Now()
 	_, dropErr := conn.Exec(ctx, "DROP INDEX CONCURRENTLY "+ref.Sanitize())
 	elapsed := time.Since(start)
@@ -613,6 +614,9 @@ func dropQuarantinedIndex(ctx context.Context, pool *pgxpool.Pool, target indexT
 		}
 		outcome := asConcurrentBudgetError(ctx, dropErr, b, elapsed, "drop quarantined index "+ref.Sanitize())
 		if isBoundedOutcome(outcome) {
+			if ctx.Err() != nil {
+				outcome = &concurrentDropInterruptedError{pid: pid, sql: "DROP INDEX CONCURRENTLY " + ref.Sanitize(), err: outcome}
+			}
 			return DroppedIndex{}, outcome
 		}
 		return DroppedIndex{}, fail(outcome)
@@ -631,6 +635,22 @@ func dropQuarantinedIndex(ctx context.Context, pool *pgxpool.Pool, target indexT
 	}
 	return DroppedIndex{Schema: target.schema, Index: name, IndexOID: entry.oid, Duration: elapsed}, nil
 }
+
+// concurrentDropInterruptedError is a DROP INDEX CONCURRENTLY whose client
+// gave up because its context ended. The client returns at once and closes
+// the session, asking the server to cancel the statement without waiting
+// for it, so the backend in pid may still be running the drop when this
+// error returns. A caller that must not leave it running stops it by pid,
+// while that backend still runs sql. It matches the cancellation it wraps.
+type concurrentDropInterruptedError struct {
+	pid uint32
+	sql string
+	err error
+}
+
+func (e *concurrentDropInterruptedError) Error() string { return e.err.Error() }
+
+func (e *concurrentDropInterruptedError) Unwrap() error { return e.err }
 
 // isBoundedOutcome reports whether a statement's failure is one of the
 // time-bound outcomes — a budget exhausted, the caller's own cancellation,
