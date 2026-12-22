@@ -88,7 +88,10 @@ var ErrSlotDroppedConnectionNotClosed = errors.New("slot and publication dropped
 // table is refused like any other publication that is not the route's:
 // DROP TABLE leaves the route's publication so, but so does an operator
 // emptying it by hand, and without proof that the table is gone the drop
-// cannot tell the two apart. DropSlotOfGoneTable is the drop that takes it.
+// cannot tell the two apart. The drops that take it are
+// DropSlotOfGoneTable and DropIdleSlotOfGoneTable, under a proof that the
+// table is gone, and DropSlotOfDroppedSource, under a proof that the run's
+// recorded source was dropped.
 func DropSlot(ctx context.Context, cfg dbconn.Config, pool *pgxpool.Pool, name string) error {
 	return dropSlotAndPublication(ctx, cfg, pool, name, true, publicationShape.notTheRoutes)
 }
@@ -139,6 +142,25 @@ func DropIdleSlotOfGoneTable(ctx context.Context, cfg dbconn.Config, pool *pgxpo
 	return dropSlotAndPublication(ctx, cfg, pool, name, false, publicationShape.notTheRoutesOfGoneTable)
 }
 
+// DropSlotOfDroppedSource is DropSlot for the slot and publication a live
+// copy-and-swap run left on a table since dropped and made again under the
+// same name, named from source's database, schema, and table
+// (source.DecodingName). It makes DropSlotOfGoneTable's one judgement: a
+// publication of the name with the route's settings that publishes no table
+// is taken as the route's and dropped. The table under the name is not the
+// run's, so no GoneTable proof exists; source proves instead that no
+// relation bears the OID the run's checkpoint row records as its source,
+// and the source's drop is what emptied the publication. It is for
+// discarding or restarting such a run (schemachange Runner.Discard and a
+// restart) and nothing else.
+func DropSlotOfDroppedSource(ctx context.Context, cfg dbconn.Config, pool *pgxpool.Pool, source preflight.DroppedSource) error {
+	name, err := droppedSourceSlotName(source)
+	if err != nil {
+		return err
+	}
+	return dropSlotAndPublication(ctx, cfg, pool, name, true, publicationShape.notTheRoutesOfGoneTable)
+}
+
 // goneTableSlotName is the slot name a gone-table proof derives, refusing
 // the zero proof, which names no table.
 func goneTableSlotName(gone preflight.GoneTable) (string, error) {
@@ -147,6 +169,16 @@ func goneTableSlotName(gone preflight.GoneTable) (string, error) {
 		return "", fmt.Errorf("%w: ST-6: the gone-table proof is empty", ErrInvariantViolation)
 	}
 	return gone.DecodingName(), nil
+}
+
+// droppedSourceSlotName is the slot name a dropped-source proof derives,
+// refusing the zero proof, which CheckSourceDropped never mints.
+func droppedSourceSlotName(source preflight.DroppedSource) (string, error) {
+	if source == (preflight.DroppedSource{}) {
+		// INV: ST-6
+		return "", fmt.Errorf("%w: ST-6: the dropped-source proof is empty", ErrInvariantViolation)
+	}
+	return source.DecodingName(), nil
 }
 
 // dropSlotAndPublication is the drop behind DropSlot, DropIdleSlot, and
