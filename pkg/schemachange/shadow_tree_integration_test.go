@@ -16,10 +16,13 @@ import (
 )
 
 // shadowTreeFixture is a throwaway schema on a superuser pool, which owns
-// everything it creates, so the tree build runs as the owner.
+// everything it creates, so the tree build runs as the owner. owner is the
+// role the pool connects as: postgres on a test container, the configured
+// role on a long-lived database.
 type shadowTreeFixture struct {
 	pool   *pgxpool.Pool
 	schema string
+	owner  string
 }
 
 func newShadowTreeFixture(t *testing.T) shadowTreeFixture {
@@ -27,7 +30,9 @@ func newShadowTreeFixture(t *testing.T) shadowTreeFixture {
 	pool, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: testutil.StartPostgres(t)})
 	require.NoError(t, err)
 	t.Cleanup(pool.Close)
-	return shadowTreeFixture{pool: pool, schema: testutil.NewSchema(t, pool)}
+	var owner string
+	require.NoError(t, pool.QueryRow(t.Context(), `SELECT current_user`).Scan(&owner))
+	return shadowTreeFixture{pool: pool, schema: testutil.NewSchema(t, pool), owner: owner}
 }
 
 // exec runs DDL with %s standing for the fixture schema.
@@ -83,7 +88,7 @@ func TestBuildShadowTreeMirrorsTheSourceTree(t *testing.T) {
 	f.exec(t, ordersTree)
 	tx := f.begin(t)
 
-	tree, err := buildShadowTree(t.Context(), tx, f.schema, "orders", "postgres")
+	tree, err := buildShadowTree(t.Context(), tx, f.schema, "orders", f.owner)
 	require.NoError(t, err)
 
 	assert.Equal(t, ShadowName(f.schema, "orders"), tree.shadowRoot)
@@ -151,7 +156,7 @@ func TestBuildShadowTreeRefusesWhatAPartitionCarriesOfItsOwn(t *testing.T) {
 	f.exec(t, `ALTER TABLE %s.orders_rest SET (fillfactor = 70)`)
 	tx := f.begin(t)
 
-	_, err := buildShadowTree(t.Context(), tx, f.schema, "orders", "postgres")
+	_, err := buildShadowTree(t.Context(), tx, f.schema, "orders", f.owner)
 	refusal, ok := errors.AsType[*RefusalError](err)
 	require.True(t, ok, "a refusal: %v", err)
 	assert.Equal(t, CauseShadowPartitionLocal, refusal.Cause)
@@ -177,7 +182,7 @@ func TestBuildShadowTreeRefusesAnExistingShadowPartition(t *testing.T) {
 	f.exec(t, `CREATE TABLE %s.`+ShadowName(f.schema, "orders_mid_eu")+` (id bigint)`)
 	tx := f.begin(t)
 
-	_, err := buildShadowTree(t.Context(), tx, f.schema, "orders", "postgres")
+	_, err := buildShadowTree(t.Context(), tx, f.schema, "orders", f.owner)
 	require.ErrorIs(t, err, ErrShadowExists)
 }
 
