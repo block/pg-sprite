@@ -8,6 +8,7 @@ import (
 
 	"github.com/block/pg-sprite/pkg/applier"
 	"github.com/block/pg-sprite/pkg/checksum"
+	"github.com/block/pg-sprite/pkg/dbconn"
 	"github.com/block/pg-sprite/pkg/decode"
 	"github.com/block/pg-sprite/pkg/preflight"
 )
@@ -83,4 +84,24 @@ func DiscardOrphanSlot(ctx context.Context, r *Runner, pool *pgxpool.Pool, shape
 	return r.discardOrphanSlot(ctx, shape, func(ctx context.Context) error {
 		return decode.DropIdleSlot(ctx, r.cfg, pool, shape.DecodingName())
 	})
+}
+
+// SwapOnce runs one swap transaction of Cutover with no drain, without the
+// wait outside the lock queue before it or the retry and outcome read
+// after it, so a test can stop the transaction itself and see how it ends.
+func SwapOnce(ctx context.Context, pool *pgxpool.Pool, lock *dbconn.TableLockSession, ready CutoverReady) error {
+	_, _, err := swapOnce(ctx, pool, lock, ready, nil, CutoverOptions{})
+	return err
+}
+
+// DropWriteFenceFromOld is the step of a run kept through KeepOld that
+// takes the write fence off the retained source.
+func DropWriteFenceFromOld(ctx context.Context, pool *pgxpool.Pool, lock *dbconn.TableLockSession, swapped SwappedTable) error {
+	return dropWriteFenceFromOld(ctx, pool, lock, swapped, Options{})
+}
+
+// DropRecordedShadow is the step of Runner.DiscardGone that drops the
+// shadow the row's proof records.
+func DropRecordedShadow(ctx context.Context, pool *pgxpool.Pool, lock *dbconn.TableLockSession, proof Proof) error {
+	return dropRecordedShadow(ctx, pool, lock, proof, Options{})
 }

@@ -10,6 +10,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/block/pg-sprite/pkg/dbconn"
 	"github.com/block/pg-sprite/pkg/progress"
 	"github.com/block/pg-sprite/pkg/schemadiff"
 )
@@ -194,7 +195,7 @@ func exclusiveTableAttempt(ctx context.Context, pool *pgxpool.Pool, schema, tabl
 		// INV: LK-2 — it runs detached and bounded so a cancelled attempt
 		// still releases the table's lock and a wedged socket cannot hold
 		// the attempt open.
-		_ = rollbackBounded(ctx, tx)
+		_ = dbconn.RollbackBounded(ctx, tx)
 	}()
 	// INV: LK-2 — the lock wait, the checks, and body all run under the
 	// caller's transaction-local budgets.

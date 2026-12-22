@@ -206,7 +206,9 @@ func (s *Store) Save(ctx context.Context, lock *dbconn.TableLockSession, cp Chec
 	}
 	defer func() {
 		// Redundant safety closer: see Ensure.
-		_ = tx.Rollback(context.WithoutCancel(ctx))
+		// INV: LK-2 — bounded, so a stalled network cannot hold the caller
+		// past its stop.
+		_ = dbconn.RollbackBounded(ctx, tx)
 	}()
 	if err := confirmTableLock(ctx, tx, lock); err != nil {
 		return fmt.Errorf("save checkpoint for %s.%s: %w", cp.Schema, cp.Table, err)
@@ -284,7 +286,9 @@ func (s *Store) Delete(ctx context.Context, lock *dbconn.TableLockSession, schem
 	}
 	defer func() {
 		// Redundant safety closer: see Ensure.
-		_ = tx.Rollback(context.WithoutCancel(ctx))
+		// INV: LK-2 — bounded, so a stalled network cannot hold the caller
+		// past its stop.
+		_ = dbconn.RollbackBounded(ctx, tx)
 	}()
 	if err := confirmTableLock(ctx, tx, lock); err != nil {
 		return fmt.Errorf("delete checkpoint for %s.%s: %w", schema, table, err)

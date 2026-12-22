@@ -10,6 +10,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/block/pg-sprite/pkg/dbconn"
 	"github.com/block/pg-sprite/pkg/preflight"
 )
 
@@ -71,7 +72,7 @@ func RefreshTableStatistics(ctx context.Context, pool *pgxpool.Pool, pt prefligh
 		// the transaction with its session either way.
 		// INV: LK-2 — bounded, so a stalled network cannot hold the caller
 		// past its stop.
-		_ = rollbackBounded(ctx, tx)
+		_ = dbconn.RollbackBounded(ctx, tx)
 	}()
 	// INV: LK-2 — the refresh runs under the same transaction-local
 	// budgets as every native step.

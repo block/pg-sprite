@@ -31,8 +31,11 @@ const dropRecoveryMinConns = 2
 // sessionCleanupTimeout bounds the client-side session housekeeping around
 // a build: resetting the budget overrides and closing a session that must
 // be discarded. It is deliberately separate from the build budget — a
-// wedged socket must not hang the executor for the whole build budget.
-const sessionCleanupTimeout = 5 * time.Second
+// wedged socket must not hang the executor for the whole build budget. It
+// is dbconn.RollbackTimeout, the cap on a transaction's rollback after a
+// stop, so a cleanup that interrupts a transaction waits no longer on its
+// rollback than on any other step of the cleanup (cleanupContext).
+const sessionCleanupTimeout = dbconn.RollbackTimeout
 
 // verdictTimeout bounds the post-failure catalog verdict: a backend-stop
 // poll and one catalog snapshot, on a connection reserved before the build

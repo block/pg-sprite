@@ -811,7 +811,7 @@ func runCreateSet(ctx context.Context, pool *pgxpool.Pool, cr preflight.Creation
 		// aborts the transaction with its session either way.
 		// INV: LK-2 — bounded, so a stalled network cannot hold the caller
 		// past its stop.
-		_ = rollbackBounded(ctx, tx)
+		_ = dbconn.RollbackBounded(ctx, tx)
 	}()
 	// INV: LK-2 — budgets are applied inside this transaction regardless of
 	// the session defaults. SET LOCAL cannot use bind parameters.

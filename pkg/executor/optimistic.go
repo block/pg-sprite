@@ -442,7 +442,7 @@ func executeBoundedAttemptAs(ctx context.Context, pool *pgxpool.Pool, st stateme
 		// transaction with its session either way.
 		// INV: LK-2 — bounded, so a stalled network cannot hold the caller,
 		// and any lock the attempt took on a live session, past its stop.
-		_ = rollbackBounded(ctx, tx)
+		_ = dbconn.RollbackBounded(ctx, tx)
 	}()
 
 	// INV: LK-2 — budgets are applied inside this transaction regardless of
