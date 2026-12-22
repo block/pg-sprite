@@ -81,16 +81,16 @@ func TestOnlineAttachDetailNamesTheTablesTheAttachScanned(t *testing.T) {
 	assert.Equal(t, "in one brief transaction that scanned and built nothing", attachTransactionDetail(rep))
 
 	rep.TableScan = executor.AttachScanNotSkipped
-	assert.Equal(t, "in one brief transaction that built nothing but scanned app.events_2026 under ACCESS EXCLUSIVE, "+
-		"because PostgreSQL did not take the proof CHECK as implying the bound", attachTransactionDetail(rep))
+	assert.Equal(t, "in one brief transaction that built nothing but may have scanned app.events_2026 under ACCESS EXCLUSIVE, "+
+		"because PostgreSQL did not confirm it took the proof CHECK as implying the bound", attachTransactionDetail(rep))
 
 	rep.TableScan, rep.DefaultScan = executor.AttachScanSkipped, executor.AttachScanNotSkipped
-	assert.Equal(t, "in one brief transaction that built nothing but scanned the DEFAULT partition under ACCESS EXCLUSIVE, "+
-		"because PostgreSQL did not take the proof CHECK as implying the bound", attachTransactionDetail(rep))
+	assert.Equal(t, "in one brief transaction that built nothing but may have scanned the DEFAULT partition under ACCESS EXCLUSIVE, "+
+		"because PostgreSQL did not confirm it took the proof CHECK as implying the bound", attachTransactionDetail(rep))
 
 	rep.TableScan = executor.AttachScanNotSkipped
-	assert.Equal(t, "in one brief transaction that built nothing but scanned app.events_2026 and the DEFAULT partition under ACCESS EXCLUSIVE, "+
-		"because PostgreSQL did not take the proof CHECK as implying the bound", attachTransactionDetail(rep))
+	assert.Equal(t, "in one brief transaction that built nothing but may have scanned app.events_2026 and the DEFAULT partition under ACCESS EXCLUSIVE, "+
+		"because PostgreSQL did not confirm it took the proof CHECK as implying the bound", attachTransactionDetail(rep))
 }
 
 // A table lock the session cannot confirm was never taken, so the failed
