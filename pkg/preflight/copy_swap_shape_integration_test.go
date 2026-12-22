@@ -395,9 +395,10 @@ func TestCheckCopySwapShapeNamesAnInheritanceChildOnce(t *testing.T) {
 // A partition tree's root is refused as partitioned and, beside that, for
 // each partition the tree copy-and-swap could never rebuild: a foreign
 // table, whose rows live on another server, and a partition in another
-// schema, at any depth. A sub-partitioned partition in the tree is refused
-// as a partition, naming the root to make the change on, and not for the
-// partitions under it. The tree has no primary key, since PostgreSQL
+// schema than the root's, at any depth. A sub-partitioned partition in the
+// tree is refused as a partition, naming the root to make the change on,
+// and for the same tree causes, read from that root, so its refusal says the
+// root is refused too. The tree has no primary key, since PostgreSQL
 // refuses a foreign partition under a parent with a unique index. The
 // wrapper has no handler: defining the foreign table needs none, and
 // nothing here reads through it.
@@ -444,7 +445,7 @@ func TestCheckCopySwapShapeNamesTheTreeCausesFromTheRoot(t *testing.T) {
 	}
 	assert.Equal(t, "1 partition is a foreign table: "+f.schema+".events_old_us",
 		treeCauses[preflight.CopySwapCausePartitionForeign], "found two levels down")
-	assert.Equal(t, "1 partition is in another schema than the table's own: "+archive+".events_old_eu",
+	assert.Equal(t, "1 partition is in another schema than the tree's root: "+archive+".events_old_eu",
 		treeCauses[preflight.CopySwapCausePartitionSchema], "found two levels down")
 	assert.NotContains(t, treeCauses, preflight.CopySwapCausePartitionTarget, "the root is not a partition")
 
@@ -458,9 +459,25 @@ func TestCheckCopySwapShapeNamesTheTreeCausesFromTheRoot(t *testing.T) {
 	assert.Equal(t, []preflight.CopySwapRefusalCause{
 		preflight.CopySwapCausePartitioned,
 		preflight.CopySwapCausePartitionTarget,
+		preflight.CopySwapCausePartitionForeign,
+		preflight.CopySwapCausePartitionSchema,
 		preflight.CopySwapCausePKUnsupported,
-	}, causes, "a partition is judged as one, and its missing key as any table's")
+	}, causes, "a partition is judged as one, with its root's tree causes, and its missing key as any table's")
+	assert.Equal(t, "1 partition is a foreign table: "+f.schema+".events_old_us", shapeErr.Causes[2].Detail)
 	assert.Equal(t, "the table is a partition of the tree rooted at "+f.schema+".events", shapeErr.Causes[1].Detail)
+
+	// A leaf partition has no partitions of its own: its tree causes come
+	// from its root's tree alone.
+	_, err = f.check(t, "events_recent")
+	require.ErrorAs(t, err, &shapeErr)
+	leafCauses := map[preflight.CopySwapRefusalCause]string{}
+	for _, c := range shapeErr.Causes {
+		leafCauses[c.Cause] = c.Detail
+	}
+	assert.Equal(t, "1 partition is a foreign table: "+f.schema+".events_old_us",
+		leafCauses[preflight.CopySwapCausePartitionForeign], "read from the root")
+	assert.Equal(t, "1 partition is in another schema than the tree's root: "+archive+".events_old_eu",
+		leafCauses[preflight.CopySwapCausePartitionSchema], "read from the root")
 
 	// The dry run's proof-free check reads the same facts.
 	err = preflight.CheckCopySwapPartitioning(t.Context(), f.pool, f.schema, "events")
