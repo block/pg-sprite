@@ -804,6 +804,16 @@ in-process decisions, as the cause does, so a `plan.Report` decoded from JSON ge
 The field is absent on every other verdict and result, and, like `standing_run`, a build
 older than the field never writes it.
 
+The online retype has two outcome codes of its own for a run that stops. A partition's index
+shape the copy cannot carry is the executor's `partitioned-retype-index-shape`, which is
+permanent; `migrate.Run` returns it as the `partitioned-index-rebuild` refusal above, with a
+nil error, and rerunning gives the same refusal until the index changes.
+`partitioned-retype-tree-changed` is a failed verdict with that code and the wrapped
+`executor.ErrRetypeTreeChanged`: the tree or its partitioned indexes changed while the copies
+were built, the copies stay, and it is not permanent, since a rerun of the same statement
+keeps them and copies what changed. The copies' names, and how an operator drops them, are in
+[When the online partitioned retype stops](limitations.md#when-the-online-partitioned-retype-stops).
+
 The adapter supplies the route's policy on `migrate.Options.CopySwap`: `Enabled`, which opens
 the route for the run (the route is in preview; the zero value keeps it closed, so an adapter
 that has not decided to run copy-and-swap gets the `copy-and-swap-not-enabled` refusal for
