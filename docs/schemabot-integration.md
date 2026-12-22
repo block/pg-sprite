@@ -788,8 +788,12 @@ constraint's name, quoted, present only under `kind: constraint`. `migrate.Run` 
 statement that only retypes columns online when every entry would be `plain` or `unique`: it
 builds a copy of each partition's index concurrently, then retypes the column and attaches
 the copies in one brief transaction, and needs `Options.Connection` to open the build
-sessions. So a refusal whose entries are all `plain` or `unique` came from a statement that
-does more than retype, a resumed or forced run, the desired-state door, or a partition's
+sessions. `migrate.RunDesired` runs a planned statement of that shape the same way, which its
+plan marks with execution `partitioned-retype`, and stops before any statement runs when
+`Options.Connection` is unset, and refuses the whole plan with this cause before any statement
+runs when a partition's index has a shape the copy cannot carry
+(`migrate.AdmitPlanPartitionedRetypes`, which `migrate --desired --dry-run` calls too). So a refusal whose entries are all `plain` or `unique` came
+from a statement that does more than retype, a resumed or forced run, or a partition's
 index whose shape the copy cannot carry; one with a `constraint` entry offers only the
 locked `--force` run, or a change that keeps the values unique throughout, since PostgreSQL
 ties a constraint's index to its constraint.

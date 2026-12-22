@@ -2039,7 +2039,10 @@ preflight check (it refuses before the route's preflight runs); *Enforced:* `pkg
 `AdmitPlanCopySwapRoute` (tests `TestRefusesClosedCopySwapTruthTable`, `TestAdmitCopySwap`).
 The partitioned foreign key build's catalog refusals are read before the first write through
 `executor.AdmitPartitionedForeignKey` (for a desired plan, `migrate.AdmitPlanPartitionedForeignKeys`);
-the build repeats them under its lock, and that reading decides.
+the build repeats them under its lock, and that reading decides. A desired plan's online
+partitioned retype has its index-shape refusal read the same way, through
+`executor.AdmitPartitionedRetype` (`migrate.AdmitPlanPartitionedRetypes`, pinned by
+`TestRunDesiredRefusesAnIndexShapeBeforeAnyStatementRuns`), and the retype repeats it under its lock.
 Both front doors run the copy-and-swap checks through `schemachange.CheckCopySwap`, which runs
 `preflight.CheckCopySwap`'s checks with the resume measure, before the route writes anything.
 *Planned enforcement:* all other execution paths in preflight. *Source:*

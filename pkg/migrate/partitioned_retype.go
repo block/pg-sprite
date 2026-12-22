@@ -11,7 +11,7 @@ import (
 
 	"github.com/block/pg-sprite/pkg/dbconn"
 	"github.com/block/pg-sprite/pkg/executor"
-	"github.com/block/pg-sprite/pkg/planner"
+	"github.com/block/pg-sprite/pkg/plan"
 	"github.com/block/pg-sprite/pkg/preflight"
 	"github.com/block/pg-sprite/pkg/router"
 	"github.com/block/pg-sprite/pkg/statement"
@@ -43,7 +43,7 @@ func runsPartitionedRetype(rs router.Statement, resumes bool, opts Options) bool
 	if rs.Disposition != router.DispositionExecute || rs.Backend != router.BackendCopyAndSwap {
 		return false
 	}
-	if !rebuildsPartitionedIndexesOnly(rs.Decisions) || !onlyColumnRetypes(rs.Decisions) {
+	if !plan.RetypesPartitionedOnline(rs.Decisions) {
 		return false
 	}
 	ops, err := statement.ParseOps(rs.Statement)
@@ -51,10 +51,7 @@ func runsPartitionedRetype(rs router.Statement, resumes bool, opts Options) bool
 		// A statement the gate cannot read back is left to the refusal.
 		return false
 	}
-	if namesTableWithOnly(ops) {
-		return false
-	}
-	return allRetypeOnline(rebuiltIndexes(rs.Decisions))
+	return !namesTableWithOnly(ops)
 }
 
 // namesTableWithOnly reports whether an ALTER TABLE's operations name its
@@ -81,30 +78,6 @@ func RunsPartitionedRetype(st statement.Statement, read StoppedRun, rs router.St
 		return false, err
 	}
 	return runsPartitionedRetype(rs, stopped.resumedBy(st), opts), nil
-}
-
-// onlyColumnRetypes reports whether every operation retypes a column, the
-// one statement shape the online retype runs.
-func onlyColumnRetypes(decisions []planner.Decision) bool {
-	for _, d := range decisions {
-		if d.Kind != statement.OpAlterColumnType {
-			return false
-		}
-	}
-	return true
-}
-
-// allRetypeOnline reports whether the online retype carries every index
-// across: each is a standalone plain or unique index. A constraint's index
-// is tied to its constraint, so it cannot be replaced by a copy, and an
-// index of a kind pg-sprite does not know is not assumed carriable.
-func allRetypeOnline(indexes []preflight.PartitionedIndex) bool {
-	for _, x := range indexes {
-		if x.Kind != preflight.PartitionedIndexPlain && x.Kind != preflight.PartitionedIndexUnique {
-			return false
-		}
-	}
-	return true
 }
 
 // partitionedRetype runs a statement runsPartitionedRetype admits as the
@@ -141,7 +114,7 @@ func partitionedRetype(ctx context.Context, pool *pgxpool.Pool, st statement.Sta
 	if err != nil {
 		if executor.OutcomeCode(err) == executor.CodePartitionedRetypeIndexShape {
 			v := refusedVerdict(st, partitionedIndexRebuildRefusal(), partitionedRetypeShapeDetail(err))
-			v.PartitionedIndexes = rebuiltIndexes(rs.Decisions)
+			v.PartitionedIndexes = plan.RebuiltPartitionedIndexes(rs.Decisions)
 			logger.Debug("online partitioned retype refused", "reason", string(v.Reason), "cause", string(v.Cause), "elapsed", elapsed)
 			return v, nil
 		}

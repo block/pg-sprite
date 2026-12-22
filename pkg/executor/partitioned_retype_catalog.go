@@ -6,7 +6,9 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/block/pg-sprite/pkg/statement"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 // The catalog reads of the online retype of a partitioned table's column:
@@ -113,6 +115,36 @@ func retypeTableOID(ctx context.Context, q querier, schema, table string) (uint3
 		return 0, fmt.Errorf("read the partitioned table %s: %w", qualifiedName(schema, table), err)
 	}
 	return oid, nil
+}
+
+// carriableRetypeTrees reads the partitioned table st alters and the tree of
+// every partitioned index a retype of columns rebuilds, and refuses, with
+// errRetypeIndexShape, a tree the swap cannot carry across.
+func carriableRetypeTrees(ctx context.Context, pool *pgxpool.Pool, st statement.Statement, columns []string) (uint32, []retypeIndexTree, error) {
+	var (
+		tableOID uint32
+		indexes  []retypeIndexTree
+	)
+	err := briefTx{pool: pool}.read(ctx, "read the partitioned indexes "+st.SQL()+" rebuilds", func(ctx context.Context, q querier) error {
+		var err error
+		if tableOID, err = retypeTableOID(ctx, q, st.Schema(), st.Table()); err != nil {
+			return err
+		}
+		indexes, err = readRetypeIndexTrees(ctx, q, tableOID, columns)
+		return err
+	})
+	if err != nil {
+		return 0, nil, err
+	}
+	if len(indexes) == 0 {
+		return 0, nil, fmt.Errorf("%w: no partitioned index under %s reads a retyped column", errRetypeTreeChanged, qualifiedName(st.Schema(), st.Table()))
+	}
+	for _, idx := range indexes {
+		if err := idx.requireCarriable(); err != nil {
+			return 0, nil, err
+		}
+	}
+	return tableOID, indexes, nil
 }
 
 // retypeIndexRootsSQL selects, in name order, every partitioned index on the

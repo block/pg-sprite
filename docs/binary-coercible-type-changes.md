@@ -492,12 +492,13 @@ relabels only a column that no partitioned index reads, as a key, in an expressi
 predicate, whether the index stands alone or backs a constraint. It reads those indexes off
 the live parent, takes the rewrite route for a column one of them reads, and takes it marked
 unverified when they were not read. `migrate --alter` runs a statement that only retypes such
-columns online when every partitioned index that reads them is plain or unique: it builds a
+columns online when every partitioned index that reads them is plain or unique, and so does
+`migrate --desired` for a file whose plan retypes them: it builds a
 copy of each partition's index with `CREATE INDEX CONCURRENTLY` while writes continue, then
 retypes the column and attaches the copies in place of the partitioned indexes in one brief
 transaction that builds no index, so the index names do not change. Anything else is refused
 with `copy-and-swap-refused` and nothing executed: cause `partitioned-index-rebuild` for an
-index that backs a constraint, a statement with other subcommands, a desired file, a resumed
+index that backs a constraint, a statement with other subcommands, a resumed
 or forced run, or a partition's index whose shape the copy cannot carry, whose
 `partitioned_indexes` names each index that reads the column with its kind and whose detail
 names the path that runs the change (the retype as an `ALTER TABLE` of its own, or only the

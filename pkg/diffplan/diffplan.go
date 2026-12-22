@@ -414,6 +414,9 @@ func referencesUnreachableSchema(con schemadiff.Constraint, foreign []string) bo
 // RoutePartitionedParent runs. That refuses the planner's USING INDEX steps,
 // and before PostgreSQL 18 its NOT VALID step, on a partitioned table, and
 // the concurrent drop of a valid index, and leaves a routed statement alone.
+// A retype of columns plain or unique partitioned indexes read is routed to
+// the online partitioned retype on either side of it, since
+// RoutePartitionedParent refuses no column retype.
 func routePartitionedTarget(report *plan.Report, serverMajor int) error {
 	if err := plan.RouteDesiredPartitionedKeyBuilds(report); err != nil {
 		return err
@@ -422,6 +425,7 @@ func routePartitionedTarget(report *plan.Report, serverMajor int) error {
 		return err
 	}
 	plan.RouteUnfinishedPartitionedIndexDrops(report)
+	plan.RoutePartitionedRetype(report)
 	return plan.RoutePartitionedParent(report, serverMajor)
 }
 
