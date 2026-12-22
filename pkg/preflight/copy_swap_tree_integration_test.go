@@ -156,6 +156,29 @@ func TestCheckCopySwapTreeRefusesAPartitionAnotherRoleOwns(t *testing.T) {
 	assert.NoError(t, err, "the same tree is admitted once the root's owner owns every partition")
 }
 
+// The leaf ceiling counts the leaves that hold rows, at every depth, and not
+// the sub-partitioned events_high between them: the events tree has four
+// partitions and three leaves (events_low, events_high_a, events_high_b), so
+// a ceiling of three admits it and a ceiling of two refuses it with the
+// count.
+func TestCheckCopySwapTreeRefusesMoreLeavesThanTheCeiling(t *testing.T) {
+	f := newCopySwapShapeFixture(t)
+	f.createEventsTree(t)
+
+	env := unlimitedDisk
+	env.MaxPartitions = 3
+	_, err := f.checkTree(t, "events", env)
+	require.NoError(t, err, "three leaves fit a ceiling of three")
+
+	env.MaxPartitions = 2
+	_, err = f.checkTree(t, "events", env)
+	var shapeErr *preflight.UnsupportedCopySwapShapeError
+	require.ErrorAs(t, err, &shapeErr)
+	assert.Equal(t, preflight.CopySwapCausePartitionCount, shapeErr.Cause)
+	assert.Equal(t, "the tree has 3 leaf partitions, more than the ceiling of 2", shapeErr.Detail)
+	require.Len(t, shapeErr.Causes, 1)
+}
+
 // The tree check proves a root and nothing else: a partition is refused as
 // one, with the root to make the change on, and a plain table is
 // ErrNotPartitionTree, since CheckCopySwap is what proves it.

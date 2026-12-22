@@ -34,6 +34,9 @@ type copySwapPartitionFacts struct {
 	// than the root as "schema.partition owned by role": the copy reads the
 	// partitions as the root's owner.
 	otherOwner []string
+	// leaves counts the ordinary-table partitions, at any depth: the leaves
+	// the route copies one by one.
+	leaves int64
 }
 
 // gatherCopySwapPartitionFacts reads the partition facts of the tree rooted
@@ -133,11 +136,12 @@ func gatherCopySwapPartitionFacts(ctx context.Context, db rowQuerier, rootOID ui
 		          FROM parts WHERE parts.relkind OPERATOR(pg_catalog.=) 'r' AND parts.relforcerowsecurity),
 		       (SELECT COALESCE(pg_catalog.array_agg(pg_catalog.concat(parts.name, ' owned by ', pg_catalog.pg_get_userbyid(parts.relowner)) ORDER BY parts.name), '{}')
 		          FROM parts
-		         WHERE parts.relowner OPERATOR(pg_catalog.<>) (SELECT root.relowner FROM pg_catalog.pg_class root WHERE root.oid OPERATOR(pg_catalog.=) $1::pg_catalog.oid))`
+		         WHERE parts.relowner OPERATOR(pg_catalog.<>) (SELECT root.relowner FROM pg_catalog.pg_class root WHERE root.oid OPERATOR(pg_catalog.=) $1::pg_catalog.oid)),
+		       (SELECT pg_catalog.count(*) FROM parts WHERE parts.relkind OPERATOR(pg_catalog.=) 'r')`
 	var p copySwapPartitionFacts
 	err := db.QueryRow(ctx, q, rootOID, EngineSchema).Scan(
 		&p.triggers, &p.rules, &p.foreignKeysOut, &p.foreignKeysIn, &p.dependentViews, &p.publications, &p.subscriptions, &p.dependents,
-		&p.identityNothing, &p.identityIndexes, &p.unlogged, &p.forceRLS, &p.otherOwner)
+		&p.identityNothing, &p.identityIndexes, &p.unlogged, &p.forceRLS, &p.otherOwner, &p.leaves)
 	if err != nil {
 		return copySwapPartitionFacts{}, fmt.Errorf("read partition facts: %w", err)
 	}
@@ -162,6 +166,7 @@ func (f *copySwapShapeFacts) addPartitionFacts(p copySwapPartitionFacts) {
 	f.unloggedPartitions = p.unlogged
 	f.forceRLSPartitions = p.forceRLS
 	f.otherOwnerPartitions = p.otherOwner
+	f.leafPartitions = p.leaves
 }
 
 // isTreeRoot reports whether the table is a partitioned table that is not

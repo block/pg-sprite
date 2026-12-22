@@ -73,6 +73,12 @@ const (
 	// as the table's owner, and the shadow tree the swap puts in its place
 	// is owned by that one role.
 	CopySwapCausePartitionOwner CopySwapRefusalCause = "copy-and-swap-partition-owner"
+	// CopySwapCausePartitionCount means a tree's root has more leaf
+	// partitions than the run's ceiling (CopySwapEnvironment.MaxPartitions)
+	// admits. Every leaf takes a copy, a checksum pass, and renames that the
+	// cutover runs under one lock on the whole tree, so the ceiling bounds
+	// how long that lock is held and how many locks it takes.
+	CopySwapCausePartitionCount CopySwapRefusalCause = "copy-and-swap-partition-count"
 	// CopySwapCauseUnlogged means the table is UNLOGGED, while the shadow
 	// created by LIKE would be permanent.
 	CopySwapCauseUnlogged CopySwapRefusalCause = "copy-and-swap-unlogged"
@@ -122,6 +128,7 @@ func CopySwapRefusalCauses() []CopySwapRefusalCause {
 		CopySwapCausePartitionForeign,
 		CopySwapCausePartitionSchema,
 		CopySwapCausePartitionOwner,
+		CopySwapCausePartitionCount,
 		CopySwapCauseUnlogged,
 		CopySwapCauseForceRLS,
 		CopySwapCauseDependentViews,
@@ -142,7 +149,9 @@ func CopySwapRefusalCauses() []CopySwapRefusalCause {
 // headroom, a short or unmeasured volume — are environmental: the same table
 // is admitted once state outside the engine changes, and no engine release
 // is waited on. So is a partition another role owns: the operator gives it to
-// the table's owner. Every other shape cause is a capability boundary: a wider key
+// the table's owner. So is a tree with more leaves than the run's ceiling:
+// the ceiling is the caller's size policy, raised to admit the same tree.
+// Every other shape cause is a capability boundary: a wider key
 // family, an index replica identity other decoders may rely on, an OID-bound
 // dependent re-pointed at cutover, a persistence or row-security path the
 // engine has not built. A partition named as the target and a tree with a
@@ -154,6 +163,7 @@ func (c CopySwapRefusalCause) Class() refusal.Class {
 	switch c {
 	case CopySwapCauseReplicaIdentity,
 		CopySwapCausePartitionOwner,
+		CopySwapCausePartitionCount,
 		CopySwapCauseLogicalDecodingUnavailable,
 		CopySwapCauseSlotCollision,
 		CopySwapCauseSlotHeadroom,
@@ -292,7 +302,11 @@ type copySwapShapeFacts struct {
 	// that another role than the root owns, each as "schema.partition owned
 	// by role"; empty for every other table.
 	otherOwnerPartitions []string
-	replicaIdentity      string
+	// leafPartitions counts a tree root's leaves, at any depth, that hold
+	// rows here: its ordinary tables, not a partitioned or a foreign
+	// partition. Zero for every other table.
+	leafPartitions  int64
+	replicaIdentity string
 	// replicaIdentityIndex names the index a replica identity of USING
 	// INDEX selects, and is empty for every other identity.
 	replicaIdentityIndex string

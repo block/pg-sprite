@@ -274,13 +274,18 @@ func TestNoNextStepSuggestsDroppingADependent(t *testing.T) {
 	f.otherSchemaPartitions = []string{"archive.orders_2025"}
 	f.otherOwnerPartitions = []string{"public.orders_2025 owned by archiver"}
 	causes := refuseCopySwapShape(f)
-	require.Len(t, causes, len(CopySwapRefusalCauses())-len(environmentCauseRaisedBy)-2,
+	require.Len(t, causes, len(CopySwapRefusalCauses())-len(environmentCauseRaisedBy)-len(treeCauseRaisedBy)-2,
 		"every shape cause but NOTHING, which an index identity excludes, and the partition target, which a root is not")
 
 	partition := supportedCopySwapShape()
 	partition.isPartition = true
 	partition.partitionRoot = "public.orders"
 	causes = append(causes, refuseCopySwapShape(partition)...)
+	for _, ceiling := range []int{1, -1} {
+		count, refused := refusePartitionCount(2, ceiling)
+		require.True(t, refused, ceiling)
+		causes = append(causes, count)
+	}
 	for _, c := range causes {
 		// The "rather than ..." clause names the drop only to rule it out.
 		advice, _, _ := strings.Cut(c.NextStep, "rather than")

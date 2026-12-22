@@ -18,7 +18,8 @@ var ErrNotPartitionTree = errors.New("not the root of a partition tree")
 // CopySwapTarget they mint, whose Tree reports true. The root is held to
 // every rule a plain table is, judged across its partitions (see
 // gatherCopySwapPartitionFacts), less the one cause that names it a
-// partitioned table, and the disk check sizes the whole tree. A partition,
+// partitioned table, and to one a plain table has no part in: no more leaf
+// partitions than env.MaxPartitions. The disk check sizes the whole tree. A partition,
 // a member of an inheritance tree, and a root with any other cause are
 // refused as CheckCopySwapShape refuses them; a table in no tree is
 // ErrNotPartitionTree.
@@ -27,47 +28,69 @@ func CheckCopySwapTree(ctx context.Context, pool *pgxpool.Pool, schema, table st
 	if err != nil {
 		return CopySwapTarget{}, err
 	}
-	shape, err := checkCopySwapTreeShape(ctx, pool, schema, table, role)
+	if role.Tier() != TierCopyAndSwap || role.Owner() == "" {
+		return CopySwapTarget{}, fmt.Errorf("%w: tier %q, owner %q", ErrCopySwapProofMismatch, role.Tier(), role.Owner())
+	}
+	// The shape check of CheckCopySwapShape, decided for a tree root by
+	// copySwapTreeShapeError against the leaf ceiling.
+	facts, err := gatherCopySwapShapeFacts(ctx, pool, schema, table)
 	if err != nil {
 		return CopySwapTarget{}, err
 	}
+	if err := copySwapTreeShapeError(facts, table, env.MaxPartitions); err != nil {
+		return CopySwapTarget{}, err
+	}
+	// INV: ST-6, RF-1, RF-2, RF-3
+	shape := mintCopySwapShape(facts, table, role, true)
 	if err := CheckCopySwapStatisticsAccess(ctx, pool, schema, table, role); err != nil {
 		return CopySwapTarget{}, err
 	}
 	return CheckCopySwapEnvironment(ctx, pool, shape, env)
 }
 
-// checkCopySwapTreeShape is CheckCopySwapShape for a tree root: the same
-// facts, decided by copySwapTreeShapeError, minting a shape whose Tree
-// reports true.
-func checkCopySwapTreeShape(ctx context.Context, pool *pgxpool.Pool, schema, table string, role PrivilegedRole) (CopySwapShape, error) {
-	if role.Tier() != TierCopyAndSwap || role.Owner() == "" {
-		return CopySwapShape{}, fmt.Errorf("%w: tier %q, owner %q", ErrCopySwapProofMismatch, role.Tier(), role.Owner())
-	}
-	facts, err := gatherCopySwapShapeFacts(ctx, pool, schema, table)
-	if err != nil {
-		return CopySwapShape{}, err
-	}
-	if err := copySwapTreeShapeError(facts, table); err != nil {
-		return CopySwapShape{}, err
-	}
-	// INV: ST-6, RF-1, RF-2, RF-3
-	return mintCopySwapShape(facts, table, role, true), nil
-}
-
 // copySwapTreeShapeError decides a tree target: a table in no tree is
 // ErrNotPartitionTree; a declarative root is refused for every shape cause
-// but CopySwapCausePartitioned, which names what this check admits; any
-// other tree member keeps every cause, that one included.
-func copySwapTreeShapeError(f copySwapShapeFacts, table string) error {
+// but CopySwapCausePartitioned, which names what this check admits, and
+// for more leaves than maxPartitions, decided after them; any other tree
+// member keeps every cause, that one included.
+func copySwapTreeShapeError(f copySwapShapeFacts, table string, maxPartitions int) error {
 	if !f.inPartitionOrInheritanceTree() {
 		return fmt.Errorf("%w: %s is a plain table", ErrNotPartitionTree, qualifiedName(f.schema, table))
 	}
 	causes := refuseCopySwapShape(f)
 	if f.isTreeRoot() {
 		causes = withoutCause(causes, CopySwapCausePartitioned)
+		if cause, refused := refusePartitionCount(f.leafPartitions, maxPartitions); refused {
+			causes = append(causes, cause)
+		}
 	}
 	return shapeErrorFrom(f, causes)
+}
+
+// refusePartitionCount refuses a tree with more leaves than the ceiling,
+// DefaultMaxPartitions for zero, and refuses a negative ceiling, which is
+// the caller's wiring error whatever the tree holds.
+func refusePartitionCount(leaves int64, maxPartitions int) (CopySwapShapeCause, bool) {
+	if maxPartitions < 0 {
+		return CopySwapShapeCause{
+			Cause:    CopySwapCausePartitionCount,
+			Detail:   fmt.Sprintf("the leaf partition ceiling is %d; a run must pass a positive ceiling, or zero for the default of %d", maxPartitions, DefaultMaxPartitions),
+			NextStep: "pass a ceiling that is not negative",
+		}, true
+	}
+	ceiling := maxPartitions
+	if ceiling == 0 {
+		ceiling = DefaultMaxPartitions
+	}
+	if leaves <= int64(ceiling) {
+		return CopySwapShapeCause{}, false
+	}
+	return CopySwapShapeCause{
+		Cause:  CopySwapCausePartitionCount,
+		Detail: fmt.Sprintf("the tree has %d leaf partitions, more than the ceiling of %d", leaves, ceiling),
+		NextStep: "copy-and-swap copies every leaf and renames each one under the swap's lock on the whole tree; " +
+			"raise the ceiling to at least " + fmt.Sprint(leaves) + " if the server's lock table has room for the swap, or " + anotherWay,
+	}, true
 }
 
 // withoutCause is causes less every one carrying cause, in order.
