@@ -278,7 +278,7 @@ func TestDryRunTextPartitionedRetype(t *testing.T) {
 	assert.Contains(t, flat, "note[type-rewrite]: alter column type — run as written, the column's new type rebuilds every partition's index on the column under an exclusive lock that blocks reads and writes; pg-sprite retypes it online instead")
 	assert.NotContains(t, flat, "forces a full table rewrite")
 	assert.Contains(t, flat, "will retype the column online instead of running the statement")
-	assert.Contains(t, flat, "this dry run read none of the run's own checks: the table and privilege preflight, the connection the index builds dial, and the shape of each partition's index")
+	assert.Contains(t, flat, "the run checks the table and privilege preflight, the connection the index builds dial, and the shape of each partition's index when it starts, so this plan does not promise them")
 	assert.Contains(t, flat, "when the swap's COMMIT or the table's lock is lost, its outcome is unknown, so inspect the column's type and the indexes before running it again")
 	assert.Contains(t, text, "plan:\n  public.events (PostgreSQL 16.10) — 1 statement, 1 step to run, 0 refused\n")
 	assert.NotContains(t, text, "copy-and-swap:")

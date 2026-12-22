@@ -1649,44 +1649,6 @@ func TestFingerprintCoversPartitionedRetypeExecution(t *testing.T) {
 		"the online retype is not the ALTER as written")
 }
 
-// RoutePartitionedRetype moves an executing copy-and-swap statement to the
-// native route and backend, with the statement as its one step and the
-// partitioned-retype execution, keeps the decisions' copy-and-swap route,
-// and leaves alone a statement that does not go to copy-and-swap and a
-// refused one.
-func TestRoutePartitionedRetypeRoutesOnlyAnExecutingCopySwapStatement(t *testing.T) {
-	const retype = `ALTER TABLE app.events ALTER COLUMN note TYPE varchar(20)`
-	copySwap := plan.Statement{
-		SQL:         retype,
-		Route:       planner.RouteCopyAndSwap,
-		Backend:     router.BackendCopyAndSwap,
-		Disposition: router.DispositionExecute,
-		Decisions:   []planner.Decision{{Route: planner.RouteCopyAndSwap}},
-	}
-
-	r := plan.Report{Disposition: router.DispositionExecute, Statements: []plan.Statement{copySwap}}
-	plan.RoutePartitionedRetype(&r)
-	st := r.Statements[0]
-	assert.Equal(t, planner.RouteNative, st.Route)
-	assert.Equal(t, router.BackendNative, st.Backend)
-	assert.Equal(t, planner.ExecutionPartitionedRetype, st.Execution)
-	assert.Equal(t, []string{retype}, st.ExecSQL)
-	assert.Equal(t, planner.RouteCopyAndSwap, st.Decisions[0].Route, "the decision keeps the route the planner classified")
-
-	native := plan.Statement{SQL: retype, ExecSQL: []string{retype}, Execution: planner.ExecutionAutocommit,
-		Route: planner.RouteNative, Backend: router.BackendNative, Disposition: router.DispositionExecute}
-	r = plan.Report{Disposition: router.DispositionExecute, Statements: []plan.Statement{native}}
-	plan.RoutePartitionedRetype(&r)
-	assert.Equal(t, planner.ExecutionAutocommit, r.Statements[0].Execution, "a native statement is left alone")
-
-	refused := copySwap
-	refused.Disposition = router.DispositionRefuse
-	r = plan.Report{Disposition: router.DispositionRefuse, Statements: []plan.Statement{refused}}
-	plan.RoutePartitionedRetype(&r)
-	assert.Equal(t, router.BackendCopyAndSwap, r.Statements[0].Backend, "a refused statement is left alone")
-	assert.Empty(t, r.Statements[0].Execution)
-}
-
 // A reviewed drop of a partitioned table's index pins the blocking form it
 // runs as: the same refused statement with no step to run, or with the
 // plain drop as an ordinary step, is a different plan, so a pin taken on one

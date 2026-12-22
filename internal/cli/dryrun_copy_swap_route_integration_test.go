@@ -171,6 +171,66 @@ func TestMigrateDryRunPlansAnOpenedCopySwapRetypeLikeApply(t *testing.T) {
 	assert.Equal(t, "bigint", qtyType(t, pool, schema))
 }
 
+// refusedDesiredResult runs the desired-state command, which must end in
+// the refusal exit code whether or not it is a dry run, and returns the
+// result it printed.
+func refusedDesiredResult(t *testing.T, cmd *MigrateCmd) migrate.DesiredResult {
+	t.Helper()
+	var out strings.Builder
+	require.ErrorIs(t, cmd.run(t.Context(), &out), verdict.ErrRefused,
+		"the refusal exit code must not depend on --dry-run")
+	var result migrate.DesiredResult
+	require.NoError(t, json.Unmarshal([]byte(out.String()), &result))
+	return result
+}
+
+// A desired file that adds a column and widens the varchar a partitioned
+// index reads plans the ADD COLUMN and then the online partitioned retype.
+// One partition's index has its own storage parameter, which the copy that
+// would replace it would not carry, so the run refuses the whole plan
+// before the ADD COLUMN commits, and the desired-state dry run, reading the
+// same index trees, ends in that same result.
+func TestMigrateDesiredDryRunRefusesAnOnlineRetypeIndexShapeLikeApply(t *testing.T) {
+	url := testutil.StartPostgres(t)
+	pool, err := dbconn.NewPool(t.Context(), dbconn.Config{URL: url})
+	require.NoError(t, err)
+	t.Cleanup(pool.Close)
+	schema := testutil.NewSchema(t, pool)
+	_, err = pool.Exec(t.Context(), fmt.Sprintf(`
+		CREATE TABLE %[1]s.events (
+			id      bigint NOT NULL,
+			created date NOT NULL,
+			note    varchar(10),
+			PRIMARY KEY (id, created)
+		) PARTITION BY RANGE (created);
+		CREATE TABLE %[1]s.events_2026 PARTITION OF %[1]s.events
+			FOR VALUES FROM ('2026-01-01') TO ('2027-01-01');
+		CREATE INDEX events_note_idx ON %[1]s.events (note);
+		ALTER INDEX %[1]s.events_2026_note_idx SET (fillfactor = 70)`, schema))
+	require.NoError(t, err)
+	desired := `CREATE TABLE events (
+ id bigint NOT NULL,
+ created date NOT NULL,
+ note varchar(20),
+ extra integer,
+ PRIMARY KEY (id, created)
+) PARTITION BY RANGE (created);
+
+CREATE INDEX events_note_idx ON events (note);`
+
+	dryRun := refusedDesiredResult(t, desiredCommand(t, url, schema, desired, "--dry-run"))
+	applied := refusedDesiredResult(t, desiredCommand(t, url, schema, desired))
+
+	assert.Equal(t, verdict.OutcomeRefused, dryRun.Outcome)
+	assert.Equal(t, verdict.CausePartitionedIndexRebuild, dryRun.Cause)
+	assert.Empty(t, dryRun.Verdicts, "whole-plan admission runs no statement")
+	assert.Equal(t, applied, dryRun, "the dry run must report the refusal the run reports")
+	var extra int
+	require.NoError(t, pool.QueryRow(t.Context(), `SELECT count(*) FROM pg_attribute
+		WHERE attrelid = format('%I.events', $1::text)::regclass AND attname = 'extra'`, schema).Scan(&extra))
+	assert.Zero(t, extra, "the ADD COLUMN planned ahead of the retype did not commit")
+}
+
 // A desired file that retypes qty plans the retype through copy-and-swap,
 // and the run refuses the whole plan while the route is closed; the
 // desired-state dry run ends in that same result.
@@ -181,16 +241,8 @@ func TestMigrateDesiredDryRunRefusesAClosedCopySwapPlanLikeApply(t *testing.T) {
  qty bigint NOT NULL
  );`
 
-	run := func(cmd *MigrateCmd) migrate.DesiredResult {
-		var out strings.Builder
-		require.ErrorIs(t, cmd.run(t.Context(), &out), verdict.ErrRefused,
-			"the refusal exit code must not depend on --dry-run")
-		var result migrate.DesiredResult
-		require.NoError(t, json.Unmarshal([]byte(out.String()), &result))
-		return result
-	}
-	dryRun := run(desiredCommand(t, url, schema, desired, "--dry-run"))
-	applied := run(desiredCommand(t, url, schema, desired))
+	dryRun := refusedDesiredResult(t, desiredCommand(t, url, schema, desired, "--dry-run"))
+	applied := refusedDesiredResult(t, desiredCommand(t, url, schema, desired))
 
 	assert.Equal(t, verdict.OutcomeRefused, dryRun.Outcome)
 	assert.Equal(t, verdict.ReasonCopyAndSwapRefused, dryRun.Reason)
