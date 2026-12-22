@@ -60,7 +60,9 @@ func (v *Verifier) begin(ctx context.Context, pool *pgxpool.Pool, options pgx.Tx
 // that the source and shadow are still the relations the proofs describe.
 // Holding even ACCESS SHARE keeps a DROP or rename from completing until the
 // transaction ends, so the identity check stays true for every statement
-// after it. Last, for a copy that evaluates conversion expressions, it
+// after it. For a partition tree's pair it then confirms the two are still
+// a leaf of the tree and a leaf of another (confirmPartitionPair). Last,
+// for a copy that evaluates conversion expressions, it
 // confirms that the catalog they resolve in is still the one the build saw
 // (CO-9).
 func (v *Verifier) guard(ctx context.Context, tx pgx.Tx) error {
@@ -75,6 +77,11 @@ func (v *Verifier) guard(ctx context.Context, tx pgx.Tx) error {
 	}
 	if err := v.confirmRelations(ctx, tx); err != nil {
 		return err
+	}
+	if v.target.Tree() {
+		if err := v.confirmPartitionPair(ctx, tx); err != nil {
+			return err
+		}
 	}
 	return v.confirmResolution(ctx, tx)
 }

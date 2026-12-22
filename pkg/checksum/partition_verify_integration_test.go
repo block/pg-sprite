@@ -1,0 +1,187 @@
+package checksum_test
+
+import (
+	"errors"
+	"math"
+	"testing"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/block/pg-sprite/internal/testutil"
+	"github.com/block/pg-sprite/pkg/checksum"
+	"github.com/block/pg-sprite/pkg/copier"
+	"github.com/block/pg-sprite/pkg/dbconn"
+	"github.com/block/pg-sprite/pkg/preflight"
+)
+
+// treePair is one pair of a partition tree: a source partition and its
+// shadow partition, or the two roots, with the OIDs read from the catalog.
+// The tree's shadow builder does not hand pairs out yet, so the tests read
+// them from a shadow tree they build the way the builder does.
+type treePair struct {
+	schema, source, shadow string
+	sourceOID, shadowOID   uint32
+}
+
+func (p treePair) Schema() string                 { return p.schema }
+func (p treePair) SourceTable() string            { return p.source }
+func (p treePair) ShadowTable() string            { return p.shadow }
+func (p treePair) SourceOID() uint32              { return p.sourceOID }
+func (p treePair) ShadowOID() uint32              { return p.shadowOID }
+func (p treePair) CopyColumns() []string          { return []string{"id", "note"} }
+func (p treePair) Conversions() map[string]string { return nil }
+func (p treePair) ConversionFingerprint() string  { return "" }
+
+// leafChunkRows cuts every pass over a tree's leaf into hundred-row chunks.
+var leafChunkRows = copier.ChunkerOptions{InitialRows: 100, MinRows: 100, MaxRows: 100}
+
+// treeLeaves are the events tree's leaves, each with its shadow leaf.
+var treeLeaves = []string{"events_low", "events_high_a", "events_high_b"}
+
+// createEventsTree builds events, partitioned by RANGE (id), with a leaf
+// holding 1000 rows and a sub-partitioned partition whose two leaves, a
+// level down, hold 500 and 1500; and the shadow tree beside it, with the
+// same columns, key, and bounds under _shadow_ names.
+func (f verifierFixture) createEventsTree(t *testing.T) {
+	t.Helper()
+	f.exec(t, `
+		CREATE TABLE %s.events (
+			id bigint PRIMARY KEY,
+			note text NOT NULL
+		) PARTITION BY RANGE (id)`)
+	f.exec(t, `CREATE TABLE %s.events_low PARTITION OF %s.events FOR VALUES FROM (0) TO (1000)`)
+	f.exec(t, `
+		CREATE TABLE %s.events_high PARTITION OF %s.events
+			FOR VALUES FROM (1000) TO (3000)
+			PARTITION BY RANGE (id)`)
+	f.exec(t, `CREATE TABLE %s.events_high_a PARTITION OF %s.events_high FOR VALUES FROM (1000) TO (1500)`)
+	f.exec(t, `CREATE TABLE %s.events_high_b PARTITION OF %s.events_high FOR VALUES FROM (1500) TO (3000)`)
+	f.exec(t, `
+		INSERT INTO %s.events (id, note)
+		SELECT n, 'event ' || n FROM generate_series(0, 2999) AS n`)
+
+	f.exec(t, `
+		CREATE TABLE %s._shadow_events (LIKE %s.events INCLUDING ALL)
+			PARTITION BY RANGE (id)`)
+	f.exec(t, `CREATE TABLE %s._shadow_events_low PARTITION OF %s._shadow_events FOR VALUES FROM (0) TO (1000)`)
+	f.exec(t, `
+		CREATE TABLE %s._shadow_events_high PARTITION OF %s._shadow_events
+			FOR VALUES FROM (1000) TO (3000)
+			PARTITION BY RANGE (id)`)
+	f.exec(t, `CREATE TABLE %s._shadow_events_high_a PARTITION OF %s._shadow_events_high FOR VALUES FROM (1000) TO (1500)`)
+	f.exec(t, `CREATE TABLE %s._shadow_events_high_b PARTITION OF %s._shadow_events_high FOR VALUES FROM (1500) TO (3000)`)
+}
+
+// pair reads the OIDs of source and shadow and returns them as a pair.
+func (f verifierFixture) pair(t *testing.T, source, shadow string) treePair {
+	t.Helper()
+	p := treePair{schema: f.schema, source: source, shadow: shadow}
+	require.NoError(t, f.pool.QueryRow(t.Context(), `SELECT $1::regclass::oid, $2::regclass::oid`,
+		pgx.Identifier{f.schema, source}.Sanitize(), pgx.Identifier{f.schema, shadow}.Sanitize()).Scan(&p.sourceOID, &p.shadowOID))
+	return p
+}
+
+// prepareTree creates the events tree, proves its root, locks it, and
+// copies every leaf into its shadow leaf, one copier per leaf.
+func (f verifierFixture) prepareTree(t *testing.T) (preflight.CopySwapTarget, *dbconn.TableLockSession) {
+	t.Helper()
+	f.createEventsTree(t)
+	target, err := preflight.CheckCopySwapTree(t.Context(), f.pool, f.schema, "events", preflight.CopySwapEnvironment{FreeDiskBytes: testutil.UnlimitedDisk})
+	require.NoError(t, err)
+	lock := f.lock(t, "events")
+	for _, leaf := range treeLeaves {
+		c, err := copier.NewCopier(target, f.pair(t, leaf, "_shadow_"+leaf), lock, copier.Watermark{}, copier.Options{Workers: 2, Chunker: leafChunkRows})
+		require.NoError(t, err)
+		require.NoError(t, c.Run(t.Context(), f.pool))
+	}
+	return target, lock
+}
+
+// checkLeaf runs one pass over a leaf pair under policy.
+func (f verifierFixture) checkLeaf(t *testing.T, target preflight.CopySwapTarget, lock *dbconn.TableLockSession, leaf string, policy checksum.DivergencePolicy) (checksum.Outcome, error) {
+	t.Helper()
+	v, err := checksum.NewVerifier(target, f.pair(t, leaf, "_shadow_"+leaf), lock, checksum.Options{Chunker: leafChunkRows})
+	require.NoError(t, err)
+	return v.Check(t.Context(), f.pool, copier.NewWatermark(math.MaxInt64), policy)
+}
+
+// A tree is verified one leaf at a time: each pass cuts its chunks from its
+// own source leaf, so a leaf of 500 rows takes five hundred-row chunks and
+// one of 1500 takes fifteen, plus the empty chunk open above the last key
+// that ends every pass, where cutting from the root's 3000 rows would take
+// thirty-one; and each clean pass mints a verified shadow naming its pair.
+func TestVerifierChecksATreeOneLeafAtATime(t *testing.T) {
+	f := newVerifierFixture(t)
+	target, lock := f.prepareTree(t)
+
+	for leaf, rows := range map[string]int64{"events_low": 1000, "events_high_a": 500, "events_high_b": 1500} {
+		outcome, err := f.checkLeaf(t, target, lock, leaf, checksum.DivergenceAbort)
+		require.NoError(t, err, leaf)
+		assert.True(t, outcome.Clean(), leaf)
+		assert.Equal(t, rows, outcome.Report.Rows, leaf)
+		assert.Equal(t, int(rows/100)+1, outcome.Report.Chunks, "%s is cut into its own hundred-row chunks", leaf)
+		verified, ok := outcome.VerifiedShadow()
+		require.True(t, ok, leaf)
+		assert.Equal(t, leaf, verified.Table())
+		assert.Equal(t, "_shadow_"+leaf, verified.Shadow())
+	}
+}
+
+// A difference in one shadow leaf is found by that leaf's pass, in the
+// chunk holding the changed key, and a repair pass recopies that chunk
+// from the source leaf into the shadow leaf; the other leaves' passes read
+// clean throughout.
+func TestVerifierFindsAndRepairsADifferenceInOneLeaf(t *testing.T) {
+	f := newVerifierFixture(t)
+	target, lock := f.prepareTree(t)
+	f.exec(t, `UPDATE %s._shadow_events_high_a SET note = 'corrupted' WHERE id = 1250`)
+
+	_, err := f.checkLeaf(t, target, lock, "events_high_a", checksum.DivergenceAbort)
+	var divergence *checksum.DivergenceError
+	require.ErrorAs(t, err, &divergence)
+	require.Len(t, divergence.Report.Mismatches, 1)
+	chunk := divergence.Report.Mismatches[0].Chunk
+	assert.True(t, chunk.Lower() <= 1250 && 1250 <= chunk.Upper(), "the mismatch [%d, %d] holds key 1250", chunk.Lower(), chunk.Upper())
+	for _, leaf := range []string{"events_low", "events_high_b"} {
+		outcome, err := f.checkLeaf(t, target, lock, leaf, checksum.DivergenceAbort)
+		require.NoError(t, err, leaf)
+		assert.True(t, outcome.Clean(), leaf)
+	}
+
+	outcome, err := f.checkLeaf(t, target, lock, "events_high_a", checksum.DivergenceRepair)
+	require.NoError(t, err)
+	assert.Len(t, outcome.Repairs, 1)
+	outcome, err = f.checkLeaf(t, target, lock, "events_high_a", checksum.DivergenceAbort)
+	require.NoError(t, err)
+	assert.True(t, outcome.Clean(), "the repaired leaf reads clean")
+	var note string
+	require.NoError(t, f.pool.QueryRow(t.Context(), "SELECT note FROM "+pgx.Identifier{f.schema, "_shadow_events_high_a"}.Sanitize()+" WHERE id = 1250").Scan(&note))
+	assert.Equal(t, "event 1250", note)
+}
+
+// The root of a tree holds no rows, so a verifier for its root pair is
+// refused before any pass: a tree is verified one partition at a time.
+func TestVerifierRefusesATreesRootPair(t *testing.T) {
+	f := newVerifierFixture(t)
+	target, lock := f.prepareTree(t)
+
+	_, err := checksum.NewVerifier(target, f.pair(t, "events", "_shadow_events"), lock, checksum.Options{Chunker: leafChunkRows})
+	require.ErrorIs(t, err, checksum.ErrInvariantViolation)
+}
+
+// A leaf detached from the tree after its copy no longer holds the tree's
+// rows, so a clean read of it would vouch for nothing the swap serves: the
+// pass refuses it in its first guarded transaction, and mints no proof.
+func TestVerifierRefusesALeafDetachedFromTheTree(t *testing.T) {
+	f := newVerifierFixture(t)
+	target, lock := f.prepareTree(t)
+	f.exec(t, `ALTER TABLE %s.events DETACH PARTITION %s.events_low`)
+
+	outcome, err := f.checkLeaf(t, target, lock, "events_low", checksum.DivergenceAbort)
+	require.ErrorIs(t, err, checksum.ErrInvariantViolation)
+	var divergence *checksum.DivergenceError
+	assert.False(t, errors.As(err, &divergence), "the refusal is not a finding about the rows")
+	assertNoProofs(t, outcome)
+}
