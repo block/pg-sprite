@@ -106,7 +106,7 @@ func (c ColumnChange) Description() string {
 	case ColumnRetyped:
 		return "is retyped by the plan, which changes the table's row type: a statement a session prepared before the change whose result includes the column, by name, in an expression, or through *, fails with SQLSTATE 0A000 (\"cached plan must not change result type\") until the session prepares it again — listing the columns does not avoid it, so let the driver prepare again or retry the transaction"
 	case ColumnRenamed:
-		return "is the new name the plan gives a column, which changes the table's row type: a statement a session prepared before the change that returns the whole row fails with SQLSTATE 0A000 (\"cached plan must not change result type\") until the session prepares it again, and one that names the column by its old name fails with SQLSTATE 42703 (undefined column) even when prepared again — deploy application code that names the column by its new name together with the rename"
+		return "is the new name the submitted RENAME COLUMN gives a column, which changes the table's row type: a statement a session prepared before the rename that returns the whole row fails with SQLSTATE 0A000 (\"cached plan must not change result type\") until the session prepares it again, and one that names the column by its old name fails with SQLSTATE 42703 (undefined column) even when prepared again — run with --force, the rename breaks every application instance still using the old name the moment it commits, so prefer adding the new column and dropping the old one as separate steps"
 	}
 	return string(c)
 }
@@ -141,7 +141,7 @@ func (k AdvisoryKind) Description() string {
 	case AdvisoryPartitionBoundDiffers:
 		return "exists with another bound than the desired partitions file declares; the plan never re-bounds a partition, so the live bound stays — expected when a partition manager moves a catch-all partition at runtime"
 	case AdvisoryRowTypeChange:
-		return "is added, dropped, or retyped by the plan, which changes the table's row type, so a statement a session prepared on the table before the change can fail after it"
+		return "is added, dropped, retyped, or renamed by the plan, which changes the table's row type, so a statement a session prepared on the table before the change can fail after it"
 	}
 	return string(k)
 }
@@ -191,6 +191,10 @@ type Advisory struct {
 	// Column is the column a row-type-change observation is about: its
 	// new name, for a renamed column.
 	Column string `json:"column,omitempty"`
+	// PreviousColumn is a renamed column's old name, the name a statement
+	// that fails with 42703 after the rename names, on a row-type-change
+	// observation whose Change is ColumnRenamed.
+	PreviousColumn string `json:"previous_column,omitempty"`
 	// Change is how a row-type-change observation's column changes.
 	Change ColumnChange `json:"change,omitempty"`
 }
@@ -198,20 +202,22 @@ type Advisory struct {
 // MarshalJSON writes label on every enum-label-kept advisory, the empty label
 // PostgreSQL accepts included, since the label is what the observation is
 // about, and leaves it off the other kinds. The partition fields, column,
-// and change are written only when set, which is on the partition kinds and
-// row-type-change alone.
+// previous column, and change are written only when set, which is on the
+// partition kinds and row-type-change alone.
 func (a Advisory) MarshalJSON() ([]byte, error) {
 	type wire struct {
-		Kind         AdvisoryKind `json:"kind"`
-		Index        string       `json:"index,omitempty"`
-		Label        *string      `json:"label,omitempty"`
-		Partition    string       `json:"partition,omitempty"`
-		Bound        string       `json:"bound,omitempty"`
-		DesiredBound string       `json:"desired_bound,omitempty"`
-		Column       string       `json:"column,omitempty"`
-		Change       ColumnChange `json:"change,omitempty"`
+		Kind           AdvisoryKind `json:"kind"`
+		Index          string       `json:"index,omitempty"`
+		Label          *string      `json:"label,omitempty"`
+		Partition      string       `json:"partition,omitempty"`
+		Bound          string       `json:"bound,omitempty"`
+		DesiredBound   string       `json:"desired_bound,omitempty"`
+		Column         string       `json:"column,omitempty"`
+		PreviousColumn string       `json:"previous_column,omitempty"`
+		Change         ColumnChange `json:"change,omitempty"`
 	}
-	w := wire{Kind: a.Kind, Index: a.Index, Partition: a.Partition, Bound: a.Bound, DesiredBound: a.DesiredBound, Column: a.Column, Change: a.Change}
+	w := wire{Kind: a.Kind, Index: a.Index, Partition: a.Partition, Bound: a.Bound, DesiredBound: a.DesiredBound,
+		Column: a.Column, PreviousColumn: a.PreviousColumn, Change: a.Change}
 	if a.Kind == AdvisoryEnumLabelKept {
 		w.Label = &a.Label
 	}
@@ -225,7 +231,7 @@ func (a Advisory) MarshalJSON() ([]byte, error) {
 // Subject renders what the advisory is about for an operator: the index by
 // name, the enum label as the SQL literal a file lists it as, or the
 // partition by name with its live bound, and the declared bound when it
-// differs, or the column by name.
+// differs, or the column by name, with its old name when it was renamed.
 func (a Advisory) Subject() string {
 	switch a.Kind {
 	case AdvisoryEnumLabelKept:
@@ -235,6 +241,9 @@ func (a Advisory) Subject() string {
 	case AdvisoryPartitionBoundDiffers:
 		return fmt.Sprintf("partition %q (live %s; file %s)", a.Partition, a.Bound, a.DesiredBound)
 	case AdvisoryRowTypeChange:
+		if a.PreviousColumn != "" {
+			return fmt.Sprintf("column %q (renamed from %q)", a.Column, a.PreviousColumn)
+		}
 		return fmt.Sprintf("column %q", a.Column)
 	}
 	return fmt.Sprintf("index %q", a.Index)

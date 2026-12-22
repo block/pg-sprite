@@ -379,7 +379,8 @@ func (c *MigrateCmd) runDryRun(ctx context.Context, out io.Writer) error {
 }
 
 // alterAdvisories names each column the canonical statement adds, drops,
-// or retypes on the live table described by facts, which changes the
+// retypes, or renames on the live table described by facts (a renamed
+// column by its new name, with its old one), which changes the
 // table's row type and fails the application's prepared statements on it,
 // as a desired-state plan does. An operation that leaves the live table as
 // it is, such as ADD COLUMN IF NOT EXISTS of a column the table has, names

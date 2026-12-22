@@ -480,8 +480,11 @@ PostgreSQL 16:
 A dropped column is a change preparing again does not fix: a statement that
 names the column fails with `42703` until the application stops naming it,
 so deploy code that no longer reads or writes the column before the plan
-drops it. A renamed column fails the same way under its old name, so code
-that names the new one has to ship together with the rename.
+drops it. A renamed column fails the same way under its old name, which the
+advisory carries as `previous_column`: no rolling deploy can switch every
+instance to the new name the moment the rename commits, so prefer adding the
+new column and dropping the old one as separate steps, as the rename's
+refusal says.
 
 A copy-and-swap retype behaves the same as an in-place one. The swap points
 the table's name at the new table, and a prepared statement does not stay on

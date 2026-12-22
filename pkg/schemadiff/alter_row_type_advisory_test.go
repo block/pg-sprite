@@ -72,9 +72,9 @@ func TestAlterRowTypeAdvisoriesDropAndAddSameColumnReportsBoth(t *testing.T) {
 
 // A renamed column keeps its type, but the result of a SELECT * now names
 // it differently, and a statement naming its old name no longer resolves,
-// so the rename reports the column by its new name.
+// so the rename reports the column by its new name and carries the old one.
 func TestAlterRowTypeAdvisoriesRenameColumnNamesTheNewName(t *testing.T) {
-	assert.Equal(t, []Advisory{{Kind: AdvisoryRowTypeChange, Column: "memo", Change: ColumnRenamed}},
+	assert.Equal(t, []Advisory{{Kind: AdvisoryRowTypeChange, Column: "memo", PreviousColumn: "note", Change: ColumnRenamed}},
 		alterAdvisories(t, `ALTER TABLE orders RENAME COLUMN note TO memo`))
 }
 
