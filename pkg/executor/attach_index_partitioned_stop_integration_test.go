@@ -294,3 +294,54 @@ func TestAttachPartitionOnlineNamesWhatItsIndexStepLeftWhenItsLockSessionIsTermi
 		assert.Empty(t, f.tableIndexes(t, "pt150_sa_low"))
 	})
 }
+
+// pt150WithSaNonUnique is pt150WithSa with a plain index on (b, region) in
+// place of the unique one.
+const pt150WithSaNonUnique = `
+	CREATE TABLE %[1]s.pt150 (
+		id bigint NOT NULL,
+		region text NOT NULL,
+		b int NOT NULL
+	) PARTITION BY LIST (region);
+	CREATE TABLE %[1]s.pt150_eu PARTITION OF %[1]s.pt150
+		FOR VALUES IN ('eu');
+	CREATE INDEX pt150_b_region_ix ON %[1]s.pt150 (b, region);
+	CREATE TABLE %[1]s.pt150_sa (
+		id bigint NOT NULL,
+		region text NOT NULL,
+		b int NOT NULL
+	) PARTITION BY RANGE (b);
+	CREATE TABLE %[1]s.pt150_sa_low PARTITION OF %[1]s.pt150_sa
+		FOR VALUES FROM (MINVALUE) TO (100);
+	CREATE TABLE %[1]s.pt150_sa_high PARTITION OF %[1]s.pt150_sa
+		FOR VALUES FROM (100) TO (1000);
+	INSERT INTO %[1]s.pt150_sa SELECT g, 'sa', g FROM generate_series(1, 200) g`
+
+// A plain index's ON ONLY index on the table imposes nothing on a partition
+// created under it later, so a stopped index step keeps it for the rerun
+// and drops nothing. The attach is still coded by the caller's stop, with
+// the typed cancel error naming nothing removed, and the rerun attaches the
+// table.
+func TestAttachPartitionOnlineKeepsANonUniqueIndexWhenItsBuildIsStopped(t *testing.T) {
+	withAttachProofServer(t, func(t *testing.T, newFixture func(t *testing.T) attachProofFixture) {
+		f := newFixture(t)
+		f.exec(t, pt150WithSaNonUnique)
+		table := derivedPartitionIndexName("pt150_b_region_ix", f.parentOIDOf(t, "pt150_sa"))
+		leaf := derivedPartitionIndexName(table, f.parentOIDOf(t, "pt150_sa_low"))
+		s := f.stallAttachIndexBuild(t, "pt150", attachPt150SaOnline, "pt150_sa_low", leaf)
+
+		_, out := s.stop(t, s.cancel)
+
+		cancelled := requireAttachCancel(t, out, CodeCancelledByCaller)
+		assert.Empty(t, cancelled.Removed)
+		assert.Empty(t, cancelled.Remaining)
+		assert.Contains(t, f.tableIndexes(t, "pt150_sa"), table, "the table's ON ONLY index stays for the rerun")
+		assert.Empty(t, f.partitionBound(t, "pt150_sa"), "the table is not attached")
+
+		s.release()
+		rep, err := f.attachOnlineTo(t, "pt150", f.pool, attachPt150SaOnline, attachFlowOptions, RunStep{})
+		require.NoError(t, err)
+		assert.True(t, rep.Attached)
+		assert.Equal(t, "FOR VALUES IN ('sa')", f.partitionBound(t, "pt150_sa"))
+	})
+}
