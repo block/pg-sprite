@@ -13,6 +13,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/block/pg-sprite/pkg/copier"
+	"github.com/block/pg-sprite/pkg/dbconn"
 	"github.com/block/pg-sprite/pkg/decode"
 	"github.com/block/pg-sprite/pkg/executor"
 	"github.com/block/pg-sprite/pkg/schemachange"
@@ -132,5 +133,28 @@ func TestCopySwapRunVerdictForALockTimeout(t *testing.T) {
 		assert.Equal(t, executor.CodeCancelledByCaller, copySwapFailureCode(errors.Join(lockTimeout, context.Canceled)))
 		assert.Equal(t, executor.CodeSlotLagExceeded, copySwapFailureCode(errors.Join(lockTimeout, lag)))
 		assert.Equal(t, executor.CodeInvariantViolation, copySwapFailureCode(errors.Join(lockTimeout, schemachange.ErrInvariantViolation)))
+	})
+
+	// A code the executor types outranks the lock timeout too: a refused
+	// table lock acquisition and a commit whose outcome is unknown each keep
+	// their own code, which the host branches on before any lock budget.
+	t.Run("a lock timeout beside an executor-typed code keeps that code", func(t *testing.T) {
+		lockTimeout := &pgconn.PgError{Code: "55P03", Message: "canceling statement due to lock timeout"}
+		held := &dbconn.TableLockHeldError{Schema: "billing", Table: "orders", Holder: dbconn.TableLockHolder{PID: 4242}}
+		assert.Equal(t, executor.CodeTableLockHeld,
+			copySwapFailureCode(fmt.Errorf("run billing.orders: %w", errors.Join(held, lockTimeout))))
+		unknown := &executor.CommitOutcomeUnknownError{Err: lockTimeout}
+		assert.Equal(t, executor.CodeCommitOutcomeUnknown,
+			copySwapFailureCode(fmt.Errorf("run billing.orders: %w", unknown)))
+	})
+
+	// A capture's lock timeout and a copy's data fault can stop the run
+	// together, joined in either order. The rows fail the same way on a
+	// rerun, so the data fault wins, never the retryable lock budget.
+	t.Run("a lock timeout joined with a data fault in either order is a data fault", func(t *testing.T) {
+		lockTimeout := fmt.Errorf("capture: %w", &pgconn.PgError{Code: "55P03", Message: "canceling statement due to lock timeout"})
+		overflow := fmt.Errorf("copy chunk 4: %w", &pgconn.PgError{Code: "22003", Message: "numeric field overflow"})
+		assert.Equal(t, executor.CodeDataFault, copySwapFailureCode(errors.Join(lockTimeout, overflow)))
+		assert.Equal(t, executor.CodeDataFault, copySwapFailureCode(errors.Join(overflow, lockTimeout)))
 	})
 }

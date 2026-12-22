@@ -33,6 +33,20 @@ func TestIsDataFaultMatchesTheTwoDataClassesOnly(t *testing.T) {
 			err:  errors.Join(context.Canceled, &pgconn.PgError{Code: "23502"}),
 			want: true,
 		},
+		"22003 joined behind a capture's 55P03 lock timeout": {
+			err: errors.Join(fmt.Errorf("capture: %w", &pgconn.PgError{Code: "55P03"}),
+				fmt.Errorf("copy chunk: %w", &pgconn.PgError{Code: "22003"})),
+			want: true,
+		},
+		"22003 joined ahead of a capture's 55P03 lock timeout": {
+			err: errors.Join(fmt.Errorf("copy chunk: %w", &pgconn.PgError{Code: "22003"}),
+				fmt.Errorf("capture: %w", &pgconn.PgError{Code: "55P03"})),
+			want: true,
+		},
+		"55P03 joined beside a 40P01 deadlock": {
+			err:  errors.Join(&pgconn.PgError{Code: "55P03"}, &pgconn.PgError{Code: "40P01"}),
+			want: false,
+		},
 		"23505 unique_violation": {
 			err:  &pgconn.PgError{Code: "23505"},
 			want: true,
