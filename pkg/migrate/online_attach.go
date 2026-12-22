@@ -111,8 +111,9 @@ func attachScans(rep executor.AttachPartitionReport) *verdict.AttachScans {
 }
 
 // attachTransactionDetail says what the ATTACH's brief transaction read:
-// nothing, or the tables PostgreSQL scanned because it did not take their
-// proof CHECK as implying the bound.
+// nothing, or the tables it may have scanned because PostgreSQL did not
+// confirm it took their proof CHECK as implying the bound. A scan reported
+// not skipped is unconfirmed, not proven (executor.AttachScanNotSkipped).
 func attachTransactionDetail(rep executor.AttachPartitionReport) string {
 	var scanned []string
 	if rep.TableScan == executor.AttachScanNotSkipped {
@@ -124,8 +125,8 @@ func attachTransactionDetail(rep executor.AttachPartitionReport) string {
 	if len(scanned) == 0 {
 		return "in one brief transaction that scanned and built nothing"
 	}
-	return fmt.Sprintf("in one brief transaction that built nothing but scanned %s under ACCESS EXCLUSIVE, "+
-		"because PostgreSQL did not take the proof CHECK as implying the bound", strings.Join(scanned, " and "))
+	return fmt.Sprintf("in one brief transaction that built nothing but may have scanned %s under ACCESS EXCLUSIVE, "+
+		"because PostgreSQL did not confirm it took the proof CHECK as implying the bound", strings.Join(scanned, " and "))
 }
 
 // attachedTablePrivilegeRefusal refuses the online attach when the connected

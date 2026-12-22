@@ -1,8 +1,10 @@
 package executor
 
 import (
+	"fmt"
 	"testing"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -24,6 +26,27 @@ func TestAttachScanOfPinsTheNoticeToTheRelation(t *testing.T) {
 		table,
 		`partition constraint for table "orders_2027_q2" is implied by existing constraints`,
 	}, attachTableImpliedPrefix, "orders_2027"), "two notices of the kind are the partitions', not the table's")
+}
+
+// The session keeps only the notices that say a scan was skipped, at most
+// two of each kind, however many the server sends: other DEBUG1 messages
+// are dropped, and a partitioned table's thousand partition notices keep
+// the table's scan read as not skipped, as all of them would.
+func TestAttachNoticesKeepAtMostTwoOfEachKind(t *testing.T) {
+	collected := &attachNotices{}
+	collected.add(nil, &pgconn.Notice{Message: `verifying table "orders_default"`})
+	collected.add(nil, &pgconn.Notice{Message: `updated partition constraint for default partition "orders_default" is implied by existing constraints`})
+	for i := range 1000 {
+		collected.add(nil, &pgconn.Notice{Message: fmt.Sprintf(`partition constraint for table "orders_2027_%d" is implied by existing constraints`, i)})
+	}
+
+	assert.Equal(t, []string{
+		`updated partition constraint for default partition "orders_default" is implied by existing constraints`,
+		`partition constraint for table "orders_2027_0" is implied by existing constraints`,
+		`partition constraint for table "orders_2027_1" is implied by existing constraints`,
+	}, collected.all())
+	assert.Equal(t, AttachScanNotSkipped, attachScanOf(collected.all(), attachTableImpliedPrefix, "orders_2027_0"))
+	assert.Equal(t, AttachScanSkipped, attachScanOf(collected.all(), attachDefaultImpliedPrefix, "orders_default"))
 }
 
 // The scan facts the server records override the notices: a table with no
