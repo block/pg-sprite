@@ -107,6 +107,9 @@ type BuiltShadow struct {
 	copyColumns            []string
 	conversions            map[string]string
 	conversionFingerprint  string
+	// tree pairs every partition of a partition tree's root with its
+	// shadow partition, and is the zero value for a plain table.
+	tree shadowTree
 }
 
 // Schema is the schema holding both the source and the shadow.
@@ -191,6 +194,15 @@ func (b BuiltShadow) ConversionFingerprint() string { return b.conversionFingerp
 // and the transaction confirms from its own connection that the lock
 // session's backend holds the table before its first write.
 func BuildShadow(ctx context.Context, pool *pgxpool.Pool, lock *dbconn.TableLockSession, target preflight.CopySwapTarget, st statement.Statement, opts Options) (BuiltShadow, error) {
+	if target.Tree() {
+		return BuiltShadow{}, fmt.Errorf("%w: %s.%s is the root of a partition tree, whose shadow BuildShadowTree builds", preflight.ErrCopySwapProofMismatch, target.Schema(), target.Table())
+	}
+	return buildShadowFor(ctx, pool, lock, target, st, opts)
+}
+
+// buildShadowFor is BuildShadow and BuildShadowTree past the check that the
+// proof is the kind each builds.
+func buildShadowFor(ctx context.Context, pool *pgxpool.Pool, lock *dbconn.TableLockSession, target preflight.CopySwapTarget, st statement.Statement, opts Options) (BuiltShadow, error) {
 	if err := opts.validate(); err != nil {
 		return BuiltShadow{}, err
 	}
@@ -240,7 +252,7 @@ func buildShadow(ctx context.Context, pool *pgxpool.Pool, lock *dbconn.TableLock
 		return BuiltShadow{}, err
 	}
 	// INV: ST-6
-	if err := preflight.RecheckCopySwapShape(ctx, tx, target); err != nil {
+	if err := recheckShape(ctx, tx, target); err != nil {
 		return BuiltShadow{}, fmt.Errorf("re-check copy-and-swap shape: %w", err)
 	}
 
@@ -270,7 +282,7 @@ func buildShadow(ctx context.Context, pool *pgxpool.Pool, lock *dbconn.TableLock
 		return BuiltShadow{}, err
 	}
 
-	shadowOID, err := createShadow(ctx, tx, target, shadow, fidelity.Owner)
+	shadowOID, tree, err := createShadowFor(ctx, tx, target, fidelity.Owner)
 	if err != nil {
 		return BuiltShadow{}, err
 	}
@@ -291,6 +303,9 @@ func buildShadow(ctx context.Context, pool *pgxpool.Pool, lock *dbconn.TableLock
 	}
 	if _, err := tx.Exec(ctx, retargeted); err != nil {
 		return BuiltShadow{}, fmt.Errorf("apply schema change to shadow %s.%s: %w", target.Schema(), shadow, err)
+	}
+	if tree, err = reproveShadowTree(ctx, tx, tree, fidelity.Owner); err != nil {
+		return BuiltShadow{}, err
 	}
 	targetModel, err := schemadiff.IntrospectTx(ctx, tx, target.Schema(), shadow)
 	if err != nil {
@@ -353,7 +368,12 @@ func buildShadow(ctx context.Context, pool *pgxpool.Pool, lock *dbconn.TableLock
 	if err := tx.Commit(ctx); err != nil {
 		return BuiltShadow{}, fmt.Errorf("commit shadow build: %w", err)
 	}
-	return newBuiltShadow(target, shadow, oid, shadowOID, sourceModel, targetModel, identities, fidelity, shadowFidelity, carried, resolution)
+	built, err := newBuiltShadow(target, shadow, oid, shadowOID, sourceModel, targetModel, identities, fidelity, shadowFidelity, carried, resolution)
+	if err != nil {
+		return BuiltShadow{}, err
+	}
+	built.tree = tree
+	return built, nil
 }
 
 // newBuiltShadow assembles the proof from what a build or an inspection read

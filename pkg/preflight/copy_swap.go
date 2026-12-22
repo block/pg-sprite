@@ -23,6 +23,10 @@ type copySwapShape struct {
 	// tree is set when CheckCopySwapTree proved the table, the root of a
 	// declarative partition tree, rather than CheckCopySwapShape a plain table.
 	tree bool
+	// maxPartitions is the leaf ceiling the tree check admitted the tree
+	// under (CopySwapEnvironment.MaxPartitions), which a recheck holds the
+	// tree to again; zero for a plain table.
+	maxPartitions int
 }
 
 // CopySwapShape proves that a table has the shape the copy-and-swap route
@@ -106,7 +110,8 @@ func (s copySwapShape) OwnerRole() string { return s.ownerRole }
 // not by CheckCopySwapShape for a plain table. A step that reads or writes
 // the target as one relation must refuse a tree proof: a partitioned root
 // holds no rows of its own. RecheckCopySwapShape, and so BuildShadow,
-// refuses one.
+// refuses one; RecheckCopySwapTreeShape, and so BuildShadowTree, takes
+// only one.
 func (s copySwapShape) Tree() bool { return s.tree }
 
 // zero reports whether the shape was never minted by CheckCopySwapShape.
