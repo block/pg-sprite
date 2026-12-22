@@ -113,8 +113,12 @@ drops by name, and a name alone can never prove which entry it will hit
    `ErrTargetIdentityChanged`. A proof that stops before its rename commits — on its
    own refusal or on the caller's cancel — rolls its transaction back detached from that
    cancel and within five seconds (`sessionCleanupTimeout`); a rollback that cannot
-   finish in that time closes its session instead of returning it to the pool, and the
-   server aborts the transaction with the session.
+   finish in that time closes its session instead of returning it to the pool. Those five
+   seconds bound how long the recovery waits, not how long the server holds the proof's
+   `SHARE UPDATE EXCLUSIVE` lock: a server that never hears the session close keeps it.
+   So the proof's transaction also sets `idle_in_transaction_session_timeout` to five
+   seconds, and the server ends a session left idle in it that long, which aborts the
+   transaction and releases the lock even while the network is still down.
 2. The rename commits, and every invalid index on the table whose name is *exactly* its
    own quarantine name is dropped with `DROP INDEX CONCURRENTLY`, each re-verified by OID
    immediately before and after. The quarantine name can belong to nothing but the entry
