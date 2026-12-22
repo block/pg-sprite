@@ -12,6 +12,7 @@ import (
 	"github.com/block/pg-sprite/pkg/plan"
 	"github.com/block/pg-sprite/pkg/planner"
 	"github.com/block/pg-sprite/pkg/router"
+	"github.com/block/pg-sprite/pkg/schemadiff"
 	"github.com/block/pg-sprite/pkg/statement"
 	"github.com/block/pg-sprite/pkg/verdict"
 )
@@ -248,6 +249,17 @@ func (c *MigrateCmd) runDryRun(ctx context.Context, out io.Writer) error {
 		if err = plan.RouteOnlineAttach(&report); err != nil {
 			return err
 		}
+		// A retype of columns a plain or unique partitioned index reads
+		// runs as the online partitioned retype on apply, not through
+		// copy-and-swap, which the router sent it to, so the dry run plans
+		// that execution.
+		retypes, err := migrate.RunsPartitionedRetype(st, stopped, routed.Statements[0], opts)
+		if err != nil {
+			return err
+		}
+		if retypes {
+			plan.RoutePartitionedRetype(&report)
+		}
 		if err = plan.RoutePartitionedParent(&report, facts.Target.ServerMajor()); err != nil {
 			return err
 		}
@@ -281,6 +293,12 @@ func (c *MigrateCmd) runDryRun(ctx context.Context, out io.Writer) error {
 			// engine builds its shadow from the statement itself, and the
 			// route's preflight above already admitted it.
 			if ps.Route != planner.RouteNative {
+				continue
+			}
+			// The online partitioned retype runs no sequence executor
+			// either: it builds its index copies and runs its swap itself,
+			// and reads the index shapes it carries only when it runs.
+			if ps.Execution == planner.ExecutionPartitionedRetype {
 				continue
 			}
 			admit := migrate.AdmitRoutedSteps
@@ -353,8 +371,31 @@ func (c *MigrateCmd) runDryRun(ctx context.Context, out io.Writer) error {
 			report.Statements[i].ExecSQL = execSQL
 		}
 	}
+	if report.Advisories, err = alterAdvisories(report, canonical, facts.Classifier); err != nil {
+		return err
+	}
 	report.Fingerprint = report.ComputeFingerprint()
 	return c.writeDryRunReport(out, st, report)
+}
+
+// alterAdvisories names each column the canonical statement adds, drops,
+// retypes, or renames on the live table described by facts (a renamed
+// column by its new name, with its old one), which changes the
+// table's row type and fails the application's prepared statements on it,
+// as a desired-state plan does. An operation that leaves the live table as
+// it is, such as ADD COLUMN IF NOT EXISTS of a column the table has, names
+// nothing. Explanatory: the fingerprint does not cover it. A report on a
+// missing table carries none: it has no prepared statements to break, and
+// the plan is refused.
+func alterAdvisories(report plan.Report, canonical string, facts planner.Facts) ([]schemadiff.Advisory, error) {
+	if tableMissing(report) {
+		return nil, nil
+	}
+	ops, err := statement.ParseOps(canonical)
+	if err != nil {
+		return nil, fmt.Errorf("parse operations of %q: %w", canonical, err)
+	}
+	return schemadiff.AlterRowTypeAdvisories(planner.RowTypeOps(ops, facts)), nil
 }
 
 // writeDryRunReport prints the dry run's plan report for st, as JSON or

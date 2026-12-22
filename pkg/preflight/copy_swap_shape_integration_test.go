@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strconv"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/assert"
@@ -395,9 +396,10 @@ func TestCheckCopySwapShapeNamesAnInheritanceChildOnce(t *testing.T) {
 // A partition tree's root is refused as partitioned and, beside that, for
 // each partition the tree copy-and-swap could never rebuild: a foreign
 // table, whose rows live on another server, and a partition in another
-// schema, at any depth. A sub-partitioned partition in the tree is refused
-// as a partition, naming the root to make the change on, and not for the
-// partitions under it. The tree has no primary key, since PostgreSQL
+// schema than the root's, at any depth. A sub-partitioned partition in the
+// tree is refused as a partition, naming the root to make the change on,
+// and for the same tree causes, read from that root, so its refusal says the
+// root is refused too. The tree has no primary key, since PostgreSQL
 // refuses a foreign partition under a parent with a unique index. The
 // wrapper has no handler: defining the foreign table needs none, and
 // nothing here reads through it.
@@ -444,7 +446,7 @@ func TestCheckCopySwapShapeNamesTheTreeCausesFromTheRoot(t *testing.T) {
 	}
 	assert.Equal(t, "1 partition is a foreign table: "+f.schema+".events_old_us",
 		treeCauses[preflight.CopySwapCausePartitionForeign], "found two levels down")
-	assert.Equal(t, "1 partition is in another schema than the table's own: "+archive+".events_old_eu",
+	assert.Equal(t, "1 partition is in another schema than the tree's root: "+archive+".events_old_eu",
 		treeCauses[preflight.CopySwapCausePartitionSchema], "found two levels down")
 	assert.NotContains(t, treeCauses, preflight.CopySwapCausePartitionTarget, "the root is not a partition")
 
@@ -458,9 +460,25 @@ func TestCheckCopySwapShapeNamesTheTreeCausesFromTheRoot(t *testing.T) {
 	assert.Equal(t, []preflight.CopySwapRefusalCause{
 		preflight.CopySwapCausePartitioned,
 		preflight.CopySwapCausePartitionTarget,
+		preflight.CopySwapCausePartitionForeign,
+		preflight.CopySwapCausePartitionSchema,
 		preflight.CopySwapCausePKUnsupported,
-	}, causes, "a partition is judged as one, and its missing key as any table's")
+	}, causes, "a partition is judged as one, with its root's tree causes, and its missing key as any table's")
+	assert.Equal(t, "1 partition is a foreign table: "+f.schema+".events_old_us", shapeErr.Causes[2].Detail)
 	assert.Equal(t, "the table is a partition of the tree rooted at "+f.schema+".events", shapeErr.Causes[1].Detail)
+
+	// A leaf partition has no partitions of its own: its tree causes come
+	// from its root's tree alone.
+	_, err = f.check(t, "events_recent")
+	require.ErrorAs(t, err, &shapeErr)
+	leafCauses := map[preflight.CopySwapRefusalCause]string{}
+	for _, c := range shapeErr.Causes {
+		leafCauses[c.Cause] = c.Detail
+	}
+	assert.Equal(t, "1 partition is a foreign table: "+f.schema+".events_old_us",
+		leafCauses[preflight.CopySwapCausePartitionForeign], "read from the root")
+	assert.Equal(t, "1 partition is in another schema than the tree's root: "+archive+".events_old_eu",
+		leafCauses[preflight.CopySwapCausePartitionSchema], "read from the root")
 
 	// The dry run's proof-free check reads the same facts.
 	err = preflight.CheckCopySwapPartitioning(t.Context(), f.pool, f.schema, "events")
@@ -708,6 +726,42 @@ func TestCheckCopySwapShapeSetsAsideTheEnginesOwnTriggerOnAPartition(t *testing.
 
 	_, err = f.check(t, "ev")
 	requireOnlyCopySwapCause(t, err, preflight.CopySwapCausePartitioned, "the table is a partitioned parent")
+}
+
+// The tree causes are read from the catalog alone, taking no lock on the
+// partitions they describe: with another session holding ACCESS EXCLUSIVE
+// on a sibling, as a DETACH or a rewrite does, a leaf's dry-run check and
+// its full shape check still return the typed refusal at once rather than
+// queue behind that lock.
+func TestCheckCopySwapShapeReadsTheTreeWithoutLockingItsPartitions(t *testing.T) {
+	f := newCopySwapShapeFixture(t)
+	f.exec(t, `
+		CREATE TABLE %s.events (
+			id bigint NOT NULL
+		) PARTITION BY RANGE (id)`)
+	f.exec(t, `CREATE TABLE %s.events_a PARTITION OF %[1]s.events FOR VALUES FROM (0) TO (1000)`)
+	f.exec(t, `CREATE TABLE %s.events_b PARTITION OF %[1]s.events FOR VALUES FROM (1000) TO (2000)`)
+
+	holder, err := f.pool.Begin(t.Context())
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		if err := holder.Rollback(context.WithoutCancel(t.Context())); err != nil {
+			t.Logf("release the sibling's lock: %v", err)
+		}
+	})
+	_, err = holder.Exec(t.Context(), fmt.Sprintf(`LOCK TABLE %s.events_b IN ACCESS EXCLUSIVE MODE`, f.schema))
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	err = preflight.CheckCopySwapPartitioning(ctx, f.pool, f.schema, "events_a")
+	var shapeErr *preflight.UnsupportedCopySwapShapeError
+	require.ErrorAs(t, err, &shapeErr, "the dry run's check waited on the sibling's lock")
+	assert.Equal(t, preflight.CopySwapCausePartitioned, shapeErr.Cause)
+
+	_, err = f.check(t, "events_a")
+	require.ErrorAs(t, err, &shapeErr, "the shape check waited on the sibling's lock")
+	assert.Contains(t, shapeErr.Error(), string(preflight.CopySwapCausePartitionTarget))
 }
 
 // A foreign key from a table to itself is one foreign key: it is named once,

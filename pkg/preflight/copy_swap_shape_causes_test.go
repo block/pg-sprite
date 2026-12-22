@@ -173,17 +173,29 @@ func TestPartitionTargetCauseNamesTheRoot(t *testing.T) {
 	assert.Equal(t, "copy-and-swap rebuilds a partition tree from its root; make the change on public.events, which carries it to every partition", c.NextStep)
 }
 
-// A sub-partitioned partition is judged as a partition only: the foreign
-// and other-schema partitions under it are reported when the change names
-// the root, whose tree holds them too.
-func TestPartitionTargetIsJudgedAsAPartitionOnly(t *testing.T) {
+// A partition named as the target is refused as one, and then for every
+// partition of its root's tree that the root would be refused for, so the
+// refusal says up front that the root its next step names is refused too.
+// The tree causes follow in decision order: foreign before other-schema.
+func TestTreeCausesAreListedInDecisionOrder(t *testing.T) {
 	f := supportedCopySwapShape()
 	f.relkind = "p"
+	f.foreignPartitions = []string{"public.events_old_us"}
+	f.otherSchemaPartitions = []string{"archive.events_old_eu"}
+	assert.Equal(t, []CopySwapRefusalCause{
+		CopySwapCausePartitioned,
+		CopySwapCausePartitionForeign,
+		CopySwapCausePartitionSchema,
+	}, causesOf(f), "the root")
+
 	f.isPartition = true
 	f.partitionRoot = "public.events"
-	f.foreignPartitions = []string{"public.events_2025_remote"}
-	f.otherSchemaPartitions = []string{"archive.events_2025_01"}
-	assert.Equal(t, CopySwapCausePartitionTarget, treeCause(t, f).Cause)
+	assert.Equal(t, []CopySwapRefusalCause{
+		CopySwapCausePartitioned,
+		CopySwapCausePartitionTarget,
+		CopySwapCausePartitionForeign,
+		CopySwapCausePartitionSchema,
+	}, causesOf(f), "a partition of the same tree")
 }
 
 // Foreign partitions and partitions in another schema are counted in the
@@ -205,10 +217,10 @@ func TestTreePartitionCausesAgreeInNumber(t *testing.T) {
 	f.otherSchemaPartitions = []string{"archive.events_2025"}
 	c = treeCause(t, f)
 	assert.Equal(t, CopySwapCausePartitionSchema, c.Cause)
-	assert.Equal(t, "1 partition is in another schema than the table's own: archive.events_2025", c.Detail)
+	assert.Equal(t, "1 partition is in another schema than the tree's root: archive.events_2025", c.Detail)
 
 	f.otherSchemaPartitions = []string{"archive.events_2024", "archive.events_2025"}
-	assert.Equal(t, "2 partitions are in another schema than the table's own: archive.events_2024, archive.events_2025", treeCause(t, f).Detail)
+	assert.Equal(t, "2 partitions are in another schema than the tree's root: archive.events_2024, archive.events_2025", treeCause(t, f).Detail)
 }
 
 // A tree root's whole-table causes name the partitions their setting is on,
