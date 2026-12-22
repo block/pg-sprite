@@ -325,19 +325,21 @@ per-operation status.
 
 The online retype of a partitioned parent's column (the row "Retyping a column a partitioned
 parent's index reads" in the [table at the top of this page](#current-limitations)) has two
-outcome codes of its own for a run that does not retype the column. Library callers match them
-on the exported sentinels with `errors.Is`.
+outcome codes of its own for a run that does not retype the column. A caller of
+`executor.RetypePartitionedColumn` matches both on the exported sentinels with `errors.Is`. A
+caller of `migrate.Run` gets the index shape refusal as a refused verdict with a nil error, so it
+routes on the verdict's `cause`, and matches `ErrRetypeTreeChanged` on the returned error.
 
 | Outcome code | Sentinel | What it means for the operator |
 | --- | --- | --- |
 | `partitioned-retype-index-shape` | `executor.ErrRetypeIndexShape` | Refused: an index the retype would carry across has a shape or setting the copy that replaces it cannot have. The column keeps its type and the indexes are unchanged. Every index is checked before the first copy is built, so the refusal leaves no copy behind unless an index it checked was dropped or renamed while earlier copies were built. `migrate` reports it as `copy-and-swap-refused`, cause `partitioned-index-rebuild`, with the reason in the detail. Rerunning gives the same refusal until the index changes. |
-| `partitioned-retype-tree-changed` | `executor.ErrRetypeTreeChanged` | The partition tree or the partitioned indexes reading the column changed between the copies' builds and the swap, such as a new partition or a new partitioned index, or no partitioned index read the column when the run began. The message names the table, indexes, or partitions involved. The swap rolls back before it drops anything, so the column and the indexes are unchanged. Rerun the same statement: it keeps the copies already built, builds what changed, and swaps. `migrate` reports it as a failed verdict with this code. |
+| `partitioned-retype-tree-changed` | `executor.ErrRetypeTreeChanged` | The partition tree or the partitioned indexes reading the column changed between the copies' builds and the swap, such as a new partition or a new partitioned index, The message names the table, indexes, or partitions involved. The swap rolls back before it drops anything, so the column and the indexes are unchanged. Rerun the same statement: it keeps the copies already built, builds what changed, and swaps. The same code also means no partitioned index read the column when the run began; nothing was built, and rerunning the same call refuses again, so plan the statement again instead (`migrate` does, and takes the native route). `migrate` reports it as a failed verdict with this code. |
 
 ### Leftover index copies
 
 The copies a stopped or refused run built stay on each leaf partition as standalone indexes
 named `pgsprite_retype_<digest>_p<oid>`: `<digest>` is 16 hex characters derived from the
-partitioned index's name and `<oid>` is the partition's OID. Each copy is a full index on its
+partitioned index's schema-qualified name and `<oid>` is the partition's OID. Each copy is a full index on its
 partition. It uses disk, and every write to the partition maintains it, until a rerun of the
 same statement swaps the copies in under the replaced indexes' names, or until an operator
 drops them.

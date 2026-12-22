@@ -52,6 +52,52 @@ type retypeSwap struct {
 	filenodes map[string]uint32
 }
 
+// addCopies records the copies the run built for the partitioned index
+// root, under its OID, with the name the run read it by.
+func (s *retypeSwap) addCopies(root retypeIndexNode, copies []retypeIndexCopy) {
+	if s.copies == nil {
+		s.copies = make(map[uint32][]retypeIndexCopy)
+		s.builtFor = make(map[uint32]string)
+	}
+	s.copies[root.oid] = copies
+	s.builtFor[root.oid] = root.qualified()
+}
+
+// describeIndexChange names, by OID, the partitioned indexes that read the
+// columns now but had no copies built (gained) and those the copies were
+// built for that no longer read them (lost). A name on both sides is an
+// index dropped and created again under its name, said outright, since the
+// two lists alone read as if nothing changed.
+func describeIndexChange(builtFor, reading map[uint32]string) string {
+	gained := namesMissingFrom(reading, builtFor)
+	lost := namesMissingFrom(builtFor, reading)
+	var parts []string
+	if len(gained) > 0 {
+		parts = append(parts, fmt.Sprintf("gained %q", gained))
+	}
+	if len(lost) > 0 {
+		parts = append(parts, fmt.Sprintf("lost %q", lost))
+	}
+	for _, name := range gained {
+		if slices.Contains(lost, name) {
+			parts = append(parts, fmt.Sprintf("%s was dropped and created again under the same name", name))
+		}
+	}
+	return strings.Join(parts, "; ")
+}
+
+// namesMissingFrom is the sorted names in from whose OIDs other lacks.
+func namesMissingFrom(from, other map[uint32]string) []string {
+	var names []string
+	for oid, name := range from {
+		if _, ok := other[oid]; !ok {
+			names = append(names, name)
+		}
+	}
+	slices.Sort(names)
+	return names
+}
+
 // before locks the tree, proves the copies still cover it, records the
 // storage of every index the statement must keep, and drops the
 // partitioned indexes. It leaves the statement's own search_path in force.
@@ -105,15 +151,14 @@ func (s *retypeSwap) before(ctx context.Context, tx pgx.Tx) error {
 // definition.
 func (s *retypeSwap) requireCovered(ctx context.Context, q querier, trees []retypeIndexTree) error {
 	roots := make([]uint32, 0, len(trees))
-	names := make([]string, 0, len(trees))
+	reading := make(map[uint32]string, len(trees))
 	for _, tree := range trees {
 		roots = append(roots, tree.root().oid)
-		names = append(names, tree.root().qualified())
+		reading[tree.root().oid] = tree.root().qualified()
 	}
-	built := slices.Sorted(maps.Keys(s.copies))
-	if !slices.Equal(slices.Sorted(slices.Values(roots)), built) {
-		return fmt.Errorf("%w: the partitioned indexes reading %s are %q; the copies were built for %q",
-			ErrRetypeTreeChanged, strings.Join(s.columns, ", "), names, slices.Sorted(maps.Values(s.builtFor)))
+	if !slices.Equal(slices.Sorted(slices.Values(roots)), slices.Sorted(maps.Keys(s.copies))) {
+		return fmt.Errorf("%w: of the partitioned indexes reading %s, %s",
+			ErrRetypeTreeChanged, strings.Join(s.columns, ", "), describeIndexChange(s.builtFor, reading))
 	}
 	// One statement reads the partitioned indexes and every copy, so the
 	// reads under the tree's lock do not grow with its leaves.

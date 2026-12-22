@@ -28,10 +28,11 @@ import (
 // ErrRetypeTreeChanged is returned when the partition tree, or the
 // partitioned indexes that read the retyped columns, changed between the
 // copies' builds and the swap: a partition with no copy, a copy whose
-// partition left the tree, or a partitioned index gained or lost. It is
-// also returned when no partitioned index reads a retyped column when the
-// run begins. The swap changes nothing, and a rerun reuses the copies
-// already built and copies what changed.
+// partition left the tree, or a partitioned index gained or lost. The swap
+// changes nothing, and a rerun reuses the copies already built and copies
+// what changed. It is also returned when no partitioned index reads a
+// retyped column when the run begins; nothing was built, and the same call
+// refuses again, so the caller plans the statement again.
 var ErrRetypeTreeChanged = errors.New("the partition tree or its partitioned indexes changed since the copies were built")
 
 // PartitionedRetypeReport says what an online retype of a partitioned
@@ -159,24 +160,21 @@ func runPartitionedRetype(ctx context.Context, pool *pgxpool.Pool, pt preflight.
 		return rep, err
 	}
 
-	copies := make(map[uint32][]retypeIndexCopy, len(indexes))
-	builtFor := make(map[uint32]string, len(indexes))
+	swap := retypeSwap{tableOID: tableOID, schema: pt.Schema(), table: pt.Table(), columns: columns,
+		searchPath: AttemptSearchPath(pt.Schema(), nil)}
 	for _, idx := range indexes {
 		root := idx.root()
 		built, err := buildRetypeIndexCopies(ctx, pool, root.schema, root.name, cb, at.Tracker)
 		if err != nil {
 			return rep, err
 		}
-		copies[root.oid] = built
-		builtFor[root.oid] = root.qualified()
+		swap.addCopies(root, built)
 		rep.Indexes = append(rep.Indexes, retypedIndex(root, built))
 	}
 
 	if at.Tracker != nil {
 		at.Tracker.StartStep(at.Step, progress.OperationBrief, st.SQL())
 	}
-	swap := retypeSwap{tableOID: tableOID, schema: pt.Schema(), table: pt.Table(), columns: columns, copies: copies,
-		builtFor: builtFor, searchPath: AttemptSearchPath(pt.Schema(), nil)}
 	locked, err := nativeLockedTables(st, pt.Schema(), pt.Table())
 	if err != nil {
 		return rep, err
