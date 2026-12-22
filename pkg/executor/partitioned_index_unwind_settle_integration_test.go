@@ -2,6 +2,7 @@ package executor
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"testing"
@@ -80,7 +81,7 @@ func TestStopInterruptedDropCancelsTheDropsBackendAndWaitsForIt(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), sessionCleanupTimeout)
 	defer cancel()
 
-	err = stopInterruptedDrop(ctx, conn, &concurrentDropInterruptedError{pid: pid, sql: statement, err: context.Canceled})
+	err = stopInterruptedDrop(ctx, conn, pid, statement)
 
 	require.NoError(t, err)
 	assert.Zero(t, activeStatements(t, pool, pid, statement), "the backend no longer runs the statement once the stop returns")
@@ -100,24 +101,17 @@ func TestStopInterruptedDropLeavesABackendThatRunsAnotherStatement(t *testing.T)
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
 
-	err = stopInterruptedDrop(ctx, conn, &concurrentDropInterruptedError{
-		pid: pid,
-		sql: `DROP INDEX CONCURRENTLY "s"."i"`,
-		err: context.Canceled,
-	})
+	err = stopInterruptedDrop(ctx, conn, pid, `DROP INDEX CONCURRENTLY "s"."i"`)
 
 	require.Error(t, err, "the wait ends with its context, since the backend never stops")
 	assert.Equal(t, 1, activeStatements(t, pool, pid, other), "a backend running another statement is not cancelled")
 }
 
-// The recovery renamed the failed build's invalid index to its quarantine
-// name before its drop was cut short, and the drop's backend does not stop
-// within the step: here the pid runs another statement, so the wait runs
-// out. The read-back keeps its own part of the step, so the index is still
-// named as it is now, and the message says the name the fault printed is
-// gone.
-func TestSettleFailedLeftoverNamesTheRenamedIndexWhenTheStopRunsOut(t *testing.T) {
-	pool := settlePool(t)
+// renamedLeftover creates an index on a table in a schema of its own and
+// renames it to its quarantine name, as the recovery does before it drops
+// it, and returns its OID, its built name, and its name now.
+func renamedLeftover(t *testing.T, pool *pgxpool.Pool) (oid uint32, built, renamed string) {
+	t.Helper()
 	schema := testutil.NewSchema(t, pool)
 	_, err := pool.Exec(t.Context(), fmt.Sprintf(`
 		CREATE TABLE %[1]s.pt (
@@ -125,23 +119,43 @@ func TestSettleFailedLeftoverNamesTheRenamedIndexWhenTheStopRunsOut(t *testing.T
 		);
 		CREATE INDEX idx_orig ON %[1]s.pt (a)`, pgx.Identifier{schema}.Sanitize()))
 	require.NoError(t, err)
-	before := pgx.Identifier{schema, "idx_orig"}.Sanitize()
-	var oid uint32
-	require.NoError(t, pool.QueryRow(t.Context(), `SELECT $1::regclass::oid`, before).Scan(&oid))
-	_, err = pool.Exec(t.Context(), fmt.Sprintf(`ALTER INDEX %s RENAME TO %s`, before, quarantineName(oid)))
+	built = pgx.Identifier{schema, "idx_orig"}.Sanitize()
+	require.NoError(t, pool.QueryRow(t.Context(), `SELECT $1::regclass::oid`, built).Scan(&oid))
+	_, err = pool.Exec(t.Context(), fmt.Sprintf(`ALTER INDEX %s RENAME TO %s`, built, quarantineName(oid)))
 	require.NoError(t, err)
-	renamed := pgx.Identifier{schema, quarantineName(oid)}.Sanitize()
-	pid := startBusyBackend(t, pool, `SELECT pg_sleep(30)`)
+	return oid, built, pgx.Identifier{schema, quarantineName(oid)}.Sanitize()
+}
+
+// The recovery renamed the failed build's invalid index and its drop was cut
+// short; the recovery already stopped the drop and named the index. The
+// leftover is named as the recovery named it, and the message says the
+// name the fault printed is gone.
+func TestSettleFailedLeftoverNamesTheIndexAnInterruptedRecoveryRenamed(t *testing.T) {
+	pool := settlePool(t)
+	oid, built, renamed := renamedLeftover(t, pool)
 	f := &partitionedIndexFlow{pool: pool}
 
-	got, err := f.settleFailedLeftover(t.Context(), oid, before, &concurrentDropInterruptedError{
-		pid: pid,
-		sql: "DROP INDEX CONCURRENTLY " + before,
-		err: context.Canceled,
-	})
+	got, err := f.settleFailedLeftover(t.Context(), oid, built, &concurrentDropInterruptedError{Index: renamed, err: context.Canceled})
 
 	assert.Equal(t, renamed, got)
-	require.Error(t, err)
+	require.ErrorIs(t, err, context.Canceled)
 	assert.Contains(t, err.Error(), "remove it with DROP INDEX CONCURRENTLY "+renamed)
-	assert.Contains(t, err.Error(), before+" no longer exists")
+	assert.Contains(t, err.Error(), built+" no longer exists")
+}
+
+// The recovery renamed the index and then failed some other way, so the
+// index is read back by OID and named as it is now, with the statement that
+// removes it, and the message says the name the fault printed is gone.
+func TestSettleFailedLeftoverReadsBackTheIndexARecoveryRenamed(t *testing.T) {
+	pool := settlePool(t)
+	oid, built, renamed := renamedLeftover(t, pool)
+	f := &partitionedIndexFlow{pool: pool}
+	failed := errors.New("the recovery failed")
+
+	got, err := f.settleFailedLeftover(t.Context(), oid, built, failed)
+
+	assert.Equal(t, renamed, got)
+	require.ErrorIs(t, err, failed)
+	assert.Contains(t, err.Error(), "remove it with DROP INDEX CONCURRENTLY "+renamed)
+	assert.Contains(t, err.Error(), built+" no longer exists")
 }

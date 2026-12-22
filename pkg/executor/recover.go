@@ -164,8 +164,12 @@ type IndexRecoveryReport struct {
 // (each drop gets what the earlier ones left), and the build gets Overall
 // once more, so the recovery takes at most the lock bound plus twice the
 // budget plus the build's own bounded verdict. In caller-owned mode the
-// caller's cancellation bounds the drops and the build alike. The report's
-// Duration says what was actually spent.
+// caller's cancellation bounds the drops and the build alike. A cancel that
+// ends a drop mid-statement adds at most sessionCleanupTimeout, spent
+// stopping that drop's backend on the server and reading the entry back
+// (settleInterruptedDrop), so the recovery returns at most that long after
+// the cancel and leaves no drop running. The report's Duration says what
+// was actually spent.
 func RebuildAbandonedIndex(ctx context.Context, pool *pgxpool.Pool, sql string, b ConcurrentBudget) (IndexRecoveryReport, error) {
 	start := time.Now()
 	rep, err := recoverAbandonedIndex(ctx, pool, sql, b, recoveryPool{
@@ -183,8 +187,10 @@ func RebuildAbandonedIndex(ctx context.Context, pool *pgxpool.Pool, sql string, 
 // DropAbandonedIndex proves that the invalid index occupying the name in a
 // CREATE INDEX ... CONCURRENTLY statement is abandoned, quarantines it by
 // OID, and drops it concurrently without running the requested build. It has
-// the same admission rules, fail-closed invalid-index verdicts, and proof and
-// drop budgets as RebuildAbandonedIndex. It needs two pool connections: the
+// the same admission rules, fail-closed invalid-index verdicts, proof and
+// drop budgets, and cancel bound as RebuildAbandonedIndex: a cancel that
+// ends a drop mid-statement returns at most sessionCleanupTimeout later,
+// with that drop stopped on the server. It needs two pool connections: the
 // recovery session and a drop session. Build in the returned report is always
 // zero.
 func DropAbandonedIndex(ctx context.Context, pool *pgxpool.Pool, sql string, b ConcurrentBudget) (IndexRecoveryReport, error) {
@@ -490,11 +496,15 @@ func dropQuarantinedIndexes(ctx context.Context, pool *pgxpool.Pool, q querier, 
 		if err != nil {
 			return dropped, skipped, err
 		}
-		d, err := dropQuarantinedIndex(ctx, pool, target, entry, remaining)
+		d, err := dropQuarantinedIndex(ctx, pool, q, target, entry, remaining)
+		if d.IndexOID != 0 {
+			// A drop that finished before its caller's cancel reached it
+			// is recorded, and the cancel still ends the sweep below.
+			dropped = append(dropped, d)
+		}
 		if err != nil {
 			return dropped, skipped, err
 		}
-		dropped = append(dropped, d)
 	}
 	return dropped, skipped, nil
 }
@@ -580,8 +590,10 @@ func listDroppableQuarantinedIndexes(ctx context.Context, q querier, target inde
 // CONCURRENTLY waits for the transactions that can still see the entry the
 // way the build does, so it runs under the same overall budget — but with a
 // per-lock bound the build cannot afford, because a drop cancelled
-// mid-wait leaves the entry exactly as it was for the next sweep.
-func dropQuarantinedIndex(ctx context.Context, pool *pgxpool.Pool, target indexTarget, entry invalidIndex, b ConcurrentBudget) (DroppedIndex, error) {
+// mid-wait leaves the entry exactly as it was for the next sweep. A drop
+// its context ends is stopped on the server before this returns, through q,
+// the recovery's own session (settleInterruptedDrop).
+func dropQuarantinedIndex(ctx context.Context, pool *pgxpool.Pool, q querier, target indexTarget, entry invalidIndex, b ConcurrentBudget) (DroppedIndex, error) {
 	name := quarantineName(entry.oid)
 	ref := pgx.Identifier{target.schema, name}
 	fail := func(cleanup error) error {
@@ -635,7 +647,7 @@ func dropQuarantinedIndex(ctx context.Context, pool *pgxpool.Pool, target indexT
 		outcome := asConcurrentBudgetError(ctx, dropErr, b, elapsed, "drop quarantined index "+ref.Sanitize())
 		if isBoundedOutcome(outcome) {
 			if ctx.Err() != nil {
-				outcome = &concurrentDropInterruptedError{pid: pid, sql: "DROP INDEX CONCURRENTLY " + ref.Sanitize(), err: outcome}
+				return settleInterruptedDrop(ctx, q, target, entry, pid, outcome, elapsed)
 			}
 			return DroppedIndex{}, outcome
 		}
@@ -655,22 +667,6 @@ func dropQuarantinedIndex(ctx context.Context, pool *pgxpool.Pool, target indexT
 	}
 	return DroppedIndex{Schema: target.schema, Index: name, IndexOID: entry.oid, Duration: elapsed}, nil
 }
-
-// concurrentDropInterruptedError is a DROP INDEX CONCURRENTLY whose client
-// gave up because its context ended. The client returns at once and closes
-// the session, asking the server to cancel the statement without waiting
-// for it, so the backend in pid may still be running the drop when this
-// error returns. A caller that must not leave it running stops it by pid,
-// while that backend still runs sql. It matches the cancellation it wraps.
-type concurrentDropInterruptedError struct {
-	pid uint32
-	sql string
-	err error
-}
-
-func (e *concurrentDropInterruptedError) Error() string { return e.err.Error() }
-
-func (e *concurrentDropInterruptedError) Unwrap() error { return e.err }
 
 // isBoundedOutcome reports whether a statement's failure is one of the
 // time-bound outcomes — a budget exhausted, the caller's own cancellation,

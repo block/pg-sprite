@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -27,19 +26,6 @@ func (f partitionedFixture) lockWaits(t *testing.T, tableOID uint32, mode string
 		SELECT EXISTS (SELECT 1 FROM pg_locks
 		                WHERE relation = $1 AND mode = $2 AND NOT granted)`, tableOID, mode).Scan(&waiting))
 	return waiting
-}
-
-// runningConcurrentDrops counts the backends of the fixture's database
-// still executing a DROP INDEX CONCURRENTLY.
-func (f partitionedFixture) runningConcurrentDrops(t *testing.T, pool *pgxpool.Pool) int {
-	t.Helper()
-	var n int
-	require.NoError(t, pool.QueryRow(context.WithoutCancel(t.Context()), `
-		SELECT count(*) FROM pg_stat_activity
-		 WHERE datname = current_database()
-		   AND state = 'active'
-		   AND query LIKE 'DROP INDEX CONCURRENTLY %'`).Scan(&n))
-	return n
 }
 
 // CREATE UNIQUE INDEX pt150_b_region_uq ON pt150 (b, region) stops on
@@ -102,7 +88,10 @@ func TestBuildPartitionedIndexBoundsAnUnwindWhoseLeftoverDropIsCutShort(t *testi
 		time.Sleep(time.Second)
 		require.NoError(t, apHolder.Rollback(context.WithoutCancel(t.Context())))
 	})
-	running := f.runningConcurrentDrops(t, f.pool)
+	running := 0
+	for name := range f.indexesOn(t, "pt150_us") {
+		running += runningConcurrentDrops(t, f.pool, pgx.Identifier{f.schema, name}.Sanitize())
+	}
 	holders.Wait()
 	require.NoError(t, usErr)
 

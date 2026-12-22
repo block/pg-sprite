@@ -234,10 +234,10 @@ flow unwinds before it returns, under the same table lock:
    so a removal that fails is read back by that OID and `Remaining` names the
    index as it is now, with the `DROP INDEX CONCURRENTLY` that removes it; a
    rerun once the rows are corrected recovers it as debris either way. When
-   the cleanup's cap ends that drop, the client returns without waiting for
-   the server, so the build cancels the drop's backend, named by its pid and
-   the statement it still runs, and waits until it provably stopped, before
-   it returns: no drop of the build runs on after it.
+   the cleanup's cap ends that drop, the recovery stops the drop's backend
+   before it returns, as every recovery does when its context ends
+   ([invalid-index recovery](invalid-index-recovery.md#the-automatic-recovery-rebuildabandonedindex-and-dropabandonedindex)),
+   so no drop of the build runs on after it.
 
 Both steps run whatever the other's outcome. The build returns
 `*PartitionedIndexUnwindError`: its `Fault` is the partition's failure, so the
@@ -328,10 +328,10 @@ documents that mention it link here.
   `sessionCleanupTimeout` for what the cap interrupted. That step is the
   rollback of the transaction the cap ended, or, when the cap ended the
   data-fault unwind's `DROP INDEX CONCURRENTLY` of the failed partition's invalid
-  index, the cancel of that drop's backend, the wait until it stopped, and
-  the read-back of the index by OID, on pooled sessions outside any
-  transaction. The read-back keeps the last second of the step for itself,
-  so the index is named as it is now even when the wait runs out.
+  index, the recovery's cancel of that drop's backend, its wait until the
+  backend stopped, and its read-back of the index by OID, on the recovery's
+  own session outside any transaction; when the removal failed some other
+  way, the build's own read-back of the index by OID takes that place.
   The second runs only when the cap ended the removal itself; a cap spent
   before the removal began leaves the index under the name it was built
   with, and nothing to read back. A build cancelled from outside returns at
