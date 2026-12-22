@@ -93,6 +93,9 @@ func TestAttachPartitionOnlineRefusesARangeInvertedUnderTheKeysCollation(t *test
 			// The column's own collation decides the order, with no
 			// COLLATE in the printed key.
 			{"column collation", `word text COLLATE "C"`, `word`},
+			// A key expression naming the collation orders as the
+			// column does.
+			{"expression collation", `word text`, `lower(word) COLLATE "C"`},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				f := newFixture(t)
@@ -315,6 +318,33 @@ func TestAttachPartitionOnlineProvesAKeyExpressionWithAnExplicitCollation(t *tes
 			ATTACH PARTITION words_a_to_m
 			FOR VALUES FROM ('a') TO ('m')`,
 			"FOR VALUES FROM ('a') TO ('m')")
+	})
+}
+
+// A key expression that names both a collation and an operator class,
+// lower(name) COLLATE "C" text_pattern_ops, is proven with the operator
+// class's equality under "C". The DEFAULT partition's 'Zed' lowers to
+// 'zed', outside the new list, so its exclusion holds.
+func TestAttachPartitionOnlineProvesAKeyExpressionWithACollationAndAnOperatorClass(t *testing.T) {
+	withAttachProofServer(t, func(t *testing.T, newFixture func(t *testing.T) attachProofFixture) {
+		f := newFixture(t)
+		f.exec(t, `
+			CREATE TABLE %[1]s.tags (
+				id bigint,
+				name text
+			) PARTITION BY LIST (lower(name) COLLATE "C" text_pattern_ops);
+			CREATE TABLE %[1]s.tags_default PARTITION OF %[1]s.tags DEFAULT;
+			INSERT INTO %[1]s.tags VALUES (1, 'Zed');
+			CREATE TABLE %[1]s.tags_ab (
+				id bigint,
+				name text
+			);
+			INSERT INTO %[1]s.tags_ab VALUES (2, 'A'), (3, 'b')`)
+
+		f.requireAttachesWithoutAScan(t, "tags", "tags_ab", "tags_default", `ALTER TABLE %[1]s.tags
+			ATTACH PARTITION tags_ab
+			FOR VALUES IN ('a', 'b')`,
+			"FOR VALUES IN ('a', 'b')")
 	})
 }
 

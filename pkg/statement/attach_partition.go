@@ -195,7 +195,10 @@ func boundDatum(n *pganalyze.Node) BoundDatum {
 // prints it: a column, by name, or an expression, as the deparser renders
 // its parse tree. Collated and OpClass report an explicit COLLATE or
 // operator class, which the server prints only when they differ from the
-// key's defaults; neither is part of Expression.
+// key's defaults; neither is part of Expression. The executor reads
+// Collated, to compare the key under its collation, and not OpClass: the
+// operator class decides the operators the key compares with, which the
+// executor reads from the catalog.
 type PartitionKeyElem struct {
 	Column     string
 	Expression string

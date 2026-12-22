@@ -45,7 +45,7 @@ var errAttachBoundUnprovable = errors.New("the partition bound cannot be proven 
 // attachKeyColumn is one column of the parent's partition key, rendered.
 type attachKeyColumn struct {
 	// expr is the key as SQL: a quoted column name, or the key expression
-	// in parentheses, as the server printed it.
+	// in parentheses, as the deparser renders it.
 	expr string
 	// typeSQL is the type the proofs cast the bound's values to, as
 	// format_type printed it: the key's type, or for a domain its base
