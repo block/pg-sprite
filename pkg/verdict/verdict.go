@@ -678,9 +678,9 @@ type Verdict struct {
 	FailedStepSQL string `json:"failed_step_sql,omitempty"`
 	// Attempts is how many bounded attempts ran before a lock-budget
 	// refusal, or before a copy-and-swap run stopped because its cutover
-	// spent every lock attempt (code budget-lock-exceeded, or
-	// execution-failed when the last attempt ended on the server's lock
-	// timeout or deadlock refusal), so automation can tell an exhausted
+	// spent every lock attempt (code budget-lock-exceeded, the last
+	// attempt's lock timeout included, or execution-failed when the last
+	// attempt was a deadlock victim), so automation can tell an exhausted
 	// bounded retry from a single cancelled attempt; zero for every other
 	// verdict, including one whose code outranks the spent cutover and a
 	// live copy-and-swap run that a reader or writer outlasted before it

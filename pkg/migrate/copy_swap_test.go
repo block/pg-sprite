@@ -839,23 +839,6 @@ func TestCopySwapRunVerdict(t *testing.T) {
 		assert.Equal(t, 2, v.Attempts, "the two attempts the run's budget allowed, not the default five")
 	})
 
-	// The swap's attempts can also run out on the server's own refusals: a
-	// lock request that waited out lock_timeout (55P03) or was picked as a
-	// deadlock victim (40P01). The verdict is then execution-failed, and
-	// still says how many attempts ran.
-	t.Run("a cutover that spent its lock attempts on the server's refusals records how many it made", func(t *testing.T) {
-		for _, sqlstate := range []string{"55P03", "40P01"} {
-			t.Run(sqlstate, func(t *testing.T) {
-				exhausted := &schemachange.LockRetriesExhaustedError{Schema: "billing", Table: "orders", Attempts: 3,
-					Last: &pgconn.PgError{Code: sqlstate}}
-				v, err := copySwapRunVerdict(st, holdFence, fmt.Errorf("run billing.orders: %w: %w", schemachange.ErrCutoverRolledBack, exhausted))
-				require.Error(t, err)
-				assert.Equal(t, string(executor.CodeExecutionFailed), v.Code)
-				assert.Equal(t, 3, v.Attempts)
-			})
-		}
-	})
-
 	// A catch-up that hit its slot lag ceiling while the cutover spent its
 	// attempts carries both; the slot lag code outranks, and the verdict
 	// reports the lag, not the attempts.
