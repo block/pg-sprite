@@ -437,7 +437,7 @@ func writeExecutionNotes(w *stickyWriter, ps plan.Statement, runner, desiredTabl
 	}
 	if ps.Execution == planner.ExecutionPartitionedRetype {
 		w.diag("note", "", runner+" will retype the column online instead of running the statement, so no partition's index is rebuilt under the tree-wide lock: build a copy of each partition's index that reads the column concurrently while writes continue, then retype the column and attach the copies in place of the partitioned indexes, under their names, in one brief transaction that builds no index")
-		w.diag("note", "", "this dry run read none of the run's own checks: the table and privilege preflight, the connection the index builds dial, and the shape of each partition's index; the run reads them when it starts, and refuses with nothing built an index whose shape it cannot carry, such as a partition's index with its own storage parameters")
+		w.diag("note", "", "the run checks the table and privilege preflight, the connection the index builds dial, and the shape of each partition's index when it starts, so this plan does not promise them; it refuses with nothing built an index whose shape it cannot carry, such as a partition's index with its own storage parameters")
 		w.diag("note", "", "a run that stops before its swap commits, including on a shape that appears while the copies build, leaves the column and the indexes unchanged and keeps the copies it built, which running the same statement again reuses; when the swap's COMMIT or the table's lock is lost, its outcome is unknown, so inspect the column's type and the indexes before running it again")
 		return 1
 	}

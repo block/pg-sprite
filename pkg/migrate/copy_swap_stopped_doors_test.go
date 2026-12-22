@@ -52,6 +52,7 @@ var executingPackages = map[string][]string{
 		"AdmitPartitionedIndexShape",
 		"AdmitPartitionedKey",
 		"AdmitPartitionedKeyShape",
+		"AdmitPartitionedRetype",
 		"AdmitPartitionedUniqueIndex",
 		"AdmitSequenceShape",
 		"Code",

@@ -410,12 +410,13 @@ func referencesUnreachableSchema(con schemadiff.Constraint, foreign []string) bo
 // serverMajor. The order is the contract: a primary key or unique constraint
 // the file adds is routed to the partitioned key build, and a foreign key to
 // the partitioned foreign key build, and the drop of an invalid index, an
-// unfinished partitioned index build's leftover, to its proven drop, and a
-// retype of columns plain or unique partitioned indexes read to the online
-// partitioned retype, before RoutePartitionedParent runs. That refuses the
-// planner's USING INDEX steps, and before PostgreSQL 18 its NOT VALID step,
-// on a partitioned table, and the concurrent drop of a valid index, and
-// leaves a routed statement alone.
+// unfinished partitioned index build's leftover, to its proven drop, before
+// RoutePartitionedParent runs. That refuses the planner's USING INDEX steps,
+// and before PostgreSQL 18 its NOT VALID step, on a partitioned table, and
+// the concurrent drop of a valid index, and leaves a routed statement alone.
+// A retype of columns plain or unique partitioned indexes read is routed to
+// the online partitioned retype on either side of it, since
+// RoutePartitionedParent refuses no column retype.
 func routePartitionedTarget(report *plan.Report, serverMajor int) error {
 	if err := plan.RouteDesiredPartitionedKeyBuilds(report); err != nil {
 		return err

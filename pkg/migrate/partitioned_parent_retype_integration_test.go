@@ -280,6 +280,72 @@ func TestRunKeepsTheClosedRouteCauseForARetypeThatRewrites(t *testing.T) {
 	})
 }
 
+// desiredOrdersWithExtra is retypeOrders' table with note widened to
+// varchar(20) and a column extra added, which the plan adds ahead of the
+// retype.
+const desiredOrdersWithExtra = `CREATE TABLE "orders" (
+    "id" bigint NOT NULL,
+    "day" date NOT NULL,
+    "label" character varying(10),
+    "note" character varying(20),
+    "extra" integer,
+    CONSTRAINT "orders_pkey" PRIMARY KEY (id, day)
+) PARTITION BY RANGE (day);
+
+CREATE INDEX orders_note_idx ON orders USING btree (note);`
+
+// planExecutions lists the execution of each planned statement, in order.
+func planExecutions(report plan.Report) []planner.Execution {
+	executions := make([]planner.Execution, 0, len(report.Statements))
+	for _, ps := range report.Statements {
+		executions = append(executions, ps.Execution)
+	}
+	return executions
+}
+
+// ordersHasColumn reports whether schema.orders has the column.
+func ordersHasColumn(t *testing.T, pool *pgxpool.Pool, schema, column string) bool {
+	t.Helper()
+	var has bool
+	require.NoError(t, pool.QueryRow(t.Context(), `
+		SELECT EXISTS (
+		    SELECT FROM pg_attribute
+		     WHERE attrelid = format('%I.orders', $1::text)::regclass
+		       AND attname = $2
+		       AND NOT attisdropped)`,
+		schema, column).Scan(&has))
+	return has
+}
+
+// A partition's index with its own storage parameter is one the online
+// retype cannot carry across, since the copy that replaces it would not
+// have it. The desired-state door reads that before the plan's first
+// statement, so the plan that adds a column and then retypes note is
+// refused whole: the ADD COLUMN planned ahead of the retype does not
+// commit, and the refusal names the partitioned index, as the run's would.
+func TestRunDesiredRefusesAnIndexShapeBeforeAnyStatementRuns(t *testing.T) {
+	pool, schema := retypeOrders(t)
+	_, err := pool.Exec(t.Context(), fmt.Sprintf(`ALTER INDEX %s.orders_2026_note_idx SET (fillfactor = 70)`, schema))
+	require.NoError(t, err)
+
+	res, err := migrate.RunDesired(t.Context(), pool, migrate.DesiredRequest{
+		Schema:  schema,
+		Desired: parseDesired(t, desiredOrdersWithExtra),
+	}, retypeRunOptions(pool))
+	require.NoError(t, err)
+	assert.Equal(t, verdict.OutcomeRefused, res.Outcome)
+	assert.Equal(t, verdict.CausePartitionedIndexRebuild, res.Cause)
+	assert.Equal(t, []preflight.PartitionedIndex{{
+		Name: pgx.Identifier{schema, "orders_note_idx"}.Sanitize(),
+		Kind: preflight.PartitionedIndexPlain,
+	}}, res.PartitionedIndexes)
+	assert.Equal(t, []planner.Execution{planner.ExecutionAutocommit, planner.ExecutionPartitionedRetype}, planExecutions(res.Plan),
+		"the plan adds the column ahead of the retype")
+	assert.Empty(t, res.Verdicts, "admission refused the plan before any statement ran")
+	assert.False(t, ordersHasColumn(t, pool, schema, "extra"), "the ADD COLUMN planned ahead of the retype did not commit")
+	assert.Equal(t, "character varying(10)", columnTypeOf(t, pool, schema, "orders_2026", "note"))
+}
+
 // The desired-state door reads the same fact: a desired file that widens the
 // unindexed column converges natively, and one that widens the column a
 // plain partitioned index reads converges through the online partitioned
@@ -328,16 +394,21 @@ CREATE INDEX orders_note_idx ON orders USING btree (note);`, label, note)
 			partitionIndexNames(t, pool, schema), "each partition index keeps its name")
 	})
 
+	// The plan adds a column ahead of the retype, so only the admission's
+	// check, not the retype's own, keeps that ADD COLUMN from committing.
 	t.Run("an indexed column stops before anything runs without the connection", func(t *testing.T) {
 		pool, schema := retypeOrders(t)
 		before := indexFilenode(t, pool, schema, "orders_2027_note_idx")
 		res, err := migrate.RunDesired(t.Context(), pool, migrate.DesiredRequest{
 			Schema:  schema,
-			Desired: parseDesired(t, desired("character varying(10)", "character varying(20)")),
+			Desired: parseDesired(t, desiredOrdersWithExtra),
 		}, runOptions())
 		require.ErrorIs(t, err, migrate.ErrConnectionRequired)
 		assert.Equal(t, verdict.OutcomeFailed, res.Outcome)
+		assert.Equal(t, []planner.Execution{planner.ExecutionAutocommit, planner.ExecutionPartitionedRetype}, planExecutions(res.Plan),
+			"the plan adds the column ahead of the retype")
 		assert.Empty(t, res.Verdicts, "no statement was attempted")
+		assert.False(t, ordersHasColumn(t, pool, schema, "extra"), "the ADD COLUMN planned ahead of the retype did not commit")
 		assert.Equal(t, before, indexFilenode(t, pool, schema, "orders_2027_note_idx"), "no partition index was rebuilt")
 		assert.Equal(t, "character varying(10)", columnTypeOf(t, pool, schema, "orders_2027", "note"))
 	})
