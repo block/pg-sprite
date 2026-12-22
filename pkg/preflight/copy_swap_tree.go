@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -42,10 +43,31 @@ func CheckCopySwapTree(ctx context.Context, pool *pgxpool.Pool, schema, table st
 	}
 	// INV: ST-6, RF-1, RF-2, RF-3
 	shape := mintCopySwapShape(facts, table, role, true)
+	shape.maxPartitions = env.MaxPartitions
 	if err := CheckCopySwapStatisticsAccess(ctx, pool, schema, table, role); err != nil {
 		return CopySwapTarget{}, err
 	}
 	return CheckCopySwapEnvironment(ctx, pool, shape, env)
+}
+
+// RecheckCopySwapTreeShape is RecheckCopySwapShape for a proof
+// CheckCopySwapTree minted: inside the caller's transaction it re-reads the
+// root's shape facts and refuses the root when its OID changed, or when it
+// now has a shape cause the tree check refuses, more leaves than the
+// ceiling it was admitted under included. A plain table's proof is
+// ErrCopySwapProofMismatch: RecheckCopySwapShape rechecks it.
+func RecheckCopySwapTreeShape(ctx context.Context, tx pgx.Tx, target CopySwapTarget) error {
+	if !target.tree {
+		return fmt.Errorf("%w: %s is not the root of a partition tree", ErrCopySwapProofMismatch, qualifiedName(target.schema, target.table))
+	}
+	facts, err := gatherCopySwapShapeFacts(ctx, tx, target.schema, target.table)
+	if err != nil {
+		return err
+	}
+	if facts.oid != target.oid {
+		return fmt.Errorf("%w: relation OID changed from %d to %d", ErrCopySwapProofMismatch, target.oid, facts.oid)
+	}
+	return copySwapTreeShapeError(facts, target.table, target.maxPartitions)
 }
 
 // copySwapTreeShapeError decides a tree target: a table in no tree is

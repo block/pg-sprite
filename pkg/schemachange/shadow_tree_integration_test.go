@@ -180,3 +180,26 @@ func TestBuildShadowTreeRefusesAnExistingShadowPartition(t *testing.T) {
 	_, err := buildShadowTree(t.Context(), tx, f.schema, "orders", "postgres")
 	require.ErrorIs(t, err, ErrShadowExists)
 }
+
+// The proof is read again after the user's statement runs on the shadow
+// root: a shadow tree that still mirrors the source re-proves as it was,
+// and one that lost a shadow partition since the build fails closed, so a
+// statement that changed the shadow tree's shape cannot leave a leaf
+// without its pair.
+func TestReproveShadowTreeRefusesAShadowTreeThatChanged(t *testing.T) {
+	f := newShadowTreeFixture(t)
+	f.exec(t, ordersTree)
+	tx := f.begin(t)
+	tree, err := buildShadowTree(t.Context(), tx, f.schema, "orders", "postgres")
+	require.NoError(t, err)
+
+	again, err := reproveShadowTree(t.Context(), tx, tree, "postgres")
+	require.NoError(t, err)
+	assert.Equal(t, tree, again)
+
+	_, err = tx.Exec(t.Context(), `ALTER TABLE `+pgx.Identifier{f.schema, tree.shadowRoot}.Sanitize()+
+		` DETACH PARTITION `+pgx.Identifier{f.schema, ShadowName(f.schema, "orders_low")}.Sanitize())
+	require.NoError(t, err)
+	_, err = reproveShadowTree(t.Context(), tx, tree, "postgres")
+	require.ErrorIs(t, err, ErrInvariantViolation)
+}
