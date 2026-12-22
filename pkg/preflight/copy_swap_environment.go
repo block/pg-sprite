@@ -88,6 +88,11 @@ type CopySwapEnvironment struct {
 	// to the disk requirement; a quiesced run holds no slot, and the value
 	// is ignored.
 	SlotLagCeilingBytes int64
+	// MaxPartitions is the most leaf partitions a partition tree's run may
+	// copy (CopySwapCausePartitionCount). Zero is DefaultMaxPartitions, and
+	// a negative value is refused. Only CheckCopySwapTree reads it; a plain
+	// table has no partitions to count.
+	MaxPartitions int
 	// Held is what a stopped run that this run resumes already holds on
 	// the volume, which the free space the caller measured already
 	// excludes; the disk check requires only what is left to grow. The
@@ -146,6 +151,15 @@ type CopySwapHeld struct {
 // value). It lives here so the disk check counts the same default without
 // importing the package that enforces it.
 const DefaultSlotLagCeiling int64 = 1 << 30
+
+// DefaultMaxPartitions is the leaf ceiling a tree's run enforces when its
+// caller sets none. The swap locks every partition of both trees in one
+// transaction and renames each partition and its indexes there, and every
+// lock it holds fills a slot of the server's shared lock table
+// (max_locks_per_transaction times the connection limit), so the ceiling
+// keeps a tree's swap well inside the default table; it is a conservative
+// bound, not a measured one.
+const DefaultMaxPartitions = 256
 
 // CopySwapEnvironmentError reports that the cluster or the volume cannot
 // carry a copy-and-swap of the proven target. Setting names the server
