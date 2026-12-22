@@ -244,6 +244,22 @@ type AttachPartitionReport struct {
 // When that drop fails, the error names the CHECK and the statement that
 // drops it.
 //
+// A table that is itself partitioned gets a parent's unique index from the
+// partitioned index build, whose ON ONLY index on the table, invalid while
+// the build runs, is still cloned valid and unique onto every partition
+// created under the table. The attach therefore cleans up after that build
+// as BuildPartitionedIndex does: when the build is stopped by the caller or
+// from outside (Tracker.CancelBuild, pg_cancel_backend), its ON ONLY indexes
+// that no partition index is attached to are dropped within
+// sessionCleanupTimeout of the cleanup's start, and the error is a
+// *PartitionedIndexCancelError coded cancelled-by-caller or
+// cancelled-externally; when a partition's rows break the index, the build
+// unwinds (*PartitionedIndexUnwindError). Each ON ONLY index's drop first
+// proves the attach's table lock held by its own session. With that lock lost the
+// attach drops nothing, and the error is a *PartitionedIndexLockLostError,
+// coded invariant-violation, that names each index the build left with its
+// DROP statement. The leaf indexes stay, and the rerun recovers them.
+//
 // A pool smaller than a concurrent index build needs is refused with
 // ErrPoolTooSmall before the lock is taken.
 func AttachPartitionOnline(ctx context.Context, cfg dbconn.Config, pool *pgxpool.Pool, pt preflight.PreflightedTable, sql string, o AttachPartitionOptions) (AttachPartitionReport, error) {
@@ -256,8 +272,11 @@ func AttachPartitionOnline(ctx context.Context, cfg dbconn.Config, pool *pgxpool
 // the index step's concurrent builds runs, the tracker's Progress reads the
 // server's progress of that build, and Tracker.CancelBuild stops it: the
 // run then fails with ErrCancelledExternally inside the *InvalidIndexError
-// the build leaves, and a rerun removes that index and builds it again. The
-// call never calls Start or Finish.
+// the build leaves, and a rerun removes that index and builds it again. On
+// a table that is itself partitioned, that error is inside the
+// *PartitionedIndexCancelError of the table's partitioned index build,
+// coded cancelled-externally (see AttachPartitionOnline). The call never
+// calls Start or Finish.
 func AttachPartitionOnlineAsStep(ctx context.Context, cfg dbconn.Config, pool *pgxpool.Pool, pt preflight.PreflightedTable, sql string, o AttachPartitionOptions, at RunStep) (AttachPartitionReport, error) {
 	if err := at.validate(); err != nil {
 		return AttachPartitionReport{}, err
@@ -286,14 +305,20 @@ func attachPartitionWith(ctx context.Context, cfg dbconn.Config, pool *pgxpool.P
 		start = tracker.Now()
 	}
 	ran := false
-	err = runUnderParentLock(ctx, cfg, pool, pt.Schema(), pt.Table(), "the online attach", func(lockedCtx context.Context) error {
+	var stepErr error
+	err = runUnderParentLockThen(ctx, cfg, pool, pt.Schema(), pt.Table(), "the online attach", func(lockedCtx context.Context) error {
 		ran = true
 		f := attachPartitionFlow{pool: pool, st: st, attach: attach, create: create, searchPath: AttemptSearchPath(pt.Schema(), nil), opts: o, tracker: tracker, runStep: runStep, rep: &rep}
-		return f.run(lockedCtx)
-	})
+		stepErr = f.run(lockedCtx)
+		return stepErr
+	}, afterAttachIndexStop(pt))
 	if !ran {
 		return rep, err
 	}
+	// INV: LK-1 — a lost lock dropped nothing; the error names what the
+	// index step's partitioned build created and left, still coded
+	// invariant-violation.
+	err = withAttachIndexLockLostLeftovers(ctx, err, stepErr)
 	rep.Duration = elapsedSince(tracker, start)
 	return rep, err
 }
