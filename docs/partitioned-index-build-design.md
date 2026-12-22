@@ -552,9 +552,11 @@ ST-7 when a name moved:
   chain, so its own type and code never route an outcome the lost lock
   voids; `ReadBack` says when the read failed and every candidate is listed
   instead.
-- A step's transaction rolls back under a detached context bounded by
-  `sessionCleanupTimeout`, so a cancelled run leaves no transaction open on a
-  pooled connection.
+- A step's transaction rolls back through `rollbackBounded`, the one bound on
+  an executor transaction's rollback after a stop: on a context detached from
+  the stop and capped at `sessionCleanupTimeout`, so a cancelled run leaves no
+  transaction open on a pooled connection. A rollback the cap ends closes its
+  connection, and the pool destroys it rather than reuse it.
 - Catalog reads are `pg_catalog`-qualified (CO-9). Generated SQL quotes every
   identifier with `pgx.Identifier{...}.Sanitize()`.
 

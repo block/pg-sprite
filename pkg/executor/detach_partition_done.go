@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"maps"
-	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -48,9 +47,9 @@ func (t detachTarget) detachedAlready(ctx context.Context, pool *pgxpool.Pool) (
 		return false, fmt.Errorf("begin the already-detached read of %s: %w", t.partition, err)
 	}
 	defer func() {
-		cleanup, stop := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-		defer stop()
-		_ = tx.Rollback(cleanup)
+		// INV: LK-2 — bounded, so a stalled network cannot hold the caller
+		// past its stop.
+		_ = rollbackBounded(ctx, tx)
 	}()
 	standalone, err := t.standaloneTable(ctx, tx)
 	if err != nil {

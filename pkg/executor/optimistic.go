@@ -440,7 +440,9 @@ func executeBoundedAttemptAs(ctx context.Context, pool *pgxpool.Pool, st stateme
 		// the guaranteed ErrTxClosed; on a failure path a rollback error
 		// only means the connection died, and the server aborts the
 		// transaction with its session either way.
-		_ = tx.Rollback(context.WithoutCancel(ctx))
+		// INV: LK-2 — bounded, so a stalled network cannot hold the caller,
+		// and any lock the attempt took on a live session, past its stop.
+		_ = rollbackBounded(ctx, tx)
 	}()
 
 	// INV: LK-2 — budgets are applied inside this transaction regardless of

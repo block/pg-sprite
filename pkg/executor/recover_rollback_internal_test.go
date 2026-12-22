@@ -132,11 +132,11 @@ func stallingPoolConfig(t *testing.T, url string) (*pgxpool.Config, *stallingPro
 	return cfg, proxy
 }
 
-// stopAfterTracer runs onEnd once, as soon as the first statement that
-// starts with after has finished.
+// stopAfterTracer runs onEnd once, with the connection that ran it, as soon
+// as the first statement that starts with after has finished.
 type stopAfterTracer struct {
 	after string
-	onEnd func()
+	onEnd func(*pgx.Conn)
 	mu    sync.Mutex
 	last  string
 	fired bool
@@ -149,12 +149,12 @@ func (s *stopAfterTracer) TraceQueryStart(ctx context.Context, _ *pgx.Conn, d pg
 	return ctx
 }
 
-func (s *stopAfterTracer) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {
+func (s *stopAfterTracer) TraceQueryEnd(_ context.Context, conn *pgx.Conn, _ pgx.TraceQueryEndData) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if !s.fired && strings.HasPrefix(s.last, s.after) {
 		s.fired = true
-		s.onEnd()
+		s.onEnd(conn)
 	}
 }
 
@@ -200,7 +200,7 @@ func TestQuarantineStoppedMidProofGivesWayAndTheServerFreesItsLock(t *testing.T)
 	defer stop()
 	var pid uint32
 	heldAtStop := false
-	cfg.ConnConfig.Tracer = &stopAfterTracer{after: "LOCK TABLE", onEnd: func() {
+	cfg.ConnConfig.Tracer = &stopAfterTracer{after: "LOCK TABLE", onEnd: func(*pgx.Conn) {
 		heldAtStop = heldBy(pid)
 		proxy.stall()
 		stop()

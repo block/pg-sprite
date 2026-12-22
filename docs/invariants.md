@@ -1110,6 +1110,21 @@ disconnects after it still leaves the commit waiting (`pkg/executor/sync_standby
 `TestExecuteNativeRefusesWhenTheRoleCannotSeeTheStandby`,
 `TestExecuteNativeRunsWithSynchronousStandbyConnected`,
 `TestCutoverRefusesWhileSynchronousStandbyMissing`).
+A transaction the executor opens and then abandons, on a stop or a refusal, rolls back through
+`rollbackBounded`, the one bound on an executor transaction's rollback after a stop: on a context
+detached from the stop, so the rollback still reaches the server, and capped at
+`sessionCleanupTimeout` (5 s), so a network that stops delivering cannot hold the caller, or the
+step's lock on a live session, past the stop. A rollback the cap ends closes its connection, and the
+pool destroys it rather than reuse it. The cap bounds the client's wait, not the server's hold: a
+server that never hears the session close keeps its locks until it does
+(`pkg/executor/rollback_bounded.go`;
+`TestAcceptedBlockingStoppedUnderItsLockRollsBackWithinTheCap`,
+`TestBlockingPartitionedIndexDropStoppedUnderItsLockRollsBackWithinTheCap`,
+`TestUnfinishedPartitionedIndexDropStoppedUnderItsLockRollsBackWithinTheCap`,
+`TestDropTableStoppedUnderItsLockRollsBackWithinTheCap`,
+`TestRefreshTableStatisticsStoppedRollsBackWithinTheCap`,
+`TestOptimisticAttemptStoppedRollsBackWithinTheCap`,
+`TestRollbackBoundedGivesWayWhenTheRoundTripStalls`).
 *Source:* [design-principles](design-principles.md#correctness-and-safety), [mysql-vs-postgresql](mysql-vs-postgresql.md#why-ddl-is-dangerous-the-lock-queue);
 CIC exception from the validation review.
 

@@ -7,7 +7,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -160,9 +159,9 @@ func executeRowSecurity(ctx context.Context, pool *pgxpool.Pool, schema string, 
 		return RowSecurityReport{}, fmt.Errorf("begin row security change: %w", err)
 	}
 	defer func() {
-		cleanup, stop := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-		defer stop()
-		_ = tx.Rollback(cleanup)
+		// INV: LK-2 — bounded, so a stalled network cannot hold the caller
+		// past its stop.
+		_ = rollbackBounded(ctx, tx)
 	}()
 	settings := "SET LOCAL lock_timeout = " + strconv.FormatInt(b.LockTimeout.Milliseconds(), 10) + "; SET LOCAL statement_timeout = " + strconv.FormatInt(b.StatementTimeout.Milliseconds(), 10)
 	if _, err := tx.Exec(ctx, settings); err != nil {
