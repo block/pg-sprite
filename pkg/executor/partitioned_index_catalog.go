@@ -422,8 +422,12 @@ func describeRelation(r relationFacts) string {
 		return "a partitioned index on " + qualifiedName(r.schema, r.tableName)
 	case "S":
 		return "a sequence"
-	case "v", "m":
+	case "v":
 		return "a view"
+	case "m":
+		return "a materialized view"
+	case "f":
+		return "a foreign table"
 	default:
 		return "a relation of kind " + r.relkind
 	}

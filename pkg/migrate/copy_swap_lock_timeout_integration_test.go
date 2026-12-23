@@ -34,9 +34,12 @@ const readerReleaseAfter = 2 * time.Second
 // statement is run again with a one-second lock timeout to finish the
 // change. The reader lets go two seconds after the drop starts waiting:
 // under the run's one second the drop has already given up with the
-// server's lock_timeout error, so the run stops failed and the row stays
-// in cutover with the old table on the volume; under the three-second
-// default the drop would outlast the reader and the run would finish.
+// server's lock_timeout error, so the run stops failed under the lock
+// budget's code, budget-lock-exceeded, as a native step's lock wait does,
+// and the row stays in cutover with the old table on the volume; under the
+// three-second default the drop would outlast the reader and the run
+// would finish. The drop is not a cutover attempt, so the verdict reports
+// no attempts.
 func TestCopyAndSwapOldTableDropGivesWayWithinTheRunsLockTimeout(t *testing.T) {
 	f := newCopySwapFixture(t)
 	f.createOrders(t)
@@ -64,7 +67,8 @@ func TestCopyAndSwapOldTableDropGivesWayWithinTheRunsLockTimeout(t *testing.T) {
 	require.ErrorAs(t, err, &pgErr, "the drop stopped on the server's refusal: %v", err)
 	assert.Equal(t, "55P03", pgErr.Code, "the drop gave up on its lock_timeout while the reader still held the old table")
 	assert.Equal(t, verdict.OutcomeFailed, v.Outcome)
-	assert.Equal(t, string(executor.CodeExecutionFailed), v.Code)
+	assert.Equal(t, string(executor.CodeBudgetLockExceeded), v.Code)
+	assert.Zero(t, v.Attempts, "the drop made no cutover attempt")
 	assert.Equal(t, checkpoint.PhaseCutover, f.inspectRow(t).Phase, "the row stays at cutover for the next run to finish")
 	assert.True(t, f.relationExists(t, schemachange.OldName(f.schema, "orders")), "the old table was not dropped")
 }

@@ -148,6 +148,13 @@ const (
 	// exclusively or shared, when the wait for it ran out. Nothing was
 	// planned or executed; RunLockHolders names the holders.
 	ReasonRunLockHeld Reason = "run-lock-held"
+	// ReasonForeignKeyRefused: the run was asked to refuse foreign keys
+	// (--refuse-foreign-keys), and the plan adds one: an ALTER TABLE ... ADD
+	// FOREIGN KEY, or the CREATE TABLE of a new table that declares one. A
+	// foreign key the live table already has is not refused. The project
+	// chose to keep foreign keys out of its schema, so the class is
+	// project-rule; the fix is to remove the key from the file.
+	ReasonForeignKeyRefused Reason = "foreign-key-refused"
 )
 
 // Reasons returns the closed set of non-zero Reason values. It is part of
@@ -170,6 +177,7 @@ func Reasons() []Reason {
 		ReasonDeclarativeForeignKey,
 		ReasonCopyAndSwapRefused,
 		ReasonRunLockHeld,
+		ReasonForeignKeyRefused,
 	}
 }
 
@@ -192,11 +200,15 @@ const (
 	ClassEnvironmental = Class(refusal.ClassEnvironmental)
 	// ClassInvariantViolation reports incoherent engine state.
 	ClassInvariantViolation = Class(refusal.ClassInvariantViolation)
+	// ClassProjectRule means a rule the caller turned on for its project
+	// refused the work, such as --refuse-foreign-keys. pg-sprite would run
+	// it otherwise; the fix is to change the schema or turn the rule off.
+	ClassProjectRule Class = "project-rule"
 )
 
 // Classes returns the closed set of refusal classes.
 func Classes() []Class {
-	return []Class{ClassCapabilityBoundary, ClassNoOnlineSafetyProblem, ClassByDesign, ClassEnvironmental, ClassInvariantViolation}
+	return []Class{ClassCapabilityBoundary, ClassNoOnlineSafetyProblem, ClassByDesign, ClassEnvironmental, ClassInvariantViolation, ClassProjectRule}
 }
 
 // ParseClass validates a refusal class token.
@@ -322,6 +334,12 @@ func Environmental(reason Reason) Refusal {
 // have produced.
 func InvariantViolation(reason Reason) Refusal {
 	return Refusal{class: ClassInvariantViolation, reason: reason}
+}
+
+// ProjectRule classifies a refusal of work pg-sprite would run, made by a
+// rule the caller turned on for its project.
+func ProjectRule(reason Reason) Refusal {
+	return Refusal{class: ClassProjectRule, reason: reason}
 }
 
 // Class returns the refusal's validated class.
@@ -524,9 +542,12 @@ const (
 	// plain table but that here rebuilds every partition's attached index
 	// under ACCESS EXCLUSIVE on the whole tree, so it routes to
 	// copy-and-swap, which the run has not opened and which does not take
-	// a partitioned parent either; nothing was executed. Opening the route
-	// does not run it: dropping the index in a run of its own, retyping the
-	// column, and recreating the index does.
+	// a partitioned parent either, and the online partitioned retype
+	// cannot take it: an index backs a constraint or is of an unknown kind,
+	// the statement carries other subcommands, the run resumes or is
+	// forced, or a leaf index has a shape the retype cannot copy; nothing
+	// was executed. The online retype runs the same statement once its
+	// indexes are plain or unique.
 	CausePartitionedIndexRebuild Cause = "partitioned-index-rebuild"
 	// CauseDefaultWriteWindow: under ReasonUnsupportedStatement, an online
 	// ATTACH PARTITION on a parent with a DEFAULT partition, which the
@@ -657,9 +678,9 @@ type Verdict struct {
 	FailedStepSQL string `json:"failed_step_sql,omitempty"`
 	// Attempts is how many bounded attempts ran before a lock-budget
 	// refusal, or before a copy-and-swap run stopped because its cutover
-	// spent every lock attempt (code budget-lock-exceeded, or
-	// execution-failed when the last attempt ended on the server's lock
-	// timeout or deadlock refusal), so automation can tell an exhausted
+	// spent every lock attempt (code budget-lock-exceeded, the last
+	// attempt's lock timeout included, or execution-failed when the last
+	// attempt was a deadlock victim), so automation can tell an exhausted
 	// bounded retry from a single cancelled attempt; zero for every other
 	// verdict, including one whose code outranks the spent cutover and a
 	// live copy-and-swap run that a reader or writer outlasted before it
@@ -756,6 +777,12 @@ type Verdict struct {
 	// same. ExecutedSQL is empty, and Detail says the same for a reader.
 	// False for every other verdict.
 	AlreadyDetached bool `json:"already_detached,omitempty"`
+	// AttachScans is set on an executed verdict for an online ATTACH
+	// PARTITION or an online CREATE TABLE ... PARTITION OF whose run ran the
+	// ATTACH, and says whether that ATTACH read the attached table's rows,
+	// and the parent's DEFAULT partition's, under ACCESS EXCLUSIVE. Absent
+	// when the run found the table already attached and ran no ATTACH.
+	AttachScans *AttachScans `json:"attach_scans,omitempty"`
 	// AlreadyNotNull is true on an executed verdict for a lone SET NOT NULL
 	// whose column was already NOT NULL on the table and every table below
 	// it, with no helper CHECK of an earlier run left, when the run read the
@@ -822,6 +849,12 @@ type Verdict struct {
 	// stop left the build no ON ONLY index to report, as for a build that
 	// is not unique, which removes nothing.
 	PartitionedIndexCancel *PartitionedIndexCancel `json:"partitioned_index_cancel,omitempty"`
+	// PartitionedIndexLockLost is set on the failed invariant-violation
+	// verdict of a partitioned index build whose table lock was lost: each
+	// index it left, with its table and the statement that removes it.
+	// Detail names the same indexes for a reader. Nil for every other
+	// verdict, and when the build read the catalog back and it held nothing.
+	PartitionedIndexLockLost *PartitionedIndexLockLost `json:"partitioned_index_lock_lost,omitempty"`
 	// SaferIdiom is a native alternative to the refused statement, when one
 	// exists (e.g. CREATE INDEX CONCURRENTLY, ADD CONSTRAINT ... NOT VALID).
 	SaferIdiom string `json:"safer_idiom,omitempty"`
@@ -942,7 +975,8 @@ type Verdict struct {
 	// StatementTimeout is the explicit statement execution budget.
 	StatementTimeout string `json:"statement_timeout,omitempty"`
 	// StatisticsRefresh reports the ANALYZE a committed type change owes
-	// the planner, and on a copy-and-swap verdict the ANALYZE of the new
+	// the planner, an online partitioned retype's included, and on a
+	// copy-and-swap verdict the ANALYZE of the new
 	// table the run made before its swap; nil when a native statement
 	// retyped no column, and when a copy-and-swap run only finished a swap
 	// an earlier run made.
@@ -974,12 +1008,10 @@ type Verdict struct {
 	StandingRun *StandingRun `json:"standing_run,omitempty"`
 	// PartitionedIndexes is set on a refusal with cause
 	// partitioned-index-rebuild and names, in name order, the partitioned
-	// indexes that read the retyped column, each with its kind. The change
-	// runs without the tree-wide lock once none reads the column, so Detail
-	// names dropping them first only when every one is plain
-	// (preflight.PartitionedIndex.Droppable); a unique index, or one that
-	// backs a constraint, leaves only the locked --force run. Nil for every
-	// other verdict.
+	// indexes that read the retyped column, each with its kind. The online
+	// partitioned retype carries a plain or unique index across; Detail
+	// names the ones it cannot (a constraint index, or one of unknown kind),
+	// which leave only the locked --force run. Nil for every other verdict.
 	PartitionedIndexes []preflight.PartitionedIndex `json:"partitioned_indexes,omitempty"`
 }
 
@@ -1044,6 +1076,20 @@ type Verification struct {
 	// held still; the swap compared each and found it equal, or it would
 	// have refused. The count only: the keys themselves are row data.
 	Carried int `json:"carried"`
+}
+
+// AttachScans is whether an online attach's ATTACH skipped its scans, in
+// executor.AttachScan's tokens. Both fields are always present.
+type AttachScans struct {
+	// Table is "skipped" when the ATTACH read none of the attached table's
+	// rows, and "not-skipped" when PostgreSQL did not report taking the
+	// table's proof CHECK as implying the bound, so it may have read its
+	// rows to check them.
+	Table string `json:"table"`
+	// DefaultPartition is the same for the parent's DEFAULT partition, or
+	// "no-default-partition" when there was none to check: the parent has
+	// none, or the attached table is that partition.
+	DefaultPartition string `json:"default_partition"`
 }
 
 // SlotLag is the reading of a live copy-and-swap run's replication slot
