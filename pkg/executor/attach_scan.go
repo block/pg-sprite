@@ -28,13 +28,13 @@ const (
 	// no partition constraint of its own.
 	AttachScanSkipped AttachScan = "skipped"
 	// AttachScanNotSkipped says the server did not report the constraint
-	// implied, so the ATTACH read the table's rows, or its partitions',
-	// under ACCESS EXCLUSIVE: the server did not take the proof CHECK as
-	// implying the bound. For a partitioned table the server reports each
-	// partition it skipped rather than the table, so a table whose
-	// partitions were all skipped, or that shares its name with a
-	// partition below it, is reported not skipped although its rows may
-	// not have been read.
+	// implied, so the ATTACH may have read the table's rows, or its
+	// partitions', under ACCESS EXCLUSIVE: the server did not confirm it
+	// took the proof CHECK as implying the bound. For a partitioned table
+	// the server reports each partition it skipped rather than the table,
+	// so a table whose partitions were all skipped, or that shares its
+	// name with a partition below it, is reported not skipped although
+	// its rows may not have been read.
 	AttachScanNotSkipped AttachScan = "not-skipped"
 	// AttachScanNoDefaultPartition says the parent has no DEFAULT partition for
 	// the ATTACH to check, or the table is attached as that partition.
@@ -142,16 +142,49 @@ func (t attachPartitionTarget) scans(notices []string, facts attachScanFacts) (t
 	return table, deflt
 }
 
-// attachNotices collects the messages of the notices a session receives.
+// attachNotices collects the messages of the notices a session receives
+// that say a scan was skipped, at most two of each kind: attachScanOf reads
+// a kind's scan as skipped only when it holds exactly one notice, so a
+// third changes nothing, and the collection stays bounded however many
+// partitions the server reports or other DEBUG1 messages it sends.
 type attachNotices struct {
 	mu       sync.Mutex
 	messages []string
+	perKind  map[string]int
 }
 
+// attachNoticesPerKind is how many notices of one kind attachNotices keeps.
+const attachNoticesPerKind = 2
+
 func (n *attachNotices) add(_ *pgconn.PgConn, notice *pgconn.Notice) {
+	kind, ok := attachNoticeKind(notice.Message)
+	if !ok {
+		return
+	}
 	n.mu.Lock()
 	defer n.mu.Unlock()
+	if n.perKind == nil {
+		n.perKind = map[string]int{}
+	}
+	if n.perKind[kind] == attachNoticesPerKind {
+		return
+	}
+	n.perKind[kind]++
 	n.messages = append(n.messages, notice.Message)
+}
+
+// attachNoticeKind is the prefix of a notice that says a scan was skipped,
+// and false for every other notice.
+func attachNoticeKind(message string) (string, bool) {
+	if !strings.HasSuffix(message, attachImpliedSuffix) {
+		return "", false
+	}
+	for _, prefix := range []string{attachTableImpliedPrefix, attachDefaultImpliedPrefix} {
+		if strings.HasPrefix(message, prefix) {
+			return prefix, true
+		}
+	}
+	return "", false
 }
 
 func (n *attachNotices) all() []string {
@@ -162,8 +195,9 @@ func (n *attachNotices) all() []string {
 
 // collectAttachNotices runs attempt on a session of its own, opened as pool
 // opens its sessions, and returns the messages of the notices the server
-// sent it. A pooled connection hands notices only to the handler its pool
-// was built with, so the ATTACH runs here for the run to read them.
+// sent it that say a scan was skipped (attachNotices). A pooled connection
+// hands notices only to the handler its pool was built with, so the ATTACH
+// runs here for the run to read them.
 func collectAttachNotices(ctx context.Context, pool *pgxpool.Pool, attempt func(session *pgx.Conn) error) (notices []string, err error) {
 	collected := &attachNotices{}
 	conn, err := dbconn.ConnectPoolSession(ctx, pool, collected.add)
@@ -171,7 +205,13 @@ func collectAttachNotices(ctx context.Context, pool *pgxpool.Pool, attempt func(
 		return nil, fmt.Errorf("open the attach's session: %w", err)
 	}
 	defer func() {
-		if closeErr := conn.Close(context.WithoutCancel(ctx)); closeErr != nil {
+		// The close outlives a stopped run, bounded as every other cleanup
+		// is, so a wedged socket cannot hold the run open. Over TLS the
+		// bound is sessionCleanupTimeout plus crypto/tls's own wait to send
+		// close_notify, which fails the close with an error.
+		closeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), sessionCleanupTimeout)
+		defer cancel()
+		if closeErr := conn.Close(closeCtx); closeErr != nil {
 			err = errors.Join(err, fmt.Errorf("close the attach's session: %w", closeErr))
 		}
 	}()
