@@ -27,13 +27,12 @@ const (
 	// partition with no other partition beside it, under a parent that has
 	// no partition constraint of its own.
 	AttachScanSkipped AttachScan = "skipped"
-	// AttachScanNotSkipped says the server did not report the constraint
-	// implied, so the ATTACH read the table's rows, or its partitions',
-	// under ACCESS EXCLUSIVE: the server did not take the proof CHECK as
-	// implying the bound. For a partitioned table the server reports each
-	// partition it skipped rather than the table, so a table whose
-	// partitions were all skipped, or that shares its name with a
-	// partition below it, is reported not skipped although its rows may
+	// AttachScanNotSkipped says the server did not confirm the constraint
+	// implied, so the ATTACH may have read the table's rows, or its
+	// partitions', under ACCESS EXCLUSIVE. For a partitioned table the
+	// server reports each partition it skipped rather than the table, so a
+	// table whose partitions were all skipped, or that shares its name with
+	// a partition below it, is reported not skipped although its rows may
 	// not have been read.
 	AttachScanNotSkipped AttachScan = "not-skipped"
 	// AttachScanNoDefaultPartition says the parent has no DEFAULT partition for
@@ -54,22 +53,38 @@ const (
 	attachImpliedSuffix        = " is implied by existing constraints"
 )
 
-// attachScanOf reads whether the ATTACH skipped the scan of the relation
-// named name from the notices its session received, the kind of relation
-// named by prefix. The server sends one such notice for the relation it was
-// asked to check when that relation's constraints imply the partition
-// constraint, and otherwise one for each partition below it whose own
-// constraints do, so the scan is skipped only when the notice of its kind is
-// the relation's alone: a partition of the same name in another schema
-// cannot pass for it.
-func attachScanOf(notices []string, prefix, name string) AttachScan {
-	var ofKind []string
-	for _, n := range notices {
-		if strings.HasPrefix(n, prefix) && strings.HasSuffix(n, attachImpliedSuffix) {
-			ofKind = append(ofKind, n)
-		}
+// impliedNotices is what an ATTACH's session keeps of its skipped-scan
+// notices of one kind: how many the server sent and the first one's
+// message, which is all attachScanOf reads. A tree of any size costs one
+// count and one message per kind.
+type impliedNotices struct {
+	count int
+	first string
+}
+
+func (k *impliedNotices) add(message string) {
+	if k.count == 0 {
+		k.first = message
 	}
-	if len(ofKind) == 1 && ofKind[0] == prefix+`"`+name+`"`+attachImpliedSuffix {
+	k.count++
+}
+
+// attachNotices is what the session kept of the ATTACH's notices: the
+// skipped-scan notices for a table and for a DEFAULT partition.
+type attachNotices struct {
+	table, deflt impliedNotices
+}
+
+// attachScanOf reads whether the ATTACH skipped the scan of the relation
+// named name, the kind of relation named by prefix, from the notices of
+// that kind its session received. The server sends one such notice for the
+// relation it was asked to check when that relation's constraints imply the
+// partition constraint, and otherwise one for each partition below it whose
+// own constraints do, so the scan is skipped only when the notice of its
+// kind is the relation's alone: a partition of the same name in another
+// schema cannot pass for it.
+func attachScanOf(notices impliedNotices, prefix, name string) AttachScan {
+	if notices.count == 1 && notices.first == prefix+`"`+name+`"`+attachImpliedSuffix {
 		return AttachScanSkipped
 	}
 	return AttachScanNotSkipped
@@ -124,8 +139,8 @@ func readAttachScanFacts(ctx context.Context, q querier, t attachPartitionTarget
 // without a partition constraint is checked against nothing, and the server
 // then reports nothing either. A notice that a partition of the same name
 // below the table could have sent is not read as the table's.
-func (t attachPartitionTarget) scans(notices []string, facts attachScanFacts) (table, deflt AttachScan) {
-	table = attachScanOf(notices, attachTableImpliedPrefix, t.bound.table)
+func (t attachPartitionTarget) scans(notices attachNotices, facts attachScanFacts) (table, deflt AttachScan) {
+	table = attachScanOf(notices.table, attachTableImpliedPrefix, t.bound.table)
 	if facts.tableNameBelow {
 		table = AttachScanNotSkipped
 	}
@@ -134,7 +149,7 @@ func (t attachPartitionTarget) scans(notices []string, facts attachScanFacts) (t
 	}
 	deflt = AttachScanNoDefaultPartition
 	if t.hasDefault() {
-		deflt = attachScanOf(notices, attachDefaultImpliedPrefix, t.deflt.table)
+		deflt = attachScanOf(notices.deflt, attachDefaultImpliedPrefix, t.deflt.table)
 		if facts.defaultNameBelow {
 			deflt = AttachScanNotSkipped
 		}
@@ -142,43 +157,66 @@ func (t attachPartitionTarget) scans(notices []string, facts attachScanFacts) (t
 	return table, deflt
 }
 
-// attachNotices collects the messages of the notices a session receives.
-type attachNotices struct {
-	mu       sync.Mutex
-	messages []string
+// attachNoticeCollector keeps the skipped-scan notices a session receives
+// and drops every other notice, so the DEBUG1 messages the ATTACH asks for
+// cost no memory while it holds its locks.
+type attachNoticeCollector struct {
+	mu   sync.Mutex
+	kept attachNotices
 }
 
-func (n *attachNotices) add(_ *pgconn.PgConn, notice *pgconn.Notice) {
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	n.messages = append(n.messages, notice.Message)
+func (c *attachNoticeCollector) add(_ *pgconn.PgConn, notice *pgconn.Notice) {
+	c.keep(notice.Message)
 }
 
-func (n *attachNotices) all() []string {
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	return append([]string(nil), n.messages...)
+func (c *attachNoticeCollector) keep(message string) {
+	if !strings.HasSuffix(message, attachImpliedSuffix) {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	switch {
+	case strings.HasPrefix(message, attachTableImpliedPrefix):
+		c.kept.table.add(message)
+	case strings.HasPrefix(message, attachDefaultImpliedPrefix):
+		c.kept.deflt.add(message)
+	}
+}
+
+func (c *attachNoticeCollector) notices() attachNotices {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.kept
 }
 
 // collectAttachNotices runs attempt on a session of its own, opened as pool
-// opens its sessions, and returns the messages of the notices the server
-// sent it. A pooled connection hands notices only to the handler its pool
-// was built with, so the ATTACH runs here for the run to read them.
-func collectAttachNotices(ctx context.Context, pool *pgxpool.Pool, attempt func(session *pgx.Conn) error) (notices []string, err error) {
-	collected := &attachNotices{}
+// opens its sessions, and returns the skipped-scan notices the server sent
+// it. A pooled connection hands notices only to the handler its pool was
+// built with, so the ATTACH runs here for the run to read them.
+func collectAttachNotices(ctx context.Context, pool *pgxpool.Pool, attempt func(session *pgx.Conn) error) (notices attachNotices, err error) {
+	collected := &attachNoticeCollector{}
 	conn, err := dbconn.ConnectPoolSession(ctx, pool, collected.add)
 	if err != nil {
-		return nil, fmt.Errorf("open the attach's session: %w", err)
+		return attachNotices{}, fmt.Errorf("open the attach's session: %w", err)
 	}
 	defer func() {
-		if closeErr := conn.Close(context.WithoutCancel(ctx)); closeErr != nil {
+		// The close sends the server a Terminate, which a wedged socket can
+		// hold, so it is capped as the executor's other session cleanups
+		// are. pgconn shuts the socket however the close ends, so the
+		// session is gone either way, and a close that fails after the
+		// attempt succeeded leaves the attempt's outcome standing: the
+		// ATTACH committed, and the error would report a stopped attach
+		// that in fact ran.
+		closeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), sessionCleanupTimeout)
+		defer cancel()
+		if closeErr := conn.Close(closeCtx); closeErr != nil && err != nil {
 			err = errors.Join(err, fmt.Errorf("close the attach's session: %w", closeErr))
 		}
 	}()
 	if err := attempt(conn); err != nil {
-		return nil, err
+		return attachNotices{}, err
 	}
-	return collected.all(), nil
+	return collected.notices(), nil
 }
 
 // askForScanNotices sets client_min_messages to debug1 for the rest of tx,

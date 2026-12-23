@@ -278,8 +278,8 @@ func TestAttachSessionReadsAScanTheServerDidNotSkip(t *testing.T) {
 			f.exec(t, parent)
 
 			notices := f.attachOnItsOwnSession(t, attachJanuary)
-			assert.Equal(t, AttachScanNotSkipped, attachScanOf(notices, attachTableImpliedPrefix, "events_2027_01"))
-			assert.Equal(t, AttachScanNotSkipped, attachScanOf(notices, attachDefaultImpliedPrefix, "events_default"))
+			assert.Equal(t, AttachScanNotSkipped, attachScanOf(notices.table, attachTableImpliedPrefix, "events_2027_01"))
+			assert.Equal(t, AttachScanNotSkipped, attachScanOf(notices.deflt, attachDefaultImpliedPrefix, "events_default"))
 		})
 
 		t.Run("with the table's proof alone only the DEFAULT partition is scanned", func(t *testing.T) {
@@ -290,8 +290,8 @@ func TestAttachSessionReadsAScanTheServerDidNotSkip(t *testing.T) {
 			f.prove(t, "events_2027_01", "attach_bound", check)
 
 			notices := f.attachOnItsOwnSession(t, attachJanuary)
-			assert.Equal(t, AttachScanSkipped, attachScanOf(notices, attachTableImpliedPrefix, "events_2027_01"))
-			assert.Equal(t, AttachScanNotSkipped, attachScanOf(notices, attachDefaultImpliedPrefix, "events_default"))
+			assert.Equal(t, AttachScanSkipped, attachScanOf(notices.table, attachTableImpliedPrefix, "events_2027_01"))
+			assert.Equal(t, AttachScanNotSkipped, attachScanOf(notices.deflt, attachDefaultImpliedPrefix, "events_default"))
 		})
 	})
 }
@@ -301,7 +301,7 @@ func TestAttachSessionReadsAScanTheServerDidNotSkip(t *testing.T) {
 // own opened from the fixture's pool (collectAttachNotices), asking for the
 // scan notices right before it (askForScanNotices). It returns the notices
 // the session received.
-func (f attachProofFixture) attachOnItsOwnSession(t *testing.T, attachSQL string) []string {
+func (f attachProofFixture) attachOnItsOwnSession(t *testing.T, attachSQL string) attachNotices {
 	t.Helper()
 	st, err := statement.ParseOne(fmt.Sprintf(attachSQL, f.schema))
 	require.NoError(t, err)
