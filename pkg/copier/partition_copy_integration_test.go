@@ -196,6 +196,32 @@ func TestCopierCutsFromTheLeafNotTheRoot(t *testing.T) {
 	assert.Equal(t, int64(1000), f.count(t, "_shadow_events_low", "true"))
 }
 
+// The table lock is keyed on the root's name, so a root renamed since the
+// proof would let a run under its new name take a lock of its own over the
+// same leaves. The copy refuses once the proven name stops naming the
+// proven root: when the name is free, and when another table now holds it.
+// The leaves are untouched by the rename, and nothing is copied.
+func TestCopierRefusesATreeWhoseRootWasRenamed(t *testing.T) {
+	f := newCopierFixture(t)
+	f.createEventsTree(t)
+	target := f.proveTree(t, "events")
+	lock := f.lock(t, "events")
+	pair := f.pair(t, "events_low", "_shadow_events_low")
+
+	f.exec(t, `ALTER TABLE %s.events RENAME TO events_renamed`)
+	_, err := f.copyPair(t, target, lock, pair, copier.Watermark{})
+	assert.Equal(t, copier.CauseRelationReplaced, copier.RefusalCauseOf(err), "the proven name is free: %v", err)
+
+	f.exec(t, `
+		CREATE TABLE %s.events (
+			id bigint PRIMARY KEY,
+			note text NOT NULL
+		)`)
+	_, err = f.copyPair(t, target, lock, pair, copier.Watermark{})
+	assert.Equal(t, copier.CauseRelationReplaced, copier.RefusalCauseOf(err), "the proven name is another table: %v", err)
+	assert.Equal(t, int64(0), f.count(t, "_shadow_events_low", "true"))
+}
+
 // Each half of a pair is checked on its own, for pairs bounded alike so
 // the bound comparison does not refuse them first. Two more trees give the
 // shapes: other_events has a leaf bounded as events_low is and one bounded

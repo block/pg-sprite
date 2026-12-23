@@ -53,7 +53,8 @@ const (
 	// is a primary key answered a boundary query with NULL. For a partition
 	// tree's copy, it also means the source is no longer a leaf partition
 	// of the tree, or the shadow is not a leaf partition of another tree or
-	// is bounded otherwise than the source at some level.
+	// is bounded otherwise than the source at some level, or the root's
+	// proven name no longer names the proven root.
 	CauseRelationReplaced RefusalCause = "copy-relation-replaced"
 	// CauseConversionDrift means the catalog entries the conversion
 	// expressions resolve among are no longer the ones the shadow build
