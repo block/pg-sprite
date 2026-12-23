@@ -101,10 +101,14 @@ const (
 	// CauseShadowPartitionLocal means a partition of the tree the shadow
 	// mirrors carries something of its own that creating the shadow partition
 	// under the shadow parent would not reproduce (ST-5): an index or CHECK
-	// constraint defined on the partition alone, a column default or NOT NULL
-	// its parent does not have, storage parameters, another tablespace than
-	// its parent's, explicit grants, or row-level security. The swap would
-	// put a partition without it in its place.
+	// constraint defined on the partition alone, a column default, NOT NULL,
+	// column storage, or column compression its parent does not have,
+	// storage parameters on it or its TOAST table, another tablespace than
+	// its parent's, row-level security, an owner other than the root's, a
+	// comment, a replica identity other than DEFAULT, a column statistics
+	// target, an extended statistics object, or grants that differ from its
+	// shadow partition's. The swap would put a partition without it in its
+	// place.
 	CauseShadowPartitionLocal RefusalCause = "shadow-partition-local"
 	// CauseCutoverUnverified means the cutover gate was handed no usable
 	// data-equality proof (CO-1): the built-shadow proof or the verified
