@@ -279,8 +279,9 @@ const (
 	CauseResumeSlotForeign RefusalCause = "resume-slot-foreign"
 	// CauseResumePublicationForeign means the publication a live run's row
 	// records is not one the slot's drop would take as the route's (ST-3),
-	// such as one the table's drop left publishing no table under a table
-	// since made under the name. Runner.Discard refuses it before it drops
+	// such as one emptied by hand while the run's source stands; one the
+	// source's own drop emptied is taken with the slot. Runner.Discard
+	// refuses it before it drops
 	// anything, since the slot's drop would refuse the publication only
 	// once the slot is gone. The error wraps the *decode.ForeignStateError
 	// naming the publication and what is foreign about it; an operator

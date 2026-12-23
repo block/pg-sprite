@@ -108,15 +108,17 @@ func TestRunAttachesAPartitionOnline(t *testing.T) {
 			assert.Equal(t, verdict.OutcomeExecuted, v.Outcome)
 			assert.Equal(t, schema+".orders", v.Table)
 			assert.False(t, v.Forced)
+			assert.Equal(t, &verdict.AttachScans{Table: "skipped", DefaultPartition: "no-default-partition"}, v.AttachScans)
 			assert.Equal(t, "FOR VALUES FROM ('2027-01-01') TO ('2028-01-01')", partitionBoundOf(t, pool, schema, "orders_2027"))
 			// The parent's key and CHECK; no proof CHECK is left.
 			assert.Equal(t, 2, constraintsOn(t, pool, schema, "orders_2027"))
 
 			// The same statement again finds the table attached and changes
-			// nothing.
+			// nothing: it runs no ATTACH, so it reports no scan.
 			again, err := migrate.Run(t.Context(), pool, parseOne(t, fmt.Sprintf(attachOrders2027, schema)), opts)
 			require.NoError(t, err)
 			assert.Equal(t, verdict.OutcomeExecuted, again.Outcome)
+			assert.Nil(t, again.AttachScans)
 			assert.Equal(t, 2, constraintsOn(t, pool, schema, "orders_2027"))
 		})
 
@@ -156,6 +158,7 @@ func TestRunAttachesAPartitionOnline(t *testing.T) {
 			v, err := migrate.Run(t.Context(), pool, parseOne(t, fmt.Sprintf(attachOrders2027, schema)), opts)
 			require.NoError(t, err)
 			assert.Equal(t, verdict.OutcomeExecuted, v.Outcome, v.Detail)
+			assert.Equal(t, &verdict.AttachScans{Table: "skipped", DefaultPartition: "skipped"}, v.AttachScans)
 			assert.Equal(t, "FOR VALUES FROM ('2027-01-01') TO ('2028-01-01')", partitionBoundOf(t, pool, schema, "orders_2027"))
 			assert.Equal(t, 2, constraintsOn(t, pool, schema, "orders_2027"), "the parent's key and CHECK, and no proof")
 			assert.Equal(t, 2, constraintsOn(t, pool, schema, "orders_default"), "the parent's key and CHECK, and no proof")
@@ -222,6 +225,36 @@ func TestRunAttachesAPartitionOnline(t *testing.T) {
 			assert.Equal(t, verdict.OutcomeRefused, v.Outcome, v.Detail)
 			assert.Equal(t, verdict.ReasonUnsupportedStatement, v.Reason)
 			assert.Equal(t, verdict.ClassByDesign, v.Class)
+			assert.Equal(t, dry.Detail, v.Detail, "the dry run and the run refuse alike")
+			assert.Empty(t, partitionBoundOf(t, pool, schema, "orders_2027"))
+			assert.Zero(t, constraintsOn(t, pool, schema, "orders_2027"), "nothing was added")
+		})
+
+		// A parent key the attach cannot give the table is refused as a
+		// capability boundary, by the dry run's admission and by the run,
+		// before the table gets anything: the DEFERRABLE key checks
+		// uniqueness only at commit, and the key the attach builds is
+		// checked at once.
+		t.Run("refuses a parent key the attach cannot give the table", func(t *testing.T) {
+			pool, opts, schema := newSchema(t)
+			_, err := pool.Exec(t.Context(), fmt.Sprintf(`
+				ALTER TABLE %[1]s.orders
+				    ADD CONSTRAINT orders_id_day_total_key UNIQUE (id, day, total) DEFERRABLE`, schema))
+			require.NoError(t, err)
+			attach := fmt.Sprintf(attachOrders2027, schema)
+
+			dry, refused, _, err := migrate.AdmitOnlineAttachCatalog(t.Context(), pool, parseOne(t, attach), schema, []string{attach}, false)
+			require.NoError(t, err)
+			require.True(t, refused)
+			assert.Equal(t, verdict.OutcomeRefused, dry.Outcome)
+			assert.Equal(t, verdict.ReasonUnsupportedStatement, dry.Reason)
+			assert.Equal(t, verdict.ClassCapabilityBoundary, dry.Class)
+
+			v, err := migrate.Run(t.Context(), pool, parseOne(t, attach), opts)
+			require.NoError(t, err)
+			assert.Equal(t, verdict.OutcomeRefused, v.Outcome, v.Detail)
+			assert.Equal(t, verdict.ReasonUnsupportedStatement, v.Reason)
+			assert.Equal(t, verdict.ClassCapabilityBoundary, v.Class)
 			assert.Equal(t, dry.Detail, v.Detail, "the dry run and the run refuse alike")
 			assert.Empty(t, partitionBoundOf(t, pool, schema, "orders_2027"))
 			assert.Zero(t, constraintsOn(t, pool, schema, "orders_2027"), "nothing was added")

@@ -19,29 +19,38 @@ import (
 // scans nothing. An ancestor key the attach cannot prove is refused before
 // anything is added.
 
-// A root keyed by region COLLATE "C": the server's partition constraint of
-// orders_eu compares under "C", so the table's proof must too.
-func TestAttachPartitionOnlineUnderAnAncestorKeyedByACollatedColumnScansNothing(t *testing.T) {
+// A root keyed by region COLLATE "C", or by the expression lower(region)
+// COLLATE "C": the server's partition constraint of orders_eu compares
+// under "C", so the table's proof must too. The expression is read from the
+// root's parse tree, as a parent's own key expression is.
+func TestAttachPartitionOnlineUnderAnAncestorKeyedByACollatedKeyScansNothing(t *testing.T) {
 	withAttachProofServer(t, func(t *testing.T, newFixture func(t *testing.T) attachProofFixture) {
-		f := newFixture(t)
-		f.exec(t, `
-			CREATE TABLE %[1]s.orders (
-				id bigint NOT NULL,
-				region text NOT NULL,
-				day date NOT NULL
-			) PARTITION BY LIST (region COLLATE "C");
-			CREATE TABLE %[1]s.orders_eu PARTITION OF %[1]s.orders
-				FOR VALUES IN ('eu')
-				PARTITION BY RANGE (day);
-			CREATE TABLE %[1]s.orders_eu_2027_01 (
-				id bigint NOT NULL,
-				region text NOT NULL,
-				day date NOT NULL
-			);
-			INSERT INTO %[1]s.orders_eu_2027_01 VALUES (1, 'eu', '2027-01-15')`)
+		for _, tc := range []struct{ name, key string }{
+			{"collated column", `region COLLATE "C"`},
+			{"collated expression", `lower(region) COLLATE "C"`},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				f := newFixture(t)
+				f.exec(t, `
+					CREATE TABLE %[1]s.orders (
+						id bigint NOT NULL,
+						region text NOT NULL,
+						day date NOT NULL
+					) PARTITION BY LIST (`+tc.key+`);
+					CREATE TABLE %[1]s.orders_eu PARTITION OF %[1]s.orders
+						FOR VALUES IN ('eu')
+						PARTITION BY RANGE (day);
+					CREATE TABLE %[1]s.orders_eu_2027_01 (
+						id bigint NOT NULL,
+						region text NOT NULL,
+						day date NOT NULL
+					);
+					INSERT INTO %[1]s.orders_eu_2027_01 VALUES (1, 'eu', '2027-01-15')`)
 
-		f.requireAttachedWithoutScanning(t, "orders_eu", "orders_eu_2027_01", attachOrdersEU202701,
-			"FOR VALUES FROM ('2027-01-01') TO ('2027-02-01')")
+				f.requireAttachedWithoutScanning(t, "orders_eu", "orders_eu_2027_01", attachOrdersEU202701,
+					"FOR VALUES FROM ('2027-01-01') TO ('2027-02-01')")
+			})
+		}
 	})
 }
 
